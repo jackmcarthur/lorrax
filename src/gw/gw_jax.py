@@ -791,7 +791,10 @@ def _format_isdf_layout_receipt(isdf, records) -> str:
     eigh_tag = ("1-q host" if eigh_host else "batched") + (f" {eigh_la}" if eigh_la else "")
     cq_part = " · C_q host-stream" if any("cct.host_stream" in n for n in names) else ""
     v_vals = getattr(isdf.V_qmunu, "values", isdf.V_qmunu)
+    from file_io.restart_bundle import is_disk_v_source
     vq_tag = (
+        "1-q disk"
+        if is_disk_v_source(v_vals) else
         "1-q host"
         if (is_host_spill(v_vals) or any("v_q.1q" in n or "contract_v_1q" in n for n in names))
         else "resident"
@@ -1223,7 +1226,15 @@ def _persist_screening(
     _load_deps()
     try:
         from .gw_output import stamp_w0_route
-        stamp_w0_route(tensors_filename, config)        # read by the BSE's GATE bse_mpa_w0
+        _will_persist_w0_direct = bool(
+            driver_persists_w0(mode, config)
+            and qp_solver is not QPSolver.SELF_CONSISTENT
+            and config.screening.diagrams is not ScreeningDiagrams.W_BSE
+            and isinstance(W_by_role, dict)
+            and bool(W_by_role.get("_w0_flushed_to_disk", False))
+        )
+        if not _will_persist_w0_direct:
+            stamp_w0_route(tensors_filename, config)        # read by the BSE's GATE bse_mpa_w0
         if (config.screening.diagrams is ScreeningDiagrams.W_BSE
                 and qp_solver is not QPSolver.SELF_CONSISTENT):
             # The stage stored the RPA rung as W0_qmunu; the ladder W(0) Sigma
@@ -1248,13 +1259,16 @@ def _persist_screening(
         if (driver_persists_w0(mode, config)
                 and qp_solver is not QPSolver.SELF_CONSISTENT):
             from .sc_iteration import persist_static_w0_artifact
-            persist_static_w0_artifact(
+            _persisted = persist_static_w0_artifact(
                 mode, W_by_role, V_q,
                 tensors_filename=tensors_filename, head_resolver=head_resolver,
                 config=config, meta=meta, mesh_xy=mesh_xy, sym=sym,
                 centroid_indices=centroid_indices, material_class=material_class,
                 photon_response=photon_response, head_response=head_response,
-                static_solve_inputs=static_solve_inputs, print_fn=print0)
+                static_solve_inputs=static_solve_inputs,
+                stamp_route=_will_persist_w0_direct, print_fn=print0)
+            if _will_persist_w0_direct and not _persisted:
+                stamp_w0_route(tensors_filename, config)
     finally:
         if qp_solver is not QPSolver.SELF_CONSISTENT:
             if "ppm_prefitted" in W_by_role and "static" in W_by_role:
@@ -2450,8 +2464,10 @@ def _prepare_oneshot_host_staging(
                 release_w0 = not will_persist_w0
                 import dataclasses as _dc
                 from common import collectives as _coll
+                from file_io.restart_bundle import is_disk_v_source as _is_disk_v
                 from symmetry_maps import QirrOperator as _QOp
                 v_op = _QOp.of(V_q)
+                _v_already_disk = _is_disk_v(v_op.values)
                 _can_drop_v_for_disk = (
                     release_v
                     and bool(getattr(host_staging_plan, "disk_backed_v", False))
@@ -2464,7 +2480,8 @@ def _prepare_oneshot_host_staging(
                     v_dtype_in = np.dtype(v_op.values.dtype)
                     v_sh_in = v_op.values.sharding
                     _was_spill = _coll.is_host_spill(v_op.values)
-                    _coll.release_host_spill(v_op.values)
+                    if not _v_already_disk:
+                        _coll.release_host_spill(v_op.values)
                     V_q = (
                         v_op if isinstance(v_op.values, _coll.QHostSpill)
                         else _dc.replace(
@@ -2475,9 +2492,14 @@ def _prepare_oneshot_host_staging(
                     if hasattr(isdf, "V_qmunu"):
                         isdf.V_qmunu = None
                     log.info(
-                        f"  [screening disk_backed_v] dropped V_q "
-                        f"({'host spill' if _was_spill else 'GPU HBM directly, 0 B D2H'}); "
+                        f"  [screening disk_backed_v] "
+                        f"{'kept lazy disk-backed V_q (0 B preload)' if _v_already_disk else ('dropped V_q (host spill)' if _was_spill else 'dropped V_q (GPU HBM directly, 0 B D2H)')}; "
                         f"Stage 2 will stream 1-q V_qmunu from {os.path.basename(tensors_filename)}"
+                    )
+                elif _v_already_disk:
+                    V_q = _dc.replace(
+                        v_op,
+                        values=v_op.values.materialize_q_host_spill(),
                     )
                 elif not _coll.is_host_spill(v_op.values):
                     V_q = _dc.replace(
@@ -2493,9 +2515,14 @@ def _prepare_oneshot_host_staging(
                 _close_isdf_restart_sessions(isdf)
                 import dataclasses as _dc
                 from common import collectives as _coll
+                from file_io.restart_bundle import is_disk_v_source as _is_disk_v
                 from symmetry_maps import QirrOperator as _QOp
                 v_op = _QOp.of(V_q)
-                if not _coll.is_host_spill(v_op.values):
+                if _is_disk_v(v_op.values):
+                    V_q = _dc.replace(v_op, values=v_op.values.materialize_q_host_spill())
+                    if hasattr(isdf, "V_qmunu"):
+                        isdf.V_qmunu = None
+                elif not _coll.is_host_spill(v_op.values):
                     V_q = _dc.replace(
                         v_op, values=_coll.ensure_q_host_spill(v_op.values, consume=True))
                     if hasattr(isdf, "V_qmunu"):
@@ -2505,11 +2532,18 @@ def _prepare_oneshot_host_staging(
                 # (cohsex_sigma streams V_q 2D sub-tiles directly from QHostSpill).
             else:
                 # Downstream mode is not host-staged (e.g. resident PPM/COHSEX, MPA,
-                # tangential, or CD): restore a pre-staged QHostSpill cleanly once so
-                # resident screening never sees an unexpected QHostSpill.
+                # tangential, or CD): restore a pre-staged QHostSpill/DiskV cleanly once so
+                # resident screening never sees an unexpected QHostSpill or DiskVStaticSource.
                 from common import collectives as _coll
+                from file_io.restart_bundle import is_disk_v_source as _is_disk_v
                 _v_cur = getattr(V_q, "values", V_q)
-                if _v_cur is not None and _coll.is_host_spill(_v_cur):
+                if _v_cur is not None and _is_disk_v(_v_cur):
+                    import dataclasses as _dc
+                    _v_dev = _v_cur.materialize_device()
+                    V_q = _dc.replace(V_q, values=_v_dev) if hasattr(V_q, "values") else _v_dev
+                    if hasattr(isdf, "V_qmunu"):
+                        isdf.V_qmunu = V_q
+                elif _v_cur is not None and _coll.is_host_spill(_v_cur):
                     import dataclasses as _dc
                     _v_dev = _coll.restore_any_host_spill(_v_cur, consume=True)
                     V_q = _dc.replace(V_q, values=_v_dev) if hasattr(V_q, "values") else _v_dev
@@ -2519,8 +2553,15 @@ def _prepare_oneshot_host_staging(
               and do_screened
               and uses_static_photon_response(config)):
             from common import collectives as _coll
+            from file_io.restart_bundle import is_disk_v_source as _is_disk_v
             _v_cur = getattr(V_q, "values", V_q)
-            if _v_cur is not None and _coll.is_host_spill(_v_cur):
+            if _v_cur is not None and _is_disk_v(_v_cur):
+                import dataclasses as _dc
+                _v_dev = _v_cur.materialize_device()
+                V_q = _dc.replace(V_q, values=_v_dev) if hasattr(V_q, "values") else _v_dev
+                if hasattr(isdf, "V_qmunu"):
+                    isdf.V_qmunu = V_q
+            elif _v_cur is not None and _coll.is_host_spill(_v_cur):
                 import dataclasses as _dc
                 _v_dev = _coll.restore_any_host_spill(_v_cur, consume=True)
                 V_q = _dc.replace(V_q, values=_v_dev) if hasattr(V_q, "values") else _v_dev

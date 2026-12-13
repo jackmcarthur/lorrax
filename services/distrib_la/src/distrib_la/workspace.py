@@ -434,8 +434,17 @@ def lu_workspace_model(n, px, py, itemsize=_LU_ITEM, room=None):
     side, mb, nb = lu_layout(int(n), px, py, room)
     local = side // px
     one = mb == local
+    # Relabeled cuSOLVERMp 0.9.1 minimum chunked workspace (mb < 1024):
+    # getrf ~ 2.5*(L+mb)*mb*16 + getrs(1 blk) ~ 2.5*(L+mb)*1024*16 -> bounded by
+    # 2.8*(L+mb)*(mb+1024)*16 = 11.2 * (L+mb) * 0.25*(mb+1024) * 16 (measured
+    # 0.90 GB at L=10868,mb=988; 0.90..1.88 GB at L=21728,mb=224..1023 on A100).
+    relabeled_unit = (
+        (local + mb) * nb * _LU_ITEM
+        if nb <= 256 else
+        (local + mb) * (0.25 * (nb + 1024)) * _LU_ITEM
+    )
     name, unit = (_lu_one_tile_unit(side, px, py) if one
-                  else ("solve_lu relabeled", (local + mb) * nb * _LU_ITEM))
+                  else ("solve_lu relabeled", relabeled_unit))
     term = memory.vendor(leg_for_platform("CUDA"), "cusolvermp", name, local, px * py, _LU_ITEM, unit=unit)
     if one or term.fixed >= GETRS_DEFAULT_ROOM:
         return term

@@ -540,6 +540,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                                band_receipt=None, n_band_carrier=None,
                                retain_v_wedge=False,
                                return_v_host_spill: bool = False,
+                               lazy_disk_v: bool = False,
                                validate_window: bool = False,
                                band_slices=None, n_rmu_logical=None):
     """Read raw parent faces (band-distributed) and canonical tensors through SlabIO.
@@ -741,9 +742,38 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             release_host_spill(v_spill)
             raise
 
+    def _make_lazy_disk_v():
+        ds = shapes["V_qmunu"]
+        n_q_disk = int(ds[0])
+        mu_disk = int(ds[-1])
+        dt = np.dtype(dtypes["V_qmunu"])
+        tables = wedge_tables.get("V_qmunu")
+        if tables is not None and not retain_v_wedge:
+            return None
+        disk_src = DiskVStaticSource(
+            path=os.fspath(filename),
+            dataset_name="V_qmunu",
+            shape=(n_q_disk, n_rmu_pad, n_rmu_pad),
+            dtype=dt,
+            mesh_xy=mesh_xy,
+            mu_logical=mu_disk,
+            n_can=n_rmu_pad,
+            disk_rows=tuple(range(n_q_disk)),
+            mu_basis=None,
+        )
+        if tables is None:
+            return disk_src
+        from symmetry_maps import QirrOperator
+        t = tables.padded(int(n_rmu_pad))
+        return QirrOperator.from_tables(disk_src, t)
+
     def _read_munu(io, name):
         if name not in shapes:
             return None
+        if lazy_disk_v and name == "V_qmunu" and len(shapes[name]) == 3:
+            lazy_v = _make_lazy_disk_v()
+            if lazy_v is not None:
+                return lazy_v
         if return_v_host_spill and name == "V_qmunu" and len(shapes[name]) == 3:
             return _read_munu_v_host_spill(io)
         off, shape, spec = _munu_slab_request(shapes[name], n_rmu_pad)
@@ -843,7 +873,9 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
         for x in (V_qmunu, S_qmunu, V0_noG0_munu,
                   psi_nmu_parent, psi_mun_parent,
                   psi_nmu_parent_T, psi_mun_parent_T)
-        if x is not None and not _is_host_spill(getattr(x, "values", x))
+        if (x is not None
+            and not _is_host_spill(getattr(x, "values", x))
+            and not is_disk_v_source(getattr(x, "values", x)))
     ]
     if _ready_leaves:
         jax.block_until_ready(_ready_leaves)
@@ -959,7 +991,8 @@ def read_munu_tensor_from_h5(filename, name, mesh_xy, *, n_rmu_logical=None):
 
 def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
                               n_rmu_logical=None, *, retain_v_wedge=False,
-                              return_v_host_spill: bool = False):
+                              return_v_host_spill: bool = False,
+                              lazy_disk_v: bool = False):
     """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis.
 
     Window authentication, geometry, Coulomb policy, and centroid/charge
@@ -981,6 +1014,7 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
         filename, mesh_xy, band_receipt=band_axis,
         retain_v_wedge=retain_v_wedge,
         return_v_host_spill=bool(return_v_host_spill),
+        lazy_disk_v=bool(lazy_disk_v),
         validate_window=True,
         band_slices=band_slices,
         n_rmu_logical=n_rmu_logical)
@@ -2688,6 +2722,7 @@ def write_1q_face_sharded(
     valid_mu: int | None = None,
     valid_nu: int | None = None,
     sync: bool = True,
+    pending_out: list | None = None,
 ) -> bool:
     """Write ONE ``q`` face ``(1, mu_pad, nu_pad)`` from ``P(None, 'x', 'y')`` in bounded strips.
 
@@ -2698,9 +2733,11 @@ def write_1q_face_sharded(
     ``SlabIO`` hits ``_file_order_plan == "as-is"`` independent Lustre writes with
     bounded ``<= strip_bytes`` phdf5 staging RAM.
 
-    Returns ``True`` if all writes were synchronously drained before return, or
-    ``False`` when a small direct ``io.write_slab`` was left asynchronous
-    (``sync=False``).
+    When ``io`` supports asynchronous writes (``retained_previous_write_inputs > 0``),
+    pipelines up to 2 strips (``<= 512 MiB`` GPU staging) instead of draining after
+    every single strip.  When ``sync=False`` and ``pending_out`` is supplied, leaves
+    trailing async strips in flight in ``pending_out`` for caller-managed drain and
+    returns ``False``; otherwise drains before returning ``True``.
     """
     q_idx = int(offset_q)
     if (not isinstance(slab_1q, jax.Array) or slab_1q.ndim != 3
@@ -2738,6 +2775,7 @@ def write_1q_face_sharded(
 
     itemsize = int(np.dtype(slab_1q.dtype).itemsize)
     face_bytes_per_rank = (mu_p * nu_p * itemsize) / max(world, 1)
+    async_depth = int(getattr(io, "retained_previous_write_inputs", 0))
     # Small slabs (<= 64 MiB and <= strip_bytes) already hit _file_order_plan cleanly
     # and preserve async overlap when sync=False.
     if face_bytes_per_rank <= float(strip_bytes) and face_bytes_per_rank <= float(64 * 1024 * 1024):
@@ -2749,6 +2787,12 @@ def write_1q_face_sharded(
             io.sync_writes()
         return bool(sync)
 
+    def _delete_strips(strips: list) -> None:
+        for st in strips:
+            if isinstance(st, jax.Array) and not st.is_deleted():
+                st.delete()
+        strips.clear()
+
     if face_bytes_per_rank <= float(strip_bytes):
         if mu_p % world == 0:
             strip = _strip_alltoall_whole_write_program(mesh)(slab_1q)
@@ -2757,10 +2801,20 @@ def write_1q_face_sharded(
                     dset, strip, offset=(q_idx, 0, 0),
                     valid_shape=(1, min(mu_p, mu_l), v_nu),
                 )
+                if (not sync) and async_depth > 0 and pending_out is not None:
+                    pending_out.append(strip)
+                    return False
                 io.sync_writes()
-            finally:
+            except BaseException:
+                try:
+                    io.sync_writes()
+                except BaseException:
+                    pass
                 if isinstance(strip, jax.Array) and not strip.is_deleted():
                     strip.delete()
+                raise
+            if isinstance(strip, jax.Array) and not strip.is_deleted():
+                strip.delete()
             return True
         io.write_slab(
             dset, slab_1q, offset=(q_idx, 0, 0),
@@ -2788,10 +2842,20 @@ def write_1q_face_sharded(
                 dset, strip, offset=(q_idx, 0, 0),
                 valid_shape=(1, min(mu_p, mu_l), v_nu),
             )
+            if (not sync) and async_depth > 0 and pending_out is not None:
+                pending_out.append(strip)
+                return False
             io.sync_writes()
-        finally:
+        except BaseException:
+            try:
+                io.sync_writes()
+            except BaseException:
+                pass
             if isinstance(strip, jax.Array) and not strip.is_deleted():
                 strip.delete()
+            raise
+        if isinstance(strip, jax.Array) and not strip.is_deleted():
+            strip.delete()
         return True
 
     s_max = max(1, ml // world)
@@ -2799,33 +2863,989 @@ def write_1q_face_sharded(
     strip_rows = world * s  # <= ml, multiple of P
     gather_strip = _strip_gather_1q_program(mesh, strip_rows)
     rep_sh = NamedSharding(mesh, P())
-    for target_ix in range(px):
-        slab_lo = target_ix * ml
-        if slab_lo >= mu_l:
-            break
-        slab_hi = slab_lo + ml
-        r0 = slab_lo
-        while r0 < min(slab_hi, mu_l):
-            r0_eff = min(r0, slab_hi - strip_rows)
-            valid_r = max(0, min(strip_rows, mu_l - r0_eff))
-            if valid_r > 0:
-                tx_dev = device_put_process_local_cached(np.int32(target_ix), rep_sh)
-                lr_dev = device_put_process_local_cached(np.int32(r0_eff - slab_lo), rep_sh)
-                strip = gather_strip(slab_1q, tx_dev, lr_dev)
-                try:
-                    io.write_slab(
-                        dset, strip, offset=(q_idx, r0_eff, 0),
-                        valid_shape=(1, valid_r, v_nu),
+    # Pipeline up to 2 strips (<= 512 MiB GPU staging) inside _CollectiveLane.
+    max_in_flight = min(2, async_depth) if async_depth > 0 else 0
+    pending: list = []
+    try:
+        for target_ix in range(px):
+            slab_lo = target_ix * ml
+            if slab_lo >= mu_l:
+                break
+            slab_hi = slab_lo + ml
+            r0 = slab_lo
+            while r0 < min(slab_hi, mu_l):
+                r0_eff = min(r0, slab_hi - strip_rows)
+                valid_r = max(0, min(strip_rows, mu_l - r0_eff))
+                if valid_r > 0:
+                    if max_in_flight > 0 and len(pending) >= max_in_flight:
+                        io.sync_writes()
+                        _delete_strips(pending)
+                    tx_dev = device_put_process_local_cached(np.int32(target_ix), rep_sh)
+                    lr_dev = device_put_process_local_cached(np.int32(r0_eff - slab_lo), rep_sh)
+                    strip = gather_strip(slab_1q, tx_dev, lr_dev)
+                    try:
+                        io.write_slab(
+                            dset, strip, offset=(q_idx, r0_eff, 0),
+                            valid_shape=(1, valid_r, v_nu),
+                        )
+                    except BaseException:
+                        if isinstance(strip, jax.Array) and not strip.is_deleted():
+                            strip.delete()
+                        raise
+                    if max_in_flight > 0:
+                        pending.append(strip)
+                    else:
+                        try:
+                            io.sync_writes()
+                        finally:
+                            if isinstance(strip, jax.Array) and not strip.is_deleted():
+                                strip.delete()
+                if r0_eff + strip_rows >= slab_hi:
+                    break
+                r0 = r0_eff + strip_rows
+        if pending and (not sync) and pending_out is not None:
+            pending_out.extend(pending)
+            pending.clear()
+            return False
+        if pending:
+            io.sync_writes()
+            _delete_strips(pending)
+    except BaseException:
+        if pending:
+            try:
+                io.sync_writes()
+            except BaseException:
+                pass
+            _delete_strips(pending)
+        raise
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Wave 28C: Contiguous HDF5 POSIX pread/pwrite async 1-q streaming & lazy DiskV
+# ---------------------------------------------------------------------------
+
+_POSIX_IO_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB (16x standard Lustre 1 MiB stripe)
+
+
+def _is_native_byteorder(dtype: np.dtype) -> bool:
+    import sys as _sys
+    bo = np.dtype(dtype).byteorder
+    if bo in ("=", "|"):
+        return True
+    return bo == ("<" if _sys.byteorder == "little" else ">")
+
+
+def _pread_exact(fd: int, dst_arr: np.ndarray, file_offset: int, nbytes: int) -> None:
+    """Read exactly ``nbytes`` bytes from ``fd`` at ``file_offset`` into ``dst_arr`` (zero-copy)."""
+    if nbytes <= 0:
+        return
+    mv = memoryview(dst_arr).cast("B")
+    if mv.nbytes < nbytes:
+        raise ValueError(f"_pread_exact: buffer too small ({mv.nbytes} < {nbytes})")
+    use_preadv = hasattr(os, "preadv")
+    pos = 0
+    while pos < nbytes:
+        want = min(_POSIX_IO_CHUNK_BYTES, nbytes - pos)
+        if use_preadv:
+            got = os.preadv(fd, [mv[pos : pos + want]], file_offset + pos)
+            if got <= 0:
+                raise EOFError(
+                    f"Short POSIX preadv at offset {file_offset + pos} "
+                    f"(read {pos}/{nbytes} bytes)"
+                )
+            pos += got
+        else:
+            chunk = os.pread(fd, want, file_offset + pos)
+            if not chunk:
+                raise EOFError(
+                    f"Short POSIX pread at offset {file_offset + pos} "
+                    f"(read {pos}/{nbytes} bytes)"
+                )
+            mv[pos : pos + len(chunk)] = chunk
+            pos += len(chunk)
+
+
+def _pwrite_exact(fd: int, src_arr: np.ndarray, file_offset: int, nbytes: int) -> None:
+    """Write exactly ``nbytes`` bytes from ``src_arr`` to ``fd`` at ``file_offset`` (zero-copy)."""
+    if nbytes <= 0:
+        return
+    mv = memoryview(src_arr).cast("B")
+    if mv.nbytes < nbytes:
+        raise ValueError(f"_pwrite_exact: buffer too small ({mv.nbytes} < {nbytes})")
+    use_pwritev = hasattr(os, "pwritev")
+    pos = 0
+    while pos < nbytes:
+        want = min(_POSIX_IO_CHUNK_BYTES, nbytes - pos)
+        if use_pwritev:
+            put = os.pwritev(fd, [mv[pos : pos + want]], file_offset + pos)
+        else:
+            put = os.pwrite(fd, mv[pos : pos + want], file_offset + pos)
+        if put <= 0:
+            raise OSError(
+                f"Short POSIX pwrite at offset {file_offset + pos} "
+                f"(wrote {pos}/{nbytes} bytes)"
+            )
+        pos += put
+
+
+def probe_contiguous_3d_dataset(
+    path: str,
+    dataset_name: str,
+    *,
+    expected_dtype=None,
+    mesh=None,
+) -> dict | None:
+    """Collectively probe whether ``dataset_name`` in ``path`` is a raw contiguous 3D dataset.
+
+    Performs ONE rank-0 ``open_h5_settled`` read and broadcasts metadata to all ranks.
+    Returns ``{'offset': int, 'shape': (nq, mu, nu), 'dtype': str}`` or ``None`` if the
+    dataset is chunked, compressed, filtered, non-native endian, uncommitted, or short.
+    """
+    path_s = os.fspath(path)
+
+    def _read():
+        if not os.path.exists(path_s):
+            return None
+        try:
+            with open_h5_settled(path_s, "r") as f:
+                assert_committed(f, path=path_s)
+                if dataset_name not in f:
+                    return None
+                ds = f[dataset_name]
+                if ds.ndim != 3:
+                    return None
+                if (ds.chunks is not None
+                        or ds.compression is not None
+                        or bool(ds.fletcher32)
+                        or bool(ds.shuffle)
+                        or ds.scaleoffset is not None):
+                    return None
+                dt = np.dtype(ds.dtype)
+                if not _is_native_byteorder(dt):
+                    return None
+                if expected_dtype is not None and dt != np.dtype(expected_dtype):
+                    return None
+                off = ds.id.get_offset()
+                if off is None or int(off) < 0:
+                    return None
+                sh = tuple(int(s) for s in ds.shape)
+                need = int(off) + int(sh[0]) * int(sh[1]) * int(sh[2]) * int(dt.itemsize)
+                if int(os.stat(path_s).st_size) < need:
+                    return None
+                return {
+                    "offset": int(off),
+                    "shape": sh,
+                    "dtype": dt.str,
+                }
+        except Exception:
+            return None
+
+    return rank0_read_payload(
+        path_s, stage=f"posix_probe.{dataset_name}", read=_read, mesh=mesh,
+    )
+
+
+def create_contiguous_3d_dataset_early_alloc(
+    path: str,
+    dataset_name: str,
+    *,
+    shape: tuple[int, int, int],
+    dtype,
+    attrs: dict | None = None,
+    mesh=None,
+) -> int:
+    """Rank-0 pre-allocate a contiguous 3D dataset with ``ALLOC_TIME_EARLY`` + ``FILL_TIME_NEVER``.
+
+    Sets ``lorrax_io_committed = 0`` and ``W0_ready = False`` (for ``W0_qmunu``) before
+    returning the broadcast byte ``file_offset`` to all ranks.  Zero data bytes are
+    written during pre-allocation.
+    """
+    from .hdf5_owner import STACK_H5PY, open_scope
+
+    path_s = os.fspath(path)
+    sh = tuple(int(s) for s in shape)
+    dt = np.dtype(dtype)
+    attrs_dict = dict(attrs or {})
+
+    def _create():
+        with open_scope(path_s, STACK_H5PY, "a", where=f"posix_prealloc({dataset_name})"), \
+                open_h5_settled(path_s, "a") as f:
+            set_commit_state(f, False)
+            if dataset_name in f:
+                del f[dataset_name]
+            dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+            dcpl.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
+            dcpl.set_fill_time(h5py.h5d.FILL_TIME_NEVER)
+            space = h5py.h5s.create_simple(sh)
+            tid = h5py.h5t.py_create(dt)
+            dset_id = h5py.h5d.create(f.id, dataset_name.encode("utf-8"), tid, space, dcpl=dcpl)
+            try:
+                off = int(dset_id.get_offset())
+            finally:
+                dset_id.close()
+            if off < 0:
+                raise RuntimeError(
+                    f"create_contiguous_3d_dataset_early_alloc({dataset_name!r}): "
+                    f"dataset offset is undefined ({off})"
+                )
+            ds = f[dataset_name]
+            for k, v in attrs_dict.items():
+                ds.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
+            f.flush()
+            return off
+
+    return int(rank0_read_payload(
+        path_s, stage=f"posix_prealloc.{dataset_name}", read=_create, mesh=mesh,
+    ))
+
+
+def _device_row_blocks(mesh_xy: Mesh, mu_p: int) -> tuple[int, list[tuple[object, int, int, int]]] | None:
+    """Return ``(r_loc, [(dev, ix, iy, row_start), ...])`` for ``P(None, ('x', 'y'), None)``."""
+    px = int(mesh_xy.shape["x"])
+    py = int(mesh_xy.shape["y"])
+    world = px * py
+    if world <= 0 or int(mu_p) % world != 0:
+        return None
+    ml = int(mu_p) // px
+    r_loc = ml // py
+    if r_loc < 1:
+        return None
+    devs = mesh_xy.devices
+    coord_map: dict = {}
+    for ix in range(px):
+        for iy in range(py):
+            coord_map[devs[ix, iy]] = (ix, iy)
+    blocks = []
+    for dev in mesh_xy.local_devices:
+        ix, iy = coord_map[dev]
+        blocks.append((dev, ix, iy, ix * ml + iy * r_loc))
+    return r_loc, blocks
+
+
+@functools.lru_cache(maxsize=64)
+def _contig_strip_scatter_y_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
+    """Scatter one ``P(None, ('x', 'y'), None)`` strip into ``P(None, 'x', 'y')`` via ``'y'`` only."""
+    from jax import shard_map
+
+    py = int(mesh_xy.shape["y"])
+    sc = int(s_chunk)
+    rl = int(r_loc)
+
+    def _local(dst, strip, step_eff):
+        if py > 1:
+            y_tile = jax.lax.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
+            for k in range(py):
+                sub = jax.lax.dynamic_slice_in_dim(y_tile, k * sc, sc, axis=1)
+                dst = jax.lax.dynamic_update_slice_in_dim(dst, sub, k * rl + step_eff, axis=1)
+            return dst
+        return jax.lax.dynamic_update_slice_in_dim(dst, strip, step_eff, axis=1)
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(None, ("x", "y"), None), P()),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm,
+        donate_argnums=(0,),
+        out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")),
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _contig_strip_gather_y_program(mesh_xy: Mesh, s_chunk: int, r_loc: int):
+    """Gather one ``P(None, ('x', 'y'), None)`` strip from ``P(None, 'x', 'y')`` via ``'y'`` only."""
+    from jax import shard_map
+
+    py = int(mesh_xy.shape["y"])
+    sc = int(s_chunk)
+    rl = int(r_loc)
+
+    def _local(face, step_eff):
+        if py > 1:
+            parts = [
+                jax.lax.dynamic_slice_in_dim(face, k * rl + step_eff, sc, axis=1)
+                for k in range(py)
+            ]
+            y_tile = jax.lax.concatenate(parts, dimension=1)
+            return jax.lax.all_to_all(y_tile, "y", split_axis=1, concat_axis=2, tiled=True)
+        return jax.lax.dynamic_slice_in_dim(face, step_eff, sc, axis=1)
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P()),
+        out_specs=P(None, ("x", "y"), None),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm,
+        out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None)),
+    )
+
+
+class AsyncContiguousH5RowPrefetcher:
+    """Strictly 1-q bounded POSIX ``os.pread`` background prefetcher for contiguous 3D HDF5 tensors.
+
+    Zero MPI, zero HDF5, and zero JAX/NCCL calls execute on the background thread:
+    each rank reads only its own contiguous ``P(None, ('x', 'y'), None)`` row slice
+    into a single reusable 1-q host buffer while GPU compute runs on the main thread.
+    The main thread transfers the prefetched buffer onto ``P(None, 'x', 'y')`` in
+    ``<= strip_bytes`` (default 256 MiB) strips using ``'y'``-only ``all_to_all``.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        dataset_name: str,
+        *,
+        file_offset: int,
+        nq_disk: int,
+        mu_logical: int,
+        mu_pad: int,
+        dtype,
+        mesh_xy: Mesh,
+        r_loc: int,
+        dev_blocks: list[tuple[object, int, int, int]],
+        strip_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
+        self._path = os.fspath(path)
+        self._dataset_name = str(dataset_name)
+        self._file_offset = int(file_offset)
+        self._nq_disk = int(nq_disk)
+        self._mu_l = int(mu_logical)
+        self._mu_p = int(mu_pad)
+        self._dtype = np.dtype(dtype)
+        self._itemsize = int(self._dtype.itemsize)
+        self._mesh = mesh_xy
+        self._r_loc = int(r_loc)
+        self._dev_blocks = list(dev_blocks)
+        self._strip_bytes = int(strip_bytes)
+        self._fd: int | None = None
+        self._executor = None
+        self._bufs: list[tuple[object, np.ndarray]] | None = None
+        self._scratch: np.ndarray | None = None
+        self._pending_q: int | None = None
+        self._pending_fut = None
+
+    @classmethod
+    def try_open(
+        cls,
+        path: str,
+        dataset_name: str,
+        *,
+        mu_logical: int,
+        mu_pad: int,
+        mesh_xy: Mesh,
+        dtype=np.complex128,
+        strip_bytes: int = 256 * 1024 * 1024,
+        host_avail_bytes: float | None = None,
+        min_face_bytes: int = 0,
+    ) -> "AsyncContiguousH5RowPrefetcher | None":
+        """Probe eligibility collectively and return an unopened prefetcher, or ``None``."""
+        dt = np.dtype(dtype)
+        mu_l = int(mu_logical)
+        mu_p = int(mu_pad)
+        world = max(1, int(mesh_xy.size))
+        if mu_p < mu_l or not _is_native_byteorder(dt):
+            return None
+        one_q_bytes = float(mu_p * mu_p * dt.itemsize) / float(world)
+        if int(min_face_bytes) > 0 and one_q_bytes <= float(min_face_bytes):
+            return None
+        layout = _device_row_blocks(mesh_xy, mu_p)
+        if layout is None:
+            return None
+        r_loc, blocks = layout
+        if host_avail_bytes is not None:
+            if float(host_avail_bytes) < 1.5 * one_q_bytes:
+                return None
+        info = probe_contiguous_3d_dataset(
+            path, dataset_name, expected_dtype=dt, mesh=mesh_xy,
+        )
+        if info is None:
+            return None
+        sh = info["shape"]
+        if int(sh[1]) != mu_l or int(sh[2]) != mu_l:
+            return None
+        return cls(
+            path,
+            dataset_name,
+            file_offset=int(info["offset"]),
+            nq_disk=int(sh[0]),
+            mu_logical=mu_l,
+            mu_pad=mu_p,
+            dtype=dt,
+            mesh_xy=mesh_xy,
+            r_loc=r_loc,
+            dev_blocks=blocks,
+            strip_bytes=strip_bytes,
+        )
+
+    def __enter__(self) -> "AsyncContiguousH5RowPrefetcher":
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._fd = os.open(self._path, os.O_RDONLY)
+        try:
+            self._bufs = [
+                (dev, np.zeros((self._r_loc, self._mu_p), dtype=self._dtype))
+                for dev, _, _, _ in self._dev_blocks
+            ]
+            if self._mu_p > self._mu_l:
+                row_bytes = max(1, self._mu_l * self._itemsize)
+                chunk_rows = max(1, min(self._r_loc, _POSIX_IO_CHUNK_BYTES // row_bytes))
+                self._scratch = np.empty((chunk_rows, self._mu_l), dtype=self._dtype)
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lorrax-h5-pread",
+            )
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def _read_q_into_bufs(self, q_row: int) -> None:
+        fd = self._fd
+        bufs = self._bufs
+        if fd is None or bufs is None:
+            raise RuntimeError("AsyncContiguousH5RowPrefetcher is closed")
+        q_i = int(q_row)
+        if q_i < 0 or q_i >= self._nq_disk:
+            raise IndexError(
+                f"AsyncContiguousH5RowPrefetcher({self._dataset_name!r}): "
+                f"q_row={q_i} out of range [0, {self._nq_disk})"
+            )
+        row_disk_bytes = self._mu_l * self._itemsize
+        q_base_off = self._file_offset + q_i * self._mu_l * row_disk_bytes
+        for (_, _, _, row_start), (_, buf) in zip(self._dev_blocks, bufs):
+            valid_end = min(row_start + self._r_loc, self._mu_l)
+            n_valid = max(0, valid_end - row_start)
+            if n_valid == 0:
+                buf.fill(0)
+                continue
+            off = q_base_off + row_start * row_disk_bytes
+            if self._mu_p == self._mu_l:
+                _pread_exact(fd, buf[:n_valid], off, n_valid * row_disk_bytes)
+                if n_valid < self._r_loc:
+                    buf[n_valid:, :] = 0
+            else:
+                scratch = self._scratch
+                cr = int(scratch.shape[0])
+                r_done = 0
+                while r_done < n_valid:
+                    nr = min(cr, n_valid - r_done)
+                    _pread_exact(
+                        fd, scratch[:nr], off + r_done * row_disk_bytes, nr * row_disk_bytes,
                     )
-                    io.sync_writes()
+                    buf[r_done : r_done + nr, : self._mu_l] = scratch[:nr]
+                    r_done += nr
+                buf[:n_valid, self._mu_l :] = 0
+                if n_valid < self._r_loc:
+                    buf[n_valid:, :] = 0
+
+    def _drain_pending(self) -> None:
+        fut = self._pending_fut
+        self._pending_fut = None
+        self._pending_q = None
+        if fut is not None:
+            fut.result()
+
+    def prefetch(self, q_row: int) -> None:
+        """Schedule asynchronous POSIX read of ``q_row`` on the single background thread."""
+        q_i = int(q_row)
+        if self._pending_fut is not None:
+            if self._pending_q == q_i:
+                return
+            self._drain_pending()
+        if self._executor is None:
+            raise RuntimeError("AsyncContiguousH5RowPrefetcher.prefetch called outside context")
+        self._pending_q = q_i
+        self._pending_fut = self._executor.submit(self._read_q_into_bufs, q_i)
+
+    def take_to_device(self, q_row: int) -> jax.Array:
+        """Await (or read) ``q_row`` and transfer into ``P(None, 'x', 'y')`` in bounded strips."""
+        from common.collectives import HostSpill, restore_from_host
+
+        q_i = int(q_row)
+        if self._pending_fut is not None and self._pending_q == q_i:
+            self._drain_pending()
+        else:
+            self._drain_pending()
+            self._read_q_into_bufs(q_i)
+
+        bufs = self._bufs
+        if bufs is None:
+            raise RuntimeError("AsyncContiguousH5RowPrefetcher is closed")
+        world = int(self._mesh.size)
+        row_pad_bytes = max(1, self._mu_p * self._itemsize)
+        s_chunk = max(1, min(self._r_loc, self._strip_bytes // row_pad_bytes))
+        strip_sh = NamedSharding(self._mesh, P(None, ("x", "y"), None))
+        rep_sh = NamedSharding(self._mesh, P())
+        dst = _face_zeros_1q_program(self._mesh, self._mu_p, jnp.dtype(self._dtype))()
+        scatter = _contig_strip_scatter_y_program(self._mesh, s_chunk, self._r_loc)
+        step = 0
+        try:
+            while step < self._r_loc:
+                step_eff = min(step, self._r_loc - s_chunk)
+                strip_shards = [
+                    (dev, buf[step_eff : step_eff + s_chunk][None, :, :])
+                    for dev, buf in bufs
+                ]
+                strip = restore_from_host(HostSpill(
+                    shape=(1, world * s_chunk, self._mu_p),
+                    sharding=strip_sh,
+                    shards=strip_shards,
+                ))
+                try:
+                    step_dev = device_put_process_local_cached(np.int32(step_eff), rep_sh)
+                    dst = scatter(dst, strip, step_dev)
                 finally:
                     if isinstance(strip, jax.Array) and not strip.is_deleted():
                         strip.delete()
-                    del strip
-            if r0_eff + strip_rows >= slab_hi:
-                break
-            r0 = r0_eff + strip_rows
-    return True
+                if step_eff + s_chunk >= self._r_loc:
+                    break
+                step = step_eff + s_chunk
+            # Ensure every async H2D strip copy and scatter kernel has finished
+            # reading self._bufs before the caller can trigger prefetch(q + 1)
+            # into the same reusable host buffer.
+            jax.block_until_ready(dst)
+        except BaseException:
+            if isinstance(dst, jax.Array) and not dst.is_deleted():
+                dst.delete()
+            raise
+        return dst
+
+    def close(self) -> None:
+        first_err = None
+        if self._pending_fut is not None:
+            fut = self._pending_fut
+            self._pending_fut = None
+            self._pending_q = None
+            try:
+                fut.result()
+            except BaseException as exc:
+                first_err = exc
+        if self._executor is not None:
+            ex = self._executor
+            self._executor = None
+            ex.shutdown(wait=True)
+        if self._fd is not None:
+            fd = self._fd
+            self._fd = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._bufs = None
+        self._scratch = None
+        if first_err is not None:
+            raise first_err
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc_type is not None:
+            # Join worker & release resources without masking the active exception.
+            try:
+                self.close()
+            except BaseException:
+                pass
+        else:
+            self.close()
+        return False
+
+
+class ContiguousH5RowAsyncWriter:
+    """Strictly 1-q bounded POSIX ``os.pwrite`` background writer for contiguous 3D HDF5 tensors.
+
+    Pre-allocates the contiguous dataset on rank 0 with ``ALLOC_TIME_EARLY`` +
+    ``FILL_TIME_NEVER`` and ``lorrax_io_committed = 0``, stages each GPU ``W0_q``
+    into a single reusable 1-q host buffer via ``<= strip_bytes`` ``'y'``-only
+    strips (immediately freeing GPU HBM), and writes each rank's disjoint byte
+    range asynchronously on a single worker thread (zero MPI / HDF5 / NCCL calls).
+    """
+
+    def __init__(
+        self,
+        path: str,
+        dataset_name: str,
+        *,
+        nq: int,
+        mu_logical: int,
+        mu_pad: int,
+        dtype,
+        mesh_xy: Mesh,
+        attrs: dict | None = None,
+        strip_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
+        dt = np.dtype(dtype)
+        layout = _device_row_blocks(mesh_xy, int(mu_pad))
+        if layout is None or not _is_native_byteorder(dt):
+            raise ValueError(
+                f"ContiguousH5RowAsyncWriter({dataset_name!r}): "
+                f"mu_pad={mu_pad} must be divisible by P={int(mesh_xy.size)} with native dtype"
+            )
+        self._path = os.fspath(path)
+        self._dataset_name = str(dataset_name)
+        self._nq = int(nq)
+        self._mu_l = int(mu_logical)
+        self._mu_p = int(mu_pad)
+        self._dtype = dt
+        self._itemsize = int(dt.itemsize)
+        self._mesh = mesh_xy
+        self._attrs = dict(attrs or {})
+        self._strip_bytes = int(strip_bytes)
+        self._r_loc, self._dev_blocks = layout
+        self._file_offset: int | None = None
+        self._fd: int | None = None
+        self._executor = None
+        self._bufs: list[tuple[object, int, int, np.ndarray]] | None = None
+        self._pending_fut = None
+
+    def __enter__(self) -> "ContiguousH5RowAsyncWriter":
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._file_offset = create_contiguous_3d_dataset_early_alloc(
+            self._path,
+            self._dataset_name,
+            shape=(self._nq, self._mu_l, self._mu_l),
+            dtype=self._dtype,
+            attrs=self._attrs,
+            mesh=self._mesh,
+        )
+        self._fd = os.open(self._path, os.O_RDWR)
+        try:
+            bufs = []
+            for dev, _, _, row_start in self._dev_blocks:
+                valid_end = min(row_start + self._r_loc, self._mu_l)
+                n_valid = max(0, valid_end - row_start)
+                buf = np.empty((n_valid, self._mu_l), dtype=self._dtype)
+                bufs.append((dev, row_start, n_valid, buf))
+            self._bufs = bufs
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lorrax-h5-pwrite",
+            )
+        except BaseException:
+            self._cleanup(commit=False, suppress_worker_err=True)
+            raise
+        return self
+
+    def _pwrite_q_from_bufs(self, q_row: int) -> None:
+        fd = self._fd
+        bufs = self._bufs
+        if fd is None or bufs is None or self._file_offset is None:
+            raise RuntimeError("ContiguousH5RowAsyncWriter is closed")
+        q_i = int(q_row)
+        row_disk_bytes = self._mu_l * self._itemsize
+        q_base_off = self._file_offset + q_i * self._mu_l * row_disk_bytes
+        for _, row_start, n_valid, buf in bufs:
+            if n_valid <= 0:
+                continue
+            _pwrite_exact(
+                fd,
+                buf,
+                q_base_off + row_start * row_disk_bytes,
+                n_valid * row_disk_bytes,
+            )
+
+    def flush(self) -> None:
+        fut = self._pending_fut
+        self._pending_fut = None
+        if fut is not None:
+            fut.result()
+
+    def submit(self, q_row: int, slab_1q: jax.Array, *, delete: bool = True, overlap: bool = True) -> None:
+        """Stage ``slab_1q`` into host buffer (freeing GPU) and pwrite asynchronously."""
+        self.flush()
+        bufs = self._bufs
+        if bufs is None or self._executor is None:
+            raise RuntimeError("ContiguousH5RowAsyncWriter.submit called outside context")
+        row_pad_bytes = max(1, self._mu_p * self._itemsize)
+        s_chunk = max(1, min(self._r_loc, self._strip_bytes // row_pad_bytes))
+        gather = _contig_strip_gather_y_program(self._mesh, s_chunk, self._r_loc)
+        rep_sh = NamedSharding(self._mesh, P())
+        dev_to_buf = {dev: (n_valid, buf) for dev, _, n_valid, buf in bufs}
+        step = 0
+        try:
+            while step < self._r_loc:
+                step_eff = min(step, self._r_loc - s_chunk)
+                step_dev = device_put_process_local_cached(np.int32(step_eff), rep_sh)
+                strip = gather(slab_1q, step_dev)
+                try:
+                    for sh in strip.addressable_shards:
+                        n_valid, buf = dev_to_buf[sh.device]
+                        if step_eff >= n_valid:
+                            continue
+                        take = min(s_chunk, n_valid - step_eff)
+                        host_sl = np.asarray(sh.data)
+                        buf[step_eff : step_eff + take, :] = host_sl[0, :take, : self._mu_l]
+                finally:
+                    if isinstance(strip, jax.Array) and not strip.is_deleted():
+                        strip.delete()
+                if step_eff + s_chunk >= self._r_loc:
+                    break
+                step = step_eff + s_chunk
+        finally:
+            if delete and isinstance(slab_1q, jax.Array) and not slab_1q.is_deleted():
+                slab_1q.delete()
+
+        self._pending_fut = self._executor.submit(self._pwrite_q_from_bufs, int(q_row))
+        if not overlap:
+            self.flush()
+
+    def _cleanup(self, *, commit: bool, suppress_worker_err: bool) -> None:
+        from common.collectives import barrier, rank0_transaction
+        from .hdf5_owner import STACK_H5PY, open_scope
+
+        worker_err = None
+        if self._pending_fut is not None:
+            fut = self._pending_fut
+            self._pending_fut = None
+            try:
+                fut.result()
+            except BaseException as exc:
+                worker_err = exc
+        if self._executor is not None:
+            ex = self._executor
+            self._executor = None
+            ex.shutdown(wait=True)
+        if self._fd is not None:
+            fd = self._fd
+            self._fd = None
+            try:
+                if commit and worker_err is None:
+                    os.fsync(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._bufs = None
+        if worker_err is not None and not suppress_worker_err:
+            raise worker_err
+        if commit and worker_err is None:
+            barrier(f"posix_pwrite_commit.{self._dataset_name}")
+
+            def _commit_receipt():
+                with open_scope(
+                    self._path, STACK_H5PY, "a",
+                    where=f"posix_pwrite_commit({self._dataset_name})",
+                ), open_h5_settled(self._path, "a") as f:
+                    set_commit_state(f, True)
+
+            rank0_transaction(
+                self._path,
+                stage=f"posix_pwrite_commit.{self._dataset_name}",
+                write=_commit_receipt,
+            )
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc_type is not None:
+            self._cleanup(commit=False, suppress_worker_err=True)
+        else:
+            self._cleanup(commit=True, suppress_worker_err=False)
+        return False
+
+
+class DiskVStaticSource:
+    """Zero-RAM lazy disk-backed ``V_q`` source implementing ``cohsex_sigma``'s static protocol.
+
+    Avoids eagerly loading ``Q * M`` bytes of ``V_qmunu`` into Host RAM at restart load
+    on tight-RAM nodes where ``disk_backed_v`` will stream 1-q from disk anyway.
+    """
+
+    prefer_1q_stream: bool = True
+
+    def __init__(
+        self,
+        *,
+        path: str,
+        dataset_name: str,
+        shape: tuple[int, int, int],
+        dtype,
+        mesh_xy: Mesh,
+        mu_logical: int,
+        n_can: int,
+        disk_rows: tuple[int, ...],
+        mu_basis=None,
+    ) -> None:
+        self.path = os.fspath(path)
+        self.dataset_name = str(dataset_name)
+        self.shape = tuple(int(s) for s in shape)
+        self.dtype = np.dtype(dtype)
+        self.mesh_xy = mesh_xy
+        self.sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
+        self.mu_logical = int(mu_logical)
+        self.n_can = int(n_can)
+        self.disk_rows = tuple(int(r) for r in disk_rows)
+        self.mu_basis = mu_basis
+        self.active_q_indices = None
+        self._session_sio = None
+        self._session_pf: AsyncContiguousH5RowPrefetcher | None = None
+        self._session_q_next: dict[int, int] = {}
+
+    def select_rows(self, rows) -> "DiskVStaticSource":
+        rows_i = tuple(int(r) for r in np.asarray(rows, dtype=np.int64).reshape(-1))
+        sel_disk = tuple(self.disk_rows[r] for r in rows_i)
+        return DiskVStaticSource(
+            path=self.path,
+            dataset_name=self.dataset_name,
+            shape=(len(sel_disk), self.shape[1], self.shape[2]),
+            dtype=self.dtype,
+            mesh_xy=self.mesh_xy,
+            mu_logical=self.mu_logical,
+            n_can=self.n_can,
+            disk_rows=sel_disk,
+            mu_basis=self.mu_basis,
+        )
+
+    def with_basis(self, basis) -> "DiskVStaticSource":
+        if basis is None or getattr(basis, "is_identity", False):
+            return self
+        n_pk = int(basis.n_packed)
+        return DiskVStaticSource(
+            path=self.path,
+            dataset_name=self.dataset_name,
+            shape=(self.shape[0], n_pk, n_pk),
+            dtype=self.dtype,
+            mesh_xy=self.mesh_xy,
+            mu_logical=self.mu_logical,
+            n_can=self.n_can,
+            disk_rows=self.disk_rows,
+            mu_basis=basis,
+        )
+
+    @contextlib.contextmanager
+    def open_session(self, q_order=None, *, host_avail_bytes: float | None = None):
+        """Open a single shared reader (POSIX prefetcher when eligible, else SlabIO) across a q-loop."""
+        from .slab_io import SlabIO
+
+        pf = AsyncContiguousH5RowPrefetcher.try_open(
+            self.path,
+            self.dataset_name,
+            mu_logical=self.mu_logical,
+            mu_pad=self.n_can,
+            mesh_xy=self.mesh_xy,
+            dtype=self.dtype,
+            host_avail_bytes=host_avail_bytes,
+        )
+        q_next: dict[int, int] = {}
+        q_seq = [int(q) for q in q_order] if q_order is not None else []
+        for idx in range(len(q_seq) - 1):
+            q_next[q_seq[idx]] = q_seq[idx + 1]
+        if pf is not None:
+            with pf:
+                self._session_pf = pf
+                self._session_q_next = q_next
+                try:
+                    if q_seq:
+                        pf.prefetch(int(self.disk_rows[q_seq[0]]))
+                    yield self
+                finally:
+                    self._session_pf = None
+                    self._session_q_next = {}
+        else:
+            with SlabIO(self.path, mode="r", mesh=self.mesh_xy) as sio:
+                self._session_sio = sio
+                try:
+                    yield self
+                finally:
+                    self._session_sio = None
+
+    def read_1q_3d(self, q: int, sharding_3d=None) -> jax.Array:
+        del sharding_3d
+        q_i = int(q)
+        row_idx = int(self.disk_rows[q_i])
+        if self._session_pf is not None:
+            v_sl = self._session_pf.take_to_device(row_idx)
+            nxt = self._session_q_next.get(q_i)
+            if nxt is not None:
+                self._session_pf.prefetch(int(self.disk_rows[nxt]))
+        elif self._session_sio is not None:
+            v_sl = read_1q_face_sharded(
+                self._session_sio,
+                self.dataset_name,
+                row_idx,
+                self.mu_logical,
+                self.n_can,
+                self.mesh_xy,
+                dtype=self.dtype,
+            )
+        else:
+            from .slab_io import SlabIO
+            with SlabIO(self.path, mode="r", mesh=self.mesh_xy) as sio:
+                v_sl = read_1q_face_sharded(
+                    sio,
+                    self.dataset_name,
+                    row_idx,
+                    self.mu_logical,
+                    self.n_can,
+                    self.mesh_xy,
+                    dtype=self.dtype,
+                )
+        if self.mu_basis is not None and not getattr(self.mu_basis, "is_identity", False):
+            v_pk = self.mu_basis.pack_operator(v_sl, spec=P(None, "x", "y"))
+            if isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+                v_sl.delete()
+            v_sl = v_pk
+        return v_sl
+
+    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
+        """Fallback 2D sub-tile slice across q when a caller forces 2D sub-tile mode."""
+        from common.collectives import HostSpill, restore_from_host
+        px = int(self.mesh_xy.shape["x"])
+        py = int(self.mesh_xy.shape["y"])
+        r0, r1 = int(rs), int(rs) + int(S_mu)
+        c0, c1 = int(cs), int(cs) + int(S_nu)
+        nq = int(self.shape[0])
+        per_dev: dict = {}
+        with self.open_session(q_order=range(nq)):
+            for q_i in range(nq):
+                v_1q = self.read_1q_3d(q_i)
+                try:
+                    for sh in v_1q.addressable_shards:
+                        sl = np.ascontiguousarray(np.asarray(sh.data)[:, r0:r1, c0:c1])
+                        per_dev.setdefault(sh.device, []).append(sl)
+                finally:
+                    if isinstance(v_1q, jax.Array) and not v_1q.is_deleted():
+                        v_1q.delete()
+        shards = [
+            (dev, np.concatenate(per_dev[dev], axis=0))
+            for dev in self.mesh_xy.local_devices
+        ]
+        return restore_from_host(HostSpill(
+            shape=(nq, px * int(S_mu), py * int(S_nu)),
+            sharding=sharding_3d,
+            shards=shards,
+        ))
+
+    def materialize_q_host_spill(self):
+        """Materialize into a ``QHostSpill`` on demand (fallback for non-disk-V paths)."""
+        from common.collectives import (
+            allocate_q_host_spill,
+            release_host_spill,
+            write_q_host_slice,
+        )
+        nq = int(self.shape[0])
+        spill = allocate_q_host_spill(self.shape, self.dtype, self.sharding, preallocate=False)
+        try:
+            with self.open_session(q_order=range(nq)):
+                for q_i in range(nq):
+                    v_1q = self.read_1q_3d(q_i)
+                    write_q_host_slice(spill, q_i, v_1q, delete=True)
+        except BaseException:
+            release_host_spill(spill)
+            raise
+        return spill
+
+    def materialize_device(self) -> jax.Array:
+        """Materialize into a resident device ``jax.Array`` (fallback for resident paths)."""
+        from common.collectives import restore_any_host_spill
+        return restore_any_host_spill(self.materialize_q_host_spill(), consume=True)
+
+
+def is_disk_v_source(x) -> bool:
+    """True when ``x`` is a lazy :class:`DiskVStaticSource`."""
+    return isinstance(x, DiskVStaticSource)
 
 
 @functools.lru_cache(maxsize=32)

@@ -4,6 +4,7 @@ from __future__ import annotations
 from ffi import _services
 _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
+import contextlib
 import dataclasses
 from functools import lru_cache, partial
 import gc
@@ -420,6 +421,8 @@ def _restrict_host_operator(V, W):
             q_shards=[V.values.q_shards[r] for r in rows],
         )
         return dataclasses.replace(W, values=view_spill)
+    if hasattr(V.values, "select_rows"):
+        return dataclasses.replace(W, values=V.values.select_rows(rows))
     return V.restrict(W)
 
 
@@ -990,8 +993,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             eff_nb = nb_full if nb_sum is None else int(nb_sum)
             w_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
             src = _as_static_subtile_source(interaction.values, mesh_xy)
-            plan_2d = _choose_static_subtile_plan(
-                interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
+            plan_2d = (
+                None
+                if (getattr(src, "prefer_1q_stream", False) and _force_subtile_2d is None)
+                else _choose_static_subtile_plan(
+                    interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
+                )
             )
             g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
             _in_layout_slice = getattr(wfns, "layout", "face")
@@ -1192,23 +1199,28 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     _emit_static_layout_receipt(
                         receipt_label, f"{chosen_1q_lay} (1-q host-spill)",
                     )
+                    _src_sess = (
+                        src.open_session(q_order=q_list)
+                        if hasattr(src, "open_session") else contextlib.nullcontext()
+                    )
                     try:
-                        for q_idx in q_list:
-                            iq_d = device_put_process_local_cached(np.int32(q_idx), _rep_sh)
-                            row_1q, lsrc_1q = mask_1q_fn(interaction.load.row, interaction.load.lsrc, iq_d)
-                            w_load_iq = interaction.load._replace(row=row_1q, lsrc=lsrc_1q)
-                            w_1q = None
-                            try:
-                                w_1q = src.read_1q_3d(q_idx, w_sh)
-                                for ei, (w_dev, _p, _nf, _dg) in enumerate(entries):
-                                    part = compiled_1q(prepared_1q, w_dev, w_1q, w_load_iq, g_load)
-                                    totals[ei] = part if totals[ei] is None else (totals[ei] + part)
-                                jax.block_until_ready(totals)
-                            finally:
-                                for _arr in (w_1q, row_1q, lsrc_1q):
-                                    if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                                        _arr.delete()
-                                del w_1q, w_load_iq, row_1q, lsrc_1q
+                        with _src_sess:
+                            for q_idx in q_list:
+                                iq_d = device_put_process_local_cached(np.int32(q_idx), _rep_sh)
+                                row_1q, lsrc_1q = mask_1q_fn(interaction.load.row, interaction.load.lsrc, iq_d)
+                                w_load_iq = interaction.load._replace(row=row_1q, lsrc=lsrc_1q)
+                                w_1q = None
+                                try:
+                                    w_1q = src.read_1q_3d(q_idx, w_sh)
+                                    for ei, (w_dev, _p, _nf, _dg) in enumerate(entries):
+                                        part = compiled_1q(prepared_1q, w_dev, w_1q, w_load_iq, g_load)
+                                        totals[ei] = part if totals[ei] is None else (totals[ei] + part)
+                                    jax.block_until_ready(totals)
+                                finally:
+                                    for _arr in (w_1q, row_1q, lsrc_1q):
+                                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                            _arr.delete()
+                                    del w_1q, w_load_iq, row_1q, lsrc_1q
                     finally:
                         for _arr in prepared_1q:
                             if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
@@ -1535,21 +1547,26 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         wedge_kconv(mesh_xy, kgrid, q_wedge_1q)
         mask_1q_fn = _mask_w_load_1q_program(mesh_xy)
         total = None
-        for q_idx in q_list:
-            iq_d = device_put_process_local_cached(np.int32(q_idx), _rep_sh)
-            row_1q, lsrc_1q = mask_1q_fn(op_with_load.load.row, op_with_load.load.lsrc, iq_d)
-            w_load_iq = op_with_load.load._replace(row=row_1q, lsrc=lsrc_1q)
-            w_1q = None
-            try:
-                w_1q = src.read_1q_3d(q_idx, w_sh)
-                op_1q = dataclasses.replace(q_wedge_1q, values=w_1q, load=w_load_iq)
-                part = run_fn(op_1q)
-                total = part if total is None else (total + part)
-                jax.block_until_ready(total)
-            finally:
-                if isinstance(w_1q, jax.Array) and not w_1q.is_deleted():
-                    w_1q.delete()
-                del w_1q, w_load_iq, row_1q, lsrc_1q
+        _src_sess = (
+            src.open_session(q_order=q_list)
+            if hasattr(src, "open_session") else contextlib.nullcontext()
+        )
+        with _src_sess:
+            for q_idx in q_list:
+                iq_d = device_put_process_local_cached(np.int32(q_idx), _rep_sh)
+                row_1q, lsrc_1q = mask_1q_fn(op_with_load.load.row, op_with_load.load.lsrc, iq_d)
+                w_load_iq = op_with_load.load._replace(row=row_1q, lsrc=lsrc_1q)
+                w_1q = None
+                try:
+                    w_1q = src.read_1q_3d(q_idx, w_sh)
+                    op_1q = dataclasses.replace(q_wedge_1q, values=w_1q, load=w_load_iq)
+                    part = run_fn(op_1q)
+                    total = part if total is None else (total + part)
+                    jax.block_until_ready(total)
+                finally:
+                    if isinstance(w_1q, jax.Array) and not w_1q.is_deleted():
+                        w_1q.delete()
+                    del w_1q, w_load_iq, row_1q, lsrc_1q
         if total is None:
             from common.collectives import device_put_process_local
             nb_out = int(nb_full if band_extent is None else band_extent)

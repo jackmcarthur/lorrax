@@ -305,20 +305,33 @@ _mesh_key = mesh_key
 _BLOCK_MAX = 256
 _BLOCK_MIN = 128
 
+#: Relabeled block-cyclic bounds for ``solve_lu`` (decoupled from ``syevd``'s
+#: ``_BLOCK_MAX = 256``).  Empirical 4xA100-80GB sweep (cuSOLVERMp 0.9.1,
+#: N=21,728 and N=43,456) measured a sharp internal getrs workspace cliff at
+#: ``mb == 1024`` (minimum chunked workspace jumps 7x, 1.88 GB at mb=1023 ->
+#: 12.94 GB at mb=1024), while ``mb ~ 988`` (< 1024) achieves 12.98 TF/s/GPU
+#: (vs 5.31 TF/s at mb=224, within 0.8% of mb=1552's 13.09 TF/s) while keeping
+#: minimum chunked workspace <= 1.88 GB (< GETRS_DEFAULT_ROOM = 2 GiB).
+#: Keeping at least ``_LU_MIN_BLOCKS_PER_RANK = 8`` preserves full 2D
+#: load-balancing across ``Px x Py`` grids for moderate tiles.
+_LU_BLOCK_MAX = 1020
+_LU_BLOCK_MIN = 128
+_LU_MIN_BLOCKS_PER_RANK = 8
+
 #: LU runs block-cyclic BY RELABELING too (square meshes) where one tile per rank
 #: does not fit its room (lu_one_tile): the same local buffers read with a square
-#: block <= _BLOCK_MAX, so cuSOLVERMp factors Pi A Pi^T and solves for Pi B, and X
+#: block <= _LU_BLOCK_MAX, so cuSOLVERMp factors Pi A Pi^T and solves for Pi B, and X
 #: comes back in A's row order with no data movement (Pi' = Pi).  At one tile per
 #: rank the getrf/getrs workspaces grow with n times the tile: A100-80GB P4 f64
 #: nrhs=n peaked at 53.0 GB/rank at n=30720 and 83.5 GB at 40960, complex128
 #: nrhs=n ran out of device memory from n=30720 (dlascale pmA/pmB), and N_mu
-#: 60012 on 6x6 (tile 10002) asked 83.5 GB/rank.  Relabeled, the workspace is a
-#: few panels of the block (0.04-1.81 GB at tiles 1024-15000, 2x2).  The former
-#: fixed bound (one tile up to tile 8192 on 2x2 and 3x3) was a cliff: tile 8191
-#: asked 20.7 GB/rank on 2x2 and 27.2 on 3x3, tile 8198 1.8 and 0.3 (distrib_la
-#: shape audit 2026-11-11).  One tile is 1.5-2x faster where it fits, so the
-#: room decides.  A relabeled tile with no divisor in [_BLOCK_MIN, _BLOCK_MAX] is
-#: padded at its end (lu_layout), never left at one tile.
+#: 60012 on 6x6 (tile 10002) asked 83.5 GB/rank.  Relabeled below the 1024 cliff,
+#: the minimum chunked workspace stays <= 1.88 GB even at tile 21736 while getrs
+#: runs at ~13 TF/s/GPU (2.5-5x faster than mb=224).  The former fixed bound
+#: (one tile up to tile 8192 on 2x2 and 3x3) was a cliff: tile 8191 asked
+#: 20.7 GB/rank on 2x2 and 27.2 on 3x3, tile 8198 1.8 and 0.3 (distrib_la shape
+#: audit 2026-11-11).  A relabeled tile is padded at its end (lu_layout), never
+#: left at one tile.
 
 
 def _padded_tile(local: int) -> int:
@@ -326,6 +339,45 @@ def _padded_tile(local: int) -> int:
     :data:`_BLOCK_MAX`]; at most ``_BLOCK_MIN - 1`` more (a multiple of 128 is one)."""
     return next(m for m in range(local, local + _BLOCK_MIN)
                 if _largest_block(m) >= _BLOCK_MIN)
+
+
+def _lu_relabeled_tile_block(local: int) -> tuple[int, int]:
+    """``(tile, block)`` for a relabeled ``solve_lu`` tile edge ``local > _BLOCK_MAX``.
+
+    Decoupled from ``syevd``'s ``_BLOCK_MAX = 256``: scales ``block`` up to
+    :data:`_LU_BLOCK_MAX` (``1020 < 1024``, strictly below cuSOLVERMp 0.9.1's
+    internal 1024 getrs workspace cliff) while keeping at least
+    :data:`_LU_MIN_BLOCKS_PER_RANK` blocks per rank and padding strictly
+    ``< _LU_BLOCK_MIN`` rows per rank.
+    """
+    local = int(local)
+    if local <= _BLOCK_MAX:
+        return local, local
+    raw_upper = min(_LU_BLOCK_MAX, max(_BLOCK_MAX, local // _LU_MIN_BLOCKS_PER_RANK))
+    upper = (raw_upper // 4) * 4
+    if upper <= _BLOCK_MAX:
+        tile = _padded_tile(local)
+        return tile, _largest_block(tile)
+    k = (local + upper - 1) // upper
+    b = (local + k - 1) // k
+    b4 = ((b + 3) // 4) * 4
+    if b4 <= upper and (k * b4 - local) < _LU_BLOCK_MIN:
+        return k * b4, b4
+    if b <= upper and (k * b - local) < _LU_BLOCK_MIN:
+        return k * b, b
+    # Astronomical local (> 130,000): scan [local, local + 128) for largest divisor <= upper.
+    best_m = None
+    best_d = 0
+    for m in range(local, local + _LU_BLOCK_MIN):
+        d = largest_divisor(m, upper)
+        if d >= _LU_BLOCK_MIN and (best_m is None or d > best_d):
+            best_m, best_d = m, d
+            if d >= (3 * upper) // 4:
+                return m, d
+    if best_m is not None:
+        return best_m, best_d
+    tile = _padded_tile(local)
+    return tile, _largest_block(tile)
 
 
 def lu_one_tile(n: int, Px: int, Py: int, room=None) -> bool:
@@ -367,31 +419,30 @@ def lu_layout(n: int, Px: int, Py: int, room=None, *, one_tile: bool | None = No
 
     One tile per rank (``side = n``) where :func:`lu_one_tile` keeps it in ``room``
     (``one_tile``: that decision, already taken; a non-square mesh it does not fit is refused
-    there).  Otherwise a square relabeled block: the largest divisor <= :data:`_BLOCK_MAX`
-    of the tile, padded first to :func:`_padded_tile` where it has none in
-    [:data:`_BLOCK_MIN`, :data:`_BLOCK_MAX`] (10002 -> 10004, block 244).  Each rank pads
-    its own tile at its end (:func:`_pad_tile`), so the solve sees ``Pi (A + I_pad) Pi^T``:
-    no data movement, X's live rows in place."""
+    there).  Otherwise a square relabeled block from :func:`_lu_relabeled_tile_block`
+    (``<= _LU_BLOCK_MAX = 1020``, decoupled from ``syevd``'s 256 cap and strictly below
+    cuSOLVERMp 0.9.1's 1024 workspace cliff; padding strictly ``< 128`` rows per rank).
+    Each rank pads its own tile at its end (:func:`_pad_tile`), so the solve sees
+    ``Pi (A + I_pad) Pi^T``: no data movement, X's live rows in place."""
     local = n // Px
     if (lu_one_tile(n, Px, Py, room) if one_tile is None else one_tile):
         return n, local, n // Py
-    tile = _padded_tile(local)
-    block = _largest_block(tile)
+    tile, block = _lu_relabeled_tile_block(local)
     return Px * tile, block, block
 
 
 def rhs_layout(nrhs: int, Py: int, relabeled: bool) -> tuple[int, int]:
     """``(cols, nb_b)``: the RHS width the solve runs at and its column block.  One block
-    per process column at one tile per rank; relabeled, a divisor of the local width
-    <= :data:`_BLOCK_MAX`, the local width padded like A's tile where it has none in
-    [:data:`_BLOCK_MIN`, :data:`_BLOCK_MAX`], so the handler can solve the RHS in chunks
-    whose getrs workspace fits (cpp/cusolvermp/batched_solve_lu_ffi.cc, getrs_chunking).
+    per process column at one tile per rank; relabeled, uses :func:`_lu_relabeled_tile_block`
+    so ``nb_b == mb_a`` for square solves (``nrhs == n``, ``Px == Py``) and the handler can
+    still solve the RHS in chunks fitting the posted getrs room without tripping the 1024
+    workspace cliff (cpp/cusolvermp/batched_solve_lu_ffi.cc, getrs_chunking).
     Columns are independent; padded columns are zero and dropped."""
     local = nrhs // Py
     if not relabeled or local <= _BLOCK_MAX:
         return nrhs, local
-    tile = _padded_tile(local)
-    return Py * tile, _largest_block(tile)
+    tile, block = _lu_relabeled_tile_block(local)
+    return Py * tile, block
 
 
 def _pad_tile(local, rows: int, cols: int, *, eye: bool):

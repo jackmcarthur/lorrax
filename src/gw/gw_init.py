@@ -2641,7 +2641,10 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
             raise ValueError("GATE bare_coulomb_q_identity: canonical producer tables differ")
         return V_full.values, tables
     from common.collectives import QHostSpill, is_host_spill
+    from file_io.restart_bundle import is_disk_v_source
     rows_tuple = tuple(int(v) for v in np.asarray(tables['full_rows']))
+    if is_disk_v_source(V_full):
+        return V_full.select_rows(rows_tuple), tables
     if is_host_spill(V_full):
         if isinstance(V_full, QHostSpill):
             selected_spill = QHostSpill(
@@ -2684,10 +2687,15 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         allocate_q_host_spill, is_host_spill, release_q_slice,
         slice_host_spill, write_q_host_slice,
     )
+    from file_io.restart_bundle import is_disk_v_source
     from symmetry_maps import QirrOperator
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     basis = getattr(meta, 'mu_basis', None)
+    if is_disk_v_source(V_selected):
+        v_lazy = V_selected.with_basis(basis)
+        return (QirrOperator.of(v_lazy) if q_tables is None
+                else QirrOperator(values=v_lazy, **q_tables))
     if basis is None or getattr(basis, 'is_identity', False):
         return (QirrOperator.of(V_selected) if q_tables is None
                 else QirrOperator(values=V_selected, **q_tables))
@@ -4747,6 +4755,58 @@ def _should_return_v_host_spill_restart(
     return False
 
 
+def _should_use_lazy_disk_v_restart(
+        cfg, meta, mesh_xy, sym, *, tensors_filename=None, return_v_host_spill=None) -> bool:
+    """Return True when restart should defer loading ``V_qmunu`` because ``disk_backed_v`` will run.
+
+    Avoids reading ``Q * M`` bytes of ``V_qmunu`` into Host RAM at restart load on
+    tight-RAM nodes only to discard it immediately after bare ``Sigma_x``.
+    """
+    if return_v_host_spill is not None:
+        return False
+    if bool(getattr(cfg, "bispinor", False)):
+        return False
+    if tensors_filename is None or not os.path.exists(tensors_filename):
+        return False
+    from .gw_config import (
+        ComputeMode, coerce_compute_mode, uses_static_photon_response,
+    )
+    from .ppm_pipeline import observing_window_source
+    from .screening import _disk_v_restart_allowed, screening_host_staging_plan_for_run
+
+    if uses_static_photon_response(cfg) or observing_window_source():
+        return False
+    qp_s = str(
+        getattr(getattr(cfg, "qp_solver", None), "value", getattr(cfg, "qp_solver", ""))
+    ).strip().lower()
+    if qp_s == "self_consistent":
+        return False
+    nq = (
+        int(np.asarray(sym.q_irr_full_idx).shape[0])
+        if (sym is not None and getattr(sym, "q_irr_full_idx", None) is not None)
+        else int(getattr(meta, "nk_tot", 0) or np.prod(getattr(meta, "kgrid", (1, 1, 1))))
+    )
+    if nq <= 1:
+        return False
+    is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+    if not is_accel:
+        return False
+    mode = coerce_compute_mode(cfg.compute_mode)
+    if mode not in (ComputeMode.GN_PPM, ComputeMode.HL_PPM):
+        return False
+    head_cfg = getattr(cfg, "head", None)
+    has_hc = bool(
+        (head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off")
+        or (head_cfg is not None and bool(getattr(head_cfg, "uses_bgw_metal_q0shift", False)))
+    )
+    if has_hc or not _disk_v_restart_allowed(cfg, tensors_filename):
+        return False
+    plan = screening_host_staging_plan_for_run(
+        mode, cfg, meta, mesh_xy, wfns=None, sym=sym, tensors_filename=tensors_filename,
+    )
+    return bool(plan.mode == "host_staged" and getattr(plan, "disk_backed_v", False))
+
+
 def _prepare_fresh_coulomb(
         basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym,
         wfn, zeta_path, *, write_v_file=True, return_host_spill: bool = False):
@@ -4971,13 +5031,14 @@ def _prepare_fresh_isdf(
 
 def _read_authenticated_restart(
         _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
-        tensors_filename, *, return_v_host_spill: bool = False):
+        tensors_filename, *, return_v_host_spill: bool = False, lazy_disk_v: bool = False):
     """Produce the validated stored tensors and their charge zeta identity."""
+    _load_kw = {"lazy_disk_v": True} if lazy_disk_v else {}
     with timing.section("restart_load.read_h5"):
         rs = load_restart_state_from_h5(
             tensors_filename, mesh_xy, band_slices=band_slices,
             n_rmu_logical=int(meta.n_rmu), retain_v_wedge=True,
-            return_v_host_spill=bool(return_v_host_spill))
+            return_v_host_spill=bool(return_v_host_spill), **_load_kw)
     charge_zeta_identity_receipt = rs.charge_zeta_identity
     V_qmunu = rs.V_qmunu
     log.info("  Loaded restart tensors from H5.")
@@ -4989,8 +5050,23 @@ def _read_authenticated_restart(
         log.debug(describe_coulomb_policy_match(tensors_filename, cfg, meta))
     from common import sanity
     from common.collectives import is_host_spill
+    from file_io.restart_bundle import is_disk_v_source
     from symmetry_maps import QirrOperator
-    if isinstance(V_qmunu, QirrOperator):
+    _v_inner = getattr(V_qmunu, "values", V_qmunu)
+    if is_disk_v_source(_v_inner):
+        q0_slot = int(V_qmunu.irr_idx[0]) if isinstance(V_qmunu, QirrOperator) else 0
+        v0_sl = _v_inner.read_1q_3d(q0_slot)
+        try:
+            sanity.check_finite("restart V_q[q=0]", v0_sl, print_fn=print0)
+            _, _vq0_trace = _gamma_row_and_trace(v0_sl, 0)
+        finally:
+            if isinstance(v0_sl, jax.Array) and not v0_sl.is_deleted():
+                v0_sl.delete()
+        log.info(
+            f"  [restart lazy_disk_v] deferred V_qmunu preload (0 B Host RAM); "
+            f"streaming 1-q V_qmunu from {os.path.basename(tensors_filename)}"
+        )
+    elif isinstance(V_qmunu, QirrOperator):
         stats, _, gamma, _vq0_trace, _ = _canonical_coulomb_stats(
             V_qmunu, tuple(meta.kgrid), reciprocity=False,
             return_gamma_checks=True, return_gamma=False)
@@ -5309,14 +5385,21 @@ def _prepare_restart_isdf(
     	where="gw_jax restart"))
     _restart_wfn_provenance_complete = (
     	_restart_source_record is not None)
-    _v_host_spill = _should_return_v_host_spill_restart(
-        cfg, meta, mesh_xy, sym, return_v_host_spill=return_v_host_spill)
+    _lazy_disk_v = _should_use_lazy_disk_v_restart(
+        cfg, meta, mesh_xy, sym, tensors_filename=tensors_filename,
+        return_v_host_spill=return_v_host_spill)
+    _v_host_spill = (
+        False if _lazy_disk_v
+        else _should_return_v_host_spill_restart(
+            cfg, meta, mesh_xy, sym, return_v_host_spill=return_v_host_spill)
+    )
     with timing.section(
             "gw_jax.restart_load", announce=True,
             label="restart load (metadata, SlabIO tensors, wedge, reshard)") as _sec_rl:
         (rs, charge_zeta_identity_receipt, V_qmunu) = _read_authenticated_restart(
             _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
-            tensors_filename, return_v_host_spill=_v_host_spill)
+            tensors_filename, return_v_host_spill=_v_host_spill,
+            lazy_disk_v=_lazy_disk_v)
         (_stamped, charge_basis_receipt) = _restart_charge_basis(
             WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
             basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,

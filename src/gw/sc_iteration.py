@@ -2755,8 +2755,9 @@ def persist_static_w0_artifact(
     mode, W_by_role, V_q, *, tensors_filename, head_resolver, config, meta, mesh_xy,
     sym, centroid_indices, material_class=None, iteration_head=None, head_source=None,
     photon_response=None, head_response=None, head_wings=None, static_solve_inputs=None,
+    stamp_route: bool = False,
     print_fn=print,
-) -> None:
+) -> bool:
     """Persist static W(0) + head on the canonical q set (shared by one-shot and SC)."""
     from .gw_output import persist_w0_and_head
     from .screening import restart_static_w
@@ -2770,7 +2771,7 @@ def persist_static_w0_artifact(
         rs_kw["static_solve_inputs"] = static_solve_inputs
     W_static = restart_static_w(mode, W_by_role, V_q, **rs_kw)
     if W_static is None:
-        return
+        return False
     if head_wings is None and head_response is not None:
         from .qsgw_head import static_head_wings_host
         head_wings = static_head_wings_host(head_response, mesh_xy)
@@ -2788,8 +2789,10 @@ def persist_static_w0_artifact(
         pw_kw["head_wings"] = head_wings
     if isinstance(W_by_role, dict) and bool(W_by_role.get("_w0_flushed_to_disk", False)):
         pw_kw["w0_already_written"] = True
+    if stamp_route:
+        pw_kw["stamp_route"] = True
     with timing.section("gw_jax.persist_w0"):
-        persist_w0_and_head(W_static, **pw_kw)
+        return bool(persist_w0_and_head(W_static, **pw_kw))
 
 
 def write_qp_rotations_artifact(

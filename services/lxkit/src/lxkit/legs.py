@@ -306,10 +306,9 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
                 "2x3 / 3x2 / 2x4 / 4x2 at L 3954-12297, 0.58-5.74 GB (f64 half), A100, distrib_la "
                 "shape rerun 2026-11-11")),
             (("cusolvermp", "solve_lu relabeled"), MeasuredRow(
-                11.2, None, "local LU panels (L + mb) mb, relabeled", n=(1024, 15000),
-                p=(4, 4), source="lrx_lu_workspace_bytes relabeled blocks 128-256, 11.05-11.16 "
-                "panels at L 10004-15000, 0.04-1.81 GB (under the 2 GiB getrs room) at L "
-                "1024-8192, 2x2 A100, 2026-11-11")),)),
+                11.2, None, "local LU panels (L + mb) * panel_eff, relabeled (mb < 1024)", n=(1024, 22506),
+                p=(4, 4), source="lrx_lu_workspace_bytes relabeled blocks 128-1023, 0.04-1.88 GB "
+                "(under the 2 GiB getrs room) at L 1024-22506, 2x2 A100-80GB, 2026-12-13")),)),
     "ROCM": PlatformLeg(
         key="ROCM", vendor="rocm",
         so_name="liblorrax_ffi_rocm.so", so_env="LORRAX_FFI_ROCM_SO",

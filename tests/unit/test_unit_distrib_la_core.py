@@ -119,7 +119,7 @@ import jax.numpy as jnp  # noqa: E402
 from distrib_la import _cusolvermp  # noqa: E402
 from distrib_la._column_panels import _panel_width  # noqa: E402
 from distrib_la._cusolvermp import (  # noqa: E402
-    _BLOCK_MAX, _BLOCK_MIN, _largest_block, drop_sentinels, lu_layout,
+    _BLOCK_MAX, _BLOCK_MIN, _LU_BLOCK_MAX, _LU_BLOCK_MIN, _largest_block, drop_sentinels, lu_layout,
     pad_with_sentinels, retry_block, rhs_layout, solve_layout)
 from distrib_la._elpa import _TILE, eigh_layout  # noqa: E402
 from distrib_la._panel_matmul import _interleaved_width  # noqa: E402
@@ -313,8 +313,8 @@ def _lu_problems():
                         bad.append(("lu one tile", px, py, n, room))
                     continue
                 tile = side // px
-                if not (px == py and mb == nb and _BLOCK_MIN <= mb <= _BLOCK_MAX and side % px == 0
-                        and tile % mb == 0 and 0 <= tile - local < _BLOCK_MIN):
+                if not (px == py and mb == nb and _LU_BLOCK_MIN <= mb <= _LU_BLOCK_MAX and side % px == 0
+                        and tile % mb == 0 and 0 <= tile - local < _LU_BLOCK_MIN):
                     bad.append(("lu", px, py, n, room, side, mb, nb))
                 if _LU_ROOM_RULE and one:
                     bad.append(("lu relabeled where one tile fits", px, py, n, room))
@@ -334,8 +334,8 @@ def _rhs_problems():
                     ok = (cols, nb_b) == (nrhs, s)
                 else:
                     width = cols // py
-                    ok = (cols % py == 0 and width % nb_b == 0 and _BLOCK_MIN <= nb_b <= _BLOCK_MAX
-                          and 0 <= width - s < _BLOCK_MIN)
+                    ok = (cols % py == 0 and width % nb_b == 0 and _LU_BLOCK_MIN <= nb_b <= _LU_BLOCK_MAX
+                          and 0 <= width - s < _LU_BLOCK_MIN)
                 if not ok:
                     bad.append(("rhs", py, nrhs, relabeled, cols, nb_b))
     return bad
@@ -970,14 +970,14 @@ GB = 1e9
 
 
 def test_lu_layout_follows_the_room():
-    from distrib_la._cusolvermp import lu_layout
+    from distrib_la._cusolvermp import _LU_BLOCK_MAX, lu_layout
     from distrib_la.workspace import lu_workspace_model
     big = int(40 * GB)
     # Either side of the former fixed 8192 bound on 2x2: one tile where it fits the room,
     # relabeled where it does not (no room: the 2 GiB getrs room), on both sides alike.
     for n in (16382, 16396):
         assert lu_layout(n, 2, 2, big)[1] == n // 2
-        assert lu_layout(n, 2, 2)[1] <= 256
+        assert lu_layout(n, 2, 2)[1] <= _LU_BLOCK_MAX
     assert lu_workspace_model(16382, 2, 2, room=big).fixed / GB == pytest.approx(20.7, rel=0.05)
     assert lu_workspace_model(16382, 2, 2).fixed / GB == pytest.approx(2.147, rel=0.01)
     # 3x3 at tile 8191: one tile priced over the 27.2 GB measured, by under 25 %.

@@ -531,6 +531,7 @@ class DirectW0SlabWriter:
         name: str = "W0_qmunu",
         slab_io=None,
         overlap_dyson: bool = True,
+        use_posix_pwrite: bool = False,
     ) -> None:
         self._filename = str(filename)
         self._dtype = np.dtype(dtype)
@@ -556,9 +557,12 @@ class DirectW0SlabWriter:
         self._external_io = slab_io
         self._owns_io = slab_io is None
         self._overlap_dyson = bool(overlap_dyson)
+        self._use_posix_pwrite = bool(use_posix_pwrite and slab_io is None)
+        self._posix_writer = None
         self._io = None
         self._t0: float = 0.0
         self._pending_slab = None
+        self._pending_strips: list = []
         self._has_pending_write: bool = False
         self._written_count: int = 0
         self._logged: bool = False
@@ -584,19 +588,35 @@ class DirectW0SlabWriter:
         import time
         from file_io.slab_io import SlabIO
 
+        self._t0 = time.time()
+        create_attrs = (
+            {**self._shape_attrs, "W0_ready": False}
+            if self._name == "W0_qmunu"
+            else self._shape_attrs
+        )
+        if self._use_posix_pwrite:
+            from file_io.restart_bundle import ContiguousH5RowAsyncWriter
+
+            pw = ContiguousH5RowAsyncWriter(
+                self._filename,
+                self._name,
+                nq=self._nq,
+                mu_logical=self._n_rmu_logical,
+                mu_pad=int(self._padded_shape[1]),
+                dtype=self._dtype,
+                mesh_xy=self._mesh,
+                attrs=create_attrs,
+            )
+            self._posix_writer = pw.__enter__()
+            return self
+
         io = (
             SlabIO(self._filename, mode="a", mesh=self._mesh)
             if self._external_io is None
             else self._external_io
         )
         self._io = io
-        self._t0 = time.time()
         try:
-            create_attrs = (
-                {**self._shape_attrs, "W0_ready": False}
-                if self._name == "W0_qmunu"
-                else self._shape_attrs
-            )
             io.create_dataset(
                 self._name,
                 shape=self._shape,
@@ -614,9 +634,18 @@ class DirectW0SlabWriter:
         import jax
         from common import timing
 
+        if self._posix_writer is not None:
+            if self._has_pending_write:
+                self._has_pending_write = False
+                with timing.section("persist_w0.write_slab_sync"):
+                    self._posix_writer.flush()
+            return
+
         slab = self._pending_slab
+        strips = list(self._pending_strips)
         had_write = self._has_pending_write
         self._pending_slab = None
+        self._pending_strips.clear()
         self._has_pending_write = False
         try:
             if had_write and self._io is not None:
@@ -625,6 +654,9 @@ class DirectW0SlabWriter:
         finally:
             if slab is not None and isinstance(slab, jax.Array) and not slab.is_deleted():
                 slab.delete()
+            for st in strips:
+                if isinstance(st, jax.Array) and not st.is_deleted():
+                    st.delete()
 
     def submit(
         self,
@@ -636,12 +668,51 @@ class DirectW0SlabWriter:
         overlap: bool = True,
         flush_prior: bool = True,
     ) -> None:
-        """Stream device slice ``arr`` at leading offset ``q0`` directly into ``SlabIO``."""
+        """Stream device slice ``arr`` at leading offset ``q0`` directly into ``SlabIO`` or POSIX pwrite."""
         import jax
         from common import timing
         from runtime.padding import authenticate_axis
 
         del spill  # W0_host is intentionally untouched (0 B host spill).
+        if self._posix_writer is not None:
+            if flush_prior or self._has_pending_write:
+                self._drain_pending_slab()
+            q_i = int(q0)
+            w = int(arr.shape[0])
+            slab = arr
+            owns_slab = bool(delete)
+            try:
+                with timing.section("persist_w0.write_slab_q"):
+                    if self._basis is not None:
+                        slab = self._basis.unpack_operator(slab, consume=owns_slab)
+                        owns_slab = True
+                    if q_i == 0:
+                        authenticate_axis(
+                            slab, self._mu_tag, axis=-2,
+                            where=f"write_w0_qmunu_to_h5 dataset {self._name!r}",
+                        )
+                        authenticate_axis(
+                            slab, self._mu_tag, axis=-1,
+                            where=f"write_w0_qmunu_to_h5 dataset {self._name!r}",
+                        )
+                    if w != 1:
+                        raise ValueError(
+                            f"DirectW0SlabWriter({self._name!r}): POSIX writer requires 1-q slices, got {w}"
+                        )
+                    eff_overlap = bool(overlap and self._overlap_dyson)
+                    self._posix_writer.submit(
+                        q_i, slab, delete=owns_slab, overlap=eff_overlap,
+                    )
+                    self._written_count += w
+                    self._has_pending_write = eff_overlap
+            except BaseException:
+                if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
+                    slab.delete()
+                if delete and slab is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+                raise
+            return
+
         if self._io is None:
             raise RuntimeError(
                 f"DirectW0SlabWriter({self._name!r}): submit called outside context manager"
@@ -649,7 +720,7 @@ class DirectW0SlabWriter:
         # Always finish and free the previous slab BEFORE unpacking/submitting the
         # next one so at most one slab is live in flight and unpack_operator never
         # coexists with a prior pending slab on GPU.
-        if flush_prior or self._pending_slab is not None or self._has_pending_write:
+        if flush_prior or self._pending_slab is not None or self._pending_strips or self._has_pending_write:
             self._drain_pending_slab()
 
         q_i = int(q0)
@@ -657,6 +728,7 @@ class DirectW0SlabWriter:
         slab = arr
         owns_slab = bool(delete)
         did_sync = False
+        new_strips: list = []
         try:
             with timing.section("persist_w0.write_slab_q"):
                 if self._basis is not None:
@@ -675,7 +747,7 @@ class DirectW0SlabWriter:
                     from file_io.restart_bundle import write_1q_face_sharded
                     did_sync = write_1q_face_sharded(
                         self._io, self._name, slab, self._mesh,
-                        offset_q=q_i, sync=False,
+                        offset_q=q_i, sync=False, pending_out=new_strips,
                     )
                 else:
                     self._io.write_slab(self._name, slab, offset=(q_i, 0, 0))
@@ -685,6 +757,9 @@ class DirectW0SlabWriter:
                 self._io.sync_writes()
             except BaseException:
                 pass
+            for st in new_strips:
+                if isinstance(st, jax.Array) and not st.is_deleted():
+                    st.delete()
             if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
                 slab.delete()
             if delete and slab is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
@@ -695,27 +770,50 @@ class DirectW0SlabWriter:
         is_async = (not did_sync) and int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
         if is_async:
             self._has_pending_write = True
-            self._pending_slab = slab if owns_slab else None
+            if new_strips:
+                # Strips hold the live async device inputs; source slab can be freed now.
+                self._pending_strips.extend(new_strips)
+                if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
+                    slab.delete()
+            else:
+                self._pending_slab = slab if owns_slab else None
             if not overlap:
                 self._drain_pending_slab()
         else:
+            for st in new_strips:
+                if isinstance(st, jax.Array) and not st.is_deleted():
+                    st.delete()
             if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
                 slab.delete()
 
     def flush(self, *, force: bool = False) -> None:
         """Drain pending async writes when required by overlap policy or at loop end."""
-        if self._pending_slab is None and not self._has_pending_write:
+        if self._pending_slab is None and not self._pending_strips and not self._has_pending_write:
             return
         if force or (not self._overlap_dyson) or (self._written_count >= self._nq):
             self._drain_pending_slab()
 
     def discard(self) -> None:
-        """Exception-safe teardown: ALWAYS drain ``SlabIO`` before deleting GPU buffers."""
+        """Exception-safe teardown: ALWAYS drain pending writes before deleting GPU buffers."""
         self._drain_pending_slab()
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         import time
         from file_io.tagged_arrays import _log_restart_write
+
+        if self._posix_writer is not None:
+            pw = self._posix_writer
+            self._posix_writer = None
+            self._has_pending_write = False
+            try:
+                pw.__exit__(exc_type, exc, tb)
+            finally:
+                if exc_type is None and self._written_count >= self._nq and not self._logged:
+                    self._logged = True
+                    _log_restart_write(
+                        self._name, self._shape, self._dtype, time.time() - self._t0
+                    )
+            return False
 
         try:
             self._drain_pending_slab()
@@ -1082,6 +1180,76 @@ def _queue_qirr_on_slab_io(io, qirr, n_rmu_logical: int, *, w0_name: str = "W0_q
     })
 
 
+def _validate_and_materialize_lr_channels_host(
+    *, Ft, P, gvec, v, q_frac, n_z, sys_dim, head_kernel, n_rmu_logical, mesh,
+) -> dict:
+    """Validate and gather a small ``W0_lr`` payload to host so rank 0 can write without SlabIO."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as PS
+    from common.collectives import gather_to_host
+
+    expected = NamedSharding(mesh, PS(None, None, ("x", "y")))
+    if (not isinstance(Ft, jax.Array) or Ft.ndim != 3
+            or Ft.dtype != np.dtype(np.complex128)
+            or not Ft.sharding.is_equivalent_to(expected, 3)):
+        raise ValueError("LR form factors require complex128 all-rank centroid shards")
+    n_log = int(n_rmu_logical)
+    if not 0 < n_log <= int(Ft.shape[-1]):
+        raise ValueError("LR physical centroid count exceeds its device carrier")
+    arrays = dict(
+        P=np.asarray(P, np.complex128),
+        gvec=np.asarray(gvec, np.int32),
+        v=np.asarray(v, np.float64),
+        q_frac=np.asarray(q_frac, np.float64),
+    )
+    nq, nl = map(int, Ft.shape[:2])
+    shapes = dict(P=(nq, nl, nl), gvec=(nq, nl, 3), v=(nq, nl), q_frac=(nq, 3))
+    if any(arrays[key].shape != shape for key, shape in shapes.items()):
+        raise ValueError("LR channel metadata disagrees with its form-factor rows")
+    Ft_host = np.ascontiguousarray(np.asarray(gather_to_host(Ft), dtype=np.complex128)[..., :n_log])
+    if not np.isfinite(Ft_host).all():
+        raise RuntimeError(
+            "GATE slab_io_write_finite: got: a non-finite value in 'W0_lr/Ft'; "
+            "want: finite slab data"
+        )
+    return dict(
+        Ft_host=Ft_host,
+        arrays=arrays,
+        n_z=int(n_z),
+        sys_dim=int(sys_dim),
+        head_kernel=str(head_kernel),
+    )
+
+
+def _write_lr_channels_on_open_h5(f, payload: dict) -> None:
+    """Write ``W0_lr`` group, form factors, and metadata on an already-open serial HDF5 handle."""
+    from file_io.tagged_arrays import LR_CHANNELS_GROUP
+
+    if LR_CHANNELS_GROUP in f:
+        del f[LR_CHANNELS_GROUP]
+    grp = f.create_group(LR_CHANNELS_GROUP)
+    grp.create_dataset("Ft", data=payload["Ft_host"])
+    for key, value in payload["arrays"].items():
+        grp.create_dataset(key, data=value)
+    grp.attrs["n_z"] = int(payload["n_z"])
+    grp.attrs["sys_dim"] = int(payload["sys_dim"])
+    grp.attrs["head_kernel"] = str(payload["head_kernel"])
+    grp.attrs["convention"] = (
+        "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega); W0 = J + Ft^H "
+        "[diag(1/v) - P]^-1 Ft (gw.lr_channels)"
+    )
+
+
+def _stamp_w0_route_on_open_h5(f, config) -> None:
+    """Stamp ``gw_compute_mode`` and ``gw_screening_diagrams`` onto an already-open HDF5 handle."""
+    mode = getattr(config, "compute_mode", None)
+    diagrams = getattr(getattr(config, "screening", None), "diagrams", None)
+    if mode is not None:
+        f.attrs["gw_compute_mode"] = str(getattr(mode, "value", mode))
+        if diagrams is not None and bool(getattr(mode, "needs_screening", True)):
+            f.attrs["gw_screening_diagrams"] = str(getattr(diagrams, "value", diagrams))
+
+
 def stamp_w0_route(tensors_filename: str, config) -> None:
     """Stamp the GW route on the restart file: the ``gw_compute_mode`` file
     attribute, written on every route (including ``mpa``, which persists no
@@ -1095,16 +1263,11 @@ def stamp_w0_route(tensors_filename: str, config) -> None:
     consumer of the file can say which W it reads and which W Sigma used
     (``file_io.restart_bundle.describe_w0_provenance``)."""
     from file_io.commit_state import open_h5_settled
-    import h5py
     from common.collectives import barrier, process_rank
     mode = getattr(config, "compute_mode", None)
-    diagrams = getattr(getattr(config, "screening", None), "diagrams", None)
     if process_rank() == 0 and mode is not None and os.path.exists(tensors_filename):
         with open_h5_settled(tensors_filename, "a") as f:
-            f.attrs["gw_compute_mode"] = str(getattr(mode, "value", mode))
-            if diagrams is not None and bool(getattr(mode, "needs_screening", True)):
-                f.attrs["gw_screening_diagrams"] = str(
-                    getattr(diagrams, "value", diagrams))
+            _stamp_w0_route_on_open_h5(f, config)
     barrier("restart_w0_route_stamp")
 
 
@@ -1235,8 +1398,9 @@ def persist_w0_and_head(
     photon_response=None,
     head_wings=None,
     w0_already_written: bool = False,
+    stamp_route: bool = False,
     print_fn=print,
-):
+) -> bool:
     """Persist W0_qmunu + q=0 head scalars to the ISDF restart file.
 
     ``sym`` / ``centroid_indices`` are the run's symmetry tables and
@@ -1315,11 +1479,11 @@ def persist_w0_and_head(
     head scalar.
     """
     if not config.do_screened:
-        return
+        return False
     if not restart_tensor_writes_enabled(config, tensors_filename):
-        return
+        return False
     if not os.path.exists(tensors_filename):
-        return
+        return False
     import time as _time
     _t_persist_w0 = _time.perf_counter()
     produced_head = None
@@ -1519,7 +1683,17 @@ def persist_w0_and_head(
         del W_q, W_op, W_orig_values
     _lr = take_lr_channels()
     stamp_members = ("W0_qmunu", "whead") + (("W0_lr",) if _lr is not None else ())
-    need_slab_io = (not w0_already_written) or (_lr is not None)
+    # Wave 28C: when W0_qmunu was already direct-streamed (w0_already_written=True)
+    # and W0_lr/Ft is small (<= 256 MiB total; ~30-100 MB on 80 Ry 2D MoS2), write
+    # W0_lr inside the single rank-0 metadata transaction instead of opening a second
+    # collective 16-rank SlabIO(mode="a") handle on the multi-TB restart file.
+    _LR_RANK0_INLINE_CAP = 256 * 1024 * 1024
+    _lr_inline_rank0 = bool(
+        w0_already_written
+        and _lr is not None
+        and int(getattr(_lr.get("Ft"), "nbytes", _LR_RANK0_INLINE_CAP + 1)) <= _LR_RANK0_INLINE_CAP
+    )
+    need_slab_io = (not w0_already_written) or (_lr is not None and not _lr_inline_rank0)
 
     if need_slab_io:
         from file_io.slab_io import SlabIO
@@ -1591,15 +1765,24 @@ def persist_w0_and_head(
             if not _io_closed:
                 io.__exit__(type(_exc), _exc, _exc.__traceback__)
             raise
+        if stamp_route:
+            stamp_w0_route(tensors_filename, config)
     else:
         with _tmg.section("persist_w0.write_head"):
             from common.collectives import rank0_transaction
             from file_io.commit_state import open_h5_settled, set_commit_state
             from file_io.tagged_arrays import _stamp_qirr
 
+            _lr_host_payload = (
+                _validate_and_materialize_lr_channels_host(**_lr)
+                if _lr_inline_rank0 else None
+            )
+
             def _publish_w0_and_head():
                 with open_h5_settled(tensors_filename, "a") as f:
                     set_commit_state(f, False)
+                    if _lr_host_payload is not None:
+                        _write_lr_channels_on_open_h5(f, _lr_host_payload)
                     if qirr is not None and qirr.store_wedge:
                         _stamp_qirr(f, qirr, int(meta.n_rmu), v_touched=False,
                                     w0_placeholder=False, w0_data=True, w0_name="W0_qmunu")
@@ -1637,6 +1820,8 @@ def persist_w0_and_head(
                             "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
                             "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega")
                         f["head_wing_R"].attrs["convention"] = "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"
+                    if stamp_route:
+                        _stamp_w0_route_on_open_h5(f, config)
                     set_commit_state(f, True)
 
             rank0_transaction(tensors_filename, stage="restart.W0_and_head",
@@ -1663,6 +1848,7 @@ def persist_w0_and_head(
         elapsed_s=_time.perf_counter() - _t_persist_w0,
         dims=_w0_dims,
     )
+    return True
 
 
 # ---------------------------------------------------------------------------

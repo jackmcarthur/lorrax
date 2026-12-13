@@ -277,10 +277,16 @@ def test_w27b_p4c_persist_w0_and_head_coalesces_slabio_and_write_head_p4(
             print_fn=lambda *a, **k: None,
         )
 
-    # Exactly ONE SlabIO open (W0 + W0_lr + head) and ZERO extra rank0_transaction reopen!
-    assert len(slabio_opens) == 1, f"Expected 1 coalesced SlabIO open, got {slabio_opens}"
-    assert len(h5_append_opens) <= 2, (
-        f"Expected no redundant write_head reopen beyond SlabIO's single commit, got {h5_append_opens}"
+    # Wave 28C: when W0 is already written and W0_lr is small (<= 256 MiB), W0_lr +
+    # head + wings + qirr commit in ONE rank-0 open with ZERO collective SlabIO opens;
+    # otherwise ONE coalesced SlabIO open handles W0 + W0_lr + head.
+    expected_slabio = 0 if w0_already_written else 1
+    assert len(slabio_opens) == expected_slabio, (
+        f"Expected {expected_slabio} SlabIO open(s) (w0_already_written={w0_already_written}), "
+        f"got {slabio_opens}"
+    )
+    assert len(h5_append_opens) <= (1 if w0_already_written else 2), (
+        f"Expected no redundant write_head reopen, got {h5_append_opens}"
     )
 
     with h5py.File(restart_h5, "r") as hf:
