@@ -97,6 +97,22 @@ def ensure_W_R(data: dict, include_W: bool, mesh_xy: Mesh, *, consume_W_q=False)
             memory.admit(stage, price, int(room) if isinstance(room, (int, np.integer)) else 0)
             data["W_R"] = executable(W_q)
             data["W_q"] = None
+            from .bse_stack_matvec import maybe_real_w_r, _agreed_w_room_limit
+            from common.gpu_utils import device_budget_bytes
+            w_r = data["W_R"]
+            if (isinstance(w_r, jax.Array) and not isinstance(w_r, jax.core.Tracer)
+                    and jnp.dtype(w_r.dtype) == jnp.dtype(jnp.complex128)):
+                local_bytes = int(w_r.nbytes) // max(int(mesh_xy.size), 1)
+                room_lim = _agreed_w_room_limit(device_budget_bytes())
+                if (local_bytes // 2) <= max(room_lim, 16 << 20):
+                    w_eff = maybe_real_w_r(w_r, mesh_xy)
+                    if w_eff is not w_r:
+                        data["W_R"] = w_eff
+                        try:
+                            if not w_r.is_deleted():
+                                w_r.delete()
+                        except Exception:
+                            pass
             return data
         densify = make_w_densifier(
             mesh_xy, make_bse_shardings(mesh_xy).W.spec,
@@ -138,7 +154,7 @@ def ladder_matvec_operands(data: dict, *, include_W: bool = True) -> tuple:
     if data.get("physical_branches", False):
         keys = ("psi_c_X", "psi_c_Y", "psi_v_X", "psi_v_Y",
                 "psi_c_A_X", "psi_c_A_Y", "psi_v_A_X", "psi_v_A_Y",
-                "eps_c", "eps_v", "eps_c_A", "eps_v_A", "M", "M_A", "W_R", "V_q0")
+                "eps_c", "eps_v", "eps_c_A", "eps_v_A", "W_R", "V_q0")
         operands = {key: data[key] for key in keys}
         # The internal transfer Gamma head is the exact optical diagonal:
         # -h in RR and +h in AA, with no c/v-overlap coupling contribution.
@@ -163,6 +179,13 @@ def _apply_shifted_matvec(
     """``(z I - H) x`` for the shifted linear solve.  ``operands`` is the
     :func:`matvec_operands` 10-tuple (runtime args, NOT a closed-over dict)."""
     return z * x - matvec(x, *operands)
+
+
+@lru_cache(maxsize=16)
+def _reshard_2d_psi_slice(mesh_xy: Mesh, spec: P):
+    """Cached local relayout of ring ``psi`` to 2-D ``(band_axis, mu_axis)`` slice for factorized diag."""
+    out_sh = NamedSharding(mesh_xy, spec)
+    return jax.jit(lambda x: x, out_shardings=out_sh)
 
 
 def build_preconditioner_diagonal_sharded(
@@ -198,15 +221,17 @@ def build_preconditioner_diagonal_sharded(
       the direct contraction at trace time instead of adding a zero tile.
 
     What it stops doing: rebuilding ``M`` from ``psi`` locally.
-    Audit P3 hoisted those onto the payload precisely so nothing would, and
-    ``build_finite_q_data`` maintains them per q; the two forms are the same
-    ``compute_pair_amplitude`` call, which is why the agreement above is at
-    round-off.
+    When ``M`` is absent (``W_BSE`` factorized path), computes the exact diagonal
+    via :func:`bse_davidson_helpers._exchange_diagonal_face_factorized` directly
+    from 2-D slices of ``psi_c_Y`` and ``psi_v_X`` (<= 128 MiB/rank, zero 4-D ``M``).
     """
     if exchange_channel is None:
         exchange_channel = data.get("exchange_channel", "singlet")
     if data.get("physical_branches", False) and not use_tda:
-        anti = dict(data, M=data["M_A"], eps_c=data["eps_c_A"], eps_v=data["eps_v_A"])
+        anti = dict(
+            data, M=data.get("M_A"), psi_c_Y_cX=None, psi_v_X_vY=None,
+            eps_c=data["eps_c_A"], eps_v=data["eps_v_A"],
+        )
         for band in ("c", "v"):
             for axis in ("X", "Y"):
                 anti[f"psi_{band}_{axis}"] = jnp.conj(data[f"psi_{band}_A_{axis}"])
@@ -220,11 +245,23 @@ def build_preconditioner_diagonal_sharded(
             NamedSharding(mesh_xy, P(None, None, "x", "y", None)))
     nk = int(data["nkx"] * data["nky"] * data["nkz"])
 
-    # Hoisted pair amplitudes (audit P3).  The fallback is for payloads
-    # assembled outside the loader; it is the same contraction the loader runs.
+    # Prefer hoisted M when present; otherwise use factorized 2-D psi slices
+    # so large W_BSE windows never materialize 4-D M(k, c, v, mu).
     M = data.get("M")
-    if M is None:
-        M = compute_pair_amplitude(data["psi_c_X"], data["psi_v_X"])
+    psi_c_Y_cX = data.get("psi_c_Y_cX")
+    psi_v_X_vY = data.get("psi_v_X_vY")
+    if M is None and (psi_c_Y_cX is None or psi_v_X_vY is None):
+        psi_c_Y = data.get("psi_c_Y")
+        psi_v_X = data.get("psi_v_X")
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        v_q0 = data["V_q0"]
+        if (psi_c_Y is not None and psi_v_X is not None
+                and int(psi_c_Y.shape[1]) % px == 0 and int(psi_v_X.shape[1]) % py == 0
+                and int(v_q0.shape[0]) % px == 0 and int(v_q0.shape[1]) % py == 0):
+            psi_c_Y_cX = _reshard_2d_psi_slice(mesh_xy, P(None, "x", None, "y"))(psi_c_Y)
+            psi_v_X_vY = _reshard_2d_psi_slice(mesh_xy, P(None, "y", None, "x"))(psi_v_X)
+        else:
+            M = compute_pair_amplitude(data["psi_c_X"], data["psi_v_X"])
 
     W_q0 = None
     if include_W:
@@ -249,6 +286,7 @@ def build_preconditioner_diagonal_sharded(
         W_q0, M, data["V_q0"], nk,
         sharding=tda_sharding, complex_out=True, memo=False,
         exchange_channel=exchange_channel,
+        psi_c_Y_cX=psi_c_Y_cX, psi_v_X_vY=psi_v_X_vY,
     )
     if use_tda:
         return diag_h

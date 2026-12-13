@@ -290,9 +290,15 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
         raise ValueError('GATE ladder_head_override: physical response actions cannot fit constant overrides')
     wfn=wfn if wfn is not None else head_resolver.wfn
     if live_data is not None:
+        head_dipole_kw = (
+            dict(live_head_dipole=live_head_dipole)
+            if live_head_dipole is not None else
+            dict(head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
+                 head_n_occ=int(meta.nelec))
+        )
         operator,data,dipole,delta=prepare_ladder_head(None,mesh,
             input_file=config.input_file,include_w=True,
-            data=live_data,live_head_dipole=live_head_dipole)
+            data=live_data,**head_dipole_kw)
     else:
         operator,data,dipole,delta=prepare_ladder_head(str(restart),mesh,
             input_file=config.input_file,head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),

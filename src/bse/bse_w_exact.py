@@ -159,23 +159,75 @@ def _squeeze_v_q0_fn(mesh_xy: Mesh):
     return jax.jit(_squeeze, in_shardings=(in_sh,), out_shardings=sh.V)
 
 
+@lru_cache(maxsize=8)
+def _extract_row_2d_fn(mesh_xy: Mesh):
+    """Extract runtime row ``idx`` from ``(nq, μ, ν)`` at ``P(None, 'x', 'y')`` -> ``P('x', 'y')``."""
+    sh = make_bse_shardings(mesh_xy)
+    in_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+    rep = NamedSharding(mesh_xy, P())
+
+    def _slice(v3, idx):
+        return jax.lax.dynamic_index_in_dim(v3, idx, axis=0, keepdims=False)
+
+    return jax.jit(_slice, in_shardings=(in_sh, rep), out_shardings=sh.V)
+
+
 def _extract_v_q_tile(data, q, mesh_xy: Mesh):
     """Extract a single finite-q ``V(q)`` tile on ``P('x', 'y')`` from ``V_q_irr`` or ``V_q_full``."""
     nkx, nky, nkz = int(data["nkx"]), int(data["nky"]), int(data["nkz"])
     qx, qy, qz = int(q[0]) % nkx, int(q[1]) % nky, int(q[2]) % nkz
     v_irr = data.get("V_q_irr")
     if v_irr is not None:
+        from common import collectives as _coll
+
         q_flat = (qx * nky + qy) * nkz + qz
-        row = v_irr.unfold(mesh_xy, rows=np.asarray([q_flat], dtype=np.int32))
-        return _squeeze_v_q0_fn(mesh_xy)(row)
+        mu_basis = data.get("_v_q_irr_mu_basis")
+        is_spill = _coll.is_host_spill(v_irr.values)
+        hit = np.flatnonzero(np.asarray(v_irr.full_rows) == q_flat)
+        if hit.size == 1:
+            row_idx = int(hit[0])
+            if is_spill:
+                row = _coll.slice_host_spill(v_irr.values, row_idx, row_idx + 1)
+                tile = _squeeze_v_q0_fn(mesh_xy)(row)
+                if tile is not row and isinstance(row, jax.Array) and not row.is_deleted():
+                    row.delete()
+            else:
+                tile = _extract_row_2d_fn(mesh_xy)(
+                    v_irr.values, device_put_process_local(np.int32(row_idx), NamedSharding(mesh_xy, P())))
+        else:
+            if is_spill:
+                p_row = int(v_irr.irr_idx[q_flat])
+                parent_row = _coll.slice_host_spill(v_irr.values, p_row, p_row + 1)
+                from symmetry_maps import unfold_isdf_operator
+                row = unfold_isdf_operator(
+                    parent_row,
+                    irr_idx=np.zeros(1, dtype=np.int32),
+                    sym_idx=np.asarray([int(v_irr.sym_idx[q_flat])], dtype=np.int32),
+                    sym_perm=v_irr.sym_perm, L_table=v_irr.L_table,
+                    q_irr_frac=np.asarray(v_irr.q_irr_frac[p_row:p_row + 1]),
+                    mesh_xy=mesh_xy, n_sym_spatial=int(v_irr.n_sym_spatial),
+                    trs_rule=v_irr.trs_rule,
+                )
+                if isinstance(parent_row, jax.Array) and not parent_row.is_deleted():
+                    parent_row.delete()
+            else:
+                row = v_irr.unfold(mesh_xy, rows=np.asarray([q_flat], dtype=np.int32))
+            tile = _squeeze_v_q0_fn(mesh_xy)(row)
+            if tile is not row and isinstance(row, jax.Array) and not row.is_deleted():
+                row.delete()
+        if mu_basis is not None and not mu_basis.is_identity:
+            tile = mu_basis.unpack_operator(tile, spec=P("x", "y"), consume=True)
+        return tile
     return data["V_q_full"][:, :, qx, qy, qz]
 
 
 @lru_cache(maxsize=None)
-def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool):
-    """Fused finite-q physical R/A roll + pair-amplitude program (1 compile per q wedge)."""
+def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool, omit_m: bool = False):
+    """Fused finite-q physical R/A roll + optional pair-amplitude program (1 compile per q wedge)."""
     sh = make_bse_shardings(mesh_xy)
-    out_sh = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.M, sh.M)
+    out_sh = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps)
+    if not omit_m:
+        out_sh = out_sh + (sh.M, sh.M)
     if has_v_full:
         out_sh = (sh.V,) + out_sh
 
@@ -187,9 +239,12 @@ def _finite_q_physical_fn(mesh_xy: Mesh, has_v_full: bool):
         psi_v_Y_r = jnp.take(psi_v_Y, idx, axis=0)
         eps_c_r = jnp.take(eps_c, idx, axis=0)
         eps_v_r = jnp.take(eps_v, idx, axis=0)
-        M = compute_pair_amplitude(psi_c_X_r, psi_v_X)
-        M_A = compute_pair_amplitude(jnp.conj(psi_c_X), jnp.conj(psi_v_X_r))
-        res = (psi_c_X_r, psi_c_Y_r, psi_v_X_r, psi_v_Y_r, eps_c_r, eps_v_r, M, M_A)
+        if omit_m:
+            res = (psi_c_X_r, psi_c_Y_r, psi_v_X_r, psi_v_Y_r, eps_c_r, eps_v_r)
+        else:
+            M = compute_pair_amplitude(psi_c_X_r, psi_v_X)
+            M_A = compute_pair_amplitude(jnp.conj(psi_c_X), jnp.conj(psi_v_X_r))
+            res = (psi_c_X_r, psi_c_Y_r, psi_v_X_r, psi_v_Y_r, eps_c_r, eps_v_r, M, M_A)
         if has_v_full:
             z = jnp.int32(0)
             V_q0 = jax.lax.dynamic_slice(
@@ -234,7 +289,7 @@ def _finite_q_folded_fn(mesh_xy: Mesh, has_v_full: bool = True):
     return _build
 
 
-def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
+def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False, omit_M: bool = False):
     """Finite-momentum screening data for the W_q resolvent — the q generalization.
 
     The RPA density response at momentum ``q`` lives in the on-grid pair basis
@@ -297,21 +352,51 @@ def build_finite_q_data(data, q, mesh_xy, *, physical_branches=False):
         # Physical transition vertices at the producer's +q: unlike the
         # historical folded RPA representation, neither leg is conjugated.
         # _roll_k_index(q) addresses k-q, hence the minus here.
+        if omit_M and (qx % nkx == 0 and qy % nky == 0 and qz % nkz == 0):
+            # At Gamma, rolled and unrolled wavefunctions coincide: zero-copy alias.
+            if data.get("V_q0") is not None:
+                dq["V_q0"] = data["V_q0"]
+            elif has_v_irr:
+                dq["V_q0"] = _extract_v_q_tile(data, q, mesh_xy)
+            elif has_v_full:
+                dq["V_q0"] = data["V_q_full"][:, :, 0, 0, 0]
+            dq["psi_c_A_X"] = data["psi_c_X"]
+            dq["psi_c_A_Y"] = data["psi_c_Y"]
+            dq["psi_v_A_X"] = data["psi_v_X"]
+            dq["psi_v_A_Y"] = data["psi_v_Y"]
+            dq["eps_c_A"] = data["eps_c"]
+            dq["eps_v_A"] = data["eps_v"]
+            dq["M"] = None
+            dq["M_A"] = None
+            dq["physical_branches"] = True
+            return dq
         idx = device_put_process_local(
             _roll_k_index((-qx, -qy, -qz), nkx, nky, nkz), rep)
-        fn = _finite_q_physical_fn(mesh_xy, has_v_full)
+        fn = _finite_q_physical_fn(mesh_xy, has_v_full, omit_m=bool(omit_M))
         if has_v_full:
-            (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
-             dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = fn(
+            out = fn(
                 data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
                 data["eps_c"], data["eps_v"], idx, data["V_q_full"], q_idx)
+            if omit_M:
+                (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+                 dq["eps_c"], dq["eps_v_A"]) = out
+                dq["M"] = dq["M_A"] = None
+            else:
+                (dq["V_q0"], dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+                 dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = out
         else:
             dq["V_q0"] = (_extract_v_q_tile(data, q, mesh_xy)
                           if has_v_irr else data["V_q0"])
-            (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
-             dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = fn(
+            out = fn(
                 data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
                 data["eps_c"], data["eps_v"], idx)
+            if omit_M:
+                (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+                 dq["eps_c"], dq["eps_v_A"]) = out
+                dq["M"] = dq["M_A"] = None
+            else:
+                (dq["psi_c_X"], dq["psi_c_Y"], dq["psi_v_A_X"], dq["psi_v_A_Y"],
+                 dq["eps_c"], dq["eps_v_A"], dq["M"], dq["M_A"]) = out
         dq["psi_c_A_X"] = data["psi_c_X"]
         dq["psi_c_A_Y"] = data["psi_c_Y"]
         dq["eps_c_A"] = data["eps_c"]

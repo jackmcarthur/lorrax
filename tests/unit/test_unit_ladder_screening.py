@@ -224,8 +224,13 @@ def test_no_rung_facades_load_bare_only_restart_without_screened_reads(monkeypat
         assert kind=='bare';reads.append(('Gamma',kind));return v
     def full(_path,kind,*a,**k):
         assert kind=='bare';reads.append(('full',kind));return v[:,:,None,None,None]
+    def qirr(_path,kind,*a,**k):
+        from symmetry_maps import QirrOperator
+        assert kind=='bare';reads.append(('qirr',kind))
+        return QirrOperator.whole_zone(v[None],trs_rule='conj')
     monkeypatch.setattr(restart_bundle,'read_interaction_gamma',gamma)
     monkeypatch.setattr(restart_bundle,'read_interaction_qgrid',full)
+    monkeypatch.setattr(restart_bundle,'read_interaction_qirr',qirr)
     actual=bse_loading.load_bse_data_from_restart_sharded
     loaded=[]
     def load(*a,**k):

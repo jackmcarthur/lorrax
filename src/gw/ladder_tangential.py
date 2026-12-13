@@ -297,28 +297,73 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
             ledger.live_stages = ambient
 
         from runtime.padding import padded_axis
+        from .gw_config import HeadCorrection
         requested = int(config.screening.ladder_probe_chunk)
         chunk = (padded_axis(requested, mesh_xy, name="ladder probe chunk",
                              spec=P("y"), axis=0).carrier if requested else None)
+        need_head = (config.head.correction is HeadCorrection.FULL)
         if live_state is not None:
+            import dataclasses as _dc
+            from bse.bse_gmres import ensure_W_R
             from bse.bse_loading import build_live_ladder_bse_data
+            from common import collectives as _coll
             prepared = state["prepared"]
+            w0_wedge = prepared["W0_rpa_wedge"]
+            if _coll.is_host_spill(w0_wedge.values):
+                w0_vals = _coll.restore_any_host_spill(w0_wedge.values, consume=False)
+                w0_src = _dc.replace(w0_wedge, values=w0_vals)
+            else:
+                w0_vals = None
+                w0_src = w0_wedge
             live_data = build_live_ladder_bse_data(
-                wfns, V_q, prepared["W0_rpa_wedge"], meta=meta, mesh_xy=mesh_xy,
+                wfns, V_q, w0_src, meta=meta, mesh_xy=mesh_xy,
                 whead_rpa_0=prepared["whead_rpa_0"],
                 cell_volume=float(meta.cell_volume),
-                include_w=True, load_v_full=True)
+                include_w=True, load_v_full=False, load_v_qirr=True,
+                hoist_m=False)
+            if w0_vals is not None and isinstance(w0_vals, jax.Array) and not w0_vals.is_deleted():
+                w0_vals.delete()
+            del w0_vals, w0_src
+            # Convert W_q -> W_R once (donating W_q) and spill the retained RPA
+            # static wedge to host RAM so only ONE W_R stays resident in GPU HBM.
+            ensure_W_R(live_data, True, mesh_xy, consume_W_q=True)
+            if isinstance(w0_wedge.values, jax.Array) and not _coll.is_host_spill(w0_wedge.values):
+                prepared["W0_rpa_wedge"] = _dc.replace(
+                    w0_wedge, values=_coll.ensure_q_host_spill(w0_wedge.values, consume=True))
             wedge = compute_wc_qwedge(None, points, mesh_xy,
                 input_file=config.input_file, include_w=True,
                 gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
                 probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept,
                 live_data=live_data, live_sym=sym)
-            del live_data
+            if need_head:
+                # Share the single resident W_R with head() instead of rebuilding it.
+                state["shared_head_data"] = live_data
+            else:
+                del live_data
         else:
-            wedge = compute_wc_qwedge(str(tensors_filename), points, mesh_xy,
-                input_file=config.input_file, include_w=True,
-                gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
-                probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept)
+            if need_head:
+                from bse.bse_gmres import ensure_W_R
+                from bse.bse_io import load_bse_data_from_restart_sharded
+                from bse.w_ladder import require_rpa_rung
+                require_rpa_rung(str(tensors_filename))
+                restart_data = load_bse_data_from_restart_sharded(
+                    str(tensors_filename), n_val=None, n_cond=None, mesh_xy=mesh_xy,
+                    input_file=config.input_file, inject_head=False, inject_w_head=True,
+                    q0_head="diagonal", load_v_full=False, load_v_qirr=True,
+                    native_grid_only=True, need_W=True, hoist_m=False,
+                    exchange_channel="singlet", w_series="w_rpa")
+                ensure_W_R(restart_data, True, mesh_xy, consume_W_q=True)
+                wedge = compute_wc_qwedge(None, points, mesh_xy,
+                    input_file=config.input_file, include_w=True,
+                    gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
+                    probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept,
+                    live_data=restart_data, live_sym=sym)
+                state["shared_head_data"] = restart_data
+            else:
+                wedge = compute_wc_qwedge(str(tensors_filename), points, mesh_xy,
+                    input_file=config.input_file, include_w=True,
+                    gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
+                    probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept)
         _assert_wedge_matches_run(wedge, sym)
         current = validate_tangential_bank(bank_io["path"], expected_identity=bank_io["identity"],
                                            mesh_xy=mesh_xy, require_complete=True)
@@ -331,6 +376,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         from .ladder_head_fit import build_ladder_head_fit
         prepare()
         if "head" not in state:
+            shared_data = state.pop("shared_head_data", None)
             if live_state is not None:
                 from bse.bse_loading import build_live_ladder_bse_data
                 from bse.w_ladder import extract_live_head_dipole
@@ -339,12 +385,26 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                     raise ValueError(
                         "GATE w_bse_sc_head_requires_velocity: live SC ladder head "
                         "requires QP-rotated velocity v_qp")
-                prepared = state["prepared"]
-                live_gamma = build_live_ladder_bse_data(
-                    wfns, V_q, prepared["W0_rpa_wedge"], meta=meta, mesh_xy=mesh_xy,
-                    whead_rpa_0=prepared["whead_rpa_0"],
-                    cell_volume=float(meta.cell_volume),
-                    include_w=True, load_v_full=False)
+                if shared_data is not None:
+                    live_gamma = shared_data
+                else:
+                    import dataclasses as _dc
+                    from common import collectives as _coll
+                    prepared = state["prepared"]
+                    w0_wedge = prepared["W0_rpa_wedge"]
+                    if _coll.is_host_spill(w0_wedge.values):
+                        w0_vals = _coll.restore_any_host_spill(w0_wedge.values, consume=False)
+                        w0_src = _dc.replace(w0_wedge, values=w0_vals)
+                    else:
+                        w0_vals = None
+                        w0_src = w0_wedge
+                    live_gamma = build_live_ladder_bse_data(
+                        wfns, V_q, w0_src, meta=meta, mesh_xy=mesh_xy,
+                        whead_rpa_0=prepared["whead_rpa_0"],
+                        cell_volume=float(meta.cell_volume),
+                        include_w=True, load_v_full=False, hoist_m=False)
+                    if w0_vals is not None and isinstance(w0_vals, jax.Array) and not w0_vals.is_deleted():
+                        w0_vals.delete()
                 live_dipole = extract_live_head_dipole(
                     v_qp, live_gamma["eps_c"], live_gamma["eps_v"],
                     n_occ=int(meta.nelec),
@@ -358,17 +418,26 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                     identity=state["identity"], live_data=live_gamma,
                     live_head_dipole=live_dipole, wfn=live_state.get("wfn"),
                     install_head_resolver=False)
-                del live_gamma, live_dipole
+                del live_gamma, live_dipole, shared_data
             else:
-                state["head"] = build_ladder_head_fit(tensors_filename,config,meta,mesh_xy,
-                    head_resolver,identity=state["identity"])
+                state["head"] = build_ladder_head_fit(tensors_filename, config, meta, mesh_xy,
+                    head_resolver, identity=state["identity"], live_data=shared_data)
+                del shared_data
         return state["head"]
 
     def rpa_artifacts():
         prepared = state.get("prepared")
         if prepared is None:
             return None, None
-        return prepared.get("W0_rpa_wedge"), prepared.get("rpa_iteration_head")
+        w0_wedge = prepared.get("W0_rpa_wedge")
+        if w0_wedge is not None:
+            import dataclasses as _dc
+            from common import collectives as _coll
+            if _coll.is_host_spill(getattr(w0_wedge, "values", None)):
+                w0_wedge = _dc.replace(
+                    w0_wedge, values=_coll.restore_any_host_spill(w0_wedge.values, consume=True))
+                prepared["W0_rpa_wedge"] = w0_wedge
+        return w0_wedge, prepared.get("rpa_iteration_head")
 
     source = dict(identity=prepare, bank=produce, head=head)
     if live_state is not None:

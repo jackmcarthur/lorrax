@@ -84,18 +84,31 @@ def _post_load_prep_jit(
     sh_m = NamedSharding(mesh_xy, P(None, "x", "y", None))
 
     if coupling_legs:
-        def _prep_full(pv, pc):
+        if hoist_m:
+            def _prep_full(pv, pc):
+                if pad_v:
+                    pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
+                if pad_c:
+                    pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
+                pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
+                pc_y = jax.lax.with_sharding_constraint(pc, sh_y)
+                M = compute_pair_amplitude_sharded(pc, pv_y, mesh_xy)
+                return pv, pc, pv_y, pc_y, M
+
+            return jax.jit(_prep_full, in_shardings=(sh_x, sh_x),
+                           out_shardings=(sh_x, sh_x, sh_y, sh_y, sh_m))
+
+        def _prep_full_no_m(pv, pc):
             if pad_v:
                 pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
             if pad_c:
                 pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
             pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
             pc_y = jax.lax.with_sharding_constraint(pc, sh_y)
-            M = compute_pair_amplitude_sharded(pc, pv_y, mesh_xy)
-            return pv, pc, pv_y, pc_y, M
+            return pv, pc, pv_y, pc_y
 
-        return jax.jit(_prep_full, in_shardings=(sh_x, sh_x),
-                       out_shardings=(sh_x, sh_x, sh_y, sh_y, sh_m))
+        return jax.jit(_prep_full_no_m, in_shardings=(sh_x, sh_x),
+                       out_shardings=(sh_x, sh_x, sh_y, sh_y))
 
     if hoist_m:
         def _prep_tda(pv, pc):
@@ -349,6 +362,7 @@ def load_bse_data_from_restart_sharded(
     q0_head: str = "rank1",
     need_W: bool = True,
     coupling_legs: bool = True,
+    hoist_m: Optional[bool] = None,
     exchange_channel: str | None = None,
     w_series: Optional[str] = None,
     sym=None,
@@ -643,14 +657,21 @@ def load_bse_data_from_restart_sharded(
                     for e in (eps_v_host, eps_c_host))
     psi_v_Y = psi_c_Y = M = psi_c_Y_cX = psi_v_X_vY = None
     if not densify_pending:
-        hoist_m = should_hoist_pair_amplitude(
-            nkx * nky * nkz, n_val_pad, n_cond_pad, n_rmu_pad, mesh_xy,
-            coupling_legs=bool(coupling_legs))
+        hoist_m_eff = (
+            bool(hoist_m) if hoist_m is not None
+            else should_hoist_pair_amplitude(
+                nkx * nky * nkz, n_val_pad, n_cond_pad, n_rmu_pad, mesh_xy,
+                coupling_legs=bool(coupling_legs))
+        )
         prep_fn = _post_load_prep_jit(
-            mesh_xy, pad_v, pad_c, bool(coupling_legs), hoist_m=hoist_m)
+            mesh_xy, pad_v, pad_c, bool(coupling_legs), hoist_m=hoist_m_eff)
         if coupling_legs:
-            psi_v_X, psi_c_X, psi_v_Y, psi_c_Y, M = prep_fn(psi_v_X, psi_c_X)
-        elif hoist_m:
+            if hoist_m_eff:
+                psi_v_X, psi_c_X, psi_v_Y, psi_c_Y, M = prep_fn(psi_v_X, psi_c_X)
+            else:
+                psi_v_X, psi_c_X, psi_v_Y, psi_c_Y = prep_fn(psi_v_X, psi_c_X)
+                M = None
+        elif hoist_m_eff:
             psi_c_X, psi_v_Y, M = prep_fn(psi_v_X, psi_c_X)
             psi_v_X = None
             psi_c_Y = None
@@ -979,6 +1000,8 @@ def build_live_ladder_bse_data(
     cell_volume: float,
     include_w: bool = True,
     load_v_full: bool = True,
+    load_v_qirr: bool = False,
+    hoist_m: bool = True,
 ) -> dict:
     """Assemble the canonical BSE ladder payload directly from live GW arrays.
 
@@ -1054,11 +1077,23 @@ def build_live_ladder_bse_data(
         psi_mun_full.delete()
     del psi_mun_full
 
-    prep_fn = _post_load_prep_jit(mesh_xy, pad_v, pad_c, coupling_legs=True, hoist_m=True)
-    psi_v_X, psi_c_X, psi_v_Y, psi_c_Y, M = prep_fn(psi_v_X, psi_c_X)
+    prep_fn = _post_load_prep_jit(mesh_xy, pad_v, pad_c, coupling_legs=True, hoist_m=bool(hoist_m))
+    if hoist_m:
+        psi_v_X, psi_c_X, psi_v_Y, psi_c_Y, M = prep_fn(psi_v_X, psi_c_X)
+    else:
+        psi_v_X, psi_c_X, psi_v_Y, psi_c_Y = prep_fn(psi_v_X, psi_c_X)
+        M = None
 
     V_q0, V_q_full = _unpack_live_interaction(
         V_q, mu_basis=mu_basis, mesh_xy=mesh_xy, grid=grid, full_q=bool(load_v_full))
+    V_q_irr = None
+    v_q_irr_mu_basis = None
+    if load_v_qirr and not load_v_full:
+        from symmetry_maps import QirrOperator
+
+        V_q_irr = QirrOperator.of(V_q)
+        if mu_basis is not None and not mu_basis.is_identity:
+            v_q_irr_mu_basis = mu_basis
     if include_w:
         from common.units import RYD_TO_EV
         if W0_rpa is None:
@@ -1093,7 +1128,8 @@ def build_live_ladder_bse_data(
         "W_q": W_q,
         "V_q0": V_q0,
         "V_q_full": V_q_full,
-        "V_q_irr": None,
+        "V_q_irr": V_q_irr,
+        "_v_q_irr_mu_basis": v_q_irr_mu_basis,
         "g0_X": None,
         "g0_Y": None,
         "nkx": nkx,

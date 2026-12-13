@@ -44,7 +44,10 @@ def _make_ring_rung(mesh_xy: Mesh, kgrid, w_decode):
                              norm="ortho", out_layout=1)
 
     def field(T, W_R):
-        return conv(T, W_R.reshape(W_R.shape[0], W_R.shape[1], nk))
+        w_flat = W_R.reshape(W_R.shape[0], W_R.shape[1], nk)
+        if not jnp.iscomplexobj(w_flat):
+            w_flat = w_flat.astype(T.dtype)
+        return conv(T, w_flat)
 
     def decode(O_b, psi_c_X, psi_v_Y):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=O_b.real.dtype))
@@ -349,17 +352,19 @@ def _encode_V_density(
     py: int,
     exchange_channel: str = "singlet",
 ) -> jax.Array:
-    """k-summed transition-Hartree density ``S[b, N]`` (nu tiled on 'y').
+    """k-summed transition-Hartree density ``S[b, N]`` (nu tiled on 'y'), tiled <= 128 MiB/rank.
 
-    Contracts ``c`` and ``k`` directly inside the ``y`` ring so no 4-D
-    ``(b, c_chunk, nu_local, nk)`` intermediate is materialized, then completes
-    the conduction sum across ``x`` with one ``ordered_psum`` on ``(b, nu_local)``.
+    Reuses :func:`bse_stack_matvec._factorized_v_encode_local` so the density
+    snapshot operator never materializes an untiled ``(b, c_loc, k, ns, nu_loc)``
+    buffer, then completes the conduction sum across ``x`` with one ``ordered_psum``.
     Forward (encode) leg carries the conjugated vertex ``conj(M) = psi_c * conj(psi_v)``.
     """
+    from .bse_stack_matvec import _factorized_v_encode_local
+
     sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
-    c_chunk, v_chunk = X.shape[1], X.shape[2]
-    nk_local, _, nspinor, nu_local = psi_c_Y.shape
-    z = jnp.int32(0)
+    c_chunk = int(X.shape[1])
+    nspinor = int(psi_c_Y.shape[2])
+    out_dtype = jnp.result_type(X.dtype, psi_c_Y.dtype, psi_v_Y.dtype)
 
     if px == 1:
         psi_c_slice = psi_c_Y
@@ -367,34 +372,11 @@ def _encode_V_density(
         c_start_local = jnp.asarray(lax.axis_index("x"), dtype=jnp.int32) * jnp.asarray(
             c_chunk, dtype=jnp.int32
         )
-        psi_c_slice = lax.dynamic_slice(
-            psi_c_Y, (z, c_start_local, z, z), (nk_local, c_chunk, nspinor, nu_local)
-        )
+        psi_c_slice = lax.dynamic_slice_in_dim(psi_c_Y, c_start_local, c_chunk, axis=1)
 
-    if py == 1:
-        R_v = jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_Y), X)
-        S_local = jnp.einsum("kcsN,bcksN->bN", psi_c_slice, R_v)
-    else:
-        axis_index_y = jnp.asarray(lax.axis_index("y"), dtype=jnp.int32)
-        perm_y = _ring_perm(py)
-
-        def term(i, buf):
-            origin = (axis_index_y - jnp.asarray(i, dtype=jnp.int32)) % py
-            v_start = origin * jnp.asarray(v_chunk, dtype=jnp.int32)
-            psi_v_slice = lax.dynamic_slice(
-                psi_v_Y, (z, v_start, z, z), (nk_local, v_chunk, nspinor, nu_local)
-            )
-            R_v = jnp.einsum("kvsN,bcvk->bcksN", jnp.conj(psi_v_slice), buf)
-            return jnp.einsum("kcsN,bcksN->bN", psi_c_slice, R_v)
-
-        def step_y(i, carry):
-            buf, S = carry
-            buf = lax.ppermute(buf, axis_name="y", perm=perm_y)
-            return buf, S + term(i, buf)
-
-        _, S_local = lax.fori_loop(1, py, step_y, (X, term(0, X)))
-
-    S_total = ordered_psum(S_local, axis_name="x")
+    X_v = lax.all_gather(X, "y", axis=2, tiled=True) if py > 1 else X
+    S_local = _factorized_v_encode_local(X_v, psi_v_Y, psi_c_slice, out_dtype)
+    S_total = ordered_psum(S_local, axis_name="x") if px > 1 else S_local
     return (S_total / sqrt_nk) * exchange_spin_weight(nspinor, exchange_channel)
 
 
@@ -426,6 +408,7 @@ def build_bse_ring_matvec_full(
     nkz: int,
     low_mem: bool = True,
     include_W: bool = True,
+    include_V: bool = True,
     screening: bool = True,
     ladder_rung_slots: bool = False,
     fuse_ladder_rung: bool = True,
@@ -436,7 +419,10 @@ def build_bse_ring_matvec_full(
 
     physical_branches=True takes (X_full, payload), where the plain-array
     payload from ladder_matvec_operands names both physical R/A vertices.
-    All four Hartree and direct blocks use the same encode/decode owners.
+    All four Hartree and direct blocks delegate directly to
+    ``bse_stack_matvec``'s shared multi-trial batched W engine and factorized
+    V engine (zero ``M``/``M_A`` tensors). ``include_V=False`` omits the
+    Hartree ring at trace time for Woodbury ring-lift solves (``route='lift'``).
     The include_W=False default retains the original folded RPA control.
     Optical BSE uses bse_stack_matvec instead.
     """
@@ -466,135 +452,11 @@ def build_bse_ring_matvec_full(
 
     if include_W:
         if low_mem and physical_branches:
-            # Unify the production (low_mem=True) physical-branch direct-W path
-            # onto bse_stack_matvec's outer-decode FFI / (mu, nu)-blocked engine:
-            # - On CUDA/ROCm ('fused'): neither T nor U ever materializes in HBM
-            #   (>4x lower HBM footprint), and both R and A bras decode through
-            #   the fused outer-decode kernel.
-            # - On 'outer' / 'xla' (CPU/fallback): (mu, nu)-blocked to TILE_BYTES
-            #   with a single trial-block gather and one reduce-scatter per branch
-            #   (eliminating per-trial ring collectives and the A-branch transpose_xy).
-            from .bse_stack_matvec import (
-                _decode_tm,
-                _decode_v,
-                _encode_T_A,
-                _encode_T_B,
-                _fused_decode,
-                _gather_trial_block,
-                _make_outer_router,
-                _outer_legs,
-                _outer_legs_B,
-                _scatter_trial_block,
-                _take_block,
-                _w_block,
-                _w_layout,
-                _w_route,
-                _xla_conv,
-                plan_w_blocks,
-            )
-            from common.fft_helpers import klead_outer_decode_refusal, make_local_kconv_klead
+            # Thin delegation to bse_stack_matvec's single multi-trial batched
+            # W engine (fused outer-decode on CUDA/ROCm, ktMbsN/bt1_fori on XLA).
+            from .bse_stack_matvec import make_physical_w_term
 
-            kgrid = (nkx, nky, nkz)
-            outer_router = _make_outer_router(mesh_xy, kgrid)
-            kconv_klead = make_local_kconv_klead(mesh_xy, kgrid, norm="ortho")
-
-            def _apply_W_physical_unified_body(
-                X, Y, psi_c_X, psi_v_Y, psi_v_A_X, psi_c_A_Y, W_R
-            ):
-                Xg = _gather_trial_block(X)
-                Yg = _gather_trial_block(Y)
-                mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
-                n_c, ns = int(psi_c_X.shape[1]), int(psi_c_X.shape[2])
-                n_v = int(psi_v_Y.shape[1])
-                rank_total = 2 * min(n_c, n_v)
-                sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
-
-                route, _conv, fused_r = _w_route(
-                    outer_router, rank_total, mesh_xy, kgrid, n_c,
-                    operand_dtypes=(psi_c_X.dtype, psi_v_Y.dtype,
-                                    psi_v_A_X.dtype, psi_c_A_Y.dtype, W_R.dtype),
-                )
-                fused_a = None
-                if route == "fused":
-                    if klead_outer_decode_refusal(mesh_xy, kgrid, n_v) is None:
-                        fused_a = fused_r
-                    else:
-                        route = "xla"
-
-                (bm, nm), (bn, nn) = plan_w_blocks(
-                    route, nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
-                    n_c=max(n_c, n_v), rank=rank_total,
-                )
-                whole = (nm == 1 and nn == 1)
-                w_view = _w_layout(route)
-                w_whole = w_view(W_R) if whole else None
-                pc_t_r = fused_r[0](psi_c_X) if (whole and route == "fused") else None
-                pv_t_a = fused_a[0](psi_v_A_X) if (whole and route == "fused") else None
-
-                def _block_pair(x_b, y_b, pc_i, pv_j, pvA_i, pcA_j, W_ij):
-                    if route == "xla":
-                        T_ij = _encode_T_A(x_b, pc_i, pv_j) + _encode_T_B(y_b, pcA_j, pvA_i)
-                        U_ij = _xla_conv(kconv_klead, T_ij, W_ij, cast_real_w=True)
-                        return _decode_tm(U_ij, pc_i), _decode_tm(U_ij, pvA_i)
-                    L_r, R_r, c_r = _outer_legs(x_b, pc_i, pv_j)
-                    L_a, R_a = _outer_legs_B(y_b, pcA_j, pvA_i)
-                    R_r = jnp.conj(R_r) if c_r else R_r
-                    L_cat = jnp.concatenate([L_r, L_a], axis=-1)
-                    R_cat = jnp.concatenate([R_r, R_a], axis=1)
-                    return (
-                        _fused_decode(fused_r, L_cat, R_cat, W_ij, pc_i, pc_t_r, False),
-                        _fused_decode(fused_a, L_cat, R_cat, W_ij, pvA_i, pv_t_a, False),
-                    )
-
-                def _one_trial(carry, xy):
-                    x_b, y_b = xy
-                    if whole:
-                        A_r, A_a = _block_pair(
-                            x_b, y_b, psi_c_X, psi_v_Y, psi_v_A_X, psi_c_A_Y, w_whole)
-                        wr_b = _decode_v(A_r, psi_v_Y, sqrt_nk)
-                        wa_b = jnp.swapaxes(_decode_v(A_a, psi_c_A_Y, sqrt_nk), 0, 1)
-                        return carry, (wr_b, wa_b)
-
-                    def _nu_step(j, acc):
-                        wr_acc, wa_acc = acc
-                        (pv_j, pcA_j), n0 = _take_block((psi_v_Y, psi_c_A_Y), j, bn, nu_loc)
-                        A_r0 = jnp.zeros((nk, n_c, ns, bn), dtype=x_b.dtype)
-                        A_a0 = jnp.zeros((nk, n_v, ns, bn), dtype=x_b.dtype)
-
-                        def _mu_step(i, a_pair):
-                            ar, aa = a_pair
-                            (pc_i, pvA_i), m0 = _take_block((psi_c_X, psi_v_A_X), i, bm, mu_loc)
-                            W_ij = w_view(_w_block(W_R, m0, n0, bm, bn))
-                            dar, daa = _block_pair(x_b, y_b, pc_i, pv_j, pvA_i, pcA_j, W_ij)
-                            return ar + dar, aa + daa
-
-                        A_r, A_a = lax.fori_loop(0, nm, _mu_step, (A_r0, A_a0))
-                        wr_acc = wr_acc + _decode_v(A_r, pv_j, sqrt_nk)
-                        wa_acc = wa_acc + jnp.swapaxes(_decode_v(A_a, pcA_j, sqrt_nk), 0, 1)
-                        return wr_acc, wa_acc
-
-                    z_b = jnp.zeros_like(x_b)
-                    wr_b, wa_b = lax.fori_loop(0, nn, _nu_step, (z_b, z_b))
-                    return carry, (wr_b, wa_b)
-
-                _, (wr_all, wa_all) = lax.scan(_one_trial, None, (Xg, Yg), unroll=1)
-                return (_scatter_trial_block(wr_all, mesh_xy),
-                        _scatter_trial_block(wa_all, mesh_xy))
-
-            _apply_W_physical_unified = _shard_map_fn(
-                _apply_W_physical_unified_body,
-                mesh=mesh_xy,
-                in_specs=(
-                    P(None, "x", "y", None),
-                    P(None, "x", "y", None),
-                    P(None, None, None, "x"),
-                    P(None, None, None, "y"),
-                    P(None, None, None, "x"),
-                    P(None, None, None, "y"),
-                    P("x", "y", None, None, None),
-                ),
-                out_specs=(P(None, "x", "y", None), P(None, "x", "y", None)),
-            )
+            _apply_W_physical_unified = make_physical_w_term(mesh_xy, nkx, nky, nkz)
         else:
             def _encode_T(X, psi_c_X, psi_v_Y):
                 X_full_v = lax.all_gather(X, "y", axis=2, tiled=True)
@@ -625,29 +487,11 @@ def build_bse_ring_matvec_full(
 
     if physical_branches:
         from common.collectives import transpose_xy
+        from .bse_stack_matvec import _make_v_term_physical_factorized
 
-        xspec = P(None, "x", "y", None)
-        yspec = P(None, None, None, "y")
-
-        def _apply_V_physical_body(X, Y, psi_c_Y, psi_v_Y, psi_c_A_Y, psi_v_A_Y, M, M_A, V_q0):
-            # Fuse all four R/A exchange blocks into ONE V_q0 solve and ONE pair
-            # of collectives: S = S_R(X) + S_A(Y), U = V_q0 @ S, then decode
-            # onto both physical bras (M and M_A).
-            S_total = (
-                _encode_V_density(X, psi_c_Y, psi_v_Y, nk, px, py, exchange_channel)
-                + _encode_V_density(Y, jnp.conj(psi_c_A_Y), jnp.conj(psi_v_A_Y), nk, px, py, exchange_channel)
-            )
-            U = ordered_psum(jnp.einsum("MN,bN->bM", V_q0, S_total), axis_name="y")
-            U = lax.all_gather(U, "x", axis=1, tiled=True)
-            inv_sqrt_nk = 1.0 / jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
-            return (jnp.einsum("kcvM,bM->bcvk", M, U) * inv_sqrt_nk,
-                    jnp.einsum("kcvM,bM->bcvk", M_A, U) * inv_sqrt_nk)
-
-        apply_V_physical = _shard_map_fn(
-            _apply_V_physical_body,
-            mesh=mesh_xy,
-            in_specs=(xspec, xspec, yspec, yspec, yspec, yspec, xspec, xspec, P("x", "y")),
-            out_specs=(xspec, xspec),
+        apply_V_physical = (
+            _make_v_term_physical_factorized(mesh_xy, exchange_channel=exchange_channel)
+            if include_V else None
         )
 
         def physical(X_full, p):
@@ -659,13 +503,19 @@ def build_bse_ring_matvec_full(
             scatter directly to (c_X, v_Y) with no transpose_xy.
             """
             X, Y = X_full
-            vr, va = apply_V_physical(
-                X, Y, p["psi_c_Y"], p["psi_v_Y"], p["psi_c_A_Y"], p["psi_v_A_Y"],
-                p["M"], p["M_A"], p["V_q0"],
-            )
+            if include_V:
+                vr, va = apply_V_physical(
+                    X, Y,
+                    p["psi_c_X"], p["psi_v_X"], p["psi_c_Y"], p["psi_v_Y"],
+                    p["psi_c_A_X"], p["psi_v_A_X"], p["psi_c_A_Y"], p["psi_v_A_Y"],
+                    p["V_q0"],
+                )
+            else:
+                vr = va = None
             if not include_W:
-                return jnp.stack((_apply_D_term(X, p["eps_c"], p["eps_v"]) + vr,
-                                  -_apply_D_term(Y, p["eps_c_A"], p["eps_v_A"]) - va))
+                dr = _apply_D_term(X, p["eps_c"], p["eps_v"])
+                da = -_apply_D_term(Y, p["eps_c_A"], p["eps_v_A"])
+                return jnp.stack((dr + vr, da - va)) if include_V else jnp.stack((dr, da))
 
             if low_mem:
                 wr, wa = _apply_W_physical_unified(
@@ -685,8 +535,9 @@ def build_bse_ring_matvec_full(
                     return carry, (wr_t[0], jnp.transpose(wa_t, (0, 2, 3, 1))[0])
 
                 _, (wr, wa) = lax.scan(rung_trial, None, (X, Y), unroll=1)
-            return jnp.stack((_apply_D_term(X, p["eps_c"], p["eps_v"]) + vr - wr,
-                              -_apply_D_term(Y, p["eps_c_A"], p["eps_v_A"]) - va + wa))
+            dr = _apply_D_term(X, p["eps_c"], p["eps_v"]) - wr
+            da = -_apply_D_term(Y, p["eps_c_A"], p["eps_v_A"]) + wa
+            return jnp.stack((dr + vr, da - va)) if include_V else jnp.stack((dr, da))
 
         return jax.jit(physical, out_shardings=sh.X_full)
 
@@ -743,29 +594,51 @@ def build_realspace_random_transition_generator(
 
     def _map(r, psi_c_X, psi_v_X, V_q0):
         # r: (batch, nu_local, nk), column-sharded on y.
+        from .bse_stack_matvec import _FACTORIZED_V_TILE_BYTES
+        from lxkit import mark_varying
+
         U_partial = jnp.einsum("MN,bNk->bMk", V_q0, r)
         U = ordered_psum(U_partial, axis_name="y")  # (batch, mu_local_x, nk), mu on x
 
         axis_index_y = jnp.asarray(lax.axis_index("y"), dtype=jnp.int32)
         v_start = axis_index_y * jnp.asarray(v_chunk, dtype=jnp.int32)
-        z = jnp.int32(0)
 
         # v is a free output index (tiled on y) -> pre-slice its y-block.  c is
         # NOT pre-sliced: the centroid (mu) contraction below is over the LOCAL
-        # x-slice of mu, so it must be completed across x by a psum.  Slicing c to
-        # this x-rank's block first (as an earlier version did) silently drops the
-        # off-rank mu contributions to every c — correct only at px=1 (~50% wrong
-        # at px=2).  Mirror apply_V_ring: full c, psum_scatter over x.
-        nk_local, _, nspinor, mu_local = psi_c_X.shape
-        psi_v_slice = lax.dynamic_slice(
-            psi_v_X, (z, v_start, z, z), (nk_local, v_chunk, nspinor, mu_local)
-        )
+        # x-slice of mu, so it must be completed across x by a psum.  Factorize
+        # U onto psi_v_slice first and tile mu_local to <= 128 MiB/rank so we
+        # NEVER materialize the 4-D M_X(k, c_full, v_chunk, mu_x) tensor.
+        nk_local, nc_full, nspinor, mu_local = (int(s) for s in psi_c_X.shape)
+        b = int(U.shape[0])
+        psi_v_slice = lax.dynamic_slice_in_dim(psi_v_X, v_start, v_chunk, axis=1)
+        out_dtype = jnp.result_type(U.dtype, psi_c_X.dtype, psi_v_slice.dtype)
+        elem_bytes = int(jnp.dtype(out_dtype).itemsize)
+        per_mu = max(1, elem_bytes * b * nk_local * v_chunk * nspinor)
+        bm = max(1, min(mu_local, _FACTORIZED_V_TILE_BYTES // per_mu))
+        if bm < mu_local and bm >= 8:
+            bm = (bm // 8) * 8
 
-        M_X = jnp.einsum("kcsm,kvsm->kcvm", jnp.conj(psi_c_X), psi_v_slice)  # (k,c_full,v,mu_x)
-        # Decode leg of K^x = M V M† carries the BARE vertex (the conjugate
-        # belongs on the encode leg — see build_density_snapshot_operator, the
-        # partner half of the v(ω−H)⁻¹v form these two assemble together).
-        VX_partial = jnp.einsum("kcvM,bMk->bcvk", M_X, U)                    # local-mu, c full
+        if bm >= mu_local:
+            W_v = jnp.einsum("bMk,kvsM->bkvsM", U, psi_v_slice)
+            VX_partial = jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(psi_c_X), W_v)
+        else:
+            n_mu_blk = (mu_local + bm - 1) // bm
+            exact_mu = (mu_local % bm == 0)
+
+            def _dec_step(out_acc, blk_idx):
+                m0 = jnp.minimum(blk_idx * jnp.int32(bm), jnp.int32(mu_local - bm))
+                u_blk = lax.dynamic_slice_in_dim(U, m0, bm, axis=1)
+                if not exact_mu:
+                    keep = jnp.arange(bm, dtype=jnp.int32) >= (blk_idx * jnp.int32(bm) - m0)
+                    u_blk = jnp.where(keep[None, :, None], u_blk, jnp.zeros((), dtype=u_blk.dtype))
+                pc_blk = lax.dynamic_slice_in_dim(psi_c_X, m0, bm, axis=3)
+                pv_blk = lax.dynamic_slice_in_dim(psi_v_slice, m0, bm, axis=3)
+                W_v = jnp.einsum("bMk,kvsM->bkvsM", u_blk, pv_blk)
+                return out_acc + jnp.einsum("kcsM,bkvsM->bcvk", jnp.conj(pc_blk), W_v), None
+
+            out_init = mark_varying(jnp.zeros((b, nc_full, v_chunk, nk_local), dtype=out_dtype), ("x", "y"))
+            VX_partial, _ = lax.scan(_dec_step, out_init, jnp.arange(n_mu_blk, dtype=jnp.int32), unroll=1)
+
         # psum over x completes the mu sum across x-slices AND scatters the
         # conduction index onto x -> (b, c_chunk_x, v_chunk_y, k).
         X_local = ordered_psum_scatter(

@@ -526,6 +526,42 @@ def _gate_w_strict(W, req, stage, rule_id, diagram_name, *, print_fn, kgrid, mes
             f"  doc:  docs/input_reference.md '## Screening', "
             f"screening_diagrams; docs/dev/QUALITY_PATTERNS.md #7.") from exc
 
+def _build_rpa_static_rung(
+    wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta, mesh_xy,
+    head_resolver, rpa_static_direct_head=None, wfn=None, print_fn=print,
+    include_w=True, stage_label: str = "RPA input W[static] for the ladder kernel",
+    gate_label: str = "W[static] (RPA, ladder kernel) finiteness + hermiticity gate",
+):
+    """Shared RPA static W(0) + strict gate + optional static head builder."""
+    from .gw_config import HeadCorrection
+
+    W0_rpa_wedge = compute_static_w(
+        wfns, V_q, quad, e_ref=e_ref, sym=sym,
+        centroid_indices=centroid_indices, config=config, meta=meta,
+        mesh_xy=mesh_xy, role="static", head_channel=None)
+    W0_rpa_full = W0_rpa_wedge.unfold(mesh_xy)
+    with timing.section("W.gate", announce=True, label=gate_label):
+        _gate_w_or_refuse(
+            W0_rpa_full, ScreeningRequest(0.0 + 0.0j, "static"),
+            stage=stage_label, sym=sym, print_fn=print_fn,
+            kgrid=tuple(meta.kgrid), include_w=include_w, mesh_xy=mesh_xy)
+    rpa_iteration_head = None
+    wfn_eff = wfn if wfn is not None else getattr(head_resolver, "wfn", None)
+    if config.head.correction is HeadCorrection.FULL:
+        from .qsgw_head import (
+            build_dft_head_response, finalize_iteration_head_samples)
+        static_request = ScreeningRequest(0.0 + 0.0j, "static")
+        direct = rpa_static_direct_head
+        if direct is None:
+            direct = build_dft_head_response(
+                wfns, np.asarray([0.0j]), input_dir=config.input_dir,
+                mesh=mesh_xy, wfn=wfn_eff, meta=meta, config=config)
+        rpa_iteration_head = finalize_iteration_head_samples(
+            direct, wfn=wfn_eff, meta=meta, config=config, mesh=mesh_xy,
+            requests=[static_request], W_by_role={"static": W0_rpa_full})
+    return W0_rpa_wedge, W0_rpa_full, rpa_iteration_head
+
+
 def prepare_ladder_restart(
     wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta, mesh_xy,
     tensors_filename, head_resolver, head_channel=None, print_fn=print,
@@ -581,33 +617,15 @@ def prepare_ladder_restart(
     _t_rung = _time.perf_counter()
     # The ladder kernel reads the RPA W over the full zone from the bundle;
     # the ladder's own W is assembled on the wedge (_assemble_wedge_w).
-    W0_rpa = compute_static_w(
-        wfns, V_q, quad, e_ref=e_ref, sym=sym,
+    _wedge, W0_rpa, rpa_iteration_head = _build_rpa_static_rung(
+        wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
         centroid_indices=centroid_indices, config=config, meta=meta,
-        mesh_xy=mesh_xy, role="static", head_channel=None).unfold(mesh_xy)
-    with timing.section("W.gate", announce=True,
-                        label="W[static] (RPA, ladder kernel) "
-                              "finiteness + hermiticity gate"):
-        _gate_w_or_refuse(
-            W0_rpa, ScreeningRequest(0.0 + 0.0j, "static"),
-            stage="RPA input W[static] for the ladder kernel",
-            sym=sym, print_fn=print_fn, kgrid=tuple(meta.kgrid),
-            include_w=include_w, mesh_xy=mesh_xy)
-
-    rpa_iteration_head = None
-    from .gw_config import HeadCorrection
-    if config.head.correction is HeadCorrection.FULL:
-        from .qsgw_head import (
-            build_dft_head_response, finalize_iteration_head_samples)
-        static_request = ScreeningRequest(0.0 + 0.0j, "static")
-        direct = build_dft_head_response(
-            wfns, np.asarray([0.0j]), input_dir=config.input_dir,
-            mesh=mesh_xy, wfn=head_resolver.wfn,
-            meta=meta, config=config)
-        rpa_iteration_head = finalize_iteration_head_samples(
-            direct, wfn=head_resolver.wfn, meta=meta,
-            config=config, mesh=mesh_xy, requests=[static_request],
-            W_by_role={"static": W0_rpa})
+        mesh_xy=mesh_xy, head_resolver=head_resolver, print_fn=print_fn,
+        include_w=include_w,
+        stage_label="RPA input W[static] for the ladder kernel",
+        gate_label="W[static] (RPA, ladder kernel) finiteness + hermiticity gate",
+    )
+    del _wedge
     with timing.section("gw_jax.persist_w0"):
         # W0 and its head were produced by the ordinary static RPA owners.
         # The dynamic bank remains W_BSE; its input rung must record RPA.
@@ -686,42 +704,21 @@ def prepare_ladder_live(
     import time as _time
     from common.production_report import emit_milestone
     _t_rung = _time.perf_counter()
-    W0_rpa_wedge = compute_static_w(
-        wfns, V_q, quad, e_ref=e_ref, sym=sym,
+    W0_rpa_wedge, W0_rpa_full, rpa_iteration_head = _build_rpa_static_rung(
+        wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
         centroid_indices=centroid_indices, config=config, meta=meta,
-        mesh_xy=mesh_xy, role="static", head_channel=None)
-    W0_rpa_full = W0_rpa_wedge.unfold(mesh_xy)
-    with timing.section("W.gate", announce=True,
-                        label="W[static] (RPA, live ladder kernel) "
-                              "finiteness + hermiticity gate"):
-        _gate_w_or_refuse(
-            W0_rpa_full, ScreeningRequest(0.0 + 0.0j, "static"),
-            stage="RPA input W[static] for the live ladder kernel",
-            sym=sym, print_fn=print_fn, kgrid=tuple(meta.kgrid),
-            include_w=include_w, mesh_xy=mesh_xy)
-
-    rpa_iteration_head = None
-    from .gw_config import HeadCorrection
-    wfn_eff = wfn if wfn is not None else getattr(head_resolver, "wfn", None)
-    if config.head.correction is HeadCorrection.FULL:
-        from .qsgw_head import (
-            build_dft_head_response, finalize_iteration_head_samples)
-        static_request = ScreeningRequest(0.0 + 0.0j, "static")
-        direct = rpa_static_direct_head
-        if direct is None:
-            direct = build_dft_head_response(
-                wfns, np.asarray([0.0j]), input_dir=config.input_dir,
-                mesh=mesh_xy, wfn=wfn_eff, meta=meta, config=config)
-        rpa_iteration_head = finalize_iteration_head_samples(
-            direct, wfn=wfn_eff, meta=meta, config=config, mesh=mesh_xy,
-            requests=[static_request], W_by_role={"static": W0_rpa_full})
+        mesh_xy=mesh_xy, head_resolver=head_resolver,
+        rpa_static_direct_head=rpa_static_direct_head, wfn=wfn,
+        print_fn=print_fn, include_w=include_w,
+        stage_label="RPA input W[static] for the live ladder kernel",
+        gate_label="W[static] (RPA, live ladder kernel) finiteness + hermiticity gate",
+    )
+    if rpa_iteration_head is not None:
         s0 = rpa_iteration_head.at(0.0 + 0.0j)
-        whead_rpa_0 = complex(s0.wcoul0)
-        head_source = str(s0.source)
     else:
         s0 = head_resolver.at(0.0 + 0.0j)
-        whead_rpa_0 = complex(s0.wcoul0)
-        head_source = str(s0.source)
+    whead_rpa_0 = complex(s0.wcoul0)
+    head_source = str(s0.source)
 
     _n_mu_disp = int(getattr(meta, "n_rmu", W0_rpa_full.shape[-1]))
     emit_milestone(
@@ -1200,7 +1197,8 @@ def compute_screening_ladder(
             wfns, V_q, prepared_live["W0_rpa_full"], meta=meta, mesh_xy=mesh_xy,
             whead_rpa_0=prepared_live["whead_rpa_0"],
             cell_volume=float(meta.cell_volume),
-            include_w=include_w, load_v_full=True)
+            include_w=include_w, load_v_full=False, load_v_qirr=True,
+            hoist_m=False)
         # Drop unfolded full-BZ RPA W0 once live_data holds W_q; retain compact wedge.
         w0_full = prepared_live.pop("W0_rpa_full")
         if (w0_full is not prepared_live["W0_rpa_wedge"].values

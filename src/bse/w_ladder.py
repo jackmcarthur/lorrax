@@ -184,9 +184,117 @@ def require_rpa_rung(restart_path, *, print_fn=None) -> dict:
                              consumer="the ladder's direct rung W_R", print_fn=print_fn)
 
 
+#: Structural cache for the ladder screening matvec: avoids recompiling the
+#: block-GMRES / Arnoldi / moment executables on every SC map or repeated sweep.
+_LADDER_MATVEC_CACHE: dict[tuple, Callable] = {}
+
+
+def check_wbse_memory_limit(
+    data: dict,
+    mesh_xy: Mesh,
+    *,
+    include_w: bool,
+    max_krylov_vecs: int,
+    deflation_rank: int = 0,
+    room_bytes: Optional[int] = None,
+    budget_bytes: Optional[int] = None,
+) -> dict:
+    """Upfront resident-GPU memory check for ``W_BSE`` (``GATE w_bse_memory_limit``).
+
+    ``W_BSE`` intentionally keeps ``W_R(R, mu, nu)`` resident in GPU HBM across
+    all GMRES iterations (PCIe H2D streaming or out-of-core ``(mu, nu)`` chunking
+    per matvec is unsupported).  When a system's resident ``W_R`` + per-``q``
+    ring ``psi`` + Krylov workspace exceeds available device room, refuse upfront
+    with an exact GiB breakdown and concrete remediation rather than OOMing
+    mid-solve.
+    """
+    from lxkit import memory as _lx_memory
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    p = max(1, px * py)
+    nk = int(data["nkx"]) * int(data["nky"]) * int(data["nkz"])
+    nc = int(data["n_cond_pad"])
+    nv = int(data["n_val_pad"])
+    ns = int(data["psi_c_X"].shape[2])
+    n_mu = int(data["V_q0"].shape[0])
+
+    w_arr = data.get("W_R") if include_w else None
+    if include_w and w_arr is not None:
+        w_itemsize = int(jnp.dtype(w_arr.dtype).itemsize)
+        w_r_bytes = (int(w_arr.size) * w_itemsize) // p
+        w_dtype_str = str(jnp.dtype(w_arr.dtype))
+    elif include_w:
+        w_itemsize = 16
+        w_r_bytes = (n_mu * n_mu * nk * w_itemsize) // p
+        w_dtype_str = "complex128"
+    else:
+        w_r_bytes = 0
+        w_dtype_str = "none"
+
+    # Active per-q ring psi (4 rolled + 4 unrolled at finite q; 1/sqrt(P) per array).
+    psi_one_side = 16 * nk * (nc + nv) * ns * n_mu
+    psi_ring_bytes = 2 * (psi_one_side // px + psi_one_side // py)
+    pair_vec_bytes = (32 * nc * nv * nk) // p
+    krylov_vecs = max(1, int(max_krylov_vecs)) + 2 * max(0, int(deflation_rank)) + 4
+    krylov_bytes = krylov_vecs * pair_vec_bytes
+    required_bytes = w_r_bytes + psi_ring_bytes + krylov_bytes
+
+    if room_bytes is None:
+        run_state = _lx_memory.run()
+        if "budget" not in run_state:
+            return dict(
+                w_r_bytes=w_r_bytes, psi_ring_bytes=psi_ring_bytes,
+                krylov_bytes=krylov_bytes, required_bytes=required_bytes,
+                room_bytes=None,
+            )
+        room_bytes = int(_lx_memory.room(bucketed=False))
+        if budget_bytes is None:
+            budget_bytes = int(run_state.get("budget", room_bytes))
+    else:
+        room_bytes = int(room_bytes)
+        if budget_bytes is None:
+            budget_bytes = room_bytes
+
+    cap_bytes = int(0.92 * max(0, room_bytes))
+    if room_bytes > 0 and required_bytes > cap_bytes:
+        import math
+        s_next = math.isqrt(p) + 1
+        p_next = s_next * s_next
+        next_w_r = (w_r_bytes * p) / p_next
+        next_psi = 2 * (2 * psi_one_side / s_next)
+        next_kry = (krylov_bytes * p) / p_next
+        next_tot = next_w_r + next_psi + next_kry
+        gib = 1024.0 ** 3
+        raise ValueError(
+            "GATE w_bse_memory_limit: this system exceeds the GPU-resident memory "
+            "envelope of W_BSE.\n"
+            f"  got:  {required_bytes / gib:.2f} GiB/rank required vs "
+            f"{room_bytes / gib:.2f} GiB/rank available room "
+            f"(budget {budget_bytes / gib:.2f} GiB/rank, P = {px}x{py} = {p} GPUs)\n"
+            f"        breakdown: resident W_R ({w_dtype_str}, {n_mu}x{n_mu}x{nk}) = "
+            f"{w_r_bytes / gib:.2f} GiB/rank, per-q ring psi ({nc}c+{nv}v, ns={ns}) = "
+            f"{psi_ring_bytes / gib:.2f} GiB/rank, Krylov/deflation ({krylov_vecs} vecs) = "
+            f"{krylov_bytes / gib:.2f} GiB/rank\n"
+            f"  want: total <= {cap_bytes / gib:.2f} GiB/rank (92% of free device room)\n"
+            f"  why:  W_BSE executes thousands of BSE matvecs per map and requires W_R "
+            f"to stay resident in GPU HBM (PCIe H2D streaming or out-of-core (mu, nu) "
+            f"chunking is intentionally unsupported; W_BSE targets modestly sized "
+            f"correlated systems, not 100-atom supercells)\n"
+            f"  fix:  (1) run on the next square GPU grid P = {s_next}x{s_next} = {p_next} "
+            f"(~{next_tot / gib:.2f} GiB/rank), (2) reduce n_rmu with automatic centroid "
+            f"selection or narrow the chi0/BSE band window, or (3) use "
+            f"screening_diagrams = w_rpa."
+        )
+    return dict(
+        w_r_bytes=w_r_bytes, psi_ring_bytes=psi_ring_bytes,
+        krylov_bytes=krylov_bytes, required_bytes=required_bytes,
+        room_bytes=room_bytes,
+    )
+
+
 def build_ladder_resolvent(mesh_xy: Mesh, data: dict, *, include_w: bool = True,
-                           fuse_ladder_rung: bool = True):
-    """Build the physical R/A operator and its shared seed/solve/readout stack.
+                           include_v: bool = True, fuse_ladder_rung: bool = True):
+    """Build (or reuse structurally) the physical R/A operator and seed/solve/readout stack.
 
     The bare RPA default retains its original representation; explicit
     physical payloads also permit include_w=False for the RPA identity gate.
@@ -194,19 +302,36 @@ def build_ladder_resolvent(mesh_xy: Mesh, data: dict, *, include_w: bool = True,
     """
     if not include_w and not data.get("physical_branches", False):
         return _build_rpa_resolvent(mesh_xy, data)
+    from distrib_la import mesh_key
+    from .bse_stack_matvec import _w_route_tag
+
     nkx, nky, nkz = int(data["nkx"]), int(data["nky"]), int(data["nkz"])
     if not data.get("physical_branches", False):
-        data.update(build_finite_q_data(data, (0, 0, 0), mesh_xy, physical_branches=True))
+        data.update(build_finite_q_data(
+            data, (0, 0, 0), mesh_xy, physical_branches=True, omit_M=True))
     ensure_W_R(data, include_W=include_w, mesh_xy=mesh_xy)
-    # ``fuse_ladder_rung`` is a COST switch, not a physics one: it sums the two
-    # rung T intermediates of each block row before the (mu, nu, s, s, k) FFT
-    # chain instead of after, so the matvec runs that chain twice instead of
-    # four times (bse_ring_comm._impl_core_fused).  Same operator to rounding;
-    # False is the A/B arm.
-    matvec = build_bse_ring_matvec_full(
-        mesh_xy, nkx, nky, nkz, include_W=include_w, screening=True,
-        physical_branches=True, fuse_ladder_rung=fuse_ladder_rung,
-        exchange_channel="singlet")
+    # Cache the matvec structurally (like head_resolvent._HEAD_MATVEC_CACHE)
+    # so SC maps and repeated sweeps reuse ONE compiled GMRES/Arnoldi/moment
+    # executable instead of recompiling on every map.
+    key = (
+        "bse.w_ladder",
+        bool(include_w),
+        bool(include_v),
+        True,
+        bool(fuse_ladder_rung),
+        "singlet",
+        (nkx, nky, nkz),
+        (int(data["n_cond_pad"]), int(data["n_val_pad"]), int(data["psi_c_X"].shape[2])),
+        mesh_key(mesh_xy),
+        _w_route_tag(mesh_xy, (nkx, nky, nkz)),
+    )
+    matvec = _LADDER_MATVEC_CACHE.get(key)
+    if matvec is None:
+        matvec = build_bse_ring_matvec_full(
+            mesh_xy, nkx, nky, nkz, include_W=include_w, include_V=include_v,
+            screening=True, physical_branches=True,
+            fuse_ladder_rung=fuse_ladder_rung, exchange_channel="singlet")
+        _LADDER_MATVEC_CACHE[key] = matvec
     diag_h = build_preconditioner_diagonal_sharded(
         data, mesh_xy, include_W=include_w, use_tda=False, exchange_channel="singlet")
     gen = build_realspace_random_transition_generator(
@@ -443,11 +568,9 @@ def _plan_probe_chunk(context, requested, *, n_pad, carry_bytes, stack_bytes):
         harvest_bytes = compiled_new_bytes(ex) + deflation_bytes + 16*arnoldi*rank
     ndefl = 1 if context["z_outer"] else context["nz"]
     deflation_bytes *= ndefl
-    # Eager seed/project callers temporarily request ring-layout psi views.
-    # Price their additional carriers; the solve itself takes resting 2-D psi.
-    ring_bytes = sum(int(a.size*a.dtype.itemsize) //
-        int(mesh.shape["x" if key.endswith("_X") else "y"])
-        for key in _PSI_KEYS if isinstance((a := dq.get(key)), jax.Array))
+    # Eager seed/project callers reuse the already-ring-layout per-q psi carriers
+    # (no per-matvec 2D->ring reshard); ring_bytes is 0 additional here.
+    ring_bytes = 0
     figures = {}
 
     def build(units):
@@ -915,22 +1038,17 @@ def sweep_q_wedge(
     # the finite-q ``V_q0``, so it genuinely is per-q.
     if route not in ("plain", "lift"):
         raise ValueError(f"route must be 'plain' or 'lift', got {route!r}")
+    lift = (route == "lift")
     # Explicit physical R/A states require no TRS gauge construction or
     # host gathering. The old folded RPA path remains the control.
     data = _psi_ring_view(data)
+    # Build the matvec with include_v=False on route='lift' (when no full-H
+    # moments are needed) so the zero-V Hartree ring is skipped at trace time;
+    # moments still require the full-H matvec with include_v=True.
+    skip_v_in_matvec = bool(lift and not with_moments and (include_w or data.get("physical_branches", False)))
     matvec, _, gen, snapshot, sh = build_ladder_resolvent(
-        mesh_xy, data, include_w=include_w)
+        mesh_xy, data, include_w=include_w, include_v=(not skip_v_in_matvec))
     # ROUTE A (the Woodbury ring lift), as two constant tiles and nothing else.
-    # The Hartree ring is the rank-N_mu dyad ``sigma v tau``; removing it from
-    # the Krylov problem EXACTLY is (i) zero the ``V_q0`` the MATVEC reads —
-    # only ``apply_V_ring_only`` reads it — and (ii) project with the IDENTITY
-    # so the tile is ``T = Pi v`` and not ``v Pi v``.  The caller closes with
-    # ``W - v = v T (I - T)^{-1}``.  MEASURED (opt_precond 2026-08-16, and
-    # reproduced by opt_integration): 14.5 -> 11.1 GMRES iterations at z=0 and
-    # a 60x SMALLER true residual at the same nominal tolerance, because with
-    # the ring gone the projected residual GMRES exits on is honest.  The
-    # per-iteration cost is unchanged (the ring is ~4 % of the ladder matvec).
-    lift = (route == "lift")
     if lift:
         n_pad = int(data["V_q0"].shape[0])
         zero_v = jnp.zeros((n_pad, n_pad), dtype=data["V_q0"].dtype, device=sh.V)
@@ -944,6 +1062,11 @@ def sweep_q_wedge(
     z_list_ry = np.asarray(z_list_ry, dtype=np.complex128)
     if deflation_rank is None:
         deflation_rank = LADDER_DEFLATION_RANK if include_w else 0
+    check_wbse_memory_limit(
+        data, mesh_xy, include_w=include_w,
+        max_krylov_vecs=min(int(gmres_max_iter), 64),
+        deflation_rank=int(deflation_rank),
+    )
     physical = bool(data.get("physical_branches", False))
     op_fn = partial(ladder_matvec_operands if physical else matvec_operands,
                     include_W=include_w)
@@ -955,16 +1078,19 @@ def sweep_q_wedge(
 
     def _q_payload(iq, qv):
         q = (int(qv[0]), int(qv[1]), int(qv[2]))
-        dq = _psi_at_rest_2d(
-            build_finite_q_data(_psi_ring_view(data), q, mesh_xy,
-                                physical_branches=physical), mesh_xy)
+        # Gather ring-layout psi ONCE per q (never per matvec): eliminates
+        # 4 psi AllGathers per GMRES iteration while keeping base `data` 2-D
+        # at rest and releasing per-q ring psi immediately when q finishes.
+        dq = build_finite_q_data(
+            _psi_ring_view(data), q, mesh_xy,
+            physical_branches=physical, omit_M=physical)
         # Each physical branch has its own exact diagonal. The lifted
         # solve removes only the Hartree tile from that same operator.
         solve_dq = dict(dq)
         if lift:
             solve_dq["V_q0"] = zero_v
         diag_hq = build_preconditioner_diagonal_sharded(
-            _psi_ring_view(solve_dq), mesh_xy,
+            solve_dq, mesh_xy,
             include_W=include_w, use_tda=False, exchange_channel="singlet")
         if build_hook is not None:
             build_hook(iq, q, dq)
@@ -985,25 +1111,11 @@ def sweep_q_wedge(
         # the probe, so the eigenvectors every column pays for are found once.
         defl_by_z: dict = {}
         for c0, n_real, G in probe_blocks_for_q(iq, q):
-            # NOT cast to float64 here: ``build_probe_rhs`` REFUSES a complex
-            # probe block by name, and a cast on this line would discard its
-            # imaginary part first (numpy's complex -> float is a warning, not
-            # an error).  The seed is real-valued by construction — every
-            # probe in the tree is a unit column or the identity — and that is
-            # now an assumption the code states rather than one it enforces by
-            # silently losing half the operand.
-            # SEED HOIST: stage 1 reads the probe block and the q-shifted
-            # payload and NOTHING z-dependent, so it is built once per
-            # (q, probe block) rather than once per (q, block, z).  Three
-            # dispatches per (q, z) on the RPA arm — the seed rebuilds M_X
-            # locally and costs ~27 RPA-matvec-equivalents there (opt_shifts,
-            # 2026-08-16) — and free on the ladder arm, where the matvec
-            # dwarfs it.
-            rhs = build_probe_rhs(G, _psi_ring_view(dq), gen, sh)
+            rhs = build_probe_rhs(G, dq, gen, sh)
             moments = {}
             if with_moments and any(iz == 0 for iz, _z in z_items):
                 moments = _project_screening_actions(
-                    moment_actions(rhs, op_fn(dq)), dq, snapshot, view=_psi_ring_view)
+                    moment_actions(rhs, op_fn(dq)), dq, snapshot, view=None)
             # Multi-shift Krylov reuse: when solving multiple shifts at the same
             # (q, probe block) without slope actions or per-shift deflation, share
             # ONE Arnoldi basis across all shifts (2-4x fewer matvecs, exact parity).
@@ -1014,7 +1126,7 @@ def sweep_q_wedge(
                     max_iter=gmres_max_iter, tol=gmres_tol, rhs=rhs,
                     solve_data=(solve_dq if lift else None),
                     snapshot_v=(eye_v if lift else None),
-                    operands_fn=op_fn, view=_psi_ring_view)
+                    operands_fn=op_fn, view=None)
                 for (iz, z), W_tile, resids, iters in zip(z_items, W_tiles, res_list, it_list):
                     if with_moments:
                         fields = dict(moments) if iz == 0 else {}
@@ -1038,7 +1150,7 @@ def sweep_q_wedge(
                     snapshot_v=(eye_v if lift else None),
                     operands_fn=op_fn,
                     deflation=defl_by_z.get(iz),
-                    view=_psi_ring_view, with_slope=with_slope)
+                    view=None, with_slope=with_slope)
                 W_tile, resids, iters = result[:3]
                 if with_slope or with_moments:
                     fields = dict(result[3]) if with_slope else {}
@@ -1210,7 +1322,7 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path=N
             restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
             input_file=input_file, inject_head=False, inject_w_head=include_w,
             q0_head="diagonal", load_v_full=False, native_grid_only=True,
-            need_W=include_w, exchange_channel="singlet", w_series="w_rpa")
+            need_W=include_w, hoist_m=False, exchange_channel="singlet", w_series="w_rpa")
         # This Gamma-only payload is owned here. Supplied data is borrowed,
         # including a body's already prepared W_R, and is never donated here.
         if include_w:
@@ -1235,7 +1347,7 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path=N
         n_cond_pad=int(data["n_cond_pad"]),
         n_val_pad=int(data["n_val_pad"]))
     head_data = build_finite_q_data(_psi_ring_view(data), (0, 0, 0), mesh_xy,
-                                    physical_branches=True)
+                                    physical_branches=True, omit_M=True)
     head_op = build_head_operator(mesh_xy, head_data, include_w=include_w)
     return head_op, head_data, d_pair, delta_cv
 
@@ -1391,8 +1503,9 @@ def compute_wc_qwedge(
         data = load_bse_data_from_restart_sharded(
             restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
             input_file=input_file, inject_head=False, inject_w_head=include_w,
-            q0_head="diagonal", load_v_full=True, native_grid_only=True,
-            need_W=include_w, exchange_channel="singlet", w_series="w_rpa")
+            q0_head="diagonal", load_v_full=False, load_v_qirr=True,
+            native_grid_only=True, need_W=include_w, hoist_m=False,
+            exchange_channel="singlet", w_series="w_rpa")
         # The public facade owns this restart read; no caller can retain W_q.
         # Per-q diagonals and the optional later head share the small saved q=0
         # slice and this one W_R instead of keeping both all-q representations.

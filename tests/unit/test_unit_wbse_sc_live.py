@@ -559,3 +559,137 @@ def test_sc_iteration_preserves_rpa_pre_unfold_capture_for_tangential_wbse():
     assert "_keep_rpa_static_w = (rpa_static_w_map is not None)" in src
     assert "if _fresh_screening and not (_keep_static_w or _keep_rpa_static_w):" in src
 
+
+def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monkeypatch):
+    """Step 2 verification: multi-trial unified W+V, include_V=False, factorized diag,
+    V_q_irr extraction (resident & spilled, identity & permuted basis), structural
+    matvec cache reuse, and GATE w_bse_memory_limit refusal."""
+    from bse import bse_stack_matvec as bsm
+    from bse.bse_gmres import (
+        build_preconditioner_diagonal_sharded, ensure_W_R, ladder_matvec_operands,
+    )
+    from bse.bse_loading import build_live_ladder_bse_data
+    from bse.bse_ring_comm import (
+        build_bse_ring_matvec_full, build_density_snapshot_operator,
+        build_realspace_random_transition_generator, make_bse_shardings,
+    )
+    from bse.bse_w_exact import _extract_v_q_tile, build_finite_q_data
+    from bse.w_ladder import build_ladder_resolvent, check_wbse_memory_limit
+    from common.collectives import device_put_process_local, gather_to_host
+    from ffi.fft import xla_reference
+
+    rng = np.random.default_rng(20261213)
+    for mesh in _cpu_meshes():
+        sh = make_bse_shardings(mesh)
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        nkx, nky, nkz = 3, 1, 1
+        nk = nkx * nky * nkz
+        nc, nv, ns, mu = 4, 2, 2, 16
+        put = lambda a, s: device_put_process_local(np.asarray(a), s)
+
+        pc = rng.normal(size=(nk, nc, ns, mu)) + 1j * rng.normal(size=(nk, nc, ns, mu))
+        pv = rng.normal(size=(nk, nv, ns, mu)) + 1j * rng.normal(size=(nk, nv, ns, mu))
+        ec = np.linspace(0.5, 1.5, nc)[None, :].repeat(nk, axis=0)
+        ev = np.linspace(-0.8, -0.2, nv)[None, :].repeat(nk, axis=0)
+        # Hermitized static real-space W_R (tests float64 path too) & genuinely complex W_R.
+        W_real_r = rng.normal(size=(mu, mu, nkx, nky, nkz)) * 0.05
+        W_q_real = np.fft.fftn(W_real_r, axes=(2, 3, 4), norm="ortho")
+        V_full = np.zeros((mu, mu, nkx, nky, nkz), dtype=np.complex128)
+        for iq in range(nk):
+            m = rng.normal(size=(mu, mu)) + 1j * rng.normal(size=(mu, mu))
+            V_full[:, :, iq, 0, 0] = 0.05 * (m + m.conj().T)
+
+        data = dict(
+            nkx=nkx, nky=nky, nkz=nkz, n_cond=nc, n_val=nv,
+            n_cond_pad=nc, n_val_pad=nv, n_rmu=mu, n_rmu_pad=mu,
+            psi_c_X=put(pc, sh.psi_x), psi_c_Y=put(pc, sh.psi_y),
+            psi_v_X=put(pv, sh.psi_x), psi_v_Y=put(pv, sh.psi_y),
+            eps_c=put(ec, sh.eps), eps_v=put(ev, sh.eps),
+            W_q=put(W_q_real, sh.W), V_q0=put(V_full[:, :, 0, 0, 0], sh.V),
+            V_q_full=put(V_full, sh.W),
+        )
+        with xla_reference():
+            ensure_W_R(data, True, mesh, consume_W_q=True)
+            # Static real W_R auto-compresses to float64 and releases complex128 copy.
+            assert data["W_R"].dtype == jnp.float64 and data["W_q"] is None
+
+            # Compare omit_M=True vs omit_M=False for preconditioner diagonal & matvec (bt=1, 4).
+            dq_m = build_finite_q_data(data, (1, 0, 0), mesh, physical_branches=True, omit_M=False)
+            dq_nom = build_finite_q_data(data, (1, 0, 0), mesh, physical_branches=True, omit_M=True)
+            assert dq_nom["M"] is None and dq_nom["M_A"] is None
+            diag_m = np.asarray(gather_to_host(
+                build_preconditioner_diagonal_sharded(dq_m, mesh, include_W=True, use_tda=False)))
+            diag_nom = np.asarray(gather_to_host(
+                build_preconditioner_diagonal_sharded(dq_nom, mesh, include_W=True, use_tda=False)))
+            np.testing.assert_allclose(diag_nom, diag_m, rtol=1e-13, atol=1e-13)
+
+            ops = ladder_matvec_operands(dq_nom, include_W=True)
+            mv_full = build_bse_ring_matvec_full(
+                mesh, nkx, nky, nkz, low_mem=True, include_W=True, include_V=True,
+                screening=True, physical_branches=True)
+            mv_ref = build_bse_ring_matvec_full(
+                mesh, nkx, nky, nkz, low_mem=False, include_W=True, include_V=True,
+                screening=True, physical_branches=True)
+            mv_nov = build_bse_ring_matvec_full(
+                mesh, nkx, nky, nkz, low_mem=True, include_W=True, include_V=False,
+                screening=True, physical_branches=True)
+            for bt in (1, 4):
+                xy = rng.normal(size=(2, bt, nc, nv, nk)) + 1j * rng.normal(size=(2, bt, nc, nv, nk))
+                xy_d = put(xy, sh.X_full)
+                got = np.asarray(gather_to_host(mv_full(xy_d, *ops)))
+                ref = np.asarray(gather_to_host(mv_ref(xy_d, *ops)))
+                np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+                # include_V=False matches zeroing V_q0 exactly.
+                ops_zv = (dict(ops[0], V_q0=jnp.zeros_like(ops[0]["V_q0"])),)
+                got_nov = np.asarray(gather_to_host(mv_nov(xy_d, *ops)))
+                ref_nov = np.asarray(gather_to_host(mv_full(xy_d, *ops_zv)))
+                np.testing.assert_allclose(got_nov, ref_nov, rtol=1e-13, atol=1e-13)
+
+            # Tiled gen & snapshot match exact NumPy reference.
+            b_p = 4
+            r_np = rng.normal(size=(b_p, mu, nk))
+            r_d = put(r_np, sh.S)
+            gen = build_realspace_random_transition_generator(mesh, nkx, nky, nkz, nc, nv)
+            gen_got = np.asarray(gather_to_host(gen(r_d, data["psi_c_X"], data["psi_v_X"], data["V_q0"])))
+            U_ref = np.einsum("MN,bNk->bMk", V_full[:, :, 0, 0, 0], r_np)
+            M_ref = np.einsum("kcsm,kvsm->kcvm", pc.conj(), pv)
+            gen_ref = np.einsum("kcvM,bMk->bcvk", M_ref, U_ref) / np.sqrt(nk)
+            np.testing.assert_allclose(gen_got, gen_ref, rtol=1e-12, atol=1e-12)
+
+            x_np = rng.normal(size=(b_p, nc, nv, nk)) + 1j * rng.normal(size=(b_p, nc, nv, nk))
+            x_d = put(x_np, sh.X)
+            snap = build_density_snapshot_operator(mesh, nkx, nky, nkz, scatter_nu_on_y=True)
+            snap_got = np.asarray(gather_to_host(snap(x_d, data["psi_c_Y"], data["psi_v_Y"], data["V_q0"])))
+            snap_ref = (V_full[:, :, 0, 0, 0] @ (np.einsum("kcvN,bcvk->bN", M_ref.conj(), x_np) / np.sqrt(nk)).T)
+            np.testing.assert_allclose(snap_got, snap_ref, rtol=1e-12, atol=1e-12)
+
+            # Structural matvec cache reuses the exact same matvec object across calls.
+            mv1, *_ = build_ladder_resolvent(mesh, dict(data), include_w=True)
+            mv2, *_ = build_ladder_resolvent(mesh, dict(data), include_w=True)
+            assert mv1 is mv2
+
+        # Memory limit gate refuses with exact breakdown when room is too small, passes when ample.
+        with pytest.raises(ValueError, match="GATE w_bse_memory_limit"):
+            check_wbse_memory_limit(data, mesh, include_w=True, max_krylov_vecs=32,
+                                    deflation_rank=64, room_bytes=1024)
+        info = check_wbse_memory_limit(data, mesh, include_w=True, max_krylov_vecs=32,
+                                       deflation_rank=64, room_bytes=1 << 34)
+        assert info["required_bytes"] > 0
+
+        # Live payload with load_v_qirr=True (resident & spilled, permuted basis) matches load_v_full=True.
+        for spill_v in (False, True):
+            b = _make_live_bundle(mesh, permute_basis=True, spill_v=spill_v)
+            d_full = build_live_ladder_bse_data(
+                b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
+                whead_rpa_0=10.0, cell_volume=120.0, include_w=True, load_v_full=True)
+            d_irr = build_live_ladder_bse_data(
+                b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
+                whead_rpa_0=10.0, cell_volume=120.0, include_w=True,
+                load_v_full=False, load_v_qirr=True, hoist_m=False)
+            assert d_irr["V_q_full"] is None and d_irr["M"] is None
+            for q in ((0, 0, 0), (1, 0, 0)):
+                v_got = np.asarray(gather_to_host(_extract_v_q_tile(d_irr, q, mesh)))
+                v_ref = np.asarray(gather_to_host(_extract_v_q_tile(d_full, q, mesh)))
+                np.testing.assert_allclose(v_got, v_ref, rtol=1e-13, atol=1e-13)
+
+
