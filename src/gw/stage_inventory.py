@@ -140,11 +140,15 @@ def _platform_contexts(platform: str = "CUDA") -> tuple[float, float]:
     return ctx1, ctx2
 
 
-def _units(d: Deck, P: int) -> dict:
+def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dict:
     mu, nb = _pad(d.nmu, P), _pad(d.nb, P)
+    px, py = _mesh_shape(P, mesh_shape)
+    single_face = (int(d.ns) != 4 and px == py)
     M = C16 * mu * mu / P
+    F1 = C16 * d.n_parent * nb * d.ns * mu / P
+    n_faces = 1 if single_face else 2
     return dict(mu=mu, nb=nb, M=M, QM=d.nq * M, n2=C16 * mu * mu,
-                F=2 * C16 * d.n_parent * nb * d.ns * mu / P,
+                F=n_faces * F1, F1=F1, n_faces=n_faces, single_face=single_face,
                 PsiG=C16 * d.n_parent * nb * d.ns * d.ng / P)
 
 
@@ -186,7 +190,7 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     )
     from gw.subtile_stream import select_subtile_2d_grid
     from runtime.tiles import TILE_BYTES
-    u = _units(d, P)
+    u = _units(d, P, mesh_shape=mesh_shape)
     px, py = _mesh_shape(P, mesh_shape)
     lim = BUDGET["local"] if budget is None else float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
@@ -215,11 +219,11 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     acc0 = u["QM"]
     consumer = acc0 + window + scr_1x1
     residents = u["F"] if v_on_host else (u["QM"] + u["F"])
-    banks = (px + py) / 2 * u["F"]
+    banks = (px + py) * u["F1"]
     if residents + banks + consumer <= lim:
         return dict(layout="axis", residents=residents, xla=banks + consumer,
                     banks=banks, acc0=acc0, window=window, scratch=scr_1x1,
-                    source=f"axis banks (px+py)/2 F + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
+                    source=f"axis banks (px+py) F1 + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
     is_cpu = (plat_u == "CPU")
     if not is_cpu:
@@ -239,8 +243,10 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
             _last_terms[(s_mu, s_nu)] = (psi_sub, acc_sub, win_sub, scr_sub)
             return psi_sub + acc_sub + win_sub + scr_sub
 
+        headroom_target = max(0.0, 0.84 * lim - residents)
         sel = select_subtile_2d_grid(
-            mu_loc, nu, need_bytes_fn=_need_chi_sub, room_bytes=room, safety=0.90, max_slabs=32,
+            mu_loc, nu, need_bytes_fn=_need_chi_sub, room_bytes=room, safety=0.90,
+            headroom_target_bytes=headroom_target, max_slabs=32,
         )
         if sel is not None:
             n_mu, n_nu, s_mu, s_nu = sel
@@ -279,7 +285,7 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
     ``V_q`` stays in ``QHostSpill`` and is never restored to GPU (no ``QM + F``
     floor).
     """
-    u = _units(d, P)
+    u = _units(d, P, mesh_shape=mesh_shape)
     fft_ok = bool(d.fft and len(d.fft) == 3 and all(int(x) > 1 for x in d.fft))
     if fft_ok:
         z = zeta_plan(d, P, budget=budget, platform=platform, mesh_shape=mesh_shape)
@@ -315,7 +321,7 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
     from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
     from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
     px, py = _mesh_shape(P, mesh_shape)
-    u = _units(d, P)
+    u = _units(d, P, mesh_shape=mesh_shape)
     plat_u = str(platform or "CUDA").strip().upper()
     fused_w = plat_u == "CUDA"
     # Match runtime mpa/sigma.py:3094-3108: ROCm k-box stores rows in kernel when
@@ -377,7 +383,7 @@ def sigma_subtile_2d_route(
     if room_before_poles <= 0.0:
         return None
     px, py = _mesh_shape(P, mesh_shape)
-    u = _units(d, P)
+    u = _units(d, P, mesh_shape=mesh_shape)
     mu_loc = max(1, u["mu"] // px)
     nu_loc = max(1, u["mu"] // py)
     fused_w = plat_u == "CUDA"
@@ -458,7 +464,7 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     """The charge μ-batch fit's :class:`gw.gflat_memory_model.MuBatchPlan`, C on the face."""
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
-    u = _units(d, P)
+    u = _units(d, P, mesh_shape=mesh_shape)
     lim = default_budget_for_platform(platform, "local") if budget is None else float(budget)
     plat_u = str(platform or "CUDA").strip().upper()
     is_cpu = plat_u == "CPU"

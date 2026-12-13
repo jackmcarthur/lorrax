@@ -2083,6 +2083,16 @@ def _single_pass_peak(tile, read_peak, step_peak, tail_peak, writer, zeta_io):
                tail_peak + written)
 
 
+_DEFAULT_ZSTORE_ASYNC_STAGE_BYTES = 256 << 20
+_MAX_ZSTORE_ASYNC_STAGE_BYTES = 512 << 20
+
+
+def _safe_delete_array(arr) -> None:
+    """Release a device ``jax.Array`` if it is still live."""
+    if isinstance(arr, jax.Array) and hasattr(arr, "delete") and not arr.is_deleted():
+        arr.delete()
+
+
 class ZStore:
     """Write-once ``Z_q(μ, G)``; the GPU holds only the batch being written.
 
@@ -2114,10 +2124,18 @@ class ZStore:
 
     def __init__(self, *, mesh: Mesh, q_axis, mu_pad: int, g_axis, b: int,
                  placement: str, scratch_path: str | None = None,
-                 packed_from_slot=None, n_batch: int | None = None):
+                 packed_from_slot=None, n_batch: int | None = None,
+                 async_write: bool = True,
+                 async_stage_bytes: int = _DEFAULT_ZSTORE_ASYNC_STAGE_BYTES):
         """``q_axis``: stored q rows (carrier a multiple of P); ``g_axis``: the
         ζ sphere cut into whole G tiles (divisor = ``G_tile``).  Both are
-        ``runtime.padding.PaddedAxis`` records the kernel and the finalize share."""
+        ``runtime.padding.PaddedAxis`` records the kernel and the finalize share.
+
+        ``async_write=True`` enables a strictly bounded 1-batch background writer
+        (single ``ThreadPoolExecutor(max_workers=1)`` + ONE reusable host staging
+        buffer capped at ``min(async_stage_bytes, 512 MiB)``) so batch ``β``'s
+        write overlaps batch ``β + 1``'s GPU compute with zero unbounded queuing.
+        """
         self.mesh = mesh
         self.P = _mesh_size(mesh)
         self.q_axis, self.g_axis = q_axis, g_axis
@@ -2128,6 +2146,23 @@ class ZStore:
         if self.b % self.P:
             raise ValueError(f"ZStore: batch {b} must be a multiple of P={self.P} "
                              "(each rank owns b/P of its rows)")
+        stage_req = int(async_stage_bytes)
+        if stage_req <= 0:
+            raise ValueError(f"ZStore: async_stage_bytes must be > 0, got {async_stage_bytes}")
+        self._stage_cap = min(stage_req, _MAX_ZSTORE_ASYNC_STAGE_BYTES)
+        self._async_write = bool(async_write)
+        self._writer_exec: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="zstore-write")
+            if self._async_write else None
+        )
+        self._pending_future = None
+        self._stage_buf: np.ndarray | None = None
+        self._ffi_warmed = False
+        self._closed = False
+        self._exec_finalizer = (
+            weakref.finalize(self, self._writer_exec.shutdown, wait=False)
+            if self._writer_exec is not None else None
+        )
         self.g_tile = g_axis.divisor
         self.n_Gt = g_axis.carrier // g_axis.divisor
         self.n_batch = (-(-self.mu_pad // self.b) if n_batch is None
@@ -2152,6 +2187,7 @@ class ZStore:
         self.bytes_read = 0
         self.t_write = 0.0
         self.t_read = 0.0
+        self._is_ffi_disk = False
         if self.placement == 'host':
             # One tile-major numpy block per addressable device, exact bytes
             # (Q·n_batch·c·N_G·16 per rank): a G tile's rows for every batch
@@ -2166,6 +2202,7 @@ class ZStore:
                 for dev in mesh.local_devices}
         elif self.placement == 'disk':
             from file_io.slab_io import SlabIO
+            from file_io._slab_io_ffi import _FfiBackend
             if scratch_path is None:
                 raise ValueError("ZStore(disk) needs scratch_path")
             self.path = str(scratch_path)
@@ -2176,58 +2213,335 @@ class ZStore:
             self._io = SlabIO(
                 self.path, mode='w', mesh=mesh, expected_bytes=expected_bytes
             )
+            self._is_ffi_disk = isinstance(getattr(self._io, "_backend", None), _FfiBackend)
             self._io.create_dataset(
                 'Z', shape=(self.n_Gt, self.Q, self.n_batch * self.b,
                             self.g_tile), dtype=np.complex128)
         else:
             raise ValueError(f"ZStore: unknown placement {placement!r}")
 
+    @property
+    def async_write_enabled(self) -> bool:
+        """True when strictly bounded 1-batch async writing is active."""
+        return bool(self._async_write and self._writer_exec is not None)
+
+    @property
+    def async_stage_bytes(self) -> int:
+        """Configured upper bound (bytes) on the single reusable host staging buffer."""
+        return int(self._stage_cap)
+
+    @property
+    def stage_buffer_bytes(self) -> int:
+        """Allocated bytes of the single reusable host staging buffer (always ``<= async_stage_bytes``)."""
+        return 0 if self._stage_buf is None else int(self._stage_buf.nbytes)
+
+    def _ensure_stage_buf(self, n_elem: int) -> np.ndarray:
+        """Return a view of the single reusable complex128 staging buffer (strictly ``<= _stage_cap``)."""
+        max_elems = max(1, self._stage_cap // 16)
+        need = min(max(1, int(n_elem)), max_elems)
+        if self._stage_buf is None or self._stage_buf.size < need:
+            self._stage_buf = np.empty((need,), dtype=np.complex128)
+        return self._stage_buf[:need]
+
+    def _wait_async(self, *, suppress_error: bool = False) -> None:
+        """Drain the single in-flight async write future, propagating any write error."""
+        fut = self._pending_future
+        if fut is None:
+            return
+        self._pending_future = None
+        t0 = time.perf_counter()
+        try:
+            fut.result()
+        except BaseException:
+            if not suppress_error:
+                raise
+        finally:
+            self.t_write += time.perf_counter() - t0
+
+    def _commit_host_stream_shard(self, dev_id: int, raw_q_c_gt_g,
+                                  beta_i: int, accumulate: bool) -> None:
+        """Stream one shard ``(Q, c, n_Gt, g_tile)`` into ``self._host`` through ``self._stage_buf``.
+
+        Each strip is converted via ``np.asarray(...)`` at ``<= self._stage_cap``
+        (``<= 512 MiB``) so PJRT never allocates a multi-GB pinned D2H staging buffer.
+        """
+        dst = self._host[dev_id]
+        max_elems = max(1, self._stage_cap // 16)
+        gt_elems = self.Q * self.c * self.g_tile
+        if gt_elems <= max_elems:
+            gt_step = max(1, min(self.n_Gt, max_elems // max(1, gt_elems)))
+            for gt0 in range(0, self.n_Gt, gt_step):
+                gn = min(gt_step, self.n_Gt - gt0)
+                buf = self._ensure_stage_buf(gn * gt_elems).reshape(gn, self.Q, self.c, self.g_tile)
+                strip = np.asarray(raw_q_c_gt_g[:, :, gt0:gt0 + gn, :])
+                np.copyto(buf, strip.transpose(2, 0, 1, 3))
+                if accumulate:
+                    dst[gt0:gt0 + gn, :, beta_i] += buf
+                else:
+                    dst[gt0:gt0 + gn, :, beta_i] = buf
+            return
+        cg_elems = self.c * self.g_tile
+        if cg_elems <= max_elems:
+            q_step = max(1, min(self.Q, max_elems // max(1, cg_elems)))
+            for gt0 in range(self.n_Gt):
+                for q0 in range(0, self.Q, q_step):
+                    qn = min(q_step, self.Q - q0)
+                    buf = self._ensure_stage_buf(qn * cg_elems).reshape(qn, self.c, self.g_tile)
+                    np.copyto(buf, np.asarray(raw_q_c_gt_g[q0:q0 + qn, :, gt0, :]))
+                    if accumulate:
+                        dst[gt0, q0:q0 + qn, beta_i] += buf
+                    else:
+                        dst[gt0, q0:q0 + qn, beta_i] = buf
+            return
+        g_step = max(1, min(self.g_tile, max_elems))
+        c_step = max(1, min(self.c, max_elems // max(1, g_step)))
+        for gt0 in range(self.n_Gt):
+            for q0 in range(self.Q):
+                for c0 in range(0, self.c, c_step):
+                    cn = min(c_step, self.c - c0)
+                    for g0 in range(0, self.g_tile, g_step):
+                        gn_g = min(g_step, self.g_tile - g0)
+                        buf = self._ensure_stage_buf(cn * gn_g).reshape(cn, gn_g)
+                        np.copyto(buf, np.asarray(raw_q_c_gt_g[q0, c0:c0 + cn, gt0, g0:g0 + gn_g]))
+                        if accumulate:
+                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] += buf
+                        else:
+                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] = buf
+
+    def _commit_serial_disk_shard(self, mu0: int, raw_q_c_gt_g, beta_i: int) -> None:
+        """Stream one shard ``(Q, c, n_Gt, g_tile)`` to serial ``SlabIO`` via ``self._stage_buf``."""
+        base_mu = beta_i * self.b + int(mu0)
+        max_elems = max(1, self._stage_cap // 16)
+        gt_elems = self.Q * self.c * self.g_tile
+        if gt_elems <= max_elems:
+            gt_step = max(1, min(self.n_Gt, max_elems // max(1, gt_elems)))
+            for gt0 in range(0, self.n_Gt, gt_step):
+                gn = min(gt_step, self.n_Gt - gt0)
+                buf = self._ensure_stage_buf(gn * gt_elems).reshape(gn, self.Q, self.c, self.g_tile)
+                strip = np.asarray(raw_q_c_gt_g[:, :, gt0:gt0 + gn, :])
+                np.copyto(buf, strip.transpose(2, 0, 1, 3))
+                self._io.write_slab('Z', buf, offset=(gt0, 0, base_mu, 0))
+            return
+        cg_elems = self.c * self.g_tile
+        if cg_elems <= max_elems:
+            q_step = max(1, min(self.Q, max_elems // max(1, cg_elems)))
+            for gt0 in range(self.n_Gt):
+                for q0 in range(0, self.Q, q_step):
+                    qn = min(q_step, self.Q - q0)
+                    buf = self._ensure_stage_buf(qn * cg_elems).reshape(1, qn, self.c, self.g_tile)
+                    np.copyto(buf[0], np.asarray(raw_q_c_gt_g[q0:q0 + qn, :, gt0, :]))
+                    self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu, 0))
+            return
+        g_step = max(1, min(self.g_tile, max_elems))
+        c_step = max(1, min(self.c, max_elems // max(1, g_step)))
+        for gt0 in range(self.n_Gt):
+            for q0 in range(self.Q):
+                for c0 in range(0, self.c, c_step):
+                    cn = min(c_step, self.c - c0)
+                    for g0 in range(0, self.g_tile, g_step):
+                        gn_g = min(g_step, self.g_tile - g0)
+                        buf = self._ensure_stage_buf(cn * gn_g).reshape(1, 1, cn, gn_g)
+                        np.copyto(buf[0, 0], np.asarray(raw_q_c_gt_g[q0, c0:c0 + cn, gt0, g0:g0 + gn_g]))
+                        self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu + c0, g0))
+
     # -- write ------------------------------------------------------------
-    def write_batch(self, beta: int, rows: jax.Array, *, accumulate: bool = False) -> None:
+    def write_batch(self, beta: int, rows: jax.Array, *,
+                    accumulate: bool = False, consume_rows: bool = False) -> None:
         """``rows (Q, b, n_Gt·G_tile)`` at ``P(None, ('x','y'), None)`` for batch ``beta``.
 
         When ``accumulate=True`` (Tier-3 multi-pass streaming), adds ``rows``
         into the existing batch slab in place (host ``+=`` or disk
         ``sync_writes -> read_slab -> add -> write_slab``).
+
+        With ``async_write=True``, at most ONE batch is ever in flight on the
+        dedicated writer thread, reusing ONE host staging buffer capped at
+        ``<= async_stage_bytes <= 512 MiB``.  When ``consume_rows=True``,
+        releases ``rows`` as soon as it is staged or committed.
         """
+        self._wait_async()
         t0 = time.perf_counter()
         beta_i = int(beta)
+        acc_b = bool(accumulate)
+        consume_b = bool(consume_rows)
         if self.placement == 'host':
-            # The next batch is already dispatched, so this D2H overlaps it.
-            for shard in rows.addressable_shards:
-                d = np.asarray(shard.data).reshape(self.Q, self.c, self.n_Gt,
-                                                   self.g_tile).transpose(2, 0, 1, 3)
-                if accumulate:
-                    self._host[shard.device.id][:, :, beta_i] += d
-                else:
-                    self._host[shard.device.id][:, :, beta_i] = d
-        else:
-            if accumulate:
-                self._io.sync_writes()
-                prev = self._io.read_slab(
-                    'Z',
-                    shape=(self.n_Gt, self.Q, self.b, self.g_tile),
-                    offset=(0, 0, beta_i * self.b, 0),
-                    mesh=self.mesh,
-                    partition_spec=P(None, None, _XY, None),
+            shards = list(rows.addressable_shards)
+            shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
+            total_local_bytes = len(shards) * shard_elems * 16
+            if (not self.async_write_enabled) or not shards:
+                try:
+                    for shard in shards:
+                        d = np.asarray(shard.data).reshape(
+                            self.Q, self.c, self.n_Gt, self.g_tile
+                        ).transpose(2, 0, 1, 3)
+                        if acc_b:
+                            self._host[shard.device.id][:, :, beta_i] += d
+                        else:
+                            self._host[shard.device.id][:, :, beta_i] = d
+                finally:
+                    if consume_b:
+                        _safe_delete_array(rows)
+            elif total_local_bytes <= self._stage_cap:
+                buf = self._ensure_stage_buf(len(shards) * shard_elems).reshape(
+                    len(shards), self.Q, self.c, self.n_Gt, self.g_tile
                 )
-                tiled = _tile_rows_add(
-                    self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(prev, rows)
-                self.bytes_read += self.Q * self.b * self.n_Gt * self.g_tile * 16
+                dev_ids = tuple(shard.device.id for shard in shards)
+                try:
+                    for i_sh, shard in enumerate(shards):
+                        np.copyto(
+                            buf[i_sh],
+                            np.asarray(shard.data).reshape(self.Q, self.c, self.n_Gt, self.g_tile),
+                        )
+                finally:
+                    if consume_b:
+                        _safe_delete_array(rows)
+
+                def _host_staged_worker(_buf=buf, _dev_ids=dev_ids, _beta=beta_i, _acc=acc_b):
+                    for i_sh, dev_id in enumerate(_dev_ids):
+                        d = _buf[i_sh].transpose(2, 0, 1, 3)
+                        if _acc:
+                            self._host[dev_id][:, :, _beta] += d
+                        else:
+                            self._host[dev_id][:, :, _beta] = d
+
+                self._pending_future = self._writer_exec.submit(_host_staged_worker)
             else:
+                def _host_stream_worker(_rows=rows, _shards=shards, _beta=beta_i,
+                                        _acc=acc_b, _consume=consume_b):
+                    try:
+                        for shard in _shards:
+                            raw = shard.data.reshape(self.Q, self.c, self.n_Gt, self.g_tile)
+                            self._commit_host_stream_shard(shard.device.id, raw, _beta, _acc)
+                    finally:
+                        if _consume:
+                            _safe_delete_array(_rows)
+
+                self._pending_future = self._writer_exec.submit(_host_stream_worker)
+        else:
+            if acc_b:
+                try:
+                    self._io.sync_writes()
+                    prev = self._io.read_slab(
+                        'Z',
+                        shape=(self.n_Gt, self.Q, self.b, self.g_tile),
+                        offset=(0, 0, beta_i * self.b, 0),
+                        mesh=self.mesh,
+                        partition_spec=P(None, None, _XY, None),
+                    )
+                    tiled = _tile_rows_add(
+                        self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(prev, rows)
+                    self.bytes_read += self.Q * self.b * self.n_Gt * self.g_tile * 16
+                    self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
+                    jax.block_until_ready(tiled)
+                finally:
+                    if consume_b:
+                        _safe_delete_array(rows)
+            elif self._is_ffi_disk:
                 tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
-            self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
-            jax.block_until_ready(tiled)
+                if (not self.async_write_enabled) or (not self._ffi_warmed):
+                    # Warm _lead_as_is_take + _compiled_write on the calling thread in
+                    # deterministic cross-rank order before enabling async overlap.
+                    try:
+                        if consume_b and tiled is not rows:
+                            jax.block_until_ready(tiled)
+                            _safe_delete_array(rows)
+                        self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
+                        self._io.sync_writes()
+                        self._ffi_warmed = True
+                    finally:
+                        _safe_delete_array(tiled)
+                        if consume_b:
+                            _safe_delete_array(rows)
+                else:
+                    def _disk_ffi_worker(_tiled=tiled, _rows=(rows if consume_b else None),
+                                         _beta=beta_i):
+                        try:
+                            jax.block_until_ready(_tiled)
+                            if _rows is not None and _rows is not _tiled:
+                                _safe_delete_array(_rows)
+                            self._io.write_slab('Z', _tiled, offset=(0, 0, _beta * self.b, 0))
+                            self._io.sync_writes()
+                        finally:
+                            _safe_delete_array(_tiled)
+                            if _rows is not None:
+                                _safe_delete_array(_rows)
+
+                    self._pending_future = self._writer_exec.submit(_disk_ffi_worker)
+            else:
+                if not self.async_write_enabled:
+                    tiled = None
+                    try:
+                        tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
+                        self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
+                        jax.block_until_ready(tiled)
+                    finally:
+                        _safe_delete_array(tiled)
+                        if consume_b:
+                            _safe_delete_array(rows)
+                else:
+                    uniq_shards = []
+                    seen_mu = set()
+                    for shard in rows.addressable_shards:
+                        mu0 = int(shard.index[1].start or 0)
+                        if mu0 in seen_mu:
+                            continue
+                        seen_mu.add(mu0)
+                        uniq_shards.append((mu0, shard))
+                    shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
+                    total_local_bytes = len(uniq_shards) * shard_elems * 16
+                    if not uniq_shards:
+                        if consume_b:
+                            _safe_delete_array(rows)
+                    elif total_local_bytes <= self._stage_cap:
+                        buf = self._ensure_stage_buf(len(uniq_shards) * shard_elems).reshape(
+                            len(uniq_shards), self.n_Gt, self.Q, self.c, self.g_tile
+                        )
+                        mu_starts = tuple(mu0 for mu0, _ in uniq_shards)
+                        try:
+                            for i_sh, (_, shard) in enumerate(uniq_shards):
+                                np.copyto(
+                                    buf[i_sh],
+                                    np.asarray(shard.data).reshape(
+                                        self.Q, self.c, self.n_Gt, self.g_tile
+                                    ).transpose(2, 0, 1, 3),
+                                )
+                        finally:
+                            if consume_b:
+                                _safe_delete_array(rows)
+
+                        def _disk_serial_staged_worker(_buf=buf, _mu_starts=mu_starts,
+                                                       _beta=beta_i):
+                            base_off = _beta * self.b
+                            for i_sh, mu0 in enumerate(_mu_starts):
+                                self._io.write_slab(
+                                    'Z', _buf[i_sh], offset=(0, 0, base_off + mu0, 0)
+                                )
+
+                        self._pending_future = self._writer_exec.submit(_disk_serial_staged_worker)
+                    else:
+                        def _disk_serial_stream_worker(_rows=rows, _uniq=uniq_shards,
+                                                       _beta=beta_i, _consume=consume_b):
+                            try:
+                                for mu0, shard in _uniq:
+                                    raw = shard.data.reshape(
+                                        self.Q, self.c, self.n_Gt, self.g_tile
+                                    )
+                                    self._commit_serial_disk_shard(mu0, raw, _beta)
+                            finally:
+                                if _consume:
+                                    _safe_delete_array(_rows)
+
+                        self._pending_future = self._writer_exec.submit(_disk_serial_stream_worker)
         self.bytes_written += self.Q * self.b * self.n_Gt * self.g_tile * 16
         self.t_write += time.perf_counter() - t0
 
     def sync(self) -> None:
-        """Drain this store's queued (asynchronous, collective) disk writes.
+        """Drain this store's queued (asynchronous, collective) writes.
 
         Two stores writing at once put two SlabIO worker threads' collective
         MPI-IO on the wire together, in an order no rank agrees on; a
         multi-channel fit drains each store before the next one writes.
         """
+        self._wait_async()
         if self.placement == 'disk':
             self._io.sync_writes()
 
@@ -2239,6 +2553,7 @@ class ZStore:
         ``q_idx`` (shape ``(1, mu_pad, g_tile)`` in face layout or
         ``(P, mu_pad, g_tile)`` in q-local layout).
         """
+        self._wait_async()
         t0 = time.perf_counter()
         t = int(t)
         single_q = q_idx is not None
@@ -2298,16 +2613,34 @@ class ZStore:
         return out
 
     def close(self) -> None:
-        if self.placement == 'host':
-            self._host.clear()
-        else:
-            self._io.close()
-            if jax.process_index() == 0:
-                import os
-                try:
-                    os.unlink(self.path)
-                except OSError:
-                    pass
+        if self._closed:
+            return
+        self._closed = True
+        write_err = None
+        try:
+            self._wait_async()
+        except BaseException as exc:
+            write_err = exc
+        finally:
+            if self._exec_finalizer is not None:
+                self._exec_finalizer.detach()
+                self._exec_finalizer = None
+            if self._writer_exec is not None:
+                self._writer_exec.shutdown(wait=True)
+                self._writer_exec = None
+            self._stage_buf = None
+            if self.placement == 'host':
+                self._host.clear()
+            else:
+                self._io.close()
+                if jax.process_index() == 0:
+                    import os
+                    try:
+                        os.unlink(self.path)
+                    except OSError:
+                        pass
+        if write_err is not None:
+            raise write_err
 
     def receipt(self) -> str:
         return (f"  Z store: placement={self.placement}, μ-owned rows, "

@@ -3384,7 +3384,24 @@ def _window_rotation_fn(b_lo, n_a, nmu_sharding, mun_sharding, full_nmu, full_mu
     return jax.jit(rotate, out_shardings=(nmu_sharding, mun_sharding))
 
 
+@lru_cache(maxsize=8)
+def _window_rotation_nmu_fn(b_lo, n_a, nmu_sharding, full_nmu):
+    """psi_A -> psi_A U on psi_nmu only (1× parent storage, Eq. 2)."""
+    win = slice(int(b_lo), int(b_lo) + int(n_a))
+
+    def rotate(psi_nmu, U, keep):
+        keep_n = keep.astype(psi_nmu.dtype)
+        rot_n = jnp.einsum("kmsu,kmi->kisu", psi_nmu[:, win], U.astype(psi_nmu.dtype))
+        return (psi_nmu * keep_n[None, :, None, None]).at[:, win].set(rot_n)
+    return jax.jit(rotate, out_shardings=nmu_sharding)
+
+
 def _rotate_faces(psi_nmu, psi_mun, U, b_lo, keep):
+    if psi_mun is None:
+        fn = _window_rotation_nmu_fn(
+            int(b_lo), int(U.shape[-1]), psi_nmu.sharding, tuple(psi_nmu.shape),
+        )
+        return fn(psi_nmu, jnp.asarray(U), jnp.asarray(keep)), None
     fn = _window_rotation_fn(int(b_lo), int(U.shape[-1]), psi_nmu.sharding, psi_mun.sharding,
                              tuple(psi_nmu.shape), tuple(psi_mun.shape))
     return fn(psi_nmu, psi_mun, jnp.asarray(U), jnp.asarray(keep))
@@ -3937,6 +3954,9 @@ def window_sigma_c(wfns, poles, window: dict, plan: dict, *, meta, mesh_xy, omeg
             f"pairing in {LINE_PAIRINGS}, no omega grid, branches=True (the line sweeps "
             "return their branch tables); fix: pass branches=True and drop omega_ry")
     psi_nmu, psi_mun = _rotate_faces(carrier.psi_nmu, carrier.psi_mun, U, b_lo, keep)
+    if rho_w is not None and psi_mun is None:
+        from .subtile_stream import nmu_to_mun_face
+        psi_mun = nmu_to_mun_face(psi_nmu, mesh_xy)
     rep = NamedSharding(mesh_xy, P(None, None))
     from common.collectives import device_put_process_local
     put = lambda a: device_put_process_local(np.ascontiguousarray(a), rep)

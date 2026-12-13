@@ -103,7 +103,8 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
                             real_times: bool = False,
                             sum_layout: str = "face",
                             selected_q=None,
-                            q_neg_idx=None):
+                            q_neg_idx=None,
+                            left_is_nmu: bool = False):
     """Build the face or parent imaginary-time response with vertices applied after unfold.
 
     ``sum_layout`` selects the prepared Green operands of the ordinary parent
@@ -171,12 +172,13 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
     fused = (vertex_pairs is None and not fermi_dirac and face_shape is not None
              and right_face_shape is None and k_unfold_plan is not None
              and not isinstance(k_unfold_plan, tuple))
+    eff_left_nmu = bool(left_is_nmu) and (not fused or sum_layout == "face")
     cache_key = (_mesh_key(mesh_xy), kgrid, ffi_dial_key(), kconv_backend(mesh_xy, kgrid), n_out,
                  complex_contour, layout, face_shape, right_face_shape,
                  vertex_classes, (tuple(id(p) for p in k_unfold_plan)
                                if isinstance(k_unfold_plan, tuple) else id(k_unfold_plan)),
                  fused, bool(real_times) and fused, sum_layout if fused else None,
-                 q_sel, q_neg_sel)
+                 q_sel, q_neg_sel, eff_left_nmu)
     if fermi_dirac:
         cache_key = cache_key + ("fermi_dirac", bool(ordered))
     if cache_key in _chi_minimax_kernel_cache:
@@ -190,7 +192,7 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
         kernel = _get_chi_minimax_kernel_fused(
             mesh_xy, kgrid, nk, n_out, complex_contour, face_shape,
             k_unfold_plan=k_unfold_plan, layout=sum_layout, real_times=bool(real_times),
-            selected_q=q_sel, q_neg_idx=q_neg_sel)
+            selected_q=q_sel, q_neg_idx=q_neg_sel, left_is_nmu=eff_left_nmu)
     else:
         kernel = _get_chi_minimax_kernel_face(
             mesh_xy, kgrid, nk, n_out, complex_contour, face_shape,
@@ -198,7 +200,7 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
             vertex_pairs=vertex_pairs,
             k_unfold_plan=k_unfold_plan, layout=layout,
             fermi_dirac=fermi_dirac, ordered=bool(ordered),
-            selected_q=q_sel, q_neg_idx=q_neg_sel)
+            selected_q=q_sel, q_neg_idx=q_neg_sel, left_is_nmu=eff_left_nmu)
     _chi_minimax_kernel_cache[cache_key] = kernel
     return kernel
 
@@ -597,7 +599,8 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                                  vertex_pairs=None,
                                  k_unfold_plan=None, layout="face",
                                  fermi_dirac=False, ordered=False,
-                                 selected_q=None, q_neg_idx=None):
+                                 selected_q=None, q_neg_idx=None,
+                                 left_is_nmu=False):
     """Build the node Green pair (step masks or Fermi-Dirac KMS weights) and integrate both response orientations."""
     from common.fft_helpers import make_flat_k_fftn
     from distrib_la import gemm_plan
@@ -640,10 +643,11 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
     _rep0 = P()
     _rep1 = P(None)
     _rep2 = P(None, None)
+    left_is_nmu = bool(left_is_nmu)
     _G_k_shard = NamedSharding(mesh_xy, _G_out_flatk)
     _chi_R_shard = NamedSharding(mesh_xy, _chi_R_spec)
-    _psi_mun_shard = NamedSharding(mesh_xy, _psi_mun_spec)
     _psi_nmu_shard = NamedSharding(mesh_xy, _psi_nmu_spec)
+    _psi_mun_shard = _psi_nmu_shard if left_is_nmu else NamedSharding(mesh_xy, _psi_mun_spec)
 
     # ONE planned GEMM, built here (eagerly, once) and shared by every Gv
     # and Gc build this kernel ever does — see distrib_la.gemm_plan's own
@@ -680,7 +684,8 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                        mask=mask_v, layout=layout, gemm=g_plan,
                        k_unfold_plan=left_plan,
                        right_k_unfold_plan=right_green_plan,
-                       trim_zero_bands=True, conjugate=True),
+                       trim_zero_bands=True, conjugate=True,
+                       left_is_nmu=left_is_nmu),
             _G_k_shard)
         Gc_k = jax.lax.with_sharding_constraint(
             build_G_tau(psi_mun_left, psi_nmu_right, enk_full,
@@ -688,7 +693,8 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                        mask=mask_c, layout=layout, gemm=g_plan,
                        k_unfold_plan=left_plan,
                        right_k_unfold_plan=right_green_plan,
-                       trim_zero_bands=True, conjugate=True),
+                       trim_zero_bands=True, conjugate=True,
+                       left_is_nmu=left_is_nmu),
             _G_k_shard)
         return Gv_k, Gc_k
 
@@ -720,7 +726,8 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                             band_weight=weight, layout=layout, gemm=g_plan,
                             k_unfold_plan=left_plan,
                             right_k_unfold_plan=right_green_plan,
-                            conjugate=not ordered),
+                            conjugate=not ordered,
+                            left_is_nmu=left_is_nmu),
                 _G_k_shard))
         return factors[0], factors[1]
 
@@ -893,7 +900,8 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
 
 def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
                                   face_shape, *, k_unfold_plan, layout="face",
-                                  real_times=False, selected_q=None, q_neg_idx=None):
+                                  real_times=False, selected_q=None, q_neg_idx=None,
+                                  left_is_nmu=False):
     """χ_R = Στ ατ Tr[conj(Gc_R) Gv_R], on orbit-closed centroid-row windows.
 
     The original τ scan and its one final forward transform run inside each
@@ -915,7 +923,7 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
     from symmetry_maps import DeviceLoadTables
     from .greens_function_kernel import build_G_tau, chi0_kconv_scratch, uses_device_conj_b
     from .subtile_stream import (GREEN_ROWS_SPEC, plan_passes, stream_passes, window_load,
-                                 window_rows, window_green_rows)
+                                 window_mun_rows_from_nmu, window_rows, window_green_rows)
     from .wavefunction_bundle import CHI_Q_SPEC as _chi_spec, CHI_R_SPEC as _chi_R_spec
 
     q_sel = _normalize_selected_q(selected_q, nk, caller="_get_chi_minimax_kernel_fused")
@@ -932,7 +940,9 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
     q_sel_np = None if q_sel is None else np.asarray(q_sel, dtype=np.int32)
     q_neg_sel_np = None if q_neg_sel is None else np.asarray(q_neg_sel, dtype=np.int32)
 
-    psi_mun_spec = GREEN_ROWS_SPEC if layout == "axis" else P(None, None, "x", "y")
+    left_is_nmu_face = bool(left_is_nmu) and layout == "face"
+    psi_mun_spec = (GREEN_ROWS_SPEC if layout == "axis"
+                    else (P(None, "x", None, "y") if left_is_nmu_face else P(None, None, "x", "y")))
     right_spec = P(None, None, "y") if layout == "axis" else P(None, "x", None, "y")
     nk_in, nb_full, n_rmu, ns = (int(v) for v in face_shape)
     if nk_in != k_unfold_plan.n_parent or k_unfold_plan.n_full != nk:
@@ -973,15 +983,19 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
         def prepare(window):
             if window is None:
                 left = window_green_rows(psi_mun, mesh_xy) if layout == "axis" else psi_mun
-                return left, load, {}
+                return left, load, {}, left_is_nmu_face
             s, lo, hi = window
-            left = (window_green_rows(psi_mun, mesh_xy, s, R) if layout == "axis" else
-                    window_rows(psi_mun, mesh_xy, s, R, axis=2, spec=psi_mun_spec))
+            if layout == "axis":
+                left = window_green_rows(psi_mun, mesh_xy, s, R)
+            elif left_is_nmu_face:
+                left = window_mun_rows_from_nmu(psi_mun, mesh_xy, s, R, input_layout="face")
+            else:
+                left = window_rows(psi_mun, mesh_xy, s, R, axis=2, spec=psi_mun_spec)
             return (left, window_load(load, mesh_xy, s, lo, hi, R, ns),
-                    dict(live=jnp.stack([lo, hi]).astype(jnp.int32)))
+                    dict(live=jnp.stack([lo, hi]).astype(jnp.int32)), False)
 
         def integrated_rows(ops, _):
-            left, pass_load, live = ops
+            left, pass_load, live, left_nmu_pass = ops
             zero = jax.lax.with_sharding_constraint(
                 jnp.zeros((n_out, nk, px * R, n_rmu), jnp.complex128), acc_shard)
 
@@ -994,7 +1008,7 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
                     e_ref=ref, mask=mask, layout=layout,
                     gemm=g_plan, k_unfold_plan=k_unfold_plan, trim_zero_bands=True,
                     unfold=False, real_weights=real_t, right=right if layout == "axis" else None,
-                    conj_right=use_conj_right)
+                    conj_right=use_conj_right, left_is_nmu=left_nmu_pass)
                 Gv = green(-tau, vmax, mask_v)
                 Gc = green(t_c, cmin, mask_c)
                 partners = () if Gv.conj_partner else (Gv.transpose, Gc.transpose)
@@ -1184,17 +1198,22 @@ def choose_chi_subtile_2d(
         return None
 
     ranks = max(1, int(mesh_xy.size))
-    F_default = 2.0 * 16.0 * float(nk_in) * float(nb_full) * float(ns) * float(n_rmu) / float(ranks)
+    _n_faces = 1.0 if (px == py and ns != 4) else 2.0
+    F_default = _n_faces * 16.0 * float(nk_in) * float(nb_full) * float(ns) * float(n_rmu) / float(ranks)
     f_b = F_default if F_bytes is None else float(F_bytes)
+    b_eff: float | None
     if live_room_bytes is not None:
         room = max(0.0, float(live_room_bytes))
+        b_eff = None if budget_bytes is None else float(budget_bytes)
     elif budget_bytes is not None:
-        room = max(0.0, float(budget_bytes) - f_b)
+        b_eff = float(budget_bytes)
+        room = max(0.0, b_eff - f_b)
     else:
         from lxkit import memory as _mem
-        b = float(device_budget_bytes())
+        b_eff = float(device_budget_bytes())
         live = float(_mem.room(bucketed=False)) if _mem.run() else None
-        room = max(0.0, min(b - f_b, live) if live is not None else (b - f_b))
+        room = max(0.0, min(b_eff - f_b, live) if live is not None else (b_eff - f_b))
+    headroom_target = None if b_eff is None else max(0.0, 0.84 * b_eff - f_b)
 
     g_tables = k_unfold_plan.unfold_load_tables()
     g_rsrc = getattr(g_tables, "rsrc", None)
@@ -1260,6 +1279,7 @@ def choose_chi_subtile_2d(
         need_bytes_fn=_need_est,
         room_bytes=room,
         safety=0.90,
+        headroom_target_bytes=headroom_target,
         max_slabs=32,
         max_row_slabs=len(row_cuts) + 1,
         max_col_slabs=len(col_cuts) + 1,
@@ -1487,7 +1507,7 @@ def _chi_face_panel_count(*, nk_in: int, nb_full: int, n_rmu: int, ns: int, R: i
 def _get_chi_fractional_contour_kernel(
     mesh_xy: Mesh, kgrid: tuple[int, int, int], n_out: int,
     *, layout: str = "face", face_shape=None, k_unfold_plan=None,
-    ordered=False,
+    ordered=False, left_is_nmu: bool = False,
 ):
     """Build the face or parent retarded response on one positive-time sweep.
 
@@ -1505,8 +1525,9 @@ def _get_chi_fractional_contour_kernel(
             f"_get_chi_fractional_contour_kernel: layout must be 'face' "
             f"got {layout!r}")
     ordered = bool(ordered)
+    left_is_nmu = bool(left_is_nmu)
     cache_key = ("fractional_contour", _mesh_key(mesh_xy), grid, ffi_dial_key(),
-                 n_out, layout, face_shape, id(k_unfold_plan), ordered)
+                 n_out, layout, face_shape, id(k_unfold_plan), ordered, left_is_nmu)
     if cache_key in _chi_minimax_kernel_cache:
         return _chi_minimax_kernel_cache[cache_key]
 
@@ -1516,7 +1537,7 @@ def _get_chi_fractional_contour_kernel(
             "face_shape=(nk, nb_full, n_rmu, nspinor)")
     kernel = _get_chi_fractional_contour_kernel_face(
         mesh_xy, grid, n_out, face_shape, k_unfold_plan=k_unfold_plan,
-        layout=layout, ordered=ordered)
+        layout=layout, ordered=ordered, left_is_nmu=left_is_nmu)
     _chi_minimax_kernel_cache[cache_key] = kernel
     return kernel
 
@@ -1525,7 +1546,7 @@ def _get_chi_fractional_contour_kernel_face(
     mesh_xy: Mesh, kgrid: tuple[int, int, int], n_out: int, face_shape,
     *, k_unfold_plan=None, layout="face", selected_q=None, pair_mode="retarded",
     bank_carry=False, ordered=False, vertex=False, band_ranges=None, stream_pass=None,
-    sum_layout="axis", node_poly=False,
+    sum_layout="axis", node_poly=False, left_is_nmu=False,
 ):
     """Integrate the retarded response using final occupied and unoccupied band weights.
 
@@ -1669,8 +1690,13 @@ def _get_chi_fractional_contour_kernel_face(
     rep2 = NamedSharding(mesh_xy, P(None, None))
     rep1 = NamedSharding(mesh_xy, P(None))
     rep0 = NamedSharding(mesh_xy, P())
-    psi_mun_shard = NamedSharding(mesh_xy, PSI_MUN_SPEC)
+    left_is_nmu = bool(left_is_nmu)
+    if left_is_nmu and photon is not None:
+        raise ValueError(
+            "_get_chi_fractional_contour_kernel_face: left_is_nmu=True is unsupported for bispinor photon streams"
+        )
     psi_nmu_shard = NamedSharding(mesh_xy, PSI_NMU_SPEC)
+    psi_mun_shard = psi_nmu_shard if left_is_nmu else NamedSharding(mesh_xy, PSI_MUN_SPEC)
     mun_input = (psi_mun_shard, psi_mun_shard) if photon else psi_mun_shard
     nmu_input = (psi_nmu_shard, psi_nmu_shard) if photon else psi_nmu_shard
 
@@ -1840,7 +1866,7 @@ def _get_chi_fractional_contour_kernel_face(
         *carry,
     ):
         # The caller supplies occ and 1-occ after support masking; do not invert again.
-        n_mu = (psi_mun.shape[2] if photon is None
+        n_mu = ((psi_mun.shape[3] if left_is_nmu else psi_mun.shape[2]) if photon is None
                 else photon.packed_layout.packed_extent)
         q_count = nk if selected_q is None else len(selected_q)
         # Selected rows accumulate in the output order (``rows``); a full
@@ -1888,7 +1914,8 @@ def _get_chi_fractional_contour_kernel_face(
                             band_weight=weight, layout=layout,
                             gemm=g_plan, k_unfold_plan=k_unfold_plan,
                             prepared_active_gemm=active_gemms[int(current)],
-                            real_weights=False if direct else None)
+                            real_weights=False if direct else None,
+                            left_is_nmu=left_is_nmu)
             g = g if physical else jnp.conj(g)
             return jax.lax.with_sharding_constraint(g, G_shard)
 
@@ -2198,7 +2225,7 @@ def _get_chi_fractional_contour_kernel_face(
                                    band_weight=weight, layout=layout, gemm=g_plan,
                                    k_unfold_plan=k_unfold_plan, unfold=False,
                                    prepared_active_gemm=active_gemms[int(current)],
-                                   real_weights=False)
+                                   real_weights=False, left_is_nmu=left_is_nmu)
             lower = parent(lower_weight, lower_time, lower_ref, False)
             upper = parent(upper_weight, upper_time, upper_ref, True)
             partners = (() if lower.conj_partner and upper.conj_partner
@@ -2261,9 +2288,12 @@ def _get_chi_fractional_contour_kernel_face(
             :func:`correlation_rows`.
             """
             from .greens_function_kernel import green_right_operand
-            from .subtile_stream import band_complete, stream_passes, window_load, window_rows
-            rows_all, cols_all = (band_complete(psi_mun, psi_nmu, mesh_xy)
-                                  if sum_layout == "axis" else (psi_mun, psi_nmu))
+            from .subtile_stream import (band_complete, stream_passes, window_load,
+                                         window_mun_rows_from_nmu, window_rows)
+            rows_all, cols_all = (
+                band_complete(psi_mun, psi_nmu, mesh_xy, input_layout=layout, left_is_nmu=left_is_nmu)
+                if sum_layout == "axis" else (psi_mun, psi_nmu)
+            )
             # In axis layout pre-form the conjugated right operand once; in face
             # layout borrow cols_all directly via panel_matmul's face_raw_b+conj_b
             # path (zero +F/P copy).
@@ -2273,15 +2303,21 @@ def _get_chi_fractional_contour_kernel_face(
             def prepare(window):
                 """A window's ψ rows, cut tables and live rows, formed once per pass."""
                 if window is None:
-                    return rows_all, DeviceLoadTables(*chi_load), {}
+                    return (rows_all, DeviceLoadTables(*chi_load), {},
+                            bool(left_is_nmu and sum_layout == "face"))
                 s, lo, hi = window
-                return (window_rows(rows_all, mesh_xy, s, R, axis=2,
-                                    spec=P(None, None, "x", None if sum_layout == "axis" else "y")),
+                if left_is_nmu and sum_layout == "face":
+                    win_rows = window_mun_rows_from_nmu(rows_all, mesh_xy, s, R, input_layout=layout)
+                else:
+                    win_rows = window_rows(rows_all, mesh_xy, s, R, axis=2,
+                                           spec=P(None, None, "x", None if sum_layout == "axis" else "y"))
+                return (win_rows,
                         window_load(DeviceLoadTables(*chi_load), mesh_xy, s, lo, hi, R, ns),
-                        dict(live=jnp.stack([lo, hi]).astype(jnp.int32)))
+                        dict(live=jnp.stack([lo, hi]).astype(jnp.int32)),
+                        False)
 
             def node_rows(ops, index):
-                psi_p, load, live = ops
+                psi_p, load, live, left_nmu_pass = ops
                 time, lower_w, upper_w = jax.lax.optimization_barrier(
                     (time_nodes[index], *node_band_weights(index)))
 
@@ -2295,7 +2331,8 @@ def _get_chi_fractional_contour_kernel_face(
                                        prepared_active_gemm=pass_active[int(current)],
                                        band_range=(band_ranges[int(current)]
                                            if sum_layout == "face" and band_ranges is not None else None),
-                                       real_weights=False, right=right)
+                                       real_weights=False, right=right,
+                                       left_is_nmu=left_nmu_pass)
                 lower = parent(lower_w, -time, energy_reference[0], False)
                 upper = parent(upper_w, jnp.conj(time), energy_reference[1], True)
                 partners = (() if lower.conj_partner and upper.conj_partner
@@ -3393,7 +3430,8 @@ def _chi_layout_operands(wfns, eref):
     else:
         enk_h = np.asarray(jax.device_get(carrier.enk), dtype=np.dtype(carrier.enk.dtype)) - eref_f
         enk_full = _place_on_carrier(enk_h, carrier.enk, cached=False)
-    return (carrier.psi_mun, carrier.psi_nmu,
+    psi_mun_op = carrier.psi_nmu if carrier.psi_mun is None else carrier.psi_mun
+    return (psi_mun_op, carrier.psi_nmu,
             mask_v, mask_c, enk_full)
 
 
@@ -3482,6 +3520,8 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
     ``"face"`` only if orbit cuts cannot fit.
     """
     ensure_jax_compile_cache()
+    from .subtile_stream import is_psi_nmu_sharding
+    left_is_nmu = (args[1] is args[2]) or is_psi_nmu_sharding(args[1])
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     nk = int(kgrid[0] * kgrid[1] * kgrid[2])
     real_times = not np.any(np.imag(np.asarray(jax.device_get(args[0].t))))
@@ -3515,7 +3555,8 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             nk_in_p, nb_full_p, n_rmu_p, ns_p = (int(v) for v in face_shape)
             ranks_p = max(1, int(mesh_xy.size))
             f_est = (
-                2.0 * 16.0 * float(nk_in_p) * float(nb_full_p) * float(ns_p) * float(n_rmu_p)
+                (1.0 if left_is_nmu else 2.0)
+                * 16.0 * float(nk_in_p) * float(nb_full_p) * float(ns_p) * float(n_rmu_p)
                 / float(ranks_p)
             )
             b_cur = float(device_budget_bytes())
@@ -3539,7 +3580,7 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                     face_shape=face_shape, n_out=int(n_out), n_q_out=int(n_q_out),
                     complex_contour=bool(complex_contour), real_times=bool(real_times),
                     out_host_spill=bool(return_host_spill),
-                    live_room_bytes=room_cur,
+                    budget_bytes=b_cur, F_bytes=f_est, live_room_bytes=room_cur,
                 )
                 if pre_key is not None:
                     _CHI_PRECOMPILED_SUBTILE_ROOM[pre_key] = (b_cur, room_cur, chi_plan)
@@ -3564,7 +3605,7 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                         face_shape=face_shape, n_out=int(n_out), n_q_out=int(n_q_out),
                         complex_contour=bool(complex_contour), real_times=bool(real_times),
                         out_host_spill=bool(return_host_spill),
-                        live_room_bytes=room_cur,
+                        budget_bytes=b_cur, F_bytes=f_est, live_room_bytes=room_cur,
                     )
     if chi_plan is not None:
         from common.collectives import allocate_q_host_spill, write_q_host_subtile
@@ -3704,7 +3745,7 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
     kernel = _get_chi_minimax_kernel(
         mesh_xy, kgrid, n_out=n_out, complex_contour=complex_contour,
         real_times=real_times, selected_q=selected_q, q_neg_idx=q_neg_idx,
-        **pkwargs)
+        left_is_nmu=left_is_nmu, **pkwargs)
     if hasattr(kernel, "row_plan"):
 
         from .subtile_stream import prepare_green_operands
@@ -3716,6 +3757,7 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                 mesh_xy, kgrid, n_out=n_out, complex_contour=complex_contour,
                 real_times=real_times, sum_layout=sum_layout,
                 selected_q=selected_q, q_neg_idx=q_neg_idx,
+                left_is_nmu=(left_is_nmu and sum_layout == "face"),
                 **pkwargs)
             selected_R_box[0] = int(getattr(selected, "R", selected.row_plan.rows))
             executable = selected.lower(args[0], *prepared, *args[3:]).compile()
@@ -4208,12 +4250,15 @@ def compute_chi0_matsubara(wfns, meta, mesh_xy, *, occupation_state, nu_indices,
         alpha=device_put_process_local_cached(
             np.asarray(weights[0] if n_out == 1 else weights, dtype=np.complex128), rep))
     ensure_jax_compile_cache()
+    from .subtile_stream import is_psi_nmu_sharding
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+    psi_mun_in = carrier.psi_nmu if carrier.psi_mun is None else carrier.psi_mun
+    left_is_nmu = (carrier.psi_mun is None) or is_psi_nmu_sharding(psi_mun_in)
     kernel = _get_chi_minimax_kernel(
         mesh_xy, kgrid, n_out=n_out, occupations="fermi_dirac", ordered=ordered,
-        **_chi_parent_face_kwargs(wfns))
+        left_is_nmu=left_is_nmu, **_chi_parent_face_kwargs(wfns))
     values = kernel(
-        nodes, carrier.psi_mun, carrier.psi_nmu, carrier.enk,
+        nodes, psi_mun_in, carrier.psi_nmu, carrier.enk,
         carrier.band_mask(slice(0, live_stop)),
         device_put_process_local_cached(np.asarray(beta, dtype=np.float64), rep),
         device_put_process_local_cached(np.asarray(mu, dtype=np.float64), rep))
@@ -5036,7 +5081,7 @@ def _chi0_fractional_contour_args(
         args = (
             t_d,
             proj_d,
-            carrier.psi_mun,
+            carrier.psi_nmu if carrier.psi_mun is None else carrier.psi_mun,
             carrier.psi_nmu,
             carrier.enk,
             plan.parent_rows(occ_f_face),
@@ -5047,7 +5092,7 @@ def _chi0_fractional_contour_args(
     args = (
         t_d,
         proj_d,
-        wfns.psi_mun,
+        wfns.psi_nmu if wfns.psi_mun is None else wfns.psi_mun,
         wfns.psi_nmu,
         wfns.enk,
         _place_on_carrier(occ_f_h, ref, cached=False),
@@ -5076,6 +5121,7 @@ def compute_chi0_contour_fractional(
     ``FT_q[chi^T]``, is kept bit for bit otherwise (equal under time reversal).
     """
     ensure_jax_compile_cache()
+    from .subtile_stream import is_psi_nmu_sharding
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     args, n_out = _chi0_fractional_contour_args(
         wfns,
@@ -5086,8 +5132,10 @@ def compute_chi0_contour_fractional(
         energy_reference,
         chi_band_stop(meta, wfns),
     )
+    left_is_nmu = (args[2] is args[3]) or is_psi_nmu_sharding(args[2])
     kernel = _get_chi_fractional_contour_kernel(
-        mesh_xy, kgrid, n_out, ordered=ordered, **_chi_parent_face_kwargs(wfns))
+        mesh_xy, kgrid, n_out, ordered=ordered, left_is_nmu=left_is_nmu,
+        **_chi_parent_face_kwargs(wfns))
     values = kernel(*args)
     return values[0] if n_out == 1 else values
 
@@ -5100,6 +5148,7 @@ def _fractional_pair_scan_face(
     psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values, *,
     nb_full, occ_lo, occ_hi, unocc_lo, unocc_hi, tile,
     unfold_x=None, unfold_y=None, k_unfold_plan=None, ordered=False,
+    left_is_nmu=False, across_perm=None,
 ):
     """Exact active-sliced band-pair response ``(f_a - f_b) / (e_a - e_b + z)`` over all q rows.
 
@@ -5112,9 +5161,9 @@ def _fractional_pair_scan_face(
     """
     nk = int(energies.shape[0])
     nq = int(kmq_rows.shape[0])
-    nmu_x_loc = int(psi_mun.shape[2])
     nmu_y_loc = int(psi_nmu.shape[3])
-    shard_w_y = int(psi_mun.shape[3])
+    nmu_x_loc = nmu_y_loc if left_is_nmu else int(psi_mun.shape[2])
+    shard_w_y = int(psi_nmu.shape[1]) if left_is_nmu else int(psi_mun.shape[3])
     shard_w_x = int(psi_nmu.shape[1])
     y_idx = jax.lax.axis_index('y')
     x_idx = jax.lax.axis_index('x')
@@ -5144,6 +5193,14 @@ def _fractional_pair_scan_face(
             gathered = jax.lax.psum(gathered, 'x')  # exact-reduce: masked gather, one owner per band
         return jnp.transpose(gathered, (0, 2, 3, 1))
 
+    def _gather_xy(g_lo):
+        if left_is_nmu:
+            y_tile = _gather_nmu(g_lo)
+            x_tile = (y_tile if across_perm is None
+                      else jax.lax.ppermute(y_tile, ("x", "y"), perm=across_perm))
+            return _children(x_tile, unfold_x), _children(y_tile, unfold_y)
+        return _children(_gather_mun(g_lo), unfold_x), _children(_gather_nmu(g_lo), unfold_y)
+
     nt_occ = (int(occ_hi) - int(occ_lo) + tile - 1) // tile
     nt_unocc = (int(unocc_hi) - int(unocc_lo) + tile - 1) // tile
     need_b = max(int(energies.shape[1]), int(occ_lo) + nt_occ * tile, int(unocc_lo) + nt_unocc * tile)
@@ -5169,8 +5226,7 @@ def _fractional_pair_scan_face(
         ia = int(occ_lo) + ia_step * tile
         ga = ia + jnp.arange(tile, dtype=jnp.int32)
         valid_a = ga < int(occ_hi)
-        a_x = _children(_gather_mun(ia), unfold_x)
-        a_y = _children(_gather_nmu(ia), unfold_y)
+        a_x, a_y = _gather_xy(ia)
         ea = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ia), (nk, tile))
         fa = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ia), (nk, tile))
 
@@ -5178,8 +5234,7 @@ def _fractional_pair_scan_face(
             ib = int(unocc_lo) + ib_step * tile
             gb = ib + jnp.arange(tile, dtype=jnp.int32)
             valid_b = gb < int(unocc_hi)
-            b_x = _children(_gather_mun(ib), unfold_x)
-            b_y = _children(_gather_nmu(ib), unfold_y)
+            b_x, b_y = _gather_xy(ib)
             eb = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ib), (nk, tile))
             fb = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ib), (nk, tile))
             mask1 = valid_a[:, None] & valid_b[None, :]
@@ -5250,20 +5305,29 @@ def _unfold_tables_from_operands(irr, sym, kfrac, U, perm_x, L_x, perm_y, L_y,
 def _get_chi_fractional_q_kernel_face(
     mesh_xy: Mesh, *, nb_full: int, occ_lo: int, occ_hi: int, unocc_lo: int, unocc_hi: int,
     pair_tile: int, n_z: int, n_q: int, k_unfold_plan=None, layout="face", ordered=False,
+    left_is_nmu: bool = False,
 ):
     """Cached active-sliced, q-vectorized fractional-occupation response kernel."""
     from jax import shard_map
     from common.wfn_layout import psi_specs
+    from .subtile_stream import _require_square_mesh, _transpose_partner_perm
     PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(layout)
 
     tile = int(pair_tile)
     ordered = bool(ordered)
+    left_is_nmu = bool(left_is_nmu)
     key = ("direct_fractional_q_face", _mesh_key(mesh_xy), int(nb_full),
            int(occ_lo), int(occ_hi), int(unocc_lo), int(unocc_hi),
-           tile, int(n_z), int(n_q), id(k_unfold_plan), layout, ordered)
+           tile, int(n_z), int(n_q), id(k_unfold_plan), layout, ordered, left_is_nmu)
     hit = _chi_minimax_kernel_cache.get(key)
     if hit is not None:
         return hit
+
+    across_perm = None
+    if left_is_nmu:
+        p = _require_square_mesh(mesh_xy, "_get_chi_fractional_q_kernel_face")
+        if p > 1:
+            across_perm = _transpose_partner_perm(p)
 
     n_sym_spatial = 0 if k_unfold_plan is None else int(k_unfold_plan.n_sym_spatial)
 
@@ -5276,9 +5340,11 @@ def _get_chi_fractional_q_kernel_face(
             nb_full=nb_full, occ_lo=occ_lo, occ_hi=occ_hi,
             unocc_lo=unocc_lo, unocc_hi=unocc_hi, tile=tile,
             unfold_x=unfold_x, unfold_y=unfold_y,
-            k_unfold_plan=k_unfold_plan, ordered=ordered)
+            k_unfold_plan=k_unfold_plan, ordered=ordered,
+            left_is_nmu=left_is_nmu, across_perm=across_perm)
 
-    in_specs = (PSI_MUN_SPEC, PSI_NMU_SPEC, P(None, None), P(None, None),
+    in_specs = (PSI_NMU_SPEC if left_is_nmu else PSI_MUN_SPEC, PSI_NMU_SPEC,
+                P(None, None), P(None, None),
                 P(None, None), P(None)) + (() if k_unfold_plan is None else _PARENT_UNFOLD_SPECS)
     kernel = jax.jit(shard_map(
         _local, mesh=mesh_xy, in_specs=in_specs,
@@ -5349,16 +5415,20 @@ def compute_chi0_direct_fractional(
         raise ValueError(
             f"compute_chi0_direct_fractional(layout='face'): the loaded face carrier "
             f"covers only {nb_full} bands, fewer than the {nb} in energies/occupations")
+    from .subtile_stream import is_psi_nmu_sharding
     carrier = wfns.green_parent
     plan = None if carrier is None else carrier.plan
-    psi_mun_in, psi_nmu_in = (
+    psi_mun_raw, psi_nmu_in = (
         (wfns.psi_mun, wfns.psi_nmu) if carrier is None
         else (carrier.psi_mun, carrier.psi_nmu))
+    left_is_nmu = (psi_mun_raw is None) or is_psi_nmu_sharding(psi_mun_raw)
+    psi_mun_in = psi_nmu_in if psi_mun_raw is None else psi_mun_raw
     f_host = f_all_host[:, :nb_log]
     occ_cols = np.nonzero(np.any(np.abs(f_host) > 0.0, axis=0))[0]
     unocc_cols = np.nonzero(np.any(np.abs(1.0 - f_host) > 0.0, axis=0))[0]
     if occ_cols.size == 0 or unocc_cols.size == 0:
-        nmu_x, nmu_y = int(psi_mun_in.shape[2]), int(psi_nmu_in.shape[3])
+        nmu_y = int(psi_nmu_in.shape[3])
+        nmu_x = nmu_y if left_is_nmu else int(psi_mun_in.shape[2])
         zshape = (kmq.shape[0], nmu_x, nmu_y) if z.size == 1 else (z.size, kmq.shape[0], nmu_x, nmu_y)
         zspec = P(None, "x", "y") if z.size == 1 else P(None, None, "x", "y")
         zsharding = NamedSharding(mesh_xy, zspec)
@@ -5381,7 +5451,7 @@ def compute_chi0_direct_fractional(
         mesh_xy, nb_full=nb_full, occ_lo=occ_lo, occ_hi=occ_hi,
         unocc_lo=unocc_lo, unocc_hi=unocc_hi, pair_tile=_FRACTIONAL_PAIR_TILE,
         n_z=z.size, n_q=kmq.shape[0], k_unfold_plan=plan, layout=wfns.layout,
-        ordered=ordered)
+        ordered=ordered, left_is_nmu=left_is_nmu)
     started = time.monotonic()
     values = kernel(psi_mun_in, psi_nmu_in,
                     device_put_process_local_cached(kmq, rep),

@@ -178,8 +178,10 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     band column live on a rank: refused), cuBLASMp 6.88 / 5.11.
     """
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
-    if a.ndim != 3 or b.ndim not in (3, 4) or a.dtype != b.dtype:
-        raise ValueError('panel_matmul requires rank-3 A and rank-3/4 B of one dtype')
+    if a.ndim not in (3, 4) or b.ndim not in (3, 4) or a.dtype != b.dtype:
+        raise ValueError('panel_matmul requires rank-3/4 A and rank-3/4 B of one dtype')
+    if a.ndim == 4 and transa != 'N':
+        raise ValueError('panel_matmul: rank-4 spin-centroid A requires transa="N"')
     if b.ndim == 4 and transb != 'N':
         raise ValueError('panel_matmul: rank-4 spin-centroid B requires transb="N"')
     if px != py:
@@ -196,7 +198,14 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         raise ValueError('panel_matmul: alpha/beta must be real for a real operand dtype')
     if c is not None and beta_c == 0:
         c = None
-    q, m, k = (a.shape[0], a.shape[2], a.shape[1]) if transa != 'N' else a.shape
+    if a.ndim == 4:
+        q, k, a_spin, a_mu = int(a.shape[0]), int(a.shape[1]), int(a.shape[2]), int(a.shape[3])
+        if a_mu % px:
+            raise ValueError('panel_matmul: rank-4 A trailing centroid extent must tile px')
+        m = a_spin * a_mu
+    else:
+        a_spin = 0
+        q, m, k = (a.shape[0], a.shape[2], a.shape[1]) if transa != 'N' else a.shape
     if b.ndim == 4:
         kb, b_spin, b_nu = int(b.shape[1]), int(b.shape[2]), int(b.shape[3])
         if b_nu % py:
@@ -235,7 +244,7 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         mesh, q, m, k, n, width, bounds is not None, weights is not None,
         bool(partner), transa, transb, eff_opts, c is not None,
         (alpha_c.real, alpha_c.imag), (beta_c.real, beta_c.imag), donate, fp64,
-        bool(conj_b), b_spin)
+        bool(conj_b), b_spin, a_spin)
     if c is not None and c.dtype != a.dtype:
         raise ValueError(f'panel_matmul: c has dtype {c.dtype}, operand dtype {a.dtype}')
     if c is not None and tuple(c.shape) != (q, m, n):
@@ -385,7 +394,7 @@ def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
 def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, partner=False,
                         transa="N", transb="N", compiler_options=None, accumulate=False,
                         alpha=(1.0, 0.0), beta=(1.0, 0.0), donate=None, fp64=True,
-                        conj_b=False, b_spin=0):
+                        conj_b=False, b_spin=0, a_spin=0):
     """Batched SUMMA on a square mesh: K streamed in equal interleaved panels, one prefetched.
 
     Rank ``(x, y)`` holds the K block ``[y·K/p, (y+1)·K/p)`` of A and
@@ -443,16 +452,29 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             a = transposed(a, transa)
         if transb != 'N':
             b = transposed(b, transb)
-        if b_spin > 0:
-            # Pin 4-D spin-centroid B row-major so XLA slices each width-wide
+        if a_spin > 0 or b_spin > 0:
+            # Pin 4-D spin-centroid A/B row-major so XLA slices each width-wide
             # panel directly instead of hoisting a full-band transpose out of
             # the panel scan (+F/P per rank on face-layout Sigma).
             from jax.experimental.layout import Layout, with_layout_constraint
-            b = with_layout_constraint(b, Layout(major_to_minor=(0, 1, 2, 3)))
+            if a_spin > 0:
+                a = with_layout_constraint(a, Layout(major_to_minor=(0, 1, 2, 3)))
+            if b_spin > 0:
+                b = with_layout_constraint(b, Layout(major_to_minor=(0, 1, 2, 3)))
 
         def gather(j):
             off = first(j)
-            left = lax.dynamic_slice_in_dim(a, off, width, axis=2)
+            if a_spin > 0:
+                # Rank-4 psi_nmu A: (q, kl_x, a_spin, mu_y) on rank (x, y).
+                # Slice width bands, merge (mu_y, a_spin) centroid-major -> (q, mu_y*a_spin, width),
+                # then ppermute across diagonal so rank (x, y) holds (mu_x*a_spin, kl_y[off:off+width]).
+                sl_a = lax.dynamic_slice_in_dim(a, off, width, axis=1)
+                left = (jnp.transpose(sl_a, (0, 3, 2, 1)).reshape(q, -1, width)
+                        if a_spin > 1 else jnp.swapaxes(sl_a[:, :, 0, :], 1, 2))
+                if p > 1:
+                    left = lax.ppermute(left, ('x', 'y'), perm=across)
+            else:
+                left = lax.dynamic_slice_in_dim(a, off, width, axis=2)
             # K is padded to n_panel·w columns per block by inert zeros, with no padded copy of
             # the tile: the last panel's window ends at kl, and its columns before j·w (panel
             # j-1's) are zeroed in A, so they add exact zeros.  Every panel then has one
@@ -606,6 +628,8 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
         return cs if partner else cs[0]
 
     face = NamedSharding(mesh, P(None, 'x', 'y'))
+    a_p = P(None, 'x', None, 'y') if a_spin > 0 else P(None, 'x', 'y')
+    a_sh = NamedSharding(mesh, a_p)
     b_p = P(None, 'x', None, 'y') if b_spin > 0 else P(None, 'x', 'y')
     b_sh = NamedSharding(mesh, b_p)
     rep = NamedSharding(mesh, P())
@@ -620,8 +644,8 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
 
     n_out = 2 if partner else 1
     out = (P(None, 'x', 'y'),) * 2 if partner else P(None, 'x', 'y')
-    face_in_p = (P(None, 'x', 'y'), b_p) + ((P(None, 'x', 'y'),) if accumulate else ())
-    face_in_sh = (face, b_sh) + ((face,) if accumulate else ())
+    face_in_p = (a_p, b_p) + ((P(None, 'x', 'y'),) if accumulate else ())
+    face_in_sh = (a_sh, b_sh) + ((face,) if accumulate else ())
     kernel = shard_map(local, mesh=mesh, in_specs=face_in_p + (P(),) * len(extra),
                        out_specs=out, check_vma=False)
     if compiler_options is None and n_panel > 1:

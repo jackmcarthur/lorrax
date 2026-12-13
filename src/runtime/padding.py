@@ -308,7 +308,10 @@ def pad_to_axis(A, tag: PaddedAxis, *, axis: int = -1, fill: float = 0.0):
     the canonical carrier, then the tagged tail is overwritten with ``fill``.
     This ordering never publishes a non-mesh-divisible logical-width
     intermediate when the source and destination are both legal carriers.
+    ``None`` passes through unchanged (1× parent-face bundles omit ``psi_mun``).
     """
+    if A is None:
+        return None
     ax = int(axis) % int(A.ndim)
     source = int(A.shape[ax])
     if source < tag.logical:

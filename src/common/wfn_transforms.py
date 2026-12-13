@@ -110,6 +110,14 @@ def _priced_executable(kernel, args, stage, *, extra=0):
 
 def _finish_centroid_faces(finish, values, nk, *, convert=None):
     """Admit the exact terminal exchange, crop and logical-band zeroing together."""
+    if len(values) == 1:
+        def body_1x(y):
+            return finish(convert(y) if convert is not None else y, None, nk)[0]
+        kernel = _cached_jit('centroid_finish_1x', (finish, int(nk), convert), lambda: jax.jit(body_1x))
+        return jax.block_until_ready(
+            _priced_executable(kernel, values, 'load_centroids.finish_faces')(*values)
+        ), None
+
     def body(y, x):
         return finish(*(convert(y, x) if convert is not None else (y, x)), nk)
     kernel = _cached_jit('centroid_finish', (finish, int(nk), convert), lambda: jax.jit(body))

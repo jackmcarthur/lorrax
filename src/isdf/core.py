@@ -499,7 +499,8 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                         n_terms: int = 1, flip_groups: tuple[tuple[int, ...], ...] | None = None,
                         traced_tables: bool = False, right_plan=None,
                         right_shape=None, separate_lr: bool = False,
-                        r_nb: int | None = None, stream_tile: bool = False):
+                        r_nb: int | None = None, stream_tile: bool = False,
+                        left_is_nmu: bool = False):
     """One SUMMA/typed-parent column stream; all cached closures are metadata.
 
     Supports both square ``(mu, mu)`` and rectangular ``(mu_left, mu_right)``
@@ -528,6 +529,12 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     else:
         mu_tiles, permutations, wraps = right_native.cct_column_tiles(width)
         nt, _, width = mu_tiles.shape
+    left_is_nmu = bool(left_is_nmu)
+    if left_is_nmu and (ns == 4 or px != py):
+        raise ValueError(
+            f"_c_q_parent_program: left_is_nmu=True requires non-bispinor square mesh, "
+            f"got ns={ns}, mesh={dict(mesh.shape)!r}"
+        )
     layout = 'face' if gemm.in_sharding_a.spec == P(None, 'x', 'y') else 'axis'
     tiled_gemm_l = gemm_plan(mesh, m=hs*mu_l, n=hs*width*py, k=nb_l, nq=np_,
                              dtype=dtype, backend=gemm.backend,
@@ -540,8 +547,8 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                        alpha=gemm.alpha, beta=gemm.beta, layout=layout,
                        reduction_axis=gemm.reduction_axis, warmup=False)
     )
-    mun = NamedSharding(mesh, P(None, None, *tiled_gemm_l.in_sharding_a.spec[1:]))
     nmu = NamedSharding(mesh, P(None, tiled_gemm_l.in_sharding_b.spec[1], None, tiled_gemm_l.in_sharding_b.spec[2]))
+    mun = nmu if left_is_nmu else NamedSharding(mesh, P(None, None, *tiled_gemm_l.in_sharding_a.spec[1:]))
     out = NamedSharding(mesh, P(None, 'x', 'y'))
     rep = NamedSharding(mesh, P())
     pair_spec = P(None, None, 'x', None, 'y')
@@ -670,8 +677,28 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
         pn_r_tile = take_columns(pn_r, beta, *mu_t_arg) if separate_lr else pn_l_tile
 
         def projector(pm_src, pn_src, t_gemm, w, h, g):
-            left = (jax.lax.dynamic_slice_in_dim(pm_src, 2*h, 2, axis=1) if ns == 4 else pm_src)
-            right = (jax.lax.dynamic_slice_in_dim(pn_src, 2*g, 2, axis=2) if ns == 4 else pn_src)
+            if left_is_nmu:
+                if layout == 'face':
+                    from distrib_la import panel_matmul
+                    from gw.greens_function_kernel import green_panel_bytes
+                    w_2d = jnp.broadcast_to(
+                        w.astype(pm_src.dtype)[None, :], (np_, int(pm_src.shape[1])),
+                    )
+                    p_bytes = green_panel_bytes(
+                        n_rows=np_, m=hs * mu_l, n=hs * width * py, mesh=mesh,
+                    )
+                    d_raw = panel_matmul(
+                        pm_src, pn_src, mesh=mesh, panel_bytes=p_bytes,
+                        weights=w_2d, conj_b=True,
+                    )
+                    d = d_raw.reshape(np_, mu_l, hs, width * py, hs)
+                    return jnp.transpose(d, (0, 2, 1, 4, 3))
+                from gw.subtile_stream import nmu_to_mun_face
+                left = nmu_to_mun_face(pm_src, mesh, input_layout='axis')
+                right = pn_src
+            else:
+                left = (jax.lax.dynamic_slice_in_dim(pm_src, 2*h, 2, axis=1) if ns == 4 else pm_src)
+                right = (jax.lax.dynamic_slice_in_dim(pn_src, 2*g, 2, axis=2) if ns == 4 else pn_src)
             a = merge_spin_centroid(left, 1, 2) * w[None, None, :].astype(pm_src.dtype)
             b = merge_spin_centroid(jnp.conj(right), 2, 3)
             d = t_gemm(a, b).reshape(np_, mu_l, hs, width*py, hs)
@@ -1113,7 +1140,7 @@ def precompile_cct_ahead(
     layout: str = "face", has_partners: bool = False, fft_close: bool = True,
     fuse_pad_diag: bool = False, equal_windows: bool = False,
     gamma_L: int = 0, gamma_R: int = 0, terms=None,
-    return_q_host_spill: bool = False,
+    return_q_host_spill: bool = False, left_is_nmu: bool = False,
 ):
     """Overlap ``c_q_from_psi_sm`` XLA compile on a helper thread with WFN loading."""
     from common.jax_compile_cache import compile_ahead
@@ -1125,6 +1152,7 @@ def precompile_cct_ahead(
     plan = k_unfold_plan
     np_, ns, mu = int(plan.n_parent), int(plan.nspinor), int(plan.n_centroid_packed)
     nb, nk, nq = int(nb), math.prod(kgrid), int(n_q_rows)
+    left_is_nmu = bool(left_is_nmu)
     gemm = _gemm_plan(
         mesh_xy, m=mu * ns, k=nb, n=mu * ns, nq=np_,
         dtype=jnp.complex128, layout=layout, warmup=False)
@@ -1137,7 +1165,7 @@ def precompile_cct_ahead(
     key = ('cct_parent_columns', plan, gemm, tuple(kgrid), mun_shape,
            str(jnp.dtype(jnp.complex128)), eff_fuse_pad, nq,
            bool(has_partners), fft_close, eq_win, n_terms_prog, flip_groups,
-           stream_tile)
+           stream_tile, left_is_nmu)
     _, _, _, _, _, width = _cct_column_sizing(
         plan, mesh_xy, np_=np_, ns=ns, mu=mu, nk=nk, nq=nq, itemsize=16,
         has_partners=bool(has_partners), fft_close=fft_close, eq_win=eq_win,
@@ -1151,7 +1179,7 @@ def precompile_cct_ahead(
         fuse_pad_diag=eff_fuse_pad,
         fft_close=bool(fft_close), equal_windows=eq_win,
         n_terms=n_terms_prog, flip_groups=flip_groups, traced_tables=True,
-        stream_tile=stream_tile)
+        stream_tile=stream_tile, left_is_nmu=left_is_nmu)
     nmu_spec, mun_spec = psi_specs(layout)
     mun_sh, nmu_sh, rep_sh = NamedSharding(mesh_xy, mun_spec), NamedSharding(mesh_xy, nmu_spec), NamedSharding(mesh_xy, P())
     S = jax.ShapeDtypeStruct
@@ -1167,7 +1195,7 @@ def precompile_cct_ahead(
          S((n_terms, 2, ns), jnp.complex128, sharding=rep_sh),
          S((n_terms, 2), jnp.int32, sharding=rep_sh)))
     args = (
-        S(mun_shape, jnp.complex128, sharding=mun_sh),
+        S(nmu_shape, jnp.complex128, sharding=nmu_sh) if left_is_nmu else S(mun_shape, jnp.complex128, sharding=mun_sh),
         S(nmu_shape, jnp.complex128, sharding=nmu_sh),
         S((nb,), jnp.float64, sharding=rep_sh),
         S((nb,), jnp.float64, sharding=rep_sh),
@@ -1208,14 +1236,20 @@ def c_q_from_psi_sm(
     from common.gamma_matrices import gamma_perm_phase_host
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes, ModuleDoesNotFit
 
+    from gw.subtile_stream import is_psi_nmu_sharding
     device_budget_bytes()
     plan = k_unfold_plan
     r_plan = plan if right_plan is None else right_plan
-    pm_l = psi_mun_parent
     pn_l = psi_right_nmu_parent if psi_right_nmu_parent is not None else psi_nmu_parent
     if pn_l is None:
         raise ValueError("CCT requires psi_nmu_parent or psi_right_nmu_parent")
-    np_, ns, mu_l, nb_l = map(int, pm_l.shape)
+    pm_l = (psi_nmu_parent if psi_nmu_parent is not None else pn_l) if psi_mun_parent is None else psi_mun_parent
+    left_is_nmu = (psi_mun_parent is None) or is_psi_nmu_sharding(pm_l)
+    if left_is_nmu:
+        np_, nb_l, ns, mu_l = map(int, pm_l.shape)
+    else:
+        np_, ns, mu_l, nb_l = map(int, pm_l.shape)
+    mun_shape_canonical = (np_, ns, mu_l, nb_l)
     nk = math.prod(kgrid)
     if (int(plan.n_parent), int(plan.n_full), int(plan.n_centroid_packed), int(plan.nspinor)) != (np_, nk, mu_l, ns):
         raise ValueError("CCT raw-parent left face differs from its typed plan")
@@ -1236,8 +1270,9 @@ def c_q_from_psi_sm(
     if separate_lr:
         pm_r = pm_l if psi_left_mun_r is None else psi_left_mun_r
         pn_r = pn_l if psi_right_nmu_r is None else psi_right_nmu_r
-        nb_r = int(pm_r.shape[3])
-        if tuple(pm_r.shape) != (np_, ns, mu_l, nb_r) or tuple(pn_r.shape) != (np_, nb_r, ns, mu_r):
+        nb_r = int(pm_r.shape[1]) if left_is_nmu else int(pm_r.shape[3])
+        exp_pm_r = (np_, nb_r, ns, mu_l) if left_is_nmu else (np_, ns, mu_l, nb_r)
+        if tuple(pm_r.shape) != exp_pm_r or tuple(pn_r.shape) != (np_, nb_r, ns, mu_r):
             raise ValueError(
                 f"CCT right-window faces have incompatible shapes {tuple(pm_r.shape)} / {tuple(pn_r.shape)}")
     else:
@@ -1251,8 +1286,9 @@ def c_q_from_psi_sm(
 
     if gemm is None:
         sh_l = getattr(pm_l, "sharding", None)
+        _band_axis = 1 if left_is_nmu else 3
         _layout = ("face" if isinstance(sh_l, NamedSharding) and len(sh_l.spec) == 4
-                   and sh_l.spec[3] is not None else "axis")
+                   and sh_l.spec[_band_axis] is not None else "axis")
         hs = min(ns, 2)
         gemm = _gemm_plan(
             mesh_xy, m=hs * mu_l, n=hs * mu_r, k=nb_l, nq=np_,
@@ -1342,9 +1378,9 @@ def c_q_from_psi_sm(
         else:
             args = (pm_l, pn_l, wl, wr, gamma_dev, rows_dev,
                     partners_dev)
-    base_key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(pm_l.shape),
+    base_key = ('cct_parent_columns', plan, gemm, tuple(kgrid), mun_shape_canonical,
                 str(pm_l.dtype), eff_fuse_pad, len(rows), partners is not None,
-                fft_close, eq_win, n_terms_prog, flip_groups, stream_tile)
+                fft_close, eq_win, n_terms_prog, flip_groups, stream_tile, left_is_nmu)
     key = (base_key if (r_plan is plan and not separate_lr)
            else (*base_key, r_plan, tuple(pn_l.shape), separate_lr, nb_r))
     room, world, output_bytes, per_column_min, column_plan, width0 = _cct_column_sizing(
@@ -1381,14 +1417,14 @@ def c_q_from_psi_sm(
                         executable, need = None, 1 << 62
                 else:
                     run, zero, meta = _c_q_parent_program(
-                        plan, tuple(kgrid), gemm, tuple(pm_l.shape),
+                        plan, tuple(kgrid), gemm, mun_shape_canonical,
                         pm_l.dtype, len(rows), partners is not None, width,
                         init_zero=not stream_tile, fuse_pad_diag=eff_fuse_pad,
                         fft_close=fft_close,
                         equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups,
                         traced_tables=True, right_plan=r_plan,
                         right_shape=tuple(pn_l.shape), separate_lr=separate_lr,
-                        r_nb=nb_r, stream_tile=stream_tile)
+                        r_nb=nb_r, stream_tile=stream_tile, left_is_nmu=left_is_nmu)
                     tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy, right_plan=r_plan)
                     compile_args = (*args, beta_abs, tables_abs) if stream_tile else (*args, tables_abs)
                     try:

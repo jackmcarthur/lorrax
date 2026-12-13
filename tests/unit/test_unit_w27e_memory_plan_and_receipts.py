@@ -101,7 +101,8 @@ def test_w27e_1_memory_plan_and_stage_inventory_80ry_mos2_no_qm_cliffs():
     vq_res_b, vq_is_1q_r = vq_1q_route(deck_gn, 16, budget=budget, platform="CUDA", return_host_spill=False)
     assert vq_is_1q and vq_is_1q_r
     assert vq_host_b < 50.0e9, f"stale V_q QM+F floor: {vq_host_b / 1e9:.2f} GB"
-    assert vq_res_b >= 55.0e9  # tangential / resident restore retains QM + F floor
+    assert vq_res_b >= 46.0e9  # tangential / resident restore retains QM + 1x F floor (~46.5 GB)
+    assert vq_res_b - vq_host_b >= 15.0e9
 
     # Stage 2 (ISDF) as a whole fits cleanly <= 63.4 GB at P=16 (no 70-78 GB OVER BUDGET!).
     assert by_stage["2. ISDF zeta & V(q)"].peak_bytes <= budget

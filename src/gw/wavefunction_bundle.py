@@ -249,7 +249,7 @@ class ParentGreenCarrier:
     """
 
     psi_nmu: jax.Array
-    psi_mun: jax.Array
+    psi_mun: jax.Array | None
     enk: jax.Array
     occ: jax.Array
     plan: object
@@ -263,6 +263,8 @@ class ParentGreenCarrier:
 
     def projection_faces(self):
         """Orient the existing copies along the operator's contracted centroid axes."""
+        if self.psi_mun is None:
+            return (self.psi_nmu, None)
         if self.layout == "axis":
             return (self.psi_mun.transpose(0, 3, 1, 2),
                     self.psi_nmu.transpose(0, 2, 3, 1))
@@ -368,16 +370,22 @@ def face_extents(wfns: "Wavefunctions") -> tuple[int, int, int]:
     if wfns.layout not in _LAYOUTS:
         raise ValueError(
             f"face_extents: layout={wfns.layout!r} carries no face.")
-    if wfns.psi_mun is not None:
+    if getattr(wfns, "psi_mun", None) is not None:
         nk, s, mu, _ = wfns.psi_mun.shape
         return int(nk), int(s), int(mu)
-    carrier = wfns.green_parent
+    if getattr(wfns, "psi_nmu", None) is not None:
+        nk, _, s, mu = wfns.psi_nmu.shape
+        return int(nk), int(s), int(mu)
+    carrier = getattr(wfns, "green_parent", None)
     if carrier is None:
         raise ValueError(
             "face_extents: this face bundle holds no full-k faces and no "
             "parent carrier; nothing names its shape.")
-    return (int(carrier.plan.n_full), int(carrier.psi_mun.shape[1]),
-            int(carrier.psi_mun.shape[2]))
+    if carrier.psi_mun is not None:
+        return (int(carrier.plan.n_full), int(carrier.psi_mun.shape[1]),
+                int(carrier.psi_mun.shape[2]))
+    return (int(carrier.plan.n_full), int(carrier.psi_nmu.shape[2]),
+            int(carrier.psi_nmu.shape[3]))
 
 
 def face_kernel_kwargs(wfns: "Wavefunctions", wfns_right=None) -> dict:
@@ -410,8 +418,8 @@ def green_face_kernel_kwargs(wfns: "Wavefunctions") -> dict:
     parent = wfns.green_parent
     if not result or parent is None:
         return result
-    nk, ns, nmu, nb = (int(v) for v in parent.psi_mun.shape)
-    if tuple(int(v) for v in parent.psi_nmu.shape) != (nk, nb, ns, nmu):
+    nk, nb, ns, nmu = (int(v) for v in parent.psi_nmu.shape)
+    if parent.psi_mun is not None and tuple(int(v) for v in parent.psi_mun.shape) != (nk, ns, nmu, nb):
         raise ValueError(
             "green_face_kernel_kwargs: parent face orientations disagree: "
             f"{parent.psi_mun.shape}/{parent.psi_nmu.shape}.")
@@ -457,24 +465,29 @@ def parent_sigma_operands(wfns: "Wavefunctions"):
         raise ValueError(
             "parent_sigma_operands: the bundle carries no parent carrier.")
     proj_nmu, proj_mun = carrier.projection_faces()
-    left = carrier.psi_mun if carrier.green_left is None else carrier.green_left
+    default_left = carrier.psi_nmu if carrier.psi_mun is None else carrier.psi_mun
+    left = default_left if carrier.green_left is None else carrier.green_left
     right = carrier.psi_nmu if carrier.green_right is None else carrier.green_right
     return (left, right, proj_nmu, proj_mun, carrier.enk, carrier.occ)
 
 
 
 def parent_faces(
-    psi_rmu_Y_parent, psi_rmuT_X_parent, *, mesh_xy: Mesh, layout='face',
-) -> tuple[jax.Array, jax.Array]:
-    """Raw-parent loader outputs as the two face layouts.
+    psi_rmu_Y_parent, psi_rmuT_X_parent=None, *, mesh_xy: Mesh, layout='face',
+) -> tuple[jax.Array, jax.Array | None]:
+    """Raw-parent loader outputs as the canonical face orientation(s).
 
     The same two constraints :func:`build_wavefunctions_face` applies to the
     full-k load, on ``n_parent`` rows.  The loader already sampled the run's
-    packed centroid order, so nothing is permuted here.
+    packed centroid order, so nothing is permuted here.  When
+    ``psi_rmuT_X_parent is None`` (1× parent storage on a square mesh), returns
+    ``(psi_nmu, None)``.
     """
     nmu_spec, mun_spec = psi_specs(layout)
     psi_nmu = jax.lax.with_sharding_constraint(
         psi_rmu_Y_parent, NamedSharding(mesh_xy, nmu_spec))
+    if psi_rmuT_X_parent is None:
+        return psi_nmu, None
     psi_mun = jax.lax.with_sharding_constraint(
         jnp.conj(psi_rmuT_X_parent).transpose(0, 3, 1, 2),
         NamedSharding(mesh_xy, mun_spec))
@@ -482,7 +495,7 @@ def parent_faces(
 
 
 def build_packed_parent_green_carrier(
-    wfns: "Wavefunctions", psi_nmu_parent, psi_mun_parent, *, plan,
+    wfns: "Wavefunctions", psi_nmu_parent, psi_mun_parent=None, *, plan,
     mesh_xy: Mesh,
 ) -> ParentGreenCarrier:
     """Bind raw-parent faces to the full-k bundle's scalar tables."""
@@ -497,14 +510,17 @@ def build_packed_parent_green_carrier(
         raise ValueError(
             "build_packed_parent_green_carrier: psi_nmu shape "
             f"{psi_nmu_parent.shape} != {expected_nmu}.")
-    if tuple(int(v) for v in psi_mun_parent.shape) != expected_mun:
-        raise ValueError(
-            "build_packed_parent_green_carrier: psi_mun shape "
-            f"{psi_mun_parent.shape} != {expected_mun}.")
     psi_nmu = jax.lax.with_sharding_constraint(
         psi_nmu_parent, NamedSharding(mesh_xy, nmu_spec))
-    psi_mun = jax.lax.with_sharding_constraint(
-        psi_mun_parent, NamedSharding(mesh_xy, mun_spec))
+    if psi_mun_parent is None:
+        psi_mun = None
+    else:
+        if tuple(int(v) for v in psi_mun_parent.shape) != expected_mun:
+            raise ValueError(
+                "build_packed_parent_green_carrier: psi_mun shape "
+                f"{psi_mun_parent.shape} != {expected_mun}.")
+        psi_mun = jax.lax.with_sharding_constraint(
+            psi_mun_parent, NamedSharding(mesh_xy, mun_spec))
     enk = plan.parent_rows(wfns.enk)
     occ = plan.parent_rows(wfns.occ)
     rep2 = NamedSharding(mesh_xy, P(None, None))
@@ -663,49 +679,20 @@ def _face_embed_active_U(U_active, *, nb_full: int, a_lo: int, mesh_xy: Mesh):
 
 
 def _face_rotate_kernel(mesh: Mesh, a_lo: int, nb_active: int, nb_full: int,
-                        n_rmu: int, ns: int, nk: int, layout="face"):
+                        n_rmu: int, ns: int, nk: int, layout="face",
+                        single_face: bool = False):
     """One built kernel per ``(mesh, active window, face shape)``.
 
-    Builds the TWO ``distrib_la.gemm_plan`` N,N GEMMs ONCE (their shapes —
+    Builds the ``distrib_la.gemm_plan`` N,N GEMMs ONCE (their shapes —
     ``nb_full``/``n_rmu*ns``/``nk`` — are fixed for the whole run; only
-    the embedding step varies per call, inside the same compiled program)
-    and returns a jit'd ``fn(psi_nmu, psi_mun, U_active) -> (psi_nmu',
-    psi_mun')``.
-
-    THE TWO ROTATIONS, matching ``reports/gwjax_low_mem_bands_audit_2026-
-    08-22/report.md``'s own census entry ("U^T @ psi_nmu, psi_mun @ U ...
-    two face orientations of U"):
-
-      psi_nmu' = U^T @ psi_nmu   (contract psi_nmu's OWN band axis, which
-                 is already on 'x' — psi_nmu plugs in as gemm_plan's B
-                 operand with NO reshard; U needs the "new band on x, old
-                 band on y" orientation, which is the TRANSPOSE of U's
-                 native ``band_rotation_spec`` — a genuine, but bounded
-                 nb_full²-scale, resharding transpose, not a bitcast)
-      psi_mun' = psi_mun @ U     (psi_mun plugs in as gemm_plan's A
-                 operand with NO reshard; U plugs in as B DIRECTLY, at
-                 its native ``band_rotation_spec`` orientation — FREE,
-                 no reshard at all)
-
-    So of the two orientations, only ONE (``psi_nmu``'s) needs the
-    resharding transpose; the other is exactly what
-    :func:`_face_embed_active_U` already returns.  Both merges use
-    :func:`common.contract_bands.merge_spin_centroid`/
-    :func:`split_spin_centroid` — the SAME (s,μ) GEMM-seam convention
-    ``greens_function_kernel._build_G_face`` already uses; this function
-    adds no second convention.
-
-    Everything (embed, both merges, both planned GEMMs, both splits) runs
-    inside ONE outer ``@jax.jit`` — the zeta-fit CCT port's own measured
-    reason (``docs/architecture/zeta_fit_face_psi_cct.md``, "Folding BOTH
-    gemm(...) calls ... into ONE outer @jax.jit fixed [an OOM] outright"):
-    two separate top-level jit dispatches cannot share buffer assignment
-    the way one fused program can.
+    the embedding step varies per call, inside the same compiled program).
+    When ``single_face=True`` (1× ``psi_nmu`` storage), rotates only
+    ``psi_nmu' = U^T @ psi_nmu`` (halving rotation GEMMs and HBM peak).
     """
     from distrib_la import gemm_plan
     from common.contract_bands import merge_spin_centroid, split_spin_centroid
 
-    key = (id(mesh), a_lo, nb_active, nb_full, n_rmu, ns, nk, layout)
+    key = (id(mesh), a_lo, nb_active, nb_full, n_rmu, ns, nk, layout, bool(single_face))
     hit = _FACE_ROTATE_CACHE.get(key)
     if hit is not None:
         return hit
@@ -714,6 +701,20 @@ def _face_rotate_kernel(mesh: Mesh, a_lo: int, nb_active: int, nb_full: int,
     plan_nmu = gemm_plan(mesh, m=nb_full, k=nb_full, n=mu_s, nq=nk,
                         dtype=jnp.complex128, layout=layout,
                         out_spec=P(None, None, "y") if layout == "axis" else None)
+    if single_face:
+        @jax.jit
+        def fn_1x(psi_nmu_full, U_active):
+            U_full = _face_embed_active_U(
+                U_active, nb_full=nb_full, a_lo=a_lo, mesh_xy=mesh)
+            B_nmu = merge_spin_centroid(psi_nmu_full, 2, 3)
+            A_nmu = jax.lax.with_sharding_constraint(
+                jnp.swapaxes(U_full, 1, 2), plan_nmu.in_sharding_a)
+            D_nmu = plan_nmu(A_nmu, B_nmu)
+            return split_spin_centroid(D_nmu, 2, ns, n_rmu)
+
+        _FACE_ROTATE_CACHE[key] = fn_1x
+        return fn_1x
+
     plan_mun = gemm_plan(mesh, m=mu_s, k=nb_full, n=nb_full, nq=nk,
                         dtype=jnp.complex128, layout=layout,
                         out_spec=P(None, "x", None) if layout == "axis" else None)
@@ -784,9 +785,16 @@ def rotate_wavefunctions(
     psi_nmu = psi_mun = None
     carrier_rotated = None
     if wfns_dft.psi_nmu is not None:
-        rotate = _face_rotate_kernel(
-            mesh_xy, a_lo, nb_active, nb_full, n_rmu, ns, nk_face, layout=wfns_dft.layout)
-        psi_nmu, psi_mun = rotate(wfns_dft.psi_nmu, wfns_dft.psi_mun, U)
+        if wfns_dft.psi_mun is None:
+            rotate = _face_rotate_kernel(
+                mesh_xy, a_lo, nb_active, nb_full, n_rmu, ns, nk_face,
+                layout=wfns_dft.layout, single_face=True)
+            psi_nmu = rotate(wfns_dft.psi_nmu, U)
+            psi_mun = None
+        else:
+            rotate = _face_rotate_kernel(
+                mesh_xy, a_lo, nb_active, nb_full, n_rmu, ns, nk_face, layout=wfns_dft.layout)
+            psi_nmu, psi_mun = rotate(wfns_dft.psi_nmu, wfns_dft.psi_mun, U)
         if wfns_dft.green_parent is not None:
             # A carrier beside full-k faces (the self-consistent map
             # keeps both) rotates with them, so every iteration's
@@ -869,10 +877,17 @@ def _rotate_parent_carrier(carrier, U_placed, *, a_lo, nb_active, nb_full,
                  axis=0),
         NamedSharding(mesh_xy, P(None, None, None)))
     n_parent = int(plan.n_parent)
-    rot = _face_rotate_kernel(
-        mesh_xy, a_lo, nb_active, nb_full, int(plan.n_centroid_packed), ns,
-        n_parent, layout=carrier.layout)
-    packed_nmu, packed_mun = rot(carrier.psi_nmu, carrier.psi_mun, U_par)
+    if carrier.psi_mun is None:
+        rot = _face_rotate_kernel(
+            mesh_xy, a_lo, nb_active, nb_full, int(plan.n_centroid_packed), ns,
+            n_parent, layout=carrier.layout, single_face=True)
+        packed_nmu = rot(carrier.psi_nmu, U_par)
+        packed_mun = None
+    else:
+        rot = _face_rotate_kernel(
+            mesh_xy, a_lo, nb_active, nb_full, int(plan.n_centroid_packed), ns,
+            n_parent, layout=carrier.layout)
+        packed_nmu, packed_mun = rot(carrier.psi_nmu, carrier.psi_mun, U_par)
     return packed_nmu, packed_mun, plan
 
 

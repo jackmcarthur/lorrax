@@ -1687,8 +1687,9 @@ def _plan_route_g_for_channel(
 	           else int(getattr(meta, 'ngkmax', 0)) or int(0.06 * meta.n_rtot))
 	p_x, p_y = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
 	mu = int(getattr(meta, "n_rmu_padded", None) or meta.n_rmu)
+	_n_faces = 1.0 if (int(meta.nspinor) != 4 and p_x == p_y) else 2.0
 	psi_face_bytes = 16.0 * int(n_parent) * int(meta.nspinor) * mu * int(
-		band_slices.b4 - band_slices.b0) * 2.0 / (p_x * p_y)
+		band_slices.b4 - band_slices.b0) * _n_faces / (p_x * p_y)
 	_psi_ng = int(psi_ngkmax) if psi_ngkmax else _ngkmax
 	_r = (3.0 * _psi_ng / (4.0 * math.pi)) ** (1.0 / 3.0)
 	_n_a = max(int(v) for v in meta.fft_grid)
@@ -4195,6 +4196,9 @@ def _prepare_fresh_parent_faces(
     		_fuse_pad_pre = (
     			_n_rmu_solve_pre == int(meta.n_rmu_padded)
     			and int(meta.n_rmu_padded) > int(meta.n_rmu))
+    		_use_1x_pre = (
+    			(not bool(getattr(cfg, "bispinor", False)))
+    			and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
     		precompile_cct_ahead(
     			k_unfold_plan=_parent_zeta_plan, kgrid=meta.kgrid,
     			mesh_xy=mesh_xy,
@@ -4203,7 +4207,8 @@ def _prepare_fresh_parent_faces(
     			has_partners=_complete_pairs_pre, fft_close=_fft_close_pre,
     			fuse_pad_diag=_fuse_pad_pre,
     			equal_windows=(not _complete_pairs_pre),
-    			return_q_host_spill=bool(getattr(_mb_plan, "b_host_staged", False)))
+    			return_q_host_spill=bool(getattr(_mb_plan, "b_host_staged", False)),
+    			left_is_nmu=_use_1x_pre)
     		precompile_charge_factor_ahead(
     			mesh_xy=mesh_xy, nq=_nq_pre, n_pad=int(meta.n_rmu_padded),
     			n_log=_n_rmu_solve_pre, zeta_rcond=cfg.backend.zeta_rcond)
@@ -4446,6 +4451,9 @@ def _prepare_fresh_parent_faces(
     			wfn, sym, meta, centroid_indices,
     			write_ibz_only=bool(zeta_contract.write_ibz_only_charge),
     			zeta_cutoff_ry=zeta_contract.zeta_cutoff, transverse=False)
+    		_use_1x_t3 = (
+    			(not bool(getattr(cfg, "bispinor", False)))
+    			and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
     		_t3 = stream_parent_psi_and_zstores(
     			wfn=wfn, meta=meta, centroid_indices=centroid_indices,
     			mesh_xy=mesh_xy, plan=_mb_plan, k_unfold_plan=_parent_zeta_plan,
@@ -4461,6 +4469,7 @@ def _prepare_fresh_parent_faces(
     			bispinor_lift=representation.charge_lift,
     			k_domain=sym.parent_k_domain,
     			on_g_chunk_observe=_on_g_obs_h,
+    			single_face=_use_1x_t3,
     			print_fn=print0)
     		_flush_h()
     		parent_y, parent_x = _t3.faces
@@ -4487,6 +4496,9 @@ def _prepare_fresh_parent_faces(
     				bispinor=False, bispinor_lift=None)
     			if not cfg.bispinor else (None, (lambda: None))
     		)
+    		_use_1x_t12 = (
+    			(not bool(getattr(cfg, "bispinor", False)))
+    			and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
     		_parent_psi = load_parent_psi_G(
     			wfn=wfn, mesh_xy=mesh_xy, meta=meta,
     			band_range=band_slices.full_range,
@@ -4498,7 +4510,8 @@ def _prepare_fresh_parent_faces(
     			store_band_range=zeta_contract.fit_band_range,
     			bispinor=bool(int(meta.nspinor) == 4),
     			bispinor_lift=representation.charge_lift,
-    			k_domain=sym.parent_k_domain, print_fn=print0)
+    			k_domain=sym.parent_k_domain,
+    			single_face=_use_1x_t12, print_fn=print0)
     		_flush_h()
     		parent_y, parent_x = _parent_psi.faces
     		chunks['parent_psi'] = _parent_psi._replace(faces=None, host_tile=None)
@@ -4513,6 +4526,9 @@ def _prepare_fresh_parent_faces(
     		# cells only, so the faces come from the face kernel, which
     		# evaluates ψ at rows / lattice (faces only, no G-slot store).
     		from common.psi_G_store import load_parent_psi_G
+    		_use_1x_off = (
+    			(not bool(getattr(cfg, "bispinor", False)))
+    			and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
     		parent_y, parent_x = load_parent_psi_G(
     			wfn=wfn, mesh_xy=mesh_xy, meta=meta,
     			band_range=band_slices.full_range,
@@ -4520,7 +4536,8 @@ def _prepare_fresh_parent_faces(
     			centroid_indices=centroid_indices, placement="none",
     			bispinor=bool(int(meta.nspinor) == 4),
     			bispinor_lift=representation.charge_lift,
-    			k_domain=sym.parent_k_domain, print_fn=print0).faces
+    			k_domain=sym.parent_k_domain,
+    			single_face=_use_1x_off, print_fn=print0).faces
     		wfn.release_read_staging()
     	else:
     		parent_y, parent_x = load_centroids_band_chunked(
@@ -4532,6 +4549,12 @@ def _prepare_fresh_parent_faces(
     			              else zeta_contract.loader_k_chunk),
     			bispinor_lift=representation.charge_lift,
     			k_domain=sym.parent_k_domain)
+    		if ((not bool(getattr(cfg, "bispinor", False)))
+    				and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"])
+    				and parent_x is not None):
+    			if hasattr(parent_x, "delete") and not parent_x.is_deleted():
+    				parent_x.delete()
+    			parent_x = None
     from .wavefunction_bundle import parent_faces
     _parent_green_faces = list(parent_faces(parent_y, parent_x, mesh_xy=mesh_xy,
         layout="face"))
@@ -5041,11 +5064,15 @@ def _read_authenticated_restart(
         tensors_filename, *, return_v_host_spill: bool = False, lazy_disk_v: bool = False):
     """Produce the validated stored tensors and their charge zeta identity."""
     _load_kw = {"lazy_disk_v": True} if lazy_disk_v else {}
+    _derive_mun = (
+        bool(getattr(cfg, "bispinor", False))
+        or int(mesh_xy.shape["x"]) != int(mesh_xy.shape["y"]))
     with timing.section("restart_load.read_h5"):
         rs = load_restart_state_from_h5(
             tensors_filename, mesh_xy, band_slices=band_slices,
             n_rmu_logical=int(meta.n_rmu), retain_v_wedge=True,
-            return_v_host_spill=bool(return_v_host_spill), **_load_kw)
+            return_v_host_spill=bool(return_v_host_spill),
+            derive_psi_mun=_derive_mun, **_load_kw)
     charge_zeta_identity_receipt = rs.charge_zeta_identity
     V_qmunu = rs.V_qmunu
     log.info("  Loaded restart tensors from H5.")
@@ -5096,8 +5123,9 @@ def _read_authenticated_restart(
         _vq0_trace, print_fn=print0)
     sanity.check_finite("restart ψ (psi_parent_y)",
                         rs.psi_nmu_parent, print_fn=print0)
-    sanity.check_finite("restart ψ (psi_parent_y_mun)",
-                        rs.psi_mun_parent, print_fn=print0)
+    if rs.psi_mun_parent is not None:
+        sanity.check_finite("restart ψ (psi_parent_y_mun)",
+                            rs.psi_mun_parent, print_fn=print0)
     sanity.check_finite("restart E_nk", rs.enk_full, print_fn=print0)
     return (rs, charge_zeta_identity_receipt, V_qmunu)
 
@@ -5205,9 +5233,14 @@ def _restart_charge_carrier(
     		f"{None if _restart_plan.parent_full_rows is None else np.asarray(_restart_plan.parent_full_rows).tolist()}; "
     		"the file was written from a different WFN or "
     		"symmetry set.")
+    _psi_nmu_run = _to_run_order(rs.psi_nmu_parent, (3,), consume=True)
+    rs.psi_nmu_parent = None
+    _psi_mun_run = (
+    	None if rs.psi_mun_parent is None
+    	else _to_run_order(rs.psi_mun_parent, (2,), consume=True))
+    rs.psi_mun_parent = None
     sigma_parent_carrier = build_packed_parent_green_carrier(
-    	wfns, _to_run_order(rs.psi_nmu_parent, (3,)),
-    	_to_run_order(rs.psi_mun_parent, (2,)),
+    	wfns, _psi_nmu_run, _psi_mun_run,
     	plan=_restart_plan, mesh_xy=mesh_xy)
     green_parent_carrier = sigma_parent_carrier
     log.debug(
@@ -5536,13 +5569,13 @@ def prepare_isdf_and_wavefunctions(
 	sigma_parent_carrier = None
 	basis_T = None
 	_mu_basis = getattr(meta, 'mu_basis', None)
-	def _to_run_order(array, mu_axes, basis=_mu_basis):
+	def _to_run_order(array, mu_axes, basis=_mu_basis, *, consume: bool = False):
 		if array is None or basis is None:
 			return array
 		if tuple(int(axis) % array.ndim for axis in mu_axes) == (array.ndim - 2, array.ndim - 1):
-			return basis.pack_operator(array)
+			return basis.pack_operator(array, consume=consume)
 		for axis in mu_axes:
-			array = basis.pack_axis(array, axis)
+			array = basis.pack_axis(array, axis, consume=consume)
 		return array
 	def _to_file_order(array, mu_axes, basis=_mu_basis):
 		if array is None or basis is None:
@@ -5616,11 +5649,13 @@ def prepare_isdf_and_wavefunctions(
 			if bundle is None or bundle.green_parent is None:
 				continue
 			carrier = bundle.green_parent
+			_res_faces = [a for a in (carrier.psi_nmu, carrier.psi_mun) if a is not None]
 			resident = sum(int(np.prod(array.sharding.shard_shape(array.shape)))
-			               * array.dtype.itemsize for array in (carrier.psi_nmu, carrier.psi_mun))
+			               * array.dtype.itemsize for array in _res_faces)
 			np_, nb_, ns_, mu_ = carrier.psi_nmu.shape
+			_copy_tag = "one copy" if len(_res_faces) == 1 else "two copies"
 			log.debug(f"  Resident ψ ({family}): layout={carrier.layout}, parents={np_}, "
-			       f"bands={nb_}, ns={ns_}, M={mu_}; {resident} bytes/rank (two copies).")
+			       f"bands={nb_}, ns={ns_}, M={mu_}; {resident} bytes/rank ({_copy_tag}).")
 		from .wavefunction_bundle import AuthenticatedWavefunctions
 		charge_basis_binding = (
 			None if charge_basis_receipt is None else

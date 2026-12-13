@@ -963,6 +963,7 @@ def response_stream(wfns, meta, *, mesh_xy, q_ids, n_outputs,
     parent = None if carrier is None else carrier.plan
     nk = int(meta.nk_tot) if parent is None else int(parent.n_parent)
     n = int(meta.mu_basis.n_packed)
+    source_mun = source.psi_nmu if source.psi_mun is None else source.psi_mun
     kernel = _response_stream_kernel(
         mesh_xy, (meta.nkx, meta.nky, meta.nkz), n_outputs,
         (nk, int(wfns.slices.nb_full), n, int(meta.nspinor)),
@@ -970,10 +971,11 @@ def response_stream(wfns, meta, *, mesh_xy, q_ids, n_outputs,
         _native_scratch=_stream_scratch(wfns, meta, mesh_xy, None),
         _force_sum_layout=_force_sum_layout,
         pair_mode=pair_mode, bank_carry=bank_carry, ordered=ordered, band_ranges=band_ranges,
+        left_is_nmu=(source.psi_mun is None),
         **({} if not node_poly else dict(node_poly=True)),
         # One segment program for every pass; the segment index is a runtime argument.
         **({} if stream_pass is None else dict(stream_pass=0)))
-    return kernel, (source.psi_mun, source.psi_nmu, source.enk)
+    return kernel, (source_mun, source.psi_nmu, source.enk)
 
 
 def stream_weights(wfns, weights, mesh_xy, *, dtype=None):
@@ -1072,7 +1074,7 @@ def _moment_band_ranges(f, u):
 
 def _build_charge_moment_kernel(
     mesh_xy, kgrid, face_shape, *, k_unfold_plan, layout, selected_q, ordered,
-    band_ranges, stream_pass, sum_layout, plan,
+    band_ranges, stream_pass, sum_layout, plan, left_is_nmu: bool = False,
 ):
     """Build the 8-unique-G raw-parent charge moment jitted program.
 
@@ -1098,7 +1100,8 @@ def _build_charge_moment_kernel(
     from symmetry_maps import DeviceLoadTables
     from .greens_function_kernel import build_G_parents, green_right_operand
     from .subtile_stream import (
-        _window_table, band_complete, scan_passes, window_load, window_rows,
+        _window_table, band_complete, scan_passes, window_load,
+        window_mun_rows_from_nmu, window_rows,
     )
     from .w_isdf import _BoundTail, _charge_window_kconv
 
@@ -1168,13 +1171,14 @@ def _build_charge_moment_kernel(
         if band_ranges is not None and sum_layout == "axis" else (None, None))
 
     PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(layout)
+    LEFT_SPEC = PSI_NMU_SPEC if left_is_nmu else PSI_MUN_SPEC
     selected_shard = NamedSharding(mesh_xy, P(None, None, "x", "y"))
     rep3 = NamedSharding(mesh_xy, P(None, None, None))
     rep0 = NamedSharding(mesh_xy, P())
     tail_shard = tuple(NamedSharding(mesh_xy, a.sharding.spec) for a in arrays)
 
     in_shardings = (
-        NamedSharding(mesh_xy, PSI_MUN_SPEC),
+        NamedSharding(mesh_xy, LEFT_SPEC),
         NamedSharding(mesh_xy, PSI_NMU_SPEC),
         rep3, rep3, rep0,
     ) + ((selected_shard, rep0) if stream_pass else ()) + (tail_shard,)
@@ -1197,17 +1201,22 @@ def _build_charge_moment_kernel(
             carry = None
 
         rows_all, cols_all = (
-            band_complete(psi_mun, psi_nmu, mesh_xy)
+            band_complete(psi_mun, psi_nmu, mesh_xy, input_layout=layout, left_is_nmu=left_is_nmu)
             if sum_layout == "axis" else (psi_mun, psi_nmu))
         right = green_right_operand(cols_all) if sum_layout == "axis" else None
 
         def prepare(window):
             if window is None:
-                return rows_all, DeviceLoadTables(*tables), {}
+                return rows_all, (sum_layout == "face" and left_is_nmu), DeviceLoadTables(*tables), {}
             s, lo, hi = window
+            if sum_layout == "face" and left_is_nmu:
+                psi_p = window_mun_rows_from_nmu(rows_all, mesh_xy, s, R, input_layout=layout)
+                return (psi_p, False, window_load(DeviceLoadTables(*tables), mesh_xy, s, lo, hi, R, ns),
+                        dict(live=jnp.stack([lo, hi]).astype(jnp.int32)))
             return (
                 window_rows(rows_all, mesh_xy, s, R, axis=2,
                             spec=P(None, None, "x", None if sum_layout == "axis" else "y")),
+                False,
                 window_load(DeviceLoadTables(*tables), mesh_xy, s, lo, hi, R, ns),
                 dict(live=jnp.stack([lo, hi]).astype(jnp.int32)),
             )
@@ -1223,7 +1232,7 @@ def _build_charge_moment_kernel(
                 out_specs=P(None, None, "x", "y"), check_vma=False)(acc, idx, delta)
 
         def eval_window(window):
-            psi_p, load, live = prepare(window)
+            psi_p, pass_left_nmu, load, live = prepare(window)
 
             def build_parent(weight, current):
                 # Real t=0 weights -> conj_partner=True on antiunitary plans (zero partner GEMMs).
@@ -1235,7 +1244,7 @@ def _build_charge_moment_kernel(
                     prepared_active_gemm=pass_active[int(current)],
                     band_range=(band_ranges[int(current)]
                                 if sum_layout == "face" and band_ranges is not None else None),
-                    right=right)
+                    right=right, left_is_nmu=pass_left_nmu)
 
             # Build all 4 unique occupied parent Greens Gf[0..3] via a single traced scan.
             def build_gf(_, w_f):
@@ -1379,9 +1388,11 @@ def _charge_moment_kernel(
     plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered)
     selected_q = tuple(int(q) for q in q_ids)
     native = _stream_scratch(wfns, meta, mesh_xy, None)
+    left_is_nmu = (wfns.green_parent.psi_mun is None)
     key = ("charge_moments_8g", mesh_xy, kgrid, face_shape, id(parent),
            wfns.layout, selected_q, bool(ordered), band_ranges, bool(stream_pass),
-           ffi_dial_key(), kconv_backend(mesh_xy, kgrid), int(native), _force_sum_layout)
+           ffi_dial_key(), kconv_backend(mesh_xy, kgrid), int(native), _force_sum_layout,
+           left_is_nmu)
     kernel = _STREAM_KERNELS.get(key)
     if kernel is None:
         def build(sum_layout):
@@ -1389,7 +1400,7 @@ def _charge_moment_kernel(
                 mesh_xy, kgrid, face_shape, k_unfold_plan=parent,
                 layout=wfns.layout, selected_q=selected_q, ordered=bool(ordered),
                 band_ranges=band_ranges, stream_pass=bool(stream_pass),
-                sum_layout=sum_layout, plan=plan)
+                sum_layout=sum_layout, plan=plan, left_is_nmu=left_is_nmu)
         initial = _force_sum_layout or "axis"
         # Build before caching so any _CHARGE_KCONV eviction happens before insertion.
         kernel = build(initial)
@@ -1406,7 +1417,8 @@ def _charge_moment_kernel(
             axis_min_bytes=axis_min_bytes, force=_force_sum_layout,
             variants={initial: kernel}, last_layout=None)
         _release_evicted_programs()
-    return kernel, (wfns.green_parent.psi_mun, wfns.green_parent.psi_nmu), plan
+    gp_mun = wfns.green_parent.psi_nmu if left_is_nmu else wfns.green_parent.psi_mun
+    return kernel, (gp_mun, wfns.green_parent.psi_nmu), plan
 
 
 def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,

@@ -1077,7 +1077,8 @@ def _separable_lattice_phase_tile(Gk, vk, r, fft_grid: tuple[int, int, int], lat
 
 @lru_cache(maxsize=None)
 def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
-                       ngk_c: int, families: tuple = (), ngk_in: int | None = None):
+                       ngk_c: int, families: tuple = (), ngk_in: int | None = None,
+                       single_face: bool = False):
     """Band-sharded ψ chunk → G-slot chunk (+ centroid DFTs into 0+ face families).
 
     ``families`` is a tuple of ``(mu_pad, mu_t, n_spin_sample, n_spin_out, lattice)``.
@@ -1147,7 +1148,8 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             z = jnp.int32(0)
             out_accs = []
             for i, (mu_pad, mu_t, ns_s, ns_o, lat) in enumerate(families):
-                ay, ax_ = carry[2 * i], carry[2 * i + 1]
+                ay = carry[i] if single_face else carry[2 * i]
+                ax_ = None if single_face else carry[2 * i + 1]
                 mx, my, mz, grid_i, tw = twiddles[lat]
                 r_t, r_frac_t, w_t = fam_tiles[i]
                 a = (gk if ns_s == ns else gk[:, :ns_s, :]).reshape(bc_w * ns_s, ngk_l)
@@ -1171,12 +1173,14 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                 X = jnp.moveaxis(X, 0, 1).reshape(bc_w, ns_s, -1)[:, :, :mu_pad]
                 Xs = ordered_psum_scatter(X, XY, scatter_dimension=2, tiled=True)
                 Xy = to_transpose_partner(Xs, px)
-                Xx = jnp.conj(Xs)
                 if ns_o > ns_s:
                     Xy = jnp.pad(Xy, ((0, 0), (0, ns_o - ns_s), (0, 0)))
-                    Xx = jnp.pad(Xx, ((0, 0), (0, ns_o - ns_s), (0, 0)))
                 out_accs.append(jax.lax.dynamic_update_slice(ay, Xy[None], (kk, b0, z, z)))
-                out_accs.append(jax.lax.dynamic_update_slice(ax_, Xx[None], (kk, b0, z, z)))
+                if not single_face:
+                    Xx = jnp.conj(Xs)
+                    if ns_o > ns_s:
+                        Xx = jnp.pad(Xx, ((0, 0), (0, ns_o - ns_s), (0, 0)))
+                    out_accs.append(jax.lax.dynamic_update_slice(ax_, Xx[None], (kk, b0, z, z)))
             return tuple(out_accs), None
 
         accs, _ = jax.lax.scan(
@@ -1184,20 +1188,22 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
         return (g, *accs)
 
     rep = P()
+    acc_specs = ((PSI_NMU_ACC_SPEC,) if single_face else (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)) * n_fam
     in_specs = (
         (P(None, XY, None, None), rep, rep, rep)
         + (rep, rep) * n_fam
-        + (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC) * n_fam
+        + acc_specs
     )
-    out_specs = (P(None, None, None, XY),) + (PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC) * n_fam
+    out_specs = (P(None, None, None, XY),) + acc_specs
     fn = shard_map(
         local, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False)
-    donate = tuple(range(4 + 2 * n_fam, 4 + 4 * n_fam))
+    n_accs = n_fam if single_face else 2 * n_fam
+    donate = tuple(range(4 + 2 * n_fam, 4 + 2 * n_fam + n_accs))
     return jax.jit(fn, donate_argnums=donate)
 
 
 @lru_cache(maxsize=None)
-def _gslot_faces_kernel(mesh: Mesh):
+def _gslot_faces_kernel(mesh: Mesh, single_face: bool = False):
     """The 1/P accumulators on the two faces: ONE all-to-all per face.
 
     ψ_y ``(nk, n, s, μ_YX)`` → ``PSI_NMU_SPEC`` (bands split over x, the x
@@ -1206,6 +1212,13 @@ def _gslot_faces_kernel(mesh: Mesh):
     ``PSI_MUNT_SPEC``.  Values are moved, never recomputed; every operand
     is 1/P.
     """
+    if single_face:
+        def local_1x(ay):
+            return jax.lax.all_to_all(ay, 'x', split_axis=1, concat_axis=3, tiled=True)
+        fn = shard_map(local_1x, mesh=mesh, in_specs=PSI_NMU_ACC_SPEC,
+                       out_specs=PSI_NMU_SPEC, check_vma=False)
+        return jax.jit(fn, donate_argnums=(0,))
+
     def local(ay, ax_):
         fx = jax.lax.all_to_all(ax_, 'y', split_axis=1, concat_axis=3, tiled=True)
         return (jax.lax.all_to_all(ay, 'x', split_axis=1, concat_axis=3, tiled=True),
@@ -1249,6 +1262,7 @@ def load_parent_psi_G(
     k_domain: str = "ibz",
     mu_tile_bytes: int = 256 * 2**20,
     store_band_range: tuple[int, int] | None = None,
+    single_face: bool = False,
     show_progress: bool | None = None,
     print_fn=print,
 ) -> ParentPsiG:
@@ -1328,9 +1342,10 @@ def load_parent_psi_G(
                 f"load_parent_psi_G: invalid spinor sample/out ({ns_s}, {ns_o}) for ns={ns}")
         raw_families.append((m_f, fam["centroid_indices"], fam.get("centroid_lattice"), ns_s, ns_o))
 
+    single_face = bool(single_face)
     with_faces = bool(raw_families)
     out_Y = NamedSharding(mesh_xy, PSI_NMU_SPEC)
-    out_X = NamedSharding(mesh_xy, PSI_MUNT_SPEC)
+    out_X = None if single_face else NamedSharding(mesh_xy, PSI_MUNT_SPEC)
     fam_specs, rw_args, finishes = [], [], []
     nyquist_checked = False
     for m_f, c_f, lat_f, ns_s, ns_o in raw_families:
@@ -1394,8 +1409,12 @@ def load_parent_psi_G(
     zero_shapes, zero_specs = [], []
     for mu_pad, _, _, ns_o, _ in fam_specs:
         fshape = (nk, nb_c, ns_o, mu_pad)
-        zero_shapes.extend((fshape, fshape))
-        zero_specs.extend((PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC))
+        if single_face:
+            zero_shapes.append(fshape)
+            zero_specs.append(PSI_NMU_ACC_SPEC)
+        else:
+            zero_shapes.extend((fshape, fshape))
+            zero_specs.extend((PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC))
     if alloc_store:
         zero_shapes.append((nk, nb_keep, ns, ngk_c))
         zero_specs.append(gspec_p)
@@ -1477,15 +1496,24 @@ def load_parent_psi_G(
     finish_pending = []
     if with_faces:
         from common.wfn_transforms import _cached_jit
-        _convert = _gslot_faces_kernel(mesh_xy)
+        _convert = _gslot_faces_kernel(mesh_xy, single_face=single_face)
         for i, fin in enumerate(finishes):
-            def _make_finish(_f=fin):
-                def _finish_centroid_family(y, x):
-                    return _f(*_convert(y, x), nk)
-                return jax.jit(_finish_centroid_family)
-            _fin_kern = _cached_jit(
-                'centroid_finish', (fin, int(nk), _convert), _make_finish)
-            finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
+            if single_face:
+                def _make_finish_1x(_f=fin):
+                    def _finish_centroid_family_1x(y):
+                        return _f(_convert(y), None, nk)[0]
+                    return jax.jit(_finish_centroid_family_1x)
+                _fin_kern = _cached_jit(
+                    'centroid_finish_1x', (fin, int(nk), _convert), _make_finish_1x)
+                finish_pending.append(_start_ahead(_fin_kern, (accs[i],)))
+            else:
+                def _make_finish(_f=fin):
+                    def _finish_centroid_family(y, x):
+                        return _f(*_convert(y, x), nk)
+                    return jax.jit(_finish_centroid_family)
+                _fin_kern = _cached_jit(
+                    'centroid_finish', (fin, int(nk), _convert), _make_finish)
+                finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
     zero_i32 = device_put_process_local_cached(np.int32(0), rep)
     pending = None
     pending_host = None
@@ -1540,7 +1568,8 @@ def load_parent_psi_G(
             consumer_pending = None
             if wc not in consumers:
                 kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
-                                          fam_specs, ngk_in=ngk_in)
+                                          fam_specs, ngk_in=ngk_in,
+                                          single_face=single_face)
                 abstract = jax.ShapeDtypeStruct((nk, wc, ns, ngk_in), jnp.complex128,
                     sharding=NamedSharding(mesh_xy, band_sphere_spec()))
                 args = (abstract, sidx, kvecs_dev, zero_i32, *rw_args, *accs)
@@ -1652,11 +1681,12 @@ def load_parent_psi_G(
         for _fin_key, _fin_fut in finish_pending:
             if _fin_fut is not None and _fin_key not in _EXECUTABLES:
                 _EXECUTABLES[_fin_key] = _fin_fut.result()
-        _convert = _gslot_faces_kernel(mesh_xy)
+        _convert = _gslot_faces_kernel(mesh_xy, single_face=single_face)
         for i, fin in enumerate(finishes):
             # _finish_centroid_faces already calls block_until_ready on the faces.
+            _acc_vals = (accs[i],) if single_face else (accs[2 * i], accs[2 * i + 1])
             finished_faces.append(_finish_centroid_faces(
-                fin, (accs[2 * i], accs[2 * i + 1]), nk, convert=_convert))
+                fin, _acc_vals, nk, convert=_convert))
     faces = finished_faces[0] if centroid_indices is not None else None
     extra_faces = tuple(finished_faces[1:] if centroid_indices is not None else finished_faces)
     n_fam = len(fam_specs)

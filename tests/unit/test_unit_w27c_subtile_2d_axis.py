@@ -1330,7 +1330,8 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
     chi_res_gpu = inv.chi0_route(deck80, 16, budget=80.0e9, mesh_shape=(4, 4), v_on_host=False, platform="CUDA")
     assert chi_res_gpu["layout"] == "axis" and chi_res_gpu.get("subtile_2d") is not None
     chi_host_gpu = inv.chi0_route(deck80, 16, budget=63.4e9, mesh_shape=(4, 4), v_on_host=True, platform="CUDA")
-    assert chi_host_gpu["layout"] == "axis" and chi_host_gpu.get("subtile_2d") == (2, 2)
+    # Wave 28B 1x psi_parent frees -7.30 GB so the faster area-4 (4, 1) grid (1 col gather) fits cleanly (< 84%).
+    assert chi_host_gpu["layout"] == "axis" and chi_host_gpu.get("subtile_2d") == (4, 1)
     prices80 = inv.stage_prices(
         deck80, 16, budget=63.4e9, platform="CUDA", mesh_shape=(4, 4), linalg="distributed",
     )
