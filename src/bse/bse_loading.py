@@ -815,6 +815,309 @@ def load_bse_data_from_restart_sharded(
     return data
 
 
+@lru_cache(maxsize=16)
+def _transpose_mun_to_bnmu_jit(mesh_xy: Mesh):
+    """``(nk, s, mu_X, b_Y) -> (nk, b_Y, s, mu_X)`` at ``P(None, 'y', None, 'x')``."""
+    in_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    out_sh = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+
+    def _fn(psi_mun):
+        return jnp.transpose(psi_mun, (0, 3, 1, 2))
+
+    return jax.jit(_fn, in_shardings=(in_sh,), out_shardings=out_sh)
+
+
+@lru_cache(maxsize=16)
+def _split_live_psi_val_cond_jit(
+    mesh_xy: Mesh, n_val: int, n_cond: int, n_rmu_logical: int, n_rmu_pad: int,
+):
+    """Extract canonical valence/conduction BSE faces ``P(None, None, None, 'x')``.
+
+    Gathers only the band axis from ``P(None, 'y', None, 'x')`` while keeping
+    the centroid axis sharded on ``'x'``, zeroing any pad centroids past
+    ``n_rmu_logical`` and padding up to ``n_rmu_pad`` if narrower.
+    """
+    in_sh = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+    out_sh = NamedSharding(mesh_xy, P(None, None, None, "x"))
+    nv, nc, nlog, npad = int(n_val), int(n_cond), int(n_rmu_logical), int(n_rmu_pad)
+
+    def _fn(psi_b_mu):
+        width = int(psi_b_mu.shape[-1])
+        keep = jnp.arange(width) < nlog
+        cleaned = jnp.where(keep[None, None, None, :], psi_b_mu, 0)
+        if width < npad:
+            cleaned = jnp.pad(cleaned, ((0, 0), (0, 0), (0, 0), (0, npad - width)))
+        elif width > npad:
+            cleaned = cleaned[..., :npad]
+        return cleaned[:, :nv], cleaned[:, nv:nv + nc]
+
+    return jax.jit(_fn, in_shardings=(in_sh,), out_shardings=(out_sh, out_sh))
+
+
+@lru_cache(maxsize=16)
+def _unfold_live_parent_mun_jit(mesh_xy: Mesh, plan):
+    """Unfold raw-parent ``psi_mun`` ``(n_p, s, mu_X, b_Y)`` to full-k ``P(None, None, 'x', 'y')``."""
+    from jax import shard_map
+    n_sym_spatial = int(plan.n_sym_spatial)
+
+    def _local(psi_parent, irr, sym, kfrac, spin_u, perm_x, L_x):
+        tables = dict(
+            irr_idx=irr, sym_idx=sym, k_irr_frac=kfrac,
+            spin_action_full=spin_u, n_sym_spatial=n_sym_spatial,
+            local_perm=perm_x, L_table=L_x,
+        )
+        return plan.unfold_face(psi_parent, vertex=0, spin_axis=1, mu_axis=2, tables=tables)
+
+    in_specs = (
+        P(None, None, "x", "y"),
+        P(None), P(None), P(None, None), P(None, None, None),
+        P(None, "x"), P(None, "x", None),
+    )
+    return jax.jit(shard_map(
+        _local, mesh=mesh_xy, in_specs=in_specs,
+        out_specs=P(None, None, "x", "y"), check_vma=False))
+
+
+def _live_full_psi_mun(wfns, mesh_xy: Mesh):
+    """Return full-k packed ``psi_mun`` ``(nk, s, mu_X, b_Y)`` from faces or raw parents."""
+    if wfns.psi_mun is not None:
+        return wfns.psi_mun
+    carrier = wfns.green_parent
+    if carrier is None:
+        raise ValueError(
+            "build_live_ladder_bse_data: wfns holds neither full-k faces nor a parent carrier")
+    plan = carrier.plan
+    t = plan.wavefunction_unfold_tables()
+    rep = lambda spec: NamedSharding(mesh_xy, spec)
+    ops = (
+        device_put_process_local(np.asarray(t["irr_idx"], np.int32), rep(P(None))),
+        device_put_process_local(np.asarray(t["sym_idx"], np.int32), rep(P(None))),
+        device_put_process_local(np.asarray(t["k_irr_frac"], np.float64), rep(P(None, None))),
+        device_put_process_local(np.asarray(t["spin_action_full"], np.complex128), rep(P(None, None, None))),
+        device_put_process_local(np.asarray(t["local_perm"], np.int32), rep(P(None, "x"))),
+        device_put_process_local(np.asarray(t["L_table"], np.float64), rep(P(None, "x", None))),
+    )
+    return _unfold_live_parent_mun_jit(mesh_xy, plan)(carrier.psi_mun, *ops)
+
+
+@lru_cache(maxsize=16)
+def _extract_q0_tile_jit(mesh_xy: Mesh):
+    """Extract the ``(0, 0, 0)`` Gamma face ``P('x', 'y')`` from a 5-D BSE interaction."""
+    in_sh = NamedSharding(mesh_xy, P("x", "y", None, None, None))
+    out_sh = NamedSharding(mesh_xy, P("x", "y"))
+    return jax.jit(lambda x: x[:, :, 0, 0, 0], in_shardings=(in_sh,), out_shardings=out_sh)
+
+
+def _unpack_live_interaction(
+    op, *, mu_basis, mesh_xy: Mesh, grid: tuple[int, int, int], full_q: bool,
+):
+    """Convert a live GW ``QirrOperator`` (or array) to canonical BSE ``(V_q0, V_q_full)``."""
+    import dataclasses as _dc
+    from common import collectives as _coll
+    from file_io.restart_bundle import _reshape_qgrid_w
+    from symmetry_maps import QirrOperator
+
+    qop = QirrOperator.of(op)
+    is_spill = _coll.is_host_spill(qop.values)
+    if full_q:
+        if is_spill:
+            restored = _coll.restore_any_host_spill(qop.values, consume=False)
+            unfolded = _dc.replace(qop, values=restored).unfold(mesh_xy)
+            if unfolded is not restored and isinstance(restored, jax.Array) and not restored.is_deleted():
+                restored.delete()
+            owns_unfolded = True
+        else:
+            unfolded = qop.unfold(mesh_xy)
+            owns_unfolded = (unfolded is not qop.values)
+        if mu_basis is not None and not mu_basis.is_identity:
+            unfolded = mu_basis.unpack_operator(
+                unfolded, spec=P(None, "x", "y"), consume=owns_unfolded)
+            owns_unfolded = True
+        qgrid = _reshape_qgrid_w(mesh_xy, grid)(unfolded)
+        if owns_unfolded and isinstance(unfolded, jax.Array) and not unfolded.is_deleted():
+            unfolded.delete()
+        gamma = _extract_q0_tile_jit(mesh_xy)(qgrid)
+        return gamma, qgrid
+    if is_spill:
+        # Restore only the Gamma parent row (q=0 is always a wedge representative).
+        hit = np.flatnonzero(np.asarray(qop.full_rows) == 0)
+        if hit.size == 1:
+            row_idx = int(hit[0])
+            row = _coll.slice_host_spill(qop.values, row_idx, row_idx + 1)
+            v0 = row[0]
+        else:
+            q0_parent = int(qop.irr_idx[0])
+            row = _coll.slice_host_spill(qop.values, q0_parent, q0_parent + 1)
+            from symmetry_maps import unfold_isdf_operator
+            v0 = unfold_isdf_operator(
+                row,
+                irr_idx=np.zeros(1, dtype=np.int32),
+                sym_idx=np.asarray(qop.sym_idx[:1], dtype=np.int32),
+                sym_perm=qop.sym_perm, L_table=qop.L_table,
+                q_irr_frac=np.asarray(qop.q_irr_frac[q0_parent:q0_parent + 1]),
+                mesh_xy=mesh_xy, n_sym_spatial=int(qop.n_sym_spatial),
+            )[0]
+        if v0 is not row and isinstance(row, jax.Array) and not row.is_deleted():
+            row.delete()
+        owns_v0 = True
+    else:
+        v0 = qop.representative_row(0)
+        owns_v0 = False
+    if mu_basis is not None and not mu_basis.is_identity:
+        v0 = mu_basis.unpack_operator(v0, spec=P("x", "y"), consume=owns_v0)
+    return v0, None
+
+
+def build_live_ladder_bse_data(
+    wfns,
+    V_q,
+    W0_rpa,
+    *,
+    meta,
+    mesh_xy: Mesh,
+    whead_rpa_0: complex | float | None,
+    cell_volume: float,
+    include_w: bool = True,
+    load_v_full: bool = True,
+) -> dict:
+    """Assemble the canonical BSE ladder payload directly from live GW arrays.
+
+    In-memory counterpart to ``load_bse_data_from_restart_sharded(...,
+    n_val=None, n_cond=None, inject_head=False, inject_w_head=include_w,
+    q0_head='diagonal', load_v_full=load_v_full, native_grid_only=True,
+    need_W=include_w, exchange_channel='singlet', w_series='w_rpa')``.
+    Used by self-consistent ``screening_diagrams = w_bse`` so intermediate
+    QSGW maps consume their own rotated ``wfns_qp``, current energies, and
+    current static RPA rung ``W0_rpa`` without mutating ``isdf_tensors_*.h5``.
+    """
+    from .bse_head import q0_head_diagonal
+
+    if mesh_xy is None:
+        raise ValueError("build_live_ladder_bse_data: mesh_xy is required")
+    grid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+    nkx, nky, nkz = grid
+    nk = nkx * nky * nkz
+    n_rmu = int(meta.n_rmu)
+    n_rmu_pad = int(padded_mu_extent(n_rmu, mesh_xy))
+    mu_basis = getattr(meta, "mu_basis", None)
+
+    b0 = int(wfns.slices.b0)
+    n_val = int(wfns.slices.b2) - b0
+    b4_top = min(int(wfns.slices.b4_chi), int(wfns.slices.b4_logical))
+    nb_logical = b4_top - b0
+    n_cond = nb_logical - n_val
+    if n_val <= 0 or n_cond <= 0:
+        raise ValueError(
+            f"build_live_ladder_bse_data: invalid band window n_val={n_val}, n_cond={n_cond}")
+
+    occ_host = np.asarray(jax.device_get(wfns.occ[:, :nb_logical]), dtype=np.float64)
+    enk_host = np.asarray(jax.device_get(wfns.enk[:, :nb_logical]), dtype=np.float64)
+    eps_v_host = enk_host[:, :n_val]
+    eps_c_host = enk_host[:, n_val:nb_logical]
+    val_occ_err = float(np.max(np.abs(occ_host[:, :n_val] - 1.0)))
+    cond_occ_err = float(np.max(np.abs(occ_host[:, n_val:nb_logical])))
+    direct_gap = float(np.min(eps_c_host.min(axis=1) - eps_v_host.max(axis=1)))
+    if (not np.isfinite(direct_gap) or direct_gap <= 0.0
+            or val_occ_err > 1.0e-6 or cond_occ_err > 1.0e-6):
+        raise ValueError(
+            "GATE w_bse_insulators_only: live ladder screening requires an "
+            "integer-occupied insulator with a positive gap.\n"
+            f"  got:  min_k(E_c - E_v) = {direct_gap:.6g} Ry, "
+            f"max |f_val - 1| = {val_occ_err:.3e}, max |f_cond| = {cond_occ_err:.3e}\n"
+            "  want: positive direct gap and integer occupations 0/1 across all k\n"
+            "  why:  the particle-hole ladder basis and d = v/Delta assume a gapped "
+            "valence/conduction split; a closed gap or partial occupation is uncertified")
+
+    grid_x, grid_y = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    pad_v = (-n_val) % grid_y
+    pad_c = (-n_cond) % grid_x
+    if pad_v:
+        eps_v_host = np.pad(eps_v_host, ((0, 0), (0, pad_v)),
+                            constant_values=-PAD_EPS_GUARD_RY)
+    if pad_c:
+        eps_c_host = np.pad(eps_c_host, ((0, 0), (0, pad_c)),
+                            constant_values=PAD_EPS_GUARD_RY)
+    n_val_pad = int(eps_v_host.shape[1])
+    n_cond_pad = int(eps_c_host.shape[1])
+    rep_sh = NamedSharding(mesh_xy, P())
+    eps_v = device_put_process_local(eps_v_host, rep_sh)
+    eps_c = device_put_process_local(eps_c_host, rep_sh)
+
+    psi_mun_full = _live_full_psi_mun(wfns, mesh_xy)
+    psi_b_mu = _transpose_mun_to_bnmu_jit(mesh_xy)(psi_mun_full)
+    if mu_basis is not None and not mu_basis.is_identity:
+        psi_b_mu = mu_basis.unpack_axis(psi_b_mu, axis=-1, spec=P(None, "y", None, "x"))
+    psi_v_X, psi_c_X = _split_live_psi_val_cond_jit(
+        mesh_xy, n_val, n_cond, n_rmu, n_rmu_pad)(psi_b_mu)
+    del psi_b_mu
+    if psi_mun_full is not wfns.psi_mun and isinstance(psi_mun_full, jax.Array) and not psi_mun_full.is_deleted():
+        psi_mun_full.delete()
+    del psi_mun_full
+
+    prep_fn = _post_load_prep_jit(mesh_xy, pad_v, pad_c, coupling_legs=True, hoist_m=True)
+    psi_v_X, psi_c_X, psi_v_Y, psi_c_Y, M = prep_fn(psi_v_X, psi_c_X)
+
+    V_q0, V_q_full = _unpack_live_interaction(
+        V_q, mu_basis=mu_basis, mesh_xy=mesh_xy, grid=grid, full_q=bool(load_v_full))
+    if include_w:
+        from common.units import RYD_TO_EV
+        if W0_rpa is None:
+            raise ValueError(
+                "GATE bse_requires_screened_w0: build_live_ladder_bse_data(include_w=True) "
+                "requires live static RPA W0_rpa")
+        if whead_rpa_0 is None or not np.isfinite(float(cell_volume)) or float(cell_volume) <= 0.0:
+            raise ValueError(
+                "GATE bse_screened_head: live ladder requires static RPA whead_rpa_0 "
+                "and positive cell_volume (Bohr^3)")
+        _, W_q = _unpack_live_interaction(
+            W0_rpa, mu_basis=mu_basis, mesh_xy=mesh_xy, grid=grid, full_q=True)
+        q0_head_ry = float(q0_head_diagonal(complex(whead_rpa_0), float(cell_volume), nk))
+        q0_head_text = (
+            f"vhead=skipped, whead[0]={complex(whead_rpa_0).real:.6f} as the exact-overlap "
+            f"diagonal {q0_head_ry * RYD_TO_EV * 1e3:.4f} meV [source: live_rpa_static]")
+    else:
+        W_q = no_w_operand(mesh_xy)
+        q0_head_ry = 0.0
+        q0_head_text = "vhead=skipped, whead=skipped [source: live_rpa_no_rung]"
+
+    return {
+        "psi_c_X": psi_c_X,
+        "psi_c_Y": psi_c_Y,
+        "psi_v_X": psi_v_X,
+        "psi_v_Y": psi_v_Y,
+        "M": M,
+        "psi_c_Y_cX": None,
+        "psi_v_X_vY": None,
+        "eps_c": eps_c,
+        "eps_v": eps_v,
+        "W_q": W_q,
+        "V_q0": V_q0,
+        "V_q_full": V_q_full,
+        "V_q_irr": None,
+        "g0_X": None,
+        "g0_Y": None,
+        "nkx": nkx,
+        "nky": nky,
+        "nkz": nkz,
+        "n_rmu": n_rmu,
+        "n_rmu_pad": n_rmu_pad,
+        "n_val": n_val,
+        "n_cond": n_cond,
+        "n_val_pad": n_val_pad,
+        "n_cond_pad": n_cond_pad,
+        "fermi_energy": 0.0,
+        "qp_rotation": None,
+        "q0_head_text": q0_head_text,
+        "q0_head": "diagonal",
+        "q0_head_ry": q0_head_ry,
+        "w_loaded": bool(include_w),
+        "w_r_static_real": bool(include_w),
+        "exchange_channel": "singlet",
+        "densified": False,
+        "k_shift": (0.0, 0.0, 0.0),
+    }
+
+
 
 
 
