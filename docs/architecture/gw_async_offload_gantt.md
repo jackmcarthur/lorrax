@@ -683,12 +683,31 @@ rules:
 | Wave 26 threaded Stage-3 host-pole prep | `Stage Timer` (Run B) | **`< 14 s` total** (`_count_invalid` `0.14 s`, `_mask_live_poles` `0.31 s`, `summarize_host_staged` `4.45 s`, `finalize_host_staged_gn_ppm_fit` `5.36 s`, `K=2` `restore_q_host_spill_streaming` `3.69 s`) | Threaded `16 MiB`-chunk host prep completely eliminated the `56 s` single-thread CPU bottleneck. |
 | `"axis"` vs `"face"` layout (`chi0`, `Sigma_c`) | `nsys` CUPTI (Run A vs B) | Dropping `"axis"` → `"face"` on `P=16` cost **`6.2–6.8×`** (`Sigma_c` `158.85 → 980.06 s`, `chi0` `9.45 → 64.59 s`, `62%` NCCL AllGather) | **Wave 27C/D 2D `(μ_b, ν_c)` Sub-Tile `"axis"` (`select_subtile_2d_grid`):** `conj_b=True` zero-spike placement + Col-Outer/Row-Inner `(N_mu, N_nu)` `"axis"` sub-tiling keeps strict `O(1)` HBM (`0%` wasted FLOPs, `1.00×` `'x'` traffic, `<= 2` amortized finish collectives, direct `chi0` `QHostSpill` streaming) across `50 Ry`, `80 Ry` (`P=16..256`), and Frontier `CrI₃`, falling back to `"face"` only on indivisible orbits. |
 
-### 5.5 Wave 27D Live Perlmutter `nsys` Validation (Pending Live Run) {#w27d-validation}
+### 5.5 Wave 27D Live Perlmutter 4×A100-80GB Gate & `nsys` Validation (`90de9acae`, Jobs `63099803`, `63100208`, `63100472`) {#w27d-validation}
 
-*Placeholder reserved for the upcoming live Perlmutter `nsys` + `LORRAX_MEMORY_TRACE` receipts covering:*
+Live 1-node `4×A100-SXM4-80GB` Perlmutter runs (CUDA 13.0, JAX 0.12, bare-host venv)
+on `MoS₂ 4×4` ZG (`n4_zg_rep`: `11,280` centroids, `1,264` bands, `304` protected,
+`5` IBZ $q$, `head_correction=full`, `spectral_shell`, `WFN.h5` staged to `/tmp`)
+compared **Leg A** (COLD caches, `memory_per_device_gb = 3.2`, forcing every Wave 27D
+path simultaneously) against **Leg B** (WARM Resident reference, `63.43 GB` budget),
+**Leg C1** (`3.2 GB` + 1-$q$ `QHostSpill` restart write), **Leg C2** (`100%` warm
+rank-0 `nsys` CUPTI profile, `compile = 0.00 s`, `210` cached / `0` compiled), and
+**Leg D1** (10-stage `tests.hsuite.chain` including bispinor `bisp_sc`, metal `na_sc`,
+and `bse`):
 
-- Post-Wave-27D closure of the three remaining `Q·M` GPU cliffs (`zeta C_q` direct column-tile `QHostSpill`, `V_q` `ZetaG._contract_v_face_1q_host(..., return_host_spill=True)` + 1-$q$ `QHostSpill` streaming in `open_restart_bundle_v3_session`, and `Sigma_x` & `sigma.invalid_static` 2D sub-tile `"axis"`) on `16×A100-80GB` (`MoS₂ 8×8` 50 Ry & 80 Ry).
-- Live `nsys` CUPTI comparison of 2D $(\mu_b, \nu_c)$ sub-tile `"axis"` vs Wave 26 `"face"` (`980.06 s` `Sigma_c` / `64.59 s` `chi0`), verifying `1.00×` inter-node `'x'` wire volume, `<= 2` amortized `finish()` collectives, and `eqp1.dat` numerical parity.
+| Mechanism / Stage | Evidence Tag | Measured 4×A100-80GB Result (`90de9acae`) | Architectural Takeaway |
+|---|---|---|---|
+| End-to-end tight (`3.2 GB`) vs resident (`63.4 GB`) | `Stage Timer` + `eqp1.dat` (Job `63099803`) | Device HBM peak **`31.00 → 3.64 GB` (`8.5×` cut, `-34%` vs W27C `5.55 GB`)**; host peak **`16.93 GB/rank`** (`< 20.75 GB` resident); cold GW `201.12 s` / warm `184.13 s` vs `136.94 s` resident; `eqp1` max parity **`1.610e-07 eV`** across `1,520` states (`0.000e+00 eV` DFT) | All three Wave 27D `Q·M` GPU cliffs (`C_q`, `V_q`, `Sigma_x`/`invalid_static`) and 2D sub-tile `"axis"` run cleanly in `<= 3.64 GB/rank` with `< 2e-7 eV` parity. |
+| Startup (`setup` 3-line breakdown) | `Stage Timer` (Job `63099803`) | **COLD:** **`18.91 s`** (`runtime bring-up 16.60 s`, `pre-main & imports 0.85 s`, `input & deck setup 1.46 s`). **WARM:** **`13.34 s`** (`11.27 / 1.00 / 1.07 s`) | Cold startup stays strictly `< 20 s` even with empty node-local JAX/cubin/nvrtc caches. |
+| `C_q` direct `QHostSpill` + 1-$q$ `eigh` | `nsys` CUPTI (Job `63100208`) | ISDF peak **`31.00 → 2.80 GB` (`11.1×` cut)**; `cct.host_stream` `3.49 s` (`0.10 s` copy); `cplus.1q_eigh` `17.45 s` (**`84.6%` GPU busy**, `9.08 s` compute, `5.57 s` NCCL, `0.12 s` copy) | Layout receipt `Tier-2 host-psi(G) · C_q host-stream · eigh 1-q host · V_q 1-q host`; eliminates the `Q·M` `C_q` GPU cliff. |
+| 1-$q$ `V_q` (`return_host_spill=True`) + restart write | `nsys` CUPTI + Leg C1 (Job `63100208`) | `V_q` peak **`2.56 GB`**, `12.39 s` (`81.3%` busy; `v_q.1q_gemm` **`99.7%`**, `v_q.1q_zstore_read` **`96.0%`**, `v_q.1q_v_d2h` `0.98 s` / `0.15 s` copy); Leg C1 `open_restart_bundle_v3_session` wrote `isdf_tensors_11280.h5` (**`21.50 GB`** in **`0.3 s`**) at **`3.64 GB`** peak | Zero GPU re-assembly spike for `V_q` compute or HDF5 restart serialization. |
+| 1-$q$ Host-Staged Dyson (`dyson.1q_solve`) | `nsys` CUPTI (Job `63100208`) | Screening peak **`24.51 → 3.64 GB` (`6.7×` cut)**; `dyson.1q_solve` (`n=10`) `18.08 s` (**`94.8%` GPU busy**, `7.99 s` compute, `8.63 s` cuSOLVERMp NCCL, `dyson.1q_h2d` `0.02 s`) | 1-$q$ streaming keeps cuSOLVERMp saturated with negligible H2D stall. |
+| `chi0` 2D `(2×2)` sub-tile `"axis"` (`stage:chi.exec`) | `nsys` CUPTI (Job `63100208`) | Peak **`7.54 → 2.47 GB` (`3.1×` cut)**; `chi.exec` (`n=2`) `7.66 s` (`64.9%` GPU busy, `4.72 s` compute, **`0.04 s` NCCL (`0.6%`)**, `0.20 s` copy); direct `QHostSpill` write | `2×2` sub-tile `"axis"` (`S=2820×2820`, `R=705`) retains `~0%` NCCL overhead without falling back to `"face"`. |
+| `Sigma_x` & `sigma.invalid_static` 2D sub-tile `"axis"` | `nsys` CUPTI (Job `63100208`) | `Sigma_x` peak **`4.78 → 1.92 GB`** (`sigma.exchange` `1.18 s`, `0.01 s` NCCL, `0.10 s` copy); `sigma.invalid_static` `2.24 s` (`0.15 s` NCCL, `0.16 s` copy) | Both static `QHostSpill` contractions stay strictly bounded below `2 GB` HBM. |
+| `Sigma_c` 2D `(4×2)` sub-tile `"axis"` (`stage:sigma.tau_sweep`) | `nsys` CUPTI (Job `63100208`) | Peak **`7.16 → 3.17 GB` (`2.26×` cut)**; `40.01 s` warm (`40.68 s` cold) vs `38.39 s` resident (**`+4.2%`**); **`92.6%` GPU busy** (`89.6%` compute `35.84 s`, **`0.02 s` NCCL (`0.05%`)**, `1.18 s` copy; `tau.pole_slab_h2d` `1.17 s` / `0.16 s` copy, `tau.subtile_col_gather` `0.02 s`, `tau.subtile_row_gather` `0.01 s`) | Proves 2D `(4×2)` sub-tile `"axis"` (`S=1612×2820`, `R=806`) achieves near-resident speed (`+4.2%`) and `0.05%` NCCL instead of Wave 26 `"face"`'s `6.2×` slowdown. |
+| Bispinor, Metal & BSE CUDA 13 JAX 0.12 gate | `tests.hsuite.chain` (Job `63100472`) | **10/10 stages PASS** (`358.0 s`, `problems: []`, `0` tracebacks): `bisp_sc` (`139.9 s`), `na_sc` (`53.1 s`), `bse` (`17.6 s`) | Confirms outer-schedule + inner-R82 `optimization_barrier` contract compiles and matches references under CUDA 13 JAX 0.12 `cuda_lhs_jit` with zero `HloEvaluator` crash. |
+
+*Next large-scale target:* `16×A100-80GB` (`MoS₂ 8×8` 50 Ry & 80 Ry) full-run `nsys` + `LORRAX_MEMORY_TRACE` campaign comparing Wave 27D 2D sub-tile `"axis"` directly against Wave 26 Run B (`980.06 s` `Sigma_c` / `64.59 s` `chi0`).
 
 ---
 
