@@ -178,61 +178,83 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     ``axis`` where banks and consumer fit the room beside V(q) (or just faces when ``v_on_host``),
     else ``face``, which borrows canonical ``psi_nmu`` directly (``face_raw_b=True``, zero full-F
     copy)."""
+    from ffi.fft import (
+        chi_unfold_scratch_bytes,
+        kdft_kbox_chi_refusal,
+        kdft_kbox_chi_scratch_bytes,
+        kdft_refusal,
+    )
+    from gw.subtile_stream import select_subtile_2d_grid
     from runtime.tiles import TILE_BYTES
     u = _units(d, P)
     px, py = _mesh_shape(P, mesh_shape)
     lim = BUDGET["local"] if budget is None else float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
+    plat_u = str(platform or "CUDA").strip().upper()
     mu, nb = u["mu"], u["nb"]
-    nu = mu // py
+    mu_loc = max(1, mu // px)
+    nu = max(1, mu // py)
+
+    def _chi0_scratch_for(r_rows: int, s_nu: int) -> float:
+        tile_b = int(C16 * d.n_parent * d.ns * d.ns * int(r_rows) * int(s_nu))
+        if plat_u == "CUDA":
+            return float(chi_unfold_scratch_bytes(d.kgrid, d.ns, tile_b, optin=OPTIN_SMEM))
+        if plat_u == "ROCM":
+            if kdft_kbox_chi_refusal(d.kgrid, d.ns) == "":
+                return float(kdft_kbox_chi_scratch_bytes(d.kgrid, d.ns, tile_b))
+            if kdft_refusal(d.kgrid) != "":
+                return float(chi_unfold_scratch_bytes(d.kgrid, d.ns, tile_b, optin=0))
+        return 0.0
+
     # w_isdf._get_chi_minimax_kernel_fused row_bytes: two parent Greens (GN-PPM's real τ), one
     # output's χ_R and its transform, and the window's ψ row.
     row = C16 * (2 * d.n_parent * d.ns * d.ns * nu + 2 * d.nk * nu + d.n_parent * d.ns * nb)
-    window = min(tile, (mu // px) * row)
+    window = min(tile, mu_loc * row)
+    r_1x1 = max(1, min(mu_loc, int(tile // max(row, 1.0))))
+    scr_1x1 = _chi0_scratch_for(r_1x1, nu)
     acc0 = u["QM"]
-    consumer = acc0 + window
+    consumer = acc0 + window + scr_1x1
     residents = u["F"] if v_on_host else (u["QM"] + u["F"])
     banks = (px + py) / 2 * u["F"]
     if residents + banks + consumer <= lim:
         return dict(layout="axis", residents=residents, xla=banks + consumer,
-                    banks=banks, acc0=acc0, window=window,
+                    banks=banks, acc0=acc0, window=window, scratch=scr_1x1,
                     source=f"axis banks (px+py)/2 F + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
-    is_cpu = str(platform or "CUDA").strip().upper() == "CPU"
+    is_cpu = (plat_u == "CPU")
     if not is_cpu:
-        # Wave 27C: 2D (mu_b, nu_c) sub-tile "axis" shrinks psi banks by (1/N_mu, 1/N_nu);
+        # Wave 27C/27D: 2D (mu_b, nu_c) sub-tile "axis" shrinks psi banks by (1/N_mu, 1/N_nu);
         # when v_on_host=True, acc0 also streams directly into QHostSpill (shrinking acc0 by
         # 1/(N_mu*N_nu)), whereas resident screening keeps acc0 resident on GPU.
         room = lim - residents
-        if room > 0.0:
-            mu_loc = max(1, mu // px)
-            nu_loc = max(1, mu // py)
-            max_n_mu = min(32, mu_loc)
-            max_n_nu = min(32, nu_loc)
-            candidates = sorted(
-                (n_mu * n_nu, n_nu, n_mu)
-                for n_nu in range(1, max_n_nu + 1)
-                for n_mu in range(n_nu, max_n_mu + 1)
-                if not (n_mu == 1 and n_nu == 1)
+        _last_terms: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+
+        def _need_chi_sub(s_mu: int, s_nu: int) -> float:
+            psi_sub = C16 * d.n_parent * d.ns * nb * (s_mu + s_nu)
+            acc_sub = C16 * d.nq * s_mu * s_nu if v_on_host else acc0
+            row_sub = C16 * (2 * d.n_parent * d.ns * d.ns * s_nu + 2 * d.nk * s_nu + d.n_parent * d.ns * nb)
+            win_sub = min(tile, s_mu * row_sub)
+            r_sub = max(1, min(s_mu, int(tile // max(row_sub, 1.0))))
+            scr_sub = _chi0_scratch_for(r_sub, s_nu)
+            _last_terms[(s_mu, s_nu)] = (psi_sub, acc_sub, win_sub, scr_sub)
+            return psi_sub + acc_sub + win_sub + scr_sub
+
+        sel = select_subtile_2d_grid(
+            mu_loc, nu, need_bytes_fn=_need_chi_sub, room_bytes=room, safety=0.90, max_slabs=32,
+        )
+        if sel is not None:
+            n_mu, n_nu, s_mu, s_nu = sel
+            psi_sub, acc_sub, win_sub, scr_sub = _last_terms[(s_mu, s_nu)]
+            spill_tag = ", host-spill" if v_on_host else ", resident acc0"
+            return dict(
+                layout="axis", subtile_2d=(n_mu, n_nu),
+                residents=residents, xla=psi_sub + acc_sub + win_sub + scr_sub,
+                banks=psi_sub, acc0=acc_sub, window=win_sub, scratch=scr_sub,
+                source=(f"axis {n_mu}x{n_nu} sub-tiles (S={s_mu}x{s_nu}{spill_tag}) "
+                        f"+ one {win_sub / GB:.2f} GB row window"),
             )
-            for _area, n_nu, n_mu in candidates:
-                s_mu = max(1, math.ceil(mu_loc / n_mu))
-                s_nu = max(1, math.ceil(nu_loc / n_nu))
-                psi_sub = C16 * d.n_parent * d.ns * nb * (s_mu + s_nu)
-                acc_sub = C16 * d.nq * s_mu * s_nu if v_on_host else acc0
-                row_sub = C16 * (2 * d.n_parent * d.ns * d.ns * s_nu + 2 * d.nk * s_nu + d.n_parent * d.ns * nb)
-                win_sub = min(tile, s_mu * row_sub)
-                if psi_sub + acc_sub + win_sub <= 0.90 * room:
-                    spill_tag = ", host-spill" if v_on_host else ", resident acc0"
-                    return dict(
-                        layout="axis", subtile_2d=(n_mu, n_nu),
-                        residents=residents, xla=psi_sub + acc_sub + win_sub,
-                        banks=psi_sub, acc0=acc_sub, window=win_sub,
-                        source=(f"axis {n_mu}x{n_nu} sub-tiles (S={s_mu}x{s_nu}{spill_tag}) "
-                                f"+ one {win_sub / GB:.2f} GB row window"),
-                    )
     return dict(layout="face", residents=residents, xla=consumer,
-                banks=0.0, acc0=acc0, window=window,
+                banks=0.0, acc0=acc0, window=window, scratch=scr_1x1,
                 source=f"face (borrowed canonical faces) + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                        "row window")
 
@@ -371,19 +393,12 @@ def sigma_subtile_2d_route(
                 d.kgrid, d.ns, int(rows) * int(nu_val), optin=0, fused_w=False)
         return lambda _rows: 0
 
-    max_n_mu = min(32, mu_loc)
-    max_n_nu = min(32, nu_loc)
-    candidates = sorted(
-        (n_mu * n_nu, n_nu, n_mu)
-        for n_nu in range(1, max_n_nu + 1)
-        for n_mu in range(n_nu, max_n_mu + 1)
-        if not (n_mu == 1 and n_nu == 1)
-    )
+    from gw.subtile_stream import select_subtile_2d_grid
+
     row_plan_cache: dict[int, tuple[int, int]] = {}
-    target_room = 0.92 * room_before_poles
-    for _area, n_nu, n_mu in candidates:
-        s_mu = max(1, math.ceil(mu_loc / n_mu))
-        s_nu = max(1, math.ceil(nu_loc / n_nu))
+    est_cache: dict[tuple[int, int], tuple[int, float, float]] = {}
+
+    def _need_sig_sub(s_mu: int, s_nu: int) -> float:
         rp = row_plan_cache.get(s_nu)
         if rp is None:
             r_e, w_e = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w, nu_override=s_nu)
@@ -398,16 +413,25 @@ def sigma_subtile_2d_route(
         )
         poles_sub = float(pole_store) * (float(s_mu) / float(mu_loc)) * (float(s_nu) / float(nu_loc))
         pass_new = float(pass_est["new"])
-        if poles_sub + pass_new <= target_room:
-            return dict(
-                subtile_2d=(n_mu, n_nu),
-                s_mu=s_mu,
-                s_nu=s_nu,
-                R=r_est,
-                poles_sub=poles_sub,
-                pass_new=pass_new,
-            )
-    return None
+        est_cache[(s_mu, s_nu)] = (r_est, poles_sub, pass_new)
+        return poles_sub + pass_new
+
+    sel = select_subtile_2d_grid(
+        mu_loc, nu_loc, need_bytes_fn=_need_sig_sub,
+        room_bytes=room_before_poles, safety=0.92, max_slabs=32,
+    )
+    if sel is None:
+        return None
+    n_mu, n_nu, s_mu, s_nu = sel
+    r_est, poles_sub, pass_new = est_cache[(s_mu, s_nu)]
+    return dict(
+        subtile_2d=(n_mu, n_nu),
+        s_mu=s_mu,
+        s_nu=s_nu,
+        R=r_est,
+        poles_sub=poles_sub,
+        pass_new=pass_new,
+    )
 
 
 @lru_cache(maxsize=4096)

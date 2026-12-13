@@ -257,6 +257,7 @@ def _fit_mubatch(
     mu_basis, gvec_components, scratch_dir, print_fn, defer_zeta_write=False,
     precompiled_route_g=None, precomputed_tables=None,
     precompile_n_keep=None, precompile_sym=None,
+    precompile_v_host_spill: bool = False,
     charge_rank_text=None,
     release_host_psi: bool = True,
     precomputed_zstores: dict | None = None,
@@ -660,8 +661,10 @@ def _fit_mubatch(
 
     def _overlap_post_mubatch_compiles():
         if vertices == (0,):
+            from common.collectives import QHostSpill as _VQSpill
             z0 = zetas[0]
             ch0 = channels[0]
+            _v_spill_ahead = bool(precompile_v_host_spill or isinstance(z0.L_q, _VQSpill))
             if (precompile_n_keep is not None
                     and z0.solver_kind in ('rank_truncate', 'inverse')):
                 z0.precompile_contract_v_ahead(
@@ -669,12 +672,14 @@ def _fit_mubatch(
                     with_v=True,
                     with_zeta_io=bool(ch0.write and defer_zeta_write),
                     room_hint=room,
-                    consume_fit_factor=True)
+                    consume_fit_factor=True,
+                    return_host_spill=_v_spill_ahead)
             if precompile_sym is not None:
                 from .gw_init import precompile_coulomb_wedge_ahead
                 precompile_coulomb_wedge_ahead(
                     sym=precompile_sym, centroid_indices=centroid_indices,
-                    meta=meta, mesh_xy=mesh_xy)
+                    meta=meta, mesh_xy=mesh_xy,
+                    return_host_spill=_v_spill_ahead)
 
     pending = None
     rows = None
@@ -787,6 +792,7 @@ def fit_zeta_to_h5(
     current_basis_rows=None,
     release_host_psi: bool = True,
     precomputed_zstores: dict | None = None,
+    precompile_v_host_spill: bool = False,
     print_fn=print,
 ):
     """Fit canonical q-IBZ ζ for each channel of ``output_files`` on route G.
@@ -1212,6 +1218,7 @@ def fit_zeta_to_h5(
             # Multi-term channels hoist D_l/D_r SUMMA GEMMs across all terms
             # in one pass and fuse pad-diagonal regularization directly.
             need_pad_diag = (n_rmu_solve == n_rmu_padded and n_rmu_padded > n_rmu)
+            _c_host_staged = bool(v == 0 and getattr(mubatch_plan, "b_host_staged", False))
             C_q = c_q_from_psi_sm(
                 kgrid=kgrid, mesh_xy=mesh_xy,
                 psi_mun_parent=psi_mun_parent, psi_nmu_parent=psi_nmu_parent,
@@ -1222,16 +1229,27 @@ def fit_zeta_to_h5(
                 pad_active_mask=(mu_basis.active_mask if need_pad_diag else None),
                 n_logical=(float(n_rmu) if need_pad_diag else None),
                 equal_windows=(not _complete_pairs),
-                terms=terms)
-            # The producer already returns this face. An eager constraint
-            # would copy the complete stored-q stack despite matching layout.
-            C_q_flat = ensure_sharding(
-                C_q.reshape(n_q_disk, n_rmu_padded, n_rmu_padded), flat_shard)
-            del C_q
-            # Completion and q selection already occurred on each bounded
-            # column tile. The mean pad diagonal commutes with that linear
-            # completion; factor/conditioning checks see the same stored rows.
-            timing.stage_wait(C_q_flat)
+                terms=terms,
+                return_q_host_spill=_c_host_staged)
+            from common.collectives import QHostSpill as _CQHostSpill
+            if isinstance(C_q, _CQHostSpill):
+                if tuple(int(s) for s in C_q.shape) != (n_q_disk, n_rmu_padded, n_rmu_padded):
+                    raise ValueError(
+                        f"CCT host-stream C_q shape {tuple(C_q.shape)} != "
+                        f"{(n_q_disk, n_rmu_padded, n_rmu_padded)}"
+                    )
+                C_q_flat = C_q
+                del C_q
+            else:
+                # The producer already returns this face. An eager constraint
+                # would copy the complete stored-q stack despite matching layout.
+                C_q_flat = ensure_sharding(
+                    C_q.reshape(n_q_disk, n_rmu_padded, n_rmu_padded), flat_shard)
+                del C_q
+                # Completion and q selection already occurred on each bounded
+                # column tile. The mean pad diagonal commutes with that linear
+                # completion; factor/conditioning checks see the same stored rows.
+                timing.stage_wait(C_q_flat)
 
         with timing.section("zeta_fit.cholesky"):
             # The charge channel's rank-truncated pseudo-inverse B (on the face,
@@ -1246,7 +1264,7 @@ def fit_zeta_to_h5(
                 C_q_flat, mesh_xy, vertex_mu_L=v,
                 n_rmu_logical=n_rmu_solve, solver_kind=_kind,
                 zeta_rcond=zeta_rcond, consume=(v == 0),
-                return_q_host_spill=bool(v == 0 and getattr(mubatch_plan, "b_host_staged", False)))
+                return_q_host_spill=_c_host_staged)
             if v == 0:
                 # The charge cut's kept rank, read on the host by its report.
                 _charge_rank = cplus.take_rank()
@@ -1326,6 +1344,9 @@ def fit_zeta_to_h5(
         precomputed_tables=_precomputed_tables,
         precompile_n_keep=_precompile_n_keep,
         precompile_sym=sym,
+        precompile_v_host_spill=bool(
+            precompile_v_host_spill or getattr(mubatch_plan, "b_host_staged", False)
+        ),
         charge_rank_text=_charge_rank_text,
         release_host_psi=release_host_psi,
         precomputed_zstores=precomputed_zstores)

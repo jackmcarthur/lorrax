@@ -654,22 +654,40 @@ def _green_terms(*, n_parent, n_rmu, ns, n_band, mesh, n_right=None):
 
 
 def chi0_kconv_scratch(*, kgrid, n_parent, n_rmu, ns, mesh, n_right=None):
-    """Per-rank run-time scratch of one mathdx mode-11 call: its split arm's intermediate,
-    the bound owned by ``ffi.fft.chi_unfold_scratch_bytes``;
-    0 on the single pass and off the mathdx backend."""
+    """Per-rank run-time scratch of one mode-11 χ₀ call: CUDA mathdx uses
+    ``ffi.fft.chi_unfold_scratch_bytes``, ROCm uses ``ffi.fft.kdft_kbox_chi_scratch_bytes``
+    on k-box mode 11 and ``chi_unfold_scratch_bytes(..., optin=0)`` on hipFFT fallback;
+    0 on single-arm paths and CPU."""
     from common import fft_helpers as F
-    if F.kconv_backend(mesh, kgrid) != "mathdx":
-        return 0
-    tile, _ = _green_terms(n_parent=n_parent, n_rmu=n_rmu, ns=ns, n_band=0, mesh=mesh,
-                           n_right=n_right)
-    return F.chi_unfold_scratch_bytes(kgrid, ns, int(tile))
+    from distrib_la import mesh_platform
+    if F.kconv_backend(mesh, kgrid) == "mathdx":
+        tile, _ = _green_terms(n_parent=n_parent, n_rmu=n_rmu, ns=ns, n_band=0, mesh=mesh,
+                               n_right=n_right)
+        return F.chi_unfold_scratch_bytes(kgrid, ns, int(tile))
+    if str(mesh_platform(mesh)).upper() == "ROCM":
+        from ffi.fft import kdft_kbox_chi_refusal, kdft_kbox_chi_scratch_bytes, kdft_refusal
+        tile, _ = _green_terms(n_parent=n_parent, n_rmu=n_rmu, ns=ns, n_band=0, mesh=mesh,
+                               n_right=n_right)
+        if kdft_kbox_chi_refusal(kgrid, ns) == "":
+            return kdft_kbox_chi_scratch_bytes(kgrid, ns, int(tile))
+        if kdft_refusal(kgrid) != "":
+            return F.chi_unfold_scratch_bytes(kgrid, ns, int(tile), optin=0)
+    return 0
 
 
 def sigma_kconv_scratch(*, kgrid, ns, rows, n_right, mesh):
-    """Per-rank run-time scratch of one mathdx mode-7 Σ call storing ``rows`` local μ rows
-    of ``n_right`` local ν: the bound owned by ``ffi.fft.klead_unfold_scratch_bytes``;
-    0 on the single arm and off the mathdx backend."""
+    """Per-rank run-time scratch of one mode-7 Σ call storing ``rows`` local μ rows
+    of ``n_right`` local ν: CUDA mathdx uses ``ffi.fft.klead_unfold_scratch_bytes``,
+    ROCm uses 0 on k-box single-arm / kdft and ``klead_unfold_scratch_bytes(...,
+    optin=0, fused_w=False)`` on hipFFT fallback (matching ``stage_inventory.py``)."""
     from common import fft_helpers as F
-    if F.kconv_backend(mesh, kgrid) != "mathdx":
-        return 0
-    return F.klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(n_right))
+    from distrib_la import mesh_platform
+    if F.kconv_backend(mesh, kgrid) == "mathdx":
+        return F.klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(n_right))
+    if str(mesh_platform(mesh)).upper() == "ROCM":
+        from ffi.fft import kdft_kbox_refusal, kdft_refusal
+        rocm_kbox_ok = (kdft_kbox_refusal(kgrid, ns) == "")
+        if (not rocm_kbox_ok) and (kdft_refusal(kgrid) != ""):
+            return F.klead_unfold_scratch_bytes(
+                kgrid, ns, int(rows) * int(n_right), optin=0, fused_w=False)
+    return 0

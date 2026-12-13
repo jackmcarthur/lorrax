@@ -927,10 +927,19 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
     import numpy as np
 
     q0_i, w = _validate_q_host_write(spill, q0, arr)
-    for i in range(w):
-        spill.q_shards[q0_i + i] = {}
     is_cpu = _is_cpu_array(arr)
     shards = arr.addressable_shards
+    if (not is_cpu and len(spill.shape) == 3 and shards
+            and (int(shards[0].data.nbytes) // max(1, w)) > int(_H2D_CHUNK_BYTES)):
+        mu_loc = int(shards[0].data.shape[1])
+        nu_loc = int(shards[0].data.shape[2])
+        write_q_host_subtile(
+            spill, arr, rs=0, rlo=0, rhi=mu_loc, cs=0, clo=0, chi=nu_loc,
+            q0=q0_i, delete=delete,
+        )
+        return
+    for i in range(w):
+        spill.q_shards[q0_i + i] = {}
     if is_cpu:
         for shard in shards:
             dev = shard.device
@@ -1603,110 +1612,22 @@ def stream_q_host_row_slab_4d(
 ):
     """Stream local rows ``[slab_start, slab_start + slab_rows)`` from a 3D :class:`QHostSpill` into 4D.
 
-    Produces a ``(1, nq, px * slab_rows, n_mu_col)`` array on ``sharding_4d``
-    with zero collectives.  On non-CPU accelerators, pre-allocates the 4D
-    destination once and streams each ``q`` in rank-local row strips of at most
-    :data:`_H2D_CHUNK_BYTES`, synchronizing each strip via
-    ``jax.block_until_ready`` so neither host ``np.concatenate`` nor PJRT's
-    pinned BFC pool spikes.  When ``consume=True``, releases each ``q`` slot
-    immediately after its strips finish uploading.
+    Thin wrapper around :func:`stream_q_host_subtile_4d` covering all local columns.
     """
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-    from jax.sharding import NamedSharding, PartitionSpec as _P
-
-    _assert_leading_q_unsharded(spill.sharding)
     nq = int(spill.shape[0])
-    n_mu_col = int(spill.shape[2])
     if nq == 0 or spill.q_shards[0] is None:
         raise RuntimeError("MemoryPoleSource.read_row_slab: QHostSpill is empty or released")
-    for q in range(nq):
-        if spill.q_shards[q] is None:
-            raise RuntimeError(
-                f"MemoryPoleSource.read_row_slab: q={q} was already released from QHostSpill"
-            )
-    slot0_keys = list(spill.q_shards[0].keys())
-    local_devices = _ordered_local_devices(sharding_4d, slot0_keys)
-    q0_sample = spill.q_shards[0][local_devices[0]]
-    local_rows_tot = int(q0_sample.shape[1])
-    local_col = int(q0_sample.shape[2])
-    s0 = int(slab_start)
-    slab_rows_i = int(slab_rows)
-    s1 = s0 + slab_rows_i
-    if s0 < 0 or slab_rows_i < 0 or s1 > local_rows_tot:
-        raise IndexError(
-            f"stream_q_host_row_slab_4d rows [{s0}:{s1}) out of bounds for local_rows={local_rows_tot}"
-        )
-
-    mesh = getattr(sharding_4d, "mesh", None)
-    px = _spec_axis_factor(mesh, sharding_4d.spec, 2) if mesh is not None else 1
-    global_shape = (1, nq, px * slab_rows_i, n_mu_col)
-
-    if mesh is None or _is_cpu_devices(local_devices):
-        if nq > 1 and consume and len(local_devices) == 1:
-            dev = local_devices[0]
-            cat = np.empty((1, nq, slab_rows_i, local_col), dtype=q0_sample.dtype)
-            for q in range(nq):
-                cat[0, q:q + 1, :, :] = spill.q_shards[q][dev][:, s0:s1, :]
-                spill.q_shards[q] = None
-            return restore_from_host(
-                HostSpill(shape=global_shape, sharding=sharding_4d, shards=[(dev, cat)]))
-        shards = []
-        for dev in local_devices:
-            parts = [spill.q_shards[q][dev][:, s0:s1, :] for q in range(nq)]
-            arr_np = np.concatenate(parts, axis=0)[None, ...]
-            shards.append((dev, np.ascontiguousarray(arr_np)))
-        if consume:
-            release_q_slice(spill, 0, nq)
-        return restore_from_host(
-            HostSpill(shape=global_shape, sharding=sharding_4d, shards=shards))
-
-    j_dtype = jnp.dtype(q0_sample.dtype)
-    zero_fn = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)
-    out = zero_fn()
-    if slab_rows_i == 0:
-        jax.block_until_ready(out)
-        if consume:
-            release_q_slice(spill, 0, nq)
-        return out
-
-    chunk_cap = max(1, int(_H2D_CHUNK_BYTES))
-    row_bytes = max(1, local_col * int(np.dtype(q0_sample.dtype).itemsize))
-    strip_rows = max(1, min(slab_rows_i, chunk_cap // row_bytes))
-    upd_4d_fn = _get_stream_restore_strip_fn(
-        mesh, sharding_4d, ndim=4, q_axis=1, row_axis=2)
-    rep = NamedSharding(mesh, _P())
-    try:
-        for q in range(nq):
-            slot = spill.q_shards[q]
-            q_dev = device_put_process_local_cached(np.int32(q), rep)
-            for r_rel in range(0, slab_rows_i, strip_rows):
-                h = min(strip_rows, slab_rows_i - r_rel)
-                r_src0 = s0 + r_rel
-                r_src1 = r_src0 + h
-                local_pairs = [
-                    (dev, slot[dev][:, r_src0:r_src1, :][None, ...])
-                    for dev in local_devices
-                ]
-                strip_global_shape = (1, 1, px * h, n_mu_col)
-                r_dev = device_put_process_local_cached(np.int32(r_rel), rep)
-                strip_dev = put_local_device_shards(
-                    strip_global_shape, sharding_4d, local_pairs)
-                try:
-                    out = upd_4d_fn(out, strip_dev, q_dev, r_dev)
-                    jax.block_until_ready(out)
-                finally:
-                    if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
-                        strip_dev.delete()
-                    del strip_dev
-            if consume:
-                release_q_slice(spill, q, q + 1)
-    except BaseException:
-        if isinstance(out, jax.Array) and not out.is_deleted():
-            out.delete()
-        raise
-    return out
+    sample = next(iter(spill.q_shards[0].values()))
+    local_cols = int(sample.shape[2])
+    return stream_q_host_subtile_4d(
+        spill,
+        int(slab_start),
+        int(slab_rows),
+        0,
+        local_cols,
+        sharding_4d,
+        consume=bool(consume),
+    )
 
 
 def stream_q_host_subtile_4d(
@@ -2287,14 +2208,17 @@ def broadcast_from_process(x, *, src_rank: int = 0, mesh=None):
         raise ValueError(
             f"broadcast_from_process: src_rank={src} out of [0, {world})")
     arr = np.asarray(x)
-    contrib = arr if rank == src else np.zeros_like(arr)
+    is_bool = (arr.dtype == np.bool_)
+    contrib_src = arr.astype(np.uint8, copy=False) if is_bool else arr
+    contrib = contrib_src if rank == src else np.zeros_like(contrib_src)
     import jax
     if int(jax.local_device_count()) == 1:
         bcast_mesh = (
             mesh if (mesh is not None and int(mesh.devices.size) == world)
             else _process_broadcast_mesh(world)
         )
-        return psum_replicate(contrib, bcast_mesh)
+        out = psum_replicate(contrib, bcast_mesh)
+        return out.astype(np.bool_) if is_bool else out
     from jax.experimental import multihost_utils as _mh
     return np.asarray(_mh.broadcast_one_to_all(arr, is_source=(rank == src)))
 

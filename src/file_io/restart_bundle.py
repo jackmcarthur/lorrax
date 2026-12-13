@@ -1050,21 +1050,39 @@ def open_restart_bundle_v3_session(
         psi_specs(psi_layout)
 
     write_plan = {}
+    from common.collectives import is_host_spill as _is_host_spill
 
     def _plan(name, arr, *, mu_axes=(), n_logical=None, band_axes=(), extra_attrs=None):
         if arr is None:
             return
         n_log = n_rmu_logical if n_logical is None else n_logical
-        ndim = len(tuple(arr.shape))
+        is_qirr_spill = (
+            hasattr(arr, "values") and hasattr(arr, "n_full")
+            and _is_host_spill(arr.values)
+        )
+        is_spill = _is_host_spill(arr)
+        if is_qirr_spill:
+            arr_shape = (int(arr.n_full), int(arr.values.shape[1]), int(arr.values.shape[2]))
+            arr_dtype = np.dtype(arr.values.dtype)
+            arr_meta = jax.ShapeDtypeStruct(arr_shape, arr_dtype, sharding=arr.values.sharding)
+        elif is_spill:
+            arr_shape = tuple(int(s) for s in arr.shape)
+            arr_dtype = np.dtype(arr.dtype)
+            arr_meta = jax.ShapeDtypeStruct(arr_shape, arr_dtype, sharding=arr.sharding)
+        else:
+            arr_shape = tuple(int(s) for s in arr.shape)
+            arr_dtype = arr.dtype
+            arr_meta = arr
+        ndim = len(arr_shape)
         axis_receipts = []
         mu_tag = padded_mu_axis(int(n_log), carrier_divisor)
         shape = _mu_logical_shape(
-            arr.shape, mu_axes, n_log,
+            arr_shape, mu_axes, n_log,
             where=f"open_restart_bundle_v3_session dataset {name!r}")
         for raw_axis in mu_axes:
             axis = int(raw_axis) % ndim
             authenticate_axis(
-                arr, mu_tag, axis=axis,
+                arr_meta, mu_tag, axis=axis,
                 where=f"open_restart_bundle_v3_session dataset {name!r}")
             axis_receipts.append((axis, mu_tag))
         if band_axes and n_band_logical is not None:
@@ -1078,13 +1096,13 @@ def open_restart_bundle_v3_session(
             for raw_axis in band_axes:
                 axis = int(raw_axis) % ndim
                 authenticate_axis(
-                    arr, band_tag, axis=axis,
+                    arr_meta, band_tag, axis=axis,
                     where=f"open_restart_bundle_v3_session dataset {name!r}")
                 axis_receipts.append((axis, band_tag))
-        attrs = _shape_receipt_attrs(arr.shape, shape, axis_receipts=axis_receipts)
+        attrs = _shape_receipt_attrs(arr_shape, shape, axis_receipts=axis_receipts)
         if extra_attrs:
             attrs = dict(attrs, **extra_attrs)
-        write_plan[name] = (shape, attrs, arr)
+        write_plan[name] = (shape, attrs, arr, arr_dtype)
 
     _plan("V_qmunu", V_on_disk, mu_axes=(-2, -1), extra_attrs={"V_ready": True})
     _plan("S_qmunu", S_qmunu, mu_axes=(-2, -1))
@@ -1102,10 +1120,10 @@ def open_restart_bundle_v3_session(
     if init_W0 and W0_qmunu is None:
         if V_qmunu is None:
             raise ValueError("init_W0=True requires V_qmunu to size the placeholder")
-        v_shape, v_attrs, _ = write_plan["V_qmunu"]
+        v_shape, v_attrs, _, v_dtype = write_plan["V_qmunu"]
         w0_attrs = {k: v for k, v in v_attrs.items() if k != "V_ready"}
         w0_attrs["W0_ready"] = False
-        w0_placeholder_spec = (v_shape, V_on_disk.dtype, w0_attrs)
+        w0_placeholder_spec = (v_shape, v_dtype, w0_attrs)
 
     io = SlabIO(filename, mode=mode, mesh=mesh)
     try:
@@ -1168,8 +1186,8 @@ def open_restart_bundle_v3_session(
         for name in ordered_names:
             if name not in write_plan:
                 continue
-            shape, attrs, arr = write_plan[name]
-            io.create_dataset(name, shape=shape, dtype=arr.dtype, attrs=attrs)
+            shape, attrs, _, arr_dtype = write_plan[name]
+            io.create_dataset(name, shape=shape, dtype=arr_dtype, attrs=attrs)
         if w0_placeholder_spec is not None:
             v_shape, v_dtype, w0_attrs = w0_placeholder_spec
             _t0 = _time.time()
@@ -1183,14 +1201,66 @@ def open_restart_bundle_v3_session(
                     f"in {_time.time() - _t0:.1f} s (no data written)")
 
         # Phase 2: enqueue EVERY slab write back-to-back onto SlabIO's async
-        # writer lane without closing yet.
+        # writer lane without closing yet.  Host-staged QHostSpill tensors stream
+        # strictly 1 q slab at a time (<= 1*M GPU peak, synced before delete).
+        from common.collectives import slice_host_spill as _slice_host_spill
         for name in ordered_names:
             if name not in write_plan:
                 continue
-            shape, _, arr = write_plan[name]
+            shape, _, arr, arr_dtype = write_plan[name]
             _t0 = _time.time()
-            io.write_slab(name, arr)
-            _log_restart_write(name, shape, arr.dtype, _time.time() - _t0)
+            if _is_host_spill(arr):
+                nq_w = int(arr.shape[0])
+                for q0 in range(nq_w):
+                    slab = _slice_host_spill(arr, q0, q0 + 1)
+                    try:
+                        io.write_slab(name, slab, offset=(q0, 0, 0))
+                        io.sync_writes()
+                    finally:
+                        if isinstance(slab, jax.Array) and not slab.is_deleted():
+                            slab.delete()
+                        del slab
+            elif (hasattr(arr, "values") and hasattr(arr, "n_full")
+                  and _is_host_spill(arr.values)):
+                from symmetry_maps import unfold_isdf_operator as _unfold_op
+                n_full = int(arr.n_full)
+                sym_perm_arr = np.asarray(arr.sym_perm)
+                L_tbl_arr = np.asarray(arr.L_table)
+                q_frac_arr = np.asarray(arr.q_irr_frac, dtype=np.float64)
+                id_perm = np.arange(int(arr.values.shape[-1]))
+                id_sym0 = (
+                    np.array_equal(sym_perm_arr[0], id_perm)
+                    and not np.any(L_tbl_arr[0])
+                )
+                for q_full in range(n_full):
+                    p_i = int(arr.irr_idx[q_full])
+                    sym_i = int(arr.sym_idx[q_full])
+                    v_p = _slice_host_spill(arr.values, p_i, p_i + 1)
+                    row_q = v_p
+                    try:
+                        if not (sym_i == 0 and id_sym0):
+                            row_q = _unfold_op(
+                                v_p,
+                                irr_idx=np.asarray([0], dtype=np.int32),
+                                sym_idx=np.asarray([sym_i], dtype=np.int32),
+                                sym_perm=sym_perm_arr,
+                                L_table=L_tbl_arr,
+                                q_irr_frac=q_frac_arr[p_i:p_i + 1],
+                                mesh_xy=mesh,
+                                n_sym_spatial=int(arr.n_sym_spatial),
+                                trs_rule=arr.trs_rule,
+                            )
+                        io.write_slab(name, row_q, offset=(q_full, 0, 0))
+                        io.sync_writes()
+                    finally:
+                        if row_q is not v_p and isinstance(row_q, jax.Array) and not row_q.is_deleted():
+                            row_q.delete()
+                        if isinstance(v_p, jax.Array) and not v_p.is_deleted():
+                            v_p.delete()
+                        del row_q, v_p
+            else:
+                io.write_slab(name, arr)
+            _log_restart_write(name, shape, arr_dtype, _time.time() - _t0)
     except BaseException as exc:
         io._backend._context_error = exc
         io.close()

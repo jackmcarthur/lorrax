@@ -39,6 +39,24 @@ where a model must exist (the planner), calibrate it against measurement and
 treat model-versus-measured divergence as a bug.** Every unexplained GB has a
 closed form.
 
+- **Single 2D Sub-Tile Grid Owner (`SubTile2DGrid` / `select_subtile_2d_grid` in `src/gw/subtile_stream.py`):**
+  never maintain duplicate `(N_μ, N_ν)` tile-selection heuristics or orbit-cut
+  partitioners in individual stages (`chi0`, `Sigma_c`, `Sigma_x`,
+  `sigma.invalid_static`, `stage_inventory`). Every Class I stage and memory
+  planner must delegate to `select_subtile_2d_grid` (searching
+  `1 <= N_ν <= N_μ` minimizing `(N_μ * N_ν, N_ν, N_μ)` on intersection orbit
+  cuts) so printed `MEMORY PLAN` routes and live execution cannot drift.
+- **No-Monolithic-`Q·M` Invariant:** under host-staged or 1-$q$ routes, **never**
+  materialize a whole `(Q, μ, μ)` tensor (`Q·M` bytes/rank) on GPU — not even
+  transiently for `C_q` assembly, `V_q` restore/validation, `chi0`
+  accumulation, `Sigma_x`, or `sigma.invalid_static`. Keep every staged stage
+  at strict `O(1)` GPU HBM: either 1-$q$ faces (`QHostSpill` via
+  `ZetaG._contract_v_face_1q_host(..., return_host_spill=True)` + 1-$q$
+  `open_restart_bundle_v3_session` streaming, or `DirectW0SlabWriter`, Class II)
+  or 2D $(\mu_b, \nu_c)$ sub-tiles
+  (`stream_q_host_subtile_4d` / `write_q_host_subtile`, Class I; see
+  [Execution & memory taxonomy](../architecture/execution_taxonomy.md)).
+
 ## 4. The optimizer defeats intent: Python intent is not HLO behaviour
 
 A traced-index slice hoisted by XLA into a full-stack all-gather larger than
@@ -91,6 +109,59 @@ placements and changed input values before claiming reuse is correct.
 Repeated equivalent plans reuse compiled kernels and provider warm-up; a
 solver session may own its kernels for a fixed mathematical target, with that
 lifetime documented.
+
+### PJRT `<= 512 MiB` pinned-pool strip rule & writable-shard rule
+
+PJRT's `host_memory_allocator_` uses a power-of-2 BFC pinned-memory pool that
+**never returns pinned pages to Linux until process exit** (a single monolithic
+`10.2 GB` H2D permanently locks `~21.5 GB/rank`, `86 GB/node`). Every multi-GB
+host↔device transfer in `src/` must satisfy three structural rules:
+
+1. **Strip-stream `<= 512 MiB` (`_H2D_CHUNK_BYTES` in `src/common/collectives.py`):**
+   never pass a multi-GB NumPy array directly to `device_put` or concatenate all
+   `Q` host shards on CPU before H2D. Always stream via
+   `restore_q_host_spill_streaming`, `stream_q_host_row_slab_4d`,
+   `stream_q_host_subtile_4d`, `write_q_host_subtile`, or `slice_host_spill`
+   (which auto-strips above `512 MiB`) with per-strip `jax.block_until_ready`
+   and explicit `strip.delete()`.
+2. **Respect `PINNED_BURST_FLUSH_BYTES = 512 MiB` (`collectives.py:646`):**
+   in 1-$q$ D2H+H2D loops (`eigh`, `V_q` finalize, 1-$q$ Dyson), flush step
+   `q - 1` async D2H **strictly before** initiating step `q` H2D whenever
+   `slice_bytes >= PINNED_BURST_FLUSH_BYTES` (or `disk_backed_v` is active) so
+   multi-GB D2H and H2D bursts never coexist in the pinned BFC pool.
+3. **`preallocate=True` writable-shard rule & final-tile `consume=True`:**
+   when writing 2D sub-tiles into a `QHostSpill` (`write_q_host_subtile`),
+   create the spill with `allocate_q_host_spill(..., preallocate=True)` so every
+   slot owns a writable `np.empty` buffer — never mutate read-only NumPy views
+   backed by PJRT host memory (`flags.writeable == False`). When reading 2D
+   sub-tiles (`stream_q_host_subtile_4d`), pass `consume=True` **strictly on the
+   final `(c, b)` tile** so earlier tiles never destroy `q_shards` needed by
+   remaining tiles.
+
+### R82 + `HloEvaluator` `cuda_lhs_jit` `optimization_barrier` contract
+
+Under `cuda_lhs_jit` (JAX 0.12 CUDA LatencyHidingScheduler and small-loop
+specialization), XLA GPU's `HloEvaluator` does **not** implement `opt-barrier`
+and aborts with `UNIMPLEMENTED` if it encounters a barrier on a constant
+schedule or integer loop index (`hg`, `beta`, `index`):
+
+1. **Barrier the outer constant schedule table before `lax.scan` (MF-A pattern):**
+   wrap small constant index/window schedules once outside the loop (e.g.,
+   `hg_sched` / `beta_sched` in `src/isdf/core.py` and `_window_table(windows)`
+   in `src/gw/subtile_stream.py:344`) so they stay opaque runtime operands rather
+   than compile-time constants evaluated by `HloEvaluator`.
+2. **Never wrap integer indices fed directly from an unbarriered constant schedule
+   or `lax.fori_loop` in `optimization_barrier`:** do not write bare
+   `idx = jax.lax.optimization_barrier(idx)` on a raw `fori_loop` counter or an
+   unbarriered constant schedule under `cuda_lhs_jit`.
+3. **Couple `(carry, idx, ...)` in a single inner R82 barrier:** once the outer
+   schedule is behind `optimization_barrier` before `lax.scan`, use a single
+   inner R82 barrier coupling the loop carry with the runtime scan index or
+   sliced operand — e.g., `c, beta = jax.lax.optimization_barrier((c, beta))`
+   and `total, h, g = jax.lax.optimization_barrier((total, hg[0], hg[1]))` in
+   `src/isdf/core.py` (and `src/gw/w_isdf.py:801,2220`) — preserving R82
+   ordering against counter-indexed rematerialization without triggering
+   `HloEvaluator`.
 
 ## 6. Broken promise: approval at resolve, failure at call
 

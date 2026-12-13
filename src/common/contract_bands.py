@@ -674,14 +674,16 @@ def _face_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
             return jax.lax.dynamic_update_slice_in_dim(acc, here + part,
                                                        j * w, axis=4)
 
+        chunk_idx_tbl = jax.lax.optimization_barrier(
+            jnp.arange(n_chunks - 1, dtype=jnp.int32))
+
         def step(carry, j):
             acc, current = carry
             j_cur, j_next = jax.lax.optimization_barrier((j, j + 1))
             ahead = gather(j_next)
             return (add(acc, chunk_part(current), j_cur), ahead), None
 
-        (acc, last), _ = jax.lax.scan(step, (acc, gather(0)),
-                                      jnp.arange(n_chunks - 1), unroll=1)
+        (acc, last), _ = jax.lax.scan(step, (acc, gather(0)), chunk_idx_tbl, unroll=1)
         acc = add(acc, chunk_part(last), n_chunks - 1)
         return acc.reshape(nch, nk, nb, nb)
 

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 
 import jax
 import jax.numpy as jnp
@@ -979,103 +980,322 @@ def stream_passes(carry, *, mesh, plan, weights, count, node_rows, prepare, only
 
 
 @dataclass(frozen=True)
-class TileAxis:
-    """One orbit-aligned tiled axis from :func:`plan_windows`.
+class SubTile2DGrid:
+    """Shared orbit-closed 2D ``(μ_b, ν_c)`` sub-tile grid across χ₀ and Σ.
 
-    Tile ``i`` slices ``[starts[i], starts[i] + width)`` of the local axis,
-    with live span ``valid[i] = (lo, hi)`` inside ``[0, width)``.
+    Every column slab ``c`` holds ``S_cols`` contiguous local ``ν`` columns
+    with live span ``col_spans[c] = (clo, chi)`` inside ``[0, S_cols)``;
+    every row slab ``b`` holds ``S_rows`` contiguous local ``μ`` rows
+    (``R <= S_rows <= local_rows``) with live span ``row_spans[b] = (rlo, rhi)``
+    and runs ``<= W_max`` passes of uniform height ``R(S_cols)`` via ONE
+    shared XLA executable.  Each ``row_windows[b]`` has shape ``(W_max, 4)``
+    int32 with columns ``(s_full, s_rel, lo, hi)``; padded trailing rows have
+    ``lo == hi == 0``.
     """
-    starts: tuple[int, ...]
-    width: int
-    valid: tuple[tuple[int, int], ...]
+
+    n_row_slabs: int
+    n_col_slabs: int
+    R: int
+    S_rows: int
+    S_cols: int
+    W_max: int
+    row_starts: tuple[int, ...]
+    row_spans: tuple[tuple[int, int], ...]
+    row_windows: tuple[np.ndarray, ...]
+    col_starts: tuple[int, ...]
+    col_spans: tuple[tuple[int, int], ...]
 
     @property
-    def windows(self) -> tuple[tuple[int, int, int], ...]:
-        return tuple((s, lo, hi) for s, (lo, hi) in zip(self.starts, self.valid))
-
-    def __len__(self) -> int:
-        return len(self.starts)
+    def n_slabs(self) -> int:
+        return int(self.n_row_slabs) * int(self.n_col_slabs)
 
 
-@dataclass(frozen=True)
-class TileGrid2D:
-    """Composable 2D tile grid over a row :class:`TileAxis` and column :class:`TileAxis`.
+def partition_spans_balanced(
+    spans: list[tuple[int, int]], k: int,
+) -> list[list[tuple[int, int]]]:
+    """Partition contiguous ``spans`` into ``k`` non-empty balanced groups minimizing max span."""
+    m = len(spans)
+    k = max(1, min(int(k), m))
+    if k == 1:
+        return [list(spans)]
+    if k == m:
+        return [[s] for s in spans]
+    prefix = [spans[0][0]] + [x1 for _, x1 in spans]
+    if m <= 256:
+        inf = 1 << 60
+        dp = [[inf] * (m + 1) for _ in range(k + 1)]
+        split = [[0] * (m + 1) for _ in range(k + 1)]
+        for j in range(1, m + 1):
+            dp[1][j] = prefix[j] - prefix[0]
+            split[1][j] = 0
+        for g in range(2, k + 1):
+            for j in range(g, m + 1):
+                best_val = inf
+                best_i = g - 1
+                for i in range(g - 1, j):
+                    val = max(dp[g - 1][i], prefix[j] - prefix[i])
+                    if val < best_val:
+                        best_val = val
+                        best_i = i
+                dp[g][j] = best_val
+                split[g][j] = best_i
+        bounds = []
+        j = m
+        for g in range(k, 0, -1):
+            i = split[g][j]
+            bounds.append((i, j))
+            j = i
+        bounds.reverse()
+        return [spans[i:j] for i, j in bounds]
+    lo_h = max(x1 - x0 for x0, x1 in spans)
+    hi_h = prefix[-1] - prefix[0]
 
-    ``col.starts == (0,)`` whenever a 1D row strip fits ``tile_bytes``; the
-    column axis splits automatically only when a single orbit-aligned row
-    window still exceeds ``tile_bytes``.
-    """
-    row: TileAxis
-    col: TileAxis
+    def _greedy(limit):
+        groups, cur = [], [spans[0]]
+        g0 = spans[0][0]
+        for s in spans[1:]:
+            if s[1] - g0 <= limit:
+                cur.append(s)
+            else:
+                groups.append(cur)
+                cur = [s]
+                g0 = s[0]
+        groups.append(cur)
+        return groups
 
-    @property
-    def is_2d(self) -> bool:
-        return len(self.col.starts) > 1
-
-    @property
-    def tiles(self) -> tuple[tuple[int, int, int, int, int, int], ...]:
-        return tuple(
-            (rs, rlo, rhi, cs, clo, chi)
-            for rs, (rlo, rhi) in zip(self.row.starts, self.row.valid)
-            for cs, (clo, chi) in zip(self.col.starts, self.col.valid)
+    while lo_h < hi_h:
+        mid = (lo_h + hi_h) // 2
+        if len(_greedy(mid)) <= k:
+            hi_h = mid
+        else:
+            lo_h = mid + 1
+    groups = _greedy(hi_h)
+    while len(groups) < k:
+        idx = max(
+            range(len(groups)),
+            key=lambda i: (len(groups[i]) > 1, groups[i][-1][1] - groups[i][0][0]),
         )
+        if len(groups[idx]) <= 1:
+            break
+        g = groups[idx]
+        half = len(g) // 2
+        groups[idx:idx + 1] = [g[:half], g[half:]]
+    return groups
 
-    def __len__(self) -> int:
-        return len(self.row.starts) * len(self.col.starts)
 
+def build_subtile_2d_grid(
+    local_rows: int,
+    local_cols: int,
+    *,
+    target_row_slabs: int,
+    target_col_slabs: int = 1,
+    row_cuts,
+    col_cuts,
+    row_plan_fn,
+) -> SubTile2DGrid | None:
+    """Build an orbit-closed 2D ``(μ_b, ν_c)`` :class:`SubTile2DGrid`.
 
-def _plan_tile_axis(local_len: int, unit_bytes: float, cuts, tile_bytes: float) -> TileAxis:
-    cut_fn = cuts if callable(cuts) else (lambda c=cuts: () if c is None else c)
-    width, win = plan_windows(int(local_len), float(unit_bytes), cut_fn, tile_bytes=tile_bytes)
-    return TileAxis(
-        starts=tuple(int(s) for s, _, _ in win),
-        width=int(width),
-        valid=tuple((int(lo), int(hi)) for _, lo, hi in win),
+    ``row_cuts`` / ``col_cuts`` may be iterables of admissible interior cuts or
+    zero-arg callables returning them.  ``row_plan_fn(S_cols, cuts_fn)`` returns
+    ``(R, windows)`` (e.g. :func:`plan_windows` or ``sigma_row_plan``) at the
+    narrowed column width ``S_cols``.  Returns ``None`` when
+    ``(target_row_slabs, target_col_slabs) <= (1, 1)`` or the requested axis
+    cannot be split along orbit cuts.
+    """
+    req_r = int(target_row_slabs)
+    req_c = int(target_col_slabs)
+    if req_r <= 1 and req_c <= 1:
+        return None
+    L_r = int(local_rows)
+    L_c = int(local_cols)
+    if L_r < 1 or L_c < 1:
+        raise ValueError(f"build_subtile_2d_grid requires positive extents, got ({L_r}, {L_c})")
+
+    if req_c <= 1:
+        c_eff = 1
+        S_cols = L_c
+        col_starts: tuple[int, ...] = (0,)
+        col_spans: tuple[tuple[int, int], ...] = ((0, L_c),)
+    else:
+        raw_ccuts = col_cuts() if callable(col_cuts) else col_cuts
+        if raw_ccuts is None:
+            return None
+        all_ccuts = sorted(set(int(c) for c in raw_ccuts if 0 < int(c) < L_c))
+        c_blocks = list(zip([0, *all_ccuts], [*all_ccuts, L_c]))
+        if len(c_blocks) < 2:
+            return None
+        c_eff = min(req_c, len(c_blocks))
+        c_groups = partition_spans_balanced(c_blocks, c_eff)
+        c_raw = [(grp[0][0], grp[-1][1]) for grp in c_groups]
+        S_cols = max(c1 - c0 for c0, c1 in c_raw)
+        if S_cols >= L_c:
+            return None
+        c_starts_l: list[int] = []
+        c_spans_l: list[tuple[int, int]] = []
+        for c0, c1 in c_raw:
+            cs = min(int(c0), L_c - S_cols)
+            clo = int(c0) - cs
+            chi = int(c1) - cs
+            assert 0 <= cs <= L_c - S_cols
+            assert 0 <= clo < chi <= S_cols
+            c_starts_l.append(cs)
+            c_spans_l.append((clo, chi))
+        col_starts = tuple(c_starts_l)
+        col_spans = tuple(c_spans_l)
+
+    _rc_cache: list[tuple[int, ...] | None] = [None]
+
+    def cuts_fn() -> tuple[int, ...]:
+        if _rc_cache[0] is None:
+            raw_rcuts = row_cuts() if callable(row_cuts) else row_cuts
+            _rc_cache[0] = (
+                () if raw_rcuts is None
+                else tuple(sorted(set(int(c) for c in raw_rcuts if 0 < int(c) < L_r)))
+            )
+        return _rc_cache[0]
+
+    R, windows = row_plan_fn(S_cols, cuts_fn)
+    win_spans = [(int(s + lo), int(s + hi)) for s, lo, hi in windows]
+
+    if req_r <= 1:
+        R_eff = int(R)
+        slab_pass_lists = [win_spans]
+    elif len(win_spans) >= req_r:
+        slab_pass_lists = partition_spans_balanced(win_spans, req_r)
+        R_eff = int(R)
+    else:
+        all_rcuts = list(cuts_fn())
+        r_blocks = list(zip([0, *all_rcuts], [*all_rcuts, L_r]))
+        if len(r_blocks) < 2:
+            if c_eff < 2:
+                return None
+            R_eff = int(R)
+            slab_pass_lists = [win_spans]
+        else:
+            r_eff = min(req_r, len(r_blocks))
+            r_groups = partition_spans_balanced(r_blocks, r_eff)
+            h_max = max(grp[-1][1] - grp[0][0] for grp in r_groups)
+            if h_max <= int(R):
+                R_eff = int(h_max)
+                slab_pass_lists = [[(grp[0][0], grp[-1][1])] for grp in r_groups]
+            else:
+                R_eff = int(R)
+                slab_pass_lists = []
+                for grp in r_groups:
+                    passes = []
+                    cur_lo, cur_hi = grp[0]
+                    for b0, b1 in grp[1:]:
+                        if b1 - cur_lo <= R_eff:
+                            cur_hi = b1
+                        else:
+                            passes.append((cur_lo, cur_hi))
+                            cur_lo, cur_hi = b0, b1
+                    passes.append((cur_lo, cur_hi))
+                    slab_pass_lists.append(passes)
+
+    r_eff = len(slab_pass_lists)
+    if r_eff < 2 and c_eff < 2:
+        return None
+    slab_row_spans = [(ps[0][0], ps[-1][1]) for ps in slab_pass_lists]
+    S_rows = max(R_eff, max(r1 - r0 for r0, r1 in slab_row_spans))
+    if r_eff >= 2 and S_rows >= L_r and c_eff < 2:
+        return None
+    W_max = max(len(ps) for ps in slab_pass_lists)
+    row_starts_l: list[int] = []
+    row_spans_l: list[tuple[int, int]] = []
+    row_windows_l: list[np.ndarray] = []
+    for (row_lo, row_hi), passes in zip(slab_row_spans, slab_pass_lists):
+        rs = min(int(row_lo), L_r - S_rows)
+        rlo = int(row_lo) - rs
+        rhi = int(row_hi) - rs
+        assert 0 <= rs <= L_r - S_rows
+        assert 0 <= rlo < rhi <= S_rows
+        tbl = np.zeros((W_max, 4), dtype=np.int32)
+        for idx, (x0, x1) in enumerate(passes):
+            xr = int(x1 - x0)
+            rel_x0 = int(x0 - rs)
+            s_rel = min(rel_x0, S_rows - R_eff)
+            lo = rel_x0 - s_rel
+            hi = lo + xr
+            s_full = rs + s_rel
+            assert 0 <= s_rel <= S_rows - R_eff
+            assert 0 <= s_full <= L_r - R_eff
+            assert 0 <= lo < hi <= R_eff
+            tbl[idx] = (s_full, s_rel, lo, hi)
+        row_starts_l.append(rs)
+        row_spans_l.append((rlo, rhi))
+        row_windows_l.append(tbl)
+    return SubTile2DGrid(
+        n_row_slabs=r_eff,
+        n_col_slabs=c_eff,
+        R=R_eff,
+        S_rows=S_rows,
+        S_cols=S_cols,
+        W_max=W_max,
+        row_starts=tuple(row_starts_l),
+        row_spans=tuple(row_spans_l),
+        row_windows=tuple(row_windows_l),
+        col_starts=col_starts,
+        col_spans=col_spans,
     )
 
 
-def plan_tile_grid_2d(mu_loc, nu_loc, row_cuts, col_cuts, bytes_per_pair, tile_bytes=None) -> TileGrid2D:
-    """Automatic 1D->2D orbit-aligned tile grid over ``(mu_loc, nu_loc)``.
+def select_subtile_2d_grid(
+    local_rows: int,
+    local_cols: int,
+    *,
+    need_bytes_fn,
+    room_bytes: float,
+    safety: float = 0.90,
+    max_slabs: int = 32,
+    max_row_slabs: int | None = None,
+    max_col_slabs: int | None = None,
+    build_fn=None,
+    verify_need_fn=None,
+):
+    """Select the smallest-area 2D ``(n_row, n_col)`` sub-tile grid fitting ``room_bytes``.
 
-    First tiles rows via :func:`plan_windows` at full column width ``nu_loc``.
-    If a single row strip fits ``tile_bytes`` (default :data:`runtime.tiles.TILE_BYTES`),
-    returns ``col.starts == (0,)`` without consulting ``col_cuts``; otherwise
-    cascades automatically to split columns along ``col_cuts``.
+    Candidates satisfy ``1 <= n_col <= n_row`` (excluding ``(1, 1)``) and are
+    sorted by ``(n_row * n_col, n_col, n_row)`` so total sub-tile count and
+    outer column gathers are minimized first.
+
+    For each candidate with uniform ceiling estimates
+    ``(s_mu, s_nu) = (ceil(local_rows / n_row), ceil(local_cols / n_col))``:
+      1. Require ``need_bytes_fn(s_mu, s_nu) <= safety * room_bytes``.
+      2. If ``build_fn`` is provided, build the orbit-aligned grid
+         ``cand = build_fn(n_row, n_col)`` (skipping ``None``) and verify
+         ``verify_need_fn(cand) <= room_bytes`` (if provided) before returning ``cand``.
+      3. If ``build_fn`` is ``None`` (analytical route), return
+         ``(n_row, n_col, s_mu, s_nu)``.
+
+    Returns ``None`` if ``room_bytes <= 0`` or no candidate fits.
     """
-    from runtime.tiles import TILE_BYTES
-    m, n = int(mu_loc), int(nu_loc)
-    if m < 1 or n < 1:
-        raise ValueError(f"plan_tile_grid_2d requires positive extents, got ({m}, {n})")
-    bound = float(TILE_BYTES if tile_bytes is None else tile_bytes)
-    bpp = float(bytes_per_pair)
-    row = _plan_tile_axis(m, bpp * n, row_cuts, bound)
-    if float(row.width) * float(n) * bpp <= bound:
-        col = TileAxis(starts=(0,), width=n, valid=((0, n),))
-    else:
-        col = _plan_tile_axis(n, bpp * row.width, col_cuts, bound)
-    return TileGrid2D(row=row, col=col)
-
-
-def stream_tile_grid_2d(grid: TileGrid2D, init_acc, body_fn):
-    """Run ``acc = body_fn(acc, (rs, rlo, rhi), (cs, clo, chi))`` over ``grid.tiles``.
-
-    Single ``lax.scan`` over flattened ``(row, col)`` tiles (using
-    :func:`_window_table` for R82 safety), or one direct call with zero scan
-    overhead when ``len(grid.tiles) == 1``.
-    """
-    tiles = grid.tiles
-    if len(tiles) == 1:
-        rs, rlo, rhi, cs, clo, chi = tiles[0]
-        return body_fn(
-            init_acc,
-            (jnp.int32(rs), jnp.int32(rlo), jnp.int32(rhi)),
-            (jnp.int32(cs), jnp.int32(clo), jnp.int32(chi)),
-        )
-    table = _window_table(tiles)
-
-    def step(acc, t):
-        rs, rlo, rhi, cs, clo, chi = jax.lax.optimization_barrier(
-            (t[0], t[1], t[2], t[3], t[4], t[5]))
-        return body_fn(acc, (rs, rlo, rhi), (cs, clo, chi)), None
-    carry, _ = jax.lax.scan(step, init_acc, table, unroll=1)
-    return carry
+    room = float(room_bytes)
+    if room <= 0.0:
+        return None
+    L_r = max(1, int(local_rows))
+    L_c = max(1, int(local_cols))
+    cap = max(1, int(max_slabs))
+    max_r = min(cap, L_r if max_row_slabs is None else min(L_r, max(1, int(max_row_slabs))))
+    max_c = min(cap, L_c if max_col_slabs is None else min(L_c, max(1, int(max_col_slabs))))
+    target = float(safety) * room
+    candidates = sorted(
+        (n_row * n_col, n_col, n_row)
+        for n_col in range(1, max_c + 1)
+        for n_row in range(n_col, max_r + 1)
+        if not (n_row == 1 and n_col == 1)
+    )
+    for _area, n_col, n_row in candidates:
+        s_mu = max(1, int(math.ceil(L_r / n_row)))
+        s_nu = max(1, int(math.ceil(L_c / n_col)))
+        if float(need_bytes_fn(s_mu, s_nu)) > target:
+            continue
+        if build_fn is None:
+            return (n_row, n_col, s_mu, s_nu)
+        cand = build_fn(n_row, n_col)
+        if cand is None:
+            continue
+        if verify_need_fn is not None and float(verify_need_fn(cand)) > room:
+            continue
+        return cand
+    return None

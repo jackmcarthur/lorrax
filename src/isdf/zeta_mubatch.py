@@ -2436,8 +2436,9 @@ class ZetaG:
     # -- the one pass ---------------------------------------------------
     def contract_v(self, v_table, *, keep, zeta_io=None, print_fn=None, with_v=True,
                    consume_fit_factor: bool = False,
-                   _force_1q_host_v: bool = False):
-        """Stream every G tile once; return V (Q, μ_pad, μ_pad) at ``P(None,'x','y')``.
+                   _force_1q_host_v: bool = False,
+                   return_host_spill: bool = False):
+        """Stream every G tile once; return V (Q, μ_pad, μ_pad) at ``P(None,'x','y')`` or a ``QHostSpill``.
 
         ``v_table`` is ``(Q, ngkmax)`` v(q+G) on the stored sphere.  ``keep``
         ``(Q, n)`` names the sphere slots the head consumers read (slot 0
@@ -2447,24 +2448,32 @@ class ZetaG:
         ``with_v=False`` (:meth:`write_file`) forms and writes ζ only;
         ``v_table`` is unused and may be ``None``.  ``consume_fit_factor=True``
         releases ``self.L_q`` right after the G-tile loop, before unpacking V.
+        ``return_host_spill=True`` keeps ``V`` in host RAM as a :class:`QHostSpill`
+        without restoring a monolithic ``(Q, μ, μ)`` tensor onto device.
         """
         if self.pending_file is not None and with_v and zeta_io is None:
             return self._contract_v_and_write(
                 v_table, keep=keep, print_fn=print_fn,
                 consume_fit_factor=consume_fit_factor,
-                _force_1q_host_v=_force_1q_host_v)
+                _force_1q_host_v=_force_1q_host_v,
+                return_host_spill=return_host_spill)
         if self.solver_kind in _FACE_KINDS:
             return self._contract_v_face(
                 v_table, keep=keep, zeta_io=zeta_io, with_v=with_v,
                 consume_fit_factor=consume_fit_factor,
-                _force_1q_host_v=_force_1q_host_v)
+                _force_1q_host_v=_force_1q_host_v,
+                return_host_spill=return_host_spill)
         keep = np.asarray(keep, dtype=np.int32)
         if keep.ndim != 2 or keep.shape[0] != self.store.Q:
             raise ValueError(
                 f"ZetaG.contract_v: keep must be (Q={self.store.Q}, n) slots; got {keep.shape}.")
         t0 = time.perf_counter()
         if with_v and zeta_io is None:
-            return _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
+            V = _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
+            if return_host_spill:
+                from common.collectives import spill_to_q_host
+                return spill_to_q_host(V, delete=True)
+            return V
         # Write-only (or with_v + zeta_io) path for q-local LU factors.
         st, mesh, Q = self.store, self.mesh, self.store.Q
         from common.collectives import device_put_process_local, device_put_process_local_cached
@@ -2504,11 +2513,16 @@ class ZetaG:
             self.receipt = (f"  μ-batch ζ pass: {st.n_Gt} G tiles, q-local, "
                             f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s); zeta file written")
             return None
-        return _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
+        V = _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
+        if return_host_spill:
+            from common.collectives import spill_to_q_host
+            return spill_to_q_host(V, delete=True)
+        return V
 
     def _contract_v_and_write(self, v_table, *, keep, print_fn=None,
                               consume_fit_factor: bool = False,
-                              _force_1q_host_v: bool = False):
+                              _force_1q_host_v: bool = False,
+                              return_host_spill: bool = False):
         """Persist the same ζ tiles used in V, then authenticate the closed file.
 
         The header/dataset already exist with ``zeta_is_done=False``. A failed
@@ -2530,7 +2544,8 @@ class ZetaG:
             V = self.contract_v(
                 v_table, keep=keep, zeta_io=io, print_fn=print_fn,
                 consume_fit_factor=consume_fit_factor,
-                _force_1q_host_v=_force_1q_host_v)
+                _force_1q_host_v=_force_1q_host_v,
+                return_host_spill=return_host_spill)
         barrier("zeta_v_writes_complete")
         def complete():
             if pending["provenance"] is not None:
@@ -2550,7 +2565,8 @@ class ZetaG:
     def precompile_contract_v_ahead(self, keep_cols: int, *, with_v: bool = True,
                                     with_zeta_io: bool = False,
                                     room_hint: int | None = None,
-                                    consume_fit_factor: bool = False):
+                                    consume_fit_factor: bool = False,
+                                    return_host_spill: bool = False):
         """Overlap face-finalize XLA compiles with ``zeta_fit.mubatch.loop`` GPU work."""
         if self.solver_kind not in _FACE_KINDS:
             return []
@@ -2585,6 +2601,7 @@ class ZetaG:
         predict_1q_host = _should_use_1q_host_v(
             bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_raw_room,
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v), is_accel=is_accel,
+            force_1q_host_v=bool(return_host_spill),
         )
         t_abs = S((), jnp.int32, sharding=rep)
         if predict_1q_host:
@@ -2634,7 +2651,8 @@ class ZetaG:
 
     def _contract_v_face(self, v_table, *, keep, zeta_io, with_v, print_fn=None,
                          consume_fit_factor: bool = False,
-                         _force_1q_host_v: bool = False):
+                         _force_1q_host_v: bool = False,
+                         return_host_spill: bool = False):
         """:meth:`contract_v` for the charge channel's face factor (:mod:`isdf.cplus`): each Z
         tile moves to the face, ζ = B(BᴴZ) is formed there, and V and the shell accumulate in
         their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile.
@@ -2681,7 +2699,7 @@ class ZetaG:
         use_1q_host_v = _should_use_1q_host_v(
             bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_live_room,
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v),
-            is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v),
+            is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v or return_host_spill),
         )
         if use_1q_host_v:
             return self._contract_v_face_1q_host(
@@ -2691,7 +2709,8 @@ class ZetaG:
                 need_zt=need_zt, t0=t0,
                 qm_bytes=qm_bytes,
                 resident_need=(resident_need if with_v else _local_bytes(tile_shape)),
-                agreed_live_room=agreed_live_room)
+                agreed_live_room=agreed_live_room,
+                return_host_spill=bool(return_host_spill))
 
         temp_restored_factor = None
         if b_is_host_spill:
@@ -2778,6 +2797,9 @@ class ZetaG:
         V = tail[0](V) if tail[0] is not None else V
         S = tail[1](S) if tail[1] is not None else S
         self.shell, self.shell_slots = S, keep
+        if return_host_spill:
+            from common.collectives import spill_to_q_host
+            V = spill_to_q_host(V, delete=True)
         peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0)
         self.receipt = (f"  μ-batch V_q: {where}; zeta file {'written' if zeta_io is not None else 'not written'}; "
                         f"device peak so far {peak / 1e9:.2f} GB")
@@ -2789,6 +2811,7 @@ class ZetaG:
         consume_fit_factor: bool,
         carry, direct_face: bool, need_zt: bool, t0: float,
         qm_bytes: int, resident_need: int, agreed_live_room: int,
+        return_host_spill: bool = False,
     ):
         """1-q ``QHostSpill`` face finalize: keeps ``B`` and ``V`` from coexisting on GPU."""
         from common.collectives import (
@@ -2985,13 +3008,29 @@ class ZetaG:
                     v_writer.flush()
             _vprog.finish(details=((
                 "route",
-                f"1-q QHostSpill (B {'reused' if b_is_host_spill else 'spilled'}, async_d2h={overlap})",
+                f"1-q QHostSpill (B {'reused' if b_is_host_spill else 'spilled'}, "
+                f"async_d2h={overlap}, kept_on_host={bool(return_host_spill)})",
             ),))
-            if with_v:
+            if not with_v:
+                del S_rows
+                where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
+                         f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
+                self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
+                return None
+            S = _concat_q_mush(mesh, Q)(tuple(S_rows))
+            del S_rows
+            tail_s, _ = _tail_program(self, carry[1], shell=True, q_owned=False)
+            S = tail_s(S) if tail_s is not None else S
+            self.shell, self.shell_slots = S, keep
+            if return_host_spill:
+                log.info(
+                    f"  [ISDF 1-q V_q] keeping V_q in QHostSpill ({qm_bytes / 1e9:.2f} GB/rank, "
+                    f"0 B full-V_q GPU restore)"
+                )
+                V = V_host
+            else:
                 with timing.section("v_q.1q_v_restore"):
                     V = restore_q_host_spill_streaming(V_host, consume=True)
-            else:
-                V = None
         except BaseException:
             for _arr in (B_q, B_next):
                 if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
@@ -3002,17 +3041,6 @@ class ZetaG:
                 release_q_slice(V_host, 0, Q)
             raise
 
-        if not with_v:
-            del S_rows
-            where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
-                     f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
-            self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
-            return None
-        S = _concat_q_mush(mesh, Q)(tuple(S_rows))
-        del S_rows
-        tail_s, _ = _tail_program(self, carry[1], shell=True, q_owned=False)
-        S = tail_s(S) if tail_s is not None else S
-        self.shell, self.shell_slots = S, keep
         where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
                  f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
         peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0)

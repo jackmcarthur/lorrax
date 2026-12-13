@@ -499,7 +499,7 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                         n_terms: int = 1, flip_groups: tuple[tuple[int, ...], ...] | None = None,
                         traced_tables: bool = False, right_plan=None,
                         right_shape=None, separate_lr: bool = False,
-                        r_nb: int | None = None):
+                        r_nb: int | None = None, stream_tile: bool = False):
     """One SUMMA/typed-parent column stream; all cached closures are metadata.
 
     Supports both square ``(mu, mu)`` and rectangular ``(mu_left, mu_right)``
@@ -664,69 +664,115 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
             mask = (on_diag & pad_here[:, None]).astype(c.dtype)
             return c + scale[:, None, None] * mask[None]
 
+    def _compute_tile_u(beta, pm_l, pn_l, wl, wr, gamma, qrows, partners,
+                        mu_t_arg, tail_t_arg, pm_r=None, pn_r=None):
+        pn_l_tile = take_columns(pn_l, beta, *mu_t_arg)
+        pn_r_tile = take_columns(pn_r, beta, *mu_t_arg) if separate_lr else pn_l_tile
+
+        def projector(pm_src, pn_src, t_gemm, w, h, g):
+            left = (jax.lax.dynamic_slice_in_dim(pm_src, 2*h, 2, axis=1) if ns == 4 else pm_src)
+            right = (jax.lax.dynamic_slice_in_dim(pn_src, 2*g, 2, axis=2) if ns == 4 else pn_src)
+            a = merge_spin_centroid(left, 1, 2) * w[None, None, :].astype(pm_src.dtype)
+            b = merge_spin_centroid(jnp.conj(right), 2, 3)
+            d = t_gemm(a, b).reshape(np_, mu_l, hs, width*py, hs)
+            return jnp.transpose(d, (0, 2, 1, 4, 3))
+
+        pm_r_use = pm_r if separate_lr else pm_l
+        if ns == 4:
+            zero = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, width*py), pm_l.dtype), out)
+            # Keep the tiny 4-step schedule opaque before lax.scan so XLA GPU's
+            # small-loop transform never invokes HloEvaluator on the inner R82 barrier.
+            hg_sched = jax.lax.optimization_barrier(
+                jnp.asarray(((0, 0), (0, 1), (1, 0), (1, 1)), dtype=jnp.int32)
+            )
+            if multi_term:
+                # gamma = (weights (T,), perms (T,2,2), phases (T,2,4), flips (T,2))
+                tw_all, tp_all, tph_all, tfl_all = gamma
+                u = zero
+                for fl_pair, grp in flip_groups:
+                    fl0 = tfl_all[grp[0]]
+                    same_lr = eq_hoist and (fl_pair == (0, 0))
+                    def quarter_grp(total, hg, grp=grp, fl0=fl0, same_lr=same_lr):
+                        # Single R82 barrier coupling carry + indices: protects (h, g)
+                        # across projector+tail and strictly serializes the 4 quarters.
+                        total, h, g = jax.lax.optimization_barrier((total, hg[0], hg[1]))
+                        uh, ug = h ^ fl0[0], g ^ fl0[1]
+                        dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
+                        dr = dl if same_lr else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
+                        acc = total
+                        for ti in grp:
+                            g_ti = (tp_all[ti], tph_all[ti], tfl_all[ti])
+                            acc = acc + tw_all[ti] * tail(dl, dr, beta, h, g, g_ti, qrows, partners, *tail_t_arg)
+                        return acc, None
+                    u = jax.lax.scan(quarter_grp, u, hg_sched, unroll=1)[0]
+            else:
+                def quarter(total, hg):
+                    # Single R82 barrier coupling carry + indices: protects (h, g)
+                    # across projector+tail and strictly serializes the 4 quarters.
+                    total, h, g = jax.lax.optimization_barrier((total, hg[0], hg[1]))
+                    uh, ug = h ^ gamma[2][0], g ^ gamma[2][1]
+                    dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
+                    dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
+                    return total + tail(dl, dr, beta, h, g, gamma, qrows, partners, *tail_t_arg), None
+                u = jax.lax.scan(quarter, zero, hg_sched, unroll=1)[0]
+        else:
+            dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, 0, 0)
+            dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, 0, 0)
+            u = tail(dl, dr, beta, 0, 0, gamma, qrows, partners, *tail_t_arg)
+            if multi_term:
+                u = jnp.sum(gamma[0]) * u
+        return u
+
     def _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables=None,
                   pm_r=None, pn_r=None):
         mu_t_arg = (plan_tables[0],) if traced_tables else ()
         tail_t_arg = (plan_tables[1:],) if traced_tables else ()
 
         def tile(c, beta):
-            pn_l_tile = jax.lax.optimization_barrier(take_columns(pn_l, beta, *mu_t_arg))
-            pn_r_tile = (jax.lax.optimization_barrier(take_columns(pn_r, beta, *mu_t_arg))
-                         if separate_lr else pn_l_tile)
-
-            def projector(pm_src, pn_src, t_gemm, w, h, g):
-                left = (jax.lax.dynamic_slice_in_dim(pm_src, 2*h, 2, axis=1) if ns == 4 else pm_src)
-                right = (jax.lax.dynamic_slice_in_dim(pn_src, 2*g, 2, axis=2) if ns == 4 else pn_src)
-                a = merge_spin_centroid(left, 1, 2) * w[None, None, :].astype(pm_src.dtype)
-                b = merge_spin_centroid(jnp.conj(right), 2, 3)
-                d = t_gemm(a, b).reshape(np_, mu_l, hs, width*py, hs)
-                return jnp.transpose(d, (0, 2, 1, 4, 3))
-
-            pm_r_use = pm_r if separate_lr else pm_l
-            if ns == 4:
-                zero = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, width*py), pm_l.dtype), out)
-                if multi_term:
-                    # gamma = (weights (T,), perms (T,2,2), phases (T,2,4), flips (T,2))
-                    tw_all, tp_all, tph_all, tfl_all = gamma
-                    u = zero
-                    for fl_pair, grp in flip_groups:
-                        fl0 = tfl_all[grp[0]]
-                        same_lr = eq_hoist and (fl_pair == (0, 0))
-                        def quarter_grp(total, hg, grp=grp, fl0=fl0, same_lr=same_lr):
-                            # Keep opt-barrier off integer scan indices (hg/h/g) so XLA GPU's
-                            # HloEvaluator never encounters opt-barrier on slice/compare offsets.
-                            h, g = hg
-                            uh, ug = h ^ fl0[0], g ^ fl0[1]
-                            dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
-                            dr = dl if same_lr else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
-                            acc = total
-                            for ti in grp:
-                                g_ti = (tp_all[ti], tph_all[ti], tfl_all[ti])
-                                acc = acc + tw_all[ti] * tail(dl, dr, beta, h, g, g_ti, qrows, partners, *tail_t_arg)
-                            return jax.lax.optimization_barrier(acc), None
-                        u = jax.lax.scan(quarter_grp, u, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32),
-                                         unroll=1)[0]
-                else:
-                    def quarter(total, hg):
-                        h, g = hg
-                        uh, ug = h ^ gamma[2][0], g ^ gamma[2][1]
-                        dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
-                        dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
-                        return jax.lax.optimization_barrier(
-                            total + tail(dl, dr, beta, h, g, gamma, qrows, partners, *tail_t_arg)
-                        ), None
-                    u = jax.lax.scan(quarter, zero, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32), unroll=1)[0]
-            else:
-                dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, 0, 0)
-                dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, 0, 0)
-                u = tail(dl, dr, beta, 0, 0, gamma, qrows, partners, *tail_t_arg)
-                if multi_term:
-                    u = jnp.sum(gamma[0]) * u
-            return jax.lax.optimization_barrier(put_columns(c, u, beta, *mu_t_arg)), None
-        return jax.lax.scan(tile, c0, jnp.arange(nt, dtype=jnp.int32), unroll=1)[0]
+            # Single R82 barrier coupling (c, beta) behind the opaque schedule:
+            # protects beta across take_columns+projector+kconv+tail+put_columns
+            # without letting XLA GPU's HloEvaluator fold the scan counter.
+            c, beta = jax.lax.optimization_barrier((c, beta))
+            u = _compute_tile_u(
+                beta, pm_l, pn_l, wl, wr, gamma, qrows, partners,
+                mu_t_arg, tail_t_arg, pm_r=pm_r, pn_r=pn_r)
+            return put_columns(c, u, beta, *mu_t_arg), None
+        beta_sched = jax.lax.optimization_barrier(jnp.arange(nt, dtype=jnp.int32))
+        return jax.lax.scan(tile, c0, beta_sched, unroll=1)[0]
 
     from distrib_la import cuda_lhs_jit
     _cq_jit = (partial(cuda_lhs_jit, mesh) if layout == 'face' else jax.jit)
+
+    if stream_tile:
+        def _tile_body(pm_l, pn_l, wl, wr, gamma, qrows, partners, beta,
+                       plan_tables=None, pm_r=None, pn_r=None):
+            mu_t_arg = (plan_tables[0],) if traced_tables else ()
+            tail_t_arg = (plan_tables[1:],) if traced_tables else ()
+            return _compute_tile_u(
+                beta, pm_l, pn_l, wl, wr, gamma, qrows, partners,
+                mu_t_arg, tail_t_arg, pm_r=pm_r, pn_r=pn_r)
+
+        if separate_lr:
+            if traced_tables:
+                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                def run_tile(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, beta, plan_tables):
+                    return _tile_body(pm_l, pn_l, wl, wr, gamma, qrows, partners, beta, plan_tables, pm_r=pm_r, pn_r=pn_r)
+            else:
+                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep), out_shardings=out)
+                def run_tile(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, beta):
+                    return _tile_body(pm_l, pn_l, wl, wr, gamma, qrows, partners, beta, pm_r=pm_r, pn_r=pn_r)
+        elif traced_tables:
+            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+            def run_tile(pm, pn, wl, wr, gamma, qrows, partners, beta, plan_tables):
+                return _tile_body(pm, pn, wl, wr, gamma, qrows, partners, beta, plan_tables)
+        else:
+            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep), out_shardings=out)
+            def run_tile(pm, pn, wl, wr, gamma, qrows, partners, beta):
+                return _tile_body(pm, pn, wl, wr, gamma, qrows, partners, beta)
+        return run_tile, None, dict(
+            tiles=nt, width=width, output_shape=(nq, mu_l, width * py),
+            full_shape=(nq, mu_l, mu_r), sharding=out,
+        )
 
     if init_zero:
         if separate_lr:
@@ -806,7 +852,8 @@ def _cct_term_spec(ns: int, gamma_L: int, gamma_R: int, equal_windows: bool, ter
 
 def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq: int,
                        itemsize: int, has_partners: bool, fft_close: bool, eq_win: bool,
-                       mu_r: int | None = None, right_plan=None):
+                       mu_r: int | None = None, right_plan=None,
+                       stream_tile: bool = False):
     """Shared room + initial symmetry-closed column width for CCT ahead/live compiles."""
     from distrib_la import room_test
     from lxkit import memory
@@ -816,6 +863,7 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     room = int(memory.room())
     world = int(mesh_xy.size)
     output_bytes = nq * mu * mu_right * itemsize // world
+    res_output_bytes = 0 if stream_tile else output_bytes
     columns = mu_right // int(mesh_xy.shape['y'])
     out_q_tile = nq if (not has_partners or fft_close) else nk
     per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (
@@ -827,7 +875,7 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     previous_shape = None
     while True:
         shape = column_plan.cct_column_shape(width)
-        lower = output_bytes + per_column_min * shape[1]
+        lower = res_output_bytes + per_column_min * shape[1]
         if ((per_column_min * shape[1] > tile_work_cap
                 or not room_test(lambda r, minimum=lower: minimum <= r, room))
                 and shape != previous_shape and width > 1):
@@ -838,11 +886,206 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     return room, world, output_bytes, per_column_min, column_plan, width
 
 
+def _mesh_device_coords(mesh_xy) -> dict:
+    """Map each addressable device in ``mesh_xy`` to its ``(x_idx, y_idx)`` mesh coordinate."""
+    coords = {}
+    local_set = set(mesh_xy.local_devices)
+    for (xi, yi), dev in np.ndenumerate(mesh_xy.devices):
+        if dev in local_set:
+            coords[dev] = (int(xi), int(yi))
+    return coords
+
+
+def _write_cct_tile_to_q_host_spill(
+    C_host,
+    u: jax.Array,
+    mu_tiles_beta: np.ndarray,
+    dev_coords: dict,
+    nl: int,
+    *,
+    delete: bool = True,
+) -> None:
+    """Stream one CCT column tile ``u (nq, mu_l, width*py)`` into ``C_host`` in ``<= 512 MiB`` strips."""
+    from common.collectives import (
+        _H2D_CHUNK_BYTES,
+        _dynamic_slice_1q,
+        _dynamic_slice_subtile_3d,
+        _is_cpu_array,
+        write_q_host_subtile,
+    )
+
+    shards = u.addressable_shards
+    if not shards:
+        if delete and hasattr(u, "delete") and not u.is_deleted():
+            u.delete()
+        return
+
+    nq = int(u.shape[0])
+    ml = int(shards[0].data.shape[1])
+    width = int(shards[0].data.shape[2])
+    itemsize = int(np.dtype(C_host.dtype).itemsize)
+
+    # Resolve per-device valid source columns and destination local columns.
+    per_dev = []
+    common_contig: tuple[int, int] | None = None
+    can_use_subtile = True
+    for shard in shards:
+        dev = shard.device
+        _, yi = dev_coords[dev]
+        gcols = np.asarray(mu_tiles_beta[yi], dtype=np.int32)
+        src_cols = np.flatnonzero(gcols >= 0)
+        lcols = (gcols[src_cols] - yi * nl).astype(np.int64, copy=False)
+        if lcols.size and (int(lcols.min()) < 0 or int(lcols.max()) >= nl):
+            raise IndexError(
+                f"CCT host-stream local column indices out of bounds [0, {nl}): "
+                f"min={int(lcols.min())}, max={int(lcols.max())}"
+            )
+        is_prefix_contig = bool(
+            src_cols.size > 0
+            and int(src_cols[0]) == 0
+            and int(src_cols[-1]) == int(src_cols.size) - 1
+            and np.array_equal(lcols, np.arange(int(lcols[0]), int(lcols[0]) + int(lcols.size), dtype=np.int64))
+        )
+        per_dev.append((dev, shard.data, src_cols, lcols, is_prefix_contig))
+        if not is_prefix_contig:
+            can_use_subtile = False
+        else:
+            span = (int(lcols[0]), int(lcols.size))
+            if common_contig is None:
+                common_contig = span
+            elif common_contig != span:
+                can_use_subtile = False
+
+    if can_use_subtile and common_contig is not None:
+        c0, valid_w = common_contig
+        write_q_host_subtile(
+            C_host, u, rs=0, rlo=0, rhi=ml, cs=c0, clo=0, chi=valid_w, q0=0, delete=delete,
+        )
+        return
+
+    if not any(src.size > 0 for _, _, src, _, _ in per_dev):
+        if delete and hasattr(u, "delete") and not u.is_deleted():
+            u.delete()
+        return
+
+    try:
+        if _is_cpu_array(u):
+            for dev, data, src_cols, lcols, is_contig in per_dev:
+                if src_cols.size == 0:
+                    continue
+                raw = np.asarray(data)
+                if is_contig:
+                    c0 = int(lcols[0])
+                    c1 = c0 + int(lcols.size)
+                    w_v = int(lcols.size)
+                    for q in range(nq):
+                        C_host.q_shards[q][dev][0, :, c0:c1] = raw[q, :, :w_v]
+                else:
+                    for q in range(nq):
+                        C_host.q_shards[q][dev][0][:, lcols] = raw[q][:, src_cols]
+        else:
+            chunk_cap = max(1, int(_H2D_CHUNK_BYTES))
+            row_bytes = max(1, width * itemsize)
+            strip_rows = max(1, min(ml, chunk_cap // row_bytes))
+            for q in range(nq):
+                if strip_rows >= ml:
+                    subs = []
+                    try:
+                        for dev, data, src_cols, lcols, is_contig in per_dev:
+                            if src_cols.size == 0:
+                                continue
+                            sub = _dynamic_slice_1q(data, q)
+                            if hasattr(sub, "copy_to_host_async"):
+                                sub.copy_to_host_async()
+                            subs.append((dev, sub, src_cols, lcols, is_contig))
+                        for dev, sub, src_cols, lcols, is_contig in subs:
+                            host_q = np.asarray(sub)[0]
+                            if is_contig:
+                                c0 = int(lcols[0])
+                                w_v = int(lcols.size)
+                                C_host.q_shards[q][dev][0, :, c0:c0 + w_v] = host_q[:, :w_v]
+                            else:
+                                C_host.q_shards[q][dev][0][:, lcols] = host_q[:, src_cols]
+                    finally:
+                        for _, sub, _, _, _ in subs:
+                            if hasattr(sub, "delete") and not sub.is_deleted():
+                                sub.delete()
+                else:
+                    for r0 in range(0, ml, strip_rows):
+                        h = min(strip_rows, ml - r0)
+                        subs = []
+                        try:
+                            for dev, data, src_cols, lcols, is_contig in per_dev:
+                                if src_cols.size == 0:
+                                    continue
+                                sub = _dynamic_slice_subtile_3d(data, q, r0, h, 0, width)
+                                if hasattr(sub, "copy_to_host_async"):
+                                    sub.copy_to_host_async()
+                                subs.append((dev, sub, src_cols, lcols, is_contig))
+                            for dev, sub, src_cols, lcols, is_contig in subs:
+                                host_s = np.asarray(sub)[0]
+                                if is_contig:
+                                    c0 = int(lcols[0])
+                                    w_v = int(lcols.size)
+                                    C_host.q_shards[q][dev][0, r0:r0 + h, c0:c0 + w_v] = host_s[:, :w_v]
+                                else:
+                                    C_host.q_shards[q][dev][0, r0:r0 + h][:, lcols] = host_s[:, src_cols]
+                        finally:
+                            for _, sub, _, _, _ in subs:
+                                if hasattr(sub, "delete") and not sub.is_deleted():
+                                    sub.delete()
+    finally:
+        if delete and hasattr(u, "delete") and not u.is_deleted():
+            u.delete()
+
+
+def _apply_pad_diag_q_host_spill(
+    C_host,
+    pad_host: np.ndarray,
+    inv_n: float,
+    dev_coords: dict,
+    ml: int,
+    nl: int,
+) -> None:
+    """Apply ``apply_pad_diag`` (mean active trace on pad diagonal) directly on ``C_host`` (0 B GPU)."""
+    from common.collectives import all_gather_processes
+
+    nq = int(C_host.shape[0])
+    dt = np.dtype(C_host.dtype)
+    local_trace = np.zeros((nq,), dtype=np.float64)
+    diag_targets = []
+    for dev, (xi, yi) in dev_coords.items():
+        lo = max(xi * ml, yi * nl)
+        hi = min((xi + 1) * ml, (yi + 1) * nl)
+        if lo >= hi:
+            continue
+        g_idx = np.arange(lo, hi, dtype=np.int64)
+        r_idx = g_idx - xi * ml
+        c_idx = g_idx - yi * nl
+        for q in range(nq):
+            local_trace[q] += float(np.sum(np.real(C_host.q_shards[q][dev][0, r_idx, c_idx])))
+        pad_loc = pad_host[g_idx]
+        if np.any(pad_loc):
+            diag_targets.append((dev, r_idx[pad_loc], c_idx[pad_loc]))
+
+    gathered = all_gather_processes(local_trace)
+    total_trace = np.sum(np.asarray(gathered, dtype=np.float64), axis=0)
+    scale = (total_trace * float(inv_n)).astype(dt)
+    for dev, pr, pc in diag_targets:
+        for q in range(nq):
+            buf = C_host.q_shards[q][dev]
+            if not buf.flags.writeable:
+                buf = np.array(buf, copy=True, order="C")
+                C_host.q_shards[q][dev] = buf
+            buf[0, pr, pc] += scale[q]
+
+
 def precompile_cct_ahead(
     *, k_unfold_plan, kgrid, mesh_xy, nb: int, n_q_rows: int,
     layout: str = "face", has_partners: bool = False, fft_close: bool = True,
     fuse_pad_diag: bool = False, equal_windows: bool = False,
     gamma_L: int = 0, gamma_R: int = 0, terms=None,
+    return_q_host_spill: bool = False,
 ):
     """Overlap ``c_q_from_psi_sm`` XLA compile on a helper thread with WFN loading."""
     from common.jax_compile_cache import compile_ahead
@@ -860,21 +1103,27 @@ def precompile_cct_ahead(
     term_list, multi_term, flip_groups, eq_win, n_terms_prog = _cct_term_spec(
         ns, gamma_L, gamma_R, equal_windows, terms)
     fft_close = bool(fft_close) and bool(has_partners)
+    stream_tile = bool(return_q_host_spill)
+    eff_fuse_pad = bool(fuse_pad_diag) and (not stream_tile)
     mun_shape, nmu_shape = (np_, ns, mu, nb), (np_, nb, ns, mu)
     key = ('cct_parent_columns', plan, gemm, tuple(kgrid), mun_shape,
-           str(jnp.dtype(jnp.complex128)), bool(fuse_pad_diag), nq,
-           bool(has_partners), fft_close, eq_win, n_terms_prog, flip_groups)
+           str(jnp.dtype(jnp.complex128)), eff_fuse_pad, nq,
+           bool(has_partners), fft_close, eq_win, n_terms_prog, flip_groups,
+           stream_tile)
     _, _, _, _, _, width = _cct_column_sizing(
         plan, mesh_xy, np_=np_, ns=ns, mu=mu, nk=nk, nq=nq, itemsize=16,
-        has_partners=bool(has_partners), fft_close=fft_close, eq_win=eq_win)
+        has_partners=bool(has_partners), fft_close=fft_close, eq_win=eq_win,
+        stream_tile=stream_tile)
     variant_key = (key, width)
     if variant_key in _isdf_pipeline_cache or variant_key in _isdf_ahead_futures:
         return None
     run, zero, meta_prog = _c_q_parent_program(
         plan, tuple(kgrid), gemm, mun_shape, jnp.dtype(jnp.complex128), nq,
-        bool(has_partners), width, init_zero=True, fuse_pad_diag=bool(fuse_pad_diag),
+        bool(has_partners), width, init_zero=not stream_tile,
+        fuse_pad_diag=eff_fuse_pad,
         fft_close=bool(fft_close), equal_windows=eq_win,
-        n_terms=n_terms_prog, flip_groups=flip_groups, traced_tables=True)
+        n_terms=n_terms_prog, flip_groups=flip_groups, traced_tables=True,
+        stream_tile=stream_tile)
     nmu_spec, mun_spec = psi_specs(layout)
     mun_sh, nmu_sh, rep_sh = NamedSharding(mesh_xy, mun_spec), NamedSharding(mesh_xy, nmu_spec), NamedSharding(mesh_xy, P())
     S = jax.ShapeDtypeStruct
@@ -898,7 +1147,9 @@ def precompile_cct_ahead(
         S((nq,), jnp.int32, sharding=rep_sh),
         S((nq if has_partners else 0,), jnp.int32, sharding=rep_sh),
     )
-    if fuse_pad_diag:
+    if stream_tile:
+        args = (*args, S((), jnp.int32, sharding=rep_sh))
+    elif eff_fuse_pad:
         args = (*args, S((mu,), jnp.bool_, sharding=rep_sh), S((), jnp.float64, sharding=rep_sh))
     tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy)
     fut = compile_ahead(run, *args, tables_abs)
@@ -914,6 +1165,7 @@ def c_q_from_psi_sm(
     equal_windows: bool = False, terms=None,
     psi_right_nmu_parent=None, right_plan=None,
     psi_left_mun_r=None, psi_right_nmu_r=None,
+    return_q_host_spill: bool = False,
 ):
     """Parent Gram on ``C_q(mu_X, nu_Y)``, with bounded symmetry-closed columns.
 
@@ -1031,6 +1283,10 @@ def c_q_from_psi_sm(
         np.empty((0,), np.int32) if partners is None else np.asarray(partners, np.int32),
         rep_sh)
     fuse_pad = pad_active_mask is not None
+    stream_tile = bool(return_q_host_spill)
+    eff_fuse_pad = fuse_pad and (not stream_tile)
+    pad_host = None
+    inv_n_host = 0.0
     if fuse_pad:
         if mu_l != mu_r:
             raise ValueError(
@@ -1041,8 +1297,10 @@ def c_q_from_psi_sm(
                 f"c_q_from_psi_sm: pad_active_mask has shape {pad_host.shape}, want ({mu_l},)")
         if n_logical is None:
             raise ValueError("c_q_from_psi_sm: n_logical is required with pad_active_mask")
+        inv_n_host = 1.0 / float(n_logical)
+    if eff_fuse_pad:
         pad_dev = device_put_process_local(pad_host, rep_sh)
-        inv_n_dev = device_put_process_local(np.float64(1.0 / float(n_logical)), rep_sh)
+        inv_n_dev = device_put_process_local(np.float64(inv_n_host), rep_sh)
         if separate_lr:
             args = (pm_l, pn_l, pm_r, pn_r, wl, wr, gamma_dev, rows_dev,
                     partners_dev, pad_dev, inv_n_dev)
@@ -1057,22 +1315,27 @@ def c_q_from_psi_sm(
             args = (pm_l, pn_l, wl, wr, gamma_dev, rows_dev,
                     partners_dev)
     base_key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(pm_l.shape),
-                str(pm_l.dtype), fuse_pad, len(rows), partners is not None,
-                fft_close, eq_win, n_terms_prog, flip_groups)
+                str(pm_l.dtype), eff_fuse_pad, len(rows), partners is not None,
+                fft_close, eq_win, n_terms_prog, flip_groups, stream_tile)
     key = (base_key if (r_plan is plan and not separate_lr)
            else (*base_key, r_plan, tuple(pn_l.shape), separate_lr, nb_r))
     room, world, output_bytes, per_column_min, column_plan, width0 = _cct_column_sizing(
         plan, mesh_xy, np_=np_, ns=ns, mu=mu_l, nk=nk, nq=len(rows),
         itemsize=int(pm_l.dtype.itemsize),
         has_partners=(partners is not None), fft_close=fft_close, eq_win=eq_win,
-        mu_r=mu_r, right_plan=r_plan)
+        mu_r=mu_r, right_plan=r_plan, stream_tile=stream_tile)
+    res_output_bytes = 0 if stream_tile else output_bytes
+    beta_abs = (
+        jax.ShapeDtypeStruct((), jnp.int32, sharding=rep_sh)
+        if stream_tile else None
+    )
 
     def decide():
         width = width0
         previous_shape = None
         while True:
             shape = column_plan.cct_column_shape(width)
-            lower = output_bytes + per_column_min * shape[1]
+            lower = res_output_bytes + per_column_min * shape[1]
             if (not room_test(lambda r, minimum=lower: minimum <= r, room)
                     and shape != previous_shape and width > 1):
                 previous_shape = shape
@@ -1092,14 +1355,16 @@ def c_q_from_psi_sm(
                     run, zero, meta = _c_q_parent_program(
                         plan, tuple(kgrid), gemm, tuple(pm_l.shape),
                         pm_l.dtype, len(rows), partners is not None, width,
-                        init_zero=True, fuse_pad_diag=fuse_pad, fft_close=fft_close,
+                        init_zero=not stream_tile, fuse_pad_diag=eff_fuse_pad,
+                        fft_close=fft_close,
                         equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups,
                         traced_tables=True, right_plan=r_plan,
                         right_shape=tuple(pn_l.shape), separate_lr=separate_lr,
-                        r_nb=nb_r)
+                        r_nb=nb_r, stream_tile=stream_tile)
                     tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy, right_plan=r_plan)
+                    compile_args = (*args, beta_abs, tables_abs) if stream_tile else (*args, tables_abs)
                     try:
-                        executable = run.lower(*args, tables_abs).compile()
+                        executable = run.lower(*compile_args).compile()
                         need = -agreed_chunk(-compiled_new_bytes(executable))
                     except ModuleDoesNotFit:
                         executable, need = None, 1 << 62
@@ -1116,10 +1381,61 @@ def c_q_from_psi_sm(
 
     executable, zero, meta, need = room_class(
         _isdf_pipeline_cache, ('cct_room', key), room, decide)
-    source = f"CCT {len(rows)}/{nk} q rows, {meta['tiles']} symmetry-closed column tiles"
+    source = (
+        f"CCT host-stream {len(rows)}/{nk} q rows, {meta['tiles']} symmetry-closed column tiles"
+        if stream_tile else
+        f"CCT {len(rows)}/{nk} q rows, {meta['tiles']} symmetry-closed column tiles"
+    )
     memory.admit(source, [(source, memory.priced(0, source, spread=need*world, ranks=world))], room)
     tables_dev = _cct_plan_tables_device(plan, meta['width'], ns, mesh_xy, right_plan=r_plan)
-    return executable(*args, tables_dev)
+    if not stream_tile:
+        return executable(*args, tables_dev)
+
+    from common.collectives import (
+        allocate_q_host_spill,
+        device_put_process_local_cached,
+        release_q_slice,
+    )
+    nq = len(rows)
+    out_sh = meta['sharding']
+    nt = int(meta['tiles'])
+    px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+    ml, nl = mu_l // px, mu_r // py
+    mu_tiles_host = _cct_plan_host_tables(plan, meta['width'], ns, right_plan=r_plan)[0]
+    dev_coords = _mesh_device_coords(mesh_xy)
+    log.info(
+        f"  [ISDF CCT host-stream] streaming C_q ({output_bytes / 1e9:.2f} GB/rank) "
+        f"across {nt} column tiles (width={meta['width']}) directly into QHostSpill "
+        f"(0 B full-C_q GPU alloc)"
+    )
+    C_host = allocate_q_host_spill((nq, mu_l, mu_r), pm_l.dtype, out_sh, preallocate=True)
+    try:
+        # Zero any columns not touched by active symmetry-closed column tiles (padding slots).
+        for dev, (_, yi) in dev_coords.items():
+            visited = np.zeros((nl,), dtype=bool)
+            for beta in range(nt):
+                gcols = mu_tiles_host[beta, yi]
+                valid = gcols >= 0
+                if np.any(valid):
+                    visited[gcols[valid] - yi * nl] = True
+            unvisited = np.flatnonzero(~visited)
+            if unvisited.size:
+                for q in range(nq):
+                    C_host.q_shards[q][dev][0][:, unvisited] = 0
+        with timing.section("cct.host_stream"):
+            for beta in range(nt):
+                beta_dev = device_put_process_local_cached(np.int32(beta), rep_sh)
+                u = executable(*args, beta_dev, tables_dev)
+                _write_cct_tile_to_q_host_spill(
+                    C_host, u, mu_tiles_host[beta], dev_coords, nl, delete=True,
+                )
+                del u
+            if fuse_pad:
+                _apply_pad_diag_q_host_spill(C_host, pad_host, inv_n_host, dev_coords, ml, nl)
+    except BaseException:
+        release_q_slice(C_host, 0, nq)
+        raise
+    return C_host
 
 
 def _identity_pad_block_diagonal(
@@ -1130,12 +1446,36 @@ def _identity_pad_block_diagonal(
     donate: bool = False,
 ) -> jax.Array:
     """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    from common.collectives import QHostSpill
+
     nq, n_rmu, n_rmu2 = M.shape
     if n_rmu != n_rmu2:
         raise ValueError(f"_identity_pad_block_diagonal expects square M; got {M.shape}")
     if n_rmu_logical > n_rmu:
         raise ValueError(
             f"n_rmu_logical={n_rmu_logical} > input extent {n_rmu}")
+    if isinstance(M, QHostSpill):
+        if n_rmu_logical == n_rmu:
+            return M
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        ml, nl = int(n_rmu) // px, int(n_rmu) // py
+        dev_coords = _mesh_device_coords(mesh_xy)
+        one = np.dtype(M.dtype).type(1.0)
+        for dev, (xi, yi) in dev_coords.items():
+            lo = max(int(n_rmu_logical), xi * ml, yi * nl)
+            hi = min((xi + 1) * ml, (yi + 1) * nl)
+            if lo >= hi:
+                continue
+            g_idx = np.arange(lo, hi, dtype=np.int64)
+            r_idx = g_idx - xi * ml
+            c_idx = g_idx - yi * nl
+            for q in range(int(nq)):
+                buf = M.q_shards[q][dev]
+                if not buf.flags.writeable:
+                    buf = np.array(buf, copy=True, order="C")
+                    M.q_shards[q][dev] = buf
+                buf[0, r_idx, c_idx] += one
+        return M
     sharding = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if n_rmu_logical == n_rmu:
         # Concrete no-op; traced callers retain the layout constraint.
@@ -1391,11 +1731,13 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                      return_q_host_spill: bool = False):
     """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE."""
     from dataclasses import replace
+    from common.collectives import QHostSpill
     from isdf import cplus
     from lxkit import memory
     from runtime.aot_memory import compiled_price
     from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds, plan
-    c_shape, c_dtype = tuple(map(int, C_q.shape)), C_q.dtype
+    c_is_host_spill = isinstance(C_q, QHostSpill)
+    c_shape, c_dtype = tuple(map(int, C_q.shape)), jnp.dtype(C_q.dtype)
     nq, n, _ = c_shape
     n_log, rcond = int(n_rmu_logical), float(zeta_rcond)
     room, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, c_shape, c_dtype)
@@ -1407,6 +1749,10 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     variants, prices = {}, {}
 
     def _use_1q(whole_plan: bool) -> bool:
+        if c_is_host_spill:
+            return stream_1q_first if not whole_plan else _charge_factor_is_dist_face(
+                eig0 if not prefer_local_batch else plan("eigh", mesh_xy, n=n, budget_bytes=plan_room),
+                c_shape, c_dtype, whole_plan=True)
         if not (consume and nq > 1):
             return False
         if not whole_plan:
@@ -1422,7 +1768,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         use_1q = _use_1q(whole_plan)
         vkey = (rounds, bool(whole_plan), use_1q)
         if vkey not in variants:
-            operand = one_q_abs if use_1q else C_q
+            operand = one_q_abs if (use_1q or c_is_host_spill) else C_q
             variants[vkey] = _charge_factor_program(
                 operand, mesh_xy, n_log, float(rcond), plan_room, rounds,
                 prefer_local_batch=(prefer_local_batch and not whole_plan),
@@ -1436,17 +1782,17 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             use_1q = _use_1q(whole_plan)
             eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
             compiled = get_phase(phase)
-            p_shape = (1, n, n) if use_1q else c_shape
-            route = None if use_1q else eig.stack_route(c_shape, c_dtype, traced=False)
+            p_shape = (1, n, n) if (use_1q or c_is_host_spill) else c_shape
+            route = None if (use_1q or c_is_host_spill) else eig.stack_route(c_shape, c_dtype, traced=False)
             local = (False if use_1q else
                      (eig.is_native or eig.backend == 'one_device'
-                      or phase == 'first' and route.route == ROUTE_BATCH_RESHARD))
+                      or (phase == 'first' and route is not None and route.route == ROUTE_BATCH_RESHARD)))
             native = _charge_factor_workspace(
                 eig, p_shape, c_dtype, first=phase == 'first', rounds=rounds,
                 force_distributed=use_1q)
-            extra = native + (slice_bytes if use_1q else 0)
+            extra = native + (slice_bytes if (use_1q or c_is_host_spill) else 0)
             src = (f"complete 1-q Cplus {phase} program plus queried native workspace"
-                   if use_1q else
+                   if (use_1q or c_is_host_spill) else
                    f"complete Cplus {phase} program plus queried native workspace")
             priced = compiled_price(
                 compiled=compiled, extra=extra,
@@ -1456,14 +1802,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             prices[key] = replace(priced, whole=int(n) if local else 0)
         return prices[key]
 
-    if consume and nq > 1:
+    if c_is_host_spill or (consume and nq > 1):
         eig0 = (plan("eigh", mesh_xy, backend="off", batched_route=ROUTE_BATCH_RESHARD, n=n)
                 if prefer_local_batch else plan("eigh", mesh_xy, n=n, budget_bytes=plan_room))
         stream_1q_first = (
             not prefer_local_batch
             and _charge_factor_is_dist_face(eig0, c_shape, c_dtype, whole_plan=False)
         )
-        route0 = (None if stream_1q_first
+        route0 = (None if (stream_1q_first or c_is_host_spill)
                   else eig0.stack_route(c_shape, c_dtype, traced=False))
     else:
         eig0 = prepare(None)[0]
@@ -1478,44 +1824,62 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh_xy.local_devices)
     agreed_room = int(room)
     qm_bytes = nq * slice_bytes
-    spill_1q_phase = ('first' if _use_1q(False) else ('whole' if _use_1q(True) else None))
-    can_1q_spill = bool(consume and nq > 1 and is_accel and spill_1q_phase is not None)
-    admit_routes = (
-        [(names[r], lambda r=r: price(r, 'first')) for r in candidates]
-        + [('whole', lambda: price(None, 'whole'))]
-    )
-    if can_1q_spill:
-        def _price_1q_spill():
+    if c_is_host_spill:
+        spill_1q_phase = (
+            'first' if (prefer_local_batch or _use_1q(False))
+            else ('whole' if _use_1q(True) else 'first')
+        )
+        def _price_prestaged_1q():
             p1 = price(None, spill_1q_phase)
             p1_bytes = -agreed_chunk(-int(p1.bytes()))
-            need = max(0, int(p1_bytes) - qm_bytes)
             return replace(
-                memory.priced(need, f"1-q host-spilled Cplus {spill_1q_phase}"),
+                memory.priced(int(p1_bytes), f"1-q host-staged Cplus {spill_1q_phase}"),
                 whole=0)
-        admit_routes.append(('1-q host spill', _price_1q_spill))
-    chosen = memory.admit("charge Cplus factor", admit_routes, agreed_room)
-    if chosen == '1-q host spill':
+        chosen = memory.admit("charge Cplus factor", [('1-q host spill', _price_prestaged_1q)], agreed_room)
         rounds = None
         whole_plan = (spill_1q_phase == 'whole')
-        use_1q = True
+        use_1q = _use_1q(whole_plan)
         chosen_bytes = -agreed_chunk(-int(price(None, spill_1q_phase).bytes()))
         use_1q_host_spill = True
     else:
-        rounds = next((r for r in candidates if names[r] == chosen), None)
-        whole_plan = (chosen == 'whole')
-        use_1q = _use_1q(whole_plan)
-        chosen_phase = 'whole' if whole_plan else 'first'
-        chosen_bytes = -agreed_chunk(-int(price(rounds, chosen_phase).bytes()))
-        use_1q_host_spill = bool(consume and nq > 1 and _force_1q_host_spill)
+        spill_1q_phase = ('first' if _use_1q(False) else ('whole' if _use_1q(True) else None))
+        can_1q_spill = bool(consume and nq > 1 and is_accel and spill_1q_phase is not None)
+        admit_routes = (
+            [(names[r], lambda r=r: price(r, 'first')) for r in candidates]
+            + [('whole', lambda: price(None, 'whole'))]
+        )
+        if can_1q_spill:
+            def _price_1q_spill():
+                p1 = price(None, spill_1q_phase)
+                p1_bytes = -agreed_chunk(-int(p1.bytes()))
+                need = max(0, int(p1_bytes) - qm_bytes)
+                return replace(
+                    memory.priced(need, f"1-q host-spilled Cplus {spill_1q_phase}"),
+                    whole=0)
+            admit_routes.append(('1-q host spill', _price_1q_spill))
+        chosen = memory.admit("charge Cplus factor", admit_routes, agreed_room)
+        if chosen == '1-q host spill':
+            rounds = None
+            whole_plan = (spill_1q_phase == 'whole')
+            use_1q = True
+            chosen_bytes = -agreed_chunk(-int(price(None, spill_1q_phase).bytes()))
+            use_1q_host_spill = True
+        else:
+            rounds = next((r for r in candidates if names[r] == chosen), None)
+            whole_plan = (chosen == 'whole')
+            use_1q = _use_1q(whole_plan)
+            chosen_phase = 'whole' if whole_plan else 'first'
+            chosen_bytes = -agreed_chunk(-int(price(rounds, chosen_phase).bytes()))
+            use_1q_host_spill = bool(consume and nq > 1 and _force_1q_host_spill)
     if use_1q_host_spill:
         from common.collectives import (
-            AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES, release_q_slice,
-            restore_q_host_spill, slice_host_spill, spill_to_q_host,
+            AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES, allocate_q_host_spill,
+            release_q_slice, restore_q_host_spill, slice_host_spill, spill_to_q_host,
         )
         from common.host_read import host_tree
         from common.progress import LoopProgress
         from distrib_la import ensure_sharding
-        if use_1q:
+        if use_1q or c_is_host_spill:
             eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
             if whole_plan:
                 exec_whole = get_phase('whole')
@@ -1528,21 +1892,35 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 prefer_local_batch=False, force_distributed=False)
             step_fn = program.runner(get_phase('first'))
         qm_bytes = nq * slice_bytes
-        overlap = bool((agreed_room + qm_bytes) >= (chosen_bytes + slice_bytes))
+        eff_room_1q = agreed_room if c_is_host_spill else (agreed_room + qm_bytes)
+        overlap = bool(eff_room_1q >= (chosen_bytes + slice_bytes))
         # Drain q-1 async D2H before q H2D when 1*M >= 512 MiB so multi-GB D2H
         # and H2D transfers never overlap inside PJRT's pinned host BFC pool.
         flush_before_h2d = bool(slice_bytes >= int(PINNED_BURST_FLUSH_BYTES))
-        log.info(
-            f"  [ISDF 1-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
-            f"to QHostSpill across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
-            f"> room {agreed_room / 1e9:.2f} GB, async_d2h={overlap}, "
-            f"return_q_host_spill={bool(return_q_host_spill)})"
-        )
-        C_q_face = ensure_sharding(C_q, face)
-        del C_q, prepare, price, variants, prices
-        with timing.section("cplus.1q_spill"):
-            C_q_host = spill_to_q_host(C_q_face, delete=True)
-        del C_q_face
+        if c_is_host_spill:
+            log.info(
+                f"  [ISDF 1-q factor host] reusing pre-staged C_q QHostSpill "
+                f"({qm_bytes / 1e9:.2f} GB/rank, 0 B re-spill) across {nq} 1-q eigh solves "
+                f"(async_d2h={overlap}, return_q_host_spill={bool(return_q_host_spill)})"
+            )
+            C_q_host = C_q
+            owns_c_host = bool(consume)
+            B_host = C_q_host if owns_c_host else allocate_q_host_spill(c_shape, c_dtype, face)
+            del C_q, prepare, price, variants, prices
+        else:
+            log.info(
+                f"  [ISDF 1-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
+                f"to QHostSpill across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
+                f"> room {agreed_room / 1e9:.2f} GB, async_d2h={overlap}, "
+                f"return_q_host_spill={bool(return_q_host_spill)})"
+            )
+            C_q_face = ensure_sharding(C_q, face)
+            del C_q, prepare, price, variants, prices
+            with timing.section("cplus.1q_spill"):
+                C_q_host = spill_to_q_host(C_q_face, delete=True)
+            del C_q_face
+            owns_c_host = True
+            B_host = C_q_host
         fig_list = []
         _cprog = LoopProgress(
             nq,
@@ -1566,25 +1944,29 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                         c_q.delete()
                     del c_q
                     # Release input slot q before flushing prior/submitting b_q so host RAM stays <= 1*QM.
-                    release_q_slice(C_q_host, q, q + 1)
+                    if owns_c_host:
+                        release_q_slice(C_q_host, q, q + 1)
                     with timing.section("cplus.1q_d2h"):
-                        writer.submit(C_q_host, q, b_q, delete=True, overlap=overlap)
+                        writer.submit(B_host, q, b_q, delete=True, overlap=overlap)
                     del b_q
                     fig_list.append(fig_q)
                     _cprog.step()
                 with timing.section("cplus.1q_d2h"):
                     writer.flush()
             if return_q_host_spill:
-                B = C_q_host
+                B = B_host
             else:
                 with timing.section("cplus.1q_restore"):
-                    B = restore_q_host_spill(C_q_host, consume=True)
+                    B = restore_q_host_spill(B_host, consume=True)
         except BaseException:
-            release_q_slice(C_q_host, 0, nq)
+            release_q_slice(B_host, 0, nq)
+            if owns_c_host and C_q_host is not B_host:
+                release_q_slice(C_q_host, 0, nq)
             raise
         _cprog.finish(details=((
             "route",
-            f"1-q QHostSpill (async_d2h={overlap}, kept_on_host={bool(return_q_host_spill)})",
+            f"1-q QHostSpill (C_q {'reused' if c_is_host_spill else 'spilled'}, "
+            f"async_d2h={overlap}, kept_on_host={bool(return_q_host_spill)})",
         ),))
         host_figs = [
             host_tree(f) if all(getattr(a, "is_fully_replicated", False)

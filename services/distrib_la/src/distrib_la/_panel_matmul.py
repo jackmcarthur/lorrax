@@ -69,6 +69,9 @@ class _CudaLhsJit:
     def trace(self, *args, **kwargs):
         return self._top.trace(*args, **kwargs)
 
+    def __getattr__(self, name):
+        return getattr(self._top, name)
+
 
 def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
     """Wrap ``fn`` in ``jax.jit`` with top-level-only CUDA LHS and trace-safe donation."""
@@ -587,14 +590,16 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             ahead = gather(1)
             cs = product(cs, panel, 0, first_panel=True)
 
+            panel_idx_tbl = lax.optimization_barrier(
+                jnp.arange(1, n_panel - 1, dtype=jnp.int32))
+
             def step(carry, j):
                 cs, panel = carry
                 j_cur, j_next = lax.optimization_barrier((j, j + 1))
                 ahead = gather(j_next)
                 return (product(cs, panel, j_cur, first_panel=False), ahead), None
 
-            (cs, panel), _ = lax.scan(step, (cs, ahead), jnp.arange(1, n_panel - 1, dtype=jnp.int32),
-                                      unroll=1)
+            (cs, panel), _ = lax.scan(step, (cs, ahead), panel_idx_tbl, unroll=1)
             cs = product(cs, panel, n_panel - 1, first_panel=False)
         else:
             cs = product(cs, panel, 0, first_panel=True)

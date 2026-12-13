@@ -719,6 +719,18 @@ def compute_wfns_fi(
                 use_grid_fft=False,
                 grid_plan=None,
             )
+            _prev_force_face = _force_face
+            _force_face = bool(use_low_mem_eigh) or (
+                _qbat_room_f > 0.0 and analytic_qbat_new > 0.90 * _qbat_room_f
+            )
+            if _force_face and not _prev_force_face and not use_low_mem_eigh:
+                log(f"  bse_setup: routing fH_q to 'face' after skipping WS-box fold "
+                    f"(q-batched workspace {analytic_qbat_new / 1e9:.2f} GB, "
+                    f"total {analytic_qbat_bytes / 1e9:.2f} GB > 90% of {_qbat_room_f / 1e9:.2f} GB room)")
+            elif (not _force_face) and _prev_force_face:
+                log(f"  bse_setup: restoring q-batched route after skipping WS-box fold "
+                    f"(q-batched workspace {analytic_qbat_new / 1e9:.2f} GB <= 90% of "
+                    f"{_qbat_room_f / 1e9:.2f} GB room)")
     q_pad = device_put_process_local(q_pad_np, rep)
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
 

@@ -1985,13 +1985,15 @@ def build_kin_ion_memory_plan(
     tile = _tile_bytes_default()
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
-        v_loc = 8.0 * nr + c128 * nproj * ng / max(1, p)
-        panel_ws = min(2.0 * tile, c128 * nb * ns * (ng + nr) / p)
-        h_out = c128 * nki * nb * nb / p
+        p_eff = max(1, p)
+        v_loc = 8.0 * nr + c128 * nproj * ng / p_eff
+        psi_g = c128 * nki * nb * ns * ng / p_eff
+        panel_ws = min(2.0 * tile, c128 * nb * ns * (ng + nr) / p_eff)
+        h_out = c128 * nki * nb * nb / p_eff
         return (
             StageEstimate("1. Potentials & V_NL", v_loc, "O(1)", "V_loc(r) + Kleinman-Bylander beta"),
-            StageEstimate("2. T+V_loc+V_NL sweep", panel_ws + h_out, "O(1)",
-                          "FFT/V_NL tiles + H_ki(k,b,b)/P"),
+            StageEstimate("2. T+V_loc+V_NL sweep", psi_g + panel_ws + h_out, "O(1)",
+                          "psi_G + FFT/V_NL tiles + H_ki/P"),
         )
 
     stages = _stages_for_p(ranks)

@@ -779,13 +779,14 @@ def _format_isdf_layout_receipt(isdf, records) -> str:
     except Exception:
         eigh_la = None
     eigh_tag = ("1-q host" if eigh_host else "batched") + (f" {eigh_la}" if eigh_la else "")
+    cq_part = " · C_q host-stream" if any("cct.host_stream" in n for n in names) else ""
     v_vals = getattr(isdf.V_qmunu, "values", isdf.V_qmunu)
     vq_tag = (
         "1-q host"
         if (is_host_spill(v_vals) or any("v_q.1q" in n or "contract_v_1q" in n for n in names))
         else "resident"
     )
-    return f"{tier} · eigh {eigh_tag} · V_q {vq_tag}"
+    return f"{tier}{cq_part} · eigh {eigh_tag} · V_q {vq_tag}"
 
 
 def _prepare_isdf_carriers(
@@ -811,8 +812,9 @@ def _prepare_isdf_carriers(
             bgw_v_grid_fn=bgw_v_grid_fn,
             defer_restart_close=True,
         )
-        # V is a QirrOperator on the q wedge (its array in .values) or a plain array.
-        _v_shape = np.shape(getattr(isdf.V_qmunu, "values", isdf.V_qmunu))
+        # V is a QirrOperator on the q wedge (its array or QHostSpill in .values) or a plain array.
+        _v_val = getattr(isdf.V_qmunu, "values", isdf.V_qmunu)
+        _v_shape = _v_val.shape if hasattr(_v_val, "shape") else np.shape(_v_val)
         _n_q, _n_mu = (int(v) for v in _v_shape[:2])
         _q_tag = "IBZ q" if _n_q < int(sym.nk_tot) else "q"
         from .production_report import log_stage_row
@@ -1535,6 +1537,14 @@ def _solve_qp_stage(
     rotations_written = False
     final_static_head_terms = static_head_terms
     if qp_solver is QPSolver.SELF_CONSISTENT:
+        from common import collectives as _coll
+        _v_sc = getattr(V_q, "values", V_q)
+        if _v_sc is not None and _coll.is_host_spill(_v_sc):
+            import dataclasses as _dc
+            _v_restored = _coll.restore_any_host_spill(_v_sc, consume=True)
+            V_q = _dc.replace(V_q, values=_v_restored) if hasattr(V_q, "values") else _v_restored
+            if hasattr(isdf, "V_qmunu"):
+                isdf.V_qmunu = V_q
         from .sc_iteration import run_sc_driver
         with contextlib.nullcontext(stages.open(
                 2, "Self-consistent QSGW", name="gw_jax.sc_driver")) as _stage:
@@ -2409,8 +2419,8 @@ def _prepare_oneshot_host_staging(
                         v_op,
                         values=_coll.ensure_q_host_spill(v_op.values, consume=bool(release_v)),
                     )
-                    if release_v and hasattr(isdf, "V_qmunu"):
-                        isdf.V_qmunu = None
+                if release_v and hasattr(isdf, "V_qmunu"):
+                    isdf.V_qmunu = None
             elif (host_staging_plan.mode == "host_staged"
                   and mode is ComputeMode.COHSEX):
                 # Drain deferred Stage-1 async restart write session strictly BEFORE
@@ -2421,11 +2431,36 @@ def _prepare_oneshot_host_staging(
                 from symmetry_maps import QirrOperator as _QOp
                 v_op = _QOp.of(V_q)
                 if not _coll.is_host_spill(v_op.values):
-                    cohsex_v_host_op = _dc.replace(
+                    V_q = _dc.replace(
                         v_op, values=_coll.ensure_q_host_spill(v_op.values, consume=True))
-                    V_q = cohsex_v_host_op
                     if hasattr(isdf, "V_qmunu"):
                         isdf.V_qmunu = None
+                # Keep cohsex_v_host_op = None so _finalize_oneshot_host_staging_v leaves
+                # V_q in QHostSpill instead of restoring full Q*M onto GPU beside W0_dev
+                # (cohsex_sigma streams V_q 2D sub-tiles directly from QHostSpill).
+            else:
+                # Downstream mode is not host-staged (e.g. resident PPM/COHSEX, MPA,
+                # tangential, or CD): restore a pre-staged QHostSpill cleanly once so
+                # resident screening never sees an unexpected QHostSpill.
+                from common import collectives as _coll
+                _v_cur = getattr(V_q, "values", V_q)
+                if _v_cur is not None and _coll.is_host_spill(_v_cur):
+                    import dataclasses as _dc
+                    _v_dev = _coll.restore_any_host_spill(_v_cur, consume=True)
+                    V_q = _dc.replace(V_q, values=_v_dev) if hasattr(V_q, "values") else _v_dev
+                    if hasattr(isdf, "V_qmunu"):
+                        isdf.V_qmunu = V_q
+        elif (qp_solver is not QPSolver.SELF_CONSISTENT
+              and do_screened
+              and uses_static_photon_response(config)):
+            from common import collectives as _coll
+            _v_cur = getattr(V_q, "values", V_q)
+            if _v_cur is not None and _coll.is_host_spill(_v_cur):
+                import dataclasses as _dc
+                _v_dev = _coll.restore_any_host_spill(_v_cur, consume=True)
+                V_q = _dc.replace(V_q, values=_v_dev) if hasattr(V_q, "values") else _v_dev
+                if hasattr(isdf, "V_qmunu"):
+                    isdf.V_qmunu = V_q
     except BaseException as _exc:
         _close_isdf_restart_sessions(isdf, error=_exc)
         raise

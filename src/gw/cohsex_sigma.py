@@ -4,7 +4,9 @@ from __future__ import annotations
 from ffi import _services
 _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
+import dataclasses
 from functools import lru_cache, partial
+import gc
 import math
 from typing import NamedTuple
 
@@ -210,23 +212,250 @@ def _subtract_interaction_program(consume: bool):
     return jax.jit(_sub, donate_argnums=(0,) if consume else ())
 
 
-def screened_minus_bare(W_q, V_q, *, consume_w: bool = False):
+def _is_host_interaction(interaction) -> bool:
+    """True when ``interaction`` (or its ``QirrOperator.values``) is host-staged."""
+    if interaction is None:
+        return False
+    from common.collectives import HostSpill, QHostSpill
+    val = interaction.values if hasattr(interaction, "values") else interaction
+    return isinstance(val, (QHostSpill, HostSpill)) or hasattr(val, "read_subtile_3d")
+
+
+@lru_cache(maxsize=16)
+def _squeeze_lead_3d_program(sharding_3d):
+    """Zero-copy squeeze ``(1, nq, mu, nu) -> (nq, mu, nu)`` donating the 4D input."""
+    return jax.jit(lambda a: a[0], donate_argnums=(0,), out_shardings=sharding_3d)
+
+
+@lru_cache(maxsize=32)
+def _slice_3d_subtile_program(mesh_xy: Mesh, S_mu: int, S_nu: int):
+    """Cached ``shard_map`` 2D local slicer for resident 3D ``(nq, mu, nu)`` arrays."""
+    sm, sn = int(S_mu), int(S_nu)
+    spec = P(None, "x", "y")
+
+    @jax.jit
+    def _slice(arr, rs, cs):
+        def _local(a, r0, c0):
+            r_sl = jax.lax.dynamic_slice_in_dim(a, r0, sm, axis=1)
+            return jax.lax.dynamic_slice_in_dim(r_sl, c0, sn, axis=2)
+        return jax.shard_map(
+            _local, mesh=mesh_xy, in_specs=(spec, P(), P()), out_specs=spec,
+            check_vma=False,
+        )(arr, rs, cs)
+
+    return _slice
+
+
+@lru_cache(maxsize=16)
+def _mask_w_load_1q_program(mesh_xy: Mesh):
+    """Mask ``w_load`` so only full-BZ rows belonging to wedge row ``iq`` are live (reads row 0)."""
+    @jax.jit
+    def _mask(row_a, lsrc_a, iq_):
+        def _cut(r, l, q):
+            keep = (r == q)[:, None]
+            return jnp.zeros_like(r), jnp.where(keep, l, jnp.int32(-1))
+        return jax.shard_map(
+            _cut, mesh=mesh_xy,
+            in_specs=(P(), P(None, "x"), P()),
+            out_specs=(P(), P(None, "x")),
+            check_vma=False,
+        )(row_a, lsrc_a, iq_)
+    return _mask
+
+
+@lru_cache(maxsize=16)
+def _pad_proj_faces_program(mesh_xy: Mesh, window, in_layout: str):
+    """Prepare ``(proj_xr_src, proj_yn_src)`` cut to ``window`` for explicit sub-tile gathers."""
+    from runtime.padding import pad_to_axis
+
+    xr_spec = P(None, None, None, "x") if in_layout == "axis" else P(None, "y", None, "x")
+    yn_spec = P(None, None, "y", None) if in_layout == "axis" else P(None, None, "y", "x")
+    out_sh = (NamedSharding(mesh_xy, xr_spec), NamedSharding(mesh_xy, yn_spec))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _prep(psi_mun, psi_nmu):
+        xr = (psi_mun if window is None else pad_to_axis(psi_mun, window, axis=3)).transpose(0, 3, 1, 2)
+        yn = (psi_nmu if window is None else pad_to_axis(psi_nmu, window, axis=1)).transpose(0, 2, 3, 1)
+        return xr, yn
+
+    return _prep
+
+
+class _QHostSpillStaticSource:
+    """Host-backed 2D sub-tile / 1-q reader wrapping a 3D :class:`QHostSpill`."""
+
+    def __init__(self, spill, mesh_xy: Mesh):
+        self.spill = spill
+        self.mesh_xy = mesh_xy
+        self.shape = tuple(int(s) for s in spill.shape)
+        self.dtype = np.dtype(spill.dtype)
+        self.active_q_indices = None
+
+    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
+        from common.collectives import stream_q_host_subtile_4d
+        sh_4d = NamedSharding(self.mesh_xy, P(None, None, "x", "y"))
+        arr_4d = stream_q_host_subtile_4d(
+            self.spill, int(rs), int(S_mu), int(cs), int(S_nu), sh_4d, consume=False,
+        )
+        return _squeeze_lead_3d_program(sharding_3d)(arr_4d)
+
+    def read_1q_3d(self, q: int, sharding_3d) -> jax.Array:
+        from common.collectives import slice_host_spill
+        del sharding_3d
+        return slice_host_spill(self.spill, int(q), int(q) + 1)
+
+
+class _HostSpillStaticSource:
+    """Host-backed 2D sub-tile / 1-q reader wrapping a 3D :class:`HostSpill`."""
+
+    def __init__(self, spill, mesh_xy: Mesh):
+        self.spill = spill
+        self.mesh_xy = mesh_xy
+        self.shape = tuple(int(s) for s in spill.shape)
+        self.dtype = np.dtype(spill.shards[0][1].dtype) if spill.shards else np.dtype(np.complex128)
+        self.active_q_indices = None
+
+    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
+        from common.collectives import HostSpill, restore_from_host
+        px, py = int(self.mesh_xy.shape["x"]), int(self.mesh_xy.shape["y"])
+        r0, r1 = int(rs), int(rs) + int(S_mu)
+        c0, c1 = int(cs), int(cs) + int(S_nu)
+        sub_shards = [
+            (dev, np.ascontiguousarray(np.asarray(buf)[:, r0:r1, c0:c1]))
+            for dev, buf in self.spill.shards
+        ]
+        return restore_from_host(HostSpill(
+            shape=(self.shape[0], px * int(S_mu), py * int(S_nu)),
+            sharding=sharding_3d,
+            shards=sub_shards,
+        ))
+
+    def read_1q_3d(self, q: int, sharding_3d) -> jax.Array:
+        from common.collectives import slice_host_spill
+        del sharding_3d
+        return slice_host_spill(self.spill, int(q), int(q) + 1)
+
+
+class _DeviceStaticSource:
+    """Device-backed 2D sub-tile / 1-q reader wrapping a resident 3D ``jax.Array``."""
+
+    def __init__(self, arr: jax.Array, mesh_xy: Mesh):
+        self.arr = arr
+        self.mesh_xy = mesh_xy
+        self.shape = tuple(int(s) for s in arr.shape)
+        self.dtype = np.dtype(arr.dtype)
+        self.active_q_indices = None
+
+    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
+        from common.collectives import device_put_process_local_cached
+        del sharding_3d
+        rep = NamedSharding(self.mesh_xy, P())
+        return _slice_3d_subtile_program(self.mesh_xy, int(S_mu), int(S_nu))(
+            self.arr,
+            device_put_process_local_cached(np.int32(rs), rep),
+            device_put_process_local_cached(np.int32(cs), rep),
+        )
+
+    def read_1q_3d(self, q: int, sharding_3d) -> jax.Array:
+        del sharding_3d
+        return self.arr[int(q):int(q) + 1]
+
+
+class _DiffStaticSource:
+    """On-the-fly ``W - V`` sub-tile / 1-q reader (never materializes full ``(Q, mu, mu)``)."""
+
+    def __init__(self, w_src, v_src):
+        self.w_src = w_src
+        self.v_src = v_src
+        self.shape = tuple(int(s) for s in w_src.shape)
+        self.dtype = np.dtype(np.complex128)
+        self.active_q_indices = None
+
+    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
+        w_t = v_t = None
+        try:
+            w_t = self.w_src.read_subtile_3d(rs, S_mu, cs, S_nu, sharding_3d)
+            v_t = self.v_src.read_subtile_3d(rs, S_mu, cs, S_nu, sharding_3d)
+            return _subtract_interaction_program(True)(w_t, v_t)
+        finally:
+            if isinstance(v_t, jax.Array) and not v_t.is_deleted():
+                v_t.delete()
+
+    def read_1q_3d(self, q: int, sharding_3d) -> jax.Array:
+        w_t = v_t = None
+        try:
+            w_t = self.w_src.read_1q_3d(q, sharding_3d)
+            v_t = self.v_src.read_1q_3d(q, sharding_3d)
+            return _subtract_interaction_program(True)(w_t, v_t)
+        finally:
+            if isinstance(v_t, jax.Array) and not v_t.is_deleted():
+                v_t.delete()
+
+
+def _as_static_subtile_source(val, mesh_xy: Mesh):
+    """Wrap a ``QHostSpill``, ``HostSpill``, resident ``jax.Array``, or virtual sub-tile reader."""
+    if hasattr(val, "read_subtile_3d"):
+        return val
+    from common.collectives import HostSpill, QHostSpill
+    if isinstance(val, QHostSpill):
+        return _QHostSpillStaticSource(val, mesh_xy)
+    if isinstance(val, HostSpill):
+        return _HostSpillStaticSource(val, mesh_xy)
+    return _DeviceStaticSource(val, mesh_xy)
+
+
+def _restrict_host_operator(V, W):
+    """Restrict whole-zone host-backed ``V`` onto ``W.full_rows`` without GPU materialization."""
+    if V.same_wedge(W):
+        return V
+    if not V.is_whole_zone():
+        raise ValueError("screened_minus_bare: only a whole-zone operator restricts onto another wedge")
+    from common.collectives import QHostSpill
+    rows = [int(r) for r in np.asarray(W.full_rows, dtype=np.int64).reshape(-1)]
+    if isinstance(V.values, QHostSpill):
+        view_spill = QHostSpill(
+            shape=(len(rows), int(V.values.shape[1]), int(V.values.shape[2])),
+            dtype=V.values.dtype,
+            sharding=V.values.sharding,
+            q_shards=[V.values.q_shards[r] for r in rows],
+        )
+        return dataclasses.replace(W, values=view_spill)
+    return V.restrict(W)
+
+
+def screened_minus_bare(W_q, V_q, *, consume_w: bool = False, mesh_xy: Mesh | None = None):
     """``W - V`` on W's wedge: V (a full-zone array or an operator on the same
     wedge) is read at the wedge rows, where its unfold is the identity.
 
     ``consume_w=True`` donates ``W_q``'s buffer in place when it does not alias
     ``V_q``; callers must not read ``W_q`` afterward (``V_q`` stays borrowed).
+    When either ``W_q`` or ``V_q`` is host-staged (``QHostSpill`` / virtual reader),
+    returns a lazy sub-tile difference source without materializing full ``(Q, mu, mu)``.
     """
     W = interaction_operator(W_q)
+    if _is_host_interaction(W_q) or _is_host_interaction(V_q):
+        V_op = _restrict_host_operator(interaction_operator(V_q), W)
+        mesh = mesh_xy
+        if mesh is None:
+            for obj in (W.values, V_op.values):
+                mesh = getattr(obj, "mesh_xy", None) or getattr(getattr(obj, "sharding", None), "mesh", None)
+                if mesh is not None:
+                    break
+        if mesh is None:
+            raise ValueError("screened_minus_bare: host-staged interaction requires mesh_xy")
+        return W.with_values(_DiffStaticSource(
+            _as_static_subtile_source(W.values, mesh),
+            _as_static_subtile_source(V_op.values, mesh),
+        ))
     V = interaction_operator(V_q).restrict(W)
     donate = bool(consume_w) and (W.values is not V.values)
     return W.with_values(_subtract_interaction_program(donate)(W.values, V.values))
 
 
-def _hole_interaction(W_q, V_q, *, consume_w: bool = False):
+def _hole_interaction(W_q, V_q, *, consume_w: bool = False, mesh_xy: Mesh | None = None):
     """The Coulomb hole's interaction: ``W - V``, or ``W`` itself when ``V_q`` is None
     (GN-PPM's invalid-pole static limit, whose ``W^c(0)`` is already ``W - V``)."""
-    return W_q if V_q is None else screened_minus_bare(W_q, V_q, consume_w=consume_w)
+    return W_q if V_q is None else screened_minus_bare(W_q, V_q, consume_w=consume_w, mesh_xy=mesh_xy)
 
 
 def interaction_operator(interaction):
@@ -457,10 +686,531 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
 
         static_nodes = {}
         static_compiled = {}
+        static_subtile_nodes = {}
+
+        def _choose_static_subtile_plan(interaction, eff_nb: int, sum_layout, *,
+                                        _force_subtile_2d: tuple[int, int] | None = None):
+            """Select a 2D ``(μ_b, ν_c)`` ``"axis"`` or 1D ``"face"`` static sub-tile plan.
+
+            Returns ``None`` only when neither row nor column orbit cuts exist (or
+            ``_force_subtile_2d=(1, 1)``), which triggers the exact 1-q streaming fallback.
+            """
+            from common.fft_helpers import kconv_backend, klead_unfold_scratch_bytes
+            from common.gpu_utils import device_budget_bytes
+            from ffi.fft import rocm_kbox_target
+            from lxkit import memory as _mem
+            from .greens_function_kernel import sigma_kconv_scratch, uses_device_conj_b
+            from .ppm_tau_kernel import (
+                plan_sigma_subtile_2d,
+                sigma_pass_bytes,
+                sigma_row_plan,
+            )
+            from .subtile_stream import orbit_cuts, select_subtile_2d_grid
+
+            kgrid_t = tuple(int(v) for v in kgrid)
+            nk_g = int(np.prod(kgrid_t))
+            n_par, _, n_mu_g, ns_g = _face_shape
+            nb_sig_g = int(eff_nb if band_extent is None else band_extent)
+            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            local_rows = max(1, n_mu_g // px)
+            local_cols = max(1, n_mu_g // py)
+            eff_fshape = (n_par, int(eff_nb), n_mu_g, ns_g)
+            g_tables = k_unfold_plan.unfold_load_tables()
+            w_tables = dataclasses.replace(
+                interaction, values=None, load=None, trs_rule="conj",
+            ).load_tables(mesh_xy)
+            n_w = int(w_tables.n_parent)
+            row_cuts = sorted(
+                set(orbit_cuts(g_tables.lsrc, px, ns_g)) & set(orbit_cuts(w_tables.lsrc, px, 1))
+            )
+            g_rsrc = getattr(g_tables, "rsrc", None)
+            w_rsrc = getattr(w_tables, "rsrc", None)
+            col_cuts = (
+                sorted(set(orbit_cuts(g_rsrc, py, ns_g)) & set(orbit_cuts(w_rsrc, py, 1)))
+                if (g_rsrc is not None and w_rsrc is not None) else []
+            )
+            if _force_subtile_2d is not None:
+                req_r, req_c = int(_force_subtile_2d[0]), int(_force_subtile_2d[1])
+                if req_r <= 1 and req_c <= 1:
+                    return None
+                lay = "face" if sum_layout == "face" else "axis"
+                return plan_sigma_subtile_2d(
+                    k_unfold_plan=k_unfold_plan,
+                    q_wedge=interaction,
+                    face_shape=eff_fshape,
+                    face_band_extent=(nb_full if band_extent is None else band_extent),
+                    mesh_xy=mesh_xy,
+                    kgrid=kgrid_t,
+                    target_row_slabs=min(local_rows, max(1, req_r)),
+                    target_col_slabs=(1 if lay == "face" else min(local_cols, max(1, req_c))),
+                    sum_layout=lay,
+                    subtile_psi=(lay == "axis"),
+                    static=True,
+                    row_cuts=row_cuts,
+                    col_cuts=col_cuts,
+                )
+
+            backend = kconv_backend(mesh_xy, kgrid_t)
+            use_fused_w = (backend == "mathdx")
+            stores_in_kern = (
+                backend == "mathdx"
+                or rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns_g) is not None
+            )
+            use_conj_b = uses_device_conj_b(mesh_xy)
+            f_bytes = (
+                2.0 * 16.0 * float(n_par) * float(nb_full) * float(ns_g) * float(n_mu_g)
+                / float(px * py)
+            )
+            budget = float(device_budget_bytes())
+            live = float(_mem.room(bucketed=False)) if _mem.run() else None
+            room = max(0.0, min(budget - f_bytes, live) if live is not None else (budget - f_bytes))
+            w_full_bytes = 16.0 * float(n_w) * float(n_mu_g) * float(n_mu_g) / float(px * py)
+
+            def _scratch_for(nu_val: int):
+                return lambda rows: (
+                    klead_unfold_scratch_bytes(kgrid_t, ns_g, int(rows) * int(nu_val), fused_w=True)
+                    if use_fused_w
+                    else sigma_kconv_scratch(
+                        kgrid=kgrid_t, ns=ns_g, rows=rows, n_right=int(nu_val), mesh=mesh_xy,
+                    )
+                )
+
+            if sum_layout != "face" and (len(row_cuts) >= 1 or len(col_cuts) >= 1) and room > 0.0:
+                rp_cache: dict[int, tuple[int, int]] = {}
+
+                def _need_est(est_sm: int, est_sn: int) -> float:
+                    rp = rp_cache.get(est_sn)
+                    if rp is None:
+                        r_e, w_e = sigma_row_plan(
+                            nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
+                            n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
+                            fused_w=use_fused_w, cuts=lambda: row_cuts, nu_override=est_sn,
+                        )
+                        rp = rp_cache[est_sn] = (int(r_e), len(w_e))
+                    r_est, p_est = rp
+                    pass_est = sigma_pass_bytes(
+                        nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
+                        n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
+                        R=r_est, passes=p_est, sum_layout="axis",
+                        stores_rows_in_kernel=stores_in_kern, fused_w=use_fused_w,
+                        conj_on_load=use_conj_b, local_rows_override=est_sm, nu_override=est_sn,
+                        scratch=_scratch_for(est_sn),
+                    )
+                    w_sub = (
+                        w_full_bytes
+                        * (float(est_sm) / float(local_rows))
+                        * (float(est_sn) / float(local_cols))
+                    )
+                    return w_sub + float(pass_est["new"])
+
+                def _verify_act(cand) -> float:
+                    pass_act = sigma_pass_bytes(
+                        nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
+                        n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
+                        R=cand.R, passes=cand.W_max, sum_layout="axis",
+                        stores_rows_in_kernel=stores_in_kern, fused_w=use_fused_w,
+                        conj_on_load=use_conj_b,
+                        local_rows_override=cand.S_rows, nu_override=cand.S_cols,
+                        scratch=_scratch_for(cand.S_cols),
+                    )
+                    w_sub = (
+                        w_full_bytes
+                        * (float(cand.S_rows) / float(local_rows))
+                        * (float(cand.S_cols) / float(local_cols))
+                    )
+                    return w_sub + float(pass_act["new"])
+
+                chosen = select_subtile_2d_grid(
+                    local_rows,
+                    local_cols,
+                    need_bytes_fn=_need_est,
+                    room_bytes=room,
+                    safety=0.90,
+                    max_slabs=32,
+                    max_row_slabs=len(row_cuts) + 1,
+                    max_col_slabs=len(col_cuts) + 1,
+                    build_fn=lambda n_mu, n_nu: plan_sigma_subtile_2d(
+                        k_unfold_plan=k_unfold_plan,
+                        q_wedge=interaction,
+                        face_shape=eff_fshape,
+                        face_band_extent=(nb_full if band_extent is None else band_extent),
+                        mesh_xy=mesh_xy,
+                        kgrid=kgrid_t,
+                        target_row_slabs=n_mu,
+                        target_col_slabs=n_nu,
+                        sum_layout="axis",
+                        subtile_psi=True,
+                        static=True,
+                        row_cuts=row_cuts,
+                        col_cuts=col_cuts,
+                    ),
+                    verify_need_fn=_verify_act,
+                )
+                if chosen is not None:
+                    return chosen
+
+            if len(row_cuts) >= 1:
+                r_1d, w_1d = sigma_row_plan(
+                    nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
+                    n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
+                    fused_w=use_fused_w, cuts=lambda: row_cuts,
+                )
+                pass_face = sigma_pass_bytes(
+                    nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
+                    n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
+                    R=r_1d, passes=len(w_1d), sum_layout="face",
+                    stores_rows_in_kernel=stores_in_kern, fused_w=use_fused_w,
+                    conj_on_load=False, scratch=_scratch_for(local_cols),
+                )
+                avail = 0.90 * room - float(pass_face["new"])
+                target_k = (
+                    min(32, len(row_cuts) + 1) if avail <= 0.0
+                    else min(32, len(row_cuts) + 1, max(2, int(math.ceil(w_full_bytes / avail))))
+                )
+                cand_face = plan_sigma_subtile_2d(
+                    k_unfold_plan=k_unfold_plan,
+                    q_wedge=interaction,
+                    face_shape=eff_fshape,
+                    face_band_extent=(nb_full if band_extent is None else band_extent),
+                    mesh_xy=mesh_xy,
+                    kgrid=kgrid_t,
+                    target_row_slabs=target_k,
+                    target_col_slabs=1,
+                    sum_layout="face",
+                    subtile_psi=False,
+                    static=True,
+                    row_cuts=row_cuts,
+                )
+                if cand_face is not None:
+                    return cand_face
+            return None
+
+        @lru_cache(maxsize=16)
+        def _finalize_parent_program(nb_fin: int | None):
+            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            if nb_fin is None:
+                @jax.jit
+                def _fin(parent_rows, pref, _diag):
+                    return pref * unfold_file_wedge_band_operator(
+                        _sym, parent_rows, trs_rule="transpose")
+                return _fin
+            can_shard = (nb_fin % px == 0 and nb_fin % py == 0)
+            out_sh = NamedSharding(
+                mesh_xy, P(None, "x", "y") if can_shard else P(None, None, None))
+
+            @partial(jax.jit, out_shardings=out_sh)
+            def _fin(parent_rows, pref, diag_kn):
+                out = pref * unfold_file_wedge_band_operator(
+                    _sym, parent_rows, trs_rule="transpose")
+                out = out[:, :nb_fin, :nb_fin]
+                if can_shard:
+                    out = jax.lax.with_sharding_constraint(out, out_sh)
+                    return _add_diag_head_kernel(mesh_xy, True)(out, diag_kn)
+                idx = jnp.arange(nb_fin)
+                return out.at[:, idx, idx].add(diag_kn.astype(out.dtype))
+            return _fin
+
+        def _get_subtile_parent_node(chosen_sum_layout, q_wedge_obj, eff_nb: int,
+                                     pole_slab_spec, *, has_col_spec: bool):
+            key = (
+                chosen_sum_layout,
+                q_wedge_obj.wedge_key(),
+                int(eff_nb),
+                pole_slab_spec,
+                bool(has_col_spec),
+            )
+            node = static_subtile_nodes.get(key)
+            if node is None:
+                eff_fshape = (_face_shape[0], int(eff_nb), _face_shape[2], _face_shape[3])
+                kernel = _get_sigma_kij_kernel(
+                    mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
+                    face_shape=eff_fshape,
+                    face_band_extent=(nb_full if band_extent is None else band_extent),
+                    k_unfold_plan=k_unfold_plan, q_wedge=q_wedge_obj, static=True,
+                    sum_layout=chosen_sum_layout,
+                    pole_slab_spec=pole_slab_spec,
+                )
+                from distrib_la import cuda_lhs_jit
+                _sjit = (partial(cuda_lhs_jit, mesh_xy)
+                         if chosen_sum_layout == "face" else jax.jit)
+                if pole_slab_spec is None:
+                    @_sjit
+                    def _node(operands, weights, w_tile, w_load, g_load_a):
+                        zero = jnp.zeros((), jnp.float64)
+                        return kernel(
+                            *operands, jnp.zeros(weights.shape, jnp.float64), weights,
+                            zero, zero, w_tile, None, w_load, g_load_a)
+                elif has_col_spec:
+                    @_sjit
+                    def _node(operands, weights, w_tile, w_load, g_load_a, slab_win, col_spec):
+                        zero = jnp.zeros((), jnp.float64)
+                        return kernel(
+                            *operands, jnp.zeros(weights.shape, jnp.float64), weights,
+                            zero, zero, w_tile, None, w_load, g_load_a,
+                            slab_windows=slab_win, col_spec=col_spec)
+                else:
+                    @_sjit
+                    def _node(operands, weights, w_tile, w_load, g_load_a, slab_win):
+                        zero = jnp.zeros((), jnp.float64)
+                        return kernel(
+                            *operands, jnp.zeros(weights.shape, jnp.float64), weights,
+                            zero, zero, w_tile, None, w_load, g_load_a,
+                            slab_windows=slab_win, col_spec=None)
+                node = static_subtile_nodes[key] = _node
+            return node
+
+        def _parent_sigma_host_batch(wfns, entries, interaction, g_load, *,
+                                     sum_layout=None, nb_sum=None,
+                                     _force_subtile_2d: tuple[int, int] | None = None):
+            """Evaluate one or more static weight sets against a host-staged interaction.
+
+            Streams ``(μ_b, ν_c)`` 2D sub-tiles (``"axis"`` or 1D row-slab ``"face"``) or
+            falls back to exact 1-q streaming when no orbit cuts exist — full ``(Q, μ, μ)``
+            is NEVER materialized on GPU.
+            """
+            from .ppm_tau_kernel import sigma_pass_price
+            from .subtile_stream import (
+                gather_col_slab_program,
+                gather_row_slab_program,
+                prepare_green_operands,
+            )
+            from .wavefunction_bundle import parent_sigma_operands
+
+            eff_nb = nb_full if nb_sum is None else int(nb_sum)
+            w_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+            src = _as_static_subtile_source(interaction.values, mesh_xy)
+            plan_2d = _choose_static_subtile_plan(
+                interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
+            )
+            g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
+            sliced = None
+            if eff_nb < nb_full:
+                sliced = _slice_green_faces_program(mesh_xy, nb_full, eff_nb)(g_mun, g_nmu)
+                g_mun, g_nmu = sliced
+
+            n_entries = len(entries)
+            totals: list[jax.Array | None] = [None] * n_entries
+            try:
+                if plan_2d is not None:
+                    has_col = (plan_2d.n_col_slabs > 1)
+                    node = _get_subtile_parent_node(
+                        plan_2d.sum_layout, interaction, eff_nb, plan_2d.spec,
+                        has_col_spec=has_col,
+                    )
+                    if plan_2d.is_2d_axis:
+                        _ns = int(_face_shape[3])
+                        _carrier = wfns.green_parent
+                        _proj_nb = int(nb_full if window is None else window.carrier)
+                        _proj_logical = int(nb_full if window is None else window.logical)
+                        _shared_proj = (
+                            _carrier is not None
+                            and getattr(_carrier, "green_left", None) is None
+                            and getattr(_carrier, "green_right", None) is None
+                            and eff_nb >= _proj_logical
+                        )
+                        _in_layout = getattr(wfns, "layout", "face")
+                        proj_xr_src = proj_yn_src = None
+                        try:
+                            if _shared_proj:
+                                col_gather = gather_col_slab_program(
+                                    mesh_xy, plan_2d.S_cols, _ns, has_proj=True,
+                                    proj_nb=_proj_nb, proj_logical=_proj_logical,
+                                    input_layout=_in_layout)
+                                row_gather = gather_row_slab_program(
+                                    mesh_xy, plan_2d.S_rows, _ns, has_proj=True,
+                                    proj_nb=_proj_nb, proj_logical=_proj_logical,
+                                    input_layout=_in_layout)
+                            else:
+                                proj_xr_src, proj_yn_src = _pad_proj_faces_program(
+                                    mesh_xy, window, _in_layout,
+                                )(_carrier.psi_mun, _carrier.psi_nmu)
+                                _p_kind_r = "axis" if _in_layout == "axis" else "xr"
+                                _p_kind_c = "axis" if _in_layout == "axis" else "yn"
+                                col_gather = gather_col_slab_program(
+                                    mesh_xy, plan_2d.S_cols, _ns, has_proj=True,
+                                    proj_nb=None, input_layout=_in_layout,
+                                    proj_sharding_kind=_p_kind_c)
+                                row_gather = gather_row_slab_program(
+                                    mesh_xy, plan_2d.S_rows, _ns, has_proj=True,
+                                    proj_nb=None, input_layout=_in_layout,
+                                    proj_sharding_kind=_p_kind_r)
+
+                            for c_idx in range(plan_2d.n_col_slabs):
+                                cs = int(plan_2d.col_starts[c_idx])
+                                clo, chi = (int(v) for v in plan_2d.col_spans[c_idx])
+                                cs_d = device_put_process_local_cached(np.int32(cs), _rep_sh)
+                                clo_d = device_put_process_local_cached(np.int32(clo), _rep_sh)
+                                chi_d = device_put_process_local_cached(np.int32(chi), _rep_sh)
+                                if _shared_proj:
+                                    psi_right_c, proj_right_c = col_gather(g_nmu, cs_d, clo_d, chi_d)
+                                else:
+                                    psi_right_c, proj_right_c = col_gather(
+                                        g_nmu, proj_yn_src, cs_d, clo_d, chi_d)
+                                col_spec_dev = (
+                                    device_put_process_local(
+                                        np.asarray([cs, clo, chi], dtype=np.int32), _rep_sh)
+                                    if has_col else None
+                                )
+                                try:
+                                    for b_idx in range(plan_2d.n_row_slabs):
+                                        rs = int(plan_2d.row_starts[b_idx])
+                                        rs_d = device_put_process_local_cached(np.int32(rs), _rep_sh)
+                                        if _shared_proj:
+                                            psi_left_b, proj_left_b = row_gather(g_mun, rs_d)
+                                        else:
+                                            psi_left_b, proj_left_b = row_gather(
+                                                g_mun, proj_xr_src, rs_d)
+                                        w_bc = None
+                                        slab_win_dev = device_put_process_local(
+                                            plan_2d.row_windows[b_idx], _rep_sh)
+                                        try:
+                                            w_bc = src.read_subtile_3d(
+                                                rs, plan_2d.S_rows, cs, plan_2d.S_cols, w_sh)
+                                            ops_bc = (psi_left_b, psi_right_c, proj_left_b, proj_right_c)
+                                            for ei, (w_dev, _p, _nf, _dg) in enumerate(entries):
+                                                if has_col:
+                                                    part = node(
+                                                        ops_bc, w_dev, w_bc, interaction.load,
+                                                        g_load, slab_win_dev, col_spec_dev)
+                                                else:
+                                                    part = node(
+                                                        ops_bc, w_dev, w_bc, interaction.load,
+                                                        g_load, slab_win_dev)
+                                                totals[ei] = part if totals[ei] is None else (totals[ei] + part)
+                                            jax.block_until_ready(totals)
+                                        finally:
+                                            for _arr in (w_bc, psi_left_b, proj_left_b):
+                                                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                                    _arr.delete()
+                                            del w_bc, psi_left_b, proj_left_b, slab_win_dev
+                                finally:
+                                    for _arr in (psi_right_c, proj_right_c):
+                                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                            _arr.delete()
+                                    del psi_right_c, proj_right_c, col_spec_dev
+                                gc.collect()
+                        finally:
+                            for _src_arr in (proj_xr_src, proj_yn_src):
+                                if isinstance(_src_arr, jax.Array) and not _src_arr.is_deleted():
+                                    _src_arr.delete()
+                    else:
+                        # 1D row-slab "face" fallback: borrow canonical faces, stream S_rows strips of W.
+                        proj_l, proj_r = _windowed_eager(proj_nmu, proj_mun)
+                        from .subtile_stream import green_operand_program
+                        proj_l_ax, proj_r_ax = green_operand_program(mesh_xy, "face")(
+                            g_mun, g_nmu, proj_l, proj_r)
+                        ops_face = (g_mun, g_nmu, proj_l_ax, proj_r_ax)
+                        try:
+                            for b_idx in range(plan_2d.n_row_slabs):
+                                rs = int(plan_2d.row_starts[b_idx])
+                                slab_win_dev = device_put_process_local(
+                                    plan_2d.row_windows[b_idx], _rep_sh)
+                                w_b = None
+                                try:
+                                    w_b = src.read_subtile_3d(
+                                        rs, plan_2d.S_rows, 0, plan_2d.S_cols, w_sh)
+                                    for ei, (w_dev, _p, _nf, _dg) in enumerate(entries):
+                                        part = node(
+                                            ops_face, w_dev, w_b, interaction.load,
+                                            g_load, slab_win_dev)
+                                        totals[ei] = part if totals[ei] is None else (totals[ei] + part)
+                                    jax.block_until_ready(totals)
+                                finally:
+                                    if isinstance(w_b, jax.Array) and not w_b.is_deleted():
+                                        w_b.delete()
+                                    del w_b, slab_win_dev
+                        finally:
+                            for _arr in (proj_l_ax, proj_r_ax):
+                                if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
+                                        and _arr is not proj_nmu and _arr is not proj_mun):
+                                    _arr.delete()
+                            gc.collect()
+                else:
+                    # 1-q streaming fallback (e.g. indivisible single orbit with zero row/col cuts).
+                    n_w_tot = int(interaction.n_wedge)
+                    active_qs = getattr(src, "active_q_indices", None)
+                    q_list = list(range(n_w_tot)) if active_qs is None else [int(q) for q in active_qs]
+                    q_wedge_1q = dataclasses.replace(
+                        interaction,
+                        values=None,
+                        load=None,
+                        irr_idx=np.zeros(int(interaction.irr_idx.shape[0]), dtype=np.int32),
+                        q_irr_frac=np.asarray(interaction.q_irr_frac[:1]),
+                        full_rows=np.asarray(interaction.full_rows[:1], dtype=np.int32),
+                        trs_rule="conj",
+                    )
+                    mask_1q_fn = _mask_w_load_1q_program(mesh_xy)
+                    faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
+                    chosen_lay = "face" if sum_layout == "face" else None
+
+                    def _build_1q(lay_choice, prepared_ops):
+                        nd = _get_subtile_parent_node(
+                            lay_choice, q_wedge_1q, eff_nb, None, has_col_spec=False)
+                        eff_fshape = (_face_shape[0], int(eff_nb), _face_shape[2], _face_shape[3])
+                        kern = _get_sigma_kij_kernel(
+                            mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
+                            face_shape=eff_fshape,
+                            face_band_extent=(nb_full if band_extent is None else band_extent),
+                            k_unfold_plan=k_unfold_plan, q_wedge=q_wedge_1q, static=True,
+                            sum_layout=lay_choice)
+                        w_abs = jax.ShapeDtypeStruct(
+                            (1, _face_shape[2], _face_shape[2]), jnp.complex128, sharding=w_sh)
+                        w_dev0 = entries[0][0]
+                        compiled_1q = nd.lower(
+                            prepared_ops, w_dev0, w_abs, interaction.load, g_load,
+                        ).compile()
+                        return compiled_1q, [compiled_1q], int(sigma_pass_price(kern)["scratch"])
+
+                    _, prepared_1q, compiled_1q = prepare_green_operands(
+                        faces, mesh_xy, _build_1q, label="Sigma_1q",
+                        _force_layout=chosen_lay,
+                    )
+                    try:
+                        for q_idx in q_list:
+                            iq_d = device_put_process_local_cached(np.int32(q_idx), _rep_sh)
+                            row_1q, lsrc_1q = mask_1q_fn(interaction.load.row, interaction.load.lsrc, iq_d)
+                            w_load_iq = interaction.load._replace(row=row_1q, lsrc=lsrc_1q)
+                            w_1q = None
+                            try:
+                                w_1q = src.read_1q_3d(q_idx, w_sh)
+                                for ei, (w_dev, _p, _nf, _dg) in enumerate(entries):
+                                    part = compiled_1q(prepared_1q, w_dev, w_1q, w_load_iq, g_load)
+                                    totals[ei] = part if totals[ei] is None else (totals[ei] + part)
+                                jax.block_until_ready(totals)
+                            finally:
+                                if isinstance(w_1q, jax.Array) and not w_1q.is_deleted():
+                                    w_1q.delete()
+                                del w_1q, w_load_iq, row_1q, lsrc_1q
+                    finally:
+                        for _arr in prepared_1q:
+                            if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
+                                    and _arr is not g_mun and _arr is not g_nmu
+                                    and _arr is not proj_nmu and _arr is not proj_mun):
+                                _arr.delete()
+                        del prepared_1q
+                    if not q_list:
+                        nb_sig_g = int(nb_full if band_extent is None else band_extent)
+                        z_par = device_put_process_local(
+                            np.zeros((int(_face_shape[0]), nb_sig_g, nb_sig_g), dtype=np.complex128),
+                            NamedSharding(mesh_xy, P(None, "x", "y")),
+                        )
+                        totals = [z_par] * n_entries
+            finally:
+                if sliced is not None:
+                    for arr in sliced:
+                        if isinstance(arr, jax.Array) and not arr.is_deleted():
+                            arr.delete()
+                    del sliced
+
+            outs = []
+            for tot, (_w_dev, pref_v, nb_fin, diag_dev) in zip(totals, entries):
+                pref_d = device_put_process_local_cached(np.float64(pref_v), _rep_sh)
+                outs.append(_finalize_parent_program(nb_fin)(tot, pref_d, diag_dev))
+            return outs
 
         def _parent_sigma(wfns, weights, interaction, prefactor, g_load, *,
                           finalize_nb=None, head_diag=None, green_cache=None,
-                          sum_layout=None, nb_sum=None):
+                          sum_layout=None, nb_sum=None, _force_subtile_2d=None):
             """One admitted static node, sharing the dynamic sum-band layout chooser."""
             from .wavefunction_bundle import parent_sigma_operands
             from .ppm_tau_kernel import sigma_pass_price
@@ -477,6 +1227,17 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     NamedSharding(mesh_xy, P(None, None)))
             else:
                 diag_dev = _prepare_diag_head(head_diag, nk_tot=_nk_full, mesh_xy=mesh_xy)
+
+            if _is_host_interaction(interaction):
+                return _parent_sigma_host_batch(
+                    wfns,
+                    [(weights, float(prefactor), nb_fin, diag_dev)],
+                    interaction,
+                    g_load,
+                    sum_layout=sum_layout,
+                    nb_sum=eff_nb,
+                    _force_subtile_2d=_force_subtile_2d,
+                )[0]
 
             def build(chosen_sum_layout, prepared):
                 key = (chosen_sum_layout, interaction.wedge_key(), nb_fin, eff_nb)
@@ -593,7 +1354,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             return device_put_process_local_cached(mask, _rep_sh)
 
         def warmed_sx(wfns, Gij, W_q, *, finalize_nb=None, head_diag=None,
-                      green_cache=None, sum_layout=None):
+                      green_cache=None, sum_layout=None, _force_subtile_2d=None):
             W, g_load = _with_tables(interaction_operator(W_q))
             parent_w = _occupied_weights_host(wfns, Gij)
             nb_sum = None
@@ -606,18 +1367,42 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             return _parent_sigma(wfns, weights, W, 1.0, g_load,
                                  finalize_nb=finalize_nb, head_diag=head_diag,
                                  green_cache=green_cache, sum_layout=sum_layout,
-                                 nb_sum=nb_sum)
+                                 nb_sum=nb_sum, _force_subtile_2d=_force_subtile_2d)
 
         def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, finalize_nb=None, head_diag=None,
-                       green_cache=None, consume_w: bool = False, sum_layout=None):
+                       green_cache=None, consume_w: bool = False, sum_layout=None,
+                       _force_subtile_2d=None):
             W, g_load = _with_tables(interaction_operator(W_q))
             return _parent_sigma(wfns, coh_weights(wfns, ri_bands=ri_bands),
-                                 _hole_interaction(W, V_q, consume_w=consume_w), -0.5, g_load,
+                                 _hole_interaction(W, V_q, consume_w=consume_w, mesh_xy=mesh_xy),
+                                 -0.5, g_load,
                                  finalize_nb=finalize_nb, head_diag=head_diag,
-                                 green_cache=green_cache, sum_layout=sum_layout)
+                                 green_cache=green_cache, sum_layout=sum_layout,
+                                 _force_subtile_2d=_force_subtile_2d)
+
+        def warmed_static_host_batch(wfns, Gij, W_q, *, include_sx: bool = True,
+                                     coh_brackets=None, sum_layout=None,
+                                     _force_subtile_2d=None):
+            """Single-sweep host-streamed evaluation of SX and/or COH brackets on ``W_q``."""
+            W, g_load = _with_tables(interaction_operator(W_q))
+            empty_diag = device_put_process_local_cached(np.empty((0, 0), np.complex128), _rep_sh)
+            entries = []
+            if include_sx:
+                w_sx = device_put_process_local(_occupied_weights_host(wfns, Gij), _rep_sh)
+                entries.append((w_sx, 1.0, None, empty_diag))
+            if coh_brackets is not None:
+                for br in coh_brackets:
+                    w_coh = coh_weights(wfns, ri_bands=br)
+                    entries.append((w_coh, -0.5, None, empty_diag))
+            return _parent_sigma_host_batch(
+                wfns, entries, W, g_load,
+                sum_layout=sum_layout, nb_sum=nb_full,
+                _force_subtile_2d=_force_subtile_2d,
+            )
 
         warmed_sx._supports_fused_finalize = True
         warmed_coh._supports_fused_finalize = True
+        warmed_sx._host_batch = warmed_static_host_batch
         return warmed_sx, warmed_coh
 
     # Full-k faces (no parent plan): the face Green and the static convolution.
@@ -661,13 +1446,61 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
     # The interaction's wedge kconv call is built before the jit traces (see
     # StaticConvolution.warmed); W - V unfolds by W's tables, so one kconv call
     # serves COH.
-    def warmed_sx(wfns, Gij, W_q, *, green_cache=None, sum_layout=None):
-        del green_cache, sum_layout
+    def _fullk_1q_eval(op, run_fn):
+        """1-q streaming fallback for full-k face callers passed a host-staged interaction."""
+        from common.collectives import device_put_process_local_cached
+        w_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+        src = _as_static_subtile_source(op.values, mesh_xy)
+        n_w_tot = int(op.n_wedge)
+        active_qs = getattr(src, "active_q_indices", None)
+        q_list = list(range(n_w_tot)) if active_qs is None else [int(q) for q in active_qs]
+        op_with_load = op.with_load(mesh_xy)
+        q_wedge_1q = dataclasses.replace(
+            op,
+            values=None,
+            load=None,
+            irr_idx=np.zeros(int(op.irr_idx.shape[0]), dtype=np.int32),
+            q_irr_frac=np.asarray(op.q_irr_frac[:1]),
+            full_rows=np.asarray(op.full_rows[:1], dtype=np.int32),
+            trs_rule="conj",
+        )
+        wedge_kconv(mesh_xy, kgrid, q_wedge_1q)
+        mask_1q_fn = _mask_w_load_1q_program(mesh_xy)
+        total = None
+        for q_idx in q_list:
+            iq_d = device_put_process_local_cached(np.int32(q_idx), _rep_sh)
+            row_1q, lsrc_1q = mask_1q_fn(op_with_load.load.row, op_with_load.load.lsrc, iq_d)
+            w_load_iq = op_with_load.load._replace(row=row_1q, lsrc=lsrc_1q)
+            w_1q = None
+            try:
+                w_1q = src.read_1q_3d(q_idx, w_sh)
+                op_1q = dataclasses.replace(q_wedge_1q, values=w_1q, load=w_load_iq)
+                part = run_fn(op_1q)
+                total = part if total is None else (total + part)
+                jax.block_until_ready(total)
+            finally:
+                if isinstance(w_1q, jax.Array) and not w_1q.is_deleted():
+                    w_1q.delete()
+                del w_1q, w_load_iq, row_1q, lsrc_1q
+        if total is None:
+            from common.collectives import device_put_process_local
+            nb_out = int(nb_full if band_extent is None else band_extent)
+            total = device_put_process_local(
+                np.zeros((nk, nb_out, nb_out), dtype=np.complex128),
+                NamedSharding(mesh_xy, P(None, "x", "y")),
+            )
+        return total
+
+    def warmed_sx(wfns, Gij, W_q, *, green_cache=None, sum_layout=None, _force_subtile_2d=None):
+        del green_cache, sum_layout, _force_subtile_2d
+        if _is_host_interaction(W_q):
+            op = interaction_operator(W_q)
+            return _fullk_1q_eval(op, lambda op_1q: sigma_sx(wfns, Gij, op_1q))
         return sigma_sx(wfns, Gij, _convolve.warmed(W_q))
 
     def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, green_cache=None,
-                   consume_w: bool = False, sum_layout=None):
-        del green_cache, consume_w, sum_layout
+                   consume_w: bool = False, sum_layout=None, _force_subtile_2d=None):
+        del green_cache, consume_w, sum_layout, _force_subtile_2d
         s = wfns.slices
         bands = (s.sigma_sum if ri_bands is None
                  else slice(int(ri_bands[0]), int(ri_bands[1])))
@@ -676,6 +1509,9 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         hi_i = max(lo_i, min(nb_e, nb_e if bands.stop is None else int(bands.stop)))
         lo = device_put_process_local_cached(np.int32(lo_i), _rep_sh)
         hi = device_put_process_local_cached(np.int32(hi_i), _rep_sh)
+        if _is_host_interaction(W_q) or _is_host_interaction(V_q):
+            op = _hole_interaction(interaction_operator(W_q), V_q, mesh_xy=mesh_xy)
+            return _fullk_1q_eval(op, lambda op_1q: sigma_coh(wfns, op_1q, None, lo, hi))
         return sigma_coh(wfns, _convolve.warmed(W_q), V_q, lo, hi)
 
     return warmed_sx, warmed_coh
@@ -877,6 +1713,7 @@ def compute_cohsex_sigma(
     bispinor_v_q_path=None,
     mu_bases=None,
     occupation_state=None,
+    _force_subtile_2d: tuple[int, int] | None = None,
 ) -> dict:
     """Evaluate static COHSEX self-energy components.
 
@@ -937,9 +1774,9 @@ def compute_cohsex_sigma(
             coh_diag = (None if (static_head_terms is None or not do_screened)
                         else static_head_terms.sigma_coh_diag)
             sig_sx = sigma_sx_k(wfns, occ, W_q, finalize_nb=nb_sigma, head_diag=sx_diag,
-                                green_cache=green_cache)
+                                green_cache=green_cache, _force_subtile_2d=_force_subtile_2d)
             sig_coh = sigma_coh_k(wfns, W_q, V_q, finalize_nb=nb_sigma, head_diag=coh_diag,
-                                  green_cache=green_cache)
+                                  green_cache=green_cache, _force_subtile_2d=_force_subtile_2d)
         else:
             sig_sx  = sigma_sx_k(wfns, occ, W_q)
             sig_coh = sigma_coh_k(wfns, W_q, V_q)
@@ -958,7 +1795,7 @@ def compute_cohsex_sigma(
             if fused:
                 x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
                 sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
-                                   green_cache=green_cache)
+                                   green_cache=green_cache, _force_subtile_2d=_force_subtile_2d)
             else:
                 sig_x = sigma_sx_k(wfns, occ, V_q)
                 sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
@@ -1009,26 +1846,13 @@ def compute_sigma_x(
     mu_bases=None,
     occupation_state=None,
     return_transverse: bool = False,
+    _force_subtile_2d: tuple[int, int] | None = None,
 ):
     """Bare-exchange-only path for modes without static screening.
 
-    Skips the screened SX/COH kernels entirely — used by callers that
-    don't need them (X_ONLY mode, and PPM modes via the dispatcher,
-    which gets its dynamic Σ_c straight from
-    :mod:`gw.ppm_pipeline`).  Each kernel is the same jit'd primitive
-    used by :func:`compute_cohsex_sigma`, just called from a Python
-    entry that won't ever invoke ``sigma_sx_k(W_q)`` or
-    ``sigma_coh_k(W_q, V_q)`` and so saves two flat-q convolutions per
-    call (≈ the ``W_q`` cost on each, roughly half the cohsex_sigma
-    wall on dense band manifolds).
-
-    Bispinor: identical to ``compute_cohsex_sigma``'s ``compute_bare_x``
-    branch — Σ^B is added to ``sig_x`` when both ``wfns_transverse``
-    and ``bispinor_v_q_path`` are supplied.
-
-    ``occupation_state`` carries the same contract as in
-    :func:`compute_cohsex_sigma`: ``None`` is insulating and bit-exact,
-    a state puts ``diag(f)`` into Σ_X.
+    Accepts ``V_q`` as either a resident ``jax.Array`` / ``QirrOperator`` or a
+    host-staged ``QHostSpill`` (or ``QirrOperator(values=QHostSpill)``), automatically
+    streaming 2D ``(μ_b, ν_c)`` sub-tiles without ever materializing full ``(Q, μ, μ)``.
     """
     sigma_sx_k, _ = _make_cohsex_kernels(
         mesh_xy, meta.kgrid, int(meta.nk_tot), **_face_kwargs(wfns))
@@ -1038,7 +1862,10 @@ def compute_sigma_x(
     from common.timing import stage_wait
     if fused:
         x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
-        sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag)
+        sig_x = sigma_sx_k(
+            wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
+            _force_subtile_2d=_force_subtile_2d,
+        )
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
     else:
         sig_x = sigma_sx_k(wfns, occ, V_q)

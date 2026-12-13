@@ -1260,8 +1260,10 @@ def _build_charge_moment_kernel(
                 sel_q_idx = jnp.asarray(sel_q_idx_np)
                 neg_q_idx = jnp.asarray(neg_q_idx_np)
 
+                b_idx_tbl = jax.lax.optimization_barrier(jnp.arange(4, dtype=jnp.int32))
+
                 def step_b(acc_q, b_in):
-                    b_idx, wu_b = jax.lax.optimization_barrier(b_in)
+                    acc_q, (b_idx, wu_b) = jax.lax.optimization_barrier((acc_q, b_in))
                     Gu_b = build_parent(wu_b, True).G
                     n_p = p_cnt[b_idx]
 
@@ -1286,7 +1288,7 @@ def _build_charge_moment_kernel(
                     return acc_q, None
 
                 out, _ = jax.lax.scan(
-                    step_b, acc_init, (jnp.arange(4, dtype=jnp.int32), wu_stack), unroll=1)
+                    step_b, acc_init, (b_idx_tbl, wu_stack), unroll=1)
                 return jax.lax.with_sharding_constraint(out, selected_shard)
 
             # Fallback R-space accumulator path (CPU / ROCm / XLA): 1 kconv trace + 1 batched FFT.
@@ -1294,8 +1296,10 @@ def _build_charge_moment_kernel(
                 jnp.zeros((n_out, nk, px * R, n_rmu), dtype=jnp.complex128),
                 selected_shard)
 
+            b_idx_tbl = jax.lax.optimization_barrier(jnp.arange(4, dtype=jnp.int32))
+
             def step_b(acc_r, b_in):
-                b_idx, wu_b = jax.lax.optimization_barrier(b_in)
+                acc_r, (b_idx, wu_b) = jax.lax.optimization_barrier((acc_r, b_in))
                 Gu_b = build_parent(wu_b, True).G
                 n_p = p_cnt[b_idx]
 
@@ -1311,7 +1315,7 @@ def _build_charge_moment_kernel(
                 return acc_r, None
 
             acc_r, _ = jax.lax.scan(
-                step_b, acc_init, (jnp.arange(4, dtype=jnp.int32), wu_stack), unroll=1)
+                step_b, acc_init, (b_idx_tbl, wu_stack), unroll=1)
             even_r = (2.0 * jnp.real(acc_r[:2])).astype(jnp.complex128)
             combined_r = jnp.concatenate((even_r, acc_r[2:]), axis=0) if ordered else even_r
             combined_q = jnp.swapaxes(

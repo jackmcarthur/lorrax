@@ -680,14 +680,19 @@ def test_w27c_class8_slab_io_dvs_large_read_warning(monkeypatch, caplog):
 
 
 def test_w27c_cuda_lhs_scan_indices_avoid_hlo_evaluator_opt_barrier():
-    """Never wrap integer scan/loop indices in optimization_barrier under cuda_lhs_jit.
+    """Verify the principled R82 + HloEvaluator-safe optimization_barrier contract.
 
-    XLA GPU's HloEvaluator does not implement opt-barrier; wrapping constant-sliced
-    scan indices (hg, beta, index) triggers UNIMPLEMENTED on CUDA bispinor/metal compiles.
+    XLA GPU's HloEvaluator does not implement opt-barrier; scanning a bare constant
+    jnp.arange(...) with an inner opt-barrier triggers UNIMPLEMENTED on CUDA small-loop
+    passes. Every audited scan wraps its outer schedule table in optimization_barrier(...)
+    before lax.scan AND retains an inner R82 optimization_barrier inside the loop body.
     """
     import inspect
+    from common import contract_bands
+    from distrib_la import _panel_matmul
+    from gw import ppm_tau_kernel, response_bank, w_isdf
+    from gw.mpa import sigma as mpa_sigma
     from isdf import core as isdf_core
-    from gw import w_isdf
 
     cq_src = inspect.getsource(isdf_core._c_q_parent_program)
     assert "optimization_barrier(hg)" not in cq_src
@@ -695,6 +700,37 @@ def test_w27c_cuda_lhs_scan_indices_avoid_hlo_evaluator_opt_barrier():
 
     chi_face_src = inspect.getsource(w_isdf._get_chi_minimax_kernel_face)
     assert "index = jax.lax.optimization_barrier(index)" not in chi_face_src
+    assert "jax.lax.optimization_barrier(jnp.arange(n_vertices" in chi_face_src
+    assert "jax.lax.optimization_barrier(\n                    (acc, index, previous, operands))" in chi_face_src
+    assert "jax.lax.scan(vertex_step, accumulators, idx_tbl" in chi_face_src
 
     chi_frac_src = inspect.getsource(w_isdf._get_chi_fractional_contour_kernel_face)
     assert "index = jax.lax.optimization_barrier(index)" not in chi_frac_src
+    assert "jax.lax.optimization_barrier(jnp.arange(2" in chi_frac_src
+    assert "sign = jnp.where(index == 0, 1.0, -1.0)" in chi_frac_src
+    assert "(carry, occ_f[index], occ_u[index], sign)" in chi_frac_src
+    assert "jax.lax.scan(orientation, (initial, initial), idx_tbl" in chi_frac_src
+
+    rb_src = inspect.getsource(response_bank._build_charge_moment_kernel)
+    assert rb_src.count("jax.lax.optimization_barrier(jnp.arange(4, dtype=jnp.int32))") >= 2
+    assert "jax.lax.optimization_barrier((acc_q, b_in))" in rb_src
+    assert "jax.lax.optimization_barrier((acc_r, b_in))" in rb_src
+    assert "(jnp.arange(4, dtype=jnp.int32), wu_stack)" not in rb_src
+
+    tau_src = inspect.getsource(ppm_tau_kernel._sigma_subtile_kernel)
+    assert "out_idx_tbl = jax.lax.optimization_barrier(\n                    jnp.arange(len(output_blocks)" in tau_src
+    assert "total, j, bounds = jax.lax.optimization_barrier(" in tau_src
+    assert "jax.lax.scan(body, acc, out_idx_tbl" in tau_src
+
+    mpa_src = inspect.getsource(mpa_sigma._build_scalar_row_synthesis_tau)
+    assert "out_idx_tbl = jax.lax.optimization_barrier(\n                        jnp.arange(len(output_blocks)" in mpa_src
+    assert "total, j, bounds = jax.lax.optimization_barrier(" in mpa_src
+    assert "jax.lax.scan(_obody, acc, out_idx_tbl" in mpa_src
+
+    pm_src = inspect.getsource(_panel_matmul)
+    assert "panel_idx_tbl = lax.optimization_barrier(\n                jnp.arange(1, n_panel - 1" in pm_src
+    assert "lax.scan(step, (cs, ahead), panel_idx_tbl" in pm_src
+
+    cb_src = inspect.getsource(contract_bands)
+    assert "chunk_idx_tbl = jax.lax.optimization_barrier(\n            jnp.arange(n_chunks - 1" in cb_src
+    assert "jax.lax.scan(step, (acc, gather(0)), chunk_idx_tbl" in cb_src

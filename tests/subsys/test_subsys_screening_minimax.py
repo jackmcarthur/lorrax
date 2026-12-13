@@ -1703,11 +1703,16 @@ def test_tangential_row_sigma_end_to_end_parity_p4():
 
 
 # ============================================================================
-# Task 4: Composable TileAxis / TileGrid2D in subtile_stream.py
+# Task 4: Shared SubTile2DGrid / build_subtile_2d_grid / select_subtile_2d_grid
 # ============================================================================
 
-def test_tile_grid_2d_1d_fast_path_and_zero_scan_single_tile():
-    from gw.subtile_stream import TileAxis, TileGrid2D, plan_tile_grid_2d, stream_tile_grid_2d
+def test_subtile_2d_grid_build_and_selector():
+    from gw.subtile_stream import (
+        SubTile2DGrid,
+        build_subtile_2d_grid,
+        plan_windows,
+        select_subtile_2d_grid,
+    )
 
     col_cuts_called = False
 
@@ -1716,70 +1721,90 @@ def test_tile_grid_2d_1d_fast_path_and_zero_scan_single_tile():
         col_cuts_called = True
         return (4, 8, 12)
 
-    # Case 1: whole tile fits -> 1 tile, zero lax.scan in jaxpr, col_cuts never called.
-    g_whole = plan_tile_grid_2d(16, 16, (4, 8, 12), _col_cuts, bytes_per_pair=16, tile_bytes=16 * 16 * 16)
-    assert isinstance(g_whole, TileGrid2D) and isinstance(g_whole.row, TileAxis)
-    assert len(g_whole) == 1 and not g_whole.is_2d
-    assert g_whole.row.starts == (0,) and g_whole.col.starts == (0,)
+    # Case 1: 1x1 target returns None and never consults col_cuts.
+    assert build_subtile_2d_grid(
+        16, 16, target_row_slabs=1, target_col_slabs=1,
+        row_cuts=(4, 8, 12), col_cuts=_col_cuts,
+        row_plan_fn=lambda s_cols, cuts_fn: plan_windows(16, 16 * s_cols, cuts_fn, tile_bytes=16 * 16 * 16),
+    ) is None
     assert not col_cuts_called
 
-    jaxpr = jax.make_jaxpr(
-        lambda x: stream_tile_grid_2d(g_whole, jnp.zeros((), jnp.float64), lambda acc, r, c: acc + x.sum())
-    )(jnp.ones((4, 4), jnp.float64))
-    assert all(eqn.primitive.name != "scan" for eqn in jaxpr.jaxpr.eqns)
-
-    # Case 2: 1D row strip fits -> rows split, col.starts == (0,), col_cuts still never called.
-    g_1d = plan_tile_grid_2d(16, 16, (4, 8, 12), _col_cuts, bytes_per_pair=16, tile_bytes=4 * 16 * 16)
-    assert len(g_1d.row.starts) == 4
-    assert g_1d.col.starts == (0,) and g_1d.col.width == 16 and not g_1d.is_2d
+    # Case 2: 1D row slabs (2x1) split rows without consulting col_cuts.
+    g_1d = build_subtile_2d_grid(
+        16, 16, target_row_slabs=2, target_col_slabs=1,
+        row_cuts=(4, 8, 12), col_cuts=_col_cuts,
+        row_plan_fn=lambda s_cols, cuts_fn: plan_windows(16, 16 * s_cols, cuts_fn, tile_bytes=4 * 16 * 16),
+    )
+    assert isinstance(g_1d, SubTile2DGrid)
+    assert (g_1d.n_row_slabs, g_1d.n_col_slabs) == (2, 1)
+    assert g_1d.col_starts == (0,) and g_1d.S_cols == 16
     assert not col_cuts_called
 
+    # Case 3: select_subtile_2d_grid orders by (n_row * n_col, n_col, n_row).
+    visited: list[tuple[int, int]] = []
 
-def test_tile_grid_2d_forced_2d_cascade_and_parity():
-    from gw.subtile_stream import plan_tile_grid_2d, stream_tile_grid_2d
+    def _need(s_mu: int, s_nu: int) -> float:
+        visited.append((s_mu, s_nu))
+        return float(s_mu * s_nu)
+
+    sel = select_subtile_2d_grid(16, 16, need_bytes_fn=_need, room_bytes=100.0, safety=0.90)
+    # 2x1 gives 8*16=128 > 90; 3x1 gives 6*16=96 > 90; 4x1 gives 4*16=64 <= 90
+    # and 2x2 has area 4 with n_col=2 > n_col=1 so (4, 1) precedes (2, 2).
+    assert sel == (4, 1, 4, 16)
+
+
+def test_subtile_2d_grid_nonuniform_orbits_and_parity():
+    from gw.subtile_stream import (
+        SubTile2DGrid,
+        build_subtile_2d_grid,
+        plan_windows,
+        select_subtile_2d_grid,
+    )
 
     rng = np.random.default_rng(4242)
     mu_loc, nu_loc, na, nb = 13, 14, 5, 6
     row_cuts = (4, 9)           # non-uniform orbit spans: 4, 5, 4 -> R = 5
-    col_cuts = (3, 7, 10)       # non-uniform orbit spans: 3, 4, 3, 4 -> C = 4
+    col_cuts = (3, 7, 10)       # non-uniform orbit spans: 3, 4, 3, 4 -> S_cols = 4
 
-    L_mat = jnp.asarray(rng.normal(size=(na, mu_loc)) + 1j * rng.normal(size=(na, mu_loc)))
-    A_mat = jnp.asarray(rng.normal(size=(mu_loc, nu_loc)) + 1j * rng.normal(size=(mu_loc, nu_loc)))
-    R_mat = jnp.asarray(rng.normal(size=(nu_loc, nb)) + 1j * rng.normal(size=(nu_loc, nb)))
-    ref = np.asarray(L_mat @ A_mat @ R_mat)
+    L_mat = rng.normal(size=(na, mu_loc)) + 1j * rng.normal(size=(na, mu_loc))
+    A_mat = rng.normal(size=(mu_loc, nu_loc)) + 1j * rng.normal(size=(mu_loc, nu_loc))
+    R_mat = rng.normal(size=(nu_loc, nb)) + 1j * rng.normal(size=(nu_loc, nb))
+    ref = L_mat @ A_mat @ R_mat
 
-    # Test all three regimes: whole (1x1), 1D row strips (3x1), and forced 2D cascade (3x4).
-    for tile_bytes, expect_2d in (
-        (mu_loc * nu_loc * 16, False),   # 1x1 whole
-        (5 * nu_loc * 16, False),        # 1D row strips: R=5 fits at full nu_loc=14
-        (5 * 4 * 16, True),              # 2D cascade: even R=5 x nu_loc=14 exceeds tile_bytes -> splits col!
-    ):
-        grid = plan_tile_grid_2d(mu_loc, nu_loc, row_cuts, col_cuts, bytes_per_pair=16, tile_bytes=tile_bytes)
-        assert grid.is_2d is expect_2d
-        if expect_2d:
-            assert len(grid.row.starts) > 1 and len(grid.col.starts) > 1
-        else:
-            assert grid.col.starts == (0,)
+    grid = select_subtile_2d_grid(
+        mu_loc, nu_loc,
+        need_bytes_fn=lambda sm, sn: float(sm * sn * 16),
+        room_bytes=float(6 * 7 * 16),
+        safety=0.90,
+        max_row_slabs=len(row_cuts) + 1,
+        max_col_slabs=len(col_cuts) + 1,
+        build_fn=lambda nr, nc: build_subtile_2d_grid(
+            mu_loc, nu_loc, target_row_slabs=nr, target_col_slabs=nc,
+            row_cuts=row_cuts, col_cuts=col_cuts,
+            row_plan_fn=lambda s_cols, cf: plan_windows(mu_loc, 16 * s_cols, cf, tile_bytes=5 * s_cols * 16),
+        ),
+        verify_need_fn=lambda g: float(g.S_rows * g.S_cols * 16),
+    )
+    assert isinstance(grid, SubTile2DGrid)
+    assert grid.n_row_slabs >= 2 and grid.n_col_slabs >= 2
 
-        R, C = grid.row.width, grid.col.width
-
-        @jax.jit
-        def contract(L_m, A_m, R_m):
-            def body(acc, r_win, c_win):
-                rs, rlo, rhi = r_win
-                cs, clo, chi = c_win
-                l_sl = jax.lax.dynamic_slice_in_dim(L_m, rs, R, axis=1)
-                a_sl = jax.lax.dynamic_slice(A_m, (rs, cs), (R, C))
-                r_sl = jax.lax.dynamic_slice_in_dim(R_m, cs, C, axis=0)
-                rmask = (jnp.arange(R) >= rlo) & (jnp.arange(R) < rhi)
-                cmask = (jnp.arange(C) >= clo) & (jnp.arange(C) < chi)
-                a_live = jnp.where(rmask[:, None] & cmask[None, :], a_sl, 0.0)
-                return acc + (l_sl @ a_live) @ r_sl
-
-            return stream_tile_grid_2d(grid, jnp.zeros((na, nb), jnp.complex128), body)
-
-        got = np.asarray(contract(L_mat, A_mat, R_mat))
-        np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
+    acc = np.zeros((na, nb), dtype=np.complex128)
+    for c_idx in range(grid.n_col_slabs):
+        cs = grid.col_starts[c_idx]
+        clo, chi = grid.col_spans[c_idx]
+        cmask = (np.arange(grid.S_cols) >= clo) & (np.arange(grid.S_cols) < chi)
+        for b_idx in range(grid.n_row_slabs):
+            rs = grid.row_starts[b_idx]
+            for s_full, _s_rel, lo, hi in grid.row_windows[b_idx]:
+                if hi <= lo:
+                    continue
+                rmask = (np.arange(grid.R) >= lo) & (np.arange(grid.R) < hi)
+                l_sl = L_mat[:, s_full:s_full + grid.R]
+                a_sl = A_mat[s_full:s_full + grid.R, cs:cs + grid.S_cols]
+                r_sl = R_mat[cs:cs + grid.S_cols, :]
+                a_live = np.where(rmask[:, None] & cmask[None, :], a_sl, 0.0)
+                acc = acc + (l_sl @ a_live) @ r_sl
+    np.testing.assert_allclose(acc, ref, rtol=1e-13, atol=1e-13)
 
 
 _P4_CONTROLS = {

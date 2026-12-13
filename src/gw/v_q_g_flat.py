@@ -1038,6 +1038,7 @@ def _compute_V_q_g_flat_one_tile(
     verbose: bool,
     budget_bytes: float | None = None,
     consume_fit_factor: bool = False,
+    return_host_spill: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Contract one q-parent V tile and its separately transported full-q G=0 leg.
 
@@ -1058,7 +1059,8 @@ def _compute_V_q_g_flat_one_tile(
         centroid_lattice=centroid_lattice, qgrid_policy=qgrid_policy,
         ibz_resolution=ibz_resolution,
         verbose=verbose, budget_bytes=budget_bytes,
-        consume_fit_factor=consume_fit_factor)[0]
+        consume_fit_factor=consume_fit_factor,
+        return_host_spill=return_host_spill)[0]
 
 
 def _compute_V_q_g_flat_tiles(
@@ -1067,6 +1069,7 @@ def _compute_V_q_g_flat_tiles(
     ibz_resolution=None, verbose: bool,
     budget_bytes: float | None = None,
     consume_fit_factor: bool = False,
+    return_host_spill: bool = False,
 ) -> list:
     """Several V tiles over one set of ζ loaders, each loader read ONCE per q-tile.
 
@@ -1243,7 +1246,8 @@ def _compute_V_q_g_flat_tiles(
                            *head_sel, *extra_sel)
         if len(loaders) == 1 and len(specs) == 1:
             specs[0]['V'] = loaders[0].contract_v(
-                specs[0]['v'], keep=keep, consume_fit_factor=consume_fit_factor)
+                specs[0]['v'], keep=keep, consume_fit_factor=consume_fit_factor,
+                return_host_spill=bool(return_host_spill))
         else:
             from isdf.zeta_mubatch import contract_v_group
             Vs = contract_v_group(
@@ -1253,12 +1257,14 @@ def _compute_V_q_g_flat_tiles(
             for s, V in zip(specs, Vs):
                 s['V'] = V
             del Vs
+        from common.collectives import is_host_spill
         for s in specs:
             if tuple(int(v) for v in s['V'].shape) != (n_q_ibz, s['nL'], s['nR']):
                 raise ValueError(
                     f"_compute_V_q_g_flat_tiles[{label}]: in-memory V "
                     f"{tuple(s['V'].shape)} != {(n_q_ibz, s['nL'], s['nR'])}")
-            if not s['V'].sharding.is_equivalent_to(V_sh, s['V'].ndim):
+            if (not is_host_spill(s['V'])
+                    and not s['V'].sharding.is_equivalent_to(V_sh, s['V'].ndim)):
                 s['V'] = jax.lax.with_sharding_constraint(s['V'], V_sh)
             shell = s['L'].shell                      # (n_q_ibz, μ_pad, n_shell)
             if s['one_leg']:
@@ -1396,6 +1402,136 @@ def _compute_V_q_g_flat_tiles(
     return out
 
 
+def _measure_covariance_host_spill(
+    policy, V_host, *, q_irr_frac, q_irr_full_idx, sym_mats_k, sym_perm, L_table,
+    ops_budget: int = 64,
+):
+    """Exact little-group covariance residual on a ``QHostSpill`` at ``<= 1*M`` GPU peak."""
+    from common.collectives import all_gather_processes, slice_host_spill
+
+    grid = np.asarray(tuple(int(v) for v in policy.kgrid), dtype=np.int64)
+    reps = np.asarray(q_irr_full_idx, dtype=np.int64).reshape(-1)
+    q_frac = np.asarray(q_irr_frac, dtype=np.float64)
+    coords = np.stack(np.unravel_index(reps, tuple(grid)), axis=1)
+    keep = np.flatnonzero(np.all((2 * coords) % grid[None, :] == 0, axis=1))
+    if keep.size == 0:
+        return {
+            "max_rel": float("nan"), "max_abs": float("nan"),
+            "scale": float("nan"), "worst_parent": -1, "worst_sym": -1,
+            "n_ops_sampled": 0, "n_ops_available": 0,
+            "n_parents": 0,
+        }
+
+    # Global max|V_ibz| across all wedge parents on host (0 B GPU).
+    local_scale = 0.0
+    for q in range(int(V_host.shape[0])):
+        slot = V_host.q_shards[q]
+        if slot is None:
+            continue
+        for buf in slot.values():
+            if buf.size:
+                v_max = float(np.max(np.abs(buf)))
+                if v_max > local_scale:
+                    local_scale = v_max
+    global_scale = float(np.max(all_gather_processes(np.asarray([local_scale], dtype=np.float64))))
+
+    per_p_budget = max(1, int(ops_budget) // int(keep.size))
+    worst_abs = -1.0
+    worst_parent = -1
+    worst_sym = -1
+    n_sampled = 0
+    n_avail = 0
+    for p in keep:
+        p_i = int(p)
+        v_p = slice_host_spill(V_host, p_i, p_i + 1)
+        try:
+            rep_p = policy.measure_covariance(
+                v_p,
+                q_irr_frac=q_frac[p_i:p_i + 1],
+                q_irr_full_idx=reps[p_i:p_i + 1],
+                sym_mats_k=sym_mats_k,
+                sym_perm=sym_perm,
+                L_table=L_table,
+                ops_budget=per_p_budget,
+            )
+        finally:
+            if isinstance(v_p, jax.Array) and not v_p.is_deleted():
+                v_p.delete()
+            del v_p
+        n_avail += int(rep_p["n_ops_available"])
+        n_sampled += int(rep_p["n_ops_sampled"])
+        if int(rep_p["n_ops_sampled"]) > 0 and float(rep_p["max_abs"]) > worst_abs:
+            worst_abs = float(rep_p["max_abs"])
+            worst_parent = p_i
+            worst_sym = int(rep_p["worst_sym"])
+    if n_avail == 0:
+        return {
+            "max_rel": float("nan"), "max_abs": float("nan"),
+            "scale": float("nan"), "worst_parent": -1, "worst_sym": -1,
+            "n_ops_sampled": 0, "n_ops_available": 0,
+            "n_parents": int(keep.size),
+        }
+    return {
+        "max_rel": (worst_abs / global_scale) if global_scale > 0.0 else worst_abs,
+        "max_abs": worst_abs,
+        "scale": global_scale,
+        "worst_parent": int(worst_parent),
+        "worst_sym": int(worst_sym),
+        "n_ops_sampled": int(n_sampled),
+        "n_ops_available": int(n_avail),
+        "n_parents": int(keep.size),
+    }
+
+
+def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
+    """Exact bit-identical host fixed-q TRS projector on a ``QHostSpill`` (0 B GPU)."""
+    if not policy.trs_measured:
+        return V_host, None
+    from common.collectives import all_gather_processes
+    from symmetry_maps import self_negative_q_mask
+
+    fixed = np.asarray(self_negative_q_mask(q_full_idx, kgrid=policy.kgrid), dtype=bool)
+    nq = int(V_host.shape[0])
+    if nq != int(fixed.size):
+        raise ValueError(
+            "GATE trs_fixed_q_projector: operator_q_extent got: "
+            f"{nq}; want: q_full_idx extent={int(fixed.size)}; "
+            "why: the projector mask must address every operator q row."
+        )
+    if not np.any(fixed):
+        return V_host, None
+
+    local_dev = 0.0
+    local_scale = 0.0
+    for q in range(nq):
+        slot = V_host.q_shards[q]
+        if slot is None:
+            continue
+        is_fixed = bool(fixed[q])
+        for dev, buf in list(slot.items()):
+            if buf.size:
+                s_val = float(np.max(np.abs(buf)))
+                if s_val > local_scale:
+                    local_scale = s_val
+                if is_fixed:
+                    if np.iscomplexobj(buf):
+                        d_val = float(np.max(2.0 * np.abs(np.imag(buf))))
+                        if d_val > local_dev:
+                            local_dev = d_val
+                        if not buf.flags.writeable:
+                            buf = np.array(buf, copy=True, order="C")
+                            slot[dev] = buf
+                        buf.imag = 0.0
+    gathered = np.asarray(
+        all_gather_processes(np.asarray([local_dev, local_scale], dtype=np.float64)),
+        dtype=np.float64,
+    )
+    global_dev = float(np.max(gathered[:, 0]))
+    global_scale = float(np.max(gathered[:, 1]))
+    removed = (global_dev / global_scale) if global_scale > 0.0 else global_dev
+    return V_host, removed
+
+
 def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                     one_leg_gvec, sym, unfold_sym, sym_perm,
                     L_table, q_irr_frac, kgrid, use_ibz, policy,
@@ -1403,7 +1539,10 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
     """One contracted tile → ``(V_q, g0 or None)``: the one-leg unfold of its
     literal G=0 columns and, on the charge tile, the IBZ covariance report and
     the restart capture."""
+    from common.collectives import is_host_spill
+
     V_acc, g0_acc = s.pop('V'), s.pop('g0')
+    v_is_spill = is_host_spill(V_acc)
     is_charge_cc = bool(s['is_charge_cc'])
     if s['one_leg']:
         parts = s.pop('parts')
@@ -1458,13 +1597,24 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
             # still the pre-unfold wedge.  The q↔−q gate downstream is
             # structurally blind to it at a self-negative q (there it
             # degenerates to "V_q is real"); this is not.
-            cov = policy.measure_covariance(
-                V_acc, q_irr_frac=q_irr_frac,
-                q_irr_full_idx=sym.q_irr_full_idx,
-                sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
-                L_table=L_table)
-            V_acc, removed = policy.project_fixed_q(
-                V_acc, sym.q_irr_full_idx, donate=True)
+            if v_is_spill:
+                cov = _measure_covariance_host_spill(
+                    policy, V_acc,
+                    q_irr_frac=q_irr_frac,
+                    q_irr_full_idx=sym.q_irr_full_idx,
+                    sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
+                    L_table=L_table,
+                )
+                V_acc, removed = _project_fixed_q_host_spill(
+                    policy, V_acc, sym.q_irr_full_idx)
+            else:
+                cov = policy.measure_covariance(
+                    V_acc, q_irr_frac=q_irr_frac,
+                    q_irr_full_idx=sym.q_irr_full_idx,
+                    sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
+                    L_table=L_table)
+                V_acc, removed = policy.project_fixed_q(
+                    V_acc, sym.q_irr_full_idx, donate=True)
             if jax.process_index() == 0:
                 from common import sanity
                 sanity.report_parent_covariance(
@@ -1491,7 +1641,10 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                 L_table=L_table, n_sym_spatial=n_sym_spatial)
 
     from distrib_la import ensure_sharding
-    V_qmunu = V_acc if V_acc.sharding.is_equivalent_to(V_sh, V_acc.ndim) else ensure_sharding(V_acc, V_sh)
+    if v_is_spill:
+        V_qmunu = V_acc
+    else:
+        V_qmunu = V_acc if V_acc.sharding.is_equivalent_to(V_sh, V_acc.ndim) else ensure_sharding(V_acc, V_sh)
     if s['write_g0']:
         g0_sh = NamedSharding(mesh_xy, P(None, 'x') if int(g0_acc.ndim) == 2 else P(None, None, 'x'))
         g0_out = g0_acc if g0_acc.sharding.is_equivalent_to(g0_sh, g0_acc.ndim) else ensure_sharding(g0_acc, g0_sh)
@@ -1554,6 +1707,7 @@ def compute_all_V_q_g_flat(
     budget_bytes: float | None = None,
     consume_fit_factor: bool = False,
     retain_wedge: bool = False,
+    return_host_spill: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """V_q^{0,0} (charge-channel CC tile) on a G-flat-on-disk ζ file.
 
@@ -1670,6 +1824,7 @@ def compute_all_V_q_g_flat(
         verbose=verbose,
         budget_bytes=budget_bytes,
         consume_fit_factor=consume_fit_factor,
+        return_host_spill=return_host_spill,
     )
 
     if (hasattr(zeta_loader, "contract_v")
@@ -1694,15 +1849,23 @@ def compute_all_V_q_g_flat(
     if consume_fit_factor and hasattr(zeta_loader, 'release_fit_factor'):
         zeta_loader.release_fit_factor()
 
+    from common.collectives import is_host_spill, restore_any_host_spill
     from symmetry_maps import unfold_isdf_operator
     if reduced:
         if retain_wedge:
+            import dataclasses as _dc
             from symmetry_maps import QirrOperator, QirrTables
-            V_q = QirrOperator.from_tables(V_q, QirrTables(
-                irr, policy.unfold_sym_idx, q_frac, perm, wraps, policy.n_sym_spatial))
+            _tables = QirrTables(
+                irr, policy.unfold_sym_idx, q_frac, perm, wraps, policy.n_sym_spatial)
+            if is_host_spill(V_q):
+                _v_meta = jax.ShapeDtypeStruct(V_q.shape, V_q.dtype, sharding=V_q.sharding)
+                V_q = _dc.replace(QirrOperator.from_tables(_v_meta, _tables), values=V_q)
+            else:
+                V_q = QirrOperator.from_tables(V_q, _tables)
         else:
+            V_dev = restore_any_host_spill(V_q, consume=True) if is_host_spill(V_q) else V_q
             V_q = unfold_isdf_operator(
-                V_q, irr_idx=irr, sym_idx=policy.unfold_sym_idx,
+                V_dev, irr_idx=irr, sym_idx=policy.unfold_sym_idx,
                 sym_perm=perm, L_table=wraps, q_irr_frac=q_frac,
                 mesh_xy=mesh_xy, n_sym_spatial=policy.n_sym_spatial)
     return V_q, g0

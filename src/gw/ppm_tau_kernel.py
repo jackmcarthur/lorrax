@@ -300,37 +300,20 @@ def sigma_pass_bytes(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partne
                 new=float(R * row_bytes - (R - stored_rows) * output_row_bytes + psi_bytes + scratch))
 
 
+from .subtile_stream import SubTile2DGrid, build_subtile_2d_grid, partition_spans_balanced
+
+
 @dataclasses.dataclass(frozen=True)
-class SigmaSubTile2DPlan:
+class SigmaSubTile2DPlan(SubTile2DGrid):
     """Orbit-closed 2D ``(μ_b, ν_c)`` sub-tile / pole-slab plan for Sigma.
 
-    Every column slab ``c`` holds ``S_cols`` contiguous local ``ν`` columns with
-    live span ``col_spans[c] = (clo, chi)`` inside ``[0, S_cols)``; every row
-    slab ``b`` holds ``S_rows`` contiguous local ``μ`` rows (``R <= S_rows <= local_rows``)
-    and runs ``<= W_max`` passes of uniform height ``R`` via ONE shared XLA
-    executable.  Each ``row_windows[b]`` has shape ``(W_max, 4)`` int32 with
-    columns ``(s_full, s_rel, lo, hi)``; padded trailing rows have ``lo == hi == 0``
-    and are skipped by ``lax.cond(hi > lo, ...)`` (1.00x FLOPs, 0% wasted work).
-
+    Inherits the shared :class:`gw.subtile_stream.SubTile2DGrid` geometry and adds
+    Sigma's ``sum_layout`` / ``subtile_psi`` execution flags.
     Backward-compatible with 1D ``SigmaPoleSlabPlan`` when ``n_col_slabs == 1``.
     """
 
-    n_row_slabs: int
-    n_col_slabs: int
-    R: int
-    S_rows: int
-    S_cols: int
-    W_max: int
-    row_starts: tuple[int, ...]
-    row_windows: tuple[np.ndarray, ...]
-    col_starts: tuple[int, ...]
-    col_spans: tuple[tuple[int, int], ...]
     sum_layout: str = "axis"
     subtile_psi: bool = True
-
-    @property
-    def n_slabs(self) -> int:
-        return int(self.n_row_slabs) * int(self.n_col_slabs)
 
     @property
     def slab_starts(self) -> tuple[int, ...]:
@@ -350,75 +333,7 @@ class SigmaSubTile2DPlan:
 
 
 SigmaPoleSlabPlan = SigmaSubTile2DPlan
-
-
-def _partition_spans_balanced(spans: list[tuple[int, int]], k: int) -> list[list[tuple[int, int]]]:
-    """Partition contiguous ``spans`` into ``k`` non-empty balanced groups minimizing max span."""
-    m = len(spans)
-    k = max(1, min(int(k), m))
-    if k == 1:
-        return [list(spans)]
-    if k == m:
-        return [[s] for s in spans]
-    prefix = [spans[0][0]] + [x1 for _, x1 in spans]
-    if m <= 256:
-        inf = 1 << 60
-        dp = [[inf] * (m + 1) for _ in range(k + 1)]
-        split = [[0] * (m + 1) for _ in range(k + 1)]
-        for j in range(1, m + 1):
-            dp[1][j] = prefix[j] - prefix[0]
-            split[1][j] = 0
-        for g in range(2, k + 1):
-            for j in range(g, m + 1):
-                best_val = inf
-                best_i = g - 1
-                for i in range(g - 1, j):
-                    val = max(dp[g - 1][i], prefix[j] - prefix[i])
-                    if val < best_val:
-                        best_val = val
-                        best_i = i
-                dp[g][j] = best_val
-                split[g][j] = best_i
-        bounds = []
-        j = m
-        for g in range(k, 0, -1):
-            i = split[g][j]
-            bounds.append((i, j))
-            j = i
-        bounds.reverse()
-        return [spans[i:j] for i, j in bounds]
-    # O(m log L) fallback for very large pass counts
-    lo_h = max(x1 - x0 for x0, x1 in spans)
-    hi_h = prefix[-1] - prefix[0]
-
-    def _greedy(limit):
-        groups, cur = [], [spans[0]]
-        g0 = spans[0][0]
-        for s in spans[1:]:
-            if s[1] - g0 <= limit:
-                cur.append(s)
-            else:
-                groups.append(cur)
-                cur = [s]
-                g0 = s[0]
-        groups.append(cur)
-        return groups
-
-    while lo_h < hi_h:
-        mid = (lo_h + hi_h) // 2
-        if len(_greedy(mid)) <= k:
-            hi_h = mid
-        else:
-            lo_h = mid + 1
-    groups = _greedy(hi_h)
-    while len(groups) < k:
-        idx = max(range(len(groups)), key=lambda i: (len(groups[i]) > 1, groups[i][-1][1] - groups[i][0][0]))
-        if len(groups[idx]) <= 1:
-            break
-        g = groups[idx]
-        half = len(g) // 2
-        groups[idx:idx + 1] = [g[:half], g[half:]]
-    return groups
+_partition_spans_balanced = partition_spans_balanced
 
 
 def plan_sigma_subtile_2d(
@@ -433,6 +348,7 @@ def plan_sigma_subtile_2d(
     target_col_slabs: int = 1,
     sum_layout: str = "axis",
     subtile_psi: bool = True,
+    static: bool = False,
     row_cuts: tuple[int, ...] | list[int] | None = None,
     col_cuts: tuple[int, ...] | list[int] | None = None,
 ) -> SigmaSubTile2DPlan | None:
@@ -448,10 +364,6 @@ def plan_sigma_subtile_2d(
     from .greens_function_kernel import has_antiunitary_rows
     from .subtile_stream import orbit_cuts
 
-    req_r = int(target_row_slabs)
-    req_c = int(target_col_slabs)
-    if req_r <= 1 and req_c <= 1:
-        return None
     kgrid = tuple(int(v) for v in kgrid)
     nk = int(np.prod(kgrid))
     _, nb, n_rmu, ns = (int(v) for v in face_shape)
@@ -461,138 +373,43 @@ def plan_sigma_subtile_2d(
     local_rows = n_rmu // px
     local_cols = n_rmu // py
     g_tables = k_unfold_plan.unfold_load_tables()
-    pair = dataclasses.replace(q_wedge, values=None, load=None, trs_rule="pair_transpose")
+    pair = dataclasses.replace(
+        q_wedge, values=None, load=None, trs_rule=("conj" if static else "pair_transpose"),
+    )
     w_tables = pair.load_tables(mesh_xy)
-    partner = int(has_antiunitary_rows(k_unfold_plan))
+    partner = 0 if static else int(has_antiunitary_rows(k_unfold_plan))
     n_w = int(w_tables.n_parent)
     backend = kconv_backend(mesh_xy, kgrid)
 
-    if req_c <= 1:
-        c_eff = 1
-        S_cols = local_cols
-        col_starts: tuple[int, ...] = (0,)
-        col_spans: tuple[tuple[int, int], ...] = ((0, local_cols),)
-    else:
-        if col_cuts is None:
-            g_rsrc = getattr(g_tables, "rsrc", None)
-            w_rsrc = getattr(w_tables, "rsrc", None)
-            if g_rsrc is None or w_rsrc is None:
-                return None
-            all_ccuts = sorted(
-                set(orbit_cuts(g_rsrc, py, ns)) & set(orbit_cuts(w_rsrc, py, 1))
-            )
-        else:
-            all_ccuts = sorted(int(c) for c in col_cuts if 0 < int(c) < local_cols)
-        c_blocks = list(zip([0, *all_ccuts], [*all_ccuts, local_cols]))
-        if len(c_blocks) < 2:
+    def _default_col_cuts():
+        g_rsrc = getattr(g_tables, "rsrc", None)
+        w_rsrc = getattr(w_tables, "rsrc", None)
+        if g_rsrc is None or w_rsrc is None:
             return None
-        c_eff = min(req_c, len(c_blocks))
-        c_groups = _partition_spans_balanced(c_blocks, c_eff)
-        c_raw = [(grp[0][0], grp[-1][1]) for grp in c_groups]
-        S_cols = max(c1 - c0 for c0, c1 in c_raw)
-        if S_cols >= local_cols:
-            return None
-        c_starts_l: list[int] = []
-        c_spans_l: list[tuple[int, int]] = []
-        for c0, c1 in c_raw:
-            cs = min(int(c0), local_cols - S_cols)
-            clo = int(c0) - cs
-            chi = int(c1) - cs
-            assert 0 <= cs <= local_cols - S_cols
-            assert 0 <= clo < chi <= S_cols
-            c_starts_l.append(cs)
-            c_spans_l.append((clo, chi))
-        col_starts = tuple(c_starts_l)
-        col_spans = tuple(c_spans_l)
+        return sorted(set(orbit_cuts(g_rsrc, py, ns)) & set(orbit_cuts(w_rsrc, py, 1)))
 
-    if row_cuts is None:
-        cuts_fn = lambda: sorted(
+    def _default_row_cuts():
+        return sorted(
             set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))
         )
-    else:
-        _rc_clean = tuple(sorted(int(c) for c in row_cuts if 0 < int(c) < local_rows))
-        cuts_fn = lambda: _rc_clean
 
-    R, windows = sigma_row_plan(
-        nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-        n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-        fused_w=(backend == "mathdx"), cuts=cuts_fn, nu_override=S_cols,
+    grid = build_subtile_2d_grid(
+        local_rows,
+        local_cols,
+        target_row_slabs=int(target_row_slabs),
+        target_col_slabs=int(target_col_slabs),
+        row_cuts=_default_row_cuts if row_cuts is None else row_cuts,
+        col_cuts=_default_col_cuts if col_cuts is None else col_cuts,
+        row_plan_fn=lambda s_cols, cuts_fn: sigma_row_plan(
+            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
+            n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=bool(static),
+            fused_w=(backend == "mathdx"), cuts=cuts_fn, nu_override=s_cols,
+        ),
     )
-    win_spans = [(int(s + lo), int(s + hi)) for s, lo, hi in windows]
-    if req_r <= 1:
-        R_eff = int(R)
-        slab_pass_lists = [win_spans]
-    elif len(win_spans) >= req_r:
-        slab_pass_lists = _partition_spans_balanced(win_spans, req_r)
-        R_eff = int(R)
-    else:
-        all_cuts = list(cuts_fn())
-        blocks = list(zip([0, *all_cuts], [*all_cuts, local_rows]))
-        if len(blocks) < 2:
-            if c_eff < 2:
-                return None
-            R_eff = int(R)
-            slab_pass_lists = [win_spans]
-        else:
-            r_eff = min(req_r, len(blocks))
-            block_groups = _partition_spans_balanced(blocks, r_eff)
-            h_max = max(grp[-1][1] - grp[0][0] for grp in block_groups)
-            if h_max <= int(R):
-                R_eff = int(h_max)
-                slab_pass_lists = [[(grp[0][0], grp[-1][1])] for grp in block_groups]
-            else:
-                R_eff = int(R)
-                slab_pass_lists = []
-                for grp in block_groups:
-                    passes = []
-                    cur_lo, cur_hi = grp[0]
-                    for b0, b1 in grp[1:]:
-                        if b1 - cur_lo <= R_eff:
-                            cur_hi = b1
-                        else:
-                            passes.append((cur_lo, cur_hi))
-                            cur_lo, cur_hi = b0, b1
-                    passes.append((cur_lo, cur_hi))
-                    slab_pass_lists.append(passes)
-
-    r_eff = len(slab_pass_lists)
-    if r_eff < 2 and c_eff < 2:
+    if grid is None:
         return None
-    slab_row_spans = [(ps[0][0], ps[-1][1]) for ps in slab_pass_lists]
-    S_rows = max(R_eff, max(r1 - r0 for r0, r1 in slab_row_spans))
-    if r_eff >= 2 and S_rows >= local_rows and c_eff < 2:
-        return None
-    W_max = max(len(ps) for ps in slab_pass_lists)
-    row_starts_l: list[int] = []
-    row_windows_l: list[np.ndarray] = []
-    for (row_lo, row_hi), passes in zip(slab_row_spans, slab_pass_lists):
-        slab_start = min(int(row_lo), local_rows - S_rows)
-        assert row_hi <= slab_start + S_rows <= local_rows
-        tbl = np.zeros((W_max, 4), dtype=np.int32)
-        for idx, (x0, x1) in enumerate(passes):
-            xr = int(x1 - x0)
-            rel_x0 = int(x0 - slab_start)
-            s_rel = min(rel_x0, S_rows - R_eff)
-            lo = rel_x0 - s_rel
-            hi = lo + xr
-            s_full = slab_start + s_rel
-            assert 0 <= s_rel <= S_rows - R_eff
-            assert 0 <= s_full <= local_rows - R_eff
-            assert 0 <= lo < hi <= R_eff
-            tbl[idx] = (s_full, s_rel, lo, hi)
-        row_starts_l.append(slab_start)
-        row_windows_l.append(tbl)
     return SigmaSubTile2DPlan(
-        n_row_slabs=r_eff,
-        n_col_slabs=c_eff,
-        R=R_eff,
-        S_rows=S_rows,
-        S_cols=S_cols,
-        W_max=W_max,
-        row_starts=tuple(row_starts_l),
-        row_windows=tuple(row_windows_l),
-        col_starts=col_starts,
-        col_spans=col_spans,
+        **{f.name: getattr(grid, f.name) for f in dataclasses.fields(SubTile2DGrid)},
         sum_layout=str(sum_layout),
         subtile_psi=bool(subtile_psi),
     )
@@ -704,8 +521,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     nu_eff = nu
     subtile_psi = False
     if pole_slab_spec is not None:
-        if static or energy_windows:
-            raise ValueError("Sigma pole_slab_spec applies only to dynamic pole-store sweeps")
+        if energy_windows:
+            raise ValueError("Sigma pole_slab_spec does not support energy_windows")
         if len(pole_slab_spec) == 3:
             slab_R, slab_S, slab_W_max = (int(v) for v in pole_slab_spec)
         elif len(pole_slab_spec) == 4:
@@ -836,12 +653,15 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                                        live_in=rows_live)
                     return project.accumulate(faces, sigma, acc=acc)
 
+                out_idx_tbl = jax.lax.optimization_barrier(
+                    jnp.arange(len(output_blocks), dtype=jnp.int32))
+
                 def body(total, j):
                     # The runtime live operand binds each convolution to
                     # its scan iteration, preventing loop-invariant lifting
                     # of all stored outputs beside the whole orbit Green.
-                    j, bounds = jax.lax.optimization_barrier((
-                        j, jax.lax.dynamic_index_in_dim(output_bounds, j, 0, keepdims=False)))
+                    total, j, bounds = jax.lax.optimization_barrier((
+                        total, j, jax.lax.dynamic_index_in_dim(output_bounds, j, 0, keepdims=False)))
                     outer = (jnp.asarray((0, R), jnp.int32)
                              if rows_live is None else rows_live)
                     lo_r = jnp.maximum(bounds[0], outer[0])
@@ -859,8 +679,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                         return project.accumulate(faces, sigma, rows=block_rows, acc=total)
                     branches = tuple(partial(block, block_rows=b) for b in output_blocks)
                     return jax.lax.switch(j, branches, total), None
-                return jax.lax.scan(body, acc, jnp.arange(len(output_blocks), dtype=jnp.int32),
-                                    unroll=1)[0]
+                return jax.lax.scan(body, acc, out_idx_tbl, unroll=1)[0]
 
             if n_br == 1:
                 bounds_0 = (live_lo[0], live_hi[0])
@@ -943,7 +762,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
     def _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                      E_A, mask_A, E_min, E_max, E_ref_A, t_node, W_q, W_pt=None, load=None,
-                     g_load=None):
+                     g_load=None, slab_windows=None, col_spec=None):
         def _pass_w(s):
             if s is None:
                 return W_q, W_pt
@@ -952,19 +771,23 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                 None if W_pt is None else window_rows(W_pt, mesh_xy, s, R, axis=1, spec=w_spec),
             )
         return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                           E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load, _pass_w)
+                           E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load, _pass_w,
+                           slab_windows=slab_windows, col_spec=col_spec)
 
     from distrib_la import cuda_lhs_jit
     _sig_jit = (partial(cuda_lhs_jit, mesh_xy) if sum_layout == "face" else jax.jit)
     if energy_windows:
         kernel = partial(_sig_jit, donate_argnums=(10,))(_kernel_impl)
     else:
-        @partial(_sig_jit, donate_argnums=(8,))
+        _donate_w = () if static else (8,)
+
+        @partial(_sig_jit, donate_argnums=_donate_w)
         def kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                   E_A, mask_A, E_ref_A, t_node, W_q, W_pt=None, load=None, g_load=None):
+                   E_A, mask_A, E_ref_A, t_node, W_q, W_pt=None, load=None, g_load=None,
+                   slab_windows=None, col_spec=None):
             return _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                                 E_A, mask_A, None, None, E_ref_A, t_node, W_q, W_pt, load,
-                                g_load)
+                                g_load, slab_windows=slab_windows, col_spec=col_spec)
     if not static and not energy_windows:
         w_partner_needed = bool(np.any(np.asarray(w_tables.trs)))
         w_out_sharding = NamedSharding(mesh_xy, w_spec)

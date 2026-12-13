@@ -4,6 +4,7 @@ _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
 import math
 import time
+import weakref
 from dataclasses import dataclass
 from functools import partial
 
@@ -800,10 +801,13 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                                           enk_full, tau_kernel, vmax, cmin)
             Gv_R, Gc_R = _Gv_fftn(Gv_k), _Gc_fftn(Gc_k)
 
-            def vertex_step(index, acc):
+            idx_tbl = jax.lax.optimization_barrier(jnp.arange(n_vertices, dtype=jnp.int32))
+
+            def vertex_step(acc, index):
                 operands = None if tables is None else tuple(table[index] for table in tables)
-                previous = jax.lax.optimization_barrier(
-                    jax.lax.dynamic_index_in_dim(acc, index, axis=1, keepdims=False))
+                previous = jax.lax.dynamic_index_in_dim(acc, index, axis=1, keepdims=False)
+                acc, index, previous, operands = jax.lax.optimization_barrier(
+                    (acc, index, previous, operands))
                 if fermi_dirac:
                     forward, reverse = _contract_chi_orientations(
                         Gv_R, Gc_R, operands, identities)
@@ -813,14 +817,14 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                     partner = jax.lax.with_sharding_constraint(partner, _chi_R_shard)
                     value = (previous + alpha_col[:, None, None, None] * forward[None]
                              + jnp.conj(alpha_col)[:, None, None, None] * partner[None])
-                    return jax.lax.dynamic_update_index_in_dim(acc, value, index, axis=1)
+                    return jax.lax.dynamic_update_index_in_dim(acc, value, index, axis=1), None
                 chi_tau = _contract_chi_vertices(
                     Gv_R, Gc_R, operands, identities, complex_contour)
                 chi_tau = jax.lax.with_sharding_constraint(chi_tau, _chi_R_shard)
                 value = previous + alpha_col[:, None, None, None] * chi_tau[None]
-                return jax.lax.dynamic_update_index_in_dim(acc, value, index, axis=1)
+                return jax.lax.dynamic_update_index_in_dim(acc, value, index, axis=1), None
 
-            return jax.lax.fori_loop(0, n_vertices, vertex_step, accumulators, unroll=1), None
+            return jax.lax.scan(vertex_step, accumulators, idx_tbl, unroll=1)[0], None
 
         final_R, _ = jax.lax.scan(
             _body, zero, (nodes.t, alpha_rows), unroll=1)
@@ -1042,33 +1046,18 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
     return kernel
 
 
+from .subtile_stream import SubTile2DGrid
+
+
 @dataclass(frozen=True)
-class ChiSubTile2DPlan:
+class ChiSubTile2DPlan(SubTile2DGrid):
     """Orbit-closed 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` plan for ``chi0``.
 
-    Every column slab ``c`` holds ``S_cols`` contiguous local ``ν`` columns with
-    live span ``col_spans[c] = (clo, chi)``; every row slab ``b`` holds
-    ``S_rows`` contiguous local ``μ`` rows with live span ``row_spans[b] = (rlo, rhi)``
-    and runs ``<= W_max`` passes of uniform height ``R(S_cols)`` via ONE shared
-    XLA executable.
+    Inherits the shared :class:`gw.subtile_stream.SubTile2DGrid` geometry and adds
+    ``out_host_spill`` for streaming ``chi0`` output directly into ``QHostSpill``.
     """
 
-    n_row_slabs: int
-    n_col_slabs: int
-    R: int
-    S_rows: int
-    S_cols: int
-    W_max: int
-    row_starts: tuple[int, ...]
-    row_spans: tuple[tuple[int, int], ...]
-    row_windows: tuple[np.ndarray, ...]
-    col_starts: tuple[int, ...]
-    col_spans: tuple[tuple[int, int], ...]
     out_host_spill: bool = False
-
-    @property
-    def n_slabs(self) -> int:
-        return int(self.n_row_slabs) * int(self.n_col_slabs)
 
 
 def _chi_row_bytes_for(*, nk: int, nk_in: int, nb_full: int, ns: int,
@@ -1094,13 +1083,9 @@ def plan_chi_subtile_2d(
     col_cuts: tuple[int, ...] | list[int] | None = None,
 ) -> ChiSubTile2DPlan | None:
     """Partition ``chi0``'s orbit-closed rows and columns into ``(N_mu, N_nu)`` uniform sub-tiles."""
-    from .ppm_tau_kernel import _partition_spans_balanced
-    from .subtile_stream import orbit_cuts, plan_windows
+    from dataclasses import fields as _dc_fields
+    from .subtile_stream import build_subtile_2d_grid, orbit_cuts, plan_windows
 
-    req_r = int(target_row_slabs)
-    req_c = int(target_col_slabs)
-    if req_r <= 1 and req_c <= 1:
-        return None
     kgrid = tuple(int(v) for v in kgrid)
     nk = int(np.prod(kgrid))
     nk_in, nb_full, n_rmu, ns = (int(v) for v in face_shape)
@@ -1112,133 +1097,32 @@ def plan_chi_subtile_2d(
     real_t = bool(real_times) or not bool(complex_contour)
     greens = 4 if anti and not real_t else 2
 
-    if req_c <= 1:
-        c_eff = 1
-        S_cols = local_cols
-        col_starts: tuple[int, ...] = (0,)
-        col_spans: tuple[tuple[int, int], ...] = ((0, local_cols),)
-    else:
-        if col_cuts is None:
-            g_rsrc = getattr(g_tables, "rsrc", None)
-            if g_rsrc is None:
-                return None
-            all_ccuts = sorted(orbit_cuts(g_rsrc, py, ns))
-        else:
-            all_ccuts = sorted(int(c) for c in col_cuts if 0 < int(c) < local_cols)
-        c_blocks = list(zip([0, *all_ccuts], [*all_ccuts, local_cols]))
-        if len(c_blocks) < 2:
-            return None
-        c_eff = min(req_c, len(c_blocks))
-        c_groups = _partition_spans_balanced(c_blocks, c_eff)
-        c_raw = [(grp[0][0], grp[-1][1]) for grp in c_groups]
-        S_cols = max(c1 - c0 for c0, c1 in c_raw)
-        if S_cols >= local_cols:
-            return None
-        c_starts_l: list[int] = []
-        c_spans_l: list[tuple[int, int]] = []
-        for c0, c1 in c_raw:
-            cs = min(int(c0), local_cols - S_cols)
-            clo = int(c0) - cs
-            chi = int(c1) - cs
-            assert 0 <= cs <= local_cols - S_cols
-            assert 0 <= clo < chi <= S_cols
-            c_starts_l.append(cs)
-            c_spans_l.append((clo, chi))
-        col_starts = tuple(c_starts_l)
-        col_spans = tuple(c_spans_l)
+    def _default_col_cuts():
+        g_rsrc = getattr(g_tables, "rsrc", None)
+        return None if g_rsrc is None else sorted(orbit_cuts(g_rsrc, py, ns))
 
-    if row_cuts is None:
-        cuts_fn = lambda: list(orbit_cuts(g_tables.lsrc, px, ns))
-    else:
-        _rc_clean = tuple(sorted(int(c) for c in row_cuts if 0 < int(c) < local_rows))
-        cuts_fn = lambda: _rc_clean
+    def _default_row_cuts():
+        return list(orbit_cuts(g_tables.lsrc, px, ns))
 
-    row_b = _chi_row_bytes_for(
-        nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
-        greens=greens, nu=S_cols)
-    R, windows = plan_windows(local_rows, row_b, cuts_fn)
-    win_spans = [(int(s + lo), int(s + hi)) for s, lo, hi in windows]
-
-    if req_r <= 1:
-        R_eff = int(R)
-        slab_pass_lists = [win_spans]
-    elif len(win_spans) >= req_r:
-        slab_pass_lists = _partition_spans_balanced(win_spans, req_r)
-        R_eff = int(R)
-    else:
-        all_rcuts = list(cuts_fn())
-        r_blocks = list(zip([0, *all_rcuts], [*all_rcuts, local_rows]))
-        if len(r_blocks) < 2:
-            if c_eff < 2:
-                return None
-            R_eff = int(R)
-            slab_pass_lists = [win_spans]
-        else:
-            r_eff = min(req_r, len(r_blocks))
-            r_groups = _partition_spans_balanced(r_blocks, r_eff)
-            h_max = max(grp[-1][1] - grp[0][0] for grp in r_groups)
-            if h_max <= int(R):
-                R_eff = int(h_max)
-                slab_pass_lists = [[(grp[0][0], grp[-1][1])] for grp in r_groups]
-            else:
-                R_eff = int(R)
-                slab_pass_lists = []
-                for grp in r_groups:
-                    passes = []
-                    cur_lo, cur_hi = grp[0]
-                    for b0, b1 in grp[1:]:
-                        if b1 - cur_lo <= R_eff:
-                            cur_hi = b1
-                        else:
-                            passes.append((cur_lo, cur_hi))
-                            cur_lo, cur_hi = b0, b1
-                    passes.append((cur_lo, cur_hi))
-                    slab_pass_lists.append(passes)
-
-    r_eff = len(slab_pass_lists)
-    if r_eff < 2 and c_eff < 2:
+    grid = build_subtile_2d_grid(
+        local_rows,
+        local_cols,
+        target_row_slabs=int(target_row_slabs),
+        target_col_slabs=int(target_col_slabs),
+        row_cuts=_default_row_cuts if row_cuts is None else row_cuts,
+        col_cuts=_default_col_cuts if col_cuts is None else col_cuts,
+        row_plan_fn=lambda s_cols, cuts_fn: plan_windows(
+            local_rows,
+            _chi_row_bytes_for(
+                nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
+                greens=greens, nu=s_cols),
+            cuts_fn,
+        ),
+    )
+    if grid is None:
         return None
-    slab_row_spans = [(ps[0][0], ps[-1][1]) for ps in slab_pass_lists]
-    S_rows = max(R_eff, max(r1 - r0 for r0, r1 in slab_row_spans))
-    if r_eff >= 2 and S_rows >= local_rows and c_eff < 2:
-        return None
-    W_max = max(len(ps) for ps in slab_pass_lists)
-    row_starts_l: list[int] = []
-    row_spans_l: list[tuple[int, int]] = []
-    row_windows_l: list[np.ndarray] = []
-    for (row_lo, row_hi), passes in zip(slab_row_spans, slab_pass_lists):
-        rs = min(int(row_lo), local_rows - S_rows)
-        rlo = int(row_lo) - rs
-        rhi = int(row_hi) - rs
-        assert 0 <= rs <= local_rows - S_rows
-        assert 0 <= rlo < rhi <= S_rows
-        tbl = np.zeros((W_max, 4), dtype=np.int32)
-        for idx, (x0, x1) in enumerate(passes):
-            xr = int(x1 - x0)
-            rel_x0 = int(x0 - rs)
-            s_rel = min(rel_x0, S_rows - R_eff)
-            lo = rel_x0 - s_rel
-            hi = lo + xr
-            s_full = rs + s_rel
-            assert 0 <= s_rel <= S_rows - R_eff
-            assert 0 <= s_full <= local_rows - R_eff
-            assert 0 <= lo < hi <= R_eff
-            tbl[idx] = (s_full, s_rel, lo, hi)
-        row_starts_l.append(rs)
-        row_spans_l.append((rlo, rhi))
-        row_windows_l.append(tbl)
     return ChiSubTile2DPlan(
-        n_row_slabs=r_eff,
-        n_col_slabs=c_eff,
-        R=R_eff,
-        S_rows=S_rows,
-        S_cols=S_cols,
-        W_max=W_max,
-        row_starts=tuple(row_starts_l),
-        row_spans=tuple(row_spans_l),
-        row_windows=tuple(row_windows_l),
-        col_starts=col_starts,
-        col_spans=col_spans,
+        **{f.name: getattr(grid, f.name) for f in _dc_fields(SubTile2DGrid)},
         out_host_spill=bool(out_host_spill),
     )
 
@@ -1354,21 +1238,13 @@ def choose_chi_subtile_2d(
     if room <= 0.0:
         return None
 
+    from .subtile_stream import select_subtile_2d_grid
+
     row_cuts = _get_row_cuts()
     col_cuts = sorted(orbit_cuts(g_rsrc, py, ns))
-    max_n_mu = min(32, len(row_cuts) + 1)
-    max_n_nu = min(32, len(col_cuts) + 1)
-    candidates = sorted(
-        (n_mu * n_nu, n_nu, n_mu)
-        for n_nu in range(1, max_n_nu + 1)
-        for n_mu in range(n_nu, max_n_mu + 1)
-        if not (n_mu == 1 and n_nu == 1)
-    )
     r_cache: dict[int, int] = {}
-    target_room = 0.90 * room
-    for _area, n_nu, n_mu in candidates:
-        est_sm = max(1, int(math.ceil(local_rows / n_mu)))
-        est_sn = max(1, int(math.ceil(local_cols / n_nu)))
+
+    def _need_est(est_sm: int, est_sn: int) -> float:
         r_est = r_cache.get(est_sn)
         if r_est is None:
             rb_e = _chi_row_bytes_for(
@@ -1376,19 +1252,25 @@ def choose_chi_subtile_2d(
                 greens=greens, nu=est_sn)
             r_e, _ = plan_windows(local_rows, rb_e, lambda: row_cuts)
             r_est = r_cache[est_sn] = int(r_e)
-        if _pass_need(est_sm, est_sn, r_est) > target_room:
-            continue
-        cand = plan_chi_subtile_2d(
+        return _pass_need(est_sm, est_sn, r_est)
+
+    return select_subtile_2d_grid(
+        local_rows,
+        local_cols,
+        need_bytes_fn=_need_est,
+        room_bytes=room,
+        safety=0.90,
+        max_slabs=32,
+        max_row_slabs=len(row_cuts) + 1,
+        max_col_slabs=len(col_cuts) + 1,
+        build_fn=lambda n_mu, n_nu: plan_chi_subtile_2d(
             mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
             face_shape=face_shape, n_out=n_out, complex_contour=complex_contour,
             real_times=real_times, target_row_slabs=n_mu, target_col_slabs=n_nu,
             out_host_spill=bool(out_host_spill), row_cuts=row_cuts, col_cuts=col_cuts,
-        )
-        if cand is None:
-            continue
-        if _pass_need(cand.S_rows, cand.S_cols, cand.R) <= room:
-            return cand
-    return None
+        ),
+        verify_need_fn=lambda cand: _pass_need(cand.S_rows, cand.S_cols, cand.R),
+    )
 
 
 _CHI_SUBTILE_2D_KERNEL_CACHE: dict = {}
@@ -2219,14 +2101,18 @@ def _get_chi_fractional_contour_kernel_face(
             # contractions alive; it adds no nodes or transforms.
             initial = jax.lax.with_sharding_constraint(
                 jnp.zeros((nk, n_mu, n_mu), jnp.complex128), chi_R_shard)
+            idx_tbl = jax.lax.optimization_barrier(jnp.arange(2, dtype=jnp.int32))
+
             def orientation(carry, index):
-                occ_f_i, occ_u_i = jax.lax.optimization_barrier((occ_f[index], occ_u[index]))
+                sign = jnp.where(index == 0, 1.0, -1.0)
+                carry, occ_f_i, occ_u_i, sign = jax.lax.optimization_barrier(
+                    (carry, occ_f[index], occ_u[index], sign))
                 value = spin_correlation(occ_f_i, -time, energy_reference[0],
                                          occ_u_i, time, energy_reference[1])
                 even, odd = carry
-                return jax.lax.optimization_barrier(
-                    (even + jnp.where(index == 0, value, -value), odd + value)), None
-            result, _ = jax.lax.scan(orientation, (initial, initial), jnp.arange(2), unroll=1)
+                return (even + sign * value, odd + value), None
+
+            result, _ = jax.lax.scan(orientation, (initial, initial), idx_tbl, unroll=1)
             return result
 
 
@@ -3540,7 +3426,23 @@ def _minimax_chi_operands(wfns, eref, vmax, cmin, t, alpha):
 
 # One-shot metadata handoff from precompile_chi0 -> compute_chi0 (zero device arrays)
 # so compile-time table allocations never cause compute_chi0 to re-plan a different 2D grid.
+# Keyed by weakref.ref(k_unfold_plan) with weakref.finalize eviction (never raw id()).
 _CHI_PRECOMPILED_SUBTILE_ROOM: dict = {}
+
+
+def clear_chi_precompile_cache() -> None:
+    """Clear the precompile_chi0 -> compute_chi0 2D sub-tile room handoff cache."""
+    _CHI_PRECOMPILED_SUBTILE_ROOM.clear()
+
+
+try:
+    import runtime as _runtime_hooks
+    if hasattr(_runtime_hooks, "register_stage_cache_hook"):
+        _runtime_hooks.register_stage_cache_hook(
+            "gw.w_isdf.clear_chi_precompile_cache", clear_chi_precompile_cache,
+        )
+except Exception:  # noqa: BLE001
+    pass
 
 
 def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
@@ -3597,10 +3499,17 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             b_cur = float(device_budget_bytes())
             live_cur = float(_mem.room(bucketed=False)) if _mem.run() else None
             room_cur = max(0.0, min(b_cur - f_est, live_cur) if live_cur is not None else (b_cur - f_est))
+            try:
+                plan_ref = weakref.ref(k_unfold_plan)
+            except TypeError:
+                plan_ref = None
             pre_key = (
-                _mesh_key(mesh_xy), kgrid, int(n_out), int(n_q_out),
-                bool(complex_contour), bool(real_times), bool(return_host_spill),
-                tuple(int(v) for v in face_shape), id(k_unfold_plan),
+                (
+                    _mesh_key(mesh_xy), kgrid, int(n_out), int(n_q_out),
+                    bool(complex_contour), bool(real_times), bool(return_host_spill),
+                    tuple(int(v) for v in face_shape), plan_ref,
+                )
+                if plan_ref is not None else None
             )
             if compile_only:
                 chi_plan = choose_chi_subtile_2d(
@@ -3610,9 +3519,17 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                     out_host_spill=bool(return_host_spill),
                     live_room_bytes=room_cur,
                 )
-                _CHI_PRECOMPILED_SUBTILE_ROOM[pre_key] = (b_cur, room_cur, chi_plan)
+                if pre_key is not None:
+                    _CHI_PRECOMPILED_SUBTILE_ROOM[pre_key] = (b_cur, room_cur, chi_plan)
+                    weakref.finalize(
+                        k_unfold_plan, _CHI_PRECOMPILED_SUBTILE_ROOM.pop, pre_key, None,
+                    )
             else:
-                pre_hit = _CHI_PRECOMPILED_SUBTILE_ROOM.pop(pre_key, None)
+                pre_hit = (
+                    _CHI_PRECOMPILED_SUBTILE_ROOM.pop(pre_key, None)
+                    if (pre_key is not None and plan_ref is not None and plan_ref() is k_unfold_plan)
+                    else None
+                )
                 if (
                     pre_hit is not None
                     and abs(pre_hit[0] - b_cur) <= 1.0

@@ -55,6 +55,7 @@ def _make_crystal_wfn_stub(
     sym_matrices: np.ndarray,
     trs_holds: bool,
     nbands: int = 8,
+    nspinor: int = 1,
 ):
     nk = int(kfrac.shape[0])
     n_sym = int(sym_matrices.shape[0])
@@ -65,7 +66,7 @@ def _make_crystal_wfn_stub(
         kgrid=tuple(int(v) for v in kgrid),
         fft_grid=tuple(int(v) for v in fft_grid),
         nspin=1,
-        nspinor=1,
+        nspinor=int(nspinor),
         n_sym=n_sym,
         ntran=n_sym,
         sym_matrices=np.asarray(sym_matrices, dtype=np.int32),
@@ -93,11 +94,13 @@ def _build_ibz_crystal_fixture(
     nb_full: int = 8,
     nb_sig: int = 4,
     n_occ: int = 3,
+    nspinor: int = 1,
 ):
     """Build a P=4 (2x2) IBZ crystal fixture with 12 centroids (local_rows=local_cols=6).
 
     ``kgrid = (3, 3, 1)``, ``fft_grid = (2, 3, 2)``, mirror ``M_y = diag(1, -1, 1)``.
     Orbit cuts on the 6 local rows/cols allow exact 2x2, 3x2, and 2x1 sub-tile partitions.
+    When ``nspinor=2``, ``M_y`` and time reversal carry non-trivial SU(2) spin actions.
     """
     from common.centroid_basis import PackedCentroidBasis
     from common.collectives import device_put_process_local
@@ -106,6 +109,7 @@ def _build_ibz_crystal_fixture(
     from gw.wavefunction_bundle import BandSlices, ParentGreenCarrier, Wavefunctions
     from symmetry_maps import QirrOperator, SymMaps, q_negation_index
 
+    ns = int(nspinor)
     rng = np.random.default_rng(seed)
     kgrid = (3, 3, 1)
     fft_grid = (2, 3, 2)
@@ -137,12 +141,12 @@ def _build_ibz_crystal_fixture(
 
     wfn = _make_crystal_wfn_stub(
         k_irr_frac, kgrid=kgrid, fft_grid=fft_grid, sym_matrices=sym_mats,
-        trs_holds=trs_allowed, nbands=nb_full,
+        trs_holds=trs_allowed, nbands=nb_full, nspinor=ns,
     )
     sym = SymMaps(wfn)
     basis = PackedCentroidBasis.build(cidx, sym, fft_grid, mesh)
     plan = build_centroid_k_unfold_plan(
-        sym, cidx, fft_grid, mesh, nspinor=1,
+        sym, cidx, fft_grid, mesh, nspinor=ns,
         parent_k_frac=k_irr_frac, layout=basis.layout,
     )
 
@@ -154,21 +158,22 @@ def _build_ibz_crystal_fixture(
         L_my_can[idx_c, 1] = 0.0 if ry == 0 else -1.0
 
     psi_parent_can = (
-        rng.normal(size=(n_k_irr, nb_full, 1, logical_mu))
-        + 1j * rng.normal(size=(n_k_irr, nb_full, 1, logical_mu))
-    ) / np.sqrt(logical_mu * nb_full)
-    for ip in range(n_k_irr):
-        kf = k_irr_frac[ip]
-        if abs((2.0 * kf[1]) - round(2.0 * kf[1])) < 1e-10:
-            psi_parent_can[ip] = 0.5 * (psi_parent_can[ip] + psi_parent_can[ip][:, :, perm_my])
-        if trs_allowed and np.allclose(2.0 * kf, np.rint(2.0 * kf), atol=1e-10):
-            psi_parent_can[ip] = psi_parent_can[ip].real.astype(np.complex128)
-        elif trs_allowed and abs((2.0 * kf[0]) - round(2.0 * kf[0])) < 1e-10:
-            ph_my = np.exp(2j * np.pi * (L_my_can @ kf))
-            psi_parent_can[ip] = 0.5 * (
-                psi_parent_can[ip]
-                + np.conj(psi_parent_can[ip][:, :, perm_my] * ph_my[None, None, :])
-            )
+        rng.normal(size=(n_k_irr, nb_full, ns, logical_mu))
+        + 1j * rng.normal(size=(n_k_irr, nb_full, ns, logical_mu))
+    ) / np.sqrt(logical_mu * nb_full * ns)
+    if ns == 1:
+        for ip in range(n_k_irr):
+            kf = k_irr_frac[ip]
+            if abs((2.0 * kf[1]) - round(2.0 * kf[1])) < 1e-10:
+                psi_parent_can[ip] = 0.5 * (psi_parent_can[ip] + psi_parent_can[ip][:, :, perm_my])
+            if trs_allowed and np.allclose(2.0 * kf, np.rint(2.0 * kf), atol=1e-10):
+                psi_parent_can[ip] = psi_parent_can[ip].real.astype(np.complex128)
+            elif trs_allowed and abs((2.0 * kf[0]) - round(2.0 * kf[0])) < 1e-10:
+                ph_my = np.exp(2j * np.pi * (L_my_can @ kf))
+                psi_parent_can[ip] = 0.5 * (
+                    psi_parent_can[ip]
+                    + np.conj(psi_parent_can[ip][:, :, perm_my] * ph_my[None, None, :])
+                )
 
     base_e = np.concatenate([
         np.linspace(-0.85, -0.25, n_occ),
@@ -193,9 +198,9 @@ def _build_ibz_crystal_fixture(
     occ_full = occ_parent[np.asarray(plan.irr_idx, dtype=np.int64)]
 
     n_pk = int(basis.n_packed)
-    psi_parent_pk = basis.pack_host(psi_parent_can, axis=3)  # (n_par, nb, 1, n_pk)
-    psi_mun_np = np.transpose(psi_parent_pk, (0, 2, 3, 1))    # (n_par, 1, n_pk, nb)
-    psi_nmu_np = psi_parent_pk                                # (n_par, nb, 1, n_pk)
+    psi_parent_pk = basis.pack_host(psi_parent_can, axis=3)  # (n_par, nb, ns, n_pk)
+    psi_mun_np = np.transpose(psi_parent_pk, (0, 2, 3, 1))    # (n_par, ns, n_pk, nb)
+    psi_nmu_np = psi_parent_pk                                # (n_par, nb, ns, n_pk)
     psi_mun_dev = device_put_process_local(psi_mun_np, NamedSharding(mesh, P(None, None, "x", "y")))
     psi_nmu_dev = device_put_process_local(psi_nmu_np, NamedSharding(mesh, P(None, "x", None, "y")))
     enk_par_dev = device_put_process_local(e_parent, NamedSharding(mesh, P()))
@@ -219,8 +224,8 @@ def _build_ibz_crystal_fixture(
         b_id_4_sigma_user=nb_full,
         nelec=n_occ,
         nspin=1,
-        nspinor=1,
-        nspinor_wfnfile=1,
+        nspinor=ns,
+        nspinor_wfnfile=ns,
         cell_volume=float(wfn.celvol),
         bvec=np.asarray(wfn.bvec, dtype=np.float64),
     )
@@ -1345,3 +1350,520 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
         prices80["GN-PPM fit"][0][1].bytes(),
         prices80["Sigma tau sweep"][0][1].bytes(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave 27D Tests: nspinor=2 SOC 2D subtile parity, Sigma_x QHostSpill,
+# invalid_static host-streamed parity, ROCm scratch & audit cleanups
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trs_allowed", [True, False])
+def test_w27d_1_spinor_soc_2d_subtile_axis_chi0_and_sigma_c_parity_p4(monkeypatch, trs_allowed):
+    """End-to-end nspinor=2 (SOC, non-trivial SU(2) spin_action) 2D sub-tile 'axis' parity
+    for BOTH chi0 and Sigma_c (< 1e-11 vs 1x1 / 'face' reference)."""
+    from common import collectives
+    from common.units import RYD_TO_EV
+    from ffi import fft as F
+    from gw.gw_config import ComputeMode
+    from gw.minimax_screening import build_imag_probe_response_rule, build_static_quadrature
+    from gw.mpa.sigma import (
+        MemoryPoleSource,
+        branches_for_omega_grid,
+        compute_sigma_c_mpa_omega_grid,
+    )
+    from gw.ppm_sigma import ppm_fermi_frame
+    from gw.screening import compute_screening_model
+    from gw.w_isdf import compute_chi0, compute_chi0_imag_ordered
+    from lxkit import memory
+    from symmetry_maps import q_negation_index
+
+    mesh = _mesh4((2, 2))
+    monkeypatch.setattr(memory, "room", lambda **kw: 1 << 40)
+    fx = _build_ibz_crystal_fixture(
+        mesh, trs_allowed=trs_allowed, seed=27810 + int(trs_allowed), nspinor=2,
+    )
+    wfns, meta, sym, V_q, cidx, plan = (
+        fx["wfns"], fx["meta"], fx["sym"], fx["V_q"], fx["cidx"], fx["plan"],
+    )
+    # Confirm genuinely non-trivial off-diagonal SU(2) spin_action (mirror M_y + TRS)
+    sa = np.asarray(plan.spin_action_full)
+    assert sa.shape[-2:] == (2, 2)
+    offdiag = np.maximum(np.abs(sa[:, 0, 1]), np.abs(sa[:, 1, 0]))
+    assert float(np.max(offdiag)) > 0.5, f"Expected non-trivial SU(2) spin_action, got {sa}"
+    cfg = _make_gn_ppm_config()
+
+    with F.xla_reference():
+        quad, e_ref = build_static_quadrature(
+            wfns, cfg.minimax_config, print_fn=lambda *a, **k: None,
+        )
+        q_ibz = tuple(int(v) for v in np.asarray(sym.q_irr_full_idx, dtype=np.int64))
+        q_neg = np.asarray(q_negation_index(meta.kgrid), dtype=np.int64)
+
+        # 1) chi0 SOC 2D sub-tile "axis" parity (resident & QHostSpill)
+        if trs_allowed:
+            ref_chi = np.asarray(compute_chi0(
+                wfns, quad, meta, mesh,
+                energy_reference=e_ref, selected_q=q_ibz, _force_chi_subtile_2d=None,
+            ))
+            for grid_2d in ((2, 2), (3, 2)):
+                got_r = np.asarray(compute_chi0(
+                    wfns, quad, meta, mesh,
+                    energy_reference=e_ref, selected_q=q_ibz,
+                    return_host_spill=False, _force_chi_subtile_2d=grid_2d,
+                ))
+                assert float(np.max(np.abs(got_r - ref_chi))) < 1e-11
+                got_h = compute_chi0(
+                    wfns, quad, meta, mesh,
+                    energy_reference=e_ref, selected_q=q_ibz,
+                    return_host_spill=True, _force_chi_subtile_2d=grid_2d,
+                )
+                assert collectives.is_host_spill(got_h)
+                got_h_np = np.asarray(collectives.restore_q_host_spill(got_h, consume=True))
+                assert float(np.max(np.abs(got_h_np - ref_chi))) < 1e-11
+        else:
+            quad_probe = build_imag_probe_response_rule(
+                quad, float(cfg.ppm.omega_p), cfg.minimax_config,
+                with_odd_kernel=True, print_fn=None,
+            )
+            ref_chi = np.asarray(compute_chi0_imag_ordered(
+                wfns, quad_probe, meta, mesh,
+                q_neg_index=q_neg, energy_reference=e_ref,
+                selected_q=q_ibz, _force_chi_subtile_2d=None,
+            ))
+            for grid_2d in ((2, 2), (3, 2)):
+                got_h = compute_chi0_imag_ordered(
+                    wfns, quad_probe, meta, mesh,
+                    q_neg_index=q_neg, energy_reference=e_ref,
+                    selected_q=q_ibz, return_host_spill=True,
+                    _force_chi_subtile_2d=grid_2d,
+                )
+                got_h_np = np.asarray(collectives.restore_q_host_spill(got_h, consume=True))
+                assert float(np.max(np.abs(got_h_np - ref_chi))) < 1e-11
+
+        # 2) Sigma_c SOC 2D sub-tile "axis" parity (resident & QHostSpill + band_brackets)
+        W_res = compute_screening_model(
+            ComputeMode.GN_PPM, wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
+            run_dir="/tmp", label="w27d_soc_sig", material_class="insulator",
+            _force_host_staged=False, print_fn=lambda *a, **k: None,
+        )
+        ppm_res = _fit_ppm_resident(W_res, V_q, cfg, meta, mesh, trs_allowed=trs_allowed)
+        enk_full = jnp.asarray(wfns.enk, dtype=jnp.float64)
+        occ_full = jnp.asarray(wfns.occ, dtype=jnp.float64)
+        efermi_ry = float(jax.device_get(ppm_fermi_frame(enk_full, occ_full)))
+        E_cond = jnp.maximum(enk_full - efermi_ry, 0.0)
+        H_val = jnp.maximum(efermi_ry - enk_full, 0.0)
+        Om_abs = jnp.maximum(jnp.real(ppm_res.Omega_q), 0.0).astype(jnp.float64)
+        live = (Om_abs > 1e-14) & jnp.asarray(ppm_res.valid_mask_q, dtype=bool)
+        Om_live = jnp.where(live, Om_abs, 0.0)
+        B_live = jnp.where(live, jnp.asarray(ppm_res.B_q, dtype=jnp.complex128), 0.0)
+        D_live = (
+            None if ppm_res.B_odd_q is None
+            else jnp.where(live, jnp.asarray(ppm_res.B_odd_q, dtype=jnp.complex128), 0.0)
+        )
+
+        def _make_src(hs: bool):
+            prov = {"source": "test_w27d_soc", "trs": bool(trs_allowed)}
+            if hs:
+                return MemoryPoleSource(
+                    collectives.spill_to_q_host(Om_live, delete=False),
+                    collectives.spill_to_q_host(B_live, delete=False),
+                    None if D_live is None else collectives.spill_to_q_host(D_live, delete=False),
+                    consume=False, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh,
+                    q_wedge=ppm_res.q_wedge, already_packed=True,
+                    active_mask=meta.mu_basis.active_mask, provenance=prov, host_staged=True,
+                )
+            return MemoryPoleSource(
+                Om_live[None], B_live[None], None if D_live is None else D_live[None],
+                consume=False, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh,
+                q_wedge=ppm_res.q_wedge, already_packed=True,
+                active_mask=meta.mu_basis.active_mask, provenance=prov, host_staged=False,
+            )
+
+        omega_grid_ry = np.array([-0.3, 0.0, 0.4], dtype=np.float64)
+        br_grid = branches_for_omega_grid(
+            omega_grid_ry, E_cond=E_cond, H_val=H_val,
+            cond_mask=(occ_full <= 0.5), val_mask=(occ_full > 0.5),
+        )
+        band_brackets = ((0, 6), (6, 8))
+        band_counts = (6, 8)
+        ref_sig = compute_sigma_c_mpa_omega_grid(
+            wfns, _make_src(False), meta, mesh,
+            efermi_ry=efermi_ry, omega_grid_ry=omega_grid_ry, sigma_branches=br_grid,
+            regularization_width_ry=0.5 / RYD_TO_EV, quadrature_eps=1e-6,
+            omega_grid_step_ry=0.5 / RYD_TO_EV,
+            band_brackets=band_brackets, band_counts=band_counts,
+            analytic_line=False, odd_reference=False, consume_source=False,
+            _force_pole_slabs=1, print_fn=lambda *a, **k: None,
+        )
+        ref_pts = [np.asarray(ref_sig.sigma_c_kij.point(i)) for i in range(len(band_counts))]
+        assert float(np.max(np.abs(ref_pts[-1]))) > 1e-6
+
+        for grid_2d in ((2, 2), (3, 2)):
+            for hs in (False, True):
+                got_sig = compute_sigma_c_mpa_omega_grid(
+                    wfns, _make_src(hs), meta, mesh,
+                    efermi_ry=efermi_ry, omega_grid_ry=omega_grid_ry, sigma_branches=br_grid,
+                    regularization_width_ry=0.5 / RYD_TO_EV, quadrature_eps=1e-6,
+                    omega_grid_step_ry=0.5 / RYD_TO_EV,
+                    band_brackets=band_brackets, band_counts=band_counts,
+                    analytic_line=False, odd_reference=False, consume_source=False,
+                    _force_subtile_2d=grid_2d, print_fn=lambda *a, **k: None,
+                )
+                for i_pt, nb_c in enumerate(band_counts):
+                    err = float(np.max(np.abs(np.asarray(got_sig.sigma_c_kij.point(i_pt)) - ref_pts[i_pt])))
+                    assert err < 1e-11, (
+                        f"SOC Sigma_c {grid_2d} hs={hs} trs={trs_allowed} nb={nb_c} err={err:.3e}"
+                    )
+
+
+@pytest.mark.parametrize("nspinor", [1, 2])
+@pytest.mark.parametrize("trs_allowed", [True, False])
+def test_w27d_2_sigma_x_qhostspill_2d_subtile_parity_p4(monkeypatch, nspinor, trs_allowed):
+    """Cliff #2b: Sigma_x (and COHSEX SX/COH) with QHostSpill V_q matches resident V_q (< 1e-12)
+    across 2x2 / 3x2 2D sub-tile 'axis', 2x1 row-slab 'face', and 1-q fallback."""
+    from common import collectives
+    from ffi import fft as F
+    from gw.cohsex_sigma import compute_cohsex_sigma, compute_sigma_x
+    from lxkit import memory
+
+    mesh = _mesh4((2, 2))
+    monkeypatch.setattr(memory, "room", lambda **kw: 1 << 40)
+    fx = _build_ibz_crystal_fixture(
+        mesh, trs_allowed=trs_allowed, seed=27820 + 10 * nspinor + int(trs_allowed), nspinor=nspinor,
+    )
+    wfns, meta, V_q = fx["wfns"], fx["meta"], fx["V_q"]
+
+    with F.xla_reference():
+        ref_x = np.asarray(compute_sigma_x(wfns, V_q, meta, mesh))
+        assert float(np.max(np.abs(ref_x))) > 1e-6
+
+        # 1) Wedge QirrOperator(values=QHostSpill) across auto, 2x2, 3x2, 2x1, and 1-q (1,1)
+        V_spill_op = dataclasses.replace(
+            V_q, values=collectives.spill_to_q_host(V_q.values, delete=False), load=None,
+        )
+        # Ensure restore_q_host_spill is NEVER called on the full (Q, mu, mu) QHostSpill!
+        monkeypatch.setattr(
+            collectives, "restore_q_host_spill",
+            lambda *a, **k: pytest.fail("Sigma_x must not materialize full (Q, mu, mu) from QHostSpill"),
+        )
+        for grid_2d in (None, (2, 2), (3, 2), (2, 1), (1, 1)):
+            got_x = np.asarray(compute_sigma_x(
+                wfns, V_spill_op, meta, mesh, _force_subtile_2d=grid_2d,
+            ))
+            err = float(np.max(np.abs(got_x - ref_x)))
+            assert err < 1e-12, (
+                f"Sigma_x QHostSpill ns={nspinor} trs={trs_allowed} grid={grid_2d}: err={err:.3e}"
+            )
+
+        # 2) Bare whole-zone QHostSpill V_q (unfolded full BZ) also matches resident (< 1e-12)
+        V_full_dev = V_q.unfold(mesh)
+        V_full_spill = collectives.spill_to_q_host(V_full_dev, delete=True)
+        got_full = np.asarray(compute_sigma_x(
+            wfns, V_full_spill, meta, mesh, _force_subtile_2d=(2, 2),
+        ))
+        assert float(np.max(np.abs(got_full - ref_x))) < 1e-12
+
+        # 3) COHSEX (SX + COH + X) with W_q and V_q both QHostSpills matches resident (< 1e-12)
+        W_q_res = dataclasses.replace(V_q, values=0.75 * V_q.values, load=None)
+        W_spill_op = dataclasses.replace(
+            W_q_res, values=collectives.spill_to_q_host(W_q_res.values, delete=False), load=None,
+        )
+        ref_cs = compute_cohsex_sigma(wfns, V_q, W_q_res, meta, mesh, do_screened=True)
+        got_cs = compute_cohsex_sigma(
+            wfns, V_spill_op, W_spill_op, meta, mesh, do_screened=True, _force_subtile_2d=(2, 2),
+        )
+        for key in ("sig_sx", "sig_coh", "sig_x"):
+            err_cs = float(np.max(np.abs(np.asarray(got_cs[key]) - np.asarray(ref_cs[key]))))
+            assert err_cs < 1e-12, f"COHSEX QHostSpill {key} ns={nspinor} err={err_cs:.3e}"
+
+
+@pytest.mark.parametrize("nspinor", [1, 2])
+def test_w27d_3_invalid_static_host_streamed_parity_p4(monkeypatch, nspinor):
+    """Cliff #3: sigma.invalid_static host-streamed 2D sub-tile matches resident W_static_arr
+    (< 1e-12) and NEVER allocates full (Q, mu, mu) W_static_arr on GPU."""
+    from common import collectives
+    from common.collectives import device_put_process_local
+    from ffi import fft as F
+    from gw import ppm_sigma
+    from gw.gw_config import ComputeMode, ScreeningDiagrams
+    from gw.minimax_screening import build_static_quadrature
+    from gw.ppm_sigma import (
+        _compute_invalid_static_sigma,
+        _invalid_static_coh_by_bracket,
+        compute_sigma_c_ppm_omega_grid,
+    )
+    from gw.screening import compute_screening_model
+    from lxkit import memory
+
+    mesh = _mesh4((2, 2))
+    monkeypatch.setattr(memory, "room", lambda **kw: 1 << 40)
+    fx = _build_ibz_crystal_fixture(mesh, trs_allowed=True, seed=27830 + nspinor, nspinor=nspinor)
+    wfns, meta, sym, V_q, cidx = fx["wfns"], fx["meta"], fx["sym"], fx["V_q"], fx["cidx"]
+    cfg = _make_gn_ppm_config()
+    omega_grid_ry = np.array([-0.25, 0.0, 0.30], dtype=np.float64)
+
+    with F.xla_reference():
+        quad, e_ref = build_static_quadrature(
+            wfns, cfg.minimax_config, print_fn=lambda *a, **k: None,
+        )
+        W_res = compute_screening_model(
+            ComputeMode.GN_PPM, wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
+            run_dir="/tmp", label="w27d_invst", material_class="insulator",
+            _force_host_staged=False, print_fn=lambda *a, **k: None,
+        )
+        ppm_res = _fit_ppm_resident(W_res, V_q, cfg, meta, mesh, trs_allowed=True)
+        # Mark a non-trivial subset of modes invalid on q=0 and q=2 (leaving q=1 clean!)
+        val_np = np.asarray(ppm_res.valid_mask_q, dtype=bool).copy()
+        val_np[0, :4, :4] = False
+        if val_np.shape[0] > 2:
+            val_np[2, 2:8, 2:8] = False
+        face = ppm_res.Omega_q.sharding
+        val_dev = device_put_process_local(val_np, face)
+        om_abs = jnp.maximum(jnp.real(ppm_res.Omega_q), 0.0).astype(jnp.float64)
+        inv_mask = (om_abs > 1e-14) & (~val_dev)
+        fb = float(cfg.ppm.fallback_omega)
+        W_static_res = jnp.where(
+            inv_mask,
+            jnp.asarray(-2.0 / fb, dtype=jnp.complex128) * jnp.asarray(ppm_res.B_q, dtype=jnp.complex128),
+            jnp.zeros_like(ppm_res.B_q, dtype=jnp.complex128),
+        )
+        assert float(jax.device_get(jnp.max(jnp.abs(W_static_res)))) > 1e-6
+
+        # 1) Direct QHostSpill parity for _compute_invalid_static_sigma and _invalid_static_coh_by_bracket
+        W_static_spill = collectives.spill_to_q_host(W_static_res, delete=False)
+        brackets = ((0, 6), (6, 8))
+        ref_tot = np.asarray(_compute_invalid_static_sigma(
+            wfns, W_static_res, None, meta, mesh,
+            q_wedge=ppm_res.q_wedge, coulomb_hole=True, already_masked=True,
+        ))
+        ref_br_d, ref_br_tot = _invalid_static_coh_by_bracket(
+            wfns, W_static_res, None, meta, mesh, brackets,
+            q_wedge=ppm_res.q_wedge, return_total=True, already_masked=True,
+        )
+        ref_br_tot_np = np.asarray(ref_br_tot)
+        for grid_2d in ((2, 2), (2, 1), (1, 1)):
+            got_tot = np.asarray(_compute_invalid_static_sigma(
+                wfns, W_static_spill, None, meta, mesh,
+                q_wedge=ppm_res.q_wedge, coulomb_hole=True, already_masked=True,
+                sum_layout=None, _force_subtile_2d=grid_2d,
+            ))
+            assert float(np.max(np.abs(got_tot - ref_tot))) < 1e-12
+            got_br_d, got_br_tot = _invalid_static_coh_by_bracket(
+                wfns, W_static_spill, None, meta, mesh, brackets,
+                q_wedge=ppm_res.q_wedge, return_total=True, already_masked=True,
+                sum_layout=None, _force_subtile_2d=grid_2d,
+            )
+            assert float(np.max(np.abs(got_br_d - ref_br_d))) < 1e-12
+            assert float(np.max(np.abs(np.asarray(got_br_tot) - ref_br_tot_np))) < 1e-12
+
+        # 2) End-to-end host-staged compute_sigma_c_ppm_omega_grid matches resident (< 1e-12)
+        #    AND never allocates full (nq, n_mu, n_mu) W_static_arr!
+        ppm_res_inv = dataclasses.replace(ppm_res, Wc0_q=None, valid_mask_q=val_dev)
+        ppm_hs = dataclasses.replace(
+            ppm_res_inv,
+            Omega_q=collectives.spill_to_q_host(ppm_res_inv.Omega_q, delete=False),
+            B_q=collectives.spill_to_q_host(ppm_res_inv.B_q, delete=False),
+            valid_mask_q=collectives.spill_to_q_host(val_dev, delete=False),
+            B_odd_q=None,
+            host_staged=True,
+        )
+        full_shape = tuple(int(s) for s in ppm_res.B_q.shape)
+        res_out = compute_sigma_c_ppm_omega_grid(
+            wfns, ppm_res_inv, meta, mesh,
+            ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+            ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+            omega_grid_ry=omega_grid_ry, consume_ppm=False,
+            print_fn=lambda *a, **k: None,
+        )
+
+        orig_zeros = ppm_sigma._sharded_zeros_program
+        alloc_shapes: list[tuple[int, ...]] = []
+
+        def _spy_zeros(shape, sharding):
+            alloc_shapes.append(tuple(int(s) for s in shape))
+            return orig_zeros(shape, sharding)
+
+        monkeypatch.setattr(ppm_sigma, "_sharded_zeros_program", _spy_zeros)
+        hs_out = compute_sigma_c_ppm_omega_grid(
+            wfns, ppm_hs, meta, mesh,
+            ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+            ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+            omega_grid_ry=omega_grid_ry, consume_ppm=True,
+            print_fn=lambda *a, **k: None,
+        )
+        assert full_shape not in alloc_shapes, (
+            f"Host-staged sigma.invalid_static allocated full {full_shape} GPU W_static_arr! ({alloc_shapes})"
+        )
+        if hasattr(hs_out.sigma_c_kij, "point"):
+            for i_pt in range(len(hs_out.band_counts)):
+                err_e2e = float(np.max(np.abs(
+                    np.asarray(hs_out.sigma_c_kij.point(i_pt))
+                    - np.asarray(res_out.sigma_c_kij.point(i_pt))
+                )))
+                assert err_e2e < 1e-12, (
+                    f"End-to-end host-staged invalid_static ns={nspinor} pt={i_pt} err={err_e2e:.3e}"
+                )
+        else:
+            err_e2e = float(np.max(np.abs(np.asarray(hs_out.sigma_c_kij) - np.asarray(res_out.sigma_c_kij))))
+            assert err_e2e < 1e-12, f"End-to-end host-staged invalid_static ns={nspinor} err={err_e2e:.3e}"
+
+
+def test_w27d_4_rocm_kconv_scratch_kin_ion_plan_bse_force_face_and_cleanups(monkeypatch):
+    """Regression checks for ROCm chi0/sigma scratch, chi0_route ns=2 scratch,
+    kin_ion psi_G pricing, SF-B weakref cache, SF-C bse_setup _force_face,
+    NICE-1 bool broadcast, and SF-A 1-q host pole packing."""
+    import gc
+    import inspect
+    import weakref
+    import distrib_la
+    from bandstructure import bse_setup
+    from common import collectives, fft_helpers, memory_plan as mp
+    from common.collectives import device_put_process_local
+    from ffi import fft as ffi_fft
+    from gw import greens_function_kernel as gfk, stage_inventory as inv, w_isdf
+    from gw.mpa import sigma as mpa_sigma
+
+    mesh = _mesh4((2, 2))
+
+    # 1) ROCm chi0_kconv_scratch & sigma_kconv_scratch return non-zero exact bounds
+    monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "ROCM")
+    monkeypatch.setattr(fft_helpers, "kconv_backend", lambda _m, _kg: "xla")
+    # (8, 8, 8) ns=2 hits ROCm k-box mode-11 split arm -> kdft_kbox_chi_scratch_bytes > 0
+    scr_rocm_kbox = gfk.chi0_kconv_scratch(
+        kgrid=(8, 8, 8), n_parent=64, n_rmu=400, ns=2, mesh=mesh,
+    )
+    tile_rocm, _ = gfk._green_terms(n_parent=64, n_rmu=400, ns=2, n_band=0, mesh=mesh)
+    assert scr_rocm_kbox > 0
+    assert scr_rocm_kbox == ffi_fft.kdft_kbox_chi_scratch_bytes((8, 8, 8), 2, int(tile_rocm))
+    # (24, 24, 24) nk=13824 > KDFT_NK_MAX (10240) -> ROCm hipFFT fallback scratch > 0
+    scr_rocm_hip_chi = gfk.chi0_kconv_scratch(
+        kgrid=(24, 24, 24), n_parent=128, n_rmu=400, ns=2, mesh=mesh,
+    )
+    assert scr_rocm_hip_chi > 0
+    scr_rocm_hip_sig = gfk.sigma_kconv_scratch(
+        kgrid=(24, 24, 24), ns=2, rows=8, n_right=64, mesh=mesh,
+    )
+    assert scr_rocm_hip_sig == ffi_fft.klead_unfold_scratch_bytes(
+        (24, 24, 24), 2, 8 * 64, optin=0, fused_w=False,
+    )
+    assert scr_rocm_hip_sig > 0
+
+    # 2) stage_inventory.chi0_route includes chi0_kconv_scratch on ns=2 large kgrid
+    deck_ns2_3d = inv.Deck(
+        nk=512, n_parent=64, nq=64, ns=2, nb=200, nb_qp=32, ng=5000,
+        fft=(24, 24, 24), nmu=400, kgrid=(8, 8, 8), trs=True, sys_dim=3,
+    )
+    r_rocm = inv.chi0_route(deck_ns2_3d, 16, budget=48.99e9, mesh_shape=(4, 4), platform="ROCM")
+    assert r_rocm["scratch"] > 0.0
+    r_cpu = inv.chi0_route(deck_ns2_3d, 16, budget=48.99e9, mesh_shape=(4, 4), platform="CPU")
+    assert r_cpu["scratch"] == 0.0
+
+    # 3) build_kin_ion_memory_plan includes resident psi_G = 16 * nk_irr * nb * ns * ngkmax / P
+    kin_p = mp.build_kin_ion_memory_plan(
+        nk_irr=16, nb=400, nspinor=2, ngkmax=200000, fft_points=64**3,
+        mesh_shape=(4, 4), budget_bytes=63.4e9, backend="CUDA",
+    )
+    psi_g_expected = 16.0 * 16 * 400 * 2 * 200000 / 16.0
+    assert kin_p.stages[1].peak_bytes >= psi_g_expected
+
+    # 4) SF-B: _CHI_PRECOMPILED_SUBTILE_ROOM weakref eviction + clear_chi_precompile_cache / clear_w_loads
+    class _DummyPlan:
+        pass
+
+    dp = _DummyPlan()
+    k_ref = ("test_sfb", weakref.ref(dp))
+    w_isdf._CHI_PRECOMPILED_SUBTILE_ROOM[k_ref] = (1.0, 1.0, None)
+    weakref.finalize(dp, w_isdf._CHI_PRECOMPILED_SUBTILE_ROOM.pop, k_ref, None)
+    assert k_ref in w_isdf._CHI_PRECOMPILED_SUBTILE_ROOM
+    del dp
+    gc.collect()
+    assert k_ref not in w_isdf._CHI_PRECOMPILED_SUBTILE_ROOM
+    w_isdf._CHI_PRECOMPILED_SUBTILE_ROOM[("manual",)] = (1.0, 1.0, None)
+    mpa_sigma.clear_w_loads()
+    assert len(w_isdf._CHI_PRECOMPILED_SUBTILE_ROOM) == 0
+
+    # 5) SF-C: bse_setup re-evaluates _force_face after skipping WS-box fold
+    bse_src = inspect.getsource(bse_setup)
+    idx_skip = bse_src.index("if not use_grid_fft:")
+    tail = bse_src[idx_skip:idx_skip + 1200]
+    assert "_force_face = bool(use_low_mem_eigh) or (" in tail
+    assert "analytic_qbat_new > 0.90 * _qbat_room_f" in tail
+
+    # 6) NICE-1: broadcast_from_process upcasts np.bool_ -> np.uint8 around psum_replicate
+    seen_dtypes: list[np.dtype] = []
+    monkeypatch.setattr(collectives, "process_rank_world", lambda: (0, 2))
+    monkeypatch.setattr(jax, "local_device_count", lambda: 1)
+    monkeypatch.setattr(
+        collectives, "psum_replicate",
+        lambda arr, _m: (seen_dtypes.append(np.asarray(arr).dtype) or np.asarray(arr)),
+    )
+    b_in = np.array([True, False, True], dtype=np.bool_)
+    b_out = collectives.broadcast_from_process(b_in, src_rank=0, mesh=NS(devices=np.empty(2)))
+    assert seen_dtypes == [np.dtype(np.uint8)]
+    assert b_out.dtype == np.dtype(np.bool_)
+    np.testing.assert_array_equal(b_out, b_in)
+
+    # 7) SF-A: _SpilledPole4DSubtileSource.from_host_pole_source_packed matches full _pack_pole_fields
+    fx = _build_ibz_crystal_fixture(mesh, trs_allowed=True, seed=27841, nspinor=1)
+    basis = fx["basis"]
+    rng = np.random.default_rng(27842)
+    nq_t = 3
+    n_can = int(basis.n_canonical)
+    sh3 = NamedSharding(mesh, P(None, "x", "y"))
+    om_can = device_put_process_local(rng.uniform(0.5, 2.0, size=(nq_t, n_can, n_can)), sh3)
+    b_can = device_put_process_local(
+        rng.normal(size=(nq_t, n_can, n_can)) + 1j * rng.normal(size=(nq_t, n_can, n_can)), sh3,
+    )
+    ref_om, ref_b, _ = mpa_sigma._pack_pole_fields(basis, om_can[None], b_can[None], None, consume=False)
+    fake_hps = NS(
+        Omega=collectives.spill_to_q_host(om_can, delete=False),
+        B=collectives.spill_to_q_host(b_can, delete=False),
+        B_odd=None,
+    )
+    sp = mpa_sigma._SpilledPole4DSubtileSource.from_host_pole_source_packed(
+        fake_hps, basis, mesh, consume=True,
+    )
+    try:
+        n_pk = int(basis.n_packed)
+        got_om, got_b, got_d = sp.read_subtile_2d(0, n_pk // 2, 0, n_pk // 2, include_odd=True, consume=True)
+        assert got_d is None
+        np.testing.assert_allclose(np.asarray(got_om), np.asarray(ref_om), rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(np.asarray(got_b), np.asarray(ref_b), rtol=1e-14, atol=1e-14)
+        got_om.delete()
+        got_b.delete()
+    finally:
+        sp.release()
+
+
+def test_w27d_mf4_static_sigma_face_force_subtile_2d_clamps_col_slabs(monkeypatch):
+    """MF-4 regression: sum_layout='face' + _force_subtile_2d=(2, 2) clamps
+    target_col_slabs=1 instead of crashing with n_col_slabs > 1 under face."""
+    from common import collectives
+    from ffi import fft as F
+    from gw import cohsex_sigma
+    from lxkit import memory
+
+    mesh = _mesh4((2, 2))
+    monkeypatch.setattr(memory, "room", lambda **kw: 1 << 40)
+    fx = _build_ibz_crystal_fixture(mesh, trs_allowed=True, seed=27944, nspinor=1)
+    wfns, meta, V_q = fx["wfns"], fx["meta"], fx["V_q"]
+    V_spill_op = dataclasses.replace(
+        V_q, values=collectives.spill_to_q_host(V_q.values, delete=False), load=None,
+    )
+    sigma_sx_k, _ = cohsex_sigma._make_cohsex_kernels(
+        mesh, meta.kgrid, int(meta.nk_tot), **cohsex_sigma._face_kwargs(wfns),
+    )
+    occ = cohsex_sigma._resolve_Gij(None, meta, mesh, None, compact=True, host=True)
+
+    with F.xla_reference():
+        ref_x = np.asarray(sigma_sx_k(
+            wfns, occ, V_q, finalize_nb=wfns.slices.nb_sigma, sum_layout="face",
+        ))
+        got_x = np.asarray(sigma_sx_k(
+            wfns, occ, V_spill_op, finalize_nb=wfns.slices.nb_sigma,
+            sum_layout="face", _force_subtile_2d=(2, 2),
+        ))
+    np.testing.assert_allclose(got_x, ref_x, rtol=1e-13, atol=1e-13)

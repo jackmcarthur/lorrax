@@ -2115,7 +2115,7 @@ def _create_aligned_h5(
     if align_bytes > 0:
         fapl.set_alignment(align_bytes, align_bytes)
     fid = h5py.h5f.create(os.fsencode(path), h5py.h5f.ACC_TRUNC, fapl=fapl)
-    return h5py.File(fid)
+    return h5py.File(fid, "w")
 
 
 def _fill_band_slab(
