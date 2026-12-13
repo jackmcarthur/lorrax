@@ -231,7 +231,7 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
                         is_r0 = jnp.bool_(True)
                         for ax in axes:
                             is_r0 = is_r0 & (jax.lax.axis_index(ax) == 0)
-                        return jax.lax.psum(jnp.where(is_r0, ord_loc, jnp.int32(0)), axes)
+                        return jax.lax.psum(jnp.where(is_r0, ord_loc, jnp.int32(0)), axes)  # exact-reduce: rank-0 int32 broadcast
 
                     order = _agree_order(w)
 

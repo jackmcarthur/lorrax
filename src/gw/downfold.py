@@ -1845,8 +1845,9 @@ def transform_head_vector(g0_L, T_x, q_index: int, mesh_xy, *,
         g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P("y")))
 
         def _local(t_loc, g_loc):
+            from lxkit import ordered_psum
             part = jnp.einsum("mn,n->m", jnp.conj(t_loc), g_loc)
-            out_x = jax.lax.psum(part, "y")
+            out_x = ordered_psum(part, "y")
             return to_transpose_partner(out_x, px)
 
         return shard_map(
@@ -1871,9 +1872,10 @@ def _transform_lr_q_program(mesh_xy):
     py = int(mesh_xy.shape["y"])
 
     def _local(ft_l_y, t_xy):
+        from lxkit import ordered_psum
         # ft_l_y: (1, n_L, mu_L / py), t_xy: (1, mu_S / px, mu_L / py)
         part = jnp.einsum("qal,qsl->qas", ft_l_y, jnp.conj(t_xy))
-        ft_s_x = jax.lax.psum(part, "y")  # (1, n_L, mu_S / px), replicated along y
+        ft_s_x = ordered_psum(part, "y")  # (1, n_L, mu_S / px), replicated along y
         sub = int(ft_s_x.shape[2]) // py
         return jax.lax.dynamic_slice_in_dim(
             ft_s_x, jax.lax.axis_index("y") * sub, sub, axis=2)
@@ -1913,10 +1915,11 @@ def _wing_gram_and_rhs_program(mesh_xy):
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     def _rhs_local(t_xy, l_y, r_y):
+        from lxkit import ordered_psum
         # t_xy: (1, mu_S/px, mu_L/py), l_y: (3, mu_L/py), r_y: (mu_L/py, 3)
         t0 = t_xy[0]
-        yl_x = jax.lax.psum(jnp.einsum("al,sl->as", l_y, jnp.conj(t0)), "y")
-        yr_x = jax.lax.psum(jnp.einsum("sl,la->sa", t0, r_y), "y")
+        yl_x = ordered_psum(jnp.einsum("al,sl->as", l_y, jnp.conj(t0)), "y")
+        yr_x = ordered_psum(jnp.einsum("sl,la->sa", t0, r_y), "y")
         return yl_x, yr_x
 
     rhs_sm = shard_map(
@@ -1941,15 +1944,16 @@ def _wing_apply_pinv_program(mesh_xy):
     from jax import shard_map
 
     def _local(v_xy, w_inv, yl_x, yr_x):
+        from lxkit import ordered_psum
         # v_xy: (1, mu_S/px, mu_S/py), yl_x: (3, mu_S/px), yr_x: (mu_S/px, 3)
         v0 = v_xy[0]
         # proj_L: (3, mu_S/py) = yl @ V; proj_R: (mu_S/py, 3) = V^H @ yr
         k_lo = jax.lax.axis_index("y") * int(v0.shape[1])
         w_loc = jax.lax.dynamic_slice_in_dim(w_inv[0], k_lo, int(v0.shape[1]), axis=0)
-        pL = jax.lax.psum(jnp.einsum("as,sk->ak", yl_x, v0), "x") * w_loc[None, :]
-        pR = jax.lax.psum(jnp.einsum("sk,sa->ka", jnp.conj(v0), yr_x), "x") * w_loc[:, None]
-        out_L = jax.lax.psum(jnp.einsum("ak,sk->as", pL, jnp.conj(v0)), "y")
-        out_R = jax.lax.psum(jnp.einsum("sk,ka->sa", v0, pR), "y")
+        pL = ordered_psum(jnp.einsum("as,sk->ak", yl_x, v0), "x") * w_loc[None, :]
+        pR = ordered_psum(jnp.einsum("sk,sa->ka", jnp.conj(v0), yr_x), "x") * w_loc[:, None]
+        out_L = ordered_psum(jnp.einsum("ak,sk->as", pL, jnp.conj(v0)), "y")
+        out_R = ordered_psum(jnp.einsum("sk,ka->sa", v0, pR), "y")
         return out_L, out_R
 
     sm = shard_map(

@@ -259,9 +259,10 @@ def _slice_band_window_nmu_program(mesh_xy, start: int, stop: int, nb_pad: int):
 def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
     """Cached on-device sharded ``z_S[q] = conj(T[q]) @ z_L[q]`` and g0 slice kernels.
 
-    Uses standard ``jax.lax.psum`` (never ``ordered_psum``).
+    Uses ``lxkit.ordered_psum`` (native hardware ``all-reduce``, 0 extra slab memory).
     """
     from jax import lax, shard_map
+    from lxkit import ordered_psum
 
     n_mu_l = int(mu_L_file)
 
@@ -271,7 +272,7 @@ def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
         col_idx = lax.axis_index("y") * int(T_q.shape[1]) + jnp.arange(int(T_q.shape[1]))
         T_q = jnp.where(col_idx[None, :] < n_mu_l, T_q, 0)
         part = jnp.conj(T_q) @ z_L_q[0]
-        return lax.psum(part, "y")[None]
+        return ordered_psum(part, "y")[None]
 
     contract = jax.jit(
         shard_map(
@@ -415,8 +416,9 @@ def _pair_density_gram_parent_hoisted(
 
 @lru_cache(maxsize=16)
 def _lr_dress_1q_kernels(mesh_xy):
-    """2D-sharded 1-q Woodbury dressing using standard ``jax.lax.psum`` (no ``ordered_psum``)."""
+    """2D-sharded 1-q Woodbury dressing using ``lxkit.ordered_psum`` (native hardware all-reduce)."""
     from jax import shard_map
+    from lxkit import ordered_psum
 
     px = int(mesh_xy.shape["x"])
     py = int(mesh_xy.shape["y"])
@@ -427,7 +429,7 @@ def _lr_dress_1q_kernels(mesh_xy):
         # With f_x at P(None, None, 'x') and mat_xy at P(None, 'x', 'y'):
         # part[q, a, nu_y] = sum_{mu_x} f_x[q, a, mu_x] * mat_xy[q, mu_x, nu_y] -> psum('x') -> P(None, None, 'y')!
         part = jnp.einsum("qam,qmn->qan", f_y, mat_xy)
-        return pref * jax.lax.psum(part, "x")
+        return pref * ordered_psum(part, "x")
 
     f_times_m = jax.jit(
         shard_map(
@@ -441,7 +443,7 @@ def _lr_dress_1q_kernels(mesh_xy):
     def _chifh_local(mat_xy, f_y, pref):
         # (M @ F^H)[q, mu_x, a] = sum_{nu_y} mat_xy[q, mu_x, nu_y] * conj(f_y[q, a, nu_y]) -> psum('y') -> P(None, 'x', None)
         part = jnp.einsum("qmn,qan->qma", mat_xy, jnp.conj(f_y))
-        return pref * jax.lax.psum(part, "y")
+        return pref * ordered_psum(part, "y")
 
     m_times_fh = jax.jit(
         shard_map(
@@ -471,7 +473,7 @@ def _lr_dress_1q_kernels(mesh_xy):
     def _solve_local(f_x, chifh_x, fchiw_x, v_rep):
         # f_x, fchiw_x: (1, n_L, mu/px) at P(None, None, 'x'); chifh_x: (1, mu/px, n_L) at P(None, 'x', None)
         G_x = f_x + fchiw_x
-        Q = jax.lax.psum(jnp.einsum("qam,qmb->qab", G_x, chifh_x), "x")
+        Q = ordered_psum(jnp.einsum("qam,qmb->qab", G_x, chifh_x), "x")
         A = jnp.eye(Q.shape[-1], dtype=Q.dtype)[None] + Q * v_rep[:, None, :]
         Ft_x = jnp.linalg.solve(A, G_x)
         P_mat = jnp.linalg.solve(A, Q)

@@ -1623,7 +1623,7 @@ def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int):
             )
             mun_out = jax.lax.psum_scatter(
                 contrib_y, "y", scatter_dimension=3, tiled=False
-            )
+            )  # exact-reduce: disjoint band owners along y, zeros elsewhere
 
         if px == 1:
             nmu_out = g_nmu_loc[:, :nb_sum, :, :]
@@ -1640,7 +1640,7 @@ def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int):
             )
             nmu_out = jax.lax.psum_scatter(
                 contrib_x, "x", scatter_dimension=1, tiled=False
-            )
+            )  # exact-reduce: disjoint band owners along x, zeros elsewhere
         return mun_out, nmu_out
 
     return jax.jit(_slice_local, in_shardings=(mun_sh, nmu_sh),

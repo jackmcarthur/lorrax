@@ -242,6 +242,74 @@ def test_bse_stack_matvec_uses_ordered_psum():
     )
 
 
+def scan_unmarked_raw_lax_psum(source: str, relpath: str) -> list[tuple[int, str, str]]:
+    """Return raw ``lax.psum`` / ``lax.psum_scatter`` calls lacking ``# exact-reduce:``."""
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str, str]] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        cname = _call_name(node)
+        if cname not in ("psum", "psum_scatter"):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Attribute):
+            recv = ast.unparse(fn.value)
+            if not (recv in ("lax", "jax.lax", "_lax") or recv.endswith(".lax")):
+                continue
+        else:
+            continue
+        end_ln = getattr(node, "end_lineno", node.lineno) or node.lineno
+        span = "\n".join(lines[max(0, node.lineno - 1):min(len(lines), end_ln)])
+        if "exact-reduce:" in span:
+            continue
+        hits.append((node.lineno, ast.unparse(fn), lines[node.lineno - 1].strip()))
+
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def test_no_unmarked_raw_lax_psum_repo_wide():
+    """Rule B2: every raw lax.psum/lax.psum_scatter in src/ and services/ must carry # exact-reduce:."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel == "services/lxkit/src/lxkit/collectives.py":
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "psum" not in text:
+            continue
+        for ln, fn_str, snippet in scan_unmarked_raw_lax_psum(text, rel):
+            violations.append(f"{rel}:{ln} ({fn_str}): {snippet}")
+
+    assert not violations, (
+        "GATE collective-no-raw-lax-psum: got unmarked raw lax.psum/lax.psum_scatter ["
+        + " | ".join(violations) + "]; "
+        "want lxkit.ordered_psum / ordered_psum_scatter (or '# exact-reduce: <reason>' on exact sums); "
+        "why unmarked raw lax.psum crashes at P>=4 under LORRAX_REDUCTION_GUARD=raise; "
+        "fix switch to ordered_psum / ordered_psum_scatter or add '# exact-reduce: <reason>'."
+    )
+
+
+def test_negative_control_unmarked_raw_lax_psum():
+    sample = (
+        "import jax\n"
+        "from jax import lax\n"
+        "def f(x):\n"
+        "    a = jax.lax.psum(x, ('x', 'y'))\n"
+        "    b = lax.psum_scatter(x, 'y', scatter_dimension=1, tiled=True)\n"
+        "    c = jax.lax.psum(x, 'x')  # exact-reduce: one owner\n"
+        "    return a, b, c\n"
+    )
+    hits = scan_unmarked_raw_lax_psum(sample, "src/gw/bad_psum.py")
+    assert [ln for ln, _, _ in hits] == [4, 5], hits
+
+
 # ---------------------------------------------------------------------------
 # Rule C: No direct if/while branches on un-agreed memory_stats() calls
 # ---------------------------------------------------------------------------

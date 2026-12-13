@@ -28,7 +28,7 @@ from typing import NamedTuple
 
 import numpy as np
 import jax
-from lxkit import ordered_psum
+from lxkit import ordered_psum, ordered_psum_scatter
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
@@ -857,7 +857,7 @@ def _route_g_stage0_step_kernel(mesh: Mesh, N: int, width: int, *, both: bool):
             wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, w_i, axis=0) * mask
             wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, w_i, axis=0) * mask
             X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) * inv_sqrt_N
-            xb = jax.lax.psum(X_c, _XY) * live[None, None, None, :]
+            xb = ordered_psum(X_c, _XY) * live[None, None, None, :]
             dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
             dl_new = acc[0] + dl_c
             dr_new = acc[1] + dr_c
@@ -871,7 +871,7 @@ def _route_g_stage0_step_kernel(mesh: Mesh, N: int, width: int, *, both: bool):
             mask = ((b_idx >= off) & (b_idx < hi)).astype(w_a.dtype)
             wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, w_i, axis=0) * mask
             X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) * inv_sqrt_N
-            xb = jax.lax.psum(X_c, _XY) * live[None, None, None, :]
+            xb = ordered_psum(X_c, _XY) * live[None, None, None, :]
             x_t = jnp.transpose(xb, (0, 2, 3, 1))
             d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
             d_new = acc + d_c
@@ -3292,9 +3292,9 @@ def _b_bh(mesh, B, Z):
         def local(b, z):
             zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
             y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
-            y = jax.lax.psum(y, 'x')
+            y = ordered_psum(y, 'x')
             out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
-            return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+            return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
         face = P(None, 'x', 'y')
         sm = shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
@@ -3314,7 +3314,7 @@ def _f_apply(mesh, F, Z):
         zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
         zy = to_transpose_partner(zx, p)                                    # (Q, mu/p, g), k in y
         out = jnp.einsum('qmk,qkg->qmg', f, zy)                             # (Q, mu/p, g)
-        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+        return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
     face = P(None, 'x', 'y')
     return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,

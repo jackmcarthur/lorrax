@@ -3214,9 +3214,9 @@ def _parent_finite_stats_program(mesh):
             nan = jnp.isnan(v)
         mag = jnp.where(fin, jnp.abs(v), 0.0)
         n_bad_p = jax.lax.psum(
-            jnp.sum(~fin, axis=(1, 2)).astype(jnp.float64), ("x", "y"))
+            jnp.sum(~fin, axis=(1, 2)).astype(jnp.float64), ("x", "y"))  # exact-reduce: exact integer count in float64
         n_nan_p = jax.lax.psum(
-            jnp.sum(nan, axis=(1, 2)).astype(jnp.float64), ("x", "y"))
+            jnp.sum(nan, axis=(1, 2)).astype(jnp.float64), ("x", "y"))  # exact-reduce: exact integer count in float64
         max_abs_p = jax.lax.pmax(
             jnp.max(mag, axis=(1, 2)).astype(jnp.float64), ("x", "y"))
         return jnp.stack((n_bad_p, n_nan_p, max_abs_p), axis=0)

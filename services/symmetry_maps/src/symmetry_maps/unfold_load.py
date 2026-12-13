@@ -867,7 +867,7 @@ def _get_q_conjugate_pair_stats_jit(
     rep_sh = _NS(mesh_xy, _P())
 
     def _pmax_nan_safe(local_vals, local_nans):
-        has_nan = jax.lax.psum(local_nans.astype(jnp.int32), ("x", "y")) > 0
+        has_nan = jax.lax.psum(local_nans.astype(jnp.int32), ("x", "y")) > 0  # exact-reduce: int32 NaN count
         max_vals = jax.lax.pmax(
             jnp.where(local_nans, jnp.float64(-jnp.inf), local_vals), ("x", "y")
         )
