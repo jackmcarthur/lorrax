@@ -4353,7 +4353,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     from .ppm_pipeline import release_cusolvermp_workspace
     from .restart_q_storage import take_lr_channels, take_pre_unfold
     release_cusolvermp_workspace(inputs.mesh_xy)
-    if _fresh_screening and not _keep_static_w:
+    # Self-consistent W_BSE retains the map's static RPA rung (rpa_static_w_map)
+    # for final-map W0_qmunu persistence even on tangential routes where no
+    # static ladder role is kept.  Do not wipe its pre-unfold wedge capture or
+    # LR channels before run_sc_driver's single final persist_w0_and_head call.
+    _keep_rpa_static_w = (rpa_static_w_map is not None)
+    if _fresh_screening and not (_keep_static_w or _keep_rpa_static_w):
         take_pre_unfold("W0_qmunu")
         take_lr_channels()
     _consume_screening = (
