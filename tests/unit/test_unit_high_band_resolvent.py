@@ -148,3 +148,48 @@ def test_resolvent_planner_meets_its_tail_bound():
         worst = max(worst, err / tail)
         assert err <= tail * (1 + 1e-6) + 1e-14
     print(f"resolvent planner: max err/tail {worst:.2f}")
+
+
+def test_moment_sum_adaptive_stop():
+    """``chebyshev_moment_sum(adaptive=W)``: the a-posteriori stop (deck ``high_band_cheb_adaptive``).
+
+    Three cases on one operator (spectrum [1, 60], resolvent 1/(λ−σ) with σ just below):
+    W = 0 is the fixed-degree code bit for bit; a source with a smooth spectral weight
+    (its normalised moments ν_ℓ decay, KPM-like) stops well before p and stays within
+    the planner's own truncation level of the fixed-degree sum; a Gram block of
+    eigenvectors (ν_ℓ = |T_ℓ(λ)| does not decay — what the production blocks measure,
+    ν ≈ 0.6 flat on Si SOC 80 Ry, reports/MIN_progress.md) runs to the end.
+    Fails if: the stop fires without the measured decay, skips moments it needed
+    (error above the truncation level), or the W = 0 path changes."""
+    from scipy.fft import dct
+    rng = np.random.default_rng(11)
+    n_op, a, b, sig = 256, 1.0, 60.0, 0.4
+    lam = np.linspace(a, b, n_op)
+    U, _ = np.linalg.qr(rng.normal(size=(n_op, n_op)) + 1j * rng.normal(size=(n_op, n_op)))
+    Hj = jnp.asarray((U * lam) @ U.conj().T)[None]
+    apply_H = lambda X: jnp.einsum("kij,k...j->k...i", Hj, X)
+    x = np.cos(np.pi * (np.arange(1024) + 0.5) / 1024)
+    c = dct(1.0 / (0.5 * (a + b) + 0.5 * (b - a) * x - sig), type=2) / 1024
+    c[0] *= 0.5
+    p = int(np.nonzero(np.abs(c) > 1e-9 * np.abs(c).max())[0].max())
+    coef = jnp.asarray(c[None, None, :p + 1])                     # (1 acc, 1 row, p+1)
+    xs = (lam - 0.5 * (a + b)) / (0.5 * (b - a))
+    smooth = U @ (np.sqrt(np.sqrt(1 - np.clip(xs, -1, 1) ** 2) + 1e-3) * np.exp(-xs ** 2))
+    eig = U[:, :4].T                                              # 4 eigenvectors at the bottom
+    for S, expect_early in ((smooth[None, None, None, :], True), (eig[None, :, None, :], False)):
+        S = jnp.asarray(S)
+        fixed = chebyshev_moment_sum(apply_H, S, [a], [b], coef, gram=True, vec_ndim=2)
+        same = chebyshev_moment_sum(apply_H, S, [a], [b], coef, gram=True, vec_ndim=2, adaptive=0)
+        assert np.array_equal(np.asarray(fixed), np.asarray(same))
+        stops = []
+        out = chebyshev_moment_sum(apply_H, S, [a], [b], coef, gram=True, vec_ndim=2,
+                                   adaptive=6, on_stop=lambda l, n: stops.append(int(l)))
+        jax.effects_barrier()
+        err = float(np.abs(np.asarray(out) - np.asarray(fixed)).max())
+        level = float(np.abs(c[p])) * float(np.abs(np.asarray(fixed)).max()) * 1e2
+        print(f"adaptive: stop at moment {stops[0]} of {p}, |diff| {err:.1e} (level {level:.1e})")
+        if expect_early:
+            assert stops[0] < 0.8 * p
+        else:
+            assert stops[0] >= p - 2
+        assert err < level

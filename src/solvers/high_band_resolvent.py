@@ -424,7 +424,7 @@ def _moment_inner(gram, vec_ndim):
 
 def chebyshev_moments(apply_H: Callable, S, a, b, n_moments: int, *, gram: bool = False,
                       vec_ndim: int = 1, consume: Callable | None = None, init=None,
-                      ket_gather: Callable | None = None):
+                      ket_gather: Callable | None = None, stop: Callable | None = None):
     """Streamed Chebyshev moments ``μ_ℓ = S^† T_ℓ(Ĥ) S``, ``ℓ = 0 … n_moments−1``.
 
     ``Ĥ = (H − c)/s`` on ``[a, b]`` as in :func:`chebyshev_apply`; ``H``
@@ -458,6 +458,11 @@ def chebyshev_moments(apply_H: Callable, S, a, b, n_moments: int, *, gram: bool 
         ``n_moments × |μ|``).
     init : initial carry for ``consume``, or a callable ``init(μ_0)`` returning it
         (when the moment shape is only known once ``μ_0`` exists).
+    stop : ``(carry, ℓ) -> bool`` or None — an a-posteriori exit, evaluated
+        after the moments ``2ℓ`` and ``2ℓ+1`` are consumed (``ℓ`` traced);
+        True ends the recurrence there (``lax.while_loop``; the moments above
+        ``2ℓ+1`` are never formed, nor their H-applications).  None: the
+        fixed-degree ``lax.fori_loop``.
     ket_gather : Gram only — ``v -> v_all``: the KET side of every inner
         product is ``ket_gather(v)`` (e.g. a ``lax.all_gather`` of the source
         axis inside ``shard_map``), so ``S`` may hold a source shard and the
@@ -511,14 +516,31 @@ def chebyshev_moments(apply_H: Callable, S, a, b, n_moments: int, *, gram: bool 
         c = consume(c, 2 * ell + 1, 2.0 * ip(vp, vl_k) - mu1)
         return vl, vp, c
 
-    _, vl, carry = lax.fori_loop(1, n_full + 1, body, (S, v1, carry))
+    if stop is None:
+        _, vl, carry = lax.fori_loop(1, n_full + 1, body, (S, v1, carry))
+        if n % 2 == 1:
+            carry = consume(carry, n - 1, 2.0 * ip(vl, ket(vl)) - mu0)
+        return carry
+
+    def w_cond(st):
+        return (st[0] <= n_full) & jnp.logical_not(st[4])
+
+    def w_body(st):
+        ell, vm, vl, c, _ = st
+        vm, vl, c = body(ell, (vm, vl, c))
+        return ell + 1, vm, vl, c, stop(c, ell)
+
+    _, _, vl, carry, done = lax.while_loop(
+        w_cond, w_body, (jnp.int32(1), S, v1, carry, jnp.asarray(False)))
     if n % 2 == 1:
-        carry = consume(carry, n - 1, 2.0 * ip(vl, ket(vl)) - mu0)
+        carry = lax.cond(done, lambda c: c,
+                         lambda c: consume(c, n - 1, 2.0 * ip(vl, ket(vl)) - mu0), carry)
     return carry
 
 
 def chebyshev_moment_sum(apply_H: Callable, S, a, b, coef, *, gram: bool = False,
-                         vec_ndim: int = 1, ket_gather: Callable | None = None):
+                         vec_ndim: int = 1, ket_gather: Callable | None = None,
+                         adaptive: int = 0, on_stop: Callable | None = None):
     """``Σ_ℓ coef[j, …, ℓ] μ_ℓ`` from streamed moments (:func:`chebyshev_moments`).
 
     The scalar/matrix analogue of :func:`chebyshev_apply`: with resolvent or
@@ -531,6 +553,21 @@ def chebyshev_moment_sum(apply_H: Callable, S, a, b, coef, *, gram: bool = False
     per-element coefficients at ``z = E − Ω_βγ``).  Returns
     ``(n_acc, *moment_shape)``.  Memory: ``n_acc × |μ|`` plus three source
     blocks.
+
+    ``adaptive`` = W > 0 (deck ``high_band_cheb_adaptive``): an a-posteriori
+    stop.  The a-priori degree p assumes every moment as large as μ_0
+    (``|T_ℓ| ≤ 1``).  Per row r of the moment shape's first axis (one k′) the
+    measured ``ν_ℓ(r) = ‖μ_ℓ(r)‖_F / ‖μ_0(r)‖_F`` replaces that bound: the
+    recurrence ends after the moments 2ℓ, 2ℓ+1 once, for every accumulator j
+    and row r,
+
+        Σ_{l > 2ℓ+1} |c_{j,r,l}| · max(ν over the last W moments of row r) ≤ τ_j,
+
+    with ``τ_j = max_r |c_{j,r,p_j(r)}|`` (``p_j(r)`` the row's last nonzero
+    coefficient): the truncation level the planner accepted for accumulator j.
+    The envelope starts at 1 (the a-priori bound), so nothing stops before W
+    measured moments; the rows of one call stop together.  ``on_stop(ℓ_last,
+    n)`` is a host callback with the last moment index formed.
     """
     coef = jnp.asarray(coef)
     n = int(coef.shape[-1])
@@ -547,8 +584,48 @@ def chebyshev_moment_sum(apply_H: Callable, S, a, b, coef, *, gram: bool = False
         init = lambda mu0: jnp.zeros((coef.shape[0],) + mu0.shape, dtype)
     else:
         init = jnp.zeros((coef.shape[0],) + mshape, dtype)
-    return chebyshev_moments(apply_H, S, a, b, n, gram=gram, vec_ndim=vec_ndim,
-                             consume=consume, init=init, ket_gather=ket_gather)
+    if not adaptive or int(adaptive) <= 0:
+        return chebyshev_moments(apply_H, S, a, b, n, gram=gram, vec_ndim=vec_ndim,
+                                 consume=consume, init=init, ket_gather=ket_gather)
+    W, rows, n_acc = int(adaptive), int(mshape[0]), int(coef.shape[0])
+    ca = jnp.abs(coef)
+    csum = jnp.cumsum(ca[..., ::-1], axis=-1)[..., ::-1]                  # Σ_{l' >= l}
+    suf = jnp.concatenate([csum[..., 1:], jnp.zeros_like(csum[..., :1])], axis=-1)
+    nz = ca > 0
+    last = (n - 1) - jnp.argmax(nz[..., ::-1], axis=-1)                   # (n_acc, *C)
+    c_last = jnp.where(jnp.any(nz, axis=-1),
+                       jnp.take_along_axis(ca, last[..., None], axis=-1)[..., 0], 0.0)
+    tau = jnp.max(c_last.reshape(n_acc, -1), axis=1)                       # (n_acc,)
+    if coef.ndim == 2:                                                     # shared rows
+        suf_r = jnp.broadcast_to(suf[:, None, :], (n_acc, rows, n))
+    else:                                                                  # C = (rows, ...)
+        suf_r = jnp.max(suf.reshape(n_acc, rows, -1, n), axis=2)
+
+    def consume_a(carry, ell, mu):
+        acc, ring, nrm0, lmax = carry
+        am = jnp.abs(mu)
+        f = jnp.sqrt(jnp.sum((am * am).reshape(rows, -1), axis=1))
+        ell_a = jnp.asarray(ell, jnp.int32)
+        nrm0 = jnp.where(ell_a == 0, f, nrm0)
+        ring = lax.dynamic_update_index_in_dim(
+            ring, f / jnp.where(nrm0 > 0, nrm0, 1.0), ell_a % W, 0)
+        return consume(acc, ell, mu), ring, nrm0, jnp.maximum(lmax, ell_a)
+
+    def stop(carry, ell):
+        _, ring, nrm0, _ = carry
+        s_l = lax.dynamic_index_in_dim(suf_r, jnp.minimum(2 * ell + 1, n - 1), axis=2,
+                                       keepdims=False)                     # (n_acc, rows)
+        ok = (s_l * jnp.max(ring, axis=0)[None, :] <= tau[:, None]) | (nrm0 <= 0)[None, :]
+        return jnp.all(ok)
+
+    extra = (jnp.ones((W, rows), jnp.float64), jnp.zeros((rows,), jnp.float64), jnp.int32(0))
+    init_a = ((lambda mu0: (init(mu0),) + extra) if callable(init) else (init,) + extra)
+    acc, _, _, lmax = chebyshev_moments(apply_H, S, a, b, n, gram=gram, vec_ndim=vec_ndim,
+                                        consume=consume_a, init=init_a,
+                                        ket_gather=ket_gather, stop=stop)
+    if on_stop is not None:
+        jax.debug.callback(on_stop, lmax, n)
+    return acc
 
 
 # ═══════════════════════════════════════════════════════════════════════

@@ -1802,6 +1802,12 @@ _DEFAULTS = {
     #        Laplace rule + Chebyshev rows (a 5 meV budget: 1e-4).
     "high_band_h_precision": "fp64",
     "high_band_kernel_rtol": 0.0,
+    #   high_band_cheb_adaptive: 0 (DEFAULT, the a-priori degree) or a window
+    #        W > 0: the Chebyshev moments recurrences (compressed screening,
+    #        Sigma tail) stop a-posteriori once the coefficient tail times the
+    #        measured moment decay (max over the last W moments) is below the
+    #        planner's own truncation level, for every accumulator and k'.
+    "high_band_cheb_adaptive": 0,
     #   high_band_qe_save: the QE .save directory whose SCF density built the
     #        WFN's Hamiltonian (V_scf for the H applications); relative paths
     #        are deck-relative.  Required with screening_high_band != off.
@@ -3059,6 +3065,7 @@ def _input_response(
         high_band_dense_max_dim=int(params["high_band_dense_max_dim"]),
         high_band_h_precision=str(params["high_band_h_precision"]).strip().lower(),
         high_band_kernel_rtol=float(params["high_band_kernel_rtol"]),
+        high_band_cheb_adaptive=int(params["high_band_cheb_adaptive"]),
         high_band_qe_save=str(params["high_band_qe_save"] or "").strip(),
         high_band_pseudo_dir=str(params["high_band_pseudo_dir"] or "").strip(),
     )
@@ -4560,6 +4567,8 @@ class ScreeningConfig:
     # tolerance of the compressed and Sigma-tail kernels (0 = their defaults).
     high_band_h_precision: str = "fp64"
     high_band_kernel_rtol: float = 0.0
+    # a-posteriori Chebyshev stop: window of measured moments (0 = a-priori degree)
+    high_band_cheb_adaptive: int = 0
     # The QE .save of the WFN's Hamiltonian and its pseudopotentials ("" =
     # the .save); deck-relative paths resolve against config.input_dir.
     high_band_qe_save: str = ""
@@ -4596,6 +4605,10 @@ class ScreeningConfig:
             raise ValueError(
                 f"GATE high_band_xi_per_mu_range: got high_band_xi_per_mu = "
                 f"{self.high_band_xi_per_mu}; want > 0 (N_xi / N_mu)")
+        if int(self.high_band_cheb_adaptive) < 0:
+            raise ValueError(
+                f"GATE high_band_cheb_adaptive_range: got high_band_cheb_adaptive = "
+                f"{self.high_band_cheb_adaptive}; want 0 (off) or a window W >= 1")
         if int(self.high_band_galerkin_blocks) not in (1, 2):
             raise ValueError(
                 f"GATE high_band_galerkin_blocks_value: got high_band_galerkin_blocks = "

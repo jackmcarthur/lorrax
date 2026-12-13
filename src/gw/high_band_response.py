@@ -668,7 +668,7 @@ def _h_apply_at(hargs, precision, *, sphere_tx, vector_batch):
 
 def _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
                   vector_batch, gram, n_moments, consume, ket_gather=None,
-                  h_precision="fp64"):
+                  h_precision="fp64", adaptive=0):
     S = _project(S, psi_L)
     h_apply = _h_apply_at(hargs, h_precision, sphere_tx=sphere_tx, vector_batch=vector_batch)
 
@@ -676,19 +676,20 @@ def _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx
         return _lift(X, h_apply(X), psi_L, e_L, lam_star)
     if coef is not None:
         return chebyshev_moment_sum(apply_lift, S, a, b, coef, gram=gram, vec_ndim=2,
-                                    ket_gather=ket_gather)
+                                    ket_gather=ket_gather, adaptive=adaptive,
+                                    on_stop=_note_adaptive_stop if adaptive else None)
     return chebyshev_moments(apply_lift, S, a, b, n_moments, gram=gram, vec_ndim=2,
                              consume=consume, init=init, ket_gather=ket_gather)
 
 
 def _moments_high_core(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
                        vector_batch, gram, n_moments, consume, k_block=None,
-                       ket_gather=None, h_precision="fp64"):
+                       ket_gather=None, h_precision="fp64", adaptive=0):
     """Moments of the rows present; ``k_block`` < rows: a ``lax.map`` over row chunks
     (memory: one chunk's recurrence + FFT working set, plus the whole output)."""
     kw = dict(sphere_tx=sphere_tx, vector_batch=vector_batch, gram=gram,
               n_moments=n_moments, consume=consume, ket_gather=ket_gather,
-              h_precision=h_precision)
+              h_precision=h_precision, adaptive=adaptive)
     n = int(S.shape[0])
     if not k_block or k_block >= n:
         return _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, **kw)
@@ -720,7 +721,28 @@ def _moments_high_core(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphe
 
 _moments_high_jit = jax.jit(_moments_high_core, static_argnames=(
     "sphere_tx", "vector_batch", "gram", "n_moments", "consume", "k_block", "ket_gather",
-    "h_precision"))
+    "h_precision", "adaptive"))
+_ADAPTIVE_STOPS = []          # (last moment index formed, n_moments) per row chunk, host side
+
+
+def _note_adaptive_stop(lmax, n):
+    _ADAPTIVE_STOPS.append((int(lmax), int(n)))
+
+
+def _report_adaptive(out, n_src, rows):
+    """Log where the a-posteriori stop ended the recurrence (single device, ``coef=``)."""
+    jax.block_until_ready(out)
+    jax.effects_barrier()
+    st = list(_ADAPTIVE_STOPS)
+    _ADAPTIVE_STOPS.clear()
+    if not st:
+        return
+    last = np.array([s[0] for s in st])
+    n = st[0][1]
+    frac = float(np.mean((last + 1) // 2) / max(1, (n - 1) // 2 + (n - 1) % 2))
+    log.info(f"  [high-band chebyshev adaptive] {len(st)} row chunk(s), {rows} k' x {n_src} "
+             f"sources: stopped at moment {int(last.min())}..{int(last.max())} of {n - 1} "
+             f"(H-applications x{frac:.3f} of the fixed degree)")
 
 
 def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
@@ -780,6 +802,13 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
         ``"auto"`` picks the split with the least row padding (rows only
         when ``nk`` fills the devices).
 
+    ``ctx['cheb_adaptive']`` (deck key ``high_band_cheb_adaptive``, 0 = off): with
+    ``coef=`` on one device, the a-posteriori stop of
+    :func:`solvers.high_band_resolvent.chebyshev_moment_sum` (window W): the
+    recurrence of a row chunk ends once the coefficient-weighted remainder,
+    with the measured moment decay, is below the planner's own truncation
+    level; the stop degree is logged.  Mesh calls run the fixed degree.
+
     ``ctx['h_precision']`` (``fp64`` default | ``fp32``; deck key
     ``high_band_h_precision``): the Chebyshev route applies H in single
     precision (vectors and operands cast per application, result promoted;
@@ -822,21 +851,28 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
     budget = _device_budget(memory_budget)
     args = (S, coef, init, _h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
             arr["a"], arr["b"])
+    adaptive = int(ctx.get("cheb_adaptive") or 0) if coef is not None else 0
     static = dict(sphere_tx=ctx["sphere_tx"], gram=bool(gram), n_moments=int(n_moments),
-                  consume=consume, h_precision=_h_precision(ctx))
+                  consume=consume, h_precision=_h_precision(ctx), adaptive=adaptive)
     if consume is not None or (budget is None and not k_block):
-        return _moments_high_jit(*args, vector_batch=vb, k_block=k_block, **static)
+        out = _moments_high_jit(*args, vector_batch=vb, k_block=k_block, **static)
+        if adaptive:
+            _report_adaptive(out, int(S.shape[1]), int(S.shape[0]))
+        return out
     rows = int(S.shape[0])
     out_bytes = _moments_out_bytes(S, coef, n_moments, gram, rows)
     key = ("single", tuple(S.shape), None if coef is None else tuple(coef.shape),
-           bool(gram), int(n_moments), _h_precision(ctx))
+           bool(gram), int(n_moments), _h_precision(ctx), adaptive)
 
     def build(kb, vb_):
         return _moments_high_jit.lower(*args, vector_batch=vb_, k_block=kb,
                                        **static).compile()
     _, _, compiled, _ = _moments_plan(ctx, key, build, rows, int(S.shape[1]), budget,
                                       k_block, vb, out_bytes)
-    return compiled(*args)
+    out = compiled(*args)
+    if adaptive:
+        _report_adaptive(out, int(S.shape[1]), rows)
+    return out
 
 
 def _h_precision(ctx):
@@ -2280,6 +2316,12 @@ def regather_to_h_order(psi_file, gvecs_file, H, fft_grid):
     return out * H.mask[None, None, :].astype(out.dtype)
 
 
+def _build_keys(scr, ctx):
+    """The deck-level knobs a built context carries for its kernels (``cheb_adaptive``)."""
+    ctx["cheb_adaptive"] = int(getattr(scr, "high_band_cheb_adaptive", 0) or 0)
+    return ctx
+
+
 def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.0,
                             save_dir=None, pseudo_dir=None, n_occ=None, qvecs=None,
                             rho_cutoff_ry=None, vector_batch=None,
@@ -2333,11 +2375,11 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
     base_key = (int(n_retained), str(save_dir), str(pseudo_dir), n_occ, bool(rayleigh_ritz))
     base = _whole_base_lookup(wfn, base_key) if whole else None
     if base is not None:
-        return assemble_high_band_context(
+        return _build_keys(scr, assemble_high_band_context(
             *base["args"], n_occ=n_occ, crystal=base["crystal"], qvecs=qvecs,
             rho_cutoff_ry=rho_cutoff_ry, e_next=base["e_next"],
             spectral_margin=spectral_margin, vector_batch=vector_batch,
-            vnl_setup=base["vnl_setup"], **skw)
+            vnl_setup=base["vnl_setup"], **skw))
     crystal = CrystalData.from_qe_save(save_dir)
     if getattr(crystal, "domag", False):
         raise ValueError(_REFUSE + "magnetic runs break time reversal (non-TRS ordered "
@@ -2392,10 +2434,10 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
             if rayleigh_ritz:
                 P_, E_ = _rayleigh_ritz(Hs, P_, sphere_tx=union_tx)
             return Hs, P_, E_
-        return assemble_high_band_context_sharded(
+        return _build_keys(scr, assemble_high_band_context_sharded(
             row_inputs, kvecs, n_occ=n_occ, crystal=crystal, mesh=mesh, qvecs=qvecs,
             rho_cutoff_ry=rho_cutoff_ry, e_next=e_next, spectral_margin=spectral_margin,
-            vector_batch=vector_batch, vnl_setup=vnl_setup, **skw)
+            vector_batch=vector_batch, vnl_setup=vnl_setup, **skw))
     H_list = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
                                   V_loc_r=V_loc, ngkmax=ngkmax) for k in range(nk)]
     psi = wfn.load_process_local(bands=(0, nL), k="full_bz")
@@ -2413,10 +2455,10 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         psi_L, e_L = _rayleigh_ritz(H_list, psi_L)
     _whole_base_store(wfn, base_key, dict(args=(H_list, kvecs, psi_L, e_L), crystal=crystal,
                                           e_next=e_next, vnl_setup=vnl_setup))
-    return assemble_high_band_context(
+    return _build_keys(scr, assemble_high_band_context(
         H_list, kvecs, psi_L, e_L, n_occ=n_occ, crystal=crystal, qvecs=qvecs,
         rho_cutoff_ry=rho_cutoff_ry, e_next=e_next, spectral_margin=spectral_margin,
-        vector_batch=vector_batch, vnl_setup=vnl_setup, **skw)
+        vector_batch=vector_batch, vnl_setup=vnl_setup, **skw))
 
 
 #: The run's whole-context inputs (V_scf, one HamiltonianK per k, the Rayleigh-Ritz
