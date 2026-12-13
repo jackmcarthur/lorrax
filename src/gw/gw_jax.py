@@ -712,7 +712,9 @@ def _report_sampling_and_bands(
         wfn, sym, band_slices.sigma_range, band_slices.sigma_range,
         nspinor=meta.nspinor)
     _zeta_ranges = zeta_fit_band_ranges(
-        band_slices, zeta_fit_edge, log=lambda *args, **kwargs: None)
+        band_slices, zeta_fit_edge,
+        screening_diagrams=config.screening.diagrams,
+        log=lambda *args, **kwargs: None)
     report.auxiliary_files(
         config=config, wfn=wfn, sym=sym, centroids=centroid_basis,
         zeta_ranges=_zeta_ranges, band_slices=band_slices, strict=True)
