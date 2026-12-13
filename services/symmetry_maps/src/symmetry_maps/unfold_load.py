@@ -559,6 +559,10 @@ class QirrOperator:
 
         whole = self.is_whole_zone()
         if whole:
+            if mesh_xy is None and isinstance(V, jax.Array):
+                _sh = getattr(V, "sharding", None)
+                if isinstance(_sh, _NS):
+                    mesh_xy = _sh.mesh
             if not isinstance(V, jax.Array) or mesh_xy is None:
                 arr = np.asarray(V)
                 dev = 0.0
