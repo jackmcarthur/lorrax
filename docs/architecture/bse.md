@@ -1118,17 +1118,33 @@ $W^c(z)=W^c(-z)$, which a magnetic reference violates. Lifting it needs an
 ordered-response ladder (both orientations kept, as the ordered RPA bank
 does) and its own certification.
 
-### Self-consistency is a separate, refused extension
+### Self-consistent ladder screening (`qp_solver = self_consistent`, QSGŴ)
 
-The implemented ladder route is single-shot. A self-consistent map would
-need its own current energies, occupied/empty pair window, wavefunctions,
-velocity vertices and freshly screened static rung
-$W^{\rm RPA}[G_n](0)$, followed by a new ladder bank, head and poles before
-evaluating that map's Σ. The resulting map also needs an identity binding
-all of these objects. Reusing the initial rung while updating $G$ defines
-a frozen-kernel approximation, not that self-consistent ladder map.
-`w_bse_self_consistency_unimplemented` therefore remains a refusal; shared
-Σ/pole infrastructure by itself does not certify this extension.
+`screening_diagrams = w_bse` is supported under `qp_solver = self_consistent`
+for `compute_mode = tangential` (full-frequency QSGŴ), `cohsex`, and `gn_ppm`
+on measured-TRS insulators. On every SC map $n$, the loop builds all ladder
+operands live in memory from map $n$'s own rotated wavefunctions `wfns_qp`,
+current QP + scissored-tail energies, freshly screened static RPA rung
+$W^{\rm RPA}[G_n](0)$ and its current-map static RPA head, and (under
+`head_correction = full`) map $n$'s rotated QP velocity dipoles (`sc_head_update`
+in `parallel_transport`, `interband_commutator`, or `dft_velocity`, resolved
+automatically from `parallel_transport.h5` / `dipole.h5` when unnamed).
+Intermediate SC maps never mutate `isdf_tensors_*.h5`; each map binds its own
+current-map identity (`ladder_static_w_sha256`, `ladder_static_head`, and
+`ladder_head_velocity_sha256`) and rebuilds the ladder bank, certified scalar
+head, and tangential poles before evaluating $\Sigma$. At SC convergence,
+`run_sc_driver` persists the accepted final map's RPA static rung `W0_qmunu`
+(stamped `w_rpa`), stamps `gw_screening_diagrams = w_bse`, and (on `cohsex` /
+`gn_ppm`) stores `W0_ladder_qmunu` beside it.
+
+Refusals retained under self-consistency:
+- `GATE w_bse_mpa_sc_unimplemented`: legacy elementwise `compute_mode = mpa`
+  (use `compute_mode = tangential`).
+- `GATE w_bse_sc_head_requires_velocity`: `head_correction = full` with
+  `sc_head_update = off` (freezing unrotated DFT dipoles beside a QP-basis
+  ladder operator is refused).
+- `GATE w_bse_insulators_only` (checked on every SC map if the gap closes or
+  partial occupations appear) and `GATE w_bse_requires_measured_trs`.
 
 ## Refusals
 

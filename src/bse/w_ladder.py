@@ -87,6 +87,86 @@ def ladder_static_head_identity(restart_path, input_file, *, cell_volume):
                 g0_shape=list(g0.shape), g0_sha256=hashlib.sha256(g0.tobytes()).hexdigest())
 
 
+def ladder_static_head_identity_live(whead_ry_bohr3, *, cell_volume, kgrid,
+                                     head_source: str = "live_rpa_static"):
+    """Live in-memory counterpart to :func:`ladder_static_head_identity`."""
+    from .bse_head import q0_head_diagonal
+
+    if whead_ry_bohr3 is None or cell_volume is None:
+        raise ValueError(
+            "GATE ladder_static_head_identity: missing live screened head or cell volume")
+    value = complex(whead_ry_bohr3)
+    volume = float(cell_volume)
+    grid = tuple(map(int, np.asarray(kgrid).reshape(-1)))
+    if (not np.isfinite((value.real, value.imag, volume)).all()
+            or volume <= 0 or len(grid) != 3 or min(grid) <= 0):
+        raise ValueError(
+            "GATE ladder_static_head_identity: invalid live head, volume or k grid")
+    return dict(policy=LADDER_INTERNAL_HEAD_POLICY, q0_head="diagonal",
+                whead_ry_bohr3=[value.real, value.imag], cell_volume_bohr3=volume,
+                kgrid=list(grid), q0_head_ry=q0_head_diagonal(value, volume, np.prod(grid)),
+                head_source=str(head_source))
+
+
+_LIVE_DIPOLE_EXTRACT_CACHE: dict = {}
+
+
+def extract_live_head_dipole(
+    v_qp_cart,
+    eps_c_pad,
+    eps_v_pad,
+    *,
+    n_occ: int,
+    n_val: int,
+    n_cond: int,
+    n_val_pad: int,
+    n_cond_pad: int,
+    mesh_xy: Mesh,
+):
+    """Extract sharded ``(velocity_cv, delta_cv)`` from a live QP velocity matrix.
+
+    ``v_qp_cart`` is ``(3, nk, nb_storage, nb_storage)`` at ``P(None, None, 'x', 'y')``
+    (as produced by ``qsgw_head.rotate_velocity_active_to_qp``). Returns
+    ``(velocity_cv, delta_cv)`` matching ``load_dipole_h5`` bit-for-bit:
+    ``velocity_cv`` ``(3, nk, n_cond_pad, n_val_pad)`` at ``P(None, None, 'x', 'y')``
+    with zero padding and ``delta_cv`` ``(nk, n_cond_pad, n_val_pad)`` at
+    ``P(None, 'x', 'y')`` with ``+inf`` padding.
+    """
+    no, nv, nc = int(n_occ), int(n_val), int(n_cond)
+    nvp, ncp = int(n_val_pad), int(n_cond_pad)
+    v0, v1 = no - nv, no
+    c0, c1 = no, no + nc
+    if v0 < 0 or c1 > int(v_qp_cart.shape[-2]) or v1 > int(v_qp_cart.shape[-1]):
+        raise ValueError(
+            f"extract_live_head_dipole: requested rows [{c0},{c1}) x cols [{v0},{v1}) "
+            f"exceed live velocity shape {tuple(v_qp_cart.shape)}")
+    key = (id(mesh_xy), tuple(int(s) for s in v_qp_cart.shape), v0, nv, c0, nc, nvp, ncp)
+    fn = _LIVE_DIPOLE_EXTRACT_CACHE.get(key)
+    if fn is None:
+        v_in_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        v_out_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        e_in_sh = NamedSharding(mesh_xy, P())
+        d_out_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+        def _extract(v_full, ec, ev):
+            sub = v_full[:, :, c0:c1, v0:v1]
+            if ncp > nc or nvp > nv:
+                sub = jnp.pad(sub, ((0, 0), (0, 0), (0, ncp - nc), (0, nvp - nv)))
+            d = ec[:, :, None] - ev[:, None, :]
+            live = ((jnp.arange(ncp)[None, :, None] < nc)
+                    & (jnp.arange(nvp)[None, None, :] < nv))
+            delta = jnp.where(live, d, jnp.inf)
+            return sub.astype(jnp.complex128), delta.astype(jnp.float64)
+
+        fn = jax.jit(
+            _extract,
+            in_shardings=(v_in_sh, e_in_sh, e_in_sh),
+            out_shardings=(v_out_sh, d_out_sh),
+        )
+        _LIVE_DIPOLE_EXTRACT_CACHE[key] = fn
+    return fn(v_qp_cart, eps_c_pad, eps_v_pad)
+
+
 def require_rpa_rung(restart_path, *, print_fn=None) -> dict:
     """``GATE w0_series`` for the ladder's direct rung: its W_R must be the RPA W(0).
 
@@ -1104,8 +1184,9 @@ def _deflation_for(matvec, diag_h, z, operands, rhs, *, rank: int):
     return defl
 
 
-def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path,
-                        head_n_occ, include_w=True, data=None):
+def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path=None,
+                        head_n_occ=None, include_w=True, data=None,
+                        live_head_dipole=None):
     """Prepare the one Gamma operator and dipole for a streamed head solve.
 
     Returns the existing operator, runtime payload, dipole and its transition
@@ -1113,8 +1194,15 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path,
     instead of loading/rebuilding the same wavefunctions and W_R per batch.
     No payload is placed in a module cache. A no-rung RPA operator requests
     bare interactions only; it never reads or rebuilds a screened W0.
+
+    When ``live_head_dipole`` is given as ``(velocity_cv, delta_cv)`` (the
+    self-consistent live path), ``data`` must also be supplied in memory and
+    neither ``restart_path`` nor ``head_dipole_path`` is opened on disk.
     """
     if data is None:
+        if live_head_dipole is not None:
+            raise ValueError(
+                "prepare_ladder_head: live_head_dipole requires an in-memory data payload")
         if include_w:
             require_rpa_rung(restart_path)
         data = load_bse_data_from_restart_sharded(
@@ -1126,16 +1214,21 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path,
         # including a body's already prepared W_R, and is never donated here.
         if include_w:
             ensure_W_R(data, True, mesh_xy, consume_W_q=True)
-    from file_io.restart_bundle import (load_dipole_h5)
+    elif include_w and "W_R" not in data:
+        ensure_W_R(data, True, mesh_xy, consume_W_q=True)
     from .head_resolvent import build_head_dipole, build_head_operator
 
-    from .bse_window import _parse_wfn_path
-    n_val, n_cond = int(data["n_val"]), int(data["n_cond"])
-    velocity_cv, delta_cv, _ = load_dipole_h5(
-        head_dipole_path, wfn_path=_parse_wfn_path(input_file), mesh_xy=mesh_xy,
-        band_rows=(int(head_n_occ), int(head_n_occ) + n_cond),
-        band_cols=(int(head_n_occ) - n_val, int(head_n_occ)),
-        band_shape=(int(data["n_cond_pad"]), int(data["n_val_pad"])))
+    if live_head_dipole is not None:
+        velocity_cv, delta_cv = live_head_dipole
+    else:
+        from file_io.restart_bundle import load_dipole_h5
+        from .bse_window import _parse_wfn_path
+        n_val, n_cond = int(data["n_val"]), int(data["n_cond"])
+        velocity_cv, delta_cv, _ = load_dipole_h5(
+            head_dipole_path, wfn_path=_parse_wfn_path(input_file), mesh_xy=mesh_xy,
+            band_rows=(int(head_n_occ), int(head_n_occ) + n_cond),
+            band_cols=(int(head_n_occ) - n_val, int(head_n_occ)),
+            band_shape=(int(data["n_cond_pad"]), int(data["n_val_pad"])))
     d_pair = build_head_dipole(
         velocity_cv, delta_cv,
         n_cond_pad=int(data["n_cond_pad"]),
@@ -1147,9 +1240,9 @@ def prepare_ladder_head(restart_path, mesh_xy, *, input_file, head_dipole_path,
 
 
 def compute_ladder_head(
-    restart_path, z_list_ry, mesh_xy, *, input_file, head_dipole_path,
-    head_n_occ, head_pref, gmres_tol, gmres_max_iter, include_w=True, data=None,
-    with_slope=False, with_moments=False,
+    restart_path, z_list_ry, mesh_xy, *, input_file, head_dipole_path=None,
+    head_n_occ=None, head_pref, gmres_tol, gmres_max_iter, include_w=True, data=None,
+    live_head_dipole=None, with_slope=False, with_moments=False,
 ):
     """Gamma-only micro-reducible tensor on the body's exact H backend.
 
@@ -1158,8 +1251,9 @@ def compute_ladder_head(
     """
     from .head_resolvent import solve_head_tensor
     head_op, head_data, d_pair, delta_cv = prepare_ladder_head(
-        restart_path,mesh_xy,input_file=input_file,head_dipole_path=head_dipole_path,
-        head_n_occ=head_n_occ,include_w=include_w,data=data)
+        restart_path, mesh_xy, input_file=input_file,
+        head_dipole_path=head_dipole_path, head_n_occ=head_n_occ,
+        include_w=include_w, data=data, live_head_dipole=live_head_dipole)
     return solve_head_tensor(
         head_op, head_data, d_pair, z_list_ry, pref=float(head_pref),
         max_iter=int(gmres_max_iter), tol=float(gmres_tol),
@@ -1169,7 +1263,7 @@ def compute_ladder_head(
 
 
 def compute_wc_qwedge(
-    restart_path: str,
+    restart_path: Optional[str],
     z_list_ry,
     mesh_xy: Mesh,
     *,
@@ -1186,6 +1280,9 @@ def compute_wc_qwedge(
     on_z: Optional[Callable] = None,
     with_slope: bool = False,
     with_moments: bool = False,
+    live_data: Optional[dict] = None,
+    live_sym=None,
+    live_head_dipole=None,
 ) -> WLadderWedge:
     """Ladder ``W(z) - v`` bodies for every irreducible q and every requested z.
 
@@ -1250,13 +1347,16 @@ def compute_wc_qwedge(
       solve and face GEMM for its closing Dyson. Slopes and moments require
       the full operator and continue to use ``"plain"``.
     """
-    if input_file is None:
+    if live_data is None and input_file is None:
         raise ValueError(
             "compute_wc_qwedge needs input_file= (the COHSEX/GW input deck) in "
             "addition to restart_path: the irreducible q-wedge comes from "
             "SymMaps, which is built from the WFN named by the deck, and the "
             "sharded BSE loader resolves the k-grid from it for flat-q restart "
             "layouts. Pass the same deck the GW driver was run with.")
+    if live_data is not None and live_sym is None:
+        raise ValueError(
+            "compute_wc_qwedge(live_data=...) requires live_sym= (the run's SymMaps)")
     px, py = mesh_xy.devices.shape
     z_list_ry = np.asarray(z_list_ry, dtype=np.complex128)
     if z_list_ry.ndim != 1 or z_list_ry.size == 0:
@@ -1273,34 +1373,46 @@ def compute_wc_qwedge(
             int(probe_chunk), mesh_xy, name="BSE ladder probe chunk",
             spec=P("y"), axis=0).carrier
 
-    # The rung is the RPA W(0) by construction (W_BSE = W[chi of H with
-    # -W_RPA(0)]); a ladder-stamped W0 would count the ladder twice.
-    if include_w:
-        require_rpa_rung(restart_path)
-    # FULL chi0 band window on both legs — the pair basis must span exactly the
-    # window the GW chi0 consumed, or the ladder resolvent is solving a smaller
-    # problem than the W_R kernel it is fed (band-window parity, bse_w_exact.main).
-    data = load_bse_data_from_restart_sharded(
-        restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
-        input_file=input_file, inject_head=False, inject_w_head=include_w,
-        q0_head="diagonal", load_v_full=True, native_grid_only=True,
-        need_W=include_w, exchange_channel="singlet", w_series="w_rpa")
-    # The public facade owns this restart read; no caller can retain W_q.
-    # Per-q diagonals and the optional later head share the small saved q=0
-    # slice and this one W_R instead of keeping both all-q representations.
-    if include_w:
-        ensure_W_R(data, True, mesh_xy, consume_W_q=True)
-    data = _psi_at_rest_2d(data, mesh_xy)
+    if live_data is not None:
+        data = live_data
+        if include_w and "W_R" not in data:
+            ensure_W_R(data, True, mesh_xy, consume_W_q=True)
+        data = _psi_at_rest_2d(data, mesh_xy)
+        sym = live_sym
+    else:
+        # The rung is the RPA W(0) by construction (W_BSE = W[chi of H with
+        # -W_RPA(0)]); a ladder-stamped W0 would count the ladder twice.
+        if include_w:
+            require_rpa_rung(restart_path)
+        # FULL chi0 band window on both legs — the pair basis must span exactly the
+        # window the GW chi0 consumed, or the ladder resolvent is solving a smaller
+        # problem than the W_R kernel it is fed (band-window parity, bse_w_exact.main).
+        data = load_bse_data_from_restart_sharded(
+            restart_path, n_val=None, n_cond=None, mesh_xy=mesh_xy,
+            input_file=input_file, inject_head=False, inject_w_head=include_w,
+            q0_head="diagonal", load_v_full=True, native_grid_only=True,
+            need_W=include_w, exchange_channel="singlet", w_series="w_rpa")
+        # The public facade owns this restart read; no caller can retain W_q.
+        # Per-q diagonals and the optional later head share the small saved q=0
+        # slice and this one W_R instead of keeping both all-q representations.
+        if include_w:
+            ensure_W_R(data, True, mesh_xy, consume_W_q=True)
+        data = _psi_at_rest_2d(data, mesh_xy)
+        sym = _symmetry_tables(input_file)
 
-    head_args = (head_dipole_path, head_n_occ, head_pref)
-    if any(value is not None for value in head_args) and not all(
-            value is not None for value in head_args):
-        raise ValueError(
-            "ladder head requires head_dipole_path, head_n_occ, and "
-            "head_pref together; a partial request cannot identify the "
-            "transition manifold or normalization.")
+    if live_head_dipole is not None:
+        if head_pref is None:
+            raise ValueError(
+                "ladder head with live_head_dipole requires head_pref")
+    else:
+        head_args = (head_dipole_path, head_n_occ, head_pref)
+        if any(value is not None for value in head_args) and not all(
+                value is not None for value in head_args):
+            raise ValueError(
+                "ladder head requires head_dipole_path, head_n_occ, and "
+                "head_pref together; a partial request cannot identify the "
+                "transition manifold or normalization.")
 
-    sym = _symmetry_tables(input_file)
     q_list = np.asarray(sym.q_irr_kgrid_int, dtype=int)
     n_pad = int(data["V_q0"].shape[0])
     nlog = int(data["n_rmu"])
@@ -1456,12 +1568,13 @@ def compute_wc_qwedge(
             response_fields[name] = jax.lax.with_sharding_constraint(
                 jnp.stack([_stack_rows(rows) for rows in by_z], axis=0), wedge_sh)
     head_result = None
-    if head_dipole_path is not None:
+    if head_dipole_path is not None or live_head_dipole is not None:
         head_result = compute_ladder_head(
             restart_path, z_list_ry, mesh_xy, input_file=input_file,
             head_dipole_path=head_dipole_path, head_n_occ=head_n_occ,
             head_pref=head_pref, gmres_tol=gmres_tol,
-            gmres_max_iter=gmres_max_iter, include_w=include_w, data=data)
+            gmres_max_iter=gmres_max_iter, include_w=include_w, data=data,
+            live_head_dipole=live_head_dipole)
     return WLadderWedge(
         wc=wc,
         n_rmu=nlog,

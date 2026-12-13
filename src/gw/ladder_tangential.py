@@ -31,6 +31,15 @@ def _relative_difference(mesh):
 
 
 @lru_cache(maxsize=None)
+def _flatten_velocity_for_digest(mesh, replicated=False):
+    spec = P() if replicated else P(None, "x", "y")
+    return jax.jit(
+        lambda v: v.reshape((-1, v.shape[-2], v.shape[-1])),
+        out_shardings=NamedSharding(mesh, spec),
+    )
+
+
+@lru_cache(maxsize=None)
 def _first_sample_checks(mesh):
     def _checks(wc, wc_neg, m0, m1, m2, m3):
         return jnp.stack([_diff_ratio(wc, wc_neg),
@@ -69,13 +78,18 @@ def _gate_solve(residuals, iterations, *, accuracy, where):
 def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                                   centroid_indices, config, meta, mesh_xy,
                                   tensors_filename, head_resolver,
-                                  head_channel=None, print_fn=print):
-    """Current one-shot source, with a static-kernel identity and lazy head.
+                                  head_channel=None, live_state=None,
+                                  print_fn=print):
+    """Tangential ``W_BSE`` bank/head source, supporting one-shot and live SC maps.
 
     All body arrays are packed complex128 faces [q, mu_X, mu_Y]. The backend
     returns canonical centroid order; pack through the same basis the RPA
     bank uses before selecting directions or writing. One frequency's wedge
     is consumed at a time. Only small head tensors and receipts are retained.
+
+    When ``live_state`` is provided (self-consistent QSGW), the map's static
+    RPA rung, BSE ladder payload, and QP velocity dipoles are assembled in
+    memory from this map's live state without mutating ``isdf_tensors_*.h5``.
     """
     from .screening_bse import (_assert_wedge_matches_run,
                                 prepare_ladder_restart)
@@ -88,24 +102,75 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                                       ladder_static_head_identity)
             from bse.bse_preconditioner import exchange_spin_weight
             from .response_bank import operator_digest
-            static = prepare_ladder_restart(
-                wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
-                centroid_indices=centroid_indices, config=config, meta=meta,
-                mesh_xy=mesh_xy, tensors_filename=tensors_filename,
-                head_resolver=head_resolver, head_channel=head_channel,
-                print_fn=print_fn)
-            state["identity"] = dict(screening_diagrams="w_bse",
-                ladder_response_convention=LADDER_RESPONSE_CONVENTION,
-                ladder_density_channel="charge",
-                ladder_exchange_spin_weight=exchange_spin_weight(int(meta.nspinor), "singlet"),
-                ladder_static_w_sha256=operator_digest(static, mesh_xy, cache=False),
-                ladder_static_head=ladder_static_head_identity(
-                    tensors_filename, config.input_file, cell_volume=meta.cell_volume),
-                ladder_head_policy=str(getattr(config.head.correction, "value", config.head.correction)),
-                ladder_gmres_tol=state["solver"]["gmres_tol"],
-                ladder_gmres_max_iter=state["solver"]["gmres_max_iter"],
-                ladder_solve_accuracy_policy=state["solver"]["policy"])
-            del static
+            if live_state is not None:
+                from bse.w_ladder import ladder_static_head_identity_live
+                from .screening_bse import prepare_ladder_live
+                prepared = prepare_ladder_live(
+                    wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+                    centroid_indices=centroid_indices, config=config, meta=meta,
+                    mesh_xy=mesh_xy, head_resolver=head_resolver,
+                    head_channel=head_channel,
+                    rpa_static_direct_head=live_state.get("rpa_static_direct_head"),
+                    wfn=live_state.get("wfn"), print_fn=print_fn)
+                static = prepared.pop("W0_rpa_full")
+                w0_sha = operator_digest(static, mesh_xy, cache=False)
+                if (static is not prepared["W0_rpa_wedge"].values
+                        and isinstance(static, jax.Array) and not static.is_deleted()):
+                    static.delete()
+                del static
+                state["prepared"] = prepared
+                head_id = ladder_static_head_identity_live(
+                    prepared["whead_rpa_0"], cell_volume=meta.cell_volume,
+                    kgrid=meta.kgrid, head_source=prepared["head_source"])
+                extra_id = {}
+                if live_state.get("v_qp") is not None:
+                    extra_id["ladder_head_velocity_policy"] = str(
+                        getattr(getattr(config, "sc", None), "head_update", "live"))
+                    extra_id["ladder_head_velocity_label"] = str(
+                        live_state.get("velocity_label") or "")
+                    v_qp = live_state["v_qp"]
+                    if v_qp.ndim == 4:
+                        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+                        replicated = bool(v_qp.shape[-2] % px or v_qp.shape[-1] % py)
+                        v_digest_in = _flatten_velocity_for_digest(mesh_xy, replicated)(v_qp)
+                        extra_id["ladder_head_velocity_sha256"] = operator_digest(
+                            v_digest_in, mesh_xy, cache=False)
+                        if isinstance(v_digest_in, jax.Array) and not v_digest_in.is_deleted():
+                            v_digest_in.delete()
+                        del v_digest_in
+                    else:
+                        extra_id["ladder_head_velocity_sha256"] = operator_digest(
+                            v_qp, mesh_xy, cache=False)
+                state["identity"] = dict(screening_diagrams="w_bse",
+                    ladder_response_convention=LADDER_RESPONSE_CONVENTION,
+                    ladder_density_channel="charge",
+                    ladder_exchange_spin_weight=exchange_spin_weight(int(meta.nspinor), "singlet"),
+                    ladder_static_w_sha256=w0_sha,
+                    ladder_static_head=head_id,
+                    ladder_head_policy=str(getattr(config.head.correction, "value", config.head.correction)),
+                    ladder_gmres_tol=state["solver"]["gmres_tol"],
+                    ladder_gmres_max_iter=state["solver"]["gmres_max_iter"],
+                    ladder_solve_accuracy_policy=state["solver"]["policy"],
+                    **extra_id)
+            else:
+                static = prepare_ladder_restart(
+                    wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+                    centroid_indices=centroid_indices, config=config, meta=meta,
+                    mesh_xy=mesh_xy, tensors_filename=tensors_filename,
+                    head_resolver=head_resolver, head_channel=head_channel,
+                    print_fn=print_fn)
+                state["identity"] = dict(screening_diagrams="w_bse",
+                    ladder_response_convention=LADDER_RESPONSE_CONVENTION,
+                    ladder_density_channel="charge",
+                    ladder_exchange_spin_weight=exchange_spin_weight(int(meta.nspinor), "singlet"),
+                    ladder_static_w_sha256=operator_digest(static, mesh_xy, cache=False),
+                    ladder_static_head=ladder_static_head_identity(
+                        tensors_filename, config.input_file, cell_volume=meta.cell_volume),
+                    ladder_head_policy=str(getattr(config.head.correction, "value", config.head.correction)),
+                    ladder_gmres_tol=state["solver"]["gmres_tol"],
+                    ladder_gmres_max_iter=state["solver"]["gmres_max_iter"],
+                    ladder_solve_accuracy_policy=state["solver"]["policy"])
+                del static
         return dict(state["identity"])
 
     def produce(bank_io):
@@ -235,10 +300,25 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         requested = int(config.screening.ladder_probe_chunk)
         chunk = (padded_axis(requested, mesh_xy, name="ladder probe chunk",
                              spec=P("y"), axis=0).carrier if requested else None)
-        wedge = compute_wc_qwedge(str(tensors_filename), points, mesh_xy,
-            input_file=config.input_file, include_w=True,
-            gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
-            probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept)
+        if live_state is not None:
+            from bse.bse_loading import build_live_ladder_bse_data
+            prepared = state["prepared"]
+            live_data = build_live_ladder_bse_data(
+                wfns, V_q, prepared["W0_rpa_wedge"], meta=meta, mesh_xy=mesh_xy,
+                whead_rpa_0=prepared["whead_rpa_0"],
+                cell_volume=float(meta.cell_volume),
+                include_w=True, load_v_full=True)
+            wedge = compute_wc_qwedge(None, points, mesh_xy,
+                input_file=config.input_file, include_w=True,
+                gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
+                probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept,
+                live_data=live_data, live_sym=sym)
+            del live_data
+        else:
+            wedge = compute_wc_qwedge(str(tensors_filename), points, mesh_xy,
+                input_file=config.input_file, include_w=True,
+                gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
+                probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept)
         _assert_wedge_matches_run(wedge, sym)
         current = validate_tangential_bank(bank_io["path"], expected_identity=bank_io["identity"],
                                            mesh_xy=mesh_xy, require_complete=True)
@@ -251,8 +331,46 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         from .ladder_head_fit import build_ladder_head_fit
         prepare()
         if "head" not in state:
-            state["head"] = build_ladder_head_fit(tensors_filename,config,meta,mesh_xy,
-                head_resolver,identity=state["identity"])
+            if live_state is not None:
+                from bse.bse_loading import build_live_ladder_bse_data
+                from bse.w_ladder import extract_live_head_dipole
+                v_qp = live_state.get("v_qp")
+                if v_qp is None:
+                    raise ValueError(
+                        "GATE w_bse_sc_head_requires_velocity: live SC ladder head "
+                        "requires QP-rotated velocity v_qp")
+                prepared = state["prepared"]
+                live_gamma = build_live_ladder_bse_data(
+                    wfns, V_q, prepared["W0_rpa_wedge"], meta=meta, mesh_xy=mesh_xy,
+                    whead_rpa_0=prepared["whead_rpa_0"],
+                    cell_volume=float(meta.cell_volume),
+                    include_w=True, load_v_full=False)
+                live_dipole = extract_live_head_dipole(
+                    v_qp, live_gamma["eps_c"], live_gamma["eps_v"],
+                    n_occ=int(meta.nelec),
+                    n_val=int(live_gamma["n_val"]),
+                    n_cond=int(live_gamma["n_cond"]),
+                    n_val_pad=int(live_gamma["n_val_pad"]),
+                    n_cond_pad=int(live_gamma["n_cond_pad"]),
+                    mesh_xy=mesh_xy)
+                state["head"] = build_ladder_head_fit(
+                    None, config, meta, mesh_xy, head_resolver,
+                    identity=state["identity"], live_data=live_gamma,
+                    live_head_dipole=live_dipole, wfn=live_state.get("wfn"),
+                    install_head_resolver=False)
+                del live_gamma, live_dipole
+            else:
+                state["head"] = build_ladder_head_fit(tensors_filename,config,meta,mesh_xy,
+                    head_resolver,identity=state["identity"])
         return state["head"]
 
-    return dict(identity=prepare, bank=produce, head=head)
+    def rpa_artifacts():
+        prepared = state.get("prepared")
+        if prepared is None:
+            return None, None
+        return prepared.get("W0_rpa_wedge"), prepared.get("rpa_iteration_head")
+
+    source = dict(identity=prepare, bank=produce, head=head)
+    if live_state is not None:
+        source["rpa_artifacts"] = rpa_artifacts
+    return source

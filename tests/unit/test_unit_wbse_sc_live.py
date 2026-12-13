@@ -1,0 +1,469 @@
+"""CPU unit tests for live in-memory and self-consistent W_BSE screening."""
+from __future__ import annotations
+
+from types import SimpleNamespace as NS
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+jax.config.update("jax_enable_x64", True)
+
+
+def _cpu_meshes():
+    devs = jax.devices("cpu")
+    meshes = [Mesh(np.array(devs[:1]).reshape(1, 1), ("x", "y"))]
+    if len(devs) >= 4:
+        meshes.append(Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y")))
+    return meshes
+
+
+def _make_hermitian_grid(rng, nk, n_mu, scale=0.05):
+    """Build a TRS-even Hermitian (nk, n_mu, n_mu) array with W_{-q} = conj(W_q)."""
+    arr = np.zeros((nk, n_mu, n_mu), dtype=np.complex128)
+    for q in range(nk):
+        mq = (-q) % nk
+        if q == mq:
+            m = rng.normal(size=(n_mu, n_mu))
+            arr[q] = scale * 0.5 * (m + m.T)
+        elif q < mq:
+            m = rng.normal(size=(n_mu, n_mu)) + 1j * rng.normal(size=(n_mu, n_mu))
+            h = scale * 0.5 * (m + m.conj().T)
+            arr[q] = h
+            arr[mq] = h.conj()
+    return arr
+
+
+def _make_live_bundle(mesh_xy, *, seed=11, shift_energies=0.0, scale_w=1.0,
+                      permute_basis=False, spill_v=False):
+    from common.centroid_basis import PackedCentroidBasis
+    from common.collectives import device_put_process_local, ensure_q_host_spill
+    from common.grouped_layout import (
+        build_square_grouped_shard_layout,
+        identity_square_grouped_shard_layout,
+    )
+    from gw.wavefunction_bundle import BandSlices, Wavefunctions
+    from runtime.padding import padded_mu_extent
+    from symmetry_maps import QirrOperator
+
+    rng = np.random.default_rng(seed)
+    nkx, nky, nkz = 2, 1, 1
+    nk = nkx * nky * nkz
+    n_val, n_cond = 2, 4
+    nb_log = n_val + n_cond
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    nb_pad = int(np.ceil(nb_log / (px * py)) * (px * py))
+    n_rmu = 5
+    n_can = int(padded_mu_extent(n_rmu, mesh_xy))
+    ns = 1
+
+    # Canonical psi(k, b, s, mu) with zero pad bands and zero pad centroids.
+    psi_can = np.zeros((nk, nb_pad, ns, n_can), dtype=np.complex128)
+    raw = rng.normal(size=(nk, nb_log, ns, n_rmu)) + 1j * rng.normal(size=(nk, nb_log, ns, n_rmu))
+    # Enforce TRS: psi(-k) = conj(psi(k)) on 2x1x1 (both k=0 and k=1 are TRIM).
+    psi_can[:, :nb_log, :, :n_rmu] = raw.real
+
+    enk = np.zeros((nk, nb_pad), dtype=np.float64)
+    enk[:, :n_val] = np.array([-0.6, -0.3])[None, :]
+    enk[:, n_val:nb_log] = (np.array([0.4, 0.7, 1.0, 1.3])[None, :] + shift_energies)
+    occ = np.zeros((nk, nb_pad), dtype=np.float64)
+    occ[:, :n_val] = 1.0
+
+    V_can = np.zeros((nk, n_can, n_can), dtype=np.complex128)
+    W_can = np.zeros((nk, n_can, n_can), dtype=np.complex128)
+    V_sub = _make_hermitian_grid(rng, nk, n_rmu, scale=0.04)
+    # Make V_sub strictly SPD at each q, W_sub a screened version.
+    for q in range(nk):
+        V_sub[q] += 0.3 * np.eye(n_rmu)
+    W_sub = scale_w * (0.65 * V_sub)
+    V_can[:, :n_rmu, :n_rmu] = V_sub
+    W_can[:, :n_rmu, :n_rmu] = W_sub
+
+    can_idx = np.stack([np.arange(n_rmu, dtype=np.int32),
+                        np.zeros(n_rmu, dtype=np.int32),
+                        np.zeros(n_rmu, dtype=np.int32)], axis=-1)
+    can_idx.setflags(write=False)
+    if permute_basis:
+        # Non-contiguous groups force a genuine non-identity orbit-packed permutation
+        # on both 1x1 and 2x2 meshes.
+        groups = np.array([2, 0, 2, 1, 0], dtype=np.int32)
+        layout = build_square_grouped_shard_layout(groups, (px, py))
+        mu_basis = PackedCentroidBasis(
+            mesh_xy=mesh_xy, layout=layout, canonical_indices=can_idx,
+            n_canonical=n_can, lattice=(4, 4, 4),
+        )
+        assert not mu_basis.is_identity
+    else:
+        layout = identity_square_grouped_shard_layout(n_rmu, n_can, (px, py))
+        mu_basis = PackedCentroidBasis(
+            mesh_xy=mesh_xy, layout=layout, canonical_indices=can_idx,
+            n_canonical=n_can, lattice=(4, 4, 4),
+        )
+        assert mu_basis.is_identity
+
+    sh_mun = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    sh_nmu = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    sh_op = NamedSharding(mesh_xy, P(None, "x", "y"))
+    sh_rep = NamedSharding(mesh_xy, P())
+
+    psi_b_can_dev = device_put_process_local(psi_can, NamedSharding(mesh_xy, P(None, "y", None, "x")))
+    psi_b_packed = mu_basis.pack_axis(psi_b_can_dev, axis=-1, spec=P(None, "y", None, "x"))
+    psi_mun_packed = jax.jit(
+        lambda a: jnp.transpose(a, (0, 2, 3, 1)), out_shardings=sh_mun)(psi_b_packed)
+    psi_nmu_packed = jax.jit(
+        lambda a: a, out_shardings=sh_nmu)(psi_b_packed)
+
+    V_can_dev = device_put_process_local(V_can, sh_op)
+    W_can_dev = device_put_process_local(W_can, sh_op)
+    V_packed = mu_basis.pack_operator(V_can_dev, spec=P(None, "x", "y"))
+    W_packed = mu_basis.pack_operator(W_can_dev, spec=P(None, "x", "y"))
+    if spill_v:
+        V_packed = ensure_q_host_spill(V_packed, consume=True)
+    V_op = QirrOperator.whole_zone(V_packed, trs_rule="conj")
+    W_op = QirrOperator.whole_zone(W_packed, trs_rule="conj")
+
+    slices = BandSlices.from_band_edges(
+        0, 0, n_val, nb_log, nb_pad, b4_chi=nb_pad, b4_sigma=nb_pad, b4_logical=nb_log)
+    wfns = Wavefunctions(
+        enk=device_put_process_local(enk, sh_rep),
+        occ=device_put_process_local(occ, sh_rep),
+        slices=slices,
+        psi_nmu=psi_nmu_packed,
+        psi_mun=psi_mun_packed,
+    )
+    meta = NS(
+        nkx=nkx, nky=nky, nkz=nkz, nk_tot=nk, kgrid=(nkx, nky, nkz),
+        n_rmu=n_rmu, n_rmu_padded=int(mu_basis.n_packed), mu_basis=mu_basis,
+        nelec=n_val, cell_volume=120.0, nspinor=1, nspinor_wfnfile=1,
+    )
+    sym = NS(
+        trs_allowed=True,
+        q_irr_kgrid_int=np.array([[0, 0, 0], [1, 0, 0]], dtype=np.int32),
+        irr_idx_q=np.array([0, 1], dtype=np.int32),
+        sym_idx_q=np.array([0, 0], dtype=np.int32),
+        q_irr_full_idx=np.array([0, 1], dtype=np.int32),
+    )
+    return dict(
+        wfns=wfns, V_op=V_op, W_op=W_op, meta=meta, sym=sym,
+        psi_can=psi_can, V_can=V_can, W_can=W_can, enk=enk,
+        n_val=n_val, n_cond=n_cond, n_rmu=n_rmu, n_can=n_can, nb_pad=nb_pad,
+    )
+
+
+@pytest.mark.parametrize("permute_basis", [False, True])
+@pytest.mark.parametrize("spill_v", [False, True])
+def test_live_ladder_payload_matches_canonical_reference(permute_basis, spill_v):
+    from bse.bse_head import q0_head_diagonal
+    from bse.bse_loading import build_live_ladder_bse_data
+    from common.collectives import gather_to_host
+
+    for mesh in _cpu_meshes():
+        b = _make_live_bundle(mesh, permute_basis=permute_basis, spill_v=spill_v)
+        whead_0 = 14.5 + 0.0j
+        data = build_live_ladder_bse_data(
+            b["wfns"], b["V_op"], b["W_op"],
+            meta=b["meta"], mesh_xy=mesh,
+            whead_rpa_0=whead_0, cell_volume=120.0,
+            include_w=True, load_v_full=True,
+        )
+        nv, nc, n_can = b["n_val"], b["n_cond"], b["n_can"]
+        np.testing.assert_allclose(
+            np.asarray(gather_to_host(data["psi_v_X"]))[:, :nv],
+            b["psi_can"][:, :nv], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            np.asarray(gather_to_host(data["psi_c_X"]))[:, :nc],
+            b["psi_can"][:, nv:nv + nc], rtol=1e-13, atol=1e-13)
+        V_full_got = np.asarray(gather_to_host(data["V_q_full"])).reshape(n_can, n_can, -1)
+        W_q_got = np.asarray(gather_to_host(data["W_q"])).reshape(n_can, n_can, -1)
+        np.testing.assert_allclose(
+            V_full_got.transpose(2, 0, 1), b["V_can"], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            W_q_got.transpose(2, 0, 1), b["W_can"], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(
+            np.asarray(gather_to_host(data["V_q0"])), b["V_can"][0], rtol=1e-13, atol=1e-13)
+        assert data["q0_head"] == "diagonal"
+        assert data["q0_head_ry"] == pytest.approx(q0_head_diagonal(whead_0, 120.0, 2))
+
+        # Gamma-only head mode (load_v_full=False) omits V_q_full and keeps exact V_q0.
+        data_g = build_live_ladder_bse_data(
+            b["wfns"], b["V_op"], b["W_op"],
+            meta=b["meta"], mesh_xy=mesh,
+            whead_rpa_0=whead_0, cell_volume=120.0,
+            include_w=True, load_v_full=False,
+        )
+        assert data_g["V_q_full"] is None
+        np.testing.assert_allclose(
+            np.asarray(gather_to_host(data_g["V_q0"])), b["V_can"][0], rtol=1e-13, atol=1e-13)
+
+
+def test_live_ladder_payload_refuses_metal_or_closed_gap():
+    from bse.bse_loading import build_live_ladder_bse_data
+    import dataclasses
+
+    mesh = _cpu_meshes()[0]
+    b = _make_live_bundle(mesh)
+    # Fractional occupation refusal.
+    occ_bad = b["wfns"].occ.at[0, 1].set(0.5)
+    wfns_metal = dataclasses.replace(b["wfns"], occ=occ_bad)
+    with pytest.raises(ValueError, match="GATE w_bse_insulators_only"):
+        build_live_ladder_bse_data(
+            wfns_metal, b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
+            whead_rpa_0=10.0, cell_volume=120.0)
+    # Closed gap refusal.
+    enk_closed = b["wfns"].enk.at[0, b["n_val"]].set(-0.5)
+    wfns_closed = dataclasses.replace(b["wfns"], enk=enk_closed)
+    with pytest.raises(ValueError, match="GATE w_bse_insulators_only"):
+        build_live_ladder_bse_data(
+            wfns_closed, b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
+            whead_rpa_0=10.0, cell_volume=120.0)
+
+
+def test_extract_live_head_dipole_matches_window_and_pad_contract():
+    from bse.head_resolvent import build_head_dipole
+    from bse.w_ladder import extract_live_head_dipole
+    from common.collectives import device_put_process_local, gather_to_host
+
+    rng = np.random.default_rng(77)
+    for mesh in _cpu_meshes():
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        nk, n_val, n_cond = 2, 3, 5
+        nb_log = n_val + n_cond
+        nb_s = int(np.ceil(nb_log / (px * py)) * (px * py))
+        nv_pad = int(np.ceil(n_val / py) * py)
+        nc_pad = int(np.ceil(n_cond / px) * px)
+
+        v_host = np.zeros((3, nk, nb_s, nb_s), dtype=np.complex128)
+        m = rng.normal(size=(3, nk, nb_log, nb_log)) + 1j * rng.normal(size=(3, nk, nb_log, nb_log))
+        v_host[:, :, :nb_log, :nb_log] = 0.5 * (m + np.swapaxes(m.conj(), -1, -2))
+        v_dev = device_put_process_local(v_host, NamedSharding(mesh, P(None, None, "x", "y")))
+
+        ec_host = np.pad(np.linspace(0.5, 1.5, n_cond)[None, :].repeat(nk, axis=0),
+                         ((0, 0), (0, nc_pad - n_cond)), constant_values=1e4)
+        ev_host = np.pad(np.linspace(-0.8, -0.2, n_val)[None, :].repeat(nk, axis=0),
+                         ((0, 0), (0, nv_pad - n_val)), constant_values=-1e4)
+        ec_dev = device_put_process_local(ec_host, NamedSharding(mesh, P()))
+        ev_dev = device_put_process_local(ev_host, NamedSharding(mesh, P()))
+
+        v_cv, d_cv = extract_live_head_dipole(
+            v_dev, ec_dev, ev_dev,
+            n_occ=n_val, n_val=n_val, n_cond=n_cond,
+            n_val_pad=nv_pad, n_cond_pad=nc_pad, mesh_xy=mesh)
+        v_got = np.asarray(gather_to_host(v_cv))
+        d_got = np.asarray(gather_to_host(d_cv))
+        assert v_got.shape == (3, nk, nc_pad, nv_pad)
+        assert d_got.shape == (nk, nc_pad, nv_pad)
+        np.testing.assert_allclose(
+            v_got[:, :, :n_cond, :n_val],
+            v_host[:, :, n_val:n_val + n_cond, :n_val], rtol=1e-14, atol=1e-14)
+        if nc_pad > n_cond:
+            assert np.all(v_got[:, :, n_cond:, :] == 0.0)
+            assert np.all(np.isinf(d_got[:, n_cond:, :]))
+        if nv_pad > n_val:
+            assert np.all(v_got[:, :, :, n_val:] == 0.0)
+            assert np.all(np.isinf(d_got[:, :, n_val:]))
+        d_pair = build_head_dipole(v_cv, d_cv, n_cond_pad=nc_pad, n_val_pad=nv_pad)
+        d_pair_host = np.asarray(gather_to_host(d_pair))
+        expected = (v_host[:, :, n_val:n_val + n_cond, :n_val]
+                    / (ec_host[:, :n_cond, None] - ev_host[:, None, :n_val])[None])
+        np.testing.assert_allclose(
+            d_pair_host[:, :n_cond, :n_val, :].transpose(0, 3, 1, 2),
+            expected, rtol=1e-13, atol=1e-13)
+
+
+def test_compute_wc_qwedge_live_solves_and_responds_to_sc_map_updates(monkeypatch):
+    """End-to-end live ladder body + head solve, proving map 1 updates all channels."""
+    import common.contract_bands as cb
+    from bse.bse_loading import build_live_ladder_bse_data
+    from bse.head_resolvent import head_prefactor
+    from bse.w_ladder import (
+        compute_wc_qwedge, extract_live_head_dipole, ladder_static_head_identity_live,
+    )
+    from common.collectives import device_put_process_local, gather_to_host
+    from ffi.fft import xla_reference
+
+    monkeypatch.setattr(cb, "bands_gemm_ffi_enabled", lambda: False)
+    mesh = _cpu_meshes()[0]
+    rng = np.random.default_rng(123)
+    z_list = np.array([0.0 + 0.0j, 0.25 + 0.30j], dtype=np.complex128)
+
+    def _run_map(shift_e, scale_w, whead_0, vel_scale):
+        b = _make_live_bundle(mesh, seed=19, shift_energies=shift_e,
+                              scale_w=scale_w, permute_basis=True)
+        data = build_live_ladder_bse_data(
+            b["wfns"], b["V_op"], b["W_op"],
+            meta=b["meta"], mesh_xy=mesh,
+            whead_rpa_0=whead_0, cell_volume=120.0,
+            include_w=True, load_v_full=True,
+        )
+        nk, nb_pad = 2, b["nb_pad"]
+        v_raw = rng.normal(size=(3, nk, nb_pad, nb_pad))
+        v_qp = device_put_process_local(
+            (vel_scale * 0.5 * (v_raw + np.swapaxes(v_raw, -1, -2))).astype(np.complex128),
+            NamedSharding(mesh, P(None, None, "x", "y")),
+        )
+        dipole = extract_live_head_dipole(
+            v_qp, data["eps_c"], data["eps_v"],
+            n_occ=b["n_val"], n_val=b["n_val"], n_cond=b["n_cond"],
+            n_val_pad=data["n_val_pad"], n_cond_pad=data["n_cond_pad"],
+            mesh_xy=mesh,
+        )
+        with xla_reference():
+            wedge = compute_wc_qwedge(
+                None, z_list, mesh, include_w=True,
+                gmres_tol=1e-10, gmres_max_iter=100,
+                with_slope=True, with_moments=True,
+                live_data=data, live_sym=b["sym"],
+                live_head_dipole=dipole,
+                head_pref=head_prefactor(120.0, nk, 1, 1),
+            )
+        head_id = ladder_static_head_identity_live(
+            whead_0, cell_volume=120.0, kgrid=(2, 1, 1))
+        return wedge, head_id
+
+    w0, id0 = _run_map(0.0, 1.0, 12.0, 1.0)
+    w1, id1 = _run_map(0.15, 0.8, 10.5, 1.1)
+
+    for w in (w0, w1):
+        assert np.max(w.gmres_resid) < 1e-9
+        assert np.max(w.gmres_iters) < 100
+        wc = np.asarray(gather_to_host(w.wc))
+        wc_neg = np.asarray(gather_to_host(w.response_fields["Wc_minus_z"]))
+        np.testing.assert_allclose(wc, wc_neg, rtol=1e-7, atol=1e-9)
+        m0 = np.asarray(gather_to_host(w.response_fields["M0"]))
+        m1 = np.asarray(gather_to_host(w.response_fields["M1"]))
+        assert np.linalg.norm(m0) / max(np.linalg.norm(m1), 1e-30) < 1e-8
+        assert w.head_result is not None
+        assert np.max(w.head_result.resids) < 1e-9
+
+    # Map 1 MUST genuinely update Wc, head Xi, and static head identity (not frozen).
+    wc0 = np.asarray(gather_to_host(w0.wc))
+    wc1 = np.asarray(gather_to_host(w1.wc))
+    assert np.linalg.norm(wc1 - wc0) / np.linalg.norm(wc0) > 1e-2
+    assert np.linalg.norm(w1.head_result.xi - w0.head_result.xi) / np.linalg.norm(w0.head_result.xi) > 1e-2
+    assert id0["q0_head_ry"] != id1["q0_head_ry"]
+
+
+def test_sc_wbse_config_gates_and_auto_head_update(tmp_path):
+    from gw.gw_config import LorraxConfig, QPSolver, ScreeningDiagrams
+
+    def _parse(extra, *, make_dipole=False, make_pt=False):
+        d = tmp_path / f"case_{abs(hash((extra, make_dipole, make_pt)))}"
+        d.mkdir(exist_ok=True)
+        if make_dipole:
+            (d / "dipole.h5").write_bytes(b"placeholder")
+        if make_pt:
+            (d / "parallel_transport.h5").write_bytes(b"placeholder")
+        deck = d / "gw.in"
+        deck.write_text(
+            "[cohsex]\nsys_dim = 3\nnumber_bands = 20\nnval = 4\nncond = 4\n"
+            + extra
+        )
+        return LorraxConfig.from_input_file(
+            str(deck), resolve_hardware=False, runtime_platform="cpu",
+            print_fn=lambda *_a: None)
+
+    # Admitted SC W_BSE combinations: tangential, cohsex, gn_ppm.
+    for mode in ("tangential", "cohsex", "gn_ppm"):
+        cfg_off = _parse(
+            f"compute_mode = {mode}\nqp_solver = self_consistent\n"
+            "screening_diagrams = w_bse\nhead_correction = off\n")
+        assert cfg_off.qp_solver is QPSolver.SELF_CONSISTENT
+        assert cfg_off.screening.diagrams is ScreeningDiagrams.W_BSE
+
+        # Auto-selects dft_velocity when dipole.h5 exists and sc_head_update unnamed.
+        cfg_auto_dip = _parse(
+            f"compute_mode = {mode}\nqp_solver = self_consistent\n"
+            "screening_diagrams = w_bse\nhead_correction = full\n",
+            make_dipole=True)
+        assert cfg_auto_dip.sc.head_update == "dft_velocity"
+
+        # Auto-selects parallel_transport when parallel_transport.h5 exists.
+        cfg_auto_pt = _parse(
+            f"compute_mode = {mode}\nqp_solver = self_consistent\n"
+            "screening_diagrams = w_bse\nhead_correction = full\n",
+            make_pt=True)
+        assert cfg_auto_pt.sc.head_update == "parallel_transport"
+
+        # Explicit sc_head_update = off with head_correction = full refuses.
+        with pytest.raises(ValueError, match="GATE w_bse_sc_head_requires_velocity"):
+            _parse(
+                f"compute_mode = {mode}\nqp_solver = self_consistent\n"
+                "screening_diagrams = w_bse\nhead_correction = full\n"
+                "sc_head_update = off\n",
+                make_dipole=True)
+
+    # Legacy elementwise MPA + SC + W_BSE still refuses.
+    with pytest.raises(ValueError, match="GATE w_bse_mpa_sc_unimplemented"):
+        _parse(
+            "compute_mode = mpa\nqp_solver = self_consistent\n"
+            "screening_diagrams = w_bse\nhead_correction = off\n")
+
+    # Existing refusals stay intact under SC.
+    with pytest.raises(ValueError, match="GATE w_bse_bispinor_uncertified"):
+        _parse(
+            "compute_mode = tangential\nqp_solver = self_consistent\n"
+            "screening_diagrams = w_bse\nbispinor = true\nhead_correction = off\n")
+    with pytest.raises(ValueError, match="GATE w_bse_hl_ppm_broadening_unimplemented"):
+        _parse(
+            "compute_mode = hl_ppm\nqp_solver = self_consistent\n"
+            "screening_diagrams = w_bse\nhead_correction = off\n")
+
+
+def test_make_ladder_tangential_source_live_sc_identity_and_rpa_artifacts(monkeypatch):
+    from gw import ladder_tangential as lt
+    from gw import screening_bse as sb
+    from gw.gw_config import HeadCorrection, ScreeningDiagrams
+
+    mesh = _cpu_meshes()[0]
+    restart_called = []
+    monkeypatch.setattr(
+        sb, "prepare_ladder_restart",
+        lambda *a, **k: restart_called.append(True))
+
+    calls = []
+    def _fake_live(*a, **k):
+        idx = len(calls)
+        calls.append(idx)
+        val = (1.0 + 0.1 * idx) * np.eye(2, dtype=np.complex128)[None]
+        return dict(
+            W0_rpa_wedge=NS(values=val),
+            W0_rpa_full=jnp.asarray(val),
+            rpa_iteration_head=NS(tag=f"rpa_head_{idx}"),
+            whead_rpa_0=10.0 + idx,
+            head_source="live_rpa_static",
+        )
+    monkeypatch.setattr(sb, "prepare_ladder_live", _fake_live)
+
+    config = NS(
+        screening=NS(diagrams=ScreeningDiagrams.W_BSE, ladder_probe_chunk=0),
+        head=NS(correction=HeadCorrection.FULL),
+        sc=NS(head_update="dft_velocity"),
+        input_file="gw.in",
+    )
+    meta = NS(
+        tangential_recipe={"bank_rule_tolerance": 1e-8},
+        cell_volume=100.0, kgrid=(2, 1, 1), nspinor=1,
+    )
+    v0 = jnp.ones((3, 2, 2, 2), dtype=jnp.complex128)
+    v1 = 2.0 * v0
+    src0 = lt.make_ladder_tangential_source(
+        None, None, quad=None, e_ref=0.0, sym=None, centroid_indices=[],
+        config=config, meta=meta, mesh_xy=mesh, tensors_filename=None,
+        head_resolver=None,
+        live_state=dict(v_qp=v0, velocity_label="v_DFT", wfn=None, is_sc=True))
+    src1 = lt.make_ladder_tangential_source(
+        None, None, quad=None, e_ref=0.0, sym=None, centroid_indices=[],
+        config=config, meta=meta, mesh_xy=mesh, tensors_filename=None,
+        head_resolver=None,
+        live_state=dict(v_qp=v1, velocity_label="v_DFT + D_k DeltaH", wfn=None, is_sc=True))
+
+    id0 = src0["identity"]()
+    id1 = src1["identity"]()
+    assert not restart_called
+    assert id0["ladder_static_w_sha256"] != id1["ladder_static_w_sha256"]
+    assert id0["ladder_static_head"]["q0_head_ry"] != id1["ladder_static_head"]["q0_head_ry"]
+    assert id0["ladder_head_velocity_sha256"] != id1["ladder_head_velocity_sha256"]
+    w_rpa_0, h_rpa_0 = src0["rpa_artifacts"]()
+    assert w_rpa_0 is not None and h_rpa_0.tag == "rpa_head_0"

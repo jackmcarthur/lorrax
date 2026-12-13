@@ -184,11 +184,15 @@ rulings override anything here.
 - **`refuse_unsupported_screening_diagrams`** runs at parse time on the
   resolved axes and does nothing for `w_rpa`. Each other value has its own
   table (`_W_BSE_REFUSALS`, `_W_RPA_RESOLVENT_REFUSALS`): `x_only`, `hl_ppm`,
-  self-consistency and `mc_average_placement != off` refuse for both, and
-  `compute_mode = mpa` refuses for `w_rpa_resolvent`. `w_bse` refuses
-  `bispinor = true` (`GATE w_bse_bispinor_uncertified`: the ladder is tested
-  on scalar and two-component references only; `w_rpa_resolvent` stays open
-  there, since its W is the Dyson one). A metallic WFN refuses at
+  and `mc_average_placement != off` refuse for both; `w_rpa_resolvent` refuses
+  `compute_mode = mpa`, `tangential`, and `self_consistent`. `w_bse` supports
+  `qp_solver = self_consistent` on `tangential`, `cohsex`, and `gn_ppm`
+  (refusing legacy elementwise `compute_mode = mpa` with
+  `GATE w_bse_mpa_sc_unimplemented`, and refusing `head_correction = full` with
+  `sc_head_update = off` via `GATE w_bse_sc_head_requires_velocity`), and still
+  refuses `bispinor = true` (`GATE w_bse_bispinor_uncertified`: the ladder is
+  tested on scalar and two-component references only; `w_rpa_resolvent` stays
+  open there, since its W is the Dyson one). A metallic WFN refuses at
   the stage, on its occupations (`GATE {value}_insulators_only`,
   `gw.screening_bse`), because no deck key declares a metal. `w_bse` also
   requires a measured time-reversal verdict (`GATE w_bse_requires_measured_trs`,

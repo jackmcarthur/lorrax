@@ -250,7 +250,9 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     raise ValueError('GATE ladder_head_refinement_cap: no certified scalar head')
 
 
-def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
+def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
+                          live_data=None,live_head_dipole=None,wfn=None,
+                          install_head_resolver=True):
     """Prepare one physical Gamma operator and certify its tangential head.
 
     The locally owned prepared payload and dipole survive adaptive batches;
@@ -273,10 +275,15 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
         raise ValueError('GATE ladder_head_policy: the scalar fit requires the full physical head')
     if any(getattr(config.head,name,None) is not None for name in ('vhead','whead_0freq','whead_imfreq')):
         raise ValueError('GATE ladder_head_override: physical response actions cannot fit constant overrides')
-    wfn=head_resolver.wfn
-    operator,data,dipole,delta=prepare_ladder_head(str(restart),mesh,
-        input_file=config.input_file,head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
-        head_n_occ=int(meta.nelec),include_w=True)
+    wfn=wfn if wfn is not None else head_resolver.wfn
+    if live_data is not None:
+        operator,data,dipole,delta=prepare_ladder_head(None,mesh,
+            input_file=config.input_file,include_w=True,
+            data=live_data,live_head_dipole=live_head_dipole)
+    else:
+        operator,data,dipole,delta=prepare_ladder_head(str(restart),mesh,
+            input_file=config.input_file,head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
+            head_n_occ=int(meta.nelec),include_w=True)
     rhs=build_head_rhs(dipole,operator.sh,physical_branches=True)
     nk=int(meta.nk_tot)
     pref=head_prefactor(float(meta.cell_volume),nk,int(wfn.nspin),int(meta.nspinor_wfnfile))
@@ -332,7 +339,8 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
     samples=tuple(HeadSample(vc0=complex(bare),wcoul0=complex(bare+row['Wc']),
         source='bse_resolvent_micro_shared_hermite',omega=z,S_cart=row['Xi'],
         response_kind=HeadResponseKind.MICRO_REDUCIBLE) for z,row in cache.items())
-    head_resolver.install_samples(samples)
+    if install_head_resolver and head_resolver is not None:
+        head_resolver.install_samples(samples)
     point_hash=hashlib.sha256(np.asarray([[z.real,z.imag] for z in cache],dtype='<f8').tobytes()).hexdigest()
     head_identity=dict(identity,head_fit_policy=HEAD_FIT_POLICY,head_support_sha256=point_hash,
         head_gmres_tol=_GMRES_TOL_TIGHT,head_gmres_cap=_GMRES_MAX_ITER)

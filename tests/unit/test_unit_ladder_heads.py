@@ -700,12 +700,16 @@ def test_parent_admission_uses_actual_tangential_mode_and_preserves_refusals():
         "refuse_unsupported_screening_diagrams"}, ns)
     modes, diagrams = ns["ComputeMode"], ns["ScreeningDiagrams"]
 
-    def config(mode, diagram, *, self_consistent=False):
+    def config(mode, diagram, *, self_consistent=False, head_correction="off",
+               sc_head_update="off"):
+        hc = (ns["HeadCorrection"].FULL if head_correction == "full"
+              else ns["HeadCorrection"].OFF)
         return NS(compute_mode=mode, screening=NS(diagrams=diagram),
                   sigma=NS(w_model="tangential" if mode is modes.TANGENTIAL else "mpa"),
                   qp_solver=ns["QPSolver"].SELF_CONSISTENT if self_consistent
                   else ns["QPSolver"].ONE_SHOT_DFT,
-                  head=NS(mc_average_placement="off"))
+                  head=NS(mc_average_placement="off", correction=hc),
+                  sc=NS(head_update=sc_head_update))
 
     gate = ns["require_parent_screening_consumer"]
     for mode in (modes.COHSEX, modes.GN_PPM, modes.TANGENTIAL):
@@ -714,9 +718,22 @@ def test_parent_admission_uses_actual_tangential_mode_and_preserves_refusals():
                           (modes.TANGENTIAL, diagrams.W_RPA_RESOLVENT)):
         with pytest.raises(ValueError, match="parent_screening_diagrams"):
             gate(config(mode, diagram))
-    with pytest.raises(ValueError, match="w_bse_self_consistency_unimplemented"):
+    # Self-consistent W_BSE is admitted on tangential/cohsex/gn_ppm with head off
+    # or an active QP velocity update, while head_correction=full with sc_head_update=off
+    # and legacy elementwise MPA refuse explicitly.
+    for mode in (modes.COHSEX, modes.GN_PPM, modes.TANGENTIAL):
         ns["refuse_unsupported_screening_diagrams"](
-            config(modes.TANGENTIAL, diagrams.W_BSE, self_consistent=True))
+            config(mode, diagrams.W_BSE, self_consistent=True, head_correction="off"))
+        ns["refuse_unsupported_screening_diagrams"](
+            config(mode, diagrams.W_BSE, self_consistent=True, head_correction="full",
+                   sc_head_update="dft_velocity"))
+        with pytest.raises(ValueError, match="w_bse_sc_head_requires_velocity"):
+            ns["refuse_unsupported_screening_diagrams"](
+                config(mode, diagrams.W_BSE, self_consistent=True, head_correction="full",
+                       sc_head_update="off"))
+    with pytest.raises(ValueError, match="w_bse_mpa_sc_unimplemented"):
+        ns["refuse_unsupported_screening_diagrams"](
+            config(modes.MPA, diagrams.W_BSE, self_consistent=True))
 
 
 def test_ladder_diagram_and_rung_digest_reach_restart_validation():
@@ -858,7 +875,7 @@ def test_head_reuses_micro_samples_and_preserves_direct_response_route(micro):
         "qgrid_symmetry": NS(tangential_operator_realizer=forbidden),
         "distrib_la": NS(),
     }
-    ns = {"__builtins__": _imports(modules), "np": np, "jnp": np,
+    ns = {"__builtins__": _imports(modules), "np": np, "jnp": np, "time": time,
         "jax": NS(process_index=lambda: 1),
         "timing": NS(section=lambda *a, **k: nullcontext())}
     _definitions("src/gw/tangential_head.py", {"build_tangential_head"}, ns)
