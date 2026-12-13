@@ -772,17 +772,17 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     if placement == 'disk':
         # Cap disk-ZStore g_tile so each 1-q face ZStore.read_tile slab stays
         # <= kReadRetainBudget (256 MiB/rank), avoiding repeated synchronous
-        # cudaMallocHost/cudaFreeHost stalls and reducing peak HBM.
+        # cudaMallocHost/cudaFreeHost stalls and reducing peak HBM.  Preserve
+        # strict P_-divisibility so g_tile % py == 0 always holds on the mesh.
         mu_slots = max(mu, n_batch * b)
         per_g_read = _c128(1, mu_slots, 1, shard=P_)
         max_g_read = int(_ZSTORE_DISK_READ_RETAIN_BYTES // max(per_g_read, 1.0))
-        g_step = P_ if max_g_read >= P_ else 1
-        g_disk_cap = max(1, (max_g_read // g_step) * g_step)
+        g_disk_cap = max(P_, (max_g_read // P_) * P_)
         if g_tile > g_disk_cap:
             n_Gt = math.ceil(N_G / g_disk_cap)
             g_tile = min(
                 g_disk_cap,
-                max(g_step, math.ceil(math.ceil(N_G / n_Gt) / g_step) * g_step),
+                max(P_, math.ceil(math.ceil(N_G / n_Gt) / P_) * P_),
             )
             n_Gt = math.ceil(N_G / g_tile)
             store, _ = zstore_layout(

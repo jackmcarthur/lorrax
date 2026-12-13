@@ -482,7 +482,7 @@ class ExactHartreeMatrices(NamedTuple):
 
 
 def _agreed_room_bytes() -> int | None:
-    """Return positive process-agreed live device room in bytes, or ``None``."""
+    """Return non-negative process-agreed live device room in bytes, or ``None``."""
     from lxkit import memory
     try:
         val = int(memory.room(bucketed=False))
@@ -490,7 +490,7 @@ def _agreed_room_bytes() -> int | None:
         return None
     except Exception:
         return None
-    return val if val > 0 else None
+    return max(0, int(val))
 
 
 def _k_sub_spec(k_spec, k0: int, k1: int):
@@ -517,7 +517,7 @@ def _hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,
     and tight-budget runs while compiling a single ``nk = 1`` executable.
     """
     nk_w = int(nk_irr)
-    if nk_w <= 1 or agreed_room is None or agreed_room <= 0:
+    if nk_w <= 1 or agreed_room is None:
         return max(1, nk_w)
     from common.wfn_layout import band_sphere_spec
     from runtime.padding import padded_axis, spec_divisor
@@ -526,7 +526,7 @@ def _hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,
     full_sphere_bytes = (
         nk_w * (nb_pad // p_band) * int(ns) * int(ngkmax) * 16
     )
-    if full_sphere_bytes > int(0.25 * agreed_room):
+    if full_sphere_bytes > int(0.25 * max(0, int(agreed_room))):
         return 1
     return nk_w
 

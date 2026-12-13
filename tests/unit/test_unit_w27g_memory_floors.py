@@ -916,7 +916,7 @@ def test_w27g_7_factor_c_q_triggers_vacate_psi_faces_and_restores_carrier(
 
     seen_in_factor = []
 
-    def _run_case(*, budget_bytes: float, bispinor: bool):
+    def _run_case(*, budget_bytes: float, bispinor: bool, pass_carrier: bool = True):
         vacate_calls.clear()
         spill_calls.clear()
         seen_in_factor.clear()
@@ -961,7 +961,7 @@ def test_w27g_7_factor_c_q_triggers_vacate_psi_faces_and_restores_carrier(
             k_unfold_plan=fx.plan,
             psi_nmu_parent=carrier.psi_nmu,
             psi_mun_parent=carrier.psi_mun,
-            psi_faces_carrier=carrier,
+            psi_faces_carrier=(carrier if pass_carrier else None),
             mubatch_plan=mb_plan,
             write_zeta_file=False,
             print_fn=lambda *a, **k: None,
@@ -1010,9 +1010,53 @@ def test_w27g_7_factor_c_q_triggers_vacate_psi_faces_and_restores_carrier(
     )]
     assert not carrier_bisp.psi_nmu.is_deleted()
 
-    # 4. Verify gw_init._prepare_fitted_zeta plumbs mutable carrier back to _parent_green_faces.
+    # 4. No mutable return carrier (psi_faces_carrier=None): NEVER delete/spill caller's arrays!
+    carrier_none = _run_case(budget_bytes=1024.0, bispinor=False, pass_carrier=False)
+    assert vacate_calls[0]["carrier"] is None
+    assert seen_in_factor == [dict(
+        carrier_nmu_none=False,
+        carrier_mun_none=False,
+        orig_mun_deleted=False,
+        n_spill_calls=0,
+    )]
+    assert spill_calls == []
+    assert not carrier_none.psi_nmu.is_deleted()
+    assert not carrier_none.psi_mun.is_deleted()
+    assert np.max(np.abs(np.asarray(jax.device_get(carrier_none.psi_nmu)) - orig_nmu_np)) == 0.0
+    assert np.max(np.abs(np.asarray(jax.device_get(carrier_none.psi_mun)) - orig_mun_np)) == 0.0
+
+    # 5. Verify gw_init._prepare_fitted_zeta plumbs mutable carrier back to _parent_green_faces.
     src_prep = inspect.getsource(gw_init._prepare_fitted_zeta)
     assert "psi_faces_carrier=_faces_carrier" in src_prep
     assert "_parent_green_faces[0] = _faces_carrier.psi_nmu" in src_prep
     assert "_parent_green_faces[1] = _faces_carrier.psi_mun" in src_prep
+
+
+def test_w27g_8_memory_plan_never_invokes_lxkit_memory_room(monkeypatch):
+    """Analytical build_gw_memory_plan (with include_hartree=True) NEVER calls live
+    lxkit.memory.room() / MPI _agree(), across ample, tight (zero-room), and 0 budgets."""
+    from common.memory_plan import build_gw_memory_plan
+    from lxkit import memory
+
+    def _forbid_room(*_a, **_kw):
+        raise AssertionError("build_gw_memory_plan must NEVER call live lxkit.memory.room()")
+
+    monkeypatch.setattr(memory, "room", _forbid_room)
+
+    base = dict(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=128, nb_chi=512, n_mu=8000,
+        nspinor=1, mesh_shape=(2, 2), ngkmax=4000,
+        fft_grid=(64, 64, 64), kgrid=(3, 3, 1),
+        compute_mode="gn_ppm", include_hartree=True,
+    )
+    # 1) Ample budget, 2) tight budget where budget - hartree_res <= 0 (room_bytes=0.0),
+    # 3) unconfigured budget_bytes=0.0 (uses 4 * TILE_BYTES analytically).
+    p_ample = build_gw_memory_plan(**base, budget_bytes=63.4e9)
+    p_tight = build_gw_memory_plan(**base, budget_bytes=1.0e6)
+    p_zero = build_gw_memory_plan(**base, budget_bytes=0.0)
+    assert p_ample.peak_bytes > 0.0
+    assert p_tight.peak_bytes > 0.0
+    assert p_zero.peak_bytes > 0.0
+    # Tight budget clamps Hartree density_band_chunk strictly <= ample budget's chunk.
+    assert p_tight.stages[-2].peak_bytes <= p_ample.stages[-2].peak_bytes
 

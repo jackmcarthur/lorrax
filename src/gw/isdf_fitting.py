@@ -1291,20 +1291,14 @@ def fit_zeta_to_h5(
                 0, solver_kind,
                 n_rmu=n_rmu_solve, nq=int(C_q_flat.shape[0]))
             from isdf import cplus
-            from types import SimpleNamespace as _SimpleNamespace
             from .screening import vacate_psi_faces_for_class2 as _vacate_psi_faces
             cplus.take_rank()                  # drop a stale rank (another fit's)
-            _vac_carrier = None
-            if v == 0 and not bispinor and _kind == "rank_truncate":
-                if psi_faces_carrier is not None:
-                    _vac_carrier = psi_faces_carrier
-                elif (isinstance(psi_nmu_parent, jax.Array)
-                      and isinstance(psi_mun_parent, jax.Array)):
-                    _vac_carrier = _SimpleNamespace(
-                        psi_nmu=psi_nmu_parent,
-                        psi_mun=psi_mun_parent,
-                        layout=str(layout),
-                    )
+            _vac_carrier = (
+                psi_faces_carrier
+                if (v == 0 and not bispinor and _kind == "rank_truncate"
+                    and psi_faces_carrier is not None)
+                else None
+            )
             _eigh_peak_est = 0.0
             _eigh_budget = None
             _eigh_host_growth = 0.0

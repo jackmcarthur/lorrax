@@ -1299,10 +1299,11 @@ class SweepPlan(NamedTuple):
 
 
 def _agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
-    """Return positive process-agreed live device room in bytes, or ``None``."""
+    """Return non-negative process-agreed live device room in bytes, or ``None``."""
     if room_bytes is not None:
-        val = int(room_bytes)
-        return val if val > 0 else None
+        if float(room_bytes) < 0.0:
+            return None
+        return max(0, int(room_bytes))
     from lxkit import memory
     try:
         val = int(memory.room(bucketed=False))
@@ -1310,15 +1311,15 @@ def _agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
         return None
     except Exception:
         return None
-    return val if val > 0 else None
+    return max(0, int(val))
 
 
 def _tile_cap_bytes(agreed_room: int | None) -> int:
-    """Per-rank tile byte cap: ``min(TILE_BYTES, int(0.25 * agreed_room))`` when positive."""
+    """Per-rank tile byte cap: ``min(TILE_BYTES, max(1, int(0.25 * agreed_room)))`` when known."""
     from runtime.tiles import TILE_BYTES
     cap = int(TILE_BYTES)
-    if agreed_room is not None and agreed_room > 0:
-        cap = min(cap, max(1, int(0.25 * agreed_room)))
+    if agreed_room is not None:
+        cap = min(cap, max(1, int(0.25 * max(0, int(agreed_room)))))
     return cap
 
 
@@ -1360,7 +1361,7 @@ def plan_sweep(geom: SweepGeometry, operator, *,
     agreed_room = _agreed_room_bytes(room_bytes)
     sphere = geom.nk * nb_rank * geom.ns * geom.ngkmax * c128
     k_budget = sphere
-    if agreed_room is not None and agreed_room > 0:
+    if agreed_room is not None:
         k_budget = min(k_budget, 0.25 * float(agreed_room))
     k_mem = max(1, bounded_partition_tile(
         geom.nk, max(1, int(k_budget // max(step, 1.0))), 1))
@@ -1369,7 +1370,10 @@ def plan_sweep(geom: SweepGeometry, operator, *,
                    and k * peer_block >= A2A_BANDWIDTH_BLOCK_BYTES), k_mem)
     return SweepPlan(
         k_tile, g_carrier,
-        _band_chunk(geom, ops, nb_rank, k_tile * step, room_bytes=agreed_room),
+        _band_chunk(
+            geom, ops, nb_rank, k_tile * step,
+            room_bytes=(-1 if agreed_room is None else agreed_room),
+        ),
     )
 
 
@@ -1889,7 +1893,10 @@ def sweep_matrix_elements(
     psi = pad_axis(psi, geom.p_prod, axis=1).array
 
     agreed_room = _agreed_room_bytes(room_bytes)
-    plan = plan_sweep(geom, operators, room_bytes=agreed_room)
+    plan = plan_sweep(
+        geom, operators,
+        room_bytes=(-1 if agreed_room is None else agreed_room),
+    )
     panel_cap = _tile_cap_bytes(agreed_room)
     band = any(o.apply is not None for o in operators)
     rep = P()

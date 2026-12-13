@@ -530,10 +530,11 @@ DENSITY_BOX_COPIES = 3
 
 
 def _resolve_agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
-    """Return positive process-agreed live device room in bytes, or ``None``."""
+    """Return non-negative process-agreed live device room in bytes, or ``None``."""
     if room_bytes is not None:
-        val = int(room_bytes)
-        return val if val > 0 else None
+        if float(room_bytes) < 0.0:
+            return None
+        return max(0, int(room_bytes))
     from lxkit import memory
     try:
         val = int(memory.room(bucketed=False))
@@ -541,7 +542,7 @@ def _resolve_agreed_room_bytes(room_bytes: float | int | None = None) -> int | N
         return None
     except Exception:
         return None
-    return val if val > 0 else None
+    return max(0, int(val))
 
 
 def density_band_chunk(*, n_loc: int, k_tile: int, ns: int,
@@ -562,7 +563,7 @@ def density_band_chunk(*, n_loc: int, k_tile: int, ns: int,
     n_loc = max(int(n_loc), 1)
     agreed_room = _resolve_agreed_room_bytes(room_bytes)
     cap_bytes = int(TILE_BYTES)
-    if agreed_room is not None and agreed_room > 0:
+    if agreed_room is not None:
         cap_bytes = min(cap_bytes, max(1, int(0.25 * agreed_room)))
     box = (DENSITY_BOX_COPIES * float(k_tile) * float(ns) * float(n_grid)
            * 16.0)
@@ -604,8 +605,9 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
     n_ranks = int(mesh.devices.size)
     nb_rank = nb_carrier // n_ranks
     agreed_room = _resolve_agreed_room_bytes(room_bytes)
+    room_arg = -1 if agreed_room is None else agreed_room
     whole_rank = density_band_chunk(n_loc=nb_rank, k_tile=1, ns=ns,
-                                    n_grid=n_grid, room_bytes=agreed_room)
+                                    n_grid=n_grid, room_bytes=room_arg)
     if not have_U:
         return DensityScanPlan("local", nb_carrier, 1, int(ngkmax),
                                whole_rank)
@@ -630,14 +632,14 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
             + (nb_rank + 2 * n_loc) * int(ns) * g_carrier * c128
             + float(nb_carrier) ** 2 * c128)
     k_budget = sphere
-    if agreed_room is not None and agreed_room > 0:
+    if agreed_room is not None:
         k_budget = min(k_budget, 0.25 * float(agreed_room))
     k_cap = max(1, int(k_budget // max(step, 1.0)))
     k_tile = max(1, bounded_partition_tile(n_k, k_cap, 1))
     return DensityScanPlan("g_split", n_rot, k_tile, g_carrier,
                            density_band_chunk(n_loc=n_loc, k_tile=k_tile,
                                               ns=ns, n_grid=n_grid,
-                                              room_bytes=agreed_room))
+                                              room_bytes=room_arg))
 
 
 def _density_components_from_psi_r(

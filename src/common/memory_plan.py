@@ -1349,19 +1349,25 @@ def _evaluate_gw_stage_model(
     hartree_xla = 0.0
     if include_hartree and fft_ok:
         from gw.qsgw_density import DENSITY_BOX_COPIES, density_band_chunk
-        from runtime.tiles import tile_units
+        from runtime.tiles import TILE_BYTES, tile_units
         n_r = int(fft_t[0] * fft_t[1] * fft_t[2])
         nb_h = inv._pad(nb_s, ranks)
         nb_loc = nb_h // ranks
         hartree_sphere = c128 * n_par * nb_h * ns * ng / ranks
+        hartree_res = (F + bisp_extra_f + bisp_extra_v) if scr_host_staged else ex_res
         h_unchunked = bool(deck.hartree_unchunked)
+        hartree_room = (
+            max(0.0, float(budget) - float(hartree_res))
+            if float(budget) > 0.0
+            else 4.0 * float(TILE_BYTES)
+        )
         d_chunk = nb_loc if h_unchunked else density_band_chunk(
-            n_loc=nb_loc, k_tile=1, ns=ns, n_grid=n_r)
+            n_loc=nb_loc, k_tile=1, ns=ns, n_grid=n_r,
+            room_bytes=hartree_room)
         density_b = (2 if h_unchunked else DENSITY_BOX_COPIES) * c128 * d_chunk * ns * n_r
         per_band = 4.0 * c128 * ns * n_r
         sw_chunk = -(-nb_loc // -(-nb_loc // tile_units(per_band, nb_loc)))
         sweep_b = 4.0 * c128 * nb_loc * ns * inv._pad(ng, ranks) + 2.0 * c128 * nb_h * nb_h + per_band * sw_chunk
-        hartree_res = (F + bisp_extra_f + bisp_extra_v) if scr_host_staged else ex_res
         hartree_xla = max(density_b, sweep_b)
         sig_cands.append((hartree_res + hartree_sphere + hartree_xla, "O(1)", "Sigma Hartree (sphere+box)"))
 

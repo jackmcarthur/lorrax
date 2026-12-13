@@ -208,6 +208,43 @@ def test_plan_zeta_route_g_80ry_selects_single_pass_and_disk_gtile_cap():
     assert p_73k_disk.g_tile < p_73k_host.g_tile
 
 
+def test_plan_zeta_route_g_disk_gtile_preserves_p_divisibility_when_max_g_read_lt_p(monkeypatch):
+    """Disk-ZStore g_tile cap MUST stay strictly divisible by P_ (and py) even when
+    max_g_read < P_ (never falling back to g_step=1)."""
+    from gw import gflat_memory_model as gmm
+
+    mesh16 = SimpleNamespace(shape={"x": 4, "y": 4}, size=16)
+    meta_86k = SimpleNamespace(
+        nk_tot=9, nspinor=1, n_rmu=86912, n_rmu_padded=86912, fft_grid=(160, 160, 160),
+    )
+    # per_g_read >= 86912 * 16 / 16 = 86912 B -> 5 * 86912 forces 0 < max_g_read <= 5 < P_=16,
+    # and 1024 forces max_g_read == 0 < P_=16.  Both MUST clamp to g_tile == P_ == 16.
+    for retain_bytes in (5 * 86912, 1024):
+        monkeypatch.setattr(gmm, "_ZSTORE_DISK_READ_RETAIN_BYTES", retain_bytes)
+        p = gmm.plan_zeta_route_g(
+            meta=meta_86k,
+            mesh_xy=mesh16,
+            n_q_selected=5,
+            ngkmax=725_000,
+            psi_ngkmax=725_000,
+            fit_nb=20032,
+            fit_nb_left=1216,
+            n_col=2500,
+            n_s=110,
+            budget_gb=63.4,
+            psi_face_bytes=2.0 * 16.0 * 5 * 20032 * 86912 / 16.0,
+            n_parent=5,
+            orbit_width=4,
+            factor_on_face=True,
+            host_budget_bytes=103.3e9,
+            backend="CUDA",
+        )
+        assert p.placement == "disk"
+        assert p.g_tile == 16
+        assert p.g_tile % 16 == 0
+        assert p.g_tile % 4 == 0
+
+
 def test_resolve_tier3_r_splits_allows_m1():
     from gw.isdf_fitting import _resolve_tier3_r_splits
 

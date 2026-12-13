@@ -718,3 +718,84 @@ def test_w27g_6_mpa_fit_driver_rank0_read_payload_and_mesh_none_guard(tmp_path, 
         provenance=prov, ordered_residues=False, schedule=schedule,
     )
     assert must_alloc_none is True and led_missing is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Zero agreed_room (0 B free at peak pressure) clamps strictly to 1
+# ---------------------------------------------------------------------------
+
+
+def test_w27g_7_zero_agreed_room_forces_strict_unit_chunks(monkeypatch):
+    """room_bytes == 0 (or live lxkit.memory.room == 0) means 0 B free at peak
+    pressure and MUST clamp k_chunk == 1, density_band_chunk == 1, and k_tile == 1
+    rather than reverting to uncapped TILE_BYTES / full-k."""
+    from common import mtxel_sweep
+    from gw import hartree, qsgw_density
+    from lxkit import memory
+    from runtime.tiles import TILE_BYTES
+
+    mesh = _mesh4((2, 2))
+    fft_grid = (96, 96, 180)
+    n_grid = int(np.prod(fft_grid))
+    geom_band = mtxel_sweep.SweepGeometry(
+        mesh=mesh, fft_grid=fft_grid, ngkmax=2048, nb=128, ns=2, nk=16, cell_volume=100.0,
+    )
+    band_op = mtxel_sweep.Operator(apply=lambda *a: a[0], post=1.0, key=("dummy_band",))
+    geom_small = mtxel_sweep.SweepGeometry(
+        mesh=mesh, fft_grid=(8, 8, 8), ngkmax=128, nb=32, ns=1, nk=16, cell_volume=10.0,
+    )
+    g_op = mtxel_sweep.Operator(apply_g=lambda *a: a[0], post=1.0, key=("dummy_g",))
+
+    # Live memory.room == 0 -> agreed room is 0 (NOT None!).
+    monkeypatch.setattr(memory, "room", lambda *, bucketed=True: 0)
+    assert hartree._agreed_room_bytes() == 0
+    assert qsgw_density._resolve_agreed_room_bytes() == 0
+    assert mtxel_sweep._agreed_room_bytes() == 0
+    assert mtxel_sweep._tile_cap_bytes(0) == 1
+
+    # Explicit 0 / 0.0 stays 0; negative sentinel maps to None (uncapped fallback).
+    for zero in (0, 0.0):
+        assert qsgw_density._resolve_agreed_room_bytes(zero) == 0
+        assert mtxel_sweep._agreed_room_bytes(zero) == 0
+        assert qsgw_density.density_band_chunk(
+            n_loc=32, k_tile=1, ns=2, n_grid=n_grid, room_bytes=zero,
+        ) == 1
+        dplan = qsgw_density.plan_density_scan(
+            mesh=mesh, n_k=16, nb_carrier=32, n_active=16, ns=1,
+            ngkmax=128, n_grid=512, have_U=True, budget_bytes=16.0e9,
+            room_bytes=zero,
+        )
+        assert dplan.k_tile == 1
+        assert dplan.band_chunk == 1
+        splan_band = mtxel_sweep.plan_sweep(geom_band, band_op, room_bytes=zero)
+        assert splan_band.band_chunk == 1
+        assert splan_band.k_tile == 1
+        splan_small = mtxel_sweep.plan_sweep(geom_small, g_op, room_bytes=zero)
+        assert splan_small.k_tile == 1
+
+    # Via live memory.room() == 0 (no explicit room_bytes).
+    assert hartree._hartree_k_chunk_size(
+        nk_irr=8, nb_load=32, ns=2, ngkmax=2048, mesh=mesh,
+        agreed_room=hartree._agreed_room_bytes(),
+    ) == 1
+    assert qsgw_density.density_band_chunk(n_loc=32, k_tile=1, ns=2, n_grid=n_grid) == 1
+    splan_live = mtxel_sweep.plan_sweep(geom_band, band_op)
+    assert splan_live.band_chunk == 1
+    assert splan_live.k_tile == 1
+
+    # Contrast with unconfigured budget (KeyError -> None -> uncapped TILE_BYTES / full nk_irr).
+    monkeypatch.setattr(
+        memory, "room",
+        lambda *, bucketed=True: (_ for _ in ()).throw(KeyError("budget")),
+    )
+    assert hartree._agreed_room_bytes() is None
+    assert qsgw_density._resolve_agreed_room_bytes() is None
+    assert qsgw_density._resolve_agreed_room_bytes(-1) is None
+    assert mtxel_sweep._agreed_room_bytes() is None
+    assert mtxel_sweep._agreed_room_bytes(-1) is None
+    assert mtxel_sweep._tile_cap_bytes(None) == int(TILE_BYTES)
+    assert hartree._hartree_k_chunk_size(
+        nk_irr=8, nb_load=32, ns=2, ngkmax=2048, mesh=mesh, agreed_room=None,
+    ) == 8
+    assert qsgw_density.density_band_chunk(n_loc=32, k_tile=1, ns=2, n_grid=n_grid) >= 6
+    assert mtxel_sweep.plan_sweep(geom_small, g_op).k_tile > 1
