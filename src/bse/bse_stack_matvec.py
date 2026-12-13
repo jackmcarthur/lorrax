@@ -182,79 +182,8 @@ def maybe_real_w_r(W_R, mesh_xy: Mesh, *, tol: float = _REAL_W_R_TOL):
     return W_R
 
 
-@lru_cache(maxsize=32)
-def _pack_w_r_block_klead_fn(mesh_xy: Mesh, bm: int, nm: int, bn: int, nn: int):
-    """Cached sharded reorder of ``W_R`` ``(mu, nu, kx, ky, kz)`` -> ``(px*nm, py*nn, nk, bm, bn)``."""
-    bm_i, nm_i, bn_i, nn_i = int(bm), int(nm), int(bn), int(nn)
-    wsh = NamedSharding(mesh_xy, P("x", "y", None, None, None))
-
-    def _local(w):
-        mu_loc, nu_loc = int(w.shape[0]), int(w.shape[1])
-        nk = int(math.prod(int(d) for d in w.shape[2:]))
-        if nm_i == 1 and nn_i == 1:
-            return _w_r_klead(w)[None, None]
-        if mu_loc == nm_i * bm_i and nu_loc == nn_i * bn_i:
-            return jnp.transpose(w.reshape(nm_i, bm_i, nn_i, bn_i, nk), (0, 2, 4, 1, 3))
-
-        def _row(i):
-            m0 = jnp.minimum(i * jnp.int32(bm_i), jnp.int32(mu_loc - bm_i))
-
-            def _col(j):
-                n0 = jnp.minimum(j * jnp.int32(bn_i), jnp.int32(nu_loc - bn_i))
-                return _w_r_klead(_w_block(w, m0, n0, bm_i, bn_i))
-
-            return lax.map(_col, jnp.arange(nn_i, dtype=jnp.int32))
-
-        return lax.map(_row, jnp.arange(nm_i, dtype=jnp.int32))
-
-    return jax.jit(
-        _shard_map_fn(_local, mesh=mesh_xy,
-                      in_specs=(P("x", "y", None, None, None),),
-                      out_specs=P("x", "y", None, None, None),
-                      check_vma=False),
-        in_shardings=(wsh,),
-        out_shardings=wsh,
-    )
-
-
-def pack_w_r_block_klead(W_R, plan, mesh_xy: Mesh):
-    """Reorder ``W_R`` ``(mu_pad, nu_pad, kx, ky, kz)`` into block-k-leading ``(px*nm, py*nn, nk, bm, bn)``."""
-    (bm, nm), (bn, nn) = plan
-    return _pack_w_r_block_klead_fn(mesh_xy, int(bm), int(nm), int(bn), int(nn))(W_R)
-
-
-@lru_cache(maxsize=32)
-def _pack_psi_block_fn(mesh_xy: Mesh, axis: str, b: int, n_blk: int):
-    """Cached sharded reorder of ``psi`` ``(nk, nb, ns, n_pad)`` -> ``(p_ax*n_blk, nk, ns, b, nb)``."""
-    b_i, nb_i = int(b), int(n_blk)
-    in_sh = NamedSharding(mesh_xy, P(None, None, None, axis))
-    out_sh = NamedSharding(mesh_xy, P(axis, None, None, None, None))
-
-    def _local(psi):
-        nk, nb, ns, n_loc = (int(d) for d in psi.shape)
-        if nb_i == 1:
-            return jnp.transpose(psi, (0, 2, 3, 1))[None]
-        if n_loc == nb_i * b_i:
-            return jnp.transpose(psi.reshape(nk, nb, ns, nb_i, b_i), (3, 0, 2, 4, 1))
-
-        def _one(idx):
-            (blk,), _ = _take_block((psi,), idx, b_i, n_loc)
-            return jnp.transpose(blk, (0, 2, 3, 1))
-
-        return lax.map(_one, jnp.arange(nb_i, dtype=jnp.int32))
-
-    return jax.jit(
-        _shard_map_fn(_local, mesh=mesh_xy,
-                      in_specs=(P(None, None, None, axis),),
-                      out_specs=P(axis, None, None, None, None),
-                      check_vma=False),
-        in_shardings=(in_sh,),
-        out_shardings=out_sh,
-    )
-
-
-def _agreed_pack_room_limit(budget) -> int:
-    """Process-agreed byte ceiling for BSE W_R/psi packing: ``min(cap, int(0.5 * agreed_room))``."""
+def _agreed_w_room_limit(budget) -> int:
+    """Process-agreed byte ceiling for real ``W_R`` compression: ``min(cap, int(0.5 * agreed_room))``."""
     from lxkit import memory as _lx_memory
 
     cap = max((int(budget) // 3) if budget else 0, 256 << 20)
@@ -275,54 +204,27 @@ def _safe_delete_array(arr) -> None:
 
 
 class _BseApplier:
-    """Thin callable wrapper around the jitted BSE applier that auto-detects real ``W_R``
-    and caches one-time XLA block-k-leading ``W_R`` / block-major ``psi`` packing.
+    """Thin callable wrapper around the jitted BSE applier that auto-detects real ``W_R``.
 
     Forwards ``.lower`` / ``.trace`` and all other attributes directly to the
     underlying jitted function so abstract AOT pricing and lowering work unchanged.
     On concrete calls with a ``complex128`` ``W_R``, checks once per unique ``W_R``
     object whether ``max|Im(W_R)| / max|W_R| < 1e-12`` and dispatches on the real
-    ``float64`` fast-path when it fits comfortably in agreed device room.  On the XLA
-    route, pre-packs ``W_R`` into block-k-leading ``(nm, nn, nk, bm, bn)`` and
-    ``psi`` legs into block-major contiguous ``(nm, nk, ns, bm, nb)`` once per
-    unique operand set (releasing any intermediate float64 ``_cached_w_eff`` once
-    ``w_blk`` is materialized so three copies are never resident at once), with a
-    stable ``(bm, bn)`` plan across shrinking Davidson trial counts and weak
-    keying so buffers are freed immediately when the caller drops its source arrays.
+    ``float64`` fast-path when it fits comfortably in agreed device room.
     """
 
-    def __init__(self, fn, mesh_xy: Mesh, w_arg_idx: int, *, pack_ctx=None):
+    def __init__(self, fn, mesh_xy: Mesh, w_arg_idx: int):
         self._fn = fn
         self._mesh_xy = mesh_xy
         self._w_arg_idx = int(w_arg_idx)
-        self._pack_ctx = pack_ctx
         self._cached_w_src_ref = None
         self._cached_w_eff = None
-        self._cached_w_is_real = False
-        self._packed_refs = None
-        self._packed_meta = None
-        self._packed_vals = None
-        self._packed_fn = None
-        self._packed_bt_ref = None
 
     def _clear_w_cache(self):
         eff = self._cached_w_eff
         self._cached_w_src_ref = None
         self._cached_w_eff = None
-        self._cached_w_is_real = False
         _safe_delete_array(eff)
-        self._clear_packed_cache()
-
-    def _clear_packed_cache(self):
-        vals = self._packed_vals
-        self._packed_refs = None
-        self._packed_meta = None
-        self._packed_vals = None
-        self._packed_bt_ref = None
-        if vals is not None:
-            w_blk, mu_blks, nu_blks = vals
-            for arr in (w_blk,) + tuple(mu_blks) + tuple(nu_blks):
-                _safe_delete_array(arr)
 
     def _resolve_w(self, w):
         if not isinstance(w, jax.Array) or isinstance(w, jax.core.Tracer):
@@ -334,25 +236,10 @@ class _BseApplier:
             return w
         src_ref = self._cached_w_src_ref
         if src_ref is not None and src_ref() is w:
-            if self._cached_w_eff is not None:
-                return self._cached_w_eff
-            if not self._cached_w_is_real:
-                return w
-            # _cached_w_eff was released after materializing packed w_blk; if we
-            # are rebuilding or running unpacked without a live packed w_blk,
-            # re-extract real float64 only if agreed room allows.
-            if self._packed_vals is not None:
-                return w
-            local_bytes = int(w.nbytes) // max(int(self._mesh_xy.size), 1)
-            limit = _agreed_pack_room_limit(device_budget_bytes())
-            if (local_bytes // 2) > limit:
-                return w
-            eff = _w_r_to_real_fn(self._mesh_xy)(w)
-            self._cached_w_eff = eff
-            return eff
+            return w if self._cached_w_eff is None else self._cached_w_eff
         self._clear_w_cache()
         local_bytes = int(w.nbytes) // max(int(self._mesh_xy.size), 1)
-        limit = _agreed_pack_room_limit(device_budget_bytes())
+        limit = _agreed_w_room_limit(device_budget_bytes())
         eff = maybe_real_w_r(w, self._mesh_xy) if (local_bytes // 2) <= limit else w
         if eff is not w:
             # Hold only a weak reference to ``w`` and drop the converted ``eff``
@@ -367,160 +254,16 @@ class _BseApplier:
 
             self._cached_w_src_ref = weakref.ref(w, _on_src_gone)
             self._cached_w_eff = eff
-            self._cached_w_is_real = True
         else:
             # No extra buffer allocated; still avoid re-checking the same object.
             self._cached_w_src_ref = weakref.ref(w)
             self._cached_w_eff = None
-            self._cached_w_is_real = False
         return eff
-
-    def _packed_hooks_default(self) -> bool:
-        return (
-            _take_block is _DEFAULT_TAKE_BLOCK
-            and _w_block is _DEFAULT_W_BLOCK
-            and _w_route is _DEFAULT_W_ROUTE
-            and _w_plan is _DEFAULT_W_PLAN
-        )
-
-    def _try_packed_hit(self, args, w_orig):
-        ctx = self._pack_ctx
-        if ctx is None or self._packed_vals is None or not self._packed_hooks_default():
-            return None
-        X = args[0]
-        if (not isinstance(X, jax.Array) or isinstance(X, jax.core.Tracer)
-                or not isinstance(w_orig, jax.Array) or isinstance(w_orig, jax.core.Tracer)):
-            return None
-        mu_src = tuple(args[i] for i in ctx["mu_idxs"])
-        nu_src = tuple(args[i] for i in ctx["nu_idxs"])
-        src_objs = (w_orig,) + mu_src + nu_src
-        refs = self._packed_refs
-        meta = self._packed_meta
-        if (refs is not None
-                and meta is not None
-                and meta[2] == int(tiles.TILE_BYTES)
-                and len(refs) == len(src_objs)
-                and all(r() is obj for r, obj in zip(refs, src_objs))):
-            w_blk, mu_blks, nu_blks = self._packed_vals
-            if self._packed_fn is None:
-                self._packed_fn = ctx["build_packed_fn"]()
-            return self._packed_fn(w_blk, mu_blks, nu_blks, *args)
-        # Source operands or TILE_BYTES changed: release stale packed buffers
-        # before room admission and rebuilding.
-        self._clear_packed_cache()
-        return None
-
-    def _try_packed_call(self, args, w_orig, w_eff):
-        ctx = self._pack_ctx
-        if ctx is None or not self._packed_hooks_default():
-            return None
-        X = args[0]
-        if (not isinstance(X, jax.Array) or isinstance(X, jax.core.Tracer)
-                or not isinstance(w_eff, jax.Array) or isinstance(w_eff, jax.core.Tracer)):
-            return None
-        mu_idxs = ctx["mu_idxs"]
-        nu_idxs = ctx["nu_idxs"]
-        mu_src = tuple(args[i] for i in mu_idxs)
-        nu_src = tuple(args[i] for i in nu_idxs)
-        if any(not isinstance(a, jax.Array) or isinstance(a, jax.core.Tracer)
-               for a in mu_src + nu_src):
-            return None
-
-        kgrid = ctx["kgrid"]
-        nk = int(math.prod(kgrid))
-        n_c = int(mu_src[0].shape[1])
-        ns = int(mu_src[0].shape[2])
-        n_v = int(nu_src[0].shape[1])
-        px = int(self._mesh_xy.shape["x"])
-        py = int(self._mesh_xy.shape["y"])
-        mu_loc = int(w_eff.shape[0]) // px
-        nu_loc = int(w_eff.shape[1]) // py
-        k_rank = (2 if ctx["coupling"] else 1) * min(n_c, n_v)
-
-        # Confirm the active route is 'xla' before packing.
-        op_dtypes = (X.dtype,) + tuple(a.dtype for a in mu_src + nu_src) + (w_eff.dtype,)
-        route_is_xla = (
-            any(jnp.dtype(d) != jnp.dtype(jnp.complex128) for d in op_dtypes[:-1])
-            or jnp.dtype(op_dtypes[-1]) not in (jnp.dtype(jnp.complex128), jnp.dtype(jnp.float64))
-        )
-        if not route_is_xla:
-            backend = kconv_backend(self._mesh_xy, kgrid)
-            from ffi.gate import mesh_ffi_platform
-            materialized = (
-                backend == "plan"
-                or (backend == "xla" and mesh_ffi_platform(self._mesh_xy) != "ROCM")
-            )
-            if materialized:
-                route_is_xla = True
-            else:
-                why_o = klead_outer_refusal(self._mesh_xy, kgrid)
-                why_d = None if why_o is not None else klead_outer_decode_refusal(self._mesh_xy, kgrid, n_c)
-                route_is_xla = (why_o is not None) or (why_d is not None)
-        if not route_is_xla:
-            return None
-
-        # Stabilize the trial count used to choose (bm, bn) across the solve so
-        # shrinking Davidson unconverged counts (e.g. 8 -> 2 -> 1) never change
-        # (bm, bn), clear the packed cache, or force mid-solve repacks.
-        n_trials = int(X.shape[0])
-        bt_chunk, _ = _outer_trial_chunk_width(
-            n_trials, n_c, n_v, nk, int(jnp.dtype(X.dtype).itemsize),
-        )
-        bt_ref = self._packed_bt_ref if self._packed_bt_ref is not None else bt_chunk
-
-        plan = plan_w_blocks(
-            "xla", nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
-            n_c=n_c, rank=k_rank, n_trials=bt_ref,
-        )
-        (bm, nm), (bn, nn) = plan
-        w_blk_local_bytes = nm * nn * nk * bm * bn * int(jnp.dtype(w_eff.dtype).itemsize)
-        sum_psi_blk_local_bytes = (
-            sum(nm * nk * ns * bm * int(a.shape[1]) * int(jnp.dtype(a.dtype).itemsize) for a in mu_src)
-            + sum(nn * nk * ns * bn * int(a.shape[1]) * int(jnp.dtype(a.dtype).itemsize) for a in nu_src)
-        )
-        packed_total = w_blk_local_bytes + sum_psi_blk_local_bytes
-        pack_limit = _agreed_pack_room_limit(device_budget_bytes())
-        if packed_total > pack_limit:
-            return None
-
-        src_objs = (w_orig,) + mu_src + nu_src
-        meta_key = (plan, str(jnp.dtype(w_eff.dtype)), int(tiles.TILE_BYTES))
-        self._clear_packed_cache()
-        w_blk = pack_w_r_block_klead(w_eff, plan, self._mesh_xy)
-        # Release intermediate unpacked float64 _cached_w_eff immediately once
-        # w_blk is materialized so we never hold 3 copies (w_orig + w_eff + w_blk).
-        if self._cached_w_eff is not None and self._cached_w_eff is not w_orig:
-            _safe_delete_array(self._cached_w_eff)
-            self._cached_w_eff = None
-        mu_blks = tuple(_pack_psi_block_fn(self._mesh_xy, "x", bm, nm)(a) for a in mu_src)
-        nu_blks = tuple(_pack_psi_block_fn(self._mesh_xy, "y", bn, nn)(a) for a in nu_src)
-        self_ref = weakref.ref(self)
-
-        def _on_gone(_dead_ref, _sr=self_ref):
-            owner = _sr()
-            if owner is not None:
-                owner._clear_packed_cache()
-
-        self._packed_refs = tuple(weakref.ref(obj, _on_gone) for obj in src_objs)
-        self._packed_meta = meta_key
-        self._packed_vals = (w_blk, mu_blks, nu_blks)
-        self._packed_bt_ref = bt_ref
-        if self._packed_fn is None:
-            self._packed_fn = ctx["build_packed_fn"]()
-        return self._packed_fn(w_blk, mu_blks, nu_blks, *args)
 
     def __call__(self, *args, **kwargs):
         if self._w_arg_idx < len(args):
             w = args[self._w_arg_idx]
-            if self._pack_ctx is not None and not kwargs:
-                packed_hit = self._try_packed_hit(args, w)
-                if packed_hit is not None:
-                    return packed_hit
             w_eff = self._resolve_w(w)
-            if self._pack_ctx is not None and not kwargs:
-                packed_out = self._try_packed_call(args, w, w_eff)
-                if packed_out is not None:
-                    return packed_out
             if w_eff is not w:
                 args = args[:self._w_arg_idx] + (w_eff,) + args[self._w_arg_idx + 1:]
         return self._fn(*args, **kwargs)
@@ -561,18 +304,18 @@ def _scatter_trial_block(WX, mesh_xy):
 
 
 def _outer_trial_chunk_width(n_trials: int, nc: int, nv: int, nk: int, itemsize: int) -> tuple[int, int]:
-    """Return ``(bt_chunk, n_chunks)`` capping ``X_full + WX`` scratch at ``<= TILE_BYTES``."""
+    """Return ``(bt_chunk, n_chunks)`` capping each of ``X_full`` and ``WX`` at ``<= TILE_BYTES``."""
     v_x = max(1, int(nc) * int(nv) * int(nk) * max(1, int(itemsize)))
-    if int(n_trials) <= 1 or 2 * int(n_trials) * v_x <= int(tiles.TILE_BYTES):
+    if int(n_trials) <= 1 or int(n_trials) * v_x <= int(tiles.TILE_BYTES):
         return int(n_trials), 1
-    bt_outer = max(1, min(int(n_trials), int(tiles.TILE_BYTES) // max(1, 2 * v_x)))
+    bt_outer = max(1, min(int(n_trials), int(tiles.TILE_BYTES) // v_x))
     n_chunks = -(-int(n_trials) // bt_outer)
     bt_chunk = -(-int(n_trials) // n_chunks)
     return bt_chunk, n_chunks
 
 
 def _chunked_trial_apply(X, Yc, sc, *, nc: int, nv: int, nk: int, mesh_xy: Mesh, body_fn):
-    """Chunk ``X_full`` gather + ``body_fn`` + ``WX`` scatter over trials when ``2 * B * V_X > TILE_BYTES``."""
+    """Chunk ``X_full`` gather + ``body_fn`` + ``WX`` scatter over trials when ``B * V_X > TILE_BYTES``."""
     n_trials = int(X.shape[0])
     bt_chunk, n_chunks = _outer_trial_chunk_width(
         n_trials, nc, nv, nk, int(jnp.dtype(X.dtype).itemsize),
@@ -864,9 +607,6 @@ def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
     return "fused", conv, make_local_kconv_klead_outer_decode(mesh_xy, kgrid, norm="ortho")
 
 
-_DEFAULT_W_ROUTE = _w_route
-
-
 def _w_layout(name):
     """The route's view of a ``W_R`` block (μ_b, ν_b, kx, ky, kz): k-minor for fused, k-leading for XLA."""
     return _w_r_klead if name == "xla" else _w_r_kminor
@@ -975,7 +715,7 @@ def _balanced(b, n):
     return min(b, -(-even // 8) * 8), count
 
 
-def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, n_trials: int = 1):
+def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
     """The (μ, ν) blocks of one rank's W term, ``((bm, nm), (bn, nn))``, from shapes alone.
 
     Parameters
@@ -992,11 +732,6 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, n_trials: int = 1
         Bands of the decode's left leg ψ^X_c (the TD window on the TD-aGW model).
     rank : int
         The outer load's K: ``min(n_c, n_v)``, twice that for the fused coupling pair.
-    n_trials : int, optional
-        Trial batch width ``B``; on ``route == 'xla'``, when ``B > 1`` and the
-        square-ish block would collapse ``bt_fit`` to 1, shrinks ``bn`` (keeping
-        ``bm`` large) until ``bt_fit >= min(B, 4)`` fits ``TILE_BYTES`` so Mode 2
-        ``kconv`` shares ``W_ij`` across batched trials.
 
     Returns
     -------
@@ -1009,10 +744,9 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, n_trials: int = 1
     * The routes that store U (``xla``, whose T is U in place) take the largest
       square-ish block whose U block and W_R block, ``16·nk·(ns² + 1)·bm·bn`` B, fit one fixed
       tile (``runtime.tiles.TILE_BYTES``, 1 GiB); a width is a multiple of 8 (the kernels'
-      8 x 8 (μ, ν) tile) or the whole axis.  When ``n_trials > 1`` and ``bt_fit == 1``,
-      allows asymmetric ``(bm, bn)`` by shrinking ``bn`` to restore ``bt`` trial batching.
-      The ``fused`` route stores neither T nor U (its handler bounds its own scratch at
-      U/16, ns²/16 of the resident W_R tile), so its tile stays whole.
+      8 x 8 (μ, ν) tile) or the whole axis.  The ``fused`` route stores neither T nor U (its
+      handler bounds its own scratch at U/16, ns²/16 of the resident W_R tile), so its tile
+      stays whole.
     * Every operand of a block's handler call -- the U block, the legs and their fragment
       tiles, the W_R block, the decoded A -- holds fewer than 2^31 elements: the wider width
       halves until it does.  An 8 x 8 block that still breaks the rule refuses
@@ -1021,7 +755,6 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, n_trials: int = 1
     if route not in ("fused", "xla"):
         raise ValueError(f"plan_w_blocks: route must be 'fused' or 'xla', got {route!r}")
     nk, ns, mu_loc, nu_loc, n_c, rank = (int(v) for v in (nk, ns, mu_loc, nu_loc, n_c, rank))
-    nt = max(1, int(n_trials))
     h = -(-rank // 4)                                    # K in the load's m8n8k4 chunks
 
     def largest_operand(bm, bn):                         # elements of the call's largest operand
@@ -1039,24 +772,6 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, n_trials: int = 1
         bn = _block_width(math.isqrt(cells), nu_loc)
         bm = _block_width(cells // bn, mu_loc)
         bn = _block_width(cells // bm, nu_loc)           # a narrow μ tile hands its room to ν
-        if nt > 1 and bn > 8:
-            def _xla_bt_fit(bm_, bn_):
-                nm_ = -(-mu_loc // bm_)
-                w_b = 16 * nk * bm_ * bn_
-                t_b = 16 * nk * (ns * ns) * bm_ * bn_
-                a_b = (3 if nm_ > 1 else 2) * 16 * nk * ns * n_c * bn_
-                room = max(0, int(tiles.TILE_BYTES) - w_b)
-                return max(1, min(nt, room // max(1, t_b + a_b)))
-
-            if _xla_bt_fit(bm, bn) == 1:
-                bt_target = min(nt, 4)
-                bn_try = bn
-                while bn_try > 8 and _xla_bt_fit(bm, bn_try) < bt_target:
-                    nxt = _block_width((bn_try + 1) // 2, nu_loc)
-                    if nxt >= bn_try:
-                        break
-                    bn_try = nxt
-                bn = bn_try
     while largest_operand(bm, bn) >= _HANDLER_ELEMENTS:
         if bm <= 8 and bn <= 8:
             raise ValueError(
@@ -1073,7 +788,7 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, n_trials: int = 1
     return _balanced(bm, mu_loc), _balanced(bn, nu_loc)
 
 
-def _w_plan(name, rank, W_R, mu, nu, *, n_trials: int = 1):
+def _w_plan(name, rank, W_R, mu, nu):
     """The trace's block plan (:func:`plan_w_blocks`), announced once and priced.
 
     The price is the W term's per-rank live set: the resident ``W_R`` tile and ψ legs, and per
@@ -1088,7 +803,7 @@ def _w_plan(name, rank, W_R, mu, nu, *, n_trials: int = 1):
     n_c, ns = int(mu[0].shape[1]), int(mu[0].shape[2])
     plan = plan_w_blocks(
         name, nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
-        n_c=n_c, rank=rank, n_trials=n_trials,
+        n_c=n_c, rank=rank,
     )
     (bm, nm), (bn, nn) = plan
     whole = nm * nn == 1
@@ -1117,9 +832,6 @@ def _w_plan(name, rank, W_R, mu, nu, *, n_trials: int = 1):
     return plan
 
 
-_DEFAULT_W_PLAN = _w_plan
-
-
 def _take_block(arrays, i, b, n):
     """Block ``i`` (traced) of width ``b`` along the LAST axis, of length ``n``, of each array; and its start.
 
@@ -1135,9 +847,6 @@ def _take_block(arrays, i, b, n):
     keep = jnp.arange(b) >= i * b - start
     return tuple(jnp.where(keep, lax.dynamic_slice_in_dim(a, start, b, axis=a.ndim - 1), 0)
                  for a in arrays), start
-
-
-_DEFAULT_TAKE_BLOCK = _take_block
 
 
 def _w_block(W_R, m0, n0, bm, bn):
@@ -1157,90 +866,89 @@ def _w_block(W_R, m0, n0, bm, bn):
     return lax.dynamic_slice(flat, (m0, n0 * nk), (bm, bn * nk)).reshape((bm, bn) + kshape)
 
 
-_DEFAULT_W_BLOCK = _w_block
+def _xla_trial_batch_plan(
+    n_trials: int,
+    *,
+    nk: int,
+    ns: int,
+    bm: int,
+    bn: int,
+    n_c: int,
+    n_v: int = 0,
+    coupling: bool = False,
+    tile_bytes: int | None = None,
+) -> tuple[int, bool]:
+    """Choose ``(bt, use_ktmbs)`` for the XLA W-term keeping exact ``(bm, bn)`` blocks.
 
-
-def _pack_psi_blocks_local(arrays, b: int, n_blk: int, n_loc: int):
-    """Pack rank-local ``psi`` legs ``(nk, nb, ns, n_loc)`` -> ``(n_blk, nk, ns, b, nb)`` + starts."""
-    b_i, nb_i, n_i = int(b), int(n_blk), int(n_loc)
-    if n_i == nb_i * b_i and _take_block is _DEFAULT_TAKE_BLOCK:
-        packed = tuple(
-            jnp.transpose(
-                a.reshape(int(a.shape[0]), int(a.shape[1]), int(a.shape[2]), nb_i, b_i),
-                (3, 0, 2, 4, 1),
-            )
-            for a in arrays
+    * ``use_ktmbs=True``: right-axis batched ``T = (nk, ns, bm, bt*ns, bn)`` matches both
+      cuBLAS ZGEMM ``(k, t*M, c) @ (k, c, b*s*N)`` and Mode-2 ``lrx_kconv`` ``(nk, a, mx, b, my)``
+      in place with ZERO transposes, sharing ``W_ij`` in L2 and ``pc_i`` across ``bt`` trials.
+      Picks the largest exact divisor of ``n_trials`` in ``[1..bt_cap]`` (up to 3) so XLA emits
+      one scan body with no remainder-tail scratch duplication.
+    * ``use_ktmbs=False``: single-trial ``T_b`` with in-place ``lax.fori_loop`` over ``bt``
+      trials inside ``mu_step`` (e.g. ``ns=2`` Spinor where one ``T_b`` exceeds half a tile),
+      sharing ``pv_j``, ``pc_i``, and ``W_ij`` across trials without holding an ``A_ij`` stack.
+    """
+    nt = max(1, int(n_trials))
+    if nt == 1:
+        return 1, False
+    tb = max(1, int(tiles.TILE_BYTES if tile_bytes is None else tile_bytes))
+    t_1 = 16 * int(nk) * (int(ns) * int(ns)) * int(bm) * int(bn)
+    ra_bands = (2 * int(n_c) + int(n_v)) if coupling else (2 * int(n_c))
+    ra_1 = 16 * int(nk) * int(ns) * ra_bands * int(bn)
+    if t_1 <= tb // 2 and (t_1 + ra_1) <= tb:
+        bt_cap = min(
+            nt,
+            3,
+            (5 * tb // 4) // max(1, t_1),
+            (5 * tb // 2) // max(1, t_1 + ra_1),
         )
-        starts = jnp.arange(nb_i, dtype=jnp.int32) * jnp.int32(b_i)
-        return packed, starts
-
-    def _one(idx):
-        blks, st = _take_block(arrays, idx, b_i, n_i)
-        return tuple(jnp.transpose(blk, (0, 2, 3, 1)) for blk in blks), st
-
-    packed, starts = lax.map(_one, jnp.arange(nb_i, dtype=jnp.int32))
-    return packed, starts
+        if bt_cap >= 2:
+            for d in range(bt_cap, 1, -1):
+                if nt % d == 0:
+                    return d, True
+            return min(bt_cap, 2), True
+    bt_fori = max(1, min(nt, tb // max(1, ra_1)))
+    if bt_fori >= 2:
+        for d in range(min(bt_fori, nt), 1, -1):
+            if nt % d == 0:
+                return d, False
+    return bt_fori, False
 
 
 def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                     fused=None, kconv=None, coupling: bool = False,
-                    cast_real_w: bool = False,
-                    W_R_blk=None, mu_blks=None, nu_blks=None,
-                    nk_override: int | None = None,
-                    mu_loc_override: int | None = None,
-                    nu_loc_override: int | None = None):
+                    cast_real_w: bool = False):
     """``wterm(xs_full, mu, nu, sqrt_nk, *, v_encode_ctx=None) -> WX`` (or ``(WX, S_part_y)``).
 
     This rank's ``(n_trials, c_full, v_full, nk)`` W-term partial summed over the
-    ``(μ, ν)`` blocks of ``plan``.  On ``route_name == 'xla'``, pre-packs ``psi`` legs
-    into block-major contiguous ``(nm, nk, ns, bm, nc)`` / ``(nn, nk, ns, bn, nv)``
-    (zero-copy views inside the scan, zero per-block ``ns=2`` spin transposes),
-    accepts optional pre-reordered block-k-leading ``W_R_blk`` ``(nm, nn, nk, bm, bn)``,
-    passes ``(nk, bt*ns, bm, ns, bn)`` into Mode 2 ``kconv`` so ``W_ij`` is L2-shared
-    across batched trials, and optionally fuses factorized V-term encode directly from
-    ``R_j`` with zero duplicate encode GEMM.
+    ``(μ, ν)`` blocks of ``plan``.  On ``route_name == 'xla'``, keeps exact ``(bm, bn)``
+    blocks with zero extra ``psi``/``W_R`` packing, uses right-axis batched
+    ``T = (nk, ns, bm, bt*ns, bn)`` into Mode-2 ``lrx_kconv`` (zero transposes) when
+    ``bt >= 2`` fits the tile budget, otherwise runs single-trial ``T_b`` inside an
+    in-place ``lax.fori_loop`` over ``bt`` trials sharing ``pv_j``, ``pc_i``, and ``W_ij``,
+    and optionally fuses factorized V-term encode directly from ``R_j``.
     """
     (bm, nm), (bn, nn) = plan
-    if W_R_blk is not None:
-        mu_loc = int(mu_loc_override)
-        nu_loc = int(nu_loc_override)
-        nk = int(nk_override if nk_override is not None else W_R_blk.shape[2])
-        w_itemsize = int(jnp.dtype(W_R_blk.dtype).itemsize)
-    else:
-        mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
-        nk = int(np.prod(W_R.shape[2:]))
-        w_itemsize = int(jnp.dtype(W_R.dtype).itemsize)
+    mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
+    nk = int(np.prod(W_R.shape[2:]))
 
     def wterm(xs_full, mu, nu, sqrt_nk, *, v_encode_ctx=None):
         n_trials = int(xs_full[0].shape[0])
-        if mu_blks is not None:
-            n_c, ns = int(mu_blks[0].shape[4]), int(mu_blks[0].shape[2])
-            n_v = int(nu_blks[0].shape[4])
-            psi_dtype = mu_blks[0].dtype
-        else:
-            _, n_c, ns = (int(n) for n in mu[0].shape[:3])
-            n_v = int(nu[0].shape[1])
-            psi_dtype = mu[0].dtype
-        out_dtype = jnp.result_type(xs_full[0].dtype, psi_dtype)
+        _, n_c, ns = (int(n) for n in mu[0].shape[:3])
+        n_v = int(nu[0].shape[1])
+        out_dtype = jnp.result_type(xs_full[0].dtype, mu[0].dtype)
         r_inv_tda = (not coupling) and (n_v <= n_c)
         r_inv_ab = coupling and (n_v == n_c)
 
+        # ---- Route: native fused outer-decode (unchanged kernels) ----
         if route_name == "fused":
             leg_bytes = 4 * -(-rank // 4) * (bm + bn)
             per_trial = 16 * nk * ns * (n_c * bn + leg_bytes)
             bt_fit = tiles.tile_units(2 * per_trial, n_trials, floor=1)
-        else:
-            w_blk_b = w_itemsize * nk * bm * bn
-            t_per_trial = 16 * nk * (ns * ns) * bm * bn
-            a_per_trial = 16 * nk * ns * n_c * bn
-            per_trial_xla = t_per_trial + (3 if nm > 1 else 2) * a_per_trial
-            room = max(1, int(tiles.TILE_BYTES) - w_blk_b)
-            bt_fit = max(1, min(n_trials, room // max(1, per_trial_xla)))
-        n_tbatches = -(-n_trials // bt_fit)
-        bt = -(-n_trials // n_tbatches)
+            n_tbatches = -(-n_trials // bt_fit)
+            bt = -(-n_trials // n_tbatches)
 
-        # ---- Route: native fused outer-decode (unchanged kernels) ----
-        if route_name == "fused":
             def _prep_r_inv(nu_b):
                 if r_inv_tda:
                     return fused[1].prep_r(nu_b[0])
@@ -1298,82 +1006,67 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
             S_part_y = _factorized_v_encode_local(X_cx, nu[0], psi_c_Y_cX, out_dtype)
             return WX_out, S_part_y
 
-        # ---- Route: XLA + Mode-2 kconv (batched trials, block-major psi, block-k-leading W_R) ----
-        def _kconv_batched(T_batch, W_ij):
-            # T_batch: (nk, bt, ns, bm, ns, bn) -> Mode 2 (nk, bt*ns, bm, ns, bn)
-            bt_cur = int(T_batch.shape[1])
-            W_use = (
-                W_ij.astype(T_batch.dtype)
-                if (cast_real_w and not jnp.iscomplexobj(W_ij))
-                else W_ij
-            )
+        # ---- Route: XLA + Mode-2 kconv (exact (bm, bn), zero psi/W_R packing) ----
+        bt, use_ktmbs = _xla_trial_batch_plan(
+            n_trials, nk=nk, ns=ns, bm=bm, bn=bn, n_c=n_c, n_v=n_v, coupling=coupling,
+        )
+        exact_nu = (nu_loc % bn == 0)
+
+        def _prep_w_ij(W_raw):
+            W_ij = w_layout(W_raw)
+            if cast_real_w and not jnp.iscomplexobj(W_ij):
+                W_ij = W_ij.astype(out_dtype)
+            return W_ij
+
+        def _kconv_ktmbs(T_batch, W_ij):
+            # T_batch: (nk, ns, bm, bt_cur, ns, bn) -> Mode 2 (nk, ns, bm, bt_cur*ns, bn)
+            bt_cur = int(T_batch.shape[3])
             U_flat = _xla_conv(
-                kconv, T_batch.reshape(nk, bt_cur * ns, bm, ns, bn), W_use, cast_real_w=False,
+                kconv, T_batch.reshape(nk, ns, bm, bt_cur * ns, bn), W_ij, cast_real_w=False,
             )
-            return U_flat.reshape(nk, bt_cur, ns, bm, ns, bn)
+            return U_flat.reshape(nk, ns, bm, bt_cur, ns, bn)
 
-        if nm * nn > 1:
-            mu_p, m0s = (
-                (mu_blks, None) if mu_blks is not None
-                else _pack_psi_blocks_local(mu, bm, nm, mu_loc)
-            )
-            nu_p, n0s = (
-                (nu_blks, None) if nu_blks is not None
-                else _pack_psi_blocks_local(nu, bn, nn, nu_loc)
-            )
-        else:
-            mu_p = (
-                mu_blks if mu_blks is not None
-                else tuple(jnp.transpose(a, (0, 2, 3, 1))[None] for a in mu)
-            )
-            nu_p = (
-                nu_blks if nu_blks is not None
-                else tuple(jnp.transpose(a, (0, 2, 3, 1))[None] for a in nu)
-            )
-            m0s = n0s = None
-
-        def _run_xla_batch(xs_batch):
+        def _run_xla_ktmbs(xs_batch):
             bt_cur = int(xs_batch[0].shape[0])
+            X_kcbv = jnp.transpose(xs_batch[0], (3, 1, 0, 2))          # (nk, n_c, bt_cur, n_v)
+            Xb_kvbc = jnp.transpose(xs_batch[1], (3, 2, 0, 1)) if coupling else None
+
             if nm * nn == 1:
-                pc0 = mu_p[0][0]                                       # (nk, ns, bm, nc)
-                pv0 = nu_p[0][0]                                       # (nk, ns, bn, nv)
-                W_0 = W_R_blk[0, 0] if W_R_blk is not None else w_layout(W_R)
-                R_a = jnp.einsum("ksNv,bcvk->kbcsN", jnp.conj(pv0), xs_batch[0])
-                T_b = jnp.einsum("ktMc,kbcsN->kbtMsN", pc0, R_a)
+                pc0, pv0 = mu[0], nu[0]
+                W_0 = _prep_w_ij(W_R)
+                R_a = jnp.einsum("kcbv,kvsN->kcbsN", X_kcbv, jnp.conj(pv0))
                 S_part = None
                 if v_encode_ctx is not None:
                     psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
-                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=2)
-                    S_part = jnp.einsum("kbcsN,kcsN->bN", R_cx, psi_c_Y_cX)
+                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=1)
+                    S_part = jnp.einsum("kcbsN,kcsN->bN", R_cx, psi_c_Y_cX)
+                T_b = jnp.einsum("kctM,kcbsN->ktMbsN", pc0, R_a)
                 if coupling:
-                    R_b = jnp.einsum("ksNc,bcvk->kbvsN", jnp.conj(nu_p[1][0]), xs_batch[1])
-                    T_b = T_b + xs_batch[2][None, :, None, None, None, None] * jnp.einsum(
-                        "ktMv,kbvsN->kbtMsN", mu_p[1][0], R_b)
-                U_b = _kconv_batched(T_b, W_0)
-                A_0 = _rank_partial(jnp.einsum("ktMc,kbtMsN->kbcsN", jnp.conj(pc0), U_b))
-                WX_0 = jnp.einsum("ksNv,kbcsN->bcvk", pv0, A_0) / sqrt_nk
+                    R_b = jnp.einsum("kvbc,kcsN->kvbsN", Xb_kvbc, jnp.conj(nu[1]))
+                    T_b = T_b + xs_batch[2][None, None, None, :, None, None] * jnp.einsum(
+                        "kvtM,kvbsN->ktMbsN", mu[1], R_b)
+                U_b = _kconv_ktmbs(T_b, W_0)
+                A_0 = _rank_partial(jnp.einsum("kctM,ktMbsN->kcbsN", jnp.conj(pc0), U_b))
+                WX_0 = jnp.transpose(jnp.einsum("kcbsN,kvsN->kcbv", A_0, pv0) / sqrt_nk, (2, 1, 3, 0))
                 return (WX_0, S_part) if v_encode_ctx is not None else WX_0
-
-            exact_nu = (nu_loc % bn == 0)
 
             def nu_step(carry, j):
                 if v_encode_ctx is not None:
-                    WX, S_acc = carry
+                    WX_k, S_acc = carry
                 else:
-                    WX = carry
-                pv_j = nu_p[0][j]                                      # zero-copy (nk, ns, bn, nv)
-                R_a = jnp.einsum("ksNv,bcvk->kbcsN", jnp.conj(pv_j), xs_batch[0])
-                if coupling:
-                    R_b = jnp.einsum("ksNc,bcvk->kbvsN", jnp.conj(nu_p[1][j]), xs_batch[1])
-                n0 = (
-                    n0s[j] if n0s is not None
-                    else jnp.minimum(j * jnp.int32(bn), jnp.int32(nu_loc - bn))
+                    WX_k = carry
+                nu_j, n0 = _take_block(nu, j, bn, nu_loc)
+                pv_j = nu_j[0]
+                R_a = jnp.einsum("kcbv,kvsN->kcbsN", X_kcbv, jnp.conj(pv_j))
+                R_b = (
+                    jnp.einsum("kvbc,kcsN->kvbsN", Xb_kvbc, jnp.conj(nu_j[1]))
+                    if coupling else None
                 )
                 if v_encode_ctx is not None:
                     psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
                     pc_y_cx_j = lax.dynamic_slice_in_dim(psi_c_Y_cX, n0, bn, axis=3)
-                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=2)
-                    S_blk = jnp.einsum("kbcsN,kcsN->bN", R_cx, pc_y_cx_j)
+                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=1)
+                    S_blk = jnp.einsum("kcbsN,kcsN->bN", R_cx, pc_y_cx_j)
                     if exact_nu:
                         S_acc = lax.dynamic_update_slice_in_dim(S_acc, S_blk, n0, axis=1)
                     else:
@@ -1381,53 +1074,160 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                         S_acc = lax.dynamic_update_slice_in_dim(S_acc, cur_s + S_blk, n0, axis=1)
 
                 def mu_step(A_j, i):
-                    pc_i = mu_p[0][i]                                  # zero-copy (nk, ns, bm, nc)
-                    if W_R_blk is not None:
-                        W_ij = W_R_blk[i, j]
-                    else:
-                        m0 = m0s[i]
-                        W_ij = w_layout(_w_block(W_R, m0, n0, bm, bn))
-                    T_b = jnp.einsum("ktMc,kbcsN->kbtMsN", pc_i, R_a)
+                    mu_i, m0 = _take_block(mu, i, bm, mu_loc)
+                    pc_i = mu_i[0]
+                    W_ij = _prep_w_ij(_w_block(W_R, m0, n0, bm, bn))
+                    T_b = jnp.einsum("kctM,kcbsN->ktMbsN", pc_i, R_a)
                     if coupling:
-                        T_b = T_b + xs_batch[2][None, :, None, None, None, None] * jnp.einsum(
-                            "ktMv,kbvsN->kbtMsN", mu_p[1][i], R_b)
-                    U_b = _kconv_batched(T_b, W_ij)
-                    A_ij = _rank_partial(jnp.einsum("ktMc,kbtMsN->kbcsN", jnp.conj(pc_i), U_b))
+                        T_b = T_b + xs_batch[2][None, None, None, :, None, None] * jnp.einsum(
+                            "kvtM,kvbsN->ktMbsN", mu_i[1], R_b)
+                    U_b = _kconv_ktmbs(T_b, W_ij)
+                    A_ij = _rank_partial(jnp.einsum("kctM,ktMbsN->kcbsN", jnp.conj(pc_i), U_b))
                     return A_j + A_ij, None
 
-                A0 = mark_varying(jnp.zeros((nk, bt_cur, n_c, ns, bn), out_dtype), ("x", "y"))
-                A_j, _ = lax.scan(mu_step, A0, jnp.arange(nm), unroll=1)
-                WX = WX + jnp.einsum("ksNv,kbcsN->bcvk", pv_j, A_j) / sqrt_nk
+                A0 = mark_varying(jnp.zeros((nk, n_c, bt_cur, ns, bn), out_dtype), ("x", "y"))
+                A_j, _ = lax.scan(mu_step, A0, jnp.arange(nm, dtype=jnp.int32), unroll=1)
+                WX_k = WX_k + jnp.einsum("kcbsN,kvsN->kcbv", A_j, pv_j) / sqrt_nk
+                return ((WX_k, S_acc) if v_encode_ctx is not None else WX_k), None
+
+            WX0 = mark_varying(jnp.zeros((nk, n_c, bt_cur, n_v), out_dtype), ("x", "y"))
+            if v_encode_ctx is not None:
+                S0 = mark_varying(jnp.zeros((bt_cur, nu_loc), out_dtype), ("x", "y"))
+                (WX_k, S_part), _ = lax.scan(nu_step, (WX0, S0), jnp.arange(nn, dtype=jnp.int32), unroll=1)
+                return jnp.transpose(WX_k, (2, 1, 3, 0)), S_part
+            WX_k, _ = lax.scan(nu_step, WX0, jnp.arange(nn, dtype=jnp.int32), unroll=1)
+            return jnp.transpose(WX_k, (2, 1, 3, 0))
+
+        def _run_xla_bt1_fori(xs_batch):
+            bt_cur = int(xs_batch[0].shape[0])
+
+            def _apply_one_block(A_j, mu_i, W_ij, R_a, R_b):
+                pc_i = mu_i[0]
+
+                def _one_trial(r_a_b, r_b_b, s_b):
+                    T_b = jnp.einsum("kctM,kcsN->ktMsN", pc_i, r_a_b)
+                    if coupling:
+                        T_b = T_b + s_b * jnp.einsum("kvtM,kvsN->ktMsN", mu_i[1], r_b_b)
+                    U_b = _xla_conv(kconv, T_b, W_ij, cast_real_w=False)
+                    return _rank_partial(jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(pc_i), U_b))
+
+                if bt_cur == 1:
+                    r_b0 = R_b[0] if coupling else None
+                    s_0 = xs_batch[2][0] if coupling else None
+                    return A_j + _one_trial(R_a[0], r_b0, s_0)[None]
+
+                def _b_body(b, A_acc):
+                    r_a_b = lax.dynamic_index_in_dim(R_a, b, axis=0, keepdims=False)
+                    r_b_b = lax.dynamic_index_in_dim(R_b, b, axis=0, keepdims=False) if coupling else None
+                    s_b = xs_batch[2][b] if coupling else None
+                    a_b = lax.dynamic_index_in_dim(A_acc, b, axis=0, keepdims=False)
+                    a_new = a_b + _one_trial(r_a_b, r_b_b, s_b)
+                    return lax.dynamic_update_slice_in_dim(A_acc, a_new[None], b, axis=0)
+
+                return lax.fori_loop(0, bt_cur, _b_body, A_j)
+
+            if nm * nn == 1:
+                pv0 = nu[0]
+                W_0 = _prep_w_ij(W_R)
+                R_a = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(pv0), xs_batch[0])
+                R_b = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(nu[1]), xs_batch[1]) if coupling else None
+                S_part = None
+                if v_encode_ctx is not None:
+                    psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
+                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=2)
+                    S_part = jnp.einsum("bkcsN,kcsN->bN", R_cx, psi_c_Y_cX)
+                A0 = mark_varying(jnp.zeros((bt_cur, nk, n_c, ns, bn), out_dtype), ("x", "y"))
+                A_0 = _apply_one_block(A0, mu, W_0, R_a, R_b)
+                WX_0 = _decode_v_batch(A_0, pv0, sqrt_nk)
+                return (WX_0, S_part) if v_encode_ctx is not None else WX_0
+
+            def nu_step(carry, j):
+                if v_encode_ctx is not None:
+                    WX, S_acc = carry
+                else:
+                    WX = carry
+                nu_j, n0 = _take_block(nu, j, bn, nu_loc)
+                pv_j = nu_j[0]
+                R_a = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(pv_j), xs_batch[0])
+                R_b = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(nu_j[1]), xs_batch[1]) if coupling else None
+                if v_encode_ctx is not None:
+                    psi_c_Y_cX, ix_c0, c_loc = v_encode_ctx
+                    pc_y_cx_j = lax.dynamic_slice_in_dim(psi_c_Y_cX, n0, bn, axis=3)
+                    R_cx = lax.dynamic_slice_in_dim(R_a, ix_c0, c_loc, axis=2)
+                    S_blk = jnp.einsum("bkcsN,kcsN->bN", R_cx, pc_y_cx_j)
+                    if exact_nu:
+                        S_acc = lax.dynamic_update_slice_in_dim(S_acc, S_blk, n0, axis=1)
+                    else:
+                        cur_s = lax.dynamic_slice_in_dim(S_acc, n0, bn, axis=1)
+                        S_acc = lax.dynamic_update_slice_in_dim(S_acc, cur_s + S_blk, n0, axis=1)
+
+                def mu_step(A_j, i):
+                    mu_i, m0 = _take_block(mu, i, bm, mu_loc)
+                    W_ij = _prep_w_ij(_w_block(W_R, m0, n0, bm, bn))
+                    return _apply_one_block(A_j, mu_i, W_ij, R_a, R_b), None
+
+                A0 = mark_varying(jnp.zeros((bt_cur, nk, n_c, ns, bn), out_dtype), ("x", "y"))
+                A_j, _ = lax.scan(mu_step, A0, jnp.arange(nm, dtype=jnp.int32), unroll=1)
+                WX = WX + _decode_v_batch(A_j, pv_j, sqrt_nk)
                 return ((WX, S_acc) if v_encode_ctx is not None else WX), None
 
             WX0 = mark_varying(jnp.zeros((bt_cur, n_c, n_v, nk), out_dtype), ("x", "y"))
             if v_encode_ctx is not None:
                 S0 = mark_varying(jnp.zeros((bt_cur, nu_loc), out_dtype), ("x", "y"))
-                (WX, S_part), _ = lax.scan(nu_step, (WX0, S0), jnp.arange(nn), unroll=1)
+                (WX, S_part), _ = lax.scan(nu_step, (WX0, S0), jnp.arange(nn, dtype=jnp.int32), unroll=1)
                 return WX, S_part
-            WX, _ = lax.scan(nu_step, WX0, jnp.arange(nn), unroll=1)
+            WX, _ = lax.scan(nu_step, WX0, jnp.arange(nn, dtype=jnp.int32), unroll=1)
             return WX
 
-        if n_tbatches == 1:
-            return _run_xla_batch(xs_full)
-
-        def tb_step(carry, tb):
-            b0 = jnp.minimum(tb * bt, n_trials - bt)
-            xs_tb = tuple(lax.dynamic_slice_in_dim(a, b0, bt, axis=0) for a in xs_full)
-            if v_encode_ctx is not None:
-                WX_all, S_all = carry
-                WX_tb, S_tb = _run_xla_batch(xs_tb)
-                WX_all = lax.dynamic_update_slice_in_dim(WX_all, WX_tb, b0, axis=0)
-                S_all = lax.dynamic_update_slice_in_dim(S_all, S_tb, b0, axis=0)
-                return (WX_all, S_all), None
-            return lax.dynamic_update_slice_in_dim(carry, _run_xla_batch(xs_tb), b0, axis=0), None
+        run_xla = _run_xla_ktmbs if use_ktmbs else _run_xla_bt1_fori
+        n_full = n_trials // bt
+        rem = n_trials % bt
+        if n_full == 1 and rem == 0:
+            return run_xla(xs_full)
 
         WX_init = mark_varying(jnp.zeros((n_trials, n_c, n_v, nk), out_dtype), ("x", "y"))
         if v_encode_ctx is not None:
             S_init = mark_varying(jnp.zeros((n_trials, nu_loc), out_dtype), ("x", "y"))
-            (WX_all, S_all), _ = lax.scan(tb_step, (WX_init, S_init), jnp.arange(n_tbatches), unroll=1)
+            if n_full == 1:
+                wx_f, s_f = run_xla(tuple(a[:bt] for a in xs_full))
+                WX_all = lax.dynamic_update_slice_in_dim(WX_init, wx_f, 0, axis=0)
+                S_all = lax.dynamic_update_slice_in_dim(S_init, s_f, 0, axis=0)
+            else:
+                def tb_step_v(carry, tb):
+                    WX_acc, S_acc = carry
+                    b0 = tb * jnp.int32(bt)
+                    xs_tb = tuple(lax.dynamic_slice_in_dim(a, b0, bt, axis=0) for a in xs_full)
+                    wx_tb, s_tb = run_xla(xs_tb)
+                    WX_acc = lax.dynamic_update_slice_in_dim(WX_acc, wx_tb, b0, axis=0)
+                    S_acc = lax.dynamic_update_slice_in_dim(S_acc, s_tb, b0, axis=0)
+                    return (WX_acc, S_acc), None
+                (WX_all, S_all), _ = lax.scan(
+                    tb_step_v, (WX_init, S_init), jnp.arange(n_full, dtype=jnp.int32), unroll=1,
+                )
+            if rem > 0:
+                off = n_full * bt
+                wx_r, s_r = run_xla(tuple(a[off:] for a in xs_full))
+                WX_all = lax.dynamic_update_slice_in_dim(WX_all, wx_r, off, axis=0)
+                S_all = lax.dynamic_update_slice_in_dim(S_all, s_r, off, axis=0)
             return WX_all, S_all
-        WX_all, _ = lax.scan(tb_step, WX_init, jnp.arange(n_tbatches), unroll=1)
+
+        if n_full == 1:
+            WX_all = lax.dynamic_update_slice_in_dim(
+                WX_init, run_xla(tuple(a[:bt] for a in xs_full)), 0, axis=0,
+            )
+        else:
+            def tb_step_w(WX_acc, tb):
+                b0 = tb * jnp.int32(bt)
+                xs_tb = tuple(lax.dynamic_slice_in_dim(a, b0, bt, axis=0) for a in xs_full)
+                return lax.dynamic_update_slice_in_dim(WX_acc, run_xla(xs_tb), b0, axis=0), None
+            WX_all, _ = lax.scan(
+                tb_step_w, WX_init, jnp.arange(n_full, dtype=jnp.int32), unroll=1,
+            )
+        if rem > 0:
+            off = n_full * bt
+            WX_all = lax.dynamic_update_slice_in_dim(
+                WX_all, run_xla(tuple(a[off:] for a in xs_full)), off, axis=0,
+            )
         return WX_all
     return wterm
 
@@ -1658,17 +1458,14 @@ def _make_head_term(mesh_xy, pair: bool):
 
 
 def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = False,
-            partner: bool = False, packed_xla: bool = False,
-            fuse_factorized_v: bool = False):
+            partner: bool = False, fuse_factorized_v: bool = False):
     """The screened direct term (optionally fused with factorized exchange V) as ONE ``shard_map``.
 
     ``coupling=False, fuse_factorized_v=False``: ``w(X, psi_c_X, psi_v_Y, W_R) -> W X``.
     ``coupling=False, fuse_factorized_v=True``:  ``wv(X, psi_c_X, psi_v_Y, psi_c_Y_cX,
         psi_v_X_vY, W_R, V_q0, enc, dec) -> V X - W X`` reusing ``X_full``, ``R_j``, and
-        a single ``reduce_scatter_to_band_block``!
+        a single ``reduce_scatter_to_band_block``.
     ``coupling=True``: ``w(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R) -> W_A X + sc W_B conj(X)``.
-    ``packed_xla=True``: consumes pre-reordered block-k-leading ``W_R_blk`` ``(nm, nn, nk, bm, bn)``
-        and block-major ``mu_blks`` / ``nu_blks`` on the XLA route.
     """
     nk = nkx * nky * nkz
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
@@ -1676,25 +1473,12 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
     cast_real_w = (kconv_backend(mesh_xy, (nkx, nky, nkz)) != "xla") or (getattr(kconv, "__name__", "") == "_native")
     outer_route = _make_outer_router(mesh_xy, (nkx, nky, nkz))
 
-    def _blocks(k_rank, mu, nu, W_R, operand_dtypes, *, is_coupling: bool, n_trials: int,
-                W_R_blk=None, mu_blks=None, nu_blks=None):
-        """Route, block plan and the inverted block-outer / trial-inner callable."""
-        if packed_xla:
-            nm, nn, nk_b, bm, bn = (int(d) for d in W_R_blk.shape)
-            plan = ((bm, nm), (bn, nn))
-            return _blocked_w_term(
-                plan, W_R, _w_r_klead, route_name="xla", rank=k_rank,
-                fused=None, kconv=kconv, coupling=is_coupling,
-                cast_real_w=cast_real_w,
-                W_R_blk=W_R_blk, mu_blks=mu_blks, nu_blks=nu_blks,
-                nk_override=nk_b,
-                mu_loc_override=int(mu[0].shape[3]),
-                nu_loc_override=int(nu[0].shape[3]),
-            )
+    def _blocks(k_rank, mu, nu, W_R, operand_dtypes, *, is_coupling: bool):
+        """Route, block plan and the block-outer / trial-batched callable."""
         psi_c_X = mu[0]
         name, _conv, fused = _w_route(outer_route, k_rank, mesh_xy, (nkx, nky, nkz), psi_c_X.shape[1],
             operand_dtypes=operand_dtypes)
-        plan = _w_plan(name, k_rank, W_R, mu, nu, n_trials=n_trials)
+        plan = _w_plan(name, k_rank, W_R, mu, nu)
         return _blocked_w_term(
             plan, W_R, _w_layout(name), route_name=name, rank=k_rank,
             fused=fused, kconv=kconv, coupling=is_coupling,
@@ -1713,18 +1497,14 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
         return lax.dynamic_update_slice_in_dim(combined, cur_v + dec * V_part, v_start, axis=2)
 
     # ── TDA W term (standalone) ──
-    def _w_stack(X, psi_c_X, psi_v_Y, W_R, W_R_blk=None, mu_blks=None, nu_blks=None):
+    def _w_stack(X, psi_c_X, psi_v_Y, W_R):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
         nc, nv = int(psi_c_X.shape[1]), int(psi_v_Y.shape[1])
-        bt_chunk, _ = _outer_trial_chunk_width(
-            int(X.shape[0]), nc, nv, nk, int(jnp.dtype(X.dtype).itemsize),
-        )
         mu, nu = (psi_c_X,), (psi_v_Y,)
         wterm = _blocks(
             min(nc, nv), mu, nu, W_R,
-            (X.dtype, psi_c_X.dtype, psi_v_Y.dtype, (W_R_blk if packed_xla else W_R).dtype),
-            is_coupling=False, n_trials=bt_chunk,
-            W_R_blk=W_R_blk, mu_blks=mu_blks, nu_blks=nu_blks,
+            (X.dtype, psi_c_X.dtype, psi_v_Y.dtype, W_R.dtype),
+            is_coupling=False,
         )
         return _chunked_trial_apply(
             X, None, None, nc=nc, nv=nv, nk=nk, mesh_xy=mesh_xy,
@@ -1732,20 +1512,15 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
         )
 
     # ── Fused TDA (V - W) term for factorized_v=True ──
-    def _wv_stack(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, W_R, V_q0, enc, dec,
-                  W_R_blk=None, mu_blks=None, nu_blks=None):
+    def _wv_stack(X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, W_R, V_q0, enc, dec):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
         nc, nv = int(psi_c_X.shape[1]), int(psi_v_Y.shape[1])
         c_loc = int(X.shape[1])
-        bt_chunk, _ = _outer_trial_chunk_width(
-            int(X.shape[0]), nc, nv, nk, int(jnp.dtype(X.dtype).itemsize),
-        )
         mu, nu = (psi_c_X,), (psi_v_Y,)
         wterm = _blocks(
             min(nc, nv), mu, nu, W_R,
-            (X.dtype, psi_c_X.dtype, psi_v_Y.dtype, (W_R_blk if packed_xla else W_R).dtype),
-            is_coupling=False, n_trials=bt_chunk,
-            W_R_blk=W_R_blk, mu_blks=mu_blks, nu_blks=nu_blks,
+            (X.dtype, psi_c_X.dtype, psi_v_Y.dtype, W_R.dtype),
+            is_coupling=False,
         )
         ix_c0 = lax.axis_index("x") * jnp.int32(c_loc)
         v_ctx = (psi_c_Y_cX, ix_c0, c_loc)
@@ -1759,20 +1534,14 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
         )
 
     # ── Non-TDA coupling pair W term ──
-    def _w_pair(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R,
-                W_R_blk=None, mu_blks=None, nu_blks=None):
+    def _w_pair(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R):
         sqrt_nk = jnp.sqrt(jnp.asarray(nk, dtype=X.real.dtype))
         nc, nv = int(psi_c_X.shape[1]), int(psi_v_Y.shape[1])
-        bt_chunk, _ = _outer_trial_chunk_width(
-            int(X.shape[0]), nc, nv, nk, int(jnp.dtype(X.dtype).itemsize),
-        )
         mu, nu = (psi_c_X, psi_v_X), (psi_v_Y, psi_c_Y)
         wterm = _blocks(
             2 * min(nc, nv), mu, nu, W_R,
-            (X.dtype, psi_c_X.dtype, psi_c_Y.dtype, psi_v_X.dtype, psi_v_Y.dtype,
-             (W_R_blk if packed_xla else W_R).dtype),
-            is_coupling=True, n_trials=bt_chunk,
-            W_R_blk=W_R_blk, mu_blks=mu_blks, nu_blks=nu_blks,
+            (X.dtype, psi_c_X.dtype, psi_c_Y.dtype, psi_v_X.dtype, psi_v_Y.dtype, W_R.dtype),
+            is_coupling=True,
         )
         return _chunked_trial_apply(
             X, Yc, sc, nc=nc, nv=nv, nk=nk, mesh_xy=mesh_xy,
@@ -1783,60 +1552,22 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
     psi_x, psi_y = P(None, None, None, "x"), P(None, None, None, "y")
     wspec = P("x", "y", None, None, None)
     pc_yx, pv_xy = P(None, "x", None, "y"), P(None, "y", None, "x")
-    mu_blk_spec = P("x", None, None, None, None)
-    nu_blk_spec = P("y", None, None, None, None)
 
     if not coupling:
         if fuse_factorized_v:
-            if packed_xla:
-                return _shard_map_fn(
-                    lambda X, pcX, pvY, pcYcX, pvXvY, W_blk, mu_b, nu_b, Vq0, enc, dec: _wv_stack(
-                        X, pcX, pvY, pcYcX, pvXvY, W_blk, Vq0, enc, dec,
-                        W_R_blk=W_blk, mu_blks=mu_b, nu_blks=nu_b),
-                    mesh=mesh_xy,
-                    in_specs=(xspec, psi_x, psi_y, pc_yx, pv_xy, wspec,
-                              (mu_blk_spec,), (nu_blk_spec,), P("x", "y"), P(), P()),
-                    out_specs=xspec,
-                    check_vma=False,
-                )
             return _shard_map_fn(
-                lambda X, pcX, pvY, pcYcX, pvXvY, W_R, Vq0, enc, dec: _wv_stack(
-                    X, pcX, pvY, pcYcX, pvXvY, W_R, Vq0, enc, dec),
+                _wv_stack,
                 mesh=mesh_xy,
                 in_specs=(xspec, psi_x, psi_y, pc_yx, pv_xy, wspec, P("x", "y"), P(), P()),
                 out_specs=xspec,
                 check_vma=False,
             )
-        if packed_xla:
-            return _shard_map_fn(
-                lambda X, pcX, pvY, W_blk, mu_b, nu_b: _w_stack(
-                    X, pcX, pvY, W_blk, W_R_blk=W_blk, mu_blks=mu_b, nu_blks=nu_b),
-                mesh=mesh_xy,
-                in_specs=(xspec, psi_x, psi_y, wspec, (mu_blk_spec,), (nu_blk_spec,)),
-                out_specs=xspec,
-            )
         return _shard_map_fn(
-            lambda X, pcX, pvY, W_R: _w_stack(X, pcX, pvY, W_R),
+            _w_stack,
             mesh=mesh_xy, in_specs=(xspec, psi_x, psi_y, wspec), out_specs=xspec,
         )
 
     legs = (psi_x, psi_y, psi_x, psi_y, wspec)
-    if packed_xla:
-        p_legs = (psi_x, psi_y, psi_x, psi_y, wspec,
-                  (mu_blk_spec, mu_blk_spec), (nu_blk_spec, nu_blk_spec))
-        if partner:
-            return _shard_map_fn(
-                lambda X, Yc, sc, pcX, pcY, pvX, pvY, W_blk, mu_b, nu_b: _w_pair(
-                    X, Yc, sc, pcX, pcY, pvX, pvY, W_blk,
-                    W_R_blk=W_blk, mu_blks=mu_b, nu_blks=nu_b),
-                mesh=mesh_xy, in_specs=(xspec, xspec, P()) + p_legs, out_specs=xspec,
-            )
-        return _shard_map_fn(
-            lambda X, sc, pcX, pcY, pvX, pvY, W_blk, mu_b, nu_b: _w_pair(
-                X, None, sc, pcX, pcY, pvX, pvY, W_blk,
-                W_R_blk=W_blk, mu_blks=mu_b, nu_blks=nu_b),
-            mesh=mesh_xy, in_specs=(xspec, P()) + p_legs, out_specs=xspec,
-        )
     if partner:
         return _shard_map_fn(
             lambda X, Yc, sc, *rest: _w_pair(X, Yc, sc, *rest),
@@ -1896,22 +1627,13 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                 fuse_factorized_v=fuse_wv)
         if include_W else None
     )
-    w_term_packed_box = [None]
     v_term = None if fuse_wv else (
         _make_v_term_factorized(mesh_xy) if factorized_v else _make_v_term(mesh_xy, pair=coupling)
     )
     head_term = _make_head_term(mesh_xy, pair=coupling) if head_tensor else None
 
-    def _get_w_term_packed():
-        if w_term_packed_box[0] is None:
-            w_term_packed_box[0] = _make_w(
-                mesh_xy, nkx, nky, nkz, coupling=coupling, partner=partner,
-                packed_xla=True, fuse_factorized_v=fuse_wv,
-            )
-        return w_term_packed_box[0]
-
     def _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, Mb,
-               D_head, M_head, w=None, wb=None, *, packed_xla_args=None):
+               D_head, M_head, w=None, wb=None):
         # M (transition layout, sh.M): the hoisted exchange pair amplitude,
         # precomputed once per solve (audit P3).  Without a coupling, psi_c_Y /
         # psi_v_X are unread (the coupling block's legs).
@@ -1942,17 +1664,10 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
             if not (isinstance(M, tuple) and len(M) == 2 and M[0] is not None and M[1] is not None):
                 raise ValueError("factorized_v=True requires M=(psi_c_Y_cX, psi_v_X_vY)")
             psi_c_Y_cX, psi_v_X_vY = M
-            if packed_xla_args is not None:
-                W_blk, mu_b, nu_b = packed_xla_args
-                VWX = _get_w_term_packed()(
-                    X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY,
-                    W_blk, mu_b, nu_b, V_q0, w_x / sqrt_nk, 1.0 / sqrt_nk,
-                )
-            else:
-                VWX = w_term(
-                    X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY,
-                    W_R, V_q0, w_x / sqrt_nk, 1.0 / sqrt_nk,
-                )
+            VWX = w_term(
+                X, psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY,
+                W_R, V_q0, w_x / sqrt_nk, 1.0 / sqrt_nk,
+            )
             if head_tensor:
                 D_head = lax.with_sharding_constraint(D_head, sh.M)
                 M_head = lax.with_sharding_constraint(M_head, rep)
@@ -1986,16 +1701,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                 return D_term + w_scale * VX
             return D_term + VX
 
-        if packed_xla_args is not None:
-            W_blk, mu_b, nu_b = packed_xla_args
-            wp = _get_w_term_packed()
-            if not coupling:
-                WX = wp(X, psi_c_X, psi_v_Y, W_blk, mu_b, nu_b)
-            elif Yc is None:
-                WX = wp(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_blk, mu_b, nu_b)
-            else:
-                WX = wp(X, Yc, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_blk, mu_b, nu_b)
-        elif not coupling:
+        if not coupling:
             WX = w_term(X, psi_c_X, psi_v_Y, W_R)
         elif Yc is None:
             WX = w_term(X, sc, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, W_R)
@@ -2014,8 +1720,6 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
     # The occupation weights: transition-tiled like the diagonal.
     wsh = NamedSharding(mesh_xy, P("x", "y", None))
     occ = ((wsh, wsh) if partner else (wsh,)) if occupations else ()
-    mu_blk_sh = NamedSharding(mesh_xy, P("x", None, None, None, None))
-    nu_blk_sh = NamedSharding(mesh_xy, P("y", None, None, None, None))
 
     def _tail(extra):
         """``(D_head, M_head, w, wb)`` from the trailing operands."""
@@ -2025,8 +1729,8 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
         weights = tuple(extra[n_head:]) + (None,) * (2 - len(occ))
         return (tuple(extra[:n_head]) if head_tensor else (None, None)) + weights
 
-    def _wrap(jitted, w_idx, pack_ctx=None):
-        return _BseApplier(jitted, mesh_xy, w_idx, pack_ctx=pack_ctx) if include_W else jitted
+    def _wrap(jitted, w_idx):
+        return _BseApplier(jitted, mesh_xy, w_idx) if include_W else jitted
 
     if not coupling:
         def _matvec(X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, *extra):
@@ -2039,26 +1743,7 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
             if factorized_v else sh.M
         )
         in_sh = (sh.X, sh.psi_x, None, None, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V, m_sharding) + head + occ
-
-        def _build_packed_tda():
-            def _matvec_packed(W_blk, mu_b, nu_b, X, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
-                               eps_c, eps_v, W_R, V_q0, M, *extra):
-                return _apply(X, None, None, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
-                              V_q0, M, None, *_tail(extra), packed_xla_args=(W_blk, mu_b, nu_b))
-            return jax.jit(
-                _matvec_packed,
-                in_shardings=(sh.W, (mu_blk_sh,), (nu_blk_sh,)) + in_sh,
-                out_shardings=sh.X,
-            )
-
-        pack_ctx = {
-            "kgrid": (nkx, nky, nkz),
-            "coupling": False,
-            "mu_idxs": (1,),
-            "nu_idxs": (4,),
-            "build_packed_fn": _build_packed_tda,
-        }
-        return _wrap(jax.jit(_matvec, in_shardings=in_sh, out_shardings=sh.X), 7, pack_ctx=pack_ctx)
+        return _wrap(jax.jit(_matvec, in_shardings=in_sh, out_shardings=sh.X), 7)
 
     operands = (sh.psi_x, sh.psi_y, sh.psi_x, sh.psi_y, sh.eps, sh.eps, sh.W, sh.V, sh.M)
     if partner:
@@ -2068,52 +1753,14 @@ def _build_applier(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, kernel: str,
                           V_q0, M, Mb, *_tail(extra))
 
         in_sh = (sh.X, sh.X, rep) + operands + (sh.M,) + head + occ
-
-        def _build_packed_couple():
-            def _couple_packed(W_blk, mu_b, nu_b, X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
-                               eps_c, eps_v, W_R, V_q0, M, Mb, *extra):
-                return _apply(X, Yc, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
-                              V_q0, M, Mb, *_tail(extra), packed_xla_args=(W_blk, mu_b, nu_b))
-            return jax.jit(
-                _couple_packed,
-                in_shardings=(sh.W, (mu_blk_sh, mu_blk_sh), (nu_blk_sh, nu_blk_sh)) + in_sh,
-                out_shardings=sh.X,
-            )
-
-        pack_ctx = {
-            "kgrid": (nkx, nky, nkz),
-            "coupling": True,
-            "mu_idxs": (3, 5),
-            "nu_idxs": (6, 4),
-            "build_packed_fn": _build_packed_couple,
-        }
-        return _wrap(jax.jit(_couple, in_shardings=in_sh, out_shardings=sh.X), 9, pack_ctx=pack_ctx)
+        return _wrap(jax.jit(_couple, in_shardings=in_sh, out_shardings=sh.X), 9)
 
     def _pair(X, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R, V_q0, M, *extra):
         return _apply(X, None, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
                       V_q0, M, M, *_tail(extra))
 
     in_sh = (sh.X, rep) + operands + head + occ
-
-    def _build_packed_pair():
-        def _pair_packed(W_blk, mu_b, nu_b, X, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
-                         eps_c, eps_v, W_R, V_q0, M, *extra):
-            return _apply(X, None, s, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c, eps_v, W_R,
-                          V_q0, M, M, *_tail(extra), packed_xla_args=(W_blk, mu_b, nu_b))
-        return jax.jit(
-            _pair_packed,
-            in_shardings=(sh.W, (mu_blk_sh, mu_blk_sh), (nu_blk_sh, nu_blk_sh)) + in_sh,
-            out_shardings=sh.X,
-        )
-
-    pack_ctx = {
-        "kgrid": (nkx, nky, nkz),
-        "coupling": True,
-        "mu_idxs": (2, 4),
-        "nu_idxs": (5, 3),
-        "build_packed_fn": _build_packed_pair,
-    }
-    return _wrap(jax.jit(_pair, in_shardings=in_sh, out_shardings=sh.X), 8, pack_ctx=pack_ctx)
+    return _wrap(jax.jit(_pair, in_shardings=in_sh, out_shardings=sh.X), 8)
 
 
 def make_w_term(mesh_xy: Mesh, nkx: int, nky: int, nkz: int):
