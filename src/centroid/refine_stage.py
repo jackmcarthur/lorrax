@@ -1115,15 +1115,17 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         sizes, lowered_from = default_sketch(int(n_points), nk), None
 
     # Check if TRS reduction applies (reduces stored k & evaluated q by ~1.8x on 3x3x1, no-op on 2x2x2).
-    # Require every sketched block to have even size so TRIM pairing is exact (closes P2-1).
+    # Real orthonormal sketch is required whenever pure-TRS IBZ unfolding or TRS q-reduction applies
+    # (real M commutes with antilinear T on -k for both even and odd sketch sizes).
+    # TRS q-reduction (G_{-q} = conj(G_q)) additionally requires even sketched blocks for exact TRIM pairing.
     trs_k_info = _trs_k_map(kvecs_full, sym)
     trs_ibz = _trs_ibz_raw_rows(wfn, sym, kvecs_full, cells)
-    use_trs = (trs_ibz is not None) or (trs_k_info is not None and len(trs_k_info[0]) < nk)
+    real_sketch = (trs_ibz is not None) or (trs_k_info is not None and len(trs_k_info[0]) < nk)
 
     blocks, left, right, n_occ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=int(args.seed),
-                                             real=use_trs)
-    if use_trs and any((m is not None) and (int(m.shape[0]) % 2 != 0) for _, _, m in blocks):
-        use_trs = False
+                                             real=real_sketch)
+    has_odd_sketch = any((m is not None) and (int(m.shape[0]) % 2 != 0) for _, _, m in blocks)
+    use_trs = real_sketch and not has_odd_sketch
     judged, occupied = exact_bands(left_rel, right_rel, n_occ_rel, near)
     bands = np.concatenate([judged, occupied])
     ns, ng = int(wfn.nspinor), int(wfn.ngkmax)
@@ -1182,16 +1184,28 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         intake = ("each process the window of its own k (unfolded by the loader), mixed on its device"
                   + f" ({why_unfolded})" + not_kept)
 
-    # Apply exact TRIM TRS pairing on sketched blocks when TRS q-reduction is active
+    # Separate pure-TRS IBZ storage unfolding (storage_trs_meta) from TRS q-reduction + TRIM pairing (trs_k_meta):
+    # on a pure-TRS IBZ file with an odd --refine-sketch, carried holds only nk_ibz rows and MUST still be
+    # unfolded to full-BZ via exact T (valid for any real sketch M), while TRIM pairing and q-reduction stay off.
+    if stored_is_trs_ibz and (miller is None or live is None):
+        grid_shape = getattr(wfn, "fft_grid", None)
+        if grid_shape is not None:
+            from common.gvec_fft_box import box_cells_to_miller
+            n_box = tuple(int(v) for v in np.asarray(grid_shape).reshape(-1)[:3])
+            miller, live = box_cells_to_miller(np.asarray(cells), n_box)
+
+    ibz_info = trs_ibz if trs_ibz is not None else getattr(kept, "trs_ibz", None)
+    storage_trs_meta = None
+    if stored_is_trs_ibz and ibz_info is not None:
+        _, full_to_slot, full_is_conj, ibz_full_k, trim_mask, k_minus = ibz_info
+        storage_trs_meta = (ibz_full_k, full_to_slot, full_is_conj, trim_mask, k_minus)
+    elif use_trs and miller is not None and live is not None and trs_k_info is not None:
+        ibz_full_k, full_to_slot, full_is_conj, trim_mask, k_minus = trs_k_info
+        storage_trs_meta = (ibz_full_k, full_to_slot, full_is_conj, trim_mask, k_minus)
+
+    # Apply exact TRIM TRS pairing on sketched blocks ONLY when TRS q-reduction is active
     # (ensures G_{-q} = conj(G_q) to 1e-16 even at Gamma with arbitrary complex DFT phases!)
-    trs_k_meta = None
-    if use_trs and miller is not None and live is not None:
-        if stored_is_trs_ibz and trs_ibz is not None:
-            _, full_to_slot, full_is_conj, ibz_full_k, trim_mask, k_minus = trs_ibz
-            trs_k_meta = (ibz_full_k, full_to_slot, full_is_conj, trim_mask, k_minus)
-        elif trs_k_info is not None:
-            ibz_full_k, full_to_slot, full_is_conj, trim_mask, k_minus = trs_k_info
-            trs_k_meta = (ibz_full_k, full_to_slot, full_is_conj, trim_mask, k_minus)
+    trs_k_meta = storage_trs_meta if (use_trs and miller is not None and live is not None) else None
 
     if trs_k_meta is not None and not isinstance(carried, ShardedCarriedBands):
         ibz_full_k, full_to_slot, full_is_conj, trim_mask, _ = trs_k_meta
@@ -1223,8 +1237,8 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
 
         # Build canonical per-full-k mapping arrays for lockstep ShardedCarriedBands consumers:
         # slot_of_k[k] -> slot in carried, is_conj_of_k[k] -> whether to apply T, k_par_of_k[k] -> parent full-k idx.
-        if trs_k_meta is not None:
-            ibz_fk, f2s, f_conj, _, _ = trs_k_meta
+        if storage_trs_meta is not None:
+            ibz_fk, f2s, f_conj, _, _ = storage_trs_meta
             slot_of_k = np.array(
                 [int(f2s[ki]) if stored_is_trs_ibz else int(ibz_fk[int(f2s[ki])]) for ki in range(nk)],
                 dtype=np.int64,
@@ -1263,8 +1277,8 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         # Attach lockstep sharded carrier metadata for _grids_kb_sharded, _orbital_source, _exact_values, project_probes
         read_sketch.sharded_carrier = (carried, 0, n_sk, slot_of_k, is_conj_of_k, k_par_of_k)
         read_exact.sharded_carrier = (carried, exact_at, n_ex, slot_of_k, is_conj_of_k, k_par_of_k)
-    elif stored_is_trs_ibz and trs_k_meta is not None:
-        ibz_fk, f2s, f_conj, _, _ = trs_k_meta
+    elif stored_is_trs_ibz and storage_trs_meta is not None:
+        ibz_fk, f2s, f_conj, _, _ = storage_trs_meta
 
         def read_sketch(k):
             ki = int(k)
@@ -1294,11 +1308,11 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
 
     read_sketch.psi_shape = (n_sk, ns, ng)
     read_exact.psi_shape = (n_ex, ns, ng)
-    if trs_k_meta is not None and len(trs_k_meta[0]) < nk:
-        read_sketch.trs_k_indices = trs_k_meta[0]
-        read_sketch.trs_k_parent_pos = trs_k_meta[1]
-        read_sketch.trs_k_is_conj = trs_k_meta[2]
-        read_sketch.trs_k_minus = trs_k_meta[4]
+    if storage_trs_meta is not None and len(storage_trs_meta[0]) < nk:
+        read_sketch.trs_k_indices = storage_trs_meta[0]
+        read_sketch.trs_k_parent_pos = storage_trs_meta[1]
+        read_sketch.trs_k_is_conj = storage_trs_meta[2]
+        read_sketch.trs_k_minus = storage_trs_meta[4]
 
     summary = tuple((hi - lo, (hi - lo) if mix is None else int(mix.shape[0]), mix is None)
                     for lo, hi, mix in blocks)
@@ -2123,7 +2137,8 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     from .refine_sketch import pairs_per_point
     face.pairs_per_point = pairs_per_point(len(kpts), face.left[1] - face.left[0], face.right[1] - face.right[0],
                                            int(n_points))
-    nk_stored = len(face.trs_k_meta[0]) if getattr(face, "use_trs", False) and face.trs_k_meta is not None else len(kpts)
+    trs_k_idx = getattr(face.read_sketch, "trs_k_indices", None)
+    nk_stored = len(trs_k_idx) if trs_k_idx is not None else len(kpts)
     orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch, int(wfn.nspinor), int(mesh.devices.size),
                                             card, n_k_stored=nk_stored)
     kq_all, q_all = _pair_q_table(kpts, kgrid, shift)

@@ -73,18 +73,26 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
     raise ValueError(f"unknown cholesky face backend {requested!r}; expected auto, cusolvermp, or native2d")
 
 
-def cholesky_workspace_bytes(mesh: Mesh, n_pad: int) -> float:
+def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto") -> float:
     """Conservative per-rank device workspace estimate for distributed ``potrf`` + ``potrs``."""
-    if mesh_platform(mesh) != "CUDA":
-        return 0.0
+    plat = mesh_platform(mesh)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    if px != py:
-        return 0.0
-    local = max(1, int(n_pad) // max(1, px))
-    mb = potrf_effective_block(int(n_pad), local, local, px, py)
-    # Relabeled cuSOLVERMp potrf workspace scales O((local + mb) * mb); floor at 512 MiB
-    # to cover cuSOLVERMp internal descriptors/scratch buffers on A100-80GB.
-    return float(max(512 << 20, int(10 * (local + mb) * mb * 16)))
+    if plat == "CUDA":
+        bk = resolve_cholesky_face_backend(mesh, backend)
+        if bk == "cusolvermp":
+            if px != py:
+                return 0.0
+            local = max(1, int(n_pad) // max(1, px))
+            mb = potrf_effective_block(int(n_pad), local, local, px, py)
+            # Relabeled cuSOLVERMp potrf workspace scales O((local + mb) * mb); floor at 512 MiB
+            # to cover cuSOLVERMp internal descriptors/scratch buffers on A100-80GB.
+            return float(max(512 << 20, int(10 * (local + mb) * mb * 16)))
+    if plat in ("CUDA", "ROCM"):
+        # native2d Cholesky (ROCm Frontier / non-cuSOLVERMp): dense_to_tiles + L_tiles + tiles_to_dense
+        # holds ~2 extra face tiles alongside the dense operand during potrf.
+        tile = 16.0 * (int(n_pad) // max(1, px)) * (int(n_pad) // max(1, py))
+        return float(2.0 * tile)
+    return 0.0
 
 
 def cholesky_factor(

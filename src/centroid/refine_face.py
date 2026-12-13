@@ -71,16 +71,62 @@ FACE_MESH_SOLVER = "auto"      # "auto" (Cholesky on CUDA square mesh), "cholesk
 FACE_PCG_RECYCLE: bool | None = None  # None: auto-enable when N_pad >= 1024; bool forces on/off
 
 
+def _safe_delete_arr(arr) -> None:
+    """Idempotently delete a device array, Cholesky handle, or ``lu_fallback`` tuple."""
+    if arr is None:
+        return
+    if isinstance(arr, tuple) and arr and arr[0] == "lu_fallback":
+        if len(arr) > 2:
+            _safe_delete_arr(arr[2])
+        return
+    raw = arr.raw if hasattr(arr, "raw") else arr
+    if isinstance(raw, jax.Array) and not raw.is_deleted():
+        raw.delete()
+
+
 def release() -> None:
     """Drop the device tables (orbital sources, couplings, mesh setup, PCG cache); compiled programs stay."""
+    pcg = _STATE.get("pcg_cache")
+    if isinstance(pcg, dict):
+        for store_k in ("a_prev", "z_prev"):
+            store = pcg.get(store_k)
+            if isinstance(store, dict):
+                for _v in store.values():
+                    _safe_delete_arr(_v)
+                store.clear()
+        for host_k in ("L_host", "u_ref", "coup_refs"):
+            if isinstance(pcg.get(host_k), dict):
+                pcg[host_k].clear()
+    sources = _STATE.get("sources")
+    if isinstance(sources, dict):
+        for src in sources.values():
+            if isinstance(src, dict):
+                for _v in src.values():
+                    _safe_delete_arr(_v)
+    q_tables = _STATE.get("q_tables")
+    if isinstance(q_tables, dict):
+        for entry in q_tables.values():
+            # entry is (caller_couplings, n_log, owned_dict); never delete caller_couplings
+            tbl = entry[2] if isinstance(entry, tuple) and len(entry) >= 3 else None
+            if isinstance(tbl, dict):
+                for k_t, v_t in tbl.items():
+                    if k_t == "groups" and isinstance(v_t, dict):
+                        for grp_list in v_t.values():
+                            for grp in grp_list:
+                                if isinstance(grp, dict):
+                                    for _gv in grp.values():
+                                        _safe_delete_arr(_gv)
+                    else:
+                        _safe_delete_arr(v_t)
     _STATE.clear()
 
 
 def clear_refine_face_caches() -> None:
-    """Release all module-level refine_face device caches and compiled programs (runtime lifecycle hook)."""
-    _STATE.clear()
+    """Release all module-level refine_face device caches, compiled programs, and cached plans (runtime hook)."""
+    release()
     _PROGRAMS.clear()
     _PROVIDERS.clear()
+    _CARD.clear()
 
 
 _CARD: dict = {}           # per mesh: the bytes of one card that every process agreed on (card_bytes)
@@ -139,22 +185,55 @@ def _cgroup_avail_bytes() -> float | None:
     return None
 
 
+def _default_ranks_per_node(mesh) -> int:
+    """Platform-aware fallback MPI ranks-per-node when scheduler env vars are unavailable.
+
+    Uses ``jax.local_device_count()`` when multiple local devices are visible to the process, and
+    defaults to ``8`` on ROCm (Frontier MI250X: 8 GCDs/node) or ``4`` on CUDA/other platforms when
+    per-rank device masking hides sibling devices (``local_device_count() <= 1``).
+    """
+    from distrib_la import mesh_platform
+    try:
+        plat = str(mesh_platform(mesh) or "").upper()
+    except Exception:
+        plat = ""
+    plat_default = 8 if plat == "ROCM" else 4
+    try:
+        local_cnt = int(jax.local_device_count())
+    except Exception:
+        local_cnt = 0
+    if plat == "ROCM":
+        est = max(local_cnt, 8) if local_cnt > 1 else 8
+    elif plat == "CUDA":
+        est = max(local_cnt, 4) if local_cnt > 1 else 4
+    else:
+        est = local_cnt if local_cnt > 1 else plat_default
+    return max(1, min(int(est), max(1, int(jax.process_count()))))
+
+
 def _host_ram_per_rank_bytes(mesh) -> float:
     """Agreed conservative host RAM per rank (bytes), capped by cgroup memory limits when finite."""
     from common.collectives import all_gather_processes
     n_local = max(1, sum(1 for d in mesh.devices.flat if d.process_index == jax.process_index()))
-    # When multiple ranks run per node (e.g., 4 MPI ranks on a 256 GB Perlmutter node), estimate ranks/node
-    # from SLURM_NTASKS_PER_NODE / SLURM_LOCALID if present, else fall back to 4 on multi-process GPU runs.
+    # When multiple ranks share a node (e.g., 4 MPI ranks on Perlmutter or 8 GCD ranks on Frontier),
+    # read scheduler ranks/node env vars first, else fall back to a platform-aware device count.
     ranks_per_node = 1
     if jax.process_count() > 1:
-        env_rpn = os.environ.get("SLURM_NTASKS_PER_NODE") or os.environ.get("SLURM_TASKS_PER_NODE")
+        env_rpn = (
+            os.environ.get("SLURM_NTASKS_PER_NODE")
+            or os.environ.get("SLURM_TASKS_PER_NODE")
+            or os.environ.get("PALS_LOCAL_SIZE")
+            or os.environ.get("PMI_LOCAL_SIZE")
+            or os.environ.get("OMPI_COMM_WORLD_LOCAL_SIZE")
+            or os.environ.get("MPI_LOCALNRANKS")
+        )
         if env_rpn:
             try:
                 ranks_per_node = max(1, int(str(env_rpn).split("(")[0].split(",")[0]))
             except ValueError:
-                ranks_per_node = 4
+                ranks_per_node = _default_ranks_per_node(mesh)
         else:
-            ranks_per_node = min(4, jax.process_count())
+            ranks_per_node = _default_ranks_per_node(mesh)
     avail_kb = 0
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
@@ -193,25 +272,52 @@ def _padded_extent(n: int, mesh, *, for_mesh: bool = False) -> int:
     return -(-int(n) // m) * m
 
 
-def _use_mesh_cholesky(mesh, provider_name: str | None) -> bool:
-    """Whether the whole-mesh route uses single-factorization distributed Cholesky (``potrf + 2*potrs``).
+def _resolve_mesh_cholesky_backend(mesh, provider_name: str | None) -> str | None:
+    """Return the 2D distributed Cholesky (``potrf`` + ``potrs``) backend for ``mesh``, or ``None`` for LU.
 
-    True on square meshes for CUDA ``cusolvermp`` (unless ``FACE_MESH_SOLVER == "lu"``) or when
-    ``MESH_SOLVER == "native2d_chol"`` / ``FACE_MESH_SOLVER == "cholesky"``.  Explicit
-    ``MESH_SOLVER == "native2d"`` keeps the ``plan("solve_lu")`` path so existing LU stand-in tests stay green.
+    Honors explicit overrides:
+    - ``FACE_MESH_SOLVER == "lu"`` -> ``None`` (forces ``solve_lu``);
+    - ``MESH_SOLVER == "native2d_chol"`` -> ``"native2d"``;
+    - ``FACE_MESH_SOLVER == "cholesky"`` -> distributed Cholesky on square meshes or ``native2d``;
+    - explicit ``MESH_SOLVER == "native2d"`` -> ``None`` (preserves the ``solve_lu`` stand-in path for LU tests).
+
+    Under the default ``MESH_SOLVER == "distributed"`` and ``FACE_MESH_SOLVER == "auto"``, queries
+    :func:`distrib_la.resolve_cholesky_face_backend` and :func:`distrib_la.list_backends` on any square mesh
+    with a valid distributed provider (CUDA ``cusolvermp``, ROCm ``native2d``/ELPA, CPU ``scalapack``).
     """
     mode = str(FACE_MESH_SOLVER or "auto").strip().lower()
     if mode == "lu":
-        return False
+        return None
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    if mode == "cholesky":
-        return px == py or provider_name == "native2d"
     if MESH_SOLVER == "native2d_chol":
-        return True
-    if provider_name == "cusolvermp" and px == py:
+        return "native2d"
+    if mode == "cholesky":
+        if not (px == py or provider_name == "native2d"):
+            return None
+        if not hasattr(mesh, "devices"):
+            return "cusolvermp" if provider_name == "cusolvermp" else "native2d"
         from distrib_la import resolve_cholesky_face_backend
-        return resolve_cholesky_face_backend(mesh, "auto") == "cusolvermp"
-    return False
+        req = "cusolvermp" if (provider_name == "cusolvermp" and px == py) else "auto"
+        return str(resolve_cholesky_face_backend(mesh, req))
+    if MESH_SOLVER == "native2d":
+        return None
+    if provider_name is None or px != py:
+        return None
+    if not hasattr(mesh, "devices"):
+        return "cusolvermp" if provider_name == "cusolvermp" else None
+    from distrib_la import list_backends, resolve_cholesky_face_backend
+    bk = str(resolve_cholesky_face_backend(mesh, "auto"))
+    if bk == "cusolvermp":
+        return "cusolvermp"
+    avail = list_backends("cholesky", mesh)
+    if bk in ("cusolvermp", "native2d") and str(avail.get(bk, "")).startswith("available"):
+        return bk
+    return None
+
+
+def _use_mesh_cholesky(mesh, provider_name: str | None) -> bool:
+    """Whether the whole-mesh route uses single-factorization distributed Cholesky (``potrf + 2*potrs``)."""
+    return _resolve_mesh_cholesky_backend(mesh, provider_name) is not None
 
 
 def _pcg_recycle_enabled(n_pad: int, use_chol: bool) -> bool:
@@ -253,8 +359,10 @@ def _trs_expand_x(x_ibz, trs_parent, trs_is_conj):
     ns = int(x_ibz.shape[2])
     if ns == 1:
         x_t = jnp.conj(x_raw)
-    else:
+    elif ns == 2:
         x_t = jnp.stack([jnp.conj(x_raw[:, :, 1, :]), -jnp.conj(x_raw[:, :, 0, :])], axis=2)
+    else:
+        raise ValueError(f"_trs_expand_x supports nspinor 1 or 2; got {ns}")
     return jnp.where(trs_is_conj[:, None, None, None], x_t, x_raw)
 
 
@@ -263,8 +371,10 @@ def _trs_fold_gx(gx_full, trs_parent, trs_is_conj, nk_ibz: int):
     ns = int(gx_full.shape[2])
     if ns == 1:
         g_t = jnp.conj(gx_full)
-    else:
+    elif ns == 2:
         g_t = jnp.stack([-jnp.conj(gx_full[:, :, 1, :]), jnp.conj(gx_full[:, :, 0, :])], axis=2)
+    else:
+        raise ValueError(f"_trs_fold_gx supports nspinor 1 or 2; got {ns}")
     g_mapped = jnp.where(trs_is_conj[:, None, None, None], g_t, gx_full)
     out = jnp.zeros((int(nk_ibz),) + gx_full.shape[1:], dtype=gx_full.dtype)
     return out.at[trs_parent].add(g_mapped)
@@ -566,6 +676,17 @@ def _l_shard_update_dev(dev):
     return _PROGRAMS[key]
 
 
+def _l_shard_slice_dev(dev, slice_rows: int):
+    """Fixed-shape ``lax.dynamic_slice`` for D2H staging of ``L_q`` shards (1 compile across all strips)."""
+    sr = int(slice_rows)
+    key = ("l_shard_slice_dev", id(dev), sr)
+    if key not in _PROGRAMS:
+        def _refine_slice_l_shard(src, r0):
+            return lax.dynamic_slice(src, (0, r0, 0), (src.shape[0], sr, src.shape[2]))
+        _PROGRAMS[key] = jax.jit(_refine_slice_l_shard)
+    return _PROGRAMS[key]
+
+
 def _band_slice_update_dev(dev):
     """In-place donated ``dynamic_update_slice`` for staging ``(nb, n_s, n_g)`` H2D (1x HBM)."""
     key = ("band_slice_upd_dev", id(dev))
@@ -621,7 +742,7 @@ def _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds
     ch_step = raw_ch_step
     if ch_step < ch_loc:
         cdiv = max(d for d in range(1, ch_step + 1) if ch_loc % d == 0)
-        if cdiv >= max(1, ch_step // 2):
+        if cdiv > 1 and cdiv >= max(1, ch_step // 2):
             ch_step = cdiv
     read_ch_slice = getattr(read_psi_G, "read_channel_slice", None)
 
@@ -657,6 +778,7 @@ def _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds
                     part = _en.prepare_sparse(np.ascontiguousarray(raw[cs0:cs1]), g_k, g_bounds,
                                               w=w, sigma=sigma, beta=beta)
                     piece = upd(piece, part, slot - s0, cs0)
+                    jax.block_until_ready(piece)
                     part.delete()
             shards.append(piece)
     k_cache.clear()
@@ -743,17 +865,22 @@ def _orbital_source(problem: RefineProblem, mesh, orbitals, card: float | None =
                             arr_k = np.ascontiguousarray(reader(k_indices[pos]), dtype=np.complex128)
                         else:
                             arr_k = np.zeros((nb, ns, n_g), dtype=np.complex128)
-                        # Stage in <= 256 MiB band chunks if large
+                        # Stage in <= 256 MiB band chunks if large (drain per strip to bound PJRT pinned RAM)
                         if arr_k.nbytes <= _HOST_STAGE_BYTES:
-                            parts.append(device_put_process_local(arr_k, SingleDeviceSharding(dev)))
+                            p_d = device_put_process_local(arr_k, SingleDeviceSharding(dev))
+                            jax.block_until_ready(p_d)
+                            parts.append(p_d)
                         else:
-                            b_step = max(1, int(_HOST_STAGE_BYTES // max(1, ns * n_g * 16)))
+                            b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, ns * n_g * 16))))
+                            sd = SingleDeviceSharding(dev)
                             upd_b = _band_slice_update_dev(dev)
-                            dst_b = jnp.zeros((nb, ns, n_g), dtype=jnp.complex128)
+                            dst_b = jnp.zeros((nb, ns, n_g), dtype=jnp.complex128, device=sd)
                             for b0 in range(0, nb, b_step):
-                                sl_d = device_put_process_local(np.ascontiguousarray(arr_k[b0:b0 + b_step]),
-                                                                SingleDeviceSharding(dev))
-                                dst_b = upd_b(dst_b, sl_d, b0)
+                                start = min(b0, nb - b_step)
+                                sl_d = device_put_process_local(
+                                    np.ascontiguousarray(arr_k[start:start + b_step]), sd)
+                                dst_b = upd_b(dst_b, sl_d, int(start))
+                                jax.block_until_ready(dst_b)
                                 sl_d.delete()
                             parts.append(dst_b)
                     piece = parts[0][None] if len(parts) == 1 else jnp.stack(parts)
@@ -939,15 +1066,20 @@ def _exact_values(exact: RefineProblem, u, n_log: int, mesh, *, band_slice: tupl
                     else:
                         arr_k = np.zeros((nb, ns, n_g), dtype=np.complex128)
                     if arr_k.nbytes <= _HOST_STAGE_BYTES:
-                        parts.append(device_put_process_local(arr_k, SingleDeviceSharding(dev)))
+                        p_d = device_put_process_local(arr_k, SingleDeviceSharding(dev))
+                        jax.block_until_ready(p_d)
+                        parts.append(p_d)
                     else:
-                        bs = max(1, int(_HOST_STAGE_BYTES // max(1, ns * n_g * 16)))
+                        bs = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, ns * n_g * 16))))
+                        sd = SingleDeviceSharding(dev)
                         upd_b = _band_slice_update_dev(dev)
-                        dst_b = jnp.zeros((nb, ns, n_g), dtype=jnp.complex128)
+                        dst_b = jnp.zeros((nb, ns, n_g), dtype=jnp.complex128, device=sd)
                         for i0 in range(0, nb, bs):
-                            sl_d = device_put_process_local(np.ascontiguousarray(arr_k[i0:i0 + bs]),
-                                                            SingleDeviceSharding(dev))
-                            dst_b = upd_b(dst_b, sl_d, i0)
+                            start = min(i0, nb - bs)
+                            sl_d = device_put_process_local(
+                                np.ascontiguousarray(arr_k[start:start + bs]), sd)
+                            dst_b = upd_b(dst_b, sl_d, int(start))
+                            jax.block_until_ready(dst_b)
                             sl_d.delete()
                         parts.append(dst_b)
                 piece = parts[0][None] if len(parts) == 1 else jnp.stack(parts)
@@ -1570,7 +1702,7 @@ def _finite_agreed_programs(mesh):
 
 
 def _stage_L_to_host(L_handle, mesh) -> tuple[dict, bool]:
-    """Stream rank-local shards of ``L_handle`` D2H in ``<= _HOST_STAGE_BYTES`` slices, keyed by device (P2-4)."""
+    """Stream rank-local shards of ``L_handle`` D2H in ``<= _HOST_STAGE_BYTES`` fixed-shape slices (1 compile)."""
     from distrib_la import cholesky_handle_raw
     raw, is_csmp = cholesky_handle_raw(L_handle)
     host_shards: dict = {}
@@ -1578,16 +1710,28 @@ def _stage_L_to_host(L_handle, mesh) -> tuple[dict, bool]:
         arr_d = sh.data                                                      # (1, m1, m2)
         m1, m2 = int(arr_d.shape[1]), int(arr_d.shape[2])
         r_step = max(1, int(_HOST_STAGE_BYTES // max(1, m2 * 16)))
+        if r_step >= m1:
+            jax.block_until_ready(arr_d)
+            host_shards[sh.device] = np.array(arr_d, dtype=np.complex128, copy=True)
+            continue
         buf = np.empty(arr_d.shape, dtype=np.complex128)
-        for r0 in range(0, m1, r_step):
-            r1 = min(m1, r0 + r_step)
-            buf[:, r0:r1, :] = np.asarray(arr_d[:, r0:r1, :])
+        with jax.default_device(sh.device):
+            slicer = _l_shard_slice_dev(sh.device, r_step)
+            for r0 in range(0, m1, r_step):
+                r1 = min(m1, r0 + r_step)
+                start = min(r0, m1 - r_step)
+                off = r0 - start
+                sl_d = slicer(arr_d, int(start))
+                jax.block_until_ready(sl_d)
+                host_sl = np.asarray(sl_d)
+                sl_d.delete()
+                buf[:, r0:r1, :] = host_sl[:, off:off + (r1 - r0), :]
         host_shards[sh.device] = buf
     return host_shards, is_csmp
 
 
 def _stage_L_from_host(host_shards: dict, is_csmp: bool, *, mesh, n_pad: int):
-    """Stream rank-local host shards of ``L_q`` H2D in ``<= _HOST_STAGE_BYTES`` slices via in-place donated updates (1x HBM)."""
+    """Stream rank-local host shards of ``L_q`` H2D in ``<= _HOST_STAGE_BYTES`` fixed-shape slices (1x HBM)."""
     from distrib_la import wrap_cholesky_handle
     spec = P(None, "y", "x") if is_csmp else P(None, "x", "y")
     sharding = NamedSharding(mesh, spec)
@@ -1600,14 +1744,18 @@ def _stage_L_from_host(host_shards: dict, is_csmp: bool, *, mesh, n_pad: int):
         sd = SingleDeviceSharding(dev)
         with jax.default_device(dev):
             if r_step >= m1:
-                dev_shards.append(device_put_process_local(np.ascontiguousarray(buf), sd))
+                d_sh = device_put_process_local(np.ascontiguousarray(buf), sd)
+                jax.block_until_ready(d_sh)
+                dev_shards.append(d_sh)
             else:
                 upd = _l_shard_update_dev(dev)
-                dst = jnp.zeros(buf.shape, dtype=jnp.complex128)
+                dst = jnp.zeros(buf.shape, dtype=jnp.complex128, device=sd)
                 for r0 in range(0, m1, r_step):
-                    r1 = min(m1, r0 + r_step)
-                    sl_d = device_put_process_local(np.ascontiguousarray(buf[:, r0:r1, :]), sd)
-                    dst = upd(dst, sl_d, r0)
+                    start = min(r0, m1 - r_step)
+                    sl_d = device_put_process_local(
+                        np.ascontiguousarray(buf[:, start:start + r_step, :]), sd)
+                    dst = upd(dst, sl_d, int(start))
+                    jax.block_until_ready(dst)
                     sl_d.delete()
                 dev_shards.append(dst)
     raw = jax.make_array_from_single_device_arrays(global_shape, sharding, dev_shards)
@@ -2050,8 +2198,11 @@ def _put_q_array_chunked(arr_h: np.ndarray, sharding) -> jax.Array:
     nq = int(arr_c.shape[0])
     per_q = max(1, arr_c.nbytes // nq)
     q_step = max(1, int(_HOST_STAGE_BYTES // per_q))
-    parts = [device_put_process_local(np.ascontiguousarray(arr_c[q0:min(nq, q0 + q_step)]), sharding)
-             for q0 in range(0, nq, q_step)]
+    parts = []
+    for q0 in range(0, nq, q_step):
+        p_d = device_put_process_local(np.ascontiguousarray(arr_c[q0:min(nq, q0 + q_step)]), sharding)
+        jax.block_until_ready(p_d)
+        parts.append(p_d)
     out = jnp.concatenate(parts, axis=0)
     for _p in parts:
         _p.delete()
@@ -2268,8 +2419,7 @@ def mesh_workspace_bytes(mesh, n_pad: int, room=None, *, cholesky: bool | None =
     """Bytes per rank the provider allocates beside its operands outside the allocator."""
     from distrib_la import cholesky_workspace_bytes, lu_workspace_model, mesh_platform
 
-    if mesh_platform(mesh) != "CUDA":
-        return 0.0
+    plat = mesh_platform(mesh)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if cholesky is None:
         if hasattr(mesh, "devices"):
@@ -2279,8 +2429,12 @@ def mesh_workspace_bytes(mesh, n_pad: int, room=None, *, cholesky: bool | None =
             use_chol = False
     else:
         use_chol = bool(cholesky)
-    if use_chol and px == py:
-        return float(cholesky_workspace_bytes(mesh, int(n_pad)))
+    if use_chol and (px == py or plat == "ROCM"):
+        if plat in ("CUDA", "ROCM"):
+            return float(cholesky_workspace_bytes(mesh, int(n_pad)))
+        return 0.0
+    if plat != "CUDA":
+        return 0.0
     if room is not None:
         return float(lu_workspace_model(int(n_pad), px, py, 16, int(room)).fixed)
     try:
@@ -2345,15 +2499,20 @@ def route_text(n_points: int, n_q: int, mesh, route: str = "auto", card: float |
                           "owner"))
     n_pad_mesh = _padded_extent(n_points, mesh, for_mesh=True)
     name, _ = mesh_provider(mesh, n_pad_mesh)
-    use_chol = _use_mesh_cholesky(mesh, name)
+    chol_bk = _resolve_mesh_cholesky_backend(mesh, name)
+    use_chol = chol_bk is not None
     n_pad = _padded_extent(n_points, mesh, for_mesh=(how == "mesh" and use_chol))
     if use_chol:
-        from distrib_la import potrf_effective_block
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-        mb = potrf_effective_block(n_pad, n_pad // px, n_pad // py, px, py)
+        if chol_bk == "cusolvermp":
+            from distrib_la import potrf_effective_block
+            mb = potrf_effective_block(n_pad, n_pad // px, n_pad // py, px, py)
+            blk_note = f", mb={mb}"
+        else:
+            blk_note = ""
         pcg_note = " + recycled-L PCG" if _pcg_recycle_enabled(n_pad, True) else ""
-        return head + (f"by the whole mesh, 1-q distributed Cholesky + 2x potrs (distrib_la {name}, "
-                       f"N_pad={n_pad}, mb={mb}{pcg_note}){asked}"
+        return head + (f"by the whole mesh, 1-q distributed Cholesky + 2x potrs (distrib_la {chol_bk}, "
+                       f"N_pad={n_pad}{blk_note}{pcg_note}){asked}"
                        + ("" if route != "auto" else ": a pair Gram with its working copies does not fit a q owner")
                        + f"; {int(n_q)} q streamed 1 at a time")
     groups = -(-int(n_q) // width)
@@ -2380,7 +2539,8 @@ def _mesh_setup(mesh, n_pad: int, n_q: int, card: float, held: float) -> dict:
         return hit
     how, width, refusal = route_verdict(n_pad, n_q, mesh, "mesh", card)
     name, _ = mesh_provider(mesh, n_pad)
-    use_chol = _use_mesh_cholesky(mesh, name)
+    chol_bk = _resolve_mesh_cholesky_backend(mesh, name)
+    use_chol = chol_bk is not None
     ranks = int(mesh.devices.size)
     room = 0
     plan = None
@@ -2407,7 +2567,7 @@ def _mesh_setup(mesh, n_pad: int, n_q: int, card: float, held: float) -> dict:
             "route the pair Grams stay on the face and the library solves there; fix: --refine-face-route "
             "owners where a matrix fits a card (auto takes it), a square mesh, fewer points, or more devices")
     out = dict(key=key, plan=plan, width=int(width), provider=name, use_chol=bool(use_chol),
-               room=int(room), workspace=float(workspace))
+               chol_backend=chol_bk, room=int(room), workspace=float(workspace))
     _STATE["mesh_setup"] = out
     return out
 
@@ -2426,7 +2586,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
     n_rhs = int(np.shape(problem.couplings)[1])
     held = 16.0 * 2.0 * nk * nb * ns * n_pad / n_dev + float(_STATE.get("source_bytes", 0.0))
     setup = _mesh_setup(mesh, n_pad, n_q, card, held)
-    chol_bk = "cusolvermp" if setup["provider"] == "cusolvermp" else "native2d"
+    chol_bk = setup.get("chol_backend") or _resolve_mesh_cholesky_backend(mesh, setup["provider"]) or "native2d"
     use_trans = (chol_bk == "cusolvermp")
 
     progs = _sharded_1q_programs(mesh, left, right, int(problem.n_occ), n_log, n_pad, ridge)
@@ -2492,144 +2652,70 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
     gx_loc = jnp.zeros_like(x_loc) if grad else None
     a_sharded_list = [] if not grad else None
 
-    for q in range(n_q):
-        kq_q = device_put_process_local(np.ascontiguousarray(t["kq_h"][q], dtype=np.int32), rep)
-        coup_q = _q_slice_on_device(problem.couplings, q, mesh)
-        b_loc, lam_q = progs["rhs"](x_loc, kq_q, coup_q)
-
-        # Check if we can reuse host-cached L_q via matrix-free batched PCG
-        used_pcg = False
-        L_q = None
-        a_loc = None
-        disp = 1.0
-        if pcg_on and q in pcg["L_host"]:
-            u_prev = pcg["u_ref"].get(q)
-            if u_prev is not None and u_prev.shape == u_host.shape:
-                du = np.abs((u_host - u_prev + 0.5) % 1.0 - 0.5)
-                disp = float(np.max(du))
-            if disp <= _PCG_MAX_DISP:
-                L_q = _stage_L_from_host(*pcg["L_host"][q], mesh=mesh, n_pad=n_pad)
-
-                def _mv(v):
-                    return progs["matvec"](x_loc, v, kq_q, lam_q)
-
-                def _pre(r):
-                    return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk))
-
-                if disp == 0.0:
-                    # Exact same points (e.g., post-descent validation on same rows!): direct potrs, 0 PCG iters!
-                    a_loc = _pre(b_loc)
-                    used_pcg = True
-                    pcg["hits"] += 1
-                else:
-                    a0 = pcg["a_prev"].get((coup_id, q))
-                    a_try, ok_a, it_a, rel_a = _batched_pcg_solve(_mv, _pre, b_loc, a0, mesh)
-                    pcg["pcg_iters"] += it_a
-                    if ok_a:
-                        a_loc = a_try
-                        used_pcg = True
-                        pcg["hits"] += 1
-                    else:
-                        if a_try is not a0 and not a_try.is_deleted():
-                            a_try.delete()
-                        L_raw = L_q.raw if hasattr(L_q, "raw") else L_q
-                        L_raw.delete()
-                        L_q = None
-
-        if not used_pcg:
-            g_face, lam_q2 = gram_1q(x_loc, kq_q)
-            lam_q.delete()
-            lam_q = lam_q2
+    try:
+        for q in range(n_q):
+            kq_q = coup_q = b_loc = lam_q = None
+            L_q = a_loc = a_face = g_face = g_face_lu = None
+            ta = res_v = res_x = aa_sum = r2_loc = rel_res = None
+            z_loc = z_face = tz = rel_z = wv_d = wx_d = gx_part = None
+            a_retained = False
+            z_retained = False
             try:
-                L_q, _ = cholesky_factor(g_face, mesh=mesh, backend=chol_bk, transposed=use_trans)
-                a_face = cholesky_solve(L_q, to_face(b_loc), mesh=mesh, backend=chol_bk)
-                a_loc = from_face(a_face)
-                a_face.delete()
-                if not (_is_finite_L(L_q) and _is_finite_v(a_loc)):
-                    raise ValueError("Cholesky factor/solve output is not positive definite (non-finite)")
-                if not use_trans and not g_face.is_deleted():
-                    g_face.delete()
-                if pcg_on and max_cached_q > 0 and (q in pcg["L_host"] or len(pcg["L_host"]) < max_cached_q):
-                    pcg["L_host"].pop(q, None)
-                    pcg["L_host"][q] = _stage_L_to_host(L_q, mesh)
-                    pcg["u_ref"][q] = u_host.copy()
-                pcg["refreshes"] += 1
-            except (ValueError, RuntimeError) as err:
-                if "not positive definite" not in str(err).lower():
-                    raise
-                # Automatic pivoted-LU fallback on grid-agreed non-PD trial step (closes T4 & P1-6!)
-                if a_loc is not None and not a_loc.is_deleted():
-                    a_loc.delete()
-                    a_loc = None
-                if L_q is not None:
-                    L_raw = L_q.raw if hasattr(L_q, "raw") else L_q
-                    if not L_raw.is_deleted():
-                        L_raw.delete()
-                    L_q = None
-                pcg["L_host"].pop(q, None)
-                pcg["u_ref"].pop(q, None)
-                if use_trans:
-                    g_face_lu, _ = _gram_subtiled_program(
-                        mesh, left, right, n_log, n_pad, ns, ridge, transposed=False)(x_loc, kq_q)
-                else:
-                    g_face_lu = g_face
-                lu_plan = linalg_plan("solve_lu", mesh, backend=setup["provider"], n=n_pad,
-                                      batched_route="auto", budget_bytes=setup["room"])
-                a_face = lu_plan.batched(_copy_face(mesh)(g_face_lu) if grad else g_face_lu, to_face(b_loc))
-                a_loc = from_face(a_face)
-                a_face.delete()
-                if not grad and not g_face_lu.is_deleted():
-                    g_face_lu.delete()
-                L_q = ("lu_fallback", lu_plan, g_face_lu if grad else None)
+                kq_q = device_put_process_local(np.ascontiguousarray(t["kq_h"][q], dtype=np.int32), rep)
+                coup_q = _q_slice_on_device(problem.couplings, q, mesh)
+                b_loc, lam_q = progs["rhs"](x_loc, kq_q, coup_q)
 
-        ta, res_v, res_x, aa_sum, r2_loc, rel_res = progs["after_a"](x_loc, a_loc, b_loc, kq_q, coup_q, lam_q)
-        rel_f = float(rel_res.addressable_data(0))
-        pcg["max_rel_res"] = max(pcg["max_rel_res"], rel_f)
-        if not np.isfinite(rel_f) or rel_f > 1e-4:
-            # Residual guard (T3): refuse corrupted potrs output rather than silently returning bad J
-            raise ValueError(
-                f"GATE refine_face_value: got solve residual {rel_f:.3e} for q={q} on the 'mesh' Cholesky route; "
-                "want <= 1e-4; why: distributed potrs residual exceeded guard; fix: inspect conditioning or use LU")
+                # Check if we can reuse host-cached L_q via matrix-free batched PCG
+                used_pcg = False
+                disp = 1.0
+                if pcg_on and q in pcg["L_host"]:
+                    u_prev = pcg["u_ref"].get(q)
+                    if u_prev is not None and u_prev.shape == u_host.shape:
+                        du = np.abs((u_host - u_prev + 0.5) % 1.0 - 0.5)
+                        disp = float(np.max(du))
+                    if disp <= _PCG_MAX_DISP:
+                        L_q = _stage_L_from_host(*pcg["L_host"][q], mesh=mesh, n_pad=n_pad)
 
-        j_v_acc += 2.0 * float(t["wv_h"][q]) * float(res_v.addressable_data(0))
-        j_x_acc += 2.0 * float(t["wx_h"][q]) * float(res_x.addressable_data(0))
-        b_loc.delete()
+                        def _mv(v):
+                            return progs["matvec"](x_loc, v, kq_q, lam_q)
 
-        if grad:
-            z_loc = None
-            if isinstance(L_q, tuple) and L_q[0] == "lu_fallback":
-                z_face = L_q[1].batched(L_q[2], to_face(r2_loc))
-                z_loc = from_face(z_face)
-                z_face.delete()
-            elif used_pcg and disp > 0.0:
-                def _mv_z(v):
-                    return progs["matvec"](x_loc, v, kq_q, lam_q)
+                        def _pre(r):
+                            return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk))
 
-                def _pre_z(r):
-                    return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk))
+                        if disp == 0.0:
+                            # Exact same points (e.g., post-descent validation on same rows!): direct potrs, 0 PCG iters!
+                            a_loc = _pre(b_loc)
+                            used_pcg = True
+                            pcg["hits"] += 1
+                        else:
+                            a0 = pcg["a_prev"].get((coup_id, q))
+                            a_try, ok_a, it_a, rel_a = _batched_pcg_solve(_mv, _pre, b_loc, a0, mesh)
+                            pcg["pcg_iters"] += it_a
+                            if ok_a:
+                                a_loc = a_try
+                                used_pcg = True
+                                pcg["hits"] += 1
+                            else:
+                                if a_try is not a0:
+                                    _safe_delete_arr(a_try)
+                                _safe_delete_arr(L_q)
+                                L_q = None
 
-                z0 = pcg["z_prev"].get((coup_id, q))
-                z_try, ok_z, it_z, _ = _batched_pcg_solve(_mv_z, _pre_z, r2_loc, z0, mesh)
-                pcg["pcg_iters"] += it_z
-                if ok_z:
-                    z_loc = z_try
-                else:
-                    # Refresh L_q on the fly for z if PCG stalled (with LU fallback safety)
-                    if z_try is not z0 and not z_try.is_deleted():
-                        z_try.delete()
-                    L_raw = L_q.raw if hasattr(L_q, "raw") else L_q
-                    L_raw.delete()
-                    L_q = None
-                    g_face, _ = gram_1q(x_loc, kq_q)
+                if not used_pcg:
+                    g_face, lam_q2 = gram_1q(x_loc, kq_q)
+                    _safe_delete_arr(lam_q)
+                    lam_q = lam_q2
                     try:
                         L_q, _ = cholesky_factor(g_face, mesh=mesh, backend=chol_bk, transposed=use_trans)
-                        z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk)
-                        z_loc = from_face(z_face)
-                        z_face.delete()
-                        if not (_is_finite_L(L_q) and _is_finite_v(z_loc)):
+                        a_face = cholesky_solve(L_q, to_face(b_loc), mesh=mesh, backend=chol_bk)
+                        a_loc = from_face(a_face)
+                        _safe_delete_arr(a_face)
+                        a_face = None
+                        if not (_is_finite_L(L_q) and _is_finite_v(a_loc)):
                             raise ValueError("Cholesky factor/solve output is not positive definite (non-finite)")
-                        if not use_trans and not g_face.is_deleted():
-                            g_face.delete()
+                        if not use_trans:
+                            _safe_delete_arr(g_face)
+                            g_face = None
                         if pcg_on and max_cached_q > 0 and (q in pcg["L_host"] or len(pcg["L_host"]) < max_cached_q):
                             pcg["L_host"].pop(q, None)
                             pcg["L_host"][q] = _stage_L_to_host(L_q, mesh)
@@ -2638,83 +2724,178 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                     except (ValueError, RuntimeError) as err:
                         if "not positive definite" not in str(err).lower():
                             raise
-                        if z_loc is not None and not z_loc.is_deleted():
-                            z_loc.delete()
-                            z_loc = None
-                        if L_q is not None:
-                            L_raw = L_q.raw if hasattr(L_q, "raw") else L_q
-                            if not L_raw.is_deleted():
-                                L_raw.delete()
-                            L_q = None
+                        # Automatic pivoted-LU fallback on grid-agreed non-PD trial step (closes T4 & P1-6!)
+                        _safe_delete_arr(a_face)
+                        a_face = None
+                        _safe_delete_arr(a_loc)
+                        a_loc = None
+                        _safe_delete_arr(L_q)
+                        L_q = None
                         pcg["L_host"].pop(q, None)
                         pcg["u_ref"].pop(q, None)
-                        g_face_lu = (_gram_subtiled_program(
-                            mesh, left, right, n_log, n_pad, ns, ridge, transposed=False)(x_loc, kq_q)[0]
-                            if use_trans else g_face)
+                        if use_trans:
+                            g_face_lu, _ = _gram_subtiled_program(
+                                mesh, left, right, n_log, n_pad, ns, ridge, transposed=False)(x_loc, kq_q)
+                        else:
+                            g_face_lu = g_face
+                            g_face = None
                         lu_plan = linalg_plan("solve_lu", mesh, backend=setup["provider"], n=n_pad,
                                               batched_route="auto", budget_bytes=setup["room"])
-                        z_face = lu_plan.batched(g_face_lu, to_face(r2_loc))
+                        a_face = lu_plan.batched(_copy_face(mesh)(g_face_lu) if grad else g_face_lu, to_face(b_loc))
+                        a_loc = from_face(a_face)
+                        _safe_delete_arr(a_face)
+                        a_face = None
+                        if not grad:
+                            _safe_delete_arr(g_face_lu)
+                            g_face_lu = None
+                        L_q = ("lu_fallback", lu_plan, g_face_lu if grad else None)
+
+                ta, res_v, res_x, aa_sum, r2_loc, rel_res = progs["after_a"](x_loc, a_loc, b_loc, kq_q, coup_q, lam_q)
+                rel_f = float(rel_res.addressable_data(0))
+                pcg["max_rel_res"] = max(pcg["max_rel_res"], rel_f)
+                if not np.isfinite(rel_f) or rel_f > 1e-4:
+                    # Residual guard (T3): refuse corrupted potrs output rather than silently returning bad J
+                    raise ValueError(
+                        f"GATE refine_face_value: got solve residual {rel_f:.3e} for q={q} on the 'mesh' Cholesky route; "
+                        "want <= 1e-4; why: distributed potrs residual exceeded guard; fix: inspect conditioning or use LU")
+
+                j_v_acc += 2.0 * float(t["wv_h"][q]) * float(res_v.addressable_data(0))
+                j_x_acc += 2.0 * float(t["wx_h"][q]) * float(res_x.addressable_data(0))
+                _safe_delete_arr(b_loc)
+                b_loc = None
+
+                if grad:
+                    if isinstance(L_q, tuple) and L_q[0] == "lu_fallback":
+                        z_face = L_q[1].batched(L_q[2], to_face(r2_loc))
                         z_loc = from_face(z_face)
-                        z_face.delete()
-                        if not g_face_lu.is_deleted():
-                            g_face_lu.delete()
-            else:
-                z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk)
-                z_loc = from_face(z_face)
-                z_face.delete()
+                        _safe_delete_arr(z_face)
+                        z_face = None
+                    elif used_pcg and disp > 0.0:
+                        def _mv_z(v):
+                            return progs["matvec"](x_loc, v, kq_q, lam_q)
 
-            tz, rel_z = progs["after_z"](x_loc, z_loc, r2_loc, kq_q, lam_q)
-            rel_zf = float(rel_z.addressable_data(0))
-            pcg["max_rel_res"] = max(pcg["max_rel_res"], rel_zf)
-            if not np.isfinite(rel_zf) or rel_zf > 1e-4:
-                tz.delete()
-                raise ValueError(
-                    f"GATE refine_face_value: got adjoint solve residual {rel_zf:.3e} for q={q} on the 'mesh' Cholesky route; "
-                    "want <= 1e-4; why: distributed adjoint solve residual exceeded guard; fix: inspect conditioning or use LU")
+                        def _pre_z(r):
+                            return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk))
 
-            if pcg_on:
-                old_a = pcg["a_prev"].get((coup_id, q))
-                if old_a is not None and old_a is not a_loc and not old_a.is_deleted():
-                    old_a.delete()
-                old_z = pcg["z_prev"].get((coup_id, q))
-                if old_z is not None and old_z is not z_loc and not old_z.is_deleted():
-                    old_z.delete()
-                pcg["a_prev"][(coup_id, q)] = a_loc
-                pcg["z_prev"][(coup_id, q)] = z_loc
+                        z0 = pcg["z_prev"].get((coup_id, q))
+                        z_try, ok_z, it_z, _ = _batched_pcg_solve(_mv_z, _pre_z, r2_loc, z0, mesh)
+                        pcg["pcg_iters"] += it_z
+                        if ok_z:
+                            z_loc = z_try
+                        else:
+                            # Refresh L_q on the fly for z if PCG stalled (with LU fallback safety)
+                            if z_try is not z0:
+                                _safe_delete_arr(z_try)
+                            _safe_delete_arr(L_q)
+                            L_q = None
+                            g_face, _ = gram_1q(x_loc, kq_q)
+                            try:
+                                L_q, _ = cholesky_factor(g_face, mesh=mesh, backend=chol_bk, transposed=use_trans)
+                                z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk)
+                                z_loc = from_face(z_face)
+                                _safe_delete_arr(z_face)
+                                z_face = None
+                                if not (_is_finite_L(L_q) and _is_finite_v(z_loc)):
+                                    raise ValueError("Cholesky factor/solve output is not positive definite (non-finite)")
+                                if not use_trans:
+                                    _safe_delete_arr(g_face)
+                                    g_face = None
+                                if pcg_on and max_cached_q > 0 and (q in pcg["L_host"] or len(pcg["L_host"]) < max_cached_q):
+                                    pcg["L_host"].pop(q, None)
+                                    pcg["L_host"][q] = _stage_L_to_host(L_q, mesh)
+                                    pcg["u_ref"][q] = u_host.copy()
+                                pcg["refreshes"] += 1
+                            except (ValueError, RuntimeError) as err:
+                                if "not positive definite" not in str(err).lower():
+                                    raise
+                                _safe_delete_arr(z_face)
+                                z_face = None
+                                _safe_delete_arr(z_loc)
+                                z_loc = None
+                                _safe_delete_arr(L_q)
+                                L_q = None
+                                pcg["L_host"].pop(q, None)
+                                pcg["u_ref"].pop(q, None)
+                                if use_trans:
+                                    g_face_lu, _ = _gram_subtiled_program(
+                                        mesh, left, right, n_log, n_pad, ns, ridge, transposed=False)(x_loc, kq_q)
+                                else:
+                                    g_face_lu = g_face
+                                    g_face = None
+                                lu_plan = linalg_plan("solve_lu", mesh, backend=setup["provider"], n=n_pad,
+                                                      batched_route="auto", budget_bytes=setup["room"])
+                                z_face = lu_plan.batched(g_face_lu, to_face(r2_loc))
+                                z_loc = from_face(z_face)
+                                _safe_delete_arr(z_face)
+                                z_face = None
+                                _safe_delete_arr(g_face_lu)
+                                g_face_lu = None
+                    else:
+                        z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk)
+                        z_loc = from_face(z_face)
+                        _safe_delete_arr(z_face)
+                        z_face = None
 
-            wv_d = device_put_process_local(np.asarray(t["wv_h"][q], dtype=np.float64), rep)
-            wx_d = device_put_process_local(np.asarray(t["wx_h"][q], dtype=np.float64), rep)
-            gx_part = progs["grad_q"](x_loc, a_loc, z_loc, ta, tz, kq_q, coup_q, wv_d, wx_d, aa_sum)
-            tz.delete()
-            gx_new = gx_loc + gx_part
-            gx_loc.delete()
-            gx_part.delete()
-            gx_loc = gx_new
-            if not pcg_on:
-                a_loc.delete()
-                z_loc.delete()
-        else:
-            if a_loc is pcg["a_prev"].get((coup_id, q)):
-                a_loc = col_ops["copy"](a_loc)
-            a_sharded_list.append(a_loc)
+                    tz, rel_z = progs["after_z"](x_loc, z_loc, r2_loc, kq_q, lam_q)
+                    rel_zf = float(rel_z.addressable_data(0))
+                    pcg["max_rel_res"] = max(pcg["max_rel_res"], rel_zf)
+                    if not np.isfinite(rel_zf) or rel_zf > 1e-4:
+                        raise ValueError(
+                            f"GATE refine_face_value: got adjoint solve residual {rel_zf:.3e} for q={q} on the 'mesh' Cholesky route; "
+                            "want <= 1e-4; why: distributed adjoint solve residual exceeded guard; fix: inspect conditioning or use LU")
 
-        r2_loc.delete()
-        ta.delete()
-        coup_q.delete()
-        kq_q.delete()
-        lam_q.delete()
-        if L_q is not None:
-            if isinstance(L_q, tuple) and L_q[0] == "lu_fallback":
-                if L_q[2] is not None and not L_q[2].is_deleted():
-                    L_q[2].delete()
-            else:
-                L_raw = L_q.raw if hasattr(L_q, "raw") else L_q
-                if not L_raw.is_deleted():
-                    L_raw.delete()
+                    if pcg_on:
+                        old_a = pcg["a_prev"].get((coup_id, q))
+                        if old_a is not None and old_a is not a_loc:
+                            _safe_delete_arr(old_a)
+                        old_z = pcg["z_prev"].get((coup_id, q))
+                        if old_z is not None and old_z is not z_loc:
+                            _safe_delete_arr(old_z)
+                        pcg["a_prev"][(coup_id, q)] = a_loc
+                        pcg["z_prev"][(coup_id, q)] = z_loc
+                        a_retained = True
+                        z_retained = True
+
+                    wv_d = device_put_process_local(np.asarray(t["wv_h"][q], dtype=np.float64), rep)
+                    wx_d = device_put_process_local(np.asarray(t["wx_h"][q], dtype=np.float64), rep)
+                    gx_part = progs["grad_q"](x_loc, a_loc, z_loc, ta, tz, kq_q, coup_q, wv_d, wx_d, aa_sum)
+                    _safe_delete_arr(tz)
+                    tz = None
+                    gx_new = gx_loc + gx_part
+                    _safe_delete_arr(gx_loc)
+                    _safe_delete_arr(gx_part)
+                    gx_part = None
+                    gx_loc = gx_new
+                else:
+                    if a_loc is pcg["a_prev"].get((coup_id, q)):
+                        a_loc = col_ops["copy"](a_loc)
+                    a_sharded_list.append(a_loc)
+                    a_retained = True
+            finally:
+                for _buf in (
+                    a_face, z_face, g_face, g_face_lu,
+                    b_loc, r2_loc, ta, tz,
+                    res_v, res_x, aa_sum, rel_res, rel_z,
+                    wv_d, wx_d, gx_part,
+                    coup_q, kq_q, lam_q, L_q,
+                ):
+                    _safe_delete_arr(_buf)
+                if not a_retained and a_loc is not None and a_loc is not pcg["a_prev"].get((coup_id, q)):
+                    _safe_delete_arr(a_loc)
+                if not z_retained and z_loc is not None and z_loc is not pcg["z_prev"].get((coup_id, q)):
+                    _safe_delete_arr(z_loc)
+    except Exception:
+        _safe_delete_arr(gx_loc)
+        if a_sharded_list is not None:
+            cached_a = tuple(pcg["a_prev"].values())
+            for _a in a_sharded_list:
+                if _a is not None and all(_a is not _ca for _ca in cached_a):
+                    _safe_delete_arr(_a)
+        raise
 
     _STATE["last_route"] = ("mesh", True)
     _STATE["last_mesh"] = dict(
-        provider=setup["provider"], algo="cholesky", width=1, groups=n_q,
+        provider=chol_bk, algo="cholesky", width=1, groups=n_q,
         room=setup["room"], workspace=setup["workspace"],
         pcg_hits=pcg["hits"], pcg_refreshes=pcg["refreshes"],
         pcg_iters=pcg["pcg_iters"], max_rel_res=pcg["max_rel_res"],

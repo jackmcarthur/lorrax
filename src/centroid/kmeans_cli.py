@@ -831,8 +831,16 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     stages = stages if stages is not None else _NoStages()
 
     mode = getattr(args, "refine", "none")
+    # At P > 1, dist.build_mesh(n_rtot) never shrinks below the run's 2-D mesh,
+    # so pass RUNTIME.mesh (owned by initialize_communicator_stack) directly into
+    # WfnLoader: header metadata is then read ONCE on rank 0 and broadcast via
+    # rank0_read_payload instead of triggering an all-rank serial h5py MDS storm.
+    init_mesh = (
+        RUNTIME.mesh if RUNTIME is not None
+        else dist.resolve_mesh(axis_names=dist.MESH_AXES)
+    ) if dist.process_count() > 1 else None
     with timing.section("setup.wfn_io"):
-        wfn = WfnLoader(wfn_path)
+        wfn = WfnLoader(wfn_path, mesh=init_mesh)
         sym = wfn.symmetry()
 
     fft_grid = tuple(int(x) for x in wfn.fft_grid)
@@ -842,14 +850,12 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     log.debug(f"WFN FFT-grid shape: {fft_grid}")
     log.debug(f"Lattice lengths: {np.linalg.norm(avec_ang, axis=1)} Å")
 
-    mesh = dist.build_mesh(n_rtot)
+    mesh = init_mesh if init_mesh is not None else dist.build_mesh(n_rtot)
     mesh_axis = dist.MESH_AXES
 
-    # The loader was necessarily built mesh-less (the mesh is sized from
-    # the FFT grid the file declares), which at P>1 pinned it to the
-    # per-rank eager h5py read (scorecard BD.2).  Late-bind the mesh so
-    # backend=auto can pick the collective phdf5 route for the ψ loads
-    # (prune / rank gate / weight), as htransform already does.
+    # At P == 1 (where build_mesh may pick a single-device mesh below the
+    # latency floor), late-bind the chosen mesh onto the loader now.  At P > 1,
+    # WfnLoader already received the run's 2-D mesh above (adopt_mesh is a no-op).
     wfn.adopt_mesh(mesh)
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)

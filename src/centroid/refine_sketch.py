@@ -50,6 +50,7 @@ KEEP_HOST_BYTES = 16 << 30      # replicated host cap; above it ChunkMixer switc
 KEEP_DEVICE_BYTES = 12 << 30    # one k chunk of them on a device during the sweep (three arrays, ChunkMixer)
 _ROW_TILE_BYTES = 256 << 20     # max row-tile partial buffer in sharded ChunkMixer (<= 256 MiB)
 _APPLY_CHUNK_BYTES = 256 << 20  # max band-chunk pushed to device in apply_sketch (<= 256 MiB PJRT)
+_HOST_STAGE_BYTES = 256 << 20   # max H2D/D2H strip transfer chunk (<= 512 MiB PJRT pinned ceiling)
 
 _PROGRAMS: dict = {}
 
@@ -286,6 +287,7 @@ def apply_sketch(psi_k, blocks, *, on_device: bool = False) -> np.ndarray:
                 x_d = device_put_process_local(
                     np.ascontiguousarray(psi_k[lo + b0:lo + b1], dtype=np.complex128).reshape(b1 - b0, ns * ng), sh)
                 part_d = m_d @ x_d
+                jax.block_until_ready(part_d)
                 acc += np.asarray(part_d)
                 m_d.delete()
                 x_d.delete()
@@ -542,6 +544,21 @@ def _grid_slot_update_program(dev):
     return _PROGRAMS[key]
 
 
+def _row_slab_slice_program(dev, slice_rows: int):
+    """Fixed-shape ``lax.dynamic_slice`` along axis 1 for D2H staging of sharded carried rows (1 compile)."""
+    sr = int(slice_rows)
+    key = ("row_slab_slice", id(dev), sr)
+    if key not in _PROGRAMS:
+        import jax
+        from jax import lax
+
+        def _refine_slice_row_slab(src, r0):
+            return lax.dynamic_slice(src, (0, r0, 0, 0), (src.shape[0], sr, src.shape[2], src.shape[3]))
+
+        _PROGRAMS[key] = jax.jit(_refine_slice_row_slab)
+    return _PROGRAMS[key]
+
+
 def _k_band_update_mesh(mesh):
     """Lockstep donated ``shard_map`` slice update into ``psi_d (nk_pad, nb, n_s, n_g)`` sharded ``P(axes)``."""
     key = ("k_band_upd_mesh", mesh)
@@ -694,7 +711,7 @@ class ShardedCarriedBands:
         by_dev = NamedSharding(self.mesh, P(tuple(self.mesh.axis_names)))
         psum_fn = _psum_row_slab_program(self.mesh)
         flat_devs = list(self.mesh.devices.flat)
-        b_step = max(1, min(count, int((256 << 20) // max(1, self.n_s * self.n_g * 16))))
+        b_step = max(1, min(count, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
         out = np.empty((count, self.n_s, self.n_g), dtype=np.complex128)
         k_data = self.local_data[k]
         for b0 in range(r0, r1, b_step):
@@ -721,10 +738,13 @@ class ShardedCarriedBands:
                         vals = k_data[src_idx]
                         sc_h = sc_b[hit]
                         buf[0, hit] = vals * sc_h[:, None, None] if np.any(sc_h != 1.0) else vals
-                dev_shards.append(device_put_process_local(buf, SingleDeviceSharding(dev)))
+                sh_d = device_put_process_local(buf, SingleDeviceSharding(dev))
+                jax.block_until_ready(sh_d)
+                dev_shards.append(sh_d)
             arr = jax.make_array_from_single_device_arrays((self.n_dev, m, self.n_s, self.n_g), by_dev, dev_shards)
             del dev_shards
             rep = psum_fn(arr)
+            jax.block_until_ready(rep)
             arr.delete()
             out[b0 - r0:b1 - r0] = np.asarray(rep.addressable_data(0))
             rep.delete()
@@ -809,7 +829,7 @@ class ShardedCarriedBands:
             dev_ranges.append((dev, k0, k1))
 
         upd_fn = _k_band_update_mesh(mesh)
-        b_step = max(1, min(nb, int((256 << 20) // max(1, self.n_s * self.n_g * 16))))
+        b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
 
         # Strict lockstep loop over ALL k and ALL band chunks across every process (1x HBM, compile-agreed)!
         for pos in range(nk):
@@ -831,27 +851,31 @@ class ShardedCarriedBands:
                 for dev, k0, k1 in dev_ranges:
                     sd = SingleDeviceSharding(dev)
                     if k0 <= pos < k1:
-                        ch_shards.append(device_put_process_local(chunk_c, sd))
+                        sh_d = device_put_process_local(chunk_c, sd)
                     else:
                         if zeros_c is None:
                             zeros_c = np.zeros((1, m, self.n_s, self.n_g), dtype=np.complex128)
-                        ch_shards.append(device_put_process_local(zeros_c, sd))
+                        sh_d = device_put_process_local(zeros_c, sd)
+                    jax.block_until_ready(sh_d)
+                    ch_shards.append(sh_d)
                 del chunk, chunk_c, zeros_c
                 ch_arr = jax.make_array_from_single_device_arrays(
                     (n_dev, m, self.n_s, self.n_g), by_k, ch_shards)
                 del ch_shards
-                psi_d = upd_fn(
-                    psi_d, ch_arr,
-                    device_put_process_local(np.int32(pos), rep),
-                    device_put_process_local(np.int32(b0 - r0), rep),
-                )
+                pos_d = device_put_process_local(np.int32(pos), rep)
+                b0_d = device_put_process_local(np.int32(b0 - r0), rep)
+                psi_d = upd_fn(psi_d, ch_arr, pos_d, b0_d)
+                jax.block_until_ready(psi_d)
                 ch_arr.delete()
+                pos_d.delete()
+                b0_d.delete()
 
         return psi_d
 
     def to_replicated_device(self, k_slots, k_is_conj, k_src_full, k_dst_full, miller, live, kpts,
                              r0: int, r1: int, mesh, *, force_collective: bool = False):
         """Lockstep build of ``(nk, r1 - r0, n_s, n_g)`` replicated ``P()`` across ``mesh``."""
+        import jax
         import jax.numpy as jnp
         from jax.sharding import NamedSharding, PartitionSpec as P
         from common.collectives import device_put_process_local
@@ -860,7 +884,7 @@ class ShardedCarriedBands:
         nb = r1 - r0
         nk = len(k_slots)
         rep = NamedSharding(mesh, P())
-        b_step = max(1, min(nb, int((256 << 20) // max(1, self.n_s * self.n_g * 16))))
+        b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
         k_devs = []
         for pos in range(nk):
             sl = int(k_slots[pos])
@@ -874,7 +898,9 @@ class ShardedCarriedBands:
                 if is_c and miller is not None and live is not None:
                     chunk = apply_trs_G(chunk, miller[k_src], live[k_src], kpts[k_src],
                                         miller[k_dst], live[k_dst], kpts[k_dst])
-                sub.append(device_put_process_local(np.ascontiguousarray(chunk, dtype=np.complex128), rep))
+                d_chunk = device_put_process_local(np.ascontiguousarray(chunk, dtype=np.complex128), rep)
+                jax.block_until_ready(d_chunk)
+                sub.append(d_chunk)
                 del chunk
             if len(sub) == 1:
                 k_devs.append(sub[0])
@@ -909,7 +935,7 @@ class ShardedCarriedBands:
             dev_g_ranges.append((dev, g0, g1))
 
         dev_k_parts: dict = {(dev, pos): [] for dev, _, _ in dev_g_ranges for pos in range(nk)}
-        b_step = max(1, min(nb, int((256 << 20) // max(1, self.n_s * self.n_g * 16))))
+        b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
 
         for pos in range(nk):
             sl = int(k_slots[pos])
@@ -925,7 +951,9 @@ class ShardedCarriedBands:
                     else:
                         loc = np.zeros((b1 - b0, self.n_s, g1 - g0), dtype=np.complex128)
                         loc[:, :, :g_hi - g0] = chunk[:, :, g0:g_hi]
-                    dev_k_parts[(dev, pos)].append(device_put_process_local(loc, SingleDeviceSharding(dev)))
+                    loc_d = device_put_process_local(loc, SingleDeviceSharding(dev))
+                    jax.block_until_ready(loc_d)
+                    dev_k_parts[(dev, pos)].append(loc_d)
                 del chunk
 
         shards = []
@@ -976,7 +1004,7 @@ class ShardedCarriedBands:
         ch_step = raw_ch_step
         if ch_step < int(ch_loc):
             cdiv = max(d for d in range(1, ch_step + 1) if int(ch_loc) % d == 0)
-            if cdiv >= max(1, ch_step // 2):
+            if cdiv > 1 and cdiv >= max(1, ch_step // 2):
                 ch_step = cdiv
 
         # Phase A: lockstep host staging of each local device's own (slots_per_dev, ch_loc, n_g) coefficients.
@@ -1040,6 +1068,7 @@ class ShardedCarriedBands:
                             np.ascontiguousarray(raw_d[loc_s, cs0:cs1]),
                             g_k, g_bounds, w=int(w), sigma=float(sigma), beta=beta)
                         piece = upd(piece, part, loc_s, cs0)
+                        jax.block_until_ready(piece)
                         part.delete()
                 shards.append(piece)
             del raw_d, gks_d
@@ -1218,18 +1247,33 @@ class ChunkMixer:
                 self.out = ShardedCarriedBands(
                     loc_arr, n_rows=self.n_rows, rows_per_dev=self.rows_per_dev,
                     mesh=self.mesh, local_ords=self._local_ords)
+            import jax
             shards = cur["acc"].addressable_shards
-            # Stream per-device local shard D2H in <= 512 MiB row slices, matching global ordinal explicitly (P2-4)
+            # Stream per-device local shard D2H in <= 256 MiB fixed-shape row slices (1 compile, PJRT safe)
             ord_to_di = {oi: di for di, oi in enumerate(self._local_ords)}
-            r_slice = max(1, int((256 << 20) // max(1, len(cur["slots"]) * self.n_s * self.n_g * 16)))
+            r_slice = max(1, int(_HOST_STAGE_BYTES // max(1, len(cur["slots"]) * self.n_s * self.n_g * 16)))
             for sh in shards:
                 r_start = 0 if sh.index[1].start is None else int(sh.index[1].start)
                 oi = r_start // self.rows_per_dev
                 di = ord_to_di[oi]
                 dst_off = di * self.rows_per_dev
-                for r0 in range(0, self.rows_per_dev, r_slice):
-                    r1 = min(self.rows_per_dev, r0 + r_slice)
-                    self.out.local_data[cur["slots"], dst_off + r0:dst_off + r1] = np.asarray(sh.data[:, r0:r1])
+                if r_slice >= self.rows_per_dev:
+                    jax.block_until_ready(sh.data)
+                    self.out.local_data[cur["slots"], dst_off:dst_off + self.rows_per_dev] = np.asarray(sh.data)
+                else:
+                    with jax.default_device(sh.device):
+                        slicer = _row_slab_slice_program(sh.device, r_slice)
+                        for r0 in range(0, self.rows_per_dev, r_slice):
+                            r1 = min(self.rows_per_dev, r0 + r_slice)
+                            start = min(r0, self.rows_per_dev - r_slice)
+                            off = r0 - start
+                            sl_d = slicer(sh.data, int(start))
+                            jax.block_until_ready(sl_d)
+                            host_sl = np.asarray(sl_d)
+                            sl_d.delete()
+                            self.out.local_data[
+                                cur["slots"], dst_off + r0:dst_off + r1
+                            ] = host_sl[:, off:off + (r1 - r0)]
             cur["acc"].delete()
         else:
             res = cur["total"](cur["acc"])
@@ -1352,7 +1396,9 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
     for b0 in range(0, n_rows, step):
         b1 = min(n_rows, b0 + step)
         arr = jax.make_array_from_process_local_data(by_k, np.ascontiguousarray(local[:, b0:b1]))
+        jax.block_until_ready(arr)
         rep = everywhere(arr)
+        jax.block_until_ready(rep)
         arr.delete()
         out[:, b0:b1] = np.asarray(rep.addressable_data(0))[:int(n_k)]
         rep.delete()

@@ -168,6 +168,8 @@ __all__ = [
     "VERBOSE_FLAG",
     "VERBOSE_DECK_KEY",
     "DEBUG_PRINT_ENV",
+    "release_stage_caches",
+    "register_stage_cache_hook",
     "finalize_process",
     "run_main_and_finalize",
     "RuntimeStack",
@@ -2819,6 +2821,68 @@ def _enforce_cpu_mpi_thread_multiple(say) -> None:
             "its public MPICH_ASYNC_PROGRESS=1 setting")
     say(f"[runtime] live CPU/MPI thread grant: MPI_THREAD_MULTIPLE "
         f"({provided.value}), queried through {wrapper}.")
+
+
+#: Canonical ``(module_name, hook_name)`` stage-cache clear hooks invoked by
+#: :func:`release_stage_caches`.  Resolved via ``sys.modules`` only so
+#: ``runtime`` (L3) never eagerly imports physics or driver modules.
+_STAGE_CACHE_HOOK_SPECS: tuple[tuple[str, str], ...] = (
+    ("symmetry_maps.unfold_load", "clear_device_load_cache"),
+    ("common.wfn_transforms", "clear_gindex_dev_cache"),
+    ("gw.mpa.sector_sigma", "clear_sector_w_tables"),
+    ("gw.photon_sigma", "clear_photon_class_tables"),
+    ("bandstructure.fh_interp", "clear_node_tables"),
+    ("gw.mpa.sigma", "clear_w_loads"),
+    ("centroid.refine_face", "clear_refine_face_caches"),
+)
+
+_REGISTERED_STAGE_CACHE_HOOKS: dict[str, object] = {}
+
+
+def register_stage_cache_hook(name: str, hook) -> None:
+    """Register a ``clear_*`` callable to be invoked by :func:`release_stage_caches`."""
+    if not callable(hook):
+        raise TypeError(f"register_stage_cache_hook: hook for {name!r} must be callable")
+    _REGISTERED_STAGE_CACHE_HOOKS[str(name)] = hook
+
+
+def release_stage_caches() -> tuple[str, ...]:
+    """Release all loaded module-level device-array stage caches cleanly.
+
+    Uses ``sys.modules`` lookups for canonical module hooks (never eagerly
+    importing unloaded drivers/services) plus any explicitly registered hooks.
+    Returns the tuple of hook names that were invoked.
+    """
+    import sys
+
+    invoked: list[str] = []
+    seen_fns: set[int] = set()
+
+    for mod_name, attr_name in _STAGE_CACHE_HOOK_SPECS:
+        mod = sys.modules.get(mod_name) or sys.modules.get(f"src.{mod_name}")
+        if mod is None:
+            continue
+        fn = getattr(mod, attr_name, None)
+        if not callable(fn) or id(fn) in seen_fns:
+            continue
+        seen_fns.add(id(fn))
+        try:
+            fn()
+            invoked.append(f"{mod_name}.{attr_name}")
+        except ImportError:
+            continue
+
+    for name, fn in list(_REGISTERED_STAGE_CACHE_HOOKS.items()):
+        if not callable(fn) or id(fn) in seen_fns:
+            continue
+        seen_fns.add(id(fn))
+        try:
+            fn()
+            invoked.append(name)
+        except ImportError:
+            continue
+
+    return tuple(invoked)
 
 
 def _enforce_required_ffi(mesh, *, announce: bool = True) -> None:
