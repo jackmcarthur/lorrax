@@ -706,7 +706,13 @@ def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
     kept.drop()
     assert kept.mixer is None and kept.take(blocks=[], bands=kept.bands, seed=3, **geometry)[3] == \
         "they were taken before"
+    # Sharded exact-band deduplication shrinks 50 left + 40 occ -> 52 unique exact bands (222 -> 224 padded vs 260):
     monkeypatch.setattr(refine_sketch, "KEEP_HOST_BYTES", nk * 260 * ns * ng * 16 - 1)
+    dedup_fit = keep(rule)
+    assert dedup_fit is not None and dedup_fit.mixer is not None and dedup_fit.mixer.sharded
+    assert dedup_fit.mixer.host_bytes == nk * 224 * ns * ng * 16
+    dedup_fit.drop()
+    monkeypatch.setattr(refine_sketch, "KEEP_HOST_BYTES", nk * 224 * ns * ng * 16 - 1)
     over = keep(rule)                                                          # above the host allowance: no mixer,
     assert over is not None and over.mixer is None                             # and the reason for the line
     assert over.declined == "they would take 0.0 GiB on the host of every process, above the 0 GiB kept"

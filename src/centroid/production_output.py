@@ -532,6 +532,7 @@ def kmeans_parameter_rows(
     windows=None,
     refine_resolved: str | None = None,
     start_resolved: str | None = None,
+    oversample_resolved: float | None = None,
 ) -> list[ParameterRow]:
     """Compact 3-column PARAMETERS table emitted after WFN & policy resolution."""
     auto = args.n_centroids == AUTO_COUNT or getattr(args, "n_centroids_default", False)
@@ -541,7 +542,12 @@ def kmeans_parameter_rows(
     current = args.density_mode == "current"
     refine_val = str(refine_resolved if refine_resolved is not None else getattr(args, "refine", "none"))
     start_val = str(start_resolved if start_resolved is not None else getattr(args, "start", "auto"))
-    oversample = float(args.oversample)
+    oversample = float(args.oversample if oversample_resolved is None else oversample_resolved)
+    oversample_src = (
+        "auto" if (oversample_resolved is not None and float(oversample_resolved) != float(args.oversample)
+                   and source("--oversample") != "cli")
+        else source("--oversample")
+    )
     rows: list[ParameterRow] = [
         ParameterRow("n_centroids", nc_val, nc_src),
         ParameterRow("density_mode", "current (gamma^i)" if current else "charge (gamma^0)",
@@ -553,7 +559,7 @@ def kmeans_parameter_rows(
         rows.append(ParameterRow(
             "oversample",
             f"{oversample:g} (sketched QRCP)" if oversample > 1.0 else "1 (no prune)",
-            source("--oversample"),
+            oversample_src,
         ))
     if windows is not None:
         win_src = "cli" if args.fit_window is not None else ("deck" if args.input else "default")

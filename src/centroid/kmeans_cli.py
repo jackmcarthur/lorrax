@@ -186,7 +186,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "points with the full band windows. 'pool': k-means "
                         "on an oversampled pool, then the sketched QRCP prune. "
                         "'auto' (default): density with --refine coulomb on "
-                        "the charge channel, pool otherwise.")
+                        "the charge channel for 3D bulk, or unpruned full-window "
+                        "pool (oversample=1) on sys_dim < 3 vacuum cells when "
+                        "the fit window includes unoccupied bands; pool otherwise.")
     p.add_argument("--starts", type=int, default=0, metavar="K",
                    help="Density start with --refine coulomb: k-means seeds "
                         "(seed, seed + 1, ...). Each is refined and scored by "
@@ -500,9 +502,11 @@ BAND_SINK_STAGES = (
 )
 
 
-def _stage_total(args) -> int:
+def _stage_total(args, *, start_resolved: str | None = None, oversample: float | None = None) -> int:
     """``[i/N]`` stages of a run: weight, k-means, the prune of the pool start, the refinement."""
-    return ((3 if _start_mode(args) == "pool" and float(args.oversample) > 1.0 else 2)
+    st = _start_mode(args) if start_resolved is None else str(start_resolved)
+    ov = float(args.oversample) if oversample is None else float(oversample)
+    return ((3 if st == "pool" and ov > 1.0 else 2)
             + (getattr(args, "refine", "none") == "coulomb"))
 
 
@@ -516,13 +520,41 @@ def _points_hint(args, wfn) -> int:
     return int(counted[0].refined) if counted else 0
 
 
-def _start_mode(args) -> str:
-    """``'density'`` or ``'pool'``: the resolved ``--start``."""
+def _resolve_start_and_oversample(args, *, deck=None, windows=None, n_occ: int | None = None,
+                                  oversample_explicit: bool = False) -> tuple[str, float]:
+    """Resolve ``(--start, oversample)`` for this run.
+
+    Explicit ``--start density`` or ``--start pool`` overrides are preserved verbatim.
+    Under ``--start auto`` with ``--refine coulomb`` on the charge channel:
+    * 3D bulk (``sys_dim == 3`` or unknown) uses ``('density', 1.0)``;
+    * low-dimensional cells with vacuum (``sys_dim < 3``: 2D slab, 1D wire, 0D molecule) whose fit window
+      extends into unoccupied bands above ``n_occ`` default to the full-window pair-density start
+      ``('pool', 1.0)`` (unless ``--oversample`` was explicitly set on CLI) so unoccupied vacuum states are
+      sampled without starving the vacuum or paying QRCP prune overhead.
+    """
     start = getattr(args, "start", "auto")
-    if start != "auto":
-        return start
+    if start == "density":
+        return "density", 1.0
+    if start == "pool":
+        return "pool", float(args.oversample)
     refined = getattr(args, "refine", "none") == "coulomb"
-    return "density" if refined and args.density_mode == "scalar" else "pool"
+    if not (refined and args.density_mode == "scalar"):
+        return "pool", float(args.oversample)
+    deck_use = getattr(args, "sigma_deck", None) if deck is None else deck
+    raw_dim = (deck_use or {}).get("sys_dim")
+    sys_dim = None if raw_dim is None else int(raw_dim)
+    has_unoccupied = (
+        windows is not None and n_occ is not None
+        and (int(windows[0][1]) > int(n_occ) or int(windows[1][1]) > int(n_occ))
+    )
+    if sys_dim is not None and sys_dim < 3 and has_unoccupied:
+        return "pool", (float(args.oversample) if oversample_explicit else 1.0)
+    return "density", 1.0
+
+
+def _start_mode(args, *, deck=None, windows=None, n_occ: int | None = None) -> str:
+    """``'density'`` or ``'pool'``: the resolved ``--start``."""
+    return _resolve_start_and_oversample(args, deck=deck, windows=windows, n_occ=n_occ)[0]
 
 
 def _count_rule(args, wfn, densities=None):
@@ -871,10 +903,15 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         args.refine = "coulomb" if ok else "none"
     args.refine_mode, args.refine_reason = mode, reason
     refine = args.refine == "coulomb"
-    density_start = _start_mode(args) == "density"
-    oversample = 1.0 if density_start else float(args.oversample)
+    oversample_explicit = (report is not None and report.flag_source("--oversample") == "cli")
+    start_resolved, oversample = _resolve_start_and_oversample(
+        args, deck=getattr(args, "sigma_deck", None),
+        windows=(prune_left_init, prune_right_init), n_occ=int(n_val),
+        oversample_explicit=oversample_explicit,
+    )
+    density_start = start_resolved == "density"
     if stages.total:
-        stages.total = _stage_total(args)
+        stages.total = _stage_total(args, start_resolved=start_resolved, oversample=oversample)
     if report is not None:
         from common.memory_plan import build_kmeans_memory_plan, device_memory_limits
         deck = getattr(args, "sigma_deck", None) or {}
@@ -884,7 +921,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             n_centroids_resolved=n_est if args.n_centroids == AUTO_COUNT else int(args.n_centroids),
             windows=(prune_left_init, prune_right_init),
             refine_resolved=args.refine,
-            start_resolved="density" if density_start else "pool",
+            start_resolved=start_resolved,
+            oversample_resolved=oversample,
         ))
         from common.input_preflight import InputFileSpec, validate_input_files
         _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
@@ -1040,7 +1078,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     # one inside the refinement loop until the exchange estimate meets the
     # tolerance (or all K are tried for --starts K).
     n_starts, starts_fixed = 1, False
-    if density_start and refine:
+    if refine and (density_start or (int(getattr(args, "starts", 0)) > 0 and oversample <= 1.0)):
         starts_fixed = int(getattr(args, "starts", 0)) > 0
         n_starts = int(getattr(args, "starts", 0)) or (
             FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else MORE_STARTS)
