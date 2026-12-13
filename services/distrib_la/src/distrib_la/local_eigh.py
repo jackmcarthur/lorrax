@@ -70,14 +70,18 @@ failure gates are unchanged. CPU, CUDA, real single matrices and the existing
 small/large-n exclusions retain their previous routes.
 
 A finite single complex128 ROCm matrix that still produces non-finite pairs is
-retried on the SAME reflected matrix by the existing Jacobi eigensolver. The
-device conditional adds no host synchronization. A missing required target
-still refuses; invalid inputs never enter this retry, and failure of both
-solvers remains non-finite. The compiled conditional prices its overlapping
-XLA buffers. Callers add provider scratch separately through the shared
-workspace owner: JAX allocates Jacobi scratch inside its FFI handler.
-Batched callers retain their existing
-result-check and retry policy.
+retried on the SAME reflected matrix by the existing Jacobi eigensolver. On
+CUDA (where ``cusolverDnZheevd`` has been observed returning NaN on 100%-finite
+Hermitian Gram matrices such as 160x160 SVQB panels), any finite 2D or batched
+Hermitian matrix whose primary ``jnp.linalg.eigh`` returns non-finite eigenpairs
+is likewise retried per failed matrix via :func:`eigh_local_jacobi` with a
+one-shot structured warning. The device conditional adds no host synchronization
+on the fast path. A missing required target still refuses; invalid (non-finite)
+inputs never enter this retry, and failure of both solvers remains non-finite.
+The compiled conditional prices its overlapping XLA buffers. Callers add
+provider scratch separately through the shared workspace owner: JAX allocates
+Jacobi scratch inside its FFI handler. ROCm batched callers retain their
+existing result-check and retry policy.
 
 VALID, NOT IDENTICAL.  The batched driver and jaxlib's loop are both backward stable, not
 bitwise equal: on exactly degenerate eigenvalues they return different orthonormal bases of
@@ -96,11 +100,15 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+import logging
 import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+_LOG = logging.getLogger("lorrax.distrib_la")
+_JACOBI_FALLBACK_WARNED: set[tuple[str, str]] = set()
 
 __all__ = ["eigh_local", "EighResult", "COMPLEX_EIGH_ROUTE", "eigh_route",
            "BATCHED_EIGH_ROUTE", "BatchedEighRow", "EighWindow", "batched_eigh_row",
@@ -271,11 +279,107 @@ def _native_batched_eigh(row, a):
     return w, v
 
 
+def _warn_jacobi_fallback_once(leg: str, shape: tuple[int, ...], dtype) -> None:
+    """Emit one structured warning per ``(leg, dtype)`` when Jacobi fallback fires."""
+    dtype_name = np.dtype(dtype).name
+    key = (str(leg), dtype_name)
+    if key in _JACOBI_FALLBACK_WARNED:
+        return
+    _JACOBI_FALLBACK_WARNED.add(key)
+    shape_t = tuple(int(s) for s in shape)
+    _LOG.warning(
+        f"local_eigh[{leg}]: primary eigensolver returned non-finite eigenpairs on a "
+        f"finite Hermitian matrix (shape={shape_t}, dtype={dtype_name}); "
+        f"retried via eigh_local_jacobi",
+        extra={"lorrax": {
+            "id": "local_eigh_jacobi_fallback",
+            "found": ("eigh_local", f"non-finite output on finite {dtype_name} {shape_t} ({leg})"),
+            "needs": "finite Hermitian eigenpairs (retried automatically via eigh_local_jacobi)",
+        }},
+    )
+
+
+def _jacobi_repair_batch(b, w, v, need_retry):
+    """Repair ONLY the failed matrices in a batched stack via :func:`eigh_local_jacobi`."""
+    n = int(b.shape[-1])
+    batch_shape = b.shape[:-2]
+    b_flat = b.reshape((-1, n, n))
+    w_flat = w.reshape((-1, n))
+    v_flat = v.reshape((-1, n, n))
+    r_flat = need_retry.reshape((-1,))
+
+    def _row(args):
+        mat, val, vec, do_retry = args
+        return jax.lax.cond(
+            do_retry,
+            lambda _: tuple(eigh_local_jacobi(mat)),
+            lambda _: (val, vec),
+            operand=None,
+        )
+
+    w_rep, v_rep = jax.lax.map(_row, (b_flat, w_flat, v_flat, r_flat))
+    return w_rep.reshape(batch_shape + (n,)), v_rep.reshape(batch_shape + (n, n))
+
+
+def _retry_nonfinite_with_jacobi(b, w, v, *, leg: str | None):
+    """Retry finite Hermitian matrices whose GPU eigensolve returned non-finite pairs.
+
+    CUDA retries any 2D or batched inexact Hermitian stack (re-solving only the
+    failed slice(s) in a batch) and logs a one-shot structured warning. ROCm
+    retains its measured single-matrix complex128 retry without injecting a host
+    callback into traced graphs (preserving JAX 0.9.1 persistent compile cache).
+    Non-finite inputs never trigger a retry and remain non-finite.
+    """
+    if leg == "ROCM":
+        if b.ndim != 2 or b.dtype != jnp.complex128:
+            return w, v
+    elif leg == "CUDA":
+        if b.ndim < 2 or b.shape[-1] == 0 or not jnp.issubdtype(b.dtype, jnp.inexact):
+            return w, v
+    else:
+        return w, v
+    if b.ndim > 2 and math.prod(b.shape[:-2]) == 0:
+        return w, v
+
+    a_fin = jnp.all(jnp.isfinite(b), axis=(-2, -1))
+    out_fin = (jnp.all(jnp.isfinite(w), axis=-1)
+               & jnp.all(jnp.isfinite(v), axis=(-2, -1)))
+    need_retry = a_fin & ~out_fin
+    any_retry = jnp.any(need_retry)
+
+    if not isinstance(any_retry, jax.core.Tracer):
+        if not bool(any_retry):
+            return w, v
+        _warn_jacobi_fallback_once(leg, b.shape, b.dtype)
+        if b.ndim == 2:
+            return tuple(eigh_local_jacobi(b))
+        return _jacobi_repair_batch(b, w, v, need_retry)
+
+    shape_t = tuple(int(s) for s in b.shape)
+    dtype_b = b.dtype
+
+    def _retry(_):
+        if leg == "CUDA":
+            jax.debug.callback(
+                lambda flag, _leg=leg, _sh=shape_t, _dt=dtype_b: (
+                    _warn_jacobi_fallback_once(_leg, _sh, _dt)
+                    if bool(np.asarray(flag).any()) else None
+                ),
+                any_retry,
+            )
+        if b.ndim == 2:
+            return tuple(eigh_local_jacobi(b))
+        return _jacobi_repair_batch(b, w, v, need_retry)
+
+    return jax.lax.cond(any_retry, _retry, lambda _: (w, v), operand=None)
+
+
 def _solve(b):
     """The solve of a full Hermitian stack: the leg's batched target where its row covers the
-    stack, else ``jnp.linalg.eigh``. A finite single complex128 ROCm matrix whose
-    preferred solver returns non-finite pairs is retried by the existing
-    Jacobi owner on this SAME matrix. Both failures remain non-finite."""
+    stack, else ``jnp.linalg.eigh``. A finite Hermitian matrix whose preferred GPU
+    solver returns non-finite pairs is retried by the existing Jacobi owner on
+    this SAME matrix (CUDA: 2D or batched; ROCm: single complex128). Both
+    failures remain non-finite."""
     row = batched_eigh_row(b.shape, b.dtype)
     if row is None:
         result = jnp.linalg.eigh(b)
@@ -284,14 +388,8 @@ def _solve(b):
         result = w[0], v[0]
     else:
         return _native_batched_eigh(row, b)
-    if (b.ndim != 2 or b.dtype != jnp.complex128
-            or _process_leg_key() != "ROCM"):
-        return result
     w, v = result
-    retry = (jnp.all(jnp.isfinite(b))
-             & ~(jnp.all(jnp.isfinite(w)) & jnp.all(jnp.isfinite(v))))
-    return jax.lax.cond(retry, lambda _: tuple(eigh_local_jacobi(b)),
-                        lambda _: (w, v), operand=None)
+    return _retry_nonfinite_with_jacobi(b, w, v, leg=_process_leg_key())
 
 
 def _full(a, UPLO, symmetrize_input):
@@ -353,10 +451,18 @@ def eigh_local(a, UPLO=None, symmetrize_input=True):
     """``jnp.linalg.eigh(a, UPLO, symmetrize_input)``: ascending eigenvalues and the
     eigenvector columns, batched over leading axes, driven by the leg's route."""
     a = jnp.asarray(a)
-    route = eigh_route(a.dtype)
-    row = None if route is not None else batched_eigh_row(a.shape, a.dtype)
+    leg = _process_leg_key()
+    route = eigh_route(a.dtype, leg)
+    row = None if route is not None else batched_eigh_row(a.shape, a.dtype, leg)
     if route is None and row is None:
-        return jnp.linalg.eigh(a, UPLO=UPLO, symmetrize_input=symmetrize_input)
+        if leg != "CUDA":
+            return jnp.linalg.eigh(a, UPLO=UPLO, symmetrize_input=symmetrize_input)
+        if UPLO not in (None, "L", "U"):
+            raise ValueError(f"UPLO must be 'L' or 'U', got {UPLO!r}")
+        w, v = jnp.linalg.eigh(a, UPLO=UPLO, symmetrize_input=symmetrize_input)
+        full_a = a if symmetrize_input else _full(a, UPLO, False)
+        w, v = _retry_nonfinite_with_jacobi(full_a, w, v, leg=leg)
+        return EighResult(w, v)
     if UPLO not in (None, "L", "U"):
         raise ValueError(f"UPLO must be 'L' or 'U', got {UPLO!r}")
     if route is None:                               # a real stack the batched row covers
