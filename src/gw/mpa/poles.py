@@ -30,6 +30,7 @@ from __future__ import annotations
 import atexit
 import itertools
 import os
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -418,17 +419,50 @@ class _DiskFieldDescriptor:
 
 
 # ---------------------------------------------------------------------------
-# DiskPoleStore — writable/mutable SlabIO pole scratch store (screening -> PPM)
+# DiskPoleStore — writable/mutable POSIX/SlabIO pole scratch store (screening -> PPM)
 # ---------------------------------------------------------------------------
 
+
+class _PosixPoleIO:
+    """Lightweight rank-local POSIX fd handle for contiguous ``DiskPoleStore`` datasets."""
+
+    def __init__(self, fd: int, mode: str, offsets: dict[str, int]) -> None:
+        self.fd: int | None = int(fd)
+        self.mode = str(mode)
+        self.offsets = dict(offsets)
+
+    def fsync(self) -> None:
+        if self.fd is not None and self.mode != "r":
+            os.fsync(self.fd)
+
+    def close(self) -> None:
+        fd = self.fd
+        self.fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 class DiskPoleStore:
-    """Scratch ``SlabIO`` store holding raw/finalized GN/HL-PPM or MPA poles on disk (0 B host RAM).
+    """Scratch POSIX / ``SlabIO`` store holding raw/finalized GN/HL-PPM or MPA poles on disk.
 
     Datasets (all rank-local contiguous, native ``phdf5`` dtypes only):
       * ``Omega``: ``(n_p, n_q, P, ml, nl)`` (``float64`` or ``complex128``)
       * ``B``: ``(n_p, n_q, P, ml, nl)`` (``complex128``)
       * ``B_odd`` (if ``ordered``): ``(n_p, n_q, P, ml, nl)`` (``complex128``)
       * ``valid_mask_bits`` (if ``has_valid``): ``(n_q, P, ml, ceil(nl/32))`` (``int32``)
+
+    When ``use_posix`` is enabled (default ``None`` = auto when native byteorder
+    and host headroom suffices), pre-allocates contiguous HDF5 datasets on rank 0
+    with ``ALLOC_TIME_EARLY`` + ``FILL_TIME_NEVER`` and writes each rank's
+    disjoint byte block asynchronously on a ``max_workers=1`` background thread
+    using pure POSIX ``os.pwritev``/``os.pwrite`` (ZERO MPI / HDF5 / JAX / NCCL
+    on the worker thread), overlapping ``q`` writes behind ``q + 1`` probe Dyson
+    while keeping the file 100% standard contiguous HDF5 readable by both POSIX
+    ``os.preadv`` and ``SlabIO``.  Automatically falls back to ``SlabIO`` when
+    ``use_posix=False``, host RAM headroom is tight, or datasets are non-contiguous.
     """
 
     def __init__(
@@ -445,6 +479,8 @@ class DiskPoleStore:
         owned: bool = True,
         write_strip_cap_bytes: int = _WRITE_STRIP_CAP_BYTES,
         read_strip_cap_bytes: int = _READ_STRIP_CAP_BYTES,
+        use_posix: bool | None = None,
+        host_avail_bytes: float | None = None,
     ) -> None:
         px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         if int(n_mu_pad) % px != 0 or int(n_mu_pad) % py != 0:
@@ -473,11 +509,263 @@ class DiskPoleStore:
         self.sharding_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
         self.sharding_rank_5d = NamedSharding(mesh_xy, P(None, None, ("x", "y"), None, None))
         self.sharding_rank_4d = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+        self._use_posix: bool | None = None if use_posix is None else bool(use_posix)
+        self._host_avail_bytes: float | None = (
+            None if host_avail_bytes is None else float(host_avail_bytes)
+        )
+        idx_map = self.sharding_rank_5d.addressable_devices_indices_map(
+            (1, 1, self.world, self.ml, self.nl)
+        )
+        ordered_devs = _coll._ordered_local_devices(self.sharding_rank_5d, list(idx_map.keys()))
+        self._local_dev_ranks: list[tuple[object, int]] = [
+            (dev, int(idx_map[dev][2].start or 0)) for dev in ordered_devs
+        ]
+        per_dev_1q = (
+            self.ml * self.nl * (
+                int(self.omega_dtype.itemsize)
+                + int(self.b_dtype.itemsize) * (2 if self.ordered else 1)
+            )
+            + (self.ml * self.n_words * 4 if self.has_valid else 0)
+        )
+        self._stage_1q_bytes: int = len(self._local_dev_ranks) * per_dev_1q
         self._io = None
         self._io_mode: str | None = None
+        self._posix_offsets: dict[str, int] | None = None
+        self._posix_fd: int | None = None
+        self._posix_executor: ThreadPoolExecutor | None = None
+        self._posix_pending_fut = None
+        self._posix_bufs: dict[str, dict] | None = None
+        self._posix_write_active: bool = False
         self._released = False
         if self.owned:
             _register_scratch_path(self.path)
+
+    @property
+    def posix_write_active(self) -> bool:
+        """True while the pure-POSIX async background writer is open."""
+        return bool(self._posix_write_active)
+
+    @property
+    def posix_offsets(self) -> dict[str, int] | None:
+        """Cached contiguous HDF5 dataset byte offsets when POSIX I/O is active."""
+        return None if self._posix_offsets is None else dict(self._posix_offsets)
+
+    def _dataset_specs(self) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
+        ds_shape = (self.n_p, self.n_q, self.world, self.ml, self.nl)
+        specs: dict[str, tuple[tuple[int, ...], np.dtype]] = {
+            "Omega": (ds_shape, self.omega_dtype),
+            "B": (ds_shape, self.b_dtype),
+        }
+        if self.ordered:
+            specs["B_odd"] = (ds_shape, self.b_dtype)
+        if self.has_valid:
+            specs["valid_mask_bits"] = (
+                (self.n_q, self.world, self.ml, self.n_words),
+                np.dtype(np.int32),
+            )
+        return specs
+
+    def _posix_row_offset(
+        self,
+        offsets: dict[str, int],
+        name: str,
+        *,
+        p_idx: int,
+        q_idx: int,
+        rank_idx: int,
+        r0: int = 0,
+    ) -> int:
+        if name == "valid_mask_bits":
+            row_bytes = self.n_words * 4
+            tile_bytes = self.ml * row_bytes
+            return (
+                int(offsets[name])
+                + (int(q_idx) * self.world + int(rank_idx)) * tile_bytes
+                + int(r0) * row_bytes
+            )
+        dt = self.omega_dtype if name == "Omega" else self.b_dtype
+        row_bytes = self.nl * int(dt.itemsize)
+        tile_bytes = self.ml * row_bytes
+        return (
+            int(offsets[name])
+            + (((int(p_idx) * self.n_q) + int(q_idx)) * self.world + int(rank_idx)) * tile_bytes
+            + int(r0) * row_bytes
+        )
+
+    def _can_use_posix_write(self) -> bool:
+        from file_io.restart_bundle import _is_native_byteorder
+
+        if self._use_posix is False:
+            return False
+        if not (_is_native_byteorder(self.omega_dtype) and _is_native_byteorder(self.b_dtype)):
+            return False
+        if self._use_posix is True:
+            return True
+        if self._host_avail_bytes is None:
+            return True
+        min_avail = float(
+            np.min(
+                _coll.all_gather_processes(
+                    np.asarray([float(self._host_avail_bytes)], dtype=np.float64)
+                )
+            )
+        )
+        stage_f = float(self._stage_1q_bytes)
+        need_host = max(1.25 * stage_f, stage_f + min(stage_f, 256.0 * 1024 * 1024))
+        return min_avail >= need_host
+
+    def _ensure_posix_1q_bufs(self) -> dict[str, dict]:
+        if self._posix_bufs is not None:
+            return self._posix_bufs
+        bufs: dict[str, dict] = {"Omega": {}, "B": {}}
+        if self.has_valid:
+            bufs["valid_mask_bits"] = {}
+        if self.ordered:
+            bufs["B_odd"] = {}
+        for dev, _ in self._local_dev_ranks:
+            om_b = np.empty((1, self.ml, self.nl), dtype=self.omega_dtype, order="C")
+            _coll._advise_hugepage(om_b)
+            bufs["Omega"][dev] = om_b
+            b_b = np.empty((1, self.ml, self.nl), dtype=self.b_dtype, order="C")
+            _coll._advise_hugepage(b_b)
+            bufs["B"][dev] = b_b
+            if self.has_valid:
+                vm_b = np.empty((self.ml, self.n_words), dtype=np.int32, order="C")
+                bufs["valid_mask_bits"][dev] = vm_b
+            if self.ordered:
+                od_b = np.empty((1, self.ml, self.nl), dtype=self.b_dtype, order="C")
+                _coll._advise_hugepage(od_b)
+                bufs["B_odd"][dev] = od_b
+        self._posix_bufs = bufs
+        return bufs
+
+    def _flush_posix_write(self) -> None:
+        fut = self._posix_pending_fut
+        self._posix_pending_fut = None
+        if fut is not None:
+            fut.result()
+
+    def _teardown_posix_write(self, *, fsync_and_commit: bool, suppress_worker_err: bool) -> None:
+        from file_io.restart_bundle import commit_posix_h5_file
+
+        worker_err = None
+        if self._posix_pending_fut is not None:
+            fut = self._posix_pending_fut
+            self._posix_pending_fut = None
+            try:
+                fut.result()
+            except BaseException as exc:  # noqa: BLE001
+                worker_err = exc
+        if self._posix_executor is not None:
+            ex = self._posix_executor
+            self._posix_executor = None
+            ex.shutdown(wait=True)
+        if self._posix_fd is not None:
+            fd = self._posix_fd
+            self._posix_fd = None
+            try:
+                if fsync_and_commit and worker_err is None:
+                    os.fsync(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._posix_bufs = None
+        was_active = self._posix_write_active
+        self._posix_write_active = False
+        if worker_err is not None and not suppress_worker_err:
+            raise worker_err
+        if fsync_and_commit and was_active and worker_err is None:
+            commit_posix_h5_file(self.path, stage="disk_poles.posix_commit")
+
+    def _pwrite_1q_posix_worker(
+        self,
+        p_idx: int,
+        q_idx: int,
+        write_valid: bool,
+        write_odd: bool,
+    ) -> None:
+        """Pure-host POSIX worker thread: ZERO MPI / HDF5 / JAX / NCCL calls."""
+        from file_io.restart_bundle import _pwrite_exact
+
+        fd = self._posix_fd
+        offsets = self._posix_offsets
+        bufs = self._posix_bufs
+        if fd is None or offsets is None or bufs is None:
+            raise RuntimeError("DiskPoleStore POSIX writer is closed")
+        for dev, rank_idx in self._local_dev_ranks:
+            om_buf = bufs["Omega"][dev]
+            _pwrite_exact(
+                fd,
+                om_buf,
+                self._posix_row_offset(offsets, "Omega", p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx),
+                int(om_buf.nbytes),
+            )
+            b_buf = bufs["B"][dev]
+            _pwrite_exact(
+                fd,
+                b_buf,
+                self._posix_row_offset(offsets, "B", p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx),
+                int(b_buf.nbytes),
+            )
+            if write_valid:
+                vm_buf = bufs["valid_mask_bits"][dev]
+                _pwrite_exact(
+                    fd,
+                    vm_buf,
+                    self._posix_row_offset(
+                        offsets, "valid_mask_bits", p_idx=0, q_idx=q_idx, rank_idx=rank_idx
+                    ),
+                    int(vm_buf.nbytes),
+                )
+            if write_odd:
+                od_buf = bufs["B_odd"][dev]
+                _pwrite_exact(
+                    fd,
+                    od_buf,
+                    self._posix_row_offset(offsets, "B_odd", p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx),
+                    int(od_buf.nbytes),
+                )
+
+    def _stage_1q_field_to_bufs(self, name: str, arr_1q: jax.Array, bufs: dict[str, dict]) -> None:
+        """Stage a 1-q ``P(None, 'x', 'y')`` GPU array into reusable host buffers in ``<= 256 MiB`` strips."""
+        cap = _coll._pinned_burst_cap()
+        strip_cap = _coll._double_buf_strip_cap(cap)
+        dst_map = bufs[name]
+        for sh in arr_1q.addressable_shards:
+            dst = dst_map[sh.device]
+            if int(sh.data.nbytes) > cap:
+                _coll._spill_shard_strip_chunked(
+                    sh.data, strip_cap=strip_cap, min_axis=1, dst=dst,
+                )
+            else:
+                _coll._parallel_copy_2d(dst, np.asarray(sh.data))
+
+    def _stage_1q_valid_mask_to_bufs(self, mask_1q: jax.Array, bufs: dict[str, dict]) -> None:
+        """Strip-stage 1-q bool ``P(None, 'x', 'y')`` mask and bit-pack into ``int32`` host buffers."""
+        dst_map = bufs["valid_mask_bits"]
+        strip_cap = min(64 * 1024 * 1024, _coll._double_buf_strip_cap(_coll._pinned_burst_cap()))
+        for sh in mask_1q.addressable_shards:
+            vm_buf = dst_map[sh.device]
+            data = sh.data
+            if int(data.nbytes) <= strip_cap:
+                raw_2d = np.asarray(data, dtype=np.bool_)[0]
+                vm_buf[:, :] = pack_bool_mask_bits_np(raw_2d)
+            else:
+                row_bytes = max(1, self.nl)
+                sr = max(1, min(self.ml, strip_cap // row_bytes))
+                sched = _coll._strip_schedule(self.ml, sr)
+                for s0, keep_from, dst_start in sched:
+                    sub = _coll._dynamic_slice_dim(data, 1, s0, sr)
+                    try:
+                        raw = np.asarray(sub, dtype=np.bool_)[0]
+                    finally:
+                        _delete_array(sub)
+                    if keep_from > 0:
+                        raw = raw[keep_from:]
+                    out_h = sr - keep_from
+                    vm_buf[dst_start : dst_start + out_h, :] = pack_bool_mask_bits_np(raw)
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -500,14 +788,40 @@ class DiskPoleStore:
         return elems * bpe + valid_b
 
     def open_write(self) -> "DiskPoleStore":
-        """Open the backing ``SlabIO(mode='w')`` handle and pre-create all pole datasets."""
-        from file_io.slab_io import SlabIO
-
+        """Open the backing POSIX early-alloc writer (or ``SlabIO(mode='w')`` fallback) and create datasets."""
         if self._released:
             raise RuntimeError("DiskPoleStore: cannot open after release()")
         if self._io is not None:
             self.close_io()
+        if self._posix_write_active:
+            self._teardown_posix_write(fsync_and_commit=False, suppress_worker_err=True)
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        if self._can_use_posix_write():
+            from file_io.restart_bundle import create_contiguous_datasets_early_alloc
+
+            offsets = create_contiguous_datasets_early_alloc(
+                self.path,
+                self._dataset_specs(),
+                mesh=self.mesh_xy,
+                expected_bytes=self.expected_bytes,
+                mode="w",
+            )
+            fd = os.open(self.path, os.O_RDWR)
+            try:
+                ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lorrax-pole-pwrite")
+            except BaseException:
+                os.close(fd)
+                raise
+            self._posix_offsets = offsets
+            self._posix_fd = fd
+            self._posix_executor = ex
+            self._posix_pending_fut = None
+            self._posix_bufs = None
+            self._posix_write_active = True
+            return self
+
+        from file_io.slab_io import SlabIO
+
         io = SlabIO(
             self.path,
             mode="w",
@@ -533,6 +847,28 @@ class DiskPoleStore:
         self._io_mode = "w"
         return self
 
+    def open_posix_io(self, mode: str = "r") -> _PosixPoleIO | None:
+        """Open a rank-local POSIX fd over contiguous datasets (``None`` triggers ``SlabIO`` fallback)."""
+        if self._released:
+            raise RuntimeError("DiskPoleStore: store was already released")
+        if self._use_posix is False:
+            return None
+        if self._posix_offsets is None:
+            from file_io.restart_bundle import probe_contiguous_nd_datasets
+
+            offsets = probe_contiguous_nd_datasets(
+                self.path,
+                self._dataset_specs(),
+                mesh=self.mesh_xy,
+                require_committed=False,
+            )
+            if offsets is None:
+                return None
+            self._posix_offsets = offsets
+        flags = os.O_RDONLY if mode == "r" else os.O_RDWR
+        fd = os.open(self.path, flags)
+        return _PosixPoleIO(fd=fd, mode=mode, offsets=self._posix_offsets)
+
     def open_io(self, mode: str = "r"):
         """Open (or reuse) a ``SlabIO`` handle in ``'r'`` or ``'a'`` mode."""
         from file_io.slab_io import SlabIO
@@ -556,15 +892,20 @@ class DiskPoleStore:
             io.close()
 
     def finish_writes(self) -> None:
-        """Drain and close the ``mode='w'`` handle so the scratch file is committed."""
+        """Drain, fsync, barrier, and commit writes so the scratch file is readable globally."""
+        if self._posix_write_active:
+            self._teardown_posix_write(fsync_and_commit=True, suppress_worker_err=False)
+            return
         if self._io is not None and self._io_mode in ("w", "a"):
             self._io.sync_writes()
         self.close_io()
 
     def release(self, *, unlink: bool | None = None) -> None:
-        """Close any open ``SlabIO`` handle and unlink the scratch file if owned."""
+        """Close any open POSIX/``SlabIO`` handles and unlink the scratch file if owned."""
         do_unlink = self.owned if unlink is None else bool(unlink)
         try:
+            if self._posix_write_active or self._posix_fd is not None or self._posix_executor is not None:
+                self._teardown_posix_write(fsync_and_commit=False, suppress_worker_err=True)
             self.close_io()
         finally:
             self._released = True
@@ -631,8 +972,46 @@ class DiskPoleStore:
         *,
         p_idx: int = 0,
         delete: bool = True,
+        overlap: bool = True,
     ) -> None:
-        """Stream one ``q`` of ``(o_q, b_q[, g_q][, anti_q])`` directly from GPU to ``SlabIO``."""
+        """Write one ``q`` of ``(o_q, b_q[, g_q][, anti_q])`` via async POSIX pwrite or ``SlabIO``."""
+        if self._posix_write_active:
+            try:
+                self._flush_posix_write()
+                bufs = self._ensure_posix_1q_bufs()
+                self._stage_1q_field_to_bufs("Omega", o_q, bufs)
+                if delete:
+                    _delete_array(o_q)
+                self._stage_1q_field_to_bufs("B", b_q, bufs)
+                if delete:
+                    _delete_array(b_q)
+                write_valid = bool(self.has_valid and g_q is not None)
+                if write_valid:
+                    self._stage_1q_valid_mask_to_bufs(g_q, bufs)
+                    if delete:
+                        _delete_array(g_q)
+                write_odd = bool(self.ordered and anti_q is not None)
+                if write_odd:
+                    self._stage_1q_field_to_bufs("B_odd", anti_q, bufs)
+                    if delete:
+                        _delete_array(anti_q)
+                if self._posix_executor is None:
+                    raise RuntimeError("DiskPoleStore.write_1q: POSIX executor closed")
+                self._posix_pending_fut = self._posix_executor.submit(
+                    self._pwrite_1q_posix_worker,
+                    int(p_idx),
+                    int(q_idx),
+                    write_valid,
+                    write_odd,
+                )
+                if not overlap:
+                    self._flush_posix_write()
+            finally:
+                if delete:
+                    for arr in (o_q, b_q, g_q, anti_q):
+                        _delete_array(arr)
+            return
+
         try:
             self._write_1q_field("Omega", o_q, p_idx=p_idx, q_idx=q_idx)
             if delete:
@@ -661,7 +1040,63 @@ class DiskPoleStore:
         *,
         delete: bool = False,
     ) -> None:
-        """Stream full 4D ``(n_p, n_q, mu_pad, mu_pad)`` GPU arrays in ``<= 64 MiB`` strips."""
+        """Stream full 4D ``(n_p, n_q, mu_pad, mu_pad)`` GPU arrays in bounded strips."""
+        if self._posix_write_active:
+            from file_io.restart_bundle import _pwrite_exact
+
+            self._flush_posix_write()
+            fd = self._posix_fd
+            offsets = self._posix_offsets
+            if fd is None or offsets is None:
+                raise RuntimeError("DiskPoleStore.write_4d_arrays: POSIX writer not open")
+            dev_to_rank = dict(self._local_dev_ranks)
+            rep0 = NamedSharding(self.mesh_xy, P())
+            pairs = [("Omega", Omega_p), ("B", B_p)]
+            if self.ordered and B_odd_p is not None:
+                pairs.append(("B_odd", B_odd_p))
+            try:
+                for name, arr in pairs:
+                    dt = np.dtype(arr.dtype)
+                    sr = max(
+                        1,
+                        min(
+                            self.ml,
+                            self.write_strip_cap_bytes // max(1, self.nl * int(dt.itemsize)),
+                        ),
+                    )
+                    for p_i in range(self.n_p):
+                        p_d = _coll.device_put_process_local_cached(np.int32(p_i), rep0)
+                        for q_i in range(self.n_q):
+                            q_d = _coll.device_put_process_local_cached(np.int32(q_i), rep0)
+                            for r0 in range(0, self.ml, sr):
+                                h = min(sr, self.ml - r0)
+                                prog = _face_4d_strip_to_rank_slab_program(self.mesh_xy, h)
+                                r0_d = _coll.device_put_process_local_cached(np.int32(r0), rep0)
+                                slab = prog(arr, p_d, q_d, r0_d)
+                                try:
+                                    for sh in slab.addressable_shards:
+                                        buf = np.ascontiguousarray(
+                                            np.asarray(sh.data, dtype=dt).reshape(h, self.nl)
+                                        )
+                                        off = self._posix_row_offset(
+                                            offsets,
+                                            name,
+                                            p_idx=p_i,
+                                            q_idx=q_i,
+                                            rank_idx=dev_to_rank[sh.device],
+                                            r0=r0,
+                                        )
+                                        _pwrite_exact(fd, buf, off, int(buf.nbytes))
+                                finally:
+                                    _delete_array(slab)
+                    if delete:
+                        _delete_array(arr)
+            finally:
+                if delete:
+                    for arr in (Omega_p, B_p, B_odd_p):
+                        _delete_array(arr)
+            return
+
         io = self._io
         if io is None or self._io_mode not in ("w", "a"):
             raise RuntimeError("DiskPoleStore.write_4d_arrays: store not open for write")
@@ -701,6 +1136,58 @@ class DiskPoleStore:
                 for arr in (Omega_p, B_p, B_odd_p):
                     _delete_array(arr)
 
+    def read_q_row_strip_posix(
+        self,
+        posix_io: _PosixPoleIO,
+        q_idx: int,
+        r0: int,
+        r1: int,
+        *,
+        fields: Sequence[str] = ("Omega",),
+        p_idx: int = 0,
+        devices: Sequence | None = None,
+    ) -> dict[str, dict | None]:
+        """Read ``[r0:r1, :]`` local NumPy strips directly via pure POSIX ``os.preadv`` (0 GPU bounce)."""
+        from file_io.restart_bundle import _pread_exact
+
+        h = int(r1) - int(r0)
+        fd = posix_io.fd
+        offsets = posix_io.offsets
+        if fd is None:
+            raise RuntimeError("DiskPoleStore.read_q_row_strip_posix: handle closed")
+        dev_ranks = (
+            self._local_dev_ranks
+            if devices is None
+            else [(d, r) for d, r in self._local_dev_ranks if d in devices]
+        )
+        out: dict[str, dict | None] = {}
+        for f in fields:
+            if f == "valid_mask":
+                if not self.has_valid:
+                    out[f] = None
+                    continue
+                dmap: dict = {}
+                for dev, rank_idx in dev_ranks:
+                    w_buf = np.empty((h, self.n_words), dtype=np.int32, order="C")
+                    off = self._posix_row_offset(
+                        offsets, "valid_mask_bits", p_idx=0, q_idx=q_idx, rank_idx=rank_idx, r0=r0
+                    )
+                    _pread_exact(fd, w_buf, off, int(w_buf.nbytes))
+                    dmap[dev] = unpack_bool_mask_bits_np(w_buf, col_start=0, n_cols=self.nl)
+                out[f] = dmap
+            else:
+                dt = self.omega_dtype if f == "Omega" else self.b_dtype
+                dmap = {}
+                for dev, rank_idx in dev_ranks:
+                    buf = np.empty((h, self.nl), dtype=dt, order="C")
+                    off = self._posix_row_offset(
+                        offsets, f, p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx, r0=r0
+                    )
+                    _pread_exact(fd, buf, off, int(buf.nbytes))
+                    dmap[dev] = buf
+                out[f] = dmap
+        return out
+
     def iter_q_row_strips(
         self,
         q_idx: int,
@@ -712,12 +1199,20 @@ class DiskPoleStore:
     ):
         """Yield ``(r0, r1, field_to_dev_map)`` of local NumPy strips ``(h, nl)`` (0 all-gather).
 
-        Each yielded dict maps ``field_name -> {dev: np.ndarray((h, nl))}`` for
-        this process's addressable devices only.  When ``'valid_mask'`` is
-        requested, unpacks ``valid_mask_bits`` to ``bool`` ``(h, nl)``.
+        Uses pure POSIX ``os.preadv`` when ``io`` is a :class:`_PosixPoleIO` (or when
+        ``io is None`` and contiguous offsets are available), falling back seamlessly to
+        ``SlabIO`` otherwise.
         """
         own_io = io is None
-        h_io = self.open_io("r") if own_io else io
+        own_posix = False
+        if own_io:
+            h_io = self.open_posix_io("r")
+            if h_io is not None:
+                own_posix = True
+            else:
+                h_io = self.open_io("r")
+        else:
+            h_io = io
         field_tuple = tuple(fields)
         bpe = 0
         for f in field_tuple:
@@ -732,6 +1227,14 @@ class DiskPoleStore:
         cap = int(self.write_strip_cap_bytes if strip_bytes is None else strip_bytes)
         sr = max(1, min(self.ml, cap // max(1, self.nl * max(1, bpe))))
         try:
+            if isinstance(h_io, _PosixPoleIO):
+                for r0 in range(0, self.ml, sr):
+                    h = min(sr, self.ml - r0)
+                    r1 = r0 + h
+                    yield r0, r1, self.read_q_row_strip_posix(
+                        h_io, q_idx, r0, r1, fields=field_tuple, p_idx=p_idx
+                    )
+                return
             for r0 in range(0, self.ml, sr):
                 h = min(sr, self.ml - r0)
                 r1 = r0 + h
@@ -773,7 +1276,9 @@ class DiskPoleStore:
                             _delete_array(s_arr)
                 yield r0, r1, out
         finally:
-            if own_io:
+            if own_posix:
+                h_io.close()
+            elif own_io:
                 self.close_io()
 
     def write_q_row_strip_np(
@@ -786,10 +1291,40 @@ class DiskPoleStore:
         p_idx: int = 0,
         field_maps: dict[str, dict],
     ) -> None:
-        """Write local NumPy ``{dev: (h, nl)}`` strips back into ``io`` (``mode='a'``/``'w'``)."""
+        """Write local NumPy ``{dev: (h, nl)}`` strips back via POSIX ``os.pwritev`` or ``SlabIO``."""
         h = int(r1) - int(r0)
         if h <= 0:
             return
+        if isinstance(io, _PosixPoleIO) or (io is None and self._posix_write_active):
+            from file_io.restart_bundle import _pwrite_exact
+
+            if isinstance(io, _PosixPoleIO):
+                fd = io.fd
+                offsets = io.offsets
+            else:
+                self._flush_posix_write()
+                fd = self._posix_fd
+                offsets = self._posix_offsets
+            if fd is None or offsets is None:
+                raise RuntimeError("DiskPoleStore.write_q_row_strip_np: POSIX handle closed")
+            dev_to_rank = dict(self._local_dev_ranks)
+            for name, dev_map in field_maps.items():
+                if not dev_map:
+                    continue
+                dt = self.omega_dtype if name == "Omega" else self.b_dtype
+                for dev, arr in dev_map.items():
+                    buf = np.ascontiguousarray(arr, dtype=dt)
+                    off = self._posix_row_offset(
+                        offsets,
+                        name,
+                        p_idx=p_idx,
+                        q_idx=q_idx,
+                        rank_idx=dev_to_rank[dev],
+                        r0=r0,
+                    )
+                    _pwrite_exact(fd, buf, off, int(buf.nbytes))
+            return
+
         local_devs = _coll._ordered_local_devices(
             self.sharding_rank_5d,
             list(next(iter(field_maps.values())).keys()),
@@ -973,7 +1508,8 @@ class DiskPoleStore:
         n_total_q = np.zeros(self.n_q, dtype=np.int64)
         n_invalid_q = np.zeros(self.n_q, dtype=np.int64)
         fields = ("Omega", "valid_mask") if self.has_valid else ("Omega",)
-        io = self.open_io("r")
+        p_io = self.open_posix_io("r")
+        io = p_io if p_io is not None else self.open_io("r")
         try:
             for q in range(self.n_q):
                 for _r0, _r1, strip in self.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
@@ -985,7 +1521,10 @@ class DiskPoleStore:
                         n_total_q[q] += nt_c
                         n_invalid_q[q] += ni_c
         finally:
-            self.close_io()
+            if p_io is not None:
+                p_io.close()
+            else:
+                self.close_io()
         counts_all = _coll.all_gather_processes(np.stack([n_total_q, n_invalid_q], axis=0))
         counts_sum = np.sum(counts_all, axis=0, dtype=np.int64)
         return counts_sum[0], counts_sum[1]
@@ -1762,8 +2301,11 @@ class DiskPoleSource:
 
 
 # ---------------------------------------------------------------------------
-# Streaming 2-pass exact radix tail selection & finalize on DiskPoleStore
+# Streaming exact radix tail selection & finalize on DiskPoleStore
 # ---------------------------------------------------------------------------
+
+_F64_MAX_FINITE_I64 = 0x7FEFFFFFFFFFFFFF
+
 
 def _disk_radix_tail_boundaries(
     store: DiskPoleStore,
@@ -1773,75 +2315,137 @@ def _disk_radix_tail_boundaries(
     workers: int,
     chunk_bytes: int,
     extract_limit: int = 4_000_000,
+    hist16_loc: np.ndarray | None = None,
+    min_key_global: int | None = None,
+    max_key_global: int | None = None,
 ) -> dict:
-    """Bit-exact order-statistic tail boundaries over ``DiskPoleStore`` in <= 2 disk passes.
+    """Bit-exact order-statistic tail boundaries over ``DiskPoleStore`` in <= 1-2 POSIX/SlabIO passes.
 
-    Pass 1 builds a 16-bit top-prefix histogram (``key >> 48``, 65,536 bins = 512 KiB)
-    for positive IEEE-754 ``float64`` keys, narrowing the candidate set to one
-    16-bit exponent+mantissa bucket in a single streaming read.  Pass 2 extracts
-    keys in those target buckets (up to ``extract_limit`` local keys = 32 MB) and
-    resolves the remaining 48 bits in RAM; if a pathological bucket exceeds
-    ``extract_limit`` (e.g. millions of identical ties), falls back cleanly to
-    streaming 8-bit passes so exactness holds unconditionally.
+    When ``hist16_loc`` (precomputed on GPU inside ``_gn_ppm_fit_1q_from_w``) is
+    provided, Pass 1 (reading the entire ``Omega`` + ``valid_mask`` dataset) is
+    SKIPPED completely; Pass 2 then reads via pure POSIX ``os.preadv`` (falling
+    back seamlessly to ``SlabIO`` if non-contiguous) using exact closed ``int64``
+    interval checks without copying ``om_c[elig]``.
     """
+    del workers, chunk_bytes
     nq = int(store.n_q)
     i64_max = int(np.iinfo(np.int64).max)
     fields = ("Omega", "valid_mask") if store.has_valid else ("Omega",)
-    io = store.open_io("r")
+    p_io = store.open_posix_io("r")
+    io = p_io if p_io is not None else store.open_io("r")
     try:
-        # Pass 1: 16-bit top prefix (bits 48..63) + n_valid + min_key + max_key.
-        n_valid_loc = 0
-        min_key_loc = i64_max
-        max_key_loc = 0
-        hist16_loc = np.zeros(65536, dtype=np.int64)
-        for q in range(nq):
-            w_q = int(star_np[q])
-            for _r0, _r1, strip in store.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
-                om_map = strip["Omega"]
-                val_map = strip.get("valid_mask")
-                for dev, om_buf in om_map.items():
-                    om_c = np.asarray(om_buf, dtype=np.float64)
-                    val_c = None if val_map is None else val_map[dev]
-                    elig = (
-                        (val_c & np.isfinite(om_c) & (om_c > 0.0))
-                        if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
-                    )
-                    if not np.any(elig):
-                        continue
-                    k_el = om_c[elig].view(np.int64)
-                    n_valid_loc += int(k_el.size) * w_q
-                    mn = int(k_el.min())
-                    mx = int(k_el.max())
-                    if mn < min_key_loc:
-                        min_key_loc = mn
-                    if mx > max_key_loc:
-                        max_key_loc = mx
-                    hist16_loc += (
-                        np.bincount(k_el >> 48, minlength=65536).astype(np.int64, copy=False) * w_q
-                    )
+        def _scan_min_max_keys() -> tuple[int, int]:
+            mn_l = i64_max
+            mx_l = 0
+            for q in range(nq):
+                for _r0, _r1, strip in store.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
+                    om_map = strip["Omega"]
+                    val_map = strip.get("valid_mask")
+                    for dev, om_buf in om_map.items():
+                        om_c = np.ascontiguousarray(om_buf, dtype=np.float64)
+                        val_c = None if val_map is None else val_map[dev]
+                        k_view = om_c.view(np.int64)
+                        elig = (k_view >= 1) & (k_view <= _F64_MAX_FINITE_I64)
+                        if val_c is not None:
+                            elig &= val_c
+                        if np.any(elig):
+                            mn = int(k_view.min(initial=i64_max, where=elig))
+                            mx = int(k_view.max(initial=0, where=elig))
+                            if mn < mn_l:
+                                mn_l = mn
+                            if mx > mx_l:
+                                mx_l = mx
+            g_mm = _coll.all_gather_processes(np.asarray([mn_l, mx_l], dtype=np.int64))
+            return int(np.min(g_mm[:, 0])), int(np.max(g_mm[:, 1]))
 
-        g_meta = _coll.all_gather_processes(
-            np.asarray([n_valid_loc, min_key_loc, max_key_loc], dtype=np.int64)
-        )
-        n_valid_global = int(np.sum(g_meta[:, 0]))
-        min_key = int(np.min(g_meta[:, 1])) if n_valid_global > 0 else 0
-        max_key = int(np.max(g_meta[:, 2])) if n_valid_global > 0 else 0
-        budget = n_valid_global // int(tail_divisor)
+        if hist16_loc is not None:
+            h16_loc = np.asarray(hist16_loc, dtype=np.int64).reshape(65536)
+            all_h16 = _coll.all_gather_processes(h16_loc)
+            hist16_glob = np.sum(all_h16, axis=0, dtype=np.int64)
+            n_valid_global = int(np.sum(hist16_glob, dtype=np.int64))
+            budget = n_valid_global // int(tail_divisor)
+            if n_valid_global <= 0 or budget <= 0:
+                if n_valid_global > 0:
+                    if min_key_global is None or max_key_global is None:
+                        min_key, max_key = _scan_min_max_keys()
+                    else:
+                        min_key, max_key = int(min_key_global), int(max_key_global)
+                else:
+                    min_key = max_key = 0
+                return dict(
+                    n_valid_global=n_valid_global,
+                    budget=budget,
+                    lower_key=0,
+                    upper_key=0,
+                    use_le=False,
+                    use_ge=False,
+                    min_key=min_key,
+                    max_key=max_key,
+                )
+            min_key = int(min_key_global) if min_key_global is not None else 0
+            max_key = int(max_key_global) if max_key_global is not None else 0
+        else:
+            # Fallback Pass 1: 16-bit top prefix (bits 48..63) + n_valid + min_key + max_key.
+            is_le_host = sys.byteorder == "little"
+            n_valid_loc = 0
+            min_key_loc = i64_max
+            max_key_loc = 0
+            h16_loc = np.zeros(65536, dtype=np.int64)
+            for q in range(nq):
+                w_q = int(star_np[q])
+                for _r0, _r1, strip in store.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
+                    om_map = strip["Omega"]
+                    val_map = strip.get("valid_mask")
+                    for dev, om_buf in om_map.items():
+                        om_c = np.asarray(om_buf, dtype=np.float64)
+                        if not om_c.flags.c_contiguous:
+                            om_c = np.ascontiguousarray(om_c)
+                        val_c = None if val_map is None else val_map[dev]
+                        k_view = om_c.view(np.int64)
+                        elig = (k_view >= 1) & (k_view <= _F64_MAX_FINITE_I64)
+                        if val_c is not None:
+                            elig &= val_c
+                        cnt_raw = int(np.count_nonzero(elig))
+                        if cnt_raw == 0:
+                            continue
+                        n_valid_loc += cnt_raw * w_q
+                        mn = int(k_view.min(initial=i64_max, where=elig))
+                        mx = int(k_view.max(initial=0, where=elig))
+                        if mn < min_key_loc:
+                            min_key_loc = mn
+                        if mx > max_key_loc:
+                            max_key_loc = mx
+                        if is_le_host and om_c.dtype.byteorder in ("=", "<", "|"):
+                            top16_el = om_c.view(np.uint16)[:, 3::4][elig]
+                        else:
+                            top16_el = k_view[elig] >> 48
+                        h16_loc += (
+                            np.bincount(top16_el, minlength=65536).astype(np.int64, copy=False) * w_q
+                        )
 
-        if n_valid_global <= 0 or budget <= 0:
-            return dict(
-                n_valid_global=n_valid_global,
-                budget=budget,
-                lower_key=0,
-                upper_key=0,
-                use_le=False,
-                use_ge=False,
-                min_key=min_key,
-                max_key=max_key,
+            g_meta = _coll.all_gather_processes(
+                np.asarray([n_valid_loc, min_key_loc, max_key_loc], dtype=np.int64)
             )
+            n_valid_global = int(np.sum(g_meta[:, 0]))
+            min_key = int(np.min(g_meta[:, 1])) if n_valid_global > 0 else 0
+            max_key = int(np.max(g_meta[:, 2])) if n_valid_global > 0 else 0
+            budget = n_valid_global // int(tail_divisor)
 
-        all_h16 = _coll.all_gather_processes(hist16_loc)
-        hist16_glob = np.sum(all_h16, axis=0, dtype=np.int64)
+            if n_valid_global <= 0 or budget <= 0:
+                return dict(
+                    n_valid_global=n_valid_global,
+                    budget=budget,
+                    lower_key=0,
+                    upper_key=0,
+                    use_le=False,
+                    use_ge=False,
+                    min_key=min_key,
+                    max_key=max_key,
+                )
+
+            all_h16 = _coll.all_gather_processes(h16_loc)
+            hist16_glob = np.sum(all_h16, axis=0, dtype=np.int64)
+
         csum16 = np.cumsum(hist16_glob)
         target0 = budget
         target1 = n_valid_global - budget + 1
@@ -1878,6 +2482,10 @@ def _disk_radix_tail_boundaries(
             need_scan1 = ext1 is None
             if need_scan0 or need_scan1:
                 same_pref = need_scan0 and need_scan1 and (pref0 == pref1)
+                lo0 = max(1, pref0 << parent_shift)
+                hi0 = min(_F64_MAX_FINITE_I64, ((pref0 + 1) << parent_shift) - 1)
+                lo1 = max(1, pref1 << parent_shift)
+                hi1 = min(_F64_MAX_FINITE_I64, ((pref1 + 1) << parent_shift) - 1)
                 for q in range(nq):
                     w_q = int(star_np[q])
                     for _r0, _r1, strip in store.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
@@ -1885,42 +2493,41 @@ def _disk_radix_tail_boundaries(
                         val_map = strip.get("valid_mask")
                         for dev, om_buf in om_map.items():
                             om_c = np.asarray(om_buf, dtype=np.float64)
+                            if not om_c.flags.c_contiguous:
+                                om_c = np.ascontiguousarray(om_c)
                             val_c = None if val_map is None else val_map[dev]
-                            elig = (
-                                (val_c & np.isfinite(om_c) & (om_c > 0.0))
-                                if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
-                            )
-                            if not np.any(elig):
-                                continue
-                            k_el = om_c[elig].view(np.int64)
-                            k_par = k_el >> parent_shift
+                            k_view = om_c.view(np.int64)
                             if need_scan0:
-                                m0 = k_par == pref0
+                                m0 = (k_view >= lo0) & (k_view <= hi0)
                                 if np.any(m0):
-                                    km0 = k_el[m0]
-                                    h0_loc += (
-                                        np.bincount((km0 >> shift) & 0xFF, minlength=256)
-                                        .astype(np.int64, copy=False) * w_q
-                                    )
-                                    if do_ext0:
-                                        cand_ext0.append((km0, w_q))
-                                    if same_pref:
-                                        h1_loc += (
+                                    if val_c is not None:
+                                        m0 &= val_c
+                                    if np.any(m0):
+                                        km0 = k_view[m0]
+                                        lh0 = (
                                             np.bincount((km0 >> shift) & 0xFF, minlength=256)
                                             .astype(np.int64, copy=False) * w_q
                                         )
-                                        if do_ext1:
-                                            cand_ext1.append((km0, w_q))
+                                        h0_loc += lh0
+                                        if do_ext0:
+                                            cand_ext0.append((km0, w_q))
+                                        if same_pref:
+                                            h1_loc += lh0
+                                            if do_ext1:
+                                                cand_ext1.append((km0, w_q))
                             if need_scan1 and not same_pref:
-                                m1 = k_par == pref1
+                                m1 = (k_view >= lo1) & (k_view <= hi1)
                                 if np.any(m1):
-                                    km1 = k_el[m1]
-                                    h1_loc += (
-                                        np.bincount((km1 >> shift) & 0xFF, minlength=256)
-                                        .astype(np.int64, copy=False) * w_q
-                                    )
-                                    if do_ext1:
-                                        cand_ext1.append((km1, w_q))
+                                    if val_c is not None:
+                                        m1 &= val_c
+                                    if np.any(m1):
+                                        km1 = k_view[m1]
+                                        h1_loc += (
+                                            np.bincount((km1 >> shift) & 0xFF, minlength=256)
+                                            .astype(np.int64, copy=False) * w_q
+                                        )
+                                        if do_ext1:
+                                            cand_ext1.append((km1, w_q))
 
             if not need_scan0:
                 for km0, w_q in ext0:
@@ -1992,7 +2599,10 @@ def _disk_radix_tail_boundaries(
             max_key=max_key,
         )
     finally:
-        store.close_io()
+        if p_io is not None:
+            p_io.close()
+        else:
+            store.close_io()
 
 
 def finalize_disk_gn_ppm_fit(
@@ -2010,12 +2620,15 @@ def finalize_disk_gn_ppm_fit(
     q_partner=None,
     q_partner_table=None,
     xy_mesh=None,
+    hist16_loc: np.ndarray | None = None,
     _chunk_bytes: int = _CPU_SCAN_CHUNK_BYTES,
 ) -> tuple[DiskPoleStore, dict]:
     """Exact global tail coarsening + streaming in-place ``B_odd`` on :class:`DiskPoleStore`.
 
     Bit-identical to :func:`gw.minimax_screening.finalize_host_staged_gn_ppm_fit`
-    with ``0 B`` full-pole Host RAM retention.
+    with ``0 B`` full-pole Host RAM retention, pure-POSIX ``os.preadv``/``os.pwritev``
+    (automatic ``SlabIO`` fallback), precomputed 16-bit GPU histogram pass-skipping,
+    fused single-pass flag/retained-range extraction, and dirty-strip-only rewrites.
     """
     import math as _math
     from common import timing
@@ -2076,6 +2689,7 @@ def finalize_disk_gn_ppm_fit(
                 tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
                 workers=workers,
                 chunk_bytes=_chunk_bytes,
+                hist16_loc=hist16_loc,
             )
             n_valid_global = int(binfo["n_valid_global"])
             budget_global = int(binfo["budget"])
@@ -2098,10 +2712,20 @@ def finalize_disk_gn_ppm_fit(
                     )
             else:
                 fields_om = ("Omega", "valid_mask") if store.has_valid else ("Omega",)
-                r_io = store.open_io("r")
+                i64_max = int(np.iinfo(np.int64).max)
+                lo_hi = lower_key if use_le else (lower_key - 1)
+                hi_lo = upper_key if use_ge else (upper_key + 1)
+                empty_i64 = np.empty(0, dtype=np.int64)
+                empty_f64 = np.empty(0, dtype=np.float64)
+                r_posix = store.open_posix_io("r")
+                r_io = r_posix if r_posix is not None else store.open_io("r")
                 try:
-                    def _build_flags_1q(q_idx: int) -> dict:
+                    def _build_flags_1q(q_idx: int) -> tuple[dict, dict]:
+                        """Single disk pass per q: candidate flags + central min/max + sparse candidates."""
                         out_f: dict = {}
+                        cent_state: dict = {}
+                        idx_parts: dict[object, list[np.ndarray]] = {}
+                        om_parts: dict[object, list[np.ndarray]] = {}
                         for r0, r1, strip in store.iter_q_row_strips(
                             q_idx, fields=fields_om, p_idx=0, io=r_io
                         ):
@@ -2112,20 +2736,70 @@ def finalize_disk_gn_ppm_fit(
                                     out_f[dev] = np.zeros(
                                         (1, store.ml, store.nl), dtype=np.uint8, order="C"
                                     )
+                                    cent_state[dev] = [False, i64_max, 0]
+                                    idx_parts[dev] = []
+                                    om_parts[dev] = []
                                 om_c = np.asarray(om_buf, dtype=np.float64)
+                                if not om_c.flags.c_contiguous:
+                                    om_c = np.ascontiguousarray(om_c)
                                 val_c = None if val_map is None else val_map[dev]
-                                elig = (
-                                    (val_c & np.isfinite(om_c) & (om_c > 0.0))
-                                    if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
-                                )
+                                k_view = om_c.view(np.int64)
+                                elig = (k_view >= 1) & (k_view <= _F64_MAX_FINITE_I64)
+                                if val_c is not None:
+                                    elig &= val_c
                                 if not np.any(elig):
                                     continue
-                                k_el = om_c[elig].view(np.int64)
-                                lo_el = (k_el <= lower_key) if use_le else (k_el < lower_key)
-                                hi_el = (k_el >= upper_key) if use_ge else (k_el > upper_key)
-                                fl = lo_el.astype(np.uint8) | (hi_el.astype(np.uint8) << 1)
-                                out_f[dev][0, r0:r1, :][elig] = fl
-                        return out_f
+                                lo_m = (elig & (k_view <= lo_hi)) if lo_hi >= 1 else None
+                                hi_m = (elig & (k_view >= hi_lo)) if hi_lo <= _F64_MAX_FINITE_I64 else None
+                                has_lo = (lo_m is not None) and bool(np.any(lo_m))
+                                has_hi = (hi_m is not None) and bool(np.any(hi_m))
+                                fl_c = out_f[dev][0, r0:r1, :]
+                                if has_lo:
+                                    fl_c[lo_m] = 1
+                                if has_hi:
+                                    fl_c[hi_m] |= 2
+                                if has_lo and has_hi:
+                                    cand_m = lo_m | hi_m
+                                elif has_lo:
+                                    cand_m = lo_m
+                                elif has_hi:
+                                    cand_m = hi_m
+                                else:
+                                    cand_m = None
+                                if cand_m is not None:
+                                    cent_m = elig & (~cand_m)
+                                    c_idx = (
+                                        np.flatnonzero(cand_m).astype(np.int64, copy=False)
+                                        + np.int64(r0 * store.nl)
+                                    )
+                                    idx_parts[dev].append(c_idx)
+                                    om_parts[dev].append(om_c[cand_m])
+                                else:
+                                    cent_m = elig
+                                if np.any(cent_m):
+                                    st = cent_state[dev]
+                                    st[0] = True
+                                    c_mn = int(k_view.min(initial=i64_max, where=cent_m))
+                                    c_mx = int(k_view.max(initial=0, where=cent_m))
+                                    if c_mn < st[1]:
+                                        st[1] = c_mn
+                                    if c_mx > st[2]:
+                                        st[2] = c_mx
+                        out_info: dict = {}
+                        for dev in out_f:
+                            c_any, c_mn, c_mx = cent_state[dev]
+                            ip = idx_parts[dev]
+                            op = om_parts[dev]
+                            cand_idx = (
+                                np.concatenate(ip) if len(ip) > 1
+                                else (ip[0] if ip else empty_i64)
+                            )
+                            cand_om = (
+                                np.concatenate(op) if len(op) > 1
+                                else (op[0] if op else empty_f64)
+                            )
+                            out_info[dev] = (c_any, c_mn, c_mx, cand_idx, cand_om)
+                        return out_f, out_info
 
                     n_low_loc = 0
                     n_high_loc = 0
@@ -2134,48 +2808,45 @@ def finalize_disk_gn_ppm_fit(
                     retained_min_loc = float("inf")
                     retained_max_loc = float("-inf")
 
-                    def _absorb_q(q_idx: int, inter_slot: dict) -> None:
+                    def _absorb_q(q_idx: int, inter_slot: dict, q_info: dict) -> None:
+                        """Fold orbit-closed tail counts & retained min/max with ZERO disk re-reads."""
                         nonlocal n_low_loc, n_high_loc, any_retained_loc, any_tail_loc
                         nonlocal retained_min_loc, retained_max_loc
                         w_q = int(star_np[q_idx])
-                        for r0, r1, strip in store.iter_q_row_strips(
-                            q_idx, fields=fields_om, p_idx=0, io=r_io
-                        ):
-                            om_map = strip["Omega"]
-                            val_map = strip.get("valid_mask")
-                            for dev, om_buf in om_map.items():
-                                in_c = inter_slot[dev][0, r0:r1, :]
-                                om_c = np.asarray(om_buf, dtype=np.float64)
-                                val_c = None if val_map is None else val_map[dev]
-                                n_low_loc += w_q * int(np.count_nonzero(in_c & 1))
-                                n_high_loc += w_q * int(np.count_nonzero(in_c & 2))
-                                tail_c = in_c != 0
-                                if np.any(tail_c):
+                        for dev, inter_3d in inter_slot.items():
+                            c_any, c_mn_k, c_mx_k, cand_idx, cand_om = q_info[dev]
+                            if c_any:
+                                any_retained_loc = True
+                                r_mn = float(np.array([c_mn_k], dtype=np.int64).view(np.float64)[0])
+                                r_mx = float(np.array([c_mx_k], dtype=np.int64).view(np.float64)[0])
+                                if r_mn < retained_min_loc:
+                                    retained_min_loc = r_mn
+                                if r_mx > retained_max_loc:
+                                    retained_max_loc = r_mx
+                            if cand_idx.size:
+                                iv = inter_3d.reshape(-1)[cand_idx]
+                                n_low_loc += w_q * int(np.count_nonzero(iv & 1))
+                                n_high_loc += w_q * int(np.count_nonzero(iv & 2))
+                                tail_sel = iv != 0
+                                if np.any(tail_sel):
                                     any_tail_loc = True
-                                elig_c = (
-                                    (val_c & np.isfinite(om_c) & (om_c > 0.0))
-                                    if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
-                                )
-                                ret_c = elig_c & (~tail_c)
-                                if np.any(ret_c):
-                                    om_ret = om_c[ret_c]
+                                    nz = cand_idx[tail_sel]
+                                    if nz.size * 8 <= inter_3d.nbytes:
+                                        tail_records[q_idx][dev] = nz
+                                    else:
+                                        tail_records[q_idx][dev] = np.ascontiguousarray(
+                                            inter_3d != 0, dtype=bool
+                                        )
+                                rescued = ~tail_sel
+                                if np.any(rescued):
                                     any_retained_loc = True
-                                    r_mn = float(om_ret.min())
-                                    r_mx = float(om_ret.max())
+                                    om_res = cand_om[rescued]
+                                    r_mn = float(om_res.min())
+                                    r_mx = float(om_res.max())
                                     if r_mn < retained_min_loc:
                                         retained_min_loc = r_mn
                                     if r_mx > retained_max_loc:
                                         retained_max_loc = r_mx
-                        for dev, inter_3d in inter_slot.items():
-                            tail_mask_3d = inter_3d != 0
-                            if np.any(tail_mask_3d):
-                                nz = np.flatnonzero(tail_mask_3d)
-                                if nz.size * 8 <= tail_mask_3d.nbytes:
-                                    tail_records[q_idx][dev] = nz
-                                else:
-                                    tail_records[q_idx][dev] = np.ascontiguousarray(
-                                        tail_mask_3d, dtype=bool
-                                    )
 
                     if p_rows is not None:
                         is_involution = (
@@ -2187,31 +2858,40 @@ def finalize_disk_gn_ppm_fit(
                                 mq = int(p_rows[q])
                                 if mq < q:
                                     continue
-                                fq = _build_flags_1q(q)
-                                fmq = fq if mq == q else _build_flags_1q(mq)
+                                fq, info_q = _build_flags_1q(q)
+                                if mq == q:
+                                    fmq, info_mq = fq, info_q
+                                else:
+                                    fmq, info_mq = _build_flags_1q(mq)
                                 inter = _orbit_interior_1q_host_or_stream(
                                     fq, fmq, is_self=(mq == q), perm=None,
                                     xy_mesh=xy_mesh, sharding_3d=store.sharding_3d, n_mu=n_mu,
                                 )
-                                _absorb_q(q, inter)
+                                _absorb_q(q, inter, info_q)
                                 if mq != q:
-                                    _absorb_q(mq, inter)
-                                del fq, fmq, inter
+                                    _absorb_q(mq, inter, info_mq)
+                                del fq, fmq, info_q, info_mq, inter
                         else:
                             for q in range(nq):
                                 mq = int(p_rows[q])
                                 perm_q = None if p_perm is None else p_perm[q]
-                                fq = _build_flags_1q(q)
-                                fmq = fq if mq == q else _build_flags_1q(mq)
+                                fq, info_q = _build_flags_1q(q)
+                                if mq == q:
+                                    fmq = fq
+                                else:
+                                    fmq, _ = _build_flags_1q(mq)
                                 inter = _orbit_interior_1q_host_or_stream(
                                     fq, fmq, is_self=(mq == q), perm=perm_q,
                                     xy_mesh=xy_mesh, sharding_3d=store.sharding_3d, n_mu=n_mu,
                                 )
-                                _absorb_q(q, inter)
-                                del fq, fmq, inter
+                                _absorb_q(q, inter, info_q)
+                                del fq, fmq, info_q, inter
                     else:
                         sh_3d = store.sharding_3d
-                        cand_all = [_build_flags_1q(q) for q in range(nq)]
+                        built_all = [_build_flags_1q(q) for q in range(nq)]
+                        cand_all = [b[0] for b in built_all]
+                        info_all = [b[1] for b in built_all]
+                        del built_all
 
                         def _run_bit_mask(bit_val: int):
                             sp_b = _coll.allocate_q_host_spill(store.shape, bool, sh_3d)
@@ -2244,11 +2924,15 @@ def finalize_disk_gn_ppm_fit(
                                 )
                                 for d in lo_spill.q_shards[q]
                             }
-                            _absorb_q(q, inter_q)
+                            _absorb_q(q, inter_q, info_all[q])
+                            info_all[q] = None
                             _coll.release_q_slice(lo_spill, q, q + 1)
                             _coll.release_q_slice(hi_spill, q, q + 1)
                 finally:
-                    store.close_io()
+                    if r_posix is not None:
+                        r_posix.close()
+                    else:
+                        store.close_io()
 
                 g_i = _coll.all_gather_processes(
                     np.asarray(
@@ -2311,108 +2995,248 @@ def finalize_disk_gn_ppm_fit(
         anchor_f64 = np.float64(tail_anchor)
         fields_upd = ("Omega", "B", "B_odd") if (ordered and store.ordered) else ("Omega", "B")
 
-        a_io = store.open_io("a")
-        try:
-            with timing.section("gn_ppm.fit.tail_cpu_apply"):
-                for q in range(nq):
-                    rec = tail_records[q]
-                    # Collective safety: ALL ranks must enter the same SlabIO reads/writes
-                    # for a q whenever ANY rank has tail records (or when ordered=True).
-                    has_local_rec = bool(rec)
-                    if not (ordered and store.ordered):
-                        any_rec_q = bool(
-                            np.any(_coll.all_gather_processes(np.asarray(int(has_local_rec), dtype=np.int64)))
-                        )
-                        if not any_rec_q:
+        p_rw = store.open_posix_io("r+")
+        if p_rw is not None:
+            try:
+                with timing.section("gn_ppm.fit.tail_cpu_apply"):
+                    bpe_upd = int(store.omega_dtype.itemsize) + int(store.b_dtype.itemsize) * (
+                        2 if (ordered and store.ordered) else 1
+                    )
+                    sr_upd = max(
+                        1,
+                        min(store.ml, store.write_strip_cap_bytes // max(1, store.nl * bpe_upd)),
+                    )
+                    for q in range(nq):
+                        rec = tail_records[q]
+                        if not (ordered and store.ordered) and not rec:
                             continue
-                    # Pre-extract per-device sorted flat indices for fast strip intersection.
-                    dev_nz: dict = {}
-                    for dev, sel in rec.items():
-                        nz = np.flatnonzero(sel) if sel.dtype == bool else np.asarray(sel, dtype=np.int64)
-                        dev_nz[dev] = nz
-                    for r0, r1, strip in store.iter_q_row_strips(
-                        q, fields=fields_upd, p_idx=0, io=a_io
-                    ):
-                        lo_flat = int(r0) * int(store.nl)
-                        hi_flat = int(r1) * int(store.nl)
-                        om_map = strip["Omega"]
-                        b_map = strip["B"]
-                        d_map = strip.get("B_odd")
-                        out_om = {}
-                        out_b = {}
-                        out_d = {} if (ordered and store.ordered) else None
-                        strip_modified_local = False
-
-                        for dev, om_raw in om_map.items():
-                            om_arr = np.array(om_raw, dtype=np.float64, copy=True, order="C")
-                            b_arr = np.array(b_map[dev], dtype=np.complex128, copy=True, order="C")
-                            nz = dev_nz.get(dev)
-                            if need_tail and nz is not None and nz.size:
-                                hit = nz[(nz >= lo_flat) & (nz < hi_flat)] - lo_flat
-                                if hit.size:
+                        dev_nz: dict = {}
+                        for dev, sel in rec.items():
+                            nz = (
+                                np.flatnonzero(sel)
+                                if sel.dtype == bool
+                                else np.asarray(sel, dtype=np.int64)
+                            )
+                            if nz.size:
+                                dev_nz[dev] = nz
+                        if not (ordered and store.ordered):
+                            if not dev_nz:
+                                continue
+                            # Pure POSIX rank-local sparse strip update: ONLY read/write dirty strips!
+                            for r0 in range(0, store.ml, sr_upd):
+                                r1 = min(store.ml, r0 + sr_upd)
+                                lo_flat = int(r0) * int(store.nl)
+                                hi_flat = int(r1) * int(store.nl)
+                                dirty_hits: dict = {}
+                                for dev, nz in dev_nz.items():
+                                    hit = nz[(nz >= lo_flat) & (nz < hi_flat)] - lo_flat
+                                    if hit.size:
+                                        dirty_hits[dev] = hit
+                                if not dirty_hits:
+                                    continue
+                                strip = store.read_q_row_strip_posix(
+                                    p_rw, q, r0, r1, fields=("Omega", "B"), p_idx=0,
+                                    devices=tuple(dirty_hits.keys()),
+                                )
+                                out_om = {}
+                                out_b = {}
+                                for dev, hit in dirty_hits.items():
+                                    om_arr = strip["Omega"][dev]
+                                    b_arr = strip["B"][dev]
                                     om_f = om_arr.reshape(-1)
                                     b_f = b_arr.reshape(-1)
                                     scale = anchor_f64 / om_f[hit]
                                     b_f[hit] *= scale
                                     om_f[hit] = anchor_f64
-                                    strip_modified_local = True
-                            if ordered and store.ordered and d_map is not None:
-                                # Exact match to _inplace_b_odd_cpu_host:
-                                b_sq = np.square(b_arr.real) + np.square(b_arr.imag)
-                                idx_b = int(np.argmax(b_sq))
-                                b_sq_m = float(b_sq.reshape(-1)[idx_b])
-                                if (not _math.isfinite(b_sq_m)) or (b_sq_m == 0.0 and np.any(b_arr != 0)):
-                                    b_max_c = float(np.max(np.abs(b_arr)))
-                                else:
-                                    b_max_c = float(np.abs(b_arr.reshape(-1)[idx_b]))
-                                if b_max_c > b_max_loc:
-                                    b_max_loc = b_max_c
-
-                                d_arr = np.array(d_map[dev], dtype=np.complex128, copy=True, order="C")
-                                pos = om_arr > 0.0
-                                scale_d = (np.square(om_arr) + wp2) / two_wp
-                                new_re = np.where(pos, -(d_arr.imag * scale_d), 0.0)
-                                new_im = np.where(pos, d_arr.real * scale_d, 0.0)
-                                d_arr = (new_re + 1j * new_im).astype(np.complex128, copy=False)
-
-                                d_sq = np.square(d_arr.real) + np.square(d_arr.imag)
-                                idx_d = int(np.argmax(d_sq))
-                                d_sq_m = float(d_sq.reshape(-1)[idx_d])
-                                if (not _math.isfinite(d_sq_m)) or (d_sq_m == 0.0 and np.any(d_arr != 0)):
-                                    d_max_c = float(np.max(np.abs(d_arr)))
-                                else:
-                                    d_max_c = float(np.abs(d_arr.reshape(-1)[idx_d]))
-                                if d_max_c > d_max_loc:
-                                    d_max_loc = d_max_c
-                                out_d[dev] = d_arr
-                            out_om[dev] = om_arr
-                            out_b[dev] = b_arr
-
-                        if ordered and store.ordered:
-                            any_tail_strip = bool(
-                                np.any(_coll.all_gather_processes(
-                                    np.asarray(int(strip_modified_local), dtype=np.int64)
-                                ))
-                            )
-                            w_maps = {"B_odd": out_d}
-                            if any_tail_strip:
-                                w_maps["Omega"] = out_om
-                                w_maps["B"] = out_b
-                            store.write_q_row_strip_np(a_io, q, r0, r1, p_idx=0, field_maps=w_maps)
-                        else:
-                            any_strip = bool(
-                                np.any(_coll.all_gather_processes(
-                                    np.asarray(int(strip_modified_local), dtype=np.int64)
-                                ))
-                            )
-                            if any_strip:
+                                    out_om[dev] = om_arr
+                                    out_b[dev] = b_arr
                                 store.write_q_row_strip_np(
-                                    a_io, q, r0, r1, p_idx=0,
+                                    p_rw, q, r0, r1, p_idx=0,
                                     field_maps={"Omega": out_om, "B": out_b},
                                 )
-            store.finish_writes()
-        finally:
-            store.close_io()
+                        else:
+                            for r0, r1, strip in store.iter_q_row_strips(
+                                q, fields=fields_upd, p_idx=0, io=p_rw
+                            ):
+                                lo_flat = int(r0) * int(store.nl)
+                                hi_flat = int(r1) * int(store.nl)
+                                om_map = strip["Omega"]
+                                b_map = strip["B"]
+                                d_map = strip["B_odd"]
+                                out_om = {}
+                                out_b = {}
+                                out_d = {}
+                                for dev, om_arr in om_map.items():
+                                    b_arr = b_map[dev]
+                                    nz = dev_nz.get(dev)
+                                    dev_mod = False
+                                    if need_tail and nz is not None and nz.size:
+                                        hit = nz[(nz >= lo_flat) & (nz < hi_flat)] - lo_flat
+                                        if hit.size:
+                                            om_f = om_arr.reshape(-1)
+                                            b_f = b_arr.reshape(-1)
+                                            scale = anchor_f64 / om_f[hit]
+                                            b_f[hit] *= scale
+                                            om_f[hit] = anchor_f64
+                                            dev_mod = True
+                                    b_sq = np.square(b_arr.real) + np.square(b_arr.imag)
+                                    idx_b = int(np.argmax(b_sq))
+                                    b_sq_m = float(b_sq.reshape(-1)[idx_b])
+                                    if (not _math.isfinite(b_sq_m)) or (b_sq_m == 0.0 and np.any(b_arr != 0)):
+                                        b_max_c = float(np.max(np.abs(b_arr)))
+                                    else:
+                                        b_max_c = float(np.abs(b_arr.reshape(-1)[idx_b]))
+                                    if b_max_c > b_max_loc:
+                                        b_max_loc = b_max_c
+
+                                    d_arr = np.array(d_map[dev], dtype=np.complex128, copy=True, order="C")
+                                    pos = om_arr > 0.0
+                                    scale_d = np.square(om_arr)
+                                    scale_d += wp2
+                                    scale_d /= two_wp
+                                    d_re = d_arr.real
+                                    d_im = d_arr.imag
+                                    new_im = np.multiply(d_re, scale_d)
+                                    new_im[~pos] = 0.0
+                                    np.multiply(d_im, scale_d, out=d_re)
+                                    np.negative(d_re, out=d_re)
+                                    d_re[~pos] = 0.0
+                                    d_im[:] = new_im
+
+                                    d_sq = np.square(d_arr.real) + np.square(d_arr.imag)
+                                    idx_d = int(np.argmax(d_sq))
+                                    d_sq_m = float(d_sq.reshape(-1)[idx_d])
+                                    if (not _math.isfinite(d_sq_m)) or (d_sq_m == 0.0 and np.any(d_arr != 0)):
+                                        d_max_c = float(np.max(np.abs(d_arr)))
+                                    else:
+                                        d_max_c = float(np.abs(d_arr.reshape(-1)[idx_d]))
+                                    if d_max_c > d_max_loc:
+                                        d_max_loc = d_max_c
+                                    out_d[dev] = d_arr
+                                    if dev_mod:
+                                        out_om[dev] = om_arr
+                                        out_b[dev] = b_arr
+                                w_maps: dict[str, dict] = {"B_odd": out_d}
+                                if out_om:
+                                    w_maps["Omega"] = out_om
+                                    w_maps["B"] = out_b
+                                store.write_q_row_strip_np(
+                                    p_rw, q, r0, r1, p_idx=0, field_maps=w_maps
+                                )
+                    p_rw.fsync()
+            finally:
+                p_rw.close()
+            _coll.barrier("disk_poles.posix_finalize_update")
+        else:
+            a_io = store.open_io("a")
+            try:
+                with timing.section("gn_ppm.fit.tail_cpu_apply"):
+                    for q in range(nq):
+                        rec = tail_records[q]
+                        # Collective safety: ALL ranks must enter the same SlabIO reads/writes
+                        # for a q whenever ANY rank has tail records (or when ordered=True).
+                        has_local_rec = bool(rec)
+                        if not (ordered and store.ordered):
+                            any_rec_q = bool(
+                                np.any(_coll.all_gather_processes(np.asarray(int(has_local_rec), dtype=np.int64)))
+                            )
+                            if not any_rec_q:
+                                continue
+                        # Pre-extract per-device sorted flat indices for fast strip intersection.
+                        dev_nz = {}
+                        for dev, sel in rec.items():
+                            nz = np.flatnonzero(sel) if sel.dtype == bool else np.asarray(sel, dtype=np.int64)
+                            dev_nz[dev] = nz
+                        for r0, r1, strip in store.iter_q_row_strips(
+                            q, fields=fields_upd, p_idx=0, io=a_io
+                        ):
+                            lo_flat = int(r0) * int(store.nl)
+                            hi_flat = int(r1) * int(store.nl)
+                            om_map = strip["Omega"]
+                            b_map = strip["B"]
+                            d_map = strip.get("B_odd")
+                            out_om = {}
+                            out_b = {}
+                            out_d = {} if (ordered and store.ordered) else None
+                            strip_modified_local = False
+
+                            for dev, om_raw in om_map.items():
+                                om_arr = np.array(om_raw, dtype=np.float64, copy=True, order="C")
+                                b_arr = np.array(b_map[dev], dtype=np.complex128, copy=True, order="C")
+                                nz = dev_nz.get(dev)
+                                if need_tail and nz is not None and nz.size:
+                                    hit = nz[(nz >= lo_flat) & (nz < hi_flat)] - lo_flat
+                                    if hit.size:
+                                        om_f = om_arr.reshape(-1)
+                                        b_f = b_arr.reshape(-1)
+                                        scale = anchor_f64 / om_f[hit]
+                                        b_f[hit] *= scale
+                                        om_f[hit] = anchor_f64
+                                        strip_modified_local = True
+                                if ordered and store.ordered and d_map is not None:
+                                    # Exact match to _inplace_b_odd_cpu_host:
+                                    b_sq = np.square(b_arr.real) + np.square(b_arr.imag)
+                                    idx_b = int(np.argmax(b_sq))
+                                    b_sq_m = float(b_sq.reshape(-1)[idx_b])
+                                    if (not _math.isfinite(b_sq_m)) or (b_sq_m == 0.0 and np.any(b_arr != 0)):
+                                        b_max_c = float(np.max(np.abs(b_arr)))
+                                    else:
+                                        b_max_c = float(np.abs(b_arr.reshape(-1)[idx_b]))
+                                    if b_max_c > b_max_loc:
+                                        b_max_loc = b_max_c
+
+                                    d_arr = np.array(d_map[dev], dtype=np.complex128, copy=True, order="C")
+                                    pos = om_arr > 0.0
+                                    scale_d = np.square(om_arr)
+                                    scale_d += wp2
+                                    scale_d /= two_wp
+                                    d_re = d_arr.real
+                                    d_im = d_arr.imag
+                                    new_im = np.multiply(d_re, scale_d)
+                                    new_im[~pos] = 0.0
+                                    np.multiply(d_im, scale_d, out=d_re)
+                                    np.negative(d_re, out=d_re)
+                                    d_re[~pos] = 0.0
+                                    d_im[:] = new_im
+
+                                    d_sq = np.square(d_arr.real) + np.square(d_arr.imag)
+                                    idx_d = int(np.argmax(d_sq))
+                                    d_sq_m = float(d_sq.reshape(-1)[idx_d])
+                                    if (not _math.isfinite(d_sq_m)) or (d_sq_m == 0.0 and np.any(d_arr != 0)):
+                                        d_max_c = float(np.max(np.abs(d_arr)))
+                                    else:
+                                        d_max_c = float(np.abs(d_arr.reshape(-1)[idx_d]))
+                                    if d_max_c > d_max_loc:
+                                        d_max_loc = d_max_c
+                                    out_d[dev] = d_arr
+                                out_om[dev] = om_arr
+                                out_b[dev] = b_arr
+
+                            if ordered and store.ordered:
+                                any_tail_strip = bool(
+                                    np.any(_coll.all_gather_processes(
+                                        np.asarray(int(strip_modified_local), dtype=np.int64)
+                                    ))
+                                )
+                                w_maps = {"B_odd": out_d}
+                                if any_tail_strip:
+                                    w_maps["Omega"] = out_om
+                                    w_maps["B"] = out_b
+                                store.write_q_row_strip_np(a_io, q, r0, r1, p_idx=0, field_maps=w_maps)
+                            else:
+                                any_strip = bool(
+                                    np.any(_coll.all_gather_processes(
+                                        np.asarray(int(strip_modified_local), dtype=np.int64)
+                                    ))
+                                )
+                                if any_strip:
+                                    store.write_q_row_strip_np(
+                                        a_io, q, r0, r1, p_idx=0,
+                                        field_maps={"Omega": out_om, "B": out_b},
+                                    )
+                store.finish_writes()
+            finally:
+                store.close_io()
 
         if ordered and store.ordered:
             gathered = _coll.all_gather_processes(

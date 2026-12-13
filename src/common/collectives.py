@@ -1805,28 +1805,325 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
 
 
 class AsyncQHostWriter:
-    """Asynchronous 1-step pipelined D2H writer into :class:`QHostSpill` containers.
+    """Asynchronous pipelined D2H writer into :class:`QHostSpill` containers.
 
     Uses PJRT's per-shard ``copy_to_host_async()`` so GPU->host transfers of
     iteration ``q`` overlap with host->GPU transfers and compute of iteration
-    ``q + 1`` when per-shard payload fits :data:`PINNED_BURST_FLUSH_BYTES`
-    (512 MiB).  Whenever a single shard exceeds :data:`PINNED_BURST_FLUSH_BYTES`,
-    or a multi-tensor ``flush_prior=False`` batch would breach it cumulatively,
-    pending transfers are flushed first and oversized arrays route through
-    strip-chunked :func:`write_q_host_slice` so PJRT's pinned pool stays
-    strictly bounded ``<= 512 MiB``.  On CPU or when ``overlap=False``, falls
-    back transparently to :func:`write_q_host_slice`.
+    ``q + 1`` while keeping PJRT's pinned ``host_memory_allocator_`` strictly
+    bounded ``<= PINNED_BURST_FLUSH_BYTES`` (512 MiB).
+
+    * When ``shard_bytes <= cap`` (and cumulative pending bytes stay ``<= cap``),
+      enqueues per-shard ``copy_to_host_async()`` directly into ``_pending``.
+    * When ``shard_bytes > cap`` with ``overlap=True`` (production 60k/86.9k
+      faces), pipelines bounded ``<= 256 MiB`` (``<= cap // 2``) double-buffered
+      D2H strips with pure-NumPy background host copies (ZERO JAX / MPI / HDF5
+      on worker threads), frees the full source GPU array immediately, and parks
+      only the final ``<= 256 MiB`` strip in ``_pending_strips`` for zero-bubble
+      handoff to the next tensor or ``q + 1`` until :meth:`flush`.
+    * On CPU or when ``overlap=False`` / ``w != 1``, falls back transparently to
+      :func:`write_q_host_slice`.
     """
+
+    d2h_done_on_submit: bool = False
+    supports_strip_overlap: bool = True
 
     def __init__(self) -> None:
         self._pending: list[tuple[QHostSpill, int, Any, list[tuple[Any, Any]], bool]] = []
+        self._pending_strips: list[tuple[QHostSpill, int, int, tuple, list[tuple[Any, Any]]]] = []
+        self._copy_futs: list[Any] = []
+        self._copy_exec: ThreadPoolExecutor | None = None
+
+    @property
+    def has_pending(self) -> bool:
+        """True while any async D2H transfer or pure-NumPy host copy is still in flight."""
+        return bool(self._pending or self._pending_strips or self._copy_futs)
 
     def _pending_per_dev_bytes(self) -> int:
         total = 0
         for _, _, _, pending_shards, _ in self._pending:
             if pending_shards:
                 total += int(pending_shards[0][1].nbytes)
+        for _, _, strip_bytes, _, _ in self._pending_strips:
+            total += int(strip_bytes)
         return total
+
+    def _enqueue_host_copy(self, copy_pairs: list[tuple[Any, Any]], *, async_copy: bool) -> None:
+        """Copy already-detached host NumPy strips into writable destination slots (pure host)."""
+        if not copy_pairs:
+            return
+        if not async_copy:
+            for dst_view, src_view in copy_pairs:
+                _parallel_copy_2d(dst_view, src_view)
+            return
+        if self._copy_exec is None:
+            self._copy_exec = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lorrax-qhost-copy",
+            )
+        # Bound live detached host staging strips to <= 2 (<= 512 MiB host staging).
+        while len(self._copy_futs) >= 2:
+            self._copy_futs.pop(0).result()
+
+        def _do_copy(pairs: list[tuple[Any, Any]]) -> None:
+            for dst_view, src_view in pairs:
+                _parallel_copy_2d(dst_view, src_view)
+
+        self._copy_futs.append(self._copy_exec.submit(_do_copy, copy_pairs))
+
+    def _drain_copy_futs(self, *, suppress_err: bool = False) -> None:
+        futs = self._copy_futs
+        self._copy_futs = []
+        first_err = None
+        for fut in futs:
+            try:
+                fut.result()
+            except BaseException as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None and not suppress_err:
+            raise first_err
+
+    def _drain_strip_pkg(
+        self,
+        pkg: tuple[QHostSpill, int, int, tuple, list[tuple[Any, Any]]],
+        *,
+        async_copy: bool,
+    ) -> None:
+        """Materialize one bounded GPU strip on the main thread, free GPU strip, and copy to host slot."""
+        import numpy as np
+
+        spill, q0_i, _sb, desc, subs = pkg
+        slot = spill.q_shards[q0_i]
+        copy_pairs: list[tuple[Any, Any]] = []
+        try:
+            kind = desc[0]
+            if kind == "3d":
+                _, tr0, tr1, tc0, tc1 = desc
+                for dev, sub in subs:
+                    raw = np.asarray(sub)
+                    copy_pairs.append((slot[dev][0, tr0:tr1, tc0:tc1], raw[0]))
+            else:
+                _, split_axis, keep_from, dst_start, strip_len, ndim = desc
+                out_len = strip_len - keep_from
+                dst_sl = tuple(
+                    slice(dst_start, dst_start + out_len) if ax == split_axis else slice(None)
+                    for ax in range(ndim)
+                )
+                src_sl = (
+                    tuple(
+                        slice(keep_from, strip_len) if ax == split_axis else slice(None)
+                        for ax in range(ndim)
+                    )
+                    if keep_from > 0 else None
+                )
+                for dev, sub in subs:
+                    raw = np.asarray(sub)
+                    src_view = raw[src_sl] if src_sl is not None else raw
+                    copy_pairs.append((slot[dev][dst_sl], src_view))
+        finally:
+            for _, sub in subs:
+                if hasattr(sub, "delete") and not sub.is_deleted():
+                    sub.delete()
+        self._enqueue_host_copy(copy_pairs, async_copy=async_copy)
+
+    def _flush_gpu_pending(self, *, async_strip_copy: bool = False) -> None:
+        """Drain all pending GPU D2H entries (raw ``_pending`` + bounded ``_pending_strips``)."""
+        if self._pending:
+            items = self._pending
+            self._pending = []
+            for idx, (spill, q0_i, arr, pending_shards, delete) in enumerate(items):
+                try:
+                    if spill.q_shards[q0_i] is None:
+                        spill.q_shards[q0_i] = {}
+                    for dev, buf in pending_shards:
+                        _store_writable_q_shard(spill, q0_i, dev, buf, is_cpu=False)
+                except BaseException:
+                    if delete and hasattr(arr, "delete") and not arr.is_deleted():
+                        arr.delete()
+                    for _, _, rem_arr, _, rem_del in items[idx + 1:]:
+                        if rem_del and hasattr(rem_arr, "delete") and not rem_arr.is_deleted():
+                            rem_arr.delete()
+                    raise
+                if delete and hasattr(arr, "delete") and not arr.is_deleted():
+                    arr.delete()
+        if self._pending_strips:
+            strips = self._pending_strips
+            self._pending_strips = []
+            for idx, pkg in enumerate(strips):
+                try:
+                    self._drain_strip_pkg(pkg, async_copy=async_strip_copy)
+                except BaseException:
+                    for rem_pkg in strips[idx + 1:]:
+                        for _, sub in rem_pkg[4]:
+                            if hasattr(sub, "delete") and not sub.is_deleted():
+                                sub.delete()
+                    raise
+
+    def _ensure_writable_q_slot(self, spill: QHostSpill, q0_i: int, shards) -> None:
+        """Ensure ``spill.q_shards[q0_i][dev]`` holds a writable C-contiguous buffer matching each shard."""
+        import numpy as np
+
+        dt = np.dtype(spill.dtype)
+        slot = spill.q_shards[q0_i]
+        if slot is None:
+            slot = spill.q_shards[q0_i] = {}
+        for sh in shards:
+            dev = sh.device
+            want_shape = tuple(int(s) for s in sh.data.shape)
+            existing = slot.get(dev)
+            if (
+                existing is not None
+                and isinstance(existing, np.ndarray)
+                and existing.flags.writeable
+                and existing.flags.c_contiguous
+                and existing.shape == want_shape
+                and existing.dtype == dt
+            ):
+                continue
+            buf = np.empty(want_shape, dtype=dt, order="C")
+            _advise_hugepage(buf)
+            slot[dev] = buf
+
+    def _submit_strip_chunked(
+        self,
+        spill: QHostSpill,
+        q0_i: int,
+        arr,
+        shards,
+        *,
+        cap: int,
+        delete: bool,
+        overlap: bool,
+    ) -> None:
+        """Bounded ``<= 2 * strip_cap <= cap`` pipelined strip D2H + async pure-NumPy host copies."""
+        import numpy as np
+
+        strip_cap = _double_buf_strip_cap(cap)
+        dt = np.dtype(spill.dtype)
+        itemsize = int(dt.itemsize)
+        local_shape = tuple(int(s) for s in shards[0].data.shape)
+        ndim = len(local_shape)
+
+        if ndim == 3:
+            nr, nc = local_shape[1], local_shape[2]
+            row_bytes = max(1, nc * itemsize)
+            if row_bytes <= strip_cap:
+                strip_rows = max(1, min(nr, strip_cap // row_bytes))
+                strip_cols = nc
+            else:
+                strip_rows = 1
+                strip_cols = max(1, min(nc, strip_cap // max(1, itemsize)))
+            tasks_3d = [
+                (
+                    r_off,
+                    min(strip_rows, nr - r_off),
+                    c_off,
+                    min(strip_cols, nc - c_off),
+                )
+                for r_off in range(0, nr, strip_rows)
+                for c_off in range(0, nc, strip_cols)
+            ]
+            if not tasks_3d:
+                if delete and hasattr(arr, "delete") and not arr.is_deleted():
+                    arr.delete()
+                return
+            self._ensure_writable_q_slot(spill, q0_i, shards)
+            first_bytes = tasks_3d[0][1] * tasks_3d[0][3] * itemsize
+
+            def _launch_task(t):
+                r0_t, h_t, c0_t, w_t = t
+                subs_t = []
+                try:
+                    for sh in shards:
+                        sub = _dynamic_slice_subtile_3d(sh.data, 0, r0_t, h_t, c0_t, w_t)
+                        if hasattr(sub, "copy_to_host_async"):
+                            sub.copy_to_host_async()
+                        subs_t.append((sh.device, sub))
+                except BaseException:
+                    for _, sub in subs_t:
+                        if hasattr(sub, "delete") and not sub.is_deleted():
+                            sub.delete()
+                    raise
+                sb = int(subs_t[0][1].nbytes) if subs_t else 0
+                return (spill, q0_i, sb, ("3d", r0_t, r0_t + h_t, c0_t, c0_t + w_t), subs_t)
+
+            tasks: list = tasks_3d
+        else:
+            choice = _choose_strip_axis(local_shape, itemsize, strip_cap, min_axis=1)
+            if choice is None:
+                if self.has_pending:
+                    self.flush()
+                write_q_host_slice(spill, q0_i, arr, delete=delete)
+                return
+            split_axis, strip_len = choice
+            sched = _strip_schedule(local_shape[split_axis], strip_len)
+            self._ensure_writable_q_slot(spill, q0_i, shards)
+            slice_bytes = max(1, (int(shards[0].data.nbytes) // max(1, local_shape[split_axis])) * strip_len)
+            first_bytes = slice_bytes
+
+            def _launch_task(t):
+                s0_t, keep_from_t, dst_start_t = t
+                subs_t = []
+                try:
+                    for sh in shards:
+                        sub = _dynamic_slice_dim(sh.data, split_axis, s0_t, strip_len)
+                        if hasattr(sub, "copy_to_host_async"):
+                            sub.copy_to_host_async()
+                        subs_t.append((sh.device, sub))
+                except BaseException:
+                    for _, sub in subs_t:
+                        if hasattr(sub, "delete") and not sub.is_deleted():
+                            sub.delete()
+                    raise
+                sb = int(subs_t[0][1].nbytes) if subs_t else 0
+                return (
+                    spill, q0_i, sb,
+                    ("nd", split_axis, keep_from_t, dst_start_t, strip_len, ndim),
+                    subs_t,
+                )
+
+            tasks = sched
+
+        # Respect cumulative pinned ceiling BEFORE launching strip 0.
+        if (self._pending or self._pending_strips) and (self._pending_per_dev_bytes() + first_bytes) > cap:
+            self._flush_gpu_pending(async_strip_copy=overlap)
+
+        cur_pkg = None
+        nxt_pkg = None
+        single_buffered = first_bytes > strip_cap
+        try:
+            # Launch strip 0 (<= strip_cap) and overlap with draining any prior <= strip_cap pending strip!
+            cur_pkg = _launch_task(tasks[0])
+            if self._pending or self._pending_strips:
+                self._flush_gpu_pending(async_strip_copy=overlap)
+            for idx in range(len(tasks) - 1):
+                if single_buffered:
+                    self._drain_strip_pkg(cur_pkg, async_copy=overlap)
+                    cur_pkg = _launch_task(tasks[idx + 1])
+                else:
+                    nxt_pkg = _launch_task(tasks[idx + 1])
+                    self._drain_strip_pkg(cur_pkg, async_copy=overlap)
+                    cur_pkg = nxt_pkg
+                    nxt_pkg = None
+        except BaseException:
+            for pkg in (cur_pkg, nxt_pkg):
+                if pkg is not None:
+                    for _, sub in pkg[4]:
+                        if hasattr(sub, "delete") and not sub.is_deleted():
+                            sub.delete()
+            if delete and hasattr(arr, "delete") and not arr.is_deleted():
+                arr.delete()
+            raise
+
+        # Source GPU array is no longer needed once all strips are sliced -> free HBM immediately!
+        if delete and hasattr(arr, "delete") and not arr.is_deleted():
+            arr.delete()
+
+        if cur_pkg is not None:
+            if overlap and cur_pkg[2] <= cap:
+                self._pending_strips.append(cur_pkg)
+            else:
+                self._drain_strip_pkg(cur_pkg, async_copy=False)
+                self._drain_copy_futs()
 
     def submit(
         self,
@@ -1838,24 +2135,24 @@ class AsyncQHostWriter:
         overlap: bool = True,
         flush_prior: bool = True,
     ) -> None:
-        """Enqueue a ``(w, *tail)`` write; overlaps D2H when ``w == 1`` and ``<= PINNED_BURST_FLUSH_BYTES``."""
+        """Enqueue a ``(w, *tail)`` write with bounded ``<= PINNED_BURST_FLUSH_BYTES`` overlap."""
         q0_i, w = _validate_q_host_write(spill, q0, arr)
-        if flush_prior and self._pending:
+        if flush_prior and self.has_pending:
             self.flush()
         shards = arr.addressable_shards
         cap = _pinned_burst_cap()
         shard_bytes = int(shards[0].data.nbytes) if shards else 0
-        if shard_bytes > cap:
-            if self._pending:
-                self.flush()
-            write_q_host_slice(spill, q0_i, arr, delete=delete)
-            return
         if (not overlap) or w != 1 or _is_cpu_array(arr):
-            if self._pending and (self._pending_per_dev_bytes() + shard_bytes) > cap:
+            if self.has_pending and (shard_bytes > cap or (self._pending_per_dev_bytes() + shard_bytes) > cap):
                 self.flush()
             write_q_host_slice(spill, q0_i, arr, delete=delete)
             return
-        if self._pending and (self._pending_per_dev_bytes() + shard_bytes) > cap:
+        if shard_bytes > cap:
+            self._submit_strip_chunked(
+                spill, q0_i, arr, shards, cap=cap, delete=delete, overlap=True,
+            )
+            return
+        if self.has_pending and (self._pending_per_dev_bytes() + shard_bytes) > cap:
             self.flush()
         pending_shards = []
         for shard in shards:
@@ -1866,44 +2163,46 @@ class AsyncQHostWriter:
         self._pending.append((spill, q0_i, arr, pending_shards, bool(delete)))
 
     def flush(self) -> None:
-        """Complete all pending async D2H transfers into writable buffers and delete donated GPU arrays."""
-        if not self._pending:
+        """Complete all pending async D2H transfers and host copies and delete donated GPU arrays."""
+        if not self.has_pending:
             return
-        items = self._pending
-        self._pending = []
-        for idx, (spill, q0_i, arr, pending_shards, delete) in enumerate(items):
-            try:
-                if spill.q_shards[q0_i] is None:
-                    spill.q_shards[q0_i] = {}
-                for dev, buf in pending_shards:
-                    _store_writable_q_shard(spill, q0_i, dev, buf, is_cpu=False)
-            except BaseException:
-                # Best-effort cleanup of remaining pending GPU arrays on error.
-                if delete and hasattr(arr, "delete") and not arr.is_deleted():
-                    arr.delete()
-                for _, _, rem_arr, _, rem_del in items[idx + 1:]:
-                    if rem_del and hasattr(rem_arr, "delete") and not rem_arr.is_deleted():
-                        rem_arr.delete()
-                raise
-            if delete and hasattr(arr, "delete") and not arr.is_deleted():
-                arr.delete()
+        try:
+            self._flush_gpu_pending(async_strip_copy=False)
+        finally:
+            self._drain_copy_futs()
 
     def discard(self) -> None:
-        """Drop pending writes on exception without blocking on host transfers."""
+        """Drop pending writes on exception without blocking on GPU transfers."""
         items = self._pending
         self._pending = []
         for _, _, arr, _, delete in items:
             if delete and hasattr(arr, "delete") and not arr.is_deleted():
                 arr.delete()
+        strips = self._pending_strips
+        self._pending_strips = []
+        for pkg in strips:
+            for _, sub in pkg[4]:
+                if hasattr(sub, "delete") and not sub.is_deleted():
+                    sub.delete()
+        self._drain_copy_futs(suppress_err=True)
+
+    def _shutdown_exec(self) -> None:
+        ex = self._copy_exec
+        self._copy_exec = None
+        if ex is not None:
+            ex.shutdown(wait=True)
 
     def __enter__(self) -> "AsyncQHostWriter":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        if exc_type is None:
-            self.flush()
-        else:
-            self.discard()
+        try:
+            if exc_type is None:
+                self.flush()
+            else:
+                self.discard()
+        finally:
+            self._shutdown_exec()
         return False
 
 
@@ -2300,7 +2599,7 @@ def _stream_q_host_slice_to_device(
     local_devices: list,
     consume: bool = False,
 ):
-    """Stream ``spill.q_shards[q0_i:q1_i]`` onto device in ``<= _H2D_CHUNK_BYTES`` chunks."""
+    """Stream ``spill.q_shards[q0_i:q1_i]`` onto device with 2-strip double-buffered H2D (``<= 512 MiB``)."""
     import jax
     import jax.numpy as jnp
     import numpy as np
@@ -2312,25 +2611,41 @@ def _stream_q_host_slice_to_device(
     q0_sample = spill.q_shards[q0_i][local_devices[0]]
     shard_1q_bytes = int(q0_sample.nbytes)
     chunk_cap = _pinned_burst_cap()
+    # Per-strip cap for 2-strip double-buffered H2D: every single transfer stays
+    # <= _H2D_CHUNK_BYTES AND 2 concurrent in-flight strips stay <= PINNED_BURST_FLUSH_BYTES
+    # (<= 256 MiB/strip -> <= 512 MiB in flight at production defaults).
+    strip_cap = max(
+        1, min(int(_H2D_CHUNK_BYTES), int(PINNED_BURST_FLUSH_BYTES) // 2, 256 * 1024 * 1024)
+    )
     j_dtype = jnp.dtype(q0_sample.dtype)
     shape_t = (nq_out, *tuple(int(s) for s in spill.shape[1:]))
 
     # Choose the first axis >= 1 whose local extent > 1 can be chunked into
-    # strictly smaller strips (strip_rows < local_len).
+    # strictly smaller strips (strip_rows < local_len), targeting <= strip_cap (<= 256 MiB)
+    # so 2 strips in flight stay strictly <= chunk_cap (<= 512 MiB).
     split_axis: int | None = None
     split_local_len = 0
     split_strip_rows = 0
+    split_pipeline = False
     if shard_1q_bytes > chunk_cap and len(shape_t) >= 2:
         for ax in range(1, len(shape_t)):
             local_len = int(q0_sample.shape[ax])
             if local_len <= 1:
                 continue
             row_bytes = max(1, shard_1q_bytes // local_len)
-            sr = max(1, min(local_len, chunk_cap // row_bytes))
-            if sr < local_len:
+            sr_db = max(1, min(local_len, strip_cap // row_bytes))
+            if sr_db < local_len:
                 split_axis = ax
                 split_local_len = local_len
-                split_strip_rows = sr
+                split_strip_rows = sr_db
+                split_pipeline = (sr_db * row_bytes) <= strip_cap
+                break
+            sr_sb = max(1, min(local_len, chunk_cap // row_bytes))
+            if sr_sb < local_len:
+                split_axis = ax
+                split_local_len = local_len
+                split_strip_rows = sr_sb
+                split_pipeline = False
                 break
 
     if split_axis is None and nq_out == 1:
@@ -2347,6 +2662,12 @@ def _stream_q_host_slice_to_device(
     zero_fn = _get_stream_restore_zeros_fn(mesh, shape_t, j_dtype, sh)
     rep = NamedSharding(mesh, _P())
     out = zero_fn()
+    prev_strip = None
+    prev_stage_stack = None
+    cur_stage_stack = None
+    prev_done_q: int | None = None
+    n_loc_devs = len(local_devices)
+    step = 0
     try:
         if split_axis is not None:
             axis_factor = _spec_axis_factor(mesh, sh.spec, split_axis)
@@ -2356,29 +2677,68 @@ def _stream_q_host_slice_to_device(
                 slot = spill.q_shards[src_q]
                 q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
                 for r0 in range(0, split_local_len, split_strip_rows):
-                    h = min(split_strip_rows, split_local_len - r0)
-                    sl_tup = tuple(
-                        slice(r0, r0 + h) if ax == split_axis else slice(None)
-                        for ax in range(len(shape_t))
-                    )
-                    local_pairs = [
-                        (dev, slot[dev][sl_tup])
-                        for dev in local_devices
-                    ]
+                    r1 = min(split_local_len, r0 + split_strip_rows)
+                    cur_rows = r1 - r0
                     strip_global_shape = tuple(
-                        1 if ax == 0 else (axis_factor * h if ax == split_axis else shape_t[ax])
+                        1 if ax == 0 else (axis_factor * cur_rows if ax == split_axis else shape_t[ax])
                         for ax in range(len(shape_t))
                     )
+                    sl_tup = tuple(
+                        slice(r0, r1) if ax == split_axis else slice(None)
+                        for ax in range(len(shape_t))
+                    )
+                    ping = step & 1
+                    cur_stage_stack = contextlib.ExitStack()
+                    local_pairs = []
+                    for dev_idx, dev in enumerate(local_devices):
+                        view = slot[dev][sl_tup]
+                        if view.flags.c_contiguous:
+                            stage = view
+                        else:
+                            stage = cur_stage_stack.enter_context(
+                                _checkout_reusable_stage_buf(
+                                    view.shape, q0_sample.dtype,
+                                    slot=ping * n_loc_devs + dev_idx,
+                                )
+                            )
+                            _parallel_copy_2d(stage, view)
+                        local_pairs.append((dev, stage))
                     r0_dev = device_put_process_local_cached(np.int32(r0), rep)
                     strip_dev = put_local_device_shards(strip_global_shape, sh, local_pairs)
                     try:
-                        out = upd_strip_fn(out, strip_dev, q_dev, r0_dev)
-                        jax.block_until_ready(out)
-                    finally:
+                        if split_pipeline:
+                            if prev_strip is not None:
+                                jax.block_until_ready(out)
+                                if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
+                                    prev_strip.delete()
+                                prev_strip = None
+                                if prev_stage_stack is not None:
+                                    prev_stage_stack.close()
+                                    prev_stage_stack = None
+                                if consume and prev_done_q is not None:
+                                    release_q_slice(spill, prev_done_q, prev_done_q + 1)
+                                    prev_done_q = None
+                            out = upd_strip_fn(out, strip_dev, q_dev, r0_dev)
+                            prev_strip = strip_dev
+                            prev_stage_stack = cur_stage_stack
+                            strip_dev = None
+                            cur_stage_stack = None
+                            if r1 >= split_local_len:
+                                prev_done_q = src_q
+                            step += 1
+                        else:
+                            out = upd_strip_fn(out, strip_dev, q_dev, r0_dev)
+                            jax.block_until_ready(out)
+                            if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
+                                strip_dev.delete()
+                            strip_dev = None
+                            cur_stage_stack.close()
+                            cur_stage_stack = None
+                    except BaseException:
                         if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
                             strip_dev.delete()
-                        del strip_dev
-                if consume:
+                        raise
+                if (not split_pipeline) and consume:
                     release_q_slice(spill, src_q, src_q + 1)
         else:
             u_key = (_stream_mesh_key(mesh), sh.spec)
@@ -2389,23 +2749,58 @@ def _stream_q_host_slice_to_device(
                 upd_fn = jax.jit(_upd, donate_argnums=(0,), out_shardings=sh)
                 _STREAM_RESTORE_UPDATE_CACHE[u_key] = upd_fn
             q1_shape = (1, *shape_t[1:])
+            q_pipeline = shard_1q_bytes <= strip_cap
             for dst_q, src_q in enumerate(range(q0_i, q1_i)):
                 q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
                 slot = spill.q_shards[src_q]
                 sl = put_local_device_shards(
                     q1_shape, sh, [(dev, slot[dev]) for dev in local_devices])
                 try:
-                    out = upd_fn(out, sl, q_dev)
-                    jax.block_until_ready(out)
-                finally:
+                    if q_pipeline:
+                        if prev_strip is not None:
+                            jax.block_until_ready(out)
+                            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
+                                prev_strip.delete()
+                            prev_strip = None
+                            if consume and prev_done_q is not None:
+                                release_q_slice(spill, prev_done_q, prev_done_q + 1)
+                                prev_done_q = None
+                        out = upd_fn(out, sl, q_dev)
+                        prev_strip = sl
+                        prev_done_q = src_q
+                        sl = None
+                    else:
+                        out = upd_fn(out, sl, q_dev)
+                        jax.block_until_ready(out)
+                        if isinstance(sl, jax.Array) and not sl.is_deleted():
+                            sl.delete()
+                        sl = None
+                        if consume:
+                            release_q_slice(spill, src_q, src_q + 1)
+                except BaseException:
                     if isinstance(sl, jax.Array) and not sl.is_deleted():
                         sl.delete()
-                    del sl
-                if consume:
-                    release_q_slice(spill, src_q, src_q + 1)
+                    raise
+        if prev_strip is not None:
+            jax.block_until_ready(out)
+            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
+                prev_strip.delete()
+            prev_strip = None
+        if prev_stage_stack is not None:
+            prev_stage_stack.close()
+            prev_stage_stack = None
+        if consume and prev_done_q is not None:
+            release_q_slice(spill, prev_done_q, prev_done_q + 1)
+            prev_done_q = None
     except BaseException:
+        if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
+            prev_strip.delete()
         if isinstance(out, jax.Array) and not out.is_deleted():
             out.delete()
+        if cur_stage_stack is not None:
+            cur_stage_stack.close()
+        if prev_stage_stack is not None:
+            prev_stage_stack.close()
         raise
     return out
 
@@ -2527,7 +2922,10 @@ def release_host_spill(obj) -> None:
         release_q_slice(obj, 0, int(obj.shape[0]))
         return
     if isinstance(obj, HostSpill):
-        freed = sum(int(getattr(b, "nbytes", 0)) for b in obj.shards.values())
+        if isinstance(obj.shards, dict):
+            freed = sum(int(getattr(b, "nbytes", 0)) for b in obj.shards.values())
+        else:
+            freed = sum(int(getattr(b, "nbytes", 0)) for _, b in obj.shards)
         obj.release()
         if freed >= _HOST_HEAP_TRIM_MIN_BYTES:
             _maybe_trim_host_heap(freed)

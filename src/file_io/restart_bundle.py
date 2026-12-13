@@ -3312,6 +3312,150 @@ def create_contiguous_3d_dataset_early_alloc(
     ))
 
 
+def create_contiguous_datasets_early_alloc(
+    path: str,
+    specs: dict[str, tuple[tuple[int, ...], object]],
+    *,
+    mesh=None,
+    expected_bytes: int = 0,
+    mode: str = "w",
+) -> dict[str, int]:
+    """Rank-0 pre-allocate contiguous N-D HDF5 datasets with ``ALLOC_TIME_EARLY`` + ``FILL_TIME_NEVER``.
+
+    Creates ``path`` (with optional Lustre prestriping for ``expected_bytes`` when
+    ``mode == 'w'``), marks ``lorrax_io_committed = 0``, creates every dataset in
+    ``specs`` with contiguous native-endian early storage and zero fill bytes, and
+    broadcasts ``{dataset_name: file_byte_offset}`` to all ranks.
+    """
+    from .commit_state import prestripe_new_file
+    from .hdf5_owner import STACK_H5PY, open_scope
+
+    path_s = os.fspath(path)
+    norm_specs: list[tuple[str, tuple[int, ...], np.dtype]] = []
+    for name, (shape, dtype) in specs.items():
+        sh = tuple(int(s) for s in shape)
+        dt = np.dtype(dtype)
+        if not _is_native_byteorder(dt):
+            raise ValueError(
+                f"create_contiguous_datasets_early_alloc({name!r}): non-native dtype {dt}"
+            )
+        norm_specs.append((str(name), sh, dt))
+
+    def _create() -> dict[str, int]:
+        os.makedirs(os.path.dirname(path_s) or ".", exist_ok=True)
+        if mode == "w":
+            if os.path.lexists(path_s):
+                try:
+                    os.unlink(path_s)
+                except OSError:
+                    pass
+            if int(expected_bytes) > 0:
+                try:
+                    prestripe_new_file(path_s, expected_bytes=int(expected_bytes))
+                except Exception:  # noqa: BLE001
+                    pass
+        offsets: dict[str, int] = {}
+        with open_scope(path_s, STACK_H5PY, mode, where="posix_prealloc_multi"), \
+                open_h5_settled(path_s, mode) as f:
+            set_commit_state(f, False)
+            for name, sh, dt in norm_specs:
+                if name in f:
+                    del f[name]
+                dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+                dcpl.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
+                dcpl.set_fill_time(h5py.h5d.FILL_TIME_NEVER)
+                space = h5py.h5s.create_simple(sh)
+                tid = h5py.h5t.py_create(dt)
+                dset_id = h5py.h5d.create(f.id, name.encode("utf-8"), tid, space, dcpl=dcpl)
+                try:
+                    off = int(dset_id.get_offset())
+                finally:
+                    dset_id.close()
+                if off < 0:
+                    raise RuntimeError(
+                        f"create_contiguous_datasets_early_alloc({name!r}): "
+                        f"dataset offset is undefined ({off})"
+                    )
+                offsets[name] = off
+            f.flush()
+        return offsets
+
+    return dict(rank0_read_payload(
+        path_s, stage="posix_prealloc.multi", read=_create, mesh=mesh,
+    ))
+
+
+def probe_contiguous_nd_datasets(
+    path: str,
+    specs: dict[str, tuple[tuple[int, ...], object]],
+    *,
+    mesh=None,
+    require_committed: bool = False,
+) -> dict[str, int] | None:
+    """Collectively verify contiguous native-endian HDF5 datasets and return ``{name: offset}`` or ``None``."""
+    path_s = os.fspath(path)
+    norm_specs = [
+        (str(name), tuple(int(s) for s in shape), np.dtype(dtype))
+        for name, (shape, dtype) in specs.items()
+    ]
+
+    def _read() -> dict[str, int] | None:
+        if not os.path.exists(path_s):
+            return None
+        try:
+            fsize = int(os.stat(path_s).st_size)
+            offsets: dict[str, int] = {}
+            with open_h5_settled(path_s, "r") as f:
+                if require_committed:
+                    assert_committed(f, path=path_s)
+                for name, exp_sh, exp_dt in norm_specs:
+                    if name not in f:
+                        return None
+                    ds = f[name]
+                    if (
+                        ds.chunks is not None
+                        or ds.compression is not None
+                        or bool(ds.fletcher32)
+                        or bool(ds.shuffle)
+                        or ds.scaleoffset is not None
+                    ):
+                        return None
+                    dt = np.dtype(ds.dtype)
+                    sh = tuple(int(s) for s in ds.shape)
+                    if (not _is_native_byteorder(dt)) or dt != exp_dt or sh != exp_sh:
+                        return None
+                    off = ds.id.get_offset()
+                    if off is None or int(off) < 0:
+                        return None
+                    nbytes = int(np.prod(sh)) * int(dt.itemsize)
+                    if fsize < int(off) + nbytes:
+                        return None
+                    offsets[name] = int(off)
+            return offsets
+        except Exception:  # noqa: BLE001
+            return None
+
+    return rank0_read_payload(
+        path_s, stage="posix_probe.multi", read=_read, mesh=mesh,
+    )
+
+
+def commit_posix_h5_file(path: str, *, stage: str = "posix_commit") -> None:
+    """Barrier across all ranks and mark ``lorrax_io_committed = 1`` on rank 0."""
+    from common.collectives import barrier, rank0_transaction
+    from .hdf5_owner import STACK_H5PY, open_scope
+
+    path_s = os.fspath(path)
+    barrier(stage)
+
+    def _commit_receipt():
+        with open_scope(path_s, STACK_H5PY, "a", where=stage), \
+                open_h5_settled(path_s, "a") as f:
+            set_commit_state(f, True)
+
+    rank0_transaction(path_s, stage=stage, write=_commit_receipt)
+
+
 def _device_row_blocks(mesh_xy: Mesh, mu_p: int) -> tuple[int, list[tuple[object, int, int, int]]] | None:
     """Return ``(r_loc, [(dev, ix, iy, row_start), ...])`` for ``P(None, ('x', 'y'), None)``."""
     px = int(mesh_xy.shape["x"])
@@ -3675,6 +3819,8 @@ class ContiguousH5RowAsyncWriter:
     strips (immediately freeing GPU HBM), and writes each rank's disjoint byte
     range asynchronously on a single worker thread (zero MPI / HDF5 / NCCL calls).
     """
+
+    d2h_done_on_submit: bool = True
 
     def __init__(
         self,

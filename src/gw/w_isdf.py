@@ -2481,6 +2481,26 @@ def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
 _PINNED_BURST_FLUSH_BYTES = PINNED_BURST_FLUSH_BYTES
 
 
+def _writer_d2h_done_on_submit(writer) -> bool:
+    """Return True when ``writer.submit()`` finishes GPU D2H synchronously (host-only async I/O).
+
+    Writers such as :class:`file_io.restart_bundle.ContiguousH5RowAsyncWriter`
+    (and :class:`gw.gw_output.DirectW0SlabWriter` backed by one) complete all
+    GPU->host staging and free GPU buffers synchronously inside ``submit()``,
+    leaving only pure host ``os.pwrite`` on a background thread.  Flushing such
+    writers before ``q + 1`` H2D or Dyson solve would serialize disk writes with
+    compute for zero GPU/pinned-memory benefit; instead they drain only right
+    before the next ``submit()`` and at loop end.
+    """
+    flag = getattr(writer, "d2h_done_on_submit", None)
+    if flag is not None:
+        return bool(flag)
+    pw = getattr(writer, "_posix_writer", None)
+    if pw is not None:
+        return bool(getattr(pw, "d2h_done_on_submit", False))
+    return False
+
+
 def _run_1q_host_staged_dyson(
     V_flat,
     chi_flat,
@@ -2527,10 +2547,6 @@ def _run_1q_host_staged_dyson(
     v_is_spill = (V_flat is not None) and collectives.is_host_spill(V_flat)
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     shard_bytes = 16 * (int(n_ext) // px) * (int(n_ext) // py)
-    # Drain q-1 async D2H BEFORE q H2D when 1*M >= 512 MiB (avoid overlapping
-    # multi-GB D2H/H2D bursts in PJRT's pinned BFC pool) or when v_slice_fn
-    # may run GPU work (e.g. unfold_isdf_operator) during 1-q V staging.
-    flush_before_h2d = (shard_bytes >= _PINNED_BURST_FLUSH_BYTES) or (v_slice_fn is not None)
 
     out_spill = (
         out_host if out_host is not None else
@@ -2550,6 +2566,17 @@ def _run_1q_host_staged_dyson(
         )
         prog.start()
     with writer_cm as writer:
+        d2h_done_on_submit = _writer_d2h_done_on_submit(writer)
+        # Drain q-1 async D2H BEFORE q H2D when 1*M >= 512 MiB (avoid overlapping
+        # multi-GB D2H/H2D bursts in PJRT's pinned BFC pool) or when v_slice_fn
+        # may run GPU work (e.g. unfold_isdf_operator) during 1-q V staging.
+        # Skip BOTH pre-H2D and pre-solve flushes when the writer already completed
+        # GPU D2H inside submit() (pure host os.pwrite overlaps q+1 H2D & Dyson,
+        # flushing only right before the next submit() and at loop end).
+        flush_before_h2d = (not d2h_done_on_submit) and (
+            (shard_bytes >= _PINNED_BURST_FLUSH_BYTES) or (v_slice_fn is not None)
+        )
+        flush_before_solve = (not d2h_done_on_submit) and (not flush_before_h2d)
         try:
             for q0 in range(nb):
                 q1 = q0 + 1
@@ -2575,7 +2602,7 @@ def _run_1q_host_staged_dyson(
                         chi_c = collectives.slice_host_spill(chi_flat, q0, q1)
                         if release_chi_on_consume and isinstance(chi_flat, collectives.QHostSpill):
                             collectives.release_q_slice(chi_flat, q0, q1)
-                    if not flush_before_h2d:
+                    if flush_before_solve:
                         # Drain q0-1 async D2H BEFORE peak solve -> 0 B net peak increase.
                         with timing.section("dyson.1q_d2h"):
                             writer.flush()
@@ -2606,7 +2633,7 @@ def _run_1q_host_staged_dyson(
                             writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
                     else:
                         if (sync_last_when_no_output and q0 == nb - 1
-                                and not getattr(writer, "_pending", None)
+                                and not getattr(writer, "has_pending", bool(getattr(writer, "_pending", None)))
                                 and isinstance(W_c, jax.Array)
                                 and not isinstance(W_c, jax.core.Tracer)
                                 and not W_c.is_deleted()):
