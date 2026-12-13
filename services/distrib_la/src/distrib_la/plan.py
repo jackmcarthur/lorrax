@@ -810,7 +810,7 @@ def _reshard_stack_program_cached(op: str, mesh: Mesh, shape: tuple, dtype: str,
     def _run_checked(a):
         return checked("eigh", tuple(attempts), lambda r: _local_eigh_errors(a, *r, mesh=mesh, cut=cut),
                        (a,), constrain=eigh_layout(mesh, 3),
-                       final=phase != "first")
+                       final=phase != "first", mesh=mesh)
     return jax.jit(_run_checked, out_shardings=(out, replicated))
 
 
@@ -1891,7 +1891,7 @@ class Plan:
             sketch, A, B = jax.lax.optimization_barrier((sketch, A, B))
             X = call(A, B, mesh=mesh, **kwargs)
             return checked("solve_lu", (lambda x: x,), lambda x: solve_errors(sketch, x, mesh),
-                           (X,), n=A.shape[-1], dtype=A.dtype)
+                           (X,), n=A.shape[-1], dtype=A.dtype, mesh=mesh)
         return safe
 
     def __call__(self, A, *args, _rounds: int | None = None, **kwargs):

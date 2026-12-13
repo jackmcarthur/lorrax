@@ -719,3 +719,419 @@ def test_w27f_7_tangential_all_gather_no_negative_axis_literals():
     a_np = (rng.normal(size=(2, 8, 8)) + 1j * rng.normal(size=(2, 8, 8))).astype(np.complex128)
     diag = _face_diagonal_real(jax.device_put(a_np, sh))
     np.testing.assert_allclose(np.asarray(diag), np.real(np.diagonal(a_np, axis1=-2, axis2=-1)), atol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# Adversarial Audit #1 regressions (P1-1..P1-5, P2-1..P2-5)
+# ---------------------------------------------------------------------------
+
+
+def test_w27f_audit_p1_1_reusable_stage_buf_concurrent_lease():
+    """_checkout_reusable_stage_buf gives exclusive slot leases; concurrent callers
+    get uncached fallbacks and cache clears while leased never re-insert stale buffers."""
+    import threading
+    from common import collectives
+
+    collectives.clear_collectives_staging_cache()
+    entered = threading.Event()
+    release = threading.Event()
+    holder: dict[str, object] = {}
+
+    def _worker():
+        with collectives._checkout_reusable_stage_buf((1, 8, 8), np.complex128, slot=0) as buf:
+            buf[:] = 1.5 - 2.5j
+            holder["ptr"] = buf.ctypes.data
+            entered.set()
+            assert release.wait(timeout=5.0)
+            holder["intact"] = bool(np.all(buf == (1.5 - 2.5j)))
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        assert 0 in collectives._REUSABLE_STAGE_CHECKED_OUT
+        assert 0 not in collectives._REUSABLE_STAGE_BUF
+        # Concurrent checkout of busy slot 0 must allocate an uncached distinct buffer.
+        with collectives._checkout_reusable_stage_buf((1, 8, 8), np.complex128, slot=0) as other:
+            assert other.ctypes.data != holder["ptr"]
+            other[:] = 99.0 + 1.0j
+        release.set()
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+
+    assert holder["intact"] is True
+    assert 0 not in collectives._REUSABLE_STAGE_CHECKED_OUT
+    assert 0 in collectives._REUSABLE_STAGE_BUF
+
+    # Sequential checkout after release reuses the exact same backing buffer.
+    with collectives._checkout_reusable_stage_buf((1, 4, 4), np.complex128, slot=0) as reused:
+        assert reused.ctypes.data == holder["ptr"]
+
+    # Clearing cache while a buffer is leased must NOT re-insert it on exit.
+    with collectives._checkout_reusable_stage_buf((1, 8, 8), np.complex128, slot=1) as _leased:
+        collectives.clear_collectives_staging_cache()
+        assert len(collectives._REUSABLE_STAGE_BUF) == 0
+    assert len(collectives._REUSABLE_STAGE_BUF) == 0
+    assert len(collectives._REUSABLE_STAGE_CHECKED_OUT) == 0
+
+
+def test_w27f_audit_p1_2_80ry_86910_fit_ppm_and_staged_fit_under_76gb():
+    """Wave 27F host-direct GN-PPM fit & screening staged_fit stay O(M) (< 76 GB)
+    on 80 Ry 8x8 N_mu=86,910 centroids with large Q (no stale 0.75*QM / 1.0*QM+2*F cliff)."""
+    from common.memory_plan import build_gw_memory_plan
+    from gw.gw_config import ComputeMode
+    from gw.screening import screening_host_staging_plan
+    from gw.stage_inventory import Deck, stage_prices
+
+    # 80 Ry 8x8 MoS2 (N_mu=86,910, Q=10 -> QM=75.5 GB, P=16, F~17.4 GB):
+    # stale 0.75*QM + F = 74.1 GB and 1.0*QM + 2*F = 110.3 GB (> 76 GB)!
+    budget = 63.4e9
+    m_bytes = 16.0 * (86910.0 ** 2) / 16.0
+    f_bytes = 17.4e9
+    scr = screening_host_staging_plan(
+        n_mu=86910, n_q=10, ranks=16, F_bytes=f_bytes,
+        budget_bytes=budget, platform="CUDA", mode=ComputeMode.GN_PPM,
+        trs_allowed=True, persist_w0=True, persist_v=True,
+        host_budget_bytes=51.2e9,
+    )
+    assert scr.mode == "host_staged"
+    assert scr.staged_peak_bytes == pytest.approx(max(scr.dyson_t2_bytes, f_bytes + m_bytes))
+    assert scr.staged_peak_bytes < 76.0e9
+
+    deck = Deck(
+        nk=64, n_parent=10, nq=10, ns=1, nb=20032, nb_qp=1216, ng=200000,
+        fft=(160, 160, 128), nmu=86910, kgrid=(8, 8, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False, ng_zeta=130000,
+    )
+    prices = stage_prices(deck, 16, budget=budget, platform="CUDA", linalg="distributed")
+    fit_price = dict(prices["GN-PPM fit"])["only"]
+    assert fit_price.bytes() < 76.0e9
+    assert "0.75*QM" not in fit_price.xla.source
+
+    plan = build_gw_memory_plan(
+        nk=64, n_parent=10, nq_irr=10, nb_sigma=1216, nb_chi=20032, n_mu=86910, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=budget, limit_bytes=76.0e9, total_bytes=85.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=200000, ng_zeta=130000,
+        compute_mode="gn_ppm", sys_dim=2, fft_grid=(160, 160, 128), kgrid=(8, 8, 1),
+        trs_allowed=True, persist_w0=True, include_hartree=False, self_consistent=False,
+        write_zeta_file=False,
+    )
+    sigma_stage = {s.name: s for s in plan.stages}["4. Self-energy Sigma"]
+    assert sigma_stage.peak_bytes < 76.0e9
+
+
+def test_w27f_audit_p1_3_disk_backed_v_triggers_at_2_5_qm_when_w0_not_disk_backed():
+    """With disk_backed_w0=False (persist_w0=False) and host budget between
+    2*QM+2*M and 3*QM+2*M (e.g. 2.5*QM), disk_backed_v MUST engage to avoid host OOM."""
+    from gw.gw_config import ComputeMode
+    from gw.screening import screening_host_staging_plan
+
+    n_mu, n_q, ranks = 32768, 10, 16
+    m = 16.0 * (float(n_mu) ** 2) / float(ranks)
+    qm = float(n_q) * m
+
+    plan_25 = screening_host_staging_plan(
+        n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=8.0e9,
+        budget_bytes=20.0e9, platform="CUDA", mode=ComputeMode.GN_PPM,
+        trs_allowed=True, persist_w0=False, persist_v=True, release_v=True,
+        host_budget_bytes=2.5 * qm,
+    )
+    assert plan_25.mode == "host_staged"
+    assert plan_25.disk_backed_w0 is False
+    assert plan_25.disk_backed_v is True
+    assert plan_25.host_bytes == pytest.approx(2.0 * qm + 2.0 * m)
+    assert plan_25.host_bytes <= 2.5 * qm
+
+    # Above 3*QM + 2*M, disk_backed_v stays False.
+    plan_35 = screening_host_staging_plan(
+        n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=8.0e9,
+        budget_bytes=20.0e9, platform="CUDA", mode=ComputeMode.GN_PPM,
+        trs_allowed=True, persist_w0=False, persist_v=True, release_v=True,
+        host_budget_bytes=3.5 * qm,
+    )
+    assert plan_35.disk_backed_w0 is False
+    assert plan_35.disk_backed_v is False
+    assert plan_35.host_bytes == pytest.approx(3.0 * qm + 2.0 * m)
+
+
+def test_w27f_audit_p1_4_write_w0_qmunu_does_not_delete_aliased_v_p(monkeypatch, tmp_path):
+    """write_w0_qmunu_to_h5 must not delete v_p before writing when unfold_isdf_operator
+    short-circuits and returns v_p unchanged (row_q is v_p)."""
+    import h5py
+    import symmetry_maps
+    from gw import gw_output
+    from symmetry_maps import QirrOperator
+
+    mesh = _mesh2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(27104)
+    n_mu = 8
+    w_np = (rng.normal(size=(1, n_mu, n_mu)) + 1j * rng.normal(size=(1, n_mu, n_mu))).astype(np.complex128)
+    w_spill = _make_q_host_spill(w_np, sh)
+
+    # Non-zero L_table[0] makes id_sym0=False so _unfold_op is called with sym_i=0;
+    # mock _unfold_op to short-circuit and return v_p identically (row_q is v_p).
+    w_qirr = QirrOperator(
+        values=w_spill,
+        irr_idx=np.asarray([0], dtype=np.int32),
+        sym_idx=np.asarray([0], dtype=np.int32),
+        sym_perm=np.arange(n_mu, dtype=np.int32)[None, :],
+        L_table=np.ones((1, n_mu, 3), dtype=np.int32),
+        q_irr_frac=np.zeros((1, 3), dtype=np.float64),
+        n_sym_spatial=1,
+        full_rows=1,
+        trs_rule="conj",
+    )
+
+    unfold_called = []
+
+    def _identity_unfold(v_p, **kwargs):
+        unfold_called.append(True)
+        return v_p
+
+    monkeypatch.setattr(symmetry_maps, "unfold_isdf_operator", _identity_unfold)
+
+    h5_path = tmp_path / "w0_alias.h5"
+    gw_output._stream_write_w0_slab(str(h5_path), w_qirr, n_rmu_logical=n_mu, mesh=mesh)
+    assert len(unfold_called) == 1
+    with h5py.File(h5_path, "r") as hf:
+        np.testing.assert_array_equal(np.asarray(hf["W0_qmunu"]), w_np)
+
+
+def test_w27f_audit_p1_5_parallel_copy_and_map_host_chunks_drain_futures_on_error(monkeypatch):
+    """_parallel_copy_2d (scatter & direct) and _map_host_chunks wait for all sibling
+    futures to finish before propagating an exception (preventing use-after-free)."""
+    import threading
+    import time
+    from common import collectives
+    from gw import minimax_screening as ms
+
+    # A) _map_host_chunks drains sibling thread before raising.
+    sibling_started = threading.Event()
+    sibling_done = threading.Event()
+
+    def _task_fn(idx: int):
+        if idx == 0:
+            sibling_started.wait(timeout=2.0)
+            raise RuntimeError("chunk0 boom")
+        sibling_started.set()
+        time.sleep(0.05)
+        sibling_done.set()
+        return idx
+
+    with pytest.raises(RuntimeError, match="chunk0 boom"):
+        ms._map_host_chunks(_task_fn, [(0,), (1,)], workers=2, parallel=True)
+    assert sibling_done.is_set()
+
+    # B) _parallel_copy_2d (both direct and col-scatter paths) drains siblings on error.
+    for scatter in (False, True):
+        sib_started = threading.Event()
+        sib_done = threading.Event()
+        call_n = {"n": 0}
+        lock = threading.Lock()
+        orig_copyto = np.copyto
+
+        def _flaky_copyto(dst, src, *args, **kwargs):
+            with lock:
+                idx = call_n["n"]
+                call_n["n"] += 1
+            if idx == 0:
+                sib_started.wait(timeout=2.0)
+                raise RuntimeError(f"copyto boom scatter={scatter}")
+            sib_started.set()
+            time.sleep(0.05)
+            orig_copyto(dst, src, *args, **kwargs)
+            sib_done.set()
+
+        monkeypatch.setattr(np, "copyto", _flaky_copyto)
+        src = np.ones((8, 8), dtype=np.float64)
+        dst = np.zeros((8, 8), dtype=np.float64)
+        kw = dict(src_cols=np.arange(8), dst_cols=np.arange(8)) if scatter else {}
+        with pytest.raises(RuntimeError, match=f"copyto boom scatter={scatter}"):
+            collectives._parallel_copy_2d(dst, src, min_bytes=1, max_workers=2, **kw)
+        monkeypatch.setattr(np, "copyto", orig_copyto)
+        assert sib_done.is_set()
+
+
+def test_w27f_audit_p2_1_distrib_la_plan_checked_passes_explicit_mesh_under_jit(monkeypatch):
+    """Plan._checked_solve and _reshard_stack_program_cached pass mesh=mesh explicitly to
+    checked(...) so _all_ranks(verdict, eff_mesh) runs inside jax.jit on DynamicJaxprTracers."""
+    import importlib
+    from distrib_la import _result_check as rc
+    dla_plan = importlib.import_module("distrib_la.plan")
+
+    mesh = _mesh2x2()
+    face_sh = NamedSharding(mesh, P("x", "y"))
+    n = 8
+
+    # Spy on solve_errors so rank (0,0) sees huge error while peers see 0.0.
+    def _rank0_bad_solve_errors(sketch, x, m):
+        def _loc(a):
+            is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+            return jnp.where(is_r0, jnp.float64(1.0), jnp.float64(0.0))
+        err = jax.shard_map(_loc, mesh=m, in_specs=P("x", "y"), out_specs=P(), check_vma=False)(x)
+        return (err,)
+
+    monkeypatch.setattr(rc, "solve_errors", _rank0_bad_solve_errors)
+
+    dummy_plan = object.__new__(dla_plan.Plan)
+    safe_fn = dummy_plan._checked_solve(lambda A, B, *, mesh, **kw: B)
+
+    a_dev = jax.device_put(np.eye(n, dtype=np.float64), face_sh)
+    b_dev = jax.device_put(np.ones((n, n), dtype=np.float64), face_sh)
+
+    @jax.jit
+    def _jitted_solve(a, b):
+        return safe_fn(a, b, mesh=mesh)
+
+    out, (failed, _tbl) = _jitted_solve(a_dev, b_dev)
+    assert bool(failed) is True
+    # Every device must agree on failure and poison all 4 shards with NaN.
+    assert np.all(np.isnan(np.asarray(out)))
+
+    # Verify _reshard_stack_program_cached also forwards mesh=mesh explicitly.
+    seen_meshes = []
+    orig_checked = rc.checked
+
+    def _spy_checked(*args, **kwargs):
+        seen_meshes.append(kwargs.get("mesh"))
+        return orig_checked(*args, **kwargs)
+
+    monkeypatch.setattr(rc, "checked", _spy_checked)
+    dla_plan._reshard_stack_program_cached.cache_clear()
+    prog = dla_plan._reshard_stack_program("eigh", mesh, (1, n, n), "float64", 1, "first")
+    x_stack = jax.device_put(np.eye(n, dtype=np.float64)[None, :, :], NamedSharding(mesh, P(None, "x", "y")))
+    prog(x_stack)
+    assert seen_meshes and seen_meshes[-1] is mesh
+
+
+def test_w27f_audit_p2_2_memory_plan_qsgw_passes_release_v_false():
+    """memory_plan computes is_sc before screening_host_staging_plan and passes
+    release_v=(not is_sc) so QSGW truthfully keeps V_host (+1.0*QM) and disables disk_backed_v."""
+    from common.memory_plan import _evaluate_gw_stage_model
+    from gw.stage_inventory import Deck
+
+    # 80 Ry / 73k MoS2 at P=16, host_budget=51.2 GB: one-shot triggers disk_backed_v=True
+    # (host_extra ~ 1.5625*QM + 2*M), while QSGW (self_consistent=True) keeps V_host
+    # (disk_backed_v=False, host_extra ~ 2.5625*QM + 2*M -> +1.0*QM higher).
+    n_mu, n_q, ranks = 73216, 5, 16
+    m = 16.0 * (float(n_mu) ** 2) / float(ranks)
+    qm = float(n_q) * m
+    deck = Deck(
+        nk=9, n_parent=5, nq=n_q, ns=1, nb=20032, nb_qp=1216, ng=200000,
+        fft=(160, 160, 128), nmu=n_mu, kgrid=(3, 3, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False, ng_zeta=130000,
+    )
+    common_kw = dict(
+        deck=deck, mesh_shape=(4, 4), budget_bytes=63.4e9, linalg="distributed",
+        backend="CUDA", host_budget_bytes=51.2e9,
+    )
+    m_oneshot = _evaluate_gw_stage_model(**common_kw, self_consistent=False)
+    m_qsgw = _evaluate_gw_stage_model(**common_kw, self_consistent=True)
+
+    assert m_oneshot.host_extra == pytest.approx(1.5625 * qm + 2.0 * m)
+    assert m_qsgw.host_extra == pytest.approx(2.5625 * qm + 2.0 * m)
+    assert m_qsgw.host_extra - m_oneshot.host_extra == pytest.approx(1.0 * qm)
+
+
+def test_w27f_audit_p2_3_advise_hugepage_non_contiguous_and_dcl_order(monkeypatch):
+    """_advise_hugepage rejects non-contiguous views without calling madvise and checks
+    _LIBC_MADVISE_INIT before reading _LIBC_MADVISE."""
+    from common import collectives
+
+    calls = []
+
+    def _spy_madvise(addr, length, advice):
+        calls.append((addr, length, advice))
+        return 0
+
+    monkeypatch.setattr(collectives, "_LIBC_MADVISE_INIT", True)
+    monkeypatch.setattr(collectives, "_LIBC_MADVISE", _spy_madvise)
+    monkeypatch.setattr(collectives, "_HUGEPAGE_MIN_BYTES", 4096)
+
+    # Non-contiguous view >= threshold must return False without calling madvise.
+    base = np.empty((64, 128), dtype=np.float64, order="C")
+    non_contig = base[:, ::2]
+    assert not non_contig.flags.c_contiguous
+    assert non_contig.nbytes >= 4096
+    assert collectives._advise_hugepage(non_contig) is False
+    assert calls == []
+
+    # C-contiguous array >= threshold succeeds and invokes madvise.
+    contig = np.empty((64, 128), dtype=np.float64, order="C")
+    assert collectives._advise_hugepage(contig) is True
+    assert len(calls) == 1
+
+    # DCL source check: _LIBC_MADVISE_INIT must be tested before reading fn = _LIBC_MADVISE.
+    src = inspect.getsource(collectives._advise_hugepage)
+    assert src.index("if not _LIBC_MADVISE_INIT:") < src.index("fn = _LIBC_MADVISE")
+
+
+def test_w27f_audit_p2_4_finite_max_abs_slice_subnormal_later_tiles():
+    """_finite_max_abs_slice scans later tiles with underflowing squares (tile_max2 == 0)
+    whenever best_mag2 == 0.0, even after an earlier subnormal set best_abs > 0."""
+    from gw.gw_init import _finite_max_abs_slice
+
+    tile_elems = (1 << 20) // 16  # 65,536 complex128 elements per 1 MiB tile
+    arr = np.zeros(3 * tile_elems, dtype=np.complex128)
+    arr[5] = 1.0e-200 + 0.0j
+    arr[tile_elems + 17] = 5.0e-180 + 0.0j
+    arr[2 * tile_elems + 29] = 0.0 + 9.0e-170j
+
+    n_bad, n_nan, max_abs = _finite_max_abs_slice(arr)
+    assert (n_bad, n_nan) == (0, 0)
+    assert max_abs == pytest.approx(9.0e-170, rel=1e-14, abs=0.0)
+
+
+def test_w27f_audit_p2_5_write_q_host_subtile_nq0_and_invalid_static_double_buf_cap(monkeypatch):
+    """write_q_host_subtile handles nq_sub == 0 cleanly on the strip path, and
+    _InvalidStaticSubtileSource respects collectives._double_buf_strip_cap()."""
+    from common import collectives
+    from gw import ppm_sigma as ps
+
+    mesh = _mesh2x2()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    # A) write_q_host_subtile with nq_sub == 0 (forced onto GPU strip branch) must not IndexError.
+    spill = collectives.allocate_q_host_spill((2, 8, 8), np.complex128, sh, preallocate=True)
+    empty_sub = jax.device_put(np.zeros((0, 8, 8), dtype=np.complex128), sh)
+    monkeypatch.setattr(collectives, "_is_cpu_array", lambda _a: False)
+    collectives.write_q_host_subtile(spill, empty_sub, 0, 0, 4, 0, 0, 4, delete=True)
+    assert empty_sub.is_deleted()
+    spill.delete()
+
+    # B) _InvalidStaticSubtileSource respects PINNED_BURST_FLUSH_BYTES via _double_buf_strip_cap().
+    rng = np.random.default_rng(27205)
+    nq, n_mu = 1, 16
+    om_np = (0.5 + np.abs(rng.standard_normal((nq, n_mu, n_mu)))).astype(np.float64)
+    b_np = (rng.normal(size=(nq, n_mu, n_mu)) + 1j * rng.normal(size=(nq, n_mu, n_mu))).astype(np.complex128)
+    val_np = rng.random((nq, n_mu, n_mu)) > 0.4
+    om_sp = _make_q_host_spill(om_np, sh)
+    b_sp = _make_q_host_spill(b_np, sh)
+    val_sp = _make_q_host_spill(val_np, sh)
+
+    # Lower ONLY PINNED_BURST_FLUSH_BYTES (leave _H2D_CHUNK_BYTES & _INVALID_STATIC_STRIP_CAP_BYTES large):
+    # strip_cap = 800 // 2 = 400 B -> at 25 B/elem & 8 cols/row (200 B/row) => strip_rows = 2 (<= 4 strips).
+    monkeypatch.setattr(collectives, "PINNED_BURST_FLUSH_BYTES", 800)
+    put_shapes: list[tuple[int, ...]] = []
+    orig_put = collectives.put_local_device_shards
+
+    def _spy_put(gshape, shd, pairs):
+        put_shapes.append(tuple(int(s) for s in gshape))
+        return orig_put(gshape, shd, pairs)
+
+    monkeypatch.setattr(collectives, "put_local_device_shards", _spy_put)
+    src = ps._InvalidStaticSubtileSource(
+        mesh_xy=mesh, omega_q=om_sp, b_q=b_sp, valid_mask_q=val_sp,
+        fallback_omega=1.25, n_invalid_q=np.array([10], dtype=np.int64),
+    )
+    got = np.asarray(collectives.gather_to_host(src.read_subtile_3d(0, n_mu // 2, 0, n_mu // 2, sh)))
+    ref = np.where((om_np > 1e-14) & (~val_np), (-2.0 / 1.25) * b_np, 0.0)
+    np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
+    # 4 strips * 3 fields (Omega, B, valid) = 12 puts, each strip global height = 2 * 2 = 4 (local h = 2).
+    assert len(put_shapes) == 12
+    assert all(s == (1, 4, 16) for s in put_shapes)
+    om_sp.delete()
+    b_sp.delete()
+    val_sp.delete()

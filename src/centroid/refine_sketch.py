@@ -469,6 +469,7 @@ def _mix_sharded_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: in
     import jax.numpy as jnp
     from jax import lax, shard_map
     from jax.sharding import NamedSharding, PartitionSpec
+    from common.collectives import ordered_psum_scatter
 
     axes = tuple(mesh.axis_names)
     n_dev = int(mesh.devices.size)
@@ -488,7 +489,7 @@ def _mix_sharded_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: in
             m_blk = lax.dynamic_slice_in_dim(
                 mix_loc.reshape(n_dev, r_loc, bl), r_off, width, axis=1).reshape(n_dev * width, bl)
             part = jnp.einsum("sb,kbr->ksr", m_blk, x2).reshape(kc, n_dev * width, n_s, n_g)
-            reduced = lax.psum_scatter(part, axes, scatter_dimension=1, tiled=True) if n_dev > 1 else part
+            reduced = ordered_psum_scatter(part, axes, scatter_dimension=1, tiled=True) if n_dev > 1 else part
             cur_sl = lax.dynamic_slice_in_dim(acc_cur, r_off, width, axis=1)
             return lax.dynamic_update_slice_in_dim(acc_cur, cur_sl + reduced, r_off, axis=1)
 

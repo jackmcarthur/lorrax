@@ -421,6 +421,302 @@ def _raw_reim_to_complex_vflip(raw_reim: np.ndarray) -> np.ndarray:
     return c_buf.view(np.complex128)[..., 0][..., ::-1]
 
 
+@lru_cache(maxsize=8)
+def _evec_sharded_vflip_fns(mesh, ps4: tuple):
+    """Cached device ``(re, im) -> complex128`` + valence-flip programs on ``(mesh, ps4)``."""
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    out_sh = NamedSharding(mesh, P(*ps4))
+    raw_sh = NamedSharding(mesh, P(None, ps4[0], ps4[1], ps4[2], ps4[3], None, None))
+    rep_sh = NamedSharding(mesh, P())
+
+    def _convert_vflip(raw):
+        c = lax.complex(raw[0, :, :, :, :, 0, 0], raw[0, :, :, :, :, 0, 1])
+        return jnp.flip(c, axis=3)
+
+    def _convert_vflip_insert(dst, raw, si_i, ki_i, ci_i, vi_i):
+        c = lax.complex(raw[0, :, :, :, :, 0, 0], raw[0, :, :, :, :, 0, 1])
+        c = jnp.flip(c, axis=3)
+        return lax.dynamic_update_slice(dst, c, (si_i, ki_i, ci_i, vi_i))
+
+    convert_fn = jax.jit(_convert_vflip, in_shardings=(raw_sh,), out_shardings=out_sh)
+    insert_fn = jax.jit(
+        _convert_vflip_insert,
+        donate_argnums=(0,),
+        in_shardings=(out_sh, raw_sh, rep_sh, rep_sh, rep_sh, rep_sh),
+        out_shardings=out_sh,
+    )
+    return convert_fn, insert_fn
+
+
+def _read_eigenvectors_sharded_slabio(
+    path_str: str,
+    *,
+    s0: int,
+    n_sel: int,
+    nk: int,
+    nc: int,
+    nv: int,
+    mesh,
+    partition_spec,
+    chunk_bytes: int | None = None,
+):
+    """Stream BGW eigenvectors directly into a sharded ``jax.Array`` via ``SlabIO`` (zero ``A_host``)."""
+    import math
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from file_io._slab_io_ffi import prechecked_ro_open
+    from file_io.slab_io import SlabIO, adaptive_chunk_bytes
+
+    ps_raw = tuple(partition_spec)
+    if len(ps_raw) > 4:
+        raise ValueError(
+            f"load_eigenvectors_h5: partition_spec has {len(ps_raw)} dims, "
+            "expected <= 4 for (N, nk, nc, nv)"
+        )
+    ps4 = ps_raw + (None,) * (4 - len(ps_raw))
+    ps7 = P(None, ps4[0], ps4[1], ps4[2], ps4[3], None, None)
+    out_sh = NamedSharding(mesh, P(*ps4))
+
+    def _axis_div(entry) -> int:
+        if entry is None:
+            return 1
+        if isinstance(entry, str):
+            return int(mesh.shape[entry])
+        return int(math.prod(int(mesh.shape[a]) for a in entry))
+
+    d_s, d_k, d_c, d_v = (_axis_div(e) for e in ps4)
+    for ax_name, dim, div in (
+        ("n_sel", n_sel, d_s), ("nk", nk, d_k), ("nc", nc, d_c), ("nv", nv, d_v),
+    ):
+        if dim % div != 0:
+            raise ValueError(
+                f"load_eigenvectors_h5: dimension {ax_name}={dim} is not divisible by "
+                f"mesh shard divisor {div} for partition_spec={partition_spec!r}"
+            )
+
+    if n_sel == 0:
+        return jax.jit(
+            lambda: jnp.zeros((0, nk, nc, nv), dtype=jnp.complex128),
+            out_shardings=out_sh,
+        )()
+
+    p_used = max(1, d_s * d_k * d_c * d_v)
+    nranks = max(1, int(mesh.size))
+    total_local_bytes = (n_sel * nk * nc * nv * 16) // p_used
+    b_s = (d_s * nk * nc * nv * 16) // p_used
+    decision = adaptive_chunk_bytes(
+        op="read",
+        local_bytes=total_local_bytes,
+        row_bytes=b_s,
+        nranks=nranks,
+        hard_cap=chunk_bytes,
+    )
+    eff_chunk = decision.chunk_bytes
+
+    if not decision.descend_inner_axis:
+        s_step = min(n_sel, max(1, eff_chunk // max(1, b_s)) * d_s)
+        k_step, c_step, v_step = nk, nc, nv
+    else:
+        b_k = (d_s * d_k * nc * nv * 16) // p_used
+        b_c = (d_s * d_k * d_c * nv * 16) // p_used
+        b_v = (d_s * d_k * d_c * d_v * 16) // p_used
+        if b_k <= eff_chunk:
+            s_step = d_s
+            k_step = min(nk, max(1, eff_chunk // max(1, b_k)) * d_k)
+            c_step, v_step = nc, nv
+        elif b_c <= eff_chunk:
+            s_step, k_step = d_s, d_k
+            c_step = min(nc, max(1, eff_chunk // max(1, b_c)) * d_c)
+            v_step = nv
+        else:
+            s_step, k_step, c_step = d_s, d_k, d_c
+            v_step = min(nv, max(1, eff_chunk // max(1, b_v)) * d_v)
+
+    convert_fn, insert_fn = _evec_sharded_vflip_fns(mesh, ps4)
+    single_chunk = (s_step == n_sel and k_step == nk and c_step == nc and v_step == nv)
+
+    with prechecked_ro_open(path_str), SlabIO(path_str, mode="r", mesh=mesh) as io:
+        if single_chunk:
+            raw_dev = io.read_slab(
+                "exciton_data/eigenvectors",
+                shape=(1, n_sel, nk, nc, nv, 1, 2),
+                offset=(0, s0, 0, 0, 0, 0, 0),
+                dtype=np.float64,
+                mesh=mesh,
+                partition_spec=ps7,
+                as_numpy=False,
+            )
+            try:
+                return convert_fn(raw_dev)
+            finally:
+                if isinstance(raw_dev, jax.Array) and not raw_dev.is_deleted():
+                    raw_dev.delete()
+
+        A_dev = jax.jit(
+            lambda: jnp.zeros((n_sel, nk, nc, nv), dtype=jnp.complex128),
+            out_shardings=out_sh,
+        )()
+        try:
+            for si in range(0, n_sel, s_step):
+                si1 = min(si + s_step, n_sel)
+                for ki in range(0, nk, k_step):
+                    ki1 = min(ki + k_step, nk)
+                    for ci in range(0, nc, c_step):
+                        ci1 = min(ci + c_step, nc)
+                        for vi in range(0, nv, v_step):
+                            vi1 = min(vi + v_step, nv)
+                            raw_dev = io.read_slab(
+                                "exciton_data/eigenvectors",
+                                shape=(1, si1 - si, ki1 - ki, ci1 - ci, vi1 - vi, 1, 2),
+                                offset=(0, s0 + si, ki, ci, vi, 0, 0),
+                                dtype=np.float64,
+                                mesh=mesh,
+                                partition_spec=ps7,
+                                as_numpy=False,
+                            )
+                            try:
+                                A_dev = insert_fn(
+                                    A_dev, raw_dev,
+                                    np.int32(si), np.int32(ki), np.int32(ci), np.int32(nv - vi1),
+                                )
+                            finally:
+                                if isinstance(raw_dev, jax.Array) and not raw_dev.is_deleted():
+                                    raw_dev.delete()
+        except BaseException:
+            if isinstance(A_dev, jax.Array) and not A_dev.is_deleted():
+                A_dev.delete()
+            raise
+    return A_dev
+
+
+def _read_eigenvectors_host_chunked(
+    path_str: str,
+    *,
+    s0: int,
+    n_sel: int,
+    nk: int,
+    nc: int,
+    nv: int,
+    mesh=None,
+    chunk_bytes: int | None = None,
+    h5_handle=None,
+) -> np.ndarray:
+    """Read BGW eigenvectors in bounded chunks into a host ``complex128`` ndarray.
+
+    On multi-process runs (``mesh`` with ``process_count() > 1`` and not emulated),
+    ONLY rank 0 opens the file via ``open_h5_settled`` and broadcasts bounded chunks
+    (``<= eff_chunk``) via :func:`common.collectives.broadcast_from_process` — zero
+    all-rank MDS storm and zero replicated GPU HBM roundtrip through ``SlabIO``.
+    """
+    import contextlib
+    from file_io.commit_state import open_h5_settled
+    from file_io.slab_io import adaptive_chunk_bytes, descend_inner_axis_plan
+
+    A = np.empty((n_sel, nk, nc, nv), dtype=np.complex128)
+    if n_sel == 0:
+        return A
+
+    state_bytes = nk * nc * nv * 16
+    multi_proc = False
+    is_reader = True
+    broadcast_fn = None
+    if mesh is not None:
+        from common.collectives import (
+            broadcast_from_process,
+            mesh_is_emulated,
+            process_count,
+            process_rank,
+        )
+        multi_proc = (process_count() > 1 and not mesh_is_emulated(mesh))
+        is_reader = (not multi_proc) or (process_rank() == 0)
+        broadcast_fn = broadcast_from_process
+
+    nranks = max(1, int(mesh.size)) if mesh is not None else 1
+    decision = adaptive_chunk_bytes(
+        op="read",
+        local_bytes=n_sel * state_bytes,
+        row_bytes=state_bytes,
+        nranks=nranks,
+        hard_cap=chunk_bytes,
+    )
+    eff_chunk = decision.chunk_bytes
+
+    def _deliver(chunk_arr: np.ndarray) -> np.ndarray:
+        if multi_proc:
+            return np.asarray(
+                broadcast_fn(chunk_arr, src_rank=0, mesh=mesh),
+                dtype=np.complex128,
+            )
+        return chunk_arr
+
+    with contextlib.ExitStack() as stack:
+        ds = None
+        if is_reader:
+            f = (
+                h5_handle if h5_handle is not None
+                else stack.enter_context(open_h5_settled(path_str, "r"))
+            )
+            ds = f["exciton_data/eigenvectors"]
+
+        if not decision.descend_inner_axis:
+            s_step = max(1, eff_chunk // max(1, state_bytes))
+            for i0 in range(0, n_sel, s_step):
+                i1 = min(i0 + s_step, n_sel)
+                if is_reader:
+                    chunk = _raw_reim_to_complex_vflip(
+                        ds[0, s0 + i0:s0 + i1, :, :, :, 0, :]
+                    )
+                else:
+                    chunk = np.empty((i1 - i0, nk, nc, nv), dtype=np.complex128)
+                A[i0:i1] = _deliver(chunk)
+        else:
+            # Single eigenvector exceeds eff_chunk (e.g. >512 MiB fine-grid state):
+            # descend cleanly into inner contiguous axis (nk -> nc -> nv) so peak
+            # read buffer never exceeds eff_chunk.
+            inner_ax, inner_step, _ = descend_inner_axis_plan(
+                (1, nk, nc, nv), 16, eff_chunk, outer_axis=0, min_inner_axis=1)
+            for i in range(n_sel):
+                if inner_ax == 1:
+                    for k0 in range(0, nk, inner_step):
+                        k1 = min(k0 + inner_step, nk)
+                        if is_reader:
+                            chunk = _raw_reim_to_complex_vflip(
+                                ds[0, s0 + i, k0:k1, :, :, 0, :]
+                            )
+                        else:
+                            chunk = np.empty((k1 - k0, nc, nv), dtype=np.complex128)
+                        A[i, k0:k1, :, :] = _deliver(chunk)
+                elif inner_ax == 2:
+                    for k_idx in range(nk):
+                        for c0 in range(0, nc, inner_step):
+                            c1 = min(c0 + inner_step, nc)
+                            if is_reader:
+                                chunk = _raw_reim_to_complex_vflip(
+                                    ds[0, s0 + i, k_idx, c0:c1, :, 0, :]
+                                )
+                            else:
+                                chunk = np.empty((c1 - c0, nv), dtype=np.complex128)
+                            A[i, k_idx, c0:c1, :] = _deliver(chunk)
+                else:
+                    for k_idx in range(nk):
+                        for c_idx in range(nc):
+                            for v0 in range(0, nv, inner_step):
+                                v1 = min(v0 + inner_step, nv)
+                                if is_reader:
+                                    chunk = _raw_reim_to_complex_vflip(
+                                        ds[0, s0 + i, k_idx, c_idx, v0:v1, 0, :]
+                                    )
+                                else:
+                                    chunk = np.empty((v1 - v0,), dtype=np.complex128)
+                                A[i, k_idx, c_idx, nv - v1:nv - v0] = _deliver(chunk)
+    return A
+
+
 def load_eigenvectors_h5(
     path: str | Path,
     *,
@@ -435,8 +731,12 @@ def load_eigenvectors_h5(
     by default via :func:`file_io.slab_io.adaptive_chunk_bytes`, descending to
     inner ``nk``/``nc``/``nv`` strips whenever a single eigenvector exceeds the
     chunk cap) instead of materializing a monolithic ``float64`` copy alongside
-    the output ``complex128`` array.  When ``mesh`` is supplied, metadata is
-    broadcast from rank 0 and data flows through :class:`file_io.slab_io.SlabIO`.
+    the output ``complex128`` array.  When ``mesh`` and ``partition_spec`` are
+    supplied, chunks stream directly into a sharded ``jax.Array`` through
+    :class:`file_io.slab_io.SlabIO` with on-device valence reversal and zero
+    full-global ``A_host`` allocation.  When ``mesh`` is supplied without
+    ``partition_spec``, rank 0 reads bounded chunks via ``open_h5_settled`` and
+    broadcasts them to peers without a replicated GPU HBM roundtrip.
 
     Parameters
     ----------
@@ -448,11 +748,13 @@ def load_eigenvectors_h5(
         Hard ceiling in bytes for each read chunk (defaults to ``SlabIO``'s
         adaptive ``<= 256 MiB`` read policy).
     mesh : jax.sharding.Mesh, optional
-        If provided, routes reads through ``SlabIO`` (and broadcasts header
-        metadata from rank 0 on multi-rank runs).
+        If provided, broadcasts header metadata from rank 0 on multi-rank runs
+        and routes sharded reads through ``SlabIO`` (or rank-0 chunked broadcast
+        when a replicated host ``np.ndarray`` is requested).
     partition_spec : jax.sharding.PartitionSpec, optional
         When provided alongside ``mesh``, returns ``A`` as a sharded
-        ``jax.Array`` on ``(mesh, partition_spec)`` of shape ``(N_sel, nk, nc, nv)``.
+        ``jax.Array`` on ``(mesh, partition_spec)`` of shape ``(N_sel, nk, nc, nv)``
+        without ever allocating a full-global host copy.
 
     Returns
     -------
@@ -476,7 +778,6 @@ def load_eigenvectors_h5(
     ``kpts`` is BerkeleyGW's ``(nk, 3)``.
     """
     from file_io.commit_state import open_h5_settled, rank0_read_payload
-    from file_io.slab_io import adaptive_chunk_bytes, descend_inner_axis_plan
 
     path_str = str(path)
     if mesh is not None:
@@ -494,83 +795,19 @@ def load_eigenvectors_h5(
         s0, s1 = _resolve_state_slice(n_total, state_slice)
         n_sel = s1 - s0
         eigvals_Ry = eigvals_eV[s0:s1] / RYD2EV
-        state_bytes = nk * nc * nv * 16
-        nranks = max(1, int(mesh.size))
-        decision = adaptive_chunk_bytes(
-            op="read",
-            local_bytes=max(0, (n_sel * state_bytes) // nranks),
-            row_bytes=state_bytes,
-            nranks=nranks,
-            hard_cap=chunk_bytes,
-        )
-        eff_chunk = decision.chunk_bytes
-
-        from file_io._slab_io_ffi import prechecked_ro_open
-        from file_io.slab_io import SlabIO
-
-        A_host = np.empty((n_sel, nk, nc, nv), dtype=np.complex128)
-        if n_sel > 0:
-            with prechecked_ro_open(path_str), SlabIO(path_str, mode="r", mesh=mesh) as io:
-                if not decision.descend_inner_axis:
-                    s_step = max(1, eff_chunk // max(1, state_bytes))
-                    for i0 in range(0, n_sel, s_step):
-                        i1 = min(i0 + s_step, n_sel)
-                        raw = io.read_slab(
-                            "exciton_data/eigenvectors",
-                            shape=(1, i1 - i0, nk, nc, nv, 1, 2),
-                            offset=(0, s0 + i0, 0, 0, 0, 0, 0),
-                            dtype=np.float64,
-                            as_numpy=True,
-                        )
-                        A_host[i0:i1] = _raw_reim_to_complex_vflip(raw[0, :, :, :, :, 0, :])
-                else:
-                    inner_ax, inner_step, _ = descend_inner_axis_plan(
-                        (1, nk, nc, nv), 16, eff_chunk, outer_axis=0, min_inner_axis=1)
-                    for i in range(n_sel):
-                        if inner_ax == 1:
-                            for k0 in range(0, nk, inner_step):
-                                k1 = min(k0 + inner_step, nk)
-                                raw = io.read_slab(
-                                    "exciton_data/eigenvectors",
-                                    shape=(1, 1, k1 - k0, nc, nv, 1, 2),
-                                    offset=(0, s0 + i, k0, 0, 0, 0, 0),
-                                    dtype=np.float64,
-                                    as_numpy=True,
-                                )
-                                A_host[i, k0:k1, :, :] = _raw_reim_to_complex_vflip(
-                                    raw[0, 0, :, :, :, 0, :])
-                        elif inner_ax == 2:
-                            for k_idx in range(nk):
-                                for c0 in range(0, nc, inner_step):
-                                    c1 = min(c0 + inner_step, nc)
-                                    raw = io.read_slab(
-                                        "exciton_data/eigenvectors",
-                                        shape=(1, 1, 1, c1 - c0, nv, 1, 2),
-                                        offset=(0, s0 + i, k_idx, c0, 0, 0, 0),
-                                        dtype=np.float64,
-                                        as_numpy=True,
-                                    )
-                                    A_host[i, k_idx, c0:c1, :] = _raw_reim_to_complex_vflip(
-                                        raw[0, 0, 0, :, :, 0, :])
-                        else:
-                            for k_idx in range(nk):
-                                for c_idx in range(nc):
-                                    for v0 in range(0, nv, inner_step):
-                                        v1 = min(v0 + inner_step, nv)
-                                        raw = io.read_slab(
-                                            "exciton_data/eigenvectors",
-                                            shape=(1, 1, 1, 1, v1 - v0, 1, 2),
-                                            offset=(0, s0 + i, k_idx, c_idx, v0, 0, 0),
-                                            dtype=np.float64,
-                                            as_numpy=True,
-                                        )
-                                        A_host[i, k_idx, c_idx, nv - v1:nv - v0] = _raw_reim_to_complex_vflip(
-                                            raw[0, 0, 0, 0, :, 0, :])
         if partition_spec is not None:
-            from common.collectives import device_put_process_local
-            from jax.sharding import NamedSharding
-            return eigvals_Ry, device_put_process_local(
-                A_host, NamedSharding(mesh, partition_spec)), params
+            A_dev = _read_eigenvectors_sharded_slabio(
+                path_str,
+                s0=s0, n_sel=n_sel, nk=nk, nc=nc, nv=nv,
+                mesh=mesh, partition_spec=partition_spec,
+                chunk_bytes=chunk_bytes,
+            )
+            return eigvals_Ry, A_dev, params
+        A_host = _read_eigenvectors_host_chunked(
+            path_str,
+            s0=s0, n_sel=n_sel, nk=nk, nc=nc, nv=nv,
+            mesh=mesh, chunk_bytes=chunk_bytes,
+        )
         return eigvals_Ry, A_host, params
 
     with open_h5_settled(path_str, "r") as f:
@@ -581,55 +818,11 @@ def load_eigenvectors_h5(
         s0, s1 = _resolve_state_slice(n_total, state_slice)
         n_sel = s1 - s0
         eigvals_Ry = eigvals_eV[s0:s1] / RYD2EV
-        A = np.empty((n_sel, nk, nc, nv), dtype=np.complex128)
-        if n_sel == 0:
-            return eigvals_Ry, A, params
-        state_bytes = nk * nc * nv * 16
-        decision = adaptive_chunk_bytes(
-            op="read",
-            local_bytes=n_sel * state_bytes,
-            row_bytes=state_bytes,
-            nranks=1,
-            hard_cap=chunk_bytes,
+        A = _read_eigenvectors_host_chunked(
+            path_str,
+            s0=s0, n_sel=n_sel, nk=nk, nc=nc, nv=nv,
+            mesh=None, chunk_bytes=chunk_bytes, h5_handle=f,
         )
-        eff_chunk = decision.chunk_bytes
-        ds = f["exciton_data/eigenvectors"]
-        if not decision.descend_inner_axis:
-            s_step = max(1, eff_chunk // max(1, state_bytes))
-            for i0 in range(0, n_sel, s_step):
-                i1 = min(i0 + s_step, n_sel)
-                raw = np.ascontiguousarray(
-                    ds[0, s0 + i0:s0 + i1, :, :, :, 0, :], dtype=np.float64)
-                A[i0:i1] = raw.view(np.complex128)[..., 0][:, :, :, ::-1]
-        else:
-            # Single eigenvector exceeds eff_chunk (e.g. >512 MiB fine-grid state):
-            # descend cleanly into inner contiguous axis (nk -> nc -> nv) so peak
-            # read buffer never exceeds eff_chunk.
-            inner_ax, inner_step, _ = descend_inner_axis_plan(
-                (1, nk, nc, nv), 16, eff_chunk, outer_axis=0, min_inner_axis=1)
-            for i in range(n_sel):
-                if inner_ax == 1:
-                    for k0 in range(0, nk, inner_step):
-                        k1 = min(k0 + inner_step, nk)
-                        raw = np.ascontiguousarray(
-                            ds[0, s0 + i, k0:k1, :, :, 0, :], dtype=np.float64)
-                        A[i, k0:k1, :, :] = raw.view(np.complex128)[..., 0][:, :, ::-1]
-                elif inner_ax == 2:
-                    for k_idx in range(nk):
-                        for c0 in range(0, nc, inner_step):
-                            c1 = min(c0 + inner_step, nc)
-                            raw = np.ascontiguousarray(
-                                ds[0, s0 + i, k_idx, c0:c1, :, 0, :], dtype=np.float64)
-                            A[i, k_idx, c0:c1, :] = raw.view(np.complex128)[..., 0][:, ::-1]
-                else:
-                    for k_idx in range(nk):
-                        for c_idx in range(nc):
-                            for v0 in range(0, nv, inner_step):
-                                v1 = min(v0 + inner_step, nv)
-                                raw = np.ascontiguousarray(
-                                    ds[0, s0 + i, k_idx, c_idx, v0:v1, 0, :], dtype=np.float64)
-                                A[i, k_idx, c_idx, nv - v1:nv - v0] = raw.view(
-                                    np.complex128)[..., 0][::-1]
     return eigvals_Ry, A, params
 
 

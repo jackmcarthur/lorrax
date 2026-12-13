@@ -460,6 +460,116 @@ def test_absorption_common_load_eigenvectors_chunked_inner_descent_and_slabio_pa
     assert read_sizes == []
 
 
+def test_absorption_common_load_eigenvectors_sharded_zero_a_host_and_rank0_host_bcast(
+    tmp_path, monkeypatch,
+):
+    """Audit #2 P1: sharded load_eigenvectors_h5 streams directly into sharded device
+    chunks via SlabIO (ZERO full-global A_host), and host mesh reads use rank-0 chunked
+    open_h5_settled + broadcast_from_process (ZERO replicated SlabIO GPU roundtrip)."""
+    from bse.absorption_common import load_eigenvectors_h5
+    from common import collectives as coll
+    from file_io import commit_state, slab_io
+
+    mesh = _mesh2x2()
+    rng = np.random.default_rng(27015)
+    N, nk, nc, nv = 4, 6, 4, 4
+    A_ref = _rand_c128(rng, (N, nk, nc, nv))
+    h5_path = tmp_path / "eigenvectors_sharded.h5"
+    evals_ref = _write_bgw_eigenvectors_fixture(h5_path, A_ref, use_tda=True)
+
+    # 1. Sharded SlabIO path across single-chunk, nk/nc/nv descent, state-axis sharding, & n_sel=0.
+    slab_calls: list[tuple[object, bool]] = []
+    orig_read_slab = slab_io.SlabIO.read_slab
+
+    def _spy_read_slab(self, name, **kw):
+        slab_calls.append((kw.get("partition_spec"), bool(kw.get("as_numpy", False))))
+        return orig_read_slab(self, name, **kw)
+
+    orig_np_empty = np.empty
+    full_host_allocs: list[tuple[int, ...]] = []
+
+    def _spy_np_empty(shape, *a, **kw):
+        tshape = (shape,) if isinstance(shape, int) else tuple(shape)
+        if tshape == (N, nk, nc, nv):
+            full_host_allocs.append(tshape)
+        return orig_np_empty(shape, *a, **kw)
+
+    monkeypatch.setattr(slab_io.SlabIO, "read_slab", _spy_read_slab)
+    monkeypatch.setattr(np, "empty", _spy_np_empty)
+
+    for label, spec, cap, sslice in (
+        ("single_chunk_xy", P(None, None, "x", "y"), None, None),
+        ("nk_descent_xy", P(None, None, "x", "y"), 2 * nc * nv * 16 // 4, None),
+        ("nc_descent_xy", P(None, None, "x", "y"), 32, None),
+        ("nv_descent_xy", P(None, None, "x", "y"), 16, None),
+        ("state_sharded_xy", P("x", None, "y", None), 64, None),
+        ("sliced_xy", P(None, None, "x", "y"), 16, (1, 3)),
+        ("empty_slice_xy", P(None, None, "x", "y"), 32, (2, 2)),
+    ):
+        slab_calls.clear()
+        full_host_allocs.clear()
+        ev, A_sh, _ = load_eigenvectors_h5(
+            h5_path, mesh=mesh, partition_spec=spec, chunk_bytes=cap, state_slice=sslice,
+        )
+        assert full_host_allocs == [], f"{label}: allocated full-global A_host: {full_host_allocs}"
+        assert isinstance(A_sh, jax.Array)
+        assert A_sh.sharding == NamedSharding(mesh, spec)
+        s0, s1 = (0, N) if sslice is None else sslice
+        np.testing.assert_allclose(ev, evals_ref[s0:s1], rtol=1e-14, atol=1e-14)
+        np.testing.assert_array_equal(np.asarray(coll.gather_to_host(A_sh)), A_ref[s0:s1], err_msg=label)
+        if s1 > s0:
+            assert len(slab_calls) >= 1
+            assert all(ps is not None and not as_np for ps, as_np in slab_calls), (label, slab_calls)
+
+    # 2. Host mesh read (partition_spec=None) on simulated multi-process run:
+    #    ZERO SlabIO opens, ZERO peer h5py opens, bounded broadcast_from_process chunks!
+    monkeypatch.setattr(np, "empty", orig_np_empty)
+
+    def _forbid_slab_io(*a, **kw):
+        raise AssertionError("partition_spec=None must NOT open SlabIO for replicated GPU roundtrip!")
+
+    monkeypatch.setattr(slab_io, "SlabIO", _forbid_slab_io)
+    monkeypatch.setattr(coll, "process_count", lambda: 4)
+    monkeypatch.setattr(coll, "mesh_is_emulated", lambda _m: False)
+
+    # Simulate rank 0 reading & recording broadcast chunks, then replay on peer rank 1 with h5py poisoned!
+    recorded_chunks: list[np.ndarray] = []
+    monkeypatch.setattr(coll, "process_rank", lambda: 0)
+    monkeypatch.setattr(
+        commit_state, "rank0_read_payload",
+        lambda path, *, stage, read, mesh=None: commit_state._decode_payload(commit_state._encode_payload(read())),
+    )
+
+    def _rec_bcast(arr, *, src_rank=0, mesh=None):
+        c = np.asarray(arr, dtype=np.complex128).copy()
+        recorded_chunks.append(c)
+        return c
+
+    monkeypatch.setattr(coll, "broadcast_from_process", _rec_bcast)
+    ev0, A0, _ = load_eigenvectors_h5(h5_path, mesh=mesh, chunk_bytes=32)
+    np.testing.assert_allclose(ev0, evals_ref, rtol=1e-14, atol=1e-14)
+    np.testing.assert_array_equal(A0, A_ref)
+    assert len(recorded_chunks) > 1
+    assert max(c.nbytes for c in recorded_chunks) <= 32
+
+    # Replay on peer rank 1: open_h5_settled must NOT be called at all!
+    meta_payload = None
+    with commit_state.open_h5_settled(str(h5_path), "r") as fh:
+        from bse.absorption_common import _read_eigenvectors_meta_from_handle
+        meta_payload = _read_eigenvectors_meta_from_handle(fh, h5_path)
+    monkeypatch.setattr(commit_state, "rank0_read_payload", lambda *a, **kw: meta_payload)
+    monkeypatch.setattr(
+        commit_state, "open_h5_settled",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("peer rank opened HDF5!")),
+    )
+    monkeypatch.setattr(coll, "process_rank", lambda: 1)
+    chunk_iter = iter(recorded_chunks)
+    monkeypatch.setattr(coll, "broadcast_from_process", lambda arr, *, src_rank=0, mesh=None: next(chunk_iter))
+    ev1, A1, _ = load_eigenvectors_h5(h5_path, mesh=mesh, chunk_bytes=32)
+    np.testing.assert_allclose(ev1, evals_ref, rtol=1e-14, atol=1e-14)
+    np.testing.assert_array_equal(A1, A_ref)
+
+
 # ---------------------------------------------------------------------------
 # 6A. WfnLoader MDS-storm elimination (mesh=None & get_gvec_nk)
 # ---------------------------------------------------------------------------
@@ -833,6 +943,13 @@ def test_qe2wfn_adaptive_odirect_chunk_sizing_and_per_k_fallback_parity(
             wfc_specs={(ik, 0): ik for ik in range(nrk)},
             chunk_bytes=forced_chunk, verify_norm=True,
         )
+        if tag == "band_slab":
+            # Contiguous all-k band slab keeps edge_writes strictly bounded (<= 2 per round).
+            assert len(edges) <= 2, f"band_slab produced {len(edges)} edge_writes"
+        else:
+            # Per-k fallback uses buffered pwrite directly: ZERO edge_writes fragmentation!
+            assert _used_od is False
+            assert len(edges) == 0, f"per_k_fallback produced {len(edges)} edge_writes"
         if edges:
             fd = qmod.os.open(str(out_h5), qmod.os.O_RDWR)
             try:

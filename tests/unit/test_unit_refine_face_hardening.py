@@ -652,3 +652,75 @@ def test_clear_refine_face_caches_wired_into_runtime_release_stage_caches():
     # Caller-owned couplings array must NEVER be deleted by refine_face cache teardown
     assert not caller_couplings.is_deleted()
     caller_couplings.delete()
+
+
+def test_reduction_guard_raise_refine_sketch_refine_face_and_potrs(monkeypatch):
+    """Audit #2: refine_sketch, refine_face._gram_subtiled_program, and _native2d._potrs_kernel
+    pass under LORRAX_REDUCTION_GUARD=raise with n > 2 ranks."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from lxkit import collectives as lx_coll
+    from centroid import refine_face as rf
+    from centroid import refine_sketch as rs
+    from distrib_la import _native2d as n2d
+    from tests.unit import test_unit_centroid_refine as t
+
+    prev_mode = lx_coll._GUARD["mode"]
+    lx_coll.install_reduction_guard("raise")
+    mesh22 = t._mesh((2, 2))
+    devs = np.asarray(jax.devices())[:4]
+    rng = np.random.default_rng(202612)
+
+    try:
+        # 1. P0: refine_sketch._mix_sharded_programs over P=4 (('x','y') axis size 4 > 2)
+        rs.release_sketch_caches()
+        nk, nb, ns, ng = 2, 8, 1, 6
+        psi = rng.standard_normal((nk, nb, ns, ng)) + 1j * rng.standard_normal((nk, nb, ns, ng))
+        mix = rng.standard_normal((nb, nb)) + 1j * rng.standard_normal((nb, nb))
+        sh_b = NamedSharding(mesh22, P(None, ("x", "y"), None, None))
+        mixer = rs.ChunkMixer(mix, 0, nk, ns, ng, mesh22, strict=True, sharded=True)
+        for k in range(nk):
+            mixer.begin([k])
+            mixer.add(0, nb, jax.device_put(np.ascontiguousarray(psi[k:k + 1]), sh_b))
+            mixer.end()
+        carried = mixer.result()
+        got_mix = np.asarray(carried.to_ng_sharded_device(list(range(nk)), 0, nb, mesh22))[..., :ng]
+        ref_mix = np.einsum("sb,kbr->ksr", mix, psi.reshape(nk, nb, ns * ng)).reshape(nk, nb, ns, ng)
+        np.testing.assert_allclose(got_mix, ref_mix, rtol=1e-12, atol=1e-12)
+
+        # 2. P1: _native2d._potrs_kernel with axis_size > 2 along BOTH 'x' (4x1) and 'y' (1x4)
+        for shape in ((4, 1), (1, 4), (2, 2)):
+            m_rect = Mesh(devs.reshape(shape), ("x", "y"))
+            n2d._KERNEL_CACHE.clear()
+            q, n, nrhs = 2, 12, 8
+            A = rng.standard_normal((q, n, n)) + 1j * rng.standard_normal((q, n, n))
+            H = np.matmul(A, np.conj(np.swapaxes(A, -1, -2))) + n * np.eye(n)[None]
+            L = np.linalg.cholesky(H)
+            B = rng.standard_normal((q, n, nrhs)) + 1j * rng.standard_normal((q, n, nrhs))
+            face = NamedSharding(m_rect, P(None, "x", "y"))
+            X_got = np.asarray(n2d.batched_distributed_potrs(
+                jax.device_put(L, face), jax.device_put(B, face), mesh=m_rect, block_size=4,
+            ))
+            X_ref = np.linalg.solve(H, B)
+            np.testing.assert_allclose(X_got, X_ref, rtol=1e-11, atol=1e-11)
+
+        # 3. P1: refine_face._gram_subtiled_program line 1209 diagonal psum marked exact-reduce
+        # Simulate P >= 9 (px = 3 > 2) inside the guard's _axis_size check while tracing on 2x2.
+        rf.clear_refine_face_caches()
+        real_axis_size = lx_coll._axis_size
+        monkeypatch.setattr(lx_coll, "_axis_size", lambda ax: max(4, real_axis_size(ax)))
+        prog = rf._gram_subtiled_program(
+            mesh22, (0, 2), (0, 2), n_log=8, n_pad=8, ns=1, ridge_rel=1e-4, transposed=False,
+        )
+        x_h = rng.standard_normal((2, 2, 1, 8)) + 1j * rng.standard_normal((2, 2, 1, 8))
+        x_d = jax.device_put(x_h, NamedSharding(mesh22, P(None, None, None, ("x", "y"))))
+        kq_d = jax.device_put(np.array([0, 1], dtype=np.int32), NamedSharding(mesh22, P()))
+        G_out, lam_out = prog(x_d, kq_d)
+        assert np.all(np.isfinite(np.asarray(G_out)))
+        assert float(np.asarray(lam_out)) > 0.0
+    finally:
+        lx_coll._GUARD["mode"] = prev_mode
+        rf.clear_refine_face_caches()
+        rs.release_sketch_caches()
+        n2d._KERNEL_CACHE.clear()

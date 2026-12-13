@@ -2456,13 +2456,14 @@ def _posix_direct_worker_run(
     edge_writes: list[tuple[int, bytes]] = []
     use_odirect = False
 
-    # Contiguous all-k band-slab path AND flavor=2 per-k fallback both use
-    # O_DIRECT when supported on the filesystem (4 KiB-aligned body + buffered
-    # < 4 KiB head/tail edge_writes) so huge SOC bands never regress into VFS
-    # inode->i_rwsem serialization.
+    # Use O_DIRECT strictly on the contiguous all-k band-slab path
+    # (flavor=2 and band_bytes <= chunk_bytes, with adaptive chunk_bytes <= 1 GiB
+    # keeping 354-797 MiB SOC bands inside use_band_slab with <= 2*n_rounds
+    # edge_writes).  The rare > 1 GiB per-k fallback uses clean buffered pwrite
+    # directly so it never creates O(mnband * nst * nrk) edge_writes fragments.
     use_band_slab = (flavor == 2 and band_bytes <= chunk_bytes)
     o_direct_flag = getattr(os, "O_DIRECT", 0)
-    if flavor == 2 and o_direct_flag and (ds_offset % _DIRECT_ALIGN_BYTES == 0):
+    if use_band_slab and o_direct_flag and (ds_offset % _DIRECT_ALIGN_BYTES == 0):
         try:
             out_fd = os.open(tmp_path, os.O_RDWR | o_direct_flag)
             use_odirect = True
@@ -2576,50 +2577,15 @@ def _posix_direct_worker_run(
                     if progress_cb is not None:
                         progress_cb(sb1, rnd + 1 == n_rounds)
             else:
-                # Huge-ngktot streaming fallback: disjoint bands per worker;
-                # keeps aligned O_DIRECT (+ <4 KiB edge_writes) whenever supported.
+                # Rare > 1 GiB-per-band streaming fallback: disjoint bands per worker
+                # using buffered pwrite directly (zero edge_writes fragmentation).
                 b_start, b_end = _split_range(mnband, worker_rank, n_workers)
                 k_order = [(step + worker_rank) % nrk for step in range(nrk)]
-                max_seg_bytes = int(np.max(ngk)) * 16 if (b_end > b_start and len(ngk) > 0) else 0
-                if use_odirect and max_seg_bytes > 0:
-                    mm_pool = mmap.mmap(-1, max_seg_bytes + 2 * _DIRECT_ALIGN_BYTES)
 
                 def _write_k_segment(seg_arr: np.ndarray, foff: int) -> None:
                     seg_mv = memoryview(seg_arr).cast("B")
                     try:
-                        seg_len = len(seg_mv)
-                        if seg_len <= 0:
-                            return
-                        if use_odirect and mm_pool is not None:
-                            mem_pad = foff % _DIRECT_ALIGN_BYTES
-                            mm_mv = memoryview(mm_pool)
-                            try:
-                                mm_mv[mem_pad : mem_pad + seg_len] = seg_mv
-                                head_rem = (-foff) % _DIRECT_ALIGN_BYTES
-                                head_len = min(head_rem, seg_len)
-                                body_len = ((seg_len - head_len) // _DIRECT_ALIGN_BYTES) * _DIRECT_ALIGN_BYTES
-                                tail_off = head_len + body_len
-                                tail_len = seg_len - tail_off
-                                if head_len > 0:
-                                    edge_writes.append(
-                                        (foff, bytes(mm_mv[mem_pad : mem_pad + head_len]))
-                                    )
-                                if body_len > 0:
-                                    _pwrite_all(
-                                        out_fd,
-                                        mm_mv[mem_pad + head_len : mem_pad + head_len + body_len],
-                                        foff + head_len,
-                                    )
-                                if tail_len > 0:
-                                    edge_writes.append(
-                                        (
-                                            foff + tail_off,
-                                            bytes(mm_mv[mem_pad + tail_off : mem_pad + seg_len]),
-                                        )
-                                    )
-                            finally:
-                                mm_mv.release()
-                        else:
+                        if len(seg_mv) > 0:
                             _pwrite_all(out_fd, seg_mv, foff)
                     finally:
                         seg_mv.release()

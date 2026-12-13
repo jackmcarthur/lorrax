@@ -293,19 +293,22 @@ def screening_host_staging_plan(
         and host_budget_bytes is not None
         and ppm_host_need > float(host_budget_bytes)
     )
+    pre_v_start_peak = (
+        (2.0 + (1.0 if (is_ppm and not disk_backed_w0) else 0.0)) * QM + gamma_bytes
+    )
     disk_backed_v = bool(
         persist_v
         and release_v_eff
         and is_accelerator
         and host_budget_bytes is not None
-        and (2.0 * QM + gamma_bytes > float(host_budget_bytes))
+        and pre_v_start_peak > float(host_budget_bytes)
     )
     staged_dyson = dyson_t2
     staged_persist = (
         0.0 if disk_backed_w0 else ((M + F + persist_stage) if persist_w0 else 0.0)
     )
     staged_fit = (
-        max(staged_dyson, 0.75 * QM + F, 1.0 * QM + 2.0 * F) if is_ppm else staged_dyson
+        max(staged_dyson, F + M) if is_ppm else staged_dyson
     )
     staged_peak = max(staged_dyson, staged_persist, staged_fit)
     host_bytes = _screening_host_bytes(

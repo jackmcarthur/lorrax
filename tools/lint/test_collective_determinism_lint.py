@@ -271,19 +271,59 @@ def _expr_names(node: ast.AST) -> set[str]:
     return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
 
 
-def _is_null_or_presence_check(test: ast.expr) -> bool:
-    """True for pure availability checks: ``if stats:``, ``if not stats:``, ``x is None``, ``x is not None``."""
-    if isinstance(test, ast.Name):
+def _is_empty_fallback(node: ast.expr) -> bool:
+    return (
+        (isinstance(node, ast.Constant) and node.value is None)
+        or (isinstance(node, ast.Dict) and not node.keys)
+    )
+
+
+def _is_direct_memory_stats_expr(val: ast.expr, raw_stats_vars: set[str]) -> bool:
+    """True when ``val`` directly captures ``memory_stats()`` (or an alias/empty fallback),
+    without deriving a numeric or boolean value from it."""
+    if isinstance(val, ast.Call) and _call_name(val) == "memory_stats":
         return True
+    if isinstance(val, ast.Name) and val.id in raw_stats_vars:
+        return True
+    if isinstance(val, ast.BoolOp) and isinstance(val.op, ast.Or):
+        has_raw = any(_is_direct_memory_stats_expr(v, raw_stats_vars) for v in val.values)
+        all_ok = all(
+            _is_direct_memory_stats_expr(v, raw_stats_vars) or _is_empty_fallback(v)
+            for v in val.values
+        )
+        return has_raw and all_ok
+    if isinstance(val, ast.IfExp):
+        return (
+            (_is_direct_memory_stats_expr(val.body, raw_stats_vars) and _is_empty_fallback(val.orelse))
+            or (_is_direct_memory_stats_expr(val.orelse, raw_stats_vars) and _is_empty_fallback(val.body))
+        )
+    if isinstance(val, ast.ListComp):
+        return _is_direct_memory_stats_expr(val.elt, raw_stats_vars)
+    return False
+
+
+def _is_null_or_presence_check(
+    test: ast.expr,
+    raw_stats_vars: set[str],
+    derived_tainted_vars: set[str],
+) -> bool:
+    """True ONLY for pure availability checks on raw stats dicts (``if stats:``,
+    ``if not stats:``, ``x is None``, ``x is not None``) — NEVER on derived
+    tainted variables such as ``if need_spill:``."""
+    if isinstance(test, ast.Name):
+        return test.id in raw_stats_vars or test.id not in derived_tainted_vars
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        return _is_null_or_presence_check(test.operand)
+        return _is_null_or_presence_check(test.operand, raw_stats_vars, derived_tainted_vars)
     if isinstance(test, ast.Compare):
         if all(isinstance(op, (ast.Is, ast.IsNot)) for op in test.ops) and all(
             isinstance(c, ast.Constant) and c.value is None for c in test.comparators
         ):
             return True
     if isinstance(test, ast.BoolOp):
-        return all(_is_null_or_presence_check(v) for v in test.values)
+        return all(
+            _is_null_or_presence_check(v, raw_stats_vars, derived_tainted_vars)
+            for v in test.values
+        )
     return False
 
 
@@ -329,47 +369,61 @@ def scan_unagreed_memory_stats_branches(source: str, relpath: str) -> list[tuple
     lines = source.splitlines()
     hits: list[tuple[int, str, str]] = []
 
-    def _scan_scope(stmts: list[ast.stmt], fn_chain: list[str], inherited_taint: set[str]) -> None:
-        tainted = set(inherited_taint)
+    def _scan_scope(
+        stmts: list[ast.stmt],
+        fn_chain: list[str],
+        inherited_raw: set[str],
+        inherited_derived: set[str],
+    ) -> None:
+        raw_stats_vars = set(inherited_raw)
+        derived_tainted_vars = set(inherited_derived)
+
+        def _update_targets(val: ast.expr, targets: list[str]) -> None:
+            if _contains_agreement_call(val) or _contains_allocator_classifier(val):
+                for nm in targets:
+                    raw_stats_vars.discard(nm)
+                    derived_tainted_vars.discard(nm)
+            elif _is_direct_memory_stats_expr(val, raw_stats_vars):
+                for nm in targets:
+                    raw_stats_vars.add(nm)
+                    derived_tainted_vars.discard(nm)
+            elif (
+                _contains_memory_stats_call(val)
+                or bool(_expr_names(val) & (raw_stats_vars | derived_tainted_vars))
+            ):
+                for nm in targets:
+                    derived_tainted_vars.add(nm)
+                    raw_stats_vars.discard(nm)
+            else:
+                for nm in targets:
+                    raw_stats_vars.discard(nm)
+                    derived_tainted_vars.discard(nm)
 
         def _visit_block(block: list[ast.stmt]) -> None:
             for s in block:
                 if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     # Shadow parameters in nested function.
-                    nested_taint = set(tainted)
+                    nested_raw = set(raw_stats_vars)
+                    nested_derived = set(derived_tainted_vars)
                     for arg in s.args.posonlyargs + s.args.args + s.args.kwonlyargs:
-                        nested_taint.discard(arg.arg)
-                    _scan_scope(s.body, fn_chain + [s.name], nested_taint)
+                        nested_raw.discard(arg.arg)
+                        nested_derived.discard(arg.arg)
+                    _scan_scope(s.body, fn_chain + [s.name], nested_raw, nested_derived)
                     continue
                 if isinstance(s, ast.ClassDef):
-                    _scan_scope(s.body, fn_chain + [s.name], set())
+                    _scan_scope(s.body, fn_chain + [s.name], set(), set())
                     continue
 
                 if isinstance(s, ast.Assign):
-                    val = s.value
                     targets = [t.id for t in s.targets if isinstance(t, ast.Name)]
-                    if _contains_agreement_call(val) or _contains_allocator_classifier(val):
-                        for nm in targets:
-                            tainted.discard(nm)
-                    elif _contains_memory_stats_call(val) or bool(_expr_names(val) & tainted):
-                        for nm in targets:
-                            tainted.add(nm)
-                    else:
-                        for nm in targets:
-                            tainted.discard(nm)
+                    _update_targets(s.value, targets)
                 elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.value is not None:
-                    val = s.value
-                    nm = s.target.id
-                    if _contains_agreement_call(val) or _contains_allocator_classifier(val):
-                        tainted.discard(nm)
-                    elif _contains_memory_stats_call(val) or bool(_expr_names(val) & tainted):
-                        tainted.add(nm)
-                    else:
-                        tainted.discard(nm)
+                    _update_targets(s.value, [s.target.id])
                 elif isinstance(s, ast.While):
+                    all_tainted = raw_stats_vars | derived_tainted_vars
                     uses_raw = (
                         _contains_memory_stats_call(s.test)
-                        or bool(_expr_names(s.test) & tainted)
+                        or bool(_expr_names(s.test) & all_tainted)
                     )
                     if uses_raw and not _contains_agreement_call(s.test):
                         chain = ">".join(fn_chain) or "<module>"
@@ -377,13 +431,14 @@ def scan_unagreed_memory_stats_branches(source: str, relpath: str) -> list[tuple
                     _visit_block(s.body)
                     _visit_block(s.orelse)
                 elif isinstance(s, ast.If):
+                    all_tainted = raw_stats_vars | derived_tainted_vars
                     uses_raw = (
                         _contains_memory_stats_call(s.test)
-                        or bool(_expr_names(s.test) & tainted)
+                        or bool(_expr_names(s.test) & all_tainted)
                     )
                     if uses_raw and not _contains_agreement_call(s.test):
                         exempt = (
-                            _is_null_or_presence_check(s.test)
+                            _is_null_or_presence_check(s.test, raw_stats_vars, derived_tainted_vars)
                             or (_is_pure_diagnostic_branch(s.body) and _is_pure_diagnostic_branch(s.orelse))
                         )
                         if not exempt:
@@ -403,7 +458,7 @@ def scan_unagreed_memory_stats_branches(source: str, relpath: str) -> list[tuple
 
         _visit_block(stmts)
 
-    _scan_scope(tree.body, [], set())
+    _scan_scope(tree.body, [], set(), set())
     hits.sort(key=lambda item: item[0])
     return hits
 
@@ -486,6 +541,13 @@ def test_control_unagreed_memory_stats_branch():
         "    free = st.get('bytes_limit', 0) - st.get('bytes_in_use', 0)\n"
         "    if free < limit:\n"
         "        return 'spill'\n"
+        "    need_spill = free < limit\n"
+        "    if need_spill:\n"
+        "        return 'spill'\n"
+        "    if not need_spill:\n"
+        "        return 'stay'\n"
+        "    if st and need_spill:\n"
+        "        return 'spill'\n"
         "    while (dev.memory_stats() or {}).get('bytes_in_use', 0) > limit:\n"
         "        pass\n"
         "    return 'keep'\n"
@@ -504,7 +566,7 @@ def test_control_unagreed_memory_stats_branch():
         "    return 'keep'\n"
     )
     hits = scan_unagreed_memory_stats_branches(sample, "src/gw/bad_mem.py")
-    assert [ln for ln, _, _ in hits] == [3, 9, 11], hits
+    assert [ln for ln, _, _ in hits] == [3, 9, 12, 14, 16, 18], hits
 
 
 def _main() -> int:

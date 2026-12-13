@@ -2955,28 +2955,29 @@ def reconstruct_w0_lr_sidecar(
             release_q_slice as _release_q_slice,
             slice_host_spill as _slice_host_spill,
         )
-        chi0_q_packed = compute_chi0(
-            wfns_chi, quad_static, meta_chi, mesh_xy,
-            energy_reference=e_ref, selected_q=q_slots_full,
-            return_host_spill=True,
-        )
-        enk_full_dev.delete()
-        occ_full_dev.delete()
-        enk_par_dev.delete()
-        occ_par_dev.delete()
-
-        # Fit-window weights for hoisted ISDF Gram C_q -> 1-q B_q
-        wl = np.zeros((nb_all_pad,), dtype=np.float64)
-        wr = np.zeros((nb_all_pad,), dtype=np.float64)
-        wl[l0 - b0_p:l1 - b0_p] = 1.0
-        wr[r0 - b0_p:r1 - b0_p] = 1.0
-        complete_lr = (l0, l1) != (r0, r1)
-        q_neg = negate_q_index(kgrid) if complete_lr else None
-        zeta_rcond = float(parent_gw_cfg.backend.zeta_rcond)
-        need_pad_diag = (basis_L.n_packed > mu_L)
-
+        chi0_q_packed = None
         C_q_host = None
         try:
+            chi0_q_packed = compute_chi0(
+                wfns_chi, quad_static, meta_chi, mesh_xy,
+                energy_reference=e_ref, selected_q=q_slots_full,
+                return_host_spill=True,
+            )
+            enk_full_dev.delete()
+            occ_full_dev.delete()
+            enk_par_dev.delete()
+            occ_par_dev.delete()
+
+            # Fit-window weights for hoisted ISDF Gram C_q -> 1-q B_q
+            wl = np.zeros((nb_all_pad,), dtype=np.float64)
+            wr = np.zeros((nb_all_pad,), dtype=np.float64)
+            wl[l0 - b0_p:l1 - b0_p] = 1.0
+            wr[r0 - b0_p:r1 - b0_p] = 1.0
+            complete_lr = (l0, l1) != (r0, r1)
+            q_neg = negate_q_index(kgrid) if complete_lr else None
+            zeta_rcond = float(parent_gw_cfg.backend.zeta_rcond)
+            need_pad_diag = (basis_L.n_packed > mu_L)
+
             C_q_host = c_q_from_psi_sm(
                 psi_all_mun, psi_all_packed, wl, wr,
                 k_unfold_plan=plan_L, kgrid=kgrid, mesh_xy=mesh_xy,
@@ -3044,10 +3045,12 @@ def reconstruct_w0_lr_sidecar(
         finally:
             _release_host_spill(C_q_host)
             _release_host_spill(chi0_q_packed)
-            if isinstance(psi_all_packed, jax.Array) and not psi_all_packed.is_deleted():
-                psi_all_packed.delete()
-            if isinstance(psi_all_mun, jax.Array) and not psi_all_mun.is_deleted():
-                psi_all_mun.delete()
+            for _arr in (
+                enk_full_dev, occ_full_dev, enk_par_dev, occ_par_dev,
+                psi_all_packed, psi_all_mun,
+            ):
+                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                    _arr.delete()
 
         # Verify P <= 0 definiteness on q != 0 (same gate as gw.lr_channels.finish)
         lam = np.linalg.eigvalsh(P_list)

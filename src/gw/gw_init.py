@@ -2814,7 +2814,7 @@ def _finite_max_abs_slice(view: np.ndarray) -> tuple[int, int, float]:
                     m_val = float(np.abs(sub.reshape(-1)[idx]))
                     if m_val > best_abs:
                         best_abs = m_val
-                elif tile_max2 == 0.0 and best_abs == 0.0:
+                elif tile_max2 == 0.0 and best_mag2 == 0.0:
                     if np.any(re != 0.0) or np.any(im != 0.0):
                         m_val = float(np.max(np.abs(sub)))
                         if m_val > best_abs:

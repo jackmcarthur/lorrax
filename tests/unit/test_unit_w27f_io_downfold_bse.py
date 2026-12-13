@@ -756,3 +756,165 @@ def test_w27f_5_bse_asymmetric_bm_bn_and_outer_trial_chunking(monkeypatch):
             X_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_d, V_d, (pc_Y_cX, pv_X_vY),
         )))
     np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12)
+
+
+def test_w27f_5_bse_packed_hbm_cap_w_eff_release_and_shrinking_trials_stable(monkeypatch):
+    """Audit #2 P1: BSE packed XLA cache gates unconditionally on agreed room, deletes
+    intermediate float64 _cached_w_eff once w_blk is materialized, and keeps (bm, bn)
+    + packed buffers stable across shrinking Davidson trial counts (8 -> 2 -> 1 -> 8)."""
+    from bse import bse_stack_matvec as bsm
+    from common.collectives import device_put_process_local, gather_to_host
+    from ffi import fft as ffi_fft
+    from lxkit import collectives as lx_coll, memory as lx_memory
+    from runtime import tiles
+
+    mesh = _mesh2x2()
+    rng = np.random.default_rng(2788)
+    kgrid = (2, 2, 1)
+    nk, nc, nv, ns, mu_total = 4, 4, 6, 2, 64  # mu_loc = nu_loc = 32
+    psi_c = _rand_c128(rng, (nk, nc, ns, mu_total))
+    psi_v = _rand_c128(rng, (nk, nv, ns, mu_total))
+    eps_c = rng.standard_normal((nk, nc))
+    eps_v = rng.standard_normal((nk, nv))
+    # Physically real static W_R stored as complex128 (triggers float64 compression).
+    W_R_real_c128 = rng.standard_normal((mu_total, mu_total) + kgrid).astype(np.complex128)
+    W_R_complex = _rand_c128(rng, (mu_total, mu_total) + kgrid)
+    V_q0 = _rand_c128(rng, (mu_total, mu_total))
+    V_q0 = 0.5 * (V_q0 + V_q0.conj().T)
+
+    put = lambda a, spec: device_put_process_local(np.asarray(a), NamedSharding(mesh, spec))
+    pc_X = put(psi_c, P(None, None, None, "x"))
+    pv_Y = put(psi_v, P(None, None, None, "y"))
+    pc_Y_cX = put(psi_c, P(None, "x", None, "y"))
+    pv_X_vY = put(psi_v, P(None, "y", None, "x"))
+    ec_d = put(eps_c, P(None, None))
+    ev_d = put(eps_v, P(None, None))
+    W_real_d = put(W_R_real_c128, P("x", "y", None, None, None))
+    W_cplx_d = put(W_R_complex, P("x", "y", None, None, None))
+    V_d = put(V_q0, P("x", "y"))
+
+    # Choose TILE_BYTES so plan_w_blocks("xla", ..., n_trials=8) differs from n_trials=1!
+    # At mu_loc=nu_loc=32, nk=4, ns=2: 16*4*(4+1)*16*16 = 81,920 B -> bm=16, bn=16 at B=1,
+    # while at B=8 bt_fit==1 forces bn to shrink to 8!
+    tile_b = 16 * nk * (ns * ns + 1) * 16 * 16
+    monkeypatch.setattr(tiles, "TILE_BYTES", tile_b)
+    plan_b1 = bsm.plan_w_blocks("xla", nk=nk, ns=ns, mu_loc=32, nu_loc=32, n_c=nc, rank=min(nc, nv), n_trials=1)
+    plan_b8 = bsm.plan_w_blocks("xla", nk=nk, ns=ns, mu_loc=32, nu_loc=32, n_c=nc, rank=min(nc, nv), n_trials=8)
+    assert plan_b8 != plan_b1, f"test precondition failed: {plan_b8} == {plan_b1}"
+
+    monkeypatch.setattr(bsm, "klead_outer_refusal", lambda *a, **k: "forced xla for audit2 test")
+    prev_guard = lx_coll._GUARD["mode"]
+    lx_coll.install_reduction_guard("raise")
+
+    try:
+        with ffi_fft.xla_reference():
+            # --- Part A: shrinking Davidson trials 8 -> 2 -> 1 -> 8, real W_R -> float64 ---
+            captured_w_eff: list = []
+            pack_calls = {"w": 0}
+            orig_maybe_real = bsm.maybe_real_w_r
+            orig_pack_w = bsm.pack_w_r_block_klead
+
+            def _spy_maybe_real(w, m, **kw):
+                out = orig_maybe_real(w, m, **kw)
+                captured_w_eff.append(out)
+                return out
+
+            def _spy_pack_w(w, plan, m):
+                pack_calls["w"] += 1
+                return orig_pack_w(w, plan, m)
+
+            monkeypatch.setattr(bsm, "maybe_real_w_r", _spy_maybe_real)
+            monkeypatch.setattr(bsm, "pack_w_r_block_klead", _spy_pack_w)
+
+            mv = bsm.build_bse_stack_matvec(mesh, *kgrid, kernel="bse", factorized_v=True)
+            X8 = _rand_c128(rng, (8, nc, nv, nk))
+            X2 = X8[:2]
+            X1 = X8[:1]
+            X8_d = put(X8, P(None, "x", "y", None))
+            X2_d = put(X2, P(None, "x", "y", None))
+            X1_d = put(X1, P(None, "x", "y", None))
+
+            ref8 = _numpy_bse_tda_reference(X8, psi_c, psi_v, eps_c, eps_v, W_R_real_c128, V_q0, kgrid)
+            got8 = np.asarray(gather_to_host(mv(
+                X8_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_real_d, V_d, (pc_Y_cX, pv_X_vY),
+            )))
+            np.testing.assert_allclose(got8, ref8, rtol=1e-12, atol=1e-12)
+
+            # Packed as float64 AND intermediate _cached_w_eff deleted immediately (no 3rd copy)!
+            assert mv._packed_vals is not None
+            assert mv._packed_vals[0].dtype == jnp.float64
+            assert mv._cached_w_eff is None
+            assert len(captured_w_eff) == 1 and captured_w_eff[0] is not W_real_d
+            assert captured_w_eff[0].is_deleted()
+            assert pack_calls["w"] == 1
+
+            meta_init = mv._packed_meta
+            vals_init = mv._packed_vals
+            w_blk_id = id(vals_init[0])
+
+            # Shrink 8 -> 2 -> 1 -> 8: ZERO cache clears, ZERO repacks, exact < 1e-12 parity!
+            got2 = np.asarray(gather_to_host(mv(
+                X2_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_real_d, V_d, (pc_Y_cX, pv_X_vY),
+            )))
+            np.testing.assert_allclose(got2, ref8[:2], rtol=1e-12, atol=1e-12)
+            assert mv._packed_meta == meta_init
+            assert mv._packed_vals is vals_init and id(mv._packed_vals[0]) == w_blk_id
+            assert pack_calls["w"] == 1
+
+            got1 = np.asarray(gather_to_host(mv(
+                X1_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_real_d, V_d, (pc_Y_cX, pv_X_vY),
+            )))
+            np.testing.assert_allclose(got1, ref8[:1], rtol=1e-12, atol=1e-12)
+            assert mv._packed_meta == meta_init
+            assert mv._packed_vals is vals_init and id(mv._packed_vals[0]) == w_blk_id
+            assert pack_calls["w"] == 1
+
+            compiles_before_repeat8 = mv._packed_fn._cache_size()
+            got8_again = np.asarray(gather_to_host(mv(
+                X8_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_real_d, V_d, (pc_Y_cX, pv_X_vY),
+            )))
+            np.testing.assert_allclose(got8_again, ref8, rtol=1e-12, atol=1e-12)
+            assert pack_calls["w"] == 1
+            assert mv._packed_fn._cache_size() == compiles_before_repeat8
+
+            # --- Part B: unconditional HBM cap (no w_eff is w_orig bypass) & tight agreed room ---
+            monkeypatch.setattr(bsm, "maybe_real_w_r", orig_maybe_real)
+            monkeypatch.setattr(bsm, "pack_w_r_block_klead", orig_pack_w)
+
+            # Real W_R (w_eff is not w_orig): tight room allows float64 w_eff (32 KiB) but
+            # rejects packed_total = w_blk (32 KiB) + psi_blks (> 25 KiB)!
+            # Local real W_R = 32*32*4*8 = 32768 B; psi_blks = 4*2*(4*32 + 6*32)*16 = 40960 B.
+            # Set room = 100000 B -> 0.5*room = 50000 B: w_eff fits (32768 <= 50000),
+            # packed_total (73728) > 50000 -> MUST NOT pack (graceful fallback, no bypass!).
+            monkeypatch.setattr(lx_memory, "room", lambda *, bucketed=True: 100_000)
+            mv_tight_real = bsm.build_bse_stack_matvec(mesh, *kgrid, kernel="bse", factorized_v=True)
+            got_tr = np.asarray(gather_to_host(mv_tight_real(
+                X2_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_real_d, V_d, (pc_Y_cX, pv_X_vY),
+            )))
+            np.testing.assert_allclose(got_tr, ref8[:2], rtol=1e-12, atol=1e-12)
+            assert mv_tight_real._packed_vals is None
+            assert mv_tight_real._cached_w_eff is not None
+
+            # Complex W_R (w_eff is w_orig): room allows w_blk (65536 B) alone, NOT w_blk + psi_blks!
+            # Set room = 150000 B -> 0.5*room = 75000 B: w_blk (65536) <= 75000,
+            # but packed_total = 65536 + 40960 = 106496 > 75000 -> MUST NOT pack!
+            monkeypatch.setattr(lx_memory, "room", lambda *, bucketed=True: 150_000)
+            mv_tight_cplx = bsm.build_bse_stack_matvec(mesh, *kgrid, kernel="bse", factorized_v=True)
+            ref2_cplx = _numpy_bse_tda_reference(X2, psi_c, psi_v, eps_c, eps_v, W_R_complex, V_q0, kgrid)
+            got_tc = np.asarray(gather_to_host(mv_tight_cplx(
+                X2_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_cplx_d, V_d, (pc_Y_cX, pv_X_vY),
+            )))
+            np.testing.assert_allclose(got_tc, ref2_cplx, rtol=1e-12, atol=1e-12)
+            assert mv_tight_cplx._packed_vals is None
+
+            # Ultra-tight room (1024 B): neither w_eff nor packing allocated, exact parity!
+            monkeypatch.setattr(lx_memory, "room", lambda *, bucketed=True: 1024)
+            mv_ultra = bsm.build_bse_stack_matvec(mesh, *kgrid, kernel="bse", factorized_v=True)
+            got_ut = np.asarray(gather_to_host(mv_ultra(
+                X2_d, pc_X, None, None, pv_Y, ec_d, ev_d, W_real_d, V_d, (pc_Y_cX, pv_X_vY),
+            )))
+            np.testing.assert_allclose(got_ut, ref8[:2], rtol=1e-12, atol=1e-12)
+            assert mv_ultra._packed_vals is None
+            assert mv_ultra._cached_w_eff is None
+    finally:
+        lx_coll._GUARD["mode"] = prev_guard

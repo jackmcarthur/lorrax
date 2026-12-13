@@ -958,8 +958,9 @@ def test_w26_host_staging_plan_zero_w0_host_accounting():
         host_budget_bytes=1.0,
     )
     assert plan_small_disk.disk_backed_w0 is True
+    m_small = 16.0 * (1024 ** 2) / 4.0
     assert plan_small_disk.staged_peak_bytes == pytest.approx(
-        max(plan_small_disk.dyson_t2_bytes, 1.0 * (16 * 16.0 * 1024**2 / 4) + 2e6)
+        max(plan_small_disk.dyson_t2_bytes, 1e6 + m_small)
     )
 
 

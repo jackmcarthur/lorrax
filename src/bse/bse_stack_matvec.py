@@ -253,6 +253,27 @@ def _pack_psi_block_fn(mesh_xy: Mesh, axis: str, b: int, n_blk: int):
     )
 
 
+def _agreed_pack_room_limit(budget) -> int:
+    """Process-agreed byte ceiling for BSE W_R/psi packing: ``min(cap, int(0.5 * agreed_room))``."""
+    from lxkit import memory as _lx_memory
+
+    cap = max((int(budget) // 3) if budget else 0, 256 << 20)
+    if "budget" not in _lx_memory.run():
+        from common.gpu_utils import resolve_device_budget_gb
+        resolve_device_budget_gb()
+    agreed_room = int(_lx_memory.room(bucketed=False))
+    return min(cap, max(0, int(0.5 * agreed_room)))
+
+
+def _safe_delete_array(arr) -> None:
+    if isinstance(arr, jax.Array):
+        try:
+            if not arr.is_deleted():
+                arr.delete()
+        except Exception:
+            pass
+
+
 class _BseApplier:
     """Thin callable wrapper around the jitted BSE applier that auto-detects real ``W_R``
     and caches one-time XLA block-k-leading ``W_R`` / block-major ``psi`` packing.
@@ -261,11 +282,13 @@ class _BseApplier:
     underlying jitted function so abstract AOT pricing and lowering work unchanged.
     On concrete calls with a ``complex128`` ``W_R``, checks once per unique ``W_R``
     object whether ``max|Im(W_R)| / max|W_R| < 1e-12`` and dispatches on the real
-    ``float64`` fast-path when it fits comfortably in device budget.  On the XLA
+    ``float64`` fast-path when it fits comfortably in agreed device room.  On the XLA
     route, pre-packs ``W_R`` into block-k-leading ``(nm, nn, nk, bm, bn)`` and
     ``psi`` legs into block-major contiguous ``(nm, nk, ns, bm, nb)`` once per
-    unique operand set, weakly keyed so buffers are freed immediately when the
-    caller drops its source arrays.
+    unique operand set (releasing any intermediate float64 ``_cached_w_eff`` once
+    ``w_blk`` is materialized so three copies are never resident at once), with a
+    stable ``(bm, bn)`` plan across shrinking Davidson trial counts and weak
+    keying so buffers are freed immediately when the caller drops its source arrays.
     """
 
     def __init__(self, fn, mesh_xy: Mesh, w_arg_idx: int, *, pack_ctx=None):
@@ -275,20 +298,31 @@ class _BseApplier:
         self._pack_ctx = pack_ctx
         self._cached_w_src_ref = None
         self._cached_w_eff = None
+        self._cached_w_is_real = False
         self._packed_refs = None
         self._packed_meta = None
         self._packed_vals = None
         self._packed_fn = None
+        self._packed_bt_ref = None
 
     def _clear_w_cache(self):
+        eff = self._cached_w_eff
         self._cached_w_src_ref = None
         self._cached_w_eff = None
+        self._cached_w_is_real = False
+        _safe_delete_array(eff)
         self._clear_packed_cache()
 
     def _clear_packed_cache(self):
+        vals = self._packed_vals
         self._packed_refs = None
         self._packed_meta = None
         self._packed_vals = None
+        self._packed_bt_ref = None
+        if vals is not None:
+            w_blk, mu_blks, nu_blks = vals
+            for arr in (w_blk,) + tuple(mu_blks) + tuple(nu_blks):
+                _safe_delete_array(arr)
 
     def _resolve_w(self, w):
         if not isinstance(w, jax.Array) or isinstance(w, jax.core.Tracer):
@@ -300,12 +334,26 @@ class _BseApplier:
             return w
         src_ref = self._cached_w_src_ref
         if src_ref is not None and src_ref() is w:
-            return w if self._cached_w_eff is None else self._cached_w_eff
+            if self._cached_w_eff is not None:
+                return self._cached_w_eff
+            if not self._cached_w_is_real:
+                return w
+            # _cached_w_eff was released after materializing packed w_blk; if we
+            # are rebuilding or running unpacked without a live packed w_blk,
+            # re-extract real float64 only if agreed room allows.
+            if self._packed_vals is not None:
+                return w
+            local_bytes = int(w.nbytes) // max(int(self._mesh_xy.size), 1)
+            limit = _agreed_pack_room_limit(device_budget_bytes())
+            if (local_bytes // 2) > limit:
+                return w
+            eff = _w_r_to_real_fn(self._mesh_xy)(w)
+            self._cached_w_eff = eff
+            return eff
         self._clear_w_cache()
         local_bytes = int(w.nbytes) // max(int(self._mesh_xy.size), 1)
-        budget = device_budget_bytes()
-        cap = max((int(budget) // 3) if budget else 0, 256 << 20)
-        eff = maybe_real_w_r(w, self._mesh_xy) if (local_bytes // 2) <= cap else w
+        limit = _agreed_pack_room_limit(device_budget_bytes())
+        eff = maybe_real_w_r(w, self._mesh_xy) if (local_bytes // 2) <= limit else w
         if eff is not w:
             # Hold only a weak reference to ``w`` and drop the converted ``eff``
             # as soon as the caller frees ``w`` (prevents HBM retention across
@@ -319,19 +367,52 @@ class _BseApplier:
 
             self._cached_w_src_ref = weakref.ref(w, _on_src_gone)
             self._cached_w_eff = eff
+            self._cached_w_is_real = True
         else:
             # No extra buffer allocated; still avoid re-checking the same object.
             self._cached_w_src_ref = weakref.ref(w)
             self._cached_w_eff = None
+            self._cached_w_is_real = False
         return eff
+
+    def _packed_hooks_default(self) -> bool:
+        return (
+            _take_block is _DEFAULT_TAKE_BLOCK
+            and _w_block is _DEFAULT_W_BLOCK
+            and _w_route is _DEFAULT_W_ROUTE
+            and _w_plan is _DEFAULT_W_PLAN
+        )
+
+    def _try_packed_hit(self, args, w_orig):
+        ctx = self._pack_ctx
+        if ctx is None or self._packed_vals is None or not self._packed_hooks_default():
+            return None
+        X = args[0]
+        if (not isinstance(X, jax.Array) or isinstance(X, jax.core.Tracer)
+                or not isinstance(w_orig, jax.Array) or isinstance(w_orig, jax.core.Tracer)):
+            return None
+        mu_src = tuple(args[i] for i in ctx["mu_idxs"])
+        nu_src = tuple(args[i] for i in ctx["nu_idxs"])
+        src_objs = (w_orig,) + mu_src + nu_src
+        refs = self._packed_refs
+        meta = self._packed_meta
+        if (refs is not None
+                and meta is not None
+                and meta[2] == int(tiles.TILE_BYTES)
+                and len(refs) == len(src_objs)
+                and all(r() is obj for r, obj in zip(refs, src_objs))):
+            w_blk, mu_blks, nu_blks = self._packed_vals
+            if self._packed_fn is None:
+                self._packed_fn = ctx["build_packed_fn"]()
+            return self._packed_fn(w_blk, mu_blks, nu_blks, *args)
+        # Source operands or TILE_BYTES changed: release stale packed buffers
+        # before room admission and rebuilding.
+        self._clear_packed_cache()
+        return None
 
     def _try_packed_call(self, args, w_orig, w_eff):
         ctx = self._pack_ctx
-        if (ctx is None
-                or _take_block is not _DEFAULT_TAKE_BLOCK
-                or _w_block is not _DEFAULT_W_BLOCK
-                or _w_route is not _DEFAULT_W_ROUTE
-                or _w_plan is not _DEFAULT_W_PLAN):
+        if ctx is None or not self._packed_hooks_default():
             return None
         X = args[0]
         if (not isinstance(X, jax.Array) or isinstance(X, jax.core.Tracer)
@@ -378,51 +459,52 @@ class _BseApplier:
         if not route_is_xla:
             return None
 
+        # Stabilize the trial count used to choose (bm, bn) across the solve so
+        # shrinking Davidson unconverged counts (e.g. 8 -> 2 -> 1) never change
+        # (bm, bn), clear the packed cache, or force mid-solve repacks.
         n_trials = int(X.shape[0])
-        v_x_bytes = n_c * n_v * nk * int(jnp.dtype(X.dtype).itemsize)
-        if n_trials > 1 and 2 * n_trials * v_x_bytes > int(tiles.TILE_BYTES):
-            bt_outer = max(1, min(n_trials, int(tiles.TILE_BYTES) // max(1, 2 * v_x_bytes)))
-            n_chunks = -(-n_trials // bt_outer)
-            bt_plan = -(-n_trials // n_chunks)
-        else:
-            bt_plan = n_trials
+        bt_chunk, _ = _outer_trial_chunk_width(
+            n_trials, n_c, n_v, nk, int(jnp.dtype(X.dtype).itemsize),
+        )
+        bt_ref = self._packed_bt_ref if self._packed_bt_ref is not None else bt_chunk
 
         plan = plan_w_blocks(
             "xla", nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
-            n_c=n_c, rank=k_rank, n_trials=bt_plan,
+            n_c=n_c, rank=k_rank, n_trials=bt_ref,
         )
         (bm, nm), (bn, nn) = plan
         w_blk_local_bytes = nm * nn * nk * bm * bn * int(jnp.dtype(w_eff.dtype).itemsize)
-        budget = device_budget_bytes()
-        cap = max((int(budget) // 3) if budget else 0, 256 << 20)
-        if w_eff is w_orig and w_blk_local_bytes > cap:
+        sum_psi_blk_local_bytes = (
+            sum(nm * nk * ns * bm * int(a.shape[1]) * int(jnp.dtype(a.dtype).itemsize) for a in mu_src)
+            + sum(nn * nk * ns * bn * int(a.shape[1]) * int(jnp.dtype(a.dtype).itemsize) for a in nu_src)
+        )
+        packed_total = w_blk_local_bytes + sum_psi_blk_local_bytes
+        pack_limit = _agreed_pack_room_limit(device_budget_bytes())
+        if packed_total > pack_limit:
             return None
 
         src_objs = (w_orig,) + mu_src + nu_src
-        meta_key = (plan, str(jnp.dtype(w_eff.dtype)))
-        hit = (
-            self._packed_vals is not None
-            and self._packed_meta == meta_key
-            and self._packed_refs is not None
-            and len(self._packed_refs) == len(src_objs)
-            and all(r() is obj for r, obj in zip(self._packed_refs, src_objs))
-        )
-        if not hit:
-            self._clear_packed_cache()
-            w_blk = pack_w_r_block_klead(w_eff, plan, self._mesh_xy)
-            mu_blks = tuple(_pack_psi_block_fn(self._mesh_xy, "x", bm, nm)(a) for a in mu_src)
-            nu_blks = tuple(_pack_psi_block_fn(self._mesh_xy, "y", bn, nn)(a) for a in nu_src)
-            self_ref = weakref.ref(self)
+        meta_key = (plan, str(jnp.dtype(w_eff.dtype)), int(tiles.TILE_BYTES))
+        self._clear_packed_cache()
+        w_blk = pack_w_r_block_klead(w_eff, plan, self._mesh_xy)
+        # Release intermediate unpacked float64 _cached_w_eff immediately once
+        # w_blk is materialized so we never hold 3 copies (w_orig + w_eff + w_blk).
+        if self._cached_w_eff is not None and self._cached_w_eff is not w_orig:
+            _safe_delete_array(self._cached_w_eff)
+            self._cached_w_eff = None
+        mu_blks = tuple(_pack_psi_block_fn(self._mesh_xy, "x", bm, nm)(a) for a in mu_src)
+        nu_blks = tuple(_pack_psi_block_fn(self._mesh_xy, "y", bn, nn)(a) for a in nu_src)
+        self_ref = weakref.ref(self)
 
-            def _on_gone(_dead_ref, _sr=self_ref):
-                owner = _sr()
-                if owner is not None:
-                    owner._clear_packed_cache()
+        def _on_gone(_dead_ref, _sr=self_ref):
+            owner = _sr()
+            if owner is not None:
+                owner._clear_packed_cache()
 
-            self._packed_refs = tuple(weakref.ref(obj, _on_gone) for obj in src_objs)
-            self._packed_meta = meta_key
-            self._packed_vals = (w_blk, mu_blks, nu_blks)
-        w_blk, mu_blks, nu_blks = self._packed_vals
+        self._packed_refs = tuple(weakref.ref(obj, _on_gone) for obj in src_objs)
+        self._packed_meta = meta_key
+        self._packed_vals = (w_blk, mu_blks, nu_blks)
+        self._packed_bt_ref = bt_ref
         if self._packed_fn is None:
             self._packed_fn = ctx["build_packed_fn"]()
         return self._packed_fn(w_blk, mu_blks, nu_blks, *args)
@@ -430,6 +512,10 @@ class _BseApplier:
     def __call__(self, *args, **kwargs):
         if self._w_arg_idx < len(args):
             w = args[self._w_arg_idx]
+            if self._pack_ctx is not None and not kwargs:
+                packed_hit = self._try_packed_hit(args, w)
+                if packed_hit is not None:
+                    return packed_hit
             w_eff = self._resolve_w(w)
             if self._pack_ctx is not None and not kwargs:
                 packed_out = self._try_packed_call(args, w, w_eff)

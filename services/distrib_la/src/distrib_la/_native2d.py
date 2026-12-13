@@ -629,14 +629,14 @@ def _potrs_kernel(mesh, n: int, nrhs: int, width: int):
             idx = col - y * nc
             owned = (idx >= 0) & (idx < nc) & (col < n)
             panel = jnp.take(mat, jnp.clip(idx, 0, nc - 1), axis=1)
-            return lax.psum(jnp.where(owned[None, :], panel, 0), "y")
+            return lax.psum(jnp.where(owned[None, :], panel, 0), "y")  # exact-reduce: disjoint column owners along y
 
         def row_panel_x(mat, start):
             row = start + slots
             idx = row - x * m
             owned = (idx >= 0) & (idx < m) & (row < n)
             panel = jnp.take(mat, jnp.clip(idx, 0, m - 1), axis=0)
-            return lax.psum(jnp.where(owned[:, None], panel, 0), "x")
+            return lax.psum(jnp.where(owned[:, None], panel, 0), "x")  # exact-reduce: disjoint row owners along x
 
         def store_rows(mat, values, start):
             row = start + slots

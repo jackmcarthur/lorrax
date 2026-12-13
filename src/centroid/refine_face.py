@@ -1206,7 +1206,7 @@ def _gram_subtiled_program(mesh, left, right, n_log: int, n_pad: int, ns: int, r
                     if px == 1:
                         x_col = x_row
                     else:
-                        x_col = lax.psum(jnp.where(rx == ry, x_row, jnp.zeros_like(x_row)), "x")
+                        x_col = lax.psum(jnp.where(rx == ry, x_row, jnp.zeros_like(x_row)), "x")  # exact-reduce: diagonal rank rx == ry only, zeros elsewhere
                 else:
                     x_all = lax.all_gather(x_row, "x", axis=2, tiled=True) if px > 1 else x_row
                     x_col = lax.dynamic_slice_in_dim(x_all, ry * lj, lj, axis=2)

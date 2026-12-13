@@ -10,6 +10,7 @@ remains outside that store because it is frequency independent.
 
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
@@ -1492,8 +1493,12 @@ class _InvalidStaticSubtileSource:
                                 dst_a[:, rr0:rr1, :],
                                 src_a[:, rr0:rr1, :],
                             ))
-                for fut in futs:
-                    fut.result()
+                try:
+                    for fut in futs:
+                        fut.result()
+                except BaseException:
+                    concurrent.futures.wait(futs)
+                    raise
             else:
                 for src_a, dst_a in copy_jobs:
                     np.copyto(dst_a, src_a)
@@ -1522,10 +1527,11 @@ class _InvalidStaticSubtileSource:
             if om_slot is None or b_slot is None or (self.valid_mask_q is not None and val_slot is None):
                 raise RuntimeError(f"_InvalidStaticSubtileSource: q={q_src} slot was already released")
             local_devices = _coll._ordered_local_devices(sharding_3d, list(b_slot.keys()))
-            # 2-strip double-buffered H2D: cap each strip at <= 256 MiB so at most
-            # 2 strips (<= 512 MiB) are ever in flight inside PJRT pinned memory.
+            # 2-strip double-buffered H2D: cap each strip via _double_buf_strip_cap()
+            # (respecting both _H2D_CHUNK_BYTES and PINNED_BURST_FLUSH_BYTES) and
+            # _INVALID_STATIC_STRIP_CAP_BYTES so <= 2 strips fit inside PJRT pinned memory.
             strip_cap = max(
-                1, min(int(_coll._H2D_CHUNK_BYTES) // 2, _INVALID_STATIC_STRIP_CAP_BYTES),
+                1, min(_coll._double_buf_strip_cap(), int(_INVALID_STATIC_STRIP_CAP_BYTES)),
             )
             # 25 B/elem covers Omega (f64) + B (c128) + valid_mask (bool) simultaneously.
             elem_bytes = 25

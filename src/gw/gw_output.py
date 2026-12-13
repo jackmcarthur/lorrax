@@ -897,7 +897,7 @@ def _stream_write_w0_slab(
                                 n_sym_spatial=int(W_src.n_sym_spatial),
                                 trs_rule=W_src.trs_rule,
                             )
-                            if isinstance(v_p, jax.Array) and not v_p.is_deleted():
+                            if row_q is not v_p and isinstance(v_p, jax.Array) and not v_p.is_deleted():
                                 v_p.delete()
                         if basis is not None:
                             row_q = basis.unpack_operator(row_q, consume=True)

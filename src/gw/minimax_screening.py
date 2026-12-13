@@ -28,6 +28,7 @@ saying which artifact answered, and the driver prints below say it.
 
 from __future__ import annotations
 
+import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
@@ -1431,7 +1432,11 @@ def _map_host_chunks(fn, tasks: list, *, workers: int, parallel: bool) -> list:
         return [fn(*t) for t in tasks]
     pool = _get_host_cpu_pool(min(workers, len(tasks)))
     futs = [pool.submit(fn, *t) for t in tasks]
-    return [f.result() for f in futs]
+    try:
+        return [f.result() for f in futs]
+    except BaseException:
+        concurrent.futures.wait(futs)
+        raise
 
 
 @lru_cache(maxsize=8)

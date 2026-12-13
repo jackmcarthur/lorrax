@@ -512,6 +512,7 @@ def _evaluate_gw_stage_model(
     # (2D sub-tile Sigma_x) all share the exact same host-staging decision.
     scr_host_staged = False
     scr_plan = None
+    is_sc = bool(self_consistent) if self_consistent is not None else False
     dyson_contexts = ctx1_pending + ctx2
     alloc_room_est = max(0.0, budget - 2.0 * QM - F)
     qc = 1
@@ -551,6 +552,7 @@ def _evaluate_gw_stage_model(
             n_mu=mu, n_q=nq, ranks=ranks, F_bytes=F, budget_bytes=budget,
             platform=plat_u, mode=mode, trs_allowed=trs_allowed,
             persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
+            release_v=(not is_sc),
             contexts_bytes=dyson_contexts,
             lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
             qc_res=qc, host_budget_bytes=host_share,
@@ -593,7 +595,6 @@ def _evaluate_gw_stage_model(
     coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
 
     host_extra = 0.0
-    is_sc = bool(self_consistent) if self_consistent is not None else False
     b_host_staged = False
     v_host_staged = False
     if restart:
@@ -1074,10 +1075,11 @@ def _evaluate_gw_stage_model(
 
     if mode != "x_only":
         if scr_host_staged:
-            # Wave 24C/27D fused 1-q host-staged GN-PPM fit & early Sigma_x / invalid static COHSEX:
-            # tail coarsening holds 0.75 * QM beside F, while early Sigma_x and invalid_static
-            # stream 2D sub-tiles when V_q is host-staged (F + subtile_x instead of QM + F + axis).
-            fit_ppm_b = max(0.75 * QM + base_ex, ex_peak)
+            # Wave 27F host-direct radix tail selection uses 0 B GPU + <= 0.25 * M
+            # 1-q uint8 orbit interior beside base_ex, while early Sigma_x and
+            # invalid_static stream 2D sub-tiles when V_q is host-staged
+            # (base_ex + subtile_x instead of QM + base_ex + axis).
+            fit_ppm_b = max(base_ex + 0.25 * M, ex_peak)
         else:
             # Wave 23 in-place donated 1-q GN-PPM fit.
             fit_base = max(3.0 * QM + F, (2.5625 if trs_allowed else 3.5625) * QM + F + 2.0 * M)
@@ -1260,8 +1262,8 @@ def _evaluate_gw_stage_model(
         if mode != "x_only":
             fit_ops = F if scr_host_staged else (2.0 * QM + F)
             _put("GN-PPM fit", "GN-PPM fit", fit_ops, max(0.0, fit_ppm_b - fit_ops),
-                 "faces (fused 1-q host-staged GN-PPM)" if scr_host_staged else "Wc0 + Wci + faces (V_q released)",
-                 (f"0.75*QM tail mask / sub-tiled static COHSEX [{trace}]" if scr_host_staged
+                 "faces (host-direct 1-q GN-PPM)" if scr_host_staged else "Wc0 + Wci + faces (V_q released)",
+                 (f"<=0.25*M 1-q uint8 orbit interior / sub-tiled static COHSEX [{trace}]" if scr_host_staged
                   else f"Wave 23 donated 1-q fit + bool mask [{trace}]"))
         if is_ppm or mode in ("x_only", "cohsex"):
             inv_tau_res, inv_tau_xla, inv_tau_desc = tau_res_eff, tau_xla_eff, sig_inv_desc

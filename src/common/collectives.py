@@ -79,6 +79,8 @@ second chi0/W implementation or a disk round-trip.
 from __future__ import annotations
 
 import atexit
+import concurrent.futures
+import contextlib
 import itertools
 import logging
 import math
@@ -670,6 +672,8 @@ PINNED_BURST_FLUSH_BYTES = int(_H2D_CHUNK_BYTES)
 #: :data:`_REUSABLE_STAGE_BUF` (plain ``np.ndarray`` host bytes, never device arrays).
 _REUSABLE_STAGE_MAX_BYTES = 512 * 1024 * 1024
 _REUSABLE_STAGE_BUF: dict[int, Any] = {}
+_REUSABLE_STAGE_CHECKED_OUT: dict[int, int] = {}
+_REUSABLE_STAGE_EPOCH = 0
 _REUSABLE_STAGE_LOCK = threading.Lock()
 _REUSABLE_STAGE_HOOK_REGISTERED = False
 
@@ -715,10 +719,11 @@ def _advise_hugepage(arr) -> bool:
     if os.environ.get("LORRAX_HOST_HUGEPAGE", "").strip().lower() in ("0", "off", "false", "no"):
         return False
     try:
+        if not arr.flags.c_contiguous:
+            return False
         nbytes = int(arr.nbytes)
         if nbytes < _HUGEPAGE_MIN_BYTES:
             return False
-        fn = _LIBC_MADVISE
         if not _LIBC_MADVISE_INIT:
             with _LIBC_MADVISE_LOCK:
                 if not _LIBC_MADVISE_INIT:
@@ -732,7 +737,7 @@ def _advise_hugepage(arr) -> bool:
                     except (OSError, AttributeError):
                         _LIBC_MADVISE = None
                     _LIBC_MADVISE_INIT = True
-                fn = _LIBC_MADVISE
+        fn = _LIBC_MADVISE
         if fn is None:
             return False
         import ctypes
@@ -770,7 +775,9 @@ atexit.register(_shutdown_host_copy_pool)
 
 def clear_collectives_staging_cache() -> None:
     """Release reusable host staging buffers and shut down the shared host-copy pool."""
+    global _REUSABLE_STAGE_EPOCH
     with _REUSABLE_STAGE_LOCK:
+        _REUSABLE_STAGE_EPOCH += 1
         _REUSABLE_STAGE_BUF.clear()
     _shutdown_host_copy_pool()
 
@@ -792,14 +799,16 @@ def _ensure_staging_cache_hook_registered() -> None:
             pass
 
 
-def _get_reusable_stage_buf(shape: tuple[int, ...], dtype, *, slot: int = 0):
-    """Return a writable C-contiguous host ``np.ndarray`` backed by a reusable staging buffer.
+@contextlib.contextmanager
+def _checkout_reusable_stage_buf(shape: tuple[int, ...], dtype, *, slot: int = 0):
+    """Lease a writable C-contiguous host ``np.ndarray`` from the reusable staging cache.
 
-    Eliminates repeated ``mmap``/``munmap`` + 4 KiB minor page-fault storms across
-    2D sub-tile and strip-chunked host/device loops while keeping total cached
-    host memory strictly ``<= _REUSABLE_STAGE_MAX_BYTES`` (512 MiB).  Callers
-    holding multiple concurrent staging buffers (e.g., 2-strip double buffering
-    or multi-device CPU tests) pass distinct ``slot`` indices.
+    Pops ``slot`` under :data:`_REUSABLE_STAGE_LOCK` for exclusive ownership by the
+    caller.  If another thread (or nested call) currently holds ``slot``, allocates
+    an uncached fallback buffer so concurrent callers never alias the same backing
+    memory.  Returns the backing buffer to :data:`_REUSABLE_STAGE_BUF` on exit only
+    if :func:`clear_collectives_staging_cache` did not run while leased and total
+    cached + leased bytes remain ``<= _REUSABLE_STAGE_MAX_BYTES`` (512 MiB).
     """
     import numpy as np
 
@@ -811,36 +820,71 @@ def _get_reusable_stage_buf(shape: tuple[int, ...], dtype, *, slot: int = 0):
         n_elem *= s
     nbytes = int(n_elem) * int(dt.itemsize)
     if nbytes <= 0:
-        return np.empty(shape_t, dtype=dt, order="C")
+        yield np.empty(shape_t, dtype=dt, order="C")
+        return
     if nbytes > _REUSABLE_STAGE_MAX_BYTES:
         arr = np.empty(shape_t, dtype=dt, order="C")
         _advise_hugepage(arr)
-        return arr
+        yield arr
+        return
 
     slot_i = int(slot)
+    raw = None
+    leased = False
+    need_alloc_c128 = 0
     with _REUSABLE_STAGE_LOCK:
-        raw = _REUSABLE_STAGE_BUF.get(slot_i)
-        if raw is None or int(raw.nbytes) < nbytes:
-            # Evict stale slots first if adding this slot would breach the 512 MiB cap.
-            other_bytes = sum(
-                int(b.nbytes) for k, b in _REUSABLE_STAGE_BUF.items() if k != slot_i
-            )
-            if other_bytes + nbytes > _REUSABLE_STAGE_MAX_BYTES:
-                for k in list(_REUSABLE_STAGE_BUF.keys()):
-                    if k != slot_i:
-                        _REUSABLE_STAGE_BUF.pop(k, None)
-                other_bytes = 0
-            if other_bytes + nbytes > _REUSABLE_STAGE_MAX_BYTES:
-                arr = np.empty(shape_t, dtype=dt, order="C")
-                _advise_hugepage(arr)
-                return arr
+        epoch = _REUSABLE_STAGE_EPOCH
+        if slot_i not in _REUSABLE_STAGE_CHECKED_OUT:
+            cand = _REUSABLE_STAGE_BUF.pop(slot_i, None)
+            if cand is not None and int(cand.nbytes) >= nbytes:
+                raw = cand
+                _REUSABLE_STAGE_CHECKED_OUT[slot_i] = int(raw.nbytes)
+                leased = True
+            else:
+                n_c128 = (nbytes + 15) // 16
+                alloc_bytes = int(n_c128) * 16
+                idle_bytes = sum(int(b.nbytes) for b in _REUSABLE_STAGE_BUF.values())
+                out_bytes = sum(_REUSABLE_STAGE_CHECKED_OUT.values())
+                if idle_bytes + out_bytes + alloc_bytes > _REUSABLE_STAGE_MAX_BYTES:
+                    _REUSABLE_STAGE_BUF.clear()
+                    idle_bytes = 0
+                if out_bytes + alloc_bytes <= _REUSABLE_STAGE_MAX_BYTES:
+                    _REUSABLE_STAGE_CHECKED_OUT[slot_i] = alloc_bytes
+                    leased = True
+                    need_alloc_c128 = n_c128
+
+    if not leased:
+        arr = np.empty(shape_t, dtype=dt, order="C")
+        _advise_hugepage(arr)
+        yield arr
+        return
+
+    try:
+        if raw is None:
             # Allocate as 16-byte aligned complex128 chunks viewed as uint8.
-            n_c128 = (nbytes + 15) // 16
-            aligned = np.empty((n_c128,), dtype=np.complex128)
+            aligned = np.empty((need_alloc_c128,), dtype=np.complex128)
             _advise_hugepage(aligned)
             raw = aligned.view(np.uint8)
-            _REUSABLE_STAGE_BUF[slot_i] = raw
-        return raw[:nbytes].view(dt).reshape(shape_t)
+        yield raw[:nbytes].view(dt).reshape(shape_t)
+    finally:
+        with _REUSABLE_STAGE_LOCK:
+            _REUSABLE_STAGE_CHECKED_OUT.pop(slot_i, None)
+            if raw is not None and _REUSABLE_STAGE_EPOCH == epoch:
+                cached_bytes = sum(int(b.nbytes) for b in _REUSABLE_STAGE_BUF.values())
+                out_bytes = sum(_REUSABLE_STAGE_CHECKED_OUT.values())
+                if cached_bytes + out_bytes + int(raw.nbytes) <= _REUSABLE_STAGE_MAX_BYTES:
+                    _REUSABLE_STAGE_BUF[slot_i] = raw
+
+
+def _get_reusable_stage_buf(shape: tuple[int, ...], dtype, *, slot: int = 0):
+    """Single-call convenience wrapper around :func:`_checkout_reusable_stage_buf`.
+
+    Callers holding staging views across host copies or H2D transfers must use
+    ``with _checkout_reusable_stage_buf(...):`` so the slot stays leased until
+    the transfer finishes.
+    """
+    with _checkout_reusable_stage_buf(shape, dtype, slot=slot) as buf:
+        return buf
 
 
 def _host_copy_workers(max_workers: int | None = None) -> int:
@@ -979,8 +1023,12 @@ def _parallel_copy_2d(
             for i in range(n_tasks)
             if int(edges[i + 1]) > int(edges[i])
         ]
-        for f in futs:
-            f.result()
+        try:
+            for f in futs:
+                f.result()
+        except BaseException:
+            concurrent.futures.wait(futs)
+            raise
         return
 
     # Direct N-D copy / conjugate path
@@ -1028,8 +1076,12 @@ def _parallel_copy_2d(
 
     pool = _get_host_copy_pool(min(workers, len(tasks)))
     futs = [pool.submit(_copy_chunk, d_v, s_v) for d_v, s_v in tasks]
-    for f in futs:
-        f.result()
+    try:
+        for f in futs:
+            f.result()
+    except BaseException:
+        concurrent.futures.wait(futs)
+        raise
 
 
 def _choose_strip_axis(
@@ -1264,6 +1316,8 @@ def _restore_shard_strip_chunked(dev, buf_np, *, strip_cap: int):
     upd_fn = _get_single_dev_update_dim_fn(split_axis)
 
     prev_strip = None
+    prev_stage_stack = None
+    cur_stage_stack = None
     strip_dev = None
     try:
         for step, (s0, _keep_from, _dst_start) in enumerate(sched):
@@ -1272,10 +1326,13 @@ def _restore_shard_strip_chunked(dev, buf_np, *, strip_cap: int):
                 for ax in range(ndim)
             )
             view = buf_np[sl]
+            cur_stage_stack = contextlib.ExitStack()
             if view.flags.c_contiguous:
                 stage = view
             else:
-                stage = _get_reusable_stage_buf(view.shape, dt, slot=(step & 1))
+                stage = cur_stage_stack.enter_context(
+                    _checkout_reusable_stage_buf(view.shape, dt, slot=(step & 1))
+                )
                 _parallel_copy_2d(stage, view)
             strip_dev = jax.device_put(stage, dev)
             idx_dev = jax.device_put(np.int32(s0), dev)
@@ -1284,18 +1341,30 @@ def _restore_shard_strip_chunked(dev, buf_np, *, strip_cap: int):
                 if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
                     prev_strip.delete()
                 prev_strip = None
+                if prev_stage_stack is not None:
+                    prev_stage_stack.close()
+                    prev_stage_stack = None
             dev_arr = upd_fn(dev_arr, strip_dev, idx_dev)
             prev_strip = strip_dev
+            prev_stage_stack = cur_stage_stack
             strip_dev = None
+            cur_stage_stack = None
         if prev_strip is not None:
             jax.block_until_ready(dev_arr)
             if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
                 prev_strip.delete()
             prev_strip = None
+        if prev_stage_stack is not None:
+            prev_stage_stack.close()
+            prev_stage_stack = None
     except BaseException:
         for _arr in (strip_dev, prev_strip, dev_arr):
             if _arr is not None and isinstance(_arr, jax.Array) and not _arr.is_deleted():
                 _arr.delete()
+        if cur_stage_stack is not None:
+            cur_stage_stack.close()
+        if prev_stage_stack is not None:
+            prev_stage_stack.close()
         raise
     return dev_arr
 
@@ -2516,6 +2585,8 @@ def stream_q_host_subtile_4d(
         mesh, sharding_4d, ndim=4, q_axis=1, row_axis=2, col_axis=3)
     rep = NamedSharding(mesh, _P())
     prev_strip = None
+    prev_stage_stack = None
+    cur_stage_stack = None
     prev_done_q: int | None = None
     step = 0
     n_loc_devs = len(local_devices)
@@ -2535,15 +2606,18 @@ def stream_q_host_subtile_4d(
                     c_src1 = c_src0 + w
                     is_last_c = (c_rel + w >= sn)
                     ping = step & 1
+                    cur_stage_stack = contextlib.ExitStack()
                     local_pairs = []
                     for dev_idx, dev in enumerate(local_devices):
                         view = slot[dev][:, r_src0:r_src1, c_src0:c_src1]
                         if view.flags.c_contiguous:
                             stage = view[None, ...]
                         else:
-                            buf_3d = _get_reusable_stage_buf(
-                                (1, h, w), q0_sample.dtype,
-                                slot=ping * n_loc_devs + dev_idx,
+                            buf_3d = cur_stage_stack.enter_context(
+                                _checkout_reusable_stage_buf(
+                                    (1, h, w), q0_sample.dtype,
+                                    slot=ping * n_loc_devs + dev_idx,
+                                )
                             )
                             _parallel_copy_2d(buf_3d[0], view[0])
                             stage = buf_3d[None, ...]
@@ -2558,12 +2632,17 @@ def stream_q_host_subtile_4d(
                             if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
                                 prev_strip.delete()
                             prev_strip = None
+                            if prev_stage_stack is not None:
+                                prev_stage_stack.close()
+                                prev_stage_stack = None
                             if consume and prev_done_q is not None:
                                 release_q_slice(spill, prev_done_q, prev_done_q + 1)
                                 prev_done_q = None
                         out = upd_4d_fn(out, strip_dev, q_dev, r_dev, c_dev)
                         prev_strip = strip_dev
+                        prev_stage_stack = cur_stage_stack
                         strip_dev = None
+                        cur_stage_stack = None
                         if is_last_r and is_last_c:
                             prev_done_q = q
                         step += 1
@@ -2576,6 +2655,9 @@ def stream_q_host_subtile_4d(
             if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
                 prev_strip.delete()
             prev_strip = None
+        if prev_stage_stack is not None:
+            prev_stage_stack.close()
+            prev_stage_stack = None
         if consume and prev_done_q is not None:
             release_q_slice(spill, prev_done_q, prev_done_q + 1)
             prev_done_q = None
@@ -2584,6 +2666,10 @@ def stream_q_host_subtile_4d(
             prev_strip.delete()
         if isinstance(out, jax.Array) and not out.is_deleted():
             out.delete()
+        if cur_stage_stack is not None:
+            cur_stage_stack.close()
+        if prev_stage_stack is not None:
+            prev_stage_stack.close()
         raise
     return out
 
@@ -2696,7 +2782,7 @@ def write_q_host_subtile(
 
     nr = rhi_i - rlo_i
     nc = chi_i - clo_i
-    if nr == 0 or nc == 0:
+    if nq_sub == 0 or nr == 0 or nc == 0:
         if delete and hasattr(arr_sub, "delete") and not arr_sub.is_deleted():
             arr_sub.delete()
         return

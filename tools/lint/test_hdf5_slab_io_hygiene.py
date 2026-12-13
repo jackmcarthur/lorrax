@@ -228,20 +228,81 @@ def scan_raw_h5py_file_opens(
     return hits
 
 
-def _is_full_slice(node: ast.AST) -> bool:
-    """True for monolithic ``[:]``, ``[()]``, or ``[...]`` subscripts."""
+_MONOLITHIC_ARRAY_FUNCS = frozenset({
+    "asarray",
+    "array",
+    "ascontiguousarray",
+    "asanyarray",
+})
+
+
+def _is_unbounded_slice_or_ellipsis(node: ast.AST) -> bool:
     if isinstance(node, ast.Slice):
         return node.lower is None and node.upper is None and node.step is None
-    if isinstance(node, ast.Tuple) and len(node.elts) == 0:
-        return True
     if isinstance(node, ast.Constant) and node.value is Ellipsis:
         return True
+    return False
+
+
+def _is_full_slice(node: ast.AST) -> bool:
+    """True for monolithic ``[:]``, ``[()]``, ``[...]``, or multi-axis ``[:, :, :]`` / ``[:, ...]``."""
+    if _is_unbounded_slice_or_ellipsis(node):
+        return True
+    if isinstance(node, ast.Tuple):
+        return len(node.elts) == 0 or all(_is_unbounded_slice_or_ellipsis(e) for e in node.elts)
     return False
 
 
 def _is_huge_dataset_key(key: str) -> bool:
     leaf = key.rsplit("/", 1)[-1]
     return key in HUGE_DATASET_NAMES or leaf in HUGE_DATASET_NAMES
+
+
+def _is_dict_annotation(ann: ast.AST | None) -> bool:
+    if ann is None:
+        return False
+    if isinstance(ann, ast.Name):
+        return ann.id in ("dict", "Dict", "Mapping", "MutableMapping")
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        tok = ann.value.strip().split("[", 1)[0].rsplit(".", 1)[-1]
+        return tok in ("dict", "Dict", "Mapping", "MutableMapping")
+    if isinstance(ann, ast.Subscript):
+        return _is_dict_annotation(ann.value)
+    if isinstance(ann, ast.Attribute):
+        return ann.attr in ("dict", "Dict", "Mapping", "MutableMapping")
+    return False
+
+
+def _collect_known_dict_vars(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Identify local/parameter variables statically known to be in-memory Python dicts."""
+    known: set[str] = set()
+    args = fn_node.args
+    for arg in args.posonlyargs + args.args + args.kwonlyargs:
+        if _is_dict_annotation(arg.annotation):
+            known.add(arg.arg)
+
+    def _walk_body(stmts: list[ast.stmt]) -> None:
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
+                if _is_dict_annotation(s.annotation) or isinstance(s.value, ast.Dict):
+                    known.add(s.target.id)
+            elif isinstance(s, ast.Assign):
+                if isinstance(s.value, ast.Dict) or (
+                    isinstance(s.value, ast.Call) and _call_func_name(s.value) == "dict"
+                ):
+                    for tgt in s.targets:
+                        if isinstance(tgt, ast.Name):
+                            known.add(tgt.id)
+            for sub in ast.walk(s):
+                if (isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name) and sub.func.id == "dict"
+                        and len(sub.args) == 1 and isinstance(sub.args[0], ast.Name)):
+                    known.add(sub.args[0].id)
+
+    _walk_body(fn_node.body)
+    return known
 
 
 def scan_monolithic_huge_dataset_reads(
@@ -256,44 +317,66 @@ def scan_monolithic_huge_dataset_reads(
         def __init__(self) -> None:
             self.fn_stack: list[str] = []
             self.ds_vars: list[dict[str, str]] = [{}]
+            self.dict_vars: list[set[str]] = [set()]
 
         def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             self.fn_stack.append(node.name)
             self.ds_vars.append({})
+            self.dict_vars.append(_collect_known_dict_vars(node))
             self.generic_visit(node)
+            self.dict_vars.pop()
             self.ds_vars.pop()
             self.fn_stack.pop()
 
         visit_FunctionDef = _visit_fn
         visit_AsyncFunctionDef = _visit_fn
 
+        def _huge_dataset_key(self, expr: ast.AST) -> str | None:
+            if (isinstance(expr, ast.Subscript)
+                    and isinstance(expr.slice, ast.Constant)
+                    and isinstance(expr.slice.value, str)
+                    and _is_huge_dataset_key(expr.slice.value)):
+                if isinstance(expr.value, ast.Name) and expr.value.id in self.dict_vars[-1]:
+                    return None
+                return expr.slice.value
+            if isinstance(expr, ast.Name) and expr.id in self.ds_vars[-1]:
+                return self.ds_vars[-1][expr.id]
+            return None
+
         def visit_Assign(self, node: ast.Assign) -> None:
-            if (isinstance(node.value, ast.Subscript)
-                    and isinstance(node.value.slice, ast.Constant)
-                    and isinstance(node.value.slice.value, str)
-                    and _is_huge_dataset_key(node.value.slice.value)):
+            key = self._huge_dataset_key(node.value) if isinstance(node.value, ast.Subscript) else None
+            if key is not None:
                 for tgt in node.targets:
                     if isinstance(tgt, ast.Name):
-                        self.ds_vars[-1][tgt.id] = node.value.slice.value
+                        self.ds_vars[-1][tgt.id] = key
+            else:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        self.ds_vars[-1].pop(tgt.id, None)
             self.generic_visit(node)
 
         def visit_Subscript(self, node: ast.Subscript) -> None:
             if isinstance(node.ctx, ast.Load) and _is_full_slice(node.slice):
-                chain = ">".join(self.fn_stack) or "<module>"
-                inner = node.value
-                key: str | None = None
-                if (isinstance(inner, ast.Subscript)
-                        and isinstance(inner.slice, ast.Constant)
-                        and isinstance(inner.slice.value, str)
-                        and _is_huge_dataset_key(inner.slice.value)):
-                    key = inner.slice.value
-                elif isinstance(inner, ast.Name) and inner.id in self.ds_vars[-1]:
-                    key = self.ds_vars[-1][inner.id]
+                key = self._huge_dataset_key(node.value)
                 if key is not None:
+                    chain = ">".join(self.fn_stack) or "<module>"
                     hits.append((
                         node.lineno,
                         chain,
                         f"dataset {key!r} ({lines[node.lineno - 1].strip()})",
+                    ))
+            self.generic_visit(node)
+
+        def visit_Call(self, node: ast.Call) -> None:
+            cname = _call_func_name(node)
+            if cname in _MONOLITHIC_ARRAY_FUNCS and node.args:
+                key = self._huge_dataset_key(node.args[0])
+                if key is not None:
+                    chain = ">".join(self.fn_stack) or "<module>"
+                    hits.append((
+                        node.lineno,
+                        chain,
+                        f"dataset {key!r} via {cname}() ({lines[node.lineno - 1].strip()})",
                     ))
             self.generic_visit(node)
 
@@ -428,6 +511,7 @@ def test_control_raw_h5py_file_scanner():
 
 def test_control_monolithic_huge_dataset_read_scanner():
     sample = (
+        "import numpy as np\n"
         "def bad_reads(f):\n"
         "    a = f['exciton_data/eigenvectors'][:]\n"
         "    b = f['V_qmunu'][()]\n"
@@ -436,16 +520,25 @@ def test_control_monolithic_huge_dataset_read_scanner():
         "    d = ds[:]\n"
         "    w = f['wavefunctions']\n"
         "    e = w[()]\n"
-        "    return a, b, c, d, e\n"
-        "def good_reads(f, s0, s1):\n"
+        "    g = f['V_qmunu'][:, :, :]\n"
+        "    h = ds[:, ...]\n"
+        "    m = np.asarray(f['W0_qmunu'])\n"
+        "    n = np.array(ds)\n"
+        "    p = np.ascontiguousarray(w)\n"
+        "    return a, b, c, d, e, g, h, m, n, p\n"
+        "def good_reads(f, s0, s1, payload: dict, fitted):\n"
         "    ev = f['exciton_data/eigenvalues'][:]\n"
         "    ds = f['exciton_data/eigenvectors']\n"
         "    chunk = ds[0, s0:s1, :, :, :, 0, :]\n"
+        "    arr = np.asarray(ds[0, s0:s1, :, :, :, 0, :])\n"
+        "    u = np.asarray(payload['U_mnk'])\n"
+        "    om = np.asarray(fitted['Omega_p'])\n"
+        "    out = dict(fitted)\n"
         "    ds[:] = chunk\n"
-        "    return ev, chunk\n"
+        "    return ev, chunk, arr, u, om, out\n"
     )
     hits = scan_monolithic_huge_dataset_reads(sample, "src/bse/absorption_common.py")
-    assert [ln for ln, _, _ in hits] == [2, 3, 4, 6, 8], hits
+    assert [ln for ln, _, _ in hits] == [3, 4, 5, 7, 9, 10, 11, 12, 13, 14], hits
 
 
 def _main() -> int:
