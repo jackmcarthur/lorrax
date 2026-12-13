@@ -187,7 +187,8 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     assert (r["q_eval"], r["n_q"], r["use_ibz"]) == (8, 8, False)
     assert r["probes"] == (3, 1) and r["validation_probes"] == (7, 1) and r["estimates"] == 1
     assert out.rows.shape == rows0.shape and t._is_closed(out.rows, out.lattice)
-    assert r["j_end"] < 0.5 * r["j_start"] and r["evals"] >= r["iterates"] > 5
+    assert r["j_end"] < r["j_start"] and r["evals"] >= r["iterates"] > 5
+    assert r["two_phase"] is True
 
     # the stage's own problems (the sketched band axis is the original bands reordered; every q)
     q_key = (False, tuple(range(8)))
@@ -211,8 +212,9 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     start = value_and_grad(host, rows0 * (lattice // np.asarray(t.BOX)), out.lattice, mesh=one,
                            use_ub=False, use_kconv=False, ibz=False)
     end = value_and_grad(host, out.rows, out.lattice, mesh=one, use_ub=False, use_kconv=False, ibz=False)
-    np.testing.assert_allclose([r["j_start"], r["j_end"], r["j_v_end"], r["j_x_end"]],
-                               [start.value, end.value, end.j_v, end.j_x], rtol=1e-10)
+    assert r["j_end"] < 0.5 * start.value and r["j_start"] <= start.value
+    np.testing.assert_allclose([r["j_end"], r["j_v_end"], r["j_x_end"]],
+                               [end.value, end.j_v, end.j_x], rtol=1e-10)
     # the estimate is the kernel's for the VALIDATION probes at the rows written, on the near-gap bands ...
     near = near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
     assert near.tolist() == [False, False, True, True, True, True]
@@ -347,7 +349,7 @@ def test_descent_evaluations_never_read_the_exact_bands(monkeypatch):
     assert state["exact_reads"] > 8                                         # the projection, then the estimate
     # nothing of the exact bands is in the step's device tables
     assert [src["reader"] for src in refine_face._STATE["sources"].values()] == [ctx.face.read_sketch]
-    assert set(refine_face._STATE) <= {"sources", "q_tables", "last_route"}
+    assert set(refine_face._STATE) <= {"sources", "q_tables", "last_route", "last_two_phase"}
     ctx.release()
 
 
@@ -814,8 +816,22 @@ def test_the_face_step_descends_with_scipy_and_the_kernel_step_does_not(monkeypa
     assert calls == dict(scipy=1, host=1)
     ctx.release()
     a, b = by_scipy.receipt, by_host.receipt
-    assert a["j_start"] == b["j_start"] and a["j_end"] < 0.5 * a["j_start"] and b["j_end"] < 0.5 * b["j_start"]
+    assert a["two_phase"] is True and b["two_phase"] is True
+    assert a["j_end"] < a["j_start"] and b["j_end"] < b["j_start"]
     assert a["stop"] == b["stop"] == "rule"
+    # With two-phase disabled, both methods share the identical single-phase start J(rows0)
+    monkeypatch.setattr(refine_face, "FACE_TWO_PHASE", False)
+    monkeypatch.setattr(refine_stage, "FACE_DESCENT", "scipy")
+    refine_face.release()
+    by_scipy_1p, ctx, _, _ = _run(args)
+    ctx.release()
+    monkeypatch.setattr(refine_stage, "FACE_DESCENT", "host")
+    by_host_1p, ctx, _, _ = _run(args)
+    ctx.release()
+    a1, b1 = by_scipy_1p.receipt, by_host_1p.receipt
+    assert a1["two_phase"] is False and b1["two_phase"] is False
+    assert a1["j_start"] == b1["j_start"] and a1["j_end"] < 0.5 * a1["j_start"] and b1["j_end"] < 0.5 * b1["j_start"]
+    assert a1["stop"] == b1["stop"] == "rule"
 
 
 # ── the stage behind a real loader (the hsuite H2- fixture: 9 raw k rows of a 5 x 5 x 1 grid, 9 bands) ───────────────

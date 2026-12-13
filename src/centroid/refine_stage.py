@@ -1342,6 +1342,11 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         read_sketch.trs_k_parent_pos = storage_trs_meta[1]
         read_sketch.trs_k_is_conj = storage_trs_meta[2]
         read_sketch.trs_k_minus = storage_trs_meta[4]
+        if isinstance(carried, ShardedCarriedBands) or stored_is_trs_ibz:
+            read_exact.trs_k_indices = storage_trs_meta[0]
+            read_exact.trs_k_parent_pos = storage_trs_meta[1]
+            read_exact.trs_k_is_conj = storage_trs_meta[2]
+            read_exact.trs_k_minus = storage_trs_meta[4]
 
     summary = tuple((hi - lo, (hi - lo) if mix is None else int(mix.shape[0]), mix is None)
                     for lo, hi, mix in blocks)
@@ -2527,7 +2532,6 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from common.collectives import all_gather_processes
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
-    from . import refine_descent as _descent
     from . import refine_face as _face
     from .refine_objective import RefineProblem, release_refine_caches
     from .refine_probes import draw_probes, project_probes, split_probe_couplings
@@ -2615,19 +2619,15 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
             estimated[key] = got
         return estimated[key]
 
-    def objective(trial, lattice):          # an evaluation of the descent: the sketched bands and nothing else
-        t_e = time.perf_counter()
-        out = _face.value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                        route=face_route, budget=ctx.card_bytes)
-        dt = time.perf_counter() - t_e
+    def on_eval(phase: str, trial, out, dt: float) -> None:
         if t_face["evals"] == 0:
             t_face["first"] = dt
         t_face["seconds"] += dt
         t_face["evals"] += 1
-        if len(last_eval) >= 32:
-            last_eval.pop(next(iter(last_eval)))
-        last_eval[key_of(trial)] = (float(out.j_v), float(out.j_x))
-        return out.value, out.grad
+        if phase == "b":
+            if len(last_eval) >= 32:
+                last_eval.pop(next(iter(last_eval)))
+            last_eval[key_of(trial)] = (float(out.j_v), float(out.j_x))
 
     # the estimate costs an evaluation and the exact bands' sum: at every STOP_CHECK_EVERY-th accepted iterate
     accepted = [0]
@@ -2641,10 +2641,16 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
 
     met = estimate_meets if stop_at > 0.0 else None
     t_desc = time.perf_counter()
-    # the descent the face step was measured with: SciPy's L-BFGS-B on J (FACE_DESCENT)
-    descend = _descent.refine_points_scipy if FACE_DESCENT == "scipy" else _descent.refine_points
-    res = descend(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
-                  max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, met=met)
+    # Deterministic 2-phase continuation ([Gamma, diag-edge]@1e-5 -> all-q@1e-9) when enabled
+    # (n_q >= 3, max_iters >= 8, and refine_face.FACE_TWO_PHASE / args.refine_two_phase not False),
+    # descending with SciPy's L-BFGS-B on J (FACE_DESCENT) and keeping L_host warm for final validation.
+    res = _face.refine_face_two_phase(
+        problem, rows, fft_grid, Rinv, tau, ctx.avec,
+        mesh=mesh, fine_lattice=fine, max_iters=int(args.refine_iterations), stop=STOP_RULE,
+        orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes, method=FACE_DESCENT,
+        accept_cap=accept_cap, met=met, two_phase=getattr(args, "refine_two_phase", None),
+        on_eval=on_eval,
+    )
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     every = all_gather_processes(np.frombuffer(hashlib.sha256(np.ascontiguousarray(
@@ -2717,7 +2723,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                    step="face", sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
                    exact_bands=int(face.n_exact), x_bands=np.asarray(face.judged, dtype=np.int64),
                    validation_probes=(VALIDATION_PROBES - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
-                   j_v_validation=j_v_val, j_x_validation=j_x_val, estimates=int(t_face["estimates"]))
+                   j_v_validation=j_v_val, j_x_validation=j_x_val, estimates=int(t_face["estimates"]),
+                   two_phase=bool((_face._STATE.get("last_two_phase") or {}).get("used", False)))
     log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
              f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
              f"rule < {STOP_RULE[1]:g}); "

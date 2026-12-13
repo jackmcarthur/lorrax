@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import os
+import time
 
 import numpy as np
 import jax
@@ -1588,6 +1589,24 @@ def _exact_values(exact: RefineProblem, u, n_log: int, mesh, *, band_slice: tupl
         nb_all, ns = int(cached_k0.shape[0]), int(cached_k0.shape[1])
     b0, b1 = (0, nb_all) if band_slice is None else (int(band_slice[0]), int(band_slice[1]))
     nb = b1 - b0
+
+    if band_slice is None:
+        l0_e, l1_e = (int(v) for v in exact.left)
+        o0_e, o1_e = _occupied_window(exact)
+        if l0_e == 0 and o0_e == l1_e and o1_e == nb_all:
+            dedup_plan = _exact_dedup_plan(exact, l0_e, l1_e, o0_e, o1_e)
+            if dedup_plan is not None and dedup_plan["n_unique"] < nb_all:
+                exact_u = _unique_exact_problem(exact, dedup_plan)
+                x_u = _exact_values(
+                    exact_u, u, n_log, mesh, band_slice=(0, dedup_plan["n_unique"]),
+                    point_sharded=point_sharded, n_pad=n_pad, orbitals=orbitals,
+                    chunk_bytes=int(chunk_bytes), card=card,
+                )
+                idx_all = np.concatenate([dedup_plan["judged_in_unique"], dedup_plan["occ_in_unique"]])
+                try:
+                    return _take_band_axis(x_u, idx_all, mesh, point_sharded=point_sharded)
+                finally:
+                    _safe_delete_arr(x_u)
 
     k_indices, trs_parent_h, trs_is_conj_h = _extract_trs_k_meta(reader, nk)
     nk_stored = len(k_indices)
@@ -3459,11 +3478,192 @@ def _occupied_window(problem: RefineProblem) -> tuple[int, int]:
     return r0, min(max(int(problem.n_occ), r0), r1)
 
 
+def _take_band_axis(x, idx_np: np.ndarray, mesh, *, point_sharded: bool):
+    """Gather bands along axis 1 while preserving ``P(None, None, None, axes)`` or ``P()`` sharding."""
+    idx_arr = np.asarray(idx_np, dtype=np.int32).reshape(-1)
+    if len(idx_arr) == int(x.shape[1]) and np.array_equal(idx_arr, np.arange(len(idx_arr), dtype=np.int32)):
+        return x
+    key = ("take_band_axis", mesh, bool(point_sharded))
+    if key not in _PROGRAMS:
+        axes = tuple(mesh.axis_names)
+        sp = P(None, None, None, axes) if point_sharded else P()
+        _PROGRAMS[key] = jax.jit(shard_map(
+            lambda a, idx: jnp.take(a, idx, axis=1),
+            mesh=mesh, in_specs=(sp, P()), out_specs=sp, check_vma=False))
+    rep = NamedSharding(mesh, P())
+    idx_d = device_put_process_local(idx_arr, rep)
+    try:
+        return _PROGRAMS[key](x, idx_d)
+    finally:
+        idx_d.delete()
+
+
+def _exact_dedup_plan(exact: RefineProblem, l0: int, l1: int, o0: int, o1: int) -> dict | None:
+    """Resolve physical-unique exact-band deduplication metadata for ``exact``.
+
+    Checks (in priority order):
+    1. ``ShardedCarriedBands`` deduplication metadata (``unique_exact_bands``, ``judged_in_unique``,
+       ``occ_in_unique``, ``occ_in_judged``, ``exact_unique_offset``) enabling zero-copy ``unique_exact_view()``;
+    2. ``read_exact.exact_dedup`` (attached by ``refine_stage.face_bands`` on both sharded and replicated paths);
+    3. explicit ``band_indices`` / ``exact_band_ids`` on ``exact.read_psi_G``.
+    Returns ``None`` when non-unit ``row_scale`` prevents aliasing or no dedup metadata applies.
+    """
+    nl, no = int(l1) - int(l0), int(o1) - int(o0)
+    if nl <= 0 or no <= 0:
+        return None
+    reader = exact.read_psi_G
+    carrier = getattr(reader, "sharded_carrier", None)
+    carried = carrier[0] if (carrier is not None and len(carrier) >= 2) else None
+    row_off = int(carrier[1]) if (carrier is not None and len(carrier) >= 2) else 0
+
+    def _scales_unit() -> bool:
+        if carried is None or carried.row_scale is None:
+            return True
+        hi = row_off + max(int(l1), int(o1))
+        if len(carried.row_scale) < hi:
+            return False
+        return bool(np.all(carried.row_scale[row_off + min(int(l0), int(o0)):hi] == 1.0))
+
+    def _build_plan(jm_arr, om_arr, *, n_u: int, oij_arr=None, src_rows=None, use_unique_view: bool = False):
+        jm = np.asarray(jm_arr, dtype=np.int32).reshape(-1)
+        om = np.asarray(om_arr, dtype=np.int32).reshape(-1)
+        occ_lookup = {int(u): j for j, u in enumerate(om)}
+        l2o = np.array([occ_lookup.get(int(u), -1) for u in jm], dtype=np.int32)
+        if src_rows is None and not use_unique_view:
+            src = np.full(int(n_u), -1, dtype=np.int64)
+            for m, u in enumerate(jm):
+                if src[int(u)] < 0:
+                    src[int(u)] = int(l0) + m
+            for j, u in enumerate(om):
+                if src[int(u)] < 0:
+                    src[int(u)] = int(o0) + j
+            if np.any(src < 0):
+                return None
+            src_rows = src
+        return dict(
+            n_unique=int(n_u),
+            judged_in_unique=jm,
+            occ_in_unique=om,
+            occ_in_judged=None if oij_arr is None else np.asarray(oij_arr, dtype=np.int32).reshape(-1),
+            left_to_occ=l2o,
+            src_rows=None if src_rows is None else np.asarray(src_rows, dtype=np.int64),
+            use_unique_view=bool(use_unique_view),
+        )
+
+    # 1. ShardedCarriedBands physical dedup -> zero-copy unique_exact_view()
+    if (carried is not None
+            and getattr(carried, "unique_exact_bands", None) is not None
+            and getattr(carried, "judged_in_unique", None) is not None
+            and getattr(carried, "occ_in_unique", None) is not None
+            and getattr(carried, "exact_unique_offset", None) is not None
+            and int(l0) == 0 and int(l1) == len(carried.judged_in_unique)
+            and int(o0) == int(l1) and int(o1) == int(l1) + len(carried.occ_in_unique)
+            and _scales_unit()):
+        return _build_plan(
+            carried.judged_in_unique, carried.occ_in_unique,
+            n_u=len(carried.unique_exact_bands),
+            oij_arr=getattr(carried, "occ_in_judged", None),
+            use_unique_view=True,
+        )
+
+    # 2. read_exact.exact_dedup = (unique_bands, judged_in_unique, occ_in_unique, occ_in_judged)
+    dedup = getattr(reader, "exact_dedup", None)
+    if dedup is not None and len(dedup) >= 3 and _scales_unit():
+        ub, jm, om = dedup[0], dedup[1], dedup[2]
+        oij = dedup[3] if len(dedup) >= 4 else None
+        if int(l0) == 0 and int(l1) == len(jm) and int(o0) == int(l1) and int(o1) == int(l1) + len(om):
+            return _build_plan(jm, om, n_u=len(ub), oij_arr=oij, use_unique_view=False)
+
+    # 3. Explicit band_indices / exact_band_ids on reader
+    b_ids = getattr(reader, "band_indices", None)
+    if b_ids is None:
+        b_ids = getattr(reader, "exact_band_ids", None)
+    if b_ids is not None and _scales_unit():
+        ids = np.asarray(b_ids, dtype=np.int64).reshape(-1)
+        if len(ids) >= max(int(l1), int(o1)):
+            pos_of: dict[int, int] = {}
+            src_list: list[int] = []
+            jm = np.empty(nl, dtype=np.int32)
+            for m in range(nl):
+                bi = int(ids[int(l0) + m])
+                p = pos_of.get(bi)
+                if p is None:
+                    p = len(src_list)
+                    pos_of[bi] = p
+                    src_list.append(int(l0) + m)
+                jm[m] = p
+            om = np.empty(no, dtype=np.int32)
+            for j in range(no):
+                bi = int(ids[int(o0) + j])
+                p = pos_of.get(bi)
+                if p is None:
+                    p = len(src_list)
+                    pos_of[bi] = p
+                    src_list.append(int(o0) + j)
+                om[j] = p
+            return _build_plan(jm, om, n_u=len(src_list), src_rows=src_list, use_unique_view=False)
+
+    return None
+
+
+def _unique_exact_problem(exact: RefineProblem, plan: dict) -> RefineProblem:
+    """Build a zero-copy :class:`RefineProblem` exposing ONLY the ``n_unique`` deduplicated exact bands."""
+    reader = exact.read_psi_G
+    n_u = int(plan["n_unique"])
+    carrier = getattr(reader, "sharded_carrier", None)
+    if carrier is not None:
+        carried, row_off, _, slot_of_k, is_conj_of_k, k_par_of_k = carrier
+        if plan["use_unique_view"]:
+            u_view = carried.unique_exact_view()
+        else:
+            from .refine_sketch import ShardedCarriedBands
+            src_log = int(row_off) + np.asarray(plan["src_rows"], dtype=np.int64)
+            rm_u = src_log if carried.row_map is None else carried.row_map[src_log]
+            rs_u = (np.ones(n_u, dtype=np.float64) if carried.row_scale is None
+                    else carried.row_scale[src_log])
+            u_view = ShardedCarriedBands(
+                carried.local_data, n_rows=n_u, rows_per_dev=carried.rows_per_dev,
+                mesh=carried.mesh, local_ords=carried.local_ords,
+                row_map=rm_u, row_scale=rs_u, raw_n_rows=carried.raw_n_rows,
+            )
+
+        def read_u(k):
+            ki = int(k)
+            arr = u_view.gather_rows_lockstep(int(slot_of_k[ki]), 0, n_u)
+            if bool(is_conj_of_k[ki]):
+                from .refine_sketch import apply_trs_G
+                kp = int(k_par_of_k[ki])
+                arr = apply_trs_G(
+                    arr, exact.miller[kp], exact.live[kp], exact.kpts[kp],
+                    exact.miller[ki], exact.live[ki], exact.kpts[ki],
+                )
+            return arr
+
+        read_u.psi_shape = (n_u, int(u_view.n_s), int(u_view.n_g))
+        read_u.sharded_carrier = (u_view, 0, n_u, slot_of_k, is_conj_of_k, k_par_of_k)
+    else:
+        src_rows = np.asarray(plan["src_rows"], dtype=np.int64)
+        inner = reader
+
+        def read_u(k):
+            return np.asarray(inner(int(k)), dtype=np.complex128)[src_rows]
+
+        psi_shape = getattr(inner, "psi_shape", None)
+        if psi_shape is not None:
+            read_u.psi_shape = (n_u, int(psi_shape[1]), int(psi_shape[2]))
+    for attr in ("trs_k_indices", "trs_k_parent_pos", "trs_k_is_conj", "trs_k_minus"):
+        val = getattr(reader, attr, None)
+        if val is not None:
+            setattr(read_u, attr, val)
+    return exact._replace(read_psi_G=read_u, left=(0, n_u), right=(0, n_u), n_occ=n_u)
+
+
 def _exact_left_to_occ_map(exact: RefineProblem, l0: int, l1: int, o0: int, o1: int) -> np.ndarray:
     """Map each judged left band ``m in [0, l1 - l0)`` to its matching occupied index ``j in [0, o1 - o0)``, or ``-1``.
 
-    Deduplicates overlapping ``left``/``right`` windows, explicit ``band_indices``/``exact_band_ids`` metadata,
-    and ``ShardedCarriedBands.row_map`` aliases so shared exact bands are evaluated AT MOST ONCE.
+    Deduplicates overlapping ``left``/``right`` windows, ``ShardedCarriedBands`` exact dedup,
+    ``read_exact.exact_dedup``, explicit ``band_indices``/``exact_band_ids``, and ``row_map`` aliases so
+    shared exact bands are evaluated AT MOST ONCE.
     """
     nl, no = l1 - l0, o1 - o0
     out = np.full(nl, -1, dtype=np.int32)
@@ -3475,22 +3675,12 @@ def _exact_left_to_occ_map(exact: RefineProblem, l0: int, l1: int, o0: int, o1: 
         out[ov0 - l0:ov1 - l0] = np.arange(ov0 - o0, ov1 - o0, dtype=np.int32)
     if np.all(out >= 0):
         return out
-    reader = exact.read_psi_G
-    # 2. Explicit band_indices / exact_band_ids / occ_in_judged metadata on reader
-    b_ids = getattr(reader, "band_indices", None)
-    if b_ids is None:
-        b_ids = getattr(reader, "exact_band_ids", None)
-    if b_ids is not None:
-        ids = np.asarray(b_ids, dtype=np.int64).reshape(-1)
-        if len(ids) >= max(l1, o1):
-            occ_lookup = {int(ids[o0 + j]): j for j in range(no)}
-            for m in range(nl):
-                if out[m] < 0:
-                    hit = occ_lookup.get(int(ids[l0 + m]), -1)
-                    if hit >= 0:
-                        out[m] = hit
-            return out
+    # 2. ShardedCarriedBands dedup / read_exact.exact_dedup / band_indices / exact_band_ids
+    plan = _exact_dedup_plan(exact, l0, l1, o0, o1)
+    if plan is not None:
+        return np.where(out >= 0, out, plan["left_to_occ"])
     # 3. ShardedCarriedBands row_map aliasing (same underlying raw row & scale)
+    reader = exact.read_psi_G
     carrier = getattr(reader, "sharded_carrier", None)
     if carrier is not None and len(carrier) >= 2:
         carried, row_off = carrier[0], int(carrier[1])
@@ -3587,9 +3777,7 @@ def _band_caps(exact: RefineProblem, a_b, u, n_log: int, mesh, *, sharded_a: lis
                         if np.array_equal(occ_idx, np.arange(occ_idx[0], occ_idx[0] + len(occ_idx), dtype=np.int32)):
                             xl_loc = xo_loc[:, int(occ_idx[0]):int(occ_idx[-1]) + 1]
                         else:
-                            idx_d = device_put_process_local(occ_idx, rep)
-                            xl_loc = jnp.take(xo_loc, idx_d, axis=1)
-                            idx_d.delete()
+                            xl_loc = _take_band_axis(xo_loc, occ_idx, mesh, point_sharded=True)
                     else:
                         xl_loc = _exact_values(
                             exact, u, n_log, mesh, band_slice=(l0 + m0, l0 + m1),
@@ -3624,9 +3812,30 @@ def _band_caps(exact: RefineProblem, a_b, u, n_log: int, mesh, *, sharded_a: lis
     kq_b = batch_layout(put(np.asarray(exact.kq, dtype=np.int32)), mesh)
     c_b = batch_layout(put(c), mesh)
     w_b = batch_layout(put(np.asarray(exact.q_weight, dtype=np.float64)), mesh)
-    x_e = _exact_values(exact, u, n_log, mesh, orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=card)
-    caps = _caps_program(mesh, (l0, l1), (o0, o1))(x_e, a_b, kq_b, c_b, w_b)
+    dedup_plan = _exact_dedup_plan(exact, l0, l1, o0, o1)
+    if dedup_plan is not None and dedup_plan["n_unique"] < nl + no:
+        exact_u = _unique_exact_problem(exact, dedup_plan)
+        x_u = _exact_values(
+            exact_u, u, n_log, mesh, band_slice=(0, dedup_plan["n_unique"]),
+            orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=card,
+        )
+        jm, om = dedup_plan["judged_in_unique"], dedup_plan["occ_in_unique"]
+        j_contig = len(jm) > 0 and np.array_equal(jm, np.arange(int(jm[0]), int(jm[0]) + len(jm), dtype=np.int32))
+        o_contig = len(om) > 0 and np.array_equal(om, np.arange(int(om[0]), int(om[0]) + len(om), dtype=np.int32))
+        if j_contig and o_contig:
+            x_e = x_u
+            caps = _caps_program(
+                mesh, (int(jm[0]), int(jm[-1]) + 1), (int(om[0]), int(om[-1]) + 1)
+            )(x_e, a_b, kq_b, c_b, w_b)
+        else:
+            x_e = _take_band_axis(x_u, np.concatenate([jm, om]), mesh, point_sharded=False)
+            _safe_delete_arr(x_u)
+            caps = _caps_program(mesh, (0, nl), (nl, nl + no))(x_e, a_b, kq_b, c_b, w_b)
+    else:
+        x_e = _exact_values(exact, u, n_log, mesh, orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=card)
+        caps = _caps_program(mesh, (l0, l1), (o0, o1))(x_e, a_b, kq_b, c_b, w_b)
     out = np.asarray(caps.addressable_data(0), dtype=np.float64)
+    _safe_delete_arr(x_e)
     del x_e, kq_b, c_b, w_b, caps
     return out
 
@@ -4657,9 +4866,25 @@ def build_phase_a_problem(problem: RefineProblem, *, ridge_rel: float | None = N
 
 
 def _release_phase_a_state(prob_a: RefineProblem | None) -> None:
-    """Release Phase A's temporary ``couplings`` and ``pcg_cache`` while keeping ``u_grid`` alive for Phase B."""
-    if prob_a is not None and isinstance(prob_a.couplings, jax.Array):
-        _safe_delete_arr(prob_a.couplings)
+    """Release Phase A's temporary ``couplings``, ``q_tables`` entry, and ``pcg_cache`` while keeping ``u_grid`` alive."""
+    if prob_a is not None:
+        q_tables = _STATE.get("q_tables")
+        if isinstance(q_tables, dict):
+            for k_qt in [k for k, ent in q_tables.items() if isinstance(ent, tuple) and ent and ent[0] is prob_a.couplings]:
+                ent = q_tables.pop(k_qt, None)
+                tbl = ent[2] if isinstance(ent, tuple) and len(ent) >= 3 else None
+                if isinstance(tbl, dict):
+                    for k_t, v_t in tbl.items():
+                        if k_t == "groups" and isinstance(v_t, dict):
+                            for grp_list in v_t.values():
+                                for grp in grp_list:
+                                    if isinstance(grp, dict):
+                                        for _gv in grp.values():
+                                            _safe_delete_arr(_gv)
+                        else:
+                            _safe_delete_arr(v_t)
+        if isinstance(prob_a.couplings, jax.Array):
+            _safe_delete_arr(prob_a.couplings)
     pcg = _STATE.pop("pcg_cache", None)
     if isinstance(pcg, dict):
         for store_k in ("a_prev", "z_prev"):
@@ -4702,6 +4927,7 @@ def refine_face_two_phase(
     phase_a_ridge: float | None = None,
     phase_a_max_iters: int | None = None,
     phase_a_stop: tuple[int, float] | None = None,
+    on_eval=None,
 ):
     """Run face descent with deterministic 2-phase continuation when ``n_q >= 3`` and ``max_iters >= 8``.
 
@@ -4714,17 +4940,20 @@ def refine_face_two_phase(
     n_q = int(np.shape(problem.kq)[0])
     use_2p = (FACE_TWO_PHASE if two_phase is None else bool(two_phase)) and n_q >= 3 and int(max_iters) >= 8
     eval_counts = {"a": 0, "b": 0}
+    descend = _descent.refine_points_scipy if str(method).lower() == "scipy" else _descent.refine_points
 
     def obj_b(trial, lat):
+        t_e = time.perf_counter()
         eval_counts["b"] += 1
         out = value_and_grad_face(
             problem, trial, lat, mesh=mesh, orbitals=orbitals,
             chunk_bytes=int(chunk_bytes), route=route, budget=budget,
         )
+        if on_eval is not None:
+            on_eval("b", trial, out, time.perf_counter() - t_e)
         return out.value, out.grad
 
     if not use_2p:
-        descend = _descent.refine_points_scipy if str(method).lower() == "scipy" else _descent.refine_points
         res = descend(
             obj_b, rows, lattice, Rinv, tau, avec,
             fine_lattice=fine_lattice, max_iters=int(max_iters), stop=stop,
@@ -4736,11 +4965,14 @@ def refine_face_two_phase(
     prob_a, idx_a = build_phase_a_problem(problem, ridge_rel=phase_a_ridge, mesh=mesh)
 
     def obj_a(trial, lat):
+        t_e = time.perf_counter()
         eval_counts["a"] += 1
         out = value_and_grad_face(
             prob_a, trial, lat, mesh=mesh, orbitals=orbitals,
             chunk_bytes=int(chunk_bytes), route=route, budget=budget,
         )
+        if on_eval is not None:
+            on_eval("a", trial, out, time.perf_counter() - t_e)
         return out.value, out.grad
 
     switched = {"done": False}
@@ -4751,12 +4983,12 @@ def refine_face_two_phase(
             _release_phase_a_state(prob_a)
 
     try:
-        res = _descent.refine_points_two_phase(
-            obj_a, obj_b, rows, lattice, Rinv, tau, avec,
+        res = descend(
+            obj_b, rows, lattice, Rinv, tau, avec,
             fine_lattice=fine_lattice, max_iters=int(max_iters), stop=stop,
-            phase_a_max_iters=phase_a_max_iters, phase_a_stop=phase_a_stop,
-            method=method, multiplicity_precond=multiplicity_precond,
-            accept_cap=accept_cap, met=met, on_phase_switch=_on_switch,
+            multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
+            phase_a_objective=obj_a, phase_a_max_iters=phase_a_max_iters,
+            phase_a_stop=phase_a_stop, on_phase_switch=_on_switch,
         )
     finally:
         _on_switch()
