@@ -467,3 +467,17 @@ def test_make_ladder_tangential_source_live_sc_identity_and_rpa_artifacts(monkey
     assert id0["ladder_head_velocity_sha256"] != id1["ladder_head_velocity_sha256"]
     w_rpa_0, h_rpa_0 = src0["rpa_artifacts"]()
     assert w_rpa_0 is not None and h_rpa_0.tag == "rpa_head_0"
+
+
+def test_q_conjugate_pair_stats_infers_mesh_on_sharded_whole_zone():
+    """Multi-host P=4 regression: sharded whole-zone QirrOperator must never hit np.asarray."""
+    from common.collectives import device_put_process_local
+    from symmetry_maps import QirrOperator
+
+    for mesh in _cpu_meshes():
+        rng = np.random.default_rng(31)
+        arr = _make_hermitian_grid(rng, 2, 4, scale=0.1)
+        sh = NamedSharding(mesh, P(None, "x", "y"))
+        op = QirrOperator.whole_zone(device_put_process_local(arr, sh), trs_rule="conj")
+        dev, scale = op.q_conjugate_pair_stats((2, 1, 1), mesh_xy=None)
+        assert dev < 1e-14 and scale > 0.0

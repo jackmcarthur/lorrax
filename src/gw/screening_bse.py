@@ -592,7 +592,7 @@ def prepare_ladder_restart(
             W0_rpa, ScreeningRequest(0.0 + 0.0j, "static"),
             stage="RPA input W[static] for the ladder kernel",
             sym=sym, print_fn=print_fn, kgrid=tuple(meta.kgrid),
-            include_w=include_w)
+            include_w=include_w, mesh_xy=mesh_xy)
 
     rpa_iteration_head = None
     from .gw_config import HeadCorrection
@@ -698,7 +698,7 @@ def prepare_ladder_live(
             W0_rpa_full, ScreeningRequest(0.0 + 0.0j, "static"),
             stage="RPA input W[static] for the live ladder kernel",
             sym=sym, print_fn=print_fn, kgrid=tuple(meta.kgrid),
-            include_w=include_w)
+            include_w=include_w, mesh_xy=mesh_xy)
 
     rpa_iteration_head = None
     from .gw_config import HeadCorrection
