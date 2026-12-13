@@ -40,12 +40,16 @@ descent, 8 validation probes.
 | `centroid/refine_sketch.py` | host and mesh | the plan (`default_sketch`, `fitted_sketch`, `sketch_plan`, `block_mix`, `narrow_reason`, `narrow_kept`) and the device mixing (`ChunkMixer`, `mix_band_chunks`, `spread_mixed`) |
 | `centroid/refine_face.py` | mesh | the evaluation (`value_and_grad_face`), the estimate (`exchange_sums_face`), the route of the solves (`route_verdict`), the agreed card (`card_bytes`) and the programs |
 
-Unchanged collaborators: `refine_probes.project_probes` (called three times),
+Unchanged collaborators: `refine_probes.project_probes` (with lockstep
+`project_probes_sharded` for row-sharded carriers),
 `refine_descent.refine_points_scipy` (SciPy's L-BFGS-B on the host, with its
 `met` hook; see "The descent"),
-`es_nufft` (the interpolation), `sampling_metric.build_feature_metric_diagonal`
-(the weight sweep, which takes a `band_sink`), `distrib_la.batch_layout`
-and, on the whole-mesh route, `distrib_la.plan("solve_lu", ...)`.
+`es_nufft` (the interpolation and `pull_bloch_nufft` pullback),
+`sampling_metric.build_feature_metric_diagonal` (the weight sweep, which takes
+a `band_sink`), `distrib_la.batch_layout`, `distrib_la.cholesky_factor` /
+`cholesky_solve` (1-q distributed Cholesky on square meshes), and
+`distrib_la.plan("solve_lu", ...)` (LU fallback on non-square meshes or non-PD
+trial steps).
 
 `kmeans_cli.select_points` calls, in this order:
 
@@ -384,26 +388,31 @@ The q program adds the identity for a padded q, factors with
 `jnp.linalg.cholesky` and solves twice, under `lax.map` over the owner's q.
 One matrix must fit one card with its factor and copies: four in half a card.
 
-**mesh.** `G_q + lam` never leaves the face. Per group of `width` q
-(`_evaluate_on_mesh`):
+**mesh.** `G_q + lam` never leaves the face and zero `N x pairs` tensors or
+persistent `dX/du` arrays are materialized. Two mesh backends exist:
 
-1. the Gram stack of the group on the face (the same `gram` program);
-2. the right-hand sides `b` on the q owners (`mesh_q.rhs`), brought to every
-   device and laid on the face: zero rows on the padding points, columns
-   padded to a multiple of the mesh axes;
-3. `a` by `Plan.batched(copy of the stack, b)`;
-4. on the owners, the sums of `a` and the right-hand side `b_D - G_D a` of
-   the second solve, by the low-rank contraction (`mesh_q.mid`);
-5. `z` by a second `Plan.batched`, which consumes the stack;
-6. on the owners, `dS/dX` from `a` and `z` (`mesh_q.grad`).
-
-The estimate takes steps 1 to 3 (its one solve consumes the stack) and the
-sums. The plan is the call W's Dyson equation makes in production
-(`gw/w_isdf.py`, `_get_w_solve_fn` and `dyson_room`), made once per descent:
-
-```text
-plan("solve_lu", mesh, backend=<the leg's library>, n=N', batched_route="auto", budget_bytes=room)
-```
+- **1-q distributed Cholesky + recycled-L PCG (default on square meshes).**
+  Orbitals `X_loc` stay point-sharded `P(None, None, None, ('x', 'y'))` (`O(1/P)`
+  per GPU), with exact TRS k/q reduction (e.g. `9 -> 5` k and q on a `3x3x1`
+  grid via real orthonormal sketch + TRIM pairing) and `(k, channel_block)`-sharded
+  NUFFT grids (`FACE_NUFFT = (6, 1.5)`). Each `q` is streamed 1 at a time:
+  `G_q + lam` is assembled directly in `P(None, 'y', 'x')` col-major subtiles
+  (`<= 128 MiB` scratch), padded so `mb_eff >= 128` (`distrib_la.potrf_padded_extent`),
+  factored **once** in-place by `distrib_la.cholesky_factor` (`cuSOLVERMp potrf`
+  on CUDA or `native2d` Cholesky), and reused for both `a` and `z` via
+  `cholesky_solve` (`2 x potrs`), with a matrix-free residual guard (`<= 1e-4`)
+  and automatic grid-agreed pivoted-LU fallback if a trial step is non-PD.
+  Rank-local `L_q` shards are optionally streamed to host RAM (`<= 256 MiB`
+  slices) to precondition matrix-free batched independent-column PCG on
+  subsequent small L-BFGS moves (dual adaptive stopping + residual-replacement
+  restarts, exact `disp == 0` direct `potrs` reuse on validation), refreshing
+  with a fresh subtiled Gram + `potrf` when displacement is large or PCG does
+  not converge. For `> 16 GiB` carried wavefunctions, `ChunkMixer(sharded=True)`
+  keeps `ShardedCarriedBands` row-sharded across ranks (`O(WFN / P)` RAM) with
+  lockstep collectives (`<= 256 MiB` chunks).
+- **Distributed LU fallback (non-square meshes or `FACE_MESH_SOLVER = "lu"`).**
+  Groups of `width` q are solved via `distrib_la.plan("solve_lu", ...)`
+  (`_evaluate_on_mesh_lu`), using `MESH_FACE_COPIES = 3` tiles per q.
 
 - **The library** is the leg's own, whatever the size
   (`resolve_backend("solve_lu", "distributed", mesh, n=N', size_route=False)`:
@@ -494,15 +503,17 @@ not run on GPUs.
 |---|---|---|
 | `SKETCH_MIN`, `SKETCH_STEP`, `SKETCH_PAIRS_PER_POINT`, `SKETCH_FLOOR_PAIRS` | 32, 16, 4, 1.5 | `refine_sketch` |
 | `SKETCH_KEPT`, `SKETCH_STREAM` | 64, 4242 | `refine_sketch` |
-| `MIX_CHUNK_BYTES`, `SPREAD_CHUNK_BYTES` | 1 GiB, 4 GiB | `refine_sketch` |
+| `MIX_CHUNK_BYTES`, `SPREAD_CHUNK_BYTES` | 512 MiB, 512 MiB | `refine_sketch` |
 | `KEEP_HOST_BYTES`, `KEEP_DEVICE_BYTES` | 16 GiB, 12 GiB | `refine_sketch` |
-| `FACE_NUFFT`, `FACE_GRID_FRACTION`, `FACE_GRID_MIN_PW` | (4, 1.5), 0.45, 20000 | `refine_stage` |
+| `FACE_NUFFT`, `FACE_GRID_FRACTION`, `FACE_GRID_MIN_PW` | (6, 1.5), 0.45, 20000 | `refine_stage` |
 | `FACE_PROBES`, `VALIDATION_PROBES`, `VALIDATION_SEED` | 4, 8, 104729 | `refine_stage` |
 | `STOP_CHECK_EVERY`, `FACE_KEEP_FRACTION`, `DEVICE_FRACTION` | 5, 0.25, 0.85 | `refine_stage` |
 | `NEAR_GAP_EV`, `RIDGE_REL` | 10 eV, 1e-9 | `refine_stage` |
-| `_GRID_BUILD_BYTES`, `_CAPS_TILE_BYTES`, `_EXACT_PHASE_BYTES` | 4 GiB, 1 GiB, 4 GiB | `refine_face` |
+| `_GRID_BUILD_BYTES`, `_CAPS_TILE_BYTES`, `_EXACT_PHASE_BYTES` | 2 GiB, 256 MiB, 512 MiB | `refine_face` |
+| `_CONTRACTION_TILE_BYTES`, `_SUBTILE_BYTES`, `_HOST_STAGE_BYTES` | 128 MiB, 128 MiB, 256 MiB | `refine_face` |
 | `_MAX_SOURCES`, `_MAX_Q_TABLES` | 2, 2 | `refine_face` |
-| `MESH_SOLVER`, `MESH_FACE_FRACTION`, `MESH_FACE_COPIES` | `"distributed"`, 0.5, 3 | `refine_face` |
+| `MESH_SOLVER`, `MESH_FACE_FRACTION`, `MESH_FACE_COPIES`, `MESH_CHOL_COPIES` | `"distributed"`, 0.5, 3, 2 | `refine_face` |
+| `_PCG_RTOL`, `_PCG_XTOL`, `_PCG_RTOL_FLOOR`, `_PCG_MAX_ITERS` | 1e-11, 1e-10, 1e-13, 40 | `refine_face` |
 | `_VALUE_SLACK` | 1e-6 | `refine_face` |
 | `REFINE_STEP_DEFAULT` | `"face"` | `refine_stage` |
 

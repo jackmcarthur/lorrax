@@ -833,13 +833,19 @@ class KeptBands:
         carried = None if why is not None else mixer.result()
         if why is None and carried is None:
             why = str(mixer.declined)
+        if why is None and isinstance(carried, ShardedCarriedBands):
+            why = narrow_reason(self.blocks, blocks, allow_exact_to_sketch=False)
         if why is not None:
             mixer.drop()
             return None, 0, 0, why
         exact_at = int(mixer.n_rows) - len(self.bands)
         if isinstance(carried, ShardedCarriedBands):
-            want_sk = sum((hi - lo) if m is None else int(m.shape[0]) for lo, hi, m in blocks if hi > lo)
-            if want_sk != exact_at:
+            needs_narrow = any(
+                hi > lo and ((mk is None) != (mt is None)
+                             or (mk is not None and mt is not None and int(mk.shape[0]) != int(mt.shape[0])))
+                for (lo, hi, mk), (_, _, mt) in zip(self.blocks, blocks)
+            )
+            if needs_narrow:
                 carried, n_sketch, exact_at = carried.narrow_view(self.blocks, blocks, exact_at)
             else:
                 n_sketch = exact_at

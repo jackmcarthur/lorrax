@@ -339,17 +339,22 @@ def carried_rows(blocks, n_band: int, bands) -> np.ndarray:
     return np.concatenate([mix_matrix(blocks, n_band), keep], axis=0)
 
 
-def narrow_reason(blocks_kept, blocks) -> str | None:
+def narrow_reason(blocks_kept, blocks, *, allow_exact_to_sketch: bool = True) -> str | None:
     """Why bands mixed with ``blocks_kept`` cannot give the band axis of ``blocks`` (``None``: they can).
 
     They can when, block by block (both from :func:`sketch_plan` of the same windows and seed): the spans are
-    equal, and either the kept block is exact (any combinations of it can be formed), or both are sketched, the
-    wanted one with no more combinations, and its mixing rows are the first of the kept ones rescaled
-    (:func:`block_mix`; checked on the numbers, not assumed)."""
+    equal, and either the kept block is exact (any combinations of it can be formed when
+    ``allow_exact_to_sketch=True``), or both are sketched, the wanted one with no more combinations, and its
+    mixing rows are the first of the kept ones rescaled (:func:`block_mix`; checked on the numbers, not assumed)."""
     for name, (lo_k, hi_k, mix_k), (lo, hi, mix) in zip(("left", "occupied", "empty"), blocks_kept, blocks):
         if (lo_k, hi_k) != (lo, hi):
             return f"the {name} block spans bands [{lo}, {hi}), the kept one [{lo_k}, {hi_k})"
-        if hi <= lo or mix_k is None:
+        if hi <= lo:
+            continue
+        if mix_k is None:
+            if (not allow_exact_to_sketch) and mix is not None:
+                return (f"the {name} block was kept exact ({hi - lo} bands) and wants {int(mix.shape[0])} "
+                        "mixed combinations (row-sharded narrow_view is slice-only)")
             continue
         if mix is None:
             return f"the {name} block is wanted exact and was kept as {int(mix_k.shape[0])} combinations"
@@ -537,6 +542,20 @@ def _grid_slot_update_program(dev):
     return _PROGRAMS[key]
 
 
+def _k_band_update_program(dev):
+    """In-place donated ``dynamic_update_slice`` for building ``(nk_dev, nb, n_s, n_g)`` without 2x HBM."""
+    key = ("k_band_upd", id(dev))
+    if key not in _PROGRAMS:
+        import jax
+        from jax import lax
+
+        def _upd(dst, src, ki, bi):
+            return lax.dynamic_update_slice(dst, src[None], (ki, bi, 0, 0))
+
+        _PROGRAMS[key] = jax.jit(_upd, donate_argnums=(0,))
+    return _PROGRAMS[key]
+
+
 class ShardedCarriedBands:
     """Host storage for carried bands sharded along the row (band) axis across ``P`` ranks: ``O(WFN / P)`` RAM.
 
@@ -583,9 +602,11 @@ class ShardedCarriedBands:
     def narrow_view(self, kept_blocks, target_blocks, exact_at: int) -> tuple["ShardedCarriedBands", int, int]:
         """Zero-copy narrowed view matching :func:`narrow_kept` for ``(kept_blocks -> target_blocks)`` plus exact rows.
 
-        Returns ``(view, n_sketch_new, exact_at_new)`` sharing ``self.local_data`` with zero host reallocation.
+        Rejects exact-to-sketched blocks (``mk is None and mt is not None``) rather than silently truncating
+        raw bands.  Returns ``(view, n_sketch_new, exact_at_new)`` sharing ``self.local_data`` with zero host
+        reallocation.
         """
-        why = narrow_reason(kept_blocks, target_blocks)
+        why = narrow_reason(kept_blocks, target_blocks, allow_exact_to_sketch=False)
         if why is not None:
             raise ValueError(why)
         src_idx, scales = [], []
@@ -597,14 +618,24 @@ class ShardedCarriedBands:
             rows_t = (hi - lo) if mt is None else int(mt.shape[0])
             sc = 1.0 if (mk is None or rows_t == rows_k) else float(np.sqrt(rows_k / float(rows_t)))
             for j in range(rows_t):
-                src_idx.append(src + j)
-                scales.append(sc)
+                r_pos = src + j
+                if self.row_map is None:
+                    src_idx.append(r_pos)
+                    scales.append(sc)
+                else:
+                    src_idx.append(int(self.row_map[r_pos]))
+                    scales.append(sc * float(self.row_scale[r_pos]))
             src += rows_k
         n_sk_new = len(src_idx)
-        n_ex = self.raw_n_rows - int(exact_at)
+        n_ex = self.n_rows - int(exact_at)
         for j in range(n_ex):
-            src_idx.append(int(exact_at) + j)
-            scales.append(1.0)
+            r_pos = int(exact_at) + j
+            if self.row_map is None:
+                src_idx.append(r_pos)
+                scales.append(1.0)
+            else:
+                src_idx.append(int(self.row_map[r_pos]))
+                scales.append(float(self.row_scale[r_pos]))
         view = ShardedCarriedBands(
             self.local_data, n_rows=len(src_idx), rows_per_dev=self.rows_per_dev,
             mesh=self.mesh, local_ords=self.local_ords,
@@ -740,21 +771,23 @@ class ShardedCarriedBands:
         by_k = NamedSharding(mesh, P(tuple(mesh.axis_names)))
         shape_psi = (nk_pad, nb, self.n_s, self.n_g)
 
-        # Map each local device -> its owned [k0, k1) range and prepare band-chunk accumulators
+        # Map each local device -> its owned [k0, k1) range and pre-allocate 1x HBM target buffers
         dev_ranges = []
+        dev_bufs: dict = {}
         pos_to_dev: dict[int, list] = {}
         for dev, idx in by_k.addressable_devices_indices_map(shape_psi).items():
             k0 = 0 if idx[0].start is None else int(idx[0].start)
             k1 = nk_pad if idx[0].stop is None else int(idx[0].stop)
             dev_ranges.append((dev, k0, k1))
+            with jax.default_device(dev):
+                dev_bufs[dev] = jnp.zeros((k1 - k0, nb, self.n_s, self.n_g), dtype=jnp.complex128)
             for pos in range(k0, k1):
                 if pos < nk:
-                    pos_to_dev.setdefault(pos, []).append(dev)
+                    pos_to_dev.setdefault(pos, []).append((dev, pos - k0))
 
-        parts_by_pos: dict[tuple, list] = {(dev, pos): [] for dev, k0, k1 in dev_ranges for pos in range(k0, k1) if pos < nk}
         b_step = max(1, min(nb, int((256 << 20) // max(1, self.n_s * self.n_g * 16))))
 
-        # Strict lockstep loop over ALL k and ALL band chunks across every process!
+        # Strict lockstep loop over ALL k and ALL band chunks across every process (donated 1x HBM updates)!
         for pos in range(nk):
             sl = int(k_slots[pos])
             is_c = bool(k_is_conj[pos])
@@ -769,31 +802,16 @@ class ShardedCarriedBands:
                         chunk = apply_trs_G(chunk, miller[k_src], live[k_src], kpts[k_src],
                                             miller[k_dst], live[k_dst], kpts[k_dst])
                     chunk_c = np.ascontiguousarray(chunk, dtype=np.complex128)
-                    for dev in owners:
-                        parts_by_pos[(dev, pos)].append(device_put_process_local(chunk_c, SingleDeviceSharding(dev)))
+                    for dev, loc_k in owners:
+                        upd = _k_band_update_program(dev)
+                        with jax.default_device(dev):
+                            ch_d = device_put_process_local(chunk_c, SingleDeviceSharding(dev))
+                            dev_bufs[dev] = upd(dev_bufs[dev], ch_d, loc_k, b0 - r0)
+                            ch_d.delete()
                     del chunk_c
                 del chunk
 
-        shards = []
-        for dev, k0, k1 in dev_ranges:
-            sd = SingleDeviceSharding(dev)
-            with jax.default_device(dev):
-                k_parts = []
-                for pos in range(k0, k1):
-                    if pos < nk:
-                        sub = parts_by_pos.pop((dev, pos))
-                        if len(sub) == 1:
-                            k_parts.append(sub[0])
-                        else:
-                            k_parts.append(jnp.concatenate(sub, axis=0))
-                            for _s in sub:
-                                _s.delete()
-                    else:
-                        k_parts.append(jnp.zeros((nb, self.n_s, self.n_g), dtype=jnp.complex128))
-                piece = k_parts[0][None] if len(k_parts) == 1 else jnp.stack(k_parts)
-                del k_parts
-                shards.append(device_put_process_local(piece, sd))
-                del piece
+        shards = [dev_bufs.pop(dev) for dev, _, _ in dev_ranges]
         out = jax.make_array_from_single_device_arrays(shape_psi, by_k, shards)
         del shards
         return out
@@ -902,7 +920,7 @@ class ShardedCarriedBands:
     def build_kb_grids(self, k_slots, k_is_conj, k_src_full, k_dst_full, miller, live, kpts,
                        r0: int, r1: int, g_bounds, mesh, w: int, sigma: float,
                        *, n_blk: int, ch_loc: int, n_slots: int, grid: tuple[int, int, int],
-                       grid_build_bytes: int, force_collective: bool = False):
+                       grid_build_bytes: int, chunk_bytes: int = 256 << 20, force_collective: bool = False):
         """Lockstep build of ``(n_slots, N1, N2, N3, ch_loc)`` sharded ``P(axes)`` with zero collective deadlock."""
         import jax
         import jax.numpy as jnp
@@ -920,15 +938,6 @@ class ShardedCarriedBands:
         per_ch = int(np.prod(grid)) * 16
         ch_step = ch_loc if ch_loc * per_ch <= grid_build_bytes else max(1, int(grid_build_bytes // max(1, per_ch)))
 
-        def _prep(c_blk, g_k):
-            if ch_step >= c_blk.shape[0]:
-                return _en.prepare_sparse(c_blk, g_k, g_bounds, w=int(w), sigma=float(sigma), beta=beta)
-            return jnp.concatenate(
-                [_en.prepare_sparse(c_blk[c:c + ch_step], g_k, g_bounds, w=int(w), sigma=float(sigma), beta=beta)
-                 for c in range(0, c_blk.shape[0], ch_step)],
-                axis=-1,
-            )
-
         dev_slot_ranges = []
         dev_bufs: dict = {}
         slots_for_k: dict[int, list] = {}
@@ -943,7 +952,23 @@ class ShardedCarriedBands:
                 k_pos, blk = divmod(slot, int(n_blk))
                 slots_for_k.setdefault(k_pos, []).append((dev, slot, slot - s0, blk))
 
-        b_step = max(1, min(nb, int((256 << 20) // max(1, self.n_s * self.n_g * 16))))
+        b_cap = max(1, min(nb, int(int(chunk_bytes) // max(1, self.n_s * self.n_g * 16))))
+        # Align b_step to ch_loc // n_s (largest divisor <= b_cap, or exact multiple when b_cap >= blk_bands)
+        # so every overlap [ov0, ov1) has one constant width -> 1 single XLA compile & cuFFT plan!
+        b_step = b_cap
+        if int(ch_loc) % self.n_s == 0:
+            blk_bands = max(1, int(ch_loc) // self.n_s)
+            if b_cap >= blk_bands:
+                b_step = min(nb, (b_cap // blk_bands) * blk_bands)
+            else:
+                div = max(d for d in range(1, b_cap + 1) if blk_bands % d == 0)
+                if div >= max(1, b_cap // 3):
+                    b_step = div
+        span_ch = min(int(ch_loc), b_step * self.n_s)
+        if ch_step < span_ch:
+            cdiv = max(d for d in range(1, ch_step + 1) if span_ch % d == 0)
+            if cdiv >= max(1, ch_step // 2):
+                ch_step = cdiv
 
         # Lockstep loop over ALL k_pos and ALL band chunks across every process — in-place donated slice updates!
         for k_pos in range(nk_stored):
@@ -999,9 +1024,9 @@ class ShardedCarriedBands:
         n_sel = r1 - r0
         by_row = NamedSharding(self.mesh, PartitionSpec(tuple(self.mesh.axis_names), None, None))
         k_data = self.local_data[int(k)]
-        if r0 == 0 and r1 == self.n_rows:
+        if self.row_map is None and r0 == 0 and r1 == self.n_rows:
             return jax.make_array_from_process_local_data(by_row, np.ascontiguousarray(k_data))
-        if jax.process_count() == 1 and len(self.local_ords) == self.n_dev:
+        if self.row_map is None and jax.process_count() == 1 and len(self.local_ords) == self.n_dev:
             sub = np.ascontiguousarray(k_data[r0:r1])
             pad = (-n_sel) % self.n_dev
             if pad:

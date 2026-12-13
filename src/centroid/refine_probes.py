@@ -28,7 +28,7 @@ from common.collectives import device_put_process_local
 from common.fourier_plan import LocalFourierPlan
 from .refine_objective import (
     _fetch_ibz_parent_gpu, _g_bounds_from_miller, _ibz_g_unfold_tables, _ibz_has_scalar_gauge,
-    _ibz_psi_resident, _is_id_k_mask, _psi_shape_cached, _rank_hbm_budget_bytes, _resident,
+    _ibz_psi_resident, _is_id_k_mask, _psi_shape_cached, _resident,
     _resident_k_psi_cached, _resident_k_sharded, _resident_psi_cached, _smooth_box,
     _spinor_matvec_2x2, _unfold_g_one, k_minus_q,
 )
@@ -817,7 +817,8 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     nl, nr = l1 - l0, r1 - r0
     n_dev = int(mesh.devices.size)
     axes = tuple(mesh.axis_names)
-    budget = float(card_bytes) if card_bytes else _rank_hbm_budget_bytes(mesh)
+    from .refine_face import card_bytes as agreed_card_bytes
+    budget = float(agreed_card_bytes(mesh, card_bytes))
 
     miller = np.asarray(problem.miller)
     live = np.asarray(problem.live, bool)
@@ -1065,7 +1066,7 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     alias-free box via GWJAX's :class:`common.fourier_plan.LocalFourierPlan` with tight G-sphere supports,
     IBZ-parent ``u_l`` pullback, and zero-WFN-re-read GPU reconstruction from ``_RESIDENT_K`` / ``_IBZ_PSI_CACHE``.
     ``card_bytes``: agreed per-card memory limit across all processes (prevents multi-node compile divergence);
-    falls back to :func:`_rank_hbm_budget_bytes` when omitted.
+    falls back to :func:`centroid.refine_face.card_bytes` when omitted.
     When ``keep_padded=True`` (used by ``refine_stage`` -> ``refine_objective._q_side``), returns the
     zero-padded ``(nq_pad, P, n_k, L, B)`` array sharded ``by_q`` directly with zero copy or replication.
     Otherwise trims to ``n_q`` while preserving sharding across ``n_k`` or ``P`` whenever divisible (releasing
@@ -1078,7 +1079,8 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     left = tuple(int(a) for a in problem.left)
     right = tuple(int(a) for a in problem.right)
     n_dev = int(mesh.devices.size)
-    budget = float(card_bytes) if card_bytes else _rank_hbm_budget_bytes(mesh)
+    from .refine_face import card_bytes as agreed_card_bytes
+    budget = float(agreed_card_bytes(mesh, card_bytes))
     n_k, n_g_sph = np.asarray(problem.live, bool).shape
     nq, n_p, ng = xi.shape
     n_band, n_s = _psi_shape_cached(problem)[:2]

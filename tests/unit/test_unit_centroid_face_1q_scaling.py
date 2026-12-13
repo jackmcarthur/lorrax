@@ -479,9 +479,378 @@ def test_zero_n_times_pairs_hlo_memory_analysis():
     for name, fn, args in (
         ("rhs", progs["rhs"], (x_s, kq_s, c_s)),
         ("after_a", progs["after_a"], (x_s, v_s, v_s, kq_s, c_s, sc_s)),
-        ("grad_q", progs["grad_q"], (x_s, v_s, v_s, c_s, kq_s, c_s, sc_s, sc_s, sc_s)),
+        ("after_z", progs["after_z"], (x_s, v_s, v_s, kq_s, sc_s)),
+        ("grad_q", progs["grad_q"], (x_s, v_s, v_s, c_s, c_s, kq_s, c_s, sc_s, sc_s, sc_s)),
     ):
         ma = fn.lower(*args).compile().memory_analysis()
         peak = ma.temp_size_in_bytes + ma.output_size_in_bytes - ma.alias_size_in_bytes
         assert peak < 0.15 * naive_pairs_bytes, (
             f"{name} compiled HLO peak {peak / 1e6:.1f} MB vs naive N*pairs {naive_pairs_bytes / 1e6:.1f} MB")
+
+
+def test_pcg_staggered_rhs_large_scale_and_high_kappa_dual_stop(monkeypatch):
+    """Regressions for all 4 PCG root causes: premature column freeze, rz_scale tiny, high-kappa dual stop, and it count."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from tests.unit import test_unit_centroid_refine as t
+    from centroid import refine_face as rf
+
+    mesh = t._mesh((2, 2))
+    probe_miller, xi = t.complete_probes()
+    base = t._problem(t.brute_couplings(xi, probe_miller))
+    # 1. Staggered multi-column RHS + high-kappa ridge=1e-9 -> strict rel_grad < 1e-8 without spurious refreshes!
+    scales = np.array([1.0, 1e-2, 1e-4, 1e-6], dtype=np.float64)
+    c_base = np.asarray(base.couplings, dtype=np.complex128)
+    n_rep = -(-4 // c_base.shape[1])
+    c_stag = np.tile(c_base, (1, n_rep, 1, 1, 1))[:, :4] * scales[None, :, None, None, None]
+    prob = base._replace(couplings=c_stag, ridge_rel=1e-9)
+    rows0 = t._general_rows().copy()
+    rows1 = rows0.copy()
+    rows1[0, 0] = (rows1[0, 0] + 60) % t.FINE[0]
+    rows1[2, 2] = (rows1[2, 2] + 60) % t.FINE[2]
+
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
+    monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", True)
+    rf.release()
+    try:
+        own1 = rf.value_and_grad_face(prob, rows1, t.FINE, mesh=mesh, orbitals="direct", route="owners")
+        rf.release()
+        _ = rf.value_and_grad_face(prob, rows0, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        msh1 = rf.value_and_grad_face(prob, rows1, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        lm1 = rf._STATE["last_mesh"]
+        rel_j = abs(msh1.value - own1.value) / max(1e-30, abs(own1.value))
+        rel_g = float(np.linalg.norm(msh1.grad - own1.grad) / max(1e-30, np.linalg.norm(own1.grad)))
+        assert lm1["pcg_hits"] == len(prob.kq) and lm1["pcg_refreshes"] == len(prob.kq)
+        assert rel_j < 1e-10 and rel_g < 1e-8, (rel_j, rel_g, lm1)
+    finally:
+        rf.release()
+
+    # 2. Large-||S|| (~1e9) dimensionally consistent rz_scale tiny regression:
+    #    Old tiny = 1e-30 * col_scale^2 stalled immediately when ||S|| ~ 1e9 and ||b|| ~ 1!
+    rng = np.random.default_rng(2026)
+    n, np_col = 16, 4
+    z_rand = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+    s_mat = 1e9 * (z_rand @ z_rand.conj().T + 5.0 * np.eye(n))
+    m_mat = s_mat + 1e7 * np.diag(rng.uniform(0.1, 1.0, size=n))
+    m_inv = np.linalg.inv(m_mat)
+    b_host = (rng.standard_normal((n, np_col)) + 1j * rng.standard_normal((n, np_col)))
+    b_host *= np.array([1.0, 1e-2, 1e-4, 1e-6])[None, :]
+    x_exact = np.linalg.solve(s_mat, b_host)
+
+    v_sh = NamedSharding(mesh, P(("x", "y"), None))
+    rep = NamedSharding(mesh, P())
+    s_d = jax.device_put(s_mat, rep)
+    minv_d = jax.device_put(m_inv, rep)
+    b_d = jax.device_put(b_host, v_sh)
+    mv_fn = jax.jit(lambda v: s_d @ v, out_shardings=v_sh)
+    pre_fn = jax.jit(lambda r: minv_d @ r, out_shardings=v_sh)
+
+    x_sol, ok, n_it, rel = rf._batched_pcg_solve(mv_fn, pre_fn, b_d, None, mesh)
+    assert ok and 0 < n_it < rf._PCG_MAX_ITERS and rel <= rf._PCG_RTOL
+    x_got = np.asarray(x_sol)
+    assert np.linalg.norm(x_got - x_exact) / np.linalg.norm(x_exact) < 1e-10
+    x_sol.delete()
+
+    # 3. Early break via not np.any(active) must return actual it (0), NOT max_iters!
+    zero_pre = jax.jit(lambda r: jnp.zeros_like(r), out_shardings=v_sh)
+    x_bad, ok_bad, it_bad, _ = rf._batched_pcg_solve(mv_fn, zero_pre, b_d, None, mesh, max_iters=25)
+    assert (not ok_bad) and it_bad == 0, (ok_bad, it_bad)
+    x_bad.delete()
+
+    # 4. Residual-replacement restart path: inject tiny drift on first matvec call only so recursive r
+    #    appears converged before true residual is, verifying restart recovers exact solution!
+    mv_calls = {"n": 0}
+
+    def _drifting_mv(v):
+        mv_calls["n"] += 1
+        out = mv_fn(v)
+        if mv_calls["n"] == 1:
+            return out * (1.0 + 1e-6)
+        return out
+
+    x_rst, ok_rst, it_rst, rel_rst = rf._batched_pcg_solve(_drifting_mv, pre_fn, b_d, None, mesh)
+    assert ok_rst and rel_rst <= rf._PCG_RTOL and it_rst >= 2
+    assert np.linalg.norm(np.asarray(x_rst) - x_exact) / np.linalg.norm(x_exact) < 1e-10
+    x_rst.delete()
+    b_d.delete()
+
+
+def test_sharded_carried_bands_narrow_view_rejects_exact_to_sketch_and_extract_rows_respects_row_map():
+    """MF-2: narrow_view rejects mk is None and mt is not None (no silent truncation), and extract_rows_on_mesh respects row_map."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from tests.unit import test_unit_centroid_refine as t
+    from centroid.refine_sketch import ChunkMixer, ShardedCarriedBands, carried_rows, narrow_kept, narrow_reason, sketch_plan
+    from centroid.refine_stage import KeptBands
+
+    mesh = t._mesh((2, 2))
+    rng = np.random.default_rng(31)
+    nk, nb, ns, ng = 3, 24, 1, 15
+    psi = rng.standard_normal((nk, nb, ns, ng)) + 1j * rng.standard_normal((nk, nb, ns, ng))
+
+    # Kept with left exact (K_L=12 >= 12 -> mix_k=None), target wants sketched left (K_L=4 -> mix!=None)
+    blocks_exact_l, _, _, _ = sketch_plan((0, 12), (0, 24), 8, (12, 8, 12), seed=11, real=True)
+    blocks_sk_l, _, _, _ = sketch_plan((0, 12), (0, 24), 8, (4, 4, 6), seed=11, real=True)
+    assert blocks_exact_l[0][2] is None and blocks_sk_l[0][2] is not None
+    assert narrow_reason(blocks_exact_l, blocks_sk_l, allow_exact_to_sketch=True) is None
+    assert narrow_reason(blocks_exact_l, blocks_sk_l, allow_exact_to_sketch=False) is not None
+
+    bands = np.array([0, 1, 2, 3], dtype=np.int64)
+    m_rows = carried_rows(blocks_exact_l, nb, bands)
+    sh_b = NamedSharding(mesh, P(None, ("x", "y"), None, None))
+    mixer = ChunkMixer(m_rows, 0, nk, ns, ng, mesh, strict=True, sharded=True)
+    for k in range(nk):
+        mixer.begin([k])
+        mixer.add(0, nb, jax.device_put(np.ascontiguousarray(psi[k:k + 1]), sh_b))
+        mixer.end()
+    carried = mixer.result()
+    assert isinstance(carried, ShardedCarriedBands)
+    exact_at = m_rows.shape[0] - len(bands)
+    with pytest.raises(ValueError, match="slice-only"):
+        carried.narrow_view(blocks_exact_l, blocks_sk_l, exact_at)
+
+    # KeptBands.take on a sharded mixer must gracefully decline instead of crashing or truncating
+    mixer2 = ChunkMixer(m_rows, 0, nk, ns, ng, mesh, strict=True, sharded=True)
+    for k in range(nk):
+        mixer2.begin([k])
+        mixer2.add(0, nb, jax.device_put(np.ascontiguousarray(psi[k:k + 1]), sh_b))
+        mixer2.end()
+    kb = KeptBands(mixer=mixer2, blocks=blocks_exact_l, sizes=(12, 8, 12), bands=bands,
+                   hull=(0, nb), left_rel=(0, 12), right_rel=(0, 24), n_occ_rel=8, seed=11)
+    c_out, n_sk_out, ex_out, why = kb.take(
+        hull=(0, nb), left_rel=(0, 12), right_rel=(0, 24), n_occ_rel=8, seed=11,
+        blocks=blocks_sk_l, bands=bands)
+    assert c_out is None and "slice-only" in why
+
+    # Valid narrowed view (sketched -> narrower sketched): extract_rows_on_mesh MUST respect row_map and row_scale!
+    blocks_w, _, _, _ = sketch_plan((0, 12), (0, 24), 8, (8, 6, 10), seed=13, real=True)
+    blocks_n, _, _, _ = sketch_plan((0, 12), (0, 24), 8, (4, 4, 6), seed=13, real=True)
+    m_w = carried_rows(blocks_w, nb, bands)
+    m_rep = ChunkMixer(m_w, 0, nk, ns, ng, mesh, strict=True, sharded=False)
+    m_sh = ChunkMixer(m_w, 0, nk, ns, ng, mesh, strict=True, sharded=True)
+    for k in range(nk):
+        m_rep.begin([k])
+        m_sh.begin([k])
+        arr = jax.device_put(np.ascontiguousarray(psi[k:k + 1]), sh_b)
+        m_rep.add(0, nb, arr)
+        m_sh.add(0, nb, arr)
+        m_rep.end()
+        m_sh.end()
+    rep_arr = m_rep.result()
+    n_sk_ref = narrow_kept(rep_arr, blocks_w, blocks_n)
+    ex_w = m_w.shape[0] - len(bands)
+    view, n_sk_v, ex_v = m_sh.result().narrow_view(blocks_w, blocks_n, ex_w)
+    assert view.row_map is not None and n_sk_v == n_sk_ref and ex_v == n_sk_ref
+    # Test BOTH r0==0, r1==view.n_rows (first fast-path) and partial slice (second fast-path)
+    full_mesh = np.asarray(view.extract_rows_on_mesh(0, 0, view.n_rows))[:view.n_rows]
+    ref_full = np.concatenate([rep_arr[0, :n_sk_ref], rep_arr[0, ex_w:]], axis=0)
+    np.testing.assert_allclose(full_mesh, ref_full, rtol=1e-12, atol=1e-12)
+    sub_mesh = np.asarray(view.extract_rows_on_mesh(0, 2, n_sk_v))[:n_sk_v - 2]
+    np.testing.assert_allclose(sub_mesh, rep_arr[0, 2:n_sk_ref], rtol=1e-12, atol=1e-12)
+
+    # Chained narrow_view (self.row_map is not None -> narrower still) must compose row_map & row_scale!
+    blocks_n2, _, _, _ = sketch_plan((0, 12), (0, 24), 8, (2, 2, 4), seed=13, real=True)
+    rep_arr2 = rep_arr.copy()
+    n_sk_ref2 = narrow_kept(rep_arr2, blocks_n, blocks_n2)
+    view2, n_sk_v2, ex_v2 = view.narrow_view(blocks_n, blocks_n2, ex_v)
+    assert n_sk_v2 == n_sk_ref2 and ex_v2 == n_sk_ref2
+    got_v2 = view2.gather_rows_lockstep(0, 0, n_sk_v2, force_collective=True)
+    np.testing.assert_allclose(got_v2, rep_arr2[0, :n_sk_ref2], rtol=1e-12, atol=1e-12)
+    got_ex2 = view2.gather_rows_lockstep(0, ex_v2, ex_v2 + len(bands), force_collective=True)
+    np.testing.assert_allclose(got_ex2, rep_arr[0, ex_w:], rtol=1e-12, atol=1e-12)
+
+
+def test_pcg_a_prev_survives_it0_and_grad_false_delete(monkeypatch):
+    """MF-4: _batched_pcg_solve never returns x0_loc uncopied on ok=True, and exchange_sums_face cannot corrupt a_prev."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from tests.unit import test_unit_centroid_refine as t
+    from centroid import refine_face as rf
+
+    mesh = t._mesh((2, 2))
+    v_sh = NamedSharding(mesh, P(("x", "y"), None))
+    x0 = jax.device_put(np.ones((16, 4), dtype=np.complex128), v_sh)
+    id_fn = jax.jit(lambda v: v, out_shardings=v_sh)
+    x_ret, ok, it, rel = rf._batched_pcg_solve(id_fn, id_fn, x0, x0, mesh)
+    assert ok and it == 0 and rel == 0.0 and x_ret is not x0
+    x_ret.delete()
+    assert not x0.is_deleted()
+    np.testing.assert_allclose(np.asarray(x0), 1.0)
+    x0.delete()
+
+    # End-to-end: grad=True caches a_prev -> grad=False (exchange_sums_face) deletes a_out -> next grad=True succeeds!
+    probe_miller, xi = t.complete_probes()
+    prob = t._problem(t.brute_couplings(xi, probe_miller))
+    rows0 = t._general_rows().copy()
+    rows1 = rows0.copy()
+    rows1[0, 0] = (rows1[0, 0] + 40) % t.FINE[0]
+
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
+    monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", True)
+    rf.release()
+    try:
+        _ = rf.value_and_grad_face(prob, rows0, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        g1 = rf.value_and_grad_face(prob, rows1, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        # Call exchange_sums_face at rows1 (same couplings -> pcg["a_prev"] hit at it==0, then deleted by caller!)
+        _ = rf.exchange_sums_face(prob, prob, rows1, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        # Next call reads pcg["a_prev"] — must NOT fail with deleted buffer!
+        g1_again = rf.value_and_grad_face(prob, rows1, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        np.testing.assert_allclose(g1_again.grad, g1.grad, rtol=1e-10, atol=1e-12)
+        for v in rf._STATE["pcg_cache"]["a_prev"].values():
+            assert not v.is_deleted()
+    finally:
+        rf.release()
+
+
+def test_native2d_non_pd_falls_back_to_lu_and_unrelated_runtime_error_reraises(monkeypatch):
+    """MF-3 & SF-5: non-finite native2d Cholesky falls back to LU without NaN cache poisoning; non-PD-unrelated RuntimeError re-raises."""
+    import jax.numpy as jnp
+    import distrib_la
+    from tests.unit import test_unit_centroid_refine as t
+    from centroid import refine_face as rf
+
+    mesh = t._mesh((2, 2))
+    probe_miller, xi = t.complete_probes()
+    prob = t._problem(t.brute_couplings(xi, probe_miller))
+    rows = t._general_rows()
+
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
+    monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", True)
+    rf.release()
+    own = rf.value_and_grad_face(prob, rows, t.FINE, mesh=mesh, orbitals="direct", route="owners")
+    rf.release()
+
+    # 1. Inject NaN Cholesky factor on q==0 (simulating native2d non-PD matrix)
+    real_chol = distrib_la.cholesky_factor
+    calls = {"n": 0}
+
+    def _nan_first_chol(A, *, mesh, backend="auto", transposed=False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return jnp.full_like(A, jnp.nan), backend
+        return real_chol(A, mesh=mesh, backend=backend, transposed=transposed)
+
+    monkeypatch.setattr(distrib_la, "cholesky_factor", _nan_first_chol)
+    try:
+        got = rf.value_and_grad_face(prob, rows, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        np.testing.assert_allclose([got.value, got.j_v, got.j_x], [own.value, own.j_v, own.j_x], rtol=1e-11)
+        np.testing.assert_allclose(got.grad, own.grad, rtol=1e-10, atol=1e-12)
+        # q=0 must NOT have a poisoned NaN entry in L_host!
+        assert 0 not in rf._STATE["pcg_cache"]["L_host"]
+        assert 1 in rf._STATE["pcg_cache"]["L_host"]
+    finally:
+        rf.release()
+
+    # 2. Unrelated RuntimeError (e.g. rank-local OOM) must NOT be caught into LU fallback
+    def _oom_chol(A, *, mesh, backend="auto", transposed=False):
+        raise RuntimeError("CUDA out of memory on rank 3")
+
+    monkeypatch.setattr(distrib_la, "cholesky_factor", _oom_chol)
+    try:
+        with pytest.raises(RuntimeError, match="CUDA out of memory"):
+            rf.value_and_grad_face(prob, rows, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+    finally:
+        rf.release()
+
+    # 3. Corrupted adjoint solve (z_loc) must trip after_z residual guard (GATE refine_face_value)!
+    monkeypatch.setattr(distrib_la, "cholesky_factor", real_chol)
+    real_solve = distrib_la.cholesky_solve
+    solve_calls = {"n": 0}
+
+    def _corrupt_z_solve(L, B, *, mesh, backend="auto"):
+        solve_calls["n"] += 1
+        out = real_solve(L, B, mesh=mesh, backend=backend)
+        if solve_calls["n"] == 2:                                            # 2nd solve is z_loc for q=0
+            return out * 0.0
+        return out
+
+    monkeypatch.setattr(distrib_la, "cholesky_solve", _corrupt_z_solve)
+    try:
+        with pytest.raises(ValueError, match="GATE refine_face_value: got adjoint solve residual"):
+            rf.value_and_grad_face(prob, rows, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+    finally:
+        rf.release()
+
+
+def test_build_kb_grids_single_compile_shape_and_static_max_cached_q(monkeypatch):
+    """SF-2 & SF-4: build_kb_grids aligns b_step & ch_step to 1 compile shape, cgroup=0 -> 0 RAM, and bounded coup_refs."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from tests.unit import test_unit_centroid_refine as t
+    from centroid import es_nufft as _en
+    from centroid import refine_face as rf
+    from centroid.refine_sketch import ChunkMixer
+
+    mesh = t._mesh((2, 2))
+    # Simulate exact 80 Ry MoS2 non-divisor ratio: nb=128, ch_loc=32, b_cap=23 -> aligns b_step=16!
+    # Also pass grid_build_bytes giving raw ch_step=11 < 16 -> aligns ch_step=8 -> ONLY 1 unique shape {8}!
+    nk, nb, ns, ng = 1, 128, 1, 8
+    rng = np.random.default_rng(7)
+    psi = rng.standard_normal((nk, nb, ns, ng)) + 1j * rng.standard_normal((nk, nb, ns, ng))
+    m_id = np.eye(nb, dtype=np.complex128)
+    sh_b = NamedSharding(mesh, P(None, ("x", "y"), None, None))
+    mixer = ChunkMixer(m_id, 0, nk, ns, ng, mesh, strict=True, sharded=True)
+    mixer.begin([0])
+    mixer.add(0, nb, jax.device_put(np.ascontiguousarray(psi), sh_b))
+    mixer.end()
+    carried = mixer.result()
+
+    seen_shapes = set()
+    real_prep = _en.prepare_sparse
+
+    def _spy_prep(coeffs, miller, g_bounds, **kw):
+        seen_shapes.add(int(coeffs.shape[0]))
+        return real_prep(coeffs, miller, g_bounds, **kw)
+
+    monkeypatch.setattr(_en, "prepare_sparse", _spy_prep)
+    miller = np.array([[[i, 0, 0] for i in range(-3, 5)]], dtype=np.int32)
+    live = np.ones((1, ng), dtype=bool)
+    kpts = np.zeros((1, 3), dtype=np.float64)
+    g_bounds = (4, 4, 4)
+    grid = tuple(int(v) for v in _en.oversampled_grid(g_bounds, w=6, sigma=1.5))
+    per_ch = int(np.prod(grid)) * 16
+    # Force b_cap = 23 (non-divisor of ch_loc=32!) and raw ch_step = 11 (non-divisor of 16!)
+    u_grid = carried.build_kb_grids(
+        [0], [False], [0], [0], miller, live, kpts, 0, nb, g_bounds, mesh, 6, 1.5,
+        n_blk=4, ch_loc=32, n_slots=4, grid=grid,
+        grid_build_bytes=11 * per_ch,
+        chunk_bytes=23 * ns * ng * 16,
+    )
+    assert seen_shapes == {8}, f"Expected aligned single shape {{8}}, got {seen_shapes}"
+    u_grid.delete()
+
+    # Cgroup cap at 0 available bytes MUST return 0.0 (NOT fall back to 16e9!)
+    monkeypatch.setattr(rf, "_cgroup_avail_bytes", lambda: 0.0)
+    assert rf._host_ram_per_rank_bytes(mesh) == 0.0
+    monkeypatch.setattr(rf, "_cgroup_avail_bytes", lambda: 4e9)
+    assert 0.0 < rf._host_ram_per_rank_bytes(mesh) <= 4e9
+
+    # Static max_cached_q + bounded coup_refs strong-ref eviction
+    ram_calls = {"n": 0}
+    real_ram = rf._host_ram_per_rank_bytes
+
+    def _spy_ram(m):
+        ram_calls["n"] += 1
+        return real_ram(m)
+
+    monkeypatch.setattr(rf, "_host_ram_per_rank_bytes", _spy_ram)
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
+    monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", True)
+    probe_miller, xi = t.complete_probes()
+    prob = t._problem(t.brute_couplings(xi, probe_miller))
+    rows = t._general_rows()
+    rf.release()
+    try:
+        _ = rf.value_and_grad_face(prob, rows, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        _ = rf.value_and_grad_face(prob, rows, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        assert ram_calls["n"] == 1, f"Expected _host_ram_per_rank_bytes called once, got {ram_calls['n']}"
+        # Eviction: feed 2 more distinct couplings objects -> coup_refs capped at _MAX_Q_TABLES (2)
+        c2 = np.asarray(prob.couplings).copy()
+        c3 = np.asarray(prob.couplings).copy()
+        _ = rf.value_and_grad_face(prob._replace(couplings=c2), rows, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        _ = rf.value_and_grad_face(prob._replace(couplings=c3), rows, t.FINE, mesh=mesh, orbitals="direct", route="mesh")
+        assert len(rf._STATE["pcg_cache"]["coup_refs"]) == rf._MAX_Q_TABLES
+        assert id(prob.couplings) not in rf._STATE["pcg_cache"]["coup_refs"]
+    finally:
+        rf.release()
