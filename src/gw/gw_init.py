@@ -4820,6 +4820,12 @@ def _write_fresh_restart(
     from file_io.qp_wfn import qp_state_source_provenance_from_binding
     from file_io.restart_bundle import (
         open_restart_bundle_v3_session, read_bispinor_v_receipt)
+    from .restart_q_storage import peek_bare_lr_channels
+
+    _bare_lr = peek_bare_lr_channels()
+    if (_bare_lr is not None
+            and int(_bare_lr.get("n_rmu", -1)) != int(meta.n_rmu)):
+        _bare_lr = None
 
     _qirr = _qirr.with_capture(_captured_v)
     del _captured_v
@@ -4876,6 +4882,7 @@ def _write_fresh_restart(
             log=lambda _message: None),
         qirr=_qirr,
         file_attrs=file_attrs,
+        bare_lr_channels=_bare_lr,
     )
     if async_close:
         return session
@@ -5321,6 +5328,17 @@ def _prepare_restart_isdf(
             WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
             basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
             tensors_filename, wfn, rs=rs)
+        from .restart_q_storage import clear_bare_lr_channels, deposit_bare_lr_channels
+        clear_bare_lr_channels()
+        _bare_lr_restart = getattr(rs, "bare_lr_channels", None)
+        if _bare_lr_restart is not None:
+            if int(_bare_lr_restart.get("n_rmu", -1)) == int(meta.n_rmu):
+                deposit_bare_lr_channels(_bare_lr_restart)
+                log.debug(
+                    f"  Restored bare W0_lr channels ({len(_bare_lr_restart['q_frac'])} q, "
+                    f"n_L={_bare_lr_restart['gvec'].shape[1]}, n_rmu={int(meta.n_rmu)}) "
+                    f"from {os.path.basename(str(tensors_filename))}."
+                )
         with timing.section("restart_load.charge_carrier"):
             (wfns, sigma_parent_carrier, green_parent_carrier, head_channel) = _restart_charge_carrier(
                 _to_run_order, band_slices, centroid_indices, cfg, charge_basis_receipt, head_channel,

@@ -842,6 +842,10 @@ def write_w0_qmunu_to_h5(
 
 #: Restart group of W's dressed long-range channels (``gw.lr_channels``).
 LR_CHANNELS_GROUP = "W0_lr"
+#: Restart group of bare long-range channel rows ``F = zeta_q(mu, G_a)/sqrt(Omega)``
+#: persisted beside ``V_qmunu`` so ``restart = true`` runs can build ``W0_lr``
+#: without ``tmp/zeta_q.h5`` (``write_zeta_file = false``).
+BARE_LR_CHANNELS_GROUP = "W0_lr_bare"
 
 
 def write_lr_channels_to_h5(filename, *, Ft, P, gvec, v, q_frac, n_z, sys_dim,

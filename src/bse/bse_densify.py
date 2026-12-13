@@ -1027,7 +1027,9 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
             raise ValueError(
                 f"GATE srlr_downfold: {restart_file} is a downfolded bundle with "
                 f"no W0_lr group; want: transported W0_lr matching N_mu_S={n_rmu}; "
-                "fix: re-run gw.downfold_cli with W0_lr transport enabled.")
+                "fix: ensure the parent GW bundle carries W0_lr (or pass w0_lr_file "
+                "from gw.downfold_run.reconstruct_w0_lr_sidecar) and re-run "
+                "gw.downfold_cli.")
         raise ValueError(
             f"GATE srlr_restart_channels: {restart_file} has no W0_lr group; "
             "want: the dressed long-range channels the static Dyson route "

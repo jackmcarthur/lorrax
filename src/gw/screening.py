@@ -2087,11 +2087,15 @@ def _compute_static_w_host_staged(
             del chi0_q_solve
             try:
                 from . import lr_channels
+                _lr_restart_path = (
+                    direct_w0_path if direct_w0_path else
+                    (disk_v.path if disk_v is not None else None)
+                )
                 with timing.section("W.lr_channels"):
                     lr = lr_channels.begin(
                         chi0_host, config=config, meta=meta, sym=sym,
                         centroid_indices=centroid_indices, wedge=wedge,
-                        mesh_xy=mesh_xy)
+                        mesh_xy=mesh_xy, tensors_filename=_lr_restart_path)
 
                 batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
                 fchiw_slices: list = []

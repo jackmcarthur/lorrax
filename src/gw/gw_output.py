@@ -1651,15 +1651,23 @@ def persist_w0_and_head(
         + (f",  whead[iωp]={whead_arr[1].real:.3f} a.u." if len(whead_arr) > 1 else "")
     )
     from common.production_report import emit_file_written
-    _w0_dims = (
-        f"W0_qmunu ({_w0_q_count} x {int(meta.n_rmu)} x {int(meta.n_rmu)})"
-        if _w0_q_count is not None else None
-    )
+    _w0_dims_parts = []
+    if _w0_q_count is not None:
+        _w0_dims_parts.append(
+            f"W0_qmunu ({_w0_q_count} x {int(meta.n_rmu)} x {int(meta.n_rmu)})"
+        )
+    if _lr is not None:
+        _lr_ft = _lr.get("Ft")
+        if _lr_ft is not None and hasattr(_lr_ft, "shape") and len(_lr_ft.shape) == 3:
+            _w0_dims_parts.append(
+                f"W0_lr ({int(_lr_ft.shape[0])} x {int(_lr_ft.shape[1])} x {int(meta.n_rmu)})"
+            )
+    _w0_dims = ", ".join(_w0_dims_parts) if _w0_dims_parts else None
     emit_file_written(
         os.path.basename(tensors_filename),
         os.path.abspath(tensors_filename),
         verb="Updated",
-        note="appended W0_qmunu",
+        note="appended W0_qmunu, W0_lr" if _lr is not None else "appended W0_qmunu",
         elapsed_s=_time.perf_counter() - _t_persist_w0,
         dims=_w0_dims,
     )

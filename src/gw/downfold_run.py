@@ -1641,10 +1641,32 @@ def run_downfold(
         emit_row("layout", _downfold_layout)
         log.info(f"  layout  {_downfold_layout}")
         # Optional W0_lr & zeta_q.h5 sources
-        lr_src_path = str(getattr(cfg, "w0_lr_file", "") or "").strip()
+        explicit_lr_file = str(getattr(cfg, "w0_lr_file", "") or "").strip()
+        lr_src_path = explicit_lr_file
         if not lr_src_path and geom.get("has_w0_lr"):
             lr_src_path = src
         lr_meta = read_lr_channels_meta(lr_src_path, mesh=mesh_xy) if lr_src_path else None
+        if explicit_lr_file and lr_meta is None:
+            raise ValueError(
+                f"GATE downfold_w0_lr_file_missing_group: got: w0_lr_file={explicit_lr_file!r} "
+                "has no W0_lr group; want: an HDF5 file carrying group W0_lr; "
+                "why: w0_lr_file was explicitly specified to transport dressed long-range channels; "
+                "fix: point w0_lr_file at a valid W0_lr sidecar (e.g. from reconstruct_w0_lr_sidecar) "
+                "or unset w0_lr_file."
+            )
+        _parent_sys_dim = int(getattr(parent_gw_cfg, "sys_dim", 0) or 0)
+        if lr_meta is None and _parent_sys_dim in (2, 3):
+            log.warning(
+                f"parent bundle {os.path.basename(src)} has no W0_lr group (sys_dim={_parent_sys_dim}); "
+                "downfolded bundle will omit W0_lr (fine-grid BSE w_head_densify=srlr will refuse "
+                "with GATE srlr_downfold)",
+                extra=message(
+                    "downfold_missing_w0_lr",
+                    found=("W0_lr source", f"absent in {os.path.basename(src)} (sys_dim={_parent_sys_dim})"),
+                    needs="parent W0_lr group or w0_lr_file sidecar to enable fine-grid BSE (srlr)",
+                    fix="ensure parent GW persisted W0_lr, or run gw.downfold_run.reconstruct_w0_lr_sidecar and pass w0_lr_file",
+                ),
+            )
         lr_slot_by_qfull: dict[int, int] = {}
         q_slots_set = {int(q) for q in q_slots_full}
         if lr_meta is not None:
