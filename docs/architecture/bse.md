@@ -1039,8 +1039,11 @@ is distinct from the body's high-frequency $\mathcal M_1$ above.
 
 `ladder_head_fit` reuses the body recipe's fit/held supports, the incumbent
 MPA span supports, static and imaginary-axis moment observations. Its guards
-use the actual gap and the existing physical supports projected
-onto the consumer eta, with independent midpoint checks. Moment-quadrature
+project supports within the low-energy optical edge $[0, 2E_{\mathrm{gap}}]$
+onto the consumer $\eta$ with independent midpoint checks, while guarding
+higher-energy continuum supports ($> 2E_{\mathrm{gap}}$) along their smooth
+contour height rather than probing finite-k-mesh continuum spikes at
+$\operatorname{Im} z = \eta$. Moment-quadrature
 nodes remain independent observations until selected: after an inverse-moment
 failure, the largest measured contribution to that error becomes one support.
 This avoids near-static/infinity columns that add conditioning loss without

@@ -99,17 +99,30 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     # this material's previously failed frequencies or another global grid.
     path=(0j,complex(gap,eta),complex(2*gap,eta))
     fit=set(map(complex,legacy_z))|set(body_fit)|set(path)
-    # Guard the consumer's broadening over the EXISTING physical support
-    # geometry, not only two gaps. Broad sampling lines alone cannot certify
-    # narrower features between them at the eta read by Sigma.
-    real_sites=sorted({float(z.real) for z in fit|held if z.real>0})
-    guard=(0j,*(complex(x,eta) for x in real_sites))
+    # Guard the consumer's broadening over the existing physical support
+    # geometry within the low-energy optical edge [0, 2*gap]. Above 2*gap,
+    # guard midpoints along the existing smooth contour (min Im per real site)
+    # rather than collapsing continuum/plasmon supports down to Im(z) = eta,
+    # where a finite k-grid exposes discrete continuum spikes.
+    low_sites=sorted({float(z.real) for z in fit|held if 0<z.real<=2*gap*(1+1e-12)})
+    guard=(0j,*(complex(x,eta) for x in low_sites))
     midpoints={.5*(a+b):(a,b) for a,b in zip(guard[:-1],guard[1:])}
     held.update(midpoints)
     for i,point in enumerate(guard[1:],1):
         if point not in fit:
             held.add(point)
             midpoints[point]=(guard[i-1],guard[min(i+1,len(guard)-1)])
+    by_x={}
+    for z in fit|held:
+        if z.real>2*gap*(1+1e-12) and z.imag>eta:
+            x=float(z.real)
+            if x not in by_x or z.imag<by_x[x].imag:
+                by_x[x]=complex(z)
+    contour=tuple(by_x[x] for x in sorted(by_x))
+    for a,b in zip(contour[:-1],contour[1:]):
+        m=.5*(a+b)
+        if m not in fit and m not in held:
+            midpoints[m]=(a,b);held.add(m)
     # Body and legacy fitting roles belong to their own constructions. A
     # coincident head-held coordinate stays independent in THIS pencil.
     fit.difference_update(held)
