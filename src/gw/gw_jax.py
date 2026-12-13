@@ -1358,6 +1358,34 @@ def _oneshot_sampled_support(config, enk_dft, wfn, meta, occupation_state,
                    sc_coarse_windows_ev=tuple(windows) or None)
 
 
+def _release_screening_spills(W_by_role) -> None:
+    """Unconditionally release any host spills or owned ``DiskPoleStore`` inside ``W_by_role``."""
+    if not isinstance(W_by_role, dict):
+        return
+    from common import collectives as _coll
+
+    ppm = W_by_role.get("ppm_prefitted")
+    if ppm is not None:
+        store = getattr(ppm, "disk_pole_store", None)
+        if store is not None and hasattr(store, "release"):
+            store.release()
+        for attr in ("Omega_q", "B_q", "valid_mask_q", "B_odd_q"):
+            val = getattr(ppm, attr, None)
+            if _coll.is_host_spill(val):
+                _coll.release_host_spill(val)
+    for role in ("static", "probe"):
+        if role in W_by_role:
+            val = getattr(W_by_role[role], "values", W_by_role[role])
+            if _coll.is_host_spill(val):
+                _coll.release_host_spill(val)
+    gamma_rows = W_by_role.get("_gamma_rows")
+    if isinstance(gamma_rows, dict):
+        for g_val in gamma_rows.values():
+            if _coll.is_host_spill(g_val):
+                _coll.release_host_spill(g_val)
+        gamma_rows.clear()
+
+
 def _run_oneshot_sigma(
         V_q, W_by_role, band_slices, bispinor_v_q_path, config, enk_dft, head_resolver,
         input_dir, isdf, material_class, mesh_xy, meta, mode, oneshot_occupation_state,
@@ -1386,46 +1414,47 @@ def _run_oneshot_sigma(
         _sig_idx = 2 if stages.x_only else 3
         _sig_title = ("Bare exchange self-energy Sigma_x"
                       if stages.x_only else "Self-energy Sigma = Sigma_x + Sigma_c(omega)")
-        with contextlib.nullcontext(
-                stages.open(_sig_idx, _sig_title, name="gw_jax.sigma")) as _stage:
-            with v_guard:
-                sigma_result = compute_sigma_xc(
-                    mode,
-                    consume_screening=True,
-                    precomputed_sigma_x=precomputed_sigma_x,
-                    wfns=wfns_sigma, V_q=V_q, W_by_role=W_by_role,
-                    e_qp_ev=np.asarray(enk_dft, dtype=np.float64) * RYD_TO_EV,
-                    static_head_terms=static_head_terms,
-                    head_resolver=head_resolver,
-                    quad=quad,
-                    config=config, meta=meta, mesh_xy=mesh_xy,
-                    sym=sym, wfn=wfn, band_slices=band_slices,
-                    input_dir=input_dir,
-                    wfns_transverse=wfns_transverse,
-                    bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
-                    photon_response=photon_response,
-                    occupation_state=oneshot_occupation_state,
-                    material_class=material_class,
-                    print_fn=print0,
-                )
-            if report is not None:
-                # The grid, its coverage and the band tail, under this stage.
-                report.sigma_coverage(
-                    config=config, band_slices=band_slices, enk_dft_ry=enk_dft,
-                    sigma_result=sigma_result)
-            _stage.result(_sigma_result_text(mode, band_slices, sym))
+        try:
+            with contextlib.nullcontext(
+                    stages.open(_sig_idx, _sig_title, name="gw_jax.sigma")) as _stage:
+                with v_guard:
+                    sigma_result = compute_sigma_xc(
+                        mode,
+                        consume_screening=True,
+                        precomputed_sigma_x=precomputed_sigma_x,
+                        wfns=wfns_sigma, V_q=V_q, W_by_role=W_by_role,
+                        e_qp_ev=np.asarray(enk_dft, dtype=np.float64) * RYD_TO_EV,
+                        static_head_terms=static_head_terms,
+                        head_resolver=head_resolver,
+                        quad=quad,
+                        config=config, meta=meta, mesh_xy=mesh_xy,
+                        sym=sym, wfn=wfn, band_slices=band_slices,
+                        input_dir=input_dir,
+                        wfns_transverse=wfns_transverse,
+                        bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
+                        photon_response=photon_response,
+                        occupation_state=oneshot_occupation_state,
+                        material_class=material_class,
+                        print_fn=print0,
+                    )
+                if report is not None:
+                    # The grid, its coverage and the band tail, under this stage.
+                    report.sigma_coverage(
+                        config=config, band_slices=band_slices, enk_dft_ry=enk_dft,
+                        sigma_result=sigma_result)
+                _stage.result(_sigma_result_text(mode, band_slices, sym))
+        finally:
+            precomputed_sigma_x = None
+            _release_screening_spills(W_by_role)
         sigma_result = sigma_result_on_kset(
             sigma_result, kset=SIGMA_KSET_FULL_BZ, nk=int(meta.nk_tot))
         if can_release_v:
             _drop_v()
             V_q = None
-        if isinstance(W_by_role, dict) and "static" in W_by_role:
-            from common import collectives as _coll
-            _w0_left = getattr(W_by_role["static"], "values", W_by_role["static"])
-            if _coll.is_host_spill(_w0_left):
-                _coll.release_host_spill(_w0_left)
         W_by_role = {}
         photon_response = None
+        wfns_sigma = None
+        wfns_transverse = None
         gc.collect()
         # Extract only the (nk, nb) bare-X diagonal on device and run the
         # fused sharded Sigma sanity checks (never gather full O(nk * nb^2)).
@@ -1436,7 +1465,9 @@ def _run_oneshot_sigma(
         from .sc_iteration import _check_sigma_stage
         _check_sigma_stage(sigma_result, print_fn=print0)
         release_stage_caches()
-    return (V_q, sigma_result, W_by_role, photon_response)
+    return (
+        V_q, sigma_result, W_by_role, photon_response,
+        precomputed_sigma_x, wfns_sigma, wfns_transverse)
 
 
 def _degen_avg(arr, config, enk_dft, *, head: bool = False, dtype=None):
@@ -2589,13 +2620,14 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		        centroid_indices=centroid_indices,
 		        occupation_state=oneshot_occupation_state)
 		        if mode.is_pole_route and quad is not None else None))
-		del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging
+		del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
 		(
 		    static_head_terms) = _prepare_static_head(
 		    config, do_screened, head_resolver, meta, mode, qp_solver,
 		    oneshot_occupation_state)
 		(
-		    V_q, sigma_result, W_by_role, photon_response) = _run_oneshot_sigma(
+		    V_q, sigma_result, W_by_role, photon_response,
+		    precomputed_sigma_x, wfns_sigma, wfns_transverse) = _run_oneshot_sigma(
 		    V_q, W_by_role, band_slices, bispinor_v_q_path, config, enk_dft, head_resolver,
 		    input_dir, isdf, material_class, mesh_xy, meta, mode, oneshot_occupation_state,
 		    photon_response, print0, qp_solver, quad, static_head_terms, sym, wfn, wfns_sigma,

@@ -88,16 +88,68 @@ def host_holds() -> dict[str, float]:
     return dict(_HOST_HOLDS)
 
 
+def _parse_slurm_mem_bytes(raw: str | None) -> int | None:
+    """Parse a SLURM memory env value (default MiB, optional K/M/G/T suffix) to bytes."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    mult = 1024 * 1024  # SLURM_MEM_PER_NODE / SLURM_MEM_PER_CPU default unit is MiB
+    suffix = s[-1].upper()
+    if suffix in ("K", "M", "G", "T"):
+        mult = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[suffix]
+        s = s[:-1].strip()
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return (val * mult) if val > 0 else None
+
+
+def _parse_slurm_int(raw: str | None) -> int | None:
+    """Parse leading positive integer from SLURM count strings like ``'4'`` or ``'4(x2)'``."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    head = s.split("(", 1)[0].split(",", 1)[0].strip()
+    try:
+        val = int(head)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def slurm_mem_limit_bytes() -> int | None:
+    """Per-node memory limit from SLURM env (``SLURM_MEM_PER_NODE`` / ``SLURM_MEM_PER_CPU``)."""
+    per_node = _parse_slurm_mem_bytes(os.environ.get("SLURM_MEM_PER_NODE"))
+    if per_node is not None:
+        return per_node
+    per_cpu = _parse_slurm_mem_bytes(os.environ.get("SLURM_MEM_PER_CPU"))
+    if per_cpu is not None:
+        cpus = _parse_slurm_int(os.environ.get("SLURM_CPUS_ON_NODE"))
+        if cpus is None:
+            cpt = _parse_slurm_int(os.environ.get("SLURM_CPUS_PER_TASK"))
+            tpn = _parse_slurm_int(os.environ.get("SLURM_NTASKS_PER_NODE"))
+            if cpt is not None and tpn is not None:
+                cpus = cpt * tpn
+        if cpus is not None and cpus > 0:
+            return per_cpu * cpus
+    return None
+
+
 def _meminfo_gb(field: str, *, proc: str = '/proc',
                 cgroup_root: str = '/sys/fs/cgroup') -> float | None:
     """``MemTotal`` or ``MemAvailable`` in GB (1e9 B), capped by this process's
-    memory cgroups, or None if ``/proc/meminfo`` is unreadable.
+    memory cgroups and SLURM memory limits, or None if ``/proc/meminfo`` is unreadable.
 
-    A batch job's cgroup can hold far less than the node, and its OOM killer
-    acts on the cgroup.  ``MemTotal`` is capped by every enclosing cgroup's
-    limit and ``MemAvailable`` by its limit minus its usage, page cache it can
-    reclaim (``inactive_file``) not counted as usage: cgroup v2
-    ``memory.max``/``memory.current``, v1
+    A batch job's cgroup or SLURM allocation can hold far less than the node, and its
+    OOM killer acts on that limit.  ``MemTotal`` is capped by every enclosing cgroup's
+    limit and ``SLURM_MEM_PER_NODE`` / ``SLURM_MEM_PER_CPU``; ``MemAvailable`` by its
+    limit minus usage, page cache it can reclaim (``inactive_file``) not counted as
+    usage: cgroup v2 ``memory.max``/``memory.current``, v1
     ``memory.limit_in_bytes``/``memory.usage_in_bytes``.
     """
     value = None
@@ -114,6 +166,9 @@ def _meminfo_gb(field: str, *, proc: str = '/proc',
     if value is None:
         return None
     cap = float(value)
+    slurm_cap = slurm_mem_limit_bytes()
+    if slurm_cap is not None and slurm_cap > 0:
+        cap = min(cap, float(slurm_cap))
     for row in groups:
         if len(row) != 3:
             continue
@@ -149,6 +204,11 @@ def _meminfo_gb(field: str, *, proc: str = '/proc',
     return cap / 1e9
 
 
+def get_host_memory_total_gb() -> float | None:
+    """This node's effective ``MemTotal`` in GB (1e9 B), capped by cgroup and SLURM limits."""
+    return _meminfo_gb('MemTotal')
+
+
 def get_host_memory_available_gb() -> float | None:
     """This node's ``MemAvailable`` in GB (1e9 B), or None if unreadable.
 
@@ -156,6 +216,48 @@ def get_host_memory_available_gb() -> float | None:
     divides it among them.
     """
     return _meminfo_gb('MemAvailable')
+
+
+def local_ranks_per_node() -> int | None:
+    """Best-effort local rank count sharing this node (purely local, zero collectives)."""
+    for key in (
+        "SLURM_NTASKS_PER_NODE",
+        "OMPI_COMM_WORLD_LOCAL_SIZE",
+        "PMI_LOCAL_SIZE",
+        "MPI_LOCALNRANKS",
+        "PALS_LOCAL_SIZE",
+    ):
+        val = _parse_slurm_int(os.environ.get(key))
+        if val is not None:
+            return val
+    try:
+        import jax
+        if int(jax.process_count()) == 1:
+            n_loc = int(jax.local_device_count())
+            return n_loc if n_loc > 0 else 1
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def detect_host_ram_budget(
+    ranks_per_node: int | None = None,
+    *,
+    fraction: float = 0.8,
+) -> tuple[float | None, float | None, int | None]:
+    """Detect ``(per_rank_budget_bytes, node_total_bytes, ranks_per_node)`` locally.
+
+    Respects ``SLURM_MEM_PER_NODE`` / ``SLURM_MEM_PER_CPU``, cgroup v1/v2 limits,
+    and ``/proc/meminfo``.  Purely local (zero collectives, safe before Stage 1).
+    """
+    total_gb = get_host_memory_total_gb()
+    if total_gb is None or total_gb <= 0.0:
+        return None, None, ranks_per_node
+    node_bytes = float(total_gb) * 1e9
+    rpn = int(ranks_per_node) if (ranks_per_node is not None and int(ranks_per_node) > 0) else local_ranks_per_node()
+    if rpn is None or rpn <= 0:
+        return None, node_bytes, None
+    return float(fraction) * node_bytes / float(rpn), node_bytes, int(rpn)
 
 
 _NODE_PROCESS_COUNT_CACHE: dict[tuple[int, int, str], int] = {}
@@ -194,5 +296,8 @@ def host_bytes_per_process(fraction: float = 0.9) -> float:
     return minimum_process_budget_gb(min(local_gb, 1e12)) * 1e9
 
 
-__all__ = ["device_budget_bytes", "get_host_memory_available_gb", "host_bytes_per_process",
-           "minimum_process_budget_gb", "resolve_device_budget_gb", "shared_device_room"]
+__all__ = ["detect_host_ram_budget", "device_budget_bytes",
+           "get_host_memory_available_gb", "get_host_memory_total_gb",
+           "host_bytes_per_process", "local_ranks_per_node",
+           "minimum_process_budget_gb", "resolve_device_budget_gb",
+           "shared_device_room", "slurm_mem_limit_bytes"]

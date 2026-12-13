@@ -77,8 +77,9 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert p73_notrs.min_square_p == 16
     assert p73_notrs.peak_bytes <= 63.4e9
     by73_nt = {s.name: s for s in p73_notrs.stages}
-    # Wave 27: broken-TRS 73k upgrades from face K-slab fallback to 2D (3x2) sub-tile axis host poles (57.25 GB).
-    assert "host poles" in by73_nt["4. Self-energy Sigma"].bottleneck
+    # Wave 27: broken-TRS 73k upgrades from face K-slab fallback to 2D (3x2) sub-tile axis poles (57.25 GB).
+    # Wave 28B: broken-TRS 73k (2.5625*QM = 68.7 GB > 42.2 GB host_share) auto-engages DiskPoleSource ("disk poles").
+    assert "disk poles" in by73_nt["4. Self-energy Sigma"].bottleneck
     assert "sub-tiles" in by73_nt["4. Self-energy Sigma"].bottleneck
     assert by73_nt["4. Self-energy Sigma"].scaling == "O(1)"
 

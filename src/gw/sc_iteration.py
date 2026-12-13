@@ -4260,38 +4260,46 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         False if not _fresh_screening else
         ("keep_static" if _keep_static_w else True)
     )
-    sigma_result = compute_sigma_xc(
-        inputs.config.compute_mode,
-        consume_screening=_consume_screening,
-        occupation_state=metal_occ_state,
-        wfns=wfns_qp, V_q=_v_for_sigma, W_by_role=W_by_role,
-        wfns_transverse=wfns_transverse_qp,
-        bispinor_v_q_path=inputs.bispinor_v_q_path, mu_bases=inputs.mu_bases,
-        # FULL-BZ E, for the same reason as hartree_basis_rotation above:
-        # every operand compute_sigma_xc sees is on the full BZ.
-        e_qp_ev=np.asarray(E_read_full) * RYD_TO_EV,
-        static_head_terms=iteration_static_head_terms,
-        head_resolver=inputs.head_resolver,
-        quad=inputs.quad,
-        config=sigma_config, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
-        sym=inputs.sym, wfn=inputs.wfn,
-        band_slices=inputs.band_slices,
-        input_dir=inputs.input_dir,
-        # The stored/gspace V_H lives in the DFT basis; this is the U that
-        # takes it into the basis ``wfns_qp`` is expressed in.
-        # FULL-BZ U: everything compute_sigma_xc touches -- wfns_qp, the
-        # resolved external V_H, every Sigma channel -- is on the full BZ.
-        # The IBZ U_qp would mismatch resolve_external_hartree's k axis
-        # (measured: einsum 'k' 10 vs 16).  Selection to the IBZ happens
-        # once, below, after this returns.
-        hartree_basis_rotation=U_full,
-        omit_v_h=exact_hartree_dft is not None,
-        iteration_head=iteration_head,
-        material_class=inputs.material_class,
-        write_sigma_omega_h5=False,
-        fixed_quadrature_session=inputs.fixed_quadrature_session,
-        print_fn=inputs.print_fn,
-    )
+    try:
+        sigma_result = compute_sigma_xc(
+            inputs.config.compute_mode,
+            consume_screening=_consume_screening,
+            occupation_state=metal_occ_state,
+            wfns=wfns_qp, V_q=_v_for_sigma, W_by_role=W_by_role,
+            wfns_transverse=wfns_transverse_qp,
+            bispinor_v_q_path=inputs.bispinor_v_q_path, mu_bases=inputs.mu_bases,
+            # FULL-BZ E, for the same reason as hartree_basis_rotation above:
+            # every operand compute_sigma_xc sees is on the full BZ.
+            e_qp_ev=np.asarray(E_read_full) * RYD_TO_EV,
+            static_head_terms=iteration_static_head_terms,
+            head_resolver=inputs.head_resolver,
+            quad=inputs.quad,
+            config=sigma_config, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
+            sym=inputs.sym, wfn=inputs.wfn,
+            band_slices=inputs.band_slices,
+            input_dir=inputs.input_dir,
+            # The stored/gspace V_H lives in the DFT basis; this is the U that
+            # takes it into the basis ``wfns_qp`` is expressed in.
+            # FULL-BZ U: everything compute_sigma_xc touches -- wfns_qp, the
+            # resolved external V_H, every Sigma channel -- is on the full BZ.
+            # The IBZ U_qp would mismatch resolve_external_hartree's k axis
+            # (measured: einsum 'k' 10 vs 16).  Selection to the IBZ happens
+            # once, below, after this returns.
+            hartree_basis_rotation=U_full,
+            omit_v_h=exact_hartree_dft is not None,
+            iteration_head=iteration_head,
+            material_class=inputs.material_class,
+            write_sigma_omega_h5=False,
+            fixed_quadrature_session=inputs.fixed_quadrature_session,
+            print_fn=inputs.print_fn,
+        )
+    except BaseException:
+        if _fresh_screening and isinstance(W_by_role, dict):
+            _ppm_sc = W_by_role.get("ppm_prefitted")
+            _st_sc = getattr(_ppm_sc, "disk_pole_store", None) if _ppm_sc is not None else None
+            if _st_sc is not None and hasattr(_st_sc, "release"):
+                _st_sc.release(unlink=True)
+        raise
     # The W model's held pole-column extent or CT span width grew this map (a
     # live Kmax or retained rank past it): say so, as the window plan says
     # its extensions.

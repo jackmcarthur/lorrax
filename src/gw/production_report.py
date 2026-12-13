@@ -1517,17 +1517,25 @@ def _rank_peaks(row, key):
 
 
 def _peak_reader(rows):
-    """``(peak_of, n_ranks, host_run)`` for the timing records ``rows``.
+    """``(peak_of, host_of, n_ranks, host_run)`` for the timing records ``rows``.
 
     ``peak_of(band)`` is every rank's pool high-water over the timing nodes the
     stage row owns (bytes, NaN where unmeasured; ``None`` when no node was) and
-    the path of the node that set it.  ``host_run`` is every rank's resident
+    the path of the node that set it.  ``host_of(band)`` is every rank's measured
+    per-stage host RSS peak over those nodes (preferring ``host_peak``/``host_peak_ranks``,
+    falling back to ``host``/``host_ranks``).  ``host_run`` is every rank's resident
     high-water over the run (bytes), or ``None`` when no host mark was read.
     """
     paths = [tuple(r.get("path", (r["name"],))) for r in rows]
     selfs = [_rank_peaks(r, "peak_self") for r in rows]
     hosts = [_rank_peaks(r, "host") for r in rows]
-    n_ranks = max([1] + [len(v) for v in selfs + hosts])
+    host_peaks = [
+        _rank_peaks(r, "host_peak")
+        if (r.get("host_peak_ranks") is not None or r.get("host_peak") is not None)
+        else _rank_peaks(r, "host")
+        for r in rows
+    ]
+    n_ranks = max([1] + [len(v) for v in selfs + hosts + host_peaks])
     pad = lambda v: v if len(v) == n_ranks else np.full(n_ranks, np.nan)
 
     def peak_of(band):
@@ -1540,9 +1548,20 @@ def _peak_reader(rows):
                            for col in stack.T])
         return peak, owned[int(np.nanargmax(np.nanmax(stack, axis=1)))][0]
 
+    def host_of(band):
+        owned = [(p, pad(v)) for p, v in zip(paths, host_peaks) if band.owns(p)]
+        owned = [(p, v) for p, v in owned if np.any(np.isfinite(v))]
+        if not owned:
+            return None
+        stack = np.asarray([v for _, v in owned])
+        return np.asarray([np.nanmax(col) if np.any(np.isfinite(col)) else np.nan
+                           for col in stack.T])
+
     marks = [pad(v) for v in hosts if np.any(np.isfinite(v))]
+    if not marks:
+        marks = [pad(v) for v in host_peaks if np.any(np.isfinite(v))]
     host_run = np.nanmax(np.asarray(marks), axis=0) if marks else None
-    return peak_of, n_ranks, host_run
+    return peak_of, host_of, n_ranks, host_run
 
 
 #: The stage each timing row belongs to, by its label (first match wins); a row
@@ -1978,6 +1997,18 @@ class GWProductionReport(ProductionReport):
                 n_pole_est = max(1, int(round(frac * n_mu)))
         elif mode_str == "mpa":
             n_pole_est = int(getattr(getattr(config, "mpa", None), "n_poles", 0) or 0)
+        _host_node_tot = None
+        _ranks_per_node = None
+        if str(platform).upper() != "CPU":
+            import jax as _jax
+            import os as _os
+            _on_live_host = (
+                _jax.default_backend() != "cpu"
+                or any(_os.environ.get(k) for k in ("SLURM_JOB_ID", "SLURM_MEM_PER_NODE", "SLURM_MEM_PER_CPU"))
+            )
+            if _on_live_host:
+                from common.gpu_utils import detect_host_ram_budget
+                _, _host_node_tot, _ranks_per_node = detect_host_ram_budget()
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -1992,6 +2023,8 @@ class GWProductionReport(ProductionReport):
             n_pole=n_pole_est, persist_w0=persist_w0,
             include_hartree=include_hartree, self_consistent=is_sc,
             write_zeta_file=write_zeta, restart=restart,
+            ranks_per_node=_ranks_per_node,
+            host_node_total_bytes=_host_node_tot,
         )
         self.memory_plan(plan)
         planned = [
@@ -2691,34 +2724,46 @@ class GWProductionReport(ProductionReport):
             if len(sigma_sub) >= 2:
                 extra_children["Self-energy"] = sigma_sub
         # The table: each stage row is the sum of its parts, its device column
-        # the largest pool high-water over the timing nodes the rows own.
-        peak_of, n_ranks, host_run = _peak_reader(rows)
-        table, leaves = [], []
+        # the largest pool high-water and its host column the measured host RSS peak.
+        peak_of, host_of, n_ranks, host_run = _peak_reader(rows)
+        table, leaves, host_leaves = [], [], []
         for parent, children in _group_stages(stages):
             parts = []
             for name, band in children:
                 peak, _setter = peak_of(band)
+                hpeak = host_of(band)
                 row_depth = 1 if parent else 0
-                row = TimingRow(name, float(band), row_depth,
-                                float(np.nanmax(peak)) / 1e9
-                                if peak is not None else None)
+                row = TimingRow(
+                    name, float(band), row_depth,
+                    float(np.nanmax(peak)) / 1e9 if peak is not None else None,
+                    float(np.nanmax(hpeak)) / 1e9 if hpeak is not None else None,
+                )
                 parts.append(row)
                 if row.device_gb is not None:
                     leaves.append(row)
+                if row.host_gb is not None:
+                    host_leaves.append(row)
                 for sub_name, sub_band in extra_children.get(name, ()):
                     sub_peak, _ = peak_of(sub_band)
+                    sub_hpeak = host_of(sub_band)
                     parts.append(TimingRow(
                         sub_name, float(sub_band), row_depth + 1,
-                        float(np.nanmax(sub_peak)) / 1e9
-                        if sub_peak is not None else None))
+                        float(np.nanmax(sub_peak)) / 1e9 if sub_peak is not None else None,
+                        float(np.nanmax(sub_hpeak)) / 1e9 if sub_hpeak is not None else None,
+                    ))
             if parent:
                 gbs = [row.device_gb for row in parts
                        if row.depth == 1 and row.device_gb is not None]
+                hgbs = [row.host_gb for row in parts
+                        if row.depth == 1 and row.host_gb is not None]
                 table.append(TimingRow(
                     parent, sum(row.seconds for row in parts if row.depth == 1), 0,
-                    max(gbs) if gbs else None))
+                    max(gbs) if gbs else None,
+                    max(hgbs) if hgbs else None,
+                ))
             table += parts
         top = max(leaves, key=lambda row: row.device_gb, default=None)
+        top_host = max(host_leaves, key=lambda row: row.host_gb, default=None)
         from common.log import get_logger, record
         from lxkit import memory
         if self._verbose():
@@ -2739,7 +2784,7 @@ class GWProductionReport(ProductionReport):
                     {"label": name, "seconds": float(band)} for name, band in split]))
             log.debug("timing table", extra=record("timing.stages", wall_s=float(wall), rows=[
                 {"label": row.label, "depth": row.depth, "seconds": row.seconds,
-                 "device_gb": row.device_gb} for row in table]))
+                 "device_gb": row.device_gb, "host_gb": row.host_gb} for row in table]))
         compile_str = None
         try:
             from common.jax_compile_cache import compile_cache_stats
@@ -2752,6 +2797,10 @@ class GWProductionReport(ProductionReport):
         except Exception:                   # noqa: BLE001
             compile_str = None
         budget = memory.run().get("budget", 0.0) / 1e9
+        from common.gpu_utils import local_ranks_per_node
+        rpn_local = local_ranks_per_node()
+        if rpn_local is not None and n_ranks is not None and n_ranks > 0:
+            rpn_local = min(int(rpn_local), int(n_ranks))
         self.heading("Timing")
         self.emit_lines(timing_lines(
             table, wall=float(wall), compile=compile_str,
@@ -2760,6 +2809,8 @@ class GWProductionReport(ProductionReport):
             device_peak=(top.device_gb, top.label) if top is not None else None,
             host_peak=((float(np.nanmax(host_run)) / 1e9, float(np.nanmin(host_run)) / 1e9)
                        if host_run is not None else None),
+            host_peak_stage=(top_host.label if top_host is not None else None),
+            ranks_per_node=(rpn_local if (rpn_local and rpn_local > 1) else None),
             n_ranks=n_ranks))
         if self._verbose():
             self._stage_memory(rows, stages, wall=wall)
@@ -2786,7 +2837,7 @@ class GWProductionReport(ProductionReport):
         rises = [_rank_peaks(r, "host_rise") for r in rows]
         if not any(np.any(np.isfinite(v)) for v in selfs + hosts):
             return
-        row_peak, n_ranks, _host_run = _peak_reader(rows)
+        row_peak, row_host_peak, n_ranks, _host_run = _peak_reader(rows)
         pad = lambda v: v if len(v) == n_ranks else np.full(n_ranks, np.nan)
         gb = lambda value: (None if value is None or not np.isfinite(value)
                             else round(float(value) / 1e9, 4))
@@ -2805,14 +2856,17 @@ class GWProductionReport(ProductionReport):
         for name, band in stages:
             peak, setter = row_peak(band)
             mark, rise = row_host(band)
-            if peak is None and mark is None:
+            hpeak_arr = row_host_peak(band)
+            if peak is None and mark is None and hpeak_arr is None:
                 continue
             finite = peak is not None and np.any(np.isfinite(peak))
+            hfinite = hpeak_arr is not None and np.any(np.isfinite(hpeak_arr))
             table.append({
                 "stage": name,
                 "peak_max_gb": gb(np.nanmax(peak)) if finite else None,
                 "peak_min_gb": gb(np.nanmin(peak)) if finite else None,
                 "host_gb": gb(mark), "host_rise_gb": gb(rise),
+                "host_peak_gb": gb(np.nanmax(hpeak_arr)) if hfinite else gb(mark),
                 "set_by": " > ".join(setter[-2:])})
         log.debug("per-stage memory", extra=record(
             "memory.stages", ranks=n_ranks, rows=table,

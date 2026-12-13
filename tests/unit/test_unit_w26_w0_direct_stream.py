@@ -946,9 +946,18 @@ def test_w26_host_staging_plan_zero_w0_host_accounting():
     )
     assert plan.disk_backed_w0 is True
     assert plan.disk_backed_v is True
-    # Static peak is chi0_host only (1.0*QM, 0*QM W0_host, 0*QM V_host);
-    # probe peak is Omega+B+valid (1.5625*QM) plus retained W0_gamma + W_probe_gamma (+2*M).
-    assert plan.host_bytes == pytest.approx(1.5625 * qm + 2.0 * m)
+    # Wave 28B: 1.5625*QM + 2*M = 52.60 GB > 51.2 GB auto-engages disk_backed_poles -> 1.0*QM + 2*M!
+    assert plan.disk_backed_poles is True
+    assert plan.host_bytes == pytest.approx(1.0 * qm + 2.0 * m)
+    # With disk_backed_poles explicitly disabled: static peak 1.0*QM, probe peak 1.5625*QM + 2*M.
+    plan_ram = screening_host_staging_plan(
+        n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
+        budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
+        trs_allowed=True, persist_w0=True, persist_v=True,
+        host_budget_bytes=51.2e9, _force_disk_poles=False,
+    )
+    assert plan_ram.disk_backed_poles is False
+    assert plan_ram.host_bytes == pytest.approx(1.5625 * qm + 2.0 * m)
 
     # Small synthetic GPU deck where staged_persist would exceed dyson_t2 if not zeroed under disk_backed_w0:
     plan_small_disk = screening_host_staging_plan(

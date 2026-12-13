@@ -462,7 +462,18 @@ def test_w27g_1_eager_q0_head_wing_fold_parity_and_zero_gamma_retention(
         host_budget_bytes=51.2e9, eager_head_fold=True,
     )
     assert plan_ppm.dyson_t2_bytes == pytest.approx(5.0 * M + lu_t2 + F + ctx)
-    assert plan_ppm.host_bytes == pytest.approx(1.5625 * QM)
+    # Wave 28B: 1.5625*QM = 59.01 GB > 51.2 GB auto-engages disk_backed_poles -> 1.0*QM!
+    assert plan_ppm.disk_backed_poles is True
+    assert plan_ppm.host_bytes == pytest.approx(1.0 * QM)
+    plan_ppm_ram = screening_host_staging_plan(
+        n_mu=86910, n_q=5, ranks=16, F_bytes=F, budget_bytes=63.4e9,
+        platform="CUDA", mode=ComputeMode.GN_PPM, trs_allowed=True,
+        persist_w0=True, persist_v=True, contexts_bytes=ctx,
+        lu_ws_res_bytes=lu_t2, lu_ws_t2_bytes=lu_t2,
+        host_budget_bytes=51.2e9, eager_head_fold=True, _force_disk_poles=False,
+    )
+    assert plan_ppm_ram.disk_backed_poles is False
+    assert plan_ppm_ram.host_bytes == pytest.approx(1.5625 * QM)
 
     plan_static = screening_host_staging_plan(
         n_mu=86910, n_q=5, ranks=16, F_bytes=F, budget_bytes=63.4e9,
@@ -804,8 +815,15 @@ def test_w27g_6_memory_plan_80ry_p16_fits_under_63_4gb_and_mode_sync():
     assert plan.peak_bytes < 63.4e9, f"80 Ry P=16 peak {plan.peak_bytes/1e9:.2f} GB >= 63.4 GB"
     assert plan.min_square_p == 16
     assert "F vacated" in plan.stages[1].bottleneck
-    # Eager head fold removes -2*M from host peak: host_peak = HOST_BASE(9.0G) + 1.5625*QM!
-    assert plan.host_peak_bytes == pytest.approx(9.0e9 + 1.5625 * QM, rel=1e-3)
+    # Wave 28B DiskPoleSource auto-engages (59.01 GB > 42.20 GB host_share), dropping
+    # Stage 3 Screening from 68.01 GB to 46.77 GB and Stage 4 Sigma from 68.01 GB to 9.00 GB!
+    assert "DiskPoleSource" in plan.host_policies
+    assert plan.stages[2].host_peak_bytes == pytest.approx(9.0e9 + QM, rel=1e-3)
+    assert plan.stages[3].host_peak_bytes == pytest.approx(9.0e9, rel=1e-3)
+    # On restart=True (Stage 2 GW), overall Host peak is <= 47 GB/rank (188 GB/node)!
+    plan_restart = build_gw_memory_plan(**base80, restart=True, host_budget_bytes=None)
+    assert plan_restart.host_peak_bytes == pytest.approx(9.0e9 + QM, rel=1e-3)
+    assert plan_restart.host_peak_bytes < 47.0e9
 
     # When host budget comfortably accommodates +F/2 on top of Dyson host_bytes
     # (68 GB where disk_v=True/disk_w0=True leaves 68 - 59.01 = 8.99 >= F/2 = 8.70 GB),
@@ -815,17 +833,19 @@ def test_w27g_6_memory_plan_80ry_p16_fits_under_63_4gb_and_mode_sync():
     assert "F vacated" in dyson_route_wide.reason
     assert plan_wide_host.stages[2].peak_bytes < plan.stages[2].peak_bytes - 7.0e9
 
-    # Tight host budget suppresses dyson_vacate_f so host RAM is not oversubscribed.
-    plan_tight_host = build_gw_memory_plan(**base80, host_budget_bytes=51.2e9)
+    # Tight host budget suppresses dyson_vacate_f so host RAM is not oversubscribed
+    # (with DiskPoleSource, dyson_host_live = QM = 37.77 GB, so 42.0 GB < 37.77 + 8.71 = 46.48 GB).
+    plan_tight_host = build_gw_memory_plan(**base80, host_budget_bytes=42.0e9)
     dyson_route_tight = [r for r in plan_tight_host.routes if "sample_dyson" in r.op][0]
     assert "F vacated" not in dyson_route_tight.reason
 
     # QSGW parity: Stage 1 keeps V(q) host-staged (GPU = F, not QM + F), while
-    # host_peak_bytes accounts for retained V_host (+QM).
+    # host_peak_bytes accounts for retained V_host (+QM) alongside Screening chi0 (2*QM).
     plan_qsgw = build_gw_memory_plan(**base80, self_consistent=True, host_budget_bytes=None)
     assert plan_qsgw.stages[0].peak_bytes == pytest.approx(F, rel=1e-3)
     assert "V(q) host-staged" in plan_qsgw.stages[0].bottleneck
-    assert plan_qsgw.host_peak_bytes >= plan.host_peak_bytes + 0.99 * QM
+    assert plan_qsgw.host_peak_bytes == pytest.approx(9.0e9 + 2.0 * QM, rel=1e-3)
+    assert plan_qsgw.host_peak_bytes > plan.host_peak_bytes + 0.5 * QM
     assert plan_qsgw.peak_bytes < 63.4e9
     assert plan_qsgw.min_square_p == 16
 

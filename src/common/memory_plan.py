@@ -59,13 +59,14 @@ def fmt_headroom_gb(headroom_bytes: float) -> str:
 
 @dataclass(frozen=True)
 class StageEstimate:
-    """Analytic per-rank device peak for one driver stage."""
+    """Analytic per-rank device (and optional host) peak for one driver stage."""
 
     name: str
     peak_bytes: float
     scaling: str
     bottleneck: str
     note: str = ""
+    host_peak_bytes: float | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,13 @@ class MemoryPlan:
     routes: tuple[RouteEstimate, ...] = ()
     min_square_p: int | None = None
     host_peak_bytes: float | None = None
+    host_budget_bytes: float | None = None
+    host_node_total_bytes: float | None = None
+    ranks_per_node: int | None = None
+    host_peak_stage: str | None = None
+    host_policies: tuple[str, ...] = ()
     scratch_disk_bytes: float | None = None
+    disk_poles_bytes: float | None = None
     tile_bytes: float = DEFAULT_TILE_BYTES
 
     @property
@@ -118,7 +125,7 @@ class MemoryPlan:
     def to_record(self) -> dict:
         """Structured DEBUG record payload."""
         ps = self.peak_stage
-        return {
+        rec = {
             "driver": self.driver,
             "budget_gb": round(self.budget_bytes / GB, 3),
             "limit_gb": round(self.limit_bytes / GB, 3),
@@ -131,11 +138,32 @@ class MemoryPlan:
             "pct_budget": round(100.0 * self.peak_fraction, 1),
             "min_square_p": self.min_square_p,
             "stages": [
-                {"name": s.name, "peak_gb": round(s.peak_bytes / GB, 3),
-                 "scaling": s.scaling, "bottleneck": s.bottleneck}
+                {
+                    "name": s.name,
+                    "peak_gb": round(s.peak_bytes / GB, 3),
+                    "scaling": s.scaling,
+                    "bottleneck": s.bottleneck,
+                    **(
+                        {"host_peak_gb": round(float(s.host_peak_bytes) / GB, 3)}
+                        if s.host_peak_bytes is not None else {}
+                    ),
+                }
                 for s in self.stages
             ],
         }
+        if self.host_peak_bytes is not None:
+            rec["host_peak_gb"] = round(float(self.host_peak_bytes) / GB, 3)
+        if self.host_budget_bytes is not None:
+            rec["host_budget_gb"] = round(float(self.host_budget_bytes) / GB, 3)
+        if self.host_node_total_bytes is not None:
+            rec["host_node_total_gb"] = round(float(self.host_node_total_bytes) / GB, 3)
+        if self.ranks_per_node is not None:
+            rec["ranks_per_node"] = int(self.ranks_per_node)
+        if self.host_peak_stage:
+            rec["host_peak_stage"] = self.host_peak_stage
+        if self.host_policies:
+            rec["host_policies"] = list(self.host_policies)
+        return rec
 
 
 def device_memory_limits(
@@ -292,13 +320,53 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             f"{r.op.split(' ', 1)[0]}: {r.route}" for r in plan.routes
         )
         rows.append(("dense LA routes", route_summary))
-    if plan.host_peak_bytes and plan.host_peak_bytes >= 0.5 * GB:
-        rows.append(("host peak est.", f"{fmt_gb(plan.host_peak_bytes)}/rank"))
+    if (not is_cpu_plan) and plan.host_peak_bytes and plan.host_peak_bytes >= 0.5 * GB:
+        hp = float(plan.host_peak_bytes)
+        rpn = int(plan.ranks_per_node) if (plan.ranks_per_node and int(plan.ranks_per_node) > 0) else None
+        node_tot = float(plan.host_node_total_bytes) if (plan.host_node_total_bytes and plan.host_node_total_bytes > 0.0) else None
+        h_stage = plan.host_peak_stage
+        if not h_stage:
+            h_stages = [s for s in plan.stages if s.host_peak_bytes is not None]
+            if h_stages:
+                h_stage = _short_stage(max(h_stages, key=lambda s: float(s.host_peak_bytes)).name)
+        hp_val = f"{fmt_gb(hp)}/rank"
+        if rpn is not None and node_tot is not None:
+            node_hp = hp * float(rpn)
+            node_pct = 100.0 * node_hp / node_tot
+            hp_val += f" ({node_hp / GB:.1f}/{node_tot / GB:.0f} GB node, {node_pct:.0f}%)"
+        elif plan.host_budget_bytes and plan.host_budget_bytes > 0.0:
+            hb_pct = 100.0 * hp / float(plan.host_budget_bytes)
+            hp_val += f" ({hb_pct:.0f}% of {fmt_gb(plan.host_budget_bytes)} budget)"
+        if h_stage:
+            # Keep non-verbose host peak est. to a single line (<= 70 chars).
+            st_short = h_stage.split(" ", 1)[0] if (not verbose and len(hp_val) + len(h_stage) + 4 > 54) else h_stage
+            hp_val += f" in {st_short}"
+        if plan.host_policies:
+            if verbose:
+                hp_val += f" [{', '.join(plan.host_policies)}]"
+            else:
+                lead_pol = plan.host_policies[0]
+                if len(hp_val) + len(lead_pol) + 3 <= 70:
+                    hp_val += f" [{lead_pol}]"
+        rows.append(("host peak est.", hp_val))
+        if verbose and plan.host_budget_bytes and plan.host_budget_bytes > 0.0:
+            hb_txt = f"{fmt_gb(plan.host_budget_bytes)}/rank"
+            if rpn is not None and node_tot is not None:
+                hb_txt += f" ({fmt_gb(node_tot)} node / {rpn} ranks)"
+            if plan.host_policies:
+                hb_txt += f"; active: {', '.join(plan.host_policies)}"
+            rows.append(("host budget", hb_txt))
     if plan.scratch_disk_bytes and plan.scratch_disk_bytes >= 0.5 * GB:
         per_r = float(plan.scratch_disk_bytes) / max(1, ranks)
         rows.append((
             "scratch disk",
             f"~{fmt_gb(plan.scratch_disk_bytes)} total ({fmt_gb(per_r)}/rank, streamed chi0/W bank)",
+        ))
+    elif verbose and plan.disk_poles_bytes and plan.disk_poles_bytes >= 0.5 * GB:
+        per_r = float(plan.disk_poles_bytes) / max(1, ranks)
+        rows.append((
+            "scratch disk",
+            f"~{fmt_gb(plan.disk_poles_bytes)} total ({fmt_gb(per_r)}/rank, DiskPoleSource scratch)",
         ))
 
     lines: list[str] = []
@@ -309,22 +377,45 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
 
     if plan.stages:
         lines.append("")
-        stage_table = [
-            (
-                s.name[:24],
-                fmt_gb(s.peak_bytes),
-                f"{100.0 * s.peak_bytes / budget:.0f}%" if budget > 0 else "-",
-                fmt_headroom_gb(budget - s.peak_bytes) if budget > 0 else "-",
-                s.bottleneck[:34],
-            )
-            for s in plan.stages
-        ]
-        lines.extend(blocks.table_lines(
-            ("Stage", "Est Peak", "% Budget", "Headroom", "Main Allocation"),
-            stage_table,
-            widths=(24, 9, 8, 10, 34),
-            align="lrrrl",
-        ))
+        show_host_col = (
+            (not is_cpu_plan)
+            and any(s.host_peak_bytes is not None for s in plan.stages)
+        )
+        if show_host_col:
+            stage_table = [
+                (
+                    s.name[:22],
+                    fmt_gb(s.peak_bytes),
+                    f"{100.0 * s.peak_bytes / budget:.0f}%" if budget > 0 else "-",
+                    fmt_headroom_gb(budget - s.peak_bytes) if budget > 0 else "-",
+                    fmt_gb(s.host_peak_bytes) if s.host_peak_bytes is not None else "-",
+                    s.bottleneck[:27],
+                )
+                for s in plan.stages
+            ]
+            lines.extend(blocks.table_lines(
+                ("Stage", "Est Peak", "% Budget", "Headroom", "Host Est", "Main Allocation"),
+                stage_table,
+                widths=(22, 9, 8, 10, 9, 27),
+                align="lrrrrl",
+            ))
+        else:
+            stage_table = [
+                (
+                    s.name[:24],
+                    fmt_gb(s.peak_bytes),
+                    f"{100.0 * s.peak_bytes / budget:.0f}%" if budget > 0 else "-",
+                    fmt_headroom_gb(budget - s.peak_bytes) if budget > 0 else "-",
+                    s.bottleneck[:34],
+                )
+                for s in plan.stages
+            ]
+            lines.extend(blocks.table_lines(
+                ("Stage", "Est Peak", "% Budget", "Headroom", "Main Allocation"),
+                stage_table,
+                widths=(24, 9, 8, 10, 34),
+                align="lrrrl",
+            ))
 
     if not verbose:
         return lines
@@ -403,6 +494,62 @@ def memory_plan_warning(plan: MemoryPlan) -> blocks.Message | None:
     return None
 
 
+def memory_plan_host_warning(plan: MemoryPlan) -> blocks.Message | None:
+    """Upfront Host/CPU RAM bottleneck warning emitted inside ``MEMORY PLAN`` when >= 85% node RAM."""
+    if str(plan.backend).upper() == "CPU":
+        return None
+    if plan.host_peak_bytes is None or float(plan.host_peak_bytes) <= 0.0:
+        return None
+    hp = float(plan.host_peak_bytes)
+    rpn = int(plan.ranks_per_node) if (plan.ranks_per_node and int(plan.ranks_per_node) > 0) else None
+    node_tot = (
+        float(plan.host_node_total_bytes)
+        if (plan.host_node_total_bytes is not None and float(plan.host_node_total_bytes) > 0.0)
+        else None
+    )
+    if rpn is not None and node_tot is not None:
+        avail_per_rank = node_tot / float(rpn)
+        node_hp = hp * float(rpn)
+        pct = 100.0 * hp / avail_per_rank
+        node_str = f" ({fmt_gb(node_hp)} / {fmt_gb(node_tot)} node)"
+        needs_str = f"< 85% of {fmt_gb(node_tot)} node RAM ({fmt_gb(avail_per_rank)}/rank)"
+    elif plan.host_budget_bytes is not None and float(plan.host_budget_bytes) > 0.0:
+        avail_per_rank = float(plan.host_budget_bytes) / 0.8
+        pct = 100.0 * hp / avail_per_rank
+        node_str = ""
+        needs_str = f"< 85% of {fmt_gb(avail_per_rank)}/rank node RAM"
+    else:
+        return None
+    if pct < 85.0:
+        return None
+    stage = plan.host_peak_stage or _short_stage(plan.peak_stage.name)
+    has_disk_poles = "DiskPoleSource" in tuple(plan.host_policies or ())
+    fix_str = (
+        "run on more nodes (larger square mesh P) or a larger-RAM node"
+        if has_disk_poles else
+        "enable LORRAX_DISK_POLES=1 (DiskPoleSource), or run on more nodes / a larger-RAM node"
+    )
+    if hp > avail_per_rank:
+        return blocks.Message(
+            "WARNING",
+            "estimated_host_memory_over_node",
+            f"estimated Host RAM exceeds available node RAM ({pct:.0f}%)",
+            found=("estimated host peak", f"{fmt_gb(hp)}/rank{node_str} in {stage}"),
+            needs=f"<= {fmt_gb(avail_per_rank)}/rank available node RAM",
+            fix=fix_str,
+            stage="setup",
+        )
+    return blocks.Message(
+        "WARNING",
+        "estimated_host_memory_near_node",
+        f"estimated Host RAM reaches {pct:.0f}% of available node RAM",
+        found=("estimated host peak", f"{fmt_gb(hp)}/rank{node_str} in {stage}"),
+        needs=needs_str,
+        fix=fix_str,
+        stage="setup",
+    )
+
+
 # ── Per-driver pure MemoryPlan builders ──────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -414,6 +561,9 @@ class _GWStageModel:
     host_extra: float
     host_bytes: float
     inventory: tuple[tuple[str, tuple[tuple[str, object], ...]], ...] = ()
+    host_peak_stage: str | None = None
+    host_policies: tuple[str, ...] = ()
+    disk_poles_bytes: float = 0.0
 
 
 def _evaluate_gw_stage_model(
@@ -612,8 +762,10 @@ def _evaluate_gw_stage_model(
     coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
 
     host_extra = 0.0
+    s2_host_extra = 0.0
     b_host_staged = False
     v_host_staged = False
+    z_plan = None
     if restart:
         v_host_staged = bool(
             (not is_cpu)
@@ -629,6 +781,7 @@ def _evaluate_gw_stage_model(
             # 1-q strip-chunked V_q load directly into QHostSpill (0 monolithic QM GPU alloc).
             s2_bytes = F + 1.0 * M + bisp_extra_f + bisp_extra_v
             s2_tensor = "restart V(q) (1-q host) + psi(mu) load"
+            s2_host_extra = max(s2_host_extra, QM)
             host_extra = max(host_extra, QM)
         else:
             s2_bytes = QM + F + bisp_extra_f + bisp_extra_v
@@ -667,6 +820,7 @@ def _evaluate_gw_stage_model(
                 + float(getattr(z_plan, "psi_host_bytes", 0.0))
                 + b_host_b
             )
+            s2_host_extra = max(s2_host_extra, z_stage_host)
             host_extra = max(host_extra, z_stage_host)
             b_host_note = ", B host" if b_host_staged else ""
             if z_plan.source == "resident":
@@ -770,13 +924,17 @@ def _evaluate_gw_stage_model(
                     else "zeta B eigh (dist 1-q)"
                 )
             if fac_dist_1q_host:
+                s2_host_extra = max(s2_host_extra, QM)
                 host_extra = max(host_extra, QM)
         if not is_cpu:
             if psi_cct_spill:
+                s2_host_extra = max(s2_host_extra, psi_dev)
                 host_extra = max(host_extra, psi_dev)
             if b_will_host:
+                s2_host_extra = max(s2_host_extra, eigh_host_live)
                 host_extra = max(host_extra, eigh_host_live)
             if fac_vacate_f:
+                s2_host_extra = max(s2_host_extra, eigh_host_live + 0.5 * F)
                 host_extra = max(host_extra, eigh_host_live + 0.5 * F)
 
         vq_base, vq_1q_host = inv.vq_1q_route(
@@ -801,8 +959,10 @@ def _evaluate_gw_stage_model(
             vq_b = max(0.0, vq_b - F)
         if not is_cpu:
             if vq_1q_host:
+                s2_host_extra = max(s2_host_extra, vq_host_live)
                 host_extra = max(host_extra, vq_host_live)
             if vq_vacate_f:
+                s2_host_extra = max(s2_host_extra, vq_host_live + 0.5 * F)
                 host_extra = max(host_extra, vq_host_live + 0.5 * F)
         if vq_vacate_f:
             vq_lbl = (
@@ -898,12 +1058,24 @@ def _evaluate_gw_stage_model(
         else (f"2*psi(npar={n_par},b,mu)/P (V(q) host-staged)" if s1_bytes < res_s1_bytes
               else f"2*psi(npar={n_par},b,mu)/P + V(q)")
     )
+    s1_host_extra = (
+        QM if (not is_cpu and (v_host_staged or (is_sc and scr_host_staged))) else 0.0
+    )
+    if not is_cpu:
+        host_extra = max(host_extra, s1_host_extra)
     room = max(0.0, budget - res_s1_bytes)
     stages: list[StageEstimate] = [
-        StageEstimate("1. Resident psi & V(q)", s1_bytes, s1_scale, s1_tensor),
-        StageEstimate("2. ISDF zeta & V(q)", s2_bytes, s2_scale, s2_tensor),
+        StageEstimate(
+            "1. Resident psi & V(q)", s1_bytes, s1_scale, s1_tensor,
+            host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + s1_host_extra)),
+        ),
+        StageEstimate(
+            "2. ISDF zeta & V(q)", s2_bytes, s2_scale, s2_tensor,
+            host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + s2_host_extra)),
+        ),
     ]
     routes: list[RouteEstimate] = []
+    s3_host_extra = 0.0
 
     if mode != "x_only":
         routes.append(RouteEstimate(
@@ -966,6 +1138,10 @@ def _evaluate_gw_stage_model(
         )
         dyson_t2_raw = (float(scr_plan.dyson_t2_bytes) + bisp_extra_v) if scr_plan is not None else 0.0
         dyson_host_live = float(scr_plan.host_bytes) if scr_plan is not None else 0.0
+        # When Dyson already fits GPU budget without vacating F, gate F vacation by dynamic
+        # host_share (budget minus HOST_BASE) so we do not push total Host RAM past 80% node share.
+        # When Dyson would hard-OOM GPU (> budget), allow up to vacate_host_cap (matching eigh).
+        dyson_vacate_cap = vacate_host_cap if (dyson_t2_raw > budget) else host_share
         dyson_vacate_f = (
             scr_host_staged
             and (not dyson_local_ok)
@@ -976,7 +1152,7 @@ def _evaluate_gw_stage_model(
                 budget_bytes=budget,
                 platform=plat_u,
                 mesh_shape=(px, py),
-                host_avail_bytes=vacate_host_cap,
+                host_avail_bytes=dyson_vacate_cap,
                 pending_host_growth_bytes=dyson_host_live,
             )
         )
@@ -989,11 +1165,13 @@ def _evaluate_gw_stage_model(
                 w_dyson_b = max(0.0, dyson_t2_raw - F)
                 w_dyson_lbl = "1-q host Dyson T2 (F vacated)"
                 dyson_reason = "host-staged T2 (1-q, F vacated)"
+                s3_host_extra = max(s3_host_extra, dyson_host_live + 0.5 * F)
                 host_extra = max(host_extra, dyson_host_live + 0.5 * F)
             else:
                 w_dyson_b = dyson_t2_raw
                 w_dyson_lbl = "1-q host Dyson T2 + LU+ctx"
                 dyson_reason = "host-staged T2 (1-q)"
+                s3_host_extra = max(s3_host_extra, dyson_host_live)
             w_dyson_scale = "O(1)"
             dyson_route = "distributed-face"
         elif dyson_local_ok or lu_ws is None:
@@ -1035,7 +1213,12 @@ def _evaluate_gw_stage_model(
             ),
             key=lambda row: row[0],
         )
-        stages.append(StageEstimate("3. Screening chi0 & W", s3_bytes, s3_scale, s3_tensor))
+        if scr_host_staged and not is_cpu:
+            s3_host_extra = max(s3_host_extra, float(scr_plan.host_bytes))
+        stages.append(StageEstimate(
+            "3. Screening chi0 & W", s3_bytes, s3_scale, s3_tensor,
+            host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + s3_host_extra)),
+        ))
         routes.append(RouteEstimate(
             "sample_dyson (LU)", f"({nq},{mu_eff},{mu_eff})", dyson_local_ws, dyson_route, dyson_reason
         ))
@@ -1112,7 +1295,10 @@ def _evaluate_gw_stage_model(
                     "linalg=distributed" if layout == "distributed"
                     else f"ws {fmt_gb(ritz_local_ws)} > room"
                 )
-            stages.append(StageEstimate("4. Pole fit W(q,omega)", s4_bytes, "O(1)", s4_tensor))
+            stages.append(StageEstimate(
+                "4. Pole fit W(q,omega)", s4_bytes, "O(1)", s4_tensor,
+                host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE)),
+            ))
             routes.append(RouteEstimate(
                 "gram_reduction (Ritz)", f"({nq},{r_est},{r_est})", ritz_local_ws, ritz_route, ritz_reason
             ))
@@ -1241,6 +1427,9 @@ def _evaluate_gw_stage_model(
     # sigma_pass_bytes already includes sum-band banks for axis (0 for face) + projection faces.
     max_slabs = max(1, mu // px)
 
+    disk_backed_poles = bool(scr_plan is not None and getattr(scr_plan, "disk_backed_poles", False))
+    pole_loc_tag = "disk poles" if disk_backed_poles else "host poles"
+
     def _select_tau_sweep(res_bytes: float, axis_new: float, face_new: float):
         if (res_bytes + axis_new) <= budget:
             return (
@@ -1266,8 +1455,8 @@ def _evaluate_gw_stage_model(
                     base_no_poles + sub_sig["poles_sub"],
                     sub_sig["pass_new"],
                     "O(1)",
-                    f"Sigma axis {n_m}x{n_n} sub-tiles (host poles)",
-                    f"axis {n_m}x{n_n} sub-tile + host poles [{trace}]",
+                    f"Sigma axis {n_m}x{n_n} sub-tiles ({pole_loc_tag})",
+                    f"axis {n_m}x{n_n} sub-tile + {pole_loc_tag} [{trace}]",
                     True,
                 )
         if ((not is_cpu) and is_ppm and pole_store > 0.0
@@ -1281,8 +1470,8 @@ def _evaluate_gw_stage_model(
             )
             return (
                 base_no_poles + pole_store / float(k_slabs), face_new, "O(1)",
-                f"Sigma face + {k_slabs}-slab host poles",
-                f"face sum-band + {k_slabs}-slab host poles [{trace}]",
+                f"Sigma face + {k_slabs}-slab {pole_loc_tag}",
+                f"face sum-band + {k_slabs}-slab {pole_loc_tag} [{trace}]",
                 True,
             )
         return (
@@ -1337,8 +1526,20 @@ def _evaluate_gw_stage_model(
             tau_res, sig_pass_axis_mp, sig_pass_face_mp
         )
     tau_sweep_b = tau_res_eff + tau_xla_eff
+    sigma_pole_host = 0.0 if disk_backed_poles else pole_host
     if poles_on_host:
-        host_extra = max(host_extra, pole_host + (QM if (is_sc and v_host_staged) else 0.0))
+        s5_host_extra = sigma_pole_host + (QM if (is_sc and v_host_staged) else 0.0)
+        host_extra = max(host_extra, s5_host_extra)
+    elif mode == "cohsex" and v_host_staged and not is_cpu:
+        s5_host_extra = QM * (1.0 if (scr_plan is not None and scr_plan.disk_backed_v) else 2.0)
+        host_extra = max(host_extra, s5_host_extra)
+    elif mode == "x_only" and v_host_staged and not is_cpu:
+        s5_host_extra = QM
+        host_extra = max(host_extra, s5_host_extra)
+    else:
+        s5_host_extra = QM if (is_sc and v_host_staged and not is_cpu) else 0.0
+        if not is_cpu:
+            host_extra = max(host_extra, s5_host_extra)
 
     sig_cands = [(tau_sweep_b, sig_scale, sig_lbl)]
     if fit_b > 0.0:
@@ -1377,7 +1578,10 @@ def _evaluate_gw_stage_model(
         else f"{sigma_idx}. Static COHSEX Sigma" if mode == "cohsex"
         else f"{sigma_idx}. Self-energy Sigma"
     )
-    stages.append(StageEstimate(sigma_label, s5_bytes, s5_scale, s5_tensor))
+    stages.append(StageEstimate(
+        sigma_label, s5_bytes, s5_scale, s5_tensor,
+        host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + s5_host_extra)),
+    ))
 
     if build_inventory:
         _put("Sigma exchange", "Sigma exchange", ex_res, sig_ex_new,
@@ -1436,17 +1640,51 @@ def _evaluate_gw_stage_model(
         qp_route = "distributed-face"
         qp_reason = ("forced distributed eigh" if force_distributed_qp
                      else f"nb={nb_s} > 128 distributed")
-    stages.append(StageEstimate(f"{qp_idx}. QP Hamiltonian", s6_bytes, s6_scale, s6_tensor))
+    stages.append(StageEstimate(
+        f"{qp_idx}. QP Hamiltonian", s6_bytes, s6_scale, s6_tensor,
+        host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + (qp_rep_ws if qp_small_host else 0.0))),
+    ))
     routes.append(RouteEstimate(
         "qp_bands (eigh)", f"({nk},{nb_s},{nb_s})",
         qp_rep_ws if qp_small_host else s6_bytes, qp_route, qp_reason,
     ))
+    host_policies: list[str] = []
+    if not is_cpu:
+        if disk_backed_poles:
+            host_policies.append("DiskPoleSource")
+        if scr_plan is not None and getattr(scr_plan, "disk_backed_v", False):
+            host_policies.append("disk-V")
+        if scr_plan is not None and getattr(scr_plan, "disk_backed_w0", False):
+            host_policies.append("direct-W0")
+        if z_plan is not None and getattr(z_plan, "placement", None) == "disk":
+            host_policies.append("disk-ZStore")
+        elif z_plan is not None and getattr(z_plan, "placement", None) == "host":
+            host_policies.append("host-ZStore")
+        if scr_host_staged and not any(p in host_policies for p in ("DiskPoleSource", "disk-V", "direct-W0")):
+            host_policies.append("host-staged")
+    h_peak_stage = None
+    if not is_cpu and stages:
+        hs = [(idx, s) for idx, s in enumerate(stages) if s.host_peak_bytes is not None]
+        if hs:
+            if host_extra > 0.0:
+                # Prefer the active compute stage (e.g. Screening over Resident) when tied.
+                _, best_s = max(hs, key=lambda item: (round(float(item[1].host_peak_bytes), 3), item[0]))
+            else:
+                _, best_s = max(hs, key=lambda item: float(item[1].host_peak_bytes))
+            h_peak_stage = _short_stage(best_s.name)
+    disk_poles_bytes = (
+        float(((1.5 if trs_allowed else 2.5) + 0.008) * qm_pole * float(ranks))
+        if (not is_cpu and disk_backed_poles and is_ppm) else 0.0
+    )
     return _GWStageModel(
         stages=tuple(stages),
         routes=tuple(routes),
         host_extra=float(host_extra),
         host_bytes=float(inv.HOST_BASE + host_extra),
         inventory=tuple(st_inv.items()),
+        host_peak_stage=h_peak_stage,
+        host_policies=tuple(host_policies),
+        disk_poles_bytes=disk_poles_bytes,
     )
 
 
@@ -1484,6 +1722,8 @@ def build_gw_memory_plan(
     write_zeta_file: bool = True,
     restart: bool = False,
     host_budget_bytes: float | None = None,
+    ranks_per_node: int | None = None,
+    host_node_total_bytes: float | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from gw import stage_inventory as inv
@@ -1495,6 +1735,46 @@ def build_gw_memory_plan(
     ng = int(ngkmax) if int(ngkmax) > 0 else max(mu_raw * 4, 1)
     fft_ok = bool(fft_grid and len(fft_grid) == 3 and all(int(x) > 1 for x in fft_grid))
     kgrid_ok = bool(kgrid and len(kgrid) == 3 and all(int(x) > 0 for x in kgrid))
+    ranks = max(1, int(mesh_shape[0])) * max(1, int(mesh_shape[1]))
+    plat_u = str(backend or "CUDA").strip().upper()
+    is_cpu_plan = plat_u == "CPU"
+    if is_cpu_plan:
+        rpn_eff = None
+        node_tot_eff = None
+        host_budget_eff = None
+        eval_host_budget = None
+    else:
+        default_rpn = 8 if plat_u == "ROCM" else 4
+        rpn_eff = (
+            max(1, int(ranks_per_node))
+            if (ranks_per_node is not None and int(ranks_per_node) > 0)
+            else min(ranks, default_rpn)
+        )
+        default_node_tot = (512.0 * float(1024 ** 3)) if plat_u == "ROCM" else (256.0 * GB)
+        if host_node_total_bytes is not None and float(host_node_total_bytes) > 0.0:
+            node_tot_eff = float(host_node_total_bytes)
+            host_budget_eff = (
+                float(host_budget_bytes)
+                if host_budget_bytes is not None
+                else (0.8 * node_tot_eff / float(rpn_eff))
+            )
+            eval_host_budget = (
+                float(host_budget_bytes)
+                if host_budget_bytes is not None
+                else max(0.0, host_budget_eff - inv.HOST_BASE)
+            )
+        else:
+            host_budget_eff = (
+                float(host_budget_bytes)
+                if host_budget_bytes is not None
+                else float(inv.host_share_for_platform(plat_u))
+            )
+            node_tot_eff = (
+                max(default_node_tot, (float(host_budget_bytes) / 0.8) * float(rpn_eff))
+                if host_budget_bytes is not None
+                else default_node_tot
+            )
+            eval_host_budget = host_budget_bytes
     deck = inv.Deck(
         nk=nk_i, n_parent=n_par, nq=max(1, int(nq_irr)), ns=max(1, int(nspinor)),
         nb=max(1, int(nb_chi)), nb_qp=max(1, int(nb_sigma)), ng=ng,
@@ -1511,10 +1791,9 @@ def build_gw_memory_plan(
         bispinor=bispinor, n_mu_t=n_mu_t, include_hartree=include_hartree,
         self_consistent=self_consistent, restart=restart,
         fft_ok=fft_ok, kgrid_ok=kgrid_ok, build_inventory=False,
-        host_budget_bytes=host_budget_bytes,
+        host_budget_bytes=eval_host_budget,
     )
     model = _evaluate_gw_stage_model(mesh_shape=mesh_shape, **eval_kw)
-    ranks = max(1, int(mesh_shape[0])) * max(1, int(mesh_shape[1]))
     scratch_disk = None
     if int(streamed_bank_samples) > 0:
         n_rows = max(1, int(nq_irr)) * (4 if bispinor else 1)
@@ -1526,23 +1805,26 @@ def build_gw_memory_plan(
             m = _evaluate_gw_stage_model(mesh_shape=(side, side), for_min_p=True, **eval_kw)
             return max((s.peak_bytes for s in m.stages), default=0.0)
         min_p = find_min_square_p(_peak_p, budget_bytes, current_p=ranks, allow_smaller=True)
-    is_cpu_plan = str(backend).upper() == "CPU"
-    host_peak = None if is_cpu_plan else (
-        model.host_bytes if model.host_extra >= 0.5 * GB else None
-    )
+    host_peak = None if is_cpu_plan else model.host_bytes
     return MemoryPlan(
         driver="gw",
         budget_bytes=float(budget_bytes),
         limit_bytes=float(limit_bytes or budget_bytes),
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))),
-        backend=str(backend).upper(),
+        backend=plat_u,
         linalg=str(linalg),
         stages=model.stages,
         routes=model.routes,
         min_square_p=min_p,
         host_peak_bytes=host_peak,
+        host_budget_bytes=host_budget_eff,
+        host_node_total_bytes=node_tot_eff,
+        ranks_per_node=rpn_eff,
+        host_peak_stage=model.host_peak_stage,
+        host_policies=model.host_policies,
         scratch_disk_bytes=scratch_disk,
+        disk_poles_bytes=(model.disk_poles_bytes if model.disk_poles_bytes > 0.0 else None),
         tile_bytes=tile,
     )
 
@@ -2609,6 +2891,7 @@ __all__ = [
     "find_min_square_p",
     "fmt_gb",
     "fmt_headroom_gb",
+    "memory_plan_host_warning",
     "memory_plan_lines",
     "memory_plan_warning",
 ]

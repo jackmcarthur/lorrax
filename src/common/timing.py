@@ -176,6 +176,21 @@ def instrument_cost() -> tuple[int, float]:
 # ---------------------------------------------------------------------------
 _HOST_MARK = [-1]             # ru_maxrss at the previous boundary, bytes
 _RSS_UNIT = 1 if sys.platform == "darwin" else 1024       # ru_maxrss: bytes on macOS, kB on Linux
+try:
+	_PAGE_SIZE = int(os.sysconf("SC_PAGE_SIZE"))
+except (AttributeError, OSError, ValueError):
+	_PAGE_SIZE = 4096
+
+
+def _host_current_rss() -> int | None:
+	"""Current process resident set size (bytes) via ``/proc/self/statm``; main thread only."""
+	if threading.current_thread() is not threading.main_thread():
+		return None
+	try:
+		with open("/proc/self/statm") as stream:
+			return int(stream.read().split()[1]) * _PAGE_SIZE
+	except (OSError, ValueError, IndexError):
+		return None
 
 
 def _host_high_water() -> tuple[int, int] | None:
@@ -196,7 +211,8 @@ def _host_high_water() -> tuple[int, int] | None:
 class TimingNode:
 	__slots__ = ("name", "count", "inclusive", "exclusive", "children",
 	             "peak", "peak_self", "peak_ranks", "peak_self_ranks",
-	             "host", "host_rise", "host_ranks", "host_rise_ranks")
+	             "host", "host_rise", "host_ranks", "host_rise_ranks",
+	             "host_peak", "host_peak_ranks")
 
 	def __init__(self, name: str):
 		self.name = name
@@ -211,13 +227,18 @@ class TimingNode:
 		self.peak_self = -1
 		self.peak_ranks = None
 		self.peak_self_ranks = None
-		# Host resident memory in bytes (see HOST PEAK PER SECTION): the process
-		# high-water mark at the section's last exit (-1: never measured) and the
-		# rise its own intervals caused, summed over calls.
+		# Host resident memory in bytes (see HOST PEAK PER SECTION):
+		# - ``host``: process ru_maxrss at the section's last exit (-1: unmeasured)
+		# - ``host_rise``: sum of ru_maxrss rises in its own intervals
+		# - ``host_peak``: true per-section measured RSS peak (max of entry/exit/child
+		#   RSS and ru_maxrss when ru_maxrss rose during this section), so a later
+		#   low-RSS stage does not inherit an earlier stage's monotonic high-water mark.
 		self.host = -1
 		self.host_rise = 0
 		self.host_ranks = None
 		self.host_rise_ranks = None
+		self.host_peak = -1
+		self.host_peak_ranks = None
 
 	def child(self, name: str) -> "TimingNode":
 		node = self.children.get(name)
@@ -235,6 +256,7 @@ class TimingNode:
 class TimingSection:
 	__slots__ = ("collector", "node", "stack", "start", "child_elapsed",
 	             "_watchers", "announce", "label", "tracker", "host_rise",
+	             "host_peak", "host_mark_enter",
 	             "manual", "elapsed", "peak_whole")
 
 	def __init__(self, collector: "TimingCollector", node: TimingNode,
@@ -254,6 +276,8 @@ class TimingSection:
 		self.label = label
 		self.tracker = None
 		self.host_rise = 0
+		self.host_peak = -1
+		self.host_mark_enter = -1
 		# A manual stage (``manual_stage``): its banner and ``=>`` line replace
 		# the ``->`` / ``<-`` lines.  ``elapsed`` and ``peak_whole`` (bytes, -1:
 		# not read) are this call's wall and device high-water, for the ``=>`` line.
@@ -420,9 +444,16 @@ class TimingCollector:
 					            level=_trace_level(depth=len(section.stack) - 1,
 					                               manual=section.manual))
 				host = _host_high_water()
+				rss = _host_current_rss()
 				if host is not None and len(section.stack) > 1:
 					section.stack[-2].host_rise += host[1]
+				if rss is not None and len(section.stack) > 1:
+					section.stack[-2].host_peak = max(section.stack[-2].host_peak, rss)
 				section.host_rise = 0
+				section.host_mark_enter = host[0] if host is not None else -1
+				section.host_peak = (
+					rss if rss is not None else (host[0] if host is not None else -1)
+				)
 				section.start = time.perf_counter()
 				section.child_elapsed = 0.0
 				section._watchers = []
@@ -454,12 +485,27 @@ class TimingCollector:
 			section.node.record(inclusive, max(0.0, exclusive))
 			section.elapsed = inclusive
 			host = _host_high_water()
+			rss = _host_current_rss()
+			sec_host_peak = section.host_peak
+			if rss is not None:
+				sec_host_peak = max(sec_host_peak, rss)
 			if host is not None:
 				section.node.host = max(section.node.host, host[0])
-				section.node.host_rise += section.host_rise + host[1]
+				own_rise = section.host_rise + host[1]
+				section.node.host_rise += own_rise
+				# If ru_maxrss rose during this section (even transiently), the
+				# process high-water mark was set inside this section.
+				if (section.host_mark_enter >= 0 and host[0] > section.host_mark_enter) or own_rise > 0:
+					sec_host_peak = max(sec_host_peak, host[0])
+				elif sec_host_peak < 0:
+					sec_host_peak = host[0]
+			if sec_host_peak >= 0:
+				section.node.host_peak = max(section.node.host_peak, sec_host_peak)
 			section.stack.pop()
 			if section.stack:
 				section.stack[-1].child_elapsed += inclusive
+				if sec_host_peak >= 0:
+					section.stack[-1].host_peak = max(section.stack[-1].host_peak, sec_host_peak)
 			self._heartbeat_condition.notify_all()
 			# State is already clean if the ordinary foreground print sink fails.
 			# Holding the same lock as the scheduler preserves exit ordering.
@@ -651,11 +697,12 @@ class TimingCollector:
 			key = lambda path: int.from_bytes(hashlib.blake2b(
 				"\x1f".join(path).encode(), digest_size=7).digest(), "little")
 			local = np.array([(key(p), n.peak, n.peak_self, n.host,
-			                   n.host_rise if n.host >= 0 else -1) for p, n in nodes],
-			                 dtype=np.int64).reshape(-1, 5)
+			                   n.host_rise if n.host >= 0 else -1,
+			                   n.host_peak) for p, n in nodes],
+			                 dtype=np.int64).reshape(-1, 6)
 		counts = np.asarray(all_gather_processes(
 			np.asarray(len(local), dtype=np.int64))).reshape(-1)
-		padded = np.full((max(1, int(counts.max(initial=0))), 5), -1, dtype=np.int64)
+		padded = np.full((max(1, int(counts.max(initial=0))), 6), -1, dtype=np.int64)
 		padded[:len(local)] = local
 		table = np.asarray(all_gather_processes(padded))
 		per_rank = [{int(row[0]): row[1:] for row in table[r, :int(counts[r])]}
@@ -663,11 +710,12 @@ class TimingCollector:
 		nan = lambda v: float(v) if v >= 0 else float("nan")
 		with self._lock:
 			for path, node in nodes:
-				hit = [rank.get(key(path), (-1, -1, -1, -1)) for rank in per_rank]
+				hit = [rank.get(key(path), (-1, -1, -1, -1, -1)) for rank in per_rank]
 				node.peak_ranks = [nan(row[0]) for row in hit]
 				node.peak_self_ranks = [nan(row[1]) for row in hit]
 				node.host_ranks = [nan(row[2]) for row in hit]
 				node.host_rise_ranks = [nan(row[3]) for row in hit]
+				node.host_peak_ranks = [nan(row[4]) for row in hit]
 		# Every rank's receipt figure per priced stage (lxkit.memory), the same way.
 		from lxkit import memory
 		rows = memory.receipts()
@@ -712,6 +760,8 @@ class TimingCollector:
 				"host_rise": node.host_rise if node.host >= 0 else None,
 				"host_ranks": node.host_ranks,
 				"host_rise_ranks": node.host_rise_ranks,
+				"host_peak": node.host_peak if node.host_peak >= 0 else None,
+				"host_peak_ranks": node.host_peak_ranks,
 			})
 			for child in node.children.values():
 				visit(child, path)

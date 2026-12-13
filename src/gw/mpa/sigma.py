@@ -3044,6 +3044,37 @@ class _SpilledPole4DSubtileSource:
         mu_can = int(mu_basis.n_canonical)
         n_pk = int(mu_basis.n_packed)
 
+        if getattr(host_pole_source, "disk_backed", False):
+            nq = int(host_pole_source.n_q)
+
+            def _pack_1q_disk(field_name: str, desc, *, is_omega: bool):
+                if desc is None:
+                    return None, None
+                dt = np.dtype(desc.dtype)
+                should_pack = (not is_omega) or (
+                    len(desc.shape) >= 3 and tuple(int(v) for v in desc.shape[-2:]) == (mu_can, mu_can)
+                )
+                out_shape = (nq, n_pk, n_pk) if should_pack else (nq, int(desc.shape[-2]), int(desc.shape[-1]))
+                out_spill = allocate_q_host_spill(out_shape, dt, sh_3d)
+                for q in range(nq):
+                    sl = host_pole_source.read_1q(q, field=field_name, p_idx=0)
+                    packed_q = None
+                    try:
+                        packed_q = mu_basis.pack_operator(sl, consume=True) if should_pack else sl
+                        write_q_host_slice(out_spill, q, packed_q, delete=True)
+                    finally:
+                        for _a in (packed_q, sl):
+                            if isinstance(_a, jax.Array) and not _a.is_deleted():
+                                _a.delete()
+                return (sh_4d, [out_spill]), None
+
+            inst._om_spills, inst._om_passthrough = _pack_1q_disk("Omega", host_pole_source.Omega, is_omega=True)
+            inst._b_spills, inst._b_passthrough = _pack_1q_disk("B", host_pole_source.B, is_omega=False)
+            inst._d_spills, inst._d_passthrough = _pack_1q_disk("B_odd", host_pole_source.B_odd, is_omega=False)
+            if consume:
+                host_pole_source.release()
+            return inst
+
         def _pack_1q_spill(spill, *, is_omega: bool):
             if spill is None:
                 return None, None
@@ -4175,9 +4206,15 @@ def _integrate_sigma_batches(
                             try:
                                 with timing.section("tau.pole_slab_h2d"):
                                     if pole_source is not None:
-                                        Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
-                                            rs, slab_plan.S_rows, cs, slab_plan.S_cols,
-                                            include_odd=True, consume=is_last_tile)
+                                        if getattr(pole_source, "disk_backed", False):
+                                            Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
+                                                rs, slab_plan.S_rows, cs, slab_plan.S_cols,
+                                                include_odd=True, consume=is_last_tile,
+                                                pole_slice=slice(int(lo), int(lo) + int(width)))
+                                        else:
+                                            Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
+                                                rs, slab_plan.S_rows, cs, slab_plan.S_cols,
+                                                include_odd=True, consume=is_last_tile)
                                     else:
                                         Omega_bc = _slice_pole_4d_subtile(
                                             Omega_full, rs, slab_plan.S_rows, cs, slab_plan.S_cols, mesh_xy)
@@ -4228,43 +4265,63 @@ def _integrate_sigma_batches(
     _counter_box = [counter]
     if host_pole_source is not None and not synthesis:
         needs_pack = (not already_packed and getattr(meta, "mu_basis", None) is not None)
+        _hps_batches = (
+            [(lo_p, min(int(pole_batch_size), int(n_poles) - lo_p))
+             for lo_p in range(0, int(n_poles), int(pole_batch_size))]
+            if getattr(host_pole_source, "disk_backed", False) and int(n_poles) > 1
+            else [(0, int(n_poles))]
+        )
         if slab_plan is not None and is_subtile_2d_axis and not needs_pack:
-            _run_subtile_2d_axis_batch(
-                0, 1, pole_source=host_pole_source, consume_last=bool(consume_poles))
+            for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
+                _is_last_b = (_b_i == len(_hps_batches) - 1)
+                _run_subtile_2d_axis_batch(
+                    _lo_p, _w_p, pole_source=host_pole_source,
+                    consume_last=bool(consume_poles and _is_last_b))
             if consume_poles:
                 host_pole_source.release()
         elif slab_plan is not None and not needs_pack:
-            # Direct K-slab streaming from QHostSpill: full pole_store NEVER materializes on GPU!
-            _prepped_wins = _prepare_batch_window_meta(plan, (0,), k_unfold_plan, small)
-            _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
-            _started_amort = [acc.begin_slab_accumulation() for acc in _all_accs]
-            try:
-                for slab_idx in range(slab_plan.n_slabs):
-                    _consume_last = bool(consume_poles and slab_idx == slab_plan.n_slabs - 1)
-                    with timing.section("tau.pole_slab_h2d"):
-                        Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
-                            slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                            include_odd=True, consume=_consume_last)
-                        slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
-                    try:
-                        _run_batch_windows(
-                            0, 1, Omega_s, B_s, B_odd_s,
-                            slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                            prepped_windows=_prepped_wins)
-                    finally:
-                        for _arr in (Omega_s, B_s, B_odd_s):
-                            if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                                _arr.delete()
-                    del Omega_s, B_s, B_odd_s, slab_win_dev
-                    gc.collect()
-            except BaseException:
+            # Direct K-slab streaming from QHostSpill / DiskPoleSource: full pole_store NEVER materializes on GPU!
+            for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
+                _is_last_b = (_b_i == len(_hps_batches) - 1)
+                _prepped_wins = _prepare_batch_window_meta(
+                    plan, tuple(range(_lo_p, _lo_p + _w_p)), k_unfold_plan, small)
+                if not _prepped_wins:
+                    continue
+                _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
+                _started_amort = [acc.begin_slab_accumulation() for acc in _all_accs]
+                try:
+                    for slab_idx in range(slab_plan.n_slabs):
+                        _consume_last = bool(consume_poles and _is_last_b and slab_idx == slab_plan.n_slabs - 1)
+                        with timing.section("tau.pole_slab_h2d"):
+                            if getattr(host_pole_source, "disk_backed", False):
+                                Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
+                                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
+                                    include_odd=True, consume=_consume_last,
+                                    pole_slice=slice(_lo_p, _lo_p + _w_p))
+                            else:
+                                Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
+                                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
+                                    include_odd=True, consume=_consume_last)
+                            slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                        try:
+                            _run_batch_windows(
+                                _lo_p, _w_p, Omega_s, B_s, B_odd_s,
+                                slab_win_dev=slab_win_dev, slab_idx=slab_idx,
+                                prepped_windows=_prepped_wins)
+                        finally:
+                            for _arr in (Omega_s, B_s, B_odd_s):
+                                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                    _arr.delete()
+                        del Omega_s, B_s, B_odd_s, slab_win_dev
+                        gc.collect()
+                except BaseException:
+                    for acc, started in zip(_all_accs, _started_amort):
+                        if started:
+                            acc.abort_slab_accumulation()
+                    raise
                 for acc, started in zip(_all_accs, _started_amort):
                     if started:
-                        acc.abort_slab_accumulation()
-                raise
-            for acc, started in zip(_all_accs, _started_amort):
-                if started:
-                    acc.finish_slab_accumulation()
+                        acc.finish_slab_accumulation()
             if consume_poles:
                 host_pole_source.release()
         elif slab_plan is not None and needs_pack:
@@ -4319,20 +4376,22 @@ def _integrate_sigma_batches(
             del spilled_src
             gc.collect()
         else:
-            Omega_full, B_full, B_odd_full = host_pole_source.read(
-                slice(0, 1), unfold=False, return_sharded=True, to_unit="Ry",
-                include_odd=True, consume=consume_poles)
-            if needs_pack:
-                Omega_full, B_full, B_odd_full = _pack_pole_fields(
-                    meta.mu_basis, Omega_full, B_full, B_odd_full, consume=True)
-            try:
-                _run_batch_windows(0, 1, Omega_full, B_full, B_odd_full)
-            finally:
-                for _arr in (Omega_full, B_full, B_odd_full):
-                    if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                        _arr.delete()
-            del Omega_full, B_full, B_odd_full
-            gc.collect()
+            for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
+                _is_last_b = (_b_i == len(_hps_batches) - 1)
+                Omega_full, B_full, B_odd_full = host_pole_source.read(
+                    slice(_lo_p, _lo_p + _w_p), unfold=False, return_sharded=True, to_unit="Ry",
+                    include_odd=True, consume=bool(consume_poles and _is_last_b))
+                if needs_pack:
+                    Omega_full, B_full, B_odd_full = _pack_pole_fields(
+                        meta.mu_basis, Omega_full, B_full, B_odd_full, consume=True)
+                try:
+                    _run_batch_windows(_lo_p, _w_p, Omega_full, B_full, B_odd_full)
+                finally:
+                    for _arr in (Omega_full, B_full, B_odd_full):
+                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                            _arr.delete()
+                del Omega_full, B_full, B_odd_full
+                gc.collect()
     else:
         for lo, Omega, B, B_odd in batches:
             if not synthesis and not already_packed and getattr(meta, 'mu_basis', None) is not None:
@@ -5527,6 +5586,12 @@ class MemoryPoleSource:
         return take(self.Omega), take(self.B), B_odd
 
 
+from .poles import DiskPoleSource  # noqa: E402
+
+
+_POLE_SOURCE_TYPES = (MemoryPoleSource, DiskPoleSource)
+
+
 def integrate_sigma_store(
     wfns,
     fit_src,
@@ -5571,10 +5636,10 @@ def integrate_sigma_store(
     plane-wave path's ``get_shared_sigma_tau_kernel(_sigma_kij=...)``); see
     :func:`_integrate_sigma_batches`, which also owns ``keep_branches``.
     """
-    if consume_source and (not isinstance(fit_src, MemoryPoleSource)
+    if consume_source and (not isinstance(fit_src, _POLE_SOURCE_TYPES)
                            or int(n_poles) != 1 or fit_src.n_poles != 1):
         raise ValueError("GATE sigma_source_final_read: consumed source must be a "
-                         "fresh single-pole MemoryPoleSource; keep consume_source=False "
+                         "fresh single-pole MemoryPoleSource/DiskPoleSource; keep consume_source=False "
                          "for stores or multiple reads")
     batch_size = _bounded_pole_batch_size(pole_batch_size)
 
@@ -5591,12 +5656,18 @@ def integrate_sigma_store(
             gc.collect()
 
     def run(reader):
-        is_host_mem = isinstance(reader, MemoryPoleSource) and bool(reader.host_staged)
+        is_host_mem = isinstance(reader, _POLE_SOURCE_TYPES) and bool(reader.host_staged)
         ledger_r = getattr(reader, "ledger", {}) or {}
-        if isinstance(reader, MemoryPoleSource):
+        if isinstance(reader, _POLE_SOURCE_TYPES):
             om_complex = bool(np.issubdtype(np.dtype(reader.Omega.dtype), np.complexfloating))
             has_odd_r = reader.B_odd is not None
-            _nq_default = int(reader.Omega.shape[1]) if getattr(reader.Omega, "ndim", 0) >= 2 else 1
+            _nq_default = int(
+                ledger_r.get(
+                    "n_q",
+                    reader.Omega.shape[0] if is_host_mem and len(reader.Omega.shape) == 3
+                    else (reader.Omega.shape[1] if getattr(reader.Omega, "ndim", 0) >= 2 else 1),
+                )
+            )
         else:
             om_complex = True
             has_odd_r = bool(ledger_r.get("ordered_residues", False))
@@ -5618,14 +5689,14 @@ def integrate_sigma_store(
             tau_kernel_factory=tau_kernel_factory, omega_grid_ry=omega_grid_ry,
             keep_branches=keep_branches, matrix_counts=matrix_counts,
             print_fn=print_fn, consume_poles=consume_source,
-            owns_batches=(not isinstance(reader, MemoryPoleSource)),
+            owns_batches=(not isinstance(reader, _POLE_SOURCE_TYPES)),
             already_packed=bool(getattr(reader, "already_packed", False)),
             host_pole_source=(reader if is_host_mem else None),
             pole_meta=p_meta,
             _force_pole_slabs=_force_pole_slabs,
             _force_subtile_2d=_force_subtile_2d)
 
-    if isinstance(fit_src, (PoleReader, MemoryPoleSource)):
+    if isinstance(fit_src, (PoleReader, MemoryPoleSource, DiskPoleSource)):
         return run(fit_src)
     with open_pole_reader(fit_src, mesh_xy=mesh_xy) as reader:
         return run(reader)
@@ -5833,10 +5904,10 @@ def compute_sigma_c_mpa_omega_grid(
     """
     if sigma_w_model not in ("mpa", "tangential"):
         raise ValueError(f"sigma_w_model must be mpa or tangential; got {sigma_w_model!r}")
-    if consume_source and (not isinstance(fit_src, MemoryPoleSource)
+    if consume_source and (not isinstance(fit_src, _POLE_SOURCE_TYPES)
                            or fit_src.n_poles != 1 or odd_reference):
         raise ValueError("GATE sigma_source_final_read: want a fresh single-pole "
-                         "MemoryPoleSource and odd_reference=False; keep "
+                         "MemoryPoleSource/DiskPoleSource and odd_reference=False; keep "
                          "consume_source=False for borrowed or repeated reads")
     if (request is None) == (omega_grid_ry is None):
         raise ValueError("compute_sigma_c_mpa_omega_grid: pass request (on shell) or "
@@ -5883,8 +5954,8 @@ def compute_sigma_c_mpa_omega_grid(
                                                      linalg=linalg)
                         if sector_context is None else sector_context["schedule"](ledger))
         log.debug(f"  tangential Sigma capacity: {schedule}")
-    elif isinstance(fit_src, MemoryPoleSource):
-        # In-memory GN/HL poles: no store, so no file identity to check.
+    elif isinstance(fit_src, _POLE_SOURCE_TYPES):
+        # In-memory / scratch-disk GN/HL/MPA poles: no store identity to check.
         ledger = fit_src.ledger
         got = ledger["provenance"].get("screening_diagrams")
         want = (None if expected_screening_diagrams is None else str(getattr(
@@ -5917,7 +5988,7 @@ def compute_sigma_c_mpa_omega_grid(
     # release path: a refusal from the planner or the executor must still
     # close the handle on every rank.
     with (open_tangential_model(fit_src, mesh_xy=mesh_xy) if tangential else
-          fit_src if isinstance(fit_src, MemoryPoleSource) else
+          fit_src if isinstance(fit_src, _POLE_SOURCE_TYPES) else
           open_pole_reader(fit_src, mesh_xy=mesh_xy)) as reader:
         # One bounded extrema census serves both routes.  In particular, the
         # production route does not read residues into a host histogram and
@@ -5971,7 +6042,7 @@ def compute_sigma_c_mpa_omega_grid(
                     if extra_edges:
                         certificate = augment_tangential_pole_summaries(
                             certificate, union_freq, extra_edges)
-        if not tangential and isinstance(reader, MemoryPoleSource) and reader.host_staged:
+        if not tangential and isinstance(reader, _POLE_SOURCE_TYPES) and reader.host_staged:
             with timing.section("sigma.census"):
                 summaries.extend(reader.summarize_host_staged(
                     branches,
@@ -6001,7 +6072,7 @@ def compute_sigma_c_mpa_omega_grid(
         # Gate out host-staged pole sources: they take the 2D sub-tiled path so a
         # 1x1 "axis" compile is unused and _pre_subtile_faces would pin ~1 GB HBM.
         host_staged = (
-            isinstance(reader, MemoryPoleSource) and bool(reader.host_staged)
+            isinstance(reader, _POLE_SOURCE_TYPES) and bool(reader.host_staged)
         )
         _pre_subtile_faces = None
         if ((tangential or not host_staged)

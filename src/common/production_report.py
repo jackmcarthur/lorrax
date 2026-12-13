@@ -729,8 +729,12 @@ class ProductionReport:
             self.count(note)
 
     def memory_plan(self, plan) -> None:
-        """Top-of-log decimal-GB MEMORY PLAN (+ upfront OOM warning when >= 85% budget)."""
-        from common.memory_plan import memory_plan_lines, memory_plan_warning
+        """Top-of-log decimal-GB MEMORY PLAN (+ upfront device & host RAM warnings when >= 85%)."""
+        from common.memory_plan import (
+            memory_plan_host_warning,
+            memory_plan_lines,
+            memory_plan_warning,
+        )
         verbose = self._verbose()
         title = "Memory & routing plan" if (verbose and plan.routes) else "Memory plan"
         self.heading(title)
@@ -740,6 +744,10 @@ class ProductionReport:
         if warning is not None:
             self.emit("")
             self.warn(warning, indent=2)
+        host_warning = memory_plan_host_warning(plan)
+        if host_warning is not None:
+            self.emit("")
+            self.warn(host_warning, indent=2)
 
     def input_files_card(self, rows) -> None:
         """Upfront ``INPUT FILES`` preflight table (verified before Stage 1 compute)."""

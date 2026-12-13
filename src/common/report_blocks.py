@@ -1052,6 +1052,7 @@ class TimingRow:
     seconds: float
     depth: int = 0
     device_gb: float | None = None
+    host_gb: float | None = None
 
     def __iter__(self):
         """Allow ``dict(rows)`` / ``label, seconds = row`` unpacking."""
@@ -1060,15 +1061,17 @@ class TimingRow:
 
 
 def _coerce_timing_row(item) -> TimingRow:
-    """Accept a :class:`TimingRow` or tuple ``(label, seconds[, device_bytes[, depth]])``."""
+    """Accept a :class:`TimingRow` or tuple ``(label, seconds[, device_bytes[, depth[, host_bytes]]])``."""
     if isinstance(item, TimingRow):
         return item
     label = str(item[0])
     seconds = float(item[1])
     peak = item[2] if len(item) > 2 else None
     depth = int(item[3]) if len(item) > 3 else 0
+    host_b = item[4] if len(item) > 4 else None
     gb = None if peak is None else float(peak) / 1e9
-    return TimingRow(label, seconds, depth, gb)
+    hgb = None if host_b is None else float(host_b) / 1e9
+    return TimingRow(label, seconds, depth, gb, hgb)
 
 
 def _debug_timing_env() -> bool:
@@ -1100,20 +1103,24 @@ def timing_lines(rows: Sequence[TimingRow | tuple], *, wall: float,
                  notes: Sequence[str] = (), budget_gb: float | None = None,
                  device_peak: tuple[float, str] | None = None,
                  host_peak: tuple[float, float] | None = None,
+                 host_peak_stage: str | None = None,
+                 ranks_per_node: int | None = None,
                  n_ranks: int | None = None) -> list[str]:
-    """The timing table with its device-peak column, then the memory summary.
+    """The timing table with its device-peak and optional host-RSS columns, then the memory summary.
 
     ``rows`` accepts :class:`TimingRow` instances or tuples
-    ``(label, seconds[, device_bytes[, depth]])`` (``depth=0`` parent rows and
+    ``(label, seconds[, device_bytes[, depth[, host_bytes]]])`` (``depth=0`` parent rows and
     2-space-indented ``depth>=1`` child rows).  When ``hide_zero=True`` (the
     default unless ``LORRAX_DEBUG_PRINT=1``), rows under ``0.005 s`` are
     omitted.  When ``append_other=True``, a closing ``other`` row is appended
     for ``max(wall - sum(depth0_seconds), 0.0)`` whenever ``>= 0.005 s`` so
     top-level rows close to ``100.00%``.  ``device_gb`` is the row's pool
-    high-water, the largest over ranks when they were gathered (``n_ranks``).
+    high-water and ``host_gb`` is the row's measured host RSS peak, each the
+    largest over ranks when gathered (``n_ranks``).
     Below the table: the optional ``compile`` summary, driver ``notes``, then
     ``budget``, ``device peak`` (GB and the row that set it) and ``host peak``
-    (largest and smallest GB per rank), each only when given.
+    (largest and smallest GB per rank, optional GB/node and peak stage), each
+    only when given.
     """
     coerced = [_coerce_timing_row(r) for r in rows]
     if hide_zero and not _debug_timing_env():
@@ -1129,15 +1136,22 @@ def timing_lines(rows: Sequence[TimingRow | tuple], *, wall: float,
                 coerced.append(TimingRow("other", other_s, 0, None))
     width = max([36] + [len(row.label) + 2 * row.depth for row in coerced])
     peaks = [row.device_gb for row in coerced if row.device_gb is not None]
+    host_gbs = [row.host_gb for row in coerced if row.host_gb is not None]
 
-    def line(label: str, depth: int, seconds: float, gb: float | None) -> str:
+    def line(label: str, depth: int, seconds: float, gb: float | None,
+             hgb: float | None) -> str:
         fraction = 100.0 * float(seconds) / wall if wall else 0.0
         text = (f"  {' ' * (2 * depth)}{label:<{width - 2 * depth}}"
                 f"{float(seconds):>11.2f}{fraction:>10.2f}%")
-        return text + (f"{gb:>12.2f}" if gb is not None else "")
+        if peaks:
+            text += f"{gb:>12.2f}" if gb is not None else f"{'':>12}"
+        if host_gbs:
+            text += f"{hgb:>10.2f}" if hgb is not None else f"{'':>10}"
+        return text.rstrip()
 
     header = (f"  {'stage':<{width}}{'wall (s)':>11}{'fraction':>11}"
-              + (f"{'device GB':>12}" if peaks else ""))
+              + (f"{'device GB':>12}" if peaks else "")
+              + (f"{'host GB':>10}" if host_gbs else ""))
     lines = [header, underline(header)]
     for i, row in enumerate(coerced):
         prev_depth = coerced[i - 1].depth if i > 0 else 0
@@ -1145,11 +1159,17 @@ def timing_lines(rows: Sequence[TimingRow | tuple], *, wall: float,
         # Visually separate major stage groups so columns scan cleanly left-to-right.
         if i > 0 and row.depth == 0 and (prev_depth > 0 or next_depth > 0):
             lines.append("")
-        lines.append(line(row.label, row.depth, row.seconds, row.device_gb))
+        lines.append(line(row.label, row.depth, row.seconds, row.device_gb, row.host_gb))
     table_w = len(header) - 2
     lines.append("  " + "-" * table_w)
-    lines.append(f"  {'total run':<{width}}{float(wall):>11.2f}{100.0:>10.2f}%"
-                 + (f"{max(peaks):>12.2f}" if peaks else ""))
+    total_host = max(host_gbs) if host_gbs else None
+    if total_host is not None and host_peak is not None:
+        total_host = max(total_host, float(host_peak[0]))
+    lines.append(
+        (f"  {'total run':<{width}}{float(wall):>11.2f}{100.0:>10.2f}%"
+         + (f"{max(peaks):>12.2f}" if peaks else "")
+         + (f"{total_host:>10.2f}" if total_host is not None else "")).rstrip()
+    )
     summary_started = False
     def _ensure_gap():
         nonlocal summary_started
@@ -1193,9 +1213,12 @@ def timing_lines(rows: Sequence[TimingRow | tuple], *, wall: float,
     if host_peak is not None:
         _ensure_gap()
         high, low = host_peak
+        node_str = (f" ({high * int(ranks_per_node):.2f} GB/node)"
+                    if (ranks_per_node is not None and int(ranks_per_node) > 1) else "")
+        where_str = f" in {host_peak_stage}" if host_peak_stage else ""
         host_detail = f" (min {low:.2f} GB, max {high:.2f} GB)" if over else ""
         host_val = wrap_value(
-            f"{high:.2f} GB per rank{host_detail}",
+            f"{high:.2f} GB/rank{node_str}{where_str}{host_detail}",
             first_col=LABEL + 2)
         lines += kv_lines([("host peak", host_val[0])]) + host_val[1:]
     return lines

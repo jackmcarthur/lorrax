@@ -1930,12 +1930,95 @@ def put_local_device_shards(shape: tuple[int, ...], sharding, local_shards):
         tuple(int(s) for s in shape), sharding, arrays)
 
 
+_LIBC_MALLOC_INIT = False
+_LIBC_MALLINFO2 = None
+_LIBC_MALLOC_TRIM = None
+_HOST_HEAP_TRIM_MIN_BYTES = 128 * 1024 * 1024
+
+
+def _glibc_malloc_hooks():
+    """Return ``(mallinfo2, malloc_trim)`` on glibc/Linux, else ``None``."""
+    global _LIBC_MALLOC_INIT, _LIBC_MALLINFO2, _LIBC_MALLOC_TRIM
+    if _LIBC_MALLOC_INIT:
+        if _LIBC_MALLINFO2 is None or _LIBC_MALLOC_TRIM is None:
+            return None
+        return _LIBC_MALLINFO2, _LIBC_MALLOC_TRIM
+    _LIBC_MALLOC_INIT = True
+    try:
+        import ctypes
+        import ctypes.util
+        import sys
+
+        if not sys.platform.startswith("linux"):
+            return None
+        libc_name = ctypes.util.find_library("c") or "libc.so.6"
+        libc = ctypes.CDLL(libc_name)
+
+        class _Mallinfo2(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_size_t) for name in (
+                "arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks",
+                "fsmblks", "uordblks", "fordblks", "keepcost")]
+
+        info = libc.mallinfo2
+        trim = libc.malloc_trim
+        info.argtypes, info.restype = [], _Mallinfo2
+        trim.argtypes, trim.restype = [ctypes.c_size_t], ctypes.c_int
+        _LIBC_MALLINFO2, _LIBC_MALLOC_TRIM = info, trim
+        return info, trim
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _maybe_trim_host_heap(freed_bytes: int) -> bool:
+    """Return large freed glibc arena pages to the OS immediately after dropping a spill.
+
+    Runs only when ``freed_bytes >= threshold`` (default 128 MiB) AND glibc reports
+    at least ``threshold`` free bytes inside arenas (so ``munmap``-backed NumPy
+    frees cost only a sub-microsecond check and never trigger a heap scan).
+    Respects ``LORRAX_MALLOC_TUNE=OFF`` / negative ``trim_mb``.
+    """
+    threshold = _HOST_HEAP_TRIM_MIN_BYTES
+    try:
+        import runtime
+        policy = getattr(runtime, "_MALLOC_TUNE", None)
+        if isinstance(policy, dict):
+            if policy.get("applied") is False:
+                return False
+            trim_mb = policy.get("trim_mb")
+            if trim_mb is not None:
+                if int(trim_mb) < 0:
+                    return False
+                threshold = max(_HOST_HEAP_TRIM_MIN_BYTES, int(trim_mb) * 1024 * 1024)
+    except Exception:  # noqa: BLE001
+        pass
+    if int(freed_bytes) < threshold:
+        return False
+    hooks = _glibc_malloc_hooks()
+    if hooks is None:
+        return False
+    try:
+        info, trim = hooks
+        if int(info().fordblks) < threshold:
+            return False
+        trim(0)
+        return True
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
 def release_q_slice(spill: QHostSpill, q0: int, q1: int) -> None:
     """Free host RAM for ``q`` indices in ``[q0, q1)`` immediately."""
     q0_i = max(0, int(q0))
     q1_i = min(len(spill.q_shards), int(q1))
+    freed = 0
     for q in range(q0_i, q1_i):
-        spill.q_shards[q] = None
+        slot = spill.q_shards[q]
+        if slot is not None:
+            for buf in slot.values():
+                freed += int(getattr(buf, "nbytes", 0))
+            spill.q_shards[q] = None
+    if freed >= _HOST_HEAP_TRIM_MIN_BYTES:
+        _maybe_trim_host_heap(freed)
 
 
 def q_host_spill_nbytes(spill: QHostSpill) -> int:
@@ -2444,7 +2527,10 @@ def release_host_spill(obj) -> None:
         release_q_slice(obj, 0, int(obj.shape[0]))
         return
     if isinstance(obj, HostSpill):
+        freed = sum(int(getattr(b, "nbytes", 0)) for b in obj.shards.values())
         obj.release()
+        if freed >= _HOST_HEAP_TRIM_MIN_BYTES:
+            _maybe_trim_host_heap(freed)
         return
     import jax
     if (isinstance(obj, jax.Array)

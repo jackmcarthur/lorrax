@@ -1,0 +1,2351 @@
+"""Disk-backed GN/HL-PPM & MPA pole store and reader over shared ``SlabIO``.
+
+Eliminates multi-tens-of-GB per-rank Host RAM retention for fitted screening
+poles (``Omega``, ``B``, optional ``B_odd``, and bit-packed ``valid_mask``) on
+large-centroid runs (e.g. ``-59.0 GB/rank = -236 GB/node`` on 80 Ry 86.9k
+``P=16``) while preserving bit-exact (``0.0 eV``) parity with in-memory
+:class:`gw.mpa.sigma.MemoryPoleSource`.
+
+On-disk layout
+--------------
+Every dataset is stored in rank-local contiguous layout:
+
+* ``Omega``: ``(n_p, n_q, P, ml, nl)`` (``float64`` or ``complex128``)
+* ``B``: ``(n_p, n_q, P, ml, nl)`` (``complex128``)
+* ``B_odd`` (optional): ``(n_p, n_q, P, ml, nl)`` (``complex128``)
+* ``valid_mask_bits`` (optional): ``(n_q, P, ml, ceil(nl / 32))`` (``int32``)
+
+sharded at ``P(None, None, ('x', 'y'), None, None)`` (3-D ``valid_mask_bits``
+at ``P(None, ('x', 'y'), None, None)``), where ``ml = mu_pad // px``,
+``nl = mu_pad // py``, and ``P = px * py``.  Every dtype belongs strictly to
+the native ``phdf5`` FFI table (``f32/f64/s32/s64/c64/c128``, zero C++ diffs).
+Converting between ``P(None, 'x', 'y')`` / ``P(None, None, 'x', 'y')`` and
+rank-local slabs is a zero-communication metadata reshape inside ``shard_map``.
+Writes stream in ``<= 64 MiB/rank`` contiguous row strips and reads stream in
+``<= 256 MiB/rank`` bounded strips via :class:`file_io.slab_io.SlabIO` with
+``expected_bytes=`` Lustre prestriping and DVS protection.
+"""
+from __future__ import annotations
+
+import atexit
+import itertools
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Sequence
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+from common import collectives as _coll
+from common.log import get_logger
+from runtime.env_flags import ANNOUNCED as _ENV_ANNOUNCED, ENV_FALSE, ENV_TRUE
+
+log = get_logger(__name__)
+
+_ENV_DISK_POLES = "LORRAX_DISK_POLES"
+_WRITE_STRIP_CAP_BYTES = 64 * 1024 * 1024
+_READ_STRIP_CAP_BYTES = 256 * 1024 * 1024
+_CONTIG_MIN_RUN_BYTES = 2 * 1024 * 1024
+_CPU_SCAN_CHUNK_BYTES = 16 * 1024 * 1024
+
+_SEQ_LOCK = threading.Lock()
+_SCRATCH_SEQ = itertools.count(1)
+_OWNED_SCRATCH_PATHS: set[str] = set()
+
+
+def _atexit_unlink_scratch() -> None:
+    """Best-effort cleanup of owned scratch pole files on abrupt process exit."""
+    with _SEQ_LOCK:
+        paths = list(_OWNED_SCRATCH_PATHS)
+        _OWNED_SCRATCH_PATHS.clear()
+    for p in paths:
+        try:
+            if os.path.lexists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+atexit.register(_atexit_unlink_scratch)
+
+
+def _register_scratch_path(path: str) -> None:
+    with _SEQ_LOCK:
+        _OWNED_SCRATCH_PATHS.add(os.path.abspath(str(path)))
+
+
+def _unregister_and_unlink(path: str | None, *, owned: bool) -> None:
+    if not path:
+        return
+    abs_p = os.path.abspath(str(path))
+    with _SEQ_LOCK:
+        _OWNED_SCRATCH_PATHS.discard(abs_p)
+    if not owned:
+        return
+    # SlabIO.close() already completes collective MPI-IO close across all ranks,
+    # so rank 0 can unlink without entering a new collective.
+    try:
+        is_r0 = int(jax.process_index()) == 0
+    except Exception:  # noqa: BLE001
+        is_r0 = True
+    if is_r0:
+        try:
+            if os.path.lexists(abs_p):
+                os.unlink(abs_p)
+        except OSError:
+            pass
+
+
+def disk_poles_policy(*, print_fn=print) -> str:
+    """Resolve ``LORRAX_DISK_POLES`` tri-state override: ``'auto'``, ``'on'``, or ``'off'``."""
+    raw = os.environ.get(_ENV_DISK_POLES)
+    if raw is None or not raw.strip():
+        return "auto"
+    tok = raw.strip().lower()
+    if tok == "auto":
+        return "auto"
+    if tok in ENV_TRUE:
+        return "on"
+    if tok in ENV_FALSE:
+        return "off"
+    key = (_ENV_DISK_POLES, raw)
+    if key not in _ENV_ANNOUNCED:
+        _ENV_ANNOUNCED.add(key)
+        print_fn(
+            f"  *** LORRAX SANITY: {_ENV_DISK_POLES}={raw!r} is not recognised.  "
+            f"Accepted: auto, {'/'.join(ENV_TRUE)} (on), {'/'.join(ENV_FALSE)} (off).  "
+            "Treating it as 'auto'. ***"
+        )
+    return "auto"
+
+
+def make_disk_pole_scratch_path(
+    tmp_dir: str,
+    *,
+    tag: str = "gn_ppm",
+    expected_bytes: int = 0,
+) -> str:
+    """Allocate a deterministic, rank-identical scratch HDF5 path under ``tmp_dir``."""
+    from file_io.paths import DVS_COLLECTIVE_LIMIT, dvs_reason
+
+    base_dir = os.path.abspath(str(tmp_dir))
+    os.makedirs(base_dir, exist_ok=True)
+    with _SEQ_LOCK:
+        seq = next(_SCRATCH_SEQ)
+    safe_tag = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in str(tag))
+    job_raw = os.environ.get("SLURM_JOB_ID") or os.environ.get("PBS_JOBID") or ""
+    job_tag = "".join(ch for ch in job_raw if ch.isalnum() or ch in ("_", "-"))
+    prefix = f"disk_poles_{safe_tag}_{job_tag}_{seq}" if job_tag else f"disk_poles_{safe_tag}_{seq}"
+    path = os.path.join(base_dir, f"{prefix}.scratch.h5")
+    reason = dvs_reason(path)
+    if reason is not None and int(expected_bytes) > DVS_COLLECTIVE_LIMIT:
+        raise RuntimeError(
+            f"GATE disk_poles_on_dvs: DiskPoleStore scratch file {path} requires "
+            f"{int(expected_bytes) / 1e9:.1f} GB and {reason}; DVS serves collective "
+            f"writes at stripe width 1 (limit {DVS_COLLECTIVE_LIMIT / 1e9:.1f} GB); "
+            "fix: place tmp/ on striped scratch (Perlmutter: $PSCRATCH)."
+        )
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Bit-packing for valid_mask (bool <-> int32, natively supported by phdf5 kS32)
+# ---------------------------------------------------------------------------
+
+_BIT_SHIFTS_U32 = np.arange(32, dtype=np.uint32)
+_BIT_MASKS_U32 = (np.uint32(1) << _BIT_SHIFTS_U32)
+
+
+def n_bitpack_words(nl: int) -> int:
+    """Number of 32-bit words needed to bit-pack ``nl`` booleans."""
+    return max(1, (int(nl) + 31) // 32)
+
+
+def pack_bool_mask_bits_np(mask_bool: np.ndarray) -> np.ndarray:
+    """Bit-pack boolean array ``(..., nl)`` into ``(..., ceil(nl / 32))`` ``int32``."""
+    arr = np.asarray(mask_bool, dtype=np.bool_)
+    nl = int(arr.shape[-1])
+    n_words = n_bitpack_words(nl)
+    pad = n_words * 32 - nl
+    if pad:
+        pad_width = [(0, 0)] * (arr.ndim - 1) + [(0, pad)]
+        arr = np.pad(arr, pad_width, mode="constant", constant_values=False)
+    grouped = arr.reshape(arr.shape[:-1] + (n_words, 32))
+    packed_u32 = np.bitwise_or.reduce(
+        grouped.astype(np.uint32) << _BIT_SHIFTS_U32, axis=-1
+    )
+    return np.ascontiguousarray(packed_u32.view(np.int32))
+
+
+def unpack_bool_mask_bits_np(
+    words_i32: np.ndarray,
+    *,
+    col_start: int = 0,
+    n_cols: int,
+    word_start: int = 0,
+) -> np.ndarray:
+    """Unpack ``int32`` bitwords covering ``[word_start, ...)`` into bool ``(..., n_cols)``."""
+    w = np.asarray(words_i32, dtype=np.int32).view(np.uint32)
+    bits = ((w[..., None] >> _BIT_SHIFTS_U32) & np.uint32(1)).astype(np.bool_)
+    flat = bits.reshape(w.shape[:-1] + (w.shape[-1] * 32,))
+    bit_off = int(col_start) - int(word_start) * 32
+    return np.ascontiguousarray(flat[..., bit_off : bit_off + int(n_cols)])
+
+
+@lru_cache(maxsize=32)
+def _pack_bool_strip_program(mesh_xy: Mesh, strip_rows: int, nl: int):
+    """Cached ``shard_map`` slicing ``[r0:r0+strip_rows]`` from 1-q bool face -> ``int32`` words."""
+    sr = int(strip_rows)
+    n_c = int(nl)
+    n_words = n_bitpack_words(n_c)
+    pad = n_words * 32 - n_c
+    shifts = jnp.arange(32, dtype=jnp.uint32)
+
+    def _local(mask_1q, r0):
+        sl = jax.lax.dynamic_slice_in_dim(mask_1q, r0, sr, axis=1)  # (1, sr, nl)
+        if pad:
+            sl = jnp.pad(sl, ((0, 0), (0, 0), (0, pad)), constant_values=False)
+        grouped = sl.reshape((1, sr, n_words, 32)).astype(jnp.uint32)
+        packed = jnp.sum(grouped << shifts, axis=-1, dtype=jnp.uint32)
+        words_i32 = jax.lax.bitcast_convert_type(packed, jnp.int32)
+        return words_i32[:, None, :, :]  # (1, 1, sr, n_words)
+
+    sm = jax.shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P()),
+        out_specs=P(None, ("x", "y"), None, None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
+
+
+@lru_cache(maxsize=32)
+def _unpack_bool_strip_program(mesh_xy: Mesh, n_cols: int, bit_off: int):
+    """Cached ``shard_map`` unpacking ``(1, 1, sr, w_cnt)`` ``int32`` words -> ``(1, sr, n_cols)`` bool."""
+    nc = int(n_cols)
+    bo = int(bit_off)
+    shifts = jnp.arange(32, dtype=jnp.uint32)
+
+    def _local(words_4d):
+        w = jax.lax.bitcast_convert_type(words_4d[:, 0, :, :], jnp.uint32)  # (1, sr, w_cnt)
+        bits = ((w[..., None] >> shifts) & jnp.uint32(1)).astype(jnp.bool_)
+        flat = bits.reshape((w.shape[0], w.shape[1], w.shape[2] * 32))
+        return jax.lax.dynamic_slice_in_dim(flat, bo, nc, axis=2)
+
+    sm = jax.shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=P(None, ("x", "y"), None, None),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+
+
+# ---------------------------------------------------------------------------
+# Zero-comm shard_map converters between face P(..., 'x', 'y') and rank slabs
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=64)
+def _face_1q_strip_to_rank_slab_program(mesh_xy: Mesh, strip_rows: int):
+    """Extract local rows ``[r0:r0+strip_rows]`` from ``(1, mu, nu)`` -> ``(1, 1, P, sr, nl)``."""
+    sr = int(strip_rows)
+
+    def _local(arr_1q, r0):
+        sl = jax.lax.dynamic_slice_in_dim(arr_1q, r0, sr, axis=1)  # (1, sr, nl)
+        return sl[None, :, None, :, :]  # (1, 1, 1, sr, nl)
+
+    sm = jax.shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P()),
+        out_specs=P(None, None, ("x", "y"), None, None),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm,
+        out_shardings=NamedSharding(mesh_xy, P(None, None, ("x", "y"), None, None)),
+    )
+
+
+@lru_cache(maxsize=64)
+def _face_4d_strip_to_rank_slab_program(mesh_xy: Mesh, strip_rows: int):
+    """Extract local ``[p, q, r0:r0+sr, :]`` from 4D ``(n_p, n_q, mu, nu)`` -> ``(1, 1, P, sr, nl)``."""
+    sr = int(strip_rows)
+
+    def _local(arr_4d, p_idx, q_idx, r0):
+        pq = jax.lax.dynamic_slice(
+            arr_4d, (p_idx, q_idx, r0, jnp.int32(0)), (1, 1, sr, arr_4d.shape[3])
+        )  # (1, 1, sr, nl)
+        return pq[:, :, None, :, :]  # (1, 1, 1, sr, nl)
+
+    sm = jax.shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, None, "x", "y"), P(), P(), P()),
+        out_specs=P(None, None, ("x", "y"), None, None),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm,
+        out_shardings=NamedSharding(mesh_xy, P(None, None, ("x", "y"), None, None)),
+    )
+
+
+@lru_cache(maxsize=32)
+def _sharded_zeros_4d_program(mesh_xy: Mesh, shape_4d: tuple[int, int, int, int], dtype):
+    """Allocate a zero-filled 4D ``P(None, None, 'x', 'y')`` array directly on devices."""
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    n_p, n_q, mu_s, nu_s = (int(v) for v in shape_4d)
+    loc = (n_p, n_q, mu_s // px, nu_s // py)
+    jdt = jnp.dtype(dtype)
+    sh_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+
+    def _zeros():
+        return jnp.zeros(loc, dtype=jdt)
+
+    sm = jax.shard_map(_zeros, mesh=mesh_xy, in_specs=(), out_specs=P(None, None, "x", "y"), check_vma=False)
+    return jax.jit(sm, out_shardings=sh_4d)
+
+
+@lru_cache(maxsize=64)
+def _rank_slab_insert_4d_program(mesh_xy: Mesh, col_slice_width: int | None = None):
+    """Insert ``(np_s, nq_s, P, h, w_in)`` rank slab into donated ``(n_p, n_q, px*S_mu, py*S_nu)``."""
+    cw = None if col_slice_width is None else int(col_slice_width)
+    sh_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+
+    def _local(dst, slab, p0, q0, r_rel, col_off):
+        src = slab[:, :, 0, :, :]  # (np_s, nq_s, h, w_in)
+        if cw is not None:
+            src = jax.lax.dynamic_slice_in_dim(src, col_off, cw, axis=3)
+        return jax.lax.dynamic_update_slice(dst, src, (p0, q0, r_rel, jnp.int32(0)))
+
+    sm = jax.shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(
+            P(None, None, "x", "y"),
+            P(None, None, ("x", "y"), None, None),
+            P(), P(), P(), P(),
+        ),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(sm, donate_argnums=(0,), out_shardings=sh_4d)
+
+
+@lru_cache(maxsize=32)
+def _rank_slab_to_face_3d_program(mesh_xy: Mesh, col_slice_width: int | None = None):
+    """Convert ``(1, 1, P, h, w_in)`` rank slab -> ``(1, px*h, py*w_out)`` at ``P(None, 'x', 'y')``."""
+    cw = None if col_slice_width is None else int(col_slice_width)
+    sh_3d = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    def _local(slab, col_off):
+        src = slab[0, :, 0, :, :]  # (1, h, w_in)
+        if cw is not None:
+            src = jax.lax.dynamic_slice_in_dim(src, col_off, cw, axis=2)
+        return src
+
+    sm = jax.shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, None, ("x", "y"), None, None), P()),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=sh_3d)
+
+
+def _adaptive_strip_rows(
+    *,
+    op: str,
+    ml: int,
+    nl: int,
+    itemsize: int,
+    nranks: int,
+    hard_cap: int,
+) -> int:
+    """Compute deterministic per-rank strip height (rows) bounded by ``adaptive_chunk_bytes``."""
+    from file_io.slab_io import adaptive_chunk_bytes
+
+    row_bytes = max(1, int(nl) * int(itemsize))
+    local_total = max(1, int(ml) * row_bytes)
+    dec = adaptive_chunk_bytes(
+        op=op,
+        local_bytes=local_total,
+        row_bytes=row_bytes,
+        nranks=max(1, int(nranks)),
+        hard_cap=int(hard_cap),
+        is_1d_sharded=True,
+    )
+    budget = max(row_bytes, min(int(dec.chunk_bytes), int(hard_cap)))
+    return max(1, min(int(ml), budget // row_bytes))
+
+
+def _local_shards_as_numpy(arr: jax.Array, *, squeeze_4d_to_2d: bool = True) -> dict:
+    """Extract THIS process's local shards as NumPy arrays (zero all-gather; strip-bounded)."""
+    out: dict = {}
+    for sh in arr.addressable_shards:
+        buf = np.asarray(sh.data)
+        if squeeze_4d_to_2d:
+            # (1, 1, 1, h, w) -> (h, w) or (1, 1, h, w) -> (h, w)
+            buf = buf.reshape(buf.shape[-2], buf.shape[-1])
+        out[sh.device] = buf
+    return out
+
+
+def _delete_array(arr) -> None:
+    if isinstance(arr, jax.Array) and not arr.is_deleted():
+        arr.delete()
+
+
+@dataclass(frozen=True)
+class _DiskFieldDescriptor:
+    """Zero-byte metadata shim exposing ``.shape``, ``.dtype``, ``.ndim`` for ``DiskPoleSource``."""
+
+    shape: tuple[int, ...]
+    dtype: np.dtype
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+
+# ---------------------------------------------------------------------------
+# DiskPoleStore — writable/mutable SlabIO pole scratch store (screening -> PPM)
+# ---------------------------------------------------------------------------
+
+class DiskPoleStore:
+    """Scratch ``SlabIO`` store holding raw/finalized GN/HL-PPM or MPA poles on disk (0 B host RAM).
+
+    Datasets (all rank-local contiguous, native ``phdf5`` dtypes only):
+      * ``Omega``: ``(n_p, n_q, P, ml, nl)`` (``float64`` or ``complex128``)
+      * ``B``: ``(n_p, n_q, P, ml, nl)`` (``complex128``)
+      * ``B_odd`` (if ``ordered``): ``(n_p, n_q, P, ml, nl)`` (``complex128``)
+      * ``valid_mask_bits`` (if ``has_valid``): ``(n_q, P, ml, ceil(nl/32))`` (``int32``)
+    """
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        n_p: int,
+        n_q: int,
+        n_mu_pad: int,
+        mesh_xy: Mesh,
+        omega_dtype=np.float64,
+        ordered: bool = False,
+        has_valid: bool = True,
+        owned: bool = True,
+        write_strip_cap_bytes: int = _WRITE_STRIP_CAP_BYTES,
+        read_strip_cap_bytes: int = _READ_STRIP_CAP_BYTES,
+    ) -> None:
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        if int(n_mu_pad) % px != 0 or int(n_mu_pad) % py != 0:
+            raise ValueError(
+                f"DiskPoleStore: n_mu_pad={n_mu_pad} must be divisible by mesh ({px}, {py})"
+            )
+        self.path = os.path.abspath(str(path))
+        self.n_p = int(n_p)
+        self.n_q = int(n_q)
+        self.n_mu_pad = int(n_mu_pad)
+        self.mesh_xy = mesh_xy
+        self.px = px
+        self.py = py
+        self.world = px * py
+        self.ml = self.n_mu_pad // px
+        self.nl = self.n_mu_pad // py
+        self.n_words = n_bitpack_words(self.nl)
+        self.omega_dtype = np.dtype(omega_dtype)
+        self.b_dtype = np.dtype(np.complex128)
+        self.ordered = bool(ordered)
+        self.has_valid = bool(has_valid)
+        self.owned = bool(owned)
+        self.write_strip_cap_bytes = max(4096, int(write_strip_cap_bytes))
+        self.read_strip_cap_bytes = max(4096, int(read_strip_cap_bytes))
+        self.sharding_3d = NamedSharding(mesh_xy, P(None, "x", "y"))
+        self.sharding_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        self.sharding_rank_5d = NamedSharding(mesh_xy, P(None, None, ("x", "y"), None, None))
+        self.sharding_rank_4d = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+        self._io = None
+        self._io_mode: str | None = None
+        self._released = False
+        if self.owned:
+            _register_scratch_path(self.path)
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        """Logical 3-D ``(n_q, n_mu_pad, n_mu_pad)`` shape (matching ``QHostSpill``)."""
+        return (self.n_q, self.n_mu_pad, self.n_mu_pad)
+
+    @property
+    def shape_4d(self) -> tuple[int, int, int, int]:
+        return (self.n_p, self.n_q, self.n_mu_pad, self.n_mu_pad)
+
+    @property
+    def expected_bytes(self) -> int:
+        """Total file payload bytes across all datasets (for Lustre prestriping)."""
+        elems = int(self.n_p) * int(self.n_q) * int(self.n_mu_pad) * int(self.n_mu_pad)
+        bpe = int(self.omega_dtype.itemsize) + int(self.b_dtype.itemsize) * (2 if self.ordered else 1)
+        valid_b = (
+            int(self.n_q) * int(self.world) * int(self.ml) * int(self.n_words) * 4
+            if self.has_valid else 0
+        )
+        return elems * bpe + valid_b
+
+    def open_write(self) -> "DiskPoleStore":
+        """Open the backing ``SlabIO(mode='w')`` handle and pre-create all pole datasets."""
+        from file_io.slab_io import SlabIO
+
+        if self._released:
+            raise RuntimeError("DiskPoleStore: cannot open after release()")
+        if self._io is not None:
+            self.close_io()
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        io = SlabIO(
+            self.path,
+            mode="w",
+            mesh=self.mesh_xy,
+            expected_bytes=self.expected_bytes,
+        )
+        try:
+            ds_shape = (self.n_p, self.n_q, self.world, self.ml, self.nl)
+            io.create_dataset("Omega", shape=ds_shape, dtype=self.omega_dtype)
+            io.create_dataset("B", shape=ds_shape, dtype=self.b_dtype)
+            if self.ordered:
+                io.create_dataset("B_odd", shape=ds_shape, dtype=self.b_dtype)
+            if self.has_valid:
+                io.create_dataset(
+                    "valid_mask_bits",
+                    shape=(self.n_q, self.world, self.ml, self.n_words),
+                    dtype=np.int32,
+                )
+        except BaseException:
+            io.close()
+            raise
+        self._io = io
+        self._io_mode = "w"
+        return self
+
+    def open_io(self, mode: str = "r"):
+        """Open (or reuse) a ``SlabIO`` handle in ``'r'`` or ``'a'`` mode."""
+        from file_io.slab_io import SlabIO
+
+        if self._released:
+            raise RuntimeError("DiskPoleStore: store was already released")
+        if self._io is not None:
+            if self._io_mode == mode:
+                return self._io
+            self.close_io()
+        self._io = SlabIO(self.path, mode=mode, mesh=self.mesh_xy)
+        self._io_mode = mode
+        return self._io
+
+    def close_io(self) -> None:
+        """Close the active ``SlabIO`` handle without unlinking the file."""
+        io = self._io
+        self._io = None
+        self._io_mode = None
+        if io is not None:
+            io.close()
+
+    def finish_writes(self) -> None:
+        """Drain and close the ``mode='w'`` handle so the scratch file is committed."""
+        if self._io is not None and self._io_mode in ("w", "a"):
+            self._io.sync_writes()
+        self.close_io()
+
+    def release(self, *, unlink: bool | None = None) -> None:
+        """Close any open ``SlabIO`` handle and unlink the scratch file if owned."""
+        do_unlink = self.owned if unlink is None else bool(unlink)
+        try:
+            self.close_io()
+        finally:
+            self._released = True
+            _unregister_and_unlink(self.path, owned=do_unlink)
+
+    def _write_1q_field(self, name: str, arr_1q: jax.Array, *, p_idx: int, q_idx: int) -> None:
+        """Stream 1-q ``P(None, 'x', 'y')`` GPU array into ``name`` in ``<= 64 MiB`` strips."""
+        io = self._io
+        if io is None or self._io_mode not in ("w", "a"):
+            raise RuntimeError(f"DiskPoleStore._write_1q_field({name!r}): store not open for write")
+        dt = np.dtype(arr_1q.dtype)
+        sr = _adaptive_strip_rows(
+            op="write",
+            ml=self.ml,
+            nl=self.nl,
+            itemsize=dt.itemsize,
+            nranks=self.world,
+            hard_cap=self.write_strip_cap_bytes,
+        )
+        rep0 = NamedSharding(self.mesh_xy, P())
+        for r0 in range(0, self.ml, sr):
+            h = min(sr, self.ml - r0)
+            prog = _face_1q_strip_to_rank_slab_program(self.mesh_xy, h)
+            r0_d = _coll.device_put_process_local_cached(np.int32(r0), rep0)
+            slab = prog(arr_1q, r0_d)
+            try:
+                io.write_slab(name, slab, offset=(int(p_idx), int(q_idx), 0, int(r0), 0))
+                io.sync_writes()
+            finally:
+                _delete_array(slab)
+
+    def _write_1q_valid_mask(self, mask_1q: jax.Array, *, q_idx: int) -> None:
+        """Bit-pack and stream 1-q bool ``P(None, 'x', 'y')`` mask into ``valid_mask_bits``."""
+        io = self._io
+        if io is None or self._io_mode not in ("w", "a"):
+            raise RuntimeError("DiskPoleStore._write_1q_valid_mask: store not open for write")
+        sr = _adaptive_strip_rows(
+            op="write",
+            ml=self.ml,
+            nl=self.n_words,
+            itemsize=4,
+            nranks=self.world,
+            hard_cap=self.write_strip_cap_bytes,
+        )
+        rep0 = NamedSharding(self.mesh_xy, P())
+        for r0 in range(0, self.ml, sr):
+            h = min(sr, self.ml - r0)
+            prog = _pack_bool_strip_program(self.mesh_xy, h, self.nl)
+            r0_d = _coll.device_put_process_local_cached(np.int32(r0), rep0)
+            words = prog(mask_1q, r0_d)
+            try:
+                io.write_slab("valid_mask_bits", words, offset=(int(q_idx), 0, int(r0), 0))
+                io.sync_writes()
+            finally:
+                _delete_array(words)
+
+    def write_1q(
+        self,
+        q_idx: int,
+        o_q: jax.Array,
+        b_q: jax.Array,
+        g_q: jax.Array | None = None,
+        anti_q: jax.Array | None = None,
+        *,
+        p_idx: int = 0,
+        delete: bool = True,
+    ) -> None:
+        """Stream one ``q`` of ``(o_q, b_q[, g_q][, anti_q])`` directly from GPU to ``SlabIO``."""
+        try:
+            self._write_1q_field("Omega", o_q, p_idx=p_idx, q_idx=q_idx)
+            if delete:
+                _delete_array(o_q)
+            self._write_1q_field("B", b_q, p_idx=p_idx, q_idx=q_idx)
+            if delete:
+                _delete_array(b_q)
+            if self.has_valid and g_q is not None:
+                self._write_1q_valid_mask(g_q, q_idx=q_idx)
+                if delete:
+                    _delete_array(g_q)
+            if self.ordered and anti_q is not None:
+                self._write_1q_field("B_odd", anti_q, p_idx=p_idx, q_idx=q_idx)
+                if delete:
+                    _delete_array(anti_q)
+        finally:
+            if delete:
+                for arr in (o_q, b_q, g_q, anti_q):
+                    _delete_array(arr)
+
+    def write_4d_arrays(
+        self,
+        Omega_p: jax.Array,
+        B_p: jax.Array,
+        B_odd_p: jax.Array | None = None,
+        *,
+        delete: bool = False,
+    ) -> None:
+        """Stream full 4D ``(n_p, n_q, mu_pad, mu_pad)`` GPU arrays in ``<= 64 MiB`` strips."""
+        io = self._io
+        if io is None or self._io_mode not in ("w", "a"):
+            raise RuntimeError("DiskPoleStore.write_4d_arrays: store not open for write")
+        rep0 = NamedSharding(self.mesh_xy, P())
+        pairs = [("Omega", Omega_p), ("B", B_p)]
+        if self.ordered and B_odd_p is not None:
+            pairs.append(("B_odd", B_odd_p))
+        try:
+            for name, arr in pairs:
+                dt = np.dtype(arr.dtype)
+                sr = _adaptive_strip_rows(
+                    op="write",
+                    ml=self.ml,
+                    nl=self.nl,
+                    itemsize=dt.itemsize,
+                    nranks=self.world,
+                    hard_cap=self.write_strip_cap_bytes,
+                )
+                for p_i in range(self.n_p):
+                    p_d = _coll.device_put_process_local_cached(np.int32(p_i), rep0)
+                    for q_i in range(self.n_q):
+                        q_d = _coll.device_put_process_local_cached(np.int32(q_i), rep0)
+                        for r0 in range(0, self.ml, sr):
+                            h = min(sr, self.ml - r0)
+                            prog = _face_4d_strip_to_rank_slab_program(self.mesh_xy, h)
+                            r0_d = _coll.device_put_process_local_cached(np.int32(r0), rep0)
+                            slab = prog(arr, p_d, q_d, r0_d)
+                            try:
+                                io.write_slab(name, slab, offset=(p_i, q_i, 0, r0, 0))
+                                io.sync_writes()
+                            finally:
+                                _delete_array(slab)
+                if delete:
+                    _delete_array(arr)
+        finally:
+            if delete:
+                for arr in (Omega_p, B_p, B_odd_p):
+                    _delete_array(arr)
+
+    def iter_q_row_strips(
+        self,
+        q_idx: int,
+        *,
+        fields: Sequence[str] = ("Omega",),
+        p_idx: int = 0,
+        strip_bytes: int | None = None,
+        io=None,
+    ):
+        """Yield ``(r0, r1, field_to_dev_map)`` of local NumPy strips ``(h, nl)`` (0 all-gather).
+
+        Each yielded dict maps ``field_name -> {dev: np.ndarray((h, nl))}`` for
+        this process's addressable devices only.  When ``'valid_mask'`` is
+        requested, unpacks ``valid_mask_bits`` to ``bool`` ``(h, nl)``.
+        """
+        own_io = io is None
+        h_io = self.open_io("r") if own_io else io
+        field_tuple = tuple(fields)
+        bpe = 0
+        for f in field_tuple:
+            if f == "Omega":
+                bpe += int(self.omega_dtype.itemsize)
+            elif f in ("B", "B_odd"):
+                bpe += int(self.b_dtype.itemsize)
+            elif f == "valid_mask":
+                bpe += 1
+            else:
+                raise ValueError(f"DiskPoleStore.iter_q_row_strips: unknown field {f!r}")
+        cap = int(self.write_strip_cap_bytes if strip_bytes is None else strip_bytes)
+        sr = max(1, min(self.ml, cap // max(1, self.nl * max(1, bpe))))
+        try:
+            for r0 in range(0, self.ml, sr):
+                h = min(sr, self.ml - r0)
+                r1 = r0 + h
+                out: dict[str, dict] = {}
+                for f in field_tuple:
+                    if f == "valid_mask":
+                        if not self.has_valid:
+                            out[f] = None
+                            continue
+                        w_arr = h_io.read_slab(
+                            "valid_mask_bits",
+                            shape=(1, self.world, h, self.n_words),
+                            offset=(int(q_idx), 0, r0, 0),
+                            dtype=np.int32,
+                            mesh=self.mesh_xy,
+                            partition_spec=P(None, ("x", "y"), None, None),
+                        )
+                        try:
+                            w_map = _local_shards_as_numpy(w_arr, squeeze_4d_to_2d=True)
+                            out[f] = {
+                                dev: unpack_bool_mask_bits_np(buf, col_start=0, n_cols=self.nl)
+                                for dev, buf in w_map.items()
+                            }
+                        finally:
+                            _delete_array(w_arr)
+                    else:
+                        dt = self.omega_dtype if f == "Omega" else self.b_dtype
+                        s_arr = h_io.read_slab(
+                            f,
+                            shape=(1, 1, self.world, h, self.nl),
+                            offset=(int(p_idx), int(q_idx), 0, r0, 0),
+                            dtype=dt,
+                            mesh=self.mesh_xy,
+                            partition_spec=P(None, None, ("x", "y"), None, None),
+                        )
+                        try:
+                            out[f] = _local_shards_as_numpy(s_arr, squeeze_4d_to_2d=True)
+                        finally:
+                            _delete_array(s_arr)
+                yield r0, r1, out
+        finally:
+            if own_io:
+                self.close_io()
+
+    def write_q_row_strip_np(
+        self,
+        io,
+        q_idx: int,
+        r0: int,
+        r1: int,
+        *,
+        p_idx: int = 0,
+        field_maps: dict[str, dict],
+    ) -> None:
+        """Write local NumPy ``{dev: (h, nl)}`` strips back into ``io`` (``mode='a'``/``'w'``)."""
+        h = int(r1) - int(r0)
+        if h <= 0:
+            return
+        local_devs = _coll._ordered_local_devices(
+            self.sharding_rank_5d,
+            list(next(iter(field_maps.values())).keys()),
+        )
+        for name, dev_map in field_maps.items():
+            if dev_map is None:
+                continue
+            dt = self.omega_dtype if name == "Omega" else self.b_dtype
+            pairs = [
+                (d, np.ascontiguousarray(dev_map[d], dtype=dt).reshape(1, 1, 1, h, self.nl))
+                for d in local_devs
+            ]
+            slab = _coll.put_local_device_shards(
+                (1, 1, self.world, h, self.nl), self.sharding_rank_5d, pairs
+            )
+            try:
+                io.write_slab(name, slab, offset=(int(p_idx), int(q_idx), 0, int(r0), 0))
+                io.sync_writes()
+            finally:
+                _delete_array(slab)
+
+    def read_subtile_field(
+        self,
+        io,
+        name: str,
+        rs: int,
+        S_mu: int,
+        cs: int,
+        S_nu: int,
+        *,
+        p_lo: int = 0,
+        p_hi: int | None = None,
+        q_indices: Sequence[int] | None = None,
+    ) -> jax.Array:
+        """Read ``[p_lo:p_hi, q_indices, rs:rs+S_mu, cs:cs+S_nu]`` into ``P(None, None, 'x', 'y')``.
+
+        Streams in bounded ``<= read_strip_cap_bytes`` (default 256 MiB/rank) strips.
+        When ``cs == 0 and S_nu == nl`` (full local columns) OR when ``S_nu * itemsize``
+        is below ``2 MiB`` with ``nl / S_nu <= 2``, reads full contiguous rows so
+        ``SlabIO`` always hits the zero-collective ``"as-is"`` independent Lustre path
+        and slices columns on device during the donated insert.
+        """
+        p0 = int(p_lo)
+        p1 = self.n_p if p_hi is None else int(p_hi)
+        np_out = p1 - p0
+        qs = list(range(self.n_q)) if q_indices is None else [int(q) for q in q_indices]
+        nq_out = len(qs)
+        dt = self.omega_dtype if name == "Omega" else self.b_dtype
+        sm, sn = int(S_mu), int(S_nu)
+        rs_i, cs_i = int(rs), int(cs)
+        dst_shape = (np_out, nq_out, self.px * sm, self.py * sn)
+        dst = _sharded_zeros_4d_program(self.mesh_xy, dst_shape, dt)()
+        rep0 = NamedSharding(self.mesh_xy, P())
+
+        full_cols = (cs_i == 0 and sn == self.nl)
+        use_full_row_read = full_cols or (
+            sn * int(dt.itemsize) < _CONTIG_MIN_RUN_BYTES
+            and self.nl <= 2 * max(1, sn)
+        )
+        read_cols = self.nl if use_full_row_read else sn
+        read_cs = 0 if use_full_row_read else cs_i
+        col_off_dev = _coll.device_put_process_local_cached(
+            np.int32(cs_i if use_full_row_read else 0), rep0
+        )
+        insert_prog = _rank_slab_insert_4d_program(
+            self.mesh_xy, None if full_cols or (not use_full_row_read) else sn
+        )
+        sr = _adaptive_strip_rows(
+            op="read",
+            ml=sm,
+            nl=read_cols,
+            itemsize=int(dt.itemsize),
+            nranks=self.world,
+            hard_cap=self.read_strip_cap_bytes,
+        )
+        try:
+            for p_rel, p_src in enumerate(range(p0, p1)):
+                p_d = _coll.device_put_process_local_cached(np.int32(p_rel), rep0)
+                for q_rel, q_src in enumerate(qs):
+                    q_d = _coll.device_put_process_local_cached(np.int32(q_rel), rep0)
+                    for r_rel in range(0, sm, sr):
+                        h = min(sr, sm - r_rel)
+                        slab = io.read_slab(
+                            name,
+                            shape=(1, 1, self.world, h, read_cols),
+                            offset=(p_src, q_src, 0, rs_i + r_rel, read_cs),
+                            dtype=dt,
+                            mesh=self.mesh_xy,
+                            partition_spec=P(None, None, ("x", "y"), None, None),
+                        )
+                        try:
+                            r_d = _coll.device_put_process_local_cached(np.int32(r_rel), rep0)
+                            dst = insert_prog(dst, slab, p_d, q_d, r_d, col_off_dev)
+                        finally:
+                            _delete_array(slab)
+            return dst
+        except BaseException:
+            _delete_array(dst)
+            raise
+
+    def read_1q_field(self, io, name: str, q_idx: int, *, p_idx: int = 0) -> jax.Array:
+        """Read one ``(1, n_mu_pad, n_mu_pad)`` ``P(None, 'x', 'y')`` slice."""
+        arr_4d = self.read_subtile_field(
+            io, name, 0, self.ml, 0, self.nl,
+            p_lo=p_idx, p_hi=p_idx + 1, q_indices=(int(q_idx),),
+        )
+        out = arr_4d[0]
+        _delete_array(arr_4d)
+        return out
+
+    def read_strip_3d_for_invalid_static(
+        self,
+        io,
+        q_idx: int,
+        r0: int,
+        h: int,
+        c0: int,
+        w: int,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Read one bounded ``(1, px*h, py*w)`` GPU strip of ``(Omega, B, valid_mask)``."""
+        rep0 = NamedSharding(self.mesh_xy, P())
+        z0 = _coll.device_put_process_local_cached(np.int32(0), rep0)
+        to_3d = _rank_slab_to_face_3d_program(self.mesh_xy, None)
+        om_s = b_s = val_s = None
+        try:
+            om_raw = io.read_slab(
+                "Omega",
+                shape=(1, 1, self.world, int(h), int(w)),
+                offset=(0, int(q_idx), 0, int(r0), int(c0)),
+                dtype=self.omega_dtype,
+                mesh=self.mesh_xy,
+                partition_spec=P(None, None, ("x", "y"), None, None),
+            )
+            try:
+                om_s = to_3d(om_raw, z0)
+            finally:
+                _delete_array(om_raw)
+
+            b_raw = io.read_slab(
+                "B",
+                shape=(1, 1, self.world, int(h), int(w)),
+                offset=(0, int(q_idx), 0, int(r0), int(c0)),
+                dtype=self.b_dtype,
+                mesh=self.mesh_xy,
+                partition_spec=P(None, None, ("x", "y"), None, None),
+            )
+            try:
+                b_s = to_3d(b_raw, z0)
+            finally:
+                _delete_array(b_raw)
+
+            if self.has_valid:
+                w0 = int(c0) // 32
+                w1 = (int(c0) + int(w) + 31) // 32
+                w_cnt = max(1, w1 - w0)
+                v_raw = io.read_slab(
+                    "valid_mask_bits",
+                    shape=(1, self.world, int(h), w_cnt),
+                    offset=(int(q_idx), 0, int(r0), w0),
+                    dtype=np.int32,
+                    mesh=self.mesh_xy,
+                    partition_spec=P(None, ("x", "y"), None, None),
+                )
+                try:
+                    bit_off = int(c0) - w0 * 32
+                    val_s = _unpack_bool_strip_program(self.mesh_xy, int(w), bit_off)(v_raw)
+                finally:
+                    _delete_array(v_raw)
+            else:
+                val_s = jnp.ones_like(om_s, dtype=bool)
+            return om_s, b_s, val_s
+        except BaseException:
+            for arr in (val_s, b_s, om_s):
+                _delete_array(arr)
+            raise
+
+    def count_invalid(self) -> tuple[np.ndarray, np.ndarray]:
+        """Stream-count ``(n_total_q, n_invalid_q)`` globally across all ranks (0 B retained RAM)."""
+        from gw.ppm_sigma import _count_invalid_qhost_chunk
+
+        n_total_q = np.zeros(self.n_q, dtype=np.int64)
+        n_invalid_q = np.zeros(self.n_q, dtype=np.int64)
+        fields = ("Omega", "valid_mask") if self.has_valid else ("Omega",)
+        io = self.open_io("r")
+        try:
+            for q in range(self.n_q):
+                for _r0, _r1, strip in self.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
+                    om_map = strip["Omega"]
+                    val_map = strip.get("valid_mask")
+                    for dev, om_buf in om_map.items():
+                        val_buf = None if val_map is None else val_map[dev]
+                        nt_c, ni_c = _count_invalid_qhost_chunk(om_buf, val_buf)
+                        n_total_q[q] += nt_c
+                        n_invalid_q[q] += ni_c
+        finally:
+            self.close_io()
+        counts_all = _coll.all_gather_processes(np.stack([n_total_q, n_invalid_q], axis=0))
+        counts_sum = np.sum(counts_all, axis=0, dtype=np.int64)
+        return counts_sum[0], counts_sum[1]
+
+
+# ---------------------------------------------------------------------------
+# DiskPoleSource — Sigma_c drop-in twin of MemoryPoleSource(host_staged=True)
+# ---------------------------------------------------------------------------
+
+class DiskPoleSource:
+    """Disk-backed pole source for ``Sigma_c`` matching :class:`MemoryPoleSource`'s interface.
+
+    Keeps ``0 B`` of pole arrays in Host RAM while serving:
+      * :meth:`summarize_host_staged` (streaming CPU pole census)
+      * :meth:`read_subtile_2d` (bounded ``<= 256 MiB`` strip reads into 4D ``P(None, None, 'x', 'y')``)
+      * :meth:`read_row_slab`
+      * :meth:`read` (full-tile slice read for small runs / MPA compatibility)
+      * :meth:`release` (closes ``SlabIO`` handle and unlinks owned scratch file)
+    """
+
+    def __init__(
+        self,
+        store: DiskPoleStore,
+        *,
+        n_mu_logical: int,
+        provenance: dict,
+        q_wedge=None,
+        axis=None,
+        already_packed: bool = False,
+        owns_store: bool = True,
+    ) -> None:
+        self._store = store
+        self._owns_store = bool(owns_store)
+        self.host_staged = True
+        self.disk_backed = True
+        self.mesh_xy = store.mesh_xy
+        self.already_packed = bool(already_packed)
+        self._sharding_4d = store.sharding_4d
+        self.n_poles = int(store.n_p)
+        self.n_q = int(store.n_q)
+        self.q_wedge = q_wedge
+        self._ml = int(store.ml)
+        self._nl = int(store.nl)
+        self._released = False
+        self._ctx_depth = 0
+
+        # Zero-byte descriptors so callers checking reader.Omega.dtype / .shape / reader.B_odd
+        # match MemoryPoleSource without allocating any host arrays.
+        self.Omega = _DiskFieldDescriptor(
+            shape=(store.n_q, store.n_mu_pad, store.n_mu_pad) if store.n_p == 1 else store.shape_4d,
+            dtype=store.omega_dtype,
+        )
+        self.B = _DiskFieldDescriptor(
+            shape=(store.n_q, store.n_mu_pad, store.n_mu_pad) if store.n_p == 1 else store.shape_4d,
+            dtype=store.b_dtype,
+        )
+        self.B_odd = (
+            _DiskFieldDescriptor(
+                shape=(store.n_q, store.n_mu_pad, store.n_mu_pad) if store.n_p == 1 else store.shape_4d,
+                dtype=store.b_dtype,
+            )
+            if store.ordered else None
+        )
+        self.ledger = {
+            "n_p": int(store.n_p),
+            "n_q": int(store.n_q),
+            "n_mu": int(n_mu_logical),
+            "ordered_residues": bool(store.ordered),
+            "q_storage": "full" if q_wedge is None and axis is None else "ibz",
+            "energy_unit": "Ry",
+            "provenance": dict(provenance),
+        }
+
+    @property
+    def path(self) -> str:
+        return self._store.path
+
+    @classmethod
+    def from_ppm_disk_store(
+        cls,
+        store: DiskPoleStore,
+        *,
+        keep_invalid: bool,
+        consume: bool,
+        n_mu_logical: int | None = None,
+        mesh_xy: Mesh,
+        provenance: dict,
+        q_wedge=None,
+        axis=None,
+        already_packed: bool = False,
+        active_mask=None,
+        apply_live_mask: bool = True,
+    ) -> "DiskPoleSource":
+        """Fused 1-pass live-pole mask + logical-centroid mask + finite/half-plane validation.
+
+        When ``consume=True``, updates ``store`` in place via ``SlabIO(mode='a')``
+        (zero extra disk space, zero pole host RAM).  When ``consume=False``,
+        writes masked poles to a fresh owned scratch file beside ``store.path``
+        so the caller's ``store`` remains unmodified.
+        """
+        from gw.mpa.sigma import _cpu_pool_workers, _validate_pole_chunk
+        from runtime.padding import padded_mu_extent
+
+        n_mu = int(axis.logical if n_mu_logical is None else n_mu_logical)
+        n_mu_pad = int(store.n_mu_pad)
+        if already_packed and active_mask is not None:
+            mask_np = np.asarray(active_mask, dtype=bool)
+            if mask_np.ndim != 1 or (n_mu_pad, n_mu_pad) != (mask_np.size, mask_np.size):
+                raise ValueError(
+                    f"DiskPoleSource: packed mu extent {(n_mu_pad, n_mu_pad)} does not match "
+                    f"active_mask length {mask_np.size}"
+                )
+            if int(np.count_nonzero(mask_np)) != n_mu:
+                raise ValueError(
+                    f"DiskPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
+                    f"active slots; expected n_mu = {n_mu}"
+                )
+            mask_1d = mask_np
+        else:
+            n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
+            if (n_mu_pad, n_mu_pad) != (n_pad, n_pad):
+                raise ValueError(
+                    f"DiskPoleSource: mu extent {(n_mu_pad, n_mu_pad)} is not the store's "
+                    f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}"
+                )
+            mask_1d = np.arange(n_pad) < n_mu
+
+        idx_map = store.sharding_3d.addressable_devices_indices_map(store.shape)
+        dev_masks = {}
+        for dev, slices in idx_map.items():
+            rm = mask_1d[slices[1]]
+            cm = mask_1d[slices[2]]
+            dev_masks[dev] = (rm, cm, bool(np.all(rm)), bool(np.all(cm)))
+
+        if consume:
+            dst_store = store
+            owns_dst = bool(store.owned)
+            # Transfer scratch ownership to DiskPoleSource so release() cleans up.
+            store.owned = False
+        else:
+            dst_path = make_disk_pole_scratch_path(
+                os.path.dirname(store.path) or ".",
+                tag="masked",
+                expected_bytes=store.expected_bytes,
+            )
+            dst_store = DiskPoleStore(
+                dst_path,
+                n_p=store.n_p,
+                n_q=store.n_q,
+                n_mu_pad=store.n_mu_pad,
+                mesh_xy=mesh_xy,
+                omega_dtype=store.omega_dtype,
+                ordered=store.ordered,
+                has_valid=False,
+                owned=True,
+                write_strip_cap_bytes=store.write_strip_cap_bytes,
+                read_strip_cap_bytes=store.read_strip_cap_bytes,
+            )
+            owns_dst = True
+
+        fields = ["Omega", "B"]
+        if store.ordered:
+            fields.append("B_odd")
+        if store.has_valid and not keep_invalid:
+            fields.append("valid_mask")
+
+        local_counts = np.zeros((store.n_q, 2), dtype=np.int64)
+        src_io = None
+        dst_io = None
+        try:
+            if consume:
+                dst_io = dst_store.open_io("a")
+                src_io = dst_io
+            else:
+                src_io = store.open_io("r")
+                dst_store.open_write()
+                dst_io = dst_store._io
+
+            for p_i in range(store.n_p):
+                for q in range(store.n_q):
+                    for r0, r1, strip in store.iter_q_row_strips(
+                        q, fields=fields, p_idx=p_i, io=src_io
+                    ):
+                        om_map = strip["Omega"]
+                        b_map = strip["B"]
+                        d_map = strip.get("B_odd")
+                        val_map = strip.get("valid_mask")
+                        out_om = {}
+                        out_b = {}
+                        out_d = {} if store.ordered else None
+                        dirty_any = not consume
+                        val_tasks = []
+                        total_bytes = 0
+
+                        for dev, om_raw in om_map.items():
+                            om_arr = np.array(om_raw, dtype=store.omega_dtype, copy=True, order="C")
+                            b_arr = np.array(b_map[dev], dtype=store.b_dtype, copy=True, order="C")
+                            d_arr = (
+                                None if d_map is None else
+                                np.array(d_map[dev], dtype=store.b_dtype, copy=True, order="C")
+                            )
+                            val_arr = None if val_map is None else val_map[dev]
+
+                            # 1. Live-pole mask (matching ppm_sigma._mask_live_chunk_inplace_or_probe)
+                            if apply_live_mask:
+                                om_real = om_arr.real if np.iscomplexobj(om_arr) else om_arr
+                                if val_arr is not None and not keep_invalid:
+                                    live = (om_real > 1.0e-14) & val_arr
+                                else:
+                                    live = om_real > 1.0e-14
+                                if not bool(live.all()):
+                                    not_live = ~live
+                                    om_arr[not_live] = 0.0
+                                    b_arr[not_live] = 0.0 + 0.0j
+                                    if d_arr is not None:
+                                        d_arr[not_live] = 0.0 + 0.0j
+                                    dirty_any = True
+
+                            # 2. Logical / active centroid mask (matching MemoryPoleSource.__init__)
+                            rm_full, cm_full, all_r, all_c = dev_masks[dev]
+                            rm = rm_full[r0:r1]
+                            if not all_r and not bool(np.all(rm)):
+                                om_arr[~rm, :] = 0.0
+                                b_arr[~rm, :] = 0.0 + 0.0j
+                                if d_arr is not None:
+                                    d_arr[~rm, :] = 0.0 + 0.0j
+                                dirty_any = True
+                            if not all_c:
+                                om_arr[:, ~cm_full] = 0.0
+                                b_arr[:, ~cm_full] = 0.0 + 0.0j
+                                if d_arr is not None:
+                                    d_arr[:, ~cm_full] = 0.0 + 0.0j
+                                dirty_any = True
+
+                            out_om[dev] = om_arr
+                            out_b[dev] = b_arr
+                            if out_d is not None and d_arr is not None:
+                                out_d[dev] = d_arr
+
+                            # 3. Chunked finite + half-plane validation
+                            h_loc, w_loc = om_arr.shape
+                            chunk_r = max(1, _CPU_SCAN_CHUNK_BYTES // max(1, w_loc * 16))
+                            total_bytes += (
+                                int(om_arr.nbytes) + int(b_arr.nbytes)
+                                + (0 if d_arr is None else int(d_arr.nbytes))
+                            )
+                            for rr0 in range(0, h_loc, chunk_r):
+                                rr1 = min(h_loc, rr0 + chunk_r)
+                                val_tasks.append((
+                                    om_arr[rr0:rr1, :],
+                                    b_arr[rr0:rr1, :],
+                                    None if d_arr is None else d_arr[rr0:rr1, :],
+                                ))
+
+                        n_w = _cpu_pool_workers(len(val_tasks), total_bytes)
+                        if n_w > 1:
+                            with ThreadPoolExecutor(max_workers=n_w) as pool:
+                                v_res = list(
+                                    pool.map(lambda t: _validate_pole_chunk(t[0], t[1], t[2]), val_tasks)
+                                )
+                        else:
+                            v_res = [_validate_pole_chunk(t[0], t[1], t[2]) for t in val_tasks]
+                        for nf_c, bc_c in v_res:
+                            local_counts[q, 0] += nf_c
+                            local_counts[q, 1] += bc_c
+
+                        any_dirty = (
+                            True if not consume else bool(
+                                np.any(_coll.all_gather_processes(
+                                    np.asarray(int(dirty_any), dtype=np.int64)
+                                ))
+                            )
+                        )
+                        if any_dirty:
+                            w_maps = {"Omega": out_om, "B": out_b}
+                            if out_d is not None:
+                                w_maps["B_odd"] = out_d
+                            dst_store.write_q_row_strip_np(
+                                dst_io, q, r0, r1, p_idx=p_i, field_maps=w_maps
+                            )
+            dst_store.finish_writes()
+            if not consume:
+                store.close_io()
+        except BaseException:
+            if not consume:
+                store.close_io()
+                dst_store.release(unlink=True)
+            else:
+                dst_store.close_io()
+                if owns_dst:
+                    dst_store.release(unlink=True)
+            raise
+
+        local_totals = np.asarray(
+            [int(local_counts[:, 0].sum()), int(local_counts[:, 1].sum())],
+            dtype=np.int64,
+        )
+        global_totals = np.sum(
+            _coll.all_gather_processes(local_totals), axis=0, dtype=np.int64
+        )
+        if int(global_totals[0]) or int(global_totals[1]):
+            global_counts = np.sum(
+                _coll.all_gather_processes(local_counts), axis=0, dtype=np.int64
+            )
+            dst_store.release(unlink=owns_dst)
+            for q in range(store.n_q):
+                where = f"DiskPoleSource[q={q}]"
+                n_nf = int(global_counts[q, 0])
+                n_bc = int(global_counts[q, 1])
+                if n_nf:
+                    raise ValueError(
+                        f"{where} refuses {n_nf} non-finite pole/residue elements"
+                    )
+                if n_bc:
+                    raise ValueError(
+                        f"{where} refuses {n_bc} live poles with Re Omega <= 0 "
+                        "or Im Omega > 0"
+                    )
+
+        dst_store.owned = owns_dst
+        return cls(
+            dst_store,
+            n_mu_logical=n_mu,
+            provenance=provenance,
+            q_wedge=q_wedge,
+            axis=axis,
+            already_packed=already_packed,
+            owns_store=owns_dst,
+        )
+
+    @classmethod
+    def from_arrays(
+        cls,
+        Omega_p: jax.Array,
+        B_p: jax.Array,
+        B_odd_p: jax.Array | None = None,
+        *,
+        scratch_path: str,
+        n_mu_logical: int | None = None,
+        mesh_xy: Mesh,
+        provenance: dict,
+        q_wedge=None,
+        axis=None,
+        consume: bool = False,
+        already_packed: bool = False,
+        active_mask=None,
+        write_strip_cap_bytes: int = _WRITE_STRIP_CAP_BYTES,
+        read_strip_cap_bytes: int = _READ_STRIP_CAP_BYTES,
+    ) -> "DiskPoleSource":
+        """Build a :class:`DiskPoleSource` from 4D ``(n_p, n_q, mu_pad, mu_pad)`` sharded arrays.
+
+        Supports both single-pole GN/HL-PPM (``n_p=1``) and multi-pole MPA
+        (``n_p >= 1``), applying exact logical/active masking and validation.
+        """
+        shape = tuple(int(s) for s in Omega_p.shape)
+        if len(shape) != 4 or tuple(int(s) for s in B_p.shape) != shape or (
+            B_odd_p is not None and tuple(int(s) for s in B_odd_p.shape) != shape
+        ):
+            raise ValueError(
+                f"DiskPoleSource.from_arrays: Omega/B/B_odd must share one (n_p, n_q, mu, nu) "
+                f"shape; got {shape}, {tuple(B_p.shape)}, "
+                f"{None if B_odd_p is None else tuple(B_odd_p.shape)}"
+            )
+        n_p, n_q, mu_pad, nu_pad = shape
+        if mu_pad != nu_pad:
+            raise ValueError(
+                f"DiskPoleSource.from_arrays: square (mu, mu) required; got {(mu_pad, nu_pad)}"
+            )
+        store = DiskPoleStore(
+            scratch_path,
+            n_p=n_p,
+            n_q=n_q,
+            n_mu_pad=mu_pad,
+            mesh_xy=mesh_xy,
+            omega_dtype=Omega_p.dtype,
+            ordered=(B_odd_p is not None),
+            has_valid=False,
+            owned=True,
+            write_strip_cap_bytes=write_strip_cap_bytes,
+            read_strip_cap_bytes=read_strip_cap_bytes,
+        )
+        try:
+            store.open_write()
+            store.write_4d_arrays(Omega_p, B_p, B_odd_p, delete=bool(consume))
+            store.finish_writes()
+            return cls.from_ppm_disk_store(
+                store,
+                keep_invalid=True,
+                consume=True,
+                n_mu_logical=n_mu_logical,
+                mesh_xy=mesh_xy,
+                provenance=provenance,
+                q_wedge=q_wedge,
+                axis=axis,
+                already_packed=already_packed,
+                active_mask=active_mask,
+                apply_live_mask=False,
+            )
+        except BaseException:
+            store.release(unlink=True)
+            raise
+
+    def __enter__(self) -> "DiskPoleSource":
+        if self._released:
+            raise RuntimeError("DiskPoleSource: already released")
+        self._ctx_depth += 1
+        if self._ctx_depth == 1:
+            self._store.open_io("r")
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        if self._ctx_depth > 0:
+            self._ctx_depth -= 1
+            if self._ctx_depth == 0:
+                self._store.close_io()
+        return False
+
+    def _get_read_io(self):
+        if self._released:
+            raise RuntimeError("DiskPoleSource: poles were already released")
+        if self._ctx_depth > 0 and self._store._io is not None:
+            return self._store._io, False
+        return self._store.open_io("r"), True
+
+    def summarize_host_staged(
+        self,
+        branches,
+        *,
+        regularization_width_ry,
+        edge_factor,
+        extra_edges=None,
+    ):
+        """Exact streaming pole census over ``DiskPoleSource`` (0 B retained pole RAM)."""
+        from gw.mpa.sigma import _census_pole_chunk, _cpu_pool_workers, pole_edge_selectors
+        from gw.mpa.sigma_windows import _geometry
+
+        _omega_max, _eta, _edges, selectors = _geometry(
+            branches, regularization_width_ry, edge_factor
+        )
+        if extra_edges:
+            for edge in extra_edges:
+                for key, sel_b in pole_edge_selectors(edge):
+                    selectors[key] = sel_b
+        sel_names = tuple(selectors.keys())
+        sel_bounds = tuple(np.asarray(selectors[k], dtype=np.float64) for k in sel_names)
+        real_g_ok = tuple(
+            bool(0.0 >= bnd[2] and 0.0 > bnd[3] and 0.0 < bnd[4] and 0.0 <= bnd[5])
+            for bnd in sel_bounds
+        )
+        n_sel = len(sel_names)
+        fields = ("Omega", "B", "B_odd") if self._store.ordered else ("Omega", "B")
+
+        io, close_after = self._get_read_io()
+        out_summaries = []
+        try:
+            for p_i in range(self.n_poles):
+                nf_om = nf_b = nf_d = nf_bres = n_bad = 0
+                has_sel = np.zeros(n_sel, dtype=bool)
+                a_min = np.full(n_sel, np.inf, dtype=np.float64)
+                a_max = np.full(n_sel, -np.inf, dtype=np.float64)
+                g_min = np.full(n_sel, np.inf, dtype=np.float64)
+                g_max = np.full(n_sel, -np.inf, dtype=np.float64)
+
+                for q in range(self.n_q):
+                    for _r0, _r1, strip in self._store.iter_q_row_strips(
+                        q,
+                        fields=fields,
+                        p_idx=p_i,
+                        strip_bytes=min(self._store.read_strip_cap_bytes, 128 * 1024 * 1024),
+                        io=io,
+                    ):
+                        om_map = strip["Omega"]
+                        b_map = strip["B"]
+                        d_map = strip.get("B_odd")
+                        tasks = []
+                        total_bytes = 0
+                        for dev, om_arr in om_map.items():
+                            b_arr = b_map[dev]
+                            d_arr = None if d_map is None else d_map[dev]
+                            h_loc, w_loc = om_arr.shape
+                            chunk_r = max(1, _CPU_SCAN_CHUNK_BYTES // max(1, w_loc * 16))
+                            total_bytes += (
+                                int(om_arr.nbytes) + int(b_arr.nbytes)
+                                + (0 if d_arr is None else int(d_arr.nbytes))
+                            )
+                            for rr0 in range(0, h_loc, chunk_r):
+                                rr1 = min(h_loc, rr0 + chunk_r)
+                                tasks.append((
+                                    om_arr[rr0:rr1, :],
+                                    b_arr[rr0:rr1, :],
+                                    None if d_arr is None else d_arr[rr0:rr1, :],
+                                ))
+                        n_w = _cpu_pool_workers(len(tasks), total_bytes)
+                        if n_w > 1:
+                            with ThreadPoolExecutor(max_workers=n_w) as pool:
+                                c_res = list(pool.map(
+                                    lambda t: _census_pole_chunk(
+                                        t[0], t[1], t[2], sel_bounds, real_g_ok
+                                    ),
+                                    tasks,
+                                ))
+                        else:
+                            c_res = [
+                                _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok)
+                                for t in tasks
+                            ]
+                        for (
+                            c_nf_om, c_nf_b, c_nf_d, c_nf_bres, c_n_bad,
+                            c_has, c_amin, c_amax, c_gmin, c_gmax,
+                        ) in c_res:
+                            nf_om += c_nf_om
+                            nf_b += c_nf_b
+                            nf_d += c_nf_d
+                            nf_bres += c_nf_bres
+                            n_bad += c_n_bad
+                            if n_sel and bool(np.any(c_has)):
+                                has_sel |= c_has
+                                np.minimum(a_min, c_amin, out=a_min)
+                                np.maximum(a_max, c_amax, out=a_max)
+                                np.minimum(g_min, c_gmin, out=g_min)
+                                np.maximum(g_max, c_gmax, out=g_max)
+
+                payload_local = np.empty((n_sel + 1, 5), dtype=np.float64)
+                payload_local[0] = (nf_om, nf_b, nf_d, nf_bres, n_bad)
+                if n_sel:
+                    payload_local[1:, 0] = has_sel.astype(np.float64)
+                    payload_local[1:, 1] = a_min
+                    payload_local[1:, 2] = a_max
+                    payload_local[1:, 3] = g_min
+                    payload_local[1:, 4] = g_max
+                all_payload = _coll.all_gather_processes(payload_local)
+                counts_glob = np.sum(all_payload[:, 0, :], axis=0, dtype=np.float64)
+                bad_ds = []
+                if int(counts_glob[0]):
+                    bad_ds.append("Omega_p")
+                if int(counts_glob[1]):
+                    bad_ds.append("B_p")
+                if self._store.ordered and int(counts_glob[2]):
+                    bad_ds.append("B_odd_p")
+                if bad_ds:
+                    raise ValueError(
+                        "MPA streamed pole slab contains non-finite payload before window "
+                        f"planning/execution: pole_range=[{p_i},{p_i + 1}), datasets={bad_ds}"
+                    )
+                if int(counts_glob[3]):
+                    raise ValueError(f"MPA fit contains {int(counts_glob[3])} nonfinite residues")
+                if int(counts_glob[4]):
+                    raise ValueError(
+                        f"MPA fit contains {int(counts_glob[4])} unsupported live poles with "
+                        "Re Omega <= 0 or Im Omega > 0"
+                    )
+                all_stats = all_payload[:, 1:, :]
+                merged: dict = {}
+                for s_idx, name in enumerate(sel_names):
+                    if not bool(np.any(all_stats[:, s_idx, 0] > 0.5)):
+                        merged[name] = None
+                    else:
+                        merged[name] = (
+                            float(np.min(all_stats[:, s_idx, 1])),
+                            float(np.max(all_stats[:, s_idx, 2])),
+                            float(np.min(all_stats[:, s_idx, 3])),
+                            float(np.max(all_stats[:, s_idx, 4])),
+                        )
+                out_summaries.append((p_i, merged))
+        finally:
+            if close_after:
+                self._store.close_io()
+        return tuple(out_summaries)
+
+    def read_subtile_2d(
+        self,
+        rs: int,
+        S_mu: int,
+        cs: int,
+        S_nu: int,
+        *,
+        include_odd: bool = True,
+        consume: bool = False,
+        pole_slice=None,
+    ):
+        """Stream one 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from ``SlabIO`` to devices."""
+        from file_io.mpa_store import _pole_range
+
+        del consume  # DiskPoleSource uses 0 B host RAM; cleanup happens on release().
+        lo, hi = _pole_range(self.ledger, pole_slice, "DiskPoleSource.read_subtile_2d")
+        io, close_after = self._get_read_io()
+        om_s = b_s = d_s = None
+        try:
+            om_s = self._store.read_subtile_field(
+                io, "Omega", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi
+            )
+            b_s = self._store.read_subtile_field(
+                io, "B", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi
+            )
+            d_s = (
+                self._store.read_subtile_field(
+                    io, "B_odd", rs, S_mu, cs, S_nu, p_lo=lo, p_hi=hi
+                )
+                if (include_odd and self._store.ordered) else None
+            )
+            return om_s, b_s, d_s
+        except BaseException:
+            for arr in (d_s, b_s, om_s):
+                _delete_array(arr)
+            raise
+        finally:
+            if close_after:
+                self._store.close_io()
+
+    def read_row_slab(
+        self,
+        slab_start: int,
+        slab_rows: int,
+        *,
+        include_odd: bool = True,
+        consume: bool = False,
+        pole_slice=None,
+    ):
+        """Stream local rows ``[slab_start, slab_start + slab_rows)`` from ``SlabIO`` to devices."""
+        return self.read_subtile_2d(
+            int(slab_start),
+            int(slab_rows),
+            0,
+            self._nl,
+            include_odd=include_odd,
+            consume=consume,
+            pole_slice=pole_slice,
+        )
+
+    def read_1q(self, q_idx: int, *, field: str, p_idx: int = 0) -> jax.Array:
+        """Read one ``(1, n_mu_pad, n_mu_pad)`` ``P(None, 'x', 'y')`` slice for ``field``."""
+        io, close_after = self._get_read_io()
+        try:
+            return self._store.read_1q_field(io, field, int(q_idx), p_idx=int(p_idx))
+        finally:
+            if close_after:
+                self._store.close_io()
+
+    def read(
+        self,
+        pole_slice=None,
+        *,
+        unfold: bool = False,
+        return_sharded: bool = False,
+        to_unit=None,
+        include_odd: bool = False,
+        consume: bool = False,
+    ):
+        """Read full ``(hi - lo, n_q, mu_pad, mu_pad)`` sharded Ry arrays from ``SlabIO``."""
+        from file_io.mpa_store import _pole_range
+
+        if not return_sharded or to_unit not in (None, "Ry"):
+            raise ValueError(
+                "DiskPoleSource serves sharded Ry batches only; got "
+                f"return_sharded={return_sharded}, to_unit={to_unit!r}"
+            )
+        if unfold and self.q_wedge is not None:
+            raise ValueError(
+                "DiskPoleSource: the fields are on the q wedge; the Sigma "
+                "executor reads them there (unfold=False) and unfolds on load"
+            )
+        _pole_range(self.ledger, pole_slice, "DiskPoleSource.read")
+        om, b, d = self.read_subtile_2d(
+            0, self._ml, 0, self._nl,
+            include_odd=bool(include_odd),
+            consume=False,
+            pole_slice=pole_slice,
+        )
+        if consume:
+            self.release()
+        return om, b, d
+
+    def release(self) -> None:
+        """Close ``SlabIO`` handle and unlink the owned scratch file (idempotent)."""
+        if self._released:
+            return
+        self._released = True
+        self._ctx_depth = 0
+        self._store.release(unlink=self._owns_store)
+
+
+# ---------------------------------------------------------------------------
+# Streaming 2-pass exact radix tail selection & finalize on DiskPoleStore
+# ---------------------------------------------------------------------------
+
+def _disk_radix_tail_boundaries(
+    store: DiskPoleStore,
+    star_np: np.ndarray,
+    *,
+    tail_divisor: int,
+    workers: int,
+    chunk_bytes: int,
+    extract_limit: int = 4_000_000,
+) -> dict:
+    """Bit-exact order-statistic tail boundaries over ``DiskPoleStore`` in <= 2 disk passes.
+
+    Pass 1 builds a 16-bit top-prefix histogram (``key >> 48``, 65,536 bins = 512 KiB)
+    for positive IEEE-754 ``float64`` keys, narrowing the candidate set to one
+    16-bit exponent+mantissa bucket in a single streaming read.  Pass 2 extracts
+    keys in those target buckets (up to ``extract_limit`` local keys = 32 MB) and
+    resolves the remaining 48 bits in RAM; if a pathological bucket exceeds
+    ``extract_limit`` (e.g. millions of identical ties), falls back cleanly to
+    streaming 8-bit passes so exactness holds unconditionally.
+    """
+    nq = int(store.n_q)
+    i64_max = int(np.iinfo(np.int64).max)
+    fields = ("Omega", "valid_mask") if store.has_valid else ("Omega",)
+    io = store.open_io("r")
+    try:
+        # Pass 1: 16-bit top prefix (bits 48..63) + n_valid + min_key + max_key.
+        n_valid_loc = 0
+        min_key_loc = i64_max
+        max_key_loc = 0
+        hist16_loc = np.zeros(65536, dtype=np.int64)
+        for q in range(nq):
+            w_q = int(star_np[q])
+            for _r0, _r1, strip in store.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
+                om_map = strip["Omega"]
+                val_map = strip.get("valid_mask")
+                for dev, om_buf in om_map.items():
+                    om_c = np.asarray(om_buf, dtype=np.float64)
+                    val_c = None if val_map is None else val_map[dev]
+                    elig = (
+                        (val_c & np.isfinite(om_c) & (om_c > 0.0))
+                        if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
+                    )
+                    if not np.any(elig):
+                        continue
+                    k_el = om_c[elig].view(np.int64)
+                    n_valid_loc += int(k_el.size) * w_q
+                    mn = int(k_el.min())
+                    mx = int(k_el.max())
+                    if mn < min_key_loc:
+                        min_key_loc = mn
+                    if mx > max_key_loc:
+                        max_key_loc = mx
+                    hist16_loc += (
+                        np.bincount(k_el >> 48, minlength=65536).astype(np.int64, copy=False) * w_q
+                    )
+
+        g_meta = _coll.all_gather_processes(
+            np.asarray([n_valid_loc, min_key_loc, max_key_loc], dtype=np.int64)
+        )
+        n_valid_global = int(np.sum(g_meta[:, 0]))
+        min_key = int(np.min(g_meta[:, 1])) if n_valid_global > 0 else 0
+        max_key = int(np.max(g_meta[:, 2])) if n_valid_global > 0 else 0
+        budget = n_valid_global // int(tail_divisor)
+
+        if n_valid_global <= 0 or budget <= 0:
+            return dict(
+                n_valid_global=n_valid_global,
+                budget=budget,
+                lower_key=0,
+                upper_key=0,
+                use_le=False,
+                use_ge=False,
+                min_key=min_key,
+                max_key=max_key,
+            )
+
+        all_h16 = _coll.all_gather_processes(hist16_loc)
+        hist16_glob = np.sum(all_h16, axis=0, dtype=np.int64)
+        csum16 = np.cumsum(hist16_glob)
+        target0 = budget
+        target1 = n_valid_global - budget + 1
+
+        b0 = int(np.searchsorted(csum16, target0, side="left"))
+        lt0 = int(csum16[b0 - 1]) if b0 > 0 else 0
+        rem0 = target0 - lt0
+        pref0 = b0
+        # Use global max across ranks so EVERY rank agrees identically on do_ext0/do_ext1
+        # and enters collective SlabIO.read_slab in lockstep (no multi-rank deadlock).
+        loc_cnt0 = int(np.max(all_h16[:, b0]))
+        last_h0_b0 = int(hist16_glob[b0])
+
+        b1 = int(np.searchsorted(csum16, target1, side="left"))
+        lt1 = int(csum16[b1 - 1]) if b1 > 0 else 0
+        rem1 = target1 - lt1
+        pref1 = b1
+        loc_cnt1 = int(np.max(all_h16[:, b1]))
+
+        ext0: list[tuple[np.ndarray, int]] | None = None
+        ext1: list[tuple[np.ndarray, int]] | None = None
+
+        for shift in (40, 32, 24, 16, 8, 0):
+            parent_shift = shift + 8
+            do_ext0 = (ext0 is None) and (loc_cnt0 <= int(extract_limit)) and (shift > 0)
+            do_ext1 = (ext1 is None) and (loc_cnt1 <= int(extract_limit)) and (shift > 0)
+
+            h0_loc = np.zeros(256, dtype=np.int64)
+            h1_loc = np.zeros(256, dtype=np.int64)
+            cand_ext0: list[tuple[np.ndarray, int]] = []
+            cand_ext1: list[tuple[np.ndarray, int]] = []
+
+            need_scan0 = ext0 is None
+            need_scan1 = ext1 is None
+            if need_scan0 or need_scan1:
+                same_pref = need_scan0 and need_scan1 and (pref0 == pref1)
+                for q in range(nq):
+                    w_q = int(star_np[q])
+                    for _r0, _r1, strip in store.iter_q_row_strips(q, fields=fields, p_idx=0, io=io):
+                        om_map = strip["Omega"]
+                        val_map = strip.get("valid_mask")
+                        for dev, om_buf in om_map.items():
+                            om_c = np.asarray(om_buf, dtype=np.float64)
+                            val_c = None if val_map is None else val_map[dev]
+                            elig = (
+                                (val_c & np.isfinite(om_c) & (om_c > 0.0))
+                                if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
+                            )
+                            if not np.any(elig):
+                                continue
+                            k_el = om_c[elig].view(np.int64)
+                            k_par = k_el >> parent_shift
+                            if need_scan0:
+                                m0 = k_par == pref0
+                                if np.any(m0):
+                                    km0 = k_el[m0]
+                                    h0_loc += (
+                                        np.bincount((km0 >> shift) & 0xFF, minlength=256)
+                                        .astype(np.int64, copy=False) * w_q
+                                    )
+                                    if do_ext0:
+                                        cand_ext0.append((km0, w_q))
+                                    if same_pref:
+                                        h1_loc += (
+                                            np.bincount((km0 >> shift) & 0xFF, minlength=256)
+                                            .astype(np.int64, copy=False) * w_q
+                                        )
+                                        if do_ext1:
+                                            cand_ext1.append((km0, w_q))
+                            if need_scan1 and not same_pref:
+                                m1 = k_par == pref1
+                                if np.any(m1):
+                                    km1 = k_el[m1]
+                                    h1_loc += (
+                                        np.bincount((km1 >> shift) & 0xFF, minlength=256)
+                                        .astype(np.int64, copy=False) * w_q
+                                    )
+                                    if do_ext1:
+                                        cand_ext1.append((km1, w_q))
+
+            if not need_scan0:
+                for km0, w_q in ext0:
+                    if km0.size:
+                        h0_loc += (
+                            np.bincount((km0 >> shift) & 0xFF, minlength=256)
+                            .astype(np.int64, copy=False) * w_q
+                        )
+            if not need_scan1:
+                for km1, w_q in ext1:
+                    if km1.size:
+                        h1_loc += (
+                            np.bincount((km1 >> shift) & 0xFF, minlength=256)
+                            .astype(np.int64, copy=False) * w_q
+                        )
+
+            g_both = _coll.all_gather_processes(np.concatenate((h0_loc, h1_loc)))
+            h0 = np.sum(g_both[:, :256], axis=0, dtype=np.int64)
+            h1 = np.sum(g_both[:, 256:], axis=0, dtype=np.int64)
+
+            cs0 = np.cumsum(h0)
+            b0 = int(np.searchsorted(cs0, rem0, side="left"))
+            add_lt0 = int(cs0[b0 - 1]) if b0 > 0 else 0
+            lt0 += add_lt0
+            rem0 -= add_lt0
+            pref0 = (pref0 << 8) | b0
+            loc_cnt0 = int(np.max(g_both[:, b0]))
+            last_h0_b0 = int(h0[b0])
+
+            cs1 = np.cumsum(h1)
+            b1 = int(np.searchsorted(cs1, rem1, side="left"))
+            add_lt1 = int(cs1[b1 - 1]) if b1 > 0 else 0
+            lt1 += add_lt1
+            rem1 -= add_lt1
+            pref1 = (pref1 << 8) | b1
+            loc_cnt1 = int(np.max(g_both[:, 256 + b1]))
+
+            if not need_scan0:
+                ext0 = [
+                    (f, w_q) for km0, w_q in ext0
+                    if (f := km0[((km0 >> shift) & 0xFF) == b0]).size
+                ]
+            elif do_ext0:
+                ext0 = [
+                    (f, w_q) for km0, w_q in cand_ext0
+                    if (f := km0[((km0 >> shift) & 0xFF) == b0]).size
+                ]
+            if not need_scan1:
+                ext1 = [
+                    (f, w_q) for km1, w_q in ext1
+                    if (f := km1[((km1 >> shift) & 0xFF) == b1]).size
+                ]
+            elif do_ext1:
+                ext1 = [
+                    (f, w_q) for km1, w_q in cand_ext1
+                    if (f := km1[((km1 >> shift) & 0xFF) == b1]).size
+                ]
+
+        n_lower_le = lt0 + last_h0_b0
+        n_upper_ge = n_valid_global - lt1
+        return dict(
+            n_valid_global=n_valid_global,
+            budget=budget,
+            lower_key=int(pref0),
+            upper_key=int(pref1),
+            use_le=(n_lower_le <= budget),
+            use_ge=(n_upper_ge <= budget),
+            min_key=min_key,
+            max_key=max_key,
+        )
+    finally:
+        store.close_io()
+
+
+def finalize_disk_gn_ppm_fit(
+    store: DiskPoleStore,
+    *,
+    z_probe: complex,
+    fallback_omega: float,
+    n_valid: int,
+    omega_min_raw: float,
+    omega_max_raw: float,
+    coarsen_extreme_tails: bool,
+    ordered: bool,
+    q_neg_index=None,
+    q_star=None,
+    q_partner=None,
+    q_partner_table=None,
+    xy_mesh=None,
+    _chunk_bytes: int = _CPU_SCAN_CHUNK_BYTES,
+) -> tuple[DiskPoleStore, dict]:
+    """Exact global tail coarsening + streaming in-place ``B_odd`` on :class:`DiskPoleStore`.
+
+    Bit-identical to :func:`gw.minimax_screening.finalize_host_staged_gn_ppm_fit`
+    with ``0 B`` full-pole Host RAM retention.
+    """
+    import math as _math
+    from common import timing
+    from gw.minimax_screening import (
+        GN_PPM_EXTREME_TAIL_DIVISOR,
+        _host_cpu_workers,
+        _orbit_interior_1q_host_or_stream,
+        _orbit_interior_bool_full,
+    )
+
+    nq = int(store.n_q)
+    n_mu = int(store.n_mu_pad)
+    star_np = (
+        np.ones(nq, dtype=np.int64) if q_star is None
+        else np.asarray(q_star, dtype=np.int64).reshape(-1)
+    )
+    workers = _host_cpu_workers()
+
+    n_tail_low = 0
+    n_tail_high = 0
+    omega_min_after = float(omega_min_raw)
+    omega_max_after = float(omega_max_raw)
+    tail_anchor = float("nan")
+    odd_even_residue_ratio = None
+
+    if coarsen_extreme_tails:
+        if q_partner_table is not None:
+            p_rows = np.asarray(q_partner_table[0], dtype=np.int32).reshape(-1)
+            p_perm = (
+                None if q_partner_table[1] is None
+                else np.ascontiguousarray(q_partner_table[1], dtype=np.int32)
+            )
+            if p_rows.shape != (nq,):
+                raise ValueError(
+                    f"finalize_disk_gn_ppm_fit: q_partner_table rows length {p_rows.shape} != ({nq},)."
+                )
+        elif q_partner is None:
+            if q_neg_index is None:
+                raise ValueError(
+                    "finalize_disk_gn_ppm_fit: coarsen_extreme_tails=True requires "
+                    "q_neg_index (full BZ) or q_partner (q wedge)."
+                )
+            p_rows = np.asarray(q_neg_index, dtype=np.int32).reshape(-1)
+            if p_rows.shape != (nq,):
+                raise ValueError(
+                    f"GN tail policy q_neg_index extent must equal flat q extent; got {p_rows.shape}."
+                )
+            p_perm = None
+        else:
+            p_rows = None
+            p_perm = None
+
+        tail_records: list[dict] = [{} for _ in range(nq)]
+        with timing.section("gn_ppm.fit.tail_mask"):
+            binfo = _disk_radix_tail_boundaries(
+                store,
+                star_np,
+                tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
+                workers=workers,
+                chunk_bytes=_chunk_bytes,
+            )
+            n_valid_global = int(binfo["n_valid_global"])
+            budget_global = int(binfo["budget"])
+            lower_key = int(binfo["lower_key"])
+            upper_key = int(binfo["upper_key"])
+            use_le = bool(binfo["use_le"])
+            use_ge = bool(binfo["use_ge"])
+            fb_f64 = float(fallback_omega)
+
+            if n_valid_global <= 0 or budget_global <= 0:
+                n_tail_low = 0
+                n_tail_high = 0
+                tail_anchor = float("nan")
+                if n_valid and n_valid_global > 0:
+                    omega_min_after = float(
+                        np.array([binfo["min_key"]], dtype=np.int64).view(np.float64)[0]
+                    )
+                    omega_max_after = float(
+                        np.array([binfo["max_key"]], dtype=np.int64).view(np.float64)[0]
+                    )
+            else:
+                fields_om = ("Omega", "valid_mask") if store.has_valid else ("Omega",)
+                r_io = store.open_io("r")
+                try:
+                    def _build_flags_1q(q_idx: int) -> dict:
+                        out_f: dict = {}
+                        for r0, r1, strip in store.iter_q_row_strips(
+                            q_idx, fields=fields_om, p_idx=0, io=r_io
+                        ):
+                            om_map = strip["Omega"]
+                            val_map = strip.get("valid_mask")
+                            for dev, om_buf in om_map.items():
+                                if dev not in out_f:
+                                    out_f[dev] = np.zeros(
+                                        (1, store.ml, store.nl), dtype=np.uint8, order="C"
+                                    )
+                                om_c = np.asarray(om_buf, dtype=np.float64)
+                                val_c = None if val_map is None else val_map[dev]
+                                elig = (
+                                    (val_c & np.isfinite(om_c) & (om_c > 0.0))
+                                    if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
+                                )
+                                if not np.any(elig):
+                                    continue
+                                k_el = om_c[elig].view(np.int64)
+                                lo_el = (k_el <= lower_key) if use_le else (k_el < lower_key)
+                                hi_el = (k_el >= upper_key) if use_ge else (k_el > upper_key)
+                                fl = lo_el.astype(np.uint8) | (hi_el.astype(np.uint8) << 1)
+                                out_f[dev][0, r0:r1, :][elig] = fl
+                        return out_f
+
+                    n_low_loc = 0
+                    n_high_loc = 0
+                    any_retained_loc = False
+                    any_tail_loc = False
+                    retained_min_loc = float("inf")
+                    retained_max_loc = float("-inf")
+
+                    def _absorb_q(q_idx: int, inter_slot: dict) -> None:
+                        nonlocal n_low_loc, n_high_loc, any_retained_loc, any_tail_loc
+                        nonlocal retained_min_loc, retained_max_loc
+                        w_q = int(star_np[q_idx])
+                        for r0, r1, strip in store.iter_q_row_strips(
+                            q_idx, fields=fields_om, p_idx=0, io=r_io
+                        ):
+                            om_map = strip["Omega"]
+                            val_map = strip.get("valid_mask")
+                            for dev, om_buf in om_map.items():
+                                in_c = inter_slot[dev][0, r0:r1, :]
+                                om_c = np.asarray(om_buf, dtype=np.float64)
+                                val_c = None if val_map is None else val_map[dev]
+                                n_low_loc += w_q * int(np.count_nonzero(in_c & 1))
+                                n_high_loc += w_q * int(np.count_nonzero(in_c & 2))
+                                tail_c = in_c != 0
+                                if np.any(tail_c):
+                                    any_tail_loc = True
+                                elig_c = (
+                                    (val_c & np.isfinite(om_c) & (om_c > 0.0))
+                                    if val_c is not None else (np.isfinite(om_c) & (om_c > 0.0))
+                                )
+                                ret_c = elig_c & (~tail_c)
+                                if np.any(ret_c):
+                                    om_ret = om_c[ret_c]
+                                    any_retained_loc = True
+                                    r_mn = float(om_ret.min())
+                                    r_mx = float(om_ret.max())
+                                    if r_mn < retained_min_loc:
+                                        retained_min_loc = r_mn
+                                    if r_mx > retained_max_loc:
+                                        retained_max_loc = r_mx
+                        for dev, inter_3d in inter_slot.items():
+                            tail_mask_3d = inter_3d != 0
+                            if np.any(tail_mask_3d):
+                                nz = np.flatnonzero(tail_mask_3d)
+                                if nz.size * 8 <= tail_mask_3d.nbytes:
+                                    tail_records[q_idx][dev] = nz
+                                else:
+                                    tail_records[q_idx][dev] = np.ascontiguousarray(
+                                        tail_mask_3d, dtype=bool
+                                    )
+
+                    if p_rows is not None:
+                        is_involution = (
+                            p_perm is None
+                            and bool(np.array_equal(p_rows[p_rows], np.arange(nq, dtype=np.int32)))
+                        )
+                        if is_involution:
+                            for q in range(nq):
+                                mq = int(p_rows[q])
+                                if mq < q:
+                                    continue
+                                fq = _build_flags_1q(q)
+                                fmq = fq if mq == q else _build_flags_1q(mq)
+                                inter = _orbit_interior_1q_host_or_stream(
+                                    fq, fmq, is_self=(mq == q), perm=None,
+                                    xy_mesh=xy_mesh, sharding_3d=store.sharding_3d, n_mu=n_mu,
+                                )
+                                _absorb_q(q, inter)
+                                if mq != q:
+                                    _absorb_q(mq, inter)
+                                del fq, fmq, inter
+                        else:
+                            for q in range(nq):
+                                mq = int(p_rows[q])
+                                perm_q = None if p_perm is None else p_perm[q]
+                                fq = _build_flags_1q(q)
+                                fmq = fq if mq == q else _build_flags_1q(mq)
+                                inter = _orbit_interior_1q_host_or_stream(
+                                    fq, fmq, is_self=(mq == q), perm=perm_q,
+                                    xy_mesh=xy_mesh, sharding_3d=store.sharding_3d, n_mu=n_mu,
+                                )
+                                _absorb_q(q, inter)
+                                del fq, fmq, inter
+                    else:
+                        sh_3d = store.sharding_3d
+                        cand_all = [_build_flags_1q(q) for q in range(nq)]
+
+                        def _run_bit_mask(bit_val: int):
+                            sp_b = _coll.allocate_q_host_spill(store.shape, bool, sh_3d)
+                            for q in range(nq):
+                                sp_b.q_shards[q] = {
+                                    d: np.ascontiguousarray((a & bit_val) != 0, dtype=bool)
+                                    for d, a in cand_all[q].items()
+                                }
+                            m_dev = _coll.restore_q_host_spill_streaming(sp_b, consume=True)
+                            inter_dev = None
+                            try:
+                                inter_dev = _orbit_interior_bool_full(
+                                    m_dev, xy_mesh=xy_mesh, q_partner=q_partner,
+                                )
+                                sp_out = _coll.spill_to_q_host(inter_dev, delete=True)
+                                inter_dev = None
+                                return sp_out
+                            finally:
+                                for _a in (inter_dev, m_dev):
+                                    _delete_array(_a)
+
+                        lo_spill = _run_bit_mask(1)
+                        hi_spill = _run_bit_mask(2)
+                        del cand_all
+                        for q in range(nq):
+                            inter_q = {
+                                d: (
+                                    lo_spill.q_shards[q][d].astype(np.uint8)
+                                    | (hi_spill.q_shards[q][d].astype(np.uint8) << 1)
+                                )
+                                for d in lo_spill.q_shards[q]
+                            }
+                            _absorb_q(q, inter_q)
+                            _coll.release_q_slice(lo_spill, q, q + 1)
+                            _coll.release_q_slice(hi_spill, q, q + 1)
+                finally:
+                    store.close_io()
+
+                g_i = _coll.all_gather_processes(
+                    np.asarray(
+                        [n_low_loc, n_high_loc, int(any_retained_loc), int(any_tail_loc)],
+                        dtype=np.int64,
+                    )
+                )
+                g_f = _coll.all_gather_processes(
+                    np.asarray([retained_min_loc, retained_max_loc], dtype=np.float64)
+                )
+                n_tail_low = int(np.sum(g_i[:, 0]))
+                n_tail_high = int(np.sum(g_i[:, 1]))
+                any_retained = bool(np.any(g_i[:, 2] != 0))
+                any_tail = bool(np.any(g_i[:, 3] != 0))
+                retained_min = float(np.min(g_f[:, 0]))
+                retained_max = float(np.max(g_f[:, 1]))
+
+                anchor_raw = (
+                    float(np.clip(fb_f64, retained_min, retained_max))
+                    if any_retained else fb_f64
+                )
+                if n_valid:
+                    omega_min_after = (
+                        min(retained_min, anchor_raw) if any_tail else retained_min
+                    )
+                    omega_max_after = (
+                        max(retained_max, anchor_raw) if any_tail else retained_max
+                    )
+                tail_anchor = anchor_raw
+
+            budget = int(n_valid) // GN_PPM_EXTREME_TAIL_DIVISOR
+            if n_tail_low > budget or n_tail_high > budget:
+                raise RuntimeError(
+                    "GATE gn_ppm_extreme_tail_budget: "
+                    f"gn_ppm_extreme_tail_counts got: low={n_tail_low}, "
+                    f"high={n_tail_high}; want: each count <= budget={budget}."
+                )
+            if n_valid and (
+                omega_min_after < float(omega_min_raw)
+                or omega_max_after > float(omega_max_raw)
+            ):
+                raise RuntimeError(
+                    "GATE gn_ppm_extreme_tail_range: omega_support got: "
+                    f"before=[{omega_min_raw}, {omega_max_raw}], "
+                    f"after=[{omega_min_after}, {omega_max_after}]."
+                )
+
+        # Apply sparse tail coarsening + optional B_odd in ONE streaming pass over DiskPoleStore!
+        need_tail = (n_tail_low > 0 or n_tail_high > 0)
+    else:
+        tail_records = [{} for _ in range(nq)]
+        need_tail = False
+
+    if need_tail or (ordered and store.ordered):
+        omega_p = float(abs(complex(z_probe).imag)) if ordered else 0.0
+        wp2 = omega_p * omega_p
+        two_wp = 2.0 * omega_p
+        b_max_loc = 0.0
+        d_max_loc = 0.0
+        anchor_f64 = np.float64(tail_anchor)
+        fields_upd = ("Omega", "B", "B_odd") if (ordered and store.ordered) else ("Omega", "B")
+
+        a_io = store.open_io("a")
+        try:
+            with timing.section("gn_ppm.fit.tail_cpu_apply"):
+                for q in range(nq):
+                    rec = tail_records[q]
+                    # Collective safety: ALL ranks must enter the same SlabIO reads/writes
+                    # for a q whenever ANY rank has tail records (or when ordered=True).
+                    has_local_rec = bool(rec)
+                    if not (ordered and store.ordered):
+                        any_rec_q = bool(
+                            np.any(_coll.all_gather_processes(np.asarray(int(has_local_rec), dtype=np.int64)))
+                        )
+                        if not any_rec_q:
+                            continue
+                    # Pre-extract per-device sorted flat indices for fast strip intersection.
+                    dev_nz: dict = {}
+                    for dev, sel in rec.items():
+                        nz = np.flatnonzero(sel) if sel.dtype == bool else np.asarray(sel, dtype=np.int64)
+                        dev_nz[dev] = nz
+                    for r0, r1, strip in store.iter_q_row_strips(
+                        q, fields=fields_upd, p_idx=0, io=a_io
+                    ):
+                        lo_flat = int(r0) * int(store.nl)
+                        hi_flat = int(r1) * int(store.nl)
+                        om_map = strip["Omega"]
+                        b_map = strip["B"]
+                        d_map = strip.get("B_odd")
+                        out_om = {}
+                        out_b = {}
+                        out_d = {} if (ordered and store.ordered) else None
+                        strip_modified_local = False
+
+                        for dev, om_raw in om_map.items():
+                            om_arr = np.array(om_raw, dtype=np.float64, copy=True, order="C")
+                            b_arr = np.array(b_map[dev], dtype=np.complex128, copy=True, order="C")
+                            nz = dev_nz.get(dev)
+                            if need_tail and nz is not None and nz.size:
+                                hit = nz[(nz >= lo_flat) & (nz < hi_flat)] - lo_flat
+                                if hit.size:
+                                    om_f = om_arr.reshape(-1)
+                                    b_f = b_arr.reshape(-1)
+                                    scale = anchor_f64 / om_f[hit]
+                                    b_f[hit] *= scale
+                                    om_f[hit] = anchor_f64
+                                    strip_modified_local = True
+                            if ordered and store.ordered and d_map is not None:
+                                # Exact match to _inplace_b_odd_cpu_host:
+                                b_sq = np.square(b_arr.real) + np.square(b_arr.imag)
+                                idx_b = int(np.argmax(b_sq))
+                                b_sq_m = float(b_sq.reshape(-1)[idx_b])
+                                if (not _math.isfinite(b_sq_m)) or (b_sq_m == 0.0 and np.any(b_arr != 0)):
+                                    b_max_c = float(np.max(np.abs(b_arr)))
+                                else:
+                                    b_max_c = float(np.abs(b_arr.reshape(-1)[idx_b]))
+                                if b_max_c > b_max_loc:
+                                    b_max_loc = b_max_c
+
+                                d_arr = np.array(d_map[dev], dtype=np.complex128, copy=True, order="C")
+                                pos = om_arr > 0.0
+                                scale_d = (np.square(om_arr) + wp2) / two_wp
+                                new_re = np.where(pos, -(d_arr.imag * scale_d), 0.0)
+                                new_im = np.where(pos, d_arr.real * scale_d, 0.0)
+                                d_arr = (new_re + 1j * new_im).astype(np.complex128, copy=False)
+
+                                d_sq = np.square(d_arr.real) + np.square(d_arr.imag)
+                                idx_d = int(np.argmax(d_sq))
+                                d_sq_m = float(d_sq.reshape(-1)[idx_d])
+                                if (not _math.isfinite(d_sq_m)) or (d_sq_m == 0.0 and np.any(d_arr != 0)):
+                                    d_max_c = float(np.max(np.abs(d_arr)))
+                                else:
+                                    d_max_c = float(np.abs(d_arr.reshape(-1)[idx_d]))
+                                if d_max_c > d_max_loc:
+                                    d_max_loc = d_max_c
+                                out_d[dev] = d_arr
+                            out_om[dev] = om_arr
+                            out_b[dev] = b_arr
+
+                        if ordered and store.ordered:
+                            any_tail_strip = bool(
+                                np.any(_coll.all_gather_processes(
+                                    np.asarray(int(strip_modified_local), dtype=np.int64)
+                                ))
+                            )
+                            w_maps = {"B_odd": out_d}
+                            if any_tail_strip:
+                                w_maps["Omega"] = out_om
+                                w_maps["B"] = out_b
+                            store.write_q_row_strip_np(a_io, q, r0, r1, p_idx=0, field_maps=w_maps)
+                        else:
+                            any_strip = bool(
+                                np.any(_coll.all_gather_processes(
+                                    np.asarray(int(strip_modified_local), dtype=np.int64)
+                                ))
+                            )
+                            if any_strip:
+                                store.write_q_row_strip_np(
+                                    a_io, q, r0, r1, p_idx=0,
+                                    field_maps={"Omega": out_om, "B": out_b},
+                                )
+            store.finish_writes()
+        finally:
+            store.close_io()
+
+        if ordered and store.ordered:
+            gathered = _coll.all_gather_processes(
+                np.asarray([b_max_loc, d_max_loc], dtype=np.float64)
+            )
+            b_max = float(np.max(gathered[:, 0]))
+            d_max = float(np.max(gathered[:, 1]))
+            odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
+
+    stats = dict(
+        n_tail_low=n_tail_low,
+        n_tail_high=n_tail_high,
+        omega_min_after=omega_min_after,
+        omega_max_after=omega_max_after,
+        tail_anchor_omega=tail_anchor,
+        odd_even_residue_ratio=odd_even_residue_ratio,
+    )
+    return store, stats
+
+
+__all__ = [
+    "DiskPoleSource",
+    "DiskPoleStore",
+    "disk_poles_policy",
+    "finalize_disk_gn_ppm_fit",
+    "make_disk_pole_scratch_path",
+    "n_bitpack_words",
+    "pack_bool_mask_bits_np",
+    "unpack_bool_mask_bits_np",
+]

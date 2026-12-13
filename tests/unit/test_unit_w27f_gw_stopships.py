@@ -409,6 +409,8 @@ def test_w27f_3_screening_host_bytes_gamma_rows_qsgw_and_anti_q(monkeypatch):
     assert plan_rocm.host_bytes == pytest.approx(1.5625 * QM + 2.0 * M)
 
     # 3) QSGW (release_v=False): disk_backed_v stays False and host_bytes includes V_host!
+    #    Wave 28B: 4.5625*QM + 2*M > 51.2 GB auto-engages disk_backed_poles -> drops end peak
+    #    from 4.5625*QM + 2*M down to start peak 3.0*QM + 2*M (V_host + W0_host + chi0_host).
     plan_qsgw = screening_host_staging_plan(
         n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
         budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
@@ -417,7 +419,16 @@ def test_w27f_3_screening_host_bytes_gamma_rows_qsgw_and_anti_q(monkeypatch):
         host_budget_bytes=51.2e9,
     )
     assert plan_qsgw.disk_backed_v is False
-    assert plan_qsgw.host_bytes == pytest.approx(4.5625 * QM + 2.0 * M)
+    assert plan_qsgw.disk_backed_poles is True
+    assert plan_qsgw.host_bytes == pytest.approx(3.0 * QM + 2.0 * M)
+    plan_qsgw_ram = screening_host_staging_plan(
+        n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
+        budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
+        trs_allowed=False, persist_w0=False, persist_v=True,
+        release_v=False, release_w0=False,
+        host_budget_bytes=51.2e9, _force_disk_poles=False,
+    )
+    assert plan_qsgw_ram.host_bytes == pytest.approx(4.5625 * QM + 2.0 * M)
 
     # 4) _probe_1q_d2h_overlap_allowed + _submit_probe_1q_pole_writes includes anti_q when ordered=True.
     mesh = _mesh2x2()
@@ -1013,11 +1024,10 @@ def test_w27f_audit_p2_2_memory_plan_qsgw_passes_release_v_false():
     from gw.stage_inventory import Deck
 
     # 80 Ry / 73k MoS2 at P=16, host_budget=51.2 GB:
-    # Wave 27G eager_head_fold=True removes -2*M from Stage 3 screening host peak:
-    #   - restart=True: one-shot triggers disk_backed_v=True (1.5625*QM), while QSGW
-    #     (self_consistent=True) keeps V_host (2.5625*QM -> exactly +1.0*QM higher).
-    #   - restart=False (fresh): Stage 2 eigh holds PsiG + QM (~46.83 GB > 1.5625*QM = 41.88 GB)
-    #     for one-shot, while QSGW still peaks at 2.5625*QM (~68.68 GB).
+    # Wave 27G eager_head_fold=True removes -2*M from Stage 3 screening host peak.
+    # Wave 28B DiskPoleSource auto-engages for QSGW (2.5625*QM = 68.68 GB > 51.2 GB),
+    # dropping QSGW screening peak to 2.0*QM (V_host + chi0_probe = 53.61 GB), while
+    # one-shot (1.5625*QM = 41.88 GB <= 51.2 GB) keeps poles in fast Host RAM!
     n_mu, n_q, ranks = 73216, 5, 16
     m = 16.0 * (float(n_mu) ** 2) / float(ranks)
     qm = float(n_q) * m
@@ -1034,13 +1044,14 @@ def test_w27f_audit_p2_2_memory_plan_qsgw_passes_release_v_false():
     m_oneshot = _evaluate_gw_stage_model(**common_kw, self_consistent=False)
     m_qsgw = _evaluate_gw_stage_model(**common_kw, self_consistent=True)
     assert m_oneshot.host_extra == pytest.approx(max(1.5625 * qm, psi_g + qm))
-    assert m_qsgw.host_extra == pytest.approx(2.5625 * qm)
+    assert m_qsgw.host_extra == pytest.approx(2.0 * qm)
+    assert "DiskPoleSource" in m_qsgw.host_policies
 
     m_oneshot_r = _evaluate_gw_stage_model(**common_kw, restart=True, self_consistent=False)
     m_qsgw_r = _evaluate_gw_stage_model(**common_kw, restart=True, self_consistent=True)
     assert m_oneshot_r.host_extra == pytest.approx(1.5625 * qm)
-    assert m_qsgw_r.host_extra == pytest.approx(2.5625 * qm)
-    assert m_qsgw_r.host_extra - m_oneshot_r.host_extra == pytest.approx(1.0 * qm)
+    assert m_qsgw_r.host_extra == pytest.approx(2.0 * qm)
+    assert m_qsgw_r.host_extra > m_oneshot_r.host_extra
 
 
 def test_w27f_audit_p2_3_advise_hugepage_non_contiguous_and_dcl_order(monkeypatch):

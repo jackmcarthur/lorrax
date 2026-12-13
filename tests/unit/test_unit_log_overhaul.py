@@ -164,11 +164,13 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
         assert expected in default_txt, f"missing {expected!r} in:\n{default_txt}"
     assert default_txt.index("wavefunction I/O") < default_txt.index("fit ISDF basis zeta_q,mu(G)")
     assert "Dyson / W" not in default_txt and "Hartree + exchange" not in default_txt
-    # Uniform 92-col heading rule and blank-line group separation.
+    # Uniform 92-col heading rule, host GB column, and blank-line group separation.
     default_lines = default_txt.splitlines()
     assert "-" * blocks.WIDTH in default_lines
-    assert "" in default_lines[default_lines.index("  setup                                      3.00      3.00%        1.00"):
-                               default_lines.index("  total run                                100.00    100.00%       35.00")]
+    assert "host GB" in default_txt
+    setup_idx = next(i for i, ln in enumerate(default_lines) if ln.startswith("  setup "))
+    total_idx = next(i for i, ln in enumerate(default_lines) if ln.startswith("  total run "))
+    assert "" in default_lines[setup_idx:total_idx]
     for plumbing in (
         "spole bank_setup", "spole other", "bank other", "spole constructor",
         "Sigma census", "Sigma rule plan", "other driver work",

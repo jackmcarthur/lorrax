@@ -364,7 +364,18 @@ def test_w25_disk_backed_v_planning_thresholds():
     assert plan_73k.mode == "host_staged"
     assert plan_73k.disk_backed_w0 is True
     assert plan_73k.disk_backed_v is True
-    assert plan_73k.host_bytes == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
+    # Wave 28B: 1.5625*QM + 2*M = 52.60 GB > 51.2 GB auto-engages disk_backed_poles (1.0*QM + 2*M = 37.52 GB).
+    assert plan_73k.disk_backed_poles is True
+    assert plan_73k.host_bytes == pytest.approx(1.0 * qm_73k + 2.0 * m_73k)
+    # With disk_backed_poles explicitly disabled, retains 1.5625*QM + 2*M.
+    plan_73k_ram = screening_host_staging_plan(
+        n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
+        budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
+        trs_allowed=True, persist_w0=True, persist_v=True,
+        host_budget_bytes=51.2e9, _force_disk_poles=False,
+    )
+    assert plan_73k_ram.disk_backed_poles is False
+    assert plan_73k_ram.host_bytes == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
 
     # Without persist_v, disk_backed_v stays False and host_bytes stays 2.0*QM + 2*M.
     plan_no_pv = screening_host_staging_plan(
