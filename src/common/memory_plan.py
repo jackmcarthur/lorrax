@@ -2052,7 +2052,6 @@ def build_gw_memory_plan(
     nb_zeta_left: int | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
-    from common.collectives import should_use_disk_q_spill
     from gw import stage_inventory as inv
 
     tile = _tile_bytes_default() if tile_bytes is None else float(tile_bytes)
@@ -2598,13 +2597,14 @@ def build_bse_memory_plan(
         # admission so MEMORY PLAN never under-predicts rank-20k densification).
         r_div = max(1, int(math.lcm(gx, gy)))
         r_pad = round_up(rank_ht_phys, r_div)
+        t_carrier = round_up(mu * ns, r_div)
         nk_c_eff = max(1, nk_co)
         bs_p = round_up(q_chunk_req if q_chunk_req > 0 else nk_c_eff, p)
-        fH_L_bytes = c128 * float(nk_c_eff) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
-        ws_code_bytes = 2.0 * float(nk_c_eff) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
+        fH_L_bytes = c128 * float(nk_c_eff) * (float(r_pad) * float(r_pad) + float(t_carrier) * float(r_pad)) / float(p)
+        ws_code_bytes = 2.0 * float(nk_c_eff) * (float(r_pad) * float(r_pad) + float(t_carrier) * float(r_pad)) / float(p)
         base_ht = 2.0 * w_r_co + v_0 + ws_code_bytes
         box_fH_b = c128 * float(n_box_est) * float(r_pad) * float(r_pad) / float(p)
-        box_L_b = c128 * float(n_box_est) * float(mu_pad) * float(r_pad) / float(p)
+        box_L_b = c128 * float(n_box_est) * float(t_carrier) * float(r_pad) / float(p)
         ws_box_total = box_fH_b + box_L_b
         fold_peak_need = ws_box_total + box_fH_b
         room_ws = max(0.0, float(budget_bytes) - base_ht - fH_L_bytes) if budget_bytes > 0.0 else float("inf")
@@ -2617,7 +2617,7 @@ def build_bse_memory_plan(
         op_bytes = ws_box_total if use_grid_fft_ht else fH_L_bytes
         _, qbat_new = estimate_htransform_qbat_bytes(
             rank=r_pad,
-            t_carrier=mu_pad,
+            t_carrier=t_carrier,
             nb_co=nb_ht,
             bs=bs_p,
             ndev=p,
@@ -2634,7 +2634,7 @@ def build_bse_memory_plan(
         face_new = (
             c128 * (
                 3.0 * float(r_pad) * float(r_pad)
-                + 2.0 * float(mu_pad) * float(r_pad)
+                + 2.0 * float(t_carrier) * float(r_pad)
             ) / float(p)
             + 5.0 * c128 * float(r_pad) * float(nb_ht + _HT_TOP_BLOCK_PAD)
         )
@@ -2748,12 +2748,13 @@ def build_exciton_bands_memory_plan(
         # Stage 2: honest htransform peak (q-batched O(P) vs face O(1)) beside psi_c(k+Q).
         r_div = max(1, int(math.lcm(gx, gy)))
         r_pad = round_up(rank_ht_phys_p, r_div)
+        t_carrier = round_up(mu * ns, r_div)
         bs_p = round_up(q_chunk_req if q_chunk_req > 0 else nk_co, p)
-        fH_L_bytes = c128 * float(nk_co) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
-        ws_code_bytes = 2.0 * float(nk_co) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
+        fH_L_bytes = c128 * float(nk_co) * (float(r_pad) * float(r_pad) + float(t_carrier) * float(r_pad)) / float(p)
+        ws_code_bytes = 2.0 * float(nk_co) * (float(r_pad) * float(r_pad) + float(t_carrier) * float(r_pad)) / float(p)
         _, qbat_new = estimate_htransform_qbat_bytes(
             rank=r_pad,
-            t_carrier=mu_pad,
+            t_carrier=t_carrier,
             nb_co=nb_ht_p,
             bs=bs_p,
             ndev=p,
@@ -2761,7 +2762,7 @@ def build_exciton_bands_memory_plan(
             use_grid_fft=False,
         )
         face_new = (
-            c128 * (3.0 * float(r_pad) * float(r_pad) + 2.0 * float(mu_pad) * float(r_pad)) / float(p)
+            c128 * (3.0 * float(r_pad) * float(r_pad) + 2.0 * float(t_carrier) * float(r_pad)) / float(p)
             + 5.0 * c128 * float(r_pad) * float(nb_ht_p + _HT_TOP_BLOCK_PAD)
         )
         base_s2 = w_r + psi_v + psi_cq

@@ -53,10 +53,9 @@ _LEGACY_RAW_ID_CACHE_KEY_RATCHET: dict[str, int] = {
     "src/gw/qsgw_utils.py": 3,        # _ADD_BAND_DIAG* / _QSGW_BUILD_KERNEL_CACHE
     "src/gw/response_bank.py": 1,     # _STREAM_KERNELS (id(parent) in jit closure)
     "src/gw/sc_iteration.py": 4,      # _DIAG_HAMILTONIAN / _KSHARD_EIGH / _SIGMA_OMEGA / _EXACT_DIAG
-    "src/gw/v_q_g_flat.py": 3,        # _Q_TILE / _Q0_ONE_LEG / _HEAD_UNFOLD_CACHE
-    "src/gw/w_isdf.py": 5,            # _chi_minimax / _CHI_SUBTILE_2D / _PARENT_UNFOLD_OPERANDS
+    "src/gw/v_q_g_flat.py": 2,        # _Q_TILE / _Q0_ONE_LEG (_HEAD_UNFOLD_CACHE raw id() removed W31-A)
     "src/gw/wavefunction_bundle.py": 1,  # _FACE_ROTATE_CACHE (id(mesh))
-    "src/isdf/zeta_mubatch.py": 4,    # _BEST_ORBIT_BATCHES_CACHE / _kernel_cache
+    "src/isdf/zeta_mubatch.py": 3,    # _BEST_ORBIT_BATCHES_CACHE / _kernel_cache (route_g uses WeakKeyDictionary)
 }
 
 #: Caches explicitly sealed against raw ``id(...)`` keys even inside ratcheted files.

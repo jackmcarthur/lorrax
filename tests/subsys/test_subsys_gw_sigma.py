@@ -736,7 +736,7 @@ def test_w11_precompile_call_signatures_bind_and_m7f_db_state_machine():
         "nccl_warmup": (rt.nccl_warmup, False),
         "compile_ahead": (jcc.compile_ahead, False),
     }
-    owned = ("services/distrib_la/src/distrib_la/chol_qr.py", "src/gw/response_pencil.py", "src/gw/tangential_constructor.py", "src/gw/tangential_local.py", "src/gw/tangential_directions.py", "src/gw/response_bank.py", "src/gw/isdf_fitting.py", "src/gw/gw_init.py", "src/isdf/core.py", "src/isdf/zeta_mubatch.py", "src/common/psi_G_store.py", "src/gw/mpa/sigma.py", "src/file_io/sigma_output.py", "src/runtime/__init__.py")
+    owned = ("services/distrib_la/src/distrib_la/chol_qr.py", "src/gw/response_pencil.py", "src/gw/tangential_constructor.py", "src/gw/tangential_local.py", "src/gw/tangential_directions.py", "src/gw/response_bank.py", "src/gw/isdf_fitting.py", "src/gw/gw_init.py", "src/gw/gw_init_vcoul.py", "src/isdf/core.py", "src/isdf/zeta_mubatch.py", "src/isdf/zstore.py", "src/isdf/route_g.py", "src/common/psi_G_store.py", "src/gw/mpa/sigma.py", "src/gw/mpa/sigma_tangential.py", "src/gw/mpa/sigma_pole_source.py", "src/gw/mpa/sigma_synthesis_tau.py", "src/file_io/sigma_output.py", "src/runtime/__init__.py")
     checked, errs = 0, []
     for rel in owned:
         for node in ast.walk(ast.parse((REPO_ROOT / rel).read_text())):

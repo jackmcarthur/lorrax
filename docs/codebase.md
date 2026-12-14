@@ -64,6 +64,7 @@ rest of `runtime` is L3.
 | `cd/rule.py` | Imaginary-axis quadrature of the CD route: two-panel tan-mapped Gauss–Legendre rule. |
 | `cd/sigma.py` | Σ_c(ω) by contour deformation on the ISDF W(z). |
 | `centroid_k_unfold.py` | Contracts raw-parent k blocks on the orbit-packed centroid basis. |
+| `chi0_kernels.py` | Independent-particle $\chi_0$ kernels (minimax, fractional-contour, and 4-current face streams) extracted from `w_isdf.py`. |
 | `cohsex_sigma.py` | Orchestrates the static self-energy path. |
 | `comm_model.py` | O(1) collective cost model used by the planners. |
 | `compute_vcoul.py` | Dispatches Coulomb-matrix construction by dimensionality. |
@@ -90,6 +91,7 @@ rest of `runtime` is L3.
 | `greens_function_kernel.py` | Builds the parent Green operators (`build_G_parents`, `build_G_tau`, the `face_green_product` SUMMA) and moves them with symmetry actions. |
 | `gw_config.py` | Defines, parses, and validates GW runtime configuration. |
 | `gw_init.py` | Loads inputs and orchestrates initialization stages. |
+| `gw_init_vcoul.py` | Bare-Coulomb `V_q` initialization, validation, and host/disk staging extracted from `gw_init.py`. |
 | `gw_jax.py` | Main GWJAX command-line driver. |
 | `gw_output.py` | Serializes driver results and provenance. |
 | `hartree.py` | The direct (Hartree) field of the occupied states, as band matrices. |
@@ -114,7 +116,10 @@ rest of `runtime` is L3.
 | `mpa/sample_plan.py` | The complex-frequency sampling plan, as data. |
 | `mpa/sampling.py` | Double-parallel sample grid for the MPA fit. |
 | `mpa/sector_sigma.py` | Ordered photon sectors in the common Σ frequency-quadrature executor. |
-| `mpa/sigma.py` | Executes an MPA Σ plan with the GN spatial kernel. |
+| `mpa/sigma.py` | Executes an MPA/tangential/PPM Σ plan with the GN spatial kernel (facade + dispatch). |
+| `mpa/sigma_pole_source.py` | Pole-source adapters and 1-q / subtile pole staging for `mpa/sigma.py`. |
+| `mpa/sigma_synthesis_tau.py` | Tau-kernel bracket loops and on-shell/band-count reducers for `mpa/sigma.py`. |
+| `mpa/sigma_tangential.py` | Tangential W synthesis and window-realization paths extracted from `mpa/sigma.py`. |
 | `mpa/sigma_windows.py` | Derives MPA Σ frequency windows from the fitted pole geometry. |
 | `mpa/small_eig.py` | Eigenvalues of small non-symmetric complex matrices in JAX. |
 | `mpa/tiling.py` | Walks the fit stage over (q, ν-column) blocks under its memory rule. |
@@ -174,7 +179,9 @@ rest of `runtime` is L3.
 | `v_q_g_flat.py` | Builds Coulomb matrices from flattened reciprocal-space data. |
 | `v_source.py` | Unified `VSource` streaming contract for GPU-resident, `QHostSpill`, and `DiskVStaticSource` (`SlabIO`) bare-Coulomb `V_q` faces. |
 | `vcoul.py` | Compatibility shim: the deck-facing q = 0 mini-BZ averages and Voronoi point wrapping over the `vcoul` service. |
-| `w_isdf.py` | Orchestrates independent-particle response and screened interaction stages. |
+| `w_dyson.py` | Distributed/local Dyson solvers and `W_q` post-processing extracted from `w_isdf.py`. |
+| `w_isdf.py` | Orchestrates independent-particle response and screened interaction stages (facade). |
+| `w_photon.py` | Four-current / transverse photon screening helpers extracted from `w_isdf.py`. |
 | `wavefunction_bundle.py` | Bundles wavefunction arrays and band-basis projections. |
 
 ## `src/common`
@@ -350,7 +357,9 @@ The method and the flags: [band interpolation and exciton bands](how-to/htransfo
 | `core.py` | ISDF primitives: ψ and centroids → ζ interpolation vectors, pair Grams ([face-ψ ζ fit](architecture/zeta_fit_face_psi_cct.md)). |
 | `cplus.py` | $C_q^+$ by rank truncation: the one conditioning seam of the charge fit. |
 | `pair_kernels.py` | The pair-projector GEMM of the μ-batch ζ fit. |
+| `route_g.py` | Route-G μ-batch pair-Gram and plane-FFT kernels extracted from `zeta_mubatch.py`. |
 | `zeta_mubatch.py` | The μ-batch ζ fit, route G: $Z_q(G)$ by centroid batches ([μ-batch fit](architecture/zeta_fit_mubatch.md)). |
+| `zstore.py` | `ZStore` / `ZDiskSpill` host- and disk-backed ζ-fit storage extracted from `zeta_mubatch.py`. |
 | `galerkin.py` | The nodal basis of htransform: values at an orbit-closed node set, the orbit-tied quadrature metric, the Löwdin frame, the back-map targets, its artifact. |
 
 ## `src/psp`

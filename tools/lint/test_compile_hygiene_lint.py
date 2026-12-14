@@ -68,14 +68,14 @@ _SANCTIONED_SETUP_JIT_LOOPS = frozenset({
 #: Wave 19.5 Lane A compacted sigma kernel modules (must use ``lax.fori_loop``).
 _SIGMA_BRACKET_KERNEL_FILES = (
     "src/gw/ppm_tau_kernel.py",
-    "src/gw/mpa/sigma.py",
+    "src/gw/mpa/sigma_synthesis_tau.py",
     "src/gw/mpa/sector_sigma.py",
 )
 
 #: Post-kernel cumulative prefix-sum reducers over finished bracket outputs (not tau kernels).
 _ALLOWED_POST_KERNEL_BRACKET_REDUCERS = frozenset({
-    ("src/gw/mpa/sigma.py", "_band_count_reduce"),
-    ("src/gw/mpa/sigma.py", "_build_on_shell_reduce"),
+    ("src/gw/mpa/sigma_synthesis_tau.py", "_band_count_reduce"),
+    ("src/gw/mpa/sigma_synthesis_tau.py", "_build_on_shell_reduce"),
 })
 
 #: Upper-bound ratchet for legacy >=4-axis ``jnp.arange``-tuple fancy indexing sites.
@@ -97,25 +97,21 @@ _LEGACY_UNJITTED_SHARD_MAP_RATCHET: dict[str, int] = {
     "src/common/wfn_transforms.py": 2,
     "src/common/zeta_projection.py": 2,
     "src/gw/downfold.py": 1,
-    "src/gw/mpa/sigma.py": 1,
     "src/gw/ppm_tau_kernel.py": 1,
     "src/gw/subtile_stream.py": 4,
     "src/gw/tangential_gates.py": 1,
     "src/gw/tangential_pencil.py": 1,
     "src/isdf/galerkin.py": 1,
-    "src/isdf/zeta_mubatch.py": 1,
 }
 
 #: Monotonic upper-bound ratchet for pre-existing non-``cuda_lhs_jit`` chunk-tiling
 #: ``lax.scan(..., jnp.arange(...))`` loops with an inner ``optimization_barrier``.
-#: Every ``cuda_lhs_jit`` scope (plus ``_panel_matmul.py`` and ``src/gw/mpa/sigma.py``)
+#: Every ``cuda_lhs_jit`` scope (plus ``_panel_matmul.py`` and ``src/gw/mpa/sigma*.py``)
 #: and every other module in ``src/`` & ``services/*/src/`` is held strictly at ZERO.
 _LEGACY_UNBARRIERED_SCAN_SCHEDULE_RATCHET: dict[str, int] = {
     "services/symmetry_maps/src/symmetry_maps/maps.py": 1,
     "src/common/centroid_basis.py": 1,
     "src/common/staged_reshard.py": 1,
-    "src/gw/minimax_screening.py": 1,
-    "src/gw/v_q_g_flat.py": 1,
 }
 
 #: Modules whose scan loops run inside ``cuda_lhs_jit`` callers even when the helper
@@ -123,6 +119,8 @@ _LEGACY_UNBARRIERED_SCAN_SCHEDULE_RATCHET: dict[str, int] = {
 _CUDA_LHS_CALLEE_MODULES = frozenset({
     "services/distrib_la/src/distrib_la/_panel_matmul.py",
     "src/gw/mpa/sigma.py",
+    "src/gw/mpa/sigma_tangential.py",
+    "src/gw/mpa/sigma_synthesis_tau.py",
 })
 
 

@@ -59,9 +59,8 @@ _CANONICAL_SPILL_OWNER = "src/common/collectives.py"
 #: Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {
     "src/centroid/refine_face.py": 1,  # L3181 _stage_L_from_host (local FP32 L_q dict/QHostSpill)
-    "src/gw/gw_init.py": 1,            # L2796 (after is_disk_spill)
+    "src/gw/gw_init_vcoul.py": 1,      # (after is_disk_spill)
     "src/gw/gw_jax.py": 1,             # L2541 (empty QHostSpill shell reuse)
-    "src/gw/mpa/sigma.py": 6,          # _can_cpu_mask / _can_cpu_census (1-q QDiskSpill fallback)
     "src/gw/ppm_sigma.py": 9,          # _InvalidStaticSubtileSource / _cpu_count_disjoint / _cpu_mask_qhost
     "src/gw/screening.py": 3,          # _resident_host_spill_bytes_per_rank + empty shell reuse
     "src/gw/v_q_g_flat.py": 3,         # _measure_covariance_host_spill / _project_fixed_q_host_spill (after is_disk_spill)
@@ -71,9 +70,8 @@ _AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {
 #: Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
     "src/centroid/refine_face.py": 1,   # L3181 _stage_L_from_host (local FP32 L_q cache)
-    "src/gw/gw_init.py": 5,             # RAM fast paths strictly after is_disk_spill branches
+    "src/gw/gw_init_vcoul.py": 5,       # RAM fast paths strictly after is_disk_spill branches
     "src/gw/minimax_screening.py": 15,  # local RAM-only QHostSpill scratch buffers
-    "src/gw/mpa/sigma.py": 12,          # _can_cpu_mask / _can_cpu_census RAM fast path
     "src/gw/ppm_sigma.py": 20,          # RAM fast paths with 1-q QDiskSpill fallback
     "src/gw/screening.py": 1,           # _resident_host_spill_bytes_per_rank (after is_disk_spill)
     "src/gw/v_q_g_flat.py": 3,          # RAM fast paths right after is_disk_spill branch

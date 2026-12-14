@@ -46,7 +46,7 @@ _EXPLICIT_DELETER_PREFIXES = ("release_", "delete_", "drop_", "close_", "free_",
 _RULE_51A_RATCHET: dict[str, int] = {
     "src/bandstructure/fh_interp.py": 1,
     "src/file_io/restart_bundle.py": 2,
-    "src/gw/gw_init.py": 1,
+    "src/gw/gw_init_vcoul.py": 1,
     "src/gw/gw_output.py": 1,
 }
 

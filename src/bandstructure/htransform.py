@@ -1060,9 +1060,10 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
+def cli_main(argv=None) -> int:
+    """Console-script and ``__main__`` entrypoint enforcing cli_seam & ordered teardown."""
     from runtime.cli_seam import refuse_bad_argv
-    refuse_bad_argv(build_parser())
+    refuse_bad_argv(build_parser(), argv)
     # ``runtime.finalize_process``, not a bare ``SystemExit``: the explicit
     # ``wfn.close()`` above removes the collective from ``__del__``, and this
     # removes the SECOND unordered collective — ``ffi.io._atexit_close_all``,
@@ -1074,4 +1075,9 @@ if __name__ == "__main__":
     # shutdown never run at all.  Same pattern as ``bse.exciton_bands``
     # (``b3813d8f``) and ``gw.gw_jax``, the sibling that has never hung.
     from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+    run_main_and_finalize(main if argv is None else (lambda: main(argv)))
+    return 0
+
+
+if __name__ == "__main__":
+    cli_main()

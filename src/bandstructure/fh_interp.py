@@ -1947,13 +1947,13 @@ def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
     nonzero eigenvalues degenerate at ``1.0``), preserving canonical phase
     determinism across ``q-batched`` and ``face`` routes.  When
     ``reduce_axis`` is set (e.g. ``'y'`` inside 2D ``shard_map``), reductions
-    across the row-sharded vector axis use ``lax.psum(..., reduce_axis)``.
+    across the row-sharded vector axis use ``ordered_psum(..., reduce_axis)``.
     """
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     if normalize_cols:
         if reduce_axis is not None:
             col_sq = jnp.sum(a.real * a.real + a.imag * a.imag, axis=-2)
-            col_norm = jnp.sqrt(lax.psum(col_sq, reduce_axis))
+            col_norm = jnp.sqrt(ordered_psum(col_sq, reduce_axis))
         else:
             col_norm = jnp.linalg.norm(a, axis=-2)
         max_col = jnp.max(col_norm, axis=-1, keepdims=True)
@@ -1967,7 +1967,7 @@ def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
 
     gram = herm(y) @ y
     if reduce_axis is not None:
-        gram = lax.psum(gram, reduce_axis)
+        gram = ordered_psum(gram, reduce_axis)
     gram = 0.5 * (gram + herm(gram))
     lam, vec = eigh_local(gram)
     lam_max = jnp.maximum(lam[..., -1:], 0.0)
@@ -2002,7 +2002,7 @@ def _batched_svqb(a, *, reduce_axis: str | None = None):
             q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     if reduce_axis is not None:
-        col_norm0 = jnp.sqrt(lax.psum(
+        col_norm0 = jnp.sqrt(ordered_psum(
             jnp.sum(a.real * a.real + a.imag * a.imag, axis=-2), reduce_axis))
     else:
         col_norm0 = jnp.linalg.norm(a, axis=-2)
@@ -2011,7 +2011,7 @@ def _batched_svqb(a, *, reduce_axis: str | None = None):
     def _proj(q_prev, blk):
         p_mat = herm(q_prev) @ blk
         if reduce_axis is not None:
-            p_mat = lax.psum(p_mat, reduce_axis)
+            p_mat = ordered_psum(p_mat, reduce_axis)
         return blk - q_prev @ p_mat
 
     panels = []
@@ -2066,12 +2066,13 @@ def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
                     jnp.asarray(jnp.inf, dtype=mu_dtype), jnp.bool_(False))
 
             def _apply_neg_k(X_loc):
-                y_x = lax.psum(-(K_loc @ X_loc), "y")
+                y_x = ordered_psum(-(K_loc @ X_loc), "y")
                 if px == py:
                     return to_transpose_partner(y_x, px)
-                y_full = lax.all_gather(y_x, "x", axis=-2, tiled=True)
+                row_axis = y_x.ndim - 2
+                y_full = lax.all_gather(y_x, "x", axis=row_axis, tiled=True)
                 return lax.dynamic_slice_in_dim(
-                    y_full, lax.axis_index("y") * n_y, n_y, axis=-2)
+                    y_full, lax.axis_index("y") * n_y, n_y, axis=row_axis)
 
             def more(carry):
                 return ~carry[6]
@@ -2086,7 +2087,7 @@ def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
                             jnp.asarray(jnp.inf, dtype=mu_dtype), jnp.bool_(False))
 
                 def _ritz_branch(_):
-                    H = lax.psum(herm(X) @ Y, "y")
+                    H = ordered_psum(herm(X) @ Y, "y")
                     mu, U = eigh_local(0.5 * (H + herm(H)))
                     mu, U = mu[..., ::-1], U[..., ::-1]
                     U_win = U[..., lo:hi]
@@ -2094,7 +2095,7 @@ def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
                     r_sq = jnp.sum(
                         R_win.real * R_win.real + R_win.imag * R_win.imag,
                         axis=-2)
-                    r_norm = jnp.sqrt(lax.psum(r_sq, "y"))
+                    r_norm = jnp.sqrt(ordered_psum(r_sq, "y"))
                     floor = TOP_BLOCK_FLOOR * jnp.max(
                         jnp.abs(mu), axis=-1, keepdims=True)
                     res = r_norm / jnp.maximum(

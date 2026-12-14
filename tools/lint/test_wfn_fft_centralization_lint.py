@@ -61,7 +61,7 @@ _RULE1_LEGACY_RATCHET: dict[str, int] = {
     "src/bse/vq_interp.py": 2,
     "src/common/ws_images.py": 2,
     "src/file_io/qe_save_reader.py": 2,
-    "src/isdf/zeta_mubatch.py": 1,       # 2D adjoint plane FFT (in_gather= call is exempted)
+    "src/isdf/route_g.py": 1,            # 2D adjoint plane FFT (in_gather= call is exempted)
     "src/psp/run_sternheimer.py": 4,
 }
 
@@ -153,9 +153,9 @@ def scan_rogue_fft_and_plan_calls(source: str, relpath: str) -> list[tuple[int, 
             continue
         leaf = target.rsplit(".", 1)[-1]
         if leaf == "LocalFourierPlan":
-            # Allow cylinder-plane in_gather= calls in zeta_mubatch.py.
+            # Allow cylinder-plane in_gather= calls in route_g.py.
             has_in_gather = any(kw.arg == "in_gather" for kw in node.keywords)
-            if relpath == "src/isdf/zeta_mubatch.py" and has_in_gather:
+            if relpath == "src/isdf/route_g.py" and has_in_gather:
                 continue
             hits.append((node.lineno, f"direct {leaf}(...)"))
             continue
@@ -550,7 +550,7 @@ def test_control_rule1_red_and_green():
     assert len(scan_rogue_fft_and_plan_calls(red_plan, "src/gw/fake.py")) == 1
     assert scan_rogue_fft_and_plan_calls(red_plan, "src/common/sphere_fft.py") == []
     assert scan_rogue_fft_and_plan_calls(green_owner, "src/gw/fake.py") == []
-    assert scan_rogue_fft_and_plan_calls(green_in_gather, "src/isdf/zeta_mubatch.py") == []
+    assert scan_rogue_fft_and_plan_calls(green_in_gather, "src/isdf/route_g.py") == []
 
 
 def test_control_rule2_red_and_green():

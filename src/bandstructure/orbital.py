@@ -986,7 +986,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
 
         if use_grid_fft:
             @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
-            def _solve(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
+            def _solve_wsfft(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
                 def one_plane(_, xs):
                     qz, iz = xs
 
@@ -1009,7 +1009,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                 _, (E, V, res, steps, block_res) = jax.lax.scan(
                     one_plane, None, (Qz_in, iz_in), unroll=1)
                 return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
-            return _solve
+            return _solve_wsfft
 
         @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
         def _solve_compact(fH_in, code_in, ctilde_in, columns_in, Qz_in, fp):

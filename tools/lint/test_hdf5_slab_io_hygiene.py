@@ -135,10 +135,9 @@ _HOST_SPILL_SCAN_ALLOWLIST = frozenset({
 #: Exact empirical legacy ceiling for Rule B (HostSpill/QHostSpill single-thread NumPy ops).
 _RULE_B_HOST_SPILL_NP_RATCHET: dict[str, int] = {
     "src/common/collectives.py": 1,
-    "src/gw/gw_init.py": 6,
+    "src/gw/gw_init_vcoul.py": 6,
     "src/gw/minimax_screening.py": 21,
     "src/gw/mpa/poles.py": 33,
-    "src/gw/mpa/sigma.py": 11,
     "src/gw/screening.py": 1,
     "src/gw/v_q_g_flat.py": 17,
     "src/isdf/core.py": 14,
