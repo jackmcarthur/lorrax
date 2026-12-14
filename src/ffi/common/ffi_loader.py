@@ -15,8 +15,11 @@ Environment overrides: ``LORRAX_FFI_SO`` (CUDA), ``LORRAX_FFI_ROCM_SO`` (ROCM),
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import sys
+import threading
+import warnings
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -36,8 +39,11 @@ __all__ = ["get_lib", "has_target", "probe_target", "has_phdf5_read",
            "has_phdf5_write", "loaded_lib_path", "platform_from_env",
            "LORRAX_FFI_ABI_VERSION", "FfiAbiMismatch"]
 
+_LOG = logging.getLogger(__name__)
+_LOCK = threading.RLock()
 _LIBS: Dict[str, ctypes.CDLL] = {}
 _LIB_PATHS: Dict[str, str] = {}
+_PHDF5_HANDLE_PLATFORMS: Dict[int, str] = {}
 
 # XLA FFI handler symbols (plain C via XLA_FFI_DEFINE_HANDLER_SYMBOL), per leg.
 _CUDA_TARGET_SYMBOLS = {
@@ -237,13 +243,20 @@ def _bind_c_abi(lib: ctypes.CDLL, platform: str) -> None:
         fn = getattr(lib, base + suffix, None)
         if fn is not None:
             setattr(lib, base, fn)
+            sig = _PHDF5_C_SIGS.get(base) or _SHARED_EXTRA_C_SIGS.get(base)
+            if sig is not None:
+                fn.argtypes, fn.restype = sig
 
 
 _I32 = ctypes.c_int
 _I64 = ctypes.c_int64
 _U64 = ctypes.c_uint64
+_F64 = ctypes.c_double
+_SIZE = ctypes.c_size_t
 _P32 = ctypes.POINTER(_I32)
 _P64 = ctypes.POINTER(_I64)
+_PU64 = ctypes.POINTER(_U64)
+_PF64 = ctypes.POINTER(_F64)
 _STR = ctypes.c_char_p
 _PTR = ctypes.c_void_p
 
@@ -256,6 +269,30 @@ _CUDA_C_SIGS = {
     "lrx_cusolvermp_release_workspace": ([], None),
     "lrx_smoke_allreduce_sum": ([_I64, _PTR, _I32], _I32),
     "lrx_version_info": ([_P32, _P32, _P32], _I32),
+}
+_CUDA_OPTIONAL_C_SIGS = {
+    "nvrtcVersion": ([_P32, _P32], _I32),
+    "lrx_kconv_probe_toolchain": ([_I32, _STR, _STR, _I32], _I32),
+    "lrx_kconv_prewarm_grid": ([_I32] * 6 + [_STR, _STR], None),
+    "lrx_kconv_prewarm_run": ([_I32] * 7 + [_STR, _STR], None),
+    "lrx_kconv_prewarm_plane": ([_I32] * 6 + [_STR, _STR], None),
+    "lrx_kconv_prewarm_drain": ([], None),
+    "lrx_fourier_plan_prewarm_pair": ([_I32, _I64, _I64, _I64, _I64, _STR, _STR], None),
+    "lrx_fourier_plan_prewarm_pair_ex": ([_I32, _I64, _I64, _I64, _I64, _STR, _STR, _I32], None),
+}
+_ROCM_OPTIONAL_C_SIGS = {
+    "hiprtcVersion": ([_P32, _P32], _I32),
+    "lrx_kbox_rspace_prebuild": ([_I32] * 9 + [_STR, _STR, _I32], _I32),
+    "lrx_kminor_workspace_bytes": ([_I32] * 5 + [_I64] * 2 + [_I32], _I64),
+    "lrx_fourier_plan_workspace_bytes": (
+        [_I32, _I64] + [_P64] * 8 + [_PF64, _P64, _I64, _I64, _PU64, _PTR, _SIZE],
+        _I32,
+    ),
+}
+_SHARED_EXTRA_C_SIGS = {
+    "lrx_kbox_rspace_prebuild": _ROCM_OPTIONAL_C_SIGS["lrx_kbox_rspace_prebuild"],
+    "lrx_kminor_workspace_bytes": _ROCM_OPTIONAL_C_SIGS["lrx_kminor_workspace_bytes"],
+    "lrx_fourier_plan_workspace_bytes": _ROCM_OPTIONAL_C_SIGS["lrx_fourier_plan_workspace_bytes"],
 }
 _PHDF5_C_SIGS = {
     "lrx_phdf5_open": ([_STR, _I32, _I32, _I32, _I32, _I32, _P64, _STR, _I32], _I32),
@@ -272,6 +309,7 @@ _PHDF5_C_SIGS = {
     "lrx_phdf5_close_timed": ([_I64, _P64], None),
 }
 _DEVICE_STACK_SIGS = {"CUDA": _CUDA_C_SIGS}
+_OPTIONAL_STACK_SIGS = {"CUDA": _CUDA_OPTIONAL_C_SIGS, "ROCM": _ROCM_OPTIONAL_C_SIGS}
 
 
 def _apply_c_sigs(lib: ctypes.CDLL, sigs: dict, *, optional: bool = False) -> None:
@@ -284,25 +322,28 @@ def _apply_c_sigs(lib: ctypes.CDLL, sigs: dict, *, optional: bool = False) -> No
 
 
 def _set_argtypes(lib: ctypes.CDLL, platform: str) -> None:
-    """Declare argtypes/restype for the lrx_* entry points ``lib`` exports."""
+    """Declare argtypes/restype ONCE for the lrx_* / RTC entry points ``lib`` exports."""
     _bind_c_abi(lib, platform)
     if platform in _DEVICE_STACK_SIGS:
         _apply_c_sigs(lib, _DEVICE_STACK_SIGS[platform], optional=False)
+    if platform in _OPTIONAL_STACK_SIGS:
+        _apply_c_sigs(lib, _OPTIONAL_STACK_SIGS[platform], optional=True)
     if hasattr(lib, "lrx_phdf5_open"):
         _apply_c_sigs(lib, _PHDF5_C_SIGS, optional=True)
 
 
 def _register_ffi_targets(lib: ctypes.CDLL, platform: str) -> None:
-    for target_name, cpp_symbol in _PLATFORMS[platform]["targets"].items():
-        if not hasattr(lib, cpp_symbol):
-            continue
-        fn = getattr(lib, cpp_symbol)
-        try:
-            jax.ffi.register_ffi_target(
-                target_name, jax.ffi.pycapsule(fn), platform=platform)
-        except Exception as exc:
-            if "already registered" not in str(exc).lower():
-                raise
+    with _LOCK:
+        for target_name, cpp_symbol in _PLATFORMS[platform]["targets"].items():
+            if not hasattr(lib, cpp_symbol):
+                continue
+            fn = getattr(lib, cpp_symbol)
+            try:
+                jax.ffi.register_ffi_target(
+                    target_name, jax.ffi.pycapsule(fn), platform=platform)
+            except Exception as exc:
+                if "already registered" not in str(exc).lower():
+                    raise
 
 
 def probe_target(target_name: str, platform: str) -> tuple[bool, str]:
@@ -357,61 +398,78 @@ _ACCELERATOR_FIRST_TRIED: set = set()
 
 def _open_accelerator_before_host() -> None:
     """Open the process's device leg ahead of the host leg when applicable."""
-    key = accelerator_leg_to_open_first("cpu", _LIBS, _ACCELERATOR_FIRST_TRIED)
-    if key is None:
-        return
-    try:
-        get_lib(key)
-    except Exception:  # noqa: BLE001
-        pass
+    with _LOCK:
+        key = accelerator_leg_to_open_first("cpu", _LIBS, _ACCELERATOR_FIRST_TRIED)
+        if key is None:
+            return
+        try:
+            get_lib(key)
+        except FfiLibraryNotBuilt:
+            return
+        except (FfiAbiMismatch, FfiLibraryUnusable) as exc:
+            msg = (f"lorrax_ffi: pre-opening {key} accelerator leg before host failed "
+                   f"({type(exc).__name__}: {exc}); continuing with host leg only")
+            _LOG.warning("%s", msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
 
 def loaded_platforms_in_order() -> list:
     """The platforms whose library this process has opened, in order."""
-    return list(_LIBS)
+    with _LOCK:
+        return list(_LIBS)
+
+
+def loaded_lib(platform: str) -> Optional[ctypes.CDLL]:
+    """Already-loaded CDLL for ``platform``, or None without triggering a load."""
+    with _LOCK:
+        return _LIBS.get(platform)
 
 
 def get_lib(platform: Optional[str] = None) -> ctypes.CDLL:
-    """Return the loaded FFI library for ``platform`` (idempotent)."""
+    """Return the loaded FFI library for ``platform`` (idempotent, thread-safe)."""
     if platform is None:
         platform = _default_platform()
     if platform not in _PLATFORMS:
         raise ValueError(
             f"lorrax_ffi: unknown platform {platform!r} (known: {sorted(_PLATFORMS)}).")
-    lib = _LIBS.get(platform)
-    if lib is not None:
-        return lib
-    if platform == "cpu":
-        _open_accelerator_before_host()
+    with _LOCK:
         lib = _LIBS.get(platform)
         if lib is not None:
             return lib
-    path = _locate_so(platform)
-    lib, actual_origin = _native.open_and_attest(
-        path, platform=platform, expected_abi=LORRAX_FFI_ABI_VERSION,
-        abi_symbols=_ABI_SYMBOLS, strict_unstamped=True,
-        build_hint=str(_PLATFORMS[platform]["build_hint"]),
-        unusable_cls=FfiLibraryUnusable, mismatch_cls=FfiAbiMismatch)
-    _set_argtypes(lib, platform)
-    _register_ffi_targets(lib, platform)
-    _LIBS[platform] = lib
-    _LIB_PATHS[platform] = str(actual_origin)
-    return lib
+        if platform == "cpu":
+            _open_accelerator_before_host()
+            lib = _LIBS.get(platform)
+            if lib is not None:
+                return lib
+        path = _locate_so(platform)
+        lib, actual_origin = _native.open_and_attest(
+            path, platform=platform, expected_abi=LORRAX_FFI_ABI_VERSION,
+            abi_symbols=_ABI_SYMBOLS, strict_unstamped=True,
+            build_hint=str(_PLATFORMS[platform]["build_hint"]),
+            unusable_cls=FfiLibraryUnusable, mismatch_cls=FfiAbiMismatch)
+        _set_argtypes(lib, platform)
+        _register_ffi_targets(lib, platform)
+        _LIBS[platform] = lib
+        _LIB_PATHS[platform] = str(actual_origin)
+        return lib
 
 
 def _loaded_path(platform: str) -> str:
-    return _LIB_PATHS.get(platform, f"<{platform} library>")
+    with _LOCK:
+        return _LIB_PATHS.get(platform, f"<{platform} library>")
 
 
 def library_provenance(platform: str) -> str:
     """Single-line build provenance of the .so loaded for ``platform``."""
-    path = _LIB_PATHS.get(platform)
+    with _LOCK:
+        path = _LIB_PATHS.get(platform)
     return _native.describe_library(path) if path else f"{platform}: no library loaded"
 
 
 def loaded_lib_path(platform: str) -> Optional[str]:
     """Loaded .so path for ``platform``, or None without triggering a load."""
-    return _LIB_PATHS.get(platform)
+    with _LOCK:
+        return _LIB_PATHS.get(platform)
 
 
 # ---------------------------------------------------------------------------
@@ -467,16 +525,31 @@ def version_info() -> dict:
 
 
 # ---- phdf5 ----------------------------------------------------------------
+def phdf5_handle_platform(ctx_handle: int) -> Optional[str]:
+    """Return the platform key recorded when ``ctx_handle`` was opened, or None."""
+    with _LOCK:
+        return _PHDF5_HANDLE_PLATFORMS.get(int(ctx_handle))
+
+
 def phdf5_open(path: str, p: int, q: int, rank: int, world_size: int,
                mode_flag: int, platform: Optional[str] = None) -> int:
     """Collective open/create of a parallel-HDF5 file (mode_flag: 0=w, 1=a, 2=r)."""
-    return _call_out_i64(
-        get_lib(platform).lrx_phdf5_open, path.encode("utf-8"),
+    eff_platform = _default_platform() if platform is None else platform
+    ctx = _call_out_i64(
+        get_lib(eff_platform).lrx_phdf5_open, path.encode("utf-8"),
         int(p), int(q), int(rank), int(world_size), int(mode_flag))
+    if ctx:
+        with _LOCK:
+            _PHDF5_HANDLE_PLATFORMS[int(ctx)] = eff_platform
+    return ctx
 
 
 def phdf5_close(ctx_handle: int, platform: Optional[str] = None,
                 *, timing: bool = False):
+    with _LOCK:
+        tracked = _PHDF5_HANDLE_PLATFORMS.pop(int(ctx_handle), None)
+    if platform is None:
+        platform = tracked
     lib = get_lib(platform)
     if timing:
         values = (ctypes.c_int64 * 6)()

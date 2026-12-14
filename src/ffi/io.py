@@ -33,7 +33,7 @@ __all__ = [
 # =========================================================================
 #  Lifecycle
 # =========================================================================
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 
 
 @dataclass
@@ -49,6 +49,7 @@ class _FileContext:
 # routes to the library that allocated it so dual-platform processes never mix
 # PhdfCtx* across CUDA/ROCm and host .so heaps).
 _FILE_CTXS: Dict[str, _FileContext] = {}
+_HANDLE_PLATFORMS: Dict[int, str] = {}
 _DS_ID_MEMO: Dict[Tuple[int, str, Mesh], int] = {}
 _MODE_FLAGS = {"w": 0, "a": 1, "r": 2}
 
@@ -111,22 +112,28 @@ def open_file(path: str, *, mesh: Mesh, mode: str) -> int:
             _MODE_FLAGS[mode], platform=platform,
         )
         _FILE_CTXS[path] = _FileContext(ctx, platform, mode, (p, q))
+        _HANDLE_PLATFORMS[int(ctx)] = platform
         return ctx
 
 
 def platform_for_handle(ctx_handle: int) -> Optional[str]:
     """Return the leg key ('CUDA'/'ROCM'/'cpu') that allocated ``ctx_handle``."""
+    h = int(ctx_handle)
     with _LOCK:
+        plat = _HANDLE_PLATFORMS.get(h)
+        if plat is not None:
+            return plat
         for entry in _FILE_CTXS.values():
-            if entry.ctx == int(ctx_handle):
+            if entry.ctx == h:
                 return entry.platform
-    return None
+    return ffi_loader.phdf5_handle_platform(h)
 
 
-def close_file(path_or_handle, *, timing: bool = False):
+def close_file(path_or_handle, *, timing: bool = False,
+               platform: Optional[str] = None):
     """Release one owner by path or handle; final release closes collectively."""
     with _LOCK:
-        platform = None
+        resolved_platform = platform
         if isinstance(path_or_handle, str):
             path = path_or_handle
             entry = _FILE_CTXS.get(path)
@@ -140,10 +147,24 @@ def close_file(path_or_handle, *, timing: bool = False):
             if entry.owners:
                 return None
             _FILE_CTXS.pop(path)
-            platform = entry.platform
+            _HANDLE_PLATFORMS.pop(int(ctx), None)
+            resolved_platform = entry.platform
+        elif ctx is not None and ctx != 0:
+            tracked = _HANDLE_PLATFORMS.pop(int(ctx), None)
+            if resolved_platform is None:
+                resolved_platform = tracked or ffi_loader.phdf5_handle_platform(int(ctx))
+            if resolved_platform is None:
+                loaded = ffi_loader.loaded_platforms_in_order()
+                if len(loaded) == 1:
+                    resolved_platform = loaded[0]
+                elif len(loaded) > 1:
+                    raise RuntimeError(
+                        f"phdf5 close_file({ctx}): raw handle is not tracked in "
+                        f"_FILE_CTXS and multiple FFI platforms are loaded ({loaded}); "
+                        "pass platform=... explicitly.")
         if ctx is not None and ctx != 0:
             _forget_datasets_for_ctx(int(ctx))
-            return ffi_loader.phdf5_close(int(ctx), platform=platform, timing=timing)
+            return ffi_loader.phdf5_close(int(ctx), platform=resolved_platform, timing=timing)
 
 
 def _atexit_close_all() -> None:
@@ -155,6 +176,7 @@ def _atexit_close_all() -> None:
             except Exception:
                 pass
         _FILE_CTXS.clear()
+        _HANDLE_PLATFORMS.clear()
         _DS_ID_MEMO.clear()
 
 
@@ -241,7 +263,7 @@ def ffi_read_call(
 ) -> jax.Array:
     """Single-hyperslab read into aliased ``dst`` (control posted under dst addr)."""
     return jax.ffi.ffi_call(_TARGET_READ, jax.ShapeDtypeStruct(dst.shape, dst.dtype),
-                            input_output_aliases={0: 0})(
+                            input_output_aliases={0: 0}, has_side_effect=True)(
         dst, **_shard_attrs(mesh_shape, axis_count_per_dim, axis_flat))
 
 
@@ -256,7 +278,8 @@ def ffi_read_multi_call(
     dsts = list(dsts)
     return jax.ffi.ffi_call(
         _TARGET_READ_MULTI, [jax.ShapeDtypeStruct(d.shape, d.dtype) for d in dsts],
-        input_output_aliases={i: i for i in range(len(dsts))})(
+        input_output_aliases={i: i for i in range(len(dsts))},
+        has_side_effect=True)(
         *dsts, **_shard_attrs(mesh_shape, axis_count_per_dim, axis_flat))
 
 
@@ -272,7 +295,7 @@ def ffi_read_kchunk_union_call(
     """Compound-hyperslab (``H5S_SELECT_OR``) read of ``n_kchunk`` disjoint windows."""
     return jax.ffi.ffi_call(_TARGET_READ_KCHUNK_UNION,
                             jax.ShapeDtypeStruct(dst.shape, dst.dtype),
-                            input_output_aliases={0: 0})(
+                            input_output_aliases={0: 0}, has_side_effect=True)(
         dst, **_shard_attrs(mesh_shape, axis_count_per_dim, axis_flat),
         n_kchunk=int(n_kchunk), kchunk_axis=int(kchunk_axis))
 
@@ -297,19 +320,21 @@ def ffi_write_call(
 # =========================================================================
 def _forget_datasets_for_ctx(ctx: int) -> None:
     """Drop memoised ``ds_id`` entries when ``ctx`` closes (guards heap reuse)."""
-    for key in [k for k in _DS_ID_MEMO if k[0] == int(ctx)]:
-        _DS_ID_MEMO.pop(key, None)
+    with _LOCK:
+        for key in [k for k in _DS_ID_MEMO if k[0] == int(ctx)]:
+            _DS_ID_MEMO.pop(key, None)
 
 
 def _open_dataset_memo(fh: int, ds_name: str, mesh: Mesh) -> int:
     """Memoised collective ``H5Dopen`` keyed to a live ``(fh, ds_name, mesh)``."""
     key = (int(fh), str(ds_name), mesh)
-    got = _DS_ID_MEMO.get(key)
-    if got is not None:
-        return got
-    ds_id = int(_register_and_open_dataset(fh, ds_name, mesh))
-    _DS_ID_MEMO[key] = ds_id
-    return ds_id
+    with _LOCK:
+        got = _DS_ID_MEMO.get(key)
+        if got is not None:
+            return got
+        ds_id = int(_register_and_open_dataset(fh, ds_name, mesh))
+        _DS_ID_MEMO[key] = ds_id
+        return ds_id
 
 
 def read_kchunk_union_sharded(

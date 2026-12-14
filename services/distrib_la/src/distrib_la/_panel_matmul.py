@@ -218,8 +218,23 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         raise ValueError('panel_matmul batch/contraction extents disagree')
     if m % px or k % px or n % px:
         raise ValueError('panel_matmul requires producer-padded face extents')
+    if c is not None and c.dtype != a.dtype:
+        raise ValueError(f'panel_matmul: c has dtype {c.dtype}, operand dtype {a.dtype}')
+    if c is not None and tuple(c.shape) != (q, m, n):
+        raise ValueError(f'panel_matmul: c has shape {tuple(c.shape)}, the product {(q, m, n)}')
+    if q == 0 or m == 0 or n == 0 or k == 0:
+        if bounds is not None:
+            jnp.asarray(bounds, jnp.int32).reshape(q, 2)
+        if weights is not None:
+            jnp.asarray(weights, a.dtype).reshape(q, k)
+        if k == 0 and c is not None:
+            if beta_c == 1.0:
+                return c
+            b_sc = jnp.asarray(beta_c.real if c.dtype.kind != 'c' else beta_c, c.dtype)
+            return b_sc * c
+        return _empty_face_kernel(mesh, q, m, n, a.dtype, bool(partner))()
     per_column = a.dtype.itemsize * q * (m // px + n // py)
-    limit = max(1, int(panel_bytes) // per_column)   # at least one column per panel
+    limit = max(1, k) if per_column <= 0 else max(1, int(panel_bytes) // per_column)   # at least one column per panel
     width = _interleaved_width(k, px, limit)
     in_trace = (
         isinstance(a, jax.core.Tracer)
@@ -245,16 +260,27 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         bool(partner), transa, transb, eff_opts, c is not None,
         (alpha_c.real, alpha_c.imag), (beta_c.real, beta_c.imag), donate, fp64,
         bool(conj_b), b_spin, a_spin)
-    if c is not None and c.dtype != a.dtype:
-        raise ValueError(f'panel_matmul: c has dtype {c.dtype}, operand dtype {a.dtype}')
-    if c is not None and tuple(c.shape) != (q, m, n):
-        raise ValueError(f'panel_matmul: c has shape {tuple(c.shape)}, the product {(q, m, n)}')
     args = (a, b) + (() if c is None else (c,))
     if bounds is not None:
         args += (jnp.asarray(bounds, jnp.int32).reshape(q, 2),)
     if weights is not None:
         args += (jnp.asarray(weights, a.dtype).reshape(q, k),)
     return kernel(*args)
+
+
+@lru_cache(maxsize=32)
+def _empty_face_kernel(mesh, q: int, m: int, n: int, dtype, partner: bool):
+    """Cached zero-communication empty face output for zero-extent ``panel_matmul``."""
+    p = int(mesh.shape['x'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    out_spec = (P(None, 'x', 'y'), P(None, 'x', 'y')) if partner else P(None, 'x', 'y')
+
+    def _local():
+        z = jnp.zeros((q, m // p, n // p), dtype)
+        return (z, z) if partner else z
+
+    sm = shard_map(_local, mesh=mesh, in_specs=(), out_specs=out_spec, check_vma=False)
+    return jax.jit(sm, out_shardings=(face, face) if partner else face)
 
 
 def _interleaved_width(k, p, limit):
@@ -264,6 +290,8 @@ def _interleaved_width(k, p, limit):
     the last panel's zero-padded columns number ``ceil(kl/w)·w - kl < min(w, n_panel)``.
     """
     kl = k // p
+    if kl <= 0:
+        return 0
     cap = max(1, min(limit // (2 * p), kl // p if p > 1 else kl))
     n_panel = -(-kl // cap)
     return -(-kl // n_panel)

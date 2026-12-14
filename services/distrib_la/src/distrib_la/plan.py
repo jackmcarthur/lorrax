@@ -2056,7 +2056,12 @@ class Plan:
                 if (req_donate and self.backend in ("cusolvermp", "scalapack"))
                 else ()
             )
-            return program("all", donate_args)(*ops)
+            call_ops = ops
+            if len(call_ops) == 2 and donate_args:
+                from distrib_la._cusolvermp import _shares_buffer
+                if _shares_buffer(call_ops[0], call_ops[1]):
+                    call_ops = (call_ops[0], call_ops[1].copy())
+            return program("all", donate_args)(*call_ops)
         # An eager eigh runs its first attempt and check alone; the retries
         # are a separate program, compiled and run only on the reduced
         # failure flag, so their buffers are never reserved beside the first

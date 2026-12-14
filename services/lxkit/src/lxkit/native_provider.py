@@ -96,6 +96,9 @@ def _is_leg_pair(names) -> bool:
 
 def _pin_names(names) -> str:
     return " and ".join(LEGS[n].so_env for n in sorted(names) if n in LEGS)
+
+
+_STATE_LOCK = threading.RLock()
 _ANNOUNCED: set[tuple[str, str]] = set()
 _PRIVATE_HANDLES: dict[str, tuple[ctypes.CDLL, ...]] = {}
 
@@ -541,6 +544,13 @@ def _discover_manifest(path: Path) -> Path | None:
 
 def _read_bundle(manifest: Path, *, expected_abi: int,
                  unusable_cls: Type[OSError]) -> BundleAttestation:
+    with _STATE_LOCK:
+        return _read_bundle_locked(manifest, expected_abi=expected_abi,
+                                   unusable_cls=unusable_cls)
+
+
+def _read_bundle_locked(manifest: Path, *, expected_abi: int,
+                        unusable_cls: Type[OSError]) -> BundleAttestation:
     cache_key = (os.path.realpath(manifest), int(expected_abi))
     cached = _BUNDLE_CACHE.get(cache_key)
     if cached is not None:
@@ -805,13 +815,14 @@ def check_abi(lib: ctypes.CDLL, platform: str, path: str, *,
                 f"but this provider requires abi={expected_abi}.  Rebuild: "
                 f"{build_hint}")
         key = ("unstamped", str(Path(path).resolve()))
-        if key not in _ANNOUNCED:
-            _ANNOUNCED.add(key)
-            print(
-                f"[lorrax native] LEGACY-UNSEALED {path}: no handler-ABI "
-                f"stamp; compatibility with abi={expected_abi} cannot be "
-                f"proved.  Developer migration only.  Rebuild with "
-                f"{build_hint}.", file=sys.stderr, flush=True)
+        with _STATE_LOCK:
+            if key not in _ANNOUNCED:
+                _ANNOUNCED.add(key)
+                print(
+                    f"[lorrax native] LEGACY-UNSEALED {path}: no handler-ABI "
+                    f"stamp; compatibility with abi={expected_abi} cannot be "
+                    f"proved.  Developer migration only.  Rebuild with "
+                    f"{build_hint}.", file=sys.stderr, flush=True)
         return
     fn.restype = ctypes.c_int
     fn.argtypes = []
@@ -883,12 +894,13 @@ def assert_one_mapped_mpi_runtime(*,
             "more than one MPI runtime is mapped after loading the native "
             "provider; MPI communicators from different runtimes are "
             f"incompatible: {sorted(str(p) for p in paths)}")
-    if ("mpi", "") not in _ANNOUNCED:
-        _ANNOUNCED.add(("mpi", ""))
-        rank = os.environ.get("SLURM_PROCID", os.environ.get("PMI_RANK", "?"))
-        print(f"[lorrax native] rank={rank} mpi="
-              f"{next(iter(paths)) if paths else 'none'}",
-              file=sys.stderr, flush=True)
+    with _STATE_LOCK:
+        if ("mpi", "") not in _ANNOUNCED:
+            _ANNOUNCED.add(("mpi", ""))
+            rank = os.environ.get("SLURM_PROCID", os.environ.get("PMI_RANK", "?"))
+            print(f"[lorrax native] rank={rank} mpi="
+                  f"{next(iter(paths)) if paths else 'none'}",
+                  file=sys.stderr, flush=True)
 
 
 def _attest_private_mapping(att: BundleAttestation,
@@ -1374,19 +1386,20 @@ def _dl_sonames() -> dict[str, str]:
 def _mapped_sonames(mapped: set[Path] | None = None) -> dict[Path, str]:
     """realpath -> DT_SONAME (file name when it has none) of every mapped object."""
     paths = _mapped_paths() if mapped is None else mapped
-    missing = [p for p in paths if str(p) not in _SONAME_CACHE]
-    if missing:
-        dl_map = _dl_sonames()
-        for path in missing:
-            key = str(path)
-            name = dl_map.get(key)
-            if name is None:
-                try:
-                    name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
-                except (OSError, ValueError, struct.error, IndexError):
-                    name = path.name
-            _SONAME_CACHE[key] = name
-    return {path: _SONAME_CACHE[str(path)] for path in paths}
+    with _STATE_LOCK:
+        missing = [p for p in paths if str(p) not in _SONAME_CACHE]
+        if missing:
+            dl_map = _dl_sonames()
+            for path in missing:
+                key = str(path)
+                name = dl_map.get(key)
+                if name is None:
+                    try:
+                        name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
+                    except (OSError, ValueError, struct.error, IndexError):
+                        name = path.name
+                _SONAME_CACHE[key] = name
+        return {path: _SONAME_CACHE[str(path)] for path in paths}
 
 
 def check_closure_mapping(records: Sequence[ClosureRecord],
@@ -1503,11 +1516,12 @@ def native_closure_content_identity_or_expected(platform: str,
     """The location-free closure identity (:func:`_record_content_identity`) of the
     enforced ``platform`` leg, else of its first existing candidate's record.
     Raises :class:`ClosureNotEnforced` when neither exists."""
-    leg = _PLATFORM_LEG.get(platform)
-    if leg is not None and leg in _ENFORCED:
-        native_closure_identity(platform)        # the one late re-verification
-        enf = _ENFORCED[leg]
-        return _record_content_identity(enf.record, enf.verified)
+    with _STATE_LOCK:
+        leg = _PLATFORM_LEG.get(platform)
+        if leg is not None and leg in _ENFORCED:
+            native_closure_identity(platform)        # the one late re-verification
+            enf = _ENFORCED[leg]
+            return _record_content_identity(enf.record, enf.verified)
     for c in candidates:
         if Path(c).is_file():
             return _record_content_identity(_expected_record(Path(c).resolve(), platform), None)
@@ -1526,18 +1540,19 @@ def expected_closure_identity(leg: str | Path, platform: str) -> str:
     except OSError:
         record_bytes = ""
     key = (str(leg), platform, st.st_size, st.st_mtime_ns, record_bytes)
-    hit = _EXPECTED_CACHE.get(key)
-    if hit is not None:
-        return hit
-    if manifest is not None:
-        doc = json.loads(manifest.read_text(encoding="utf-8"))
-        body = (doc.get("closures") or {}).get(platform)
-        record = parse_closure(body, origin=manifest, leg=leg, platform=platform,
-                               bundle_root=manifest.parent)
-    else:
-        record = read_checkout_closure(leg, platform)
-    _EXPECTED_CACHE[key] = ident = _record_identity(record, None)
-    return ident
+    with _STATE_LOCK:
+        hit = _EXPECTED_CACHE.get(key)
+        if hit is not None:
+            return hit
+        if manifest is not None:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            body = (doc.get("closures") or {}).get(platform)
+            record = parse_closure(body, origin=manifest, leg=leg, platform=platform,
+                                   bundle_root=manifest.parent)
+        else:
+            record = read_checkout_closure(leg, platform)
+        _EXPECTED_CACHE[key] = ident = _record_identity(record, None)
+        return ident
 
 
 _EXPECTED_CACHE: dict[tuple, str] = {}
@@ -1583,22 +1598,23 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
     family an already-enforced leg answers for (merged by the same rule the gate
     applies).  Handles stay open for the life of the process."""
     key = f"closure:{record.leg}"
-    if key in _PRIVATE_HANDLES:
-        return
-    _merge_expectations(_in_dlopen_order([*_enforced_records(), record]), unusable_cls)
-    prior = _merge_expectations(_enforced_records(), unusable_cls)
-    handles: list[ctypes.CDLL] = []
-    for e in record.entries:
-        if e.family in prior or e.role == "attest":
-            continue      # already open (the same file, or yielded); attest: JAX's to map
-        try:
-            handles.append(ctypes.CDLL(str(e.path), mode=ctypes.RTLD_GLOBAL))
-        except OSError as exc:
-            raise _gate(unusable_cls, f"{e.path} (recorded for {e.soname} in "
-                        f"{record.origin}) failed to load: {exc}",
-                        "every recorded library loadable", _rebuild_fix(record.leg)
-                        ) from exc
-    _PRIVATE_HANDLES[key] = tuple(handles)
+    with _STATE_LOCK:
+        if key in _PRIVATE_HANDLES:
+            return
+        _merge_expectations(_in_dlopen_order([*_enforced_records(), record]), unusable_cls)
+        prior = _merge_expectations(_enforced_records(), unusable_cls)
+        handles: list[ctypes.CDLL] = []
+        for e in record.entries:
+            if e.family in prior or e.role == "attest":
+                continue      # already open (the same file, or yielded); attest: JAX's to map
+            try:
+                handles.append(ctypes.CDLL(str(e.path), mode=ctypes.RTLD_GLOBAL))
+            except OSError as exc:
+                raise _gate(unusable_cls, f"{e.path} (recorded for {e.soname} in "
+                            f"{record.origin}) failed to load: {exc}",
+                            "every recorded library loadable", _rebuild_fix(record.leg)
+                            ) from exc
+        _PRIVATE_HANDLES[key] = tuple(handles)
 
 
 def _enforce(record: ClosureRecord, unusable_cls: Type[OSError],
@@ -1612,8 +1628,9 @@ def _enforce(record: ClosureRecord, unusable_cls: Type[OSError],
     if not mapped:
         raise _gate(unusable_cls, "an unreadable /proc/self/maps",
                     "the process's mapped objects", "run on a Linux kernel with /proc")
-    records = _in_dlopen_order(
-        [r for r in _enforced_records() if r.leg != record.leg] + [record])
+    with _STATE_LOCK:
+        records = _in_dlopen_order(
+            [r for r in _enforced_records() if r.leg != record.leg] + [record])
     verified = check_closure_mapping(records, mapped, unusable_cls=unusable_cls,
                                      build_hint=build_hint)
     mine = {e.family for e in record.entries}
@@ -1634,8 +1651,9 @@ def check_launch_libraries(names: Sequence[str], ld_library_path: str, *,
     records that library's family, the file must be the recorded one.  Call
     after the legs open and before the first collective.
     """
-    recorded = {fam: path for e in _ENFORCED.values()
-                for fam, (path, _sha) in (e.verified or {}).items()}
+    with _STATE_LOCK:
+        recorded = {fam: path for e in _ENFORCED.values()
+                    for fam, (path, _sha) in (e.verified or {}).items()}
     dirs = [d for d in ld_library_path.split(":") if d]
     for name in names:
         hit = next((Path(d) / name for d in dirs if (Path(d) / name).is_file()), None)
@@ -1663,28 +1681,29 @@ def native_closure_identity(platform: str | None = None) -> str:
     :data:`lxkit.legs.LEGS` key; ``None`` combines every enforced leg.  Raises
     :class:`ClosureNotEnforced` when the leg has not been opened.
     """
-    if not _REVERIFIED[0] and _ENFORCED:
-        mapped = _mapped_sonames()
-        verified = check_closure_mapping(_enforced_records(), mapped)
-        _REVERIFIED[0] = True
-        for enf in _ENFORCED.values():
-            late = {e.family: e for e in enf.record.entries
-                    if e.role == "attest" and e.family in verified
-                    and e.family not in (enf.verified or {})}
-            if late:
-                print(f"[lorrax native] closure {enf.record.platform} re-verified: "
-                      + " ".join(_identity_item(e, verified[f]) for f, e in sorted(late.items())),
-                      file=sys.stderr, flush=True)
-    if platform is None:
-        if not _ENFORCED:
-            raise ClosureNotEnforced("no native leg has been opened and enforced")
-        ids = sorted((rec.record.platform, rec.identity) for rec in _ENFORCED.values())
-        return hashlib.sha256(_canonical(ids)).hexdigest()
-    leg = _PLATFORM_LEG.get(platform)
-    if leg is None or leg not in _ENFORCED:
-        raise ClosureNotEnforced(
-            f"the {platform} leg has not been opened and enforced in this process")
-    return _ENFORCED[leg].identity
+    with _STATE_LOCK:
+        if not _REVERIFIED[0] and _ENFORCED:
+            mapped = _mapped_sonames()
+            verified = check_closure_mapping(_enforced_records(), mapped)
+            _REVERIFIED[0] = True
+            for enf in _ENFORCED.values():
+                late = {e.family: e for e in enf.record.entries
+                        if e.role == "attest" and e.family in verified
+                        and e.family not in (enf.verified or {})}
+                if late:
+                    print(f"[lorrax native] closure {enf.record.platform} re-verified: "
+                          + " ".join(_identity_item(e, verified[f]) for f, e in sorted(late.items())),
+                          file=sys.stderr, flush=True)
+        if platform is None:
+            if not _ENFORCED:
+                raise ClosureNotEnforced("no native leg has been opened and enforced")
+            ids = sorted((rec.record.platform, rec.identity) for rec in _ENFORCED.values())
+            return hashlib.sha256(_canonical(ids)).hexdigest()
+        leg = _PLATFORM_LEG.get(platform)
+        if leg is None or leg not in _ENFORCED:
+            raise ClosureNotEnforced(
+                f"the {platform} leg has not been opened and enforced in this process")
+        return _ENFORCED[leg].identity
 
 
 def native_closure_identity_or_expected(platform: str,
@@ -1813,42 +1832,45 @@ def _announce_loaded(path: Path, origin: Path,
     if att is None:
         digest = _sha256(path)
         key = ("legacy", str(path))
-        if key not in _ANNOUNCED:
-            _ANNOUNCED.add(key)
-            print(
-                f"[lorrax native] LEGACY-UNSEALED origin={origin} "
-                f"sha256={digest[:16]} pair/private-closure unattested; "
-                "developer migration only", file=sys.stderr, flush=True)
+        with _STATE_LOCK:
+            if key not in _ANNOUNCED:
+                _ANNOUNCED.add(key)
+                print(
+                    f"[lorrax native] LEGACY-UNSEALED origin={origin} "
+                    f"sha256={digest[:16]} pair/private-closure unattested; "
+                    "developer migration only", file=sys.stderr, flush=True)
         return
     key = ("sealed", att.bundle_id)
-    if key not in _ANNOUNCED:
-        _ANNOUNCED.add(key)
-        libs = ",".join(
-            f"{name}={att.libraries[name]}#{att.library_hashes[name][:12]}"
-            for name in sorted(att.libraries))
-        print(
-            f"[lorrax native] sealed bundle={att.bundle_id[:16]} "
-            f"source={att.source_revision[:12]} abi={att.abi} {libs} "
-            f"private={len(att.private_libraries)} actual={origin}",
-            file=sys.stderr, flush=True)
+    with _STATE_LOCK:
+        if key not in _ANNOUNCED:
+            _ANNOUNCED.add(key)
+            libs = ",".join(
+                f"{name}={att.libraries[name]}#{att.library_hashes[name][:12]}"
+                for name in sorted(att.libraries))
+            print(
+                f"[lorrax native] sealed bundle={att.bundle_id[:16]} "
+                f"source={att.source_revision[:12]} abi={att.abi} {libs} "
+                f"private={len(att.private_libraries)} actual={origin}",
+                file=sys.stderr, flush=True)
 
 
 def _announce_closure(enforced: "_Enforced") -> None:
     rec = enforced.record
     key = ("closure", str(rec.leg))
-    if key in _ANNOUNCED:
-        return
-    _ANNOUNCED.add(key)
-    print(f"[lorrax native] closure {rec.platform} enforced: "
-          f"{len(rec.entries)} recorded libraries, one mapped copy each; "
-          f"record={rec.digest[:12]} identity={enforced.identity[:12]} "
-          f"({rec.origin.name})", file=sys.stderr, flush=True)
-    items = []
-    for e in rec.entries:
-        got = (enforced.verified or {}).get(e.family)
-        items.append(_identity_item(e, got) if got else f"{e.family}=<not yet mapped>")
-    print(f"[lorrax native] closure {rec.platform} libraries: " + " ".join(items),
-          file=sys.stderr, flush=True)
+    with _STATE_LOCK:
+        if key in _ANNOUNCED:
+            return
+        _ANNOUNCED.add(key)
+        print(f"[lorrax native] closure {rec.platform} enforced: "
+              f"{len(rec.entries)} recorded libraries, one mapped copy each; "
+              f"record={rec.digest[:12]} identity={enforced.identity[:12]} "
+              f"({rec.origin.name})", file=sys.stderr, flush=True)
+        items = []
+        for e in rec.entries:
+            got = (enforced.verified or {}).get(e.family)
+            items.append(_identity_item(e, got) if got else f"{e.family}=<not yet mapped>")
+        print(f"[lorrax native] closure {rec.platform} libraries: " + " ".join(items),
+              file=sys.stderr, flush=True)
 
 
 def _identity_item(e: "ClosureEntry", got: tuple[Path, str]) -> str:
@@ -1902,6 +1924,25 @@ def open_and_attest(
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
     """Dlopen one preflighted file and attest its live origin and ABI."""
+    with _STATE_LOCK:
+        return _open_and_attest_locked(
+            path, platform=platform, expected_abi=expected_abi,
+            abi_symbols=abi_symbols, build_hint=build_hint,
+            strict_unstamped=strict_unstamped, unusable_cls=unusable_cls,
+            mismatch_cls=mismatch_cls)
+
+
+def _open_and_attest_locked(
+    path: Path,
+    *,
+    platform: str,
+    expected_abi: int,
+    abi_symbols: Mapping[str, str],
+    build_hint: str,
+    strict_unstamped: bool = False,
+    unusable_cls: Type[OSError] = LibraryUnusable,
+    mismatch_cls: Type[OSError] = NativeAbiMismatch,
+) -> tuple[ctypes.CDLL, Path]:
     selected = path.resolve()
     prior = _ENFORCED.get(selected)
     if (prior is not None and prior.lib is not None and prior.origin is not None
@@ -1991,7 +2032,8 @@ def open_and_attest(
 
 
 def _closure_note(path: Path) -> str:
-    enforced = _ENFORCED.get(path)
+    with _STATE_LOCK:
+        enforced = _ENFORCED.get(path)
     if enforced is None:
         return " | closure not enforced in this process"
     return (f" | closure {enforced.record.digest[:12]} enforced, identity "

@@ -12,6 +12,7 @@ device (analogous to :func:`ffi.fft.xla_reference`).
 from __future__ import annotations
 
 from contextlib import contextmanager
+import threading
 
 import jax
 import jax.numpy as jnp
@@ -21,8 +22,16 @@ from lxkit import FFI_PLATFORM_MAP, device_vendor
 
 LG_PROJECT_TARGET = "lorrax_lg_project"
 
-#: Explicit scoped XLA-reference toggle for gating tests (no environment dial).
-_XLA_REFERENCE = False
+
+class _ThreadLocalFlag(threading.local):
+    """Per-thread flag supporting ``bool(lg_project._XLA_REFERENCE)``."""
+
+    def __bool__(self) -> bool:
+        return bool(getattr(self, "depth", 0) > 0)
+
+
+#: Explicit scoped XLA-reference toggle for gating tests (thread-local, no environment dial).
+_XLA_REFERENCE = _ThreadLocalFlag()
 #: platform -> usability cache (checked after _XLA_REFERENCE).
 _PROBE_CACHE: dict[str, bool] = {}
 
@@ -30,13 +39,12 @@ _PROBE_CACHE: dict[str, bool] = {}
 @contextmanager
 def xla_reference():
     """Force the exact XLA fallback for little-group projection inside this block."""
-    global _XLA_REFERENCE
-    prev = _XLA_REFERENCE
-    _XLA_REFERENCE = True
+    prev = getattr(_XLA_REFERENCE, "depth", 0)
+    _XLA_REFERENCE.depth = prev + 1
     try:
         yield
     finally:
-        _XLA_REFERENCE = prev
+        _XLA_REFERENCE.depth = prev
 
 
 def _cache_dir() -> str:

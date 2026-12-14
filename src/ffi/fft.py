@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import math
+import threading
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -43,7 +44,8 @@ __all__ = [
     "mathdx_root", "cubin_cache_dir", "conv_kpair_scale",
     "make_fused_conv_kpair", "make_fused_conv_kparent", "make_fused_conv_kplane",
     "KCONV_PLANE_TARGET",
-    "KConvStored", "make_kconv_klead", "make_kconv_klead_unfold", "KCONV_KLEAD_UNFOLD_TARGET", "klead_unfold_kf",
+    "KConvStored", "make_kconv_klead", "make_kconv_klead_unfold", "KCONV_KLEAD_UNFOLD_TARGET",
+    "KCONV_KLEAD_UNFOLD_XBLOCK_TARGET", "klead_unfold_kf",
     "klead_unfold_scratch_bytes",
     "make_kconv_lorentz_unfold", "KCONV_KLEAD_LORENTZ_TARGET",
     "make_kfft_klead_unfold", "KFFT_KLEAD_UNFOLD_TARGET", "live_row_mask",
@@ -65,9 +67,9 @@ KCONV_PARENT_TARGET = "lorrax_mathdx_kconv_parent"
 KCONV_PLANE_TARGET = "lorrax_mathdx_kconv_plane"
 KCONV_KLEAD_TARGET = "lorrax_mathdx_kconv_klead"
 KCONV_KLEAD_OUTER_TARGET = "lorrax_mathdx_kconv_klead_outer"
-KCONV_KLEAD_OUTER_KSUM_TARGET = "lorrax_mathdx_kconv_klead_outer_ksum"
 KCONV_KLEAD_OUTER_DECODE_TARGET = "lorrax_mathdx_kconv_klead_outer_decode"
 KCONV_KLEAD_UNFOLD_TARGET = "lorrax_mathdx_kconv_klead_unfold_kf"
+KCONV_KLEAD_UNFOLD_XBLOCK_TARGET = "lorrax_mathdx_kconv_klead_unfold_xblock"
 KCONV_KLEAD_LORENTZ_TARGET = "lorrax_mathdx_kconv_klead_lorentz_wparent"
 KFFT_KLEAD_UNFOLD_TARGET = "lorrax_mathdx_kfft_klead_unfold"
 KCONV_CHI_UNFOLD_TARGET = "lorrax_mathdx_kconv_chi_unfold"
@@ -79,9 +81,10 @@ KFFT_KMINOR_TARGET = "lorrax_mathdx_kfft_kminor"
 PLANE_FFT_GATHER_TARGET = "lorrax_mathdx_plane_fft_gather"
 KCONV_TARGETS = (KCONV_PAIR_TARGET, KCONV_PARENT_TARGET, KCONV_PLANE_TARGET, KCONV_KLEAD_TARGET,
                  KCONV_KLEAD_OUTER_TARGET, KCONV_KLEAD_OUTER_DECODE_TARGET,
-                 KCONV_KLEAD_UNFOLD_TARGET, KCONV_KLEAD_LORENTZ_TARGET,
+                 KCONV_KLEAD_UNFOLD_TARGET, KCONV_KLEAD_UNFOLD_XBLOCK_TARGET, KCONV_KLEAD_LORENTZ_TARGET,
                  KFFT_KLEAD_TARGET, KFFT_KLEAD_UNFOLD_TARGET, KCONV_CHI_UNFOLD_TARGET,
-                 KCONV_CHI_UNFOLD_Q_TARGET, KCONV_KMINOR_TARGET, KFFT_KMINOR_TARGET, PLANE_FFT_GATHER_TARGET)
+                 KCONV_CHI_UNFOLD_Q_TARGET, KCONV_CHI_VERTEX_TARGET, KCONV_KMINOR_TARGET,
+                 KFFT_KMINOR_TARGET, PLANE_FFT_GATHER_TARGET)
 
 #: ROCM kdft targets (hipRTC, ``cpp/kdft/``).
 KDFT_KCONV_KLEAD_TARGET = "lorrax_kdft_kconv_klead"
@@ -280,7 +283,6 @@ def stage_nvrtc_headers() -> str:
     """Copy NVRTC's header trees to node-local ``/tmp`` once per node (non-blocking); returns stage path or ""."""
     import fcntl
     import os
-    import threading
     if _NVRTC_STAGE:
         return _NVRTC_STAGE[0]
     try:
@@ -494,8 +496,37 @@ def _copy_nvrtc_headers(src: str, cinc: str, base: str, lock_fd: int | None = No
                 pass
 
 
-#: Non-empty inside :func:`xla_reference`.
-_XLA_REFERENCE: list = []
+class _ThreadLocalStack(threading.local):
+    """Per-thread list proxy so truthiness and stack ops stay isolated per thread."""
+
+    def _items(self) -> list:
+        items = getattr(self, "items", None)
+        if items is None:
+            items = []
+            self.items = items
+        return items
+
+    def __bool__(self) -> bool:
+        return bool(self._items())
+
+    def __len__(self) -> int:
+        return len(self._items())
+
+    def __getitem__(self, idx):
+        return self._items()[idx]
+
+    def append(self, value) -> None:
+        self._items().append(value)
+
+    def pop(self):
+        return self._items().pop()
+
+    def clear(self) -> None:
+        self._items().clear()
+
+
+#: Non-empty on the active thread inside :func:`xla_reference`.
+_XLA_REFERENCE = _ThreadLocalStack()
 
 
 @contextlib.contextmanager
@@ -520,6 +551,7 @@ def xla_reference():
 _MATHDX_DOWN: list = []
 #: True when startup deferred the cold-cache mathdx toolchain probe until the first kconv plan compile.
 _MATHDX_PROBE_DEFERRED: list[bool] = [False]
+_MATHDX_PROBE_LOCK = threading.RLock()
 #: Monotonic sequence counters for dedicated kconv startup/probe KV keys.
 _MATHDX_DEFER_SEQ: list[int] = [0]
 _KCONV_DEMOTE_SEQ: list[int] = [0]
@@ -905,7 +937,7 @@ KDFT_PLANE_FFT_SLOW_AXES = (32,)
 
 
 def _kdft_plane_fft_lds(nb: int, nc: int, rows: int, pb: int) -> int:
-    return 16 * nb * (nc | 1) * pb + nb + 4 * max(1, rows) + 8 * pb + 16
+    return 16 * nb * (nc | 1) * pb + nb + 4 * max(1, rows) + 8 * pb + 32
 
 
 def kdft_plane_fft_pb(nb: int, nc: int, rows: int, lds: int = KDFT_KBOX_LDS) -> int:
@@ -983,8 +1015,6 @@ def _kbox_prebuild(mesh: Mesh, mode: int, kg, ns: int, nsr: int, variant: int, l
     if fn is None:
         raise RuntimeError("GATE kdft-kbox-build: got a ROCM library without lrx_kbox_rspace_prebuild_rocm; want "
                            "the leg built from this tree (config/frontier/build_ffi_rocm.sh)")
-    fn.argtypes = [ctypes.c_int] * 9 + [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-    fn.restype = ctypes.c_int
     why = ctypes.create_string_buffer(4096)
     for dev in devs:
         if fn(dev, int(mode), *(int(v) for v in kg), int(ns), int(nsr), int(variant), int(bool(live)),
@@ -1014,25 +1044,40 @@ def _probe_kdft_jit(x, cubin_dir: str):
       forward=np.int64(1), cubin_dir=cubin_dir)
 
 
-def _kdft_hiprtc_version() -> str:
-    """Content identity of the active hipRTC/HIP runtime on ROCm."""
-    parts: list[str] = []
+def _rtc_runtime_version(platform: str, symbol: str) -> str | None:
+    """Query ``symbol(int* maj, int* minor)`` from an already-loaded FFI library."""
     try:
         import ctypes
         from ffi.common import ffi_loader
-        lib_path = ffi_loader.loaded_lib_path("ROCM")
-        if lib_path:
-            noload = getattr(ctypes, "RTLD_NOLOAD", 0)
-            lib = ctypes.CDLL(lib_path, mode=noload)
-            if hasattr(lib, "hiprtcVersion"):
-                maj, minor = ctypes.c_int(0), ctypes.c_int(0)
-                lib.hiprtcVersion.argtypes = [ctypes.POINTER(ctypes.c_int),
-                                              ctypes.POINTER(ctypes.c_int)]
-                lib.hiprtcVersion.restype = ctypes.c_int
-                if lib.hiprtcVersion(ctypes.byref(maj), ctypes.byref(minor)) == 0:
-                    parts.append(f"hiprtc={maj.value}.{minor.value}")
+        lib = ffi_loader.loaded_lib(platform)
+        fn = getattr(lib, symbol, None) if lib is not None else None
+        if fn is not None:
+            maj, minor = ctypes.c_int(0), ctypes.c_int(0)
+            if fn(ctypes.byref(maj), ctypes.byref(minor)) == 0:
+                return f"{maj.value}.{minor.value}"
     except Exception:                                               # noqa: BLE001
         pass
+    return None
+
+
+def _resolved_leg_path(platform: str) -> str:
+    """Loaded ``.so`` path for ``platform``, else the first existing candidate path."""
+    from ffi.common import ffi_loader
+    lib_path = ffi_loader.loaded_lib_path(platform)
+    if lib_path:
+        return lib_path
+    for cand in ffi_loader._candidate_paths(platform):
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _kdft_hiprtc_version() -> str:
+    """Content identity of the active hipRTC/HIP runtime on ROCm."""
+    parts: list[str] = []
+    ver = _rtc_runtime_version("ROCM", "hiprtcVersion")
+    if ver is not None:
+        parts.append(f"hiprtc={ver}")
     try:
         from lxkit import native_provider
         for p, soname in native_provider._mapped_sonames().items():
@@ -1045,18 +1090,10 @@ def _kdft_hiprtc_version() -> str:
 
 def _kdft_ready_stamp_payload(dev) -> dict | None:
     """Content key ``(device_kind, hiprtc_version, liblorrax_ffi_rocm_sha256)`` or None."""
-    from ffi.common import ffi_loader
-
     device_kind = str(getattr(dev, "device_kind", "") or "").strip()
     if not device_kind:
         return None
-    lib_path = ffi_loader.loaded_lib_path("ROCM")
-    if not lib_path:
-        for cand in ffi_loader._candidate_paths("ROCM"):
-            if cand.is_file():
-                lib_path = str(cand)
-                break
-    lib_sha = _file_sha256_cached(lib_path or "")
+    lib_sha = _file_sha256_cached(_resolved_leg_path("ROCM"))
     hiprtc_ver = _kdft_hiprtc_version()
     if not lib_sha or not hiprtc_ver:
         return None
@@ -1112,20 +1149,26 @@ def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
 
 
 def _ensure_mathdx_probed(mesh: Mesh) -> None:
-    """Run deferred cold-cache mathdx probe once on the first actual kconv plan build."""
-    if not _MATHDX_PROBE_DEFERRED[0]:
+    """Run deferred cold-cache mathdx probe once on the first full-world mathdx kconv plan build."""
+    if not _MATHDX_PROBE_DEFERRED[0] or mesh is None:
         return
-    _MATHDX_PROBE_DEFERRED[0] = False
     try:
         if kconv_backend(mesh) != "mathdx":
             return
+        mesh_size = getattr(mesh, "size", None)
+        if mesh_size is None or int(mesh_size) != int(jax.device_count()):
+            return
     except Exception:  # noqa: BLE001
         return
-    _demote_if_any_failed(
-        _probe_kconv_compile, mesh, _MATHDX_DOWN, "nvidia-mathdx",
-        "a peer process failed the mathdx probe compile",
-        "every k-convolution (Sigma, zeta fit, ladder W) runs on the XLA backend, "
-        "a full-k copy per call (docs/architecture/kconv.md#why-fused). ")
+    with _MATHDX_PROBE_LOCK:
+        if not _MATHDX_PROBE_DEFERRED[0]:
+            return
+        _MATHDX_PROBE_DEFERRED[0] = False
+        _demote_if_any_failed(
+            _probe_kconv_compile, mesh, _MATHDX_DOWN, "nvidia-mathdx",
+            "a peer process failed the mathdx probe compile",
+            "every k-convolution (Sigma, zeta fit, ladder W) runs on the XLA backend, "
+            "a full-k copy per call (docs/architecture/kconv.md#why-fused). ")
 
 
 def require_kconv(mesh: Mesh, *, announce: bool = True, defer_probe: bool = False) -> str:
@@ -1263,8 +1306,6 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
         return _probe_kconv_jit_legacy(root, cubin_dir)
     dev_obj = jax.config.jax_default_device or jax.local_devices()[0]
     dev_id = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
-    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
-    fn.restype = ctypes.c_int
     err_buf = ctypes.create_string_buffer(2048)
     rc = fn(dev_id, root.encode(), err_buf, ctypes.sizeof(err_buf))
     if rc != 0:
@@ -1273,7 +1314,7 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
 
 
 _DIST_INFO_INDEX: dict[tuple[str, ...], dict[str, str]] = {}
-_PKG_VERSION_CACHE: dict[tuple[str, int], str | None] = {}
+_PKG_VERSION_CACHE: dict[tuple[str, tuple[str, ...] | int], str | None] = {}
 
 
 def _canonical_dist_name(name: str) -> str:
@@ -1359,7 +1400,7 @@ def _pkg_version_cached(name: str) -> str | None:
             return ver
 
     paths = tuple(sys.path)
-    key = (name, hash(paths))
+    key = (name, paths)
     if key in _PKG_VERSION_CACHE:
         return _PKG_VERSION_CACHE[key]
     index = _scan_dist_info_paths(paths)
@@ -1392,22 +1433,9 @@ def _kconv_nvrtc_version() -> str:
                 parts.append(f"{pkg}={ver}")
     except Exception:                                               # noqa: BLE001
         pass
-    try:
-        import ctypes
-        from ffi.common import ffi_loader
-        lib_path = ffi_loader.loaded_lib_path("CUDA")
-        if lib_path:
-            noload = getattr(ctypes, "RTLD_NOLOAD", 0)
-            lib = ctypes.CDLL(lib_path, mode=noload)
-            if hasattr(lib, "nvrtcVersion"):
-                maj, minor = ctypes.c_int(0), ctypes.c_int(0)
-                lib.nvrtcVersion.argtypes = [ctypes.POINTER(ctypes.c_int),
-                                             ctypes.POINTER(ctypes.c_int)]
-                lib.nvrtcVersion.restype = ctypes.c_int
-                if lib.nvrtcVersion(ctypes.byref(maj), ctypes.byref(minor)) == 0:
-                    parts.append(f"runtime={maj.value}.{minor.value}")
-    except Exception:                                               # noqa: BLE001
-        pass
+    rt_ver = _rtc_runtime_version("CUDA", "nvrtcVersion")
+    if rt_ver is not None:
+        parts.append(f"runtime={rt_ver}")
     return "|".join(parts)
 
 
@@ -1418,18 +1446,11 @@ def _kconv_ready_stamp_payload(dev) -> dict | None:
     so the probe runs fail-safe whenever the toolchain identity is incomplete.
     """
     import os
-    from ffi.common import ffi_loader
 
     sm_arch = str(getattr(dev, "compute_capability", "") or "").strip()
     if not sm_arch:
         return None
-    lib_path = ffi_loader.loaded_lib_path("CUDA")
-    if not lib_path:
-        for cand in ffi_loader._candidate_paths("CUDA"):
-            if cand.is_file():
-                lib_path = str(cand)
-                break
-    lib_sha = _file_sha256_cached(lib_path or "")
+    lib_sha = _file_sha256_cached(_resolved_leg_path("CUDA"))
     if not lib_sha:
         return None
     wheel = _pkg_version_cached("nvidia-mathdx") or ""
@@ -1606,7 +1627,6 @@ def _mathdx_common() -> dict:
 
 def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
     """Fire-and-forget background NVRTC precompile into the disk cubin cache."""
-    import ctypes
     try:
         from ffi.common import ffi_loader
         lib = ffi_loader.get_lib("CUDA")
@@ -1625,8 +1645,6 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
             return
         dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0) or 0)
         common = _mathdx_common()
-        fn.argtypes = [ctypes.c_int] * (1 + len(call_ints)) + [ctypes.c_char_p, ctypes.c_char_p]
-        fn.restype = None
         fn(dev, *(int(v) for v in call_ints), common["mathdx_root"].encode(), common["cubin_dir"].encode())
     except Exception:  # noqa: BLE001
         pass
@@ -1708,7 +1726,6 @@ def prewarm_gw_kgrid(
 
 def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int, *, has_pre_k: bool = False) -> None:
     """Best-effort background NVRTC precompile of a LocalFourierPlan cuBLASDx pair (CUDA-only)."""
-    import ctypes
     try:
         from ffi.common import ffi_loader
         from ffi.gate import device_vendor, mesh_ffi_platform
@@ -1727,21 +1744,11 @@ def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int, *, has_pre_k:
         dev = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
         fn_ex = getattr(lib, "lrx_fourier_plan_prewarm_pair_ex", None) if has_pre_k else None
         if fn_ex is not None:
-            fn_ex.argtypes = [
-                ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,
-            ]
-            fn_ex.restype = None
             fn_ex(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode(), 1)
             return
         fn = getattr(lib, "lrx_fourier_plan_prewarm_pair", None)
         if fn is None:
             return
-        fn.argtypes = [
-            ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-            ctypes.c_char_p, ctypes.c_char_p,
-        ]
-        fn.restype = None
         fn(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode())
     except Exception:  # noqa: BLE001
         pass
@@ -2871,8 +2878,8 @@ def klead_outer_decode_refusal(mesh: Mesh, kgrid, n_c: int, optin: int | None = 
     nk = kg[0] * kg[1] * kg[2]
     have = _optin_smem_bytes() if optin is None else int(optin)
     need = 2 * 64 * 16 * ((kg[0] * kg[1] * (kg[2] | 1)) | 1)
-    if have is None or need + 16 > have:
-        return f"the two banks need {need} B; the device has {have} B of opt-in shared memory"
+    if have is None or need + 128 > have:
+        return f"the two banks need {need} B (+ 128 B block state); the device has {have} B of opt-in shared memory"
     blocks = -(-nk // 16) * -(-int(n_c) // 8)
     if blocks > 8:
         return f"the decode accumulator needs {blocks} m8n8 blocks per lane (nk {nk}, n_c {n_c}); the limit is 8"
@@ -3217,7 +3224,7 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
 
     if backend == "mathdx":
         use_kf = ns <= 2 and klead_unfold_scratch_bytes(kg, ns, 1, fused_w=fused_w) == 0
-        target = KCONV_KLEAD_UNFOLD_TARGET if use_kf else "lorrax_mathdx_kconv_klead_unfold_xblock"
+        target = KCONV_KLEAD_UNFOLD_TARGET if use_kf else KCONV_KLEAD_UNFOLD_XBLOCK_TARGET
         _require_target(target, "CUDA")
         stores_rows_in_kernel = True
         eff_scale = (si * si if fused_w else si) * sf * float(mult)
@@ -3429,7 +3436,8 @@ def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_verti
             return jax.ffi.ffi_call(KCONV_KLEAD_LORENTZ_TARGET, jax.ShapeDtypeStruct((n_out, ns, mx, ns, my), g.dtype))(
                 flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
                 jnp.asarray(kout), wflat(w), wflat(wt), tw.row, tw.trs, tw.lsrc, tw.rsrc,
-                tw.mph, tw.nph, tw.spin, tw.spin_r, *(() if live is None else (live,)),
+                tw.mph, tw.nph, tw.spin, tw.spin if tw.spin_r is None else tw.spin_r,
+                *(() if live is None else (live,)),
                 conj_src=np.int64(bool(conj_src)), **attrs)
     elif rocm_lorentz_target is not None:
         attrs = _kgrid_attrs(
@@ -3542,7 +3550,8 @@ def make_kfft_klead_unfold(mesh: Mesh, kgrid, tables, *, norm: str | None = "ort
                 _kbox_prebuild(mesh, 9, kg, n_l, n_r, 0, live is not None)
             out = jax.ShapeDtypeStruct((nk, int(w.shape[1]), int(w.shape[2])), w.dtype)
             return jax.ffi.ffi_call(native_target, out)(
-                w, wt, t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin, t.spin_r,
+                w, wt, t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
+                t.spin if t.spin_r is None else t.spin_r,
                 *(() if live is None else (live,)), **attrs)
     else:
         prep_local = (lambda o: o) if backend == "plan" else make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)
@@ -3673,17 +3682,14 @@ def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | 
             q_target = KDFT_KCONV_CHI_UNFOLD_Q_TARGET if is_rocm else KCONV_CHI_UNFOLD_Q_TARGET
         if q_target is not None:
             def _apply_q(gv, gc, alpha, gvt, gct, conj_src, t, live, qsel):
-                alpha_in = alpha
                 if is_rocm:
-                    if alpha_in.dtype == jnp.float64 and not complete:
-                        alpha_in = alpha_in.astype(jnp.complex128)
                     _kbox_prebuild(mesh, 11, kg, ns, ns,
-                                   int(complete) + 4 + (8 if alpha_in.dtype == jnp.float64 else 0),
+                                   int(complete) | 4 | (8 if alpha.dtype == jnp.float64 else 0),
                                    live is not None)
                 out = jax.ShapeDtypeStruct((1, int(qsel.shape[0]), int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
                 return jax.ffi.ffi_call(q_target, out)(
                     flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                    t.mph, t.nph, t.spin, alpha_in, qsel, *(() if live is None else (live,)), *_chi_kf_args(t),
+                    t.mph, t.nph, t.spin, alpha, qsel, *(() if live is None else (live,)), *_chi_kf_args(t),
                     **_kgrid_attrs(kg, si=np.float64(si), sf=np.float64(sf),
                                    conj_trs=np.int64(2 if conj_src else 0), complete=np.int64(complete), **build_attrs))
             apply_q = _apply_q
@@ -3691,26 +3697,21 @@ def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | 
         def apply_tables(acc, gv, gc, alpha, gvt, gct, conj_src, t, live):
             scratch_fn = kdft_kbox_chi_scratch_bytes if is_rocm else chi_unfold_scratch_bytes
             budget = int(scratch_bytes) if scratch_bytes is not None else scratch_fn(kg, ns, int(gv.size) * 16)
-            if is_rocm:
-                _kbox_prebuild(mesh, 11, kg, ns, ns, 2 if is_vertex else int(complete), live is not None)
             base_args = (flat(gv), flat(gvt), flat(gc), flat(gct),
                          t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin)
             attrs = _kgrid_attrs(kg, si=np.float64(si), conj_trs=np.int64(2 if conj_src else 0),
                                  scratch_bytes=np.int64(budget), **extra_attrs, **build_attrs)
             if is_vertex:
+                if is_rocm:
+                    _kbox_prebuild(mesh, 11, kg, ns, ns, 2, live is not None)
                 call = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(acc.shape, acc.dtype),
                                         input_output_aliases={13: 0})
                 return call(*base_args, jnp.ones((1,), jnp.complex128), jnp.asarray(sign_host), acc,
                             *(() if live is None else (live,)), **attrs)
             real_acc = (alpha.dtype == jnp.float64) if acc is None else (acc.dtype == jnp.float64)
             if is_rocm:
-                acc_c = (jnp.zeros((n_out, nk, int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
-                         if acc is None else (acc.astype(jnp.complex128) if real_acc else acc))
-                alpha_c = alpha.astype(jnp.complex128) if real_acc else alpha
-                call = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(acc_c.shape, acc_c.dtype),
-                                        input_output_aliases={12: 0})
-                res = call(*base_args, alpha_c, acc_c, *(() if live is None else (live,)), **attrs)
-                return jnp.real(res) if real_acc else res
+                _kbox_prebuild(mesh, 11, kg, ns, ns,
+                               int(complete) | (8 if real_acc else 0), live is not None)
             acc_dtype = alpha.dtype if acc is None else acc.dtype
             if acc is None:
                 call = jax.ffi.ffi_call(native_target, jax.ShapeDtypeStruct(
@@ -3869,7 +3870,6 @@ def kminor_workspace_bytes(kgrid, x_shape, dtype, *, mode: int = 4, out_layout: 
     refused geometry names a rebuild/refusal; it never guesses zero bytes.
     CUDA's one-pass mathdx route and the XLA FFT route do not use this query.
     """
-    import ctypes
     from ffi.common import ffi_loader
     shape = tuple(int(v) for v in x_shape)
     kg = tuple(int(v) for v in kgrid)
@@ -3885,8 +3885,6 @@ def kminor_workspace_bytes(kgrid, x_shape, dtype, *, mode: int = 4, out_layout: 
         raise RuntimeError("GATE kminor-workspace-query: the loaded ROCm leg lacks "
             "lrx_kminor_workspace_bytes_rocm; rebuild it from this checkout with "
             "config/frontier/build_ffi_rocm.sh in a new build directory") from exc
-    query.argtypes = [ctypes.c_int]*5 + [ctypes.c_int64]*2 + [ctypes.c_int]
-    query.restype = ctypes.c_int64
     rows, stride = math.prod(shape[:-1]), math.prod(shape[1:-1])
     if any(not -(1 << 31) <= v < (1 << 31) for v in (*kg, int(mode), int(out_layout))) or max(rows, stride) >= (1 << 63):
         raise ValueError("GATE kminor-workspace-query: geometry exceeds C query integer range")
@@ -4060,10 +4058,6 @@ def _fourier_plan_workspace_bytes(x_shape, attrs):
         raise RuntimeError("GATE fourier-plan-workspace: the loaded ROCm leg lacks "
                            "the plan query; rebuild the whole native pair") from exc
     i64 = ctypes.POINTER(ctypes.c_int64)
-    query.argtypes = [ctypes.c_int, ctypes.c_int64] + [i64] * 8 + [
-        ctypes.POINTER(ctypes.c_double), i64, ctypes.c_int64, ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_size_t]
-    query.restype = ctypes.c_int
     arrays = [attrs[k] for k in ("n", "kin", "kout", "in_idx", "out_idx",
                                 "sup_in", "sup_out", "gemm")]
     size, error = ctypes.c_uint64(), ctypes.create_string_buffer(512)
@@ -4120,7 +4114,7 @@ def fourier_plan_ffi(x, *, n, kin, kout, in_idx, out_idx, sup_in, sup_out, gemm,
 # and cpu legs are untouched (the wrapper returns the factory's result unchanged and prints only
 # on ROCM).  A nested factory reports into the outermost one, so one receipt names the whole route.
 # ---------------------------------------------------------------------------------------------
-_ROUTE_TRACE: list = []
+_ROUTE_TRACE = _ThreadLocalStack()
 
 
 def _note_rocm_target(target: str | None) -> None:
