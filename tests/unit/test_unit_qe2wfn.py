@@ -1175,61 +1175,85 @@ def test_preflight_automatic_discovery_and_actionable_diagnostics(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 10. LORRAX native SlabIO backend round-trip (emulated 2x2 CPU mesh)
+# 10. Retired backends refusal & MPI collective error agreement
 # ---------------------------------------------------------------------------
 
-def test_slabio_backend_emulated_2x2_mesh_bit_exact(tmp_path):
-    """Verify ``--backend slabio`` on an emulated 2x2 JAX mesh matches ``h5py-serial`` bit-for-bit."""
-    save_dir = tmp_path / "slabio_test.save"
-    # Non-divisible band count (7 on 2x2 = 4 devices) exercises padded valid_shape clipping!
+def test_retired_backends_refused_and_mpi_error_agreement(tmp_path, monkeypatch):
+    """Retired backends refuse loudly; MPI worker & commit failures agree across ranks."""
+    import file_io.qe2wfn as qmod
+
+    save_dir = tmp_path / "mpi_err.save"
     _write_synthetic_qe_save(save_dir, fmt="dat", nspin=1, nspinor=2, spinorbit=True, nbnd=7, n_occ=4, seed=1001)
-    ref_h5 = tmp_path / "ref_serial.h5"
-    got_slab = tmp_path / "got_slabio.h5"
-    got_slab_per_k = tmp_path / "got_slabio_perk.h5"
-    qe_save_to_wfn_h5(save_dir, ref_h5, backend="h5py-serial", verify_norm=True, verbose=False)
 
-    repo_root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ)
-    env["JAX_PLATFORMS"] = "cpu"
-    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
-    env["PYTHONPATH"] = os.pathsep.join(
-        [
-            str(repo_root / "src"),
-            *(str(p / "src") for p in sorted((repo_root / "services").iterdir()) if (p / "src").is_dir()),
-        ]
-    )
-    script = (
-        "from file_io.qe2wfn import qe_save_to_wfn_h5\n"
-        f"r1 = qe_save_to_wfn_h5({str(save_dir)!r}, {str(got_slab)!r}, backend='slabio', "
-        "chunk_mb=128, verify_norm=True, verbose=False)\n"
-        "assert r1.backend == 'slabio' and r1.save_format == 'dat'\n"
-        f"r2 = qe_save_to_wfn_h5({str(save_dir)!r}, {str(got_slab_per_k)!r}, backend='slabio', "
-        "chunk_mb=0.0001, verify_norm=True, verbose=False)\n"
-        "assert r2.backend == 'slabio'\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, f"SlabIO subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    for retired in ("slabio", "h5py-mpio", "h5py-serial"):
+        with pytest.raises(ValueError, match="retired"):
+            qe_save_to_wfn_h5(save_dir, tmp_path / f"ret_{retired}.h5", backend=retired, verbose=False)
 
-    for cand in (got_slab, got_slab_per_k):
-        with h5py.File(ref_h5, "r") as fa, h5py.File(cand, "r") as fb:
-            assert "lorrax_io_committed" in fb and int(fb["lorrax_io_committed"][0]) == 1
-            ds_a = []
-            fa.visititems(lambda n, o: ds_a.append(n) if isinstance(o, h5py.Dataset) else None)
-            for name in ds_a:
-                assert name in fb, f"missing dataset {name} in SlabIO output"
-                assert fb[name].dtype == fa[name].dtype, f"dtype mismatch on {name}"
-                assert fb[name].shape == fa[name].shape, f"shape mismatch on {name}"
-                np.testing.assert_array_equal(fa[name][()], fb[name][()], err_msg=f"mismatch in {name}")
+    # Bit-exact parity between band-slab O_DIRECT (workers=1, default chunk) and per-k fallback (chunk_mb=0.0001)
+    ref_h5 = tmp_path / "ref_direct.h5"
+    perk_h5 = tmp_path / "perk_direct.h5"
+    r1 = qe_save_to_wfn_h5(save_dir, ref_h5, verify_norm=True, verbose=False)
+    r2 = qe_save_to_wfn_h5(save_dir, perk_h5, chunk_mb=0.0001, verify_norm=True, verbose=False)
+    assert r1.backend == "posix-direct" and r1.save_format == "dat"
+    assert r2.backend == "posix-direct"
+    with h5py.File(ref_h5, "r") as fa, h5py.File(perk_h5, "r") as fb:
+        ds_a = []
+        fa.visititems(lambda n, o: ds_a.append(n) if isinstance(o, h5py.Dataset) else None)
+        for name in ds_a:
+            assert np.array_equal(fa[name][()], fb[name][()]), f"mismatch on {name}"
 
-        with WfnLoader(str(cand)) as wfn:
-            psi = np.asarray(wfn.load(bands=(0, 4), k="ibz"))
-            assert np.all(np.isfinite(psi))
+    # Simulated 2-rank MPI comm: rank 1 raises OSError in worker -> rank 0 sees agreed error & unlinks tmp!
+    class _FakeRank0Comm:
+        def __init__(self, remote_worker_err=None):
+            self._remote_worker_err = remote_worker_err
+            self.bcast_calls = 0
+            self.allgather_calls = 0
+
+        def Get_rank(self):
+            return 0
+
+        def Get_size(self):
+            return 2
+
+        def bcast(self, obj, root=0):
+            self.bcast_calls += 1
+            return obj
+
+        def allgather(self, obj):
+            self.allgather_calls += 1
+            if self._remote_worker_err is not None and (obj is None or isinstance(obj, tuple)):
+                return [obj, self._remote_worker_err]
+            return [obj, obj]
+
+        def gather(self, obj, root=0):
+            return [obj, []]
+
+        def Barrier(self):
+            return None
+
+    out_worker_fail = tmp_path / "worker_fail.h5"
+    comm_wf = _FakeRank0Comm(remote_worker_err=(1, "OSError", "simulated EIO on rank 1"))
+    with pytest.raises(RuntimeError, match="MPI rank 1 failed"):
+        qe_save_to_wfn_h5(save_dir, out_worker_fail, comm=comm_wf, verbose=False)
+    assert not out_worker_fail.exists()
+    assert not list(tmp_path.glob(".worker_fail.h5.qe2wfn.*.tmp"))
+
+    # Rank-0 commit failure (os.replace raises OSError) still broadcasts commit_err to peers!
+    out_commit_fail = tmp_path / "commit_fail.h5"
+    comm_cf = _FakeRank0Comm()
+    real_replace = os.replace
+
+    def _boom_replace(src, dst):
+        if Path(dst) == out_commit_fail:
+            raise OSError("simulated ENOSPC on os.replace")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated ENOSPC"):
+        qe_save_to_wfn_h5(save_dir, out_commit_fail, comm=comm_cf, verbose=False)
+    assert comm_cf.bcast_calls == 2  # phase-1 bcast + phase-3 commit-error bcast!
+    assert not out_commit_fail.exists()
+    assert not list(tmp_path.glob(".commit_fail.h5.qe2wfn.*.tmp"))
 
 
 # ---------------------------------------------------------------------------
@@ -1246,7 +1270,7 @@ def test_progress_output_redirect_tty_logfile_and_quiet(tmp_path, capsys, monkey
     rc = main([
         "--save-dir", str(save_dir),
         "--out", str(out_wfn),
-        "--backend", "h5py-serial",
+        "--backend", "posix-direct",
         "--chunk-mb", "0.0001",
         "--verify-norm",
         "--log-file", str(log_path),
@@ -1263,7 +1287,7 @@ def test_progress_output_redirect_tty_logfile_and_quiet(tmp_path, capsys, monkey
     rc_q = main([
         "--save-dir", str(save_dir),
         "--out", str(out_q),
-        "--backend", "h5py-serial",
+        "--backend", "posix-direct",
         "--quiet",
     ])
     assert rc_q == 0
@@ -1353,7 +1377,7 @@ def test_posix_direct_workers_bit_exact_and_wfn_loader(tmp_path, tag, kwargs):
     got_h5 = tmp_path / f"{tag}_direct.h5"
 
     qe_save_to_wfn_h5(
-        save_dir, ref_h5, backend="h5py-serial", verify_norm=True, verbose=False,
+        save_dir, ref_h5, backend="posix-direct", workers=1, verify_norm=True, verbose=False,
     )
     res = qe_save_to_wfn_h5(
         save_dir,
@@ -1389,3 +1413,101 @@ def test_posix_direct_workers_bit_exact_and_wfn_loader(tmp_path, tag, kwargs):
         with pytest.raises(ValueError, match="Non-finite"):
             qe_save_to_wfn_h5(bad_save, bad_out, workers=3, verbose=False)
         assert not bad_out.exists()
+
+
+# ---------------------------------------------------------------------------
+# 14. Hardening: Slurm batch-shell SLURM_NTASKS, copy_schema refresh, Berry-phase,
+#     anti-unitary origin inversion, and DFT+U / t_rev / kgrid=0 notices
+# ---------------------------------------------------------------------------
+
+def test_slurm_batch_shell_launcher_world_size_and_workers(tmp_path, monkeypatch):
+    """SLURM_NTASKS without SLURM_PROCID (batch shell, no srun) must not block --workers N."""
+    import file_io.qe2wfn as qmod
+
+    for k in ("PMI_SIZE", "PMIX_SIZE", "PALS_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE",
+              "SLURM_STEP_NUM_TASKS", "SLURM_STEP_ID", "SLURM_PROCID", "SLURM_NTASKS"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Plain Slurm batch script (#SBATCH -n 4, no srun): SLURM_NTASKS=4 (even with SLURM_PROCID=0)
+    # without numeric SLURM_STEP_ID / SLURM_STEP_NUM_TASKS -> world=1
+    monkeypatch.setenv("SLURM_NTASKS", "4")
+    monkeypatch.setenv("SLURM_PROCID", "0")
+    assert qmod._launcher_world_size() == 1
+    monkeypatch.setenv("SLURM_STEP_ID", "batch")
+    assert qmod._launcher_world_size() == 1
+    monkeypatch.setenv("SLURM_STEP_ID", "4294967294")  # SLURM_BATCH_SCRIPT (0xfffffffe)
+    assert qmod._launcher_world_size() == 1
+
+    save_dir = tmp_path / "batch_slurm.save"
+    _write_synthetic_qe_save(save_dir, nbnd=6, n_occ=2, seed=1401)
+    out_h5 = tmp_path / "WFN_batch.h5"
+    res = qe_save_to_wfn_h5(save_dir, out_h5, workers=2, verify_norm=True, verbose=False)
+    assert res.backend == "posix-direct"
+    assert res.mpi_size == 2
+
+    # Active srun step (numeric SLURM_STEP_ID + SLURM_PROCID + SLURM_NTASKS=4) -> world=4
+    monkeypatch.setenv("SLURM_STEP_ID", "0")
+    assert qmod._launcher_world_size() == 4
+    with pytest.raises(RuntimeError, match="Cannot combine --workers"):
+        qe_save_to_wfn_h5(save_dir, tmp_path / "WFN_bad.h5", workers=2, verbose=False)
+
+
+def test_hardening_refusals_copy_schema_refresh_and_notices(tmp_path, capsys):
+    # 1. Berry-phase electric field safely refused
+    berry_dir = tmp_path / "berry.save"
+    _write_synthetic_qe_save(berry_dir, nbnd=4, n_occ=2, seed=1402)
+    xml_p = berry_dir / "data-file-schema.xml"
+    xml_p.write_text(
+        xml_p.read_text(encoding="utf-8").replace(
+            "</input>",
+            "  <electric_field><electric_potential>Berry_Phase</electric_potential></electric_field>\n  </input>",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Berry-phase finite electric field"):
+        parse_qe_save(berry_dir)
+
+    # 2. Anti-unitary -I (time_reversal=true) must NOT satisfy real_or_complex=1 origin inversion
+    tr_inv_dir = tmp_path / "tr_inv.save"
+    syms_tr = [
+        (np.eye(3, dtype=np.int32), np.zeros(3), False),
+        (-np.eye(3, dtype=np.int32), np.zeros(3), True),
+    ]
+    _write_synthetic_qe_save(tr_inv_dir, symmetries=syms_tr, nbnd=4, n_occ=2, seed=1403)
+    with pytest.raises(ValueError, match="unitary inversion symmetry"):
+        parse_qe_save(tr_inv_dir, real_or_complex=1)
+
+    # 3. --copy-schema refreshes stale data-file-schema.xml atomically
+    stale_dst = tmp_path / "out_dir"
+    stale_dst.mkdir()
+    (stale_dst / "data-file-schema.xml").write_text("<stale/>", encoding="utf-8")
+
+    # 4. DFT+U + t_rev + kgrid=0 emit clear informative notes in banner
+    dftu_dir = tmp_path / "dftu_trev.save"
+    _write_synthetic_qe_save(dftu_dir, symmetries=syms_tr, nbnd=4, n_occ=2, seed=1404)
+    dftu_xml = dftu_dir / "data-file-schema.xml"
+    txt = dftu_xml.read_text(encoding="utf-8")
+    txt = txt.replace(
+        "<functional>PBE</functional>",
+        "<functional>PBE</functional>\n      <dftU new_format=\"true\"><lda_plus_u_kind>0</lda_plus_u_kind></dftU>",
+    )
+    # Remove monkhorst_pack tag to simulate explicit K_POINTS crystal list -> kgrid=[0, 0, 0]
+    import re as _re
+    txt = _re.sub(r"<monkhorst_pack[^>]*>.*?</monkhorst_pack>", "", txt)
+    dftu_xml.write_text(txt, encoding="utf-8")
+
+    qe_save_to_wfn_h5(
+        dftu_dir,
+        stale_dst / "WFN_dftu.h5",
+        copy_schema=True,
+        verify_norm=True,
+        verbose=True,
+    )
+    out = capsys.readouterr().out
+    assert "DFT+U" in out
+    assert "WFN.h5 only" in out
+    assert "time-reversal (t_rev=true)" in out
+    assert "kgrid=[0, 0, 0]" in out
+    # Stale schema was atomically overwritten with fresh XML
+    assert (stale_dst / "data-file-schema.xml").read_text(encoding="utf-8") == dftu_xml.read_text(encoding="utf-8")
+

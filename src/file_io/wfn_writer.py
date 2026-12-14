@@ -234,10 +234,14 @@ class WFNWriter:
                 self._f.create_dataset(name, data=value)
             gvecs_cat = np.concatenate(gvecs_per_k, axis=0).astype(np.int32)
             self._f.create_dataset("wfns/gvecs", data=gvecs_cat)
-            self._f.create_dataset("wfns/coeffs",
-                                   shape=(nbands, crystal.nspinor, self.ngktot, 2),
-                                   dtype=np.float64,
-                                   fillvalue=0.0)
+            dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+            dcpl.set_fill_time(h5py.h5d.FILL_TIME_NEVER)
+            space = h5py.h5s.create_simple((nbands, crystal.nspinor, self.ngktot, 2))
+            dtype_id = h5py.h5t.py_create(np.dtype("<f8"), logical=True)
+            did = h5py.h5d.create(
+                self._f["wfns"].id, b"coeffs", dtype_id, space, dcpl=dcpl,
+            )
+            did.close()
         except BaseException:
             self.close(commit=False)
             raise
@@ -258,8 +262,9 @@ class WFNWriter:
             off = int(self._offsets[ik])
             ng_k = int(self.ngk[ik])
             ds = self._f["wfns/coeffs"]
-            ds[:, :, off:off + ng_k, 0] = coeffs.real
-            ds[:, :, off:off + ng_k, 1] = coeffs.imag
+            c_arr = np.ascontiguousarray(coeffs, dtype=np.complex128)
+            ri_view = c_arr.view(np.float64).reshape(*c_arr.shape, 2)
+            ds[:, :, off:off + ng_k, :] = ri_view
 
     def close(self, *, commit: bool = True):
         """Finalize: write eigenvalues/occupations, close staging file, and atomically replace."""

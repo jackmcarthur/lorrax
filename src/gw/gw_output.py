@@ -403,16 +403,20 @@ def _stamp_screening_diagrams(tensors_filename: str, config, *, members=None) ->
     this persist wrote (default: every member present).
     """
     from file_io.commit_state import open_h5_settled
-    from common.collectives import barrier, process_rank
+    from common.collectives import rank0_transaction
 
     diagrams = getattr(
         getattr(config, "screening", None), "diagrams", None)
     if diagrams is None:
         return
-    if process_rank() == 0:
+
+    def _write_stamp() -> None:
         with open_h5_settled(tensors_filename, "a") as f:
             _stamp_screening_diagrams_on_open_h5(f, config, members=members)
-    barrier("restart_screening_diagrams_stamp")
+
+    rank0_transaction(
+        tensors_filename, stage="restart_screening_diagrams_stamp", write=_write_stamp,
+    )
 
 
 def _canonicalize_capture_meta(capture):
@@ -1322,15 +1326,21 @@ def stamp_w0_route(tensors_filename: str, config) -> None:
     under ``w_bse``, whose stored W(0) is the RPA rung of the ladder, so a
     consumer of the file can say which W it reads and which W Sigma used
     (``file_io.restart_bundle.describe_w0_provenance``)."""
-    from file_io.commit_state import open_h5_settled
-    from common.collectives import barrier, process_rank
+    from file_io.commit_state import agreed_path_exists, open_h5_settled
+    from common.collectives import rank0_transaction
     if not restart_tensor_writes_enabled(config, tensors_filename):
         return
     mode = getattr(config, "compute_mode", None)
-    if process_rank() == 0 and mode is not None and os.path.exists(tensors_filename):
+    if mode is None or not agreed_path_exists(tensors_filename):
+        return
+
+    def _write_route() -> None:
         with open_h5_settled(tensors_filename, "a") as f:
             _stamp_w0_route_on_open_h5(f, config)
-    barrier("restart_w0_route_stamp")
+
+    rank0_transaction(
+        tensors_filename, stage="restart_w0_route_stamp", write=_write_route,
+    )
 
 
 def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta,

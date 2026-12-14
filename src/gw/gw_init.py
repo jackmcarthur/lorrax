@@ -4043,10 +4043,13 @@ def _flush_zeta_files_if_disk(zeta_h5_path, cfg, *, mesh=None) -> None:
 		read=_discover_disk_zeta_paths, mesh=mesh)
 	if not paths:
 		return
-	if jax.process_index() == 0:
+	from common.collectives import rank0_transaction
+
+	def _fsync_all():
 		for p in paths:
 			_fsync_path(p)
-	barrier("zeta_flush")
+
+	rank0_transaction(base_path, stage="zeta_flush", write=_fsync_all)
 
 
 def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True, return_host_spill: bool = False):

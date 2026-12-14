@@ -1,31 +1,30 @@
 """Direct parallel Quantum ESPRESSO ``*.save/`` to BerkeleyGW ``WFN.h5`` converter.
 
 Replaces the serial ``pw2bgw.x`` -> binary ``WFN`` -> ``wfn2hdf.x`` -> ``WFN.h5``
-chain with a single streaming, MPI-IO-parallel converter that writes the exact
+chain with a single streaming, dependency-minimal converter that writes the exact
 BerkeleyGW HDF5 ``WFN.h5`` schema (version 1) directly from QE's HDF5
 (``wfc*.hdf5`` / ``charge-density.hdf5``) OR legacy Fortran unformatted binary
 (``wfc*.dat`` / ``charge-density.dat``) saves and ``data-file-schema.xml``.
 
-Backends (``--backend``)
-------------------------
-- ``auto`` (default): uses ``posix-direct`` (4 MiB-aligned contiguous HDF5 +
-  zero-copy ``O_DIRECT`` parallel streaming, bypassing Linux VFS single-inode
-  ``i_rwsem`` serialization for 5–14 GB/s on 1 Perlmutter node) when running
-  with ``--workers > 1`` (zero-MPI single-node multiprocessing straight from
-  LORRAX's ``.venv``!) or under ``mpi4py``; falls back cleanly to LORRAX native
-  :class:`file_io.slab_io.SlabIO` on square multi-rank JAX meshes, ``h5py-mpio``
-  (independent MPI-IO), or ``h5py-serial`` for single-rank runs.
-- ``posix-direct``: force aligned contiguous HDF5 + parallel ``O_DIRECT`` streaming.
-- ``slabio``: force LORRAX native ``SlabIO`` / PHDF5 backend.
-- ``h5py-mpio``: force ``h5py(driver="mpio")`` independent MPI-IO backend.
-- ``h5py-serial``: force single-process ``h5py`` backend.
+Engine (``posix-direct``)
+-------------------------
+Uses ONE unified engine everywhere — 4 MiB-aligned contiguous HDF5 + zero-copy
+``O_DIRECT`` ``os.pwrite`` streaming (bypassing Linux VFS single-inode
+``i_rwsem`` serialization for 5–14 GB/s on 1 Perlmutter node) — with zero JAX,
+zero GPU, and zero parallel-HDF5 dependencies:
+
+- **Single process** (default ``--workers 1``): runs directly in-process.
+- **Single-node parallel** (``--workers N``, e.g. ``--workers 32``): local
+  ``multiprocessing`` workers straight from LORRAX's ``.venv`` (no MPI needed).
+- **Multi-node parallel** (optional ``mpi4py`` / ``comm``): distributes disjoint
+  band/k-point slabs across MPI ranks with collective error agreement at every
+  phase before atomic ``os.replace``.
 
 CLI usage
 ---------
     python -m file_io.qe2wfn \\
         --save-dir path/to/prefix.save \\
         --out path/to/WFN.h5 \\
-        [--backend auto|posix-direct|slabio|h5py-mpio|h5py-serial] \\
         [--workers 32] \\
         [--kgrid nk1 nk2 nk3] [--kshift dk1 dk2 dk3] \\
         [--nbnd N] [--real-or-complex 2] [--symm-type cubic] \\
@@ -37,7 +36,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import hashlib
-import importlib.util
 import math
 import mmap
 import multiprocessing as mp
@@ -74,7 +72,7 @@ __all__ = [
     "main",
 ]
 
-BACKENDS: tuple[str, ...] = ("auto", "posix-direct", "slabio", "h5py-mpio", "h5py-serial")
+BACKENDS: tuple[str, ...] = ("auto", "posix-direct")
 DEFAULT_CHUNK_MB: float = 256.0
 _MAX_DIRECT_AUTO_CHUNK_MB: float = 1024.0
 _MIN_AUTO_CHUNK_MB: float = 16.0
@@ -247,7 +245,7 @@ class ConvertResult:
     used_mpio: bool
     max_norm_err: float | None
     metadata: QEMetadata
-    backend: str = "h5py-serial"
+    backend: str = "posix-direct"
     save_format: str = "hdf5"
 
 
@@ -316,10 +314,17 @@ def _ensure_identity_first(
     return mtrx, tnp, time_rev
 
 
-def _has_origin_inversion(ntran: int, mtrx: np.ndarray, tnp: np.ndarray) -> bool:
-    """Match ``pw2bgw.f90::check_inversion``: -I with zero fractional translation."""
+def _has_origin_inversion(
+    ntran: int,
+    mtrx: np.ndarray,
+    tnp: np.ndarray,
+    sym_time_rev: np.ndarray | None = None,
+) -> bool:
+    """Match ``pw2bgw.f90::check_inversion``: unitary ``-I`` with zero fractional translation."""
     neg_eye = -np.eye(3, dtype=np.int32)
     for i in range(ntran):
+        if sym_time_rev is not None and bool(sym_time_rev[i]):
+            continue
         if np.array_equal(mtrx[i], neg_eye):
             if float(np.sum(np.abs(tnp[i]))) < _EPS6:
                 return True
@@ -441,12 +446,19 @@ def parse_qe_save(
     if out is None:
         raise ValueError(f"{xml_path}: missing <output> section.")
 
-    # Algorithmic checks (matching pw2bgw.f90 lines 384-385)
+    # Algorithmic checks (matching pw2bgw.f90 lines 384-385 + Berry-phase electric field)
     algo = _child(out, "algorithmic_info")
     if _parse_bool(_child_text(algo, "uspp"), default=False):
         raise ValueError(f"{xml_path}: USPP calculations are not supported by BerkeleyGW WFN.h5.")
     if _parse_bool(_child_text(algo, "paw"), default=False):
         raise ValueError(f"{xml_path}: PAW calculations are not supported by BerkeleyGW WFN.h5.")
+    efield_el = _child(inp, "electric_field")
+    efield_pot = (_child_text(efield_el, "electric_potential") or "").strip().lower()
+    if efield_pot in ("berry_phase", "homogenous_field", "homogeneous_field"):
+        raise ValueError(
+            f"{xml_path}: Berry-phase finite electric field ({efield_pot!r}) uses string-ordered "
+            "k-points and non-periodic Bloch gauge, which is not supported by BerkeleyGW WFN.h5."
+        )
 
     conv = _child(out, "convergence_info")
     wf_collected = _parse_bool(_child_text(conv, "wf_collected"), default=True)
@@ -623,10 +635,10 @@ def parse_qe_save(
                 f"real_or_complex=1 (flavor=1) requires nspin=1 and nspinor=1 "
                 f"(got nspin={nspin}, nspinor={nspinor})."
             )
-        if not _has_origin_inversion(ntran, mtrx_pad, tnp_pad):
+        if not _has_origin_inversion(ntran, mtrx_pad, tnp_pad, active_tr):
             raise ValueError(
-                "real_or_complex=1 (flavor=1) requires inversion symmetry about the origin "
-                "(mtrx=-I with tnp=0); use real_or_complex=2 for this system."
+                "real_or_complex=1 (flavor=1) requires unitary inversion symmetry about the origin "
+                "(mtrx=-I with tnp=0 and time_reversal=false); use real_or_complex=2 for this system."
             )
 
     if nspin == 2:
@@ -1826,27 +1838,58 @@ class _ProgressReporter:
             return
         flavor_txt = "complex" if meta.flavor == 2 else "real"
         gamma_txt = "  gamma_only=True" if meta.gamma_only else ""
-        hyb_txt = (
-            f"  hybrid(exx={meta.hybrid.exx_fraction:.3g}"
-            + (
-                f", omega={meta.hybrid.screening_parameter:.3g}"
-                if meta.hybrid.screening_parameter is not None else ""
+        xc_tags: list[str] = []
+        if meta.functional:
+            xc_tags.append(meta.functional)
+        if "dftU" in meta.xc_extensions:
+            xc_tags.append("DFT+U")
+        if "vdW" in meta.xc_extensions:
+            xc_tags.append("vdW")
+        if meta.hybrid is not None:
+            hyb_str = (
+                f"hybrid(exx={meta.hybrid.exx_fraction:.3g}"
+                + (
+                    f", omega={meta.hybrid.screening_parameter:.3g}"
+                    if meta.hybrid.screening_parameter is not None else ""
+                )
+                + ")"
             )
-            + ")"
-            if meta.hybrid is not None else ""
-        )
+            xc_tags.append(hyb_str)
+        xc_txt = f"  xc={'+'.join(xc_tags)}" if xc_tags else ""
         stripe_txt = (
             f"  lustre={stripe_info[0]}x{stripe_info[1] >> 20}MiB"
             if stripe_info is not None else ""
         )
         rank_word = "rank" if mpi_size == 1 else "ranks"
-        self.write_lines(
-            f"[qe2wfn] {meta.save_dir} ({save_format}) -> {out_path}\n"
+        lines = [
+            f"[qe2wfn] {meta.save_dir} ({save_format}) -> {out_path}",
             f"         kpts={meta.nrk}  bands={meta.mnband}  ng={ng:,}  ngktot={ngktot:,}  "
-            f"spin={meta.nspin}x{meta.nspinor}  flavor={meta.flavor} ({flavor_txt}){gamma_txt}\n"
+            f"spin={meta.nspin}x{meta.nspinor}  flavor={meta.flavor} ({flavor_txt}){gamma_txt}",
             f"         size={coeffs_bytes / 1e9:.2f} GB  backend={backend} "
-            f"({mpi_size} {rank_word}){stripe_txt}{hyb_txt}"
-        )
+            f"({mpi_size} {rank_word}){stripe_txt}{xc_txt}",
+        ]
+        if "dftU" in meta.xc_extensions or meta.hybrid is not None:
+            kinds = "/".join(
+                k for k, active in (("DFT+U", "dftU" in meta.xc_extensions), ("hybrid/EXX", meta.hybrid is not None))
+                if active
+            )
+            lines.append(
+                f"[qe2wfn] NOTE: {kinds} detected — WFN.h5 orbitals/eigenvalues are exact; "
+                "qe2wfn writes WFN.h5 only (not BGW vxc.dat/kih.dat/vxc_hybrid.dat)."
+            )
+        n_tr = int(np.count_nonzero(meta.sym_time_rev))
+        if n_tr > 0:
+            lines.append(
+                f"[qe2wfn] NOTE: {n_tr}/{meta.ntran} crystal symmetries include time-reversal (t_rev=true); "
+                "keep data-file-schema.xml alongside WFN.h5 (--copy-schema) for LORRAX "
+                "(stock BerkeleyGW requires no_t_rev=.true. in QE)."
+            )
+        if not meta.gamma_only and bool(np.all(meta.kgrid == 0)):
+            lines.append(
+                "[qe2wfn] NOTE: kgrid=[0, 0, 0] (explicit K_POINTS list in QE XML); "
+                "pass --kgrid NK1 NK2 NK3 [--kshift ...] if downstream BGW/LORRAX needs an explicit grid."
+            )
+        self.write_lines("\n".join(lines))
 
     def update(self, done_items: int, *, force: bool = False) -> None:
         if not self.enabled:
@@ -2160,10 +2203,44 @@ def _fill_band_slab(
 # Backend resolution (auto | slabio | h5py-mpio | h5py-serial)
 # ---------------------------------------------------------------------------
 
+def _sync_schema_copy(src_schema: str | os.PathLike[str], dst_dir: Path) -> None:
+    """Atomically copy ``data-file-schema.xml`` beside ``WFN.h5`` so it never stays stale."""
+    src = Path(src_schema).expanduser().resolve()
+    dst = (dst_dir / "data-file-schema.xml").resolve()
+    if src == dst:
+        return
+    tmp = dst_dir / f".data-file-schema.xml.qe2wfn.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _launcher_world_size() -> int:
-    """Best-effort MPI/Slurm rank count from launcher env without initializing MPI/JAX."""
-    for key in ("SLURM_NTASKS", "PMI_SIZE", "PMIX_SIZE", "PALS_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE"):
+    """Best-effort MPI/Slurm rank count from launcher env without initializing MPI/JAX.
+
+    Note: Inside a Slurm batch script (``#SBATCH -n 4``), Slurm exports allocation-level
+    ``SLURM_NTASKS=4`` (and on some sites even ``SLURM_PROCID=0``) in the single-process
+    batch shell where ``SLURM_STEP_ID`` is absent or ``batch`` and ``SLURM_STEP_NUM_TASKS``
+    is unset. Only treat ``SLURM_NTASKS`` as an active multi-rank launch when a real
+    numeric ``srun`` step (``SLURM_STEP_ID`` is digits) or ``SLURM_STEP_NUM_TASKS`` is set.
+    """
+    for key in ("PMI_SIZE", "PMIX_SIZE", "PALS_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE"):
         raw = os.environ.get(key, "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    step_tasks = os.environ.get("SLURM_STEP_NUM_TASKS", "").strip()
+    if step_tasks.isdigit() and int(step_tasks) > 0:
+        return int(step_tasks)
+    step_id = os.environ.get("SLURM_STEP_ID", "").strip()
+    if step_id.isdigit() and int(step_id) < 1_000_000_000 and "SLURM_PROCID" in os.environ:
+        raw = os.environ.get("SLURM_NTASKS", "").strip()
         if raw.isdigit() and int(raw) > 0:
             return int(raw)
     return 1
@@ -2228,190 +2305,53 @@ def _local_auto_chunk_mb(
     return float(cap)
 
 
-def _is_perfect_square(n: int) -> bool:
-    r = math.isqrt(max(0, int(n)))
-    return r * r == int(n) and r > 0
-
-
-def _nearest_squares(n: int) -> str:
-    r = max(1, math.isqrt(max(1, int(n))))
-    cands = sorted({max(1, (r - 1) ** 2), r * r, (r + 1) ** 2})
-    return ", ".join(str(c) for c in cands)
-
-
 def _resolve_mpi(comm):
-    """Resolve ``(comm, rank, size, has_mpio)`` cleanly with optional ``mpi4py``."""
+    """Resolve ``(comm, rank, size)`` cleanly with optional ``mpi4py``."""
     if comm is not None:
-        rank = int(comm.Get_rank())
-        size = int(comm.Get_size())
-        return comm, rank, size, bool(h5py.get_config().mpi)
+        return comm, int(comm.Get_rank()), int(comm.Get_size())
     try:
         from mpi4py import MPI  # type: ignore[import-not-found]
     except ImportError:
-        return None, 0, 1, False
+        return None, 0, 1
     world = MPI.COMM_WORLD
-    return world, int(world.Get_rank()), int(world.Get_size()), bool(h5py.get_config().mpi)
-
-
-def _has_jax_installed() -> bool:
-    return importlib.util.find_spec("jax") is not None
-
-
-def _has_mpi4py_installed() -> bool:
-    return importlib.util.find_spec("mpi4py") is not None
+    return world, int(world.Get_rank()), int(world.Get_size())
 
 
 def _posix_direct_supported() -> bool:
     return sys.byteorder == "little" and hasattr(os, "pwrite")
 
 
-def _init_slabio_mesh(mesh, *, verbose: bool):
-    """Resolve or initialize the LORRAX device mesh for the ``slabio`` backend."""
-    import jax
-    from common.collectives import resolve_mesh
-
-    if mesh is not None:
-        return resolve_mesh(mesh)
-    if not jax.distributed.is_initialized() and _launcher_world_size() > 1:
-        from runtime import initialize_communicator_stack
-
-        quiet_fn = None if verbose else (lambda *_a, **_k: None)
-        stack = initialize_communicator_stack(print_fn=quiet_fn)
-        return stack.mesh
-    jax.config.update("jax_enable_x64", True)
-    return resolve_mesh()
-
-
-def _resolve_backend(
-    backend: str,
-    *,
-    workers: int = 1,
-    real_or_complex: int = 2,
-    mesh=None,
-    comm=None,
-    verbose: bool = True,
-) -> tuple[str, object | None]:
-    """Select concrete backend in ``('posix-direct', 'slabio', 'h5py-mpio', 'h5py-serial')``."""
+def _resolve_backend(backend: str) -> str:
+    """Validate backend selection (single unified ``posix-direct`` engine)."""
     choice = str(backend).strip().lower()
+    if choice in ("slabio", "h5py-mpio", "h5py-serial"):
+        raise ValueError(
+            f"Backend {backend!r} has been retired: qe2wfn now uses the single unified "
+            "'posix-direct' engine (aligned contiguous HDF5 + O_DIRECT, supporting 1 process, "
+            "--workers N, and MPI with zero JAX/parallel-h5py dependencies). "
+            "Use backend='auto' or 'posix-direct'."
+        )
     if choice not in BACKENDS:
         raise ValueError(f"Unknown backend {backend!r}; expected one of {BACKENDS}.")
-
-    if choice == "h5py-serial":
-        return "h5py-serial", None
-
-    if choice == "posix-direct":
-        if not _posix_direct_supported():
-            raise RuntimeError(
-                "--backend posix-direct requires little-endian POSIX with os.pwrite."
-            )
-        return "posix-direct", None
-
-    if choice == "h5py-mpio":
-        if not h5py.get_config().mpi:
-            raise RuntimeError(
-                f"--backend h5py-mpio requested, but this h5py ({h5py.__version__}) was built "
-                "without MPI-IO (h5py.get_config().mpi=False). Use --backend posix-direct "
-                "(--workers N) or --backend slabio inside LORRAX's .venv, or run under parallel h5py."
-            )
-        return "h5py-mpio", None
-
-    if choice == "slabio":
-        if not _has_jax_installed():
-            raise RuntimeError(
-                "--backend slabio requested, but JAX / LORRAX runtime is not installed in this "
-                "Python environment. Run inside LORRAX's .venv, or use --backend posix-direct."
-            )
-        if mesh is None:
-            world = _launcher_world_size()
-            if world > 1 and not _is_perfect_square(world):
-                raise RuntimeError(
-                    f"--backend slabio requires a square MPI rank count (LORRAX 2D mesh), "
-                    f"got {world} ranks. Re-launch with -n in {{{_nearest_squares(world)}}}, "
-                    "or use --backend posix-direct / --backend h5py-mpio."
-                )
-        resolved_mesh = _init_slabio_mesh(mesh, verbose=verbose)
-        from common.collectives import mesh_is_emulated
-        from .slab_io import assert_available
-
-        if not mesh_is_emulated(resolved_mesh):
-            assert_available()
-        return "slabio", resolved_mesh
-
-    # choice == "auto"
-    if mesh is not None:
-        return _resolve_backend(
-            "slabio", workers=workers, real_or_complex=real_or_complex,
-            mesh=mesh, comm=comm, verbose=verbose,
-        )
-
-    if workers > 1:
-        if _posix_direct_supported():
-            return "posix-direct", None
+    if not _posix_direct_supported():
         raise RuntimeError(
-            f"--workers {workers} requires posix-direct support (little-endian POSIX os.pwrite)."
+            "qe2wfn posix-direct engine requires little-endian POSIX with os.pwrite."
         )
+    return "posix-direct"
 
-    if comm is not None:
-        sz = int(comm.Get_size())
-        if sz > 1:
-            if _posix_direct_supported() and real_or_complex == 2:
-                return "posix-direct", None
-            if h5py.get_config().mpi:
-                return "h5py-mpio", None
-            if _posix_direct_supported():
-                return "posix-direct", None
-            raise RuntimeError(
-                f"Passed an MPI communicator of size {sz}, but neither posix-direct nor parallel h5py is available."
-            )
-        return "h5py-serial", None
 
-    world = _launcher_world_size()
-    if world <= 1:
-        # Check if an already-initialized JAX multi-process runtime is active.
-        if "jax" in sys.modules:
-            import jax
-            if int(jax.process_count()) > 1:
-                world = int(jax.process_count())
-        if world <= 1:
-            return "h5py-serial", None
-
-    # Multi-rank auto selection:
-    # 1. If mpi4py is available on little-endian POSIX, prefer posix-direct (5-14 GB/s O_DIRECT,
-    #    zero JAX startup, arbitrary rank counts, works with both serial & parallel h5py).
-    if _has_mpi4py_installed() and _posix_direct_supported() and real_or_complex == 2:
-        return "posix-direct", None
-
-    # 2. Inside LORRAX .venv (no mpi4py) on square multi-rank launches: use native SlabIO.
-    if _has_jax_installed() and _is_perfect_square(world):
-        try:
-            resolved_mesh = _init_slabio_mesh(None, verbose=verbose)
-            from common.collectives import mesh_is_emulated
-            from .slab_io import probe_availability
-
-            if mesh_is_emulated(resolved_mesh) or probe_availability()[0]:
-                return "slabio", resolved_mesh
-        except Exception:
-            if not h5py.get_config().mpi and not _has_mpi4py_installed():
-                raise
-
-    if h5py.get_config().mpi:
-        return "h5py-mpio", None
-
-    if _has_mpi4py_installed() and _posix_direct_supported():
-        return "posix-direct", None
-
-    if _has_jax_installed() and not _is_perfect_square(world):
-        raise RuntimeError(
-            f"qe2wfn launched with {world} MPI ranks in serial-h5py LORRAX environment. "
-            f"Use single-rank launch with --workers {world} (posix-direct O_DIRECT, no MPI needed!), "
-            f"or re-launch SlabIO with square -n in {{{_nearest_squares(world)}}}, "
-            "or run under parallel h5py (e.g. NERSC nersc-h5py)."
-        )
-    raise RuntimeError(
-        f"qe2wfn launched with {world} MPI ranks, but no parallel backend (posix-direct/mpi4py, "
-        "LORRAX SlabIO, or parallel h5py) is available. On 1 node, launch 1 process with "
-        "--workers N for parallel O_DIRECT."
-    )
+def _fadvise_dontneed_best_effort(fd: int, offset: int, nbytes: int) -> None:
+    """Best-effort page-cache release on the rare non-O_DIRECT buffered fallback."""
+    if nbytes <= 0:
+        return
+    adv = getattr(os, "posix_fadvise", None)
+    flag = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if adv is None or flag is None:
+        return
+    try:
+        adv(int(fd), int(offset), int(nbytes), int(flag))
+    except OSError:
+        return
 
 
 def _pwrite_all(fd: int, mv: memoryview, file_off: int) -> None:
@@ -2571,6 +2511,7 @@ def _posix_direct_worker_run(
                                     )
                             else:
                                 _pwrite_all(out_fd, mm_mv[:nbytes], file_off)
+                                _fadvise_dontneed_best_effort(out_fd, file_off, nbytes)
                         finally:
                             mm_mv.release()
                         buf = None
@@ -2587,6 +2528,7 @@ def _posix_direct_worker_run(
                     try:
                         if len(seg_mv) > 0:
                             _pwrite_all(out_fd, seg_mv, foff)
+                            _fadvise_dontneed_best_effort(out_fd, foff, len(seg_mv))
                     finally:
                         seg_mv.release()
 
@@ -2729,8 +2671,16 @@ def _convert_posix_direct(
             )
         comm, rank, n_workers, use_mpi, use_mp_pool = None, 0, int(workers), False, True
     else:
-        comm, rank, n_workers, _ = _resolve_mpi(None)
+        comm, rank, n_workers = _resolve_mpi(None)
         use_mpi = comm is not None and n_workers > 1
+        if not use_mpi:
+            world = _launcher_world_size()
+            if world > 1:
+                raise RuntimeError(
+                    f"qe2wfn launched with {world} MPI ranks, but mpi4py is not installed in this "
+                    f"environment. On 1 node, launch 1 process with --workers {world} (no MPI needed!), "
+                    "or install mpi4py for multi-node runs."
+                )
 
     # Phase 1: Rank 0 preflight + scan + complete HDF5 skeleton creation.
     meta: QEMetadata | None = None
@@ -2967,31 +2917,51 @@ def _convert_posix_direct(
                     if rank == 0:
                         prog.update(done_items, force=is_last)
 
-                local_rec, local_edges, _used_od = _posix_direct_worker_run(
-                    worker_rank=rank,
-                    n_workers=n_workers,
-                    tmp_path=tmp_path_str,
-                    ds_offset=ds_offset,
-                    mnband=int(meta.mnband),
-                    nrk=int(meta.nrk),
-                    nspin=int(meta.nspin),
-                    nspinor=int(meta.nspinor),
-                    flavor=int(meta.flavor),
-                    ngk=ngk,
-                    kpt_offsets=kpt_offsets,
-                    el_flavor1=el_f1,
-                    unfold_plans=unfold_plans,
-                    wfc_specs=wfc_specs,
-                    chunk_bytes=chunk_bytes,
-                    verify_norm=verify_norm,
-                    progress_cb=_mpi_prog if rank == 0 else None,
-                )
+                local_rec = None
+                local_edges: list[tuple[int, bytes]] = []
+                worker_exc: BaseException | None = None
+                worker_err: tuple[int, str, str] | None = None
+                try:
+                    local_rec, local_edges, _used_od = _posix_direct_worker_run(
+                        worker_rank=rank,
+                        n_workers=n_workers,
+                        tmp_path=tmp_path_str,
+                        ds_offset=ds_offset,
+                        mnband=int(meta.mnband),
+                        nrk=int(meta.nrk),
+                        nspin=int(meta.nspin),
+                        nspinor=int(meta.nspinor),
+                        flavor=int(meta.flavor),
+                        ngk=ngk,
+                        kpt_offsets=kpt_offsets,
+                        el_flavor1=el_f1,
+                        unfold_plans=unfold_plans,
+                        wfc_specs=wfc_specs,
+                        chunk_bytes=chunk_bytes,
+                        verify_norm=verify_norm,
+                        progress_cb=_mpi_prog if rank == 0 else None,
+                    )
+                except BaseException as exc:
+                    worker_exc = exc
+                    worker_err = (rank, type(exc).__name__, str(exc))
+
                 if use_mpi:
+                    all_worker_errs = [e for e in comm.allgather(worker_err) if e is not None]
+                    if all_worker_errs:
+                        if worker_exc is not None:
+                            raise worker_exc
+                        bad_r, bad_t, bad_m = all_worker_errs[0]
+                        raise RuntimeError(
+                            f"qe2wfn MPI rank {bad_r} failed during streaming ({bad_t}): {bad_m}"
+                        )
                     comm.Barrier()
                     gathered_health = np.stack(comm.allgather(local_rec), axis=0)
                     gathered_edges = comm.gather(local_edges, root=0)
                     all_edges = [e for e in (gathered_edges or []) if e]
                 else:
+                    if worker_exc is not None:
+                        raise worker_exc
+                    assert local_rec is not None
                     gathered_health = local_rec[None, :]
                     all_edges = [local_edges] if local_edges else []
 
@@ -3001,23 +2971,37 @@ def _convert_posix_direct(
             )
 
             file_bytes = 0
+            commit_exc: BaseException | None = None
+            commit_err: tuple[str, str] | None = None
             if rank == 0:
-                fd_edge = os.open(tmp_path_str, os.O_RDWR)
                 try:
-                    for worker_edges in all_edges:
-                        for foff, data in worker_edges:
-                            _pwrite_all(fd_edge, memoryview(data), foff)
-                    os.fsync(fd_edge)
-                finally:
-                    os.close(fd_edge)
-                os.replace(tmp_path_str, out_resolved)
-                file_bytes = int(out_resolved.stat().st_size)
-                if copy_schema:
-                    dst_schema = out_resolved.parent / "data-file-schema.xml"
-                    if not dst_schema.exists():
-                        shutil.copy2(meta.schema_path, dst_schema)
+                    fd_edge = os.open(tmp_path_str, os.O_RDWR)
+                    try:
+                        for worker_edges in all_edges:
+                            for foff, data in worker_edges:
+                                _pwrite_all(fd_edge, memoryview(data), foff)
+                        os.fsync(fd_edge)
+                    finally:
+                        os.close(fd_edge)
+                    os.replace(tmp_path_str, out_resolved)
+                    file_bytes = int(out_resolved.stat().st_size)
+                    if copy_schema:
+                        _sync_schema_copy(meta.schema_path, out_resolved.parent)
+                except BaseException as exc:
+                    commit_exc = exc
+                    commit_err = (type(exc).__name__, str(exc))
             if use_mpi:
-                file_bytes = int(comm.bcast(file_bytes, root=0))
+                commit_err, file_bytes = comm.bcast(
+                    (commit_err, file_bytes) if rank == 0 else None, root=0
+                )
+                if commit_err is not None:
+                    if commit_exc is not None:
+                        raise commit_exc
+                    raise RuntimeError(
+                        f"Rank 0 failed during qe2wfn commit ({commit_err[0]}): {commit_err[1]}"
+                    )
+            elif commit_exc is not None:
+                raise commit_exc
         except BaseException:
             if rank == 0:
                 try:
@@ -3076,761 +3060,6 @@ def _warn_dvs_if_large(out_path: str, expected_bytes: int, verbose: bool) -> Non
 
 
 # ---------------------------------------------------------------------------
-# Backend 1: LORRAX native SlabIO / PHDF5 (async independent MPI-IO)
-# ---------------------------------------------------------------------------
-
-def _convert_slabio(
-    save_dir: str | os.PathLike[str],
-    out_resolved: Path,
-    *,
-    mesh,
-    kgrid: Sequence[int] | None,
-    kshift: Sequence[float] | None,
-    nbnd: int | None,
-    real_or_complex: int,
-    symm_type: str,
-    chunk_mb: float | None,
-    verify_norm: bool,
-    copy_schema: bool,
-    require_charge_density: bool,
-    log_file: str | os.PathLike[str] | None,
-    verbose: bool,
-    t0: float,
-) -> ConvertResult:
-    """Convert QE ``*.save/`` to ``WFN.h5`` using LORRAX's native :class:`file_io.slab_io.SlabIO`."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import (
-        all_gather_processes,
-        barrier,
-        device_put_process_tiles,
-        mesh_is_emulated,
-        process_count,
-        process_rank,
-    )
-    from .commit_state import _resolve_striping, rank0_read_payload
-    from .slab_io import SlabIO
-
-    rank = int(process_rank())
-    mpi_size = int(process_count())
-    mesh_size = int(mesh.devices.size)
-
-    # Phase 1: Rank 0 preflight + header/gvec scan; broadcast lightweight worker plan via KV store.
-    r0_meta: QEMetadata | None = None
-    r0_header_tables: dict[str, np.ndarray] | None = None
-    r0_wfns_gvecs: np.ndarray | None = None
-
-    def _r0_preflight():
-        nonlocal r0_meta, r0_header_tables, r0_wfns_gvecs
-        report, meta, gspace_comp, ngk_arr, gvecs_arr, unfold_list, specs = _preflight_and_scan_save(
-            save_dir,
-            kgrid=kgrid,
-            kshift=kshift,
-            nbnd=nbnd,
-            symm_type=symm_type,
-            real_or_complex=real_or_complex,
-            require_charge_density=require_charge_density,
-        )
-        r0_meta = meta
-        r0_header_tables = _header_dataset_map(meta, ngk_arr, gspace_comp)
-        r0_wfns_gvecs = gvecs_arr
-        out_resolved.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = str(out_resolved.parent / f".{out_resolved.name}.qe2wfn.{os.getpid()}.tmp")
-        specs_ser = [
-            (ik, ispin, s.path, s.fmt, s.igwx, s.nbnd_file, s.data_offset, s.band_rec_stride)
-            for (ik, ispin), s in sorted(specs.items())
-        ]
-        return {
-            "save_dir": meta.save_dir,
-            "schema_path": meta.schema_path,
-            "save_format": report.save_format,
-            "nrk": int(meta.nrk),
-            "mnband": int(meta.mnband),
-            "nspin": int(meta.nspin),
-            "nspinor": int(meta.nspinor),
-            "flavor": int(meta.flavor),
-            "gamma_only": bool(meta.gamma_only),
-            "ng": int(report.ng),
-            "ngk": ngk_arr,
-            "el_flavor1": meta.el[0] if meta.flavor == 1 else None,
-            "unfold_plans": unfold_list,
-            "wfc_specs": specs_ser,
-            "tmp_path": tmp_path,
-        }
-
-    plan = rank0_read_payload(
-        str(out_resolved), stage="qe2wfn.preflight", read=_r0_preflight, mesh=mesh
-    )
-    nrk = int(plan["nrk"])
-    mnband = int(plan["mnband"])
-    nspin = int(plan["nspin"])
-    nspinor = int(plan["nspinor"])
-    flavor = int(plan["flavor"])
-    save_format = str(plan["save_format"])
-    header_ng = int(plan["ng"])
-    ngk = np.asarray(plan["ngk"], dtype=np.int32)
-    unfold_plans = plan["unfold_plans"]
-    wfc_specs = {
-        (int(ik), int(ispin)): _WfcFileSpec(
-            path=str(p), fmt=str(fmt), igwx=int(igwx), nbnd_file=int(nbf),
-            data_offset=int(doff), band_rec_stride=int(stride),
-        )
-        for ik, ispin, p, fmt, igwx, nbf, doff, stride in plan["wfc_specs"]
-    }
-    tmp_path_str = str(plan["tmp_path"])
-
-    nst = nspin * nspinor
-    ngktot = int(np.sum(ngk, dtype=np.int64))
-    ngkmax = int(np.max(ngk))
-    kpt_offsets = np.zeros(nrk + 1, dtype=np.int64)
-    np.cumsum(ngk, dtype=np.int64, out=kpt_offsets[1:])
-    coeffs_shape = (mnband, nst, ngktot, flavor)
-    coeffs_bytes = int(np.prod(coeffs_shape, dtype=np.int64)) * 8
-
-    stripe_info = None
-    if rank == 0 and not mesh_is_emulated(mesh):
-        try:
-            sc, su = _resolve_striping(mpi_size)
-            if sc > 0:
-                stripe_info = (sc, su)
-        except Exception:
-            stripe_info = None
-
-    local_cmb = _local_auto_chunk_mb(chunk_mb, mpi_size)
-    if chunk_mb is None and mpi_size > 1:
-        eff_chunk_mb = float(np.min(all_gather_processes(np.array([local_cmb], dtype=np.float64))))
-    else:
-        eff_chunk_mb = local_cmb
-    chunk_bytes = max(1 << 20, int(eff_chunk_mb * (1 << 20)))
-    bytes_per_band_all_k = nst * ngktot * 16
-    band_sharding = NamedSharding(mesh, P(tuple(mesh.axis_names), None, None, None))
-    health = _HealthTracker(verify_norm=verify_norm)
-    k_order = [(step + rank) % nrk for step in range(nrk)]
-
-    total_items = nrk if flavor == 1 else (
-        mnband if bytes_per_band_all_k <= chunk_bytes else nrk * mnband
-    )
-    item_label = "kpts" if flavor == 1 else ("bands" if bytes_per_band_all_k <= chunk_bytes else "k*bands")
-
-    with _ProgressReporter(
-        enabled=(rank == 0 and verbose),
-        total_items=total_items,
-        item_label=item_label,
-        total_bytes=coeffs_bytes,
-        log_file=log_file,
-    ) as prog:
-        if rank == 0 and r0_meta is not None:
-            prog.header(
-                meta=r0_meta,
-                save_format=save_format,
-                out_path=out_resolved,
-                ng=header_ng,
-                ngktot=ngktot,
-                coeffs_bytes=coeffs_bytes,
-                backend="slabio",
-                mpi_size=mpi_size,
-                stripe_info=stripe_info,
-            )
-
-        try:
-            with SlabIO(tmp_path_str, mode="w", mesh=mesh, expected_bytes=coeffs_bytes) as io:
-                io.create_dataset("wfns/coeffs", shape=coeffs_shape, dtype=np.float64)
-                if rank == 0:
-                    assert r0_header_tables is not None and r0_wfns_gvecs is not None
-                    for name, val in r0_header_tables.items():
-                        io.write_attr(name, val)
-                    io.write_attr("wfns/gvecs", r0_wfns_gvecs)
-
-                with _WfcStreamReader() as reader:
-                    prev_slab = None
-                    if flavor == 1:
-                        el_f1 = np.asarray(plan["el_flavor1"], dtype=np.float64)
-                        for ik in range(nrk):
-                            g_off = int(kpt_offsets[ik])
-                            ng_out = int(ngk[ik])
-                            blk_bands = max(1, chunk_bytes // max(1, ng_out * 16))
-                            for b0, b1 in _real_wfng_band_blocks(el_f1[ik], blk_bands):
-                                nb_blk = b1 - b0
-                                wfc_c = reader.read_block(
-                                    wfc_specs[(ik, 0)], b0, b1,
-                                    nspinor=1, unfold_plan=unfold_plans[ik],
-                                )[:, 0, :, :]
-                                health.check_complex_block(wfc_c, ispin=0, ik=ik, b0=b0)
-                                wfc_r = _real_wfng_k(el_f1[ik, b0:b1], wfc_c)
-                                health.check_real_block(wfc_r, ik=ik, b0=b0)
-                                local_cap = max(1, -(-nb_blk // mesh_size))
-                                carrier_nb = mesh_size * local_cap
-
-                                def _tile_real(idx, _wr=wfc_r, _ng=ng_out, _nbb=nb_blk):
-                                    sl = idx[0]
-                                    cap = sl.stop - sl.start
-                                    lb0 = sl.start
-                                    lb1 = min(_nbb, sl.stop)
-                                    nb_r = max(0, lb1 - lb0)
-                                    out_t = np.zeros((cap, 1, _ng, 1), dtype=np.float64)
-                                    if nb_r > 0:
-                                        out_t[:nb_r, 0, :, :] = _wr[lb0:lb1]
-                                    return out_t
-
-                                slab_arr = device_put_process_tiles(
-                                    (carrier_nb, 1, ng_out, 1), band_sharding, _tile_real
-                                )
-                                if prev_slab is not None:
-                                    io.sync_writes()
-                                    if hasattr(prev_slab, "delete") and not prev_slab.is_deleted():
-                                        prev_slab.delete()
-                                    del prev_slab
-                                io.write_slab(
-                                    "wfns/coeffs",
-                                    slab_arr,
-                                    offset=(b0, 0, g_off, 0),
-                                    valid_shape=(nb_blk, 1, ng_out, 1),
-                                )
-                                prev_slab = slab_arr
-                            prog.update(ik + 1, force=(ik + 1 == nrk))
-                        io.sync_writes()
-                        if prev_slab is not None and hasattr(prev_slab, "delete") and not prev_slab.is_deleted():
-                            prev_slab.delete()
-                        prev_slab = None
-                    elif bytes_per_band_all_k <= chunk_bytes:
-                        blk_bands = max(1, chunk_bytes // max(1, bytes_per_band_all_k))
-                        round_cap = mesh_size * blk_bands
-                        n_rounds = max(1, (mnband + round_cap - 1) // round_cap)
-                        for rnd in range(n_rounds):
-                            slab_b0, slab_b1 = _split_range(mnband, rnd, n_rounds)
-                            nb_valid = slab_b1 - slab_b0
-                            local_cap = max(1, -(-nb_valid // mesh_size))
-                            carrier_nb = mesh_size * local_cap
-
-                            def _tile_all_k(idx, _sb0=slab_b0, _sb1=slab_b1):
-                                sl = idx[0]
-                                cap = sl.stop - sl.start
-                                g_b0 = _sb0 + sl.start
-                                g_b1 = min(_sb1, _sb0 + sl.stop)
-                                nb_r = max(0, g_b1 - g_b0)
-                                tile = np.empty((cap, nst, ngktot, 2), dtype=np.float64)
-                                if nb_r > 0:
-                                    _fill_band_slab(
-                                        tile[:nb_r],
-                                        b0=g_b0, b1=g_b1,
-                                        k_order=k_order,
-                                        kpt_offsets=kpt_offsets,
-                                        ngk=ngk,
-                                        nspin=nspin,
-                                        nspinor=nspinor,
-                                        unfold_plans=unfold_plans,
-                                        wfc_specs=wfc_specs,
-                                        reader=reader,
-                                        health=health,
-                                    )
-                                if nb_r < cap:
-                                    tile[nb_r:] = 0.0
-                                return tile
-
-                            slab_arr = device_put_process_tiles(
-                                (carrier_nb, nst, ngktot, 2), band_sharding, _tile_all_k
-                            )
-                            if prev_slab is not None:
-                                # Strict depth-1 pipelining: overlaps round `rnd` reads with
-                                # round `rnd-1` Lustre writes while hard-capping in-flight RAM.
-                                io.sync_writes()
-                                if hasattr(prev_slab, "delete") and not prev_slab.is_deleted():
-                                    prev_slab.delete()
-                                del prev_slab
-                            io.write_slab(
-                                "wfns/coeffs",
-                                slab_arr,
-                                offset=(slab_b0, 0, 0, 0),
-                                valid_shape=(nb_valid, nst, ngktot, 2),
-                            )
-                            prev_slab = slab_arr
-                            if n_rounds > 1 and rnd + 1 < n_rounds:
-                                prog.update(slab_b1)
-                        io.sync_writes()
-                        if prev_slab is not None and hasattr(prev_slab, "delete") and not prev_slab.is_deleted():
-                            prev_slab.delete()
-                        prev_slab = None
-                        prog.update(mnband, force=True)
-                    else:
-                        # Huge-ngktot streaming fallback: per-k band slabs bounded by chunk_mb.
-                        done_kb = 0
-                        for ik in range(nrk):
-                            g_off = int(kpt_offsets[ik])
-                            ng_out = int(ngk[ik])
-                            plan_k = unfold_plans[ik]
-                            bytes_per_band_k = nst * ng_out * 16
-                            blk_bands = max(1, chunk_bytes // max(1, bytes_per_band_k))
-                            round_cap = mesh_size * blk_bands
-                            n_rounds_k = max(1, (mnband + round_cap - 1) // round_cap)
-                            for rnd in range(n_rounds_k):
-                                slab_b0, slab_b1 = _split_range(mnband, rnd, n_rounds_k)
-                                nb_valid = slab_b1 - slab_b0
-                                local_cap = max(1, -(-nb_valid // mesh_size))
-                                carrier_nb = mesh_size * local_cap
-
-                                def _tile_one_k(
-                                    idx, _ik=ik, _ng=ng_out, _pk=plan_k, _sb0=slab_b0, _sb1=slab_b1
-                                ):
-                                    sl = idx[0]
-                                    cap = sl.stop - sl.start
-                                    g_b0 = _sb0 + sl.start
-                                    g_b1 = min(_sb1, _sb0 + sl.stop)
-                                    nb_r = max(0, g_b1 - g_b0)
-                                    tile = np.empty((cap, nst, _ng, 2), dtype=np.float64)
-                                    if nb_r > 0:
-                                        if nspin == 2:
-                                            for ispin in (0, 1):
-                                                blk = reader.read_block(
-                                                    wfc_specs[(_ik, ispin)], g_b0, g_b1,
-                                                    nspinor=1, unfold_plan=_pk,
-                                                )
-                                                health.check_complex_block(
-                                                    blk[:, 0, :, :], ispin=ispin, ik=_ik, b0=g_b0
-                                                )
-                                                tile[:nb_r, ispin, :, :] = blk[:, 0, :, :]
-                                        else:
-                                            blk = reader.read_block(
-                                                wfc_specs[(_ik, 0)], g_b0, g_b1,
-                                                nspinor=nspinor, unfold_plan=_pk,
-                                            )
-                                            health.check_complex_block(
-                                                blk, ispin=0, ik=_ik, b0=g_b0
-                                            )
-                                            tile[:nb_r, :, :, :] = blk
-                                    if nb_r < cap:
-                                        tile[nb_r:] = 0.0
-                                    return tile
-
-                                slab_arr = device_put_process_tiles(
-                                    (carrier_nb, nst, ng_out, 2), band_sharding, _tile_one_k
-                                )
-                                if prev_slab is not None:
-                                    io.sync_writes()
-                                    if hasattr(prev_slab, "delete") and not prev_slab.is_deleted():
-                                        prev_slab.delete()
-                                    del prev_slab
-                                io.write_slab(
-                                    "wfns/coeffs",
-                                    slab_arr,
-                                    offset=(slab_b0, 0, g_off, 0),
-                                    valid_shape=(nb_valid, nst, ng_out, 2),
-                                )
-                                prev_slab = slab_arr
-                                done_kb += nb_valid
-                                prog.update(done_kb)
-                        io.sync_writes()
-                        if prev_slab is not None and hasattr(prev_slab, "delete") and not prev_slab.is_deleted():
-                            prev_slab.delete()
-                        prev_slab = None
-                        prog.update(total_items, force=True)
-
-            # Collect finiteness & norm diagnostics across all ranks BEFORE atomic commit.
-            gathered_health = all_gather_processes(health.encode_record())
-            global_max_norm_err = _HealthTracker.raise_if_unhealthy(
-                gathered_health, verify_norm=verify_norm
-            )
-
-            barrier("qe2wfn_slabio_pre_replace")
-            local_fbytes = np.zeros((1,), dtype=np.int64)
-            if rank == 0:
-                os.replace(tmp_path_str, out_resolved)
-                local_fbytes[0] = int(out_resolved.stat().st_size)
-                if copy_schema:
-                    dst_schema = out_resolved.parent / "data-file-schema.xml"
-                    if not dst_schema.exists():
-                        shutil.copy2(str(plan["schema_path"]), dst_schema)
-            file_bytes = int(all_gather_processes(local_fbytes)[0, 0])
-            barrier("qe2wfn_slabio_done")
-        except BaseException:
-            if rank == 0:
-                try:
-                    if os.path.lexists(tmp_path_str):
-                        os.unlink(tmp_path_str)
-                except OSError:
-                    pass
-            raise
-
-        elapsed_s = max(1.0e-9, time.monotonic() - t0)
-        throughput_gb_s = (file_bytes / 1.0e9) / elapsed_s
-        prog.summary(
-            out_path=out_resolved,
-            file_bytes=file_bytes,
-            elapsed_s=elapsed_s,
-            throughput_gb_s=throughput_gb_s,
-            max_norm_err=global_max_norm_err,
-            n_states=mnband * nrk * nspin,
-        )
-
-    # Non-rank-0 workers parse XML only if caller inspects res.metadata; rank 0 already holds it.
-    result_meta = (
-        r0_meta if r0_meta is not None
-        else parse_qe_save(
-            save_dir, kgrid=kgrid, kshift=kshift, nbnd=nbnd,
-            symm_type=symm_type, real_or_complex=real_or_complex,
-        )
-    )
-    return ConvertResult(
-        out_path=str(out_resolved),
-        save_dir=result_meta.save_dir,
-        ng=header_ng,
-        ngktot=ngktot,
-        ngkmax=ngkmax,
-        coeffs_shape=coeffs_shape,
-        coeffs_bytes=coeffs_bytes,
-        file_bytes=file_bytes,
-        elapsed_s=elapsed_s,
-        throughput_gb_s=throughput_gb_s,
-        mpi_size=mpi_size,
-        used_mpio=(not mesh_is_emulated(mesh)),
-        max_norm_err=global_max_norm_err,
-        metadata=result_meta,
-        backend="slabio",
-        save_format=save_format,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Backend 2 & 3: h5py collective MPI-IO (h5py-mpio) & serial h5py (h5py-serial)
-# ---------------------------------------------------------------------------
-
-def _convert_h5py(
-    save_dir: str | os.PathLike[str],
-    out_resolved: Path,
-    *,
-    backend_name: str,
-    kgrid: Sequence[int] | None,
-    kshift: Sequence[float] | None,
-    nbnd: int | None,
-    real_or_complex: int,
-    symm_type: str,
-    chunk_mb: float | None,
-    verify_norm: bool,
-    copy_schema: bool,
-    require_charge_density: bool,
-    comm,
-    log_file: str | os.PathLike[str] | None,
-    verbose: bool,
-    t0: float,
-) -> ConvertResult:
-    """Convert QE ``*.save/`` to ``WFN.h5`` using ``h5py`` (MPI-IO or serial)."""
-    if backend_name == "h5py-mpio":
-        comm, rank, mpi_size, has_mpio = _resolve_mpi(comm)
-        use_mpio = bool(mpi_size > 1 and has_mpio)
-        if mpi_size > 1 and not has_mpio:
-            raise RuntimeError(
-                f"qe2wfn h5py-mpio launched with {mpi_size} MPI ranks, but h5py "
-                f"({h5py.__version__}) lacks MPI-IO support (h5py.get_config().mpi=False)."
-            )
-    else:
-        world = _launcher_world_size()
-        if world > 1:
-            raise RuntimeError(
-                f"--backend h5py-serial cannot run with {world} MPI ranks; "
-                "use --backend auto, --backend slabio, or --backend h5py-mpio."
-            )
-        comm, rank, mpi_size, use_mpio = None, 0, 1, False
-
-    # Phase 1: Rank 0 preflight + scan, with MPI-safe error broadcast.
-    meta: QEMetadata | None = None
-    save_format: str = "hdf5"
-    ngk: np.ndarray | None = None
-    gspace_components: np.ndarray | None = None
-    wfns_gvecs: np.ndarray | None = None
-    unfold_plans: list[tuple[np.ndarray, np.ndarray] | None] | None = None
-    wfc_specs: dict[tuple[int, int], _WfcFileSpec] | None = None
-    header_tables: dict[str, np.ndarray] | None = None
-    header_specs: list[tuple[str, tuple[int, ...], str]] | None = None
-    tmp_path_str: str | None = None
-    phase1_exc: BaseException | None = None
-    phase1_err_info: tuple[str, str] | None = None
-
-    if rank == 0:
-        try:
-            (
-                report, meta, gspace_components, ngk, wfns_gvecs, unfold_plans, wfc_specs
-            ) = _preflight_and_scan_save(
-                save_dir,
-                kgrid=kgrid,
-                kshift=kshift,
-                nbnd=nbnd,
-                symm_type=symm_type,
-                real_or_complex=real_or_complex,
-                require_charge_density=require_charge_density,
-            )
-            save_format = report.save_format
-            header_tables = _header_dataset_map(meta, ngk, gspace_components)
-            header_specs = [
-                (name, tuple(int(s) for s in np.asarray(val).shape), np.asarray(val).dtype.str)
-                for name, val in header_tables.items()
-            ]
-            out_resolved.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path_str = str(out_resolved.parent / f".{out_resolved.name}.qe2wfn.{os.getpid()}.tmp")
-        except BaseException as exc:
-            phase1_exc = exc
-            phase1_err_info = (type(exc).__name__, str(exc))
-
-    if comm is not None and mpi_size > 1:
-        bcast_pkg = (
-            (phase1_err_info, meta, save_format, ngk, unfold_plans, wfc_specs, header_specs, tmp_path_str)
-            if rank == 0 else None
-        )
-        (
-            phase1_err_info, meta, save_format, ngk, unfold_plans, wfc_specs, header_specs, tmp_path_str
-        ) = comm.bcast(bcast_pkg, root=0)
-        if phase1_err_info is not None:
-            if phase1_exc is not None:
-                raise phase1_exc
-            raise RuntimeError(
-                f"Rank 0 failed during qe2wfn preflight ({phase1_err_info[0]}): {phase1_err_info[1]}"
-            )
-    elif phase1_exc is not None:
-        raise phase1_exc
-
-    assert meta is not None and ngk is not None and unfold_plans is not None
-    assert wfc_specs is not None and header_specs is not None and tmp_path_str is not None
-
-    nst = int(meta.nspin * meta.nspinor)
-    ngktot = int(np.sum(ngk, dtype=np.int64))
-    ngkmax = int(np.max(ngk))
-    kpt_offsets = np.zeros(meta.nrk + 1, dtype=np.int64)
-    np.cumsum(ngk, dtype=np.int64, out=kpt_offsets[1:])
-    coeffs_shape = (int(meta.mnband), nst, ngktot, int(meta.flavor))
-    coeffs_bytes = int(np.prod(coeffs_shape, dtype=np.int64)) * 8
-    header_ng = int(dict((n, s) for n, s, _ in header_specs)["mf_header/gspace/components"][0])
-
-    stripe_info = None
-    phase2_exc: BaseException | None = None
-    phase2_err_info: tuple[str, str] | None = None
-    if rank == 0:
-        try:
-            _warn_dvs_if_large(str(out_resolved), coeffs_bytes, verbose)
-            stripe_info = prestripe_new_file(
-                tmp_path_str, expected_bytes=coeffs_bytes, nranks=mpi_size
-            )
-        except BaseException as exc:
-            phase2_exc = exc
-            phase2_err_info = (type(exc).__name__, str(exc))
-
-    if comm is not None and mpi_size > 1:
-        phase2_err_info = comm.bcast(phase2_err_info, root=0)
-        if phase2_err_info is not None:
-            if phase2_exc is not None:
-                raise phase2_exc
-            raise RuntimeError(
-                f"Rank 0 failed during qe2wfn pre-open ({phase2_err_info[0]}): {phase2_err_info[1]}"
-            )
-    elif phase2_exc is not None:
-        raise phase2_exc
-
-    local_cmb = _local_auto_chunk_mb(chunk_mb, mpi_size)
-    if chunk_mb is None and comm is not None and mpi_size > 1:
-        eff_chunk_mb = float(min(comm.allgather(local_cmb)))
-    else:
-        eff_chunk_mb = local_cmb
-    chunk_bytes = max(1 << 20, int(eff_chunk_mb * (1 << 20)))
-    bytes_per_band_all_k = nst * ngktot * 16
-    total_items = meta.nrk if meta.flavor == 1 else (
-        meta.mnband if bytes_per_band_all_k <= chunk_bytes else meta.nrk
-    )
-    item_label = "kpts" if (meta.flavor == 1 or bytes_per_band_all_k > chunk_bytes) else "bands"
-    health = _HealthTracker(verify_norm=verify_norm)
-    align_bytes = _H5_LARGE_ALIGN_BYTES if coeffs_bytes >= _H5_LARGE_ALIGN_THRESHOLD else 0
-
-    with _ProgressReporter(
-        enabled=(rank == 0 and verbose),
-        total_items=total_items,
-        item_label=item_label,
-        total_bytes=coeffs_bytes,
-        log_file=log_file,
-    ) as prog:
-        prog.header(
-            meta=meta,
-            save_format=save_format,
-            out_path=out_resolved,
-            ng=header_ng,
-            ngktot=ngktot,
-            coeffs_bytes=coeffs_bytes,
-            backend=("h5py-mpio" if use_mpio else "h5py-serial"),
-            mpi_size=mpi_size,
-            stripe_info=stripe_info,
-        )
-
-        try:
-            with _create_aligned_h5(
-                tmp_path_str, align_bytes=align_bytes, comm=(comm if use_mpio else None)
-            ) as h5f:
-                for grp in (
-                    "mf_header",
-                    "mf_header/kpoints",
-                    "mf_header/gspace",
-                    "mf_header/symmetry",
-                    "mf_header/crystal",
-                    "wfns",
-                ):
-                    h5f.create_group(grp)
-
-                for name, shape, dtype_str in header_specs:
-                    h5f.create_dataset(name, shape=shape, dtype=np.dtype(dtype_str))
-                gvecs_ds = h5f.create_dataset("wfns/gvecs", shape=(ngktot, 3), dtype=np.int32)
-                coeffs_ds = _create_coeffs_dataset_nofill(h5f, coeffs_shape)
-
-                if rank == 0:
-                    assert header_tables is not None and wfns_gvecs is not None
-                    for name, val in header_tables.items():
-                        h5f[name][...] = val
-                    gvecs_ds[...] = wfns_gvecs
-                    del header_tables, gspace_components, wfns_gvecs
-
-                if comm is not None and mpi_size > 1:
-                    comm.Barrier()
-
-                with _WfcStreamReader() as reader:
-                    if meta.flavor == 1:
-                        k0, k1 = _split_range(meta.nrk, rank, mpi_size)
-                        for idx_k, ik in enumerate(range(k0, k1), start=1):
-                            g_off = int(kpt_offsets[ik])
-                            ng_out = int(ngk[ik])
-                            blk_bands = max(1, chunk_bytes // max(1, ng_out * 16))
-                            for b0, b1 in _real_wfng_band_blocks(meta.el[0, ik, :], blk_bands):
-                                wfc_c = reader.read_block(
-                                    wfc_specs[(ik, 0)], b0, b1,
-                                    nspinor=1, unfold_plan=unfold_plans[ik],
-                                )[:, 0, :, :]
-                                health.check_complex_block(wfc_c, ispin=0, ik=ik, b0=b0)
-                                wfc_r = _real_wfng_k(meta.el[0, ik, b0:b1], wfc_c)
-                                health.check_real_block(wfc_r, ik=ik, b0=b0)
-                                coeffs_ds[b0:b1, 0, g_off : g_off + ng_out, :] = wfc_r
-                            done_k = min(meta.nrk, idx_k * mpi_size)
-                            prog.update(done_k, force=(idx_k == (k1 - k0)))
-                    elif bytes_per_band_all_k <= chunk_bytes:
-                        blk_bands = max(1, chunk_bytes // max(1, bytes_per_band_all_k))
-                        round_band_cap = mpi_size * blk_bands
-                        n_rounds = max(1, (meta.mnband + round_band_cap - 1) // round_band_cap)
-                        k_order = [(step + rank) % meta.nrk for step in range(meta.nrk)]
-
-                        for rnd in range(n_rounds):
-                            slab_b0, slab_b1 = _split_range(meta.mnband, rnd, n_rounds)
-                            off_b0, off_b1 = _split_range(slab_b1 - slab_b0, rank, mpi_size)
-                            r_b0 = slab_b0 + off_b0
-                            r_b1 = slab_b0 + off_b1
-                            nb_cur = max(0, r_b1 - r_b0)
-                            if nb_cur > 0:
-                                buf = np.empty((nb_cur, nst, ngktot, 2), dtype=np.float64)
-                                _fill_band_slab(
-                                    buf,
-                                    b0=r_b0, b1=r_b1,
-                                    k_order=k_order,
-                                    kpt_offsets=kpt_offsets,
-                                    ngk=ngk,
-                                    nspin=meta.nspin,
-                                    nspinor=meta.nspinor,
-                                    unfold_plans=unfold_plans,
-                                    wfc_specs=wfc_specs,
-                                    reader=reader,
-                                    health=health,
-                                )
-                                # Independent MPI-IO avoids ROMIO's 1-aggregator-per-node collective
-                                # funnel (~1.5x faster on disjoint contiguous band slabs) and lets
-                                # empty ranks skip cleanly with zero collective deadlock risk.
-                                coeffs_ds[r_b0:r_b1, :, :, :] = buf
-                            prog.update(slab_b1, force=(rnd + 1 == n_rounds))
-                    else:
-                        b_start, b_end = _split_range(meta.mnband, rank, mpi_size)
-                        k_order = [(step + rank) % meta.nrk for step in range(meta.nrk)]
-                        for step_i, ik in enumerate(k_order, start=1):
-                            if b_end <= b_start:
-                                continue
-                            g_off = int(kpt_offsets[ik])
-                            ng_out = int(ngk[ik])
-                            plan_k = unfold_plans[ik]
-                            bytes_per_band_k = meta.nspinor * ng_out * 16
-                            blk_bands = max(1, chunk_bytes // max(1, bytes_per_band_k))
-                            if meta.nspin == 2:
-                                for ispin in (0, 1):
-                                    for r_b0 in range(b_start, b_end, blk_bands):
-                                        r_b1 = min(r_b0 + blk_bands, b_end)
-                                        blk = reader.read_block(
-                                            wfc_specs[(ik, ispin)], r_b0, r_b1,
-                                            nspinor=1, unfold_plan=plan_k,
-                                        )
-                                        health.check_complex_block(
-                                            blk[:, 0, :, :], ispin=ispin, ik=ik, b0=r_b0
-                                        )
-                                        coeffs_ds[r_b0:r_b1, ispin, g_off : g_off + ng_out, :] = blk[:, 0, :, :]
-                            else:
-                                for r_b0 in range(b_start, b_end, blk_bands):
-                                    r_b1 = min(r_b0 + blk_bands, b_end)
-                                    blk = reader.read_block(
-                                        wfc_specs[(ik, 0)], r_b0, r_b1,
-                                        nspinor=meta.nspinor, unfold_plan=plan_k,
-                                    )
-                                    health.check_complex_block(blk, ispin=0, ik=ik, b0=r_b0)
-                                    coeffs_ds[r_b0:r_b1, :, g_off : g_off + ng_out, :] = blk
-                            prog.update(step_i, force=(step_i == meta.nrk))
-
-            # Gather finiteness & norm diagnostics across all ranks BEFORE atomic commit.
-            local_rec = health.encode_record()
-            if comm is not None and mpi_size > 1:
-                gathered = np.stack(comm.allgather(local_rec), axis=0)
-            else:
-                gathered = local_rec[None, :]
-            global_max_norm_err = _HealthTracker.raise_if_unhealthy(
-                gathered, verify_norm=verify_norm
-            )
-
-            if comm is not None and mpi_size > 1:
-                comm.Barrier()
-
-            file_bytes = 0
-            if rank == 0:
-                os.replace(tmp_path_str, out_resolved)
-                file_bytes = int(out_resolved.stat().st_size)
-                if copy_schema:
-                    dst_schema = out_resolved.parent / "data-file-schema.xml"
-                    if not dst_schema.exists():
-                        shutil.copy2(meta.schema_path, dst_schema)
-            if comm is not None and mpi_size > 1:
-                file_bytes = int(comm.bcast(file_bytes, root=0))
-        except BaseException:
-            if rank == 0:
-                try:
-                    if os.path.lexists(tmp_path_str):
-                        os.unlink(tmp_path_str)
-                except OSError:
-                    pass
-            raise
-
-        elapsed_s = max(1.0e-9, time.monotonic() - t0)
-        throughput_gb_s = (file_bytes / 1.0e9) / elapsed_s
-        prog.summary(
-            out_path=out_resolved,
-            file_bytes=file_bytes,
-            elapsed_s=elapsed_s,
-            throughput_gb_s=throughput_gb_s,
-            max_norm_err=global_max_norm_err,
-            n_states=int(meta.mnband) * int(meta.nrk) * int(meta.nspin),
-        )
-
-    return ConvertResult(
-        out_path=str(out_resolved),
-        save_dir=meta.save_dir,
-        ng=header_ng,
-        ngktot=ngktot,
-        ngkmax=ngkmax,
-        coeffs_shape=coeffs_shape,
-        coeffs_bytes=coeffs_bytes,
-        file_bytes=file_bytes,
-        elapsed_s=elapsed_s,
-        throughput_gb_s=throughput_gb_s,
-        mpi_size=mpi_size,
-        used_mpio=use_mpio,
-        max_norm_err=global_max_norm_err,
-        metadata=meta,
-        backend=("h5py-mpio" if use_mpio else "h5py-serial"),
-        save_format=save_format,
-    )
-
-
-# ---------------------------------------------------------------------------
 # Main public entry point
 # ---------------------------------------------------------------------------
 
@@ -3849,7 +3078,6 @@ def qe_save_to_wfn_h5(
     require_charge_density: bool = True,
     backend: str = "auto",
     workers: int = 1,
-    mesh=None,
     comm=None,
     log_file: str | os.PathLike[str] | None = None,
     verbose: bool = True,
@@ -3874,12 +3102,11 @@ def qe_save_to_wfn_h5(
     verify_norm : if True, verify ``sum_G |c_{nk}(G)|^2 == 1`` and non-zero norms.
     copy_schema : if True, copy ``data-file-schema.xml`` alongside ``out_path`` when absent.
     require_charge_density : if True (default), preflight requires valid ``charge-density.{hdf5,dat}``.
-    backend : ``'auto'`` (default), ``'posix-direct'``, ``'slabio'``, ``'h5py-mpio'``, or ``'h5py-serial'``.
+    backend : ``'auto'`` (default) or ``'posix-direct'`` (single unified engine).
     workers : number of local ``multiprocessing`` workers for single-node parallel ``posix-direct``
         (default ``1``; set e.g. ``32`` to saturate Lustre ``O_DIRECT`` straight from LORRAX's
         ``.venv`` with zero MPI or JAX startup overhead!).
-    mesh : optional LORRAX JAX device mesh (implies ``backend='slabio'`` when ``backend='auto'``).
-    comm : optional ``mpi4py`` communicator for ``posix-direct`` / ``h5py-mpio``.
+    comm : optional ``mpi4py`` communicator for multi-node ``posix-direct``.
     log_file : optional path to append clean, non-``\\r`` timestamped progress lines.
     verbose : emit concise rank-0 progress output to stdout.
     """
@@ -3889,59 +3116,13 @@ def qe_save_to_wfn_h5(
     if int(workers) < 1:
         raise ValueError(f"workers must be >= 1, got {workers!r}.")
 
-    chosen, resolved_mesh = _resolve_backend(
-        backend,
-        workers=int(workers),
-        real_or_complex=real_or_complex,
-        mesh=mesh,
-        comm=comm,
-        verbose=verbose,
-    )
+    _resolve_backend(backend)
     out_resolved = Path(out_path).expanduser().resolve()
 
-    if chosen == "posix-direct":
-        return _convert_posix_direct(
-            save_dir,
-            out_resolved,
-            workers=int(workers),
-            kgrid=kgrid,
-            kshift=kshift,
-            nbnd=nbnd,
-            real_or_complex=real_or_complex,
-            symm_type=symm_type,
-            chunk_mb=chunk_mb,
-            verify_norm=verify_norm,
-            copy_schema=copy_schema,
-            require_charge_density=require_charge_density,
-            comm=comm,
-            log_file=log_file,
-            verbose=verbose,
-            t0=t0,
-        )
-
-    if chosen == "slabio":
-        return _convert_slabio(
-            save_dir,
-            out_resolved,
-            mesh=resolved_mesh,
-            kgrid=kgrid,
-            kshift=kshift,
-            nbnd=nbnd,
-            real_or_complex=real_or_complex,
-            symm_type=symm_type,
-            chunk_mb=chunk_mb,
-            verify_norm=verify_norm,
-            copy_schema=copy_schema,
-            require_charge_density=require_charge_density,
-            log_file=log_file,
-            verbose=verbose,
-            t0=t0,
-        )
-
-    return _convert_h5py(
+    return _convert_posix_direct(
         save_dir,
         out_resolved,
-        backend_name=chosen,
+        workers=int(workers),
         kgrid=kgrid,
         kshift=kshift,
         nbnd=nbnd,
@@ -3973,10 +3154,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=BACKENDS,
         default="auto",
-        help=(
-            "Write backend: auto (posix-direct on --workers>1 or mpi4py -> slabio -> "
-            "h5py-mpio -> h5py-serial), posix-direct, slabio, h5py-mpio, or h5py-serial."
-        ),
+        help="Write engine: auto or posix-direct (unified aligned HDF5 + O_DIRECT engine).",
     )
     p.add_argument(
         "--workers",

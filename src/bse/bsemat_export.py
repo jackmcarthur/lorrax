@@ -286,6 +286,8 @@ class _RestartQStreamer:
 class _DownfoldWProvider:
     """1-q provider for downfolded ``W_S(q)`` faces: in-memory when small, else ``RankLocalScratchFile``."""
 
+    _PJRT_STRIP_BYTES = 256 << 20
+
     def __init__(self, nk, mu_pad, mesh_xy, *, spill: bool):
         self.nk = int(nk)
         self.mu_pad = int(mu_pad)
@@ -308,17 +310,35 @@ class _DownfoldWProvider:
                 total_bytes=self.nk * self._record_bytes,
                 unlink_on_open=True,
             )
-            self._scratch.ensure_open()
+            self._scratch.ensure_open(record_err=True)
+            self._scratch.check_errors(agree=True, stage="bsemat.ws_scratch.open")
+
+    def _device_get_bounded(self, arr_2d) -> np.ndarray:
+        """Pull one process-local 2-D shard in <=256 MiB strips (PJRT pinned-pool cap)."""
+        nrows, ncols = int(arr_2d.shape[0]), int(arr_2d.shape[1])
+        row_bytes = max(1, ncols * 16)
+        if nrows * row_bytes <= self._PJRT_STRIP_BYTES:
+            return np.asarray(jax.device_get(arr_2d), dtype=np.complex128)
+        step = max(1, self._PJRT_STRIP_BYTES // row_bytes)
+        out = np.empty((nrows, ncols), dtype=np.complex128)
+        for r0 in range(0, nrows, step):
+            r1 = min(nrows, r0 + step)
+            out[r0:r1] = np.asarray(jax.device_get(arr_2d[r0:r1]), dtype=np.complex128)
+        return out
 
     def put(self, iq: int, tile_2d):
         if not self.spill:
             self._tiles[int(iq)] = tile_2d
             return
-        by_idx = {s.index: np.asarray(jax.device_get(s.data), dtype=np.complex128)
+        by_idx = {s.index: self._device_get_bounded(s.data)
                   for s in tile_2d.addressable_shards}
         packed = np.ascontiguousarray(np.stack([by_idx[idx] for _, idx in self._local_devs], axis=0))
         off = int(iq) * self._record_bytes
-        self._scratch.write_sync(packed, off, evict=True)
+        self._scratch.submit_write_segments(((off, packed, self._record_bytes),), evict=True)
+
+    def flush(self):
+        if self._scratch is not None:
+            self._scratch.flush(agree=True, stage="bsemat.ws_scratch.flush")
 
     def get(self, iq: int):
         if not self.spill:
@@ -326,7 +346,9 @@ class _DownfoldWProvider:
         from common.collectives import device_put_process_tiles
         off = int(iq) * self._record_bytes
         packed = np.empty(self._shard_shape, dtype=np.complex128)
-        self._scratch.read_sync(packed, off, dontneed=True)
+        self._scratch.read_sync(
+            packed, off, dontneed=True, agree=True, stage="bsemat.ws_scratch.read",
+        )
         return device_put_process_tiles(
             (self.mu_pad, self.mu_pad),
             self._face_sh,
@@ -700,7 +722,7 @@ def finite_q_legs(kpts, grid, exciton_Q):
     return qflag, (None if qflag == 0 else grid_index(kpts, grid)), v_rows
 
 
-def require_offgrid_zeta(restart, nk, exciton_Q, *, zeta_lattice):
+def require_offgrid_zeta(restart, nk, exciton_Q, *, zeta_lattice, mesh_xy=None):
     """``GATE bsemat_finite_q_offgrid``: the off-grid route (qflag 0) runs only on a full-zone ζ.
 
     ``zeta_lattice``: the deck's centroid lattice, ``off_box_lattice`` spelling.
@@ -720,9 +742,9 @@ def require_offgrid_zeta(restart, nk, exciton_Q, *, zeta_lattice):
     fix = ("fix: put Q on the restart grid (every N_i Q_i an integer: qflag 2), or rerun GW with "
            "full-zone zeta storage")
     from file_io.commit_state import agreed_path_exists
-    if not agreed_path_exists(path):
+    if not agreed_path_exists(path, mesh=mesh_xy):
         raise ValueError(f"GATE bsemat_finite_q_offgrid: {why}, and {path} is absent. {fix}")
-    with ZetaLoader(path, centroid_lattice=zeta_lattice) as zl:
+    with ZetaLoader(path, mesh=mesh_xy, centroid_lattice=zeta_lattice) as zl:
         layout, nq = str(zl.q_layout), int(zl.n_q_on_disk)
     if layout != "full_bz" or nq != int(nk):
         raise ValueError(f"GATE bsemat_finite_q_offgrid: {why}, and {path} stores {nq} of the grid's "
@@ -1315,7 +1337,7 @@ def gauge_map(psi, *, wfn_co, k_rows, bands_abs, centroid_rows, centroid_lattice
     route, as the parallel-transport links do. ``mesh_xy`` is the run's mesh.
     """
     from types import SimpleNamespace
-    from file_io.commit_state import open_h5_settled
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
     import distrib_la as dla
     from wfn_loader import WfnLoader
     from common.gvec_fft_box import build_sphere_box_index
@@ -1327,8 +1349,12 @@ def gauge_map(psi, *, wfn_co, k_rows, bands_abs, centroid_rows, centroid_lattice
     nb, ns, n_mu = int(psi.shape[1]), int(psi.shape[2]), int(rows.shape[0])
     nc = nb - nv
     k_rows = np.asarray(k_rows, dtype=np.int64)
-    with open_h5_settled(wfn_co, "r") as w:
-        el = np.asarray(w["mf_header/kpoints/el"][()], dtype=np.float64)
+
+    def _read_wfn_el():
+        with open_h5_settled(wfn_co, "r") as w:
+            return np.asarray(w["mf_header/kpoints/el"][()], dtype=np.float64)
+
+    el = rank0_read_payload(wfn_co, stage="bsemat.gauge_el", read=_read_wfn_el, mesh=mesh_xy)
     el = el.reshape(-1, el.shape[-2], el.shape[-1])[0]                 # (nk_wfn, mnband) Ry, spin 1
     nk_w, nb_file = el.shape
     b_lo, b_hi = max(0, int(bands_abs[0]) - guard), min(nb_file, int(bands_abs[-1]) + 1 + guard)
@@ -1542,6 +1568,7 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
                     w_provider.put(iq, index0_face(W_S_1q))
                     del W_S_1q, ops_1q, T_x_1q, T_y_1q
                 del W_p_1q, V_p_1q
+            w_provider.flush()
         except BaseException:
             w_provider.close()
             raise
@@ -1957,6 +1984,7 @@ def _write_direct_and_exchange_1q(
 
     scratch = None
     stage_buf = None
+    _PJRT_ROW_STRIP_BYTES = 256 << 20
     if use_scratch:
         from file_io._rank_local_scratch import RankLocalScratchFile
         scratch = RankLocalScratchFile(
@@ -1965,7 +1993,8 @@ def _write_direct_and_exchange_1q(
             total_bytes=nk * nk * pair_rec_bytes,
             unlink_on_open=True,
         )
-        scratch.ensure_open()
+        scratch.ensure_open(record_err=True)
+        scratch.check_errors(agree=True, stage="bsemat.direct_scratch.open")
     else:
         stage_buf = np.empty((nk, nk, *pair_rec_shape), dtype=np.float64)
 
@@ -2002,17 +2031,26 @@ def _write_direct_and_exchange_1q(
                         for s in b_b.addressable_shards}
             del h_b, w_b, b_b
 
-            for bi, (k_i, kp_i, _, _) in enumerate(sub):
-                rec = np.empty(pair_rec_shape, dtype=np.float64)
-                for di in range(n_local):
-                    rec[0, di] = h_shards[di][bi]
-                    rec[1, di] = w_shards[di][bi]
-                    rec[2, di] = b_shards[di][bi]
-                if use_scratch:
+            if use_scratch:
+                # Batch the chunk's (offset, rec, nbytes) segments into ONE async
+                # SerialLane submission with evict=False (eliminates nk^2 blocking
+                # sync_file_range stalls; trailing eviction runs on flush()).
+                segs = []
+                for bi, (k_i, kp_i, _, _) in enumerate(sub):
+                    rec = np.empty(pair_rec_shape, dtype=np.float64)
+                    for di in range(n_local):
+                        rec[0, di] = h_shards[di][bi]
+                        rec[1, di] = w_shards[di][bi]
+                        rec[2, di] = b_shards[di][bi]
                     off = (kp_i * nk + k_i) * pair_rec_bytes
-                    scratch.write_sync(rec, off, evict=True)
-                else:
-                    stage_buf[kp_i, k_i] = rec
+                    segs.append((off, rec, pair_rec_bytes))
+                scratch.submit_write_segments(segs, evict=False)
+            else:
+                for bi, (k_i, kp_i, _, _) in enumerate(sub):
+                    for di in range(n_local):
+                        stage_buf[kp_i, k_i, 0, di] = h_shards[di][bi]
+                        stage_buf[kp_i, k_i, 1, di] = w_shards[di][bi]
+                        stage_buf[kp_i, k_i, 2, di] = b_shards[di][bi]
         del W_iq_3d
 
     try:
@@ -2034,27 +2072,38 @@ def _write_direct_and_exchange_1q(
                         _run_q_pairs(W_iq, pairs_by_q[iq])
                         del W_iq
                     del W_p_1q
+        if scratch is not None:
+            scratch.flush(agree=True, stage="bsemat.direct_scratch.flush")
 
         with SlabIO(out_path, mode="a", mesh=mesh_xy) as io:
             F.register_matrices(io, shape)
             row_bytes = nk * pair_rec_bytes
             row_scratch_buf = np.empty((nk, *pair_rec_shape), dtype=np.float64) if use_scratch else None
+            # Keep every single device_put_process_tiles transfer <= 256 MiB/rank (PJRT pinned-pool cap).
+            one_k_mat_bytes = max(1, (pair_rec_bytes // 3) // max(n_local, 1))
+            k_put_step = max(1, min(nk, _PJRT_ROW_STRIP_BYTES // one_k_mat_bytes))
             for jp in range(nk):
                 if use_scratch:
                     off = jp * row_bytes
-                    scratch.read_sync(row_scratch_buf, off, dontneed=True)
+                    scratch.read_sync(
+                        row_scratch_buf, off, dontneed=True, agree=True,
+                        stage="bsemat.direct_scratch.read",
+                    )
                     row_host = row_scratch_buf
                 else:
                     row_host = stage_buf[jp]
                 for m in range(3):
-                    arr = device_put_process_tiles(
-                        row_global_shape,
-                        direct_out_sh,
-                        lambda idx, _m=m, _rh=row_host: _rh[:, _m, idx_to_pos[idx]][None],
-                    )
-                    with timing.section("write"):
-                        io.write_slab(F.MATRICES[m], arr, offset=(jp, 0, 0, 0, 0, 0, 0))
-                    del arr
+                    for k0 in range(0, nk, k_put_step):
+                        k1 = min(nk, k0 + k_put_step)
+                        chunk_shape = (1, k1 - k0, n2_pad, n2_pad, n1_pad, n1_pad, 2)
+                        arr = device_put_process_tiles(
+                            chunk_shape,
+                            direct_out_sh,
+                            lambda idx, _m=m, _rh=row_host, _k0=k0, _k1=k1: _rh[_k0:_k1, _m, idx_to_pos[idx]][None],
+                        )
+                        with timing.section("write"):
+                            io.write_slab(F.MATRICES[m], arr, offset=(jp, k0, 0, 0, 0, 0, 0))
+                        del arr
                 index = device_put_process_local(np.asarray(jp, np.int32), r_sh)
                 with timing.section("exchange"):
                     arr_x = exchange_exe(T_cv, Ccv, index)
@@ -2209,7 +2258,8 @@ def run_bsemat_exports(*, input_file, wfn_co, n_val, n_cond, outputs, rcond=A.RC
     finally:
         if ctx.get("streamer") is not None:
             ctx["streamer"].close()
-        ctx["wfn"].close()
+        if ctx.get("wfn") is not None:
+            ctx["wfn"].close()
     return summaries
 
 
@@ -2253,6 +2303,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     from ffi import _services
     _services.ensure_on_path()
     from wfn_loader import WfnLoader
+    from file_io.commit_state import rank0_read_payload
     from file_io.restart_bundle import (_find_restart_file, read_metadata,
                                         refuse_mpa_static_w)
     from file_io.centroids import read_centroid_table
@@ -2260,19 +2311,27 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     from .bse_loading import load_bse_data_from_restart_sharded
 
     _stage("restart_load")
-    restart = _find_restart_file(input_file)
-    refuse_mpa_static_w(restart)                         # GATE bse_mpa_w0
     params = _deck_params(input_file)
-    export_w0_provenance(restart, params)       # GATE bsemat_ladder_w0, GATE w0_series
     sys_dim = int(params.get("sys_dim", 3))
     if sys_dim == 3 and str(params.get("mc_average_vcoul_body", "false")).lower() in ("true", "1", "yes"):
         raise ValueError("GATE bsemat_point_head: mc_average_vcoul_body = true puts a cell "
                          "average in V's head slot at every q; the split needs the point "
                          "v(q+G1) that BerkeleyGW's kernel uses. fix: a deck with it false.")
+
+    def _read_restart_header_and_validate():
+        restart = _find_restart_file(input_file)
+        refuse_mpa_static_w(restart)                     # GATE bse_mpa_w0
+        export_w0_provenance(restart, params)            # GATE bsemat_ladder_w0, GATE w0_series
+        hdr = read_metadata(restart)
+        return restart, hdr
+
+    restart, header = rank0_read_payload(
+        input_file, stage="bsemat.restart_meta", read=_read_restart_header_and_validate, mesh=mesh_xy,
+    )
     wfn_path = params["wfn_file"] if os.path.isabs(params["wfn_file"]) else os.path.join(
         os.path.dirname(os.path.abspath(input_file)), params["wfn_file"])
     from vcoul import CoulombGeometry
-    with WfnLoader(wfn_path) as wfn:
+    with WfnLoader(wfn_path, mesh=mesh_xy) as wfn:
         sym = wfn.symmetry()
         wfn_fft_grid = tuple(int(x) for x in wfn.fft_grid)
         bvec = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
@@ -2281,7 +2340,6 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
             wfn_fp_live = str(_bm_wfn_fp(wfn))
         except Exception:
             wfn_fp_live = ""
-    header = read_metadata(restart)
     # P0-16a: Validate restart bundle's stamped coulomb_policy (not just deck params!).
     _r_cp = header.get("coulomb_policy")
     if isinstance(_r_cp, dict):
@@ -2307,8 +2365,12 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     centroids_path = (params["centroids_file"] if os.path.isabs(params["centroids_file"])
                       else os.path.join(os.path.dirname(os.path.abspath(input_file)),
                                         params["centroids_file"]))
-    _, cent_rows, cent_lattice, _ = read_centroid_table(
-        centroids_path, wfn_fft_grid)
+    _, cent_rows, cent_lattice, _ = rank0_read_payload(
+        centroids_path,
+        stage="bsemat.centroids_table",
+        read=lambda: read_centroid_table(centroids_path, wfn_fft_grid),
+        mesh=mesh_xy,
+    )
     zeta_lattice = off_box_lattice(cent_lattice, wfn_fft_grid)
 
     # ── 1. wavefunctions + V_q0 only (W_q and V_q_full streamed 1-q at a time) ─
@@ -2327,7 +2389,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
             input_file=input_file, wfn_co=wfn_co, n_val=n_val, n_cond=n_cond,
             rcond=rcond, bgw_eps=bgw_eps, use_gauge_map=use_gauge_map,
             mesh_xy=mesh_xy, exciton_Q=exciton_Q, wfnq_co=wfnq_co,
-            restart=restart, params=params, sys_dim=sys_dim, wfn=wfn, sym=sym,
+            restart=restart, params=params, sys_dim=sys_dim, wfn=None, sym=sym,
             wfn_fft_grid=wfn_fft_grid, bvec=bvec, wfn_fp_live=wfn_fp_live,
             header=header, centroids_path=centroids_path, cent_rows=cent_rows,
             cent_lattice=cent_lattice, zeta_lattice=zeta_lattice, data=data,
@@ -2344,7 +2406,8 @@ def _export_context_body(
     wfn_fft_grid, bvec, wfn_fp_live, header, centroids_path, cent_rows,
     cent_lattice, zeta_lattice, data, grid, nk, n_rmu, n_rmu_pad, streamer,
 ):
-    from file_io.commit_state import open_h5_settled
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.restart_bundle import _pack_qirr_tables, _unpack_qirr_tables
     from vcoul import lr_channels as vc_lr_channels
     from symmetry_maps import read_tables
     from file_io import bgw_bsemat as F
@@ -2359,8 +2422,70 @@ def _export_context_body(
         raise ValueError("GATE bsemat_k_order: SymMaps' k rows are not the bundle's flat fft order")
 
     _stage("wfn_co_read")
-    # BerkeleyGW's coarse k list and its map onto the bundle's k rows.
-    kpts, kgrid_w, bdot, celvol = F.read_wfn_k_list(wfn_co)
+    # Single rank-0 metadata open for WFN_co, optional WFNq_co, restart W0 tables,
+    # optional bgw_eps, and sibling zeta_q.h5 provenance (zero P-rank Lustre MDS storms).
+    zeta_path = os.path.join(os.path.dirname(restart), "zeta_q.h5")
+
+    def _read_coarse_and_eps_meta():
+        kpts_, kgrid_w_, bdot_, celvol_ = F.read_wfn_k_list(wfn_co)
+        with open_h5_settled(wfn_co, "r") as w:
+            mnb = int(w["mf_header/kpoints/mnband"][()])
+            el_raw = np.asarray(w["mf_header/kpoints/el"][()])
+            ecutwfc_ = float(w["mf_header/kpoints/ecutwfc"][()])
+            mtrx_ = np.asarray(w["mf_header/symmetry/mtrx"][()])[:int(w["mf_header/symmetry/ntran"][()])]
+        kv_q = F.read_wfn_k_list(wfnq_co)[0] if wfnq_co else None
+        with open_h5_settled(restart, "r") as f:
+            tbl_packed = _pack_qirr_tables(read_tables(f, "W0_qmunu"))
+        q_wedge_bgw = None
+        if bgw_eps:
+            with open_h5_settled(bgw_eps, "r") as e:
+                q_wedge_bgw = np.asarray(e["eps_header/qpoints/qpts"][()], dtype=np.float64)
+                if "mf_header/crystal/bdot" in e:
+                    _e_bdot = np.asarray(e["mf_header/crystal/bdot"][()], dtype=np.float64)
+                    if not np.allclose(_e_bdot, np.asarray(bdot_, dtype=np.float64), rtol=1e-5, atol=1e-5):
+                        raise ValueError(
+                            f"GATE bsemat_bgw_eps_provenance: {bgw_eps} reciprocal metric bdot "
+                            f"disagrees with {wfn_co}; point --bgw-eps at the matching epsmat.h5."
+                        )
+                if "mf_header/kpoints/kgrid" in e:
+                    _e_kg = tuple(int(x) for x in np.asarray(e["mf_header/kpoints/kgrid"][()]).reshape(-1)[:3])
+                    if _e_kg != tuple(int(x) for x in grid):
+                        raise ValueError(
+                            f"GATE bsemat_bgw_eps_provenance: {bgw_eps} kgrid={_e_kg} disagrees "
+                            f"with bundle kgrid={tuple(int(x) for x in grid)}."
+                        )
+        from file_io.restart_bundle import read_isdf_header as _read_bm_zhdr
+        from file_io.wfn_basis import centroid_table_md5 as _bm_cent_md5
+        _bm_zhdr = _read_bm_zhdr(zeta_path, centroid_lattice=zeta_lattice)
+        _z_c_md5 = _bm_cent_md5(np.asarray(_bm_zhdr.r_mu_fft_idx, dtype=np.int32), cent_lattice, wfn_fft_grid)
+        _d_c_md5 = _bm_cent_md5(cent_rows, cent_lattice, wfn_fft_grid)
+        if _z_c_md5 != _d_c_md5:
+            raise ValueError(
+                f"GATE bsemat_zeta_provenance: {zeta_path} centroids md5={_z_c_md5!r} "
+                f"disagrees with deck centroids_file {centroids_path!r} md5={_d_c_md5!r}."
+            )
+        if wfn_fp_live and getattr(_bm_zhdr, "fit_provenance", None):
+            import json as _bm_json
+            try:
+                _bm_zp = _bm_json.loads(str(_bm_zhdr.fit_provenance))
+                _bm_zfp = _bm_zp.get("wfn_fingerprint") if isinstance(_bm_zp, dict) else None
+            except Exception:
+                _bm_zfp = None
+            if _bm_zfp and str(_bm_zfp) != wfn_fp_live:
+                raise ValueError(
+                    f"GATE bsemat_zeta_provenance: {zeta_path} wfn_fingerprint={_bm_zfp!r} "
+                    f"disagrees with deck WFN fingerprint {wfn_fp_live!r}."
+                )
+        return {
+            "kpts": kpts_, "kgrid_w": kgrid_w_, "bdot": bdot_, "celvol": celvol_,
+            "mnb": mnb, "el_raw": el_raw, "ecutwfc": ecutwfc_, "mtrx": mtrx_,
+            "kv_q": kv_q, "tbl_packed": tbl_packed, "q_wedge_bgw": q_wedge_bgw,
+        }
+
+    cmeta = rank0_read_payload(
+        wfn_co, stage="bsemat.wfn_co_and_eps_meta", read=_read_coarse_and_eps_meta, mesh=mesh_xy,
+    )
+    kpts, kgrid_w, bdot, celvol = cmeta["kpts"], cmeta["kgrid_w"], cmeta["bdot"], cmeta["celvol"]
     if len(kpts) != nk:
         raise ValueError(f"GATE bsemat_full_grid: {wfn_co} has {len(kpts)} k, the bundle {nk}; "
                          "want an explicit full-grid WFN_co (no_symmetries_coarse_grid).")
@@ -2374,46 +2499,27 @@ def _export_context_body(
                             if qflag == 0 else "on the restart grid, where WFNq_co is not read; "
                             "fix: drop --wfnq-co"))
     if qflag == 0:                                       # GATE bsemat_finite_q_offgrid
-        require_offgrid_zeta(restart, nk, exciton_Q, zeta_lattice=zeta_lattice)
+        require_offgrid_zeta(restart, nk, exciton_Q, zeta_lattice=zeta_lattice, mesh_xy=mesh_xy)
     if c_rows is not None and len(set(c_rows.tolist())) != nk:
         raise ValueError("GATE bsemat_k_bijection: WFN_co k points do not cover the grid once")
     wfn_v = wfnq_co if qflag == 0 else wfn_co            # the file whose gauge the hole leg takes
-    kv = F.read_wfn_k_list(wfn_v)[0] if qflag == 0 else kpts
+    kv = cmeta["kv_q"] if qflag == 0 else kpts
     kv_rows = grid_index(kv, grid)
     if len(kv) != nk or len(set(kv_rows.tolist())) != nk:
         raise ValueError(f"GATE bsemat_k_bijection: {wfn_v} k points do not cover the grid once")
     row_of = np.empty(nk, np.int64)
     row_of[kv_rows] = np.arange(nk)                      # flat grid index -> row of wfn_v
-    with open_h5_settled(wfn_co, "r") as w:
-        el_all = np.asarray(w["mf_header/kpoints/el"][()]).reshape(-1, nk, int(w["mf_header/kpoints/mnband"][()]))[0]
-        ecutwfc = float(w["mf_header/kpoints/ecutwfc"][()])
+    el_all = cmeta["el_raw"].reshape(-1, nk, int(cmeta["mnb"]))[0]
+    ecutwfc = float(cmeta["ecutwfc"])
 
     _stage("head_columns")
     # ── 2. head momenta and ζ columns ─────────────────────────────────────
-    with open_h5_settled(restart, "r") as f:
-        tables = read_tables(f, "W0_qmunu")
-    with open_h5_settled(wfn_co, "r") as w:
-        mtrx = np.asarray(w["mf_header/symmetry/mtrx"][()])[:int(w["mf_header/symmetry/ntran"][()])]
+    tables = _unpack_qirr_tables(cmeta["tbl_packed"])
+    mtrx = cmeta["mtrx"]
     from symmetry_maps import bgw_integer_q_to_fractional
     q_full_L = bgw_integer_q_to_fractional(fft_int, grid)
     if bgw_eps:
-        with open_h5_settled(bgw_eps, "r") as e:
-            q_wedge = np.asarray(e["eps_header/qpoints/qpts"][()], dtype=np.float64)
-            # P0-16a: Verify bgw_eps crystal/kgrid header matches WFN_co when present.
-            if "mf_header/crystal/bdot" in e:
-                _e_bdot = np.asarray(e["mf_header/crystal/bdot"][()], dtype=np.float64)
-                if not np.allclose(_e_bdot, np.asarray(bdot, dtype=np.float64), rtol=1e-5, atol=1e-5):
-                    raise ValueError(
-                        f"GATE bsemat_bgw_eps_provenance: {bgw_eps} reciprocal metric bdot "
-                        f"disagrees with {wfn_co}; point --bgw-eps at the matching epsmat.h5."
-                    )
-            if "mf_header/kpoints/kgrid" in e:
-                _e_kg = tuple(int(x) for x in np.asarray(e["mf_header/kpoints/kgrid"][()]).reshape(-1)[:3])
-                if _e_kg != tuple(int(x) for x in grid):
-                    raise ValueError(
-                        f"GATE bsemat_bgw_eps_provenance: {bgw_eps} kgrid={_e_kg} disagrees "
-                        f"with bundle kgrid={tuple(int(x) for x in grid)}."
-                    )
+        q_wedge = cmeta["q_wedge_bgw"]
         q_src = f"BerkeleyGW eps q list ({bgw_eps})"
     else:
         # The restart wedge may use authenticated antiunitary operations that
@@ -2440,30 +2546,6 @@ def _export_context_body(
             iq_pair[i, j] = iq
     key_pair = np.array([[key_of[(int(iq_pair[i, j]), tuple(int(v) for v in np.rint(
         K[i, j] - q_full_L[iq_pair[i, j]]).astype(np.int64)))] for j in range(nk)] for i in range(nk)])
-    zeta_path = os.path.join(os.path.dirname(restart), "zeta_q.h5")
-    # P0-16a: Authenticate sibling zeta_q.h5 centroids MD5 & WFN fingerprint before reading head columns.
-    from file_io.restart_bundle import read_isdf_header as _read_bm_zhdr
-    from file_io.wfn_basis import centroid_table_md5 as _bm_cent_md5
-    _bm_zhdr = _read_bm_zhdr(zeta_path, centroid_lattice=zeta_lattice)
-    _z_c_md5 = _bm_cent_md5(np.asarray(_bm_zhdr.r_mu_fft_idx, dtype=np.int32), cent_lattice, wfn_fft_grid)
-    _d_c_md5 = _bm_cent_md5(cent_rows, cent_lattice, wfn_fft_grid)
-    if _z_c_md5 != _d_c_md5:
-        raise ValueError(
-            f"GATE bsemat_zeta_provenance: {zeta_path} centroids md5={_z_c_md5!r} "
-            f"disagrees with deck centroids_file {centroids_path!r} md5={_d_c_md5!r}."
-        )
-    if wfn_fp_live and getattr(_bm_zhdr, "fit_provenance", None):
-        import json as _bm_json
-        try:
-            _bm_zp = _bm_json.loads(str(_bm_zhdr.fit_provenance))
-            _bm_zfp = _bm_zp.get("wfn_fingerprint") if isinstance(_bm_zp, dict) else None
-        except Exception:
-            _bm_zfp = None
-        if _bm_zfp and str(_bm_zfp) != wfn_fp_live:
-            raise ValueError(
-                f"GATE bsemat_zeta_provenance: {zeta_path} wfn_fingerprint={_bm_zfp!r} "
-                f"disagrees with deck WFN fingerprint {wfn_fp_live!r}."
-            )
     z_keys, _, omega, parent_cols = head_columns(
         keys, zeta_path=zeta_path, zeta_lattice=zeta_lattice,
         tables=tables, sym=sym, grid=grid, n_rmu=n_rmu,
@@ -2576,7 +2658,7 @@ def _q0_dipole_rows(ctx, q0_vector, W_flat):
     (``ctx['q0_dipole']``). ``q0_vector`` (crystal) or ``None`` for the
     ``eps0mat.h5`` beside ``bgw_eps``.
     """
-    from file_io.commit_state import open_h5_settled
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
     from common.collectives import device_put_process_local
     restart, sys_dim, bgw_eps, bvec = ctx["restart"], ctx["sys_dim"], ctx["bgw_eps"], ctx["bvec"]
     n_rmu, n_rmu_pad, omega, mesh_xy = ctx["n_rmu"], ctx["n_rmu_pad"], ctx["omega"], ctx["mesh_xy"]
@@ -2587,22 +2669,29 @@ def _q0_dipole_rows(ctx, q0_vector, W_flat):
         raise ValueError("GATE bsemat_q0_body_dim: the dipole q0 body term is O(q0) in a slab "
                          "(BerkeleyGW's own body moves 8e-8); fix: --q0-body head-less.")
     names = ("head_wing_L", "head_wing_R", "S_cart_head", "S_cart_head_direct")
-    with open_h5_settled(restart, "r") as f:
-        miss = [n for n in names if n not in f]
-        if miss:
-            raise ValueError(f"GATE bsemat_q0_wings_source: {restart} lacks {miss}; the dipole "
-                             "q0 body needs the GW bundle's stored q -> 0 wings. fix: rerun GW "
-                             "with wing storage, or --q0-body head-less.")
-        wing_shapes = [tuple(f[n].shape) for n in names[:2]]
-        S_eff, S_d = (np.asarray(f[n][()]) for n in names[2:])
-    if q0_vector is None:
-        eps0 = os.path.join(os.path.dirname(os.path.abspath(bgw_eps)), "eps0mat.h5") if bgw_eps else None
-        from file_io.commit_state import agreed_path_exists
-        if not eps0 or not agreed_path_exists(eps0):
-            raise ValueError("GATE bsemat_q0_vector: the dipole q0 body is direction dependent; "
-                             "give --q0-vector (crystal) or an eps0mat.h5 beside --bgw-eps.")
-        with open_h5_settled(eps0, "r") as e:
-            q0_vector = np.asarray(e["eps_header/qpoints/qpts"][()], np.float64)[0]
+
+    def _read_q0_wings_meta():
+        with open_h5_settled(restart, "r") as f:
+            miss = [n for n in names if n not in f]
+            if miss:
+                raise ValueError(f"GATE bsemat_q0_wings_source: {restart} lacks {miss}; the dipole "
+                                 "q0 body needs the GW bundle's stored q -> 0 wings. fix: rerun GW "
+                                 "with wing storage, or --q0-body head-less.")
+            w_shapes = [tuple(f[n].shape) for n in names[:2]]
+            s_eff, s_d = (np.asarray(f[n][()]) for n in names[2:])
+        q0_v = q0_vector
+        if q0_v is None:
+            eps0 = os.path.join(os.path.dirname(os.path.abspath(bgw_eps)), "eps0mat.h5") if bgw_eps else None
+            if not eps0 or not os.path.exists(eps0):
+                raise ValueError("GATE bsemat_q0_vector: the dipole q0 body is direction dependent; "
+                                 "give --q0-vector (crystal) or an eps0mat.h5 beside --bgw-eps.")
+            with open_h5_settled(eps0, "r") as e:
+                q0_v = np.asarray(e["eps_header/qpoints/qpts"][()], np.float64)[0]
+        return w_shapes, s_eff, s_d, np.asarray(q0_v, np.float64)
+
+    wing_shapes, S_eff, S_d, q0_vector = rank0_read_payload(
+        restart, stage="bsemat.q0_wings_meta", read=_read_q0_wings_meta, mesh=mesh_xy,
+    )
     q0_cart = np.asarray(q0_vector, np.float64) @ bvec
     if wing_shapes != [(3,n_rmu),(n_rmu,3)]:
         raise ValueError(f"GATE bsemat_q0_wing_fold: wings {wing_shapes}, bundle has {n_rmu} mu")
@@ -2759,51 +2848,77 @@ def _write_output(ctx, out, *, release):
                 vim = float(jnp.linalg.norm(Vbar.imag) / jnp.linalg.norm(Vbar))
                 Ccv, T_cv = _exchange_tcv_summa(p2y, p1y, Vbar, mesh_xy)
 
-            # ── 5. rows ───────────────────────────────────────────────────────
+            # ── 5. rows (atomic staging: .tmp -> SlabIO -> os.replace) ────────
+            from common.collectives import _reserve_staging_path, rank0_transaction
+            from file_io.commit_state import rank0_read_payload
+
             n1b = n2b = n_val + n_cond
             if not extended:
                 n1b, n2b = n_val, n_cond
             _, exchange_row = _row_programs(mesh_xy)
-            with timing.section("write"):
-                if jax.process_index() == 0:
-                    F.create_bsemat_file(
-                        out_path, wfn_file=ctx["wfn_co"], kpts=ctx["kpts"], kgrid=ctx["kgrid_w"],
-                        nvb=n_val, ncb=n_cond, extended=extended,
-                        icutv=F.ICUTV_OF_SYS_DIM[ctx["sys_dim"]], ecuts=ctx["ecutwfc"],
-                        ecutg=ctx["ecutwfc"], efermi=ctx["efermi"], nspinor=ctx["nspinor"],
-                        qflag=ctx["qflag"], exciton_Q_shift=-ctx["exciton_Q"])
-                shape = F.matrix_shape(nk, n1b, n2b)
-                _barrier()
-            t_rows = time.time()
-            from lxkit import memory
-            from runtime.aot_memory import compiled_price
-            from common.gpu_utils import device_budget_bytes
-            device_budget_bytes()
-            r_sh = NamedSharding(mesh_xy, P())
-            index0 = device_put_process_local(np.asarray(0, np.int32), r_sh)
-            row_cache = ctx.setdefault("_row_exe_cache", {})
-            def admit_row(program, operands, label):
-                sig = (label, tuple((a.shape, a.dtype, a.sharding) for a in operands), float(omega))
-                hit = row_cache.get(sig)
-                if hit is None:
-                    executable = program.lower(*operands, index0, omega=omega).compile()
-                    quote = compiled_price(compiled=executable, ranks=int(mesh_xy.size), face=True, source=label)
-                    row_cache[sig] = (executable, quote)
-                else:
-                    executable, quote = hit
-                memory.admit(label, (("band-face row", quote),), memory.room(bucketed=False))
-                return executable
-            exchange_exe = admit_row(exchange_row, (T_cv, Ccv), "bsemat exchange row")
-            fro = _write_direct_and_exchange_1q(
-                out_path=out_path, shape=shape, nk=nk, n1_pad=n1_pad, n2_pad=n2_pad,
-                mu_pad=mu_eff_pad, omega=omega, mesh_xy=mesh_xy,
-                p1y=p1y, p2y=p2y, iq_pair=ctx["iq_pair"], key_pair=ctx["key_pair"],
-                lam_pair=ctx["lam_pair"], z_keys=z_keys, y_keys=y_keys, W11=ctx["W11"],
-                streamer=streamer, w_provider=w_provider,
-                q0_update_operands=(None if w_provider is not None else q0_update_ops),
-                T_cv=T_cv, Ccv=Ccv, exchange_exe=exchange_exe,
+            shape = F.matrix_shape(nk, n1b, n2b)
+
+            def _reserve_bsemat_tmp():
+                os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+                return _reserve_staging_path(out_path)
+
+            tmp_out_path = rank0_read_payload(
+                out_path, stage="bsemat.reserve_tmp", read=_reserve_bsemat_tmp, mesh=mesh_xy,
             )
-            t_end = time.time()
+            try:
+                with timing.section("write"):
+                    def _create_skeleton():
+                        F.create_bsemat_file(
+                            tmp_out_path, wfn_file=ctx["wfn_co"], kpts=ctx["kpts"], kgrid=ctx["kgrid_w"],
+                            nvb=n_val, ncb=n_cond, extended=extended,
+                            icutv=F.ICUTV_OF_SYS_DIM[ctx["sys_dim"]], ecuts=ctx["ecutwfc"],
+                            ecutg=ctx["ecutwfc"], efermi=ctx["efermi"], nspinor=ctx["nspinor"],
+                            qflag=ctx["qflag"], exciton_Q_shift=-ctx["exciton_Q"])
+
+                    rank0_transaction(tmp_out_path, stage="bsemat.skeleton", write=_create_skeleton)
+                t_rows = time.time()
+                from lxkit import memory
+                from runtime.aot_memory import compiled_price
+                from common.gpu_utils import device_budget_bytes
+                device_budget_bytes()
+                r_sh = NamedSharding(mesh_xy, P())
+                index0 = device_put_process_local(np.asarray(0, np.int32), r_sh)
+                row_cache = ctx.setdefault("_row_exe_cache", {})
+                def admit_row(program, operands, label):
+                    sig = (label, tuple((a.shape, a.dtype, a.sharding) for a in operands), float(omega))
+                    hit = row_cache.get(sig)
+                    if hit is None:
+                        executable = program.lower(*operands, index0, omega=omega).compile()
+                        quote = compiled_price(compiled=executable, ranks=int(mesh_xy.size), face=True, source=label)
+                        row_cache[sig] = (executable, quote)
+                    else:
+                        executable, quote = hit
+                    memory.admit(label, (("band-face row", quote),), memory.room(bucketed=False))
+                    return executable
+                exchange_exe = admit_row(exchange_row, (T_cv, Ccv), "bsemat exchange row")
+                fro = _write_direct_and_exchange_1q(
+                    out_path=tmp_out_path, shape=shape, nk=nk, n1_pad=n1_pad, n2_pad=n2_pad,
+                    mu_pad=mu_eff_pad, omega=omega, mesh_xy=mesh_xy,
+                    p1y=p1y, p2y=p2y, iq_pair=ctx["iq_pair"], key_pair=ctx["key_pair"],
+                    lam_pair=ctx["lam_pair"], z_keys=z_keys, y_keys=y_keys, W11=ctx["W11"],
+                    streamer=streamer, w_provider=w_provider,
+                    q0_update_operands=(None if w_provider is not None else q0_update_ops),
+                    T_cv=T_cv, Ccv=Ccv, exchange_exe=exchange_exe,
+                )
+                with timing.section("write"):
+                    rank0_transaction(
+                        out_path, stage="bsemat.commit",
+                        write=lambda: os.replace(tmp_out_path, out_path),
+                    )
+                t_end = time.time()
+            except BaseException:
+                if jax.process_index() == 0:
+                    try:
+                        if os.path.lexists(tmp_out_path):
+                            os.unlink(tmp_out_path)
+                    except OSError as cleanup_exc:
+                        log.debug(f"bsemat staging cleanup ignored for {tmp_out_path}: {cleanup_exc}")
+                raise
             names = ("Head", "Wing", "Body", "X   ")
             for nm, v in zip(names, np.sqrt(fro)):
                 _log(f" - {nm} : {v:21.12E}")
