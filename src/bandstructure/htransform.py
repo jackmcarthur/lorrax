@@ -292,7 +292,7 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     summary_lines: list[str] = []
     emit_rows = lambda rows: summary_lines.extend(kv_block_lines(rows))
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
-    nk, nb_fit = int(ctilde.shape[0]), int(ctilde.shape[1])
+    nk, nb_fit = int(np.prod(kgrid)), int(ctilde.shape[1])
     band_start = int(result["band_start"])
     # Electrons in the window: the count, less (2 / nspinor) per band below.
     nelec = float(wfn.num_electrons) - (2 // int(wfn.nspinor)) * band_start
@@ -436,9 +436,12 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
 
     if moments_grid:
         grid = tuple(int(v) for v in moments_grid)
+        _ibz_u = getattr(B_at_mu, "ibz_unfold", None)
         fH_R, f_params, _, _ = build_fH_R(
-            ctilde, enk_sigma, kgrid, mesh, a_band_index=a_band)
-        builders = partial(_operator_R_batch, ops[:3], wfn_ctilde, kgrid, mesh)
+            ctilde, enk_sigma, kgrid, mesh, a_band_index=a_band,
+            ibz_unfold=_ibz_u)
+        builders = partial(_operator_R_batch, ops[:3], wfn_ctilde, kgrid, mesh,
+                           ibz_unfold=_ibz_u)
         E, D, residual = grid_moments(
             fH_R, f_params, builders, kgrid, grid, n_return_bands, mesh,
             B_at_mu=B_at_mu, ctilde=ctilde, log_fn=report.legacy_print,
@@ -940,6 +943,8 @@ def main(argv=None):
                 basis_path=_basis_cache,
                 need_backmap=bool(_fine_enabled or _qp_rotations_path),
                 compact_ctilde=(_qp_rotations_path is None),
+                decouple_galerkin_nodes="auto",
+                k_storage="ibz",
                 progress_fn=report.progress)
         B_at_mu = basis.basis_at_nodes
         ctilde, enk_sigma, qp_corrected_band_range, _qp_s = _apply_qp_rotations(

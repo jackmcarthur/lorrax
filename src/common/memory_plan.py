@@ -2213,6 +2213,9 @@ def build_htransform_memory_plan(
     kgrid_coarse: tuple[int, int, int] | None = None,
     kgrid_fine: tuple[int, int, int] | None = None,
     q_chunk: int = 0,
+    nk_ibz: int | None = None,
+    use_active_projector: bool = False,
+    stream_r_allowed: bool = True,
 ) -> MemoryPlan:
     """Build the universal ``htransform`` :class:`MemoryPlan`."""
     from runtime.padding import round_up
@@ -2221,6 +2224,7 @@ def build_htransform_memory_plan(
     ranks = px * py
     c128 = 16.0
     nk_c = max(1, int(nk_coarse))
+    nk_s1 = max(1, min(nk_c, int(nk_ibz))) if (nk_ibz is not None and int(nk_ibz) > 0) else nk_c
     nbf = max(1, int(nb_fit))
     ns = max(1, int(nspinor))
     m_pts = max(1, int(n_nodes))
@@ -2250,64 +2254,89 @@ def build_htransform_memory_plan(
         r_div = max(1, int(math.lcm(gx, gy)))
         r_pad = round_up(r_gal, r_div)
         t_car = round_up(int(n_mu_out) * ns, r_div) if int(n_mu_out) > 0 else 0
-        # 1. Galerkin basis fit: sampled psi(nk_c, nbf, r_pad)/P + Gram + FFT tiles
+        # 1. Galerkin basis fit (IBZ storage, single_face sampling):
+        #    sampled psi(nk_ibz, nbf, r_pad)/P + Gram + FFT tiles.
         s_gal = (
-            c128 * nk_c * nbf * r_pad / p
+            c128 * nk_s1 * nbf * r_pad / p
             + 4.0 * c128 * r_pad * r_pad / p
             + min(tile, c128 * nr * ns * 2.0)
         )
-        # 2. f(H)_R construction (sequential donated IFFT = 2x fH_R peak) + k-eval
-        #    using honest estimate_htransform_qbat_bytes (q-batched, O(P)) vs face (O(1)).
-        fh_bytes = c128 * nk_c * r_pad * r_pad / p
-        l_bytes = (c128 * nk_c * t_car * r_pad / p) if t_car > 0 else 0.0
+        # 2. f(H)_R construction (Tier-1 GPU-resident vs Tier-2 Class-II 1-R
+        #    host-staged QHostSpill) + k-eval (donated q-batched O(P) vs 2D-sharded face O(1)).
+        m_r = c128 * r_pad * r_pad / p
+        m_l = (c128 * t_car * r_pad / p) if t_car > 0 else 0.0
+        n_dense = 2.0 if bool(use_active_projector) else 1.0
+        fh_bytes = n_dense * nk_c * m_r
+        l_bytes = nk_c * m_l
         ws_code_bytes = 2.0 * nk_c * (r_pad * r_pad + t_car * r_pad) / p
-        build_peak = 2.0 * fh_bytes + l_bytes + ws_code_bytes
+        tier1_res = fh_bytes + l_bytes + ws_code_bytes
+        tier1_unfold = (
+            (2.0 + (float(nk_s1) / float(nk_c) if nk_s1 < nk_c else 0.0))
+            * (fh_bytes + l_bytes)
+        )
+        use_stream_r = bool(
+            stream_r_allowed and nk_c > 1 and budget_bytes > 0.0
+            and (tier1_res > 0.25 * float(budget_bytes)
+                 or tier1_unfold > 0.70 * float(budget_bytes))
+        )
         bs_req = int(q_chunk) if int(q_chunk) > 0 else (nk_c if kg_fi_t is not None else p)
         bs_p = round_up(max(1, bs_req), p)
         use_grid_fft = False
         box_total = 0.0
         fold_peak = 0.0
-        if kg_fi_t is not None and layout != "distributed" and _ws_grid_uses_fft(kg_fi_t, bs_p):
-            box_fh = c128 * n_box_est * r_pad * r_pad / p
-            box_l = (c128 * n_box_est * t_car * r_pad / p) if t_car > 0 else 0.0
-            box_total = box_fh + box_l
-            fold_need = box_total + box_fh
-            room_ws = (max(0.0, float(budget_bytes) - ws_code_bytes - fh_bytes - l_bytes)
-                       if budget_bytes > 0.0 else float("inf"))
-            if fold_need <= 0.45 * room_ws:
-                use_grid_fft = True
-                fold_peak = ws_code_bytes + fh_bytes + l_bytes + box_fh
-        op_live = box_total if use_grid_fft else (fh_bytes + l_bytes)
+        if use_stream_r:
+            build_peak = 2.0 * max(m_r, m_l)
+            ws_live = 2.0 * (r_pad * r_pad + t_car * r_pad) / p
+            op_live = m_r + m_l
+        else:
+            build_peak = 2.0 * (nk_c * m_r) + l_bytes + ws_code_bytes
+            ws_live = ws_code_bytes
+            if kg_fi_t is not None and layout != "distributed" and _ws_grid_uses_fft(kg_fi_t, bs_p):
+                box_fh = c128 * n_box_est * r_pad * r_pad / p
+                box_l = (c128 * n_box_est * t_car * r_pad / p) if t_car > 0 else 0.0
+                box_total = box_fh + box_l
+                fold_need = box_total + box_fh
+                room_ws = (max(0.0, float(budget_bytes) - ws_code_bytes - fh_bytes - l_bytes)
+                           if budget_bytes > 0.0 else float("inf"))
+                if fold_need <= 0.45 * room_ws:
+                    use_grid_fft = True
+                    fold_peak = ws_code_bytes + fh_bytes + l_bytes + box_fh
+            op_live = box_total if use_grid_fft else (fh_bytes + l_bytes)
         _, qbat_new = estimate_htransform_qbat_bytes(
             rank=r_pad,
             t_carrier=t_car,
             nb_co=nbf,
             bs=bs_p,
             ndev=p,
-            nk_co=nk_c,
+            nk_co=1 if use_stream_r else nk_c,
             use_grid_fft=use_grid_fft,
             n_box=n_box_est if use_grid_fft else None,
             fine_grid=kg_fi_t if use_grid_fft else None,
             box_shape=box_shape_est if use_grid_fft else None,
         )
+        # Explicit 2D-sharded top_block_eigh shards X/V on P(...,'y',None) (/ gy).
         face_new = (
-            c128 * (3.0 * r_pad * r_pad + 2.0 * t_car * r_pad) / p
-            + 5.0 * c128 * r_pad * (nbf + _HT_TOP_BLOCK_PAD)
+            c128 * (2.0 * r_pad * r_pad + 2.0 * t_car * r_pad) / p
+            + 5.0 * c128 * r_pad * (nbf + _HT_TOP_BLOCK_PAD) / gy
         )
-        room_qbat = (max(0.0, float(budget_bytes) - ws_code_bytes - op_live)
+        room_qbat = (max(0.0, float(budget_bytes) - ws_live - op_live)
                      if budget_bytes > 0.0 else float("inf"))
         use_face = (layout == "distributed") or (
             budget_bytes > 0.0 and qbat_new > 0.90 * room_qbat
         )
         if use_face:
-            op_live = fh_bytes + l_bytes
-            eval_peak = max(build_peak, ws_code_bytes + op_live + face_new)
+            if not use_stream_r:
+                op_live = fh_bytes + l_bytes
+            eval_peak = max(build_peak, ws_live + op_live + face_new)
             eval_scale = "O(1)"
-            eval_route = "face"
+            eval_route = "face 1-R" if use_stream_r else "face"
         else:
-            eval_peak = max(build_peak, fold_peak, ws_code_bytes + op_live + qbat_new)
+            eval_peak = max(build_peak, fold_peak, ws_live + op_live + qbat_new)
             eval_scale = "O(P)"
-            eval_route = "q-batched WS-FFT" if use_grid_fft else "q-batched"
+            eval_route = (
+                "q-batched 1-R" if use_stream_r
+                else ("q-batched WS-FFT" if use_grid_fft else "q-batched")
+            )
         out = [
             StageEstimate("1. Galerkin basis", s_gal, "O(1)", "Galerkin psi + Gram [R,R]/P"),
             StageEstimate(
@@ -2411,11 +2440,13 @@ def estimate_htransform_qbat_bytes(
         arg_bytes = float(max(1, int(nk_co))) * (fH_mat + L_mat) / float(p)
         fourier_ws = 2.0 * float(bs_i) * fH_mat / float(p)
 
-    # Solve workspace per rank (q_local full matrices): raw fH_q + Hermitized
-    # fH_q_h + conjugate-transpose temp (3 * fH_mat) + L_q + top_block_eigh carry.
+    # Solve workspace per rank (q_local full matrices): donated in-place
+    # _herm_q_local keeps <= (q_local + 1) * fH_mat live (2 * fH_mat for
+    # q_local=1, raising the q-batched R ceiling from ~26k to ~32k on 80 GB)
+    # plus L_q + top_block_eigh carry.
     # (Face->q all-to-all finishes before Hermitization, so it is not additive.)
-    solve_ws = float(q_local) * (
-        3.0 * fH_mat + L_mat + 5.0 * c128 * r * nb_block
+    solve_ws = float(q_local + 1) * fH_mat + float(q_local) * (
+        L_mat + 5.0 * c128 * r * nb_block
     )
     new_bytes = max(fourier_ws, solve_ws)
     return float(arg_bytes + new_bytes), float(new_bytes)

@@ -604,10 +604,29 @@ class HTransformProductionReport(ProductionReport):
             resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
         budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(self.runtime)
         nb_fit = int(n_return_bands) + max(0, int(guard_bands))
-        n_nodes_est = max(nb_fit * 22, 64)
+        from bandstructure.fh_interp import estimate_htransform_node_count
+        _b_start = max(0, int(getattr(wfn, "nelec", 0) or 0) - int(params.get("nval", 0) or 0))
+        _in_dir = os.path.dirname(os.path.abspath(str(input_file))) if input_file else ""
+        n_nodes_est, _ = estimate_htransform_node_count(
+            wfn,
+            nb_fit,
+            band_start=_b_start,
+            centroid_path=str(centroid_path or ""),
+            input_dir=_in_dir,
+            params=params,
+            mesh_xy=getattr(self.runtime, "mesh", None),
+        )
         fft_g = tuple(int(v) for v in np.asarray(wfn.fft_grid).reshape(-1)[:3])
         nk_t = (int(np.asarray(kpath_data[0]).shape[0])
                 if (kpath_data is not None and kpath_data[0] is not None) else 0)
+        _kg_fi = None
+        if fine_enabled and params.get("kgrid_fine"):
+            try:
+                _kg_fi = tuple(int(v) for v in str(params["kgrid_fine"]).replace(",", " ").split()[:3])
+                if len(_kg_fi) != 3:
+                    _kg_fi = None
+            except ValueError:
+                _kg_fi = None
         plan = build_htransform_memory_plan(
             nk_coarse=int(sym.nk_tot), nb_fit=nb_fit,
             nspinor=int(getattr(wfn, "nspinor", 1) or 1),
@@ -617,6 +636,11 @@ class HTransformProductionReport(ProductionReport):
             mesh_shape=mesh_shape, budget_bytes=budget_b,
             limit_bytes=limit_b, total_bytes=total_b,
             backend=backend, linalg=str(linalg_layout),
+            kgrid_coarse=self._coarse_grid,
+            kgrid_fine=_kg_fi,
+            q_chunk=int(params.get("wfn_fi_q_chunk") or 0),
+            nk_ibz=int(sym.nk_red),
+            use_active_projector=bool(qp_rotations_path is not None and guard_bands > 0),
         )
         self.memory_plan(plan)
         self.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
