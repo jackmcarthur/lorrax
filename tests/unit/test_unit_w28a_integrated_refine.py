@@ -670,14 +670,14 @@ def test_w28a_two_phase_toggles_and_short_budget_guard(monkeypatch):
             base_args, wfn, sym, wfn.fft_grid, group=group, windows=windows,
             deck=deck, mesh=mesh, log=SimpleNamespace(info=lambda _m: None), n_points=len(rows0),
         )
-        # Case 0: n_q = 5 (< 8) with default refine_two_phase=None stays single-phase
+        # Case 0: n_q = 5 (>= 4) with default refine_two_phase=None auto-triggers 2-phase
         out_auto_5q = rs.refine_selection(
             _stage_args(refine_face_route="owners", refine_iterations=10, refine_two_phase=None),
             wfn, sym, rows0, wfn.fft_grid, group=group, windows=windows,
             deck=deck, mesh=mesh, log=SimpleNamespace(info=lambda _m: None), accept_cap=True, context=ctx,
         )
-        assert out_auto_5q.receipt["two_phase"] is False
-        assert rf._STATE["last_two_phase"]["used"] is False
+        assert out_auto_5q.receipt["two_phase"] is True
+        assert rf._STATE["last_two_phase"]["used"] is True
 
         # Case A: args.refine_two_phase=False overrides FACE_TWO_PHASE=True
         out_flag = rs.refine_selection(
@@ -989,12 +989,19 @@ def test_w28a_p2_hardening_guards(monkeypatch):
         )
         assert live_b <= rf._PCG_HOST_FRACTION * tight_host_ram + 1e-6
         assert len(pcg["L_host"]) < 5  # cap actively limited cached q count!
-        # Also verify multi-group Gram ran (> 1 pass when host_ram is tiny vs 5 * g_tile_bytes)
+        u_grid_bytes = rf._u_grid_spill_process_bytes(next(iter(rf._STATE["sources"].values())))
+        assert u_grid_bytes > 0.0
+        # Also verify multi-group Gram ran with unified host cap (u_grid counted once, NOT double-subtracted!):
+        # with host_ram_proc = (u_grid_bytes + 1.5 * 4 * g_tile_bytes) / _UNIFIED_HOST_FRACTION,
+        # host_room_proc = 1.5 * g_tile_proc -> 1 GPU-res + 1 host-spill -> g_width=2 -> 3 passes (double-subtract would give 5!).
         rf.release()
         monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", False)
-        monkeypatch.setattr(rf, "_host_ram_per_rank_bytes", lambda _m: (1.5 * g_tile_bytes) / rf._GRAM_HOST_FRACTION)
+        monkeypatch.setattr(rf, "FACE_GRAM_GPU_RESIDENT", False)
+        monkeypatch.setattr(
+            rf, "_host_ram_per_rank_bytes",
+            lambda _m: (u_grid_bytes / 4.0 + 1.5 * g_tile_bytes) / rf._UNIFIED_HOST_FRACTION,
+        )
         rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals=(6, 1.5), route="mesh")
-        # Without double-subtracting u_grid_host_bytes, gram_room = 1.5 * g_tile_bytes -> g_width=2 -> 3 passes (not 5!)
         assert rf._STATE["last_mesh"]["allq_gram_passes"] == 3, rf._STATE["last_mesh"]
     finally:
         rf.release()

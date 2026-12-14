@@ -81,6 +81,7 @@ import collections
 from dataclasses import InitVar, dataclass, field
 import functools
 import hashlib
+import math
 from typing import NamedTuple
 import warnings
 
@@ -510,11 +511,22 @@ def _iter_minibz_voronoi_batches(
     """
     bvec_np = np.ascontiguousarray(bvec, dtype=np.float64)
     nkx, nky, nkz = (int(s) for s in kgrid)
-    randlims_np = minibz_cell_affine(bvec_np, (nkx, nky, nkz))
+    b_mini = bvec_np / np.asarray([nkx, nky, nkz], dtype=np.float64)[:, None]
+    if is_2d:
+        try:
+            u2, v2 = _gauss_reduce_2d_lattice(b_mini[0, :2], b_mini[1, :2])
+            b_wrap = b_mini.copy()
+            b_wrap[0, :2] = u2
+            b_wrap[1, :2] = v2
+        except ValueError:
+            b_wrap = b_mini
+    else:
+        b_wrap = _lll_reduce_3d(b_mini)
+    eye3 = np.eye(3, dtype=np.float64)
 
     def _map_unit_draw(unit_draw):
         return _wrap_unit_box_to_minibz_np(
-            unit_draw, bvec_np, randlims_np, nmax=nmax, is_2d=is_2d)
+            unit_draw, b_wrap, eye3, nmax=nmax, is_2d=is_2d)
 
     want = str(method).lower()
     if want in ("sobol", "auto"):
@@ -674,15 +686,26 @@ def minibz_inscribed_sphere_r2(bvec, kgrid, *, is_2d: bool = False) -> float:
     """
     bvec = np.asarray(bvec, dtype=np.float64)
     nk = np.asarray([int(s) for s in kgrid], dtype=np.float64)
-    rng3 = range(0, 1) if is_2d else range(-3, 4)
+    b_mini = bvec / nk[:, None]
+    if is_2d:
+        try:
+            u2, v2 = _gauss_reduce_2d_lattice(b_mini[0, :2], b_mini[1, :2])
+            b_red = b_mini.copy()
+            b_red[0, :2] = u2
+            b_red[1, :2] = v2
+        except ValueError:
+            b_red = b_mini
+        rng3 = range(0, 1)
+    else:
+        b_red = _lll_reduce_3d(b_mini)
+        rng3 = range(-3, 4)
     best = np.inf
     for i in range(-3, 4):
         for j in range(-3, 4):
             for k in rng3:
                 if i == 0 and j == 0 and k == 0:
                     continue
-                fc_frac = 0.5 * np.array([i, j, k], dtype=np.float64) / nk
-                fc_cart = fc_frac @ bvec
+                fc_cart = 0.5 * (i * b_red[0] + j * b_red[1] + k * b_red[2])
                 best = min(best, float(fc_cart @ fc_cart))
     return best
 
@@ -723,7 +746,7 @@ def minibz_coulomb_moment(bvec, kgrid, *, is_2d: bool = False,
     nk = np.asarray([int(s) for s in np.ravel(kgrid)], dtype=np.float64)
     if bvec.shape != (3, 3) or nk.shape != (3,) or np.any(nk < 1):
         raise ValueError("minibz_coulomb_moment needs bvec (3,3) and a 3D kgrid")
-    basis = bvec / nk[:, None]
+    basis = _lll_reduce_3d(bvec / nk[:, None])
     shifts = np.stack(np.meshgrid(*(np.arange(-2, 3),) * 3, indexing="ij"),
                       axis=-1).reshape(-1, 3)
     shifts = shifts[np.any(shifts != 0, axis=1)]
@@ -827,10 +850,92 @@ def transverse_projector(K_cart, len2, *, eps_K2: float = 1e-30):
         K, identity, len2, eps_K2=eps_K2, component_axis=-2)
 
 
-def _analytic_sphere_bare_head(q0sph2, celvol, n_kpts) -> float:
-    """Baldereschi-Tosatti bare scalar contribution inside the sphere."""
-    return (4.0 * np.sqrt(q0sph2) * float(celvol) * float(n_kpts)
-            / np.pi)
+def _validate_analytic_sphere_kind(kind: str, alpha: float | None) -> None:
+    if kind in ("slab", "slab_lr"):
+        raise ValueError(
+            f"analytic_sphere=True is only valid for 3D kernels ('bulk_3d', 'bulk_3d_lr'); "
+            f"got kind={kind!r}"
+        )
+    if kind == "bulk_3d_lr":
+        if alpha is None or not math.isfinite(float(alpha)) or float(alpha) <= 0.0:
+            raise ValueError(
+                f"analytic_sphere=True with kind='bulk_3d_lr' requires finite alpha > 0; "
+                f"got alpha={alpha!r}"
+            )
+    elif kind != "bulk_3d":
+        raise ValueError(f"analytic_sphere=True: unsupported kind {kind!r}")
+
+
+def _analytic_sphere_bare_head(
+    q0sph2, celvol, n_kpts, *, kind: str = "bulk_3d", alpha: float | None = None,
+) -> float:
+    """Baldereschi-Tosatti bare scalar contribution inside the inscribed sphere."""
+    _validate_analytic_sphere_kind(kind, alpha)
+    if kind == "bulk_3d_lr":
+        r0 = math.sqrt(float(q0sph2))
+        a = float(alpha)
+        return (
+            (4.0 * float(celvol) * float(n_kpts) / math.sqrt(math.pi))
+            * a * math.erf(r0 / (2.0 * a))
+        )
+    return (4.0 * math.sqrt(float(q0sph2)) * float(celvol) * float(n_kpts)
+            / math.pi)
+
+
+def _lll_reduce_3d(basis: np.ndarray, delta: float = 0.99) -> np.ndarray:
+    """Return an LLL-reduced basis (rows) for a nonsingular 3-D lattice.
+
+    Leaves already-orthogonal bases untouched (preserving Sobol axis order on
+    cubic/tetragonal/orthorhombic cells) and otherwise applies unimodular
+    integer row operations (``|det U| == 1``) so small replica shells capture
+    every Voronoi facet even on skewed/anisotropic k-grids.
+    """
+    B = np.asarray(basis, dtype=np.float64).copy()
+    if B.shape != (3, 3):
+        raise ValueError(f"3-D lattice basis must have shape (3, 3); got {B.shape}")
+    if not np.all(np.isfinite(B)):
+        raise ValueError("3-D lattice basis contains non-finite values")
+    norms = np.linalg.norm(B, axis=1)
+    if np.any(norms == 0.0) or abs(float(np.linalg.det(B))) <= 1.0e-30 * float(np.prod(norms)):
+        return B
+    # Fast-path: orthogonal bases already have exact nmax=1 Voronoi cells.
+    if (abs(float(np.dot(B[0], B[1]))) <= 1.0e-12 * norms[0] * norms[1]
+            and abs(float(np.dot(B[0], B[2]))) <= 1.0e-12 * norms[0] * norms[2]
+            and abs(float(np.dot(B[1], B[2]))) <= 1.0e-12 * norms[1] * norms[2]):
+        return np.ascontiguousarray(B, dtype=np.float64)
+
+    def _gram_schmidt(M: np.ndarray):
+        ortho = np.zeros((3, 3), dtype=np.float64)
+        mu = np.zeros((3, 3), dtype=np.float64)
+        norm2 = np.zeros(3, dtype=np.float64)
+        for i in range(3):
+            v = M[i].copy()
+            for j in range(i):
+                if norm2[j] > 0.0:
+                    mu[i, j] = float(np.dot(M[i], ortho[j])) / norm2[j]
+                    v = v - mu[i, j] * ortho[j]
+            ortho[i] = v
+            norm2[i] = float(np.dot(v, v))
+        return ortho, mu, norm2
+
+    _, mu, norm2 = _gram_schmidt(B)
+    k = 1
+    for _ in range(128):
+        if k >= 3:
+            break
+        for j in range(k - 1, -1, -1):
+            if abs(mu[k, j]) > 0.5:
+                q = int(np.rint(mu[k, j]))
+                if q != 0:
+                    B[k] = B[k] - float(q) * B[j]
+                    _, mu, norm2 = _gram_schmidt(B)
+        if norm2[k] >= (delta - mu[k, k - 1] ** 2) * norm2[k - 1]:
+            k += 1
+        else:
+            B[[k, k - 1]] = B[[k - 1, k]]
+            _, mu, norm2 = _gram_schmidt(B)
+            k = max(k - 1, 1)
+    return np.ascontiguousarray(B, dtype=np.float64)
 
 
 def _gauss_reduce_2d_lattice(a: np.ndarray, b: np.ndarray):
@@ -1549,7 +1654,10 @@ def minibz_average(
     analytic inscribed-sphere split when ``|shift|² < 1e-12`` and ``analytic_sphere``
     (3D only), or adaptive MC on the first ``N_Q`` draws otherwise.
     """
-    analytic = _analytic_sphere_bare_head(q0sph2, celvol, n_kpts)
+    analytic = (
+        _analytic_sphere_bare_head(q0sph2, celvol, n_kpts, kind=kind, alpha=alpha)
+        if analytic_sphere else 0.0
+    )
     per_batch = _minibz_reduce_batches(
         shift_cart, dq_batches, kind=kind, q0sph2=q0sph2, alpha=alpha, zc=zc,
         analytic_sphere=analytic_sphere, adaptive=adaptive, n_coarse=n_coarse,
@@ -1574,10 +1682,32 @@ def minibz_moment_tensor(
     """Mini-BZ Voronoi cell average ``M_ab = <v(q) q_a q_b>_mBZ`` (real ``(3,3)``, bare units).
 
     Uses the same two BGW branches as :func:`minibz_average` (with isotropic
-    Baldereschi sphere term ``δ_ab · (4/9π) q0³ celvol N_k``, preserving ``tr M = 8π``).
+    Baldereschi sphere term ``δ_ab · (4/9π) q0³ celvol N_k`` for ``bulk_3d``,
+    or exact Gaussian-damped radial integral for ``bulk_3d_lr``).
     """
-    analytic = (np.eye(3) * (4.0 / (9.0 * np.pi)) * q0sph2 ** 1.5
-                * float(celvol) * float(n_kpts))
+    if analytic_sphere:
+        _validate_analytic_sphere_kind(kind, alpha)
+        if kind == "bulk_3d_lr":
+            a = float(alpha)
+            u0 = math.sqrt(float(q0sph2)) / (2.0 * a)
+            if u0 < 1.0e-3:
+                rad = (float(q0sph2) ** 1.5) / 3.0 * (
+                    1.0 - 0.6 * u0 * u0 + (3.0 / 14.0) * (u0 ** 4)
+                )
+            else:
+                rad = 2.0 * (a ** 3) * (
+                    math.sqrt(math.pi) * math.erf(u0) - 2.0 * u0 * math.exp(-u0 * u0)
+                )
+            analytic = (
+                np.eye(3) * (4.0 / (3.0 * math.pi)) * rad * float(celvol) * float(n_kpts)
+            )
+        else:
+            analytic = (
+                np.eye(3) * (4.0 / (9.0 * math.pi)) * (float(q0sph2) ** 1.5)
+                * float(celvol) * float(n_kpts)
+            )
+    else:
+        analytic = np.zeros((3, 3), dtype=np.float64)
 
     def _eval(shift, dq, w, _len2, n):
         K = shift[None, :] + dq
@@ -1609,8 +1739,11 @@ def minibz_transverse_head_avg(
     Uses the same two BGW branches as :func:`minibz_average` (with isotropic
     Baldereschi sphere term ``(2/3) δ_ab · analytic_head``).
     """
-    analytic = (np.eye(3) * (2.0 / 3.0)
-                * _analytic_sphere_bare_head(q0sph2, celvol, n_kpts))
+    analytic = (
+        np.eye(3) * (2.0 / 3.0)
+        * _analytic_sphere_bare_head(q0sph2, celvol, n_kpts, kind=kind, alpha=alpha)
+        if analytic_sphere else np.zeros((3, 3), dtype=np.float64)
+    )
 
     def _eval(shift, dq, w, len2, n):
         K = shift[None, :] + dq
@@ -1645,8 +1778,10 @@ def _minibz_holohedry_half_ops(
     never on WFN ``ntran`` — so IBZ and ``nosym`` runs receive bit-identical
     point-group-symmetric mini-BZ averages ``f(O K) == f(K)``.
     """
-    B = np.ascontiguousarray(bvec_np, dtype=np.float64) / np.asarray(
-        [int(s) for s in kgrid], dtype=np.float64)[:, None]
+    B = _lll_reduce_3d(
+        np.ascontiguousarray(bvec_np, dtype=np.float64)
+        / np.asarray([int(s) for s in kgrid], dtype=np.float64)[:, None]
+    )
     G = B @ B.T
     try:
         Ginv_diag = np.diag(np.linalg.inv(G))
@@ -1750,9 +1885,10 @@ def build_miniBZ_dq_cart(
     n_base = max(1, (int(nmc) + n_ops - 1) // n_ops)
     rng = np.random.RandomState(seed)
     randvals = rng.uniform(0, 1, (n_base, 3))
-    randlims = minibz_cell_affine(bvec_np, (nkx, nky, nkz))
+    b_mini = bvec_np / np.asarray([nkx, nky, nkz], dtype=np.float64)[:, None]
+    b_wrap = _lll_reduce_3d(b_mini)
     dq_base = _wrap_unit_box_to_minibz_np(
-        randvals, bvec_np, randlims, nmax=3, is_2d=False)
+        randvals, b_wrap, np.eye(3, dtype=np.float64), nmax=3, is_2d=False)
     dq = np.ascontiguousarray(
         np.einsum("gij,nj->gni", half_ops, dq_base).reshape(-1, 3),
         dtype=np.float64,

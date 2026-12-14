@@ -366,6 +366,8 @@ def build_feature_metric_diagonal(
     density_windows: tuple[tuple[int, int], tuple[int, int]] | None = None,
     retain_psi_out: dict | None = None,
     band_sink=None,
+    valence_window: tuple[int, int] | None = None,
+    valence_density_out: dict | None = None,
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
 
@@ -441,6 +443,13 @@ def build_feature_metric_diagonal(
         raise ValueError("band_sink and retain_psi_out exclude each other")
     if return_densities and mode != "charge":
         raise ValueError("return_densities is defined for gamma_mode='charge'")
+    if valence_window is not None:
+        if valence_density_out is None:
+            raise ValueError("valence_window requires valence_density_out")
+        val_range = _validated_range(
+            valence_window, int(wfn.nbands), "valence_window")
+    else:
+        val_range = None
     left_range = _validated_range(
         band_range_left, int(wfn.nbands), "band_range_left")
     right_range = _validated_range(
@@ -498,6 +507,15 @@ def build_feature_metric_diagonal(
         else:
             rho_sources.append(("scalar", len(extra_rho_windows)))
             extra_rho_windows.append(rw)
+    val_source: tuple[str, int] | None = None
+    if val_range is not None:
+        if val_range in metric_windows:
+            val_source = ("metric", metric_windows.index(val_range))
+        elif val_range in extra_rho_windows:
+            val_source = ("scalar", extra_rho_windows.index(val_range))
+        else:
+            val_source = ("scalar", len(extra_rho_windows))
+            extra_rho_windows.append(val_range)
     extra_rho_tuple = tuple(extra_rho_windows)
 
     edges = sorted({b for w in (*metric_windows, *extra_rho_tuple) for b in w})
@@ -561,6 +579,8 @@ def build_feature_metric_diagonal(
     row_fields = jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
     rho_rows = [jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
                 for _ in rho_windows]
+    val_row_field = (jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
+                     if val_source is not None else None)
     for c0 in range(0, parents_used.size, k_chunk):
         chunk = tuple(int(p) for p in parents_used[c0:c0 + k_chunk])
         k_spec = IBZRows(chunk)
@@ -625,6 +645,14 @@ def build_feature_metric_diagonal(
             else:
                 rho_rows[w] = _accumulate_scalar_density_rows(
                     rho_rows[w], scalar_density[slot], chunk_weights)
+        if val_source is not None:
+            vkind, vslot = val_source
+            if vkind == "metric":
+                val_row_field = _accumulate_density_rows(
+                    val_row_field, metric_density[vslot], chunk_weights)
+            else:
+                val_row_field = _accumulate_scalar_density_rows(
+                    val_row_field, scalar_density[vslot], chunk_weights)
         row_fields = _accumulate_metric_rows(
             row_fields, metric_density[0], metric_density[-1],
             chunk_weights, mode=mode)
@@ -636,6 +664,8 @@ def build_feature_metric_diagonal(
 
     metric_dev = jnp.zeros(n_grid, dtype=jnp.float64)
     rho_dev = [jnp.zeros(n_grid, dtype=jnp.float64) for _ in rho_rows]
+    val_dev = (jnp.zeros(n_grid, dtype=jnp.float64)
+               if val_row_field is not None else None)
     for slot, row in enumerate(sym_rows):
         pullback = sym.fft_grid_pullback(
             np.asarray([int(row)], dtype=np.int32), fft_grid,
@@ -651,7 +681,14 @@ def build_feature_metric_diagonal(
         for w in range(len(rho_dev)):
             rho_dev[w] = _accumulate_grid_pullback(
                 rho_dev[w], rho_rows[w][slot], index, one)
+        if val_dev is not None:
+            val_dev = _accumulate_grid_pullback(
+                val_dev, val_row_field[slot], index, one)
         del pullback, index
+    if val_dev is not None:
+        valence_density_out["rho"] = np.maximum(
+            np.asarray(gather_to_host(val_dev), dtype=np.float64), 0.0
+        ).reshape(fft_grid)
     metric = np.asarray(gather_to_host(metric_dev),
                         dtype=np.float64).reshape(fft_grid)
     scale = float(np.max(np.abs(metric)))

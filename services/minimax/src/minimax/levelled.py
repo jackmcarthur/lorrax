@@ -49,7 +49,10 @@ def _solve_upper_triangular(r_mat: np.ndarray, rhs: np.ndarray) -> np.ndarray:
         diag = float(r_mat[i, i])
         if not math.isfinite(diag) or diag == 0.0:
             raise np.linalg.LinAlgError("singular upper-triangular factor")
-        x[i] = (float(rhs[i]) - float(r_mat[i, i + 1:] @ x[i + 1:])) / diag
+        val = (float(rhs[i]) - float(r_mat[i, i + 1:] @ x[i + 1:])) / diag
+        if not math.isfinite(val):
+            raise np.linalg.LinAlgError("non-finite upper-triangular solution")
+        x[i] = val
     return x
 
 _ROUNDOFF = 1.0e-13          # |upper - lower| below this is double-precision noise (O(1) terms)
@@ -155,26 +158,43 @@ def certify_noncrossing(tau, weights, R, M=None, iters=12):
 def _level(xr, signs, s, R, rtol, mu=1e-6, maxit=40):
     N = s.size
     f = 1.0 / xr
-    s_lo, s_hi = -math.log(R) - 12.0, math.log(1e6)
+    x_min = max(float(np.min(xr)), 1.0)
+    s_lo, s_hi = -math.log(R) - 12.0, math.log(300.0 / x_min)
+    s = np.clip(np.asarray(s, dtype=np.float64), s_lo, s_hi)
 
     def lin(s_):
         Ex = np.exp(-np.outer(xr, np.exp(s_)))
         B = np.empty((xr.size, N + 1))
         B[:, :N] = Ex
         B[:, N] = signs
-        cs = np.sqrt(np.einsum("ij,ij->j", B, B))
-        Q, Rr = np.linalg.qr(B / cs)
+        cmax = np.max(np.abs(B), axis=0)
+        zero_col = ~(np.isfinite(cmax) & (cmax > 0.0))
+        safe_cmax = np.where(zero_col, 1.0, cmax)
+        B_unit = np.where(zero_col[None, :], 0.0, B / safe_cmax[None, :])
+        cs = cmax * np.sqrt(np.einsum("ij,ij->j", B_unit, B_unit))
+        zero_col = zero_col | ~(np.isfinite(cs) & (cs > 0.0))
+        cs_safe = np.where(zero_col, 1.0, cs)
+        Bs = np.where(zero_col[None, :], 0.0, B / cs_safe[None, :])
+        if not np.all(np.isfinite(Bs)):
+            return np.full(N + 1, np.nan), np.full(xr.size, np.nan), np.zeros_like(Bs), Ex
         try:
-            c = _solve_upper_triangular(Rr, Q.T @ f)
+            Q, Rr = np.linalg.qr(Bs)
+            if not (np.all(np.isfinite(Q)) and np.all(np.isfinite(Rr))):
+                raise np.linalg.LinAlgError("non-finite QR factor")
+            qtf = Q.T @ f
+            try:
+                c = _solve_upper_triangular(Rr, qtf)
+            except np.linalg.LinAlgError:
+                c = np.linalg.lstsq(Rr, qtf, rcond=None)[0]
         except np.linalg.LinAlgError:
-            c = np.linalg.lstsq(Rr, Q.T @ f, rcond=None)[0]
-        p = c / cs
+            return np.full(N + 1, np.nan), np.full(xr.size, np.nan), np.zeros_like(Bs), Ex
+        p = np.where(zero_col, 0.0, c / cs_safe)
         return p, f - B @ p, Q, Ex
 
     p, r, Q, Ex = lin(s)
     cost = float(r @ r)
     for _ in range(maxit):
-        if math.sqrt(cost) <= rtol * abs(p[N]):
+        if not math.isfinite(cost) or math.sqrt(cost) <= rtol * abs(p[N]):
             break
         t = np.exp(s)
         dB = -(xr[:, None] * Ex) * (t * p[:N])[None, :]
@@ -272,7 +292,8 @@ def _prelevel(n_new, R, t0, rounds=6, lm_iters=15):
     reweighting on a log grid, then an exchange from the curve's own extrema."""
     x = np.geomspace(1.0, R, max(800, 40 * n_new))
     f = 1.0 / x
-    s = np.log(np.sort(np.asarray(t0, float)))
+    s_lo, s_hi = -math.log(R) - 12.0, math.log(300.0)
+    s = np.clip(np.log(np.sort(np.asarray(t0, float))), s_lo, s_hi)
     lam = np.full(x.size, 1.0 / x.size)
     w = None
     for _ in range(rounds):
@@ -280,15 +301,31 @@ def _prelevel(n_new, R, t0, rounds=6, lm_iters=15):
 
         def solve(s_):
             A = np.exp(-np.outer(x, np.exp(s_))) * sq[:, None]
-            cs = np.linalg.norm(A, axis=0)
-            cs[cs == 0] = 1.0
-            Q, Rr = np.linalg.qr(A / cs)
-            ww = np.linalg.lstsq(Rr, Q.T @ (f * sq), rcond=None)[0] / cs
+            cmax = np.max(np.abs(A), axis=0)
+            zero_col = ~(np.isfinite(cmax) & (cmax > 0.0))
+            safe_cmax = np.where(zero_col, 1.0, cmax)
+            A_unit = np.where(zero_col[None, :], 0.0, A / safe_cmax[None, :])
+            cs = cmax * np.sqrt(np.einsum("ij,ij->j", A_unit, A_unit))
+            zero_col = zero_col | ~(np.isfinite(cs) & (cs > 0.0))
+            cs_safe = np.where(zero_col, 1.0, cs)
+            As = np.where(zero_col[None, :], 0.0, A / cs_safe[None, :])
+            if not np.all(np.isfinite(As)):
+                return np.full(n_new, np.nan), np.full(x.size, np.nan), A, np.zeros_like(As)
+            try:
+                Q, Rr = np.linalg.qr(As)
+                if not (np.all(np.isfinite(Q)) and np.all(np.isfinite(Rr))):
+                    raise np.linalg.LinAlgError("non-finite QR factor")
+                c = np.linalg.lstsq(Rr, Q.T @ (f * sq), rcond=None)[0]
+            except np.linalg.LinAlgError:
+                return np.full(n_new, np.nan), np.full(x.size, np.nan), A, np.zeros_like(As)
+            ww = np.where(zero_col, 0.0, c / cs_safe)
             return ww, f * sq - A @ ww, A, Q
 
         w, r, A, Q = solve(s)
-        cost, mu = r @ r, 1e-3
+        cost, mu = float(r @ r), 1e-3
         for _ in range(lm_iters):
+            if not math.isfinite(cost):
+                break
             dA = -(x[:, None] * A) * (np.exp(s) * w)[None, :]
             J = -(dA - Q @ (Q.T @ dA))
             G, g = J.T @ J, J.T @ r
@@ -300,15 +337,18 @@ def _prelevel(n_new, R, t0, rounds=6, lm_iters=15):
                 except np.linalg.LinAlgError:
                     mu *= 10.0
                     continue
-                sn = np.clip(s + np.clip(ds, -2.0, 2.0), -math.log(R) - 12.0, math.log(1e6))
+                sn = np.clip(s + np.clip(ds, -2.0, 2.0), s_lo, s_hi)
                 wn, rn, An, Qn = solve(sn)
-                if np.isfinite(rn @ rn) and rn @ rn < cost:
-                    s, w, r, A, Q, cost, ok = sn, wn, rn, An, Qn, rn @ rn, True
+                cn = float(rn @ rn)
+                if math.isfinite(cn) and cn < cost:
+                    s, w, r, A, Q, cost, ok = sn, wn, rn, An, Qn, cn, True
                     mu = max(mu / 3.0, 1e-12)
                     break
                 mu *= 5.0
             if not ok:
                 break
+        if not np.all(np.isfinite(w)):
+            break
         lam = lam * np.abs(f - np.exp(-np.outer(x, np.exp(s))) @ w)
         if not np.isfinite(lam.sum()) or lam.sum() <= 0:
             break
@@ -366,7 +406,13 @@ def _noncrossing_ladder(R: float, eps: float, N_max: int):
         if not lev:
             break
         if len(lev) >= 2:
-            rate = math.log(sols[lev[-2]]["upper"] / sols[lev[-1]]["upper"]) / (lev[-1] - lev[-2])
+            rate = (
+                math.log(
+                    max(sols[lev[-2]]["upper"], 1e-300)
+                    / max(sols[lev[-1]]["upper"], 1e-300)
+                )
+                / (lev[-1] - lev[-2])
+            )
         else:
             rate = _LAW_A / math.log(R) + _LAW_B
         need = math.log(sols[N]["upper"] / eps) / max(rate, 1e-3)

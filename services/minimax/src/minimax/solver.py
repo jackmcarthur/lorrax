@@ -208,7 +208,7 @@ def _imag_solve_once(s_init, x_grid, g, s_lo, s_hi, weights=None):
 
 
 def _imag_solve_at_R(N, Ri, omega_hat, s_init, lawson_iter=4):
-    """Solve at a single R with Lawson IRLS."""
+    """Solve at a single R with Lawson L-infinity iterative reweighting."""
     M = max(200, 15 * N)
     x_grid = np.exp(np.linspace(0, np.log(Ri), M))
     g = _imag_target(x_grid, omega_hat)
@@ -218,17 +218,25 @@ def _imag_solve_at_R(N, Ri, omega_hat, s_init, lawson_iter=4):
     s_init = np.clip(s_init, s_lo, s_hi)
 
     s, w = _imag_solve_once(s_init, x_grid, g, s_lo, s_hi)
+    Phi = np.exp(-np.outer(x_grid, np.exp(s)))
+    ae = np.abs(g - Phi @ w)
+    best_s, best_w, best_err = s, w, float(np.max(ae))
 
-    for k in range(lawson_iter):
+    s_law = np.full(M, 1.0 / M)
+    for _ in range(lawson_iter):
+        # Lawson's L-infinity multiplicative update: weights grow where |e| is largest.
+        s_law = np.maximum(
+            s_law * ae / max(float(np.sum(s_law * ae)), 1e-300),
+            1e-14,
+        )
+        s, w = _imag_solve_once(s, x_grid, g, s_lo, s_hi, weights=s_law)
         Phi = np.exp(-np.outer(x_grid, np.exp(s)))
-        e = g - Phi @ w
-        ae = np.abs(e)
-        delta = max(1e-2 * np.max(ae), 1e-30)
-        irls_w = 1.0 / np.maximum(ae, delta)
-        irls_w /= np.sum(irls_w)
-        s, w = _imag_solve_once(s, x_grid, g, s_lo, s_hi, weights=irls_w)
+        ae = np.abs(g - Phi @ w)
+        cur_err = float(np.max(ae))
+        if cur_err < best_err:
+            best_s, best_w, best_err = s, w, cur_err
 
-    return s, w
+    return best_s, best_w
 
 
 def solve_noncrossing_imag(N, R, omega_hat, lawson_iter=4):

@@ -39,40 +39,34 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from common.fft_helpers import local_ifftn3
-from common.fourier_plan import LocalFourierPlan
+from common.sphere_fft import SphereBoxPlan
 
 _DEFAULT_CHUNK_BYTES = 16 << 20   # 16 MiB virtual 4D stencil target (<= 2 MiB L2-resident 3D intermediate)
 _MAX_CHUNK_BYTES = 24 << 20       # 24 MiB hard cap so gathers stay resident inside A100's 40 MiB L2 cache
-_PLAN_CACHE: dict = {}            # bounded (max 8) LocalFourierPlan cache keyed by (device_kind, n1, n2, n3, h0, h1, h2)
-_PLAN_CACHE_MAX = 8
 
 
 def _axis_support(h: int, n_len: int) -> np.ndarray:
     """Sorted compact frequency indices ``[0..h, n_len-h..n_len-1]`` for ``|g| <= h`` on grid ``n_len``."""
-    if h <= 0:
+    h_i, n_i = int(h), int(n_len)
+    if h_i <= 0:
         return np.zeros(1, dtype=np.int32)
+    if 2 * h_i + 1 >= n_i:
+        return np.arange(n_i, dtype=np.int32)
     return np.concatenate([
-        np.arange(0, h + 1, dtype=np.int32),
-        np.arange(n_len - h, n_len, dtype=np.int32),
+        np.arange(0, h_i + 1, dtype=np.int32),
+        np.arange(n_i - h_i, n_i, dtype=np.int32),
     ])
 
 
-def _nufft_fourier_plan(grid_shape: tuple[int, int, int], bounds: tuple[int, int, int]) -> LocalFourierPlan:
-    """Cached ``LocalFourierPlan`` embedding ``(2*h0+1, 2*h1+1, 2*h2+1) -> (N1, N2, N3)`` with ``sign=+1, norm='forward'``."""
-    device_kind = str(jax.devices()[0].device_kind)
-    key = (device_kind,) + grid_shape + bounds
-    plan = _PLAN_CACHE.get(key)
-    if plan is None:
-        if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
-            _PLAN_CACHE.clear()
-        in_sup = {-3 + d: _axis_support(bounds[d], grid_shape[d]) for d in range(3)}
-        plan = LocalFourierPlan(
-            grid_shape, (-3, -2, -1), sign=+1, norm="forward",
-            in_support=in_sup, device_kind=device_kind,
-        )
-        _PLAN_CACHE[key] = plan
-    return plan
+@lru_cache(maxsize=16)
+def _nufft_sphere_plan(grid_shape: tuple[int, int, int], bounds: tuple[int, int, int]) -> SphereBoxPlan:
+    """Cached ``SphereBoxPlan`` embedding ``|g_d| <= bounds[d]`` into ``grid_shape``."""
+    return SphereBoxPlan.from_supports(
+        grid_shape,
+        _axis_support(bounds[0], grid_shape[0]),
+        _axis_support(bounds[1], grid_shape[1]),
+        _axis_support(bounds[2], grid_shape[2]),
+    )
 
 
 def _smooth_even(n: int) -> int:
@@ -144,28 +138,24 @@ def _es_inv_1d_tables(
 @lru_cache(maxsize=32)
 def _prepare_sparse_jit(
     n1: int, n2: int, n3: int, h0: int, h1: int, h2: int,
-    plan_leg: str, n_lead: int,
+    dtype_str: str, n_lead: int,
 ):
-    """Single fused XLA executable for :func:`prepare_sparse` (zero eager micro-compiles)."""
-    n_tot = n1 * n2 * n3
-    k0, k1, k2 = 2 * h0 + 1, 2 * h1 + 1, 2 * h2 + 1
+    """Single fused XLA executable for :func:`prepare_sparse` via ``SphereBoxPlan`` (zero ``.at.add`` scatter)."""
     perm = tuple(range(n_lead)) + (n_lead + 1, n_lead + 2, n_lead + 3, n_lead)
-    plan = _nufft_fourier_plan((n1, n2, n3), (h0, h1, h2)) if plan_leg != "xla" else None
+    splan = _nufft_sphere_plan((n1, n2, n3), (h0, h1, h2))
+    xform = splan.box_transform(
+        sign=+1, norm="forward", compact_input=True, dtype=jnp.dtype(dtype_str),
+    )
 
     def _body(c_arr, g_arr, inv0, inv1, inv2):
         g_i32 = g_arr.astype(jnp.int32)
         deconv = inv0[g_i32[:, 0] + h0] * inv1[g_i32[:, 1] + h1] * inv2[g_i32[:, 2] + h2]
         c_dec = c_arr * deconv
-        lead = c_arr.shape[:-2]
-        nc = c_arr.shape[-2]
-        if plan is not None:
-            flat_idx = ((g_i32[:, 0] % k0) * k1 + (g_i32[:, 1] % k1)) * k2 + (g_i32[:, 2] % k2)
-            c_box = jnp.zeros(lead + (nc, k0 * k1 * k2), c_arr.dtype).at[..., flat_idx].add(c_dec)
-            grid = plan(c_box.reshape(lead + (nc, k0, k1, k2)))
-        else:
-            flat_idx = ((g_i32[:, 0] % n1) * n2 + (g_i32[:, 1] % n2)) * n3 + (g_i32[:, 2] % n3)
-            box = jnp.zeros(lead + (nc, n_tot), c_arr.dtype).at[..., flat_idx].add(c_dec)
-            grid = local_ifftn3(box.reshape(lead + (nc, n1, n2, n3))) * float(n_tot)
+        # Exclude exact-zero slots (including zero-padded G=(0,0,0) tail rows) so
+        # zero-sentinel gather never lets a padded (0,0,0) slot overwrite live DC.
+        live_slot = jnp.any(c_arr != 0, axis=tuple(range(c_arr.ndim - 1)))
+        c_box = splan.scatter_gvecs(c_dec, g_i32[:, 0], g_i32[:, 1], g_i32[:, 2], mask=live_slot)
+        grid = xform(c_box)
         return jnp.transpose(grid, perm)
 
     return jax.jit(_body)
@@ -190,43 +180,52 @@ def prepare_sparse(coeffs, g_int, bounds, w: int = 8, sigma: float = 2.0, beta: 
     g_in = g_int if isinstance(g_int, jax.Array) else np.asarray(g_int, dtype=np.int32)
     inv0, inv1, inv2 = _es_inv_1d_tables(h0, h1, h2, n1, n2, n3, w_i, b, int(n_gl))
 
-    k0, k1, k2 = 2 * h0 + 1, 2 * h1 + 1, 2 * h2 + 1
-    plan = (
-        _nufft_fourier_plan((n1, n2, n3), (h0, h1, h2))
-        if (np.dtype(c_in.dtype) == np.complex128 and k0 < n1 and k1 < n2 and k2 < n3)
-        else None
+    fn = _prepare_sparse_jit(
+        n1, n2, n3, h0, h1, h2, jnp.dtype(c_in.dtype).str, max(0, len(c_in.shape) - 2),
     )
-    plan_leg = str(plan.leg) if (plan is not None and plan.leg != "xla") else "xla"
-    fn = _prepare_sparse_jit(n1, n2, n3, h0, h1, h2, plan_leg, max(0, len(c_in.shape) - 2))
     return fn(c_in, g_in, inv0, inv1, inv2)
 
 
 def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None = None,
                 n_gl: int = 48, mode_bounds=None):
-    """Half A (dense FFT box): deconvolve, zero-pad, and 3D IFFT ``(..., C, B1, B2, B3) -> (..., N1, N2, N3, C)``."""
+    """Half A (dense FFT box): deconvolve, zero-pad, and 3D IFFT ``(..., C, B1, B2, B3) -> (..., N1, N2, N3, C)``.
+
+    Even-length axes split their Nyquist mode ``b_len // 2`` symmetrically (``0.5`` at
+    ``+b_len // 2`` and ``0.5`` at ``-b_len // 2``) so it is neither dropped nor double-counted
+    and real-valued input boxes remain strictly real off-grid.
+    """
     b1, b2, b3 = (int(x) for x in box)
     if mode_bounds is None:
-        h0, h1, h2 = (b1 - 1) // 2, (b2 - 1) // 2, (b3 - 1) // 2
+        h0, h1, h2 = b1 // 2, b2 // 2, b3 // 2
     else:
-        h0, h1, h2 = (int(x) for x in mode_bounds)
+        h0, h1, h2 = (min(int(x), b_len // 2) for x, b_len in zip(mode_bounds, (b1, b2, b3)))
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
     n1, n2, n3 = oversampled_grid((h0, h1, h2), w=w_i, sigma=sigma)
 
-    def _deconv_1d(arr, axis, b_len, n_len, h_max, *, compact: bool):
+    def _deconv_1d(arr, axis, b_len, n_len, h_max):
         pos_g = np.arange(0, h_max + 1, dtype=np.float64)
         neg_g = np.arange(-h_max, 0, dtype=np.float64)
-        inv_pos = jnp.asarray(1.0 / es_hat_1d(pos_g, n_len, w=w_i, beta=b, n_gl=n_gl))
-        inv_neg = jnp.asarray(1.0 / es_hat_1d(neg_g, n_len, w=w_i, beta=b, n_gl=n_gl))
+        inv_pos_np = 1.0 / es_hat_1d(pos_g, n_len, w=w_i, beta=b, n_gl=n_gl)
+        inv_neg_np = (1.0 / es_hat_1d(neg_g, n_len, w=w_i, beta=b, n_gl=n_gl)
+                      if h_max > 0 else np.empty(0, dtype=np.float64))
+        # Symmetric Nyquist split on even box when h_max == b_len // 2.
+        if h_max > 0 and (b_len % 2 == 0) and (2 * h_max == b_len):
+            inv_pos_np = inv_pos_np.copy()
+            inv_neg_np = inv_neg_np.copy()
+            inv_pos_np[h_max] *= 0.5
+            inv_neg_np[0] *= 0.5
+        inv_pos = jnp.asarray(inv_pos_np)
+        inv_neg = jnp.asarray(inv_neg_np)
         ndim = arr.ndim
         ax = axis % ndim
         bshape_pos = [1] * ndim
         bshape_pos[ax] = h_max + 1
-        if compact and h_max == 0:
+        if h_max == 0:
             sl_pos = [slice(None)] * ndim
             sl_pos[ax] = slice(0, 1)
             return arr[tuple(sl_pos)] * inv_pos.reshape(bshape_pos)
-        if compact and (2 * h_max + 1 == b_len):
+        if 2 * h_max + 1 == b_len:
             bshape_full = [1] * ndim
             bshape_full[ax] = b_len
             return arr * jnp.concatenate([inv_pos, inv_neg], axis=0).reshape(bshape_full)
@@ -240,31 +239,17 @@ def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None =
 
         hi_part = arr[tuple(sl_pos)] * inv_pos.reshape(bshape_pos)
         lo_part = arr[tuple(sl_neg)] * inv_neg.reshape(bshape_neg)
-        if compact:
-            return jnp.concatenate([hi_part, lo_part], axis=ax)
-        pad_len = n_len - (2 * h_max + 1)
-        if pad_len > 0:
-            z_shape = list(arr.shape)
-            z_shape[ax] = pad_len
-            mid = jnp.zeros(z_shape, arr.dtype)
-            return jnp.concatenate([hi_part, mid, lo_part], axis=ax)
         return jnp.concatenate([hi_part, lo_part], axis=ax)
 
     x = jnp.asarray(f_box)
-    plan = (
-        _nufft_fourier_plan((n1, n2, n3), (h0, h1, h2))
-        if (x.dtype == jnp.complex128
-            and (2 * h0 + 1 < n1) and (2 * h1 + 1 < n2) and (2 * h2 + 1 < n3))
-        else None
+    splan = _nufft_sphere_plan((n1, n2, n3), (h0, h1, h2))
+    xform = splan.box_transform(
+        sign=+1, norm="forward", compact_input=True, dtype=x.dtype,
     )
-    use_plan = plan is not None and plan.leg != "xla"
-    x = _deconv_1d(x, -3, b1, n1, h0, compact=use_plan)
-    x = _deconv_1d(x, -2, b2, n2, h1, compact=use_plan)
-    x = _deconv_1d(x, -1, b3, n3, h2, compact=use_plan)
-    if use_plan:
-        grid = plan(x)
-    else:
-        grid = local_ifftn3(x) * float(n1 * n2 * n3)
+    x = _deconv_1d(x, -3, b1, n1, h0)
+    x = _deconv_1d(x, -2, b2, n2, h1)
+    x = _deconv_1d(x, -1, b3, n3, h2)
+    grid = xform(x)
     n_lead = x.ndim - 4
     perm = tuple(range(n_lead)) + (n_lead + 1, n_lead + 2, n_lead + 3, n_lead)
     return jnp.transpose(grid, perm)

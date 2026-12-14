@@ -47,7 +47,7 @@ except ImportError:
 
 from common.collectives import device_put_process_local, ordered_psum, ordered_psum_scatter
 from common.fft_helpers import local_fftn3
-from common.fourier_plan import LocalFourierPlan
+from common.sphere_fft import SphereBoxPlan
 from common.log import get_logger
 from . import es_nufft as _en
 
@@ -2514,8 +2514,11 @@ def _ub_grids_cached(problem: RefineProblem, c_kf_d, kq_d, w_d, plan: _WindowPla
 
     k0, k1, k2 = 2 * g_bounds[0] + 1, 2 * g_bounds[1] + 1, 2 * g_bounds[2] + 1
     k_tot = k0 * k1 * k2
-    flat_k_np = ((((miller_np[:, :, 0] % k0) * k1 + (miller_np[:, :, 1] % k1)) * k2 + (miller_np[:, :, 2] % k2))
-                 .astype(np.int32))
+    flat_k_np = np.where(
+        live_np,
+        (((miller_np[:, :, 0] % k0) * k1 + (miller_np[:, :, 1] % k1)) * k2 + (miller_np[:, :, 2] % k2)),
+        k_tot,
+    ).astype(np.int32)
     rep = NamedSharding(mesh, PartitionSpec())
     by_q = NamedSharding(mesh, PartitionSpec(axes))
     flat_k_d = device_put_process_local(np.ascontiguousarray(flat_k_np), rep)
@@ -2554,9 +2557,13 @@ def _ub_grids_cached(problem: RefineProblem, c_kf_d, kq_d, w_d, plan: _WindowPla
         src_extra_args = ()
         src_extra_specs = ()
 
-    in_sup = {-3 + d: _en._axis_support(g_bounds[d], b_box[d])
-              for d in range(3) if 2 * g_bounds[d] + 1 < b_box[d]}
-    fplan = LocalFourierPlan(b_box, (-3, -2, -1), sign=+1, norm="forward", in_support=in_sup, mesh=mesh)
+    splan = SphereBoxPlan.from_supports(
+        b_box,
+        _en._axis_support(g_bounds[0], b_box[0]),
+        _en._axis_support(g_bounds[1], b_box[1]),
+        _en._axis_support(g_bounds[2], b_box[2]),
+    )
+    fplan = splan.plan_to_rbox(norm="forward", mesh=mesh)
     ub_beta = _en.default_beta(ub_w, ub_sigma)
 
     read_fn = problem.read_psi_G
@@ -2642,8 +2649,7 @@ def _ub_grids_cached(problem: RefineProblem, c_kf_d, kq_d, w_d, plan: _WindowPla
 
                 def one_lblk(fk_acc, lb_a):
                     cl_b, ck_b = lb_a                                       # (lb, ns, ng), (nb_r, lb, npr)
-                    ul_box = (jnp.zeros((lb, ns, k_tot), jnp.complex128)
-                              .at[:, :, fl_k].add(cl_b).reshape(lb, ns, k0, k1, k2))
+                    ul_box = splan.scatter_to_compact(cl_b, fl_k, compact_index=True)
                     ul_r = fplan(ul_box)                                    # (lb, ns, b0, b1, b2)
                     if ub_mode != 2:
                         d_g = _pin_rm(ck_b.reshape(nb_r, lb * npr).T @ c_r_mat).reshape(lb, npr, ns, ng)
@@ -2656,8 +2662,7 @@ def _ub_grids_cached(problem: RefineProblem, c_kf_d, kq_d, w_d, plan: _WindowPla
                     d_blks = jnp.swapaxes(d_g.reshape(lb, n_pb, pb, ns, ng), 0, 1)
 
                     def one_pblk(dg_p):
-                        vr_box = (jnp.zeros((lb, pb, ns, k_tot), jnp.complex128)
-                                  .at[:, :, :, fl_kp].add(dg_p).reshape(lb, pb, ns, k0, k1, k2))
+                        vr_box = splan.scatter_to_compact(dg_p, fl_kp, compact_index=True)
                         vr_r = fplan(vr_box)                                # (lb, pb, ns, b0, b1, b2)
                         return jnp.sum(jnp.conj(ul_r)[:, None, :, :, :, :] * vr_r, axis=(0, 2))
 

@@ -469,10 +469,20 @@ def _resolve_symmetry(args, wfn):
     if args.no_symmetries:
         return None, None, None, 1, False
     _load_deps()
-    from symmetry_maps import recover_atomic_space_group
+    from symmetry_maps import filter_lattice_invariant_group, recover_atomic_space_group
     R, Rinv, tau = recover_atomic_space_group(
         np.asarray(wfn.avec), np.asarray(wfn.atom_crys),
         np.asarray(wfn.atom_types))
+    n_atomic = int(R.shape[0])
+    fft_grid = getattr(wfn, "fft_grid", None)
+    if fft_grid is not None:
+        R, Rinv, tau, _ = filter_lattice_invariant_group(fft_grid, R, Rinv, tau)
+        if int(R.shape[0]) < n_atomic:
+            log.info(
+                f"Centroid symmetry: filtered atomic space group {n_atomic} -> "
+                f"{int(R.shape[0])} FFT-grid-invariant ops for grid "
+                f"{tuple(int(v) for v in fft_grid)}"
+            )
     n_sym = int(R.shape[0])
     determinants = np.rint(np.linalg.det(Rinv)).astype(np.int32)
     n_improper = int(np.count_nonzero(determinants < 0))
@@ -569,8 +579,9 @@ def _count_rule(args, wfn, densities=None):
     from .count_rule import count_rule_for_windows
     resolve_sigma_ncond(args, wfn, log.debug)
     left, right, _ = prune_band_ranges(args, *_resolve_sigma_window(args, wfn))
-    pair = (None if not densities
+    pair = (None if not densities or "left" not in densities or "right" not in densities
             else (densities["left"], densities["right"]))
+    rho_occ = densities.get("occupied") if densities else None
     return count_rule_for_windows(
         left=left, right=right, nspinor=int(wfn.nspinor),
         n_occ_bands=int(wfn.nelec),
@@ -578,7 +589,8 @@ def _count_rule(args, wfn, densities=None):
         atomic_numbers=[int(z) for z in np.asarray(wfn.atom_types)],
         tolerance_mev=float(args.tolerance),
         n_semicore=getattr(args, "semicore_bands", None),
-        densities=pair, cell_volume=float(wfn.cell_volume))
+        densities=pair, cell_volume=float(wfn.cell_volume),
+        rho_occ=rho_occ)
 
 
 def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
@@ -595,7 +607,7 @@ def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
 
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
                     densities=None, density_windows=None, psi_stash=None,
-                    band_sink=None):
+                    band_sink=None, vacuum_meta=None):
     """Build the feature-row norm used by both k-means and pruning.
 
     ``band_sink`` (the face step of the refinement, the default
@@ -636,9 +648,20 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
         f"{channel}); [{range_label}], unit band weights")
     from .sampling_metric import build_feature_metric_diagonal
     keep = densities is not None and mode == "charge"
+    deck = getattr(args, "sigma_deck", None) or {}
+    raw_dim = deck.get("sys_dim")
+    sys_dim = None if raw_dim is None else int(raw_dim)
+    want_val = (
+        int(n_val) > 0
+        and ((sys_dim is not None and sys_dim < 3)
+             or (sys_dim is None and left_range[1] > int(n_val)))
+    )
+    val_out: dict = {}
     metric_kw = {}
     fallback_densities = False
-    if (density_windows is not None and keep) or (psi_stash is not None and mode == "charge"):
+    if ((density_windows is not None and keep)
+            or (psi_stash is not None and mode == "charge")
+            or want_val):
         import inspect
         sig_params = inspect.signature(build_feature_metric_diagonal).parameters
         if density_windows is not None and keep:
@@ -649,6 +672,9 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
                 fallback_densities = True
         if psi_stash is not None and mode == "charge" and "retain_psi_out" in sig_params:
             metric_kw["retain_psi_out"] = psi_stash
+        if want_val and "valence_window" in sig_params and "valence_density_out" in sig_params:
+            metric_kw["valence_window"] = (0, int(n_val))
+            metric_kw["valence_density_out"] = val_out
     if band_sink is not None and mode == "charge":
         metric_kw["band_sink"] = band_sink
     metric_diagonal = build_feature_metric_diagonal(
@@ -666,6 +692,31 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     if R is not None:
         from .charge_density import symmetrize_on_grid
         metric_diagonal = symmetrize_on_grid(metric_diagonal, R, tau)
+    unmasked_diag = metric_diagonal
+    vacuum_masked = False
+    if val_out.get("rho") is not None:
+        rho_val = val_out["rho"]
+        if R is not None:
+            from .charge_density import symmetrize_on_grid
+            rho_val = symmetrize_on_grid(rho_val, R, tau)
+        from .count_rule import material_support_weight
+        per = 1.0 if int(wfn.nspinor) >= 2 else 2.0
+        support, vac_frac = material_support_weight(
+            rho_val, float(wfn.cell_volume), n_val_electrons=per * float(n_val))
+        apply_mask = (
+            (sys_dim is not None and sys_dim < 3)
+            or (sys_dim is None and left_range[1] > int(n_val) and vac_frac >= 0.25)
+        )
+        if apply_mask:
+            metric_diagonal = metric_diagonal * support
+            vacuum_masked = True
+            log.info(
+                f"Vacuum support mask active (sys_dim={sys_dim}, "
+                f"{100.0 * (1.0 - vac_frac):.1f}% active slab+skin, "
+                f"{100.0 * vac_frac:.1f}% zeroed vacuum)"
+            )
+            if densities is not None:
+                densities["occupied"] = rho_val
     power = float(args.weight_power)
     if power == 0.5:
         weight = np.sqrt(metric_diagonal)
@@ -673,6 +724,13 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     else:
         weight = np.maximum(metric_diagonal, 0.0) ** power
         mass = f"power {power:g} of"
+    if vacuum_meta is not None:
+        vacuum_meta["masked"] = vacuum_masked
+        if vacuum_masked:
+            vacuum_meta["unmasked_weight"] = (
+                np.sqrt(unmasked_diag) if power == 0.5
+                else np.maximum(unmasked_diag, 0.0) ** power
+            )
     label = (
         f"{mass}(diag q=0 {mode} Gram), left={left_range}, "
         f"right={right_range}, unit band weights")
@@ -680,7 +738,7 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
 
 
 def _snap_and_unfold(centroids_frac, lattice, weight, orbit_aware,
-                     Rinv, tau, n_sym, M_cand):
+                     Rinv, tau, n_sym, M_cand, *, positive_only: bool = False):
     """Fractional centroids → distinct rows of the lattice ``lattice``.
 
     ``lattice`` ``(M1, M2, M3)`` is the lattice the weight is sampled on (the
@@ -701,7 +759,7 @@ def _snap_and_unfold(centroids_frac, lattice, weight, orbit_aware,
                   f"{indices.shape[0]} distinct centroids (n_sym={n_sym})")
         before = len(indices)
         indices = _restore_orbit_pool(
-            indices, lattice, weight, Rinv, tau, M_cand)
+            indices, lattice, weight, Rinv, tau, M_cand, positive_only=True)
         if len(indices) > before:
             # Orbit ids for every point, the restored ones included, before
             # grouped pruning.
@@ -721,7 +779,7 @@ def _snap_and_unfold(centroids_frac, lattice, weight, orbit_aware,
 
     log.debug(f"⚠ {n_dups} duplicates; redistributing to nearby grid points...")
     snapped = ensure_unique_centroids(
-        centroids_frac, lattice, rho=weight)
+        centroids_frac, lattice, rho=weight, positive_only=positive_only)
     indices = (np.round(snapped * np.asarray(lattice))
                .astype(np.int64) % np.asarray(lattice))
     return indices, snapped, snapped.shape[0], None
@@ -1007,18 +1065,22 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                 n_points_hint=_points_hint(args, wfn))
             if kept_bands is not None and kept_bands.mixer is not None:
                 weight_kw["band_sink"] = kept_bands.mixer
+    vacuum_meta: dict = {}
     with timing.section("setup.weight"):
+        import inspect
+        rw_params = inspect.signature(_resolve_weight).parameters
+        vmeta_kw = {"vacuum_meta": vacuum_meta} if "vacuum_meta" in rw_params else {}
         if density_start:
             occupied = ((0, int(n_val)), (0, int(n_val)))
             prune_left, prune_right, _ = prune_band_ranges(args, n_val, n_cond)
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied,
                 densities=densities, density_windows=(prune_left, prune_right),
-                psi_stash=psi_stash, **weight_kw)
+                psi_stash=psi_stash, **weight_kw, **vmeta_kw)
         else:
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities,
-                psi_stash=psi_stash, **weight_kw)
+                psi_stash=psi_stash, **weight_kw, **vmeta_kw)
     counted = _count_rule(args, wfn, densities)
 
     auto = args.n_centroids == AUTO_COUNT
@@ -1032,6 +1094,16 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                      f"{'refined' if refine else 'unrefined'} points")
     N_c = int(args.n_centroids)
     M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
+    vacuum_masked = bool(vacuum_meta.get("masked", False))
+    if vacuum_masked:
+        n_active_pts = int(np.count_nonzero(weight > 0.0))
+        if n_active_pts < M_cand:
+            log.warning(
+                f"vacuum support mask leaves fewer active points ({n_active_pts}) "
+                f"than M_cand={M_cand}; falling back to unmasked weight"
+            )
+            weight = vacuum_meta["unmasked_weight"]
+            vacuum_masked = False
     if M_cand != N_c:
         log.debug(f"Over-sampling: k-means M = {M_cand}, prune to "
                   f"n_centroids = {N_c} (ratio {oversample:g})")
@@ -1143,9 +1215,12 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                 kmeans_section.watch(lbl_i, cent_i, _lloyd_steps, _lloyd_move_sq)
             centroids_frac = np.asarray(cent_i)
             with timing.section("snap_unfold"):
+                import inspect
+                su_params = inspect.signature(_snap_and_unfold).parameters
+                su_kw = {"positive_only": vacuum_masked} if "positive_only" in su_params else {}
                 idx_i, snap_i, nu_i, oid_i = _snap_and_unfold(
                     centroids_frac, fft_grid, weight, orbit_aware,
-                    Rinv, tau, n_sym, M_cand)
+                    Rinv, tau, n_sym, M_cand, **su_kw)
             return idx_i, snap_i, nu_i, oid_i, lbl_i, cent_i
 
         centroid_indices, centroids_snapped, n_unique, orbit_id_arr, labels, centroids = _place_seed(0)
@@ -1216,7 +1291,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                 kept_bands = None               # the context owns them now
                 if psi_stash is not None:
                     psi_stash.clear()
-            best, met = None, False
+            from common.collectives import broadcast_from_process
+            best, best_x_near, met = None, float("inf"), False
             asked = float(getattr(args, "tolerance", 5.0))
             for i in range(n_starts):
                 if i == 0:
@@ -1229,22 +1305,34 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                         windows=(left, right), deck=getattr(args, "sigma_deck", None),
                         mesh=mesh, log=log, accept_cap=(mode == "auto"),
                         context=refine_ctx)
+                # Broadcast rank 0's x_near & stop verdict so multi-rank loops
+                # select the identical start and exit/continue in lockstep.
+                x_local = float(refined.receipt["x_near"])
+                decision = broadcast_from_process(
+                    np.asarray(
+                        [x_local, 1.0 if ((not starts_fixed) and (x_local <= asked)) else 0.0],
+                        dtype=np.float64,
+                    ),
+                    src_rank=0, mesh=mesh,
+                )
+                x_near_cur = float(decision[0])
+                stop_now = bool(decision[1] > 0.5)
                 tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
                               float(refined.receipt["j_start"]),
                               float(refined.receipt["j_end"]),
-                              float(refined.receipt["x_near"])))
+                              x_near_cur))
                 if n_starts > 1:
                     row(f"start {i + 1}", f"seed {tried[-1][0]}, {tried[-1][1]} "
                                           f"points: J {tried[-1][2]:.4e} -> "
                                           f"{tried[-1][3]:.4e}; exchange error "
                                           f"near the gap {tried[-1][4]:.2f} meV "
                                           f"({_estimate_source(refined.receipt)})")
-                if best is None or (float(refined.receipt["x_near"])
-                                    < float(best.receipt["x_near"])):
+                if best is None or x_near_cur < best_x_near:
                     best = refined
+                    best_x_near = x_near_cur
                 # the first start whose estimate meets the tolerance is
                 # written; --starts K tries all K
-                if not starts_fixed and tried[-1][4] <= asked:
+                if stop_now:
                     met = True
                     break
             if prepared_grid is not None:

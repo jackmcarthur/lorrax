@@ -337,11 +337,13 @@ def _orbit_kmeans_from_density(wfn, rho_window: np.ndarray, n_points: int,
 
     mesh = single_device_mesh() if mesh_xy is None else mesh_xy
     mesh_axis = tuple(mesh.axis_names)
+    fft_grid = tuple(int(v) for v in wfn.fft_grid)
     R, Rinv, tau = symmetry_maps.recover_atomic_space_group(
         np.asarray(wfn.avec), np.asarray(wfn.atom_crys),
         np.asarray(wfn.atom_types))
+    R, Rinv, tau, _ = symmetry_maps.filter_lattice_invariant_group(
+        fft_grid, R, Rinv, tau)
     n_sym = int(R.shape[0])
-    fft_grid = tuple(int(v) for v in wfn.fft_grid)
     avec_bohr = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)
     w_sym = symmetrize_on_grid(rho_window, R, tau)
     if n_sym > 1:

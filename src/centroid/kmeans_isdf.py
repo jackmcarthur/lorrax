@@ -796,10 +796,19 @@ def _kmeans_pp_init_static(
 
     dtype = positions_frac.dtype
     tiny = jnp.finfo(dtype).tiny
-    log_rho = jnp.log(jnp.maximum(rho_flat.astype(dtype), tiny))
-    if n_logical is not None:
-        log_rho = jnp.where(jnp.arange(rho_flat.shape[0]) < n_logical,
-                            log_rho, -jnp.inf)
+    rho_d = rho_flat.astype(dtype)
+    logical = (
+        (jnp.arange(rho_flat.shape[0]) < n_logical)
+        if n_logical is not None
+        else jnp.ones(rho_flat.shape, dtype=bool)
+    )
+    valid_rho = logical & (rho_d > 0.0)
+    any_pos = jnp.any(valid_rho)
+    log_rho = jnp.where(
+        any_pos,
+        jnp.where(valid_rho, jnp.log(jnp.maximum(rho_d, tiny)), -jnp.inf),
+        jnp.where(logical, 0.0, -jnp.inf),
+    )
 
     key, sub = jax.random.split(key)
 
@@ -875,7 +884,12 @@ def _pick_c_block(n_c: int, preferred: int = _DEFAULT_C_BLOCK) -> int:
 @partial(jax.jit, static_argnames=('n_c',))
 def _weighted_random_indices(rho_flat, key, *, n_c):
     """Draw the existing weighted seeds in one compiled program."""
-    probability = rho_flat / jnp.sum(rho_flat)
+    total = jnp.sum(rho_flat)
+    probability = jnp.where(
+        total > 0.0,
+        rho_flat / jnp.where(total > 0.0, total, 1.0),
+        1.0 / float(rho_flat.shape[0]),
+    )
     return jax.random.choice(
         key, rho_flat.shape[0], shape=(n_c,), p=probability, replace=False)
 
@@ -976,9 +990,12 @@ def prepare_kmeans_grid(
     reduced = (grid_orbit_representatives(rho, Rinv_np, tau_np, R=R_np)
                if orbit_aware else None)
     use_orbit_init = (reduced is not None) and (
-        bool(orbit_init) if orbit_init is not None else int(rho.size) > 65536
+        True if init_method == 'random' else
+        (bool(orbit_init) if orbit_init is not None else int(rho.size) > 65536)
     )
-    need_full_grid = (not use_orbit_init) or (init_method != 'kpp') or return_labels
+    need_full_grid = (not use_orbit_init) or (
+        init_method == 'random' and not orbit_aware and int(rho.size) <= 65536
+    ) or return_labels
     if need_full_grid:
         positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
         n_grid_logical, n_grid_padded = grid.logical, grid.carrier
@@ -1102,7 +1119,16 @@ def weighted_kmeans_jax(
         n_grid_logical, n_grid_padded = (
             prepared.n_grid_logical, prepared.n_grid_padded
         )
-        need_full_now = (init_method != 'kpp') or return_labels
+        use_dist_random = (init_method == 'random') and (orbit_aware or n_grid_logical > 65536)
+        use_orbit_random = (
+            use_dist_random and orbit_aware and (reduced is not None)
+            and (N_c <= init_grid.logical)
+        )
+        need_full_now = (
+            (init_method == 'random' and not use_orbit_random)
+            or (init_method == 'kpp' and not prepared.use_orbit_init)
+            or return_labels
+        )
         if need_full_now and positions is None:
             positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
             n_grid_logical, n_grid_padded = grid.logical, grid.carrier
@@ -1120,6 +1146,18 @@ def weighted_kmeans_jax(
                     n_logical=init_grid.logical,
                     mesh=mesh, mesh_axis=mesh_axis,
                 )
+            elif use_dist_random:
+                src_pos, src_rho, src_grid = (
+                    (init_positions, init_rho, init_grid) if use_orbit_random
+                    else (positions, rho_flat, grid)
+                )
+                centroids = dist.grid_weighted_random_points(
+                    src_pos, src_rho, N_c, jax.random.PRNGKey(seed),
+                    n_logical=src_grid.logical, mesh=mesh, grid_axis=mesh_axis,
+                )
+                if orbit_aware:
+                    centroids = _sym.canonicalize_orbit(
+                        centroids, prepared.Rinv_dev, prepared.tau_dev)
             else:
                 idx = _weighted_random_indices(
                     rho_flat, jax.random.PRNGKey(seed), n_c=N_c)
@@ -1210,47 +1248,69 @@ def snap_centroids_to_grid(
     return indices, indices.astype(float) / fft_grid, n_duplicates
 
 
-def _highest_weight_free_points(weight, occupied, total, count):
+def _highest_weight_free_points(
+    weight, occupied, total, count, *, positive_only: bool = False,
+):
     """Top free grid indices, ordered by weight then flat index.
 
     Partition one scalar-grid copy for the cutoff, then collect only the
     requested prefix in bounded blocks. Never sort or retain all free-grid
     indices. Occupied points sort after all finite weights; the block masks
-    also exclude them when the input contains NaNs.
+    also exclude them when the input contains NaNs. When ``positive_only=True``
+    and ``weight is not None``, non-positive and non-finite entries are excluded.
     """
-    count = min(int(count), int(total)-len(occupied))
-    if count == 0:
-        return np.empty(0, dtype=np.int64)
-    if weight is None:
-        # At most len(occupied) entries of this prefix can be unavailable.
-        return np.setdiff1d(np.arange(count+len(occupied)), occupied,
-                            assume_unique=True)[:count]
-    flat = np.asarray(weight, dtype=np.float64).reshape(-1)
-    scores = -flat
-    scores[occupied] = np.nan
-    scores.partition(count-1)
-    cutoff = scores[count-1]
-    del scores
+    if weight is None or not positive_only:
+        count = min(int(count), int(total) - len(occupied))
+        if count == 0:
+            return np.empty(0, dtype=np.int64)
+        if weight is None:
+            # At most len(occupied) entries of this prefix can be unavailable.
+            return np.setdiff1d(np.arange(count + len(occupied)), occupied,
+                                assume_unique=True)[:count]
+        flat = np.asarray(weight, dtype=np.float64).reshape(-1)
+        scores = -flat
+        scores[occupied] = np.nan
+        scores.partition(count - 1)
+        cutoff = scores[count - 1]
+        del scores
+        invalid = None
+    else:
+        flat = np.asarray(weight, dtype=np.float64).reshape(-1)
+        invalid = (~np.isfinite(flat)) | (flat <= 0.0)
+        invalid[occupied] = True
+        avail = int(total) - int(np.count_nonzero(invalid))
+        count = min(int(count), avail)
+        if count == 0:
+            return np.empty(0, dtype=np.int64)
+        scores = -flat
+        scores[invalid] = np.nan
+        scores.partition(count - 1)
+        cutoff = scores[count - 1]
+        del scores
 
     better_parts, tie_parts, n_ties = [], [], 0
     block = max(1 << 16, count)
     for start in range(0, total, block):
-        stop = min(start+block, total)
+        stop = min(start + block, total)
         values = -flat[start:stop]
         if np.isnan(cutoff):
             better, tied = ~np.isnan(values), np.isnan(values)
         else:
             better, tied = values < cutoff, values == cutoff
-        lo, hi = np.searchsorted(occupied, (start, stop))
-        local = occupied[lo:hi]-start
-        better[local] = tied[local] = False
-        better_parts.append(np.flatnonzero(better)+start)
+        if invalid is not None:
+            inv_blk = invalid[start:stop]
+            better[inv_blk] = tied[inv_blk] = False
+        else:
+            lo, hi = np.searchsorted(occupied, (start, stop))
+            local = occupied[lo:hi] - start
+            better[local] = tied[local] = False
+        better_parts.append(np.flatnonzero(better) + start)
         if n_ties < count:
-            ties = np.flatnonzero(tied)[:count-n_ties]+start
+            ties = np.flatnonzero(tied)[:count - n_ties] + start
             tie_parts.append(ties)
             n_ties += len(ties)
     better = np.concatenate(better_parts)
-    ties = np.concatenate(tie_parts)[:count-len(better)]
+    ties = np.concatenate(tie_parts)[:count - len(better)]
     take = np.concatenate((better, ties))
     return take[np.lexsort((take, -flat[take]))]
 
@@ -1259,6 +1319,8 @@ def ensure_unique_centroids(
     centroids_frac: np.ndarray,
     fft_grid: tuple[int, int, int],
     rho: np.ndarray | None = None,
+    *,
+    positive_only: bool = False,
 ) -> np.ndarray:
     """Snap to the FFT grid; redistribute duplicates onto the highest-density
     unoccupied grid points (flat-index order for equal weights or no ρ).
@@ -1274,7 +1336,8 @@ def ensure_unique_centroids(
     if n_dups == 0:
         return indices.astype(float) / fft_grid
 
-    take = _highest_weight_free_points(rho, occupied, Nx*Ny*Nz, n_dups)
+    take = _highest_weight_free_points(
+        rho, occupied, Nx * Ny * Nz, n_dups, positive_only=positive_only)
     if take.shape[0] < n_dups:
         log.warning(
             f"ensure_unique_centroids: only {take.shape[0]} unoccupied "
@@ -1333,7 +1396,10 @@ def grid_orbit_canonical(fft_grid, Rinv, tau, *, R=None) -> np.ndarray:
     """
     grid_tuple = tuple(int(v) for v in np.asarray(fft_grid, dtype=np.int64).reshape(3))
     rinv_arr = np.ascontiguousarray(Rinv, dtype=np.int64)
-    tau_arr = np.ascontiguousarray(tau, dtype=np.float64)
+    tau_arr = np.ascontiguousarray(
+        _sym.exact_translations(np.ascontiguousarray(tau, dtype=np.float64)),
+        dtype=np.float64,
+    )
     cache_key = (grid_tuple, rinv_arr.tobytes(), rinv_arr.shape,
                  tau_arr.tobytes(), tau_arr.shape)
     hit = _GRID_ORBIT_CANONICAL_CACHE.get(cache_key)
@@ -1380,7 +1446,9 @@ def grid_orbit_representatives(weight, Rinv, tau, *, R=None):
     return flat_index, summed[flat_index]
 
 
-def _restore_orbit_pool(indices, fft_grid, weight, Rinv, tau, target):
+def _restore_orbit_pool(
+    indices, fft_grid, weight, Rinv, tau, target, *, positive_only: bool = True,
+):
     """Restore snapped duplicate points with complete, unoccupied orbits.
 
     As on the literal-point route, prefer the highest-weight free grid
@@ -1406,7 +1474,12 @@ def _restore_orbit_pool(indices, fft_grid, weight, Rinv, tau, target):
     present = np.bincount(canonical[occupied], minlength=total)
     if np.any((present > 0) & (present != sizes)):
         raise RuntimeError("snapped centroid pool is not closed under its spatial orbits")
-    free = np.flatnonzero((sizes > 0) & (present == 0))
+    orbit_weight = np.bincount(
+        canonical, weights=np.maximum(weights, 0.0), minlength=total)
+    free_mask = (sizes > 0) & (present == 0)
+    if positive_only and bool(np.any(orbit_weight > 0.0)):
+        free_mask &= (orbit_weight > 0.0)
+    free = np.flatnonzero(free_mask)
     # Flat grid index makes equal-weight choices deterministic.
     free = free[np.lexsort((free, -weights[free]))]
     parts = [np.asarray(indices, dtype=np.int64)]

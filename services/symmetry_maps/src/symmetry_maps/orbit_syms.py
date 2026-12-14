@@ -113,6 +113,40 @@ def lattice_grid_point_group(bvec, kgrid) -> np.ndarray:
     return np.asarray(rows, dtype=np.int32)
 
 
+#: Largest ``|N_a τ_a − integer|`` in grid steps for a translation to count as
+#: on the FFT grid in :func:`fft_grid_pullback_perm` (fields on the box: the
+#: density, the Hartree potential, the k-means weight).  Tighter than
+#: :data:`symmetry_maps.lattice_rows.LATTICE_TAU_STEP_TOL` because a box has
+#: at most a few hundred points per axis, where translations read from a WFN
+#: sit 1e-12 of a step from the grid.
+FFT_GRID_TAU_STEP_TOL = 1.0e-8
+
+#: Maximum denominator for rational snapping of crystallographic translations.
+TAU_SNAP_DENOMINATOR = 48
+#: Tolerance within which a translation component snaps to exact ``p/q``.
+TAU_SNAP_TOL = 1.0e-6
+
+
+def exact_translations(
+    tau,
+    *,
+    tol: float = TAU_SNAP_TOL,
+    max_denominator: int = TAU_SNAP_DENOMINATOR,
+) -> np.ndarray:
+    """Snap each component within ``tol`` of a fraction ``p/q`` (``q <= max_denominator``)
+    to exact ``float(Fraction(p, q))``; components outside ``tol`` stay unchanged."""
+    from fractions import Fraction
+    t = np.asarray(tau, dtype=np.float64).copy()
+    tol_f = float(tol)
+    max_den = int(max_denominator)
+    for idx in np.ndindex(t.shape):
+        val = float(t[idx])
+        frac = Fraction(val).limit_denominator(max_den)
+        if abs(float(frac) - val) <= tol_f:
+            t[idx] = float(frac)
+    return t
+
+
 def _canonical_fractional_translation(tau: np.ndarray, tol: float) -> np.ndarray:
     """Canonical representative of a translation modulo lattice vectors."""
     out = np.mod(np.asarray(tau, dtype=np.float64), 1.0)
@@ -351,7 +385,10 @@ def recover_atomic_space_group(
             if _maps_decorated_atoms(
                     positions, species_id, Rinv, tau, tol=tol,
                     key_period=key_period, buckets=buckets):
-                accepted.append((Rinv.copy(), tau.copy()))
+                snap_tol = min(float(tol), 1.0e-4)
+                tau_snap = _canonical_fractional_translation(
+                    exact_translations(tau, tol=snap_tol), tol)
+                accepted.append((Rinv.copy(), tau_snap.copy()))
 
     _validate_spatial_seitz_group(accepted, tol=tol)
 
@@ -370,6 +407,54 @@ def recover_atomic_space_group(
     tau_table = np.asarray([row[1] for row in accepted], dtype=np.float64)
     R_table = np.rint(np.linalg.inv(Rinv_table)).astype(np.int32)
     return R_table, Rinv_table, tau_table
+
+
+def filter_lattice_invariant_group(
+    lattice,
+    R,
+    Rinv,
+    tau,
+    *,
+    tau_snap_tol: float = TAU_SNAP_TOL,
+    tau_step_tol: float = FFT_GRID_TAU_STEP_TOL,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Snap near-rational translations and retain the exact subgroup preserving ``lattice``.
+
+    Every kept op satisfies both ``M_a * Rinv[s,a,b] % M_b == 0`` and
+    ``|M_a * tau[s,a] - rint(M_a * tau[s,a])| <= tau_step_tol``.
+    The stabilizer of a lattice in any finite space group is automatically a closed
+    subgroup; closure and identity are explicitly verified before returning.
+    Returns ``(R_keep, Rinv_keep, tau_keep, kept_mask)``.
+    """
+    from .lattice_rows import lattice_integer_action
+    lat = _checked_lattice(lattice)
+    R_arr = np.asarray(R, dtype=np.int32).reshape(-1, 3, 3)
+    Rinv_arr = np.asarray(Rinv, dtype=np.int32).reshape(-1, 3, 3)
+    tau_arr = _canonical_fractional_translation(
+        exact_translations(tau, tol=tau_snap_tol), tau_snap_tol)
+    # For coarse FFT boxes (M_a <= 512, step >= 2e-3 >> 1e-6), also snap shifted-origin
+    # fractions k / M_a with denominator > 48 (e.g. 1/60 on a 60^3 grid) safely.
+    for a in range(3):
+        if int(lat[a]) <= 512:
+            scaled = tau_arr[:, a] * float(lat[a])
+            nearest = np.rint(scaled)
+            close = np.abs(scaled - nearest) <= float(tau_snap_tol) * float(lat[a])
+            tau_arr[close, a] = (nearest[close].astype(np.int64) % int(lat[a])) / float(lat[a])
+    _, _, ok = lattice_integer_action(lat, Rinv_arr, tau_arr, tau_step_tol=tau_step_tol)
+    if not ok.any():
+        eye = np.eye(3, dtype=np.int32)[None]
+        return eye, eye.copy(), np.zeros((1, 3), dtype=np.float64), np.zeros(len(ok), dtype=bool)
+    R_k, Rinv_k, tau_k = R_arr[ok], Rinv_arr[ok], tau_arr[ok]
+    try:
+        _validate_spatial_seitz_group(
+            [(ri.astype(np.int64), tk) for ri, tk in zip(Rinv_k, tau_k)],
+            tol=max(float(tau_snap_tol), 1.0e-6),
+        )
+    except RuntimeError:
+        eye = np.eye(3, dtype=np.int32)[None]
+        id_mask = np.zeros(len(ok), dtype=bool)
+        return eye, eye.copy(), np.zeros((1, 3), dtype=np.float64), id_mask
+    return R_k, Rinv_k, tau_k, ok
 
 def grid_point_image_perm(fft_grid, M) -> np.ndarray:
     """FFT-grid permutation of a SYMMORPHIC INTEGER point-group operation.
@@ -590,7 +675,10 @@ def orbit_images(reps: jnp.ndarray,
     (Si Fd-3m glides), only the BGW convention closes the orbit
     properly.
     """
-    return jax.vmap(lambda Ri, t: (reps @ Ri.T + t) % 1.0)(Rinv, tau)
+    def _wrap1(Ri, t):
+        img = (reps @ Ri.T + t) % 1.0
+        return jnp.where(img >= 1.0, 0.0, img)
+    return jax.vmap(_wrap1)(Rinv, tau)
 
 
 _CANON_INV = np.int64(10**12)
@@ -632,7 +720,7 @@ def _orbit_lex_winner(images: jnp.ndarray) -> jnp.ndarray:
     Uses integer lex ordering (`jnp.lexsort` on int64 triples) instead of a
     floating composite key. Robust against fp noise; deterministic.
     """
-    keys = jnp.round(images * _CANON_INV).astype(jnp.int64)  # (n_sym, n_rep, 3)
+    keys = jnp.mod(jnp.round(images * _CANON_INV).astype(jnp.int64), _CANON_INV)  # (n_sym, n_rep, 3)
     # lexsort: rightmost key is primary. We want primary = x, secondary = y,
     # tertiary = z, so pass (z, y, x). Result is sorted indices along axis 0.
     n_rep = images.shape[1]
@@ -1210,44 +1298,91 @@ def _centroid_hash(frac: np.ndarray, fft_grid: np.ndarray | None) -> str:
     return "f:" + h.hexdigest()
 
 
-def _min_image_residual(images: np.ndarray, cent: np.ndarray) -> np.ndarray:
-    """Per-image distance to the NEAREST centroid, minimum-image, in frac.
+_NEIGHBOR_26 = tuple(
+    (dx, dy, dz)
+    for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+    if (dx, dy, dz) != (0, 0, 0)
+)
 
-    Exact-key fast path first (a closed set hits every key and never pays
-    for a distance matrix), chunked pairwise for the misses only.
+
+def _min_image_residual(images: np.ndarray, cent: np.ndarray) -> np.ndarray:
+    """Per-image minimum-image Euclidean distance to the NEAREST centroid in frac.
+
+    Exact 3-pass pure-NumPy lookup (zero false negatives up to MAX_LATTICE_EXTENT=2,097,151):
+      1. Multi-hit center-cell check ([lo, hi) in sorted 10^6 keys); certifies exactness
+         wherever best <= margin (distance to center cell boundary).
+      2. Multi-hit 26-neighbor periodic cell check ONLY for images with best > margin;
+         certifies exactness wherever best < (1 - 1e-9) / base (by triangle inequality,
+         every point outside the 27-cell neighborhood has min-image norm >= 1 / base).
+      3. Chunked pairwise fallback ONLY for remaining misses (true distance >= 1e-6).
     """
     n_img = int(images.shape[0])
-    out = np.zeros(n_img, dtype=np.float64)
     if n_img == 0:
-        return out
+        return np.zeros(0, dtype=np.float64)
+    n_cent = int(cent.shape[0])
+    if n_cent == 0:
+        return np.full(n_img, np.inf, dtype=np.float64)
 
-    base = 10 ** _CLOSURE_KEY_DECIMALS
+    base = 10 ** _CLOSURE_KEY_DECIMALS          # 10^6; base^3 = 10^18 < 2^63 - 1
+    inv_base = 1.0 / float(base)
+    img_w = np.mod(np.asarray(images, dtype=np.float64), 1.0)
+    cnt_w = np.mod(np.asarray(cent, dtype=np.float64), 1.0)
 
-    def _pack_key(a):
-        k = np.rint((np.asarray(a, dtype=np.float64) % 1.0) * base)
-        k = k.astype(np.int64) % base
+    def _cell_coords(a):
+        return np.rint(a * float(base)).astype(np.int64) % base
+
+    def _pack(k):
         return (k[:, 0] * base + k[:, 1]) * base + k[:, 2]
 
-    ckey = _pack_key(cent)
-    ikey = _pack_key(images)
-    hit_to = np.full(n_img, -1, dtype=np.int64)
-    if ckey.size > 0:
-        order = np.argsort(ckey, kind="stable")
-        ckey_sorted = ckey[order]
-        pos = np.searchsorted(ckey_sorted, ikey, side="left")
-        in_bounds = pos < ckey_sorted.size
-        safe_pos = np.where(in_bounds, pos, 0)
-        matched = in_bounds & (ckey_sorted[safe_pos] == ikey)
-        hit_to[matched] = order[safe_pos[matched]]
-    hit = hit_to >= 0
-    if hit.any():
-        d = images[hit] - cent[hit_to[hit]]
-        d -= np.rint(d)
-        out[hit] = np.sqrt((d * d).sum(axis=-1))
-    miss = np.flatnonzero(~hit)
+    ck = _cell_coords(cnt_w)
+    ik = _cell_coords(img_w)
+    ckey = _pack(ck)
+    order = np.argsort(ckey, kind="stable")
+    ckey_sorted = ckey[order]
+
+    def _check_bucket(subset_idx: np.ndarray, keys: np.ndarray, best: np.ndarray) -> None:
+        lo = np.searchsorted(ckey_sorted, keys, side="left")
+        hi = np.searchsorted(ckey_sorted, keys, side="right")
+        counts = hi - lo
+        max_c = int(counts.max(initial=0))
+        for offset in range(max_c):
+            active = offset < counts
+            if not active.any():
+                break
+            sub = subset_idx[active]
+            c_idx = order[lo[active] + offset]
+            d = img_w[sub] - cnt_w[c_idx]
+            d -= np.rint(d)
+            dist = np.sqrt((d * d).sum(axis=-1))
+            best[sub] = np.minimum(best[sub], dist)
+
+    out = np.full(n_img, np.inf, dtype=np.float64)
+    all_idx = np.arange(n_img, dtype=np.int64)
+
+    # Pass 1: all centroids in each image's center cell
+    _check_bucket(all_idx, _pack(ik), out)
+
+    # Exactness margin to center-cell boundary (safe conservative fp64 slack)
+    off = img_w - ik.astype(np.float64) * inv_base
+    off -= np.rint(off)
+    margin = np.maximum(0.0, (0.5 - 1.0e-6) * inv_base - np.max(np.abs(off), axis=-1))
+
+    # Pass 2: 26 periodic neighbor cells for boundary-proximate or unhit images
+    need_27 = np.flatnonzero(out > margin)
+    if need_27.size > 0:
+        ik_sub = ik[need_27]
+        for dx, dy, dz in _NEIGHBOR_26:
+            nk = np.empty_like(ik_sub)
+            nk[:, 0] = (ik_sub[:, 0] + dx) % base
+            nk[:, 1] = (ik_sub[:, 1] + dy) % base
+            nk[:, 2] = (ik_sub[:, 2] + dz) % base
+            _check_bucket(need_27, _pack(nk), out)
+
+    # Pass 3: exact chunked pairwise ONLY for points not certified < 1 / base
+    miss = np.flatnonzero(out >= (1.0 - 1.0e-9) * inv_base)
     for beg in range(0, miss.size, _CLOSURE_BLOCK):
         blk = miss[beg:beg + _CLOSURE_BLOCK]
-        d = images[blk][:, None, :] - cent[None, :, :]
+        d = img_w[blk][:, None, :] - cnt_w[None, :, :]
         d -= np.rint(d)
         out[blk] = np.sqrt((d * d).sum(axis=-1)).min(axis=1)
     return out
@@ -2035,15 +2170,6 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
         n_symmetry_rows=n_rows,
         n_antiunitary_rows=int(np.count_nonzero(active_rows >= n_spatial)),
     )
-
-
-#: Largest ``|N_a τ_a − integer|`` in grid steps for a translation to count as
-#: on the FFT grid in :func:`fft_grid_pullback_perm` (fields on the box: the
-#: density, the Hartree potential, the k-means weight).  Tighter than
-#: :data:`symmetry_maps.lattice_rows.LATTICE_TAU_STEP_TOL` because a box has
-#: at most a few hundred points per axis, where translations read from a WFN
-#: sit 1e-12 of a step from the grid.
-FFT_GRID_TAU_STEP_TOL = 1.0e-8
 
 
 def fft_grid_pullback_perm(

@@ -48,6 +48,7 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
 import time
 import warnings
@@ -213,23 +214,84 @@ def _periodic_first_match_linf(
 ) -> np.ndarray:
     """Smallest ``j`` per query row with ``_periodic_max_delta(ref[j], queries[i]) < tol``, else ``-1``.
 
-    Pure-NumPy vectorized minimum-image search chunked over query rows so peak
-    memory stays small without importing ``scipy.spatial.cKDTree``.
+    Pure-NumPy 3D periodic tolerance-grid spatial bucketing: cell width
+    ``h = 1 / period > tol`` guarantees every minimum-image match lies within
+    the 27 periodic neighbor cells (``{-1, 0, 1}^3``) while preserving exact
+    smallest-``j`` semantics bit-for-bit without importing ``scipy``.
     """
-    n_ref = int(ref.shape[0])
-    n_q = int(queries.shape[0])
+    ref_a = np.asarray(ref, dtype=np.float64)
+    q_a = np.asarray(queries, dtype=np.float64)
+    n_ref = int(ref_a.shape[0])
+    n_q = int(q_a.shape[0])
     out = np.full(n_q, -1, dtype=np.int64)
-    if n_ref == 0 or n_q == 0:
+    tol_f = float(tol)
+    if n_ref == 0 or n_q == 0 or not math.isfinite(tol_f) or tol_f <= 0.0:
         return out
-    chunk_q = max(1, min(2048, 524_288 // n_ref))
-    for start in range(0, n_q, chunk_q):
-        end = min(start + chunk_q, n_q)
-        d = ref[None, :, :] - queries[start:end, None, :]
-        d -= np.rint(d)
-        hits = np.max(np.abs(d), axis=2) < tol
-        has_hit = np.any(hits, axis=1)
-        if np.any(has_hit):
-            out[start:end][has_hit] = np.argmax(hits[has_hit], axis=1)
+    if tol_f > 0.5:
+        out[:] = 0
+        return out
+
+    period = max(1, min(1 << 20, int(math.floor(1.0 / (tol_f * (1.0 + 1.0e-9))))))
+    if period < 3 or n_ref <= 32:
+        chunk_q = max(1, min(2048, 524_288 // max(1, n_ref)))
+        for start in range(0, n_q, chunk_q):
+            end = min(start + chunk_q, n_q)
+            d = ref_a[None, :, :] - q_a[start:end, None, :]
+            d -= np.rint(d)
+            hits = np.max(np.abs(d), axis=2) < tol_f
+            has_hit = np.any(hits, axis=1)
+            if np.any(has_hit):
+                out[start:end][has_hit] = np.argmax(hits[has_hit], axis=1)
+        return out
+
+    ref_w = np.mod(ref_a, 1.0)
+    q_w = np.mod(q_a, 1.0)
+    p64 = np.int64(period)
+    p2 = p64 * p64
+
+    ref_cell = np.floor(ref_w * float(period)).astype(np.int64) % p64
+    q_cell = np.floor(q_w * float(period)).astype(np.int64) % p64
+
+    ref_keys = ref_cell[:, 0] * p2 + ref_cell[:, 1] * p64 + ref_cell[:, 2]
+    order = np.argsort(ref_keys, kind="stable")
+    sorted_keys = ref_keys[order]
+    uniq_keys, starts, counts = np.unique(
+        sorted_keys, return_index=True, return_counts=True
+    )
+    n_uniq = int(uniq_keys.size)
+
+    best = np.full(n_q, n_ref, dtype=np.int64)
+    for dx in (-1, 0, 1):
+        cx = (q_cell[:, 0] + dx) % p64
+        for dy in (-1, 0, 1):
+            cy = (q_cell[:, 1] + dy) % p64
+            cxy = cx * p2 + cy * p64
+            for dz in (-1, 0, 1):
+                nkeys = cxy + (q_cell[:, 2] + dz) % p64
+                pos = np.searchsorted(uniq_keys, nkeys)
+                in_bounds = pos < n_uniq
+                safe_pos = np.where(in_bounds, pos, 0)
+                hit_q = np.flatnonzero(in_bounds & (uniq_keys[safe_pos] == nkeys))
+                if hit_q.size == 0:
+                    continue
+                bucket_idx = pos[hit_q]
+                b_starts = starts[bucket_idx]
+                b_counts = counts[bucket_idx]
+                total_pairs = int(b_counts.sum())
+                if total_pairs == 0:
+                    continue
+                q_rep = np.repeat(hit_q, b_counts)
+                cum = np.cumsum(b_counts)
+                intra = np.arange(total_pairs, dtype=np.int64) - np.repeat(cum - b_counts, b_counts)
+                cand_j = order[np.repeat(b_starts, b_counts) + intra]
+                d = ref_a[cand_j] - q_a[q_rep]
+                d -= np.rint(d)
+                ok = np.max(np.abs(d), axis=1) < tol_f
+                if np.any(ok):
+                    np.minimum.at(best, q_rep[ok], cand_j[ok])
+
+    found = best < n_ref
+    out[found] = best[found]
     return out
 
 
