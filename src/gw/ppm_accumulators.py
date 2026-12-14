@@ -182,8 +182,6 @@ def _is_rocm_target(mesh=None) -> bool:
     if mesh is not None:
         import distrib_la
         return str(distrib_la.mesh_platform(mesh)).upper() == "ROCM"
-    if str(jax.default_backend()).lower() != "gpu":
-        return False
     from lxkit import device_vendor
     devs = jax.local_devices()
     return bool(devs) and device_vendor(devs[0]) == "rocm"
@@ -199,8 +197,6 @@ def _is_cuda_target(mesh=None) -> bool:
         if plat == "CUDA":
             return True
         return bool(distrib_la.cuda_lhs_compiler_options(mesh))
-    if str(jax.default_backend()).lower() != "gpu":
-        return False
     from lxkit import device_vendor
     devs = jax.local_devices()
     return bool(devs) and device_vendor(devs[0]) == "cuda"
@@ -649,8 +645,7 @@ class DeviceOmegaAccumulator:
         self._deferred_reduce = deferred_reduce
         self._omega_axis = None
         self._replicated = NamedSharding(sharding.mesh, P())
-        from lxkit import device_vendor
-        self._gpu = device_vendor(sharding.mesh.devices.flat[0]) == "cuda"
+        self._is_cuda = _is_cuda_target(sharding.mesh)
         self._frequencies = np.asarray(request.frequencies_ry, np.float64)
         pad = int(carrier) - int(request.parent_ry.shape[-1])
         if pad < 0:
@@ -693,8 +688,7 @@ class DeviceOmegaAccumulator:
         self._reduce = reduce
         self._deferred_reduce = None
         self._replicated = NamedSharding(sharding.mesh, P())
-        from lxkit import device_vendor
-        self._gpu = device_vendor(sharding.mesh.devices.flat[0]) == "cuda"
+        self._is_cuda = _is_cuda_target(sharding.mesh)
         self._grid_omega = np.asarray(jax.device_get(omega_vec), np.complex128)
         self._omega_axis = int(omega_axis)
         shapes = ((shape,) if reduce is None else (*shape[0], *shape[1]))
@@ -979,7 +973,7 @@ class DeviceOmegaAccumulator:
         amortized = bool(self._slab_amortized)
         run = _device_window_runner(
             tau_kernel, self._sharding, None, self._reduce,
-            bool(overlap) and self._gpu, self._omega_axis, self._deferred_reduce,
+            bool(overlap) and self._is_cuda, self._omega_axis, self._deferred_reduce,
             lhs=bool(getattr(tau_kernel, "_uses_face_summa", False)),
             defer_slab_finish=amortized)
         anti_flag = bool(antihermitian)

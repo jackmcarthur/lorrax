@@ -205,8 +205,16 @@ def device_memory_limits(
         lim = b
     ffi_plat = str(facts.get("ffi_platform") or "").strip().upper()
     raw_backend = str(facts.get("backend") or "").strip().upper()
+    live_mesh = getattr(runtime, "mesh", None) if runtime is not None else None
     if ffi_plat in ("ROCM", "CUDA"):
         backend = ffi_plat
+    elif live_mesh is not None and hasattr(live_mesh, "devices"):
+        try:
+            from distrib_la import mesh_platform as _mesh_platform
+            _mp = str(_mesh_platform(live_mesh)).strip().upper()
+            backend = _mp if _mp in ("CUDA", "ROCM", "CPU") else (raw_backend or "CPU")
+        except Exception:  # noqa: BLE001
+            backend = raw_backend or "CPU"
     elif raw_backend == "GPU":
         kind = str(facts.get("device_kind") or "").upper()
         backend = (
@@ -611,8 +619,9 @@ def _evaluate_gw_stage_model(
     mu_raw = max(1, int(deck.nmu))
     ns = max(1, int(deck.ns))
     ng = max(1, int(deck.ng))
-    mu_t = int(n_mu_t) if (bispinor and n_mu_t > 0) else (mu_raw if bispinor else 0)
-    mu_eff = mu_raw + (3 * mu_t if bispinor else 0)
+    mu_t_raw = int(n_mu_t) if (bispinor and n_mu_t > 0) else (mu_raw if bispinor else 0)
+    mu_t = inv._pad(mu_t_raw, ranks) if bispinor else 0
+    mu_eff = mu_raw + (3 * mu_t_raw if bispinor else 0)
     budget = max(1.0, float(budget_bytes))
     tile = float(tile_bytes)
     layout = str(linalg or "auto").strip().lower()
@@ -643,15 +652,17 @@ def _evaluate_gw_stage_model(
     mu = int(u["mu"])
     M, QM, F, F1, PsiG, n2 = u["M"], u["QM"], u["F"], u["F1"], u["PsiG"], u["n2"]
     has_psi_mun = not bool(u["single_face"])
-    bisp_extra_f = (2.0 * c128 * n_par * int(u["nb"]) * max(ns, 2) * mu_t / ranks) if bispinor else 0.0
+    bisp_extra_f = (2.0 * c128 * n_par * int(u["nb_face"]) * max(ns, 2) * mu_t / ranks) if bispinor else 0.0
     bisp_extra_v = (6.0 * c128 * nq * mu_t * mu_t / ranks) if bispinor else 0.0
     plat_u = str(backend or "CUDA").strip().upper()
     ctx1, ctx2 = inv._platform_contexts(plat_u)
     is_cpu = plat_u == "CPU"
     is_rocm = plat_u == "ROCM"
+    # On P=1 (no distributed communicator), distributed/second contexts are 0.
     # On ROCm/Frontier (BFC arena), pool_reservation already withheld distributed_context
     # outside bytes_limit, so ctx1 is never pending at stage time.
-    ctx1_pending = 0.0 if (layout == "distributed" or is_rocm) else ctx1
+    ctx1_pending = 0.0 if (ranks <= 1 or layout == "distributed" or is_rocm) else ctx1
+    ctx2_eff = 0.0 if ranks <= 1 else ctx2
     tiles_mesh = (mu % px == 0 and mu % py == 0)
     trace = "Wave 24 calibrated inventory"
     st_inv: dict[str, tuple[tuple[str, object], ...]] = {}
@@ -694,10 +705,10 @@ def _evaluate_gw_stage_model(
     scr_host_staged = False
     scr_plan = None
     is_sc = bool(self_consistent) if self_consistent is not None else False
-    dyson_contexts = ctx1_pending + ctx2
+    dyson_contexts = ctx1_pending + ctx2_eff
     n_q_scr = nk if mode == "hl_ppm" else nq
     QM_scr = float(n_q_scr) * M
-    alloc_room_est = max(0.0, budget - 2.0 * QM_scr - F)
+    alloc_room_est = max(0.0, budget - 2.0 * QM_scr - F - bisp_extra_f - bisp_extra_v)
     qc = 1
     lu_ws = None
     lu_ws_t2 = None
@@ -712,7 +723,8 @@ def _evaluate_gw_stage_model(
             qc_t = qc if tier == 0 else 1
             ar_t = (
                 alloc_room_est if tier == 0
-                else (float(ar_override) if ar_override is not None else max(0.0, budget - F))
+                else (float(ar_override) if ar_override is not None
+                      else max(0.0, budget - F - bisp_extra_f - bisp_extra_v))
             )
             try:
                 d_rm = dyson_room(mu, n_q_scr, ranks, budget, dyson_contexts, ar_t,
@@ -729,7 +741,7 @@ def _evaluate_gw_stage_model(
         lu_ws_bytes = float(lu_ws.at(ranks)) if lu_ws is not None else 0.0
         lu_ws_t2_bytes = float(lu_ws_t2.at(ranks)) if lu_ws_t2 is not None else None
         scr_plan = screening_host_staging_plan(
-            n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F, budget_bytes=budget,
+            n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F + bisp_extra_f, budget_bytes=budget,
             platform=plat_u, mode=mode, trs_allowed=trs_allowed,
             persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
             release_v=(not is_sc),
@@ -745,7 +757,7 @@ def _evaluate_gw_stage_model(
             # host-staged screening footprint (n_w_persist=1, disk_backed_poles=False)
             # until Seam A enables native tangential mode inside screening.py.
             scr_plan = screening_host_staging_plan(
-                n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F, budget_bytes=budget,
+                n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F + bisp_extra_f, budget_bytes=budget,
                 platform=plat_u, mode="cohsex", trs_allowed=trs_allowed,
                 persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
                 release_v=(not is_sc),
@@ -885,7 +897,7 @@ def _evaluate_gw_stage_model(
                 with inv._quiet():
                     z_plan = _plan_zrg(
                         meta=_meta_z, mesh_xy=_meshz, n_q_selected=deck.nq,
-                        ngkmax=_ngzz, psi_ngkmax=deck.ng, fit_nb=int(u["nb"]),
+                        ngkmax=_ngzz, psi_ngkmax=deck.ng, fit_nb=int(u["nb_g"]),
                         fit_nb_left=deck.nb_qp, n_col=_ncolz,
                         n_s=min(_naz, math.ceil(2.4 * _rz) + 1),
                         budget_gb=budget / GB, psi_face_bytes=F,
@@ -1064,7 +1076,7 @@ def _evaluate_gw_stage_model(
             deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py),
             return_host_spill=v_host_staged,
         )
-        vq_b = vq_base + bisp_extra_v
+        vq_b = vq_base + bisp_extra_f + bisp_extra_v
         vq_op_host = c_q_host_live if c_q_disk_spill else QM
         z_vq_host = z_store_host + z_disk_vq_stage
         vq_host_live = (vq_op_host + z_vq_host) if vq_1q_host else z_vq_host
@@ -1226,7 +1238,7 @@ def _evaluate_gw_stage_model(
             )
             if float(chi_p["residents"] + chi_p["xla"]) > float(chi["residents"] + chi["xla"]):
                 chi = chi_p
-        chi_b = float(chi["residents"] + chi["xla"])
+        chi_b = float(chi["residents"] + chi["xla"]) + bisp_extra_f + bisp_extra_v
         chi_sub = chi.get("subtile_2d")
         chi_scale = (
             "O(sqrt(P))" if (chi["layout"] == "axis" and not chi_sub and ranks > 1)
@@ -1250,7 +1262,7 @@ def _evaluate_gw_stage_model(
         loc_p, dist_p = dyson_route_prices(
             mu, n_q_scr, ranks, ctx_term, lu_ws, q_chunk=qc, donate_cuda=is_cuda_plat,
         )
-        beside_b = F + bisp_extra_v
+        beside_b = F + bisp_extra_f + bisp_extra_v
         dyson_local_total = float(loc_p.bytes()) + beside_b
         # Resident distributed Dyson executes jit(_prep) while V_q, chi0, and W_out
         # are all live (3*QM + F + 2*qc*M out + ~3.3*qb*M panel_matmul temp; calibrated on
@@ -1291,12 +1303,22 @@ def _evaluate_gw_stage_model(
             )
         )
         lu_ws_t2_eff = lu_ws_t2
-        if dyson_vacate_f and lu_ws_t2_eff is None and _query_lu_ws is not None:
+        if dyson_vacate_f and _query_lu_ws is not None:
             lu_ws_t2_eff = _query_lu_ws(2, ar_override=budget)
         staged_lu_ok = lu_ws_t2_eff is not None
         if scr_host_staged and (not dyson_local_ok) and staged_lu_ok:
             if dyson_vacate_f:
-                w_dyson_b = max(0.0, dyson_t2_raw - F)
+                lu_new = float(lu_ws_t2_eff.at(ranks)) if lu_ws_t2_eff is not None else 0.0
+                panel_cap_t2 = min(2.0 * M, float(256 << 20))
+                if is_cuda_plat:
+                    dyson_t2_core_vac = max(3.0 * M + lu_new, 3.0 * M + panel_cap_t2)
+                else:
+                    dyson_t2_static_vac = max(4.0 * M + lu_new, 4.0 * M + panel_cap_t2)
+                    dyson_t2_core_vac = (
+                        max(dyson_t2_static_vac, 5.0 * M + lu_new)
+                        if is_ppm else dyson_t2_static_vac
+                    )
+                w_dyson_b = dyson_t2_core_vac + bisp_extra_f + bisp_extra_v + dyson_contexts
                 w_dyson_lbl = "1-q host Dyson T2 (F vacated)"
                 dyson_reason = "host-staged T2 (1-q, F vacated)"
                 s3_host_extra = max(s3_host_extra, dyson_host_live + F1)
@@ -1327,11 +1349,11 @@ def _evaluate_gw_stage_model(
         persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
         if persist_w0:
             if scr_host_staged:
-                persist_res = M + F + bisp_extra_v
+                persist_res = M + F + bisp_extra_f + bisp_extra_v
                 persist_b = persist_res + persist_stage
                 persist_lbl = "persist_w0 (1-q host stream)"
             else:
-                persist_res = QM + (2 if is_ppm else 1) * QM + F + bisp_extra_v
+                persist_res = QM + (2 if is_ppm else 1) * QM + F + bisp_extra_f + bisp_extra_v
                 persist_b = persist_res + persist_stage
                 persist_lbl = "persist_w0 (V+W+F+q_chunk)"
         else:
@@ -1367,7 +1389,7 @@ def _evaluate_gw_stage_model(
                   if chi_to_host else f"IBZ-sliced chi0 (QM) [{trace}]"))
             beside_p = inv._p("W", beside_b, 0.0, "faces", "", ranks)
             if scr_host_staged and staged_lu_ok:
-                beside_eff = bisp_extra_v if dyson_vacate_f else beside_b
+                beside_eff = (bisp_extra_f + bisp_extra_v) if dyson_vacate_f else beside_b
                 staged_w_tot = float(w_dyson_b)
                 lu_t2_at_p = float(lu_ws_t2_eff.at(ranks))
                 dist_price = _lx_mem.Price(
@@ -1615,6 +1637,8 @@ def _evaluate_gw_stage_model(
     elif is_scalar_tangential:
         # Wave 29 Seam D: scalar tangential has no dense B(q,mu,nu) pole store;
         # low-rank factors stay GPU-resident and V_q is released/host-staged.
+        from gw.mpa.sigma import _W_PAIR_TILES
+        _tan_extra_tiles = max(0.0, float(_W_PAIR_TILES) - 2.0)
         tan_budget = max(1.0, budget - (v_kept + F))
         if n_pole > 0:
             tan_info = inv._tangential_route(deck, ranks, budget=tan_budget, mesh_shape=(px, py))
@@ -1622,16 +1646,20 @@ def _evaluate_gw_stage_model(
             row_win = tan_info["row_window"]
             tan_b = int(tan_info["b"])
             tan_width = int(tan_info["width"])
-            tan_w_extra_col = c128 * float(tan_b)
+            tan_w_extra_col = _tan_extra_tiles * c128 * float(tan_b)
             tan_w_extra_const = (c128 * float(tan_b) * float(tan_width)) if tan_info["layout"] == "axis" else 0.0
-            w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
-            tan_ws = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
+            # _tangential_panel_cost already includes _W_PAIR_TILES * tan_b * eff_tile,
+            # covering 2 * tan_b * eff_tile; only add any extra (nq - tan_b) pair tiles.
+            extra_w_pair = (
+                max(0.0, 2.0 * float(nq - tan_b) * c128 * float(row_win) * float(mu // py))
+                if row_win is not None else 0.0
+            )
+            tan_ws = float(tan_info["workspace"]) + extra_w_pair
         else:
             tan_res = 0.0
             row_win = None
-            tan_w_extra_col = c128 * float(nq)
+            tan_w_extra_col = _tan_extra_tiles * c128 * float(nq)
             tan_w_extra_const = 0.0
-            w_pair = 2.0 * QM
             tan_ws = 0.0
         tan_base_no_w = v_kept + F + tan_res + bisp_extra_f + bisp_extra_v
         # 1x1 Resident fast path holds the synthesized W pair when row_window is None;
@@ -1645,8 +1673,12 @@ def _evaluate_gw_stage_model(
             tan_budget = max(1.0, budget - (2.0 * QM + F))
             tan_info = inv._tangential_route(deck, ranks, budget=tan_budget, mesh_shape=(px, py))
             row_win = tan_info["row_window"]
-            w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
-            tan_ws = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
+            tan_b_ns = int(tan_info["b"])
+            extra_w_pair = (
+                max(0.0, 2.0 * float(nq - tan_b_ns) * c128 * float(row_win) * float(mu // py))
+                if row_win is not None else 0.0
+            )
+            tan_ws = float(tan_info["workspace"]) + extra_w_pair
             tau_res = 2.0 * QM + F + tan_info["resident"] + bisp_extra_f + bisp_extra_v
             sig_pass_face_mp = max(sig_pass_face, tan_ws)
             sig_pass_axis_mp = max(sig_pass_axis, tan_ws)
@@ -1777,7 +1809,7 @@ def _evaluate_gw_stage_model(
                 platform=backend,
                 mesh_shape=(px, py),
                 static=True,
-                nb_override=int(u["nb"]),
+                nb_override=int(u["nb_face"]),
             )
             if (kgrid_ok and fft_ok) else None
         )
@@ -1893,8 +1925,13 @@ def _evaluate_gw_stage_model(
                      sig_inv_desc)
             else:
                 row_win = tan_info["row_window"]
+                tan_b_inv = int(tan_info["b"])
                 w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
-                ws_total = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
+                extra_w_pair = (
+                    max(0.0, 2.0 * float(nq - tan_b_inv) * c128 * float(row_win) * float(mu // py))
+                    if row_win is not None else 0.0
+                )
+                ws_total = float(tan_info["workspace"]) + extra_w_pair
                 panel_desc = (
                     f"1D row-window R={row_win}/{mu // px} synthesis panel b={tan_info['b']} c={tan_info['c']}"
                     if row_win is not None else f"synthesis panel b={tan_info['b']} c={tan_info['c']}")

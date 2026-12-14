@@ -3250,8 +3250,11 @@ class _SpilledPole4DSubtileSource:
         Avoids materializing full ``(1, Q, mu, mu)`` on GPU during ``_pack_pole_fields`` (SF-A).
         """
         from common.collectives import (
-            QHostSpill,
+            allocate_q_disk_spill,
             allocate_q_host_spill,
+            is_disk_spill,
+            is_q_spill,
+            release_host_spill,
             release_q_slice,
             slice_host_spill,
             write_q_host_slice,
@@ -3271,26 +3274,40 @@ class _SpilledPole4DSubtileSource:
         def _pack_1q_spill(spill, *, is_omega: bool):
             if spill is None:
                 return None, None
-            if not isinstance(spill, QHostSpill):
+            if not is_q_spill(spill):
                 return None, spill
             nq = int(spill.shape[0])
             dt = np.dtype(spill.dtype)
             should_pack = (not is_omega) or (len(spill.shape) >= 3 and tuple(int(v) for v in spill.shape[-2:]) == (mu_can, mu_can))
             out_shape = (nq, n_pk, n_pk) if should_pack else tuple(int(v) for v in spill.shape)
             out_sh = sh_3d if should_pack else spill.sharding
-            out_spill = allocate_q_host_spill(out_shape, dt, out_sh)
-            for q in range(nq):
-                sl = slice_host_spill(spill, q, q + 1)
-                packed_q = None
-                try:
-                    packed_q = mu_basis.pack_operator(sl, consume=True) if should_pack else sl
-                    write_q_host_slice(out_spill, q, packed_q, delete=True)
-                finally:
-                    for _a in (packed_q, sl):
-                        if isinstance(_a, jax.Array) and not _a.is_deleted():
-                            _a.delete()
-                if consume:
-                    release_q_slice(spill, q, q + 1)
+            if is_disk_spill(spill):
+                out_spill = allocate_q_disk_spill(
+                    out_shape, dt, out_sh,
+                    tag=("mpa_om_pack" if is_omega else "mpa_b_pack"),
+                )
+            else:
+                out_spill = allocate_q_host_spill(out_shape, dt, out_sh)
+            try:
+                for q in range(nq):
+                    sl = slice_host_spill(spill, q, q + 1)
+                    packed_q = None
+                    try:
+                        packed_q = mu_basis.pack_operator(sl, consume=True) if should_pack else sl
+                        write_q_host_slice(out_spill, q, packed_q, delete=True)
+                    finally:
+                        for _a in (packed_q, sl):
+                            if isinstance(_a, jax.Array) and not _a.is_deleted():
+                                _a.delete()
+                    if consume:
+                        release_q_slice(spill, q, q + 1)
+                if is_disk_spill(out_spill):
+                    out_spill.flush(agree=True)
+                if consume and is_disk_spill(spill):
+                    release_host_spill(spill)
+            except BaseException:
+                release_host_spill(out_spill)
+                raise
             return (sh_4d, [out_spill]), None
 
         inst._om_spills, inst._om_passthrough = _pack_1q_spill(host_pole_source.Omega, is_omega=True)
@@ -5565,19 +5582,19 @@ class MemoryPoleSource:
         self._sharding_4d = sharding_4d
 
         if self.host_staged:
-            if not (isinstance(Omega_p, _coll.QHostSpill) and isinstance(B_p, _coll.QHostSpill)):
+            if not (_coll.is_q_spill(Omega_p) and _coll.is_q_spill(B_p)):
                 raise TypeError(
-                    "MemoryPoleSource(host_staged=True) requires QHostSpill inputs for Omega/B"
+                    "MemoryPoleSource(host_staged=True) requires QSpillBase (QHostSpill/QDiskSpill) inputs for Omega/B"
                 )
-            if B_odd_p is not None and not isinstance(B_odd_p, _coll.QHostSpill):
+            if B_odd_p is not None and not _coll.is_q_spill(B_odd_p):
                 raise TypeError(
-                    "MemoryPoleSource(host_staged=True) requires QHostSpill or None for B_odd"
+                    "MemoryPoleSource(host_staged=True) requires QSpillBase or None for B_odd"
                 )
             raw_shape = tuple(int(n) for n in Omega_p.shape)
             if len(raw_shape) != 3 or tuple(int(n) for n in B_p.shape) != raw_shape or (
                     B_odd_p is not None and tuple(int(n) for n in B_odd_p.shape) != raw_shape):
                 raise ValueError(
-                    "MemoryPoleSource(host_staged=True): Omega/B/B_odd QHostSpills must share "
+                    "MemoryPoleSource(host_staged=True): Omega/B/B_odd QSpills must share "
                     f"one (n_q, mu, nu) shape; got {raw_shape}, {tuple(B_p.shape)}, "
                     f"{None if B_odd_p is None else tuple(B_odd_p.shape)}"
                 )
@@ -5606,18 +5623,25 @@ class MemoryPoleSource:
                 mask_1d = np.arange(n_pad) < n_mu
 
             nq_tot = raw_shape[0]
-            if consume:
+            def _alloc_pole_dst(src, tag: str):
+                if _coll.is_disk_spill(src):
+                    return _coll.allocate_q_disk_spill(raw_shape, src.dtype, sharding_3d, tag=tag)
+                return _coll.allocate_q_host_spill(raw_shape, src.dtype, sharding_3d)
+
+            if consume and not isinstance(Omega_p, _coll.QDiskSpillRowView) and not isinstance(B_p, _coll.QDiskSpillRowView) and (
+                B_odd_p is None or not isinstance(B_odd_p, _coll.QDiskSpillRowView)
+            ):
                 om_dst, b_dst, d_dst = Omega_p, B_p, B_odd_p
             else:
-                om_dst = _coll.allocate_q_host_spill(raw_shape, Omega_p.dtype, sharding_3d)
-                b_dst = _coll.allocate_q_host_spill(raw_shape, B_p.dtype, sharding_3d)
-                d_dst = (
-                    None if B_odd_p is None else
-                    _coll.allocate_q_host_spill(raw_shape, B_odd_p.dtype, sharding_3d)
-                )
+                om_dst = _alloc_pole_dst(Omega_p, "pole_om")
+                b_dst = _alloc_pole_dst(B_p, "pole_b")
+                d_dst = None if B_odd_p is None else _alloc_pole_dst(B_odd_p, "pole_bodd")
 
             _can_cpu_mask = (
-                Omega_p.sharding == sharding_3d
+                isinstance(Omega_p, _coll.QHostSpill)
+                and isinstance(B_p, _coll.QHostSpill)
+                and (B_odd_p is None or isinstance(B_odd_p, _coll.QHostSpill))
+                and Omega_p.sharding == sharding_3d
                 and B_p.sharding == sharding_3d
                 and (B_odd_p is None or B_odd_p.sharding == sharding_3d)
                 and set(mesh_xy.axis_names) == {"x", "y"}
@@ -5781,6 +5805,9 @@ class MemoryPoleSource:
                     _coll.write_q_host_slice(b_dst, q, b_q, delete=True)
                     if d_dst is not None and d_q is not None:
                         _coll.write_q_host_slice(d_dst, q, d_q, delete=True)
+                for _dst in (om_dst, b_dst, d_dst):
+                    if _dst is not None and _coll.is_disk_spill(_dst):
+                        _dst.flush(agree=True)
             self.Omega = om_dst
             self.B = b_dst
             self.B_odd = d_dst

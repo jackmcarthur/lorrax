@@ -3099,14 +3099,80 @@ def _record_semicore_z(inputs, iteration, z_kn, semicore_kn):
     _record_sc(inputs, line)
 
 
-def _sc_active_identities(inputs):
+def _sc_active_identities(inputs, occupation_state=None):
     """Per DFT identity of the QP window: does the W model treat it as
     active (``tangential_recipe.active_band_mask`` on the DFT ladder about
-    the DFT Fermi level)?  Fixed for the run, so ``cover`` never switches a
-    state between Sigma(E) and Sigma(0)."""
+    the metallic fixed-N chemical potential or insulating midgap Fermi level)?"""
     from .tangential_recipe import active_band_mask
-    return active_band_mask(np.asarray(inputs.e_dft_active_kn_ry, dtype=np.float64),
-                            float(inputs.wfn.efermi))
+    mu_ry = (
+        float(occupation_state.mu_ry)
+        if (getattr(inputs, "material_class", None) == "metal" and occupation_state is not None)
+        else float(inputs.wfn.efermi)
+    )
+    return active_band_mask(np.asarray(inputs.e_dft_active_kn_ry, dtype=np.float64), mu_ry)
+
+
+def _release_sc_outputs_screening(outputs, *, v_q=None) -> None:
+    """Release previous iteration's ``static_w`` and clear ``restart_q_storage`` before iter k."""
+    from common import collectives as _coll
+    from .restart_q_storage import take_lr_channels, take_pre_unfold
+
+    if outputs is not None:
+        scr = getattr(outputs, "screening", None)
+        sw = getattr(scr, "static_w", None) if scr is not None else None
+        sw_val = getattr(sw, "values", sw)
+        v_val = getattr(v_q, "values", v_q)
+        if sw_val is not None and sw_val is not v_val:
+            if _coll.is_host_spill(sw_val):
+                _coll.release_host_spill(sw_val)
+            elif (isinstance(sw_val, jax.Array)
+                  and not isinstance(sw_val, jax.core.Tracer)
+                  and not sw_val.is_deleted()):
+                sw_val.delete()
+    take_pre_unfold("W0_qmunu")
+    take_lr_channels()
+
+
+def _release_wfns_faces_if_unaliased(wfns, *protected_wfns) -> None:
+    """Release owned face arrays on ``wfns`` (skipping any array aliased to ``protected_wfns``)."""
+    if wfns is None:
+        return
+    protected_ids: set[int] = set()
+    for prot in protected_wfns:
+        if prot is None:
+            continue
+        for obj in (prot, getattr(prot, "green_parent", None)):
+            if obj is None:
+                continue
+            for attr in ("psi_nmu", "psi_mun", "green_left", "green_right"):
+                arr = getattr(obj, attr, None)
+                if arr is not None:
+                    protected_ids.add(id(arr))
+    for obj in (wfns, getattr(wfns, "green_parent", None)):
+        if obj is None:
+            continue
+        for attr in ("psi_nmu", "psi_mun", "green_left", "green_right"):
+            arr = getattr(obj, attr, None)
+            if (arr is not None
+                    and id(arr) not in protected_ids
+                    and isinstance(arr, jax.Array)
+                    and not isinstance(arr, jax.core.Tracer)
+                    and not arr.is_deleted()):
+                arr.delete()
+
+
+def _release_gamma_rows_from_w(W_by_role) -> None:
+    """Release ``_gamma_rows`` spills and drop ``_folded_head_terms`` immediately after head fold."""
+    if not isinstance(W_by_role, dict):
+        return
+    from common import collectives as _coll
+    _sc_gamma_rows = W_by_role.pop("_gamma_rows", None)
+    if isinstance(_sc_gamma_rows, dict):
+        for _g_row in _sc_gamma_rows.values():
+            if _coll.is_host_spill(_g_row):
+                _coll.release_host_spill(_g_row)
+        _sc_gamma_rows.clear()
+    W_by_role.pop("_folded_head_terms", None)
 
 
 def _fit_sum_band_tail(fit_kwargs, fit_mask_kn, sigma0_kn, z_kn=None):
@@ -3613,8 +3679,13 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         inputs.config, inputs.wfn, E_full, efermi_ry,
         entry_occ_state if inputs.material_class == "metal" else None)
     sc_support = (None if not inputs.config.compute_mode.is_dynamic else
-                  _sc_sampled_support(inputs, partition, energies_read_loop, frame_mu_ev,
-                                      _sc_active_identities(inputs), state.tail_z_kn))
+                  _sc_sampled_support(
+                      inputs, partition, energies_read_loop, frame_mu_ev,
+                      _sc_active_identities(
+                          inputs,
+                          occupation_state=(entry_occ_state if inputs.material_class == "metal" else None),
+                      ),
+                      state.tail_z_kn))
     sigma0_kn = (np.zeros(energies_loop.shape, dtype=bool) if sc_support is None
                  else ~omega_coverage(sc_support.joined, sc_support.energy)[0])
 
@@ -4094,10 +4165,18 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     # XLA cache hits on iteration ≥ 2 (same shapes, new values).
     # The pre-plan reuse call already returned this map's complete fit mapping.
     # A live producer runs here, after the current head response exists.
+    from common import collectives as _coll
+    from .ppm_pipeline import release_cusolvermp_workspace
+    from .restart_q_storage import take_lr_channels, take_pre_unfold
     from .screening import (
+        _wfns_face_bytes_per_rank,
         driver_persists_w0,
+        release_screening_spills,
         screening_host_staging_plan_for_run,
+        vacate_psi_faces_for_class2,
     )
+    import contextlib as _contextlib
+
     _fresh_screening = (screening_reuse is None)
     _keep_static_w = (
         not inputs.config.compute_mode.is_pole_route
@@ -4108,404 +4187,454 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     _cached_v_host = _cache.get("_v_q_host") if _cache is not None else None
     _live_v = _cached_v_host if _cached_v_host is not None else inputs.V_q
     _v_for_sigma = _live_v
-    if screening_reuse is not None:
-        W_by_role = screening_reuse
-    elif elementwise_mpa and inputs.quad is None:
-        # The external fit is valid only for the occupation state stamped in
-        # it.  Once the SC spectrum changes, keep its exactly reconstructed
-        # sample geometry but run the canonical producer on this map's live
-        # occupations.  ``build_mpa_fit`` needs only the original frequency
-        # ceiling from the quadrature object when an explicit plan is given.
-        from types import SimpleNamespace
-        from .mpa import sample_plan as _sample_plan
-        from .screening import compute_screening_model as _live_screening
-        plan_z = np.asarray(
-            _sample_plan.plan_z(mpa_plan), dtype=np.complex128)
-        stored_ceiling = SimpleNamespace(x_max=float(np.max(plan_z.real)))
-        W_by_role = _screening(
-            mpa_plan, iteration_head_response,
-            producer=_live_screening, quad_override=stored_ceiling)
-    else:
-        _sc_host_plan = None
-        _sc_screen_extra = {}
-        _v_for_screen = _live_v
-        if inputs.config.compute_mode in (
-                ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
-            from common import collectives as _coll
-            _v_is_already_spill = _coll.is_host_spill(getattr(_live_v, "values", _live_v))
-            _sc_host_plan = screening_host_staging_plan_for_run(
-                inputs.config.compute_mode, inputs.config, inputs.meta, inputs.mesh_xy,
-                wfns=wfns_qp,
-                V_q=_live_v,
-                sym=inputs.sym,
-                head_channel=getattr(inputs, "head_channel", None),
-                iteration_head_response=iteration_head_response,
-                _force_host_staged=(True if _v_is_already_spill else None),
-            )
-            if _sc_host_plan.mode == "host_staged":
-                # Intermediate SC maps must not flush W0_qmunu to the restart file;
-                # run_sc_driver writes the single accepted final-map W0 at convergence.
-                if _sc_host_plan.disk_backed_w0:
-                    _sc_host_plan = replace(_sc_host_plan, disk_backed_w0=False)
-                if _cached_v_host is None:
-                    from symmetry_maps import QirrOperator
-                    _v_op_in = QirrOperator.of(_live_v)
-                    _already_spill = _coll.is_host_spill(_v_op_in.values)
-                    _v_q_host = _coll.ensure_q_host_spill(
-                        _v_op_in.values,
-                        consume=(_cache is not None and not _already_spill),
-                    )
-                    _cached_v_host = (
-                        _v_op_in if _v_q_host is _v_op_in.values
-                        else replace(_v_op_in, values=_v_q_host)
-                    )
-                    if _cache is not None:
-                        _cache["_v_q_host"] = _cached_v_host
-                    if _cache is not None and not _already_spill:
-                        # Replace the now-deleted GPU buffer on inputs so no later site
-                        # can dereference a freed V_q array.
-                        object.__setattr__(inputs, "V_q", _cached_v_host)
-                _v_for_screen = _cached_v_host
-                _v_for_sigma = _cached_v_host
-                _sc_screen_extra = dict(
-                    host_staging_plan=_sc_host_plan,
-                    release_v=False,
-                    release_w0=(not _keep_static_w),
-                )
-        W_by_role = _screening(
-            mpa_plan, iteration_head_response,
-            V_q_override=_v_for_screen, **_sc_screen_extra)
-
-    if iteration_head_response is not None:
-        iteration_head = finalize_screening_head(
-            iteration_head_response, W_by_role, config=inputs.config,
-            wfn=inputs.wfn, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
-            requests=requests, mode=inputs.config.compute_mode)
-        if iteration_head is not None and bool(inputs.config.do_G0):
-            iteration_static_head_terms = compute_static_head_terms_from_sample(
-                iteration_head.at(0.0 + 0.0j),
-                occ=np.asarray(head_occ_kn[:, :inputs.meta.nb_sigma]),
-                cell_volume=float(inputs.meta.cell_volume),
-                nk_tot=int(inputs.meta.nk_tot),
-            )
-
-    if uses_direct_bispinor_tangential_head(inputs.config) and inputs.config.do_G0:
-        # The scalar static owner still supplies the *bare* CC exchange slot;
-        # its one-shot DFT step mask is not this map's metallic occupation.
-        from .head_correction import compute_static_head_terms
-        seed = inputs.static_head_terms
-        if seed is None:
-            raise ValueError("GATE photon_direct_bare_exchange: missing bare CC head")
-        iteration_static_head_terms = compute_static_head_terms(
-            vc0=seed.vc0, wcoul0_static=seed.wcoul0,
-            occ=wfns_qp.occ[:, :inputs.meta.nb_sigma],
-            cell_volume=float(inputs.meta.cell_volume),
-            nk_tot=int(inputs.meta.nk_tot), source=seed.source)
-
-    # The head enters Sigma band-diagonally, so its occupations must be one
-    # value per exactly degenerate multiplet of the ladder Sigma is diagonal
-    # in; otherwise this map's H breaks the little group and inversion times
-    # time reversal, and the next map's screening loses reciprocity.
-    if iteration_head is not None:
-        from .head_correction import refuse_split_multiplet_head_occupations
-        refuse_split_multiplet_head_occupations(
-            iteration_head.sigma_energies_ry, iteration_head.sigma_occupations,
-            where=f"SC map {int(state.iteration)} dynamic head")
-        if head_occ_kn is not None and bool(inputs.config.do_G0):
-            nb_sigma = int(inputs.meta.nb_sigma)
-            refuse_split_multiplet_head_occupations(
-                np.asarray(wfns_qp.enk[:, :nb_sigma]),
-                np.asarray(head_occ_kn)[:, :nb_sigma],
-                where=f"SC map {int(state.iteration)} static head")
-
-    # On a metallic WFN the finite-q body above went through
-    # build_mpa_fit(occupation_state=...) — fractional contour lines and the
-    # ordered-pair shifted-origin rows.  Insulating decks keep the historical
-    # valence/conduction cut (occupation_state=None).
-
-    # Σ_xc dispatch — mode-orthogonal.  ``write_sigma_omega_h5=False``
-    # so intermediate SC iterations don't thrash sigma_mnk.h5; the
-    # converged tensor is written once after run_self_consistency
-    # returns (see ``dump_sigma_omega_h5_final``).
-    # Same metal-only threading as the screening step above: Σ_x/SX
-    # diag(f), Σ_c branch weights, and the metal E_F reference.
-    sigma_config = inputs.config
-    if sc_support is not None:
-        session = inputs.fixed_quadrature_session
-        expanded_grid, event = sc_support.grown, sc_support.event
-        if session is not None and event == "extend":
-            session["support_extensions"] = int(
-                session.get("support_extensions", 0)) + 1
-        _record_sc_window_plan(inputs, int(state.iteration), sc_support)
-        if session is not None:
-            session["support_envelope_ev"] = sc_support.envelope
-            # A grid that leaves a held Sigma certificate is a box escape and
-            # rebuilds only the windows it crossed (sigma_box_plan).
-            session["omega_grid_ev"] = tuple(float(x) for x in expanded_grid)
-            session["window_plan"] = {
-                "event": event, "iteration": int(state.iteration)}
-            session["semicore_patches_ev"] = sc_support.patch
-        if sc_support.windows and sc_support.patch_event != "hold":
-            _record_sc(inputs, f"    SC coarse windows ({sc_support.patch_event}, map "
-                       f"{int(state.iteration)}): " + ", ".join(
-                           f"[{w[0]:+.2f}, {w[1]:+.2f}]@{w[2]:g}{' user' if w[3] else ''}"
-                           for w in sc_support.windows)
-                       + f" eV around the near grid [{expanded_grid[0]:+.2f}, "
-                       f"{expanded_grid[-1]:+.2f}] eV; {int(sc_support.semicore.sum())} "
-                       "coarse (k,state) keep their full Sigma rows")
-            _sc_run().change(int(state.iteration), "coarse",
-                             f"{len(sc_support.windows)} coarse Sigma windows "
-                             f"({sc_support.patch_event}) for "
-                             f"{int(sc_support.semicore.sum())} semicore states")
-        sigma_config = replace(
-            inputs.config, sc_omega_grid_ev=tuple(float(x) for x in sc_support.joined),
-            sc_coarse_windows_ev=tuple(sc_support.windows) or None)
-    from .ppm_pipeline import release_cusolvermp_workspace
-    from .restart_q_storage import take_lr_channels, take_pre_unfold
-    release_cusolvermp_workspace(inputs.mesh_xy)
-    if _fresh_screening and not _keep_static_w:
+    _owned_temp_v_host = None
+    _dft_f_bytes = (
+        _wfns_face_bytes_per_rank(inputs.wfns_dft, inputs.meta, inputs.mesh_xy, sym=inputs.sym)
+        if (inputs.wfns_dft is not None and inputs.wfns_dft is not wfns_qp)
+        else 0.0
+    )
+    if _fresh_screening:
+        # Clear any leftover pre-unfold W0 / W0_lr from a prior map BEFORE running
+        # this iteration's chi0 + W0 Dyson solve (prevents +1*QM pinning across maps).
         take_pre_unfold("W0_qmunu")
         take_lr_channels()
-    _consume_screening = (
-        False if not _fresh_screening else
-        ("keep_static" if _keep_static_w else True)
-    )
+
+    W_by_role = None
+    _handed_off = False
+    _sc_host_plan = None
+    _sc_screen_extra = {}
+    _v_for_screen = _live_v
     try:
-        sigma_result = compute_sigma_xc(
-            inputs.config.compute_mode,
-            consume_screening=_consume_screening,
-            occupation_state=metal_occ_state,
-            wfns=wfns_qp, V_q=_v_for_sigma, W_by_role=W_by_role,
-            wfns_transverse=wfns_transverse_qp,
-            bispinor_v_q_path=inputs.bispinor_v_q_path, mu_bases=inputs.mu_bases,
-            # FULL-BZ E, for the same reason as hartree_basis_rotation above:
-            # every operand compute_sigma_xc sees is on the full BZ.
-            e_qp_ev=np.asarray(E_read_full) * RYD_TO_EV,
-            static_head_terms=iteration_static_head_terms,
-            head_resolver=inputs.head_resolver,
-            quad=inputs.quad,
-            config=sigma_config, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
-            sym=inputs.sym, wfn=inputs.wfn,
-            band_slices=inputs.band_slices,
-            input_dir=inputs.input_dir,
-            # The stored/gspace V_H lives in the DFT basis; this is the U that
-            # takes it into the basis ``wfns_qp`` is expressed in.
-            # FULL-BZ U: everything compute_sigma_xc touches -- wfns_qp, the
-            # resolved external V_H, every Sigma channel -- is on the full BZ.
-            # The IBZ U_qp would mismatch resolve_external_hartree's k axis
-            # (measured: einsum 'k' 10 vs 16).  Selection to the IBZ happens
-            # once, below, after this returns.
-            hartree_basis_rotation=U_full,
-            omit_v_h=exact_hartree_dft is not None,
-            iteration_head=iteration_head,
-            material_class=inputs.material_class,
-            write_sigma_omega_h5=False,
-            fixed_quadrature_session=inputs.fixed_quadrature_session,
-            print_fn=inputs.print_fn,
+        if screening_reuse is not None:
+            W_by_role = screening_reuse
+        elif elementwise_mpa and inputs.quad is None:
+            # The external fit is valid only for the occupation state stamped in
+            # it.  Once the SC spectrum changes, keep its exactly reconstructed
+            # sample geometry but run the canonical producer on this map's live
+            # occupations.  ``build_mpa_fit`` needs only the original frequency
+            # ceiling from the quadrature object when an explicit plan is given.
+            from types import SimpleNamespace
+            from .mpa import sample_plan as _sample_plan
+            from .screening import compute_screening_model as _live_screening
+            plan_z = np.asarray(
+                _sample_plan.plan_z(mpa_plan), dtype=np.complex128)
+            stored_ceiling = SimpleNamespace(x_max=float(np.max(plan_z.real)))
+            W_by_role = _screening(
+                mpa_plan, iteration_head_response,
+                producer=_live_screening, quad_override=stored_ceiling)
+        else:
+            if inputs.config.compute_mode in (
+                    ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
+                _v_is_already_spill = _coll.is_host_spill(getattr(_live_v, "values", _live_v))
+                _sc_host_plan = screening_host_staging_plan_for_run(
+                    inputs.config.compute_mode, inputs.config, inputs.meta, inputs.mesh_xy,
+                    wfns=wfns_qp,
+                    V_q=_live_v,
+                    sym=inputs.sym,
+                    head_channel=getattr(inputs, "head_channel", None),
+                    iteration_head_response=iteration_head_response,
+                    tensors_filename=None,
+                    release_v=False,
+                    release_w0=(not _keep_static_w),
+                    allow_disk_backed_w0=False,
+                    extra_resident_f_bytes=_dft_f_bytes,
+                    _force_host_staged=(True if _v_is_already_spill else None),
+                )
+                if _sc_host_plan.mode == "host_staged":
+                    if _cached_v_host is None:
+                        from symmetry_maps import QirrOperator
+                        _v_op_in = QirrOperator.of(_live_v)
+                        _already_spill = _coll.is_host_spill(_v_op_in.values)
+                        _v_q_host = _coll.ensure_q_host_spill(
+                            _v_op_in.values,
+                            consume=(_cache is not None and not _already_spill),
+                        )
+                        if _cache is None and _v_q_host is not _v_op_in.values:
+                            _owned_temp_v_host = _v_q_host
+                        _cached_v_host = (
+                            _v_op_in if _v_q_host is _v_op_in.values
+                            else replace(_v_op_in, values=_v_q_host)
+                        )
+                        if _cache is not None:
+                            _cache["_v_q_host"] = _cached_v_host
+                        if _cache is not None and not _already_spill:
+                            # Replace the now-deleted GPU buffer on inputs so no later site
+                            # can dereference a freed V_q array.
+                            object.__setattr__(inputs, "V_q", _cached_v_host)
+                    _v_for_screen = _cached_v_host
+                    _v_for_sigma = _cached_v_host
+                    _sc_screen_extra = dict(
+                        host_staging_plan=_sc_host_plan,
+                        release_v=False,
+                        release_w0=(not _keep_static_w),
+                    )
+
+        _sc_vacate_est_peak = (
+            float(_sc_host_plan.dyson_t2_bytes if _sc_host_plan.mode == "host_staged"
+                  else _sc_host_plan.resident_peak_bytes)
+            if _sc_host_plan is not None else 0.0
         )
-    except BaseException:
-        if _fresh_screening and isinstance(W_by_role, dict):
-            _ppm_sc = W_by_role.get("ppm_prefitted")
-            _st_sc = getattr(_ppm_sc, "disk_pole_store", None) if _ppm_sc is not None else None
-            if _st_sc is not None and hasattr(_st_sc, "release"):
-                _st_sc.release(unlink=True)
-        raise
-    # The W model's held pole-column extent or CT span width grew this map (a
-    # live Kmax or retained rank past it): say so, as the window plan says
-    # its extensions.
-    for held in (getattr(inputs.meta, "tangential_k_capacity", None),
-                 getattr(inputs.meta, "tangential_rank_capacity", None)):
-        for note in ({} if held is None else held).pop("_events", []):
-            _record_sc(inputs, f"    SC map {int(state.iteration)}: {note}")
-    if bool(sigma_result.hartree_omitted) != (exact_hartree_dft is not None):
-        raise RuntimeError(
-            "SigmaResult Hartree-omission receipt disagrees with the "
-            "density-SC direct-field owner")
-    # The map's post-Sigma assembly (rotation, scissor/partition policy,
-    # star gate, identity and occupation carry) was untimed, about 3 s per
-    # VI3 P100 map (survey B5). One top-level row, no re-indent.
-    _assemble_t0 = time.perf_counter()
-    _check_sigma_stage(sigma_result, print_fn=inputs.print_fn)
-
-    # Form the complete full-BZ update before selecting it.  This is the
-    # incumbent numerical order pinned by the SC trajectory; selecting V_H
-    # and Sigma_xc separately and adding their loop rows is algebraically
-    # equivalent but changes the compiled arithmetic graph.
-    delta_h_qp_full = (
-        sigma_result.sigma_xc_kij_ry
-        if exact_hartree_dft is not None
-        else sigma_result.v_h_kij_ry + sigma_result.sigma_xc_kij_ry)
-    sigma_xc_unextrap_full = getattr(
-        sigma_result, "sigma_xc_kij_ry_unextrap", None)
-    delta_h_qp_unextrap_full = (
-        None if sigma_xc_unextrap_full is None else
-        sigma_xc_unextrap_full
-        if exact_hartree_dft is not None else
-        sigma_result.v_h_kij_ry + sigma_xc_unextrap_full)
-
-    # THE ONE RETAINED-TABLE K-SET SEAM.  Sigma and density-SC Hartree need
-    # full-BZ inputs while they are being built.  From this point onward the
-    # map, every diagnostic and every SC output record sees only the loop's
-    # k-set; no consumer selects one table independently.
-    (sigma_result, sigma_basis_U, exact_hartree_dft, delta_h_qp,
-     delta_h_qp_unextrap, iteration_static_head_terms) = (
-        _sc_output_tables_on_loop_kset(
-            sigma_result, delta_h_qp_full, delta_h_qp_unextrap_full,
-            U_full, exact_hartree_dft, iteration_static_head_terms, ks))
-
-    def _assemble_h_dft(dh_qp, *, freeze_core: bool = False):
-        dh_dft = _rotate_to_dft_basis(dh_qp, U_qp, mesh=inputs.mesh_xy)
-        if exact_hartree_dft is not None:
-            sc_, tr_ = exact_hartree_dft.scalar_dft, exact_hartree_dft.transverse_dft
-            dh_dft = (_add_exact_scalar_hartree(dh_dft, sc_) if tr_ is None
-                      else _add_exact_four_current_hartree(dh_dft, sc_, tr_))
-        H_out = _band_sharded_add(inputs.kin_ion_dft, dh_dft, inputs.mesh_xy)
-        if freeze_core and n_frozen_core > 0:
-            _e_frz = (inputs.e_dft_active_kn_ry if ks.is_identity
-                      else ks.select(inputs.e_dft_active_kn_ry))
-            H_out = _freeze_core_block_to_dft(H_out, _e_frz, n_frozen_core)
-            if int(state.iteration) == 0:
-                _record_sc(inputs, f"    SC frozen core: bands 1-{n_frozen_core} "
-                                   "held at their DFT block (not updated)")
-        if semicore_pin is not None:
-            H_out = _pin_semicore_block_to_dft(H_out, e_dft_loop_ry, semicore_pin)
-            if freeze_core and int(state.iteration) == 0:
-                _record_sc(inputs, f"    SC semicore = dft: {int(semicore_pin.sum())} coarse "
-                                   "(k,label) hold their DFT block; H_ps reads Sigma_ps at "
-                                   "E_DFT_s (mixing kept)")
-        return dh_dft, H_out
-
-    n_frozen_core = int(inputs.config.sc.frozen_core_bands)
-    delta_h_dft, H_qp_dft_full = _assemble_h_dft(delta_h_qp, freeze_core=True)
-    if delta_h_qp_unextrap is not None:
-        _, H_n3 = _assemble_h_dft(delta_h_qp_unextrap)
-        _report_extrapolation_eqp_shift(
-            H_qp_dft_full, H_n3,
-            mesh_xy=inputs.mesh_xy, n_occ=n_occ,
-            iteration=state.iteration)
-
-    if state.iteration == 0:
-        _residency_census(
-            (("kin_ion_dft", inputs.kin_ion_dft),
-             ("H_qp_dft (carry in)", state.H_qp_dft),
-             ("U_qp", U_qp),
-             ("U_full", U_full),
-             ("sigma_xc_kij_ry", sigma_result.sigma_xc_kij_ry),
-             ("sigma_x_kij_ry", sigma_result.sigma_x_kij_ry),
-             ("v_h_kij_ry", sigma_result.v_h_kij_ry),
-             ("V_H[SC] scalar", (
-                 exact_hartree_dft.scalar_dft
-                 if exact_hartree_dft is not None else None)),
-             ("H_T[SC] transverse", (
-                 exact_hartree_dft.transverse_dft
-                 if exact_hartree_dft is not None else None)),
-             # THE ω-CUBE.  (nω, nk, nb, nb) and the largest object the
-             # loop carries; it is the one whose retention across
-             # iterations ``residual_fn`` now drops, so its measured
-             # per-rank size is the size of that saving.
-             ("sigma_c_omega_kij_ry", sigma_result.sigma_c_omega_kij_ry),
-             ("delta_h_qp", delta_h_qp),
-             ("delta_h_dft", delta_h_dft),
-             ("H_qp_dft_full", H_qp_dft_full)))
-    # Every QP-window identity keeps its full Sigma (owner rule 2026-09-22),
-    # so the map output is the full QSGW Hamiltonian: no band is scissored
-    # and no off-diagonal is masked.
-    H_qp_dft_new = H_qp_dft_full
-
-    # The occupation state CARRIED below is the ENTRY solve consumed by this
-    # call's chi/head/Sigma.  The carry remains DIAGNOSTIC continuity only (mu drift between
-    # consecutive map inputs) — the next call re-solves at its own entry,
-    # whatever trajectory (linear, rCROP trial/accept) handed it its H.
-    if entry_occ_state is not None:
-        drift = (abs(entry_occ_state.mu_ry - state.occupation_state.mu_ry)
-                 if state.occupation_state is not None else float("nan"))
-        log.info(
-            "    SC occupations: entry-solved fixed-N "
-            f"{entry_occ_state.smearing_family} state, "
-            f"mu={entry_occ_state.mu_ry * RYD_TO_EV:.8f} eV, "
-            f"|dmu|={drift * RYD_TO_EV:.3e} eV vs previous map input, "
-            f"width={inputs.config.occ_broadening_ry:.10f} Ry, "
-            f"occ_hash {entry_occ_state.occ_hash}")
-
-    # Keep at most one complete MPA screening model on disk.  The current
-    # map has now built its replacement, consumed it through Sigma, passed
-    # the Sigma gates and assembled H.  Only at this point is the preceding
-    # map's pair (or tangential scratch generation) safe to unlink.  The
-    # newest survives convergence for restart/debugging; ordinary screening
-    # modes never enter these branches.
-    if mpa_mode and inputs.config.sigma.w_model == "tangential":
-        from .tangential_screening import retain_iteration_scratch
-        retain_iteration_scratch(
-            os.path.join(inputs.input_dir, "tmp", "mpa"),
-            f"sc_{state.iteration:04d}", print_fn=inputs.print_fn)
-    if elementwise_mpa:
-        from .mpa.model import retain_iteration_artifacts
-        retain_iteration_artifacts(
-            os.path.join(inputs.input_dir, "tmp", "mpa"),
-            f"sc_{state.iteration:04d}",
-            print_fn=inputs.print_fn,
+        _vacate_dft_cm = (
+            vacate_psi_faces_for_class2(
+                inputs.wfns_dft, inputs.mesh_xy,
+                estimated_peak_with_f=_sc_vacate_est_peak,
+                stage_label="SC screening+Sigma",
+            )
+            if (_sc_vacate_est_peak > 0.0
+                and inputs.wfns_dft is not None
+                and inputs.wfns_dft is not wfns_qp
+                and not bool(getattr(inputs.config, "bispinor", False)))
+            else _contextlib.nullcontext(False)
         )
-        # AFTER this iteration's complete store cycle (allocate → fit →
-        # finalize → head → Σ → retain), which is the point at which the
-        # per-iteration churn audit A1 measures has actually happened.
-        # Cheap: one /proc/self/maps read and a dict walk.  It stays quiet
-        # while safe; an A1-unsafe condition reports the mapped-libhdf5
-        # count and the written paths touched through both libraries.
-        from file_io.hdf5_owner import probe as _hdf5_probe
-        _hdf5_probe(f"sc_{state.iteration:04d}", print_fn=inputs.print_fn)
+        with _vacate_dft_cm:
+            if W_by_role is None:
+                W_by_role = _screening(
+                    mpa_plan, iteration_head_response,
+                    V_q_override=_v_for_screen, **_sc_screen_extra)
 
-    timing.record("sc.map_assemble", time.perf_counter() - _assemble_t0)
-    state_out = SCState(
-        H_qp_dft=H_qp_dft_new,
-        iteration=state.iteration + 1,
-        partition=partition,
-        occupation_state=entry_occ_state,
-        head_surface_weight_kn=entry_surface_weight_kn,
-        outputs=SCOutputs(
-            sigma_result=sigma_result,
-            # The defining U and SigmaResult were selected together by the
-            # seam above; their k axes cannot diverge in a later consumer.
-            sigma_basis_U=sigma_basis_U,
-            tail_scissor_fit=tail_fit,
-            screening=SCMapScreeningArtifacts(
-                # Restart owns only static W.  Retaining the full role table
-                # would keep a second large probe-frequency W alive for no
-                # consumer in GN/HL-PPM.
-                static_w=(W_by_role.get("static") if _keep_static_w else None),
-                iteration_head=iteration_head,
-                static_head_terms=iteration_static_head_terms,
-                tangential=W_by_role.get("tangential"),
-                qsgw_velocity=qsgw_velocity,
+            if iteration_head_response is not None:
+                try:
+                    iteration_head = finalize_screening_head(
+                        iteration_head_response, W_by_role, config=inputs.config,
+                        wfn=inputs.wfn, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
+                        requests=requests, mode=inputs.config.compute_mode)
+                    if iteration_head is not None and bool(inputs.config.do_G0):
+                        iteration_static_head_terms = compute_static_head_terms_from_sample(
+                            iteration_head.at(0.0 + 0.0j),
+                            occ=np.asarray(head_occ_kn[:, :inputs.meta.nb_sigma]),
+                            cell_volume=float(inputs.meta.cell_volume),
+                            nk_tot=int(inputs.meta.nk_tot),
+                        )
+                finally:
+                    # _gamma_rows and _folded_head_terms have zero readers in compute_sigma_xc.
+                    _release_gamma_rows_from_w(W_by_role)
+            else:
+                _release_gamma_rows_from_w(W_by_role)
+
+            if uses_direct_bispinor_tangential_head(inputs.config) and inputs.config.do_G0:
+                # The scalar static owner still supplies the *bare* CC exchange slot;
+                # its one-shot DFT step mask is not this map's metallic occupation.
+                from .head_correction import compute_static_head_terms
+                seed = inputs.static_head_terms
+                if seed is None:
+                    raise ValueError("GATE photon_direct_bare_exchange: missing bare CC head")
+                iteration_static_head_terms = compute_static_head_terms(
+                    vc0=seed.vc0, wcoul0_static=seed.wcoul0,
+                    occ=wfns_qp.occ[:, :inputs.meta.nb_sigma],
+                    cell_volume=float(inputs.meta.cell_volume),
+                    nk_tot=int(inputs.meta.nk_tot), source=seed.source)
+
+            # The head enters Sigma band-diagonally, so its occupations must be one
+            # value per exactly degenerate multiplet of the ladder Sigma is diagonal
+            # in; otherwise this map's H breaks the little group and inversion times
+            # time reversal, and the next map's screening loses reciprocity.
+            if iteration_head is not None:
+                from .head_correction import refuse_split_multiplet_head_occupations
+                refuse_split_multiplet_head_occupations(
+                    iteration_head.sigma_energies_ry, iteration_head.sigma_occupations,
+                    where=f"SC map {int(state.iteration)} dynamic head")
+                if head_occ_kn is not None and bool(inputs.config.do_G0):
+                    nb_sigma = int(inputs.meta.nb_sigma)
+                    refuse_split_multiplet_head_occupations(
+                        np.asarray(wfns_qp.enk[:, :nb_sigma]),
+                        np.asarray(head_occ_kn)[:, :nb_sigma],
+                        where=f"SC map {int(state.iteration)} static head")
+
+            # On a metallic WFN the finite-q body above went through
+            # build_mpa_fit(occupation_state=...) — fractional contour lines and the
+            # ordered-pair shifted-origin rows.  Insulating decks keep the historical
+            # valence/conduction cut (occupation_state=None).
+
+            # Σ_xc dispatch — mode-orthogonal.  ``write_sigma_omega_h5=False``
+            # so intermediate SC iterations don't thrash sigma_mnk.h5; the
+            # converged tensor is written once after run_self_consistency
+            # returns (see ``dump_sigma_omega_h5_final``).
+            # Same metal-only threading as the screening step above: Σ_x/SX
+            # diag(f), Σ_c branch weights, and the metal E_F reference.
+            sigma_config = inputs.config
+            if sc_support is not None:
+                session = inputs.fixed_quadrature_session
+                expanded_grid, event = sc_support.grown, sc_support.event
+                if session is not None and event == "extend":
+                    session["support_extensions"] = int(
+                        session.get("support_extensions", 0)) + 1
+                _record_sc_window_plan(inputs, int(state.iteration), sc_support)
+                if session is not None:
+                    session["support_envelope_ev"] = sc_support.envelope
+                    # A grid that leaves a held Sigma certificate is a box escape and
+                    # rebuilds only the windows it crossed (sigma_box_plan).
+                    session["omega_grid_ev"] = tuple(float(x) for x in expanded_grid)
+                    session["window_plan"] = {
+                        "event": event, "iteration": int(state.iteration)}
+                    session["semicore_patches_ev"] = sc_support.patch
+                if sc_support.windows and sc_support.patch_event != "hold":
+                    _record_sc(inputs, f"    SC coarse windows ({sc_support.patch_event}, map "
+                               f"{int(state.iteration)}): " + ", ".join(
+                                   f"[{w[0]:+.2f}, {w[1]:+.2f}]@{w[2]:g}{' user' if w[3] else ''}"
+                                   for w in sc_support.windows)
+                               + f" eV around the near grid [{expanded_grid[0]:+.2f}, "
+                               f"{expanded_grid[-1]:+.2f}] eV; {int(sc_support.semicore.sum())} "
+                               "coarse (k,state) keep their full Sigma rows")
+                    _sc_run().change(int(state.iteration), "coarse",
+                                     f"{len(sc_support.windows)} coarse Sigma windows "
+                                     f"({sc_support.patch_event}) for "
+                                     f"{int(sc_support.semicore.sum())} semicore states")
+                sigma_config = replace(
+                    inputs.config, sc_omega_grid_ev=tuple(float(x) for x in sc_support.joined),
+                    sc_coarse_windows_ev=tuple(sc_support.windows) or None)
+            release_cusolvermp_workspace(inputs.mesh_xy)
+            if _fresh_screening and not _keep_static_w:
+                take_pre_unfold("W0_qmunu")
+                take_lr_channels()
+            _consume_screening = (
+                False if not _fresh_screening else
+                ("keep_static" if _keep_static_w else True)
+            )
+            try:
+                sigma_result = compute_sigma_xc(
+                    inputs.config.compute_mode,
+                    consume_screening=_consume_screening,
+                    occupation_state=metal_occ_state,
+                    wfns=wfns_qp, V_q=_v_for_sigma, W_by_role=W_by_role,
+                    wfns_transverse=wfns_transverse_qp,
+                    bispinor_v_q_path=inputs.bispinor_v_q_path, mu_bases=inputs.mu_bases,
+                    # FULL-BZ E, for the same reason as hartree_basis_rotation above:
+                    # every operand compute_sigma_xc sees is on the full BZ.
+                    e_qp_ev=np.asarray(E_read_full) * RYD_TO_EV,
+                    static_head_terms=iteration_static_head_terms,
+                    head_resolver=inputs.head_resolver,
+                    quad=inputs.quad,
+                    config=sigma_config, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
+                    sym=inputs.sym, wfn=inputs.wfn,
+                    band_slices=inputs.band_slices,
+                    input_dir=inputs.input_dir,
+                    # The stored/gspace V_H lives in the DFT basis; this is the U that
+                    # takes it into the basis ``wfns_qp`` is expressed in.
+                    # FULL-BZ U: everything compute_sigma_xc touches -- wfns_qp, the
+                    # resolved external V_H, every Sigma channel -- is on the full BZ.
+                    # The IBZ U_qp would mismatch resolve_external_hartree's k axis
+                    # (measured: einsum 'k' 10 vs 16).  Selection to the IBZ happens
+                    # once, below, after this returns.
+                    hartree_basis_rotation=U_full,
+                    omit_v_h=exact_hartree_dft is not None,
+                    iteration_head=iteration_head,
+                    material_class=inputs.material_class,
+                    write_sigma_omega_h5=False,
+                    fixed_quadrature_session=inputs.fixed_quadrature_session,
+                    print_fn=inputs.print_fn,
+                )
+            finally:
+                # Release rotated QP faces BEFORE restoring inputs.wfns_dft (prevents 2*F peak).
+                _release_wfns_faces_if_unaliased(
+                    wfns_qp, inputs.wfns_dft, inputs.wfns_transverse)
+                _release_wfns_faces_if_unaliased(
+                    wfns_transverse_qp, inputs.wfns_dft, inputs.wfns_transverse)
+        # The W model's held pole-column extent or CT span width grew this map (a
+        # live Kmax or retained rank past it): say so, as the window plan says
+        # its extensions.
+        for held in (getattr(inputs.meta, "tangential_k_capacity", None),
+                     getattr(inputs.meta, "tangential_rank_capacity", None)):
+            for note in ({} if held is None else held).pop("_events", []):
+                _record_sc(inputs, f"    SC map {int(state.iteration)}: {note}")
+        if bool(sigma_result.hartree_omitted) != (exact_hartree_dft is not None):
+            raise RuntimeError(
+                "SigmaResult Hartree-omission receipt disagrees with the "
+                "density-SC direct-field owner")
+        # The map's post-Sigma assembly (rotation, scissor/partition policy,
+        # star gate, identity and occupation carry) was untimed, about 3 s per
+        # VI3 P100 map (survey B5). One top-level row, no re-indent.
+        _assemble_t0 = time.perf_counter()
+        _check_sigma_stage(sigma_result, print_fn=inputs.print_fn)
+
+        # Form the complete full-BZ update before selecting it.  This is the
+        # incumbent numerical order pinned by the SC trajectory; selecting V_H
+        # and Sigma_xc separately and adding their loop rows is algebraically
+        # equivalent but changes the compiled arithmetic graph.
+        delta_h_qp_full = (
+            sigma_result.sigma_xc_kij_ry
+            if exact_hartree_dft is not None
+            else sigma_result.v_h_kij_ry + sigma_result.sigma_xc_kij_ry)
+        sigma_xc_unextrap_full = getattr(
+            sigma_result, "sigma_xc_kij_ry_unextrap", None)
+        delta_h_qp_unextrap_full = (
+            None if sigma_xc_unextrap_full is None else
+            sigma_xc_unextrap_full
+            if exact_hartree_dft is not None else
+            sigma_result.v_h_kij_ry + sigma_xc_unextrap_full)
+
+        # THE ONE RETAINED-TABLE K-SET SEAM.  Sigma and density-SC Hartree need
+        # full-BZ inputs while they are being built.  From this point onward the
+        # map, every diagnostic and every SC output record sees only the loop's
+        # k-set; no consumer selects one table independently.
+        (sigma_result, sigma_basis_U, exact_hartree_dft, delta_h_qp,
+         delta_h_qp_unextrap, iteration_static_head_terms) = (
+            _sc_output_tables_on_loop_kset(
+                sigma_result, delta_h_qp_full, delta_h_qp_unextrap_full,
+                U_full, exact_hartree_dft, iteration_static_head_terms, ks))
+
+        def _assemble_h_dft(dh_qp, *, freeze_core: bool = False):
+            dh_dft = _rotate_to_dft_basis(dh_qp, U_qp, mesh=inputs.mesh_xy)
+            if exact_hartree_dft is not None:
+                sc_, tr_ = exact_hartree_dft.scalar_dft, exact_hartree_dft.transverse_dft
+                dh_dft = (_add_exact_scalar_hartree(dh_dft, sc_) if tr_ is None
+                          else _add_exact_four_current_hartree(dh_dft, sc_, tr_))
+            H_out = _band_sharded_add(inputs.kin_ion_dft, dh_dft, inputs.mesh_xy)
+            if freeze_core and n_frozen_core > 0:
+                _e_frz = (inputs.e_dft_active_kn_ry if ks.is_identity
+                          else ks.select(inputs.e_dft_active_kn_ry))
+                H_out = _freeze_core_block_to_dft(H_out, _e_frz, n_frozen_core)
+                if int(state.iteration) == 0:
+                    _record_sc(inputs, f"    SC frozen core: bands 1-{n_frozen_core} "
+                                       "held at their DFT block (not updated)")
+            if semicore_pin is not None:
+                H_out = _pin_semicore_block_to_dft(H_out, e_dft_loop_ry, semicore_pin)
+                if freeze_core and int(state.iteration) == 0:
+                    _record_sc(inputs, f"    SC semicore = dft: {int(semicore_pin.sum())} coarse "
+                                       "(k,label) hold their DFT block; H_ps reads Sigma_ps at "
+                                       "E_DFT_s (mixing kept)")
+            return dh_dft, H_out
+
+        n_frozen_core = int(inputs.config.sc.frozen_core_bands)
+        delta_h_dft, H_qp_dft_full = _assemble_h_dft(delta_h_qp, freeze_core=True)
+        if delta_h_qp_unextrap is not None:
+            _, H_n3 = _assemble_h_dft(delta_h_qp_unextrap)
+            _report_extrapolation_eqp_shift(
+                H_qp_dft_full, H_n3,
+                mesh_xy=inputs.mesh_xy, n_occ=n_occ,
+                iteration=state.iteration)
+
+        if state.iteration == 0:
+            _residency_census(
+                (("kin_ion_dft", inputs.kin_ion_dft),
+                 ("H_qp_dft (carry in)", state.H_qp_dft),
+                 ("U_qp", U_qp),
+                 ("U_full", U_full),
+                 ("sigma_xc_kij_ry", sigma_result.sigma_xc_kij_ry),
+                 ("sigma_x_kij_ry", sigma_result.sigma_x_kij_ry),
+                 ("v_h_kij_ry", sigma_result.v_h_kij_ry),
+                 ("V_H[SC] scalar", (
+                     exact_hartree_dft.scalar_dft
+                     if exact_hartree_dft is not None else None)),
+                 ("H_T[SC] transverse", (
+                     exact_hartree_dft.transverse_dft
+                     if exact_hartree_dft is not None else None)),
+                 # THE ω-CUBE.  (nω, nk, nb, nb) and the largest object the
+                 # loop carries; it is the one whose retention across
+                 # iterations ``residual_fn`` now drops, so its measured
+                 # per-rank size is the size of that saving.
+                 ("sigma_c_omega_kij_ry", sigma_result.sigma_c_omega_kij_ry),
+                 ("delta_h_qp", delta_h_qp),
+                 ("delta_h_dft", delta_h_dft),
+                 ("H_qp_dft_full", H_qp_dft_full)))
+        # Every QP-window identity keeps its full Sigma (owner rule 2026-09-22),
+        # so the map output is the full QSGW Hamiltonian: no band is scissored
+        # and no off-diagonal is masked.
+        H_qp_dft_new = H_qp_dft_full
+
+        # The occupation state CARRIED below is the ENTRY solve consumed by this
+        # call's chi/head/Sigma.  The carry remains DIAGNOSTIC continuity only (mu drift between
+        # consecutive map inputs) — the next call re-solves at its own entry,
+        # whatever trajectory (linear, rCROP trial/accept) handed it its H.
+        if entry_occ_state is not None:
+            drift = (abs(entry_occ_state.mu_ry - state.occupation_state.mu_ry)
+                     if state.occupation_state is not None else float("nan"))
+            log.info(
+                "    SC occupations: entry-solved fixed-N "
+                f"{entry_occ_state.smearing_family} state, "
+                f"mu={entry_occ_state.mu_ry * RYD_TO_EV:.8f} eV, "
+                f"|dmu|={drift * RYD_TO_EV:.3e} eV vs previous map input, "
+                f"width={inputs.config.occ_broadening_ry:.10f} Ry, "
+                f"occ_hash {entry_occ_state.occ_hash}")
+
+        # Keep at most one complete MPA screening model on disk.  The current
+        # map has now built its replacement, consumed it through Sigma, passed
+        # the Sigma gates and assembled H.  Only at this point is the preceding
+        # map's pair (or tangential scratch generation) safe to unlink.  The
+        # newest survives convergence for restart/debugging; ordinary screening
+        # modes never enter these branches.
+        if mpa_mode and inputs.config.sigma.w_model == "tangential":
+            from .tangential_screening import retain_iteration_scratch
+            retain_iteration_scratch(
+                os.path.join(inputs.input_dir, "tmp", "mpa"),
+                f"sc_{state.iteration:04d}", print_fn=inputs.print_fn)
+        if elementwise_mpa:
+            from .mpa.model import retain_iteration_artifacts
+            retain_iteration_artifacts(
+                os.path.join(inputs.input_dir, "tmp", "mpa"),
+                f"sc_{state.iteration:04d}",
+                print_fn=inputs.print_fn,
+            )
+            # AFTER this iteration's complete store cycle (allocate → fit →
+            # finalize → head → Σ → retain), which is the point at which the
+            # per-iteration churn audit A1 measures has actually happened.
+            # Cheap: one /proc/self/maps read and a dict walk.  It stays quiet
+            # while safe; an A1-unsafe condition reports the mapped-libhdf5
+            # count and the written paths touched through both libraries.
+            from file_io.hdf5_owner import probe as _hdf5_probe
+            _hdf5_probe(f"sc_{state.iteration:04d}", print_fn=inputs.print_fn)
+
+        timing.record("sc.map_assemble", time.perf_counter() - _assemble_t0)
+        state_out = SCState(
+            H_qp_dft=H_qp_dft_new,
+            iteration=state.iteration + 1,
+            partition=partition,
+            occupation_state=entry_occ_state,
+            head_surface_weight_kn=entry_surface_weight_kn,
+            outputs=SCOutputs(
+                sigma_result=sigma_result,
+                # The defining U and SigmaResult were selected together by the
+                # seam above; their k axes cannot diverge in a later consumer.
+                sigma_basis_U=sigma_basis_U,
+                tail_scissor_fit=tail_fit,
+                screening=SCMapScreeningArtifacts(
+                    # Restart owns only static W.  Retaining the full role table
+                    # would keep a second large probe-frequency W alive for no
+                    # consumer in GN/HL-PPM.
+                    static_w=(W_by_role.get("static") if _keep_static_w else None),
+                    iteration_head=iteration_head,
+                    static_head_terms=iteration_static_head_terms,
+                    tangential=W_by_role.get("tangential"),
+                    qsgw_velocity=qsgw_velocity,
+                ),
+                exact_hartree_dft=exact_hartree_dft,
             ),
-            exact_hartree_dft=exact_hartree_dft,
-        ),
-        input_eigvals_ry=np.asarray(E_qp_ry, dtype=np.float64),
-    )
-    if inputs.config.compute_mode.is_dynamic:
-        # This map's Z at each identity's own input energy: the next map's
-        # tail weights and quasiparticle set (gw.qp_support).  Sigma was built in the input carry's eigenbasis,
-        # whose sorted columns indices_loop maps to identities.  Collective,
-        # every rank.
-        z_sorted = _sc_z_factors(inputs, state_out, energies_loop)
-        state_out = replace(state_out, tail_z_kn=np.take_along_axis(
-            np.asarray(z_sorted, dtype=np.float64), indices_loop, axis=1))
-        if sc_support is not None and sc_support.windows:
-            _record_semicore_z(inputs, int(state.iteration), state_out.tail_z_kn,
-                               sc_support.semicore)
-    if isinstance(W_by_role, dict):
-        from common import collectives as _coll
-        _sc_gamma_rows = W_by_role.pop("_gamma_rows", None)
-        if isinstance(_sc_gamma_rows, dict):
-            for _g_row in _sc_gamma_rows.values():
-                if _coll.is_host_spill(_g_row):
-                    _coll.release_host_spill(_g_row)
-            _sc_gamma_rows.clear()
-        W_by_role.pop("_folded_head_terms", None)
-        if _fresh_screening and not _keep_static_w and "static" in W_by_role:
-            _sw_drop = getattr(W_by_role["static"], "values", W_by_role["static"])
-            if _coll.is_host_spill(_sw_drop):
-                _coll.release_host_spill(_sw_drop)
-            W_by_role.pop("static", None)
+            input_eigvals_ry=np.asarray(E_qp_ry, dtype=np.float64),
+        )
+        _handed_off = True
+        if inputs.config.compute_mode.is_dynamic:
+            # This map's Z at each identity's own input energy: the next map's
+            # tail weights and quasiparticle set (gw.qp_support).  Sigma was built in the input carry's eigenbasis,
+            # whose sorted columns indices_loop maps to identities.  Collective,
+            # every rank.
+            z_sorted = _sc_z_factors(inputs, state_out, energies_loop)
+            state_out = replace(state_out, tail_z_kn=np.take_along_axis(
+                np.asarray(z_sorted, dtype=np.float64), indices_loop, axis=1))
+            if sc_support is not None and sc_support.windows:
+                _record_semicore_z(inputs, int(state.iteration), state_out.tail_z_kn,
+                                   sc_support.semicore)
+        if isinstance(W_by_role, dict):
+            _release_gamma_rows_from_w(W_by_role)
+            if _fresh_screening and not _keep_static_w and "static" in W_by_role:
+                _sw_drop = getattr(W_by_role["static"], "values", W_by_role["static"])
+                if _coll.is_host_spill(_sw_drop):
+                    _coll.release_host_spill(_sw_drop)
+                W_by_role.pop("static", None)
+    except BaseException:
+        if (not _handed_off) and _fresh_screening:
+            release_screening_spills(W_by_role, keep_static=False)
+            take_pre_unfold("W0_qmunu")
+            take_lr_channels()
+            from .tangential_screening import release_resident_model
+            release_resident_model()
+            release_cusolvermp_workspace(inputs.mesh_xy)
+        raise
+    finally:
+        if _owned_temp_v_host is not None:
+            _coll.release_host_spill(_owned_temp_v_host)
+        _release_wfns_faces_if_unaliased(
+            wfns_qp, inputs.wfns_dft, inputs.wfns_transverse)
+        _release_wfns_faces_if_unaliased(
+            wfns_transverse_qp, inputs.wfns_dft, inputs.wfns_transverse)
     _record_sc_map_stages(inputs, state.iteration, _map_started,
                           _map_stages_before)
     from runtime import release_stage_caches
@@ -5928,6 +6057,7 @@ def _run_anderson(
         # the SC path's Sigma memory.  Only the LAST one has a
         # consumer -- ``dump_sigma_omega_h5_final`` -- and it survives:
         # this cell is refilled below and the loop exits with it.
+        _release_sc_outputs_screening(_last_outputs[0], v_q=inputs.V_q)
         _last_outputs[0] = None
         state_in = SCState(
             H_qp_dft=H,
@@ -6977,100 +7107,146 @@ def run_sc_driver(
         f"  SC: mode={config.compute_mode.value}, max_iter={sc.max_iter}, "
         f"tol={sc.tol_ev:.1e} eV, accel={sc.accelerator}, "
         f"depth={sc.history_depth}")
-    try:
-        state_final, rms_history = run_self_consistency(
-            state_init, inputs,
-            max_iter=sc.max_iter, tol_ev=sc.tol_ev,
-            history_depth=sc.history_depth,
-        )
-    finally:
-        clear_psi_g_cache()
-    verdict = state_final.convergence_verdict
-    if verdict is None:
-        raise RuntimeError(
-            "GATE sc_missing_convergence_verdict: the last evaluated SC map "
-            "returned no fixed-point verdict")
-    _record_head_sigma_summary(inputs)
-    _report_sc_convergence(verdict, n_maps=max(len(rms_history), 1),
-                           one_map=sc.max_iter == 1)
-    if sc.max_iter == 1:
-        _record_sc(
-            inputs, "  SC verdict: ONE-MAP DIAGNOSTIC (convergence was not "
-            f"requested); {verdict.summary()}")
-    elif not verdict.converged:
-        for line in verdict.nonconvergence_lines(
-                band_offset=int(inputs.band_slices.sigma.start),
-                n_maps=len(rms_history)):
-            _record_sc(inputs, line)
-        _record_sc(
-            inputs, f"  SC verdict: NOT CONVERGED after {len(rms_history)} "
-            f"GW map calls; {verdict.summary()}")
-        raise RuntimeError(
-            "GATE sc_fixed_point_not_converged: the SC iteration budget was "
-            "exhausted without satisfying the protected-band fixed-point "
-            f"criterion. {verdict.summary()} Per-map eqp0_iterNNNN.dat "
-            "diagnostics were retained; no terminal "
-            "QP result is reported as converged.")
-    else:
-        _record_sc(
-            inputs, f"  SC verdict: CONVERGED after {len(rms_history)} GW "
-            f"map calls; {verdict.summary()}")
-    sigma_result = state_final.outputs.sigma_result
-    screening = state_final.outputs.screening
-    # A four-current (full_tangential) map carries its head inside the
-    # accepted map's sector poles (``direct_photon_head``, rebuilt each map
-    # from photon_head_state), never as iteration_head samples or static
-    # head terms, so that model is the accepted final-map head.
-    sector_head = (isinstance(screening.tangential, dict)
-                   and screening.tangential.get("direct_photon_head") is not None)
-    requires_iteration_head = not sector_head and (
-        config.head.correction is HeadCorrection.FULL
-        or str(config.sc.head_update) != "off")
-    if requires_iteration_head and screening.iteration_head is None:
-        raise RuntimeError(
-            "GATE sc_final_map_requires_iteration_head: "
-            "screening.iteration_head got: None; want: accepted final-map "
-            "head samples for "
-            f"head_correction={config.head.correction.value!r}, "
-            f"sc_head_update={config.sc.head_update!r}; why: final QSGW "
-            "artifacts must carry the response from the accepted map.")
-    requires_static_head_terms = (
-        not sector_head and bool(config.do_G0)
-        and config.head.correction is not HeadCorrection.OFF)
-    if requires_static_head_terms and screening.static_head_terms is None:
-        raise RuntimeError(
-            "GATE sc_final_map_requires_static_head_terms: "
-            "screening.static_head_terms got: None; want: static Sigma-head "
-            f"terms for do_G0={bool(config.do_G0)!r}, "
-            f"head_correction={config.head.correction.value!r}; why: the "
-            "accepted final map must supply every requested Sigma term.")
-    _record_sc(
-        inputs,
-        f"  SC done: {len(rms_history)} GW map calls"
-        + (f", final RMS ΔE = {rms_history[-1]:.4e} eV"
-            if rms_history else " (one-shot)"))
-    if screening.static_head_terms is not None:
-        from .head_correction import format_static_head_diagnostics
-        log.debug("  SC final map: " + format_static_head_diagnostics(
-            screening.static_head_terms))
+    state_final = None
+    screening = None
+    _v_in_val = getattr(V_q, "values", V_q)
+    _teardown_done = [False]
 
-    # ONE FINAL-MAP RESTART WRITE.  No seed W is persisted before the loop:
-    # a failed SC run therefore cannot leave W0_ready=true, and a successful
-    # one writes the static W body together with the head samples produced by
-    # the exact same accepted map.  ``persist_w0_and_head`` consumes the
-    # matching fixed-name pre-unfold capture when IBZ storage is selected.
-    # The tangential route has no static W body: its W0 is the accepted
-    # final map's model evaluated at omega = 0 (``restart_static_w``), read
-    # from the devices (the map's resident model) or from that map's retained
-    # scratch generation.
-    from .restart_q_storage import take_lr_channels, take_pre_unfold
-    from .screening import driver_persists_w0
-    mpa = config.compute_mode.is_pole_route
-    persist_w0 = (
-        driver_persists_w0(config.compute_mode, config)
-        and (mpa or bool(getattr(config, "write_restart_tensors", True)))
-    )
+    def _teardown_sc_screening_resources() -> None:
+        if _teardown_done[0]:
+            return
+        _teardown_done[0] = True
+        from common import collectives as _coll
+        from .ppm_pipeline import release_cusolvermp_workspace
+        from .restart_q_storage import (
+            clear_bare_lr_channels,
+            take_lr_channels,
+            take_pre_unfold,
+        )
+        from .tangential_screening import (
+            release_coulomb_cache,
+            release_resident_model,
+        )
+
+        _scr = (
+            screening if screening is not None
+            else (getattr(getattr(state_final, "outputs", None), "screening", None)
+                  if state_final is not None else None)
+        )
+        if _scr is not None:
+            _sw_val = getattr(_scr.static_w, "values", _scr.static_w)
+            if _sw_val is not None and _sw_val is not _v_in_val:
+                if _coll.is_host_spill(_sw_val):
+                    _coll.release_host_spill(_sw_val)
+                elif (isinstance(_sw_val, jax.Array)
+                      and not isinstance(_sw_val, jax.core.Tracer)
+                      and not _sw_val.is_deleted()):
+                    _sw_val.delete()
+        if inputs.screening_seed_cache is not None:
+            _v_cached = inputs.screening_seed_cache.pop("_v_q_host", None)
+            _vc_val = getattr(_v_cached, "values", _v_cached)
+            if _vc_val is not None and _coll.is_host_spill(_vc_val):
+                _coll.release_host_spill(_vc_val)
+        take_pre_unfold("W0_qmunu")
+        take_lr_channels()
+        clear_bare_lr_channels()
+        release_resident_model()
+        release_coulomb_cache()
+        release_cusolvermp_workspace(mesh_xy)
+
     try:
+        try:
+            state_final, rms_history = run_self_consistency(
+                state_init, inputs,
+                max_iter=sc.max_iter, tol_ev=sc.tol_ev,
+                history_depth=sc.history_depth,
+            )
+        finally:
+            clear_psi_g_cache()
+        verdict = state_final.convergence_verdict
+        if verdict is None:
+            raise RuntimeError(
+                "GATE sc_missing_convergence_verdict: the last evaluated SC map "
+                "returned no fixed-point verdict")
+        _record_head_sigma_summary(inputs)
+        _report_sc_convergence(verdict, n_maps=max(len(rms_history), 1),
+                               one_map=sc.max_iter == 1)
+        if sc.max_iter == 1:
+            _record_sc(
+                inputs, "  SC verdict: ONE-MAP DIAGNOSTIC (convergence was not "
+                f"requested); {verdict.summary()}")
+        elif not verdict.converged:
+            for line in verdict.nonconvergence_lines(
+                    band_offset=int(inputs.band_slices.sigma.start),
+                    n_maps=len(rms_history)):
+                _record_sc(inputs, line)
+            _record_sc(
+                inputs, f"  SC verdict: NOT CONVERGED after {len(rms_history)} "
+                f"GW map calls; {verdict.summary()}")
+            raise RuntimeError(
+                "GATE sc_fixed_point_not_converged: the SC iteration budget was "
+                "exhausted without satisfying the protected-band fixed-point "
+                f"criterion. {verdict.summary()} Per-map eqp0_iterNNNN.dat "
+                "diagnostics were retained; no terminal "
+                "QP result is reported as converged.")
+        else:
+            _record_sc(
+                inputs, f"  SC verdict: CONVERGED after {len(rms_history)} GW "
+                f"map calls; {verdict.summary()}")
+        sigma_result = state_final.outputs.sigma_result
+        screening = state_final.outputs.screening
+        # A four-current (full_tangential) map carries its head inside the
+        # accepted map's sector poles (``direct_photon_head``, rebuilt each map
+        # from photon_head_state), never as iteration_head samples or static
+        # head terms, so that model is the accepted final-map head.
+        sector_head = (isinstance(screening.tangential, dict)
+                       and screening.tangential.get("direct_photon_head") is not None)
+        requires_iteration_head = not sector_head and (
+            config.head.correction is HeadCorrection.FULL
+            or str(config.sc.head_update) != "off")
+        if requires_iteration_head and screening.iteration_head is None:
+            raise RuntimeError(
+                "GATE sc_final_map_requires_iteration_head: "
+                "screening.iteration_head got: None; want: accepted final-map "
+                "head samples for "
+                f"head_correction={config.head.correction.value!r}, "
+                f"sc_head_update={config.sc.head_update!r}; why: final QSGW "
+                "artifacts must carry the response from the accepted map.")
+        requires_static_head_terms = (
+            not sector_head and bool(config.do_G0)
+            and config.head.correction is not HeadCorrection.OFF)
+        if requires_static_head_terms and screening.static_head_terms is None:
+            raise RuntimeError(
+                "GATE sc_final_map_requires_static_head_terms: "
+                "screening.static_head_terms got: None; want: static Sigma-head "
+                f"terms for do_G0={bool(config.do_G0)!r}, "
+                f"head_correction={config.head.correction.value!r}; why: the "
+                "accepted final map must supply every requested Sigma term.")
+        _record_sc(
+            inputs,
+            f"  SC done: {len(rms_history)} GW map calls"
+            + (f", final RMS ΔE = {rms_history[-1]:.4e} eV"
+                if rms_history else " (one-shot)"))
+        if screening.static_head_terms is not None:
+            from .head_correction import format_static_head_diagnostics
+            log.debug("  SC final map: " + format_static_head_diagnostics(
+                screening.static_head_terms))
+
+        # ONE FINAL-MAP RESTART WRITE.  No seed W is persisted before the loop:
+        # a failed SC run therefore cannot leave W0_ready=true, and a successful
+        # one writes the static W body together with the head samples produced by
+        # the exact same accepted map.  ``persist_w0_and_head`` consumes the
+        # matching fixed-name pre-unfold capture when IBZ storage is selected.
+        # The tangential route has no static W body: its W0 is the accepted
+        # final map's model evaluated at omega = 0 (``restart_static_w``), read
+        # from the devices (the map's resident model) or from that map's retained
+        # scratch generation.
+        from .screening import driver_persists_w0
+        mpa = config.compute_mode.is_pole_route
+        persist_w0 = (
+            driver_persists_w0(config.compute_mode, config)
+            and (mpa or bool(getattr(config, "write_restart_tensors", True)))
+        )
         if persist_w0:
             final_w = screening.tangential if mpa else screening.static_w
             if final_w is None:
@@ -7096,20 +7272,11 @@ def run_sc_driver(
                 config=config, meta=meta, mesh_xy=mesh_xy, sym=sym,
                 centroid_indices=centroid_indices, material_class=material_class,
                 print_fn=print_fn)
+        # Drop W0, _v_q_host, _SINK, tangential caches, and cuSOLVERMp workspace
+        # BEFORE qsgw_dipole / WFN_qp.h5 dumps so post-SC writes run at minimal memory.
+        _teardown_sc_screening_resources()
     finally:
-        from common import collectives as _coll
-        from .restart_q_storage import clear_bare_lr_channels
-        _sw_val = getattr(screening.static_w, "values", screening.static_w)
-        if isinstance(_sw_val, _coll.QHostSpill):
-            _coll.release_q_slice(_sw_val, 0, int(_sw_val.shape[0]))
-        if inputs.screening_seed_cache is not None:
-            _v_cached = inputs.screening_seed_cache.pop("_v_q_host", None)
-            _vc_val = getattr(_v_cached, "values", _v_cached)
-            if isinstance(_vc_val, _coll.QHostSpill):
-                _coll.release_q_slice(_vc_val, 0, int(_vc_val.shape[0]))
-        take_pre_unfold("W0_qmunu")
-        take_lr_channels()
-        clear_bare_lr_channels()
+        _teardown_sc_screening_resources()
     qsgw_dipole_path = None
     if screening.qsgw_velocity is not None:
         from common.production_report import emit_file_written as _emit_fw
@@ -7127,15 +7294,6 @@ def run_sc_driver(
             dims=f"nb = {int(nb_qsgw)} (QSGW accepted-map velocity)",
         )
         del v_qsgw, U_qsgw, e_qsgw
-    # W0 is the only large object in the final-map payload.  Drop it before
-    # WFN/sigma artifact construction; the tiny head/term provenance remains.
-    # A device-resident tangential model has had its last reader (the W0
-    # persist above) and is released with it.
-    if screening.tangential is not None:
-        from .tangential_screening import release_resident_model
-        release_resident_model()
-    from .tangential_screening import release_coulomb_cache
-    release_coulomb_cache()
     screening = dataclasses.replace(
         screening, static_w=None, tangential=None, qsgw_velocity=None)
     state_final = dataclasses.replace(

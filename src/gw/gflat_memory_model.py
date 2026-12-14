@@ -318,6 +318,40 @@ def route_g_load_band_chunk(
     return min(nb_i, P_)
 
 
+def _resolve_route_g_platform(backend: str | None, mesh_xy) -> str:
+    """Resolve canonical platform ``'CUDA' | 'ROCM' | 'CPU' | 'GPU'`` without conflating ``'gpu'`` with CUDA."""
+    raw = "" if backend is None else str(backend).strip().lower()
+    if raw == "cuda":
+        return "CUDA"
+    if raw == "rocm":
+        return "ROCM"
+    if raw == "cpu":
+        return "CPU"
+    if mesh_xy is not None and hasattr(mesh_xy, "devices") and hasattr(mesh_xy, "local_devices"):
+        try:
+            from distrib_la import mesh_platform
+            plat = str(mesh_platform(mesh_xy)).strip().upper()
+            if plat in ("CUDA", "ROCM", "CPU"):
+                if raw == "gpu" and plat == "CPU":
+                    return "GPU"
+                return plat
+        except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            log.debug("route-G platform probe via distrib_la.mesh_platform skipped: %s", exc)
+    try:
+        import jax
+        from lxkit import device_vendor
+        devs = jax.local_devices()
+        if devs:
+            vend = str(device_vendor(devs[0])).strip().upper()
+            if vend in ("CUDA", "ROCM", "CPU"):
+                if raw == "gpu" and vend == "CPU":
+                    return "GPU"
+                return vend
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        log.debug("route-G platform probe via lxkit.device_vendor skipped: %s", exc)
+    return "GPU" if raw == "gpu" else "CPU"
+
+
 def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                       psi_ngkmax: int, fit_nb: int, n_col: int, n_s: int,
                       budget_gb: float,
@@ -378,21 +412,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             f"plan_zeta_route_g: invalid force_source={force_source!r}; "
             "expected 'resident', 'host', 'host_passes', or 'device_passes'")
 
-    if backend is None:
-        try:
-            import jax
-            if hasattr(mesh_xy, "local_devices") and mesh_xy.local_devices:
-                eff_backend = str(
-                    getattr(mesh_xy.local_devices[0], "platform", "")
-                    or jax.default_backend()
-                )
-            else:
-                eff_backend = str(jax.default_backend())
-        except Exception:
-            eff_backend = "cpu"
-    else:
-        eff_backend = str(backend)
-    is_cpu = eff_backend.strip().lower() == "cpu"
+    plat_u = _resolve_route_g_platform(backend, mesh_xy)
+    is_cpu = (plat_u == "CPU")
 
     if host_budget_bytes is not None:
         raw_host_budget = max(0.0, float(host_budget_bytes))
@@ -574,7 +595,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         (not is_cpu) and factor_on_face and n_v == 1 and Q > 1
         and (b_can_disk_spill or (c_fac_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget))
     )
-    _is_cuda_b = str(backend).strip().lower() in ("cuda", "gpu", "nvidia")
+    _is_cuda_b = (plat_u == "CUDA")
     _fac_must_vacate_f = bool(
         factor_on_face and n_v == 1 and Q > 1
         and (((4.0 if _is_cuda_b else 6.0) * _c128(1, mu, mu, shard=P_)

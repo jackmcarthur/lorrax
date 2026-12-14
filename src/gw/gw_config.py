@@ -2982,9 +2982,9 @@ def _input_backend(
     """Produce the resolved factorization and contraction backends."""
     if runtime_platform is not None:
         platform = str(runtime_platform).strip().lower()
-        if platform not in ("cpu", "gpu", "cuda"):
+        if platform not in ("cpu", "gpu", "cuda", "rocm"):
             raise ValueError(
-                "runtime_platform must be cpu or gpu/cuda, got "
+                "runtime_platform must be cpu, gpu, cuda, or rocm, got "
                 f"{runtime_platform!r}")
     backend = BackendConfig(
         linalg=_linalg.layout,
@@ -3568,11 +3568,12 @@ def _parse_input_kpoints(
 
 
 def _require_sys_dim(params, filename) -> None:
-    """Refuse a deck that does not state ``sys_dim``; there is no default.
+    """Refuse a deck that omits ``sys_dim`` or sets an unsupported dimensionality.
 
     The Coulomb truncation is a property of the cell (vacuum along c or not)
     that no deck key can be inferred from, and a slab default silently gave a
-    bulk deck the wrong V_q, W and Hartree.
+    bulk deck the wrong V_q, W and Hartree.  Only 2D slab (``sys_dim = 2``)
+    and 3D bulk (``sys_dim = 3``) are wired end-to-end in GWJAX.
     """
     if params.get("sys_dim") is None:
         raise ValueError(
@@ -3584,6 +3585,24 @@ def _require_sys_dim(params, filename) -> None:
             "with this key as the legacy fallback when no XML binds\n"
             "  fix:  add sys_dim = 3 (bulk) or sys_dim = 2 (slab) to the "
             "[cohsex] section\n"
+            "  doc:  docs/input_reference.md, sys_dim.")
+    raw_dim = params.get("sys_dim")
+    try:
+        dim_val = int(raw_dim)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"GATE sys_dim_unsupported: {filename} sets invalid sys_dim = {raw_dim!r}; "
+            "want sys_dim = 3 (bulk) or sys_dim = 2 (slab)."
+        ) from exc
+    if isinstance(raw_dim, bool) or dim_val not in (2, 3):
+        raise ValueError(
+            f"GATE sys_dim_unsupported: {filename} sets sys_dim = {raw_dim!r}; "
+            "want sys_dim = 3 (3D bulk) or sys_dim = 2 (2D slab).\n"
+            "  why:  GWJAX per-q V_q, screening, and head kernels only wire "
+            "2D slab and 3D bulk geometries (0D/1D Coulomb truncation is not "
+            "wired in GWJAX).\n"
+            "  fix:  set sys_dim = 3 (bulk) or sys_dim = 2 (slab) in the "
+            "[cohsex] section.\n"
             "  doc:  docs/input_reference.md, sys_dim.")
 
 
@@ -4919,22 +4938,86 @@ def _validate_occupation_smearing(screening, width_ry):
             "'Metals: direct Drude head'.")
 
 
-def infer_material_class(occupations) -> str:
-    """Classify a mean field from its WFN occupation array."""
+def infer_material_class(occupations, *, ifmax=None) -> str:
+    """Classify a mean field from its WFN occupation array (and optional ``ifmax``).
+
+    Aligned with :func:`gw.eqp_bgw._metallic_occupations`: a mean field is
+    classified as ``"metal"`` when EITHER:
+      1. any occupation is strictly fractional (``|occ - rint(occ)| > 1e-6``), OR
+      2. the integer occupied-band boundary varies across k-points within a spin
+         channel (zero-T semimetal / metal with k-varying ``ifmax`` or non-prefix
+         occupation holes).
+    """
     occ = np.asarray(occupations, dtype=np.float64)
     if occ.size == 0 or not np.all(np.isfinite(occ)):
         raise ValueError("WFN occupations must be finite and nonempty")
     distance = np.abs(occ - np.rint(occ))
-    return "metal" if float(np.max(distance)) > 1.0e-6 else "insulator"
+    if float(np.max(distance)) > 1.0e-6:
+        return "metal"
+    if ifmax is not None:
+        ifmax_arr = np.asarray(ifmax, dtype=np.int64)
+        if ifmax_arr.size:
+            if ifmax_arr.ndim >= 2:
+                if bool(np.any(np.min(ifmax_arr, axis=-1) != np.max(ifmax_arr, axis=-1))):
+                    return "metal"
+            elif int(np.min(ifmax_arr)) != int(np.max(ifmax_arr)):
+                return "metal"
+    if occ.ndim >= 2 and occ.shape[-1] > 0:
+        occ_int = np.rint(occ).astype(np.int64)
+        occupied = occ_int > 0
+        occ_counts = np.sum(occupied, axis=-1)
+        if occ_counts.ndim >= 2:
+            if bool(np.any(np.min(occ_counts, axis=-1) != np.max(occ_counts, axis=-1))):
+                return "metal"
+        elif occ_counts.size and int(np.min(occ_counts)) != int(np.max(occ_counts)):
+            return "metal"
+        any_occ = np.any(occupied, axis=-1)
+        last_idx = occ.shape[-1] - np.argmax(occupied[..., ::-1], axis=-1)
+        row_ifmax = np.where(any_occ, last_idx, 0)
+        if row_ifmax.ndim >= 2:
+            if bool(np.any(np.min(row_ifmax, axis=-1) != np.max(row_ifmax, axis=-1))):
+                return "metal"
+        elif row_ifmax.size and int(np.min(row_ifmax)) != int(np.max(row_ifmax)):
+            return "metal"
+        if bool(np.any(occ_counts != row_ifmax)):
+            return "metal"
+    return "insulator"
 
 
 def validate_material_inputs(config, material_class):
     """Validate deck inputs after occupations determine the material class."""
     if material_class not in ("insulator", "metal"):
         raise ValueError(f"unknown inferred material class {material_class!r}")
+    sys_dim = int(getattr(config, "sys_dim", 3))
+    if (config.compute_mode is ComputeMode.HL_PPM
+            and sys_dim != 3
+            and config.head.correction is HeadCorrection.FULL
+            and getattr(getattr(config, "ppm", None), "head_omega_h_ry", None) is None):
+        raise ValueError(
+            "GATE hl_head_3d_only: analytic Hybertsen-Louie bulk-plasmon head "
+            f"fit requires sys_dim=3, got sys_dim={sys_dim}.  The 3D bulk "
+            "plasmon relation omega_h^2 = omega_p^2 / (1 - eps_head^-1) is "
+            "undefined for truncated 2D/0D cells.\n"
+            "  fix:  use compute_mode = gn_ppm, set ppm_head_omega_h_ry "
+            "explicitly, set head_correction = off (debug), or use real-axis GW.")
     family = config.occ_smearing_family
     width_ry = config.occ_smearing_width_ry
     if material_class == "metal":
+        if (sys_dim == 2
+                and config.compute_mode is not ComputeMode.X_ONLY
+                and folds_scalar_head(config)):
+            raise ValueError(
+                "GATE slab_2d_scalar_metal_unsupported: 2D slab (sys_dim = 2) "
+                "metals cannot use the scalar local-field screened head "
+                "(head_correction = full on scalar / bare_transverse routes).\n"
+                f"  got:  sys_dim = 2, metallic occupations, "
+                f"compute_mode = {config.compute_mode.value}, head_correction = full\n"
+                "  want: bispinor_gw = full_tangential (direct 2D WS-polygon head), "
+                "head_correction = off (debug), or compute_mode = x_only\n"
+                "  why:  Slab2D.q0_average_screened refuses metallic extra_chi / "
+                "Thomas-Fermi screening and the 2D gapless sqrt(q) plasmon gives an "
+                "uncalibrated ln(1/xi) endpoint singularity in the scalar M_-1 head integral.\n"
+                "  doc:  docs/input_reference.md, sys_dim")
         if ((config.compute_mode_raw or "auto").strip().lower() == "auto"
                 and config.compute_mode is not ComputeMode.X_ONLY):
             raise ValueError(

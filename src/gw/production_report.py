@@ -508,6 +508,7 @@ def memory_budget_table_lines(
     n_pole: int = 0,
     persist_w0: bool = True,
     include_hartree: bool = False,
+    screening_diagrams: str = "w_rpa",
 ) -> tuple[list[str], list[dict]]:
     """Build decimal-GB MEMORY & ROUTING PLAN tables (<= 92 cols) via ``common.memory_plan``."""
     from common.memory_plan import build_gw_memory_plan, memory_plan_lines
@@ -522,6 +523,7 @@ def memory_budget_table_lines(
         sys_dim=sys_dim, n_parent=n_parent, fft_grid=fft_grid, kgrid=kgrid,
         trs_allowed=trs_allowed, n_pole=n_pole, persist_w0=persist_w0,
         include_hartree=include_hartree,
+        screening_diagrams=screening_diagrams,
     )
     lines = memory_plan_lines(plan, verbose=True)
     planned_routes = [
@@ -2263,6 +2265,8 @@ class GWProductionReport(ProductionReport):
             if _on_live_host:
                 from common.gpu_utils import detect_host_ram_budget
                 _, _host_node_tot, _ranks_per_node = detect_host_ram_budget()
+        _diagrams_obj = getattr(getattr(config, "screening", None), "diagrams", "w_rpa")
+        diagrams_val = str(getattr(_diagrams_obj, "value", _diagrams_obj) or "w_rpa")
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -2279,6 +2283,7 @@ class GWProductionReport(ProductionReport):
             write_zeta_file=write_zeta, restart=restart,
             ranks_per_node=_ranks_per_node,
             host_node_total_bytes=_host_node_tot,
+            screening_diagrams=diagrams_val,
         )
         self.memory_plan(plan)
         planned = [

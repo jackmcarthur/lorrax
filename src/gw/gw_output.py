@@ -941,14 +941,14 @@ def _stream_write_w0_slab(
     is_spill = _coll.is_host_spill(W_src)
     if is_qirr_spill:
         w_val = W_src.values
-        if isinstance(w_val, _coll.QHostSpill):
+        if _coll.is_q_spill(w_val):
             w_dtype = np.dtype(w_val.dtype)
         elif isinstance(w_val, _coll.HostSpill):
             w_dtype = np.dtype(w_val.shards[0][1].dtype) if w_val.shards else np.dtype(np.complex128)
         else:
             w_dtype = np.dtype(w_val.dtype)
         src_shape = (int(W_src.n_full), int(w_val.shape[1]), int(w_val.shape[2]))
-    elif isinstance(W_src, _coll.QHostSpill):
+    elif _coll.is_q_spill(W_src):
         w_dtype = np.dtype(W_src.dtype)
         src_shape = tuple(int(s) for s in W_src.shape)
     elif isinstance(W_src, _coll.HostSpill):
@@ -1534,7 +1534,8 @@ def persist_w0_and_head(
     import time as _time
     _t_persist_w0 = _time.perf_counter()
     produced_head = None
-    if callable(W_q):
+    _owns_w_eval = callable(W_q)
+    if _owns_w_eval:
         _w_fn = W_q
         W_q = _w_fn()
         _fn_direct = getattr(_w_fn, "_direct_w0_state", None)
@@ -1543,6 +1544,60 @@ def persist_w0_and_head(
         if isinstance(W_q, tuple):
             # (W0, its ω = 0 head) from one static solve: the head is stored.
             W_q, produced_head = W_q
+    _owned_w_vals = (getattr(W_q, "values", W_q) if (_owns_w_eval and W_q is not None) else None)
+    try:
+        return _persist_w0_and_head_body(
+            W_q,
+            produced_head=produced_head,
+            t_persist_w0=_t_persist_w0,
+            tensors_filename=tensors_filename,
+            head_resolver=head_resolver,
+            iteration_head=iteration_head,
+            config=config,
+            meta=meta,
+            mesh_xy=mesh_xy,
+            sym=sym,
+            centroid_indices=centroid_indices,
+            static_head_only=static_head_only,
+            static_head_sample=static_head_sample,
+            photon_response=photon_response,
+            head_wings=head_wings,
+            w0_already_written=w0_already_written,
+            direct_w0_elapsed_s=direct_w0_elapsed_s,
+            stamp_route=stamp_route,
+            print_fn=print_fn,
+        )
+    finally:
+        if _owned_w_vals is not None:
+            from common import collectives as _coll
+            if _coll.is_host_spill(_owned_w_vals):
+                _coll.release_host_spill(_owned_w_vals)
+
+
+def _persist_w0_and_head_body(
+    W_q,
+    *,
+    produced_head,
+    t_persist_w0: float,
+    tensors_filename: str,
+    head_resolver,
+    iteration_head=None,
+    config,
+    meta,
+    mesh_xy,
+    sym=None,
+    centroid_indices=None,
+    static_head_only: bool = False,
+    static_head_sample=None,
+    photon_response=None,
+    head_wings=None,
+    w0_already_written: bool = False,
+    direct_w0_elapsed_s: float = 0.0,
+    stamp_route: bool = False,
+    print_fn=print,
+) -> bool:
+    import time as _time
+    _t_persist_w0 = t_persist_w0
     _w0_q_count = None
     if W_q is not None:
         _w_val = getattr(W_q, "values", W_q)
@@ -3110,7 +3165,7 @@ def write_results(
         # mean-field gate: its eqp pair is the SC spectrum, written elsewhere.
         sigma_c_at_dft_diag_ev=(
             None if (sigma_c_omega_diag_ev_irr is not None or on_shell_irr is not None)
-            else _wedge(corr_out)),
+            else (_wedge_sigma_c(corr_out) if results.use_ppm else _wedge(corr_out))),
         sigma_c_omega_diag_ev=sigma_c_omega_diag_ev_irr,
         sigma_c_on_shell=on_shell_irr,
         omega_rel_ev=(None if sigma_c_omega_diag_ev_irr is None else results.omega_rel_ev),
@@ -3186,7 +3241,10 @@ def write_results(
         star_spread_per_band_ev=_spread_per_band,
         star_spread_multiplet_ev=_spread_multiplet,
         n_star_members=_nstar,
-        sigma_coh_kij_eV=None if c_omitted else _wedge(corr_out),
+        sigma_coh_kij_eV=(
+            None if c_omitted
+            else (_wedge_sigma_c(corr_out) if results.use_ppm else _wedge(corr_out))
+        ),
         omitted_note=("sigC, sigXC: an SC run's on-shell Sigma_c has no DFT-basis "
                       "Sigma_c(E_DFT)" if c_omitted else None),
         hartree_kij_eV=_wedge(sig_h_out),
@@ -3205,7 +3263,7 @@ def write_results(
             else r2e * _wedge_sectors(results.sigma_lorentz_diag_skn_ry)),
         sigma_c_odd_kn_eV=(
             None if results.sigma_c_odd_diag_at_dft_ry is None
-            else r2e * _wedge(results.sigma_c_odd_diag_at_dft_ry)),
+            else r2e * _wedge_sigma_c(results.sigma_c_odd_diag_at_dft_ry)),
         # Z, the eqp1 stencil, only where eqp1 was linearized at E_DFT.
         z_factor_kn=(None if assembly.e_eval_ev is not None
                      else assembly.z_factor),
