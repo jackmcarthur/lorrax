@@ -29,14 +29,12 @@ argv here, before the parser sees it.
 A parser whose ``choices=`` or defaults come from a module that imports jax
 cannot move above the startup call -- hoisting it would drag jax above the
 env defaults, which is the ordering the startup call exists to protect.
-``tests/test_cli_help_seam.py`` carries that list as debt with a count that
-must ratchet down.
 """
 from __future__ import annotations
 
 import sys
 
-__all__ = ["refuse_bad_argv"]
+__all__ = ["refuse_bad_argv", "run_cli_main"]
 
 
 def refuse_bad_argv(parser, argv=None) -> None:
@@ -62,5 +60,30 @@ def refuse_bad_argv(parser, argv=None) -> None:
     # ``--verbose`` is runtime's flag, not the parser's: taken out of argv here
     # (and the deck's ``verbose = true`` read) before the parser can refuse it.
     from runtime import read_verbose_switches
-    read_verbose_switches(argv)
-    parser.parse_args(sys.argv[1:] if argv is None else argv)
+    args = None if argv is None else (argv if isinstance(argv, list) else list(argv))
+    read_verbose_switches(args)
+    parser.parse_args(sys.argv[1:] if args is None else args)
+
+
+def run_cli_main(main, build_parser=None, argv=None) -> None:
+    """Run a driver's CLI entry point with the full runtime seam and teardown.
+
+    Installed console scripts (``[project.scripts]``) invoke ``<mod>:cli_main``
+    with ``__name__ != "__main__"``, so module-scope ``if __name__ == "__main__"``
+    blocks do not execute.  This wrapper provides the same contract:
+
+    1. Strip ``--verbose`` and refuse renamed flags (``runtime.read_verbose_switches``),
+       plus early argparse validation via :func:`refuse_bad_argv` when
+       ``build_parser`` is supplied.
+    2. Run ``runtime.run_main_and_finalize(main, argv=...)`` so ordered
+       MPI/JAX/FFI teardown and P>1 fail-fast exception handling always apply.
+    """
+    from runtime import read_verbose_switches, run_main_and_finalize
+
+    args = None if argv is None else (argv if isinstance(argv, list) else list(argv))
+    if build_parser is not None:
+        parser = build_parser() if callable(build_parser) else build_parser
+        refuse_bad_argv(parser, argv=args)
+    else:
+        read_verbose_switches(args)
+    run_main_and_finalize(main, argv=args)

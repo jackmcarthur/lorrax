@@ -1,5 +1,5 @@
 # Continuous integration for LORRAX:
-#   1. lint      — 15 static AST lint suites, pyflakes F821/F823, input_reference
+#   1. lint      — all static AST lint suites (tools/lint/test_*.py), pyflakes F821/F823, input_reference
 #                  drift, >1 MB blob scan, and secrets grep via release_check.sh
 #   2. cpu-tests — CPU unit & subsystem tests on an emulated 2x2 (P=4) host mesh
 #   3. docs      — strict MkDocs build of the documentation site
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Static lint & release checks (15 AST gates)
+    name: Static lint & release checks (AST gates)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install lint runners
-        run: python3 -m pip install --no-cache-dir pytest pyflakes
+        run: python3 -m pip install --no-cache-dir pytest pyflakes numpy
       - name: Run tools/release_check.sh
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then

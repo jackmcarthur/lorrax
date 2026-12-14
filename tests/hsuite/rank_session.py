@@ -25,7 +25,7 @@ import tempfile
 import time
 
 from ffi import _services
-from runtime import _resolve_proc_count, _resolve_proc_id, apply_site_scratch, site_scratch
+from runtime import _resolve_proc_count, _resolve_proc_id, apply_site_scratch
 
 _services.ensure_on_path()
 from lxkit import user_cache_dir  # noqa: E402
@@ -35,28 +35,21 @@ _SEQUENCE = 0
 
 
 def run_root() -> Path:
-    """The suite's run and rendezvous root, ``$SCRATCH/.cache/lorrax/hsuite``.
+    """The suite's run and rendezvous root.
 
-    ``SCRATCH`` comes from the same resolution the runtime applies at start-up
-    (:func:`runtime.apply_site_scratch`; idempotent, a caller's export wins), run
-    here because the harness picks its directories before any driver starts.
-    Refuses when there is still no ``SCRATCH``: the run directories hold the
-    drivers' HDF5 files, and HOME is not a filesystem they work on.
+    Uses ``$SCRATCH/.cache/lorrax/hsuite`` when ``SCRATCH`` is set (or resolved
+    from the site profile via :func:`runtime.apply_site_scratch`), and falls
+    back to ``~/.cache/lorrax/hsuite`` on local workstations where ``SCRATCH``
+    is unset.
     """
     global _ROOT
     if _ROOT is None:
         apply_site_scratch()
-        if not os.environ.get("SCRATCH", "").strip():
-            _, why = site_scratch()
-            raise RuntimeError(
-                "GATE hsuite_run_root: got: no scratch root for the driver suite's run "
-                f"directories (SCRATCH is unset and {why}); want: SCRATCH, or a site "
-                "profile [paths] scratch rule that expands to a writable directory; why: "
-                "the run directories hold the drivers' HDF5 files, which fail on a home "
-                "filesystem (Frontier NFS: [Errno 524] Unable to synchronously open file). "
-                "Export SCRATCH=<a writable directory on the site's scratch filesystem>, "
-                "or declare [paths] scratch in config/<site>/site.toml.")
-        _ROOT = user_cache_dir("hsuite")
+        if (os.environ.get("SCRATCH", "").strip()
+                or os.environ.get("LORRAX_CACHE_ROOT", "").strip()):
+            _ROOT = user_cache_dir("hsuite")
+        else:
+            _ROOT = Path.home() / ".cache" / "lorrax" / "hsuite"
     return _ROOT
 
 
@@ -74,8 +67,13 @@ def exchange(value, *, timeout=240):
     if count == 1:
         return [value]
     assert not os.environ.get("PYTEST_XDIST_WORKER"), "do not nest xdist in MPI pytest"
-    job = os.environ["SLURM_JOB_ID"]
-    step = os.environ["SLURM_STEP_ID"]
+    job = (
+        os.environ.get("SLURM_JOB_ID", "").strip()
+        or os.environ.get("OMPI_COMM_WORLD_JOBID", "").strip()
+        or os.environ.get("PMIX_NAMESPACE", "").strip()
+        or "local"
+    )
+    step = os.environ.get("SLURM_STEP_ID", "").strip() or "local"
     _SEQUENCE += 1
     key = hashlib.sha256(
         f"{job}:{step}:{_SEQUENCE}".encode()).hexdigest()

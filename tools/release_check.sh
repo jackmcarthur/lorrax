@@ -3,18 +3,17 @@
 #
 # Login-node checks (always run — pure AST / static gates without jax):
 #   1.   ALL login AST lint suites discovered under tools/lint/test_*.py
-#        (currently 15 suites, including startup & compile hygiene gates)
+#        (including startup & compile hygiene gates)
 #   2.   pyflakes F821 (undefined name) / F823 (undefined local) / syntax check
-#        over all modified/added .py files in $BASE_REF..HEAD (graceful skip
-#        warning if pyflakes is absent on python3 / .venv)
-#   3.   tools/gen_input_reference.py drift check (the tool refuses on key
-#        drift vs gw_config._DEFAULTS; a content diff vs the committed
-#        docs/input_reference.md also fails — regenerate and commit).
-#        The pre-run file is restored either way: the check never mutates
-#        the tree.
+#        over all modified/added .py files in $BASE_REF..HEAD (fails closed if
+#        pyflakes is absent unless --allow-no-pyflakes is passed)
+#   3.   tools/gen_input_reference.py --check drift check (read-only; never
+#        mutates docs/input_reference.md)
 #   4.   origin-delta blob scan: no blob > 1 MB introduced since $BASE_REF
 #   5.   secrets grep over the added lines of the $BASE_REF..HEAD diff
-#   6.   git status cleanliness (porcelain empty — no uncommitted work)
+#   6.   personal HPC scratch/home path check over tracked src/, tools/,
+#        config/, and services/*/src/
+#   7.   git status cleanliness (porcelain empty — no uncommitted work)
 #
 # --with-allocation additionally submits the fastloop mini-deck chain in
 # check mode (sbatch, 1 dev job) and waits for its verdict.  Exit codes of
@@ -39,11 +38,13 @@ BASE_REF="${RC_BASE_REF:-origin/main}"
 FASTLOOP_SBATCH="${RC_FASTLOOP_SBATCH:-}"
 FASTLOOP_TIMEOUT="${RC_FASTLOOP_TIMEOUT:-3600}"
 WITH_ALLOCATION=0
+ALLOW_NO_PYFLAKES=0
 for arg in "$@"; do
   case "$arg" in
     --with-allocation) WITH_ALLOCATION=1 ;;
+    --allow-no-pyflakes) ALLOW_NO_PYFLAKES=1 ;;
     -h|--help) sed -n '2,31p' "${BASH_SOURCE[0]}"; exit 0 ;;
-    *) echo "unknown argument: $arg (only --with-allocation)"; exit 1 ;;
+    *) echo "unknown argument: $arg (expected --with-allocation or --allow-no-pyflakes)"; exit 1 ;;
   esac
 done
 
@@ -126,8 +127,13 @@ for cand in "${RC_PYFLAKES_PYTHON:-}" "${LORRAX_PY:-}" "$LINT_PY" python3 \
 done
 
 if [ -z "$PYFLAKES_PY" ]; then
-  printf '[release_check] WARNING: pyflakes not installed on python3 or .venv/bin/python — skipping F821/F823 check\n' >&2
-  record "pyflakes F821/F823 ($BASE_REF..HEAD)" 0 "skipped — pyflakes not installed"
+  if [ "$ALLOW_NO_PYFLAKES" -eq 1 ]; then
+    printf '[release_check] WARNING: pyflakes not installed on python3 or .venv/bin/python — skipping F821/F823 check (--allow-no-pyflakes)\n' >&2
+    record "pyflakes F821/F823 ($BASE_REF..HEAD)" 0 "skipped — --allow-no-pyflakes"
+  else
+    printf '[release_check] ERROR: pyflakes not installed on python3 or .venv/bin/python (install pyflakes or pass --allow-no-pyflakes)\n' >&2
+    record "pyflakes F821/F823 ($BASE_REF..HEAD)" 1 "pyflakes not installed (pass --allow-no-pyflakes to override)"
+  fi
 else
   pf_out=$("$PYFLAKES_PY" - "$BASE_REF" <<'PY' 2>&1
 import collections
@@ -209,19 +215,14 @@ PY
 fi
 
 # --- 3. input-reference drift ---------------------------------------------
-REF_DOC="docs/input_reference.md"
-SAVED=$(mktemp); cp "$REF_DOC" "$SAVED"
-gen_out=$(PYTHONPATH="$LINT_PYTHONPATH" "$LINT_PY" tools/gen_input_reference.py 2>&1); gen_rc=$?
-if [ "$gen_rc" -ne 0 ]; then
-  record "input_reference drift" 1 "generator refused (key drift): ${gen_out}"
-elif ! git diff --quiet -- "$REF_DOC"; then
-  record "input_reference drift" 1 \
-    "regenerated $REF_DOC differs from the committed one — rerun tools/gen_input_reference.py and commit"
-  git --no-pager diff --stat -- "$REF_DOC"
-else
+gen_out=$(PYTHONPATH="$LINT_PYTHONPATH" "$LINT_PY" tools/gen_input_reference.py --check 2>&1); gen_rc=$?
+if [ "$gen_rc" -eq 0 ]; then
   record "input_reference drift" 0
+else
+  record "input_reference drift" 1 \
+    "docs/input_reference.md differs or refused — rerun tools/gen_input_reference.py and commit"
+  printf '%s\n' "$gen_out" | head -30
 fi
-cp "$SAVED" "$REF_DOC"; rm -f "$SAVED"   # never mutate the tree
 
 # --- 4. origin-delta blob scan (> 1 MB) -----------------------------------
 big=$(git rev-list --objects "$BASE_REF"..HEAD 2>/dev/null \
@@ -246,7 +247,93 @@ else
   git diff "$BASE_REF"..HEAD | grep -E '^\+[^+]' | grep -Ei "$SECRET_RE" | head -5
 fi
 
-# --- 6. git status cleanliness --------------------------------------------
+# --- 6. personal HPC scratch/home paths check -----------------------------
+hpc_out=$("$LINT_PY" - "$BASE_REF" <<'PY' 2>&1
+import ast
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+base_ref = sys.argv[1]
+PAT = re.compile(
+    r"/pscratch/sd/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+    r"|/global/homes/"
+    r"|/work2/[0-9]+/"
+)
+SCOPES = ("src/", "tools/", "config/", "services/*/src/")
+SELF = "tools/release_check.sh"
+
+tracked = subprocess.check_output(
+    ["git", "ls-files", "--", *SCOPES], text=True
+).splitlines()
+
+hits = []
+for rel in tracked:
+    if not rel or rel == SELF:
+        continue
+    p = Path(rel)
+    if not p.is_file():
+        continue
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if not PAT.search(text):
+        continue
+    if rel.startswith("src/") and rel.endswith(".py"):
+        try:
+            tree = ast.parse(text, rel)
+        except SyntaxError:
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if PAT.search(line):
+                    hits.append(f"{rel}:{lineno}: {line.strip()[:120]}")
+            continue
+        doc_ids = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if (node.body and isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and isinstance(node.body[0].value.value, str)):
+                    doc_ids.add(id(node.body[0].value))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and id(node) not in doc_ids and PAT.search(node.value)):
+                hits.append(f"{rel}:{node.lineno}: {node.value.strip()[:120]}")
+    else:
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if PAT.search(line):
+                hits.append(f"{rel}:{lineno}: {line.strip()[:120]}")
+
+# Also refuse any personal HPC path introduced in comments/docstrings since base_ref.
+diff_text = subprocess.check_output(
+    ["git", "diff", "-U0", f"{base_ref}..HEAD", "--", *SCOPES], text=True
+)
+cur_file = ""
+for line in diff_text.splitlines():
+    if line.startswith("+++ b/"):
+        cur_file = line[6:]
+    elif line.startswith("+") and not line.startswith("+++") and cur_file != SELF:
+        body = line[1:]
+        if PAT.search(body):
+            entry = f"{cur_file} (added): {body.strip()[:120]}"
+            if entry not in hits:
+                hits.append(entry)
+
+if hits:
+    for item in hits[:20]:
+        print(item)
+    print(f"{len(hits)} personal HPC path hit(s) found")
+    raise SystemExit(1)
+print("0 hits")
+PY
+); hpc_rc=$?
+hpc_tail=$(printf '%s\n' "$hpc_out" | tail -1)
+if [ "$hpc_rc" -eq 0 ]; then
+  record "personal HPC paths scan" 0
+else
+  record "personal HPC paths scan" "$hpc_rc" "$hpc_tail"
+  printf '%s\n' "$hpc_out" | head -20
+fi
+
+# --- 7. git status cleanliness --------------------------------------------
 dirty=$(git status --porcelain)
 if [ -z "$dirty" ]; then
   record "git status clean" 0

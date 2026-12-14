@@ -51,7 +51,8 @@ set -euo pipefail
 VENV=${LORRAX_VENV:-$WORK/lorrax_env/.venv}
 OVERLAY=${LORRAX_OVERLAY:-$WORK/lorrax_env_mpi_overlay/site}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-SRC=${LORRAX_SRC:-$(cd "$HERE/../.." && pwd)/src}
+REPO_ROOT=${LORRAX_ROOT:-$(cd "$HERE/../.." && pwd)}
+SRC=${LORRAX_SRC:-$REPO_ROOT/src}
 OUT=${LORRAX_BUNDLE_OUT:-$SCRATCH/lorrax_bundle}
 COMPILE=1
 NAME=lorrax_cpu_bundle
@@ -118,10 +119,26 @@ for gone in nvidia jax_plugins jax_cuda12_plugin; do
   fi
 done
 
-echo "[bundle] copying overlay + src ..."
+echo "[bundle] copying overlay + src + pyproject.toml + services ..."
 mkdir -p "$STAGE/overlay" "$STAGE/src"
 tar -C "$OVERLAY" -cf - . | tar -C "$STAGE/overlay" -xf -
 tar -C "$SRC"     -cf - . | tar -C "$STAGE/src" -xf -
+_SRC_PARENT=$(cd "$SRC/.." && pwd)
+if [ -f "$_SRC_PARENT/pyproject.toml" ]; then
+  cp "$_SRC_PARENT/pyproject.toml" "$STAGE/pyproject.toml"
+elif [ -f "$REPO_ROOT/pyproject.toml" ]; then
+  cp "$REPO_ROOT/pyproject.toml" "$STAGE/pyproject.toml"
+fi
+_SVC_SRC=""
+if [ -d "$_SRC_PARENT/services" ]; then
+  _SVC_SRC="$_SRC_PARENT/services"
+elif [ -d "$REPO_ROOT/services" ]; then
+  _SVC_SRC="$REPO_ROOT/services"
+fi
+if [ -n "$_SVC_SRC" ]; then
+  mkdir -p "$STAGE/services"
+  tar -C "$_SVC_SRC" -cf - . | tar -C "$STAGE/services" -xf -
+fi
 
 if [ "$COMPILE" = 1 ]; then
   # Byte-compile everything.  The venv as uv installs it is only partially
@@ -137,9 +154,10 @@ if [ "$COMPILE" = 1 ]; then
     echo "[bundle]          that every run re-compiles ~2500 modules from source."
   else
     echo "[bundle] byte-compiling (quiet; failures are per-file and tolerated) ..."
+    _COMPILE_DIRS=("$STAGE/venv/lib/python3.12/site-packages" "$STAGE/overlay" "$STAGE/src")
+    [ -d "$STAGE/services" ] && _COMPILE_DIRS+=("$STAGE/services")
     "$STAGE/venv/bin/python" -m compileall -q -j 0 \
-        "$STAGE/venv/lib/python3.12/site-packages" \
-        "$STAGE/overlay" "$STAGE/src" >/dev/null 2>&1 || true
+        "${_COMPILE_DIRS[@]}" >/dev/null 2>&1 || true
     NPYC=$(find "$STAGE" -name '*.pyc' | wc -l)
     NPY=$(find "$STAGE" -name '*.py' | wc -l)
     echo "[bundle] byte-compiled: $NPYC .pyc for $NPY .py"

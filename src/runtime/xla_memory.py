@@ -75,7 +75,7 @@ from . import _FALSY_TOKENS as _ENV_FALSE
 # (cuda_async, PREALLOCATE=true, fraction runtime.pool_fraction on CUDA).  Everything here
 # must stay correct under every one of them, including unset.
 
-_XLA_ALLOCATORS = ("default", "platform", "bfc", "cuda_async")
+_XLA_ALLOCATORS = ("default", "platform", "bfc", "cuda_async", "vmm", "address")
 
 
 def _resolve_local_device_ordinal(ordinal: int | None = None, *,
@@ -397,6 +397,8 @@ _XLA_PEAK_ACCOUNTING = {
     "default":    "arena",
     "bfc":        "arena",
     "cuda_async": "arena",
+    "vmm":        "arena",
+    "address":    "arena",
     "platform":   "none",
 }
 
@@ -564,7 +566,7 @@ def classify_xla_pool(stats, *, backend: str = "gpu",
             f"variable set after that point changes the string and not the "
             f"client (measured, job 7882443).  Every memory number in this "
             f"run is therefore NOT from the allocator the environment names.")
-    elif (not expects_arena) and present and xm.allocator_is_valid:
+    elif xm.peak_accounting == "none" and present and xm.allocator_is_valid:
         disagreement = (
             f"XLA_PYTHON_CLIENT_ALLOCATOR resolves to {xm.allocator!r}, which "
             f"reports no arena, but the live client reports "

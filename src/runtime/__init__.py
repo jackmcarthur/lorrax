@@ -831,7 +831,7 @@ def _reservation_leg():
     """The device leg whose outside allowance the pool reservation leaves free (the
     installed plugin's, read before any backend exists; the CUDA leg when none answers)."""
     from lxkit import LEGS
-    if os.environ.get("JAX_PLATFORMS", "").split(",")[0] != "cpu":
+    if os.environ.get("JAX_PLATFORMS", "").split(",")[0].strip().lower() != "cpu":
         try:
             leg = _gpu_leg()
             if leg is not None:
@@ -921,7 +921,7 @@ def set_default_gpu_pool() -> None:
     plats = [p.strip().lower()
              for p in os.environ.get("JAX_PLATFORMS", "").split(",") if p.strip()]
     if (plats[:1] == ["cpu"]
-            or os.environ.get("JAX_PLATFORM_NAME", "").lower() == "cpu"
+            or os.environ.get("JAX_PLATFORM_NAME", "").strip().lower() == "cpu"
             or not _gpu_is_present()):
         return
     # The allocator is the leg's declaration (lxkit.LEGS xla_allocator:
@@ -938,7 +938,9 @@ def set_default_gpu_pool() -> None:
             f"Unset one (LORRAX's pool policy sets {_FRACTION_ENVS[0]} itself, "
             f"runtime.pool_fraction).")
     allocator = os.environ.get(_ALLOCATOR_ENV)
-    prealloc = os.environ.get(_PREALLOCATE_ENV) or None     # blank = unset
+    raw_prealloc = os.environ.get(_PREALLOCATE_ENV)
+    prealloc = (raw_prealloc if (raw_prealloc is not None and raw_prealloc.strip())
+                else None)                                   # blank = unset
     if allocator is None and prealloc is None:
         os.environ[_ALLOCATOR_ENV] = leg.xla_allocator
         os.environ[_PREALLOCATE_ENV] = "true"
@@ -946,12 +948,13 @@ def set_default_gpu_pool() -> None:
             os.environ[_FRACTION_ENVS[0]] = pool_fraction(_cached_device_total_bytes(0))
         return
     if allocator is None and prealloc not in ("false", "False", "0"):
+        coll = (leg.collective_library or "nccl").upper()
         raise ValueError(
             f"{_PREALLOCATE_ENV}={prealloc!r} without {_ALLOCATOR_ENV} is half "
             f"of the pool policy: jaxlib then builds BFC with the fraction "
             f"(0.75 unless exported) of the card pre-grabbed, an arena the "
-            f"driver never releases to NCCL or cuSOLVERMp.  Unset it and "
-            f"runtime.set_default_gpu_pool() applies the policy (cuda_async, "
+            f"driver never releases to {coll} or native solvers.  Unset it and "
+            f"runtime.set_default_gpu_pool() applies the policy ({leg.xla_allocator}, "
             f"reserved at runtime.pool_fraction).")
     # jaxlib: an unset allocator is 'default' (BFC); PREALLOCATE is off only
     # for these exact strings (case-sensitive), and unset means on.
@@ -1565,12 +1568,19 @@ def _enforce_gpu_placement() -> None:
     gpus = [device for device in jax.local_devices()
             if device.platform == "gpu" or device_vendor(device) in ("cuda", "rocm")]
     if len(gpus) > 1 and jax.process_count() > 1:
+        vendor = device_vendor(gpus[0])
+        if vendor == "rocm":
+            coll = "RCCL"
+            relaunch = "srun -n <GPUs> --gpus-per-task=1 --gpu-bind=closest <cmd>"
+        else:
+            coll = "NCCL"
+            relaunch = "srun -n <GPUs> --gpus-per-node=4 src/ffi/cpp/select_gpu.sh <cmd>"
         raise RuntimeError(
             f"GATE one_gpu_per_process: process {jax.process_index()} of "
             f"{jax.process_count()} addresses {len(gpus)} GPUs; the SlabIO, "
-            f"NCCL and distributed-solver transports run one process per GPU.  "
+            f"{coll} and distributed-solver transports run one process per GPU.  "
             f"Launch one rank per GPU with each rank pinned to its own device "
-            f"(srun -n <GPUs> --gpus-per-task=1 --gpu-bind=closest <cmd>, or "
+            f"({relaunch}, or "
             f"{'/'.join(_device_visibility_envs())}=<local rank>; lx run -G 4 -n 4).")
     # Remote JAX device descriptors report this client's model, so exchange
     # measured local targets rather than trusting jax.devices() metadata.
@@ -2168,15 +2178,16 @@ def initialize_communicator_stack(*, platform: str = "gpu",
             from .vendor_kernels import arm_runtime_kernel_stores
             _proc = int(_jax_vk.process_index())
             arm_runtime_kernel_stores(proc_idx=_proc, say=_print_rank0)
-        # The last LORRAX environment writes (OPENBLAS_NUM_THREADS when unset) happen here, and
-        # then the environment freezes, before physics launches native worker threads: a later
-        # setenv races native getenv (GATE env-frozen, runtime.env_guard; the rc 139 SIGSEGV).
-        default_blas_threads()
-        from .env_guard import freeze_process_environment
-        freeze_process_environment("runtime.initialize_communicator_stack step 7b")
     except Exception as exc:                                  # noqa: BLE001
         _print_rank0(f"  [runtime] vendor first-use policy not applied "
                      f"({type(exc).__name__}: {exc}); vendor kernels build on first use")
+    # The last LORRAX environment writes (OPENBLAS_NUM_THREADS when unset) happen here, and
+    # then the environment freezes, before physics launches native worker threads: a later
+    # setenv races native getenv (GATE env-frozen, runtime.env_guard; the rc 139 SIGSEGV).
+    # Kept outside the vendor-store try/except so GATE env-frozen always runs and fails loudly.
+    default_blas_threads()
+    from .env_guard import freeze_process_environment
+    freeze_process_environment("runtime.initialize_communicator_stack step 7b")
     _t_cache = time.perf_counter()
     # -- 8 ------------------------------------------------------------------
     facts = collect_startup_facts(mesh, cache_error=cache_error,
@@ -2819,7 +2830,7 @@ def _enforce_cpu_mpi_thread_multiple(say) -> None:
 
     if jax.default_backend() != "cpu" or int(jax.process_count()) <= 1:
         return
-    if os.environ.get("JAX_CPU_COLLECTIVES_IMPLEMENTATION", "").strip() != "mpi":
+    if os.environ.get("JAX_CPU_COLLECTIVES_IMPLEMENTATION", "").strip().lower() != "mpi":
         return
 
     wrapper = os.environ.get("MPITRAMPOLINE_LIB", "").strip()
@@ -2919,6 +2930,7 @@ _STAGE_CACHE_HOOK_SPECS: tuple[tuple[str, str], ...] = (
     ("bandstructure.fh_interp", "clear_node_tables"),
     ("gw.mpa.sigma_tangential", "clear_w_loads"),
     ("centroid.refine_face", "clear_refine_face_caches"),
+    ("common.jax_compile_cache", "clear_compile_ahead_once"),
 )
 
 _REGISTERED_STAGE_CACHE_HOOKS: dict[str, object] = {}
@@ -3279,7 +3291,9 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None,
             f"({type(exc).__name__}: {exc}); the figures above are the "
             f"client's, uncorroborated")
     f["pool"] = pool
-    if f["ffi_platform"] == "CUDA" and local:
+    from lxkit import LEGS as _LEGS
+    _mem_leg = _LEGS.get(f["ffi_platform"])
+    if _mem_leg is not None and (_mem_leg.outside_pool_api or _mem_leg.device_memory_api) and local:
         f["device_memory"] = _device_memory_facts(
             local[0], pool.get("device_total_bytes"), verbose=verbose)
 
@@ -3408,7 +3422,13 @@ def format_startup_report(f: dict) -> list:
     if env is not None and is_gpu:
         total = pool.get("device_total_bytes") or 0
         policy = pool_fraction(total)
-        canonical = (env["preallocate"] and env["allocator"] == "cuda_async"
+        from lxkit import LEGS as _LEGS, leg_for_jax_platform as _leg_for_jax_platform
+        _pool_leg = (_LEGS.get(f.get("ffi_platform"))
+                     or _leg_for_jax_platform(f.get("backend", "")))
+        _canonical_alloc = (_pool_leg.xla_allocator
+                            if _pool_leg is not None and _pool_leg.xla_allocator
+                            else "cuda_async")
+        canonical = (env["preallocate"] and env["allocator"] == _canonical_alloc
                      and env.get("mem_fraction") == policy)
         add(f"Allocator env  | allocator={env['allocator']!r} | preallocate={env['preallocate']} | "
             f"fraction={env.get('mem_fraction')} ({env.get('mem_fraction_var')}) | canonical={canonical}")
@@ -3509,8 +3529,13 @@ def format_production_startup_report(f: dict) -> list:
         else f"{int(affinity)} logical CPUs/rank" if physical is None
         else f"{int(physical)} cores / {int(affinity)} CPUs per rank")
     x64 = "FP64/complex128" if f.get("x64") else "FP32/complex64"
-    collective = "NCCL" if backend in ("GPU", "CUDA", "ROCM") and p > 1 \
-        else str((f.get("collectives") or {}).get("impl") or "local").upper()
+    if backend in ("GPU", "CUDA", "ROCM") and p > 1:
+        from lxkit import LEGS as _LEGS, leg_for_jax_platform as _leg_for_jax_platform
+        _coll_leg = (_LEGS.get(f.get("ffi_platform"))
+                     or _leg_for_jax_platform(f.get("backend", "")))
+        collective = ((_coll_leg.collective_library if _coll_leg is not None else "") or "nccl").upper()
+    else:
+        collective = str((f.get("collectives") or {}).get("impl") or "local").upper()
     autotune = f.get("xla_gpu_autotune") or {}
     if autotune.get("applicable"):
         autotune_text = (

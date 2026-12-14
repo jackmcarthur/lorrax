@@ -66,7 +66,7 @@ Not yet verified on this lane: more than one GPU, and production-size decks.
 On a rented box (Vast.ai, RunPod, DataCrunch, Lambda and similar) choose Ubuntu 22.04 or 24.04 with a driver of 580 or newer, at least 100 GB of disk and a generous `/dev/shm` for NCCL. For four GPUs, check that `nvidia-smi topo -m` shows NVLink rather than PCIe. The build steps are the same. A first check on a 4-GPU box is
 
 ```bash
-bash config/local/launch.sh -n 4 python -u config/perlmutter/module/verify_runtime.py
+bash config/local/launch.sh -n 4 python -u scripts/perf_check.py
 ```
 
 ## Quantum ESPRESSO

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch an N-process LORRAX GPU run on one local machine (no SLURM).
 #
-#   config/local/launch.sh -n 4 python -u config/perlmutter/module/verify_runtime.py
+#   config/local/launch.sh -n 4 python -u scripts/perf_check.py
 #   config/local/launch.sh -n 4 python -u services/distrib_la/bench/cusolvermp_eigh_test.py -n128 --grid 2 2
 #   config/local/launch.sh -n 4 python -u -m gw.gw_jax -i cohsex.in
 #

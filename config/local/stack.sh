@@ -75,7 +75,10 @@ lorrax_local_runtime_ld_library_path() {
 }
 
 lorrax_local_pythonpath() {
-    printf '%s:%s\n' \
-        "$LORRAX_LOCAL_ROOT/src" \
-        "$LORRAX_LOCAL_ROOT/services/distrib_la/src"
+    local pp="$LORRAX_LOCAL_ROOT/src"
+    local svc_src
+    for svc_src in "$LORRAX_LOCAL_ROOT"/services/*/src; do
+        [[ -d "$svc_src" ]] && pp="${pp}:${svc_src}"
+    done
+    printf '%s\n' "$pp"
 }

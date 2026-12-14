@@ -62,7 +62,26 @@ import ast
 import os
 import pathlib
 
-import pytest
+try:
+    import pytest
+except ImportError:                   # plain ``python3`` on the login node
+    import types as _types
+
+    def _fixture(*_a, **_kw):
+        return (lambda fn: fn) if not (_a and callable(_a[0])) else _a[0]
+
+    def _parametrize(argname, values):
+        def _dec(fn):
+            marks = list(getattr(fn, "pytestmark", []))
+            marks.append(_types.SimpleNamespace(name="parametrize", args=(argname, values)))
+            fn.pytestmark = marks
+            return fn
+        return _dec
+
+    pytest = _types.SimpleNamespace(
+        fixture=_fixture,
+        mark=_types.SimpleNamespace(parametrize=_parametrize),
+    )
 
 
 _REPO = pathlib.Path(__file__).resolve().parents[2]

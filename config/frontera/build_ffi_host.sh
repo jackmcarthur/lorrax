@@ -237,6 +237,23 @@ if [ "$LORRAX_HOST_SCALAPACK" = 1 ]; then
              exit 1; }
 fi
 
+# Dependency closure (lxkit.native_provider), matching Perlmutter/Frontier/local:
+# write <so>.closure.json beside the artifact so the runtime loader enforces
+# the exact MPI/HDF5/MKL library set rather than refusing at startup.
+CLOSURE_LIB_DIRS="$LORRAX_HDF5_ROOT/lib:$LORRAX_IMPI_ROOT/lib/release:$LORRAX_IMPI_ROOT/lib:$LORRAX_IMPI_ROOT/libfabric/lib"
+if [ "$LORRAX_HOST_SCALAPACK" = 1 ]; then
+    _mkl_lib="$LORRAX_MKL_ROOT/lib/intel64_lin"
+    _icc_lib="${LORRAX_ICC_RUNTIME:-$LORRAX_MKL_ROOT/../compiler/lib/intel64_lin}"
+    CLOSURE_LIB_DIRS="$_mkl_lib:$_icc_lib:$CLOSURE_LIB_DIRS"
+fi
+echo "[build_host] --- dependency closure (write_checkout_closure.py) ---"
+"$PY" "$SRC/stage/write_checkout_closure.py" "$SO" \
+    --library-dirs "$CLOSURE_LIB_DIRS" --skip-missing-dirs || {
+        echo "[build_host] FAILED: dependency closure could not be written." >&2
+        exit 1
+    }
+_closure_sha="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["record_sha256"])' "$SO.closure.json")"
+
 # ===========================================================================
 # THE BUILD CONTRACT.  Unconditional, and a failure here fails the build.
 #
@@ -302,6 +319,7 @@ if [ -f "$SO" ]; then
         echo "exported_symbols=$(nm -D --defined-only "$SO" 2>/dev/null | wc -l)"
         echo "hdf5_root=$LORRAX_HDF5_ROOT"
         echo "impi_root=$LORRAX_IMPI_ROOT"
+        echo "closure_sha256=$_closure_sha"
     } > "$BUILD/PROVENANCE"
     echo "[build_host] stamped $BUILD/PROVENANCE"
     sed 's/^/[build_host]   /' "$BUILD/PROVENANCE"

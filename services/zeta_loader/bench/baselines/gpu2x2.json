@@ -1,8 +1,8 @@
 {
   "backend": "gpu",
   "devices": 4,
-  "ffi_host_so": "/pscratch/sd/j/jackm/svc_distrib_la/build_host_h200/liblorrax_ffi_host.so",
-  "ffi_so": "/global/homes/j/jackm/software/lorrax_ffi_2026-08-07/liblorrax_ffi.so",
+  "ffi_host_so": "<scratch>/svc_distrib_la/build_host_h200/liblorrax_ffi_host.so",
+  "ffi_so": "<repo>/software/lorrax_ffi_2026-08-07/liblorrax_ffi.so",
   "jax_version": "0.7.0.dev20260807",
   "jobid": "56457930",
   "machine": "perlmutter",
