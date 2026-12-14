@@ -928,6 +928,28 @@ _TRANSPOSE_DEFECT_CACHE: dict = {}
 _SYM_TRANSPOSE_STACK_CACHE: dict = {}
 
 
+def _close_surr_probe_count(
+    sigma_surr: np.ndarray, *, r_min: int, r_max: int, multiplet_tol: float = 1e-4,
+) -> int:
+    """Trim ``r_max`` down to a multiplet-closed boundary of ``W_surr``.
+
+    Ensures the Solve-1 surrogate subspace ``span(Q_1[:, :c])`` never splits an
+    exact crystal-symmetry multiplet (e.g. a C_4v doublet or O_h triplet) of
+    the pure-diagonal ``W_surr``, preserving exact little-group invariance
+    during Rayleigh-Ritz SVD alignment.
+    """
+    sig = np.asarray(sigma_surr, dtype=np.float64).reshape(-1)
+    n = int(sig.size)
+    c = min(int(r_max), n)
+    floor = max(1, min(int(r_min), c))
+    while c > floor and c < n:
+        a, b = float(sig[c - 1]), float(sig[c])
+        if abs(a - b) > float(multiplet_tol) * max(abs(a), abs(b), 1e-30):
+            break
+        c -= 1
+    return int(c)
+
+
 def _line_active_count(
     sigma: np.ndarray, *, cutoff: float, multiplet_tol: float, r_cap: int,
 ) -> int:
@@ -967,68 +989,74 @@ def _svd_align_line_panel(
     r_cap: int,
     mesh_xy: Mesh,
     sh,
+    *,
+    r_surr_active: Optional[int] = None,
+    r_pad_out: Optional[int] = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Rayleigh-Ritz thin SVD alignment of ``(Q_1, O_1 = W Q_1)`` at zero extra solves.
 
-    Diagonalizes the small ``(r_cap, r_cap)`` Gram matrix ``O_1^H O_1 = V_R Sigma^2 V_R^H``
-    (in descending singular-value order) and rotates ``Q_1_rot = Q_1 V_R``,
-    ``O_1_rot = O_1 V_R = U_1 diag(sigma)`` so columns are mutually orthogonal
-    and aligned with the exact singular vectors of ``W`` inside ``span(Q_1)``.
-    Eliminates in-subspace plasmon leakage into subleading columns under the
-    tangential constructor's column-equilibrated Gram truncation, and supplies
-    exact singular values ``sigma`` for direction cutoff / multiplet closure.
-    Returns ``(Q_1_rot, O_1_rot, U_1_rot, V_R [P()], sigma [P()])``.
+    Diagonalizes the small ``(r_probe_pad, r_probe_pad)`` Gram matrix
+    ``O_1^H O_1 = V_R Sigma^2 V_R^H`` over the ``r_surr_active`` multiplet-closed
+    Solve-1 probes (in descending singular-value order) and rotates the leading
+    ``r_cap`` directions ``Q_1_rot = Q_1 V_R[:, :r_pad_out]``,
+    ``O_1_rot = O_1 V_R[:, :r_pad_out] = U_1 diag(sigma)``.
+    Eliminates both in-subspace plasmon leakage and ``W_surr`` boundary-mode
+    swaps / split symmetry multiplets, while supplying exact singular values
+    ``sigma`` for direction cutoff / multiplet closure.
+    Returns ``(Q_1_rot, O_1_rot, U_1_rot, V_R [r_probe_pad, r_pad_out], sigma [r_pad_out])``.
     """
     import distrib_la
     from common.collectives import ordered_psum
+    from .bse_gmres import _put_replicated
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    n_pad, r_pad = int(o1.shape[0]), int(o1.shape[1])
-    n_loc, r_loc = n_pad // px, r_pad // py
+    n_pad, r_probe_pad = int(o1.shape[0]), int(o1.shape[1])
+    r_out = int(r_probe_pad if r_pad_out is None else r_pad_out)
+    r_s_act = int(r_cap if r_surr_active is None else r_surr_active)
+    n_loc = n_pad // px
+    r_out_loc = r_out // py
     rc = int(r_cap)
     sh_v = NamedSharding(mesh_xy, P("x", "y"))
     sh_rep = NamedSharding(mesh_xy, P())
-    key = (sh_v, n_pad, r_pad, int(nlog), rc)
+    key = (sh_v, n_pad, r_probe_pad, r_out, int(nlog), rc)
     fn = _LINE_SVD_ALIGN_CACHE.get(key)
     if fn is None:
-        pad_r = r_pad - rc
-
-        def _local_svd_align(q1_l, o1_l):
+        def _local_svd_align(q1_l, o1_l, r_s):
             x_idx = jax.lax.axis_index("x")
             y_idx = jax.lax.axis_index("y")
             row_g = x_idx * n_loc + jnp.arange(n_loc, dtype=jnp.int32)
-            col_g = y_idx * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
-            idx_r = jnp.arange(r_pad, dtype=jnp.int32)
+            col_out_g = y_idx * r_out_loc + jnp.arange(r_out_loc, dtype=jnp.int32)
+            idx_p = jnp.arange(r_probe_pad, dtype=jnp.int32)
+            idx_o = jnp.arange(r_out, dtype=jnp.int32)
+            zero_c = jnp.zeros((), dtype=jnp.complex128)
             q1_x = jax.lax.all_gather(q1_l, "y", axis=1, tiled=True) if py > 1 else q1_l
             o1_x = jax.lax.all_gather(o1_l, "y", axis=1, tiled=True) if py > 1 else o1_l
-            mask_x = (row_g[:, None] < int(nlog)) & (idx_r[None, :] < rc)
-            q1_x = jnp.where(mask_x, q1_x, jnp.zeros((), dtype=q1_x.dtype))
-            o1_x = jnp.where(mask_x, o1_x, jnp.zeros((), dtype=o1_x.dtype))
-            o1_act = o1_x[:, :rc]
-            g_part = jnp.conj(o1_act).T @ o1_act
+            mask_x = (row_g[:, None] < int(nlog)) & (idx_p[None, :] < r_s)
+            q1_x = jnp.where(mask_x, q1_x, zero_c)
+            o1_x = jnp.where(mask_x, o1_x, zero_c)
+            g_part = jnp.conj(o1_x).T @ o1_x
             g_o = ordered_psum(g_part, axis_name="x") if px > 1 else g_part
             g_o = 0.5 * (g_o + jnp.conj(g_o.T))
             evals, vecs = distrib_la.eigh_local(g_o)
             evals_d = jnp.maximum(evals[::-1], jnp.asarray(0.0, dtype=jnp.float64))
-            vr_act = vecs[:, ::-1].astype(jnp.complex128)
-            smax = jnp.maximum(evals_d[0], jnp.asarray(1e-30, dtype=jnp.float64))
-            keep = evals_d > (jnp.asarray(1e-24, dtype=jnp.float64) * smax)
-            safe_e = jnp.where(keep, evals_d, jnp.asarray(1.0, dtype=jnp.float64))
-            sigma_act = jnp.where(keep, jnp.sqrt(safe_e), jnp.asarray(0.0, dtype=jnp.float64))
-            inv_s_act = jnp.where(keep, 1.0 / jnp.sqrt(safe_e), jnp.asarray(0.0, dtype=jnp.float64))
-            if pad_r > 0:
-                vr = jnp.pad(vr_act, ((0, pad_r), (0, pad_r)))
-                sigma = jnp.pad(sigma_act, ((0, pad_r),))
-                inv_s = jnp.pad(inv_s_act, ((0, pad_r),))
-            else:
-                vr, sigma, inv_s = vr_act, sigma_act, inv_s_act
-            vr_col = jax.lax.dynamic_slice_in_dim(vr, y_idx * r_loc, r_loc, axis=1)
-            inv_s_col = jax.lax.dynamic_slice_in_dim(inv_s, y_idx * r_loc, r_loc, axis=0)
+            vr_full = vecs[:, ::-1].astype(jnp.complex128)
+            evals_o = jnp.where(idx_o < rc, evals_d[:r_out], jnp.asarray(0.0, dtype=jnp.float64))
+            vr = jnp.where(
+                (idx_p[:, None] < r_s) & (idx_o[None, :] < rc),
+                vr_full[:, :r_out],
+                zero_c,
+            )
+            smax = jnp.maximum(evals_o[0], jnp.asarray(1e-30, dtype=jnp.float64))
+            keep = (idx_o < rc) & (evals_o > (jnp.asarray(1e-24, dtype=jnp.float64) * smax))
+            safe_e = jnp.where(keep, evals_o, jnp.asarray(1.0, dtype=jnp.float64))
+            sigma = jnp.where(keep, jnp.sqrt(safe_e), jnp.asarray(0.0, dtype=jnp.float64))
+            inv_s = jnp.where(keep, 1.0 / jnp.sqrt(safe_e), jnp.asarray(0.0, dtype=jnp.float64))
+            vr_col = jax.lax.dynamic_slice_in_dim(vr, y_idx * r_out_loc, r_out_loc, axis=1)
+            inv_s_col = jax.lax.dynamic_slice_in_dim(inv_s, y_idx * r_out_loc, r_out_loc, axis=0)
             q1_rot_l = q1_x @ vr_col
             o1_rot_l = o1_x @ vr_col
             u1_rot_l = o1_rot_l * inv_s_col[None, :].astype(jnp.complex128)
-            mask_l = (row_g[:, None] < int(nlog)) & (col_g[None, :] < rc)
-            zero_c = jnp.zeros((), dtype=jnp.complex128)
+            mask_l = (row_g[:, None] < int(nlog)) & (col_out_g[None, :] < rc)
             return (
                 jnp.where(mask_l, q1_rot_l, zero_c),
                 jnp.where(mask_l, o1_rot_l, zero_c),
@@ -1040,17 +1068,17 @@ def _svd_align_line_panel(
         _mapped = jax.shard_map(
             _local_svd_align,
             mesh=mesh_xy,
-            in_specs=(P("x", "y"), P("x", "y")),
+            in_specs=(P("x", "y"), P("x", "y"), P()),
             out_specs=(P("x", "y"), P("x", "y"), P("x", "y"), P(), P()),
             check_vma=False,
         )
         fn = jax.jit(
             _mapped,
-            in_shardings=(sh_v, sh_v),
+            in_shardings=(sh_v, sh_v, sh_rep),
             out_shardings=(sh_v, sh_v, sh_v, sh_rep, sh_rep),
         )
         _LINE_SVD_ALIGN_CACHE[key] = fn
-    return fn(q1, o1)
+    return fn(q1, o1, _put_replicated(np.asarray(r_s_act, dtype=np.int32), o1))
 
 
 def _mask_panel_g2(
@@ -1235,7 +1263,8 @@ def _assemble_line_panel5(
     sym_flag = bool(symmetrize_trim)
     use_output_port = (u1 is not None and sigma is not None)
     has_vr = (vr is not None)
-    key = (sh_v, sh_p5, n_pad, r_pad, int(nlog), sym_flag, use_output_port, has_vr)
+    vr_rows = int(vr.shape[0]) if has_vr else r_pad
+    key = (sh_v, sh_p5, n_pad, r_pad, int(nlog), sym_flag, use_output_port, has_vr, vr_rows)
     fn = _LINE_PANEL5_CACHE.get(key)
     if fn is None:
         if use_output_port:
@@ -1795,9 +1824,34 @@ def sweep_q_wedge(
                     distrib_la.matmul(w_surr_stack, w_surr_stack, transa="C",
                                       mesh=mesh_xy, batched_route="auto"))
                 del w_surr_stack
-                _evals_surr, evecs_surr = eigh_plan_surr.batched(g_surr)
-                del g_surr, _evals_surr
+                evals_surr, evecs_surr = eigh_plan_surr.batched(g_surr)
+                del g_surr
+                s_surr_host = _broadcast_rank0_host(
+                    np.sqrt(np.maximum(np.asarray(gather_to_host(evals_surr), dtype=np.float64), 0.0)))
+                del evals_surr
             tel["times"]["precond"] += _time.perf_counter() - _ts1
+
+            # Oversample Solve 1 by r_ov = 4..8 and trim down to a clean
+            # multiplet-closed boundary of W_surr so Q_1_raw spans an exact
+            # little-group G_q-invariant subspace containing the true top-r_cap
+            # singular vectors (even across near-degenerate boundary modes and
+            # doublets/triplets straddling r_cap). Solve 2 stays strictly r_pad.
+            r_ov = max(4, min(8, (r_cap_q + 3) // 4)) if r_cap_q < nlog_q else 0
+            r_probe_cap = min(nlog_q, r_cap_q + r_ov)
+            r_probe_pad = max(
+                r_pad,
+                min(n_pad, ((r_probe_cap + py_mesh - 1) // py_mesh) * py_mesh),
+            )
+            n_li = len(line_items)
+            r_surr_list = [
+                _close_surr_probe_count(
+                    s_surr_host[li, ::-1][:nlog_q],
+                    r_min=r_cap_q,
+                    r_max=r_probe_cap,
+                    multiplet_tol=max(multiplet_tol, 1e-4),
+                )
+                for li in range(n_li)
+            ]
 
             # Build full-H (route='plain') diagonal + 2-level deflation ONCE per q.
             _tp0 = _time.perf_counter()
@@ -1830,43 +1884,43 @@ def sweep_q_wedge(
                 sym_trim_q = bool(_transpose_defect_tile(dq["V_q0"], mesh_xy) <= 1e-11)
 
             # Cross-frequency multi-shift batching: pack up to g_sz line
-            # frequencies into a single static-width _ms_chunk_jit call (e.g.
-            # 8 freqs x 12 cols = 96 cols on Si -> 4 calls instead of 30!).
-            b_line = max(1, int(locked_b_size or r_pad))
-            n_li = len(line_items)
-            g_sz = max(1, min(n_li, b_line // r_pad))
-            chunk_w = (g_sz * r_pad) if g_sz >= 2 else min(b_line, r_pad)
+            # frequencies into a single static-width _ms_chunk_jit call while
+            # keeping live Solve-1 solutions bounded by <= b_line columns.
+            b_line = max(1, int(locked_b_size or r_probe_pad))
+            g_sz = max(1, min(n_li, b_line // r_probe_pad))
+            chunk_w1 = (g_sz * r_probe_pad) if g_sz >= 2 else min(b_line, r_probe_pad)
+            chunk_w2 = (g_sz * r_pad) if g_sz >= 2 else min(b_line, r_pad)
             ops_plain = op_fn(dq)
 
-            def _solve_probe_group(g_list_in, z_list_in):
+            def _solve_probe_group(g_list_in, z_list_in, col_w: int, chunk_w_in: int):
                 k_grp = len(g_list_in)
-                n_live = k_grp * r_pad
+                n_live = k_grp * col_w
                 g_cat = jnp.concatenate(g_list_in, axis=0) if k_grp > 1 else g_list_in[0]
-                if g_sz >= 2 and n_live < chunk_w:
+                if g_sz >= 2 and n_live < chunk_w_in:
                     g_cat = jax.lax.with_sharding_constraint(
-                        jnp.pad(g_cat, ((0, chunk_w - n_live), (0, 0))),
+                        jnp.pad(g_cat, ((0, chunk_w_in - n_live), (0, 0))),
                         sh.S_k0,
                     )
                 n_eff = int(g_cat.shape[0])
                 rhs_all = build_probe_rhs(g_cat, dq, gen, sh)
-                z_np = np.repeat(np.asarray(z_list_in, dtype=np.complex128), r_pad)
+                z_np = np.repeat(np.asarray(z_list_in, dtype=np.complex128), col_w)
                 if n_eff > n_live:
                     z_np = np.pad(z_np, (0, n_eff - n_live), constant_values=z_np[0])
                 z_dev = _put_replicated(z_np, rhs_all)
                 tol_rt = _put_replicated(np.asarray(float(gmres_tol), dtype=np.float64), rhs_all)
-                if n_eff == chunk_w:
+                if n_eff == chunk_w_in:
                     x_all, res_all, it_all = _ms_chunk_jit(
                         matvec_moments, int(gmres_max_iter), rhs_all,
                         diag_hq_plain, z_dev, ops_plain, tol_rt, defl_q_plain)
                 else:
-                    n_ch = (n_eff + chunk_w - 1) // chunk_w
+                    n_ch = (n_eff + chunk_w_in - 1) // chunk_w_in
                     x_ch, r_ch, it_ch = [], [], []
                     for ic in range(n_ch):
-                        s0, s1 = ic * chunk_w, min(n_eff, (ic + 1) * chunk_w)
+                        s0, s1 = ic * chunk_w_in, min(n_eff, (ic + 1) * chunk_w_in)
                         rc = rhs_all[:, s0:s1]
                         zc_sl = z_dev[s0:s1]
-                        if s1 - s0 < chunk_w:
-                            dp = chunk_w - (s1 - s0)
+                        if s1 - s0 < chunk_w_in:
+                            dp = chunk_w_in - (s1 - s0)
                             rc = jnp.pad(rc, ((0, 0), (0, dp)) + ((0, 0),) * (rhs_all.ndim - 2))
                             zc_sl = jnp.pad(zc_sl, ((0, dp),), constant_values=z_np[0])
                         xc, resc, itc = _ms_chunk_jit(
@@ -1884,34 +1938,37 @@ def sweep_q_wedge(
                     {"wc": x_all}, dq, snapshot, view=None)["wc"]
                 out = []
                 for j in range(k_grp):
-                    a0, a1 = j * r_pad, (j + 1) * r_pad
-                    o_j = o_all if (k_grp == 1 and n_eff == r_pad) else _slice_panel_cols(o_all, a0, r_pad, sh.V)
+                    a0, a1 = j * col_w, (j + 1) * col_w
+                    o_j = o_all if (k_grp == 1 and n_eff == col_w) else _slice_panel_cols(o_all, a0, col_w, sh.V)
                     out.append((o_j, res_all[a0:a1], it_all[a0:a1], x_all[:, a0:a1]))
                 del x_all, o_all
                 return out
 
             for g0 in range(0, n_li, g_sz):
                 grp_idx = list(range(g0, min(n_li, g0 + g_sz)))
-                q1_raw_grp, g1_grp, z1_grp = [], [], []
+                q1_raw_grp, g1_grp, z1_grp, rs_grp = [], [], [], []
                 for li in grp_idx:
                     _iz, lz = line_items[li]
+                    r_s = r_surr_list[li]
                     q1_l, g1_l = _extract_line_q1_probes(
-                        evecs_surr[li], nlog_q, r_cap_q, r_pad, r_cap_q, sh)
+                        evecs_surr[li], nlog_q, r_probe_cap, r_probe_pad, r_s, sh)
                     q1_raw_grp.append(q1_l)
                     g1_grp.append(g1_l)
                     z1_grp.append(complex(lz))
+                    rs_grp.append(r_s)
                 _tg0 = _time.perf_counter()
                 with _timing.section("w_ladder.gmres_body"):
-                    sol1_grp = _solve_probe_group(g1_grp, z1_grp)
+                    sol1_grp = _solve_probe_group(g1_grp, z1_grp, r_probe_pad, chunk_w1)
                     del g1_grp
                     # Free Rayleigh-Ritz thin SVD alignment of (Q_1, O_1 = W Q_1)
-                    # inside span(Q_1): orthogonalizes O_1 columns to match exact
-                    # singular vectors of W and yields exact singular values for
-                    # direction-cutoff + multiplet-closure selection.
+                    # inside the multiplet-closed Solve-1 subspace: recovers the
+                    # exact top-r_cap singular vectors of W(z) with intact
+                    # little-group symmetry and exact singular values for cutoff.
                     q1_rot_grp, o1_rot_grp, u1_grp, vr_grp, sig_grp = [], [], [], [], []
                     for j in range(len(grp_idx)):
                         q1_r, o1_r, u1_r, vr_r, sig_r = _svd_align_line_panel(
-                            q1_raw_grp[j], sol1_grp[j][0], nlog_q, r_cap_q, mesh_xy, sh)
+                            q1_raw_grp[j], sol1_grp[j][0], nlog_q, r_cap_q, mesh_xy, sh,
+                            r_surr_active=rs_grp[j], r_pad_out=r_pad)
                         q1_rot_grp.append(q1_r)
                         o1_rot_grp.append(o1_r)
                         u1_grp.append(u1_r)
@@ -1932,7 +1989,7 @@ def sweep_q_wedge(
                             src_j, r_act, conj=sym_trim_q, nlog=nlog_q, sh=sh)
                         g2_grp.append(g2_j)
                     z2_grp = [zc.conjugate() for zc in z1_grp]
-                    sol2_grp = _solve_probe_group(g2_grp, z2_grp)
+                    sol2_grp = _solve_probe_group(g2_grp, z2_grp, r_pad, chunk_w2)
                     del g2_grp
                     panels_out = []
                     for j, li in enumerate(grp_idx):
@@ -1960,7 +2017,8 @@ def sweep_q_wedge(
                             sigma=(None if sym_trim_q else sig_grp[j]),
                             vr=vr_grp[j])
                         panels_out.append((iz, panel_5, r_act,
-                                           jnp.maximum(res1, res2), jnp.maximum(it1, it2)))
+                                           jnp.maximum(jnp.max(res1), res2),
+                                           jnp.maximum(jnp.max(it1), it2)))
                 tel["times"]["gmres"] += _time.perf_counter() - _tg0
                 del q1_rot_grp, o1_rot_grp, sol1_grp, sol2_grp, u1_grp, vr_grp, sig_grp
                 for iz, panel_5, r_act, r_max_l, it_max_l in panels_out:
@@ -1977,7 +2035,7 @@ def sweep_q_wedge(
                     z_both = [complex(z) for _iz, z in line_items] + [
                         -complex(z) for _iz, z in line_items]
                     tot_rad = len(z_both) * int(g_rad.shape[0])
-                    rad_batch = chunk_w if chunk_w <= tot_rad else min(b_line, tot_rad)
+                    rad_batch = chunk_w1 if chunk_w1 <= tot_rad else min(b_line, tot_rad)
                     y_both, r_both, it_both = apply_multishift_screening_resolvent_block(
                         g_rad, z_both, dq, matvec_moments, diag_hq_plain,
                         gen, snapshot, sh, max_iter=gmres_max_iter, tol=gmres_tol,

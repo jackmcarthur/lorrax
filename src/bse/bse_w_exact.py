@@ -807,11 +807,12 @@ def bilinear_confluent_block(
         Q_1^H dW_c(conj(s))/ds Q_2 = -(w_x / (2 conj(z))) X_1^H Sigma_z X_2
 
     Eliminates Solve 2 (``R^2``) completely on tangential line supports.
-    Returns a replicated ``(r, r)`` complex128 matrix on ``P()``.
+    Returns a replicated ``(r_1, r_2)`` complex128 matrix on ``P()``.
     """
     from common.collectives import ordered_psum
     sh = make_bse_shardings(mesh_xy)
-    r = int(x_1.shape[1])
+    r1 = int(x_1.shape[1])
+    r2 = int(x_2.shape[1])
     key = (sh.X_full, tuple(int(s) for s in x_1.shape), tuple(int(s) for s in x_2.shape),
            str(x_1.dtype))
     fn = _CONFLUENT_BILINEAR_CACHE.get(key)
@@ -819,10 +820,10 @@ def bilinear_confluent_block(
         rep_sh = NamedSharding(mesh_xy, P())
 
         def _local_block(x1, x2, pref):
-            x1r = x1[0].reshape((r, -1))
-            x1a = x1[1].reshape((r, -1))
-            x2r = x2[0].reshape((r, -1))
-            x2a = x2[1].reshape((r, -1))
+            x1r = x1[0].reshape((r1, -1))
+            x1a = x1[1].reshape((r1, -1))
+            x2r = x2[0].reshape((r2, -1))
+            x2a = x2[1].reshape((r2, -1))
             g_loc = (jnp.conj(x1r) @ x2r.T) - (jnp.conj(x1a) @ x2a.T)
             g_tot = ordered_psum(g_loc, axis_name=("x", "y"))
             return pref * g_tot

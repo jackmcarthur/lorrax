@@ -998,11 +998,20 @@ def test_direct_line_panel_probing_bilinear_slope_and_omit_held(monkeypatch):
                 W_mod = (B_m * (1.0 / (z_list[4] ** 2 - p2))[None, :]) @ B_m.conj().T
                 recip = float(np.linalg.norm(W_mod - W_mod.T) / max(np.linalg.norm(W_mod), 1e-15))
                 assert recip < 1e-12, f"TRIM reciprocity failed with conj_q: {recip:.3e}"
-        # Explicitly exercise non-TRIM SVD alignment + Q2=O1 panel5 + mixed conj_q_mask (face & batch) on 2x2 mesh!
+        # Explicitly exercise non-TRIM SVD alignment (including multiplet-closed
+        # oversampled rectangular V_R) + Q2=O1 panel5 + mixed conj_q_mask (face & batch) on 2x2 mesh!
         from bse.bse_ring_comm import make_bse_shardings
         from bse.w_ladder import (
-            _assemble_line_panel5, _line_active_count, _mask_panel_g2, _svd_align_line_panel,
+            _assemble_line_panel5, _close_surr_probe_count, _line_active_count,
+            _mask_panel_g2, _svd_align_line_panel,
         )
+        # Multiplet closure trims split doublets/triplets at r_max cleanly while
+        # preserving clean gaps (e.g. q=0 [15,16,17] triplet -> 15, q=1 clean 16 -> 16).
+        s_dbl = np.array([10., 5., 5., 2., 1., 1., 0.5])
+        assert _close_surr_probe_count(s_dbl, r_min=3, r_max=5, multiplet_tol=1e-4) == 4
+        assert _close_surr_probe_count(s_dbl, r_min=3, r_max=6, multiplet_tol=1e-4) == 6
+        s_trp = np.array([10., 5., 5., 2., 1., 1., 1., 0.5])
+        assert _close_surr_probe_count(s_trp, r_min=3, r_max=6, multiplet_tol=1e-4) == 4
         sh_t = make_bse_shardings(mesh)
         rng_nt = np.random.default_rng(4242)
         n_pad_t = int(wc_ref.shape[-1])
@@ -1013,17 +1022,24 @@ def test_direct_line_panel_probing_bilinear_slope_and_omit_held(monkeypatch):
         s_nt = complex(z_list[0] ** 2)
         W_nt = (B_nt / (s_nt - lam_nt)[None, :]) @ B_nt.conj().T
         dW_nt = -(B_nt / ((s_nt - lam_nt) ** 2)[None, :]) @ B_nt.conj().T
-        q1_nt = np.zeros((n_pad_t, r_pad), dtype=np.complex128)
-        q1_nt[:n_rmu, :r_cap] = np.linalg.qr(rng_nt.normal(size=(n_rmu, r_cap)) + 1j * rng_nt.normal(size=(n_rmu, r_cap)))[0]
+        # Oversampled Solve-1 probe (r_probe_pad > r_pad when n_rmu allows) -> rectangular V_R!
+        r_ov_pad = min(n_pad_t, r_pad + 2) if (r_pad + 2 <= n_rmu) else r_pad
+        r_ov_act = min(n_rmu, r_ov_pad - (1 if r_ov_pad > r_cap + 1 else 0))
+        q1_nt = np.zeros((n_pad_t, r_ov_pad), dtype=np.complex128)
+        q1_nt[:n_rmu, :r_ov_act] = np.linalg.qr(
+            rng_nt.normal(size=(n_rmu, r_ov_act)) + 1j * rng_nt.normal(size=(n_rmu, r_ov_act)))[0]
         o1_nt = W_nt @ q1_nt
         o1_dev = device_put_process_local(o1_nt, sh_t.V)
         q1_dev = device_put_process_local(q1_nt, sh_t.V)
         q1_r_dev, o1_r_dev, u1_dev, vr_dev, sig_dev = _svd_align_line_panel(
-            q1_dev, o1_dev, n_rmu, r_cap, mesh, sh_t)
+            q1_dev, o1_dev, n_rmu, r_cap, mesh, sh_t,
+            r_surr_active=r_ov_act, r_pad_out=r_pad)
         q1_r_h = np.asarray(gather_to_host(q1_r_dev))
         o1_r_h = np.asarray(gather_to_host(o1_r_dev))
         u1_h = np.asarray(gather_to_host(u1_dev))
         sig_h = np.asarray(gather_to_host(sig_dev))
+        assert q1_r_h.shape == (n_pad_t, r_pad)
+        assert np.asarray(gather_to_host(vr_dev)).shape == (r_ov_pad, r_pad)
         np.testing.assert_allclose(q1_r_h[:n_rmu, :r_cap].conj().T @ q1_r_h[:n_rmu, :r_cap], np.eye(r_cap), atol=1e-13)
         np.testing.assert_allclose(u1_h[:n_rmu, :r_cap].conj().T @ u1_h[:n_rmu, :r_cap], np.eye(r_cap), atol=1e-13)
         np.testing.assert_allclose(o1_r_h[:n_rmu, :r_cap].conj().T @ o1_r_h[:n_rmu, :r_cap], np.diag(sig_h[:r_cap] ** 2), atol=1e-11)
