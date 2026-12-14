@@ -10,9 +10,13 @@ from __future__ import annotations
 import functools
 
 import jax
-import jax.numpy as jnp
 
-from psp.dft_operators import HamiltonianK, apply_H_k, setup_H_k_from_kvec, build_h_diag
+from psp.dft_operators import (
+    HamiltonianK,
+    apply_H_k_from_G,
+    build_h_diag,
+    setup_H_k_from_kvec,
+)
 
 
 # The sparse-G kernel: JIT'd ONCE with static FFT grid dims.
@@ -20,10 +24,8 @@ from psp.dft_operators import HamiltonianK, apply_H_k, setup_H_k_from_kvec, buil
 @functools.partial(jax.jit, static_argnames=("_nx", "_ny", "_nz"))
 def _apply_H_sparse(psi_G, T, V, Gx, Gy, Gz, Z, E, mask, _nx, _ny, _nz):
     """Sparse-G → sparse-G H|ψ⟩.  Single JIT trace for all k-points."""
-    mask_f = mask[None, None, :].astype(psi_G.dtype)
-    psi_box = jnp.zeros((*psi_G.shape[:2], _nx, _ny, _nz), dtype=psi_G.dtype)
-    psi_box = psi_box.at[:, :, Gx, Gy, Gz].add(psi_G * mask_f)
-    return apply_H_k(psi_box, T, V, Gx, Gy, Gz, Z, E, mask)
+    del _nx, _ny, _nz
+    return apply_H_k_from_G(psi_G, T, V, Gx, Gy, Gz, Z, E, mask)
 
 
 def make_apply_H(H_k: HamiltonianK):

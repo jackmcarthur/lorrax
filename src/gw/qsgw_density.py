@@ -112,7 +112,8 @@ from common.log import get_logger
 
 log = get_logger(__name__)
 
-from common.wfn_transforms import _box_kernel, _cached_jit, _sharding_key
+from common.sphere_fft import SphereBoxPlan
+from common.wfn_transforms import _cached_jit, _sharding_key
 from runtime.padding import pad_axis, spec_divisor
 
 
@@ -747,7 +748,6 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
     * ``band_2d`` : rotated bands ``y·nb/p_y + x·nb/P + [0, nb/P)`` — the
       reduce-scatter over 'x' splits the 'y' block U's columns put there.
     """
-    from common.fft_helpers import local_ifftn3
     density_components_from_psi_r = _density_components_from_psi_r
 
     band_axes = ("x", "y")
@@ -760,10 +760,8 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
     field_shape = ((ns, ns, *grid) if return_spin_matrix else
                    ((4, *grid) if include_current else tuple(grid)))
     field_dtype = jnp.complex128 if return_spin_matrix else jnp.float64
-    use_compact = (sphere_tx is not None and not sphere_tx.is_full)
-    ifft_plan = (sphere_tx.plan_to_rbox(norm="ortho", mesh=mesh)
-                 if use_compact else None)
-    box_grid = sphere_tx.bbox_shape if use_compact else grid
+    sphere_plan = sphere_tx if sphere_tx is not None else SphereBoxPlan.full(grid)
+    use_compact = not sphere_plan.is_full
 
     def my_bands(psi_t, U_t):
         """This rank's rotated bands of one k tile, and the first index."""
@@ -798,7 +796,7 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
         return b[..., :ngkmax], jax.lax.axis_index(band_axes) * n_loc
 
     def body(psi_l, U_l, occ, w, bidx):
-        bidx_use = sphere_tx.compact_box_index(bidx) if use_compact else bidx
+        bidx_use = sphere_plan.compact_box_index(bidx) if use_compact else bidx
 
         def tiles(a):
             return None if a is None else a.reshape(n_tiles, K, *a.shape[1:])
@@ -806,12 +804,10 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
         def bands_density(phi_c, f_c, bidx_t):
             """One band chunk's field: compact G-bbox → pruned ifft → weighted contraction."""
             n_c = int(phi_c.shape[1])
-            if ifft_plan is not None and phi_c.dtype == jnp.complex128:
-                box = _box_kernel(phi_c, bidx_t, fft_grid=box_grid)
-                psi_r = ifft_plan(box) * scale
-            else:
-                box = _box_kernel(phi_c, bidx_t, fft_grid=grid)
-                psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
+            psi_r = sphere_plan.to_rbox(
+                phi_c, bidx_t, norm="ortho", mesh=mesh,
+                compact_index=use_compact,
+            ) * scale
             return density_components_from_psi_r(
                 psi_r.reshape(K * n_c, ns, *grid), f_c.reshape(K * n_c),
                 include_dirac_current=include_current,
@@ -1066,8 +1062,7 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
     w_j = jnp.asarray(kweights, dtype=jnp.float64)
     bidx_j = jnp.asarray(box_index, dtype=jnp.int32)
     if sphere_tx is None:
-        from common.wfn_transforms import CompactSphereTransform
-        sphere_tx = CompactSphereTransform.from_box_index(box_index, grid)
+        sphere_tx = SphereBoxPlan.from_box_index(box_index, grid)
     sphere_key = (sphere_tx.cache_key
                   if (sphere_tx is not None and not sphere_tx.is_full) else None)
 

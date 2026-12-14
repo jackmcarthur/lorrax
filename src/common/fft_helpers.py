@@ -297,3 +297,13 @@ def make_local_flat_k_fftn(
     keep the complete k axis local.
     """
     return make_local_kfft_klead(mesh, kgrid, kind='fftn', norm=norm)
+
+
+# ============================================================================
+# Wavefunction 3D G-sphere <-> FFT-box plan re-exports (owner: common.sphere_fft)
+# ============================================================================
+from common.sphere_fft import (  # noqa: E402,F401
+    SphereBoxPlan,
+    active_sphere_plan,
+    sphere_plan_context,
+)

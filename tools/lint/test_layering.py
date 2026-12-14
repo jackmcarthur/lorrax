@@ -150,8 +150,11 @@ _L3_MODULES = frozenset({
     # the ``lorrax`` loggers and their three handlers: streams, processes and
     # one sidecar file; a report reaches it only through callables it is handed
     "common.log",
-    # FFT kernels
+    # FFT kernels and sphere<->box / NUFFT transform substrate (pure math/FFT, zero physics)
     "common.fft_helpers",
+    "common.fourier_plan",
+    "common.sphere_fft",
+    "centroid.es_nufft",
     # the sharded-HDF5 transport (NOT the format readers above it).
     # ``file_io.hdf5_owner`` is at the transport's level and not above it:
     # its whole subject is which NATIVE LIBRARY INSTANCE, in this PROCESS,

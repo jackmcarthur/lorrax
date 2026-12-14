@@ -17,7 +17,6 @@ chain and moves here in ARCH wave 3.
 from __future__ import annotations
 
 from functools import lru_cache, partial
-import math
 from typing import NamedTuple
 import warnings
 
@@ -299,86 +298,6 @@ def hartree_potential_from_rho(
         "truncation_2d": bool(truncation_2d),
     }
     return V_H_r
-
-
-def _hartree_sweep_operator(geom, V_H_r, V_T_r, *, with_transverse: bool,
-                            charge_ns: int):
-    """Build the scalar or four-current sweep ``Operator`` without importing ``psp.get_DFT_mtxels``.
-
-    Uses the exact same normalisation scalars and cache-key tuple as
-    ``common.mtxel_sweep.{local_potential_operator,four_current_potential_operator}``.
-    """
-    from common.mtxel_sweep import Operator, _box_kernel
-    from common.wfn_transforms import (
-        _apply_four_current_potential_box,
-        _apply_local_potential_box,
-    )
-
-    ngrid = float(geom.ngrid)
-    volume = float(geom.cell_volume)
-    scale = math.sqrt(ngrid / volume)
-    deltaV = volume / ngrid
-    fft_norm = math.sqrt(ngrid)
-    post = math.sqrt(1.0 / volume)
-    grid = tuple(int(s) for s in geom.fft_grid)
-
-    if not with_transverse:
-        V_r_j = jnp.asarray(V_H_r, dtype=jnp.complex128)
-        if tuple(int(s) for s in V_r_j.shape) != grid:
-            raise ValueError(
-                f"scalar local potential must have shape {grid}; got "
-                f"{tuple(int(s) for s in V_r_j.shape)}")
-        fft_scale = deltaV * fft_norm
-
-        def op(psi_n, gvec, gmask, bidx, kvec, V_r_j):
-            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-            phi_G = _apply_local_potential_box(
-                box, V_r_j, scale=scale, fft_scale=fft_scale)
-            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
-            return out * gmask[None, None, None, :].astype(out.dtype)
-
-        return Operator(
-            apply=op, post=post, consts=(V_r_j,),
-            key=('local_potential', geom.fft_grid, geom.ngkmax, geom.ns,
-                 scale, deltaV, fft_norm, tuple(int(d) for d in V_r_j.shape)))
-
-    from common.gamma_matrices import gamma_perm_phase
-
-    if int(geom.ns) != 4:
-        raise ValueError(
-            "four-current local potential requires four-component bispinors; "
-            f"geom.ns={int(geom.ns)}")
-    c_ns = int(charge_ns)
-    if not 0 < c_ns <= 4:
-        raise ValueError(
-            f"four-current charge_nspinor must be in [1,4]; got {charge_ns}")
-    V0 = jnp.asarray(V_H_r, dtype=jnp.complex128)
-    V1 = jnp.asarray(V_T_r, dtype=jnp.complex128)
-    if tuple(int(s) for s in V0.shape) != grid:
-        raise ValueError(
-            f"scalar four-current potential must have shape {grid}; got "
-            f"{tuple(int(s) for s in V0.shape)}")
-    if tuple(int(s) for s in V1.shape) != (3, *grid):
-        raise ValueError(
-            f"spatial four-current potential must have shape {(3, *grid)}; got "
-            f"{tuple(int(s) for s in V1.shape)}")
-    fft_scale = deltaV * fft_norm
-    alpha_vertices = tuple(gamma_perm_phase(i) for i in (1, 2, 3))
-    charge_mask_np = (np.arange(4) < c_ns).astype(np.complex128).reshape(1, 1, 4, 1, 1, 1)
-
-    def op4(psi_n, gvec, gmask, bidx, kvec, V0, V1):
-        del kvec
-        box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-        phi_G = _apply_four_current_potential_box(
-            box, V0, V1, scale=scale, fft_scale=fft_scale,
-            charge_mask=jnp.asarray(charge_mask_np), alpha_vertices=alpha_vertices)
-        out = jnp.moveaxis(phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]], 0, -1)
-        return out * gmask[None, None, None, :, None].astype(out.dtype)
-
-    return Operator(
-        apply=op4, post=post, ncomp=2, consts=(V0, V1),
-        key=("four_current_local_potential", grid, geom.ngkmax, geom.ns,
-             c_ns, scale, fft_scale))
 
 
 def wedge_density_occupations(wfn, sym, k_spec, nb_carrier: int,
@@ -815,8 +734,8 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                 projection_receipt_fn=projections.append,
                 room_bytes=agreed_room)
         else:
-            from common.wfn_transforms import CompactSphereTransform
-            sphere_tx_rho = CompactSphereTransform.from_box_index(box_index, grid)
+            from common.sphere_fft import SphereBoxPlan
+            sphere_tx_rho = SphereBoxPlan.from_box_index(box_index, grid)
             rho_r = None
             for k_idx in range(nk_irr):
                 k_sub = _k_sub_spec(k_spec, k_idx, k_idx + 1)
@@ -966,8 +885,13 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # box the route above materialised per k.  ``band_sphere_spec`` is the
     # single definition of that layout, shared with the loader, so no
     # reshard is inserted between the read and the scan.
-    from common.mtxel_sweep import (SweepGeometry, blocks_to_host,
-                                    sweep_matrix_elements)
+    from common.mtxel_sweep import (
+        SweepGeometry,
+        blocks_to_host,
+        four_current_potential_operator,
+        local_potential_operator,
+        sweep_matrix_elements,
+    )
     matrix_label = ("⟨mk|V_H|nk⟩ + <m|sum_i alpha_i A_i|n>"
                     if with_transverse else "⟨mk|V_H|nk⟩")
     if not stream_1k:
@@ -990,9 +914,12 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                  f"k-points (broadcast to {nk} full-BZ k), "
                  f"{geom_matrix.nb} bands sharded over P={world}; "
                  f"charge nspinor={charge_ns}...")
-        matrix_operator = _hartree_sweep_operator(
-            geom_matrix, V_H_r, V_T_r, with_transverse=with_transverse,
-            charge_ns=charge_ns)
+        matrix_operator = (
+            four_current_potential_operator(
+                geom_matrix, V_H_r, V_T_r, charge_nspinor=charge_ns)
+            if with_transverse else
+            local_potential_operator(geom_matrix, V_H_r)
+        )
         _book_sweep_price(
             geom_matrix, matrix_operator, nk_full=nk, nb=nb,
             n_blocks=2 if with_transverse else 1, density_bytes=density_bytes,
@@ -1036,7 +963,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     else:
         from jax.sharding import NamedSharding
         from common.collectives import device_put_process_local_cached
-        from common.wfn_transforms import CompactSphereTransform
+        from common.sphere_fft import SphereBoxPlan
 
         geom_k = SweepGeometry(
             mesh=mesh, fft_grid=meta.fft_grid,
@@ -1046,17 +973,20 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                  f"k-points (broadcast to {nk} full-BZ k), "
                  f"{geom_k.nb} bands sharded over P={world}; "
                  f"charge nspinor={charge_ns}...")
-        matrix_operator = _hartree_sweep_operator(
-            geom_k, V_H_r, V_T_r, with_transverse=with_transverse,
-            charge_ns=charge_ns)
+        matrix_operator = (
+            four_current_potential_operator(
+                geom_k, V_H_r, V_T_r, charge_nspinor=charge_ns)
+            if with_transverse else
+            local_potential_operator(geom_k, V_H_r)
+        )
         _book_sweep_price(
             geom_k, matrix_operator, nk_full=nk, nb=nb,
             n_blocks=2 if with_transverse else 1, density_bytes=density_bytes,
             ranks=int(mesh.devices.size), nk_wedge=nk_irr,
             room_bytes=agreed_room)
-        sphere_tx_sweep = CompactSphereTransform.union(
-            CompactSphereTransform.from_box_index(box_index, grid),
-            CompactSphereTransform.from_gvecs_3d(gtab.gvecs, grid, mask=gtab.mask),
+        sphere_tx_sweep = SphereBoxPlan.union(
+            SphereBoxPlan.from_box_index(box_index, grid),
+            SphereBoxPlan.from_gvecs_3d(gtab.gvecs, grid, mask=gtab.mask),
         )
         rep_sh = NamedSharding(mesh, P())
         with timing.section("vh_matrix"):

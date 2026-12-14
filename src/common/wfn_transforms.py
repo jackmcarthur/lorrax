@@ -1,11 +1,8 @@
 """Transforms from G-flat ψ to FFT-box / r-space / centroid / r-chunk; see docs/architecture/zeta_fit_face_psi_cct.md."""
 from __future__ import annotations
 
-import contextlib
-from contextvars import ContextVar
 import gc
 import logging
-import weakref
 from dataclasses import replace
 from functools import partial
 from typing import Sequence, TYPE_CHECKING
@@ -18,22 +15,34 @@ from jax import shard_map
 from common.staged_reshard import band_to_product_r_reshard
 from common.wfn_layout import band_sphere_spec
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-from common.fft_helpers import local_fftn3, local_ifftn3
+from common.fft_helpers import local_fftn3
+from common.sphere_fft import (
+    SphereBoxPlan,
+    SphereBoxPlan as CompactSphereTransform,
+    _box_kernel,
+    _flat_box_indices,
+    _gather_box,
+    _sphere_inverse,
+    active_sphere_plan,
+    active_sphere_plan as active_sphere_transform,
+    make_plane_fft_plan,
+    sphere_plan_context,
+    sphere_plan_context as compact_sphere_context,
+)
 
 _LOG = logging.getLogger("lorrax.wfn_transforms")
 
 if TYPE_CHECKING:
     from common.meta import Meta
-    from runtime.aot_memory import AotPeakBreakdown
 
 
 __all__ = [
     "FULL_BLOCH_TRANSFORM_SCHEME",
+    "SphereBoxPlan", "sphere_plan_context", "active_sphere_plan",
     "CompactSphereTransform", "compact_sphere_context", "active_sphere_transform",
-    "to_box", "to_rbox", "to_rmu", "to_rchunk",
+    "to_box", "to_rbox",
     "to_rmu_inner", "to_rchunk_inner",
     "take_rchunk_padded",
-    "gflat_to_rchunk_aot_memory", "gflat_to_rchunk_aot_peak_bytes",
     "apply_bloch_phase", "apply_bloch_phase_on_slice", "apply_bloch_phase_at",
     "gflat_to_rmu",
     "accumulate_rchunk_to_gflat",
@@ -43,11 +52,8 @@ __all__ = [
     "get_enk_bandrange",
     "load_kpoint_fftbox",
     "load_kpoint_fftbox_local",
-    "iter_kpoint_fftbox_local",
     "process_local_mesh",
-    "read_Gvecs_to_devices",
     "prepare_rchunk_carrier",
-    "iter_psi_rchunk_bandwise",
     "load_centroids_band_chunked",
     "load_psi_gflat_padded",
     "clear_gindex_dev_cache",
@@ -73,7 +79,6 @@ FULL_BLOCH_TRANSFORM_SCHEME = (
 # ---------------------------------------------------------------------------
 
 _KERNEL_CACHE: dict = {}
-_RCHUNK_PEAK_CACHE: dict = {}
 _EXECUTABLES: dict = {}
 
 
@@ -223,429 +228,11 @@ def _resolve_gindex_dev(g_index):
 
 
 # ---------------------------------------------------------------------------
-# Shared kernels: G-flat ψ ↔ FFT box through the per-k sphere index
-# ---------------------------------------------------------------------------
-#
-# ``common.gvec_fft_box.build_sphere_box_index`` owns the host-built table:
-# ``sphere_index[k, g]`` is the flat C-order box cell of sphere slot ``g`` at
-# k, and ``n_rtot + g`` (distinct, out of the box) on a pad slot.  It is THE
-# one ψ(G)↔box table that is stored, passed and cached.  Box order is computed
-# from it inside each executable: a 1-D int32 unique scatter builds this
-# call's ``(n_k, n_rtot)`` inverse, and the established zero-sentinel gather
-# fills the box from it.  Values are copies, so the box — and every
-# transform of it — is bit-identical to the retired persistent table's.
-# ponytail: one stored table format for every consumer; the inverse is
-# rebuilt per call (a transient ``n_k·n_rtot·4`` bytes inside the kernel,
-# never a retained replicated buffer).  Scattering the complex ψ directly
-# was measured 14 600× slower than the gather on this XLA/GPU build
-# (runs/runtime/loader_tables_20260923/b01, b02), so it is not used.
-
-def _sphere_inverse(sphere_index: jax.Array, n_rtot: int) -> jax.Array:
-    """Per-call box → sphere-slot inverse ``(n_k, n_rtot)`` int32 (``ngk`` = empty)."""
-    ngk = int(sphere_index.shape[-1])
-    slots = jnp.arange(ngk, dtype=jnp.int32)
-    return jax.vmap(lambda i: jnp.full((int(n_rtot),), ngk, jnp.int32).at[i].set(
-        slots, mode='drop', unique_indices=True))(sphere_index)
-
-
-def _flat_box_indices(inverse: jax.Array, ngk: int) -> jax.Array:
-    """Flatten row/sphere indices, retaining wide row offsets when necessary."""
-    n_k, stride = int(inverse.shape[0]), int(ngk) + 1
-    dtype = jnp.int64 if n_k * stride - 1 > np.iinfo(np.int32).max else jnp.int32
-    return jnp.arange(n_k, dtype=dtype)[:, None] * stride + inverse.astype(dtype)
-
-
-def _gather_box(psi: jax.Array, inverse: jax.Array, *,
-                fft_grid: Sequence[int]) -> jax.Array:
-    """ψ(G) ``(n_k, nb, ns, ngk)`` + inverse ``(n_k, n_rtot)`` → box."""
-    n_k, nb, ns, ngk = (int(v) for v in psi.shape)
-    grid = tuple(int(v) for v in fft_grid)
-    k_stride = ngk + 1
-    zero = jnp.zeros((n_k, nb, ns, 1), dtype=psi.dtype)
-    psi_t = jnp.transpose(jnp.concatenate([psi, zero], axis=-1), (1, 2, 0, 3))
-    psi_flat = psi_t.reshape(nb, ns, n_k * k_stride)
-    flat_index = _flat_box_indices(inverse, ngk)                  # (n_k, n_rtot)
-    # ``mode='clip'``: every index is in range by construction (the zero
-    # slot sits at ``ngk``), and clip skips take's fill mask.
-    gathered = jnp.take(psi_flat, flat_index, axis=2, mode='clip')
-    return jnp.transpose(gathered, (2, 0, 1, 3)).reshape(n_k, nb, ns, *grid)
-
-
-def _box_kernel(psi: jax.Array, sphere_index: jax.Array, *,
-                fft_grid: Sequence[int]) -> jax.Array:
-    """ψ(G) ``(n_k, nb, ns, ngk)`` → box ``(n_k, nb, ns, nx, ny, nz)``.
-
-    ``sphere_index`` ``(n_k, ngk)`` int32 (see the block comment above).
-    Band-sharded ``psi`` is acceptable: nothing crosses the band axis.
-    """
-    n_k, _, _, ngk = (int(v) for v in psi.shape)
-    if tuple(int(v) for v in sphere_index.shape) != (n_k, ngk):
-        raise ValueError(
-            f"_box_kernel: sphere_index {tuple(sphere_index.shape)} does not "
-            f"index ψ {tuple(psi.shape)}; want ({n_k}, {ngk}).")
-    n_rtot = int(np.prod([int(v) for v in fft_grid]))
-    return _gather_box(psi, _sphere_inverse(sphere_index, n_rtot),
-                       fft_grid=fft_grid)
-
-
-# ---------------------------------------------------------------------------
-# Compact G-sphere bounding-box transform & scoped context
-# ---------------------------------------------------------------------------
-#
-# Wavefunction spheres occupy only ~10-15% of the full FFT box (|G| <= G_cut
-# vs the 2*G_cut density box).  ``CompactSphereTransform`` computes the tight
-# per-axis integer support ``(sx, sy, sz)`` (union across k when batched),
-# remaps sphere slots into a ``K_0 x K_1 x K_2`` compact scatter/gather box
-# (7.5-10x smaller), and constructs pruned ``LocalFourierPlan`` instances
-# carrying ``in_support`` / ``out_support``.
-
-_SPHERE_TX_BY_ID: dict = {}
-_ACTIVE_SPHERE_TX: ContextVar["CompactSphereTransform | None"] = ContextVar(
-    "lorrax_active_sphere_tx", default=None)
-
-
-def _is_traced(arr) -> bool:
-    return isinstance(arr, jax.core.Tracer)
-
-
-def _device_box_index_masks(g_index: jax.Array, fft_grid: tuple[int, int, int]):
-    """Device-side 1D occupancy reduction: returns three bool vectors (nx+ny+nz bytes total)."""
-    nx, ny, nz = fft_grid
-    n_rtot = nx * ny * nz
-
-    def _build():
-        @jax.jit
-        def _fn(idx):
-            flat = idx.reshape(-1)
-            valid = (flat >= 0) & (flat < n_rtot)
-            safe = jnp.where(valid, flat, jnp.int32(0))
-            gx = jnp.where(valid, safe // (ny * nz), jnp.int32(nx))
-            gy = jnp.where(valid, (safe // nz) % ny, jnp.int32(ny))
-            gz = jnp.where(valid, safe % nz, jnp.int32(nz))
-            mx = jnp.zeros((nx,), dtype=bool).at[gx].set(True, mode='drop')
-            my = jnp.zeros((ny,), dtype=bool).at[gy].set(True, mode='drop')
-            mz = jnp.zeros((nz,), dtype=bool).at[gz].set(True, mode='drop')
-            return mx, my, mz
-        return _fn
-
-    fn = _cached_jit('sphere_box_masks', (fft_grid,), _build)
-    mx, my, mz = fn(g_index)
-    return (np.flatnonzero(np.asarray(mx)),
-            np.flatnonzero(np.asarray(my)),
-            np.flatnonzero(np.asarray(mz)))
-
-
-def _device_gvec_masks(Gx: jax.Array, Gy: jax.Array, Gz: jax.Array,
-                       fft_grid: tuple[int, int, int], mask=None):
-    """Device-side 1D occupancy reduction for integer G-vector triples."""
-    nx, ny, nz = fft_grid
-    has_mask = mask is not None
-
-    def _build():
-        @jax.jit
-        def _fn(gx_in, gy_in, gz_in, m_in):
-            gx = gx_in.reshape(-1).astype(jnp.int32) % nx
-            gy = gy_in.reshape(-1).astype(jnp.int32) % ny
-            gz = gz_in.reshape(-1).astype(jnp.int32) % nz
-            if m_in is not None:
-                v = m_in.reshape(-1).astype(bool)
-                gx = jnp.where(v, gx, jnp.int32(nx))
-                gy = jnp.where(v, gy, jnp.int32(ny))
-                gz = jnp.where(v, gz, jnp.int32(nz))
-            mx = jnp.zeros((nx,), dtype=bool).at[gx].set(True, mode='drop')
-            my = jnp.zeros((ny,), dtype=bool).at[gy].set(True, mode='drop')
-            mz = jnp.zeros((nz,), dtype=bool).at[gz].set(True, mode='drop')
-            return mx, my, mz
-        return _fn
-
-    fn = _cached_jit('sphere_gvec_masks', (fft_grid, has_mask), _build)
-    mx, my, mz = fn(Gx, Gy, Gz, mask)
-    return (np.flatnonzero(np.asarray(mx)),
-            np.flatnonzero(np.asarray(my)),
-            np.flatnonzero(np.asarray(mz)))
-
-
-class CompactSphereTransform:
-    """Tight 3D per-axis G-sphere bounding-box transform backed by ``LocalFourierPlan``."""
-
-    __slots__ = ("fft_grid", "supports", "bbox_shape", "bbox_size", "full_size",
-                 "is_full", "pos_map", "cache_key", "_plans")
-
-    def __init__(self, fft_grid: Sequence[int], supports: tuple[np.ndarray, np.ndarray, np.ndarray]):
-        grid = tuple(int(v) for v in fft_grid)
-        if len(grid) != 3 or any(n <= 0 for n in grid):
-            raise ValueError(f"CompactSphereTransform: fft_grid must be 3 positive ints, got {grid}")
-        sups = []
-        pmaps = []
-        for n, s in zip(grid, supports):
-            arr = np.unique(np.asarray(s, dtype=np.int64).ravel() % n).astype(np.int32)
-            if arr.size == 0:
-                arr = np.array([0], dtype=np.int32)
-            pm = np.full((n,), -1, dtype=np.int32)
-            pm[arr] = np.arange(arr.size, dtype=np.int32)
-            sups.append(arr)
-            pmaps.append(pm)
-        self.fft_grid = grid
-        self.supports = (sups[0], sups[1], sups[2])
-        self.pos_map = (pmaps[0], pmaps[1], pmaps[2])
-        self.bbox_shape = (int(sups[0].size), int(sups[1].size), int(sups[2].size))
-        self.bbox_size = self.bbox_shape[0] * self.bbox_shape[1] * self.bbox_shape[2]
-        self.full_size = grid[0] * grid[1] * grid[2]
-        self.is_full = (self.bbox_shape == grid)
-        self.cache_key = (grid, tuple(sups[0].tolist()), tuple(sups[1].tolist()), tuple(sups[2].tolist()))
-        self._plans: dict = {}
-
-    def __hash__(self) -> int:
-        return hash(self.cache_key)
-
-    def __eq__(self, other) -> bool:
-        return isinstance(other, CompactSphereTransform) and self.cache_key == other.cache_key
-
-    @classmethod
-    def from_supports(cls, fft_grid: Sequence[int], sup_x, sup_y, sup_z) -> "CompactSphereTransform":
-        return cls(fft_grid, (sup_x, sup_y, sup_z))
-
-    @classmethod
-    def union(cls, *transforms: "CompactSphereTransform | None") -> "CompactSphereTransform | None":
-        valid = [t for t in transforms if t is not None]
-        if not valid:
-            return None
-        first = valid[0]
-        if len(valid) == 1:
-            return first
-        grid = first.fft_grid
-        for t in valid[1:]:
-            if t.fft_grid != grid:
-                raise ValueError(f"CompactSphereTransform.union: grid mismatch {t.fft_grid} != {grid}")
-        if all(t == first for t in valid[1:]):
-            return first
-        sups = tuple(
-            np.unique(np.concatenate([t.supports[a] for t in valid]))
-            for a in range(3)
-        )
-        return cls(grid, sups)
-
-    @classmethod
-    def from_box_index(cls, g_index, fft_grid: Sequence[int]) -> "CompactSphereTransform | None":
-        """Build tight union bbox from flat box indices ``(..., ngk)`` (``>= n_rtot`` = pad).
-
-        Returns ``None`` if ``g_index`` is a JAX tracer (abstract trace time).
-        For concrete ``jax.Array`` inputs, computes three 1D occupancy masks on device
-        (``nx + ny + nz`` bytes D2H, never copying the full 2D table) and weakref-caches.
-        """
-        if _is_traced(g_index):
-            return None
-        grid = tuple(int(v) for v in fft_grid)
-        cache_id = (id(g_index), grid)
-        seen = _SPHERE_TX_BY_ID.get(cache_id)
-        if seen is not None:
-            ref, tx = seen
-            if ref() is g_index:
-                return tx
-            del _SPHERE_TX_BY_ID[cache_id]
-        if isinstance(g_index, jax.Array):
-            sx, sy, sz = _device_box_index_masks(g_index, grid)
-        else:
-            nx, ny, nz = grid
-            n_rtot = nx * ny * nz
-            idx = np.asarray(g_index, dtype=np.int64).ravel()
-            v = idx[(idx >= 0) & (idx < n_rtot)]
-            if v.size == 0:
-                sx = sy = sz = np.array([0], dtype=np.int32)
-            else:
-                mx = np.zeros(nx, dtype=bool); mx[v // (ny * nz)] = True
-                my = np.zeros(ny, dtype=bool); my[(v // nz) % ny] = True
-                mz = np.zeros(nz, dtype=bool); mz[v % nz] = True
-                sx, sy, sz = np.flatnonzero(mx), np.flatnonzero(my), np.flatnonzero(mz)
-        tx = cls(grid, (sx, sy, sz))
-        try:
-            _SPHERE_TX_BY_ID[cache_id] = (weakref.ref(g_index), tx)
-        except TypeError:
-            pass
-        return tx
-
-    @classmethod
-    def from_gvecs(cls, Gx, Gy, Gz, fft_grid: Sequence[int], *, mask=None) -> "CompactSphereTransform | None":
-        """Build tight union bbox from integer G coordinates ``(Gx, Gy, Gz)`` mod ``fft_grid``."""
-        if _is_traced(Gx) or _is_traced(Gy) or _is_traced(Gz) or (mask is not None and _is_traced(mask)):
-            return None
-        grid = tuple(int(v) for v in fft_grid)
-        if isinstance(Gx, jax.Array) or isinstance(Gy, jax.Array) or isinstance(Gz, jax.Array) or isinstance(mask, jax.Array):
-            sx, sy, sz = _device_gvec_masks(
-                jnp.asarray(Gx, dtype=jnp.int32),
-                jnp.asarray(Gy, dtype=jnp.int32),
-                jnp.asarray(Gz, dtype=jnp.int32),
-                grid, mask=mask,
-            )
-            return cls(grid, (sx, sy, sz))
-        nx, ny, nz = grid
-        gx = np.asarray(Gx, dtype=np.int64).ravel() % nx
-        gy = np.asarray(Gy, dtype=np.int64).ravel() % ny
-        gz = np.asarray(Gz, dtype=np.int64).ravel() % nz
-        if mask is not None:
-            v = np.asarray(mask, dtype=bool).ravel()
-            gx, gy, gz = gx[v], gy[v], gz[v]
-        if gx.size == 0:
-            return cls(grid, (np.array([0]), np.array([0]), np.array([0])))
-        mx = np.zeros(nx, dtype=bool); mx[gx] = True
-        my = np.zeros(ny, dtype=bool); my[gy] = True
-        mz = np.zeros(nz, dtype=bool); mz[gz] = True
-        return cls(grid, (np.flatnonzero(mx), np.flatnonzero(my), np.flatnonzero(mz)))
-
-    @classmethod
-    def from_gvecs_3d(cls, gvecs, fft_grid: Sequence[int], *, mask=None) -> "CompactSphereTransform | None":
-        """Build tight union bbox from ``(..., 3)`` integer G-vector array."""
-        if _is_traced(gvecs) or (mask is not None and _is_traced(mask)):
-            return None
-        return cls.from_gvecs(gvecs[..., 0], gvecs[..., 1], gvecs[..., 2], fft_grid, mask=mask)
-
-    def compact_box_index(self, sphere_index: jax.Array) -> jax.Array:
-        """Map flat full-box indices ``(..., ngk)`` → compact flat bbox indices ``[0, bbox_size)``.
-
-        Pad / out-of-support slots receive distinct sentinels ``bbox_size + slot``.
-        """
-        if self.is_full:
-            return sphere_index
-        _, ny, nz = self.fft_grid
-        _, ky, kz = self.bbox_shape
-        ngk = int(sphere_index.shape[-1])
-        valid = (sphere_index >= 0) & (sphere_index < self.full_size)
-        safe = jnp.where(valid, sphere_index, jnp.int32(0))
-        gx = safe // (ny * nz)
-        gy = (safe // nz) % ny
-        gz = safe % nz
-        cx = jnp.asarray(self.pos_map[0], dtype=jnp.int32)[gx]
-        cy = jnp.asarray(self.pos_map[1], dtype=jnp.int32)[gy]
-        cz = jnp.asarray(self.pos_map[2], dtype=jnp.int32)[gz]
-        in_box = valid & (cx >= 0) & (cy >= 0) & (cz >= 0)
-        cflat = (cx * ky + cy) * kz + cz
-        sentinel = (jnp.int32(self.bbox_size) + jnp.arange(ngk, dtype=jnp.int32)).reshape(
-            (1,) * (sphere_index.ndim - 1) + (ngk,))
-        return jnp.where(in_box, cflat, sentinel)
-
-    def compact_box_index_np(self, sphere_index: np.ndarray) -> np.ndarray:
-        """Host NumPy twin of :meth:`compact_box_index`."""
-        arr = np.asarray(sphere_index, dtype=np.int32)
-        if self.is_full:
-            return arr
-        _, ny, nz = self.fft_grid
-        _, ky, kz = self.bbox_shape
-        ngk = int(arr.shape[-1])
-        valid = (arr >= 0) & (arr < self.full_size)
-        safe = np.where(valid, arr, 0)
-        cx = self.pos_map[0][safe // (ny * nz)]
-        cy = self.pos_map[1][(safe // nz) % ny]
-        cz = self.pos_map[2][safe % nz]
-        in_box = valid & (cx >= 0) & (cy >= 0) & (cz >= 0)
-        cflat = ((cx * ky + cy) * kz + cz).astype(np.int32)
-        sentinel = (self.bbox_size + np.arange(ngk, dtype=np.int32)).reshape(
-            (1,) * (arr.ndim - 1) + (ngk,))
-        return np.where(in_box, cflat, sentinel)
-
-    def compact_gcoords(self, Gx, Gy, Gz, *, mask=None):
-        """Map integer G coords (mod ``fft_grid``) → ``(cx, cy, cz, valid)`` in compact bbox."""
-        nx, ny, nz = self.fft_grid
-        gx = jnp.asarray(Gx, dtype=jnp.int32) % nx
-        gy = jnp.asarray(Gy, dtype=jnp.int32) % ny
-        gz = jnp.asarray(Gz, dtype=jnp.int32) % nz
-        if self.is_full:
-            valid = jnp.ones(gx.shape, dtype=bool) if mask is None else jnp.asarray(mask, dtype=bool)
-            return gx, gy, gz, valid
-        cx = jnp.asarray(self.pos_map[0], dtype=jnp.int32)[gx]
-        cy = jnp.asarray(self.pos_map[1], dtype=jnp.int32)[gy]
-        cz = jnp.asarray(self.pos_map[2], dtype=jnp.int32)[gz]
-        valid = (cx >= 0) & (cy >= 0) & (cz >= 0)
-        if mask is not None:
-            valid = valid & jnp.asarray(mask, dtype=bool)
-        z = jnp.int32(0)
-        return jnp.where(valid, cx, z), jnp.where(valid, cy, z), jnp.where(valid, cz, z), valid
-
-    def scatter_to_compact(self, psi: jax.Array, sphere_index: jax.Array) -> jax.Array:
-        """Scatter G-flat ``(n_k, nb, ns, ngk)`` → compact bbox ``(n_k, nb, ns, kx, ky, kz)``."""
-        if self.is_full:
-            return _box_kernel(psi, sphere_index, fft_grid=self.fft_grid)
-        return _box_kernel(psi, self.compact_box_index(sphere_index), fft_grid=self.bbox_shape)
-
-    def scatter_gvecs(self, coeff: jax.Array, Gx, Gy, Gz, *, mask=None) -> jax.Array:
-        """Scatter ``(*lead, ng)`` with 1D ``(Gx, Gy, Gz)`` → compact bbox ``(*lead, kx, ky, kz)``."""
-        cx, cy, cz, valid = self.compact_gcoords(Gx, Gy, Gz, mask=mask)
-        kx, ky, kz = self.bbox_shape
-        out = jnp.zeros(coeff.shape[:-1] + (kx, ky, kz), dtype=coeff.dtype)
-        cx_drop = jnp.where(valid, cx, jnp.int32(kx))
-        return out.at[..., cx_drop, cy, cz].add(coeff, mode='drop')
-
-    def gather_gvecs(self, compact_box: jax.Array, Gx, Gy, Gz, *, mask=None) -> jax.Array:
-        """Gather ``(*lead, *G_shape)`` from compact bbox ``(*lead, kx, ky, kz)``."""
-        cx, cy, cz, valid = self.compact_gcoords(Gx, Gy, Gz, mask=mask)
-        out = compact_box[..., cx, cy, cz]
-        if mask is not None or not self.is_full:
-            bshape = (1,) * (compact_box.ndim - 3) + valid.shape
-            out = jnp.where(valid.reshape(bshape), out, jnp.zeros((), dtype=out.dtype))
-        return out
-
-    def extract_compact_from_box(self, full_box: jax.Array) -> jax.Array:
-        """Restrict an existing full box ``(..., nx, ny, nz)`` → compact ``(..., kx, ky, kz)``."""
-        if self.is_full:
-            return full_box
-        x = full_box
-        for ax, sup, n in zip((-3, -2, -1), self.supports, self.fft_grid):
-            if sup.size < n:
-                x = jnp.take(x, jnp.asarray(sup, dtype=jnp.int32), axis=ax)
-        return x
-
-    def _plan(self, sign: int, *, axes=(-3, -2, -1), norm: str = "backward",
-              mesh: Mesh | None = None, dtype=jnp.complex128):
-        axes_t = tuple(int(a) for a in axes)
-        dev_kind = (str(mesh.devices.flat[0].device_kind) if mesh is not None
-                    else str(jax.devices()[0].device_kind))
-        key = (int(sign), axes_t, str(norm), dev_kind, jnp.dtype(dtype).str)
-        hit = self._plans.get(key)
-        if hit is not None:
-            return hit
-        from common.fourier_plan import LocalFourierPlan
-        sup_map = None if self.is_full else {
-            ax: sup for ax, sup, n in zip(axes_t, self.supports, self.fft_grid)
-            if sup.size < n
-        }
-        kw = {"in_support": sup_map} if sign > 0 else {"out_support": sup_map}
-        plan = LocalFourierPlan(
-            self.fft_grid, axes_t, sign=sign, norm=norm, mesh=mesh, dtype=dtype, **kw)
-        self._plans[key] = plan
-        return plan
-
-    def plan_to_rbox(self, *, axes=(-3, -2, -1), norm: str = "backward",
-                     mesh: Mesh | None = None, dtype=jnp.complex128):
-        """Pruned inverse ``LocalFourierPlan`` mapping compact G-bbox → full real-space box."""
-        return self._plan(+1, axes=axes, norm=norm, mesh=mesh, dtype=dtype)
-
-    def plan_to_gsphere(self, *, axes=(-3, -2, -1), norm: str = "backward",
-                        mesh: Mesh | None = None, dtype=jnp.complex128):
-        """Pruned forward ``LocalFourierPlan`` mapping full real-space box → compact G-bbox."""
-        return self._plan(-1, axes=axes, norm=norm, mesh=mesh, dtype=dtype)
-
-
-@contextlib.contextmanager
-def compact_sphere_context(sphere_tx: CompactSphereTransform | None):
-    """Scope a union ``CompactSphereTransform`` for inner FFT kernels (e.g. Sternheimer CG)."""
-    token = _ACTIVE_SPHERE_TX.set(sphere_tx)
-    try:
-        yield sphere_tx
-    finally:
-        _ACTIVE_SPHERE_TX.reset(token)
-
-
-def active_sphere_transform(fft_grid: Sequence[int]) -> CompactSphereTransform | None:
-    """Return the active scoped ``CompactSphereTransform`` when its grid matches ``fft_grid``."""
-    tx = _ACTIVE_SPHERE_TX.get()
-    if tx is None:
-        return None
-    return tx if tx.fft_grid == tuple(int(v) for v in fft_grid) else None
-
-
-# ---------------------------------------------------------------------------
 # Sharding helpers — every public transform requires a ``mesh`` argument.
 # A 1×1 trivial mesh is the right thing to pass for single-device runs;
 # there is no ``mesh is None`` branch anywhere downstream.
+# (Zero-sentinel sphere gather primitives and SphereBoxPlan live in
+# common.sphere_fft and are re-exported at top of module.)
 # ---------------------------------------------------------------------------
 
 def _spec_of(psi: jax.Array) -> tuple:
@@ -671,27 +258,6 @@ def _output_sharding(psi: jax.Array, mesh: Mesh, n_extra_axes: int) -> NamedShar
 
 def _maybe_constrain(arr: jax.Array, sharding: NamedSharding) -> jax.Array:
     return jax.lax.with_sharding_constraint(arr, sharding)
-
-
-# ---------------------------------------------------------------------------
-# Local-FFT helper — the one FFT primitive used in this module.
-# ---------------------------------------------------------------------------
-#
-# Plain ``jnp.fft.(i)fftn`` on a sharded tensor lets XLA's planner do
-# whatever it likes — at CrI3 6×6×1 80 Ry it inserts an all-gather and
-# emits a global FFT, blowing past the per-rank HBM ceiling (the
-# original 121 GB OOM in ``to_rmu``).  ``make_sharded_*fftn_3d`` wraps
-# cuFFT in a shard_map so the FFT runs per-rank-locally with no
-# resharding; every FFT in this module goes through ``_local_box_fft``.
-
-def _local_box_fft(psi: jax.Array, mesh: Mesh, *, kind: str, norm: str):
-    """Sharded local FFT for the box ``psi.shape[:-1] + (nx, ny, nz)``; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    from common.fft_helpers import (
-        make_sharded_ifftn_3d, make_sharded_fftn_3d)
-    spec = P(*_spec_of(psi)[:-1], None, None, None)
-    factory = (make_sharded_ifftn_3d if kind == 'ifftn'
-               else make_sharded_fftn_3d)
-    return factory(mesh, spec, spec, norm=norm, axes=(-3, -2, -1))
 
 
 # ---------------------------------------------------------------------------
@@ -741,33 +307,6 @@ def to_box(
     return fn(psi, g_index_j)
 
 
-def _local_box_plan(psi: jax.Array, fft_grid: tuple[int, int, int], mesh: Mesh,
-                    *, kind: str, norm: str,
-                    sphere_tx: CompactSphereTransform | None = None):
-    """Sharded ``LocalFourierPlan`` over the three trailing box axes (fallback: ``_local_box_fft``)."""
-    if psi.dtype != jnp.complex128:
-        return None, _local_box_fft(psi, mesh, kind=kind, norm=norm)
-    from common.fourier_plan import LocalFourierPlan
-    if sphere_tx is not None and not sphere_tx.is_full:
-        plan = (sphere_tx.plan_to_rbox(norm=norm, mesh=mesh) if kind == "ifftn"
-                else sphere_tx.plan_to_gsphere(norm=norm, mesh=mesh))
-    else:
-        sign = +1 if kind == "ifftn" else -1
-        plan = LocalFourierPlan(fft_grid, (-3, -2, -1), sign=sign, norm=norm, mesh=mesh)
-    spec = P(*_spec_of(psi)[:-1], None, None, None)
-
-    def _run(box, kvecs=None):
-        if kvecs is None:
-            return shard_map(plan, mesh=mesh, in_specs=spec, out_specs=spec,
-                             check_vma=False)(box)
-        return shard_map(
-            lambda b, k: plan(b, post_kvecs=k, post_phase_sign=1),
-            mesh=mesh, in_specs=(spec, P(None, None)), out_specs=spec,
-            check_vma=False)(box, kvecs)
-
-    return plan, _run
-
-
 def to_rbox(
     psi: jax.Array,
     g_index: np.ndarray | jax.Array,
@@ -776,109 +315,40 @@ def to_rbox(
     mesh: Mesh,
     norm: str = "backward",
     kvecs_frac: np.ndarray | jax.Array | None = None,
-    sphere_tx: CompactSphereTransform | None = None,
+    sphere_tx: SphereBoxPlan | None = None,
 ) -> jax.Array:
     """Scatter ψ → compact G-bbox → pruned IFFT to r-space (+ optional Bloch phase); see docs/architecture/zeta_fit_face_psi_cct.md."""
-    ngkmax = int(psi.shape[-1])
     fft_grid_t = tuple(int(s) for s in fft_grid)
-    tx = (sphere_tx if sphere_tx is not None else active_sphere_transform(fft_grid_t))
-    if tx is None and psi.dtype == jnp.complex128:
-        tx = CompactSphereTransform.from_box_index(g_index, fft_grid_t)
-    use_compact = (tx is not None and not tx.is_full and psi.dtype == jnp.complex128)
+    plan = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
+    if plan is None:
+        plan = SphereBoxPlan.from_box_index(g_index, fft_grid_t) or SphereBoxPlan.full(fft_grid_t)
+    psi_spec = P(*_spec_of(psi))
+    out_sharding = _output_sharding(psi, mesh, n_extra_axes=3)
+    out_spec = P(*out_sharding.spec)
     kvecs_shape = (None if kvecs_frac is None
                    else tuple(int(s) for s in np.shape(kvecs_frac)))
-    out_sharding = _output_sharding(psi, mesh, n_extra_axes=3)
-    key = (psi.shape, str(psi.dtype), tuple(g_index.shape), ngkmax, fft_grid_t, norm,
-           kvecs_shape, _sharding_key(psi), out_sharding,
-           (tx.cache_key if use_compact else None))
+    key = (psi.shape, str(psi.dtype), tuple(np.shape(g_index)), fft_grid_t, norm,
+           kvecs_shape, _sharding_key(psi), out_sharding, plan.cache_key)
 
     def build():
-        plan, ifftn = _local_box_plan(
-            psi, fft_grid_t, mesh, kind='ifftn', norm=norm,
-            sphere_tx=(tx if use_compact else None))
         if kvecs_frac is None:
-            @jax.jit
-            def fn(psi_, g_index_):
-                box = (tx.scatter_to_compact(psi_, g_index_) if use_compact
-                       else _box_kernel(psi_, g_index_, fft_grid=fft_grid_t))
-                return _maybe_constrain(ifftn(box), out_sharding)
-            return fn
-        @jax.jit
-        def fn(psi_, g_index_, kvecs_):
-            box = (tx.scatter_to_compact(psi_, g_index_) if use_compact
-                   else _box_kernel(psi_, g_index_, fft_grid=fft_grid_t))
-            if plan is not None:
-                rb = ifftn(box, kvecs_)
-            else:
-                rb = apply_bloch_phase(ifftn(box), kvecs_, fft_grid_t)
-            return _maybe_constrain(rb, out_sharding)
-        return fn
+            @partial(shard_map, mesh=mesh, in_specs=(psi_spec, P(None, None)),
+                     out_specs=out_spec, check_vma=False)
+            def _local(psi_, g_index_):
+                return plan.to_rbox(psi_, g_index_, norm=norm, mesh=mesh)
+            return jax.jit(_local)
+
+        @partial(shard_map, mesh=mesh, in_specs=(psi_spec, P(None, None), P(None, None)),
+                 out_specs=out_spec, check_vma=False)
+        def _local(psi_, g_index_, kvecs_):
+            return plan.to_rbox(psi_, g_index_, norm=norm, mesh=mesh, kvecs_frac=kvecs_)
+        return jax.jit(_local)
 
     fn = _cached_jit('to_rbox', key, build)
     g_index_j = _cached_gindex_dev(g_index)
     if kvecs_frac is None:
         return fn(psi, g_index_j)
     return fn(psi, g_index_j, jnp.asarray(kvecs_frac, dtype=jnp.float64))
-
-
-def to_rmu(
-    psi: jax.Array,
-    g_index: np.ndarray | jax.Array,
-    fft_grid: Sequence[int],
-    r_mu: np.ndarray | jax.Array,
-    *,
-    mesh: Mesh,
-    norm: str = "backward",
-    kvecs_frac: np.ndarray | jax.Array | None = None,
-    sphere_tx: CompactSphereTransform | None = None,
-) -> jax.Array:
-    """ψ in r-space at the centroid FFT-grid indices ``r_mu``; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    ngkmax = int(psi.shape[-1])
-    fft_grid_t = tuple(int(s) for s in fft_grid)
-    tx = (sphere_tx if sphere_tx is not None else active_sphere_transform(fft_grid_t))
-    if tx is None and psi.dtype == jnp.complex128:
-        tx = CompactSphereTransform.from_box_index(g_index, fft_grid_t)
-    use_compact = (tx is not None and not tx.is_full and psi.dtype == jnp.complex128)
-    n_rmu = int(np.shape(r_mu)[0])
-    kvecs_shape = (None if kvecs_frac is None
-                   else tuple(int(s) for s in np.shape(kvecs_frac)))
-    out_sharding = _output_sharding(psi, mesh, n_extra_axes=1)
-    key = (psi.shape, str(psi.dtype), tuple(g_index.shape), ngkmax, fft_grid_t, n_rmu,
-           norm, kvecs_shape, _sharding_key(psi), out_sharding,
-           (tx.cache_key if use_compact else None))
-
-    def build():
-        _, ifftn = _local_box_plan(
-            psi, fft_grid_t, mesh, kind='ifftn', norm=norm,
-            sphere_tx=(tx if use_compact else None))
-        _, ny, nz = fft_grid_t
-        if kvecs_frac is None:
-            @jax.jit
-            def fn(psi_, g_index_, r_mu_):
-                box = (tx.scatter_to_compact(psi_, g_index_) if use_compact
-                       else _box_kernel(psi_, g_index_, fft_grid=fft_grid_t))
-                rb = ifftn(box)
-                out = rb[:, :, :, r_mu_[:, 0], r_mu_[:, 1], r_mu_[:, 2]]
-                return _maybe_constrain(out, out_sharding)
-            return fn
-        @jax.jit
-        def fn(psi_, g_index_, r_mu_, kvecs_):
-            box = (tx.scatter_to_compact(psi_, g_index_) if use_compact
-                   else _box_kernel(psi_, g_index_, fft_grid=fft_grid_t))
-            rb = ifftn(box)
-            out = rb[:, :, :, r_mu_[:, 0], r_mu_[:, 1], r_mu_[:, 2]]
-            flat_mu = (r_mu_[:, 0] * ny + r_mu_[:, 1]) * nz + r_mu_[:, 2]
-            out = apply_bloch_phase_at(out, kvecs_, fft_grid_t, flat_mu, sign=1)
-            return _maybe_constrain(out, out_sharding)
-        return fn
-
-    fn = _cached_jit('to_rmu', key, build)
-    g_index_j = _cached_gindex_dev(g_index)
-    r_mu_j = jnp.asarray(r_mu, dtype=jnp.int32)
-    if kvecs_frac is None:
-        return fn(psi, g_index_j, r_mu_j)
-    return fn(psi, g_index_j, r_mu_j,
-              jnp.asarray(kvecs_frac, dtype=jnp.float64))
 
 
 # ---------------------------------------------------------------------------
@@ -1010,31 +480,18 @@ def to_rchunk_inner(
     *,
     norm: str = "backward",
     kvecs_frac: jax.Array | None = None,
-    sphere_tx: CompactSphereTransform | None = None,
+    sphere_tx: SphereBoxPlan | None = None,
     mesh: Mesh | None = None,
 ) -> jax.Array:
-    """Per-rank-local body of :func:`to_rchunk`: G-flat → compact G-bbox → pruned IFFT → r-slice → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Per-rank-local body: G-flat → compact G-bbox → pruned IFFT → r-slice → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
     nx, ny, nz = fft_grid_t
     n_rtot = nx * ny * nz
     r_len_i = int(r_len)
-
-    tx = (sphere_tx if sphere_tx is not None else active_sphere_transform(fft_grid_t))
-    if tx is None and psi.dtype == jnp.complex128 and not _is_traced(g_index):
-        tx = CompactSphereTransform.from_box_index(g_index, fft_grid_t)
-    if psi.dtype == jnp.complex128:
-        if tx is not None and not tx.is_full:
-            box = tx.scatter_to_compact(psi, g_index)
-            rb = tx.plan_to_rbox(norm=norm, mesh=mesh)(box)
-        else:
-            from common.fourier_plan import LocalFourierPlan
-            box = _box_kernel(psi, g_index, fft_grid=fft_grid_t)
-            rb = LocalFourierPlan(fft_grid_t, (-3, -2, -1), sign=+1, norm=norm, mesh=mesh)(box)
-    else:
-        box = _box_kernel(psi, g_index, fft_grid=fft_grid_t)
-        rb = local_ifftn3(box, axes=(-3, -2, -1), norm=norm)
-    # Reshape (..., nx, ny, nz) → (..., n_rtot).  Same contract as
-    # to_rchunk._local_rchunk: assumes 3 leading axes before the spatial.
+    plan = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
+    if plan is None:
+        plan = SphereBoxPlan.from_box_index(g_index, fft_grid_t) or SphereBoxPlan.full(fft_grid_t)
+    rb = plan.to_rbox(psi, g_index, norm=norm, mesh=mesh)
     rb_flat = rb.reshape(*rb.shape[:3], n_rtot)
     slab = take_rchunk_padded(rb_flat, r0, r_len_i)
     if kvecs_frac is not None:
@@ -1073,234 +530,9 @@ def take_rchunk_padded(values: jax.Array, r0, r_len: int) -> jax.Array:
     return jax.lax.cond(in_bounds, _direct, _padded, operand=None)
 
 
-def to_rchunk(
-    psi: jax.Array,
-    g_index: np.ndarray | jax.Array,
-    fft_grid: Sequence[int],
-    r0,
-    r_len: int,
-    *,
-    mesh: Mesh,
-    norm: str = "backward",
-    kvecs_frac: np.ndarray | jax.Array | None = None,
-    allow_padded_tail: bool = False,
-    sphere_tx: CompactSphereTransform | None = None,
-) -> jax.Array:
-    """ψ in r-space on a contiguous flat-r slab ``[r0, r0 + r_len)``; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    ngkmax = int(psi.shape[-1])
-    fft_grid_t = tuple(int(s) for s in fft_grid)
-    nx, ny, nz = fft_grid_t
-    n_rtot = nx * ny * nz
-    r_len_i = int(r_len)
-    if isinstance(r0, (int, np.integer)):
-        r0_i = int(r0)
-        outside = r0_i < 0 or r0_i + r_len_i > n_rtot
-        padded_tail = (bool(allow_padded_tail) and 0 <= r0_i < n_rtot
-                       and r0_i + r_len_i > n_rtot)
-        if outside and not padded_tail:
-            raise ValueError(
-                f"to_rchunk: [{r0_i}, {r0_i + r_len_i}) "
-                f"out of [0, {n_rtot})"
-                + (" (set allow_padded_tail=True only for a "
-                   "runtime.padding-derived carrier)"
-                   if r0_i + r_len_i > n_rtot else ""))
-
-    tx = (sphere_tx if sphere_tx is not None else active_sphere_transform(fft_grid_t))
-    if tx is None and psi.dtype == jnp.complex128:
-        tx = CompactSphereTransform.from_box_index(g_index, fft_grid_t)
-    use_compact = (tx is not None and not tx.is_full and psi.dtype == jnp.complex128)
-    psi_spec = P(*_spec_of(psi))
-    out_spec = tuple(_output_sharding(psi, mesh, n_extra_axes=1).spec)
-    kvecs_shape = (None if kvecs_frac is None
-                   else tuple(int(s) for s in np.shape(kvecs_frac)))
-    key = (psi.shape, str(psi.dtype), tuple(g_index.shape), ngkmax, fft_grid_t, r_len_i,
-           norm, kvecs_shape, _sharding_key(psi), out_spec, id(mesh),
-           (tx.cache_key if use_compact else None))
-
-    def build():
-        tx_arg = tx if use_compact else None
-        if kvecs_frac is None:
-            @partial(
-                shard_map,
-                mesh=mesh,
-                in_specs=(psi_spec, P(None, None), P()),
-                out_specs=P(*out_spec),
-                check_vma=False,
-            )
-            def _local_rchunk(psi_l, g_index_l, r0_l):
-                return to_rchunk_inner(
-                    psi_l, g_index_l, fft_grid_t, r0_l, r_len_i,
-                    norm=norm, sphere_tx=tx_arg, mesh=mesh)
-
-            @jax.jit
-            def fn(psi_, g_index_, r0_):
-                return _local_rchunk(psi_, g_index_, r0_)
-            return fn
-
-        @partial(
-            shard_map,
-            mesh=mesh,
-            in_specs=(psi_spec, P(None, None), P(),
-                      P(None, None)),
-            out_specs=P(*out_spec),
-            check_vma=False,
-        )
-        def _local_rchunk(psi_l, g_index_l, r0_l, kvecs_l):
-            return to_rchunk_inner(
-                psi_l, g_index_l, fft_grid_t, r0_l, r_len_i,
-                norm=norm, kvecs_frac=kvecs_l, sphere_tx=tx_arg, mesh=mesh)
-
-        @jax.jit
-        def fn(psi_, g_index_, r0_, kvecs_):
-            return _local_rchunk(psi_, g_index_, r0_, kvecs_)
-        return fn
-
-    fn = _cached_jit('to_rchunk', key, build)
-
-    g_index_j = _cached_gindex_dev(g_index)
-    r0_arg = (jnp.int32(int(r0)) if isinstance(r0, (int, np.integer)) else r0)
-    if kvecs_frac is None:
-        return fn(psi, g_index_j, r0_arg)
-    return fn(psi, g_index_j, r0_arg,
-              jnp.asarray(kvecs_frac, dtype=jnp.float64))
-
-
-def gflat_to_rchunk_aot_memory(
-    *,
-    mesh: Mesh,
-    nk: int,
-    band_carrier: int,
-    nspinor: int,
-    ngkmax: int,
-    fft_grid: Sequence[int],
-    r_carrier: int,
-    norm: str,
-    dtype=jnp.complex128,
-) -> AotPeakBreakdown:
-    """AOT memory breakdown of the canonical full-Bloch WFN r-slab program; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    nk = int(nk)
-    band_carrier = int(band_carrier)
-    nspinor = int(nspinor)
-    ngkmax = int(ngkmax)
-    r_carrier = int(r_carrier)
-    fft_grid_t = tuple(int(v) for v in fft_grid)
-    if len(fft_grid_t) != 3 or any(v <= 0 for v in fft_grid_t):
-        raise ValueError(
-            "gflat_to_rchunk_aot_memory: fft_grid must contain three "
-            f"positive extents; got {fft_grid_t}")
-    if min(nk, band_carrier, nspinor, ngkmax, r_carrier) <= 0:
-        raise ValueError(
-            "gflat_to_rchunk_aot_memory: all logical extents must be "
-            "positive")
-    if norm not in ("backward", "ortho", "forward"):
-        raise ValueError(
-            "gflat_to_rchunk_aot_memory: norm must be 'backward', "
-            f"'ortho', or 'forward'; got {norm!r}")
-
-    from lxkit import device_vendor
-    platform = device_vendor(mesh.devices.flat[0])        # "cuda" | "rocm" | "cpu" | ...
-    key = (
-        id(mesh), nk, band_carrier, nspinor, ngkmax, fft_grid_t,
-        r_carrier, norm, jnp.dtype(dtype).str, platform,
-        tuple(mesh.axis_names),
-        tuple(int(mesh.shape[a]) for a in mesh.axis_names),
-    )
-    hit = _RCHUNK_PEAK_CACHE.get(key)
-    if hit is not None:
-        return hit
-
-    psi_sharding = NamedSharding(mesh, band_sphere_spec())
-    gindex_sharding = NamedSharding(mesh, P(None, None))
-    kvec_sharding = NamedSharding(mesh, P(None, None))
-    rep = NamedSharding(mesh, P())
-
-    @partial(
-        shard_map,
-        mesh=mesh,
-        in_specs=(band_sphere_spec(), P(None, None), P(),
-                  P(None, None)),
-        out_specs=band_sphere_spec(),
-        check_vma=False,
-    )
-    def _local(psi_G, g_index, r0, kvecs_frac):
-        return to_rchunk_inner(
-            psi_G, g_index, fft_grid_t, r0, r_carrier,
-            norm=norm, kvecs_frac=kvecs_frac)
-
-    kernel = jax.jit(
-        _local,
-        in_shardings=(psi_sharding, gindex_sharding, rep, kvec_sharding),
-        out_shardings=psi_sharding,
-    )
-    specs = (
-        jax.ShapeDtypeStruct(
-            (nk, band_carrier, nspinor, ngkmax), dtype,
-            sharding=psi_sharding),
-        jax.ShapeDtypeStruct(
-            (nk, ngkmax), jnp.int32, sharding=gindex_sharding),
-        jax.ShapeDtypeStruct((), jnp.int32, sharding=rep),
-        jax.ShapeDtypeStruct((nk, 3), jnp.float64, sharding=kvec_sharding),
-    )
-    lowered = kernel.lower(*specs)
-    compiled = lowered.compile(
-        compiler_options={"xla_gpu_memory_limit_slop_factor": 10000}
-    ) if platform in ("cuda", "rocm") else lowered.compile()
-    from runtime.aot_memory import aot_kernel_peak_bytes
-    memory = aot_kernel_peak_bytes(compiled, platform=platform)
-    # An unavailable cuFFT query is already priced conservatively (and
-    # announced) by aot_kernel_peak_bytes.  The r-slab program always
-    # transforms, so finding no FFT op means its HLO changed shape: price the
-    # scratch as a parse miss is priced, the module's temporaries and outputs again.
-    if platform == "cuda" and not memory.fft_specs and memory.cufft_measured:
-        from dataclasses import replace
-        from runtime.aot_memory import announce_once
-        scratch = int(memory.resident_increment)
-        announce_once(
-            "rchunk-no-fft",
-            f"gflat_to_rchunk_aot_memory: the compiled canonical WFN r-slab "
-            f"program shows no FFT op; its cuFFT scratch is priced as the "
-            f"module's temporaries and outputs again, {scratch / 1e9:.2f} GB")
-        memory = replace(memory, cufft_scratch=scratch, total=memory.total + scratch,
-                         resident_increment=memory.resident_increment + scratch,
-                         cufft_measured=False)
-    _RCHUNK_PEAK_CACHE[key] = memory
-    return memory
-
-
-def gflat_to_rchunk_aot_peak_bytes(
-    *,
-    mesh: Mesh,
-    nk: int,
-    band_carrier: int,
-    nspinor: int,
-    ngkmax: int,
-    fft_grid: Sequence[int],
-    r_carrier: int,
-    norm: str,
-    dtype=jnp.complex128,
-) -> int:
-    """Per-rank total peak HBM for the canonical WFN r-slab program; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    return int(gflat_to_rchunk_aot_memory(
-        mesh=mesh, nk=nk, band_carrier=band_carrier, nspinor=nspinor,
-        ngkmax=ngkmax, fft_grid=fft_grid, r_carrier=r_carrier, norm=norm,
-        dtype=dtype).total)
-
-
 # ---------------------------------------------------------------------------
-# G-flat → r-centroid helpers.  ``to_rmu_inner`` is the pure-jax body of
-# :func:`to_rmu` (callable from inside another shard_map or scan body),
-# and ``gflat_to_rmu`` is the bc-scan-inside-shard_map twin of
-# :func:`gflat_to_rchunk` for the centroid-sample direction.
+# G-flat → r-centroid helpers.
 # ---------------------------------------------------------------------------
-#
-# Same Defect 1 / Defect 3 family as the r-slab pair: the legacy
-# centroid-load path bc-loops outside ``to_rmu`` and ``to_rmu`` itself
-# materialises an unsharded ``c128[nk, band_chunk, ns, nx, ny, nz]``
-# FFT box on every rank (Peak A in the planner — single slot, but the
-# §0 principle treats unsharded-on-every-rank as a violation regardless
-# of slot count).  ``gflat_to_rmu`` collapses both the bc-loop AND the
-# inner unsharded FFT box into one shard_map + lax.scan, mirroring
-# :func:`gflat_to_rchunk` modulo the r-slab → centroid-sample swap.
 
 def to_rmu_inner(
     psi: jax.Array,
@@ -1310,32 +542,16 @@ def to_rmu_inner(
     *,
     norm: str = "backward",
     kvecs_frac: jax.Array | None = None,
-    sphere_tx: CompactSphereTransform | None = None,
+    sphere_tx: SphereBoxPlan | None = None,
     mesh: Mesh | None = None,
 ) -> jax.Array:
-    """Per-rank-local body of :func:`to_rmu`: G-flat → compact G-bbox → pruned IFFT → centroid sample → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
+    """Per-rank-local G-flat → compact G-bbox → pruned IFFT → centroid sample → optional Bloch phase; see docs/architecture/zeta_fit_face_psi_cct.md."""
     fft_grid_t = tuple(int(s) for s in fft_grid)
-    _, ny, nz = fft_grid_t
-    tx = (sphere_tx if sphere_tx is not None else active_sphere_transform(fft_grid_t))
-    if tx is None and psi.dtype == jnp.complex128 and not _is_traced(g_index):
-        tx = CompactSphereTransform.from_box_index(g_index, fft_grid_t)
-    if psi.dtype == jnp.complex128:
-        if tx is not None and not tx.is_full:
-            box = tx.scatter_to_compact(psi, g_index)
-            rb = tx.plan_to_rbox(norm=norm, mesh=mesh)(box)
-        else:
-            from common.fourier_plan import LocalFourierPlan
-            box = _box_kernel(psi, g_index, fft_grid=fft_grid_t)
-            rb = LocalFourierPlan(fft_grid_t, (-3, -2, -1), sign=+1, norm=norm, mesh=mesh)(box)
-    else:
-        box = _box_kernel(psi, g_index, fft_grid=fft_grid_t)
-        rb = local_ifftn3(box, axes=(-3, -2, -1), norm=norm)
-    # Gather centroid cells first, then apply Bloch phase only on the gathered r_mu points.
-    out = rb[..., r_mu[:, 0], r_mu[:, 1], r_mu[:, 2]]
-    if kvecs_frac is not None:
-        flat_mu = (r_mu[:, 0] * ny + r_mu[:, 1]) * nz + r_mu[:, 2]
-        out = apply_bloch_phase_at(out, kvecs_frac, fft_grid_t, flat_mu, sign=1)
-    return out
+    plan = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
+    if plan is None:
+        plan = SphereBoxPlan.from_box_index(g_index, fft_grid_t) or SphereBoxPlan.full(fft_grid_t)
+    return plan.to_points(
+        psi, g_index, r_mu=r_mu, norm=norm, mesh=mesh, kvecs_frac=kvecs_frac)
 
 
 # ---------------------------------------------------------------------------
@@ -1471,16 +687,18 @@ def gflat_to_rmu(
     g_index_dev_canonical, _ = _resolve_gindex_dev(g_index)
     r_mu_dev = jnp.asarray(r_mu, dtype=jnp.int32)
 
-    tx = (sphere_tx if sphere_tx is not None else active_sphere_transform(fft_grid_t))
+    tx = (sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_t))
     if tx is None and psi_G.dtype == jnp.complex128:
-        tx = CompactSphereTransform.from_box_index(g_index, fft_grid_t)
-    use_compact = (tx is not None and not tx.is_full and psi_G.dtype == jnp.complex128)
+        tx = SphereBoxPlan.from_box_index(g_index, fft_grid_t)
+    plan_use = (tx if (tx is not None and not tx.is_full and psi_G.dtype == jnp.complex128)
+                else SphereBoxPlan.full(fft_grid_t))
+    use_compact = not plan_use.is_full
 
     key = (
         tuple(int(s) for s in psi_G.shape), str(psi_G.dtype), tuple(g_shape),
         fft_grid_t, r_mu_shape, ngkmax,
         norm, kvecs_shape, k_row_map_shape, cs, n_chunks, pad_N,
-        (tx.cache_key if use_compact else None),
+        (plan_use.cache_key if use_compact else None),
         # The shard_map below owns the input layout: every operand enters as
         # ``band_sphere_spec()`` on this explicit mesh.  Key that contract,
         # not the incidental sharding wrapper returned by each streamed
@@ -1491,17 +709,8 @@ def gflat_to_rmu(
     )
 
     def build():
-        if psi_G.dtype == jnp.complex128:
-            if use_compact:
-                ifft_plan = tx.plan_to_rbox(norm=norm, mesh=mesh)
-            else:
-                from common.fourier_plan import LocalFourierPlan
-                ifft_plan = LocalFourierPlan(
-                    fft_grid_t, (-3, -2, -1), sign=+1, norm=norm, mesh=mesh)
-        else:
-            ifft_plan = None
-        box_grid = tx.bbox_shape if use_compact else fft_grid_t
-        box_size = tx.bbox_size if use_compact else n_rtot
+        box_grid = plan_use.bbox_shape if use_compact else fft_grid_t
+        box_size = plan_use.bbox_size if use_compact else n_rtot
 
         in_spec  = band_sphere_spec()
         gidx_spec = P(None, None)
@@ -1514,7 +723,7 @@ def gflat_to_rmu(
             # only for the k span touched by the current FFT scan chunk.
             # Their resident extent then stays bounded by the FFT tile,
             # rather than nk*N_grid and nk*N_mu on every process.
-            g_index_box = tx.compact_box_index(g_index_) if use_compact else g_index_
+            g_index_box = plan_use.compact_box_index(g_index_) if use_compact else g_index_
             psi_flat = psi_.reshape(N, ns, ngkmax)
             if pad_N:
                 psi_flat = jnp.pad(
@@ -1556,8 +765,7 @@ def gflat_to_rmu(
                 box = _gather_box(
                     sub4, g_per_row, fft_grid=box_grid)  # (cs, 1, ns, *box_grid)
                 box = box.reshape(cs, ns, *box_grid)
-                rb = (ifft_plan(box) if ifft_plan is not None
-                      else local_ifftn3(box, axes=(-3, -2, -1), norm=norm))
+                rb = plan_use.compact_to_rbox(box, norm=norm, mesh=mesh)
                 # Centroid gather — (cs, ns, n_rmu).
                 samples = rb[:, :, r_mu_[:, 0], r_mu_[:, 1], r_mu_[:, 2]]
                 if phases is not None:
@@ -1802,7 +1010,7 @@ def accumulate_rchunk_to_gflat(
         in_spec = out_spec = mu_gflat_spec
         is_c128 = (rchunk.dtype == jnp.complex128)
         fft2_plan = None
-        fft3_plan = None
+        plan_3d = None
         sphere_valid_c = None
         if planar:
             n_a, (n_b, n_c), _ = _plane_geometry(fft_grid_t, plane_axis)
@@ -1813,7 +1021,6 @@ def accumulate_rchunk_to_gflat(
                 sphere_arr.astype(np.int64), fft_grid_t, plane_axis)
             sph_a = jnp.asarray(sph_a_np.astype(np.int32))
             if is_c128:
-                from common.fourier_plan import LocalFourierPlan
                 valid_sph = (sphere_arr >= 0) & (sphere_arr < n_rtot)
                 inp_v = sph_inp_np[valid_sph]
                 if inp_v.size > 0:
@@ -1830,8 +1037,8 @@ def accumulate_rchunk_to_gflat(
                     out_sup_2d[-2] = sup_b
                 if kc < n_c:
                     out_sup_2d[-1] = sup_c
-                fft2_plan = LocalFourierPlan(
-                    (n_b, n_c), (-2, -1), sign=-1, norm=norm2,
+                fft2_plan = make_plane_fft_plan(
+                    (n_b, n_c), sign=-1, norm=norm2,
                     out_support=out_sup_2d or None, mesh=mesh)
                 pm_b = np.full((n_b,), -1, dtype=np.int32); pm_b[sup_b] = np.arange(kb, dtype=np.int32)
                 pm_c = np.full((n_c,), -1, dtype=np.int32); pm_c[sup_c] = np.arange(kc, dtype=np.int32)
@@ -1848,21 +1055,18 @@ def accumulate_rchunk_to_gflat(
                 sph_inp = jnp.asarray(sph_inp_np.astype(np.int32))
                 ps_out = ps
         else:
-            if is_c128:
-                tx_3d = CompactSphereTransform.from_box_index(sphere_arr, fft_grid_t)
-                fft3_plan = tx_3d.plan_to_gsphere(norm=norm, mesh=mesh)
-                c_valid_np = (sphere_arr >= 0) & (sphere_arr < n_rtot)
-                c_sph_np = (tx_3d.compact_box_index_np(sphere_arr)
-                            if not tx_3d.is_full else sphere_arr)
-                has_pads = not bool(np.all(c_valid_np))
-                if has_pads:
-                    c_sph_np = np.where(c_valid_np, c_sph_np, 0)
-                    sphere_valid_c = jnp.asarray(c_valid_np)
-                sphere_c = _cached_gindex_dev(c_sph_np)
-                out_vol_3d = tx_3d.bbox_size if not tx_3d.is_full else n_rtot
-            else:
-                sphere_c = _cached_gindex_dev(sphere_arr)
-                out_vol_3d = n_rtot
+            plan_3d = (SphereBoxPlan.from_box_index(sphere_arr, fft_grid_t)
+                       if is_c128 else SphereBoxPlan.full(fft_grid_t))
+            if plan_3d is None:
+                plan_3d = SphereBoxPlan.full(fft_grid_t)
+            c_valid_np = (sphere_arr >= 0) & (sphere_arr < n_rtot)
+            c_sph_np = (plan_3d.compact_box_index_np(sphere_arr)
+                        if not plan_3d.is_full else sphere_arr)
+            if not bool(np.all(c_valid_np)):
+                c_sph_np = np.where(c_valid_np, c_sph_np, 0)
+                sphere_valid_c = jnp.asarray(c_valid_np)
+            sphere_c = _cached_gindex_dev(c_sph_np)
+            out_vol_3d = plan_3d.bbox_size if not plan_3d.is_full else n_rtot
 
         @partial(shard_map, mesh=mesh,
                  in_specs=((in_spec, in_spec, P(), P()) if planar
@@ -1964,9 +1168,8 @@ def accumulate_rchunk_to_gflat(
                         contrib = jnp.where(sphere_valid_c[q_row], contrib, 0)
                 else:
                     box = buf.reshape(cs, nx, ny, nz)
-                    G = (fft3_plan(box) if fft3_plan is not None
-                         else local_fftn3(box, axes=(-3, -2, -1), norm=norm)
-                         ).reshape(cs, out_vol_3d)
+                    G = plan_3d.rbox_to_compact(
+                        box, norm=norm, mesh=mesh).reshape(cs, out_vol_3d)
                     contrib = jnp.take_along_axis(
                         G, sphere_c[q_row], axis=-1, mode='promise_in_bounds')
                     if sphere_valid_c is not None:
@@ -2166,33 +1369,6 @@ def load_kpoint_fftbox_local(wfn, meta, k_idx, nb, *, b_lo: int = 0,
     return psi_box[0]                                # strip the singleton k-axis
 
 
-def iter_kpoint_fftbox_local(wfn, meta, k_list, nb, *, k_tile, b_lo: int = 0,
-                             bispinor: bool = False, bispinor_lift: str | None = None):
-    """:func:`load_kpoint_fftbox_local` of every k of ``k_list``, in order, as
-    ``(k, box)``; ``k_tile`` k per process-local read instead of one.
-
-    The read of a tile holds ``k_tile`` raw band windows on this process
-    (``(nb − b_lo) · ns · ngkmax · 16`` B each, the caller's price); each box is
-    built from its own k row exactly as the one-k loader builds it, and only
-    one box exists at a time.
-    """
-    k_list = [int(k) for k in k_list]
-    step = max(int(k_tile), 1)
-    grid = tuple(int(s) for s in meta.fft_grid)
-    for t0 in range(0, len(k_list), step):
-        ks = k_list[t0:t0 + step]
-        psi = wfn.load_process_local(bands=(int(b_lo), int(nb)), k=ks, bispinor=bool(bispinor),
-                                     bispinor_lift=bispinor_lift)
-        ns_have = int(psi.shape[2])
-        if int(meta.nspinor) > ns_have:
-            _refuse_spinor_zero_fill(int(meta.nspinor), ns_have,
-                                     origin="wfn_transforms.iter_kpoint_fftbox_local")
-        for j, k in enumerate(ks):
-            row = psi if len(ks) == 1 else psi[j:j + 1]
-            yield k, to_box(row, wfn.box_index(k=[k]), grid, mesh=process_local_mesh())[0]
-        del psi
-
-
 def load_kpoint_fftbox(wfn, sym, meta, k_idx, nb):
     """Load a single k-point's wavefunction into the FFT box on GPU; see docs/architecture/zeta_fit_face_psi_cct.md."""
     del sym
@@ -2244,38 +1420,6 @@ def get_enk_bandrange(wfn, sym, bandrange, sigma_bandrange, nspinor=None):
     weights = np.repeat(weights, repeats=nspinor, axis=1)
 
     return jnp.asarray(enk), jnp.asarray(weights)
-
-
-def read_Gvecs_to_devices(
-    wfn, sym, bandrange, meta: "Meta", bispinor: bool, mesh_xy: Mesh,
-    k_range: tuple[int, int] | None = None,
-    *, bispinor_lift: str | None = None,
-):
-    """G-space wfns on a 2-D mesh, band-sharded, scattered to FFT box; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    del sym
-
-    b_lo, b_hi = int(bandrange[0]), int(bandrange[1])
-    nb_logical = b_hi - b_lo
-    if k_range is None:
-        k = "full_bz"
-    else:
-        k = list(range(int(k_range[0]), int(k_range[1])))
-
-    sharding = band_sphere_spec()
-
-    loader = wfn  # reuse top-level WfnLoader
-    psi_G_flat = loader.load(
-        bands=(b_lo, b_hi), k=k, sharding=sharding,
-        bispinor=bool(bispinor), bispinor_lift=bispinor_lift,
-    )
-    ns_after_lift = 4 if bispinor else int(loader.nspinor)
-    if int(meta.nspinor) > ns_after_lift:
-        _refuse_spinor_zero_fill(int(meta.nspinor), ns_after_lift,
-                                 origin="wfn_transforms.read_Gvecs_to_devices")
-    psi_box = to_box(psi_G_flat, loader.box_index(k=k),
-                      tuple(int(s) for s in meta.fft_grid),
-                      mesh=mesh_xy)
-    return psi_box, nb_logical
 
 
 def load_psi_gflat_padded(
@@ -2379,102 +1523,6 @@ def prepare_rchunk_carrier(
         return product_reshard(a)
 
     return r_axis, out_r, _finish
-
-
-def iter_psi_rchunk_bandwise(
-    wfn, sym, meta, mesh_xy, band_range, r_start, r_end, bispinor,
-    band_chunk_size: int = 16,
-    k_chunk_size: int = 0,
-    band_chunk_ranges: list[tuple[int, int]] | None = None,
-    band_pad_to: int | None = None,
-    product_r_spec: P | None = None,
-    bispinor_lift: str | None = None,
-):
-    """Generator: yield ``(bc_range, psi_bc_r)`` one band chunk at a time; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    del sym
-
-    b_start, b_end = band_range
-    nk_tot = int(meta.nk_tot)
-    nk_batch = nk_tot if k_chunk_size <= 0 else min(k_chunk_size, nk_tot)
-    n_rchunk = int(r_end - r_start)
-    r_axis, out_r, _finish_r_carrier = prepare_rchunk_carrier(
-        mesh_xy,
-        r_start=r_start,
-        r_end=r_end,
-        n_rtot=meta.n_rtot,
-        product_r_spec=product_r_spec,
-    )
-    n_rchunk_carrier = r_axis.carrier
-
-    if band_chunk_ranges is None:
-        nb_total = b_end - b_start
-        num_band_chunks = (nb_total + band_chunk_size - 1) // band_chunk_size
-        band_chunk_ranges = [
-            (b_start + i * band_chunk_size,
-             min(b_start + (i + 1) * band_chunk_size, b_end))
-            for i in range(num_band_chunks)
-        ]
-
-    sharding_load = band_sphere_spec()
-
-    loader = wfn  # reuse top-level WfnLoader
-    # Reuse the loader-owned replicated device table.  Passing the host table
-    # here would make ``to_rchunk`` allocate a second identical G-vector to
-    # FFT-box map beside the centroid path's canonical buffer.
-    g_index_full = loader.box_index_dev(k="full_bz", mesh=mesh_xy)
-    # WfnLoader owns the paired (k,G) gauge. A local integer-grid rebuild can
-    # choose k+G_lattice while ``box_index`` still labels coefficients for k,
-    # corrupting the full-Bloch phase.
-    kvecs_frac_full = loader.kvecs(k="full_bz")
-
-    for bc_range in band_chunk_ranges:
-        if nk_batch >= nk_tot:
-            # Shared capped-load + uniform-band-pad dance (zero-fill the
-            # band axis to ``band_pad_to`` so ``to_rchunk`` sees ONE
-            # shape across every chunk; trailing zero bands survive the
-            # FFT + r-slice as zeros and are dropped by the caller's
-            # zero-padded UH slice).
-            psi_G_bc = load_psi_gflat_padded(
-                loader, bc_range, mesh_xy=mesh_xy, bispinor=bispinor,
-                pad_to=band_pad_to, k="full_bz", sharding=sharding_load,
-                bispinor_lift=bispinor_lift)
-            if psi_G_bc is None:
-                raise ValueError(
-                    f"iter_psi_rchunk_bandwise: band chunk {bc_range} lies "
-                    f"entirely past the file's band extent "
-                    f"({int(loader.nbands)})")
-            psi_bc_r = to_rchunk(
-                psi_G_bc, g_index_full, meta.fft_grid,
-                int(r_start), n_rchunk_carrier, mesh=mesh_xy, norm="ortho",
-                kvecs_frac=jnp.asarray(kvecs_frac_full),
-                allow_padded_tail=(n_rchunk_carrier > n_rchunk))
-            psi_bc_r = _finish_r_carrier(psi_bc_r)
-            del psi_G_bc
-            yield bc_range, psi_bc_r
-        else:
-            nb_chunk = bc_range[1] - bc_range[0]
-            nspinor = meta.nspinor
-            psi_bc_r_full = jnp.zeros((nk_tot, nb_chunk, nspinor, n_rchunk_carrier),
-                                      jnp.complex128, device=out_r)
-            for k0 in range(0, nk_tot, nk_batch):
-                k1 = min(k0 + nk_batch, nk_tot)
-                k_ids = list(range(k0, k1))
-                psi_G_flat = loader.load(
-                    bands=bc_range, k=k_ids,
-                    sharding=sharding_load, bispinor=bispinor,
-                    bispinor_lift=bispinor_lift)
-                psi_k_chunk = to_rchunk(
-                    psi_G_flat,
-                    g_index_full[k0:k1],
-                    meta.fft_grid, int(r_start), n_rchunk_carrier,
-                    mesh=mesh_xy, norm="ortho",
-                    kvecs_frac=jnp.asarray(kvecs_frac_full[k0:k1]),
-                    allow_padded_tail=(n_rchunk_carrier > n_rchunk))
-                psi_k_chunk = _finish_r_carrier(psi_k_chunk)
-                psi_bc_r_full = psi_bc_r_full.at[
-                    k0:k1, :, :, :].set(psi_k_chunk)
-                del psi_G_flat, psi_k_chunk
-            yield bc_range, psi_bc_r_full
 
 
 # ============================================================================
@@ -3370,78 +2418,6 @@ def _load_bulk_centroid_faces(
     del psi_rmu_band
     gc.collect()
     return _finish_centroid_faces(_finish_faces, (psi_rmu_all, psi_rmuT_all), nk_tot)
-
-
-def _apply_local_potential_box(box, V_r, *, scale: float, fft_scale: float,
-                               sphere_tx: CompactSphereTransform | None = None,
-                               mesh: Mesh | None = None):
-    """Apply scalar ``V_r`` in real space inside an active ``shard_map`` sweep.
-
-    When ``sphere_tx`` is provided (and ``complex128``), accepts either a compact
-    ``(..., kx, ky, kz)`` or full ``(..., nx, ny, nz)`` box and returns the pruned
-    compact ``(..., kx, ky, kz)`` forward-FFT output.  When ``sphere_tx`` is ``None``,
-    preserves the exact full-box output shape (while still pruning the IFFT whenever
-    a matching ``compact_sphere_context`` is active).
-    """
-    if box.dtype == jnp.complex128:
-        grid = tuple(int(s) for s in V_r.shape[-3:])
-        if sphere_tx is not None and not sphere_tx.is_full:
-            cbox = (box if tuple(int(s) for s in box.shape[-3:]) == sphere_tx.bbox_shape
-                    else sphere_tx.extract_compact_from_box(box))
-            psi_r = sphere_tx.plan_to_rbox(norm="ortho", mesh=mesh)(cbox) * scale
-            return sphere_tx.plan_to_gsphere(norm="ortho", mesh=mesh)(psi_r * V_r) * fft_scale
-        from common.fourier_plan import LocalFourierPlan
-        ctx_tx = active_sphere_transform(grid)
-        if ctx_tx is not None and not ctx_tx.is_full and tuple(int(s) for s in box.shape[-3:]) == grid:
-            psi_r = ctx_tx.plan_to_rbox(norm="ortho", mesh=mesh)(
-                ctx_tx.extract_compact_from_box(box)) * scale
-        else:
-            psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm="ortho", mesh=mesh)(box) * scale
-        return LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm="ortho", mesh=mesh)(psi_r * V_r) * fft_scale
-    psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
-    return local_fftn3(psi_r * V_r, axes=(-3, -2, -1), norm="ortho") * fft_scale
-
-
-def _apply_four_current_potential_box(box, V0, V1, *, scale: float,
-                                      fft_scale: float, charge_mask,
-                                      alpha_vertices,
-                                      sphere_tx: CompactSphereTransform | None = None,
-                                      mesh: Mesh | None = None):
-    """Apply scalar + Dirac-vector ``(V0, V1)`` inside an active ``shard_map`` sweep."""
-    from common.gamma_matrices import gamma_apply
-
-    if box.dtype == jnp.complex128:
-        grid = tuple(int(s) for s in V0.shape[-3:])
-        if sphere_tx is not None and not sphere_tx.is_full:
-            cbox = (box if tuple(int(s) for s in box.shape[-3:]) == sphere_tx.bbox_shape
-                    else sphere_tx.extract_compact_from_box(box))
-            psi_r = sphere_tx.plan_to_rbox(norm="ortho", mesh=mesh)(cbox) * scale
-        else:
-            from common.fourier_plan import LocalFourierPlan
-            ctx_tx = active_sphere_transform(grid)
-            if ctx_tx is not None and not ctx_tx.is_full and tuple(int(s) for s in box.shape[-3:]) == grid:
-                psi_r = ctx_tx.plan_to_rbox(norm="ortho", mesh=mesh)(
-                    ctx_tx.extract_compact_from_box(box)) * scale
-            else:
-                psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm="ortho", mesh=mesh)(box) * scale
-        phi_scalar = psi_r * charge_mask * V0
-        phi_vector = jnp.zeros_like(psi_r)
-        for i, (perm, phase) in enumerate(alpha_vertices):
-            phi_vector = phi_vector + V1[i] * gamma_apply(psi_r, perm, phase, axis=2)
-        stacked = jnp.stack((phi_scalar, phi_vector), axis=0)
-        if sphere_tx is not None and not sphere_tx.is_full:
-            return sphere_tx.plan_to_gsphere(norm="ortho", mesh=mesh)(stacked) * fft_scale
-        from common.fourier_plan import LocalFourierPlan
-        return LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm="ortho", mesh=mesh)(stacked) * fft_scale
-
-    psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
-    phi_scalar = psi_r * charge_mask * V0
-    phi_vector = jnp.zeros_like(psi_r)
-    for i, (perm, phase) in enumerate(alpha_vertices):
-        phi_vector = phi_vector + V1[i] * gamma_apply(psi_r, perm, phase, axis=2)
-    return local_fftn3(
-        jnp.stack((phi_scalar, phi_vector), axis=0),
-        axes=(-3, -2, -1), norm="ortho") * fft_scale
 
 
 def load_centroids_band_chunked(
