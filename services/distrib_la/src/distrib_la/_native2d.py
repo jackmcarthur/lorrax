@@ -58,7 +58,7 @@ __all__ = ["cholesky", "block_size_for", "dense_to_tiles", "tiles_to_dense",
            "batched_distributed_solve_lu"]
 
 
-_CHOL_BLOCK_MAX = 256
+_CHOL_BLOCK_MAX = 512
 _CHOL_BLOCK_MIN = 64
 
 
@@ -67,24 +67,36 @@ def block_size_for(n: int, Pr: int, Pc: int) -> tuple[int, int]:
 
     The constraints are fundamental to any 2-D blocked algorithm::
 
-        n % block_size == 0     the matrix divides into whole tiles
+        (block_size * J) >= n   with exact equality whenever a bounded divisor exists
         J % Pr == 0             tile ROWS distribute evenly on 'x'
         J % Pc == 0             tile COLS distribute evenly on 'y'
 
-    with ``J = n / block_size``.  When ``n / lcm(Pr, Pc)`` exceeds
-    :data:`_CHOL_BLOCK_MAX`, chooses the largest divisor in
-    ``[_CHOL_BLOCK_MIN, _CHOL_BLOCK_MAX]`` so the streaming panel width
-    ``N*b/sqrt(P)`` stays bounded at large ``n``; otherwise uses
-    ``J = lcm(Pr, Pc)``.
+    When ``tile = n / lcm(Pr, Pc)`` exceeds :data:`_CHOL_BLOCK_MAX`, chooses the
+    largest exact divisor in ``[_CHOL_BLOCK_MIN, _CHOL_BLOCK_MAX]`` so the
+    streaming panel width ``N*b/sqrt(P)`` stays bounded at large ``n``.  On
+    prime/rough tiles with no divisor in that range, never falls back to an
+    unbounded ``(tile, lcm)`` panel: returns a balanced padded block
+    ``b in [_CHOL_BLOCK_MIN, _CHOL_BLOCK_MAX]`` with ``J = ceil(tile / b) * lcm``
+    (matching :func:`_cusolvermp._lu_relabeled_tile_block` safety; :func:`cholesky`
+    pads the tail with identity and slices back to ``n``).
     """
     target_J = math.lcm(Pr, Pc)
     if n % target_J == 0:
         tile = n // target_J
-        if tile > _CHOL_BLOCK_MAX:
-            for b in range(_CHOL_BLOCK_MAX, _CHOL_BLOCK_MIN - 1, -1):
-                if tile % b == 0:
-                    return b, n // b
-        return tile, target_J
+        if tile <= _CHOL_BLOCK_MAX:
+            return tile, target_J
+        for b in range(_CHOL_BLOCK_MAX, _CHOL_BLOCK_MIN - 1, -1):
+            if tile % b == 0:
+                return b, n // b
+        # Rough/prime tile > _CHOL_BLOCK_MAX: balanced padded block in [_CHOL_BLOCK_MIN, _CHOL_BLOCK_MAX].
+        k = (tile + _CHOL_BLOCK_MAX - 1) // _CHOL_BLOCK_MAX
+        b = (tile + k - 1) // k
+        b4 = ((b + 3) // 4) * 4
+        if b4 <= _CHOL_BLOCK_MAX:
+            b = b4
+        b = max(_CHOL_BLOCK_MIN, min(_CHOL_BLOCK_MAX, b))
+        k_eff = (tile + b - 1) // b
+        return b, k_eff * target_J
     for mult in range(2, 20):
         J = target_J * mult
         if n % J == 0:
@@ -273,6 +285,7 @@ def cholesky(A: jax.Array, *, mesh: Mesh,
     Pr, Pc = int(mesh.shape["x"]), int(mesh.shape["y"])
     if block_size is None:
         block_size, J = block_size_for(n, Pr, Pc)
+        n_pad = block_size * J
     else:
         block_size = int(block_size)
         if n % block_size:
@@ -280,14 +293,30 @@ def cholesky(A: jax.Array, *, mesh: Mesh,
                 f"native2d cholesky: n={n} is not divisible by "
                 f"block_size={block_size}")
         J = n // block_size
+        n_pad = n
+
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    if n_pad > n:
+        pad = n_pad - n
+
+        def _pad_eye(a):
+            out = jnp.pad(a, ((0, 0), (0, pad), (0, pad)))
+            idx = jnp.arange(n, n_pad)
+            return out.at[:, idx, idx].set(1.0)
+
+        A_work = jax.jit(_pad_eye, out_shardings=face_sh)(A)
+    else:
+        A_work = A
 
     tiles = jax.lax.with_sharding_constraint(
-        dense_to_tiles(A, block_size),
+        dense_to_tiles(A_work, block_size),
         NamedSharding(mesh, P(None, "x", "y", None, None)))
     L_tiles = _batched_kernel(mesh, J, block_size)(tiles)
-    return jax.lax.with_sharding_constraint(
-        tiles_to_dense(L_tiles, block_size),
-        NamedSharding(mesh, P(None, "x", "y")))
+    L_dense = jax.lax.with_sharding_constraint(
+        tiles_to_dense(L_tiles, block_size), face_sh)
+    if n_pad > n:
+        L_dense = jax.jit(lambda x: x[:, :n, :n], out_shardings=face_sh)(L_dense)
+    return L_dense
 
 
 def _lu_kernel(mesh, n, nrhs, width):

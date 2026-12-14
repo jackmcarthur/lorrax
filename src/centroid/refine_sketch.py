@@ -46,8 +46,37 @@ SKETCH_FLOOR_PAIRS = 1.5        # the lowering for memory never goes below this 
 MIX_CHUNK_BYTES = 512 << 20     # mixed bands of one k chunk, and one device's share of one band chunk (<= 512 MiB PJRT)
 SPREAD_CHUNK_BYTES = 512 << 20  # mixed bands crossing between processes at once (<= 512 MiB PJRT)
 SKETCH_KEPT = 64                # minimum K of the bands kept from the weight sweep
-KEEP_HOST_BYTES = 16 << 30      # replicated host cap; above it ChunkMixer switches to row-sharded O(1/P) storage
-KEEP_DEVICE_BYTES = 12 << 30    # one k chunk of them on a device during the sweep (three arrays, ChunkMixer)
+_DEFAULT_KEEP_HOST_BYTES = 16 << 30
+_DEFAULT_KEEP_DEVICE_BYTES = 12 << 30
+KEEP_HOST_BYTES = _DEFAULT_KEEP_HOST_BYTES      # default/override host cap; scales dynamically via keep_host_budget_bytes()
+KEEP_DEVICE_BYTES = _DEFAULT_KEEP_DEVICE_BYTES  # default/override device cap; scales dynamically via keep_device_budget_bytes()
+
+
+def keep_device_budget_bytes(card_bytes: float | None = None, *, fraction: float = 0.25) -> float:
+    """Dynamic per-device budget for ``ChunkMixer`` (honors explicit ``KEEP_DEVICE_BYTES`` overrides)."""
+    if int(KEEP_DEVICE_BYTES) != _DEFAULT_KEEP_DEVICE_BYTES:
+        cur = float(KEEP_DEVICE_BYTES)
+        return cur if not card_bytes else min(cur, float(fraction) * float(card_bytes))
+    if card_bytes is not None and float(card_bytes) > 0.0:
+        return float(fraction) * float(card_bytes)
+    return float(KEEP_DEVICE_BYTES)
+
+
+def keep_host_budget_bytes(*, host_bytes: float | None = None, fraction: float = 0.25) -> float:
+    """Dynamic per-process host budget for kept bands (honors explicit ``KEEP_HOST_BYTES`` overrides)."""
+    if int(KEEP_HOST_BYTES) != _DEFAULT_KEEP_HOST_BYTES:
+        return float(KEEP_HOST_BYTES)
+    if host_bytes is None:
+        try:
+            from common.gpu_utils import host_bytes_per_process
+            avail = float(host_bytes_per_process(1.0))
+            if np.isfinite(avail) and 0.0 < avail < 1e20:
+                host_bytes = avail
+        except Exception:
+            host_bytes = None
+    if host_bytes is not None and float(host_bytes) > 0.0:
+        return float(fraction) * float(host_bytes)
+    return float(KEEP_HOST_BYTES)
 _ROW_TILE_BYTES = 256 << 20     # max row-tile partial buffer in sharded ChunkMixer (<= 256 MiB)
 _APPLY_CHUNK_BYTES = 256 << 20  # max band-chunk pushed to device in apply_sketch (<= 256 MiB PJRT)
 _HOST_STAGE_BYTES = 256 << 20   # max H2D/D2H strip transfer chunk (<= 512 MiB PJRT pinned ceiling)
@@ -1455,7 +1484,8 @@ class ChunkMixer:
         mix_d = device_put_process_local(mix_chunk, mix_sh)
         new = cur["add"](cur["acc"], mix_d, arr)
         mix_d.delete()
-        cur["acc"].delete()
+        if new is not cur["acc"] and not cur["acc"].is_deleted():
+            cur["acc"].delete()
         cur["acc"] = new
         cur["seen"][a_rel:b_rel] = True
         new.block_until_ready()                     # so that ``seconds`` holds the products, not their dispatch
@@ -1580,8 +1610,56 @@ def _everywhere(mesh):
     return _PROGRAMS[key]
 
 
+def _spread_mixed_row_step(
+    n_k: int, ns: int, ng: int, nk_loc: int = 1, *, card_bytes: float | None = None,
+) -> int:
+    """Row batch size for :func:`spread_mixed` sized by real ``n_k`` (never ``nk_pad >= P``)."""
+    spread_budget = int(SPREAD_CHUNK_BYTES)
+    if card_bytes is not None and float(card_bytes) > 0.0:
+        spread_budget = max(spread_budget, min(2 << 30, int(0.05 * float(card_bytes))))
+    by_out = max(1, int(spread_budget // max(1, int(n_k) * int(ns) * int(ng) * 16)))
+    by_h2d = max(1, int(_HOST_STAGE_BYTES // max(1, max(1, int(nk_loc)) * int(ns) * int(ng) * 16)))
+    return max(1, min(by_out, by_h2d))
+
+
+def _spread_real_k_program(mesh, n_k: int, nk_loc: int):
+    """Gather ONLY the ``n_k`` real k-points from ``P(axes)`` without materializing ``nk_pad >= P`` zeros."""
+    key = ("spread_real_k", mesh, int(n_k), int(nk_loc))
+    if key not in _PROGRAMS:
+        import jax
+        import jax.numpy as jnp
+        from jax import lax, shard_map
+        from jax.sharding import PartitionSpec
+
+        axes = tuple(mesh.axis_names)
+        nk_i, nkl_i = int(n_k), int(nk_loc)
+        n_dev = int(mesh.devices.size)
+
+        def _local(x_loc):
+            if n_dev <= 1:
+                return x_loc[:nk_i]
+            rank = jnp.int32(0)
+            for ax in axes:
+                rank = rank * jnp.int32(int(mesh.shape[ax])) + lax.axis_index(ax)
+            zero = jnp.zeros_like(x_loc[0])
+
+            def _one_k(_, ki):
+                owner = ki // nkl_i
+                slot = ki % nkl_i
+                piece = jnp.where(rank == owner, x_loc[slot], zero)
+                gathered = lax.psum(piece, axes)  # exact-reduce: single owning rank per k, zeros elsewhere
+                return None, gathered
+
+            _, out_k = lax.scan(_one_k, None, jnp.arange(nk_i, dtype=jnp.int32), unroll=1)
+            return out_k
+
+        _PROGRAMS[key] = jax.jit(shard_map(
+            _local, mesh=mesh, in_specs=PartitionSpec(axes), out_specs=PartitionSpec(), check_vma=False))
+    return _PROGRAMS[key]
+
+
 def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool | None = None,
-                 load_k_chunk=None) -> np.ndarray:
+                 load_k_chunk=None, card_bytes: float | None = None) -> np.ndarray:
     """The carried bands of every k ``(n_k, n_rows, n_s, n_G)`` on every process, each process reading and mixing
     its own k (band-chunked when ``load_k_chunk(k, lo, hi)`` is supplied to keep host RAM ``<= 256 MiB``).
     """
@@ -1626,19 +1704,35 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
         if len(local_ords) != n_dev:
             raise ValueError("spread_mixed without the device spread needs every device on this process")
         return np.ascontiguousarray(local[:int(n_k)])
+    if card_bytes is None:
+        from .refine_face import card_bytes as agreed_card_bytes
+        card_bytes = float(agreed_card_bytes(mesh))
     by_k = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names)))
-    everywhere = _everywhere(mesh)
+    gather_k = _spread_real_k_program(mesh, int(n_k), nk_loc)
     out = np.empty((int(n_k), n_rows, ns, ng), dtype=np.complex128)
-    step = max(1, int(SPREAD_CHUNK_BYTES // max(1, nk_pad * ns * ng * 16)))
+    step = _spread_mixed_row_step(int(n_k), ns, ng, nk_loc, card_bytes=card_bytes)
     for b0 in range(0, n_rows, step):
         b1 = min(n_rows, b0 + step)
         arr = jax.make_array_from_process_local_data(by_k, np.ascontiguousarray(local[:, b0:b1]))
         jax.block_until_ready(arr)
-        rep = everywhere(arr)
+        rep = gather_k(arr)
         jax.block_until_ready(rep)
-        arr.delete()
-        out[:, b0:b1] = np.asarray(rep.addressable_data(0))[:int(n_k)]
-        rep.delete()
+        if rep is not arr and not arr.is_deleted():
+            arr.delete()
+        try:
+            if int(rep.nbytes) <= _HOST_STAGE_BYTES:
+                out[:, b0:b1] = np.asarray(rep.addressable_data(0))
+            else:
+                rep_loc = rep.addressable_data(0)
+                for ki in range(int(n_k)):
+                    sl_k = rep_loc[ki]
+                    jax.block_until_ready(sl_k)
+                    out[ki, b0:b1] = np.asarray(sl_k)
+                    if sl_k is not rep_loc and not sl_k.is_deleted():
+                        sl_k.delete()
+        finally:
+            if not rep.is_deleted():
+                rep.delete()
     return out
 
 

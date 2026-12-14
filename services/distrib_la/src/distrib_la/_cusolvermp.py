@@ -49,6 +49,7 @@ __all__ = [
     "potrf_effective_block",
     "potrf_relabel_block",
     "potrf_padded_tile",
+    "potrs_padded_rhs",
     "distributed_eigh",
     "context_key",
     "get_or_init_context",
@@ -1039,17 +1040,21 @@ def batched_distributed_potrs(
     # descA : mb=L.mb (rows block = N/Px), nb=L.nb (cols block = N/Py)
     # descB : mb_B = L.mb   (row block must equal A's row block — each rank's
     #                         local row count lld = N/Px)
-    #         nb_B = Mrhs/Py (one col-tile per rank, matches JAX's
-    #                         contiguous P(None, 'x', 'y') slab)
+    #         nb_B = b_local_pad (one col-tile per rank; zero-padded on rough
+    #                         B_local_cols > 256 so C++ relabel_block(B_local_cols)
+    #                         never collapses nb_b_eff to 1..3!)
+    b_local = mrhs // Py
+    mrhs_pad, b_local_pad, _ = potrs_padded_rhs(mrhs, Py)
+    pad_cols = b_local_pad - b_local
     mb_a, nb_a = L.mb, L.nb
-    mb_b, nb_b = L.mb, mrhs // Py
+    mb_b, nb_b = L.mb, b_local_pad
 
     key = ("potrs", _mesh_key(mesh), B.dtype,
-           nq, n, mrhs, mb_a, nb_a, mb_b, nb_b, int(ctx_key))
+           nq, n, mrhs, mrhs_pad, mb_a, nb_a, mb_b, nb_b, int(ctx_key))
     jit_potrs = _JIT_CACHE.get(key)
     if jit_potrs is None:
-        X_local_T = jax.ShapeDtypeStruct((nq, mrhs // Py, n // Px), B.dtype)
-        attrs = dict(nq=nq, n=n, mrhs=mrhs,
+        X_local_T = jax.ShapeDtypeStruct((nq, b_local_pad, n // Px), B.dtype)
+        attrs = dict(nq=nq, n=n, mrhs=mrhs_pad,
                      mb_a=mb_a, nb_a=nb_a, mb_b=mb_b, nb_b=nb_b,
                      ctx_key=int(ctx_key))
 
@@ -1058,9 +1063,10 @@ def batched_distributed_potrs(
                  out_specs=P(None, "x", "y"),
                  check_vma=False)
         def _potrs(local_L, local_B):
-            # B row-major (Nq, N/Px, Mrhs/Py) → inner transpose →
-            # (Nq, Mrhs/Py, N/Px) row-major = (N/Px, Mrhs/Py) col-major
-            # per slice.
+            # B row-major (Nq, N/Px, b_local) -> optional zero-pad cols -> inner transpose ->
+            # (Nq, b_local_pad, N/Px) row-major = (N/Px, b_local_pad) col-major per slice.
+            if pad_cols > 0:
+                local_B = jnp.pad(local_B, ((0, 0), (0, 0), (0, pad_cols)))
             local_B_T = jnp.transpose(local_B, (0, 2, 1))
             # Alias B → X: in-place solve, skip the D2D memcpy in the
             # handler.  Saves ~1.7 GB transient VRAM per rank at Si scale.
@@ -1069,8 +1075,9 @@ def batched_distributed_potrs(
                 input_output_aliases={1: 0},
             )(local_L, local_B_T, **attrs)
             # Untranspose inside the shard_map → output is the natural
-            # row-major (Nq, N/Px, Mrhs/Py) matching P(None, 'x', 'y').
-            return jnp.transpose(X_T, (0, 2, 1))
+            # row-major (Nq, N/Px, b_local) matching P(None, 'x', 'y').
+            X_loc = jnp.transpose(X_T, (0, 2, 1))
+            return X_loc[:, :, :b_local] if pad_cols > 0 else X_loc
 
         jit_potrs = jax.jit(_potrs, donate_argnums=(1,))
         _JIT_CACHE[key] = jit_potrs
@@ -1131,6 +1138,26 @@ def potrf_padded_tile(local: int, multiple: int = 1, *, min_block: int = 128) ->
         if best_t is None or cand < best_t or (cand == best_t and b > best_b):
             best_t, best_b = cand, b
     return int(best_t) if best_t is not None else t
+
+
+def potrs_padded_rhs(mrhs: int, py: int, *, min_block: int = 128) -> tuple[int, int, int]:
+    """Return ``(mrhs_pad, b_local_pad, nb_b_eff)`` so C++ ``relabel_block`` never collapses on rough RHS.
+
+    When ``b_local = mrhs // py > _POTRF_BLOCK_MAX`` has ``potrf_relabel_block(b_local) < min_block``
+    (in particular prime/rough ``b_local > 2048`` such as ``2053`` or ``21729`` where C++ forces
+    ``relabel_block`` down to ``1..3``), pads ``b_local`` via :func:`potrf_padded_tile` on the Python
+    side so ``nb_b_eff >= min_block`` with zero FFI/C++ changes.
+    """
+    py_i = max(1, int(py))
+    mrhs_i = int(mrhs)
+    b_local = mrhs_i // py_i
+    if b_local <= _POTRF_BLOCK_MAX:
+        return mrhs_i, b_local, b_local
+    eff = potrf_relabel_block(b_local)
+    if eff >= int(min_block):
+        return mrhs_i, b_local, eff
+    b_local_pad = potrf_padded_tile(b_local, multiple=1, min_block=int(min_block))
+    return b_local_pad * py_i, b_local_pad, potrf_relabel_block(b_local_pad)
 
 
 def cholesky_handle_to_natural_L(

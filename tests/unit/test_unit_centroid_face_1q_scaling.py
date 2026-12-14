@@ -820,10 +820,11 @@ def test_build_kb_grids_single_compile_shape_and_static_max_cached_q(monkeypatch
     assert seen_shapes == {8}, f"Expected aligned single shape {{8}}, got {seen_shapes}"
     u_grid.delete()
 
-    # Cgroup cap at 0 available bytes MUST return 0.0 (NOT fall back to 16e9!)
-    monkeypatch.setattr(rf, "_cgroup_avail_bytes", lambda: 0.0)
+    # Host RAM at 0 available bytes MUST return 0.0 (NOT fall back to 16e9!)
+    import common.gpu_utils as gpu_utils
+    monkeypatch.setattr(gpu_utils, "host_bytes_per_process", lambda frac=0.9: 0.0)
     assert rf._host_ram_per_rank_bytes(mesh) == 0.0
-    monkeypatch.setattr(rf, "_cgroup_avail_bytes", lambda: 4e9)
+    monkeypatch.setattr(gpu_utils, "host_bytes_per_process", lambda frac=0.9: 4e9)
     assert 0.0 < rf._host_ram_per_rank_bytes(mesh) <= 4e9
 
     # Static max_cached_q + bounded coup_refs strong-ref eviction

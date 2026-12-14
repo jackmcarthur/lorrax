@@ -1046,8 +1046,9 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     """
     if refine_step(args) != "face":
         return None
-    from .refine_sketch import (KEEP_DEVICE_BYTES, KEEP_HOST_BYTES, SKETCH_KEPT, ChunkMixer, carried_rows,
-                                default_sketch, exact_bands, parse_sketch, sketch_plan, unique_exact_bands)
+    from .refine_sketch import (SKETCH_KEPT, ChunkMixer, carried_rows,
+                                default_sketch, exact_bands, keep_device_budget_bytes,
+                                keep_host_budget_bytes, parse_sketch, sketch_plan, unique_exact_bands)
 
     (l0, l1), (r0, r1) = windows
     h0, h1 = min(l0, r0), max(l1, r1)
@@ -1078,7 +1079,8 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     bands = np.concatenate([judged, occupied])
     unique_bands, judged_in_unique, occ_in_unique, occ_in_judged = unique_exact_bands(judged, occupied)
     limit = _device_limit(deck)
-    on_device = float(KEEP_DEVICE_BYTES) if not limit else min(float(KEEP_DEVICE_BYTES), FACE_KEEP_FRACTION * limit)
+    on_device = keep_device_budget_bytes(limit, fraction=FACE_KEEP_FRACTION)
+    host_cap = keep_host_budget_bytes()
     n_k_mix = len(rows)
     if trs_ibz is not None:
         slot_of_row = np.arange(n_k_mix, dtype=np.int64)
@@ -1092,7 +1094,7 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     n_rows_rep = n_sk_rows + len(bands)
     rep_host_bytes = n_k_mix * n_rows_rep * int(wfn.nspinor) * int(wfn.ngkmax) * 16
     rep_dev_1k = 3 * n_rows_rep * int(wfn.nspinor) * int(wfn.ngkmax) * 16
-    use_sharded = int(mesh.devices.size) > 1 and (rep_host_bytes > KEEP_HOST_BYTES or rep_dev_1k > on_device)
+    use_sharded = int(mesh.devices.size) > 1 and (rep_host_bytes > host_cap or rep_dev_1k > on_device)
     m_rows = carried_rows(blocks, h1 - h0, unique_bands if use_sharded else bands)
     mixer = ChunkMixer(m_rows, h0, n_k_mix, int(wfn.nspinor), int(wfn.ngkmax), mesh,
                        device_bytes=on_device,
@@ -1106,10 +1108,10 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
                      occ_in_judged=(occ_in_judged if use_sharded else None))
     kept.trs_ibz = trs_ibz
     kept.real_sketch = use_real
-    if mixer.host_bytes > KEEP_HOST_BYTES:
+    if mixer.host_bytes > host_cap:
         kept.mixer = None
         kept.declined = (f"they would take {mixer.host_bytes / 2.0 ** 30:.1f} GiB on the host of every process, "
-                         f"above the {KEEP_HOST_BYTES / 2.0 ** 30:.0f} GiB kept")
+                         f"above the {host_cap / 2.0 ** 30:.0f} GiB kept")
     return kept
 
 
@@ -1125,9 +1127,9 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     When TRS reduction is active (``sym.trs_allowed`` with ``nk_trs < nk_full``), uses real orthonormal ``Q`` with
     exact TRIM pairing (:func:`refine_sketch.trs_pair_trim_blocks`) so ``G_{-q} = conj(G_q)`` holds to ``1e-16``.
     """
-    from .refine_sketch import (KEEP_HOST_BYTES, ShardedCarriedBands, apply_trs_G, carried_rows, default_sketch,
-                                exact_bands, mix_band_chunks, parse_sketch, sketch_plan, spread_mixed,
-                                trs_pair_trim_blocks, unique_exact_bands)
+    from .refine_sketch import (ShardedCarriedBands, apply_trs_G, carried_rows, default_sketch,
+                                exact_bands, keep_host_budget_bytes, mix_band_chunks, parse_sketch, sketch_plan,
+                                spread_mixed, trs_pair_trim_blocks, unique_exact_bands)
 
     h0, h1 = (int(v) for v in hull)
     nk = int(len(kvecs_full))
@@ -1186,7 +1188,7 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
             return wfn.load(bands=(int(lo), int(hi)), k=IBZRows(tuple(int(r) for r in rows)), sharding=spec)
 
         rep_bytes = len(read_rows) * (n_sk + len(bands)) * ns * ng * 16
-        use_sharded = int(mesh.devices.size) > 1 and rep_bytes > KEEP_HOST_BYTES
+        use_sharded = int(mesh.devices.size) > 1 and rep_bytes > keep_host_budget_bytes()
         m_mat = carried_rows(blocks, h1 - h0, unique_bands if use_sharded else bands)
         carried = mix_band_chunks(load, m_mat, h0, read_rows, ns, ng, mesh, sharded=use_sharded)
         if use_sharded:

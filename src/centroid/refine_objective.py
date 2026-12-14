@@ -49,7 +49,10 @@ except ImportError:
 from common.collectives import device_put_process_local, ordered_psum, ordered_psum_scatter
 from common.fft_helpers import local_fftn3
 from common.fourier_plan import LocalFourierPlan
+from common.log import get_logger
 from . import es_nufft as _en
+
+log = get_logger(__name__)
 
 RIDGE_REL = 1e-9    # lambda_q = RIDGE_REL tr(G_q) / N
 
@@ -179,7 +182,10 @@ def _pin_rm(y):
 
 
 def _rank_hbm_budget_bytes(mesh) -> int:
-    """Per-device HBM/RAM budget in bytes (generalizes across CUDA, ROCm, and CPU)."""
+    """Collectively agreed per-device HBM/RAM budget in bytes (generalizes across CUDA, ROCm, and CPU)."""
+    from common.collectives import all_gather_processes
+    from common.gpu_utils import get_host_memory_total_gb
+
     devs = [d for d in mesh.devices.flat if d.process_index == jax.process_index()] or list(jax.local_devices())
     limits = []
     for d in devs:
@@ -188,15 +194,12 @@ def _rank_hbm_budget_bytes(mesh) -> int:
         if lim > 0:
             limits.append(lim)
     if limits:
-        return min(limits)
-    try:
-        pages = os.sysconf("SC_PHYS_PAGES")
-        pgsz = os.sysconf("SC_PAGE_SIZE")
-        if pages > 0 and pgsz > 0:
-            return int(pages * pgsz) // max(1, len(devs))
-    except (AttributeError, OSError, ValueError):
-        pass
-    return 1 << 34
+        local_lim = min(limits)
+    else:
+        host_gb = float(get_host_memory_total_gb() or 0.0)
+        local_lim = int(host_gb * 1e9) // max(1, len(devs)) if host_gb > 0.0 else (1 << 34)
+    gathered = np.asarray(all_gather_processes(np.array([float(local_lim)], dtype=np.float64)), dtype=np.float64)
+    return max(1, int(np.min(gathered)))
 
 
 # ── Exact IBZ k-point symmetry table (with Wave 11 Fix #5 compact multiplet pre-screen) ─────────────────────────────
@@ -2558,7 +2561,20 @@ def _ub_grids_cached(problem: RefineProblem, c_kf_d, kq_d, w_d, plan: _WindowPla
     ub_beta = _en.default_beta(ub_w, ub_sigma)
 
     read_fn = problem.read_psi_G
-    use_tmp_cache = (src_mode == "io") and (nk * nb * ns * ng * 16 <= (2 << 30))
+    tmp_cache_bytes_per_rank = (nk * nb * ns * ng * 16) // max(1, int(n_dev))
+    tmp_cache_cap = 2 << 30
+    if src_mode == "io":
+        from common.gpu_utils import host_bytes_per_process
+        avail_host = float(host_bytes_per_process(1.0))
+        if np.isfinite(avail_host) and avail_host < 1e20:
+            tmp_cache_cap = max(tmp_cache_cap, min(16 << 30, int(0.15 * avail_host)))
+    use_tmp_cache = (src_mode == "io") and (tmp_cache_bytes_per_rank <= tmp_cache_cap)
+    if src_mode == "io" and not use_tmp_cache:
+        log.info(
+            "refine_objective: disabling host tmp_k_cache (per-rank %.2f GiB > cap %.2f GiB)",
+            tmp_cache_bytes_per_rank / float(1 << 30),
+            tmp_cache_cap / float(1 << 30),
+        )
     tmp_k_cache: dict[int, np.ndarray] = {}
 
     def _get_k_host(ki: int) -> np.ndarray:
@@ -3398,14 +3414,14 @@ def _get_exact_reshard_fn(mesh, mode: str, nk_logical: int, nb_p: int, nb_log: i
 
     def _reshard_exact(x):
         if n_dev <= 1:
-            return x[:, :nb_log]
+            return x
         if mode == "ng":
             xp = jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, gpad))) if gpad > 0 else x
-            return lax.all_to_all(xp, axes, split_axis=3, concat_axis=1, tiled=True)[:, :nb_log]
+            return lax.all_to_all(xp, axes, split_axis=3, concat_axis=1, tiled=True)
         if mode == "k":
             xp = jnp.pad(x, ((0, kpad), (0, 0), (0, 0), (0, 0))) if kpad > 0 else x
-            return lax.all_to_all(xp, axes, split_axis=0, concat_axis=1, tiled=True)[:, :nb_log]
-        return lax.all_gather(x, axes, axis=1, tiled=True)[:, :nb_log]
+            return lax.all_to_all(xp, axes, split_axis=0, concat_axis=1, tiled=True)
+        return lax.all_gather(x, axes, axis=1, tiled=True)
 
     fn = jax.jit(shard_map(
         _reshard_exact, mesh=mesh, in_specs=(sh_band_spec,), out_specs=out_spec, check_vma=False))
@@ -3452,6 +3468,18 @@ def _get_sketch_step_fn(mesh, mode: str, nk_logical: int, nb_p: int, ns: int, ng
     return sfn
 
 
+def _sketch_load_band_chunk(
+    nk_logical: int, ns: int, ng: int, n_dev: int, budget_bytes: float, *, mode: str = "ng",
+) -> tuple[int, int]:
+    """Return ``(b_per_dev, b_chunk)`` scaled to live device budget so ``b_per_dev`` never collapses at 200k."""
+    per_band_bytes = max(1, int(nk_logical) * int(ns) * int(ng) * 16)
+    b_budget = max(512 << 20, min(4 << 30, int(0.08 * max(0.0, float(budget_bytes)))))
+    scale = max(1, int(n_dev)) if mode == "full" else 1
+    b_per_dev = max(1, int(b_budget // (per_band_bytes * scale)))
+    b_chunk = max(max(1, int(n_dev)), b_per_dev * max(1, int(n_dev)))
+    return b_per_dev, b_chunk
+
+
 def _load_sketched_sharded_gpu(wfn, h0: int, h1: int, k_spec, nk_logical: int,
                                l_top: int, s_vir: np.ndarray | None, mesh, mode: str):
     """Collective ``WfnLoader.load`` + GPU FP64 real-matrix virtual-band sketch directly into host ``ng``/``k``/``full``.
@@ -3493,9 +3521,9 @@ def _load_sketched_sharded_gpu(wfn, h0: int, h1: int, k_spec, nk_logical: int,
         out_spec = PartitionSpec()
         out = np.zeros((int(nk_logical), nb_eff, ns, ng), dtype=np.complex128)
 
-    per_band_bytes = max(1, int(nk_logical) * ns * ng * 16)
-    b_per_dev = max(1, (512 << 20) // per_band_bytes)
-    b_chunk = max(n_dev, b_per_dev * n_dev)
+    b_per_dev, b_chunk = _sketch_load_band_chunk(
+        int(nk_logical), ns, ng, n_dev, _rank_hbm_budget_bytes(mesh), mode=mode,
+    )
 
     def _copy_out_block(arr, b_dst0: int, b_dst1: int):
         nb_take = b_dst1 - b_dst0
@@ -3525,9 +3553,11 @@ def _load_sketched_sharded_gpu(wfn, h0: int, h1: int, k_spec, nk_logical: int,
         slab = wfn.load(bands=(b0, b1), k=k_spec, sharding=sh_band_spec)
         fn = _get_exact_reshard_fn(mesh, mode, int(nk_logical), int(slab.shape[1]), nb_log, ns, ng, gpad, kpad)
         arr_e = fn(slab)
-        slab.delete()
+        if arr_e is not slab and not slab.is_deleted():
+            slab.delete()
         _copy_out_block(arr_e, b0 - int(h0), b1 - int(h0))
-        arr_e.delete()
+        if not arr_e.is_deleted():
+            arr_e.delete()
 
     if s_vir is not None and exact_hi < int(h1):
         out_sh = NamedSharding(mesh, out_spec)

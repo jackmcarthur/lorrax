@@ -96,6 +96,71 @@ _PROBE_FUNCTIONS = frozenset({
     "probe_read_availability",
 })
 
+# ===========================================================================
+# Wave 28E Rules A, B, C constants & monotonic ratchets
+# ===========================================================================
+
+#: Rule A: single-owner allowlist for POSIX pread/pwrite & low-level HDF5 layout/offset ops.
+_POSIX_H5_ALLOWED = frozenset({
+    "src/file_io/_slab_io_contig.py",   # single authoritative async contiguous engine owned by SlabIO
+    "src/file_io/_slab_io_rank.py",     # StreamedBank rank-local O_DIRECT tier owned by SlabIO
+    "src/file_io/qe2wfn.py",            # sanctioned O_DIRECT WFN converter
+})
+_PRIVATE_SLAB_IO_ALLOWED_PREFIX = "src/file_io/"
+_BANNED_POSIX_FUNCS = frozenset({"pread", "pwrite", "preadv", "pwritev"})
+_BANNED_H5_LOWLEVEL = frozenset({"get_offset", "set_alloc_time"})
+_BANNED_H5_ATTRS = frozenset({"ALLOC_TIME_EARLY", "H5P_ALLOC_TIME_EARLY"})
+
+#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+_RULE_A_POSIX_PRIVATE_RATCHET: dict[str, int] = {
+    "services/wfn_loader/src/wfn_loader/loader.py": 2,    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "services/zeta_loader/src/zeta_loader/loader.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/bse/absorption_common.py": 1,                    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/ffi/io.py": 1,                                   # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/file_io/restart_bundle.py": 13,                  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/response_bank.py": 1,                         # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/isdf/zeta_mubatch.py": 5,                        # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+}
+
+#: Rule B: single-threaded NumPy full-array scan/alloc ops banned in QHostSpill/HostSpill functions.
+_SINGLE_THREAD_NP_BOMB_OPS = frozenset({
+    "max", "min", "abs", "sum", "isfinite", "isnan", "isinf",
+    "any", "all", "conj", "conjugate", "where", "flatnonzero",
+    "copy", "concatenate", "stack", "argmax", "argmin", "sort", "argsort",
+})
+#: Chunked/threaded helpers explicitly allowed to operate on <=32 MiB host-spill strips.
+_HOST_SPILL_SCAN_ALLOWLIST = frozenset({
+    ("src/common/collectives.py", "_parallel_copy_2d"),
+    ("src/gw/minimax_screening.py", "_map_host_chunks"),
+    ("src/gw/minimax_screening.py", "_inplace_b_odd_cpu_host"),
+})
+#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+_RULE_B_HOST_SPILL_NP_RATCHET: dict[str, int] = {
+    "src/common/collectives.py": 3,         # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/gw_init.py": 15,                # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/minimax_screening.py": 22,      # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/mpa/poles.py": 33,              # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/mpa/sigma.py": 11,              # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/screening.py": 1,               # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/v_q_g_flat.py": 17,             # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/isdf/core.py": 14,                 # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+}
+
+#: Rule C: HDF5 provenance/restart readers audited for silent OSError/KeyError -> return None drops.
+_RULE_C_HDF5_READER_FILES = frozenset({
+    "src/file_io/restart_bundle.py",
+    "src/gw/gw_init.py",
+    "src/gw/gw_output.py",
+    "src/gw/downfold_run.py",
+    "src/bse/bse_loading.py",
+    "src/gw/lr_channels.py",
+})
+#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+_RULE_C_SILENT_EXCEPT_RATCHET: dict[str, int] = {
+    "src/file_io/restart_bundle.py": 4,     # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/downfold_run.py": 1,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+}
+
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:
     """List tracked Python sources under ``src/`` and ``services/*/src`` via git."""
@@ -385,6 +450,99 @@ def scan_monolithic_huge_dataset_reads(
     return hits
 
 
+def scan_bespoke_posix_and_private_slab_io(
+    source: str, relpath: str,
+) -> list[tuple[int, str]]:
+    """Rule A: return ``[(lineno, detail)]`` for raw POSIX offset I/O, low-level H5 layout, or private ``_slab_io_*``."""
+    tree = ast.parse(source, filename=relpath)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _BANNED_POSIX_FUNCS
+                and relpath not in _POSIX_H5_ALLOWED):
+            hits.append((node.lineno, f"raw .{node.func.attr}() outside SlabIO"))
+        if (isinstance(node, ast.Attribute)
+                and (node.attr in _BANNED_H5_LOWLEVEL or node.attr in _BANNED_H5_ATTRS)
+                and relpath not in _POSIX_H5_ALLOWED):
+            hits.append((node.lineno, f"low-level HDF5 .{node.attr} outside SlabIO"))
+        if (isinstance(node, ast.ImportFrom) and node.module and "_slab_io_" in node.module
+                and not relpath.startswith(_PRIVATE_SLAB_IO_ALLOWED_PREFIX)):
+            hits.append((node.lineno, f"private import from {node.module}"))
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def _own_fn_nodes(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
+    """All AST nodes in ``fn.body`` without descending into nested defs/classes."""
+    out: list[ast.AST] = []
+    stack: list[ast.AST] = list(fn.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        out.append(node)
+        stack.extend(ast.iter_child_nodes(node))
+    return out
+
+
+def scan_single_threaded_numpy_on_host_spills(
+    source: str, relpath: str,
+) -> list[tuple[int, str, str]]:
+    """Rule B: return ``[(lineno, fn_name, detail)]`` for unchunked 1-core NumPy ops in spill functions."""
+    tree = ast.parse(source, filename=relpath)
+    hits: list[tuple[int, str, str]] = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if (relpath, fn.name) in _HOST_SPILL_SCAN_ALLOWLIST:
+            continue
+        nodes = _own_fn_nodes(fn)
+        has_q_shards = any(isinstance(n, ast.Attribute) and n.attr == "q_shards" for n in nodes)
+        has_host_shards = (
+            any(isinstance(n, ast.Attribute) and n.attr == "shards" for n in nodes)
+            and any(
+                (isinstance(n, ast.Name) and "Spill" in n.id)
+                or (isinstance(n, ast.arg) and "spill" in n.arg.lower())
+                for n in list(ast.walk(fn.args)) + nodes
+            )
+        )
+        if not (has_q_shards or has_host_shards):
+            continue
+        for n in nodes:
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+                if (isinstance(n.func.value, ast.Name) and n.func.value.id in ("np", "numpy")
+                        and n.func.attr in _SINGLE_THREAD_NP_BOMB_OPS):
+                    hits.append((n.lineno, fn.name, f"np.{n.func.attr}() in host-spill function"))
+                elif (isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "linalg"
+                        and n.func.attr == "norm"):
+                    hits.append((n.lineno, fn.name, "np.linalg.norm() in host-spill function"))
+            if (isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Attribute) and t.attr in ("real", "imag") for t in n.targets)):
+                hits.append((n.lineno, fn.name, "strided .real/.imag host assignment"))
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def scan_bare_oserror_return_none_hdf5(
+    source: str, relpath: str,
+) -> list[tuple[int, str]]:
+    """Rule C: return ``[(lineno, detail)]`` for bare ``except (...OSError...): return None`` handlers."""
+    tree = ast.parse(source, filename=relpath)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler) and node.type is not None:
+            t_src = ast.unparse(node.type)
+            if "OSError" not in t_src:
+                continue
+            if (len(node.body) == 1
+                    and isinstance(node.body[0], ast.Return)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and node.body[0].value.value is None):
+                hits.append((node.lineno, f"except {t_src}: return None"))
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
 # ===========================================================================
 # Repository-wide AST hygiene tests
 # ===========================================================================
@@ -470,6 +628,84 @@ def test_no_monolithic_reads_of_huge_datasets():
     )
 
 
+def test_no_bespoke_posix_or_private_slab_io_outside_file_io():
+    """Rule A: ban raw os.pread/pwrite, H5Dget_offset/ALLOC_TIME_EARLY, and private _slab_io_* outside SlabIO."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if "/bench/" in rel:
+            continue
+        hits = scan_bespoke_posix_and_private_slab_io(path.read_text(encoding="utf-8"), rel)
+        budget = _RULE_A_POSIX_PRIVATE_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
+            violations.append(f"{rel} ({len(hits)} site(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE hdf5-slabio-hygiene (Rule A bespoke POSIX/private _slab_io_): got raw POSIX offset "
+        "I/O, low-level HDF5 layout/offset access, or private _slab_io_* import outside SlabIO ["
+        + " | ".join(violations)
+        + "]; want public file_io.slab_io.SlabIO (open_prefetch / create_dataset(early_alloc=True) "
+        "/ write_slab(async_contig=True)); why bypassing SlabIO breaks same-file synchronization, "
+        "Lustre prestriping, and error agreement; fix route through SlabIO."
+    )
+
+
+def test_no_single_threaded_numpy_scans_on_host_spills():
+    """Rule B: ban unchunked single-threaded np.<scan/alloc> or .real/.imag= inside QHostSpill/HostSpill functions."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if "/bench/" in rel:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "q_shards" not in text and "shards" not in text:
+            continue
+        hits = scan_single_threaded_numpy_on_host_spills(text, rel)
+        budget = _RULE_B_HOST_SPILL_NP_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = "; ".join(f"L{ln} ({fn}): {msg}" for ln, fn, msg in hits)
+            violations.append(f"{rel} ({len(hits)} site(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE hdf5-slabio-hygiene (Rule B single-threaded host-spill NumPy): got unchunked "
+        "single-threaded NumPy scan/alloc or strided .real/.imag assignment in QHostSpill/HostSpill "
+        "function [" + " | ".join(violations) + "]; want GPU reduction before D2H or chunked "
+        "threaded helper (_parallel_copy_2d / _map_host_chunks); why 1-core host scans over 37-94 GB "
+        "spills stall GPUs for 15-270 s; fix compute on GPU or use a threaded chunk helper."
+    )
+
+
+def test_no_bare_oserror_return_none_on_hdf5_readers():
+    """Rule C: ban bare ``except (OSError, KeyError): return None`` on HDF5 provenance/restart readers."""
+    violations: list[str] = []
+    for rel in sorted(_RULE_C_HDF5_READER_FILES):
+        path = ROOT / rel
+        if not path.is_file():
+            continue
+        hits = scan_bare_oserror_return_none_hdf5(path.read_text(encoding="utf-8"), rel)
+        budget = _RULE_C_SILENT_EXCEPT_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = "; ".join(f"L{ln}: {msg}" for ln, msg in hits)
+            violations.append(f"{rel} ({len(hits)} site(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE hdf5-slabio-hygiene (Rule C silent HDF5 OSError drop): got bare "
+        "`except (...OSError...): return None` in HDF5 provenance/restart reader ["
+        + " | ".join(violations)
+        + "]; want explicit absence check (`if group not in f: return None`) and propagating "
+        "OSError / raising ValueError on corrupt metadata; why silent OSError drops misclassify "
+        "downfolded or truncated bundles on transient Lustre errors; fix check group presence "
+        "explicitly and let OSError propagate."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests (prove every rule actually fires)
 # ===========================================================================
@@ -539,6 +775,55 @@ def test_control_monolithic_huge_dataset_read_scanner():
     )
     hits = scan_monolithic_huge_dataset_reads(sample, "src/bse/absorption_common.py")
     assert [ln for ln, _, _ in hits] == [3, 4, 5, 7, 9, 10, 11, 12, 13, 14], hits
+
+
+def test_control_rule_a_posix_and_private_slab_io():
+    bad = (
+        "import os\n"
+        "from file_io._slab_io_ffi import _FfiBackend\n"
+        "def bad_io(fd, ds, plist):\n"
+        "    os.pread(fd, 64, 0)\n"
+        "    os.pwrite(fd, b'x', 0)\n"
+        "    off = ds.id.get_offset()\n"
+        "    plist.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)\n"
+        "    return off\n"
+    )
+    hits = scan_bespoke_posix_and_private_slab_io(bad, "src/gw/example.py")
+    assert [ln for ln, _ in hits] == [2, 4, 5, 6, 7, 7], hits
+    allowed_hits = scan_bespoke_posix_and_private_slab_io(bad, "src/file_io/_slab_io_contig.py")
+    assert allowed_hits == [], allowed_hits
+
+
+def test_control_rule_b_host_spill_numpy_scans():
+    bad = (
+        "import numpy as np\n"
+        "def bad_scan(v_host):\n"
+        "    for dev, buf in v_host.q_shards[0].items():\n"
+        "        m = np.max(np.abs(buf))\n"
+        "        buf.imag = 0.0\n"
+        "        nrm = np.linalg.norm(buf)\n"
+        "    return m, nrm\n"
+        "def good_plain_fn(arr):\n"
+        "    return np.max(np.abs(arr))\n"
+    )
+    hits = scan_single_threaded_numpy_on_host_spills(bad, "src/gw/example.py")
+    assert [ln for ln, _, _ in hits] == [4, 4, 5, 6], hits
+
+
+def test_control_rule_c_bare_oserror_return_none():
+    sample = (
+        "def bad_reader(f):\n"
+        "    try:\n"
+        "        return f['meta'][()]\n"
+        "    except (OSError, KeyError):\n"
+        "        return None\n"
+        "def good_reader(f):\n"
+        "    if 'meta' not in f:\n"
+        "        return None\n"
+        "    return f['meta'][()]\n"
+    )
+    hits = scan_bare_oserror_return_none_hdf5(sample, "src/file_io/restart_bundle.py")
+    assert [ln for ln, _ in hits] == [4], hits
 
 
 def _main() -> int:

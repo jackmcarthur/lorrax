@@ -23,7 +23,25 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 _GAMMA_MODES = ("charge", "transverse")
-_PSI_STASH_MAX_BYTES_PER_RANK = 12 << 30  # deterministic O(WFN / P) host stash cap for --refine coulomb reuse
+_DEFAULT_PSI_STASH_MAX_BYTES_PER_RANK = 12 << 30
+_PSI_STASH_MAX_BYTES_PER_RANK = _DEFAULT_PSI_STASH_MAX_BYTES_PER_RANK  # default/override; scales with host RAM
+
+
+def _psi_stash_cap_bytes(*, host_bytes: float | None = None, fraction: float = 0.25) -> float:
+    """Dynamic per-process host cap for ``--refine coulomb`` psi stash (honors explicit overrides)."""
+    if int(_PSI_STASH_MAX_BYTES_PER_RANK) != _DEFAULT_PSI_STASH_MAX_BYTES_PER_RANK:
+        return float(_PSI_STASH_MAX_BYTES_PER_RANK)
+    if host_bytes is None:
+        try:
+            from common.gpu_utils import host_bytes_per_process
+            avail = float(host_bytes_per_process(1.0))
+            if np.isfinite(avail) and 0.0 < avail < 1e20:
+                host_bytes = avail
+        except Exception:
+            host_bytes = None
+    if host_bytes is not None and float(host_bytes) > 0.0:
+        return float(fraction) * float(host_bytes)
+    return float(_PSI_STASH_MAX_BYTES_PER_RANK)
 
 
 @jax.jit
@@ -502,8 +520,16 @@ def build_feature_metric_diagonal(
     )
     per_proc_bytes = (int(parents_used.size) * (union_hi - union_lo) * int(ns)
                       * int(wfn.ngkmax) * 16) // max(1, int(world))
-    do_stash = (retain_psi_out is not None and mode == "charge" and contiguous_segs
-                and per_proc_bytes <= _PSI_STASH_MAX_BYTES_PER_RANK)
+    want_stash = retain_psi_out is not None and mode == "charge" and contiguous_segs
+    stash_cap = _psi_stash_cap_bytes() if want_stash else 0.0
+    do_stash = want_stash and (per_proc_bytes <= stash_cap)
+    if want_stash and not do_stash:
+        log.info(
+            "sampling_metric: skipping host psi stash for --refine reuse "
+            "(%.2f GiB/rank > cap %.2f GiB/rank)",
+            per_proc_bytes / float(1 << 30),
+            stash_cap / float(1 << 30),
+        )
     stash_chunks: list = []
     stash_shards: dict = {}
     band_subchunks = [
