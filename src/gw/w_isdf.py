@@ -3043,7 +3043,7 @@ def dyson_sym_1q_donated(
         ROUTE_BATCH_RESHARD if (isinstance(p, _DlaPlan) and p.is_native) else None
     )
 
-    A_c = B_c = Y_c = wc_1q = w_1q = dwc_1q = None
+    A_c = B_c = Y_c = wc_1q = w_1q = dchi_cur = dwc_1q = None
     try:
         A_c, B_c = _sym_dyson_prep_1q_program(
             mesh_xy, n_ext, donate_chi=bool(donate_chi),
@@ -3086,14 +3086,15 @@ def dyson_sym_1q_donated(
         w_1q = None
         if donate_dchi and dwc_1q is not dchi_cur:
             collectives.release_host_spill(dchi_cur)
+        dchi_cur = None
         if posted and isinstance(dwc_1q, jax.Array) and not dwc_1q.is_deleted():
             jax.block_until_ready(dwc_1q)
         return wc_1q, dwc_1q
     except BaseException:
-        for _buf in (A_c, B_c, Y_c, w_1q, dwc_1q):
+        for _buf in (A_c, B_c, Y_c, wc_1q, w_1q, dwc_1q):
             collectives.release_host_spill(_buf)
-        if need_slope:
-            collectives.release_host_spill(wc_1q)
+        if dchi_cur is not None and (dchi_1q_fn is not None or donate_dchi):
+            collectives.release_host_spill(dchi_cur)
         raise
     finally:
         if posted:
@@ -3157,6 +3158,7 @@ def dyson_sym_sweep_1q(
 
     wc_parts: list = []
     dwc_parts: list = []
+    last_out = None
     with vacate_psi_faces_for_class2(
         wfns, mesh_xy,
         estimated_peak_with_f=est_peak_with_f,
@@ -3167,27 +3169,38 @@ def dyson_sym_sweep_1q(
         posted = _post_cusolvermp_lu_chunk_room(
             p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
         )
+        n_q_list = len(q_list)
         try:
             with v_h.open_session(q_list):
                 for pos, q in enumerate(q_list):
                     h_1q = v_h.read_1q(q, mesh_xy)
                     owns_h = not v_h.is_resident
-                    chi_1q = chi_1q_fn(pos, q)
-                    dchi_loader = (
-                        None if dchi_1q_fn is None
-                        else (lambda _p=pos, _q=q: dchi_1q_fn(_p, _q))
-                    )
+                    chi_1q = None
                     try:
+                        chi_1q = chi_1q_fn(pos, q)
+                        dchi_loader = (
+                            None if dchi_1q_fn is None
+                            else (lambda _p=pos, _q=q: dchi_1q_fn(_p, _q))
+                        )
                         res = dyson_sym_1q_donated(
                             h_1q, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
                             dchi_1q_fn=dchi_loader, lu_plan=p,
                             donate_chi=donate_chi, donate_dchi=donate_dchi,
                             consume_h=owns_h, post_chunk_room=False,
                         )
+                    except BaseException:
+                        if donate_chi and chi_1q is not None:
+                            collectives.release_host_spill(chi_1q)
+                        raise
                     finally:
                         if owns_h:
                             collectives.release_host_spill(h_1q)
+                    last_out = res
                     if on_q_solved is not None:
+                        if posted and pos == n_q_list - 1:
+                            for _leaf in jax.tree.leaves(res):
+                                if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
+                                    jax.block_until_ready(_leaf)
                         if dchi_1q_fn is None:
                             on_q_solved(pos, q, res, None)
                         else:
@@ -3198,8 +3211,19 @@ def dyson_sym_sweep_1q(
                         else:
                             wc_parts.append(res[0])
                             dwc_parts.append(res[1])
+        except BaseException:
+            for _buf in wc_parts:
+                collectives.release_host_spill(_buf)
+            for _buf in dwc_parts:
+                collectives.release_host_spill(_buf)
+            wc_parts.clear()
+            dwc_parts.clear()
+            raise
         finally:
             if posted:
+                for _leaf in jax.tree.leaves(last_out):
+                    if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
+                        jax.block_until_ready(_leaf)
                 if wc_parts and isinstance(wc_parts[-1], jax.Array) and not wc_parts[-1].is_deleted():
                     jax.block_until_ready(wc_parts[-1])
                 if dwc_parts and isinstance(dwc_parts[-1], jax.Array) and not dwc_parts[-1].is_deleted():
@@ -3207,10 +3231,20 @@ def dyson_sym_sweep_1q(
                 p.chunk_room(n_ext, n_ext, None)
     if on_q_solved is not None:
         return None
-    wc_all = wc_parts[0] if len(wc_parts) == 1 else jnp.concatenate(wc_parts, axis=0)
+    if len(wc_parts) == 1:
+        wc_all = wc_parts[0]
+    else:
+        wc_all = jnp.concatenate(wc_parts, axis=0)
+        for _buf in wc_parts:
+            collectives.release_host_spill(_buf)
     if dchi_1q_fn is None:
         return wc_all
-    dwc_all = dwc_parts[0] if len(dwc_parts) == 1 else jnp.concatenate(dwc_parts, axis=0)
+    if len(dwc_parts) == 1:
+        dwc_all = dwc_parts[0]
+    else:
+        dwc_all = jnp.concatenate(dwc_parts, axis=0)
+        for _buf in dwc_parts:
+            collectives.release_host_spill(_buf)
     return wc_all, dwc_all
 
 
@@ -4403,8 +4437,16 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
         upd_res = None
         try:
             if return_host_spill:
-                if out_spill is not None and int(n_out) == 1:
-                    hosts.append(out_spill)
+                if out_spill is not None:
+                    if int(n_out) == 1:
+                        hosts.append(out_spill)
+                    elif isinstance(out_spill, (tuple, list)) and len(out_spill) == int(n_out):
+                        hosts.extend(out_spill)
+                    else:
+                        raise ValueError(
+                            f"_run_minimax_chi: out_spill must be a sequence of length "
+                            f"n_out={int(n_out)}, got {type(out_spill).__name__}"
+                        )
                 else:
                     for _ in range(int(n_out)):
                         h_new = allocate_q_host_spill(
@@ -4467,6 +4509,55 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             return hosts[0] if int(n_out) == 1 else tuple(hosts)
         return accs[0] if int(n_out) == 1 else tuple(accs)
 
+    def _finalize_chi_spill(res):
+        if not return_host_spill:
+            return res
+        from common.collectives import (
+            is_disk_spill,
+            release_host_spill,
+            spill_to_q_host,
+            write_q_host_slice,
+        )
+        if int(n_out) == 1:
+            if out_spill is not None:
+                if (is_disk_spill(out_spill)
+                        and tuple(int(s) for s in out_spill.shape) != tuple(int(s) for s in res.shape)):
+                    out_spill.reset_for_reuse(
+                        tuple(int(s) for s in res.shape), np.dtype(res.dtype), res.sharding,
+                    )
+                write_q_host_slice(out_spill, 0, res, delete=True)
+                if is_disk_spill(out_spill):
+                    out_spill.flush(agree=True)
+                return out_spill
+            return spill_to_q_host(res, delete=True)
+        if out_spill is not None:
+            if not isinstance(out_spill, (tuple, list)) or len(out_spill) != int(n_out):
+                raise ValueError(
+                    f"_run_minimax_chi: out_spill must be a sequence of length "
+                    f"n_out={int(n_out)}, got {type(out_spill).__name__}"
+                )
+            for plane, sp in zip(res, out_spill):
+                if (is_disk_spill(sp)
+                        and tuple(int(s) for s in sp.shape) != tuple(int(s) for s in plane.shape)):
+                    sp.reset_for_reuse(
+                        tuple(int(s) for s in plane.shape), np.dtype(plane.dtype), plane.sharding,
+                    )
+                write_q_host_slice(sp, 0, plane, delete=True)
+                if is_disk_spill(sp):
+                    sp.flush(agree=True)
+            return tuple(out_spill)
+        spilled: list = []
+        try:
+            for plane in res:
+                spilled.append(spill_to_q_host(plane, delete=True))
+            return tuple(spilled)
+        except BaseException:
+            for sp in spilled:
+                release_host_spill(sp)
+            for plane in res:
+                release_host_spill(plane)
+            raise
+
     kernel = _get_chi_minimax_kernel(
         mesh_xy, kgrid, n_out=n_out, complex_contour=complex_contour,
         real_times=real_times, selected_q=selected_q, q_neg_idx=q_neg_idx,
@@ -4521,24 +4612,12 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             # so they never overlap asynchronously with W.compile / W.exec.
             jax.block_until_ready(out)
             _release_axis_prepared()
-        if return_host_spill and out_spill is not None and int(n_out) == 1:
-            from common.collectives import is_disk_spill, write_q_host_slice
-            write_q_host_slice(out_spill, 0, out, delete=True)
-            if is_disk_spill(out_spill):
-                out_spill.flush(agree=True)
-            return out_spill
-        return out
+        return _finalize_chi_spill(out)
     if compile_only:
         kernel.lower(*args).compile()
         return None
     out = kernel(*args)
-    if return_host_spill and out_spill is not None and int(n_out) == 1:
-        from common.collectives import is_disk_spill, write_q_host_slice
-        write_q_host_slice(out_spill, 0, out, delete=True)
-        if is_disk_spill(out_spill):
-            out_spill.flush(agree=True)
-        return out_spill
-    return out
+    return _finalize_chi_spill(out)
 
 
 def _laplace_chi_args(wfns, quad, energy_reference):
@@ -5554,34 +5633,58 @@ def _screen_static_photon_body(
                 f"bundles: layout C/T=({layout.carrier_extent(0)},"
                 f"{layout.carrier_extent(1)}), wfns C/T=({n_c},{n_t})")
         # Screening keeps W on its q wedge, the rows of sym.q_irr_full_idx.
+        import dataclasses as _dc
+        from common import collectives as _coll
+        from file_io.restart_bundle import is_disk_v_source as _is_disk_v
         from .cohsex_sigma import interaction_operator
+
         W_op = interaction_operator(W_charge)
-        W_cc = (W_op.values if np.array_equal(np.asarray(W_op.full_rows),
-                                              np.asarray(sym.q_irr_full_idx))
-                else jnp.take(W_op.unfold(mesh_xy), jnp.asarray(sym.q_irr_full_idx), axis=0))
-        expected_cc = layout.block_shape(nq, 0, 0)
-        if tuple(W_cc.shape) != expected_cc:
-            raise ValueError(
-                "the packed bare-transverse route needs the incumbent scalar "
-                f"W on the CC block: expected {expected_cc} from the photon "
-                f"layout, got {tuple(W_cc.shape)}.  The charge centroid "
-                "padding of the scalar and packed paths must agree.")
-        W_cc = jax.lax.with_sharding_constraint(
-            W_cc.astype(V_packed.dtype),
-            NamedSharding(mesh_xy, P(None, "x", "y")))
+        _w_vals = W_op.values
+        _temp_w_dev = None
+        if _coll.is_host_spill(_w_vals):
+            if hasattr(_w_vals, "is_deleted") and _w_vals.is_deleted():
+                raise ValueError(
+                    "GATE static_photon_w_charge_missing: host-staged W_charge spill "
+                    "is empty or already released; supply a live static charge W(0)."
+                )
+            _temp_w_dev = _coll.restore_any_host_spill(_w_vals, consume=False)
+            W_op = _dc.replace(W_op, values=_temp_w_dev)
+        elif _is_disk_v(_w_vals):
+            _temp_w_dev = _w_vals.materialize_device()
+            W_op = _dc.replace(W_op, values=_temp_w_dev)
+        W_cc = None
+        try:
+            W_cc = (W_op.values if np.array_equal(np.asarray(W_op.full_rows),
+                                                  np.asarray(sym.q_irr_full_idx))
+                    else jnp.take(W_op.unfold(mesh_xy), jnp.asarray(sym.q_irr_full_idx), axis=0))
+            expected_cc = layout.block_shape(nq, 0, 0)
+            if tuple(W_cc.shape) != expected_cc:
+                raise ValueError(
+                    "the packed bare-transverse route needs the incumbent scalar "
+                    f"W on the CC block: expected {expected_cc} from the photon "
+                    f"layout, got {tuple(W_cc.shape)}.  The charge centroid "
+                    "padding of the scalar and packed paths must agree.")
+            W_cc = jax.lax.with_sharding_constraint(
+                W_cc.astype(V_packed.dtype),
+                NamedSharding(mesh_xy, P(None, "x", "y")))
 
-        def _bare_W_block(A, B):
-            if (int(A), int(B)) == (0, 0):
-                return W_cc
-            if (int(A), int(B)) in ZERO_TILES:
-                # Coulomb-gauge zero: V_CT = 0 and chi_CT = 0, so W_CT = 0.
-                return None
-            return photon_block_view(V_packed, layout, A, B, mesh_xy)
+            def _bare_W_block(A, B):
+                if (int(A), int(B)) == (0, 0):
+                    return W_cc
+                if (int(A), int(B)) in ZERO_TILES:
+                    # Coulomb-gauge zero: V_CT = 0 and chi_CT = 0, so W_CT = 0.
+                    return None
+                return photon_block_view(V_packed, layout, A, B, mesh_xy)
 
-        W_packed = pack_photon_operator(
-            _bare_W_block, nq, layout, mesh_xy)
-        W_packed.block_until_ready()
-        del W_cc
+            W_packed = pack_photon_operator(
+                _bare_W_block, nq, layout, mesh_xy)
+            W_packed.block_until_ready()
+        finally:
+            if W_cc is not None and W_cc is not _w_vals:
+                _coll.release_host_spill(W_cc)
+            if _temp_w_dev is not None and _temp_w_dev is not _w_vals:
+                _coll.release_host_spill(_temp_w_dev)
+            del W_cc, _temp_w_dev
     # This packed path bypasses screening._gate_w, so apply its two valid
     # static stage invariants here through the shared sanity owner.  Full-q
     # scalar reciprocity is deliberately not borrowed: Lorentz current

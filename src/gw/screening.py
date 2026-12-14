@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
+import sys
 
 from dataclasses import dataclass
 from typing import Callable
@@ -984,22 +986,26 @@ def vacate_psi_faces_for_class2(
         yield False
         return
 
-    # 1. Drop psi_mun if present (-F/2 GPU HBM, 0 B PCIe, 0 B host RAM).
-    if has_psi_mun:
-        carrier.psi_mun = None
-        if hasattr(psi_mun, "delete") and not psi_mun.is_deleted():
-            psi_mun.delete()
-    del psi_mun
-
     nmu_ref: list = [psi_nmu]
-    del psi_nmu
+    mun_ref: list = [psi_mun]
+    del psi_nmu, psi_mun
     nmu_spill = None
+    mun_dropped = False
     try:
-        # 2. Spill psi_nmu to host in <= 512 MiB strips and delete on device.
-        carrier.psi_nmu = None
+        # 1. Spill psi_nmu to host in <= 512 MiB strips and delete on device.
         with timing.section("vacate_F.spill"):
             nmu_spill = collectives.spill_to_host(nmu_ref[0], delete=True)
+        carrier.psi_nmu = None
         nmu_ref[0] = None
+        # 2. Drop psi_mun ONLY AFTER spill_to_host succeeds (-F/2 GPU HBM, 0 B PCIe).
+        if has_psi_mun:
+            carrier.psi_mun = None
+            mun_arr = mun_ref[0]
+            mun_ref[0] = None
+            if hasattr(mun_arr, "delete") and not mun_arr.is_deleted():
+                mun_arr.delete()
+            del mun_arr
+            mun_dropped = True
         log.info(
             f"  [vacate_F] vacated idle psi face{'s' if has_psi_mun else ''} "
             f"(-{f_bytes / 1e9:.2f} GB GPU, +{host_spill_bytes / 1e9:.2f} GB host) "
@@ -1008,20 +1014,58 @@ def vacate_psi_faces_for_class2(
         yield True
     finally:
         # 3. Restore psi_nmu (consume=True); rebuild psi_mun only for 2× carriers.
-        with timing.section("vacate_F.restore"):
+        # P0-9: When unwinding an active exception (especially OOM/fatal), never
+        # let a secondary ResourceExhaustedError mask the real error!
+        active_exc = sys.exc_info()[1]
+        is_oom_or_fatal = (
+            active_exc is not None
+            and (
+                not isinstance(active_exc, Exception)
+                or isinstance(active_exc, MemoryError)
+                or "RESOURCE_EXHAUSTED" in str(active_exc).upper()
+                or "OUT OF MEMORY" in str(active_exc).upper()
+            )
+        )
+        if is_oom_or_fatal:
             if nmu_spill is not None:
-                restored_nmu = collectives.restore_from_host(nmu_spill, consume=True)
-                jax.block_until_ready(restored_nmu)
-            else:
-                restored_nmu = nmu_ref[0]
-            carrier.psi_nmu = restored_nmu
-            if has_psi_mun:
-                from file_io.restart_bundle import _psi_nmu_to_mun_program
-                rebuilt_mun = _psi_nmu_to_mun_program(mesh_xy, mun_spec)(restored_nmu)
-                jax.block_until_ready(rebuilt_mun)
-                carrier.psi_mun = rebuilt_mun
-            else:
-                carrier.psi_mun = None
+                collectives.release_host_spill(nmu_spill)
+                nmu_spill = None
+            if nmu_ref[0] is not None and carrier.psi_nmu is None:
+                carrier.psi_nmu = nmu_ref[0]
+            if mun_ref[0] is not None and carrier.psi_mun is None:
+                carrier.psi_mun = mun_ref[0]
+        else:
+            try:
+                with timing.section("vacate_F.restore"):
+                    if nmu_spill is not None:
+                        restored_nmu = collectives.restore_from_host(nmu_spill, consume=True)
+                        nmu_spill = None
+                        jax.block_until_ready(restored_nmu)
+                    else:
+                        restored_nmu = nmu_ref[0]
+                    carrier.psi_nmu = restored_nmu
+                    if has_psi_mun:
+                        if (not mun_dropped and mun_ref[0] is not None
+                                and not mun_ref[0].is_deleted()):
+                            carrier.psi_mun = mun_ref[0]
+                        elif restored_nmu is not None and not restored_nmu.is_deleted():
+                            from file_io.restart_bundle import _psi_nmu_to_mun_program
+                            rebuilt_mun = _psi_nmu_to_mun_program(mesh_xy, mun_spec)(restored_nmu)
+                            jax.block_until_ready(rebuilt_mun)
+                            carrier.psi_mun = rebuilt_mun
+                    else:
+                        carrier.psi_mun = None
+            except BaseException as restore_exc:
+                if nmu_spill is not None:
+                    collectives.release_host_spill(nmu_spill)
+                    nmu_spill = None
+                if active_exc is not None:
+                    log.warning(
+                        f"  [vacate_F] suppressed secondary {type(restore_exc).__name__} "
+                        f"during restore while unwinding {type(active_exc).__name__}: {restore_exc}"
+                    )
+                else:
+                    raise
 
 
 # ---------------------------------------------------------------------------
@@ -1684,14 +1728,94 @@ def compute_screening(
     return W_by_role
 
 
-def _q_spill_view(qspill: collectives.QHostSpill, row_indices) -> collectives.QHostSpill:
-    """Zero-copy row-subset view of a :class:`QHostSpill` along axis 0."""
+class _QDiskSpillRowView:
+    """Zero-copy read-only logical row-subset view over a :class:`QDiskSpill`."""
+
+    is_disk_spill: bool = True
+
+    def __init__(self, backing, rows: list[int]) -> None:
+        self._backing = backing
+        self._rows = tuple(int(r) for r in rows)
+        self.shape = (len(self._rows), *tuple(int(s) for s in backing.shape[1:]))
+        self.dtype = np.dtype(backing.dtype)
+        self.sharding = backing.sharding
+        self.local_devices = backing.local_devices
+        self.local_shape = backing.local_shape
+        self.dev_slot_bytes = backing.dev_slot_bytes
+        self.max_stage_bytes = backing.max_stage_bytes
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def size(self) -> int:
+        return int(math.prod(self.shape))
+
+    def _map_q(self, q_idx: int) -> int:
+        return self._rows[int(q_idx)]
+
+    def is_deleted(self) -> bool:
+        return bool(self._backing.is_deleted())
+
+    def get_slot_host(self, q_idx: int, *, agree: bool = True):
+        return self._backing.get_slot_host(self._map_q(q_idx), agree=agree)
+
+    def prefetch(self, q_idx: int) -> None:
+        self._backing.prefetch(self._map_q(q_idx))
+
+    def submit_read_strip(self, q_idx: int, byte_off: int, shape: tuple[int, ...]):
+        return self._backing.submit_read_strip(self._map_q(q_idx), byte_off, shape)
+
+    def finish_read_strip(self, tok, *, agree: bool = True, raise_err: bool = True):
+        return self._backing.finish_read_strip(tok, agree=agree, raise_err=raise_err)
+
+    def check_errors(self, *, agree: bool = True, stage: str = "q_disk_spill") -> None:
+        self._backing.check_errors(agree=agree, stage=stage)
+
+    def flush(self, *, agree: bool = True) -> None:
+        self._backing.flush(agree=agree)
+
+    def release_slot(self, q_idx: int) -> None:
+        del q_idx  # Read-only view does not own backing slots.
+
+    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
+        del suppress_error, agree  # Read-only view does not own backing scratch file.
+
+    def delete(self) -> None:
+        return None
+
+
+def _q_spill_view(qspill, row_indices):
+    """Zero-copy row-subset view of a ``QHostSpill``, ``QDiskSpill``, or ``HostSpill`` along axis 0."""
     rows = [int(r) for r in np.asarray(row_indices).reshape(-1)]
-    return collectives.QHostSpill(
-        shape=(len(rows), *qspill.shape[1:]),
-        dtype=qspill.dtype,
-        sharding=qspill.sharding,
-        q_shards=[qspill.q_shards[r] for r in rows],
+    if isinstance(qspill, collectives.QHostSpill):
+        return collectives.QHostSpill(
+            shape=(len(rows), *qspill.shape[1:]),
+            dtype=qspill.dtype,
+            sharding=qspill.sharding,
+            q_shards=[qspill.q_shards[r] for r in rows],
+        )
+    if isinstance(qspill, _QDiskSpillRowView):
+        return _QDiskSpillRowView(qspill._backing, [qspill._rows[r] for r in rows])
+    if collectives.is_disk_spill(qspill):
+        return _QDiskSpillRowView(qspill, rows)
+    if isinstance(qspill, collectives.HostSpill):
+        if not qspill.shards:
+            raise RuntimeError("_q_spill_view: HostSpill has no shards (already released)")
+        dt = np.dtype(qspill.shards[0][1].dtype)
+        q_shards = [
+            {dev: buf[r : r + 1] for dev, buf in qspill.shards}
+            for r in rows
+        ]
+        return collectives.QHostSpill(
+            shape=(len(rows), *tuple(int(s) for s in qspill.shape[1:])),
+            dtype=dt,
+            sharding=qspill.sharding,
+            q_shards=q_shards,
+        )
+    raise TypeError(
+        f"_q_spill_view expects QHostSpill, QDiskSpill, or HostSpill; got {type(qspill).__name__}"
     )
 
 
@@ -2627,12 +2751,16 @@ def _compute_static_w_host_staged(
                         label=f"{_w} Dyson solve T2 1-q host-staged ({nq_solve} q, mu={_mu}, "
                               f"{'IBZ wedge' if use_ibz_w else 'full BZ'}{_route_suffix})"):
                     import contextlib as _cl
+                    import time as _t_w0
+                    import types as _types
+                    _w0_writer = None
+                    _w0_close_extra_s = [0.0]
+                    _w0_close_t0 = [None]
                     with _cl.ExitStack() as _static_stack:
-                        from file_io.slab_io import SlabIO
+                        from file_io.slab_io import SlabIO, SlabPrefetcher
 
                         _v_pf = None
                         _v_toks: dict[int, object] = {}
-                        _w0_writer = None
                         _use_posix_w0 = bool(direct_w0 is not None and direct_w0.use_posix_pwrite)
                         _pf_min_bytes = (
                             0 if _force_posix_io is True
@@ -2654,56 +2782,139 @@ def _compute_static_w_host_staged(
                         )
                         if direct_w0 is not None:
                             from .gw_output import DirectW0SlabWriter
-                            _w0_sio = _static_stack.enter_context(
-                                SlabIO(direct_w0.path, mode="a", mesh=mesh_xy)
-                            )
+
+                            def _finish_w0_sio_close():
+                                if _w0_close_t0[0] is not None:
+                                    _w0_close_extra_s[0] += max(0.0, _t_w0.perf_counter() - _w0_close_t0[0])
+
                             if _same_file:
-                                # Open V_qmunu prefetcher on the SAME SlabIO handle so SlabIO
-                                # enforces same-file POSIX/PHDF5 consistency structurally.
-                                _v_pf = _static_stack.enter_context(
-                                    _w0_sio.open_prefetch(
+                                _want_posix_same = bool(_use_posix_w0 and _force_posix_io is not False)
+                                _v_probe = None
+                                if _want_posix_same:
+                                    _v_probe = SlabPrefetcher(
+                                        _types.SimpleNamespace(path=disk_v.path, mesh=mesh_xy),
                                         "V_qmunu",
                                         partition_spec=P(None, "x", "y"),
                                         shard_shape=(1, disk_v.n_can, disk_v.n_can),
                                         dtype=disk_v.dtype,
                                         host_avail_bytes=_v_pf_avail,
                                         min_face_bytes=_pf_min_bytes,
-                                        allow_contig=(_force_posix_io is not False),
+                                        allow_contig=True,
+                                        require_committed=True,
                                     )
-                                )
-                                _use_posix_w0 = bool(_use_posix_w0 and _v_pf.is_contig)
-                            _w0_writer = _static_stack.enter_context(
-                                DirectW0SlabWriter(
-                                    direct_w0.path,
-                                    src_shape=tuple(int(s) for s in chi0_host.shape),
-                                    dtype=np.complex128,
-                                    n_rmu_logical=int(meta.n_rmu),
-                                    mesh=mesh_xy,
-                                    mu_basis=direct_w0.basis,
-                                    name="W0_qmunu",
-                                    slab_io=_w0_sio,
-                                    overlap_dyson=bool(
-                                        direct_w0.overlap_dyson
-                                        and (_use_posix_w0 or disk_v is None)
-                                    ),
-                                    use_posix_pwrite=_use_posix_w0,
-                                )
-                            )
-                            if disk_v is not None and not _same_file:
-                                _v_sio = _static_stack.enter_context(
-                                    SlabIO(disk_v.path, mode="r", mesh=mesh_xy)
-                                )
-                                _v_pf = _static_stack.enter_context(
-                                    _v_sio.open_prefetch(
-                                        "V_qmunu",
-                                        partition_spec=P(None, "x", "y"),
-                                        shard_shape=(1, disk_v.n_can, disk_v.n_can),
-                                        dtype=disk_v.dtype,
-                                        host_avail_bytes=_v_pf_avail,
-                                        min_face_bytes=_pf_min_bytes,
-                                        allow_contig=(_force_posix_io is not False),
+                                if _v_probe is not None and _v_probe.is_contig:
+                                    # Pure-POSIX fast path on the same file: ZERO PHDF5 open!
+                                    # Pre-allocate W0_qmunu via open_contig_writer BEFORE _v_probe
+                                    # opens its O_RDONLY fd; LIFO closes _v_probe BEFORE commit.
+                                    _w0_writer = _static_stack.enter_context(
+                                        DirectW0SlabWriter(
+                                            direct_w0.path,
+                                            src_shape=tuple(int(s) for s in chi0_host.shape),
+                                            dtype=np.complex128,
+                                            n_rmu_logical=int(meta.n_rmu),
+                                            mesh=mesh_xy,
+                                            mu_basis=direct_w0.basis,
+                                            name="W0_qmunu",
+                                            slab_io=None,
+                                            overlap_dyson=bool(direct_w0.overlap_dyson),
+                                            use_posix_pwrite=True,
+                                        )
                                     )
-                                )
+                                    _v_pf = _static_stack.enter_context(_v_probe)
+                                else:
+                                    if _v_probe is not None:
+                                        _v_probe.close(suppress_error=True)
+                                    _use_posix_w0 = False
+                                    _static_stack.callback(_finish_w0_sio_close)
+                                    _t_sio_open = _t_w0.perf_counter()
+                                    _w0_sio = _static_stack.enter_context(
+                                        SlabIO(direct_w0.path, mode="a", mesh=mesh_xy)
+                                    )
+                                    _w0_close_extra_s[0] += max(0.0, _t_w0.perf_counter() - _t_sio_open)
+                                    # P0-2: never allow POSIX os.pread alongside PHDF5 H5Dwrite on the same file!
+                                    _v_pf = _static_stack.enter_context(
+                                        _w0_sio.open_prefetch(
+                                            "V_qmunu",
+                                            partition_spec=P(None, "x", "y"),
+                                            shard_shape=(1, disk_v.n_can, disk_v.n_can),
+                                            dtype=disk_v.dtype,
+                                            host_avail_bytes=_v_pf_avail,
+                                            min_face_bytes=_pf_min_bytes,
+                                            allow_contig=False,
+                                        )
+                                    )
+                                    _static_stack.callback(lambda: _w0_close_t0.__setitem__(0, _t_w0.perf_counter()))
+                                    _w0_writer = _static_stack.enter_context(
+                                        DirectW0SlabWriter(
+                                            direct_w0.path,
+                                            src_shape=tuple(int(s) for s in chi0_host.shape),
+                                            dtype=np.complex128,
+                                            n_rmu_logical=int(meta.n_rmu),
+                                            mesh=mesh_xy,
+                                            mu_basis=direct_w0.basis,
+                                            name="W0_qmunu",
+                                            slab_io=_w0_sio,
+                                            overlap_dyson=False,
+                                            use_posix_pwrite=False,
+                                        )
+                                    )
+                            else:
+                                if _use_posix_w0:
+                                    # Pure-POSIX fast path: DirectW0SlabWriter uses SlabIO.open_contig_writer
+                                    # directly without opening an unused PHDF5 handle.
+                                    _w0_writer = _static_stack.enter_context(
+                                        DirectW0SlabWriter(
+                                            direct_w0.path,
+                                            src_shape=tuple(int(s) for s in chi0_host.shape),
+                                            dtype=np.complex128,
+                                            n_rmu_logical=int(meta.n_rmu),
+                                            mesh=mesh_xy,
+                                            mu_basis=direct_w0.basis,
+                                            name="W0_qmunu",
+                                            slab_io=None,
+                                            overlap_dyson=bool(direct_w0.overlap_dyson),
+                                            use_posix_pwrite=True,
+                                        )
+                                    )
+                                else:
+                                    _static_stack.callback(_finish_w0_sio_close)
+                                    _t_sio_open = _t_w0.perf_counter()
+                                    _w0_sio = _static_stack.enter_context(
+                                        SlabIO(direct_w0.path, mode="a", mesh=mesh_xy)
+                                    )
+                                    _w0_close_extra_s[0] += max(0.0, _t_w0.perf_counter() - _t_sio_open)
+                                    _static_stack.callback(lambda: _w0_close_t0.__setitem__(0, _t_w0.perf_counter()))
+                                    _w0_writer = _static_stack.enter_context(
+                                        DirectW0SlabWriter(
+                                            direct_w0.path,
+                                            src_shape=tuple(int(s) for s in chi0_host.shape),
+                                            dtype=np.complex128,
+                                            n_rmu_logical=int(meta.n_rmu),
+                                            mesh=mesh_xy,
+                                            mu_basis=direct_w0.basis,
+                                            name="W0_qmunu",
+                                            slab_io=_w0_sio,
+                                            overlap_dyson=bool(
+                                                direct_w0.overlap_dyson and (disk_v is None)
+                                            ),
+                                            use_posix_pwrite=False,
+                                        )
+                                    )
+                                if disk_v is not None:
+                                    _v_sio = _static_stack.enter_context(
+                                        SlabIO(disk_v.path, mode="r", mesh=mesh_xy)
+                                    )
+                                    _v_pf = _static_stack.enter_context(
+                                        _v_sio.open_prefetch(
+                                            "V_qmunu",
+                                            partition_spec=P(None, "x", "y"),
+                                            shard_shape=(1, disk_v.n_can, disk_v.n_can),
+                                            dtype=disk_v.dtype,
+                                            host_avail_bytes=_v_pf_avail,
+                                            min_face_bytes=_pf_min_bytes,
+                                            allow_contig=(_force_posix_io is not False),
+                                        )
+                                    )
                         elif disk_v is not None:
                             _v_sio = _static_stack.enter_context(
                                 SlabIO(disk_v.path, mode="r", mesh=mesh_xy)
@@ -2913,6 +3124,10 @@ def _compute_static_w_host_staged(
 
             if direct_w0 is not None and direct_w0_state is not None:
                 direct_w0_state["spec"] = direct_w0
+                if _w0_writer is not None:
+                    direct_w0_state["elapsed_s"] = (
+                        float(_w0_writer.elapsed_s) + float(_w0_close_extra_s[0])
+                    )
 
     release_cusolvermp_workspace(mesh_xy)
     return W0_op_host, W0_gamma
@@ -3040,16 +3255,23 @@ def compute_screening_host_staged(
         else 0.0
     )
     _m_live = _qm_live / float(max(1, int(_v_shape_in[0]))) if len(_v_shape_in) == 3 else 0.0
-    disk_v = (
-        _probe_disk_v(tensors_filename, V_op_in, meta, mesh_xy)
-        if (bool(getattr(host_plan, "disk_backed_v", False))
-            and release_v
-            and tensors_filename is not None
-            and _disk_v_restart_allowed(config, tensors_filename))
-        else None
-    )
     from file_io.restart_bundle import is_disk_v_source as _is_disk_v_src
     _v_is_lazy_disk = _is_disk_v_src(V_op_in.values)
+    _disk_v_path = V_op_in.values.path if _v_is_lazy_disk else tensors_filename
+    # P0-4: Always probe disk_v when V_q is ALREADY a lazy DiskVStaticSource
+    # regardless of release_v so Tangential static W0 persistence never
+    # force-materializes 288 GB DiskVStaticSource into Host RAM!
+    disk_v = (
+        _probe_disk_v(_disk_v_path, V_op_in, meta, mesh_xy)
+        if (_disk_v_path is not None
+            and (
+                _v_is_lazy_disk
+                or (bool(getattr(host_plan, "disk_backed_v", False))
+                    and release_v
+                    and _disk_v_restart_allowed(config, _disk_v_path))
+            ))
+        else None
+    )
     if disk_v is not None:
         v_shape_in = tuple(int(s) for s in V_op_in.values.shape)
         v_dtype_in = np.dtype(V_op_in.values.dtype)
@@ -3144,9 +3366,10 @@ def compute_screening_host_staged(
         direct_w0_state: dict = {}
         try:
             if static_req is not None:
+                # P0-4: Allow DirectW0SlabWriter on static_only runs too whenever
+                # host_plan.disk_backed_w0 is enabled and tensors_filename exists!
                 _want_direct_w0 = (
                     host_plan.disk_backed_w0
-                    and probe_req is not None
                     and tensors_filename is not None
                     and _tensors_exist_live
                 )
@@ -3180,7 +3403,13 @@ def compute_screening_host_staged(
         if probe_req is None:
             if chi0_disk_spill is not None:
                 chi0_disk_spill.close(suppress_error=True, agree=False)
-            # COHSEX or static_only: keep W0 in QHostSpill; record live host hold.
+            _direct_spec_static = direct_w0_state.get("spec")
+            if _direct_spec_static is not None and static_req is not None:
+                W_by_role["_w0_flushed_to_disk"] = True
+                W_by_role["_w0_direct_streamed"] = True
+                if "elapsed_s" in direct_w0_state:
+                    W_by_role["_w0_direct_elapsed_s"] = float(direct_w0_state["elapsed_s"])
+            # COHSEX or static_only: keep W0 in QHostSpill (or 0 B direct-streamed); record live host hold.
             if _qm_live > 0.0:
                 record_host_hold(
                     "screening.host_staged",
@@ -3189,7 +3418,7 @@ def compute_screening_host_staged(
                         is_ppm=False,
                         trs_allowed=(_trs_verdict(sym) is not False),
                         disk_backed_v=(disk_v is not None),
-                        disk_backed_w0=False,
+                        disk_backed_w0=(_direct_spec_static is not None),
                         m_bytes=_m_live,
                         release_v=bool(release_v),
                         release_w0=bool(release_w0),
@@ -3217,6 +3446,8 @@ def compute_screening_host_staged(
             disk_w0_n_can = _direct_spec.n_can
             W_by_role["_w0_flushed_to_disk"] = True
             W_by_role["_w0_direct_streamed"] = True
+            if "elapsed_s" in direct_w0_state:
+                W_by_role["_w0_direct_elapsed_s"] = float(direct_w0_state["elapsed_s"])
         elif (host_plan.disk_backed_w0
                 and tensors_filename is not None
                 and _tensors_exist_live
@@ -3362,397 +3593,397 @@ def compute_screening_host_staged(
                 a_odd_host = None
                 disk_pole_store = None
                 chi_probe_in = None
-                if use_disk_poles:
-                    from .mpa.poles import (
-                        DiskPoleStore,
-                        finalize_disk_gn_ppm_fit,
-                        make_disk_pole_scratch_path,
-                    )
-                    _pole_dir = _resolve_disk_pole_scratch_dir(
-                        run_dir=run_dir, tensors_filename=tensors_filename,
-                    )
-                    _elems_pole = int(probe_shape[0]) * int(probe_shape[1]) * int(probe_shape[2])
-                    _bpe_pole = 8 + 16 * (2 if ordered else 1) + 1
-                    _pole_path = make_disk_pole_scratch_path(
-                        _pole_dir,
-                        tag=("hl_ppm" if is_hl else "gn_ppm"),
-                        expected_bytes=_elems_pole * _bpe_pole,
-                    )
-                    _pole_host_avail = None
-                    if _force_posix_io is not False:
-                        try:
-                            from common.gpu_utils import host_bytes_per_process
-                            _pole_host_avail = float(host_bytes_per_process(0.9))
-                        except Exception:
-                            _pole_host_avail = None
-                    disk_pole_store = DiskPoleStore(
-                        _pole_path,
-                        n_p=1,
-                        n_q=int(probe_shape[0]),
-                        n_mu_pad=int(probe_shape[1]),
-                        mesh_xy=mesh_xy,
-                        omega_dtype=np.float64,
-                        ordered=bool(ordered),
-                        has_valid=True,
-                        owned=True,
-                        use_posix=(None if _force_posix_io is None else bool(_force_posix_io)),
-                        host_avail_bytes=_pole_host_avail,
-                    )
-                    disk_pole_store.open_write()
-                    _pole_io_tag = "async POSIX pwrite" if disk_pole_store.posix_write_active else "SlabIO"
-                    log.info(
-                        f"  [screening disk_backed_poles] streaming {model_label} poles directly to "
-                        f"{os.path.basename(_pole_path)} via {_pole_io_tag} (0 B pole Host RAM; "
-                        f"{disk_pole_store.expected_bytes / 1e9:.2f} GB global)"
-                    )
-                else:
-                    Omega_host = collectives.allocate_q_host_spill(
-                        probe_shape, np.float64, nat, preallocate=True)
-                    B_host = collectives.allocate_q_host_spill(
-                        probe_shape, np.complex128, nat, preallocate=True)
-                    valid_host = collectives.allocate_q_host_spill(
-                        probe_shape, bool, nat, preallocate=True)
-                    a_odd_host = (
-                        collectives.allocate_q_host_spill(
+                W_probe_gamma_box: list = [None]
+                hist16_acc_box: list = [None]
+                try:
+                    if use_disk_poles:
+                        from .mpa.poles import (
+                            DiskPoleStore,
+                            finalize_disk_gn_ppm_fit,
+                            make_disk_pole_scratch_path,
+                        )
+                        _pole_dir = _resolve_disk_pole_scratch_dir(
+                            run_dir=run_dir, tensors_filename=tensors_filename,
+                        )
+                        _elems_pole = int(probe_shape[0]) * int(probe_shape[1]) * int(probe_shape[2])
+                        _bpe_pole = 8 + 16 * (2 if ordered else 1) + 1
+                        _pole_path = make_disk_pole_scratch_path(
+                            _pole_dir,
+                            tag=("hl_ppm" if is_hl else "gn_ppm"),
+                            expected_bytes=_elems_pole * _bpe_pole,
+                        )
+                        _pole_host_avail = None
+                        if _force_posix_io is not False:
+                            try:
+                                from common.gpu_utils import host_bytes_per_process
+                                _pole_host_avail = float(host_bytes_per_process(0.9))
+                            except Exception:
+                                _pole_host_avail = None
+                        disk_pole_store = DiskPoleStore(
+                            _pole_path,
+                            n_p=1,
+                            n_q=int(probe_shape[0]),
+                            n_mu_pad=int(probe_shape[1]),
+                            mesh_xy=mesh_xy,
+                            omega_dtype=np.float64,
+                            ordered=bool(ordered),
+                            has_valid=True,
+                            owned=True,
+                            use_posix=(None if _force_posix_io is None else bool(_force_posix_io)),
+                            host_avail_bytes=_pole_host_avail,
+                        )
+                        disk_pole_store.open_write()
+                        _pole_io_tag = "async POSIX pwrite" if disk_pole_store.posix_write_active else "SlabIO"
+                        log.info(
+                            f"  [screening disk_backed_poles] streaming {model_label} poles directly to "
+                            f"{os.path.basename(_pole_path)} via {_pole_io_tag} (0 B pole Host RAM; "
+                            f"{disk_pole_store.expected_bytes / 1e9:.2f} GB global)"
+                        )
+                    else:
+                        Omega_host = collectives.allocate_q_host_spill(
+                            probe_shape, np.float64, nat, preallocate=True)
+                        B_host = collectives.allocate_q_host_spill(
                             probe_shape, np.complex128, nat, preallocate=True)
-                        if ordered else None
+                        valid_host = collectives.allocate_q_host_spill(
+                            probe_shape, bool, nat, preallocate=True)
+                        a_odd_host = (
+                            collectives.allocate_q_host_spill(
+                                probe_shape, np.complex128, nat, preallocate=True)
+                            if ordered else None
+                        )
+
+                    z_probe = complex(probe_req.omega_ry)
+                    fallback_omega = float(config.ppm.fallback_omega)
+                    z_j = collectives.device_put_process_local(np.complex128(z_probe), rep0)
+                    fb_j = collectives.device_put_process_local(np.float64(fallback_omega), rep0)
+                    mu_mask_raw = getattr(meta, "mu_active_mask", None)
+                    mu_mask_dev = (
+                        None if mu_mask_raw is None else
+                        collectives.device_put_process_local(np.asarray(mu_mask_raw, dtype=bool), rep0)
                     )
-
-                z_probe = complex(probe_req.omega_ry)
-                fallback_omega = float(config.ppm.fallback_omega)
-                z_j = collectives.device_put_process_local(np.complex128(z_probe), rep0)
-                fb_j = collectives.device_put_process_local(np.float64(fallback_omega), rep0)
-                mu_mask_raw = getattr(meta, "mu_active_mask", None)
-                mu_mask_dev = (
-                    None if mu_mask_raw is None else
-                    collectives.device_put_process_local(np.asarray(mu_mask_raw, dtype=bool), rep0)
-                )
-                stars_np = (
-                    np.asarray(W0_op_host.star_sizes(), dtype=np.int64)
-                    if on_wedge_fit else np.ones(nq_probe, dtype=np.int64)
-                )
-                stars_dev_list = [
-                    collectives.device_put_process_local_cached(
-                        np.asarray([stars_np[i]], dtype=np.int64), rep0
+                    stars_np = (
+                        np.asarray(W0_op_host.star_sizes(), dtype=np.int64)
+                        if on_wedge_fit else np.ones(nq_probe, dtype=np.int64)
                     )
-                    for i in range(nq_probe)
-                ]
+                    stars_dev_list = [
+                        collectives.device_put_process_local_cached(
+                            np.asarray([stars_np[i]], dtype=np.int64), rep0
+                        )
+                        for i in range(nq_probe)
+                    ]
 
-                if use_ibz_probe:
-                    tables_p, policy_p = wedge_probe
-                    q_irr_frac_p = tables_p["q_irr_frac"]
-                    sym_perm_p, L_table_p = tables_p["sym_perm"], tables_p["L_table"]
-                    q_full_idx_p = np.asarray(jax.device_get(sym.q_irr_full_idx), dtype=np.int64)
-                    n_self_neg_p = int(np.count_nonzero(policy_p.self_negative_q[q_full_idx_p]))
-                    cov_ops_budget_p = max(1, 64 // max(1, n_self_neg_p))
-                else:
-                    tables_p = policy_p = q_full_idx_p = None
-                    cov_ops_budget_p = 64
+                    if use_ibz_probe:
+                        tables_p, policy_p = wedge_probe
+                        q_irr_frac_p = tables_p["q_irr_frac"]
+                        sym_perm_p, L_table_p = tables_p["sym_perm"], tables_p["L_table"]
+                        q_full_idx_p = np.asarray(jax.device_get(sym.q_irr_full_idx), dtype=np.int64)
+                        n_self_neg_p = int(np.count_nonzero(policy_p.self_negative_q[q_full_idx_p]))
+                        cov_ops_budget_p = max(1, 64 // max(1, n_self_neg_p))
+                    else:
+                        tables_p = policy_p = q_full_idx_p = None
+                        cov_ops_budget_p = 64
 
-                # Resolve V_probe_spill BEFORE _on_probe_q so whole-zone V_q restricted to
-                # an IBZ wedge slices full_rows[q] (never raw q) in both Dyson and W - V!
-                V_probe_spill = None
-                probe_v_disk_rows = None
-                if disk_v is not None:
-                    if use_ibz_probe or V_op_host.is_whole_zone():
+                    # Resolve V_probe_spill BEFORE _on_probe_q so whole-zone V_q restricted to
+                    # an IBZ wedge slices full_rows[q] (never raw q) in both Dyson and W - V!
+                    V_probe_spill = None
+                    probe_v_disk_rows = None
+                    if disk_v is not None:
+                        if use_ibz_probe or V_op_host.is_whole_zone():
+                            if use_ibz_probe and not np.array_equal(
+                                    np.asarray(V_op_host.full_rows), np.asarray(wedge_probe[0]["full_rows"])):
+                                if not V_op_host.is_whole_zone():
+                                    raise ValueError(
+                                        "Host-staged probe Dyson: V_q wedge disagrees with W probe wedge"
+                                    )
+                                probe_v_disk_rows = disk_v.parent_disk_rows[
+                                    np.asarray(wedge_probe[0]["full_rows"], dtype=np.int64)
+                                ]
+                            else:
+                                probe_v_disk_rows = disk_v.parent_disk_rows
+                        elif disk_v.full_bz_on_disk:
+                            probe_v_disk_rows = np.arange(nq_probe, dtype=np.int64)
+                    elif use_ibz_probe or V_op_host.is_whole_zone():
                         if use_ibz_probe and not np.array_equal(
                                 np.asarray(V_op_host.full_rows), np.asarray(wedge_probe[0]["full_rows"])):
                             if not V_op_host.is_whole_zone():
                                 raise ValueError(
                                     "Host-staged probe Dyson: V_q wedge disagrees with W probe wedge"
                                 )
-                            probe_v_disk_rows = disk_v.parent_disk_rows[
-                                np.asarray(wedge_probe[0]["full_rows"], dtype=np.int64)
-                            ]
+                            V_probe_spill = _q_spill_view(V_op_host.values, wedge_probe[0]["full_rows"])
                         else:
-                            probe_v_disk_rows = disk_v.parent_disk_rows
-                    elif disk_v.full_bz_on_disk:
-                        probe_v_disk_rows = np.arange(nq_probe, dtype=np.int64)
-                elif use_ibz_probe or V_op_host.is_whole_zone():
-                    if use_ibz_probe and not np.array_equal(
-                            np.asarray(V_op_host.full_rows), np.asarray(wedge_probe[0]["full_rows"])):
-                        if not V_op_host.is_whole_zone():
-                            raise ValueError(
-                                "Host-staged probe Dyson: V_q wedge disagrees with W probe wedge"
-                            )
-                        V_probe_spill = _q_spill_view(V_op_host.values, wedge_probe[0]["full_rows"])
-                    else:
-                        V_probe_spill = V_op_host.values
+                            V_probe_spill = V_op_host.values
 
-                # Can progressively release V_q_host[q] / W0_host[q] when probe accesses rows 1-to-1.
-                can_release_v_per_q = bool(
-                    release_v
-                    and disk_v is None
-                    and (V_probe_spill is V_op_host.values)
-                    and (on_wedge_fit or V_op_host.is_whole_zone())
-                    and int(V_op_host.values.shape[0]) == nq_probe
-                )
-                can_release_w0_per_q = bool(
-                    release_w0 and not disk_w0_active
-                    and (on_wedge_fit or W0_op_host.is_whole_zone())
-                    and int(W0_op_host.values.shape[0]) == nq_probe
-                )
-                prefetch_w0 = (not disk_w0_active) and (on_wedge_fit or W0_op_host.is_whole_zone())
+                    # Can progressively release V_q_host[q] / W0_host[q] when probe accesses rows 1-to-1.
+                    can_release_v_per_q = bool(
+                        release_v
+                        and disk_v is None
+                        and (V_probe_spill is V_op_host.values)
+                        and (on_wedge_fit or V_op_host.is_whole_zone())
+                        and int(V_op_host.values.shape[0]) == nq_probe
+                    )
+                    can_release_w0_per_q = bool(
+                        release_w0 and not disk_w0_active
+                        and (on_wedge_fit or W0_op_host.is_whole_zone())
+                        and int(W0_op_host.values.shape[0]) == nq_probe
+                    )
+                    prefetch_w0 = (not disk_w0_active) and (on_wedge_fit or W0_op_host.is_whole_zone())
 
-                t_fit_start = _t.perf_counter()
-                n_good_tot = 0.0
-                n_modes_tot = 0.0
-                omega_min_raw = float("inf")
-                omega_max_raw = float("-inf")
-                pair_rel_min = float("inf")
-                anti_num_max = 0.0
-                anti_den_max = 0.0
-                W_probe_gamma_box: list = [None]
-                cov_probe_deferred: list = []
-                removed_probe_dev: list = []
-                finite_probe_dev: list = []
-                fit_scalars_dev: list = []
-                anti_stats_dev: list = []
-                herm_probe0_dev: list = [None]
-                want_hist16_gpu = (not is_hl) if _coarsen_extreme_tails is None else bool(_coarsen_extreme_tails)
-                hist16_acc_box: list = [None]
-                hist16_loc_host: np.ndarray | None = None
-                do_sanity_probe = sanity.sanity_enabled()
-                disk_w0_pf_box: list = [None]
-                disk_v_pf_box: list = [None]
-                disk_w0_toks: dict[int, object] = {}
-                disk_v_toks: dict[int, object] = {}
-                probe_writer_box: list = [None]
-                _w0_need_unfold = (not on_wedge_fit) and (not W0_op_host.is_whole_zone())
+                    t_fit_start = _t.perf_counter()
+                    n_good_tot = 0.0
+                    n_modes_tot = 0.0
+                    omega_min_raw = float("inf")
+                    omega_max_raw = float("-inf")
+                    pair_rel_min = float("inf")
+                    anti_num_max = 0.0
+                    anti_den_max = 0.0
+                    cov_probe_deferred: list = []
+                    removed_probe_dev: list = []
+                    finite_probe_dev: list = []
+                    fit_scalars_dev: list = []
+                    anti_stats_dev: list = []
+                    herm_probe0_dev: list = [None]
+                    want_hist16_gpu = (not is_hl) if _coarsen_extreme_tails is None else bool(_coarsen_extreme_tails)
+                    hist16_loc_host: np.ndarray | None = None
+                    do_sanity_probe = sanity.sanity_enabled()
+                    disk_w0_pf_box: list = [None]
+                    disk_v_pf_box: list = [None]
+                    disk_w0_toks: dict[int, object] = {}
+                    disk_v_toks: dict[int, object] = {}
+                    probe_writer_box: list = [None]
+                    _w0_need_unfold = (not on_wedge_fit) and (not W0_op_host.is_whole_zone())
 
-                def _probe_v_disk_row(q: int) -> int:
-                    q_i = int(q)
-                    if probe_v_disk_rows is not None:
-                        return int(probe_v_disk_rows[q_i])
-                    return int(disk_v.parent_disk_rows[int(V_op_host.irr_idx[q_i])])
-
-                def _probe_w0_disk_row(q: int) -> int:
-                    return int(W0_op_host.irr_idx[int(q)]) if _w0_need_unfold else int(q)
-
-                def _read_probe_v_q(q: int):
-                    q_i = int(q)
-                    v_pf = disk_v_pf_box[0]
-                    row_idx = _probe_v_disk_row(q_i)
-                    tok = disk_v_toks.pop(q_i, None)
-                    if tok is None:
-                        tok = v_pf.submit(
-                            (row_idx, 0, 0),
-                            (1, disk_v.n_can, disk_v.n_can),
-                            valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
-                        )
-                    v_sl = v_pf.get(tok)
-                    if q_i + 1 < nq_probe:
-                        disk_v_toks[q_i + 1] = v_pf.submit(
-                            (_probe_v_disk_row(q_i + 1), 0, 0),
-                            (1, disk_v.n_can, disk_v.n_can),
-                            valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
-                        )
-                    if disk_v.basis is not None:
-                        v_pk = disk_v.basis.pack_operator(
-                            v_sl, spec=P(None, "x", "y"), consume=True)
-                        if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
-                            v_sl.delete()
-                        v_sl = v_pk
-                    if probe_v_disk_rows is None:
-                        parent_idx = int(V_op_host.irr_idx[q_i])
-                        v_sl = _unfold_1q_packed_row(
-                            V_op_host, v_sl, q_i, parent_idx, mesh_xy=mesh_xy)
-                    return v_sl
-
-                def _read_w0_q(q: int):
-                    if disk_w0_active:
+                    def _probe_v_disk_row(q: int) -> int:
                         q_i = int(q)
-                        row_idx = _probe_w0_disk_row(q_i)
-                        w0_pf = disk_w0_pf_box[0]
-                        tok = disk_w0_toks.pop(q_i, None)
+                        if probe_v_disk_rows is not None:
+                            return int(probe_v_disk_rows[q_i])
+                        return int(disk_v.parent_disk_rows[int(V_op_host.irr_idx[q_i])])
+
+                    def _probe_w0_disk_row(q: int) -> int:
+                        return int(W0_op_host.irr_idx[int(q)]) if _w0_need_unfold else int(q)
+
+                    def _read_probe_v_q(q: int):
+                        q_i = int(q)
+                        v_pf = disk_v_pf_box[0]
+                        row_idx = _probe_v_disk_row(q_i)
+                        tok = disk_v_toks.pop(q_i, None)
                         if tok is None:
-                            tok = w0_pf.submit(
+                            tok = v_pf.submit(
                                 (row_idx, 0, 0),
-                                (1, disk_w0_n_can, disk_w0_n_can),
-                                valid_shape=(1, int(meta.n_rmu), int(meta.n_rmu)),
+                                (1, disk_v.n_can, disk_v.n_can),
+                                valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
                             )
-                        w0_sl = w0_pf.get(tok)
+                        v_sl = v_pf.get(tok)
                         if q_i + 1 < nq_probe:
-                            disk_w0_toks[q_i + 1] = w0_pf.submit(
-                                (_probe_w0_disk_row(q_i + 1), 0, 0),
-                                (1, disk_w0_n_can, disk_w0_n_can),
-                                valid_shape=(1, int(meta.n_rmu), int(meta.n_rmu)),
+                            disk_v_toks[q_i + 1] = v_pf.submit(
+                                (_probe_v_disk_row(q_i + 1), 0, 0),
+                                (1, disk_v.n_can, disk_v.n_can),
+                                valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
                             )
-                        if disk_w0_basis is not None:
-                            w0_pk = disk_w0_basis.pack_operator(
-                                w0_sl, spec=P(None, "x", "y"), consume=True)
-                            if w0_pk is not w0_sl and isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
-                                w0_sl.delete()
-                            w0_sl = w0_pk
-                        if _w0_need_unfold:
-                            w0_sl = _unfold_1q_packed_row(
-                                W0_op_host, w0_sl, q_i, row_idx, mesh_xy=mesh_xy)
-                        return w0_sl
-                    return _slice_or_unfold_q_host(W0_op_host, q, on_wedge=on_wedge_fit, mesh_xy=mesh_xy)
+                        if disk_v.basis is not None:
+                            v_pk = disk_v.basis.pack_operator(
+                                v_sl, spec=P(None, "x", "y"), consume=True)
+                            if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+                                v_sl.delete()
+                            v_sl = v_pk
+                        if probe_v_disk_rows is None:
+                            parent_idx = int(V_op_host.irr_idx[q_i])
+                            v_sl = _unfold_1q_packed_row(
+                                V_op_host, v_sl, q_i, parent_idx, mesh_xy=mesh_xy)
+                        return v_sl
 
-                def _on_probe_q(q: int, W_probe_q: jax.Array, V_passed: jax.Array | None = None):
-                    W0_q = None
-                    V_c = V_passed
-                    try:
-                        if use_ibz_probe and not ordered:
-                            cov_dev_q, cov_fin_q = policy_p.measure_covariance(
-                                W_probe_q, q_irr_frac=q_irr_frac_p[q:q + 1],
-                                q_irr_full_idx=q_full_idx_p[q:q + 1],
-                                sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm_p,
-                                L_table=L_table_p,
-                                ops_budget=cov_ops_budget_p,
-                                defer_host_sync=True)
-                            cov_probe_deferred.append((cov_dev_q, cov_fin_q))
-                            W_probe_q, rem_dev_q = policy_p.project_fixed_q(
-                                W_probe_q, q_full_idx_p[q:q + 1], donate=True,
-                                defer_host_sync=True)
-                            if rem_dev_q is not None:
-                                removed_probe_dev.append(rem_dev_q)
-
-                        if q == 0:
-                            w0_2d = W_probe_q[0] if ((on_imag and do_sanity_probe) or eager_fold_probe) else None
-                            if on_imag and do_sanity_probe and w0_2d is not None:
-                                herm_probe0_dev[0] = sanity._herm_stats(w0_2d)
-                            _folded_p = (
-                                fold_screening_head_role(
-                                    iteration_head_response, z_probe, w0_2d,
-                                    meta=meta, config=config, mesh=mesh_xy,
+                    def _read_w0_q(q: int):
+                        if disk_w0_active:
+                            q_i = int(q)
+                            row_idx = _probe_w0_disk_row(q_i)
+                            w0_pf = disk_w0_pf_box[0]
+                            tok = disk_w0_toks.pop(q_i, None)
+                            if tok is None:
+                                tok = w0_pf.submit(
+                                    (row_idx, 0, 0),
+                                    (1, disk_w0_n_can, disk_w0_n_can),
+                                    valid_shape=(1, int(meta.n_rmu), int(meta.n_rmu)),
                                 )
-                                if eager_fold_probe else None
-                            )
-                            if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
-                                w0_2d.delete()
-                            if _folded_p is not None:
-                                folded_head_terms["probe"] = _folded_p
-                            else:
-                                W_probe_gamma_box[0] = collectives.spill_to_q_host(
-                                    W_probe_q, delete=False)
-
-                        # Start async H2D for W0_q (1M) and V_c (1M, unless reused from
-                        # Dyson via pass_v_to_callback) AFTER covariance, fixed-q projection,
-                        # and q==0 spill so peak stays <= 3M everywhere, while still hiding
-                        # H2D behind finite and anti-Hermitian checks.
-                        if prefetch_w0:
-                            W0_q = collectives.slice_host_spill(W0_op_host.values, q, q + 1)
-                        if V_c is None and V_probe_spill is not None:
-                            V_c = collectives.slice_host_spill(V_probe_spill, q, q + 1)
-
-                        if do_sanity_probe:
-                            finite_probe_dev.append((
-                                q, int(W_probe_q.size),
-                                sanity.finite_stats_program(
-                                    W_probe_q.shape, W_probe_q.dtype,
-                                    getattr(W_probe_q, "sharding", None),
-                                )(W_probe_q),
-                            ))
-
-                        with timing.section("gn_ppm.fit"):
-                            if ordered:
-                                anti_stats_dev.append(_probe_antihermitian_1q_stats(W_probe_q))
-
-                            if W0_q is None:
-                                W0_q = _read_w0_q(q)
-                            if V_c is None:
-                                V_c = (
-                                    _read_probe_v_q(q) if disk_v is not None else
-                                    _slice_or_unfold_q_host(
-                                        V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
+                            w0_sl = w0_pf.get(tok)
+                            if q_i + 1 < nq_probe:
+                                disk_w0_toks[q_i + 1] = w0_pf.submit(
+                                    (_probe_w0_disk_row(q_i + 1), 0, 0),
+                                    (1, disk_w0_n_can, disk_w0_n_can),
+                                    valid_shape=(1, int(meta.n_rmu), int(meta.n_rmu)),
                                 )
-                            with timing.section("gn_ppm.fit.1q_kernel"):
-                                if want_hist16_gpu:
-                                    (o_q, b_q, g_q, anti_q, ng_q, nm_q,
-                                     omin_q, omax_q, rmin_q, hist16_q) = _gn_ppm_fit_1q_from_w(
-                                        W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
-                                        n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
-                                        return_hist16=True,
+                            if disk_w0_basis is not None:
+                                w0_pk = disk_w0_basis.pack_operator(
+                                    w0_sl, spec=P(None, "x", "y"), consume=True)
+                                if w0_pk is not w0_sl and isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
+                                    w0_sl.delete()
+                                w0_sl = w0_pk
+                            if _w0_need_unfold:
+                                w0_sl = _unfold_1q_packed_row(
+                                    W0_op_host, w0_sl, q_i, row_idx, mesh_xy=mesh_xy)
+                            return w0_sl
+                        return _slice_or_unfold_q_host(W0_op_host, q, on_wedge=on_wedge_fit, mesh_xy=mesh_xy)
+
+                    def _on_probe_q(q: int, W_probe_q: jax.Array, V_passed: jax.Array | None = None):
+                        W0_q = None
+                        V_c = V_passed
+                        try:
+                            if use_ibz_probe and not ordered:
+                                cov_dev_q, cov_fin_q = policy_p.measure_covariance(
+                                    W_probe_q, q_irr_frac=q_irr_frac_p[q:q + 1],
+                                    q_irr_full_idx=q_full_idx_p[q:q + 1],
+                                    sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm_p,
+                                    L_table=L_table_p,
+                                    ops_budget=cov_ops_budget_p,
+                                    defer_host_sync=True)
+                                cov_probe_deferred.append((cov_dev_q, cov_fin_q))
+                                W_probe_q, rem_dev_q = policy_p.project_fixed_q(
+                                    W_probe_q, q_full_idx_p[q:q + 1], donate=True,
+                                    defer_host_sync=True)
+                                if rem_dev_q is not None:
+                                    removed_probe_dev.append(rem_dev_q)
+
+                            if q == 0:
+                                w0_2d = W_probe_q[0] if ((on_imag and do_sanity_probe) or eager_fold_probe) else None
+                                if on_imag and do_sanity_probe and w0_2d is not None:
+                                    herm_probe0_dev[0] = sanity._herm_stats(w0_2d)
+                                _folded_p = (
+                                    fold_screening_head_role(
+                                        iteration_head_response, z_probe, w0_2d,
+                                        meta=meta, config=config, mesh=mesh_xy,
                                     )
-                                    try:
-                                        if hist16_acc_box[0] is None:
-                                            hist16_acc_box[0] = _scale_hist16_int64(hist16_q, stars_dev_list[q])
-                                        else:
-                                            hist16_acc_box[0] = _accumulate_hist16_int64(
-                                                hist16_acc_box[0], hist16_q, stars_dev_list[q],
-                                            )
-                                    finally:
-                                        if isinstance(hist16_q, jax.Array) and not hist16_q.is_deleted():
-                                            hist16_q.delete()
+                                    if eager_fold_probe else None
+                                )
+                                if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
+                                    w0_2d.delete()
+                                if _folded_p is not None:
+                                    folded_head_terms["probe"] = _folded_p
                                 else:
-                                    (o_q, b_q, g_q, anti_q, ng_q, nm_q,
-                                     omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
-                                        W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
-                                        n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                                    W_probe_gamma_box[0] = collectives.spill_to_q_host(
+                                        W_probe_q, delete=False)
+
+                            # Start async H2D for W0_q (1M) and V_c (1M, unless reused from
+                            # Dyson via pass_v_to_callback) AFTER covariance, fixed-q projection,
+                            # and q==0 spill so peak stays <= 3M everywhere, while still hiding
+                            # H2D behind finite and anti-Hermitian checks.
+                            if prefetch_w0:
+                                W0_q = collectives.slice_host_spill(W0_op_host.values, q, q + 1)
+                            if V_c is None and V_probe_spill is not None:
+                                V_c = collectives.slice_host_spill(V_probe_spill, q, q + 1)
+
+                            if do_sanity_probe:
+                                finite_probe_dev.append((
+                                    q, int(W_probe_q.size),
+                                    sanity.finite_stats_program(
+                                        W_probe_q.shape, W_probe_q.dtype,
+                                        getattr(W_probe_q, "sharding", None),
+                                    )(W_probe_q),
+                                ))
+
+                            with timing.section("gn_ppm.fit"):
+                                if ordered:
+                                    anti_stats_dev.append(_probe_antihermitian_1q_stats(W_probe_q))
+
+                                if W0_q is None:
+                                    W0_q = _read_w0_q(q)
+                                if V_c is None:
+                                    V_c = (
+                                        _read_probe_v_q(q) if disk_v is not None else
+                                        _slice_or_unfold_q_host(
+                                            V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
                                     )
+                                with timing.section("gn_ppm.fit.1q_kernel"):
+                                    if want_hist16_gpu:
+                                        (o_q, b_q, g_q, anti_q, ng_q, nm_q,
+                                         omin_q, omax_q, rmin_q, hist16_q) = _gn_ppm_fit_1q_from_w(
+                                            W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
+                                            n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                                            return_hist16=True,
+                                        )
+                                        try:
+                                            if hist16_acc_box[0] is None:
+                                                hist16_acc_box[0] = _scale_hist16_int64(hist16_q, stars_dev_list[q])
+                                            else:
+                                                hist16_acc_box[0] = _accumulate_hist16_int64(
+                                                    hist16_acc_box[0], hist16_q, stars_dev_list[q],
+                                                )
+                                        finally:
+                                            if isinstance(hist16_q, jax.Array) and not hist16_q.is_deleted():
+                                                hist16_q.delete()
+                                    else:
+                                        (o_q, b_q, g_q, anti_q, ng_q, nm_q,
+                                         omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
+                                            W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
+                                            n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                                        )
+                                if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
+                                    W0_q.delete()
+                                W0_q = None
+                                if isinstance(V_c, jax.Array) and not V_c.is_deleted():
+                                    V_c.delete()
+                                V_c = None
+
+                                if can_release_v_per_q:
+                                    collectives.release_q_slice(V_op_host.values, q, q + 1)
+                                if can_release_w0_per_q:
+                                    collectives.release_q_slice(W0_op_host.values, q, q + 1)
+
+                                fit_scalars_dev.append((ng_q, nm_q, omin_q, omax_q, rmin_q))
+
+                                with timing.section("gn_ppm.fit.1q_d2h"):
+                                    if disk_pole_store is not None:
+                                        disk_pole_store.write_1q(
+                                            q,
+                                            o_q,
+                                            b_q,
+                                            g_q,
+                                            (anti_q if ordered else None),
+                                            delete=True,
+                                        )
+                                    else:
+                                        _submit_probe_1q_pole_writes(
+                                            probe_writer_box[0],
+                                            q,
+                                            Omega_host=Omega_host,
+                                            B_host=B_host,
+                                            valid_host=valid_host,
+                                            a_odd_host=a_odd_host,
+                                            o_q=o_q,
+                                            b_q=b_q,
+                                            g_q=g_q,
+                                            anti_q=anti_q,
+                                            ordered=ordered,
+                                        )
+                        except BaseException:
                             if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
                                 W0_q.delete()
-                            W0_q = None
                             if isinstance(V_c, jax.Array) and not V_c.is_deleted():
                                 V_c.delete()
-                            V_c = None
+                            raise
+                        return None
 
-                            if can_release_v_per_q:
-                                collectives.release_q_slice(V_op_host.values, q, q + 1)
-                            if can_release_w0_per_q:
-                                collectives.release_q_slice(W0_op_host.values, q, q + 1)
+                    batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
+                    if collectives.is_host_spill(chi0_probe):
+                        chi_probe_in = chi0_probe
+                    elif chi0_disk_spill is not None:
+                        with timing.section("chi.spill_to_host"):
+                            chi0_disk_spill.reset_for_reuse(
+                                tuple(int(s) for s in chi0_probe.shape),
+                                np.dtype(chi0_probe.dtype),
+                                nat,
+                            )
+                            collectives.write_q_host_slice(chi0_disk_spill, 0, chi0_probe, delete=True)
+                            chi0_disk_spill.flush(agree=True)
+                            chi_probe_in = chi0_disk_spill
+                    else:
+                        with timing.section("chi.spill_to_host"):
+                            chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
+                    chi0_probe = None
 
-                            fit_scalars_dev.append((ng_q, nm_q, omin_q, omax_q, rmin_q))
-
-                            with timing.section("gn_ppm.fit.1q_d2h"):
-                                if disk_pole_store is not None:
-                                    disk_pole_store.write_1q(
-                                        q,
-                                        o_q,
-                                        b_q,
-                                        g_q,
-                                        (anti_q if ordered else None),
-                                        delete=True,
-                                    )
-                                else:
-                                    _submit_probe_1q_pole_writes(
-                                        probe_writer_box[0],
-                                        q,
-                                        Omega_host=Omega_host,
-                                        B_host=B_host,
-                                        valid_host=valid_host,
-                                        a_odd_host=a_odd_host,
-                                        o_q=o_q,
-                                        b_q=b_q,
-                                        g_q=g_q,
-                                        anti_q=anti_q,
-                                        ordered=ordered,
-                                    )
-                    except BaseException:
-                        if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
-                            W0_q.delete()
-                        if isinstance(V_c, jax.Array) and not V_c.is_deleted():
-                            V_c.delete()
-                        raise
-                    return None
-
-                batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
-                if collectives.is_host_spill(chi0_probe):
-                    chi_probe_in = chi0_probe
-                elif chi0_disk_spill is not None:
-                    with timing.section("chi.spill_to_host"):
-                        chi0_disk_spill.reset_for_reuse(
-                            tuple(int(s) for s in chi0_probe.shape),
-                            np.dtype(chi0_probe.dtype),
-                            nat,
-                        )
-                        collectives.write_q_host_slice(chi0_disk_spill, 0, chi0_probe, delete=True)
-                        chi0_disk_spill.flush(agree=True)
-                        chi_probe_in = chi0_disk_spill
-                else:
-                    with timing.section("chi.spill_to_host"):
-                        chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
-                del chi0_probe
-
-                probe_progress_title = (
-                    f"probe Dyson + {model_label} fit (1-q disk-poles)"
-                    if use_disk_poles else
-                    f"probe Dyson + {model_label} fit (1-q host-staged)"
-                )
-                import contextlib as _cl
-                try:
+                    probe_progress_title = (
+                        f"probe Dyson + {model_label} fit (1-q disk-poles)"
+                        if use_disk_poles else
+                        f"probe Dyson + {model_label} fit (1-q host-staged)"
+                    )
+                    import contextlib as _cl
                     with _cl.ExitStack() as _w0_stack:
                         _probe_pf_min = (
                             0 if _force_posix_io is True
@@ -3965,6 +4196,8 @@ def compute_screening_host_staged(
                         hist16_acc_box[0] = None
                     if chi_probe_in is not None:
                         collectives.release_host_spill(chi_probe_in)
+                    if chi0_probe is not None and chi0_probe is not chi_probe_in:
+                        collectives.release_host_spill(chi0_probe)
                     for _sp in (Omega_host, B_host, valid_host, a_odd_host):
                         if _sp is not None:
                             collectives.release_host_spill(_sp)
@@ -4688,6 +4921,8 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
         else (W_by_role.get("_tensors_filename") if isinstance(W_by_role, dict) else None)
     )
     if static_solve_inputs is not None and not bool(getattr(config, "bispinor", False)):
+        _direct_w0_out: dict = {}
+
         def solve():
             log.info("  W0 for BSE: static Dyson solve at omega = 0 "
                      "(+1 chi0 build and Dyson solve); srlr channels and "
@@ -4699,8 +4934,10 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
                 head_resolver=head_source,
                 quadrature=(s.pop("quad"), s.pop("e_ref")),
                 host_staging_plan=eff_plan, tensors_filename=eff_tensors,
+                allow_direct_w0=True, direct_w0_out=_direct_w0_out,
                 print_fn=print_fn, **s)
 
+        solve._direct_w0_state = _direct_w0_out
         return solve
     handle = W_by_role["tangential"]
 

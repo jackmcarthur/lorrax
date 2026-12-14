@@ -565,11 +565,18 @@ class DirectW0SlabWriter:
         self._has_pending_write: bool = False
         self._written_count: int = 0
         self._logged: bool = False
+        self._failed: bool = False
+        self._write_elapsed_s: float = 0.0
+
+    @property
+    def elapsed_s(self) -> float:
+        """Accumulated wall seconds spent opening, writing, draining, and closing W0."""
+        return float(self._write_elapsed_s)
 
     @property
     def d2h_done_on_submit(self) -> bool:
         """True when ``SlabIO`` async contiguous write completes D2H before returning."""
-        return bool(self._io is not None and self._io.d2h_done_on_submit)
+        return bool(self._io is not None and getattr(self._io, "d2h_done_on_submit", False))
 
     @property
     def canonical_mu(self) -> int:
@@ -593,6 +600,7 @@ class DirectW0SlabWriter:
         from file_io.slab_io import SlabIO
 
         self._t0 = time.time()
+        _t_enter = time.perf_counter()
         create_attrs = (
             {**self._shape_attrs, "W0_ready": False}
             if self._name == "W0_qmunu"
@@ -608,6 +616,7 @@ class DirectW0SlabWriter:
                 commit_on_close=True,
             )
             self._io = io
+            self._write_elapsed_s += max(0.0, time.perf_counter() - _t_enter)
             return self
         io = (
             SlabIO(self._filename, mode="a", mesh=self._mesh)
@@ -616,12 +625,13 @@ class DirectW0SlabWriter:
         )
         self._io = io
         try:
+            create_kw = {"early_alloc": True} if self._use_posix_pwrite else {}
             io.create_dataset(
                 self._name,
                 shape=self._shape,
                 dtype=self._dtype,
                 attrs=create_attrs,
-                early_alloc=self._use_posix_pwrite,
+                **create_kw,
             )
             if self._use_posix_pwrite:
                 io.prepare_contig_write((self._name,))
@@ -630,17 +640,23 @@ class DirectW0SlabWriter:
             if self._owns_io:
                 io.__exit__(*sys.exc_info())
             raise
+        self._write_elapsed_s += max(0.0, time.perf_counter() - _t_enter)
         return self
 
     def _drain_pending_slab(self) -> None:
+        import time
         import jax
         from common import timing
 
-        if self._io is not None and self._io.d2h_done_on_submit:
+        if self.d2h_done_on_submit:
             if self._has_pending_write:
                 self._has_pending_write = False
-                with timing.section("persist_w0.write_slab_sync"):
-                    self._io.flush_contig()
+                _t_d = time.perf_counter()
+                try:
+                    with timing.section("persist_w0.write_slab_sync"):
+                        self._io.flush_contig()
+                finally:
+                    self._write_elapsed_s += max(0.0, time.perf_counter() - _t_d)
             return
 
         slab = self._pending_slab
@@ -651,8 +667,12 @@ class DirectW0SlabWriter:
         self._has_pending_write = False
         try:
             if had_write and self._io is not None:
-                with timing.section("persist_w0.write_slab_sync"):
-                    self._io.sync_writes()
+                _t_d = time.perf_counter()
+                try:
+                    with timing.section("persist_w0.write_slab_sync"):
+                        self._io.sync_writes()
+                finally:
+                    self._write_elapsed_s += max(0.0, time.perf_counter() - _t_d)
         finally:
             if slab is not None and isinstance(slab, jax.Array) and not slab.is_deleted():
                 slab.delete()
@@ -671,6 +691,7 @@ class DirectW0SlabWriter:
         flush_prior: bool = True,
     ) -> None:
         """Stream device slice ``arr`` at leading offset ``q0`` directly into ``SlabIO``."""
+        import time
         import jax
         from common import timing
         from runtime.padding import authenticate_axis
@@ -680,13 +701,14 @@ class DirectW0SlabWriter:
             raise RuntimeError(
                 f"DirectW0SlabWriter({self._name!r}): submit called outside context manager"
             )
-        if self._io.d2h_done_on_submit:
+        if self.d2h_done_on_submit:
             if flush_prior or self._has_pending_write:
                 self._drain_pending_slab()
             q_i = int(q0)
             w = int(arr.shape[0])
             slab = arr
             owns_slab = bool(delete)
+            _t_sub = time.perf_counter()
             try:
                 with timing.section("persist_w0.write_slab_q"):
                     if self._basis is not None:
@@ -718,11 +740,14 @@ class DirectW0SlabWriter:
                     self._written_count += w
                     self._has_pending_write = eff_overlap
             except BaseException:
+                self._failed = True
                 if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
                     slab.delete()
                 if delete and slab is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
                     arr.delete()
                 raise
+            finally:
+                self._write_elapsed_s += max(0.0, time.perf_counter() - _t_sub)
             return
         # Always finish and free the previous slab BEFORE unpacking/submitting the
         # next one so at most one slab is live in flight and unpack_operator never
@@ -736,6 +761,7 @@ class DirectW0SlabWriter:
         owns_slab = bool(delete)
         did_sync = False
         new_strips: list = []
+        _t_sub = time.perf_counter()
         try:
             with timing.section("persist_w0.write_slab_q"):
                 if self._basis is not None:
@@ -759,11 +785,9 @@ class DirectW0SlabWriter:
                 else:
                     self._io.write_slab(self._name, slab, offset=(q_i, 0, 0))
         except BaseException:
-            # Drain any partially enqueued write before releasing device buffers.
-            try:
-                self._io.sync_writes()
-            except BaseException as drain_exc:
-                log.debug("drain sync_writes ignored during error cleanup: %s", drain_exc)
+            # NEVER call collective self._io.sync_writes() inside a 1-rank except
+            # handler (MPI deadlock hazard); mark failed and let __exit__ run agreed teardown.
+            self._failed = True
             for st in new_strips:
                 if isinstance(st, jax.Array) and not st.is_deleted():
                     st.delete()
@@ -772,6 +796,8 @@ class DirectW0SlabWriter:
             if delete and slab is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
                 arr.delete()
             raise
+        finally:
+            self._write_elapsed_s += max(0.0, time.perf_counter() - _t_sub)
 
         self._written_count += w
         is_async = (not did_sync) and int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
@@ -801,15 +827,31 @@ class DirectW0SlabWriter:
             self._drain_pending_slab()
 
     def discard(self) -> None:
-        """Exception-safe teardown: ALWAYS drain pending writes before deleting GPU buffers."""
+        """Exception-safe teardown: drain safely unless submit already marked failed."""
+        if self._failed:
+            if self.d2h_done_on_submit:
+                self._drain_pending_slab()
+            return
         self._drain_pending_slab()
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         import time
+        import jax
         from file_io.tagged_arrays import _log_restart_write
 
+        deferred_slab = None
+        deferred_strips: list = []
         try:
-            self._drain_pending_slab()
+            if not self._failed:
+                self._drain_pending_slab()
+            elif self.d2h_done_on_submit:
+                self._drain_pending_slab()
+            else:
+                deferred_slab = self._pending_slab
+                deferred_strips = list(self._pending_strips)
+                self._pending_slab = None
+                self._pending_strips.clear()
+                self._has_pending_write = False
             if exc_type is None and self._written_count >= self._nq and not self._logged:
                 self._logged = True
                 _log_restart_write(
@@ -819,12 +861,21 @@ class DirectW0SlabWriter:
             if self._owns_io and self._io is not None:
                 io = self._io
                 self._io = None
-                if exc_type is not None:
-                    io.__exit__(exc_type, exc, tb)
-                else:
-                    io.close()
+                _t_close = time.perf_counter()
+                try:
+                    if exc_type is not None:
+                        io.__exit__(exc_type, exc, tb)
+                    else:
+                        io.close()
+                finally:
+                    self._write_elapsed_s += max(0.0, time.perf_counter() - _t_close)
             else:
                 self._io = None
+            if deferred_slab is not None and isinstance(deferred_slab, jax.Array) and not deferred_slab.is_deleted():
+                deferred_slab.delete()
+            for st in deferred_strips:
+                if isinstance(st, jax.Array) and not st.is_deleted():
+                    st.delete()
         return False
 
 
@@ -1391,6 +1442,7 @@ def persist_w0_and_head(
     photon_response=None,
     head_wings=None,
     w0_already_written: bool = False,
+    direct_w0_elapsed_s: float = 0.0,
     stamp_route: bool = False,
     print_fn=print,
 ) -> bool:
@@ -1483,7 +1535,11 @@ def persist_w0_and_head(
     _t_persist_w0 = _time.perf_counter()
     produced_head = None
     if callable(W_q):
-        W_q = W_q()
+        _w_fn = W_q
+        W_q = _w_fn()
+        _fn_direct = getattr(_w_fn, "_direct_w0_state", None)
+        if isinstance(_fn_direct, dict) and _fn_direct.get("written"):
+            w0_already_written = True
         if isinstance(W_q, tuple):
             # (W0, its ω = 0 head) from one static solve: the head is stored.
             W_q, produced_head = W_q
@@ -1561,8 +1617,6 @@ def persist_w0_and_head(
     # probe or unsupported dynamic grid must not leave a new W body paired
     # with stale head datasets in an otherwise valid restart file.
     from common import timing as _tmg
-    import time as _time
-    _t_persist_w0 = _time.perf_counter()
     if head_static is None:
         with _tmg.section("persist_w0.head_static"):
             head_static = head_source.at(0.0 + 0.0j)
@@ -1691,6 +1745,55 @@ def persist_w0_and_head(
     need_slab_io = (not w0_already_written) or (_lr is not None and not _lr_inline_rank0)
 
     if need_slab_io:
+        if _lr is not None:
+            # P0-10: match the _lr_inline_rank0=True overwrite contract — if an existing
+            # restart file holds W0_lr/Ft with a mismatched shape/dtype, drop W0_lr
+            # cleanly before SlabIO(mode="a") opens so create_dataset("W0_lr/Ft") never crashes.
+            from file_io.commit_state import open_h5_settled, rank0_read_payload, set_commit_state
+            from file_io.tagged_arrays import LR_CHANNELS_GROUP
+
+            _ft_in = _lr.get("Ft")
+            _want_lr_shape = (
+                tuple(int(s) for s in _ft_in.shape[:-1]) + (int(_lr["n_rmu_logical"]),)
+                if (_ft_in is not None and hasattr(_ft_in, "shape") and len(_ft_in.shape) == 3)
+                else None
+            )
+            _want_lr_dtype = np.dtype(_ft_in.dtype) if _ft_in is not None else None
+
+            def _check_lr_mismatch() -> bool:
+                with open_h5_settled(tensors_filename, "r") as f:
+                    if LR_CHANNELS_GROUP not in f:
+                        return False
+                    ft_path = f"{LR_CHANNELS_GROUP}/Ft"
+                    if ft_path not in f:
+                        return True
+                    ds = f[ft_path]
+                    if _want_lr_shape is not None and tuple(int(s) for s in ds.shape) != _want_lr_shape:
+                        return True
+                    if _want_lr_dtype is not None and np.dtype(ds.dtype) != _want_lr_dtype:
+                        return True
+                    return False
+
+            if rank0_read_payload(
+                tensors_filename,
+                stage="persist_w0.check_lr_shape",
+                read=_check_lr_mismatch,
+                mesh=mesh_xy,
+            ):
+                from common.collectives import rank0_transaction
+
+                def _drop_mismatched_lr() -> None:
+                    with open_h5_settled(tensors_filename, "a") as f:
+                        set_commit_state(f, False)
+                        if LR_CHANNELS_GROUP in f:
+                            del f[LR_CHANNELS_GROUP]
+                        set_commit_state(f, True)
+
+                rank0_transaction(
+                    tensors_filename,
+                    stage="persist_w0.reset_lr",
+                    write=_drop_mismatched_lr,
+                )
         from file_io.slab_io import SlabIO
         io = SlabIO(tensors_filename, mode="a", mesh=mesh_xy)
         _io_closed = False
@@ -1848,7 +1951,7 @@ def persist_w0_and_head(
         os.path.abspath(tensors_filename),
         verb="Updated",
         note="appended W0_qmunu, W0_lr" if _lr is not None else "appended W0_qmunu",
-        elapsed_s=_time.perf_counter() - _t_persist_w0,
+        elapsed_s=(_time.perf_counter() - _t_persist_w0) + max(0.0, float(direct_w0_elapsed_s)),
         dims=_w0_dims,
     )
     return True
