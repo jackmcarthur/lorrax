@@ -40,8 +40,8 @@ _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
     "h5py", "np", "jax", "jnp", "NamedSharding", "P",
     "barrier", "device_put_process_local", "gather_to_host",
-    "process_rank", "put_local_device_shards", "rank0_transaction",
-    "open_h5_settled", "rank0_read_payload", "set_commit_state",
+    "process_count", "process_rank", "put_local_device_shards", "rank0_transaction",
+    "open_h5_settled", "prestripe_new_file", "rank0_read_payload", "set_commit_state",
     "_psi_nmu_to_mun_program", "read_downfold_geometry",
     "read_downfold_provenance", "read_interaction_orbits",
     "read_lr_channels_meta", "read_lr_channels_q_slice",
@@ -59,8 +59,8 @@ if TYPE_CHECKING:
     _LAZY: Any = None
     h5py = np = jax = jnp = NamedSharding = P = _LAZY
     barrier = device_put_process_local = gather_to_host = _LAZY
-    process_rank = put_local_device_shards = rank0_transaction = _LAZY
-    open_h5_settled = rank0_read_payload = set_commit_state = _LAZY
+    process_count = process_rank = put_local_device_shards = rank0_transaction = _LAZY
+    open_h5_settled = prestripe_new_file = rank0_read_payload = set_commit_state = _LAZY
     _psi_nmu_to_mun_program = read_downfold_geometry = _LAZY
     read_downfold_provenance = read_interaction_orbits = _LAZY
     read_lr_channels_meta = read_lr_channels_q_slice = _LAZY
@@ -87,11 +87,17 @@ def _load_deps() -> None:
         barrier,
         device_put_process_local,
         gather_to_host,
+        process_count,
         process_rank,
         put_local_device_shards,
         rank0_transaction,
     )
-    from file_io.commit_state import open_h5_settled, rank0_read_payload, set_commit_state
+    from file_io.commit_state import (
+        open_h5_settled,
+        prestripe_new_file,
+        rank0_read_payload,
+        set_commit_state,
+    )
     from file_io.restart_bundle import (
         _psi_nmu_to_mun_program,
         read_downfold_geometry,
@@ -388,7 +394,7 @@ def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
     return contract, g0_slice
 
 
-_ZETA_G_CHUNK_BYTES = 1024 * 1024 * 1024
+_ZETA_G_CHUNK_BYTES = 512 * 1024 * 1024
 
 
 def _stream_transport_zeta_1q(
@@ -847,9 +853,20 @@ def _cached_wfn_window(
         dev: np.empty((nk_raw, nb_cache, ns, ngk_loc), dtype=np.complex128)
         for dev in local_devs
     }
+    from common.collectives import PINNED_BURST_FLUSH_BYTES
+
+    d2h_cap = max(1, int(PINNED_BURST_FLUSH_BYTES))
     bytes_per_band = max(1, nk_raw * ns * ngk_loc * 16)
-    max_bands = max(p_size, (512 << 20) // bytes_per_band)
+    max_bands = max(p_size, d2h_cap // bytes_per_band)
     chunk_b = min(nb_cache, max(p_size, (max_bands // p_size) * p_size))
+    # Match _serve_ibz: chunk over k whenever the populate transfer would exceed
+    # PINNED_BURST_FLUSH_BYTES (512 MiB) on nk_raw * chunk_b * ns * ngk_pad * 16.
+    if nk_raw > 1 and (nk_raw * chunk_b * ns * ngk_pad * 16) > d2h_cap:
+        chunk_b = min(nb_cache, p_size)
+        bytes_per_k_chunk = max(1, chunk_b * ns * ngk_pad * 16)
+        k_step = max(1, d2h_cap // bytes_per_k_chunk)
+    else:
+        k_step = nk_raw
 
     b2g = _band_to_g_sharded(mesh_xy, ngk_pad)
     g2b = _g_to_band_sharded(mesh_xy, ngkmax)
@@ -861,16 +878,32 @@ def _cached_wfn_window(
         ):
             for lo in range(cache_lo, cache_hi, chunk_b):
                 hi = min(lo + chunk_b, cache_hi)
-                psi_b = orig_load(
-                    bands=(lo, hi), k="ibz", sharding=band_spec, bispinor=False,
-                )
-                psi_g = b2g(psi_b)
-                psi_b.delete()
-                for sh in psi_g.addressable_shards:
-                    host_shards[sh.device][:, lo - cache_lo:hi - cache_lo, :, :] = (
-                        np.asarray(sh.data)[:, :hi - lo, :, :]
+                if k_step >= nk_raw:
+                    k_batches = [(0, nk_raw, "ibz")]
+                else:
+                    k_batches = [
+                        (
+                            k0,
+                            min(k0 + k_step, nk_raw),
+                            IBZRows(np.arange(k0, min(k0 + k_step, nk_raw), dtype=np.int64)),
+                        )
+                        for k0 in range(0, nk_raw, k_step)
+                    ]
+                for k0, k1, k_arg in k_batches:
+                    psi_b = orig_load(
+                        bands=(lo, hi), k=k_arg, sharding=band_spec, bispinor=False,
                     )
-                psi_g.delete()
+                    try:
+                        psi_g = b2g(psi_b)
+                    finally:
+                        psi_b.delete()
+                    try:
+                        for sh in psi_g.addressable_shards:
+                            host_shards[sh.device][k0:k1, lo - cache_lo:hi - cache_lo, :, :] = (
+                                np.asarray(sh.data)[:, :hi - lo, :, :]
+                            )
+                    finally:
+                        psi_g.delete()
         log.info(
             f"  [downfold/wfn-cache] cached bands [{cache_lo}:{cache_hi}) "
             f"({nb_cache} bands x {nk_raw} IBZ k, {cache_bytes / 1e9:.2f} GB/proc, "
@@ -1208,70 +1241,75 @@ def stage_bse_deck(
     """
     _load_deps()
     out_deck = os.path.join(os.path.abspath(output_restart), "bse.in")
-    if process_rank() != 0:
-        barrier("downfold.stage_bse_deck")
-        return out_deck
-
     parent_abs = os.path.abspath(parent_input_file)
     parent_dir = os.path.dirname(parent_abs)
-    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    with open(parent_abs, "r", encoding="utf-8") as fh:
-        cp.read_string(fh.read())
 
-    section = "cohsex" if cp.has_section("cohsex") else (cp.sections()[0] if cp.sections() else "cohsex")
-    if not cp.has_section(section):
-        cp.add_section(section)
+    # Resolve implicit parent defaults symmetrically on ALL ranks BEFORE the
+    # rank-0 transaction so agreed_path_exists never runs asymmetrically on rank 0.
+    from file_io.commit_state import agreed_path_exists
+    default_parent_present = {
+        fname: agreed_path_exists(os.path.join(parent_dir, fname), is_file=True)
+        for _, fname in _DEFAULT_PARENT_FILES
+    }
 
-    items = dict(cp.items(section))
-    resolved: dict[str, str] = {}
-    for k, v in items.items():
-        kl = k.lower()
-        val = v.strip()
-        if kl == "centroids_file":
-            resolved[kl] = os.path.abspath(child_centroids_file) if child_centroids_file else val
-        elif kl in _DECK_PATH_KEYS and val:
-            if not os.path.isabs(val):
-                resolved[kl] = os.path.normpath(os.path.join(parent_dir, val))
+    def _stage_deck_rank0() -> None:
+        cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        with open(parent_abs, "r", encoding="utf-8") as fh:
+            cp.read_string(fh.read())
+
+        section = "cohsex" if cp.has_section("cohsex") else (cp.sections()[0] if cp.sections() else "cohsex")
+        if not cp.has_section(section):
+            cp.add_section(section)
+
+        items = dict(cp.items(section))
+        resolved: dict[str, str] = {}
+        for k, v in items.items():
+            kl = k.lower()
+            val = v.strip()
+            if kl == "centroids_file":
+                resolved[kl] = os.path.abspath(child_centroids_file) if child_centroids_file else val
+            elif kl in _DECK_PATH_KEYS and val:
+                if not os.path.isabs(val):
+                    resolved[kl] = os.path.normpath(os.path.join(parent_dir, val))
+                else:
+                    resolved[kl] = val
             else:
                 resolved[kl] = val
-        else:
-            resolved[kl] = val
 
-    if child_centroids_file:
-        resolved["centroids_file"] = os.path.abspath(child_centroids_file)
+        if child_centroids_file:
+            resolved["centroids_file"] = os.path.abspath(child_centroids_file)
 
-    # Materialize implicit parent defaults (WFN.h5, dipole.h5, kin_ion.h5) if present in parent_dir
-    from file_io.commit_state import agreed_path_exists
-    for key, fname in _DEFAULT_PARENT_FILES:
-        if key not in resolved or not resolved[key]:
-            cand = os.path.join(parent_dir, fname)
-            if agreed_path_exists(cand, is_file=True):
-                resolved[key] = os.path.abspath(cand)
+        # Materialize implicit parent defaults (WFN.h5, dipole.h5, kin_ion.h5) if present in parent_dir
+        for key, fname in _DEFAULT_PARENT_FILES:
+            if key not in resolved or not resolved[key]:
+                if default_parent_present.get(fname, False):
+                    resolved[key] = os.path.abspath(os.path.join(parent_dir, fname))
 
-    # If the downfold window is VBM-centered symmetric, set the BSE band counts
-    # to match the downfolded window (overriding wider parent BSE defaults).
-    if window is not None and n_occ is not None and window.symmetric:
-        nv = int(n_occ) - int(window.left[0])
-        nc = int(window.left[1]) - int(n_occ)
-        if nv > 0 and nc > 0:
-            resolved["number_val_bands_fine"] = str(nv)
-            resolved["number_cond_bands_fine"] = str(nc)
+        # If the downfold window is VBM-centered symmetric, set the BSE band counts
+        # to match the downfolded window (overriding wider parent BSE defaults).
+        if window is not None and n_occ is not None and window.symmetric:
+            nv = int(n_occ) - int(window.left[0])
+            nc = int(window.left[1]) - int(n_occ)
+            if nv > 0 and nc > 0:
+                resolved["number_val_bands_fine"] = str(nv)
+                resolved["number_cond_bands_fine"] = str(nc)
 
-    os.makedirs(os.path.dirname(out_deck), exist_ok=True)
-    lines = [
-        f"# Auto-staged BSE deck by gw.downfold_run from {parent_abs}",
-        "# For dense fine-grid BSE (kgrid_fine) on this downfolded bundle:",
-        "#   1. Replace eqp_corrections with eqp_co_corrections (same eqp1.dat)",
-        "#   2. Add: kgrid_fine = <N1> <N2> <N3>   and   w_head_densify = srlr",
-        f"[{section}]",
-    ]
-    for k, v in resolved.items():
-        lines.append(f"{k} = {v}")
-    lines.append("")
-    with open(out_deck, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines))
-    log.info(f"  [downfold] staged ready-to-run BSE deck: {out_deck}")
-    barrier("downfold.stage_bse_deck")
+        os.makedirs(os.path.dirname(out_deck), exist_ok=True)
+        lines = [
+            f"# Auto-staged BSE deck by gw.downfold_run from {parent_abs}",
+            "# For dense fine-grid BSE (kgrid_fine) on this downfolded bundle:",
+            "#   1. Replace eqp_corrections with eqp_co_corrections (same eqp1.dat)",
+            "#   2. Add: kgrid_fine = <N1> <N2> <N3>   and   w_head_densify = srlr",
+            f"[{section}]",
+        ]
+        for k, v in resolved.items():
+            lines.append(f"{k} = {v}")
+        lines.append("")
+        with open(out_deck, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines))
+        log.info(f"  [downfold] staged ready-to-run BSE deck: {out_deck}")
+
+    rank0_transaction(out_deck, stage="downfold.stage_bse_deck", write=_stage_deck_rank0)
     return out_deck
 
 
@@ -1461,6 +1499,7 @@ def run_downfold(
         )
 
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
+    zl_src = None
     try:
         fft_grid = tuple(int(v) for v in wfn.fft_grid)
         # P0-11: Authenticate parent WFN fingerprint & Coulomb policy against parent_gw_cfg + wfn.
@@ -1946,12 +1985,20 @@ def run_downfold(
                         ngk_per_q=np.asarray(hdr_z.ngk_per_q),
                         zeta_cutoff_ry=float(hdr_z.zeta_cutoff_ry),
                     )
-                    if process_rank() == 0:
+                    def _init_out_zeta_file() -> None:
                         if os.path.exists(out_zeta_path):
                             os.remove(out_zeta_path)
+                        prestripe_new_file(
+                            out_zeta_path,
+                            expected_bytes=int(zeta_nq) * int(mu_S) * int(zeta_ngkmax) * 16,
+                            nranks=int(process_count()),
+                        )
                         copy_mf_header(src_zeta_path, out_zeta_path, dst_mode="w")
                         write_isdf_header(out_zeta_path, small_z_hdr, mode="a")
-                    barrier("downfold.zeta_header")
+
+                    rank0_transaction(
+                        out_zeta_path, stage="downfold.zeta_header", write=_init_out_zeta_file,
+                    )
             else:
                 log.warning(
                     f"  [downfold/zeta] skipping sibling {os.path.basename(src_zeta_path)}: "
@@ -2171,18 +2218,19 @@ def run_downfold(
                         dst_io.sync_writes()
                         psi_c_S.delete()
 
-            # Optional external lr_io & dst_zeta_io handles
-            ext_lr_io = (
-                SlabIO(lr_src_path, mode="r", mesh=mesh_xy)
-                if (lr_meta is not None and os.path.abspath(lr_src_path) != os.path.abspath(src))
-                else None
-            )
-            dst_zeta_io = (
-                SlabIO(out_zeta_path, mode="a", mesh=mesh_xy)
-                if (zl_src is not None and out_zeta_path)
-                else None
-            )
-            try:
+            # Optional external lr_io & dst_zeta_io handles (ExitStack guarantees
+            # exception propagation onto dst_zeta_io._context_error and zero fd leaks).
+            with contextlib.ExitStack() as _io_stack:
+                ext_lr_io = (
+                    _io_stack.enter_context(SlabIO(lr_src_path, mode="r", mesh=mesh_xy))
+                    if (lr_meta is not None and os.path.abspath(lr_src_path) != os.path.abspath(src))
+                    else None
+                )
+                dst_zeta_io = (
+                    _io_stack.enter_context(SlabIO(out_zeta_path, mode="a", mesh=mesh_xy))
+                    if (zl_src is not None and out_zeta_path)
+                    else None
+                )
                 if dst_zeta_io is not None:
                     dst_zeta_io.create_dataset(
                         "zeta_q_G", shape=(zeta_nq, mu_S, zeta_ngkmax), dtype=np.complex128)
@@ -2435,13 +2483,11 @@ def run_downfold(
                     if lr_series is not None:
                         lr_attrs[W_SERIES_ATTR] = str(lr_series)
                     dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_attrs)
-            finally:
-                if ext_lr_io is not None:
-                    ext_lr_io.close()
-                if dst_zeta_io is not None:
-                    dst_zeta_io.close()
-                if zl_src is not None:
+            if zl_src is not None:
+                try:
                     zl_src.close()
+                finally:
+                    zl_src = None
 
         # Free fit-window psi buffers now
         psi_L_nmu_win.delete()
@@ -2476,9 +2522,13 @@ def run_downfold(
             if (cfg.residual_refuse_above is not None
                     and np.isfinite(worst_eps)
                     and worst_eps > float(cfg.residual_refuse_above)):
-                if process_rank() == 0 and os.path.exists(out_file):
-                    os.remove(out_file)
-                barrier("downfold.refuse_cleanup")
+                def _cleanup_refused_out() -> None:
+                    if os.path.exists(out_file):
+                        os.remove(out_file)
+
+                rank0_transaction(
+                    out_file, stage="downfold.refuse_cleanup", write=_cleanup_refused_out,
+                )
                 raise ValueError(
                     f"GATE downfold_residual_above_limit: got: worst eps_W={worst_eps:.3e}; "
                     f"want: <= {float(cfg.residual_refuse_above):g}; "
@@ -2496,11 +2546,15 @@ def run_downfold(
         if g0_L_dev is not None:
             g0_L_dev.delete()
 
-        # Mark zeta done & check g0 parity
-        if out_zeta_path and process_rank() == 0:
-            mark_zeta_done(out_zeta_path)
-            _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn)
-        barrier("downfold.zeta_done")
+        # Mark zeta done & check g0 parity (rank0_transaction propagates errors to peers)
+        if out_zeta_path:
+            def _mark_and_gate_zeta() -> None:
+                mark_zeta_done(out_zeta_path)
+                _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn)
+
+            rank0_transaction(
+                out_zeta_path, stage="downfold.zeta_done", write=_mark_and_gate_zeta,
+            )
 
         emit_row(
             "projected",
@@ -2518,12 +2572,16 @@ def run_downfold(
         # Write child centroid file & compute centroids_charge_md5 directly (no zeta_q.h5 needed!)
         child_cent_file = os.path.join(tmp_dir, f"centroids_frac_{mu_S}_downfold.txt")
         child_md5 = _centroid_table_md5(indices_S, lattice_S, fft_grid)
-        if process_rank() == 0:
+
+        def _write_child_centroids_rank0() -> None:
             write_centroid_file(
                 child_cent_file, indices_S, lattice_S, fft_grid,
                 header=_TABLE_HEADER + f"downfold ({mode}, mu_S={mu_S}) from {src}",
             )
-        barrier("downfold.child_centroids")
+
+        rank0_transaction(
+            child_cent_file, stage="downfold.child_centroids", write=_write_child_centroids_rank0,
+        )
 
         # ---- Stage 7: ONE consolidated rank-0 metadata/provenance/q_irr transaction ----
         def _finalize_child_bundle():
@@ -2704,6 +2762,11 @@ def run_downfold(
             parent_input_file=os.path.abspath(parent_input),
         )
     finally:
+        if zl_src is not None:
+            try:
+                zl_src.close()
+            finally:
+                zl_src = None
         if hasattr(wfn, "close"):
             wfn.close()
 
@@ -3459,6 +3522,8 @@ def reconstruct_w0_lr_sidecar(
         )
         chi0_q_packed = None
         C_q_host = None
+        Ft_list = []
+        Ft_all = None
         try:
             chi0_q_packed = compute_chi0(
                 wfns_chi, quad_static, meta_chi, mesh_xy,
@@ -3492,7 +3557,6 @@ def reconstruct_w0_lr_sidecar(
             psi_all_packed.delete()
             psi_all_mun.delete()
 
-            Ft_list = []
             P_list = np.zeros((n_q, n_L, n_L), dtype=np.complex128)
             py_m = int(mesh_xy.shape["y"])
             n_L_pad = int(np.ceil(n_L / max(1, py_m)) * py_m)
@@ -3545,6 +3609,12 @@ def reconstruct_w0_lr_sidecar(
                     W0_q.delete()
                     Ft_list.append(Ft_q)
                     P_list[q_slot] = P_q[0]
+        except BaseException:
+            for _ft in Ft_list:
+                if isinstance(_ft, jax.Array) and not _ft.is_deleted():
+                    _ft.delete()
+            Ft_list.clear()
+            raise
         finally:
             _release_host_spill(C_q_host)
             _release_host_spill(chi0_q_packed)
@@ -3555,48 +3625,56 @@ def reconstruct_w0_lr_sidecar(
                 if isinstance(_arr, jax.Array) and not _arr.is_deleted():
                     _arr.delete()
 
-        # Verify P <= 0 definiteness on q != 0 (same gate as gw.lr_channels.finish)
-        lam = np.linalg.eigvalsh(P_list)
-        off = np.linalg.norm(q_frac, axis=1) > 1e-12
-        if off.any():
-            ratio = lam[:, -1] / np.maximum(np.abs(lam[:, 0]), 1e-300)
-            worst = float(np.max(ratio[off]))
-            if worst > 1e-3:
-                raise ValueError(
-                    f"GATE reconstruct_w0_lr_negative_P: got max lam_max/|lam_min|={worst:.3e}; "
-                    "want <= 1e-3 (P <= 0); why: reconstructed chi0, F_bare, and stored W0 disagree; "
-                    "fix: verify parent_input_file matches parent_restart."
-                )
+        try:
+            # Verify P <= 0 definiteness on q != 0 (same gate as gw.lr_channels.finish)
+            lam = np.linalg.eigvalsh(P_list)
+            off = np.linalg.norm(q_frac, axis=1) > 1e-12
+            if off.any():
+                ratio = lam[:, -1] / np.maximum(np.abs(lam[:, 0]), 1e-300)
+                worst = float(np.max(ratio[off]))
+                if worst > 1e-3:
+                    raise ValueError(
+                        f"GATE reconstruct_w0_lr_negative_P: got max lam_max/|lam_min|={worst:.3e}; "
+                        "want <= 1e-3 (P <= 0); why: reconstructed chi0, F_bare, and stored W0 disagree; "
+                        "fix: verify parent_input_file matches parent_restart."
+                    )
 
-        # Stack Ft across Q_ibz -> (n_q, n_L, mu_L_pad) at P(None, None, ('x', 'y')) and persist
-        Ft_all = jax.lax.with_sharding_constraint(
-            jnp.concatenate(Ft_list, axis=0),
-            NamedSharding(mesh_xy, P(None, None, ("x", "y"))),
-        )
-        for ft in Ft_list:
-            ft.delete()
+            # Stack Ft across Q_ibz -> (n_q, n_L, mu_L_pad) at P(None, None, ('x', 'y')) and persist
+            Ft_all = jax.lax.with_sharding_constraint(
+                jnp.concatenate(Ft_list, axis=0),
+                NamedSharding(mesh_xy, P(None, None, ("x", "y"))),
+            )
+        finally:
+            for _ft in Ft_list:
+                if isinstance(_ft, jax.Array) and not _ft.is_deleted():
+                    _ft.delete()
+            Ft_list.clear()
 
         out_abs = os.path.abspath(out_h5)
-        if process_rank() == 0:
-            os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True)
-            if not os.path.exists(out_abs):
-                with h5py.File(out_abs, "w") as f:
-                    set_commit_state(f, True)
-        barrier("downfold.w0_lr_sidecar_init")
-        write_lr_channels_to_h5(
-            out_abs,
-            Ft=Ft_all,
-            P=P_list,
-            gvec=ch.gvec,
-            v=ch.v,
-            q_frac=q_frac,
-            n_z=n_z,
-            sys_dim=sys_dim,
-            head_kernel=head_kernel,
-            n_rmu_logical=mu_L,
-            mesh=mesh_xy,
-        )
-        Ft_all.delete()
+        try:
+            # Ensure output parent directory exists via rank0_transaction; NEVER stamp
+            # COMMIT_STATE=1 onto an empty HDF5 file before write_lr_channels_to_h5 runs!
+            rank0_transaction(
+                out_abs,
+                stage="downfold.w0_lr_sidecar_init",
+                write=lambda: os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True),
+            )
+            write_lr_channels_to_h5(
+                out_abs,
+                Ft=Ft_all,
+                P=P_list,
+                gvec=ch.gvec,
+                v=ch.v,
+                q_frac=q_frac,
+                n_z=n_z,
+                sys_dim=sys_dim,
+                head_kernel=head_kernel,
+                n_rmu_logical=mu_L,
+                mesh=mesh_xy,
+            )
+        finally:
+            if isinstance(Ft_all, jax.Array) and not Ft_all.is_deleted():
+                Ft_all.delete()
         w0_series = (geom.get("w0_provenance") or {}).get("W0_qmunu")
         _rec_cp_dict = _rec_parent_cp or _rec_cp_cfg(parent_gw_cfg)
         _rec_art_id = _rec_build_art(
@@ -3715,12 +3793,18 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
             ngk_per_q=np.asarray(hdr.ngk_per_q),
             zeta_cutoff_ry=float(hdr.zeta_cutoff_ry),
         )
-        if process_rank() == 0:
+        def _init_zeta_out() -> None:
             if os.path.exists(out_zeta):
                 os.remove(out_zeta)
+            prestripe_new_file(
+                out_zeta,
+                expected_bytes=int(nq_disk) * int(mu_S) * int(ngkmax) * 16,
+                nranks=int(process_count()),
+            )
             copy_mf_header(src_zeta, out_zeta, dst_mode="w")
             write_isdf_header(out_zeta, small_hdr, mode="a")
-        barrier("downfold.zeta_header")
+
+        rank0_transaction(out_zeta, stage="downfold.zeta_header", write=_init_zeta_out)
 
         contract_q, slice_g0 = _downfold_zeta_kernels(mesh_xy, mu_L_file)
         rep = NamedSharding(mesh_xy, P())
@@ -3749,13 +3833,13 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                 )
                 if int(perm[q]) == 0 and g0_cap is not None:
                     g0_chk = g0_cap
-        barrier("downfold.zeta_slabs")
-        if process_rank() == 0:
+        def _finalize_zeta_out() -> None:
             mark_zeta_done(out_zeta)
             _gate_g0_against_zeta(g0_chk, g0_host, print_fn)
+
+        rank0_transaction(out_zeta, stage="downfold.zeta_written", write=_finalize_zeta_out)
     finally:
         zl.close()
-    barrier("downfold.zeta_written")
     return out_zeta
 
 

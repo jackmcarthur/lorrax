@@ -2118,37 +2118,93 @@ class FitWriter:
         barrier("mpa_fit_writer_ledger_readers_closed")
         from file_io.slab_io import SlabIO
         self._io = SlabIO(self.dest, mode=mode, mesh=mesh_xy)
-        pole_shape = (self.ledger["n_p"], self.ledger["n_q"],
-                      self.ledger["n_mu"], self.ledger["n_mu"])
-        diag_shape = (self.ledger["n_q"], self.ledger["n_mu"],
-                      self.ledger["n_mu"])
-        # Allocation already created these datasets.  Register all handles
-        # up front, while no payload write is in flight, so the block stream
-        # contains transfers only: no H5Dopen/H5Dcreate may interleave with
-        # the asynchronous writer thread.
-        self._io.create_dataset("Omega_p", shape=pole_shape,
-                                dtype=np.complex128)
-        self._io.create_dataset("B_p", shape=pole_shape,
-                                dtype=np.complex128)
-        self.ordered_residues = bool(self.ledger["ordered_residues"])
-        if self.ordered_residues:
-            self._io.create_dataset("B_odd_p", shape=pole_shape,
+        try:
+            pole_shape = (self.ledger["n_p"], self.ledger["n_q"],
+                          self.ledger["n_mu"], self.ledger["n_mu"])
+            diag_shape = (self.ledger["n_q"], self.ledger["n_mu"],
+                          self.ledger["n_mu"])
+            # Allocation already created these datasets.  Register all handles
+            # up front, while no payload write is in flight, so the block stream
+            # contains transfers only: no H5Dopen/H5Dcreate may interleave with
+            # the asynchronous writer thread.
+            self._io.create_dataset("Omega_p", shape=pole_shape,
                                     dtype=np.complex128)
-        for key in self.diagnostic_keys:
-            self._io.create_dataset("fit_" + key, shape=diag_shape,
-                                    dtype=np.float64)
+            self._io.create_dataset("B_p", shape=pole_shape,
+                                    dtype=np.complex128)
+            self.ordered_residues = bool(self.ledger["ordered_residues"])
+            if self.ordered_residues:
+                self._io.create_dataset("B_odd_p", shape=pole_shape,
+                                        dtype=np.complex128)
+            for key in self.diagnostic_keys:
+                self._io.create_dataset("fit_" + key, shape=diag_shape,
+                                        dtype=np.float64)
+        except BaseException as exc:
+            io, self._io = self._io, None
+            if io is not None:
+                io._context_error = exc
+                if getattr(io, "_backend", None) is not None:
+                    io._backend._context_error = exc
+                try:
+                    io.close()
+                except BaseException:
+                    pass
+            raise
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        self.close(commit=exc_type is None)
+        self.close(commit=(exc_type is None), context_error=exc)
+        return False
 
-    def close(self, *, commit=True):
+    def close(self, *, commit=True, context_error=None):
         """Drain/close the payload, then publish all landed blocks once."""
+        import sys
+
         io, self._io = getattr(self, "_io", None), None
         if io is None:
             return self.ledger
+
+        from common.collectives import barrier, rank0_transaction
+        from file_io.commit_state import rank0_read_payload
+
+        active_exc = context_error if context_error is not None else sys.exc_info()[1]
+        aborting = (not commit) or (active_exc is not None)
+        if aborting:
+            # Propagate error/abort sentinel onto SlabIO BEFORE closing so an aborted
+            # fit NEVER stamps COMMIT_STATE=1 and peers agree cleanly inside io.close()
+            # instead of diverging at barrier("mpa_fit_payload_session_closed").
+            abort_marker = (
+                active_exc
+                if active_exc is not None
+                else RuntimeError("FitWriter aborted (commit=False)")
+            )
+            io._context_error = abort_marker
+            if getattr(io, "_backend", None) is not None:
+                io._backend._context_error = abort_marker
+            self._pending = []
+            try:
+                io.close()
+            except BaseException as close_exc:
+                if active_exc is not None:
+                    # Caller is unwinding `active_exc`; let the original exception
+                    # propagate without entering post-close barriers.
+                    return self.ledger
+                if (
+                    close_exc is not abort_marker
+                    and "FitWriter aborted (commit=False)" not in str(close_exc)
+                ):
+                    raise
+            if active_exc is not None:
+                return self.ledger
+            barrier("mpa_fit_payload_session_closed")
+            self.ledger = rank0_read_payload(
+                self.dest, stage="mpa_store.FitWriter/abort_ledger",
+                read=lambda: fit_completion_ledger(self.dest), mesh=self.mesh_xy,
+            )
+            barrier("mpa_fit_aborted_ledger_readers_closed")
+            return self.ledger
+
         try:
             io.close()
         except BaseException:
@@ -2157,22 +2213,21 @@ class FitWriter:
             self._pending = []
             raise
 
-        from common.collectives import barrier, process_rank
-        from file_io.commit_state import rank0_read_payload
         barrier("mpa_fit_payload_session_closed")
         pending = tuple(self._pending)
         self._pending = []
-        if not commit:
-            self.ledger = rank0_read_payload(
-                self.dest, stage="mpa_store.FitWriter/abort_ledger",
-                read=lambda: fit_completion_ledger(self.dest), mesh=self.mesh_xy,
+        if pending:
+            def _write_blocks():
+                with _h5(self.dest, "a") as grp:
+                    _commit_fit_blocks(_open_fit(grp), pending)
+
+            rank0_transaction(
+                self.dest,
+                stage="mpa_fit_payload_session_committed",
+                write=_write_blocks,
             )
-            barrier("mpa_fit_aborted_ledger_readers_closed")
-            return self.ledger
-        if pending and process_rank() == 0:
-            with _h5(self.dest, "a") as grp:
-                _commit_fit_blocks(_open_fit(grp), pending)
-        barrier("mpa_fit_payload_session_committed")
+        else:
+            barrier("mpa_fit_payload_session_committed")
         self.ledger = rank0_read_payload(
             self.dest, stage="mpa_store.FitWriter/close_ledger",
             read=lambda: fit_completion_ledger(self.dest), mesh=self.mesh_xy,

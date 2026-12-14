@@ -44,7 +44,9 @@ from ._slab_io_contig import (
 from ._slab_io_ffi import (
     AdaptiveChunkDecision,
     _FfiBackend,
+    _normalize_window_tables,
     _publish_metadata,
+    _validate_disjoint_ascending_windows,
     _with_expected_bytes,
     adaptive_chunk_bytes,
     assert_available,
@@ -210,7 +212,11 @@ class SlabIO:
         self._backend_open = False
 
     def _ensure_backend_open(self, *, op: str = "phdf5") -> None:
-        """Ensure the HDF5 backend is open, refusing to reopen while a contig prefetcher is active."""
+        """Ensure the HDF5 backend is open, refusing closed handles or active contig prefetchers."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError(
+                f"SlabIO({self.path}): cannot reopen closed SlabIO handle for {op}"
+            )
         if getattr(self, "_backend_open", True):
             return
         active_pfs = getattr(self, "_contig_prefetchers", None)
@@ -225,6 +231,10 @@ class SlabIO:
 
     def _resume_backend_from_contig(self) -> None:
         """Drain/close any active POSIX contig writer and reopen the HDF5 backend."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError(
+                f"SlabIO({self.path}): cannot reopen closed SlabIO handle"
+            )
         if self._backend_open:
             return
         if self._contig_writer is not None:
@@ -268,6 +278,10 @@ class SlabIO:
         remains active (non-native dtype, read-only mode, active PHDF5 prefetch,
         or tight host RAM).
         """
+        if getattr(self, "_closed", False):
+            raise RuntimeError(
+                f"SlabIO({self.path}): cannot prepare_contig_write on closed SlabIO handle"
+            )
         if self.mode == "r" or self._has_phdf5_prefetch:
             return False
         if names is None:
@@ -647,6 +661,10 @@ class SlabIO:
         disjoint datasets (e.g. ``V_qmunu`` read + ``W0_qmunu`` async write on the
         same restart file) never collide in :mod:`file_io.hdf5_owner`.
         """
+        if getattr(self, "_closed", False):
+            raise RuntimeError(
+                f"SlabIO({self.path}): cannot open_prefetch on closed SlabIO handle"
+            )
         require_committed = self.mode == "r"
         suspended_here = False
         if self.mode != "r" and allow_contig and self._backend_open:
@@ -892,6 +910,12 @@ class SlabIO:
     ) -> jax.Array:
         """Collectively read n disjoint ascending windows of ``shape`` via one union ``H5Dread``."""
         self._ensure_backend_open(op=f"read_slabs({name!r})")
+        off_t, val_t = _normalize_window_tables(
+            name=name, offsets=offsets, valid_shapes=valid_shapes,
+            ndim=len(tuple(shape)))
+        _validate_disjoint_ascending_windows(
+            name=name, offsets=off_t, valid_shapes=val_t,
+            window_axis=int(window_axis))
         with _journal.op_scope("read", self.path, stack=self._stack, ds=name,
                                off=f"nwin{len(offsets)}",
                                cnt=tuple(int(s) for s in shape),

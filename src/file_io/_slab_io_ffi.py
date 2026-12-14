@@ -2020,6 +2020,74 @@ def _normalize_window_tables(
     return off, val
 
 
+def _validate_disjoint_ascending_windows(
+    *,
+    name: str,
+    offsets: np.ndarray,
+    valid_shapes: np.ndarray,
+    window_axis: int,
+) -> None:
+    """Validate that non-empty ``read_slabs`` windows are pairwise disjoint and ascending in file order.
+
+    HDF5 ``H5S_SELECT_OR`` enumerates selected file elements in row-major
+    coordinate order and maps them linearly onto ``memspace`` (which inserts
+    the window index at ``window_axis``).  Overlapping windows cause
+    ``npts_file != npts_mem`` failures, and out-of-order or interleaving
+    windows would silently permute window payloads.
+    """
+    n_win, ndim = int(offsets.shape[0]), int(offsets.shape[1])
+    ax = int(window_axis)
+    if ax < 0 or ax > ndim:
+        raise ValueError(
+            f"read_slabs {name!r}: window_axis={ax} out of range [0, {ndim}]"
+        )
+    if n_win <= 1:
+        return
+    prev_w: int | None = None
+    prev_o: np.ndarray | None = None
+    prev_v: np.ndarray | None = None
+    for w in range(n_win):
+        v = valid_shapes[w]
+        if (v == 0).any():
+            continue
+        o = offsets[w]
+        if prev_o is not None and prev_v is not None:
+            same_prefix = (ax == 0) or bool(np.array_equal(prev_o[:ax], o[:ax]))
+            if same_prefix:
+                if ax == ndim:
+                    raise ValueError(
+                        f"read_slabs {name!r}: windows {prev_w} and {w} overlap "
+                        f"with identical offsets {tuple(int(x) for x in o)} at window_axis={ax}"
+                    )
+                prev_hi = tuple(int(prev_o[d] + prev_v[d] - 1) for d in range(ax, ndim))
+                curr_lo = tuple(int(o[d]) for d in range(ax, ndim))
+                if not (prev_hi < curr_lo):
+                    raise ValueError(
+                        f"read_slabs {name!r}: windows {prev_w} "
+                        f"(offset={tuple(int(x) for x in prev_o)}, "
+                        f"valid={tuple(int(x) for x in prev_v)}) and {w} "
+                        f"(offset={tuple(int(x) for x in o)}, "
+                        f"valid={tuple(int(x) for x in v)}) are overlapping or "
+                        f"not strictly ascending in file order along axes >= {ax}"
+                    )
+            else:
+                if not (bool((prev_v[:ax] == 1).all()) and bool((v[:ax] == 1).all())):
+                    raise ValueError(
+                        f"read_slabs {name!r}: windows {prev_w} and {w} have differing "
+                        f"prefix offsets {tuple(int(x) for x in prev_o[:ax])} vs "
+                        f"{tuple(int(x) for x in o[:ax])} with prefix extents > 1 "
+                        f"before window_axis={ax}"
+                    )
+                prev_hi = tuple(int(prev_o[d] + prev_v[d] - 1) for d in range(ndim))
+                curr_lo = tuple(int(o[d]) for d in range(ndim))
+                if not (prev_hi < curr_lo):
+                    raise ValueError(
+                        f"read_slabs {name!r}: windows {prev_w} and {w} are overlapping "
+                        f"or not strictly ascending in file order"
+                    )
+        prev_w, prev_o, prev_v = w, o, v
+
+
 def _rank_block_offset(
     *,
     rank: int,
@@ -2206,6 +2274,7 @@ class _DatasetGeometry:
         partition_spec: P,
         dtype,
         mesh: Mesh,
+        window_axis: int | None = None,
     ):
         """Validate a multi-window read_slabs request against dataset geometry and mesh."""
         ds_shape, ds_dtype = self._dataset_geom(name)
@@ -2215,6 +2284,10 @@ class _DatasetGeometry:
         offsets_t, valid_t = _normalize_window_tables(
             name=name, offsets=offsets, valid_shapes=valid_shapes,
             ndim=len(slab_shape))
+        if window_axis is not None:
+            _validate_disjoint_ascending_windows(
+                name=name, offsets=offsets_t, valid_shapes=valid_t,
+                window_axis=int(window_axis))
         for w, (off, valid) in enumerate(zip(offsets_t, valid_t)):
             _normalize_valid_shape(
                 op=f"read_slabs window {w}", name=name,
@@ -3789,11 +3862,15 @@ class _FfiBackend(_DatasetGeometry):
                 self._flush_deferred_for(name)
             self._drain_for_read()
         for i, name, read_shape, dtype, off, vshape, plan in rows:
+            # Drain prior async read on this handle before starting another HDF5 read.
+            self._drain_for_read()
             out[i] = self._read_file_rows(name, read_shape, dtype, off, vshape,
                                           mesh, partition_spec, plan)
         aliases, waves = _disjoint_waves(batch)
         platform = self._platform() if waves else None
         for wave in waves:
+            # Never overlap consecutive async read_multi waves or rows + wave on one handle.
+            self._drain_for_read()
             ds_ids = [self._ds_id(name, readonly=True) for _, name, _, _, _ in wave]
             # Handler ABI 7: the N destinations come from ONE allocation
             # dispatch and are donated; the control table is posted under the
@@ -3850,7 +3927,8 @@ class _FfiBackend(_DatasetGeometry):
          axis_count_per_dim, axis_flat, mesh_shape, _divs,
          per_rank_shape) = self._prepare_read_slabs(
             name, shape=shape, offsets=offsets, valid_shapes=valid_shapes,
-            partition_spec=partition_spec, dtype=dtype, mesh=mesh)
+            partition_spec=partition_spec, dtype=dtype, mesh=mesh,
+            window_axis=int(window_axis))
         me = _mesh_position(mesh)
         counts_local = _derive_window_counts(
             per_rank_shape=per_rank_shape,

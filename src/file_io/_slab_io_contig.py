@@ -54,6 +54,7 @@ from ._rank_local_scratch import (
     _dispatch_pwrite_parallel,
     _get_shared_io_pool,
     _get_shared_stripe_pool,
+    acquire_shared_stripe_pool,
     align_bytes as _qspill_align,
     detach_host_array,
     evict_written_range,
@@ -63,6 +64,7 @@ from ._rank_local_scratch import (
     pread_parallel as _pread_parallel,
     pwrite_exact as _pwrite_exact,
     pwrite_parallel as _pwrite_parallel,
+    release_shared_stripe_pool,
     sync_file_range_kick,
 )
 from .commit_state import (
@@ -98,6 +100,29 @@ def _agree_host_avail_bytes(host_avail_bytes: float | None, mesh) -> float | Non
     return val
 
 
+def _open_fd_agreed(path: str, flags: int, *, stage: str) -> int:
+    """Open ``path`` via ``os.open`` and collectively agree on any open failure without leaking fds."""
+    from common.collectives import agree_io_error
+
+    fd: int | None = None
+    open_err: BaseException | None = None
+    try:
+        fd = os.open(path, flags)
+    except BaseException as exc:  # noqa: BLE001
+        open_err = exc
+    try:
+        agree_io_error(open_err, path=path, stage=stage)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    assert fd is not None
+    return fd
+
+
 def file_chunk_sha256_rows(
     path: str,
     size: int,
@@ -121,7 +146,10 @@ def file_chunk_sha256_rows(
                 step = min(_POSIX_IO_CHUNK_BYTES, want - pos)
                 data = os.pread(fd, step, off + pos)
                 if not data:
-                    break
+                    raise OSError(
+                        f"file_chunk_sha256_rows({path!r}): premature EOF at offset "
+                        f"{off + pos} (expected {want} bytes for chunk {c}, got {pos})"
+                    )
                 hasher.update(data)
                 pos += len(data)
             rows[c] = np.frombuffer(hasher.digest(), dtype=np.uint8)
@@ -167,10 +195,12 @@ def create_early_alloc_dataset_on_h5(
                 ed_nfilters = ed_dcpl.get_nfilters()
                 ed_dt = np.dtype(existing.dtype)
                 ed_sh = tuple(int(s) for s in existing.shape)
-                ed_off = int(existing.id.get_offset())
+                raw_ed_off = existing.id.get_offset()
+                ed_off = -1 if raw_ed_off is None else int(raw_ed_off)
                 if (
                     ed_layout == h5py.h5d.CONTIGUOUS
                     and ed_nfilters == 0
+                    and getattr(existing, "external", None) is None
                     and _is_native_byteorder(ed_dt)
                     and ed_dt == dt
                     and ed_sh == sh
@@ -199,14 +229,15 @@ def create_early_alloc_dataset_on_h5(
     tid = h5py.h5t.py_create(dt)
     dset_id = h5py.h5d.create(f.id, dataset_name.encode("utf-8"), tid, space, dcpl=dcpl)
     try:
-        off = int(dset_id.get_offset())
+        raw_off = dset_id.get_offset()
     finally:
         dset_id.close()
-    if off < 0:
+    if raw_off is None or int(raw_off) < 0:
         raise RuntimeError(
             f"create_early_alloc_dataset_on_h5({dataset_name!r}): "
-            f"dataset offset is undefined ({off})"
+            f"dataset offset is undefined ({raw_off!r})"
         )
+    off = int(raw_off)
     ds = f[dataset_name]
     for k, v in attrs_dict.items():
         ds.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
@@ -234,6 +265,14 @@ def _inspect_contiguous_dataset_on_h5(
     if expected_ndim is not None and len(sh) != int(expected_ndim):
         return None
     if expected_shape is not None and sh != tuple(int(s) for s in expected_shape):
+        return None
+    try:
+        dcpl = ds.id.get_create_plist()
+        if dcpl.get_layout() != h5py.h5d.CONTIGUOUS or dcpl.get_nfilters() != 0:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(ds, "external", None) is not None:
         return None
     if (
         ds.chunks is not None
@@ -506,15 +545,22 @@ def commit_posix_h5_file(path: str, *, stage: str = "posix_commit") -> None:
 
 
 @functools.lru_cache(maxsize=32)
-def _face_zeros_1q_program(mesh_xy: Mesh, mu_pad: int, dtype):
-    """Cached zero-allocator for a 1-q ``(1, mu_pad, mu_pad)`` face tile."""
+def _face_zeros_1q_program_cached(mesh_xy: Mesh, mu_pad: int, dtype_str: str):
+    """Cached zero-allocator for a 1-q ``(1, mu_pad, mu_pad)`` face tile on ``P(None, 'x', 'y')``."""
     sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+    j_dt = jnp.dtype(np.dtype(dtype_str))
+    mu_i = int(mu_pad)
 
     @functools.partial(jax.jit, out_shardings=sh)
     def _zeros():
-        return jnp.zeros((1, int(mu_pad), int(mu_pad)), dtype)
+        return jnp.zeros((1, mu_i, mu_i), dtype=j_dt)
 
     return _zeros
+
+
+def _face_zeros_1q_program(mesh_xy: Mesh, mu_pad: int, dtype):
+    """Canonical cached zero-allocator for a 1-q ``(1, mu_pad, mu_pad)`` face tile."""
+    return _face_zeros_1q_program_cached(mesh_xy, int(mu_pad), np.dtype(dtype).str)
 
 
 def _device_row_blocks(mesh_xy: Mesh, mu_p: int) -> tuple[int, list[tuple[object, int, int, int]]] | None:
@@ -804,6 +850,7 @@ class AsyncContiguousH5RowPrefetcher:
         self._fd: int | None = None
         self._lane: SerialLane | None = None
         self._stripe_pool: ThreadPoolExecutor | None = None
+        self._pool_ref_held: bool = False
         self._bufs: list[tuple[object, np.ndarray]] | None = None
         self._scratch: np.ndarray | None = None
         self._pending_q: int | None = None
@@ -877,7 +924,9 @@ class AsyncContiguousH5RowPrefetcher:
         )
 
     def __enter__(self) -> "AsyncContiguousH5RowPrefetcher":
-        self._fd = os.open(self._path, os.O_RDONLY)
+        self._fd = _open_fd_agreed(
+            self._path, os.O_RDONLY, stage=f"slab_io.row_prefetch_open.{self._dataset_name}",
+        )
         try:
             self._bufs = [
                 (dev, np.zeros((self._r_loc, self._mu_p), dtype=self._dtype))
@@ -888,7 +937,9 @@ class AsyncContiguousH5RowPrefetcher:
                 chunk_rows = max(1, min(self._r_loc, _DEFAULT_STRIPE_BYTES // row_bytes))
                 self._scratch = np.empty((chunk_rows, self._mu_l), dtype=self._dtype)
             self._lane = SerialLane(_get_shared_io_pool)
-            self._stripe_pool = _get_shared_stripe_pool() if self._io_threads > 1 else None
+            pool = acquire_shared_stripe_pool()
+            self._pool_ref_held = True
+            self._stripe_pool = pool if self._io_threads > 1 else None
         except BaseException:
             self.close()
             raise
@@ -1046,6 +1097,9 @@ class AsyncContiguousH5RowPrefetcher:
         first_err = self._drain_pending(suppress_error=suppress_error)
         self._lane = None
         self._stripe_pool = None
+        if getattr(self, "_pool_ref_held", False):
+            self._pool_ref_held = False
+            release_shared_stripe_pool()
         if self._fd is not None:
             fd = self._fd
             self._fd = None
@@ -1462,6 +1516,7 @@ class SlabPrefetcher:
         self._fd: int | None = None
         self._lane: SerialLane | None = None
         self._stripe_pool: ThreadPoolExecutor | None = None
+        self._pool_ref_held: bool = False
         self._buf_slots: list[list[tuple[object, np.ndarray]]] | None = None
         self._slot_shape: tuple[int, ...] | None = None
         self._active_slot: int = 0
@@ -1648,17 +1703,59 @@ class SlabPrefetcher:
             self._byte_strides = _nd_byte_strides(ds_shape, int(ds_dtype.itemsize))
             self._mode = "nd"
 
+    def detach_slab_io(self) -> None:
+        """Detach a pure-POSIX read-only prefetcher from its parent ``SlabIO``.
+
+        Allows callers (e.g. ``DiskVStaticSource.open_session``) to close the
+        idle collective read-only PHDF5 handle immediately once pure-POSIX
+        prefetch is confirmed, without ``SlabIO.close()`` tearing down this
+        prefetcher's POSIX engine or forcing a fallback onto the closed handle.
+        """
+        if self._closed:
+            raise RuntimeError(
+                f"SlabPrefetcher({self._path!r}, {self._name!r}): cannot detach closed prefetcher"
+            )
+        if not self.is_contig:
+            raise RuntimeError(
+                f"SlabPrefetcher({self._path!r}, {self._name!r}): "
+                "detach_slab_io requires contiguous POSIX mode"
+            )
+        sio = self._slab_io
+        if sio is not None:
+            if getattr(sio, "mode", "r") != "r":
+                raise RuntimeError(
+                    f"SlabPrefetcher({self._path!r}, {self._name!r}): "
+                    "detach_slab_io is only valid for mode='r'"
+                )
+            reg = getattr(sio, "_contig_prefetchers", None)
+            if reg is not None:
+                reg.discard(self)
+            self._slab_io = None
+
     def __enter__(self) -> "SlabPrefetcher":
+        if self._closed:
+            raise RuntimeError(
+                f"SlabPrefetcher({self._path!r}, {self._name!r}): cannot enter closed prefetcher"
+            )
         if self._opened:
             return self
         self._opened = True
-        self._closed = False
         if self._mode == "row3d" and self._row3d_pf is not None:
-            self._row3d_pf.__enter__()
+            try:
+                self._row3d_pf.__enter__()
+            except BaseException:
+                self._opened = False
+                raise
             return self
         if self._mode == "face4d" and self._face4d_cfg is not None:
             b_loc, r_loc, dev_blocks, _b_p, s_l, mu_l, mu_p = self._face4d_cfg
-            self._fd = os.open(self._path, os.O_RDONLY)
+            try:
+                self._fd = _open_fd_agreed(
+                    self._path, os.O_RDONLY, stage=f"slab_io.prefetch_open.{self._name}",
+                )
+            except BaseException:
+                self._opened = False
+                raise
             try:
                 self._face4d_bufs = [
                     (dev, np.zeros((r_loc, s_l, mu_p), dtype=self._ds_dtype, order="C"))
@@ -1671,16 +1768,26 @@ class SlabPrefetcher:
                         (chunk_b, s_l, mu_l), dtype=self._ds_dtype, order="C",
                     )
                 self._lane = SerialLane(_get_shared_io_pool)
-                self._stripe_pool = _get_shared_stripe_pool() if self._io_threads > 1 else None
+                pool = acquire_shared_stripe_pool()
+                self._pool_ref_held = True
+                self._stripe_pool = pool if self._io_threads > 1 else None
             except BaseException:
                 self.close(suppress_error=True)
                 raise
             return self
         if self._mode == "nd":
-            self._fd = os.open(self._path, os.O_RDONLY)
+            try:
+                self._fd = _open_fd_agreed(
+                    self._path, os.O_RDONLY, stage=f"slab_io.prefetch_open.{self._name}",
+                )
+            except BaseException:
+                self._opened = False
+                raise
             try:
                 self._lane = SerialLane(_get_shared_io_pool)
-                self._stripe_pool = _get_shared_stripe_pool() if self._io_threads > 1 else None
+                pool = acquire_shared_stripe_pool()
+                self._pool_ref_held = True
+                self._stripe_pool = pool if self._io_threads > 1 else None
             except BaseException:
                 self.close(suppress_error=True)
                 raise
@@ -2144,6 +2251,9 @@ class SlabPrefetcher:
                 wait([fut])
         self._lane = None
         self._stripe_pool = None
+        if getattr(self, "_pool_ref_held", False):
+            self._pool_ref_held = False
+            release_shared_stripe_pool()
         if self._fd is not None:
             fd = self._fd
             self._fd = None
@@ -2313,11 +2423,29 @@ class _ContigMultiDatasetWriter:
                 dt_n,
                 _nd_byte_strides(sh_t, int(dt_n.itemsize)),
             )
-        self._fd: int | None = os.open(self._path, os.O_RDWR)
-        self._lane: SerialLane | None = SerialLane(_get_shared_io_pool)
-        self._stripe_pool: ThreadPoolExecutor | None = (
-            _get_shared_stripe_pool() if self._io_threads > 1 else None
+        self._pool_ref_held: bool = False
+        self._fd: int | None = _open_fd_agreed(
+            self._path, os.O_RDWR, stage="slab_io.contig_writer_open",
         )
+        try:
+            self._lane: SerialLane | None = SerialLane(_get_shared_io_pool)
+            pool = acquire_shared_stripe_pool()
+            self._pool_ref_held = True
+            self._stripe_pool: ThreadPoolExecutor | None = (
+                pool if self._io_threads > 1 else None
+            )
+        except BaseException:
+            if self._pool_ref_held:
+                self._pool_ref_held = False
+                release_shared_stripe_pool()
+            fd_fail = self._fd
+            self._fd = None
+            if fd_fail is not None:
+                try:
+                    os.close(fd_fail)
+                except OSError:
+                    pass
+            raise
         self._pending_fut: Future | None = None
         self._worker_err: BaseException | None = None
         self._trailing_lock = threading.Lock()
@@ -2723,7 +2851,12 @@ class _ContigMultiDatasetWriter:
         strip_cap = max(itemsize, min(self._strip_bytes, _MAX_CONTIG_STRIP_BYTES))
 
         def _submit_items(batch_items: list[tuple[np.ndarray, tuple[int, ...], tuple[int, ...]]], *, drain_now: bool) -> None:
-            if self._worker_err is not None or not batch_items:
+            if not batch_items:
+                return
+            # Always drain any prior pending future BEFORE overwriting self._pending_fut
+            # so a failed previous shard's future can never be dropped.
+            self._drain_pending_sticky()
+            if self._worker_err is not None:
                 return
             items_snap = list(batch_items)
 
@@ -2785,28 +2918,48 @@ class _ContigMultiDatasetWriter:
                     items.append((host_arr, box_off, vcnt))
                     staged_bytes += int(host_arr.nbytes)
                 else:
-                    # Large shard > strip_cap: flush any pending items, then stream chunks <= strip_cap.
+                    # Large shard > strip_cap: flush any pending items, then stream chunks <= strip_cap
+                    # (splitting across multiple axes if a single slice along the first axis exceeds strip_cap).
                     if items:
                         _submit_items(items, drain_now=True)
                         items.clear()
                         staged_bytes = 0
-                    split_ax = next((d for d in range(len(ds_sh)) if vcnt[d] > 1), 0)
-                    unit_bytes = max(itemsize, valid_bytes // max(1, vcnt[split_ax]))
-                    step = max(1, strip_cap // unit_bytes)
+                    chunk_steps = list(vcnt)
+                    rem_bytes = valid_bytes
+                    for d in range(len(ds_sh)):
+                        if rem_bytes <= strip_cap:
+                            break
+                        if chunk_steps[d] <= 1:
+                            continue
+                        sub_unit = max(itemsize, rem_bytes // chunk_steps[d])
+                        if sub_unit <= strip_cap:
+                            chunk_steps[d] = max(1, min(chunk_steps[d], strip_cap // sub_unit))
+                            rem_bytes = chunk_steps[d] * sub_unit
+                        else:
+                            chunk_steps[d] = 1
+                            rem_bytes = sub_unit
+                    ranges = [range(0, vcnt[d], chunk_steps[d]) for d in range(len(ds_sh))]
+                    n_chunks = int(math.prod(len(r) for r in ranges))
                     sdata = shard.data
-                    for pos in range(0, vcnt[split_ax], step):
-                        cnt = min(step, vcnt[split_ax] - pos)
-                        sl = [slice(0, vcnt[d]) for d in range(len(ds_sh))]
-                        sl[split_ax] = slice(pos, pos + cnt)
-                        sub_off = list(box_off)
-                        sub_off[split_ax] += pos
-                        sub_cnt = list(vcnt)
-                        sub_cnt[split_ax] = cnt
-                        host_chunk = detach_host_array(sdata[tuple(sl)], ds_dt, is_cpu=self._is_cpu)
-                        self._drain_pending_sticky()
-                        is_last_chunk = (pos + cnt) >= vcnt[split_ax]
+                    for c_idx, pos_t in enumerate(itertools.product(*ranges)):
+                        if self._worker_err is not None:
+                            break
+                        sub_cnt = tuple(min(chunk_steps[d], vcnt[d] - pos_t[d]) for d in range(len(ds_sh)))
+                        sub_off = tuple(box_off[d] + pos_t[d] for d in range(len(ds_sh)))
+                        sl = tuple(slice(pos_t[d], pos_t[d] + sub_cnt[d]) for d in range(len(ds_sh)))
+                        sub_dev = sdata[sl]
+                        try:
+                            host_chunk = detach_host_array(sub_dev, ds_dt, is_cpu=self._is_cpu)
+                        finally:
+                            if (
+                                isinstance(sub_dev, jax.Array)
+                                and sub_dev is not sdata
+                                and not sub_dev.is_deleted()
+                            ):
+                                sub_dev.delete()
+                        is_last_chunk = (c_idx + 1) >= n_chunks
                         _submit_items(
-                            [(host_chunk, tuple(sub_off), tuple(sub_cnt))],
+                            [(host_chunk, sub_off, sub_cnt)],
                             drain_now=(not is_last_chunk) or (not overlap),
                         )
             if items:
@@ -2968,6 +3121,9 @@ class _ContigMultiDatasetWriter:
                 self._trailing_dirty = None
         self._lane = None
         self._stripe_pool = None
+        if getattr(self, "_pool_ref_held", False):
+            self._pool_ref_held = False
+            release_shared_stripe_pool()
         self._face3d_bufs.clear()
         self._face4d_bufs.clear()
 
@@ -3025,20 +3181,6 @@ class _ContigMultiDatasetWriter:
             )
             commit_posix_h5_file(self._path, stage=commit_stage)
         return self._worker_err
-
-
-@functools.lru_cache(maxsize=32)
-def _face_1q_zeros_fn(mesh: Mesh, mu_p: int, dtype_str: str):
-    """Cached zero-allocator for a 1-q ``(1, mu_p, mu_p)`` face on ``P(None, 'x', 'y')``."""
-    sh_face = NamedSharding(mesh, P(None, "x", "y"))
-    j_dt = jnp.dtype(np.dtype(dtype_str))
-    mu_i = int(mu_p)
-
-    @functools.partial(jax.jit, out_shardings=sh_face)
-    def _zeros():
-        return jnp.zeros((1, mu_i, mu_i), dtype=j_dt)
-
-    return _zeros
 
 
 @functools.lru_cache(maxsize=16)
@@ -3103,7 +3245,7 @@ def _read_1q_face_strip_fallback(
 
     rep = NamedSharding(mesh, P())
     upd_fn = _face_1q_update_rows_fn(mesh)
-    out = _face_1q_zeros_fn(mesh, mu_p, dt.str)()
+    out = _face_zeros_1q_program(mesh, mu_p, dt)()
     try:
         for r0 in range(0, mu_p, rows_global):
             r_cnt = min(rows_global, mu_p - r0)
@@ -3151,15 +3293,30 @@ def _qspill_write_box_worker(
     c0: int,
     itemsize: int,
     stripe_pool: ThreadPoolExecutor | None,
+    *,
+    scratch: RankLocalScratchFile | None = None,
 ) -> None:
     """Pure-POSIX worker writing a 2D ``(h, w)`` sub-block inside a ``(nr_tot, nc_tot)`` slot."""
     h, w = int(arr_2d.shape[0]), int(arr_2d.shape[1])
     if h <= 0 or w <= 0:
         return
+
+    def _pwrite_par(buf, off, nb, pool):
+        if scratch is not None:
+            scratch._pwrite_direct_aware(fd, buf, off, nb, stripe_pool=pool, evict=False)
+        else:
+            _dispatch_pwrite_parallel(fd, buf, off, nb, stripe_pool=pool)
+
+    def _pread_par(buf, off, nb, pool):
+        if scratch is not None:
+            scratch._pread_direct_aware(fd, buf, off, nb, stripe_pool=pool)
+        else:
+            _dispatch_pread_parallel(fd, buf, off, nb, stripe_pool=pool)
+
     if c0 == 0 and w == nc_tot:
         arr_c = arr_2d if arr_2d.flags.c_contiguous else np.ascontiguousarray(arr_2d)
         off = int(base_off) + int(r0) * int(nc_tot) * int(itemsize)
-        _dispatch_pwrite_parallel(fd, arr_c, off, h * w * int(itemsize), stripe_pool=stripe_pool)
+        _pwrite_par(arr_c, off, h * w * int(itemsize), stripe_pool)
         return
     row_stride = int(nc_tot) * int(itemsize)
     col_off = int(c0) * int(itemsize)
@@ -3174,17 +3331,19 @@ def _qspill_write_box_worker(
             strip = buf[: i1 - i0]
             strip_off = int(base_off) + (int(r0) + i0) * row_stride
             strip_nb = int(strip.nbytes)
-            _dispatch_pread_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+            _pread_par(strip, strip_off, strip_nb, stripe_pool)
             strip[:, c0_i:c1_i] = arr_2d[i0:i1]
-            _dispatch_pwrite_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+            _pwrite_par(strip, strip_off, strip_nb, stripe_pool)
         return
     for i in range(h):
         row_arr = arr_2d[i]
         if not row_arr.flags.c_contiguous:
             row_arr = np.ascontiguousarray(row_arr)
-        _dispatch_pwrite_exact(
-            fd, row_arr, int(base_off) + (int(r0) + i) * row_stride + col_off, row_bytes,
-        )
+        row_off = int(base_off) + (int(r0) + i) * row_stride + col_off
+        if scratch is not None:
+            scratch._pwrite_direct_aware(fd, row_arr, row_off, row_bytes, stripe_pool=None, evict=False)
+        else:
+            _dispatch_pwrite_exact(fd, row_arr, row_off, row_bytes)
 
 
 def _qspill_write_cols_worker(
@@ -3196,18 +3355,33 @@ def _qspill_write_cols_worker(
     col_runs: tuple[tuple[int, int, int, int], ...],
     itemsize: int,
     stripe_pool: ThreadPoolExecutor | None = None,
+    *,
+    scratch: RankLocalScratchFile | None = None,
 ) -> None:
     """Pure-POSIX worker writing column runs ``(s0, s1, d0, d1)`` for rows ``[r0, r0+h)``."""
     h = int(arr_2d.shape[0])
     if h <= 0 or not col_runs:
         return
+
+    def _pwrite_par(buf, off, nb, pool):
+        if scratch is not None:
+            scratch._pwrite_direct_aware(fd, buf, off, nb, stripe_pool=pool, evict=False)
+        else:
+            _dispatch_pwrite_parallel(fd, buf, off, nb, stripe_pool=pool)
+
+    def _pread_par(buf, off, nb, pool):
+        if scratch is not None:
+            scratch._pread_direct_aware(fd, buf, off, nb, stripe_pool=pool)
+        else:
+            _dispatch_pread_parallel(fd, buf, off, nb, stripe_pool=pool)
+
     row_stride = int(nc_tot) * int(itemsize)
     if len(col_runs) == 1:
         s0, s1, d0, d1 = col_runs[0]
         if d0 == 0 and d1 == int(nc_tot) and s0 == 0 and s1 == int(arr_2d.shape[1]):
             arr_c = arr_2d if arr_2d.flags.c_contiguous else np.ascontiguousarray(arr_2d)
             off = int(base_off) + int(r0) * row_stride
-            _dispatch_pwrite_parallel(fd, arr_c, off, h * row_stride, stripe_pool=stripe_pool)
+            _pwrite_par(arr_c, off, h * row_stride, stripe_pool)
             return
     total_run_cols = sum(int(d1) - int(d0) for _, _, d0, d1 in col_runs)
     mean_run_bytes = (total_run_cols * int(itemsize)) / max(1, len(col_runs))
@@ -3231,14 +3405,14 @@ def _qspill_write_cols_worker(
             strip = buf[: i1 - i0]
             strip_off = int(base_off) + (int(r0) + i0) * row_stride
             strip_nb = int(strip.nbytes)
-            _dispatch_pread_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+            _pread_par(strip, strip_off, strip_nb, stripe_pool)
             if use_fancy:
                 strip[:, dst_idx] = arr_2d[i0:i1, src_idx]
             else:
                 src_strip = arr_2d[i0:i1]
                 for s0, s1, d0, d1 in col_runs:
                     strip[:, int(d0):int(d1)] = src_strip[:, int(s0):int(s1)]
-            _dispatch_pwrite_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+            _pwrite_par(strip, strip_off, strip_nb, stripe_pool)
         return
     for i in range(h):
         row_off = int(base_off) + (int(r0) + i) * row_stride
@@ -3247,9 +3421,12 @@ def _qspill_write_cols_worker(
             seg = row_view[s0:s1]
             if not seg.flags.c_contiguous:
                 seg = np.ascontiguousarray(seg)
-            _dispatch_pwrite_exact(
-                fd, seg, row_off + int(d0) * int(itemsize), (int(d1) - int(d0)) * int(itemsize),
-            )
+            seg_off = row_off + int(d0) * int(itemsize)
+            seg_nb = (int(d1) - int(d0)) * int(itemsize)
+            if scratch is not None:
+                scratch._pwrite_direct_aware(fd, seg, seg_off, seg_nb, stripe_pool=None, evict=False)
+            else:
+                _dispatch_pwrite_exact(fd, seg, seg_off, seg_nb)
 
 
 def _diag_byte_clusters(
@@ -3564,7 +3741,14 @@ class QDiskSpill:
     ) -> None:
         """Asynchronously write a contiguous byte strip into slot ``q_idx`` (bounded staging)."""
         q_i = int(q_idx)
+        if q_i < 0 or q_i >= int(self.shape[0]):
+            raise IndexError(f"QDiskSpill.put_strip_async q={q_i} out of bounds for nq={self.shape[0]}")
         dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
+        if dev_idx < 0 or dev_idx >= len(self.local_devices):
+            raise IndexError(
+                f"QDiskSpill.put_strip_async dev_idx={dev_idx} out of bounds for "
+                f"n_local_devices={len(self.local_devices)}"
+            )
         self._drop_prefetch(only_q=q_i)
         arr = np.asarray(host_strip, dtype=self.dtype)
         arr_c = np.array(arr, copy=True, order="C") if not arr.flags.c_contiguous else arr
@@ -3594,25 +3778,47 @@ class QDiskSpill:
         if len(self.local_shape) != 3:
             raise ValueError(f"QDiskSpill.put_subtile_async requires 3D spill, got {self.local_shape}")
         q_i = int(q_idx)
+        if q_i < 0 or q_i >= int(self.shape[0]):
+            raise IndexError(f"QDiskSpill.put_subtile_async q={q_i} out of bounds for nq={self.shape[0]}")
         dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
-        self._drop_prefetch(only_q=q_i)
+        if dev_idx < 0 or dev_idx >= len(self.local_devices):
+            raise IndexError(
+                f"QDiskSpill.put_subtile_async dev_idx={dev_idx} out of bounds for "
+                f"n_local_devices={len(self.local_devices)}"
+            )
         arr = np.asarray(host_2d, dtype=self.dtype)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"QDiskSpill.put_subtile_async requires 2D host_2d, got ndim={arr.ndim} shape={arr.shape}"
+            )
+        nr_tot, nc_tot = int(self.local_shape[1]), int(self.local_shape[2])
+        r0_i, c0_i = int(r0), int(c0)
+        h, w = int(arr.shape[0]), int(arr.shape[1])
+        if r0_i < 0 or r0_i + h > nr_tot:
+            raise IndexError(
+                f"QDiskSpill.put_subtile_async rows [{r0_i}:{r0_i + h}) out of bounds for nr_tot={nr_tot}"
+            )
+        if c0_i < 0 or c0_i + w > nc_tot:
+            raise IndexError(
+                f"QDiskSpill.put_subtile_async cols [{c0_i}:{c0_i + w}) out of bounds for nc_tot={nc_tot}"
+            )
+        self._drop_prefetch(only_q=q_i)
         arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
         nb = int(arr_c.nbytes)
         base_off = self._slot_dev_offset(q_i, dev_idx)
-        nr_tot, nc_tot = int(self.local_shape[1]), int(self.local_shape[2])
         itemsize = int(self.dtype.itemsize)
-        h = int(arr_c.shape[0])
-        lo = base_off + int(r0) * nc_tot * itemsize
+        lo = base_off + r0_i * nc_tot * itemsize
         hi = lo + max(0, h) * nc_tot * itemsize
         sp = self._scratch.stripe_pool(nb)
+        scratch = self._scratch
 
         def _worker(fd: int) -> None:
             _qspill_write_box_worker(
-                fd, base_off, arr_c, nr_tot, nc_tot, int(r0), int(c0), itemsize, sp,
+                fd, base_off, arr_c, nr_tot, nc_tot, r0_i, c0_i, itemsize, sp,
+                scratch=scratch,
             )
             if hi > lo:
-                self._scratch._trailing_evict_after_write(fd, lo, hi - lo)
+                scratch._trailing_evict_after_write(fd, lo, hi - lo)
 
         self._scratch.submit_write_fn(lo, hi, nb, _worker, budget_cap=self.max_stage_bytes)
         self._slot_valid[q_i] = True
@@ -3632,28 +3838,64 @@ class QDiskSpill:
         if len(self.local_shape) != 3:
             raise ValueError(f"QDiskSpill.put_cols_async requires 3D spill, got {self.local_shape}")
         q_i = int(q_idx)
+        if q_i < 0 or q_i >= int(self.shape[0]):
+            raise IndexError(f"QDiskSpill.put_cols_async q={q_i} out of bounds for nq={self.shape[0]}")
         dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
-        runs = tuple(_contiguous_col_runs(src_cols, dst_cols))
+        if dev_idx < 0 or dev_idx >= len(self.local_devices):
+            raise IndexError(
+                f"QDiskSpill.put_cols_async dev_idx={dev_idx} out of bounds for "
+                f"n_local_devices={len(self.local_devices)}"
+            )
+        arr = np.asarray(host_2d, dtype=self.dtype)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"QDiskSpill.put_cols_async requires 2D host_2d, got ndim={arr.ndim} shape={arr.shape}"
+            )
+        nr_tot, nc_tot = int(self.local_shape[1]), int(self.local_shape[2])
+        r0_i = int(r0)
+        h, w_src = int(arr.shape[0]), int(arr.shape[1])
+        if r0_i < 0 or r0_i + h > nr_tot:
+            raise IndexError(
+                f"QDiskSpill.put_cols_async rows [{r0_i}:{r0_i + h}) out of bounds for nr_tot={nr_tot}"
+            )
+        sc_arr = np.asarray(src_cols, dtype=np.int64).reshape(-1)
+        dc_arr = np.asarray(dst_cols, dtype=np.int64).reshape(-1)
+        if sc_arr.size != dc_arr.size:
+            raise ValueError(
+                f"QDiskSpill.put_cols_async column count mismatch: {sc_arr.size} != {dc_arr.size}"
+            )
+        if sc_arr.size == 0:
+            return
+        if int(sc_arr.min()) < 0 or int(sc_arr.max()) >= w_src:
+            raise IndexError(
+                f"QDiskSpill.put_cols_async src_cols [{int(sc_arr.min())}..{int(sc_arr.max())}] "
+                f"out of bounds for src width={w_src}"
+            )
+        if int(dc_arr.min()) < 0 or int(dc_arr.max()) >= nc_tot:
+            raise IndexError(
+                f"QDiskSpill.put_cols_async dst_cols [{int(dc_arr.min())}..{int(dc_arr.max())}] "
+                f"out of bounds for nc_tot={nc_tot}"
+            )
+        runs = tuple(_contiguous_col_runs(sc_arr, dc_arr))
         if not runs:
             return
         self._drop_prefetch(only_q=q_i)
-        arr = np.asarray(host_2d, dtype=self.dtype)
         arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
         nb = int(arr_c.nbytes)
         base_off = self._slot_dev_offset(q_i, dev_idx)
-        nc_tot = int(self.local_shape[2])
         itemsize = int(self.dtype.itemsize)
-        h = int(arr_c.shape[0])
-        lo = base_off + int(r0) * nc_tot * itemsize
+        lo = base_off + r0_i * nc_tot * itemsize
         hi = lo + max(0, h) * nc_tot * itemsize
         sp = self._scratch.stripe_pool(nb)
+        scratch = self._scratch
 
         def _worker(fd: int) -> None:
             _qspill_write_cols_worker(
-                fd, base_off, arr_c, nc_tot, int(r0), runs, itemsize, sp,
+                fd, base_off, arr_c, nc_tot, r0_i, runs, itemsize, sp,
+                scratch=scratch,
             )
             if hi > lo:
-                self._scratch._trailing_evict_after_write(fd, lo, hi - lo)
+                scratch._trailing_evict_after_write(fd, lo, hi - lo)
 
         self._scratch.submit_write_fn(lo, hi, nb, _worker, budget_cap=self.max_stage_bytes)
         self._slot_valid[q_i] = True
@@ -4735,12 +4977,13 @@ class ZDiskSpill:
         max_inflight: int = 2,
         io_threads: int = 4,
         coalesce_bytes: int = _DEFAULT_ZSPILL_COALESCE_BYTES,
+        agree: bool = True,
     ) -> _ZDiskSpillTilePrefetcher:
         """Open the parallel async tile prefetcher (using shared bounded stripe pool)."""
         if self._scratch.closed:
             raise RuntimeError(f"ZDiskSpill({self.path!r}) is already closed")
         self.close_tile_prefetcher(suppress_error=True)
-        self.flush(agree=False)
+        self.flush(agree=bool(agree))
         self._tile_pf_max_inflight = max(1, int(max_inflight))
         self._tile_pf_io_threads = max(1, int(io_threads))
         self._tile_pf_coalesce_bytes = max(1, int(coalesce_bytes))

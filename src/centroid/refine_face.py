@@ -133,6 +133,53 @@ def _safe_delete_arr(arr) -> None:
         raw.delete()
 
 
+def _release_orbital_source_entry(src) -> None:
+    """Release all device arrays and host spills held by one ``_STATE['sources']`` entry."""
+    if not isinstance(src, dict):
+        return
+    cur = src.get("u_grid_cur")
+    if isinstance(cur, tuple) and len(cur) >= 2:
+        _safe_delete_arr(cur[1])
+    src["u_grid_cur"] = None
+    pinned = src.get("u_grid_pinned")
+    if isinstance(pinned, dict):
+        for _pv in pinned.values():
+            _safe_delete_arr(_pv)
+        pinned.clear()
+    sk_list = src.get("slot_kpts_list")
+    if isinstance(sk_list, list):
+        for _sv in sk_list:
+            _safe_delete_arr(_sv)
+        sk_list.clear()
+    for _v in src.values():
+        _safe_delete_arr(_v)
+
+
+def _release_q_table_groups(groups) -> None:
+    """Release all device arrays inside a ``q_tables['groups']`` mapping and clear it."""
+    if not isinstance(groups, dict):
+        return
+    for grp_list in groups.values():
+        if isinstance(grp_list, (list, tuple)):
+            for grp in grp_list:
+                if isinstance(grp, dict):
+                    for _gv in grp.values():
+                        _safe_delete_arr(_gv)
+    groups.clear()
+
+
+def _release_q_table_entry(entry) -> None:
+    """Release all owned device arrays inside one ``_STATE['q_tables']`` entry."""
+    # entry is (caller_couplings, n_log, owned_dict); never delete caller_couplings
+    tbl = entry[2] if isinstance(entry, tuple) and len(entry) >= 3 else None
+    if isinstance(tbl, dict):
+        for k_t, v_t in tbl.items():
+            if k_t == "groups":
+                _release_q_table_groups(v_t)
+            else:
+                _safe_delete_arr(v_t)
+
+
 def release() -> None:
     """Drop the device tables (orbital sources, couplings, mesh setup, PCG cache); compiled programs stay."""
     pcg = _STATE.get("pcg_cache")
@@ -154,36 +201,11 @@ def release() -> None:
     sources = _STATE.get("sources")
     if isinstance(sources, dict):
         for src in sources.values():
-            if isinstance(src, dict):
-                cur = src.get("u_grid_cur")
-                if isinstance(cur, tuple) and len(cur) >= 2:
-                    _safe_delete_arr(cur[1])
-                pinned = src.get("u_grid_pinned")
-                if isinstance(pinned, dict):
-                    for _pv in pinned.values():
-                        _safe_delete_arr(_pv)
-                    pinned.clear()
-                sk_list = src.get("slot_kpts_list")
-                if isinstance(sk_list, list):
-                    for _sv in sk_list:
-                        _safe_delete_arr(_sv)
-                for _v in src.values():
-                    _safe_delete_arr(_v)
+            _release_orbital_source_entry(src)
     q_tables = _STATE.get("q_tables")
     if isinstance(q_tables, dict):
         for entry in q_tables.values():
-            # entry is (caller_couplings, n_log, owned_dict); never delete caller_couplings
-            tbl = entry[2] if isinstance(entry, tuple) and len(entry) >= 3 else None
-            if isinstance(tbl, dict):
-                for k_t, v_t in tbl.items():
-                    if k_t == "groups" and isinstance(v_t, dict):
-                        for grp_list in v_t.values():
-                            for grp in grp_list:
-                                if isinstance(grp, dict):
-                                    for _gv in grp.values():
-                                        _safe_delete_arr(_gv)
-                    else:
-                        _safe_delete_arr(v_t)
+            _release_q_table_entry(entry)
     _STATE.clear()
 
 
@@ -1272,9 +1294,9 @@ def _orbital_source(problem: RefineProblem, mesh, orbitals, card: float | None =
     hit = sources.get(key)
     if hit is not None and hit["reader"] is reader:
         return hit
-    sources.pop(key, None)
+    _release_orbital_source_entry(sources.pop(key, None))
     while len(sources) >= _MAX_SOURCES:
-        sources.pop(next(iter(sources)))
+        _release_orbital_source_entry(sources.pop(next(iter(sources))))
     n_dev = int(mesh.devices.size)
     by_k = NamedSharding(mesh, P(tuple(mesh.axis_names)))
     rep = NamedSharding(mesh, P())
@@ -3773,9 +3795,9 @@ def _q_tables(problem: RefineProblem, mesh, n_log: int, *, for_mesh: bool = Fals
     hit = slots.get(key)
     if hit is not None and hit[0] is problem.couplings and hit[1] == int(n_log):
         return hit[2]
-    slots.pop(key, None)
+    _release_q_table_entry(slots.pop(key, None))
     while len(slots) >= _MAX_Q_TABLES:
-        slots.pop(next(iter(slots)))
+        _release_q_table_entry(slots.pop(next(iter(slots))))
     rep = NamedSharding(mesh, P())
     put = lambda a: _put_q_array_chunked(np.ascontiguousarray(a), rep)
     r0, r1 = (int(v) for v in problem.right)
@@ -3845,7 +3867,7 @@ def _group_tables(t: dict, problem: RefineProblem, mesh, width: int) -> list:
                 n_q=sl.stop - sl.start, kq=put(t["kq_h"][sl]),
                 kq_b=batch_layout(put(t["kq_h"][sl]), mesh), c_b=batch_layout(put(c[sl]), mesh),
                 wv_b=batch_layout(put(t["wv_h"][sl]), mesh), wx_b=batch_layout(put(t["wx_h"][sl]), mesh)))
-        groups.clear()
+        _release_q_table_groups(groups)
         groups[width] = made
     return groups[width]
 
@@ -4652,6 +4674,19 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                 total += sum(float(v.nbytes) for v in sp_e.values())
         return total
 
+    live_g_spills_ref: list[list] = [[]]
+
+    def _live_g_spills_bytes() -> float:
+        total = 0.0
+        for sp in live_g_spills_ref[0]:
+            if sp is None:
+                continue
+            if is_q_spill(sp):
+                total += float(q_host_spill_nbytes(sp))
+            elif isinstance(sp, dict):
+                total += sum(float(v.nbytes) for v in sp.values())
+        return total
+
     def _q_L_host_bytes(q: int) -> float:
         elem_b = (4.0 if FACE_L_HOST_FP32 else 8.0) if q_is_real[q] else (8.0 if FACE_L_HOST_FP32 else 16.0)
         return elem_b * float(n_pad) * float(n_pad) * float(n_local_dev) / float(n_dev)
@@ -4668,7 +4703,11 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
         pcg["host_ram_per_process"] = host_ram_proc
         pcg["host_ram_per_rank"] = host_ram_proc / float(n_local_dev)
         host_cap = _UNIFIED_HOST_FRACTION * host_ram_proc
-        if host_cap <= 0.0 or (u_grid_proc + _live_L_host_bytes() + _q_L_host_bytes(q)) > host_cap:
+        live_g_bytes = _live_g_spills_bytes()
+        if (
+            host_cap <= 0.0
+            or (u_grid_proc + live_g_bytes + _live_L_host_bytes() + _q_L_host_bytes(q)) > host_cap
+        ):
             return
         if FACE_L_HOST_FP32:
             h_dt = np.float32 if q_is_real[q] else np.complex64
@@ -5260,13 +5299,16 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                                 _safe_delete_arr(res_arrs[_j])
                                 res_arrs[_j] = None
 
+                    live_g_spills_ref[0] = g_spills
                     try:
                         for iq, q in enumerate(grp):
                             if iq < n_gpu_grp:
                                 g_in = g_res_list[iq]
                                 g_res_list[iq] = None
                             else:
-                                g_in = restore_q_host_spill_streaming(g_spills[iq - n_gpu_grp], consume=True)
+                                sp_idx = iq - n_gpu_grp
+                                g_in = restore_q_host_spill_streaming(g_spills[sp_idx], consume=True)
+                                g_spills[sp_idx] = None
                             extra_res_b = sum(
                                 float(_g.nbytes) / float(n_dev)
                                 for _g in g_res_list if _g is not None and not _g.is_deleted()
@@ -5277,6 +5319,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                                 release_extra_fn=_release_remaining_res if extra_res_b > 0.0 else None,
                             )
                     finally:
+                        live_g_spills_ref[0] = []
                         for _g in g_res_list:
                             _safe_delete_arr(_g)
                         for sp in g_spills:
@@ -5526,13 +5569,15 @@ def exchange_sums_face(problem: RefineProblem, exact: RefineProblem, rows, latti
         if is_sharded_a:
             band_caps = _band_caps(exact, None, u, n_log, mesh, sharded_a=a_out, n_pad=n_pad,
                                    orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=budget)
-            for _a in a_out:
-                _a.delete()
         else:
             band_caps = _band_caps(exact, a_out, u, n_log, mesh, orbitals=orbitals,
                                    chunk_bytes=int(chunk_bytes), card=budget)
-            del a_out
     finally:
+        if is_sharded_a and a_out is not None:
+            for _a in a_out:
+                _safe_delete_arr(_a)
+        elif a_out is not None:
+            _safe_delete_arr(a_out)
         _safe_delete_arr(u)
     return RefineValue(0.5 * (j_v + j_x), j_v, j_x, None, band_caps)
 
