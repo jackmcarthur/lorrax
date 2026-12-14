@@ -1383,7 +1383,7 @@ def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
     for k, tau_args, t_pad, pack, n_active, active_count in entries:
         run = _device_window_runner(
             k, target._sharding, None, target._reduce,
-            bool(overlap) and target._gpu, target._omega_axis,
+            bool(overlap) and target._is_cuda, target._omega_axis,
             target._deferred_reduce,
             lhs=bool(getattr(k, "_uses_face_summa", False)))
         coeff = pack if target.is_grid else dict(pack, omega=target._omega)

@@ -646,6 +646,7 @@ class DeviceOmegaAccumulator:
         self._omega_axis = None
         self._replicated = NamedSharding(sharding.mesh, P())
         self._is_cuda = _is_cuda_target(sharding.mesh)
+        self._gpu = self._is_cuda
         self._frequencies = np.asarray(request.frequencies_ry, np.float64)
         pad = int(carrier) - int(request.parent_ry.shape[-1])
         if pad < 0:
@@ -689,6 +690,7 @@ class DeviceOmegaAccumulator:
         self._deferred_reduce = None
         self._replicated = NamedSharding(sharding.mesh, P())
         self._is_cuda = _is_cuda_target(sharding.mesh)
+        self._gpu = self._is_cuda
         self._grid_omega = np.asarray(jax.device_get(omega_vec), np.complex128)
         self._omega_axis = int(omega_axis)
         shapes = ((shape,) if reduce is None else (*shape[0], *shape[1]))
