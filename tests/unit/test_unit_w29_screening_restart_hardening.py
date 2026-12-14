@@ -782,9 +782,11 @@ def test_w29_p0_3_q_spill_view_handles_qdiskspill_and_hostspill(tmp_path):
         nested = _q_spill_view(view, [2, 0])
         sl_n = collectives.slice_host_spill(nested, 0, 1)
         np.testing.assert_array_equal(np.asarray(collectives.gather_to_host(sl_n))[0], data[3])
-        # Releasing a view must NOT close/unlink backing QDiskSpill!
+        # Releasing a view must NOT close backing QDiskSpill (note unlink_on_open=True)!
         collectives.release_host_spill(view)
-        assert not qdisk.closed and os.path.exists(qdisk.path)
+        assert not qdisk.closed and qdisk._fd is not None
+        sl_after = collectives.slice_host_spill(qdisk, 0, 1)
+        np.testing.assert_array_equal(np.asarray(collectives.gather_to_host(sl_after))[0], data[0])
     finally:
         qdisk.close(suppress_error=True, agree=False)
 
