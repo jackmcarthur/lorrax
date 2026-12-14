@@ -518,19 +518,47 @@ def _spin2_operator_rotate_kernel(mesh: Mesh, n_left: int, n_right: int,
 
 
 def unfold_galerkin_operator(op_irr: jax.Array, ibz: GalerkinIbzUnfold,
-                             mesh_xy: Mesh, *, left_is_target: bool = False) -> jax.Array:
-    """Unfold ``(nk_irr, rank_L, rank_R)`` at ``P(None,'x','y')`` to full BZ.
+                             mesh_xy: Mesh, *, left_is_target: bool = False,
+                             k_rows=None, irr_row: int | None = None) -> jax.Array:
+    """Unfold ``(nk_irr, rank_L, rank_R)`` at ``P(None,'x','y')`` to full BZ (or ``k_rows``).
 
     Uses ``symmetry_maps.unfold_isdf_operator(..., trs_rule='conj')`` for orbit
     permutation, Bloch wrap phase, and TRS conjugation, followed by the exact
-    2x2 spinor action when ``nspinor == 2``.
+    2x2 spinor action when ``nspinor == 2``.  When ``k_rows`` is supplied
+    (optionally paired with ``irr_row`` when ``op_irr`` holds a single IBZ row
+    ``(1, rank_L, rank_R)``), unfolds strictly those full-BZ rows so Class-II
+    1-k streaming holds at most ``2 * M_R`` on device.
     """
     import symmetry_maps
-    if int(op_irr.shape[0]) == int(ibz.nk_tot):
-        return op_irr
-    if int(op_irr.shape[0]) != int(ibz.nk_irr):
-        raise ValueError(
-            f"unfold_galerkin_operator: expected {ibz.nk_irr} IBZ rows, got {op_irr.shape[0]}")
+    if k_rows is None:
+        if int(op_irr.shape[0]) == int(ibz.nk_tot):
+            return op_irr
+        if int(op_irr.shape[0]) != int(ibz.nk_irr):
+            raise ValueError(
+                f"unfold_galerkin_operator: expected {ibz.nk_irr} IBZ rows, got {op_irr.shape[0]}")
+        irr_idx = ibz.irr_idx
+        sym_idx = ibz.sym_idx
+        q_irr_frac = ibz.k_irr_frac
+        spin_act = ibz.spin_action_full
+    else:
+        k_arr = np.asarray(k_rows, dtype=np.int32).reshape(-1)
+        if k_arr.size == 0:
+            raise ValueError("unfold_galerkin_operator: k_rows must be non-empty")
+        if irr_row is not None:
+            if int(op_irr.shape[0]) != 1:
+                raise ValueError(
+                    f"unfold_galerkin_operator: irr_row={irr_row} requires 1-row op_irr, "
+                    f"got {op_irr.shape[0]}")
+            irr_idx = np.zeros(k_arr.shape, dtype=np.int32)
+            q_irr_frac = ibz.k_irr_frac[int(irr_row):int(irr_row) + 1]
+        else:
+            if int(op_irr.shape[0]) != int(ibz.nk_irr):
+                raise ValueError(
+                    f"unfold_galerkin_operator: expected {ibz.nk_irr} IBZ rows, got {op_irr.shape[0]}")
+            irr_idx = ibz.irr_idx[k_arr]
+            q_irr_frac = ibz.k_irr_frac
+        sym_idx = ibz.sym_idx[k_arr]
+        spin_act = ibz.spin_action_full[k_arr]
     rank_L, rank_R = int(op_irr.shape[1]), int(op_irr.shape[2])
     ns = int(ibz.nspinor)
     use_target = bool(left_is_target and ibz.target_perm is not None)
@@ -546,11 +574,11 @@ def unfold_galerkin_operator(op_irr: jax.Array, ibz: GalerkinIbzUnfold,
         right_perm_sn = right_L_sn = None
     unfolded = symmetry_maps.unfold_isdf_operator(
         op_irr,
-        irr_idx=ibz.irr_idx,
-        sym_idx=ibz.sym_idx,
+        irr_idx=irr_idx,
+        sym_idx=sym_idx,
         sym_perm=left_perm_sn,
         L_table=left_L_sn,
-        q_irr_frac=ibz.k_irr_frac,
+        q_irr_frac=q_irr_frac,
         mesh_xy=mesh_xy,
         n_sym_spatial=int(ibz.n_sym_spatial),
         trs_rule="conj",
@@ -561,7 +589,7 @@ def unfold_galerkin_operator(op_irr: jax.Array, ibz: GalerkinIbzUnfold,
     )
     if ns == 2:
         rep = NamedSharding(mesh_xy, P())
-        spin_dev = device_put_process_local(ibz.spin_action_full, rep)
+        spin_dev = device_put_process_local(spin_act, rep)
         unfolded = _spin2_operator_rotate_kernel(
             mesh_xy, n_left, n_right, rank_L, rank_R)(unfolded, spin_dev)
     return unfolded
@@ -961,10 +989,17 @@ def write_galerkin_basis(path, basis: GalerkinBasis, *, wfn, meta,
               (nk, nb, int(nodes.nspinor) * int(nodes.shape[2])))
     values, shapes = (values, shapes) if nodes.target is not None else (
         values[:3], shapes[:3])
-    with SlabIO(staging, mode="w", mesh=mesh_xy) as io:
-        for name, value, shape in zip(_BASIS_ARRAYS, values, shapes):
-            io.create_dataset(name, shape=shape, dtype=value.dtype)
-            io.write_slab(name, value)
+    expected_bytes = sum(
+        int(np.prod(sh, dtype=np.int64)) * int(np.dtype(val.dtype).itemsize)
+        for val, sh in zip(values, shapes)
+    )
+    ds_names = tuple(_BASIS_ARRAYS[:len(values)])
+    with SlabIO(staging, mode="w", mesh=mesh_xy, expected_bytes=expected_bytes) as io:
+        for name, value, shape in zip(ds_names, values, shapes):
+            io.create_dataset(name, shape=shape, dtype=value.dtype, early_alloc=True)
+        io.prepare_contig_write(ds_names)
+        for name, value in zip(ds_names, values):
+            io.write_slab(name, value, async_contig=True)
         _basis_write_meta(io, basis, provenance)
     if process_rank() == 0:
         try:
@@ -1049,12 +1084,26 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
         centroid_lattice=centroid_lattice, node_indices=node_indices,
         node_lattice=node_lattice, band_range=band_range, bispinor=bispinor,
         refit_rcond=refit_rcond)
+    requested = np.asarray(node_indices, dtype=np.int64).reshape(-1, 3)
+    cent_arr = np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
+    fft_grid = tuple(int(v) for v in meta.fft_grid)
+    cent_lat = fft_grid if centroid_lattice is None else tuple(int(v) for v in centroid_lattice)
+    node_lat = fft_grid if node_lattice is None else tuple(int(v) for v in node_lattice)
     with SlabIO(os.path.abspath(os.fspath(path)), mode="r", mesh=mesh_xy) as io:
         stored = _basis_read_meta(io)
         mismatches = [key for key in expected if stored.get(key) != expected[key]]
         if mismatches:
             raise GalerkinBasisMismatch(
                 "Galerkin basis provenance mismatch: " + ", ".join(mismatches))
+        kept = requested[stored["node_keep"]]
+        targets_differ = not (
+            node_lat == cent_lat and kept.shape == cent_arr.shape
+            and np.array_equal(kept, cent_arr)
+        )
+        if need_backmap and targets_differ and not stored["targets"]:
+            raise GalerkinBasisMismatch(
+                "Galerkin basis was published without back-map targets (need_backmap=False)"
+            )
         carrier = _rank_carrier(stored["rank"], mesh_xy, extra_rank_pad)
         rows = P(None, None, ("x", "y"))
         c_spec = rows if ctilde_spec is None else ctilde_spec
@@ -1074,22 +1123,17 @@ def read_galerkin_basis(path, *, wfn, meta, centroid_indices, node_indices,
                 _BASIS_ARRAYS[2], shape=(nk_stored, nb_pad, nb_pad),
                 partition_spec=P(None, 'x', 'y'))
             if stored["targets"]:
-                t_carrier = _rank_carrier(
-                    stored["nspinor"] * stored["centroid_shape"][0], mesh_xy, 0)
+                t_phys = int(stored["nspinor"]) * int(stored["centroid_shape"][0])
+                t_carrier = _rank_carrier(t_phys, mesh_xy, 0)
                 target = io.read_slab(
                     _BASIS_ARRAYS[3], shape=(nk_stored, nb, t_carrier),
                     partition_spec=rows)
-    requested = np.asarray(node_indices, dtype=np.int64).reshape(-1, 3)
-    kept = requested[stored["node_keep"]]
     sym_use = sym
     if sym_use is None and nk_stored < int(stored["nk"]) and callable(getattr(wfn, "symmetry", None)):
         sym_use = wfn.symmetry()
-    fft_grid = tuple(int(v) for v in meta.fft_grid)
-    cent_lat = fft_grid if centroid_lattice is None else tuple(int(v) for v in centroid_lattice)
-    node_lat = fft_grid if node_lattice is None else tuple(int(v) for v in node_lattice)
     ibz_unfold = build_galerkin_ibz_unfold(
         wfn, sym_use, kept, node_lat,
-        centroids=(centroid_indices if stored["targets"] else None),
+        centroids=(centroid_indices if (stored["targets"] and need_backmap) else None),
         cent_lat=cent_lat, nspinor=stored["nspinor"])
     if nk_stored < int(stored["nk"]) and (
             ibz_unfold is None or int(ibz_unfold.nk_irr) != nk_stored):
@@ -1744,10 +1788,10 @@ def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
         centroid_lattice=tuple(int(v) for v in lattice), placement="none",
         bispinor=bool(bispinor), k_domain=str(k_domain),
         on_chunk=on_chunk, extra_centroid_families=extra_families,
+        single_face=True,
         print_fn=log.debug)
     nb_crop = nb if nb_pad > nb else None
-    psi_y, psi_x = loaded.faces
-    del psi_x
+    psi_y, _ = loaded.faces
     psi_y = _reshard_psi_y_fn(mesh_xy, nb_crop)(psi_y)
     if int(psi_y.shape[2]) != int(meta.nspinor) or int(psi_y.shape[1]) != nb:
         raise ValueError(
@@ -1755,8 +1799,7 @@ def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
             f"not carry ({nb} bands, {int(meta.nspinor)} spinor components)")
     if extra_indices is None:
         return psi_y
-    extra_y, extra_x = loaded.extra_faces[0]
-    del extra_x
+    extra_y, _ = loaded.extra_faces[0]
     extra_y = _reshard_psi_y_fn(mesh_xy, nb_crop)(extra_y)
     if int(extra_y.shape[2]) != int(meta.nspinor) or int(extra_y.shape[1]) != nb:
         raise ValueError(
@@ -2109,6 +2152,7 @@ def fit_galerkin_basis(
         rank_record_fn=None,
         k_storage: str = "ibz",
         batched_route: str = "auto",
+        need_backmap: bool = True,
         progress_fn=None,
 ) -> GalerkinBasis:
     """Sample the fitted window at the nodes (module docstring).
@@ -2156,7 +2200,7 @@ def fit_galerkin_basis(
             "centroid table and needs meta.mu_basis = None")
 
     labels, n_ops = _orbit_labels(nodes, node_lat, sym, "nodes")
-    if not same:
+    if not same and need_backmap:
         _orbit_labels(centroids, cent_lat, sym, "ISDF centroids (targets)")
     n_orbits = int(labels.max()) + 1
     pool = (np.asarray(candidate_nodes, dtype=np.int64).reshape(-1, 3)
@@ -2201,7 +2245,7 @@ def fit_galerkin_basis(
 
     _fused_target_phi = None
     with timing.section("ht.wfn_read"):
-        if same:
+        if same or not need_backmap:
             phi = _sample(wfn, meta, nodes, node_lat, bispinor, mesh_xy,
                           (b_start, b_end), band_chunk_size,
                           k_domain=sample_k_domain,
@@ -2322,7 +2366,7 @@ def fit_galerkin_basis(
                       and requested.shape == centroids.shape
                       and np.array_equal(requested, centroids))
     target = None
-    if not same:
+    if not same and need_backmap:
         if fused_target is not None:
             target = fused_target
             fused_target = None
@@ -2345,8 +2389,8 @@ def fit_galerkin_basis(
     loewdin = inv_half
     ibz_unfold = (build_galerkin_ibz_unfold(
         wfn, sym, nodes, node_lat,
-        centroids=(None if same else centroids), cent_lat=cent_lat,
-        nspinor=nspinor) if use_ibz else None)
+        centroids=(centroids if (not same and need_backmap) else None),
+        cent_lat=cent_lat, nspinor=nspinor) if use_ibz else None)
     seconds = time.perf_counter() - t0
     k_desc = (f"{int(sym.nk_red)}/{int(meta.nk_tot)} IBZ k" if use_ibz
               else f"{int(meta.nk_tot)} k")
@@ -2380,8 +2424,11 @@ def fit_galerkin_basis(
         ctilde=ctilde,
         basis_at_nodes=_node_interp(
             nodes, node_lat, nodal, meta=meta, wfn=wfn, nspinor=nspinor,
-            target=target, centroid_indices=None if same else centroids,
-            centroid_lattice=cent_lat, ibz_unfold=ibz_unfold),
+            target=target,
+            centroid_indices=(centroids if (not same and need_backmap) else None),
+            centroid_lattice=cent_lat,
+            n_targets=int(centroids.shape[0]),
+            ibz_unfold=ibz_unfold),
         rank_physical=rank_phys,
         band_range=(b_start, b_end),
         node_indices=_index_rows(nodes),

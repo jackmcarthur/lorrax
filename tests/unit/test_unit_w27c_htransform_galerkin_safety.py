@@ -816,7 +816,7 @@ def test_memory_plans_honest_pricing_scaling_and_distributed():
         backend="CUDA", linalg="auto", kgrid_coarse=(3, 3, 1),
     )
     s2_qbat = ht_qbat.stages[1]
-    assert 25.0e9 <= s2_qbat.peak_bytes <= 40.0e9, f"got {s2_qbat.peak_bytes / 1e9:.2f} GB"
+    assert 20.0e9 <= s2_qbat.peak_bytes <= 32.0e9, f"got {s2_qbat.peak_bytes / 1e9:.2f} GB"
     assert s2_qbat.scaling == "O(P)"
     assert "q-batched" in s2_qbat.bottleneck
     assert all(len(ln) <= blocks.WIDTH for ln in mp.memory_plan_lines(ht_qbat, verbose=True))

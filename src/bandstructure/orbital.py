@@ -27,14 +27,21 @@ import numpy as np
 from jax import lax, shard_map
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common.collectives import device_put_process_local
+from common.collectives import (
+    device_put_process_local,
+    is_host_spill,
+    release_host_spill,
+)
 from gw.qsgw_head import rotate_velocity_to_qp
 from runtime.padding import pad_axis, padded_axis
 from distrib_la import eigh_local, mesh_key as _mesh_key
 from .fh_interp import (
     _cached as _cached_kernel,
+    _herm_q_local,
     _make_flat_k_ifftn_fast,
     _newton_inv_masked,
+    ibz_unfold_cache_key,
+    should_force_face_route,
 )
 
 PAULI = np.array([[[0, 1], [1, 0]],
@@ -485,12 +492,25 @@ def _operator_R_batch_ifft_kernel(mesh, kgrid):
     return _cached_kernel(("operator_R_batch_ifft", _mesh_key(mesh), kgrid_t), _build)
 
 
+def _unfold_source_if_ibz(source_coefficients, kgrid, mesh, ibz_unfold):
+    """Expand IBZ ``source_coefficients`` ``(nk_irr, nb, rank)`` to full BZ when needed."""
+    nk_full = int(np.prod(kgrid))
+    if (ibz_unfold is not None
+            and int(source_coefficients.shape[0]) == int(ibz_unfold.nk_irr) < nk_full
+            and int(ibz_unfold.nk_tot) == nk_full):
+        from isdf.galerkin import unfold_galerkin_array
+        return unfold_galerkin_array(
+            source_coefficients, ibz_unfold, mesh, is_target=False)
+    return source_coefficients
+
+
 def _operator_R_batch(operator_cart, source_coefficients, kgrid, mesh, *,
-                      _conj_padded_coefficients=None):
+                      _conj_padded_coefficients=None, ibz_unfold=None):
     """Component-batched lattice image ``(nk, n_comp, rank, rank)`` on ``P(None, None, 'x', 'y')``."""
     if _conj_padded_coefficients is None:
+        src = _unfold_source_if_ibz(source_coefficients, kgrid, mesh, ibz_unfold)
         coefficients = pad_axis(
-            source_coefficients, operator_cart.shape[-1], axis=1).array
+            src, operator_cart.shape[-1], axis=1).array
         _conj_padded_coefficients = jnp.conj(coefficients)
     operator_basis = rotate_velocity_to_qp(
         operator_cart, _conj_padded_coefficients, mesh=mesh)
@@ -498,7 +518,7 @@ def _operator_R_batch(operator_cart, source_coefficients, kgrid, mesh, *,
 
 
 def _operator_R(operator_cart, source_coefficients, kgrid, mesh, *,
-                _conj_padded_coefficients=None):
+                _conj_padded_coefficients=None, ibz_unfold=None):
     """Lattice image ``(nk, rank, rank)`` of ONE band operator ``(1,k,n,n)``.
 
     The shared two-sided contraction is ``U^H O U``; here ``U = conj(C)``,
@@ -507,7 +527,8 @@ def _operator_R(operator_cart, source_coefficients, kgrid, mesh, *,
     """
     return _operator_R_batch(
         operator_cart, source_coefficients, kgrid, mesh,
-        _conj_padded_coefficients=_conj_padded_coefficients)[:, 0]
+        _conj_padded_coefficients=_conj_padded_coefficients,
+        ibz_unfold=ibz_unfold)[:, 0]
 
 
 def _component_batch_size(n_op: int, nk: int, rank: int, mesh,
@@ -554,8 +575,11 @@ def interpolate_band_operator(operator_cart, source_coefficients,
     second image ever being resident.
     """
     from bandstructure.fh_interp import (NODE_ROUTES, admit_node_route,
-                                         node_fourier, node_pair_table,
-                                         node_route_map)
+                                         node_fourier, node_fourier_1r_stream,
+                                         node_pair_table, node_route_map)
+    ibz_unfold = getattr(B_at_mu, "ibz_unfold", None)
+    source_coefficients = _unfold_source_if_ibz(
+        source_coefficients, kgrid, mesh, ibz_unfold)
     _check_shapes(operator_cart, source_coefficients, kgrid)
     rank = int(source_coefficients.shape[2])
     nq_carrier = int(path_coefficients.shape[0])
@@ -564,13 +588,15 @@ def interpolate_band_operator(operator_cart, source_coefficients,
             or len(kpath) > nq_carrier):
         raise ValueError('Path coefficients do not cover the requested k path')
     n_pass = nq_carrier // step
-    q_tab = np.zeros((nq_carrier, 3))
-    q_tab[:len(kpath)] = np.asarray(kpath)
+    q_tab_np = np.zeros((nq_carrier, 3))
+    q_tab_np[:len(kpath)] = np.asarray(kpath)
     # Device d holds carrier rows [d*n_pass, (d+1)*n_pass); pass p takes
     # row d*n_pass + p on every device, so no coefficient moves.
-    q_tab = np.swapaxes(q_tab.reshape(step, n_pass, 3), 0, 1)
+    q_tab_np = np.swapaxes(q_tab_np.reshape(step, n_pass, 3), 0, 1)
     table = node_pair_table(B_at_mu, kgrid, mesh)
+    code_is_host = is_host_spill(table["code"])
     batch = NamedSharding(mesh, P(('x', 'y'), None, None))
+    face_comp_sh = NamedSharding(mesh, P(None, None, "x", "y"))
 
     def _program_batch(route):
         @partial(jax.jit, out_shardings=NamedSharding(
@@ -595,7 +621,24 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                 (nq_carrier,) + out.shape[2:])
         return _scan
 
-    q_tab = device_put_process_local(q_tab, NamedSharding(mesh, P()))
+    def _program_stream_pass(route):
+        @partial(jax.jit, out_shardings=NamedSharding(
+            mesh, P(('x', 'y'), None, None, None)))
+        def _rot_pass(value, c):
+            if route == "q-batched":
+                c = jax.lax.with_sharding_constraint(c, batch)
+                return jnp.einsum('qmi,qamn,qnj->qaij', jnp.conj(c), value, c,
+                                  optimize=True)
+            v_f = jax.lax.with_sharding_constraint(value, face_comp_sh)
+            return node_route_map(
+                "face",
+                lambda v_one, c_one: jnp.einsum(
+                    'qmi,qamn,qnj->qaij', jnp.conj(c_one), v_one, c_one,
+                    optimize=True),
+                v_f, c)
+        return _rot_pass
+
+    q_tab = device_put_process_local(q_tab_np, NamedSharding(mesh, P()))
     conj_padded = jnp.conj(pad_axis(
         source_coefficients, operator_cart.shape[-1], axis=1).array)
     n_op = int(operator_cart.shape[0])
@@ -604,6 +647,12 @@ def interpolate_band_operator(operator_cart, source_coefficients,
         n_op, nk, rank, mesh, "orbital path band operator batch")
     parts = []
     scans: dict[int, object] = {}
+    stream_routes: dict[int, tuple[str, object]] = {}
+    c_tab_host_sh = (
+        jnp.swapaxes(
+            path_coefficients.reshape((step, n_pass) + path_coefficients.shape[1:]),
+            0, 1)
+        if code_is_host else None)
     for a0 in range(0, n_op, b_comp):
         a1 = min(a0 + b_comp, n_op)
         width = a1 - a0
@@ -613,19 +662,46 @@ def interpolate_band_operator(operator_cart, source_coefficients,
         if image_record_fn is not None:
             for j in range(width):
                 image_record_fn(a0 + j, operator_R[:, j])
-        if width not in scans:
-            scan_cache_key = (
-                "orbital_path_op_batch", _mesh_key(mesh), int(rank),
-                int(nq_carrier), int(n_pass), int(width), table["_cache_key"])
-            _, scans[width] = admit_node_route(
-                f"band operator on the path ({width} x {rank}^2)",
-                _program_batch,
-                (q_tab, path_coefficients, operator_R, table["code"]),
-                rank=rank, mesh_xy=mesh,
-                routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
-                cache_key=scan_cache_key)
-        parts.append(jax.block_until_ready(
-            scans[width](q_tab, path_coefficients, operator_R, table["code"])))
+        if code_is_host:
+            if width not in stream_routes:
+                _pr_sh = (face_comp_sh if use_low_mem_eigh
+                          else NamedSharding(mesh, P(("x", "y"), None, None, None)))
+                _pr_val = jax.ShapeDtypeStruct(
+                    (step, width, rank, rank), operator_R.dtype, sharding=_pr_sh)
+                stream_routes[width] = admit_node_route(
+                    f"band operator on the path 1-R streamed ({width} x {rank}^2)",
+                    _program_stream_pass,
+                    (_pr_val, c_tab_host_sh[0]),
+                    rank=rank, mesh_xy=mesh,
+                    routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+                    cache_key=("orbital_path_op_stream", _mesh_key(mesh),
+                               int(rank), int(step), int(width)))
+            rt_s, rot_fn = stream_routes[width]
+            pass_outs = []
+            for p_i in range(n_pass):
+                val_p = node_fourier_1r_stream(
+                    q_tab_np[p_i], operator_R, table["code"], table, mesh,
+                    route=rt_s, hermitian=True)
+                res_p = jax.block_until_ready(rot_fn(val_p, c_tab_host_sh[p_i]))
+                if isinstance(val_p, jax.Array) and not val_p.is_deleted():
+                    val_p.delete()
+                pass_outs.append(res_p)
+            stacked = jnp.swapaxes(jnp.stack(pass_outs, axis=0), 0, 1)
+            parts.append(stacked.reshape((nq_carrier,) + stacked.shape[2:]))
+        else:
+            if width not in scans:
+                scan_cache_key = (
+                    "orbital_path_op_batch", _mesh_key(mesh), int(rank),
+                    int(nq_carrier), int(n_pass), int(width), table["_cache_key"])
+                _, scans[width] = admit_node_route(
+                    f"band operator on the path ({width} x {rank}^2)",
+                    _program_batch,
+                    (q_tab, path_coefficients, operator_R, table["code"]),
+                    rank=rank, mesh_xy=mesh,
+                    routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+                    cache_key=scan_cache_key)
+            parts.append(jax.block_until_ready(
+                scans[width](q_tab, path_coefficients, operator_R, table["code"])))
         operator_R.delete()
     return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
 
@@ -746,9 +822,10 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     """
     from bandstructure.fh_interp import (
         NODE_ROUTES, admit_node_route, coarse_start_block, log_top_block,
-        newton_inv, node_fold_box, node_fourier, node_fourier_grid,
-        node_pair_table, node_route_map, pair_ws_grid_plan,
-        pair_ws_grid_plan_uses_fft, start_columns, top_block_eigh)
+        newton_inv, node_fold_box, node_fourier, node_fourier_1r_stream,
+        node_fourier_grid, node_pair_table, node_route_map,
+        pair_ws_grid_plan, pair_ws_grid_plan_uses_fft, start_columns,
+        top_block_eigh)
     from common.gpu_utils import shared_device_room
     a_f, n_f, shift = f_params
     Nx, Ny, Nz = (int(v) for v in grid)
@@ -760,32 +837,38 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     rep = NamedSharding(mesh, P())
     table = node_pair_table(B_at_mu, kgrid, mesh)
     code = table["code"]
+    stream_eval = bool(is_host_spill(fH_R) or is_host_spill(code))
     grid_plan = pair_ws_grid_plan(table, (Nx, Ny, Nz), (0.0, 0.0, 0.0))
     # q of every plane in C order (row i*Ny + j), periodically wrapped on tail.
     ij = np.stack(np.meshgrid(np.arange(Nx) / Nx, np.arange(Ny) / Ny,
                               indexing='ij'), -1).reshape(-1, 2)
     ij_pad = ij[np.arange(carrier) % n_plane]
-    Qz = np.zeros((Nz, carrier, 3))
-    Qz[:, :, :2] = ij_pad[None]
-    Qz[:, :, 2] = (np.arange(Nz) / Nz)[:, None]
-    Qz = device_put_process_local(Qz, rep)
+    Qz_np = np.zeros((Nz, carrier, 3))
+    Qz_np[:, :, :2] = ij_pad[None]
+    Qz_np[:, :, 2] = (np.arange(Nz) / Nz)[:, None]
+    Qz = device_put_process_local(Qz_np, rep)
     iz_arr = device_put_process_local(np.arange(Nz, dtype=np.int32), rep)
     f_params_dev = device_put_process_local(
         np.array([a_f, n_f, shift], dtype=np.float64), rep)
     rank = int(fH_R.shape[-1])
     nk = int(fH_R.shape[0])
+    ibz_unfold = getattr(B_at_mu, "ibz_unfold", None)
+    ibz_for_start = (
+        ibz_unfold
+        if (ibz_unfold is not None
+            and int(ctilde.shape[0]) == int(ibz_unfold.nk_irr) < nk)
+        else None)
     _p_dev = max(1, int(mesh.size))
+    _q_loc = max(1, carrier // _p_dev)
     analytic_plane_bytes = (
-        float(carrier // _p_dev) * 16.0
-        * (3.0 * float(rank) * float(rank)
-           + 5.0 * float(rank) * float(int(ctilde.shape[1]) + 32)))
+        16.0 * (float(_q_loc + 1) * float(rank) * float(rank)
+                + float(_q_loc) * 5.0 * float(rank) * float(int(ctilde.shape[1]) + 32)))
     _qbat_room = shared_device_room("grid_moments.qbat_route")
     _qbat_room_f = (float(_qbat_room)
                     if isinstance(_qbat_room, (int, float, np.integer, np.floating))
                     else 0.0)
-    _force_face = bool(use_low_mem_eigh) or (
-        _qbat_room_f > 0.0 and analytic_plane_bytes > 0.90 * _qbat_room_f
-    )
+    _force_face = should_force_face_route(
+        analytic_plane_bytes, _qbat_room_f, use_low_mem_eigh=use_low_mem_eigh)
     _n_box = int(grid_plan["n_box"])
     _box_fH_b = 16.0 * float(_n_box) * float(rank) * float(rank) / float(_p_dev)
     _fold_peak_need = 2.0 * _box_fH_b
@@ -795,7 +878,8 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                   else 0.0)
     _fft_q_count = 1 if _force_face else carrier
     use_grid_fft = (
-        pair_ws_grid_plan_uses_fft(grid_plan, _fft_q_count, aligned_start=True)
+        (not stream_eval)
+        and pair_ws_grid_plan_uses_fft(grid_plan, _fft_q_count, aligned_start=True)
         and not (_ws_room_f > 0.0 and _fold_peak_need > 0.45 * _ws_room_f)
     )
     if use_grid_fft:
@@ -810,10 +894,12 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
         p_idx = jnp.arange(carrier, dtype=jnp.int32) % n_plane
         axes = tuple(mesh.axis_names)
         q_mat_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+        q_eig_sh = NamedSharding(mesh, P(("x", "y"), None))
+        face_sh = NamedSharding(mesh, P(None, "x", "y"))
 
         if route == "q-batched":
             def _local_plane_solve(fH_q_l, x0_l, fp_l):
-                fH_q_h = 0.5 * (fH_q_l + jnp.swapaxes(fH_q_l, -1, -2).conj())
+                fH_q_h = _herm_q_local(fH_q_l)
                 values, vectors, steps_l, block_res_l = top_block_eigh(
                     fH_q_h, x0_l, (0, n_states))
                 energies, res_l = _newton_inv_masked(
@@ -830,13 +916,27 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                            P(), P(), P()),
                 check_vma=False)
 
+            if stream_eval:
+                @partial(jax.jit,
+                         out_shardings=(q_eig_sh, q_mat_sh, rep, rep, rep))
+                def _solve_q_stream(fH_q_raw, ctilde_in, columns_in, qz_in, fp):
+                    x0 = jax.lax.with_sharding_constraint(
+                        coarse_start_block(ctilde_in, kgrid, qz_in, columns_in,
+                                           ibz_unfold=ibz_for_start),
+                        q_mat_sh)
+                    return _sharded_plane(
+                        jax.lax.with_sharding_constraint(fH_q_raw, q_mat_sh),
+                        x0, fp)
+                return _solve_q_stream
+
             if use_grid_fft:
                 @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
                 def _solve_q(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
                     def one_plane(_, xs):
                         qz, iz = xs
                         x0 = jax.lax.with_sharding_constraint(
-                            coarse_start_block(ctilde_in, kgrid, qz, columns_in),
+                            coarse_start_block(ctilde_in, kgrid, qz, columns_in,
+                                               ibz_unfold=ibz_for_start),
                             q_mat_sh)
                         fH_q_raw = node_fourier_grid(
                             box_in, grid_plan, table, mesh, route="q-batched",
@@ -852,7 +952,8 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
             def _solve_q_compact(fH_in, code_in, ctilde_in, columns_in, Qz_in, fp):
                 def one_plane(_, qz):
                     x0 = jax.lax.with_sharding_constraint(
-                        coarse_start_block(ctilde_in, kgrid, qz, columns_in),
+                        coarse_start_block(ctilde_in, kgrid, qz, columns_in,
+                                           ibz_unfold=ibz_for_start),
                         q_mat_sh)
                     fH_q_raw = node_fourier(
                         qz, fH_in, code_in, table, mesh, route="q-batched",
@@ -864,6 +965,25 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                 return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
             return _solve_q_compact
 
+        if stream_eval:
+            @partial(jax.jit, out_shardings=(q_eig_sh, q_mat_sh, rep, rep, rep))
+            def _solve_face_stream(fH_q_face, ctilde_in, columns_in, qz_in, fp):
+                def one_q(fH_one, q_one):
+                    x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in,
+                                            ibz_unfold=ibz_for_start)
+                    values, vectors, steps, block_res = top_block_eigh(
+                        fH_one, x0, (0, n_states), mesh_xy=mesh)
+                    energies, residual = newton_inv(
+                        fp[0], fp[1], fp[2], values[:, :n_states].real)
+                    return (energies, vectors[:, :, :n_states], residual,
+                            steps, block_res)
+
+                e_p, v_p, res_p, st_p, br_p = node_route_map(
+                    "face", one_q,
+                    jax.lax.with_sharding_constraint(fH_q_face, face_sh), qz_in)
+                return e_p, v_p, jnp.max(res_p), jnp.max(st_p), jnp.max(br_p)
+            return _solve_face_stream
+
         if use_grid_fft:
             @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
             def _solve(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
@@ -871,12 +991,13 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                     qz, iz = xs
 
                     def one_q(q_one, q_idx):
-                        x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in)
+                        x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in,
+                                                ibz_unfold=ibz_for_start)
                         fH_q = node_fourier_grid(
                             box_in, grid_plan, table, mesh, route="face",
                             q_start=q_idx[0], q_count=1)
                         values, vectors, steps, block_res = top_block_eigh(
-                            fH_q, x0, (0, n_states))
+                            fH_q, x0, (0, n_states), mesh_xy=mesh)
                         energies, residual = newton_inv(
                             fp[0], fp[1], fp[2], values[:, :n_states].real)
                         return (energies, vectors[:, :, :n_states], residual,
@@ -894,11 +1015,12 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
         def _solve_compact(fH_in, code_in, ctilde_in, columns_in, Qz_in, fp):
             def one_plane(_, qz):
                 def one_q(q_one):
-                    x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in)
+                    x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in,
+                                            ibz_unfold=ibz_for_start)
                     fH_q = node_fourier(
                         q_one, fH_in, code_in, table, mesh, route="face")
                     values, vectors, steps, block_res = top_block_eigh(
-                        fH_q, x0, (0, n_states))
+                        fH_q, x0, (0, n_states), mesh_xy=mesh)
                     energies, residual = newton_inv(
                         fp[0], fp[1], fp[2], values[:, :n_states].real)
                     return (energies, vectors[:, :, :n_states], residual,
@@ -913,25 +1035,58 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
 
     columns = device_put_process_local(start_columns(
         rank, int(ctilde.shape[1])), rep)
-    if use_grid_fft:
+    _ibz_key = ibz_unfold_cache_key(ibz_for_start)
+    if stream_eval:
+        _pr_sh = (NamedSharding(mesh, P(None, "x", "y")) if _force_face
+                  else NamedSharding(mesh, P(("x", "y"), None, None)))
+        _pr_fh = jax.ShapeDtypeStruct((carrier, rank, rank), ctilde.dtype, sharding=_pr_sh)
+        solve_args = (_pr_fh, ctilde, columns, Qz[0], f_params_dev)
+        solve_tag = f"moment grid fH(q) 1-R streamed top block ({rank}^2)"
+        solve_key = ("grid_moments_solve_stream", _mesh_key(mesh),
+                     tuple(int(v) for v in kgrid), int(carrier), int(rank),
+                     int(n_states), _ibz_key)
+    elif use_grid_fft:
         solve_args = (box_fH, ctilde, columns, Qz, iz_arr, f_params_dev)
         solve_tag = f"moment grid fH(q) WS-FFT top block ({rank}^2)"
         solve_key = ("grid_moments_solve_wsfft", _mesh_key(mesh),
                      tuple(int(v) for v in kgrid), grid_plan["cache_key"],
-                     int(n_states))
+                     int(n_states), _ibz_key)
     else:
         solve_args = (fH_R, code, ctilde, columns, Qz, f_params_dev)
         solve_tag = f"moment grid fH(q) compact top block ({rank}^2)"
         solve_key = ("grid_moments_solve_compact", _mesh_key(mesh),
                      tuple(int(v) for v in kgrid), table["_cache_key"],
-                     int(n_states))
+                     int(n_states), _ibz_key)
     route, _solve = admit_node_route(
         solve_tag, _solve_program, solve_args, rank=rank, mesh_xy=mesh,
         routes=("face",) if _force_face else NODE_ROUTES,
         cache_key=solve_key,
         analytic_bytes=None if _force_face else analytic_plane_bytes)
 
-    E, V, residual, steps, block_res = _solve(*solve_args)
+    if stream_eval:
+        e_planes, v_planes = [], []
+        res_list, st_list, br_list = [], [], []
+        for iz in range(Nz):
+            fH_q_p = node_fourier_1r_stream(
+                Qz_np[iz], fH_R, code, table, mesh,
+                route=route, hermitian=(route == "face"))
+            ep, vp, rp, sp, brp = _solve(
+                fH_q_p, ctilde, columns, Qz[iz], f_params_dev)
+            jax.block_until_ready(vp)
+            if isinstance(fH_q_p, jax.Array) and not fH_q_p.is_deleted():
+                fH_q_p.delete()
+            e_planes.append(ep)
+            v_planes.append(vp)
+            res_list.append(rp)
+            st_list.append(sp)
+            br_list.append(brp)
+        E = jnp.stack(e_planes, axis=0)
+        V = jnp.stack(v_planes, axis=0)
+        residual = jnp.max(jnp.stack(res_list))
+        steps = jnp.max(jnp.stack(st_list))
+        block_res = jnp.max(jnp.stack(br_list))
+    else:
+        E, V, residual, steps, block_res = _solve(*solve_args)
     if log_fn is not None:
         steps_h, block_res_h = jax.device_get((steps, block_res))
         log_top_block(log_fn, "moments grid", int(ctilde.shape[1]),
@@ -939,8 +1094,11 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     jax.block_until_ready(E)
     if box_fH is not None:
         box_fH.delete()
-    elif consume and isinstance(fH_R, jax.Array) and not fH_R.is_deleted():
-        fH_R.delete()
+    elif consume:
+        if is_host_spill(fH_R):
+            release_host_spill(fH_R)
+        elif isinstance(fH_R, jax.Array) and not fH_R.is_deleted():
+            fH_R.delete()
 
     # Component-batched operator evaluation: accept either a single callable
     # returning (nk, n_op, rank, rank) or a sequence of per-component builders.
@@ -956,6 +1114,29 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
         box_o_b = 16.0 * float(_n_box) * float(width) * float(rank) * float(rank) / float(_p_dev)
         return not (o_room_f > 0.0 and 2.0 * box_o_b > 0.45 * o_room_f)
 
+    def _expect_stream_batch(O_sub, v_all):
+        @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, ("x", "y"), None)))
+        def _plane_diag(O_q, v_p):
+            if route == "q-batched":
+                return jnp.einsum("qan,qcab,qbn->cqn", jnp.conj(v_p), O_q, v_p, optimize=True).real
+            d_q = node_route_map(
+                "face",
+                lambda o_one, v_one: jnp.einsum(
+                    "qan,qcab,qbn->qcn", jnp.conj(v_one), o_one, v_one, optimize=True).real,
+                O_q, v_p)
+            return jnp.swapaxes(d_q, 0, 1)
+
+        d_planes = []
+        for iz in range(Nz):
+            O_q = node_fourier_1r_stream(
+                Qz_np[iz], O_sub, code, table, mesh, route=route, hermitian=True)
+            dp = jax.block_until_ready(_plane_diag(O_q, v_all[iz]))
+            if isinstance(O_q, jax.Array) and not O_q.is_deleted():
+                O_q.delete()
+            d_planes.append(dp)
+        return jnp.swapaxes(jnp.stack(d_planes, axis=0), 0, 1)
+
+    code_is_host = is_host_spill(code)
     D_parts = []
     if callable(operator_R_builders):
         O_all = operator_R_builders()
@@ -966,7 +1147,9 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
         for c0 in range(0, n_op, b_comp):
             c1 = min(c0 + b_comp, n_op)
             width = c1 - c0
-            if _can_fold_o(width):
+            if code_is_host:
+                D_parts.append(_expect_stream_batch(O_all[:, c0:c1], V))
+            elif _can_fold_o(width):
                 box_O = node_fold_box(O_all[:, c0:c1], code, grid_plan, mesh)
                 expect_fn = _grid_moments_expect_grid_kernel(
                     mesh, route, table, grid_plan, n_plane, carrier, width)
@@ -991,7 +1174,10 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
             O_batch = jnp.stack(O_list, axis=1)
             for arr in O_list:
                 arr.delete()
-            if _can_fold_o(width):
+            if code_is_host:
+                D_parts.append(_expect_stream_batch(O_batch, V))
+                O_batch.delete()
+            elif _can_fold_o(width):
                 box_O = node_fold_box(O_batch, code, grid_plan, mesh)
                 O_batch.delete()
                 expect_fn = _grid_moments_expect_grid_kernel(

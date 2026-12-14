@@ -18,7 +18,6 @@ covariant under the space group.
 same fH on a fine grid for the BSE.  The CLI is ``bandstructure.htransform``.
 """
 import hashlib
-import io
 import os
 import time
 from functools import partial
@@ -66,18 +65,29 @@ from common.sharding_fit import fit_sharding as _fit
 # the full mesh product.  ``common.staged_reshard`` owns the exact
 # product-band → product-r exchange used to put streamed wavefunctions there.
 from common.ws_images import (pair_ws_box_fft_grid, pair_ws_code_fourier,
+                              pair_ws_code_fourier_1r_step,
                               pair_ws_fold_box, pair_ws_grid_plan,  # noqa: F401
                               pair_ws_grid_plan_uses_fft,  # noqa: F401
-                              pair_ws_images, pair_ws_local_codes)
+                              pair_ws_images, pair_ws_local_codes,
+                              pair_ws_lut)
 from common.collectives import (
+    allocate_q_host_spill,
     device_put_process_local,
     gather_to_host,
+    is_host_spill,
+    is_q_spill,
+    release_host_spill,
     restore_from_host,
+    slice_host_spill,
     spill_to_host,
+    stream_q_host_row_slab_4d,
+    to_transpose_partner,
     transpose_xy,
+    write_q_host_slice,
+    write_q_host_subtile,
 )
 from runtime.padding import padded_axis
-from lxkit import atomic_write_bytes, ordered_psum, user_cache_dir
+from lxkit import ordered_psum, user_cache_dir
 from distrib_la import (cuda_lhs_jit, eigh_local, mesh_key as _mesh_key,
                         panel_matmul, plan as _linalg_plan)
 
@@ -364,6 +374,123 @@ def _orbit_kmeans_from_density(wfn, rho_window: np.ndarray, n_points: int,
     return np.asarray(idx, dtype=np.int64)
 
 
+def _detect_downfolded_bundle(input_dir: str, centroid_path: str,
+                              params: dict | None = None,
+                              mesh_xy: Mesh | None = None) -> bool:
+    """Detect whether ``centroid_path`` / ``input_dir`` belongs to a downfolded child bundle."""
+    from file_io.commit_state import rank0_read_payload
+
+    cpath = os.path.abspath(str(centroid_path)) if centroid_path else ""
+    idir = os.path.abspath(str(input_dir)) if input_dir else (
+        os.path.dirname(cpath) if cpath else ""
+    )
+    restart_hint = None
+    if params:
+        r_raw = params.get("restart_file")
+        if r_raw:
+            restart_hint = (r_raw if os.path.isabs(str(r_raw))
+                            else os.path.join(idir, str(r_raw)))
+
+    def _probe() -> bool:
+        if cpath and "downfold" in os.path.basename(cpath).lower():
+            return True
+        if cpath and os.path.isfile(cpath):
+            try:
+                with open(cpath, "r", encoding="utf-8", errors="ignore") as fh:
+                    for _ in range(8):
+                        ln = fh.readline()
+                        if not ln:
+                            break
+                        if not ln.lstrip().startswith("#"):
+                            break
+                        if "downfold" in ln.lower():
+                            return True
+            except OSError:
+                pass
+        cands = []
+        if restart_hint:
+            cands.append(restart_hint)
+        if idir:
+            cands.append(os.path.join(idir, "tmp", "zeta_V_W0_restart.h5"))
+            cands.append(os.path.join(idir, "zeta_V_W0_restart.h5"))
+        for rpath in cands:
+            if rpath and os.path.isfile(rpath):
+                try:
+                    from file_io.restart_bundle import read_downfold_provenance
+                    if read_downfold_provenance(rpath) is not None:
+                        return True
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    pass
+        return False
+
+    return bool(rank0_read_payload(
+        f"{cpath}:{idir}:downfold_probe",
+        stage="htransform.downfold_probe",
+        read=_probe,
+        mesh=mesh_xy,
+    ))
+
+
+def estimate_htransform_node_count(wfn, nb_fit: int, *, band_start: int = 0,
+                                   centroid_path: str = "", input_dir: str = "",
+                                   params: dict | None = None,
+                                   mesh_xy: Mesh | None = None) -> tuple[int, bool]:
+    """Single-source-of-truth Layer-1 node estimate for ``MEMORY PLAN`` & setup.
+
+    Matches :func:`bse.bse_jax._estimate_htransform_plan` and
+    :func:`htransform_nodes`: uses :func:`isdf.galerkin.htransform_node_budget`
+    instead of hardcoded ``nb_fit * 22`` and accounts for downfolded child
+    centroid decoupling.  Returns ``(n_nodes_est, is_decoupled)``.
+    """
+    from file_io.commit_state import rank0_read_payload
+    from isdf.galerkin import KMEANS_ABOVE
+
+    nbf = max(1, int(nb_fit))
+    ns = int(getattr(wfn, "nspinor", 1) or 1)
+    atom_types = getattr(wfn, "atom_types", None)
+    n_atoms = int(getattr(wfn, "nat", 0) or (len(atom_types) if atom_types is not None else 1) or 1)
+    fft_grid = getattr(wfn, "fft_grid", None)
+    n_rtot = (int(np.prod([int(v) for v in fft_grid]))
+              if fft_grid is not None else None)
+    n_mu_est = 0
+    if centroid_path:
+        cpath = os.path.abspath(str(centroid_path))
+
+        def _count_rows() -> int:
+            if not os.path.isfile(cpath):
+                return 0
+            try:
+                from file_io.centroids import count_centroid_rows
+                return int(count_centroid_rows(cpath))
+            except (OSError, ValueError, KeyError, RuntimeError):
+                return 0
+
+        n_mu_est = int(rank0_read_payload(
+            f"{cpath}:centroid_count",
+            stage="htransform.centroid_count",
+            read=_count_rows,
+            mesh=mesh_xy,
+        ))
+    is_downfolded = _detect_downfolded_bundle(
+        input_dir, centroid_path, params=params, mesh_xy=mesh_xy)
+    rank_short = (n_mu_est > 0 and ns * n_mu_est < nbf)
+    decoupled = bool(is_downfolded or rank_short)
+    budget_cap = n_rtot if (decoupled or n_mu_est <= 0) else n_mu_est
+    budget = htransform_node_budget(
+        n_bands=nbf,
+        nspinor=ns,
+        n_atoms=n_atoms,
+        cell_volume=getattr(wfn, "cell_volume", None),
+        n_semicore=0.0,
+        refined=(int(band_start) == 0),
+        max_nodes=budget_cap,
+    )
+    want = int(budget.n_nodes)
+    if (not decoupled) and n_mu_est > 0 and n_mu_est <= KMEANS_ABOVE * want:
+        return int(n_mu_est), False
+    return int(want), decoupled
+
+
 def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                      basis_path: str | None, log_fn=None,
                      rho_window: np.ndarray | None = None,
@@ -381,7 +508,9 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
     Up to ``KMEANS_ABOVE x want`` centroids the nodes are the ISDF centroids
     (rows on their own ``centroid_lattice``); above it an orbit-closed
     density-weighted k-means selection of ``want`` FFT-box points is built
-    and cached beside ``basis_path``.  Every rank must enter.
+    directly on ``rho_window`` (for ALL ``b0 >= 0``, zero extra WFN reads and
+    zero pair-product QRCP) and cached beside ``basis_path``.  Every rank
+    must enter.
     """
     import hashlib
     import json
@@ -400,14 +529,17 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
     n_atoms = int(getattr(wfn, "nat", len(getattr(wfn, "atom_types", (1,))) or 1))
     cell_volume = getattr(wfn, "cell_volume", None)
     n_sc = 0.0 if b0 > 0 else float(n_semicore)
+    sym_eff = sym
+    if sym_eff is None and isinstance(wfn, WfnLoader):
+        sym_eff = wfn.symmetry()
     # Scan rho_window when centroids exceed the absolute Weyl floor (subsampling)
     # OR when decouple_nodes=True (downfolded BSE centroid targets whose count
     # and placement cover only the BSE sub-window, not the full Galerkin manifold).
     rho_w = rho_window
-    if (rho_w is None and sym is not None and isinstance(wfn, WfnLoader)
+    if (rho_w is None and sym_eff is not None and isinstance(wfn, WfnLoader)
             and (bool(decouple_nodes)
                  or centroids.shape[0] > KMEANS_ABOVE * max(1, 4 * W))):
-        rho_w = _window_density_on_grid(wfn, sym, (b0, b1), mesh_xy)
+        rho_w = _window_density_on_grid(wfn, sym_eff, (b0, b1), mesh_xy)
     use_refined = (b0 == 0)
     n_rtot = int(np.prod(wfn.fft_grid)) if getattr(wfn, "fft_grid", None) is not None else None
     budget_cap = n_rtot if bool(decouple_nodes) else int(centroids.shape[0])
@@ -424,8 +556,14 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
     want = int(budget.n_nodes)
     if not bool(decouple_nodes) and centroids.shape[0] <= KMEANS_ABOVE * want:
         return (centroids, None) if return_cache_path else centroids
-    selector_name = ("centroid.kmeans_cli.orbit_kmeans_points" if b0 == 0
-                     else "bandstructure.fh_interp._orbit_kmeans_from_density")
+    if rho_w is None and sym_eff is not None and isinstance(wfn, WfnLoader):
+        rho_w = _window_density_on_grid(wfn, sym_eff, (b0, b1), mesh_xy)
+    use_density_kmeans = (rho_w is not None)
+    selector_name = (
+        "bandstructure.fh_interp._orbit_kmeans_from_density"
+        if use_density_kmeans
+        else "isdf.galerkin._expand_orbit_closed_nodes"
+    )
     params = dict(selector=selector_name,
                   version=NODE_SELECTION_VERSION, kmeans=KMEANS_VERSION,
                   n_points=want, spinor_bands=W, orbit=True, rho_power=1,
@@ -446,18 +584,14 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                 f"for {nb} file / {W} spinor bands (budget {want}, N_mu {centroids.shape[0]})")
             return (nodes, cache) if return_cache_path else nodes
     t0 = time.perf_counter()
-    if b0 == 0:
-        from centroid.kmeans_cli import orbit_kmeans_points
-        local = as_nodes(orbit_kmeans_points(
-            wfn_path, want, fit_window=((b0, b1), (b0, b1))))
-    elif rho_w is not None:
+    if use_density_kmeans:
         local = as_nodes(_orbit_kmeans_from_density(wfn, rho_w, want, mesh_xy))
     else:
         from isdf.galerkin import _expand_orbit_closed_nodes
         local = as_nodes(_expand_orbit_closed_nodes(
-            centroids[:0], centroids, sym,
+            centroids[:0], centroids, sym_eff,
             type("_M", (), {"fft_grid": wfn.fft_grid})(),
-            target_n=want)) if sym is not None else centroids[:want]
+            target_n=want)) if sym_eff is not None else centroids[:want]
     if cache is None:
         nodes = as_nodes(rank0_read(f"{wfn_path}:htransform_nodes",
                                     stage="htransform_nodes/broadcast",
@@ -500,7 +634,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              need_backmap: bool = True,
                              ctilde_spec: P | None = None,
                              centroid_lattice=None,
-                             decouple_galerkin_nodes: bool = False,
+                             decouple_galerkin_nodes: bool | str = False,
                              k_storage: str = "full_bz",
                              batched_route: str = "auto",
                              progress_fn=None):
@@ -524,6 +658,16 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     cent_lat = (fft_grid if centroid_lattice is None
                 else tuple(int(v) for v in centroid_lattice))
     centroids_arr = np.asarray(centroid_indices, dtype=np.int64).reshape(-1, 3)
+    nb_fit = int(band_range[1]) - int(band_range[0])
+    nspinor = int(meta.nspinor)
+    auto_decouple = (
+        isinstance(decouple_galerkin_nodes, str)
+        and decouple_galerkin_nodes.strip().lower() == "auto"
+    )
+    decouple_flag = (
+        (nspinor * int(centroids_arr.shape[0]) < nb_fit)
+        if auto_decouple else bool(decouple_galerkin_nodes)
+    )
     node_cache = None
     if wfn_path is None:
         nodes, node_lat = centroids_arr, cent_lat
@@ -532,7 +676,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
             wfn, centroid_indices, band_range, wfn_path=wfn_path,
             basis_path=basis_path, log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
             centroid_lattice=cent_lat,
-            decouple_nodes=bool(decouple_galerkin_nodes),
+            decouple_nodes=bool(decouple_flag),
             return_cache_path=True)
         same_as_centroids = (
             nodes.shape == centroids_arr.shape
@@ -580,20 +724,54 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
 
     # Fit strictly on IBZ k_domain="ibz" (when sym.nk_red < sym.nk_tot) so
     # sampling, metric NNLS, Loewdin, and disk galerkin_dft.h5 stay O(nk_irr).
-    basis = fit_galerkin_basis(
-        wfn, sym, meta, centroid_indices, mesh_xy, band_range,
-        node_indices=nodes,
-        centroid_lattice=cent_lat,
-        node_lattice=node_lat,
-        log_fn=log_fn,
-        band_chunk_size=band_chunk_size,
-        bispinor=bispinor,
-        refit_rcond=qr_eps,
-        rank_record_fn=rank_record_fn,
-        k_storage="ibz",
-        batched_route=batched_route,
-        progress_fn=progress_fn,
-    )
+    try:
+        basis = fit_galerkin_basis(
+            wfn, sym, meta, centroid_indices, mesh_xy, band_range,
+            node_indices=nodes,
+            centroid_lattice=cent_lat,
+            node_lattice=node_lat,
+            log_fn=log_fn,
+            band_chunk_size=band_chunk_size,
+            bispinor=bispinor,
+            refit_rcond=qr_eps,
+            rank_record_fn=rank_record_fn,
+            k_storage="ibz",
+            batched_route=batched_route,
+            need_backmap=bool(need_backmap),
+            progress_fn=progress_fn,
+        )
+    except ValueError as exc:
+        if (auto_decouple and not decouple_flag and wfn_path is not None
+                and "not positive definite" in str(exc)
+                and int(centroids_arr.shape[0]) < int(np.prod(fft_grid))):
+            log_fn(
+                f"  [nodes] centroid set ({centroids_arr.shape[0]} sites) could not "
+                f"resolve {nb_fit}-band Galerkin Gram; auto-decoupling nodes onto "
+                "the FFT grid"
+            )
+            nodes, node_cache = htransform_nodes(
+                wfn, centroid_indices, band_range, wfn_path=wfn_path,
+                basis_path=basis_path, log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
+                centroid_lattice=cent_lat, decouple_nodes=True,
+                return_cache_path=True)
+            node_lat = fft_grid
+            basis = fit_galerkin_basis(
+                wfn, sym, meta, centroid_indices, mesh_xy, band_range,
+                node_indices=nodes,
+                centroid_lattice=cent_lat,
+                node_lattice=node_lat,
+                log_fn=log_fn,
+                band_chunk_size=band_chunk_size,
+                bispinor=bispinor,
+                refit_rcond=qr_eps,
+                rank_record_fn=rank_record_fn,
+                k_storage="ibz",
+                batched_route=batched_route,
+                need_backmap=bool(need_backmap),
+                progress_fn=progress_fn,
+            )
+        else:
+            raise
     if publish:
         if basis.expanded_from and node_cache is not None:
             from common.collectives import rank0_atomic_file_transaction
@@ -799,11 +977,12 @@ _NODE_TABLES: dict = {}
 
 
 def clear_node_tables() -> int:
-    """Delete and clear cached GPU ``jax.Array`` buffers in ``_NODE_TABLES``.
+    """Delete and clear cached GPU/host WS buffers in ``_NODE_TABLES``.
 
     Reclaims cached int16 Wigner–Seitz pair-code tiles (0.63 GB on 50 Ry,
-    6+ GB on 80 Ry) once H-transform interpolation finishes and before
-    downstream stages such as BSE Davidson/Haydock allocate solver memory.
+    6+ GB on 80 Ry — both GPU ``jax.Array`` and Tier-2 host spills) once
+    H-transform interpolation finishes and before downstream stages such as
+    BSE Davidson/Haydock allocate solver memory.
     Returns the number of table entries cleared.
     """
     n_cleared = len(_NODE_TABLES)
@@ -812,13 +991,18 @@ def clear_node_tables() -> int:
         if not isinstance(table, dict):
             continue
         for val in table.values():
-            if isinstance(val, jax.Array) and id(val) not in seen:
+            if id(val) in seen:
+                continue
+            if isinstance(val, jax.Array):
                 seen.add(id(val))
                 try:
                     if not val.is_deleted():
                         val.delete()
-                except Exception:  # noqa: BLE001
+                except RuntimeError:
                     pass
+            elif is_host_spill(val):
+                seen.add(id(val))
+                release_host_spill(val)
     _NODE_TABLES.clear()
     return n_cleared
 
@@ -875,9 +1059,13 @@ def _load_ws_disk_cache(cache_path, kgrid_t, expected_tile_shapes):
 
 
 def _save_ws_disk_cache(cache_path, kgrid_t, patterns, img, valid, tiles) -> None:
-    """Atomically write validated WS tie-code tiles; best-effort on RO FS."""
+    """Atomically stream WS tie-code tiles directly to disk (zero BytesIO copy)."""
+    path_str = os.fspath(cache_path)
+    parent = os.path.dirname(path_str)
+    tmp_path = f"{path_str}.tmp.{os.getpid()}.{time.monotonic_ns()}"
     try:
-        buf = io.BytesIO()
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         payload = {
             "version": np.int64(_WS_DISK_CACHE_VERSION),
             "kgrid": np.asarray(kgrid_t, dtype=np.int64),
@@ -887,13 +1075,35 @@ def _save_ws_disk_cache(cache_path, kgrid_t, patterns, img, valid, tiles) -> Non
         }
         for i, t in enumerate(tiles):
             payload[f"tile_{i}"] = np.asarray(t, dtype=np.int16)
-        np.savez(buf, **payload)
-        atomic_write_bytes(cache_path, buf.getvalue())
+        with open(tmp_path, "wb") as fh:
+            np.savez(fh, **payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path_str)
     except OSError:
-        pass
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
-def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
+def _put_ws_code_host_spill(shape: tuple[int, ...], sharding: NamedSharding,
+                            payload: dict, index_key_fn):
+    """Stage ``(n_c, r0, r1)`` int16 WS tiles into a 1-R ``QHostSpill`` (<= 1-R HBM)."""
+    n_c = int(shape[0])
+    spill = allocate_q_host_spill(shape, np.int16, sharding, preallocate=True)
+    slab_shape = (1,) + tuple(shape[1:])
+    for r in range(n_c):
+        sub = {k: np.ascontiguousarray(v[r:r + 1]) for k, v in payload.items()}
+        slab = jax.make_array_from_callback(
+            slab_shape, sharding, lambda ix, p=sub: p[index_key_fn(ix[1:])])
+        write_q_host_slice(spill, r, slab, delete=True)
+    return spill
+
+
+def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh, *,
+                    spill_to_host: bool | None = None) -> dict:
     """Per-pair Wigner–Seitz code tables of the node-pair R tensors.
 
     Built once per (k grid, node and target geometry) from
@@ -905,9 +1115,11 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
     are zero).  ``code`` ``(n_c, rank, rank)`` (node x node: fH_R, operator
     images) and ``target_code`` ``(n_c, t_carrier, rank)`` (target x node:
     the back-map L_R; ``code`` itself when the targets are the nodes) are
-    placed on the face layout ``P(None, 'x', 'y')``, each rank building only
-    its own tile in bounded host chunks and persisting the validated local
-    tiles under ``lxkit.user_cache_dir('ws_code_tables')``. The only
+    placed on the face layout ``P(None, 'x', 'y')`` (Tier 1 GPU-resident when
+    ``tiles / P <= 25% room``, or Tier 2 1-R host-staged ``QHostSpill`` when
+    room is tight or ``spill_to_host=True``), each rank building only its own
+    tile in bounded host chunks and streaming the validated local tiles
+    directly to ``lxkit.user_cache_dir('ws_code_tables')``.  The only
     replicated code data is the small tie-pattern LUT; no all-site pair
     matrix is retained.  Admitted by ``lxkit.memory`` (one route: the face).
     """
@@ -920,23 +1132,35 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
     rank, ns = int(B_at_mu.shape[0]), int(B_at_mu.shape[1])
     t_carrier = rank if targets is None else int(B_at_mu.target.shape[2])
     kgrid_t = tuple(int(v) for v in kgrid)
-    key = (_mesh_key(mesh_xy), kgrid_t, nodes.tobytes(),
-           None if targets is None else targets.tobytes(),
-           np.asarray(B_at_mu.lattice_bohr).tobytes(), int(B_at_mu.sys_dim),
-           rank, ns, t_carrier)
-    table = _NODE_TABLES.get(key)
-    if table is not None:
-        return table
     n = nodes.shape[0]
     n_c = int(np.prod(kgrid_t))
     ranks = int(mesh_xy.size)
     stage = f"htransform WS code tables ({n_c} x {t_carrier} x {rank})"
     tiles = 2.0 * n_c * rank * (rank + (0 if targets is None else t_carrier))
     room = shared_device_room(stage)
+    room_val = int(room) if isinstance(room, (int, np.integer)) else 0
+    if spill_to_host is None:
+        host_staged = (
+            room_val > 0 and n_c > 1
+            and (tiles / max(ranks, 1)) > 0.25 * float(room_val)
+        )
+    else:
+        host_staged = bool(spill_to_host)
+    key = (_mesh_key(mesh_xy), kgrid_t, nodes.tobytes(),
+           None if targets is None else targets.tobytes(),
+           np.asarray(B_at_mu.lattice_bohr).tobytes(), int(B_at_mu.sys_dim),
+           rank, ns, t_carrier, bool(host_staged))
+    table = _NODE_TABLES.get(key)
+    if table is not None:
+        return table
+    admit_tiles = (tiles / max(n_c, 1)) if host_staged else tiles
+    admit_label = (
+        "1-R int16 code slab (host-staged QHostSpill)"
+        if host_staged else "int16 code tiles (exact extents)"
+    )
     memory.admit(stage, (("face", memory.Price(
-        operands=memory.Term(0.0, tiles, "int16 code tiles (exact extents)"),
-        ranks=ranks, label=stage)),),
-        int(room) if isinstance(room, (int, np.integer)) else 0)
+        operands=memory.Term(0.0, admit_tiles, admit_label),
+        ranks=ranks, label=stage)),), room_val)
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
 
     def carried(extent, count, offset):
@@ -968,6 +1192,7 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
     cached = _load_ws_disk_cache(cache_path, kgrid_t, expected_tile_shapes)
     all_hit = bool(np.all(all_gather_processes(
         np.array([1 if cached is not None else 0], dtype=np.int64)) == 1))
+    put_fn = _put_ws_code_host_spill if host_staged else _put_ws_code_chunked
     if all_hit and cached is not None:
         patterns, img_arr, valid_arr, flat_tiles = cached
         kgrid_arr = np.asarray(kgrid_t, dtype=np.int64)
@@ -975,8 +1200,9 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
         for (shape, _row), local in zip(layouts, indices):
             payload = {index_key(ix[1:]): arr for ix, arr in
                        zip(local, flat_tiles[start:start + len(local)])}
-            placed.append(_put_ws_code_chunked(shape, face, payload, index_key))
+            placed.append(put_fn(shape, face, payload, index_key))
             start += len(local)
+        del flat_tiles
     else:
         images = pair_ws_images(
             kgrid_t, B_at_mu.lattice_bohr,
@@ -996,22 +1222,36 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
         if patterns.size >= np.iinfo(np.int16).max:
             raise ValueError("node_pair_table: tie patterns exceed the int16 code")
         remap = np.searchsorted(patterns, local_patterns).astype(np.int16)
-        placed, flat_tiles, start = [], [], 0
+        # Convert local_codes in-place so host RAM stays ~1x instead of 2x
+        # (local_codes + flat_tiles) before direct streaming disk save.
+        flat_tiles: list = []
+        layout_payloads: list[tuple[tuple[int, ...], dict]] = []
+        start = 0
         for (shape, row), local in zip(layouts, indices):
             payload = {}
-            for ix, c in zip(local, local_codes[start:start + len(local)]):
+            for offset_i, ix in enumerate(local):
+                raw_c = local_codes[start + offset_i]
+                local_codes[start + offset_i] = None
                 arr = np.where(
                     (row[ix[1]][:, None] >= 0)[None]
-                    & (node[ix[2]][None, :] >= 0)[None], remap[c], 0).astype(
+                    & (node[ix[2]][None, :] >= 0)[None], remap[raw_c], 0).astype(
                         np.int16, copy=False)
+                del raw_c
                 payload[index_key(ix[1:])] = arr
                 flat_tiles.append(arr)
-            placed.append(_put_ws_code_chunked(shape, face, payload, index_key))
+            layout_payloads.append((shape, payload))
             start += len(local)
+        del local_codes
         img_arr, valid_arr, kgrid_arr = (
             images["img"], images["valid"], images["kgrid"])
         _save_ws_disk_cache(
             cache_path, kgrid_t, patterns, img_arr, valid_arr, flat_tiles)
+        del flat_tiles
+        placed = [
+            put_fn(shape, face, payload, index_key)
+            for shape, payload in layout_payloads
+        ]
+        del layout_payloads
     code = placed[0]
     target_code = placed[-1]
     bits = np.left_shift(np.int64(1), np.arange(img_arr.shape[1], dtype=np.int64))
@@ -1021,6 +1261,7 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
     # The staged face→q exchange factories issue collectives, so they are built
     # here, synchronously on every rank and outside every jit.
     table = dict(scalar, code=code, target_code=target_code,
+                 host_staged=bool(host_staged),
                  exchange=face_to_batch_reshard(mesh_xy),
                  exchange_comp=face_to_batch_reshard(mesh_xy, lead=1),
                  _cache_key=key)
@@ -1067,6 +1308,60 @@ def compile_and_price(cache_key, build_fn, operands):
     if ckey is not None:
         _COMPILED_CACHE[ckey] = (ex, got)
     return ex, got
+
+
+def should_force_face_route(analytic_qbat_new: float, room_bytes: float, *,
+                            use_low_mem_eigh: bool = False,
+                            threshold: float = 0.90) -> bool:
+    """Single-source-of-truth route gate shared by htransform, bse_setup, and orbital."""
+    if bool(use_low_mem_eigh):
+        return True
+    room_f = float(room_bytes) if isinstance(
+        room_bytes, (int, float, np.integer, np.floating)) else 0.0
+    return room_f > 0.0 and float(analytic_qbat_new) > float(threshold) * room_f
+
+
+def _herm_q_local(mat):
+    """True in-place-friendly 4x4 block Hermitization of ``(q_local, R, R)`` (0.062x scratch).
+
+    For ``R >= 256``, slices and updates 3D ``(1, b, b)`` blocks directly on
+    ``mat`` with ``optimization_barrier`` before each write-back (preventing
+    in-place transpose aliasing while keeping temp scratch at ``1/16 * R^2``
+    = ``0.062x`` instead of ``1-2x`` full-matrix copies).  Bit-exact (0.0 err)
+    to ``0.5 * (mat + mat^H)``.
+    """
+    if mat.ndim < 3 or int(mat.shape[-1]) != int(mat.shape[-2]):
+        return 0.5 * (mat + jnp.swapaxes(mat, -1, -2).conj())
+    r0 = int(mat.shape[-1])
+    if r0 < 256 or mat.ndim != 3:
+        return 0.5 * (mat + jnp.swapaxes(mat, -1, -2).conj())
+    q_loc = int(mat.shape[0])
+    b = r0 // 4
+    edges = (0, b, 2 * b, 3 * b, r0)
+
+    def _q_body(qi, buf):
+        qi32 = jnp.asarray(qi, dtype=jnp.int32)
+        for bi in range(4):
+            i0, i1 = edges[bi], edges[bi + 1]
+            h = i1 - i0
+            i0_32 = jnp.int32(i0)
+            d = lax.dynamic_slice(buf, (qi32, i0_32, i0_32), (1, h, h))[0]
+            d = lax.optimization_barrier(0.5 * (d + jnp.conj(d.T)))
+            buf = lax.dynamic_update_slice(buf, d[None], (qi32, i0_32, i0_32))
+            for bj in range(bi + 1, 4):
+                j0, j1 = edges[bj], edges[bj + 1]
+                w = j1 - j0
+                j0_32 = jnp.int32(j0)
+                a_blk = lax.dynamic_slice(buf, (qi32, i0_32, j0_32), (1, h, w))[0]
+                b_blk = lax.dynamic_slice(buf, (qi32, j0_32, i0_32), (1, w, h))[0]
+                h_ij = lax.optimization_barrier(0.5 * (a_blk + jnp.conj(b_blk.T)))
+                buf = lax.dynamic_update_slice(buf, h_ij[None], (qi32, i0_32, j0_32))
+                buf = lax.dynamic_update_slice(buf, jnp.conj(h_ij.T)[None], (qi32, j0_32, i0_32))
+        return buf
+
+    if q_loc == 1:
+        return _q_body(jnp.int32(0), mat)
+    return lax.fori_loop(0, q_loc, _q_body, mat)
 
 
 def hermitize_face(x, mesh_xy: Mesh):
@@ -1130,7 +1425,229 @@ def node_fourier(batch_k, operator_R, code, table, mesh_xy: Mesh, *,
             mat, _fit(mesh_xy, q_spec, mat.shape, "node_fourier.X_q(qbatch)"))
     if not hermitian:
         return mat
-    return 0.5 * (mat + jnp.swapaxes(mat, -1, -2).conj())
+    return _herm_q_local(mat)
+
+
+def _pair_ws_lut_kernel(mesh_xy: Mesh, table: dict):
+    """Cached JIT computing replicated ``(n_c, b_q, n_pat)`` WS phase LUT."""
+    def _build():
+        rep = NamedSharding(mesh_xy, P())
+        scalar_tab = {
+            "img": table["img"],
+            "valid": table["valid"],
+            "weights": table["weights"],
+        }
+
+        @partial(jax.jit, out_shardings=rep)
+        def _lut(k_batch):
+            return pair_ws_lut(scalar_tab, k_batch)
+
+        return _lut
+
+    return _cached(("ws_lut_1r", _mesh_key(mesh_xy), table["_cache_key"]), _build)
+
+
+def _zeros_face_kernel(mesh_xy: Mesh, shape: tuple[int, ...], dtype, spec: P):
+    """Cached zero-allocator on ``face`` sharding (zero H2D)."""
+    sh_t = tuple(int(s) for s in shape)
+    dt = jnp.dtype(dtype)
+
+    def _build():
+        sh = _fit(mesh_xy, spec, sh_t, "node_fourier_1r.acc")
+
+        @partial(jax.jit, out_shardings=sh)
+        def _zeros():
+            return jnp.zeros(sh_t, dtype=dt)
+
+        return _zeros
+
+    return _cached(("zeros_face_1r", _mesh_key(mesh_xy), sh_t, str(dt), tuple(spec)), _build)
+
+
+def _slice_axis0_1r_kernel(mesh_xy: Mesh, spec: P):
+    """Cached 1-row axis-0 dynamic slice preserving sharding (1 compile for all R)."""
+    def _build():
+        sh = NamedSharding(mesh_xy, spec)
+        rep = NamedSharding(mesh_xy, P())
+
+        @partial(jax.jit, in_shardings=(sh, rep), out_shardings=sh)
+        def _sl(arr, r_idx):
+            return lax.dynamic_slice_in_dim(arr, r_idx, 1, axis=0)
+
+        return _sl
+
+    return _cached(("slice_ax0_1r", _mesh_key(mesh_xy), tuple(spec)), _build)
+
+
+def _slice_lut_r_kernel(mesh_xy: Mesh):
+    """Cached 1-R slice of replicated ``(n_c, b_q, n_pat)`` LUT."""
+    def _build():
+        rep = NamedSharding(mesh_xy, P())
+
+        @partial(jax.jit, in_shardings=(rep, rep), out_shardings=rep)
+        def _sl(lut_all, r_idx):
+            return lax.dynamic_slice_in_dim(lut_all, r_idx, 1, axis=0)[0]
+
+        return _sl
+
+    return _cached(("slice_lut_1r", _mesh_key(mesh_xy)), _build)
+
+
+def _accum_1r_kernel(mesh_xy: Mesh, batched_comp: bool, sharded_face: bool):
+    """Cached donated 1-R accumulator into ``(b_q, [n_comp,] m, rank)`` on ``face``."""
+    def _build():
+        face_spec = P(None, None, "x", "y") if batched_comp else P(None, "x", "y")
+        code_spec = P(None, "x", "y")
+        if sharded_face:
+            face_sh = NamedSharding(mesh_xy, face_spec)
+            _sharded = shard_map(
+                lambda a_l, op_l, c_l, lut_l: pair_ws_code_fourier_1r_step(
+                    a_l, op_l[0], c_l[0], lut_l),
+                mesh=mesh_xy,
+                in_specs=(face_spec, face_spec, code_spec, P()),
+                out_specs=face_spec, check_vma=False,
+            )
+
+            @partial(jax.jit, donate_argnums=(0,), out_shardings=face_sh)
+            def _accum_sharded(acc, op_r, code_r, lut_r):
+                return _sharded(acc, op_r, code_r, lut_r)
+
+            return _accum_sharded
+
+        @partial(jax.jit, donate_argnums=(0,))
+        def _accum_fallback(acc, op_r, code_r, lut_r):
+            return pair_ws_code_fourier_1r_step(acc, op_r[0], code_r[0], lut_r)
+
+        return _accum_fallback
+
+    return _cached(("accum_1r", _mesh_key(mesh_xy), bool(batched_comp),
+                    bool(sharded_face)), _build)
+
+
+def _finalize_1r_kernel(mesh_xy: Mesh, route: str, hermitian: bool,
+                        batched_comp: bool, table: dict, acc_shape: tuple[int, ...]):
+    """Cached post-1R-stream finalizer (face Hermitize or staged face->q exchange)."""
+    sh_t = tuple(int(s) for s in acc_shape)
+
+    def _build():
+        face_spec = P(None, None, "x", "y") if batched_comp else P(None, "x", "y")
+        q_spec = P(("x", "y"), None, None, None) if batched_comp else P(("x", "y"), None, None)
+        if route == "face":
+            face_sh = _fit(mesh_xy, face_spec, sh_t, "node_fourier_1r.face")
+
+            @partial(jax.jit, donate_argnums=(0,), out_shardings=face_sh)
+            def _fin_face(mat):
+                return hermitize_face(mat, mesh_xy) if hermitian else mat
+
+            return _fin_face
+
+        q_sh = _fit(mesh_xy, q_spec, sh_t, "node_fourier_1r.qbatch")
+
+        @partial(jax.jit, out_shardings=q_sh)
+        def _fin_q(mat):
+            if (not batched_comp
+                    and face_to_batch_reshard_supported(mesh_xy, mat.shape, axes=("x", "y"))):
+                mat = table["exchange"](mat)
+            elif (batched_comp
+                    and table.get("exchange_comp") is not None
+                    and face_to_batch_reshard_supported(
+                        mesh_xy, (mat.shape[0], mat.shape[2], mat.shape[3]),
+                        axes=("x", "y"))):
+                mat = jnp.moveaxis(
+                    table["exchange_comp"](jnp.moveaxis(mat, 1, 0)), 0, 1)
+            else:
+                mat = jax.lax.with_sharding_constraint(mat, q_sh)
+            return _herm_q_local(mat) if hermitian else mat
+
+        return _fin_q
+
+    return _cached(("finalize_1r", _mesh_key(mesh_xy), route, bool(hermitian),
+                    bool(batched_comp), table["_cache_key"], sh_t), _build)
+
+
+def node_fourier_1r_stream(batch_k, operator_R, code, table: dict,
+                           mesh_xy: Mesh, *, route: str = "face",
+                           hermitian: bool = True) -> jax.Array:
+    """Class-II 1-``R`` streamed multi-``q`` Fourier sum (``<= 2 * M_R / N_k`` slab HBM).
+
+    Streams ``(operator_R[r], code[r])`` ONE lattice ``R``-slab at a time from
+    host ``QHostSpill`` (or GPU ``jax.Array``) into a batch of ``b_q`` fine
+    matrices simultaneously, using depth-1 double-buffered H2D/compute overlap
+    and donated in-place accumulation.  Bit-exact to :func:`node_fourier`.
+    """
+    if route not in NODE_ROUTES:
+        raise ValueError(f"node_fourier_1r_stream: route {route!r} not in {NODE_ROUTES}")
+    rep = NamedSharding(mesh_xy, P())
+    if isinstance(batch_k, jax.Array) and getattr(batch_k, "sharding", None) == rep:
+        k_dev = batch_k
+    else:
+        k_dev = device_put_process_local(
+            np.atleast_2d(np.asarray(batch_k, dtype=np.float64)), rep)
+    op_shape = tuple(int(s) for s in operator_R.shape)
+    n_c = int(op_shape[0])
+    batched_comp = (len(op_shape) == 4)
+    b_q = int(k_dev.shape[0])
+    m_dim, r_dim = int(op_shape[-2]), int(op_shape[-1])
+    out_dtype = jnp.result_type(jnp.dtype(operator_R.dtype), jnp.complex128)
+    face_spec = P(None, None, "x", "y") if batched_comp else P(None, "x", "y")
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    sharded_face = (m_dim % px == 0 and r_dim % py == 0)
+    acc_shape = ((b_q, int(op_shape[1]), m_dim, r_dim)
+                 if batched_comp else (b_q, m_dim, r_dim))
+
+    lut_all = _pair_ws_lut_kernel(mesh_xy, table)(k_dev)
+    acc = _zeros_face_kernel(mesh_xy, acc_shape, out_dtype, face_spec)()
+    accum_fn = _accum_1r_kernel(mesh_xy, batched_comp, sharded_face)
+    slice_lut = _slice_lut_r_kernel(mesh_xy)
+    op_is_host = is_host_spill(operator_R)
+    code_is_host = is_host_spill(code)
+    slice_op = None if op_is_host else _slice_axis0_1r_kernel(mesh_xy, face_spec)
+    slice_code = None if code_is_host else _slice_axis0_1r_kernel(mesh_xy, P(None, "x", "y"))
+
+    prev_slabs = None
+    cur_op = None
+    cur_code = None
+    try:
+        for r in range(n_c):
+            r_dev = device_put_process_local(np.int32(r), rep)
+            cur_op = (slice_host_spill(operator_R, r, r + 1)
+                      if op_is_host else slice_op(operator_R, r_dev))
+            cur_code = (slice_host_spill(code, r, r + 1)
+                        if code_is_host else slice_code(code, r_dev))
+            lut_r = slice_lut(lut_all, r_dev)
+            if prev_slabs is not None:
+                jax.block_until_ready(acc)
+                for s_arr in prev_slabs:
+                    if isinstance(s_arr, jax.Array) and not s_arr.is_deleted():
+                        s_arr.delete()
+                prev_slabs = None
+            acc = accum_fn(acc, cur_op, cur_code, lut_r)
+            prev_slabs = (cur_op, cur_code)
+            cur_op = None
+            cur_code = None
+        if prev_slabs is not None:
+            jax.block_until_ready(acc)
+            for s_arr in prev_slabs:
+                if isinstance(s_arr, jax.Array) and not s_arr.is_deleted():
+                    s_arr.delete()
+            prev_slabs = None
+    finally:
+        for s_arr in ((cur_op, cur_code) + (prev_slabs or ())):
+            if isinstance(s_arr, jax.Array) and not s_arr.is_deleted():
+                s_arr.delete()
+        if isinstance(lut_all, jax.Array) and not lut_all.is_deleted():
+            lut_all.delete()
+
+    if route == "face" and not hermitian:
+        return acc
+    fin_fn = _finalize_1r_kernel(
+        mesh_xy, route, hermitian, batched_comp, table, acc_shape)
+    out = fin_fn(acc)
+    if route == "q-batched":
+        jax.block_until_ready(out)
+        if isinstance(acc, jax.Array) and not acc.is_deleted():
+            acc.delete()
+    return out
 
 
 _FOLD_BOX_KERNELS: dict = {}
@@ -1243,7 +1760,7 @@ def node_fourier_grid(box, grid_plan: dict, table: dict, mesh_xy: Mesh, *,
             mat, _fit(mesh_xy, q_spec, mat.shape, "node_fourier_grid.X_q(qbatch)"))
     if not hermitian:
         return mat
-    return 0.5 * (mat + jnp.swapaxes(mat, -1, -2).conj())
+    return _herm_q_local(mat)
 
 
 def node_route_map(route: str, fn, *xs):
@@ -1420,18 +1937,25 @@ def coarse_start_block(ctilde, kgrid, q, columns=None, *, ibz_unfold=None):
 
 
 def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
-                     col_eps: float = 1.0e-14, eig_eps: float = 1.0e-13):
+                     col_eps: float = 1.0e-14, eig_eps: float = 1.0e-13,
+                     reduce_axis: str | None = None):
     """One null-safe symmetric polar SVQB pass via BLAS-3 GEMM + ``eigh_local``.
 
     Uses the symmetric Loewdin factor ``T = W diag(lam^{-1/2}) W^H`` so the
     output is strictly invariant to arbitrary degenerate eigenvector choices
     in ``eigh_local(G)`` (critical on Pass 2 where ``G = Pi_r`` has all
     nonzero eigenvalues degenerate at ``1.0``), preserving canonical phase
-    determinism across ``q-batched`` and ``face`` routes.
+    determinism across ``q-batched`` and ``face`` routes.  When
+    ``reduce_axis`` is set (e.g. ``'y'`` inside 2D ``shard_map``), reductions
+    across the row-sharded vector axis use ``lax.psum(..., reduce_axis)``.
     """
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     if normalize_cols:
-        col_norm = jnp.linalg.norm(a, axis=-2)
+        if reduce_axis is not None:
+            col_sq = jnp.sum(a.real * a.real + a.imag * a.imag, axis=-2)
+            col_norm = jnp.sqrt(lax.psum(col_sq, reduce_axis))
+        else:
+            col_norm = jnp.linalg.norm(a, axis=-2)
         max_col = jnp.max(col_norm, axis=-1, keepdims=True)
         scale = max_col if ref_scale is None else jnp.maximum(max_col, ref_scale)
         col_cut = jnp.maximum(col_eps * scale, 1.0e-300)
@@ -1442,6 +1966,8 @@ def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
         y = a
 
     gram = herm(y) @ y
+    if reduce_axis is not None:
+        gram = lax.psum(gram, reduce_axis)
     gram = 0.5 * (gram + herm(gram))
     lam, vec = eigh_local(gram)
     lam_max = jnp.maximum(lam[..., -1:], 0.0)
@@ -1452,8 +1978,8 @@ def _svqb_polar_pass(a, *, normalize_cols: bool = True, ref_scale=None,
     return y @ transform
 
 
-def _batched_svqb(a):
-    """Rank-local null-safe 2-pass panel SVQB replacing unblocked BLAS-2 ``geqr2`` QR.
+def _batched_svqb(a, *, reduce_axis: str | None = None):
+    """Rank-local or row-sharded null-safe 2-pass panel SVQB replacing unblocked BLAS-2 ``geqr2`` QR.
 
     Uses FP64 Tensor-Core GEMMs (``Y^H Y`` and CGS2 panel deflation) plus tiny
     panel ``distrib_la.eigh_local`` solves instead of ``vmap(jnp.linalg.qr)``.
@@ -1470,11 +1996,23 @@ def _batched_svqb(a):
     panel_size = max(16, (b + 3) // 4)
     if b <= panel_size:
         q1 = _svqb_polar_pass(
-            a, normalize_cols=True, col_eps=1.0e-14, eig_eps=1.0e-13)
-        return _svqb_polar_pass(q1, normalize_cols=False, eig_eps=1.0e-12)
+            a, normalize_cols=True, col_eps=1.0e-14, eig_eps=1.0e-13,
+            reduce_axis=reduce_axis)
+        return _svqb_polar_pass(
+            q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
-    col_norm0 = jnp.linalg.norm(a, axis=-2)
+    if reduce_axis is not None:
+        col_norm0 = jnp.sqrt(lax.psum(
+            jnp.sum(a.real * a.real + a.imag * a.imag, axis=-2), reduce_axis))
+    else:
+        col_norm0 = jnp.linalg.norm(a, axis=-2)
     ref_scale = jnp.max(col_norm0, axis=-1, keepdims=True)
+
+    def _proj(q_prev, blk):
+        p_mat = herm(q_prev) @ blk
+        if reduce_axis is not None:
+            p_mat = lax.psum(p_mat, reduce_axis)
+        return blk - q_prev @ p_mat
 
     panels = []
     for start in range(0, b, panel_size):
@@ -1482,22 +2020,127 @@ def _batched_svqb(a):
         blk = a[..., :, start:stop]
         if panels:
             q_prev = jnp.concatenate(panels, axis=-1)
-            blk = blk - q_prev @ (herm(q_prev) @ blk)
-            blk = blk - q_prev @ (herm(q_prev) @ blk)
+            blk = _proj(q_prev, blk)
+            blk = _proj(q_prev, blk)
         q1 = _svqb_polar_pass(
             blk, normalize_cols=True, ref_scale=ref_scale,
-            col_eps=1.0e-14, eig_eps=1.0e-13)
-        q_blk = _svqb_polar_pass(q1, normalize_cols=False, eig_eps=1.0e-12)
+            col_eps=1.0e-14, eig_eps=1.0e-13, reduce_axis=reduce_axis)
+        q_blk = _svqb_polar_pass(
+            q1, normalize_cols=False, eig_eps=1.0e-12, reduce_axis=reduce_axis)
         if panels:
-            q_blk = q_blk - q_prev @ (herm(q_prev) @ q_blk)
-            q_blk = _svqb_polar_pass(q_blk, normalize_cols=False, eig_eps=1.0e-12)
+            q_blk = _proj(q_prev, q_blk)
+            q_blk = _svqb_polar_pass(
+                q_blk, normalize_cols=False, eig_eps=1.0e-12,
+                reduce_axis=reduce_axis)
         panels.append(q_blk)
     return jnp.concatenate(panels, axis=-1)
 
 
+def _top_block_eigh_face_kernel(mesh_xy: Mesh, ndim: int, lo: int, hi: int,
+                                n_pow: int, tol: float, max_iter: int):
+    """Explicit 2D-sharded ``top_block_eigh`` on ``K: P(...,'x','y')``, ``X/V: P(...,'y',None)``.
+
+    Cuts ``face`` vector HBM by ``p_y`` (4x on 4x4) and executes ``-(K @ X)``
+    via local cuBLAS FP64 DMMA ``K_loc @ X_loc`` + ``lax.psum(..., 'y')`` +
+    point-to-point :func:`to_transpose_partner` on square meshes (zero all-gather).
+    """
+    def _build():
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        batch_none = (None,) * max(0, int(ndim) - 2)
+        face_spec = P(*batch_none, "x", "y")
+        vec_spec = P(*batch_none, "y", None)
+        eig_spec = P(*batch_none, None)
+        face_sh = NamedSharding(mesh_xy, face_spec)
+        vec_sh = NamedSharding(mesh_xy, vec_spec)
+        eig_sh = NamedSharding(mesh_xy, eig_spec)
+        herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
+
+        def _local_eigh(K_loc, X0_loc):
+            batch_shape = X0_loc.shape[:-2]
+            n_y = int(X0_loc.shape[-2])
+            b = int(X0_loc.shape[-1])
+            mu_dtype = jnp.real(jnp.zeros((), dtype=X0_loc.dtype)).dtype
+            mu0 = jnp.zeros(batch_shape + (b,), dtype=mu_dtype)
+            U0 = jnp.zeros(batch_shape + (b, b), dtype=X0_loc.dtype)
+            init = (jnp.int32(0), X0_loc, jnp.zeros_like(X0_loc), mu0, U0,
+                    jnp.asarray(jnp.inf, dtype=mu_dtype), jnp.bool_(False))
+
+            def _apply_neg_k(X_loc):
+                y_x = lax.psum(-(K_loc @ X_loc), "y")
+                if px == py:
+                    return to_transpose_partner(y_x, px)
+                y_full = lax.all_gather(y_x, "x", axis=-2, tiled=True)
+                return lax.dynamic_slice_in_dim(
+                    y_full, lax.axis_index("y") * n_y, n_y, axis=-2)
+
+            def more(carry):
+                return ~carry[6]
+
+            def step(carry):
+                it, raw_V, _X_prev, mu_prev, U_prev, _res_prev, _done = carry
+                X = _batched_svqb(raw_V, reduce_axis="y")
+                Y = _apply_neg_k(X)
+
+                def _power_branch(_):
+                    return (Y, mu_prev, U_prev,
+                            jnp.asarray(jnp.inf, dtype=mu_dtype), jnp.bool_(False))
+
+                def _ritz_branch(_):
+                    H = lax.psum(herm(X) @ Y, "y")
+                    mu, U = eigh_local(0.5 * (H + herm(H)))
+                    mu, U = mu[..., ::-1], U[..., ::-1]
+                    U_win = U[..., lo:hi]
+                    R_win = Y @ U_win - (X @ U_win) * mu[..., None, lo:hi]
+                    r_sq = jnp.sum(
+                        R_win.real * R_win.real + R_win.imag * R_win.imag,
+                        axis=-2)
+                    r_norm = jnp.sqrt(lax.psum(r_sq, "y"))
+                    floor = TOP_BLOCK_FLOOR * jnp.max(
+                        jnp.abs(mu), axis=-1, keepdims=True)
+                    res = r_norm / jnp.maximum(
+                        jnp.maximum(jnp.abs(mu[..., lo:hi]), floor), 1e-300)
+                    max_res = jnp.max(res)
+                    done = (max_res <= tol) | (it >= max_iter)
+                    return Y @ U, mu, U, max_res, done
+
+                raw_next, mu_new, U_new, res_new, done = lax.cond(
+                    it < n_pow, _power_branch, _ritz_branch, None)
+                it_next = jnp.where(done, it, it + jnp.int32(1))
+                return it_next, raw_next, X, mu_new, U_new, res_new, done
+
+            steps, _, X_fin, mu, U, res, _ = lax.while_loop(more, step, init)
+            return -mu, X_fin @ U, steps, res
+
+        _sharded = shard_map(
+            _local_eigh, mesh=mesh_xy,
+            in_specs=(face_spec, vec_spec),
+            out_specs=(eig_spec, vec_spec, P(), P()),
+            check_vma=False,
+        )
+
+        @jax.jit
+        def _run(K, X0):
+            K_s = jax.lax.with_sharding_constraint(K, face_sh)
+            X0_s = jax.lax.with_sharding_constraint(X0, vec_sh)
+            lam, V, steps, res = _sharded(K_s, X0_s)
+            return (
+                jax.lax.with_sharding_constraint(lam, eig_sh),
+                jax.lax.with_sharding_constraint(V, vec_sh),
+                steps,
+                res,
+            )
+
+        return _run
+
+    return _cached(("top_block_eigh_face", _mesh_key(mesh_xy), int(ndim),
+                    int(lo), int(hi), int(n_pow), float(tol), int(max_iter)),
+                   _build)
+
+
 def top_block_eigh(K, X0, window, *, tol: float = TOP_BLOCK_TOL,
                    power: int = TOP_BLOCK_POWER,
-                   max_iter: int = TOP_BLOCK_MAX_ITER):
+                   max_iter: int = TOP_BLOCK_MAX_ITER,
+                   mesh_xy: Mesh | None = None):
     """Most-negative ``b``-block of Hermitian ``K`` (``(..., n, n)``).
 
     ``X0`` ``(..., n, b)`` (:func:`coarse_start_block`).  ``power`` steps
@@ -1506,14 +2149,23 @@ def top_block_eigh(K, X0, window, *, tol: float = TOP_BLOCK_TOL,
     (``|lam|`` floored at ``TOP_BLOCK_FLOOR`` of the block's largest) of the
     Ritz pairs in ``window = (lo, hi)`` (ascending order; every pair a
     consumer reads) exceeds ``tol``, one more step, up to ``max_iter`` in
-    all (the batch iterates together).  Uses null-safe 2-pass panel SVQB
-    (:func:`_batched_svqb`) so rank-deficient ``-(K @ X)`` (with
-    ``TOP_BLOCK_PAD`` null guard columns) stays 100% BLAS-3 GEMM + small
-    ``eigh_local`` with zero unblocked ``geqr2`` QR calls.
+    all (the batch iterates together).  When ``mesh_xy`` is given (``face``
+    route), shards ``X``/``V`` on ``P(..., 'y', None)`` across ``mesh_xy``
+    (``p_y``x lower vector HBM + explicit local cuBLAS FP64 DMMA GEMMs).
+    Uses null-safe 2-pass panel SVQB (:func:`_batched_svqb`) so rank-deficient
+    ``-(K @ X)`` (with ``TOP_BLOCK_PAD`` null guard columns) stays 100% BLAS-3
+    GEMM + small ``eigh_local`` with zero unblocked ``geqr2`` QR calls.
     Returns ``(lam (..., b)`` ascending, ``V (..., n, b)``, steps, max window residual)``.
     """
     lo, hi = (int(v) for v in window)
     n_pow = int(power)
+    if (mesh_xy is not None and int(mesh_xy.size) > 1
+            and "x" in mesh_xy.axis_names and "y" in mesh_xy.axis_names):
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        if int(K.shape[-2]) % px == 0 and int(K.shape[-1]) % py == 0:
+            return _top_block_eigh_face_kernel(
+                mesh_xy, int(K.ndim), lo, hi, n_pow, float(tol), int(max_iter)
+            )(K, X0)
     herm = lambda m: jnp.swapaxes(m, -1, -2).conj()
     # Fold the initial SVQB, power steps, and Rayleigh-Ritz iterations into ONE
     # ``lax.while_loop`` with a single traced copy of ``_batched_svqb`` and
@@ -1797,6 +2449,7 @@ def _take_axis_sharded_kernel(mesh_xy: Mesh, spec: P, axis: int):
 def _build_R_image_2d_summa_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int],
                                    nb_co: int, rank: int, panel_bytes: int, *,
                                    has_backmap: bool = False,
+                                   only_backmap: bool = False,
                                    active_slice: tuple[int, int] | None = None,
                                    fused_fh_active: bool = False,
                                    t_carrier: int | None = None,
@@ -1832,6 +2485,30 @@ def _build_R_image_2d_summa_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int]
                 A_act, A_act, mesh=mesh_xy, panel_bytes=panel_bytes,
                 transa="C", transb="N"))[:, :rank, :rank]
             return jax.lax.with_sharding_constraint(act, flat_xy)
+
+        def _bm_k(c2d, f_eps_in, t2d):
+            nb_pad = int(c2d.shape[1])
+            neg_f = jnp.clip(-f_eps_in.T, 0.0, None)
+            if nb_pad > nb_co:
+                neg_f = jnp.pad(neg_f, ((0, 0), (0, nb_pad - nb_co)))
+            T_w = jax.lax.with_sharding_constraint(
+                t2d * neg_f[:, :, None], flat_xy)
+            tc = int(t_carrier) if t_carrier is not None else int(t2d.shape[2])
+            return jax.lax.with_sharding_constraint(
+                panel_matmul(
+                    T_w, jnp.conj(c2d), mesh=mesh_xy, panel_bytes=panel_bytes,
+                    transa="T", transb="N")[:, :tc, :rank],
+                flat_xy)
+
+        if only_backmap:
+            @cuda_lhs_jit(
+                mesh_xy,
+                in_shardings=(flat_xy, rep_, flat_xy),
+                out_shardings=flat_xy)
+            def _bm_2d(c2d, f_eps_in, t2d):
+                L_k = _bm_k(c2d, f_eps_in, t2d)
+                return L_k if skip_ifft else local_ifftn(L_k)
+            return _bm_2d
 
         if fused_fh_active:
             assert active_slice is not None and not has_backmap
@@ -1879,7 +2556,8 @@ def _build_R_image_2d_summa_kernel(mesh_xy: Mesh, kgrid_co: tuple[int, int, int]
         return _fh_2d
 
     return _cached(("build_R_image_2d", _mesh_key(mesh_xy), kgrid_t, int(nb_co),
-                    int(rank), int(panel_bytes), bool(has_backmap), active_slice,
+                    int(rank), int(panel_bytes), bool(has_backmap),
+                    bool(only_backmap), active_slice,
                     bool(fused_fh_active), t_carrier, bool(skip_ifft)), _build)
 
 
@@ -2142,6 +2820,254 @@ def _parseval_and_locality_receipt_kernel(mesh_xy: Mesh, *,
                     bool(has_active), bool(has_locality)), _build)
 
 
+def _slice_axis1_1k_kernel(mesh_xy: Mesh):
+    """Cached 1-k slice along axis 1 of replicated ``(nb, nk)`` energies."""
+    def _build():
+        rep = NamedSharding(mesh_xy, P())
+
+        @partial(jax.jit, in_shardings=(rep, rep), out_shardings=rep)
+        def _sl(arr, k_idx):
+            return lax.dynamic_slice_in_dim(arr, k_idx, 1, axis=1)
+
+        return _sl
+
+    return _cached(("slice_ax1_1k", _mesh_key(mesh_xy)), _build)
+
+
+def _flat_k_ifft_slab_parseval_kernel(mesh_xy: Mesh,
+                                      kgrid_co: tuple[int, int, int],
+                                      mu_loc_total: int, *,
+                                      want_stats: bool = True):
+    """Cached row-slab 3D IFFT + exact slab Parseval/locality stats (<= 1*M_R HBM)."""
+    kgrid_t = tuple(int(v) for v in kgrid_co)
+
+    def _build():
+        sh4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        sh3d = NamedSharding(mesh_xy, P(None, "x", "y"))
+        rep_ = NamedSharding(mesh_xy, P())
+        axes = tuple(mesh_xy.axis_names)
+        local_ifftn = _make_flat_k_ifftn_fast(
+            mesh_xy, kgrid_t, P(None, None, None, "x", "y"), norm="backward")
+
+        def _local_slab_stats(op_r_loc, rs_l):
+            out_dtype = op_r_loc.real.dtype
+            norm_sq_r_l = jnp.sum(
+                op_r_loc.real * op_r_loc.real + op_r_loc.imag * op_r_loc.imag,
+                axis=(1, 2)).astype(out_dtype)
+            e2_l = jnp.sum(norm_sq_r_l).astype(out_dtype)
+            r0 = op_r_loc[0]
+            s_h, n_loc = int(r0.shape[0]), int(r0.shape[1])
+            ix = lax.axis_index("x")
+            iy = lax.axis_index("y")
+            rows = ix * int(mu_loc_total) + rs_l + jnp.arange(s_h, dtype=jnp.int32)
+            lo = iy * n_loc
+            hi = lo + n_loc
+            in_col = (rows >= lo) & (rows < hi)
+            cols = jnp.clip(rows - lo, 0, max(n_loc - 1, 0))
+            diag_vals = r0[jnp.arange(s_h, dtype=jnp.int32), cols].real
+            tr_l = jnp.sum(jnp.where(in_col, diag_vals, 0.0)).astype(out_dtype)
+            return ordered_psum((e2_l, tr_l, norm_sq_r_l), axes)
+
+        _sharded_stats = shard_map(
+            _local_slab_stats, mesh=mesh_xy,
+            in_specs=(P(None, "x", "y"), P()),
+            out_specs=(P(), P(), P()), check_vma=False,
+        )
+
+        if want_stats:
+            @partial(jax.jit, in_shardings=(sh4d, rep_),
+                     out_shardings=(sh3d, rep_, rep_, rep_))
+            def _run_stats(slab_k_4d, rs_dev):
+                op_r_slab = local_ifftn(slab_k_4d[0])
+                e2_s, tr_s, norm_s = _sharded_stats(op_r_slab, rs_dev)
+                return op_r_slab, e2_s, tr_s, norm_s
+
+            return _run_stats
+
+        @partial(jax.jit, in_shardings=(sh4d,), out_shardings=sh3d)
+        def _run_nostats(slab_k_4d):
+            return local_ifftn(slab_k_4d[0])
+
+        return _run_nostats
+
+    return _cached(("flat_k_ifft_slab_parseval", _mesh_key(mesh_xy), kgrid_t,
+                    int(mu_loc_total), bool(want_stats)), _build)
+
+
+def _stream_build_R_image_2d(
+    ctilde_2d: jax.Array,
+    f_eps_work: jax.Array | None,
+    kgrid_t: tuple[int, int, int],
+    mesh_xy: Mesh,
+    nb_co: int,
+    rank: int,
+    panel_bytes: int,
+    *,
+    mode: str,
+    active_slice: tuple[int, int] | None = None,
+    backmap_2d: jax.Array | None = None,
+    t_carrier: int | None = None,
+    use_ibz: bool = False,
+    ibz_unfold=None,
+    want_stats: bool = True,
+):
+    """Class-II 1-``R`` streamed operator builder (``<= 2 * M_R`` GPU HBM, bit-exact to IFFT).
+
+    Step 1: computes 1-``k`` SUMMA ``op_k`` + optional 1-``k`` IBZ symmetry unfold
+            into a temporary ``QHostSpill`` (``<= 2 * M_R`` GPU HBM, 1 compile).
+    Step 2: streams local row slabs through donated 3D flat-k IFFT into the output
+            1-``R`` ``QHostSpill`` while accumulating exact Parseval & locality stats
+            (``<= 1 * M_R`` GPU HBM, ``1x`` PCIe, bit-exact to Tier-1 IFFT).
+    """
+    nk_full = int(kgrid_t[0]) * int(kgrid_t[1]) * int(kgrid_t[2])
+    nk_work = int(ctilde_2d.shape[0])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    rank_L = int(t_carrier) if (mode == "backmap" and t_carrier is not None) else int(rank)
+    rank_R = int(rank)
+    flat_xy = NamedSharding(mesh_xy, P(None, "x", "y"))
+    sh4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    rep_ = NamedSharding(mesh_xy, P())
+    dtype_np = np.dtype(ctilde_2d.dtype)
+
+    if mode == "fH":
+        op_1k_fn = _build_R_image_2d_summa_kernel(
+            mesh_xy, kgrid_t, nb_co, rank, panel_bytes, skip_ifft=True)
+        left_is_target = False
+    elif mode == "active":
+        op_1k_fn = _build_R_image_2d_summa_kernel(
+            mesh_xy, kgrid_t, nb_co, rank, panel_bytes,
+            active_slice=active_slice, skip_ifft=True)
+        left_is_target = False
+    elif mode == "backmap":
+        op_1k_fn = _build_R_image_2d_summa_kernel(
+            mesh_xy, kgrid_t, nb_co, rank, panel_bytes,
+            only_backmap=True, t_carrier=t_carrier, skip_ifft=True)
+        left_is_target = bool(ibz_unfold is not None and ibz_unfold.target_perm is not None)
+    else:
+        raise ValueError(f"_stream_build_R_image_2d: unknown mode {mode!r}")
+
+    slice_c = _slice_axis0_1r_kernel(mesh_xy, P(None, "x", "y"))
+    slice_f = _slice_axis1_1k_kernel(mesh_xy) if f_eps_work is not None else None
+    op_k_spill = allocate_q_host_spill(
+        (nk_full, rank_L, rank_R), dtype_np, flat_xy, preallocate=True)
+    op_R_spill = None
+    try:
+        if use_ibz and ibz_unfold is not None:
+            from isdf.galerkin import unfold_galerkin_operator
+            ns = int(ibz_unfold.nspinor)
+            star_of: list[list[int]] = [[] for _ in range(nk_work)]
+            for kf in range(nk_full):
+                star_of[int(ibz_unfold.irr_idx[kf])].append(kf)
+            sym0_is_id = (
+                not np.any(ibz_unfold.node_L[0])
+                and np.array_equal(ibz_unfold.node_perm[0], np.arange(ibz_unfold.n_nodes))
+                and (not left_is_target
+                     or (ibz_unfold.target_L is not None
+                         and not np.any(ibz_unfold.target_L[0])
+                         and ibz_unfold.target_perm is not None
+                         and np.array_equal(
+                             ibz_unfold.target_perm[0],
+                             np.arange(ibz_unfold.n_targets))))
+            )
+            eye_ns = np.eye(ns, dtype=np.complex128)
+            for k_irr in range(nk_work):
+                k_dev = device_put_process_local(np.int32(k_irr), rep_)
+                c_1k = slice_c(ctilde_2d, k_dev)
+                if mode == "fH":
+                    f_1k = slice_f(f_eps_work, k_dev)
+                    op_irr_1k = op_1k_fn(c_1k, f_1k)
+                    f_1k.delete()
+                elif mode == "active":
+                    op_irr_1k = op_1k_fn(c_1k)
+                else:
+                    f_1k = slice_f(f_eps_work, k_dev)
+                    b_1k = slice_c(backmap_2d, k_dev)
+                    op_irr_1k = op_1k_fn(c_1k, f_1k, b_1k)
+                    f_1k.delete()
+                    b_1k.delete()
+                c_1k.delete()
+                try:
+                    for kf in star_of[k_irr]:
+                        is_id_row = (
+                            sym0_is_id
+                            and int(ibz_unfold.sym_idx[kf]) == 0
+                            and np.allclose(
+                                ibz_unfold.spin_action_full[kf], eye_ns, atol=1e-14)
+                        )
+                        if is_id_row:
+                            write_q_host_slice(op_k_spill, kf, op_irr_1k, delete=False)
+                        else:
+                            op_u = unfold_galerkin_operator(
+                                op_irr_1k, ibz_unfold, mesh_xy,
+                                left_is_target=left_is_target,
+                                k_rows=(kf,), irr_row=k_irr)
+                            write_q_host_slice(op_k_spill, kf, op_u, delete=True)
+                finally:
+                    if isinstance(op_irr_1k, jax.Array) and not op_irr_1k.is_deleted():
+                        op_irr_1k.delete()
+        else:
+            for kf in range(nk_full):
+                k_dev = device_put_process_local(np.int32(kf), rep_)
+                c_1k = slice_c(ctilde_2d, k_dev)
+                if mode == "fH":
+                    f_1k = slice_f(f_eps_work, k_dev)
+                    op_1k = op_1k_fn(c_1k, f_1k)
+                    f_1k.delete()
+                elif mode == "active":
+                    op_1k = op_1k_fn(c_1k)
+                else:
+                    f_1k = slice_f(f_eps_work, k_dev)
+                    b_1k = slice_c(backmap_2d, k_dev)
+                    op_1k = op_1k_fn(c_1k, f_1k, b_1k)
+                    f_1k.delete()
+                    b_1k.delete()
+                c_1k.delete()
+                write_q_host_slice(op_k_spill, kf, op_1k, delete=True)
+
+        # Step 2: row-slabbed donated 3D IFFT into op_R_spill (1x PCIe, <= 1*M_R HBM).
+        mu_loc = rank_L // px
+        nu_loc = rank_R // py
+        m_r_bytes = max(1, mu_loc * nu_loc * int(dtype_np.itemsize))
+        row_all_k_bytes = max(1, nk_full * nu_loc * int(dtype_np.itemsize))
+        slab_cap = min(max(m_r_bytes, 16 << 20), 256 << 20)
+        slab_rows = max(1, min(mu_loc, slab_cap // row_all_k_bytes))
+        op_R_spill = allocate_q_host_spill(
+            (nk_full, rank_L, rank_R), dtype_np, flat_xy, preallocate=True)
+        ifft_slab_fn = _flat_k_ifft_slab_parseval_kernel(
+            mesh_xy, kgrid_t, mu_loc, want_stats=want_stats)
+        e2_tot = 0.0
+        tr_tot = 0.0
+        norm_sq_r = np.zeros((nk_full,), dtype=np.float64)
+        for rs in range(0, mu_loc, slab_rows):
+            s_h = min(slab_rows, mu_loc - rs)
+            is_last = (rs + s_h >= mu_loc)
+            slab_k_4d = stream_q_host_row_slab_4d(
+                op_k_spill, rs, s_h, sh4d, consume=is_last)
+            try:
+                if want_stats:
+                    rs_dev = device_put_process_local(np.int32(rs), rep_)
+                    slab_r, e2_s, tr_s, norm_s = ifft_slab_fn(slab_k_4d, rs_dev)
+                    e2_h, tr_h, norm_h = jax.device_get((e2_s, tr_s, norm_s))
+                    e2_tot += float(e2_h)
+                    tr_tot += float(tr_h)
+                    norm_sq_r += np.asarray(norm_h, dtype=np.float64)
+                else:
+                    slab_r = ifft_slab_fn(slab_k_4d)
+            finally:
+                if isinstance(slab_k_4d, jax.Array) and not slab_k_4d.is_deleted():
+                    slab_k_4d.delete()
+            write_q_host_subtile(
+                op_R_spill, slab_r, rs=rs, rlo=0, rhi=s_h,
+                cs=0, clo=0, chi=nu_loc, q0=0, delete=True)
+        return op_R_spill, e2_tot, tr_tot, norm_sq_r
+    except BaseException:
+        if op_R_spill is not None:
+            release_host_spill(op_R_spill)
+        raise
+    finally:
+        release_host_spill(op_k_spill)
+
+
 def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                kgrid_co: tuple[int, int, int], mesh_xy: Mesh,
                *, a_band_index: int | None = None,
@@ -2149,7 +3075,8 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                log_fn=None, quality_record_fn=None, backmap=None,
                keep_active_on_device: bool | None = None,
                use_2d_summa: bool | None = None,
-               ibz_unfold=None):
+               ibz_unfold=None,
+               stream_r: bool | None = None):
     """f-transformed Hamiltonian in real-space lattice representation.
 
     Math (htransform paper):
@@ -2302,8 +3229,33 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
     _room_val = int(_room) if isinstance(_room, (int, np.integer)) else 0
     op_bytes_per_rank = (
         float(nk_co) * float(_rank) * float(_rank) * 16.0 / max(ranks, 1))
+    t_car_est = None if backmap_work is None else int(backmap_work.shape[2])
+    extra_op_est = (1.0 + (float(t_car_est) / max(float(_rank), 1.0)
+                           if t_car_est is not None else 0.0))
+    ws_est_per_rank = (
+        2.0 * float(nk_co) * float(_rank) * float(_rank + (t_car_est or 0))
+        / max(ranks, 1))
+    tier1_residency = op_bytes_per_rank * extra_op_est + ws_est_per_rank
+    tier1_unfold_peak = (
+        (2.0 + (float(nk_work) / max(float(nk_co), 1.0) if use_ibz else 0.0))
+        * op_bytes_per_rank * extra_op_est)
+    can_stream_r = (
+        nk_co > 1
+        and _rank % px == 0 and _rank % py == 0
+        and (t_car_est is None or t_car_est % px == 0)
+    )
+    if stream_r is None:
+        use_stream_r = (
+            can_stream_r and _room_val > 0
+            and (tier1_residency > 0.25 * float(_room_val)
+                 or tier1_unfold_peak > 0.70 * float(_room_val))
+        )
+    else:
+        use_stream_r = bool(stream_r) and can_stream_r
     if active_band_range is not None:
-        if keep_active_on_device is None:
+        if use_stream_r:
+            keep_on_dev = False
+        elif keep_active_on_device is None:
             keep_on_dev = (
                 backmap is None
                 and _room_val > 0
@@ -2349,7 +3301,7 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
             panel_bytes=panel_bytes, active_slice=active_slice_arg,
             k_weights=k_weights, nk_total=nk_co))
     log_fn(
-        f"  [receipt] coefficient orthonormality over "
+        "  [receipt] coefficient orthonormality over "
         + (f"{nk_work} IBZ (all {nk_co})" if use_ibz else f"all {nk_co}")
         + f" coarse k: max|C Cᴴ − I|={_projection_defect:.3e}")
 
@@ -2359,7 +3311,52 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
     _quality_t0 = None
     _outer_shell = outer_r_shell_mask(kgrid_co) if quality_record_fn is not None else None
 
-    if active_band_range is not None and keep_on_dev:
+    if use_stream_r:
+        m_r_per_rank = op_bytes_per_rank / max(float(nk_co), 1.0)
+        log_fn(
+            "  [route] Class-II 1-R streamed build_fH_R -> QHostSpill "
+            f"(<= 2 x {m_r_per_rank / 1e6:.1f} MB/rank GPU HBM; "
+            f"Tier-1 residency {tier1_residency / 1e9:.2f} GB, "
+            f"unfold peak {tier1_unfold_peak / 1e9:.2f} GB vs "
+            f"room {_room_val / 1e9:.2f} GB)")
+        memory.admit(_stage, (("face", memory.Price(
+            operands=memory.Term(0.0, 2.0 * m_r_per_rank * ranks,
+                                 f"{_stage} Class-II 1-R streamed"),
+            ranks=ranks, label=_stage)),), _room_val)
+        if active_band_range is not None:
+            active_R_handle, act_e2_r, act_tr_r, _ = _stream_build_R_image_2d(
+                ctilde_2d, None, kgrid_t, mesh_xy, nb_co, _rank, panel_bytes,
+                mode="active", active_slice=(active_start, active_stop),
+                use_ibz=use_ibz, ibz_unfold=ibz_unfold, want_stats=True)
+            active_fft_rel = _rel_err(act_e2_r, act_tr_r, _act_e2_k, _act_tr_k)
+        if quality_record_fn is not None:
+            from time import perf_counter as _quality_clock
+            _quality_t0 = _quality_clock()
+        fH_R, fh_e2_r, fh_tr_r, _norm_sq_r = _stream_build_R_image_2d(
+            ctilde_2d, f_eps_work, kgrid_t, mesh_xy, nb_co, _rank, panel_bytes,
+            mode="fH", use_ibz=use_ibz, ibz_unfold=ibz_unfold, want_stats=True)
+        fft_rel = _rel_err(fh_e2_r, fh_tr_r, _fh_e2_k, _fh_tr_k)
+        if _outer_shell is not None:
+            total_sq = float(np.sum(_norm_sq_r))
+            shell_sq = float(np.sum(_norm_sq_r[_outer_shell]))
+            shell_max_sq = float(np.max(_norm_sq_r[_outer_shell])) if np.any(_outer_shell) else 0.0
+            r0_sq = float(_norm_sq_r[0])
+            _shell_fraction = float(np.sqrt(shell_sq / total_sq)) if total_sq > 0.0 else 0.0
+            _shell_max_over_r0 = float(np.sqrt(shell_max_sq / r0_sq)) if r0_sq > 0.0 else 0.0
+        else:
+            _shell_fraction = _shell_max_over_r0 = 0.0
+        if backmap_work is not None:
+            t_car = int(backmap_work.shape[2])
+            t_pad = -(-t_car // py) * py
+            bm_2d = _pad_and_reshard_2d_kernel(mesh_xy, nb_pad, t_pad)(backmap_work)
+            L_R, _, _, _ = _stream_build_R_image_2d(
+                ctilde_2d, f_eps_work, kgrid_t, mesh_xy, nb_co, _rank, panel_bytes,
+                mode="backmap", backmap_2d=bm_2d, t_carrier=t_car,
+                use_ibz=use_ibz, ibz_unfold=ibz_unfold, want_stats=False)
+            if isinstance(bm_2d, jax.Array) and not bm_2d.is_deleted():
+                bm_2d.delete()
+            del bm_2d
+    elif active_band_range is not None and keep_on_dev:
         log_fn(
             "  [route] dual dense operators: keeping active_R on device "
             f"(2 x {op_bytes_per_rank / 1e6:.1f} MB < 25% of room); "
@@ -3275,7 +4272,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
                     basis_path: str | None = None,
                     need_backmap: bool = True,
                     compact_ctilde: bool = False,
-                    decouple_galerkin_nodes: bool = False,
+                    decouple_galerkin_nodes: bool | str = False,
                     k_storage: str = "full_bz",
                     progress_fn=None):
     """Load ψ, build the Galerkin ``ctilde``/``B_at_mu`` over the deck's window.
@@ -3514,6 +4511,20 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     _galerkin_route = (
         "face" if linalg_resolution(params).layout == "distributed" else "auto"
     )
+    _decouple_req: bool | str = decouple_galerkin_nodes
+    if (isinstance(decouple_galerkin_nodes, str)
+            and decouple_galerkin_nodes.strip().lower() == "auto"):
+        if _detect_downfolded_bundle(
+                input_dir, centroid_path, params=params, mesh_xy=mesh_xy):
+            log_fn(
+                f"  [nodes] downfolded child centroid table detected "
+                f"({os.path.basename(centroid_path)}, N_mu={n_rmu}); "
+                "auto-decoupling Galerkin nodes onto the FFT grid")
+            _decouple_req = True
+        else:
+            _decouple_req = "auto"
+    else:
+        _decouple_req = bool(decouple_galerkin_nodes)
     basis = streaming_galerkin_solve(
         wfn, sym, meta, centroid_indices, mesh_xy, band_range,
         log_fn=log_fn, bispinor=bispinor,
@@ -3524,7 +4535,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         need_backmap=bool(need_backmap),
         ctilde_spec=(P(None, None, ("x", "y")) if compact_ctilde else None),
         centroid_lattice=centroid_basis.lattice,
-        decouple_galerkin_nodes=bool(decouple_galerkin_nodes),
+        decouple_galerkin_nodes=_decouple_req,
         k_storage=k_storage,
         batched_route=_galerkin_route,
         progress_fn=progress_fn,
@@ -3643,7 +4654,7 @@ def _active_kpath_kernel(mesh_xy: Mesh, route: str, ws_table: dict,
             ) + ((P(("x", "y"), None, None),) if return_coeffs else ())
 
             def _local_select(lam_l, vec_l, act_raw_l):
-                act_h = 0.5 * (act_raw_l + jnp.swapaxes(act_raw_l, -1, -2).conj())
+                act_h = _herm_q_local(act_raw_l)
                 return select_active_eigenpairs(
                     lam_l, vec_l, act_h, n_qp_corrected, n_physical=states,
                     n_return=nb_keep, return_vectors=return_coeffs)
@@ -3674,6 +4685,56 @@ def _active_kpath_kernel(mesh_xy: Mesh, route: str, ws_table: dict,
         return _active_kpath_batch
 
     return _cached(("ht_active", _mesh_key(mesh_xy), route, ws_table["_cache_key"],
+                    int(n_qp_corrected), int(states), int(nb_keep),
+                    bool(return_coeffs)), _build)
+
+
+def _active_stream_solve_kernel(mesh_xy: Mesh, route: str,
+                                n_qp_corrected: int, states: int, nb_keep: int,
+                                return_coeffs: bool):
+    """Cached active-character scoring kernel for 1-R streamed ``mat_act``."""
+    def _build():
+        batch_eig_shard = NamedSharding(mesh_xy, P(("x", "y"), None))
+        batch_scalar_shard = NamedSharding(mesh_xy, P(("x", "y"),))
+        batch_vec_shard = NamedSharding(mesh_xy, P(("x", "y"), None, None))
+        out_sh = (batch_eig_shard, batch_eig_shard, batch_scalar_shard,
+                  batch_scalar_shard, batch_eig_shard, batch_eig_shard,
+                  batch_scalar_shard) + ((batch_vec_shard,) if return_coeffs else ())
+
+        if route == "q-batched":
+            out_specs = (
+                P(("x", "y"), None), P(("x", "y"), None), P(("x", "y"),),
+                P(("x", "y"),), P(("x", "y"), None), P(("x", "y"), None),
+                P(("x", "y"),),
+            ) + ((P(("x", "y"), None, None),) if return_coeffs else ())
+
+            def _local_select(lam_l, vec_l, act_raw_l):
+                act_h = _herm_q_local(act_raw_l)
+                return select_active_eigenpairs(
+                    lam_l, vec_l, act_h, n_qp_corrected, n_physical=states,
+                    n_return=nb_keep, return_vectors=return_coeffs)
+
+            _sharded_select = shard_map(
+                _local_select, mesh=mesh_xy,
+                in_specs=(P(("x", "y"), None), P(("x", "y"), None, None),
+                          P(("x", "y"), None, None)),
+                out_specs=out_specs, check_vma=False)
+
+            @partial(jax.jit, out_shardings=out_sh)
+            def _active_stream_q(values, vectors, act_raw):
+                return _sharded_select(values, vectors, act_raw)
+            return _active_stream_q
+
+        @partial(jax.jit, out_shardings=out_sh)
+        def _active_stream_face(values, vectors, act_face):
+            def one(lam, vec, act_m):
+                return select_active_eigenpairs(
+                    lam, vec, act_m, n_qp_corrected, n_physical=states,
+                    n_return=nb_keep, return_vectors=return_coeffs)
+            return node_route_map("face", one, values, vectors, act_face)
+        return _active_stream_face
+
+    return _cached(("ht_active_stream", _mesh_key(mesh_xy), route,
                     int(n_qp_corrected), int(states), int(nb_keep),
                     bool(return_coeffs)), _build)
 
@@ -3719,7 +4780,7 @@ def _kpath_batch_kernel(mesh_xy: Mesh, route: str, kgrid_t: tuple[int, int, int]
         axes = tuple(mesh_xy.axis_names)
 
         def _herm(m):
-            return 0.5 * (m + jnp.swapaxes(m, -1, -2).conj())
+            return _herm_q_local(m)
 
         def _sort_keep(e_arr, vecs):
             order = jnp.argsort(e_arr, axis=1, stable=True)
@@ -3898,7 +4959,8 @@ def _kpath_batch_kernel(mesh_xy: Mesh, route: str, kgrid_t: tuple[int, int, int]
                 mat = node_fourier(k, fH_R, code, ws_table, mesh_xy, route="face")
                 x0 = coarse_start_block(coeffs, kgrid_t, k, columns,
                                         ibz_unfold=ibz_unfold)
-                values, vectors, steps, res = top_block_eigh(mat, x0, (0, nb_keep))
+                values, vectors, steps, res = top_block_eigh(
+                    mat, x0, (0, nb_keep), mesh_xy=mesh_xy)
                 return values[:, :states], vectors[:, :, :states], steps, res
 
             values, vectors, steps, res = node_route_map("face", one, batch_k)
@@ -3910,6 +4972,114 @@ def _kpath_batch_kernel(mesh_xy: Mesh, route: str, kgrid_t: tuple[int, int, int]
                     ws_table["_cache_key"], int(states), int(nb_keep),
                     bool(use_active), bool(active_on_device),
                     int(n_qp_corrected), bool(return_coeffs), ibz_key), _build)
+
+
+def _kpath_stream_solve_kernel(mesh_xy: Mesh, route: str,
+                               kgrid_t: tuple[int, int, int],
+                               states: int, nb_keep: int,
+                               use_active: bool, return_coeffs: bool,
+                               ibz_unfold=None):
+    """Cached solver kernel for Class-II 1-R streamed ``mat_fh`` batches.
+
+    On ``q-batched``, donates ``mat_fh`` into ``_herm_q_local`` +
+    ``top_block_eigh`` (strictly ``<= 2x fH_mat``).  On ``face``, runs explicit
+    2D-sharded :func:`top_block_eigh` with ``P(..., 'y', None)`` vectors.
+    """
+    def _build():
+        rep = NamedSharding(mesh_xy, P())
+        q_mat = P(("x", "y"), None, None)
+        q_eig = P(("x", "y"), None)
+        q_sc = P(("x", "y"),)
+        batch_mat_shard = NamedSharding(mesh_xy, q_mat)
+        batch_eig_shard = NamedSharding(mesh_xy, q_eig)
+        batch_vec_shard = NamedSharding(mesh_xy, q_mat)
+        batch_scalar_shard = NamedSharding(mesh_xy, q_sc)
+        face_shard = NamedSharding(mesh_xy, P(None, "x", "y"))
+        axes = tuple(mesh_xy.axis_names)
+
+        def _sort_keep(e_arr, vecs):
+            order = jnp.argsort(e_arr, axis=1, stable=True)
+            e_keep = jnp.take_along_axis(e_arr, order, axis=1)[:, :nb_keep]
+            if not return_coeffs:
+                return e_keep, None
+            c_keep = jnp.take_along_axis(
+                vecs, jnp.broadcast_to(order[:, None, :], vecs.shape),
+                axis=2)[:, :, :nb_keep]
+            return e_keep, c_keep
+
+        if route == "q-batched":
+            def _local_q(mat_in, x0_l, *tail):
+                mat_fh = _herm_q_local(mat_in)
+                values, vectors, steps_l, res_l = top_block_eigh(
+                    mat_fh, x0_l, (0, nb_keep))
+                lam_phys, v_phys = values[:, :states], vectors[:, :, :states]
+                if use_active:
+                    m_vec = lax.pmax(jnp.stack((
+                        steps_l.astype(jnp.float64), res_l.astype(jnp.float64),
+                    )), axis_name=axes)
+                    return lam_phys, v_phys, m_vec[0].astype(jnp.int32), m_vec[1]
+                f_params_l, valid_l = tail
+                a_f, n_f, shift = f_params_l[0], f_params_l[1], f_params_l[2]
+                e_loc, inv_res_l = _newton_inv_masked(
+                    a_f, n_f, shift, lam_phys.real, mask=valid_l[:, None])
+                e_keep, c_keep = _sort_keep(e_loc, v_phys)
+                m_vec = lax.pmax(jnp.stack((
+                    steps_l.astype(jnp.float64), res_l.astype(jnp.float64),
+                    inv_res_l.astype(jnp.float64),
+                )), axis_name=axes)
+                res = (e_keep, c_keep) if return_coeffs else (e_keep,)
+                return res + (m_vec[0].astype(jnp.int32), m_vec[1], m_vec[2])
+
+            in_specs = (q_mat, q_mat) if use_active else (q_mat, q_mat, P(), q_sc)
+            if use_active:
+                out_specs = (q_eig, q_mat, P(), P())
+                out_sh = (batch_eig_shard, batch_vec_shard, rep, rep)
+            else:
+                out_specs = ((q_eig, q_mat) if return_coeffs else (q_eig,)) + (P(),) * 3
+                out_sh = ((batch_eig_shard, batch_vec_shard) if return_coeffs
+                          else (batch_eig_shard,)) + (rep,) * 3
+            _sharded = shard_map(
+                _local_q, mesh=mesh_xy, in_specs=in_specs,
+                out_specs=out_specs, check_vma=False)
+
+            @partial(jax.jit, out_shardings=out_sh)
+            def _solve_q(mat_raw, batch_k, coeffs, columns, *tail):
+                mat_q = jax.lax.with_sharding_constraint(mat_raw, batch_mat_shard)
+                x0 = jax.lax.with_sharding_constraint(
+                    coarse_start_block(coeffs, kgrid_t, batch_k, columns,
+                                       ibz_unfold=ibz_unfold),
+                    batch_mat_shard)
+                if use_active:
+                    return _sharded(mat_q, x0)
+                f_params, valid_mask = tail
+                return _sharded(
+                    mat_q, x0, f_params,
+                    jax.lax.with_sharding_constraint(valid_mask, batch_scalar_shard))
+            return _solve_q
+
+        keep_vecs = bool(use_active or return_coeffs)
+        out_sh = ((batch_eig_shard, batch_vec_shard, rep, rep) if keep_vecs
+                  else (batch_eig_shard, rep, rep))
+
+        @partial(jax.jit, out_shardings=out_sh)
+        def _solve_face(mat_face, batch_k, coeffs, columns, *_tail):
+            mat_s = jax.lax.with_sharding_constraint(mat_face, face_shard)
+
+            def one(m_one, k_one):
+                x0 = coarse_start_block(coeffs, kgrid_t, k_one, columns,
+                                        ibz_unfold=ibz_unfold)
+                values, vectors, steps, res = top_block_eigh(
+                    m_one, x0, (0, nb_keep), mesh_xy=mesh_xy)
+                return values[:, :states], vectors[:, :, :states], steps, res
+
+            values, vectors, steps, res = node_route_map("face", one, mat_s, batch_k)
+            return (values, vectors, steps, res) if keep_vecs else (values, steps, res)
+        return _solve_face
+
+    ibz_key = ibz_unfold_cache_key(ibz_unfold)
+    return _cached(("ht_kpath_stream_solve", _mesh_key(mesh_xy), route, kgrid_t,
+                    int(states), int(nb_keep), bool(use_active),
+                    bool(return_coeffs), ibz_key), _build)
 
 
 def _gather_path_energies_kernel(mesh_xy: Mesh):
@@ -4009,7 +5179,8 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 return_coeffs: bool = False, B_at_mu=None,
                 metal_efermi_ry: float | None = None,
                 on_fH_built=None,
-                use_low_mem_eigh: bool = False):
+                use_low_mem_eigh: bool = False,
+                use_active_projector: bool | None = None):
     """Band energies on ``kpath_data`` from the nodal fH (module docstring).
 
     ``B_at_mu`` (:class:`isdf.galerkin.NodalInterp`) supplies the node
@@ -4080,11 +5251,18 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
             f"({n_dft_guards} outer DFT guard band(s)).")
     else:
         n_qp_corrected = nb_keep
-        active_band_range = ((0, nb_keep) if n_guard_bands else None)
+        # Two-window DFT and diagonal --eqp-file runs have strictly monotone f(eps)
+        # with NO mixed QP/DFT boundary, so skip the second dense (N_k, R, R)
+        # active_R operator unless explicitly requested via use_active_projector=True.
+        want_active = bool(use_active_projector) and bool(n_guard_bands)
+        active_band_range = ((0, nb_keep) if want_active else None)
         log_fn(
             f"  [two-window] standalone htransform returns {nb_keep} band(s) "
             f"from absolute window [{fit_start}, {return_stop}) and fits "
-            f"{states} band(s) ({n_guard_bands} guard band(s) above).")
+            f"{states} band(s) ({n_guard_bands} guard band(s) above"
+            + ("; active_R projector requested" if want_active
+               else "; monotone f(eps) ordering, skipping redundant active_R")
+            + ").")
 
     rep = NamedSharding(mesh_xy, P())  # fully replicated, used for diagnostics
 
@@ -4123,473 +5301,592 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
     use_active = active_R_handle is not None
     active_on_device = isinstance(active_R_handle, jax.Array)
 
-    # The top of the fit window is identically invisible to fH at the k where
-    # it sets ``shift``.  Returning that band gives an arbitrary null-space
-    # direction even when ctilde is exactly orthonormal.  The BSE consumer has
-    # enforced this two-window contract since the fifth-wall diagnosis; the
-    # standalone band writer must pass through the same gate before it can
-    # publish a curve.
-    from .bse_setup import _f_shoulder_gate
-    _f_shoulder_gate(
-        f_eps, 0, nb_keep, shift, log_fn, rank=rank,
-        where="htransform")
-    with timing.section("ht.ws_code_table"):
-        # The Loewdin coefficients are orthonormal by construction (the
-        # quadrature metric is folded into C), so fH_q needs no metric.
-        log_fn(f"  [route] fH_q metric: identity (Loewdin nodal coefficients; "
-               f"no dense {rank}x{rank} identity object); per-node-pair WS images")
+    def _release_handle(h):
+        if h is None:
+            return
+        if is_host_spill(h):
+            release_host_spill(h)
+        elif isinstance(h, jax.Array) and not h.is_deleted():
+            h.delete()
 
-        ws_table = node_pair_table(B_at_mu, kgrid, mesh_xy)
-        ws_code = ws_table["code"]
+    try:
+        # The top of the fit window is identically invisible to fH at the k where
+        # it sets ``shift``.  Returning that band gives an arbitrary null-space
+        # direction even when ctilde is exactly orthonormal.  The BSE consumer has
+        # enforced this two-window contract since the fifth-wall diagnosis; the
+        # standalone band writer must pass through the same gate before it can
+        # publish a curve.
+        from .bse_setup import _f_shoulder_gate
+        _f_shoulder_gate(
+            f_eps, 0, nb_keep, shift, log_fn, rank=rank,
+            where="htransform")
+        with timing.section("ht.ws_code_table"):
+            # The Loewdin coefficients are orthonormal by construction (the
+            # quadrature metric is folded into C), so fH_q needs no metric.
+            log_fn(f"  [route] fH_q metric: identity (Loewdin nodal coefficients; "
+                   f"no dense {rank}x{rank} identity object); per-node-pair WS images")
 
-    # ── Kpath-batch processing ───────────────────────────────────────────
-    batch_vec_shard = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
-    kgrid_t = tuple(int(v) for v in kgrid)
+            ws_table = node_pair_table(B_at_mu, kgrid, mesh_xy)
+            ws_code = ws_table["code"]
 
-    def _kpath_program(route):
-        return _kpath_batch_kernel(
-            mesh_xy, route, kgrid_t, ws_table, int(states), int(nb_keep),
-            bool(use_active), bool(active_on_device), int(n_qp_corrected),
-            bool(return_coeffs),
-            ibz_unfold=(ibz_unfold if nk_in < nk else None))
+        stream_eval = bool(is_host_spill(fH_R) or is_host_spill(ws_code))
 
-    fermi_energy = float(wfn.efermi)
-    energy_reference_ry = None
-    kpath_frac, x_path, node_indices, node_labels, gamma_positions = kpath_data
-    energies_on_path = None
-    energies_sorted = None
-    path_range = None
-    gamma_exact = None
-    coincident_path_indices = np.empty((0,), dtype=np.int32)
-    coincident_coarse_indices = np.empty((0,), dtype=np.int32)
-    coincident_exact = None
-    coincident_max_abs_ry = None
-    coincident_rms_ry = None
-    coincident_worst_band = None
-    coincident_top_max_abs_ry = None
-    coincident_top_rms_ry = None
-    coeffs_on_path = None
-    layout_receipt = None
+        # ── Kpath-batch processing ───────────────────────────────────────────
+        batch_vec_shard = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
+        kgrid_t = tuple(int(v) for v in kgrid)
+        _ibz_for_start = ibz_unfold if nk_in < nk else None
 
-    if kpath_frac is not None:
-        with timing.section("ht.kpath_prep"):
-            ndev = spec_divisor(mesh_xy, P(('x', 'y'), None), axis=0)
-            nq = int(kpath_frac.shape[0])
-            from common.gpu_utils import shared_device_room
-            from common.memory_plan import estimate_htransform_qbat_bytes
-            from runtime.tiles import tile_units
-            # Sequential fH(q) -> active(q) evaluation keeps only ONE (rank, rank)
-            # matrix operator live per q at a time.
-            _bytes_per_q_global = max(
-                1, 3 * 16 * int(rank) * int(rank)
-                + 5 * 16 * int(rank) * int(states + TOP_BLOCK_PAD))
-            _bytes_per_q_dev = max(1, (_bytes_per_q_global + max(ndev, 1) - 1) // max(ndev, 1))
-            _room = shared_device_room("htransform path q-batch")
-            _room_f = float(_room) if isinstance(_room, (int, float, np.integer, np.floating)) else 0.0
-            if _room_f > 0.0:
-                _raw_bs = max(1, min(nq, int(_room_f) // (5 * _bytes_per_q_dev)))
-            else:
-                _raw_bs = int(tile_units(_bytes_per_q_dev, nq))
-            _max_carrier = padded_axis(
-                nq, mesh_xy, name="htransform q batch cap",
-                spec=P(("x", "y"), None), axis=0).carrier
-            batch_size = min(
-                _max_carrier,
-                padded_axis(
-                    _raw_bs, mesh_xy, name="htransform q batch",
-                    spec=P(("x", "y"), None), axis=0).carrier)
-            n_pad = padded_axis(
-                nq, batch_size, name="htransform path-q carrier").pad
-            _k_np = (np.asarray(kpath_frac, dtype=np.float64) + 0.5) % 1.0 - 0.5
-            wrapped_pad_np = (
-                np.pad(_k_np, ((0, int(n_pad)), (0, 0))) if n_pad else _k_np)
-            wrapped_k = device_put_process_local(wrapped_pad_np, rep)
-            nq_padded = int(wrapped_pad_np.shape[0])
-            valid_mask = device_put_process_local(
-                (np.arange(nq_padded, dtype=np.int32) < nq), rep)
-            columns = device_put_process_local(start_columns(
-                rank, int(coeffs.shape[1])), rep)
-            f_params_dev = device_put_process_local(
-                np.array([a_f, n_f, shift], dtype=np.float64), rep)
+        def _kpath_program(route):
+            return _kpath_batch_kernel(
+                mesh_xy, route, kgrid_t, ws_table, int(states), int(nb_keep),
+                bool(use_active), bool(active_on_device), int(n_qp_corrected),
+                bool(return_coeffs),
+                ibz_unfold=_ibz_for_start)
 
-            if not use_active:
-                probe_operands = (
-                    wrapped_k[:batch_size], fH_R, ws_code, coeffs, columns,
-                    f_params_dev, valid_mask[:batch_size])
-            elif active_on_device:
-                probe_operands = (
-                    wrapped_k[:batch_size], fH_R, active_R_handle, ws_code,
-                    coeffs, columns, f_params_dev, valid_mask[:batch_size])
-            else:
-                probe_operands = (
-                    wrapped_k[:batch_size], fH_R, ws_code, coeffs, columns)
+        def _kpath_stream_program(route):
+            return _kpath_stream_solve_kernel(
+                mesh_xy, route, kgrid_t, int(states), int(nb_keep),
+                bool(use_active), bool(return_coeffs),
+                ibz_unfold=_ibz_for_start)
 
-            analytic_qbat_bytes, analytic_qbat_new = estimate_htransform_qbat_bytes(
-                rank=int(rank),
-                t_carrier=0,
-                nb_co=int(states),
-                bs=int(batch_size),
-                ndev=int(ndev),
-                nk_co=int(nk) * (2 if (use_active and active_on_device) else 1),
-                use_grid_fft=False,
-                top_block_pad=TOP_BLOCK_PAD,
-            )
-            _force_face = bool(use_low_mem_eigh) or (
-                _room_f > 0.0 and analytic_qbat_new > 0.90 * _room_f
-            )
-            if _force_face and not use_low_mem_eigh:
+        fermi_energy = float(wfn.efermi)
+        energy_reference_ry = None
+        kpath_frac, x_path, node_indices, node_labels, gamma_positions = kpath_data
+        energies_on_path = None
+        energies_sorted = None
+        path_range = None
+        gamma_exact = None
+        coincident_path_indices = np.empty((0,), dtype=np.int32)
+        coincident_coarse_indices = np.empty((0,), dtype=np.int32)
+        coincident_exact = None
+        coincident_max_abs_ry = None
+        coincident_rms_ry = None
+        coincident_worst_band = None
+        coincident_top_max_abs_ry = None
+        coincident_top_rms_ry = None
+        coeffs_on_path = None
+        layout_receipt = None
+
+        if kpath_frac is not None:
+            with timing.section("ht.kpath_prep"):
+                ndev = spec_divisor(mesh_xy, P(('x', 'y'), None), axis=0)
+                nq = int(kpath_frac.shape[0])
+                from common.gpu_utils import shared_device_room
+                from common.memory_plan import estimate_htransform_qbat_bytes
+                from runtime.tiles import tile_units
+                # Donated in-place _herm_q_local keeps <= 2x fH_mat live per q.
+                _bytes_per_q_global = max(
+                    1, 2 * 16 * int(rank) * int(rank)
+                    + 5 * 16 * int(rank) * int(states + TOP_BLOCK_PAD))
+                _bytes_per_q_dev = max(1, (_bytes_per_q_global + max(ndev, 1) - 1) // max(ndev, 1))
+                _room = shared_device_room("htransform path q-batch")
+                _room_f = float(_room) if isinstance(_room, (int, float, np.integer, np.floating)) else 0.0
+                if _room_f > 0.0:
+                    _raw_bs = max(1, min(nq, int(_room_f) // (5 * _bytes_per_q_dev)))
+                else:
+                    _raw_bs = int(tile_units(_bytes_per_q_dev, nq))
+                _max_carrier = padded_axis(
+                    nq, mesh_xy, name="htransform q batch cap",
+                    spec=P(("x", "y"), None), axis=0).carrier
+                batch_size = min(
+                    _max_carrier,
+                    padded_axis(
+                        _raw_bs, mesh_xy, name="htransform q batch",
+                        spec=P(("x", "y"), None), axis=0).carrier)
+                n_pad = padded_axis(
+                    nq, batch_size, name="htransform path-q carrier").pad
+                _k_np = (np.asarray(kpath_frac, dtype=np.float64) + 0.5) % 1.0 - 0.5
+                wrapped_pad_np = (
+                    np.pad(_k_np, ((0, int(n_pad)), (0, 0))) if n_pad else _k_np)
+                wrapped_k = device_put_process_local(wrapped_pad_np, rep)
+                nq_padded = int(wrapped_pad_np.shape[0])
+                valid_mask = device_put_process_local(
+                    (np.arange(nq_padded, dtype=np.int32) < nq), rep)
+                columns = device_put_process_local(start_columns(
+                    rank, int(coeffs.shape[1])), rep)
+                f_params_dev = device_put_process_local(
+                    np.array([a_f, n_f, shift], dtype=np.float64), rep)
+
+                analytic_qbat_bytes, analytic_qbat_new = estimate_htransform_qbat_bytes(
+                    rank=int(rank),
+                    t_carrier=0,
+                    nb_co=int(states),
+                    bs=int(batch_size),
+                    ndev=int(ndev),
+                    nk_co=(1 if stream_eval else int(nk) * (2 if (use_active and active_on_device) else 1)),
+                    use_grid_fft=False,
+                    top_block_pad=TOP_BLOCK_PAD,
+                )
+                _force_face = should_force_face_route(
+                    analytic_qbat_new, _room_f, use_low_mem_eigh=use_low_mem_eigh)
+                if _force_face and not use_low_mem_eigh:
+                    log_fn(
+                        f"  htransform: routing kpath fH(q) to 'face' (q-batched workspace "
+                        f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
+                        f"> 90% of {_room_f / 1e9:.2f} GB room)")
+                _ibz_key = None if _ibz_for_start is None else ibz_unfold_cache_key(_ibz_for_start)
+                if stream_eval:
+                    _probe_mat_sh = (
+                        NamedSharding(mesh_xy, P(None, "x", "y"))
+                        if _force_face else batch_vec_shard)
+                    _probe_mat = jax.ShapeDtypeStruct(
+                        (batch_size, rank, rank), ctilde.dtype,
+                        sharding=_probe_mat_sh)
+                    if use_active:
+                        stream_probe = (
+                            _probe_mat, wrapped_k[:batch_size], coeffs, columns)
+                    else:
+                        stream_probe = (
+                            _probe_mat, wrapped_k[:batch_size], coeffs, columns,
+                            f_params_dev, valid_mask[:batch_size])
+                    route, _kpath_batch = admit_node_route(
+                        f"htransform path fH(q) 1-R streamed top block ({rank}^2)",
+                        _kpath_stream_program,
+                        stream_probe,
+                        rank=rank, mesh_xy=mesh_xy,
+                        routes=("face",) if _force_face else NODE_ROUTES,
+                        cache_key=("ht_kpath_stream", _mesh_key(mesh_xy),
+                                   kgrid_t, int(states), int(nb_keep),
+                                   bool(use_active), bool(return_coeffs), _ibz_key),
+                        analytic_bytes=None if _force_face else analytic_qbat_bytes)
+                    fused_one_pass = (route == "q-batched") and (not use_active)
+                else:
+                    if not use_active:
+                        probe_operands = (
+                            wrapped_k[:batch_size], fH_R, ws_code, coeffs, columns,
+                            f_params_dev, valid_mask[:batch_size])
+                    elif active_on_device:
+                        probe_operands = (
+                            wrapped_k[:batch_size], fH_R, active_R_handle, ws_code,
+                            coeffs, columns, f_params_dev, valid_mask[:batch_size])
+                    else:
+                        probe_operands = (
+                            wrapped_k[:batch_size], fH_R, ws_code, coeffs, columns)
+                    route, _kpath_batch = admit_node_route(
+                        f"htransform path fH(q) top block ({rank}^2)", _kpath_program,
+                        probe_operands,
+                        rank=rank, mesh_xy=mesh_xy,
+                        routes=("face",) if _force_face else NODE_ROUTES,
+                        cache_key=("ht_kpath", _mesh_key(mesh_xy),
+                                   kgrid_t, int(states),
+                                   int(nb_keep), bool(use_active), bool(active_on_device),
+                                   int(n_qp_corrected), bool(return_coeffs),
+                                   ws_table["_cache_key"], _ibz_key),
+                        analytic_bytes=None if _force_face else analytic_qbat_bytes)
+                    fused_one_pass = (route == "q-batched") and (
+                        (not use_active) or active_on_device)
+                layout_receipt = (
+                    "face (dist-eigh)" if route == "face"
+                    else f"q-batched (compact, qc={batch_size})"
+                )
+                log_fn(f"  layout  {layout_receipt}")
                 log_fn(
-                    f"  htransform: routing kpath fH(q) to 'face' (q-batched workspace "
-                    f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
-                    f"> 90% of {_room_f / 1e9:.2f} GB room)")
-            _ibz_key = None if (ibz_unfold is None or nk_in >= nk) else ibz_unfold_cache_key(ibz_unfold)
-            route, _kpath_batch = admit_node_route(
-                f"htransform path fH(q) top block ({rank}^2)", _kpath_program,
-                probe_operands,
-                rank=rank, mesh_xy=mesh_xy,
-                routes=("face",) if _force_face else NODE_ROUTES,
-                cache_key=("ht_kpath", _mesh_key(mesh_xy),
-                           kgrid_t, int(states),
-                           int(nb_keep), bool(use_active), bool(active_on_device),
-                           int(n_qp_corrected), bool(return_coeffs),
-                           ws_table["_cache_key"], _ibz_key),
-                analytic_bytes=None if _force_face else analytic_qbat_bytes)
-            fused_one_pass = (route == "q-batched") and (
-                (not use_active) or active_on_device)
-            layout_receipt = (
-                "face (dist-eigh)" if route == "face"
-                else f"q-batched (compact, qc={batch_size})"
-            )
-            log_fn(f"  layout  {layout_receipt}")
-            log_fn(
-                f"  kpath fH(q) route {route}: q-batch={batch_size}, ndev={ndev}, "
-                + (f"whole ({rank}, {rank}) matrices/device="
-                   f"{batch_size // ndev}"
-                   + (" [q-local shard_map fused]" if fused_one_pass else "")
-                   if route == "q-batched" else
-                   f"one q at a time, ({rank}, {rank}) tiled over the mesh")
-                + ("  [linalg = distributed]" if use_low_mem_eigh else ""))
-        with timing.section("ht.kpath_loop"):
-            lambda_q_list = []
-            active_selection_list = []
-            physical_eigenpairs = []
-            path_coeff_chunks = []
-            fused_diag_list = []
-            fused_inv_res_list = []
-            from common.progress import LoopProgress
-            _lbls = [str(lbl).strip() for lbl in (node_labels or ()) if str(lbl).strip()]
-            _path_tag = "-".join(_lbls) if _lbls else f"{nq} k-points"
-            _path_progress = LoopProgress(
-                nq, progress_fn or (lambda *_: None),
-                title=f"band interpolation along {_path_tag}",
-                item_name="k-point", max_updates=min(nq, 12),
-                enabled=(progress_fn is not None and jax.process_index() == 0),
-                quiet_single=False).start()
-            block_stats = []
-            for i in range(0, nq_padded, batch_size):
-                bk = wrapped_k[i:i + batch_size]
-                if not use_active:
-                    out_b = _kpath_batch(
-                        bk, fH_R, ws_code, coeffs, columns,
-                        f_params_dev, valid_mask[i:i + batch_size])
-                    if fused_one_pass:
-                        if return_coeffs:
-                            e_b, c_b, steps, res, inv_r = out_b
-                            lambda_q_list.append(e_b)
-                            path_coeff_chunks.append(c_b)
+                    f"  kpath fH(q) route {route}: q-batch={batch_size}, ndev={ndev}, "
+                    + (f"whole ({rank}, {rank}) matrices/device="
+                       f"{batch_size // ndev}"
+                       + (" [q-local shard_map fused]" if fused_one_pass else "")
+                       if route == "q-batched" else
+                       f"one q at a time, ({rank}, {rank}) tiled over the mesh")
+                    + (" [Class-II 1-R streamed]" if stream_eval else "")
+                    + ("  [linalg = distributed]" if use_low_mem_eigh else ""))
+            with timing.section("ht.kpath_loop"):
+                lambda_q_list = []
+                active_selection_list = []
+                physical_eigenpairs = []
+                path_coeff_chunks = []
+                fused_diag_list = []
+                fused_inv_res_list = []
+                from common.progress import LoopProgress
+                _lbls = [str(lbl).strip() for lbl in (node_labels or ()) if str(lbl).strip()]
+                _path_tag = "-".join(_lbls) if _lbls else f"{nq} k-points"
+                _path_progress = LoopProgress(
+                    nq, progress_fn or (lambda *_: None),
+                    title=f"band interpolation along {_path_tag}",
+                    item_name="k-point", max_updates=min(nq, 12),
+                    enabled=(progress_fn is not None and jax.process_index() == 0),
+                    quiet_single=False).start()
+                block_stats = []
+                prev_pending = None
+                for i in range(0, nq_padded, batch_size):
+                    bk = wrapped_k[i:i + batch_size]
+                    if stream_eval:
+                        # Class-II 1-R host-staged stream: 1 pass over R updates all b_q matrices.
+                        mat_b = node_fourier_1r_stream(
+                            bk, fH_R, ws_code, ws_table, mesh_xy,
+                            route=route, hermitian=(route == "face"))
+                        if use_active:
+                            out_b = _kpath_batch(mat_b, bk, coeffs, columns)
                         else:
-                            e_b, steps, res, inv_r = out_b
-                            lambda_q_list.append(e_b)
-                        block_stats.append((steps, res))
-                        fused_inv_res_list.append(inv_r)
+                            out_b = _kpath_batch(
+                                mat_b, bk, coeffs, columns,
+                                f_params_dev, valid_mask[i:i + batch_size])
                         jax.block_until_ready(out_b)
-                    else:
-                        *batch_out, steps, res = out_b
-                        block_stats.append((steps, res))
-                        if return_coeffs:
-                            lambda_q_list.append(batch_out[0])
-                            path_coeff_chunks.append(batch_out[1][:, :, :states])
+                        if isinstance(mat_b, jax.Array) and not mat_b.is_deleted():
+                            mat_b.delete()
+                        if fused_one_pass:
+                            if return_coeffs:
+                                e_b, c_b, steps, res, inv_r = out_b
+                                lambda_q_list.append(e_b)
+                                path_coeff_chunks.append(c_b)
+                            else:
+                                e_b, steps, res, inv_r = out_b
+                                lambda_q_list.append(e_b)
+                            block_stats.append((steps, res))
+                            fused_inv_res_list.append(inv_r)
+                        elif use_active:
+                            *batch_out, steps, res = out_b
+                            block_stats.append((steps, res))
+                            physical_eigenpairs.append(tuple(batch_out))
                         else:
-                            lambda_q_list.append(batch_out[0])
-                        jax.block_until_ready(batch_out)
-                elif active_on_device:
-                    out_b = _kpath_batch(
-                        bk, fH_R, active_R_handle, ws_code, coeffs, columns,
-                        f_params_dev, valid_mask[i:i + batch_size])
-                    if fused_one_pass:
-                        if return_coeffs:
-                            e_b, c_b, steps, res, inv_r, diag_b = out_b
-                            lambda_q_list.append(e_b)
-                            path_coeff_chunks.append(c_b)
+                            *batch_out, steps, res = out_b
+                            block_stats.append((steps, res))
+                            if return_coeffs:
+                                lambda_q_list.append(batch_out[0])
+                                path_coeff_chunks.append(batch_out[1][:, :, :states])
+                            else:
+                                lambda_q_list.append(batch_out[0])
+                    elif not use_active:
+                        out_b = _kpath_batch(
+                            bk, fH_R, ws_code, coeffs, columns,
+                            f_params_dev, valid_mask[i:i + batch_size])
+                        if prev_pending is not None:
+                            jax.block_until_ready(prev_pending)
+                        prev_pending = out_b
+                        if fused_one_pass:
+                            if return_coeffs:
+                                e_b, c_b, steps, res, inv_r = out_b
+                                lambda_q_list.append(e_b)
+                                path_coeff_chunks.append(c_b)
+                            else:
+                                e_b, steps, res, inv_r = out_b
+                                lambda_q_list.append(e_b)
+                            block_stats.append((steps, res))
+                            fused_inv_res_list.append(inv_r)
                         else:
-                            e_b, steps, res, inv_r, diag_b = out_b
-                            lambda_q_list.append(e_b)
-                        block_stats.append((steps, res))
-                        fused_inv_res_list.append(inv_r)
-                        fused_diag_list.append(diag_b)
-                        jax.block_until_ready(out_b)
+                            *batch_out, steps, res = out_b
+                            block_stats.append((steps, res))
+                            if return_coeffs:
+                                lambda_q_list.append(batch_out[0])
+                                path_coeff_chunks.append(batch_out[1][:, :, :states])
+                            else:
+                                lambda_q_list.append(batch_out[0])
+                    elif active_on_device:
+                        out_b = _kpath_batch(
+                            bk, fH_R, active_R_handle, ws_code, coeffs, columns,
+                            f_params_dev, valid_mask[i:i + batch_size])
+                        if prev_pending is not None:
+                            jax.block_until_ready(prev_pending)
+                        prev_pending = out_b
+                        if fused_one_pass:
+                            if return_coeffs:
+                                e_b, c_b, steps, res, inv_r, diag_b = out_b
+                                lambda_q_list.append(e_b)
+                                path_coeff_chunks.append(c_b)
+                            else:
+                                e_b, steps, res, inv_r, diag_b = out_b
+                                lambda_q_list.append(e_b)
+                            block_stats.append((steps, res))
+                            fused_inv_res_list.append(inv_r)
+                            fused_diag_list.append(diag_b)
+                        else:
+                            *batch_out, steps, res = out_b
+                            block_stats.append((steps, res))
+                            physical_eigenpairs.append(tuple(batch_out))
                     else:
-                        *batch_out, steps, res = out_b
-                        block_stats.append((steps, res))
+                        *batch_out, steps, res = _kpath_batch(
+                            bk, fH_R, ws_code, coeffs, columns)
                         batch_pair = tuple(batch_out)
+                        if prev_pending is not None:
+                            jax.block_until_ready(prev_pending)
+                        prev_pending = batch_pair
+                        block_stats.append((steps, res))
                         physical_eigenpairs.append(batch_pair)
-                        jax.block_until_ready(batch_pair)
-                else:
-                    *batch_out, steps, res = _kpath_batch(
-                        bk, fH_R, ws_code, coeffs, columns)
-                    block_stats.append((steps, res))
-                    batch_pair = tuple(batch_out)
-                    physical_eigenpairs.append(batch_pair)
-                    jax.block_until_ready(batch_pair)
-                _batch_valid = max(0, min(batch_size, nq - i))
-                if _batch_valid > 0:
-                    _path_progress.step(count=_batch_valid)
-            _stats_host = jax.device_get(block_stats)
-            log_top_block(log_fn, "htransform path", states,
-                          [s for s, _ in _stats_host],
-                          [r for _, r in _stats_host])
-            if use_active and not fused_one_pass:
-                # ``Array.delete`` is deliberate: release fH_R before restoring
-                # host-spilled active_R (or scoring on-device active_R on face route).
-                fH_R.delete()
-                del fH_R
-                if active_on_device:
-                    active_R = active_R_handle
-                else:
-                    active_R = restore_from_host(active_R_handle)
-                    jax.block_until_ready(active_R)
-                del active_R_handle
-                log_fn(
-                    "  [route] released fH_R before active_R restore; scoring "
-                    "retained fitted-state eigenspaces in a second path pass")
-                _active_kpath_batch = _active_kpath_kernel(
-                    mesh_xy, route, ws_table, n_qp_corrected, states, nb_keep,
-                    return_coeffs)
-                for i, (values, vectors) in zip(
-                        range(0, nq_padded, batch_size), physical_eigenpairs):
-                    batch_result = _active_kpath_batch(
-                        wrapped_k[i:i + batch_size], values, vectors, active_R,
-                        ws_code)
-                    lambda_q_list.append(batch_result[0])
-                    if return_coeffs:
-                        active_selection_list.append(batch_result[1:-1])
-                        path_coeff_chunks.append(batch_result[-1])
+                    _batch_valid = max(0, min(batch_size, nq - i))
+                    if _batch_valid > 0:
+                        _path_progress.step(count=_batch_valid)
+                if prev_pending is not None:
+                    jax.block_until_ready(prev_pending)
+                    prev_pending = None
+                _stats_host = jax.device_get(block_stats)
+                log_top_block(log_fn, "htransform path", states,
+                              [s for s, _ in _stats_host],
+                              [r for _, r in _stats_host])
+                if use_active and not fused_one_pass:
+                    # Release fH_R before scoring active_R in the second pass.
+                    _release_handle(fH_R)
+                    fH_R = None
+                    active_stream = bool(is_q_spill(active_R_handle) or is_host_spill(ws_code))
+                    if active_stream:
+                        log_fn(
+                            "  [route] released fH_R; streaming 1-R active_R to score "
+                            "retained fitted-state eigenspaces in a second path pass")
+                        _active_stream_fn = _active_stream_solve_kernel(
+                            mesh_xy, route, n_qp_corrected, states, nb_keep, return_coeffs)
+                        for i, (values, vectors) in zip(
+                                range(0, nq_padded, batch_size), physical_eigenpairs):
+                            act_b = node_fourier_1r_stream(
+                                wrapped_k[i:i + batch_size], active_R_handle, ws_code,
+                                ws_table, mesh_xy, route=route,
+                                hermitian=(route == "face"))
+                            batch_result = _active_stream_fn(values, vectors, act_b)
+                            jax.block_until_ready(batch_result)
+                            if isinstance(act_b, jax.Array) and not act_b.is_deleted():
+                                act_b.delete()
+                            lambda_q_list.append(batch_result[0])
+                            if return_coeffs:
+                                active_selection_list.append(batch_result[1:-1])
+                                path_coeff_chunks.append(batch_result[-1])
+                            else:
+                                active_selection_list.append(batch_result[1:])
+                        _release_handle(active_R_handle)
+                        active_R_handle = None
                     else:
-                        active_selection_list.append(batch_result[1:])
-                    jax.block_until_ready(batch_result)
-                active_R.delete()
-                del active_R
-            elif use_active and active_on_device:
-                fH_R.delete()
-                active_R_handle.delete()
-                del fH_R, active_R_handle
-        with timing.section("ht.post_kpath"):
-            if fused_one_pass:
-                energies_sorted_jax = _gather_path_energies_kernel(mesh_xy)(
-                    tuple(lambda_q_list), int(nq))
-                coeffs_on_path = (
-                    concatenate_sharded_axis(
-                        tuple(path_coeff_chunks), 0, mesh_xy, batch_vec_shard.spec)
-                    if return_coeffs else None)
-                inverse_residual = float(np.max(jax.device_get(fused_inv_res_list)))
-                if use_active:
-                    diag_arr = np.asarray(jax.device_get(fused_diag_list), dtype=np.float64)
-                    min_score_gap = float(np.min(diag_arr[:, 0]))
-                    max_score_tol = float(np.max(diag_arr[:, 1]))
-                    min_selected_character = float(np.min(diag_arr[:, 2]))
-                    max_rejected_character = float(np.max(diag_arr[:, 3]))
-                    n_ambiguous = float(np.sum(diag_arr[:, 4]))
-                    n_degenerate_safe = float(np.sum(diag_arr[:, 5]))
-                    max_unsafe_energy_span = float(np.max(diag_arr[:, 6]))
-                    min_returned_interior_margin = float(np.min(diag_arr[:, 7]))
-            else:
-                _post_fn = _post_kpath_kernel(
-                    mesh_xy, int(states), int(nb_keep), use_active, return_coeffs)
-                if not use_active:
-                    post_result = _post_fn(
-                        tuple(lambda_q_list), tuple(path_coeff_chunks),
-                        f_params_dev, int(nq))
-                    energies_sorted_jax, inverse_residual = post_result[:2]
-                    coeffs_on_path = post_result[2] if return_coeffs else None
+                        if active_on_device:
+                            active_R = active_R_handle
+                        else:
+                            active_R = restore_from_host(active_R_handle)
+                            jax.block_until_ready(active_R)
+                        active_R_handle = None
+                        log_fn(
+                            "  [route] released fH_R before active_R restore; scoring "
+                            "retained fitted-state eigenspaces in a second path pass")
+                        _active_kpath_batch = _active_kpath_kernel(
+                            mesh_xy, route, ws_table, n_qp_corrected, states, nb_keep,
+                            return_coeffs)
+                        prev_act = None
+                        for i, (values, vectors) in zip(
+                                range(0, nq_padded, batch_size), physical_eigenpairs):
+                            batch_result = _active_kpath_batch(
+                                wrapped_k[i:i + batch_size], values, vectors, active_R,
+                                ws_code)
+                            if prev_act is not None:
+                                jax.block_until_ready(prev_act)
+                            prev_act = batch_result
+                            lambda_q_list.append(batch_result[0])
+                            if return_coeffs:
+                                active_selection_list.append(batch_result[1:-1])
+                                path_coeff_chunks.append(batch_result[-1])
+                            else:
+                                active_selection_list.append(batch_result[1:])
+                        if prev_act is not None:
+                            jax.block_until_ready(prev_act)
+                        _release_handle(active_R)
+                        del active_R
                 else:
-                    post_result = _post_fn(
-                        tuple(lambda_q_list), tuple(active_selection_list),
-                        tuple(path_coeff_chunks), f_params_dev, int(nq))
-                    (energies_sorted_jax, inverse_residual,
-                     selection_diagnostics) = post_result[:3]
-                    coeffs_on_path = post_result[3] if return_coeffs else None
-                    (min_score_gap, max_score_tol, min_selected_character,
-                     max_rejected_character, n_ambiguous, n_degenerate_safe,
-                     max_unsafe_energy_span,
-                     min_returned_interior_margin) = map(
-                         float, np.asarray(jax.device_get(selection_diagnostics)))
-            if use_active:
-                log_fn(
-                    "  [gate] active/guard character selection: "
-                    f"min score gap={min_score_gap:.6e} (max numerical floor "
-                    f"{max_score_tol:.6e}); min selected character="
-                    f"{min_selected_character:.6e}, max first-rejected "
-                    f"character={max_rejected_character:.6e}; "
-                    f"numerically tied q={int(n_ambiguous)}, of which "
-                    f"energy-degenerate-safe={int(n_degenerate_safe)}")
-                if require_qp_interior_margin:
+                    _release_handle(fH_R)
+                    fH_R = None
+                    _release_handle(active_R_handle)
+                    active_R_handle = None
+            with timing.section("ht.post_kpath"):
+                if fused_one_pass:
+                    energies_sorted_jax = _gather_path_energies_kernel(mesh_xy)(
+                        tuple(lambda_q_list), int(nq))
+                    coeffs_on_path = (
+                        concatenate_sharded_axis(
+                            tuple(path_coeff_chunks), 0, mesh_xy, batch_vec_shard.spec)
+                        if return_coeffs else None)
+                    inverse_residual = float(np.max(jax.device_get(fused_inv_res_list)))
+                    if use_active:
+                        diag_arr = np.asarray(jax.device_get(fused_diag_list), dtype=np.float64)
+                        min_score_gap = float(np.min(diag_arr[:, 0]))
+                        max_score_tol = float(np.max(diag_arr[:, 1]))
+                        min_selected_character = float(np.min(diag_arr[:, 2]))
+                        max_rejected_character = float(np.max(diag_arr[:, 3]))
+                        n_ambiguous = float(np.sum(diag_arr[:, 4]))
+                        n_degenerate_safe = float(np.sum(diag_arr[:, 5]))
+                        max_unsafe_energy_span = float(np.max(diag_arr[:, 6]))
+                        min_returned_interior_margin = float(np.min(diag_arr[:, 7]))
+                else:
+                    _post_fn = _post_kpath_kernel(
+                        mesh_xy, int(states), int(nb_keep), use_active, return_coeffs)
+                    if not use_active:
+                        post_result = _post_fn(
+                            tuple(lambda_q_list), tuple(path_coeff_chunks),
+                            f_params_dev, int(nq))
+                        energies_sorted_jax, inverse_residual = post_result[:2]
+                        coeffs_on_path = post_result[2] if return_coeffs else None
+                    else:
+                        post_result = _post_fn(
+                            tuple(lambda_q_list), tuple(active_selection_list),
+                            tuple(path_coeff_chunks), f_params_dev, int(nq))
+                        (energies_sorted_jax, inverse_residual,
+                         selection_diagnostics) = post_result[:3]
+                        coeffs_on_path = post_result[3] if return_coeffs else None
+                        (min_score_gap, max_score_tol, min_selected_character,
+                         max_rejected_character, n_ambiguous, n_degenerate_safe,
+                         max_unsafe_energy_span,
+                         min_returned_interior_margin) = map(
+                             float, np.asarray(jax.device_get(selection_diagnostics)))
+                if use_active:
                     log_fn(
-                        "  [gate] authenticated QP returned-interior margin: "
-                        f"min(nonreturned fitted energy) - max(returned energy)="
-                        f"{min_returned_interior_margin:.6e} Ry (must exceed "
-                        f"{DEGENERACY_TOL_RY:.6e} Ry); corrected="
-                        f"{n_qp_corrected}, returned={nb_keep}, fitted={states}")
-                if max_unsafe_energy_span > DEGENERACY_TOL_RY:
+                        "  [gate] active/guard character selection: "
+                        f"min score gap={min_score_gap:.6e} (max numerical floor "
+                        f"{max_score_tol:.6e}); min selected character="
+                        f"{min_selected_character:.6e}, max first-rejected "
+                        f"character={max_rejected_character:.6e}; "
+                        f"numerically tied q={int(n_ambiguous)}, of which "
+                        f"energy-degenerate-safe={int(n_degenerate_safe)}")
+                    if require_qp_interior_margin:
+                        log_fn(
+                            "  [gate] authenticated QP returned-interior margin: "
+                            f"min(nonreturned fitted energy) - max(returned energy)="
+                            f"{min_returned_interior_margin:.6e} Ry (must exceed "
+                            f"{DEGENERACY_TOL_RY:.6e} Ry); corrected="
+                            f"{n_qp_corrected}, returned={nb_keep}, fitted={states}")
+                    if max_unsafe_energy_span > DEGENERACY_TOL_RY:
+                        raise ValueError(
+                            "htransform active-subspace selection is numerically "
+                            "underdetermined: the active/guard character boundary is "
+                            "unresolved while the complete score-tied boundary "
+                            "cluster spans up to "
+                            f"{max_unsafe_energy_span:.6e} Ry, above the canonical "
+                            f"multiplet tolerance {DEGENERACY_TOL_RY:.6e} Ry.  "
+                            "Supply QP U/E through every interleaving guard or widen "
+                            "the active state block; do not publish a round-off-chosen "
+                            "band assignment.")
+                    if (require_qp_interior_margin
+                            and min_returned_interior_margin <= DEGENERACY_TOL_RY):
+                        log_fn(
+                            "  [note] returned QP bands interleave in energy with "
+                            "non-returned fitted states (margin "
+                            f"{min_returned_interior_margin:.6e} Ry); selection is by "
+                            "active character, so the published bands are unaffected")
+                energies_on_path = energies_sorted_jax
+                require_newton_converged(
+                    float(inverse_residual), where="htransform path")
+                log_fn(f"  [gate] _post_kpath out spec: "
+                       f"{energies_sorted_jax.sharding.spec} "
+                       f"(must be P() — a q-sharded fetch dies at P>1)")
+                energies_sorted = gather_to_host(energies_sorted_jax)
+            with timing.section("ht.kpath_host_tail"):
+                fermi_energy = (float(np.max(energies_sorted[:, fermi_band_idx]))
+                                if metal_efermi_ry is None
+                                else float(metal_efermi_ry))
+                energy_reference_ry = fermi_energy
+                if not np.all(np.isfinite(_k_np)):
                     raise ValueError(
-                        "htransform active-subspace selection is numerically "
-                        "underdetermined: the active/guard character boundary is "
-                        "unresolved while the complete score-tied boundary "
-                        "cluster spans up to "
-                        f"{max_unsafe_energy_span:.6e} Ry, above the canonical "
-                        f"multiplet tolerance {DEGENERACY_TOL_RY:.6e} Ry.  "
-                        "Supply QP U/E through every interleaving guard or widen "
-                        "the active state block; do not publish a round-off-chosen "
-                        "band assignment.")
-                if (require_qp_interior_margin
-                        and min_returned_interior_margin <= DEGENERACY_TOL_RY):
+                        "htransform path contains non-finite crystal coordinates; "
+                        "coarse/path identity cannot be measured.")
+                labelled_gamma_positions = tuple(int(i) for i in gamma_positions)
+                if not gamma_positions:
+                    # Label-less path: nearest-to-Γ point, EXCLUDING the batch pad
+                    # rows (they are exact zeros and would win the tie on any path
+                    # that does not start at Γ).  Host numpy — two values for a log
+                    # line and the plot markers, no reason for two eager XLA modules.
+                    gamma_positions = [int(np.argmin(np.linalg.norm(_k_np, axis=1)))]
+
+                # Every actual path/coarse coincidence, through the symmetry
+                # service's periodic coordinate owner.  This replaces the old
+                # ``enk_sigma[:, 0] == Gamma`` assumption, which was false on a
+                # shifted mesh and observed only one point even on an unshifted one.
+                # It is a receipt rather than an accuracy refusal: the nodal basis is
+                # exact on the coarse grid, so a path point on it reads rounding.
+                if sym is not None:
+                    path_rows = []
+                    coarse_rows = []
+                    for iq, q_frac in enumerate(_k_np):
+                        try:
+                            ik_coarse = int(sym.find_qpoint_index(q_frac))
+                        except ValueError:
+                            continue
+                        path_rows.append(iq)
+                        coarse_rows.append(ik_coarse)
+                    coincident_path_indices = np.asarray(path_rows, dtype=np.int32)
+                    coincident_coarse_indices = np.asarray(
+                        coarse_rows, dtype=np.int32)
+
+                if coincident_path_indices.size:
+                    enk_host = (enk_sigma if isinstance(enk_sigma, np.ndarray)
+                                else np.asarray(gather_to_host(enk_sigma), dtype=np.float64))
+                    # Match the publication route exactly.  With an active/DFT-guard
+                    # boundary it selects the COMPLETE authenticated corrected block
+                    # before returning its lowest interior; without that boundary it
+                    # energy-orders the whole fitted Hamiltonian.
+                    n_reference_candidates = (
+                        states if not use_active else n_qp_corrected)
+                    candidate = enk_host[
+                        :n_reference_candidates, coincident_coarse_indices].T
+                    coincident_exact = np.sort(candidate, axis=1)[:, :nb_keep]
+                    coincident_delta = (
+                        energies_sorted[coincident_path_indices] - coincident_exact)
+                    coincident_max_abs_ry = float(np.max(np.abs(coincident_delta)))
+                    coincident_rms_ry = float(np.sqrt(np.mean(
+                        np.square(coincident_delta))))
+                    worst_flat = int(np.argmax(np.abs(coincident_delta)))
+                    worst_match, worst_band = np.unravel_index(
+                        worst_flat, coincident_delta.shape)
+                    coincident_worst_band = int(band_start) + int(worst_band) + 1
+                    top_slice = coincident_delta[:, -min(4, nb_keep):]
+                    coincident_top_max_abs_ry = float(np.max(np.abs(top_slice)))
+                    coincident_top_rms_ry = float(np.sqrt(np.mean(np.square(top_slice))))
                     log_fn(
-                        "  [note] returned QP bands interleave in energy with "
-                        "non-returned fitted states (margin "
-                        f"{min_returned_interior_margin:.6e} Ry); selection is by "
-                        "active character, so the published bands are unaffected")
-            energies_on_path = energies_sorted_jax
-            require_newton_converged(
-                float(inverse_residual), where="htransform path")
-            log_fn(f"  [gate] _post_kpath out spec: "
-                   f"{energies_sorted_jax.sharding.spec} "
-                   f"(must be P() — a q-sharded fetch dies at P>1)")
-            energies_sorted = gather_to_host(energies_sorted_jax)
-        with timing.section("ht.kpath_host_tail"):
-            fermi_energy = (float(np.max(energies_sorted[:, fermi_band_idx]))
-                            if metal_efermi_ry is None
-                            else float(metal_efermi_ry))
-            energy_reference_ry = fermi_energy
-            if not np.all(np.isfinite(_k_np)):
-                raise ValueError(
-                    "htransform path contains non-finite crystal coordinates; "
-                    "coarse/path identity cannot be measured.")
-            labelled_gamma_positions = tuple(int(i) for i in gamma_positions)
-            if not gamma_positions:
-                # Label-less path: nearest-to-Γ point, EXCLUDING the batch pad
-                # rows (they are exact zeros and would win the tie on any path
-                # that does not start at Γ).  Host numpy — two values for a log
-                # line and the plot markers, no reason for two eager XLA modules.
-                gamma_positions = [int(np.argmin(np.linalg.norm(_k_np, axis=1)))]
+                        "  [receipt] path/coarse coincidences: "
+                        f"{coincident_path_indices.size} path row(s), "
+                        f"max|Delta E|={coincident_max_abs_ry:.6e} Ry, "
+                        f"RMS={coincident_rms_ry:.6e} Ry; worst path row "
+                        f"{int(coincident_path_indices[worst_match])}, coarse row "
+                        f"{int(coincident_coarse_indices[worst_match])}, returned "
+                        f"band {int(worst_band)}")
 
-            # Every actual path/coarse coincidence, through the symmetry
-            # service's periodic coordinate owner.  This replaces the old
-            # ``enk_sigma[:, 0] == Gamma`` assumption, which was false on a
-            # shifted mesh and observed only one point even on an unshifted one.
-            # It is a receipt rather than an accuracy refusal: the nodal basis is
-            # exact on the coarse grid, so a path point on it reads rounding.
-            if sym is not None:
-                path_rows = []
-                coarse_rows = []
-                for iq, q_frac in enumerate(_k_np):
+                    # Plot an exact Gamma marker only when a Gamma-labelled path row
+                    # is also the coarse mesh's periodic Gamma row.  A nearest path
+                    # point or row zero is not an exact Gamma reference.
                     try:
-                        ik_coarse = int(sym.find_qpoint_index(q_frac))
+                        coarse_gamma = int(sym.find_qpoint_index(
+                            np.zeros(3, dtype=np.float64)))
                     except ValueError:
-                        continue
-                    path_rows.append(iq)
-                    coarse_rows.append(ik_coarse)
-                coincident_path_indices = np.asarray(path_rows, dtype=np.int32)
-                coincident_coarse_indices = np.asarray(
-                    coarse_rows, dtype=np.int32)
-
-            if coincident_path_indices.size:
-                enk_host = (enk_sigma if isinstance(enk_sigma, np.ndarray)
-                            else np.asarray(gather_to_host(enk_sigma), dtype=np.float64))
-                # Match the publication route exactly.  With an active/DFT-guard
-                # boundary it selects the COMPLETE authenticated corrected block
-                # before returning its lowest interior; without that boundary it
-                # energy-orders the whole fitted Hamiltonian.
-                n_reference_candidates = (
-                    states if not use_active else n_qp_corrected)
-                candidate = enk_host[
-                    :n_reference_candidates, coincident_coarse_indices].T
-                coincident_exact = np.sort(candidate, axis=1)[:, :nb_keep]
-                coincident_delta = (
-                    energies_sorted[coincident_path_indices] - coincident_exact)
-                coincident_max_abs_ry = float(np.max(np.abs(coincident_delta)))
-                coincident_rms_ry = float(np.sqrt(np.mean(
-                    np.square(coincident_delta))))
-                worst_flat = int(np.argmax(np.abs(coincident_delta)))
-                worst_match, worst_band = np.unravel_index(
-                    worst_flat, coincident_delta.shape)
-                coincident_worst_band = int(band_start) + int(worst_band) + 1
-                top_slice = coincident_delta[:, -min(4, nb_keep):]
-                coincident_top_max_abs_ry = float(np.max(np.abs(top_slice)))
-                coincident_top_rms_ry = float(np.sqrt(np.mean(np.square(top_slice))))
+                        coarse_gamma = None
+                    match_by_path = dict(zip(
+                        coincident_path_indices.tolist(),
+                        coincident_coarse_indices.tolist()))
+                    for gamma_path in labelled_gamma_positions:
+                        if match_by_path.get(gamma_path) == coarse_gamma:
+                            match_row = int(np.where(
+                                coincident_path_indices == gamma_path)[0][0])
+                            gamma_exact = coincident_exact[match_row].copy()
+                            break
+                else:
+                    log_fn(
+                        "  [receipt] path/coarse coincidences: none; no nearest-point "
+                        "value is labelled exact")
+                # Shift all reported energies so the zero (VBM, or a metal's DFT
+                # E_F) is at 0
+                if energies_on_path is not None:
+                    energies_on_path = energies_on_path - fermi_energy
+                if energies_sorted is not None:
+                    energies_sorted = energies_sorted - fermi_energy
+                if gamma_exact is not None:
+                    gamma_exact = gamma_exact - fermi_energy
+                if coincident_exact is not None:
+                    coincident_exact = coincident_exact - fermi_energy
+                # Recompute path range after shift and report
+                path_range = (float(energies_sorted.min()), float(energies_sorted.max()))
                 log_fn(
-                    "  [receipt] path/coarse coincidences: "
-                    f"{coincident_path_indices.size} path row(s), "
-                    f"max|Delta E|={coincident_max_abs_ry:.6e} Ry, "
-                    f"RMS={coincident_rms_ry:.6e} Ry; worst path row "
-                    f"{int(coincident_path_indices[worst_match])}, coarse row "
-                    f"{int(coincident_coarse_indices[worst_match])}, returned "
-                    f"band {int(worst_band)}")
-
-                # Plot an exact Gamma marker only when a Gamma-labelled path row
-                # is also the coarse mesh's periodic Gamma row.  A nearest path
-                # point or row zero is not an exact Gamma reference.
-                try:
-                    coarse_gamma = int(sym.find_qpoint_index(
-                        np.zeros(3, dtype=np.float64)))
-                except ValueError:
-                    coarse_gamma = None
-                match_by_path = dict(zip(
-                    coincident_path_indices.tolist(),
-                    coincident_coarse_indices.tolist()))
-                for gamma_path in labelled_gamma_positions:
-                    if match_by_path.get(gamma_path) == coarse_gamma:
-                        match_row = int(np.where(
-                            coincident_path_indices == gamma_path)[0][0])
-                        gamma_exact = coincident_exact[match_row].copy()
-                        break
-            else:
-                log_fn(
-                    "  [receipt] path/coarse coincidences: none; no nearest-point "
-                    "value is labelled exact")
-            # Shift all reported energies so the zero (VBM, or a metal's DFT
-            # E_F) is at 0
-            if energies_on_path is not None:
-                energies_on_path = energies_on_path - fermi_energy
-            if energies_sorted is not None:
-                energies_sorted = energies_sorted - fermi_energy
-            if gamma_exact is not None:
-                gamma_exact = gamma_exact - fermi_energy
-            if coincident_exact is not None:
-                coincident_exact = coincident_exact - fermi_energy
-            # Recompute path range after shift and report
-            path_range = (float(energies_sorted.min()), float(energies_sorted.max()))
-            log_fn(
-                f"Path energy range: {path_range[0] * RYD_TO_EV:.5f} to "
-                f"{path_range[1] * RYD_TO_EV:.5f} eV "
-                + ("(VBM@0)" if metal_efermi_ry is None else "(E_F (DFT)@0)"))
-            # Gamma deltas (in meV) remain unchanged by uniform shift.  Unlike
-            # the old receipt this is emitted only for an authenticated
-            # path/coarse Gamma coincidence.
-            if gamma_exact is not None:
-                gamma_path = next(
-                    i for i in labelled_gamma_positions
-                    if i in coincident_path_indices.tolist()
-                    and coincident_coarse_indices[
-                         np.where(coincident_path_indices == i)[0][0]]
-                     == coarse_gamma)
-                delta = ((energies_sorted[gamma_path] - gamma_exact)
-                         * RYD_TO_EV * 1000.0)
-                log_fn("Γ Δε (meV): "
-                       + ", ".join(f"{d:+.2f}" for d in delta[:6]))
-            # After shifting, the Fermi level indicator is at 0
-            fermi_energy = 0.0
-        _path_progress.finish(details=(
-            ("bands", f"{nb_keep} interpolated ({n_guard_bands} guard)"),
-        ))
+                    f"Path energy range: {path_range[0] * RYD_TO_EV:.5f} to "
+                    f"{path_range[1] * RYD_TO_EV:.5f} eV "
+                    + ("(VBM@0)" if metal_efermi_ry is None else "(E_F (DFT)@0)"))
+                # Gamma deltas (in meV) remain unchanged by uniform shift.  Unlike
+                # the old receipt this is emitted only for an authenticated
+                # path/coarse Gamma coincidence.
+                if gamma_exact is not None:
+                    gamma_path = next(
+                        i for i in labelled_gamma_positions
+                        if i in coincident_path_indices.tolist()
+                        and coincident_coarse_indices[
+                             np.where(coincident_path_indices == i)[0][0]]
+                         == coarse_gamma)
+                    delta = ((energies_sorted[gamma_path] - gamma_exact)
+                             * RYD_TO_EV * 1000.0)
+                    log_fn("Γ Δε (meV): "
+                           + ", ".join(f"{d:+.2f}" for d in delta[:6]))
+                # After shifting, the Fermi level indicator is at 0
+                fermi_energy = 0.0
+            _path_progress.finish(details=(
+                ("bands", f"{nb_keep} interpolated ({n_guard_bands} guard)"),
+            ))
+    finally:
+        _release_handle(fH_R)
+        _release_handle(active_R_handle)
 
     return {
         "nk_total": nk,

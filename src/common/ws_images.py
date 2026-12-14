@@ -546,6 +546,89 @@ def pair_ws_code(table: dict, rows=None, cols=None) -> np.ndarray:
     return out
 
 
+def pair_ws_lut(table: dict, k):
+    """Precompute Wigner-Seitz phase-weight LUT ``(n_c, nk, n_pat)`` for ``k``."""
+    k_arr = jnp.atleast_2d(jnp.asarray(k, dtype=jnp.float64))
+    img = jnp.asarray(table["img"], dtype=jnp.float64)          # (n_c, n_t, 3)
+    ph = jnp.where(
+        jnp.asarray(table["valid"])[None],
+        jnp.exp(-2j * jnp.pi * jnp.einsum("qi,cti->qct", k_arr, img)),
+        0.0,
+    )
+    return jnp.einsum(
+        "qct,pt->cqp", ph, jnp.asarray(table["weights"], dtype=jnp.float64)
+    )
+
+
+def pair_ws_code_fourier_1r_step(acc, X_r, code_r, lut_r):
+    """Accumulate ONE lattice ``R``-slab into ``acc`` ``(b_q, [n_comp,] m, n)``.
+
+    Designed to run locally inside ``shard_map`` on ``P(..., 'x', 'y')`` for
+    Class-II 1-``R`` host-staged streaming: one PCIe transfer of ``(X_r, code_r)``
+    updates ``b_q`` fine ``q``-matrices simultaneously with bounded ``<= 64 MiB``
+    gather scratch, direct ``int16`` indexing (no ``int32`` upcast), and a
+    ``c == 0`` fast path.
+    """
+    from runtime.tiles import TILE_BYTES
+
+    batched_comp = (X_r.ndim == 3 and code_r.ndim == 2)
+    b_q, n_pat = int(lut_r.shape[0]), int(lut_r.shape[1])
+    m_dim, n_dim = int(code_r.shape[0]), int(code_r.shape[1])
+    n_comp = int(X_r.shape[0]) if batched_comp else 1
+    out_dtype = acc.dtype
+    if b_q == 0 or m_dim == 0 or n_dim == 0:
+        return acc
+    if n_pat == 1:
+        w0 = lut_r[:, 0]
+        if batched_comp:
+            return (acc + w0[:, None, None, None] * X_r[None, :, :, :]).astype(out_dtype)
+        return (acc + w0[:, None, None] * X_r[None, :, :]).astype(out_dtype)
+
+    n_pair = m_dim * n_dim
+    item_bytes = int(np.dtype(out_dtype).itemsize)
+    budget = min(max(int(TILE_BYTES) // 8, 1 << 20), 64 << 20)
+    slab = max(1, min(n_pair, budget // max(1, b_q * item_bytes)))
+    acc_flat = acc.reshape((b_q, n_comp, n_pair) if batched_comp else (b_q, n_pair))
+    x_flat = X_r.reshape((n_comp, n_pair) if batched_comp else (n_pair,))
+    c_flat = code_r.reshape(n_pair)
+    w0_col = lut_r[:, 0:1]
+
+    def _step_slab(acc_s, x_s, c_s):
+        w_s = jnp.where(
+            c_s[None, :] == 0,
+            w0_col,
+            jnp.take(lut_r, c_s, axis=1),
+        )
+        if batched_comp:
+            return (acc_s + w_s[:, None, :] * x_s[None, :, :]).astype(out_dtype)
+        return (acc_s + w_s * x_s[None, :]).astype(out_dtype)
+
+    if slab >= n_pair:
+        out_flat = _step_slab(acc_flat, x_flat, c_flat)
+    else:
+        n_full = n_pair // slab
+        if n_full > 0:
+            def _body(i, buf):
+                start = i * slab
+                a_s = jax.lax.dynamic_slice_in_dim(buf, start, slab, axis=-1)
+                x_s = jax.lax.dynamic_slice_in_dim(x_flat, start, slab, axis=-1)
+                c_s = jax.lax.dynamic_slice_in_dim(c_flat, start, slab, axis=-1)
+                idx = (0, 0, start) if batched_comp else (0, start)
+                return jax.lax.dynamic_update_slice(buf, _step_slab(a_s, x_s, c_s), idx)
+
+            out_flat = jax.lax.fori_loop(0, n_full, _body, acc_flat)
+        else:
+            out_flat = acc_flat
+        rem_start = n_full * slab
+        if rem_start < n_pair:
+            idx = (0, 0, rem_start) if batched_comp else (0, rem_start)
+            tail = _step_slab(
+                out_flat[..., rem_start:], x_flat[..., rem_start:], c_flat[rem_start:]
+            )
+            out_flat = jax.lax.dynamic_update_slice(out_flat, tail, idx)
+    return out_flat.reshape(acc.shape)
+
+
 def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
     """:func:`pair_ws_fourier` from the code table, ``(nk, [n_comp,] m, n)``.
 
@@ -559,12 +642,7 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
     from runtime.tiles import TILE_BYTES
 
     k = jnp.atleast_2d(jnp.asarray(k, dtype=jnp.float64))
-    img = jnp.asarray(table["img"], dtype=jnp.float64)          # (n_c, n_t, 3)
-    ph = jnp.where(jnp.asarray(table["valid"])[None],
-                   jnp.exp(-2j * jnp.pi * jnp.einsum('qi,cti->qct', k, img)),
-                   0.0)
-    lut = jnp.einsum('qct,pt->cqp', ph,
-                     jnp.asarray(table["weights"], dtype=jnp.float64))
+    lut = pair_ws_lut(table, k)
     code = jnp.asarray(pair_ws_code(table)) if code is None else code
     batched_comp = (
         X_R.ndim == 4 and code.ndim == 3
@@ -576,6 +654,7 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
                          f"and code {tuple(code.shape)} disagree")
 
     n_c, nk = int(X_R.shape[0]), int(k.shape[0])
+    n_pat = int(lut.shape[2])
     m_dim, n_dim = int(code.shape[1]), int(code.shape[2])
     n_comp = int(X_R.shape[1]) if batched_comp else 1
     out_tail = (n_comp, m_dim, n_dim) if batched_comp else (m_dim, n_dim)
@@ -584,10 +663,21 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
         out0 = jnp.zeros((nk,) + out_tail, dtype=out_dtype)
         return pin(out0) if pin is not None else out0
 
+    # Fast path when every pair maps to unique pattern 0 (no tie gather needed).
+    if n_pat == 1:
+        w0 = lut[:, :, 0]
+        if pin is None:
+            n_pair = m_dim * n_dim
+            X_flat = X_R.reshape((n_c, n_comp, n_pair) if batched_comp else (n_c, n_pair))
+            sub0 = "cq,ckp->qkp" if batched_comp else "cq,cp->qp"
+            return jnp.einsum(sub0, w0, X_flat).astype(out_dtype).reshape((nk,) + out_tail)
+        sub0 = "cq,ckmn->qkmn" if batched_comp else "cq,cmn->qmn"
+        return pin(jnp.einsum(sub0, w0, X_R).astype(out_dtype))
+
     item_bytes = int(np.dtype(out_dtype).itemsize)
     if pin is None:
         n_pair = m_dim * n_dim
-        budget = min(max(int(TILE_BYTES) // 4, 1 << 20), 256 << 20)
+        budget = min(max(int(TILE_BYTES) // 8, 1 << 20), 64 << 20)
         slab = max(1, min(n_pair, budget // max(1, n_c * nk * item_bytes)))
         X_flat = X_R.reshape((n_c, n_comp, n_pair) if batched_comp else (n_c, n_pair))
         c_flat = code.reshape(n_c, n_pair)
@@ -595,7 +685,10 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
 
         def _do_slab(x_s, c_s):
             w_s = jax.vmap(
-                lambda lc, cc: jnp.take(lc, cc.astype(jnp.int32), axis=1))(lut, c_s)
+                lambda lc, cc: jnp.where(
+                    cc[None, :] == 0, lc[:, 0:1], jnp.take(lc, cc, axis=1)
+                )
+            )(lut, c_s)
             return jnp.einsum(sub, w_s, x_s).astype(out_dtype)
 
         if slab >= n_pair:
@@ -615,13 +708,16 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
             out_flat = jax.lax.fori_loop(0, n_slabs, _body, acc0)
         return out_flat.reshape((nk,) + out_tail)
 
-    k_blk = max(1, min(nk, max(int(TILE_BYTES) // 4, 1 << 20)
+    k_blk = max(1, min(nk, min(max(int(TILE_BYTES) // 8, 1 << 20), 64 << 20)
                        // max(1, n_c * m_dim * n_dim * item_bytes)))
     sub = 'cqmn,ckmn->qkmn' if batched_comp else 'cqmn,cmn->qmn'
 
     def _do_k(lut_k):
         w_k = jax.vmap(
-            lambda lc, cc: jnp.take(lc, cc.astype(jnp.int32), axis=1))(lut_k, code)
+            lambda lc, cc: jnp.where(
+                cc[None, :, :] == 0, lc[:, 0, None, None], jnp.take(lc, cc, axis=1)
+            )
+        )(lut_k, code)
         return pin(jnp.einsum(sub, w_k, X_R).astype(out_dtype))
 
     if k_blk >= nk:
