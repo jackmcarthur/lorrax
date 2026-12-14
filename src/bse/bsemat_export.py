@@ -456,7 +456,7 @@ def htransform_window(input_file, kpts, *, n_val, n_cond, n_rmu, mesh_xy, n_rmu_
     consumed; the valence block enters the gauge fit
     (docs/how-to/htransform-and-exciton-bands.md §7).
     """
-    from gw.gw_config import linalg_resolution, read_lorrax_input, resolve_distrib_la_batched_route
+    from gw.gw_config import linalg_resolution, read_lorrax_input
     from bandstructure import fh_interp as ht
     from bandstructure.bse_setup import compute_wfns_fi, resolve_conduction_window
     from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY
@@ -464,13 +464,12 @@ def htransform_window(input_file, kpts, *, n_val, n_cond, n_rmu, mesh_xy, n_rmu_
     base = os.path.dirname(os.path.abspath(input_file))
     absp = lambda p: p if os.path.isabs(p) else os.path.join(base, p)
     params["centroids_file"] = absp(str(params["centroids_file"]))
-    route = resolve_distrib_la_batched_route(params)
     wfn, sym = ht.setup_wfn_and_sym(absp(str(params["wfn_file"])), mesh_xy=mesh_xy)
     try:
         receipts = []
         wfn, sym, meta, _, basis, enk_sigma = ht.initialize_wfns(
             input_file, params, _log, mesh_xy=mesh_xy, centroid_subset_idx=None, wfn_sym=(wfn, sym),
-            rank_record_fn=receipts.append, distrib_la_batched_route=route)
+            rank_record_fn=receipts.append)
         nval_in = int(params["nval"])
         if n_rmu_pad is None:
             from runtime.padding import padded_mu_extent
@@ -1517,7 +1516,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
         K[i, j] - q_full_L[iq_pair[i, j]]).astype(np.int64)))] for j in range(nk)] for i in range(nk)])
     zeta_path = os.path.join(os.path.dirname(restart), "zeta_q.h5")
     # P0-16a: Authenticate sibling zeta_q.h5 centroids MD5 & WFN fingerprint before reading head columns.
-    from file_io.isdf_header import read_isdf_header as _read_bm_zhdr
+    from file_io.restart_bundle import read_isdf_header as _read_bm_zhdr
     from file_io.wfn_basis import centroid_table_md5 as _bm_cent_md5
     _bm_zhdr = _read_bm_zhdr(zeta_path, centroid_lattice=zeta_lattice)
     _z_c_md5 = _bm_cent_md5(np.asarray(_bm_zhdr.r_mu_fft_idx, dtype=np.int32), cent_lattice, wfn_fft_grid)

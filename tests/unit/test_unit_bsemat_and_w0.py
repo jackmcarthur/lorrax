@@ -1016,3 +1016,80 @@ def test_noeh_header_and_rows_match_berkeleygw(tmp_path):
                                      vol_supercell=1.0, directions=np.array([[1.0, 0, 0]]),
                                      labels=("e",))
     assert [p.split("/")[-1] for p in one] == ["eigenvalues_noeh.dat"]
+
+
+def test_bsemat_export_imports_read_isdf_header_from_restart_bundle():
+    """Wave 30 regression: _export_context must import read_isdf_header from restart_bundle."""
+    import ast
+    from pathlib import Path
+    import file_io.restart_bundle as rb
+
+    assert hasattr(rb, "read_isdf_header")
+    src = Path(os.path.join(os.path.dirname(__file__), "..", "..", "src", "bse", "bsemat_export.py")).read_text()
+    tree = ast.parse(src)
+    imports = [
+        (node.module, [a.name for a in node.names])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and any(a.name == "read_isdf_header" for a in node.names)
+    ]
+    assert imports == [("file_io.restart_bundle", ["read_isdf_header"])]
+
+
+def test_bsemat_htransform_window_matches_fh_interp_initialize_wfns_signature(monkeypatch, tmp_path):
+    """Qflag=0 regression: htransform_window must only pass valid kwargs to fh_interp.initialize_wfns."""
+    import inspect
+    from types import SimpleNamespace
+    import bandstructure.fh_interp as fh_interp
+    import bandstructure.bse_setup as bse_setup
+    import bse.bsemat_export as bme
+    import gw.gw_config as gw_config
+
+    real_sig = inspect.signature(fh_interp.initialize_wfns)
+    captured = {}
+    closed = []
+
+    class _FakeWfn:
+        def close(self):
+            closed.append(True)
+
+    def _stub_setup(path, mesh_xy=None):
+        return _FakeWfn(), SimpleNamespace()
+
+    def _stub_init(*args, **kwargs):
+        bound = real_sig.bind(*args, **kwargs)
+        captured["kwargs"] = dict(kwargs)
+        captured["bound_keys"] = sorted(bound.arguments.keys())
+        meta = SimpleNamespace(nkx=1, nky=1, nkz=1)
+        basis = SimpleNamespace(ctilde=np.zeros((1, 4, 2)), basis_at_nodes=np.zeros((2, 2)))
+        enk = np.zeros((1, 4))
+        return args[0] if False else _FakeWfn(), SimpleNamespace(), meta, None, basis, enk
+
+    def _stub_cond(enk_sigma, **kwargs):
+        return 0, 2, None
+
+    def _stub_fi(**kwargs):
+        return SimpleNamespace(
+            psi_rmu_Y=jnp.zeros((1, 2, 1, 2), dtype=jnp.complex128),
+            enk_full=jnp.zeros((1, 2), dtype=jnp.float64),
+            n_mu_logical=2,
+        )
+
+    deck = tmp_path / "gw.in"
+    deck.write_text("[cohsex]\nwfn_file = WFN.h5\ncentroids_file = centroids.txt\nnval = 1\n")
+    monkeypatch.setattr(gw_config, "read_lorrax_input", lambda p: {
+        "wfn_file": "WFN.h5", "centroids_file": "centroids.txt", "nval": 1,
+    })
+    monkeypatch.setattr(gw_config, "linalg_resolution", lambda p: SimpleNamespace(layout="native"))
+    monkeypatch.setattr(fh_interp, "setup_wfn_and_sym", _stub_setup)
+    monkeypatch.setattr(fh_interp, "initialize_wfns", _stub_init)
+    monkeypatch.setattr(bse_setup, "resolve_conduction_window", _stub_cond)
+    monkeypatch.setattr(bse_setup, "compute_wfns_fi", _stub_fi)
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    psi, enk, receipts = bme.htransform_window(
+        str(deck), np.zeros((1, 3)), n_val=1, n_cond=1, n_rmu=2, n_rmu_pad=2, mesh_xy=mesh,
+    )
+    assert "distrib_la_batched_route" not in captured["kwargs"]
+    assert psi.shape == (1, 2, 1, 2)
+    assert enk.shape == (1, 2)
+    assert closed == [True]

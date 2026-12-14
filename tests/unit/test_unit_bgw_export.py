@@ -702,3 +702,26 @@ def test_file_wedge_receipt_reads_its_own_evaluation_energies(tmp_path):
         f["irr_idx_k"][:] = [0, 1, 0, 1]
     with pytest.raises(ValueError, match="not stored rows"):
         read_eqp_assembly_receipt(path)
+
+
+def test_midgap_ry_handles_metallic_kpoints_and_refuses_empty_side(tmp_path):
+    """midgap_ry skips k-points with ifmax==0 or ifmax==nb instead of crashing on empty slices."""
+    import h5py
+    from file_io.bgw_epsmat import midgap_ry
+
+    metal = tmp_path / "WFN_metal.h5"
+    with h5py.File(metal, "w") as f:
+        g = f.create_group("mf_header/kpoints")
+        # 1 spin, 3 k-points, 4 bands: k=0 has 0 occ, k=1 has 2 occ, k=2 has all 4 occ.
+        g["el"] = np.array([[[0.5, 0.8, 1.1, 1.4], [-0.4, 0.1, 0.3, 0.9], [-1.0, -0.5, -0.2, 0.0]]])
+        g["ifmax"] = np.array([[0, 2, 4]], dtype=np.int32)
+    # VBM over occ cells = max(0.1, 0.0) = 0.1; CBM over unocc cells = min(0.5, 0.3) = 0.3 -> mid = 0.2
+    assert np.isclose(midgap_ry(str(metal), 4), 0.2)
+
+    all_occ = tmp_path / "WFN_allocc.h5"
+    with h5py.File(all_occ, "w") as f:
+        g = f.create_group("mf_header/kpoints")
+        g["el"] = np.array([[[-1.0, -0.5, 0.0, 0.2]]])
+        g["ifmax"] = np.array([[4]], dtype=np.int32)
+    with pytest.raises(ValueError, match="no unoccupied bands"):
+        midgap_ry(str(all_occ), 4)

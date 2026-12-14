@@ -137,12 +137,13 @@ def main(argv=None) -> int:
     if rank0:
         import json
         import os
+        stages = {str(r["name"]): float(r["inclusive"]) for r in timing.records() if r["depth"] <= 1}
         receipt = os.path.join(cfg.output_dir, f"epsmat_{cfg.mode}.json")
         with open(receipt, "w") as f:
             json.dump(_json_safe({"mode": cfg.mode, "config": cfg.describe().splitlines(),
-                                  "result": result}), f, indent=1)
+                                  "stages": stages, "result": result}), f, indent=1)
         log.info(f"  receipt {receipt}")
-        timing.report(print_fn=print, title="--- epsmat timing (s) ---")
+        timing.report(print_fn=print, title="--- epsmat timing (s) ---", max_depth=2)
     barrier("epsmat.outputs_written")
     return 0
 

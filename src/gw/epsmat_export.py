@@ -1238,36 +1238,42 @@ def run_epsmat_export(cfg, mesh, *, print_fn=None):
     ``V_ε B K Bᴴ V_ε``.  Returns a dict of per-q figures for the report.
     The bundle is read through one handle (:func:`held_bundle`).
     """
-    with held_bundle(open_export_source(cfg, mesh), mesh) as src:
+    from common import timing
+    with timing.section("open_source"):
+        raw_src = open_export_source(cfg, mesh)
+    with held_bundle(raw_src, mesh) as src:
         return _run_epsmat_export(cfg, mesh, src)
 
 
 def _run_epsmat_export(cfg, mesh, src):
+    from common import timing
     from common.collectives import barrier, process_rank
     from file_io import bgw_epsmat as be
     from file_io.slab_io import SlabIO
 
     q0_body = q0_body_policy(cfg.files, src.config.sys_dim, cfg.q0_body_3d, cfg.q0_wings)
     log.info(f"  q0 body     {q0_body}")
-    plans, comps = plan_export(cfg, src)
+    with timing.section("plan"):
+        plans, comps = plan_export(cfg, src)
     os.makedirs(cfg.output_dir, exist_ok=True)
     rank0 = process_rank() == 0
     p = _square_side(mesh)
     out = {}
     for name, (q_file, ecuts, rows) in plans.items():
         path = os.path.join(cfg.output_dir, f"{name}.h5")
-        if rank0:
-            be.create_epsmat_file(
-                path, wfn_file=src.wfn_file, qpts=q_file, qgrid=src.kgrid,
-                nmtx=[r.gspace.nmtx for r in rows], ecuts=ecuts,
-                nband=int(src.config.nband),
-                efermi_ry=be.midgap_ry(src.wfn_file, int(src.config.nband)),
-                icutv=be.ICUTV_OF_SYS_DIM[int(src.config.sys_dim)])
-            be.write_q_gspaces(path, [
-                (r.iq_file, r.gspace,
-                 bare_v_bgw_units(src, r.q_file, comps[r.gspace.order[: r.gspace.nmtx]]))
-                for r in rows])
-        barrier(f"epsmat.{name}.skeleton")
+        with timing.section("skeleton"):
+            if rank0:
+                be.create_epsmat_file(
+                    path, wfn_file=src.wfn_file, qpts=q_file, qgrid=src.kgrid,
+                    nmtx=[r.gspace.nmtx for r in rows], ecuts=ecuts,
+                    nband=int(src.config.nband),
+                    efermi_ry=be.midgap_ry(src.wfn_file, int(src.config.nband)),
+                    icutv=be.ICUTV_OF_SYS_DIM[int(src.config.sys_dim)])
+                be.write_q_gspaces(path, [
+                    (r.iq_file, r.gspace,
+                     bare_v_bgw_units(src, r.q_file, comps[r.gspace.order[: r.gspace.nmtx]]))
+                    for r in rows])
+            barrier(f"epsmat.{name}.skeleton")
         diags, figs = [], []
         pending_diag = []
         with SlabIO(path, mode="a", mesh=mesh) as io:
@@ -1278,79 +1284,87 @@ def _run_epsmat_export(cfg, mesh, src):
             for r in sorted(rows, key=lambda row: row.iq_store):
                 if parent_iq != r.iq_store:
                     algebra = None
-                    Z, B, K, chi, V, Wc, qd = q_algebra(src, r.iq_store, mesh, rcond=cfg.rcond)
+                    with timing.section("q_algebra"):
+                        Z, B, K, chi, V, Wc, qd = q_algebra(src, r.iq_store, mesh, rcond=cfg.rcond)
                     del B, K
                     algebra, parent_iq = (Z, chi, V, Wc, qd), r.iq_store
                 Z, chi, V, Wc, qd = algebra
                 n = r.gspace.nmtx
-                miller, phase, anti = parent_gvectors(src, r, comps[r.gspace.order[:n]])
-                slots = zeta_slots(src.zeta.gvecs(q=[r.iq_store])[0],
-                                   src.zeta.ngk_valid(q=[r.iq_store])[0], miller,
-                                   fill=Z.shape[2])
-                v_eps = _file_q_v(src, r.q_file, comps[r.gspace.order[:n]], name == "eps0mat")
-                head = _q0_head_value(cfg, src, r.q_file) if name == "eps0mat" else None
-                n_pad = _pad_to(max(n, 1), p * p)
-                Zf = zeta_face(Z, slots, mesh=mesh, n_pad=n_pad)
-                # Same parent-centroid basis on both legs: the centroid action
-                # cancels in Z chi Z^H. Only the scalar Fourier action remains.
-                if r.sym_row != 0:
-                    ph = np.ones(n_pad, np.complex128)
-                    if phase is not None:
-                        ph[:n] = phase
-                    Zf = _scale_columns(mesh)[int(anti)](Zf, jnp.asarray(ph))
-                    if anti:
-                        chi, Wc = jnp.conj(chi), jnp.conj(Wc)
+                with timing.section("zeta_face"):
+                    miller, phase, anti = parent_gvectors(src, r, comps[r.gspace.order[:n]])
+                    slots = zeta_slots(src.zeta.gvecs(q=[r.iq_store])[0],
+                                       src.zeta.ngk_valid(q=[r.iq_store])[0], miller,
+                                       fill=Z.shape[2])
+                    v_eps = _file_q_v(src, r.q_file, comps[r.gspace.order[:n]], name == "eps0mat")
+                    head = _q0_head_value(cfg, src, r.q_file) if name == "eps0mat" else None
+                    n_pad = _pad_to(max(n, 1), p * p)
+                    Zf = zeta_face(Z, slots, mesh=mesh, n_pad=n_pad)
+                    # Same parent-centroid basis on both legs: the centroid action
+                    # cancels in Z chi Z^H. Only the scalar Fourier action remains.
+                    if r.sym_row != 0:
+                        ph = np.ones(n_pad, np.complex128)
+                        if phase is not None:
+                            ph[:n] = phase
+                        Zf = _scale_columns(mesh)[int(anti)](Zf, jnp.asarray(ph))
+                        if anti:
+                            chi, Wc = jnp.conj(chi), jnp.conj(Wc)
                 wings, qw = None, {}
                 if name == "eps0mat" and cfg.q0_wings == "dipole":
-                    W_face = V + Wc
-                    wl, wr, v0, chi00, qw = q0_wing_inputs(cfg, src, r.q_file, W_face, mesh=mesh)
-                    head_e8 = head
-                    chi, head, wings, tf = q0_dipole_terms(Zf, chi, V, W_face, wl, wr, v_eps,
-                                                           mesh=mesh, v0=v0, chi00=chi00)
-                    del W_face
-                    qw.update(tf, head_E8=complex(head_e8), head_E10=complex(head))
-                    w_max_a, w_max_b = jax.device_get(
-                        (jnp.max(jnp.abs(wings[1])), jnp.max(jnp.abs(wings[0]))))
-                    log.info(f"    eps0mat q0 wings (dipole): ε_M = {complex(tf['eps_M']).real:.6f} "
-                             f"(E8 from S_cart_head: {(1 / complex(head_e8)).real:.6f}); fold gate "
-                             f"{qw['fold_gate']:.2e}; |T[a,0]|max = {float(w_max_a):.4e}, "
-                             f"|T[0,b]|max = {float(w_max_b):.4e}")
-                blk6, diag = epsinv_block(Zf, chi, v_eps, mesh=mesh, n_valid=n,
-                                          q0_head_value=head, q0_wings=wings)
-                offset, _ = be.matrix_block_window(r.iq_file, 0, n_pad)
-                io.write_slab(be.MATRIX, blk6, offset=offset)
-                proj = project_block(blk6, Zf, v_eps, mesh=mesh, n_valid=n,
-                                     drop_head=name == "eps0mat")
-                # v_eps[0] = 0 at q0, so V_ε carries no head term (the head is (E8)).
-                vv = np.zeros(n_pad); vv[:n] = v_eps
-                V_e = coulomb_gram(Zf, vv, mesh=mesh)
-                metrics_dev = _projection_metrics_dev(proj, V_e, chi, Wc, mesh)
+                    with timing.section("q0_wings"):
+                        W_face = V + Wc
+                        wl, wr, v0, chi00, qw = q0_wing_inputs(cfg, src, r.q_file, W_face, mesh=mesh)
+                        head_e8 = head
+                        chi, head, wings, tf = q0_dipole_terms(Zf, chi, V, W_face, wl, wr, v_eps,
+                                                               mesh=mesh, v0=v0, chi00=chi00)
+                        del W_face
+                        qw.update(tf, head_E8=complex(head_e8), head_E10=complex(head))
+                        w_max_a, w_max_b = jax.device_get(
+                            (jnp.max(jnp.abs(wings[1])), jnp.max(jnp.abs(wings[0]))))
+                        log.info(f"    eps0mat q0 wings (dipole): ε_M = {complex(tf['eps_M']).real:.6f} "
+                                 f"(E8 from S_cart_head: {(1 / complex(head_e8)).real:.6f}); fold gate "
+                                 f"{qw['fold_gate']:.2e}; |T[a,0]|max = {float(w_max_a):.4e}, "
+                                 f"|T[0,b]|max = {float(w_max_b):.4e}")
+                with timing.section("epsinv_block"):
+                    blk6, diag = epsinv_block(Zf, chi, v_eps, mesh=mesh, n_valid=n,
+                                              q0_head_value=head, q0_wings=wings)
+                with timing.section("write_slab"):
+                    offset, _ = be.matrix_block_window(r.iq_file, 0, n_pad)
+                    io.write_slab(be.MATRIX, blk6, offset=offset)
+                with timing.section("roundtrip_gate"):
+                    proj = project_block(blk6, Zf, v_eps, mesh=mesh, n_valid=n,
+                                         drop_head=name == "eps0mat")
+                    # v_eps[0] = 0 at q0, so V_ε carries no head term (the head is (E8)).
+                    vv = np.zeros(n_pad); vv[:n] = v_eps
+                    V_e = coulomb_gram(Zf, vv, mesh=mesh)
+                    metrics_dev = _projection_metrics_dev(proj, V_e, chi, Wc, mesh)
                 del Zf, blk6, proj, V_e
                 pending_diag.append((r, n, head, qw, qd, anti, metrics_dev, diag))
                 del Z, chi, V, Wc
             del algebra
             # Batched end-of-loop diagnostic device_get instead of per-q blocking syncs.
-            if pending_diag:
-                pulled = jax.device_get([(m, d) for *_, m, d in pending_diag])
-                for (r, n, head, qw, qd, anti, _, _), (m_host, d_host) in zip(
-                        pending_diag, pulled):
-                    err, rt = _enforce_projection_metrics(
-                        np.asarray(m_host, dtype=np.float64), r.iq_store, name)
-                    d = np.asarray(d_host)[:n]
-                    diags.append((r.iq_file, d))
-                    figs.append({"q": np.round(r.q_file, 6).tolist(), "iq_file": int(r.iq_file),
-                                 "iq_store": int(r.iq_store), "g0": np.asarray(r.g0).tolist(),
-                                 "sym_row": int(r.sym_row), "antiunitary": anti,
-                                 "nmtx": n, "projection_err": err, "roundtrip_vs_W": rt,
-                                 "head": (None if head is None else complex(head)),
-                                 **({"q0_wings": qw} if qw else {}), **qd})
-                    log.info(f"    {name}[{r.iq_file}] nmtx {n}: block identity {err:.2e}, "
-                             f"Zᴴ(ε⁻¹−1)vZ vs W−V {rt:.2e}"
-                             + ("" if head is None else f", head ε⁻¹_00(q0)={complex(head):.6f}"))
-            del pending_diag
-        if rank0:
-            be.write_q_diagonals(path, diags)
-        barrier(f"epsmat.{name}.done")
+            with timing.section("diagonals"):
+                if pending_diag:
+                    pulled = jax.device_get([(m, d) for *_, m, d in pending_diag])
+                    for (r, n, head, qw, qd, anti, _, _), (m_host, d_host) in zip(
+                            pending_diag, pulled):
+                        err, rt = _enforce_projection_metrics(
+                            np.asarray(m_host, dtype=np.float64), r.iq_store, name)
+                        d = np.asarray(d_host)[:n]
+                        diags.append((r.iq_file, d))
+                        figs.append({"q": np.round(r.q_file, 6).tolist(), "iq_file": int(r.iq_file),
+                                     "iq_store": int(r.iq_store), "g0": np.asarray(r.g0).tolist(),
+                                     "sym_row": int(r.sym_row), "antiunitary": anti,
+                                     "nmtx": n, "projection_err": err, "roundtrip_vs_W": rt,
+                                     "head": (None if head is None else complex(head)),
+                                     **({"q0_wings": qw} if qw else {}), **qd})
+                        log.info(f"    {name}[{r.iq_file}] nmtx {n}: block identity {err:.2e}, "
+                                 f"Zᴴ(ε⁻¹−1)vZ vs W−V {rt:.2e}"
+                                 + ("" if head is None else f", head ε⁻¹_00(q0)={complex(head):.6f}"))
+                del pending_diag
+        with timing.section("diagonals"):
+            if rank0:
+                be.write_q_diagonals(path, diags)
+            barrier(f"epsmat.{name}.done")
         out[name] = {"path": path, "ecuts": ecuts, "q": figs,
                      **({"q0_body": q0_body} if name == "eps0mat" else {})}
     return out
@@ -1656,7 +1670,10 @@ def run_epsmat_projection(cfg, mesh, *, print_fn=None):
     Returns the receipt dict.  The bundle is read through one handle
     (:func:`held_bundle`).
     """
-    with held_bundle(open_export_source(cfg, mesh, require_w0=False), mesh) as src:
+    from common import timing
+    with timing.section("open_source"):
+        raw_src = open_export_source(cfg, mesh, require_w0=False)
+    with held_bundle(raw_src, mesh) as src:
         return _run_epsmat_projection(cfg, mesh, src)
 
 
@@ -1664,6 +1681,7 @@ def _run_epsmat_projection(cfg, mesh, src):
     from file_io.commit_state import open_h5_settled
     import shutil
     import h5py
+    from common import timing
     from common.collectives import barrier, process_rank
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
@@ -1759,8 +1777,9 @@ def _run_epsmat_projection(cfg, mesh, src):
         for row in plan:
             iq, is_g = row.iq_store, row.name == "eps0mat"
             h = heads[row.name]
-            Z, V, W_lx, basis = q_basis(src, iq, mesh, with_w=src.w0_ready)
-            B, _ = coulomb_whitener(V, rcond=cfg.rcond, plan=src.eigh)
+            with timing.section("q_basis_and_whiten"):
+                Z, V, W_lx, basis = q_basis(src, iq, mesh, with_w=src.w0_ready)
+                B, _ = coulomb_whitener(V, rcond=cfg.rcond, plan=src.eigh)
             qg, _ = gspaces[(row.name, row.iq_file)]
             n = qg.nmtx
             g_file = h["components"][qg.order[:n]]
@@ -1788,30 +1807,33 @@ def _run_epsmat_projection(cfg, mesh, src):
                         "err_v": basis["err_v"]}
             for fr, blk in _frequency_blocks(readers[row.name], row.iq_file, freqs, n_pad,
                                              f_tile, mesh):
-                Wc = project_block(blk, Zf, v_eps, mesh=mesh, n_valid=n, drop_head=is_g)
-                del blk
-                if anti:
-                    Wc = jnp.conj(Wc)
-                herm_dev = (2.0 * jnp.linalg.norm(Wc - hermitian(Wc))
-                            / jnp.maximum(jnp.linalg.norm(Wc), 1e-300))
-                ev_dev, _ = src.eigh(hermitian(whitened_correlation(Wc, B, mesh=mesh))[0])
-                rel_dev = None
-                if fr.role == "static" and W_lx is not None:
-                    Wc_lx = W_lx - V
-                    rel_dev = jnp.linalg.norm(Wc - Wc_lx) / jnp.linalg.norm(Wc_lx)
-                herm_h, ev_h, rel_h = jax.device_get((herm_dev, ev_dev, rel_dev))
-                herm = float(herm_h)
-                ev = np.asarray(ev_h, dtype=np.float64)
-                rel = None if rel_h is None else float(rel_h)
-                if not np.all(np.isfinite(ev)) or ev[-1] > PASSIVITY_TOL * max(abs(ev[0]), 1e-300):
-                    _refuse("epsmat_project_passivity",
-                            f"K = Bᴴ W_c B in [{ev[0]:.4e}, {ev[-1]:.4e}] at stored q {iq}, "
-                            f"{fr.role} ω = {fr.omega_ry:.4f} Ry",
-                            f"K_max <= {PASSIVITY_TOL:.0e} |K_min| (−1 ≼ K ≼ 0)",
-                            "a passive ε⁻¹ projects to a non-positive correlation; a positive "
-                            "eigenvalue is a sign, orientation or basis defect",
-                            "report the files and the bundle; do not consume the output")
-                io.write_slab(fr.dataset, V + Wc, offset=(iq, 0, 0))
+                with timing.section("project_block"):
+                    Wc = project_block(blk, Zf, v_eps, mesh=mesh, n_valid=n, drop_head=is_g)
+                    del blk
+                    if anti:
+                        Wc = jnp.conj(Wc)
+                with timing.section("passivity_gate"):
+                    herm_dev = (2.0 * jnp.linalg.norm(Wc - hermitian(Wc))
+                                / jnp.maximum(jnp.linalg.norm(Wc), 1e-300))
+                    ev_dev, _ = src.eigh(hermitian(whitened_correlation(Wc, B, mesh=mesh))[0])
+                    rel_dev = None
+                    if fr.role == "static" and W_lx is not None:
+                        Wc_lx = W_lx - V
+                        rel_dev = jnp.linalg.norm(Wc - Wc_lx) / jnp.linalg.norm(Wc_lx)
+                    herm_h, ev_h, rel_h = jax.device_get((herm_dev, ev_dev, rel_dev))
+                    herm = float(herm_h)
+                    ev = np.asarray(ev_h, dtype=np.float64)
+                    rel = None if rel_h is None else float(rel_h)
+                    if not np.all(np.isfinite(ev)) or ev[-1] > PASSIVITY_TOL * max(abs(ev[0]), 1e-300):
+                        _refuse("epsmat_project_passivity",
+                                f"K = Bᴴ W_c B in [{ev[0]:.4e}, {ev[-1]:.4e}] at stored q {iq}, "
+                                f"{fr.role} ω = {fr.omega_ry:.4f} Ry",
+                                f"K_max <= {PASSIVITY_TOL:.0e} |K_min| (−1 ≼ K ≼ 0)",
+                                "a passive ε⁻¹ projects to a non-positive correlation; a positive "
+                                "eigenvalue is a sign, orientation or basis defect",
+                                "report the files and the bundle; do not consume the output")
+                with timing.section("write_slab"):
+                    io.write_slab(fr.dataset, V + Wc, offset=(iq, 0, 0))
                 row_figs[fr.role] = {"omega_ry": fr.omega_ry, "herm": herm,
                                      "k_min": float(ev[0]), "k_max": float(ev[-1]),
                                      "rel_Wc_bgw_vs_lorrax": rel}
