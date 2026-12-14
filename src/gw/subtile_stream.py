@@ -2024,3 +2024,111 @@ def select_subtile_2d_grid(
                 continue
             return cand
     return None
+
+
+def run_chi_subtile_2d_axis(
+    psi_mun,
+    psi_nmu,
+    grid: SubTile2DGrid,
+    *,
+    mesh_xy,
+    ns: int,
+    on_tile_fn,
+    input_layout: str = "face",
+    compile_only: bool = False,
+    on_compile_only_fn=None,
+):
+    """Shared Col-Outer ``c`` / Row-Inner ``b`` 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` χ₀ driver.
+
+    Used by BOTH GN-PPM minimax χ₀ (``gw.w_isdf._run_minimax_chi``) AND
+    Tangential direct-stream χ₀ (``gw.response_bank.integrate_response_group``).
+    Gathers each column slab ``psi_right_c`` ONCE per outer column slab ``c``
+    via :func:`gather_col_slab_program` (``1.00×`` inter-node traffic for
+    ``psi_right``) and each row slab ``psi_left_b`` via
+    :func:`gather_row_slab_program` (supporting both 2× ``(psi_mun, psi_nmu)``
+    and 1× ``psi_nmu`` carriers natively), invoking ``on_tile_fn`` for every
+    ``(c_idx, b_idx)`` tile and deterministically freeing every slab and
+    schedule device buffer in ``finally`` blocks.
+    """
+    from common.collectives import device_put_process_local, device_put_process_local_cached
+
+    col_gather = gather_col_slab_program(
+        mesh_xy, grid.S_cols, int(ns), has_proj=False, input_layout=str(input_layout),
+    )
+    row_gather = gather_row_slab_program(
+        mesh_xy, grid.S_rows, int(ns), has_proj=False, input_layout=str(input_layout),
+    )
+    rep0 = NamedSharding(mesh_xy, P())
+    rep1 = NamedSharding(mesh_xy, P(None))
+    rep2 = NamedSharding(mesh_xy, P(None, None))
+
+    if compile_only:
+        cs0 = device_put_process_local_cached(np.int32(grid.col_starts[0]), rep0)
+        rs0 = device_put_process_local_cached(np.int32(grid.row_starts[0]), rep0)
+        col_c = col_gather.lower(psi_nmu, cs0).compile()
+        row_c = row_gather.lower(psi_mun, rs0).compile()
+        out_c_abs = jax.ShapeDtypeStruct(
+            col_c.out_info.shape, col_c.out_info.dtype,
+            sharding=NamedSharding(mesh_xy, P(None, None, "y")),
+        )
+        out_r_abs = jax.ShapeDtypeStruct(
+            row_c.out_info.shape, row_c.out_info.dtype,
+            sharding=NamedSharding(mesh_xy, GREEN_ROWS_SPEC),
+        )
+        rw0 = device_put_process_local(grid.row_windows[0], rep2)
+        clo0, chi0_c = grid.col_spans[0]
+        cspec0 = device_put_process_local(
+            np.asarray([grid.col_starts[0], clo0, chi0_c], dtype=np.int32), rep1,
+        )
+        try:
+            if on_compile_only_fn is not None:
+                on_compile_only_fn(out_r_abs, out_c_abs, rw0, cspec0)
+        finally:
+            for _tmp in (rw0, cspec0):
+                if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                    _tmp.delete()
+        return None
+
+    for c_idx in range(grid.n_col_slabs):
+        cs = int(grid.col_starts[c_idx])
+        clo, chi_c = (int(v) for v in grid.col_spans[c_idx])
+        cs_d = device_put_process_local_cached(np.int32(cs), rep0)
+        clo_d = device_put_process_local_cached(np.int32(clo), rep0)
+        chi_d = device_put_process_local_cached(np.int32(chi_c), rep0)
+        cspec_d = None
+        psi_right_c = None
+        try:
+            cspec_d = device_put_process_local(
+                np.asarray([cs, clo, chi_c], dtype=np.int32), rep1,
+            )
+            psi_right_c = col_gather(psi_nmu, cs_d)
+            for b_idx in range(grid.n_row_slabs):
+                rs = int(grid.row_starts[b_idx])
+                rlo, rhi = (int(v) for v in grid.row_spans[b_idx])
+                rs_d = device_put_process_local_cached(np.int32(rs), rep0)
+                rlo_d = device_put_process_local_cached(np.int32(rlo), rep0)
+                rhi_d = device_put_process_local_cached(np.int32(rhi), rep0)
+                rw_d = None
+                psi_left_b = None
+                try:
+                    rw_d = device_put_process_local(grid.row_windows[b_idx], rep2)
+                    psi_left_b = row_gather(psi_mun, rs_d)
+                    on_tile_fn(
+                        c_idx, b_idx, psi_left_b, psi_right_c, rw_d, cspec_d,
+                        rs=rs, rlo=rlo, rhi=rhi, cs=cs, clo=clo, chi_c=chi_c,
+                        rs_d=rs_d, rlo_d=rlo_d, rhi_d=rhi_d,
+                        cs_d=cs_d, clo_d=clo_d, chi_d=chi_d,
+                    )
+                finally:
+                    if isinstance(psi_left_b, jax.Array) and not psi_left_b.is_deleted():
+                        psi_left_b.delete()
+                    if isinstance(rw_d, jax.Array) and not rw_d.is_deleted():
+                        rw_d.delete()
+                del psi_left_b, rw_d
+        finally:
+            if isinstance(psi_right_c, jax.Array) and not psi_right_c.is_deleted():
+                psi_right_c.delete()
+            if isinstance(cspec_d, jax.Array) and not cspec_d.is_deleted():
+                cspec_d.delete()
+        del psi_right_c, cspec_d
+    return None

@@ -1758,19 +1758,39 @@ def operator_digest(values, mesh_xy, *, cache=True):
 
     Face-divisible operators use their distributed faces. A logical ragged
     SC carry must already be replicated; disjoint all-P flat tiles hash it
-    without gathering or forming a padded matrix. Kept per
-    operator object (the bare V is one object for the run). Set ``cache=False``
-    for temporary operators whose storage must be released after hashing."""
+    without gathering or forming a padded matrix. Supports resident
+    ``jax.Array`` as well as non-resident :class:`gw.v_source.VSource`
+    (``QHostSpill``, ``QDiskSpill``, ``DiskVStaticSource``) via bit-identical
+    1-q streaming. Kept per operator object (the bare V is one object for the
+    run). Set ``cache=False`` for temporary operators whose storage must be
+    released after hashing."""
     hit = _OPERATOR_DIGESTS.get(id(values)) if cache else None
     if hit is not None and hit[0] is values:
         return hit[1]
-    mesh = values.sharding.mesh if mesh_xy is None else mesh_xy
-    if ((values.shape[1] % int(mesh.shape["x"]) or values.shape[2] % int(mesh.shape["y"]))
-            and not values.sharding.is_fully_replicated):
+    from .v_source import VSource, is_v_source
+    from common import collectives as _coll
+    if is_v_source(values) or _coll.is_host_spill(values) or hasattr(values, "read_q"):
+        v_src = VSource.of(values)
+        if not v_src.is_resident:
+            eff_mesh = mesh_xy
+            if eff_mesh is None and v_src.sharding is not None:
+                eff_mesh = getattr(v_src.sharding, "mesh", None)
+            if eff_mesh is None:
+                raise ValueError("operator_digest: mesh_xy is required for a non-resident VSource")
+            digest = v_src.digest(eff_mesh)
+            if cache:
+                _OPERATOR_DIGESTS[id(values)] = (values, digest)
+            return digest
+        values_arr = v_src.source
+    else:
+        values_arr = values
+    mesh = values_arr.sharding.mesh if mesh_xy is None else mesh_xy
+    if ((values_arr.shape[1] % int(mesh.shape["x"]) or values_arr.shape[2] % int(mesh.shape["y"]))
+            and not values_arr.sharding.is_fully_replicated):
         raise ValueError("operator_digest: a ragged matrix must already be replicated; no gather is allowed")
-    words = np.asarray(_operator_digest_program(mesh, tuple(values.shape))(values))
+    words = np.asarray(_operator_digest_program(mesh, tuple(values_arr.shape))(values_arr))
     witness = "".join(f"{int(word):016x}" for word in words)
-    digest = hashlib.sha256(f"operator-mix128-v1:{tuple(values.shape)}:{witness}".encode()).hexdigest()
+    digest = hashlib.sha256(f"operator-mix128-v1:{tuple(values_arr.shape)}:{witness}".encode()).hexdigest()
     if cache:
         _OPERATOR_DIGESTS[id(values)] = (values, digest)
     return digest
@@ -2305,20 +2325,256 @@ def release_coulomb_cache():
     """Release the bare-operator, root, and photon-V host holds after their last screening use.
 
     Ordinary callers keep their arrays; only the cache's references are
-    removed. One-shot GW calls this before Sigma, and QSGW after its final
-    W0 persist, retaining root reuse between its maps.
+    removed. Staged ``VSource`` root spills (``QHostSpill`` / ``QDiskSpill``)
+    owned by ``_COULOMB_ROOTS`` are released deterministically.
     """
+    from .v_source import is_v_source
+    for roots in list(_COULOMB_ROOTS.values()):
+        for item in roots[:2]:
+            if is_v_source(item) and not item.is_resident:
+                item.release()
     _COULOMB_ROOTS.clear()
     _COULOMB_OPERATORS.clear()
     _OPERATOR_DIGESTS.clear()
     _PHOTON_V_HOST.clear()
 
 
-def _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute):
+@lru_cache(maxsize=16)
+def _coulomb_recon_1q_program(
+    mesh_xy, n_packed: int, n_logical: int, *, power: str, donate_vectors: bool = False,
+):
+    """Reconstruct 1-q ``H = V^(1/2)`` or ``H_pinv = V^(-1/2)`` from ``(vectors, lam)`` at ``<= 3M``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_packed // px) * (n_packed // py), n_packed // px + n_packed // py)
+    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+    rep = NamedSharding(mesh_xy, P())
+    tol = float(int(n_logical) * np.finfo(np.float64).eps)
+    donate = (0,) if donate_vectors else ()
+
+    if power == "sqrt":
+        @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=(face, rep, rep))
+        def _recon_sqrt(vectors, lam):
+            scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+            supported = lam > tol * scale
+            root = jnp.sqrt(jnp.where(supported, lam, 0.0))
+            scaled = vectors * root[:, None, :]
+            h = panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
+            return h, jnp.any(lam < -tol * scale), jnp.sum(supported, axis=-1)
+
+        return _recon_sqrt
+
+    @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=face)
+    def _recon_inv(vectors, lam):
+        scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+        supported = lam > tol * scale
+        root = jnp.sqrt(jnp.where(supported, lam, 0.0))
+        inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
+        scaled = vectors * inv[:, None, :]
+        return panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
+
+    return _recon_inv
+
+
+def _should_stage_coulomb_roots(meta, config, bank_io, mesh_xy, q_span, v_src, *, wfns=None):
+    """Decide whether to compute/cache ``(H, H_pinv)`` 1-q into ``QHostSpill`` / ``QDiskSpill``.
+
+    Returns ``(use_staged: bool, force_disk: bool | None)``.
+    Preserves the Tier-1 resident fast path untouched when ``V_q`` is resident
+    and ``F + 2*QM <= 0.85 * budget``.
+    """
+    force_opt = bank_io.get("_force_staged_roots") if isinstance(bank_io, dict) else None
+    if force_opt is False:
+        return False, None
+    if force_opt == "disk":
+        return True, True
+    if force_opt in (True, "host"):
+        return True, False
+    if not v_src.is_resident:
+        return True, None
+    plan = bank_io.get("host_staging_plan") if isinstance(bank_io, dict) else None
+    if plan is not None and getattr(plan, "mode", None) == "host_staged":
+        return True, None
+    from distrib_la import mesh_platform
+    if str(mesh_platform(mesh_xy)).upper() == "CPU":
+        return False, None
+    from common.gpu_utils import device_budget_bytes
+    from .screening import psi_face_bytes_per_rank
+    nq = max(1, int(q_span[1]) - int(q_span[0]))
+    n_packed = int(meta.mu_basis.n_packed)
+    ranks = max(1, int(mesh_xy.size))
+    qm_bytes = float(nq) * 16.0 * float(n_packed) * float(n_packed) / float(ranks)
+    f_bytes = psi_face_bytes_per_rank(
+        wfns if wfns is not None else (bank_io.get("wfns") if isinstance(bank_io, dict) else None),
+        mesh_xy,
+    )
+    budget = float(device_budget_bytes())
+    if budget > 0.0 and (f_bytes + 2.0 * qm_bytes) > 0.85 * budget:
+        return True, None
+    return False, None
+
+
+def _coulomb_roots_staged_1q(
+    meta, basis, resource, layout, mesh_xy, q_span, *,
+    wfns=None, bank_io=None, force_disk=None,
+):
+    """Build ``(H, H_pinv)`` 1-q via donated ``eigh`` into ``QHostSpill`` or ``QDiskSpill``.
+
+    Peak HBM stays ``<= 4M`` (donated 1-q ``eigh`` on CUDA, sequential ``H`` then
+    ``H_pinv`` reconstruction with immediate D2H spill and device delete),
+    vacating idle ``F`` via :func:`gw.screening.vacate_psi_faces_for_class2`
+    whenever ``F + 4M > 0.85 * budget``.
+    """
+    from common import collectives
+    from common.gpu_utils import host_bytes_per_process
+    from distrib_la import mesh_platform, plan as linalg_plan, workspace_bytes_per_rank
+    from .gw_config import linalg_resolution
+    from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
+    from .v_source import VSource
+
+    v_obj = _COULOMB_OPERATORS[resource["operator"]]
+    v_src = VSource.of(v_obj)
+    q0, q1 = int(q_span[0]), int(q_span[1])
+    nq = q1 - q0
+    n_packed, n_logical = int(basis.n_packed), int(basis.n_logical)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ranks = max(1, px * py)
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+    face_bytes = 16 * n_packed * n_packed // ranks
+    qm_bytes = nq * face_bytes
+
+    platform = str(mesh_platform(mesh_xy)).upper()
+    is_cpu = platform == "CPU"
+    try:
+        host_cap = float(host_bytes_per_process(fraction=0.50))
+    except Exception:
+        host_cap = None
+    use_disk = collectives.should_use_disk_q_spill(
+        qm_bytes=2.0 * float(qm_bytes),
+        host_budget_bytes=host_cap,
+        live_host_bytes=0.0,
+        is_cpu=is_cpu,
+        force=force_disk,
+    )
+    scratch_dir = bank_io.get("root") if isinstance(bank_io, dict) else None
+    if use_disk:
+        h_spill = collectives.allocate_q_disk_spill(
+            (nq, n_packed, n_packed), np.complex128, face,
+            scratch_dir=scratch_dir, tag="coulomb_h",
+        )
+        hi_spill = collectives.allocate_q_disk_spill(
+            (nq, n_packed, n_packed), np.complex128, face,
+            scratch_dir=scratch_dir, tag="coulomb_hi",
+        )
+    else:
+        h_spill = collectives.allocate_q_host_spill(
+            (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
+        )
+        hi_spill = collectives.allocate_q_host_spill(
+            (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
+        )
+
+    resolution = linalg_resolution({"linalg": layout})
+    eigh_backend = "off" if (resolution.layout == "local" or is_cpu) else resolution.eigh_backend
+    eigh_plan = linalg_plan(
+        "eigh", mesh_xy, backend=eigh_backend, n=n_packed,
+        batched_route=resolution.batched_route,
+    )
+    try:
+        eigh_ws_est = int(workspace_bytes_per_rank(
+            eigh_plan, "eigh", ((1, n_packed, n_packed),), np.complex128, checked=True,
+        ))
+    except Exception:
+        eigh_ws_est = 0
+    tol = float(n_logical * np.finfo(np.float64).eps)
+    recon_sqrt = _coulomb_recon_1q_program(
+        mesh_xy, n_packed, n_logical, power="sqrt", donate_vectors=False,
+    )
+    recon_inv = _coulomb_recon_1q_program(
+        mesh_xy, n_packed, n_logical, power="inv_sqrt", donate_vectors=True,
+    )
+    eff_wfns = wfns if wfns is not None else (bank_io.get("wfns") if isinstance(bank_io, dict) else None)
+    f_bytes = psi_face_bytes_per_rank(eff_wfns, mesh_xy)
+    force_vac = bank_io.get("_force_vacate_coulomb") if isinstance(bank_io, dict) else None
+    need_keep_mask = basis.n_packed > basis.n_canonical
+    if need_keep_mask:
+        from common.collectives import device_put_process_local_cached
+        mx = device_put_process_local_cached(
+            basis.packed_roundtrip_keep_mask(px), NamedSharding(mesh_xy, P("x")),
+        )
+        my = device_put_process_local_cached(
+            basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")),
+        )
+        mask_1q = _coulomb_keep_mask_kernel(mesh_xy, 0, 1)
+
+    ranks_out: list[int] = []
+    q_list = list(range(q0, q1))
+    try:
+        with vacate_psi_faces_for_class2(
+            eff_wfns, mesh_xy,
+            estimated_peak_with_f=f_bytes + 4.0 * float(face_bytes) + float(eigh_ws_est),
+            stage_label="tangential 1-q Coulomb roots",
+            _force=force_vac,
+        ):
+            with v_src.open_session(q_list):
+                for pos, q in enumerate(q_list):
+                    v_1q = lam = vectors = h_1q = hi_1q = None
+                    try:
+                        v_1q = v_src.read_1q(q, mesh_xy)
+                        if v_src.is_resident:
+                            # Never mutate caller's resident V_q via donated eigh.
+                            v_1q = jnp.copy(v_1q)
+                        if need_keep_mask:
+                            v_masked = mask_1q(v_1q, mx, my)
+                            if v_masked is not v_1q:
+                                collectives.release_host_spill(v_1q)
+                            v_1q = v_masked
+                        lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=True)
+                        if vectors is not v_1q:
+                            collectives.release_host_spill(v_1q)
+                        v_1q = None
+
+                        h_1q, neg_q, rank_q = recon_sqrt(vectors, lam)
+                        if bool(jax.device_get(neg_q)):
+                            raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
+                        ranks_out.append(int(np.asarray(jax.device_get(rank_q)).reshape(-1)[0]))
+                        collectives.write_q_host_slice(h_spill, pos, h_1q, delete=True)
+                        h_1q = None
+
+                        hi_1q = recon_inv(vectors, lam)
+                        if hi_1q is not vectors:
+                            collectives.release_host_spill(vectors)
+                        vectors = None
+                        collectives.release_host_spill(lam)
+                        lam = None
+                        collectives.write_q_host_slice(hi_spill, pos, hi_1q, delete=True)
+                        hi_1q = None
+                    except BaseException:
+                        for _buf in (v_1q, lam, vectors, h_1q, hi_1q):
+                            collectives.release_host_spill(_buf)
+                        raise
+        if collectives.is_disk_spill(h_spill):
+            h_spill.flush(agree=True)
+        if collectives.is_disk_spill(hi_spill):
+            hi_spill.flush(agree=True)
+        return VSource.of(h_spill), VSource.of(hi_spill), ranks_out
+    except BaseException:
+        collectives.release_host_spill(h_spill)
+        collectives.release_host_spill(hi_spill)
+        raise
+
+
+def _coulomb_batch(
+    meta, config, bank_io, mesh_xy, q_span, execute, *,
+    allow_staged: bool = False, need_sqrt: bool = True, need_inv: bool = True, wfns=None,
+):
     """Read one authenticated canonical V batch; convert through its owner."""
     if "photon_v" in bank_io:
         value = bank_io["photon_v"][q_span[0]:q_span[1]]
-        return value, None, [value.shape[-1]] * (q_span[1]-q_span[0])
+        return value, None, [value.shape[-1]] * (q_span[1] - q_span[0])
+    from .v_source import VSource, is_v_source
     basis = meta.mu_basis
     resource = bank_io["coulomb"]
     layout = dense_layout(meta, config, mesh_xy, basis.n_packed)
@@ -2328,36 +2584,97 @@ def _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute):
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     def usable(roots):
-        return roots is not None and all(not value.is_deleted() and value.sharding == face
-                                         for value in roots[:2])
+        if roots is None:
+            return False
+        for value in roots[:2]:
+            if is_v_source(value):
+                if value.is_deleted():
+                    return False
+            elif value.is_deleted() or value.sharding != face:
+                return False
+        return True
 
-    for stale_dead in [k for k, v in _COULOMB_ROOTS.items() if not usable(v)]:
-        del _COULOMB_ROOTS[stale_dead]
+    def _evict_entry(stale_key):
+        old = _COULOMB_ROOTS.pop(stale_key, None)
+        if old is not None:
+            for item in old[:2]:
+                if is_v_source(item) and not item.is_resident:
+                    item.release()
+
+    def _materialize_span(cover, a: int, b: int):
+        h_cov, hi_cov, r_cov = cover
+        full_span = (a == 0 and b == len(r_cov))
+        ranks_slice = list(r_cov) if full_span else list(r_cov[a:b])
+        if is_v_source(h_cov):
+            if allow_staged:
+                if full_span:
+                    return (
+                        h_cov if need_sqrt else None,
+                        hi_cov if need_inv else None,
+                        ranks_slice,
+                    )
+                row_range = list(range(a, b))
+                return (
+                    h_cov.select_rows(row_range) if need_sqrt else None,
+                    hi_cov.select_rows(row_range) if need_inv else None,
+                    ranks_slice,
+                )
+            h_out = h_cov.read_q_span(a, b, mesh_xy) if need_sqrt else None
+            hi_out = hi_cov.read_q_span(a, b, mesh_xy) if need_inv else None
+            return h_out, hi_out, ranks_slice
+        if full_span:
+            return (
+                h_cov if need_sqrt else None,
+                hi_cov if need_inv else None,
+                ranks_slice,
+            )
+        return (
+            _q_span_slice(h_cov, a, b, mesh_xy) if need_sqrt else None,
+            _q_span_slice(hi_cov, a, b, mesh_xy) if need_inv else None,
+            ranks_slice,
+        )
+
+    for stale_dead in [k for k, v in list(_COULOMB_ROOTS.items()) if not usable(v)]:
+        _evict_entry(stale_dead)
     held = _COULOMB_ROOTS.get(key)
     if usable(held):
-        return held
+        return _materialize_span(held, 0, len(held[2]))
     if key is not None:
         # A constructor round asks for a sub-span of the parents the producer
         # already rooted (the held all-q entry): slice those rows instead of a
         # second read and eigensolve of the same V.
-        for (k_token, (k_lo, k_hi), *k_rest), cover in _COULOMB_ROOTS.items():
+        for (k_token, (k_lo, k_hi), *k_rest), cover in list(_COULOMB_ROOTS.items()):
             if (k_token == token and tuple(k_rest) == key[2:] and k_lo <= key[1][0]
                     and key[1][1] <= k_hi and usable(cover)):
                 a, b = key[1][0] - k_lo, key[1][1] - k_lo
-                return _q_span_slice(cover[0], a, b, mesh_xy), _q_span_slice(cover[1], a, b, mesh_xy), list(cover[2][a:b])
-    h, hi, ranks = _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute)
+                return _materialize_span(cover, a, b)
+
+    use_staged = False
+    force_disk = None
+    if resource.get("path") is None:
+        v_src = VSource.of(_COULOMB_OPERATORS[resource["operator"]])
+        use_staged, force_disk = _should_stage_coulomb_roots(
+            meta, config, bank_io, mesh_xy, q_span, v_src, wfns=wfns,
+        )
+    if use_staged:
+        h, hi, ranks = _coulomb_roots_staged_1q(
+            meta, basis, resource, layout, mesh_xy, q_span,
+            wfns=wfns, bank_io=bank_io, force_disk=force_disk,
+        )
+    else:
+        h, hi, ranks = _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute)
     if key is not None:
         lo_new, hi_new = key[1]
         for stale in [
-            k for k, v in _COULOMB_ROOTS.items()
+            k for k, v in list(_COULOMB_ROOTS.items())
             if (k[0] != token
                 or k[2:] != key[2:]
                 or not (k[1][1] <= lo_new or hi_new <= k[1][0])
                 or not usable(v))
         ]:
-            del _COULOMB_ROOTS[stale]
+            _evict_entry(stale)
         _COULOMB_ROOTS[key] = (h, hi, ranks)
-    return h, hi, ranks
+    return _materialize_span((h, hi, ranks), 0, len(ranks))
 
 
 @lru_cache(maxsize=16)
@@ -2490,7 +2807,8 @@ def _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute):
     kernel = _coulomb_algebra(mesh_xy, basis.n_packed, basis.n_logical, layout, room, nb=shape[0])
     _compiled(kernel, (_packed_v(mesh_xy, shape[0], basis.n_packed),), ahead=True)
     if resource.get("path") is None:
-        values = _COULOMB_OPERATORS[resource["operator"]]
+        from .v_source import VSource
+        values = VSource.of(_COULOMB_OPERATORS[resource["operator"]]).source
         q0, q1 = int(q_span[0]), int(q_span[1])
         local_v = int(np.prod(values.sharding.shard_shape(values.shape), dtype=np.int64)) * int(values.dtype.itemsize)
         if basis.n_packed <= basis.n_canonical and q0 == 0 and q1 == int(values.shape[0]):
@@ -3052,7 +3370,10 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                     # Recover only the three equal-time terms in bare O0 and A0;
                     # the completed four physical moment arrays stay untouched.
                     with _moment_phase(receipt, "support_recovery"):
-                        h, _, _ = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0, q1), execute)
+                        h, _, _ = _coulomb_batch(
+                            meta, config, bank_io, mesh_xy, (q0, q1), execute,
+                            need_inv=False, wfns=wfns,
+                        )
                         a0, o0, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids[q0:q1]),
                                                        execute=execute, ordered=True, first_pair_only=True)
                         record_support(execute(moments.term, (h, o0), "moment_dyson"),
@@ -3062,7 +3383,10 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                 if not complete:
                     # The roots first: their factorization runs beside no total.
                     with _moment_phase(receipt, "coulomb"):
-                        h, hi, ranks = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0,q1), execute)
+                        h, hi, ranks = _coulomb_batch(
+                            meta, config, bank_io, mesh_xy, (q0, q1), execute,
+                            need_inv=False, wfns=wfns,
+                        )
                         del hi
                     with _moment_phase(receipt, "correlations"):
                         if direct_moments:
@@ -4044,15 +4368,49 @@ def _passes_ahead(shapes, lead, mesh_xy, common, tail, stream):
     return passes
 
 
+def _choose_tangential_subtile_2d(
+    wfns, meta, mesh_xy, *, n_out: int, n_q_out: int,
+    out_host_spill: bool = False, _force_chi_subtile_2d=None,
+):
+    """Select an orbit-closed 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` grid for tangential χ₀."""
+    parent = getattr(wfns, "green_parent", None)
+    if parent is None:
+        return None
+    from .w_isdf import choose_chi_subtile_2d
+    kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+    face_shape = (
+        int(parent.plan.n_parent),
+        int(wfns.slices.nb_full),
+        int(meta.mu_basis.n_packed),
+        int(meta.nspinor),
+    )
+    return choose_chi_subtile_2d(
+        mesh_xy=mesh_xy,
+        kgrid=kgrid,
+        k_unfold_plan=parent.plan,
+        face_shape=face_shape,
+        n_out=int(n_out),
+        n_q_out=int(n_q_out),
+        complex_contour=True,
+        real_times=False,
+        out_host_spill=bool(out_host_spill),
+        _force_chi_subtile_2d=_force_chi_subtile_2d,
+    )
+
+
 def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
-                             execute, receipt, ordered=False, vertex=None, bank=None, outputs=()):
+                             execute, receipt, ordered=False, vertex=None, bank=None, outputs=(),
+                             subtile_2d=None, _force_chi_subtile_2d=None):
     """Donated [value/ds per member, q, mu_X, nu_Y]; one Green/FFT scan per group.
 
     With a streamed ``bank`` (``file_io.slab_io.StreamedBank``) the scan runs one row
     pass at a time into that pass's carry, and each finished pass goes to the
     bank (carry row ``r`` as bank output ``o`` for ``(r, o)`` in ``outputs``)
-    while the next pass computes; nothing is returned.  An evaluation group of
-    chi0 blocks (``passes``) takes :func:`_integrate_block_passes`.
+    while the next pass computes; nothing is returned.  When ``subtile_2d``
+    (or ``_force_chi_subtile_2d``) activates for scalar charge, routes through
+    the shared :func:`gw.subtile_stream.run_chi_subtile_2d_axis` 2D sub-tile
+    driver (identical Col-Outer ``c`` / Row-Inner ``b`` frontend as GN-PPM).
+    An evaluation group of chi0 blocks (``passes``) takes :func:`_integrate_block_passes`.
     """
     if "passes" in group:
         return _integrate_block_passes(wfns, meta, mesh_xy, rules, group, q_ids=q_ids,
@@ -4067,6 +4425,107 @@ def integrate_response_group(wfns, meta, mesh_xy, rules, group, *, q_ids,
             refs_d, poly_d)
     scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
     receipt["correlation_count"] += int(group["count"])
+
+    grid_2d = subtile_2d
+    if (grid_2d is None and _force_chi_subtile_2d is not None
+            and vertex is None and getattr(wfns, "green_parent", None) is not None):
+        grid_2d = _choose_tangential_subtile_2d(
+            wfns, meta, mesh_xy,
+            n_out=int(weights.shape[1]), n_q_out=len(q_ids),
+            out_host_spill=(bank is not None),
+            _force_chi_subtile_2d=_force_chi_subtile_2d,
+        )
+    if grid_2d is not None and vertex is None and getattr(wfns, "green_parent", None) is not None:
+        from .subtile_stream import run_chi_subtile_2d_axis
+        from .w_isdf import (
+            _get_chi_direct_kernel_subtile_2d,
+            _get_chi_direct_resident_zeros_fn,
+            _get_chi_direct_subtile_resident_updater,
+        )
+        source = wfns.green_parent
+        psi_mun = source.psi_nmu if source.psi_mun is None else source.psi_mun
+        psi_nmu = source.psi_nmu
+        ns = int(meta.nspinor)
+        face_shape = (int(source.plan.n_parent), int(wfns.slices.nb_full), int(n), ns)
+        n_out_g = int(weights.shape[1])
+        sub_kern = _get_chi_direct_kernel_subtile_2d(
+            mesh_xy, (int(meta.nkx), int(meta.nky), int(meta.nkz)),
+            n_out_g, face_shape,
+            k_unfold_plan=source.plan,
+            plan_2d=grid_2d,
+            selected_q=tuple(int(q) for q in q_ids),
+            ordered=bool(ordered),
+            band_ranges=rules["band_ranges"],
+            node_poly=True,
+        )
+        receipt["subtile_2d"] = dict(
+            n_row_slabs=int(grid_2d.n_row_slabs),
+            n_col_slabs=int(grid_2d.n_col_slabs),
+            S_rows=int(grid_2d.S_rows),
+            S_cols=int(grid_2d.S_cols),
+            R=int(grid_2d.R),
+        )
+        _in_layout = getattr(wfns, "layout", "face")
+        if bank is not None:
+            def _on_tile_bank(
+                c_idx, b_idx, psi_left_b, psi_right_c, rw_d, cspec_d, **_kw,
+            ):
+                seg_idx = c_idx * int(grid_2d.n_row_slabs) + b_idx
+                sub_out = sub_kern(
+                    t_d, w_d, psi_left_b, psi_right_c, source.enk,
+                    tail[0], tail[1], refs_d, poly_d, rw_d, cspec_d,
+                )
+                try:
+                    bank.put(seg_idx, sub_out, outputs)
+                except BaseException:
+                    if isinstance(sub_out, jax.Array) and not sub_out.is_deleted():
+                        sub_out.delete()
+                    raise
+                del sub_out
+
+            run_chi_subtile_2d_axis(
+                psi_mun, psi_nmu, grid_2d,
+                mesh_xy=mesh_xy, ns=ns,
+                on_tile_fn=_on_tile_bank,
+                input_layout=_in_layout,
+            )
+            return None
+
+        acc_box = [_get_chi_direct_resident_zeros_fn(mesh_xy, n_out_g, len(q_ids), int(n))()]
+        upd_res = _get_chi_direct_subtile_resident_updater(
+            mesh_xy, grid_2d.S_rows, grid_2d.S_cols,
+        )
+        try:
+            def _on_tile_resident(
+                _c_idx, _b_idx, psi_left_b, psi_right_c, rw_d, cspec_d,
+                *, rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d, **_kw,
+            ):
+                sub_out = None
+                try:
+                    sub_out = sub_kern(
+                        t_d, w_d, psi_left_b, psi_right_c, source.enk,
+                        tail[0], tail[1], refs_d, poly_d, rw_d, cspec_d,
+                    )
+                    acc_box[0] = upd_res(
+                        acc_box[0], sub_out, rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d,
+                    )
+                    jax.block_until_ready(acc_box[0])
+                finally:
+                    if isinstance(sub_out, jax.Array) and not sub_out.is_deleted():
+                        sub_out.delete()
+
+            run_chi_subtile_2d_axis(
+                psi_mun, psi_nmu, grid_2d,
+                mesh_xy=mesh_xy, ns=ns,
+                on_tile_fn=_on_tile_resident,
+                input_layout=_in_layout,
+            )
+            return acc_box[0]
+        except BaseException:
+            if isinstance(acc_box[0], jax.Array) and not acc_box[0].is_deleted():
+                acc_box[0].delete()
+            raise
+
     if bank is not None:
         from common.collectives import device_put_process_local_cached
         rep0 = NamedSharding(mesh_xy, P())
@@ -4135,11 +4594,12 @@ def _direct_passes(wfns, meta, mesh_xy, q_count):
                              n_nodes=minimax.RESPONSE_NODE_CAPACITY)
 
 
-def stream_segments(wfns, meta, mesh_xy, q_count, vertex):
+def stream_segments(wfns, meta, mesh_xy, q_count, vertex, *, subtile_2d=None):
     """The direct stream's segments on the row-pass engine, or ``None`` without the engine.
 
     Returns ``(segments, tile, finish)``: per segment its local ``(rows, cols,
-    rects)`` (``gw.subtile_stream.segment_blocks``: a charge row pass, or one
+    rects)`` (``gw.subtile_stream.segment_blocks``: a charge row pass, a 2D
+    ``SubTile2DGrid`` rectangular block in Col-Outer / Row-Inner order, or one
     family pair's row pass of the four-current stream), the local carry tile,
     and the program taking an assembled carry to the bank's layout (the
     four-current packed → canonical order; ``None`` for charge).
@@ -4147,10 +4607,21 @@ def stream_segments(wfns, meta, mesh_xy, q_count, vertex):
     from .subtile_stream import segment_blocks
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     if vertex is None:
+        n = int(meta.mu_basis.n_packed)
+        if subtile_2d is not None:
+            segments_2d = []
+            for c_idx in range(int(subtile_2d.n_col_slabs)):
+                cs = int(subtile_2d.col_starts[c_idx])
+                clo, chi_c = (int(v) for v in subtile_2d.col_spans[c_idx])
+                for b_idx in range(int(subtile_2d.n_row_slabs)):
+                    rs = int(subtile_2d.row_starts[b_idx])
+                    rlo, rhi = (int(v) for v in subtile_2d.row_spans[b_idx])
+                    rect = (rlo, clo, rs + rlo, cs + clo, rhi - rlo, chi_c - clo)
+                    segments_2d.append((int(subtile_2d.S_rows), int(subtile_2d.S_cols), (rect,)))
+            return tuple(segments_2d), (n // px, n // py), None
         plan = _direct_passes(wfns, meta, mesh_xy, q_count)
         if plan is None:
             return None
-        n = int(meta.mu_basis.n_packed)
         segments = tuple(segment_blocks(plan, p, n // py)[1:] for p in range(len(plan.passes)))
         return segments, (n // px, n // py), None
     from .w_isdf import photon_segments
@@ -4678,6 +5149,12 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
     Dyson compilation overlaps CPU rule construction.
     """
     from runtime.aot_memory import compiled_new_bytes
+    from .v_source import is_v_source
+    if is_v_source(roots) and not roots.is_resident:
+        if ahead:
+            return None
+        face_b = 16 * int(n) * int(n) // max(1, int(mesh_xy.size))
+        return (0, 3 * face_b)
     sharding = getattr(roots, "sharding", None)
     if sharding is None or not hasattr(roots, "shape"):
         return None if ahead else (0, 0)
@@ -4923,20 +5400,29 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     caller_live = ambient
     dyson, solve_slope, _, receipt["algebra"] = response_algebra(meta, config,
         mesh_xy=mesh_xy, n=n, photon=vertex is not None)
+    from .v_source import is_v_source
+    roots_staged = False
     if vertex is None:
-        # V is frequency independent. Its all-P root bank is small compared
-        # with either full-zone Green and reuses the existing batched solver.
-        roots, inverse, _ = _coulomb_batch(meta, config, bank_io, mesh_xy,
-                                         (0, len(qids)), execute)
+        # V is frequency independent. When V is staged (or F + 2*QM > 0.85 * budget),
+        # roots stay staged in QHostSpill/QDiskSpill (0 B GPU HBM) and Dyson sweeps 1-q;
+        # otherwise the Tier-1 resident root bank is kept untouched.
+        roots, inverse, _ = _coulomb_batch(
+            meta, config, bank_io, mesh_xy, (0, len(qids)), execute,
+            allow_staged=True, need_inv=False, wfns=wfns,
+        )
         del inverse
-        root_stage, _ = _reserve(meta, "coulomb_roots", len(qids)*face_bytes)
-        ambient += (root_stage,)
-        # The roots in the layout of every sample's Dyson pair, laid out once.
-        held = dyson.place(roots)
-        if held is not roots:
-            root_stage, _ = _reserve(meta, "coulomb_roots_batch",
-                16*n*n*int(np.prod(held.sharding.shard_shape(held.shape)[:-2])))
+        roots_staged = is_v_source(roots) and not roots.is_resident
+        if roots_staged:
+            held = roots
+        else:
+            root_stage, _ = _reserve(meta, "coulomb_roots", len(qids)*face_bytes)
             ambient += (root_stage,)
+            # The roots in the layout of every sample's Dyson pair, laid out once.
+            held = dyson.place(roots)
+            if held is not roots:
+                root_stage, _ = _reserve(meta, "coulomb_roots_batch",
+                    16*n*n*int(np.prod(held.sharding.shard_shape(held.shape)[:-2])))
+                ambient += (root_stage,)
     else:
         roots = held = bank_io["photon_v"]
     carry_per_sample = 2*len(response_rows)*face_bytes
@@ -4976,13 +5462,25 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             resident_bytes_per_rank=selection_resident, workspace_bytes_per_rank=selection_workspace)
     # A q-local selection reads whole matrices per rank: its line samples leave
     # the Dyson pair in the batch layout, with no exchange to the face and back.
-    line_layout = ("batch" if selection is not None and selection.execution == "local"
+    line_layout = ("face" if roots_staged else
+                   "batch" if selection is not None and selection.execution == "local"
                    and dyson.pair("batch") is not None else "face")
+    subtile_2d = None
     with timing.section('bank.window_geometry', announce=True,
                               label="tangential frequency rule construction"):
         support = response_support(wfns, meta, sample_plan, receipt, print_fn=print_fn)
         ledger.live_stages = ambient
-        segments = stream_segments(wfns, meta, mesh_xy, len(response_rows), vertex)
+        _force_2d = bank_io.get("_force_chi_subtile_2d") if isinstance(bank_io, dict) else None
+        if vertex is None and getattr(wfns, "green_parent", None) is not None and "blocks" not in support:
+            subtile_2d = _choose_tangential_subtile_2d(
+                wfns, meta, mesh_xy,
+                n_out=2 * len(z), n_q_out=len(response_rows),
+                out_host_spill=bool(
+                    roots_staged or len(z) * carry_per_sample > ledger.room_bytes_per_rank(ambient)
+                ),
+                _force_chi_subtile_2d=_force_2d,
+            )
+        segments = stream_segments(wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d)
         # Overlap Dyson XLA compilation on helper threads with CPU rule construction
         # (response_quadrature does not depend on Dyson memory analysis).
         _ordered_pair_ok = bool(partnered and vertex is None and direct_head is None
@@ -5026,7 +5524,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             _held_rule = (getattr(meta, "tangential_response_rules", None) or {}).get("frequency")
             if _held_rule is not None and _held_rule.get("rule_groups"):
                 _pre_stream_cap = max(len(g["members"]) for g in _held_rule["rule_groups"])
-        if (_pre_stream_cap is not None
+        if (subtile_2d is None and _pre_stream_cap is not None
                 and not (segments is not None and _pre_stream_cap * carry_per_sample > _room_amb)):
             _stream_executable(wfns, meta, mesh_xy, support,
                 q_ids=response_rows, n_outputs=2 * _pre_stream_cap,
@@ -5045,7 +5543,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
 
         # Launch direct-stream compile on a helper thread as soon as plan_cap is
         # known (before blocking on Dyson futures below).
-        if (plan_cap != _pre_stream_cap
+        if (subtile_2d is None and plan_cap != _pre_stream_cap
                 and not (segments is not None and plan_cap * carry_per_sample > ledger.room_bytes_per_rank(ambient))):
             _stream_executable(wfns, meta, mesh_xy, support,
                 q_ids=response_rows, n_outputs=2 * plan_cap,
@@ -5081,7 +5579,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             return check, agreed_chunk(check.chunk), live, room
 
         check = None
-        if segments is not None and plan_cap*carry_per_sample > ledger.room_bytes_per_rank(ambient):
+        if segments is not None and (
+            plan_cap * carry_per_sample > ledger.room_bytes_per_rank(ambient)
+            or (subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)))
+        ):
             group_size = 0
         else:
             check, group_size, live, room = device_groups()
@@ -5190,9 +5691,17 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         if stream_bank is not None:
             pass_carry = 2*rules["slots"]*len(response_rows)*16*max(r*c for r, c, _ in segments[0])
             # The first segment's program places the kconv tables the rest share.
-            response_stream(wfns, meta, mesh_xy=mesh_xy, q_ids=response_rows,
-                n_outputs=2*rules["slots"], pair_mode="direct", bank_carry=True, ordered=ordered,
-                vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=0, node_poly=True)
+            if subtile_2d is not None and vertex is None and getattr(wfns, "green_parent", None) is not None:
+                from .w_isdf import _charge_window_kconv
+                _charge_window_kconv(
+                    mesh_xy, (int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                    wfns.green_parent.plan, subtile_2d.R, n_out=1, complete=False,
+                    cols=subtile_2d.S_cols,
+                )
+            else:
+                response_stream(wfns, meta, mesh_xy=mesh_xy, q_ids=response_rows,
+                    n_outputs=2*rules["slots"], pair_mode="direct", bank_carry=True, ordered=ordered,
+                    vertex=vertex, band_ranges=rules["band_ranges"], stream_pass=0, node_poly=True)
             reserve_kconv_tables()
             finish = segments[2]
             receipt["bank_residence"].update(stream_bank.receipt(),
@@ -5241,8 +5750,6 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 _concat_axis0(tuple(column)) for column in zip(*parts))
             return tuple(_conj_array(x) for x in out) if conjugate else out
         span = (int(q0), int(q1))
-        # The whole span solves on the held roots; a slice would be one more face per parent.
-        h = roots if span == (0, len(qids)) else _q_span_slice(roots, q0, q1, mesh_xy)
         if constant is None:
             constant = read_constant(span, bank_handle)
         head_update = None
@@ -5267,41 +5774,97 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             chi_value, = chi_value
         # The Dyson programs consume their χ rows (donated); the debug census reads them after.
         census_chi = chi_value + 0 if need_value and ordered and tr_odd_census and not partner else None
-        use_batch_for_face = (
-            need_value and layout == "face" and line_layout == "batch"
-            and dyson.pair("batch") is not None)
-        if need_value and (use_batch_for_face or dyson.pair(layout) is not None):
-            # Wc and dWc/ds in one program: on the held roots (charge), or
-            # with the contact and W_inf - V (photon).  When line_layout=='batch',
-            # reuse the already-compiled batch pair LU Dyson kernel and reshard
-            # each output to face sequentially (avoids compiling a second 19 KB
-            # pair:face executable and keeps peak HBM lower).
-            pair_kind = "batch" if use_batch_for_face else layout
-            value, slope = execute(dyson.pair(pair_kind), (held if span == (0, len(qids))
-                                   else dyson.place(h), chi_value, chi)
-                                   + (() if vertex is None else (contact, constant)), "sample_dyson")
-            if use_batch_for_face:
-                to_face = _batch_to_face_stack(mesh_xy, int(q1 - q0))
-                value = to_face(value)
-                slope = to_face(slope)
-        else:
+        if roots_staged and vertex is None:
+            from .w_isdf import dyson_sym_slope_1q, dyson_sym_sweep_1q
+            from common import collectives as _coll_d
+            dyson_backend = "off" if receipt["algebra"]["linalg"] == "local" else "distributed"
+            dyson_route = receipt["algebra"].get("batched_route", "auto")
+            dyson_pref = float(receipt["algebra"]["prefactor"])
+            nb_span = int(q1 - q0)
             if need_value:
-                value = execute(dyson.value, (h,chi_value)+(() if vertex is None else (contact,)),
-                                "sample_dyson")
-                if vertex is not None:          # charge: constant 0 (no copy of Wc)
-                    value = _shift_by_constant(value, constant, -1.0, mesh_xy)
+                def _chi_1q(pos, _q):
+                    return chi_value if nb_span == 1 else _q_span_slice(chi_value, pos, pos + 1, mesh_xy)
+
+                def _dchi_1q(pos, _q):
+                    return chi if nb_span == 1 else _q_span_slice(chi, pos, pos + 1, mesh_xy)
+
+                value, slope = dyson_sym_sweep_1q(
+                    roots,
+                    chi_1q_fn=_chi_1q,
+                    dchi_1q_fn=_dchi_1q,
+                    q_indices=range(q0, q1),
+                    n=n,
+                    pref=dyson_pref,
+                    mesh_xy=mesh_xy,
+                    backend=dyson_backend,
+                    batched_route=dyson_route,
+                    wfns=wfns,
+                    donate_chi=True,
+                    donate_dchi=True,
+                )
             else:
                 io_started = time.monotonic()
                 saved = read_tangential_bank(bank_handle, span, meta=meta, header=header,
-                    sample_span=(sample,sample+1), fields=("Wc",))
-                receipt["seconds"]["io"] = receipt["seconds"].get("io",0.)+time.monotonic()-io_started
+                    sample_span=(sample, sample + 1), fields=("Wc",))
+                receipt["seconds"]["io"] = receipt["seconds"].get("io", 0.) + time.monotonic() - io_started
                 value = _squeeze_sample_axis(saved["Wc"])
                 del saved
-                if head_update is not None:
-                    value = gamma_add(value, -head_update)
-            w = value if vertex is None else _shift_by_constant(value, constant, 1.0, mesh_xy)
-            slope = execute(solve_slope, (h, w, chi), "sample_slope")
-            del w
+                slope_parts = []
+                with roots.open_session(range(q0, q1)):
+                    for pos, q_idx in enumerate(range(q0, q1)):
+                        h_1q = roots.read_1q(q_idx, mesh_xy)
+                        wc_1q = value if nb_span == 1 else _q_span_slice(value, pos, pos + 1, mesh_xy)
+                        dchi_1q = chi if nb_span == 1 else _q_span_slice(chi, pos, pos + 1, mesh_xy)
+                        try:
+                            s_1q = dyson_sym_slope_1q(
+                                h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
+                                mesh_xy=mesh_xy, donate_dchi=True, consume_h=True,
+                            )
+                        finally:
+                            _coll_d.release_host_spill(h_1q)
+                            if nb_span > 1:
+                                _coll_d.release_host_spill(wc_1q)
+                        slope_parts.append(s_1q)
+                slope = slope_parts[0] if len(slope_parts) == 1 else _concat_axis0(tuple(slope_parts))
+            h = roots
+        else:
+            # The whole span solves on the held roots; a slice would be one more face per parent.
+            h = roots if span == (0, len(qids)) else _q_span_slice(roots, q0, q1, mesh_xy)
+            use_batch_for_face = (
+                need_value and layout == "face" and line_layout == "batch"
+                and dyson.pair("batch") is not None)
+            if need_value and (use_batch_for_face or dyson.pair(layout) is not None):
+                # Wc and dWc/ds in one program: on the held roots (charge), or
+                # with the contact and W_inf - V (photon).  When line_layout=='batch',
+                # reuse the already-compiled batch pair LU Dyson kernel and reshard
+                # each output to face sequentially (avoids compiling a second 19 KB
+                # pair:face executable and keeps peak HBM lower).
+                pair_kind = "batch" if use_batch_for_face else layout
+                value, slope = execute(dyson.pair(pair_kind), (held if span == (0, len(qids))
+                                       else dyson.place(h), chi_value, chi)
+                                       + (() if vertex is None else (contact, constant)), "sample_dyson")
+                if use_batch_for_face:
+                    to_face = _batch_to_face_stack(mesh_xy, int(q1 - q0))
+                    value = to_face(value)
+                    slope = to_face(slope)
+            else:
+                if need_value:
+                    value = execute(dyson.value, (h,chi_value)+(() if vertex is None else (contact,)),
+                                    "sample_dyson")
+                    if vertex is not None:          # charge: constant 0 (no copy of Wc)
+                        value = _shift_by_constant(value, constant, -1.0, mesh_xy)
+                else:
+                    io_started = time.monotonic()
+                    saved = read_tangential_bank(bank_handle, span, meta=meta, header=header,
+                        sample_span=(sample,sample+1), fields=("Wc",))
+                    receipt["seconds"]["io"] = receipt["seconds"].get("io",0.)+time.monotonic()-io_started
+                    value = _squeeze_sample_axis(saved["Wc"])
+                    del saved
+                    if head_update is not None:
+                        value = gamma_add(value, -head_update)
+                w = value if vertex is None else _shift_by_constant(value, constant, 1.0, mesh_xy)
+                slope = execute(solve_slope, (h, w, chi), "sample_slope")
+                del w
         del chi
         ledger.live_stages = live_rows
         if head_update is not None:
@@ -5312,14 +5875,19 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         if certify_trim and not partner:
             # Inspect the original dense operators while both fields still exist,
             # including real-line samples normally retained only as action panels.
-            from common.collectives import xy_tile_mesh
+            from common.collectives import xy_tile_mesh, release_host_spill as _rel_trim
             for iq in range(q0, q1):
                 full = int(qids[iq])
                 if _self_negative(full, meta):
                     roots_measured = receipt.setdefault("_trim_roots", {})
                     if iq not in roots_measured:
-                        root = _parent_row(h, iq-q0, mesh_xy)
+                        if roots_staged:
+                            root = h.read_1q(iq, mesh_xy)[0]
+                        else:
+                            root = _parent_row(h, iq-q0, mesh_xy)
                         roots_measured[iq] = _trim_field_program(xy_tile_mesh(root))(root, root)[0]
+                        if roots_staged:
+                            _rel_trim(root)
                     fields = tuple(_parent_row(a, iq-q0, mesh_xy) for a in (value, slope))
                     measured = _trim_field_program(xy_tile_mesh(fields[0]))(*fields)
                     receipt.setdefault("_trim_fields", []).append((iq, full, sample, measured))
@@ -5335,9 +5903,13 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     _reciprocity_census_batch(receipt, value, trim_parents, qids, q0,
                                               z[sample].imag, mesh_xy)
                     if ordered and tr_odd_census:
+                        from common.collectives import release_host_spill as _rel_odd
                         for iq in trim_parents:
                             part = slice(iq-q0,iq-q0+1)
-                            _tr_odd_census(receipt,dyson.value,h[part],census_chi[part],value[part],z[sample:sample+1],int(qids[iq]))
+                            h_part = h.read_1q(iq, mesh_xy) if roots_staged else h[part]
+                            _tr_odd_census(receipt,dyson.value,h_part,census_chi[part],value[part],z[sample:sample+1],int(qids[iq]))
+                            if roots_staged:
+                                _rel_odd(h_part)
         return value, slope
 
     def solve_ordered_pair(raw, q0, q1):
@@ -5411,7 +5983,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             line_selections[rest] = line_selector(selection.execution, rest, selection.room)
         receipt["line_selection"].update(execution=selection.execution, q_width=line_width,
             resident_bytes_per_rank=selection_resident, workspace_bytes_per_rank=selection_workspace)
-        line_layout = ("batch" if selection.execution == "local" and dyson.pair("batch") is not None
+        line_layout = ("face" if roots_staged else
+                       "batch" if selection.execution == "local" and dyson.pair("batch") is not None
                        else "face")
     if q_width is not None and (line_width is not None or p1 == p0):
         # Every read is one q span: its value and slope rows, the unpack and the prefetch.
@@ -5465,7 +6038,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             with timing.section("spole.chi0"):
                 raw_group = integrate_response_group(wfns, meta, mesh_xy, rules, group,
                     q_ids=response_rows, execute=execute, receipt=receipt,
-                    ordered=ordered, vertex=vertex)
+                    ordered=ordered, vertex=vertex, subtile_2d=subtile_2d)
                 timing.stage_wait(raw_group)
             # Read the member's value and slope rows from the group carry at
             # each solve; no copy of its whole carry is made.
@@ -5476,7 +6049,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             with timing.section("spole.chi0"):
                 integrate_response_group(wfns, meta, mesh_xy, rules, group, q_ids=response_rows,
                     execute=execute, receipt=receipt, ordered=ordered, vertex=vertex, bank=stream_bank,
-                    outputs=[(2*row+k, 2*row+k) for row in sorted(row for row, _ in fresh) for k in (0, 1)])
+                    outputs=[(2*row+k, 2*row+k) for row in sorted(row for row, _ in fresh) for k in (0, 1)],
+                    subtile_2d=subtile_2d)
             with timing.section('bank.stream_commit'):
                 stream_bank.commit()
             # A sample larger than its q width reads one q span per solve (the
@@ -5491,7 +6065,27 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     else (lambda row: finish(next(raw_group))))
         io_started = time.monotonic()
         # One collective writer transaction per group, not per sample.
-        with timing.section("spole.dyson"), tangential_bank_writer(bank_io["path"], meta=meta,
+        # Vacate idle psi faces ONCE across the group's entire Dyson sweep when
+        # F + 3M + lu_ws > 0.85 * budget (no-op on small/resident systems).
+        from .screening import psi_face_bytes_per_rank as _psi_f_b, vacate_psi_faces_for_class2 as _vacate_f
+        from .w_isdf import dyson_contexts as _dyson_ctx
+        from distrib_la import lu_workspace_bytes as _lu_ws_b, mesh_platform as _mp_dyson
+        _mp_name = str(_mp_dyson(mesh_xy))
+        _dyson_vac_eligible = (vertex is None and (roots_staged or stream_bank is not None))
+        _f_dyson = _psi_f_b(wfns, mesh_xy) if _dyson_vac_eligible else 0.0
+        _lu_ws_dyson = (
+            float(_lu_ws_b(mesh_xy, int(n), np.complex128))
+            if (_dyson_vac_eligible and receipt["algebra"]["linalg"] != "local" and _mp_name.upper() == "CUDA")
+            else 0.0
+        )
+        _est_dyson_peak = _f_dyson + 3.0 * float(face_bytes) + _lu_ws_dyson + float(_dyson_ctx(_mp_name).fixed)
+        with _vacate_f(
+            wfns if _dyson_vac_eligible else None,
+            mesh_xy,
+            estimated_peak_with_f=_est_dyson_peak,
+            stage_label="tangential sample Dyson",
+            _force=bank_io.get("_force_vacate_dyson") if isinstance(bank_io, dict) else None,
+        ), timing.section("spole.dyson"), tangential_bank_writer(bank_io["path"], meta=meta,
                 expected_identity=bank_io["identity"], mesh_xy=mesh_xy) as (bank_handle, header, write):
             receipt["seconds"]["io"] = receipt["seconds"].get("io",0.)+time.monotonic()-io_started
             # Dense members first, line members (the selection, the bank's largest phase) last;

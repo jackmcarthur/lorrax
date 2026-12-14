@@ -6,7 +6,7 @@ import math
 import time
 import weakref
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
@@ -520,7 +520,8 @@ def _release_evicted_programs():
     An already running compile or caller may still own its operands; this
     removes cache ownership, without cancelling work or deleting buffers.
     """
-    for cache in (_chi_minimax_kernel_cache, _STREAM_KERNELS):
+    for cache in (_chi_minimax_kernel_cache, _STREAM_KERNELS,
+                  _CHI_SUBTILE_2D_KERNEL_CACHE, _CHI_DIRECT_SUBTILE_2D_KERNEL_CACHE):
         for key in [k for k, kernel in cache.items()
                     if not placed_kconv_tables_live(getattr(kernel, "tail", ()))]:
             dead = cache.pop(key)
@@ -1298,8 +1299,11 @@ def choose_chi_subtile_2d(
 
 
 _CHI_SUBTILE_2D_KERNEL_CACHE: dict = {}
+_CHI_DIRECT_SUBTILE_2D_KERNEL_CACHE: dict = {}
 _CHI_SUBTILE_RESIDENT_UPD_CACHE: dict = {}
 _CHI_SUBTILE_RESIDENT_ZERO_CACHE: dict = {}
+_CHI_DIRECT_RESIDENT_UPD_CACHE: dict = {}
+_CHI_DIRECT_RESIDENT_ZERO_CACHE: dict = {}
 
 
 def _get_chi_resident_zeros_fn(mesh_xy: Mesh, n_q_out: int, n_rmu: int):
@@ -1492,6 +1496,318 @@ def _get_chi_minimax_kernel_subtile_2d(
             return _integrate_subtile(*args)[0]
     kernel = _BoundTail(program, (arrays,))
     _CHI_SUBTILE_2D_KERNEL_CACHE[key] = kernel
+    return kernel
+
+
+def _get_chi_direct_resident_zeros_fn(mesh_xy: Mesh, n_out: int, n_q_out: int, n_rmu: int):
+    """Cached zero-allocator for resident 4D ``(n_out, n_q_out, n_rmu, n_rmu)`` direct χ₀."""
+    key = (_mesh_key(mesh_xy), int(n_out), int(n_q_out), int(n_rmu))
+    fn = _CHI_DIRECT_RESIDENT_ZERO_CACHE.get(key)
+    if fn is None:
+        no_i, nq_i, nm_i = int(n_out), int(n_q_out), int(n_rmu)
+        nat = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+
+        @partial(jax.jit, out_shardings=nat)
+        def _mk_zeros():
+            return jnp.zeros((no_i, nq_i, nm_i, nm_i), dtype=jnp.complex128)
+
+        fn = _CHI_DIRECT_RESIDENT_ZERO_CACHE[key] = _mk_zeros
+    return fn
+
+
+def _get_chi_direct_subtile_resident_updater(mesh_xy: Mesh, S_rows: int, S_cols: int):
+    """Cached rank-local donated updater copying live 4D ``[rlo:rhi, clo:chi]`` into resident carry."""
+    key = (_mesh_key(mesh_xy), int(S_rows), int(S_cols))
+    fn = _CHI_DIRECT_RESIDENT_UPD_CACHE.get(key)
+    if fn is None:
+        sm, sn = int(S_rows), int(S_cols)
+        spec = P(None, None, "x", "y")
+
+        @partial(jax.jit, donate_argnums=(0,))
+        def _upd(acc0, sub, rs, rlo, rhi, cs, clo, chi):
+            def _local(a, s, r0, rl, rh, c0, cl, ch):
+                no_loc, nq_loc = int(a.shape[0]), int(a.shape[1])
+                cur = jax.lax.dynamic_slice(
+                    a, (jnp.int32(0), jnp.int32(0), r0, c0), (no_loc, nq_loc, sm, sn),
+                )
+                rmask = (jnp.arange(sm, dtype=jnp.int32) >= rl) & (jnp.arange(sm, dtype=jnp.int32) < rh)
+                cmask = (jnp.arange(sn, dtype=jnp.int32) >= cl) & (jnp.arange(sn, dtype=jnp.int32) < ch)
+                live = rmask[:, None] & cmask[None, :]
+                merged = jnp.where(live[None, None, :, :], s, cur)
+                return jax.lax.dynamic_update_slice(a, merged, (jnp.int32(0), jnp.int32(0), r0, c0))
+
+            return jax.shard_map(
+                _local, mesh=mesh_xy,
+                in_specs=(spec, spec, P(), P(), P(), P(), P(), P()),
+                out_specs=spec, check_vma=False,
+            )(acc0, sub, rs, rlo, rhi, cs, clo, chi)
+
+        fn = _CHI_DIRECT_RESIDENT_UPD_CACHE[key] = _upd
+    return fn
+
+
+def _get_chi_direct_kernel_subtile_2d(
+    mesh_xy: Mesh,
+    kgrid: tuple[int, int, int],
+    n_out: int,
+    face_shape: tuple[int, int, int, int],
+    *,
+    k_unfold_plan,
+    plan_2d,
+    selected_q,
+    ordered: bool = False,
+    band_ranges=None,
+    node_poly: bool = True,
+):
+    """Cached 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` tangential direct χ₀ kernel (1 compile/grid)."""
+    import minimax
+    from ffi import ffi_dial_key
+    from common.fft_helpers import kconv_backend, make_flat_k_fftn
+    from distrib_la import gemm_plan
+    from runtime.tiles import tile_units
+    from symmetry_maps import DeviceLoadTables
+    from .contour_accumulator import contour_block_accumulate_local
+    from .greens_function_kernel import build_G_tau, uses_device_conj_b
+    from .subtile_stream import GREEN_ROWS_SPEC, window_green_rows, window_load_2d
+    from .wavefunction_bundle import CHI_Q_SPEC as _chi_spec
+
+    kgrid_t = tuple(int(v) for v in kgrid)
+    nk = int(np.prod(kgrid_t))
+    q_sel = _normalize_selected_q(selected_q, nk, caller="_get_chi_direct_kernel_subtile_2d")
+    if q_sel is None:
+        raise ValueError("_get_chi_direct_kernel_subtile_2d requires selected_q")
+    R = int(plan_2d.R)
+    S_rows = int(plan_2d.S_rows)
+    S_cols = int(plan_2d.S_cols)
+    W_max = int(plan_2d.W_max)
+    br_key = None if band_ranges is None else tuple((int(a), int(b)) for a, b in band_ranges)
+    plan_ref = weakref.ref(k_unfold_plan)
+    key = (
+        _mesh_key(mesh_xy), kgrid_t, int(n_out), bool(ordered), bool(node_poly),
+        tuple(int(v) for v in face_shape), plan_ref, R, S_rows, S_cols, W_max,
+        q_sel, br_key, ffi_dial_key(), kconv_backend(mesh_xy, kgrid_t),
+    )
+    hit = _CHI_DIRECT_SUBTILE_2D_KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    def _negate(rows):
+        coords = np.unravel_index(np.asarray(rows), kgrid_t)
+        return tuple(
+            int(i) for i in np.ravel_multi_index(
+                tuple((-c) % dim for c, dim in zip(coords, kgrid_t)), kgrid_t,
+            )
+        )
+
+    physical = bool(ordered)
+    gather_q = _negate(q_sel) if physical else q_sel
+    reverse_q = _negate(gather_q)
+    n_q_out = len(q_sel)
+    gather_q_np = np.asarray(gather_q, dtype=np.int32)
+    reverse_q_np = np.asarray(reverse_q, dtype=np.int32)
+    both_q_np = np.concatenate([gather_q_np, reverse_q_np])
+
+    nk_in, nb_full, _n_rmu, ns = (int(v) for v in face_shape)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    use_conj_right = uses_device_conj_b(mesh_xy)
+
+    kconv, arrays = _charge_window_kconv(
+        mesh_xy, kgrid_t, k_unfold_plan, R, n_out=1, complete=False, cols=S_cols,
+    )
+    chi_fftn = make_flat_k_fftn(mesh_xy, kgrid_t, _chi_spec, norm="ortho")
+    selected_shard = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    rep0, rep1, rep2 = (NamedSharding(mesh_xy, s) for s in (P(), P(None), P(None, None)))
+    g_plan = gemm_plan(
+        mesh_xy, m=px * R * ns, k=nb_full, n=py * S_cols * ns, nq=nk_in,
+        dtype=jnp.complex128, layout="axis", enable_active_range=(br_key is not None), warmup=False,
+    )
+    pass_active = (
+        tuple(g_plan.prepare_active_range(*bounds) for bounds in br_key)
+        if br_key is not None else (None, None)
+    )
+    n_cap = int(minimax.RESPONSE_NODE_CAPACITY)
+    chunk_bytes = 2 * 16 * n_q_out * R * S_cols
+    chunk = max(1, int(tile_units(chunk_bytes, n_cap)))
+    spec_c = P(None, None, "x", "y")
+
+    def _integrate_direct_subtile(
+        time_nodes,
+        projection_rows,
+        psi_left_b,
+        psi_right_c,
+        enk_full,
+        occ_f,
+        occ_u,
+        energy_reference,
+        *tail_args,
+    ):
+        if node_poly:
+            poly, row_windows, col_spec, placed = tail_args
+        else:
+            poly = None
+            row_windows, col_spec, placed = tail_args
+
+        sub_acc = jax.lax.with_sharding_constraint(
+            jnp.zeros((int(n_out), n_q_out, px * S_rows, py * S_cols), dtype=jnp.complex128),
+            selected_shard,
+        )
+        load = DeviceLoadTables(*placed)
+        cs, clo, chi_c = col_spec[0], col_spec[1], col_spec[2]
+
+        live = (jnp.any(projection_rows[0] != 0, axis=0)
+                | jnp.any(projection_rows[1] != 0, axis=0))
+        count = jnp.max(jnp.where(live, jnp.arange(live.shape[0]) + 1, 0)).astype(jnp.int32)
+        n_cap_w = int(projection_rows.shape[-1])
+        n_chunks_cap = -(-n_cap_w // chunk)
+        weights = jnp.pad(projection_rows, ((0, 0), (0, 0), (0, n_chunks_cap * chunk - n_cap_w)))
+        n_chunks = ((count + chunk - 1) // chunk).astype(jnp.int32)
+        live_outputs = jnp.max(
+            jnp.where(
+                jnp.any(weights != 0, axis=(0, 2)),
+                jnp.arange(1, int(n_out) + 1, dtype=jnp.int32),
+                0,
+            )
+        ).astype(jnp.int32)
+
+        def _oriented(weight, t):
+            return (jnp.conj(weight), jnp.conj(t)) if physical else (weight, t)
+
+        def _node_band_weights(index):
+            if poly is not None:
+                pf = jax.lax.dynamic_index_in_dim(poly[0], index, axis=1, keepdims=False)
+                pu = jax.lax.dynamic_index_in_dim(poly[1], index, axis=1, keepdims=False)
+                el = enk_full - energy_reference[0]
+                eu = enk_full - energy_reference[1]
+                return (
+                    occ_f * (pf[0] + el * (pf[1] + el * (pf[2] + el * pf[3]))),
+                    occ_u * (pu[0] + eu * (pu[1] + eu * (pu[2] + eu * pu[3]))),
+                )
+            return tuple(
+                w if w.ndim == 2 else jax.lax.dynamic_index_in_dim(w, index, axis=0, keepdims=False)
+                for w in (occ_f, occ_u)
+            )
+
+        def _pass_step(cur_sub, row_spec):
+            s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
+                (row_spec[0], row_spec[1], row_spec[2], row_spec[3]),
+            )
+
+            def _do_pass(a_sub):
+                left = window_green_rows(psi_left_b, mesh_xy, s_rel, R)
+                pass_load = window_load_2d(
+                    load, mesh_xy, s_full, lo, hi, R, cs, clo, chi_c, S_cols, ns,
+                )
+                live_r = jnp.stack([lo, hi]).astype(jnp.int32)
+                ones = jnp.ones((1,), jnp.complex128)
+
+                def _node_rows(index):
+                    time, lower_w, upper_w = jax.lax.optimization_barrier(
+                        (time_nodes[index], *_node_band_weights(index)),
+                    )
+
+                    def _parent(weight, t, ref, current):
+                        weight, t = _oriented(weight, t)
+                        return build_G_tau(
+                            left, None, enk_full, t, e_ref=ref,
+                            band_weight=weight, layout="axis", gemm=g_plan,
+                            k_unfold_plan=k_unfold_plan, unfold=False,
+                            prepared_active_gemm=pass_active[int(current)],
+                            real_weights=False, right=psi_right_c,
+                            conj_right=use_conj_right,
+                        )
+
+                    lower = _parent(lower_w, -time, energy_reference[0], False)
+                    upper = _parent(upper_w, jnp.conj(time), energy_reference[1], True)
+                    partners = (
+                        () if lower.conj_partner and upper.conj_partner
+                        else (lower.partner(), upper.partner())
+                    )
+                    if getattr(kconv, "q_store", False):
+                        sel = kconv(
+                            None, lower.G, upper.G, ones, *partners,
+                            rows=both_q_np, load=pass_load, live=live_r,
+                        )[0]
+                        ahead, behind = sel[:n_q_out], sel[n_q_out:]
+                    else:
+                        zero = jax.lax.with_sharding_constraint(
+                            jnp.zeros((1, nk, px * R, py * S_cols), jnp.complex128),
+                            selected_shard,
+                        )
+                        value = chi_fftn(
+                            kconv(zero, lower.G, upper.G, ones, *partners,
+                                  load=pass_load, live=live_r)[0]
+                        )
+                        ahead = jnp.take(value, jnp.asarray(gather_q_np, jnp.int32), axis=0)
+                        behind = jnp.take(value, jnp.asarray(reverse_q_np, jnp.int32), axis=0)
+                    ahead, behind = (
+                        (jnp.conj(ahead), behind) if physical else (ahead, jnp.conj(behind))
+                    )
+                    return jax.lax.with_sharding_constraint(
+                        jnp.stack([ahead, behind]), selected_shard,
+                    )
+
+                def _skipped():
+                    return jax.lax.with_sharding_constraint(
+                        jnp.zeros((2, n_q_out, px * R, py * S_cols), jnp.complex128),
+                        selected_shard,
+                    )
+
+                def _block_add(acc_in, plane, projection, live_terms):
+                    def _local(a, r, w, t, o, sr):
+                        valid = jnp.asarray([R, a.shape[3]], jnp.int32)
+                        return contour_block_accumulate_local(
+                            a, r, w, valid, m0=sr, n0=0, sets=2, terms=t, outputs=o,
+                        )
+
+                    return jax.shard_map(
+                        _local, mesh=mesh_xy,
+                        in_specs=(spec_c, spec_c, P(), P(), P(), P()),
+                        out_specs=spec_c, check_vma=False,
+                    )(acc_in, plane, projection, live_terms, live_outputs, s_rel)
+
+                def _chunk_body(state):
+                    c, acc = state
+
+                    def _one(_, j):
+                        n_idx = c * chunk + j
+                        return None, jax.lax.cond(n_idx < count, lambda: _node_rows(n_idx), _skipped)
+
+                    _, rows = jax.lax.scan(_one, None, jnp.arange(chunk, dtype=jnp.int32), unroll=1)
+                    w = jax.lax.optimization_barrier(
+                        jax.lax.dynamic_slice_in_dim(weights, c * chunk, chunk, axis=2),
+                    )
+                    projection = jnp.transpose(w, (2, 0, 1)).reshape(2 * chunk, -1)
+                    live_terms = (2 * jnp.clip(count - c * chunk, 0, chunk)).astype(jnp.int32)
+                    plane = rows.reshape((2 * chunk, n_q_out, px * R, py * S_cols))
+                    acc = _block_add(acc, plane, projection, live_terms)
+                    return c + 1, acc
+
+                _, out_sub = jax.lax.while_loop(
+                    lambda st: st[0] < n_chunks, _chunk_body, (jnp.zeros((), jnp.int32), a_sub),
+                )
+                return out_sub
+
+            return jax.lax.cond(hi > lo, _do_pass, lambda a: a, cur_sub), None
+
+        sub_acc, _ = jax.lax.scan(_pass_step, sub_acc, row_windows, unroll=1)
+        return sub_acc
+
+    in_shardings = (
+        rep1, rep0,
+        NamedSharding(mesh_xy, GREEN_ROWS_SPEC),
+        NamedSharding(mesh_xy, P(None, None, "y")),
+        rep2, rep2, rep2, rep0,
+    ) + ((rep0,) if node_poly else ()) + (
+        rep2, rep1, tuple(a.sharding for a in arrays),
+    )
+    program = jax.jit(
+        _integrate_direct_subtile,
+        in_shardings=in_shardings,
+        out_shardings=selected_shard,
+    )
+    kernel = _BoundTail(program, (arrays,))
+    _CHI_DIRECT_SUBTILE_2D_KERNEL_CACHE[key] = kernel
+    weakref.finalize(k_unfold_plan, _CHI_DIRECT_SUBTILE_2D_KERNEL_CACHE.pop, key, None)
     return kernel
 
 
@@ -2446,6 +2762,458 @@ def dyson_sym_pair(h, chi_raw, dchi_raw, *, n: int, pref, mm, solve, eye=None):
     return wc, mm(mm(w, pref * dchi_raw), w)
 
 
+def _post_cusolvermp_lu_chunk_room(
+    p,
+    mesh_xy: Mesh,
+    n_ext: int,
+    tile_bytes: int,
+    eff_qc: int,
+    *,
+    keep_v: bool = False,
+    room_key: int | None = None,
+) -> bool:
+    """Shared cuSOLVERMp LU chunk-room negotiation for GN-PPM and Tangential 1-q Dyson."""
+    if p.backend != "cusolvermp":
+        return False
+    from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_query
+    from lxkit import memory as _mem
+    route_for = getattr(p, "route_for", None)
+    if route_for is not None and route_for((eff_qc, n_ext, n_ext), np.complex128) == ROUTE_BATCH_RESHARD:
+        return False
+    _has_donated_lu = False
+    try:
+        from distrib_la import has_target as _dla_has_target
+        _has_donated_lu = bool(
+            _dla_has_target("lorrax_cusolvermp_batched_solve_lu_rm_donated", "CUDA")
+        )
+    except Exception:
+        _has_donated_lu = False
+    rm_scratch = 0 if _has_donated_lu else (2 * tile_bytes)
+    run_state = _mem.run()
+    if run_state:
+        live_free = int(_mem.room(bucketed=False))
+        ctx_b = int(dyson_contexts("CUDA").fixed)
+        if isinstance(run_state, dict):
+            lim = run_state.get("limit")
+            bud = run_state.get("budget")
+        else:
+            lim = getattr(run_state, "limit", None)
+            bud = getattr(run_state, "budget", None)
+        import os as _os
+        try:
+            _dev_stats = jax.local_devices()[0].memory_stats() or {}
+        except Exception:
+            _dev_stats = {}
+        if _dev_stats:
+            _is_bfc = bool(_mem.enforced(_dev_stats))
+        else:
+            _is_bfc = (
+                (_os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default").strip().lower()
+                in ("default", "bfc")
+            )
+        if _is_bfc:
+            unres_ctx = ctx_b
+        else:
+            unres_ctx = (
+                max(0, ctx_b - max(0, int(lim) - int(bud)))
+                if (lim is not None and bud is not None) else 0
+            )
+        avail_room = max(
+            0,
+            live_free - (3 if keep_v else 2) * int(eff_qc) * tile_bytes - rm_scratch - unres_ctx,
+        )
+    elif room_key is not None:
+        avail_room = max(0, int(room_key) - rm_scratch)
+    else:
+        return False
+
+    def _q64(x: int) -> int:
+        return 0 if x < (64 << 20) else (int(x) >> 26) << 26
+
+    from common import collectives as _coll
+    from runtime.aot_memory import agreed_chunk as _agreed_chunk
+    try:
+        avail_room = int(_agreed_chunk(int(avail_room)))
+        hi_cap = _q64(avail_room)
+        p.chunk_room(n_ext, n_ext, hi_cap)
+        q_hi = int(lu_workspace_query(
+            mesh_xy, n_ext, n_ext, np.complex128, hi_cap, p.budget_bytes))
+        q_hi = int(np.max(_coll.all_gather_processes(np.asarray(q_hi, dtype=np.int64))))
+        if q_hi > avail_room and hi_cap > 0:
+            p.chunk_room(n_ext, n_ext, 0)
+            base = int(lu_workspace_query(
+                mesh_xy, n_ext, n_ext, np.complex128, 0, p.budget_bytes))
+            base = int(np.max(_coll.all_gather_processes(np.asarray(base, dtype=np.int64))))
+            cap = _q64(max(0, avail_room - base))
+            if cap != 0:
+                p.chunk_room(n_ext, n_ext, cap)
+        return True
+    except BaseException:
+        p.chunk_room(n_ext, n_ext, None)
+        raise
+
+
+@lru_cache(maxsize=16)
+def _sym_dyson_prep_1q_program(mesh_xy: Mesh, n_ext: int, donate_chi: bool = True):
+    """Build ``(I - X, X)`` with ``X = pref * (H @ chi @ H)`` at 1-q on ``P(None, 'x', 'y')``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @partial(jax.shard_map, mesh=mesh_xy, in_specs=P(None, "x", "y"),
+             out_specs=P(None, "x", "y"), check_vma=False)
+    def _eye_minus(prod):
+        i0 = jax.lax.axis_index("x") * (n_ext // px)
+        j0 = jax.lax.axis_index("y") * (n_ext // py)
+        eye_tile = jnp.equal(
+            i0 + jnp.arange(n_ext // px)[:, None],
+            j0 + jnp.arange(n_ext // py)[None, :],
+        ).astype(prod.dtype)
+        return eye_tile[None, :, :] - prod
+
+    @cuda_lhs_jit(
+        mesh_xy,
+        donate_argnums=(1,) if donate_chi else (),
+        out_shardings=(nat, nat),
+    )
+    def _prep(h_1q, chi_1q, pref_s):
+        hc = panel_matmul(h_1q, chi_1q, mesh=mesh_xy, panel_bytes=panel_cap)
+        x = pref_s * panel_matmul(hc, h_1q, mesh=mesh_xy, panel_bytes=panel_cap)
+        return _eye_minus(x), x
+
+    return _prep
+
+
+@lru_cache(maxsize=16)
+def _sym_dyson_finish_wc_1q_program(mesh_xy: Mesh, n_ext: int):
+    """Compute ``W_c = H @ Y @ H`` at 1-q on ``P(None, 'x', 'y')``, donating ``Y``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @cuda_lhs_jit(
+        mesh_xy,
+        donate_argnums=(1,),
+        out_shardings=nat,
+    )
+    def _finish(h_1q, y_1q):
+        hy = panel_matmul(h_1q, y_1q, mesh=mesh_xy, panel_bytes=panel_cap)
+        return panel_matmul(hy, h_1q, mesh=mesh_xy, panel_bytes=panel_cap)
+
+    return _finish
+
+
+@lru_cache(maxsize=16)
+def _sym_dyson_add_hh_1q_program(mesh_xy: Mesh, n_ext: int, consume_h: bool = False):
+    """Compute ``W = W_c + H @ H`` at 1-q on ``P(None, 'x', 'y')``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @cuda_lhs_jit(
+        mesh_xy,
+        donate_argnums=(0,) if consume_h else (),
+        out_shardings=nat,
+    )
+    def _add_hh(h_1q, wc_1q):
+        return wc_1q + panel_matmul(h_1q, h_1q, mesh=mesh_xy, panel_bytes=panel_cap)
+
+    return _add_hh
+
+
+@lru_cache(maxsize=16)
+def _sym_dyson_slope_1q_program(
+    mesh_xy: Mesh, n_ext: int, donate_w: bool = True, donate_dchi: bool = True,
+):
+    """Compute ``dW_c/ds = W @ (pref * dchi) @ W`` at 1-q on ``P(None, 'x', 'y')``."""
+    from distrib_la import cuda_lhs_jit, panel_matmul
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+    donate = (0,) if donate_w else ((1,) if donate_dchi else ())
+
+    @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=nat)
+    def _slope(w_1q, dchi_1q, pref_s):
+        wd = panel_matmul(w_1q, pref_s * dchi_1q, mesh=mesh_xy, panel_bytes=panel_cap)
+        return panel_matmul(wd, w_1q, mesh=mesh_xy, panel_bytes=panel_cap)
+
+    return _slope
+
+
+def dyson_sym_slope_1q(
+    h_1q,
+    wc_1q,
+    dchi_1q,
+    *,
+    n: int,
+    pref: float,
+    mesh_xy: Mesh,
+    donate_dchi: bool = True,
+    consume_h: bool = False,
+):
+    """1-q symmetric slope ``dW_c/ds = (W_c + H H) (pref dchi) (W_c + H H)`` at ``<= 3M``."""
+    from common import collectives
+
+    n_ext = int(n)
+    rep0 = NamedSharding(mesh_xy, P())
+    pref_d = device_put_process_local_cached(np.complex128(pref), rep0)
+    w_1q = _sym_dyson_add_hh_1q_program(mesh_xy, n_ext, consume_h=bool(consume_h))(h_1q, wc_1q)
+    if consume_h and w_1q is not h_1q:
+        collectives.release_host_spill(h_1q)
+    try:
+        dwc = _sym_dyson_slope_1q_program(
+            mesh_xy, n_ext, donate_w=True, donate_dchi=bool(donate_dchi),
+        )(w_1q, dchi_1q, pref_d)
+    except BaseException:
+        collectives.release_host_spill(w_1q)
+        if donate_dchi:
+            collectives.release_host_spill(dchi_1q)
+        raise
+    if dwc is not w_1q:
+        collectives.release_host_spill(w_1q)
+    if donate_dchi and dwc is not dchi_1q:
+        collectives.release_host_spill(dchi_1q)
+    return dwc
+
+
+def dyson_sym_1q_donated(
+    h_1q,
+    chi_1q,
+    *,
+    n: int,
+    pref: float,
+    mesh_xy: Mesh,
+    dchi_1q=None,
+    dchi_1q_fn=None,
+    backend: str = "auto",
+    batched_route: str = "auto",
+    room: int | None = None,
+    lu_plan=None,
+    donate_chi: bool = True,
+    donate_dchi: bool = True,
+    consume_h: bool = False,
+    post_chunk_room: bool = True,
+):
+    """Donated 1-q symmetric Dyson ``W_c`` (and optional ``dW_c/ds``) sharing cuSOLVERMp LU.
+
+    Peak HBM during LU is ``3M + lu_ws`` on CUDA (``H`` + donated ``(A, B)``;
+    ``dchi_1q_fn`` defers loading ``dchi`` until after ``W_c`` finishes), with
+    safe fallback on ROCm/CPU/native/``batch_reshard`` via ``distrib_la.Plan.batched(..., donate=True)``.
+    """
+    from common import collectives
+    from distrib_la import Plan as _DlaPlan, ROUTE_BATCH_RESHARD, plan as linalg_plan
+
+    n_ext = int(n)
+    if room is None:
+        room_key = None
+    else:
+        r = int(room)
+        room_key = r if r < (1 << 28) else (r >> 28) << 28
+    eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
+    p = (
+        lu_plan if lu_plan is not None else
+        linalg_plan(
+            "solve_lu", mesh_xy, backend=str(backend), n=n_ext,
+            batched_route=eff_route, budget_bytes=room_key,
+        )
+    )
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    posted = (
+        _post_cusolvermp_lu_chunk_room(
+            p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
+        )
+        if post_chunk_room else False
+    )
+    rep0 = NamedSharding(mesh_xy, P())
+    pref_d = device_put_process_local_cached(np.complex128(pref), rep0)
+    need_slope = (dchi_1q is not None) or (dchi_1q_fn is not None)
+    _batched_route_override = (
+        ROUTE_BATCH_RESHARD if (isinstance(p, _DlaPlan) and p.is_native) else None
+    )
+
+    A_c = B_c = Y_c = wc_1q = w_1q = dwc_1q = None
+    try:
+        A_c, B_c = _sym_dyson_prep_1q_program(
+            mesh_xy, n_ext, donate_chi=bool(donate_chi),
+        )(h_1q, chi_1q, pref_d)
+        if donate_chi and A_c is not chi_1q and B_c is not chi_1q:
+            collectives.release_host_spill(chi_1q)
+        if isinstance(p, _DlaPlan):
+            Y_c = p.batched(A_c, B_c, _route=_batched_route_override, donate=True)
+        else:
+            Y_c = p.batched(A_c, B_c)
+        if Y_c is not A_c:
+            collectives.release_host_spill(A_c)
+        if Y_c is not B_c:
+            collectives.release_host_spill(B_c)
+        A_c = B_c = None
+
+        wc_1q = _sym_dyson_finish_wc_1q_program(mesh_xy, n_ext)(h_1q, Y_c)
+        if wc_1q is not Y_c:
+            collectives.release_host_spill(Y_c)
+        Y_c = None
+        if consume_h and not need_slope and wc_1q is not h_1q:
+            collectives.release_host_spill(h_1q)
+        if not need_slope:
+            out = wc_1q
+            if posted and isinstance(out, jax.Array) and not out.is_deleted():
+                jax.block_until_ready(out)
+            return out
+
+        w_1q = _sym_dyson_add_hh_1q_program(
+            mesh_xy, n_ext, consume_h=bool(consume_h),
+        )(h_1q, wc_1q)
+        if consume_h and w_1q is not h_1q:
+            collectives.release_host_spill(h_1q)
+        dchi_cur = dchi_1q_fn() if dchi_1q_fn is not None else dchi_1q
+        dwc_1q = _sym_dyson_slope_1q_program(
+            mesh_xy, n_ext, donate_w=True, donate_dchi=bool(donate_dchi),
+        )(w_1q, dchi_cur, pref_d)
+        if dwc_1q is not w_1q:
+            collectives.release_host_spill(w_1q)
+        w_1q = None
+        if donate_dchi and dwc_1q is not dchi_cur:
+            collectives.release_host_spill(dchi_cur)
+        if posted and isinstance(dwc_1q, jax.Array) and not dwc_1q.is_deleted():
+            jax.block_until_ready(dwc_1q)
+        return wc_1q, dwc_1q
+    except BaseException:
+        for _buf in (A_c, B_c, Y_c, w_1q, dwc_1q):
+            collectives.release_host_spill(_buf)
+        if need_slope:
+            collectives.release_host_spill(wc_1q)
+        raise
+    finally:
+        if posted:
+            p.chunk_room(n_ext, n_ext, None)
+
+
+def dyson_sym_sweep_1q(
+    h_source,
+    chi_1q_fn,
+    *,
+    q_indices,
+    n: int,
+    pref: float,
+    mesh_xy: Mesh,
+    dchi_1q_fn=None,
+    backend: str = "auto",
+    batched_route: str = "auto",
+    room: int | None = None,
+    wfns=None,
+    on_q_solved=None,
+    donate_chi: bool = True,
+    donate_dchi: bool = True,
+    vacate_threshold: float = 0.85,
+    _force_vacate: bool | None = None,
+):
+    """Run a 1-q donated symmetric Dyson sweep over ``q_indices`` with optional ``F``-vacation.
+
+    Negotiates cuSOLVERMp LU chunk room ONCE for the entire sweep and vacates
+    idle ``psi`` faces via :func:`gw.screening.vacate_psi_faces_for_class2`
+    whenever ``F + 3M + lu_ws > 0.85 * budget``.  Returns stacked face arrays
+    ``(wc_all, dwc_all)`` (or ``wc_all`` if ``dchi_1q_fn is None``), or ``None``
+    when ``on_q_solved(pos, q, wc_1q, dwc_1q)`` consumes each 1-q slice directly.
+    """
+    from common import collectives
+    from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_bytes, mesh_platform, plan as linalg_plan
+    from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
+    from .v_source import VSource
+
+    n_ext = int(n)
+    q_list = [int(q) for q in q_indices]
+    v_h = VSource.of(h_source)
+    if room is None:
+        room_key = None
+    else:
+        r = int(room)
+        room_key = r if r < (1 << 28) else (r >> 28) << 28
+    eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
+    p = linalg_plan(
+        "solve_lu", mesh_xy, backend=str(backend), n=n_ext,
+        batched_route=eff_route, budget_bytes=room_key,
+    )
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    f_bytes = psi_face_bytes_per_rank(wfns, mesh_xy) if wfns is not None else 0.0
+    lu_ws_est = (
+        int(lu_workspace_bytes(mesh_xy, n_ext, np.complex128, p.budget_bytes))
+        if p.backend == "cusolvermp" else 0
+    )
+    ctx_b = int(dyson_contexts(str(mesh_platform(mesh_xy))).fixed)
+    est_peak_with_f = float(f_bytes) + 3.0 * float(tile_bytes) + float(lu_ws_est) + float(ctx_b)
+
+    wc_parts: list = []
+    dwc_parts: list = []
+    with vacate_psi_faces_for_class2(
+        wfns, mesh_xy,
+        estimated_peak_with_f=est_peak_with_f,
+        stage_label="tangential 1-q symmetric Dyson",
+        threshold=vacate_threshold,
+        _force=_force_vacate,
+    ):
+        posted = _post_cusolvermp_lu_chunk_room(
+            p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
+        )
+        try:
+            with v_h.open_session(q_list):
+                for pos, q in enumerate(q_list):
+                    h_1q = v_h.read_1q(q, mesh_xy)
+                    owns_h = not v_h.is_resident
+                    chi_1q = chi_1q_fn(pos, q)
+                    dchi_loader = (
+                        None if dchi_1q_fn is None
+                        else (lambda _p=pos, _q=q: dchi_1q_fn(_p, _q))
+                    )
+                    try:
+                        res = dyson_sym_1q_donated(
+                            h_1q, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
+                            dchi_1q_fn=dchi_loader, lu_plan=p,
+                            donate_chi=donate_chi, donate_dchi=donate_dchi,
+                            consume_h=owns_h, post_chunk_room=False,
+                        )
+                    finally:
+                        if owns_h:
+                            collectives.release_host_spill(h_1q)
+                    if on_q_solved is not None:
+                        if dchi_1q_fn is None:
+                            on_q_solved(pos, q, res, None)
+                        else:
+                            on_q_solved(pos, q, res[0], res[1])
+                    else:
+                        if dchi_1q_fn is None:
+                            wc_parts.append(res)
+                        else:
+                            wc_parts.append(res[0])
+                            dwc_parts.append(res[1])
+        finally:
+            if posted:
+                if wc_parts and isinstance(wc_parts[-1], jax.Array) and not wc_parts[-1].is_deleted():
+                    jax.block_until_ready(wc_parts[-1])
+                if dwc_parts and isinstance(dwc_parts[-1], jax.Array) and not dwc_parts[-1].is_deleted():
+                    jax.block_until_ready(dwc_parts[-1])
+                p.chunk_room(n_ext, n_ext, None)
+    if on_q_solved is not None:
+        return None
+    wc_all = wc_parts[0] if len(wc_parts) == 1 else jnp.concatenate(wc_parts, axis=0)
+    if dchi_1q_fn is None:
+        return wc_all
+    dwc_all = dwc_parts[0] if len(dwc_parts) == 1 else jnp.concatenate(dwc_parts, axis=0)
+    return wc_all, dwc_all
+
+
 def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
                   *, contexts: float = 0.0, allocator_room: float | None = None) -> int:
     """Automatic q-chunk width ``c`` in ``[1, stack]`` for distributed-face Dyson.
@@ -2824,93 +3592,9 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         return fn
 
     def _post_dyson_chunk_room(eff_qc: int, *, keep_v: bool = False) -> bool:
-        if p.backend != "cusolvermp":
-            return False
-        from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_query
-        from lxkit import memory as _mem
-        route_for = getattr(p, "route_for", None)
-        if route_for is not None and route_for((eff_qc, n_ext, n_ext), np.complex128) == ROUTE_BATCH_RESHARD:
-            return False
-        # Account for row-major C++ transpose scratch (d_A_col + d_B_col = 2 * tile_bytes)
-        # beside the (A_c, B_c) live tiles and cuSOLVERMp LU workspace; 0 when the donated
-        # in-place CUDA solve_lu handler is available.
-        _has_donated_lu = False
-        try:
-            from distrib_la import has_target as _dla_has_target
-            _has_donated_lu = bool(
-                _dla_has_target("lorrax_cusolvermp_batched_solve_lu_rm_donated", "CUDA")
-            )
-        except Exception:
-            _has_donated_lu = False
-        rm_scratch = 0 if _has_donated_lu else (2 * tile_bytes)
-        run_state = _mem.run()
-        if run_state:
-            live_free = int(_mem.room(bucketed=False))
-            ctx_b = int(dyson_contexts("CUDA").fixed)
-            if isinstance(run_state, dict):
-                lim = run_state.get("limit")
-                bud = run_state.get("budget")
-            else:
-                lim = getattr(run_state, "limit", None)
-                bud = getattr(run_state, "budget", None)
-            import os as _os
-            try:
-                _dev_stats = jax.local_devices()[0].memory_stats() or {}
-            except Exception:
-                _dev_stats = {}
-            if _dev_stats:
-                _is_bfc = bool(_mem.enforced(_dev_stats))
-            else:
-                _is_bfc = (
-                    (_os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default").strip().lower()
-                    in ("default", "bfc")
-                )
-            if _is_bfc:
-                # Under BFC, (lim - bud) lives inside the BFC arena and does not
-                # leave outside headroom for cuSOLVERMp/NCCL contexts.
-                unres_ctx = ctx_b
-            else:
-                unres_ctx = (
-                    max(0, ctx_b - max(0, int(lim) - int(bud)))
-                    if (lim is not None and bud is not None) else 0
-                )
-            avail_room = max(
-                0,
-                live_free - (3 if keep_v else 2) * int(eff_qc) * tile_bytes - rm_scratch - unres_ctx,
-            )
-        elif room_key is not None:
-            avail_room = max(0, int(room_key) - rm_scratch)
-        else:
-            return False
-
-        def _q64(x: int) -> int:
-            return 0 if x < (64 << 20) else (int(x) >> 26) << 26
-
-        from common import collectives as _coll
-        from runtime.aot_memory import agreed_chunk as _agreed_chunk
-        try:
-            # Agree avail_room (min) and lu_workspace_query results (max) across
-            # all processes so every rank takes the exact same branch and posts
-            # the exact same cap (preventing multi-rank NCCL collective deadlock
-            # when rank-local workspace queries differ across the 2D grid).
-            avail_room = int(_agreed_chunk(int(avail_room)))
-            hi_cap = _q64(avail_room)
-            p.chunk_room(n_ext, n_ext, hi_cap)
-            q_hi = int(lu_workspace_query(
-                mesh_xy, n_ext, n_ext, np.complex128, hi_cap, p.budget_bytes))
-            q_hi = int(np.max(_coll.all_gather_processes(np.asarray(q_hi, dtype=np.int64))))
-            if q_hi > avail_room and hi_cap > 0:
-                p.chunk_room(n_ext, n_ext, 0)
-                base = int(lu_workspace_query(
-                    mesh_xy, n_ext, n_ext, np.complex128, 0, p.budget_bytes))
-                base = int(np.max(_coll.all_gather_processes(np.asarray(base, dtype=np.int64))))
-                cap = _q64(max(0, avail_room - base))
-                if cap != 0:
-                    p.chunk_room(n_ext, n_ext, cap)
-            return True
-        except BaseException:
-            p.chunk_room(n_ext, n_ext, None)
-            raise
+        return _post_cusolvermp_lu_chunk_room(
+            p, mesh_xy, n_ext, tile_bytes, eff_qc, keep_v=keep_v, room_key=room_key,
+        )
 
     def _solve_dist(V_flat, chi_flat, pref: jax.Array, *,
                     v_slice_fn=None, on_q_solved=None,
@@ -3075,22 +3759,26 @@ def compute_response_moments(wfns, meta, config, *, mesh_xy, sym, bank_io):
                                bank_io=bank_io)
 
 
-def response_coulomb_powers(meta, config, *, mesh_xy, bank_io, q_span):
+def response_coulomb_powers(
+    meta, config, *, mesh_xy, bank_io, q_span,
+    need_sqrt: bool = True, need_inv: bool = True,
+):
     """Read one authenticated parent batch and return H, H_pinv, receipt.
 
     H=V^1/2 and H_pinv=V^-1/2 on the numerical PSD support (zero outside).
     Both outputs are packed complex128 ``[b,mu_p,mu_p]`` face arrays at
-    ``P(None,'x','y')``. The response owner caches these roots for reuse by
-    the bank and constructor. The driver releases that cache after its last
-    screening use; callers holding an output retain their own reference.
-    The receipt binds the Coulomb hash and ranks.
+    ``P(None,'x','y')`` (or ``None`` for a root explicitly disabled via
+    ``need_sqrt=False`` / ``need_inv=False`` on staged roots).
     """
     from .response_bank import (_bank_execution, _coulomb_batch, _receipt,
                                 authenticate_coulomb)
     authenticate_coulomb(bank_io, bank_io["coulomb"]["q_irr_full_idx"])
     receipt = _receipt("coulomb", {}, bank_io)
     execute = _bank_execution(meta, mesh_xy, receipt, config)
-    h, hi, ranks = _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute)
+    h, hi, ranks = _coulomb_batch(
+        meta, config, bank_io, mesh_xy, q_span, execute,
+        need_sqrt=bool(need_sqrt), need_inv=bool(need_inv),
+    )
     receipt.update(support_ranks=ranks, completion=True)
     return h, hi, receipt
 
@@ -3671,9 +4359,14 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                         budget_bytes=b_cur, F_bytes=f_est, live_room_bytes=room_cur,
                     )
     if chi_plan is not None:
-        from common.collectives import allocate_q_host_spill, write_q_host_subtile
+        from common.collectives import (
+            allocate_q_host_spill,
+            is_disk_spill,
+            release_host_spill,
+            write_q_host_subtile,
+        )
         from .production_report import log_stage_row
-        from .subtile_stream import gather_col_slab_program, gather_row_slab_program
+        from .subtile_stream import run_chi_subtile_2d_axis
 
         n_q_out = nk if selected_q is None else len(tuple(selected_q))
         if not compile_only:
@@ -3685,42 +4378,23 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             )
         nk_in, nb_full, n_rmu, ns = (int(v) for v in face_shape)
         _in_layout = getattr(wfns, "layout", "face")
-        col_gather = gather_col_slab_program(
-            mesh_xy, chi_plan.S_cols, ns, has_proj=False, input_layout=_in_layout)
-        row_gather = gather_row_slab_program(
-            mesh_xy, chi_plan.S_rows, ns, has_proj=False, input_layout=_in_layout)
         sub_kern = _get_chi_minimax_kernel_subtile_2d(
             mesh_xy, kgrid, nk, int(n_out), bool(complex_contour), face_shape,
             k_unfold_plan=k_unfold_plan, plan_2d=chi_plan,
             real_times=bool(real_times), selected_q=selected_q, q_neg_idx=q_neg_idx)
-        rep0 = NamedSharding(mesh_xy, P())
-        rep1 = NamedSharding(mesh_xy, P(None))
-        rep2 = NamedSharding(mesh_xy, P(None, None))
         psi_mun, psi_nmu = args[1], args[2]
         if compile_only:
-            cs0 = device_put_process_local_cached(np.int32(chi_plan.col_starts[0]), rep0)
-            rs0 = device_put_process_local_cached(np.int32(chi_plan.row_starts[0]), rep0)
-            col_c = col_gather.lower(psi_nmu, cs0).compile()
-            row_c = row_gather.lower(psi_mun, rs0).compile()
-            out_c_abs = jax.ShapeDtypeStruct(
-                col_c.out_info.shape, col_c.out_info.dtype,
-                sharding=NamedSharding(mesh_xy, P(None, None, "y")))
-            out_r_abs = jax.ShapeDtypeStruct(
-                row_c.out_info.shape, row_c.out_info.dtype,
-                sharding=NamedSharding(mesh_xy, P(None, "x", None, None)))
-            rw0 = device_put_process_local(chi_plan.row_windows[0], rep2)
-            clo0, chi0_c = chi_plan.col_spans[0]
-            cspec0 = device_put_process_local(
-                np.asarray([chi_plan.col_starts[0], clo0, chi0_c], dtype=np.int32), rep1)
-            try:
-                sub_kern.lower(args[0], out_r_abs, out_c_abs, *args[3:], rw0, cspec0).compile()
-            finally:
-                for _tmp in (rw0, cspec0):
-                    if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
-                        _tmp.delete()
+            run_chi_subtile_2d_axis(
+                psi_mun, psi_nmu, chi_plan,
+                mesh_xy=mesh_xy, ns=ns,
+                on_tile_fn=None,
+                input_layout=_in_layout,
+                compile_only=True,
+                on_compile_only_fn=lambda out_r_abs, out_c_abs, rw0, cspec0: (
+                    sub_kern.lower(args[0], out_r_abs, out_c_abs, *args[3:], rw0, cspec0).compile()
+                ),
+            )
             return None
-
-        from common.collectives import release_host_spill
 
         nat = NamedSharding(mesh_xy, P(None, "x", "y"))
         hosts: list = []
@@ -3746,56 +4420,36 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                     mesh_xy, chi_plan.S_rows, chi_plan.S_cols,
                 )
 
-            for c_idx in range(chi_plan.n_col_slabs):
-                cs = int(chi_plan.col_starts[c_idx])
-                clo, chi_c = (int(v) for v in chi_plan.col_spans[c_idx])
-                cs_d = device_put_process_local_cached(np.int32(cs), rep0)
-                clo_d = device_put_process_local_cached(np.int32(clo), rep0)
-                chi_d = device_put_process_local_cached(np.int32(chi_c), rep0)
-                cspec_d = None
-                psi_right_c = None
+            def _on_minimax_tile(
+                _c_idx, _b_idx, psi_left_b, psi_right_c, rw_d, cspec_d,
+                *, rs, rlo, rhi, cs, clo, chi_c, rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d,
+            ):
+                sub_out = None
                 try:
-                    cspec_d = device_put_process_local(
-                        np.asarray([cs, clo, chi_c], dtype=np.int32), rep1)
-                    psi_right_c = col_gather(psi_nmu, cs_d)
-                    for b_idx in range(chi_plan.n_row_slabs):
-                        rs = int(chi_plan.row_starts[b_idx])
-                        rlo, rhi = (int(v) for v in chi_plan.row_spans[b_idx])
-                        rs_d = device_put_process_local_cached(np.int32(rs), rep0)
-                        rlo_d = device_put_process_local_cached(np.int32(rlo), rep0)
-                        rhi_d = device_put_process_local_cached(np.int32(rhi), rep0)
-                        rw_d = None
-                        psi_left_b = None
-                        sub_out = None
-                        try:
-                            rw_d = device_put_process_local(chi_plan.row_windows[b_idx], rep2)
-                            psi_left_b = row_gather(psi_mun, rs_d)
-                            sub_out = sub_kern(args[0], psi_left_b, psi_right_c, *args[3:], rw_d, cspec_d)
-                            sub_planes = (sub_out,) if int(n_out) == 1 else sub_out
-                            if return_host_spill:
-                                for o in range(int(n_out)):
-                                    write_q_host_subtile(
-                                        hosts[o], sub_planes[o], rs, rlo, rhi, cs, clo, chi_c, delete=True)
-                            else:
-                                for o in range(int(n_out)):
-                                    accs[o] = upd_res(
-                                        accs[o], sub_planes[o], rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d)
-                                jax.block_until_ready(accs)
-                        finally:
-                            for leaf in jax.tree.leaves(sub_out):
-                                if isinstance(leaf, jax.Array) and not leaf.is_deleted():
-                                    leaf.delete()
-                            if isinstance(psi_left_b, jax.Array) and not psi_left_b.is_deleted():
-                                psi_left_b.delete()
-                            if isinstance(rw_d, jax.Array) and not rw_d.is_deleted():
-                                rw_d.delete()
-                        del sub_out, psi_left_b, rw_d
+                    sub_out = sub_kern(args[0], psi_left_b, psi_right_c, *args[3:], rw_d, cspec_d)
+                    sub_planes = (sub_out,) if int(n_out) == 1 else sub_out
+                    if return_host_spill:
+                        for o in range(int(n_out)):
+                            write_q_host_subtile(
+                                hosts[o], sub_planes[o], rs, rlo, rhi, cs, clo, chi_c, delete=True,
+                            )
+                    else:
+                        for o in range(int(n_out)):
+                            accs[o] = upd_res(
+                                accs[o], sub_planes[o], rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d,
+                            )
+                        jax.block_until_ready(accs)
                 finally:
-                    if isinstance(psi_right_c, jax.Array) and not psi_right_c.is_deleted():
-                        psi_right_c.delete()
-                    if isinstance(cspec_d, jax.Array) and not cspec_d.is_deleted():
-                        cspec_d.delete()
-                del psi_right_c, cspec_d
+                    for leaf in jax.tree.leaves(sub_out):
+                        if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+                            leaf.delete()
+
+            run_chi_subtile_2d_axis(
+                psi_mun, psi_nmu, chi_plan,
+                mesh_xy=mesh_xy, ns=ns,
+                on_tile_fn=_on_minimax_tile,
+                input_layout=_in_layout,
+            )
         except BaseException:
             for h in owned_hosts:
                 release_host_spill(h)
@@ -3807,7 +4461,6 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             accs.clear()
             raise
         if return_host_spill:
-            from common.collectives import is_disk_spill
             for h in hosts:
                 if is_disk_spill(h):
                     h.flush(agree=True)
