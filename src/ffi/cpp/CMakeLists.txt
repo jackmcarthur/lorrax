@@ -514,6 +514,7 @@ set(LORRAX_FFI_SOURCES
     cusolvermp/batched_potrf_ffi.cc
     cusolvermp/batched_potrs_ffi.cc
     cusolvermp/batched_solve_lu_ffi.cc
+    cusolvermp/transpose_inplace.cu
 )
 if(LORRAX_CUFFT_ON)
     # Isolated compile target for the NVIDIA k-convolution family on

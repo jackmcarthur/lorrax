@@ -261,14 +261,41 @@ wrapper rejects p != q up front.
 
 _EIGH_TARGET = "lorrax_cusolvermp_eigh"
 _BATCHED_EIGH_TARGET = "lorrax_cusolvermp_batched_eigh"
+_BATCHED_EIGH_DONATED_TARGET = "lorrax_cusolvermp_batched_eigh_donated"
 _POTRF_TARGET = "lorrax_cusolvermp_batched_potrf"
 _POTRS_TARGET = "lorrax_cusolvermp_batched_potrs"
 _SOLVE_LU_TARGET = "lorrax_cusolvermp_batched_solve_lu_factors"
 _SOLVE_LU_RM_TARGET = "lorrax_cusolvermp_batched_solve_lu_rm"
+_SOLVE_LU_RM_DONATED_TARGET = "lorrax_cusolvermp_batched_solve_lu_rm_donated"
 
 # jit(shard_map(...)) cache per signature: eager shard_map re-traces per
 # call; wrapping in jax.jit once amortises it.
 _JIT_CACHE: dict = {}
+_OPTIONAL_TARGETS_REGISTERED: set[tuple[str | None, str]] = set()
+
+
+def _has_optional_target(target_name: str, cpp_symbol: str) -> bool:
+    """True when optional ABI-15 CUDA target ``target_name`` is available."""
+    if loader.has_target(target_name, "CUDA"):
+        return True
+    lib_path = loader.loaded_lib_path("CUDA")
+    if lib_path is not None and (lib_path, target_name) in _OPTIONAL_TARGETS_REGISTERED:
+        return True
+    try:
+        lib = loader.get_lib("CUDA")
+    except Exception:                                          # noqa: BLE001
+        return False
+    fn = getattr(lib, cpp_symbol, None)
+    if fn is None:
+        return False
+    try:
+        jax.ffi.register_ffi_target(
+            target_name, jax.ffi.pycapsule(fn), platform="CUDA")
+    except Exception as exc:                                   # noqa: BLE001
+        if "already registered" not in str(exc).lower():
+            return False
+    _OPTIONAL_TARGETS_REGISTERED.add((loader.loaded_lib_path("CUDA"), target_name))
+    return True
 
 
 #: The package's ONE mesh cache key (:func:`distrib_la.mesh_key`).
@@ -636,6 +663,7 @@ def distributed_eigh(
     block: int | None = None,
     side: int | None = None,
     _columns: bool = False,
+    donate: bool = False,
 ) -> Tuple[jax.Array, jax.Array]:
     """Distributed Hermitian eigendecomposition via cuSOLVERMp.
 
@@ -685,7 +713,7 @@ def distributed_eigh(
     if loader.has_target(_BATCHED_EIGH_TARGET, "CUDA"):
         W, Q = batched_distributed_eigh(
             A[None], mesh=mesh, compute_evecs=compute_evecs,
-            block=block, side=side, _columns=_columns,
+            block=block, side=side, _columns=_columns, donate=donate,
         )
         return W[0], Q[0]
 
@@ -759,16 +787,22 @@ def batched_distributed_eigh(
     block: int | None = None,
     side: int | None = None,
     _columns: bool = False,
+    donate: bool = False,
 ) -> Tuple[jax.Array, jax.Array]:
     """Batched distributed Hermitian eigendecomposition via cuSOLVERMp.
 
     Runs the entire ``(Nq, N, N)`` stack in ONE ``shard_map`` and ONE FFI call
     with async device ``infos[nq]`` (zero ``cudaStreamSynchronize``).  Failed
-    slices (``info != 0`` on any rank, positive or negative) are agreed via
-    ``jax.lax.pmax(jnp.abs(infos), ("x", "y"))`` and NaN-poisoned in ``W``,
-    automatically tripping ``_checked_eigh`` retry / ``GATE distrib_la_result_check``.
-    Falls back to ``lax.scan`` over :func:`distributed_eigh` on older libraries
-    lacking ``lorrax_cusolvermp_batched_eigh``.
+    slices (``info != 0`` on any rank, positive or negative, including
+    ``INT32_MIN``) are agreed via ``jax.lax.pmax((infos != 0).astype(int32),
+    ("x", "y"))`` and NaN-poisoned in BOTH ``W`` and ``Q``, automatically
+    tripping ``_checked_eigh`` retry / ``GATE distrib_la_result_check``.
+    When ``donate=True`` and the CUDA library exports
+    ``CusolverMpBatchedEighDonatedFfi``, ``A`` is donated and transposed
+    in-place (eliminating ``d_A_col`` scratch and letting XLA recycle ``A``'s
+    buffer for ``Q``, saving ``2*M`` GPU HBM).  Falls back to ``lax.scan``
+    over :func:`distributed_eigh` on older libraries lacking
+    ``lorrax_cusolvermp_batched_eigh``.
     """
     p, q, n = _validate_eigh_args(
         A, mesh, ndim=3, compute_evecs=compute_evecs, who="batched_distributed_eigh")
@@ -788,10 +822,17 @@ def batched_distributed_eigh(
     side, mb = _resolve_eigh_block(n, p, side, block, "batched_distributed_eigh")
     nb = mb
 
-    key = ("batched_eigh", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
-           bool(compute_evecs), bool(_columns), int(ctx_key))
-    jit_eigh = _JIT_CACHE.get(key)
-    if jit_eigh is None:
+    use_donated = bool(donate) and _has_optional_target(
+        _BATCHED_EIGH_DONATED_TARGET, "CusolverMpBatchedEighDonatedFfi")
+    transpose_q_in_ffi = use_donated and bool(_columns) and (mb == side // p)
+    is_traced = isinstance(A, jax.core.Tracer)
+    staged_pad = use_donated and (side != n) and not is_traced
+
+    base_key = ("batched_eigh", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
+                bool(compute_evecs), bool(_columns), int(ctx_key))
+    key = base_key if not use_donated else (*base_key, "donated", staged_pad)
+    cached = _JIT_CACHE.get(key)
+    if cached is None:
         W_local = jax.ShapeDtypeStruct((nq, side), jnp.float64)
         Q_local = jax.ShapeDtypeStruct((nq, side // p, side // q), A.dtype)
         infos_local = jax.ShapeDtypeStruct((nq,), jnp.int32)
@@ -806,18 +847,31 @@ def batched_distributed_eigh(
                  out_specs=(P(), P(None, "x", "y")),
                  check_vma=False)
         def _call(local_A):
-            # Handler transposes one (llda, llda) tile per q into scratch (A stays read-only).
-            W, Q, infos = jax.ffi.ffi_call(
-                _BATCHED_EIGH_TARGET, (W_local, Q_local, infos_local),
-            )(local_A, **attrs)
-            # Zero-sync collective info check covering both info > 0 and info < 0.
-            bad = jax.lax.pmax(jnp.abs(infos), ("x", "y")) != 0
+            if use_donated:
+                # Donated A aliases Ret 3 (discarded, strictly distinct from Q):
+                # handler transposes A in-place (zero d_A_col scratch) and XLA
+                # recycles A's buffer for post-processed Q.
+                W, Q, infos, _destroyed = jax.ffi.ffi_call(
+                    _BATCHED_EIGH_DONATED_TARGET,
+                    (W_local, Q_local, infos_local, Q_local),
+                    input_output_aliases={0: 3},
+                )(local_A, **attrs, transpose_q=transpose_q_in_ffi)
+            else:
+                # Handler transposes one (llda, llda) tile per q into scratch (A stays read-only).
+                W, Q, infos = jax.ffi.ffi_call(
+                    _BATCHED_EIGH_TARGET, (W_local, Q_local, infos_local),
+                )(local_A, **attrs)
+            # Zero-sync collective info check immune to INT32_MIN abs() overflow;
+            # poison BOTH W and Q when any rank reports info != 0.
+            bad = jax.lax.pmax((infos != 0).astype(jnp.int32), ("x", "y")) != 0
             W = jnp.where(bad[:, None], jnp.nan, W)
+            q_nan = jnp.asarray(jnp.nan, dtype=Q.dtype)
+
             def _postprocess_slice(q_tile):
                 if mb != side // p:
                     q_tile = cyclic_to_block(q_tile, n=side, p=p, mb=mb, axis="y")
                 if _columns:
-                    return jnp.swapaxes(q_tile, -1, -2)
+                    return q_tile if transpose_q_in_ffi else jnp.swapaxes(q_tile, -1, -2)
                 q_tile = jnp.conj(q_tile)
                 if p > 1:
                     q_tile = jax.lax.ppermute(q_tile, ("x", "y"), perm=across)
@@ -826,11 +880,11 @@ def batched_distributed_eigh(
             # Convert one q slice at a time in-place so cyclic->block and transpose/ppermute
             # use O(1 * tile) scratch instead of O(nq * tile) across the whole batch.
             if nq == 1:
-                Q = _postprocess_slice(Q[0])[None]
+                Q = jnp.where(bad[:, None, None], q_nan, _postprocess_slice(Q[0])[None])
             else:
                 def _step(q_buf, qi):
                     sl = jax.lax.dynamic_index_in_dim(q_buf, qi, axis=0, keepdims=False)
-                    out = _postprocess_slice(sl)
+                    out = jnp.where(bad[qi], q_nan, _postprocess_slice(sl))
                     return jax.lax.dynamic_update_slice_in_dim(q_buf, out[None], qi, axis=0), None
 
                 Q, _ = jax.lax.scan(_step, Q, jnp.arange(nq, dtype=jnp.int32), unroll=1)
@@ -838,20 +892,46 @@ def batched_distributed_eigh(
 
         face = NamedSharding(mesh, P(None, "x", "y"))
 
-        def _padded(a):
-            whole = jax.lax.with_sharding_constraint(
-                jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
-            W, Q = _call(whole)
-            if _columns:
-                W, Q = W[:, side - n:], Q[:, :n, side - n:]
-            else:
-                W, Q = W[:, side - n:], Q[:, side - n:, :n]
-            return W, jax.lax.with_sharding_constraint(Q, face)
+        if staged_pad:
+            def _pad_only(a):
+                return jax.lax.with_sharding_constraint(
+                    jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
 
-        jit_eigh = jax.jit(_call if side == n else _padded)
-        _JIT_CACHE[key] = jit_eigh
+            def _unpad_only(W, Q):
+                if _columns:
+                    W, Q = W[:, side - n:], Q[:, :n, side - n:]
+                else:
+                    W, Q = W[:, side - n:], Q[:, side - n:, :n]
+                return W, jax.lax.with_sharding_constraint(Q, face)
 
-    return jit_eigh(A)
+            cached = (
+                jax.jit(_pad_only, donate_argnums=(0,)),
+                jax.jit(_call, donate_argnums=(0,)),
+                jax.jit(_unpad_only, donate_argnums=(1,)),
+            )
+        else:
+            def _padded(a):
+                whole = jax.lax.with_sharding_constraint(
+                    jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
+                W, Q = _call(whole)
+                if _columns:
+                    W, Q = W[:, side - n:], Q[:, :n, side - n:]
+                else:
+                    W, Q = W[:, side - n:], Q[:, side - n:, :n]
+                return W, jax.lax.with_sharding_constraint(Q, face)
+
+            cached = jax.jit(
+                _call if side == n else _padded,
+                donate_argnums=(0,) if use_donated else (),
+            )
+        _JIT_CACHE[key] = cached
+
+    if staged_pad:
+        jit_pad, jit_call, jit_unpad = cached
+        whole = jit_pad(A)
+        W, Q = jit_call(whole)
+        return jit_unpad(W, Q)
+    return cached(A)
 
 
 # =========================================================================
@@ -1271,6 +1351,7 @@ def batched_distributed_solve_lu(
     *,
     mesh: Mesh,
     one_tile: bool | None = None,
+    donate: bool = False,
 ) -> jax.Array:
     """Solve ``A[q] X[q] = B[q]`` via per-q cuSOLVERMp ``getrf`` + ``getrs``.
 
@@ -1289,8 +1370,11 @@ def batched_distributed_solve_lu(
     :func:`distrib_la.factor` / :func:`distrib_la.solve` token surface.
 
     Input sharding: both ``A`` and ``B`` in ``P(None, 'x', 'y')``.  Output
-    has the same shape and sharding as ``B``.  ``A`` is donated — XLA may
-    reuse its buffer for the LU factors (which we then discard).
+    has the same shape and sharding as ``B``.  When ``donate=False`` (safe
+    default), both ``A`` and ``B`` remain valid after the call.  When
+    ``donate=True`` and ``CusolverMpBatchedSolveLuRowMajorDonatedFfi`` is
+    exported, both ``A`` and ``B`` are donated and square local tiles transpose
+    in-place with zero C++ tile scratch and zero XLA copies (``-2*M`` GPU HBM).
 
     ``one_tile``: :func:`lu_one_tile` in the plan's room (``Plan`` passes it, so the
     program caches key on the decision, never the room); None decides it in the 2 GiB
@@ -1331,20 +1415,95 @@ def batched_distributed_solve_lu(
     cols, nb_b = rhs_layout(nrhs, Py, mb_a != side // Px)
     mb_b = mb_a
 
-    use_rm = nq >= 1 and loader.has_target(_SOLVE_LU_RM_TARGET, "CUDA")
-    key = ("solve_lu", _mesh_key(mesh), A.dtype,
-           nq, n, side, nrhs, cols, mb_a, nb_a, mb_b, nb_b, int(ctx_key), use_rm)
-    jit_solve = _JIT_CACHE.get(key)
-    if jit_solve is None:
+    use_rm_donated = bool(donate) and nq >= 1 and _has_optional_target(
+        _SOLVE_LU_RM_DONATED_TARGET, "CusolverMpBatchedSolveLuRowMajorDonatedFfi")
+    use_rm = nq >= 1 and (use_rm_donated or loader.has_target(_SOLVE_LU_RM_TARGET, "CUDA"))
+    live = (n // Px, nrhs // Py)
+    padded_shape = (side // Px, cols // Py)
+    needs_pad = (live != padded_shape) or (n != side)
+    is_traced = isinstance(A, jax.core.Tracer) or isinstance(B, jax.core.Tracer)
+    staged_pad = use_rm_donated and needs_pad and not is_traced
+
+    base_key = ("solve_lu", _mesh_key(mesh), A.dtype,
+                nq, n, side, nrhs, cols, mb_a, nb_a, mb_b, nb_b, int(ctx_key), use_rm)
+    key = base_key if not donate else (*base_key, "donate", use_rm_donated, is_traced)
+    cached = _JIT_CACHE.get(key)
+    if cached is None:
         _announce_lu("solve_lu", mesh, nq, n, side, nrhs, mb_a, nb_a, mb_b, nb_b, cols)
         attrs = dict(nq=nq, n=side, nrhs=cols,
                      mb_a=mb_a, nb_a=nb_a, mb_b=mb_b, nb_b=nb_b,
                      ctx_key=int(ctx_key))
-        live = (n // Px, nrhs // Py)
 
-        if use_rm:
-            # Per-q in-place transpose inside C++ (reusing ONE tile per q instead of
-            # materializing full-batch A_T/B_T/X_T copies in XLA): cuts Dyson peak HBM.
+        if use_rm_donated:
+            A_local = jax.ShapeDtypeStruct((nq, side // Px, side // Py), A.dtype)
+            X_local = jax.ShapeDtypeStruct((nq, side // Px, cols // Py), B.dtype)
+
+            if is_traced:
+                @partial(shard_map, mesh=mesh,
+                         in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                         out_specs=P(None, "x", "y"),
+                         check_vma=False)
+                def _solve_rm_donated_traced(local_A, local_B):
+                    local_A_p = _pad_tile(local_A, side // Px, side // Py, eye=True)
+                    local_B_p = _pad_tile(local_B, side // Px, cols // Py, eye=False)
+                    X, _a_dead = jax.ffi.ffi_call(
+                        _SOLVE_LU_RM_DONATED_TARGET, (X_local, A_local),
+                        input_output_aliases={0: 1, 1: 0},
+                    )(local_A_p, local_B_p, **attrs)
+                    if live == padded_shape:
+                        return X
+                    return X[:, :live[0], :live[1]]
+
+                cached = jax.jit(_solve_rm_donated_traced, donate_argnums=(0, 1))
+            else:
+                # Returning (A_dead, X) aligns XLA's input_output_alias {0:0, 1:1}
+                # with ffi_call's {0:1, 1:0} so XLA emits ZERO copies and 0 temp;
+                # the eager wrapper immediately calls A_dead.delete().
+                @partial(shard_map, mesh=mesh,
+                         in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                         out_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                         check_vma=False)
+                def _solve_rm_donated_core(local_A, local_B):
+                    X, A_dead = jax.ffi.ffi_call(
+                        _SOLVE_LU_RM_DONATED_TARGET, (X_local, A_local),
+                        input_output_aliases={0: 1, 1: 0},
+                    )(local_A, local_B, **attrs)
+                    return A_dead, X
+
+                jit_core = jax.jit(_solve_rm_donated_core, donate_argnums=(0, 1))
+                if staged_pad:
+                    @partial(shard_map, mesh=mesh,
+                             in_specs=P(None, "x", "y"),
+                             out_specs=P(None, "x", "y"),
+                             check_vma=False)
+                    def _pad_a(local_A):
+                        return _pad_tile(local_A, side // Px, side // Py, eye=True)
+
+                    @partial(shard_map, mesh=mesh,
+                             in_specs=P(None, "x", "y"),
+                             out_specs=P(None, "x", "y"),
+                             check_vma=False)
+                    def _pad_b(local_B):
+                        return _pad_tile(local_B, side // Px, cols // Py, eye=False)
+
+                    @partial(shard_map, mesh=mesh,
+                             in_specs=P(None, "x", "y"),
+                             out_specs=P(None, "x", "y"),
+                             check_vma=False)
+                    def _unpad_x(local_X):
+                        return local_X[:, :live[0], :live[1]]
+
+                    cached = (
+                        jax.jit(_pad_a, donate_argnums=(0,)) if n != side else None,
+                        jax.jit(_pad_b, donate_argnums=(0,)) if live != padded_shape else None,
+                        jit_core,
+                        jax.jit(_unpad_x, donate_argnums=(0,)) if live != padded_shape else None,
+                    )
+                else:
+                    cached = jit_core
+        elif use_rm:
+            # Per-q row-major C++ solve: square B transposes in-place in X_out,
+            # while non-donated A stays read-only via one reusable d_A_col scratch tile.
             X_local = jax.ShapeDtypeStruct((nq, side // Px, cols // Py), B.dtype)
 
             @partial(shard_map, mesh=mesh,
@@ -1358,11 +1517,11 @@ def batched_distributed_solve_lu(
                     _SOLVE_LU_RM_TARGET, X_local,
                     input_output_aliases={1: 0},
                 )(local_A_p, local_B_p, **attrs)
-                if live == (side // Px, cols // Py):
+                if live == padded_shape:
                     return X
                 return X[:, :live[0], :live[1]]
 
-            jit_solve = jax.jit(_solve_rm, donate_argnums=(1,))
+            cached = jax.jit(_solve_rm, donate_argnums=(1,) if donate else ())
         else:
             X_local_T = jax.ShapeDtypeStruct((nq, cols // Py, side // Px), B.dtype)
             LU_local_T = jax.ShapeDtypeStruct((nq, side // Py, side // Px), A.dtype)
@@ -1388,7 +1547,22 @@ def batched_distributed_solve_lu(
                 )(local_A_T, local_B_T, **attrs)
                 return jnp.transpose(X_T, (0, 2, 1))[:, :live[0], :live[1]]
 
-            jit_solve = jax.jit(_solve, donate_argnums=(0, 1))
-        _JIT_CACHE[key] = jit_solve
+            cached = jax.jit(_solve, donate_argnums=(0, 1) if donate else ())
+        _JIT_CACHE[key] = cached
 
-    return jit_solve(A, B)
+    if use_rm_donated and not is_traced:
+        if staged_pad:
+            jit_pad_a, jit_pad_b, jit_core, jit_unpad_x = cached
+            if jit_pad_a is not None:
+                A = jit_pad_a(A)
+            if jit_pad_b is not None:
+                B = jit_pad_b(B)
+            a_dead, X = jit_core(A, B)
+            if not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
+                a_dead.delete()
+            return jit_unpad_x(X) if jit_unpad_x is not None else X
+        a_dead, X = cached(A, B)
+        if not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
+            a_dead.delete()
+        return X
+    return cached(A, B)
