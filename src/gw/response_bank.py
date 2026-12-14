@@ -1767,21 +1767,30 @@ def operator_digest(values, mesh_xy, *, cache=True):
     hit = _OPERATOR_DIGESTS.get(id(values)) if cache else None
     if hit is not None and hit[0] is values:
         return hit[1]
-    from .v_source import VSource, is_v_source
-    from common import collectives as _coll
-    if is_v_source(values) or _coll.is_host_spill(values) or hasattr(values, "read_q"):
-        v_src = VSource.of(values)
-        if not v_src.is_resident:
-            eff_mesh = mesh_xy
-            if eff_mesh is None and v_src.sharding is not None:
-                eff_mesh = getattr(v_src.sharding, "mesh", None)
-            if eff_mesh is None:
-                raise ValueError("operator_digest: mesh_xy is required for a non-resident VSource")
-            digest = v_src.digest(eff_mesh)
-            if cache:
-                _OPERATOR_DIGESTS[id(values)] = (values, digest)
-            return digest
-        values_arr = v_src.source
+    if not isinstance(values, np.ndarray) and (
+            hasattr(values, "read_1q") or hasattr(values, "read_q")
+            or hasattr(values, "materialize_q_host_spill")
+            or hasattr(values, "_host_shards")
+            or type(values).__name__ in (
+                "VSource", "QHostSpill", "HostSpill", "QDiskSpill", "DiskVStaticSource",
+            )):
+        from gw.v_source import VSource, is_v_source
+        from common import collectives as _coll
+        if is_v_source(values) or _coll.is_host_spill(values) or hasattr(values, "read_q"):
+            v_src = VSource.of(values)
+            if not v_src.is_resident:
+                eff_mesh = mesh_xy
+                if eff_mesh is None and v_src.sharding is not None:
+                    eff_mesh = getattr(v_src.sharding, "mesh", None)
+                if eff_mesh is None:
+                    raise ValueError("operator_digest: mesh_xy is required for a non-resident VSource")
+                digest = v_src.digest(eff_mesh)
+                if cache:
+                    _OPERATOR_DIGESTS[id(values)] = (values, digest)
+                return digest
+            values_arr = v_src.source
+        else:
+            values_arr = values
     else:
         values_arr = values
     mesh = values_arr.sharding.mesh if mesh_xy is None else mesh_xy

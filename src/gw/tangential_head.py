@@ -63,7 +63,6 @@ from functools import lru_cache, partial
 
 
 import jax
-import time
 import jax.numpy as jnp
 import dataclasses
 
@@ -592,7 +591,8 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             del b, poles, counts, factored_s_by_idx
             if args is not None:
                 del args, evaluate_compiled
-    _t_head0 = time.perf_counter()
+    import time as _time
+    _t_head0 = _time.perf_counter()
     if terms:
         rows = [t for t in terms if isinstance(t, dict)]
         with timing.section("head.cell_average", announce=True,
@@ -670,7 +670,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
         from common.production_report import emit_milestone
         emit_milestone(
             "Computed q -> 0 head-wing corrections",
-            elapsed_s=time.perf_counter() - _t_head0,
+            elapsed_s=_time.perf_counter() - _t_head0,
             details=_head_details,
         )
     head.update(identity=handle["identity"], body_digest=handle["digest"], completion=True)
