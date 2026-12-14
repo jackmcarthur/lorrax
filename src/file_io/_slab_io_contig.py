@@ -2719,6 +2719,9 @@ def _qspill_write_slot_worker(
         )
 
 
+_QSPILL_RMW_STRIP_BYTES = 64 * 1024 * 1024  # 64 MiB contiguous strip cap for scattered/box RMW
+
+
 def _qspill_write_box_worker(
     fd: int,
     base_off: int,
@@ -2742,6 +2745,23 @@ def _qspill_write_box_worker(
     row_stride = int(nc_tot) * int(itemsize)
     col_off = int(c0) * int(itemsize)
     row_bytes = w * int(itemsize)
+    # Coalesce many small per-row pwrites (< 1 MiB/row across > 16 rows) into <= 64 MiB
+    # contiguous row-strip read-modify-writes (safe: QDiskSpill write executor is FIFO max_workers=1
+    # and the file is pre-truncated to full size on open / reset_for_reuse).
+    if h > 16 and row_bytes < 1024 * 1024 and row_stride <= _QSPILL_RMW_STRIP_BYTES:
+        s_rows = max(1, min(h, _QSPILL_RMW_STRIP_BYTES // max(1, row_stride)))
+        buf = np.empty((s_rows, int(nc_tot)), dtype=arr_2d.dtype, order="C")
+        c0_i = int(c0)
+        c1_i = c0_i + w
+        for i0 in range(0, h, s_rows):
+            i1 = min(h, i0 + s_rows)
+            strip = buf[: i1 - i0]
+            strip_off = int(base_off) + (int(r0) + i0) * row_stride
+            strip_nb = int(strip.nbytes)
+            _pread_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+            strip[:, c0_i:c1_i] = arr_2d[i0:i1]
+            _pwrite_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+        return
     for i in range(h):
         row_arr = arr_2d[i]
         if not row_arr.flags.c_contiguous:
@@ -2759,12 +2779,51 @@ def _qspill_write_cols_worker(
     r0: int,
     col_runs: tuple[tuple[int, int, int, int], ...],
     itemsize: int,
+    stripe_pool: ThreadPoolExecutor | None = None,
 ) -> None:
     """Pure-POSIX worker writing column runs ``(s0, s1, d0, d1)`` for rows ``[r0, r0+h)``."""
     h = int(arr_2d.shape[0])
     if h <= 0 or not col_runs:
         return
     row_stride = int(nc_tot) * int(itemsize)
+    # Fast path: single full-row contiguous write (zero pread).
+    if len(col_runs) == 1:
+        s0, s1, d0, d1 = col_runs[0]
+        if d0 == 0 and d1 == int(nc_tot) and s0 == 0 and s1 == int(arr_2d.shape[1]):
+            arr_c = arr_2d if arr_2d.flags.c_contiguous else np.ascontiguousarray(arr_2d)
+            off = int(base_off) + int(r0) * row_stride
+            _pwrite_parallel(fd, arr_c, off, h * row_stride, stripe_pool=stripe_pool)
+            return
+    total_run_cols = sum(int(d1) - int(d0) for _, _, d0, d1 in col_runs)
+    mean_run_bytes = (total_run_cols * int(itemsize)) / max(1, len(col_runs))
+    # Coalesce scattered/orbit-interleaved column writes (e.g. CCT 16-byte runs) into
+    # <= 64 MiB contiguous row-strip read-modify-writes (turns 159M 16B syscalls into ~40 I/Os).
+    if (h * len(col_runs) > 16 and mean_run_bytes < 1024 * 1024
+            and row_stride <= _QSPILL_RMW_STRIP_BYTES):
+        s_rows = max(1, min(h, _QSPILL_RMW_STRIP_BYTES // max(1, row_stride)))
+        buf = np.empty((s_rows, int(nc_tot)), dtype=arr_2d.dtype, order="C")
+        use_fancy = len(col_runs) > 16
+        if use_fancy:
+            src_idx = np.concatenate([
+                np.arange(int(s0), int(s1), dtype=np.intp) for s0, s1, _, _ in col_runs
+            ])
+            dst_idx = np.concatenate([
+                np.arange(int(d0), int(d1), dtype=np.intp) for _, _, d0, d1 in col_runs
+            ])
+        for i0 in range(0, h, s_rows):
+            i1 = min(h, i0 + s_rows)
+            strip = buf[: i1 - i0]
+            strip_off = int(base_off) + (int(r0) + i0) * row_stride
+            strip_nb = int(strip.nbytes)
+            _pread_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+            if use_fancy:
+                strip[:, dst_idx] = arr_2d[i0:i1, src_idx]
+            else:
+                src_strip = arr_2d[i0:i1]
+                for s0, s1, d0, d1 in col_runs:
+                    strip[:, int(d0):int(d1)] = src_strip[:, int(s0):int(s1)]
+            _pwrite_parallel(fd, strip, strip_off, strip_nb, stripe_pool=stripe_pool)
+        return
     for i in range(h):
         row_off = int(base_off) + (int(r0) + i) * row_stride
         row_view = arr_2d[i]
@@ -3256,9 +3315,10 @@ class QDiskSpill:
         base_off = self._slot_dev_offset(q_i, dev_idx)
         nc_tot = int(self.local_shape[2])
         ex = self._ensure_write_exec()
+        sp = self._ensure_stripe_pool()
         fut = ex.submit(
             _qspill_write_cols_worker,
-            fd, base_off, arr_c, nc_tot, int(r0), runs, int(self.dtype.itemsize),
+            fd, base_off, arr_c, nc_tot, int(r0), runs, int(self.dtype.itemsize), sp,
         )
         self._write_futs.append((q_i, nb, fut))
         self._in_flight_write_bytes += nb

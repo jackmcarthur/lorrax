@@ -1243,3 +1243,64 @@ def test_w28f_19_qdiskspill_agree_path_is_rank_and_pid_independent(tmp_path, mon
     assert len(seen_paths) == 1
     assert seen_paths[0] == sp._agree_path
     assert seen_paths[0] != sp.path
+
+
+def test_w29_20_qdiskspill_coalesces_interleaved_cols_and_subtiles(tmp_path, monkeypatch):
+    """Spot-gate regression test: QDiskSpill.put_cols_async (interleaved orbit cols) and
+    put_subtile_async (2D tiles) MUST coalesce small writes into contiguous row-strip RMW
+    I/Os instead of O(rows * col_runs) 16-byte pwrite() syscalls."""
+    import os
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from file_io.slab_io import QDiskSpill
+
+    mesh = _mesh4((2, 2))
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(29020)
+
+    # 1. Interleaved orbit columns (every run has length 1 = 16 bytes -> naive code does 16,384 pwrites!)
+    nr, nc = 128, 128  # local (1, 64, 64) per device
+    full = rng.normal(size=(1, nr, nc)) + 1j * rng.normal(size=(1, nr, nc))
+    pwrite_calls = {"n": 0}
+    orig_pwrite = os.pwrite
+
+    def _spy_pwrite(fd, data, offset):
+        pwrite_calls["n"] += 1
+        return orig_pwrite(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", _spy_pwrite)
+
+    with QDiskSpill((1, nr, nc), np.complex128, sh, scratch_dir=str(tmp_path), tag="coalesce_cols") as sp:
+        idx_map = sh.devices_indices_map((1, nr, nc))
+        even_cols = np.arange(0, 64, 2, dtype=np.int64)
+        odd_cols = np.arange(1, 64, 2, dtype=np.int64)
+        src_idx = np.arange(32, dtype=np.int64)
+        for dev in sp.local_devices:
+            sl = idx_map[dev]
+            loc = full[0, sl[1], sl[2]]
+            sp.put_cols_async(0, dev, 0, loc[:, even_cols], src_idx, even_cols)
+            sp.put_cols_async(0, dev, 0, loc[:, odd_cols], src_idx, odd_cols)
+        sp.flush(agree=True)
+        # 4 devices x 2 tiles = 8 contiguous strip writes (vs 4 * 64 * 32 * 2 = 16,384 naive 16B pwrites!)
+        assert pwrite_calls["n"] <= 16, f"Expected coalesced pwrites <= 16, got {pwrite_calls['n']}"
+        got_map = sp.get_slot_host(0)
+        for dev in sp.local_devices:
+            sl = idx_map[dev]
+            np.testing.assert_array_equal(got_map[dev][0], full[0, sl[1], sl[2]])
+
+    # 2. 2D sub-tile box writes (2x2 tiles on 64x64 local -> naive code does 4 * 2 * 64 = 512 pwrites!)
+    pwrite_calls["n"] = 0
+    with QDiskSpill((1, nr, nc), np.complex128, sh, scratch_dir=str(tmp_path), tag="coalesce_box") as sp:
+        idx_map = sh.devices_indices_map((1, nr, nc))
+        for dev in sp.local_devices:
+            sl = idx_map[dev]
+            loc = full[0, sl[1], sl[2]]
+            for r0 in (0, 32):
+                for c0 in (0, 32):
+                    sp.put_subtile_async(0, dev, r0, c0, loc[r0 : r0 + 32, c0 : c0 + 32])
+        sp.flush(agree=True)
+        # 4 devices x 4 tiles = 16 contiguous strip writes (vs 4 * 4 * 32 = 512 naive per-row pwrites!)
+        assert pwrite_calls["n"] <= 24, f"Expected coalesced box pwrites <= 24, got {pwrite_calls['n']}"
+        got_map = sp.get_slot_host(0)
+        for dev in sp.local_devices:
+            sl = idx_map[dev]
+            np.testing.assert_array_equal(got_map[dev][0], full[0, sl[1], sl[2]])
