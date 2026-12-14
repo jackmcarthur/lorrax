@@ -53,6 +53,8 @@ def test_w28e_ast_zero_raw_posix_and_private_slabio_outside_owners():
         "src/file_io/commit_state.py",
         "src/file_io/slab_io.py",
         "src/isdf/zeta_mubatch.py",
+        "src/isdf/zstore.py",
+        "src/isdf/route_g.py",
         "src/gw/mpa/poles.py",
         "src/gw/screening.py",
         "src/gw/gw_output.py",
@@ -79,6 +81,8 @@ def test_w28e_ast_zero_raw_posix_and_private_slabio_outside_owners():
     # Zero private _slab_io_* imports outside src/file_io/ across our owned modules.
     non_file_io_owned = [
         "src/isdf/zeta_mubatch.py",
+        "src/isdf/zstore.py",
+        "src/isdf/route_g.py",
         "src/gw/mpa/poles.py",
         "src/gw/screening.py",
         "src/gw/gw_output.py",
@@ -631,7 +635,7 @@ def test_w28e_downfold_chunk_lr_warning_zstore_bomb8_and_route_g_no_worker_jax(t
         st_disk.close()
 
     # RouteGHostPipeline._put_chunk must perform ZERO JAX/PJRT calls (pure NumPy host packing only).
-    tree = ast.parse((REPO_ROOT / "src/isdf/zeta_mubatch.py").read_text(encoding="utf-8"))
+    tree = ast.parse((REPO_ROOT / "src/isdf/route_g.py").read_text(encoding="utf-8"))
     put_fn = None
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == "RouteGHostPipeline":

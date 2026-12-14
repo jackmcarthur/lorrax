@@ -230,9 +230,9 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
                 g0_acc = jax.lax.with_sharding_constraint(g0_acc, g0_sh)
             return (V_acc, g0_acc), None
 
+        q_sched = jax.lax.optimization_barrier(jnp.arange(q_tile, dtype=jnp.int32))
         (V_new, g0_new), _ = jax.lax.scan(
-            _one_q, (V_acc, g0_acc), jnp.arange(q_tile, dtype=jnp.int32),
-            unroll=1)
+            _one_q, (V_acc, g0_acc), q_sched, unroll=1)
         return V_new, g0_new
 
     _Q_TILE_KERNEL_CACHE[key] = fn
@@ -943,75 +943,220 @@ def _head_cols_prepare(mesh_xy: Mesh):
     return prepare
 
 
-_HEAD_UNFOLD_CACHE: dict = {}
+class _BoundHeadUnfold:
+    """Callable binding traced device symmetry/phase operands to a cached unfold JIT."""
+
+    __slots__ = ("_fn", "_operands")
+
+    def __init__(self, fn, operands: tuple):
+        self._fn = fn
+        self._operands = operands
+
+    def __call__(self, masked):
+        return self._fn(masked, *self._operands)
+
+    def lower(self, masked):
+        return self._fn.lower(masked, *self._operands)
+
+
+@lru_cache(maxsize=32)
+def _head_cols_unfold_program(
+    mesh_xy: Mesh,
+    kgrid_t: tuple[int, int, int],
+    n_cols: int,
+    is_local: bool,
+):
+    """Bounded cached head-column unfold JIT receiving all tables as traced device operands."""
+    from jax import shard_map
+    from lxkit import permute_rows_local
+
+    sh = NamedSharding(mesh_xy, P(None, None, 'x'))
+    scalar_sh = NamedSharding(mesh_xy, P(None, 'x'))
+    tau_sh = NamedSharding(mesh_xy, P(None))
+    q_parent_sh = NamedSharding(mesh_xy, P(None, None))
+    wraps_sh = NamedSharding(mesh_xy, P(None, 'x', None))
+    rep_sh = NamedSharding(mesh_xy, P())
+    dp_sh = NamedSharding(mesh_xy, P(None, None))
+    n_q_full = int(np.prod(kgrid_t))
+    parts = int(mesh_xy.shape['x'])
+
+    @partial(shard_map, mesh=mesh_xy, in_specs=(P(None, 'x'), P()),
+             out_specs=P(None, 'x'), check_vma=False)
+    def permute_rows(leg, source_map):
+        return permute_rows_local(
+            leg, source_map.astype(jnp.int32),
+            mesh_axis='x', parts=parts, is_local=is_local)
+
+    @partial(
+        jax.jit,
+        in_shardings=(sh, tau_sh, q_parent_sh, wraps_sh,
+                      rep_sh, rep_sh, rep_sh, rep_sh, dp_sh),
+        out_shardings=sh,
+    )
+    def _unfold_all(
+        masked, tau_runtime, q_parent_runtime, wraps_runtime,
+        idx_runtime, rows_runtime, perm_rows_runtime, trs_runtime,
+        delta_phase_runtime,
+    ):
+        if n_cols == 0:
+            return jnp.zeros((n_q_full, 0, int(masked.shape[2])), dtype=masked.dtype)
+        # All head columns share one symmetry unfold body; only the non-symmorphic
+        # fractional translation phase varies with G_j - G_0.  Roll across columns
+        # with lax.scan so XLA traces the unfold body ONCE instead of n_cols times.
+        q_per_full = q_parent_runtime[idx_runtime]
+        L_per_full = wraps_runtime[rows_runtime].astype(jnp.float64)
+        qL = jnp.einsum('qi,qmi->qm', q_per_full, L_per_full)
+        phase = tau_runtime[:, None] * jnp.exp(-2j * jnp.pi * qL)
+        phase = jax.lax.with_sharding_constraint(phase, scalar_sh)
+
+        def _step(_, item):
+            col, dp = item
+            parent = col[idx_runtime]
+            gathered = permute_rows(parent, perm_rows_runtime)
+            spatial = phase * gathered
+            out = jnp.where(trs_runtime[:, None], jnp.conj(spatial), spatial)
+            return None, out * dp[:, None]
+
+        _, cols = jax.lax.scan(
+            _step, None, (jnp.swapaxes(masked, 0, 1), delta_phase_runtime), unroll=1)
+        return jnp.swapaxes(cols, 0, 1)
+
+    return _unfold_all
 
 
 def _get_head_cols_unfold_jit(*, mesh_xy: Mesh, source_g_all: np.ndarray,
                               sym, sym_idx, sym_perm, L_table,
                               q_irr_frac, kgrid):
     """Fused jit unfolding all ``k`` head columns ``(n_q_ibz, k, mu) -> (n_q_full, k, mu)``."""
-    from symmetry_maps import unfold_isdf_one_leg
+    from common.collectives import device_put_process_local_cached
+    from symmetry_maps import bgw_integer_q_to_fractional, certify_endpoint_locality
+
     sg = np.ascontiguousarray(source_g_all, dtype=np.int32)
     sp = np.ascontiguousarray(sym_perm, dtype=np.int32)
     si = np.ascontiguousarray(sym_idx, dtype=np.int32)
     lt = np.ascontiguousarray(L_table, dtype=np.float64)
     qf = np.ascontiguousarray(q_irr_frac, dtype=np.float64)
     kgrid_t = tuple(int(v) for v in kgrid)
-    key = (id(mesh_xy), id(sym), sg.shape, sg.tobytes(),
-           si.shape, si.tobytes(), sp.shape, sp.tobytes(),
-           lt.shape, lt.tobytes(), qf.shape, qf.tobytes(), kgrid_t)
-    hit = _HEAD_UNFOLD_CACHE.get(key)
-    if hit is not None:
-        return hit
-
-    sh = NamedSharding(mesh_xy, P(None, None, 'x'))
+    grid = np.asarray(kgrid_t, dtype=np.int64).reshape(3)
     n_cols = int(sg.shape[2])
-    n_q_full = int(si.shape[0])
-    # All head columns share one symmetry unfold body; only the non-symmorphic
-    # fractional translation phase varies with G_j - G_0.  Roll across columns
-    # with lax.scan so XLA traces unfold_isdf_one_leg ONCE instead of n_cols times.
+    n_q_ibz = int(sg.shape[0])
+    n_q_full = int(np.prod(grid))
+    n_mu = int(sp.shape[1])
+
+    q_full_int = np.asarray(sym.kvecs_asints, dtype=np.int64)
+    q_parent_int = np.asarray(sym.q_irr_kgrid_int, dtype=np.int64)
+    if q_full_int.shape != (n_q_full, 3):
+        raise ValueError(
+            "unfold_isdf_one_leg: SymMaps.kvecs_asints disagrees with its "
+            f"kgrid {tuple(grid)}; got {q_full_int.shape}.")
+    idx = np.ascontiguousarray(sym.irr_idx_q, dtype=np.int32)
+    if idx.shape != (n_q_full,) or si.shape != (n_q_full,):
+        raise ValueError(
+            "unfold_isdf_one_leg: SymMaps.irr_idx_q and policy sym_idx must "
+            f"both have shape ({n_q_full},); got {idx.shape}, {si.shape}.")
+    if int(q_parent_int.shape[0]) != n_q_ibz:
+        raise ValueError(
+            "unfold_isdf_one_leg: zeta q extent does not match the SymMaps "
+            f"q-IBZ ({n_q_ibz} != {int(q_parent_int.shape[0])}).")
+    q_parent_expected = bgw_integer_q_to_fractional(q_parent_int, grid)
+    if qf.shape != q_parent_expected.shape or not np.allclose(
+            qf, q_parent_expected, rtol=0.0, atol=1e-12):
+        raise ValueError(
+            "unfold_isdf_one_leg: q_irr_frac is not the BGW-wrapped "
+            "SymMaps.q_irr_kgrid_int table; the zeta G labels and the star "
+            "map would describe different parent momenta.")
+    q_full = bgw_integer_q_to_fractional(q_full_int, grid)
+    S_all = np.asarray(sym.sym_mats_k, dtype=np.int64)
+    n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
+    if S_all.shape[0] != 2 * n_spatial:
+        raise ValueError(
+            "unfold_isdf_one_leg: SymMaps.sym_mats_k must contain spatial "
+            "and TRS-augmented halves.")
+    if np.any(si < 0) or np.any(si >= S_all.shape[0]):
+        raise ValueError(
+            "unfold_isdf_one_leg: policy sym_idx contains a row outside "
+            f"[0,{S_all.shape[0]}).")
+    if sp.shape != (S_all.shape[0], n_mu):
+        raise ValueError(
+            "unfold_isdf_one_leg: sym_perm must cover every augmented row "
+            f"and zeta centroid, expected {(S_all.shape[0], n_mu)}, got {sp.shape}.")
+    if lt.shape != (S_all.shape[0], n_mu, 3):
+        raise ValueError(
+            "unfold_isdf_one_leg: L_table must have shape "
+            f"{(S_all.shape[0], n_mu, 3)}; got {lt.shape}.")
+    perm_rows = np.ascontiguousarray(sp[si], dtype=np.int32)
+    if np.any(np.sort(perm_rows, axis=1) != np.arange(n_mu)):
+        raise ValueError(
+            "unfold_isdf_one_leg: selected centroid action is unavailable or not bijective")
+
+    if n_cols > 0 and n_q_full > 0:
+        used_rows, first_pos = np.unique(si, return_index=True)
+        used_rows = used_rows[np.argsort(first_pos)]
+        S_used = S_all[used_rows]
+        S_inv = np.rint(np.linalg.inv(S_used.astype(np.float64))).astype(np.int64)
+        eye3 = np.eye(3, dtype=np.int64)
+        ok_uni = np.all(
+            np.einsum('sij,sjk->sik', S_used, S_inv) == eye3[None, :, :],
+            axis=(1, 2),
+        )
+        if not np.all(ok_uni):
+            bad_s = int(used_rows[int(np.argmin(ok_uni))])
+            raise ValueError(
+                f"unfold_isdf_one_leg: symmetry row {bad_s} is not unimodular.")
+        G_target_f = (
+            np.einsum('qij,qj->qi', S_all[si], qf[idx] + sg[idx, :, 0])
+            - q_full
+        )
+        G_target = np.rint(G_target_f).astype(np.int32)
+        bad_g = np.any(np.abs(G_target_f - G_target) > 1e-12, axis=1)
+        if np.any(bad_g):
+            iq = int(np.argmax(bad_g))
+            raise ValueError(
+                "unfold_isdf_one_leg: preselected parent q+G does not "
+                f"map to an integer target G at full q {iq}: "
+                f"parent={int(idx[iq])}, sym={int(si[iq])}, "
+                f"G_target={G_target_f[iq].tolist()}.")
+
+    tau_spatial = np.ones(n_q_full, dtype=np.complex128)
     delta_phase = np.ones((n_cols, n_q_full), dtype=np.complex128)
-    if n_cols > 1:
-        idx = np.asarray(sym.irr_idx_q, dtype=np.int32)
-        n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
+    if n_cols > 0:
         s_spatial = si % n_spatial
         tau_rows = np.asarray(sym.translations, dtype=np.float64)[s_spatial]
         has_tau = np.any(np.abs(tau_rows) > 1e-12, axis=1)
         if np.any(has_tau):
-            dG_rows = (sg - sg[:, :, 0:1])[idx[has_tau]]      # (n_h, 3, n_cols)
-            S_sub = np.asarray(sym.sym_mats_k, dtype=np.int32)[s_spatial[has_tau]]
-            rot = np.einsum('qij,qjc->qic', S_sub, dG_rows).astype(np.float64)
-            dtau = np.exp(-1j * np.einsum('qic,qi->cq', rot, tau_rows[has_tau]))
-            trs_h = (si[has_tau] >= n_spatial)[None, :]
-            delta_phase[:, has_tau] = np.where(trs_h, np.conj(dtau), dtau)
+            S_sub = np.asarray(S_all[s_spatial[has_tau]], dtype=np.int32)
+            tau_h = tau_rows[has_tau]
+            K_parent = qf[idx[has_tau]] + sg[idx[has_tau], :, 0]
+            rotated = np.einsum('qij,qj->qi', S_sub, K_parent).astype(np.float64)
+            tau_spatial[has_tau] = np.exp(-1j * np.einsum('qi,qi->q', rotated, tau_h))
+            if n_cols > 1:
+                dG_rows = (sg - sg[:, :, 0:1])[idx[has_tau]]      # (n_h, 3, n_cols)
+                rot = np.einsum('qij,qjc->qic', S_sub, dG_rows).astype(np.float64)
+                dtau = np.exp(-1j * np.einsum('qic,qi->cq', rot, tau_h))
+                trs_h = (si[has_tau] >= n_spatial)[None, :]
+                delta_phase[:, has_tau] = np.where(trs_h, np.conj(dtau), dtau)
 
-    @partial(jax.jit, in_shardings=(sh,), out_shardings=sh)
-    def _unfold_all(masked):
-        if n_cols == 0:
-            return jnp.zeros((n_q_full, 0, int(masked.shape[2])), dtype=masked.dtype)
+    trs = np.ascontiguousarray(si >= n_spatial, dtype=np.bool_)
+    is_local = bool(certify_endpoint_locality(
+        perm_rows, mesh=mesh_xy, mesh_axis='x')['is_local'])
+    prog = _head_cols_unfold_program(mesh_xy, kgrid_t, n_cols, is_local)
 
-        def _step(_, item):
-            col, dp = item
-            out = unfold_isdf_one_leg(
-                col,
-                source_gvec_components=sg[:, :, 0],
-                sym=sym,
-                sym_idx=si,
-                sym_perm=sp,
-                L_table=lt,
-                q_irr_frac=qf,
-                kgrid=kgrid_t,
-                mesh_xy=mesh_xy,
-                component_action="scalar",
-            )
-            return None, out * dp[:, None]
-
-        _, cols = jax.lax.scan(
-            _step, None, (jnp.swapaxes(masked, 0, 1), jnp.asarray(delta_phase)), unroll=1)
-        return jnp.swapaxes(cols, 0, 1)
-
-    _HEAD_UNFOLD_CACHE[key] = _unfold_all
-    return _unfold_all
+    tau_sh = NamedSharding(mesh_xy, P(None))
+    q_parent_sh = NamedSharding(mesh_xy, P(None, None))
+    wraps_sh = NamedSharding(mesh_xy, P(None, 'x', None))
+    rep_sh = NamedSharding(mesh_xy, P())
+    dp_sh = NamedSharding(mesh_xy, P(None, None))
+    operands = (
+        device_put_process_local_cached(tau_spatial, tau_sh),
+        device_put_process_local_cached(qf, q_parent_sh),
+        device_put_process_local_cached(lt, wraps_sh),
+        device_put_process_local_cached(idx, rep_sh),
+        device_put_process_local_cached(si, rep_sh),
+        device_put_process_local_cached(perm_rows, rep_sh),
+        device_put_process_local_cached(trs, rep_sh),
+        device_put_process_local_cached(delta_phase, dp_sh),
+    )
+    return _BoundHeadUnfold(prog, operands)
 
 
 # ---------------------------------------------------------------------------

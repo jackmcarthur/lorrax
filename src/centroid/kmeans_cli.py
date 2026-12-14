@@ -582,6 +582,7 @@ def _count_rule(args, wfn, densities=None):
     pair = (None if not densities or "left" not in densities or "right" not in densities
             else (densities["left"], densities["right"]))
     rho_occ = densities.get("occupied") if densities else None
+    support = densities.get("support") if densities else None
     return count_rule_for_windows(
         left=left, right=right, nspinor=int(wfn.nspinor),
         n_occ_bands=int(wfn.nelec),
@@ -590,7 +591,7 @@ def _count_rule(args, wfn, densities=None):
         tolerance_mev=float(args.tolerance),
         n_semicore=getattr(args, "semicore_bands", None),
         densities=pair, cell_volume=float(wfn.cell_volume),
-        rho_occ=rho_occ)
+        rho_occ=rho_occ, support=support)
 
 
 def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
@@ -605,9 +606,29 @@ def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
     out["left"], out["right"] = pair
 
 
+def _sketched_unoccupied_spec(kept_bands) -> tuple[int, int, int, int] | None:
+    """Return ``(unocc_lo, unocc_hi, row_lo, row_hi)`` if ``kept_bands`` sketches block 2."""
+    if kept_bands is None or getattr(kept_bands, "mixer", None) is None:
+        return None
+    blocks = getattr(kept_bands, "blocks", None)
+    if not blocks or len(blocks) < 3:
+        return None
+    u0, u1, mix_v = blocks[2]
+    if mix_v is None or int(u1) <= int(u0) or int(mix_v.shape[0]) >= (int(u1) - int(u0)):
+        return None
+    h0 = int(kept_bands.hull[0])
+    row_lo = sum(
+        (int(hi) - int(lo)) if m is None else int(m.shape[0])
+        for lo, hi, m in blocks[:2] if int(hi) > int(lo)
+    )
+    row_hi = row_lo + int(mix_v.shape[0])
+    return (h0 + int(u0), h0 + int(u1), int(row_lo), int(row_hi))
+
+
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
                     densities=None, density_windows=None, psi_stash=None,
-                    band_sink=None, vacuum_meta=None):
+                    band_sink=None, vacuum_meta=None,
+                    sketch_unoccupied=None, Rinv=None):
     """Build the feature-row norm used by both k-means and pruning.
 
     ``band_sink`` (the face step of the refinement, the default
@@ -658,25 +679,17 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     )
     val_out: dict = {}
     metric_kw = {}
-    fallback_densities = False
-    if ((density_windows is not None and keep)
-            or (psi_stash is not None and mode == "charge")
-            or want_val):
-        import inspect
-        sig_params = inspect.signature(build_feature_metric_diagonal).parameters
-        if density_windows is not None and keep:
-            if "density_windows" in sig_params:
-                metric_kw["density_windows"] = density_windows
-            else:
-                keep = False
-                fallback_densities = True
-        if psi_stash is not None and mode == "charge" and "retain_psi_out" in sig_params:
-            metric_kw["retain_psi_out"] = psi_stash
-        if want_val and "valence_window" in sig_params and "valence_density_out" in sig_params:
-            metric_kw["valence_window"] = (0, int(n_val))
-            metric_kw["valence_density_out"] = val_out
+    if density_windows is not None and keep:
+        metric_kw["density_windows"] = density_windows
+    if psi_stash is not None and mode == "charge":
+        metric_kw["retain_psi_out"] = psi_stash
+    if want_val:
+        metric_kw["valence_window"] = (0, int(n_val))
+        metric_kw["valence_density_out"] = val_out
     if band_sink is not None and mode == "charge":
         metric_kw["band_sink"] = band_sink
+        if sketch_unoccupied is not None:
+            metric_kw["sketch_unoccupied"] = sketch_unoccupied
     metric_diagonal = build_feature_metric_diagonal(
         wfn, sym, left_range, right_range, gamma_mode=mode,
         dist_mesh=dist_mesh,
@@ -687,18 +700,18 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
     if keep:
         metric_diagonal, pair = metric_diagonal
         densities["left"], densities["right"] = pair
-    elif fallback_densities:
-        _window_densities(args, wfn, sym, dist_mesh, densities)
     if R is not None:
         from .charge_density import symmetrize_on_grid
-        metric_diagonal = symmetrize_on_grid(metric_diagonal, R, tau)
+        metric_diagonal = symmetrize_on_grid(
+            metric_diagonal, R, tau, Rinv=Rinv)
     unmasked_diag = metric_diagonal
     vacuum_masked = False
     if val_out.get("rho") is not None:
         rho_val = val_out["rho"]
         if R is not None:
             from .charge_density import symmetrize_on_grid
-            rho_val = symmetrize_on_grid(rho_val, R, tau)
+            rho_val = symmetrize_on_grid(
+                rho_val, R, tau, Rinv=Rinv)
         from .count_rule import material_support_weight
         per = 1.0 if int(wfn.nspinor) >= 2 else 2.0
         support, vac_frac = material_support_weight(
@@ -717,6 +730,7 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
             )
             if densities is not None:
                 densities["occupied"] = rho_val
+                densities["support"] = support
     power = float(args.weight_power)
     if power == 0.5:
         weight = np.sqrt(metric_diagonal)
@@ -952,12 +966,33 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     n_val, n_cond = _resolve_sigma_window(args, wfn)
     resolve_sigma_ncond(args, wfn, log.debug)
     prune_left_init, prune_right_init, _ = prune_band_ranges(args, n_val, n_cond)
+    # Compute full-BZ (cells, miller, live, g_bounds) ONCE and reuse across
+    # refine_policy, build_kmeans_memory_plan, keep_face_bands, and prepare_refine_context.
+    cells_full_shared = miller_shared = live_shared = g_bounds_shared = None
+    if (mode != "none" or report is not None) and hasattr(wfn, "box_index"):
+        try:
+            from common.gvec_fft_box import box_cells_to_miller
+            cells_full_shared = np.asarray(wfn.box_index(k="full_bz"))
+            miller_shared, live_shared = box_cells_to_miller(cells_full_shared, fft_grid)
+            if bool(np.any(live_shared)):
+                g_bounds_shared = tuple(
+                    int(np.max(np.abs(miller_shared[live_shared, _ax])))
+                    for _ax in range(3)
+                )
+        except Exception as exc:
+            log.debug(
+                "Pre-sweep full-BZ Miller bounds skipped (%s: %s)",
+                type(exc).__name__, exc,
+            )
+            cells_full_shared = miller_shared = live_shared = g_bounds_shared = None
+
     reason = None
     if mode != "none":      # whether the refinement runs, decided before the selection is spent
         from .refine_stage import refine_policy
         ok, reason = refine_policy(
             args, wfn, getattr(args, "sigma_deck", None), (prune_left_init, prune_right_init),
-            fft_grid, (Rinv, tau), _points_hint(args, wfn), mesh, strict=(mode == "coulomb"), sym=sym)
+            fft_grid, (Rinv, tau), _points_hint(args, wfn), mesh, strict=(mode == "coulomb"), sym=sym,
+            miller=miller_shared, live=live_shared, g_bounds=g_bounds_shared)
         args.refine = "coulomb" if ok else "none"
     args.refine_mode, args.refine_reason = mode, reason
     refine = args.refine == "coulomb"
@@ -1007,15 +1042,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         from .refine_stage import (
             occupied_count, probe_count, refine_step as _resolve_refine_step, trs_irreducible_k_count,
         )
-        _g_bounds_plan = None
-        if hasattr(wfn, "box_index"):
-            try:
-                from common.gvec_fft_box import box_cells_to_miller
-                _m_pl, _l_pl = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
-                if bool(np.any(_l_pl)):
-                    _g_bounds_plan = tuple(int(np.max(np.abs(_m_pl[_l_pl, _ax]))) for _ax in range(3))
-            except Exception:
-                _g_bounds_plan = None
+        _g_bounds_plan = g_bounds_shared
         _nk_ibz_plan = (
             trs_irreducible_k_count(wfn.kvecs(k="full_bz"), sym)
             if hasattr(wfn, "kvecs") else int(sym.nk_tot)
@@ -1062,25 +1089,28 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                 args, wfn, sym, mesh,
                 windows=prune_band_ranges(args, n_val, n_cond)[:2],
                 deck=getattr(args, "sigma_deck", None),
-                n_points_hint=_points_hint(args, wfn))
+                n_points_hint=_points_hint(args, wfn),
+                cells_full=cells_full_shared)
             if kept_bands is not None and kept_bands.mixer is not None:
                 weight_kw["band_sink"] = kept_bands.mixer
+                sk_unocc = _sketched_unoccupied_spec(kept_bands)
+                if sk_unocc is not None:
+                    weight_kw["sketch_unoccupied"] = sk_unocc
     vacuum_meta: dict = {}
     with timing.section("setup.weight"):
-        import inspect
-        rw_params = inspect.signature(_resolve_weight).parameters
-        vmeta_kw = {"vacuum_meta": vacuum_meta} if "vacuum_meta" in rw_params else {}
         if density_start:
             occupied = ((0, int(n_val)), (0, int(n_val)))
             prune_left, prune_right, _ = prune_band_ranges(args, n_val, n_cond)
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied,
                 densities=densities, density_windows=(prune_left, prune_right),
-                psi_stash=psi_stash, **weight_kw, **vmeta_kw)
+                psi_stash=psi_stash, vacuum_meta=vacuum_meta, Rinv=Rinv,
+                **weight_kw)
         else:
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities,
-                psi_stash=psi_stash, **weight_kw, **vmeta_kw)
+                psi_stash=psi_stash, vacuum_meta=vacuum_meta, Rinv=Rinv,
+                **weight_kw)
     counted = _count_rule(args, wfn, densities)
 
     auto = args.n_centroids == AUTO_COUNT
@@ -1161,7 +1191,17 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             f"Capping k-means initialization from {kmeans_target} to "
             f"{n_rtot} logical FFT-grid points")
         kmeans_target = n_rtot
-    init_method, init_msg = _decide_init_method(kmeans_target, n_rtot)
+    explicit_init = getattr(args, "init_method", None)
+    if explicit_init is not None:
+        init_method, init_msg = str(explicit_init), None
+    elif refine:
+        init_method = "random"
+        init_msg = (
+            "Coulomb refinement active: using parallel weighted random init "
+            "(1 Gumbel top-k, skipping sequential k-means++ collectives)."
+        )
+    else:
+        init_method, init_msg = _decide_init_method(kmeans_target, n_rtot)
     if init_msg is not None:
         log.debug(init_msg)
 
@@ -1184,7 +1224,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         prepare_fn(
             avec_ang, weight, mesh=mesh, mesh_axis=mesh_axis,
             init_method=init_method, R=R, Rinv=Rinv, tau=tau,
-            return_labels=False,
+            return_labels=False, min_active_points=kmeans_target,
         )
         if prepare_fn is not None and n_starts > 1
         else None
@@ -1193,10 +1233,11 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     try:
         kmeans_kw = {"prepared": prepared_grid} if prepared_grid is not None else {}
         if refine:
-            # When Coulomb refinement polishes the seed, FP32 fused distance assignment with a
-            # relaxed seed cap (max_steps=60, tol=2e-2 A) cuts Stage 1 wall time ~4x-10x with
-            # zero loss in final refined exchange accuracy.  --refine none keeps full FP64 defaults.
-            kmeans_kw.update(max_steps=60, tolerance=2e-2, fp32_dist=True)
+            # When Coulomb refinement polishes the seed, parallel weighted random init plus
+            # FP32 fused distance assignment with a relaxed seed cap (max_steps=20, tol=5e-2 A)
+            # cuts Stage 1 wall time ~5x-10x with zero loss in final refined exchange accuracy.
+            # --refine none keeps full FP64 defaults untouched.
+            kmeans_kw.update(max_steps=20, tolerance=5e-2, fp32_dist=True)
 
         def _place_seed(seed_offset: int):
             with timing.section("kmeans") as kmeans_section:
@@ -1215,12 +1256,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                 kmeans_section.watch(lbl_i, cent_i, _lloyd_steps, _lloyd_move_sq)
             centroids_frac = np.asarray(cent_i)
             with timing.section("snap_unfold"):
-                import inspect
-                su_params = inspect.signature(_snap_and_unfold).parameters
-                su_kw = {"positive_only": vacuum_masked} if "positive_only" in su_params else {}
                 idx_i, snap_i, nu_i, oid_i = _snap_and_unfold(
                     centroids_frac, fft_grid, weight, orbit_aware,
-                    Rinv, tau, n_sym, M_cand, **su_kw)
+                    Rinv, tau, n_sym, M_cand, positive_only=vacuum_masked)
             return idx_i, snap_i, nu_i, oid_i, lbl_i, cent_i
 
         centroid_indices, centroids_snapped, n_unique, orbit_id_arr, labels, centroids = _place_seed(0)
@@ -1275,13 +1313,15 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             stages.begin(stages.total, "Coulomb refinement", name="centroid.refine")
             left, right, _ = prune_band_ranges(args, n_val, n_cond)
             with timing.section("refine"):
-                import inspect
-                ctx_params = inspect.signature(prepare_refine_context).parameters
-                ctx_kw = {}
-                if psi_stash is not None and "preloaded_psi" in ctx_params:
+                ctx_kw = {
+                    "n_points": int(n_unique),
+                    "miller": miller_shared,
+                    "live": live_shared,
+                    "g_bounds": g_bounds_shared,
+                    "cells": cells_full_shared,
+                }
+                if psi_stash is not None:
                     ctx_kw["preloaded_psi"] = psi_stash
-                if "n_points" in ctx_params:
-                    ctx_kw["n_points"] = int(n_unique)
                 if kept_bands is not None:      # --refine-step face: the bands the weight sweep mixed
                     ctx_kw["kept"] = kept_bands
                 refine_ctx = prepare_refine_context(

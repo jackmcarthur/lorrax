@@ -1041,7 +1041,8 @@ def _trs_ibz_raw_rows(wfn, sym, kvecs_full, cells_full):
     return used_rows, full_to_slot, full_is_conj, ibz_full_k, trim_mask, k_minus
 
 
-def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int | None = None) -> KeptBands | None:
+def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int | None = None,
+                    cells_full=None) -> KeptBands | None:
     """Before the weight sweep: the :class:`KeptBands` whose ``mixer`` the sweep is to feed, or ``None``.
 
     Supports BOTH full-grid raw files AND pure-TRS IBZ files (such as 80 Ry 8x8 ZG MoS2 with 5 IBZ rows).
@@ -1059,7 +1060,10 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     n_occ = occupied_count(wfn.occs)
     left_rel, right_rel, n_occ_rel = (l0 - h0, l1 - h0), (r0 - h0, r1 - h0), n_occ - h0
     kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
-    cells_full = np.asarray(wfn.box_index(k="full_bz"))
+    if cells_full is None:
+        cells_full = np.asarray(wfn.box_index(k="full_bz"))
+    else:
+        cells_full = np.asarray(cells_full)
     rows, _ = full_grid_rows(wfn, sym, kvecs_full, cells_full)
     trs_ibz = None
     if rows is None:
@@ -1370,7 +1374,7 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
 
 
 def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes: float,
-                  *, n_k_stored: int | None = None):
+                  *, n_k_stored: int | None = None, g_bounds=None, n_pw: int | None = None):
     """Where the face step takes the orbitals at the points from: ``(orbitals, text)``."""
     from . import es_nufft as en
     from .refine_face import grid_bytes_per_device
@@ -1378,29 +1382,32 @@ def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes:
 
     w, sigma = FACE_NUFFT
     live = np.asarray(live, dtype=bool)
-    safe = np.where(live[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
-    g_bounds = _g_bounds_from_miller(safe, live)
-    n_pw = int(live.sum(axis=1).max()) if live.size else 0
+    if g_bounds is None:
+        safe = np.where(live[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
+        g_bounds = _g_bounds_from_miller(safe, live)
+    if n_pw is None:
+        n_pw = int(live.sum(axis=1).max()) if live.size else 0
     nk_s = len(live) if n_k_stored is None else int(n_k_stored)
     per_dev = grid_bytes_per_device(nk_s, int(n_bands) * int(n_s), g_bounds, n_dev, w, sigma)
     allowed = FACE_GRID_FRACTION * float(limit_bytes)
     grid = tuple(int(v) for v in en.oversampled_grid(g_bounds, w=w, sigma=sigma))
     sizes = (f"kernel {2 * w} per axis, oversampling {sigma:g}, grid {grid}, {per_dev / 2.0 ** 30:.1f} GiB per "
              f"device against {allowed / 2.0 ** 30:.1f} allowed")
-    if n_pw >= FACE_GRID_MIN_PW:
+    if int(n_pw) >= FACE_GRID_MIN_PW:
         if per_dev <= allowed:
             return (int(w), float(sigma)), f"  [refine] orbitals at the points: interpolated from grids built once; {sizes}"
         return (int(w), float(sigma)), (
             f"  [refine] orbitals at the points: streamed NUFFT grids (host-spilled, exceeds "
             f"{allowed / 2.0 ** 30:.1f} GiB/dev); {sizes}"
         )
-    why = f"at most {n_pw} plane waves per k, fewer than {FACE_GRID_MIN_PW}"
+    why = f"at most {int(n_pw)} plane waves per k, fewer than {FACE_GRID_MIN_PW}"
     return "direct", (f"  [refine] orbitals at the points: plane-wave sum at every evaluation, sharded over k "
                       f"({why}); {sizes}")
 
 
 def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: int, n_dev: int,
-                     *, n_k_stored: int | None = None, limit_bytes: float | None = None) -> float:
+                     *, n_k_stored: int | None = None, limit_bytes: float | None = None,
+                     g_bounds=None) -> float:
     """Bytes per card of the face step's orbital source (``(k, b)``-sharded / streamed NUFFT grids or chunked direct)."""
     from .refine_face import (
         _EXACT_PHASE_BYTES, _U_GRID_RESIDENT_FRACTION, _kb_grid_layout, grid_bytes_per_device,
@@ -1413,9 +1420,11 @@ def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: i
     if orbitals == "direct":
         k_loc = -(-nk_s // max(1, int(n_dev)))
         return 16.0 * k_loc * int(n_bands) * int(n_s) * n_g + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES))
-    safe = np.where(live[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
+    if g_bounds is None:
+        safe = np.where(live[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
+        g_bounds = _g_bounds_from_miller(safe, live)
     n_ch = int(n_bands) * int(n_s)
-    raw = float(grid_bytes_per_device(nk_s, n_ch, _g_bounds_from_miller(safe, live), n_dev,
+    raw = float(grid_bytes_per_device(nk_s, n_ch, g_bounds, n_dev,
                                       int(orbitals[0]), float(orbitals[1])))
     if limit_bytes is not None and raw > _U_GRID_RESIDENT_FRACTION * float(limit_bytes):
         _, _, _, n_slots = _kb_grid_layout(nk_s, n_ch, max(1, int(n_dev)))
@@ -1527,11 +1536,13 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
                projection(int(n_judged) + int(n_occ), int(n_judged), int(n_occ), int(n_validation)))
 
 
-def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_judged=None, sym=None):
+def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_judged=None, sym=None,
+                      miller=None, live=None, g_bounds=None):
     """The band sketch of this run and what the face step needs with it: ``(sizes, by_rule, lowered_from, bytes)``."""
     from common.gvec_fft_box import box_cells_to_miller
 
-    from .refine_sketch import default_sketch, fitted_sketch, parse_sketch, sketch_plan
+    from .refine_objective import _g_bounds_from_miller
+    from .refine_sketch import default_sketch, fitted_sketch, parse_sketch, sketch_plan_counts
 
     (l0, l1), (r0, r1) = windows
     h0 = min(l0, r0)
@@ -1542,7 +1553,13 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
     if limit is None:
         return (default_sketch(int(n_points), n_k) if asked is None else asked), asked is None, None, None
     o1 = min(max(int(n_occ_rel), right_rel[0]), right_rel[1])
-    miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
+    if miller is None or live is None:
+        miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
+    live_b = np.asarray(live, dtype=bool)
+    if g_bounds is None:
+        safe = np.where(live_b[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
+        g_bounds = _g_bounds_from_miller(safe, live_b)
+    n_pw = int(live_b.sum(axis=1).max()) if live_b.size else 0
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
     judged = (l1 - l0) if n_judged is None else int(n_judged)
     n_k_stored = trs_irreducible_k_count(kvecs_full, sym)
@@ -1562,15 +1579,16 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
         ctx_bytes = _face._provider_contexts(mesh)
 
     def estimate(sizes) -> float:
-        _, left, right, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=0)
+        _, left, right, _ = sketch_plan_counts(left_rel, right_rel, n_occ_rel, sizes)
         n_sketch = max(int(left[1]), int(right[1]))
-        orbitals, _ = orbital_route(live, miller, n_sketch, n_s, n_dev, limit, n_k_stored=n_k_stored)
+        orbitals, _ = orbital_route(live_b, miller, n_sketch, n_s, n_dev, limit,
+                                    n_k_stored=n_k_stored, g_bounds=g_bounds, n_pw=n_pw)
         return face_bytes_estimate(
             n_k=n_k, n_s=n_s, n_g=int(wfn.ngkmax), n_points=int(n_points), n_q=n_q_eff, n_probes=probe_count(args),
             n_validation=VALIDATION_PROBES, sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch,
             n_judged=judged, n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
-            orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev,
-                                         n_k_stored=n_k_stored, limit_bytes=limit),
+            orbit_bytes=face_orbit_bytes(orbitals, live_b, miller, n_sketch, n_s, int(n_points), n_dev,
+                                         n_k_stored=n_k_stored, limit_bytes=limit, g_bounds=g_bounds),
             limit_bytes=limit, route=how, q_group=q_group, solver_bytes=solver,
             cholesky_mesh=use_chol, provider_context_bytes=ctx_bytes)
 
@@ -1593,7 +1611,8 @@ def _hull_energies(wfn, sym, h0: int, h1: int):
     return energies
 
 
-def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, strict: bool, sym=None):
+def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, strict: bool, sym=None,
+                  miller=None, live=None, g_bounds=None):
     """Whether the refinement runs: ``(True, None)``, or ``(False, reason)`` for ``--refine auto``.
 
     ``strict`` (``--refine coulomb``): a failed condition refuses by name instead.  The conditions, all decided
@@ -1668,7 +1687,9 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
                         "the step needs two solves with every pair Gram: whole matrices on a q owner, or the "
                         "matrices spread over the devices under distrib_la's distributed LU solve",
                         "fewer points, more devices, or --refine none")
-        sizes, by_rule, _, est = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit, sym=sym)
+        sizes, by_rule, _, est = face_sketch_sizes(
+            args, wfn, windows, fft_grid, int(n_points), mesh, limit, sym=sym,
+            miller=miller, live=live, g_bounds=g_bounds)
         if est > DEVICE_FRACTION * limit:
             sketch = ",".join(str(int(v)) for v in sizes)
             smallest = ("the smallest of the rule" if int(sizes[0]) <= SKETCH_MIN else
@@ -2151,7 +2172,7 @@ def _make_sharded_full_reader(wfn, nk: int, h0: int, h1: int, mesh, *,
 
 
 def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_full, kpts, k_node_dev, windows,
-                  deck, mesh, log, n_points, kept) -> RefineContext:
+                  deck, mesh, log, n_points, kept, miller=None, live=None, g_bounds=None, cells=None) -> RefineContext:
     """The :class:`RefineContext` of the face step, the default (:func:`prepare_refine_context` has run
     the preflight and resolved the group and the grid nodes ``kpts`` of the file's full k grid).
 
@@ -2166,6 +2187,7 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     from symmetry_maps import fine_lattice
 
     from .refine_face import card_bytes, route_text, route_verdict
+    from .refine_objective import _g_bounds_from_miller
 
     if n_points is None:
         _refuse("refine_options", "--refine-step face without the point count", "n_points of the selection",
@@ -2174,9 +2196,18 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     (l0, l1), (r0, r1) = windows
     h0, h1 = min(l0, r0), max(l1, r1)
     left_rel, right_rel, n_occ_rel = (l0 - h0, l1 - h0), (r0 - h0, r1 - h0), n_occ - h0
-    cells = np.asarray(wfn.box_index(k="full_bz"))
+    if cells is None:
+        cells = np.asarray(wfn.box_index(k="full_bz"))
+    else:
+        cells = np.asarray(cells)
     refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
-    miller, live = box_cells_to_miller(cells, fft_grid)
+    if miller is None or live is None:
+        miller, live = box_cells_to_miller(cells, fft_grid)
+    live_b = np.asarray(live, dtype=bool)
+    if g_bounds is None:
+        safe = np.where(live_b[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
+        g_bounds = _g_bounds_from_miller(safe, live_b)
+    n_pw = int(live_b.sum(axis=1).max()) if live_b.size else 0
     # the estimate is made for the left bands the tolerance speaks of (within NEAR_GAP_EV of the gap)
     energies = _hull_energies(wfn, sym, h0, h1)
     near = near_gap_bands(energies, left_rel, n_occ_rel)
@@ -2197,17 +2228,18 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
                 "fewer points, more memory per card, more devices, or --refine none")
     n_judged = int(np.count_nonzero(near)) if near is not None and np.any(near) else l1 - l0
     sizes, _, lowered_from, est_bytes = face_sketch_sizes(
-        args, wfn, windows, fft_grid, int(n_points), mesh, limit, n_judged=n_judged, sym=sym)
+        args, wfn, windows, fft_grid, int(n_points), mesh, limit, n_judged=n_judged, sym=sym,
+        miller=miller, live=live_b, g_bounds=g_bounds)
     face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=left_rel, right_rel=right_rel,
                       n_occ_rel=n_occ_rel, kvecs_full=kvecs_full, cells=cells, n_points=int(n_points), near=near,
-                      sizes=sizes, lowered_from=lowered_from, kept=kept, miller=miller, live=live)
+                      sizes=sizes, lowered_from=lowered_from, kept=kept, miller=miller, live=live_b)
     from .refine_sketch import pairs_per_point
     face.pairs_per_point = pairs_per_point(len(kpts), face.left[1] - face.left[0], face.right[1] - face.right[0],
                                            int(n_points))
     trs_k_idx = getattr(face.read_sketch, "trs_k_indices", None)
     nk_stored = len(trs_k_idx) if trs_k_idx is not None else len(kpts)
-    orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch, int(wfn.nspinor), int(mesh.devices.size),
-                                            card, n_k_stored=nk_stored)
+    orbitals, orbitals_text = orbital_route(live_b, miller, face.n_sketch, int(wfn.nspinor), int(mesh.devices.size),
+                                            card, n_k_stored=nk_stored, g_bounds=g_bounds, n_pw=n_pw)
     kq_all, q_all = _pair_q_table(kpts, kgrid, shift)
     qs_trs, _, _, trs_q_reduced = _trs_q_selection(q_all, sym, allow_trs=bool(getattr(face, "use_trs", False)))
     if log is not None:
@@ -2237,7 +2269,8 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
 def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, mesh, log,
                            preloaded_psi: dict | None = None,
                            downsample_k: bool = True, sketch_virtual: bool = True,
-                           n_points: int | None = None, kept: KeptBands | None = None) -> RefineContext:
+                           n_points: int | None = None, kept: KeptBands | None = None,
+                           miller=None, live=None, g_bounds=None, cells=None) -> RefineContext:
     """Build a reusable :class:`RefineContext` shared across all ``n_starts``.
 
     Loads only the ``nk_ibz`` parent wavefunctions via ``wfn_loader.IBZRows`` and builds ``IBZKTable`` directly
@@ -2279,7 +2312,8 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
             preloaded_psi.clear()
         return _face_context(args, wfn, sym, fft_grid, Rinv=Rinv, tau=tau, kgrid=kgrid, shift=shift,
                              kvecs_full=kvecs_full, kpts=kpts_full, k_node_dev=k_node_dev, windows=windows,
-                             deck=deck, mesh=mesh, log=log, n_points=n_points, kept=kept)
+                             deck=deck, mesh=mesh, log=log, n_points=n_points, kept=kept,
+                             miller=miller, live=live, g_bounds=g_bounds, cells=cells)
 
     kgrid_c, stride = _choose_refine_kgrid(kgrid, sym, shift=shift) if downsample_k else (kgrid, (1, 1, 1))
     coarse_k_idx = None
@@ -2325,9 +2359,13 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
         log.info(f"  [refine] virtual-band sketch: [0..{l_top}) exact + [{l_top}..{nb_hull}) -> "
                  f"{s_vir.shape[0]} (nb {nb_hull} -> {nb_eff})")
 
-    cells = np.asarray(wfn.box_index(k="full_bz"))
+    if cells is None:
+        cells = np.asarray(wfn.box_index(k="full_bz"))
+    else:
+        cells = np.asarray(cells)
     refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
-    miller, live = box_cells_to_miller(cells, fft_grid)
+    if miller is None or live is None:
+        miller, live = box_cells_to_miller(cells, fft_grid)
     if coarse_k_idx is not None:
         miller = np.ascontiguousarray(miller[coarse_k_idx])
         live = np.ascontiguousarray(live[coarse_k_idx])

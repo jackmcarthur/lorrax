@@ -26,11 +26,11 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common import collectives
 
 
-@lru_cache(maxsize=16)
-def _slice_q_span_program(mesh_xy, width: int):
+@lru_cache(maxsize=32)
+def _slice_q_span_program(mesh_xy, width: int, replicated: bool = False):
     """Cached zero-communication slice ``v[q0:q0 + width]`` along axis 0 (dynamic ``q0``)."""
     w_i = int(width)
-    spec = P(None, "x", "y")
+    spec = P() if replicated else P(None, "x", "y")
 
     def _local(v, q0):
         return jax.lax.dynamic_slice_in_dim(v, q0, w_i, axis=0)
@@ -81,17 +81,16 @@ def _concat_q_program(mesh_xy, n_parts: int):
 
 
 @lru_cache(maxsize=8)
-def _take_q_rows_program(mesh_xy, rows_tuple: tuple[int, ...]):
-    """Cached axis-0 gather of arbitrary row indices on ``P(None, 'x', 'y')``."""
-    idx_np = np.asarray(rows_tuple, dtype=np.int32)
-    spec = P(None, "x", "y")
+def _take_q_rows_program(mesh_xy, replicated: bool = False):
+    """Cached axis-0 gather of traced row indices on ``P(None, 'x', 'y')`` (or replicated)."""
+    spec = P() if replicated else P(None, "x", "y")
 
-    def _local(v):
-        return jnp.take(v, jnp.asarray(idx_np), axis=0)
+    def _local(v, rows_idx):
+        return jnp.take(v, rows_idx, axis=0)
 
     return jax.jit(
         jax.shard_map(
-            _local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False,
+            _local, mesh=mesh_xy, in_specs=(spec, P()), out_specs=spec, check_vma=False,
         )
     )
 
@@ -327,13 +326,14 @@ class VSource:
             mesh = self._infer_mesh(mesh_xy)
             if int(self._source.shape[0]) == 1 and src_q == 0:
                 return self._source
-            if (getattr(getattr(self._source, "sharding", None), "is_fully_replicated", False)
-                    and ((self._shape[1] % int(mesh.shape["x"])) or (self._shape[2] % int(mesh.shape["y"])))):
-                return self._source[src_q:src_q + 1]
+            is_rep_ragged = bool(
+                getattr(getattr(self._source, "sharding", None), "is_fully_replicated", False)
+                and ((self._shape[1] % int(mesh.shape["x"])) or (self._shape[2] % int(mesh.shape["y"])))
+            )
             q0_dev = collectives.device_put_process_local_cached(
                 np.int32(src_q), NamedSharding(mesh, P()),
             )
-            return _slice_q_span_program(mesh, 1)(self._source, q0_dev)
+            return _slice_q_span_program(mesh, 1, replicated=is_rep_ragged)(self._source, q0_dev)
         if _is_disk_v(self._source):
             return self._source.read_1q_3d(src_q)
         return collectives.slice_host_spill(self._source, src_q, src_q + 1)
@@ -362,15 +362,20 @@ class VSource:
         if self._tier == "device":
             if contiguous and b0 == 0 and b1 == int(self._source.shape[0]):
                 return self._source
+            is_rep_ragged = bool(
+                getattr(getattr(self._source, "sharding", None), "is_fully_replicated", False)
+                and ((self._shape[1] % int(mesh.shape["x"])) or (self._shape[2] % int(mesh.shape["y"])))
+            )
             if contiguous:
-                if (getattr(getattr(self._source, "sharding", None), "is_fully_replicated", False)
-                        and ((self._shape[1] % int(mesh.shape["x"])) or (self._shape[2] % int(mesh.shape["y"])))):
-                    return self._source[b0:b1]
                 q0_dev = collectives.device_put_process_local_cached(
                     np.int32(b0), NamedSharding(mesh, P()),
                 )
-                return _slice_q_span_program(mesh, b1 - b0)(self._source, q0_dev)
-            return _take_q_rows_program(mesh, self._row_indices[q0_i:q1_i])(self._source)
+                return _slice_q_span_program(mesh, b1 - b0, replicated=is_rep_ragged)(self._source, q0_dev)
+            rows_dev = collectives.device_put_process_local_cached(
+                np.asarray(self._row_indices[q0_i:q1_i], dtype=np.int32),
+                NamedSharding(mesh, P()),
+            )
+            return _take_q_rows_program(mesh, replicated=is_rep_ragged)(self._source, rows_dev)
 
         if _is_disk_v(self._source):
             parts: list[jax.Array] = []

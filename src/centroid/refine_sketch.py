@@ -145,6 +145,34 @@ def fitted_sketch(n_points: int, n_k: int, fits) -> tuple[tuple[int, int, int], 
     return (k, k, 2 * k), (k_rule if k < k_rule else None)
 
 
+def sketch_plan_counts(left, right, n_occ: int, sizes):
+    """Pure-integer block layout of :func:`sketch_plan` without forming QR mixing matrices.
+
+    Returns ``(block_specs, left', right', n_occ')`` where each entry of ``block_specs`` is
+    ``(lo, hi, k_or_none)`` (an ``int`` sketch width when ``0 < K < hi - lo``, else ``None`` for an exact block).
+    """
+    (l0, l1), (r0, r1) = (int(v) for v in left), (int(v) for v in right)
+    o1 = min(max(int(n_occ), r0), r1)
+    k_l, k_o, k_v = (int(k) for k in sizes)
+    keep = max(l1, o1)
+    if k_l == 0 and k_o == 0 and l0 == r0 and 0 < k_v < r1 - keep:
+        # only the empty bands above the left window are sketched: the exact bands are held once and serve the
+        # left window and the bottom of the right window, as on the unsketched band axis
+        specs = [(l0, keep, None), (keep, keep, None), (keep, r1, k_v)]
+        return specs, (0, l1 - l0), (0, keep - l0 + k_v), o1 - l0
+    specs, counts = [], []
+    for (lo, hi), k in zip(((l0, l1), (r0, o1), (o1, r1)), (k_l, k_o, k_v)):
+        n = hi - lo
+        if 0 < k < n:
+            specs.append((lo, hi, k))
+            counts.append(k)
+        else:
+            specs.append((lo, hi, None))
+            counts.append(max(n, 0))
+    n_l, n_o, n_v = counts
+    return specs, (0, n_l), (n_l, n_l + n_o + n_v), n_l + n_o
+
+
 def sketch_plan(left, right, n_occ: int, sizes, *, seed: int, real: bool = False):
     """Band blocks and mixing matrices of the stochastic-orbital sketch.
 
@@ -165,27 +193,12 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int, real: bool = False
     unsketched axis, and only the bands above them are replaced (the first block then spans them and the second is
     empty).  Host numpy; one seed gives one sketch on every rank.
     """
-    (l0, l1), (r0, r1) = (int(v) for v in left), (int(v) for v in right)
-    o1 = min(max(int(n_occ), r0), r1)
-    k_l, k_o, k_v = (int(k) for k in sizes)
-    keep = max(l1, o1)
-    if k_l == 0 and k_o == 0 and l0 == r0 and 0 < k_v < r1 - keep:
-        # only the empty bands above the left window are sketched: the exact bands are held once and serve the
-        # left window and the bottom of the right window, as on the unsketched band axis
-        blocks = [(l0, keep, None), (keep, keep, None),
-                  (keep, r1, block_mix(seed, 2, r1 - keep, k_v, real=real))]
-        return blocks, (0, l1 - l0), (0, keep - l0 + k_v), o1 - l0
-    blocks, counts = [], []
-    for i, ((lo, hi), k) in enumerate(zip(((l0, l1), (r0, o1), (o1, r1)), sizes)):
-        n = hi - lo
-        if 0 < int(k) < n:
-            blocks.append((lo, hi, block_mix(seed, i, n, int(k), real=real)))
-            counts.append(int(k))
-        else:
-            blocks.append((lo, hi, None))
-            counts.append(max(n, 0))
-    n_l, n_o, n_v = counts
-    return blocks, (0, n_l), (n_l, n_l + n_o + n_v), n_l + n_o
+    specs, left_sk, right_sk, n_occ_sk = sketch_plan_counts(left, right, n_occ, sizes)
+    blocks = [
+        (lo, hi, None if k_blk is None else block_mix(seed, i, hi - lo, k_blk, real=real))
+        for i, (lo, hi, k_blk) in enumerate(specs)
+    ]
+    return blocks, left_sk, right_sk, n_occ_sk
 
 
 def block_mix(seed: int, block: int, n: int, k: int, *, real: bool = False) -> np.ndarray:
@@ -491,16 +504,21 @@ def chunk_plan(n_k: int, n_band: int, n_rows: int, n_s: int, n_g: int, n_dev: in
     return k_chunk, band_chunk
 
 
-def _mix_programs(mesh, k_chunk: int, n_rows: int, n_s: int, n_g: int):
-    """``(zeros, add, total)`` for one k chunk: per-device partial sums ``(n_dev, k_chunk, n_rows, n_s, n_G)``
-    sharded over the devices, a device's bands of one chunk added into its own partial sum, and one rank-ordered
-    sum over the devices that leaves the same array on every device."""
-    key = ("mix", mesh, int(k_chunk), int(n_rows), int(n_s), int(n_g))
+def _mix_programs(mesh, k_chunk: int, n_rows: int, n_s: int, n_g: int, r_blk: int | None = None):
+    """``(zeros, add_dense, add_exact, total)`` for one k chunk (``sharded=False`` path).
+
+    Per-device partial sums ``(n_dev, k_chunk, n_rows, n_s, n_G)`` are sharded over the devices and updated
+    in place via ``donate_argnums=(0,)``: active dense row tiles of height ``r_blk`` run a local GEMM only over
+    their non-zero support and 1-hot exact rows scatter-add with zero GEMM, followed by one rank-ordered sum
+    per k chunk at :meth:`ChunkMixer.end`.
+    """
+    rb = int(n_rows) if r_blk is None else int(r_blk)
+    key = ("mix", mesh, int(k_chunk), int(n_rows), int(n_s), int(n_g), rb)
     if key in _PROGRAMS:
         return _PROGRAMS[key]
     import jax
     import jax.numpy as jnp
-    from jax import shard_map
+    from jax import lax, shard_map
     from jax.sharding import NamedSharding, PartitionSpec
 
     from common.collectives import ordered_psum
@@ -508,24 +526,44 @@ def _mix_programs(mesh, k_chunk: int, n_rows: int, n_s: int, n_g: int):
     axes = tuple(mesh.axis_names)
     n_dev = int(mesh.devices.size)
     by_dev = PartitionSpec(axes)
+    ns_i = int(n_s)
+    ng_i = int(n_g)
 
-    def local_add(acc_loc, mix_loc, x_loc):     # this device's bands of one chunk into its own partial sum
+    def local_add_dense(acc_loc, mix_loc, x_loc, row_off):
         kc, bl = x_loc.shape[0], x_loc.shape[1]
-        part = jnp.einsum("sb,kbr->ksr", mix_loc, x_loc.reshape(kc, bl, n_s * n_g)).reshape(kc, n_rows, n_s, n_g)
-        return acc_loc + part[None]
+        part = jnp.einsum("sb,kbr->ksr", mix_loc, x_loc.reshape(kc, bl, ns_i * ng_i)).reshape(
+            kc, rb, ns_i, ng_i)
+        cur = lax.dynamic_slice_in_dim(acc_loc, row_off, rb, axis=2)
+        return lax.dynamic_update_slice_in_dim(acc_loc, cur + part[None], row_off, axis=2)
+
+    def local_add_exact(acc_loc, x_loc, dst_idx_loc, dst_mask_loc):
+        x_masked = jnp.where(dst_mask_loc[None, :, None, None], x_loc, jnp.zeros_like(x_loc))
+        return acc_loc.at[:, :, dst_idx_loc].add(x_masked[None])
 
     def local_sum(acc_loc):                     # one ordered sum over the devices: the same array everywhere
         return ordered_psum(acc_loc[0], axes) if n_dev > 1 else acc_loc[0]
 
-    zeros = jax.jit(lambda: jnp.zeros((n_dev, int(k_chunk), int(n_rows), int(n_s), int(n_g)), jnp.complex128),
+    zeros = jax.jit(lambda: jnp.zeros((n_dev, int(k_chunk), int(n_rows), ns_i, ng_i), jnp.complex128),
                     out_shardings=NamedSharding(mesh, by_dev))
-    add = jax.jit(shard_map(
-        local_add, mesh=mesh,
-        in_specs=(by_dev, PartitionSpec(None, axes), PartitionSpec(None, axes, None, None)),
-        out_specs=by_dev, check_vma=False))
+    add_dense = jax.jit(
+        shard_map(
+            local_add_dense, mesh=mesh,
+            in_specs=(by_dev, PartitionSpec(None, axes), PartitionSpec(None, axes, None, None), PartitionSpec()),
+            out_specs=by_dev, check_vma=False,
+        ),
+        donate_argnums=(0,),
+    )
+    add_exact = jax.jit(
+        shard_map(
+            local_add_exact, mesh=mesh,
+            in_specs=(by_dev, PartitionSpec(None, axes, None, None), PartitionSpec(axes), PartitionSpec(axes)),
+            out_specs=by_dev, check_vma=False,
+        ),
+        donate_argnums=(0,),
+    )
     total = jax.jit(shard_map(local_sum, mesh=mesh, in_specs=(by_dev,), out_specs=PartitionSpec(),
                               check_vma=False))
-    _PROGRAMS[key] = (zeros, add, total)
+    _PROGRAMS[key] = (zeros, add_dense, add_exact, total)
     return _PROGRAMS[key]
 
 
@@ -623,9 +661,10 @@ def _psum_row_slab_program(mesh):
     return _PROGRAMS[key]
 
 
-def _grid_slot_update_program(dev):
+def _grid_slot_update_program(dev=None):
     """In-place donated ``dynamic_update_slice`` for building ``(n_slots_dev, N1, N2, N3, ch_loc)`` without 2x HBM."""
-    key = ("grid_slot_upd", id(dev))
+    del dev
+    key = ("grid_slot_upd",)
     if key not in _PROGRAMS:
         import jax
         from jax import lax
@@ -1303,10 +1342,10 @@ class ChunkMixer:
         self._exact_col_lo = 0
         self._exact_col_hi = 0
         self._dense_tiles: list[tuple[int, int, int, int, int]] = []
-        if self.sharded:
-            self._prepare_sharded_plan()
+        if self.n_rows_pad > 0:
+            self._prepare_sparsity_plan()
 
-    def _prepare_sharded_plan(self) -> None:
+    def _prepare_sparsity_plan(self) -> None:
         """Partition ``m_rows`` into exact 1-hot rows (zero GEMM) and active-support dense row tiles (zero copy)."""
         self._r_blk = max(1, min(128, self.n_rows_pad))
         self._exact_mask = np.zeros(self.n_rows, dtype=bool)
@@ -1400,9 +1439,10 @@ class ChunkMixer:
             if self.device_bytes is not None and on_device > float(self.device_bytes):
                 return self._decline(f"a k chunk of {len(slots)} k needs {on_device / 2.0 ** 30:.1f} GiB per device "
                                      f"for the kept bands, above the {float(self.device_bytes) / 2.0 ** 30:.1f} allowed")
-            zeros, add, total = _mix_programs(self.mesh, len(slots), self.n_rows, self.n_s, self.n_g)
-            self._open = dict(slots=slots, acc=zeros(), add=add, total=total,
-                              seen=np.zeros(self.n_band, dtype=bool))
+            zeros, add_dense, add_exact, total = _mix_programs(
+                self.mesh, len(slots), self.n_rows, self.n_s, self.n_g, self._r_blk)
+            self._open = dict(slots=slots, acc=zeros(), add_dense=add_dense, add_exact=add_exact,
+                              total=total, seen=np.zeros(self.n_band, dtype=bool))
         self.seconds += time.perf_counter() - t0
 
     def add(self, lo: int, hi: int, arr) -> None:
@@ -1433,28 +1473,28 @@ class ChunkMixer:
         a_rel, b_rel = a - self.band0, b - self.band0
         if cur["seen"][a_rel:b_rel].any():
             return self._decline(f"bands [{a}, {b}) were shown twice for one k chunk")
-        if self.sharded:
-            dense_work: list[tuple[int, np.ndarray]] = []
-            for win_start, r0, r1, b_lo, b_hi in self._dense_tiles:
-                if b_lo >= b_rel or b_hi <= a_rel:
-                    continue
-                m_blk = np.zeros((self._r_blk, shape[1]), dtype=np.complex128)
-                dst_off = r0 - win_start
-                sub = m_blk[dst_off:dst_off + (r1 - r0)]
-                sub[:, a - lo:b - lo] = self.m_rows[r0:r1, a_rel:b_rel]
-                ex_sub = self._exact_mask[r0:r1]
-                if ex_sub.any():
-                    sub[ex_sub] = 0.0
-                if np.any(m_blk):
-                    dense_work.append((win_start, m_blk))
-            active_exact: list[list[tuple[int, int]]] = []
-            if self._exact_layers and self._exact_col_lo < b_rel and self._exact_col_hi > a_rel:
-                for layer in self._exact_layers:
-                    pairs = [(col + self.band0 - lo, layer[col]) for col in range(a_rel, b_rel) if col in layer]
-                    if pairs:
-                        active_exact.append(pairs)
-            if dense_work or active_exact:
-                rep = NamedSharding(self.mesh, PartitionSpec())
+        dense_work: list[tuple[int, np.ndarray]] = []
+        for win_start, r0, r1, b_lo, b_hi in self._dense_tiles:
+            if b_lo >= b_rel or b_hi <= a_rel:
+                continue
+            m_blk = np.zeros((self._r_blk, shape[1]), dtype=np.complex128)
+            dst_off = r0 - win_start
+            sub = m_blk[dst_off:dst_off + (r1 - r0)]
+            sub[:, a - lo:b - lo] = self.m_rows[r0:r1, a_rel:b_rel]
+            ex_sub = self._exact_mask[r0:r1]
+            if ex_sub.any():
+                sub[ex_sub] = 0.0
+            if np.any(m_blk):
+                dense_work.append((win_start, m_blk))
+        active_exact: list[list[tuple[int, int]]] = []
+        if self._exact_layers and self._exact_col_lo < b_rel and self._exact_col_hi > a_rel:
+            for layer in self._exact_layers:
+                pairs = [(col + self.band0 - lo, layer[col]) for col in range(a_rel, b_rel) if col in layer]
+                if pairs:
+                    active_exact.append(pairs)
+        if dense_work or active_exact:
+            rep = NamedSharding(self.mesh, PartitionSpec())
+            if self.sharded:
                 x_g = cur["band_to_g"](arr)
                 for win_start, m_blk in dense_work:
                     m_d = device_put_process_local(m_blk, rep)
@@ -1474,18 +1514,27 @@ class ChunkMixer:
                     idx_d.delete()
                     msk_d.delete()
                 x_g.delete()
-            cur["seen"][a_rel:b_rel] = True
-            self.seconds += time.perf_counter() - t0
-            return
-        mix_chunk = np.zeros((self.n_rows_pad, shape[1]), dtype=np.complex128)
-        mix_chunk[:self.n_rows, a - lo:b - lo] = self.m_rows[:, a_rel:b_rel]
-        mix_sh = NamedSharding(self.mesh, PartitionSpec(None, tuple(self.mesh.axis_names)))
-        mix_d = device_put_process_local(mix_chunk, mix_sh)
-        new = cur["add"](cur["acc"], mix_d, arr)
-        mix_d.delete()
-        if new is not cur["acc"] and not cur["acc"].is_deleted():
-            cur["acc"].delete()
-        cur["acc"] = new
+            else:
+                axes = tuple(self.mesh.axis_names)
+                mix_sh = NamedSharding(self.mesh, PartitionSpec(None, axes))
+                band_1d_sh = NamedSharding(self.mesh, PartitionSpec(axes))
+                for win_start, m_blk in dense_work:
+                    m_d = device_put_process_local(m_blk, mix_sh)
+                    off_d = device_put_process_local(np.int32(win_start), rep)
+                    cur["acc"] = cur["add_dense"](cur["acc"], m_d, arr, off_d)
+                    m_d.delete()
+                    off_d.delete()
+                for pairs in active_exact:
+                    dst_idx = np.zeros(shape[1], dtype=np.int32)
+                    dst_mask = np.zeros(shape[1], dtype=bool)
+                    for j_col, r_dst in pairs:
+                        dst_idx[j_col] = r_dst
+                        dst_mask[j_col] = True
+                    idx_d = device_put_process_local(dst_idx, band_1d_sh)
+                    msk_d = device_put_process_local(dst_mask, band_1d_sh)
+                    cur["acc"] = cur["add_exact"](cur["acc"], arr, idx_d, msk_d)
+                    idx_d.delete()
+                    msk_d.delete()
         cur["seen"][a_rel:b_rel] = True
         self.seconds += time.perf_counter() - t0
 
@@ -1549,6 +1598,63 @@ class ChunkMixer:
             cur["acc"].delete()
         self._done[cur["slots"]] = True
         self.seconds += time.perf_counter() - t0
+
+    def chunk_rows_band_sharded(
+        self,
+        slots,
+        row_lo: int,
+        row_hi: int,
+        *,
+        pad_to: int | None = None,
+    ):
+        """Return completed rows ``[row_lo, row_hi)`` for ``slots`` as ``(len(slots), nb_pad, n_s, n_G)``
+        band-sharded on ``P(None, mesh axes, None, None)``, or ``None`` if unavailable/declined.
+
+        Must be called right after :meth:`end` for ``slots`` so every process calls it lockstep.
+        """
+        if self.declined is not None or self.out is None:
+            return None
+        row_lo_i, row_hi_i = int(row_lo), int(row_hi)
+        n_sel = row_hi_i - row_lo_i
+        if n_sel <= 0 or row_lo_i < 0 or row_hi_i > self.n_rows:
+            return None
+        mapped = [int(s) for s in slots]
+        if self.row_slots is not None:
+            mapped = [int(self.row_slots[s]) for s in mapped]
+        if not mapped or not self._done[mapped].all():
+            return None
+
+        import jax
+        from jax.sharding import NamedSharding, PartitionSpec, SingleDeviceSharding
+        from common.collectives import device_put_process_local
+        from runtime.padding import padded_axis
+
+        axes = tuple(self.mesh.axis_names)
+        raw_target = max(n_sel, int(pad_to)) if pad_to is not None else n_sel
+        nb_pad = padded_axis(raw_target, self.n_dev, name="ChunkMixer.band_slice").carrier
+        global_shape = (len(mapped), nb_pad, self.n_s, self.n_g)
+        band_sh = NamedSharding(self.mesh, PartitionSpec(None, axes, None, None))
+
+        if isinstance(self.out, ShardedCarriedBands):
+            src = np.stack(
+                [self.out.gather_rows_lockstep(k_i, row_lo_i, row_hi_i) for k_i in mapped],
+                axis=0,
+            )
+        else:
+            src = np.asarray(self.out[mapped, row_lo_i:row_hi_i], dtype=np.complex128)
+
+        idx_map = band_sh.addressable_devices_indices_map(global_shape)
+        shards = []
+        for dev in self.mesh.local_devices:
+            bs = idx_map[dev][1]
+            b0 = 0 if bs.start is None else int(bs.start)
+            b1 = nb_pad if bs.stop is None else int(bs.stop)
+            buf = np.zeros((len(mapped), b1 - b0, self.n_s, self.n_g), dtype=np.complex128)
+            real_hi = min(b1, n_sel)
+            if real_hi > b0:
+                buf[:, :real_hi - b0] = src[:, b0:real_hi]
+            shards.append(device_put_process_local(buf, SingleDeviceSharding(dev)))
+        return jax.make_array_from_single_device_arrays(global_shape, band_sh, shards)
 
     def result(self) -> np.ndarray | None:
         """The mixed bands, or ``None`` (then :attr:`declined` says why)."""

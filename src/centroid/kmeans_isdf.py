@@ -20,7 +20,7 @@ algorithm needs live in :mod:`centroid.distribution`, not here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 
 import numpy as np
 import jax
@@ -466,53 +466,304 @@ def _local_update_packed(positions_frac, centroids_frac, rho_flat,
     return jax.ops.segment_sum(packed, labels, num_segments=n_c)
 
 
+def _row_min_with_ids(values, ids):
+    """``(min, winning_id)`` along axis 1 with lowest-id tie-breaking."""
+    def pick(a, b):
+        (av, ai), (bv, bi) = a, b
+        take_a = (av < bv) | ((av == bv) & (ai < bi))
+        return jnp.where(take_a, av, bv), jnp.where(take_a, ai, bi)
+
+    return lax.reduce(
+        (values, ids),
+        (jnp.array(jnp.inf, values.dtype),
+         jnp.array(np.iinfo(np.int32).max, jnp.int32)),
+        pick, (1,),
+    )
+
+
+_CELL_LIST_MIN_C = 4096
+"""Activate periodic spatial cell-list assignment when effective centroid count >= this."""
+
+_CELL_LIST_MAX_CELLS = 8192
+_CELL_LIST_P_BLOCK = 2048
+_CELL_LIST_S_BLK = 16
+_CELL_LIST_MAX_PATCH = 2048
+
+
+def _cell_list_dims(
+    metric_np: np.ndarray | None,
+    n_tot: int,
+    *,
+    min_c: int = _CELL_LIST_MIN_C,
+) -> tuple[int, int, int] | None:
+    """Choose periodic cell-list grid ``(B0, B1, B2)`` or ``None`` if below threshold."""
+    n_tot_i = int(n_tot)
+    if n_tot_i < int(min_c):
+        return None
+    target_cells = max(1, min(_CELL_LIST_MAX_CELLS, n_tot_i // 24))
+    if metric_np is None:
+        b = max(4, min(20, int(np.rint(target_cells ** (1.0 / 3.0)))))
+        dims = [b, b, b]
+    else:
+        g_inv_diag = np.diag(np.linalg.inv(np.asarray(metric_np, dtype=np.float64)))
+        heights = 1.0 / np.sqrt(np.maximum(g_inv_diag, 1e-30))
+        scale = (float(target_cells) / float(np.prod(heights))) ** (1.0 / 3.0)
+        dims = [max(1, int(np.rint(float(h) * scale))) for h in heights]
+    while dims[0] * dims[1] * dims[2] > _CELL_LIST_MAX_CELLS:
+        ax = int(np.argmax(dims))
+        dims[ax] = max(1, dims[ax] - 1)
+    if max(dims) < 4:
+        return None
+    return (int(dims[0]), int(dims[1]), int(dims[2]))
+
+
+def _assign_labels_cell_list_with_d2(
+    positions: jnp.ndarray,
+    centers: jnp.ndarray,
+    center_ids: jnp.ndarray,
+    metric: jnp.ndarray,
+    *,
+    cell_grid: tuple[int, int, int],
+    offsets: tuple[tuple[int, int, int], ...],
+    full_scan_fn,
+    max_cell_cap: int | None = None,
+    max_patch: int = _CELL_LIST_MAX_PATCH,
+):
+    """Exact periodic 27-neighbor CSR cell-list nearest assignment with certified fallback.
+
+    Returns ``(labels, best_d2)`` matching ``full_scan_fn(positions)`` exactly
+    (including lowest-label tie-breaking) on arbitrary skewed/hex/triclinic cells.
+    """
+    P = int(positions.shape[0])
+    n_tot = int(centers.shape[0])
+    dtype = metric.dtype
+    if P == 0:
+        return jnp.zeros((0,), dtype=jnp.int32), jnp.zeros((0,), dtype=dtype)
+
+    B0, B1, B2 = (int(v) for v in cell_grid)
+    n_cells = B0 * B1 * B2
+    cap_limit = (max(512, n_tot // 8) if max_cell_cap is None
+                 else max(1, int(max_cell_cap)))
+
+    c_wrap = centers % 1.0
+    c_ix = jnp.clip(jnp.floor(c_wrap[:, 0] * B0).astype(jnp.int32), 0, B0 - 1)
+    c_iy = jnp.clip(jnp.floor(c_wrap[:, 1] * B1).astype(jnp.int32), 0, B1 - 1)
+    c_iz = jnp.clip(jnp.floor(c_wrap[:, 2] * B2).astype(jnp.int32), 0, B2 - 1)
+    cid = (c_ix * B1 + c_iy) * B2 + c_iz
+
+    order = jnp.argsort(cid)
+    cid_sorted = cid[order]
+    c_sorted = centers[order]
+    id_sorted = center_ids[order]
+    counts = jnp.bincount(cid_sorted, length=n_cells)
+    ends = jnp.cumsum(counts)
+    starts = ends - counts
+    max_count = jnp.max(counts)
+    overflow = max_count > jnp.int32(cap_limit)
+
+    g_inv_diag = jnp.diag(jnp.linalg.inv(metric.astype(jnp.float64)))
+    r_safe_terms = [
+        1.0 / (float(b_dim) ** 2 * g_inv_diag[ax])
+        for ax, b_dim in enumerate((B0, B1, B2))
+        if b_dim >= 4
+    ]
+    r_safe_sq = r_safe_terms[0]
+    for term in r_safe_terms[1:]:
+        r_safe_sq = jnp.minimum(r_safe_sq, term)
+    margin = 0.999 if dtype == jnp.float32 else (1.0 - 1e-12)
+    r_safe_sq_eff = (margin * r_safe_sq).astype(dtype)
+
+    nbr_list = tuple(
+        (ox, oy, oz)
+        for ox in ((-1, 0, 1) if B0 >= 4 else tuple(range(B0)))
+        for oy in ((-1, 0, 1) if B1 >= 4 else tuple(range(B1)))
+        for oz in ((-1, 0, 1) if B2 >= 4 else tuple(range(B2)))
+    )
+    nbr_arr = jnp.asarray(nbr_list, dtype=jnp.int32)
+    n_nbr = len(nbr_list)
+
+    p_block = max(1, min(P, _CELL_LIST_P_BLOCK))
+    pad_p = (-P) % p_block
+    pos_pad = (
+        jnp.concatenate([positions, jnp.zeros((pad_p, 3), dtype=positions.dtype)], axis=0)
+        if pad_p else positions
+    ).reshape(-1, p_block, 3)
+
+    g00, g01, g02 = metric[0, 0], metric[0, 1], metric[0, 2]
+    g11, g12, g22 = metric[1, 1], metric[1, 2], metric[2, 2]
+    s_blk = _CELL_LIST_S_BLK
+    rel_iota = jnp.arange(s_blk, dtype=jnp.int32)
+    last_center = jnp.int32(max(0, n_tot - 1))
+
+    def _run_cell_scan(_):
+        def p_chunk_step(_carry, pos_blk):
+            p_wrap = pos_blk % 1.0
+            px = jnp.clip(jnp.floor(p_wrap[:, 0] * B0).astype(jnp.int32), 0, B0 - 1)
+            py = jnp.clip(jnp.floor(p_wrap[:, 1] * B1).astype(jnp.int32), 0, B1 - 1)
+            pz = jnp.clip(jnp.floor(p_wrap[:, 2] * B2).astype(jnp.int32), 0, B2 - 1)
+
+            init_d = jnp.full((p_block,), jnp.inf, dtype=dtype)
+            init_id = jnp.zeros((p_block,), dtype=jnp.int32)
+
+            def nbr_body(ni, n_carry):
+                best_d, best_id = n_carry
+                nx = (px + nbr_arr[ni, 0]) % B0
+                ny = (py + nbr_arr[ni, 1]) % B1
+                nz = (pz + nbr_arr[ni, 2]) % B2
+                ncid = (nx * B1 + ny) * B2 + nz
+                n_start = starts[ncid]
+                n_cnt = counts[ncid]
+                max_cnt = jnp.max(n_cnt)
+
+                def tile_cond(st):
+                    return st[0] < max_cnt
+
+                def tile_body(st):
+                    s0, cur_d, cur_id = st
+                    rel = s0 + rel_iota
+                    valid = rel[None, :] < n_cnt[:, None]
+                    slot = jnp.minimum(n_start[:, None] + rel[None, :], last_center)
+                    cand_pos = c_sorted[slot]
+                    cand_id = id_sorted[slot]
+                    dx0 = pos_blk[:, None, 0] - cand_pos[:, :, 0]
+                    dx0 = dx0 - jnp.round(dx0)
+                    dy0 = pos_blk[:, None, 1] - cand_pos[:, :, 1]
+                    dy0 = dy0 - jnp.round(dy0)
+                    dz0 = pos_blk[:, None, 2] - cand_pos[:, :, 2]
+                    dz0 = dz0 - jnp.round(dz0)
+                    d2 = None
+                    for ox_m, oy_m, oz_m in offsets:
+                        d2_o = _quadform_G(
+                            dx0 + ox_m, dy0 + oy_m, dz0 + oz_m,
+                            g00, g01, g02, g11, g12, g22,
+                        )
+                        d2 = d2_o if d2 is None else jnp.minimum(d2, d2_o)
+                    d2 = jnp.where(valid, d2, jnp.inf)
+                    tile_d, tile_id = _row_min_with_ids(d2, cand_id)
+                    take = (tile_d < cur_d) | ((tile_d == cur_d) & (tile_id < cur_id))
+                    return (
+                        s0 + jnp.int32(s_blk),
+                        jnp.where(take, tile_d, cur_d),
+                        jnp.where(take, tile_id, cur_id),
+                    )
+
+                _, best_d, best_id = lax.while_loop(
+                    tile_cond, tile_body, (jnp.int32(0), best_d, best_id),
+                )
+                return best_d, best_id
+
+            blk_d, blk_id = lax.fori_loop(0, n_nbr, nbr_body, (init_d, init_id))
+            return None, (blk_d, blk_id)
+
+        _, (all_d, all_id) = lax.scan(p_chunk_step, None, pos_pad, unroll=1)
+        cell_d2 = all_d.reshape(-1)[:P]
+        cell_lbl = all_id.reshape(-1)[:P]
+
+        uncert = (~jnp.isfinite(cell_d2)) | (cell_d2 >= r_safe_sq_eff)
+        n_uncert = jnp.sum(uncert)
+        patch_cap = max(1, min(P, int(max_patch)))
+
+        def _patch_uncert(_u):
+            u_idx = jnp.nonzero(uncert, size=patch_cap, fill_value=0)[0]
+            u_lbl, u_d2 = full_scan_fn(positions[u_idx])
+            valid_u = jnp.arange(patch_cap, dtype=jnp.int32) < n_uncert
+            safe_idx = jnp.where(valid_u, u_idx, jnp.int32(P))
+            patched_lbl = cell_lbl.at[safe_idx].set(u_lbl, mode="drop")
+            patched_d2 = cell_d2.at[safe_idx].set(u_d2, mode="drop")
+            return patched_lbl, patched_d2
+
+        def _handle_uncert(_u):
+            return lax.cond(
+                n_uncert <= jnp.int32(patch_cap),
+                _patch_uncert,
+                lambda _f: full_scan_fn(positions),
+                operand=None,
+            )
+
+        return lax.cond(
+            n_uncert == jnp.int32(0),
+            lambda _k: (cell_lbl, cell_d2),
+            _handle_uncert,
+            operand=None,
+        )
+
+    return lax.cond(
+        overflow,
+        lambda _f: full_scan_fn(positions),
+        _run_cell_scan,
+        operand=None,
+    )
+
+
 def _orbit_local_update_packed_fused(positions, reps, rho, labels, best_d2,
                                      n_rep, metric, offsets, R, Rinv, tau,
                                      tie_tol: float = 1e-10):
     """Orbit-aware accumulator with on-the-fly tie detection (ZERO ``(P, n_sym)``
-    ``tie_mask`` allocation and ONE symmetry pass instead of two).
+    ``tie_mask`` allocation and ONE symmetry pass whether ``best_d2`` is supplied
+    or ``None``).
 
     For each symmetry op ``s``, computes ``(d2_s, delta_image)`` in a single
-    fused pass, checks ``d2_s <= best_d2 + tie_tol`` on the fly, folds back
-    via scalar-FMA ``_matvec_3x3_T(delta_image, R[s])``, and accumulates only
-    ``(P, 3)`` ``sum_delta_rep`` and ``(P,)`` ``n_tied`` before one
+    fused pass, checks ties on the fly, folds back via scalar-FMA
+    ``_matvec_3x3_T(delta_image, R[s])``, and accumulates only ``(P, 3)``
+    ``sum_delta_rep`` and ``(P,)`` ``n_tied`` before one
     ``jax.ops.segment_sum(..., num_segments=n_rep)``.  When ``best_d2`` is
-    ``None`` (e.g. ``fp32_dist=True`` assignment), computes exact FP64
-    ``best_d2`` over the assigned rep's orbit ``O(P * n_sym)`` first so
-    tie-averaging and centroid updates stay 100% FP64 exact.
+    ``None`` (e.g. ``fp32_dist=True`` assignment), tracks ``cur_best`` alongside
+    ``(sum_delta_rep, n_tied)`` in ONE ``lax.fori_loop(0, n_sym)`` pass so
+    tie-averaging and centroid updates stay 100% FP64 exact at half the cost.
     """
     n_sym = R.shape[0]
     P = positions.shape[0]
     rep_per_point = reps[labels]                                # (P, 3)
 
     if best_d2 is None:
-        def _best_d2_body(s, cur_best):
-            image_p = _sym.r_action_forward_one(
+        def sym_body_single_pass(s, carry):
+            cur_best, sum_delta_rep, n_tied = carry
+            image_p = _sym.r_action_forward_one(                # (P, 3)
                 rep_per_point, Rinv[s], tau[s], wrap=False)
-            d2_s, _ = _min_image_d2_and_delta(
+            d2_s, delta_image = _min_image_d2_and_delta(
                 positions - image_p, metric, offsets)
-            return jnp.minimum(cur_best, d2_s)
+            delta_rep = _matvec_3x3_T(delta_image, R[s])        # (P, 3) fold-back
+            strictly_better = (~jnp.isfinite(cur_best)) | (d2_s < cur_best - tie_tol)
+            is_tied = (~strictly_better) & (d2_s <= cur_best + tie_tol)
+            new_best = jnp.where(
+                strictly_better, d2_s,
+                jnp.where(is_tied, jnp.minimum(cur_best, d2_s), cur_best),
+            )
+            new_sum = jnp.where(
+                strictly_better[:, None], delta_rep,
+                jnp.where(is_tied[:, None], sum_delta_rep + delta_rep, sum_delta_rep),
+            )
+            one = jnp.ones((P,), dtype=rho.dtype)
+            new_cnt = jnp.where(
+                strictly_better, one,
+                jnp.where(is_tied, n_tied + one, n_tied),
+            )
+            return new_best, new_sum, new_cnt
 
-        best_d2 = lax.fori_loop(
-            0, n_sym, _best_d2_body,
-            jnp.full((P,), jnp.inf, dtype=metric.dtype),
+        _, sum_delta_rep, n_tied = lax.fori_loop(
+            0, n_sym, sym_body_single_pass,
+            (
+                jnp.full((P,), jnp.inf, dtype=metric.dtype),
+                jnp.zeros((P, 3), dtype=rho.dtype),
+                jnp.zeros((P,), dtype=rho.dtype),
+            ),
         )
+    else:
+        def sym_body(s, carry):
+            sum_delta_rep, n_tied = carry
+            image_p = _sym.r_action_forward_one(                # (P, 3)
+                rep_per_point, Rinv[s], tau[s], wrap=False)
+            d2_s, delta_image = _min_image_d2_and_delta(
+                positions - image_p, metric, offsets)
+            tied = (d2_s <= best_d2 + tie_tol).astype(rho.dtype)  # (P,)
+            delta_rep = _matvec_3x3_T(delta_image, R[s])        # (P, 3) fold-back
+            return (sum_delta_rep + tied[:, None] * delta_rep,
+                    n_tied + tied)
 
-    def sym_body(s, carry):
-        sum_delta_rep, n_tied = carry
-        image_p = _sym.r_action_forward_one(                    # (P, 3)
-            rep_per_point, Rinv[s], tau[s], wrap=False)
-        d2_s, delta_image = _min_image_d2_and_delta(
-            positions - image_p, metric, offsets)
-        tied = (d2_s <= best_d2 + tie_tol).astype(rho.dtype)    # (P,)
-        delta_rep = _matvec_3x3_T(delta_image, R[s])            # (P, 3) fold-back
-        return (sum_delta_rep + tied[:, None] * delta_rep,
-                n_tied + tied)
-
-    sum_delta_rep, n_tied = lax.fori_loop(
-        0, n_sym, sym_body,
-        (jnp.zeros((P, 3), dtype=rho.dtype), jnp.zeros((P,), dtype=rho.dtype)),
-    )
+        sum_delta_rep, n_tied = lax.fori_loop(
+            0, n_sym, sym_body,
+            (jnp.zeros((P, 3), dtype=rho.dtype), jnp.zeros((P,), dtype=rho.dtype)),
+        )
     inv_n_tied = jnp.where(n_tied > 0, 1.0 / n_tied, 0.0)
     point_wd = (rho * inv_n_tied)[:, None] * sum_delta_rep
     point_w = jnp.where(n_tied > 0, rho, jnp.zeros((), dtype=rho.dtype))
@@ -566,16 +817,29 @@ def _orbit_finalize_update(reps, sum_wd, sum_w, metric, offsets, Rinv, tau):
 
 def _lloyd_step(positions, centroids, rho, metric, offsets,
                 n_c, c_block, grid_axis, *,
-                positions_f32=None, metric_f32=None):
+                positions_f32=None, metric_f32=None,
+                cell_grid: tuple[int, int, int] | None = None):
     """Assign → accumulate → move, with ONE packed ``(n_c, 4)`` grid psum."""
-    if positions_f32 is not None and metric_f32 is not None:
-        labels = assign_labels_chunked(
-            positions_f32, centroids.astype(jnp.float32), metric_f32,
-            n_c, c_block=c_block, offsets=offsets,
+    use_f32 = positions_f32 is not None and metric_f32 is not None
+    pos_d = positions_f32 if use_f32 else positions
+    cen_d = centroids.astype(jnp.float32) if use_f32 else centroids
+    met_d = metric_f32 if use_f32 else metric
+    if cell_grid is not None:
+        def _full(pts):
+            d2, lbl = _scan_nearest(
+                pts, _nan_pad_blocks(cen_d, n_c, c_block),
+                lambda block: _images_d2(pts, block[None], met_d, offsets),
+                c_block, met_d.dtype,
+            )
+            return lbl, d2
+
+        labels, _ = _assign_labels_cell_list_with_d2(
+            pos_d, cen_d, jnp.arange(n_c, dtype=jnp.int32), met_d,
+            cell_grid=cell_grid, offsets=offsets, full_scan_fn=_full,
         )
     else:
         labels = assign_labels_chunked(
-            positions, centroids, metric, n_c, c_block=c_block, offsets=offsets,
+            pos_d, cen_d, met_d, n_c, c_block=c_block, offsets=offsets,
         )
     local_packed = _local_update_packed(
         positions, centroids, rho, labels, n_c, metric, offsets,
@@ -592,19 +856,44 @@ def _lloyd_step(positions, centroids, rho, metric, offsets,
 def _orbit_lloyd_step(positions, reps, rho, metric, offsets,
                       R, Rinv, tau, n_rep, c_block, grid_axis, *,
                       positions_f32=None, metric_f32=None,
-                      Rinv_f32=None, tau_f32=None):
+                      Rinv_f32=None, tau_f32=None,
+                      cell_grid: tuple[int, int, int] | None = None):
     """Sym-aware Lloyd step: zero ``(P, n_sym)`` tie_mask, 1 fused ``segment_sum``
     + 1 packed ``(n_rep, 4)`` psum."""
-    if positions_f32 is not None and metric_f32 is not None:
+    use_f32 = positions_f32 is not None and metric_f32 is not None
+    pos_d = positions_f32 if use_f32 else positions
+    rep_d = reps.astype(jnp.float32) if use_f32 else reps
+    met_d = metric_f32 if use_f32 else metric
+    rinv_d = Rinv_f32 if use_f32 else Rinv
+    tau_d = tau_f32 if use_f32 else tau
+    if cell_grid is not None:
+        n_sym = R.shape[0]
+        unfolded = jax.vmap(
+            lambda r_s, t_s: _sym.r_action_forward_one(rep_d, r_s, t_s, wrap=True)
+        )(rinv_d, tau_d).reshape(n_sym * n_rep, 3)
+        rep_ids = jnp.tile(jnp.arange(n_rep, dtype=jnp.int32), n_sym)
+
+        def _full_orbit(pts):
+            return _assign_labels_orbit_nearest(
+                pts, rep_d, met_d, n_rep,
+                c_block=c_block, offsets=offsets, Rinv=rinv_d, tau=tau_d,
+            )
+
+        labels, cell_d2 = _assign_labels_cell_list_with_d2(
+            pos_d, unfolded, rep_ids, met_d,
+            cell_grid=cell_grid, offsets=offsets, full_scan_fn=_full_orbit,
+        )
+        best_d2 = None if use_f32 else cell_d2
+    elif use_f32:
         labels, _ = _assign_labels_orbit_nearest(
-            positions_f32, reps.astype(jnp.float32), metric_f32, n_rep,
-            c_block=c_block, offsets=offsets, Rinv=Rinv_f32, tau=tau_f32,
+            pos_d, rep_d, met_d, n_rep,
+            c_block=c_block, offsets=offsets, Rinv=rinv_d, tau=tau_d,
         )
         best_d2 = None
     else:
         labels, best_d2 = _assign_labels_orbit_nearest(
-            positions, reps, metric, n_rep, c_block=c_block,
-            offsets=offsets, Rinv=Rinv, tau=tau,
+            pos_d, rep_d, met_d, n_rep, c_block=c_block,
+            offsets=offsets, Rinv=rinv_d, tau=tau_d,
         )
     local_packed = _orbit_local_update_packed_fused(
         positions, reps, rho, labels, best_d2,
@@ -635,9 +924,12 @@ def make_lloyd_loop(
     offsets,
     *,
     R=None, Rinv=None, tau=None,
+    R_dev=None, Rinv_dev=None, tau_dev=None,
+    metric_np: np.ndarray | None = None,
     c_block: int = _DEFAULT_C_BLOCK,
     mesh_axis: str | tuple[str, ...] = 'x',
     fp32_dist: bool = False,
+    cell_list_min_c: int = _CELL_LIST_MIN_C,
 ):
     """Lloyd iteration to ``max(movement) < tolerance`` or ``max_steps``.
 
@@ -646,93 +938,117 @@ def make_lloyd_loop(
     back to the rep frame through the minimising symmetry image; without
     them each centroid is a literal point.
 
-    When ``fp32_dist=True``, distance assignment runs in fused FP32 (keeping
-    exact PBC min-image offsets and zero ``(P, c_block)`` HBM buffer) while
-    tie-averaging, weighted means, and canonicalisation stay 100% FP64.
-
-    The whole loop is one ``lax.while_loop`` that never returns to the
-    host, so convergence costs zero syncs per iteration.  Returns
-    ``(final_centroids, steps_taken, max_movement_sq)``.
-
-    In orbit mode the points may be one grid point per spatial orbit with
-    the orbit's summed weight (:func:`grid_orbit_representatives`): every
-    member of a point orbit has the same orbit distances and the same
-    rep-frame displacement, so the accumulators are unchanged.
+    ``max_steps``, ``tolerance``, and ``(R, Rinv, tau)`` are passed as traced
+    operands so the compiled loop in ``_LLOYD_LOOP_CACHE`` pins ZERO device
+    arrays and compiles ONCE across varying ``max_steps`` / ``tolerance``!
     """
     n_c = int(n_c)
-    max_steps = int(max_steps)
+    max_steps_i = int(max_steps)
     tol_f = float(tolerance)
     c_block = int(c_block)
     use_f32 = bool(fp32_dist)
     offsets_t = offsets if isinstance(offsets, tuple) else static_offsets(offsets)
     axis_key = (mesh_axis,) if isinstance(mesh_axis, str) else tuple(mesh_axis)
-    orbit_aware = R is not None
+    orbit_aware = (R is not None) or (R_dev is not None)
     if orbit_aware:
-        if Rinv is None or tau is None:
+        if (R is None and R_dev is None) or (Rinv is None and Rinv_dev is None) or (tau is None and tau_dev is None):
             raise ValueError("orbit mode requires all of (R, Rinv, tau)")
-        R_np = np.ascontiguousarray(R, dtype=np.int32)
-        Rinv_np = np.ascontiguousarray(Rinv, dtype=np.int32)
-        tau_np = np.ascontiguousarray(tau, dtype=np.float64)
-        sym_key = (
-            R_np.shape, R_np.tobytes(),
-            Rinv_np.shape, Rinv_np.tobytes(),
-            tau_np.shape, tau_np.tobytes(),
-        )
+        n_sym = int(R_dev.shape[0]) if R_dev is not None else int(np.asarray(R).shape[0])
+        n_eff = n_c * n_sym if n_c >= 256 else 0
     else:
-        sym_key = None
+        n_sym = 0
+        n_eff = n_c
+    cell_grid = _cell_list_dims(metric_np, n_eff, min_c=int(cell_list_min_c))
 
-    cache_key = (mesh, n_c, max_steps, tol_f, offsets_t, c_block, axis_key, sym_key, use_f32)
-    hit = _LLOYD_LOOP_CACHE.get(cache_key)
-    if hit is not None:
+    cache_key = (mesh, n_c, offsets_t, c_block, axis_key, orbit_aware, use_f32, cell_grid)
+    compiled = _LLOYD_LOOP_CACHE.get(cache_key)
+    if compiled is not None:
         _LLOYD_LOOP_CACHE[cache_key] = _LLOYD_LOOP_CACHE.pop(cache_key)
-        return hit
-
-    tol_sq = jnp.float64(tol_f) ** 2
-    if orbit_aware:
-        R_arr = jnp.asarray(R_np, dtype=jnp.int32)
-        Rinv_arr = jnp.asarray(Rinv_np, dtype=jnp.int32)
-        tau_arr = jnp.asarray(tau_np, dtype=jnp.float64)
-        Rinv_f32 = jnp.asarray(Rinv_np, dtype=jnp.float32) if use_f32 else None
-        tau_f32 = jnp.asarray(tau_np, dtype=jnp.float32) if use_f32 else None
     else:
-        R_arr = Rinv_arr = tau_arr = Rinv_f32 = tau_f32 = None
+        if orbit_aware:
+            def iterate(positions, centroids, rho, metric,
+                        max_steps_d, tol_sq_d, R_d, Rinv_d, tau_d):
+                pos_f32 = positions.astype(jnp.float32) if use_f32 else None
+                met_f32 = metric.astype(jnp.float32) if use_f32 else None
+                rinv_f32 = Rinv_d.astype(jnp.float32) if use_f32 else None
+                tau_f32 = tau_d.astype(jnp.float32) if use_f32 else None
 
-    def iterate(positions, centroids, rho, metric):
-        pos_f32 = positions.astype(jnp.float32) if use_f32 else None
-        met_f32 = metric.astype(jnp.float32) if use_f32 else None
+                def not_converged(state):
+                    _, step, max_mv_sq = state
+                    return (step < max_steps_d) & (max_mv_sq >= tol_sq_d)
 
-        def not_converged(state):
-            _, step, max_mv_sq = state
-            return (step < max_steps) & (max_mv_sq >= tol_sq)
+                def step_once(state):
+                    c, step, _ = state
+                    new_c, movement_sq = _orbit_lloyd_step(
+                        positions, c, rho, metric, offsets_t,
+                        R_d, Rinv_d, tau_d, n_c, c_block, mesh_axis,
+                        positions_f32=pos_f32, metric_f32=met_f32,
+                        Rinv_f32=rinv_f32, tau_f32=tau_f32,
+                        cell_grid=cell_grid,
+                    )
+                    return new_c, step + 1, jnp.max(movement_sq)
 
-        def step_once(state):
-            c, step, _ = state
-            if orbit_aware:
-                new_c, movement_sq = _orbit_lloyd_step(
-                    positions, c, rho, metric, offsets_t,
-                    R_arr, Rinv_arr, tau_arr, n_c, c_block, mesh_axis,
-                    positions_f32=pos_f32, metric_f32=met_f32,
-                    Rinv_f32=Rinv_f32, tau_f32=tau_f32,
+                return lax.while_loop(
+                    not_converged, step_once,
+                    (centroids, jnp.int32(0), jnp.float64(jnp.inf)),
                 )
-            else:
-                new_c, movement_sq = _lloyd_step(
-                    positions, c, rho, metric, offsets_t,
-                    n_c, c_block, mesh_axis,
-                    positions_f32=pos_f32, metric_f32=met_f32,
+
+            compiled = dist.grid_parallel_loop(
+                mesh, iterate, grid_axis=mesh_axis, who="make_lloyd_loop",
+                extra_replicated_ndims=(0, 0, 3, 3, 2),
+            )
+        else:
+            def iterate(positions, centroids, rho, metric, max_steps_d, tol_sq_d):
+                pos_f32 = positions.astype(jnp.float32) if use_f32 else None
+                met_f32 = metric.astype(jnp.float32) if use_f32 else None
+
+                def not_converged(state):
+                    _, step, max_mv_sq = state
+                    return (step < max_steps_d) & (max_mv_sq >= tol_sq_d)
+
+                def step_once(state):
+                    c, step, _ = state
+                    new_c, movement_sq = _lloyd_step(
+                        positions, c, rho, metric, offsets_t,
+                        n_c, c_block, mesh_axis,
+                        positions_f32=pos_f32, metric_f32=met_f32,
+                        cell_grid=cell_grid,
+                    )
+                    return new_c, step + 1, jnp.max(movement_sq)
+
+                return lax.while_loop(
+                    not_converged, step_once,
+                    (centroids, jnp.int32(0), jnp.float64(jnp.inf)),
                 )
-            return new_c, step + 1, jnp.max(movement_sq)
 
-        return lax.while_loop(
-            not_converged, step_once,
-            (centroids, jnp.int32(0), jnp.float64(jnp.inf)),
-        )
+            compiled = dist.grid_parallel_loop(
+                mesh, iterate, grid_axis=mesh_axis, who="make_lloyd_loop",
+                extra_replicated_ndims=(0, 0),
+            )
+        _LLOYD_LOOP_CACHE[cache_key] = compiled
+        while len(_LLOYD_LOOP_CACHE) > _LLOYD_LOOP_CACHE_MAX:
+            _LLOYD_LOOP_CACHE.pop(next(iter(_LLOYD_LOOP_CACHE)))
 
-    run = dist.grid_parallel_loop(
-        mesh, iterate, grid_axis=mesh_axis, who="make_lloyd_loop")
-    _LLOYD_LOOP_CACHE[cache_key] = run
-    while len(_LLOYD_LOOP_CACHE) > _LLOYD_LOOP_CACHE_MAX:
-        _LLOYD_LOOP_CACHE.pop(next(iter(_LLOYD_LOOP_CACHE)))
-    return run
+    R_host = None if (not orbit_aware or R_dev is not None) else np.ascontiguousarray(R, dtype=np.int32)
+    Rinv_host = None if (not orbit_aware or Rinv_dev is not None) else np.ascontiguousarray(Rinv, dtype=np.int32)
+    tau_host = None if (not orbit_aware or tau_dev is not None) else np.ascontiguousarray(tau, dtype=np.float64)
+
+    def _run_lloyd(positions, centroids, rho, metric):
+        max_steps_d = dist.place(np.int32(max_steps_i), mesh)
+        tol_sq_d = dist.place(np.float64(tol_f * tol_f), mesh)
+        if orbit_aware:
+            R_use = R_dev if R_dev is not None else dist.place(R_host, mesh)
+            Rinv_use = Rinv_dev if Rinv_dev is not None else dist.place(Rinv_host, mesh)
+            tau_use = tau_dev if tau_dev is not None else dist.place(tau_host, mesh)
+            return compiled(
+                positions, centroids, rho, metric,
+                max_steps_d, tol_sq_d, R_use, Rinv_use, tau_use,
+            )
+        return compiled(positions, centroids, rho, metric, max_steps_d, tol_sq_d)
+
+    _run_lloyd._compiled = compiled
+    _run_lloyd._cache_key = cache_key
+    return _run_lloyd
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -924,8 +1240,11 @@ class PreparedKMeansGrid:
     R_np: np.ndarray | None = None
     Rinv_np: np.ndarray | None = None
     tau_np: np.ndarray | None = None
+    R_dev: jax.Array | None = None
     Rinv_dev: jax.Array | None = None
     tau_dev: jax.Array | None = None
+    metric_np: np.ndarray | None = None
+    active_filtered: bool = False
 
     def release(self) -> None:
         """Delete all owned device buffers cleanly (idempotent)."""
@@ -934,7 +1253,7 @@ class PreparedKMeansGrid:
             "positions", "rho_flat",
             "lloyd_positions", "lloyd_rho",
             "init_positions", "init_rho",
-            "metric_tensor", "Rinv_dev", "tau_dev",
+            "metric_tensor", "R_dev", "Rinv_dev", "tau_dev",
         ):
             arr = getattr(self, attr, None)
             if isinstance(arr, jax.Array) and id(arr) not in seen:
@@ -955,6 +1274,7 @@ def prepare_kmeans_grid(
     tau=None,
     return_labels: bool = True,
     orbit_init: bool | None = None,
+    min_active_points: int = 1,
 ) -> PreparedKMeansGrid:
     """Precompute and upload reusable device grid and symmetry state for k-means."""
     if init_method not in ('kpp', 'random'):
@@ -972,16 +1292,20 @@ def prepare_kmeans_grid(
         R_np = np.ascontiguousarray(R, dtype=np.int32)
         Rinv_np = np.ascontiguousarray(Rinv, dtype=np.int32)
         tau_np = np.ascontiguousarray(tau, dtype=np.float64)
+        R_dev = dist.place(R_np, mesh)
         Rinv_dev = dist.place(Rinv_np, mesh)
         tau_dev = dist.place(tau_np, mesh)
         log.debug(f"PBC min-image offsets: {len(offsets)} (1 ⇒ orthorhombic); "
                   f"orbit mode: on (n_sym={int(R_np.shape[0])})")
     else:
-        R_np = Rinv_np = tau_np = Rinv_dev = tau_dev = None
+        R_np = Rinv_np = tau_np = R_dev = Rinv_dev = tau_dev = None
         log.debug(f"PBC min-image offsets: {len(offsets)} (1 ⇒ orthorhombic); "
                   "orbit mode: off")
 
     shape = tuple(int(n) for n in rho.shape)
+    min_active = max(1, int(min_active_points))
+    can_filter_vacuum = (not return_labels) and (int(rho.size) > 65536)
+    active_filtered = False
     # Orbit mode: reduce to one grid point per spatial orbit BEFORE k-means++
     # on production grids (>65,536 points, or when orbit_init=True) as well as
     # always in Lloyd.  Small regression grids (<=65,536 points, e.g. hsuite)
@@ -989,13 +1313,34 @@ def prepare_kmeans_grid(
     # orbit-reduced representatives.
     reduced = (grid_orbit_representatives(rho, Rinv_np, tau_np, R=R_np)
                if orbit_aware else None)
+    if reduced is not None and can_filter_vacuum:
+        pos_mask = np.isfinite(reduced[1]) & (reduced[1] > 0.0)
+        n_pos = int(np.count_nonzero(pos_mask))
+        if n_pos >= min_active and n_pos < reduced[0].size:
+            reduced = (reduced[0][pos_mask], reduced[1][pos_mask])
+            active_filtered = True
+
+    active_non_orbit: tuple[np.ndarray, np.ndarray] | None = None
+    if reduced is None and can_filter_vacuum:
+        flat_rho = np.asarray(rho, dtype=np.float64).reshape(-1)
+        pos_mask = np.isfinite(flat_rho) & (flat_rho > 0.0)
+        n_pos = int(np.count_nonzero(pos_mask))
+        if n_pos >= min_active and n_pos < flat_rho.size:
+            active_idx = np.flatnonzero(pos_mask)
+            active_non_orbit = (active_idx, flat_rho[active_idx])
+            active_filtered = True
+
     use_orbit_init = (reduced is not None) and (
         True if init_method == 'random' else
         (bool(orbit_init) if orbit_init is not None else int(rho.size) > 65536)
     )
-    need_full_grid = (not use_orbit_init) or (
-        init_method == 'random' and not orbit_aware and int(rho.size) <= 65536
-    ) or return_labels
+    need_full_grid = (
+        return_labels
+        or (active_non_orbit is None and (
+            (not use_orbit_init)
+            or (init_method == 'random' and not orbit_aware and int(rho.size) <= 65536)
+        ))
+    )
     if need_full_grid:
         positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
         n_grid_logical, n_grid_padded = grid.logical, grid.carrier
@@ -1008,12 +1353,19 @@ def prepare_kmeans_grid(
         lloyd_positions, lloyd_rho, lloyd_grid = dist.place_points(
             reduced[0], reduced[1], shape, mesh, mesh_axis)
         log.debug(f"Orbit-reduced grid: {reduced[0].size} grid-orbit "
-                  f"representatives of {n_grid_logical} points")
+                  f"representatives of {n_grid_logical} points"
+                  f"{' (vacuum filtered)' if active_filtered else ''}")
+    elif active_non_orbit is not None:
+        lloyd_positions, lloyd_rho, lloyd_grid = dist.place_points(
+            active_non_orbit[0], active_non_orbit[1], shape, mesh, mesh_axis)
+        log.debug(f"Vacuum-filtered active grid: {active_non_orbit[0].size} "
+                  f"active points of {n_grid_logical}")
     else:
         lloyd_positions, lloyd_rho, lloyd_grid = positions, rho_flat, grid
 
     init_positions, init_rho, init_grid = (
-        (lloyd_positions, lloyd_rho, lloyd_grid) if use_orbit_init
+        (lloyd_positions, lloyd_rho, lloyd_grid)
+        if (use_orbit_init or active_non_orbit is not None)
         else (positions, rho_flat, grid)
     )
     return PreparedKMeansGrid(
@@ -1038,8 +1390,11 @@ def prepare_kmeans_grid(
         R_np=R_np,
         Rinv_np=Rinv_np,
         tau_np=tau_np,
+        R_dev=R_dev,
         Rinv_dev=Rinv_dev,
         tau_dev=tau_dev,
+        metric_np=metric_np,
+        active_filtered=active_filtered,
     )
 
 
@@ -1102,6 +1457,7 @@ def weighted_kmeans_jax(
             avec, rho, mesh=mesh, mesh_axis=mesh_axis,
             init_method=init_method, R=R, Rinv=Rinv, tau=tau,
             return_labels=return_labels, orbit_init=orbit_init,
+            min_active_points=N_c,
         )
 
     temp_full_arrays: tuple[jax.Array, jax.Array] | None = None
@@ -1120,19 +1476,26 @@ def weighted_kmeans_jax(
             prepared.n_grid_logical, prepared.n_grid_padded
         )
         use_dist_random = (init_method == 'random') and (orbit_aware or n_grid_logical > 65536)
-        use_orbit_random = (
-            use_dist_random and orbit_aware and (reduced is not None)
+        use_reduced_init = (
+            (init_grid is not None)
             and (N_c <= init_grid.logical)
+            and (prepared.use_orbit_init or prepared.active_filtered)
+        )
+        use_orbit_random = (
+            use_dist_random and use_reduced_init
+            and ((orbit_aware and reduced is not None) or prepared.active_filtered)
         )
         need_full_now = (
             (init_method == 'random' and not use_orbit_random)
-            or (init_method == 'kpp' and not prepared.use_orbit_init)
+            or (init_method == 'kpp' and not use_reduced_init)
             or return_labels
         )
         if need_full_now and positions is None:
             positions, rho_flat, grid = dist.place_grid(rho, mesh, mesh_axis)
             n_grid_logical, n_grid_padded = grid.logical, grid.carrier
             temp_full_arrays = (positions, rho_flat)
+            if init_method == 'kpp' and not use_reduced_init:
+                init_positions, init_rho, init_grid = positions, rho_flat, grid
 
         log.debug(f"Grid: {Nx}×{Ny}×{Nz} = {n_grid_logical} points; N_c = {N_c}")
 
@@ -1176,6 +1539,8 @@ def weighted_kmeans_jax(
         lloyd = make_lloyd_loop(
             mesh, N_c, max_steps, tolerance, offsets,
             R=prepared.R_np, Rinv=prepared.Rinv_np, tau=prepared.tau_np,
+            R_dev=prepared.R_dev, Rinv_dev=prepared.Rinv_dev, tau_dev=prepared.tau_dev,
+            metric_np=prepared.metric_np,
             c_block=c_block_use, mesh_axis=mesh_axis, fp32_dist=bool(fp32_dist),
         )
         with timing.section("lloyd"):
@@ -1183,7 +1548,7 @@ def weighted_kmeans_jax(
                 lloyd_positions, centroids, lloyd_rho, metric_tensor,
             )
             centroids.block_until_ready()
-        if owns_prepared and reduced is not None:
+        if owns_prepared and (reduced is not None or prepared.active_filtered):
             lloyd_positions.delete()
             lloyd_rho.delete()
         steps = int(steps)
@@ -1208,7 +1573,9 @@ def weighted_kmeans_jax(
                     # Preserve the sharding-compatible padded shape, but make the
                     # non-grid tail impossible to mistake for a physical cluster
                     # assignment in any downstream inspection or pruning path.
-                    labels = labels.at[n_grid_logical:].set(-1)
+                    labels = dist.mask_tail_sentinel(
+                        labels, n_grid_logical, mesh, mesh_axis,
+                    )
                 labels.block_until_ready()
 
         max_mv_sq_host = float(max_mv_sq)
@@ -1353,28 +1720,20 @@ def ensure_unique_centroids(
     return out.astype(float) / fft_grid
 
 
-@lru_cache(maxsize=4)
-def _grid_orbit_canonical_cached(
+def _compute_grid_orbit_canonical(
     grid_tuple: tuple[int, int, int],
-    rinv_bytes: bytes,
-    rinv_shape: tuple[int, ...],
-    tau_bytes: bytes,
-    tau_shape: tuple[int, ...],
-    r_bytes: bytes | None,
+    rinv_arr: np.ndarray,
+    tau_arr: np.ndarray,
+    reciprocals: np.ndarray,
+    *,
+    validate: bool = True,
 ) -> np.ndarray:
     grid = np.asarray(grid_tuple, dtype=np.int64)
-    rinv = np.frombuffer(rinv_bytes, dtype=np.int64).reshape(rinv_shape)
-    tau = np.frombuffer(tau_bytes, dtype=np.float64).reshape(tau_shape)
-    if r_bytes is not None:
-        reciprocals = np.frombuffer(r_bytes, dtype=np.int64).reshape(rinv_shape)
-    else:
-        reciprocals = np.rint(
-            np.linalg.inv(rinv.astype(np.float64))).astype(np.int64)
     canonical = np.arange(int(np.prod(grid)), dtype=np.int64)
-    for reciprocal, shift in zip(reciprocals, tau):
+    for reciprocal, shift in zip(reciprocals, tau_arr):
         row = _sym.fft_grid_pullback_perm(
             reciprocal[None], shift[None] * (2.0 * np.pi), grid,
-            validate=True)[0]
+            validate=bool(validate))[0]
         canonical = np.minimum(canonical, row)
     canonical.flags.writeable = False
     return canonical
@@ -1383,16 +1742,18 @@ def _grid_orbit_canonical_cached(
 _GRID_ORBIT_CANONICAL_CACHE: dict = {}
 
 
-def grid_orbit_canonical(fft_grid, Rinv, tau, *, R=None) -> np.ndarray:
+def grid_orbit_canonical(
+    fft_grid, Rinv, tau, *, R=None, validate: bool = True,
+) -> np.ndarray:
     """``(N_grid,)`` read-only flat index of each FFT-grid point's smallest-index
     orbit member under ``r' = Rinv·r + τ`` (every operation of the group).
 
     Streams one service-owned grid permutation at a time and caches the
-    resulting read-only table (bounded LRU, maxsize=4) so Lloyd and
-    ``_restore_orbit_pool`` share a single full-grid scan.  When ``R``
-    (reciprocal-space rotations, ``inv(Rinv)``) is provided, avoids calling
-    ``np.linalg.inv(Rinv)``.  Raises the service's ``RuntimeError`` when a
-    translation is off the grid.
+    resulting read-only table (bounded LRU, maxsize=4) so
+    ``symmetrize_on_grid``, Lloyd, and ``_restore_orbit_pool`` share a single
+    full-grid scan.  When ``R`` (reciprocal-space rotations, ``inv(Rinv)``) is
+    provided, avoids calling ``np.linalg.inv(Rinv)``.  Raises the service's
+    ``RuntimeError`` when a translation is off the grid.
     """
     grid_tuple = tuple(int(v) for v in np.asarray(fft_grid, dtype=np.int64).reshape(3))
     rinv_arr = np.ascontiguousarray(Rinv, dtype=np.int64)
@@ -1400,6 +1761,7 @@ def grid_orbit_canonical(fft_grid, Rinv, tau, *, R=None) -> np.ndarray:
         _sym.exact_translations(np.ascontiguousarray(tau, dtype=np.float64)),
         dtype=np.float64,
     )
+    tau_arr = np.ascontiguousarray(np.where(tau_arr == 0.0, 0.0, tau_arr), dtype=np.float64)
     cache_key = (grid_tuple, rinv_arr.tobytes(), rinv_arr.shape,
                  tau_arr.tobytes(), tau_arr.shape)
     hit = _GRID_ORBIT_CANONICAL_CACHE.get(cache_key)
@@ -1408,17 +1770,19 @@ def grid_orbit_canonical(fft_grid, Rinv, tau, *, R=None) -> np.ndarray:
         _GRID_ORBIT_CANONICAL_CACHE[cache_key] = _GRID_ORBIT_CANONICAL_CACHE.pop(cache_key)
         return hit
 
-    r_bytes = None
+    reciprocals = None
     if R is not None:
         r_arr = np.ascontiguousarray(R, dtype=np.int64)
         eye3 = np.eye(3, dtype=np.int64)
         if (r_arr.shape == rinv_arr.shape and np.all(
                 np.einsum('sij,sjk->sik', r_arr, rinv_arr) == eye3[None, :, :])):
-            r_bytes = r_arr.tobytes()
+            reciprocals = r_arr
+    if reciprocals is None:
+        reciprocals = np.rint(
+            np.linalg.inv(rinv_arr.astype(np.float64))).astype(np.int64)
 
-    canonical = _grid_orbit_canonical_cached.__wrapped__(
-        grid_tuple, cache_key[1], cache_key[2], cache_key[3], cache_key[4],
-        r_bytes,
+    canonical = _compute_grid_orbit_canonical(
+        grid_tuple, rinv_arr, tau_arr, reciprocals, validate=bool(validate),
     )
     _GRID_ORBIT_CANONICAL_CACHE[cache_key] = canonical
     while len(_GRID_ORBIT_CANONICAL_CACHE) > 4:

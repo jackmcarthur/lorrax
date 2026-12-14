@@ -416,8 +416,8 @@ def test_w27e_4a_isdf_and_dyson_layout_receipts_distinguish_route_c(monkeypatch)
         # C) Ahead of solve_w (no RoutingDecision yet): Route C (batch_reshard) -> local-batch,
         #    while distributed provider -> dist-face.
         distrib_la.reset_routing_decisions()
-        import gw.w_isdf as w_isdf_mod
-        monkeypatch.setattr(w_isdf_mod, "_dyson_route_plan", lambda *a, **k: ("distributed", 1 << 30, 1))
+        import gw.w_dyson as w_dyson_mod
+        monkeypatch.setattr(w_dyson_mod, "_dyson_route_plan", lambda *a, **k: ("distributed", 1 << 30, 1))
         assert _dyson_la_route_label(
             "distributed", meta, 4, mesh, batched_route="batch_reshard",
         ) == "local-batch"

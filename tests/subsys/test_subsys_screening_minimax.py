@@ -668,7 +668,8 @@ def test_zstore_gamma_dipole_window_contour_zgemm_node_poly_and_spole_moments(me
         sizes = rng.integers(1, 20, 24).astype(np.int64)
         packing = ([np.arange(int(s), dtype=np.int64) for s in sizes], sizes, np.argsort(-sizes, kind="stable"))
         monkeypatch.setattr(cku, "_unfold_orbit_packing", lambda _p, _pk=packing: _pk)
-        monkeypatch.setattr(zmb, "owner_orbit_batches", lambda _p, _m, _nr, *, c_target: int(c_target))
+        from isdf import route_g as _route_g
+        monkeypatch.setattr(_route_g, "owner_orbit_batches", lambda _p, _m, _nr, *, c_target: int(c_target))
         zmb._BEST_ORBIT_BATCHES_CACHE.clear()
         got_c = zmb.best_owner_orbit_batches(SimpleNamespace(trial=trial), mu_pad=int(sizes.sum()), n_ranks=4, c_max=int(sizes.sum()))
         best_cost = min(-(-len(cku._partition_orbit_bins(packing, 1, c)[1]) // 4) * (cku._partition_orbit_bins(packing, 1, c)[2] + 1) for c in range(int(sizes.sum()), 0, -1))

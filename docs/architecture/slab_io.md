@@ -1,32 +1,23 @@
 # SlabIO — the sharded-slab HDF5 transport
 
-`file_io.slab_io.SlabIO` moves mesh-sharded arrays between device memory and
-HDF5 files, one hyperslab per rank, through collective MPI-IO in the PHDF5 FFI
-(CUDA, ROCm, and CPU legs). This page owns the tile contract, the caller-facing
-API and what a call site may and may not assume of it, close-time error
-agreement and the commit receipt, the one-owner-per-file rule, the launcher
-requirement, the striping, DVS, and collective-I/O rules, the restart-read
-path, the per-rank streamed tier (files, capacity probe, lifetime, cleanup),
-the HDF5 operation journal, and SlabIO's refusals. It does not own design
-rulings ([`decisions.md`](decisions.md)), the native FFI layer
-([`ffi_layout.md`](ffi_layout.md) §5–§7), env-var spellings
-([`../reference/env_vars.md`](../reference/env_vars.md)), padded-axis receipts
-([`padding.md`](padding.md)), or restart-bundle contents
-([`../drivers.md`](../drivers.md)).
-
-`file_io.slab_io` is L3 and imports only downhill; the FFI is imported lazily
-so `file_io` imports without a built library. Since Wave 19.5,
-`file_io/__init__.py` uses PEP 562 lazy `__getattr__` exports (`_LAZY_EXPORTS`),
-importing service re-exports (`WfnLoader`, `WFNReader`, `ZetaLoader` →
-`file_io.restart_bundle.open_zeta`, `read_bgw_vcoul`, …) and submodules only on
-attribute access (calling `ffi._services.ensure_on_path()` automatically for
-service names) with zero cold-start import cascade.
+`file_io.slab_io.SlabIO` (L3; lazy FFI and PEP 562 `__getattr__` exports in
+`file_io/__init__.py`) moves mesh-sharded arrays between device memory and HDF5
+files, one hyperslab per rank, through collective MPI-IO in the PHDF5 FFI
+(CUDA, ROCm, and CPU legs). It owns the tile contract, API, close-time error
+agreement and commit receipt, one-owner-per-file rule, launcher/striping/DVS
+rules, restart-read path, rank-local scratch and streamed tiers, operation
+journal, and refusals. Design rulings live in [`decisions.md`](decisions.md),
+FFI internals in [`ffi_layout.md`](ffi_layout.md) §5–§7, env spellings in
+[`../reference/env_vars.md`](../reference/env_vars.md), padding in
+[`padding.md`](padding.md), and bundle contents in [`../drivers.md`](../drivers.md).
 
 ## Reuse this for…
 
 | need | symbol | module | mesh sharding | inputs → outputs |
 |---|---|---|---|---|
-| Collective sharded HDF5 write/read | `SlabIO(path, *, mode, mesh)` | `file_io.slab_io` | any `NamedSharding` on `mesh` (`('x','y')`) | `create_dataset` / `write_slab` / `read_slab` / `read_slabs` / `read_multi` / `read_small` / `write_attr` |
+| Collective sharded HDF5 write/read | `SlabIO(path, *, mode, mesh, expected_bytes=None)` | `file_io.slab_io` | any `NamedSharding` on `mesh` (`('x','y')`) | `create_dataset(..., early_alloc=)` / `write_slab(..., async_contig=)` / `read_slab` / `read_slabs` / `read_multi` / `open_prefetch` / `read_small` / `write_attr` |
+| Async POSIX contiguous prefetch & write | `SlabIO.open_prefetch`, `write_slab(..., async_contig=True)` | `file_io.slab_io` (`_slab_io_contig`) | `P(None, 'x', 'y')` | `4 × 64 MiB` async POSIX read-ahead (`<= 256 MiB` strips) & `early_alloc=True` direct contiguous writes |
+| Ephemeral rank-local POSIX scratch spills | `RankLocalScratchFile`; `QDiskSpill`, `ZDiskSpill`, `DiskPoleStore` | `file_io._rank_local_scratch`, `file_io.slab_io`, `gw.mpa.poles` | per-rank private unlinked fd | `unlink_on_open=True`, `POSIX_FADV_DONTNEED`, `<= 256 MiB` stage cap, deadlock-free `agree_io_error` |
 | Multi-window ascending union read (WFN, sparse `q`) | `SlabIO.read_slabs` | `file_io.slab_io` | `P(..., window_axis=None, ...)` | `(name, shape, offsets, valid_shapes, partition_spec, window_axis)` → async stacked `jax.Array` |
 | Multi-dataset batched read (`H5Dread_multi`) | `SlabIO.read_multi` | `file_io.slab_io` | shared `partition_spec` | `[{name, shape, offset, valid_shape?, dtype?}, ...]` → `[jax.Array, ...]` |
 | Mesh-divisible carrier shape for a read | `mesh_divisible_shape` | `file_io.slab_io` | `partition_spec` on `mesh` | `(shape, mesh, partition_spec)` → padded `tuple[int, ...]` |
@@ -40,86 +31,42 @@ service names) with zero cold-start import cascade.
 
 ## The tile contract {#contract}
 
-**Each rank reads and writes only its own hyperslab. SlabIO never materialises
-more than one rank's tile.** At production scale (`V_qmunu` `(64, 20000, 20000)`
-complex128 = 381 GiB), gathering a global array onto one rank OOMs a node.
+**Each rank reads and writes only its own hyperslab; SlabIO never materialises
+more than one rank's tile.** `write_slab` writes each rank's local shard in its
+existing sharding without resharding or gathering; `read_slab(..., partition_spec=...)`
+returns a `jax.Array` sharded that way; files store logical arrays (independent
+of mesh/`P`, pad rows clipped).
 
-- `write_slab` writes each rank's local shard in its existing sharding without
-  resharding, gathering, or replicating an operand on the handle's mesh.
-- `read_slab(..., partition_spec=...)` returns a `jax.Array` sharded that way;
-  each rank reads only its block.
-- Files store the **logical** array. Bytes on disk are independent of the mesh
-  or rank count that wrote them; pad rows never reach disk.
-
-**Host staging**, per open `_FfiBackend` handle (rounded to 2 MiB, freed at
-`close`; inspect with `ffi.io.staging_totals()` → `(live_contexts, staged_bytes)`):
-
-- **Write staging (CUDA/ROCm legs).** One pinned host buffer grows to the
-  largest local tile written. `read_slabs` reuses it as at most three chunks of
-  `max(one output row, 256 MiB)`.
-- **Read staging.** A second buffer sized to the local tile read; freed after
-  copy completion if > 32 MiB.
-- **CPU host leg.** Writes read the XLA buffer in place; only reads stage.
-
-**Device memory & zero-compile fast paths.**
-
-- `write_slab` retains its operand until `H5Dwrite` finishes. The process-wide
-  collective lane holds at most 2 queued writes plus 1 in flight
-  (`retained_previous_write_inputs == 3` on `_FfiBackend`, `0` on
-  `_SerialBackend`); callers price their active producer separately.
-- `write_device_scratch(name, value)` quotes per-rank device scratch bytes for
-  `write_slab(name, value)` without dispatch, sharing `_write_route` with
-  `write_slab`: it prices collective/as-is writes, file-order piece
-  redistribution (`_file_order_piece_bytes`), and returns `0` for small
-  deferred replicated writes. It excludes retained inputs and host staging.
-- **Small replicated writes (`<= 16 MiB` per write, `<= 32 MiB` per handle)**
-  on writable handles (excluding `lorrax_io_committed` and datasets already
-  written via PHDF5) are deferred to the rank-0 h5py commit at `close()` (0 XLA
-  compiles, 0 collective `H5Dwrite` launches); a subsequent sharded write or
-  read flushes/overlays them automatically.
-- **Small replicated reads (`<= 16 MiB`)** take `phdf5_read_whole` + host
-  slice/pad + `device_put_process_local` (0 XLA compiles).
-- **Small GPU read destinations (`<= 16 MiB` per rank)** on CUDA/ROCm allocate
-  donatable zero tiles via `device_put_process_tiles` (0 XLA compiles); CPU
-  PJRT and larger slabs use a cached `jnp.zeros` jit (preserving 64-byte
-  alignment for posted-control buffer-address matching).
-
-**File-order redistribution (writes & reads).** `_write_route` /
-`_file_order_plan` chooses how each `write_slab` leaves:
-
-- **Row-block pieces, independent.** Pieces of `lead` indices of the lead axis
-  × `rows` of split axis `k` × trailing axes whole (capped at
-  `_FILE_ORDER_PIECE_BYTES = 64 MiB`/rank) are sliced inside a manual
-  `shard_map` from a device-resident piece counter (clamping ragged tail pieces
-  so one compiled shape serves all pieces), exchanged by one volume-preserving
-  `all_to_all` per mesh axis so rank `r` owns contiguous rows, and written via
-  `lorrax_phdf5_write_independent`. Only unsharded axes are cut/indexed.
-- **As-is, independent.** Operands already laid out as contiguous row blocks
-  with per-rank runs >= 1 MiB (`_FILE_ORDER_MIN_RUN`) write independently with
-  no copy.
-- **As-is, collective (`lorrax_phdf5_write`).** Everything else: `P = 1`, tiny
-  slabs, runs < 1 MiB, sharded axes that would have to be sliced, or
-  unsupported compound sharding orders.
-- **Distributed reads (`_file_order_read_plan`).** `read_slab` with leading
-  axes before `k` replicated and remaining mesh axes on trailing dimensions
-  (e.g. face `(q, μ_X, ν_Y)` restart tensors) reads 64 MiB row-block pieces,
-  inverse-exchanges on device, and donates/updates the output in place while
-  overlapping exchange with the next piece's `H5Dread`. Every other layout uses
-  one collective `H5Dread`.
-
-**One collective lane per process.** All async `_FfiBackend` writes share one
-queue and worker (`_slab_io_ffi._CollectiveLane`) so collective HDF5 calls
-leave in identical program order on every rank and never deadlock across
-handles. Before any handle's next HDF5 call (open, create, read, write, close),
-every queued write and in-flight async read (`read_slab`, `read_slabs`,
-`read_multi`) finishes.
-
-**O(global array) exceptions (use only for O(1)-sized data):** `read_slab`
-without `partition_spec` (reads full extent replicated) and `write_slab` of a
-host/replicated operand (staged process-locally with no collective). A sharded
-operand on another mesh over the same devices in the same order is relabelled
-with zero movement; any other foreign mesh refuses with
-`GATE slab_io_foreign_mesh`.
+- **Host staging** (per `_FfiBackend`, rounded to 2 MiB, freed at `close`;
+  `ffi.io.staging_totals()` → `(live_contexts, staged_bytes)`): CUDA/ROCm hold
+  one pinned write buffer (reused by `read_slabs` as `<= 3` chunks of
+  `max(1 row, 256 MiB)`) and one read buffer (freed after copy if `> 32 MiB`);
+  CPU reads the XLA buffer in place on write and stages only reads.
+- **Device memory & zero-compile fast paths:** `_CollectiveLane` retains at most
+  `3` write operands on `_FfiBackend` (`2` queued + `1` in flight; `0` on
+  `_SerialBackend`). `write_device_scratch(name, value)` quotes per-rank scratch
+  without dispatch (sharing `_write_route`). Small replicated writes (`<= 16 MiB`/write,
+  `<= 32 MiB`/handle, excluding committed/PHDF5 datasets) defer to rank-0 h5py
+  at `close()` (auto-flushed on same-handle read/sharded write). Small
+  replicated reads (`<= 16 MiB`) use `phdf5_read_whole` + `device_put_process_local`,
+  and small GPU read destinations (`<= 16 MiB`/rank) allocate via
+  `device_put_process_tiles` (`0` XLA compiles; CPU/larger slabs use cached
+  `jnp.zeros` jit for 64-byte posted-control alignment).
+- **File-order redistribution (`_write_route` / `_file_order_plan`):**
+  - *Row-block pieces, independent:* `<= 64 MiB`/rank (`_FILE_ORDER_PIECE_BYTES`)
+    pieces sliced in manual `shard_map` over unsharded axes, exchanged by one
+    volume-preserving `all_to_all`/mesh axis, written via `lorrax_phdf5_write_independent`.
+  - *As-is, independent:* contiguous row blocks with runs `>= 1 MiB` (`_FILE_ORDER_MIN_RUN`), zero copy.
+  - *As-is, collective (`lorrax_phdf5_write`):* `P = 1`, tiny slabs, runs `< 1 MiB`, or unsupported shardings.
+  - *Distributed reads (`_file_order_read_plan`):* leading replicated axes + trailing
+    mesh axes (e.g. `(q, μ_X, ν_Y)`) read 64 MiB row-block pieces, inverse-exchange
+    in place, and overlap exchange with the next `H5Dread`; others use collective `H5Dread`.
+- **One collective lane per process:** `_slab_io_ffi._CollectiveLane` serializes
+  all async `_FfiBackend` writes in identical rank order and drains queued writes
+  plus in-flight async reads before any handle's next HDF5 call.
+- **O(global) exceptions (O(1) data only):** `read_slab` without `partition_spec`
+  and replicated/host `write_slab`. Foreign meshes over identical ordered devices
+  relabel with zero movement; any other foreign mesh refuses (`GATE slab_io_foreign_mesh`).
 
 ## One transport per geometry {#one-transport}
 
@@ -155,9 +102,10 @@ with SlabIO(path, mode="r", mesh=mesh_xy) as io:
 
 | call | collective | effect |
 |---|---|---|
-| `SlabIO(path, *, mode, mesh)` | yes | Opens collectively (`mode` required: `'w'` unlinks/replaces inode, `'a'` appends, `'r'` reads; `mesh` required). |
-| `create_dataset(name, *, shape, dtype, attrs=None)` | yes | Pre-creates contiguous logical dataset (idempotent on exact match; mismatch refuses). Enforces the DVS write gate (`GATE collective_write_on_dvs`). Drains prior writes first. `attrs` land at `close()`. |
-| `write_slab(name, A, *, offset=None, global_shape=None, valid_shape=None, dtype=None, require_finite=False)` | yes, **async** | Enqueues hyperslab write (clips pad rows to dataset extent). `require_finite=True` scans local bytes natively (`kWriteFlagRequireFinite`, no reduction/D2H); non-finite ranks write `H5S_NONE` and fail at `close()`/next read (`GATE slab_io_write_finite`). |
+| `SlabIO(path, *, mode, mesh, expected_bytes=None)` | yes | Opens collectively (`mode` required: `'w'` unlinks/replaces inode and applies size-aware Lustre prestriping when `expected_bytes` is given, `'a'` appends, `'r'` reads; `mesh` required). |
+| `create_dataset(name, *, shape, dtype, attrs=None, early_alloc=False)` | yes | Pre-creates contiguous logical dataset (idempotent on exact match; mismatch refuses; `early_alloc=True` pre-allocates contiguous raw extents for direct async POSIX writes). Enforces `GATE collective_write_on_dvs`. Drains prior writes first. `attrs` land at `close()`. |
+| `write_slab(name, A, *, offset=None, global_shape=None, valid_shape=None, dtype=None, require_finite=False, async_contig=False)` | yes, **async** | Enqueues hyperslab write (clips pad rows to dataset extent). `async_contig=True` routes contiguous 1-$q$ / `early_alloc` slabs through the bounded `<= 256 MiB` pure-POSIX worker lane in `_slab_io_contig.py`. `require_finite=True` scans local bytes natively (`kWriteFlagRequireFinite`, no reduction/D2H); non-finite ranks write `H5S_NONE` and fail at `close()`/next read (`GATE slab_io_write_finite`). |
+| `open_prefetch(dataset, ...)` / `probe_contiguous(dataset)` | yes | Opens a bounded `4 × 64 MiB` async POSIX prefetch reader (`<= 256 MiB` strips, pure-POSIX worker threads, `agree_io_error` before scatter) over contiguous datasets such as `V_qmunu` and `W0_qmunu`. |
 | `read_slab(name, *, shape=None, dtype=None, offset=None, valid_shape=None, mesh=None, partition_spec=None, as_numpy=False)` | yes, **async** (sync if `as_numpy` or `<= 16 MiB` replicated) | Returns a `jax.Array` sharded `partition_spec` (zero-filled past dataset). Tracked on `_CollectiveLane`; next HDF5 entry point or `close()` waits. |
 | `read_slabs(name, *, shape, offsets, valid_shapes, partition_spec, window_axis, dtype=None, mesh=None)` | yes, **async** (band-block transfer is independent MPI-IO) | Reads `n` disjoint ascending windows of `shape` stacked at `window_axis` in one union `H5Dread`. Posted controls hold only this rank's counts (`O(n_windows)` Python setup). Consumer: [`wfn_loader`](../services/wfn_loader.md). |
 | `read_multi(requests, *, partition_spec, mesh=None)` | yes, **async** | Batches N same-rank, same-`partition_spec` requests (`{name, shape, offset?, valid_shape?, dtype?}`) into one `PhdfReadMulti` (`H5Dread_multi`, HDF5 >= 1.14) dispatch. Duplicate requests alias; distinct slices of one dataset split into waves; file-row-eligible requests take the file-row path. Missing handler refuses (`GATE slab_io_read_multi`). |
@@ -174,25 +122,17 @@ datasets instead of closing and reopening in `"a"`.
 
 ### Shapes, padding and offsets
 
-- **Types:** N-D (`N >= 1`) in `float32`, `float64`, `int32`, `int64`,
-  `complex64`, `complex128` (h5py `{r, i}` compound). Scalars go via
-  `write_attr` / `read_small`.
-- **Write extent:** `min(A.shape, dataset - offset)` per dim; pad rows past the
-  dataset drop automatically. Replica mesh axes select only coordinate 0 to
-  write; other replicas enter with an empty selection.
-- **Dataset extent:** taken from `create_dataset`, then `global_shape`, then
-  `A.shape` (call `create_dataset` with logical shape before writing padded
-  arrays; conflicting `global_shape` refuses).
-- **Read extent:** `shape=None` with `partition_spec` rounds up via
-  `mesh_divisible_shape` with zero fill past the dataset. Explicit `shape` must
-  be mesh-divisible (e.g., `runtime.padding.padded_mu_extent` from
-  [`padding.md`](padding.md)).
-- **`valid_shape`:** ragged-chunk override; exceeding slab or dataset extent
-  refuses on every rank.
+- **Types & controls:** N-D (`N >= 1`) in `float32/64`, `int32/64`, `complex64/128`
+  (h5py `{r, i}` compound; scalars via `write_attr`/`read_small`); requires
+  `jax_enable_x64` (`runtime.bootstrap()`).
+- **Extents & pads:** writes clip to `min(A.shape, dataset - offset)` (only
+  replica coordinate 0 writes); dataset extent comes from `create_dataset` →
+  `global_shape` → `A.shape` (conflict refuses). Reads round up via
+  `mesh_divisible_shape` with zero fill (explicit `shape` must be mesh-divisible,
+  [`padding.md`](padding.md)); `valid_shape` overrides ragged chunks (OOB refuses).
 - **On disk:** contiguous, `H5D_ALLOC_TIME_EARLY`, `H5D_FILL_TIME_NEVER`,
-  `H5F_LIBVER_LATEST`. Geometry of pre-existing datasets costs one cached
-  collective `lrx_phdf5_dataset_geometry` query.
-- **64-bit controls:** `jax_enable_x64` must be enabled (`runtime.bootstrap()`).
+  `H5F_LIBVER_LATEST`; pre-existing geometry cached via one collective
+  `lrx_phdf5_dataset_geometry`.
 
 ### What a call site may not assume {#may-assume}
 
@@ -212,40 +152,28 @@ datasets instead of closing and reopening in `"a"`.
 
 ## Close, error agreement and the commit receipt {#commit}
 
-`close()` executes the same sequence on every rank:
+`close()` executes identically on every rank: (1) drain queued writes (recording
+sticky errors without skipping collectives), (2) collective `H5Fclose`, (3)
+release the [one-owner](#one-owner) FFI claim, (4) `agree_io_error(stage="SlabIO.data_close")`
+via the host control store (4096-byte receipt, zero device collectives; any rank
+error raises `GATE io_global_commit` on every rank and publishes nothing), (5)
+`"r"` handles return here, (6) `_publish_metadata` runs `rank0_transaction(stage="SlabIO.metadata_commit")`:
+all ranks materialize/finite-check deferred data, then rank 0 reopens via
+`open_h5_settled(path, "a")`, writes deferred slabs/attrs, flushes, and sets
+`lorrax_io_committed = 1` last. Any read on a `"w"`/`"a"` handle after writes
+drains the lane and runs `agree_io_error(stage="SlabIO.read_after_write")` first.
 
-1. Drain queued writes (recording any sticky writer error without skipping collectives).
-2. Collective `H5Fclose`.
-3. Release the [one-owner](#one-owner) FFI claim.
-4. `common.collectives.agree_io_error(stage="SlabIO.data_close")` via the host
-   control store (4096-byte receipt, no device collective). Any rank error
-   raises `GATE io_global_commit: path=…; stage=…; failing rank=R; …` on every
-   rank and publishes nothing.
-5. `"r"` handles return here.
-6. `_publish_metadata` runs `rank0_transaction(stage="SlabIO.metadata_commit")`:
-   every rank materialises (and finite-checks) deferred metadata/slabs, then
-   rank 0 reopens via `open_h5_settled(path, "a")`, writes deferred slabs,
-   `write_attr` datasets, and dataset attributes, flushes, and sets
-   `lorrax_io_committed = 1` last.
-
-**The receipt (`file_io.commit_state.COMMIT_STATE = "lorrax_io_committed"`):**
-int32 `(1,)`. Writable opens create and explicitly write `0` before caller data
-(required because `H5D_FILL_TIME_NEVER`). `"a"` and `"r"` check on rank 0 that
-existing files are committed (skipping the serial preflight only for read-only
-opens inside `file_io._slab_io_ffi.prechecked_ro_open(path)`, e.g. `WfnLoader`
-on an already-settled `WFN.h5`). Legacy/serial files lacking the dataset are
-accepted. External rank-0 mutations must run inside `rank0_transaction`,
-clearing the receipt before mutating and setting `1` last.
-
-**Settled serial opens (`file_io.commit_state.open_h5_settled`):** all serial
-h5py opens of existing files use `open_h5_settled` (retries transient Lustre
-`"truncated file"` superblock size views up to `SETTLE_TIMEOUT_S = 60.0` s, or
-`GUARD_SETTLE_S = 5.0` s for pre-fit guards; refuses `driver="mpio"` and
-`swmr=True`). Replicated metadata reads use `rank0_read_payload` (rank-0
-`open_h5_settled` + host broadcast) to prevent P-way Lustre MDS storms.
-
-**Read after write.** Any read on a `"w"`/`"a"` handle after writes drains the
-lane and runs `agree_io_error(stage="SlabIO.read_after_write")` before reading.
+- **Commit receipt (`file_io.commit_state.COMMIT_STATE = "lorrax_io_committed"`):**
+  int32 `(1,)`, explicitly written `0` before caller data (required under
+  `H5D_FILL_TIME_NEVER`). `"a"`/`"r"` verify on rank 0 (skipped only inside
+  `prechecked_ro_open(path)` for settled read-only inputs like `WFN.h5`); legacy
+  files without the dataset are accepted. External rank-0 mutations must run in
+  `rank0_transaction`. **W30-C abort guard (Rule 9E):** on exception or aborted
+  close, `SlabIO.__exit__` and writers never stamp `COMMIT_STATE = 1`.
+- **Settled serial opens (`open_h5_settled` / `rank0_read_payload`):** retries
+  transient Lustre `"truncated file"` views (`SETTLE_TIMEOUT_S = 60.0` s,
+  `GUARD_SETTLE_S = 5.0` s; refuses `driver="mpio"` and `swmr=True`) and avoids
+  P-way MDS storms by broadcasting rank-0 metadata.
 
 ---
 
@@ -320,51 +248,24 @@ the uncached probe for `lorrax_phdf5_read_kchunk_union`.
 ## Striping, DVS gate, and collective I/O {#tuning}
 
 <a id="defaults"></a>
-**Collective vs independent transfers.** Bulk writes follow `_write_route`
-(independent row-block pieces >= 1 MiB, else collective `H5Dwrite`).
-`read_slabs` decides per call identically across ranks: whole-trailing-dim
-windows (WFN band blocks) use independent MPI-IO; short strided windows
-(tangential bank rectangles) stay collective. Metadata ops are independent,
-alignment is 4 MiB, and ROMIO collective-buffering hints are left to ROMIO.
-
-**DVS collective write gate (`GATE collective_write_on_dvs`).** Cray DVS serves
-collective MPI-IO at stripe width 1 (~70 MB/s). On writable `_FfiBackend`
-handles, `SlabIO.create_dataset` checks `file_io.paths.dvs_reason(path)`
-(`/proc/self/mounts` fstype `dvs` or site profile `[filesystems]
-compute_dvs_roots`) and refuses any dataset exceeding
-`DVS_COLLECTIVE_LIMIT = 1 GiB`. Fix: place the output directory (or `tmp/`
-symlink) on striped scratch (`$PSCRATCH` on Perlmutter).
-
-**Striping policy (`file_io.commit_state._stripe_policy(nranks)`):**
-
-```
-striping_factor = clamp(nranks, 4, 128)
-striping_unit   = power of 2 nearest in log2 to (nranks/16) MiB, clamped to [1, 4] MiB
-                  → 1 MiB (< 22.6 ranks), 2 MiB (to 45.3), 4 MiB (> 45.3)
-```
-
-ROMIO sets `cb_nodes = min(striping_factor, nranks)`. Python
-(`commit_state._stripe_policy`) and C++ (`phdf5/context.cc::stripe_policy_*`)
-derive the identical policy independently; `_FfiBackend` does **not** re-export
-env vars (respecting `runtime.env_guard`). Explicit overrides:
-`LORRAX_PHDF5_STRIPE_COUNT` (non-negative integer; `0` disables hints; negative
-refuses) and `LORRAX_PHDF5_STRIPE_SIZE_FS` (`<number>[k|M|G]`). Serial h5py
-writers creating large files call
-`file_io.commit_state.prestripe_new_file(path, expected_bytes=...)` (uses
-`size_aware_stripe_policy` + native `LL_IOC_LOV_SETSTRIPE` ioctl, falling back
-to `lfs setstripe`) so later parallel reads are not pinned to 1 stripe.
-
-**Inode layout:** `"w"` unlinks `path` on rank 0 + barriers so `H5Fcreate`
-makes a fresh striped inode (unlink failure refuses; truncation would keep old
-striping). After `"w"` create, rank 0 checks `lustre.lov` xattr and warns on
-mismatch. On `"r"` opens >= 1 GiB, rank 0 logs the inode's actual stripe layout
-and warns on 1-stripe files; large `read_slab` calls emit non-blocking `START`
-/ 60 s `PROGRESS` / `COMPLETE` heartbeats on rank 0.
-
-**Measuring:** `LORRAX_DEBUG_PRINT=1` enables both ROMIO hint dumps and
-`file_io.io_timing.SlabIOTiming` (writes per-rank `slab_io_timing.rankNNN.log`
-with API wall + native `lrx_phdf5_close_timed` H5D totals). Measure cold reads
-on a disjoint node set from the writer.
+- **Collective vs independent:** bulk writes follow `_write_route` (independent
+  row-block pieces `>= 1 MiB`, else collective); `read_slabs` uses independent
+  MPI-IO for whole-trailing-dim windows (WFN band blocks) and collective for
+  strided rectangles. Metadata ops are independent; alignment is 4 MiB.
+- **DVS write gate (`GATE collective_write_on_dvs`):** on writable `_FfiBackend`
+  handles, `create_dataset` checks `file_io.paths.dvs_reason(path)` and refuses
+  datasets `> DVS_COLLECTIVE_LIMIT = 1 GiB` on Cray DVS (place outputs or `tmp/`
+  on striped scratch like `$PSCRATCH`).
+- **Striping policy (`commit_state._stripe_policy` / `phdf5/context.cc`):**
+  `striping_factor = clamp(P, 4, 128)`, `striping_unit = clamp(pow2_near(P/16 MiB), 1 MiB, 4 MiB)`
+  (`cb_nodes = min(striping_factor, P)`). Both Python and C++ derive it
+  independently (no env re-export); overrides: `LORRAX_PHDF5_STRIPE_COUNT` and
+  `LORRAX_PHDF5_STRIPE_SIZE_FS`. Serial creators call `prestripe_new_file(path, expected_bytes=...)`
+  (`LL_IOC_LOV_SETSTRIPE` ioctl / `lfs setstripe` fallback).
+- **Inode layout & telemetry:** `"w"` unlinks `path` on rank 0 + barriers so
+  fresh stripe hints apply (rank 0 warns on `lustre.lov` mismatch; `"r"` `>= 1 GiB`
+  warns on 1-stripe files and logs 60 s heartbeats). `LORRAX_DEBUG_PRINT=1`
+  enables ROMIO hint dumps and `slab_io_timing.rankNNN.log` (`SlabIOTiming`).
 
 ---
 
@@ -386,11 +287,11 @@ SlabIO open together:
    - `V_qmunu`, `S_qmunu`, `V0_noG0_munu` at `P(…, "x", "y")` (padded μ carrier,
      unfolded if q-IBZ, or retained as `QirrOperator` if `retain_v_wedge=True`);
    - `psi_parent_y` `(nk, n, s, μ)` (and `psi_parent_y_transverse` when
-     present) at face sharding `P(None, "x", None, "y")`, then derives
-     `psi_mun_parent` `(nk, s, μ, n)` at `P(None, None, "x", "y")` on device
-     via `_psi_nmu_to_mun_program` (one point-to-point `to_transpose_partner`
-     swap of `1/P` bytes on square meshes, zero all-gather — v3 drops the
-     duplicate on-disk `*_mun` dataset);
+     present) at face sharding `P(None, "x", None, "y")` — v3 drops the
+     duplicate on-disk `*_mun` dataset, and on square non-bispinor meshes
+     GWJAX retains strictly **`1× psi_parent`** (`psi_nmu` only), deriving
+     per-slab transposed slices on demand via one point-to-point
+     `to_transpose_partner` swap (`1/P` bytes, zero all-gather) when needed;
    - small replicated `G0_mu_nu` and `enk_full` via `read_small`, staged
      process-locally via `device_put_process_local`.
 
@@ -400,34 +301,46 @@ the dataset's μ extent.
 
 ---
 
-## The per-rank streamed tier {#streamed-tier}
+## The per-rank streamed tier & rank-local scratch {#streamed-tier}
 
-`file_io.slab_io.StreamedBank` (`file_io/_slab_io_rank.py`) stores write-once,
-read-once per-device `(μ_X, ν_Y)` operator tiles with no inter-rank data
-movement (used by tangential `chi`, `moments`, and `bank_<field>` stores; tier
-selection in [`memory-model.md`](memory-model.md#streamed-chi-bank) and
-[`tangential_model.md`](tangential_model.md#1-one-map)). Every lifecycle call
-ends in `agree_io_error` across all ranks.
+Two per-rank non-collective tiers avoid inter-rank data movement while keeping
+Host RAM `O(1)`:
+
+1. **`RankLocalScratchFile` (`src/file_io/_rank_local_scratch.py`, W30-C single owner):**
+   backs all ephemeral rank-local disk spills — `QDiskSpill` (`C_q → B_q`,
+   `χ₀_static → χ₀_probe`), `ZDiskSpill` (batch-leading contiguous `ZStore`),
+   and `DiskPoleStore` / `DiskPoleSource` (GN/HL-PPM and MPA poles). Every
+   scratch file opens with `unlink_on_open=True` (zero orphan files even on
+   `SIGKILL`), advises `POSIX_FADV_DONTNEED`, caps host staging strictly at
+   `<= 256 MiB`, runs pure POSIX `pread`/`pwrite` on worker threads (zero
+   JAX/NCCL/MPI/HDF5 off-thread), and agrees sticky errors across ranks via
+   `common.collectives.agree_io_error` (AST-sealed by
+   `tools/lint/test_spill_and_backend_hygiene_lint.py`).
+2. **`file_io.slab_io.StreamedBank` (`file_io/_slab_io_rank.py`):** stores
+   write-once, read-once per-device `(μ_X, ν_Y)` operator tiles for tangential
+   `chi`, `moments`, and `bank_<field>` stores (tier selection in
+   [`memory-model.md`](memory-model.md#streamed-chi-bank) and
+   [`tangential_model.md`](tangential_model.md#1-one-map)). Every lifecycle call
+   ends in `agree_io_error` across all ranks.
 
 | `kind` | store per device |
 |---|---|
 | `host` | anonymous pre-faulted `mmap` buffer |
 | `file` | `<run dir>/<label>_tangential/streamed_bank/<label>.<device id>` (unlinked immediately after open; 4 × 4 MiB Lustre pre-stripe via `prestripe_new_file`, `O_DIRECT` with buffered fallback, `fallocate` where supported) |
 
-- **Layout & integrity:** each segment's `[q, rows, cols]` tile is page-padded
-  and stored contiguously per output (`output·S + segment_start`), with a
-  device-computed 64-bit digest per `(output, q)` verified on read.
+- **Layout & integrity (`StreamedBank`):** each segment's `[q, rows, cols]`
+  tile is page-padded and stored contiguously per output
+  (`output·S + segment_start`), with a device-computed 64-bit digest per
+  `(output, q)` verified on read.
 - **Write/Read pipeline:** `put` drains asynchronously in 64 MiB pieces (at
   most 4 staged per rank, 2 live segment carries, 4 I/O threads; piece programs
-  compiled on the calling thread in program order and serialized through
-  `_OFFLOAD`). `commit` syncs; `reader(spans, run=...)` prefetches and verifies
-  each output or q-span.
-- **Capacity probe:** one creation-time all-gather checks free space and Lustre
-  user quota (`lfs quota`) minus sparse-file promises; insufficient space sets
-  `fits = False` and refuses (`GATE streamed_bank_capacity`) before compute so
-  callers fall back.
-- **Cleanup:** files unlink on open (reclaimed even on `SIGKILL`).
-  `remove_stale_streamed_banks` cleans legacy directories once at first map.
+  compiled on the calling thread in program order). `commit` syncs;
+  `reader(spans, run=...)` prefetches and verifies each output or q-span.
+- **Capacity probe & cleanup:** creation-time all-gather checks free space and
+  Lustre user quota (`lfs quota`) minus sparse-file promises (`GATE
+  streamed_bank_capacity` on shortfall so callers fall back). Files unlink on
+  open; `remove_stale_streamed_banks` cleans legacy directories once at first
+  map.
 
 | refusal | cause |
 |---|---|
@@ -441,18 +354,21 @@ ends in `agree_io_error` across all ranks.
 
 **Handler ABI >= 7/8 posted-control contract:** `read`, `read_multi`,
 `read_kchunk_union`, `write`, and `write_independent` take **no device control
-operands**. SlabIO posts `{ctx, ds_id, …}` through `lrx_phdf5_post_control`
-keyed by this rank's donated destination (reads) or operand (writes) buffer
-address; a missing entry refuses (`GATE phdf5_posted_control`). One compiled
-`shard_map` serves every file, dataset, and process with zero D2H copy or
-`xla_stream` sync. Union reads (`read_slabs`) post only this rank's window
-counts and record a device-side order fence; file-order pieces compute starts
-from a device-resident counter.
+operands** and are registered with **`has_side_effect=True`** (W30-C Rule 9D,
+preventing XLA DCE/reordering across posted-control barriers). SlabIO posts
+`{ctx, ds_id, …}` through `lrx_phdf5_post_control` keyed by this rank's donated
+destination (reads) or operand (writes) buffer address; a missing entry refuses
+(`GATE phdf5_posted_control`). One compiled `shard_map` serves every file,
+dataset, and process with zero D2H copy or `xla_stream` sync. Union reads
+(`read_slabs`) post only this rank's window counts and record a device-side
+order fence; file-order pieces compute starts from a device-resident counter.
 
-- **Handle validation:** every `PhdfCtx` handle is checked against the library's
-  live registry before dereference; an unknown or closed handle refuses with
-  *"stale or foreign ctx handle -- stream race or double close"*.
-  <a id="s1"></a>A second close logs the same diagnosis and tears nothing down.
+- **Handle validation & teardown sync:** every `PhdfCtx` handle is checked
+  against the library's live registry before dereference; an unknown or closed
+  handle refuses with *"stale or foreign ctx handle -- stream race or double
+  close"*. <a id="s1"></a>A second close logs the same diagnosis and tears
+  nothing down. `phdf5/context.cc` calls `stream_synchronize(ctx->stream)`
+  before releasing staging buffers or tearing down a context.
 - <a id="s3"></a>**Stale library:** *"logical slab out of bounds"* with nonzero
   `offset_base` on a zero-offset call or `[descriptor forensics]` indicates a
   stale pre-stream-sync `.so`.

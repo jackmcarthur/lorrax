@@ -2102,8 +2102,9 @@ def test_tangential_schedule_nq_local_guard_and_padded_gamma_supercell(monkeypat
     budget_s = res_fa_s + ws_fa_s + (16 << 20)
     assert budget_s < res_ax_s + ws_ax_s
     meta_s.tangential_capacity = _DummyCap(1, nmu_s, budget_s)
-    monkeypatch.setattr(mpa_sigma, "_tangential_panel_tables", lambda *a, **k: dict(certificates={}))
-    monkeypatch.setattr(mpa_sigma, "_require_local_maps", lambda *a, **k: None)
+    from gw.mpa import sigma_tangential as mpa_sigma_tangential
+    monkeypatch.setattr(mpa_sigma_tangential, "_tangential_panel_tables", lambda *a, **k: dict(certificates={}))
+    monkeypatch.setattr(mpa_sigma_tangential, "_require_local_maps", lambda *a, **k: None)
     sched_s = mpa_sigma._tangential_memory_schedule(
         meta_s, hdr_s, mesh_xy=mesh, layout="face", linalg="local",
         extents=None, allow_row_window=False)

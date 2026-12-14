@@ -9,6 +9,7 @@ retain the existing two-dimensional processor distribution on CPU and GPU.
 from __future__ import annotations
 
 import dataclasses
+from functools import lru_cache
 import os
 
 import numpy as np
@@ -223,6 +224,15 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
     return W, head, float(meta.cell_volume)
 
 
+@lru_cache(maxsize=4)
+def _add_1q_program(*, donate_rhs: bool):
+    """Cached 1-q ``v_1q + wc_1q`` add; donates ``wc_1q`` in-place when unaliased."""
+    import jax
+    import jax.numpy as jnp
+
+    return jax.jit(jnp.add, donate_argnums=(1,) if donate_rhs else ())
+
+
 def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
     """Evaluate the retained map at zero, using the sole pole synthesis owner."""
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -281,13 +291,19 @@ def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
                 v_src.shape, np.complex128, face, preallocate=False,
             )
         try:
+            import jax
             with v_src.open_session(q_order=range(nq)):
                 for q in range(nq):
                     v_1q = wc_1q = w0_1q = None
                     try:
                         v_1q = v_src.read_1q(q, mesh_xy)
                         wc_1q = wc_src.read_1q(q, mesh_xy)
-                        w0_1q = v_1q + wc_1q
+                        can_donate_wc = (
+                            isinstance(wc_1q, jax.Array)
+                            and (wc_1q is not v_1q)
+                            and (wc_1q is not wc_src.source)
+                        )
+                        w0_1q = _add_1q_program(donate_rhs=can_donate_wc)(v_1q, wc_1q)
                     finally:
                         if v_1q is not None and v_1q is not v_src.source:
                             collectives.release_host_spill(v_1q)

@@ -564,6 +564,7 @@ def lorentz_class_vertices(keys):
     return lefts, rights
 
 
+@lru_cache(maxsize=16)
 def make_lorentz_q0_product(nk_tot: int):
     """The q→0 head's Lorentz sum: a pointwise product of the full-k Green, no k-convolution.
 
@@ -587,6 +588,32 @@ def make_lorentz_q0_product(nk_tot: int):
         sigma, _ = jax.lax.scan(add, jnp.zeros_like(green), (interactions, vertices), unroll=1)
         return prefactor * sigma * scale
     return product
+
+
+@lru_cache(maxsize=16)
+def _pad_to_axis_fn(window, axis: int):
+    """Cached ``pad_to_axis`` for eager single-face window projection."""
+    from runtime.padding import pad_to_axis
+    ax = int(axis)
+
+    def _pad(arr):
+        return pad_to_axis(arr, window, axis=ax)
+
+    return jax.jit(_pad)
+
+
+@lru_cache(maxsize=16)
+def _pad_window_pair_fn(window):
+    """Cached ``pad_to_axis`` pair for eager two-face window projection."""
+    from runtime.padding import pad_to_axis
+
+    def _pad_pair(psi_left, psi_right):
+        return (
+            pad_to_axis(psi_left, window, axis=1),
+            pad_to_axis(psi_right, window, axis=3),
+        )
+
+    return jax.jit(_pad_pair)
 
 
 def _make_cohsex_kernels(mesh_xy: Mesh, kgrid: tuple[int, int, int],
@@ -646,14 +673,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         window = sigma_band_axis(int(nb_window), mesh_xy, ansatz="static")
     band_extent = None if window is None else window.carrier
 
-    _windowed_pair = (
-        None if window is None else jax.jit(
-            lambda psi_left, psi_right: (
-                pad_to_axis(psi_left, window, axis=1),
-                pad_to_axis(psi_right, window, axis=3),
-            )
-        )
-    )
+    _windowed_pair = None if window is None else _pad_window_pair_fn(window)
+    _windowed_left = None if window is None else _pad_to_axis_fn(window, 1)
 
     def _window_noop(psi_left, psi_right) -> bool:
         return (window is None
@@ -672,7 +693,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         if _window_noop(psi_left, psi_right):
             return psi_left, psi_right
         if psi_right is None:
-            return pad_to_axis(psi_left, window, axis=1), None
+            return _windowed_left(psi_left), None
         return _windowed_pair(psi_left, psi_right)
 
     if k_unfold_plan is not None:

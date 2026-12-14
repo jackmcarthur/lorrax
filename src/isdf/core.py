@@ -764,87 +764,72 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     from distrib_la import cuda_lhs_jit
     _cq_jit = (partial(cuda_lhs_jit, mesh) if layout == 'face' else jax.jit)
 
-    if stream_tile:
-        def _tile_body(pm_l, pn_l, wl, wr, gamma, qrows, partners, beta,
-                       plan_tables=None, pm_r=None, pn_r=None):
-            mu_t_arg = (plan_tables[0],) if traced_tables else ()
-            tail_t_arg = (plan_tables[1:],) if traced_tables else ()
-            return _compute_tile_u(
-                beta, pm_l, pn_l, wl, wr, gamma, qrows, partners,
-                mu_t_arg, tail_t_arg, pm_r=pm_r, pn_r=pn_r)
+    def _build_cq_runner(*, with_c0: bool, with_beta: bool, with_pad: bool):
+        in_sh = (
+            ((out,) if with_c0 else ())
+            + ((mun, nmu, mun, nmu) if separate_lr else (mun, nmu))
+            + (rep, rep, rep, rep, rep)
+            + ((rep,) if with_beta else ())
+            + ((rep, rep) if with_pad else ())
+            + ((tbl_sh,) if traced_tables else ())
+        )
 
-        if separate_lr:
-            if traced_tables:
-                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
-                def run_tile(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, beta, plan_tables):
-                    return _tile_body(pm_l, pn_l, wl, wr, gamma, qrows, partners, beta, plan_tables, pm_r=pm_r, pn_r=pn_r)
+        def _entry(*args):
+            idx = 0
+            if with_c0:
+                c0 = args[idx]
+                idx += 1
             else:
-                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep), out_shardings=out)
-                def run_tile(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, beta):
-                    return _tile_body(pm_l, pn_l, wl, wr, gamma, qrows, partners, beta, pm_r=pm_r, pn_r=pn_r)
-        elif traced_tables:
-            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
-            def run_tile(pm, pn, wl, wr, gamma, qrows, partners, beta, plan_tables):
-                return _tile_body(pm, pn, wl, wr, gamma, qrows, partners, beta, plan_tables)
-        else:
-            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep), out_shardings=out)
-            def run_tile(pm, pn, wl, wr, gamma, qrows, partners, beta):
-                return _tile_body(pm, pn, wl, wr, gamma, qrows, partners, beta)
+                c0 = None
+            pm_l, pn_l = args[idx], args[idx + 1]
+            idx += 2
+            if separate_lr:
+                pm_r, pn_r = args[idx], args[idx + 1]
+                idx += 2
+            else:
+                pm_r = pn_r = None
+            wl, wr, gamma, qrows, partners = args[idx:idx + 5]
+            idx += 5
+            if with_beta:
+                beta = args[idx]
+                idx += 1
+            if with_pad:
+                pad_rows_full, inv_n = args[idx], args[idx + 1]
+                idx += 2
+            plan_tables = args[idx] if traced_tables else None
+            if with_beta:
+                mu_t_arg = (plan_tables[0],) if traced_tables else ()
+                tail_t_arg = (plan_tables[1:],) if traced_tables else ()
+                return _compute_tile_u(
+                    beta, pm_l, pn_l, wl, wr, gamma, qrows, partners,
+                    mu_t_arg, tail_t_arg, pm_r=pm_r, pn_r=pn_r)
+            if not with_c0:
+                c0 = jax.lax.with_sharding_constraint(
+                    jnp.zeros((nq, mu_l, mu_r), dtype), out)
+            res = _run_body(
+                c0, pm_l, pn_l, wl, wr, gamma, qrows, partners,
+                plan_tables, pm_r=pm_r, pn_r=pn_r)
+            if with_pad:
+                return apply_pad_diag(res, pad_rows_full, inv_n)
+            return res
+
+        jit_kw = dict(in_shardings=in_sh, out_shardings=out)
+        if with_c0:
+            jit_kw["donate_argnums"] = (0,)
+        return _cq_jit(_entry, **jit_kw)
+
+    if stream_tile:
+        run_tile = _build_cq_runner(with_c0=False, with_beta=True, with_pad=False)
         return run_tile, None, dict(
             tiles=nt, width=width, output_shape=(nq, mu_l, width * py),
             full_shape=(nq, mu_l, mu_r), sharding=out,
         )
 
     if init_zero:
-        if separate_lr:
-            if traced_tables:
-                if fuse_pad_diag:
-                    @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
-                    def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n, plan_tables):
-                        c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                        return apply_pad_diag(_run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables, pm_r=pm_r, pn_r=pn_r), pad_rows_full, inv_n)
-                else:
-                    @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
-                    def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, plan_tables):
-                        c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                        return _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables, pm_r=pm_r, pn_r=pn_r)
-            elif fuse_pad_diag:
-                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
-                def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
-                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                    return apply_pad_diag(_run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, pm_r=pm_r, pn_r=pn_r), pad_rows_full, inv_n)
-            else:
-                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
-                def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners):
-                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                    return _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, pm_r=pm_r, pn_r=pn_r)
-        elif traced_tables:
-            if fuse_pad_diag:
-                @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
-                def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n, plan_tables):
-                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                    return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables), pad_rows_full, inv_n)
-            else:
-                @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
-                def run(pm, pn, wl, wr, gamma, qrows, partners, plan_tables):
-                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                    return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables)
-        elif fuse_pad_diag:
-            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
-            def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
-                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners), pad_rows_full, inv_n)
-        else:
-            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
-            def run(pm, pn, wl, wr, gamma, qrows, partners):
-                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
-                return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
+        run = _build_cq_runner(with_c0=False, with_beta=False, with_pad=bool(fuse_pad_diag))
         return run, None, dict(tiles=nt, width=width, output_shape=(nq, mu_l, mu_r), sharding=out)
 
-    @partial(_cq_jit, donate_argnums=(0,), in_shardings=(out, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
-    def run(c0, pm, pn, wl, wr, gamma, qrows, partners):
-        return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
-
+    run = _build_cq_runner(with_c0=True, with_beta=False, with_pad=False)
     zero = _zero_face_program(out, int(nq), int(mu_l), dtype, int(mu_r))
     return run, zero, dict(tiles=nt, width=width, output_shape=(nq, mu_l, mu_r), sharding=out)
 

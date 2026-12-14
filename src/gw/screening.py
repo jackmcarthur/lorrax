@@ -36,6 +36,7 @@ import os
 import sys
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Callable
 
 import numpy as np
@@ -357,7 +358,7 @@ def screening_host_staging_plan(
     ``mode="resident"`` (since host RAM == device RAM on CPU) unless the internal
     test-only override ``_force_host_staged=True`` is explicitly passed.
     """
-    from .w_isdf import dyson_q_chunk
+    from .w_dyson import dyson_q_chunk
 
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
@@ -671,7 +672,7 @@ def screening_host_staging_plan_for_run(
     )
     from .ppm_pipeline import observing_window_source
     from .qsgw_head import can_eagerly_fold_screening_head
-    from .w_isdf import (
+    from .w_dyson import (
         dyson_contexts,
         dyson_lu_workspace,
         dyson_q_chunk,
@@ -2464,7 +2465,7 @@ def _dyson_la_route_label(
         pass
     try:
         from .gw_config import normalize_w_dyson_solver
-        from .w_isdf import _dyson_route_plan
+        from .w_dyson import _dyson_route_plan
         n_rmu = int(getattr(meta, "n_rmu_padded", getattr(meta, "n_rmu", 1)))
         dyson_norm = normalize_w_dyson_solver(dyson_solver)
         route, room, _ = _dyson_route_plan(
@@ -4818,6 +4819,20 @@ def compute_screening_model(
         tensors_filename=tensors_filename)
 
 
+@lru_cache(maxsize=8)
+def _accum_1q_norm_diff_program(mesh_xy):
+    """Fused 1-q ``(|bare[q_i:q_i+1] - v_1q|^2, |v_1q|^2)`` device accumulator (0 per-q host sync)."""
+    rep0 = NamedSharding(mesh_xy, P())
+
+    def _accum(bare_all, v_1q, q_i, acc):
+        b_1q = jax.lax.dynamic_slice_in_dim(bare_all, q_i, 1, axis=0)
+        d2 = jnp.sum(jnp.abs(b_1q - v_1q) ** 2, dtype=jnp.float64)
+        r2 = jnp.sum(jnp.abs(v_1q) ** 2, dtype=jnp.float64)
+        return acc + jnp.stack((d2, r2))
+
+    return jax.jit(_accum, donate_argnums=(3,), out_shardings=rep0)
+
+
 def read_imported_screening(requests, V_q, *, config, sym, meta, mesh_xy, tensors_filename,
                             head_resolver, print_fn=print):
     """``screening_source = bgw_epsmat``: the requested W roles from BerkeleyGW's epsilon.
@@ -4868,25 +4883,25 @@ def read_imported_screening(requests, V_q, *, config, sym, meta, mesh_xy, tensor
             err = (float(jnp.linalg.norm(bare - v_src_imp.source))
                    / max(float(jnp.linalg.norm(v_src_imp.source)), 1e-300))
         else:
-            diff_sq = 0.0
-            ref_sq = 0.0
+            from common import collectives as _coll_imp
             nq_v = int(v_src_imp.shape[0])
+            rep0 = NamedSharding(mesh_xy, P())
+            accum_fn = _accum_1q_norm_diff_program(mesh_xy)
+            acc = _coll_imp.device_put_process_local(np.zeros(2, dtype=np.float64), rep0)
             with v_src_imp.open_session(q_order=range(nq_v)):
                 for q_i in range(nq_v):
                     v_1q = v_src_imp.read_1q(q_i, mesh_xy)
-                    b_1q = bare[q_i:q_i + 1]
+                    q_dev = _coll_imp.device_put_process_local_cached(np.int32(q_i), rep0)
                     try:
-                        d2, r2 = jax.device_get((
-                            jnp.sum(jnp.abs(b_1q - v_1q) ** 2),
-                            jnp.sum(jnp.abs(v_1q) ** 2),
-                        ))
-                        diff_sq += float(d2)
-                        ref_sq += float(r2)
+                        acc = accum_fn(bare, v_1q, q_dev, acc)
                     finally:
                         if (v_1q is not v_src_imp.source
                                 and isinstance(v_1q, jax.Array)
                                 and not v_1q.is_deleted()):
                             v_1q.delete()
+            diff_sq, ref_sq = (
+                float(x) for x in np.asarray(jax.device_get(acc), dtype=np.float64)
+            )
             err = float(np.sqrt(diff_sq)) / max(float(np.sqrt(ref_sq)), 1e-300)
         if not err <= 1e-10:
             raise ValueError(

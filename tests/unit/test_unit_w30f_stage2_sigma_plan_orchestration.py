@@ -227,10 +227,11 @@ def test_p0_3_compute_photon_vq_opens_zeta_c_path_for_bispinor_fit_v(monkeypatch
     import file_io.restart_bundle as rb
     from gw import v_q_bispinor as vqb
 
+    from gw import gw_init_vcoul as _gw_init_vcoul
     monkeypatch.setattr(fic, "load_centroids", lambda *a, **kw: (None, np.arange(8, dtype=np.int32), None))
-    monkeypatch.setattr(gw_init, "ZetaLoader", _spy_loader)
-    monkeypatch.setattr(gw_init, "_bispinor_tt_head", lambda c: "off")
-    monkeypatch.setattr(gw_init, "_bispinor_v_policy", lambda c, m: "bare")
+    monkeypatch.setattr(_gw_init_vcoul, "ZetaLoader", _spy_loader)
+    monkeypatch.setattr(_gw_init_vcoul, "_bispinor_tt_head", lambda c: "off")
+    monkeypatch.setattr(_gw_init_vcoul, "_bispinor_v_policy", lambda c, m: "bare")
     monkeypatch.setattr(
         vqb,
         "compute_V_q_bispinor_g_flat_to_h5",
@@ -315,9 +316,10 @@ def test_iceberg_1_2_coulomb_on_wedge_agreed_live_host_and_dropped_pad_stats(mon
         n_logical = 2
         n_canonical = 4
 
+    from gw import gw_init_vcoul as _gw_init_vcoul
     meta = SimpleNamespace(mu_basis=_FakeBasisDrop(), n_rmu=2)
     monkeypatch.setattr(
-        gw_init,
+        _gw_init_vcoul,
         "_pack_coulomb_program",
         lambda b, sp, consume=True: jax.jit(lambda x: x[:, :2, :2]),
     )
@@ -347,7 +349,7 @@ def test_iceberg_1_2_coulomb_on_wedge_agreed_live_host_and_dropped_pad_stats(mon
         "max_abs_real_fin": np.array([2.0, 2.0], dtype=np.float64),
     }
     monkeypatch.setattr(
-        gw_init,
+        _gw_init_vcoul,
         "_pack_coulomb_program",
         lambda b, sp, consume=True: jax.jit(lambda x: x),
     )

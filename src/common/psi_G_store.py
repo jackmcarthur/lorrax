@@ -1017,7 +1017,7 @@ def _pad_sphere_index(sphere_index: np.ndarray, width: int, n_rtot: int) -> np.n
     return out
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _gslot_zeros_kernel(mesh: Mesh, shapes: tuple, specs: tuple):
     """Cached sharded zero initializer for G-slot accumulators and store."""
     out_sh = tuple(NamedSharding(mesh, s) for s in specs)
@@ -1099,7 +1099,7 @@ def _normalize_gslot_families(families: tuple) -> tuple[tuple[int, int, int, tup
     return tuple(out)
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _gslot_face_kernel_cached(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                               ngk_c: int, families: tuple = (), ngk_in: int | None = None,
                               single_face: bool = False, force_mode: str | None = None,
@@ -1417,7 +1417,7 @@ _gslot_face_kernel.cache_clear = _gslot_face_kernel_cached.cache_clear
 _gslot_face_kernel.cache_info = _gslot_face_kernel_cached.cache_info
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _gslot_faces_kernel(mesh: Mesh, single_face: bool = False):
     """The 1/P accumulators on the two faces: k-streamed leading-axis ``all_to_all``.
 
@@ -1468,7 +1468,7 @@ def _gslot_faces_kernel(mesh: Mesh, single_face: bool = False):
     return jax.jit(fn, donate_argnums=(0, 1))
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _gslot_insert_kernel(mesh: Mesh, n_copy: int):
     """Slice ``n_copy`` bands from a G-slot chunk and insert into ``store``."""
     spec = NamedSharding(mesh, P(None, None, None, ('x', 'y')))

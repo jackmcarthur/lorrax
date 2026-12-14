@@ -395,7 +395,8 @@ class PhaseSpace:
 def phase_space_floor(rho_left, rho_right, cell_volume: float, *,
                       left_bands: float, right_bands: float, n_atoms: int,
                       residuals, n_bins: int = 70, n_k: int = 400,
-                      rho_occ=None, n_occ_spinor: float | None = None
+                      rho_occ=None, n_occ_spinor: float | None = None,
+                      support=None,
                       ) -> PhaseSpace:
     """N_floor(J) from the densities of the two band windows (module
     docstring).
@@ -429,9 +430,15 @@ def phase_space_floor(rho_left, rho_right, cell_volume: float, *,
         rv = np.maximum(np.asarray(rho_occ, dtype=np.float64).ravel(), 0.0)
         if rv.size == rl.size and rv.sum() > 0.0:
             rv_scaled = rv * (float(n_occ_spinor) / (rv.sum() * dv))
-            support, _ = material_support_weight(
-                rv_scaled, omega, n_val_electrons=float(n_occ_spinor))
-            rl = rl * support
+            if support is not None:
+                sup_arr = np.asarray(support, dtype=np.float64).ravel()
+                if sup_arr.size != rl.size:
+                    raise ValueError(
+                        f"phase_space_floor support size {sup_arr.size} != grid size {rl.size}")
+            else:
+                sup_arr, _ = material_support_weight(
+                    rv_scaled, omega, n_val_electrons=float(n_occ_spinor))
+            rl = rl * sup_arr
             material = rv_scaled > MATERIAL_DENSITY
         else:
             material = rl > MATERIAL_DENSITY
@@ -491,7 +498,7 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
                            tolerance_mev: float = DEFAULT_TOLERANCE,
                            n_semicore: float | None = None,
                            densities=None, cell_volume: float | None = None,
-                           rho_occ=None):
+                           rho_occ=None, support=None):
     """``(rule, species)`` for the selector's windows.
 
     ``left`` and ``right`` are 0-based half-open band windows of the file and
@@ -544,7 +551,8 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
         densities[0], densities[1], cell_volume, left_bands=L, right_bands=B,
         n_atoms=n_atoms, residuals=residual,
         rho_occ=rho_occ,
-        n_occ_spinor=(n_occ_full if rho_occ is not None else None))
+        n_occ_spinor=(n_occ_full if rho_occ is not None else None),
+        support=support)
     floor = space.floors
     b_mat = min(B, max(space.right_material, L))
     hand = count_rule(L=L, B=b_mat, n_occ=n_occ, n_atoms=n_atoms,

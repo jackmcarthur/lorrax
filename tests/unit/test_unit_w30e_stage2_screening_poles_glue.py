@@ -950,10 +950,11 @@ def test_w30e_9a_w_isdf_chunk_room_finally_deleted_wc_zeros_cache_and_precompile
         def batched(self, A, B, **kw):
             return jnp.linalg.solve(A, B)
 
-    w_isdf._w_solve_cache.clear()
+    import gw.w_dyson as w_dyson
+    w_dyson._w_solve_cache.clear()
     with monkeypatch.context() as mp:
         mp.setattr("distrib_la.plan", lambda *a, **k: _FakeDistPlan())
-        mp.setattr(w_isdf, "_post_cusolvermp_lu_chunk_room", lambda *a, **k: True)
+        mp.setattr(w_dyson, "_post_cusolvermp_lu_chunk_room", lambda *a, **k: True)
         solve_fn = w_isdf._get_w_solve_fn(mesh, 2, n, n, mode="distributed", room=1 << 30, q_chunk=2)
         pref_d = collectives.device_put_process_local(np.complex128(1.0), NamedSharding(mesh, P()))
         mp.setattr(jax, "block_until_ready", lambda _x: (_ for _ in ()).throw(RuntimeError("bur fail")))
@@ -996,7 +997,7 @@ def test_w30e_9a_w_isdf_chunk_room_finally_deleted_wc_zeros_cache_and_precompile
 
     chi_sp2 = collectives.spill_to_q_host(collectives.device_put_process_local(chi_np, face), delete=True)
     with monkeypatch.context() as mp:
-        mp.setattr(w_isdf, "_resolve_w_solve_fn", _spy_resolve)
+        mp.setattr("gw.w_dyson._resolve_w_solve_fn", _spy_resolve)
         w_isdf.precompile_solve_w(
             None, chi_sp2, None, mesh, pref=1.0,
             axis=padded_mu_axis(n, mesh),

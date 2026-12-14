@@ -274,7 +274,8 @@ def test_w24n_pole_validate_and_census_bit_exact_edge_cases(monkeypatch):
         cond_mask=~occupied, val_mask=occupied,
     )
 
-    monkeypatch.setattr(M, "_cpu_pool_workers", lambda n_tasks, total_bytes: 1)
+    from gw.mpa import sigma_pole_source as M_ps
+    monkeypatch.setattr(M_ps, "_cpu_pool_workers", lambda n_tasks, total_bytes: 1)
     src_1t = MemoryPoleSource(
         collectives.spill_to_q_host(device_put_process_local(om_np, nat), delete=True),
         collectives.spill_to_q_host(device_put_process_local(b_np, nat), delete=True),
@@ -282,7 +283,7 @@ def test_w24n_pole_validate_and_census_bit_exact_edge_cases(monkeypatch):
     )
     sum_1t = src_1t.summarize_host_staged(branches, regularization_width_ry=0.05, edge_factor=1.5)
 
-    monkeypatch.setattr(M, "_cpu_pool_workers", lambda n_tasks, total_bytes: min(4, n_tasks))
+    monkeypatch.setattr(M_ps, "_cpu_pool_workers", lambda n_tasks, total_bytes: min(4, n_tasks))
     src_mt = MemoryPoleSource(
         collectives.spill_to_q_host(device_put_process_local(om_np, nat), delete=True),
         collectives.spill_to_q_host(device_put_process_local(b_np, nat), delete=True),

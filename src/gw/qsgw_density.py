@@ -117,7 +117,8 @@ from common.wfn_transforms import _cached_jit, _sharding_key
 from runtime.padding import pad_axis, spec_divisor
 
 
-__all__ = ["rho_from_wfns", "rho_r_to_G", "band_rotation_spec",
+__all__ = ["rho_from_wfns", "rho_from_wfns_local", "reduce_local_density",
+           "rho_r_to_G", "band_rotation_spec",
            "distributed_eigh_bands", "symmetrise_density",
            "hartree_from_orbitals", "rotate_bands",
            "rotate_band_axis", "rotate_band_matrix",
@@ -729,7 +730,8 @@ def _density_components_from_psi_r(
 def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
                        nb_carrier: int, ns: int, ngkmax: int, grid, scale,
                        f_spin, include_current, charge_ns,
-                       return_spin_matrix, per_k=False, sphere_tx=None):
+                       return_spin_matrix, per_k=False, sphere_tx=None,
+                       local_only: bool = False):
     """The per-rank body: scan k tiles, accumulate MY bands, psum once.
 
     ``per_k`` (``local`` route only, where a tile is one k) emits each k's
@@ -852,12 +854,255 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
         # THE ONE REDUCTION.  Every rank holds the density of its own bands
         # summed over every k (or, per_k, stacked by k); nothing crossed the
         # mesh for the field before this line.
+        # When ``local_only=True`` (used by multi-subchunk sweeps that defer the
+        # single ordered_psum to the end of a k-chunk), keep each device's
+        # partial sum on a leading device axis ``P(('x','y'))`` with zero collectives.
+        out = per_k_fields if per_k else acc
+        if local_only:
+            return out[None]
         # Rank-order sum (lxkit.ordered_psum): the library all-reduce's order follows
         # the GCD placement (det lane 2026-10-16: the exact Hartree's rho, Fe V2).
-        return jax.tree_util.tree_map(lambda v: ordered_psum(v, band_axes),
-                                      per_k_fields if per_k else acc)
+        return jax.tree_util.tree_map(lambda v: ordered_psum(v, band_axes), out)
 
     return body
+
+
+def reduce_local_density(partial_field, *, mesh: Mesh):
+    """Reduce a ``local_only`` per-device partial density ``(n_dev, ...)`` via one ``ordered_psum``."""
+    from jax import shard_map
+
+    arr = jnp.asarray(partial_field)
+    band_axes = ("x", "y")
+    rep = P()
+    by_dev = P(band_axes)
+    rho_sharding = NamedSharding(mesh, rep)
+
+    def build():
+        per_rank = shard_map(
+            lambda v: ordered_psum(v[0], band_axes),
+            mesh=mesh, in_specs=by_dev, out_specs=rep, check_vma=False,
+        )
+
+        @jax.jit
+        def _reduce(v_):
+            return jax.lax.with_sharding_constraint(per_rank(v_), rho_sharding)
+
+        return _reduce
+
+    fn = _cached_jit(
+        "rho_reduce_local",
+        (arr.shape, str(arr.dtype), mesh, _sharding_key(arr)[1]),
+        build,
+    )
+    return fn(arr)
+
+
+def _rho_from_wfns_impl(psi_G, occ, kweights, *, mesh: Mesh, box_index,
+                        fft_grid, cell_volume: float, spin_degeneracy: float,
+                        U=None, sym_perm=None, sym=None, include_dirac_current: bool = False,
+                        charge_nspinor: int | None = None,
+                        return_spin_density_matrix: bool = False,
+                        per_k: bool = False,
+                        memory_budget_bytes: float | None = None,
+                        min_active_bands: int = 0, print_fn=None,
+                        projection_receipt_fn=None,
+                        sphere_tx=None,
+                        room_bytes: float | int | None = None,
+                        local_only: bool = False,
+                        box_index_dev=None):
+    """Un-watched implementation shared by :func:`rho_from_wfns` and :func:`rho_from_wfns_local`."""
+    from jax import shard_map
+
+    grid = tuple(int(s) for s in fft_grid)
+    ngrid = int(np.prod(grid))
+    scale = float(np.sqrt(ngrid / float(cell_volume)))
+    f_spin = float(spin_degeneracy)
+
+    psi = jnp.asarray(psi_G, dtype=jnp.complex128)
+    include_current = bool(include_dirac_current)
+    return_spin_matrix = bool(return_spin_density_matrix)
+    ns = int(psi.shape[2])
+    charge_ns = ns if charge_nspinor is None else int(charge_nspinor)
+    if not 0 < charge_ns <= ns:
+        raise ValueError(
+            "charge_nspinor must select a nonempty leading spinor block; "
+            f"got {charge_nspinor} for nspinor={ns}")
+    if include_current and ns != 4:
+        raise ValueError(
+            "rho_from_wfns: Dirac current requires four-component "
+            f"bispinors; got nspinor={ns}")
+    if include_current and sym_perm is not None and sym is None:
+        raise ValueError(
+            "rho_from_wfns: reduced four-current density requires SymMaps "
+            "for the polar current projection as well as scalar sym_perm.")
+    if return_spin_matrix and include_current:
+        raise ValueError(
+            "rho_from_wfns: return_spin_density_matrix and "
+            "include_dirac_current are mutually exclusive")
+    if return_spin_matrix and ns not in (2, 4):
+        raise ValueError(
+            "rho_from_wfns: spinor density matrix requires two-component "
+            f"Pauli or four-component bispinors; got nspinor={ns}")
+    if per_k and (U is not None or sym_perm is not None or sym is not None):
+        raise ValueError(
+            "rho_from_wfns: per_k is the unrotated local route and returns "
+            "unsymmetrised per-k fields; pass U=None, sym_perm=None, "
+            "sym=None")
+    if local_only and (U is not None or sym_perm is not None or sym is not None):
+        raise ValueError(
+            "rho_from_wfns_local: local_only skips the band reduction and "
+            "requires U=None, sym_perm=None, sym=None")
+    if return_spin_matrix and charge_nspinor is not None:
+        raise ValueError(
+            "rho_from_wfns: charge_nspinor does not apply to the complete "
+            "two-component spin-density matrix")
+    if return_spin_matrix and sym_perm is not None:
+        raise ValueError(
+            "rho_from_wfns: sym_perm is a scalar-density projector and "
+            "cannot act on rho_ab. Request the raw matrix with "
+            "sym_perm=None, then apply the canonical spinor/axial/TR "
+            "symmetry action.")
+    p_prod = spec_divisor(mesh, _band_spec(), 1)
+    psi = pad_axis(psi, p_prod, axis=1).array
+    nk, nb_pad, _, ngkmax = (int(s) for s in psi.shape)
+
+    occ_j = jnp.asarray(occ, dtype=jnp.float64)
+    if int(occ_j.shape[1]) != nb_pad:
+        occ_j = jnp.pad(occ_j, ((0, 0), (0, nb_pad - int(occ_j.shape[1]))))
+
+    have_U = U is not None
+    if have_U:
+        U_j = jnp.asarray(U, dtype=jnp.complex128)
+        if U_j.shape[1] != nb_pad or U_j.shape[2] != nb_pad:
+            # ZERO pad, not identity.  A pad ROW of U would otherwise build
+            # a rotated pad band out of physical ones; zeros keep ψ̃'s pad
+            # bands exactly zero, matching ψ's and occ's.
+            U_j = jnp.pad(U_j, ((0, 0),
+                                (0, nb_pad - int(U_j.shape[1])),
+                                (0, nb_pad - int(U_j.shape[2]))))
+
+    need_w_host = have_U or (not return_spin_matrix and not per_k and sym_perm is None)
+    if need_w_host:
+        w_np = np.asarray(kweights, dtype=np.float64)
+        if (not return_spin_matrix and not per_k and sym_perm is None
+                and w_np.size > 1
+                and not np.allclose(
+                    w_np, w_np[0], rtol=0, atol=1e-12)):
+            raise ValueError(
+                f"rho_from_wfns: kweights are non-uniform "
+                f"(min {w_np.min():.6g}, max {w_np.max():.6g}), so this k-set is "
+                f"reduced, but sym_perm=None.  A weighted sum over a reduced set "
+                f"is the density of the representatives, not of the crystal, and "
+                f"it still integrates to the exact electron count — so no other "
+                f"check here would catch it.  Pass "
+                f"symmetry_maps.fft_grid_pullback_perm(...).")
+    else:
+        w_np = None
+    w_j = (kweights if isinstance(kweights, jax.Array) and kweights.dtype == jnp.float64
+           else jnp.asarray(kweights, dtype=jnp.float64))
+    if box_index_dev is not None:
+        bidx_j = (box_index_dev if box_index_dev.dtype == jnp.int32
+                  else box_index_dev.astype(jnp.int32))
+    else:
+        bidx_j = jnp.asarray(box_index, dtype=jnp.int32)
+    if sphere_tx is None:
+        sphere_tx = SphereBoxPlan.from_box_index(box_index, grid)
+    sphere_key = (sphere_tx.cache_key
+                  if (sphere_tx is not None and not sphere_tx.is_full) else None)
+
+    plan = plan_density_scan(
+        mesh=mesh, n_k=nk, nb_carrier=nb_pad,
+        n_active=(min(nb_pad, max(int(min_active_bands),
+                                  density_active_band_count(occ_j, w_np, f_spin)))
+                  if have_U else nb_pad),
+        ns=ns, ngkmax=ngkmax, n_grid=ngrid, have_U=have_U,
+        budget_bytes=memory_budget_bytes, room_bytes=room_bytes)
+    out_spec = P(("x", "y")) if local_only else P()
+    rho_sharding = NamedSharding(mesh, out_spec)
+
+    def build():
+        log.debug(f"    density scan: route={plan.route} rotated bands "
+                  f"{plan.n_rot}/{nb_pad} k_tile={plan.k_tile} of {nk} "
+                  f"(G carrier {plan.g_carrier}, local_only={bool(local_only)})")
+        body = _density_scan_body(
+            mesh, plan, n_k=nk, nb_carrier=nb_pad, ns=ns, ngkmax=ngkmax,
+            grid=grid, scale=scale, f_spin=f_spin,
+            include_current=include_current, charge_ns=charge_ns,
+            return_spin_matrix=return_spin_matrix, per_k=per_k,
+            sphere_tx=sphere_tx, local_only=bool(local_only))
+        rep = P()
+        per_rank = shard_map(
+            body if have_U else (lambda p, o, w, b: body(p, None, o, w, b)),
+            mesh=mesh,
+            in_specs=((_band_spec(), band_rotation_spec(), rep, rep, rep)
+                      if have_U else (_band_spec(), rep, rep, rep)),
+            out_specs=out_spec, check_vma=False)
+
+        @jax.jit
+        def _density_scan(psi_, U_, occ_, w_, bidx_, sp_):
+            rho = per_rank(psi_, U_, occ_, w_, bidx_) if have_U else \
+                per_rank(psi_, occ_, w_, bidx_)
+            if sym_perm is not None:
+                if include_current:
+                    rho = rho.at[0].set(symmetrise_density(rho[0], sp_))
+                else:
+                    rho = symmetrise_density(rho, sp_)
+            return jax.lax.with_sharding_constraint(rho, rho_sharding)
+        return _density_scan
+
+    fn = _cached_jit(
+        "rho_density_scan",
+        (psi.shape, grid, float(cell_volume), f_spin, have_U,
+         include_current, charge_ns, return_spin_matrix, per_k, bool(local_only),
+         None if sym_perm is None else tuple(np.shape(sym_perm)),
+         tuple(plan), mesh, _sharding_key(psi)[1], sphere_key),
+        build)
+    # sym_perm is an OPERAND, not a closure.  The cache key can only carry
+    # its SHAPE, so two different permutation tables of the same
+    # (n_sym, N_r) would otherwise reuse the first one's compiled kernel and
+    # return a silently wrong star average -- the one failure the
+    # symmetrisation refusal above cannot catch, since an unsymmetrised or
+    # WRONGLY symmetrised rho still integrates to the exact electron count.
+    # Same class as V_r baked in as a jit constant (audit 2026-08-05).
+    sp_j = (jnp.zeros((1, 1), dtype=jnp.int32) if sym_perm is None
+            else jnp.asarray(sym_perm, dtype=jnp.int32))
+    result = fn(psi, U_j if have_U else None, occ_j, w_j, bidx_j, sp_j)
+    if include_current and sym is not None:
+        from symmetry_maps import project_polar_fft_field
+        projected = project_polar_fft_field(result[1:], sym)
+        result = result.at[1:].set(projected.field)
+        if projection_receipt_fn is not None:
+            projection_receipt_fn(projected)
+    return result
+
+
+def rho_from_wfns_local(psi_G, occ, kweights, *, mesh: Mesh, box_index=None,
+                        box_index_dev=None, fft_grid, cell_volume: float,
+                        spin_degeneracy: float,
+                        include_dirac_current: bool = False,
+                        charge_nspinor: int | None = None,
+                        return_spin_density_matrix: bool = False,
+                        per_k: bool = False,
+                        memory_budget_bytes: float | None = None,
+                        sphere_tx=None,
+                        room_bytes: float | int | None = None):
+    """Per-device unreduced density scan (no ``ordered_psum``, no ``watch=True`` host sync).
+
+    Returns a ``P(('x','y'))``-sharded array of shape ``(n_ranks, *field_shape)``
+    (or ``(n_ranks, n_k, *field_shape)`` when ``per_k=True``).  Callers accumulate
+    multiple band subchunks locally with zero collectives, then invoke
+    :func:`reduce_local_density` ONCE at the end of a k-chunk for bit-exact FP64 parity.
+    """
+    return _rho_from_wfns_impl(
+        psi_G, occ, kweights, mesh=mesh, box_index=box_index,
+        box_index_dev=box_index_dev, fft_grid=fft_grid,
+        cell_volume=cell_volume, spin_degeneracy=spin_degeneracy,
+        include_dirac_current=include_dirac_current,
+        charge_nspinor=charge_nspinor,
+        return_spin_density_matrix=return_spin_density_matrix,
+        per_k=per_k, memory_budget_bytes=memory_budget_bytes,
+        sphere_tx=sphere_tx, room_bytes=room_bytes, local_only=True,
+    )
 
 
 # FORCED SYNC, AND IT COSTS NOTHING HERE.  ρ(r) is ``(nx, ny, nz)`` f64 —
@@ -879,7 +1124,8 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
                   min_active_bands: int = 0, print_fn=None,
                   projection_receipt_fn=None,
                   sphere_tx=None,
-                  room_bytes: float | int | None = None):
+                  room_bytes: float | int | None = None,
+                  box_index_dev=None):
     """ρ(r) = Σ_k w_k f_spin Σ_{n,s} f_nk |ψ̃_nks(r)|², scanned over k.
 
     Parameters
@@ -980,155 +1226,19 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
     impossible; pass ``sym_perm`` whenever the k-set is reduced, uniform
     weights or not.
     """
-    from jax import shard_map
-
-    grid = tuple(int(s) for s in fft_grid)
-    ngrid = int(np.prod(grid))
-    scale = float(np.sqrt(ngrid / float(cell_volume)))
-    f_spin = float(spin_degeneracy)
-
-    psi = jnp.asarray(psi_G, dtype=jnp.complex128)
-    include_current = bool(include_dirac_current)
-    return_spin_matrix = bool(return_spin_density_matrix)
-    ns = int(psi.shape[2])
-    charge_ns = ns if charge_nspinor is None else int(charge_nspinor)
-    if not 0 < charge_ns <= ns:
-        raise ValueError(
-            "charge_nspinor must select a nonempty leading spinor block; "
-            f"got {charge_nspinor} for nspinor={ns}")
-    if include_current and ns != 4:
-        raise ValueError(
-            "rho_from_wfns: Dirac current requires four-component "
-            f"bispinors; got nspinor={ns}")
-    if include_current and sym_perm is not None and sym is None:
-        raise ValueError(
-            "rho_from_wfns: reduced four-current density requires SymMaps "
-            "for the polar current projection as well as scalar sym_perm.")
-    if return_spin_matrix and include_current:
-        raise ValueError(
-            "rho_from_wfns: return_spin_density_matrix and "
-            "include_dirac_current are mutually exclusive")
-    if return_spin_matrix and ns not in (2, 4):
-        raise ValueError(
-            "rho_from_wfns: spinor density matrix requires two-component "
-            f"Pauli or four-component bispinors; got nspinor={ns}")
-    if per_k and (U is not None or sym_perm is not None or sym is not None):
-        raise ValueError(
-            "rho_from_wfns: per_k is the unrotated local route and returns "
-            "unsymmetrised per-k fields; pass U=None, sym_perm=None, "
-            "sym=None")
-    if return_spin_matrix and charge_nspinor is not None:
-        raise ValueError(
-            "rho_from_wfns: charge_nspinor does not apply to the complete "
-            "two-component spin-density matrix")
-    if return_spin_matrix and sym_perm is not None:
-        raise ValueError(
-            "rho_from_wfns: sym_perm is a scalar-density projector and "
-            "cannot act on rho_ab. Request the raw matrix with "
-            "sym_perm=None, then apply the canonical spinor/axial/TR "
-            "symmetry action.")
-    p_prod = spec_divisor(mesh, _band_spec(), 1)
-    psi = pad_axis(psi, p_prod, axis=1).array
-    nk, nb_pad, _, ngkmax = (int(s) for s in psi.shape)
-
-    occ_j = jnp.asarray(occ, dtype=jnp.float64)
-    if int(occ_j.shape[1]) != nb_pad:
-        occ_j = jnp.pad(occ_j, ((0, 0), (0, nb_pad - int(occ_j.shape[1]))))
-
-    have_U = U is not None
-    if have_U:
-        U_j = jnp.asarray(U, dtype=jnp.complex128)
-        if U_j.shape[1] != nb_pad or U_j.shape[2] != nb_pad:
-            # ZERO pad, not identity.  A pad ROW of U would otherwise build
-            # a rotated pad band out of physical ones; zeros keep ψ̃'s pad
-            # bands exactly zero, matching ψ's and occ's.
-            U_j = jnp.pad(U_j, ((0, 0),
-                                (0, nb_pad - int(U_j.shape[1])),
-                                (0, nb_pad - int(U_j.shape[2]))))
-
-    w_np = np.asarray(kweights, dtype=np.float64)
-    if (not return_spin_matrix and not per_k and sym_perm is None
-            and w_np.size > 1
-            and not np.allclose(
-                w_np, w_np[0], rtol=0, atol=1e-12)):
-        raise ValueError(
-            f"rho_from_wfns: kweights are non-uniform "
-            f"(min {w_np.min():.6g}, max {w_np.max():.6g}), so this k-set is "
-            f"reduced, but sym_perm=None.  A weighted sum over a reduced set "
-            f"is the density of the representatives, not of the crystal, and "
-            f"it still integrates to the exact electron count — so no other "
-            f"check here would catch it.  Pass "
-            f"symmetry_maps.fft_grid_pullback_perm(...).")
-    w_j = jnp.asarray(kweights, dtype=jnp.float64)
-    bidx_j = jnp.asarray(box_index, dtype=jnp.int32)
-    if sphere_tx is None:
-        sphere_tx = SphereBoxPlan.from_box_index(box_index, grid)
-    sphere_key = (sphere_tx.cache_key
-                  if (sphere_tx is not None and not sphere_tx.is_full) else None)
-
-    plan = plan_density_scan(
-        mesh=mesh, n_k=nk, nb_carrier=nb_pad,
-        n_active=(min(nb_pad, max(int(min_active_bands),
-                                  density_active_band_count(occ_j, w_np, f_spin)))
-                  if have_U else nb_pad),
-        ns=ns, ngkmax=ngkmax, n_grid=ngrid, have_U=have_U,
-        budget_bytes=memory_budget_bytes, room_bytes=room_bytes)
-    rho_sharding = NamedSharding(mesh, P())
-
-    def build():
-        log.debug(f"    density scan: route={plan.route} rotated bands "
-                  f"{plan.n_rot}/{nb_pad} k_tile={plan.k_tile} of {nk} "
-                  f"(G carrier {plan.g_carrier})")
-        body = _density_scan_body(
-            mesh, plan, n_k=nk, nb_carrier=nb_pad, ns=ns, ngkmax=ngkmax,
-            grid=grid, scale=scale, f_spin=f_spin,
-            include_current=include_current, charge_ns=charge_ns,
-            return_spin_matrix=return_spin_matrix, per_k=per_k,
-            sphere_tx=sphere_tx)
-        rep = P()
-        per_rank = shard_map(
-            body if have_U else (lambda p, o, w, b: body(p, None, o, w, b)),
-            mesh=mesh,
-            in_specs=((_band_spec(), band_rotation_spec(), rep, rep, rep)
-                      if have_U else (_band_spec(), rep, rep, rep)),
-            out_specs=rep, check_vma=False)
-
-        @jax.jit
-        def _density_scan(psi_, U_, occ_, w_, bidx_, sp_):
-            rho = per_rank(psi_, U_, occ_, w_, bidx_) if have_U else \
-                per_rank(psi_, occ_, w_, bidx_)
-            if sym_perm is not None:
-                if include_current:
-                    rho = rho.at[0].set(symmetrise_density(rho[0], sp_))
-                else:
-                    rho = symmetrise_density(rho, sp_)
-            return jax.lax.with_sharding_constraint(rho, rho_sharding)
-        return _density_scan
-
-    fn = _cached_jit(
-        "rho_density_scan",
-        (psi.shape, grid, float(cell_volume), f_spin, have_U,
-         include_current, charge_ns, return_spin_matrix, per_k,
-         None if sym_perm is None else tuple(np.shape(sym_perm)),
-         tuple(plan), mesh, _sharding_key(psi)[1], sphere_key),
-        build)
-    # sym_perm is an OPERAND, not a closure.  The cache key can only carry
-    # its SHAPE, so two different permutation tables of the same
-    # (n_sym, N_r) would otherwise reuse the first one's compiled kernel and
-    # return a silently wrong star average -- the one failure the
-    # symmetrisation refusal above cannot catch, since an unsymmetrised or
-    # WRONGLY symmetrised rho still integrates to the exact electron count.
-    # Same class as V_r baked in as a jit constant (audit 2026-08-05).
-    sp_j = (jnp.zeros((1, 1), dtype=jnp.int32) if sym_perm is None
-            else jnp.asarray(sym_perm, dtype=jnp.int32))
-    result = fn(psi, U_j if have_U else None, occ_j, w_j, bidx_j, sp_j)
-    if include_current and sym is not None:
-        from symmetry_maps import project_polar_fft_field
-        projected = project_polar_fft_field(result[1:], sym)
-        result = result.at[1:].set(projected.field)
-        if projection_receipt_fn is not None:
-            projection_receipt_fn(projected)
-    return result
+    return _rho_from_wfns_impl(
+        psi_G, occ, kweights, mesh=mesh, box_index=box_index,
+        box_index_dev=box_index_dev, fft_grid=fft_grid,
+        cell_volume=cell_volume, spin_degeneracy=spin_degeneracy,
+        U=U, sym_perm=sym_perm, sym=sym,
+        include_dirac_current=include_dirac_current,
+        charge_nspinor=charge_nspinor,
+        return_spin_density_matrix=return_spin_density_matrix,
+        per_k=per_k, memory_budget_bytes=memory_budget_bytes,
+        min_active_bands=min_active_bands, print_fn=print_fn,
+        projection_receipt_fn=projection_receipt_fn,
+        sphere_tx=sphere_tx, room_bytes=room_bytes, local_only=False,
+    )
 
 
 def rho_r_to_G(rho_r, *, mesh: Mesh):
