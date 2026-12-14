@@ -905,6 +905,8 @@ def _trs_k_map(kpts: np.ndarray, sym) -> tuple[np.ndarray, np.ndarray, np.ndarra
         if dist[j] > 1e-6:
             return None
         k_minus[i] = j
+    if not np.array_equal(k_minus[k_minus], np.arange(nk, dtype=np.int64)):
+        return None
     parents = []
     pos_of = {}
     k_to_pos = np.empty(nk, dtype=np.int32)
@@ -921,6 +923,14 @@ def _trs_k_map(kpts: np.ndarray, sym) -> tuple[np.ndarray, np.ndarray, np.ndarra
         k_is_conj[i] = (i != rep)
     return (np.asarray(parents, dtype=np.int64), k_to_pos, k_is_conj,
             np.asarray(trim, dtype=bool), k_minus)
+
+
+def trs_irreducible_k_count(kpts: np.ndarray, sym) -> int:
+    """Exact TRS-irreducible k/q count on ``kpts (n_k, 3)`` (e.g. 8 for all-TRIM ``2x2x2``, 5 for ``3x3x1``)."""
+    kp = np.asarray(kpts, dtype=np.float64)
+    nk = int(kp.shape[0])
+    info = _trs_k_map(kp, sym) if sym is not None else None
+    return int(len(info[0])) if info is not None else nk
 
 
 def _trs_q_selection(q_all: np.ndarray, sym, *, allow_trs: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
@@ -1423,8 +1433,11 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
       ``potrf`` + ``2 * potrs`` (``1.25 * tile + solver_bytes + provider_context_bytes``), and 64-band streamed
       exact validation.  Strictly ``O(1)`` weak-scaling per GPU!
     """
-    from .refine_face import (_CAPS_TILE_BYTES, _CONTRACTION_TILE_BYTES, _EXACT_PHASE_BYTES,
-                              _SUBTILE_BYTES, MESH_FACE_COPIES)
+    from .refine_face import (
+        _CAPS_TILE_BYTES, _CONTRACTION_TILE_BYTES, _EXACT_GRID_TILE_BYTES,
+        _EXACT_NUFFT_MIN_PW, _EXACT_PHASE_BYTES, _SUBTILE_BYTES, MESH_FACE_COPIES,
+        _gram_panel_cap_bytes,
+    )
     from .refine_probes import _BATCH_BYTES, _BLOCK_BYTES
 
     c16 = 16.0
@@ -1442,22 +1455,32 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
     else:
         n_pad = -(-int(n_points) // lcm) * lcm
     nq_loc, nk_loc = -(-int(n_q) // nd), -(-int(n_k) // nd)
-    tile = (n_pad // px) * (n_pad // py) * c16
+    li, lj = n_pad // px, n_pad // py
+    tile = li * lj * c16
 
     # Bounded zero-N*pairs contraction transient (128 MiB GEMM tile + 1-q pair coupling buffer)
     pair_coup = max(int(n_probes), int(n_validation)) * n_k * int(sketch[0]) * int(sketch[1]) * c16
     contraction = float(_CONTRACTION_TILE_BYTES) + 2.0 * pair_coup
 
     if use_chol:
-        # Subtiled 1-q Gram (independent of n_s!) & in-place 1-q potrf + 2*potrs
-        gram = 1.15 * tile + 4.0 * float(_SUBTILE_BYTES)
+        # Subtiled all-q TRS Gram (with hoisted panels <= panel_cap + 512 MiB all-q scratch)
+        # and in-place 1-q potrf + 2*potrs
+        nk_trs_est = max(1, min(int(n_k), int(n_q)))
+        panels_raw = 2.0 * nk_trs_est * int(n_sketch) * n_s * max(li, lj) * c16
+        panel_cap = float(_gram_panel_cap_bytes(lim))
+        panels = panels_raw if panels_raw <= panel_cap else (2.0 * int(n_sketch) * n_s * max(li, lj) * c16)
+        allq_scratch = max(4.0 * float(_SUBTILE_BYTES), float(512 << 20))
+        gram = 1.15 * tile + panels + allq_scratch
         solve = 1.25 * tile + float(solver_bytes) + float(provider_context_bytes) + contraction
         at_points = 2.0 * int(n_sketch) * n_k * n_s * n_pad * c16 / nd
-        # Streamed 64-band exact validation (point-sharded xo_loc + 64-band xl_loc)
+        # Streamed 64-band exact validation (point-sharded xo_loc + 64-band xl_loc + Gen-2 transient u_grid)
         ex_band_tile = min(64, max(1, int(n_judged)))
+        ex_transient = (min(float(_EXACT_GRID_TILE_BYTES), 0.25 * lim)
+                        if int(n_g) >= int(_EXACT_NUFFT_MIN_PW)
+                        else min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES)))
         exact = (nk_loc * ex_band_tile * n_s * n_g * c16
                  + n_k * (ex_band_tile + int(n_occ)) * n_s * n_pad * c16 / nd
-                 + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES)) + float(_CAPS_TILE_BYTES))
+                 + ex_transient + float(_CAPS_TILE_BYTES))
     elif on_mesh:
         stack = max(1, min(int(q_group or 1), int(n_q)))
         kept = ((n_k + 2) * n_s ** 2 + 2 * stack) * tile
@@ -1512,9 +1535,8 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
     miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
     judged = (l1 - l0) if n_judged is None else int(n_judged)
-    trs_info = _trs_k_map(kvecs_full, sym) if sym is not None else None
-    n_k_stored = len(trs_info[0]) if trs_info is not None else n_k
-    n_q_eff = n_k_stored if (trs_info is not None and len(trs_info[0]) < n_k) else n_k
+    n_k_stored = trs_irreducible_k_count(kvecs_full, sym)
+    n_q_eff = n_k_stored
     from . import refine_face as _face
     how, q_group, refusal = _face.route_verdict(int(n_points), n_q_eff, mesh,
                                                 str(getattr(args, "refine_face_route", None) or "auto"), limit)
@@ -1625,8 +1647,10 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
         # lowered as far as 1.5 pairs per point (never below K = 32) before the refinement is given up
         from . import refine_face as _face
         from .refine_sketch import SKETCH_FLOOR_PAIRS, SKETCH_MIN
-        n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
-        how, _, refusal = _face.route_verdict(int(n_points), n_k, mesh, face_route, limit)
+        kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+        n_k = int(kvecs_full.shape[0])
+        n_q_eff = trs_irreducible_k_count(kvecs_full, sym)
+        how, _, refusal = _face.route_verdict(int(n_points), n_q_eff, mesh, face_route, limit)
         if refusal is not None:
             return skip("refine_memory", f"{int(n_points)} points on {n_k} k with the face step "
                         f"({limit / 1e9:.0f} GB per card, --refine-face-route {face_route}): {refusal}",
@@ -1824,14 +1848,6 @@ def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
     return out
 
 
-def _process_local_device_ordinals(mesh) -> list[int]:
-    """Flat mesh ordinals owned by the current JAX process."""
-    import jax
-    proc = jax.process_index()
-    ords = [i for i, d in enumerate(mesh.devices.flat) if d.process_index == proc]
-    return ords if ords else [0]
-
-
 def _sketch_psi_bands(arr: np.ndarray, l_top: int, s_vir: np.ndarray | None) -> np.ndarray:
     """Apply real virtual-band sketch ``s_vir (r_v, n_vir)`` to ``arr (..., nb_hull, ns, ng)``."""
     if s_vir is None:
@@ -1992,7 +2008,8 @@ def _make_sharded_ibz_reader(wfn, used_irr: np.ndarray, ibz_table, h0: int, h1: 
     n_dev = int(mesh.devices.size)
     ng_pad = -(-ng // n_dev) * n_dev
     ng_loc = ng_pad // n_dev
-    local_ords = _process_local_device_ordinals(mesh)
+    from .refine_sketch import process_local_device_ordinals
+    local_ords = process_local_device_ordinals(mesh)
     g_lo = local_ords[0] * ng_loc
     g_hi = min(ng, (local_ords[-1] + 1) * ng_loc)
 
@@ -2072,7 +2089,8 @@ def _make_sharded_full_reader(wfn, nk: int, h0: int, h1: int, mesh, *,
     ns = int(wfn.nspinor)
     ng = int(wfn.ngkmax)
     n_dev = int(mesh.devices.size)
-    local_ords = _process_local_device_ordinals(mesh)
+    from .refine_sketch import process_local_device_ordinals
+    local_ords = process_local_device_ordinals(mesh)
     if stash_slots is None and can_use_stash:
         wanted = np.arange(nk, dtype=np.int64) if k_indices is None else np.asarray(k_indices, dtype=np.int64)
         stash_slots = _match_stash_parents(preloaded_psi, wanted, h0, h1)
@@ -2160,7 +2178,8 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     # where the two solves per q run (the q owners, or the whole mesh when a matrix does not fit one), decided
     # before any band is read; a route that cannot run refuses here by name
     face_route = str(getattr(args, "refine_face_route", None) or "auto")
-    how, _, refusal = route_verdict(int(n_points), len(kpts), mesh, face_route, card)
+    n_q_eff = trs_irreducible_k_count(kvecs_full, sym)
+    how, _, refusal = route_verdict(int(n_points), n_q_eff, mesh, face_route, card)
     if refusal is not None:
         _refuse("refine_face_route", f"{int(n_points)} points on the {how!r} route (--refine-face-route "
                 f"{face_route}): {refusal}", "the pair Grams of every q solved on their q owners or on the whole "

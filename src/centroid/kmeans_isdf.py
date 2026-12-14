@@ -305,6 +305,10 @@ _DEFAULT_C_BLOCK = 128
 its producer, so no ``(P, c_block)`` buffer exists; the block sets only the
 number of scan trips (one kernel each)."""
 
+_FP32_C_BLOCK = 512
+"""Larger C-chunk used with ``fp32_dist=True`` (2x smaller positions/reps in
+L2/registers and 4x fewer HBM passes over ``positions``)."""
+
 
 def _nan_pad_blocks(centroids, n_c, c_block):
     """``(n_chunks, c_block, 3)`` blocks; NaN rows pad to a whole block and
@@ -472,11 +476,27 @@ def _orbit_local_update_packed_fused(positions, reps, rho, labels, best_d2,
     fused pass, checks ``d2_s <= best_d2 + tie_tol`` on the fly, folds back
     via scalar-FMA ``_matvec_3x3_T(delta_image, R[s])``, and accumulates only
     ``(P, 3)`` ``sum_delta_rep`` and ``(P,)`` ``n_tied`` before one
-    ``jax.ops.segment_sum(..., num_segments=n_rep)``.
+    ``jax.ops.segment_sum(..., num_segments=n_rep)``.  When ``best_d2`` is
+    ``None`` (e.g. ``fp32_dist=True`` assignment), computes exact FP64
+    ``best_d2`` over the assigned rep's orbit ``O(P * n_sym)`` first so
+    tie-averaging and centroid updates stay 100% FP64 exact.
     """
     n_sym = R.shape[0]
     P = positions.shape[0]
     rep_per_point = reps[labels]                                # (P, 3)
+
+    if best_d2 is None:
+        def _best_d2_body(s, cur_best):
+            image_p = _sym.r_action_forward_one(
+                rep_per_point, Rinv[s], tau[s], wrap=False)
+            d2_s, _ = _min_image_d2_and_delta(
+                positions - image_p, metric, offsets)
+            return jnp.minimum(cur_best, d2_s)
+
+        best_d2 = lax.fori_loop(
+            0, n_sym, _best_d2_body,
+            jnp.full((P,), jnp.inf, dtype=metric.dtype),
+        )
 
     def sym_body(s, carry):
         sum_delta_rep, n_tied = carry
@@ -545,11 +565,18 @@ def _orbit_finalize_update(reps, sum_wd, sum_w, metric, offsets, Rinv, tau):
 # ─────────────────────────────────────────────────────────────────────────
 
 def _lloyd_step(positions, centroids, rho, metric, offsets,
-                n_c, c_block, grid_axis):
+                n_c, c_block, grid_axis, *,
+                positions_f32=None, metric_f32=None):
     """Assign → accumulate → move, with ONE packed ``(n_c, 4)`` grid psum."""
-    labels = assign_labels_chunked(
-        positions, centroids, metric, n_c, c_block=c_block, offsets=offsets,
-    )
+    if positions_f32 is not None and metric_f32 is not None:
+        labels = assign_labels_chunked(
+            positions_f32, centroids.astype(jnp.float32), metric_f32,
+            n_c, c_block=c_block, offsets=offsets,
+        )
+    else:
+        labels = assign_labels_chunked(
+            positions, centroids, metric, n_c, c_block=c_block, offsets=offsets,
+        )
     local_packed = _local_update_packed(
         positions, centroids, rho, labels, n_c, metric, offsets,
     )
@@ -563,13 +590,22 @@ def _lloyd_step(positions, centroids, rho, metric, offsets,
 
 
 def _orbit_lloyd_step(positions, reps, rho, metric, offsets,
-                      R, Rinv, tau, n_rep, c_block, grid_axis):
+                      R, Rinv, tau, n_rep, c_block, grid_axis, *,
+                      positions_f32=None, metric_f32=None,
+                      Rinv_f32=None, tau_f32=None):
     """Sym-aware Lloyd step: zero ``(P, n_sym)`` tie_mask, 1 fused ``segment_sum``
     + 1 packed ``(n_rep, 4)`` psum."""
-    labels, best_d2 = _assign_labels_orbit_nearest(
-        positions, reps, metric, n_rep, c_block=c_block,
-        offsets=offsets, Rinv=Rinv, tau=tau,
-    )
+    if positions_f32 is not None and metric_f32 is not None:
+        labels, _ = _assign_labels_orbit_nearest(
+            positions_f32, reps.astype(jnp.float32), metric_f32, n_rep,
+            c_block=c_block, offsets=offsets, Rinv=Rinv_f32, tau=tau_f32,
+        )
+        best_d2 = None
+    else:
+        labels, best_d2 = _assign_labels_orbit_nearest(
+            positions, reps, metric, n_rep, c_block=c_block,
+            offsets=offsets, Rinv=Rinv, tau=tau,
+        )
     local_packed = _orbit_local_update_packed_fused(
         positions, reps, rho, labels, best_d2,
         n_rep, metric, offsets, R, Rinv, tau,
@@ -601,6 +637,7 @@ def make_lloyd_loop(
     R=None, Rinv=None, tau=None,
     c_block: int = _DEFAULT_C_BLOCK,
     mesh_axis: str | tuple[str, ...] = 'x',
+    fp32_dist: bool = False,
 ):
     """Lloyd iteration to ``max(movement) < tolerance`` or ``max_steps``.
 
@@ -608,6 +645,10 @@ def make_lloyd_loop(
     are orbit representatives and every point's contribution is folded
     back to the rep frame through the minimising symmetry image; without
     them each centroid is a literal point.
+
+    When ``fp32_dist=True``, distance assignment runs in fused FP32 (keeping
+    exact PBC min-image offsets and zero ``(P, c_block)`` HBM buffer) while
+    tie-averaging, weighted means, and canonicalisation stay 100% FP64.
 
     The whole loop is one ``lax.while_loop`` that never returns to the
     host, so convergence costs zero syncs per iteration.  Returns
@@ -622,6 +663,7 @@ def make_lloyd_loop(
     max_steps = int(max_steps)
     tol_f = float(tolerance)
     c_block = int(c_block)
+    use_f32 = bool(fp32_dist)
     offsets_t = offsets if isinstance(offsets, tuple) else static_offsets(offsets)
     axis_key = (mesh_axis,) if isinstance(mesh_axis, str) else tuple(mesh_axis)
     orbit_aware = R is not None
@@ -639,7 +681,7 @@ def make_lloyd_loop(
     else:
         sym_key = None
 
-    cache_key = (mesh, n_c, max_steps, tol_f, offsets_t, c_block, axis_key, sym_key)
+    cache_key = (mesh, n_c, max_steps, tol_f, offsets_t, c_block, axis_key, sym_key, use_f32)
     hit = _LLOYD_LOOP_CACHE.get(cache_key)
     if hit is not None:
         _LLOYD_LOOP_CACHE[cache_key] = _LLOYD_LOOP_CACHE.pop(cache_key)
@@ -650,10 +692,15 @@ def make_lloyd_loop(
         R_arr = jnp.asarray(R_np, dtype=jnp.int32)
         Rinv_arr = jnp.asarray(Rinv_np, dtype=jnp.int32)
         tau_arr = jnp.asarray(tau_np, dtype=jnp.float64)
+        Rinv_f32 = jnp.asarray(Rinv_np, dtype=jnp.float32) if use_f32 else None
+        tau_f32 = jnp.asarray(tau_np, dtype=jnp.float32) if use_f32 else None
     else:
-        R_arr = Rinv_arr = tau_arr = None
+        R_arr = Rinv_arr = tau_arr = Rinv_f32 = tau_f32 = None
 
     def iterate(positions, centroids, rho, metric):
+        pos_f32 = positions.astype(jnp.float32) if use_f32 else None
+        met_f32 = metric.astype(jnp.float32) if use_f32 else None
+
         def not_converged(state):
             _, step, max_mv_sq = state
             return (step < max_steps) & (max_mv_sq >= tol_sq)
@@ -664,11 +711,14 @@ def make_lloyd_loop(
                 new_c, movement_sq = _orbit_lloyd_step(
                     positions, c, rho, metric, offsets_t,
                     R_arr, Rinv_arr, tau_arr, n_c, c_block, mesh_axis,
+                    positions_f32=pos_f32, metric_f32=met_f32,
+                    Rinv_f32=Rinv_f32, tau_f32=tau_f32,
                 )
             else:
                 new_c, movement_sq = _lloyd_step(
                     positions, c, rho, metric, offsets_t,
                     n_c, c_block, mesh_axis,
+                    positions_f32=pos_f32, metric_f32=met_f32,
                 )
             return new_c, step + 1, jnp.max(movement_sq)
 
@@ -993,6 +1043,7 @@ def weighted_kmeans_jax(
     return_labels: bool = True,
     orbit_init: bool | None = None,
     prepared: PreparedKMeansGrid | None = None,
+    fp32_dist: bool = False,
 ):
     """Density-weighted PBC k-means over the real-space FFT grid.
 
@@ -1083,10 +1134,11 @@ def weighted_kmeans_jax(
             )
         centroids = dist.place(centroids, mesh)
 
+        c_block_use = _pick_c_block(N_c, _FP32_C_BLOCK if fp32_dist else _DEFAULT_C_BLOCK)
         lloyd = make_lloyd_loop(
             mesh, N_c, max_steps, tolerance, offsets,
             R=prepared.R_np, Rinv=prepared.Rinv_np, tau=prepared.tau_np,
-            c_block=_pick_c_block(N_c), mesh_axis=mesh_axis,
+            c_block=c_block_use, mesh_axis=mesh_axis, fp32_dist=bool(fp32_dist),
         )
         with timing.section("lloyd"):
             centroids, steps, max_mv_sq = lloyd(

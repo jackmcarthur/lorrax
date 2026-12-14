@@ -1474,7 +1474,6 @@ class ChunkMixer:
                     idx_d.delete()
                     msk_d.delete()
                 x_g.delete()
-                cur["acc"].block_until_ready()
             cur["seen"][a_rel:b_rel] = True
             self.seconds += time.perf_counter() - t0
             return
@@ -1488,7 +1487,6 @@ class ChunkMixer:
             cur["acc"].delete()
         cur["acc"] = new
         cur["seen"][a_rel:b_rel] = True
-        new.block_until_ready()                     # so that ``seconds`` holds the products, not their dispatch
         self.seconds += time.perf_counter() - t0
 
     def end(self) -> None:
@@ -1599,15 +1597,6 @@ def process_local_device_ordinals(mesh) -> list[int]:
     proc = jax.process_index()
     ords = [i for i, d in enumerate(mesh.devices.flat) if d.process_index == proc]
     return ords if ords else [0]
-
-
-def _everywhere(mesh):
-    key = ("everywhere", mesh)
-    if key not in _PROGRAMS:
-        import jax
-        from jax.sharding import NamedSharding, PartitionSpec
-        _PROGRAMS[key] = jax.jit(lambda x: x, out_shardings=NamedSharding(mesh, PartitionSpec()))
-    return _PROGRAMS[key]
 
 
 def _spread_mixed_row_step(
