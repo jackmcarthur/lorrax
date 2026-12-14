@@ -601,7 +601,7 @@ def _evaluate_gw_stage_model(
     ``Price`` entries (when ``build_inventory=True``), and per-rank host RAM peaks in
     one pass so ``common.memory_plan`` and ``gw.stage_inventory`` cannot drift.
     """
-    from common.collectives import should_use_disk_q_spill
+    from common.collectives import should_use_disk_q_spill, tier_pin_policy
     from gw import stage_inventory as inv
     from gw.screening import (
         screening_host_staging_plan,
@@ -609,6 +609,10 @@ def _evaluate_gw_stage_model(
     )
     from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
     from lxkit import memory as _lx_mem
+
+    tier_pin = tier_pin_policy()
+    if bispinor and not bool(getattr(deck, "bispinor", False)):
+        deck = replace(deck, bispinor=True)
 
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
     ranks = px * py
@@ -742,9 +746,10 @@ def _evaluate_gw_stage_model(
         lu_ws_t2_bytes = float(lu_ws_t2.at(ranks)) if lu_ws_t2 is not None else None
         scr_plan = screening_host_staging_plan(
             n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F + bisp_extra_f, budget_bytes=budget,
-            platform=plat_u, mode=mode, trs_allowed=trs_allowed,
+            platform=plat_u, mode=("tangential" if is_scalar_tangential else mode),
+            trs_allowed=trs_allowed,
             persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
-            release_v=(not is_sc),
+            release_v=(not is_sc and mode != "cohsex"),
             contexts_bytes=dyson_contexts,
             lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
             qc_res=qc, host_budget_bytes=host_share,
@@ -752,22 +757,6 @@ def _evaluate_gw_stage_model(
             static_photon=bool(bispinor),
             nk_full=nk, eager_head_fold=True,
         )
-        if is_scalar_tangential and scr_plan.reason == f"unsupported_mode({mode})":
-            # Scalar tangential (W_RPA, non-bispinor) shares COHSEX's exact 1-q
-            # host-staged screening footprint (n_w_persist=1, disk_backed_poles=False)
-            # until Seam A enables native tangential mode inside screening.py.
-            scr_plan = screening_host_staging_plan(
-                n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F + bisp_extra_f, budget_bytes=budget,
-                platform=plat_u, mode="cohsex", trs_allowed=trs_allowed,
-                persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
-                release_v=(not is_sc),
-                contexts_bytes=dyson_contexts,
-                lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
-                qc_res=qc, host_budget_bytes=host_share,
-                diagrams=diagrams_s,
-                static_photon=False,
-                nk_full=nk, eager_head_fold=True,
-            )
         scr_host_staged = (scr_plan.mode == "host_staged")
 
     # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), mu-batch, 1-q V(q), Coulomb check
@@ -818,8 +807,13 @@ def _evaluate_gw_stage_model(
     v_host_staged = False
     c_q_disk_spill = False
     c_q_host_live = QM
-    v_is_disk_backed = bool(scr_plan is not None and getattr(scr_plan, "disk_backed_v", False))
+    v_is_disk_backed = bool(
+        mode != "cohsex"
+        and scr_plan is not None
+        and getattr(scr_plan, "disk_backed_v", False)
+    )
     z_plan = None
+    z_placement = None
     if restart:
         v_host_staged = bool(
             (not is_cpu)
@@ -867,9 +861,7 @@ def _evaluate_gw_stage_model(
             # source='host' holding C factor on GPU. Promote to Z-before-B
             # ('host_passes') via the single-source-of-truth predicate shared
             # with gw_init so planner and runtime agree 100%.
-            from common.collectives import tier_pin_policy as _tier_pin_pol
             from gw.gflat_memory_model import (
-                plan_zeta_route_g as _plan_zrg,
                 should_promote_host_to_host_passes as _should_promote_hp,
             )
             if _should_promote_hp(
@@ -880,51 +872,39 @@ def _evaluate_gw_stage_model(
                 psi_face_bytes=F,
                 m_bytes=M,
                 budget_bytes=budget,
-                tier_pin=_tier_pin_pol(),
+                tier_pin=tier_pin,
                 ctx1_pending=ctx1_pending,
             ):
-                from types import SimpleNamespace as _NS
-                _meta_z = _NS(
-                    nk_tot=deck.nk, nspinor=deck.ns,
-                    n_rmu_padded=mu, n_rmu=mu, fft_grid=tuple(deck.fft),
+                z_plan = inv.zeta_plan(
+                    deck, ranks, budget=budget, platform=backend,
+                    host_budget=host_share_explicit, mesh_shape=(px, py),
+                    force_source="host_passes",
                 )
-                _rz = (3.0 * deck.ng / (4.0 * math.pi)) ** (1.0 / 3.0)
-                _naz = max(deck.fft)
-                _ncolz = min(math.prod(deck.fft) // _naz, math.ceil(1.2 * math.pi * _rz * _rz))
-                _meshz = _NS(shape={"x": px, "y": py}, size=int(ranks))
-                _ngzz = int(deck.ng_zeta) if (deck.ng_zeta is not None and int(deck.ng_zeta) > 0) else int(deck.ng)
-                _hbz = inv.host_share_for_platform(plat_u) if host_share_explicit is None else float(host_share_explicit)
-                with inv._quiet():
-                    z_plan = _plan_zrg(
-                        meta=_meta_z, mesh_xy=_meshz, n_q_selected=deck.nq,
-                        ngkmax=_ngzz, psi_ngkmax=deck.ng, fit_nb=int(u["nb_g"]),
-                        fit_nb_left=deck.nb_qp, n_col=_ncolz,
-                        n_s=min(_naz, math.ceil(2.4 * _rz) + 1),
-                        budget_gb=budget / GB, psi_face_bytes=F,
-                        n_parent=deck.n_parent, factor_on_face=True,
-                        host_budget_bytes=_hbz, backend=plat_u.lower(),
-                        force_source="host_passes",
-                    )
             psi_dev = (
                 PsiG if z_plan.source == "resident"
                 else (float(z_plan.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
                       if z_plan.source == "device_passes" else 0.0)
             )
-            z_store_host = float(z_plan.store_bytes) if z_plan.placement == "host" else 0.0
+            z_placement = getattr(z_plan, "placement", None)
+            if tier_pin == "host" and z_placement == "disk":
+                z_placement = "host"
+            z_store_host = float(z_plan.store_bytes) if z_placement == "host" else 0.0
             z_disk_fit_stage = (
                 min(float(z_plan.store_bytes), 0.80e9)
-                if (not is_cpu and z_plan.placement == "disk") else 0.0
+                if (not is_cpu and z_placement == "disk") else 0.0
             )
             z_disk_vq_stage = (
                 min(float(z_plan.store_bytes), 0.54e9)
-                if (not is_cpu and z_plan.placement == "disk") else 0.0
+                if (not is_cpu and z_placement == "disk") else 0.0
             )
             cpu_zstore = z_store_host if is_cpu else 0.0
             mb_min_base = float(z_plan.min_config_bytes)
             mb_base = mb_min_base if for_min_p else float(z_plan.hwm_bytes)
             mubatch_b = mb_base + cpu_zstore
             b_host_staged = bool((not is_cpu) and getattr(z_plan, "b_host_staged", False))
-            b_host_b = float(getattr(z_plan, "b_host_bytes", 0.0))
+            if tier_pin == "gpu" and not fac_dist_1q_host:
+                b_host_staged = False
+            b_host_b = float(getattr(z_plan, "b_host_bytes", 0.0)) if b_host_staged else 0.0
             z_stage_host = (
                 z_store_host
                 + z_disk_fit_stage
@@ -1075,6 +1055,9 @@ def _evaluate_gw_stage_model(
         vq_base, vq_1q_host = inv.vq_1q_route(
             deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py),
             return_host_spill=v_host_staged,
+            host_budget=host_share_explicit,
+            ctx1_pending=ctx1_pending,
+            z_plan_override=z_plan,
         )
         vq_b = vq_base + bisp_extra_f + bisp_extra_v
         vq_op_host = c_q_host_live if c_q_disk_spill else QM
@@ -1662,10 +1645,12 @@ def _evaluate_gw_stage_model(
             tan_w_extra_const = 0.0
             tan_ws = 0.0
         tan_base_no_w = v_kept + F + tan_res + bisp_extra_f + bisp_extra_v
-        # 1x1 Resident fast path holds the synthesized W pair when row_window is None;
-        # when 1x1 exceeds gate_tau, _select_tau_sweep enters 2D sub-tile "axis" with
-        # pole_store=0 (R-pass fused synthesis from GPU-resident low-rank factors).
-        tau_res = tan_base_no_w + (2.0 * QM if row_win is None else 0.0)
+        # 1x1 Resident fast path holds the synthesized W pair + workspace
+        # (_W_PAIR_TILES * QM, matching Stage-2 mpa/sigma.py w_1x1_extra) when
+        # row_window is None; when 1x1 exceeds gate_tau, _select_tau_sweep enters
+        # 2D sub-tile "axis" with pole_store=0 (R-pass fused synthesis from
+        # GPU-resident low-rank factors).
+        tau_res = tan_base_no_w + (float(_W_PAIR_TILES) * QM if row_win is None else 0.0)
         sig_pass_face_mp = max(sig_pass_face, tan_ws)
         sig_pass_axis_mp = max(sig_pass_axis, tan_ws) if row_win is not None else sig_pass_axis
     else:
@@ -1682,6 +1667,17 @@ def _evaluate_gw_stage_model(
             tau_res = 2.0 * QM + F + tan_info["resident"] + bisp_extra_f + bisp_extra_v
             sig_pass_face_mp = max(sig_pass_face, tan_ws)
             sig_pass_axis_mp = max(sig_pass_axis, tan_ws)
+        elif mode == "mpa":
+            # Non-tangential MPA holds a pole batch of min(max(1, n_pole), 4) complex
+            # poles on device: Omega + B (2*QM/pole) with TRS, or Omega + B + B_odd +
+            # B_branch (4*QM/pole) when TRS is broken (matching mpa/sigma.py).
+            n_p_tot = max(1, n_pole)
+            n_p_batch = min(n_p_tot, 4)
+            pole_store = (2.0 if trs_allowed else 4.0) * float(n_p_batch) * QM
+            pole_host = (2.0 if trs_allowed else 3.0) * float(n_p_tot) * QM
+            tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
+            sig_pass_face_mp = sig_pass_face
+            sig_pass_axis_mp = sig_pass_axis
         else:
             tau_res = v_kept + 2.0 * QM + F + bisp_extra_f + bisp_extra_v
             sig_pass_face_mp = sig_pass_face
@@ -1696,9 +1692,10 @@ def _evaluate_gw_stage_model(
 
     disk_backed_poles = bool(scr_plan is not None and getattr(scr_plan, "disk_backed_poles", False))
     pole_loc_tag = "disk poles" if disk_backed_poles else "host poles"
+    is_pole_batch = bool(is_ppm or mode == "mpa")
 
     def _select_tau_sweep(res_bytes: float, axis_new: float, face_new: float):
-        if is_ppm and pole_store > 0.0:
+        if is_pole_batch and pole_store > 0.0:
             base_no_poles = res_bytes - pole_store
             need_1x1 = pole_store + axis_new
         elif is_scalar_tangential:
@@ -1717,7 +1714,7 @@ def _evaluate_gw_stage_model(
                 f"axis sum-band + row pass [{trace}]",
                 False,
             )
-        if (not is_cpu) and is_ppm and pole_store > 0.0 and kgrid_ok and fft_ok:
+        if (not is_cpu) and is_pole_batch and pole_store > 0.0 and kgrid_ok and fft_ok:
             deck_sig = replace(deck, nq=nk) if mode == "hl_ppm" else deck
             sub_sig = inv.sigma_subtile_2d_route(
                 deck_sig, ranks,
@@ -1765,7 +1762,7 @@ def _evaluate_gw_stage_model(
                 f"axis sum-band + row pass [{trace}]",
                 False,
             )
-        if ((not is_cpu) and is_ppm and pole_store > 0.0
+        if ((not is_cpu) and is_pole_batch and pole_store > 0.0
                 and max_slabs >= 2 and (res_bytes + face_new) > budget):
             # Wave 24C automatic K-slab host-staged pole_store (1x PCIe across all tau nodes).
             base_no_poles = res_bytes - pole_store
@@ -1979,13 +1976,13 @@ def _evaluate_gw_stage_model(
             host_policies.append("DiskPoleSource")
         if c_q_disk_spill or (scr_plan is not None and getattr(scr_plan, "disk_backed_chi0", False)):
             host_policies.append("QDiskSpill")
-        if scr_plan is not None and getattr(scr_plan, "disk_backed_v", False):
+        if v_is_disk_backed:
             host_policies.append("disk-V")
         if scr_plan is not None and getattr(scr_plan, "disk_backed_w0", False):
             host_policies.append("direct-W0")
-        if z_plan is not None and getattr(z_plan, "placement", None) == "disk":
+        if z_placement == "disk":
             host_policies.append("disk-ZStore")
-        elif z_plan is not None and getattr(z_plan, "placement", None) == "host":
+        elif z_placement == "host":
             host_policies.append("host-ZStore")
         if scr_host_staged and not any(p in host_policies for p in ("DiskPoleSource", "disk-V", "direct-W0")):
             host_policies.append("host-staged")
@@ -2116,6 +2113,7 @@ def build_gw_memory_plan(
         ng_zeta=(int(ng_zeta) if (ng_zeta is not None and int(ng_zeta) > 0) else None),
         screening_diagrams=str(screening_diagrams or "w_rpa").strip().lower(),
         nb_zeta_left=(int(nb_zeta_left) if (nb_zeta_left is not None and int(nb_zeta_left) > 0) else None),
+        bispinor=bool(bispinor),
     )
     eval_kw = dict(
         deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,

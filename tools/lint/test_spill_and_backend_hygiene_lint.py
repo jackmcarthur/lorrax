@@ -1,10 +1,10 @@
-"""AST lint gate (Wave 29H): spill duck-typing & cross-platform backend hygiene (Rules 9A, 9B, 9C).
+"""AST lint gate (Wave 29H + Wave 30F): spill duck-typing, backend hygiene, PHDF5 FFI side-effects, and SlabWriter/amortization seals (Rules 9A–9E).
 
 Pure-stdlib login-node gate (no JAX, no numpy, no ``src`` imports) runnable with
 plain ``python3 tools/lint/test_spill_and_backend_hygiene_lint.py``, under
 ``pytest tools/lint/``, and automatically discovered by ``tools/release_check.sh``.
 
-Enforces three structural invariants across ``src/`` and ``services/*/src/``:
+Enforces five structural invariants across ``src/`` and ``services/*/src/``:
 
 1. **Rule 9A — No unguarded ``isinstance(..., QHostSpill)`` outside ``collectives.py``**:
    ``QDiskSpill`` intentionally does NOT subclass ``QHostSpill`` (both share
@@ -27,6 +27,20 @@ Enforces three structural invariants across ``src/`` and ``services/*/src/``:
    - Never conflate ``"gpu"`` with ``"cuda"`` or match ``"nvidia"`` in
      membership tests (e.g. ``in ("cuda", "gpu", "nvidia")`` or
      ``not in ("cpu", "gpu", "cuda")`` omitting ``"rocm"``).
+4. **Rule 9D — PHDF5 ``jax.ffi.ffi_call`` must set ``has_side_effect=True``**:
+   Every ``ffi_call`` referencing a PHDF5 target (``_TARGET_READ``,
+   ``_TARGET_READ_MULTI``, ``_TARGET_READ_KCHUNK_UNION``, ``_TARGET_WRITE``)
+   must explicitly pass ``has_side_effect=True`` so XLA cannot DCE or reorder
+   collective MPI-IO / PHDF5 calls across ranks.
+5. **Rule 9E — ``DirectW0SlabWriter`` / ``stamp_w0_route`` / atomic slab amortization seals**:
+   - Outside ``src/gw/ppm_accumulators.py``, callers in ``src/gw/`` must use
+     :func:`gw.ppm_accumulators.amortized_slab_accumulation` rather than calling
+     ``.begin_slab_accumulation(...)`` directly.
+   - ``DirectW0SlabWriter.__exit__`` in ``src/gw/gw_output.py`` must guard
+     ``_drain_pending_slab()`` with ``exc_type is None`` and propagate
+     ``_context_error`` onto the underlying ``SlabIO`` / ``_backend`` on failure.
+   - ``stamp_w0_route`` in ``src/gw/gw_output.py`` must check
+     ``restart_tensor_writes_enabled(...)`` before opening HDF5 in ``"a"`` mode.
 """
 from __future__ import annotations
 
@@ -66,17 +80,28 @@ _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
     "src/isdf/core.py": 11,             # local RAM-only QHostSpill scratch buffers
 }
 
-#: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**`` frozen).
+#: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**`` frozen),
+#: plus temporary Wave 30B parallel-merge ratchet for ``src/ffi/io.py``.
 _PENDING_W29H_ALLOWLIST: dict[str, dict[str, int]] = {
     "rule_9a_isinstance": {},
     "rule_9b_q_shards": {},
     "rule_9c_backend": {
         "src/ffi/cpp/gate_one_odr.py": 1,  # frozen src/ffi/cpp/** build harness
     },
+    "rule_9d_phdf5_side_effect": {
+        "src/ffi/io.py": 3,  # ratchet cap pending W30-B merge (drop to 0 post-merge)
+    },
 }
 
 _FORBIDDEN_PLATFORM_STRINGS = frozenset({"cuda", "rocm", "nvidia", "amd", "hip"})
 _FORBIDDEN_VENDOR_STRINGS = frozenset({"nvidia", "amd", "hip", "gpu"})
+_PHDF5_FFI_TARGET_NAMES = frozenset({
+    "_TARGET_READ",
+    "_TARGET_READ_MULTI",
+    "_TARGET_READ_KCHUNK_UNION",
+    "_TARGET_WRITE",
+})
+_CANONICAL_AMORTIZATION_OWNER = "src/gw/ppm_accumulators.py"
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:
@@ -252,6 +277,167 @@ def find_broken_backend_checks_in_source(source: str, rel: str = "<mem>") -> lis
     return sorted(set(hits))
 
 
+def _is_phdf5_target_expr(node: ast.AST) -> bool:
+    """True when ``node`` names a PHDF5 FFI target symbol or ``phdf5`` string literal."""
+    if isinstance(node, ast.Name) and node.id in _PHDF5_FFI_TARGET_NAMES:
+        return True
+    if isinstance(node, ast.Attribute) and node.attr in _PHDF5_FFI_TARGET_NAMES:
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        val = node.value.strip().lower()
+        if "phdf5" in val:
+            return True
+    return False
+
+
+def find_phdf5_ffi_missing_side_effect_in_source(
+    source: str, rel: str = "<mem>",
+) -> list[tuple[int, str]]:
+    """Return ``(lineno, detail)`` for PHDF5 ``ffi_call`` sites missing ``has_side_effect=True``."""
+    tree = ast.parse(source, filename=rel)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        is_ffi_call = (
+            (isinstance(fn, ast.Name) and fn.id == "ffi_call")
+            or (isinstance(fn, ast.Attribute) and fn.attr == "ffi_call")
+        )
+        if not is_ffi_call:
+            continue
+        target_arg = node.args[0] if node.args else None
+        if target_arg is None:
+            for kw in node.keywords:
+                if kw.arg == "target_name":
+                    target_arg = kw.value
+                    break
+        if target_arg is None or not _is_phdf5_target_expr(target_arg):
+            continue
+        has_side_effect_true = any(
+            kw.arg == "has_side_effect"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is True
+            for kw in node.keywords
+        )
+        if not has_side_effect_true:
+            hits.append((
+                int(node.lineno),
+                "PHDF5 ffi_call missing has_side_effect=True — XLA may DCE/reorder collective MPI-IO",
+            ))
+    return sorted(hits)
+
+
+def _expr_checks_exc_type_is_none(test: ast.AST) -> bool:
+    """True when ``test`` contains an ``exc_type is None`` (or ``None is exc_type``) check."""
+    for sub in ast.walk(test):
+        if not isinstance(sub, ast.Compare) or len(sub.ops) != 1:
+            continue
+        if not isinstance(sub.ops[0], ast.Is):
+            continue
+        left, right = sub.left, sub.comparators[0]
+        if (
+            isinstance(left, ast.Name) and left.id == "exc_type"
+            and isinstance(right, ast.Constant) and right.value is None
+        ) or (
+            isinstance(right, ast.Name) and right.id == "exc_type"
+            and isinstance(left, ast.Constant) and left.value is None
+        ):
+            return True
+    return False
+
+
+def _stmt_contains_drain_pending_call(stmts: list[ast.stmt]) -> list[int]:
+    lines: list[int] = []
+    for st in stmts:
+        for sub in ast.walk(st):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "_drain_pending_slab"
+            ):
+                lines.append(int(sub.lineno))
+    return lines
+
+
+def find_slab_writer_and_amortization_violations_in_source(
+    source: str, rel: str = "<mem>",
+) -> list[tuple[int, str]]:
+    """Enforce Wave 30F Rule 9E: atomic slab amortization, DirectW0SlabWriter.__exit__, stamp_w0_route."""
+    tree = ast.parse(source, filename=rel)
+    hits: list[tuple[int, str]] = []
+
+    # 9E.1: Outside src/gw/ppm_accumulators.py, no direct .begin_slab_accumulation(...) in src/gw/.
+    if rel.startswith("src/gw/") and rel != _CANONICAL_AMORTIZATION_OWNER:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "begin_slab_accumulation"
+            ):
+                hits.append((
+                    int(node.lineno),
+                    "direct .begin_slab_accumulation() outside ppm_accumulators.py — use amortized_slab_accumulation()",
+                ))
+
+    # 9E.2: DirectW0SlabWriter.__exit__ collective safety & _context_error propagation.
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "DirectW0SlabWriter":
+            exit_fn = next(
+                (m for m in node.body if isinstance(m, ast.FunctionDef) and m.name == "__exit__"),
+                None,
+            )
+            if exit_fn is None:
+                hits.append((int(node.lineno), "DirectW0SlabWriter missing __exit__"))
+            else:
+                # Check every _drain_pending_slab() call is inside an `if ... exc_type is None:` branch.
+                guarded_lines: set[int] = set()
+                for sub in ast.walk(exit_fn):
+                    if isinstance(sub, ast.If) and _expr_checks_exc_type_is_none(sub.test):
+                        guarded_lines.update(_stmt_contains_drain_pending_call(sub.body))
+                for ln in _stmt_contains_drain_pending_call(exit_fn.body):
+                    if ln not in guarded_lines:
+                        hits.append((
+                            ln,
+                            "DirectW0SlabWriter.__exit__ calls _drain_pending_slab() without `exc_type is None` guard",
+                        ))
+                # Check _context_error assignment on both io and _backend before closing.
+                ctx_targets: set[str] = set()
+                for sub in ast.walk(exit_fn):
+                    if isinstance(sub, ast.Assign):
+                        for tgt in sub.targets:
+                            if isinstance(tgt, ast.Attribute) and tgt.attr == "_context_error":
+                                if isinstance(tgt.value, ast.Name):
+                                    ctx_targets.add(tgt.value.id)
+                                else:
+                                    ctx_targets.add(ast.dump(tgt.value))
+                if len(ctx_targets) < 2:
+                    hits.append((
+                        int(exit_fn.lineno),
+                        "DirectW0SlabWriter.__exit__ must propagate _context_error onto both io and io._backend",
+                    ))
+
+        # 9E.3: stamp_w0_route must check restart_tensor_writes_enabled before open_h5_settled.
+        if isinstance(node, ast.FunctionDef) and node.name == "stamp_w0_route":
+            guard_lines: list[int] = []
+            open_lines: list[int] = []
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    fn = sub.func
+                    fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                    if fname == "restart_tensor_writes_enabled":
+                        guard_lines.append(int(sub.lineno))
+                    elif fname == "open_h5_settled":
+                        open_lines.append(int(sub.lineno))
+            if open_lines and (not guard_lines or min(guard_lines) > min(open_lines)):
+                hits.append((
+                    min(open_lines),
+                    "stamp_w0_route opens HDF5 without checking restart_tensor_writes_enabled() first",
+                ))
+
+    return sorted(set(hits))
+
+
 def _check_rule(
     name: str,
     finder,
@@ -320,6 +506,36 @@ def test_rule_9c_no_broken_backend_checks() -> None:
     )
 
 
+def test_rule_9d_phdf5_ffi_has_side_effect() -> None:
+    sources = _repo_sources()
+    violations = _check_rule(
+        "Rule 9D",
+        find_phdf5_ffi_missing_side_effect_in_source,
+        {},
+        _PENDING_W29H_ALLOWLIST["rule_9d_phdf5_side_effect"],
+        sources,
+    )
+    assert not violations, (
+        "Rule 9D violation — PHDF5 ffi_call missing has_side_effect=True:\n  "
+        + "\n  ".join(violations)
+    )
+
+
+def test_rule_9e_slab_writer_and_amortization_seals() -> None:
+    sources = _repo_sources()
+    violations = _check_rule(
+        "Rule 9E",
+        find_slab_writer_and_amortization_violations_in_source,
+        {},
+        {},
+        sources,
+    )
+    assert not violations, (
+        "Rule 9E violation — DirectW0SlabWriter / stamp_w0_route / slab amortization seal:\n  "
+        + "\n  ".join(violations)
+    )
+
+
 def test_lint_rules_catch_synthetic_regressions() -> None:
     # Rule 9A catches raw QHostSpill checks, allows is_q_spill/is_host_spill.
     assert find_isinstance_qhostspill_in_source("isinstance(x, QHostSpill)", "src/gw/foo.py")
@@ -343,12 +559,71 @@ def test_lint_rules_catch_synthetic_regressions() -> None:
     assert not find_broken_backend_checks_in_source("platform not in ('cpu', 'gpu', 'cuda', 'rocm')", "src/gw/foo.py")
     assert not find_broken_backend_checks_in_source("d.platform in ('gpu', 'cuda', 'rocm')", "src/runtime/__init__.py")
 
+    # Rule 9D catches PHDF5 ffi_call without has_side_effect=True, allows has_side_effect=True.
+    assert find_phdf5_ffi_missing_side_effect_in_source(
+        "jax.ffi.ffi_call(_TARGET_READ, out_type)(x)", "src/ffi/io.py",
+    )
+    assert find_phdf5_ffi_missing_side_effect_in_source(
+        "jax.ffi.ffi_call(_TARGET_WRITE, out_type, has_side_effect=False)(x)", "src/ffi/io.py",
+    )
+    assert find_phdf5_ffi_missing_side_effect_in_source(
+        "ffi_call(_TARGET_READ_KCHUNK_UNION, out_type)(x)", "src/ffi/io.py",
+    )
+    assert not find_phdf5_ffi_missing_side_effect_in_source(
+        "jax.ffi.ffi_call(_TARGET_READ, out_type, has_side_effect=True)(x)", "src/ffi/io.py",
+    )
+    assert not find_phdf5_ffi_missing_side_effect_in_source(
+        "jax.ffi.ffi_call(_OTHER_TARGET, out_type)(x)", "src/ffi/other.py",
+    )
+
+    # Rule 9E catches direct .begin_slab_accumulation(), unguarded DirectW0SlabWriter.__exit__,
+    # missing _context_error propagation, and unguarded stamp_w0_route.
+    assert find_slab_writer_and_amortization_violations_in_source(
+        "acc.begin_slab_accumulation()", "src/gw/mpa/sigma.py",
+    )
+    assert not find_slab_writer_and_amortization_violations_in_source(
+        "acc.begin_slab_accumulation()", _CANONICAL_AMORTIZATION_OWNER,
+    )
+    bad_writer = (
+        "class DirectW0SlabWriter:\n"
+        "    def __exit__(self, exc_type, exc, tb):\n"
+        "        self._drain_pending_slab()\n"
+        "        self._io.close()\n"
+    )
+    bad_hits = find_slab_writer_and_amortization_violations_in_source(bad_writer, "src/gw/gw_output.py")
+    assert len(bad_hits) == 2, f"Expected drain + _context_error hits, got {bad_hits}"
+    good_writer = (
+        "class DirectW0SlabWriter:\n"
+        "    def __exit__(self, exc_type, exc, tb):\n"
+        "        if not self._failed and exc_type is None:\n"
+        "            self._drain_pending_slab()\n"
+        "        io._context_error = err\n"
+        "        _backend._context_error = err\n"
+    )
+    assert not find_slab_writer_and_amortization_violations_in_source(good_writer, "src/gw/gw_output.py")
+    bad_stamp = (
+        "def stamp_w0_route(fn, cfg):\n"
+        "    with open_h5_settled(fn, 'a') as f:\n"
+        "        pass\n"
+    )
+    assert find_slab_writer_and_amortization_violations_in_source(bad_stamp, "src/gw/gw_output.py")
+    good_stamp = (
+        "def stamp_w0_route(fn, cfg):\n"
+        "    if not restart_tensor_writes_enabled(cfg, fn):\n"
+        "        return\n"
+        "    with open_h5_settled(fn, 'a') as f:\n"
+        "        pass\n"
+    )
+    assert not find_slab_writer_and_amortization_violations_in_source(good_stamp, "src/gw/gw_output.py")
+
 
 def main() -> int:
     tests = (
         test_rule_9a_no_unguarded_isinstance_qhostspill,
         test_rule_9b_no_unguarded_q_shards,
         test_rule_9c_no_broken_backend_checks,
+        test_rule_9d_phdf5_ffi_has_side_effect,
+        test_rule_9e_slab_writer_and_amortization_seals,
         test_lint_rules_catch_synthetic_regressions,
     )
     for fn in tests:

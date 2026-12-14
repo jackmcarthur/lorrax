@@ -1695,6 +1695,17 @@ def _compute_mpa_sigma(
             restored = read_sigma_checkpoint(checkpoint[0], identity=checkpoint[1],
                                              mesh=mesh_xy, print_fn=print_fn)
         if restored[0] is not None:
+            from .ppm_pipeline import observing_window_source, publish_window_source
+            if (sigma_w_model == "tangential" and observing_window_source()
+                    and sector_handle.get("representation") != "sector-ordered-ph"):
+                from .head_correction import HeadSigmaDiag
+                _hd_raw = restored[1].get("head_diag") if isinstance(restored[1], dict) else None
+                _hd_pub = HeadSigmaDiag(**_hd_raw) if isinstance(_hd_raw, dict) else _hd_raw
+                publish_window_source(
+                    member="tangential", wfns=wfns, meta=meta, config=config,
+                    model=dict(W_by_role["tangential"]), head=_hd_pub, efermi_ry=sigma_efermi_ry,
+                    request=request, occupation_state=occupation_state,
+                    linalg=linalg_resolution({"linalg": config.backend.linalg}).layout)
             return finalize(_checkpoint_values(restored[0], request, mesh_xy), restored[1])
     import time
     sweep_started = time.monotonic()
@@ -2042,11 +2053,23 @@ def _should_spill_idle_w_for_sigma_x(
     else:
         qm_v = 0.0
         m_v = 0.0
+    _carrier = getattr(wfns, "green_parent", None)
+    _src_wf = _carrier if _carrier is not None else wfns
+    _wf_layout = str(getattr(_src_wf, "layout", getattr(wfns, "layout", "face")) or "face")
+    _px = max(1, int(mesh_xy.shape["x"])) if hasattr(mesh_xy, "shape") else 1
+    _py = max(1, int(mesh_xy.shape["y"])) if hasattr(mesh_xy, "shape") else ranks
     f_bytes = 0.0
+    _seen_f_ids: set[int] = set()
     for attr in ("psi_nmu", "psi_mun"):
-        a = getattr(wfns, attr, None)
-        if isinstance(a, jax.Array) and not a.is_deleted():
-            f_bytes += float(a.size * a.dtype.itemsize) / float(ranks)
+        a = getattr(_src_wf, attr, None)
+        if isinstance(a, jax.Array) and not a.is_deleted() and id(a) not in _seen_f_ids:
+            _seen_f_ids.add(id(a))
+            sh = getattr(a, "sharding", None)
+            if sh is not None and hasattr(sh, "shard_shape"):
+                f_bytes += float(int(np.prod(sh.shard_shape(a.shape))) * int(a.dtype.itemsize))
+            else:
+                div = (_px if attr == "psi_mun" else _py) if _wf_layout == "axis" else ranks
+                f_bytes += float(int(a.size) * int(a.dtype.itemsize)) / float(max(1, div))
     sx_extra = max(4.0 * m_v, 1.5 * qm_v) + f_bytes + 0.5e9
     live_used = max(0.0, budget - live_room)
     return (live_used + sx_extra) > 0.85 * budget

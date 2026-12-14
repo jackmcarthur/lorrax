@@ -714,11 +714,19 @@ def projection_complete(psi_left, psi_right, mesh, *, input_layout: str | None =
     return left, right
 
 
+def _arr_sharding_spec(arr):
+    """Extract the 4D PartitionSpec from an array or JAX tracer ``aval``."""
+    sh = getattr(arr, "sharding", None)
+    if sh is None:
+        sh = getattr(getattr(arr, "aval", None), "sharding", None)
+    return getattr(sh, "spec", None)
+
+
 def _nmu_input_layout(arr) -> str | None:
     """Return ``'face'``/``'axis'`` when ``arr`` has ``psi_nmu`` sharding, else ``None``."""
     if not is_psi_nmu_sharding(arr):
         return None
-    spec = getattr(getattr(arr, "sharding", None), "spec", None)
+    spec = _arr_sharding_spec(arr)
     return "face" if (spec is not None and len(spec) == 4 and spec[1] == "x") else "axis"
 
 
@@ -726,6 +734,7 @@ def _nmu_input_layout(arr) -> str | None:
 def _green_operand_program_impl(
     mesh, sum_layout: str, conj_flag: bool, left_nmu_layout: str | None,
     proj_1x_layout: str | None, materialize_left_face: bool,
+    left_face_sharded: bool = True, right_face_sharded: bool = True,
 ):
     from common.contract_bands import merge_spin_centroid
     px = int(mesh.shape["x"])
@@ -774,7 +783,7 @@ def _green_operand_program_impl(
                     in_specs=P(None, None, None, "y"), out_specs=GREEN_ROWS_SPEC,
                     check_vma=False,
                 )(left)
-        elif int(left.shape[3]) % py == 0:
+        elif left_face_sharded and int(left.shape[3]) % py == 0:
             def _gather_left(x):
                 return _row_slab_local(
                     x, jnp.int32(0), S_mu_i=int(x.shape[2]), px=px, py=py,
@@ -792,7 +801,7 @@ def _green_operand_program_impl(
                 mesh,
             )
 
-        if int(right.shape[1]) % px == 0:
+        if right_face_sharded and int(right.shape[1]) % px == 0:
             def _gather_right(x):
                 return _col_slab_local(
                     x, jnp.int32(0), S_nu_i=int(x.shape[3]), ns_i=int(x.shape[2]),
@@ -822,22 +831,36 @@ class _GreenOperandProgram:
         self._conj_flag = bool(conj_flag)
         self._materialize_left_face = bool(materialize_left_face)
         self._key = (id(mesh), self._sum_layout, self._conj_flag, self._materialize_left_face)
-        self._impls: dict[tuple[str | None, str | None], Any] = {}
+        self._impls: dict[tuple[str | None, str | None, bool, bool], Any] = {}
 
     def _select(self, left, right, *projection):
-        del right
         left_nmu_layout = _nmu_input_layout(left)
         proj_1x_layout = (
             (_nmu_input_layout(projection[0]) or "face")
             if (len(projection) == 2 and projection[1] is None)
             else None
         )
-        k = (left_nmu_layout, proj_1x_layout)
+        lspec = _arr_sharding_spec(left)
+        rspec = _arr_sharding_spec(right)
+        left_face_sharded = (
+            False if left_nmu_layout is not None
+            else (
+                bool(len(lspec) == 4 and lspec[2] == "x" and lspec[3] == "y")
+                if lspec is not None else False
+            )
+        )
+        right_face_sharded = (
+            bool(len(rspec) == 4 and rspec[1] == "x" and rspec[3] == "y")
+            if rspec is not None else False
+        )
+        k = (left_nmu_layout, proj_1x_layout, left_face_sharded, right_face_sharded)
         impl = self._impls.get(k)
         if impl is None:
             impl = _green_operand_program_impl(
                 self._mesh, self._sum_layout, self._conj_flag,
                 left_nmu_layout, proj_1x_layout, self._materialize_left_face,
+                left_face_sharded=left_face_sharded,
+                right_face_sharded=right_face_sharded,
             )
             self._impls[k] = impl
         return impl
@@ -1874,18 +1897,18 @@ def build_subtile_2d_grid(
     if req_r <= 1:
         R_eff = int(R)
         slab_pass_lists = [win_spans]
-    elif len(win_spans) >= req_r:
-        slab_pass_lists = partition_spans_balanced(win_spans, req_r)
-        R_eff = int(R)
     else:
         all_rcuts = list(cuts_fn())
-        r_blocks = list(zip([0, *all_rcuts], [*all_rcuts, L_r]))
-        if len(r_blocks) < 2:
+        if not all_rcuts:
             if c_eff < 2:
                 return None
             R_eff = int(R)
             slab_pass_lists = [win_spans]
+        elif len(win_spans) >= req_r:
+            slab_pass_lists = partition_spans_balanced(win_spans, req_r)
+            R_eff = int(R)
         else:
+            r_blocks = list(zip([0, *all_rcuts], [*all_rcuts, L_r]))
             r_eff = min(req_r, len(r_blocks))
             r_groups = partition_spans_balanced(r_blocks, r_eff)
             h_max = max(grp[-1][1] - grp[0][0] for grp in r_groups)
@@ -1996,12 +2019,18 @@ def select_subtile_2d_grid(
     max_r = min(cap, L_r if max_row_slabs is None else min(L_r, max(1, int(max_row_slabs))))
     max_c = min(cap, L_c if max_col_slabs is None else min(L_c, max(1, int(max_col_slabs))))
     base_target = float(safety) * room
-    candidates = sorted(
-        (n_row * n_col, n_col, n_row)
-        for n_col in range(1, max_c + 1)
-        for n_row in range(n_col, max_r + 1)
-        if not (n_row == 1 and n_col == 1)
-    )
+    if max_r == 1 and max_c >= 2:
+        candidates = sorted(
+            (n_col, n_col, 1)
+            for n_col in range(2, max_c + 1)
+        )
+    else:
+        candidates = sorted(
+            (n_row * n_col, n_col, n_row)
+            for n_col in range(1, max_c + 1)
+            for n_row in range(n_col, max_r + 1)
+            if not (n_row == 1 and n_col == 1)
+        )
     passes: list[tuple[float, float]] = []
     if headroom_target_bytes is not None:
         ht = float(headroom_target_bytes)
@@ -2024,6 +2053,102 @@ def select_subtile_2d_grid(
                 continue
             return cand
     return None
+
+
+def prepare_subtile_2d_gather_programs(
+    wfns,
+    mesh_xy,
+    *,
+    S_rows: int,
+    S_cols: int,
+    ns: int,
+    proj_nb: int,
+    proj_logical: int,
+    shared_proj_ok: bool = True,
+    pad_single_face_fn,
+    pad_two_face_fn,
+):
+    """Build ``(shared_proj, col_gather, row_gather, proj_xr_src, proj_yn_src, owned_srcs)``.
+
+    Single source of truth for 2D ``(μ_b, ν_c)`` sub-tile projection gather setup,
+    shared by dynamic Sigma (``gw.mpa.sigma``) and static COHSEX/Sigma_x
+    (``gw.cohsex_sigma``).  Safely handles ``wfns.green_parent is None`` (falling
+    back to direct faces on ``wfns`` or raising a clear ``ValueError``) and
+    tracks newly allocated projection sources without aliasing canonical faces.
+    """
+    from .sigma_dispatch import _shares_buffer
+
+    carrier = getattr(wfns, "green_parent", None)
+    src = carrier if carrier is not None else wfns
+    in_layout = str(getattr(wfns, "layout", "face") or "face")
+    shared_proj = bool(
+        shared_proj_ok
+        and carrier is not None
+        and getattr(carrier, "green_left", None) is None
+        and getattr(carrier, "green_right", None) is None
+    )
+    if shared_proj:
+        col_gather = gather_col_slab_program(
+            mesh_xy, int(S_cols), int(ns), has_proj=True,
+            proj_nb=int(proj_nb), proj_logical=int(proj_logical),
+            input_layout=in_layout,
+        )
+        row_gather = gather_row_slab_program(
+            mesh_xy, int(S_rows), int(ns), has_proj=True,
+            proj_nb=int(proj_nb), proj_logical=int(proj_logical),
+            input_layout=in_layout,
+        )
+        return True, col_gather, row_gather, None, None, ()
+
+    psi_nmu = getattr(src, "psi_nmu", None)
+    psi_mun = getattr(src, "psi_mun", None)
+    if psi_nmu is None:
+        raise ValueError(
+            "prepare_subtile_2d_gather_programs: wfns.green_parent (and wfns) carries no psi_nmu face"
+        )
+    proj_xr_src = proj_yn_src = None
+    try:
+        if psi_mun is None:
+            proj_xr_src, proj_yn_src = pad_single_face_fn(psi_nmu, in_layout)
+            p_kind_r = "face_nmu" if in_layout == "face" else "axis"
+            p_kind_c = "axis" if in_layout == "axis" else "yn"
+            if in_layout == "axis":
+                prev_xr = proj_xr_src
+                proj_xr_src = nmu_to_mun_face(
+                    prev_xr, mesh_xy, input_layout="axis",
+                ).transpose(0, 3, 1, 2)
+                if (
+                    isinstance(prev_xr, jax.Array)
+                    and not prev_xr.is_deleted()
+                    and not _shares_buffer(prev_xr, proj_xr_src, proj_yn_src, psi_mun, psi_nmu)
+                ):
+                    prev_xr.delete()
+        else:
+            proj_xr_src, proj_yn_src = pad_two_face_fn(psi_mun, psi_nmu, in_layout)
+            p_kind_r = "axis" if in_layout == "axis" else "xr"
+            p_kind_c = "axis" if in_layout == "axis" else "yn"
+        col_gather = gather_col_slab_program(
+            mesh_xy, int(S_cols), int(ns), has_proj=True,
+            proj_nb=None, input_layout=in_layout, proj_sharding_kind=p_kind_c,
+        )
+        row_gather = gather_row_slab_program(
+            mesh_xy, int(S_rows), int(ns), has_proj=True,
+            proj_nb=None, input_layout=in_layout, proj_sharding_kind=p_kind_r,
+        )
+    except BaseException:
+        for arr in (proj_xr_src, proj_yn_src):
+            if (
+                isinstance(arr, jax.Array)
+                and not arr.is_deleted()
+                and not _shares_buffer(arr, psi_mun, psi_nmu)
+            ):
+                arr.delete()
+        raise
+    owned = tuple(
+        arr for arr in (proj_xr_src, proj_yn_src)
+        if isinstance(arr, jax.Array) and not _shares_buffer(arr, psi_mun, psi_nmu)
+    )
+    return False, col_gather, row_gather, proj_xr_src, proj_yn_src, owned
 
 
 def run_chi_subtile_2d_axis(

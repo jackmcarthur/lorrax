@@ -109,6 +109,7 @@ class Deck:
     ng_zeta: int | None = None
     screening_diagrams: str = "w_rpa"
     nb_zeta_left: int | None = None
+    bispinor: bool = False
 
 
 def _pad(n: int, p: int) -> int:
@@ -148,7 +149,7 @@ def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dic
     mu = _pad(d.nmu, P)
     nb_face = _pad(d.nb, face_div)
     nb_g = _pad(d.nb, P)
-    single_face = (int(d.ns) != 4 and px == py)
+    single_face = ((not bool(getattr(d, "bispinor", False))) and int(d.ns) != 4 and px == py)
     M = C16 * mu * mu / P
     F1 = C16 * d.n_parent * nb_face * d.ns * mu / P
     n_faces = 1 if single_face else 2
@@ -285,7 +286,10 @@ def _p(stage, operands, xla, src_ops, src_xla, ranks):
 def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 platform: str = "CUDA",
                 mesh_shape: tuple[int, int] | None = None,
-                return_host_spill: bool | None = None) -> tuple[float, bool]:
+                return_host_spill: bool | None = None,
+                host_budget: float | None = None,
+                ctx1_pending: float | None = None,
+                z_plan_override=None) -> tuple[float, bool]:
     """Post-W22/W24/W27D 1-q scanned ``V(q)`` face-finalize ``(peak_bytes, uses_1q_host)``.
 
     Resident: ``2*QM + F + M + 16*(Q+6)*mu*g_tile/P``.
@@ -297,10 +301,50 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
     ``V_q`` stays in ``QHostSpill`` and is never restored to GPU (no ``QM + F``
     floor).
     """
+    from common.collectives import tier_pin_policy
+    from gw.gflat_memory_model import should_promote_host_to_host_passes
+
     u = _units(d, P, mesh_shape=mesh_shape)
+    plat_u = str(platform or "CUDA").strip().upper()
+    is_cpu = plat_u == "CPU"
+    is_cuda = plat_u == "CUDA"
+    tier_pin = tier_pin_policy()
     fft_ok = bool(d.fft and len(d.fft) == 3 and all(int(x) > 1 for x in d.fft))
     if fft_ok:
-        z = zeta_plan(d, P, budget=budget, platform=platform, mesh_shape=mesh_shape)
+        if z_plan_override is not None:
+            z = z_plan_override
+        else:
+            z = zeta_plan(
+                d, P, budget=budget, platform=platform,
+                host_budget=host_budget, mesh_shape=mesh_shape,
+            )
+            lim_z = (
+                default_budget_for_platform(platform, "local")
+                if budget is None else float(budget)
+            )
+            if ctx1_pending is None:
+                ctx1_eff = (
+                    0.0 if (P <= 1 or plat_u in ("ROCM", "CPU"))
+                    else _platform_contexts(plat_u)[0]
+                )
+            else:
+                ctx1_eff = float(ctx1_pending)
+            if should_promote_host_to_host_passes(
+                z,
+                n_q_selected=d.nq,
+                is_cpu=is_cpu,
+                is_cuda=is_cuda,
+                psi_face_bytes=u["F"],
+                m_bytes=u["M"],
+                budget_bytes=lim_z,
+                tier_pin=tier_pin,
+                ctx1_pending=ctx1_eff,
+            ):
+                z = zeta_plan(
+                    d, P, budget=budget, platform=platform,
+                    host_budget=host_budget, mesh_shape=mesh_shape,
+                    force_source="host_passes",
+                )
         g_tile = int(z.g_tile)
     else:
         z = None
@@ -310,8 +354,9 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
         2.0 * u["QM"] + u["F"] + u["M"]
         + C16 * (d.nq + 6.0) * u["mu"] * g_tile / P
     )
-    is_cpu = str(platform or "CUDA").strip().upper() == "CPU"
     b_staged = bool(z is not None and getattr(z, "b_host_staged", False))
+    if tier_pin == "gpu":
+        b_staged = False
     if (not is_cpu) and d.nq > 1 and (b_staged or (budget is not None and resident > float(budget))):
         px = max(1, _mesh_shape(P, mesh_shape)[0])
         tile_1q = C16 * (3.0 / P + 4.0 / px) * u["mu"] * g_tile
@@ -500,7 +545,8 @@ def sigma_subtile_2d_route(
 @lru_cache(maxsize=4096)
 def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
               platform: str = "CUDA", host_budget: float | None = None,
-              mesh_shape: tuple[int, int] | None = None):
+              mesh_shape: tuple[int, int] | None = None,
+              force_source: str | None = None):
     """The charge μ-batch fit's :class:`gw.gflat_memory_model.MuBatchPlan`, C on the face."""
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
@@ -530,7 +576,8 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
                               budget_gb=lim / GB, psi_face_bytes=u["F"],
                               n_parent=d.n_parent, factor_on_face=True,
                               host_budget_bytes=hb,
-                              backend=("cpu" if is_cpu else plat_u.lower()))
+                              backend=("cpu" if is_cpu else plat_u.lower()),
+                              force_source=force_source)
     return z
 
 

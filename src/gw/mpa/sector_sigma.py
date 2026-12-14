@@ -480,14 +480,29 @@ def _place_right(mesh_xy):
 def sector_left_operands(family, band_axis, mesh_xy):
     """A node's left operands ``(xn, xr)``, placed once per Σ call: band-complete ψ rows,
     μ-major (``subtile_stream.green_rows``), and the projector's left face, padded to ``band_axis``."""
-    xn, _, xr, _, _, _ = parent_sigma_operands(family)
+    xn, _, xr, yn, _, _ = parent_sigma_operands(family)
+    if yn is None or getattr(getattr(family, "green_parent", None), "psi_mun", None) is None:
+        from gw.subtile_stream import is_psi_nmu_sharding, nmu_to_mun_face, projection_complete
+        in_layout = str(getattr(family, "layout", "face") or "face")
+        xn_mun = nmu_to_mun_face(xn, mesh_xy, input_layout=in_layout) if is_psi_nmu_sharding(xn) else xn
+        proj_l, _ = projection_complete(
+            pad_to_axis(xr, band_axis, axis=1), None, mesh_xy, input_layout=in_layout,
+        )
+        return _place_left(mesh_xy)(xn_mun, proj_l)
     return _place_left(mesh_xy)(xn, pad_to_axis(xr, band_axis, axis=1))
 
 
 def sector_right_operands(family, band_axis, mesh_xy):
     """A node's right operands ``(yr, yn)``, placed once per Σ call: the Green's right
     operand (conj ψ_nmu with every band, merged) and the projector's right face."""
-    _, yr, _, yn, _, _ = parent_sigma_operands(family)
+    _, yr, xr, yn, _, _ = parent_sigma_operands(family)
+    if yn is None or getattr(getattr(family, "green_parent", None), "psi_mun", None) is None:
+        from gw.subtile_stream import projection_complete
+        in_layout = str(getattr(family, "layout", "face") or "face")
+        _, proj_r = projection_complete(
+            pad_to_axis(xr, band_axis, axis=1), None, mesh_xy, input_layout=in_layout,
+        )
+        return _place_right(mesh_xy)(yr, proj_r)
     return _place_right(mesh_xy)(yr, pad_to_axis(yn, band_axis, axis=3))
 
 
@@ -603,7 +618,7 @@ def sector_synthesis(readers, headers, bases, syms, layout, frequencies, meta, m
     if not kmax:
         zero=_zeros(mesh_xy,shape,P(None,'x',None,'y',None))
         synthesis=WSynthesis(lambda _ref,_time:ParentW(zero(),zero()),
-                          lambda _space,_indices,_bounds:(),lambda:(),lambda _result=None:None,0,
+                          lambda _space,_intervals:(),lambda:(),lambda _result=None:None,0,
                           ('zero',mesh_xy,shape),tile_bytes=tile)
         synthesis.w_tables=tuple(w_tables)
         return synthesis

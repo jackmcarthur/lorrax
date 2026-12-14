@@ -566,6 +566,7 @@ class DirectW0SlabWriter:
         self._written_count: int = 0
         self._logged: bool = False
         self._failed: bool = False
+        self._failure_exc: BaseException | None = None
         self._write_elapsed_s: float = 0.0
 
     @property
@@ -739,8 +740,10 @@ class DirectW0SlabWriter:
                     )
                     self._written_count += w
                     self._has_pending_write = eff_overlap
-            except BaseException:
+            except BaseException as _sub_exc:
                 self._failed = True
+                if self._failure_exc is None:
+                    self._failure_exc = _sub_exc
                 if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
                     slab.delete()
                 if delete and slab is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
@@ -784,10 +787,12 @@ class DirectW0SlabWriter:
                     )
                 else:
                     self._io.write_slab(self._name, slab, offset=(q_i, 0, 0))
-        except BaseException:
+        except BaseException as _sub_exc:
             # NEVER call collective self._io.sync_writes() inside a 1-rank except
             # handler (MPI deadlock hazard); mark failed and let __exit__ run agreed teardown.
             self._failed = True
+            if self._failure_exc is None:
+                self._failure_exc = _sub_exc
             for st in new_strips:
                 if isinstance(st, jax.Array) and not st.is_deleted():
                     st.delete()
@@ -829,8 +834,6 @@ class DirectW0SlabWriter:
     def discard(self) -> None:
         """Exception-safe teardown: drain safely unless submit already marked failed."""
         if self._failed:
-            if self.d2h_done_on_submit:
-                self._drain_pending_slab()
             return
         self._drain_pending_slab()
 
@@ -842,9 +845,7 @@ class DirectW0SlabWriter:
         deferred_slab = None
         deferred_strips: list = []
         try:
-            if not self._failed:
-                self._drain_pending_slab()
-            elif self.d2h_done_on_submit:
+            if not self._failed and exc_type is None:
                 self._drain_pending_slab()
             else:
                 deferred_slab = self._pending_slab
@@ -852,25 +853,40 @@ class DirectW0SlabWriter:
                 self._pending_slab = None
                 self._pending_strips.clear()
                 self._has_pending_write = False
-            if exc_type is None and self._written_count >= self._nq and not self._logged:
+            if (not self._failed) and exc_type is None and self._written_count >= self._nq and not self._logged:
                 self._logged = True
                 _log_restart_write(
                     self._name, self._shape, self._dtype, time.time() - self._t0
                 )
         finally:
-            if self._owns_io and self._io is not None:
-                io = self._io
-                self._io = None
-                _t_close = time.perf_counter()
-                try:
-                    if exc_type is not None:
-                        io.__exit__(exc_type, exc, tb)
-                    else:
-                        io.close()
-                finally:
-                    self._write_elapsed_s += max(0.0, time.perf_counter() - _t_close)
-            else:
-                self._io = None
+            io = self._io
+            self._io = None
+            if io is not None:
+                fail_exc = (
+                    exc if exc is not None
+                    else (
+                        self._failure_exc if self._failure_exc is not None
+                        else (
+                            RuntimeError(f"DirectW0SlabWriter({self._name!r}) failed before completion")
+                            if self._failed else None
+                        )
+                    )
+                )
+                if fail_exc is not None:
+                    if getattr(io, "_context_error", None) is None:
+                        io._context_error = fail_exc
+                    _backend = getattr(io, "_backend", None)
+                    if _backend is not None and getattr(_backend, "_context_error", None) is None:
+                        _backend._context_error = fail_exc
+                if self._owns_io:
+                    _t_close = time.perf_counter()
+                    try:
+                        if exc_type is not None:
+                            io.__exit__(exc_type, exc, tb)
+                        else:
+                            io.close()
+                    finally:
+                        self._write_elapsed_s += max(0.0, time.perf_counter() - _t_close)
             if deferred_slab is not None and isinstance(deferred_slab, jax.Array) and not deferred_slab.is_deleted():
                 deferred_slab.delete()
             for st in deferred_strips:
@@ -1308,6 +1324,8 @@ def stamp_w0_route(tensors_filename: str, config) -> None:
     (``file_io.restart_bundle.describe_w0_provenance``)."""
     from file_io.commit_state import open_h5_settled
     from common.collectives import barrier, process_rank
+    if not restart_tensor_writes_enabled(config, tensors_filename):
+        return
     mode = getattr(config, "compute_mode", None)
     if process_rank() == 0 and mode is not None and os.path.exists(tensors_filename):
         with open_h5_settled(tensors_filename, "a") as f:

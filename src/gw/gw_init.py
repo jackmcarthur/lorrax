@@ -1751,7 +1751,7 @@ def _plan_route_g_for_channel(
 	           else int(getattr(meta, 'ngkmax', 0)) or int(0.06 * meta.n_rtot))
 	p_x, p_y = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
 	mu = int(getattr(meta, "n_rmu_padded", None) or meta.n_rmu)
-	_n_faces = 1.0 if (int(meta.nspinor) != 4 and p_x == p_y) else 2.0
+	_n_faces = 1.0 if ((not bool(getattr(cfg, "bispinor", False))) and p_x == p_y) else 2.0
 	psi_face_bytes = 16.0 * int(n_parent) * int(meta.nspinor) * mu * int(
 		band_slices.b4 - band_slices.b0) * _n_faces / (p_x * p_y)
 	_psi_ng = int(psi_ngkmax) if psi_ngkmax else _ngkmax
@@ -2592,7 +2592,7 @@ def _compute_photon_vq(
             "head channel is built only for the BGW metal q0 shift.  Run "
             "with bispinor = false, or leave mc_average_placement = off.")
     if bool(getattr(cfg.head, 'uses_bgw_metal_q0shift', False)):
-        with ZetaLoader(zeta_h5_path, mesh=mesh_xy, centroid_lattice=off_box_lattice(
+        with ZetaLoader(zeta_C_path, mesh=mesh_xy, centroid_lattice=off_box_lattice(
                 meta.mu_basis.lattice, meta.fft_grid)) as zeta_io:
             head_channel = _build_head_channel(
                 zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
@@ -2933,7 +2933,10 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
                 _pack_host_budget = float(_hbp(0.80))
             except Exception:
                 _pack_host_budget = None
-        _pack_live_host = 0.0 if (consume or _in_is_disk) else float(q_host_spill_nbytes(V_selected))
+        _pack_live_host = (
+            0.0 if (consume or _in_is_disk)
+            else float(-agreed_chunk(-int(q_host_spill_nbytes(V_selected))))
+        )
         _use_disk_pack = bool(
             _in_is_disk
             or should_use_disk_q_spill(
@@ -2992,7 +2995,9 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         if consume and _in_is_disk:
             release_host_spill(V_selected)
         packed_host._vq_packed_basis = basis
-        if in_stats is not None:
+        _n_log_pack = int(getattr(basis, "n_logical", getattr(meta, "n_rmu", n_can)))
+        _dropped_pad_slots = bool(n_can > _n_log_pack or n_packed < n_can)
+        if in_stats is not None and not _dropped_pad_slots:
             packed_host._vq_gpu_stats = {
                 "shape": tuple(int(s) for s in packed_host.shape),
                 **{k: np.array(in_stats[k], copy=True)
@@ -4591,7 +4596,45 @@ def _prepare_fresh_parent_faces(
         )
         _hartree_nb = min(_hartree_nb, int(wfn.nbands))
     preloaded_current = None
-    with timing.section("gw_jax.load_centroid_wfns"):
+    _owned_zstores_init: list = []
+
+    def _unwind_parent_faces_on_err() -> None:
+        _seen_zs: set[int] = set()
+        for _zs in _owned_zstores_init:
+            if _zs is not None and id(_zs) not in _seen_zs and hasattr(_zs, "close"):
+                _seen_zs.add(id(_zs))
+                try:
+                    _zs.close()
+                except BaseException as _cleanup_exc:
+                    log.debug("error unwind: ZStore.close() in _prepare_fresh_parent_faces failed: %s", _cleanup_exc)
+        for _box in (chunks, preloaded_current):
+            if not isinstance(_box, dict):
+                continue
+            _zdict = _box.get("precomputed_zstores")
+            if isinstance(_zdict, dict):
+                for _zs in list(_zdict.values()):
+                    if _zs is not None and id(_zs) not in _seen_zs and hasattr(_zs, "close"):
+                        _seen_zs.add(id(_zs))
+                        try:
+                            _zs.close()
+                        except BaseException as _cleanup_exc:
+                            log.debug("error unwind: ZStore.close() failed: %s", _cleanup_exc)
+            _ppsi = _box.get("parent_psi")
+            if _ppsi is not None and hasattr(_ppsi, "release"):
+                try:
+                    _ppsi.release()
+                except BaseException as _cleanup_exc:
+                    log.debug("error unwind: parent_psi.release() failed: %s", _cleanup_exc)
+
+    class _ParentFacesUnwind:
+        def __enter__(self):
+            return self
+        def __exit__(self, exc_type, exc, tb):
+            if exc_type is not None:
+                _unwind_parent_faces_on_err()
+            return False
+
+    with _ParentFacesUnwind(), timing.section("gw_jax.load_centroid_wfns"):
     	if (not charge_zeta_reused and _parent_zeta_plan is not None
     			and _mb_plan is not None):
     		from isdf.core import (
@@ -4799,6 +4842,11 @@ def _prepare_fresh_parent_faces(
     					extra_channel_groups=_extra_grps,
     					on_g_chunk_observe=_on_g_obs_h, mu_tile_bytes=int(TILE_BYTES // 4),
     					print_fn=print0)
+    				if isinstance(getattr(_t3, "zstores", None), dict):
+    					_owned_zstores_init.extend(_t3.zstores.values())
+    				for _ez in (getattr(_t3, "extra_zstores", None) or ()):
+    					if isinstance(_ez, dict):
+    						_owned_zstores_init.extend(_ez.values())
     				_flush_h()
     			except BaseException:
     				_flush_h(discard=True)
@@ -4839,6 +4887,8 @@ def _prepare_fresh_parent_faces(
     					},),
     					on_g_chunk_observe=_on_g_obs_h, mu_tile_bytes=int(TILE_BYTES // 4),
     					print_fn=print0)
+    				if isinstance(getattr(_t3, "zstores", None), dict):
+    					_owned_zstores_init.extend(_t3.zstores.values())
     				_flush_h()
     			except BaseException:
     				_flush_h(discard=True)
@@ -4933,6 +4983,8 @@ def _prepare_fresh_parent_faces(
     				on_g_chunk_observe=_on_g_obs_h,
     				single_face=_use_1x_t3,
     				print_fn=print0)
+    			if isinstance(getattr(_t3, "zstores", None), dict):
+    				_owned_zstores_init.extend(_t3.zstores.values())
     			_flush_h()
     		except BaseException:
     			_flush_h(discard=True)
@@ -5026,10 +5078,14 @@ def _prepare_fresh_parent_faces(
     			if hasattr(parent_x, "delete") and not parent_x.is_deleted():
     				parent_x.delete()
     			parent_x = None
-    from .wavefunction_bundle import parent_faces
-    _parent_green_faces = list(parent_faces(parent_y, parent_x, mesh_xy=mesh_xy,
-        layout="face"))
-    del parent_y, parent_x
+    try:
+        from .wavefunction_bundle import parent_faces
+        _parent_green_faces = list(parent_faces(parent_y, parent_x, mesh_xy=mesh_xy,
+            layout="face"))
+        del parent_y, parent_x
+    except BaseException:
+        _unwind_parent_faces_on_err()
+        raise
     log.debug("  ψ storage: parents only -- "
            f"{_candidate_plan.n_parent} raw WFN parents, "
            f"{_candidate_plan.n_full} full k rows through typed transport.")
@@ -5192,7 +5248,7 @@ def _should_return_v_host_spill(
     from .ppm_pipeline import observing_window_source
     if observing_window_source():
         return False
-    from common.collectives import is_q_spill, tier_pin_policy
+    from common.collectives import is_q_spill
     from .gw_config import (
         ComputeMode, coerce_compute_mode, uses_static_photon_response,
     )
@@ -5211,8 +5267,6 @@ def _should_return_v_host_spill(
         plan = screening_host_staging_plan_for_run(
             mode, cfg, meta, mesh_xy, wfns=wfns, sym=sym, tensors_filename=None,
         )
-        if tier_pin_policy() == "gpu" and plan.mode == "resident":
-            return False
         return bool(plan.mode == "host_staged")
     return False
 
@@ -5260,19 +5314,18 @@ def _should_return_v_host_spill_restart(
         b_lo = int(getattr(meta, "b_id_0", 0) or 0)
         nb_full = max(1, b_hi - b_lo)
         ns = max(1, int(getattr(meta, "nspinor", 1)))
+        px_r, py_r = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        n_faces_r = 1.0 if ((not bool(getattr(cfg, "bispinor", False))) and px_r == py_r) else 2.0
         face_bytes = (
-            2.0 * 16.0 * float(n_parent) * float(nb_full) * float(ns) * float(mu_p) / float(ranks)
+            n_faces_r * 16.0 * float(n_parent) * float(nb_full) * float(ns) * float(mu_p) / float(ranks)
         )
         budget = float(device_budget_bytes())
         return bool(budget > 0.0 and (qm_bytes + face_bytes) > budget)
     if _cfg_supports_host_staged(cfg, mode):
-        from common.collectives import tier_pin_policy
         from .screening import screening_host_staging_plan_for_run
         plan = screening_host_staging_plan_for_run(
             mode, cfg, meta, mesh_xy, wfns=None, sym=sym, tensors_filename=None,
         )
-        if tier_pin_policy() == "gpu" and plan.mode == "resident":
-            return False
         return bool(plan.mode == "host_staged")
     return False
 
@@ -5664,6 +5717,31 @@ def _prepare_fresh_isdf(
     log.debug("  Chunked ISDF path complete")
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
+def _transverse_centroid_identity(cfg, meta, sym, mesh_xy) -> dict | None:
+    """Resolve the live transverse centroid identity dict when ``cfg.bispinor`` is enabled."""
+    if not bool(getattr(cfg, "bispinor", False)):
+        return None
+    if not getattr(cfg.paths, "centroids_file_current", None):
+        raise ValueError(
+            "bispinor restart requires centroids_file_current in the input deck.")
+    from file_io.centroids import load_centroids as _load_cent_r
+    _, cent_T_np, n_rmu_T = _load_cent_r(
+        cfg.paths.centroids_file_current, meta.fft_grid)
+    if sym is not None and mesh_xy is not None:
+        from common.centroid_basis import PackedCentroidBasis
+        basis_T_chk = PackedCentroidBasis.build(
+            np.asarray(cent_T_np, dtype=np.int32), sym, meta.fft_grid, mesh_xy)
+        lattice_T = basis_T_chk.lattice
+    else:
+        lattice_T = meta.fft_grid
+    return {
+        "n_rmu": int(n_rmu_T),
+        "centroids_md5": _centroid_table_md5(
+            cent_T_np, lattice_T, meta.fft_grid),
+        "solver_kind": "lu",
+    }
+
+
 def _expected_charge_zeta_identity_for_restart(
     *, wfn, sym, meta, cfg, band_slices, mesh_xy, basis_wfn_fingerprint_binding=None,
 ) -> dict:
@@ -5673,7 +5751,10 @@ def _expected_charge_zeta_identity_for_restart(
     """
     zeta_edge = resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None))
     band_range_left, band_range_right = zeta_fit_band_ranges(
-        band_slices, zeta_edge, log=lambda _msg: None)
+        band_slices,
+        zeta_edge,
+        screening_diagrams=_cfg_screening_diagrams(cfg),
+        log=lambda _msg: None)
     logical_band_stop = (
         int(zeta_edge) if zeta_edge is not None
         else int(getattr(meta, "b_id_4_user", 0) or band_slices.b4))
@@ -5688,23 +5769,7 @@ def _expected_charge_zeta_identity_for_restart(
         raise ValueError(
             f"GATE restart_zeta_cutoff: cutoff exceeds ecutrho={ecutrho} Ry "
             f"(zeta_cutoff={zeta_cutoff}, bare_coulomb_cutoff={zeta_vcoul_cutoff}).")
-    transverse_identity = None
-    if bool(cfg.bispinor):
-        if not getattr(cfg.paths, "centroids_file_current", None):
-            raise ValueError(
-                "bispinor restart requires centroids_file_current in the input deck.")
-        from file_io.centroids import load_centroids as _load_cent_r
-        from common.centroid_basis import PackedCentroidBasis
-        _, cent_T_np, n_rmu_T = _load_cent_r(
-            cfg.paths.centroids_file_current, meta.fft_grid)
-        basis_T_chk = PackedCentroidBasis.build(
-            np.asarray(cent_T_np, dtype=np.int32), sym, meta.fft_grid, mesh_xy)
-        transverse_identity = {
-            "n_rmu": int(n_rmu_T),
-            "centroids_md5": _centroid_table_md5(
-                cent_T_np, basis_T_chk.lattice, meta.fft_grid),
-            "solver_kind": "lu",
-        }
+    transverse_identity = _transverse_centroid_identity(cfg, meta, sym, mesh_xy)
     representation = resolve_four_current_representation(
         cfg.bispinor, cfg.bispinor_gw)
     prov_live = _zeta_fit_provenance(
@@ -5770,6 +5835,7 @@ def _enforce_restart_provenance(
             centroid_indices, meta.mu_basis.lattice, meta.fft_grid)
         _charge_rep = resolve_four_current_representation(
             cfg.bispinor, cfg.bispinor_gw).charge_representation
+        _ti_art = _transverse_centroid_identity(cfg, meta, sym, mesh_xy)
         _art_extras = {
             "wfn": {
                 "kgrid": want_kg,
@@ -5779,6 +5845,12 @@ def _enforce_restart_provenance(
             "basis": {
                 "n_rmu_charge": int(meta.n_rmu),
                 "centroids_charge_md5": _cent_c_md5,
+                "n_rmu_transverse": (
+                    int(_ti_art["n_rmu"]) if _ti_art is not None else None
+                ),
+                "centroids_transverse_md5": (
+                    str(_ti_art["centroids_md5"]) if _ti_art is not None else ""
+                ),
                 "charge_representation": _charge_rep,
                 "zeta_nband": (int(_zeta_edge_r) if _zeta_edge_r is not None else None),
             },
@@ -5880,65 +5952,75 @@ def _read_authenticated_restart(
             expected_kgrid=tuple(int(v) for v in meta.kgrid),
             expected_nspinor=int(meta.nspinor),
             **_load_kw)
-    charge_zeta_identity_receipt = _enforce_restart_provenance(
-        rs,
-        cfg=cfg,
-        meta=meta,
-        wfn=wfn,
-        sym=sym,
-        band_slices=band_slices,
-        centroid_indices=centroid_indices,
-        mesh_xy=mesh_xy,
-        tensors_filename=tensors_filename,
-        basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding,
-    )
-    V_qmunu = rs.V_qmunu
-    log.info("  Loaded restart tensors from H5.")
-    from common import sanity
-    from common.collectives import is_host_spill
-    from file_io.restart_bundle import is_disk_v_source
-    from symmetry_maps import QirrOperator
-    _v_inner = getattr(V_qmunu, "values", V_qmunu)
-    if is_disk_v_source(_v_inner):
-        q0_slot = int(V_qmunu.irr_idx[0]) if isinstance(V_qmunu, QirrOperator) else 0
-        v0_sl = _v_inner.read_1q_3d(q0_slot)
-        try:
-            sanity.check_finite("restart V_q[q=0]", v0_sl, print_fn=print0)
-            _, _vq0_trace = _gamma_row_and_trace(v0_sl, 0)
-        finally:
-            if isinstance(v0_sl, jax.Array) and not v0_sl.is_deleted():
-                v0_sl.delete()
-        log.info(
-            f"  [restart lazy_disk_v] deferred V_qmunu preload (0 B Host RAM); "
-            f"streaming 1-q V_qmunu from {os.path.basename(tensors_filename)}"
+    try:
+        charge_zeta_identity_receipt = _enforce_restart_provenance(
+            rs,
+            cfg=cfg,
+            meta=meta,
+            wfn=wfn,
+            sym=sym,
+            band_slices=band_slices,
+            centroid_indices=centroid_indices,
+            mesh_xy=mesh_xy,
+            tensors_filename=tensors_filename,
+            basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding,
         )
-    elif isinstance(V_qmunu, QirrOperator):
-        stats, _, gamma, _vq0_trace, _ = _canonical_coulomb_stats(
-            V_qmunu, tuple(meta.kgrid), reciprocity=False,
-            return_gamma_checks=True, return_gamma=False)
-        sanity.report_finite_stats("restart V_q", stats, print_fn=print0)
-    else:
-        gamma, _vq0_trace = _gamma_row_and_trace(V_qmunu, 0)
-        if is_host_spill(V_qmunu):
-            if sanity.sanity_enabled():
-                per_q = _host_spill_per_parent_finite_stats(V_qmunu)
-                n_bad = int(np.sum(np.rint(per_q[0]).astype(np.int64)))
-                n_nan = int(np.sum(np.rint(per_q[1]).astype(np.int64)))
-                max_abs = float(np.max(per_q[2])) if per_q.shape[1] else 0.0
-                size = int(np.prod(V_qmunu.shape))
-                sanity.report_finite_stats(
-                    "restart V_q", (n_bad, n_nan, max_abs, size), print_fn=print0)
+        V_qmunu = rs.V_qmunu
+        log.info("  Loaded restart tensors from H5.")
+        from common import sanity
+        from common.collectives import is_host_spill
+        from file_io.restart_bundle import is_disk_v_source
+        from symmetry_maps import QirrOperator
+        _v_inner = getattr(V_qmunu, "values", V_qmunu)
+        if is_disk_v_source(_v_inner):
+            q0_slot = int(V_qmunu.irr_idx[0]) if isinstance(V_qmunu, QirrOperator) else 0
+            v0_sl = _v_inner.read_1q_3d(q0_slot)
+            try:
+                sanity.check_finite("restart V_q[q=0]", v0_sl, print_fn=print0)
+                _, _vq0_trace = _gamma_row_and_trace(v0_sl, 0)
+            finally:
+                if isinstance(v0_sl, jax.Array) and not v0_sl.is_deleted():
+                    v0_sl.delete()
+            log.info(
+                f"  [restart lazy_disk_v] deferred V_qmunu preload (0 B Host RAM); "
+                f"streaming 1-q V_qmunu from {os.path.basename(tensors_filename)}"
+            )
+        elif isinstance(V_qmunu, QirrOperator):
+            stats, _, gamma, _vq0_trace, _ = _canonical_coulomb_stats(
+                V_qmunu, tuple(meta.kgrid), reciprocity=False,
+                return_gamma_checks=True, return_gamma=False)
+            sanity.report_finite_stats("restart V_q", stats, print_fn=print0)
         else:
-            sanity.check_finite("restart V_q", V_qmunu, print_fn=print0)
-    sanity.check_positive(
-    	"restart V_q[q=0] trace",
-        _vq0_trace, print_fn=print0)
-    sanity.check_finite("restart ψ (psi_parent_y)",
-                        rs.psi_nmu_parent, print_fn=print0)
-    if rs.psi_mun_parent is not None:
-        sanity.check_finite("restart ψ (psi_parent_y_mun)",
-                            rs.psi_mun_parent, print_fn=print0)
-    sanity.check_finite("restart E_nk", rs.enk_full, print_fn=print0)
+            gamma, _vq0_trace = _gamma_row_and_trace(V_qmunu, 0)
+            if is_host_spill(V_qmunu):
+                if sanity.sanity_enabled():
+                    per_q = _host_spill_per_parent_finite_stats(V_qmunu)
+                    n_bad = int(np.sum(np.rint(per_q[0]).astype(np.int64)))
+                    n_nan = int(np.sum(np.rint(per_q[1]).astype(np.int64)))
+                    max_abs = float(np.max(per_q[2])) if per_q.shape[1] else 0.0
+                    size = int(np.prod(V_qmunu.shape))
+                    sanity.report_finite_stats(
+                        "restart V_q", (n_bad, n_nan, max_abs, size), print_fn=print0)
+            else:
+                sanity.check_finite("restart V_q", V_qmunu, print_fn=print0)
+        sanity.check_positive(
+        	"restart V_q[q=0] trace",
+            _vq0_trace, print_fn=print0)
+        sanity.check_finite("restart ψ (psi_parent_y)",
+                            rs.psi_nmu_parent, print_fn=print0)
+        if rs.psi_mun_parent is not None:
+            sanity.check_finite("restart ψ (psi_parent_y_mun)",
+                                rs.psi_mun_parent, print_fn=print0)
+        sanity.check_finite("restart E_nk", rs.enk_full, print_fn=print0)
+    except BaseException:
+        from common.collectives import is_disk_spill as _is_ds_r, release_host_spill as _rel_hs_r
+        _v_leak = getattr(getattr(rs, "V_qmunu", None), "values", getattr(rs, "V_qmunu", None))
+        if _is_ds_r(_v_leak):
+            try:
+                _rel_hs_r(_v_leak)
+            except BaseException as _cleanup_exc:
+                log.debug("error unwind: release_host_spill(rs.V_qmunu) failed: %s", _cleanup_exc)
+        raise
     return (rs, charge_zeta_identity_receipt, V_qmunu)
 
 def _restart_charge_basis(
@@ -6078,11 +6160,15 @@ def _restart_charge_carrier(
     	# Authenticate tmp/zeta_q.h5 via _zeta_reuse_ok before reading the finite-q0 head
     	# channel (closes P0-8 metal_q0shift bypass).
     	_zeta_edge_q0 = resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None))
-    	_bl_q0, _br_q0 = zeta_fit_band_ranges(band_slices, _zeta_edge_q0, log=lambda _m: None)
+    	_bl_q0, _br_q0 = zeta_fit_band_ranges(
+    		band_slices, _zeta_edge_q0,
+    		screening_diagrams=_cfg_screening_diagrams(cfg),
+    		log=lambda _m: None)
     	_log_stop_q0 = (
     		int(_zeta_edge_q0) if _zeta_edge_q0 is not None
     		else int(getattr(meta, "b_id_4_user", 0) or band_slices.b4))
     	_rep_q0 = resolve_four_current_representation(cfg.bispinor, cfg.bispinor_gw)
+    	_ti_q0 = _transverse_centroid_identity(cfg, meta, sym, mesh_xy)
     	_prov_q0 = _zeta_fit_provenance(
     		wfn=wfn, meta=meta, cfg=cfg,
     		band_range_left=_bl_q0, band_range_right=_br_q0,
@@ -6090,7 +6176,8 @@ def _restart_charge_carrier(
     		zeta_cutoff=zeta_cutoff_ry, zeta_vcoul_cutoff=vcoul_cutoff_ry,
     		write_ibz_only=True, band_norms=getattr(wfn, "band_norms", None),
     		carrier_bispinor=bool(int(meta.nspinor) == 4),
-    		carrier_lift=_rep_q0.charge_lift, vertex_mu_L=0)
+    		carrier_lift=_rep_q0.charge_lift, vertex_mu_L=0,
+    		transverse_identity=_ti_q0)
     	if not _zeta_reuse_ok(
     		zeta_path, _prov_q0, cent_idx_np,
     		print_fn=print0,
@@ -6277,111 +6364,123 @@ def _prepare_restart_isdf(
         else _should_return_v_host_spill_restart(
             cfg, meta, mesh_xy, sym, return_v_host_spill=return_v_host_spill)
     )
-    with timing.section(
-            "gw_jax.restart_load", announce=True,
-            label="restart load (metadata, SlabIO tensors, wedge, reshard)") as _sec_rl:
-        (rs, charge_zeta_identity_receipt, V_qmunu) = _read_authenticated_restart(
-            _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
-            tensors_filename, return_v_host_spill=_v_host_spill,
-            lazy_disk_v=_lazy_disk_v,
-            wfn=wfn, sym=sym, centroid_indices=centroid_indices,
-            basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding)
-        (_stamped, charge_basis_receipt) = _restart_charge_basis(
-            WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
-            basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
-            tensors_filename, wfn, rs=rs)
-        from .restart_q_storage import clear_bare_lr_channels, deposit_bare_lr_channels
-        clear_bare_lr_channels()
-        _bare_lr_restart = getattr(rs, "bare_lr_channels", None)
-        if _bare_lr_restart is not None:
-            _bare_n_rmu = int(_bare_lr_restart.get("n_rmu", -1))
-            _bare_sys_dim = _bare_lr_restart.get("sys_dim")
-            _bare_bvec = _bare_lr_restart.get("bvec")
-            _bare_vol = _bare_lr_restart.get("cell_volume")
-            _bare_cent_md5 = _bare_lr_restart.get("centroid_md5")
-            _bare_wfn_id = _bare_lr_restart.get("wfn_id")
-            _bare_zcut = _bare_lr_restart.get("zeta_cutoff")
-            _geom_chk = CoulombGeometry.from_wfn(wfn)
-            _live_cent_md5 = _centroid_table_md5(
-                centroid_indices, meta.mu_basis.lattice, meta.fft_grid)
-            _live_wfn_fp = None
-            try:
-                from common.parallel_transport import wfn_fingerprint as _wfn_fp_b
-                _live_wfn_fp = str(_wfn_fp_b(wfn))
-            except Exception:
+    V_qmunu = None
+    try:
+        with timing.section(
+                "gw_jax.restart_load", announce=True,
+                label="restart load (metadata, SlabIO tensors, wedge, reshard)") as _sec_rl:
+            (rs, charge_zeta_identity_receipt, V_qmunu) = _read_authenticated_restart(
+                _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
+                tensors_filename, return_v_host_spill=_v_host_spill,
+                lazy_disk_v=_lazy_disk_v,
+                wfn=wfn, sym=sym, centroid_indices=centroid_indices,
+                basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding)
+            (_stamped, charge_basis_receipt) = _restart_charge_basis(
+                WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
+                basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
+                tensors_filename, wfn, rs=rs)
+            from .restart_q_storage import clear_bare_lr_channels, deposit_bare_lr_channels
+            clear_bare_lr_channels()
+            _bare_lr_restart = getattr(rs, "bare_lr_channels", None)
+            if _bare_lr_restart is not None:
+                _bare_n_rmu = int(_bare_lr_restart.get("n_rmu", -1))
+                _bare_sys_dim = _bare_lr_restart.get("sys_dim")
+                _bare_bvec = _bare_lr_restart.get("bvec")
+                _bare_vol = _bare_lr_restart.get("cell_volume")
+                _bare_cent_md5 = _bare_lr_restart.get("centroid_md5")
+                _bare_wfn_id = _bare_lr_restart.get("wfn_id")
+                _bare_zcut = _bare_lr_restart.get("zeta_cutoff")
+                _geom_chk = CoulombGeometry.from_wfn(wfn)
+                _live_cent_md5 = _centroid_table_md5(
+                    centroid_indices, meta.mu_basis.lattice, meta.fft_grid)
                 _live_wfn_fp = None
-            _live_zcut = (
-                float(wfn.ecutwfc) if cfg.head.zeta_cutoff is None
-                else float(cfg.head.zeta_cutoff))
-            _bare_bad = []
-            if _bare_n_rmu != int(meta.n_rmu):
-                _bare_bad.append(f"n_rmu={_bare_n_rmu} != {int(meta.n_rmu)}")
-            if _bare_sys_dim is not None and int(_bare_sys_dim) != int(meta.sys_dim):
-                _bare_bad.append(f"sys_dim={int(_bare_sys_dim)} != {int(meta.sys_dim)}")
-            if (_bare_bvec is not None
-                    and not np.allclose(np.asarray(_bare_bvec, dtype=np.float64),
-                                        np.asarray(_geom_chk.bvec, dtype=np.float64),
-                                        rtol=1e-6, atol=1e-6)):
-                _bare_bad.append("bvec mismatch")
-            if (_bare_vol is not None
-                    and not np.isclose(float(_bare_vol), float(_geom_chk.cell_volume),
-                                       rtol=1e-6, atol=1e-6)):
-                _bare_bad.append(
-                    f"cell_volume={float(_bare_vol):.6g} != {float(_geom_chk.cell_volume):.6g}")
-            if _bare_cent_md5 and str(_bare_cent_md5) != str(_live_cent_md5):
-                _bare_bad.append(f"centroid_md5={_bare_cent_md5!r} != {_live_cent_md5!r}")
-            if _bare_wfn_id and _live_wfn_fp and str(_bare_wfn_id) != _live_wfn_fp:
-                _bare_bad.append(f"wfn_id={_bare_wfn_id!r} != {_live_wfn_fp!r}")
-            if _bare_zcut is not None and abs(float(_bare_zcut) - _live_zcut) > 1e-6:
-                _bare_bad.append(f"zeta_cutoff={float(_bare_zcut)} != {_live_zcut}")
-            if not _bare_bad:
-                deposit_bare_lr_channels(_bare_lr_restart)
-                log.debug(
-                    f"  Restored bare W0_lr channels ({len(_bare_lr_restart['q_frac'])} q, "
-                    f"n_L={_bare_lr_restart['gvec'].shape[1]}, n_rmu={int(meta.n_rmu)}) "
-                    f"from {os.path.basename(str(tensors_filename))}."
-                )
+                try:
+                    from common.parallel_transport import wfn_fingerprint as _wfn_fp_b
+                    _live_wfn_fp = str(_wfn_fp_b(wfn))
+                except Exception:
+                    _live_wfn_fp = None
+                _live_zcut = (
+                    float(wfn.ecutwfc) if cfg.head.zeta_cutoff is None
+                    else float(cfg.head.zeta_cutoff))
+                _bare_bad = []
+                if _bare_n_rmu != int(meta.n_rmu):
+                    _bare_bad.append(f"n_rmu={_bare_n_rmu} != {int(meta.n_rmu)}")
+                if _bare_sys_dim is not None and int(_bare_sys_dim) != int(meta.sys_dim):
+                    _bare_bad.append(f"sys_dim={int(_bare_sys_dim)} != {int(meta.sys_dim)}")
+                if (_bare_bvec is not None
+                        and not np.allclose(np.asarray(_bare_bvec, dtype=np.float64),
+                                            np.asarray(_geom_chk.bvec, dtype=np.float64),
+                                            rtol=1e-6, atol=1e-6)):
+                    _bare_bad.append("bvec mismatch")
+                if (_bare_vol is not None
+                        and not np.isclose(float(_bare_vol), float(_geom_chk.cell_volume),
+                                           rtol=1e-6, atol=1e-6)):
+                    _bare_bad.append(
+                        f"cell_volume={float(_bare_vol):.6g} != {float(_geom_chk.cell_volume):.6g}")
+                if _bare_cent_md5 and str(_bare_cent_md5) != str(_live_cent_md5):
+                    _bare_bad.append(f"centroid_md5={_bare_cent_md5!r} != {_live_cent_md5!r}")
+                if _bare_wfn_id and _live_wfn_fp and str(_bare_wfn_id) != _live_wfn_fp:
+                    _bare_bad.append(f"wfn_id={_bare_wfn_id!r} != {_live_wfn_fp!r}")
+                if _bare_zcut is not None and abs(float(_bare_zcut) - _live_zcut) > 1e-6:
+                    _bare_bad.append(f"zeta_cutoff={float(_bare_zcut)} != {_live_zcut}")
+                if not _bare_bad:
+                    deposit_bare_lr_channels(_bare_lr_restart)
+                    log.debug(
+                        f"  Restored bare W0_lr channels ({len(_bare_lr_restart['q_frac'])} q, "
+                        f"n_L={_bare_lr_restart['gvec'].shape[1]}, n_rmu={int(meta.n_rmu)}) "
+                        f"from {os.path.basename(str(tensors_filename))}."
+                    )
+                else:
+                    log.warning(
+                        "  Skipping bare W0_lr_bare channels from %s: %s",
+                        os.path.basename(str(tensors_filename)), "; ".join(_bare_bad),
+                    )
+            with timing.section("restart_load.charge_carrier"):
+                (wfns, sigma_parent_carrier, green_parent_carrier, head_channel) = _restart_charge_carrier(
+                    _to_run_order, band_slices, centroid_indices, cfg, charge_basis_receipt, head_channel,
+                    mesh_xy, meta, print0, rs, sym, tensors_filename, tmp_dir, wfn)
+            if cfg.bispinor:
+                with timing.section("restart_load.current_carrier"):
+                    (wfns_transverse, transverse_basis_receipt, basis_T) = _restart_current_carrier(
+                        WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
+                        _stamped, _to_run_order, band_slices, basis_T, basis_wfn_fingerprint_binding, cfg,
+                        mesh_xy, meta, print0, rs, sym, tensors_filename, transverse_basis_receipt, wfn)
             else:
-                log.warning(
-                    "  Skipping bare W0_lr_bare channels from %s: %s",
-                    os.path.basename(str(tensors_filename)), "; ".join(_bare_bad),
-                )
-        with timing.section("restart_load.charge_carrier"):
-            (wfns, sigma_parent_carrier, green_parent_carrier, head_channel) = _restart_charge_carrier(
-                _to_run_order, band_slices, centroid_indices, cfg, charge_basis_receipt, head_channel,
-                mesh_xy, meta, print0, rs, sym, tensors_filename, tmp_dir, wfn)
-        if cfg.bispinor:
-            with timing.section("restart_load.current_carrier"):
-                (wfns_transverse, transverse_basis_receipt, basis_T) = _restart_current_carrier(
-                    WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
-                    _stamped, _to_run_order, band_slices, basis_T, basis_wfn_fingerprint_binding, cfg,
-                    mesh_xy, meta, print0, rs, sym, tensors_filename, transverse_basis_receipt, wfn)
-        else:
-            wfns_transverse = None
-    from common.production_report import emit_milestone
-    _v_val_r = getattr(V_qmunu, "values", V_qmunu)
-    _v_sh = tuple(int(d) for d in (_v_val_r.shape if hasattr(_v_val_r, "shape") else np.shape(_v_val_r)))
-    emit_milestone(
-        f"Loaded {os.path.basename(tensors_filename)} (restart)",
-        elapsed_s=_sec_rl.elapsed,
-        details=(
-            ("read from", os.path.abspath(tensors_filename)),
-            ("dimensions", f"V_q ({' x '.join(str(d) for d in _v_sh)})"),
-        ),
-    )
-    _v_path = os.path.join(tmp_dir, "v_q_bispinor.h5")
-    from .v_q_bispinor import forget_resident_bispinor_v
-    forget_resident_bispinor_v(_v_path)       # a restart reads the file it pairs with
-    from file_io.commit_state import rank0_read_payload
-    if cfg.bispinor and rank0_read_payload(
-        _v_path, stage="restart_bispinor_v.exists",
-        read=lambda: os.path.exists(_v_path), mesh=mesh_xy,
-    ):
-        from file_io.restart_bundle import require_bispinor_v_pairing
-        require_bispinor_v_pairing(tensors_filename, _v_path,
-                                   _bispinor_v_policy(cfg, meta))
-    (photon_g0_vectors) = _restart_gamma_vectors(
-        _to_run_order, basis_T, cfg, mesh_xy, meta, photon_g0_vectors, tmp_dir)
+                wfns_transverse = None
+        from common.production_report import emit_milestone
+        _v_val_r = getattr(V_qmunu, "values", V_qmunu)
+        _v_sh = tuple(int(d) for d in (_v_val_r.shape if hasattr(_v_val_r, "shape") else np.shape(_v_val_r)))
+        emit_milestone(
+            f"Loaded {os.path.basename(tensors_filename)} (restart)",
+            elapsed_s=_sec_rl.elapsed,
+            details=(
+                ("read from", os.path.abspath(tensors_filename)),
+                ("dimensions", f"V_q ({' x '.join(str(d) for d in _v_sh)})"),
+            ),
+        )
+        _v_path = os.path.join(tmp_dir, "v_q_bispinor.h5")
+        from .v_q_bispinor import forget_resident_bispinor_v
+        forget_resident_bispinor_v(_v_path)       # a restart reads the file it pairs with
+        from file_io.commit_state import rank0_read_payload
+        if cfg.bispinor and rank0_read_payload(
+            _v_path, stage="restart_bispinor_v.exists",
+            read=lambda: os.path.exists(_v_path), mesh=mesh_xy,
+        ):
+            from file_io.restart_bundle import require_bispinor_v_pairing
+            require_bispinor_v_pairing(tensors_filename, _v_path,
+                                       _bispinor_v_policy(cfg, meta))
+        (photon_g0_vectors) = _restart_gamma_vectors(
+            _to_run_order, basis_T, cfg, mesh_xy, meta, photon_g0_vectors, tmp_dir)
+    except BaseException:
+        if V_qmunu is not None:
+            from common.collectives import is_disk_spill as _is_ds_pr, release_host_spill as _rel_hs_pr
+            _v_pr_val = getattr(V_qmunu, "values", V_qmunu)
+            if _is_ds_pr(_v_pr_val):
+                try:
+                    _rel_hs_pr(_v_pr_val)
+                except BaseException as _cleanup_exc:
+                    log.debug("error unwind: release_host_spill(V_qmunu) in _prepare_restart_isdf failed: %s", _cleanup_exc)
+        raise
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
 def _make_restart_session_closer(
@@ -6595,6 +6694,13 @@ def prepare_isdf_and_wavefunctions(
 			if _session_error is not None or not _can_defer_restart:
 				_close_restart(error=_session_error)
 		finally:
+			for _fut in list(_COULOMB_AHEAD.values()):
+				if hasattr(_fut, "cancel"):
+					try:
+						_fut.cancel()
+					except BaseException:
+						pass
+			_COULOMB_AHEAD.clear()
 			from distrib_la import backend_module, mesh_platform
 			if mesh_platform(mesh_xy) == "CUDA":
 				backend_module("cusolvermp").release_cusolvermp_workspace()
