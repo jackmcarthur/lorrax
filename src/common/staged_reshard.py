@@ -449,7 +449,7 @@ def face_to_batch_reshard_supported(mesh: Mesh, shape, *,
     """
     ax_x, ax_y = axes
     names = tuple(mesh.axis_names)
-    if ax_x not in names or ax_y not in names or names[-1] != ax_y:
+    if ax_x == ax_y or ax_x not in names or ax_y not in names or names[-1] != ax_y:
         return False
     if len(shape) != 3:
         return False
@@ -458,13 +458,13 @@ def face_to_batch_reshard_supported(mesh: Mesh, shape, *,
     return (
         padded_axis(
             b, mesh, name="face batch carrier",
-            spec=P(('x', 'y'), None, None), axis=0).carrier == b
+            spec=P((ax_x, ax_y), None, None), axis=0).carrier == b
         and padded_axis(
             m, mesh, name="face row carrier",
-            spec=P(None, 'x', None), axis=1).carrier == m
+            spec=P(None, ax_x, None), axis=1).carrier == m
         and padded_axis(
             n, mesh, name="face column carrier",
-            spec=P(None, None, 'y'), axis=2).carrier == n)
+            spec=P(None, None, ax_y), axis=2).carrier == n)
 
 
 def _staged_mesh_axes(mesh: Mesh, axes, who: str):
@@ -674,82 +674,50 @@ def _permute_axis_local(x, axis, indices, axis_name, n_shards, *,
     return x
 
 
-def permute_sharded_operator(arr, conversions, mesh, spec, *,
-                             q_tile_bytes=256 << 20):
-    """Two centroid conversions with only bounded replicated-q scratch.
+_REINDEX_SHARDED_AXIS: dict[tuple, tuple[Mesh, Callable]] = {}
 
-    Each conversion is (axis, source_map, local_pad, local_crop).
-    All collectives and the loop remain in one manual-axis region.
-    """
+
+def _reindex_sharded_axis_kernel(
+    mesh: Mesh,
+    spec: P,
+    *,
+    axis: int,
+    ndim: int,
+    n_arrays: int,
+    has_source: bool,
+    per_parent: bool,
+    axis_name,
+    n_shards: int,
+    split: int,
+    pad_to: int | None,
+    crop_to: int | None,
+) -> Callable:
+    """Cached ``jax.jit(shard_map(...))`` program for :func:`_reindex_sharded_axis`."""
+    mesh_sig = (
+        tuple(mesh.axis_names),
+        tuple(mesh.devices.shape),
+        tuple(int(d.id) for d in mesh.devices.flat),
+        tuple(getattr(mesh, "axis_types", ())),
+    )
+    key = (
+        mesh_sig, tuple(spec), axis, ndim, n_arrays, has_source, per_parent,
+        axis_name, n_shards, split, pad_to, crop_to,
+    )
+    hit = _REINDEX_SHARDED_AXIS.get(key)
+    if hit is not None and hit[0] is mesh:
+        return hit[1]
+
     from jax import shard_map
-    from jax.experimental.layout import Layout, with_layout_constraint
-    local = tuple(int(n) // int(spec_divisor(mesh, spec, i))
-                  for i, n in enumerate(arr.shape))
-    rows = min(local[0], max(1, int(q_tile_bytes) //
-               (int(arr.dtype.itemsize) * int(np.prod(local[1:])))))
-    recipes = []
-    for axis, source, pad, crop in conversions:
-        names = spec[axis]
-        names = (names,) if isinstance(names, str) else tuple(names)
-        count = int(np.prod([mesh.shape[n] for n in names]))
-        recipes.append((axis, jnp.asarray(source, jnp.int32),
-                        names[0] if len(names) == 1 else names,
-                        count, pad, crop))
-    def body(x):
-        # Prevent layout assignment from hoisting an all-to-all's preferred
-        # split-axis-major layout onto the complete resident loop operand.
-        x = with_layout_constraint(x, Layout(major_to_minor=tuple(range(x.ndim))))
-        def convert(tile):
-            for axis, source, name, count, pad, crop in recipes:
-                tile = _permute_axis_local(tile, axis, source, name, count,
-                                           pad_to=pad, crop_to=crop)
-            return tile
-        if rows == local[0]:
-            return convert(x)
-        shape = list(x.shape)
-        for axis, _, _, _, _, crop in recipes:
-            shape[axis] = crop
-        def chunk(out, i):
-            start = jax.lax.optimization_barrier(jnp.minimum(i*rows,local[0]-rows))
-            tile = jax.lax.optimization_barrier(jax.lax.dynamic_slice_in_dim(
-                x,start,rows,axis=0))
-            value = convert(tile)
-            return jax.lax.dynamic_update_slice(out,value,
-                (start,) + (jnp.int32(0),)*(x.ndim-1)),None
-        out,_ = jax.lax.scan(chunk,jnp.zeros(tuple(shape),x.dtype),
-            jnp.arange((local[0]+rows-1)//rows,dtype=jnp.int32),unroll=1)
-        return out
-    return shard_map(body,mesh=mesh,in_specs=spec,out_specs=spec,
-                     check_vma=False)(arr)
 
+    def _pad(x, ax, target):
+        widths = [(0, 0)] * ndim
+        widths[ax] = (0, int(target) - int(x.shape[ax]))
+        return jnp.pad(x, widths)
 
-def _reindex_sharded_axis(arrays, axis, source_map, mesh, spec, *,
-                          pad_to=None, crop_to=None):
-    """Exchange to all-P slabs, join/select locally, and restore the face.
-
-    This is the centroid permutation's two-all-to-all algorithm. Joining
-    blocks in its temporary slab layout also avoids GSPMD's one-axis
-    gathers when unequal face blocks are concatenated. The blocks' local
-    tiles are joined before the first exchange, so a call makes two
-    ``all_to_all``s whatever its block count.
-    """
-    from jax import shard_map
-    arrays = tuple(jnp.asarray(a) for a in arrays)
-    arr = arrays[0]
-    ndim = int(arr.ndim)
-    axis = int(axis) % ndim
-    source = jnp.asarray(() if source_map is None else source_map, dtype=jnp.int32)
-    per_parent = source.ndim == 2
-    if source.ndim not in (1, 2) or (per_parent and (ndim != 3 or axis not in (1, 2))):
-        raise ValueError("sharded permutation needs a vector or per-parent matrix indices")
-    if any(a.ndim != ndim or any(a.shape[i] != arr.shape[i]
-           for i in range(ndim) if i != axis) for a in arrays):
-        raise ValueError("sharded join requires matching non-joined dimensions")
-
-    def reindex(x, indices, order=None):
+    def _reindex(x, indices, order=None):
         """Select ``indices`` of the joined axis; ``order`` (static) first maps joined
         positions to where the exchange put them."""
-        if source_map is None:
+        if not has_source:
             return x if order is None else jnp.take(x, order, axis=axis, unique_indices=True)
         if order is not None:
             indices = jnp.asarray(order)[indices]
@@ -758,30 +726,10 @@ def _reindex_sharded_axis(arrays, axis, source_map, mesh, spec, *,
         indices = indices[:, None, :] if axis == 2 else indices[:, :, None]
         return jnp.take_along_axis(x, indices, axis=axis)
 
-    def _pad(x, ax, target):
-        widths = [(0, 0)] * ndim
-        widths[ax] = (0, int(target) - int(x.shape[ax]))
-        return jnp.pad(x, widths)
-
-    names = spec[axis] if axis < len(spec) else None
-    if names is None:
-        xs = tuple(_pad(a, axis, pad_to) for a in arrays) if pad_to is not None else arrays
-        x = reindex(xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=axis), source)
-        return x if crop_to is None else jax.lax.slice_in_dim(
-            x, 0, int(crop_to), axis=axis)
-    names = (names,) if isinstance(names, str) else tuple(names)
-    n_shards = int(np.prod([int(mesh.shape[n]) for n in names]))
-    axis_name = names[0] if len(names) == 1 else names
-    local = [int(arr.shape[i]) // int(spec_divisor(mesh, spec, i))
-             for i in range(ndim)]
-    if ndim < 2:
-        raise ValueError("sharded conversion needs a second axis")
-    split = (3 - axis) if per_parent else max(
-        (i for i in range(ndim) if i != axis), key=lambda i: local[i])
-
     def body(xs, indices):
-        if len(xs) == 1 and source_map is not None and not per_parent:
-            return _permute_axis_local(xs[0], axis, indices, axis_name,
+        if len(xs) == 1 and has_source and not per_parent:
+            return _permute_axis_local(
+                xs[0], axis, indices, axis_name,
                 n_shards, pad_to=pad_to, crop_to=crop_to)
         n_split = int(xs[0].shape[split])
         n_split_pad = -(-n_split // n_shards) * n_shards
@@ -797,7 +745,7 @@ def _reindex_sharded_axis(arrays, axis, source_map, mesh, spec, *,
             x = _pad(x, split, n_split_pad)
         x = jax.lax.all_to_all(x, axis_name, split_axis=split,
                                concat_axis=axis, tiled=True)
-        x = reindex(x, indices, _block_major_order(
+        x = _reindex(x, indices, _block_major_order(
             [int(a.shape[axis]) for a in xs], n_shards))
         x = jax.lax.all_to_all(x, axis_name, split_axis=axis,
                                concat_axis=split, tiled=True)
@@ -807,8 +755,81 @@ def _reindex_sharded_axis(arrays, axis, source_map, mesh, spec, *,
             x = jax.lax.slice_in_dim(x, 0, int(crop_to), axis=axis)
         return x
 
-    return shard_map(body, mesh=mesh, in_specs=((spec,) * len(arrays), P()),
-                     out_specs=spec, check_vma=False)(arrays, source)
+    sm = shard_map(
+        body, mesh=mesh, in_specs=((spec,) * n_arrays, P()),
+        out_specs=spec, check_vma=False,
+    )
+    fn = jax.jit(sm)
+    _REINDEX_SHARDED_AXIS[key] = (mesh, fn)
+    return fn
+
+
+def _reindex_sharded_axis(arrays, axis, source_map, mesh, spec, *,
+                          pad_to=None, crop_to=None):
+    """Exchange to all-P slabs, join/select locally, and restore the face.
+
+    This is the centroid permutation's two-all-to-all algorithm. Joining
+    blocks in its temporary slab layout also avoids GSPMD's one-axis
+    gathers when unequal face blocks are concatenated. The blocks' local
+    tiles are joined before the first exchange, so a call makes two
+    ``all_to_all``s whatever its block count.
+    """
+    arrays = tuple(jnp.asarray(a) for a in arrays)
+    arr = arrays[0]
+    ndim = int(arr.ndim)
+    axis = int(axis) % ndim
+    source = jnp.asarray(() if source_map is None else source_map, dtype=jnp.int32)
+    per_parent = source.ndim == 2
+    if source.ndim not in (1, 2) or (per_parent and (ndim != 3 or axis not in (1, 2))):
+        raise ValueError("sharded permutation needs a vector or per-parent matrix indices")
+    if any(a.ndim != ndim or any(a.shape[i] != arr.shape[i]
+           for i in range(ndim) if i != axis) for a in arrays):
+        raise ValueError("sharded join requires matching non-joined dimensions")
+
+    pad_to_i = None if pad_to is None else int(pad_to)
+    crop_to_i = None if crop_to is None else int(crop_to)
+
+    def _pad(x, ax, target):
+        widths = [(0, 0)] * ndim
+        widths[ax] = (0, int(target) - int(x.shape[ax]))
+        return jnp.pad(x, widths)
+
+    names = spec[axis] if axis < len(spec) else None
+    if names is None:
+        xs = tuple(_pad(a, axis, pad_to_i) for a in arrays) if pad_to_i is not None else arrays
+        x = xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=axis)
+        if source_map is not None:
+            if not per_parent:
+                x = jnp.take(x, source, axis=axis)
+            else:
+                idx = source[:, None, :] if axis == 2 else source[:, :, None]
+                x = jnp.take_along_axis(x, idx, axis=axis)
+        return x if crop_to_i is None else jax.lax.slice_in_dim(
+            x, 0, crop_to_i, axis=axis)
+    names = (names,) if isinstance(names, str) else tuple(names)
+    n_shards = int(np.prod([int(mesh.shape[n]) for n in names]))
+    axis_name = names[0] if len(names) == 1 else names
+    local = [int(arr.shape[i]) // int(spec_divisor(mesh, spec, i))
+             for i in range(ndim)]
+    if ndim < 2:
+        raise ValueError("sharded conversion needs a second axis")
+    split = (3 - axis) if per_parent else max(
+        (i for i in range(ndim) if i != axis), key=lambda i: local[i])
+
+    fn = _reindex_sharded_axis_kernel(
+        mesh, spec,
+        axis=axis,
+        ndim=ndim,
+        n_arrays=len(arrays),
+        has_source=(source_map is not None),
+        per_parent=per_parent,
+        axis_name=axis_name,
+        n_shards=n_shards,
+        split=split,
+        pad_to=pad_to_i,
+        crop_to=crop_to_i,
+    )
+    return fn(arrays, source)
 
 
 def _block_major_order(widths, n_shards):

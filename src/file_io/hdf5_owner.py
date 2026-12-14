@@ -121,7 +121,7 @@ def is_write_mode(mode) -> bool:
 
 
 def _norm(path) -> str:
-    return os.path.abspath(os.fspath(path))
+    return os.path.realpath(os.fspath(path))
 
 
 def _record(path: str) -> dict:

@@ -1130,7 +1130,12 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         if n_active_pts < M_cand:
             log.warning(
                 f"vacuum support mask leaves fewer active points ({n_active_pts}) "
-                f"than M_cand={M_cand}; falling back to unmasked weight"
+                f"than M_cand={M_cand}; falling back to unmasked weight",
+                extra=message(
+                    id="centroid_vacuum_mask_fallback",
+                    found=("active grid points", f"{n_active_pts} < M_cand={M_cand}"),
+                    lines=("falling back to unmasked weight",),
+                ),
             )
             weight = vacuum_meta["unmasked_weight"]
             vacuum_masked = False
@@ -1476,8 +1481,8 @@ def _out_suffix(args) -> str:
             else ("" if args.density_mode == "scalar" else "_current"))
 
 
-def main():
-    args = build_parser().parse_args()
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     _ensure_runtime()
     validate_mode_policy(args)
     # The report carries the SAME suffix as the table it describes.  A charge
@@ -1655,6 +1660,15 @@ def _select_and_report(args, run, stages):
     return 0
 
 
-if __name__ == "__main__":
+def cli_main(argv=None) -> int:
+    """Console-script entry point: validate argv pre-runtime, run, and finalize."""
+    from runtime.cli_seam import refuse_bad_argv
     from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+
+    refuse_bad_argv(build_parser(), argv)
+    run_main_and_finalize(lambda: main(argv))
+    return 0
+
+
+if __name__ == "__main__":
+    cli_main()

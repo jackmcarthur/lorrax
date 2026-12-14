@@ -458,14 +458,26 @@ def test_w24l_choose_sigma_pole_slabs_mos2_operating_points_and_live_room():
     )
     assert res_4x4 is not None and k_4x4 == [2], f"MoS2 4x4 @ 5.5 GB must pick K=2, got {k_4x4}"
 
-    # Case 2: MoS2 4x4 @ 6.2 GB (room=5.44 GB >= 5.135 GB -> MUST keep K=1; no green_face double-count!)
-    res_4x4_fit, k_4x4_fit = _run_case(
+    # Case 2a: MoS2 4x4 @ 6.2 GB (Wave 30F gate_1x1 = min(0.90*room, 0.84*budget - effective_live)
+    # = min(4.896, 4.448) = 4.448 GB < 5.136 GB -> triggers K=2 to preserve 84% headroom!).
+    res_4x4_tight, k_4x4_tight = _run_case(
         mesh_xy=mesh_4, n_rmu=11280, nb=1264, nb_sig=304, n_q_pole=5,
         F_bytes=0.708e9, budget=6.2e9,
         live_room_bytes=6.2e9 - 0.76e9, poles_on_host=True,
     )
+    assert res_4x4_tight is not None and k_4x4_tight == [2], (
+        f"MoS2 4x4 @ 6.2 GB must pick K=2 under Wave 30F 0.84*budget headroom gate, got {k_4x4_tight}"
+    )
+
+    # Case 2b: MoS2 4x4 @ 7.2 GB (gate_1x1 = min(0.90*6.44, 0.84*7.20 - 0.76) = 5.288 GB >= 5.136 GB
+    # -> MUST keep K=1; double-counting F_bytes=0.708 GB would push need to 5.844 GB > 5.288 GB!).
+    res_4x4_fit, k_4x4_fit = _run_case(
+        mesh_xy=mesh_4, n_rmu=11280, nb=1264, nb_sig=304, n_q_pole=5,
+        F_bytes=0.708e9, budget=7.2e9,
+        live_room_bytes=7.2e9 - 0.76e9, poles_on_host=True,
+    )
     assert res_4x4_fit is None and k_4x4_fit == [], (
-        f"MoS2 4x4 @ 6.2 GB must keep K=1 without double-counting green_face, got {k_4x4_fit}"
+        f"MoS2 4x4 @ 7.2 GB must keep K=1 without double-counting green_face, got {k_4x4_fit}"
     )
 
     # Case 3: MoS2 8x8 @ 22.0 GB (unmocked sigma_pass_bytes ~3.263 GB, poles=15.269 GB, live=3.50 GB)

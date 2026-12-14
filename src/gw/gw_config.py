@@ -2486,6 +2486,14 @@ def _resolve_cd_inputs(params):
     if bands not in ("off", "auto"):
         raise ValueError(f"GATE cd_chi0_band_windows: got: {params['cd_chi0_band_windows']!r}; want: off | auto; "
                          "why: auto splits the knot windows' pair space into crossing / remote band windows")
+    if bands == "auto" and params.get("occ_smearing_width_ry") is not None:
+        raise ValueError(
+            "GATE cd_chi0_band_windows_metal: got: cd_chi0_band_windows = auto with "
+            f"occ_smearing_width_ry = {params['occ_smearing_width_ry']!r}; "
+            "want: cd_chi0_band_windows = off on a metallic / smeared deck; "
+            "why: crossing/remote band-window splitting assumes a gapped insulator with clean "
+            "valence/conduction separation; fix: set cd_chi0_band_windows = off"
+        )
     params["cd_chi0_band_windows"] = bands
     margin = float(params["cd_chi0_remote_margin_ev"])
     if not (np.isfinite(margin) and 0.0 < margin <= 100.0):
@@ -3280,6 +3288,7 @@ def _apply_input_envelope(
     if (resolved.qp_solver is QPSolver.SELF_CONSISTENT
             and "sc_head_update" not in _named_keys
             and resolved.sc.head_update == "off"
+            and not getattr(resolved.head, "dense_file", "")
             and (not bool(resolved.bispinor)
                  or uses_bare_transverse_tangential(resolved)
                  or uses_full_bispinor_tangential(resolved))
@@ -3304,9 +3313,15 @@ def _apply_input_envelope(
         if (mode == "parallel_transport"
                 and uses_bare_transverse_tangential(resolved)
                 and resolved.occ_smearing_width_ry is not None):
-            mode, why = "dft_velocity", (
-                f"{links} exists, but a bare_transverse metal takes "
-                "parallel_transport only when named")
+            if os.path.isfile(dipole):
+                mode, why = "dft_velocity", (
+                    f"{links} exists, but a bare_transverse metal takes "
+                    "parallel_transport only when named; using dft_velocity "
+                    f"from {dipole}")
+            else:
+                mode, why = "off", (
+                    f"{links} exists, but a bare_transverse metal takes "
+                    "parallel_transport only when named and no dipole.h5 exists")
         if mode != "off":
             resolved = _dc_replace(resolved, sc=_dc_replace(
                 resolved.sc, head_update=mode))
@@ -3318,6 +3333,7 @@ def _apply_input_envelope(
     if (resolved.qp_solver is QPSolver.SELF_CONSISTENT
             and "sc_head_update" not in _named_keys
             and resolved.sc.head_update == "off"
+            and not getattr(resolved.head, "dense_file", "")
             and uses_full_bispinor_tangential(resolved)):
         resolved = _dc_replace(resolved, sc=_dc_replace(
             resolved.sc, head_update="dft_velocity"))
@@ -3648,6 +3664,16 @@ def read_lorrax_input(filename: str) -> dict:
     else:
         params = dict(_DEFAULTS)
         params[_DECK_NAMED_KEYS] = frozenset()
+    if params.get("screened_coulomb_cutoff") is not None:
+        raise ValueError(
+            "GATE screened_coulomb_cutoff_unwired: got: "
+            f"screened_coulomb_cutoff = {params['screened_coulomb_cutoff']!r}; "
+            "want: unset (not wired into the ISDF GW driver and would be silently ignored); "
+            "why: ISDF GW constructs W in the centroid basis built from `zeta_cutoff` and "
+            "`bare_coulomb_cutoff`; "
+            "fix: remove `screened_coulomb_cutoff` and use `zeta_cutoff` / "
+            "`bare_coulomb_cutoff` instead (or `epsmat_ecut` in an [epsmat] deck for BGW export)."
+        )
     _require_sys_dim(params, filename)
     _resolve_tangential_inputs(params)
     _resolve_cd_inputs(params)
@@ -3716,7 +3742,7 @@ def refuse_unsupported_bgw_metal_q0_treatment(config) -> None:
     if not bool(config.head.uses_bgw_metal_q0shift):
         return
     mode = config.compute_mode
-    if mode.is_pole_route:
+    if mode is ComputeMode.MPA:
         return
     raise ValueError(
         "GATE bgw_q0shift_requires_mpa: "
@@ -3728,7 +3754,7 @@ def refuse_unsupported_bgw_metal_q0_treatment(config) -> None:
         "  fix:  use compute_mode = mpa to consume the matching finite-q0 "
         "epsilon-inverse W head/wings, or set "
         "bgw_metal_q0_treatment = exact\n"
-        "  why:  cohsex, gn_ppm, hl_ppm, and x_only do not consume the "
+        "  why:  tangential, cohsex, gn_ppm, hl_ppm, and x_only do not consume the "
         "finite-q0 epsilon-inverse channel; allowing the key would pair "
         "BerkeleyGW's analytic-sphere v0 with a different W0\n"
         "  doc:  docs/input_reference.md '## Screening', "

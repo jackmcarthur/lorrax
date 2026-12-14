@@ -2154,6 +2154,9 @@ def compute_all_V_q_g_flat(
     retain_wedge: bool = False,
     return_host_spill: bool = False,
     keep_packed_v: bool = False,
+    centroid_md5: str | None = None,
+    zeta_cutoff: float | None = None,
+    wfn_id: str | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """V_q^{0,0} (charge-channel CC tile) on a G-flat-on-disk ζ file.
 
@@ -2287,6 +2290,11 @@ def compute_all_V_q_g_flat(
             and getattr(zeta_loader, "shell", None) is not None
             and lr_slots is not None and lr_ch_bare is not None):
         from .lr_channels import capture_bare_lr_channels
+        _eff_cent_md5 = centroid_md5
+        if _eff_cent_md5 is None and centroid_indices is not None:
+            from file_io.wfn_basis import centroid_table_md5 as _vq_cent_md5
+            _lat = centroid_lattice if centroid_lattice is not None else fft_grid
+            _eff_cent_md5 = _vq_cent_md5(centroid_indices, _lat, fft_grid)
         capture_bare_lr_channels(
             zeta_loader,
             q_frac=q_frac,
@@ -2297,6 +2305,9 @@ def compute_all_V_q_g_flat(
             lr_slots=lr_slots,
             lr_ch=lr_ch_bare,
             n_z=lr_n_z,
+            centroid_md5=_eff_cent_md5,
+            zeta_cutoff=zeta_cutoff,
+            wfn_id=wfn_id,
         )
 
     # Scalar initialization owns the last contraction of a live route-G

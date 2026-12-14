@@ -56,7 +56,11 @@ def _log_once(msg: str) -> None:
 	if _warned_trace_failure:
 		return
 	if jax.process_index() == 0:
-		_LOG.warning(f"[jax_profile] {msg}")
+		from common.log import message as _log_msg
+		_LOG.warning(
+			f"[jax_profile] {msg}",
+			extra=_log_msg("jax_profile_trace_failed", kind="NOTE"),
+		)
 	_warned_trace_failure = True
 
 

@@ -201,6 +201,14 @@ def resolve_downfold_linalg(cfg, *, downfold_input: str | None = None) -> str:
     def _peek_ini_linalg(path: str | None, section: str) -> str | None:
         if not path or not os.path.isfile(path):
             return None
+        if section == "cohsex":
+            from gw.downfold_config import read_parent_cohsex_section
+            sec = read_parent_cohsex_section(path)
+            if sec is not None and "linalg" in sec:
+                raw = sec["linalg"].strip().lower()
+                if raw in valid:
+                    return raw
+            return None
         cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -325,6 +333,15 @@ def main(argv=None) -> int:
     return 0
 
 
-if __name__ == "__main__":
+def cli_main(argv=None) -> int:
+    """Console-script entry point: validate argv pre-runtime, run, and finalize."""
+    from runtime.cli_seam import refuse_bad_argv
     from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+
+    refuse_bad_argv(build_parser(), argv)
+    run_main_and_finalize(lambda: main(argv))
+    return 0
+
+
+if __name__ == "__main__":
+    cli_main()

@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
 	argp.add_argument(
 		"-i",
 		"--input",
-		default="cohsex_test.in",
+		required=True,
 		help="Input file",
 	)
 	return argp
@@ -632,9 +632,15 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
                                 f"lorrax-gw bispinor ({basis.path})")
     nonclosed = [basis.path for basis in centroid_sets if not basis.orbit_closed]
     if nonclosed:
-        log.warning("WARNING: non-orbit-closed centroid set(s): " + ", ".join(nonclosed)
+        log.warning(
+               "WARNING: non-orbit-closed centroid set(s): " + ", ".join(nonclosed)
                + "; using unreduced parents (n_parent = nk) and full q on the same "
-               "parent route. Generate orbit-closed centroids with kmeans to restore reduction.")
+               "parent route. Generate orbit-closed centroids with kmeans to restore reduction.",
+               extra=message(
+                   "centroids_not_orbit_closed",
+                   found=("non-orbit-closed centroid set(s)", ", ".join(nonclosed)),
+                   fix="generate orbit-closed centroids with python -m centroid.kmeans_cli",
+               ))
         sym = sym.trivial_view()
         _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym)
         diagrams = coerce_screening_diagrams(config.screening.diagrams)
@@ -2871,6 +2877,15 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	return 0
 
 
-if __name__ == "__main__":
+def cli_main(argv=None) -> int:
+	"""Console-script entry point: validate argv pre-runtime, run, and finalize."""
+	from runtime.cli_seam import refuse_bad_argv
 	from runtime import run_main_and_finalize
-	run_main_and_finalize(main)
+
+	refuse_bad_argv(build_parser(), argv)
+	run_main_and_finalize(lambda: main(argv))
+	return 0
+
+
+if __name__ == "__main__":
+	cli_main()

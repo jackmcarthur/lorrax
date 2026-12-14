@@ -1348,13 +1348,9 @@ def build_parser() -> argparse.ArgumentParser:
 		choices=["analytic", "numeric"],
 		default="analytic",
 		help="Nonlocal velocity evaluation.  `analytic` (dZ) is the "
-		     "production arm and the default -- every dipole.h5 in the "
-		     "tree is built with it.  `numeric` is the FINITE-DIFFERENCE "
-		     "VALIDATION ARM for the analytic path: it exists to check "
-		     "that the analytic derivative is implemented right, it is "
-		     "far slower, and it is NOT FOR PRODUCTION RUNS.  The two "
-		     "are gated against each other by "
-		     "tests/test_vnl_velocity_fd_agreement.py.",
+		     "production arm and the default.  `numeric` is the "
+		     "finite-difference validation arm for the analytic path: "
+		     "it is far slower and is not for production runs.",
 	)
 	parser.add_argument(
 		"--vnl-h",
@@ -1386,15 +1382,13 @@ def build_parser() -> argparse.ArgumentParser:
 		dest="pseudo_dir",
 		default=None,
 		help="Directory holding the deck's *.upf files.  Default: the input "
-		     "file's own directory, then ../qe/scf and ../qe/nscf.  THREE OF "
-		     "THE FOUR tests/regression decks do not carry their UPFs (only "
-		     "cohsex_debug does), so a fixture re-cut from a clean checkout "
-		     "needs this flag — see gw.kin_ion_io, which has had it all along.",
+		     "file's own directory, then ../qe/scf and ../qe/nscf.",
 	)
 	# There is deliberately NO --soc flag: j-resolved vs j-averaged V_NL is
 	# read from QE's <spinorbit> inside build_vnl_setup (resolve_soc_mode).
 	parser.add_argument(
-		"--out",
+		"-o", "--output", "--out",
+		dest="out",
 		type=str,
 		default="dipole.h5",
 		help="Output filename (default: dipole.h5)",
@@ -2079,12 +2073,14 @@ def main(argv=None):
 			params.get("bispinor_gw", "bare_transverse"))
 		if (bispinor_gw_mode is BispinorGWMode.FULL_STATIC_COHSEX
 				and not four_current_bispinor):
-			parser.error(
+			raise ValueError(
+				f"GATE dipole_bispinor_gw_requires_bispinor: "
 				f"bispinor_gw={bispinor_gw_mode.value} requires "
 				"bispinor=true; the selector does not enable spatial-current "
 				"channels implicitly")
 		if args.static_gauge_hall_only and not four_current_bispinor:
-			parser.error(
+			raise ValueError(
+				"GATE dipole_static_gauge_hall_requires_bispinor: "
 				"--static-gauge-hall-only requires bispinor=true so the canonical "
 				"kinetic-balance four-current is present")
 		# This producer owns the scalar charge/head vertex.  It is a charge
@@ -2117,9 +2113,9 @@ def main(argv=None):
 		dipole_nb_rows = (int(head_nbands) if int(args.dipole_band_rows) == 0
 		                  else int(args.dipole_band_rows))
 		if not 1 <= dipole_nb_rows <= int(head_nbands):
-			parser.error(
-				f"--dipole-band-rows={dipole_nb_rows} must lie in "
-				f"[1, {int(head_nbands)}] (the deck's written bands)")
+			raise ValueError(
+				f"GATE dipole_band_rows_range: --dipole-band-rows={dipole_nb_rows} "
+				f"must lie in [1, {int(head_nbands)}] (the deck's written bands)")
 
 		log.debug("\nCreating system metadata...")
 		meta = Meta.from_system(wfn, sym, nval, ncond, nband, 0, bispinor)
@@ -2227,7 +2223,7 @@ def main(argv=None):
 			for _flag, _bad in (("--vnl-mode numeric", args.vnl_mode == "numeric"),
 			                    ("--static-gauge-hall-only", args.static_gauge_hall_only)):
 				if _bad:
-					parser.error(
+					raise ValueError(
 						f"GATE dftu_velocity_route: {_flag} has no i[r, V_U] term; "
 						"a DFT+U deck runs the analytic q=0 / finite-q velocity only")
 		_operator = "p (V_NL omitted)" if args.skip_vnl else "p + i[V_NL, r]"
@@ -2384,8 +2380,15 @@ def main(argv=None):
 		return 0
 
 
-if __name__ == '__main__':
+def cli_main(argv=None) -> int:
+    """Console-script entry point: validate argv pre-runtime, run, and finalize."""
     from runtime.cli_seam import refuse_bad_argv
-    refuse_bad_argv(build_parser())
     from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+
+    refuse_bad_argv(build_parser(), argv)
+    run_main_and_finalize(lambda: main(argv))
+    return 0
+
+
+if __name__ == '__main__':
+    cli_main()

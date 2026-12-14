@@ -392,6 +392,20 @@ def _compute_scalar_vq(
                     np.asarray(jax.device_get(centroid_indices),
                                dtype=np.int32)
                     if centroid_indices is not None else None)
+                _lr_cent_md5 = None
+                if _cent_idx_np is not None:
+                    from file_io.wfn_basis import centroid_table_md5 as _vc_cent_md5
+                    _lr_cent_md5 = _vc_cent_md5(_cent_idx_np, meta.mu_basis.lattice, meta.fft_grid)
+                _lr_zcut_ry = (
+                    float(cfg.head.zeta_cutoff) if cfg.head.zeta_cutoff is not None
+                    else (float(wfn.ecutwfc) if getattr(wfn, "ecutwfc", None) is not None else None)
+                )
+                _lr_wfn_id = None
+                try:
+                    from common.parallel_transport import wfn_fingerprint as _vc_wfn_fp
+                    _lr_wfn_id = str(_vc_wfn_fp(wfn))
+                except Exception:
+                    _lr_wfn_id = None
                 if _keep_packed_v and getattr(zeta_io, 'zeta_layout', None) == 'G_flat':
                     _g_chunk = int(cfg.memory.vq_g_chunk_size)
                     V_q_raw, G0_all = compute_all_V_q_g_flat(
@@ -413,6 +427,9 @@ def _compute_scalar_vq(
                         retain_wedge=True,
                         return_host_spill=bool(return_host_spill),
                         keep_packed_v=True,
+                        centroid_md5=_lr_cent_md5,
+                        zeta_cutoff=_lr_zcut_ry,
+                        wfn_id=_lr_wfn_id,
                     )
                 else:
                     V_q_raw, G0_all = compute_all_V_q(
@@ -434,6 +451,21 @@ def _compute_scalar_vq(
                         retain_wedge=True,
                         return_host_spill=bool(return_host_spill),
                     )
+                    # Enrich bare LR capture from compute_all_V_q with full provenance stamps.
+                    from .restart_q_storage import (
+                        deposit_bare_lr_channels as _dep_lr,
+                        peek_bare_lr_channels as _peek_lr,
+                    )
+                    _bare_cap = _peek_lr()
+                    if _bare_cap is not None:
+                        _patched = dict(_bare_cap)
+                        if _lr_cent_md5 and not _patched.get("centroid_md5"):
+                            _patched["centroid_md5"] = str(_lr_cent_md5)
+                        if _lr_zcut_ry is not None and _patched.get("zeta_cutoff") is None:
+                            _patched["zeta_cutoff"] = float(_lr_zcut_ry)
+                        if _lr_wfn_id and not _patched.get("wfn_id"):
+                            _patched["wfn_id"] = str(_lr_wfn_id)
+                        _dep_lr(_patched)
                 head_channel = _build_head_channel(
                     zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
                     mesh_xy=mesh_xy, sym=sym,
@@ -1512,10 +1544,17 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
                     ),
                 )
                 if reciprocity:
+                    from common.log import message as _log_msg
                     log.warning(
                         "  canonical Coulomb all-q validation: skipped full-BZ q <-> -q reciprocity "
                         "for host-staged V_q (checked wedge parents finite + q=0 trace/Hermiticity; "
-                        "set LORRAX_SANITY=strict to force 1-q full-BZ unfold)"
+                        "set LORRAX_SANITY=strict to force 1-q full-BZ unfold)",
+                        extra=_log_msg(
+                            "coulomb_reciprocity_skipped",
+                            kind="NOTE",
+                            lines=("checked wedge parents finite + q=0 trace/Hermiticity; "
+                                   "set LORRAX_SANITY=strict to force 1-q full-BZ unfold",),
+                        ),
                     )
                     pair = None
                 else:
@@ -1726,10 +1765,17 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
                 ),
             )
             if reciprocity:
+                from common.log import message as _log_msg
                 log.warning(
                     "  canonical Coulomb all-q validation: skipped full-BZ q <-> -q reciprocity "
                     "to fit device room (checked wedge parents finite + q=0 trace/Hermiticity; "
-                    "set LORRAX_SANITY=strict to force full-BZ unfold)"
+                    "set LORRAX_SANITY=strict to force full-BZ unfold)",
+                    extra=_log_msg(
+                        "coulomb_reciprocity_skipped",
+                        kind="NOTE",
+                        lines=("checked wedge parents finite + q=0 trace/Hermiticity; "
+                               "set LORRAX_SANITY=strict to force full-BZ unfold",),
+                    ),
                 )
                 pair = None
             else:

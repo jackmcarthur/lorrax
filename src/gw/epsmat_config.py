@@ -96,6 +96,8 @@ def read_epsmat_input(filename: str) -> dict:
     for key, default in EPSMAT_DEFAULTS.items():
         if key not in named:
             out[key] = default
+        elif isinstance(default, bool):
+            out[key] = parser.getboolean("epsmat", key)
         elif isinstance(default, float):
             out[key] = parser.getfloat("epsmat", key)
         else:

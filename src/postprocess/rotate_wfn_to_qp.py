@@ -9,23 +9,44 @@ positive QP-WFN stamping.  This module only authenticates the companion
 artifact and selects its full-BZ rows for the source WFN's file wedge.
 
 SPMD like every driver: run it with one process per GPU and every rank
-writes its own slab (``lx run -n P -- python -m postprocess.rotate_wfn_to_qp
-...``).
+writes its own slab (``srun -N 1 -n 4 --gpus-per-node=4 ... python -u -m
+postprocess.rotate_wfn_to_qp WFN.h5 qp_wfn_rotations.h5``).
 
 Usage:
-    python rotate_wfn_to_qp.py WFN.h5 qp_wfn_rotations.h5 [--output WFN_qp.h5]
+    python -m postprocess.rotate_wfn_to_qp WFN.h5 qp_wfn_rotations.h5 [--output WFN_qp.h5]
 """
 
 import argparse
 import os
 from types import SimpleNamespace
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the JAX-free CLI parser (shared with ``runtime.cli_seam``)."""
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False,
+        description='Rotate DFT wavefunctions to QP basis using GW/COHSEX rotation matrices.',
+    )
+    parser.add_argument('wfn_file', help='Input WFN.h5 file')
+    parser.add_argument('rotation_file', help='QP rotation file (qp_wfn_rotations.h5)')
+    parser.add_argument('--output', '-o', default=None,
+                        help='Output file (default: WFN_qp.h5 in same directory as WFN.h5)')
+    parser.add_argument('--quiet', '-q', action='store_true',
+                        help='Suppress progress output')
+    return parser
+
+
+if __name__ == '__main__':
+    from runtime.cli_seam import refuse_bad_argv
+    refuse_bad_argv(build_parser())
+
 # runtime before numpy: its first statement sets OPENBLAS_THREAD_TIMEOUT, read once when numpy maps OpenBLAS (runtime.blas_env; GATE blas_spin).
-import runtime  # noqa: F401
-import numpy as np
+import runtime  # noqa: F401,E402
 
 
 def _stored_final_state_args(artifact, kirr_to_kfull):
     """Select a companion's complete final E/f state onto the WFN wedge."""
+    import numpy as np
     result = {}
     if "E_full_nk_rydberg" in artifact:
         result["enk_full_base_ry"] = np.asarray(
@@ -52,6 +73,7 @@ def rotate_wfn_coefficients(wfn_file, rot_file, output_file, verbose=True,
 
     COLLECTIVE over ``mesh`` (default: the run's canonical mesh).
     """
+    import numpy as np
     from common.collectives import resolve_mesh
     from common.log import get_logger
     from file_io.qp_wfn import (authenticate_qp_rotations_source_wfn, write_qp_wfn_h5)
@@ -64,7 +86,7 @@ def rotate_wfn_coefficients(wfn_file, rot_file, output_file, verbose=True,
     verbose = verbose and _is_rank0()
 
     artifact = read_qp_rotations_artifact(rot_file)
-    with WfnLoader(wfn_file) as source_wfn:
+    with WfnLoader(wfn_file, mesh=mesh) as source_wfn:
         authenticate_qp_rotations_source_wfn(
             artifact, source_wfn, artifact_path=rot_file)
         kirr_to_kfull = read_kirr_to_kfull(
@@ -123,43 +145,22 @@ def _is_rank0() -> bool:
     return process_rank() == 0
 
 
-def main():
-    parser = argparse.ArgumentParser(allow_abbrev=False,
-        description='Rotate DFT wavefunctions to QP basis using COHSEX rotation matrices.'
-    )
-    parser.add_argument('wfn_file', help='Input WFN.h5 file')
-    parser.add_argument('rotation_file', help='QP rotation file (qp_wfn_rotations.h5)')
-    parser.add_argument('--output', '-o', default=None,
-                        help='Output file (default: WFN_qp.h5 in same directory as WFN.h5)')
-    parser.add_argument('--quiet', '-q', action='store_true',
-                        help='Suppress progress output')
-    
-    args = parser.parse_args()
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     # The runtime (jax.distributed, one process per GPU) before any jax
     # import; every import below this line is function-local for that reason.
     from runtime import initialize_communicator_stack
     initialize_communicator_stack()
     from common.log import get_logger
     log = get_logger(__name__)
-    
-    # Resolve paths relative to input file directory (per user preference)
-    input_dir = os.path.dirname(os.path.abspath(args.wfn_file))
-    
+
+    # Resolve explicit CLI paths relative to the current working directory.
     wfn_file = os.path.abspath(args.wfn_file)
-    
-    # Handle rotation file path
-    if os.path.isabs(args.rotation_file):
-        rotation_file = args.rotation_file
-    else:
-        rotation_file = os.path.join(input_dir, args.rotation_file)
-    
-    # Handle output file path
+    rotation_file = os.path.abspath(args.rotation_file)
     if args.output is None:
-        output_file = os.path.join(input_dir, 'WFN_qp.h5')
-    elif os.path.isabs(args.output):
-        output_file = args.output
+        output_file = os.path.join(os.path.dirname(wfn_file), 'WFN_qp.h5')
     else:
-        output_file = os.path.join(input_dir, args.output)
+        output_file = os.path.abspath(args.output)
     
     verbose = not args.quiet and _is_rank0()
     
@@ -187,5 +188,15 @@ def main():
     return 0
 
 
+def cli_main(argv=None) -> int:
+    """Console-script entry point: validate argv pre-runtime, run, and finalize."""
+    from runtime.cli_seam import refuse_bad_argv
+    from runtime import run_main_and_finalize
+
+    refuse_bad_argv(build_parser(), argv)
+    run_main_and_finalize(lambda: main(argv))
+    return 0
+
+
 if __name__ == '__main__':
-    raise SystemExit(main())
+    cli_main()

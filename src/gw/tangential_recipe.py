@@ -1575,8 +1575,16 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
                                  placement=('explicit' if override is not None else
                                             'extended' if extend else 'equilibrium')))
         if override is not None and transfer_coverage['beyond_line_ev'] > 0.0:
-            log.warning(f"The supplied W line ends at {line[-1]:.6g} eV. Active Sigma denominators "
-                        f"have resonant transfers up to {physical_reach:.6g} eV.")
+            from common.log import message as _log_msg
+            log.warning(
+                f"The supplied W line ends at {line[-1]:.6g} eV. Active Sigma denominators "
+                f"have resonant transfers up to {physical_reach:.6g} eV.",
+                extra=_log_msg(
+                    "tangential_w_line_short",
+                    found=("W line top", f"{line[-1]:.6g} eV"),
+                    needs=f"resonant transfers up to {physical_reach:.6g} eV",
+                ),
+            )
     mids = 0.5 * (line[:-1] + line[1:])
     held_pairs = [int(np.argmin(abs(mids - (line[0] + fraction*(line[-1] - line[0])))))
                   for fraction in recipe['held_line_fractions']]

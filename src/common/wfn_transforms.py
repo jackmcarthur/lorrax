@@ -1959,11 +1959,17 @@ def _centroid_face_kernels(
         else -(-nb_total // div_x_band) * div_x_band
     )
     if nb_slice_y != nb_total or nb_slice_x != nb_total:
+        from common.log import message as _log_msg
         _LOG.warning(
             "_finish_faces: logical nb_total=%d is not divisible by face band "
             "sharding divisor (Y=%d, X=%d); keeping mesh-padded band carrier "
             "(Y=%d, X=%d) with zeroed pad rows to avoid IndivisibleError.",
             nb_total, div_y_band, div_x_band, nb_slice_y, nb_slice_x,
+            extra=_log_msg(
+                "band_carrier_mesh_padded",
+                kind="NOTE",
+                found=("band carrier", f"nb_total={nb_total}, padded Y={nb_slice_y}, X={nb_slice_x}"),
+            ),
         )
 
     def _shape_divisible_for(shape, sharding) -> bool:

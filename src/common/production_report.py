@@ -289,6 +289,74 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
         return Message("WARNING", "rocsolver_jacobi_fallback",
                        "rocSOLVER eigensolve fell back to Jacobi",
                        lines=(body,)), False
+    match = re.match(r"memory over budget at (\S+):\s*(.+)$", body)
+    if match:
+        return Message("WARNING", "memory_over_budget",
+                       f"memory over planning budget at {match.group(1)}",
+                       lines=(match.group(2),)), False
+    match = re.match(
+        r"memory:\s*(\S+)\s+priced over the limit\s*\(([^)]+)\)(?:;\s*(.*))?$",
+        body,
+    )
+    if match:
+        extra_lines = (match.group(3),) if match.group(3) else ()
+        return Message("WARNING", "memory_over_allocator_limit",
+                       f"{match.group(1)} priced over the allocator limit",
+                       found=(match.group(1), match.group(2)),
+                       lines=extra_lines), False
+    match = re.match(
+        r"memory_per_device_gb\s*=\s*(\S+)\s+exceeds the memory model's\s+(.+?);\s*running at\s+(.+)$",
+        body,
+    )
+    if match:
+        return Message("WARNING", "memory_budget_clamped",
+                       f"memory_per_device_gb = {match.group(1)} clamped to {match.group(3)}",
+                       found=("memory_per_device_gb", f"{match.group(1)} GB (exceeds {match.group(2)})"),
+                       lines=(body,)), False
+    if "SYMMETRY PROVENANCE WARNING:" in body or "no authenticated QE data-file-schema.xml" in body:
+        return Message("WARNING", "symmetry_schema_missing",
+                       "no authenticated QE data-file-schema.xml available for symmetry typing",
+                       lines=(body,),
+                       fix="co-stage data-file-schema.xml from the WFN-generating QE *.save directory beside WFN.h5"), False
+    if ("global time reversal is OFF" in body
+            or "Global time reversal is disabled" in body
+            or "two-component TRS reference check failed to run" in body):
+        return Message("WARNING", "time_reversal_off",
+                       "global time reversal is disabled for this WFN",
+                       lines=(body,)), False
+    match = re.match(
+        r"Input key '([^']+)' is (?:no longer supported|deprecated)[;:.]?\s*(.*)$",
+        body,
+    )
+    if match:
+        return Message("WARNING", "deprecated_deck_key",
+                       f"deprecated deck key '{match.group(1)}'",
+                       lines=(match.group(2),) if match.group(2) else ()), False
+    if "local eigh returned non-finite eigenpairs" in body and "Jacobi" in body:
+        return Message("WARNING", "tangential_eigh_jacobi_fallback",
+                       "tangential local eigh fell back to Jacobi",
+                       lines=(body,)), False
+    match = re.match(
+        r"the density moved by (\S+) \(relative\) under the space-group average",
+        body,
+    )
+    if match:
+        return Message("WARNING", "rho_symmetrization_drift",
+                       f"charge density shifted by {match.group(1)} under space-group symmetrization",
+                       found=("max|drho|/max|rho|", match.group(1)),
+                       lines=(body,)), False
+    if "rho symmetrisation is UNAVAILABLE" in body:
+        return Message("WARNING", "rho_symmetrization_drift",
+                       "charge density space-group symmetrization is unavailable",
+                       lines=(body,)), False
+    if "the filesystem refuses (capacity) are held in host memory" in body:
+        return Message("WARNING", "tangential_store_host_spill",
+                       "tangential store spilled fields to host memory due to filesystem capacity",
+                       lines=(body,)), False
+    if body.startswith("lorrax_ffi: pre-opening "):
+        return Message("WARNING", "ffi_accelerator_preopen_failed",
+                       "accelerator FFI library pre-open failed; continuing with host leg",
+                       lines=(body,)), False
     gate = blocks.GATE_RE.search(body)
     if gate:
         rest = (body[:gate.start()] + body[gate.end():]).strip(" ;:()")
