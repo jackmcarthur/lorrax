@@ -24,9 +24,10 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from lxkit import ordered_psum
 
-from .bse_gmres import ladder_matvec_operands, matvec_operands
-from .bse_w_exact import _get_block_gmres_solver, _get_block_moment_actions
-from .w_ladder import build_ladder_resolvent
+from .bse_gmres import (_gmres_solve_core, _put_replicated, farthest_first_z_order,
+                        ladder_matvec_operands, matvec_operands)
+from .bse_w_exact import _get_block_moment_actions
+from .w_ladder import _choose_gmres_batch_size, build_ladder_resolvent
 from common.collectives import device_put_process_local, gather_to_host
 
 
@@ -391,6 +392,62 @@ def project_head_response(d_pair, branches, *, pref, physical_branches=True):
         physical_branches=bool(physical_branches))
 
 
+@jax.jit
+def _project_head_z0_bilinear_jit(x_val, x_sq, pref):
+    return pref * (jnp.einsum("icvk,jcvk->ij", jnp.conj(x_val[0]), x_sq[0], optimize=True)
+                   - jnp.einsum("icvk,jcvk->ij", jnp.conj(x_val[1]), x_sq[1], optimize=True))
+
+
+@lru_cache(maxsize=16)
+def _project_head_z0_bilinear_sharded_jit(mesh):
+    b_spec = P(None, None, "x", "y", None)
+    rep = NamedSharding(mesh, P())
+
+    @partial(jax.shard_map, mesh=mesh, in_specs=(b_spec, b_spec, P()),
+             out_specs=P(), check_vma=False)
+    def _local(xv, xs, pref):
+        local = (jnp.einsum("icvk,jcvk->ij", jnp.conj(xv[0]), xs[0], optimize=True)
+                 - jnp.einsum("icvk,jcvk->ij", jnp.conj(xv[1]), xs[1], optimize=True))
+        return pref * ordered_psum(local, ("x", "y"))
+
+    return jax.jit(_local, out_shardings=rep)
+
+
+def _project_head_z0_bilinear(x_val, x_sq, *, pref):
+    """Exact physical ``z = 0`` slope ``pref * (X_R(0)^H X_R^(2)(0) - X_A(0)^H X_A^(2)(0))``."""
+    xv = jnp.asarray(x_val)
+    xs = jnp.asarray(x_sq)
+    x_sh = getattr(xv, "sharding", None)
+    if (isinstance(x_sh, NamedSharding) and x_sh.mesh.size > 1
+            and x_sh.spec == P(None, None, "x", "y", None)):
+        return _project_head_z0_bilinear_sharded_jit(x_sh.mesh)(xv, xs, np.float64(pref))
+    return _project_head_z0_bilinear_jit(xv, xs, np.float64(pref))
+
+
+@partial(jax.jit, static_argnames=("matvec", "max_iter", "resid_relative_to"))
+def _head_batch_solve_jit(matvec, rhs_b, diag_h, z_vec, operands, max_iter, tol_rt,
+                          deflation=None, x0=None, r0=None, r0_valid=None,
+                          resid_relative_to: str = "b"):
+    x_b, it_b = _gmres_solve_core(
+        matvec, rhs_b, diag_h, z_vec, operands, max_iter, tol_rt,
+        x0=x0, r0=r0, r0_valid=r0_valid,
+        resid_relative_to=resid_relative_to, deflation=deflation,
+        independent_batch_axis=1)
+    B = int(rhs_b.shape[1])
+    z_bc = z_vec.reshape((1, B) + (1,) * (rhs_b.ndim - 2))
+    col_axes = (0,) + tuple(range(2, rhs_b.ndim))
+    nr = jnp.sqrt(jnp.maximum(jnp.real(jnp.sum(jnp.conj(rhs_b) * rhs_b, axis=col_axes)), 0.0))
+    r_true = jax.lax.cond(
+        jnp.any(nr > 0.0),
+        lambda _: rhs_b - (z_bc * x_b - matvec(x_b, *operands)).astype(rhs_b.dtype),
+        lambda _: jnp.zeros_like(rhs_b),
+        None,
+    )
+    er = jnp.sqrt(jnp.maximum(jnp.real(jnp.sum(jnp.conj(r_true) * r_true, axis=col_axes)), 0.0))
+    res_b = jnp.where(nr == 0.0, 0.0, er / jnp.where(nr == 0.0, 1.0, nr))
+    return x_b, res_b, it_b
+
+
 def head_prefactor(cell_volume: float, nk_tot: int, nspin: int,
                    nspinor: int) -> float:
     """``2 / (Omega N_k n_spin n_spinor)`` — ``compute_S_omega``'s ``pref / 2``.
@@ -470,67 +527,248 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
                       pref: float, max_iter: int = 200, tol: float = 1e-10,
                       rhs=None, arm: str = "", delta_cvk=None,
                       resid_relative_to: str = "b", with_slope=False,
-                      with_moments=False) -> HeadTensorResult:
-    """``Xi_ij(z)`` for every ``z`` in ``z_values``, one block-GMRES per ``z``.
+                      with_moments=False, deflation=None, predictor=None,
+                      with_reflection: bool = True,
+                      batch_size: int | None = None) -> HeadTensorResult:
+    """``Xi_ij(z)`` for every ``z`` in ``z_values``, via batched multi-shift GMRES.
 
-    Rides ``bse_w_exact._get_block_gmres_solver`` verbatim — the body's stage-2
-    SOLVE — so the head and the body are the same Krylov engine on the same
-    operator with the same preconditioner, and a head that converges differently
-    from the body is a statement about the seed, not about two solvers.  The
-    engine compiles ONCE per ``(id(matvec), max_iter, resid_relative_to,
-    dtype)`` and every later ``z`` is dispatch-only; ``z`` is passed as a device
-    scalar so it stays a runtime argument.
+    Rides ``bse_gmres._gmres_solve_core`` (``independent_batch_axis=1``) so up to
+    ``3 * bz`` ``(z, Cartesian)`` solves share one batched matvec per iteration.
+    Optional ``deflation`` (e.g. ``(U_Gamma, W_Gamma, T_Gamma, S_Gamma)``) and
+    persistent ``predictor`` (:class:`bse_gmres.RationalKrylovPredictor`) recycle
+    eigenvectors and warm starts across frequency batches for both value and slope.
 
-    ``rhs`` may be hoisted across the ``z`` sweep (it is ``z``-independent),
-    which is the same hoist ``build_probe_rhs`` exists to allow on the body
-    path.  ``delta_cvk`` is the ``(nk, nc, nv)`` ``Delta`` that BUILT ``d``;
-    supplying it turns ``delta_mismatch`` from ``nan`` into a measurement.
-
-    ``with_slope`` uses the body's exact resolvent actions, including R**3
-    at zero; residuals and iteration counts then cover every extra solve.
-    ``with_moments`` evaluates the common H-power actions once, not per z.
-    Both default off and preserve existing value-only callers.
-
-    NO KRYLOV RECYCLING, deliberately: guide section 7D says "correctness does
-    not depend on it".  Three right-hand sides and a handful of frequencies do
-    not pay for a block-Krylov implementation, and the per-column scan
-    (``unroll=1``) is what keeps ONE Krylov workspace alive at a time.
+    When ``with_slope=True`` and ``physical_branches=True``, ``z = 0`` uses the
+    exact bilinear slope ``pref * (X_R(0)^H X_R^(2)(0) - X_A(0)^H X_A^(2)(0))``
+    (zero Solve 3 ``R(0)^3``).  When ``with_reflection=False``, imaginary-axis
+    points use ``Xi(-i xi) = Xi(i xi)^H`` (0 solves) and complex points certify
+    ``Xi(-z) = Xi(z)^T`` live on one representative point per batch.
     """
     sh = op.sh
     physical = bool(data.get("physical_branches", False))
     if rhs is None:
         rhs = build_head_rhs(d_pair, sh, physical_branches=physical)
-
-    solver = _get_block_gmres_solver(op.matvec, sh, max_iter, tol, rhs.dtype,
-                                     resid_relative_to, with_slope=bool(with_slope),
-                                     retain_branches=physical)
     operands = op.operands_fn(data)
 
     z_arr = np.atleast_1d(np.asarray(z_values, dtype=np.complex128))
-    xi_dev, res_dev, it_dev = [], [], []
-    slopes_dev = [] if with_slope else None
-    reflected_dev = [] if with_slope else None
+    nz = int(z_arr.size)
+    if nz == 0:
+        xi = np.zeros((0, 3, 3), dtype=np.complex128)
+        resids = np.zeros((0, 3), dtype=np.float64)
+        iters = np.zeros((0, 3), dtype=np.int64)
+        slopes = np.zeros_like(xi) if with_slope else None
+        reflected = np.zeros_like(xi) if with_slope else None
+    else:
+        if batch_size is not None:
+            # Honor caller's fixed batch_size strictly (pad short refinement batches
+            # so every evaluate(z) call hits the exact same compiled executable!).
+            bz = max(1, int(batch_size) // 3)
+        elif all(k in data for k in ("n_cond_pad", "n_val_pad", "nkx", "nky", "nkz")):
+            b_cap = _choose_gmres_batch_size(data, sh.V.mesh, 3 * nz, cap=18)
+            bz = max(1, min(nz, b_cap // 3))
+        else:
+            bz = max(1, min(nz, 4))
+        B = 3 * bz
+        tol_rt = _put_replicated(np.asarray(float(tol), dtype=np.float64), rhs)
+        defl_neg = None if (deflation is not None and len(deflation) == 2) else deflation
 
-    for z in z_arr:
-        solved = solver(rhs, op.diag_h,
-                        jnp.asarray(z, dtype=jnp.complex128), operands)
-        s_all, res, it = solved[:3]
-        # Reuse the uploaded, pair-sharded d in the RHS; pipeline tiny (3,3)/(3,)
-        # device readouts across frequencies and drop the large s_all immediately.
-        xi_dev.append(project_head_response(rhs[0], s_all, pref=float(pref),
-                                            physical_branches=physical))
-        res_dev.append(res[:3])
-        it_dev.append(it[:3])
-        if with_slope:
-            slopes_dev.append(project_head_response(
-                rhs[0], solved[3]["dWc_ds"], pref=float(pref),
-                physical_branches=physical))
-            reflected_dev.append(project_head_response(
-                rhs[0], solved[3]["Wc_minus_z"], pref=float(pref),
-                physical_branches=physical))
-        del s_all, solved
+        if predictor is not None and nz > 1:
+            ff = farthest_first_z_order(z_arr)
+            n_seed = min(2 * bz, nz)
+            seed_part = ff[:n_seed]
+            rest_part = sorted(
+                ff[n_seed:],
+                key=lambda i: -(abs(complex(z_arr[i]).imag) + 0.5 * abs(complex(z_arr[i]))),
+            )
+            order = seed_part + rest_part
+        else:
+            order = list(range(nz))
+        xi_dev = [None] * nz
+        res_dev = [None] * nz
+        it_dev = [None] * nz
+        slopes_dev = [None] * nz if with_slope else None
+        reflected_dev = [None] * nz if with_slope else None
 
-    if xi_dev:
+        def _pad_rhs_block(nb_live, rhs_live):
+            if nb_live == bz:
+                return jax.lax.with_sharding_constraint(rhs_live, sh.X_full)
+            pad_cols = 3 * (bz - nb_live)
+            p_spec = ((0, 0), (0, pad_cols)) + ((0, 0),) * (rhs_live.ndim - 2)
+            return jax.lax.with_sharding_constraint(jnp.pad(rhs_live, p_spec), sh.X_full)
+
+        def _pad_z_vec(z_blk):
+            z_rep = np.repeat(np.asarray(z_blk, dtype=np.complex128), 3)
+            if len(z_rep) < B:
+                z_rep = np.pad(z_rep, (0, B - len(z_rep)), constant_values=z_blk[0])
+            return _put_replicated(z_rep.astype(np.complex128), rhs)
+
+        def _assemble_x0_r0(preds, rhs_parts, rhs_blk_padded):
+            if predictor is None:
+                return None, None, None
+            x0_parts, r0_parts = [], []
+            r0_all_ok = True
+            for (x0_j, r0_j, _rel), b_j in zip(preds, rhs_parts):
+                if x0_j is None:
+                    x0_parts.append(jnp.zeros_like(b_j))
+                    r0_parts.append(b_j)
+                elif r0_j is not None:
+                    x0_parts.append(x0_j)
+                    r0_parts.append(r0_j)
+                else:
+                    x0_parts.append(x0_j)
+                    r0_parts.append(b_j)
+                    r0_all_ok = False
+            x0_blk = _pad_rhs_block(len(x0_parts), jnp.concatenate(x0_parts, axis=1))
+            r0_blk = _pad_rhs_block(len(r0_parts), jnp.concatenate(r0_parts, axis=1))
+            r0_val = _put_replicated(np.bool_(r0_all_ok), rhs)
+            return x0_blk, r0_blk, r0_val
+
+        def _zero_x0_r0(rhs_blk_padded):
+            if predictor is None:
+                return None, None, None
+            return (jnp.zeros_like(rhs_blk_padded), rhs_blk_padded,
+                    _put_replicated(np.bool_(True), rhs))
+
+        def _read_slice(x_slice):
+            return x_slice if physical else (x_slice[0] + x_slice[1])
+
+        # Representative complex point for live -z certification when with_reflection=False.
+        rep_complex_idx = None
+        if with_slope and not with_reflection:
+            for idx in order:
+                if complex(z_arr[idx]).real != 0.0:
+                    rep_complex_idx = idx
+                    break
+
+        for b0 in range(0, nz, bz):
+            blk_idx = order[b0:b0 + bz]
+            nb = len(blk_idx)
+            z_blk = [complex(z_arr[i]) for i in blk_idx]
+            rhs_blk = _pad_rhs_block(nb, jnp.tile(rhs, (1, nb) + (1,) * (rhs.ndim - 2)))
+            z_vec = _pad_z_vec(z_blk)
+
+            # Solve 1: (z I - H) X = B
+            if predictor is not None:
+                preds1 = [predictor.predict_x0_and_r0(z, solver_tol=float(tol)) for z in z_blk]
+                x0_val, r0_val, r0v_val = _assemble_x0_r0(preds1, [rhs] * nb, rhs_blk)
+            else:
+                preds1 = [(None, None, None)] * nb
+                x0_val, r0_val, r0v_val = None, None, None
+            x_val, res1, it1 = _head_batch_solve_jit(
+                op.matvec, rhs_blk, op.diag_h, z_vec, operands,
+                int(max_iter), tol_rt, deflation=deflation,
+                x0=x0_val, r0=r0_val, r0_valid=r0v_val,
+                resid_relative_to=resid_relative_to)
+
+            for j, idx in enumerate(blk_idx):
+                x_j = x_val[:, 3 * j:3 * (j + 1)]
+                xi_dev[idx] = project_head_response(
+                    rhs[0], _read_slice(x_j), pref=float(pref), physical_branches=physical)
+                res_dev[idx] = res1[3 * j:3 * (j + 1)]
+                it_dev[idx] = it1[3 * j:3 * (j + 1)]
+                if predictor is not None:
+                    predictor.add(z_blk[j], x_j, r_pred_ratio=preds1[j][2])
+
+            if not with_slope:
+                del x_val
+                continue
+
+            # Solve 2: (z I - H) X^(2) = X (with cur_sol border + analytic r0!)
+            x_val_live = _pad_rhs_block(nb, x_val[:, :3 * nb])
+            if predictor is not None:
+                x_parts = [x_val[:, 3 * j:3 * (j + 1)] for j in range(nb)]
+                preds2 = [
+                    predictor.predict_x0_and_r0(
+                        z_blk[j], target_rhs=x_parts[j], cur_sol=x_parts[j],
+                        solver_tol=float(tol))
+                    for j in range(nb)
+                ]
+                x0_sq, r0_sq, r0v_sq = _assemble_x0_r0(preds2, x_parts, x_val_live)
+            else:
+                x0_sq, r0_sq, r0v_sq = None, None, None
+            x_sq, res2, it2 = _head_batch_solve_jit(
+                op.matvec, x_val_live, op.diag_h, z_vec, operands,
+                int(max_iter), tol_rt, deflation=deflation,
+                x0=x0_sq, r0=r0_sq, r0_valid=r0v_sq,
+                resid_relative_to=resid_relative_to)
+
+            # Project slopes: z != 0 uses -X^(2)/(2z); z == 0 uses exact bilinear
+            # identity on physical branches (0 Solve 3!) or R(0)^3 on folded RPA.
+            zero_j = []
+            for j, idx in enumerate(blk_idx):
+                z_j = z_blk[j]
+                x_j = x_val[:, 3 * j:3 * (j + 1)]
+                xsq_j = x_sq[:, 3 * j:3 * (j + 1)]
+                res_dev[idx] = jnp.maximum(res_dev[idx], res2[3 * j:3 * (j + 1)])
+                it_dev[idx] = jnp.maximum(it_dev[idx], it2[3 * j:3 * (j + 1)])
+                if z_j == 0.0:
+                    if physical:
+                        slopes_dev[idx] = _project_head_z0_bilinear(x_j, xsq_j, pref=float(pref))
+                    else:
+                        zero_j.append((j, idx))
+                    reflected_dev[idx] = xi_dev[idx]
+                else:
+                    slopes_dev[idx] = project_head_response(
+                        rhs[0], _read_slice(-xsq_j / (2.0 * z_j)),
+                        pref=float(pref), physical_branches=physical)
+            del x_val
+
+            if zero_j:
+                # Folded-RPA z == 0 fallback: Solve 3 cubed = R(0) X^(2)
+                xsq_zeros = _pad_rhs_block(
+                    len(zero_j),
+                    jnp.concatenate([x_sq[:, 3 * j:3 * (j + 1)] for j, _ in zero_j], axis=1))
+                z_zeros = _pad_z_vec([0.0j] * len(zero_j))
+                x0_z3, r0_z3, r0v_z3 = _zero_x0_r0(xsq_zeros)
+                x_cub, res3z, it3z = _head_batch_solve_jit(
+                    op.matvec, xsq_zeros, op.diag_h, z_zeros, operands,
+                    int(max_iter), tol_rt, deflation=deflation,
+                    x0=x0_z3, r0=r0_z3, r0_valid=r0v_z3,
+                    resid_relative_to=resid_relative_to)
+                for k_i, (_j, idx) in enumerate(zero_j):
+                    xc_i = x_cub[:, 3 * k_i:3 * (k_i + 1)]
+                    slopes_dev[idx] = project_head_response(
+                        rhs[0], _read_slice(xc_i), pref=float(pref), physical_branches=physical)
+                    res_dev[idx] = jnp.maximum(res_dev[idx], res3z[3 * k_i:3 * (k_i + 1)])
+                    it_dev[idx] = jnp.maximum(it_dev[idx], it3z[3 * k_i:3 * (k_i + 1)])
+                del x_cub
+            del x_sq
+
+            # Solve 3 (reflection at -z): full solve when with_reflection=True;
+            # otherwise exact Hermiticity on Re(z)==0 + 1 live representative check on Re(z)!=0.
+            refl_needed = []
+            for j, idx in enumerate(blk_idx):
+                z_j = z_blk[j]
+                if z_j == 0.0:
+                    continue
+                if with_reflection:
+                    refl_needed.append((idx, z_j))
+                elif z_j.real == 0.0:
+                    reflected_dev[idx] = jnp.conj(xi_dev[idx].T)
+                elif idx == rep_complex_idx:
+                    refl_needed.append((idx, z_j))
+                else:
+                    reflected_dev[idx] = xi_dev[idx].T
+
+            if refl_needed:
+                nr_blk = len(refl_needed)
+                rhs_refl = _pad_rhs_block(
+                    nr_blk, jnp.tile(rhs, (1, nr_blk) + (1,) * (rhs.ndim - 2)))
+                z_refl = _pad_z_vec([-z_j for _, z_j in refl_needed])
+                x0_r, r0_r, r0v_r = _zero_x0_r0(rhs_refl)
+                x_refl, res_r, it_r = _head_batch_solve_jit(
+                    op.matvec, rhs_refl, op.diag_h, z_refl, operands,
+                    int(max_iter), tol_rt, deflation=defl_neg,
+                    x0=x0_r, r0=r0_r, r0_valid=r0v_r,
+                    resid_relative_to=resid_relative_to)
+                for k_i, (idx, _z_j) in enumerate(refl_needed):
+                    xr_i = x_refl[:, 3 * k_i:3 * (k_i + 1)]
+                    reflected_dev[idx] = project_head_response(
+                        rhs[0], _read_slice(xr_i), pref=float(pref), physical_branches=physical)
+                    res_dev[idx] = jnp.maximum(res_dev[idx], res_r[3 * k_i:3 * (k_i + 1)])
+                    it_dev[idx] = jnp.maximum(it_dev[idx], it_r[3 * k_i:3 * (k_i + 1)])
+                del x_refl
+
         xi = np.asarray(gather_to_host(jnp.stack(xi_dev, axis=0)), dtype=np.complex128)
         resids = np.asarray(gather_to_host(jnp.stack(res_dev, axis=0)), dtype=np.float64)
         iters = np.asarray(gather_to_host(jnp.stack(it_dev, axis=0)), dtype=np.int64)
@@ -538,12 +776,6 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
                   if with_slope else None)
         reflected = (np.asarray(gather_to_host(jnp.stack(reflected_dev, axis=0)), dtype=np.complex128)
                      if with_slope else None)
-    else:
-        xi = np.zeros((0, 3, 3), dtype=np.complex128)
-        resids = np.zeros((0, 3), dtype=np.float64)
-        iters = np.zeros((0, 3), dtype=np.int64)
-        slopes = np.zeros_like(xi) if with_slope else None
-        reflected = np.zeros_like(xi) if with_slope else None
 
     moments = None
     if with_moments:

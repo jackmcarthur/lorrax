@@ -524,7 +524,8 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
         return _bind_tol(hit[1], tol)
 
     @jax.jit
-    def _block(rhs, diag_h, z, operands, tol_rt, deflation=None, x0=None):
+    def _block(rhs, diag_h, z, operands, tol_rt, deflation=None, x0=None, r0=None,
+               r0_valid=None):
         # rhs: (2, nu, ...) — scan independent GMRES in batches of B over probe axis nu.
         nu = int(rhs.shape[1])
         B = max(1, min(batch_size, nu))
@@ -542,7 +543,12 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
             return jnp.moveaxis(arr.reshape((arr.shape[0], n_chunks, B) + rest), 1, 0)
 
         rhs_chunks = _chunk_axis1(rhs)
-        scan_in = (rhs_chunks, _chunk_axis1(x0)) if x0 is not None else rhs_chunks
+        if x0 is not None and r0 is not None:
+            scan_in = (rhs_chunks, _chunk_axis1(x0), _chunk_axis1(r0))
+        elif x0 is not None:
+            scan_in = (rhs_chunks, _chunk_axis1(x0))
+        else:
+            scan_in = rhs_chunks
 
         def _col_norm(arr):
             return jnp.sqrt(jnp.maximum(
@@ -551,18 +557,27 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
             ))
 
         def _solve_chunk(carry, item):
-            if x0 is not None:
+            if x0 is not None and r0 is not None:
+                rhs_b, x0_b, r0_b = item
+            elif x0 is not None:
                 rhs_b, x0_b = item
+                r0_b = None
             else:
-                rhs_b, x0_b = item, None
+                rhs_b, x0_b, r0_b = item, None, None
             x, k_used = _gmres_solve_core(
                 matvec, rhs_b, diag_h, z, operands, max_iter, tol_rt,
-                x0=x0_b, resid_relative_to=resid_relative_to,
+                x0=x0_b, r0=r0_b, r0_valid=r0_valid,
+                resid_relative_to=resid_relative_to,
                 deflation=deflation, independent_batch_axis=ba_opt)
             k_used = jnp.reshape(k_used, (B,))
-            r_true = rhs_b - _apply_shifted_matvec(matvec, x, z, operands)
             nrhs = _col_norm(rhs_b)
             safe_nrhs = jnp.where(nrhs == 0.0, jnp.asarray(1.0, dtype=nrhs.dtype), nrhs)
+            r_true = jax.lax.cond(
+                jnp.any(nrhs > 0.0),
+                lambda _: rhs_b - _apply_shifted_matvec(matvec, x, z, operands),
+                lambda _: jnp.zeros_like(rhs_b),
+                None,
+            )
             resid = jnp.where(nrhs == 0.0, jnp.asarray(0.0, dtype=nrhs.dtype),
                               _col_norm(r_true) / safe_nrhs)
 
@@ -581,9 +596,14 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
                         resid_relative_to=resid_relative_to,
                         deflation=defl_use, independent_batch_axis=ba_opt)
                     count = jnp.reshape(count, (B,))
-                    error = b - _apply_shifted_matvec(matvec, result, shift, operands)
                     norm = _col_norm(b)
                     safe_norm = jnp.where(norm == 0.0, jnp.asarray(1.0, dtype=norm.dtype), norm)
+                    error = jax.lax.cond(
+                        jnp.any(norm > 0.0),
+                        lambda _: b - _apply_shifted_matvec(matvec, result, shift, operands),
+                        lambda _: jnp.zeros_like(b),
+                        None,
+                    )
                     res = jnp.where(norm == 0.0, jnp.asarray(0.0, dtype=norm.dtype),
                                     _col_norm(error) / safe_norm)
                     return result, res, count
@@ -652,27 +672,43 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
     return _bind_tol(_block, tol)
 
 
-def _get_block_moment_actions(matvec, sh, dtype, *, retain_branches=False):
-    """Cached exact H-power actions, with one probe's matvec scratch live."""
-    key = ("moments", id(matvec), str(dtype), bool(retain_branches))
+def _get_block_moment_actions(matvec, sh, dtype, *, retain_branches=False,
+                              batch_size: int = 1):
+    """Cached exact H-power actions, batched by ``batch_size`` over probe columns."""
+    batch_size = max(1, int(batch_size))
+    key = ("moments", id(matvec), str(dtype), bool(retain_branches), batch_size)
     hit = _BLOCK_GMRES_CACHE.get(key)
     if hit is not None:
         return hit[1]
 
     @jax.jit
     def moments(rhs, operands):
-        def column(carry, rhs_col):
-            fields = _moment_response_actions(
-                lambda value: matvec(value, *operands), rhs_col[:, None],
-                retain_branches=retain_branches)
-            return carry, {name: value[:, 0] if retain_branches else value[0]
-                           for name, value in fields.items()}
+        nu = int(rhs.shape[1])
+        B = max(1, min(batch_size, nu))
+        pad = (B - (nu % B)) % B
+        n_chunks = (nu + pad) // B
+        rest = rhs.shape[2:]
+        rhs_p = (jnp.pad(rhs, ((0, 0), (0, pad)) + ((0, 0),) * (rhs.ndim - 2))
+                 if pad > 0 else rhs)
+        rhs_chunks = jnp.moveaxis(
+            rhs_p.reshape((rhs.shape[0], n_chunks, B) + rest), 1, 0)
 
-        _, fields = jax.lax.scan(column, None, jnp.moveaxis(rhs, 1, 0), unroll=1)
-        return {name: jax.lax.with_sharding_constraint(
-                    jnp.moveaxis(value, 1, 0) if retain_branches else value,
-                    sh.X_full if retain_branches else sh.X)
-                for name, value in fields.items()}
+        def chunk_step(carry, rhs_b):
+            fields = _moment_response_actions(
+                lambda value: matvec(value, *operands), rhs_b,
+                retain_branches=retain_branches)
+            return carry, {name: (jnp.moveaxis(val, 1, 0) if retain_branches else val)
+                           for name, val in fields.items()}
+
+        _, fields = jax.lax.scan(chunk_step, None, rhs_chunks, unroll=1)
+
+        def _layout(val):
+            flat = val.reshape((n_chunks * B,) + val.shape[2:])[:nu]
+            return jax.lax.with_sharding_constraint(
+                jnp.moveaxis(flat, 1, 0) if retain_branches else flat,
+                sh.X_full if retain_branches else sh.X)
+
+        return {name: _layout(val) for name, val in fields.items()}
 
     _BLOCK_GMRES_CACHE[key] = (matvec, moments)
     return moments
@@ -680,12 +716,14 @@ def _get_block_moment_actions(matvec, sh, dtype, *, retain_branches=False):
 
 def _bind_tol(block, tol):
     """Bind the runtime ``tol`` so callers keep the 4-argument call shape."""
-    def call(rhs, diag_h, z, operands, deflation=None, x0=None):
+    def call(rhs, diag_h, z, operands, deflation=None, x0=None, r0=None, r0_valid=None):
         return block(rhs, diag_h, z, operands,
-                     jnp.asarray(tol, dtype=jnp.float64), deflation, x0)
+                     jnp.asarray(tol, dtype=jnp.float64), deflation, x0, r0, r0_valid)
 
-    call.lower = lambda rhs, diag_h, z, operands, deflation=None, x0=None: block.lower(
-        rhs, diag_h, z, operands, jnp.asarray(tol, dtype=jnp.float64), deflation, x0)
+    call.lower = (lambda rhs, diag_h, z, operands, deflation=None, x0=None, r0=None,
+                  r0_valid=None: block.lower(
+                      rhs, diag_h, z, operands, jnp.asarray(tol, dtype=jnp.float64),
+                      deflation, x0, r0, r0_valid))
     return call
 
 
@@ -881,6 +919,8 @@ def apply_screening_resolvent_block(G_zeta, z, data, matvec, diag_h, gen,
                                     with_reflection: bool = True,
                                     omit_z0_cubed: bool = False,
                                     x0=None,
+                                    r0=None,
+                                    r0_valid=None,
                                     return_pair_solution: bool = False):
     """Screened-Coulomb resolvent on a block of probe columns — the ONE engine.
 
@@ -988,7 +1028,7 @@ def apply_screening_resolvent_block(G_zeta, z, data, matvec, diag_h, gen,
     # ladder_rung_slots build (bse_ring_comm).
     result = solver(rhs, diag_h, jnp.asarray(z, dtype=jnp.complex128),
                     operands_fn(data if solve_data is None else solve_data),
-                    deflation, x0)
+                    deflation, x0, r0, r0_valid)
     s_all, resids, iters = result[:3]
 
     # --- Stage 3: PROJECT (pair -> zeta), reduce-scatter to W(mu_X, nu_Y). ---

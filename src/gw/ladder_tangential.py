@@ -209,9 +209,9 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         selection = None
         if p1 > p0:
             backend = linalg_resolution({"linalg": config.backend.linalg}).eigh_backend
-            fields = 7 if p0 == 0 else 3
-            line_carry = fields*nq*(16*int(basis.n_canonical)**2//int(mesh_xy.size)
-                                   + (face_bytes if not basis.is_identity else 0))
+            # Under q_outer streaming, line selection runs after the q sweep
+            # completes with only [value, slope] restored for one sample at a time.
+            line_carry = 2*nq*face_bytes
             execution, resident, workspace = line_selection_execution(
                 [n], mesh=mesh_xy, ledger=ledger, nq=nq,
                 carry=line_carry, eigh_backend=backend)
@@ -221,96 +221,25 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
             sample_receipt["line_selection"] = dict(execution=execution,
                 samples=[p0, p1], resident_bytes_per_rank=resident,
                 workspace_bytes_per_rank=workspace)
-        moments_written = False
 
-        def accept(iz, z, value, residuals, iterations, fields):
-            nonlocal moments_written
-            _gate_solve(residuals, iterations, accuracy=state["solver"], where=f"Wc/slope z={z}")
-            # Count the backend's canonical outputs and their packed copies
-            # together; the basis conversion can allocate at a new extent.
-            has_reflected = "Wc_minus_z" in fields
-            names = (("Wc", "dWc_ds") + (("Wc_minus_z",) if has_reflected else ())
-                     + (() if moments_written else ("M0", "M1", "M2", "M3")))
-            operands = {name: array for name, array in dict(Wc=value, **fields).items() if name in names}
-            canonical_bytes = sum(int(a.size*a.dtype.itemsize)//int(mesh_xy.size)
-                                  for a in operands.values())
-            packed_bytes = len(operands)*nq*face_bytes if not basis.is_identity else 0
-            packing_temporary = max(_conversion_bytes(basis, a.shape, a.sharding.spec,
-                unpack=False, operator=True)[2] for a in operands.values())
-            ledger.live_stages = ambient
-            stage, _ = _reserve(meta, "ladder_sample", canonical_bytes+packed_bytes,
-                                packing_temporary, book=False)
-            ledger.live_stages = ambient+(stage,)
-            packed = {}
-            for name, array in operands.items():
-                packed[name] = basis.pack_operator(array)
-                # One conversion's temporary, rather than seven independent
-                # asynchronous pack programs live beside the canonical bank.
-                if not basis.is_identity:
-                    packed[name].block_until_ready()
-            del operands
-            ratios = None
-            if has_reflected:
-                if not moments_written:
-                    checks = np.asarray(jax.device_get(_first_sample_checks(mesh_xy)(
-                        packed["Wc"], packed["Wc_minus_z"],
-                        packed["M0"], packed["M1"], packed["M2"], packed["M3"])))
-                    even, ratios = float(checks[0]), [float(checks[1]), float(checks[2])]
-                else:
-                    even = float(_relative_difference(mesh_xy)(packed["Wc"], packed["Wc_minus_z"]))
-                del packed["Wc_minus_z"]
-            else:
-                even = float(fields["reflection_evenness"])
-                if not moments_written:
-                    checks = np.asarray(jax.device_get(_odd_moment_checks(mesh_xy)(
-                        packed["M0"], packed["M1"], packed["M2"], packed["M3"])))
-                    ratios = [float(checks[0]), float(checks[1])]
-            if not np.isfinite(even) or even > 2e-6:
-                raise ValueError(f"GATE ladder_tangential_evenness: Wc(z) versus Wc(-z) {even:.3e}; "
-                                 "the even-s pole model cannot represent this response")
-            sample_receipt.setdefault("evenness", []).append(dict(sample=int(iz), relative=even))
-            if ratios is not None:
-                # M0/M2 are forbidden odd powers on this measured-TRS
-                # even-s route. The backend returns them for this gate.
-                if not np.isfinite(ratios).all() or max(ratios) > 2e-6:
-                    raise ValueError(f"GATE ladder_tangential_odd_moments: ratios {ratios}; "
-                                     "do not replace the ladder moments with RPA moments")
-                del packed["M0"], packed["M2"]
-            with tangential_bank_writer(bank_io["path"], meta=meta,
-                    expected_identity=bank_io["identity"], mesh_xy=mesh_xy) as (_, current, write):
-                if ratios is not None:
-                    write(q_span=(0,nq), M1=packed["M1"], M3=packed["M3"])
-                    moment_receipt["odd_moment_ratios"] = ratios
-                    moments_written = True
-                value, slope = packed.pop("Wc"), packed.pop("dWc_ds")
-                del packed
-                if p0 <= iz < p1:
-                    from lxkit import memory
-                    live = ledger.live_stages
-                    stage, _ = _reserve(meta, "ladder_line_selection", resident,
-                                        workspace, book=False)
-                    ledger.live_stages = live+(stage,)
-                    memory.book(memory.priced(resident+selection.eigh_bytes(),
-                        "ladder line selection: admitted cut blocks and compiled eigh", increment=True),
-                        stage="bank.line_select")
-                    pair = [value, slope]
-                    del value, slope
-                    lines = selection.select(iz, pair)
-                    from runtime.aot_memory import compiled_new_bytes
-                    from .response_bank import _compiled
-                    memory.book(memory.priced(sum(compiled_new_bytes(_compiled(selection.to_face, args))
-                        for _, _, args in selection.panel_fields(lines)),
-                        "ladder line panels: compiled at their fields", increment=True),
-                        stage="bank.line_panels")
-                    write(q_span=(0,nq), line=selection.panels(iz, lines))
-                    del lines
-                    ledger.live_stages = live
-                else:
-                    write(q_span=(0,nq), sample_span=(iz,iz+1),
-                          Wc=value[:,None], dWc_ds=slope[:,None])
-                sample_receipt["batches"].append(dict(sample=int(iz),
-                    max_residual=float(np.max(residuals)), max_iterations=int(np.max(iterations))))
-            ledger.live_stages = ambient
+        from common.collectives import (
+            allocate_q_host_spill, restore_q_host_spill, write_q_host_slice,
+        )
+        nz = int(len(points))
+        sh_qface = NamedSharding(mesh_xy, P(None, "x", "y"))
+        sh_qsface = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        line_spills_w = {
+            iz: allocate_q_host_spill((nq, n, n), jnp.complex128, sh_qface)
+            for iz in range(p0, p1)
+        }
+        line_spills_s = {
+            iz: allocate_q_host_spill((nq, n, n), jnp.complex128, sh_qface)
+            for iz in range(p0, p1)
+        }
+        max_even_by_z = np.zeros((nz,), dtype=np.float64)
+        max_res_by_z = np.zeros((nz,), dtype=np.float64)
+        max_it_by_z = np.zeros((nz,), dtype=np.int64)
+        worst_odd_ratios = np.zeros((2,), dtype=np.float64)
 
         from runtime.padding import padded_axis
         from .gw_config import HeadCorrection
@@ -318,9 +247,12 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         chunk = (padded_axis(requested, mesh_xy, name="ladder probe chunk",
                              spec=P("y"), axis=0).carrier if requested else None)
         need_head = (config.head.correction is HeadCorrection.FULL)
+
+        # Load/assemble the single resident W_R BEFORE opening the collective
+        # bank writer so zero other HDF5 handles open during the bank transaction.
+        from bse.bse_gmres import ensure_W_R
         if live_state is not None:
             import dataclasses as _dc
-            from bse.bse_gmres import ensure_W_R
             from bse.bse_loading import build_live_ladder_bse_data
             from common import collectives as _coll
             prepared = state["prepared"]
@@ -331,7 +263,7 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
             else:
                 w0_vals = None
                 w0_src = w0_wedge
-            live_data = build_live_ladder_bse_data(
+            bse_data = build_live_ladder_bse_data(
                 wfns, V_q, w0_src, meta=meta, mesh_xy=mesh_xy,
                 whead_rpa_0=prepared["whead_rpa_0"],
                 cell_volume=float(meta.cell_volume),
@@ -340,49 +272,148 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
             if w0_vals is not None and isinstance(w0_vals, jax.Array) and not w0_vals.is_deleted():
                 w0_vals.delete()
             del w0_vals, w0_src
-            # Convert W_q -> W_R once (donating W_q) and spill the retained RPA
-            # static wedge to host RAM so only ONE W_R stays resident in GPU HBM.
-            ensure_W_R(live_data, True, mesh_xy, consume_W_q=True)
+            ensure_W_R(bse_data, True, mesh_xy, consume_W_q=True)
             if isinstance(w0_wedge.values, jax.Array) and not _coll.is_host_spill(w0_wedge.values):
                 prepared["W0_rpa_wedge"] = _dc.replace(
                     w0_wedge, values=_coll.ensure_q_host_spill(w0_wedge.values, consume=True))
+        else:
+            from bse.bse_io import load_bse_data_from_restart_sharded
+            from bse.w_ladder import require_rpa_rung
+            require_rpa_rung(str(tensors_filename))
+            bse_data = load_bse_data_from_restart_sharded(
+                str(tensors_filename), n_val=None, n_cond=None, mesh_xy=mesh_xy,
+                input_file=config.input_file, inject_head=False, inject_w_head=True,
+                q0_head="diagonal", load_v_full=False, load_v_qirr=True,
+                native_grid_only=True, need_W=True, hoist_m=False,
+                exchange_channel="singlet", w_series="w_rpa")
+            ensure_W_R(bse_data, True, mesh_xy, consume_W_q=True)
+
+        # ONE collective tangential_bank_writer transaction covers all nq dense
+        # writes, moments, and post-sweep line-panel commits (eliminating nq
+        # repeated Lustre/DVS MPI-IO open/close & metadata flush cycles).
+        with tangential_bank_writer(bank_io["path"], meta=meta,
+                expected_identity=bank_io["identity"], mesh_xy=mesh_xy) as (_, _cur, write):
+            def accept_q(iq, _q, wc_q, residuals_q, iterations_q, fields_q):
+                for iz in range(nz):
+                    _gate_solve(residuals_q[iz], iterations_q[iz],
+                                accuracy=state["solver"], where=f"Wc/slope q={iq} z={points[iz]}")
+                    max_res_by_z[iz] = max(max_res_by_z[iz], float(np.max(residuals_q[iz])))
+                    max_it_by_z[iz] = max(max_it_by_z[iz], int(np.max(iterations_q[iz])))
+                evens_q = np.asarray(fields_q["reflection_evenness"], dtype=np.float64)
+                for iz in range(nz):
+                    even_iz = float(evens_q[iz])
+                    if not np.isfinite(even_iz) or even_iz > 2e-6:
+                        raise ValueError(
+                            f"GATE ladder_tangential_evenness: q={iq} sample={iz} "
+                            f"Wc(z) versus Wc(-z) {even_iz:.3e}; "
+                            "the even-s pole model cannot represent this response")
+                    max_even_by_z[iz] = max(max_even_by_z[iz], even_iz)
+
+                # Reserve packing temporary for this q's (Wc, dWc_ds) and moments.
+                m_raw = {
+                    name: jax.lax.with_sharding_constraint(fields_q[name][None], sh_qface)
+                    for name in ("M0", "M1", "M2", "M3")
+                }
+                ds_q = fields_q["dWc_ds"]
+                all_ops = (wc_q, ds_q, *m_raw.values())
+                canonical_bytes = sum(int(a.size * a.dtype.itemsize) // int(mesh_xy.size) for a in all_ops)
+                packed_bytes = (2 * nz + 4) * face_bytes if not basis.is_identity else 0
+                packing_temporary = max(
+                    _conversion_bytes(basis, a.shape, a.sharding.spec, unpack=False, operator=True)[2]
+                    for a in all_ops
+                )
+                ledger.live_stages = ambient
+                stage, _ = _reserve(meta, "ladder_sample", canonical_bytes + packed_bytes,
+                                    packing_temporary, book=False)
+                ledger.live_stages = ambient + (stage,)
+
+                m_packed = {}
+                for name, arr in m_raw.items():
+                    m_packed[name] = basis.pack_operator(arr)
+                    if not basis.is_identity:
+                        m_packed[name].block_until_ready()
+                del m_raw
+                from common.collectives import gather_to_host as _gather_to_host
+                ratios_q = np.asarray(_gather_to_host(_odd_moment_checks(mesh_xy)(
+                    m_packed["M0"], m_packed["M1"], m_packed["M2"], m_packed["M3"])), dtype=np.float64)
+                if not np.isfinite(ratios_q).all() or float(np.max(ratios_q)) > 2e-6:
+                    raise ValueError(f"GATE ladder_tangential_odd_moments: q={iq} ratios {ratios_q.tolist()}; "
+                                     "do not replace the ladder moments with RPA moments")
+                worst_odd_ratios[:] = np.maximum(worst_odd_ratios, ratios_q)
+                del m_packed["M0"], m_packed["M2"]
+
+                wc_p = basis.pack_operator(wc_q)
+                if not basis.is_identity:
+                    wc_p.block_until_ready()
+                del wc_q
+                ds_p = basis.pack_operator(ds_q)
+                if not basis.is_identity:
+                    ds_p.block_until_ready()
+                del ds_q
+
+                # Spill line-panel samples [p0, p1) to host RAM so GPU HBM holds
+                # zero cross-q line state while preserving exact multi-q column width.
+                for iz in range(p0, p1):
+                    write_q_host_slice(line_spills_w[iz], iq, wc_p[iz:iz + 1], delete=True)
+                    write_q_host_slice(line_spills_s[iz], iq, ds_p[iz:iz + 1], delete=True)
+
+                write(q_span=(iq, iq + 1), M1=m_packed["M1"], M3=m_packed["M3"])
+                del m_packed
+                dense_spans = ((0, p0), (p1, nz)) if p1 > p0 else ((0, nz),)
+                for s0, s1 in dense_spans:
+                    if s1 <= s0:
+                        continue
+                    w_sub = jax.lax.with_sharding_constraint(wc_p[s0:s1][None], sh_qsface)
+                    d_sub = jax.lax.with_sharding_constraint(ds_p[s0:s1][None], sh_qsface)
+                    write(q_span=(iq, iq + 1), sample_span=(s0, s1), Wc=w_sub, dWc_ds=d_sub)
+                del wc_p, ds_p
+                ledger.live_stages = ambient
+
             wedge = compute_wc_qwedge(None, points, mesh_xy,
                 input_file=config.input_file, include_w=True,
                 gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
                 probe_chunk=chunk, with_slope=True, with_moments=True,
-                with_reflection=False, on_z=accept,
-                live_data=live_data, live_sym=sym)
+                with_reflection=False, on_q=accept_q,
+                live_data=bse_data, live_sym=sym)
             if need_head:
                 # Share the single resident W_R with head() instead of rebuilding it.
-                state["shared_head_data"] = live_data
+                state["shared_head_data"] = bse_data
             else:
-                del live_data
-        else:
-            if need_head:
-                from bse.bse_gmres import ensure_W_R
-                from bse.bse_io import load_bse_data_from_restart_sharded
-                from bse.w_ladder import require_rpa_rung
-                require_rpa_rung(str(tensors_filename))
-                restart_data = load_bse_data_from_restart_sharded(
-                    str(tensors_filename), n_val=None, n_cond=None, mesh_xy=mesh_xy,
-                    input_file=config.input_file, inject_head=False, inject_w_head=True,
-                    q0_head="diagonal", load_v_full=False, load_v_qirr=True,
-                    native_grid_only=True, need_W=True, hoist_m=False,
-                    exchange_channel="singlet", w_series="w_rpa")
-                ensure_W_R(restart_data, True, mesh_xy, consume_W_q=True)
-                wedge = compute_wc_qwedge(None, points, mesh_xy,
-                    input_file=config.input_file, include_w=True,
-                    gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
-                    probe_chunk=chunk, with_slope=True, with_moments=True,
-                    with_reflection=False, on_z=accept,
-                    live_data=restart_data, live_sym=sym)
-                state["shared_head_data"] = restart_data
-            else:
-                wedge = compute_wc_qwedge(str(tensors_filename), points, mesh_xy,
-                    input_file=config.input_file, include_w=True,
-                    gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
-                    probe_chunk=chunk, with_slope=True, with_moments=True,
-                    with_reflection=False, on_z=accept)
+                del bse_data
+
+            # Complete line-panel selection across all nq parents from host spill.
+            if p1 > p0:
+                from lxkit import memory
+                from runtime.aot_memory import compiled_new_bytes
+                from .response_bank import _compiled
+                for iz in range(p0, p1):
+                    value = restore_q_host_spill(line_spills_w.pop(iz), consume=True)
+                    slope = restore_q_host_spill(line_spills_s.pop(iz), consume=True)
+                    ledger.live_stages = ambient
+                    stage, _ = _reserve(meta, "ladder_line_selection", resident,
+                                        workspace, book=False)
+                    ledger.live_stages = ambient + (stage,)
+                    memory.book(memory.priced(resident + selection.eigh_bytes(),
+                        "ladder line selection: admitted cut blocks and compiled eigh", increment=True),
+                        stage="bank.line_select")
+                    pair = [value, slope]
+                    del value, slope
+                    lines = selection.select(iz, pair)
+                    memory.book(memory.priced(sum(compiled_new_bytes(_compiled(selection.to_face, args))
+                        for _, _, args in selection.panel_fields(lines)),
+                        "ladder line panels: compiled at their fields", increment=True),
+                        stage="bank.line_panels")
+                    write(q_span=(0, nq), line=selection.panels(iz, lines))
+                    del lines
+                    ledger.live_stages = ambient
+
+        moment_receipt["odd_moment_ratios"] = [float(worst_odd_ratios[0]), float(worst_odd_ratios[1])]
+        sample_receipt["evenness"] = [dict(sample=int(iz), relative=float(max_even_by_z[iz]))
+                                      for iz in range(nz)]
+        sample_receipt["batches"] = [dict(sample=int(iz),
+                                          max_residual=float(max_res_by_z[iz]),
+                                          max_iterations=int(max_it_by_z[iz]))
+                                     for iz in range(nz)]
         _assert_wedge_matches_run(wedge, sym)
         current = validate_tangential_bank(bank_io["path"], expected_identity=bank_io["identity"],
                                            mesh_xy=mesh_xy, require_complete=True)

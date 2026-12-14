@@ -328,12 +328,19 @@ def _chunked_trial_apply(
         n_live_x=(4 if dual_out else 2),
     )
     if n_chunks == 1:
-        X_full = _gather_trial_block(X)
         if dual_out:
-            Xb_full = jnp.conj(X_full) if Yc is None else _gather_trial_block(Yc)
+            if Yc is None:
+                X_full = _gather_trial_block(X)
+                Xb_full = jnp.conj(X_full)
+            else:
+                # Stack [X, Yc] -> ONE 2-collective gather instead of two separate 2-collective gathers.
+                XY_full = _gather_trial_block(jnp.concatenate([X, Yc], axis=0))
+                X_full, Xb_full = XY_full[:n_trials], XY_full[n_trials:]
             wr, wa = body_fn(X_full, Xb_full, sc)
-            return (_scatter_trial_block(wr, mesh_xy),
-                    _scatter_trial_block(wa, mesh_xy))
+            # Stack [wr, wa] -> ONE 2-collective reduce-scatter instead of two separate 2-collective scatters.
+            w_scat = _scatter_trial_block(jnp.concatenate([wr, wa], axis=0), mesh_xy)
+            return w_scat[:n_trials], w_scat[n_trials:]
+        X_full = _gather_trial_block(X)
         if sc is None:
             return _scatter_trial_block(body_fn(X_full, None, None), mesh_xy)
         Xb_full = jnp.conj(X_full) if Yc is None else _gather_trial_block(Yc)
@@ -344,15 +351,18 @@ def _chunked_trial_apply(
             out_r, out_a = acc
             b0 = jnp.minimum(c_idx * jnp.int32(bt_chunk), jnp.int32(n_trials - bt_chunk))
             X_c = lax.dynamic_slice_in_dim(X, b0, bt_chunk, axis=0)
-            X_full_c = _gather_trial_block(X_c)
             sc_c = None if sc is None else lax.dynamic_slice_in_dim(sc, b0, bt_chunk, axis=0)
-            Xb_full_c = (
-                jnp.conj(X_full_c) if Yc is None
-                else _gather_trial_block(lax.dynamic_slice_in_dim(Yc, b0, bt_chunk, axis=0))
-            )
+            if Yc is None:
+                X_full_c = _gather_trial_block(X_c)
+                Xb_full_c = jnp.conj(X_full_c)
+            else:
+                Yc_c = lax.dynamic_slice_in_dim(Yc, b0, bt_chunk, axis=0)
+                XY_c = _gather_trial_block(jnp.concatenate([X_c, Yc_c], axis=0))
+                X_full_c, Xb_full_c = XY_c[:bt_chunk], XY_c[bt_chunk:]
             wr_c, wa_c = body_fn(X_full_c, Xb_full_c, sc_c)
-            out_r = lax.dynamic_update_slice_in_dim(out_r, _scatter_trial_block(wr_c, mesh_xy), b0, axis=0)
-            out_a = lax.dynamic_update_slice_in_dim(out_a, _scatter_trial_block(wa_c, mesh_xy), b0, axis=0)
+            w_scat_c = _scatter_trial_block(jnp.concatenate([wr_c, wa_c], axis=0), mesh_xy)
+            out_r = lax.dynamic_update_slice_in_dim(out_r, w_scat_c[:bt_chunk], b0, axis=0)
+            out_a = lax.dynamic_update_slice_in_dim(out_a, w_scat_c[bt_chunk:], b0, axis=0)
             return (out_r, out_a), None
 
         z0 = _rank_partial(jnp.zeros_like(X))
@@ -950,7 +960,7 @@ def _xla_trial_batch_plan(
     if t_1 <= tb // 2 and (t_1 + ra_1) <= tb:
         bt_cap = min(
             nt,
-            3,
+            8 if dual_decode else 3,
             (5 * tb // 4) // max(1, t_1),
             (5 * tb // 2) // max(1, t_1 + ra_1),
         )
@@ -1137,6 +1147,9 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                 W_ij = W_ij.astype(out_dtype)
             return W_ij
 
+        # Hoist whole-tile W_R transpose/upcast above the trial scan when nm*nn == 1.
+        W_0_hoisted = _prep_w_ij(W_R) if (nm * nn == 1) else None
+
         def _kconv_ktmbs(T_batch, W_ij):
             # T_batch: (nk, ns, bm, bt_cur, ns, bn) -> Mode 2 (nk, ns, bm, bt_cur*ns, bn)
             bt_cur = int(T_batch.shape[3])
@@ -1159,7 +1172,7 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
             if nm * nn == 1:
                 pc0, pv0 = mu[0], nu[0]
-                W_0 = _prep_w_ij(W_R)
+                W_0 = W_0_hoisted
                 R_a = jnp.einsum("kcbv,kvsN->kcbsN", X_kcbv, jnp.conj(pv0))
                 S_part = None
                 if v_encode_ctx is not None:
@@ -1312,7 +1325,7 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
             if nm * nn == 1:
                 pv0 = nu[0]
-                W_0 = _prep_w_ij(W_R)
+                W_0 = W_0_hoisted
                 R_a = jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(pv0), xs_batch[0])
                 R_b = jnp.einsum("kcsN,bcvk->bkvsN", jnp.conj(nu[1]), xs_batch[1]) if coupling else None
                 S_part = None
