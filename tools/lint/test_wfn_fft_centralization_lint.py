@@ -63,8 +63,6 @@ _RULE1_LEGACY_RATCHET: dict[str, int] = {
     "src/file_io/qe_save_reader.py": 2,
     "src/isdf/zeta_mubatch.py": 1,       # 2D adjoint plane FFT (in_gather= call is exempted)
     "src/psp/run_sternheimer.py": 4,
-    # Temporary entries — burn to 0 after Wave 29H H5 merges:
-    "src/common/psi_G_store.py": 1,      # Wave 29G Lane 3 direct LocalFourierPlan -> H5 migrates to SphereBoxPlan
 }
 
 #: Exact monotonic ratchet for Rule 2 (complex .at[...].add/.set G-to-box scatter).
@@ -77,9 +75,6 @@ _RULE2_LEGACY_RATCHET: dict[str, int] = {
 _RULE3_LEGACY_RATCHET: dict[str, int] = {
     # Small-n_pw (< FACE_GRID_MIN_PW) exact reference eval/pullback in refine_face.py (large n_pw uses streamed NUFFT):
     "src/centroid/refine_face.py": 2,
-    # Temporary entries — burn to 0 after Wave 29H H5 merges:
-    "src/common/psi_G_store.py": 2,
-    "src/isdf/zeta_mubatch.py": 2,
 }
 
 #: Non-wavefunction-sphere legacy reference retained solely for unit tests.

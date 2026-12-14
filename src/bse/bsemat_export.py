@@ -1382,7 +1382,32 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
         sym = wfn.symmetry()
         wfn_fft_grid = tuple(int(x) for x in wfn.fft_grid)
         bvec = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
+        try:
+            from common.parallel_transport import wfn_fingerprint as _bm_wfn_fp
+            wfn_fp_live = str(_bm_wfn_fp(wfn))
+        except Exception:
+            wfn_fp_live = ""
     header = read_metadata(restart)
+    # P0-16a: Validate restart bundle's stamped coulomb_policy (not just deck params!).
+    _r_cp = header.get("coulomb_policy")
+    if isinstance(_r_cp, dict):
+        if _r_cp.get("sys_dim") and str(_r_cp["sys_dim"]).strip() != str(sys_dim):
+            raise ValueError(
+                f"GATE bsemat_coulomb_policy: {restart} has sys_dim={_r_cp['sys_dim']!r} "
+                f"but deck specifies sys_dim={sys_dim}; regenerate matching restart."
+            )
+        if sys_dim == 3 and str(_r_cp.get("mc_average_vcoul_body", "")).strip().lower() in ("true", "1", "yes"):
+            raise ValueError(
+                f"GATE bsemat_point_head: {restart} was built with mc_average_vcoul_body=true "
+                "which puts a cell average in V's head slot; regenerate with mc_average_vcoul_body = false."
+            )
+        if params.get("use_bgw_vcoul") is not None and _r_cp.get("use_bgw_vcoul"):
+            _db = str(params["use_bgw_vcoul"]).strip().lower() in ("true", "1", "yes")
+            _fb = str(_r_cp["use_bgw_vcoul"]).strip().lower() in ("true", "1", "yes")
+            if _db != _fb:
+                raise ValueError(
+                    f"GATE bsemat_coulomb_policy: {restart} has use_bgw_vcoul={_fb} vs deck {_db}."
+                )
     # The deck's centroid rows on their lattice (the FFT grid for box cells):
     # the ζ columns are read on it and the gauge map samples the file there.
     centroids_path = (params["centroids_file"] if os.path.isabs(params["centroids_file"])
@@ -1449,6 +1474,21 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     if bgw_eps:
         with open_h5_settled(bgw_eps, "r") as e:
             q_wedge = np.asarray(e["eps_header/qpoints/qpts"][()], dtype=np.float64)
+            # P0-16a: Verify bgw_eps crystal/kgrid header matches WFN_co when present.
+            if "mf_header/crystal/bdot" in e:
+                _e_bdot = np.asarray(e["mf_header/crystal/bdot"][()], dtype=np.float64)
+                if not np.allclose(_e_bdot, np.asarray(bdot, dtype=np.float64), rtol=1e-5, atol=1e-5):
+                    raise ValueError(
+                        f"GATE bsemat_bgw_eps_provenance: {bgw_eps} reciprocal metric bdot "
+                        f"disagrees with {wfn_co}; point --bgw-eps at the matching epsmat.h5."
+                    )
+            if "mf_header/kpoints/kgrid" in e:
+                _e_kg = tuple(int(x) for x in np.asarray(e["mf_header/kpoints/kgrid"][()]).reshape(-1)[:3])
+                if _e_kg != tuple(int(x) for x in grid):
+                    raise ValueError(
+                        f"GATE bsemat_bgw_eps_provenance: {bgw_eps} kgrid={_e_kg} disagrees "
+                        f"with bundle kgrid={tuple(int(x) for x in grid)}."
+                    )
         q_src = f"BerkeleyGW eps q list ({bgw_eps})"
     else:
         # The restart wedge may use authenticated antiunitary operations that
@@ -1476,6 +1516,29 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     key_pair = np.array([[key_of[(int(iq_pair[i, j]), tuple(int(v) for v in np.rint(
         K[i, j] - q_full_L[iq_pair[i, j]]).astype(np.int64)))] for j in range(nk)] for i in range(nk)])
     zeta_path = os.path.join(os.path.dirname(restart), "zeta_q.h5")
+    # P0-16a: Authenticate sibling zeta_q.h5 centroids MD5 & WFN fingerprint before reading head columns.
+    from file_io.isdf_header import read_isdf_header as _read_bm_zhdr
+    from file_io.wfn_basis import centroid_table_md5 as _bm_cent_md5
+    _bm_zhdr = _read_bm_zhdr(zeta_path, centroid_lattice=zeta_lattice)
+    _z_c_md5 = _bm_cent_md5(np.asarray(_bm_zhdr.r_mu_fft_idx, dtype=np.int32), cent_lattice, wfn_fft_grid)
+    _d_c_md5 = _bm_cent_md5(cent_rows, cent_lattice, wfn_fft_grid)
+    if _z_c_md5 != _d_c_md5:
+        raise ValueError(
+            f"GATE bsemat_zeta_provenance: {zeta_path} centroids md5={_z_c_md5!r} "
+            f"disagrees with deck centroids_file {centroids_path!r} md5={_d_c_md5!r}."
+        )
+    if wfn_fp_live and getattr(_bm_zhdr, "fit_provenance", None):
+        import json as _bm_json
+        try:
+            _bm_zp = _bm_json.loads(str(_bm_zhdr.fit_provenance))
+            _bm_zfp = _bm_zp.get("wfn_fingerprint") if isinstance(_bm_zp, dict) else None
+        except Exception:
+            _bm_zfp = None
+        if _bm_zfp and str(_bm_zfp) != wfn_fp_live:
+            raise ValueError(
+                f"GATE bsemat_zeta_provenance: {zeta_path} wfn_fingerprint={_bm_zfp!r} "
+                f"disagrees with deck WFN fingerprint {wfn_fp_live!r}."
+            )
     z_keys, _, omega, parent_cols = head_columns(
         keys, zeta_path=zeta_path, zeta_lattice=zeta_lattice,
         tables=tables, sym=sym, grid=grid, n_rmu=n_rmu,

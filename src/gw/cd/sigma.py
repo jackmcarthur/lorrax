@@ -2334,8 +2334,37 @@ def compute_sigma_c_cd_omega_grid(
             raise ValueError("GATE cd_checkpoint: cd_checkpoint got: a mode with no run directory; want: a deck run")
         # Everything the accumulators depend on: the inputs below and the accumulator code digest
         # (cd_checkpoint_identity), not the repository commit, which rides in the record's host.
+        from file_io.tagged_arrays import _array_sha256, coulomb_policy_digest
+        _cd_wfn_fp = ""
+        _cd_basis_rcpt = getattr(wfns, "basis_receipt", None)
+        if _cd_basis_rcpt is not None:
+            _cd_wfn_fp = str(getattr(_cd_basis_rcpt, "wfn_fingerprint", "") or "")
+        _cd_cent_md5 = ""
+        if _cd_basis_rcpt is not None:
+            _cd_cent_md5 = str(getattr(_cd_basis_rcpt, "centroid_table_md5", "") or "")
+        elif getattr(meta, "mu_basis", None) is not None and getattr(meta.mu_basis, "canonical_indices", None) is not None:
+            from file_io.wfn_basis import centroid_table_md5 as _cd_c_md5
+            _cd_cent_md5 = _cd_c_md5(
+                meta.mu_basis.canonical_indices, meta.mu_basis.lattice, meta.fft_grid)
+        _cd_vq_sha = ""
+        try:
+            from gw.response_bank import operator_digest as _cd_op_dig
+            _cd_vq_sha = str(_cd_op_dig(h_irr, mesh_xy) or "")
+        except Exception:
+            _cd_vq_sha = ""
+        _cd_coul = coulomb_policy_digest(config, meta, v_q_sha256=_cd_vq_sha)
+        _cd_occ_sha = _array_sha256(np.asarray(f_cd, dtype=np.float64))
+        _cd_enk_sha = _array_sha256(np.asarray(energy, dtype=np.float64))
         identity = cd_checkpoint_identity(
             deck_sha256=cd_deck_digest(getattr(config, "input_file", "") or ""),
+            wfn_fingerprint=_cd_wfn_fp,
+            centroids_md5=_cd_cent_md5,
+            coulomb_policy_digest=_cd_coul["digest"],
+            sys_dim=_cd_coul["policy"].get("sys_dim", ""),
+            nspinor=int(ns),
+            kgrid=[int(v) for v in grid],
+            occupations_sha256=_cd_occ_sha,
+            energies_sha256=_cd_enk_sha,
             recipe=CD_RECIPE, chi0=CD_RECIPE.get("chi0"),
             chi0_rule_tolerance=float(cd_handle.get("chi0_rule_tolerance", CD_CHI0_RULE_TOLERANCE)),
             chi0_rule_capacity=cd_handle.get("chi0_rule_capacity"), chi0_rule_nodes=chi_rule.get("rule_nodes"),

@@ -136,12 +136,87 @@ def make_mpa_plan_from_fit(config, fit_path, *, mesh_xy, material_class):
     return plan
 
 
+def _mpa_expected_artifact_identity(
+    *,
+    wfn,
+    config,
+    meta,
+    material_class: str,
+    occupation_state=None,
+    v_q_sha256: str | None = None,
+    head_model: str = "",
+) -> dict:
+    """Build canonical 7-section ArtifactIdentity for an MPA fit store (closes P0-5)."""
+    from file_io.tagged_arrays import build_artifact_identity
+    occ_extra = {
+        "material_class": str(material_class or ""),
+        "mu_ry": (float(occupation_state.mu_ry) if occupation_state is not None else None),
+        "occupation_sha256": (str(occupation_state.occ_hash) if occupation_state is not None else ""),
+    }
+    if occupation_state is not None:
+        if getattr(occupation_state, "smearing_family", None) is not None:
+            occ_extra["occ_smearing_family"] = str(occupation_state.smearing_family)
+        if getattr(occupation_state, "smearing_width_ry", None) is not None:
+            occ_extra["occ_smearing_width_ry"] = str(float(occupation_state.smearing_width_ry))
+    b4_chi_val = getattr(meta, "b_id_4_chi", None)
+    if b4_chi_val is None:
+        b4_chi_val = getattr(meta, "b_id_4_user", None)
+    extras = {
+        "coulomb": ({"v_q_sha256": str(v_q_sha256)} if v_q_sha256 else {}),
+        "head": {"head_model": str(head_model or "")},
+        "occupations": occ_extra,
+        "window": {"b4_chi": (int(b4_chi_val) if b4_chi_val is not None else None)},
+    }
+    return build_artifact_identity(
+        wfn=wfn,
+        cfg=config,
+        meta=meta,
+        sections=("wfn", "basis", "coulomb", "screening", "head", "occupations", "window"),
+        extras=extras,
+    )
+
+
+def _check_mpa_head_correction_compat(fit_path: str, config) -> None:
+    """Ensure stored MPA head model agrees with ``config.head.correction``."""
+    corr = str(getattr(getattr(config.head, "correction", "off"), "value",
+                       getattr(config.head, "correction", "off"))).strip().lower()
+    stored_model = None
+    try:
+        from file_io.commit_state import open_h5_settled
+        with open_h5_settled(fit_path, "r") as h5:
+            if "head" in h5 and "model" in h5["head"].attrs:
+                raw = h5["head"].attrs["model"]
+                stored_model = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    except Exception:
+        stored_model = None
+    if not stored_model:
+        return
+    is_off_store = (stored_model == "head_off_zero")
+    if corr == "off" and not is_off_store:
+        raise ValueError(
+            f"GATE mpa_head_correction_mismatch: {fit_path} stores head model "
+            f"{stored_model!r} but this run sets head_correction='off'; regenerate MPA fit.")
+    if corr != "off" and is_off_store:
+        raise ValueError(
+            f"GATE mpa_head_correction_mismatch: {fit_path} stores head_off_zero "
+            f"but this run sets head_correction={corr!r}; regenerate MPA fit.")
+    if corr == "dft_direct" and not stored_model.startswith("dft_direct"):
+        raise ValueError(
+            f"GATE mpa_head_correction_mismatch: {fit_path} stores head model "
+            f"{stored_model!r} but this run sets head_correction='dft_direct'; regenerate MPA fit.")
+    if corr == "full" and stored_model.startswith("dft_direct"):
+        raise ValueError(
+            f"GATE mpa_head_correction_mismatch: {fit_path} stores dft_direct head model "
+            f"{stored_model!r} but this run sets head_correction='full'; regenerate MPA fit.")
+
+
 def validate_reused_mpa_fit(
     fit_path, *, config, live_plan, sym, centroid_indices, meta, mesh_xy, wfn,
     wfn_fingerprint_binding=None,
     charge_zeta_identity=None,
     charge_zeta_source_path=None,
-    occupation_state, material_class, print_fn=print,
+    occupation_state, material_class, v_q_sha256: str | None = None,
+    print_fn=print,
 ):
     """Certify an explicit read-only one-shot MPA fit against this run.
 
@@ -226,7 +301,49 @@ def validate_reused_mpa_fit(
             "  MPA screening reuse: stored frequency ceiling conservatively "
             f"covers live logical span ({stored_ceiling:.9g} >= "
             f"{live_ceiling:.9g} Ry).")
-    if material_class == "metal":
+    _check_mpa_head_correction_compat(path, config)
+    from file_io.commit_state import open_h5_settled as _open_mpa_h5
+    from file_io.tagged_arrays import (
+        allow_legacy_unstamped,
+        read_artifact_identity,
+        verify_artifact_identity,
+    )
+    with _open_mpa_h5(path, "r") as _mpa_h5:
+        _stored_mpa_art = read_artifact_identity(_mpa_h5)
+    _expected_mpa_art = _mpa_expected_artifact_identity(
+        wfn=wfn, config=config, meta=meta,
+        material_class=material_class,
+        occupation_state=occupation_state,
+        v_q_sha256=v_q_sha256,
+    )
+    _ignore_head = ("dipole_sha256", "dipole_operator_sig", "head_dense_sha256",
+                    "head_model", "omega_p_sha256", "b_p_sha256")
+    _ignore_coulomb = () if v_q_sha256 else ("v_q_sha256", "digest")
+    _ignore_window = ("b0", "b1", "b2", "b3", "b4", "b4_sigma", "n_q_irr", "q_irr_sha256")
+    verify_artifact_identity(
+        _stored_mpa_art,
+        _expected_mpa_art,
+        required_sections=("wfn", "basis", "coulomb", "screening", "head", "occupations", "window"),
+        ignore_keys={
+            "head": _ignore_head,
+            "coulomb": _ignore_coulomb,
+            "window": _ignore_window,
+            "screening": ("w_series", "recipe_hash", "w0_lr_n_z", "compute_mode"),
+            "basis": ("centroids_charge_md5", "centroids_transverse_md5",
+                      "n_rmu_transverse", "charge_representation", "zeta_nband"),
+        },
+        allow_legacy=allow_legacy_unstamped(config),
+        gate_name="mpa_fit_reuse_provenance",
+        artifact_path=path,
+    )
+    _broadened_occ = bool(
+        float(getattr(getattr(config, "screening", None), "occ_broadening_ev", 0.0) or 0.0) > 0.0
+        or getattr(config, "occ_smearing_width_ry", None) is not None
+    )
+    _stored_occ_stamps = mpa_store.read_occupation_stamps(path)
+    if occupation_state is not None and (
+        material_class == "metal" or _broadened_occ or _stored_occ_stamps is not None
+    ):
         # Stores written before occupation digests were logicalized included
         # the producer square mesh's zero-band pad. Reproduce only those exact
         # legacy encodings from the live table; no nonzero occupation can be
@@ -237,6 +354,14 @@ def validate_reused_mpa_fit(
         occupation_match = mpa_store.assert_occupation_stamps(
             path, occupation_state, where="mpa_fit_reuse_file",
             compatible_occ_hashes=compatible_hashes)
+        if _stored_occ_stamps is not None and "mu_ry" in _stored_occ_stamps:
+            _stored_mu = float(_stored_occ_stamps["mu_ry"])
+            _live_mu = float(occupation_state.mu_ry)
+            if abs(_stored_mu - _live_mu) > 1.0e-6:
+                raise ValueError(
+                    f"GATE mpa_occupation_mu_mismatch: mpa_fit_reuse_file {path} "
+                    f"has mu_ry={_stored_mu:.9g} vs running mu_ry={_live_mu:.9g}; "
+                    "regenerate the fit store.")
         if occupation_match == "legacy_zero_pad":
             log.debug(
                 "  MPA screening reuse: occupation provenance matched an "
@@ -1445,6 +1570,16 @@ def build_mpa_fit(
     # republishes the tiny head before reaching this stamp.
     from common.collectives import process_rank
     if process_rank() == 0:
+        from file_io.commit_state import open_h5_settled as _open_mpa_settled
+        from file_io.tagged_arrays import write_artifact_identity as _write_mpa_art
+        _mpa_art = _mpa_expected_artifact_identity(
+            wfn=wfn, config=config, meta=meta,
+            material_class=material_class,
+            occupation_state=occupation_state,
+            head_model=head_model,
+        )
+        with _open_mpa_settled(fit_path, "a") as _h5_mpa_out:
+            _write_mpa_art(_h5_mpa_out, _mpa_art)
         mpa_store.finalize_fit_store(
             fit_path, certification=report["certification"],
             require_head=True)

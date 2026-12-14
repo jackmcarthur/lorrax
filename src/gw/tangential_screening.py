@@ -134,6 +134,10 @@ def _authenticated_constructor_resume(root, identity, recipe, *, photon=False, c
         if (bank_receipt.get('stage') != 'photon'
                 or bank_receipt.get('bank_complete') is not True):
             return False
+        if coulomb_sha256 is not None:
+            stored_vb = (bank_receipt.get('coulomb_identity') or {}).get('v_bispinor_sha256')
+            if stored_vb is not None and str(stored_vb) != str(coulomb_sha256):
+                return False
     elif (moments_receipt.get('identity') != identity
           or moments_receipt.get('completion') is not True
           or moments_receipt.get('bank_complete') is not True
@@ -230,8 +234,19 @@ def _mark_photon_head(handle, config):
     handle["direct_photon_head"] = "first_order_cc_ct_tc_tt"
 
 
-def tangential_identity(wfns, meta, *, label, wfn, binding, centroid_indices):
-    """Bind logical current energies/occupations and their wavefunction source.
+def tangential_identity(
+    wfns,
+    meta,
+    *,
+    label,
+    wfn,
+    binding,
+    centroid_indices,
+    config=None,
+    coulomb_sha256: str | None = None,
+    v_bispinor_sha256: str | None = None,
+):
+    """Bind logical current energies/occupations, Coulomb policy, and wavefunction source.
 
     SC supplies the current Hamiltonian/rotation identity from its owner;
     a DFT fingerprint alone cannot authenticate rotated wavefunctions.
@@ -255,6 +270,21 @@ def tangential_identity(wfns, meta, *, label, wfn, binding, centroid_indices):
         occupations=census["occupation_sha256"],
         centroids=hashlib.sha256(np.asarray(centroid_indices, np.int64).tobytes()).hexdigest(),
         recipe_hash=recipe["recipe_hash"], gate_hash=recipe["gate_hash"])
+    if config is not None or coulomb_sha256 is not None or v_bispinor_sha256 is not None:
+        from file_io.tagged_arrays import coulomb_policy_digest
+        cp_dig = coulomb_policy_digest(
+            config if config is not None else {},
+            meta,
+            v_q_sha256=coulomb_sha256,
+            v_bispinor_sha256=v_bispinor_sha256,
+        )
+        identity["coulomb_policy_digest"] = cp_dig["digest"]
+        if cp_dig["policy"].get("sys_dim"):
+            identity["sys_dim"] = cp_dig["policy"]["sys_dim"]
+        if coulomb_sha256:
+            identity["coulomb_sha256"] = str(coulomb_sha256)
+        if v_bispinor_sha256:
+            identity["v_bispinor_sha256"] = str(v_bispinor_sha256)
     if int(meta.nspinor) == 4:
         # A bank, model or sector store built on another bispinor carrier
         # (before 2026-11-11: the normalized four-component charge) refuses.
@@ -668,8 +698,27 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             wfns = dataclasses.replace(wfns, occ=replicate_to_mesh(occupations, mesh_xy))
             if photon:
                 wfns_transverse = dataclasses.replace(wfns_transverse, occ=wfns.occ)
-        identity = tangential_identity(wfns, meta, label=label, wfn=wfn,
-            binding=wfn_fingerprint_binding, centroid_indices=centroid_indices)
+        # Compute bare Coulomb / bispinor V digests BEFORE tangential_restart_handle
+        # and sector/bank resume so sys_dim, V_q, v_q_bispinor, zeta_cutoff, and
+        # coulomb_policy are unconditionally bound into `identity` (closes P0-3 & P0-4).
+        coulomb = None if (photon or V_q is None) else _coulomb_resource(V_q, meta, sym, mesh_xy)
+        v_bispinor_sha256 = None
+        if photon and bispinor_v_q_path:
+            from file_io.commit_state import rank0_read_payload as _r0_v_sha
+            from file_io.tagged_arrays import file_content_sha256 as _file_sha256
+            v_bispinor_sha256 = _r0_v_sha(
+                bispinor_v_q_path,
+                stage="tangential.v_bispinor_sha256",
+                read=lambda: _file_sha256(bispinor_v_q_path),
+                mesh=mesh_xy,
+            )
+        identity = tangential_identity(
+            wfns, meta, label=label, wfn=wfn,
+            binding=wfn_fingerprint_binding, centroid_indices=centroid_indices,
+            config=config,
+            coulomb_sha256=(None if coulomb is None else coulomb["sha256"]),
+            v_bispinor_sha256=v_bispinor_sha256,
+        )
         if bank_source is not None:
             identity.update(bank_source["identity"]())
         sc_scratch = str(label).startswith("sc_")
@@ -701,9 +750,6 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                                                       meta.mu_basis.lattice))
                 return result
         root = run_dir_entry(Path(run_dir).resolve(), str(label) + "_tangential")
-        # The bare V parents (a collective device digest, before the rank-0 resume
-        # decision): a complete bank resumes only when built against these values.
-        coulomb = None if photon else _coulomb_resource(V_q, meta, sym, mesh_xy)
         from common.collectives import rank0_transaction
         from file_io.commit_state import assert_committed
 
@@ -759,8 +805,10 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
             if complete:
                 log.info(f"tangential output: complete model retained at {model}; refusing rebuild")
                 raise ValueError(f"GATE tangential_output: complete model {model}; use its compatible restart member or a fresh run directory")
-            if _authenticated_constructor_resume(root, identity, recipe, photon=photon,
-                                                 coulomb_sha256=None if photon else coulomb['sha256']):
+            if _authenticated_constructor_resume(
+                root, identity, recipe, photon=photon,
+                coulomb_sha256=(v_bispinor_sha256 if photon else (None if coulomb is None else coulomb['sha256']))
+            ):
                 log.info(f"tangential output: authenticated complete bank retained at {root}; resuming constructor")
                 stale = [name for name in (_SECTOR_OUTPUTS if photon else ())
                          if (root / name).exists()]

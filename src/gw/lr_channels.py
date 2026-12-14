@@ -141,6 +141,9 @@ def capture_bare_lr_channels(
     lr_slots=None,
     lr_ch=None,
     n_z: int | None = None,
+    centroid_md5: str | None = None,
+    zeta_cutoff: float | None = None,
+    wfn_id: str | None = None,
 ):
     """Capture canonical bare LR rows ``F = zeta(q, mu, G_a)/sqrt(Omega)`` from ``ZetaG.shell``.
 
@@ -177,6 +180,11 @@ def capture_bare_lr_channels(
         np.float64(np.sqrt(float(cell_volume))), NamedSharding(mesh_xy, P())
     )
     F_dev = _extract_bare_lr_program(mesh_xy, carrier, n_rmu)(shell, cols_dev, sqrt_vol_dev)
+    zcut_val = (
+        float(zeta_cutoff) if zeta_cutoff is not None
+        else (float(zeta_loader.zeta_cutoff_ry)
+              if getattr(zeta_loader, "zeta_cutoff_ry", None) is not None else None)
+    )
     payload = dict(
         F_spill=spill_to_host(F_dev),
         q_frac=np.ascontiguousarray(q_arr, dtype=np.float64),
@@ -189,6 +197,12 @@ def capture_bare_lr_channels(
         mesh_shape=(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])),
         device_ids=tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat),
     )
+    if centroid_md5:
+        payload["centroid_md5"] = str(centroid_md5)
+    if zcut_val is not None:
+        payload["zeta_cutoff"] = float(zcut_val)
+    if wfn_id:
+        payload["wfn_id"] = str(wfn_id)
     deposit_bare_lr_channels(payload)
     return payload
 
@@ -238,14 +252,55 @@ def restore_channel_rows_from_bare(
     return (F, ch, n_z, "point" if vfn is None else "minibz_average", n_rmu)
 
 
-def _bare_lr_matches(bare_payload, *, q_frac, sys_dim: int, mesh_xy, n_rmu_expected=None) -> bool:
-    """Whether an in-memory bare LR capture matches this screening solve's geometry."""
+def _bare_lr_matches(
+    bare_payload,
+    *,
+    q_frac,
+    sys_dim: int,
+    mesh_xy,
+    n_rmu_expected=None,
+    bvec_expected=None,
+    cell_volume_expected: float | None = None,
+    centroid_md5_expected: str | None = None,
+    n_z_expected: int | None = None,
+    zeta_cutoff_expected: float | None = None,
+    wfn_id_expected: str | None = None,
+) -> bool:
+    """Whether an in-memory bare LR capture matches this screening solve's geometry and provenance."""
     if bare_payload is None:
         return False
     if int(bare_payload.get("sys_dim", -1)) != int(sys_dim):
         return False
     if n_rmu_expected is not None and int(bare_payload.get("n_rmu", -1)) != int(n_rmu_expected):
         return False
+    if n_z_expected is not None and int(bare_payload.get("n_z", -1)) != int(n_z_expected):
+        return False
+    if bvec_expected is not None:
+        bvec_cap = bare_payload.get("bvec")
+        if bvec_cap is None or not np.allclose(
+            np.asarray(bvec_cap, dtype=np.float64),
+            np.asarray(bvec_expected, dtype=np.float64),
+            rtol=1e-6, atol=1e-6,
+        ):
+            return False
+    if cell_volume_expected is not None:
+        vol_cap = bare_payload.get("cell_volume")
+        if vol_cap is None or not np.isclose(
+            float(vol_cap), float(cell_volume_expected), rtol=1e-6, atol=1e-6
+        ):
+            return False
+    if centroid_md5_expected:
+        cent_cap = bare_payload.get("centroid_md5")
+        if cent_cap and str(cent_cap) != str(centroid_md5_expected):
+            return False
+    if zeta_cutoff_expected is not None:
+        zcut_cap = bare_payload.get("zeta_cutoff")
+        if zcut_cap is not None and abs(float(zcut_cap) - float(zeta_cutoff_expected)) > 1e-6:
+            return False
+    if wfn_id_expected:
+        wfn_cap = bare_payload.get("wfn_id")
+        if wfn_cap and str(wfn_cap) != str(wfn_id_expected):
+            return False
     q_cap = np.asarray(bare_payload["q_frac"], dtype=np.float64)
     if q_cap.shape != q_frac.shape or not np.allclose(q_cap, q_frac, atol=1e-12, rtol=0.0):
         return False
@@ -581,8 +636,27 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
             return None
         q_frac = np.asarray(q_frac, dtype=np.float64)
     mc_avg = bool(getattr(config.head, "mc_average_vcoul_body", False))
-    if _bare_lr_matches(bare, q_frac=q_frac, sys_dim=sys_dim, mesh_xy=mesh_xy,
-                        n_rmu_expected=n_rmu_meta):
+    _bvec_exp = getattr(meta, "bvec", None)
+    _vol_exp = getattr(meta, "cell_volume", None)
+    _nz_exp = (
+        slab_shells(np.asarray(_bvec_exp, dtype=np.float64))
+        if (sys_dim == 2 and _bvec_exp is not None)
+        else (0 if sys_dim == 3 else None)
+    )
+    _cent_md5_exp = None
+    if centroid_indices is not None and getattr(meta, "mu_basis", None) is not None and getattr(meta, "fft_grid", None) is not None:
+        from file_io.wfn_basis import centroid_table_md5 as _lr_cent_md5
+        _cent_md5_exp = _lr_cent_md5(centroid_indices, meta.mu_basis.lattice, meta.fft_grid)
+    _zcut_exp = getattr(getattr(config, "head", None), "zeta_cutoff", None)
+    if _bare_lr_matches(
+        bare, q_frac=q_frac, sys_dim=sys_dim, mesh_xy=mesh_xy,
+        n_rmu_expected=n_rmu_meta,
+        bvec_expected=_bvec_exp,
+        cell_volume_expected=_vol_exp,
+        centroid_md5_expected=_cent_md5_exp,
+        n_z_expected=_nz_exp,
+        zeta_cutoff_expected=_zcut_exp,
+    ):
         F, ch, n_z, head_kernel, n_rmu = restore_channel_rows_from_bare(
             bare, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
             mc_average_vcoul_body=mc_avg, mesh_xy=mesh_xy,

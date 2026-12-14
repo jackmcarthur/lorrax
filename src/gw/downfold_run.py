@@ -1461,6 +1461,43 @@ def run_downfold(
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
     try:
         fft_grid = tuple(int(v) for v in wfn.fft_grid)
+        # P0-11: Authenticate parent WFN fingerprint & Coulomb policy against parent_gw_cfg + wfn.
+        from common.parallel_transport import wfn_fingerprint as _df_wfn_fp
+        from file_io.tagged_arrays import (
+            ARTIFACT_IDENTITY_DATASET as _ART_ID_DS,
+            CHARGE_ZETA_IDENTITY_DATASET as _CZ_ID_DS,
+            _encode_charge_zeta_identity as _enc_cz_id,
+            build_artifact_identity as _build_df_art_id,
+            compare_coulomb_policy as _cmp_df_cp,
+            coulomb_policy_from_config as _cp_from_cfg,
+        )
+        try:
+            live_wfn_fp = str(_df_wfn_fp(wfn))
+        except Exception:
+            live_wfn_fp = ""
+        if isinstance(qp_src, dict) and qp_src.get("wfn_fingerprint") and live_wfn_fp:
+            if str(qp_src["wfn_fingerprint"]) != live_wfn_fp:
+                raise ValueError(
+                    f"GATE downfold_parent_wfn_mismatch: source_restart {src} "
+                    f"wfn_fingerprint={qp_src['wfn_fingerprint']!r} disagrees with "
+                    f"parent_input_file WFN {live_wfn_fp!r}; "
+                    "fix: point parent_input_file at the deck that generated source_restart."
+                )
+        parent_cp = geom.get("coulomb_policy")
+        if parent_cp is not None:
+            expected_parent_cp = _cp_from_cfg(parent_gw_cfg)
+            _cp_check_keys = ("sys_dim", "bare_coulomb_cutoff", "mc_average_vcoul_body", "use_bgw_vcoul")
+            _cp_bad = [
+                (k, s, r) for k, s, r in _cmp_df_cp(parent_cp, expected_parent_cp)
+                if k in _cp_check_keys and s not in ("<absent>", "") and r != ""
+            ]
+            if _cp_bad:
+                detail = "; ".join(f"{k}: parent={s!r} vs deck={r!r}" for k, s, r in _cp_bad)
+                raise ValueError(
+                    f"GATE downfold_parent_coulomb_policy: source_restart {src} "
+                    f"disagrees with parent_input_file ({detail}); "
+                    "fix: use the matching parent_input_file."
+                )
         sym_wfn = wfn.symmetry()
         if (np.array_equal(parent_k_rows, np.arange(sym_wfn.nk_tot))
                 and sym_wfn.nk_red != sym_wfn.nk_tot):
@@ -1526,6 +1563,15 @@ def run_downfold(
                 f"GATE downfold_parent_centroids_count: got: {centroids_L.n_rmu} rows in "
                 f"{parent_cent_path}; want: {mu_L}; why: parent centroid table must match parent bundle; "
                 "fix: pass the matching parent_centroids_file."
+            )
+        parent_cent_md5_live = _centroid_table_md5(
+            centroids_L.centroid_indices, centroids_L.lattice, fft_grid)
+        if geom.get("centroids_charge_md5") and str(geom["centroids_charge_md5"]) != str(parent_cent_md5_live):
+            raise ValueError(
+                f"GATE downfold_parent_centroids_md5: parent_centroids_file {parent_cent_path} "
+                f"md5={parent_cent_md5_live!r} disagrees with source_restart {src} "
+                f"centroids_charge_md5={geom['centroids_charge_md5']!r}; "
+                "fix: pass the exact parent_centroids_file used to build source_restart."
             )
         parent_k_frac = np.asarray(wfn.kvecs(k=sym_use.parent_k_domain), dtype=np.float64)
         basis_L = PackedCentroidBasis.build(
@@ -1782,6 +1828,41 @@ def run_downfold(
         lr_slot_by_qfull: dict[int, int] = {}
         q_slots_set = {int(q) for q in q_slots_full}
         if lr_meta is not None:
+            _lr_bad = []
+            if int(lr_meta.get("n_mu_logical", -1)) != int(mu_L):
+                _lr_bad.append(f"n_mu_logical={lr_meta.get('n_mu_logical')} != {mu_L}")
+            if _parent_sys_dim in (2, 3) and int(lr_meta.get("sys_dim", -1)) != _parent_sys_dim:
+                _lr_bad.append(f"sys_dim={lr_meta.get('sys_dim')} != {_parent_sys_dim}")
+            _parent_w0_ser = (geom.get("w0_provenance") or {}).get("W0_qmunu")
+            _lr_ser = lr_meta.get("screening_diagrams")
+            if _parent_w0_ser and _lr_ser and str(_lr_ser) != str(_parent_w0_ser):
+                _lr_bad.append(f"screening_diagrams={_lr_ser!r} != parent {_parent_w0_ser!r}")
+            if lr_meta.get("centroid_md5") and str(lr_meta["centroid_md5"]) != str(parent_cent_md5_live):
+                _lr_bad.append(f"centroid_md5={lr_meta['centroid_md5']!r} != {parent_cent_md5_live!r}")
+            if lr_meta.get("wfn_fingerprint") and live_wfn_fp and str(lr_meta["wfn_fingerprint"]) != live_wfn_fp:
+                _lr_bad.append(f"wfn_fingerprint={lr_meta['wfn_fingerprint']!r} != {live_wfn_fp!r}")
+            if lr_meta.get("bvec") is not None:
+                _bvec_wfn = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
+                if not np.allclose(np.asarray(lr_meta["bvec"], dtype=np.float64), _bvec_wfn, rtol=1e-6, atol=1e-6):
+                    _lr_bad.append("bvec mismatch vs WFN")
+            if lr_meta.get("cell_volume") is not None:
+                if not np.isclose(float(lr_meta["cell_volume"]), float(wfn.cell_volume), rtol=1e-6, atol=1e-6):
+                    _lr_bad.append(
+                        f"cell_volume={float(lr_meta['cell_volume']):.6g} != {float(wfn.cell_volume):.6g}")
+            if lr_meta.get("coulomb_policy") is not None and parent_cp is not None:
+                _lr_cp_bad = [
+                    (k, s, r) for k, s, r in _cmp_df_cp(lr_meta["coulomb_policy"], parent_cp)
+                    if k in ("sys_dim", "bare_coulomb_cutoff", "mc_average_vcoul_body", "use_bgw_vcoul")
+                    and s not in ("<absent>", "") and r not in ("<absent>", "")
+                ]
+                if _lr_cp_bad:
+                    _lr_bad.append("coulomb_policy mismatch: " + ", ".join(f"{k}:{s}!={r}" for k, s, r in _lr_cp_bad))
+            if _lr_bad:
+                raise ValueError(
+                    f"GATE downfold_w0_lr_provenance: W0_lr source {lr_src_path!r} "
+                    f"disagrees with parent bundle {src!r} ({'; '.join(_lr_bad)}); "
+                    "fix: rebuild w0_lr_file from this exact parent restart bundle."
+                )
             kg_arr = np.asarray(kgrid, dtype=np.int64)
             lr_q = np.asarray(lr_meta["q_frac"], dtype=np.float64)
             for si in range(int(lr_q.shape[0])):
@@ -1807,6 +1888,28 @@ def run_downfold(
         zeta_nq = 0
         if agreed_path_exists(src_zeta_path, is_file=True, mesh=mesh_xy):
             hdr_z = read_recorded_isdf_header(src_zeta_path)
+            _z_lat = hdr_z.centroid_lattice or fft_grid
+            _z_cent_md5 = _centroid_table_md5(np.asarray(hdr_z.r_mu_fft_idx, dtype=np.int32), _z_lat, fft_grid)
+            _z_fp = None
+            if getattr(hdr_z, "fit_provenance", None):
+                import json as _df_json
+                try:
+                    _z_pobj = _df_json.loads(str(hdr_z.fit_provenance))
+                    if isinstance(_z_pobj, dict):
+                        _z_fp = _z_pobj.get("wfn_fingerprint")
+                except Exception:
+                    _z_fp = None
+            _z_prov_bad = []
+            if str(_z_cent_md5) != str(parent_cent_md5_live):
+                _z_prov_bad.append(f"centroids_md5={_z_cent_md5!r} != parent {parent_cent_md5_live!r}")
+            if _z_fp and live_wfn_fp and str(_z_fp) != live_wfn_fp:
+                _z_prov_bad.append(f"wfn_fingerprint={_z_fp!r} != WFN {live_wfn_fp!r}")
+            if _z_prov_bad:
+                raise ValueError(
+                    f"GATE downfold_sibling_zeta_provenance: sibling {src_zeta_path} "
+                    f"disagrees with parent bundle ({'; '.join(_z_prov_bad)}); "
+                    "fix: remove stale sibling zeta_q.h5 or regenerate it for this parent."
+                )
             if hdr_z.zeta_layout == "G_flat" and bool(hdr_z.zeta_is_done) and int(hdr_z.n_rmu) == mu_L:
                 zl_src = ZetaLoader(src_zeta_path, mesh=mesh_xy, centroid_lattice=hdr_z.centroid_lattice)
                 zeta_nq = int(np.asarray(zl_src.ngk_per_q).shape[0])
@@ -1931,6 +2034,34 @@ def run_downfold(
                     QP_STATE_SOURCE_DATASET,
                     encode_qp_state_source_provenance(geom["qp_state_source"]),
                 )
+            if geom.get("charge_zeta_identity") is not None:
+                dst_io.write_attr(
+                    _CZ_ID_DS,
+                    _enc_cz_id(geom["charge_zeta_identity"]),
+                )
+            _child_cent_md5 = _centroid_table_md5(indices_S, lattice_S, fft_grid)
+            _child_art_id = _build_df_art_id(
+                wfn=wfn,
+                cfg=parent_gw_cfg,
+                sections=("wfn", "basis", "coulomb", "screening"),
+                extras={
+                    "wfn": {"kgrid": kgrid, "nspinor": ns},
+                    "basis": {
+                        "n_rmu_charge": int(mu_S),
+                        "centroids_charge_md5": _child_cent_md5,
+                    },
+                    "coulomb": {"policy": geom.get("coulomb_policy") or _cp_from_cfg(parent_gw_cfg)},
+                    "screening": {"w_series": str(w0_series or "")},
+                },
+            )
+            import json as _df_art_json
+            dst_io.write_attr(
+                _ART_ID_DS,
+                np.asarray(
+                    _df_art_json.dumps(_child_art_id, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                    dtype="S",
+                ),
+            )
 
             # Pre-create ALL child datasets upfront
             for name in geom["present"]:
@@ -2064,7 +2195,7 @@ def run_downfold(
                 # into QHostSpill (eliminating Qx redundant GEMM + k-FFT passes
                 # with 0 monolithic Q*M GPU allocation).
                 from common.collectives import (
-                    QHostSpill as _QHostSpill,
+                    is_q_spill as _is_q_spill,
                     is_host_spill as _is_host_spill,
                     release_host_spill as _release_host_spill,
                     release_q_slice as _release_q_slice,
@@ -2142,7 +2273,7 @@ def run_downfold(
 
                                 if _is_host_spill(S_SS_all):
                                     S_SS_p = _slice_host_spill(S_SS_all, q_slot, q_slot + 1)
-                                    if isinstance(S_SS_all, _QHostSpill):
+                                    if _is_q_spill(S_SS_all):
                                         _release_q_slice(S_SS_all, q_slot, q_slot + 1)
                                     owns_ss_p = True
                                 else:
@@ -2154,7 +2285,7 @@ def run_downfold(
 
                                 if _is_host_spill(S_SL_all):
                                     S_SL_p = _slice_host_spill(S_SL_all, q_slot, q_slot + 1)
-                                    if isinstance(S_SL_all, _QHostSpill):
+                                    if _is_q_spill(S_SL_all):
                                         _release_q_slice(S_SL_all, q_slot, q_slot + 1)
                                     owns_sl_p = True
                                 else:
@@ -2179,7 +2310,7 @@ def run_downfold(
                                 if cfg.report_residual:
                                     if _is_host_spill(S_LL_all):
                                         S_LL_p = _slice_host_spill(S_LL_all, q_slot, q_slot + 1)
-                                        if isinstance(S_LL_all, _QHostSpill):
+                                        if _is_q_spill(S_LL_all):
                                             _release_q_slice(S_LL_all, q_slot, q_slot + 1)
                                         owns_ll_p = True
                                     else:
@@ -3135,6 +3266,41 @@ def reconstruct_w0_lr_sidecar(
         bvec = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
         cell_volume = float(wfn.cell_volume)
         sys_dim = int(parent_gw_cfg.sys_dim)
+        # P0-11b: Validate WFN fingerprint, parent Coulomb policy, and parent centroids MD5.
+        from common.parallel_transport import wfn_fingerprint as _rec_wfn_fp
+        from file_io.tagged_arrays import (
+            compare_coulomb_policy as _rec_cmp_cp,
+            coulomb_policy_from_config as _rec_cp_cfg,
+            format_coulomb_policy as _rec_fmt_cp,
+            write_artifact_identity as _rec_write_art,
+            build_artifact_identity as _rec_build_art,
+        )
+        try:
+            _rec_live_fp = str(_rec_wfn_fp(wfn))
+        except Exception:
+            _rec_live_fp = ""
+        _rec_qp = geom.get("qp_state_source")
+        if isinstance(_rec_qp, dict) and _rec_qp.get("wfn_fingerprint") and _rec_live_fp:
+            if str(_rec_qp["wfn_fingerprint"]) != _rec_live_fp:
+                raise ValueError(
+                    f"GATE reconstruct_w0_lr_wfn_mismatch: {src} wfn_fingerprint="
+                    f"{_rec_qp['wfn_fingerprint']!r} disagrees with {parent_input_file} WFN "
+                    f"{_rec_live_fp!r}; fix: pass the matching parent_input_file."
+                )
+        _rec_parent_cp = geom.get("coulomb_policy")
+        if _rec_parent_cp is not None:
+            _rec_exp_cp = _rec_cp_cfg(parent_gw_cfg)
+            _rec_cp_bad = [
+                (k, s, r) for k, s, r in _rec_cmp_cp(_rec_parent_cp, _rec_exp_cp)
+                if k in ("sys_dim", "bare_coulomb_cutoff", "mc_average_vcoul_body", "use_bgw_vcoul")
+                and s not in ("<absent>", "") and r != ""
+            ]
+            if _rec_cp_bad:
+                detail = "; ".join(f"{k}: parent={s!r} vs deck={r!r}" for k, s, r in _rec_cp_bad)
+                raise ValueError(
+                    f"GATE reconstruct_w0_lr_coulomb_policy: {src} disagrees with "
+                    f"{parent_input_file} ({detail}); fix: pass the matching parent_input_file."
+                )
         if sys_dim not in (2, 3):
             raise ValueError(
                 f"GATE reconstruct_w0_lr_dim: got: sys_dim={sys_dim}; want: 2 or 3; "
@@ -3166,6 +3332,14 @@ def reconstruct_w0_lr_sidecar(
         if not os.path.isabs(cent_path):
             cent_path = os.path.normpath(os.path.join(p_dir, cent_path))
         centroids_L = load_centroid_basis(cent_path, fft_grid, sym=sym_use)
+        _rec_cent_md5 = _centroid_table_md5(
+            centroids_L.centroid_indices, centroids_L.lattice, fft_grid)
+        if geom.get("centroids_charge_md5") and str(geom["centroids_charge_md5"]) != str(_rec_cent_md5):
+            raise ValueError(
+                f"GATE reconstruct_w0_lr_centroids_md5: {cent_path} md5={_rec_cent_md5!r} "
+                f"disagrees with {src} centroids_charge_md5={geom['centroids_charge_md5']!r}; "
+                "fix: pass the matching parent_input_file / centroids_file."
+            )
         parent_k_frac = np.asarray(wfn.kvecs(k=sym_use.parent_k_domain), dtype=np.float64)
         basis_L = PackedCentroidBasis.build(
             centroids_L.centroid_indices, sym_use, centroids_L.lattice, mesh_xy)
@@ -3219,9 +3393,27 @@ def reconstruct_w0_lr_sidecar(
         enk_host = np.asarray(geom["enk_full"], dtype=np.float64)
         enk_pad = np.zeros((nk_tot, nb_all_pad), dtype=np.float64)
         enk_pad[:, :nb_parent] = enk_host
-        # Pad empty band slots above VBM/CBM safely so gap_edges only scans live slices
+        # Populate occupations from the WFN's true occupation table (supports metals &
+        # thermally broadened systems, closing P0-11b hardcoded-step-occupation bug),
+        # falling back to step occupations only when the loader exposes no occs array.
         occ_pad = np.zeros((nk_tot, nb_all_pad), dtype=np.float64)
-        occ_pad[:, :max(0, b2_p - b0_p)] = 1.0
+        _wfn_occs = getattr(wfn, "occs", None)
+        if _wfn_occs is not None:
+            _occ_w = np.asarray(_wfn_occs, dtype=np.float64)
+            if _occ_w.ndim == 3:
+                _occ_w = _occ_w[0]
+            _occ_sl = _occ_w[:, b0_p:b0_p + nb_parent]
+            if int(_occ_sl.shape[0]) == nk_tot:
+                _occ_full = _occ_sl
+            else:
+                from symmetry_maps import unfold_file_wedge_to_full_bz as _unfold_occ
+                _occ_full = np.asarray(_unfold_occ(sym_wfn, _occ_sl), dtype=np.float64)
+            _cap = float(getattr(wfn, "occupation_state_capacity", 1.0) or 1.0)
+            if _cap > 1.0 and float(np.max(_occ_full)) > 1.0 + 1e-6:
+                _occ_full = _occ_full / _cap
+            occ_pad[:, :int(_occ_full.shape[1])] = np.clip(_occ_full, 0.0, 1.0)
+        else:
+            occ_pad[:, :max(0, b2_p - b0_p)] = 1.0
         enk_full_dev = device_put_process_local(enk_pad, rep_sh)
         occ_full_dev = device_put_process_local(occ_pad, rep_sh)
         enk_par_dev = device_put_process_local(enk_pad[parent_k_rows], rep_sh)
@@ -3257,7 +3449,7 @@ def reconstruct_w0_lr_sidecar(
         )
         pref = float(_w_solve_pref_scalar(meta_chi))
         from common.collectives import (
-            QHostSpill as _QHostSpill,
+            is_q_spill as _is_q_spill,
             is_host_spill as _is_host_spill,
             release_host_spill as _release_host_spill,
             release_q_slice as _release_q_slice,
@@ -3307,7 +3499,7 @@ def reconstruct_w0_lr_sidecar(
                 for q_slot in range(n_q):
                     # 1. Slice 1-q ISDF Gram C_q from hoisted QHostSpill -> rank-truncated factor B_q
                     C_q = _slice_host_spill(C_q_host, q_slot, q_slot + 1)
-                    if isinstance(C_q_host, _QHostSpill):
+                    if _is_q_spill(C_q_host):
                         _release_q_slice(C_q_host, q_slot, q_slot + 1)
                     B_q = factor_c_q(
                         C_q, mesh_xy, vertex_mu_L=0,
@@ -3332,7 +3524,7 @@ def reconstruct_w0_lr_sidecar(
                     # 3. Slice 1-q static chi0 from host spill & read 1-q stored W0_q -> Woodbury dress!
                     if _is_host_spill(chi0_q_packed):
                         chi0_q_p = _slice_host_spill(chi0_q_packed, q_slot, q_slot + 1)
-                        if isinstance(chi0_q_packed, _QHostSpill):
+                        if _is_q_spill(chi0_q_packed):
                             _release_q_slice(chi0_q_packed, q_slot, q_slot + 1)
                     else:
                         chi0_q_p = chi0_q_packed[q_slot:q_slot + 1]
@@ -3404,13 +3596,32 @@ def reconstruct_w0_lr_sidecar(
         )
         Ft_all.delete()
         w0_series = (geom.get("w0_provenance") or {}).get("W0_qmunu")
-        if w0_series is not None:
-            def _stamp_series():
-                with open_h5_settled(out_abs, "a") as f:
-                    set_commit_state(f, False)
-                    f[LR_CHANNELS_GROUP].attrs[W_SERIES_ATTR] = str(w0_series)
-                    set_commit_state(f, True)
-            rank0_transaction(out_abs, stage="downfold.w0_lr_series", write=_stamp_series)
+        _rec_cp_dict = _rec_parent_cp or _rec_cp_cfg(parent_gw_cfg)
+        _rec_art_id = _rec_build_art(
+            wfn=wfn, cfg=parent_gw_cfg,
+            sections=("wfn", "basis", "coulomb", "screening"),
+            extras={
+                "wfn": {"kgrid": kgrid, "nspinor": ns, "bvec": bvec, "cell_volume": cell_volume},
+                "basis": {"n_rmu_charge": int(mu_L), "centroids_charge_md5": _rec_cent_md5},
+                "coulomb": {"policy": _rec_cp_dict},
+                "screening": {"w_series": str(w0_series or ""), "w0_lr_n_z": int(n_z)},
+            },
+        )
+        def _stamp_lr_provenance():
+            with open_h5_settled(out_abs, "a") as f:
+                set_commit_state(f, False)
+                g_lr = f[LR_CHANNELS_GROUP]
+                if w0_series is not None:
+                    g_lr.attrs[W_SERIES_ATTR] = str(w0_series)
+                g_lr.attrs["bvec"] = np.asarray(bvec, dtype=np.float64)
+                g_lr.attrs["cell_volume"] = float(cell_volume)
+                g_lr.attrs["centroid_md5"] = str(_rec_cent_md5)
+                if _rec_live_fp:
+                    g_lr.attrs["wfn_fingerprint"] = str(_rec_live_fp)
+                g_lr.attrs["coulomb_policy"] = _rec_fmt_cp(_rec_cp_dict)
+                _rec_write_art(f, _rec_art_id)
+                set_commit_state(f, True)
+        rank0_transaction(out_abs, stage="downfold.w0_lr_provenance", write=_stamp_lr_provenance)
         log.info(
             f"  [downfold/w0_lr] reconstructed W0_lr sidecar: {out_abs} "
             f"({n_q} q, n_L={n_L}, mu_L={mu_L}, sys_dim={sys_dim})"

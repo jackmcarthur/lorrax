@@ -401,7 +401,7 @@ def v_slab_on_set(zx, qfrac, GS, kind="slab", alpha=None):
     return np.where(zero, 0.0, v)
 
 
-def make_v_on_set(zx, policy, log_fn=log.debug):
+def make_v_on_set(zx, policy, log_fn=log.debug, *, sys_dim=None):
     """The kernel the REFIT contracts with — the PRODUCER's, not this module's.
 
     ``v_slab_on_set`` above is the 2-D Ismail-Beigi truncation, and it is the
@@ -409,52 +409,38 @@ def make_v_on_set(zx, policy, log_fn=log.debug):
     ``|G_z|`` channels only exist on a slab (see
     :func:`slab_scope_violations`).  The **refit** is a different animal: it
     fits ζ at the target Q from the htransform ψ and contracts it with
-    ``v`` directly, with no fitted model anywhere in the path.  Nothing in it
-    is 2-D except this one call — so on a bulk deck the refit is exact the
-    moment the kernel is the one that built the stored tiles.
+    ``v`` directly, with no fitted model anywhere in the path.
 
-    That is not an argument, it is a measurement.  Rebuilding the
-    ``si_bse_debug`` 4×4×4 960→191 bundle's own ``V_qmunu`` from its own
-    stored ζ, at all 64 coarse q (2026-08-10,
-    ``/pscratch/sd/j/jackm/xbdense_0810/probe_v3d2.py``):
-
-    | kernel | makeVq-vs-disk relative (min / med / max) | under the 5e-6 gate |
-    |---|---|---|
-    | ``v_slab_on_set`` (this module's) | 5.8e-3 / 3.8e-2 / 5.1e-1 | 0 of 64 |
-    | bulk 8π/K²/Ω, **no** mini-BZ head | 1.4e-14 / 9.2e-3 / 4.8e-2 | 1 of 64 |
-    | the entry point below (bulk + mini-BZ head) | 3.7e-15 / 9.2e-15 / **3.3e-14** | **64 of 64** |
-
-    The middle row is the one the module docstring already predicted and left
-    open ("the remainder attributable to the deck's own
-    ``mc_average_vcoul_body = true`` mini-BZ head-slot injection, which this
-    module does not model either").  It is closed here by not modelling it at
-    all: ``gw.compute_vcoul.compute_v_q_per_G`` IS the function the V_q
-    writer called, and ``build_v_head_miniBZ_fn_3d`` IS the head it injected,
-    so the refit and the producer cannot disagree about a convention — there
-    is only one implementation of it.  Note which row is load-bearing: the
-    mini-BZ head moves this by six orders of magnitude and the deck's 25 Ry
-    ``bare_coulomb_cutoff`` moves it by nothing (the ζ sphere is already
-    inside it), so a lane that ported the cutoff and skipped the head would
-    have got 9.2e-3 and no idea why.
-
-    ``policy`` is ``file_io.read_coulomb_policy_from_h5``'s dict.  ONLY
-    ``sys_dim = 3`` takes the new route; 2-D and unstamped decks keep
-    ``v_slab_on_set`` byte for byte, so no slab result anywhere can move.
+    ``policy`` is ``file_io.read_coulomb_policy_from_h5``'s dict.  An explicit
+    dimensionality (``sys_dim = 2`` or ``3`` via ``policy["sys_dim"]`` or the
+    ``sys_dim`` keyword) is REQUIRED — unstamped / empty ``sys_dim`` refuses
+    rather than silently defaulting to the 2-D slab kernel (closes P0-13).
     """
-    sys_dim = str((policy or {}).get("sys_dim", "")).strip()
-    if sys_dim in ("0", "1"):
+    dim_str = str(
+        sys_dim if sys_dim is not None else (policy or {}).get("sys_dim", "")
+    ).strip()
+    if dim_str == "":
         raise ValueError(
-            f"GATE vq_refit_sys_dim: got: sys_dim={sys_dim!r}; want: '2' or '3'; "
+            "GATE vq_refit_sys_dim: got unstamped/empty sys_dim (policy is absent "
+            "or omits sys_dim); want: explicit '2' or '3'; "
+            "why: silently defaulting unstamped restarts to the 2D slab kernel "
+            "corrupts 3D bulk crystals; "
+            "fix: regenerate the restart bundle with coulomb_policy stamped or pass "
+            "explicit sys_dim=2|3."
+        )
+    if dim_str in ("0", "1"):
+        raise ValueError(
+            f"GATE vq_refit_sys_dim: got: sys_dim={dim_str!r}; want: '2' or '3'; "
             "why: vq_interp refit only implements 2D slab and 3D bulk Coulomb kernels "
             "(silently routing 0D/1D into 2D slab truncation produces wrong physics); "
             "fix: use on-grid BSE or implement 0D/1D truncation in vq_interp.make_v_on_set"
         )
-    if sys_dim in ("2", ""):
+    if dim_str == "2":
         return lambda qfrac, GS, kind="slab", alpha=None: v_slab_on_set(
             zx, qfrac, GS, kind, alpha)
-    if sys_dim != "3":
+    if dim_str != "3":
         raise ValueError(
-            f"GATE vq_refit_sys_dim: got: sys_dim={sys_dim!r}; want: '2' or '3'; "
+            f"GATE vq_refit_sys_dim: got: sys_dim={dim_str!r}; want: '2' or '3'; "
             "why: unrecognized dimensionality cannot be routed to a Coulomb kernel; "
             "fix: set sys_dim = 2 or 3 in the deck/restart policy"
         )
@@ -1717,8 +1703,7 @@ def _mbz_dq(bvec, kgrid, *, n_q, nsamples, qmc_reps, seed_offset, lo, chunk):
     every Q whose ``|Q+G*|`` is small enough (all 8 probed Q on the reference
     slab deck), so a Q path normally lives in a single entry.
     """
-    from vcoul import (minibz_cell_affine, minibz_frac_to_cart,
-                       wrap_points_to_voronoi)
+    from vcoul import minibz_frac_to_cart, wrap_points_to_voronoi
     key = (bvec.tobytes(), tuple(int(s) for s in kgrid), int(n_q),
            int(nsamples), int(qmc_reps), int(seed_offset), int(chunk))
     hit = _MBZ_DQ_CACHE.get(key)
@@ -1742,10 +1727,32 @@ def _mbz_dq(bvec, kgrid, *, n_q, nsamples, qmc_reps, seed_offset, lo, chunk):
     # each caller write its own.  nmax=3 = BGW ncell.  Bit-identical to the
     # local spellings this replaces (measured over 200 random cells, both
     # helpers exactly equal in float64).
-    randcart = minibz_frac_to_cart(U, bvec)
-    wrapped = np.asarray(wrap_points_to_voronoi(
-        jnp.asarray(randcart), jnp.asarray(bvec), nmax=3), dtype=np.float64)
-    dq = (minibz_cell_affine(bvec, kgrid) @ wrapped.T).T
+    # Wrap directly on the 2D Gauss-reduced mini-lattice B_mini = bvec / kgrid[:, None]
+    # (Voronoi construction and anisotropic scaling do not commute on skewed/anisotropic
+    # k-grids; 2D Gauss reduction ensures nmax=3 captures every Voronoi facet).
+    nk_arr = np.asarray(kgrid, dtype=np.float64).reshape(3)
+    b_mini = np.asarray(bvec, dtype=np.float64) / nk_arr[:, None]
+    v1 = b_mini[0, :2].copy()
+    v2 = b_mini[1, :2].copy()
+    for _ in range(64):
+        if float(np.dot(v2, v2)) < float(np.dot(v1, v1)):
+            v1, v2 = v2, v1
+        n1 = float(np.dot(v1, v1))
+        if n1 <= 0.0:
+            break
+        mu_r = round(float(np.dot(v1, v2)) / n1)
+        if mu_r == 0:
+            break
+        v2 = v2 - mu_r * v1
+    b_wrap = np.array([
+        [v1[0], v1[1], 0.0],
+        [v2[0], v2[1], 0.0],
+        [0.0, 0.0, max(1.0, float(np.linalg.norm(b_mini[2])))],
+    ], dtype=np.float64)
+    U_2d = np.column_stack((U[:, 0], U[:, 1], np.zeros(U.shape[0], dtype=np.float64)))
+    randcart = minibz_frac_to_cart(U_2d, b_wrap)
+    dq = np.array(wrap_points_to_voronoi(
+        jnp.asarray(randcart), jnp.asarray(b_wrap), nmax=3), dtype=np.float64, copy=True)
     dq[:, 2] = 0.0                                       # 2D slab: qz = 0
     if len(_MBZ_DQ_CACHE) >= _MBZ_DQ_CACHE_MAX:
         _MBZ_DQ_CACHE.pop(next(iter(_MBZ_DQ_CACHE)))

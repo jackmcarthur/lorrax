@@ -2953,6 +2953,47 @@ def _interpolate_bse_data_to_grid(
         state_artifact_path=restart_file,
         where="kgrid_fine restart/htransform state")
 
+    # P0-12b: On kgrid_fine + local_fields=true (need_W=False, read_psi=False),
+    # both unfold_parent_faces AND _densified_w are skipped. Authenticate
+    # coulomb_policy (sys_dim, mc_average_vcoul_body, use_bgw_vcoul,
+    # bare_coulomb_cutoff) and coarse kgrid/nspinor unconditionally right here.
+    from file_io.tagged_arrays import read_coulomb_policy_from_h5 as _read_cp_dens
+    _dens_cp = _read_cp_dens(restart_file)
+    if isinstance(_dens_cp, dict):
+        _dens_bad = []
+        if params.get("sys_dim") is not None and _dens_cp.get("sys_dim"):
+            if str(int(params["sys_dim"])) != str(_dens_cp["sys_dim"]).strip():
+                _dens_bad.append(
+                    f"sys_dim: restart={_dens_cp['sys_dim']!r} vs deck={int(params['sys_dim'])!r}"
+                )
+        for _bk in ("mc_average_vcoul_body", "use_bgw_vcoul"):
+            if params.get(_bk) is not None and _dens_cp.get(_bk):
+                _db = str(params[_bk]).strip().lower() in ("true", "1", "yes")
+                _fb = str(_dens_cp[_bk]).strip().lower() in ("true", "1", "yes")
+                if _db != _fb:
+                    _dens_bad.append(f"{_bk}: restart={_fb} vs deck={_db}")
+        if params.get("bare_coulomb_cutoff") not in (None, "") and _dens_cp.get("bare_coulomb_cutoff"):
+            try:
+                if abs(float(params["bare_coulomb_cutoff"]) - float(_dens_cp["bare_coulomb_cutoff"])) > 1e-6:
+                    _dens_bad.append(
+                        f"bare_coulomb_cutoff: restart={_dens_cp['bare_coulomb_cutoff']!r} "
+                        f"vs deck={params['bare_coulomb_cutoff']!r}"
+                    )
+            except (TypeError, ValueError):
+                pass
+        if _dens_bad:
+            raise ValueError(
+                f"GATE bse_densify_coulomb_policy: {restart_file} disagrees with deck "
+                f"{input_file!r} ({'; '.join(_dens_bad)}); regenerate the GW restart."
+            )
+    if wfn_sym is not None and getattr(wfn_sym[0], "kgrid", None) is not None:
+        _w_kg = tuple(int(x) for x in np.asarray(wfn_sym[0].kgrid).reshape(-1)[:3])
+        if _w_kg != tuple(int(x) for x in coarse_grid):
+            raise ValueError(
+                f"GATE bse_densify_kgrid_mismatch: {restart_file} coarse kgrid="
+                f"{tuple(int(x) for x in coarse_grid)} != WFN kgrid={_w_kg}."
+            )
+
     # ── WHICH ISDF BASIS THE htransform FITS IN ───────────────────────────
     # On a NATIVE bundle: the deck's own table, and ``keep`` is None — this
     # block is then a no-op and everything below is the program it always was.

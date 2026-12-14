@@ -42,8 +42,6 @@ from jax import shard_map
 from common.wfn_layout import (band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
                                PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
 from common.wfn_transforms import _priced_executable
-from common.gvec_fft_box import refuse_residue_overflow
-from common.gvec_fft_box import box_cells_to_miller
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from runtime.padding import spec_divisor
 
@@ -1039,44 +1037,7 @@ def _gslot_zeros_kernel(mesh: Mesh, shapes: tuple, specs: tuple):
     return _zeros_many
 
 
-def _separable_lattice_phase_tile(Gk, vk, r, fft_grid: tuple[int, int, int], lattice: tuple[int, int, int]):
-    """Separable 1D-table evaluation of ``exp(2πi G · r / M)`` for large off-grid lattices.
-
-    Precomputes 1D phase tables ``tx[Gx, mu]``, ``ty[Gy, mu]``, ``tz[Gz, mu]``
-    over the static FFT-box Miller ranges ``[-n_a//2, n_a - n_a//2)`` using exact
-    int64 modular arithmetic, then gathers ``E = where(vk, (tx[gx] * ty[gy]) * tz[gz], 0)``.
-    Cuts ``exp()`` evaluations from ``ngk_l * mu_t`` to ``(nx + ny + nz) * mu_t``
-    (~300x on large grids) while matching :func:`lattice_phase_tile` to ``< 1e-14``.
-    """
-    nx, ny, nz = (int(v) for v in fft_grid)
-    mx, my, mz = (int(v) for v in lattice)
-    off_x, off_y, off_z = nx // 2, ny // 2, nz // 2
-    gvals_x = jnp.arange(-off_x, nx - off_x, dtype=jnp.int64)
-    gvals_y = jnp.arange(-off_y, ny - off_y, dtype=jnp.int64)
-    gvals_z = jnp.arange(-off_z, nz - off_z, dtype=jnp.int64)
-    rx = r[:, 0].astype(jnp.int64)
-    ry = r[:, 1].astype(jnp.int64)
-    rz = r[:, 2].astype(jnp.int64)
-    tx = jnp.exp(
-        (2j * jnp.pi / float(mx))
-        * jnp.mod(gvals_x[:, None] * rx[None, :], jnp.int64(mx)).astype(jnp.float64)
-    )
-    ty = jnp.exp(
-        (2j * jnp.pi / float(my))
-        * jnp.mod(gvals_y[:, None] * ry[None, :], jnp.int64(my)).astype(jnp.float64)
-    )
-    tz = jnp.exp(
-        (2j * jnp.pi / float(mz))
-        * jnp.mod(gvals_z[:, None] * rz[None, :], jnp.int64(mz)).astype(jnp.float64)
-    )
-    gx_idx = Gk[:, 0] + jnp.int32(off_x)
-    gy_idx = Gk[:, 1] + jnp.int32(off_y)
-    gz_idx = Gk[:, 2] + jnp.int32(off_z)
-    return jnp.where(vk[:, None], (tx[gx_idx] * ty[gy_idx]) * tz[gz_idx], 0.0)
-
-
 _FFT_BOX_TILE_BYTES = 128 * 2**20
-_FFT_MIN_MU = 64
 
 
 def _should_use_fft_face_sampling(
@@ -1087,33 +1048,33 @@ def _should_use_fft_face_sampling(
     *,
     force_mode: str | None = None,
 ) -> bool:
-    """Return True when centralized sphere-to-rbox ``LocalFourierPlan`` sampling applies.
+    """Return True for on-grid pruned 3D IFFT, False for off-grid ES-NUFFT.
 
-    Always uses the centralized :class:`common.wfn_transforms.CompactSphereTransform` +
-    :class:`common.fourier_plan.LocalFourierPlan` 3D IFFT + gather whenever centroids lie
-    on the exact integer FFT box (``tuple(lattice) == tuple(fft_grid)``) and
-    ``mu_pad >= 64``, reserving direct DFT strictly for genuine off-grid sub-pixel
-    centroids (``lattice != fft_grid``) or tiny ``mu_pad < 64``.
+    Both paths route strictly through :class:`common.sphere_fft.SphereBoxPlan`
+    (pruned 3D IFFT + gather when ``tuple(lattice) == tuple(fft_grid)``, and
+    Barnett ES Type-2 NUFFT via :meth:`SphereBoxPlan.to_points` otherwise).
+    Direct-DFT evaluation is permanently retired.
     """
     grid = tuple(int(v) for v in fft_grid)
     lat = tuple(int(v) for v in lattice)
+    if force_mode == "dft":
+        raise ValueError(
+            "_gslot_face_kernel: force_mode='dft' is retired; all centroid families "
+            "route through common.sphere_fft.SphereBoxPlan (3D IFFT / ES-NUFFT)"
+        )
     if lat != grid:
         if force_mode == "fft":
             raise ValueError(
                 f"_gslot_face_kernel: force_mode='fft' requires lattice {lat} == fft_grid {grid}"
             )
         return False
-    if force_mode == "dft":
-        return False
     if force_mode == "fft":
         return True
     if force_mode is not None:
         raise ValueError(
-            f"_gslot_face_kernel: unknown force_mode {force_mode!r}; want None, 'fft', or 'dft'"
+            f"_gslot_face_kernel: unknown force_mode {force_mode!r}; want None or 'fft'"
         )
-    if int(mu_pad) < _FFT_MIN_MU or int(ngk_src) <= 0:
-        return False
-    return True
+    return int(ngk_src) > 0
 
 
 @lru_cache(maxsize=None)
@@ -1124,17 +1085,17 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     """Band-sharded ψ chunk → G-slot chunk (+ centroid sampling into 0+ face families).
 
     ``families`` is a tuple of ``(mu_pad, mu_t, n_spin_sample, n_spin_out, lattice)``.
-    For on-grid families (``lattice == fft_grid`` and ``mu_pad >= 64``), routes
-    strictly through the centralized sphere-to-box transform
-    (:class:`common.wfn_transforms.CompactSphereTransform` + ``_box_kernel`` +
-    :class:`common.fourier_plan.LocalFourierPlan` ``plan_to_rbox(..., norm='ortho')``)
-    on each rank's band-sharded G-sphere BEFORE the ``band -> G`` all-to-all, gathers
-    all on-grid families from the same real-space box, applies ``exp(2πi k·r_μ) * w_μ``,
-    and transposes ``band -> μ`` via one ``all_to_all``.  Genuine off-grid centroids
-    (``lattice != fft_grid``) and tiny ``mu_pad < 64`` use the direct DFT fallback.
+    Every family routes through :class:`common.sphere_fft.SphereBoxPlan` on each
+    rank's band-sharded G-sphere BEFORE the ``band -> G`` all-to-all:
+
+    * On-grid families (``lattice == fft_grid``) share ONE pruned 3D IFFT
+      (``SphereBoxPlan.plan_to_rbox(..., norm='ortho')``) + centroid gather.
+    * Off-grid families (``lattice != fft_grid``) route through
+      :meth:`SphereBoxPlan.to_points` (oversampled pruned 3D IFFT + Barnett ES
+      Type-2 NUFFT, ``< 1e-13`` in ``complex128``).
     """
-    from common.fourier_plan import LocalFourierPlan
-    from common.wfn_transforms import _box_kernel, active_sphere_transform
+    from common.gvec_fft_box import refuse_residue_overflow
+    from common.sphere_fft import SphereBoxPlan, active_sphere_plan
 
     nx, ny, nz = (int(v) for v in fft_grid)
     fft_grid_i = (nx, ny, nz)
@@ -1148,9 +1109,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     if px != py:
         raise ValueError(f"_gslot_face_kernel: mesh {px}x{py} is not square")
     ngk_src = ngk_c if ngk_in is None else int(ngk_in)
-    ngk_l = ngk_c // P_
     bc_loc = bc_w // P_
-    inv_sqrt_n = 1.0 / np.sqrt(float(n_rtot))
     n_fam = len(families)
 
     fft_fam_indices = tuple(
@@ -1158,32 +1117,37 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
         if _should_use_fft_face_sampling(
             fft_grid_i, lat, mu_pad, ngk_src, force_mode=force_mode)
     )
-    dft_fam_indices = tuple(
+    offgrid_fam_indices = tuple(
         i for i in range(n_fam) if i not in fft_fam_indices
     )
 
-    eff_sphere_tx = None
+    eff_plan = None
     rbox_plan = None
-    box_shape = fft_grid_i
-    if fft_fam_indices:
-        cand_tx = sphere_tx if sphere_tx is not None else active_sphere_transform(fft_grid_i)
+    ov_n_rtot = n_rtot
+    if n_fam:
+        cand_tx = sphere_tx if sphere_tx is not None else active_sphere_plan(fft_grid_i)
         if cand_tx is not None and tuple(int(v) for v in cand_tx.fft_grid) == fft_grid_i:
-            eff_sphere_tx = cand_tx
-            box_shape = tuple(int(v) for v in eff_sphere_tx.bbox_shape)
-            rbox_plan = eff_sphere_tx.plan_to_rbox(
-                axes=(-3, -2, -1), norm="ortho", mesh=mesh, dtype=jnp.complex128)
+            eff_plan = cand_tx
         else:
-            rbox_plan = LocalFourierPlan(
-                fft_grid_i, (-3, -2, -1), sign=+1, norm="ortho",
-                mesh=mesh, dtype=jnp.complex128)
+            eff_plan = SphereBoxPlan.full(fft_grid_i)
+        if fft_fam_indices:
+            rbox_plan = eff_plan.plan_to_rbox(
+                axes=(-3, -2, -1), norm="ortho", mesh=mesh, dtype=jnp.complex128)
+        if offgrid_fam_indices:
+            from centroid import es_nufft
+            ov_grid = es_nufft.oversampled_grid(eff_plan.mode_bounds, w=8, sigma=2.0)
+            ov_n_rtot = int(np.prod(ov_grid))
 
     def local(psi, sidx, kvecs, b0, *face_args):
         rw = face_args[:2 * n_fam]
         accs_list = list(face_args[2 * n_fam:])
         z = jnp.int32(0)
 
-        # Fast path: on-grid families via centralized CompactSphereTransform + LocalFourierPlan
-        # on the band-sharded G-sphere BEFORE the band -> G all-to-all.
+        if n_fam:
+            sidx_src = sidx[:, :ngk_src]
+            sidx_box = eff_plan.compact_box_index(sidx_src)
+
+        # On-grid families: shared pruned SphereBoxPlan 3D IFFT + gather on band-sharded ψ.
         if fft_fam_indices:
             grid_f = jnp.asarray(fft_grid_i, dtype=jnp.float64)
             fft_cflats = []
@@ -1211,11 +1175,6 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             bs_tile = max(1, min(n_bs, _FFT_BOX_TILE_BYTES // max(1, 16 * n_rtot)))
             n_bs_tiles = (n_bs + bs_tile - 1) // bs_tile
             n_bs_pad = n_bs_tiles * bs_tile
-            sidx_src = sidx[:, :ngk_src]
-            sidx_box = (
-                eff_sphere_tx.compact_box_index(sidx_src)
-                if eff_sphere_tx is not None else sidx_src
-            )
 
             if single_face:
                 fft_acc_init = tuple(accs_list[i] for i in fft_fam_indices)
@@ -1229,8 +1188,8 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                 kv = kvecs[kk]
                 psi_k = psi[kk] if max_ns_fft == ns else psi[kk, :, :max_ns_fft, :]
                 if n_bs_tiles == 1:
-                    compact_box = _box_kernel(
-                        psi_k[None], sidx_k_2d, fft_grid=box_shape)
+                    compact_box = eff_plan.scatter_to_compact(
+                        psi_k[None], sidx_k_2d, compact_index=True)
                     rbox = rbox_plan(compact_box).reshape(n_bs, n_rtot)
                     gathered = tuple(
                         jnp.take(rbox, cf, axis=1, mode='clip') for cf in fft_cflats_t
@@ -1242,8 +1201,8 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                     psi_tiles = psi_flat.reshape(n_bs_tiles, 1, bs_tile, 1, ngk_src)
 
                     def _ifft_tile(p_tile):
-                        compact_t = _box_kernel(
-                            p_tile, sidx_k_2d, fft_grid=box_shape)
+                        compact_t = eff_plan.scatter_to_compact(
+                            p_tile, sidx_k_2d, compact_index=True)
                         rbox_t = rbox_plan(compact_t).reshape(bs_tile, n_rtot)
                         return tuple(
                             jnp.take(rbox_t, cf, axis=1, mode='clip') for cf in fft_cflats_t
@@ -1292,96 +1251,112 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                     accs_list[2 * fam_i] = fft_accs_out[2 * idx_f]
                     accs_list[2 * fam_i + 1] = fft_accs_out[2 * idx_f + 1]
 
+        # Off-grid families (lattice != fft_grid): SphereBoxPlan.to_points (Barnett ES-NUFFT)
+        # on band-sharded ψ BEFORE the band -> G all-to-all (zero direct-DFT GEMMs).
+        if offgrid_fam_indices:
+            off_rmu = []
+            off_rfracs = []
+            off_weights = []
+            off_lats = []
+            off_mu_pads = []
+            for i in offgrid_fam_indices:
+                mu_pad = int(families[i][0])
+                lat = tuple(int(v) for v in families[i][4])
+                r_i = rw[2 * i][:mu_pad]
+                w_i = rw[2 * i + 1][:mu_pad]
+                lat_f = jnp.asarray(lat, dtype=jnp.float64)
+                off_rmu.append(r_i)
+                off_rfracs.append(r_i.astype(jnp.float64) / lat_f[None, :])
+                off_weights.append(w_i)
+                off_lats.append(lat)
+                off_mu_pads.append(mu_pad)
+            off_rmu_t = tuple(off_rmu)
+            off_rfracs_t = tuple(off_rfracs)
+            off_weights_t = tuple(off_weights)
+            off_lats_t = tuple(off_lats)
+            off_mu_pads_t = tuple(off_mu_pads)
+
+            max_ns_off = max(int(families[i][2]) for i in offgrid_fam_indices)
+            n_bs_off = bc_loc * max_ns_off
+            bs_tile_off = max(1, min(n_bs_off, _FFT_BOX_TILE_BYTES // max(1, 16 * ov_n_rtot)))
+            n_bs_tiles_off = (n_bs_off + bs_tile_off - 1) // bs_tile_off
+
+            if single_face:
+                off_acc_init = tuple(accs_list[i] for i in offgrid_fam_indices)
+            else:
+                off_acc_init = tuple(
+                    v for i in offgrid_fam_indices for v in (accs_list[2 * i], accs_list[2 * i + 1])
+                )
+
+            def one_k_offgrid(carry, kk):
+                sidx_k_2d = jax.lax.dynamic_slice_in_dim(sidx_box, kk, 1, axis=0)
+                kv = kvecs[kk]
+                psi_k = psi[kk] if max_ns_off == ns else psi[kk, :, :max_ns_off, :]
+                out_accs = []
+                for idx_o, fam_i in enumerate(offgrid_fam_indices):
+                    mu_pad, _, ns_s, ns_o, _ = families[fam_i]
+                    ay = carry[idx_o] if single_face else carry[2 * idx_o]
+                    ax_ = None if single_face else carry[2 * idx_o + 1]
+                    r_i = off_rmu_t[idx_o]
+                    lat_i = off_lats_t[idx_o]
+                    psi_fam = psi_k if ns_s == max_ns_off else psi_k[:, :ns_s, :]
+                    n_bs_f = bc_loc * ns_s
+                    if n_bs_tiles_off == 1 or n_bs_f <= bs_tile_off:
+                        u_i = eff_plan.to_points(
+                            psi_fam[None], sidx_k_2d, r_mu=r_i, lattice=lat_i,
+                            norm="ortho", mesh=mesh, compact_index=True,
+                        )[0]
+                    else:
+                        n_tiles_f = (n_bs_f + bs_tile_off - 1) // bs_tile_off
+                        n_pad_f = n_tiles_f * bs_tile_off
+                        psi_flat = psi_fam.reshape(n_bs_f, ngk_src)
+                        if n_pad_f > n_bs_f:
+                            psi_flat = jnp.pad(psi_flat, ((0, n_pad_f - n_bs_f), (0, 0)))
+                        psi_tiles = psi_flat.reshape(n_tiles_f, 1, bs_tile_off, 1, ngk_src)
+
+                        def _nufft_tile(p_tile, _r=r_i, _lat=lat_i):
+                            return eff_plan.to_points(
+                                p_tile, sidx_k_2d, r_mu=_r, lattice=_lat,
+                                norm="ortho", mesh=mesh, compact_index=True,
+                            )
+
+                        u_tiles = jax.lax.map(_nufft_tile, psi_tiles)
+                        u_i = u_tiles.reshape(n_pad_f, off_mu_pads_t[idx_o])[:n_bs_f].reshape(
+                            bc_loc, ns_s, mu_pad)
+
+                    bloch_i = (
+                        jnp.exp(2j * jnp.pi * jnp.sum(kv[None, :] * off_rfracs_t[idx_o], axis=-1))
+                        * off_weights_t[idx_o]
+                    )
+                    X_band = u_i * bloch_i[None, None, :]
+                    Xs = (
+                        X_band if P_ == 1
+                        else jax.lax.all_to_all(X_band, XY, split_axis=2, concat_axis=0, tiled=True)
+                    )
+                    Xy = to_transpose_partner(Xs, px)
+                    if ns_o > ns_s:
+                        Xy = jnp.pad(Xy, ((0, 0), (0, ns_o - ns_s), (0, 0)))
+                    out_accs.append(jax.lax.dynamic_update_slice(ay, Xy[None], (kk, b0, z, z)))
+                    if not single_face:
+                        Xx = jnp.conj(Xs)
+                        if ns_o > ns_s:
+                            Xx = jnp.pad(Xx, ((0, 0), (0, ns_o - ns_s), (0, 0)))
+                        out_accs.append(jax.lax.dynamic_update_slice(ax_, Xx[None], (kk, b0, z, z)))
+                return tuple(out_accs), None
+
+            off_accs_out, _ = jax.lax.scan(
+                one_k_offgrid, off_acc_init, jnp.arange(nk, dtype=jnp.int32), unroll=1)
+            for idx_o, fam_i in enumerate(offgrid_fam_indices):
+                if single_face:
+                    accs_list[fam_i] = off_accs_out[idx_o]
+                else:
+                    accs_list[2 * fam_i] = off_accs_out[2 * idx_o]
+                    accs_list[2 * fam_i + 1] = off_accs_out[2 * idx_o + 1]
+
         if ngk_src < ngk_c:
             psi = jnp.pad(psi, ((0, 0), (0, 0), (0, 0), (0, ngk_c - ngk_src)))
         # (nk, bc_w/P, ns, ngk_c) → (nk, bc_w, ns, ngk_l): the one all-to-all.
         g = jax.lax.all_to_all(psi, XY, split_axis=3, concat_axis=1, tiled=True)
-        if not dft_fam_indices:
-            return (g, *accs_list)
-
-        p = jax.lax.axis_index('x') * py + jax.lax.axis_index('y')
-        idx = jax.lax.dynamic_slice_in_dim(sidx, p * ngk_l, ngk_l, axis=1)
-        G, valid = box_cells_to_miller(idx, fft_grid_i, xp=jnp)         # (nk, ngk_l, 3)
-        twiddles = {}
-        for fam_i in dft_fam_indices:
-            lat = families[fam_i][4]
-            if lat not in twiddles:
-                mx, my, mz = (int(v) for v in lat)
-                grid_i = jnp.asarray((mx, my, mz), dtype=jnp.int32)
-                tw = (
-                    jnp.exp(2j * jnp.pi * jnp.arange(mx, dtype=jnp.float64) / float(mx)),
-                    jnp.exp(2j * jnp.pi * jnp.arange(my, dtype=jnp.float64) / float(my)),
-                    jnp.exp(2j * jnp.pi * jnp.arange(mz, dtype=jnp.float64) / float(mz)),
-                ) if max(mx, my, mz) <= 4096 else None
-                twiddles[lat] = (mx, my, mz, grid_i, tw)
-        fam_tiles = []
-        for fam_i in dft_fam_indices:
-            mu_pad, mu_t, _, _, lat = families[fam_i]
-            r_mu, w_mu = rw[2 * fam_i], rw[2 * fam_i + 1]
-            n_t = int(r_mu.shape[0]) // mu_t
-            _, _, _, grid_i, _ = twiddles[lat]
-            fam_tiles.append((
-                r_mu.reshape(n_t, mu_t, 3),
-                (r_mu.astype(jnp.float64) / grid_i.astype(jnp.float64)[None, :]).reshape(n_t, mu_t, 3),
-                w_mu.reshape(n_t, mu_t),
-            ))
-
-        if single_face:
-            dft_acc_init = tuple(accs_list[i] for i in dft_fam_indices)
-        else:
-            dft_acc_init = tuple(
-                v for i in dft_fam_indices for v in (accs_list[2 * i], accs_list[2 * i + 1])
-            )
-
-        def one_k(carry, kk):
-            gk, Gk, vk, kv = g[kk], G[kk], valid[kk], kvecs[kk]
-            Gx, Gy, Gz = Gk[:, 0:1], Gk[:, 1:2], Gk[:, 2:3]
-            out_accs = []
-            for idx_d, fam_i in enumerate(dft_fam_indices):
-                mu_pad, mu_t, ns_s, ns_o, lat = families[fam_i]
-                ay = carry[idx_d] if single_face else carry[2 * idx_d]
-                ax_ = None if single_face else carry[2 * idx_d + 1]
-                mx, my, mz, grid_i, tw = twiddles[lat]
-                r_t, r_frac_t, w_t = fam_tiles[idx_d]
-                a = (gk if ns_s == ns else gk[:, :ns_s, :]).reshape(bc_w * ns_s, ngk_l)
-
-                def one_tile(args, _tw=tw, _mx=mx, _my=my, _mz=mz, _grid=grid_i, _a=a):
-                    r, r_frac, w = args
-                    if _tw is not None:
-                        ex = _tw[0][jnp.mod(Gx * r[None, :, 0], _mx)]
-                        ey = _tw[1][jnp.mod(Gy * r[None, :, 1], _my)]
-                        ez = _tw[2][jnp.mod(Gz * r[None, :, 2], _mz)]
-                        E = jnp.where(vk[:, None], (ex * ey) * ez, 0.0)
-                    else:
-                        E = _separable_lattice_phase_tile(
-                            Gk, vk, r, fft_grid_i, (_mx, _my, _mz))
-                    bloch = jnp.exp(2j * jnp.pi * jnp.sum(
-                        kv[None, :] * r_frac, axis=-1)) * w * inv_sqrt_n
-                    return (_a @ E) * bloch[None, :]
-
-                from lxkit import ordered_psum_scatter
-                X = jax.lax.map(one_tile, (r_t, r_frac_t, w_t))
-                X = jnp.moveaxis(X, 0, 1).reshape(bc_w, ns_s, -1)[:, :, :mu_pad]
-                Xs = ordered_psum_scatter(X, XY, scatter_dimension=2, tiled=True)
-                Xy = to_transpose_partner(Xs, px)
-                if ns_o > ns_s:
-                    Xy = jnp.pad(Xy, ((0, 0), (0, ns_o - ns_s), (0, 0)))
-                out_accs.append(jax.lax.dynamic_update_slice(ay, Xy[None], (kk, b0, z, z)))
-                if not single_face:
-                    Xx = jnp.conj(Xs)
-                    if ns_o > ns_s:
-                        Xx = jnp.pad(Xx, ((0, 0), (0, ns_o - ns_s), (0, 0)))
-                    out_accs.append(jax.lax.dynamic_update_slice(ax_, Xx[None], (kk, b0, z, z)))
-            return tuple(out_accs), None
-
-        dft_accs_out, _ = jax.lax.scan(
-            one_k, dft_acc_init, jnp.arange(nk, dtype=jnp.int32), unroll=1)
-        for idx_d, fam_i in enumerate(dft_fam_indices):
-            if single_face:
-                accs_list[fam_i] = dft_accs_out[idx_d]
-            else:
-                accs_list[2 * fam_i] = dft_accs_out[2 * idx_d]
-                accs_list[2 * fam_i + 1] = dft_accs_out[2 * idx_d + 1]
         return (g, *accs_list)
 
     rep = P()
@@ -1691,12 +1666,9 @@ def load_parent_psi_G(
             host_tile = next(iter(host_tiles.values()))
     ngk_in = int(loader.ngkmax)
     _sphere_tx = None
-    if any(
-        _should_use_fft_face_sampling(fft_grid, lat, mu_pad, ngk_in)
-        for mu_pad, _, _, _, lat in fam_specs
-    ):
-        from common.wfn_transforms import CompactSphereTransform
-        _sphere_tx = CompactSphereTransform.from_box_index(
+    if fam_specs and ngk_in > 0:
+        from common.sphere_fft import SphereBoxPlan
+        _sphere_tx = SphereBoxPlan.from_box_index(
             sidx_np[:, :ngk_in], fft_grid)
     t_read = t_xform = t_keep = 0.0
     import time as _time
@@ -1965,8 +1937,8 @@ def load_parent_psi_G(
     )
     _mode_lbl = (
         "FFT" if _n_fft_fam == n_fam
-        else "DFT" if _n_fft_fam == 0
-        else "FFT/DFT"
+        else "NUFFT" if _n_fft_fam == 0
+        else "FFT/NUFFT"
     )
     dft_tag = ("" if not n_fam else f" + centroid {_mode_lbl}" if n_fam == 1
                else f" + {n_fam}-family centroid {_mode_lbl}")

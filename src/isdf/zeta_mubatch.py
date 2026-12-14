@@ -815,69 +815,253 @@ def route_g_host_stage0_peak_bytes(
     return int(rows_bytes) + (d_own if int(n_pc) < int(n_src) else 0) + in_flight
 
 
-def _route_g_stage0_ph_kernel(mesh: Mesh, n_pc: int):
-    """Cached Stage-0 parent phase table ``ph (n_pc, ngk_l, b)`` on ``P(None, _XY, None)``."""
-    key = ('route_g_s0_ph', _mesh_id(mesh), int(n_pc))
+_STAGE0_FFT_BOX_TILE_BYTES = 128 * 2**20
+
+
+def _eval_xb_via_sphere_fft(
+    psi_c: jax.Array,
+    g3_p: jax.Array,
+    kvecs_p: jax.Array,
+    xmu: jax.Array,
+    live: jax.Array,
+    *,
+    fft_grid: tuple[int, int, int],
+    mesh: Mesh,
+    on_grid: bool = False,
+) -> jax.Array:
+    """Evaluate ``X_B = psi_{kns}(r_mu) * live`` from G-sharded ``psi_c = conj(psi_G)``.
+
+    Routes strictly through :class:`common.sphere_fft.SphereBoxPlan` (pruned/full 3D IFFT
+    on-grid, Barnett ES Type-2 NUFFT off-grid) — zero direct-DFT phase GEMMs and zero
+    ``O(n_G * b)`` phase matrices.  Tiles ``(width, ns)`` whenever the 3D FFT box would
+    exceed 128 MiB per rank.
+    """
+    from common.sphere_fft import SphereBoxPlan, _apply_bloch_phase_frac_points
+
+    grid = tuple(int(v) for v in fft_grid)
+    nx, ny, nz = grid
+    plan = SphereBoxPlan.full(grid)
+    psi_val = jnp.conj(psi_c)  # (n_pc, width, ns, ngk_l)
+    n_pc, width, ns, ngk_l = (int(v) for v in psi_val.shape)
+    b_dim = int(xmu.shape[0])
+
+    if on_grid:
+        box_vol = nx * ny * nz
+        grid_f = jnp.asarray(grid, dtype=jnp.float64)
+        grid_i = jnp.asarray(grid, dtype=jnp.int32)
+        r_idx = jnp.mod(jnp.rint(xmu * grid_f[None, :]).astype(jnp.int32), grid_i[None, :])
+    else:
+        from centroid import es_nufft
+        ov_grid = es_nufft.oversampled_grid(plan.mode_bounds, w=8, sigma=2.0)
+        box_vol = int(np.prod(ov_grid))
+        r_idx = None
+
+    def _scatter_k(p_k, g_k):
+        # p_k: (*lead, ngk_l), g_k: (ngk_l, 3). All non-DC G vectors are unique per rank;
+        # pad slots share (0, 0, 0) with psi_val == 0, so sum DC slots separately to
+        # guarantee zero-sentinel gather never clobbers G = (0, 0, 0).
+        gx, gy, gz = g_k[:, 0], g_k[:, 1], g_k[:, 2]
+        is_dc = ((gx % nx) == 0) & ((gy % ny) == 0) & ((gz % nz) == 0)
+        dc_mask = is_dc.reshape((1,) * (p_k.ndim - 1) + (ngk_l,))
+        dc_sum = jnp.sum(jnp.where(dc_mask, p_k, jnp.zeros((), dtype=p_k.dtype)), axis=-1)
+        box = plan.scatter_gvecs(p_k, gx, gy, gz, mask=~is_dc)
+        return box.at[..., 0, 0, 0].set(dc_sum)
+
+    def _eval_block(p_blk):
+        cbox = jax.vmap(_scatter_k, in_axes=(0, 0))(p_blk, g3_p)
+        if on_grid:
+            vals = plan.to_points(cbox, r_mu=r_idx, lattice=grid, norm="ortho", mesh=mesh)
+            return _apply_bloch_phase_frac_points(vals, kvecs_p, xmu, sign=1)
+        return plan.to_points(cbox, u_frac=xmu, norm="ortho", mesh=mesh, kvecs_frac=kvecs_p)
+
+    n_ws = width * ns
+    ws_tile = max(1, min(n_ws, _STAGE0_FFT_BOX_TILE_BYTES // max(1, 16 * n_pc * box_vol)))
+    if ws_tile >= n_ws:
+        X_c = _eval_block(psi_val)
+    else:
+        n_tiles = (n_ws + ws_tile - 1) // ws_tile
+        n_pad = n_tiles * ws_tile
+        p_flat = psi_val.reshape(n_pc, n_ws, ngk_l)
+        if n_pad > n_ws:
+            p_flat = jnp.pad(p_flat, ((0, 0), (0, n_pad - n_ws), (0, 0)))
+        p_tiles = p_flat.reshape(n_pc, n_tiles, ws_tile, ngk_l)
+        p_tiles = jnp.moveaxis(p_tiles, 1, 0)  # (n_tiles, n_pc, ws_tile, ngk_l)
+        x_tiles = jax.lax.map(_eval_block, p_tiles)  # (n_tiles, n_pc, ws_tile, b)
+        X_c = jnp.moveaxis(x_tiles, 0, 1).reshape(n_pc, n_pad, b_dim)[:, :n_ws, :].reshape(
+            n_pc, width, ns, b_dim)
+
+    return ordered_psum(X_c, _XY) * live[None, None, None, :]
+
+
+def _gather_xb_p_from_face(
+    psi_face: jax.Array,
+    slots: jax.Array,
+    live: jax.Array,
+    p0: jax.Array,
+    *,
+    n_pc: int,
+    ns: int,
+    py: int,
+    zero_small_spinors: bool = False,
+) -> jax.Array:
+    """Gather the ``b`` batch centroid slots for ``n_pc`` parents from ``psi_nmu_parent``.
+
+    ``psi_face`` is local shard of ``P(None, 'x', None, 'y')`` with shape
+    ``(n_src, nb_loc_face, ns_face, mu_loc)``.  Returns ``xb_p_x`` with shape
+    ``(n_pc, nb_loc_face, ns, b)`` at ``P(None, 'x', None, None)`` using ONE
+    ``psum('y')`` across only ``sqrt(P)`` ranks (zero collectives at ``P = 1``).
+    """
+    mu_loc = int(psi_face.shape[3])
+    lo_y = jax.lax.axis_index('y') * jnp.int32(mu_loc)
+    in_y = (slots >= lo_y) & (slots < lo_y + jnp.int32(mu_loc)) & (live > 0.0)
+    local_mu = jnp.where(in_y, slots - lo_y, jnp.int32(0))
+    psi_p = jax.lax.dynamic_slice_in_dim(psi_face, p0, n_pc, axis=0)
+    if ns < int(psi_p.shape[2]):
+        psi_p = psi_p[:, :, :ns, :]
+    if zero_small_spinors and int(psi_p.shape[2]) == 4:
+        psi_p = psi_p.at[:, :, 2:, :].set(0.0)
+    gathered_y = jnp.take(psi_p, local_mu, axis=3)
+    w_y = jnp.where(in_y, live, jnp.zeros((), dtype=live.dtype)).astype(gathered_y.real.dtype)
+    gathered_y = gathered_y * w_y[None, None, None, :]
+    return gathered_y if py == 1 else jax.lax.psum(gathered_y, 'y')  # exact-reduce: disjoint one-hot centroid shard select along 'y'
+
+
+def _slice_xb_band_chunk_from_face(
+    xb_p_x: jax.Array,
+    b0: jax.Array,
+    width: int,
+    *,
+    px: int,
+    band_offset: int = 0,
+) -> jax.Array:
+    """Slice bands ``[b0, b0 + width)`` from ``xb_p_x`` (``P(None, 'x', None, None)``) -> replicated ``xb``."""
+    nb_loc_f = int(xb_p_x.shape[1])
+    lo_x = jax.lax.axis_index('x') * jnp.int32(nb_loc_f)
+    b_glob = b0 + jnp.int32(band_offset) + jnp.arange(width, dtype=jnp.int32)
+    in_x = (b_glob >= lo_x) & (b_glob < lo_x + jnp.int32(nb_loc_f))
+    local_b = jnp.where(in_x, b_glob - lo_x, jnp.int32(0))
+    xb_part = jnp.take(xb_p_x, local_b, axis=1)
+    xb_part = jnp.where(
+        in_x[None, :, None, None], xb_part, jnp.zeros((), dtype=xb_part.dtype))
+    return xb_part if px == 1 else jax.lax.psum(xb_part, 'x')  # exact-reduce: disjoint one-hot band shard select along 'x'
+
+
+def _route_g_stage0_face_xb_kernel(
+    mesh: Mesh, n_pc: int, ns: int, *, zero_small_spinors: bool = False,
+):
+    """Cached Stage-0 ``xb_p_x (n_pc, nb_face, ns, b)`` gather from resident ``psi_nmu_parent``."""
+    key = ('route_g_s0_face_xb', _mesh_id(mesh), int(n_pc), int(ns), bool(zero_small_spinors))
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
     n_pc_i = int(n_pc)
+    ns_i = int(ns)
+    py_i = int(mesh.shape['y'])
+    z_small = bool(zero_small_spinors)
 
     @partial(shard_map, mesh=mesh,
-             in_specs=(P(), P(None, _XY, None), P(), P()),
-             out_specs=P(None, _XY, None), check_vma=False)
-    def _ph(kvecs, g3, xmu, p0):
-        kg = (jax.lax.dynamic_slice_in_dim(kvecs, p0, n_pc_i, axis=0)[:, None, :]
-              + jax.lax.dynamic_slice_in_dim(g3, p0, n_pc_i, axis=0).astype(jnp.float64))
-        return jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
+             in_specs=(P(None, 'x', None, 'y'), P(), P(), P()),
+             out_specs=P(None, 'x', None, None), check_vma=False)
+    def _gather(psi_face, slots, live, p0):
+        return _gather_xb_p_from_face(
+            psi_face, slots, live, p0, n_pc=n_pc_i, ns=ns_i, py=py_i,
+            zero_small_spinors=z_small)
 
-    fn = jax.jit(_ph)
+    fn = jax.jit(_gather)
     _kernel_cache[key] = fn
     return fn
 
 
-def _route_g_stage0_step_kernel(mesh: Mesh, N: int, width: int, *, both: bool):
-    """Cached donated Stage-0 band-chunk update (uses normal ``lax.psum``, returns sync token)."""
+def _route_g_stage0_step_kernel(
+    mesh: Mesh,
+    fft_grid: tuple[int, int, int],
+    width: int,
+    *,
+    both: bool,
+    use_psi_face: bool = False,
+    on_grid: bool = False,
+    band_offset: int = 0,
+):
+    """Cached donated Stage-0 band-chunk update (reuses ``psi_nmu_parent`` or SphereBoxPlan FFT)."""
     from isdf.pair_kernels import pair_projectors_lr
-    key = ('route_g_s0_step', _mesh_id(mesh), int(N), int(width), bool(both))
+    grid_i = tuple(int(v) for v in fft_grid)
+    key = ('route_g_s0_step', _mesh_id(mesh), grid_i, int(width), bool(both),
+           bool(use_psi_face), bool(on_grid), int(band_offset))
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
     w_i = int(width)
-    inv_sqrt_N = 1.0 / math.sqrt(float(N))
+    px_i = int(mesh.shape['x'])
+    b_off_i = int(band_offset)
     D_LOC = P(None, None, None, None, _XY)
     G_ = P(None, None, None, _XY)
-    PH_ = P(None, _XY, None)
+    XB_X = P(None, 'x', None, None)
+    G3_ = P(None, _XY, None)
 
-    if both:
-        @partial(shard_map, mesh=mesh,
-                 in_specs=((D_LOC, D_LOC), G_, PH_, P(), P(), P(), P(), P(), P()),
-                 out_specs=((D_LOC, D_LOC), P()), check_vma=False)
-        def _step(acc, psi_c, ph, live, w_l, w_r, b0, off, hi):
-            b_idx = jnp.arange(w_i, dtype=jnp.int32)
-            mask = ((b_idx >= off) & (b_idx < hi)).astype(w_l.dtype)
-            wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, w_i, axis=0) * mask
-            wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, w_i, axis=0) * mask
-            X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) * inv_sqrt_N
-            xb = ordered_psum(X_c, _XY) * live[None, None, None, :]
-            dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
-            dl_new = acc[0] + dl_c
-            dr_new = acc[1] + dr_c
-            return (dl_new, dr_new), jnp.real(dl_new.reshape(-1)[0])
+    if use_psi_face:
+        if both:
+            @partial(shard_map, mesh=mesh,
+                     in_specs=((D_LOC, D_LOC), G_, XB_X, P(), P(), P(), P(), P()),
+                     out_specs=((D_LOC, D_LOC), P()), check_vma=False)
+            def _step(acc, psi_c, xb_p_x, w_l, w_r, b0, off, hi):
+                b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                mask = ((b_idx >= off) & (b_idx < hi)).astype(w_l.dtype)
+                wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, w_i, axis=0) * mask
+                wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, w_i, axis=0) * mask
+                xb = _slice_xb_band_chunk_from_face(xb_p_x, b0, w_i, px=px_i, band_offset=b_off_i)
+                dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
+                dl_new = acc[0] + dl_c
+                dr_new = acc[1] + dr_c
+                return (dl_new, dr_new), jnp.real(dl_new.reshape(-1)[0])
+        else:
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(D_LOC, G_, XB_X, P(), P(), P(), P()),
+                     out_specs=(D_LOC, P()), check_vma=False)
+            def _step(acc, psi_c, xb_p_x, w_a, b0, off, hi):
+                b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                mask = ((b_idx >= off) & (b_idx < hi)).astype(w_a.dtype)
+                wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, w_i, axis=0) * mask
+                xb = _slice_xb_band_chunk_from_face(xb_p_x, b0, w_i, px=px_i, band_offset=b_off_i)
+                x_t = jnp.transpose(xb, (0, 2, 3, 1))
+                d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
+                d_new = acc + d_c
+                return d_new, jnp.real(d_new.reshape(-1)[0])
     else:
-        @partial(shard_map, mesh=mesh,
-                 in_specs=(D_LOC, G_, PH_, P(), P(), P(), P(), P()),
-                 out_specs=(D_LOC, P()), check_vma=False)
-        def _step(acc, psi_c, ph, live, w_a, b0, off, hi):
-            b_idx = jnp.arange(w_i, dtype=jnp.int32)
-            mask = ((b_idx >= off) & (b_idx < hi)).astype(w_a.dtype)
-            wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, w_i, axis=0) * mask
-            X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) * inv_sqrt_N
-            xb = ordered_psum(X_c, _XY) * live[None, None, None, :]
-            x_t = jnp.transpose(xb, (0, 2, 3, 1))
-            d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
-            d_new = acc + d_c
-            return d_new, jnp.real(d_new.reshape(-1)[0])
+        if both:
+            @partial(shard_map, mesh=mesh,
+                     in_specs=((D_LOC, D_LOC), G_, P(), G3_, P(), P(), P(), P(), P(), P(), P(), P()),
+                     out_specs=((D_LOC, D_LOC), P()), check_vma=False)
+            def _step(acc, psi_c, kvecs, g3, xmu, live, p0, w_l, w_r, b0, off, hi):
+                n_pc_loc = int(psi_c.shape[0])
+                b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                mask = ((b_idx >= off) & (b_idx < hi)).astype(w_l.dtype)
+                wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, w_i, axis=0) * mask
+                wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, w_i, axis=0) * mask
+                kvecs_p = jax.lax.dynamic_slice_in_dim(kvecs, p0, n_pc_loc, axis=0)
+                g3_p = jax.lax.dynamic_slice_in_dim(g3, p0, n_pc_loc, axis=0)
+                xb = _eval_xb_via_sphere_fft(
+                    psi_c, g3_p, kvecs_p, xmu, live, fft_grid=grid_i, mesh=mesh, on_grid=on_grid)
+                dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
+                dl_new = acc[0] + dl_c
+                dr_new = acc[1] + dr_c
+                return (dl_new, dr_new), jnp.real(dl_new.reshape(-1)[0])
+        else:
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(D_LOC, G_, P(), G3_, P(), P(), P(), P(), P(), P(), P()),
+                     out_specs=(D_LOC, P()), check_vma=False)
+            def _step(acc, psi_c, kvecs, g3, xmu, live, p0, w_a, b0, off, hi):
+                n_pc_loc = int(psi_c.shape[0])
+                b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                mask = ((b_idx >= off) & (b_idx < hi)).astype(w_a.dtype)
+                wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, w_i, axis=0) * mask
+                kvecs_p = jax.lax.dynamic_slice_in_dim(kvecs, p0, n_pc_loc, axis=0)
+                g3_p = jax.lax.dynamic_slice_in_dim(g3, p0, n_pc_loc, axis=0)
+                xb = _eval_xb_via_sphere_fft(
+                    psi_c, g3_p, kvecs_p, xmu, live, fft_grid=grid_i, mesh=mesh, on_grid=on_grid)
+                x_t = jnp.transpose(xb, (0, 2, 3, 1))
+                d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
+                d_new = acc + d_c
+                return d_new, jnp.real(d_new.reshape(-1)[0])
 
     fn = jax.jit(_step, donate_argnums=(0,))
     _kernel_cache[key] = fn
@@ -986,10 +1170,16 @@ class RouteGHostPipeline:
         split_lr_psi: bool = False,
         nb_r_tot: int | None = None,
         nb_chunk: int | None = None,
+        use_psi_face: bool = False,
+        psi_face_shape: tuple[int, int, int, int] | None = None,
+        on_grid: bool = False,
+        zero_small_spinors: bool = False,
+        band_offset: int = 0,
     ):
         from common.collectives import device_put_process_local_cached
 
         self.mesh = mesh
+        self.fft_grid = tuple(int(v) for v in fft_grid)
         self.P = _mesh_size(mesh)
         self.ns = int(ns)
         self.b = int(b)
@@ -1010,8 +1200,17 @@ class RouteGHostPipeline:
         self.n_lr = 1 if self.equal_windows else 2
         self.nb_r_tot = int(nb_r_tot) if (self.split_lr_psi and nb_r_tot is not None) else self.nb_l_tot
         self.nb_l_split = None if nb_l_split is None else int(nb_l_split)
-        self.N = int(np.prod(fft_grid))
+        self.N = int(np.prod(self.fft_grid))
         self.planes_ex = planes_ex
+        self.use_psi_face = bool(use_psi_face)
+        self.psi_face_shape = (
+            None if psi_face_shape is None else tuple(int(v) for v in psi_face_shape)
+        )
+        if self.use_psi_face and self.psi_face_shape is None:
+            raise ValueError("RouteGHostPipeline(use_psi_face=True) requires psi_face_shape")
+        self.on_grid = bool(on_grid)
+        self.zero_small_spinors = bool(zero_small_spinors)
+        self.band_offset = int(band_offset)
 
         self.nb_c_1, self.nb_c_2 = route_g_band_chunk_widths(
             n_pc=self.n_pc, ns=self.ns, b=self.b, ngk_l=self.ngk_l,
@@ -1029,7 +1228,9 @@ class RouteGHostPipeline:
         self.single_chunk = (len(self.p0s) == 1)
         self.rep = NamedSharding(mesh, P())
         self.psi_sharding = NamedSharding(mesh, P(None, None, None, _XY))
-        self._ph_sharding = NamedSharding(mesh, P(None, _XY, None))
+        self._g3_sharding = NamedSharding(mesh, P(None, _XY, None))
+        self._face_sharding = NamedSharding(mesh, P(None, 'x', None, 'y'))
+        self._xb_x_sharding = NamedSharding(mesh, P(None, 'x', None, None))
         self._d_loc_sharding = NamedSharding(mesh, P(None, None, None, None, _XY))
         self._d_own_sharding = NamedSharding(mesh, P(None, None, _XY, None, None))
 
@@ -1056,17 +1257,20 @@ class RouteGHostPipeline:
 
         # Pre-compile Stage-0 support executables from abstract shapes (0 HBM allocs).
         S = jax.ShapeDtypeStruct
-        kvecs_abs = S((self.n_src, 3), jnp.float64, sharding=self.rep)
-        g3_abs = S((self.n_src, self.ngk_g, 3), jnp.int32, sharding=NamedSharding(mesh, P(None, _XY, None)))
-        xmu_abs = S((self.b, 3), jnp.float64, sharding=self.rep)
         i32_abs = S((), jnp.int32, sharding=self.rep)
         d_loc_abs = S((self.n_pc, self.ns, self.b, self.ns, self.ngk_g),
                       jnp.complex128, sharding=self._d_loc_sharding)
         d_own_abs = S((self.n_src, self.ns, self.P * self.n_lr * self.c, self.ns, self.ngk_g + 1),
                       jnp.complex128, sharding=self._d_own_sharding)
-        self._ph_ex, _ = _compile_phase(
-            _route_g_stage0_ph_kernel(mesh, self.n_pc),
-            kvecs_abs, g3_abs, xmu_abs, i32_abs)
+        self._xb_face_ex = None
+        if self.use_psi_face:
+            face_abs = S(self.psi_face_shape, jnp.complex128, sharding=self._face_sharding)
+            slots_abs = S((self.b,), jnp.int32, sharding=self.rep)
+            live_abs = S((self.b,), jnp.float64, sharding=self.rep)
+            self._xb_face_ex, _ = _compile_phase(
+                _route_g_stage0_face_xb_kernel(
+                    mesh, self.n_pc, self.ns, zero_small_spinors=self.zero_small_spinors),
+                face_abs, slots_abs, live_abs, i32_abs)
         self._zeros_d_loc_ex = _zero_program(d_loc_abs)
         self._zeros_D_ex = None if self.single_chunk else _zero_program(d_own_abs)
         sc_fn = _route_g_stage0_scatter_kernel(
@@ -1111,19 +1315,39 @@ class RouteGHostPipeline:
                           jnp.complex128, sharding=self._d_loc_sharding)
             psi_abs = S((self.n_pc, int(width), self.ns, self.ngk_g),
                         jnp.complex128, sharding=self.psi_sharding)
-            ph_abs = S((self.n_pc, self.ngk_g, self.b), jnp.complex128, sharding=self._ph_sharding)
-            live_abs = S((self.b,), jnp.float64, sharding=self.rep)
             w_abs = S((int(len_w),), w_dtype, sharding=self.rep)
             i32_abs = S((), jnp.int32, sharding=self.rep)
-            fn = _route_g_stage0_step_kernel(self.mesh, self.N, int(width), both=both)
-            if both:
-                ex, _ = _compile_phase(
-                    fn, (d_loc_abs, d_loc_abs), psi_abs, ph_abs, live_abs,
-                    w_abs, w_abs, i32_abs, i32_abs, i32_abs)
+            fn = _route_g_stage0_step_kernel(
+                self.mesh, self.fft_grid, int(width), both=both,
+                use_psi_face=self.use_psi_face, on_grid=self.on_grid,
+                band_offset=self.band_offset)
+            if self.use_psi_face:
+                xb_x_abs = S(
+                    (self.n_pc, int(self.psi_face_shape[1]), self.ns, self.b),
+                    jnp.complex128, sharding=self._xb_x_sharding)
+                if both:
+                    ex, _ = _compile_phase(
+                        fn, (d_loc_abs, d_loc_abs), psi_abs, xb_x_abs,
+                        w_abs, w_abs, i32_abs, i32_abs, i32_abs)
+                else:
+                    ex, _ = _compile_phase(
+                        fn, d_loc_abs, psi_abs, xb_x_abs,
+                        w_abs, i32_abs, i32_abs, i32_abs)
             else:
-                ex, _ = _compile_phase(
-                    fn, d_loc_abs, psi_abs, ph_abs, live_abs,
-                    w_abs, i32_abs, i32_abs, i32_abs)
+                kvecs_abs = S((self.n_src, 3), jnp.float64, sharding=self.rep)
+                g3_abs = S((self.n_src, self.ngk_g, 3), jnp.int32, sharding=self._g3_sharding)
+                xmu_abs = S((self.b, 3), jnp.float64, sharding=self.rep)
+                live_abs = S((self.b,), jnp.float64, sharding=self.rep)
+                if both:
+                    ex, _ = _compile_phase(
+                        fn, (d_loc_abs, d_loc_abs), psi_abs, kvecs_abs, g3_abs,
+                        xmu_abs, live_abs, i32_abs,
+                        w_abs, w_abs, i32_abs, i32_abs, i32_abs)
+                else:
+                    ex, _ = _compile_phase(
+                        fn, d_loc_abs, psi_abs, kvecs_abs, g3_abs,
+                        xmu_abs, live_abs, i32_abs,
+                        w_abs, i32_abs, i32_abs, i32_abs)
             self._step_ex_cache[key] = ex
         return ex
 
@@ -1224,9 +1448,15 @@ class RouteGHostPipeline:
         l_len: int | None = None,
         r_len: int | None = None,
         zero_small_spinors: bool = False,
+        psi_nmu_parent=None,
+        slots=None,
     ):
         """Run Stage 0 (1-thread double-buffered async H2D) then dispatch Stages 1-4 via ``planes_ex``."""
         from common.collectives import device_put_process_local_cached
+
+        if self.use_psi_face and (psi_nmu_parent is None or slots is None):
+            raise ValueError(
+                "RouteGHostPipeline(use_psi_face=True) requires psi_nmu_parent and slots")
 
         # Pre-plan the flat chunk sequence across every p0 and Phase-1 -> Phase-2
         # transition so the dedicated 1-thread H2D producer prefetches across
@@ -1335,7 +1565,7 @@ class RouteGHostPipeline:
                         prev_chunk.delete()
                     prev_chunk = None
 
-            def _consume_segment(acc, seg_desc, ph_cur):
+            def _consume_segment(acc, seg_desc, xb_p_cur, p0_dev_cur):
                 nonlocal prev_tok, prev_chunk, cur_chunk, nxt_fut
                 lo_g, abs_b0s, b_offs, eff_end, width, w_a, w_b, both = seg_desc
                 if not abs_b0s:
@@ -1352,14 +1582,24 @@ class RouteGHostPipeline:
                     # Place worker-packed host buffers on device strictly on the main thread
                     # (ZERO JAX / PJRT off-thread calls!).
                     cur_chunk = self._enqueue_device_chunk(packed_chunk)
-                    if both:
-                        acc, tok = step_ex(
-                            acc, cur_chunk, ph_cur, live, w_a, w_b,
-                            b0_devs[k], off_devs[k], hi_devs[k])
+                    if self.use_psi_face:
+                        if both:
+                            acc, tok = step_ex(
+                                acc, cur_chunk, xb_p_cur, w_a, w_b,
+                                b0_devs[k], off_devs[k], hi_devs[k])
+                        else:
+                            acc, tok = step_ex(
+                                acc, cur_chunk, xb_p_cur, w_a,
+                                b0_devs[k], off_devs[k], hi_devs[k])
                     else:
-                        acc, tok = step_ex(
-                            acc, cur_chunk, ph_cur, live, w_a,
-                            b0_devs[k], off_devs[k], hi_devs[k])
+                        if both:
+                            acc, tok = step_ex(
+                                acc, cur_chunk, kvecs, g3, xmu, live, p0_dev_cur,
+                                w_a, w_b, b0_devs[k], off_devs[k], hi_devs[k])
+                        else:
+                            acc, tok = step_ex(
+                                acc, cur_chunk, kvecs, g3, xmu, live, p0_dev_cur,
+                                w_a, b0_devs[k], off_devs[k], hi_devs[k])
                     # Bounded 2-slot ring eviction: wait for chunk (g - 1) and free its
                     # slot BEFORE submitting chunk (g + 1) into that same ring slot.
                     # Never drains eagerly at Phase-1 -> Phase-2 or p0 -> p0+1 boundaries!
@@ -1377,11 +1617,14 @@ class RouteGHostPipeline:
                 D = None if self.single_chunk else self._zeros_D_ex()
                 for p_idx, _p0, seg1, seg2 in p_plans:
                     p0_dev = self._p0_devs[p_idx]
-                    ph = self._ph_ex(kvecs, g3, xmu, p0_dev)
+                    ph = (
+                        self._xb_face_ex(psi_nmu_parent, slots, live, p0_dev)
+                        if self.use_psi_face else None
+                    )
                     D_l = None
                     D_r = None
                     if self.split_lr_psi:
-                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph)
+                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph, p0_dev)
                         inc_val = float(include_l_in_r)
                         if inc_val != 0.0:
                             inc_dev = (
@@ -1392,17 +1635,17 @@ class RouteGHostPipeline:
                         else:
                             D_r = self._zeros_d_loc_ex()
                         if seg2 is not None:
-                            D_r = _consume_segment(D_r, seg2, ph)
+                            D_r = _consume_segment(D_r, seg2, ph, p0_dev)
                     elif self.equal_windows:
-                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph)
+                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph, p0_dev)
                     elif seg2 is not None:
                         D_l, D_r = _consume_segment(
-                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph)
-                        D_r = _consume_segment(D_r, seg2, ph)
+                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph, p0_dev)
+                        D_r = _consume_segment(D_r, seg2, ph, p0_dev)
                     else:
                         D_l, D_r = _consume_segment(
-                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph)
-                    if hasattr(ph, "delete") and not ph.is_deleted():
+                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph, p0_dev)
+                    if ph is not None and hasattr(ph, "delete") and not ph.is_deleted():
                         ph.delete()
                     ph = None
                     if self.single_chunk:
@@ -1490,7 +1733,11 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         zc_static=None,
                         stop_at: str | None = None,
                         nb_l_split: int | None = None,
-                        split_lr_psi: bool = False):
+                        split_lr_psi: bool = False,
+                        use_psi_face: bool = False,
+                        on_grid: bool = False,
+                        zero_small_spinors: bool = False,
+                        band_offset: int = 0):
     """Compile-once executable for one μ batch on route G.
 
     Returns ``fn(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt) -> rows``,
@@ -1561,7 +1808,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     P_ = spec['P_']
     c = spec['c']
     n_src = spec['n_src']
-    N = spec['N']
     Q = spec['Q']
     equal_windows = spec['equal_windows']
     n_lr = spec['n_lr']
@@ -1576,8 +1822,16 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         raise ValueError("make_route_g_kernel: split_lr_psi=True requires equal_windows=False")
     nb_l_split_i = None if nb_l_split is None else int(nb_l_split)
     nb_chunk_i = None if nb_chunk is None else max(1, int(nb_chunk))
+    use_psi_face = bool(use_psi_face)
+    on_grid = bool(on_grid)
+    zero_small_spinors = bool(zero_small_spinors)
+    band_offset_i = int(band_offset)
+    fft_grid_i = tuple(int(v) for v in fft_grid)
+    px_i = int(mesh.shape['x'])
+    py_i = int(mesh.shape['y'])
     key = ('route_g', *spec['spec_key'], int(n_pc), nb_chunk_i,
-           nb_l_split_i, split_lr_psi)
+           nb_l_split_i, split_lr_psi, use_psi_face, on_grid,
+           zero_small_spinors, band_offset_i)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -1586,7 +1840,8 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     G_ = P(None, None, None, _XY)
     R_ = P(_XY)
     psi_in_spec = (G_, G_) if split_lr_psi else G_
-    base_in_specs = (psi_in_spec, P(), P(), P(), P(None, _XY, None), P(), P(), P(), P(),
+    src5_spec = P(None, 'x', None, 'y') if use_psi_face else P(None, _XY, None)
+    base_in_specs = (psi_in_spec, P(), P(), P(), src5_spec, P(), P(), P(), P(),
                      P(), (R_, R_))
     in_specs = (*base_in_specs, P()) if split_lr_psi else base_in_specs
 
@@ -1613,25 +1868,35 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         def source(D, p0):
             """Steps 1-3 for the n_pc parents from p0, written into the owner's D̃."""
             sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc, axis=0)
-            # 1-2. X_B = ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N, one psum, then G-space pair GEMM.
-            kg = sl(kvecs)[:, None, :] + sl(g3).astype(jnp.float64)     # (k, Gp, 3)
-            ph = jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
+            if use_psi_face:
+                # Fast path: reuse resident psi_nmu_parent (g3 arg = psi_face, xmu arg = slots).
+                # Zero FFTs, zero direct-DFT phase GEMMs, zero P-way ordered_psum!
+                xb_p_x = _gather_xb_p_from_face(
+                    g3, xmu, live, p0, n_pc=n_pc, ns=ns, py=py_i,
+                    zero_small_spinors=zero_small_spinors)
+            else:
+                kvecs_p = sl(kvecs)
+                g3_p = sl(g3)
 
             def _fetch_psi(src, b0, width):
                 if int(src.shape[1]) == width:
                     return src
                 return jax.lax.dynamic_slice_in_dim(src, b0, width, axis=1)
 
-            def _eval_xb(psi_c):
-                X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
-                return ordered_psum(X_c, _XY) * live[None, None, None, :]
+            def _eval_xb(psi_c, b0, width):
+                if use_psi_face:
+                    return _slice_xb_band_chunk_from_face(
+                        xb_p_x, b0, width, px=px_i, band_offset=band_offset_i)
+                return _eval_xb_via_sphere_fft(
+                    psi_c, g3_p, kvecs_p, xmu, live,
+                    fft_grid=fft_grid_i, mesh=mesh, on_grid=on_grid)
 
-            def _x_and_gemm_one(psi_c, w_c):
-                x_t = jnp.transpose(_eval_xb(psi_c), (0, 2, 3, 1))
+            def _x_and_gemm_one(psi_c, w_c, b0, width):
+                x_t = jnp.transpose(_eval_xb(psi_c, b0, width), (0, 2, 3, 1))
                 return jnp.einsum('kamn,kndr->kamdr', x_t * w_c, psi_c)
 
-            def _x_and_gemm_lr(psi_c, wl_c, wr_c):
-                return pair_projectors_lr(_eval_xb(psi_c), psi_c, wl_c, wr_c)
+            def _x_and_gemm_lr(psi_c, wl_c, wr_c, b0, width):
+                return pair_projectors_lr(_eval_xb(psi_c, b0, width), psi_c, wl_c, wr_c)
 
             def _scan_band_range(src, w_a, w_b, b_start, b_len, width, d_init, *, both: bool):
                 if b_len <= width:
@@ -1642,10 +1907,10 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     if both:
                         wb_c = (w_b if (b_start == 0 and int(w_b.shape[0]) == b_len)
                                 else jax.lax.dynamic_slice_in_dim(w_b, b0, b_len, axis=0))
-                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c, b0, b_len)
                         return ((dl_c, dr_c) if d_init is None
                                 else (d_init[0] + dl_c, d_init[1] + dr_c))
-                    d_c = _x_and_gemm_one(psi_c, wa_c)
+                    d_c = _x_and_gemm_one(psi_c, wa_c, b0, b_len)
                     return d_c if d_init is None else d_init + d_c
                 # Band-chunk X_B and psi_c so both stay O(1) in nb at 10,000+ bands.
                 n_bch = -(-b_len // width)
@@ -1662,9 +1927,9 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, width, axis=0) * mask
                     if both:
                         wb_c = jax.lax.dynamic_slice_in_dim(w_b, b0, width, axis=0) * mask
-                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c, b0, width)
                         return (acc[0] + dl_c, acc[1] + dr_c), None
-                    d_c = _x_and_gemm_one(psi_c, wa_c)
+                    d_c = _x_and_gemm_one(psi_c, wa_c, b0, width)
                     return acc + d_c, None
 
                 if d_init is None:

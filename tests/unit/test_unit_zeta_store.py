@@ -311,7 +311,7 @@ def test_fit_metadata_uses_the_shared_transaction_owner(monkeypatch, tmp_path, f
     original_agree = collectives.agree_io_error
 
     class Transport:
-        def __init__(self, path, *, mode, mesh):
+        def __init__(self, path, *, mode, mesh, expected_bytes=None):
             assert mode == 'w'
             with h5py.File(path, 'w'):
                 pass

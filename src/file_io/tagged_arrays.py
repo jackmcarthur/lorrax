@@ -1,6 +1,9 @@
 """Canonical restart-state I/O for GW/BSE workflows."""
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import os
 import time
 from pathlib import Path
@@ -515,53 +518,177 @@ def _log_restart_write(name, shape, dtype, dt) -> None:
 # reader that conflates them has re-created the original defect one level up.
 
 COULOMB_POLICY_DATASET = "coulomb_policy"
-COULOMB_POLICY_VERSION = 1
+COULOMB_POLICY_VERSION = 2
 
-#: The keys stamped, in order.  Anything that changes ``v(q+G)`` or where
-#: its mini-BZ average lands belongs here; anything that does not, does not.
+#: The keys stamped, in order.  Anything that changes ``v(q+G)``, the ISDF
+#: fitting cutoff/solver, or where its mini-BZ average lands belongs here.
 COULOMB_POLICY_KEYS = (
+    "sys_dim",
+    "bare_coulomb_cutoff",
+    "zeta_cutoff",
+    "zeta_rcond",
+    "charge_zeta_solve",
     "mc_average_vcoul_body",
     "mc_average_placement",
     "mc_average_placement_vcoul",
     "head_minibz_average",
-    "bare_coulomb_cutoff",
     "use_bgw_vcoul",
-    "bgw_vcoul_file",
-    "sys_dim",
+    "bgw_vcoul_sha256",
+    "tt_head_correction",
 )
+
+_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_FILE_SHA256_CACHE_MAX = 128
+
+
+def file_content_sha256(path, *, chunk_bytes: int = 1 << 20) -> str:
+    """Return hex SHA-256 of ``path``'s bytes, or ``""`` when ``path`` is empty/absent."""
+    if path is None:
+        return ""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    try:
+        resolved = os.path.realpath(raw)
+        st = os.stat(resolved)
+    except OSError:
+        return f"missing:{raw}"
+    if not os.path.isfile(resolved):
+        return f"missing:{raw}"
+    key = (resolved, int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))))
+    hit = _FILE_SHA256_CACHE.get(key)
+    if hit is not None:
+        return hit
+    h = hashlib.sha256()
+    with open(resolved, "rb") as fh:
+        while True:
+            blk = fh.read(int(chunk_bytes))
+            if not blk:
+                break
+            h.update(blk)
+    digest = h.hexdigest()
+    if len(_FILE_SHA256_CACHE) >= _FILE_SHA256_CACHE_MAX:
+        _FILE_SHA256_CACHE.pop(next(iter(_FILE_SHA256_CACHE)))
+    _FILE_SHA256_CACHE[key] = digest
+    return digest
+
+
+def _array_sha256(arr) -> str:
+    """Deterministic SHA-256 of an array's shape, dtype, and contiguous bytes."""
+    if arr is None:
+        return ""
+    a = np.ascontiguousarray(np.asarray(arr))
+    h = hashlib.sha256()
+    h.update(f"{tuple(int(s) for s in a.shape)}:{a.dtype.str}:".encode("ascii"))
+    h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def _policy_scalar(v) -> str:
+    if v is None:
+        return ""
+    if hasattr(v, "value"):
+        v = v.value
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, np.integer)):
+        return str(int(v))
+    if isinstance(v, (float, np.floating)):
+        return repr(float(v))
+    return str(v)
 
 
 def coulomb_policy_from_config(cfg, meta=None) -> dict:
     """The Coulomb-kernel policy of a running config, as a flat str dict.
 
-    Reads ``cfg.head`` (and ``meta.sys_dim``) rather than being handed the
-    values, so a key added to ``HeadConfig`` and to
-    :data:`COULOMB_POLICY_KEYS` is stamped without a third edit at every
-    call site.
+    Always computed fresh from live ``(cfg, meta)`` — NEVER copied from a
+    restart file on disk.
     """
+    if isinstance(cfg, dict):
+        return {k: _policy_scalar(cfg.get(k)) for k in COULOMB_POLICY_KEYS}
     head = getattr(cfg, "head", None)
+    backend = getattr(cfg, "backend", None)
+    bispinor = bool(getattr(cfg, "bispinor", False) or getattr(cfg, "bispinor_mode", False))
     out = {}
     for k in COULOMB_POLICY_KEYS:
         if k == "sys_dim":
             v = getattr(meta, "sys_dim", None) if meta is not None else None
+            if v is None:
+                v = getattr(cfg, "sys_dim", None)
+        elif k == "bgw_vcoul_sha256":
+            use_bgw = bool(getattr(head, "use_bgw_vcoul", False))
+            bgw_path = getattr(head, "bgw_vcoul_file", None)
+            if use_bgw and bgw_path:
+                v = file_content_sha256(bgw_path)
+            else:
+                v = ""
+        elif k == "zeta_rcond":
+            v = getattr(backend, "zeta_rcond", None)
+            if v is None:
+                v = getattr(cfg, "zeta_rcond", None)
+            if v is None:
+                v = getattr(head, "zeta_rcond", None)
+        elif k == "charge_zeta_solve":
+            v = getattr(backend, "charge_zeta_solve", None)
+            if v is None:
+                v = getattr(cfg, "charge_zeta_solve", None)
+            if v is None:
+                v = getattr(head, "charge_zeta_solve", None)
+        elif k == "tt_head_correction":
+            if bispinor:
+                v = getattr(head, "tt_head_correction", getattr(cfg, "tt_head_correction", None))
+                if v is None:
+                    v = getattr(cfg, "bispinor_gw", "")
+            else:
+                v = ""
+        elif k in ("bare_coulomb_cutoff", "zeta_cutoff"):
+            v = getattr(head, k, None)
+            if v is None:
+                v = getattr(backend, k, None)
+            if v is None:
+                v = getattr(cfg, k, None)
         else:
             v = getattr(head, k, None)
         out[k] = _policy_scalar(v)
     return out
 
 
-def _policy_scalar(v) -> str:
-    if v is None:
-        return ""
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, float):
-        return repr(float(v))
-    return str(v)
+def coulomb_policy_digest(
+    cfg,
+    meta=None,
+    *,
+    v_q_sha256: str | None = None,
+    v_bispinor_sha256: str | None = None,
+) -> dict:
+    """Return canonical Coulomb policy block + deterministic SHA-256 digest.
+
+    Always computed from live ``(cfg, meta)`` — NEVER copied from a restart file.
+    Output dict is JSON-serializable and human-readable via h5dump:
+      ``{"version": 2, "policy": {...}, "policy_str": "v2;...", "policy_sha256": ...,
+         "v_q_sha256": ..., "v_bispinor_sha256": ..., "digest": ...}``
+    """
+    policy = coulomb_policy_from_config(cfg, meta)
+    policy_str = format_coulomb_policy(policy)
+    policy_sha256 = hashlib.sha256(policy_str.encode("utf-8")).hexdigest()
+    vq_s = "" if v_q_sha256 is None else str(v_q_sha256)
+    vb_s = "" if v_bispinor_sha256 is None else str(v_bispinor_sha256)
+    digest_payload = json.dumps(
+        {"policy_sha256": policy_sha256, "v_q_sha256": vq_s, "v_bispinor_sha256": vb_s},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return {
+        "version": COULOMB_POLICY_VERSION,
+        "policy": policy,
+        "policy_str": policy_str,
+        "policy_sha256": policy_sha256,
+        "v_q_sha256": vq_s,
+        "v_bispinor_sha256": vb_s,
+        "digest": hashlib.sha256(digest_payload).hexdigest(),
+    }
 
 
 def format_coulomb_policy(policy: dict) -> str:
-    """``v1;key=value;...`` — one line, sorted by :data:`COULOMB_POLICY_KEYS`.
+    """``v2;key=value;...`` — one line, sorted by :data:`COULOMB_POLICY_KEYS`.
 
     Deliberately a readable string rather than JSON or a pickle: the whole
     point of a provenance stamp is that ``h5dump`` answers the question
@@ -575,11 +702,9 @@ def format_coulomb_policy(policy: dict) -> str:
 def parse_coulomb_policy(raw) -> dict | None:
     """Inverse of :func:`format_coulomb_policy`; ``None`` for an unstamped file.
 
-    Tolerates unknown keys (a file written by a newer LORRAX) and missing
-    keys (an older one) — both come back in the dict as they are, and the
-    comparison below reports them as differences rather than crashing.  A
-    stamp is provenance; failing to READ one must never be worse than not
-    having it.
+    Tolerates both ``v1;`` and ``v2;`` strings, unknown keys (newer LORRAX),
+    and missing keys (older LORRAX) so comparison reports exact missing keys
+    like ``zeta_cutoff=<absent>`` cleanly without crashing.
     """
     if raw is None:
         return None
@@ -614,6 +739,489 @@ def compare_coulomb_policy(stamped: dict | None, running: dict) -> list:
     keys = list(dict.fromkeys(list(stamped.keys()) + list(running.keys())))
     return [(k, stamped.get(k, "<absent>"), running.get(k, "<absent>"))
             for k in keys if stamped.get(k, "<absent>") != running.get(k, "<absent>")]
+
+
+# ---------------------------------------------------------------------------
+# Unified 7-section ArtifactIdentity provenance schema (Wave 29H / spec_7A)
+# ---------------------------------------------------------------------------
+
+ARTIFACT_IDENTITY_DATASET = "artifact_identity_json"
+ARTIFACT_IDENTITY_SCHEMA = 1
+ARTIFACT_IDENTITY_SECTIONS = (
+    "wfn",
+    "basis",
+    "coulomb",
+    "screening",
+    "head",
+    "occupations",
+    "window",
+)
+
+
+def allow_legacy_unstamped(cfg=None) -> bool:
+    """True only when legacy unstamped artifacts were explicitly opted into via config."""
+    return bool(cfg is not None and getattr(cfg, "allow_legacy_unstamped_restart", False))
+
+
+def _canon_json_value(v):
+    """Normalize scalars, arrays, Enums, Paths, and containers for deterministic JSON."""
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if hasattr(v, "value") and not isinstance(v, (dict, list, tuple, np.ndarray)):
+        return _canon_json_value(v.value)
+    if isinstance(v, (np.bool_,)):
+        return bool(v)
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        f = float(v)
+        return None if not math.isfinite(f) else f
+    if isinstance(v, Path):
+        return str(v)
+    if isinstance(v, bytes):
+        return v.decode("utf-8", "replace")
+    if isinstance(v, np.ndarray):
+        if v.size <= 16 and v.dtype.kind in ("i", "u", "b"):
+            return [int(x) for x in v.reshape(-1).tolist()]
+        return _array_sha256(v)
+    if isinstance(v, (list, tuple)):
+        return [_canon_json_value(x) for x in v]
+    if isinstance(v, dict):
+        return {str(k): _canon_json_value(val) for k, val in sorted(v.items(), key=lambda kv: str(kv[0]))}
+    return str(v)
+
+
+def _canonical_json_bytes(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _extract_wfn_section(wfn, cfg, meta, extra: dict) -> dict:
+    fp = extra.get("fingerprint")
+    scheme = extra.get("scheme", "wfn_fingerprint_v1")
+    if fp is None and wfn is not None:
+        try:
+            from common.parallel_transport import wfn_fingerprint
+            fp = wfn_fingerprint(wfn)
+        except Exception:
+            fp = ""
+    kgrid = extra.get("kgrid")
+    if kgrid is None:
+        kgrid = getattr(meta, "kgrid", None) if meta is not None else None
+        if kgrid is None and wfn is not None:
+            kgrid = getattr(wfn, "kgrid", None)
+    ecutwfc = extra.get("ecutwfc", getattr(wfn, "ecutwfc", None) if wfn is not None else None)
+    ecutrho = extra.get("ecutrho", getattr(wfn, "ecutrho", None) if wfn is not None else None)
+    fft_grid = extra.get(
+        "fft_grid",
+        getattr(meta, "fft_grid", None) if meta is not None else (getattr(wfn, "fft_grid", None) if wfn is not None else None),
+    )
+    nspinor = extra.get("nspinor")
+    if nspinor is None:
+        nspinor = getattr(meta, "nspinor", None) if meta is not None else (getattr(wfn, "nspinor", None) if wfn is not None else None)
+    bispinor = extra.get("bispinor")
+    if bispinor is None:
+        bispinor = bool(
+            (cfg is not None and (getattr(cfg, "bispinor", False) or getattr(cfg, "bispinor_mode", False)))
+            or (nspinor is not None and int(nspinor) == 4)
+        )
+    bvec_sha = extra.get("bvec_sha256")
+    if bvec_sha is None:
+        bvec = extra.get("bvec")
+        if bvec is None and wfn is not None:
+            bvec = getattr(wfn, "bvec", None)
+        if bvec is None and meta is not None:
+            bvec = getattr(meta, "bvec", None)
+        bvec_sha = _array_sha256(np.asarray(bvec, dtype=np.float64)) if bvec is not None else ""
+    cell_vol = extra.get("cell_volume")
+    if cell_vol is None:
+        cell_vol = getattr(meta, "cell_volume", None) if meta is not None else None
+        if cell_vol is None and wfn is not None:
+            cell_vol = getattr(wfn, "celvol", getattr(wfn, "cell_volume", None))
+    base = {
+        "scheme": str(scheme or ""),
+        "fingerprint": str(fp or ""),
+        "kgrid": [int(x) for x in kgrid] if kgrid is not None else [],
+        "ecutwfc": float(ecutwfc) if ecutwfc is not None else None,
+        "ecutrho": float(ecutrho) if ecutrho is not None else None,
+        "fft_grid": [int(x) for x in fft_grid] if fft_grid is not None else [],
+        "nspinor": int(nspinor) if nspinor is not None else None,
+        "bispinor": bool(bispinor),
+        "bvec_sha256": str(bvec_sha or ""),
+        "cell_volume": float(cell_vol) if cell_vol is not None else None,
+    }
+    for k, v in extra.items():
+        if k not in ("bvec",):
+            base[k] = v
+    return _canon_json_value(base)
+
+
+def _extract_basis_section(cfg, meta, extra: dict) -> dict:
+    head = getattr(cfg, "head", None) if cfg is not None else None
+    backend = getattr(cfg, "backend", None) if cfg is not None else None
+    paths = getattr(cfg, "paths", None) if cfg is not None else None
+    n_rmu_c = extra.get("n_rmu_charge", getattr(meta, "n_rmu", None) if meta is not None else None)
+    cent_md5 = extra.get("centroids_charge_md5")
+    if cent_md5 is None and cfg is not None:
+        cfile = getattr(paths, "centroids_file", None) or getattr(cfg, "centroids_file", None)
+        if cfile:
+            cent_md5 = file_content_sha256(cfile)
+    n_rmu_t = extra.get("n_rmu_transverse", getattr(meta, "n_rmu_transverse", None) if meta is not None else None)
+    cent_t_md5 = extra.get("centroids_transverse_md5")
+    if cent_t_md5 is None and cfg is not None:
+        ctfile = (
+            getattr(paths, "centroids_file_current", None)
+            or getattr(cfg, "centroids_file_current", None)
+            or getattr(cfg, "centroids_transverse_file", None)
+        )
+        if ctfile:
+            cent_t_md5 = file_content_sha256(ctfile)
+    z_cut = extra.get("zeta_cutoff")
+    if z_cut is None and cfg is not None:
+        z_cut = getattr(head, "zeta_cutoff", None)
+        if z_cut is None:
+            z_cut = getattr(backend, "zeta_cutoff", getattr(cfg, "zeta_cutoff", None))
+    z_rc = extra.get("zeta_rcond")
+    if z_rc is None and cfg is not None:
+        z_rc = getattr(backend, "zeta_rcond", None)
+        if z_rc is None:
+            z_rc = getattr(cfg, "zeta_rcond", getattr(head, "zeta_rcond", None))
+    z_solve = extra.get("charge_zeta_solve")
+    if z_solve is None and cfg is not None:
+        z_solve = getattr(backend, "charge_zeta_solve", None)
+        if z_solve is None:
+            z_solve = getattr(cfg, "charge_zeta_solve", getattr(head, "charge_zeta_solve", None))
+    base = {
+        "n_rmu_charge": int(n_rmu_c) if n_rmu_c is not None else None,
+        "centroids_charge_md5": str(cent_md5 or ""),
+        "n_rmu_transverse": int(n_rmu_t) if n_rmu_t is not None else None,
+        "centroids_transverse_md5": str(cent_t_md5 or ""),
+        "charge_representation": str(extra.get("charge_representation") or ""),
+        "zeta_cutoff": _policy_scalar(z_cut),
+        "zeta_rcond": _policy_scalar(z_rc),
+        "charge_zeta_solve": _policy_scalar(z_solve),
+        "zeta_nband": int(extra["zeta_nband"]) if extra.get("zeta_nband") is not None else None,
+    }
+    for k, v in extra.items():
+        base[k] = v
+    return _canon_json_value(base)
+
+
+def _extract_coulomb_section(cfg, meta, extra: dict) -> dict:
+    if "coulomb_digest" in extra and isinstance(extra["coulomb_digest"], dict):
+        sec = dict(extra["coulomb_digest"])
+    else:
+        sec = coulomb_policy_digest(
+            cfg if cfg is not None else extra.get("policy", {}),
+            meta,
+            v_q_sha256=extra.get("v_q_sha256"),
+            v_bispinor_sha256=extra.get("v_bispinor_sha256"),
+        )
+    for k, v in extra.items():
+        if k not in ("coulomb_digest", "policy"):
+            sec[k] = v
+    return _canon_json_value(sec)
+
+
+def _extract_screening_section(cfg, meta, extra: dict) -> dict:
+    scr = getattr(cfg, "screening", None) if cfg is not None else None
+    mpa = getattr(cfg, "mpa", None) if cfg is not None else None
+    cm = extra.get("compute_mode", getattr(cfg, "compute_mode", None) if cfg is not None else None)
+    diag = extra.get("screening_diagrams", getattr(scr, "diagrams", None) if scr is not None else None)
+    n_poles = extra.get("n_poles", getattr(mpa, "n_poles", None) if mpa is not None else None)
+    eta_ev = extra.get("eta_ev", getattr(mpa, "eta_ev", getattr(cfg, "eta_ev", None)) if cfg is not None else None)
+    base = {
+        "compute_mode": _policy_scalar(cm),
+        "screening_diagrams": _policy_scalar(diag),
+        "w_series": str(extra.get("w_series") or ""),
+        "n_poles": int(n_poles) if n_poles is not None else None,
+        "eta_ev": float(eta_ev) if eta_ev is not None else None,
+        "recipe_hash": str(extra.get("recipe_hash") or ""),
+        "w0_lr_n_z": int(extra["w0_lr_n_z"]) if extra.get("w0_lr_n_z") is not None else None,
+    }
+    for k, v in extra.items():
+        base[k] = v
+    return _canon_json_value(base)
+
+
+def _extract_head_section(cfg, meta, extra: dict) -> dict:
+    head = getattr(cfg, "head", None) if cfg is not None else None
+    paths = getattr(cfg, "paths", None) if cfg is not None else None
+    hc = extra.get("head_correction", getattr(head, "correction", None) if head is not None else None)
+    hm = extra.get("head_minibz_average", getattr(head, "head_minibz_average", None) if head is not None else None)
+    dip_sha = extra.get("dipole_sha256")
+    if dip_sha is None and cfg is not None:
+        dip_path = (
+            getattr(paths, "dipole_file", None)
+            or getattr(head, "dipole_file", None)
+            or getattr(cfg, "dipole_file", None)
+        )
+        if dip_path:
+            dip_sha = file_content_sha256(dip_path)
+    hd_sha = extra.get("head_dense_sha256")
+    if hd_sha is None and head is not None:
+        hd_path = getattr(head, "dense_file", getattr(head, "head_dense_file", None))
+        if hd_path:
+            hd_sha = file_content_sha256(hd_path)
+    base = {
+        "head_correction": _policy_scalar(hc),
+        "head_minibz_average": _policy_scalar(hm),
+        "dipole_sha256": str(dip_sha or ""),
+        "dipole_operator_sig": str(extra.get("dipole_operator_sig") or ""),
+        "head_dense_sha256": str(hd_sha or ""),
+        "head_model": str(extra.get("head_model") or ""),
+        "omega_p_sha256": str(extra.get("omega_p_sha256") or ""),
+        "b_p_sha256": str(extra.get("b_p_sha256") or ""),
+    }
+    for k, v in extra.items():
+        base[k] = v
+    return _canon_json_value(base)
+
+
+def _extract_occupations_section(cfg, meta, extra: dict) -> dict:
+    scr = getattr(cfg, "screening", None) if cfg is not None else None
+    occ_b = extra.get("occ_broadening_ev")
+    if occ_b is None and cfg is not None:
+        occ_b = getattr(scr, "occ_broadening_ev", None)
+        if occ_b is None:
+            occ_b = getattr(cfg, "occ_broadening_ev", None)
+    base = {
+        "material_class": str(extra.get("material_class") or getattr(cfg, "material_class", "") or ""),
+        "occ_smearing_family": _policy_scalar(
+            extra.get("occ_smearing_family", getattr(cfg, "occ_smearing_family", None) if cfg is not None else None)
+        ),
+        "occ_smearing_width_ry": _policy_scalar(
+            extra.get("occ_smearing_width_ry", getattr(cfg, "occ_smearing_width_ry", None) if cfg is not None else None)
+        ),
+        "occ_broadening_ev": _policy_scalar(occ_b),
+        "mu_ry": float(extra["mu_ry"]) if extra.get("mu_ry") is not None else None,
+        "occupation_sha256": str(extra.get("occupation_sha256") or ""),
+    }
+    for k, v in extra.items():
+        base[k] = v
+    return _canon_json_value(base)
+
+
+def _extract_window_section(cfg, meta, extra: dict) -> dict:
+    def _edge(name, meta_attr):
+        if name in extra and extra[name] is not None:
+            return int(extra[name])
+        if meta is not None and getattr(meta, meta_attr, None) is not None:
+            return int(getattr(meta, meta_attr))
+        return None
+
+    base = {
+        "b0": _edge("b0", "b_id_0"),
+        "b1": _edge("b1", "b_id_1"),
+        "b2": _edge("b2", "b_id_2"),
+        "b3": _edge("b3", "b_id_3"),
+        "b4": _edge("b4", "b_id_4_user"),
+        "b4_chi": _edge("b4_chi", "b_id_4_chi"),
+        "b4_sigma": _edge("b4_sigma", "b_id_4_sigma"),
+        "n_q_irr": int(extra["n_q_irr"]) if extra.get("n_q_irr") is not None else None,
+        "q_irr_sha256": str(extra.get("q_irr_sha256") or ""),
+    }
+    for k, v in extra.items():
+        base[k] = v
+    return _canon_json_value(base)
+
+
+def build_artifact_identity(
+    *,
+    wfn=None,
+    cfg=None,
+    meta=None,
+    sections: tuple[str, ...] = ARTIFACT_IDENTITY_SECTIONS,
+    extras: dict | None = None,
+) -> dict:
+    """Build canonical ``{"schema": 1, "sections": {...}, "section_digests": {...}, "digest": ...}``.
+
+    Always computes expected identity from live ``(wfn, cfg, meta, extras)`` — never
+    copies provenance from an artifact on disk.
+    """
+    ex = extras or {}
+    built: dict[str, dict] = {}
+    for sec in sections:
+        if sec not in ARTIFACT_IDENTITY_SECTIONS:
+            raise ValueError(
+                f"build_artifact_identity: unknown section {sec!r}; "
+                f"allowed {ARTIFACT_IDENTITY_SECTIONS}"
+            )
+        sec_extra = dict(ex.get(sec) or {})
+        if sec == "wfn":
+            built[sec] = _extract_wfn_section(wfn, cfg, meta, sec_extra)
+        elif sec == "basis":
+            built[sec] = _extract_basis_section(cfg, meta, sec_extra)
+        elif sec == "coulomb":
+            built[sec] = _extract_coulomb_section(cfg, meta, sec_extra)
+        elif sec == "screening":
+            built[sec] = _extract_screening_section(cfg, meta, sec_extra)
+        elif sec == "head":
+            built[sec] = _extract_head_section(cfg, meta, sec_extra)
+        elif sec == "occupations":
+            built[sec] = _extract_occupations_section(cfg, meta, sec_extra)
+        elif sec == "window":
+            built[sec] = _extract_window_section(cfg, meta, sec_extra)
+
+    sec_digests = {
+        sec: hashlib.sha256(_canonical_json_bytes(built[sec])).hexdigest()
+        for sec in built
+    }
+    overall = hashlib.sha256(_canonical_json_bytes(sec_digests)).hexdigest()
+    return {
+        "schema": ARTIFACT_IDENTITY_SCHEMA,
+        "sections": built,
+        "section_digests": sec_digests,
+        "digest": overall,
+    }
+
+
+def write_artifact_identity(h5_or_dict, identity: dict) -> None:
+    """Write canonical UTF-8 JSON dataset ``artifact_identity_json`` (plus ``coulomb_policy``)."""
+    if not isinstance(identity, dict) or identity.get("schema") != ARTIFACT_IDENTITY_SCHEMA:
+        raise ValueError(
+            f"write_artifact_identity: expected schema={ARTIFACT_IDENTITY_SCHEMA} identity dict"
+        )
+    payload = _canonical_json_bytes(identity)
+    coul = (identity.get("sections") or {}).get("coulomb")
+    policy_str = coul.get("policy_str") if isinstance(coul, dict) else None
+    if isinstance(h5_or_dict, dict):
+        h5_or_dict[ARTIFACT_IDENTITY_DATASET] = payload.decode("utf-8")
+        if policy_str:
+            h5_or_dict[COULOMB_POLICY_DATASET] = str(policy_str)
+        return
+    if ARTIFACT_IDENTITY_DATASET in h5_or_dict:
+        del h5_or_dict[ARTIFACT_IDENTITY_DATASET]
+    h5_or_dict.create_dataset(ARTIFACT_IDENTITY_DATASET, data=np.asarray(payload, dtype="S"))
+    if policy_str and COULOMB_POLICY_DATASET not in h5_or_dict:
+        h5_or_dict.create_dataset(
+            COULOMB_POLICY_DATASET,
+            data=np.asarray(str(policy_str).encode("utf-8"), dtype="S"),
+        )
+
+
+def read_artifact_identity(h5_or_dict) -> dict | None:
+    """Read ``artifact_identity_json``; returns ``None`` on legacy unstamped artifacts."""
+    if h5_or_dict is None:
+        return None
+    if isinstance(h5_or_dict, (str, Path)):
+        with open_h5_settled(str(h5_or_dict), "r") as f:
+            return read_artifact_identity(f)
+    if isinstance(h5_or_dict, dict):
+        if "schema" in h5_or_dict and "sections" in h5_or_dict:
+            return h5_or_dict
+        raw = h5_or_dict.get(ARTIFACT_IDENTITY_DATASET)
+    else:
+        if ARTIFACT_IDENTITY_DATASET not in h5_or_dict:
+            return None
+        raw = h5_or_dict[ARTIFACT_IDENTITY_DATASET][()]
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, (bytes, np.bytes_)):
+        text = bytes(raw).decode("utf-8", "replace")
+    elif isinstance(raw, np.ndarray):
+        text = bytes(raw.tobytes()).decode("utf-8", "replace").rstrip("\x00")
+    else:
+        text = str(raw)
+    text = text.strip()
+    if not text:
+        return None
+    return json.loads(text)
+
+
+def _identity_values_equal(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-14)
+    return a == b
+
+
+def verify_artifact_identity(
+    stored: dict | None,
+    expected: dict,
+    *,
+    required_sections: tuple[str, ...],
+    ignore_keys: dict[str, tuple[str, ...]] | None = None,
+    allow_legacy: bool = False,
+    gate_name: str,
+    artifact_path: str,
+) -> None:
+    """Strict, fail-closed section-by-section provenance gate.
+
+    - If ``stored is None`` and ``not allow_legacy`` -> raises
+      ``ValueError("GATE <gate_name>: unstamped legacy artifact ...")``.
+    - For each section in ``required_sections``, compares every key of
+      ``stored["sections"][sec]`` against ``expected["sections"][sec]``
+      (excluding ``ignore_keys.get(sec, ())``) and raises one ``ValueError``
+      listing EVERY disagreeing ``section.key``.
+    """
+    if stored is None:
+        if allow_legacy:
+            return
+        raise ValueError(
+            f"GATE {gate_name}: unstamped legacy artifact {artifact_path!s} is missing "
+            f"{ARTIFACT_IDENTITY_DATASET!r}; regenerate the artifact or explicitly opt in "
+            f"with allow_legacy_unstamped_restart=true."
+        )
+    if not isinstance(stored, dict) or stored.get("schema") != ARTIFACT_IDENTITY_SCHEMA:
+        raise ValueError(
+            f"GATE {gate_name}: invalid artifact identity schema in {artifact_path!s}: "
+            f"got {stored.get('schema') if isinstance(stored, dict) else type(stored).__name__!r}, "
+            f"want {ARTIFACT_IDENTITY_SCHEMA}."
+        )
+    stored_sections = stored.get("sections") or {}
+    expected_sections = (expected or {}).get("sections") or {}
+    ign = ignore_keys or {}
+    mismatches: list[str] = []
+
+    for sec in required_sections:
+        if sec not in expected_sections:
+            raise ValueError(
+                f"GATE {gate_name}: expected identity missing required section {sec!r}"
+            )
+        if sec not in stored_sections or not isinstance(stored_sections[sec], dict):
+            mismatches.append(f"{sec}: <missing section>")
+            continue
+        sec_ignore = set(ign.get(sec, ()))
+        s_sec = stored_sections[sec]
+        e_sec = expected_sections[sec]
+        if sec == "coulomb":
+            s_pol = s_sec.get("policy") if isinstance(s_sec.get("policy"), dict) else {}
+            e_pol = e_sec.get("policy") if isinstance(e_sec.get("policy"), dict) else {}
+            pol_keys = list(dict.fromkeys(list(s_pol.keys()) + list(e_pol.keys())))
+            for k in pol_keys:
+                if k in sec_ignore:
+                    continue
+                sv = s_pol.get(k, "<absent>")
+                ev = e_pol.get(k, "<absent>")
+                if not _identity_values_equal(sv, ev):
+                    mismatches.append(f"coulomb.{k}: stored={sv!r} vs running={ev!r}")
+            for extra_k in ("v_q_sha256", "v_bispinor_sha256"):
+                if extra_k in sec_ignore:
+                    continue
+                sv = s_sec.get(extra_k, "")
+                ev = e_sec.get(extra_k, "")
+                # Only enforce tensor content digest when the running expectation supplies one.
+                if ev and sv != ev:
+                    mismatches.append(f"coulomb.{extra_k}: stored={sv!r} vs running={ev!r}")
+            continue
+
+        all_keys = list(dict.fromkeys(list(s_sec.keys()) + list(e_sec.keys())))
+        for k in all_keys:
+            if k in sec_ignore:
+                continue
+            sv = s_sec.get(k, "<absent>")
+            ev = e_sec.get(k, "<absent>")
+            if not _identity_values_equal(sv, ev):
+                mismatches.append(f"{sec}.{k}: stored={sv!r} vs running={ev!r}")
+
+    if mismatches:
+        raise ValueError(
+            f"GATE {gate_name}: provenance mismatch for {artifact_path!s}: "
+            + "; ".join(mismatches)
+        )
 
 
 
@@ -660,6 +1268,7 @@ def write_restart_state_to_h5(
     charge_zeta_identity: dict | None = None,
     zeta_fit_windows=None,
     bispinor_v_receipt: str | None = None,
+    artifact_identity: dict | None = None,
 ):
     """Compatibility shim forwarding to :func:`file_io.restart_bundle.write_restart_bundle_v3`.
 
@@ -693,6 +1302,7 @@ def write_restart_state_to_h5(
         charge_zeta_identity=charge_zeta_identity,
         zeta_fit_windows=zeta_fit_windows,
         bispinor_v_receipt=bispinor_v_receipt,
+        artifact_identity=artifact_identity,
     )
 
 
