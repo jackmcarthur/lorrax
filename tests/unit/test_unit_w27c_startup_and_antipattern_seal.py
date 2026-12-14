@@ -722,7 +722,7 @@ def test_w27c_cuda_lhs_scan_indices_avoid_hlo_evaluator_opt_barrier():
     assert "total, j, bounds = jax.lax.optimization_barrier(" in tau_src
     assert "jax.lax.scan(body, acc, out_idx_tbl" in tau_src
 
-    mpa_src = inspect.getsource(mpa_sigma._build_scalar_row_synthesis_tau)
+    mpa_src = inspect.getsource(mpa_sigma._build_scalar_windowed_synthesis_tau)
     assert "out_idx_tbl = jax.lax.optimization_barrier(\n                        jnp.arange(len(output_blocks)" in mpa_src
     assert "total, j, bounds = jax.lax.optimization_barrier(" in mpa_src
     assert "jax.lax.scan(_obody, acc, out_idx_tbl" in mpa_src
