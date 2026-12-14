@@ -23,6 +23,7 @@ coupling in the Sternheimer path.
 """
 from __future__ import annotations
 
+import functools
 import time
 
 import jax
@@ -33,7 +34,7 @@ from psp.ionic_gspace import build_ionic_and_core
 from psp.dft_operators import (build_G_cart, build_V_scf, compute_V_H_and_V_xc,
                                compute_V_H_and_V_xc_noncollinear)
 import psp.vnl_ops as vnl_ops
-from common.fft_helpers import local_ifftn3
+from common.fft_helpers import SphereBoxPlan
 from common.log import get_logger
 
 log = get_logger(__name__)
@@ -123,6 +124,18 @@ def build_dft_potentials(
 #  ρ_val from WFN.h5 (star-wedge sum + scalar FFT-field symmetrisation)
 # ═══════════════════════════════════════════════════════════════════════
 
+@functools.partial(jax.jit, static_argnames=("plan",))
+def _density_from_psi_g_jit(
+    psi: jax.Array,
+    bidx: jax.Array,
+    *,
+    plan: SphereBoxPlan,
+) -> jax.Array:
+    """Single-k ``sum_{n,s} |IFFT_ortho(psi)|^2`` routed through ``SphereBoxPlan.to_rbox``."""
+    psi_r = plan.to_rbox(psi, bidx, norm="ortho")[0]
+    return jnp.sum(jnp.abs(psi_r) ** 2, axis=(0, 1))
+
+
 def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) -> jax.Array:
     """Build ρ_val(r) from a WFN.h5 via star-wedge sum and scalar symmetrisation.
 
@@ -159,16 +172,21 @@ def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) 
     spin_factor = 2 if nspinor == 1 else 1
 
     t0 = time.perf_counter()
+    from common.wfn_transforms import _refuse_spinor_zero_fill
     if getattr(sym, "parent_k_domain", "ibz") == "full_bz":
-        from common.wfn_transforms import load_kpoint_fftbox
+        bidx_all = wfn.box_index(k="full_bz")
+        plan = SphereBoxPlan.from_box_index(bidx_all, grid) or SphereBoxPlan.full(grid)
         rho_r = jnp.zeros(grid, dtype=jnp.float64)
         for ik in range(nk_full):
-            psi_box = load_kpoint_fftbox(wfn, sym, meta, ik, n_occ)
-            psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-            rho_r = rho_r + jnp.sum(jnp.abs(psi_r) ** 2, axis=(0, 1))
+            psi = wfn.load_process_local(bands=(0, int(n_occ)), k=[int(ik)])
+            ns_have = int(psi.shape[2])
+            if nspinor > ns_have:
+                _refuse_spinor_zero_fill(
+                    nspinor, ns_have, origin="scf_potential.build_rho_val_from_wfn")
+            rho_r = rho_r + _density_from_psi_g_jit(
+                psi, jnp.asarray(bidx_all[ik:ik + 1], dtype=jnp.int32), plan=plan)
         rho_r = rho_r * (spin_factor / nk_full) * (N_grid / vol)
     else:
-        from common.wfn_transforms import process_local_mesh, to_box
         from symmetry_maps import star_wedge_rows, symmetrize_scalar_fft_field
         from wfn_loader import IBZRows
 
@@ -177,15 +195,19 @@ def build_rho_val_from_wfn(wfn, sym, meta, n_occ: int, *, verbose: bool = True) 
             np.asarray(irr_take, dtype=np.int64),
             minlength=int(wedge_labels.size),
         ).astype(np.float64)
-        local_mesh = process_local_mesh()
+        k_wedge = IBZRows(tuple(int(ik_ibz) for ik_ibz in wedge_labels))
+        bidx_wedge = wfn.box_index(k=k_wedge)
+        plan = SphereBoxPlan.from_box_index(bidx_wedge, grid) or SphereBoxPlan.full(grid)
         rho_ir = jnp.zeros(grid, dtype=jnp.float64)
         for i_orb, ik_ibz in enumerate(wedge_labels):
             k_spec = IBZRows((int(ik_ibz),))
             psi = wfn.load_process_local(bands=(0, int(n_occ)), k=k_spec)
-            psi_box = to_box(psi, wfn.box_index(k=k_spec), grid, mesh=local_mesh)[0]
-            psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-            rho_ir = rho_ir + float(star_weights[i_orb]) * jnp.sum(
-                jnp.abs(psi_r) ** 2, axis=(0, 1))
+            ns_have = int(psi.shape[2])
+            if nspinor > ns_have:
+                _refuse_spinor_zero_fill(
+                    nspinor, ns_have, origin="scf_potential.build_rho_val_from_wfn")
+            rho_ir = rho_ir + float(star_weights[i_orb]) * _density_from_psi_g_jit(
+                psi, jnp.asarray(bidx_wedge[i_orb:i_orb + 1], dtype=jnp.int32), plan=plan)
         rho_ir = rho_ir * (spin_factor / nk_full) * (N_grid / vol)
         rho_r = symmetrize_scalar_fft_field(rho_ir, sym)
 

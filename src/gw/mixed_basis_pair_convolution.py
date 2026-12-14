@@ -123,8 +123,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from common.fft_helpers import local_fftn3, local_ifftn3
-from common.fourier_plan import LocalFourierPlan
+from common.fft_helpers import SphereBoxPlan, local_fftn3, local_ifftn3
 from jax import shard_map
 from runtime.padding import padded_axis
 
@@ -724,34 +723,6 @@ def _row_half(h, lsrc, lph, spin, *, n_s):
     return jnp.transpose(jnp.stack(out, axis=1), (0, 1, 4, 3, 2))
 
 
-class _GatherFFT:
-    """The fallback's box transform, ``LocalFourierPlan``'s contract on its three trailing axes:
-    one gather per supported input axis (off-support reads 0), one ``jnp.fft`` over the
-    three axes, one take per supported output axis."""
-
-    def __init__(self, fft_grid, *, sign, norm, in_support=None, out_support=None):
-        self.sign, self.norm = int(sign), norm
-        self.embed, self.take = [], []
-        for a, n in enumerate(fft_grid):
-            ax = a - 3
-            if in_support is not None:
-                idx = np.asarray(in_support[a], np.int64) % n
-                pos = np.full(n, idx.size, np.int32)
-                pos[idx] = np.arange(idx.size, dtype=np.int32)
-                self.embed.append((ax, pos))
-            if out_support is not None:
-                self.take.append((ax, (np.asarray(out_support[a], np.int64) % n).astype(np.int32)))
-
-    def __call__(self, x):
-        for ax, pos in self.embed:
-            x = jnp.take(x, jnp.asarray(pos), axis=ax, mode="fill", fill_value=0)
-        fft = local_fftn3 if self.sign < 0 else local_ifftn3
-        x = fft(x, axes=(-3, -2, -1), norm=self.norm)
-        for ax, idx in self.take:
-            x = jnp.take(x, jnp.asarray(idx), axis=ax)
-        return x
-
-
 # ---------------------------------------------------------------------------
 # The plan
 # ---------------------------------------------------------------------------
@@ -1092,16 +1063,17 @@ class MixedBasisPairConvolution:
 
     # ------------------------------------------------------------------ build
     def _plan(self, *, sign, norm, in_support=None, out_support=None):
-        """One box transform over the three trailing axes: ``LocalFourierPlan`` on the router
-        backend, the gather + ``jnp.fft`` composition on the fallback."""
-        if self.backend == "xla":
-            return _GatherFFT(self.fft_grid, sign=sign, norm=norm, in_support=in_support,
-                              out_support=out_support)
-        axes = (-3, -2, -1)
-        return LocalFourierPlan(
-            self.fft_grid, axes, sign=sign, norm=norm, mesh=self.mesh,
-            in_support=None if in_support is None else dict(zip(axes, in_support)),
-            out_support=None if out_support is None else dict(zip(axes, out_support)))
+        """One box transform over the three trailing axes via ``SphereBoxPlan``."""
+        sup = in_support if in_support is not None else out_support
+        plan = (SphereBoxPlan.from_supports(self.fft_grid, *sup, preserve_order=True)
+                if sup is not None else SphereBoxPlan.full(self.fft_grid))
+        return plan.box_transform(
+            sign=sign, norm=norm,
+            compact_input=(in_support is not None),
+            compact_output=(out_support is not None),
+            mesh=self.mesh,
+            force_xla=(self.backend == "xla"),
+        )
 
     def _build(self):
         mesh, ns, nk, nr, P_ = self.mesh, self.ns, self.nk, self.nr, self.P

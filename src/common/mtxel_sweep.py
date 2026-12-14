@@ -136,10 +136,13 @@ from common import timing
 # deleted on 2026-09-02; this module now spells only the band-sphere
 # layout, still through the wfn_layout owner.
 from common.wfn_layout import band_sphere_spec
-from common.wfn_transforms import (
-    CompactSphereTransform, _box_kernel, _cached_jit, _sharding_key,
-    active_sphere_transform, compact_sphere_context,
+from common.sphere_fft import (
+    SphereBoxPlan,
+    _box_kernel,
+    active_sphere_plan,
+    sphere_plan_context,
 )
+from common.wfn_transforms import _cached_jit, _sharding_key
 from runtime.padding import pad_axis
 
 
@@ -391,8 +394,6 @@ def local_potential_operator(
     ``V_r`` is the potential on the FFT grid, replicated.  It rides in as
     an operand (``consts``) because it does not depend on k.
     """
-    from common.fft_helpers import local_fftn3, local_ifftn3
-
     # THE SHARED NORMALISATION.  Same function the local plan's
     # ``_compute_local_V_k_jit`` calls, so the two agree by construction
     # rather than by hand.  Evaluated ONCE here, at factory-build time and
@@ -427,42 +428,24 @@ def local_potential_operator(
 
     def op(psi_n, gvec, gmask, bidx, kvec, V_r_j):
         del kvec
-        tx = active_sphere_transform(geom.fft_grid)
-        use_compact = (psi_n.dtype == jnp.complex128
-                       and tx is not None and not tx.is_full)
-        if use_compact:
-            box = tx.scatter_to_compact(psi_n, bidx)
-            psi_r = tx.plan_to_rbox(norm='ortho', mesh=geom.mesh)(box) * scale
-        elif psi_n.dtype == jnp.complex128:
-            from common.fourier_plan import LocalFourierPlan
-            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-            psi_r = LocalFourierPlan(
-                geom.fft_grid, (-3, -2, -1), sign=+1, norm='ortho',
-                mesh=geom.mesh)(box) * scale
-        else:
-            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-            psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm='ortho') * scale
+        plan = active_sphere_plan(geom.fft_grid) or SphereBoxPlan.full(geom.fft_grid)
         if vector:
-            phi_r = jnp.zeros_like(psi_r)
-            for i, (perm, phase) in enumerate(alpha_vertices):
-                phi_r = phi_r + V_r_j[i] * gamma_apply(
-                    psi_r, perm, phase, axis=2)
+            def _apply_v(psi_r):
+                phi_r = jnp.zeros_like(psi_r)
+                for i, (perm, phase) in enumerate(alpha_vertices):
+                    phi_r = phi_r + V_r_j[i] * gamma_apply(
+                        psi_r, perm, phase, axis=2)
+                return phi_r
         else:
-            phi_r = psi_r * V_r_j
-        if use_compact:
-            phi_G = (tx.plan_to_gsphere(norm='ortho', mesh=geom.mesh)(phi_r)
-                     * (deltaV * fft_norm))
-            out = tx.gather_gvecs(phi_G, gvec[:, 0], gvec[:, 1], gvec[:, 2])
-        elif psi_n.dtype == jnp.complex128:
-            from common.fourier_plan import LocalFourierPlan
-            phi_G = LocalFourierPlan(
-                geom.fft_grid, (-3, -2, -1), sign=-1, norm='ortho',
-                mesh=geom.mesh)(phi_r) * (deltaV * fft_norm)
-            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
-        else:
-            phi_G = local_fftn3(phi_r, axes=(-3, -2, -1), norm='ortho') \
-                * (deltaV * fft_norm)
-            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
+            def _apply_v(psi_r):
+                return psi_r * V_r_j
+        out = plan.apply_realspace_op(
+            psi_n, _apply_v,
+            sphere_index=bidx,
+            Gx=gvec[:, 0], Gy=gvec[:, 1], Gz=gvec[:, 2],
+            norm="ortho", mesh=geom.mesh,
+            in_scale=scale, out_scale=deltaV * fft_norm,
+        )
         return out * gmask[None, None, None, :].astype(out.dtype)
 
     # V(r) rides in as an OPERAND, not as a closed-over constant.  It is the
@@ -499,7 +482,6 @@ def four_current_potential_operator(
     scalar operator ket outside that block is algebraically identical to
     slicing both bra and ket because those output spinor rows are exact zero.
     """
-    from common.fft_helpers import local_fftn3, local_ifftn3
     from common.gamma_matrices import gamma_apply, gamma_perm_phase
     from psp.dft_scalars import local_potential_scalars
 
@@ -534,40 +516,24 @@ def four_current_potential_operator(
 
     def op(psi_n, gvec, gmask, bidx, kvec, V0, V1):
         del kvec
-        tx = active_sphere_transform(geom.fft_grid)
-        use_compact = (psi_n.dtype == jnp.complex128
-                       and tx is not None and not tx.is_full)
-        if use_compact:
-            box = tx.scatter_to_compact(psi_n, bidx)
-            psi_r = tx.plan_to_rbox(norm="ortho", mesh=geom.mesh)(box) * scale
-        elif psi_n.dtype == jnp.complex128:
-            from common.fourier_plan import LocalFourierPlan
-            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-            psi_r = LocalFourierPlan(
-                geom.fft_grid, (-3, -2, -1), sign=+1, norm="ortho",
-                mesh=geom.mesh)(box) * scale
-        else:
-            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-            psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
-        phi_scalar = psi_r * charge_mask * V0
-        phi_vector = jnp.zeros_like(psi_r)
-        for i, (perm, phase) in enumerate(alpha_vertices):
-            phi_vector = phi_vector + V1[i] * gamma_apply(
-                psi_r, perm, phase, axis=2)
-        # (component, k, band, spinor, x, y, z): one batched forward FFT.
-        stacked = jnp.stack((phi_scalar, phi_vector), axis=0)
-        if use_compact:
-            phi_G = tx.plan_to_gsphere(norm="ortho", mesh=geom.mesh)(stacked) * fft_scale
-            out = tx.gather_gvecs(phi_G, gvec[:, 0], gvec[:, 1], gvec[:, 2])
-        elif psi_n.dtype == jnp.complex128:
-            from common.fourier_plan import LocalFourierPlan
-            phi_G = LocalFourierPlan(
-                geom.fft_grid, (-3, -2, -1), sign=-1, norm="ortho",
-                mesh=geom.mesh)(stacked) * fft_scale
-            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
-        else:
-            phi_G = local_fftn3(stacked, axes=(-3, -2, -1), norm="ortho") * fft_scale
-            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
+        plan = active_sphere_plan(geom.fft_grid) or SphereBoxPlan.full(geom.fft_grid)
+
+        def _apply_4c(psi_r):
+            phi_scalar = psi_r * charge_mask * V0
+            phi_vector = jnp.zeros_like(psi_r)
+            for i, (perm, phase) in enumerate(alpha_vertices):
+                phi_vector = phi_vector + V1[i] * gamma_apply(
+                    psi_r, perm, phase, axis=2)
+            # (component, k, band, spinor, x, y, z): one batched forward FFT.
+            return jnp.stack((phi_scalar, phi_vector), axis=0)
+
+        out = plan.apply_realspace_op(
+            psi_n, _apply_4c,
+            sphere_index=bidx,
+            Gx=gvec[:, 0], Gy=gvec[:, 1], Gz=gvec[:, 2],
+            norm="ortho", mesh=geom.mesh,
+            in_scale=scale, out_scale=fft_scale,
+        )
         out = jnp.moveaxis(out, 0, -1)
         return out * gmask[None, None, None, :, None].astype(out.dtype)
 
@@ -1908,9 +1874,9 @@ def sweep_matrix_elements(
     # 759 MiB at VI3 12x12) and only a transforming operator reads it.
     bidx_j = jnp.asarray(box_index, dtype=jnp.int32) if band else None
     if band and sphere_tx is None:
-        tx_b = CompactSphereTransform.from_box_index(box_index, geom.fft_grid)
-        tx_g = CompactSphereTransform.from_gvecs_3d(gvecs, geom.fft_grid, mask=gmask)
-        sphere_tx = CompactSphereTransform.union(tx_b, tx_g)
+        tx_b = SphereBoxPlan.from_box_index(box_index, geom.fft_grid)
+        tx_g = SphereBoxPlan.from_gvecs_3d(gvecs, geom.fft_grid, mask=gmask)
+        sphere_tx = SphereBoxPlan.union(tx_b, tx_g)
     elif not band:
         sphere_tx = None
     sphere_key = (sphere_tx.cache_key
@@ -1978,7 +1944,7 @@ def sweep_matrix_elements(
                for c in op_consts),
          sphere_key, row_key, do_donate, panel_key),
         lambda: cuda_lhs_jit(mesh, _run, **jit_kw))
-    with compact_sphere_context(sphere_tx):
+    with sphere_plan_context(sphere_tx):
         blocks = fn(psi, gvecs_j, gmask_j, kvecs_j, bidx_j, *op_consts)
     return blocks[0] if single else blocks
 

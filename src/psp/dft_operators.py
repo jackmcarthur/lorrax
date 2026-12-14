@@ -54,9 +54,12 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from common.fft_helpers import local_fftn3, local_ifftn3  # 3-D fields: all three axes
-
-from common.fft_helpers import local_fftn3, local_ifftn3
+from common.fft_helpers import (  # 3-D fields: all three axes
+    SphereBoxPlan,
+    active_sphere_plan,
+    local_fftn3,
+    local_ifftn3,
+)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -823,14 +826,13 @@ def setup_H_k_from_kvec(
 # ═══════════════════════════════════════════════════════════════════════
 
 def _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, *, dtype, sphere_tx=None):
-    """Resolve explicit, scoped-context, or concrete per-k ``CompactSphereTransform``."""
+    """Resolve explicit, scoped-context, or concrete per-k ``SphereBoxPlan``."""
     if dtype != jnp.complex128:
         return None
-    from common.wfn_transforms import CompactSphereTransform, active_sphere_transform
     grid = tuple(int(v) for v in V_scf.shape[-3:])
-    tx = sphere_tx if sphere_tx is not None else active_sphere_transform(grid)
+    tx = sphere_tx if sphere_tx is not None else active_sphere_plan(grid)
     if tx is None:
-        tx = CompactSphereTransform.from_gvecs(Gx, Gy, Gz, grid, mask=mask)
+        tx = SphereBoxPlan.from_gvecs(Gx, Gy, Gz, grid, mask=mask)
     return tx
 
 
@@ -845,21 +847,12 @@ def _apply_H_k_jit(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
     H_G = T_diag[None, None, :] * psi_G
 
     # ── V_scf: self-consistent local potential (real-space multiply) ─
-    if psi_box.dtype == jnp.complex128:
-        from common.fourier_plan import LocalFourierPlan
-        psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(psi_box)
-        Vpsi_r = local_potential(psi_r, V_scf)
-        if sphere_tx is not None and not sphere_tx.is_full:
-            Vpsi_c = sphere_tx.plan_to_gsphere(norm='ortho')(Vpsi_r)
-            H_G = H_G + sphere_tx.gather_gvecs(Vpsi_c, Gx, Gy, Gz, mask=mask)
-        else:
-            Vpsi_box = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(Vpsi_r)
-            H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
-    else:
-        psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-        H_G = H_G + local_fftn3(
-            local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho'
-        )[:, :, Gx, Gy, Gz] * mask_f
+    plan = sphere_tx if sphere_tx is not None else SphereBoxPlan.full(grid)
+    H_G = H_G + plan.apply_realspace_op(
+        psi_box, lambda psi_r: local_potential(psi_r, V_scf),
+        Gx=Gx, Gy=Gy, Gz=Gz, mask=mask, norm='ortho',
+        is_box=True, prune_input=False,
+    )
 
     # ── V_NL: Kleinman–Bylander (transpose-free project → D → unproject) ──
     from psp.vnl_ops import _apply_vnl_impl
@@ -909,36 +902,19 @@ def apply(psi_box: jax.Array, H_k: HamiltonianK) -> jax.Array:
 @functools.partial(jax.jit, static_argnames=('sphere_tx',))
 def _apply_H_k_from_G_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
                           *, sphere_tx=None):
-    nx, ny, nz = (int(v) for v in V_scf.shape[-3:])
-    grid = (nx, ny, nz)
+    grid = tuple(int(v) for v in V_scf.shape[-3:])
     mask_f = mask[None, None, :].astype(psi_G.dtype)
     psi_G_m = psi_G * mask_f
 
     # T·ψ on the G-sphere directly — no scatter/gather needed.
     H_G = T_diag[None, None, :] * psi_G_m
 
-    # V_scf path: compact G-bbox scatter → pruned IFFT → V_scf → pruned FFT → gather.
-    # Uses ``.add()`` (not ``.set()``) so ngkmax-padded (0,0,0) slots cannot clobber G=0.
-    if psi_G.dtype == jnp.complex128:
-        if sphere_tx is not None and not sphere_tx.is_full:
-            psi_c = sphere_tx.scatter_gvecs(psi_G_m, Gx, Gy, Gz, mask=mask)
-            psi_r = sphere_tx.plan_to_rbox(norm='ortho')(psi_c)
-            Vpsi_c = sphere_tx.plan_to_gsphere(norm='ortho')(local_potential(psi_r, V_scf))
-            H_G = H_G + sphere_tx.gather_gvecs(Vpsi_c, Gx, Gy, Gz, mask=mask)
-        else:
-            from common.fourier_plan import LocalFourierPlan
-            psi_box = jnp.zeros((*psi_G.shape[:2], nx, ny, nz), dtype=psi_G.dtype)
-            psi_box = psi_box.at[:, :, Gx, Gy, Gz].add(psi_G_m)
-            psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(psi_box)
-            Vpsi_box = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(
-                local_potential(psi_r, V_scf))
-            H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
-    else:
-        psi_box = jnp.zeros((*psi_G.shape[:2], nx, ny, nz), dtype=psi_G.dtype)
-        psi_box = psi_box.at[:, :, Gx, Gy, Gz].add(psi_G_m)
-        psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-        Vpsi_box = local_fftn3(local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho')
-        H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
+    # V_scf path: zero-sentinel compact G-bbox gather -> pruned IFFT -> V_scf -> pruned FFT -> gather.
+    plan = sphere_tx if sphere_tx is not None else SphereBoxPlan.full(grid)
+    H_G = H_G + plan.apply_realspace_op(
+        psi_G_m, lambda psi_r: local_potential(psi_r, V_scf),
+        Gx=Gx, Gy=Gy, Gz=Gz, mask=mask, norm='ortho',
+    )
 
     # V_NL on the G-sphere directly (transpose-free).
     from psp.vnl_ops import _apply_vnl_impl
@@ -1018,21 +994,12 @@ def _build_matrix_k_jit(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
     )
 
     # V_scf
-    if psi_box.dtype == jnp.complex128:
-        from common.fourier_plan import LocalFourierPlan
-        psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(psi_box)
-        Vpsi_r = local_potential(psi_r, V_scf)
-        if sphere_tx is not None and not sphere_tx.is_full:
-            Vpsi_c = sphere_tx.plan_to_gsphere(norm='ortho')(Vpsi_r)
-            Vpsi_G = sphere_tx.gather_gvecs(Vpsi_c, Gx, Gy, Gz, mask=mask)
-        else:
-            Vpsi_G = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(
-                Vpsi_r)[:, :, Gx, Gy, Gz] * mask_f
-    else:
-        psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-        Vpsi_G = local_fftn3(
-            local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho'
-        )[:, :, Gx, Gy, Gz] * mask_f
+    plan = sphere_tx if sphere_tx is not None else SphereBoxPlan.full(grid)
+    Vpsi_G = plan.apply_realspace_op(
+        psi_box, lambda psi_r: local_potential(psi_r, V_scf),
+        Gx=Gx, Gy=Gy, Gz=Gz, mask=mask, norm='ortho',
+        is_box=True, prune_input=False,
+    )
     H_mn = H_mn + jnp.einsum(
         'msG,nsG->mn', jnp.conj(psi_G), Vpsi_G, optimize=True,
     )
