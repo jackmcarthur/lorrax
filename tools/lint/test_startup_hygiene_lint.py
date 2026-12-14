@@ -141,8 +141,6 @@ _BANNED_TOP_LEVEL_THIRD_PARTY = frozenset({
 #: Upper-bound ratchet for remaining legacy top-level heavy-stack imports (counts may only shrink).
 _LEGACY_TOP_LEVEL_HEAVY_STACK_RATCHET: dict[str, int] = {
     "services/minimax/src/minimax/complex_response.py": 2,
-    "services/minimax/src/minimax/laplace_ritz.py": 2,
-    "services/minimax/src/minimax/levelled.py": 1,
     "services/minimax/src/minimax/response_projection.py": 1,
     "services/minimax/src/minimax/solver.py": 2,
     "src/psp/radial/radial_jax.py": 1,
@@ -174,17 +172,13 @@ _HOT_PATH_BANNED_SCIPY_MODULES = frozenset({
     "scipy.linalg",
     "scipy.special",
 })
-#: Shrinking upper-bound ratchet for ``services/minimax/`` only (other hot paths are permanently 0).
+#: Shrinking upper-bound ratchet for ``services/minimax/`` offline solvers only (hot paths are permanently 0).
 _LEGACY_HOT_PATH_SCIPY_RATCHET: dict[str, int] = {
     "services/minimax/src/minimax/analytic_box.py": 1,
     "services/minimax/src/minimax/complex_response.py": 2,
-    "services/minimax/src/minimax/laplace_ritz.py": 2,
-    "services/minimax/src/minimax/levelled.py": 1,
     "services/minimax/src/minimax/matsubara_rules.py": 2,
-    "services/minimax/src/minimax/records.py": 1,
     "services/minimax/src/minimax/response_projection.py": 1,
     "services/minimax/src/minimax/solver.py": 2,
-    "services/minimax/src/minimax/uniform_rule.py": 1,
 }
 
 #: Stdlib bloat forbidden at top level in ``src/runtime/`` and ``services/lxkit/`` (Rule 10).

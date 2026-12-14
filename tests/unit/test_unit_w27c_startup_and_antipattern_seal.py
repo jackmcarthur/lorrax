@@ -290,12 +290,12 @@ def test_w27c_cold_cache_rank0_only_staging_and_probe_toolchain(monkeypatch, tmp
         types.SimpleNamespace(__spec__=types.SimpleNamespace(name="gw.gw_jax")),
     )
 
-    # Global rank 0 (node 0, local rank 0) stages AND waits ahead of probe_toolchain(), with zero barrier
+    # Global rank 0 (node 0, local rank 0) launches async staging with zero blocking wait and zero barrier (W29 Rule 11)
     monkeypatch.setenv("SLURM_LOCALID", "0")
     monkeypatch.setenv("SLURM_PROCID", "0")
     assert runtime._stage_nvrtc_headers_node_local(mesh, timeout_s=1.0) == str(stage_dir)
     assert stage_calls == ["stage"]
-    assert wait_calls == [(str(stage_dir), 1.0)]
+    assert wait_calls == []
     assert barriers == []
 
     # Node 1 local rank 0 (global rank 4) launches async staging for its node, does NOT wait, zero barrier
