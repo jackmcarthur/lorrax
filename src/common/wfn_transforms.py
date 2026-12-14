@@ -100,7 +100,14 @@ def _priced_executable(kernel, args, stage, *, extra=0):
     key = (kernel, tuple((tuple(a.shape), str(a.dtype), getattr(a, "sharding", None))
                          for a in jax.tree.leaves(args)))
     if key not in _EXECUTABLES:
-        _EXECUTABLES[key] = kernel.lower(*args).compile()
+        abs_args = jax.tree.map(
+            lambda a: (
+                jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=getattr(a, "sharding", None))
+                if isinstance(a, jax.Array) else a
+            ),
+            args,
+        )
+        _EXECUTABLES[key] = kernel.lower(*abs_args).compile()
     compiled = _EXECUTABLES[key]
     device_budget_bytes()
     ranks = len(jax.tree.leaves(compiled.output_shardings)[0].device_set)
@@ -113,20 +120,35 @@ def _priced_executable(kernel, args, stage, *, extra=0):
     return compiled
 
 
-def _finish_centroid_faces(finish, values, nk, *, convert=None):
-    """Admit the exact terminal exchange, crop and logical-band zeroing together."""
+def _finish_centroid_faces(finish, values, nk, *, convert=None, donate: bool | None = None):
+    """Admit the exact terminal exchange, crop and logical-band zeroing together.
+
+    ``donate`` defaults to ``True`` when ``convert`` is supplied (the G-slot
+    accumulator → face path) and ``False`` otherwise (preserving caller buffers
+    on direct calls unless the caller opts in with ``donate=True``).
+    """
+    eff_donate = bool(convert is not None) if donate is None else bool(donate)
     if len(values) == 1:
         def body_1x(y):
             return finish(convert(y) if convert is not None else y, None, nk)[0]
-        kernel = _cached_jit('centroid_finish_1x', (finish, int(nk), convert), lambda: jax.jit(body_1x))
+        kernel = _cached_jit(
+            'centroid_finish_1x', (finish, int(nk), convert, eff_donate),
+            lambda: jax.jit(body_1x, donate_argnums=(0,) if eff_donate else ()))
         return jax.block_until_ready(
             _priced_executable(kernel, values, 'load_centroids.finish_faces')(*values)
         ), None
 
+    has_x = values[1] is not None
+    don_args = ((0, 1) if has_x else (0,)) if eff_donate else ()
+
     def body(y, x):
         return finish(*(convert(y, x) if convert is not None else (y, x)), nk)
-    kernel = _cached_jit('centroid_finish', (finish, int(nk), convert), lambda: jax.jit(body))
-    return jax.block_until_ready(_priced_executable(kernel, values, 'load_centroids.finish_faces')(*values))
+    kernel = _cached_jit(
+        'centroid_finish', (finish, int(nk), convert, don_args),
+        lambda: jax.jit(body, donate_argnums=don_args))
+    return jax.block_until_ready(
+        _priced_executable(kernel, values, 'load_centroids.finish_faces')(*values)
+    )
 
 
 # Module-level dedup for the device-resident ``(nk, nx, ny, nz) int32``
@@ -2332,11 +2354,14 @@ def _load_streamed_centroid_faces(
             g_index_full, k_tile, kvecs_frac_full, loader, mesh_xy, meta, nb_total, nk_tot,
             psi_rmuT_all, psi_rmu_all, sharding_load, full_k_rows)
     gc.collect()
-    full_faces = _finish_centroid_faces(_finish_faces, (psi_rmu_all, psi_rmuT_all), nk_tot)
+    full_faces = _finish_centroid_faces(
+        _finish_faces, (psi_rmu_all, psi_rmuT_all), nk_tot, donate=True)
+    del psi_rmu_all, psi_rmuT_all
     if not return_parents:
         return full_faces
-    parent_faces = _finish_centroid_faces(_finish_faces,
-        (psi_parent_y, psi_parent_x), int(loader.nkpts))
+    parent_faces = _finish_centroid_faces(
+        _finish_faces, (psi_parent_y, psi_parent_x), int(loader.nkpts), donate=True)
+    del psi_parent_y, psi_parent_x
     return (*full_faces, *parent_faces)
 
 
@@ -2417,7 +2442,8 @@ def _load_bulk_centroid_faces(
         jax.block_until_ready(psi_rmuT_all)
     del psi_rmu_band
     gc.collect()
-    return _finish_centroid_faces(_finish_faces, (psi_rmu_all, psi_rmuT_all), nk_tot)
+    return _finish_centroid_faces(
+        _finish_faces, (psi_rmu_all, psi_rmuT_all), nk_tot, donate=True)
 
 
 def load_centroids_band_chunked(

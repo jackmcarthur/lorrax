@@ -803,15 +803,26 @@ def make_route_g_planes_kernel(
 def route_g_host_stage0_peak_bytes(
     *, n_src: int, n_pc: int, ns: int, b: int, c: int, ngk_l: int,
     P: int, nb_c_max: int, equal_windows: bool, rows_bytes: int,
+    fft_box_vol: int = 0,
 ) -> int:
     """Exact per-rank Stage-0 peak HBM bytes for :class:`RouteGHostPipeline` AOT pricing."""
     n_lr = 1 if equal_windows else 2
     d_own = 16 * int(n_src) * int(ns) * (n_lr * int(c)) * int(ns) * (int(P) * int(ngk_l) + 1)
     d_loc = n_lr * 16 * int(n_pc) * int(ns) * int(b) * int(ns) * int(ngk_l)
-    ph_b = 16 * int(n_pc) * int(ngk_l) * int(b)
     psi_c = 16 * int(n_pc) * int(nb_c_max) * int(ns) * int(ngk_l)
     xb_b = 16 * int(n_pc) * int(nb_c_max) * int(ns) * int(b)
-    in_flight = max(3 * xb_b + 3 * psi_c + ph_b + d_loc, 2 * d_loc)
+    fft_box = 0
+    if int(fft_box_vol) > 0:
+        box_v = int(fft_box_vol)
+        ws_tile = max(
+            1,
+            min(
+                int(nb_c_max) * int(ns),
+                _STAGE0_FFT_BOX_TILE_BYTES // max(1, 16 * int(n_pc) * box_v),
+            ),
+        )
+        fft_box = 2 * 16 * int(n_pc) * ws_tile * box_v
+    in_flight = max(3 * xb_b + 3 * psi_c + fft_box + d_loc, 2 * d_loc)
     return int(rows_bytes) + (d_own if int(n_pc) < int(n_src) else 0) + in_flight
 
 
@@ -946,6 +957,61 @@ def _slice_xb_band_chunk_from_face(
     return xb_part if px == 1 else jax.lax.psum(xb_part, 'x')  # exact-reduce: disjoint one-hot band shard select along 'x'
 
 
+def _gather_xb_chunk_from_face(
+    psi_face: jax.Array,
+    slots: jax.Array,
+    live: jax.Array,
+    p0: jax.Array,
+    b0: jax.Array,
+    width: int,
+    *,
+    n_pc: int,
+    ns: int,
+    px: int,
+    py: int,
+    zero_small_spinors: bool = False,
+    band_offset: int = 0,
+) -> jax.Array:
+    """Band-chunked O(width) gather of ``xb (n_pc, width, ns, b)`` from ``psi_nmu_parent``.
+
+    Restores strict ``O(1)`` Stage-0 HBM in ``nb_face``: directly gathers ONLY
+    the ``width`` bands of the active band chunk and ``b`` centroid slots into
+    ``(n_pc, width, ns, b)`` without ever materializing an ``O(nb_face / px)``
+    full-band ``xb_p_x`` buffer.
+    """
+    nb_loc_f = int(psi_face.shape[1])
+    mu_loc = int(psi_face.shape[3])
+    psi_p = jax.lax.dynamic_slice_in_dim(psi_face, p0, n_pc, axis=0)
+    if ns < int(psi_p.shape[2]):
+        psi_p = psi_p[:, :, :ns, :]
+    if zero_small_spinors and int(psi_p.shape[2]) == 4:
+        psi_p = psi_p.at[:, :, 2:, :].set(0.0)
+    lo_x = jax.lax.axis_index('x') * jnp.int32(nb_loc_f)
+    b_glob = b0 + jnp.int32(band_offset) + jnp.arange(width, dtype=jnp.int32)
+    in_x = (b_glob >= lo_x) & (b_glob < lo_x + jnp.int32(nb_loc_f))
+    local_b = jnp.where(in_x, b_glob - lo_x, jnp.int32(0))
+    lo_y = jax.lax.axis_index('y') * jnp.int32(mu_loc)
+    in_y = (slots >= lo_y) & (slots < lo_y + jnp.int32(mu_loc)) & (live > 0.0)
+    local_mu = jnp.where(in_y, slots - lo_y, jnp.int32(0))
+    # Fused 2-axis gather directly into (width, b, n_pc, ns) -> transpose to (n_pc, width, ns, b)
+    # so neither (n_pc, width, ns, mu_loc) nor (n_pc, nb_loc_f, ns, b) is materialized.
+    gathered = jnp.transpose(
+        psi_p[:, local_b[:, None], :, local_mu[None, :]],
+        (2, 0, 3, 1),
+    )
+    w_y = jnp.where(in_y, live, jnp.zeros((), dtype=live.dtype)).astype(gathered.real.dtype)
+    gathered = jnp.where(
+        in_x[None, :, None, None],
+        gathered * w_y[None, None, None, :],
+        jnp.zeros((), dtype=gathered.dtype),
+    )
+    if py > 1:
+        gathered = jax.lax.psum(gathered, 'y')  # exact-reduce: disjoint one-hot centroid shard select along 'y'
+    if px > 1:
+        gathered = jax.lax.psum(gathered, 'x')  # exact-reduce: disjoint one-hot band shard select along 'x'
+    return gathered
+
+
 def _route_g_stage0_face_xb_kernel(
     mesh: Mesh, n_pc: int, ns: int, *, zero_small_spinors: bool = False,
 ):
@@ -981,24 +1047,71 @@ def _route_g_stage0_step_kernel(
     use_psi_face: bool = False,
     on_grid: bool = False,
     band_offset: int = 0,
+    face_direct: bool = False,
+    n_pc: int | None = None,
+    ns: int | None = None,
+    zero_small_spinors: bool = False,
 ):
     """Cached donated Stage-0 band-chunk update (reuses ``psi_nmu_parent`` or SphereBoxPlan FFT)."""
     from isdf.pair_kernels import pair_projectors_lr
     grid_i = tuple(int(v) for v in fft_grid)
+    face_direct_b = bool(use_psi_face and face_direct)
+    n_pc_i = None if (not face_direct_b or n_pc is None) else int(n_pc)
+    ns_i = None if (not face_direct_b or ns is None) else int(ns)
+    z_small_b = bool(face_direct_b and zero_small_spinors)
     key = ('route_g_s0_step', _mesh_id(mesh), grid_i, int(width), bool(both),
-           bool(use_psi_face), bool(on_grid), int(band_offset))
+           bool(use_psi_face), bool(on_grid), int(band_offset),
+           face_direct_b, n_pc_i, ns_i, z_small_b)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
     w_i = int(width)
     px_i = int(mesh.shape['x'])
+    py_i = int(mesh.shape['y'])
     b_off_i = int(band_offset)
     D_LOC = P(None, None, None, None, _XY)
     G_ = P(None, None, None, _XY)
     XB_X = P(None, 'x', None, None)
+    FACE_ = P(None, 'x', None, 'y')
     G3_ = P(None, _XY, None)
 
-    if use_psi_face:
+    if face_direct_b:
+        if n_pc_i is None or ns_i is None:
+            raise ValueError("_route_g_stage0_step_kernel(face_direct=True) requires n_pc and ns")
+        if both:
+            @partial(shard_map, mesh=mesh,
+                     in_specs=((D_LOC, D_LOC), G_, FACE_, P(), P(), P(), P(), P(), P(), P(), P()),
+                     out_specs=((D_LOC, D_LOC), P()), check_vma=False)
+            def _step(acc, psi_c, psi_face, slots, live, p0, w_l, w_r, b0, off, hi):
+                b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                mask = ((b_idx >= off) & (b_idx < hi)).astype(w_l.dtype)
+                wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, w_i, axis=0) * mask
+                wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, w_i, axis=0) * mask
+                xb = _gather_xb_chunk_from_face(
+                    psi_face, slots, live, p0, b0, w_i,
+                    n_pc=n_pc_i, ns=ns_i, px=px_i, py=py_i,
+                    zero_small_spinors=z_small_b, band_offset=b_off_i)
+                dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
+                dl_new = acc[0] + dl_c
+                dr_new = acc[1] + dr_c
+                return (dl_new, dr_new), jnp.real(dl_new.reshape(-1)[0])
+        else:
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(D_LOC, G_, FACE_, P(), P(), P(), P(), P(), P(), P()),
+                     out_specs=(D_LOC, P()), check_vma=False)
+            def _step(acc, psi_c, psi_face, slots, live, p0, w_a, b0, off, hi):
+                b_idx = jnp.arange(w_i, dtype=jnp.int32)
+                mask = ((b_idx >= off) & (b_idx < hi)).astype(w_a.dtype)
+                wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, w_i, axis=0) * mask
+                xb = _gather_xb_chunk_from_face(
+                    psi_face, slots, live, p0, b0, w_i,
+                    n_pc=n_pc_i, ns=ns_i, px=px_i, py=py_i,
+                    zero_small_spinors=z_small_b, band_offset=b_off_i)
+                x_t = jnp.transpose(xb, (0, 2, 3, 1))
+                d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
+                d_new = acc + d_c
+                return d_new, jnp.real(d_new.reshape(-1)[0])
+    elif use_psi_face:
         if both:
             @partial(shard_map, mesh=mesh,
                      in_specs=((D_LOC, D_LOC), G_, XB_X, P(), P(), P(), P(), P()),
@@ -1263,14 +1376,6 @@ class RouteGHostPipeline:
         d_own_abs = S((self.n_src, self.ns, self.P * self.n_lr * self.c, self.ns, self.ngk_g + 1),
                       jnp.complex128, sharding=self._d_own_sharding)
         self._xb_face_ex = None
-        if self.use_psi_face:
-            face_abs = S(self.psi_face_shape, jnp.complex128, sharding=self._face_sharding)
-            slots_abs = S((self.b,), jnp.int32, sharding=self.rep)
-            live_abs = S((self.b,), jnp.float64, sharding=self.rep)
-            self._xb_face_ex, _ = _compile_phase(
-                _route_g_stage0_face_xb_kernel(
-                    mesh, self.n_pc, self.ns, zero_small_spinors=self.zero_small_spinors),
-                face_abs, slots_abs, live_abs, i32_abs)
         self._zeros_d_loc_ex = _zero_program(d_loc_abs)
         self._zeros_D_ex = None if self.single_chunk else _zero_program(d_own_abs)
         sc_fn = _route_g_stage0_scatter_kernel(
@@ -1320,19 +1425,22 @@ class RouteGHostPipeline:
             fn = _route_g_stage0_step_kernel(
                 self.mesh, self.fft_grid, int(width), both=both,
                 use_psi_face=self.use_psi_face, on_grid=self.on_grid,
-                band_offset=self.band_offset)
+                band_offset=self.band_offset,
+                face_direct=self.use_psi_face,
+                n_pc=self.n_pc, ns=self.ns,
+                zero_small_spinors=self.zero_small_spinors)
             if self.use_psi_face:
-                xb_x_abs = S(
-                    (self.n_pc, int(self.psi_face_shape[1]), self.ns, self.b),
-                    jnp.complex128, sharding=self._xb_x_sharding)
+                face_abs = S(self.psi_face_shape, jnp.complex128, sharding=self._face_sharding)
+                slots_abs = S((self.b,), jnp.int32, sharding=self.rep)
+                live_abs = S((self.b,), jnp.float64, sharding=self.rep)
                 if both:
                     ex, _ = _compile_phase(
-                        fn, (d_loc_abs, d_loc_abs), psi_abs, xb_x_abs,
-                        w_abs, w_abs, i32_abs, i32_abs, i32_abs)
+                        fn, (d_loc_abs, d_loc_abs), psi_abs, face_abs, slots_abs,
+                        live_abs, i32_abs, w_abs, w_abs, i32_abs, i32_abs, i32_abs)
                 else:
                     ex, _ = _compile_phase(
-                        fn, d_loc_abs, psi_abs, xb_x_abs,
-                        w_abs, i32_abs, i32_abs, i32_abs)
+                        fn, d_loc_abs, psi_abs, face_abs, slots_abs,
+                        live_abs, i32_abs, w_abs, i32_abs, i32_abs, i32_abs)
             else:
                 kvecs_abs = S((self.n_src, 3), jnp.float64, sharding=self.rep)
                 g3_abs = S((self.n_src, self.ngk_g, 3), jnp.int32, sharding=self._g3_sharding)
@@ -1585,12 +1693,12 @@ class RouteGHostPipeline:
                     if self.use_psi_face:
                         if both:
                             acc, tok = step_ex(
-                                acc, cur_chunk, xb_p_cur, w_a, w_b,
-                                b0_devs[k], off_devs[k], hi_devs[k])
+                                acc, cur_chunk, psi_nmu_parent, slots, live, p0_dev_cur,
+                                w_a, w_b, b0_devs[k], off_devs[k], hi_devs[k])
                         else:
                             acc, tok = step_ex(
-                                acc, cur_chunk, xb_p_cur, w_a,
-                                b0_devs[k], off_devs[k], hi_devs[k])
+                                acc, cur_chunk, psi_nmu_parent, slots, live, p0_dev_cur,
+                                w_a, b0_devs[k], off_devs[k], hi_devs[k])
                     else:
                         if both:
                             acc, tok = step_ex(
@@ -1617,10 +1725,7 @@ class RouteGHostPipeline:
                 D = None if self.single_chunk else self._zeros_D_ex()
                 for p_idx, _p0, seg1, seg2 in p_plans:
                     p0_dev = self._p0_devs[p_idx]
-                    ph = (
-                        self._xb_face_ex(psi_nmu_parent, slots, live, p0_dev)
-                        if self.use_psi_face else None
-                    )
+                    ph = None
                     D_l = None
                     D_r = None
                     if self.split_lr_psi:
@@ -1645,6 +1750,9 @@ class RouteGHostPipeline:
                     else:
                         D_l, D_r = _consume_segment(
                             (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph, p0_dev)
+                    # Drain the final step_ex (and release prev_chunk) BEFORE freeing any
+                    # Stage-0 operand or launching scatter.
+                    _evict_prev()
                     if ph is not None and hasattr(ph, "delete") and not ph.is_deleted():
                         ph.delete()
                     ph = None
@@ -1657,7 +1765,6 @@ class RouteGHostPipeline:
                     # Complete scatter and immediately free Stage-0 buffers before next chunk / planes_ex
                     # (while nxt_fut for p0 + 1's first chunk has already overlapped scatter!).
                     D.block_until_ready()
-                    _evict_prev()
                     for _d in (D_l, D_r):
                         if _d is not None and hasattr(_d, "delete") and not _d.is_deleted():
                             _d.delete()
@@ -1666,9 +1773,7 @@ class RouteGHostPipeline:
                 if nxt_fut is not None:
                     if not nxt_fut.cancel():
                         try:
-                            _rem = nxt_fut.result()
-                            if _rem is not None and hasattr(_rem, "delete") and not _rem.is_deleted():
-                                _rem.delete()
+                            nxt_fut.result()
                         except BaseException:
                             pass
                     nxt_fut = None
@@ -1681,9 +1786,7 @@ class RouteGHostPipeline:
                 if nxt_fut is not None:
                     if not nxt_fut.cancel():
                         try:
-                            _rem = nxt_fut.result()
-                            if _rem is not None and hasattr(_rem, "delete") and not _rem.is_deleted():
-                                _rem.delete()
+                            nxt_fut.result()
                         except BaseException:
                             pass
                     nxt_fut = None
@@ -1868,13 +1971,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         def source(D, p0):
             """Steps 1-3 for the n_pc parents from p0, written into the owner's D̃."""
             sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc, axis=0)
-            if use_psi_face:
-                # Fast path: reuse resident psi_nmu_parent (g3 arg = psi_face, xmu arg = slots).
-                # Zero FFTs, zero direct-DFT phase GEMMs, zero P-way ordered_psum!
-                xb_p_x = _gather_xb_p_from_face(
-                    g3, xmu, live, p0, n_pc=n_pc, ns=ns, py=py_i,
-                    zero_small_spinors=zero_small_spinors)
-            else:
+            if not use_psi_face:
                 kvecs_p = sl(kvecs)
                 g3_p = sl(g3)
 
@@ -1885,8 +1982,14 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
 
             def _eval_xb(psi_c, b0, width):
                 if use_psi_face:
-                    return _slice_xb_band_chunk_from_face(
-                        xb_p_x, b0, width, px=px_i, band_offset=band_offset_i)
+                    # Fast O(width) path: band-chunked gather directly from resident
+                    # psi_nmu_parent (g3 arg = psi_face, xmu arg = slots).
+                    # Zero FFTs, zero direct-DFT phase GEMMs, zero O(nb_face) xb_p_x!
+                    return _gather_xb_chunk_from_face(
+                        g3, xmu, live, p0, b0, width,
+                        n_pc=n_pc, ns=ns, px=px_i, py=py_i,
+                        zero_small_spinors=zero_small_spinors,
+                        band_offset=band_offset_i)
                 return _eval_xb_via_sphere_fft(
                     psi_c, g3_p, kvecs_p, xmu, live,
                     fft_grid=fft_grid_i, mesh=mesh, on_grid=on_grid)
@@ -2670,10 +2773,29 @@ class ZStore:
                 self._io = SlabIO(
                     self.path, mode='w', mesh=mesh, expected_bytes=expected_bytes
                 )
-                self._is_ffi_disk = int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
-                self._io.create_dataset(
-                    'Z', shape=(self.n_Gt, self.Q, self.n_batch * self.b,
-                                self.g_tile), dtype=np.complex128)
+                try:
+                    self._is_ffi_disk = int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
+                    self._io.create_dataset(
+                        'Z', shape=(self.n_Gt, self.Q, self.n_batch * self.b,
+                                    self.g_tile), dtype=np.complex128)
+                except BaseException as exc:
+                    io = self._io
+                    self._io = None
+                    if io is not None:
+                        io._context_error = exc
+                        if getattr(io, "_backend", None) is not None:
+                            io._backend._context_error = exc
+                        try:
+                            io.close()
+                        except BaseException:
+                            pass
+                    if self._exec_finalizer is not None:
+                        self._exec_finalizer.detach()
+                        self._exec_finalizer = None
+                    if self._writer_exec is not None:
+                        self._writer_exec.shutdown(wait=True)
+                        self._writer_exec = None
+                    raise
         else:
             raise ValueError(f"ZStore: unknown placement {placement!r}")
 
@@ -2705,8 +2827,10 @@ class ZStore:
             self._stage_buf = np.empty((need,), dtype=np.complex128)
         return self._stage_buf[:need]
 
-    def _wait_async(self, *, suppress_error: bool = False) -> None:
-        """Drain the single in-flight async write (future or FFI backend), propagating any error."""
+    def _wait_async(
+        self, *, suppress_error: bool = False, agree: bool = False, drain_zspill: bool = True,
+    ) -> None:
+        """Drain the single in-flight async write (future, FFI backend, or ZDiskSpill)."""
         fut = self._pending_future
         if fut is not None:
             self._pending_future = None
@@ -2730,6 +2854,15 @@ class ZStore:
                     raise
             finally:
                 _safe_delete_array(prev_tiled)
+                self.t_write += time.perf_counter() - t0
+        if drain_zspill and self._is_rank_local_disk and self._zspill is not None:
+            t0 = time.perf_counter()
+            try:
+                self._zspill.flush(agree=bool(agree))
+            except BaseException:
+                if not suppress_error:
+                    raise
+            finally:
                 self.t_write += time.perf_counter() - t0
 
     def _commit_host_stream_shard_tiled(self, dev_id: int, tiled_gt_q_c_g,
@@ -2981,8 +3114,7 @@ class ZStore:
             self.close_read_prefetcher()
         self.close_batch_prefetcher()
         if self._is_rank_local_disk:
-            self._wait_async()
-            self._zspill.flush(agree=True)
+            self._wait_async(agree=True)
             if host_avail_bytes is None:
                 from common.gpu_utils import host_bytes_per_process
                 avail = float(host_bytes_per_process(0.9))
@@ -3117,8 +3249,7 @@ class ZStore:
             return True
         self.close_read_prefetcher()
         if self._is_rank_local_disk:
-            self._wait_async()
-            self._zspill.flush(agree=True)
+            self._wait_async(agree=True)
             self._batch_prefetcher = self._zspill
             self._batch_pf_tokens = {}
             return True
@@ -3210,12 +3341,14 @@ class ZStore:
         """
         if (not self._uses_rank_local_slots) or getattr(rows, "ndim", 0) != 3:
             return rows
+        from common.collectives import _double_buf_strip_cap, _pinned_burst_cap
         shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
+        shard_bytes = shard_elems * 16
         n_loc = max(1, len(self.mesh.local_devices))
-        total_local_bytes = n_loc * shard_elems * 16
-        strip_cap = max(16, min(self._stage_cap, 256 * 1024 * 1024))
+        proc_cap_per_dev = max(16, _double_buf_strip_cap(_pinned_burst_cap()) // n_loc)
+        strip_cap = max(16, min(self._stage_cap, proc_cap_per_dev))
         if self._is_rank_local_disk:
-            if total_local_bytes > strip_cap:
+            if shard_bytes > strip_cap:
                 max_elems = max(1, strip_cap // 16)
                 q_elems = self.n_Gt * self.c * self.g_tile
                 if q_elems <= max_elems and self.Q > 1:
@@ -3244,7 +3377,7 @@ class ZStore:
             return _tile_rows_qmajor(
                 self.mesh, self.Q, self.b, self.n_Gt, self.g_tile, donate=bool(consume),
             )(rows)
-        if total_local_bytes > self._stage_cap:
+        if shard_bytes > strip_cap:
             max_elems = max(1, strip_cap // 16)
             gt_elems = self.Q * self.c * self.g_tile
             if gt_elems <= max_elems and self.n_Gt > 1:
@@ -3581,7 +3714,7 @@ class ZStore:
         ``<= async_stage_bytes <= 512 MiB``.  When ``consume_rows=True``,
         releases ``rows`` as soon as it is staged or committed.
         """
-        self._wait_async()
+        self._wait_async(drain_zspill=False)
         t0 = time.perf_counter()
         beta_i = int(beta)
         acc_b = bool(accumulate)
@@ -3846,15 +3979,8 @@ class ZStore:
         collective MPI-IO on the wire together, in an order no rank agrees on;
         a multi-channel fit drains each store before the next one writes.
         """
-        self._wait_async()
-        if self._is_rank_local_disk:
-            if self._zspill is not None:
-                t0 = time.perf_counter()
-                try:
-                    self._zspill.flush(agree=True)
-                finally:
-                    self.t_write += time.perf_counter() - t0
-        elif self.placement == 'disk' and self._io is not None:
+        self._wait_async(agree=True)
+        if (not self._is_rank_local_disk) and self.placement == 'disk' and self._io is not None:
             self._io.sync_writes()
 
     # -- read -------------------------------------------------------------
@@ -3865,7 +3991,7 @@ class ZStore:
         ``q_idx`` (shape ``(1, mu_pad, g_tile)`` in face layout or
         ``(P, mu_pad, g_tile)`` in q-local layout).
         """
-        self._wait_async()
+        self._wait_async(drain_zspill=False)
         t0 = time.perf_counter()
         t = int(t)
         single_q = q_idx is not None
@@ -3964,13 +4090,13 @@ class ZStore:
         self.t_read += time.perf_counter() - t0
         return out
 
-    def close(self) -> None:
+    def close(self, *, collective: bool = True, suppress_error: bool = False) -> None:
         if self._closed:
             return
         self._closed = True
         write_err = None
         try:
-            self._wait_async()
+            self._wait_async(drain_zspill=False)
         except BaseException as exc:
             write_err = exc
         finally:
@@ -3984,19 +4110,20 @@ class ZStore:
             if self._is_rank_local_disk:
                 zspill = self._zspill
                 self._zspill = None
+                # ZDiskSpill owns the write lane and shuts it down in zspill.close().
+                self._writer_exec = None
                 try:
                     if zspill is not None:
                         zspill.close(
-                            suppress_error=bool(write_err is not None or zspill._err_surfaced),
+                            suppress_error=bool(
+                                suppress_error or write_err is not None or zspill._err_surfaced
+                            ),
                             agree=False,
                         )
                 except BaseException as exc:
                     if write_err is None:
                         write_err = exc
                 finally:
-                    if self._writer_exec is not None:
-                        self._writer_exec.shutdown(wait=True)
-                        self._writer_exec = None
                     self._stage_buf = None
             else:
                 if self._writer_exec is not None:
@@ -4007,9 +4134,21 @@ class ZStore:
                     self._host.clear()
                 else:
                     if self._io is not None:
-                        self._io.close()
+                        io = self._io
                         self._io = None
-                    else:
+                        abort_err = write_err
+                        if abort_err is None and (suppress_error or not collective):
+                            abort_err = RuntimeError("ZStore aborted before close")
+                        if abort_err is not None:
+                            io._context_error = abort_err
+                            if getattr(io, "_backend", None) is not None:
+                                io._backend._context_error = abort_err
+                        try:
+                            io.close()
+                        except BaseException as exc:
+                            if write_err is None:
+                                write_err = exc
+                    elif collective:
                         from common.collectives import barrier
                         barrier("zstore_posix_close_unlink")
                     if jax.process_index() == 0:
@@ -4017,7 +4156,7 @@ class ZStore:
                             os.unlink(self.path)
                         except OSError:
                             pass
-        if write_err is not None:
+        if write_err is not None and not suppress_error:
             raise write_err
 
     def receipt(self) -> str:
@@ -4340,6 +4479,32 @@ def _allow_2gemm_1q_headroom(one_q_m: int | float, eff_room_1q: int | float) -> 
     return 3.5 * float(one_q_m) <= 0.85 * float(eff_room_1q)
 
 
+def _allow_2gemm_for_branch(
+    *,
+    Q: int,
+    one_q_m: int | float,
+    qm_bytes: int | float,
+    agreed_room: int | float,
+    use_1q_host_v: bool,
+    b_is_host_spill: bool,
+    consume_fit_factor: bool,
+) -> bool:
+    """Enforce ``_allow_2gemm_1q_headroom`` across ALL branches (1-q host, Q==1, resident Q>1)."""
+    if float(agreed_room) <= 0.0:
+        return True
+    if use_1q_host_v:
+        eff_room = float(agreed_room) + (
+            float(qm_bytes) if (not b_is_host_spill and bool(consume_fit_factor)) else 0.0
+        )
+    elif int(Q) == 1:
+        eff_room = float(agreed_room) - (float(one_q_m) if b_is_host_spill else 0.0)
+    else:
+        eff_room = float(agreed_room) - float(qm_bytes)
+    if eff_room <= 0.0:
+        return False
+    return _allow_2gemm_1q_headroom(one_q_m, eff_room)
+
+
 class ZetaG:
     """ζ_q(G) = C_q⁺ Z_q(G) held as its :class:`ZStore` and the C⁺ factor.
 
@@ -4447,10 +4612,14 @@ class ZetaG:
         while keeping ``self.shell`` canonical).  With ``zeta_io`` the masked ζ
         tiles are also written to ``zeta_q_G``; ``with_v=False`` (:meth:`write_file`)
         forms and writes ζ only; ``v_table`` is unused and may be ``None``.
-        ``consume_fit_factor=True`` releases ``self.L_q`` right after the G-tile
-        loop, before unpacking V.  ``return_host_spill=True`` keeps ``V`` in host
-        RAM as a :class:`QHostSpill` without restoring a monolithic ``(Q, μ, μ)``
-        tensor onto device.
+        ``consume_fit_factor=True`` transfers ownership of ``self.L_q`` to this
+        call and actively frees/deletes the fit factor (device array or
+        ``QHostSpill``/``QDiskSpill``) as soon as it is no longer needed across
+        all branches (``Q == 1`` 2-GEMM, 3-GEMM / ``Q > 1`` resident, and 1-q
+        host streaming).  Pass ``consume_fit_factor=False`` if an external
+        caller retains an aliased reference to ``L_q``.  ``return_host_spill=True``
+        keeps ``V`` in host RAM as a :class:`QHostSpill` without restoring a
+        monolithic ``(Q, μ, μ)`` tensor onto device.
         """
         if self.pending_file is not None and with_v and zeta_io is None:
             return self._contract_v_and_write(
@@ -4636,14 +4805,15 @@ class ZetaG:
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v), is_accel=is_accel,
             force_1q_host_v=bool(return_host_spill),
         )
-        eff_room_1q = (
-            agreed_raw_room
-            + (qm_bytes if (not b_is_host_spill and bool(consume_fit_factor)) else 0)
-        )
         if (
             use_2gemm
-            and predict_1q_host
-            and not _allow_2gemm_1q_headroom(one_q_m, eff_room_1q)
+            and not _allow_2gemm_for_branch(
+                Q=Q, one_q_m=one_q_m, qm_bytes=qm_bytes,
+                agreed_room=agreed_raw_room,
+                use_1q_host_v=predict_1q_host,
+                b_is_host_spill=b_is_host_spill,
+                consume_fit_factor=bool(consume_fit_factor),
+            )
         ):
             use_2gemm = False
             s_spec = P(None, _XY, None)
@@ -4786,18 +4956,19 @@ class ZetaG:
             is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v or return_host_spill),
         )
         # 2-GEMM finalize holds B_q + M_q + T_q + SUMMA panel temps (~3.5*M) on
-        # device at once (vs ~2*M + tile for 3-GEMM).  If 1-q effective room is
-        # too tight to fit 3.5*M inside 85% of eff_room_1q, stay on 3-GEMM so
+        # device at once (vs ~2*M + tile for 3-GEMM).  Enforce the headroom gate
+        # across ALL branches (1-q host, Q == 1 resident, and Q > 1 resident) so
         # V(q) never spikes HBM past the budget ceiling (matching precompile).
-        eff_room_1q = (
-            agreed_live_room
-            + (qm_bytes if (not b_is_host_spill and bool(consume_fit_factor)) else 0)
-        )
         if (
             use_2gemm
-            and use_1q_host_v
             and _use_2gemm is None
-            and not _allow_2gemm_1q_headroom(one_q_m, eff_room_1q)
+            and not _allow_2gemm_for_branch(
+                Q=Q, one_q_m=one_q_m, qm_bytes=qm_bytes,
+                agreed_room=agreed_live_room,
+                use_1q_host_v=use_1q_host_v,
+                b_is_host_spill=b_is_host_spill,
+                consume_fit_factor=bool(consume_fit_factor),
+            )
         ):
             use_2gemm = False
             self._last_used_2gemm = False
@@ -4886,11 +5057,17 @@ class ZetaG:
                 st.n_Gt, title=_v_title, item_name="G-tile",
                 max_updates=min(st.n_Gt, 10)).start()
             V, S = zeros()
-            with st.read_prefetch_session(single_q=False):
-                if st.n_Gt > 0:
+            _pf_ctx = (
+                st.read_prefetch_session(single_q=False)
+                if hasattr(st, "read_prefetch_session")
+                else contextlib.nullcontext()
+            )
+            _has_pf = hasattr(st, "prefetch_tile")
+            with _pf_ctx:
+                if _has_pf and st.n_Gt > 0:
                     st.prefetch_tile(0)
                 nxt = st.read_tile(0)
-                if st.n_Gt > 1:
+                if _has_pf and st.n_Gt > 1:
                     st.prefetch_tile(1)
                 for t in range(st.n_Gt):
                     Zt = nxt
@@ -4912,7 +5089,7 @@ class ZetaG:
                     # H2D transfer and overlaps with host->device staging of tile t+1.
                     if t + 1 < st.n_Gt:
                         nxt = st.read_tile(t + 1)
-                        if t + 2 < st.n_Gt:
+                        if _has_pf and t + 2 < st.n_Gt:
                             st.prefetch_tile(t + 2)
                     else:
                         nxt = None
@@ -4933,8 +5110,7 @@ class ZetaG:
                     if consume_fit_factor or temp_restored_factor is not None:
                         jax.block_until_ready(S)
                         if consume_fit_factor:
-                            self.release_fit_factor()
-                            _safe_delete_array(factor_op)
+                            self.release_fit_factor(delete=True)
                         if temp_restored_factor is not None:
                             _safe_delete_array(temp_restored_factor)
                             temp_restored_factor = None
@@ -4950,10 +5126,10 @@ class ZetaG:
                      f"{' (2-GEMM)' if use_2gemm else ''}, "
                      f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
             if consume_fit_factor or temp_restored_factor is not None:
-                # Retire B before tail[0](V) unpacks V so B and unpacked V never coexist.
+                # Retire and free B before tail[0](V) unpacks V so B and unpacked V never coexist.
                 jax.block_until_ready((V, S) if with_v else S)
                 if consume_fit_factor:
-                    self.release_fit_factor()
+                    self.release_fit_factor(delete=True)
                 if temp_restored_factor is not None:
                     _safe_delete_array(temp_restored_factor)
                     temp_restored_factor = None
@@ -5053,7 +5229,7 @@ class ZetaG:
                 B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
             owns_b_host = True
             if consume_fit_factor:
-                self.release_fit_factor()
+                self.release_fit_factor(delete=False)
 
         S_rows = []
         stats_devs = []
@@ -5129,7 +5305,8 @@ class ZetaG:
                             * float(int(v_1q_out.shape[1]) * int(v_1q_out.shape[2]) * 16)
                             / float(max(1, int(mesh.size)))
                         )
-                        _v_hcap = float(host_bytes_per_process(0.75))
+                        _v_n_loc = max(1, len(mesh.local_devices))
+                        _v_hcap = float(host_bytes_per_process(0.75)) / float(_v_n_loc)
                         _v_live = float(qm_bytes) if (not owns_b_host) else 0.0
                         _use_disk_v = should_use_disk_q_spill(
                             qm_bytes=_v_qm,
@@ -5382,18 +5559,25 @@ class ZetaG:
         """Positions in :attr:`shell` of the stored-sphere slots ``sel (Q, j)``."""
         return shell_positions(self.shell_slots, sel)
 
-    def release_fit_factor(self):
+    def release_fit_factor(self, *, delete: bool = False):
         """Retire this owner's factor after its last contraction, retaining head columns.
 
         The consuming driver calls this only after all G tiles and requested
-        writes have completed. Other owners' references remain valid; no array
-        is deleted. Generic ``contract_v``/``write_file`` calls remain reusable
-        until that explicit retirement.
+        writes have completed.  With default ``delete=False``, device arrays
+        are NOT deleted so other owners' external references remain valid;
+        pass ``delete=True`` only when ownership was explicitly transferred
+        (e.g. ``contract_v(..., consume_fit_factor=True)``).  ``QHostSpill`` /
+        ``QDiskSpill`` handles owned by ``ZetaG`` are always released.
         """
         from common.collectives import is_q_spill, release_host_spill
-        if is_q_spill(self.L_q):
-            release_host_spill(self.L_q)
+        lq, piv = self.L_q, self.lu_piv
         self.L_q = self.lu_piv = None
+        if is_q_spill(lq):
+            release_host_spill(lq)
+        elif delete:
+            _safe_delete_array(lq)
+        if delete and piv is not None:
+            _safe_delete_array(piv)
 
     def close(self):
         self.store.close()
@@ -6010,9 +6194,15 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
         st0.n_Gt, title="Coulomb matrix elements <zeta|V_q|zeta>", item_name="G-tile",
         max_updates=min(st0.n_Gt, 10)).start()
     V, S = zeros()
+    _pf_avail = None
+    if len(zetas) > 1 and any(z.store.placement == 'disk' for z in zetas):
+        from common.gpu_utils import host_bytes_per_process
+        _pf_avail = float(host_bytes_per_process(0.9)) / float(len(zetas))
     with contextlib.ExitStack() as _pf_stack:
         for z in zetas:
-            _pf_stack.enter_context(z.store.read_prefetch_session(single_q=False))
+            _pf_stack.enter_context(
+                z.store.read_prefetch_session(single_q=False, host_avail_bytes=_pf_avail)
+            )
         if st0.n_Gt > 0:
             for z in zetas:
                 z.store.prefetch_tile(0)
