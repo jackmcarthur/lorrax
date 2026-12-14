@@ -280,21 +280,20 @@ small-system Tier-1/TDGW (`Si`, `MoS₂ 4×4`), and BSE/Downfold/`SlabIO` surfac
 new PR must clear all ten; `AGENTS.md` enforces the checklist at startup,
 [GW/BSE pipeline Gantt & optimality](../architecture/gw_pipeline_gantt.md) tracks
 live trace optimality across Stages 0–4, and `tools/lint/` enforces them
-statically on login nodes (`21` landed suites plus `*(Wave 28E/F)*` companion
-guards below).
+statically on login nodes (28 auto-discovered suites in `tools/lint/test_*.py`).
 
 | Class | Systemic Bug Family | Anti-Patterns | Headline Measured `80 Ry` / `200k` / TDGW / BSE Cost | Enforcing CI Guard (`tools/lint/`) |
 |---|---|---:|---|---|
-| **12.1** | [Single-Threaded Host NumPy Scans on Large Spills](#bug-class-1) | 3 | `~93 s` Block A (`5m 22s` post-`V_q`), `25–55 s` Tier-3 WFN, `150–270 s` `60k` refine (`6–24%` GPU), `3.95 TB` `DiskPoleStore` scans | `test_host_transfer_chunking_lint.py`, `test_hdf5_slab_io_hygiene.py` *(Rule B, Wave 28E/F)* |
-| **12.2** | [Bespoke I/O, Serialized Slabs & Un-Prestriped TB Files](#bug-class-2) | 3 | `25.4 min` dead GPU in `V_q` (`ZStore.read_tile`), `229 s` Block B (`5m 22s` post-`V_q`), `396–455 s` (`4.9%` GPU) downfold, `68 min` un-prestriped `5.05 TB` `zeta` | `test_hdf5_slab_io_hygiene.py` *(Rules 1–3 landed; Rule A, Wave 28E/F)* |
-| **12.3** | [Off-Main-Thread JAX/NCCL/MPI Dispatch & Un-Drained Futures](#bug-class-3) | 2 | P0 multi-rank NCCL/`barrier()` deadlocks on worker `OSError`; concurrent `shard_map`/PJRT/BFC races (`StreamedBank`, `RouteGHostPipeline`) | `test_thread_collective_safety_lint.py` *(Wave 28E/F)* |
-| **12.4** | [Rank-Divergent RAM/FS Decisions, Premature Collectives & `MemAvailable` Double-Subtraction](#bug-class-4) | 3 | P0 deadlocks on Lustre negative dentry & un-agreed HBM probes; `@lru_cache` `memory.room()`; `HOST_BASE` / `MAP_POPULATE` double-subtraction; unnecessary `host_bytes_per_process()` collectives on small runs | `test_collective_determinism_lint.py` (Rule C), `test_ram_fs_agreement_lint.py` *(Wave 28E/F)* |
-| **12.5** | [GPU Memory Ownership, Hidden Collective Temps, Headroom & Silent Drops](#bug-class-5) | 4 | Guaranteed UAD on `unfold_isdf_operator` `.delete()`; `+11.64 GB` (up to `+62.7 GB`) XLA `%all_gather` temp; `92.5%` headroom bypass; silent provenance drops | `test_no_replicated_nb2.py`, `test_no_device_array_global_caches.py`, `test_hdf5_slab_io_hygiene.py` + `test_delete_aliasing_lint.py`, `test_collective_temp_and_slice_lint.py`, `test_hardcoded_cap_and_headroom_lint.py` *(Wave 28E/F)* |
-| **12.6** | [Scale-Breaking Chunk & Block Sizing (`80 Ry` & `200k`)](#bug-class-6) | 3 | `79.9 TB` NCCL (`row_step=1`), `23.7 min` `mb=224` (`5.31` vs `12.98 TF/s`), `~700 GB/rank` `vq_interp` OOM, `52.5M` rough-divisor subtiles | `test_mesh_divisibility_lint.py` + `test_chunk_scaling_lint.py`, `tests/test_chunk_scaling_regression.py` *(Wave 28E/F)* |
-| **12.7** | [Silent Solver Failures, `NaN`-Swallowing Exits & Unchecked Physics Substitutions](#bug-class-7) | 2 | Unchecked ROCm LU `_info`; `NaN`-swallowing `rel > tol` (`w_ladder`); Haydock `0/0` NaN spectrum (`rc=0`); silent `w_r_static_real=True` / `sys_dim=0,1` / `truncation_2d` corruption | `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`, `test_solver_and_error_hygiene_lint.py` *(Wave 28E/F)* |
-| **12.8** | [Cold-Start Bloat, Micro-Compile Storms & NVRTC Lock-Wait Misattribution](#bug-class-8) | 2 | `220` JAX compiles (`11.25 s`, `220..222` rank skew) in `kmeans_cli`; `8×` TDGW Magnus recompiles; raw-`room` & recycled-`id()` cache leaks; `15.3 s` / `6.5 s × 2` NVRTC lock-wait mislogged as `"disk-cache hit"` | `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`, `test_no_device_array_global_caches.py` |
+| **12.1** | [Single-Threaded Host NumPy Scans on Large Spills](#bug-class-1) | 3 | `~93 s` Block A (`5m 22s` post-`V_q`), `25–55 s` Tier-3 WFN, `150–270 s` `60k` refine (`6–24%` GPU), `3.95 TB` `DiskPoleStore` scans | `test_host_transfer_chunking_lint.py`, `test_hdf5_slab_io_hygiene.py` (Rule B) |
+| **12.2** | [Bespoke I/O, Serialized Slabs & Un-Prestriped TB Files](#bug-class-2) | 3 | `25.4 min` dead GPU in `V_q` (`ZStore.read_tile`), `229 s` Block B (`5m 22s` post-`V_q`), `396–455 s` (`4.9%` GPU) downfold, `68 min` un-prestriped `5.05 TB` `zeta` | `test_hdf5_slab_io_hygiene.py` (Rules 1–3 & Rule A) |
+| **12.3** | [Off-Main-Thread JAX/NCCL/MPI Dispatch & Un-Drained Futures](#bug-class-3) | 2 | P0 multi-rank NCCL/`barrier()` deadlocks on worker `OSError`; concurrent `shard_map`/PJRT/BFC races (`StreamedBank`, `RouteGHostPipeline`) | `test_thread_collective_safety_lint.py` |
+| **12.4** | [Rank-Divergent RAM/FS Decisions, Premature Collectives & `MemAvailable` Double-Subtraction](#bug-class-4) | 3 | P0 deadlocks on Lustre negative dentry & un-agreed HBM probes; `@lru_cache` `memory.room()`; `HOST_BASE` / `MAP_POPULATE` double-subtraction; unnecessary `host_bytes_per_process()` collectives on small runs | `test_collective_determinism_lint.py` (Rule C), `test_ram_fs_agreement_lint.py` |
+| **12.5** | [GPU Memory Ownership, Hidden Collective Temps, Headroom & Silent Drops](#bug-class-5) | 4 | Guaranteed UAD on `unfold_isdf_operator` `.delete()`; `+11.64 GB` (up to `+62.7 GB`) XLA `%all_gather` temp; `92.5%` headroom bypass; silent provenance drops | `test_no_replicated_nb2.py`, `test_no_device_array_global_caches.py`, `test_hdf5_slab_io_hygiene.py`, `test_delete_aliasing_lint.py`, `test_collective_temp_and_slice_lint.py`, `test_hardcoded_cap_and_headroom_lint.py` |
+| **12.6** | [Scale-Breaking Chunk & Block Sizing (`80 Ry` & `200k`)](#bug-class-6) | 3 | `79.9 TB` NCCL (`row_step=1`), `23.7 min` `mb=224` (`5.31` vs `12.98 TF/s`), `~700 GB/rank` `vq_interp` OOM, `52.5M` rough-divisor subtiles | `test_mesh_divisibility_lint.py`, `test_chunk_scaling_lint.py`, `test_unit_w28e_gw_bse_hardening.py` |
+| **12.7** | [Silent Solver Failures, `NaN`-Swallowing Exits & Unchecked Physics Substitutions](#bug-class-7) | 2 | Unchecked ROCm LU `_info`; `NaN`-swallowing `rel > tol` (`w_ladder`); Haydock `0/0` NaN spectrum (`rc=0`); silent `w_r_static_real=True` / `sys_dim=0,1` / `truncation_2d` corruption | `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`, `test_solver_and_error_hygiene_lint.py` (Rules 7A–7C) |
+| **12.8** | [Cold-Start Bloat, Micro-Compile Storms & NVRTC Lock-Wait Misattribution](#bug-class-8) | 2 | `220` JAX compiles (`11.25 s`, `220..222` rank skew) in `kmeans_cli`; `8×` TDGW Magnus recompiles; raw-`room` & recycled-`id()` cache leaks; `15.3 s` / `6.5 s × 2` NVRTC lock-wait mislogged as `"disk-cache hit"` | `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`, `test_no_device_array_global_caches.py`, `test_solver_and_error_hygiene_lint.py` (Rules 8A–8B) |
 | **12.9** | [Tier-1/Tier-2 Fast-Path Taxes, Missing Crossover Guards & Iterative Hot-Loop Ping-Pong](#bug-class-9) | 3 | `16.3 GB/rank` wasted PCIe in resident `MoS₂ 4×4`; `ZStore` async killing batch lookahead; 2-GEMM `V_q` FLOP inversion (`N_G < 2 N_μ`) + 4 compiles; `32×` GPU↔CPU ping-pong & per-refresh `nmu_to_mun_face` in TDGW | `test_host_transfer_chunking_lint.py`, `test_compile_hygiene_lint.py` + Tier-1/TDGW regression tests |
-| **12.10** | [Rank-0 Side-Effect Deadlocks, `P()` Replica Divergence & Scale-Only Untested Branches](#bug-class-10) | 2 | Rank-0 I/O deadlocks + unclosed `WfnLoader` GC hangs (`bse_io`/`bsemat_export`/`exciton_bands`/`htransform`); 1-ulp `eigh` `P()` replica corruption (`w_omega_chain`/`exciton_bands`); scale-only `nm > 1` VMA crash & `320 GB` default `gaussian` twin | `test_collective_determinism_lint.py`, `test_no_raw_device_put.py`, `test_ram_fs_agreement_lint.py` *(Wave 28E/F)* |
+| **12.10** | [Rank-0 Side-Effect Deadlocks, `P()` Replica Divergence & Scale-Only Untested Branches](#bug-class-10) | 2 | Rank-0 I/O deadlocks + unclosed `WfnLoader` GC hangs (`bse_io`/`bsemat_export`/`exciton_bands`/`htransform`); 1-ulp `eigh` `P()` replica corruption (`w_omega_chain`/`exciton_bands`); scale-only `nm > 1` VMA crash & `320 GB` default `gaussian` twin | `test_collective_determinism_lint.py`, `test_no_raw_device_put.py`, `test_ram_fs_agreement_lint.py` |
 
 ---
 
@@ -357,10 +356,10 @@ _parallel_copy_2d(dst_buf, host_strip)     # never 1-core slice copy on host spi
 ```
 
 *Enforced by:* `tools/lint/test_host_transfer_chunking_lint.py` and
-`tools/lint/test_hdf5_slab_io_hygiene.py` *(Rule B, Wave 28E/F: bans unchunked
+`tools/lint/test_hdf5_slab_io_hygiene.py` (Rule B: bans unchunked
 `np.{max,min,abs,sum,isfinite,conj,where,flatnonzero,copy,concatenate,...}` and
 `.real/.imag = ...` inside functions touching `QHostSpill`/`HostSpill` outside
-`_parallel_copy_2d` / `_map_host_chunks`)*.
+`_parallel_copy_2d` / `_map_host_chunks`).
 
 ---
 
@@ -429,9 +428,9 @@ with SlabIO(in_path, mode="r", mesh=mesh_xy) as rio, \
         wio.write_slab("W0_qmunu", solve(v_q), offset=(q, 0, 0), async_contig=True)
 ```
 
-*Enforced by:* `tools/lint/test_hdf5_slab_io_hygiene.py` (Rules 1–3 landed: no
+*Enforced by:* `tools/lint/test_hdf5_slab_io_hygiene.py` (Rules 1–3: no
 `probe_availability().ok`, no raw `h5py.File`, no monolithic huge-dataset `[:]`;
-*Rule A, Wave 28E/F:* bans `pread`/`pwrite`/`get_offset`/`set_alloc_time`/
+Rule A: bans `pread`/`pwrite`/`get_offset`/`set_alloc_time`/
 `ALLOC_TIME_EARLY` outside `_slab_io_contig.py`/`_slab_io_rank.py`/`qe2wfn.py`
 and bans private `_slab_io_*` imports outside `src/file_io/`).
 
@@ -492,7 +491,7 @@ agree_io_error(worker_err, path=path, stage="commit")  # all ranks agree first
 barrier("commit")
 ```
 
-*Enforced by:* `tools/lint/test_thread_collective_safety_lint.py` *(Wave 28E/F)*
+*Enforced by:* `tools/lint/test_thread_collective_safety_lint.py`
 — Rule 3A (no JAX/NCCL/MPI/SlabIO/h5py in thread targets), Rule 3B (no
 un-drained `submit()` collections or persistent `.map()` without draining),
 Rule 3C (ban `_get_reusable_stage_buf` and `weakref.finalize(..., wait=False)`).
@@ -571,7 +570,7 @@ def plan(shape, room=None):
 ```
 
 *Enforced by:* `tools/lint/test_collective_determinism_lint.py` (Rule C) and
-`tools/lint/test_ram_fs_agreement_lint.py` *(Wave 28E/F)* — Rules 4A (single
+`tools/lint/test_ram_fs_agreement_lint.py` — Rules 4A (single
 `gpu_utils.py` owner), 4B (no branching on rank-local memory helpers or
 un-agreed `memory_stats` wrappers), 4C (no dynamic memory probes in `@lru_cache`),
 4D (no un-agreed FS checks in collective functions).
@@ -665,10 +664,11 @@ return _parse_group_strict(f["W0_lr_bare"])    # raises GATE on malformed group
 ```
 
 *Enforced by:* `tools/lint/test_no_replicated_nb2.py`,
-`tools/lint/test_no_device_array_global_caches.py`, and Wave 28E/F
-`test_delete_aliasing_lint.py`, `test_collective_temp_and_slice_lint.py`,
-`test_hardcoded_cap_and_headroom_lint.py`, and `test_hdf5_slab_io_hygiene.py`
-(silent-drop rules).
+`tools/lint/test_no_device_array_global_caches.py`,
+`tools/lint/test_delete_aliasing_lint.py`,
+`tools/lint/test_collective_temp_and_slice_lint.py`,
+`tools/lint/test_hardcoded_cap_and_headroom_lint.py`, and
+`tools/lint/test_hdf5_slab_io_hygiene.py` (Rule C silent-drop checks).
 
 ---
 
@@ -734,10 +734,10 @@ q_chunk = max(1, min(nq_work, int(0.5 * room_bytes) // per_q_rank))
 n_sub = max(1, -(-local_dim // target))                       # tail-padded, O(1)
 ```
 
-*Enforced by:* `tools/lint/test_mesh_divisibility_lint.py` plus Wave 28E/F
-`tools/lint/test_chunk_scaling_lint.py` (Rules 6A–6D) and parametric
-`tests/test_chunk_scaling_regression.py` evaluating every planner at both
-`80 Ry` (`P = 16`) and `200k` (`P = 64`) plus rough `local_dim = 10,002 / 21,729`.
+*Enforced by:* `tools/lint/test_mesh_divisibility_lint.py`,
+`tools/lint/test_chunk_scaling_lint.py` (Rules 6B–6D), and
+`tests/unit/test_unit_w28e_gw_bse_hardening.py` evaluating chunk/subtile sizing
+at both `80 Ry` (`P = 16`) and `200k` (`P = 64`) plus rough `local_dim = 10,002 / 21,729`.
 
 ---
 
@@ -809,11 +809,10 @@ if sys_dim not in ("2", "3"):
 ```
 
 *Enforced by:* `tools/lint/test_eigh_owner.py`,
-`tools/lint/test_linalg_flag_forwarding.py`, and Wave 28E/F
-`tools/lint/test_solver_and_error_hygiene_lint.py` (bans discarded `_info`, raw
-`jnp.linalg.{eigh,svd,solve}` / `solve_triangular` outside `distrib_la`, silent
-`except Exception: pass`, and unchecked `scipy.optimize` / blanket warning
-suppression).
+`tools/lint/test_linalg_flag_forwarding.py`, and
+`tools/lint/test_solver_and_error_hygiene_lint.py` (Rules 7A–7C: bans discarded
+dense-LA FFI `_info`, silent `except Exception: pass`, and unchecked
+`scipy.optimize.least_squares` in `services/minimax/`).
 
 ---
 
@@ -867,12 +866,12 @@ def _fused_program(shape, dtype):
 ```
 
 *Enforced by:* `tools/lint/test_startup_hygiene_lint.py`,
-`tools/lint/test_compile_hygiene_lint.py`, and
-`tools/lint/test_no_device_array_global_caches.py` (extended in Wave 28E/F to
-ban module-level `jax.jit`, inline `jax.jit(...)(...)`, unjitted `jnp.*` inside
-`with jax.default_device(...)`, loop-local `shard_map`, raw-`id()` cache keys,
-and missing `-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` / conflated `rtc::build`
-`lock_wait_ms`).
+`tools/lint/test_compile_hygiene_lint.py`,
+`tools/lint/test_no_device_array_global_caches.py`, and
+`tools/lint/test_solver_and_error_hygiene_lint.py` (Rules 8A–8B: bans
+module-level `jax.jit(...)` assignments and enforces
+`-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` + separate `rtc::build` `lock_wait_ms`
+tracking in C++).
 
 ---
 
@@ -1015,8 +1014,8 @@ Z_rep = device_put_process_local(Z, NamedSharding(mesh, P()))
 
 *Enforced by:* `tools/lint/test_collective_determinism_lint.py`,
 `tools/lint/test_no_raw_device_put.py`,
-`tools/lint/test_ram_fs_agreement_lint.py` *(Wave 28E/F)*, and forced-branch
-multi-rank unit tests.
+`tools/lint/test_ram_fs_agreement_lint.py`, and forced-branch multi-rank unit
+tests (`tests/unit/test_unit_w28f_tdgw_bse_rocm_polish.py`).
 
 ## Assessment rubric
 

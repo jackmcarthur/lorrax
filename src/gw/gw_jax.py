@@ -299,8 +299,8 @@ def _setup_runtime(mesh_xy=None) -> None:
 			from ffi.gate import mesh_ffi_platform
 			if mesh_ffi_platform(mesh_xy) == "CUDA":
 				stage_nvrtc_headers()
-		except Exception:  # noqa: BLE001
-			pass
+		except Exception as exc:  # noqa: BLE001
+			log.debug("NVRTC header staging skipped: %s", exc)
 
 
 def _compute_static_head(
@@ -515,8 +515,8 @@ def _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym):
                 prewarm_pair(mesh_xy, *fourier_pair, has_pre_k=True)
             except TypeError:
                 prewarm_pair(mesh_xy, *fourier_pair)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.debug("kconv_mathdx prewarm skipped: %s", exc)
 
 
 def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
@@ -573,8 +573,8 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
             include_m7=bool(cm.is_dynamic),
             **extra_kw,
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log.debug("GW kgrid prewarm skipped: %s", exc)
 
 
 def _expand_q_grid_only(sym):
@@ -2401,8 +2401,8 @@ def _report_refused_run(report, _pre_main, _t_main, exc):
 			              wall=_wall)
 		report.timings(timing.records(), wall=_wall)
 		report.finish(status="ERROR", wall=_wall, error=exc)
-	except Exception:  # noqa: BLE001 - a report failure must not mask the refusal
-		pass
+	except Exception as rep_exc:  # noqa: BLE001 - a report failure must not mask the refusal
+		log.debug("error report emission skipped: %s", rep_exc)
 
 
 def _prepare_oneshot_host_staging(

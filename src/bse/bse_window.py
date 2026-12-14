@@ -413,6 +413,7 @@ def apply_eqp_and_reslice_bands(
     *,
     enk_qp: Optional[np.ndarray] = None,
     wfn=None,
+    mesh_xy=None,
 ) -> tuple[jax.Array, jax.Array, int]:
     """Apply BGW ``eqp1.dat`` corrections and re-slice the BSE band window.
 
@@ -452,17 +453,31 @@ def apply_eqp_and_reslice_bands(
               "with a wider number_val_bands_fine/number_cond_bands_fine to repair)", log=_log0)
     val_idx = np.arange(n_occ_eff - n_val, n_occ_eff)
     cond_idx = np.arange(n_occ_eff, n_occ_eff + n_cond)
-    eps_v = jnp.asarray(enk_full_np[:, val_idx])
-    eps_c = jnp.asarray(enk_full_np[:, cond_idx])
+    eps_v_np = np.asarray(enk_full_np[:, val_idx], dtype=np.float64)
+    eps_c_np = np.asarray(enk_full_np[:, cond_idx], dtype=np.float64)
     # Signed sentinel, as at the loader seam — this REPLACES data['eps_*'],
     # so a zero pad here would re-open the wrong-number path after eqp_corrections.
-    eps_v = pad_axis(eps_v, grid_y, axis=1, fill=-PAD_EPS_GUARD_RY).array
-    eps_c = pad_axis(eps_c, grid_x, axis=1, fill=PAD_EPS_GUARD_RY).array
+    pad_v = (-int(eps_v_np.shape[1])) % max(1, int(grid_y))
+    pad_c = (-int(eps_c_np.shape[1])) % max(1, int(grid_x))
+    if pad_v:
+        eps_v_np = np.pad(eps_v_np, ((0, 0), (0, pad_v)), constant_values=-PAD_EPS_GUARD_RY)
+    if pad_c:
+        eps_c_np = np.pad(eps_c_np, ((0, 0), (0, pad_c)), constant_values=PAD_EPS_GUARD_RY)
+    if mesh_xy is not None:
+        from common.collectives import device_put_process_local
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        rep = NamedSharding(mesh_xy, P())
+        eps_v = device_put_process_local(np.ascontiguousarray(eps_v_np), rep)
+        eps_c = device_put_process_local(np.ascontiguousarray(eps_c_np), rep)
+    else:
+        eps_v = jnp.asarray(eps_v_np)
+        eps_c = jnp.asarray(eps_c_np)
     return eps_v, eps_c, n_occ_eff
 
 
 def apply_eqp_to_bse_window(data, restart_file: str, eqp_file: str,
                             input_file: str, *, mesh_shape,
+                            mesh_xy=None,
                             degeneracy_mode: str = DEFAULT_MODE,
                             degeneracy_tol_ry: float = DEGENERACY_TOL_RY,
                             log=_log0):
@@ -491,12 +506,18 @@ def apply_eqp_to_bse_window(data, restart_file: str, eqp_file: str,
     n_occ_in = resolve_n_occ(enk_dft, input_file=input_file)
     enk_qp = apply_eqp_corrections(
         enk_dft, eqp_file, input_file, state_artifact_path=restart_file)
+    if mesh_xy is None:
+        for _k in ("eps_v", "eps_c", "psi_c_X"):
+            _sh = getattr(data.get(_k), "sharding", None)
+            if getattr(_sh, "mesh", None) is not None:
+                mesh_xy = _sh.mesh
+                break
     if not data.get("densified", False):
         data["eps_v"], data["eps_c"], n_occ_qp = apply_eqp_and_reslice_bands(
             restart_file, eqp_file, input_file, int(data["n_val"]),
             int(data["n_cond"]), n_occ_in, int(mesh_shape[0]), int(mesh_shape[1]),
             degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
-            enk_qp=enk_qp)
+            enk_qp=enk_qp, mesh_xy=mesh_xy)
     if int(data["eps_c"].shape[0]) != int(data["psi_c_X"].shape[0]):
         raise ValueError(
             "eqp_corrections rebuilt energies on the native restart "
@@ -528,7 +549,9 @@ def require_valence_pad_guard(data) -> None:
     n_val, nv_pad = int(data["n_val"]), int(data["n_val_pad"])
     if nv_pad <= n_val:
         return
-    worst = float(jnp.max(jnp.asarray(data["eps_v"])[:, n_val:].real))
+    from common.collectives import gather_to_host
+    eps_v_h = np.asarray(gather_to_host(data["eps_v"]))
+    worst = float(np.max(eps_v_h[:, n_val:].real))
     if worst > -0.5 * PAD_EPS_GUARD_RY:
         raise ValueError(
             f"loader returned an unguarded valence pad — "

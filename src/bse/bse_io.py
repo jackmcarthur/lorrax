@@ -336,6 +336,11 @@ def _write_eigenvectors_serial(
             np.transpose(kept, (2, 0, 1))[:, :, ::-1][..., None], dtype=np.complex128)
         return c.view(np.float64).reshape(*c.shape, 2)
 
+    from common.collectives import (
+        _reserve_staging_path, _unlink_if_present, agree_io_error, rank0_transaction,
+    )
+    import h5py
+
     v0_x = v0_y = None
     if n_write > 0:
         v0 = gather_to_host(eigenvectors[0])
@@ -345,44 +350,99 @@ def _write_eigenvectors_serial(
             v0_x = _to_bgw(v0[0], "0 (resonant X)")
             v0_y = _to_bgw(v0[1], "0 (coupling Y)")
 
+    destination = os.fspath(output_file)
+    staging_box: dict[str, object] = {"path": None}
+
+    def _create_skeleton_and_state0():
+        staging = _reserve_staging_path(destination)
+        staging_box["path"] = staging
+
+        def _write0(evec_dset, left_dset, deex_dset, deex_left_dset):
+            if n_write > 0:
+                evec_dset[0, 0] = v0_x
+                if v0_y is not None:
+                    left_dset[0, 0] = v0_x
+                    deex_dset[0, 0] = v0_y
+                    deex_left_dset[0, 0] = -v0_y
+
+        try:
+            _write_eigenvectors_skeleton(
+                staging, evals_ev,
+                n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz, n_write=n_write,
+                use_tda=use_tda, dipoles=dipoles, qp_rotations_file=qp_rotations_file,
+                dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
+                wfn_path=wfn_path, wfn_grid=wfn_grid, write_body=_write0,
+                atomic=False,
+            )
+        except BaseException:
+            _unlink_if_present(staging)
+            staging_box["path"] = None
+            raise
+
+    # Create skeleton + state 0 inside rank0_transaction BEFORE entering the
+    # collective gather loop for states 1..n_write-1 so peers never hang on
+    # rank-0 I/O or header errors.
+    rank0_transaction(
+        destination,
+        stage="bse.eigenvectors.skeleton",
+        write=_create_skeleton_and_state0,
+    )
+
+    write_err: BaseException | None = None
     if process_rank() != 0:
         for i in range(1, n_write):
             gather_to_host(eigenvectors[i])
-        return
+    else:
+        staging = str(staging_box["path"])
+        try:
+            if n_write > 1:
+                from common.progress import LoopProgress
+                from file_io.commit_state import open_h5_settled
+                with open_h5_settled(staging, "r+") as f:
+                    grp = f["exciton_data"]
+                    evec_dset = grp["eigenvectors"]
+                    left_dset = grp["eigenvectors_left"]
+                    deex_dset = grp["eigenvectors_deexcitation"]
+                    deex_left_dset = grp["eigenvectors_deexcitation_left"]
+                    with LoopProgress(n_write, title=f"writing {os.path.basename(destination)}",
+                                      item_name="state", quiet_single=True) as prog:
+                        prog.step()
+                        for i in range(1, n_write):
+                            vec = gather_to_host(eigenvectors[i])
+                            if write_err is None:
+                                try:
+                                    if use_tda:
+                                        packed_x = _to_bgw(
+                                            vec[0] if vec.ndim == 4 else vec,
+                                            f"{i} (resonant X)",
+                                        )
+                                        packed_y = None
+                                    else:
+                                        packed_x = _to_bgw(vec[0], f"{i} (resonant X)")
+                                        packed_y = _to_bgw(vec[1], f"{i} (coupling Y)")
+                                    evec_dset[0, i] = packed_x
+                                    if packed_y is not None:
+                                        left_dset[0, i] = packed_x
+                                        deex_dset[0, i] = packed_y
+                                        deex_left_dset[0, i] = -packed_y
+                                except BaseException as exc:  # noqa: BLE001
+                                    write_err = exc
+                            prog.step()
+            if write_err is None:
+                os.replace(staging, destination)
+                staging_box["path"] = None
+        except BaseException as exc:  # noqa: BLE001
+            if write_err is None:
+                write_err = exc
+        finally:
+            if staging_box["path"] is not None:
+                _unlink_if_present(str(staging_box["path"]))
 
-    def _write_states(evec_dset, left_dset, deex_dset, deex_left_dset):
-        from common.progress import LoopProgress
-        with LoopProgress(n_write, title=f"writing {os.path.basename(str(output_file))}",
-                          item_name="state", quiet_single=True) as prog:
-            for i in range(n_write):
-                if i == 0:
-                    packed_x, packed_y = v0_x, v0_y
-                else:
-                    vec = gather_to_host(eigenvectors[i])
-                    if use_tda:
-                        packed_x = _to_bgw(vec[0] if vec.ndim == 4 else vec, f"{i} (resonant X)")
-                        packed_y = None
-                    else:
-                        packed_x = _to_bgw(vec[0], f"{i} (resonant X)")
-                        packed_y = _to_bgw(vec[1], f"{i} (coupling Y)")
-                evec_dset[0, i] = packed_x
-                if packed_y is not None:
-                    left_dset[0, i] = packed_x
-                    deex_dset[0, i] = packed_y
-                    deex_left_dset[0, i] = -packed_y
-                prog.step()
-
-    _write_eigenvectors_skeleton(
-        output_file, evals_ev,
-        n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz, n_write=n_write,
-        use_tda=use_tda, dipoles=dipoles, qp_rotations_file=qp_rotations_file,
-        dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
-        wfn_path=wfn_path, wfn_grid=wfn_grid, write_body=_write_states,
-        atomic=True,
-    )
-    log.debug(f"Wrote {n_write} eigenvectors to {output_file}"
-              + ("" if use_tda else " (+ coupling Y)")
-              + ("" if dipoles is None else " (+ per-state dipoles)"))
+    agree_io_error(write_err, path=destination, stage="bse.eigenvectors.commit")
+    if process_rank() == 0:
+        log.debug(f"Wrote {n_write} eigenvectors to {output_file}"
+                  + ("" if use_tda else " (+ coupling Y)")
+                  + ("" if dipoles is None else " (+ per-state dipoles)"))
 
 
 def _can_use_slab_io(eigenvectors, mesh_xy) -> tuple[bool, object]:

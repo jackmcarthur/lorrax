@@ -1510,7 +1510,7 @@ def window_branch_operators(tabs: dict):
     """(gamma, injection, m_h), host (nk, n, n) Ry, from complex branch samples."""
     from tdagw import collision as C
     return tuple(np.asarray(g) for g in C.branch_operators(
-        jnp.asarray(tabs["cond"]), jnp.asarray(tabs["val"]), jnp.asarray(tabs["static"])))
+        np.asarray(tabs["cond"]), np.asarray(tabs["val"]), np.asarray(tabs["static"])))
 
 
 def _shift_window_part(base: dict, new: dict, old: dict) -> dict:
@@ -1950,6 +1950,9 @@ def window_collision(source: dict, ops, *, mesh: Mesh, k_frac, b_lo: int, ntr: i
                 "frozen_bands", "the check compares the truncated frozen part with the whole")
     policy = C.RefreshPolicy() if policy is None else policy
     wfns, meta, poles, splan = source["wfns"], source["meta"], source["poles"], source["plan"]
+    if full_rho:
+        from gw.ppm_pipeline import ensure_window_source_psi_mun
+        wfns = ensure_window_source_psi_mun(wfns)
     nk_pad, nb = int(ops.e_qp.shape[0]), int(ops.e_qp.shape[1])
     kplan = wfns.green_parent.plan
     kb_frac = np.asarray(kplan.k_parent_frac, np.float64)
@@ -2411,6 +2414,10 @@ def window_collision(source: dict, ops, *, mesh: Mesh, k_frac, b_lo: int, ntr: i
         record(dict(receipt, line=line))
 
     def refresh(t, rho, ops_now, params):
+        due_every = (policy.every > 0.0
+                     and float(t) - float(state["t_last"]) >= policy.every * (1.0 - 1e-9))
+        if not due_every and policy.df <= 0.0:
+            return None
         f = populations(rho)
         due, df, why = C.refresh_due(policy, t, state["t_last"], f, state["f_last"])
         if not due:
@@ -2506,7 +2513,11 @@ def window_collision(source: dict, ops, *, mesh: Mesh, k_frac, b_lo: int, ntr: i
         trace = np.asarray(out["trace"])
         balance = number_balance(out)
         elapsed_fs = (float(t) - state["t_last"]) / fs
-        trace_drift_per_fs = ((trace - state["trace_last"]) / elapsed_fs).tolist()
+        d_trace = trace - state["trace_last"]
+        trace_drift_per_fs = (
+            (d_trace / elapsed_fs).tolist()
+            if elapsed_fs > 0.0 else np.zeros_like(d_trace).tolist()
+        )
         state["n"] += 1
         rec = dict(n=state["n"], t_fs=float(t) / fs, why=why, df=df,
                    wall_s=t5 - t1, sweep_s=t2 - t1, rates_s=t3 - t2, build_s=t4 - t3,

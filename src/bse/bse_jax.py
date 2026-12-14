@@ -268,7 +268,7 @@ def _preview_lanczos(
                 restart_file, eqp_file, input_file,
                 int(data["n_val"]), int(data["n_cond"]), n_occ, grid_x,
                 grid_y, degeneracy_mode=degeneracy_mode,
-                degeneracy_tol_ry=degeneracy_tol_ry, wfn=wfn)
+                degeneracy_tol_ry=degeneracy_tol_ry, wfn=wfn, mesh_xy=mesh_xy)
         nkx = data["nkx"]; nky = data["nky"]; nkz = data["nkz"]
         nk = nkx * nky * nkz
         nv_l, nc_l = int(data["n_val"]), int(data["n_cond"])
@@ -1255,8 +1255,8 @@ def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -
                     n_log = int(fh["downfold_provenance"].attrs["mu_small"])
                     if n_log > 0:
                         return n_log
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("restart downfold_provenance n_mu probe skipped: %s", exc)
     cf = params.get("centroids_file")
     if cf:
         path = (str(cf) if os.path.isabs(str(cf))
@@ -1274,8 +1274,8 @@ def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -
                         count = sum(1 for ln in fh if ln.strip() and not ln.lstrip().startswith("#"))
                     if count > 0:
                         return count
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("centroids_file line-count probe skipped: %s", exc)
     return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
 
 
@@ -1370,11 +1370,23 @@ def _report_environment(report, args):
         except Exception:  # noqa: BLE001
             _linalg_layout = str(params.get("linalg") or "auto").strip().lower()
         if deck_mem_gb > 0.0 or _linalg_layout != "local":
-            try:
-                from common.gpu_utils import resolve_device_budget_gb
-                resolve_device_budget_gb(deck_mem_gb, _linalg_layout)
-            except Exception:  # noqa: BLE001
-                pass
+            from common.gpu_utils import resolve_device_budget_gb
+            resolve_device_budget_gb(deck_mem_gb, _linalg_layout)
+        # Best-effort background NVRTC prewarm on BSE k-grid right at WFN open
+        # (matches gw_jax.py so BSE overlaps header/kfft precompile with loading).
+        try:
+            from ffi import fft as _ffi_fft
+            _pw_kgrid = tuple(int(x) for x in wfn.kgrid)
+            _kf_raw = params.get("kgrid_fine")
+            if _kf_raw:
+                _kf_toks = [int(t) for t in str(_kf_raw).replace(",", " ").split()]
+                if len(_kf_toks) == 3 and min(_kf_toks) >= 1:
+                    _pw_kgrid = tuple(_kf_toks)
+            _ffi_fft.prewarm_bse_kgrid(
+                RUNTIME.mesh, _pw_kgrid, ns=int(getattr(wfn, "nspinor", 1) or 1),
+            )
+        except Exception as _pw_exc:  # noqa: BLE001
+            log.debug(f"[bse] NVRTC k-grid prewarm skipped: {_pw_exc}")
         from common.input_preflight import InputFileSpec, validate_input_files
         from common.report_blocks import symmetry_inline_text
 
@@ -1445,8 +1457,8 @@ def _report_environment(report, args):
                     kgrid_fine_t = (parts[0], parts[1], parts[2])
                     nk_bse = parts[0] * parts[1] * parts[2]
                     densified = nk_bse > nk_coarse
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.debug("kgrid_fine estimate parse skipped: %s", exc)
         ht_nb_fit = ht_rank = None
         wfn_fi_q_chunk = 0
         if densified:

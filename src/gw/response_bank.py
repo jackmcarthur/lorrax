@@ -2432,8 +2432,8 @@ def _prewarm_response_imports() -> None:
                 import minimax
                 _ = minimax.response_group_rules
                 from . import response_pencil as _rp  # noqa: F401
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("optional minimax/response_pencil pre-import skipped: %s", exc)
 
         thread = threading.Thread(target=_load, name="lorrax-response-prewarm", daemon=True)
         thread.start()

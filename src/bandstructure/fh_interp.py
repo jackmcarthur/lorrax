@@ -88,6 +88,52 @@ logger = get_logger(__name__)
 #: host/driver load for ~0.2 ms compute on 4^3 grids).
 SMALL_KGRID_XLA_MAX_NK = 128
 
+#: Cap per-chunk H2D upload of int16 WS pair-code tiles below PJRT's 512 MiB pinned limit.
+_WS_CODE_H2D_CAP_BYTES = 256 << 20
+
+
+def ibz_unfold_cache_key(ibz_unfold) -> str | None:
+    """Content-addressed cache key for an ``ibz_unfold`` descriptor (never ``id()``)."""
+    if ibz_unfold is None:
+        return None
+    h = hashlib.blake2b(digest_size=16)
+    for attr in (
+        "nk_irr", "nk_tot", "n_sym_spatial", "n_nodes", "nspinor",
+        "irr_idx", "sym_idx", "node_perm", "node_L", "k_irr_frac",
+        "spin_action_full", "tau_phase", "kirr_fullids",
+    ):
+        val = getattr(ibz_unfold, attr, None)
+        h.update(attr.encode("ascii"))
+        if val is None:
+            h.update(b":none;")
+        elif isinstance(val, (int, float, bool, str)):
+            h.update(f":{val!r};".encode("utf-8"))
+        else:
+            arr = np.ascontiguousarray(np.asarray(val))
+            h.update(f":{arr.dtype.str}:{arr.shape}:".encode("ascii"))
+            h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _put_ws_code_chunked(shape: tuple[int, ...], sharding: NamedSharding,
+                         payload: dict, index_key_fn) -> jax.Array:
+    """Upload ``(n_c, r0_loc, r1_loc)`` int16 WS tiles in <= 256 MiB H2D chunks."""
+    n_c = int(shape[0])
+    max_local_bytes = max((int(a.nbytes) for a in payload.values()), default=0)
+    if n_c <= 1 or max_local_bytes <= _WS_CODE_H2D_CAP_BYTES:
+        return jax.make_array_from_callback(
+            shape, sharding, lambda ix, p=payload: p[index_key_fn(ix[1:])])
+    bytes_per_c = max(1, max_local_bytes // n_c)
+    step_c = max(1, _WS_CODE_H2D_CAP_BYTES // bytes_per_c)
+    chunks = []
+    for c0 in range(0, n_c, step_c):
+        c1 = min(n_c, c0 + step_c)
+        c_shape = (c1 - c0,) + tuple(shape[1:])
+        sub = {k: np.ascontiguousarray(v[c0:c1]) for k, v in payload.items()}
+        chunks.append(jax.make_array_from_callback(
+            c_shape, sharding, lambda ix, p=sub: p[index_key_fn(ix[1:])]))
+    return jnp.concatenate(chunks, axis=0)
+
 #: On-disk cache schema version for ``node_pair_table`` WS tie-code tiles.
 _WS_DISK_CACHE_VERSION = 1
 
@@ -926,10 +972,9 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
         kgrid_arr = np.asarray(kgrid_t, dtype=np.int64)
         placed, start = [], 0
         for (shape, _row), local in zip(layouts, indices):
-            payload = {index_key(ix): arr for ix, arr in
+            payload = {index_key(ix[1:]): arr for ix, arr in
                        zip(local, flat_tiles[start:start + len(local)])}
-            placed.append(jax.make_array_from_callback(
-                shape, face, lambda ix, payload=payload: payload[index_key(ix)]))
+            placed.append(_put_ws_code_chunked(shape, face, payload, index_key))
             start += len(local)
     else:
         images = pair_ws_images(
@@ -958,10 +1003,9 @@ def node_pair_table(B_at_mu, kgrid, mesh_xy: Mesh) -> dict:
                     (row[ix[1]][:, None] >= 0)[None]
                     & (node[ix[2]][None, :] >= 0)[None], remap[c], 0).astype(
                         np.int16, copy=False)
-                payload[index_key(ix)] = arr
+                payload[index_key(ix[1:])] = arr
                 flat_tiles.append(arr)
-            placed.append(jax.make_array_from_callback(
-                shape, face, lambda ix, payload=payload: payload[index_key(ix)]))
+            placed.append(_put_ws_code_chunked(shape, face, payload, index_key))
             start += len(local)
         img_arr, valid_arr, kgrid_arr = (
             images["img"], images["valid"], images["kgrid"])
@@ -2918,13 +2962,13 @@ def resolve_qp_hamiltonian_state(
     """
     say = log_fn if log_fn is not None else (lambda *_a, **_k: None)
     path = os.fspath(qp_rotations_file)
-    from file_io.qp_wfn import refuse_conflicting_qp_state_sources
+    from file_io.qp_wfn import (
+        authenticate_qp_rotations_source_wfn,
+        refuse_conflicting_qp_state_sources,
+    )
     refuse_conflicting_qp_state_sources(
         wfn_path=wfn_path, eqp_file=eqp_file, qp_rotations_file=path)
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"QP rotation artifact does not exist: {path}")
 
-    from file_io.qp_wfn import authenticate_qp_rotations_source_wfn
     from file_io.restart_bundle import (
         read_qp_rotations_artifact, validate_qp_rotations_frame)
 
@@ -2935,12 +2979,17 @@ def resolve_qp_hamiltonian_state(
     mesh_xy = ctilde.sharding.mesh
     from common.gpu_utils import shared_device_room
     from file_io.commit_state import rank0_read_payload
-    _path_nonempty = bool(rank0_read_payload(
+    _path_isfile, _path_nonempty = rank0_read_payload(
         path,
-        stage="htransform.qp_rotations.getsize",
-        read=lambda: os.path.exists(path) and os.path.getsize(path) > 0,
+        stage="htransform.qp_rotations.stat",
+        read=lambda: (
+            bool(os.path.isfile(path)),
+            bool(os.path.isfile(path) and os.path.getsize(path) > 0),
+        ),
         mesh=mesh_xy,
-    ))
+    )
+    if not _path_isfile:
+        raise FileNotFoundError(f"QP rotation artifact does not exist: {path}")
     use_slab_2d = (
         isinstance(ctilde.sharding, NamedSharding)
         and int(mesh_xy.size) > 1
@@ -3856,7 +3905,7 @@ def _kpath_batch_kernel(mesh_xy: Mesh, route: str, kgrid_t: tuple[int, int, int]
             return (values, vectors, steps, res) if keep_vecs else (values, steps, res)
         return _kpath_face
 
-    ibz_key = None if ibz_unfold is None else id(ibz_unfold)
+    ibz_key = ibz_unfold_cache_key(ibz_unfold)
     return _cached(("ht_kpath_batch", _mesh_key(mesh_xy), route, kgrid_t,
                     ws_table["_cache_key"], int(states), int(nb_keep),
                     bool(use_active), bool(active_on_device),
@@ -4193,7 +4242,7 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                     f"  htransform: routing kpath fH(q) to 'face' (q-batched workspace "
                     f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
                     f"> 90% of {_room_f / 1e9:.2f} GB room)")
-            _ibz_key = None if (ibz_unfold is None or nk_in >= nk) else id(ibz_unfold)
+            _ibz_key = None if (ibz_unfold is None or nk_in >= nk) else ibz_unfold_cache_key(ibz_unfold)
             route, _kpath_batch = admit_node_route(
                 f"htransform path fH(q) top block ({rank}^2)", _kpath_program,
                 probe_operands,

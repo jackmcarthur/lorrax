@@ -1129,10 +1129,11 @@ def stage_bse_deck(
         resolved["centroids_file"] = os.path.abspath(child_centroids_file)
 
     # Materialize implicit parent defaults (WFN.h5, dipole.h5, kin_ion.h5) if present in parent_dir
+    from file_io.commit_state import agreed_path_exists
     for key, fname in _DEFAULT_PARENT_FILES:
         if key not in resolved or not resolved[key]:
             cand = os.path.join(parent_dir, fname)
-            if os.path.isfile(cand):
+            if agreed_path_exists(cand, is_file=True):
                 resolved[key] = os.path.abspath(cand)
 
     # If the downfold window is VBM-centered symmetric, set the BSE band counts
@@ -3219,7 +3220,8 @@ def reconstruct_w0_lr_sidecar(
                         chi0_dev = chi0_q_p
                     else:
                         chi0_dev = basis_L.unpack_operator(chi0_q_p)
-                        chi0_q_p.delete()
+                        if chi0_dev is not chi0_q_p:
+                            chi0_q_p.delete()
                     W0_q = read_1q_face_sharded(src_io, "W0_qmunu", q_slot, mu_L, mu_L_pad, mesh_xy)
 
                     Ft_q, P_q = dress_w0_lr_q_slice(
@@ -3489,13 +3491,13 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             return True, "content-verified against centroids_charge_md5"
         return False, "content does NOT match centroids_charge_md5"
 
+    from file_io.commit_state import agreed_path_exists
+
     named = str(getattr(cfg, "parent_centroids_file", "") or "").strip()
     if named:
-        if not os.path.isfile(named):
+        if not agreed_path_exists(named, is_file=True):
             raise FileNotFoundError(f"downfold: parent_centroids_file = {named} does not exist.")
         return named, _isdf_fft_grid(src_restart)
-
-    from file_io.commit_state import agreed_path_exists
 
     src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
     if agreed_path_exists(src_zeta, is_file=True):

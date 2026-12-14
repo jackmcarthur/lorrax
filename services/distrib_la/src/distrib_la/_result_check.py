@@ -31,6 +31,7 @@ delta passes while delta <~ accept(n) sqrt(n) ||A||_F.
 from __future__ import annotations
 
 import contextvars
+import functools
 import os
 import sys
 import traceback
@@ -266,14 +267,26 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
     return solve
 
 
-#: The local (one-device) eigh of every native route: eigh_local (jnp.linalg.eigh with the
-#: leg's implementation, :mod:`distrib_la.local_eigh`), deflated.
-from distrib_la.local_eigh import eigh_local as _eigh_local
-native_eigh = jax.jit(deflate_zero_rows(_eigh_local))
-#: The same deflated eigh by Jacobi: the one re-solve of a round whose native eigh came back
-#: non-finite (tangential_constructor / tangential_sectors, on their host-read diagnostics).
-from distrib_la.local_eigh import eigh_local_jacobi as _eigh_local_jacobi
-native_eigh_jacobi = jax.jit(deflate_zero_rows(_eigh_local_jacobi))
+@functools.lru_cache(maxsize=1)
+def _native_eigh_jit():
+    from distrib_la.local_eigh import eigh_local
+    return jax.jit(deflate_zero_rows(eigh_local))
+
+
+@functools.lru_cache(maxsize=1)
+def _native_eigh_jacobi_jit():
+    from distrib_la.local_eigh import eigh_local_jacobi
+    return jax.jit(deflate_zero_rows(eigh_local_jacobi))
+
+
+def native_eigh(a):
+    """The local (one-device) eigh of every native route: eigh_local, deflated (lazy JIT)."""
+    return _native_eigh_jit()(a)
+
+
+def native_eigh_jacobi(a):
+    """The same deflated eigh by Jacobi (lazy JIT): re-solve of a non-finite round."""
+    return _native_eigh_jacobi_jit()(a)
 
 
 def checked_local_eigh(a):

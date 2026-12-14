@@ -104,8 +104,10 @@ def _atexit_teardown() -> None:
         try:
             loader.unbind_context(plat, _KEYS.pop(k, 0))
             loader.destroy_mesh_context(int(h), platform=plat)
-        except Exception:                                  # noqa: BLE001
-            pass
+        except Exception as exc:                              # noqa: BLE001
+            import logging
+            logging.getLogger("lorrax.distrib_la").debug(
+                "mesh context destroy ignored during teardown: %s", exc)
     _CACHE.clear()
 
 

@@ -2354,10 +2354,18 @@ def _add_rank1_both_impl(V_q0, W_q, g0_X, g0_Y, v_scalar, w_scalar):
     return V_q0 + v_scalar * g0g0, W_q.at[:, :, 0, 0, 0].add(w_scalar * g0g0)
 
 
-_add_rank1_sharded = jax.jit(_add_rank1_sharded_impl)
-_add_rank1_sharded_donate = jax.jit(_add_rank1_sharded_impl, donate_argnums=(0,))
-_add_rank1_both = jax.jit(_add_rank1_both_impl)
-_add_rank1_both_donate = jax.jit(_add_rank1_both_impl, donate_argnums=(0, 1))
+@functools.lru_cache(maxsize=2)
+def _get_add_rank1_sharded(donate: bool):
+    if donate:
+        return jax.jit(_add_rank1_sharded_impl, donate_argnums=(0,))
+    return jax.jit(_add_rank1_sharded_impl)
+
+
+@functools.lru_cache(maxsize=2)
+def _get_add_rank1_both(donate: bool):
+    if donate:
+        return jax.jit(_add_rank1_both_impl, donate_argnums=(0, 1))
+    return jax.jit(_add_rank1_both_impl)
 
 
 def apply_q0_head_rank1(
@@ -2403,9 +2411,9 @@ def apply_q0_head_rank1_sharded(
     has_v = v_scalar is not None
     has_w = W_q is not None and w_scalar is not None
     if has_v and has_w:
-        fn = _add_rank1_both_donate if donate else _add_rank1_both
+        fn = _get_add_rank1_both(bool(donate))
         return fn(V_q0, W_q, g0_X, g0_Y, v_scalar, w_scalar)
-    fn = _add_rank1_sharded_donate if donate else _add_rank1_sharded
+    fn = _get_add_rank1_sharded(bool(donate))
     if has_v:
         V_q0 = fn(V_q0, g0_X, g0_Y, v_scalar)
     if has_w:

@@ -946,7 +946,9 @@ def write_galerkin_basis(path, basis: GalerkinBasis, *, wfn, meta,
         raise RuntimeError("multi-process basis publication requires a shared step id")
     token = f"{job}.{step}" if step else f"{job}.{os.getpid()}"
     staging = destination + ".partial." + token
-    if os.path.lexists(destination) or os.path.lexists(staging):
+    from file_io.commit_state import agreed_path_exists
+    if (agreed_path_exists(destination, lexists=True)
+            or agreed_path_exists(staging, lexists=True)):
         raise FileExistsError(
             f"immutable Galerkin destination/staging exists: "
             f"{destination} / {staging}")
@@ -971,7 +973,8 @@ def write_galerkin_basis(path, basis: GalerkinBasis, *, wfn, meta,
         except OSError:
             pass  # peers must reach the attribution barrier before refusal
     barrier("galerkin_basis.published")
-    if os.path.lexists(staging) or not os.path.isfile(destination):
+    if (agreed_path_exists(staging, lexists=True)
+            or not agreed_path_exists(destination, is_file=True)):
         raise RuntimeError("atomic Galerkin basis publication failed")
 
 

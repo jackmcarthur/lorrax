@@ -45,7 +45,9 @@ _PHI1_SERIES = 1e-5
 
 
 def dagger(a):
-    """a^H over the trailing two axes."""
+    """a^H over the trailing two axes (stays on host when given a NumPy array)."""
+    if isinstance(a, np.ndarray):
+        return np.conj(np.swapaxes(a, -1, -2))
     return jnp.conj(jnp.swapaxes(a, -1, -2))
 
 

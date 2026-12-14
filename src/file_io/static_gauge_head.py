@@ -311,7 +311,8 @@ def load_static_gauge_hall_artifact(
             "  why:  .partial is the writer's in-flight inode and has not "
             "passed the collective completion/publication barrier\n"
             "  doc:  docs/input_reference.md, static_gauge_hall_file.")
-    if not artifact_path.exists():
+    from file_io.commit_state import agreed_path_exists
+    if not agreed_path_exists(artifact_path):
         raise FileNotFoundError(
             "GATE static_gauge_hall_file_missing: static_gauge_hall_file "
             "names no completed artifact.\n"

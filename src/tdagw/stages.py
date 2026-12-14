@@ -443,16 +443,24 @@ def _magnus_step_check(cfg, system: TdSystem, model: SelfEnergyModel, drive, mes
             dt_as = cfg.dt_measure * T / np.ceil(cfg.dt_measure / (dt_as / T) - 1e-9)
         return float(dt_as) / T
 
+    probe_with_counters = bool(cfg.method == "cfm4" and cfg.stiff)
+    probe_runner = None
+
     def probe(dt):
+        nonlocal probe_runner
         h = tp.PROBE_STEP_FACTOR * dt
         t_probe = time.perf_counter()
-        if cfg.method == "cfm4" and cfg.stiff:
-            g, _, fc = tp.step_growth(cfg._replace(dt=h), system.ops, model, mesh, h=h, t0=cfg.t0,
-                                      counters=True, tracking_reference=tracking_reference,
-                                      n_trials=n_trials)
+        if probe_runner is None:
+            probe_runner = tp.make_step_growth(
+                cfg, system.ops, model, mesh, t0=cfg.t0,
+                counters=probe_with_counters,
+                tracking_reference=tracking_reference,
+                n_trials=n_trials,
+            )
+        if probe_with_counters:
+            g, _, fc = probe_runner(h)
         else:
-            g, fc = tp.step_growth(cfg._replace(dt=h), system.ops, model, mesh, h=h, t0=cfg.t0,
-                                  tracking_reference=tracking_reference, n_trials=n_trials)[0], None
+            g, fc = probe_runner(h)[0], None
         row = dict(dt_as=dt * T, probe_dt_as=h * T, growth=g,
                    wall_s=time.perf_counter() - t_probe)
         if fc is not None:              # the split: a probe whose closing solve failed did not pass
@@ -724,10 +732,11 @@ def propagate(deck: TdDeck, system: TdSystem, model: SelfEnergyModel, drive,
     nt = outs.mtsteps.size
     chunk = int(v["lorrax.chunk"]) or int(v["control.timesteps.ntcheck"])
     from runtime.tiles import TILE_BYTES
+    sample_gather_cap = min(int(TILE_BYTES), 256 << 20)
     dm_bytes = sum(ntr * system.nk_pad * system.nb * system.nb * 16
                    for _, typ, _, _ in outs.meas if typ in ("density_matrix", "lessG"))
     if dm_bytes:
-        chunk = max(1, min(chunk, int(TILE_BYTES // dm_bytes)))
+        chunk = max(1, min(chunk, int(sample_gather_cap // dm_bytes)))
     auto = v["lorrax.dt"] == "auto"
     cfg = tp.PropagatorConfig(
         method=v["lorrax.method"], t0=v["control.timesteps.t0"],

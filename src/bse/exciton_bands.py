@@ -113,6 +113,7 @@ number_cond_bands_fine, number_eigenvalues, solver, eqp_corrections ...).
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
@@ -897,12 +898,61 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
 
     @partial(jax.jit, out_shardings=bse_sh)
     def _transport(A_prev, c_curr, c_prev, X0_cold):
+        from lxkit import ordered_psum
+
         ns = int(X0_cold.shape[0]) if n_solve is None else int(n_solve)
         n_fresh_min = min(ns, max(4, ns // 2))
         n_warm = max(0, min(int(n_eig) + 2, ns - n_fresh_min))
         n_fresh = ns - n_warm
         if n_warm <= 0:
             return jax.lax.with_sharding_constraint(X0_cold, bse_sh)
+
+        bse_spec = bse_sh.spec
+        sharded_axes = tuple(
+            a
+            for spec_el in bse_spec
+            for a in (spec_el if isinstance(spec_el, tuple) else (spec_el,))
+            if a is not None
+        )
+        mesh_axes = tuple(mesh_xy.axis_names)
+
+        if sharded_axes:
+            _gram_reduce = jax.shard_map(
+                lambda a, b: ordered_psum(
+                    jnp.einsum("acvk,bcvk->ab", jnp.conj(a), b, optimize=True),
+                    sharded_axes,
+                ),
+                mesh=mesh_xy,
+                in_specs=(bse_spec, bse_spec),
+                out_specs=P(),
+                check_vma=False,
+            )
+        else:
+            def _gram_reduce(a, b):
+                return jnp.einsum("acvk,bcvk->ab", jnp.conj(a), b, optimize=True)
+
+        def _broadcast_r0_eigh(G):
+            G_h = 0.5 * (G + jnp.conj(G.T))
+            if int(mesh_xy.size) <= 1:
+                return eigh_local(G_h)
+
+            def _body(g_l):
+                ev_l, U_l = eigh_local(g_l)
+                is_r0 = jnp.bool_(True)
+                for ax in mesh_axes:
+                    is_r0 = is_r0 & (lax.axis_index(ax) == 0)
+                ev_b = ordered_psum(
+                    jnp.where(is_r0, ev_l, jnp.zeros_like(ev_l)), mesh_axes
+                )
+                U_b = ordered_psum(
+                    jnp.where(is_r0, U_l, jnp.zeros_like(U_l)), mesh_axes
+                )
+                return ev_b, U_b
+
+            return jax.shard_map(
+                _body, mesh=mesh_xy, in_specs=P(), out_specs=(P(), P()),
+                check_vma=False,
+            )(G_h)
 
         s_mat = jnp.einsum(
             "kasx,kbsx->kab",
@@ -916,6 +966,20 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
         n_prv = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_prev[:, :n_cond]) ** 2, axis=(2, 3)), 1e-30))
         scale = jnp.mean(n_cur * n_prv)
         overlap_quality = mean_sv / jnp.maximum(scale, 1e-30)
+        if int(mesh_xy.size) > 1:
+            def _bcast_polar(u_l, oq_l):
+                is_r0 = jnp.bool_(True)
+                for ax in mesh_axes:
+                    is_r0 = is_r0 & (lax.axis_index(ax) == 0)
+                return (
+                    ordered_psum(jnp.where(is_r0, u_l, jnp.zeros_like(u_l)), mesh_axes),
+                    ordered_psum(jnp.where(is_r0, oq_l, jnp.zeros_like(oq_l)), mesh_axes),
+                )
+
+            U, overlap_quality = jax.shard_map(
+                _bcast_polar, mesh=mesh_xy, in_specs=(P(), P()), out_specs=(P(), P()),
+                check_vma=False,
+            )(U, overlap_quality)
         if nc_pad > n_cond:
             pad_c = nc_pad - n_cond
             U_pad = jnp.pad(U, ((0, 0), (0, pad_c), (0, pad_c)))
@@ -923,21 +987,33 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
             U_pad = U
 
         # Transport top n_warm converged columns and symmetrically re-orthonormalize.
-        W_raw = jnp.einsum("kac,mcvk->mavk", U_pad, A_prev[:n_warm], optimize=True)
-        G_w = jnp.einsum("acvk,bcvk->ab", jnp.conj(W_raw), W_raw, optimize=True)
-        G_w = 0.5 * (G_w + jnp.conj(G_w.T))
-        ev_w, U_w = eigh_local(G_w)
+        W_raw = jax.lax.with_sharding_constraint(
+            jnp.einsum("kac,mcvk->mavk", U_pad, A_prev[:n_warm], optimize=True),
+            bse_sh,
+        )
+        G_w = _gram_reduce(W_raw, W_raw)
+        ev_w, U_w = _broadcast_r0_eigh(G_w)
         warm_ok = jnp.all(ev_w > 0.25)
         inv_sqrt_w = jnp.where(ev_w > 1e-12, lax.rsqrt(jnp.maximum(ev_w, 1e-12)), 0.0)
         T_w = (U_w * inv_sqrt_w[None, :]) @ jnp.conj(U_w.T)
-        W_blk = jnp.einsum("pi,pcvk->icvk", T_w, W_raw, optimize=True)
+        W_blk = jax.lax.with_sharding_constraint(
+            jnp.einsum("pi,pcvk->icvk", T_w, W_raw, optimize=True),
+            bse_sh,
+        )
 
         # 2-pass CGS of ALL ns columns of X0_cold against W_blk (Grassmann's
         # theorem guarantees rank(X_p) >= ns - n_warm == n_fresh).
-        C1 = jnp.einsum("acvk,bcvk->ab", jnp.conj(W_blk), X0_cold, optimize=True)
-        X_p = X0_cold - jnp.einsum("ab,acvk->bcvk", C1, W_blk, optimize=True)
-        C2 = jnp.einsum("acvk,bcvk->ab", jnp.conj(W_blk), X_p, optimize=True)
-        X_p = X_p - jnp.einsum("ab,acvk->bcvk", C2, W_blk, optimize=True)
+        X0_s = jax.lax.with_sharding_constraint(X0_cold, bse_sh)
+        C1 = _gram_reduce(W_blk, X0_s)
+        X_p = jax.lax.with_sharding_constraint(
+            X0_s - jnp.einsum("ab,acvk->bcvk", C1, W_blk, optimize=True),
+            bse_sh,
+        )
+        C2 = _gram_reduce(W_blk, X_p)
+        X_p = jax.lax.with_sharding_constraint(
+            X_p - jnp.einsum("ab,acvk->bcvk", C2, W_blk, optimize=True),
+            bse_sh,
+        )
 
         # Prefer fresh lowest-energy unit transitions + fresh random vectors,
         # while retaining backup columns (weight 0.25) to preserve full rank if
@@ -953,11 +1029,12 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
         if n_rand_keep > 0:
             pref_np[ns - n_rand_keep:] = 1.0
         w_pref = jnp.asarray(pref_np, dtype=X0_cold.real.dtype)
-        X_pw = X_p * w_pref[:, None, None, None]
+        X_pw = jax.lax.with_sharding_constraint(
+            X_p * w_pref[:, None, None, None], bse_sh
+        )
 
-        G_f = jnp.einsum("acvk,bcvk->ab", jnp.conj(X_pw), X_pw, optimize=True)
-        G_f = 0.5 * (G_f + jnp.conj(G_f.T))
-        ev_f, U_f = eigh_local(G_f)
+        G_f = _gram_reduce(X_pw, X_pw)
+        ev_f, U_f = _broadcast_r0_eigh(G_f)
         ev_top = ev_f[ns - n_fresh:]
         U_top = U_f[:, ns - n_fresh:]
         fresh_ok = ev_top[0] > 1e-10
@@ -970,7 +1047,7 @@ def _transport_warm_subspace_kernel(mesh_xy: Mesh, n_cond: int, nc_pad: int,
         X_hybrid = jax.lax.with_sharding_constraint(X_hybrid, bse_sh)
         use_warm = (overlap_quality >= WARM_START_MIN_OVERLAP) & warm_ok & fresh_ok
         return jax.lax.with_sharding_constraint(
-            jnp.where(use_warm, X_hybrid, X0_cold), bse_sh)
+            jnp.where(use_warm, X_hybrid, X0_s), bse_sh)
 
     _EXB_KERNELS[key] = _transport
     return _transport
@@ -1500,7 +1577,9 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
     skip_vnl = attrs.get("skip_vnl")
     from file_io.dipole import require_dipole_k_grid
     require_dipole_k_grid(attrs, nk, dipole_path=path)
-    d_alpha = velocity / deltaE[None]
+    _de = deltaE[None]
+    _de_ok = jnp.abs(_de) > 1e-12
+    d_alpha = jnp.where(_de_ok, velocity / jnp.where(_de_ok, _de, 1.0), 0.0)
     d_vec = build_dipole_vector_bse(d_alpha, n_cond_pad=nc_pad,
                                     n_val_pad=nv_pad)      # (3, c, v, k)
     log(f"  [head-tensor] dipoles from {os.path.basename(path)} "
@@ -1935,8 +2014,8 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
     try:
         from file_io import read_downfold_provenance
         prov = read_downfold_provenance(restart_file)
-    except Exception:                                          # noqa: BLE001
-        pass
+    except Exception as exc:                                   # noqa: BLE001
+        _LOGGER.debug("downfold provenance probe skipped: %s", exc)
     nx, ny, nz = (int(v) for v in kgrid)
     raise SystemExit(
         f"exciton_bands: --vq-mode={vq_mode} builds the exchange tile at "
@@ -2145,8 +2224,9 @@ def _gate_stats_kernel(mesh_xy: Mesh, nc: int, has_indices: bool):
         # (nk, nc, ns, n_rmu_pad) normalized wavefunction copies.
         nA = jnp.sqrt(jnp.sum(jnp.abs(A) ** 2, axis=(2, 3)))
         nB = jnp.sqrt(jnp.sum(jnp.abs(B) ** 2, axis=(2, 3)))
-        G = jnp.einsum("kasm,kbsm->kab", jnp.conj(A), B) / (
-            nA[:, :, None] * nB[:, None, :])
+        _denom = nA[:, :, None] * nB[:, None, :]
+        _raw_G = jnp.einsum("kasm,kbsm->kab", jnp.conj(A), B)
+        G = jnp.where(_denom > 0.0, _raw_G / jnp.where(_denom > 0.0, _denom, 1.0), 0.0)
         return d, d_idx, G
 
     _EXB_KERNELS[key] = _f
@@ -2844,8 +2924,8 @@ def _estimate_exb_n_mu(params: dict, args) -> int:
                         count = sum(1 for ln in fh if ln.strip() and not ln.lstrip().startswith("#"))
                     if count > 0:
                         return count
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("centroids_file line-count probe skipped: %s", exc)
     return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
 
 
@@ -2857,11 +2937,8 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
 
     deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
     if deck_mem_gb > 0.0:
-        try:
-            from common.gpu_utils import resolve_device_budget_gb
-            resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
-        except Exception:  # noqa: BLE001
-            pass
+        from common.gpu_utils import resolve_device_budget_gb
+        resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
     from common.input_preflight import InputFileSpec, validate_input_files
     from common.report_blocks import symmetry_inline_text
 
@@ -2910,8 +2987,8 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
             parts = [int(x) for x in str(kgrid_fine).replace(",", " ").split()[:3]]
             if len(parts) == 3:
                 nk_bse = parts[0] * parts[1] * parts[2]
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("kgrid_fine estimate parse skipped: %s", exc)
     n_mu_est = _estimate_exb_n_mu(params, args)
     m_max_est = int(getattr(args, "davidson_m_max", None) or max(10 * int(args.n_eig), 60))
     plan = build_exciton_bands_memory_plan(
@@ -2980,6 +3057,126 @@ def _build_exb_file_rows(args, *, restart_file: str, wfn_name: str,
 _exciton_stage_rows = _exb_timing_rows
 
 
+def _enter_exb_wfn(stack, ht_mod, wfn_name: str, *, mesh_xy):
+    """Open ``WfnLoader`` + symmetry context and register collective close on ``stack``."""
+    wfn, sym = ht_mod.setup_wfn_and_sym(wfn_name, mesh_xy=mesh_xy)
+    stack.enter_context(wfn)
+    return wfn, sym
+
+
+def _write_exb_outputs_tx(*, args, solver, nQ, nQ_path, n_val, n_cond, nkx, nky, nkz,
+                          pure_refit, rst, zx_fit, cert_rows, cert_worst, node_idx,
+                          node_labels, evs_path, x_path, Qpath, route, _continuum_ev):
+    """Write ``<out_prefix>.dat``, ``_continuum.dat``, and optional ``.png`` under ``rank0_transaction``."""
+    from common.collectives import rank0_transaction
+
+    def _write():
+        labels = [(lbl or "") for lbl in node_labels]
+        dat = args.out_prefix + ".dat"
+        with open(dat, "w", encoding="utf8") as fh:
+            fh.write(_dat_title(args, solver, nQ))
+            fh.write(provenance_header())
+            fh.write(f"# input: {os.path.abspath(args.input)}\n")
+            fh.write(f"# window: n_val={n_val} n_cond={n_cond}; n_eig={args.n_eig}; "
+                     f"kgrid {nkx}x{nky}x{nkz}; vq_mode={args.vq_mode}\n")
+            if pure_refit:
+                fh.write(f"# refit: window={args.refit_window}"
+                         + (f" (zeta' re-fitted on absolute bands "
+                            f"[{rst['window_abs'][0]}, {rst['window_abs'][1]})"
+                            f", Galerkin bound nk*nb="
+                            f"{zx_fit['nk'] * zx_fit['nb']})"
+                            if args.refit_window == "bse" else
+                            " (producer's zeta-fit window)") + "\n")
+                fh.write(f"# refit-fh-window: absolute bands "
+                         f"[{rst['window_abs_fh'][0]}, "
+                         f"{rst['window_abs_fh'][1]}) = zeta window + "
+                         f"{rst['n_guard']} guard band(s); Galerkin residual "
+                         f"{rst['galerkin_rel']:.3e} (fH) / "
+                         f"{rst['galerkin_rel_zeta']:.3e} (zeta window)\n")
+            if cert_rows:
+                fh.write(f"# refit-cert: {cert_grade_stamp(args.cert_grade, cert_worst)}"
+                         f", contracted on-grid gate (refit route vs stored "
+                         f"V_qmunu route) over {len(cert_rows)} Q\n")
+                if args.cert_grade != "reference":
+                    fh.write(f"# refit-cert-grade: VISUALIZATION GRADE — "
+                             f"certified only to "
+                             f"{CERT_TOL_VISUALIZATION_MEV:g} meV, which is "
+                             f"the tolerance for READING THIS AS A PICTURE "
+                             f"(features at tens of meV).  These levels are "
+                             f"NOT reference numbers; the "
+                             f"{REFIT_CERT_TOL_MEV:g} meV reference grade is "
+                             f"the default and is what a quoted eigenvalue "
+                             f"needs.\n")
+                for iQ, tile, dmax in cert_rows:
+                    fh.write(f"#   Q#{iQ} tile {tile}: "
+                             f"max|dE_S| = {dmax:.5f} meV\n")
+            fh.write("# conventions: |v k, c k+Q>; exchange tile at wrap(+Q) "
+                     "keeps G=0 at finite Q (energy_loss); Gamma uses the "
+                     "production q=0 head-body tile; energies in eV\n")
+            fh.write(f"# nodes: {' '.join(f'{int(i)}:{l}' for i, l in zip(node_idx, labels))}\n")
+            fh.write("# mode: the route that produced the row's exchange tile (interp, "
+                     "refit or ongrid); gamma = Q at a reciprocal-lattice point, "
+                     "the production q=0 tile\n")
+            fh.write("# iQ  s_path  Qx  Qy  Qz  mode  E_1..E_neig (eV)\n")
+            for line in _dat_rows(evs_path, x_path, Qpath, path_routes(Qpath, route)):
+                fh.write(line + "\n")
+        np.savetxt(
+            args.out_prefix + "_continuum.dat",
+            np.column_stack((np.arange(nQ), x_path, Qpath, _continuum_ev)),
+            fmt=("%4d", "%.9f", "%.9f", "%.9f", "%.9f", "%.9f"),
+            header=("Independent-particle QP continuum before the W-head kernel shift\n"
+                    + provenance_header().strip("# \n")
+                    + "\niQ s_path Qx Qy Qz Econt_eV"))
+        _LOGGER.debug(f"Wrote {dat} and {args.out_prefix}_continuum.dat")
+        emit_file_written(
+            os.path.basename(dat),
+            os.path.abspath(dat),
+            size_bytes=os.path.getsize(dat) if os.path.exists(dat) else None,
+            dims=f"{int(nQ_path)} Q x {int(args.n_eig)} levels (+ continuum)",
+        )
+        if not args.no_plot:
+            plt = _get_pyplot()
+            fig, ax = plt.subplots(figsize=(6.4, 4.4))
+            for b in range(args.n_eig):
+                ax.plot(x_path, evs_path[:nQ_path, b] * RY2EV, lw=1.2, color="C0",
+                        alpha=0.9, label=args.vq_mode if b == 0 else None)
+            ticks = x_path[np.asarray(node_idx, dtype=int)]
+            for xpos in ticks:
+                ax.axvline(xpos, color="k", lw=0.6, alpha=0.3)
+            ax.set_xticks(ticks, labels)
+            ax.set_xlim(x_path[0], x_path[-1])
+            ax.set_ylabel("$E_S(Q)$ (eV)")
+            ax.set_title("Exciton bandstructure (full BSE)" if getattr(args, "full_bse", False)
+                         else "Exciton bandstructure (TDA)")
+            ax.legend(loc="best", fontsize="small")
+            fig.subplots_adjust(
+                left=0.13, right=0.97, top=0.91,
+                bottom=0.18 if cert_worst is not None else 0.12,
+            )
+            if cert_worst is not None:
+                fig.text(0.01, 0.012,
+                         cert_grade_stamp(args.cert_grade, cert_worst),
+                         fontsize=6.5, color="#5A5A5A", ha="left", va="bottom")
+            png = args.out_prefix + ".png"
+            fig.savefig(png, dpi=180)
+            plt.close(fig)
+            _LOGGER.debug(f"Wrote {png}")
+            emit_file_written(
+                os.path.basename(png),
+                os.path.abspath(png),
+                size_bytes=os.path.getsize(png) if os.path.exists(png) else None,
+                dims="180 dpi figure",
+            )
+        else:
+            _LOGGER.debug("Skipped plot (--no-plot)")
+
+    rank0_transaction(
+        args.out_prefix + ".dat",
+        stage="exciton_bands.outputs",
+        write=_write,
+    )
+
+
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
@@ -2989,7 +3186,8 @@ def main(argv=None):
         args.report_file if args.report_file else args.out_prefix + ".out")
     timers: dict[str, float] = {}
     with _open_session(report_path, timers) as run, \
-            StageSequence(6) as stages:
+            StageSequence(6) as stages, \
+            contextlib.ExitStack() as _res_stack:
         # A function-local import: gw_config parses decks, and this module is
         # imported by things that do not.
         from gw.gw_config import (
@@ -3085,7 +3283,7 @@ def main(argv=None):
         if not os.path.isabs(_wfn_name):
             _wfn_name = os.path.join(
                 os.path.dirname(os.path.abspath(args.input)), _wfn_name)
-        wfn, sym = ht.setup_wfn_and_sym(_wfn_name, mesh_xy=mesh_xy)
+        wfn, sym = _enter_exb_wfn(_res_stack, ht, _wfn_name, mesh_xy=mesh_xy)
         # The deck's Sigma window: number_bands_protected resolves as in gw.
         resolve_band_request(params, wfn, log)
         from distrib_la import plan as _linalg_plan
@@ -3147,7 +3345,7 @@ def main(argv=None):
         if args.eqp:
             enk_qp_full = apply_eqp_to_bse_window(
                 data, restart_file, args.eqp, args.input,
-                mesh_shape=mesh_xy.devices.shape,
+                mesh_shape=mesh_xy.devices.shape, mesh_xy=mesh_xy,
                 degeneracy_mode=args.band_degeneracy,
                 degeneracy_tol_ry=args.degeneracy_tol_ry, log=log)
         require_valence_pad_guard(data)
@@ -3523,6 +3721,9 @@ def main(argv=None):
         if cert_idx_u:
             psi_cQ_X, psi_cQ_Y, eps_cQ = _take_rows(
                 list(range(nQ_u)) + list(cert_idx_u), psi_cQ_X, psi_cQ_Y, eps_cQ, partner)
+        # All htransform & vq_interp stages have finished; drop cached WS node
+        # tables before Stage 4 allocates W_R and the Q-scan Davidson subspace.
+        ht.clear_node_tables()
 
         # ── W_R once (the k-convolution router's k-minor factory), then the single-compile scan ──
         stages.begin(4, "Direct kernel W_R and the Q-scan solver",
@@ -3688,127 +3889,16 @@ def main(argv=None):
                       f"{float(np.min(_path_ev)):.5f} eV")
         stages.begin(6, "Outputs", name="exb.outputs")
 
-        # ── outputs (rank 0 ONLY — the .dat / .png writes and the plot must not
-        #    race across the 16 processes; evs_all is fully addressable on every
-        #    process, so rank 0 holds the complete table) ──────────────────────
+        _write_exb_outputs_tx(
+            args=args, solver=solver, nQ=nQ, nQ_path=nQ_path,
+            n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz,
+            pure_refit=pure_refit, rst=rst, zx_fit=zx_fit,
+            cert_rows=cert_rows, cert_worst=cert_worst,
+            node_idx=node_idx, node_labels=node_labels,
+            evs_path=evs_path, x_path=x_path, Qpath=Qpath,
+            route=route, _continuum_ev=_continuum_ev,
+        )
         if _rank0:
-            labels = [(lbl or "") for lbl in node_labels]
-            dat = args.out_prefix + ".dat"
-            with open(dat, "w", encoding="utf8") as fh:
-                fh.write(_dat_title(args, solver, nQ))
-                fh.write(provenance_header())
-                fh.write(f"# input: {os.path.abspath(args.input)}\n")
-                fh.write(f"# window: n_val={n_val} n_cond={n_cond}; n_eig={args.n_eig}; "
-                         f"kgrid {nkx}x{nky}x{nkz}; vq_mode={args.vq_mode}\n")
-                if pure_refit:
-                    fh.write(f"# refit: window={args.refit_window}"
-                             + (f" (zeta' re-fitted on absolute bands "
-                                f"[{rst['window_abs'][0]}, {rst['window_abs'][1]})"
-                                f", Galerkin bound nk*nb="
-                                f"{zx_fit['nk'] * zx_fit['nb']})"
-                                if args.refit_window == "bse" else
-                                " (producer's zeta-fit window)") + "\n")
-                    # THE TWO-WINDOW CONTRACT TRAVELS WITH THE DATA.  A curve
-                    # drawn through a zero-guard refit is a curve through
-                    # arbitrary null-space directions at the top of its own
-                    # window, and the only way a reader tells the two apart after
-                    # the fact is this line.
-                    fh.write(f"# refit-fh-window: absolute bands "
-                             f"[{rst['window_abs_fh'][0]}, "
-                             f"{rst['window_abs_fh'][1]}) = zeta window + "
-                             f"{rst['n_guard']} guard band(s); Galerkin residual "
-                             f"{rst['galerkin_rel']:.3e} (fH) / "
-                             f"{rst['galerkin_rel_zeta']:.3e} (zeta window)\n")
-                if cert_rows:
-                    # THE CERTIFICATION TRAVELS WITH THE DATA.  A gate whose
-                    # numbers live only in a log is a claim about a file nobody
-                    # has; these are the numbers that say this curve is trusted.
-                    fh.write(f"# refit-cert: {cert_grade_stamp(args.cert_grade, cert_worst)}"
-                             f", contracted on-grid gate (refit route vs stored "
-                             f"V_qmunu route) over {len(cert_rows)} Q\n")
-                    if args.cert_grade != "reference":
-                        # SAY IT IN WORDS, IN THE FILE.  A reader who meets this
-                        # .dat with no log has to be able to tell a picture from
-                        # a reference number without asking anyone.
-                        fh.write(f"# refit-cert-grade: VISUALIZATION GRADE — "
-                                 f"certified only to "
-                                 f"{CERT_TOL_VISUALIZATION_MEV:g} meV, which is "
-                                 f"the tolerance for READING THIS AS A PICTURE "
-                                 f"(features at tens of meV).  These levels are "
-                                 f"NOT reference numbers; the "
-                                 f"{REFIT_CERT_TOL_MEV:g} meV reference grade is "
-                                 f"the default and is what a quoted eigenvalue "
-                                 f"needs.\n")
-                    for iQ, tile, dmax in cert_rows:
-                        fh.write(f"#   Q#{iQ} tile {tile}: "
-                                 f"max|dE_S| = {dmax:.5f} meV\n")
-                fh.write("# conventions: |v k, c k+Q>; exchange tile at wrap(+Q) "
-                         "keeps G=0 at finite Q (energy_loss); Gamma uses the "
-                         "production q=0 head-body tile; energies in eV\n")
-                fh.write(f"# nodes: {' '.join(f'{int(i)}:{l}' for i, l in zip(node_idx, labels))}\n")
-                fh.write("# mode: the route that produced the row's exchange tile (interp, "
-                         "refit or ongrid); gamma = Q at a reciprocal-lattice point, "
-                         "the production q=0 tile\n")
-                fh.write("# iQ  s_path  Qx  Qy  Qz  mode  E_1..E_neig (eV)\n")
-                for line in _dat_rows(evs_path, x_path, Qpath, path_routes(Qpath, route)):
-                    fh.write(line + "\n")
-            np.savetxt(
-                args.out_prefix + "_continuum.dat",
-                np.column_stack((np.arange(nQ), x_path, Qpath, _continuum_ev)),
-                fmt=("%4d", "%.9f", "%.9f", "%.9f", "%.9f", "%.9f"),
-                header=("Independent-particle QP continuum before the W-head kernel shift\n"
-                        + provenance_header().strip("# \n")
-                        + "\niQ s_path Qx Qy Qz Econt_eV"))
-            _LOGGER.debug(f"Wrote {dat} and {args.out_prefix}_continuum.dat")
-            emit_file_written(
-                os.path.basename(dat),
-                os.path.abspath(dat),
-                size_bytes=os.path.getsize(dat) if os.path.exists(dat) else None,
-                dims=f"{int(nQ_path)} Q x {int(args.n_eig)} levels (+ continuum)",
-            )
-
-            # plot (Agg; no display — matplotlib pre-imported on rank-0 daemon thread)
-            if not args.no_plot:
-                plt = _get_pyplot()
-                fig, ax = plt.subplots(figsize=(6.4, 4.4))
-                for b in range(args.n_eig):
-                    ax.plot(x_path, evs_path[:nQ_path, b] * RY2EV, lw=1.2, color="C0",
-                            alpha=0.9, label=args.vq_mode if b == 0 else None)
-                ticks = x_path[np.asarray(node_idx, dtype=int)]
-                for xpos in ticks:
-                    ax.axvline(xpos, color="k", lw=0.6, alpha=0.3)
-                ax.set_xticks(ticks, labels)
-                ax.set_xlim(x_path[0], x_path[-1])
-                ax.set_ylabel("$E_S(Q)$ (eV)")
-                ax.set_title("Exciton bandstructure (full BSE)" if getattr(args, "full_bse", False)
-                             else "Exciton bandstructure (TDA)")
-                ax.legend(loc="best", fontsize="small")
-                fig.subplots_adjust(
-                    left=0.13, right=0.97, top=0.91,
-                    bottom=0.18 if cert_worst is not None else 0.12,
-                )
-                if cert_worst is not None:
-                    # ON THE PICTURE ITSELF.  A .dat header travels with the data and
-                    # a log travels with nobody; the figure is the thing that ends up
-                    # in a talk, and it is the one artefact that must not be able to
-                    # arrive without its grade.  Bottom margin 0.18 reserves the strip
-                    # so the stamp cannot be laid over the axes.
-                    fig.text(0.01, 0.012,
-                             cert_grade_stamp(args.cert_grade, cert_worst),
-                             fontsize=6.5, color="#5A5A5A", ha="left", va="bottom")
-                png = args.out_prefix + ".png"
-                fig.savefig(png, dpi=180)
-                plt.close(fig)
-                _LOGGER.debug(f"Wrote {png}")
-                emit_file_written(
-                    os.path.basename(png),
-                    os.path.abspath(png),
-                    size_bytes=os.path.getsize(png) if os.path.exists(png) else None,
-                    dims="180 dpi figure",
-                )
-            else:
-                _LOGGER.debug("Skipped plot (--no-plot)")
-
             timers["outputs"] = time.time() - t_out0
 
         stages.result(f"{os.path.basename(args.out_prefix)}.dat"

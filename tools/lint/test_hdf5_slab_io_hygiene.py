@@ -111,15 +111,12 @@ _BANNED_POSIX_FUNCS = frozenset({"pread", "pwrite", "preadv", "pwritev"})
 _BANNED_H5_LOWLEVEL = frozenset({"get_offset", "set_alloc_time"})
 _BANNED_H5_ATTRS = frozenset({"ALLOC_TIME_EARLY", "H5P_ALLOC_TIME_EARLY"})
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for Rule A (private _slab_io_ffi imports).
 _RULE_A_POSIX_PRIVATE_RATCHET: dict[str, int] = {
-    "services/wfn_loader/src/wfn_loader/loader.py": 2,    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "services/zeta_loader/src/zeta_loader/loader.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/bse/absorption_common.py": 1,                    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/ffi/io.py": 1,                                   # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/restart_bundle.py": 13,                  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/response_bank.py": 1,                         # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/isdf/zeta_mubatch.py": 5,                        # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "services/wfn_loader/src/wfn_loader/loader.py": 2,
+    "services/zeta_loader/src/zeta_loader/loader.py": 1,
+    "src/bse/absorption_common.py": 1,
+    "src/ffi/io.py": 1,
 }
 
 #: Rule B: single-threaded NumPy full-array scan/alloc ops banned in QHostSpill/HostSpill functions.
@@ -134,16 +131,16 @@ _HOST_SPILL_SCAN_ALLOWLIST = frozenset({
     ("src/gw/minimax_screening.py", "_map_host_chunks"),
     ("src/gw/minimax_screening.py", "_inplace_b_odd_cpu_host"),
 })
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for Rule B (HostSpill/QHostSpill single-thread NumPy ops).
 _RULE_B_HOST_SPILL_NP_RATCHET: dict[str, int] = {
-    "src/common/collectives.py": 3,         # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/gw_init.py": 15,                # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/minimax_screening.py": 22,      # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/mpa/poles.py": 33,              # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/mpa/sigma.py": 11,              # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/screening.py": 1,               # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/v_q_g_flat.py": 17,             # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/isdf/core.py": 14,                 # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/common/collectives.py": 1,
+    "src/gw/gw_init.py": 6,
+    "src/gw/minimax_screening.py": 21,
+    "src/gw/mpa/poles.py": 33,
+    "src/gw/mpa/sigma.py": 11,
+    "src/gw/screening.py": 1,
+    "src/gw/v_q_g_flat.py": 17,
+    "src/isdf/core.py": 14,
 }
 
 #: Rule C: HDF5 provenance/restart readers audited for silent OSError/KeyError -> return None drops.
@@ -155,10 +152,9 @@ _RULE_C_HDF5_READER_FILES = frozenset({
     "src/bse/bse_loading.py",
     "src/gw/lr_channels.py",
 })
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for Rule C (silent OSError/KeyError -> return None in HDF5 readers).
 _RULE_C_SILENT_EXCEPT_RATCHET: dict[str, int] = {
-    "src/file_io/restart_bundle.py": 4,     # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/downfold_run.py": 1,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/downfold_run.py": 1,
 }
 
 

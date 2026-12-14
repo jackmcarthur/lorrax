@@ -762,8 +762,8 @@ class DirectW0SlabWriter:
             # Drain any partially enqueued write before releasing device buffers.
             try:
                 self._io.sync_writes()
-            except BaseException:
-                pass
+            except BaseException as drain_exc:
+                log.debug("drain sync_writes ignored during error cleanup: %s", drain_exc)
             for st in new_strips:
                 if isinstance(st, jax.Array) and not st.is_deleted():
                     st.delete()

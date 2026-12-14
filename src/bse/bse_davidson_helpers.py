@@ -966,6 +966,45 @@ def occupation_start_block(eps_c, eps_v, weights, *, n_rows, n_cond, n_val, mesh
 
 
 @lru_cache(maxsize=16)
+def _w_q_reciprocity_program(mesh: Mesh, kgrid: tuple[int, int, int], spec: P, tol: float):
+    """Cached on-device check ``max|W(q) - conj(W(-q))| <= tol * max|W(q)|`` (exact real W_R iff)."""
+    nkx, nky, nkz = (int(v) for v in kgrid)
+    ix = np.asarray((-np.arange(nkx)) % nkx, dtype=np.int32)
+    iy = np.asarray((-np.arange(nky)) % nky, dtype=np.int32)
+    iz = np.asarray((-np.arange(nkz)) % nkz, dtype=np.int32)
+    wsh = NamedSharding(mesh, spec)
+    rep = NamedSharding(mesh, P())
+    axes = tuple(mesh.axis_names)
+
+    def _local(w_q):
+        w_neg = w_q[:, :, ix[:, None, None], iy[None, :, None], iz[None, None, :]]
+        err_loc = jnp.max(jnp.abs(w_q - jnp.conj(w_neg)))
+        mag_loc = jnp.max(jnp.abs(w_q))
+        err = jax.lax.pmax(err_loc, axes)
+        mag = jax.lax.pmax(mag_loc, axes)
+        return err <= (tol * jnp.maximum(mag, 1e-300))
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh, in_specs=(spec,), out_specs=P(), check_vma=False),
+        in_shardings=(wsh,), out_shardings=rep,
+    )
+
+
+def w_q_is_real_in_r(W_q, mesh_xy: Mesh, *, tol: float = 1e-12) -> bool:
+    """Return True iff ``ifftn(W_q)`` is real (i.e. ``W_q(q) == conj(W_q(-q))`` within ``tol``)."""
+    if W_q is None or not isinstance(W_q, jax.Array) or W_q.ndim != 5:
+        return False
+    if isinstance(W_q, jax.core.Tracer):
+        return False
+    from common.collectives import gather_to_host
+    sh = getattr(W_q, "sharding", None)
+    spec = sh.spec if isinstance(sh, NamedSharding) else P("x", "y", None, None, None)
+    kgrid = tuple(int(v) for v in W_q.shape[-3:])
+    ok = _w_q_reciprocity_program(mesh_xy, kgrid, spec, float(tol))(W_q)
+    return bool(gather_to_host(ok))
+
+
+@lru_cache(maxsize=16)
 def _donated_kfft_kminor_real(mesh: Mesh, kgrid: tuple[int, int, int], spec: P):
     """Cached donated k-minor IFFT fused with ``jnp.real`` (zero host syncs, direct float64)."""
     from ffi.fft import make_kfft_kminor as _kfft
@@ -1023,10 +1062,13 @@ def payload_w_r(data, mesh_xy, sh, *, include_W=True):
         return data["W_q"] if data.get("W_q") is not None else data.get("W_R")
     if data.get("W_R") is None:
         kgrid = tuple(int(n) for n in data["W_q"].shape[-3:])
-        if data.get("w_r_static_real"):
-            # Static retarded W0(r, r', w=0) is physically real even under magnetic SOC /
-            # broken TRS: fuse real extraction directly into the donated Mode-5 IFFT
-            # (1 JIT, 0 extra host-sync barriers).
+        use_real_fast = bool(data.get("w_r_static_real")) and (
+            bool(data.get("_w_r_static_real_verified"))
+            or w_q_is_real_in_r(data["W_q"], mesh_xy)
+        )
+        if use_real_fast:
+            # Certified real-in-R W0(r, r', w=0) (W(q) == conj(W(-q))):
+            # fuse real extraction directly into the donated Mode-5 IFFT.
             ifft_real = _donated_kfft_kminor_real(mesh_xy, kgrid, sh.W.spec)
             w_r = ifft_real(data["W_q"])
             data["W_q"] = None

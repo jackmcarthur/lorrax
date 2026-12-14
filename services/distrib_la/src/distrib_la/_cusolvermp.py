@@ -222,8 +222,8 @@ def _atexit_teardown() -> None:
         try:
             loader.unbind_context("CUDA", _CTX_KEYS.pop(k, 0))
             loader.destroy_cusolvermp_context(int(h))
-        except Exception:                                      # noqa: BLE001
-            pass
+        except Exception as exc:                               # noqa: BLE001
+            _LOG.debug("cusolvermp context destroy ignored during teardown: %s", exc)
     _CTX_CACHE.clear()
 
 

@@ -24,8 +24,9 @@ def clear_sigma_x_bispinor_caches() -> int:
             try:
                 if not (callable(is_deleted_fn) and is_deleted_fn()):
                     delete_fn()
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).debug("host-packed cleanup ignored: %s", exc)
     _HOST_PACKED.clear()
     return n
 

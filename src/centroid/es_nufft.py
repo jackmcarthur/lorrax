@@ -31,6 +31,7 @@ Design (two halves):
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 
 import numpy as np
@@ -128,6 +129,48 @@ def es_hat_1d(g_1d, n_grid: int, w: int = 8, beta: float | None = None, sigma: f
     return np.cos(ang) @ phi_w
 
 
+@lru_cache(maxsize=32)
+def _es_inv_1d_tables(
+    h0: int, h1: int, h2: int, n1: int, n2: int, n3: int,
+    w_i: int, b: float, n_gl: int,
+):
+    """Cached host 1D ES deconvolution tables for ``prepare_sparse``."""
+    inv0 = np.ascontiguousarray(1.0 / es_hat_1d(np.arange(-h0, h0 + 1), n1, w=w_i, beta=b, n_gl=n_gl), dtype=np.float64)
+    inv1 = np.ascontiguousarray(1.0 / es_hat_1d(np.arange(-h1, h1 + 1), n2, w=w_i, beta=b, n_gl=n_gl), dtype=np.float64)
+    inv2 = np.ascontiguousarray(1.0 / es_hat_1d(np.arange(-h2, h2 + 1), n3, w=w_i, beta=b, n_gl=n_gl), dtype=np.float64)
+    return inv0, inv1, inv2
+
+
+@lru_cache(maxsize=32)
+def _prepare_sparse_jit(
+    n1: int, n2: int, n3: int, h0: int, h1: int, h2: int,
+    plan_leg: str, n_lead: int,
+):
+    """Single fused XLA executable for :func:`prepare_sparse` (zero eager micro-compiles)."""
+    n_tot = n1 * n2 * n3
+    k0, k1, k2 = 2 * h0 + 1, 2 * h1 + 1, 2 * h2 + 1
+    perm = tuple(range(n_lead)) + (n_lead + 1, n_lead + 2, n_lead + 3, n_lead)
+    plan = _nufft_fourier_plan((n1, n2, n3), (h0, h1, h2)) if plan_leg != "xla" else None
+
+    def _body(c_arr, g_arr, inv0, inv1, inv2):
+        g_i32 = g_arr.astype(jnp.int32)
+        deconv = inv0[g_i32[:, 0] + h0] * inv1[g_i32[:, 1] + h1] * inv2[g_i32[:, 2] + h2]
+        c_dec = c_arr * deconv
+        lead = c_arr.shape[:-2]
+        nc = c_arr.shape[-2]
+        if plan is not None:
+            flat_idx = ((g_i32[:, 0] % k0) * k1 + (g_i32[:, 1] % k1)) * k2 + (g_i32[:, 2] % k2)
+            c_box = jnp.zeros(lead + (nc, k0 * k1 * k2), c_arr.dtype).at[..., flat_idx].add(c_dec)
+            grid = plan(c_box.reshape(lead + (nc, k0, k1, k2)))
+        else:
+            flat_idx = ((g_i32[:, 0] % n1) * n2 + (g_i32[:, 1] % n2)) * n3 + (g_i32[:, 2] % n3)
+            box = jnp.zeros(lead + (nc, n_tot), c_arr.dtype).at[..., flat_idx].add(c_dec)
+            grid = local_ifftn3(box.reshape(lead + (nc, n1, n2, n3))) * float(n_tot)
+        return jnp.transpose(grid, perm)
+
+    return jax.jit(_body)
+
+
 def prepare_sparse(coeffs, g_int, bounds, w: int = 8, sigma: float = 2.0, beta: float | None = None,
                    n_gl: int = 48):
     """Half A (sparse modes): deconvolve and 3D IFFT ``(..., C, n_G) -> (..., N1, N2, N3, C)``.
@@ -141,37 +184,21 @@ def prepare_sparse(coeffs, g_int, bounds, w: int = 8, sigma: float = 2.0, beta: 
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
     n1, n2, n3 = oversampled_grid(bounds, w=w_i, sigma=sigma)
-    n_tot = n1 * n2 * n3
     h0, h1, h2 = (int(x) for x in bounds)
 
-    inv0 = jnp.asarray(1.0 / es_hat_1d(np.arange(-h0, h0 + 1), n1, w=w_i, beta=b, n_gl=n_gl))
-    inv1 = jnp.asarray(1.0 / es_hat_1d(np.arange(-h1, h1 + 1), n2, w=w_i, beta=b, n_gl=n_gl))
-    inv2 = jnp.asarray(1.0 / es_hat_1d(np.arange(-h2, h2 + 1), n3, w=w_i, beta=b, n_gl=n_gl))
+    c_in = coeffs if isinstance(coeffs, (jax.Array, np.ndarray)) else np.asarray(coeffs)
+    g_in = g_int if isinstance(g_int, jax.Array) else np.asarray(g_int, dtype=np.int32)
+    inv0, inv1, inv2 = _es_inv_1d_tables(h0, h1, h2, n1, n2, n3, w_i, b, int(n_gl))
 
-    g_arr = jnp.asarray(g_int, jnp.int32)
-    deconv = inv0[g_arr[:, 0] + h0] * inv1[g_arr[:, 1] + h1] * inv2[g_arr[:, 2] + h2]
-    c_arr = jnp.asarray(coeffs)
-    c_dec = c_arr * deconv
-
-    lead = c_arr.shape[:-2]
-    nc = c_arr.shape[-2]
     k0, k1, k2 = 2 * h0 + 1, 2 * h1 + 1, 2 * h2 + 1
     plan = (
         _nufft_fourier_plan((n1, n2, n3), (h0, h1, h2))
-        if (c_arr.dtype == jnp.complex128 and k0 < n1 and k1 < n2 and k2 < n3)
+        if (np.dtype(c_in.dtype) == np.complex128 and k0 < n1 and k1 < n2 and k2 < n3)
         else None
     )
-    if plan is not None and plan.leg != "xla":
-        flat_idx = ((g_arr[:, 0] % k0) * k1 + (g_arr[:, 1] % k1)) * k2 + (g_arr[:, 2] % k2)
-        c_box = jnp.zeros(lead + (nc, k0 * k1 * k2), c_arr.dtype).at[..., flat_idx].add(c_dec)
-        grid = plan(c_box.reshape(lead + (nc, k0, k1, k2)))
-    else:
-        flat_idx = ((g_arr[:, 0] % n1) * n2 + (g_arr[:, 1] % n2)) * n3 + (g_arr[:, 2] % n3)
-        box = jnp.zeros(lead + (nc, n_tot), c_arr.dtype).at[..., flat_idx].add(c_dec)
-        grid = local_ifftn3(box.reshape(lead + (nc, n1, n2, n3))) * float(n_tot)
-    n_lead = len(lead)
-    perm = tuple(range(n_lead)) + (n_lead + 1, n_lead + 2, n_lead + 3, n_lead)
-    return jnp.transpose(grid, perm)
+    plan_leg = str(plan.leg) if (plan is not None and plan.leg != "xla") else "xla"
+    fn = _prepare_sparse_jit(n1, n2, n3, h0, h1, h2, plan_leg, max(0, len(c_in.shape) - 2))
+    return fn(c_in, g_in, inv0, inv1, inv2)
 
 
 def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None = None,

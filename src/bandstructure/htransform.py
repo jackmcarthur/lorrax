@@ -10,6 +10,7 @@ BSE handoff (``bse_setup.compute_wfns_fi``).
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import argparse
 
@@ -394,6 +395,7 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                         f"{np.mean(np.abs(m_n) > clip):.1%} of states)")])
             extra = dict(orbital_moment_path=m_path, orbital_color=m_n,
                          deps_tol_ry=deps_tol)
+        plot_specs = []
         for c in colors:
             clip_c = 1.0
             if c == "spin":
@@ -408,12 +410,15 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                 label, signed = f"{c.split(':', 1)[1]} character", False
             png = os.path.join(input_dir,
                                f"bands_{c.replace(':', '_')}.png")
-            if jax.process_index() == 0:
-                plot_colored_bands(result, values, label=label, path=png,
-                                   signed=signed, clip=clip_c)
+            plot_specs.append((png, values, label, signed, clip_c))
             files.append((f"bands colored by {c}", "written", png))
         npz = os.path.join(input_dir, "band_operators_path.npz")
-        if jax.process_index() == 0:
+        from common.collectives import rank0_transaction
+
+        def _write_path_character():
+            for png_p, vals, lbl, sgn, clp in plot_specs:
+                plot_colored_bands(result, vals, label=lbl, path=png_p,
+                                   signed=sgn, clip=clp)
             np.savez(npz, operator_names=np.asarray(names),
                      kpath_frac=np.asarray(kpath_frac),
                      x_path=result["kpath_data"][1],
@@ -421,6 +426,12 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                      energy_reference_ev=(result["energy_reference_ry"]
                                           - mu_c) * RYD_TO_EV,
                      spin_axis=axis, path_operators=path_ops, **extra)
+
+        rank0_transaction(
+            npz,
+            stage="htransform.band_character.path_outputs",
+            write=_write_path_character,
+        )
         files.append(("path band operators", "written", npz))
 
     if moments_grid:
@@ -450,9 +461,17 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
         ])
         summary_lines.extend(lines)
         txt = os.path.join(input_dir, "moments.txt")
-        if jax.process_index() == 0:
+        from common.collectives import rank0_transaction
+
+        def _write_moments_txt():
             with open(txt, "w", encoding="utf8") as fh:
                 fh.write("\n".join(lines) + "\n")
+
+        rank0_transaction(
+            txt,
+            stage="htransform.band_character.moments",
+            write=_write_moments_txt,
+        )
         emit_file_written(
             os.path.basename(txt),
             os.path.abspath(txt),
@@ -474,11 +493,18 @@ def write_bands_to_file(output_path: str, energies_on_path, kpath_frac, x_path,
     if energies_on_path is None or kpath_frac is None or x_path is None:
         return
     _load_deps()
-    # Same family as ``bse_io.write_eigenvectors_stream``: a WRITER must not
-    # assume the layout of what it is handed.  ``energies_on_path`` comes
-    # straight out of ``_post_kpath`` with the q axis tiled over the mesh.
-    energies = gather_to_host(energies_on_path) * RYD_TO_EV
-    kpoints = gather_to_host(kpath_frac)
+    # Accept either host NumPy arrays (already gathered on all ranks before a
+    # rank-0-only transaction) or device arrays (for direct single-caller use).
+    energies = (
+        np.asarray(energies_on_path, dtype=np.float64) * RYD_TO_EV
+        if isinstance(energies_on_path, np.ndarray)
+        else gather_to_host(energies_on_path) * RYD_TO_EV
+    )
+    kpoints = (
+        np.asarray(kpath_frac, dtype=np.float64)
+        if isinstance(kpath_frac, np.ndarray)
+        else gather_to_host(kpath_frac)
+    )
     with open(output_path, 'w', encoding='utf8') as fh:
         fh.write('# idx_k idx_b kx ky kz s energy_eV\n')
         if energy_reference_ry is not None:
@@ -582,17 +608,22 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
     stem, _ext = os.path.splitext(output_path)
     path = f"{stem}_fine.h5"
     _t_wr = _time.perf_counter()
-    if jax.process_index() == 0:
-        band_start = int(wfn.nelec) - nval
-        kgrid = [int(n) for n in str(params["kgrid_fine"]).replace(",", " ").split()]
+    from common.collectives import rank0_transaction
+    k_frac_host = np.asarray(fine.q_frac, dtype=np.float64)
+    band_start = int(wfn.nelec) - nval
+    kgrid = [int(n) for n in str(params["kgrid_fine"]).replace(",", " ").split()]
+
+    def _write_fine_h5():
         with h5py.File(path, "w") as f:
-            f.create_dataset("kpoints", data=np.asarray(fine.q_frac, dtype=np.float64))
+            f.create_dataset("kpoints", data=k_frac_host)
             f.create_dataset("energies_ev", data=energies)
             f.create_dataset("bands", data=np.arange(band_start + b_min + 1,
                                                      band_start + b_max + 1))
             f.attrs["kgrid"] = kgrid
             f.attrs["kgrid_shift"] = list(shift)
             f.attrs["units"] = "eV; kpoints in crystal coordinates of the reciprocal lattice"
+
+    rank0_transaction(path, stage="htransform.write_fine_grid_bands", write=_write_fine_h5)
     emit_file_written(
         os.path.basename(path),
         os.path.abspath(path),
@@ -652,20 +683,32 @@ def _write_path_bands_card(output_path, result, kpath_data, sanity_mod, log) -> 
     sanity_mod.check_finite(f"{os.path.basename(output_path)} energies",
                             result["energies_sorted"], print_fn=log)
     _t0 = _time.perf_counter()
+    # Gather collectively on ALL ranks BEFORE entering the rank-0 write
+    # transaction (calling gather_to_host inside a rank-0-only branch deadlocks
+    # on multi-process runs when energies_sorted is q-sharded).
+    energies_host = np.asarray(gather_to_host(result["energies_sorted"]))
+    kpts_host = np.asarray(gather_to_host(kpath_data[0]))
+    x_host = np.asarray(kpath_data[1])
+    from common.collectives import rank0_transaction
+
+    def _write_bands():
+        parent = os.path.dirname(output_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        write_bands_to_file(
+            output_path,
+            energies_host,
+            kpts_host,
+            x_host,
+            band_start=result["band_start"],
+            nb_fit=result["nb_fit"],
+            energy_reference_ry=result["energy_reference_ry"],
+            energy_zero=result.get("energy_zero"),
+        )
+
     with timing.section("ht.write_outputs"):
-        if jax.process_index() == 0:
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            write_bands_to_file(
-                output_path,
-                result["energies_sorted"],
-                kpath_data[0],
-                kpath_data[1],
-                band_start=result["band_start"],
-                nb_fit=result["nb_fit"],
-                energy_reference_ry=result["energy_reference_ry"],
-                energy_zero=result.get("energy_zero"),
-            )
-    nq = int(np.asarray(kpath_data[0]).shape[0])
+        rank0_transaction(output_path, stage="htransform.write_bands", write=_write_bands)
+    nq = int(kpts_host.shape[0])
     nb_keep = int(result["nb_keep"])
     zero = str(result.get("energy_zero", "VBM"))
     emit_file_written(
@@ -793,6 +836,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _enter_wfn_and_sym(stack, wfn_path: str, *, mesh_xy):
+    """Open ``WfnLoader`` + symmetry context and register collective close on ``stack``."""
+    wfn, sym = setup_wfn_and_sym(wfn_path, mesh_xy=mesh_xy)
+    stack.enter_context(wfn)
+    return wfn, sym
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     input_dir = os.path.dirname(os.path.abspath(args.input))
@@ -802,7 +852,8 @@ def main(argv=None):
 
     output_path = _output_path(args.output_file)
     report_path = _output_path(args.report_file)
-    with _open_session(report_path) as run, StageSequence(3) as stages:
+    with _open_session(report_path) as run, StageSequence(3) as stages, \
+            contextlib.ExitStack() as _res_stack:
         report = run.report
         log = report.legacy_print
         params = read_cohsex_input(args.input)
@@ -844,7 +895,7 @@ def main(argv=None):
 
         # Resolve the concrete fine-k plan before the first setup/progress line.
         mesh_xy = _build_mesh_xy()
-        wfn, sym = setup_wfn_and_sym(_wfn_path, mesh_xy=mesh_xy)
+        wfn, sym = _enter_wfn_and_sym(_res_stack, _wfn_path, mesh_xy=mesh_xy)
         from gw.gw_config import resolve_band_request
         resolve_band_request(params, wfn, log)
         n_return_bands, _ = band_window(params, args.guard_bands, log)
@@ -886,7 +937,7 @@ def main(argv=None):
                 centroid_record_fn=_centroid_records.append,
                 rank_record_fn=_rank_records.append,
                 require_all_occupied=True,
-                basis_path=GALERKIN_BASIS_FILE,
+                basis_path=_basis_cache,
                 need_backmap=bool(_fine_enabled or _qp_rotations_path),
                 compact_ctilde=(_qp_rotations_path is None),
                 progress_fn=report.progress)

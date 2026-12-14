@@ -17,6 +17,7 @@ stored velocity of the WFN's own states (:func:`stored_velocity`) is
 interpolated like any band operator and contracted on the path, and its
 coarse-grid parent rows give the per-cell total (:func:`orbital_totals`).
 """
+import hashlib
 import math
 from functools import partial
 
@@ -116,6 +117,31 @@ def _spin_operator(geom):
                     key=("spin", geom.ngkmax))
 
 
+def _setup_cache_key(setup) -> str:
+    """Content-addressed cache key for an atomic-orbital ``VNLSetup`` (never ``id()``)."""
+    h = hashlib.blake2b(digest_size=16)
+    for attr in ("dq", "n_q", "q_max", "prefactor", "cell_volume", "total_R", "nspinor", "l_max"):
+        h.update(f"{attr}={getattr(setup, attr, None)!r};".encode("utf-8"))
+    B = getattr(setup, "B", None)
+    if B is not None:
+        arr = np.ascontiguousarray(np.asarray(B, dtype=np.float64))
+        h.update(arr.tobytes())
+    for ch in getattr(setup, "channels", ()) or ():
+        h.update(
+            f"ch:{getattr(ch, 'l', None)},{getattr(ch, 'nbeta', None)},"
+            f"{getattr(ch, 'msize', None)},{getattr(ch, 'R', None)};".encode("ascii")
+        )
+        tau = getattr(ch, "tau", None)
+        if tau is not None:
+            h.update(np.ascontiguousarray(np.asarray(tau, dtype=np.float64)).tobytes())
+    g_tab = getattr(setup, "G_table", None)
+    if g_tab is not None:
+        arr = np.ascontiguousarray(np.asarray(g_tab))
+        h.update(f"G:{arr.dtype.str}:{arr.shape}:".encode("ascii"))
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
 def _character_operator(geom, setup, mask):
     """``sum_r |Zt_r> M_o,r <Zt_r| psi`` on the Loewdin rows ``Zt``.
 
@@ -126,15 +152,19 @@ def _character_operator(geom, setup, mask):
 
     def apply(psi_n, gvec, gmask, bidx, kvec, m):
         Z = vnl_ops.build_vnl_kdata_traced(kvec, gvec, setup).Z * gmask[None, :]
-        lam, U = eigh_local(jnp.conj(Z) @ Z.T)
-        Zt = ((U / jnp.sqrt(lam)[None, :]) @ jnp.conj(U.T)).T @ Z
+        O = jnp.conj(Z) @ Z.T
+        O = 0.5 * (O + jnp.conj(O.T))
+        lam, U = eigh_local(O)
+        lam_floor = 1e-12 * jnp.maximum(jnp.max(lam), 1.0)
+        inv_sqrt = jnp.where(lam > lam_floor, lax.rsqrt(jnp.maximum(lam, lam_floor)), 0.0)
+        Zt = ((U * inv_sqrt[None, :]) @ jnp.conj(U.T)).T @ Z
         proj = jnp.einsum("rG,nsG->rsn", jnp.conj(Zt), psi_n[0])
         # Diagonal real mask on r: elementwise scale instead of (n_op, R, R) matmul.
         masked = m[:, :, None, None] * proj[None]
         return jnp.einsum("rG,orsn->nsGo", Zt, masked, optimize=True)[None]
 
     return Operator(apply=apply, ncomp=int(mask.shape[0]), consts=(mask,),
-                    key=("atomic_character", geom.ngkmax, id(setup)))
+                    key=("atomic_character", geom.ngkmax, _setup_cache_key(setup)))
 
 
 def band_operators(wfn, band_range, mesh, sym, *, pseudos, channels=()):
@@ -771,6 +801,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     if use_grid_fft:
         box_fH = node_fold_box(fH_R, code, grid_plan, mesh)
         if consume and isinstance(fH_R, jax.Array) and not fH_R.is_deleted():
+            jax.block_until_ready(box_fH)
             fH_R.delete()
     else:
         box_fH = None

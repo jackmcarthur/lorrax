@@ -180,8 +180,30 @@ def _imag_solve_once(s_init, x_grid, g, s_lo, s_hi, weights=None):
             ftol=1e-14, xtol=1e-14, gtol=1e-14,
             max_nfev=200 * len(s_init),
         )
+    if not np.all(np.isfinite(res.x)) or not np.isfinite(res.cost):
+        raise RuntimeError(
+            f"GATE minimax_imag_least_squares: non-finite least_squares output "
+            f"(status={res.status}, success={res.success}, message={res.message!r})"
+        )
+    if not res.success:
+        if int(res.status) < 0:
+            raise RuntimeError(
+                f"GATE minimax_imag_least_squares: least_squares failed "
+                f"(status={res.status}, message={res.message!r})"
+            )
+        # status == 0 (max_nfev reached) can occur with tight 1e-14 tolerances
+        # during Lawson IRLS once already accurate; refuse if cost failed to converge.
+        init_cost = 0.5 * float(np.sum(_fun(s_init) ** 2))
+        if res.cost > max(init_cost, 1e-6) and res.optimality > 1e-6:
+            raise RuntimeError(
+                f"GATE minimax_imag_least_squares: least_squares did not converge "
+                f"(status={res.status}, cost={res.cost:.3e}, init_cost={init_cost:.3e}, "
+                f"optimality={res.optimality:.3e}, message={res.message!r})"
+            )
     s = res.x
     _, _, _, _, _, _, w = _eval(s)
+    if not np.all(np.isfinite(w)):
+        raise RuntimeError("GATE minimax_imag_least_squares: non-finite linear weights w")
     return s, w
 
 
