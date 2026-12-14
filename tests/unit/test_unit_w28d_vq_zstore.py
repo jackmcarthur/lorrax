@@ -938,7 +938,7 @@ def test_w28d_packed_before_d2h_and_wedge_pack_parity(
     """keep_packed_v=True skips GPU unpack + _coulomb_on_wedge H2D/pack/D2H round-trip
     while achieving < 1e-14 parity vs canonical + _coulomb_on_wedge on P=1 and P=4."""
     from common.collectives import restore_q_host_spill
-    from gw import gw_init
+    from gw import gw_init, gw_init_vcoul
     from gw.v_q_g_flat import compute_all_V_q_g_flat
     from lxkit import memory
 
@@ -995,7 +995,7 @@ def test_w28d_packed_before_d2h_and_wedge_pack_parity(
             pack_calls.append(args)
             return orig_pack_prog(*args, **kwargs)
 
-        monkeypatch.setattr(gw_init, "_pack_coulomb_program", _spy_pack_prog)
+        monkeypatch.setattr(gw_init_vcoul, "_pack_coulomb_program", _spy_pack_prog)
         V_pk_op, g0_pk = compute_all_V_q_g_flat(
             zg_pk,
             kgrid=fx.kgrid, fft_grid=fx.fft_grid,

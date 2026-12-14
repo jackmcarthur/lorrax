@@ -63,7 +63,7 @@ def test_canonical_coulomb_parents_fallback_parity_and_warnings(mesh_2x2, monkey
     from common import sanity
     from common.collectives import device_put_process_local, gather_to_host
     from common.gpu_utils import device_budget_bytes
-    from gw import gw_init
+    from gw import gw_init, gw_init_vcoul
     from lxkit import memory
 
     monkeypatch.setattr(memory, "_RUN", dict(memory._RUN))
@@ -101,7 +101,7 @@ def test_canonical_coulomb_parents_fallback_parity_and_warnings(mesh_2x2, monkey
         parent_calls.append(m)
         return orig_parent_prog(m)
 
-    monkeypatch.setattr(gw_init, "_parent_finite_stats_program", _spy_parent_prog)
+    monkeypatch.setattr(gw_init_vcoul, "_parent_finite_stats_program", _spy_parent_prog)
     monkeypatch.setattr(memory, "room", lambda *a, **kw: 256)
 
     with sanity.forced_level("warn"):
@@ -147,7 +147,7 @@ def test_canonical_coulomb_strict_never_uses_parents_and_finalize_guard(mesh_2x2
     from common import sanity
     from common.collectives import device_put_process_local, gather_to_host
     from common.gpu_utils import device_budget_bytes
-    from gw import gw_init
+    from gw import gw_init, gw_init_vcoul
     from lxkit import memory
     from runtime.aot_memory import ModuleDoesNotFit
 
@@ -166,7 +166,7 @@ def test_canonical_coulomb_strict_never_uses_parents_and_finalize_guard(mesh_2x2
         parent_calls.append(m)
         return orig_parent_prog(m)
 
-    monkeypatch.setattr(gw_init, "_parent_finite_stats_program", _spy_parent_prog)
+    monkeypatch.setattr(gw_init_vcoul, "_parent_finite_stats_program", _spy_parent_prog)
 
     # 1. Generous room: route 1 fits -> zero compile/call of _parent_finite_stats_program.
     monkeypatch.setattr(memory, "room", lambda *a, **kw: 1 << 30)
@@ -206,7 +206,7 @@ def test_canonical_coulomb_strict_never_uses_parents_and_finalize_guard(mesh_2x2
     def _boom_full(*_a, **_kw):
         raise ModuleDoesNotFit("simulated OOM on full-BZ unfold")
 
-    monkeypatch.setattr(gw_init, "_canonical_coulomb_stats_program", _boom_full)
+    monkeypatch.setattr(gw_init_vcoul, "_canonical_coulomb_stats_program", _boom_full)
     with sanity.forced_level("warn"):
         stats_f, pair_f, _ = gw_init._canonical_coulomb_stats(op, (12, 1, 1), return_gamma=False)
         assert pair_f is None
