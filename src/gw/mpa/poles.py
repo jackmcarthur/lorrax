@@ -258,6 +258,16 @@ def _insert_3d_q_program(mesh_xy: Mesh):
     return jax.jit(sm, donate_argnums=(0,), out_shardings=NamedSharding(mesh_xy, spec))
 
 
+@lru_cache(maxsize=32)
+def _insert_3d_row_strip_program(mesh_xy: Mesh):
+    spec = P(None, "x", "y")
+    sm = jax.shard_map(
+        lambda dst, s, r: jax.lax.dynamic_update_slice(dst, s, (jnp.int32(0), r, jnp.int32(0))),
+        mesh=mesh_xy, in_specs=(spec, spec, P()), out_specs=spec, check_vma=False,
+    )
+    return jax.jit(sm, donate_argnums=(0,), out_shardings=NamedSharding(mesh_xy, spec))
+
+
 @dataclass(frozen=True)
 class _DiskFieldDescriptor:
     """Zero-byte metadata shim exposing ``.shape``, ``.dtype``, ``.ndim`` for ``DiskPoleSource``."""
@@ -378,9 +388,11 @@ class DiskPoleStore:
         stage_cap = min(_MAX_STAGE_CAP_BYTES, max(4 * self.write_strip_cap_bytes, 64 * 1024 * 1024))
         if self._host_avail_bytes is not None:
             avail_cap = max(4096, int(0.15 * max(0.0, self._host_avail_bytes)))
-            stage_cap = min(stage_cap, max(self.write_strip_cap_bytes, avail_cap))
+            stage_cap = min(stage_cap, avail_cap)
         self._max_stage_bytes = max(4096, int(stage_cap))
         self._write_strip_cap = min(self.write_strip_cap_bytes, self._max_stage_bytes)
+        self._read_strip_cap = min(self.read_strip_cap_bytes, self._max_stage_bytes)
+        self.read_strip_cap_bytes = self._read_strip_cap
 
         logical_path = os.path.abspath(str(path))
         base_name = os.path.basename(logical_path)
@@ -482,8 +494,11 @@ class DiskPoleStore:
         self._scratch.flush(agree=True, stage="disk_poles.finish_writes")
 
     def release(self, *, unlink: bool | None = None) -> None:
-        del unlink
         if self._released:
+            return
+        if unlink is False:
+            # P1-1: Honor unlink=False so borrowed stores are never closed/destroyed.
+            self.close_io()
             return
         self._open_for_write = False
         self._released = True
@@ -719,7 +734,13 @@ class DiskPoleStore:
                 bpe += 1
             else:
                 raise ValueError(f"DiskPoleStore.iter_q_row_strips: unknown field {f!r}")
-        cap = int(self.write_strip_cap_bytes if strip_bytes is None else strip_bytes)
+        cap = max(
+            4096,
+            min(
+                self._max_stage_bytes,
+                int(self._write_strip_cap if strip_bytes is None else strip_bytes),
+            ),
+        )
         sr = max(1, min(self.ml, cap // max(1, max(1, len(self._local_devs)) * self.nl * max(1, bpe))))
         p_i, q_i = int(p_idx), int(q_idx)
         for r0 in range(0, self.ml, sr):
@@ -761,7 +782,12 @@ class DiskPoleStore:
         if not segs:
             return
         if overlap:
-            self._scratch.submit_write_segments(segs, evict=True, budget_cap=self._max_stage_bytes)
+            # P2-1: Submit per-(field, dev) narrow byte intervals instead of one giant
+            # [min(Omega), max(B_odd)] span so next-strip reads overlap asynchronously.
+            for off, arr_c, nb in segs:
+                self._scratch.submit_write_segments(
+                    [(off, arr_c, nb)], evict=True, budget_cap=self._max_stage_bytes,
+                )
         else:
             for off, arr_c, nb in segs:
                 self._scratch.write_sync(arr_c, off, nb, evict=True)
@@ -791,12 +817,23 @@ class DiskPoleStore:
         sm, sn, rs_i, cs_i = int(S_mu), int(S_nu), int(rs), int(cs)
         dst_shape = (np_out, nq_out, self.px * sm, self.py * sn)
         n_loc = max(1, len(self._local_devs))
-        strip_cap = max(4096, min(int(self.read_strip_cap_bytes), int(_coll._pinned_burst_cap())))
+        strip_cap = max(
+            4096,
+            min(int(self.read_strip_cap_bytes), int(self._max_stage_bytes), int(_coll._pinned_burst_cap())),
+        )
         full_cols = (cs_i == 0 and sn == self.nl)
-        sr_row = max(1, min(sm, strip_cap // max(1, self._row_bytes[name])))
-        row_scratch = None if full_cols else np.empty((sr_row, self.nl), dtype=dt, order="C")
+        if full_cols:
+            row_scratch = None
+            scratch_bytes = 0
+        else:
+            # P1-1: Bound row_scratch + output buf(s) together <= strip_cap (<= 256 MiB).
+            scratch_cap = max(int(self._row_bytes[name]), strip_cap // 2)
+            sr_row = max(1, min(sm, scratch_cap // max(1, self._row_bytes[name])))
+            row_scratch = np.empty((sr_row, self.nl), dtype=dt, order="C")
+            scratch_bytes = int(row_scratch.nbytes)
+        buf_cap = max(4096, strip_cap - scratch_bytes)
 
-        if n_loc * np_out * nq_out * sm * sn * int(dt.itemsize) <= strip_cap:
+        if n_loc * np_out * nq_out * sm * sn * int(dt.itemsize) <= buf_cap:
             read_err: BaseException | None = None
             pairs: list[tuple[object, np.ndarray]] = []
             try:
@@ -821,7 +858,7 @@ class DiskPoleStore:
         dst = _sharded_zeros_program(self.mesh_xy, dst_shape, dt)()
         rep0 = NamedSharding(self.mesh_xy, P())
         insert_prog = _insert_4d_strip_program(self.mesh_xy)
-        sr = max(1, min(sm, strip_cap // max(1, n_loc * self._row_bytes[name])))
+        sr = max(1, min(sm, buf_cap // max(1, n_loc * sn * int(dt.itemsize))))
         read_err = None
         try:
             for p_rel, p_src in enumerate(range(p0, p1)):
@@ -882,46 +919,112 @@ class DiskPoleStore:
         q_i, r0_i, h_i, c0_i, w_i = int(q_idx), int(r0), int(h), int(c0), int(w)
         full_cols = (c0_i == 0 and w_i == self.nl)
         shape_3d = (1, self.px * h_i, self.py * w_i)
-        om_pairs, b_pairs, v_pairs = [], [], []
-        read_err: BaseException | None = None
-        try:
-            om_tmp = None if full_cols else np.empty((h_i, self.nl), dtype=self.omega_dtype, order="C")
-            b_tmp = None if full_cols else np.empty((h_i, self.nl), dtype=self.b_dtype, order="C")
-            v_tmp = np.empty((h_i, self.n_words), dtype=np.int32, order="C") if self.has_valid else None
+        n_loc = max(1, len(self._local_devs))
+        strip_cap = max(
+            4096,
+            min(int(self.read_strip_cap_bytes), int(self._max_stage_bytes), int(_coll._pinned_burst_cap())),
+        )
+        out_row_b = n_loc * w_i * (int(self.omega_dtype.itemsize) + int(self.b_dtype.itemsize) + 1)
+        v_row_b = int(self._row_bytes["valid_mask_bits"]) if self.has_valid else 0
+        tmp_row_b = v_row_b + (0 if full_cols else (self._row_bytes["Omega"] + self._row_bytes["B"]))
+
+        def _read_chunk_pairs(r_start: int, bh: int):
+            om_pairs_c, b_pairs_c, v_pairs_c = [], [], []
+            sr_tmp = bh if tmp_row_b <= 0 else max(1, min(bh, max(tmp_row_b, strip_cap // 2) // tmp_row_b))
+            om_tmp = None if full_cols else np.empty((sr_tmp, self.nl), dtype=self.omega_dtype, order="C")
+            b_tmp = None if full_cols else np.empty((sr_tmp, self.nl), dtype=self.b_dtype, order="C")
+            v_tmp = np.empty((sr_tmp, self.n_words), dtype=np.int32, order="C") if self.has_valid else None
             for dev_idx, dev in enumerate(self._local_devs):
-                om_buf = np.empty((1, h_i, w_i), dtype=self.omega_dtype, order="C")
-                b_buf = np.empty((1, h_i, w_i), dtype=self.b_dtype, order="C")
+                om_buf = np.empty((1, bh, w_i), dtype=self.omega_dtype, order="C")
+                b_buf = np.empty((1, bh, w_i), dtype=self.b_dtype, order="C")
                 self._read_dev_box(
-                    "Omega", p_idx=0, q_idx=q_i, dev_idx=dev_idx, r0=r0_i, h=h_i, c0=c0_i, w=w_i,
+                    "Omega", p_idx=0, q_idx=q_i, dev_idx=dev_idx, r0=r_start, h=bh, c0=c0_i, w=w_i,
                     dst=om_buf[0], row_scratch=om_tmp, dontneed=True,
                 )
                 self._read_dev_box(
-                    "B", p_idx=0, q_idx=q_i, dev_idx=dev_idx, r0=r0_i, h=h_i, c0=c0_i, w=w_i,
+                    "B", p_idx=0, q_idx=q_i, dev_idx=dev_idx, r0=r_start, h=bh, c0=c0_i, w=w_i,
                     dst=b_buf[0], row_scratch=b_tmp, dontneed=True,
                 )
-                om_pairs.append((dev, om_buf))
-                b_pairs.append((dev, b_buf))
+                om_pairs_c.append((dev, om_buf))
+                b_pairs_c.append((dev, b_buf))
                 if self.has_valid:
-                    v_off = self._slot_offset("valid_mask_bits", q_idx=q_i, dev_idx=dev_idx, r0=r0_i)
-                    self._scratch.read_sync(
-                        v_tmp, v_off, h_i * self._row_bytes["valid_mask_bits"],
-                        dontneed=True, agree=False, raise_err=True,
-                    )
-                    v_buf = unpack_bool_mask_bits_np(v_tmp, col_start=c0_i, n_cols=w_i).reshape(1, h_i, w_i)
+                    v_buf = np.empty((1, bh, w_i), dtype=np.bool_, order="C")
+                    for vr in range(0, bh, sr_tmp):
+                        vh = min(sr_tmp, bh - vr)
+                        v_off = self._slot_offset("valid_mask_bits", q_idx=q_i, dev_idx=dev_idx, r0=r_start + vr)
+                        self._scratch.read_sync(
+                            v_tmp[:vh], v_off, vh * self._row_bytes["valid_mask_bits"],
+                            dontneed=True, agree=False, raise_err=True,
+                        )
+                        v_buf[0, vr : vr + vh, :] = unpack_bool_mask_bits_np(
+                            v_tmp[:vh], col_start=c0_i, n_cols=w_i,
+                        )
                 else:
-                    v_buf = np.ones((1, h_i, w_i), dtype=np.bool_)
-                v_pairs.append((dev, v_buf))
-        except Exception as exc:  # noqa: BLE001
-            if self._is_io_err(exc):
-                read_err = exc
-            else:
+                    v_buf = np.ones((1, bh, w_i), dtype=np.bool_)
+                v_pairs_c.append((dev, v_buf))
+            return om_pairs_c, b_pairs_c, v_pairs_c
+
+        if h_i * out_row_b + min(h_i, max(1, strip_cap // max(1, 2 * max(1, tmp_row_b)))) * tmp_row_b <= strip_cap:
+            om_pairs, b_pairs, v_pairs = [], [], []
+            read_err: BaseException | None = None
+            try:
+                om_pairs, b_pairs, v_pairs = _read_chunk_pairs(r0_i, h_i)
+            except Exception as exc:  # noqa: BLE001
+                if self._is_io_err(exc):
+                    read_err = exc
+                else:
+                    raise
+            self._agree_error(read_err, stage="disk_poles.read_strip_invalid_static")
+            om_s = b_s = val_s = None
+            try:
+                om_s = _coll.put_local_device_shards(shape_3d, self.sharding_3d, om_pairs)
+                b_s = _coll.put_local_device_shards(shape_3d, self.sharding_3d, b_pairs)
+                val_s = _coll.put_local_device_shards(shape_3d, self.sharding_3d, v_pairs)
+                return om_s, b_s, val_s
+            except BaseException:
+                for arr in (val_s, b_s, om_s):
+                    _delete_array(arr)
                 raise
-        self._agree_error(read_err, stage="disk_poles.read_strip_invalid_static")
+
+        # P1-1: Chunk along rows strictly under _max_stage_bytes when strip exceeds strip_cap.
+        sr = max(1, min(h_i, strip_cap // max(1, out_row_b + tmp_row_b)))
         om_s = b_s = val_s = None
+        rep0 = NamedSharding(self.mesh_xy, P())
+        insert_prog = _insert_3d_row_strip_program(self.mesh_xy)
+        read_err = None
         try:
-            om_s = _coll.put_local_device_shards(shape_3d, self.sharding_3d, om_pairs)
-            b_s = _coll.put_local_device_shards(shape_3d, self.sharding_3d, b_pairs)
-            val_s = _coll.put_local_device_shards(shape_3d, self.sharding_3d, v_pairs)
+            om_s = _sharded_zeros_program(self.mesh_xy, shape_3d, self.omega_dtype)()
+            b_s = _sharded_zeros_program(self.mesh_xy, shape_3d, self.b_dtype)()
+            val_s = _sharded_zeros_program(self.mesh_xy, shape_3d, np.bool_)()
+            for r_rel in range(0, h_i, sr):
+                bh = min(sr, h_i - r_rel)
+                try:
+                    om_p, b_p, v_p = _read_chunk_pairs(r0_i + r_rel, bh)
+                except Exception as exc:  # noqa: BLE001
+                    if self._is_io_err(exc):
+                        read_err = exc
+                        break
+                    raise
+                sh_c = (1, self.px * bh, self.py * w_i)
+                r_d = _coll.device_put_process_local_cached(np.int32(r_rel), rep0)
+                om_c = b_c = v_c = None
+                try:
+                    om_c = _coll.put_local_device_shards(sh_c, self.sharding_3d, om_p)
+                    om_s = insert_prog(om_s, om_c, r_d)
+                    _delete_array(om_c)
+                    om_c = None
+                    b_c = _coll.put_local_device_shards(sh_c, self.sharding_3d, b_p)
+                    b_s = insert_prog(b_s, b_c, r_d)
+                    _delete_array(b_c)
+                    b_c = None
+                    v_c = _coll.put_local_device_shards(sh_c, self.sharding_3d, v_p)
+                    val_s = insert_prog(val_s, v_c, r_d)
+                    _delete_array(v_c)
+                    v_c = None
+                finally:
+                    for arr in (v_c, b_c, om_c):
+                        _delete_array(arr)
+            self._agree_error(read_err, stage="disk_poles.read_strip_invalid_static")
             return om_s, b_s, val_s
         except BaseException:
             for arr in (val_s, b_s, om_s):
@@ -1081,6 +1184,8 @@ class DiskPoleSource:
                 dst_store.release(unlink=True)
             elif owns_dst:
                 dst_store.release(unlink=True)
+            else:
+                store.close_io()
 
         local_counts = np.zeros((store.n_q, 2), dtype=np.int64)
         io_err: BaseException | None = None
@@ -1173,7 +1278,10 @@ class DiskPoleSource:
         global_totals = np.sum(_coll.all_gather_processes(local_totals), axis=0, dtype=np.int64)
         if int(global_totals[0]) or int(global_totals[1]):
             global_counts = np.sum(_coll.all_gather_processes(local_counts), axis=0, dtype=np.int64)
-            dst_store.release(unlink=owns_dst)
+            if owns_dst:
+                dst_store.release(unlink=True)
+            else:
+                dst_store.close_io()
             for q in range(store.n_q):
                 where = f"DiskPoleSource[q={q}]"
                 if int(global_counts[q, 0]):
@@ -1400,11 +1508,11 @@ class DiskPoleSource:
             raise ValueError(
                 "DiskPoleSource: the fields are on the q wedge; the Sigma executor reads them there (unfold=False) and unfolds on load"
             )
-        _pole_range(self.ledger, pole_slice, "DiskPoleSource.read")
+        lo, hi = _pole_range(self.ledger, pole_slice, "DiskPoleSource.read")
         om, b, d = self.read_subtile_2d(
             0, self._ml, 0, self._nl, include_odd=bool(include_odd), consume=False, pole_slice=pole_slice,
         )
-        if consume:
+        if consume and (pole_slice is None or int(hi) >= int(self.n_poles)):
             self.release()
         return om, b, d
 
@@ -1985,7 +2093,8 @@ def finalize_disk_gn_ppm_fit(
         try:
             with timing.section("gn_ppm.fit.tail_cpu_apply"):
                 bpe_upd = int(store.omega_dtype.itemsize) + int(store.b_dtype.itemsize) * (2 if (ordered and store.ordered) else 1)
-                sr_upd = max(1, min(store.ml, store.write_strip_cap_bytes // max(1, store.nl * bpe_upd)))
+                n_loc_upd = max(1, len(store._local_devs))
+                sr_upd = max(1, min(store.ml, store._write_strip_cap // max(1, n_loc_upd * store.nl * bpe_upd)))
                 for q in range(nq):
                     rec = tail_records[q]
                     if not (ordered and store.ordered) and not rec:

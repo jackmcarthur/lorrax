@@ -146,6 +146,93 @@ def _serve_rank0(*, family: str, target: str, range_value: float,
     )
 
 
+def _augment_odd_laplace_rank0(tau, x_min: float, x_max: float, omega_p: float, *, tolerance: float):
+    """Run ``minimax.augment_odd_laplace`` on rank 0 and broadcast exact bytes on P > 1 (P1-2)."""
+    if jax.process_count() <= 1:
+        return _mm.augment_odd_laplace(tau, x_min, x_max, omega_p, tolerance=tolerance)
+    import base64
+    from common.collectives import rank0_read
+
+    def _solve_on_rank0():
+        tau_full, beta, n_extra, err_odd = _mm.augment_odd_laplace(
+            tau, x_min, x_max, omega_p, tolerance=tolerance,
+        )
+        t_arr = np.ascontiguousarray(tau_full, dtype=np.float64)
+        b_arr = np.ascontiguousarray(beta, dtype=np.float64)
+        e_arr = np.ascontiguousarray(np.asarray([err_odd], dtype=np.float64))
+        return {
+            "tau_b64": base64.b64encode(t_arr.tobytes()).decode("ascii"),
+            "beta_b64": base64.b64encode(b_arr.tobytes()).decode("ascii"),
+            "n_extra": int(n_extra),
+            "err_odd_b64": base64.b64encode(e_arr.tobytes()).decode("ascii"),
+        }
+
+    msg = rank0_read(
+        "minimax:augment_odd_laplace",
+        stage="minimax.augment_odd_laplace",
+        read=_solve_on_rank0,
+    )
+    tau_full = np.frombuffer(base64.b64decode(msg["tau_b64"]), dtype=np.float64).copy()
+    beta = np.frombuffer(base64.b64decode(msg["beta_b64"]), dtype=np.float64).copy()
+    err_odd = float(np.frombuffer(base64.b64decode(msg["err_odd_b64"]), dtype=np.float64)[0])
+    return tau_full, beta, int(msg["n_extra"]), err_odd
+
+
+def _response_laplace_rule_rank0(x_min: float, x_max: float, omega_p: float, *,
+                                 rel_tol: float, ordered: bool) -> dict:
+    """Run ``minimax.response_laplace_rule`` on rank 0 and broadcast exact bytes on P > 1 (P1-2)."""
+    if jax.process_count() <= 1:
+        return _mm.response_laplace_rule(
+            x_min, x_max, np.asarray([1j * omega_p]), rel_tol=rel_tol,
+            ordered=bool(ordered), reference_ry=x_min,
+        )
+    import base64
+    from common.collectives import rank0_read
+
+    def _solve_on_rank0():
+        rule = _mm.response_laplace_rule(
+            x_min, x_max, np.asarray([1j * omega_p]), rel_tol=rel_tol,
+            ordered=bool(ordered), reference_ry=x_min,
+        )
+        t_arr = np.ascontiguousarray(rule["t"], dtype=np.float64)
+        pv_arr = np.ascontiguousarray(rule["projection_value"], dtype=np.complex128)
+        payload = {
+            "t_b64": base64.b64encode(t_arr.tobytes()).decode("ascii"),
+            "pv_b64": base64.b64encode(pv_arr.tobytes()).decode("ascii"),
+            "pv_shape": [int(s) for s in pv_arr.shape],
+            "cert_status": str(rule["certificate"]["status"]),
+            "cert_bound": float(rule["certificate"]["maximum_bound"]),
+            "node_digest": str(rule["node_digest"]),
+        }
+        if ordered:
+            opv_arr = np.ascontiguousarray(rule["odd_projection_value"], dtype=np.complex128)
+            payload["opv_b64"] = base64.b64encode(opv_arr.tobytes()).decode("ascii")
+            payload["opv_shape"] = [int(s) for s in opv_arr.shape]
+        return payload
+
+    msg = rank0_read(
+        "minimax:response_laplace_rule",
+        stage="minimax.response_laplace_rule",
+        read=_solve_on_rank0,
+    )
+    out = {
+        "t": np.frombuffer(base64.b64decode(msg["t_b64"]), dtype=np.float64).copy(),
+        "projection_value": np.frombuffer(
+            base64.b64decode(msg["pv_b64"]), dtype=np.complex128,
+        ).reshape(tuple(int(s) for s in msg["pv_shape"])).copy(),
+        "certificate": {
+            "status": msg["cert_status"],
+            "maximum_bound": float(msg["cert_bound"]),
+        },
+        "node_digest": msg["node_digest"],
+    }
+    if ordered:
+        out["odd_projection_value"] = np.frombuffer(
+            base64.b64decode(msg["opv_b64"]), dtype=np.complex128,
+        ).reshape(tuple(int(s) for s in msg["opv_shape"])).copy()
+    return out
+
+
 def _scaled_laplace_error_bound(x_min: float, target_error: float) -> float:
     """Convert a physical Laplace-kernel tolerance to the ``[1, R]`` units.
 
@@ -2079,10 +2166,14 @@ def _orbit_interior_1q_host_or_stream(
                     fmq[:, lx, :][:, :, ly], dtype=np.uint8,
                 )
 
+    ordered_devs = collectives._ordered_local_devices(sharding_3d, list(flags_q.keys()))
+
     def _put_1q(slot: dict):
+        # P1-3: Order shards strictly in sharding_3d's addressable device assignment
+        # order; restore_from_host automatically strip-streams large shards <= 512 MiB.
         sp = collectives.HostSpill(
             shape=shape_1q, sharding=sharding_3d,
-            shards=[(d, np.ascontiguousarray(a, dtype=np.uint8)) for d, a in slot.items()],
+            shards=[(d, np.ascontiguousarray(slot[d], dtype=np.uint8)) for d in ordered_devs],
         )
         return collectives.restore_from_host(sp, consume=True)
 
@@ -2846,7 +2937,7 @@ def solve_laplace_minimax_imag_interval(
     if with_odd_kernel:
         tau = np.asarray(tau, dtype=np.float64)
         alpha = np.asarray(alpha, dtype=np.float64)
-        tau_full, beta, n_extra, err_odd = _mm.augment_odd_laplace(
+        tau_full, beta, n_extra, err_odd = _augment_odd_laplace_rank0(
             tau, x_min, x_max, omega_p,
             tolerance=max(float(target_error), float(err_abs)))
         alpha = np.concatenate([alpha, np.zeros(n_extra)])
@@ -3073,9 +3164,9 @@ def _imag_probe_response_rule(x_min, x_max, omega_p, tol, with_odd_kernel):
 
     Its arrays are read-only, because every caller shares the one instance.
     """
-    rule = _mm.response_laplace_rule(
-        x_min, x_max, np.asarray([1j * omega_p]), rel_tol=tol,
-        ordered=bool(with_odd_kernel), reference_ry=x_min)
+    rule = _response_laplace_rule_rank0(
+        x_min, x_max, omega_p, rel_tol=tol, ordered=bool(with_odd_kernel),
+    )
     tau = np.array(rule["t"], dtype=np.float64)
     shift = np.exp(x_min * tau)
     even = np.asarray(rule["projection_value"])[0]

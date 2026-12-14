@@ -27,17 +27,17 @@ from common import collectives
 
 
 @lru_cache(maxsize=16)
-def _slice_q_span_program(mesh_xy, q0: int, width: int):
-    """Cached zero-communication slice ``v[q0:q0 + width]`` along axis 0."""
-    q0_i, w_i = int(q0), int(width)
+def _slice_q_span_program(mesh_xy, width: int):
+    """Cached zero-communication slice ``v[q0:q0 + width]`` along axis 0 (dynamic ``q0``)."""
+    w_i = int(width)
     spec = P(None, "x", "y")
 
-    def _local(v):
-        return jax.lax.dynamic_slice_in_dim(v, q0_i, w_i, axis=0)
+    def _local(v, q0):
+        return jax.lax.dynamic_slice_in_dim(v, q0, w_i, axis=0)
 
     return jax.jit(
         jax.shard_map(
-            _local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False,
+            _local, mesh=mesh_xy, in_specs=(spec, P()), out_specs=spec, check_vma=False,
         )
     )
 
@@ -327,7 +327,13 @@ class VSource:
             mesh = self._infer_mesh(mesh_xy)
             if int(self._source.shape[0]) == 1 and src_q == 0:
                 return self._source
-            return _slice_q_span_program(mesh, src_q, 1)(self._source)
+            if (getattr(getattr(self._source, "sharding", None), "is_fully_replicated", False)
+                    and ((self._shape[1] % int(mesh.shape["x"])) or (self._shape[2] % int(mesh.shape["y"])))):
+                return self._source[src_q:src_q + 1]
+            q0_dev = collectives.device_put_process_local_cached(
+                np.int32(src_q), NamedSharding(mesh, P()),
+            )
+            return _slice_q_span_program(mesh, 1)(self._source, q0_dev)
         if _is_disk_v(self._source):
             return self._source.read_1q_3d(src_q)
         return collectives.slice_host_spill(self._source, src_q, src_q + 1)
@@ -357,7 +363,13 @@ class VSource:
             if contiguous and b0 == 0 and b1 == int(self._source.shape[0]):
                 return self._source
             if contiguous:
-                return _slice_q_span_program(mesh, b0, b1 - b0)(self._source)
+                if (getattr(getattr(self._source, "sharding", None), "is_fully_replicated", False)
+                        and ((self._shape[1] % int(mesh.shape["x"])) or (self._shape[2] % int(mesh.shape["y"])))):
+                    return self._source[b0:b1]
+                q0_dev = collectives.device_put_process_local_cached(
+                    np.int32(b0), NamedSharding(mesh, P()),
+                )
+                return _slice_q_span_program(mesh, b1 - b0)(self._source, q0_dev)
             return _take_q_rows_program(mesh, self._row_indices[q0_i:q1_i])(self._source)
 
         if _is_disk_v(self._source):

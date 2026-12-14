@@ -83,14 +83,19 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             _force_host_staged=True,
         )
     if eff_plan is not None and eff_plan.mode == "host_staged":
-        if allow_direct_w0 and tensors_filename is not None and not eff_plan.disk_backed_w0:
-            from .gw_output import restart_tensor_writes_enabled
-            if restart_tensor_writes_enabled(config, tensors_filename):
-                eff_plan = dataclasses.replace(eff_plan, disk_backed_w0=True)
+        from .gw_output import restart_tensor_writes_enabled
+        _can_direct_w0 = bool(
+            allow_direct_w0
+            and tensors_filename is not None
+            and restart_tensor_writes_enabled(config, tensors_filename)
+        )
+        if bool(eff_plan.disk_backed_w0) != _can_direct_w0:
+            eff_plan = dataclasses.replace(eff_plan, disk_backed_w0=_can_direct_w0)
         roles = compute_screening_host_staged(
             wfns, V_q, [request], quad=quad, e_ref=e_ref,
             sym=sym, centroid_indices=centroid_indices, config=config,
             meta=meta, mesh_xy=mesh_xy, host_plan=eff_plan,
+            allow_direct_w0=_can_direct_w0,
             tensors_filename=tensors_filename,
             iteration_head_response=response,
             occupation_state=occupation_state,
@@ -105,7 +110,8 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             wfns, V_q, [request], quad=quad, e_ref=e_ref,
             sym=sym, centroid_indices=centroid_indices, config=config,
             meta=meta, mesh_xy=mesh_xy, print_fn=print_fn,
-            iteration_head_response=response, occupation_state=occupation_state)
+            iteration_head_response=response, occupation_state=occupation_state,
+            tensors_filename=tensors_filename)
     W = roles["static"]
     try:
         if response is None:
@@ -190,9 +196,26 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
             W, head = build_static_screened_w(
                 isdf.wf_bundle, isdf.V_qmunu, config=config, meta=meta,
                 mesh_xy=mesh_xy, sym=sym, centroid_indices=basis.centroid_indices,
-                head_resolver=resolver, occupation_state=occupations, print_fn=print_fn)
-            W = W.unfold(mesh_xy)
-            W = meta.mu_basis.unpack_axis(W, -2)
+                head_resolver=resolver, occupation_state=occupations,
+                allow_direct_w0=False, print_fn=print_fn)
+            from common import collectives as _coll
+            _w_vals = getattr(W, "values", W)
+            _w_restored = None
+            if _coll.is_host_spill(_w_vals):
+                _w_restored = _coll.restore_any_host_spill(_w_vals, consume=True)
+                W = dataclasses.replace(W, values=_w_restored) if hasattr(W, "values") else _w_restored
+            try:
+                W_unfolded = W.unfold(mesh_xy)
+            except BaseException:
+                if (_w_restored is not None
+                        and hasattr(_w_restored, "is_deleted")
+                        and not _w_restored.is_deleted()):
+                    _w_restored.delete()
+                raise
+            if (_w_restored is not None and W_unfolded is not _w_restored
+                    and hasattr(_w_restored, "is_deleted") and not _w_restored.is_deleted()):
+                _w_restored.delete()
+            W = meta.mu_basis.unpack_axis(W_unfolded, -2)
             W = meta.mu_basis.unpack_axis(W, -1)
         finally:
             take_pre_unfold("W0_qmunu")
@@ -230,22 +253,53 @@ def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
         wc_src = VSource.of(wc)
         face = NamedSharding(mesh_xy, P(None, "x", "y"))
         nq = int(v_src.shape[0])
-        w0_spill = collectives.allocate_q_host_spill(
-            v_src.shape, np.complex128, face, preallocate=False,
+        _use_disk_w0 = (
+            (v_src.tier == "disk" or wc_src.tier == "disk")
+            and collectives.disk_q_spill_policy() != "off"
+            and collectives.tier_pin_policy() not in ("gpu", "host")
         )
+        if _use_disk_w0:
+            _scratch_dir = None
+            for _src_cand in (v_src.source, wc_src.source):
+                _sc_obj = getattr(_src_cand, "_scratch", None)
+                _sc_dir = getattr(_sc_obj, "scratch_dir", None)
+                if _sc_dir and os.path.isdir(_sc_dir):
+                    _scratch_dir = _sc_dir
+                    break
+                _p_cand = getattr(_src_cand, "path", None)
+                if _p_cand:
+                    _d_cand = os.path.dirname(os.path.abspath(os.fspath(_p_cand)))
+                    if os.path.isdir(_d_cand):
+                        _scratch_dir = _d_cand
+                        break
+            w0_spill = collectives.allocate_q_disk_spill(
+                v_src.shape, np.complex128, face,
+                scratch_dir=_scratch_dir, tag="tangential_w0",
+            )
+        else:
+            w0_spill = collectives.allocate_q_host_spill(
+                v_src.shape, np.complex128, face, preallocate=False,
+            )
         try:
             with v_src.open_session(q_order=range(nq)):
                 for q in range(nq):
-                    v_1q = v_src.read_1q(q, mesh_xy)
-                    wc_1q = wc_src.read_1q(q, mesh_xy)
+                    v_1q = wc_1q = w0_1q = None
                     try:
+                        v_1q = v_src.read_1q(q, mesh_xy)
+                        wc_1q = wc_src.read_1q(q, mesh_xy)
                         w0_1q = v_1q + wc_1q
                     finally:
-                        if not v_src.is_resident:
+                        if v_1q is not None and v_1q is not v_src.source:
                             collectives.release_host_spill(v_1q)
-                        if not wc_src.is_resident:
+                        if wc_1q is not None and wc_1q is not wc_src.source:
                             collectives.release_host_spill(wc_1q)
-                    collectives.write_q_host_slice(w0_spill, q, w0_1q, delete=True)
+                    try:
+                        collectives.write_q_host_slice(w0_spill, q, w0_1q, delete=True)
+                    except BaseException:
+                        collectives.release_host_spill(w0_1q)
+                        raise
+            if collectives.is_disk_spill(w0_spill):
+                w0_spill.flush(agree=True)
         except BaseException:
             collectives.release_host_spill(w0_spill)
             raise
