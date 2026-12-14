@@ -627,7 +627,8 @@ def build_ra_split_block_seeds(rhs: jax.Array, *, n_pairs: int = 4,
 
 
 def harvest_z_independent_deflation(matvec, diag_h, operands, seed, *,
-                                    n_arnoldi: int, rank: int):
+                                    n_arnoldi: int, rank: int,
+                                    return_info: bool = False):
     """Harvest static-shape ``(U_q, K_q, T_q, S_q)`` ONCE per ``q`` for ALL shifts ``z``.
 
     Runs ONE ``z = 0`` preconditioned Block-Arnoldi sweep (``H D^{-1} V_M = V_{M+b} H_arn``)
@@ -668,16 +669,19 @@ def harvest_z_independent_deflation(matvec, diag_h, operands, seed, *,
     else:
         sh_basis = None
 
-    def _zero_defl(ritz_arr):
+    def _zero_defl(ritz_arr, m_eff_val: int = 0):
         z_u = jnp.zeros((rank,) + vec_shape, dtype=seed.dtype)
         if sh_basis is not None:
             z_u = jax.lax.with_sharding_constraint(z_u, sh_basis)
         t_z = _put_replicated(np.zeros((rank, rank), dtype=np.complex128), seed)
         s_z = _put_replicated(np.eye(rank, dtype=np.complex128), seed)
+        if return_info:
+            return (z_u, z_u, t_z, s_z), ritz_arr, dict(
+                r_keep=0, rank=rank, n_steps=n_steps, m_eff=m_eff_val)
         return (z_u, z_u, t_z, s_z), ritz_arr
 
     if live_cols.size == 0:
-        return _zero_defl(np.zeros((0,), dtype=np.complex128))
+        return _zero_defl(np.zeros((0,), dtype=np.complex128), 0)
 
     Hm = H_full[np.ix_(live_cols, live_cols)]
     H_rect = H_full[:, live_cols]
@@ -766,6 +770,9 @@ def harvest_z_independent_deflation(matvec, diag_h, operands, seed, *,
         K_q = jax.lax.with_sharding_constraint(K_q, sh_basis)
     T_q = _put_replicated(T_pad, seed)
     S_q = _put_replicated(S_pad, seed)
+    if return_info:
+        return (U_q, K_q, T_q, S_q), ritz, dict(
+            r_keep=r_keep, rank=rank, n_steps=n_steps, m_eff=m_eff)
     return (U_q, K_q, T_q, S_q), ritz
 
 
@@ -781,34 +788,62 @@ def _col_norm2_axis1(a):
     return jnp.real(jnp.sum(jnp.conj(a) * a, axis=axes))
 
 
+@jax.jit(static_argnums=(1,))
+def _rk_alloc_buf_jit(rhs, max_anchors: int):
+    sh = getattr(rhs, "sharding", None)
+    out = jnp.zeros((int(max_anchors),) + rhs.shape, dtype=rhs.dtype)
+    if isinstance(sh, NamedSharding):
+        out = jax.lax.with_sharding_constraint(
+            out, NamedSharding(sh.mesh, P(None, *sh.spec)))
+    return out
+
+
+@jax.jit(donate_argnums=(0,))
+def _rk_set_slot_jit(xs_buf, idx, x):
+    return xs_buf.at[idx].set(x)
+
+
 @jax.jit
-def _rk_anchor_dots_jit(x, rhs, xs_tuple):
+def _rk_anchor_dots_buf_jit(x, rhs, xs_buf, L):
     axes = (0,) + tuple(range(2, x.ndim))
     p_new = jnp.sum(jnp.conj(rhs) * x, axis=axes)
     g_self = jnp.real(jnp.sum(jnp.conj(x) * x, axis=axes))
-    if len(xs_tuple) == 0:
-        return p_new, g_self, jnp.zeros((x.shape[1], 0), dtype=x.dtype)
-    cross = jnp.stack([jnp.sum(jnp.conj(xo) * x, axis=axes) for xo in xs_tuple], axis=1)
+    cap = int(xs_buf.shape[0])
+    cross0 = jnp.zeros((int(x.shape[1]), cap), dtype=x.dtype)
+
+    def _body(i, acc):
+        xo = jax.lax.dynamic_index_in_dim(xs_buf, i, axis=0, keepdims=False)
+        dot_i = jnp.sum(jnp.conj(xo) * x, axis=axes)
+        return acc.at[:, i].set(dot_i)
+
+    cross = jax.lax.fori_loop(jnp.int32(0), jnp.int32(L), _body, cross0)
     return p_new, g_self, cross
 
 
 @jax.jit
-def _combine_anchors_jit(c_arr, xs_tuple):
-    bc_shape = (1, int(c_arr.shape[0])) + (1,) * (xs_tuple[0].ndim - 2)
-    out = c_arr[:, 0].reshape(bc_shape) * xs_tuple[0]
-    for idx in range(1, len(xs_tuple)):
-        out = out + c_arr[:, idx].reshape(bc_shape) * xs_tuple[idx]
-    return out
+def _combine_anchors_buf_jit(c_pad, xs_buf, L):
+    bc_shape = (1, int(c_pad.shape[0])) + (1,) * (xs_buf.ndim - 3)
+    out0 = jnp.zeros(xs_buf.shape[1:], dtype=xs_buf.dtype)
+
+    def _body(i, acc):
+        xi = jax.lax.dynamic_index_in_dim(xs_buf, i, axis=0, keepdims=False)
+        return acc + c_pad[:, i].reshape(bc_shape) * xi
+
+    return jax.lax.fori_loop(jnp.int32(0), jnp.int32(L), _body, out0)
 
 
 @jax.jit
-def _combine_x0_and_r0_jit(c_x, c_r_xs, c_r_b, rhs, target_rhs, xs_tuple, cur_sol, c_cur):
-    bc_shape = (1, int(c_x.shape[0])) + (1,) * (rhs.ndim - 2)
-    x0 = c_x[:, 0].reshape(bc_shape) * xs_tuple[0]
-    r_xs = c_r_xs[:, 0].reshape(bc_shape) * xs_tuple[0]
-    for idx in range(1, len(xs_tuple)):
-        x0 = x0 + c_x[:, idx].reshape(bc_shape) * xs_tuple[idx]
-        r_xs = r_xs + c_r_xs[:, idx].reshape(bc_shape) * xs_tuple[idx]
+def _combine_x0_and_r0_buf_jit(c_x_pad, c_r_xs_pad, c_r_b, rhs, target_rhs, xs_buf, cur_sol, c_cur, L):
+    bc_shape = (1, int(c_x_pad.shape[0])) + (1,) * (rhs.ndim - 2)
+    z0 = jnp.zeros_like(rhs)
+
+    def _body(i, carry):
+        x0_acc, r_acc = carry
+        xi = jax.lax.dynamic_index_in_dim(xs_buf, i, axis=0, keepdims=False)
+        return (x0_acc + c_x_pad[:, i].reshape(bc_shape) * xi,
+                r_acc + c_r_xs_pad[:, i].reshape(bc_shape) * xi)
+
+    x0, r_xs = jax.lax.fori_loop(jnp.int32(0), jnp.int32(L), _body, (z0, z0))
     if cur_sol is not None:
         x0 = x0 + c_cur.reshape(bc_shape) * cur_sol
     base = rhs if target_rhs is None else target_rhs
@@ -816,15 +851,49 @@ def _combine_x0_and_r0_jit(c_x, c_r_xs, c_r_b, rhs, target_rhs, xs_tuple, cur_so
     return x0, r0
 
 
+@jax.jit
+def _combine_batch_x0_r0_buf_jit(c_x_pad, c_r_xs_pad, c_r_b, c_sq_pad, rhs, xs_buf, L):
+    # c_x_pad, c_r_xs_pad, c_sq_pad: (nb, nu, cap); c_r_b: (nb, nu)
+    nb, nu = int(c_x_pad.shape[0]), int(c_x_pad.shape[1])
+    rest = rhs.shape[2:]
+    bc = (1, nb, nu) + (1,) * len(rest)
+    z0 = jnp.zeros((2, nb, nu) + rest, dtype=rhs.dtype)
+    sh = getattr(rhs, "sharding", None)
+    if isinstance(sh, NamedSharding):
+        z0 = jax.lax.with_sharding_constraint(
+            z0, NamedSharding(sh.mesh, P(sh.spec[0], None, *sh.spec[1:])))
+
+    def _body(i, carry):
+        x0_acc, r_acc, sq_acc = carry
+        xi = jax.lax.dynamic_index_in_dim(xs_buf, i, axis=0, keepdims=False)[:, None, ...]
+        return (x0_acc + c_x_pad[:, :, i].reshape(bc) * xi,
+                r_acc + c_r_xs_pad[:, :, i].reshape(bc) * xi,
+                sq_acc + c_sq_pad[:, :, i].reshape(bc) * xi)
+
+    x0, r_xs, x0_sq = jax.lax.fori_loop(jnp.int32(0), jnp.int32(L), _body, (z0, z0, z0))
+    r0 = rhs[:, None, ...] * (jnp.asarray(1.0, dtype=rhs.dtype) + c_r_b.reshape(bc)) - r_xs
+    out_shape = (2, nb * nu) + rest
+    x0_f = x0.reshape(out_shape)
+    r0_f = r0.reshape(out_shape)
+    sq_f = x0_sq.reshape(out_shape)
+    if isinstance(sh, NamedSharding):
+        x0_f = jax.lax.with_sharding_constraint(x0_f, sh)
+        r0_f = jax.lax.with_sharding_constraint(r0_f, sh)
+        sq_f = jax.lax.with_sharding_constraint(sq_f, sh)
+    return x0_f, r0_f, sq_f
+
+
 class RationalKrylovPredictor:
     """Zero-matvec Rational-Krylov initial-guess + analytic-residual predictor across shifts ``z``.
 
     Given converged anchor solutions ``X_l = (z_l I - H)^{-1} B`` (sharing one
     RHS ``B`` of shape ``(2, nu, ...)``), we know ``(z I - H) X_l = (z - z_l) X_l + B``
-    with **zero extra matvecs**.  Uses column equilibration (``1e-15`` ridge),
-    vectorized batched solve, rank-0 consensus broadcast (zero multi-process
-    divergence), optional ``cur_sol`` border for Solve 2 (0 extra device dots),
-    residual-gated anchor admission, and guarded zero-matvec analytic ``r0``.
+    with **zero extra matvecs**.  Stores anchors in a fixed-capacity buffer
+    ``(max_anchors, 2, nu, ...)`` updated in-place so XLA compiles ONCE across
+    all anchor counts ``L = 1..max_anchors`` (zero per-anchor recompiles), uses
+    column equilibration (``1e-15`` ridge), vectorized batched solve, rank-0
+    consensus broadcast, optional ``cur_sol`` border for Solve 2, residual-gated
+    anchor admission, and guarded zero-matvec analytic ``r0``.
     """
 
     def __init__(self, rhs: jax.Array, *, max_anchors: int = 6):
@@ -835,13 +904,21 @@ class RationalKrylovPredictor:
         self.b_norm2 = _broadcast_rank0_host(
             np.asarray(gather_to_host(_col_norm2_axis1(rhs)), dtype=np.float64))
         self._zs: list[complex] = []
-        self._xs: list[jax.Array] = []
+        self._xs_buf: jax.Array | None = None
         self._resids: list[float] = []
         self._G = np.zeros((self.nu, 0, 0), dtype=np.complex128)
         self._p = np.zeros((self.nu, 0), dtype=np.complex128)
 
     def __len__(self) -> int:
         return len(self._zs)
+
+    def _pad_c(self, c_arr: np.ndarray) -> np.ndarray:
+        L = int(c_arr.shape[-1])
+        if L == self.max_anchors:
+            return np.ascontiguousarray(c_arr, dtype=np.complex128)
+        out = np.zeros(c_arr.shape[:-1] + (self.max_anchors,), dtype=np.complex128)
+        out[..., :L] = c_arr
+        return out
 
     def add(self, z: complex, x: jax.Array, *, r_pred_ratio: float | None = None,
             min_add_ratio: float = 1e-4, anchor_resid: float | None = None) -> bool:
@@ -857,10 +934,14 @@ class RationalKrylovPredictor:
             return False
         from common.collectives import gather_to_host
         L = len(self._zs)
-        p_dev, g_dev, cross_dev = _rk_anchor_dots_jit(x, self.rhs, tuple(self._xs))
+        if self._xs_buf is None:
+            self._xs_buf = _rk_alloc_buf_jit(self.rhs, self.max_anchors)
+        p_dev, g_dev, cross_dev = _rk_anchor_dots_buf_jit(
+            x, self.rhs, self._xs_buf, np.int32(L))
         p_new = _broadcast_rank0_host(np.asarray(gather_to_host(p_dev), dtype=np.complex128))
         g_self = _broadcast_rank0_host(np.asarray(gather_to_host(g_dev), dtype=np.float64))
-        cross = _broadcast_rank0_host(np.asarray(gather_to_host(cross_dev), dtype=np.complex128))
+        cross = _broadcast_rank0_host(
+            np.asarray(gather_to_host(cross_dev), dtype=np.complex128)[:, :L])
         G_new = np.zeros((self.nu, L + 1, L + 1), dtype=np.complex128)
         if L > 0:
             G_new[:, :L, :L] = self._G
@@ -869,8 +950,8 @@ class RationalKrylovPredictor:
         G_new[:, L, L] = g_self
         self._G = G_new
         self._p = np.concatenate([self._p, p_new[:, None]], axis=1)
+        self._xs_buf = _rk_set_slot_jit(self._xs_buf, np.int32(L), x)
         self._zs.append(zc)
-        self._xs.append(x)
         r_val = float(anchor_resid) if anchor_resid is not None else float("nan")
         self._resids.append(float(_broadcast_rank0_host(np.asarray(r_val, dtype=np.float64))))
         return True
@@ -878,7 +959,7 @@ class RationalKrylovPredictor:
     def _solve_coeffs(self, z_new: complex, *, target_rhs: jax.Array | None = None,
                       cur_sol: jax.Array | None = None, min_gain: float = 0.5):
         L = len(self._zs)
-        if L == 0:
+        if L == 0 or self._xs_buf is None:
             return None, None, 1.0
         zc = complex(z_new)
         dz = zc - np.asarray(self._zs, dtype=np.complex128)  # (L,)
@@ -893,15 +974,16 @@ class RationalKrylovPredictor:
             A = A_base
         else:
             from common.collectives import gather_to_host
-            db_dev, tn2_dev, dx_dev = _rk_anchor_dots_jit(target_rhs, self.rhs, tuple(self._xs))
+            db_dev, tn2_dev, dx_dev = _rk_anchor_dots_buf_jit(
+                target_rhs, self.rhs, self._xs_buf, np.int32(L))
             db = _broadcast_rank0_host(np.asarray(gather_to_host(db_dev), dtype=np.complex128))
             t_norm2 = _broadcast_rank0_host(np.asarray(gather_to_host(tn2_dev), dtype=np.float64))
-            dx = _broadcast_rank0_host(np.asarray(gather_to_host(dx_dev), dtype=np.complex128))
+            dx = _broadcast_rank0_host(
+                np.asarray(gather_to_host(dx_dev), dtype=np.complex128)[:, :L])
             f_base = np.conj(dz)[None, :] * dx + db[:, None]
             if use_border:
                 # Extra (L+1)-th column = cur_sol with image (z_new I - H) cur_sol = B (dz = 0).
                 # Reuses b_norm2, self._p, db with ZERO extra device inner products!
-                # <Y_l, B> = conj(dz_l)*conj(p_l) + ||B||^2; <B, B> = ||B||^2; <B, target> = db.
                 yb = np.conj(dz)[None, :] * np.conj(self._p) + self.b_norm2[:, None]
                 A = np.zeros((self.nu, L + 1, L + 1), dtype=np.complex128)
                 A[:, :L, :L] = A_base
@@ -952,6 +1034,31 @@ class RationalKrylovPredictor:
                     max_rel=max_rel, A=A, ds=ds, A_eq=A_eq)
         return coeffs, meta, max_rel
 
+    def _slope_coeffs_host(self, c_x_host: np.ndarray, meta: dict, *, min_gain: float = 0.5):
+        """Host-only Solve-2 warm-start coefficients using ``X_pred = sum_l c_l X_l``."""
+        L = len(self._zs)
+        if L < 2:
+            return None
+        dz = meta["dz"]
+        Gc = np.einsum("jml,jl->jm", self._G, c_x_host)            # (nu, L)
+        pc = np.sum(self._p * c_x_host, axis=1)                    # (nu,)
+        f_sq = np.conj(dz)[None, :] * Gc + pc[:, None]             # (nu, L)
+        t2_sq = np.real(np.sum(np.conj(c_x_host) * Gc, axis=1))    # (nu,)
+        A, ds, A_eq = meta["A"], meta["ds"], meta["A_eq"]
+        try:
+            d_all = np.linalg.solve(A_eq, (f_sq / ds)[..., None])[..., 0] / ds
+        except np.linalg.LinAlgError:
+            d_all = np.zeros_like(c_x_host)
+        Ad = np.einsum("jlm,jm->jl", A, d_all)
+        r2_sq = np.real(t2_sq - 2.0 * np.real(np.sum(np.conj(d_all) * f_sq, axis=1))
+                        + np.real(np.sum(np.conj(d_all) * Ad, axis=1)))
+        ok_sq = np.all(np.isfinite(d_all), axis=1) & np.isfinite(r2_sq) & (t2_sq > 0.0)
+        rel_sq = np.sqrt(np.maximum(r2_sq, 0.0) / np.where(t2_sq > 0.0, t2_sq, 1.0))
+        keep_sq = ok_sq & (rel_sq < float(min_gain))
+        if not np.any(keep_sq):
+            return None
+        return np.where(keep_sq[:, None], d_all, 0.0 + 0.0j)
+
     def _analytic_r0_err_bound(self, coeffs: np.ndarray, *,
                                solver_tol: float, use_border: bool,
                                cur_resid: float | None = None) -> float:
@@ -997,8 +1104,8 @@ class RationalKrylovPredictor:
         else:
             can_r0 = False
         if not can_r0:
-            c_dev = _put_replicated(c_x_host, self.rhs)
-            x0 = _combine_anchors_jit(c_dev, tuple(self._xs))
+            c_dev = _put_replicated(self._pad_c(c_x_host), self.rhs)
+            x0 = _combine_anchors_buf_jit(c_dev, self._xs_buf, np.int32(L))
             if c_cur_host is not None:
                 cc_dev = _put_replicated(c_cur_host, self.rhs)
                 bc = (1, self.nu) + (1,) * (self.rhs.ndim - 2)
@@ -1008,13 +1115,14 @@ class RationalKrylovPredictor:
         c_r_xs = c_x_host * dz[None, :]
         c_sum = np.sum(c_x_host, axis=1) + (c_cur_host if c_cur_host is not None else 0.0)
         c_r_b = -c_sum
-        x0, r0 = _combine_x0_and_r0_jit(
-            _put_replicated(c_x_host, self.rhs),
-            _put_replicated(c_r_xs, self.rhs),
+        x0, r0 = _combine_x0_and_r0_buf_jit(
+            _put_replicated(self._pad_c(c_x_host), self.rhs),
+            _put_replicated(self._pad_c(c_r_xs), self.rhs),
             _put_replicated(c_r_b, self.rhs),
-            self.rhs, target_rhs, tuple(self._xs),
+            self.rhs, target_rhs, self._xs_buf,
             cur_sol if meta["use_border"] else None,
             _put_replicated(c_cur_host, self.rhs) if c_cur_host is not None else None,
+            np.int32(L),
         )
         return x0, r0, max_rel
 
@@ -1042,43 +1150,106 @@ class RationalKrylovPredictor:
             dz = meta["dz"]
             c_r_xs = c_x_host * dz[None, :]
             c_r_b = -np.sum(c_x_host, axis=1)
-            x0, r0 = _combine_x0_and_r0_jit(
-                _put_replicated(c_x_host, self.rhs),
-                _put_replicated(c_r_xs, self.rhs),
+            x0, r0 = _combine_x0_and_r0_buf_jit(
+                _put_replicated(self._pad_c(c_x_host), self.rhs),
+                _put_replicated(self._pad_c(c_r_xs), self.rhs),
                 _put_replicated(c_r_b, self.rhs),
-                self.rhs, None, tuple(self._xs), None, None,
+                self.rhs, None, self._xs_buf, None, None, np.int32(L),
             )
         else:
-            x0 = _combine_anchors_jit(_put_replicated(c_x_host, self.rhs), tuple(self._xs))
+            x0 = _combine_anchors_buf_jit(
+                _put_replicated(self._pad_c(c_x_host), self.rhs),
+                self._xs_buf, np.int32(L))
             r0 = None
 
         x0_sq = None
         if with_slope and L >= 2:
-            # Zero-sync Solve-2 warm start: f_sq[j, m] = <dz_m X_m + B, sum_l c_l X_l>
-            dz = meta["dz"]
-            Gc = np.einsum("jml,jl->jm", self._G, c_x_host)            # (nu, L)
-            pc = np.sum(self._p * c_x_host, axis=1)                    # (nu,)
-            f_sq = np.conj(dz)[None, :] * Gc + pc[:, None]             # (nu, L)
-            t2_sq = np.real(np.sum(np.conj(c_x_host) * Gc, axis=1))    # (nu,)
-            A, ds, A_eq = meta["A"], meta["ds"], meta["A_eq"]
-            try:
-                d_all = np.linalg.solve(A_eq, (f_sq / ds)[..., None])[..., 0] / ds
-            except np.linalg.LinAlgError:
-                d_all = np.zeros_like(c_x_host)
-            Ad = np.einsum("jlm,jm->jl", A, d_all)
-            r2_sq = np.real(t2_sq - 2.0 * np.real(np.sum(np.conj(d_all) * f_sq, axis=1))
-                            + np.real(np.sum(np.conj(d_all) * Ad, axis=1)))
-            ok_sq = np.all(np.isfinite(d_all), axis=1) & np.isfinite(r2_sq) & (t2_sq > 0.0)
-            rel_sq = np.sqrt(np.maximum(r2_sq, 0.0) / np.where(t2_sq > 0.0, t2_sq, 1.0))
-            keep_sq = _broadcast_rank0_host(ok_sq & (rel_sq < float(min_gain)))
-            d_use = _broadcast_rank0_host(np.where(keep_sq[:, None], d_all, 0.0 + 0.0j))
-            if np.any(keep_sq):
-                x0_sq = _combine_anchors_jit(_put_replicated(d_use, self.rhs), tuple(self._xs))
+            d_use = self._slope_coeffs_host(c_x_host, meta, min_gain=min_gain)
+            if d_use is not None:
+                d_use = _broadcast_rank0_host(d_use)
+                if np.any(d_use != 0.0):
+                    x0_sq = _combine_anchors_buf_jit(
+                        _put_replicated(self._pad_c(d_use), self.rhs),
+                        self._xs_buf, np.int32(L))
         return x0, r0, max_rel, x0_sq
+
+    def predict_batch_x0_and_slope_x0(self, z_list, *, pad_to: int,
+                                      min_gain: float = 0.5,
+                                      solver_tol: float | None = None,
+                                      with_slope: bool = False):
+        """Predict batched ``(x0_blk, r0_blk, r0_all_ok, x0_sq_blk, rels)`` in ONE GPU launch.
+
+        Pads ``len(z_list)`` to ``pad_to`` so every frequency batch hits ONE
+        compiled synthesis kernel with zero Python loops or ``jnp.concatenate``.
+        """
+        nb_live = len(z_list)
+        bz = int(pad_to)
+        L = len(self._zs)
+        if L == 0 or self._xs_buf is None or nb_live == 0:
+            return None, None, True, None, [1.0] * nb_live
+        cap = self.max_anchors
+        c_x_all = np.zeros((bz, self.nu, cap), dtype=np.complex128)
+        c_r_xs_all = np.zeros((bz, self.nu, cap), dtype=np.complex128)
+        # Default -1.0 on padded tail slots gives r0 = rhs * (1 - 1) - 0 = 0.
+        c_r_b_all = np.zeros((bz, self.nu), dtype=np.complex128)
+        if nb_live < bz:
+            c_r_b_all[nb_live:, :] = -1.0
+        c_sq_all = np.zeros((bz, self.nu, cap), dtype=np.complex128)
+        rels = [1.0] * nb_live
+        r0_all_ok = True
+        any_x0 = False
+        any_sq = False
+        for j, z_j in enumerate(z_list):
+            coeffs, meta, max_rel = self._solve_coeffs(complex(z_j), min_gain=min_gain)
+            rels[j] = float(max_rel)
+            if coeffs is None:
+                continue
+            any_x0 = True
+            c_x_j = coeffs[:, :L]
+            c_x_all[j, :, :L] = c_x_j
+            if solver_tol is not None:
+                r_err = self._analytic_r0_err_bound(
+                    coeffs, solver_tol=float(solver_tol), use_border=False)
+                can_r0 = (r_err < 0.20 * float(solver_tol)
+                          and r_err < 0.1 * max(meta["min_rel"], 1e-15))
+            else:
+                can_r0 = False
+            if can_r0:
+                c_r_xs_all[j, :, :L] = c_x_j * meta["dz"][None, :]
+                c_r_b_all[j, :] = -np.sum(c_x_j, axis=1)
+            else:
+                r0_all_ok = False
+            if with_slope and L >= 2:
+                d_j = self._slope_coeffs_host(c_x_j, meta, min_gain=min_gain)
+                if d_j is not None:
+                    c_sq_all[j, :, :L] = d_j
+                    any_sq = True
+        if not any_x0 and not any_sq:
+            return None, None, True, None, rels
+        # Single host consensus broadcast for the entire batch.
+        c_x_all = _broadcast_rank0_host(c_x_all)
+        c_r_xs_all = _broadcast_rank0_host(c_r_xs_all)
+        c_r_b_all = _broadcast_rank0_host(c_r_b_all)
+        c_sq_all = _broadcast_rank0_host(c_sq_all)
+        r0_all_ok = bool(_broadcast_rank0_host(np.bool_(r0_all_ok)))
+        x0_blk, r0_blk, x0_sq_blk = _combine_batch_x0_r0_buf_jit(
+            _put_replicated(c_x_all, self.rhs),
+            _put_replicated(c_r_xs_all, self.rhs),
+            _put_replicated(c_r_b_all, self.rhs),
+            _put_replicated(c_sq_all, self.rhs),
+            self.rhs, self._xs_buf, np.int32(L),
+        )
+        return x0_blk, r0_blk, r0_all_ok, (x0_sq_blk if any_sq else None), rels
 
     def clear(self) -> None:
         self._zs.clear()
-        self._xs.clear()
+        if isinstance(self._xs_buf, jax.Array):
+            try:
+                if not self._xs_buf.is_deleted():
+                    self._xs_buf.delete()
+            except Exception:
+                pass
+        self._xs_buf = None
         self._resids.clear()
         self._G = np.zeros((self.nu, 0, 0), dtype=np.complex128)
         self._p = np.zeros((self.nu, 0), dtype=np.complex128)
@@ -1224,9 +1395,15 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
 
         if z_is_scalar:
             G_inv = _inv_gram_one(z_arr)                        # (r, r)
+            # Hoist C_z^H = conj(dz * U_p - K_p) once outside the Krylov loop when
+            # dz is shared across the batch: halves per-iter deflation NCCL collectives
+            # (2 -> 1) and cuts HBM reads by 33%.
+            shared_dz = (not is_batched) or (diag_h.ndim == b.ndim - 1) or (diag_h.shape[ba] == 1)
+            C_z_conj = jnp.conj(dz_b0[0] * U_p - K_p) if shared_dz else None
         else:
             G_inv = jax.vmap(_inv_gram_one, in_axes=0)(z_vec)   # (B, r, r)
-        _defl4_pre = (U_p, K_p, G_inv)
+            C_z_conj = None
+        _defl4_pre = (U_p, K_p, G_inv, C_z_conj)
 
     def _apply_precond_b0(v_b0):
         if deflation is None:
@@ -1242,13 +1419,17 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
         # z-independent two-level deflation: (U_q, K_q = W_q - D U_q, T_q, S_q)
         # Exact identity: C_z = D_z U_q - K_q, P_z v = D_z^{-1}(v + K_q G_z^{-1} C_z^H v).
         # Zero in-loop LU solves, 1 reconstruction einsum, zero large-|z| cancellation.
-        U_p, K_p, G_inv = _defl4_pre
-        dz_conj_v = jnp.conj(dz_b0) * v_b0
-        u_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), dz_conj_v)
-        k_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(K_p), v_b0)
-        rhs_proj = u_dot - k_dot  # (r, B)
-        alpha = (G_inv @ rhs_proj if z_is_scalar
-                 else jnp.einsum("bij,jb->ib", G_inv, rhs_proj))
+        U_p, K_p, G_inv, C_z_conj = _defl4_pre
+        if C_z_conj is not None:
+            rhs_proj = jnp.einsum(f"r{dims},b{dims}->rb", C_z_conj, v_b0)
+            alpha = G_inv @ rhs_proj
+        else:
+            dz_conj_v = jnp.conj(dz_b0) * v_b0
+            u_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), dz_conj_v)
+            k_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(K_p), v_b0)
+            rhs_proj = u_dot - k_dot  # (r, B)
+            alpha = (G_inv @ rhs_proj if z_is_scalar
+                     else jnp.einsum("bij,jb->ib", G_inv, rhs_proj))
         k_alpha = jnp.einsum(f"rb,r{dims}->b{dims}", alpha, K_p).astype(v_b0.dtype)
         return m_inv_b0 * (v_b0 + k_alpha)
 
@@ -1340,45 +1521,59 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
             return jax.vmap(_run_one, in_axes=(None, 0, 0))(k_in, hcol_b, Q_b)
         return _run
 
-    def _tri_one(R_in, gr_in, H_in, g_in, kf):
-        def _tri_branch(bsize):
-            def _solve(args):
-                r_m, g_v, k_i = args
-                act = jnp.arange(bsize) < k_i
-                r_sub = jnp.where(act[:, None] & act[None, :],
-                                  r_m[:bsize, :bsize], jnp.eye(bsize, dtype=b.dtype))
-                rhs_sub = jnp.where(act, g_v[:bsize], jnp.asarray(0.0, dtype=b.dtype))
-                y_sub = jax.scipy.linalg.solve_triangular(r_sub, rhs_sub, lower=False)
-                return jnp.pad(y_sub, (0, m - bsize))
-            return _solve
+    def _tri_branch_batch(bsize):
+        def _solve_one(r_m, g_v, k_i):
+            act = jnp.arange(bsize) < k_i
+            r_sub = jnp.where(act[:, None] & act[None, :],
+                              r_m[:bsize, :bsize], jnp.eye(bsize, dtype=b.dtype))
+            rhs_sub = jnp.where(act, g_v[:bsize], jnp.asarray(0.0, dtype=b.dtype))
+            y_sub = jax.scipy.linalg.solve_triangular(r_sub, rhs_sub, lower=False)
+            return jnp.pad(y_sub, (0, m - bsize))
 
-        tri_branches = tuple(_tri_branch(bs) for bs in z_buckets)
-        z_bidx = (jnp.int32(0) if len(z_buckets) == 1
-                  else sum((kf > bs).astype(jnp.int32) for bs in z_buckets[:-1]))
-        diag_R = jnp.abs(jnp.diag(R_in[:m, :m])).astype(real_dtype)
-        act_full = jnp.arange(m) < kf
-        max_d = jnp.max(jnp.where(act_full, diag_R, zero))
-        min_d = jnp.min(jnp.where(act_full, diag_R, jnp.asarray(jnp.inf, dtype=real_dtype)))
-        is_zero = (kf == 0) | (max_d == zero)
+        def _solve(args):
+            R_b, gr_b, kc_b = args
+            return jax.vmap(_solve_one, in_axes=(0, 0, 0))(R_b, gr_b, kc_b)
+
+        return _solve
+
+    tri_branches_batch = tuple(_tri_branch_batch(bs) for bs in z_buckets)
+
+    def _solve_hessenberg_batch(R_b, gr_b, H_b, g_b, kc_b):
+        # Hoist BOTH the bucket switch AND the rare SVD fallback OUTSIDE vmap:
+        # vmap(lax.cond) turns into eager select, which would run cuSOLVER zgesvd
+        # on all B matrices even when 100% of columns are well-conditioned!
+        diag_R = jnp.abs(jnp.diagonal(R_b[:, :m, :m], axis1=1, axis2=2)).astype(real_dtype)
+        act_full = jnp.arange(m)[None, :] < kc_b[:, None]
+        max_d = jnp.max(jnp.where(act_full, diag_R, zero), axis=1)
+        min_d = jnp.min(jnp.where(act_full, diag_R, jnp.asarray(jnp.inf, dtype=real_dtype)), axis=1)
+        is_zero = (kc_b == 0) | (max_d == zero)
         well_cond = (~is_zero) & (min_d > jnp.asarray(1e-13, dtype=real_dtype) * max_d)
+        all_fast = jnp.all(well_cond | is_zero)
+        k_max_b = jnp.max(kc_b)
+        z_bidx_b = (jnp.int32(0) if len(z_buckets) == 1
+                    else sum((k_max_b > bs).astype(jnp.int32) for bs in z_buckets[:-1]))
 
-        def _fast(op):
-            r_m, g_v, _h_m, _g0, k_i = op
-            if len(tri_branches) == 1:
-                return tri_branches[0]((r_m, g_v, k_i))
-            return jax.lax.switch(z_bidx, tri_branches, (r_m, g_v, k_i))
+        def _fast_all(op):
+            Rb, grb, _Hb, _gb, kcb, iz_b, _wc_b = op
+            y_raw = (tri_branches_batch[0]((Rb, grb, kcb)) if len(tri_branches_batch) == 1
+                     else jax.lax.switch(z_bidx_b, tri_branches_batch, (Rb, grb, kcb)))
+            return jnp.where(iz_b[:, None], jnp.asarray(0.0, dtype=b.dtype), y_raw)
 
-        def _fb(op):
-            _r_m, _g_v, h_m, g0, k_i = op
-            return jax.lax.cond(
-                is_zero,
-                lambda _: jnp.zeros((m,), dtype=b.dtype),
-                lambda arg: lstsq_hessenberg_local(arg[0], arg[1], arg[2]),
-                (h_m, g0, k_i),
+        def _fb_mixed(op):
+            Rb, grb, Hb, gb, kcb, iz_b, wc_b = op
+            y_tri = _fast_all(op)
+            y_svd = jax.vmap(lstsq_hessenberg_local, in_axes=(0, 0, 0))(Hb, gb, kcb)
+            return jnp.where(
+                iz_b[:, None],
+                jnp.asarray(0.0, dtype=b.dtype),
+                jnp.where(wc_b[:, None], y_tri, y_svd),
             )
 
-        y_col = jax.lax.cond(well_cond, _fast, _fb, (R_in, gr_in, H_in, g_in, kf))
-        return jnp.where(act_full, y_col, jnp.asarray(0.0, dtype=b.dtype))
+        y_out = jax.lax.cond(
+            all_fast, _fast_all, _fb_mixed,
+            (R_b, gr_b, H_b, g_b, kc_b, is_zero, well_cond),
+        )
+        return jnp.where(act_full, y_out, jnp.asarray(0.0, dtype=b.dtype))
 
     cgs2_branches = tuple(_cgs2_branch(bs) for bs in v_buckets)
     givens_branches = tuple(_givens_branch(bs) for bs in v_buckets)
@@ -1472,7 +1667,7 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
             (jnp.int32(0), inner_act0, k_col0, V, H, R, g_rot, Q),
         )
 
-        y_all = jax.vmap(_tri_one, in_axes=(0, 0, 0, 0, 0))(R, g_rot, H, g, k_col)
+        y_all = _solve_hessenberg_batch(R, g_rot, H, g, k_col)
         k_max = jnp.max(k_col)
         if len(comb_branches) == 1:
             v_comb = comb_branches[0]((y_all, V))

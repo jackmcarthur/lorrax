@@ -564,7 +564,7 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
             # so every evaluate(z) call hits the exact same compiled executable!).
             bz = max(1, int(batch_size) // 3)
         elif all(k in data for k in ("n_cond_pad", "n_val_pad", "nkx", "nky", "nkz")):
-            b_cap = _choose_gmres_batch_size(data, sh.V.mesh, 3 * nz, cap=18)
+            b_cap = _choose_gmres_batch_size(data, sh.V.mesh, 3 * nz, cap=96)
             bz = max(1, min(nz, b_cap // 3))
         else:
             bz = max(1, min(nz, 4))
@@ -602,27 +602,6 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
                 z_rep = np.pad(z_rep, (0, B - len(z_rep)), constant_values=z_blk[0])
             return _put_replicated(z_rep.astype(np.complex128), rhs)
 
-        def _assemble_x0_r0(preds, rhs_parts, rhs_blk_padded):
-            if predictor is None:
-                return None, None, None
-            x0_parts, r0_parts = [], []
-            r0_all_ok = True
-            for (x0_j, r0_j, _rel), b_j in zip(preds, rhs_parts):
-                if x0_j is None:
-                    x0_parts.append(jnp.zeros_like(b_j))
-                    r0_parts.append(b_j)
-                elif r0_j is not None:
-                    x0_parts.append(x0_j)
-                    r0_parts.append(r0_j)
-                else:
-                    x0_parts.append(x0_j)
-                    r0_parts.append(b_j)
-                    r0_all_ok = False
-            x0_blk = _pad_rhs_block(len(x0_parts), jnp.concatenate(x0_parts, axis=1))
-            r0_blk = _pad_rhs_block(len(r0_parts), jnp.concatenate(r0_parts, axis=1))
-            r0_val = _put_replicated(np.bool_(r0_all_ok), rhs)
-            return x0_blk, r0_blk, r0_val
-
         def _zero_x0_r0(rhs_blk_padded):
             if predictor is None:
                 return None, None, None
@@ -647,12 +626,19 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
             rhs_blk = _pad_rhs_block(nb, jnp.tile(rhs, (1, nb) + (1,) * (rhs.ndim - 2)))
             z_vec = _pad_z_vec(z_blk)
 
-            # Solve 1: (z I - H) X = B
+            # Solve 1: (z I - H) X = B (ONE batched host solve + ONE GPU synthesis kernel!)
+            x0_sq_pre = None
+            rels1 = [1.0] * nb
             if predictor is not None:
-                preds1 = [predictor.predict_x0_and_r0(z, solver_tol=float(tol)) for z in z_blk]
-                x0_val, r0_val, r0v_val = _assemble_x0_r0(preds1, [rhs] * nb, rhs_blk)
+                x0_p, r0_p, r0_ok, x0_sq_pre, rels1 = predictor.predict_batch_x0_and_slope_x0(
+                    z_blk, pad_to=bz, solver_tol=float(tol), with_slope=with_slope)
+                if x0_p is None:
+                    x0_val, r0_val, r0v_val = _zero_x0_r0(rhs_blk)
+                else:
+                    x0_val = x0_p
+                    r0_val = r0_p if r0_ok else rhs_blk
+                    r0v_val = _put_replicated(np.bool_(r0_ok), rhs)
             else:
-                preds1 = [(None, None, None)] * nb
                 x0_val, r0_val, r0v_val = None, None, None
             x_val, res1, it1 = _head_batch_solve_jit(
                 op.matvec, rhs_blk, op.diag_h, z_vec, operands,
@@ -660,34 +646,39 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
                 x0=x0_val, r0=r0_val, r0_valid=r0v_val,
                 resid_relative_to=resid_relative_to)
 
+            need_add = bool(predictor is not None and len(predictor) < predictor.max_anchors)
             res1_h = (np.asarray(gather_to_host(res1), dtype=np.float64)
-                      if predictor is not None else None)
+                      if need_add else None)
+            added_any = False
             for j, idx in enumerate(blk_idx):
                 x_j = x_val[:, 3 * j:3 * (j + 1)]
                 xi_dev[idx] = project_head_response(
                     rhs[0], _read_slice(x_j), pref=float(pref), physical_branches=physical)
                 res_dev[idx] = res1[3 * j:3 * (j + 1)]
                 it_dev[idx] = it1[3 * j:3 * (j + 1)]
-                if predictor is not None:
+                if need_add and len(predictor) < predictor.max_anchors:
                     r_j = float(np.max(res1_h[3 * j:3 * (j + 1)]))
-                    predictor.add(z_blk[j], x_j, r_pred_ratio=preds1[j][2], anchor_resid=r_j)
+                    if predictor.add(z_blk[j], x_j, r_pred_ratio=rels1[j], anchor_resid=r_j):
+                        added_any = True
 
             if not with_slope:
                 del x_val
                 continue
 
-            # Solve 2: (z I - H) X^(2) = X (with cur_sol border + analytic r0!)
+            # Solve 2: (z I - H) X^(2) = X (zero extra device dots/host syncs!)
             x_val_live = _pad_rhs_block(nb, x_val[:, :3 * nb])
             if predictor is not None:
-                x_parts = [x_val[:, 3 * j:3 * (j + 1)] for j in range(nb)]
-                preds2 = [
-                    predictor.predict_x0_and_r0(
-                        z_blk[j], target_rhs=x_parts[j], cur_sol=x_parts[j],
-                        solver_tol=float(tol),
-                        cur_resid=float(np.max(res1_h[3 * j:3 * (j + 1)])))
-                    for j in range(nb)
-                ]
-                x0_sq, r0_sq, r0v_sq = _assemble_x0_r0(preds2, x_parts, x_val_live)
+                if added_any:
+                    # Re-predict Solve-2 warm start now that newly solved anchors are in _G/_p
+                    # (0 extra device dots, 1 GPU kernel — exact for all newly added z_j!).
+                    _, _, _, x0_sq_pre, _ = predictor.predict_batch_x0_and_slope_x0(
+                        z_blk, pad_to=bz, solver_tol=None, with_slope=True)
+                if x0_sq_pre is None:
+                    x0_sq, r0_sq, r0v_sq = _zero_x0_r0(x_val_live)
+                else:
+                    x0_sq = x0_sq_pre
+                    r0_sq = x_val_live
+                    r0v_sq = _put_replicated(np.bool_(False), rhs)
             else:
                 x0_sq, r0_sq, r0v_sq = None, None, None
             x_sq, res2, it2 = _head_batch_solve_jit(

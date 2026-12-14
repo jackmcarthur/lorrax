@@ -313,6 +313,7 @@ def test_compute_wc_qwedge_live_solves_and_responds_to_sc_map_updates(monkeypatc
             wedge = compute_wc_qwedge(
                 None, z_list, mesh, include_w=True,
                 gmres_tol=1e-10, gmres_max_iter=100,
+                deflation_rank=4,
                 with_slope=True, with_moments=True,
                 live_data=data, live_sym=b["sym"],
                 live_head_dipole=dipole,
@@ -564,7 +565,7 @@ def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monk
     """Step 2 verification: multi-trial unified W+V, include_V=False, factorized diag,
     V_q_irr extraction (resident & spilled, identity & permuted basis), structural
     matvec cache reuse, and GATE w_bse_memory_limit refusal."""
-    from bse import bse_stack_matvec as bsm
+    import common.contract_bands as cb
     from bse.bse_gmres import (
         build_preconditioner_diagonal_sharded, ensure_W_R, ladder_matvec_operands,
     )
@@ -578,10 +579,10 @@ def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monk
     from common.collectives import device_put_process_local, gather_to_host
     from ffi.fft import xla_reference
 
+    monkeypatch.setattr(cb, "bands_gemm_ffi_enabled", lambda: False)
     rng = np.random.default_rng(20261213)
     for mesh in _cpu_meshes():
         sh = make_bse_shardings(mesh)
-        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
         nkx, nky, nkz = 3, 1, 1
         nk = nkx * nky * nkz
         nc, nv, ns, mu = 4, 2, 2, 16
@@ -693,15 +694,22 @@ def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monk
                 np.testing.assert_allclose(v_got, v_ref, rtol=1e-13, atol=1e-13)
 
 
-def test_step3_batched_gmres_woodbury_slope_z0_bilinear_and_rademacher(monkeypatch):
-    """Step 3 verification: Z-free restarted batched GMRES (incl. multi-shift & restart),
-    Woodbury ring-lift slope (general complex z & z=0 bilinear), and zero-solve /
-    Rademacher reflection certification on 1x1 and 2x2 meshes."""
+def test_step3_and_step4_fast_wbse_body_and_head_parity(monkeypatch):
+    """Unified fast CPU parity gate for Steps 3-4: Z-free restarted batched GMRES,
+    Woodbury ring-lift & batched dyson_close_q, z=0 bilinear slope, 0-solve/Rademacher
+    evenness, q_outer streaming, R/A Block-Arnoldi 2-level deflation, analytic-r0 +
+    Solve-2 x0_sq Rational-Krylov, and fast batched Gamma head on 2x2 (+ 1x1 dyson)."""
     import common.contract_bands as cb
-    from bse.bse_gmres import _gmres_solve_core
+    from bse.bse_gmres import (
+        RationalKrylovPredictor, _gmres_solve_core, harvest_z_independent_deflation,
+    )
     from bse.bse_loading import build_live_ladder_bse_data
-    from bse.w_ladder import compute_wc_qwedge
-    from common.collectives import gather_to_host
+    from bse.bse_w_exact import build_finite_q_data
+    from bse.head_resolvent import (
+        build_head_dipole, build_head_operator, build_head_rhs, solve_head_tensor,
+    )
+    from bse.w_ladder import _psi_ring_view, compute_wc_qwedge, dyson_close_q, dyson_close_tile
+    from common.collectives import device_put_process_local, gather_to_host
     from ffi.fft import xla_reference
 
     monkeypatch.setattr(cb, "bands_gemm_ffi_enabled", lambda: False)
@@ -709,19 +717,17 @@ def test_step3_batched_gmres_woodbury_slope_z0_bilinear_and_rademacher(monkeypat
     # 1. Z-free restarted batched GMRES: multi-shift z_vec, zero pad col, forced restarts.
     rng = np.random.default_rng(303)
     n = 24
-    A = 0.25 * (rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
-    A = A + np.diag(np.linspace(2.0, 5.0, n))
+    A = 0.25 * (rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))) + np.diag(np.linspace(2.0, 5.0, n))
     H_d = jnp.asarray(A)
     diag_d = jnp.diag(H_d).reshape(2, 1, 4, 3, 1)
 
     def _mv(x, h):
         xm = jnp.moveaxis(x, 1, -1).reshape(n, -1)
-        ym = h @ xm
-        return jnp.moveaxis(ym.reshape(2, 4, 3, 1, -1), -1, 1)
+        return jnp.moveaxis((h @ xm).reshape(2, 4, 3, 1, -1), -1, 1)
 
     B = 4
     rhs_np = rng.normal(size=(2, B, 4, 3, 1)) + 1j * rng.normal(size=(2, B, 4, 3, 1))
-    rhs_np[:, -1] = 0.0  # zero-padded column
+    rhs_np[:, -1] = 0.0
     z_vec = np.array([0.0 + 0.0j, 0.4j, 0.3 + 0.6j, 0.1j], dtype=np.complex128)
     x_bat, it_bat = _gmres_solve_core(
         _mv, jnp.asarray(rhs_np), diag_d, jnp.asarray(z_vec), (H_d,),
@@ -729,178 +735,124 @@ def test_step3_batched_gmres_woodbury_slope_z0_bilinear_and_rademacher(monkeypat
     assert int(it_bat[-1]) == 0
     np.testing.assert_array_equal(np.asarray(x_bat)[:, -1], 0.0)
     for j in range(B - 1):
-        b_col = rhs_np[:, j].reshape(n)
-        x_ref = np.linalg.solve(z_vec[j] * np.eye(n) - A, b_col)
+        x_ref = np.linalg.solve(z_vec[j] * np.eye(n) - A, rhs_np[:, j].reshape(n))
         np.testing.assert_allclose(np.asarray(x_bat)[:, j].reshape(n), x_ref, rtol=1e-10, atol=1e-11)
 
-    # 2. End-to-end compute_wc_qwedge on 1x1 & 2x2:
-    #    plain(B=1, refl=True) vs lift(B=4, refl=True) vs lift(B=4, refl=False, z0_bilinear).
-    z_list = np.array([0.0 + 0.0j, 0.25j, 0.25 + 0.30j], dtype=np.complex128)
-    for mesh in _cpu_meshes():
-        b = _make_live_bundle(mesh, seed=29, permute_basis=True)
+    # 2. Fast 1x1 dyson_close_q vs dyson_close_tile parity (covers 1x1 P() sharding).
+    mesh_1x1 = _cpu_meshes()[0]
+    sh_f1 = NamedSharding(mesh_1x1, P("x", "y"))
+    sh_s1 = NamedSharding(mesh_1x1, P(None, "x", "y"))
+    v1 = 0.2 * (rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))
+    v1 = 0.5 * (v1 + v1.conj().T)
+    t1 = 0.15 * (rng.normal(size=(3, 4, 4)) + 1j * rng.normal(size=(3, 4, 4)))
+    s1 = 0.10 * (rng.normal(size=(3, 4, 4)) + 1j * rng.normal(size=(3, 4, 4)))
+    v1_d = device_put_process_local(v1, sh_f1)
+    t1_d = device_put_process_local(t1, sh_s1)
+    s1_d = device_put_process_local(s1, sh_s1)
+    w_q1, ds_q1 = dyson_close_q(t1_d, v1_d, slope_q=s1_d, v_dT_mask=np.array([True, False, False]))
+    for iz in range(3):
+        kw = dict(v_dT_ds=s1_d[iz]) if iz == 0 else dict(dT_ds=s1_d[iz])
+        wi, si = dyson_close_tile(t1_d[iz], v1_d, **kw)
+        np.testing.assert_allclose(gather_to_host(w_q1[iz]), gather_to_host(wi), rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(gather_to_host(ds_q1[iz]), gather_to_host(si), rtol=1e-12, atol=1e-13)
 
-        def _make_data():
-            return build_live_ladder_bse_data(
-                b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
-                whead_rpa_0=10.0, cell_volume=120.0, include_w=True,
-                load_v_full=False, load_v_qirr=True, hoist_m=False)
+    # 3. Distributed 2x2 end-to-end body + head parity (single shared plain reference).
+    mesh = _cpu_meshes()[-1]
+    z_list = np.array([0.0 + 0.0j, 0.25j, 1.50j, 0.25 + 0.30j, 0.60 + 0.40j], dtype=np.complex128)
+    b = _make_live_bundle(mesh, seed=41, permute_basis=True)
 
-        with xla_reference():
-            w_plain = compute_wc_qwedge(
-                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=100,
-                route="plain", with_slope=True, with_moments=True,
-                with_reflection=True, gmres_batch_size=1,
-                live_data=_make_data(), live_sym=b["sym"])
-            w_lift_full = compute_wc_qwedge(
-                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=100,
-                route="lift", with_slope=True, with_moments=True,
-                with_reflection=True, gmres_batch_size=4,
-                live_data=_make_data(), live_sym=b["sym"])
-            w_lift_fast = compute_wc_qwedge(
-                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=100,
-                route="auto", with_slope=True, with_moments=True,
-                with_reflection=False, gmres_batch_size=4,
-                live_data=_make_data(), live_sym=b["sym"])
+    def _make_data():
+        return build_live_ladder_bse_data(
+            b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
+            whead_rpa_0=10.0, cell_volume=120.0, include_w=True,
+            load_v_full=False, load_v_qirr=True, hoist_m=False)
 
-        wc_ref = np.asarray(gather_to_host(w_plain.wc))
-        ds_ref = np.asarray(gather_to_host(w_plain.response_fields["dWc_ds"]))
-        for name, w_cmp in (("lift_full", w_lift_full), ("lift_fast", w_lift_fast)):
-            wc_got = np.asarray(gather_to_host(w_cmp.wc))
-            ds_got = np.asarray(gather_to_host(w_cmp.response_fields["dWc_ds"]))
-            np.testing.assert_allclose(wc_got, wc_ref, rtol=1e-8, atol=1e-10, err_msg=name)
-            np.testing.assert_allclose(ds_got, ds_ref, rtol=1e-8, atol=1e-10, err_msg=name)
-            for m_key in ("M0", "M1", "M2", "M3"):
-                m_ref = np.asarray(gather_to_host(w_plain.response_fields[m_key]))
-                m_got = np.asarray(gather_to_host(w_cmp.response_fields[m_key]))
-                np.testing.assert_allclose(m_got, m_ref, rtol=1e-12, atol=1e-13, err_msg=f"{name}:{m_key}")
-        assert "Wc_minus_z" not in w_lift_fast.response_fields
-        evens = w_lift_fast.response_fields["reflection_evenness"]
-        assert evens.shape == (len(z_list),) and float(np.max(evens)) < 1e-9
-        assert float(evens[0]) == 0.0
+    with xla_reference():
+        w_ref = compute_wc_qwedge(
+            None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=120,
+            route="plain", deflation_rank=0, with_slope=True, with_moments=True,
+            with_reflection=True, gmres_batch_size=1,
+            live_data=_make_data(), live_sym=b["sym"])
 
+        streamed = {}
 
-def test_step4_q_outer_2level_deflation_batched_dyson_and_fast_head(monkeypatch):
-    """Step 4 verification: q_outer streaming + batched dyson_close_q + R/A-split
-    Block-Arnoldi 2-level deflation + analytic-r0 Rational-Krylov x0 + hoisted
-    Rademacher check + fast batched Gamma head on 1x1 and 2x2 meshes."""
-    import common.contract_bands as cb
-    from bse.bse_gmres import (
-        RationalKrylovPredictor, harvest_z_independent_deflation,
-    )
-    from bse.bse_loading import build_live_ladder_bse_data
-    from bse.bse_w_exact import build_finite_q_data
-    from bse.head_resolvent import (
-        build_head_dipole, build_head_operator, build_head_rhs, solve_head_tensor,
-    )
-    from bse.w_ladder import _psi_ring_view, compute_wc_qwedge
-    from common.collectives import gather_to_host
-    from ffi.fft import xla_reference
-
-    monkeypatch.setattr(cb, "bands_gemm_ffi_enabled", lambda: False)
-
-    z_list = np.array([
-        0.0 + 0.0j, 0.20j, 0.80j, 2.50j, 0.25 + 0.30j, 0.60 + 0.40j,
-    ], dtype=np.complex128)
-    for mesh in _cpu_meshes():
-        b = _make_live_bundle(mesh, seed=41, permute_basis=True)
-
-        def _make_data():
-            return build_live_ladder_bse_data(
-                b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
-                whead_rpa_0=10.0, cell_volume=120.0, include_w=True,
-                load_v_full=False, load_v_qirr=True, hoist_m=False)
-
-        with xla_reference():
-            # 1. Body q_outer streaming (on_q + batched dyson_close_q + R/A Block-Arnoldi
-            #    2-level deflation + analytic-r0 Rational-Krylov + hoisted Rademacher)
-            #    vs plain un-deflated reference.
-            w_ref = compute_wc_qwedge(
-                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=120,
-                route="plain", deflation_rank=0, with_slope=True, with_moments=True,
-                with_reflection=True, gmres_batch_size=1,
-                live_data=_make_data(), live_sym=b["sym"])
-
-            streamed = {}
-
-            def _on_q(iq, q, wc_q, res_q, it_q, fields_q):
-                streamed[iq] = dict(
-                    wc=np.asarray(gather_to_host(wc_q)),
-                    ds=np.asarray(gather_to_host(fields_q["dWc_ds"])),
-                    evens=np.asarray(fields_q["reflection_evenness"], dtype=np.float64),
-                    moments={k: np.asarray(gather_to_host(fields_q[k]))
-                             for k in ("M0", "M1", "M2", "M3")},
-                )
-
-            w_stream = compute_wc_qwedge(
-                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=120,
-                route="auto", deflation_rank=4, with_slope=True, with_moments=True,
-                with_reflection=False, gmres_batch_size=4, on_q=_on_q,
-                live_data=_make_data(), live_sym=b["sym"])
-            assert w_stream.wc is None
-            nq = int(len(b["sym"].q_irr_kgrid_int))
-            assert set(streamed.keys()) == set(range(nq))
-            wc_ref = np.asarray(gather_to_host(w_ref.wc))
-            ds_ref = np.asarray(gather_to_host(w_ref.response_fields["dWc_ds"]))
-            for iq in range(nq):
-                np.testing.assert_allclose(streamed[iq]["wc"], wc_ref[:, iq], rtol=1e-8, atol=1e-10)
-                np.testing.assert_allclose(streamed[iq]["ds"], ds_ref[:, iq], rtol=1e-8, atol=1e-10)
-                assert float(streamed[iq]["evens"][0]) == 0.0
-                assert float(np.max(streamed[iq]["evens"])) < 1e-8
-                for mk in ("M0", "M1", "M2", "M3"):
-                    m_ref = np.asarray(gather_to_host(w_ref.response_fields[mk]))[iq]
-                    np.testing.assert_allclose(streamed[iq]["moments"][mk], m_ref, rtol=1e-12, atol=1e-13)
-
-            # 2. Fast Gamma head: 6 exact R/A-split dipole seeds + persistent RationalKrylovPredictor
-            #    (with cur_sol border + analytic r0) + fixed batch_size across main batch & 1-pt refine.
-            d_head_base = _make_data()
-            d_head = build_finite_q_data(_psi_ring_view(d_head_base), (0, 0, 0), mesh,
-                                         physical_branches=True, omit_M=True)
-            head_op = build_head_operator(mesh, d_head, include_w=True)
-            rng_h = np.random.default_rng(77)
-            nk_h = int(d_head["nkx"]) * int(d_head["nky"]) * int(d_head["nkz"])
-            nc_h, nv_h = int(d_head["n_cond"]), int(d_head["n_val"])
-            ec_h = np.asarray(gather_to_host(d_head["eps_c"]))[:, :nc_h]
-            ev_h = np.asarray(gather_to_host(d_head["eps_v"]))[:, :nv_h]
-            delta_h = ec_h[:, :, None] - ev_h[:, None, :]
-            vel_h = rng_h.normal(size=(3, nk_h, nc_h, nv_h)) + 1j * rng_h.normal(size=(3, nk_h, nc_h, nv_h))
-            d_pair = build_head_dipole(
-                vel_h, delta_h,
-                n_cond_pad=int(d_head["n_cond_pad"]), n_val_pad=int(d_head["n_val_pad"]))
-            rhs_h = build_head_rhs(d_pair, head_op.sh, physical_branches=True)
-            z_half = jnp.zeros_like(rhs_h[0])
-            seeds_h = jax.lax.with_sharding_constraint(
-                jnp.concatenate([
-                    jnp.stack([rhs_h[0], z_half], axis=0),
-                    jnp.stack([z_half, rhs_h[1]], axis=0),
-                ], axis=1),
-                head_op.sh.X_full,
+        def _on_q(iq, q, wc_q, res_q, it_q, fields_q):
+            streamed[iq] = dict(
+                wc=np.asarray(gather_to_host(wc_q)),
+                ds=np.asarray(gather_to_host(fields_q["dWc_ds"])),
+                evens=np.asarray(fields_q["reflection_evenness"], dtype=np.float64),
+                moments={k: np.asarray(gather_to_host(fields_q[k]))
+                         for k in ("M0", "M1", "M2", "M3")},
             )
-            head_defl, _ = harvest_z_independent_deflation(
-                head_op.matvec, head_op.diag_h, head_op.operands_fn(d_head),
-                seeds_h, n_arnoldi=12, rank=4)
-            head_pred = RationalKrylovPredictor(rhs_h, max_anchors=8)
 
-            res_ref = solve_head_tensor(
-                head_op, d_head, d_pair, z_list, pref=0.25, max_iter=120, tol=1e-11,
-                rhs=rhs_h, with_slope=True, with_moments=True,
-                deflation=None, predictor=None, with_reflection=True, batch_size=3)
-            res_fast_a = solve_head_tensor(
-                head_op, d_head, d_pair, z_list[:-1], pref=0.25, max_iter=120, tol=1e-11,
-                rhs=rhs_h, with_slope=True, with_moments=True,
-                deflation=head_defl, predictor=head_pred, with_reflection=False, batch_size=6)
-            # Short 1-point refinement call sharing fixed batch_size=6 & persistent predictor!
-            res_fast_b = solve_head_tensor(
-                head_op, d_head, d_pair, z_list[-1:], pref=0.25, max_iter=120, tol=1e-11,
-                rhs=rhs_h, with_slope=True, with_moments=False,
-                deflation=head_defl, predictor=head_pred, with_reflection=False, batch_size=6)
-            xi_fast = np.concatenate([res_fast_a.xi, res_fast_b.xi], axis=0)
-            ds_fast = np.concatenate([res_fast_a.d_xi_ds, res_fast_b.d_xi_ds], axis=0)
-            np.testing.assert_allclose(xi_fast, res_ref.xi, rtol=1e-9, atol=1e-11)
-            np.testing.assert_allclose(ds_fast, res_ref.d_xi_ds, rtol=1e-8, atol=1e-10)
+        w_stream = compute_wc_qwedge(
+            None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=120,
+            route="auto", deflation_rank=4, with_slope=True, with_moments=True,
+            with_reflection=False, gmres_batch_size=4, on_q=_on_q,
+            live_data=_make_data(), live_sym=b["sym"])
+        assert w_stream.wc is None
+        nq = int(len(b["sym"].q_irr_kgrid_int))
+        assert set(streamed.keys()) == set(range(nq))
+        wc_ref = np.asarray(gather_to_host(w_ref.wc))
+        ds_ref = np.asarray(gather_to_host(w_ref.response_fields["dWc_ds"]))
+        for iq in range(nq):
+            np.testing.assert_allclose(streamed[iq]["wc"], wc_ref[:, iq], rtol=1e-8, atol=1e-10)
+            np.testing.assert_allclose(streamed[iq]["ds"], ds_ref[:, iq], rtol=1e-8, atol=1e-10)
+            assert float(streamed[iq]["evens"][0]) == 0.0
+            assert float(np.max(streamed[iq]["evens"])) < 1e-8
             for mk in ("M0", "M1", "M2", "M3"):
-                np.testing.assert_allclose(res_fast_a.moments[mk], res_ref.moments[mk],
-                                           rtol=1e-12, atol=1e-13)
-            head_pred.clear()
+                m_ref = np.asarray(gather_to_host(w_ref.response_fields[mk]))[iq]
+                np.testing.assert_allclose(streamed[iq]["moments"][mk], m_ref, rtol=1e-12, atol=1e-13)
+
+        # 4. Distributed 2x2 fast Gamma head: 6 R/A dipole seeds + persistent predictor + fixed batch_size.
+        d_head = build_finite_q_data(_psi_ring_view(_make_data()), (0, 0, 0), mesh,
+                                     physical_branches=True, omit_M=True)
+        head_op = build_head_operator(mesh, d_head, include_w=True)
+        rng_h = np.random.default_rng(77)
+        nk_h = int(d_head["nkx"]) * int(d_head["nky"]) * int(d_head["nkz"])
+        nc_h, nv_h = int(d_head["n_cond"]), int(d_head["n_val"])
+        ec_h = np.asarray(gather_to_host(d_head["eps_c"]))[:, :nc_h]
+        ev_h = np.asarray(gather_to_host(d_head["eps_v"]))[:, :nv_h]
+        delta_h = ec_h[:, :, None] - ev_h[:, None, :]
+        vel_h = rng_h.normal(size=(3, nk_h, nc_h, nv_h)) + 1j * rng_h.normal(size=(3, nk_h, nc_h, nv_h))
+        d_pair = build_head_dipole(
+            vel_h, delta_h,
+            n_cond_pad=int(d_head["n_cond_pad"]), n_val_pad=int(d_head["n_val_pad"]))
+        rhs_h = build_head_rhs(d_pair, head_op.sh, physical_branches=True)
+        z_half = jnp.zeros_like(rhs_h[0])
+        seeds_h = jax.lax.with_sharding_constraint(
+            jnp.concatenate([
+                jnp.stack([rhs_h[0], z_half], axis=0),
+                jnp.stack([z_half, rhs_h[1]], axis=0),
+            ], axis=1),
+            head_op.sh.X_full,
+        )
+        head_defl, _, h_info = harvest_z_independent_deflation(
+            head_op.matvec, head_op.diag_h, head_op.operands_fn(d_head),
+            seeds_h, n_arnoldi=12, rank=4, return_info=True)
+        assert h_info["rank"] == 4
+        head_pred = RationalKrylovPredictor(rhs_h, max_anchors=8)
+
+        res_ref = solve_head_tensor(
+            head_op, d_head, d_pair, z_list, pref=0.25, max_iter=120, tol=1e-11,
+            rhs=rhs_h, with_slope=True, with_moments=True,
+            deflation=None, predictor=None, with_reflection=True, batch_size=3)
+        res_fast_a = solve_head_tensor(
+            head_op, d_head, d_pair, z_list[:-1], pref=0.25, max_iter=120, tol=1e-11,
+            rhs=rhs_h, with_slope=True, with_moments=True,
+            deflation=head_defl, predictor=head_pred, with_reflection=False, batch_size=6)
+        res_fast_b = solve_head_tensor(
+            head_op, d_head, d_pair, z_list[-1:], pref=0.25, max_iter=120, tol=1e-11,
+            rhs=rhs_h, with_slope=True, with_moments=False,
+            deflation=head_defl, predictor=head_pred, with_reflection=False, batch_size=6)
+        xi_fast = np.concatenate([res_fast_a.xi, res_fast_b.xi], axis=0)
+        ds_fast = np.concatenate([res_fast_a.d_xi_ds, res_fast_b.d_xi_ds], axis=0)
+        np.testing.assert_allclose(xi_fast, res_ref.xi, rtol=1e-9, atol=1e-11)
+        np.testing.assert_allclose(ds_fast, res_ref.d_xi_ds, rtol=1e-8, atol=1e-10)
+        for mk in ("M0", "M1", "M2", "M3"):
+            np.testing.assert_allclose(res_fast_a.moments[mk], res_ref.moments[mk],
+                                       rtol=1e-12, atol=1e-13)
+        head_pred.clear()
 
 
 

@@ -324,21 +324,28 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
     # (0,d_x*),(0,d_y*),(0,d_z*)] (breaks C-parity lock-in AND deflates all 3
     # degenerate polarizations in ~22 batched matvecs), and keep one persistent
     # Rational-Krylov predictor + fixed batch_size across all evaluate(z) calls.
+    import time as _time
     import jax
-    _z_half = jnp.zeros_like(rhs[0])
-    _head_seeds = jax.lax.with_sharding_constraint(
-        jnp.concatenate([
-            jnp.stack([rhs[0], _z_half], axis=0),
-            jnp.stack([_z_half, rhs[1]], axis=0),
-        ], axis=1),
-        operator.sh.X_full,
-    )
-    head_defl, _ = harvest_z_independent_deflation(
-        operator.matvec, operator.diag_h, operator.operands_fn(data),
-        _head_seeds,
-        n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * LADDER_DEFLATION_RANK),
-        rank=LADDER_DEFLATION_RANK)
-    del _z_half, _head_seeds
+    from common import timing as _timing
+    from common.production_report import emit_milestone
+    _t_lh = _time.perf_counter()
+    _t_hd0 = _time.perf_counter()
+    with _timing.section("gw_jax.ladder_head_deflation"):
+        _z_half = jnp.zeros_like(rhs[0])
+        _head_seeds = jax.lax.with_sharding_constraint(
+            jnp.concatenate([
+                jnp.stack([rhs[0], _z_half], axis=0),
+                jnp.stack([_z_half, rhs[1]], axis=0),
+            ], axis=1),
+            operator.sh.X_full,
+        )
+        head_defl, _, _head_defl_info = harvest_z_independent_deflation(
+            operator.matvec, operator.diag_h, operator.operands_fn(data),
+            _head_seeds,
+            n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * LADDER_DEFLATION_RANK),
+            rank=LADDER_DEFLATION_RANK, return_info=True)
+        del _z_half, _head_seeds
+    _t_hdefl = _time.perf_counter() - _t_hd0
     from lxkit import memory as _lx_memory
     _p_tot = max(1, int(mesh.size))
     _rhs_bytes = max(1, int(rhs.size * rhs.dtype.itemsize) // _p_tot)
@@ -351,7 +358,7 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
     _max_head_anc = min(24, _budget_h // _rhs_bytes)
     head_pred = (RationalKrylovPredictor(rhs, max_anchors=_max_head_anc)
                  if _max_head_anc >= 1 else None)
-    _b_cap = _choose_gmres_batch_size(data, mesh, 18, cap=18)
+    _b_cap = _choose_gmres_batch_size(data, mesh, 96, cap=96)
     _head_batch_size = 3 * max(1, _b_cap // 3)
 
     def evaluate(z):
@@ -388,10 +395,6 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
             max_iterations=int(np.max(result.iters)),evenness=even))
         return dict(fields,z=np.asarray(z),Xi=xi)
 
-    import time as _time
-    from common import timing as _timing
-    from common.production_report import emit_milestone
-    _t_lh = _time.perf_counter()
     with _timing.section("gw_jax.ladder_head_fit"):
         plan=tangential_head_plan(config,meta.tangential_recipe,material_class='insulator')
         try:
@@ -454,7 +457,9 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
                                 + (f" (tol {_hf_tol:.0e})" if _hf_tol else "")),
             ("Ritz Gram", f"cond {float(_last_att.get('gram_condition', 0.0)):.2e} "
                           f"(keep {float(_last_att.get('gram_keep', 0.0) or 0.0):.0e}), passive, no PSD repair"),
-            ("GMRES", f"tol {_GMRES_TOL_TIGHT:.0e}, max {_max_it}/{_GMRES_MAX_ITER} iters, "
+            ("GMRES", f"tol {_GMRES_TOL_TIGHT:.0e}, B={_head_batch_size}, "
+                      f"defl {_head_defl_info['r_keep']}/{_head_defl_info['rank']} ({_t_hdefl:.2f} s), "
+                      f"{len(solves)} batches, max {_max_it}/{_GMRES_MAX_ITER} iters, "
                       f"max rel res {_max_res:.2e} [PASS]"),
         ),
     )

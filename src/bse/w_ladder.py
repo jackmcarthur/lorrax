@@ -490,19 +490,16 @@ class ResolventProgress:
 
 
 def _resolvent_progress(data, *, include_w, nz, nq, n_logical, tol, max_iter):
-    """Announce the resolvent stage's size once, and return its progress meter."""
+    """Announce the resolvent stage's size at DEBUG and return its block meter."""
     label = "ladder W (w_bse)" if include_w else "RPA resolvent W (w_rpa_resolvent)"
     nk_tot = int(data["nkx"]) * int(data["nky"]) * int(data["nkz"])
     n_v, n_c = int(data["n_val"]), int(data["n_cond"])
-    log.info(
+    log.debug(
         f"  {label}: {nq} irreducible q x {nz} z; pair space 2 x {n_v} v x {n_c} c x "
         f"{nk_tot} k = {2 * n_v * n_c * nk_tot} transitions per q; {n_logical} probe "
-        f"columns (N_mu) per (q, z); GMRES tol {float(tol):.0e}, cap {int(max_iter)}; "
-        f"one iteration is one ring matvec per column, ~ N_k N_mu^2 (n_v + n_c) + "
-        f"N_mu^2 N_k log N_k (manual: Ladder vertex corrections, 2.1).  Progress: "
-        f"one line per solved probe block.")
+        f"columns (N_mu) per (q, z); GMRES tol {float(tol):.0e}, cap {int(max_iter)}.")
     return ResolventProgress(label=label, nz=nz, nq=nq, n_logical=n_logical,
-                             tol=tol, max_iter=max_iter)
+                             tol=tol, max_iter=max_iter, emit=log.debug)
 
 
 def _probe_scaling_bytes(data, mesh):
@@ -816,9 +813,11 @@ def _plan_probe_chunk(context, requested, *, n_pad, carry_bytes, stack_bytes):
     context["locked_batch_size"] = int(batch_by_units.get(int(units), 1))
     memory.book(memory.priced(price, "compiled ladder block and response carries", increment=True),
                 stage="bse.probe_block")
-    print(f"[w_ladder] {'requested' if requested else 'automatic'} probe chunk {units*py}/{n_pad} "
-          f"(GMRES batch B={context['locked_batch_size']}); "
-          f"compiled block+carry {price/1e9:.3f} GB/rank, room {room/1e9:.3f} GB/rank", flush=True)
+    from common.log import get_logger as _get_logger
+    _get_logger(__name__).debug(
+        f"[w_ladder] {'requested' if requested else 'automatic'} probe chunk {units*py}/{n_pad} "
+        f"(GMRES batch B={context['locked_batch_size']}); "
+        f"compiled block+carry {price/1e9:.3f} GB/rank, room {room/1e9:.3f} GB/rank")
     return units*py
 
 
@@ -929,6 +928,7 @@ def sweep_q_wedge(
     on_rademacher: Optional[Callable] = None,
     use_z_independent_deflation: bool = True,
     use_rational_x0: bool = True,
+    telemetry: Optional[dict] = None,
 ):
     """Walk the q-wedge x probe-chunk x z-list with ONE compiled engine.
 
@@ -1055,22 +1055,34 @@ def sweep_q_wedge(
     data = _psi_at_rest_2d(data, mesh_xy)
     probe_planned = False
 
+    import time as _time
+    from common import timing as _timing
+    tel = telemetry if telemetry is not None else {}
+    tel.setdefault("times", {"precond": 0.0, "deflation": 0.0, "moments": 0.0,
+                             "gmres": 0.0, "rademacher": 0.0, "dyson": 0.0})
+    tel.setdefault("r_keep_by_q", {})
+    tel["deflation_rank"] = int(deflation_rank)
+    tel["w_r_dtype"] = str(data["W_R"].dtype)
+
     def _q_payload(iq, qv):
         q = (int(qv[0]), int(qv[1]), int(qv[2]))
         # Gather ring-layout psi ONCE per q (never per matvec): eliminates
         # 4 psi AllGathers per GMRES iteration while keeping base `data` 2-D
         # at rest and releasing per-q ring psi immediately when q finishes.
-        dq = build_finite_q_data(
-            _psi_ring_view(data), q, mesh_xy,
-            physical_branches=physical, omit_M=physical)
-        # Each physical branch has its own exact diagonal. The lifted
-        # solve removes only the Hartree tile from that same operator.
-        solve_dq = dict(dq)
-        if lift:
-            solve_dq["V_q0"] = zero_v
-        diag_hq = build_preconditioner_diagonal_sharded(
-            solve_dq, mesh_xy,
-            include_W=include_w, use_tda=False, exchange_channel="singlet")
+        _t0 = _time.perf_counter()
+        with _timing.section("w_ladder.precond_diag"):
+            dq = build_finite_q_data(
+                _psi_ring_view(data), q, mesh_xy,
+                physical_branches=physical, omit_M=physical)
+            # Each physical branch has its own exact diagonal. The lifted
+            # solve removes only the Hartree tile from that same operator.
+            solve_dq = dict(dq)
+            if lift:
+                solve_dq["V_q0"] = zero_v
+            diag_hq = build_preconditioner_diagonal_sharded(
+                solve_dq, mesh_xy,
+                include_W=include_w, use_tda=False, exchange_channel="singlet")
+        tel["times"]["precond"] += _time.perf_counter() - _t0
         if build_hook is not None:
             build_hook(iq, q, dq)
         return q, dq, solve_dq, diag_hq
@@ -1127,6 +1139,7 @@ def sweep_q_wedge(
             if locked_b_size is None:
                 locked_b_size = _choose_gmres_batch_size(dq, mesh_xy, block_w)
             b_size = int(locked_b_size)
+            tel["batch_size"] = b_size
             if with_moments and moment_actions is None:
                 moment_actions = _get_block_moment_actions(
                     matvec_moments, sh, jnp.complex128,
@@ -1136,18 +1149,24 @@ def sweep_q_wedge(
                                 and (16 * n_pad * n_pad <= (128 << 20)))
             moments = {}
             if with_moments and any(iz == 0 for iz, _z in z_walk):
-                moments = _project_screening_actions(
-                    moment_actions(rhs, op_fn(dq)), dq, snapshot, view=None)
+                _tm0 = _time.perf_counter()
+                with _timing.section("w_ladder.moments"):
+                    moments = _project_screening_actions(
+                        moment_actions(rhs, op_fn(dq)), dq, snapshot, view=None)
+                tel["times"]["moments"] += _time.perf_counter() - _tm0
             # Multi-shift batched GMRES when solving multiple shifts without
             # slopes or deflation.
             if len(z_walk) > 1 and not with_slope and deflation_rank == 0:
                 z_vals = [complex(z) for _iz, z in z_walk]
-                W_tiles, res_list, it_list = apply_multishift_screening_resolvent_block(
-                    G, z_vals, dq, matvec, diag_hq, gen, snapshot, sh,
-                    max_iter=gmres_max_iter, tol=gmres_tol, rhs=rhs,
-                    solve_data=(solve_dq if lift else None),
-                    snapshot_v=(eye_v if lift else None),
-                    operands_fn=op_fn, view=None, batch_size=b_size)
+                _tg0 = _time.perf_counter()
+                with _timing.section("w_ladder.gmres_body"):
+                    W_tiles, res_list, it_list = apply_multishift_screening_resolvent_block(
+                        G, z_vals, dq, matvec, diag_hq, gen, snapshot, sh,
+                        max_iter=gmres_max_iter, tol=gmres_tol, rhs=rhs,
+                        solve_data=(solve_dq if lift else None),
+                        snapshot_v=(eye_v if lift else None),
+                        operands_fn=op_fn, view=None, batch_size=b_size)
+                tel["times"]["gmres"] += _time.perf_counter() - _tg0
                 for (iz, z), W_tile, resids, iters in zip(z_walk, W_tiles, res_list, it_list):
                     if with_moments:
                         fields = dict(moments) if iz == 0 else {}
@@ -1158,11 +1177,15 @@ def sweep_q_wedge(
                                   W_tile, resids, iters)
                 continue
             if use_2level and not defl_q_built:
-                seeds = build_ra_split_block_seeds(rhs, n_pairs=4, n_live=n_real)
-                defl_q, _ = harvest_z_independent_deflation(
-                    matvec, diag_hq, op_fn(solve_dq if lift else dq), seeds,
-                    n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * int(deflation_rank)),
-                    rank=int(deflation_rank))
+                _td0 = _time.perf_counter()
+                with _timing.section("w_ladder.deflation_harvest"):
+                    seeds = build_ra_split_block_seeds(rhs, n_pairs=4, n_live=n_real)
+                    defl_q, _, d_info = harvest_z_independent_deflation(
+                        matvec, diag_hq, op_fn(solve_dq if lift else dq), seeds,
+                        n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * int(deflation_rank)),
+                        rank=int(deflation_rank), return_info=True)
+                tel["times"]["deflation"] += _time.perf_counter() - _td0
+                tel["r_keep_by_q"][iq] = int(d_info["r_keep"])
                 defl_q_built = True
             # Memory-guarded Rational-Krylov x0 + analytic-r0 predictor for multi-z q_outer solves.
             rk_pred = None
@@ -1183,10 +1206,13 @@ def sweep_q_wedge(
                     defl_cur = defl_q
                 elif deflation_rank > 0:
                     if iz not in defl_by_z:
-                        defl_by_z[iz] = _deflation_for(
-                            matvec, diag_hq, complex(z),
-                            op_fn(solve_dq if lift else dq), rhs,
-                            rank=int(deflation_rank))
+                        _td0 = _time.perf_counter()
+                        with _timing.section("w_ladder.deflation_harvest"):
+                            defl_by_z[iz] = _deflation_for(
+                                matvec, diag_hq, complex(z),
+                                op_fn(solve_dq if lift else dq), rhs,
+                                rank=int(deflation_rank))
+                        tel["times"]["deflation"] += _time.perf_counter() - _td0
                     defl_cur = defl_by_z.get(iz)
                 else:
                     defl_cur = None
@@ -1210,23 +1236,26 @@ def sweep_q_wedge(
                 else:
                     x0_cur, r0_cur, r0_valid_cur, x0_sq_cur, rel_pred = None, None, None, None, None
                 want_pair = bool(rk_pred is not None and len(rk_pred) < rk_pred.max_anchors)
-                result = apply_screening_resolvent_block(
-                    G, complex(z), dq, matvec, diag_hq, gen, snapshot, sh,
-                    max_iter=gmres_max_iter, tol=gmres_tol, return_iters=True,
-                    rhs=rhs,
-                    solve_data=(solve_dq if lift else None),
-                    snapshot_v=(eye_v if lift else None),
-                    operands_fn=op_fn,
-                    deflation=defl_cur,
-                    view=None, with_slope=with_slope,
-                    batch_size=b_size,
-                    with_reflection=with_reflection,
-                    omit_z0_cubed=use_z0_bilin,
-                    x0=x0_cur,
-                    r0=r0_cur,
-                    r0_valid=r0_valid_cur,
-                    x0_sq=x0_sq_cur,
-                    return_pair_solution=want_pair)
+                _tg0 = _time.perf_counter()
+                with _timing.section("w_ladder.gmres_body"):
+                    result = apply_screening_resolvent_block(
+                        G, complex(z), dq, matvec, diag_hq, gen, snapshot, sh,
+                        max_iter=gmres_max_iter, tol=gmres_tol, return_iters=True,
+                        rhs=rhs,
+                        solve_data=(solve_dq if lift else None),
+                        snapshot_v=(eye_v if lift else None),
+                        operands_fn=op_fn,
+                        deflation=defl_cur,
+                        view=None, with_slope=with_slope,
+                        batch_size=b_size,
+                        with_reflection=with_reflection,
+                        omit_z0_cubed=use_z0_bilin,
+                        x0=x0_cur,
+                        r0=r0_cur,
+                        r0_valid=r0_valid_cur,
+                        x0_sq=x0_sq_cur,
+                        return_pair_solution=want_pair)
+                tel["times"]["gmres"] += _time.perf_counter() - _tg0
                 W_tile, resids, iters = result[:3]
                 if want_pair:
                     x_sol = result[4] if with_slope else result[3]
@@ -1246,16 +1275,19 @@ def sweep_q_wedge(
         if with_slope and not with_reflection and on_rademacher is not None:
             rad_items = [(iz, complex(z)) for iz, z in z_walk if complex(z).real != 0.0]
             if rad_items:
-                g_rad = _rademacher_probes(nlog_q, n_pad, py_mesh, n_vec=4)
-                rhs_rad = build_probe_rhs(g_rad, dq, gen, sh)
-                defl_neg = defl_q if (use_2level and defl_q is not None and len(defl_q) == 4) else None
-                rad_batch = min(int(locked_b_size or 16), len(rad_items) * int(g_rad.shape[0]))
-                y_list, r_list, it_list = apply_multishift_screening_resolvent_block(
-                    g_rad, [-zc for _iz, zc in rad_items], dq, matvec, diag_hq,
-                    gen, snapshot, sh, max_iter=gmres_max_iter, tol=gmres_tol,
-                    rhs=rhs_rad, solve_data=(solve_dq if lift else None),
-                    snapshot_v=(eye_v if lift else None), operands_fn=op_fn,
-                    deflation=defl_neg, view=None, batch_size=rad_batch)
+                _tr0 = _time.perf_counter()
+                with _timing.section("w_ladder.rademacher_check"):
+                    g_rad = _rademacher_probes(nlog_q, n_pad, py_mesh, n_vec=4)
+                    rhs_rad = build_probe_rhs(g_rad, dq, gen, sh)
+                    defl_neg = defl_q if (use_2level and defl_q is not None and len(defl_q) == 4) else None
+                    rad_batch = min(int(locked_b_size or 16), len(rad_items) * int(g_rad.shape[0]))
+                    y_list, r_list, it_list = apply_multishift_screening_resolvent_block(
+                        g_rad, [-zc for _iz, zc in rad_items], dq, matvec, diag_hq,
+                        gen, snapshot, sh, max_iter=gmres_max_iter, tol=gmres_tol,
+                        rhs=rhs_rad, solve_data=(solve_dq if lift else None),
+                        snapshot_v=(eye_v if lift else None), operands_fn=op_fn,
+                        deflation=defl_neg, view=None, batch_size=rad_batch)
+                tel["times"]["rademacher"] += _time.perf_counter() - _tr0
                 for (iz, zc), y_neg, rad_res, rad_its in zip(rad_items, y_list, r_list, it_list):
                     on_rademacher(iq, iz, zc, g_rad, y_neg, rad_res, rad_its)
                 del rhs_rad
@@ -1745,29 +1777,48 @@ def compute_wc_qwedge(
         _assert_pad_block_is_zero(value, nlog)
         return value
 
+    import time as _time
+    from common import timing as _timing
+    from common.progress import LoopProgress
+
+    tel = {"times": {"precond": 0.0, "deflation": 0.0, "moments": 0.0,
+                     "gmres": 0.0, "rademacher": 0.0, "dyson": 0.0},
+           "r_keep_by_q": {}}
+    stage_title = (
+        f"ladder W_BSE body ({nq} q x {nz} z, N_mu={nlog})" if include_w
+        else f"RPA resolvent W body ({nq} q x {nz} z, N_mu={nlog})"
+    )
+    bar_steps = nz if on_z is not None else nq
+    bar_item = "frequency" if on_z is not None else "q-point"
+    lp = LoopProgress(bar_steps, title=stage_title, item_name=bar_item,
+                      max_updates=min(12, max(bar_steps, 1))).start()
+
     def _close_z_row(iz, z_val):
         row = tiles[iz]
         if route == "lift":
-            if with_slope:
-                z0_bilin = _is_z0_bilinear(z_val)
-                closed_w, closed_s = [], []
-                for iq in range(nq):
-                    s_in = response_tiles["dWc_ds"][iz][iq]
-                    if z0_bilin:
-                        wq, sq = dyson_close_tile(row[iq], v_by_q[iq], v_dT_ds=s_in)
-                    else:
-                        wq, sq = dyson_close_tile(row[iq], v_by_q[iq], dT_ds=s_in)
-                    closed_w.append(wq)
-                    closed_s.append(sq)
-                row = closed_w
-                response_tiles["dWc_ds"][iz] = closed_s
-                if "Wc_minus_z" in response_tiles:
-                    response_tiles["Wc_minus_z"][iz] = [
-                        dyson_close_tile(response_tiles["Wc_minus_z"][iz][iq], v_by_q[iq])
-                        for iq in range(nq)
-                    ]
-            else:
-                row = [dyson_close_tile(row[iq], v_by_q[iq]) for iq in range(nq)]
+            _tdy0 = _time.perf_counter()
+            with _timing.section("w_ladder.dyson_close"):
+                if with_slope:
+                    z0_bilin = _is_z0_bilinear(z_val)
+                    closed_w, closed_s = [], []
+                    for iq in range(nq):
+                        s_in = response_tiles["dWc_ds"][iz][iq]
+                        if z0_bilin:
+                            wq, sq = dyson_close_tile(row[iq], v_by_q[iq], v_dT_ds=s_in)
+                        else:
+                            wq, sq = dyson_close_tile(row[iq], v_by_q[iq], dT_ds=s_in)
+                        closed_w.append(wq)
+                        closed_s.append(sq)
+                    row = closed_w
+                    response_tiles["dWc_ds"][iz] = closed_s
+                    if "Wc_minus_z" in response_tiles:
+                        response_tiles["Wc_minus_z"][iz] = [
+                            dyson_close_tile(response_tiles["Wc_minus_z"][iz][iq], v_by_q[iq])
+                            for iq in range(nq)
+                        ]
+                else:
+                    row = [dyson_close_tile(row[iq], v_by_q[iq]) for iq in range(nq)]
+            tel["times"]["dyson"] += _time.perf_counter() - _tdy0
         return row
 
     def _on_z_done(iz, z):
@@ -1803,6 +1854,18 @@ def compute_wc_qwedge(
                 moment_fields.clear()
         else:
             on_z(iz, z, wc_z, resid[iz], iters[iz])
+        it_z = iters[iz, :, :nlog]
+        res_z = resid[iz, :, :nlog]
+        lp.step(note=f"z {iz + 1}/{nz} · iters {float(it_z.mean()):.1f}/{int(it_z.max())} · res {float(res_z.max()):.2e}")
+
+    def _step_q_bar(iq):
+        it_q = iters[:, iq, :nlog]
+        res_q = resid[:, iq, :nlog]
+        rk = tel["r_keep_by_q"].get(iq)
+        dr = int(tel.get("deflation_rank", 0))
+        d_txt = f" · defl {rk}/{dr}" if (rk is not None and dr > 0) else ""
+        lp.step(note=(f"q {iq + 1}/{nq}{d_txt} · iters "
+                      f"{float(it_q.mean()):.1f}/{int(it_q.max())} · res {float(res_q.max()):.2e}"))
 
     def _on_q_done(iq, q):
         v_q = v_by_q.pop(iq, None) if route == "lift" else None
@@ -1815,30 +1878,33 @@ def compute_wc_qwedge(
         del t_rows
         slope_q = {}
         if route == "lift":
-            if with_slope:
-                s_rows = [response_tiles["dWc_ds"][iz][iq] for iz in range(nz)]
-                for iz in range(nz):
-                    response_tiles["dWc_ds"][iz][iq] = None
-                s_in = jax.lax.with_sharding_constraint(
-                    jnp.stack(s_rows, axis=0).astype(jnp.complex128),
-                    NamedSharding(mesh_xy, P(None, "x", "y")))
-                del s_rows
-                v_mask = np.asarray([_is_z0_bilinear(z_list_ry[iz]) for iz in range(nz)], dtype=bool)
-                wc_q, ds_q = dyson_close_q(t_q, v_q, slope_q=s_in, v_dT_mask=v_mask)
-                del s_in
-                slope_q["dWc_ds"] = ds_q
-                if "Wc_minus_z" in response_tiles:
-                    wn_rows = [response_tiles["Wc_minus_z"][iz][iq] for iz in range(nz)]
+            _tdy0 = _time.perf_counter()
+            with _timing.section("w_ladder.dyson_close"):
+                if with_slope:
+                    s_rows = [response_tiles["dWc_ds"][iz][iq] for iz in range(nz)]
                     for iz in range(nz):
-                        response_tiles["Wc_minus_z"][iz][iq] = None
-                    wn_in = jax.lax.with_sharding_constraint(
-                        jnp.stack(wn_rows, axis=0).astype(jnp.complex128),
+                        response_tiles["dWc_ds"][iz][iq] = None
+                    s_in = jax.lax.with_sharding_constraint(
+                        jnp.stack(s_rows, axis=0).astype(jnp.complex128),
                         NamedSharding(mesh_xy, P(None, "x", "y")))
-                    del wn_rows
-                    slope_q["Wc_minus_z"] = dyson_close_q(wn_in, v_q)
-                    del wn_in
-            else:
-                wc_q = dyson_close_q(t_q, v_q)
+                    del s_rows
+                    v_mask = np.asarray([_is_z0_bilinear(z_list_ry[iz]) for iz in range(nz)], dtype=bool)
+                    wc_q, ds_q = dyson_close_q(t_q, v_q, slope_q=s_in, v_dT_mask=v_mask)
+                    del s_in
+                    slope_q["dWc_ds"] = ds_q
+                    if "Wc_minus_z" in response_tiles:
+                        wn_rows = [response_tiles["Wc_minus_z"][iz][iq] for iz in range(nz)]
+                        for iz in range(nz):
+                            response_tiles["Wc_minus_z"][iz][iq] = None
+                        wn_in = jax.lax.with_sharding_constraint(
+                            jnp.stack(wn_rows, axis=0).astype(jnp.complex128),
+                            NamedSharding(mesh_xy, P(None, "x", "y")))
+                        del wn_rows
+                        slope_q["Wc_minus_z"] = dyson_close_q(wn_in, v_q)
+                        del wn_in
+                else:
+                    wc_q = dyson_close_q(t_q, v_q)
+            tel["times"]["dyson"] += _time.perf_counter() - _tdy0
             del t_q
         else:
             wc_q = t_q
@@ -1879,6 +1945,7 @@ def compute_wc_qwedge(
             on_q(iq, q, wc_q, resid[:, iq], iters[:, iq], fields_q)
         else:
             on_q(iq, q, wc_q, resid[:, iq], iters[:, iq])
+        _step_q_bar(iq)
 
     sweep_kwargs = dict(
         probe_blocks_for_q=lambda _iq, _q: _identity_probe_blocks(nlog, n_pad, chunk),
@@ -1888,11 +1955,12 @@ def compute_wc_qwedge(
                     if route == "lift" else None),
         z_outer=on_z is not None,
         on_z_done=(_on_z_done if on_z is not None else None),
+        on_q_done=(_on_q_done if on_q is not None
+                   else (lambda iq, _q: _step_q_bar(iq)) if on_z is None else None),
         with_slope=with_slope, with_moments=with_moments,
         probe_chunk_plan=plan_probes,
+        telemetry=tel,
     )
-    if on_q is not None:
-        sweep_kwargs["on_q_done"] = _on_q_done
     if not with_reflection:
         sweep_kwargs["with_reflection"] = False
         sweep_kwargs["omit_z0_cubed"] = omit_z0_req
@@ -1908,6 +1976,35 @@ def compute_wc_qwedge(
         # ONCE per (q, z), through the closing Dyson (and exact zero-extra-LU
         # Woodbury slope when with_slope=True).
         tiles = [_close_z_row(iz, z_list_ry[iz]) for iz in range(nz)]
+
+    it_log = iters[:, :, :nlog]
+    res_log = resid[:, :, :nlog]
+    ts = tel["times"]
+    rk_vals = list(tel["r_keep_by_q"].values())
+    dr = int(tel.get("deflation_rank", 0))
+    details_body = [
+        ("solver", f"route={route}, chunk={chunk}/{n_pad}, GMRES batch B={tel.get('batch_size', 1)}, "
+                   f"W_R={tel.get('w_r_dtype', 'n/a')}"),
+        ("GMRES", f"tol {float(gmres_tol):.0e}, iters mean {float(it_log.mean()) if it_log.size else 0.0:.1f} "
+                  f"max {int(it_log.max()) if it_log.size else 0}/{int(gmres_max_iter)}, "
+                  f"max rel res {float(res_log.max()) if res_log.size else 0.0:.2e}"),
+    ]
+    if rk_vals and dr > 0:
+        details_body.append(
+            ("deflation", f"2-level R/A Block-Arnoldi, r_keep {min(rk_vals)}-{max(rk_vals)}/{dr} "
+                          f"({ts['deflation']:.2f} s)"))
+    parts_t = [f"precond {ts['precond']:.2f} s"]
+    if ts["deflation"] > 0:
+        parts_t.append(f"defl {ts['deflation']:.2f} s")
+    parts_t.append(f"GMRES {ts['gmres']:.2f} s")
+    if ts["moments"] > 0:
+        parts_t.append(f"moments {ts['moments']:.2f} s")
+    if ts["rademacher"] > 0:
+        parts_t.append(f"Rademacher {ts['rademacher']:.2f} s")
+    if ts["dyson"] > 0:
+        parts_t.append(f"Dyson {ts['dyson']:.2f} s")
+    details_body.append(("breakdown", " | ".join(parts_t)))
+    lp.finish(details=details_body)
 
     # Stack (nz, nq, mu_pad, nu_pad) and KEEP the pad — see WLadderWedge.wc.
     if not streaming:
