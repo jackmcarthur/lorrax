@@ -374,37 +374,63 @@ def _response_programs(mesh_xy, n, backend, route, pref, ordered, volume):
         return _staged
 
     def _chunked_face_body(fn, q_chunk: int, outputs: int, donate: tuple):
-        """Chunk a distributed-face solve body along axis 0 so only ``q_chunk`` parents live at once."""
+        """Chunk a distributed-face solve body along axis 0 via ``lax.fori_loop`` so only ``q_chunk`` parents live at once."""
+        qc = int(q_chunk)
+
         def _wrapped(*args):
             nb = max(int(a.shape[0]) for a in args)
-            if nb <= q_chunk:
+            if nb <= qc:
                 return fn(*args)
             if outputs == 1 and donate == (1,) and int(args[1].shape[0]) == nb:
+                # In-place overwrite of donated args[1]: keep full chunks disjoint so
+                # a ragged remainder never reads back an already-overwritten row.
+                n_full, rem = divmod(nb, qc)
                 acc = args[1]
-                for q0 in range(0, nb, q_chunk):
-                    q1 = min(q0 + q_chunk, nb)
-                    if q0:
-                        acc, *others = jax.lax.optimization_barrier((acc, args[0], *args[2:]))
-                        a0, rest = others[0], others[1:]
-                    else:
-                        a0, rest = args[0], args[2:]
-                    sl = (a0 if int(a0.shape[0]) == 1 else a0[q0:q1],
-                          acc[q0:q1],
-                          *(a if int(a.shape[0]) == 1 else a[q0:q1] for a in rest))
-                    acc = acc.at[q0:q1].set(fn(*sl))
+
+                def _full_round(r, cur):
+                    s = r * qc
+                    cur, *others = jax.lax.optimization_barrier((cur, args[0], *args[2:]))
+                    a0, rest = others[0], others[1:]
+                    sl = (
+                        a0 if int(a0.shape[0]) == 1 else jax.lax.dynamic_slice_in_dim(a0, s, qc, axis=0),
+                        jax.lax.dynamic_slice_in_dim(cur, s, qc, axis=0),
+                        *(a if int(a.shape[0]) == 1 else jax.lax.dynamic_slice_in_dim(a, s, qc, axis=0) for a in rest),
+                    )
+                    return jax.lax.dynamic_update_slice_in_dim(cur, fn(*sl), s, axis=0)
+
+                acc = jax.lax.fori_loop(0, n_full, _full_round, acc)
+                if rem > 0:
+                    tail_s = n_full * qc
+                    acc, *others = jax.lax.optimization_barrier((acc, args[0], *args[2:]))
+                    a0, rest = others[0], others[1:]
+                    sl = (
+                        a0 if int(a0.shape[0]) == 1 else a0[tail_s:nb],
+                        acc[tail_s:nb],
+                        *(a if int(a.shape[0]) == 1 else a[tail_s:nb] for a in rest),
+                    )
+                    acc = jax.lax.dynamic_update_slice_in_dim(acc, fn(*sl), tail_s, axis=0)
                 return acc
+
+            # Separate output accumulator: clamp final round start so ragged nb % qc != 0
+            # still shares one fixed-shape trace of fn (matching _local_staged above).
+            n_rounds = (nb + qc - 1) // qc
             zeros = lambda: jax.lax.with_sharding_constraint(
                 jnp.zeros((nb, n, n), args[0].dtype), face)
             accs = zeros() if outputs == 1 else tuple(zeros() for _ in range(outputs))
-            cur_args = args
-            for q0 in range(0, nb, q_chunk):
-                q1 = min(q0 + q_chunk, nb)
-                if q0:
-                    accs, *cur_args = jax.lax.optimization_barrier((accs, *cur_args))
-                sl = tuple(a if int(a.shape[0]) == 1 else a[q0:q1] for a in cur_args)
+
+            def _round(r, cur):
+                s = jnp.minimum(r * qc, nb - qc)
+                cur, *cur_args = jax.lax.optimization_barrier((cur, *args))
+                sl = tuple(
+                    a if int(a.shape[0]) == 1 else jax.lax.dynamic_slice_in_dim(a, s, qc, axis=0)
+                    for a in cur_args
+                )
                 part = fn(*sl)
-                accs = jax.tree.map(lambda dst, src: dst.at[q0:q1].set(src), accs, part)
-            return accs
+                return jax.tree.map(
+                    lambda dst, src: jax.lax.dynamic_update_slice_in_dim(dst, src, s, axis=0),
+                    cur, part)
+
+            return jax.lax.fori_loop(0, n_rounds, _round, accs)
         return _wrapped
 
     def program(inputs, outputs=1, resident=(), layout="face", donate=()):
@@ -2541,7 +2567,8 @@ def _coulomb_roots_staged_1q(
         my = device_put_process_local_cached(
             basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")),
         )
-        mask_1q = _coulomb_keep_mask_kernel(mesh_xy, 0, 1)
+        q0_zero = device_put_process_local_cached(np.int32(0), NamedSharding(mesh_xy, P()))
+        mask_1q = _coulomb_keep_mask_kernel(mesh_xy, 1)
 
     _linalg_failed = getattr(_dla, "LinalgFailed", None)
     _retry_exc_types = (ValueError,) if _linalg_failed is None else (ValueError, _linalg_failed)
@@ -2557,7 +2584,7 @@ def _coulomb_roots_staged_1q(
         else:
             v_cur = v_raw
         if need_keep_mask:
-            v_masked = mask_1q(v_cur, mx, my)
+            v_masked = mask_1q(v_cur, q0_zero, mx, my)
             if v_masked is not v_cur and v_cur is not v_src.source:
                 collectives.release_host_spill(v_cur)
             v_cur = v_masked
@@ -2753,43 +2780,83 @@ def _coulomb_batch(
 
 
 @lru_cache(maxsize=16)
-def _coulomb_keep_mask_kernel(mesh_xy, q0: int, q1: int):
-    """Rank-local mask reproducing ``pack_operator(unpack_operator(v[q0:q1]))`` (0 all-to-alls)."""
-    from jax import shard_map
+def _coulomb_keep_mask_program(mesh_xy, width: int):
+    """Rank-local mask reproducing ``pack_operator(unpack_operator(v[q0:q0 + width]))`` (0 all-to-alls).
 
-    def _mask(v_loc, mx_loc, my_loc):
-        sl = v_loc[q0:q1]
+    Keyed strictly on ``(mesh_xy, width)`` with traced ``q0`` via ``lax.dynamic_slice_in_dim``
+    so varying ``q0`` spans share one compiled XLA executable.
+    """
+    from jax import shard_map
+    w_i = int(width)
+
+    def _mask(v_loc, q0, mx_loc, my_loc):
+        sl = jax.lax.dynamic_slice_in_dim(v_loc, q0, w_i, axis=0)
         return jnp.where(mx_loc[None, :, None] & my_loc[None, None, :], sl, jnp.zeros((), sl.dtype))
 
     return jax.jit(shard_map(
         _mask, mesh=mesh_xy,
-        in_specs=(P(None, "x", "y"), P("x"), P("y")),
+        in_specs=(P(None, "x", "y"), P(), P("x"), P("y")),
         out_specs=P(None, "x", "y"), check_vma=False))
 
 
-@lru_cache(maxsize=8)
+class _BoundQ0KeepMask:
+    """Thin non-cached compatibility wrapper binding a runtime ``q0`` onto ``_coulomb_keep_mask_program``."""
+
+    __slots__ = ("_prog", "_mesh_xy", "_q0")
+
+    def __init__(self, prog, mesh_xy, q0: int):
+        self._prog = prog
+        self._mesh_xy = mesh_xy
+        self._q0 = int(q0)
+
+    def _q0_dev(self):
+        from common.collectives import device_put_process_local_cached
+        return device_put_process_local_cached(
+            np.int32(self._q0), NamedSharding(self._mesh_xy, P()),
+        )
+
+    def __call__(self, v, mx, my):
+        return self._prog(v, self._q0_dev(), mx, my)
+
+    def lower(self, v, mx, my):
+        return self._prog.lower(v, self._q0_dev(), mx, my)
+
+
+def _coulomb_keep_mask_kernel(mesh_xy, width_or_q0: int, q1: int | None = None):
+    """Return the cached ``(mesh_xy, width)`` keep-mask JIT (accepts legacy ``(mesh_xy, q0, q1)`` too)."""
+    if q1 is None:
+        return _coulomb_keep_mask_program(mesh_xy, int(width_or_q0))
+    q0_i, q1_i = int(width_or_q0), int(q1)
+    prog = _coulomb_keep_mask_program(mesh_xy, q1_i - q0_i)
+    return _BoundQ0KeepMask(prog, mesh_xy, q0_i)
+
+
 def _coulomb_canonical_pack(basis, mesh_xy, q0, q1):
     """Parents [q0, q1) of the packed V with dropped canonical pad slots zeroed.
 
     Mathematically bit-identical to ``basis.pack_operator(basis.unpack_operator(v[q0:q1]))``:
     when ``n_packed <= n_canonical`` every packed slot survives (exact slice); when
     ``n_packed > n_canonical`` only slots whose canonical image fits ``n_canonical``
-    survive (rank-local mask, 0 all-to-alls).
+    survive (rank-local mask, 0 all-to-alls).  Resolves ``mx``, ``my``, and ``q0_dev``
+    at call time via ``device_put_process_local_cached`` so no device arrays are ever
+    pinned inside an ``@lru_cache`` closure.
     """
+    q0_i, q1_i = int(q0), int(q1)
     if basis.n_packed <= basis.n_canonical:
         def _slice_only(v):
-            return v if (q0 == 0 and q1 == int(v.shape[0])) else _q_span_slice(v, q0, q1, mesh_xy)
+            return v if (q0_i == 0 and q1_i == int(v.shape[0])) else _q_span_slice(v, q0_i, q1_i, mesh_xy)
         return _slice_only
-    from common.collectives import device_put_process_local_cached
+    kern = _coulomb_keep_mask_kernel(mesh_xy, q1_i - q0_i)
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    mx = device_put_process_local_cached(
-        basis.packed_roundtrip_keep_mask(px), NamedSharding(mesh_xy, P("x")))
-    my = device_put_process_local_cached(
-        basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")))
-    kern = _coulomb_keep_mask_kernel(mesh_xy, int(q0), int(q1))
 
     def _masked(v):
-        return kern(v, mx, my)
+        from common.collectives import device_put_process_local_cached
+        mx = device_put_process_local_cached(
+            basis.packed_roundtrip_keep_mask(px), NamedSharding(mesh_xy, P("x")))
+        my = device_put_process_local_cached(
+            basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")))
+        q0_dev = device_put_process_local_cached(np.int32(q0_i), NamedSharding(mesh_xy, P()))
+        return kern(v, q0_dev, mx, my)
     return _masked
 
 
@@ -2900,12 +2967,13 @@ def _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute):
                 basis.packed_roundtrip_keep_mask(px), NamedSharding(mesh_xy, P("x")))
             my = device_put_process_local_cached(
                 basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")))
-            mask_prog = _coulomb_keep_mask_kernel(mesh_xy, q0, q1)
-            exe_m = _compiled(mask_prog, (values, mx, my))
+            q0_dev = device_put_process_local_cached(np.int32(q0), NamedSharding(mesh_xy, P()))
+            mask_prog = _coulomb_keep_mask_kernel(mesh_xy, q1 - q0)
+            exe_m = _compiled(mask_prog, (values, q0_dev, mx, my))
             memory = exe_m.memory_analysis()
             _reserve(meta, "coulomb_read_pack", memory.argument_size_in_bytes,
                      memory.output_size_in_bytes + memory.temp_size_in_bytes)
-            v = exe_m(values, mx, my)
+            v = exe_m(values, q0_dev, mx, my)
     else:
         abstract = jax.ShapeDtypeStruct(shape, jnp.complex128,
                                        sharding=NamedSharding(mesh_xy, spec))
@@ -4794,19 +4862,38 @@ def _photon_rows_order(families, mesh_xy, to_packed):
     return jax.jit(unpack_rows, static_argnums=1, out_shardings=face)
 
 
-@lru_cache(maxsize=64)
-def _photon_mirror_mix(families, mesh_xy, inversion, n, keys, block, add):
-    """One unfolded source ``block``'s Lorentz mix into its class ``keys``
-    (``symmetry_maps.mix_lorentz_blocks``) as one cached program: the class's
-    first block forms the totals, each later one is added onto them (``add``,
-    donated), in the class's order."""
-    from symmetry_maps import mix_lorentz_blocks
-    sym, ops = families.plans[0].sym, np.full(int(n), int(inversion), dtype=np.int32)
+@lru_cache(maxsize=16)
+def _photon_mirror_zeros(mesh_xy, shape: tuple[int, int, int], dtype):
+    """Cached zero-array producer for a single photon Lorentz block."""
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+    shape_t = tuple(int(s) for s in shape)
+    return jax.jit(lambda: jnp.zeros(shape_t, dtype=dtype), out_shardings=face)
 
-    def mix(source, *total):
-        mixed = mix_lorentz_blocks({block: source}, sym=sym, sym_idx=ops, mesh_xy=mesh_xy, keys=keys)
-        return tuple(t + m for t, m in zip(total, mixed.values())) if add else tuple(mixed.values())
-    return jax.jit(mix, donate_argnums=tuple(range(1, 1 + len(keys))) if add else ())
+
+@lru_cache(maxsize=16)
+def _photon_mirror_mix(mesh_xy, n_keys: int):
+    """Accumulate one unfolded source block's Lorentz mix into ``n_keys`` class outputs.
+
+    Unified cached program keyed strictly on ``(mesh_xy, n_keys)`` (1 program per class size,
+    shared across all ``(C, D)`` source blocks, ``add=False/True``, ``n``, and ``inversion``):
+    takes traced Lorentz weights ``weights[n_keys]``, traced ``is_add`` flag, and donated
+    accumulator buffers ``*total``.
+    """
+    m = int(n_keys)
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    def mix(source, weights, is_add, *total):
+        w = weights.astype(source.dtype)
+        return tuple(
+            jnp.where(is_add, t + w[k] * source, w[k] * source)
+            for k, t in enumerate(total)
+        )
+
+    return jax.jit(
+        mix,
+        donate_argnums=tuple(range(3, 3 + m)),
+        out_shardings=(face,) * m,
+    )
 
 
 def _minus_q_mirror_photon(families, meta, mesh_xy):
@@ -4818,6 +4905,7 @@ def _minus_q_mirror_photon(families, meta, mesh_xy):
     packed layout (the plans' centroid order).  Every field (χ and dχ/ds)
     given runs as one stack of rows.
     """
+    from common.collectives import device_put_process_local_cached
     from symmetry_maps import bgw_integer_q_to_fractional, unfold_isdf_operator
     from .photon_layout import _empty, _insert, photon_block_view
     plans, layout = tuple(families.plans), families.packed_layout
@@ -4826,10 +4914,17 @@ def _minus_q_mirror_photon(families, meta, mesh_xy):
         return None
     inversion = rows.pop()
     sym = plans[0].sym
+    action = np.asarray(
+        sym.lorentz_action(np.asarray([inversion], dtype=np.int32)), dtype=np.float64,
+    )[0]
+    if action.shape != (4, 4):
+        raise ValueError(f"_minus_q_mirror_photon: expected (4, 4) Lorentz action, got {action.shape}")
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     q_frac = np.asarray(bgw_integer_q_to_fractional(sym.q_irr_kgrid_int, kgrid))
     classes = tuple(tuple((C, D) for C in ((1, 2, 3) if a else (0,))
                           for D in ((1, 2, 3) if b else (0,))) for a in (0, 1) for b in (0, 1))
+    rep0 = NamedSharding(mesh_xy, P())
+    rep1 = NamedSharding(mesh_xy, P(None))
 
     def mirror(fields, q0, q1):
         n = (int(q1) - int(q0)) * len(fields)
@@ -4841,8 +4936,9 @@ def _minus_q_mirror_photon(families, meta, mesh_xy):
         out = _empty(n, layout, mesh_xy, rows.dtype)
         for keys in classes:
             left, right = plans[int(keys[0][0] != 0)], plans[int(keys[0][1] != 0)]
-            total = ()
-            for C, D in keys:
+            mix_fn = _photon_mirror_mix(mesh_xy, len(keys))
+            total = None
+            for idx_k, (C, D) in enumerate(keys):
                 source = unfold_isdf_operator(
                     photon_block_view(rows, layout, C, D, mesh_xy), irr_idx=irr, sym_idx=ops,
                     sym_perm=left.sym_perm, L_table=left.L_table,
@@ -4851,8 +4947,13 @@ def _minus_q_mirror_photon(families, meta, mesh_xy):
                     n_sym_spatial=int(left.n_sym_spatial),
                     axis_local_sym_perm=left.centroid_local_perm,
                     right_axis_local_sym_perm=right.centroid_local_perm)
-                total = _photon_mirror_mix(families, mesh_xy, inversion, n, keys, (C, D),
-                                           bool(total))(source, *total)
+                if total is None:
+                    zfn = _photon_mirror_zeros(mesh_xy, tuple(int(s) for s in source.shape), source.dtype)
+                    total = tuple(zfn() for _ in range(len(keys)))
+                w_np = np.asarray([action[a, C] * action[b, D] for a, b in keys], dtype=np.float64)
+                w_dev = device_put_process_local_cached(w_np, rep1)
+                add_dev = device_put_process_local_cached(np.bool_(idx_k > 0), rep0)
+                total = mix_fn(source, w_dev, add_dev, *total)
                 del source
             for (C, D), block in zip(keys, total):
                 out = _insert(out, block, layout, C, D, mesh_xy)
@@ -4911,7 +5012,7 @@ def _widest(mesh, held):
         yield span, out
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _pad_columns(mesh, ndim, width):
     spec = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x", "y"))
 

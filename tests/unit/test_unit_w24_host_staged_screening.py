@@ -1418,7 +1418,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
         live_free_a = (15 << 30) + (768 << 20)  # 15.75 GiB
         base_a = 4 << 30
         memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
-        monkeypatch.setattr(w_isdf, "dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
+        monkeypatch.setattr("gw.w_dyson.dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
 
         def _room_a(*, bucketed: bool = True):
             room_bucketed_flags.append(bool(bucketed))
@@ -1559,7 +1559,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
         monkeypatch.setattr(distrib_la, "plan", lambda op, m, **kw: _EventCusolverPlan(kw.get("budget_bytes")))
         monkeypatch.setattr(memory, "room", _room_a)
         monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_shared)
-        monkeypatch.setattr(w_isdf, "dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
+        monkeypatch.setattr("gw.w_dyson.dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
         monkeypatch.setattr(jax, "block_until_ready", _spy_block)
         memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
 
@@ -2405,7 +2405,7 @@ def test_w24j_dyson_pinned_burst_flush_guard_p4(monkeypatch):
     meta = NS(n_rmu=n_ext, nk_tot=nq, kgrid=(nq, 1, 1), nspin=1, nspinor=1, nspinor_wfnfile=1)
 
     for label, thresh in (("overlap_small_shard", 512 * 1024 * 1024), ("flush_before_h2d_large_shard", 1)):
-        monkeypatch.setattr(w_isdf, "_PINNED_BURST_FLUSH_BYTES", thresh)
+        monkeypatch.setattr("gw.w_dyson._PINNED_BURST_FLUSH_BYTES", thresh)
         w_isdf._w_solve_cache.clear()
         V_sp = collectives.spill_to_q_host(device_put_process_local(V_np, face), delete=True)
         chi_sp = collectives.spill_to_q_host(device_put_process_local(chi_np, face), delete=True)

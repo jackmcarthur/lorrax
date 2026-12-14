@@ -99,7 +99,7 @@ def test_w28d_1a_dyson_posix_writer_overlaps_pwrite_with_next_q_compute(
         pass
 
     # Force shard_bytes >= _PINNED_BURST_FLUSH_BYTES (matching 80 Ry 60k/86.9k!).
-    monkeypatch.setattr(w_isdf, "_PINNED_BURST_FLUSH_BYTES", 1)
+    monkeypatch.setattr("gw.w_dyson._PINNED_BURST_FLUSH_BYTES", 1)
 
     # Deterministic handshake proving q=0 os.pwrite runs CONCURRENTLY with q=1 H2D & Dyson solve!
     orig_pwrite_exact = restart_bundle._pwrite_exact
@@ -201,7 +201,7 @@ def test_w28d_1b_gpu_d2h_writer_still_flushes_before_h2d_when_large(monkeypatch)
     V_sp = collectives.spill_to_q_host(collectives.device_put_process_local(V_np, face), delete=True)
     chi_sp = collectives.spill_to_q_host(collectives.device_put_process_local(chi_np, face), delete=True)
 
-    monkeypatch.setattr(w_isdf, "_PINNED_BURST_FLUSH_BYTES", 1)
+    monkeypatch.setattr("gw.w_dyson._PINNED_BURST_FLUSH_BYTES", 1)
     events: list[str] = []
 
     class _MockGpuD2hWriter:

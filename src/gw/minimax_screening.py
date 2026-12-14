@@ -905,8 +905,9 @@ def _coarsen_gn_ppm_tail_mask_impl(
     :func:`_coarsen_gn_ppm_extreme_tails` and host-staged
     :func:`_coarsen_gn_ppm_tail_mask`.
     """
-    if tail_divisor < 2:
-        raise ValueError("tail_divisor must be an integer >= 2")
+    if not isinstance(tail_divisor, jax.core.Tracer):
+        if int(tail_divisor) < 2:
+            raise ValueError("tail_divisor must be an integer >= 2")
 
     omega = jnp.asarray(omega_qmunu, dtype=jnp.float64)
     valid = jnp.asarray(valid_qmunu, dtype=bool)
@@ -922,15 +923,18 @@ def _coarsen_gn_ppm_tail_mask_impl(
                 "GN tail policy q_neg_index extent must equal flat q extent; "
                 f"got {q_neg.shape} for shape={omega.shape}.")
         q_partner = lambda mask: jnp.take(mask, q_neg, axis=0)
-    # ``q_star`` is static (a tuple of star sizes) and ``q_partner`` a
-    # static callable, cached per wedge so a later SC map reuses the program.
-    star = (np.ones(omega.shape[0], np.int64) if q_star is None
-            else np.asarray(q_star, np.int64))
-    unit = bool(np.all(star == 1))
-    w3 = jnp.asarray(star, jnp.int64)[:, None, None]
+    # ``q_star`` is passed as a traced int64 weight vector on the JIT wrappers
+    # (one compile across varying star sizes and ``tail_divisor`` values).
+    if q_star is None:
+        w3 = None
+    elif isinstance(q_star, (jax.Array, jax.core.Tracer)):
+        w3 = jnp.asarray(q_star, dtype=jnp.int64)[:, None, None]
+    else:
+        star = np.asarray(q_star, np.int64)
+        w3 = None if bool(np.all(star == 1)) else jnp.asarray(star, jnp.int64)[:, None, None]
 
     def count(mask):
-        return (jnp.sum(mask, dtype=jnp.int64) if unit
+        return (jnp.sum(mask, dtype=jnp.int64) if w3 is None
                 else jnp.sum(jnp.where(mask, w3, 0), dtype=jnp.int64))
 
     # The valid-fit predicate already proves these are finite and positive.
@@ -1018,26 +1022,55 @@ def _coarsen_gn_ppm_tail_mask_impl(
     )
 
 
+def _prepare_tail_traced_args(omega_qmunu, tail_divisor, q_star, xy_mesh):
+    """Validate and place traced ``(tail_divisor, q_star)`` int64 operands for tail coarsening."""
+    td_i = int(tail_divisor)
+    if td_i < 2:
+        raise ValueError("tail_divisor must be an integer >= 2")
+    nq = int(omega_qmunu.shape[0])
+    if xy_mesh is not None:
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        from common.collectives import device_put_process_local_cached
+        rep0 = NamedSharding(xy_mesh, P())
+        td_arr = device_put_process_local_cached(np.int64(td_i), rep0)
+        if isinstance(q_star, jax.Array):
+            star_arr = jnp.asarray(q_star, dtype=jnp.int64)
+        else:
+            star_np = (np.ones((nq,), dtype=np.int64) if q_star is None
+                       else np.asarray(q_star, dtype=np.int64))
+            if star_np.shape != (nq,):
+                raise ValueError(
+                    f"GN tail policy q_star shape {star_np.shape} != ({nq},)."
+                )
+            star_arr = device_put_process_local_cached(star_np, rep0)
+        return td_arr, star_arr
+    td_arr = jnp.asarray(td_i, dtype=jnp.int64)
+    if q_star is None:
+        star_arr = jnp.ones((nq,), dtype=jnp.int64)
+    else:
+        star_arr = jnp.asarray(q_star, dtype=jnp.int64)
+        if star_arr.shape != (nq,):
+            raise ValueError(
+                f"GN tail policy q_star shape {star_arr.shape} != ({nq},)."
+            )
+    return td_arr, star_arr
+
+
 @partial(
     jax.jit,
-    static_argnames=("tail_divisor", "xy_mesh", "q_star", "q_partner"),
+    static_argnames=("xy_mesh", "q_partner"),
 )
-def _coarsen_gn_ppm_tail_mask(
+def _coarsen_gn_ppm_tail_mask_jit(
     omega_qmunu,
     valid_qmunu,
     q_neg_index,
     fallback_omega,
+    tail_divisor,
+    q_star,
     *,
-    tail_divisor: int = GN_PPM_EXTREME_TAIL_DIVISOR,
     xy_mesh=None,
-    q_star=None,
     q_partner=None,
 ):
-    """Compute the orbit-closed extreme-tail mask and anchor without ``Wc0`` or ``B``.
-
-    Returns ``(tail_mask, anchor, n_low, n_high, omega_min_after, omega_max_after)``.
-    Peak GPU residency is ``0.75 * QM`` (``Omega`` + ``valid`` + bool masks).
-    """
     (tail, _anchor_raw, anchor_reported,
      n_low, n_high, omega_min_after, omega_max_after, _omega_out) = (
         _coarsen_gn_ppm_tail_mask_impl(
@@ -1054,11 +1087,71 @@ def _coarsen_gn_ppm_tail_mask(
     )
 
 
+def _coarsen_gn_ppm_tail_mask(
+    omega_qmunu,
+    valid_qmunu,
+    q_neg_index,
+    fallback_omega,
+    *,
+    tail_divisor: int = GN_PPM_EXTREME_TAIL_DIVISOR,
+    xy_mesh=None,
+    q_star=None,
+    q_partner=None,
+):
+    """Compute the orbit-closed extreme-tail mask and anchor without ``Wc0`` or ``B``.
+
+    Returns ``(tail_mask, anchor, n_low, n_high, omega_min_after, omega_max_after)``.
+    Peak GPU residency is ``0.75 * QM`` (``Omega`` + ``valid`` + bool masks).
+    Passes ``tail_divisor`` and ``q_star`` as traced ``int64`` operands (1 compile).
+    """
+    td_arr, star_arr = _prepare_tail_traced_args(omega_qmunu, tail_divisor, q_star, xy_mesh)
+    return _coarsen_gn_ppm_tail_mask_jit(
+        omega_qmunu, valid_qmunu, q_neg_index, fallback_omega, td_arr, star_arr,
+        xy_mesh=xy_mesh, q_partner=q_partner,
+    )
+
+
 @partial(
     jax.jit,
-    static_argnames=("tail_divisor", "xy_mesh", "q_star", "q_partner"),
+    static_argnames=("xy_mesh", "q_partner"),
     donate_argnums=(0, 1),
 )
+def _coarsen_gn_ppm_extreme_tails_jit(
+    omega_qmunu,
+    B_qmunu,
+    valid_qmunu,
+    Wc0_qmunu,
+    q_neg_index,
+    fallback_omega,
+    tail_divisor,
+    q_star,
+    *,
+    xy_mesh=None,
+    q_partner=None,
+):
+    B = jnp.asarray(B_qmunu, dtype=jnp.complex128)
+    Wc0 = jnp.asarray(Wc0_qmunu, dtype=jnp.complex128)
+    (tail, anchor_raw, anchor_reported,
+     n_low, n_high, omega_min_after, omega_max_after, omega_out) = (
+        _coarsen_gn_ppm_tail_mask_impl(
+            omega_qmunu, valid_qmunu, q_neg_index, fallback_omega,
+            tail_divisor=tail_divisor, xy_mesh=xy_mesh,
+            q_star=q_star, q_partner=q_partner,
+        )
+    )
+    B_out = jnp.where(
+        tail,
+        -0.5 * Wc0 * anchor_raw.astype(jnp.complex128),
+        B,
+    )
+    return (
+        omega_out, B_out,
+        n_low, n_high,
+        omega_min_after, omega_max_after,
+        anchor_reported,
+    )
+
+
 def _coarsen_gn_ppm_extreme_tails(
     omega_qmunu,
     B_qmunu,
@@ -1105,27 +1198,13 @@ def _coarsen_gn_ppm_extreme_tails(
     of the existing fit; the high-frequency moment and strict BGW finite-pole
     parity are not.  The box planner remains downstream and partitions this
     reduced support; this policy does not replace it.
+
+    Passes ``tail_divisor`` and ``q_star`` as traced ``int64`` operands (1 compile).
     """
-    B = jnp.asarray(B_qmunu, dtype=jnp.complex128)
-    Wc0 = jnp.asarray(Wc0_qmunu, dtype=jnp.complex128)
-    (tail, anchor_raw, anchor_reported,
-     n_low, n_high, omega_min_after, omega_max_after, omega_out) = (
-        _coarsen_gn_ppm_tail_mask_impl(
-            omega_qmunu, valid_qmunu, q_neg_index, fallback_omega,
-            tail_divisor=tail_divisor, xy_mesh=xy_mesh,
-            q_star=q_star, q_partner=q_partner,
-        )
-    )
-    B_out = jnp.where(
-        tail,
-        -0.5 * Wc0 * anchor_raw.astype(jnp.complex128),
-        B,
-    )
-    return (
-        omega_out, B_out,
-        n_low, n_high,
-        omega_min_after, omega_max_after,
-        anchor_reported,
+    td_arr, star_arr = _prepare_tail_traced_args(omega_qmunu, tail_divisor, q_star, xy_mesh)
+    return _coarsen_gn_ppm_extreme_tails_jit(
+        omega_qmunu, B_qmunu, valid_qmunu, Wc0_qmunu, q_neg_index, fallback_omega,
+        td_arr, star_arr, xy_mesh=xy_mesh, q_partner=q_partner,
     )
 
 @partial(jax.jit, static_argnums=(4,))
@@ -1365,8 +1444,12 @@ def _gn_ppm_fit_blocks_impl(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
                 jnp.minimum(prev[2], omin), jnp.maximum(prev[3], omax),
                 jnp.minimum(prev[4], rmin)), None
 
-    result, _ = jax.lax.scan(step, (*fields, *scalars),
-                             jnp.arange(-(-nq // qb), dtype=jnp.int32), unroll=1)
+    result, _ = jax.lax.scan(
+        step,
+        (*fields, *scalars),
+        jax.lax.optimization_barrier(jnp.arange(-(-nq // qb), dtype=jnp.int32)),
+        unroll=1,
+    )
     return result
 
 

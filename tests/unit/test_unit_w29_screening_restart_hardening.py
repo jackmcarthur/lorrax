@@ -1124,7 +1124,7 @@ def test_w29_p0_8_dyson_sym_1q_and_sweep_leak_and_sync_safety(monkeypatch):
     dc_1 = collectives.device_put_process_local(chi_np[:1], sh)
     with monkeypatch.context() as mp:
         mp.setattr(
-            w_isdf, "_sym_dyson_slope_1q_program",
+            "gw.w_dyson._sym_dyson_slope_1q_program",
             lambda *a, **k: (lambda *aa: (_ for _ in ()).throw(RuntimeError("slope boom"))),
         )
         with pytest.raises(RuntimeError, match="slope boom"):
@@ -1148,7 +1148,7 @@ def test_w29_p0_8_dyson_sym_1q_and_sweep_leak_and_sync_safety(monkeypatch):
         return res
 
     with monkeypatch.context() as mp:
-        mp.setattr(w_isdf, "dyson_sym_1q_donated", _track_donated)
+        mp.setattr("gw.w_dyson.dyson_sym_1q_donated", _track_donated)
 
         def _chi_fail_pos1(pos, _q):
             if pos == 1:
@@ -1184,7 +1184,7 @@ def test_w29_p0_8_dyson_sym_1q_and_sweep_leak_and_sync_safety(monkeypatch):
             return jnp.linalg.solve(A, B)
 
     with monkeypatch.context() as mp:
-        mp.setattr(w_isdf, "_post_cusolvermp_lu_chunk_room", lambda *a, **k: True)
+        mp.setattr("gw.w_dyson._post_cusolvermp_lu_chunk_room", lambda *a, **k: True)
         mp.setattr(jax, "block_until_ready", _spy_bur)
         import distrib_la
         mp.setattr(distrib_la, "plan", lambda *a, **k: _FakePlan())

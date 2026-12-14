@@ -218,7 +218,7 @@ def test_w24l_unified_1q_dyson_v_flat_and_v_slice_fn_and_cleanup(monkeypatch, so
         route_calls.append(1)
         return orig_route_plan(*args, **kwargs)
 
-    monkeypatch.setattr(w_isdf, "_dyson_route_plan", _spy_route_plan)
+    monkeypatch.setattr("gw.w_dyson._dyson_route_plan", _spy_route_plan)
 
     captured: list[tuple[str, dict]] = []
 
@@ -353,10 +353,10 @@ def test_w24l_screening_host_staging_plan_for_run_allocator_room_parity(monkeypa
         return orig_rm(*args, **kwargs)
 
     monkeypatch.setattr("distrib_la.mesh_platform", lambda _m: "CUDA")
-    monkeypatch.setattr(w_isdf, "dyson_q_chunk", _spy_qc)
-    monkeypatch.setattr(w_isdf, "dyson_room", _spy_rm)
-    monkeypatch.setattr(w_isdf, "dyson_contexts", lambda _p="CUDA": _mem.Term(fixed=0.0))
-    monkeypatch.setattr(w_isdf, "dyson_lu_workspace", lambda *a, **k: _mem.Term(fixed=0.0))
+    monkeypatch.setattr("gw.w_dyson.dyson_q_chunk", _spy_qc)
+    monkeypatch.setattr("gw.w_dyson.dyson_room", _spy_rm)
+    monkeypatch.setattr("gw.w_dyson.dyson_contexts", lambda _p="CUDA": _mem.Term(fixed=0.0))
+    monkeypatch.setattr("gw.w_dyson.dyson_lu_workspace", lambda *a, **k: _mem.Term(fixed=0.0))
     monkeypatch.setattr(screening, "_wfns_face_bytes_per_rank", lambda *a, **k: F_bytes)
     monkeypatch.setattr(_mem, "run", lambda: {"second_context": 0.0})
 

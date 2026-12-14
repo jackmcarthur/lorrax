@@ -612,7 +612,7 @@ def test_dyson_q_chunk_room_prices_and_resolve_consistency_mos2_8x8(mesh2x2, mon
     try:
         memory.set_budget(66.23e9, limit_bytes=75e9, linalg="distributed", second_context=1.5e9)
         monkeypatch.setattr(memory, "room", _counting_room)
-        monkeypatch.setattr(w_isdf, "_get_w_solve_fn", _spy_get_w)
+        monkeypatch.setattr("gw.w_dyson._get_w_solve_fn", _spy_get_w)
         meta = SimpleNamespace(nk_tot=5, n_rmu=16, nspin=1, nspinor_wfnfile=1)
 
         route, room_exp, qc_exp = w_isdf._dyson_route_plan("distributed", 16, 5, mesh2x2)
