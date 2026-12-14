@@ -323,6 +323,19 @@ def _zeta_fit_provenance(*, wfn, meta, cfg, band_range_left, band_range_right,
 		wfn_bytes = int(os.path.getsize(wfn_path)) if wfn_path else -1
 	except OSError:
 		wfn_bytes = -1
+	_wfn_fp = None
+	try:
+		from common.parallel_transport import wfn_fingerprint as _wfn_fp_fn
+		_wfn_fp = str(_wfn_fp_fn(wfn))
+	except Exception:
+		_wfn_fp = None
+	_kgrid_val = getattr(meta, "kgrid", None)
+	if _kgrid_val is None:
+		_kgrid_val = getattr(wfn, "kgrid", None)
+	_kgrid_list = (
+		[int(x) for x in np.asarray(_kgrid_val).reshape(3)]
+		if _kgrid_val is not None else None
+	)
 	bn = None
 	if band_norms is not None:
 		arr = np.asarray(band_norms, dtype=np.float64)
@@ -412,6 +425,10 @@ def _zeta_fit_provenance(*, wfn, meta, cfg, band_range_left, band_range_right,
 		'wfn_file':             os.path.realpath(wfn_path) if wfn_path else '',
 		'wfn_bytes':            wfn_bytes,
 	}
+	if _kgrid_list is not None:
+		prov['kgrid'] = _kgrid_list
+	if _wfn_fp:
+		prov['wfn_fingerprint'] = _wfn_fp
 	# Every bispinor zeta names its carrier (common.four_current_model), so a
 	# zeta fit on another carrier -- the normalized RKB lift before
 	# 2026-11-11 -- refits.
@@ -451,37 +468,34 @@ def _wfn_path_identity(path):
 	return real, int(st.st_size), int(st.st_mtime_ns)
 
 
-def _same_wfn_file(old_path, new_path, *, old_bytes=None, new_bytes=None):
+def _same_wfn_file(
+	old_path,
+	new_path,
+	*,
+	old_bytes=None,
+	new_bytes=None,
+	old_fingerprint=None,
+	new_fingerprint=None,
+):
 	"""Do two recorded ``wfn_file`` spellings name the SAME WFN.h5?
 
 	Returns ``(verdict, why)``; ``why`` is a sentence naming BOTH paths,
 	because the only useful thing to say about a refusal here is which
 	two files the run thinks it is choosing between.
 
-	A path string is not an identity.  The fleet stages each leg's inputs
-	behind its own directory or symlink, so one WFN.h5 arrives spelled a
-	different way on every launch; comparing the strings charged a full
-	ζ re-fit (16.81 GiB on the production deck) for a rename, on runs
-	where every spelling resolved to the same bytes.  Identity is
-	therefore taken in two steps, cheapest first:
-
-	1. **Resolved name.**  ``os.path.realpath`` collapses symlinks and
-	   ``..`` segments, which is every case the staging layout produces.
-	2. **Same inode.**  Two spellings can survive step 1 and still be one
-	   file — a bind mount, a hard link, two mount points onto the same
-	   backing store.  ``os.path.samefile`` (device + inode) settles
-	   those, and costs one ``stat`` each.
-
-	Then the CONTENT stamp, which answers the different question: the
-	name may be stable while the bytes behind it are not.  ``wfn_bytes``
-	(the size recorded at fit time, passed in here) is compared against
-	the size this run recorded for its own input, and the resolved file's
-	size and mtime go into the refusal message so a real replacement is
-	legible rather than mysterious.  The bound is the same one
-	:func:`_zeta_fit_provenance` already declares: a same-size,
-	same-path replacement is not caught, and a spurious multi-hour refit
-	was judged the worse outcome than that contrived case.
+	Content identity (`wfn_fingerprint`) takes precedence over path/size
+	heuristics whenever both sides carry a fingerprint, catching in-place
+	same-size replacements AND accepting moved/copied identical WFN files.
 	"""
+	if old_fingerprint and new_fingerprint:
+		if str(old_fingerprint) != str(new_fingerprint):
+			return False, (
+				f"WFN content fingerprints differ: on-disk stamp "
+				f"wfn_fingerprint={str(old_fingerprint)!r} ({old_path!r}) vs "
+				f"this run wfn_fingerprint={str(new_fingerprint)!r} ({new_path!r})")
+		return True, (
+			f"WFN content fingerprints match ({str(new_fingerprint)[:16]}...) "
+			f"across {old_path!r} and {new_path!r}")
 	if not old_path or not new_path:
 		return False, ("one of the two stamps records no WFN path at all "
 		               f"(on-disk stamp {old_path!r}, this run {new_path!r})")
@@ -625,11 +639,19 @@ def _zeta_reuse_ok(zeta_h5_path, provenance_json, centroid_fft_idx,
 			# ever removes a difference that was never real.  Done BEFORE the
 			# legacy-key exception so that a stamp which both predates a key
 			# AND was written under a different spelling still reuses.
+			if 'wfn_fingerprint' in diff:
+				log.info(
+					f"    [zeta reuse] {zeta_h5_path} was fit from a DIFFERENT WFN "
+					f"(wfn_fingerprint on-disk={old.get('wfn_fingerprint')!r} vs "
+					f"now={new.get('wfn_fingerprint')!r}) — refitting.")
+				return False
 			if 'wfn_file' in diff:
 				_same, _why = _same_wfn_file(
 					old.get('wfn_file'), new.get('wfn_file'),
 					old_bytes=old.get('wfn_bytes'),
-					new_bytes=new.get('wfn_bytes'))
+					new_bytes=new.get('wfn_bytes'),
+					old_fingerprint=old.get('wfn_fingerprint'),
+					new_fingerprint=new.get('wfn_fingerprint'))
 				if _same:
 					log.info(f"    [zeta reuse] {zeta_h5_path}: the WFN path "
 					         f"differs only in SPELLING — {_why}; not a "
@@ -1724,10 +1746,12 @@ def _plan_route_g_for_channel(
 	# source='host'. Promote to Z-before-B ('host_passes') via the shared
 	# predicate so planner (common.memory_plan) and runtime agree 100%.
 	from common.collectives import tier_pin_policy as _tier_pin_pol
+	from distrib_la import mesh_platform as _mesh_platform
 	from gw.gflat_memory_model import should_promote_host_to_host_passes as _should_promote_hp
 	_p_tot = max(1, p_x * p_y)
-	_is_cpu_m = all(getattr(d, 'platform', 'cpu') == 'cpu' for d in mesh_xy.local_devices)
-	_is_cuda_m = any(str(getattr(d, 'platform', 'cpu')).lower() == 'cuda' for d in mesh_xy.local_devices)
+	_plat_m = _mesh_platform(mesh_xy)
+	_is_cpu_m = (_plat_m == 'cpu')
+	_is_cuda_m = (_plat_m == 'CUDA')
 	_m_bytes_z = 16.0 * float(mu) * float(mu) / float(_p_tot)
 	_ctx1_pend = 0.0
 	if _is_cuda_m and _p_tot > 1:
@@ -3087,7 +3111,7 @@ def _host_spill_per_parent_finite_stats(values) -> np.ndarray:
         ), axis=0)
 
     from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers, all_gather_processes
+    from common.collectives import _host_copy_workers, all_gather_processes, is_disk_spill
 
     nq = int(values.shape[0])
     n_bad_loc = np.zeros((nq,), dtype=np.float64)
@@ -3095,46 +3119,64 @@ def _host_spill_per_parent_finite_stats(values) -> np.ndarray:
     max_abs_loc = np.zeros((nq,), dtype=np.float64)
     n_workers = _host_copy_workers()
 
-    tasks: list[tuple[int, np.ndarray]] = []
-    total_bytes = 0
-    for q in range(nq):
-        slot = values.q_shards[q]
-        if slot is None:
-            continue
-        for buf in slot.values():
-            arr = np.asarray(buf)
-            if not arr.size:
+    if is_disk_spill(values):
+        values.flush(agree=True)
+        for q in range(nq):
+            if q + 1 < nq:
+                values.prefetch(q + 1)
+            slot = values.get_slot_host(q, agree=True)
+            if not slot:
                 continue
-            total_bytes += int(arr.nbytes)
-            if n_workers > 1 and arr.nbytes >= (4 << 20):
-                if arr.ndim >= 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
-                    n_rows = int(arr.shape[1])
-                    n_chunks = min(n_workers, n_rows)
-                    step = (n_rows + n_chunks - 1) // n_chunks
-                    for r0 in range(0, n_rows, step):
-                        tasks.append((q, arr[:, r0:min(n_rows, r0 + step)]))
-                elif arr.ndim >= 1 and arr.shape[0] > 1:
-                    n_rows = int(arr.shape[0])
-                    n_chunks = min(n_workers, n_rows)
-                    step = (n_rows + n_chunks - 1) // n_chunks
-                    for r0 in range(0, n_rows, step):
-                        tasks.append((q, arr[r0:min(n_rows, r0 + step)]))
+            for buf in slot.values():
+                arr = np.asarray(buf)
+                if not arr.size:
+                    continue
+                nb_i, nn_i, m_val = _finite_max_abs_slice(arr)
+                n_bad_loc[q] += float(nb_i)
+                n_nan_loc[q] += float(nn_i)
+                if m_val > max_abs_loc[q]:
+                    max_abs_loc[q] = m_val
+    else:
+        tasks: list[tuple[int, np.ndarray]] = []
+        total_bytes = 0
+        for q in range(nq):
+            slot = values.q_shards[q]
+            if slot is None:
+                continue
+            for buf in slot.values():
+                arr = np.asarray(buf)
+                if not arr.size:
+                    continue
+                total_bytes += int(arr.nbytes)
+                if n_workers > 1 and arr.nbytes >= (4 << 20):
+                    if arr.ndim >= 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
+                        n_rows = int(arr.shape[1])
+                        n_chunks = min(n_workers, n_rows)
+                        step = (n_rows + n_chunks - 1) // n_chunks
+                        for r0 in range(0, n_rows, step):
+                            tasks.append((q, arr[:, r0:min(n_rows, r0 + step)]))
+                    elif arr.ndim >= 1 and arr.shape[0] > 1:
+                        n_rows = int(arr.shape[0])
+                        n_chunks = min(n_workers, n_rows)
+                        step = (n_rows + n_chunks - 1) // n_chunks
+                        for r0 in range(0, n_rows, step):
+                            tasks.append((q, arr[r0:min(n_rows, r0 + step)]))
+                    else:
+                        tasks.append((q, arr))
                 else:
                     tasks.append((q, arr))
-            else:
-                tasks.append((q, arr))
 
-    if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
-        with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
-            results = list(pool.map(_finite_max_abs_slice, (v for _, v in tasks)))
-    else:
-        results = [_finite_max_abs_slice(v) for _, v in tasks]
+        if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
+            with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
+                results = list(pool.map(_finite_max_abs_slice, (v for _, v in tasks)))
+        else:
+            results = [_finite_max_abs_slice(v) for _, v in tasks]
 
-    for (q, _), (nb_i, nn_i, m_val) in zip(tasks, results):
-        n_bad_loc[q] += float(nb_i)
-        n_nan_loc[q] += float(nn_i)
-        if m_val > max_abs_loc[q]:
-            max_abs_loc[q] = m_val
+        for (q, _), (nb_i, nn_i, m_val) in zip(tasks, results):
+            n_bad_loc[q] += float(nb_i)
+            n_nan_loc[q] += float(nn_i)
+            if m_val > max_abs_loc[q]:
+                max_abs_loc[q] = m_val
 
     gathered = np.asarray(
         all_gather_processes(np.stack((n_bad_loc, n_nan_loc, max_abs_loc), axis=0)),
@@ -3184,7 +3226,7 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
     Streams 16 MiB row strips across worker threads (zero full-shard temp allocs).
     """
     from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers, all_gather_processes
+    from common.collectives import _host_copy_workers, all_gather_processes, is_disk_spill
     from symmetry_maps import q_negation_index
 
     neg = np.asarray(q_negation_index(tuple(int(v) for v in kgrid)), dtype=np.int64)
@@ -3192,63 +3234,93 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
     n_workers = _host_copy_workers()
     strip_bytes = 16 << 20
 
-    tasks: list[tuple[np.ndarray, np.ndarray | None, bool]] = []
-    total_bytes = 0
-    for q in range(nq):
-        slot_q = values.q_shards[q]
-        if slot_q is None:
-            continue
-        qn = int(neg[q])
-        slot_n = values.q_shards[qn]
-        for dev, buf_q in slot_q.items():
-            arr_q = np.asarray(buf_q)
-            if not arr_q.size:
-                continue
-            total_bytes += int(arr_q.nbytes)
-            is_self = (q == qn)
-            arr_n = (
-                np.asarray(slot_n[dev])
-                if (not is_self and q < qn and slot_n is not None and dev in slot_n)
-                else None
-            )
-            if arr_q.ndim >= 2 and arr_q.shape[0] == 1 and arr_q.shape[1] > 1:
-                n_rows = int(arr_q.shape[1])
-                row_bytes = max(1, int(arr_q.nbytes) // n_rows)
-                step = max(1, strip_bytes // row_bytes)
-                for r0 in range(0, n_rows, step):
-                    r1 = min(n_rows, r0 + step)
-                    tasks.append((
-                        arr_q[:, r0:r1],
-                        None if arr_n is None else arr_n[:, r0:r1],
-                        is_self,
-                    ))
-            elif arr_q.ndim >= 1 and arr_q.shape[0] > 1:
-                n_rows = int(arr_q.shape[0])
-                row_bytes = max(1, int(arr_q.nbytes) // n_rows)
-                step = max(1, strip_bytes // row_bytes)
-                for r0 in range(0, n_rows, step):
-                    r1 = min(n_rows, r0 + step)
-                    tasks.append((
-                        arr_q[r0:r1],
-                        None if arr_n is None else arr_n[r0:r1],
-                        is_self,
-                    ))
-            else:
-                tasks.append((arr_q, arr_n, is_self))
-
-    if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
-        with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
-            results = list(pool.map(lambda t: _reciprocity_strip_stats(*t), tasks))
-    else:
-        results = [_reciprocity_strip_stats(*t) for t in tasks]
-
     dev_loc = 0.0
     scale_loc = 0.0
-    for d_val, s_val in results:
-        if d_val > dev_loc:
-            dev_loc = d_val
-        if s_val > scale_loc:
-            scale_loc = s_val
+    if is_disk_spill(values):
+        values.flush(agree=True)
+        for q in range(nq):
+            qn = int(neg[q])
+            if q > qn:
+                continue
+            slot_q = values.get_slot_host(q, agree=True)
+            if not slot_q:
+                continue
+            is_self = (q == qn)
+            slot_n = None if is_self else values.get_slot_host(qn, agree=True)
+            for dev, buf_q in slot_q.items():
+                arr_q = np.asarray(buf_q)
+                if not arr_q.size:
+                    continue
+                arr_n = (
+                    np.asarray(slot_n[dev])
+                    if (not is_self and slot_n is not None and dev in slot_n)
+                    else None
+                )
+                d_val, s_val = _reciprocity_strip_stats(arr_q, arr_n, is_self)
+                if d_val > dev_loc:
+                    dev_loc = d_val
+                if s_val > scale_loc:
+                    scale_loc = s_val
+                if arr_n is not None and arr_n.size:
+                    _, s_n = _reciprocity_strip_stats(arr_n, None, False)
+                    if s_n > scale_loc:
+                        scale_loc = s_n
+    else:
+        tasks: list[tuple[np.ndarray, np.ndarray | None, bool]] = []
+        total_bytes = 0
+        for q in range(nq):
+            slot_q = values.q_shards[q]
+            if slot_q is None:
+                continue
+            qn = int(neg[q])
+            slot_n = values.q_shards[qn]
+            for dev, buf_q in slot_q.items():
+                arr_q = np.asarray(buf_q)
+                if not arr_q.size:
+                    continue
+                total_bytes += int(arr_q.nbytes)
+                is_self = (q == qn)
+                arr_n = (
+                    np.asarray(slot_n[dev])
+                    if (not is_self and q < qn and slot_n is not None and dev in slot_n)
+                    else None
+                )
+                if arr_q.ndim >= 2 and arr_q.shape[0] == 1 and arr_q.shape[1] > 1:
+                    n_rows = int(arr_q.shape[1])
+                    row_bytes = max(1, int(arr_q.nbytes) // n_rows)
+                    step = max(1, strip_bytes // row_bytes)
+                    for r0 in range(0, n_rows, step):
+                        r1 = min(n_rows, r0 + step)
+                        tasks.append((
+                            arr_q[:, r0:r1],
+                            None if arr_n is None else arr_n[:, r0:r1],
+                            is_self,
+                        ))
+                elif arr_q.ndim >= 1 and arr_q.shape[0] > 1:
+                    n_rows = int(arr_q.shape[0])
+                    row_bytes = max(1, int(arr_q.nbytes) // n_rows)
+                    step = max(1, strip_bytes // row_bytes)
+                    for r0 in range(0, n_rows, step):
+                        r1 = min(n_rows, r0 + step)
+                        tasks.append((
+                            arr_q[r0:r1],
+                            None if arr_n is None else arr_n[r0:r1],
+                            is_self,
+                        ))
+                else:
+                    tasks.append((arr_q, arr_n, is_self))
+
+        if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
+            with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
+                results = list(pool.map(lambda t: _reciprocity_strip_stats(*t), tasks))
+        else:
+            results = [_reciprocity_strip_stats(*t) for t in tasks]
+
+        for d_val, s_val in results:
+            if d_val > dev_loc:
+                dev_loc = d_val
+            if s_val > scale_loc:
+                scale_loc = s_val
 
     gathered = np.asarray(
         all_gather_processes(np.asarray([dev_loc, scale_loc], dtype=np.float64)),
@@ -5328,6 +5400,40 @@ def _write_fresh_restart(
             transverse_wfn_data["meta"].mu_basis.lattice,
             meta.fft_grid)
     _t_open0 = time.perf_counter()
+    from file_io.tagged_arrays import build_artifact_identity as _build_art_id
+    _zeta_edge_w = resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None))
+    _art_id_extras = {
+        "wfn": {
+            "kgrid": tuple(int(v) for v in meta.kgrid),
+            "nspinor": int(meta.nspinor),
+            "bispinor": bool(cfg.bispinor),
+        },
+        "basis": {
+            "n_rmu_charge": int(meta.n_rmu),
+            "centroids_charge_md5": file_attrs["centroids_charge_md5"],
+            "n_rmu_transverse": (
+                int(transverse_wfn_data["meta"].n_rmu)
+                if transverse_wfn_data is not None else None
+            ),
+            "centroids_transverse_md5": file_attrs.get("centroids_transverse_md5", ""),
+            "charge_representation": file_attrs["charge_representation"],
+            "zeta_nband": (int(_zeta_edge_w) if _zeta_edge_w is not None else None),
+        },
+        "window": {
+            "b0": int(band_slices.b0),
+            "b1": int(band_slices.b1),
+            "b2": int(band_slices.b2),
+            "b3": int(band_slices.b3),
+            "b4": int(getattr(band_slices, "b4_logical", band_slices.b4)),
+            "b4_chi": int(getattr(band_slices, "b4_chi", band_slices.b4)),
+            "b4_sigma": int(getattr(band_slices, "b4_sigma", band_slices.b4)),
+        },
+    }
+    _restart_art_id = _build_art_id(
+        wfn=wfn, cfg=cfg, meta=meta,
+        sections=("wfn", "basis", "coulomb", "window"),
+        extras=_art_id_extras,
+    )
     session = open_restart_bundle_v3_session(
         tensors_filename,
         n_rmu_logical=int(meta.n_rmu),
@@ -5357,11 +5463,12 @@ def _write_fresh_restart(
         band_slices=band_slices,
         zeta_fit_windows=zeta_fit_band_ranges(
             band_slices,
-            resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None)),
+            _zeta_edge_w,
             log=lambda _message: None),
         qirr=_qirr,
         file_attrs=file_attrs,
         bare_lr_channels=_bare_lr,
+        artifact_identity=_restart_art_id,
     )
     if session is not None:
         session._open_started_at = _t_open0
@@ -5521,9 +5628,208 @@ def _prepare_fresh_isdf(
     log.debug("  Chunked ISDF path complete")
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
+def _expected_charge_zeta_identity_for_restart(
+    *, wfn, sym, meta, cfg, band_slices, mesh_xy, basis_wfn_fingerprint_binding=None,
+) -> dict:
+    """Compute the live expected ``charge_zeta_identity`` receipt from running inputs.
+
+    NEVER copies from disk — closes the P0-2 double-blind disk-passthrough loophole.
+    """
+    zeta_edge = resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None))
+    band_range_left, band_range_right = zeta_fit_band_ranges(
+        band_slices, zeta_edge, log=lambda _msg: None)
+    logical_band_stop = (
+        int(zeta_edge) if zeta_edge is not None
+        else int(getattr(meta, "b_id_4_user", 0) or band_slices.b4))
+    ecutrho = float(wfn.ecutrho)
+    zeta_vcoul_cutoff = (
+        float(wfn.ecutwfc) if cfg.head.bare_coulomb_cutoff is None
+        else float(cfg.head.bare_coulomb_cutoff))
+    zeta_cutoff = (
+        float(wfn.ecutwfc) if cfg.head.zeta_cutoff is None
+        else float(cfg.head.zeta_cutoff))
+    if zeta_vcoul_cutoff > ecutrho + 1e-9 or zeta_cutoff > ecutrho + 1e-9:
+        raise ValueError(
+            f"GATE restart_zeta_cutoff: cutoff exceeds ecutrho={ecutrho} Ry "
+            f"(zeta_cutoff={zeta_cutoff}, bare_coulomb_cutoff={zeta_vcoul_cutoff}).")
+    transverse_identity = None
+    if bool(cfg.bispinor):
+        if not getattr(cfg.paths, "centroids_file_current", None):
+            raise ValueError(
+                "bispinor restart requires centroids_file_current in the input deck.")
+        from file_io.centroids import load_centroids as _load_cent_r
+        from common.centroid_basis import PackedCentroidBasis
+        _, cent_T_np, n_rmu_T = _load_cent_r(
+            cfg.paths.centroids_file_current, meta.fft_grid)
+        basis_T_chk = PackedCentroidBasis.build(
+            np.asarray(cent_T_np, dtype=np.int32), sym, meta.fft_grid, mesh_xy)
+        transverse_identity = {
+            "n_rmu": int(n_rmu_T),
+            "centroids_md5": _centroid_table_md5(
+                cent_T_np, basis_T_chk.lattice, meta.fft_grid),
+            "solver_kind": "lu",
+        }
+    representation = resolve_four_current_representation(
+        cfg.bispinor, cfg.bispinor_gw)
+    prov_live = _zeta_fit_provenance(
+        wfn=wfn, meta=meta, cfg=cfg,
+        band_range_left=band_range_left,
+        band_range_right=band_range_right,
+        logical_band_stop=logical_band_stop,
+        zeta_cutoff=zeta_cutoff,
+        zeta_vcoul_cutoff=zeta_vcoul_cutoff,
+        write_ibz_only=True,
+        band_norms=getattr(wfn, "band_norms", None),
+        carrier_bispinor=bool(int(meta.nspinor) == 4),
+        carrier_lift=representation.charge_lift,
+        vertex_mu_L=0,
+        transverse_identity=transverse_identity,
+    )
+    return charge_zeta_identity(
+        prov_live, wfn=wfn, wfn_fingerprint_binding=basis_wfn_fingerprint_binding)
+
+
+def _enforce_restart_provenance(
+    rs,
+    *,
+    cfg,
+    meta,
+    wfn,
+    sym,
+    band_slices,
+    centroid_indices,
+    mesh_xy,
+    tensors_filename,
+    basis_wfn_fingerprint_binding=None,
+) -> dict | None:
+    """Fail-closed provenance gate for GW ``restart = true`` (P0-1, P0-2, P0-14)."""
+    from file_io.tagged_arrays import (
+        allow_legacy_unstamped,
+        build_artifact_identity,
+        compare_coulomb_policy,
+        coulomb_policy_from_config,
+        verify_artifact_identity,
+    )
+
+    legacy_ok = allow_legacy_unstamped(cfg)
+    want_kg = tuple(int(v) for v in meta.kgrid)
+    stored_kg = getattr(rs, "kgrid", None)
+    if stored_kg is not None and tuple(int(v) for v in stored_kg) != want_kg:
+        raise ValueError(
+            f"GATE restart_kgrid_mismatch: {tensors_filename} has "
+            f"kgrid={tuple(int(v) for v in stored_kg)} != running {want_kg}; "
+            "regenerate with restart = false.")
+    stored_ns = getattr(rs, "nspinor", None)
+    if stored_ns is not None and int(stored_ns) != int(meta.nspinor):
+        raise ValueError(
+            f"GATE restart_nspinor_mismatch: {tensors_filename} has "
+            f"nspinor={int(stored_ns)} != running {int(meta.nspinor)}; "
+            "regenerate with restart = false.")
+
+    # 1. Unified ArtifactIdentity verification when stamped.
+    stored_art = getattr(rs, "artifact_identity", None)
+    if stored_art is not None:
+        _zeta_edge_r = resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None))
+        _cent_c_md5 = _centroid_table_md5(
+            centroid_indices, meta.mu_basis.lattice, meta.fft_grid)
+        _charge_rep = resolve_four_current_representation(
+            cfg.bispinor, cfg.bispinor_gw).charge_representation
+        _art_extras = {
+            "wfn": {
+                "kgrid": want_kg,
+                "nspinor": int(meta.nspinor),
+                "bispinor": bool(cfg.bispinor),
+            },
+            "basis": {
+                "n_rmu_charge": int(meta.n_rmu),
+                "centroids_charge_md5": _cent_c_md5,
+                "charge_representation": _charge_rep,
+                "zeta_nband": (int(_zeta_edge_r) if _zeta_edge_r is not None else None),
+            },
+            "window": {
+                "b0": int(band_slices.b0),
+                "b1": int(band_slices.b1),
+                "b2": int(band_slices.b2),
+                "b3": int(band_slices.b3),
+                "b4": int(getattr(band_slices, "b4_logical", band_slices.b4)),
+                "b4_chi": int(getattr(band_slices, "b4_chi", band_slices.b4)),
+                "b4_sigma": int(getattr(band_slices, "b4_sigma", band_slices.b4)),
+            },
+        }
+        expected_art = build_artifact_identity(
+            wfn=wfn, cfg=cfg, meta=meta,
+            sections=("wfn", "basis", "coulomb", "window"),
+            extras=_art_extras,
+        )
+        verify_artifact_identity(
+            stored_art,
+            expected_art,
+            required_sections=("wfn", "basis", "coulomb", "window"),
+            ignore_keys={
+                "window": ("b3", "b4_sigma"),
+                "basis": ("n_rmu_transverse", "centroids_transverse_md5")
+                if not bool(cfg.bispinor) else (),
+            },
+            allow_legacy=False,
+            gate_name="restart_artifact_identity",
+            artifact_path=str(tensors_filename),
+        )
+
+    # 2. Mandatory Coulomb policy gate (replaces silent log.debug — closes P0-1).
+    running_policy = coulomb_policy_from_config(cfg, meta)
+    stamped_policy = getattr(rs, "coulomb_policy", None)
+    if stamped_policy is None:
+        if stored_art is None and not legacy_ok:
+            raise ValueError(
+                f"GATE restart_coulomb_policy: {tensors_filename} carries no "
+                "coulomb_policy or artifact_identity_json stamp; regenerate with "
+                "restart = false (or opt in via LORRAX_ALLOW_LEGACY_UNSTAMPED=1).")
+    else:
+        diffs = compare_coulomb_policy(stamped_policy, running_policy)
+        if legacy_ok:
+            # Under explicit legacy opt-in, tolerate keys absent from v1 stamps
+            # while STILL refusing every stamped key that disagrees (e.g. sys_dim).
+            diffs = [d for d in diffs if d[1] != "<absent>"]
+        else:
+            # v1 stamps wrote `bgw_vcoul_file` (path) instead of `bgw_vcoul_sha256`
+            # and omitted v2 keys; if a v1 stamp is loaded without legacy opt-in,
+            # report exact disagreements and absent v2 keys.
+            diffs = [
+                d for d in diffs
+                if not (d[0] == "bgw_vcoul_file" and d[2] == "<absent>")
+            ]
+        if diffs:
+            detail = "; ".join(
+                f"{k}: file={s!r} vs run={r!r}" for k, s, r in diffs)
+            raise ValueError(
+                f"GATE restart_coulomb_policy: {tensors_filename} Coulomb policy "
+                f"disagrees with running deck ({detail}); regenerate with "
+                "restart = false.")
+
+    # 3. Live charge_zeta_identity verification (closes P0-2 disk passthrough).
+    stored_cz = getattr(rs, "charge_zeta_identity", None)
+    if stored_cz is not None and wfn is not None and sym is not None:
+        expected_cz = _expected_charge_zeta_identity_for_restart(
+            wfn=wfn, sym=sym, meta=meta, cfg=cfg, band_slices=band_slices,
+            mesh_xy=mesh_xy,
+            basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding,
+        )
+        if (str(stored_cz.get("scheme", "")) != str(expected_cz.get("scheme", ""))
+                or str(stored_cz.get("digest", "")) != str(expected_cz.get("digest", ""))):
+            raise ValueError(
+                f"GATE restart_charge_zeta_identity: {tensors_filename} "
+                f"charge_zeta_identity={stored_cz!r} disagrees with live running "
+                f"inputs {expected_cz!r} (zeta_cutoff / bare_coulomb_cutoff / "
+                "zeta_rcond / WFN / band window changed); regenerate with "
+                "restart = false.")
+        return expected_cz
+    return stored_cz
+
+
 def _read_authenticated_restart(
         _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
-        tensors_filename, *, return_v_host_spill: bool = False, lazy_disk_v: bool = False):
+        tensors_filename, *, return_v_host_spill: bool = False, lazy_disk_v: bool = False,
+        wfn=None, sym=None, centroid_indices=None, basis_wfn_fingerprint_binding=None):
     """Produce the validated stored tensors and their charge zeta identity."""
     _load_kw = {"lazy_disk_v": True} if lazy_disk_v else {}
     _derive_mun = (
@@ -5534,16 +5840,24 @@ def _read_authenticated_restart(
             tensors_filename, mesh_xy, band_slices=band_slices,
             n_rmu_logical=int(meta.n_rmu), retain_v_wedge=True,
             return_v_host_spill=bool(return_v_host_spill),
-            derive_psi_mun=_derive_mun, **_load_kw)
-    charge_zeta_identity_receipt = rs.charge_zeta_identity
+            derive_psi_mun=_derive_mun,
+            expected_kgrid=tuple(int(v) for v in meta.kgrid),
+            expected_nspinor=int(meta.nspinor),
+            **_load_kw)
+    charge_zeta_identity_receipt = _enforce_restart_provenance(
+        rs,
+        cfg=cfg,
+        meta=meta,
+        wfn=wfn,
+        sym=sym,
+        band_slices=band_slices,
+        centroid_indices=centroid_indices,
+        mesh_xy=mesh_xy,
+        tensors_filename=tensors_filename,
+        basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding,
+    )
     V_qmunu = rs.V_qmunu
     log.info("  Loaded restart tensors from H5.")
-    from file_io import describe_coulomb_policy_match
-    if hasattr(rs, "coulomb_policy"):
-        log.debug(describe_coulomb_policy_match(
-            tensors_filename, cfg, meta, stamped=rs.coulomb_policy))
-    else:
-        log.debug(describe_coulomb_policy_match(tensors_filename, cfg, meta))
     from common import sanity
     from common.collectives import is_host_spill
     from file_io.restart_bundle import is_disk_v_source
@@ -5719,8 +6033,40 @@ def _restart_charge_carrier(
     		float(wfn.ecutwfc)
     		if cfg.head.bare_coulomb_cutoff is None
     		else float(cfg.head.bare_coulomb_cutoff))
+    	zeta_cutoff_ry = (
+    		float(wfn.ecutwfc)
+    		if cfg.head.zeta_cutoff is None
+    		else float(cfg.head.zeta_cutoff))
     	cent_idx_np = np.asarray(
     		jax.device_get(centroid_indices), dtype=np.int32)
+    	# Authenticate tmp/zeta_q.h5 via _zeta_reuse_ok before reading the finite-q0 head
+    	# channel (closes P0-8 metal_q0shift bypass).
+    	_zeta_edge_q0 = resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None))
+    	_bl_q0, _br_q0 = zeta_fit_band_ranges(band_slices, _zeta_edge_q0, log=lambda _m: None)
+    	_log_stop_q0 = (
+    		int(_zeta_edge_q0) if _zeta_edge_q0 is not None
+    		else int(getattr(meta, "b_id_4_user", 0) or band_slices.b4))
+    	_rep_q0 = resolve_four_current_representation(cfg.bispinor, cfg.bispinor_gw)
+    	_prov_q0 = _zeta_fit_provenance(
+    		wfn=wfn, meta=meta, cfg=cfg,
+    		band_range_left=_bl_q0, band_range_right=_br_q0,
+    		logical_band_stop=_log_stop_q0,
+    		zeta_cutoff=zeta_cutoff_ry, zeta_vcoul_cutoff=vcoul_cutoff_ry,
+    		write_ibz_only=True, band_norms=getattr(wfn, "band_norms", None),
+    		carrier_bispinor=bool(int(meta.nspinor) == 4),
+    		carrier_lift=_rep_q0.charge_lift, vertex_mu_L=0)
+    	if not _zeta_reuse_ok(
+    		zeta_path, _prov_q0, cent_idx_np,
+    		print_fn=print0,
+    		centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid),
+    		n_rmu_expected=int(meta.n_rmu),
+    		q_irr_is_full_identity=bool(sym.q_irr_is_full_identity),
+    		mesh=mesh_xy,
+    	):
+    		raise ValueError(
+    			f"GATE restart_metal_q0shift_zeta_provenance: {zeta_path} failed "
+    			"provenance validation against this run's WFN/centroids/cutoffs/kgrid; "
+    			"regenerate with restart = false.")
     	with ZetaLoader(zeta_path, mesh=mesh_xy, centroid_lattice=off_box_lattice(
     			meta.mu_basis.lattice, meta.fft_grid)) as zeta_io:
     		head_channel = _build_head_channel(
@@ -5901,7 +6247,9 @@ def _prepare_restart_isdf(
         (rs, charge_zeta_identity_receipt, V_qmunu) = _read_authenticated_restart(
             _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
             tensors_filename, return_v_host_spill=_v_host_spill,
-            lazy_disk_v=_lazy_disk_v)
+            lazy_disk_v=_lazy_disk_v,
+            wfn=wfn, sym=sym, centroid_indices=centroid_indices,
+            basis_wfn_fingerprint_binding=basis_wfn_fingerprint_binding)
         (_stamped, charge_basis_receipt) = _restart_charge_basis(
             WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
             basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
@@ -5911,7 +6259,46 @@ def _prepare_restart_isdf(
         _bare_lr_restart = getattr(rs, "bare_lr_channels", None)
         if _bare_lr_restart is not None:
             _bare_n_rmu = int(_bare_lr_restart.get("n_rmu", -1))
-            if _bare_n_rmu == int(meta.n_rmu):
+            _bare_sys_dim = _bare_lr_restart.get("sys_dim")
+            _bare_bvec = _bare_lr_restart.get("bvec")
+            _bare_vol = _bare_lr_restart.get("cell_volume")
+            _bare_cent_md5 = _bare_lr_restart.get("centroid_md5")
+            _bare_wfn_id = _bare_lr_restart.get("wfn_id")
+            _bare_zcut = _bare_lr_restart.get("zeta_cutoff")
+            _geom_chk = CoulombGeometry.from_wfn(wfn)
+            _live_cent_md5 = _centroid_table_md5(
+                centroid_indices, meta.mu_basis.lattice, meta.fft_grid)
+            _live_wfn_fp = None
+            try:
+                from common.parallel_transport import wfn_fingerprint as _wfn_fp_b
+                _live_wfn_fp = str(_wfn_fp_b(wfn))
+            except Exception:
+                _live_wfn_fp = None
+            _live_zcut = (
+                float(wfn.ecutwfc) if cfg.head.zeta_cutoff is None
+                else float(cfg.head.zeta_cutoff))
+            _bare_bad = []
+            if _bare_n_rmu != int(meta.n_rmu):
+                _bare_bad.append(f"n_rmu={_bare_n_rmu} != {int(meta.n_rmu)}")
+            if _bare_sys_dim is not None and int(_bare_sys_dim) != int(meta.sys_dim):
+                _bare_bad.append(f"sys_dim={int(_bare_sys_dim)} != {int(meta.sys_dim)}")
+            if (_bare_bvec is not None
+                    and not np.allclose(np.asarray(_bare_bvec, dtype=np.float64),
+                                        np.asarray(_geom_chk.bvec, dtype=np.float64),
+                                        rtol=1e-6, atol=1e-6)):
+                _bare_bad.append("bvec mismatch")
+            if (_bare_vol is not None
+                    and not np.isclose(float(_bare_vol), float(_geom_chk.cell_volume),
+                                       rtol=1e-6, atol=1e-6)):
+                _bare_bad.append(
+                    f"cell_volume={float(_bare_vol):.6g} != {float(_geom_chk.cell_volume):.6g}")
+            if _bare_cent_md5 and str(_bare_cent_md5) != str(_live_cent_md5):
+                _bare_bad.append(f"centroid_md5={_bare_cent_md5!r} != {_live_cent_md5!r}")
+            if _bare_wfn_id and _live_wfn_fp and str(_bare_wfn_id) != _live_wfn_fp:
+                _bare_bad.append(f"wfn_id={_bare_wfn_id!r} != {_live_wfn_fp!r}")
+            if _bare_zcut is not None and abs(float(_bare_zcut) - _live_zcut) > 1e-6:
+                _bare_bad.append(f"zeta_cutoff={float(_bare_zcut)} != {_live_zcut}")
+            if not _bare_bad:
                 deposit_bare_lr_channels(_bare_lr_restart)
                 log.debug(
                     f"  Restored bare W0_lr channels ({len(_bare_lr_restart['q_frac'])} q, "
@@ -5920,8 +6307,8 @@ def _prepare_restart_isdf(
                 )
             else:
                 log.warning(
-                    "  Skipping bare W0_lr_bare channels from %s: n_rmu=%d != meta.n_rmu=%d",
-                    os.path.basename(str(tensors_filename)), _bare_n_rmu, int(meta.n_rmu),
+                    "  Skipping bare W0_lr_bare channels from %s: %s",
+                    os.path.basename(str(tensors_filename)), "; ".join(_bare_bad),
                 )
         with timing.section("restart_load.charge_carrier"):
             (wfns, sigma_parent_carrier, green_parent_carrier, head_channel) = _restart_charge_carrier(

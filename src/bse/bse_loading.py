@@ -500,6 +500,54 @@ def load_bse_data_from_restart_sharded(
         header_for_payload = {**header, "ladder_w0_checked": True}
     enk_full = header["energies"]
     nkx, nky, nkz = (int(n) for n in header["grid"])
+    # P0-12: Authenticate restart Coulomb policy, kgrid, and nspinor against the
+    # BSE deck & WFN unconditionally — even when need_W=False / densify_pending=True.
+    _bse_params = _read_lorrax_input_quietly(input_file) if input_file else None
+    _restart_cp = header.get("coulomb_policy")
+    if _bse_params is not None and isinstance(_restart_cp, dict):
+        _cp_bad = []
+        if _bse_params.get("sys_dim") is not None and _restart_cp.get("sys_dim"):
+            if str(int(_bse_params["sys_dim"])) != str(_restart_cp["sys_dim"]).strip():
+                _cp_bad.append(
+                    f"sys_dim: restart={_restart_cp['sys_dim']!r} vs deck={int(_bse_params['sys_dim'])!r}"
+                )
+        for _bool_k in ("mc_average_vcoul_body", "use_bgw_vcoul"):
+            if _bse_params.get(_bool_k) is not None and _restart_cp.get(_bool_k):
+                _deck_b = str(_bse_params[_bool_k]).strip().lower() in ("true", "1", "yes")
+                _file_b = str(_restart_cp[_bool_k]).strip().lower() in ("true", "1", "yes")
+                if _deck_b != _file_b:
+                    _cp_bad.append(f"{_bool_k}: restart={_file_b} vs deck={_deck_b}")
+        if _bse_params.get("bare_coulomb_cutoff") not in (None, "") and _restart_cp.get("bare_coulomb_cutoff"):
+            try:
+                _deck_c = float(_bse_params["bare_coulomb_cutoff"])
+                _file_c = float(_restart_cp["bare_coulomb_cutoff"])
+                if abs(_deck_c - _file_c) > 1e-6:
+                    _cp_bad.append(f"bare_coulomb_cutoff: restart={_file_c} vs deck={_deck_c}")
+            except (TypeError, ValueError):
+                pass
+        if _cp_bad:
+            raise ValueError(
+                f"GATE bse_coulomb_policy: {restart_file} disagrees with BSE deck "
+                f"{input_file!r} ({'; '.join(_cp_bad)}); regenerate the GW restart "
+                "with matching Coulomb settings."
+            )
+    if wfn is not None:
+        if getattr(wfn, "kgrid", None) is not None:
+            _wfn_kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+            if _wfn_kg != (nkx, nky, nkz):
+                raise ValueError(
+                    f"GATE bse_restart_kgrid_mismatch: {restart_file} has "
+                    f"kgrid={(nkx, nky, nkz)} vs WFN kgrid={_wfn_kg}."
+                )
+        _fam_ch = (header.get("family_shapes") or {}).get("charge")
+        if _fam_ch is not None and len(_fam_ch) >= 3 and getattr(wfn, "nspinor", None) is not None:
+            _r_ns = int(_fam_ch[2])
+            _w_ns = int(wfn.nspinor)
+            if _r_ns != _w_ns and not (_r_ns == 4 and _w_ns == 2):
+                raise ValueError(
+                    f"GATE bse_restart_nspinor_mismatch: {restart_file} has "
+                    f"nspinor={_r_ns} vs WFN nspinor={_w_ns}."
+                )
     n_rmu = header["centroid_count"]
     n_rmu_pad = padded_mu_extent(n_rmu, mesh_xy)
     # Without the direct term no W is read, and no screened head is taken.

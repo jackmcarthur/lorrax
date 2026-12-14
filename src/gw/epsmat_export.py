@@ -620,7 +620,53 @@ def open_export_source(cfg, mesh, *, print_fn=None, require_w0=True):
                 "export a run without the BGW vcoul overlay or head placement")
     with WfnLoader(gw.paths.wfn_file) as wfn:
         geometry = CoulombGeometry.from_wfn(wfn)
+        # P0-16b: Authenticate bundle qp_state_source (wfn_fingerprint), nspinor, and coulomb_policy.
+        from file_io.qp_wfn import authenticate_restart_qp_state_source_for_wfn as _auth_eps_wfn
+        from file_io.tagged_arrays import (
+            COULOMB_POLICY_DATASET as _EPS_CP_DS,
+            compare_coulomb_policy as _eps_cmp_cp,
+            coulomb_policy_from_config as _eps_cp_cfg,
+            parse_coulomb_policy as _eps_parse_cp,
+        )
+        _auth_eps_wfn(wfn=wfn, state_artifact_path=bundle, where="epsmat_export")
         with open_h5_settled(bundle, "r") as f:
+            if _EPS_CP_DS in f:
+                _stored_cp = _eps_parse_cp(f[_EPS_CP_DS][()])
+                if _stored_cp is not None:
+                    if str(_stored_cp.get("use_bgw_vcoul", "")).strip().lower() in ("true", "1", "yes"):
+                        _refuse("epsmat_coulomb_policy",
+                                f"{bundle} stamped use_bgw_vcoul=true",
+                                "LORRAX's own v(q+G) carried by V_q",
+                                "the export rebuilds v with gw.compute_vcoul and gates V on it",
+                                "export a run built without use_bgw_vcoul")
+                    _stored_mc_pl = str(_stored_cp.get("mc_average_placement", "off") or "off").strip().lower()
+                    if _stored_mc_pl not in ("", "off"):
+                        _refuse("epsmat_coulomb_policy",
+                                f"{bundle} stamped mc_average_placement={_stored_mc_pl!r}",
+                                "mc_average_placement=off",
+                                "head placement alters V_q away from gw.compute_vcoul",
+                                "export a run built with mc_average_placement = off")
+                    _exp_cp = _eps_cp_cfg(gw)
+                    _eps_bad = [
+                        (k, s, r) for k, s, r in _eps_cmp_cp(_stored_cp, _exp_cp)
+                        if k in ("sys_dim", "mc_average_vcoul_body", "bare_coulomb_cutoff")
+                        and s not in ("<absent>", "") and r != ""
+                    ]
+                    if _eps_bad:
+                        detail = "; ".join(f"{k}: bundle={s!r} vs deck={r!r}" for k, s, r in _eps_bad)
+                        _refuse("epsmat_coulomb_policy", detail,
+                                "matching bundle and parent_input_file Coulomb policy",
+                                "epsmat_export rebuilds v(q+G) from parent_input_file",
+                                "point parent_input_file at the deck that produced the bundle")
+            if "psi_parent_y" in f and getattr(wfn, "nspinor", None) is not None:
+                _b_ns = int(f["psi_parent_y"].shape[2])
+                _w_ns = int(wfn.nspinor)
+                if _b_ns != _w_ns and not (_b_ns == 4 and _w_ns == 2):
+                    _refuse("epsmat_nspinor_mismatch",
+                            f"bundle nspinor={_b_ns}, WFN nspinor={_w_ns}",
+                            "matching spinor component count",
+                            "V/W/psi in the bundle must belong to this WFN",
+                            "use the bundle's own WFN")
             kgrid = tuple(int(k) for k in np.asarray(f["kgrid"][()]))
             w0_ready = "W0_qmunu" in f and bool(f["W0_qmunu"].attrs.get("W0_ready", False))
             if require_w0 and not w0_ready:

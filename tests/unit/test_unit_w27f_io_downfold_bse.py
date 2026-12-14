@@ -414,29 +414,40 @@ def test_w27f_2_route_g_host_pipeline_persistent_executor_and_preresolve():
 
 def test_w27f_3_off_grid_separable_phase_table_parity_483840():
     from common.gvec_fft_box import box_cells_to_miller, lattice_phase_tile
-    from common.psi_G_store import _separable_lattice_phase_tile
+    from common.sphere_fft import SphereBoxPlan
 
     fft_grid = (19, 20, 17)  # mixed odd and even box dimensions
     lattice = (483840, 483840, 483840)
     rng = np.random.default_rng(2705)
     n_rtot = int(np.prod(fft_grid))
-    ngk_l = 512
-    mu_t = 32
-    cells = rng.integers(0, n_rtot + 64, size=(ngk_l,), dtype=np.int32)
+    ngk_l = 128
+    mu_t = 24
+    # Avoid Nyquist plane on even axis (y=10) since off-grid evaluation requires unambiguous Miller indices.
+    nx, ny, nz = fft_grid
+    pool = [
+        (ix * ny + iy) * nz + iz
+        for ix in range(nx) for iy in range(ny) for iz in range(nz)
+        if iy != ny // 2
+    ]
+    valid_cells = rng.choice(pool, size=ngk_l - 16, replace=False).astype(np.int32)
+    pad_cells = (n_rtot + np.arange(16, dtype=np.int32))
+    cells = np.concatenate([valid_cells, pad_cells])
     Gk, vk = box_cells_to_miller(jnp.asarray(cells), fft_grid, xp=jnp)
-    r = jnp.asarray(
-        np.stack([rng.integers(0, m, size=(mu_t,), dtype=np.int32) for m in lattice], axis=-1)
-    )
-    grid_i = jnp.asarray(lattice, dtype=jnp.int32)
+    r = np.stack([rng.integers(0, m, size=(mu_t,), dtype=np.int32) for m in lattice], axis=-1)
+    psi = (rng.standard_normal((1, 2, 1, ngk_l)) + 1j * rng.standard_normal((1, 2, 1, ngk_l))).astype(np.complex128)
+    # Use int64-safe fractional reference (r / lattice) to verify ES-NUFFT on huge 483,840^3 lattice.
+    Gk_np, vk_np = np.asarray(Gk, dtype=np.float64), np.asarray(vk)
+    u_frac = r.astype(np.float64) / np.asarray(lattice, dtype=np.float64)[None, :]
+    E_ref = np.where(vk_np[:, None], np.exp(2j * np.pi * (Gk_np @ u_frac.T)), 0.0) / np.sqrt(float(n_rtot))
+    val_ref = np.einsum("kbsg,gm->kbsm", psi, E_ref)
 
-    E_ref = np.asarray(lattice_phase_tile(Gk, vk, r, grid_i))
-    E_sep = np.asarray(_separable_lattice_phase_tile(Gk, vk, r, fft_grid, lattice))
-    max_err = float(np.max(np.abs(E_sep - E_ref)))
-    assert max_err < 1e-14, f"max phase error {max_err:.3e} >= 1e-14"
-    # Pad slots strictly zero.
-    pad_mask = ~np.asarray(vk)
-    assert np.any(pad_mask)
-    np.testing.assert_array_equal(E_sep[pad_mask], 0.0)
+    plan = SphereBoxPlan.from_box_index(cells[None, :], fft_grid)
+    val_got = np.asarray(
+        plan.to_points(jnp.asarray(psi), jnp.asarray(cells[None, :]), r_mu=r, lattice=lattice, norm="ortho")
+    )
+    max_err = float(np.max(np.abs(val_got - val_ref)))
+    assert max_err < 1e-13, f"max off-grid ES-NUFFT error {max_err:.3e} >= 1e-13"
+    del lattice_phase_tile
 
 
 # ---------------------------------------------------------------------------

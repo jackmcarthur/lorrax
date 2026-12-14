@@ -255,6 +255,7 @@ def _fit_mubatch(
     charge_rank_text=None,
     release_host_psi: bool = True,
     precomputed_zstores: dict | None = None,
+    psi_nmu_parent=None,
 ):
     """The μ-batch fit: Z^{μ_L}_q(G) of every channel by batches, C⁻¹ on the sphere.
 
@@ -361,11 +362,31 @@ def _fit_mubatch(
             raise ValueError("_fit_mubatch: the loader's full-BZ rows are not the "
                              "C-order k grid the k-convolution assumes")
         kpar = np.asarray(k_unfold_plan.k_parent_frac, dtype=np.float64)
-        g3, x_cent = route_g_sample_operands(
-            sphere_par, fft_grid, centroid_indices, k_unfold_plan.lattice)
-        g3 = jax.make_array_from_callback(
-            g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
-            lambda idx: g3[idx])
+        from common.wfn_layout import PSI_NMU_SPEC
+        from common.bispinor_init import LARGE_BLOCK_LIFT
+        from distrib_la import ensure_sharding as _ensure_sharding
+        _on_grid = (tuple(int(v) for v in k_unfold_plan.lattice) == fft_grid)
+        _zero_small_face = bool(
+            ns == 4 and vertices == (0,) and bispinor_lift == LARGE_BLOCK_LIFT
+        )
+        _use_psi_face = (
+            psi_nmu_parent is not None
+            and int(psi_nmu_parent.shape[0]) == n_par
+            and int(psi_nmu_parent.shape[3]) == mu_pad
+            and int(psi_nmu_parent.shape[1]) >= nb
+            and int(psi_nmu_parent.shape[2]) >= ns
+        )
+        if _use_psi_face:
+            psi_nmu_parent = _ensure_sharding(
+                psi_nmu_parent, NamedSharding(mesh_xy, PSI_NMU_SPEC))
+            g3 = None
+            x_cent = None
+        else:
+            g3, x_cent = route_g_sample_operands(
+                sphere_par, fft_grid, centroid_indices, k_unfold_plan.lattice)
+            g3 = jax.make_array_from_callback(
+                g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
+                lambda idx: g3[idx])
         pslot, phase, anti = zmb.typed_child_G_tables(
             k_unfold_plan, fft_grid=fft_grid, lattice=k_unfold_plan.lattice,
             sphere_par=sphere_par,
@@ -408,11 +429,14 @@ def _fit_mubatch(
     d_own_sh = NamedSharding(mesh_xy, P(None, None, ('x', 'y'), None, None))
 
     def launch_args(beta, mb):
-        slots = mb.mu[beta]
+        slots = mb.mu[beta].astype(np.int32)
         live = (slots >= 0).astype(np.float64)
-        xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
         lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
                    for a in (mb.left_perm[beta], mb.left_L[beta]))
+        if _use_psi_face:
+            return (cbar, *ops, psi_nmu_parent, _device_put_process_local(slots, rep),
+                    _device_put_process_local(live, rep), *tabs, unf, lt)
+        xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
         return (cbar, *ops, g3, _device_put_process_local(xmu, rep),
                 _device_put_process_local(live, rep), *tabs, unf, lt)
 
@@ -456,6 +480,9 @@ def _fit_mubatch(
             planes_args,
             n_pc=int(plan.p_chunk(int(mb.b))),
             nb_l_split=nb_l_split,
+            use_psi_face=_use_psi_face,
+            on_grid=_on_grid,
+            zero_small_spinors=_zero_small_face,
         )
         from runtime.aot_memory import cached_compile
         if use_host_psi:
@@ -616,16 +643,31 @@ def _fit_mubatch(
             n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l, nb_l_tot=nb_p,
             planes_ex=batch_executable, equal_windows=equal_windows,
             nb_l_split=nb_l_split,
+            use_psi_face=_use_psi_face,
+            psi_face_shape=(
+                tuple(int(s) for s in psi_nmu_parent.shape) if _use_psi_face else None
+            ),
+            on_grid=_on_grid,
+            zero_small_spinors=_zero_small_face,
         )
 
     def launch(beta):
         """Dispatch batch β (asynchronous); the caller writes it later."""
         if use_host_psi:
-            slots = mb.mu[beta]
+            slots = mb.mu[beta].astype(np.int32)
             live = (slots >= 0).astype(np.float64)
-            xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
             lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
                        for a in (mb.left_perm[beta], mb.left_L[beta]))
+            if _use_psi_face:
+                return host_pipeline.run_batch(
+                    host_tiles, ops[0], ops[1], ops[2], None, None,
+                    _device_put_process_local(live, rep),
+                    *tabs, unf, lt,
+                    zero_small_spinors=zero_small_spinors,
+                    psi_nmu_parent=psi_nmu_parent,
+                    slots=_device_put_process_local(slots, rep),
+                )
+            xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
             return host_pipeline.run_batch(
                 host_tiles, ops[0], ops[1], ops[2], g3,
                 _device_put_process_local(xmu, rep),
@@ -872,17 +914,28 @@ def should_stage_charge_cct_host(
     flag without a cold main-thread recompile.
     """
     from common.collectives import tier_pin_policy as _tier_pin_pol
+    from distrib_la import mesh_platform as _mesh_platform
 
     tier_pin = _tier_pin_pol()
-    is_cpu = all(getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices)
+    if hasattr(mesh_xy, "devices"):
+        _plat = _mesh_platform(mesh_xy)
+    else:
+        _ld = getattr(mesh_xy, "local_devices", ())
+        _d0 = _ld[0] if _ld else None
+        _p0 = str(getattr(_d0, "platform", "cpu")).lower()
+        _k0 = str(getattr(_d0, "device_kind", "")).lower()
+        if _p0 == "cpu":
+            _plat = "cpu"
+        elif "amd" in _k0 or "rocm" in _k0 or "rocm" in _p0 or "hip" in _p0:
+            _plat = "ROCM"
+        else:
+            _plat = "CUDA"
+    is_cpu = (_plat == "cpu")
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ranks = max(1, px * py)
     m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(ranks)
     qm_bytes = float(n_q_disk) * m_bytes
-    is_cuda = any(
-        str(getattr(d, "platform", "")).lower() == "cuda"
-        for d in mesh_xy.local_devices
-    )
+    is_cuda = (_plat == "CUDA")
     budget_est = (
         float(mubatch_plan.budget_bytes)
         if (mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0))
@@ -1283,10 +1336,26 @@ def fit_zeta_to_h5(
             c_out=_c_out_pre, n_blk=_n_blk_pre,
             vertex_terms=_vertex_terms, equal_windows=_eq_win_pre,
             zc_static=_zt_pre[0])
+        from common.bispinor_init import LARGE_BLOCK_LIFT as _LBL_PRE
+        from common.wfn_layout import PSI_NMU_SPEC as _PSI_NMU_SPEC_PRE
+        _on_grid_pre = (tuple(int(v) for v in k_unfold_plan.lattice) == _fft_grid)
+        _zero_small_pre = bool(
+            int(meta.nspinor) == 4 and vertices == (0,) and bispinor_lift == _LBL_PRE
+        )
+        _use_psi_face_pre = (
+            psi_nmu_parent is not None
+            and int(psi_nmu_parent.shape[0]) == _n_par_pre
+            and int(psi_nmu_parent.shape[3]) == int(n_rmu_padded)
+            and int(psi_nmu_parent.shape[1]) >= _nb_pre
+            and int(psi_nmu_parent.shape[2]) >= int(meta.nspinor)
+        )
         _kern_args_pre = dict(
             _planes_args_pre,
             n_pc=int(mubatch_plan.p_chunk(int(_mb_pre.b))),
-            nb_l_split=_nb_l_split_pre)
+            nb_l_split=_nb_l_split_pre,
+            use_psi_face=_use_psi_face_pre,
+            on_grid=_on_grid_pre,
+            zero_small_spinors=_zero_small_pre)
         _rep_sh = NamedSharding(mesh_xy, P())
         _rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
         _g_sh = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
@@ -1332,8 +1401,17 @@ def fit_zeta_to_h5(
                 _S((_nb_p_pre,), _wl_pre.dtype, sharding=_rep_sh),
                 _S((_nb_p_pre,), _wr_pre.dtype, sharding=_rep_sh),
                 _S((_n_par_pre, 3), jnp.float64, sharding=_rep_sh),
-                _S((_n_par_pre, _ngk_c_pre, 3), jnp.int32, sharding=_g3_sh),
-                _S((int(_mb_pre.b), 3), jnp.float64, sharding=_rep_sh),
+                (
+                    _S(tuple(int(s) for s in psi_nmu_parent.shape),
+                       psi_nmu_parent.dtype, sharding=NamedSharding(mesh_xy, _PSI_NMU_SPEC_PRE))
+                    if _use_psi_face_pre
+                    else _S((_n_par_pre, _ngk_c_pre, 3), jnp.int32, sharding=_g3_sh)
+                ),
+                (
+                    _S((int(_mb_pre.b),), jnp.int32, sharding=_rep_sh)
+                    if _use_psi_face_pre
+                    else _S((int(_mb_pre.b), 3), jnp.float64, sharding=_rep_sh)
+                ),
                 _S((int(_mb_pre.b),), jnp.float64, sharding=_rep_sh),
                 _cyl_abs_pre,
                 _zt_abs_pre,
@@ -1449,10 +1527,8 @@ def fit_zeta_to_h5(
                 _c_ranks = max(1, _c_px * _c_py)
                 _c_m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(_c_ranks)
                 _c_qm_bytes = float(n_q_disk) * _c_m_bytes
-                _c_is_cuda = any(
-                    str(getattr(d, "platform", "")).lower() == "cuda"
-                    for d in mesh_xy.local_devices
-                )
+                from distrib_la import mesh_platform as _mesh_platform_c
+                _c_is_cuda = (_mesh_platform_c(mesh_xy) == "CUDA")
                 _c_host_staged = bool(
                     v == 0
                     and should_stage_charge_cct_host(
@@ -1750,7 +1826,8 @@ def fit_zeta_to_h5(
             ),
             charge_rank_text=_charge_rank_text,
             release_host_psi=release_host_psi,
-            precomputed_zstores=precomputed_zstores)
+            precomputed_zstores=precomputed_zstores,
+            psi_nmu_parent=psi_nmu_parent)
         del _parent_psi_for_fit
     except BaseException:
         _release_fit_channels_and_zstores(channels, precomputed_zstores)
@@ -1983,12 +2060,15 @@ class _Tier3ChannelRunner:
                 equal_windows=bool(diag), zc_static=zt[0],
             )
 
+        self.on_grid = (tuple(int(v) for v in k_unfold_plan.lattice) == fft_grid)
+
         def _make_kern_args(mb_loc, c_out_loc, n_blk_loc, *, diag: bool = False):
             pa = _make_planes_args(mb_loc, c_out_loc, n_blk_loc, diag=diag)
             ka = dict(
                 pa,
                 n_pc=int(plan.p_chunk(int(mb_loc.b))),
                 split_lr_psi=(not diag),
+                on_grid=self.on_grid,
             )
             return ka
 
@@ -2075,6 +2155,7 @@ class _Tier3ChannelRunner:
                 n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l,
                 nb_l_tot=self.nb_l_car, planes_ex=batch_ex,
                 equal_windows=False, split_lr_psi=True, nb_r_tot=self.nb_r_car,
+                on_grid=self.on_grid,
             )
         if self.symmetric_mode:
             self.diag_kern_args = _make_kern_args(mb, self.c_out, self.n_blk, diag=True)
@@ -2090,6 +2171,7 @@ class _Tier3ChannelRunner:
                     n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l,
                     nb_l_tot=self.nb_l_car, planes_ex=self.diag_executable,
                     equal_windows=True, split_lr_psi=False,
+                    on_grid=self.on_grid,
                 )
 
         b = int(mb.b)

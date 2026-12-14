@@ -134,16 +134,18 @@ def test_psi_g_store_has_zero_raw_jnp_fft_and_policy_crossover():
                     f"Forbidden raw jnp.fft usage in {src_path}:{node.lineno}"
                 )
 
-    # On-grid mu_pad >= 64 ALWAYS uses centralized LocalFourierPlan 3D IFFT.
+    # On-grid (lattice == fft_grid) ALWAYS uses centralized SphereBoxPlan 3D IFFT
+    # (even for small mu_pad < 64; direct DFT is permanently retired).
     assert _should_use_fft_face_sampling((16, 16, 16), (16, 16, 16), 64, 100) is True
     assert _should_use_fft_face_sampling((120, 120, 120), (120, 120, 120), 60000, 80000) is True
-    # Tiny mu_pad < 64 stays on direct DFT unless forced.
-    assert _should_use_fft_face_sampling((8, 8, 8), (8, 8, 8), 44, 16) is False
+    assert _should_use_fft_face_sampling((8, 8, 8), (8, 8, 8), 44, 16) is True
     assert _should_use_fft_face_sampling((8, 8, 8), (8, 8, 8), 44, 16, force_mode="fft") is True
-    # Off-grid sub-pixel centroids (lattice != fft_grid) ALWAYS stay on direct DFT.
+    # Off-grid sub-pixel centroids (lattice != fft_grid) route through SphereBoxPlan.to_points (ES-NUFFT).
     assert _should_use_fft_face_sampling((16, 16, 16), (32, 32, 32), 2048, 4000) is False
     with pytest.raises(ValueError, match="force_mode='fft'"):
         _should_use_fft_face_sampling((16, 16, 16), (32, 32, 32), 2048, 4000, force_mode="fft")
+    with pytest.raises(ValueError, match="retired"):
+        _should_use_fft_face_sampling((16, 16, 16), (16, 16, 16), 64, 100, force_mode="dft")
 
 
 @pytest.mark.parametrize("nspinor", [1, 2])
@@ -266,8 +268,37 @@ def test_gslot_face_kernel_3d_ifft_matches_direct_dft_to_machine_precision(
         out = kern(psi_d, sidx_d, kvecs_d, b0_d, r1_d, w1_d, r2_d, w2_d, *accs)
         return [np.asarray(x) for x in out]
 
-    out_dft = _run("dft")
-    out_auto = _run(None)  # family 0 -> centralized LocalFourierPlan 3D IFFT, family 1 -> off-grid DFT!
+    def _ref_direct_dft_faces():
+        from common.gvec_fft_box import box_cells_to_miller
+        G_all, valid_all = box_cells_to_miller(sidx_np[:, :ngk_in], fft_grid, xp=np)
+        inv_sqrt_n = 1.0 / np.sqrt(float(n_rtot))
+        g_ref = np.zeros((nk, bc_w, nspinor, ngk_c), dtype=np.complex128)
+        g_ref[:, :, :, :ngk_in] = psi_np
+        out_ref = [g_ref]
+        fam_rws = [(r_mu, w_mu), (r_off, w_off)]
+        for (mp, _, ns_s, ns_o, lat), (r_a, w_a) in zip(families, fam_rws):
+            r_use = r_a[:mp].astype(np.float64) / np.asarray(lat, dtype=np.float64)[None, :]
+            w_use = w_a[:mp]
+            X_full = np.zeros((nk, bc_w, ns_s, mp), dtype=np.complex128)
+            for k in range(nk):
+                v = valid_all[k]
+                kg = G_all[k, v].astype(np.float64) + kvecs_np[k][None, :]
+                E = np.exp(2j * np.pi * (kg @ r_use.T)) * (w_use[None, :] * inv_sqrt_n)
+                X_full[k] = np.einsum("bsg,gm->bsm", psi_np[k][:, :ns_s, :][:, :, v], E)
+            # to_transpose_partner(Xs) + PSI_NMU_ACC_SPEC=P(None,None,None,('y','x')) reconstructs X_full in canonical order.
+            ay_ref = X_full
+            if ns_o > ns_s:
+                ay_ref = np.pad(ay_ref, ((0, 0), (0, 0), (0, ns_o - ns_s), (0, 0)))
+            out_ref.append(ay_ref)
+            if not single_face:
+                ax_ref = np.conj(X_full)
+                if ns_o > ns_s:
+                    ax_ref = np.pad(ax_ref, ((0, 0), (0, 0), (0, ns_o - ns_s), (0, 0)))
+                out_ref.append(ax_ref)
+        return out_ref
+
+    out_dft = _ref_direct_dft_faces()
+    out_auto = _run(None)  # family 0 -> SphereBoxPlan 3D IFFT, family 1 -> SphereBoxPlan.to_points ES-NUFFT!
     assert len(out_auto) == len(out_dft)
     # G-slot all-to-all output is bit-identical
     np.testing.assert_array_equal(out_auto[0], out_dft[0])

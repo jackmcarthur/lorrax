@@ -25,6 +25,7 @@ class InputFileSpec:
     min_bands: int | None = None
     expected_nk: int | None = None
     expected_nspinor: int | None = None
+    expected_wfn_fingerprint: str | None = None
     need_W: bool = True
     note: str = ""
 
@@ -126,11 +127,23 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                     return "invalid HDF5", _gate("input_file_invalid", f"{name} missing `dipole_cart`/`band_energies`", sp)
                 if sp.expected_nspinor and "prov_nspinor" in h5.attrs and int(h5.attrs["prov_nspinor"]) != int(sp.expected_nspinor):
                     return "nspinor mismatch", _gate("input_wfn_mismatch", f"{name} nspinor={int(h5.attrs['prov_nspinor'])}, want {sp.expected_nspinor}", sp)
+                wfn_verified = False
+                if sp.expected_wfn_fingerprint:
+                    raw_fp = h5.attrs.get("prov_wfn_sha256", h5.attrs.get("wfn_fingerprint"))
+                    if isinstance(raw_fp, bytes):
+                        raw_fp = raw_fp.decode("utf-8", "replace")
+                    got_fp = str(raw_fp or "").strip()
+                    if not got_fp:
+                        return "unstamped WFN", _gate("input_wfn_mismatch", f"{name} lacks WFN fingerprint stamp (prov_wfn_sha256)", sp)
+                    if got_fp != str(sp.expected_wfn_fingerprint):
+                        return "WFN mismatch", _gate("input_wfn_mismatch", f"{name} WFN fingerprint mismatch ({got_fp[:12]} != {str(sp.expected_wfn_fingerprint)[:12]})", sp)
+                    wfn_verified = True
                 if sp.min_bands is not None and nb is not None and nb < int(sp.min_bands):
                     return f"bands [1:{nb}]", _gate("input_bands_insufficient", f"{name} has {nb} bands; want >= {sp.min_bands}", sp)
                 k_txt = (f"{nk_s} IBZ k" if ("ibz" in k_mode or (sp.expected_nk and nk_s < int(sp.expected_nk))) else f"{nk_s} k") if nk_s else ""
                 parts = [p for p in (k_txt, f"bands [1:{nb}]" if nb else "") if p]
-                return (", ".join(parts) + ", WFN ok") if parts else "ok", None
+                tag = ", WFN ok" if wfn_verified else ", shapes ok"
+                return (", ".join(parts) + tag) if parts else ("WFN ok" if wfn_verified else "shapes ok"), None
 
             if k == "kin_ion":
                 if "kin_ion" not in h5:
@@ -146,11 +159,23 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                     return "nspinor mismatch", _gate("input_wfn_mismatch", f"{name} nspinor={int(a['nspinor'])}, want {sp.expected_nspinor}", sp)
                 if sp.expected_nk and nk is not None and nk != int(sp.expected_nk):
                     return f"nk={nk} mismatch", _gate("input_wfn_mismatch", f"{name} nk={nk}, want {sp.expected_nk}", sp)
+                wfn_verified = False
+                if sp.expected_wfn_fingerprint:
+                    raw_fp = a.get("wfn_fingerprint", h5.attrs.get("wfn_fingerprint"))
+                    if isinstance(raw_fp, bytes):
+                        raw_fp = raw_fp.decode("utf-8", "replace")
+                    got_fp = str(raw_fp or "").strip()
+                    if not got_fp:
+                        return "unstamped WFN", _gate("input_wfn_mismatch", f"{name} lacks WFN fingerprint stamp (wfn_fingerprint)", sp)
+                    if got_fp != str(sp.expected_wfn_fingerprint):
+                        return "WFN mismatch", _gate("input_wfn_mismatch", f"{name} WFN fingerprint mismatch ({got_fp[:12]} != {str(sp.expected_wfn_fingerprint)[:12]})", sp)
+                    wfn_verified = True
                 if sp.min_bands is not None and nb is not None and nb < int(sp.min_bands):
                     return f"bands [1:{nb}]", _gate("input_bands_insufficient", f"{name} has {nb} bands; want >= {sp.min_bands}", sp)
                 k_txt = (f"{nrk} IBZ k" if (nrk is not None and nk is not None and nrk < nk) else f"{nk} k" if nk else "")
                 parts = [p for p in (k_txt, f"bands [1:{nb}]" if nb else "") if p]
-                return (", ".join(parts) + ", WFN ok") if parts else "ok", None
+                tag = ", WFN ok" if wfn_verified else ", shapes ok"
+                return (", ".join(parts) + tag) if parts else ("WFN ok" if wfn_verified else "shapes ok"), None
 
             if k == "parallel_transport":
                 b0, b1 = _scalar_h5(h5, "band_start"), _scalar_h5(h5, "band_stop")

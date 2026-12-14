@@ -408,19 +408,16 @@ def _dipole_window_from_params(params, wfn) -> tuple[int, int, int]:
 
 
 def _check_dipole_provenance(dipole_path, *, params, wfn, print_fn) -> None:
-    """Was ``dipole.h5`` built from THIS DFT solution, THIS band window and THIS velocity operator?; see docs/theory/bispinor-gw.md#head.
+    """Authenticate ``dipole.h5`` unconditionally against THIS DFT WFN, band window, and velocity operator.
 
-    The velocity operator (V_NL included, the analytic arm, the DFT+U
-    i[V_U, r] stamp) is REFUSED by name on a mismatch, whatever
-    ``LORRAX_SANITY`` says, as the SC and full heads refuse it
-    (``qsgw_head.read_authenticated_dipole_velocity``): a missing i[V_NL, r]
-    changes S(ω) by tens of percent (15 % in Si ε₀₀), a missing i[V_U, r] by
-    ~5 % of |v_cv| (VI3, U = 6 eV), and either leaves the file's shape
-    intact.  The WFN and band-window stamps go through
-    ``common.sanity`` as before.
+    Closes P0-10: routes through :func:`file_io.dipole.authenticate_dipole_h5`
+    regardless of ``LORRAX_SANITY``, refusing any WFN fingerprint, k-grid,
+    band-window, or velocity-operator (``V_NL`` / ``V_U`` / ``bispinor``)
+    mismatch.
     """
     import os
     from common import sanity
+    from file_io.dipole import authenticate_dipole_h5
     from file_io.restart_bundle import (
         check_dipole_provenance,
         dipole_operator_mismatches,
@@ -449,11 +446,22 @@ def _check_dipole_provenance(dipole_path, *, params, wfn, print_fn) -> None:
             "psp.get_dipole_mtxels -i <deck>)\n"
             "  why:  S(omega) would lack a nonlocal commutator "
             "while the file keeps its shape")
-    if not sanity.sanity_enabled():
-        return
-    check_dipole_provenance(
-        dipole_path, wfn=wfn, nval=nval, ncond=ncond, nband=nband,
-        bispinor=params.get("_charge_bispinor"), print_fn=print_fn, **operator)
+    authenticate_dipole_h5(
+        dipole_path,
+        wfn=wfn,
+        nb_needed=nband,
+        expected_skip_vnl=False,
+        expected_vnl_mode="analytic",
+        expected_hubbard=(None if hubbard is None else bool(getattr(hubbard, "enabled", hubbard))),
+        expected_bispinor=params.get("_charge_bispinor"),
+        expected_nspinor=int(getattr(wfn, "nspinor", 0) or 0) or None,
+        require_vnl=True,
+        where="gw.head_correction dipole",
+    )
+    if sanity.sanity_enabled():
+        check_dipole_provenance(
+            dipole_path, wfn=wfn, nval=nval, ncond=ncond, nband=nband,
+            bispinor=params.get("_charge_bispinor"), print_fn=print_fn, **operator)
 
 
 def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> HeadSample:

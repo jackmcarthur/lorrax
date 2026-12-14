@@ -1000,9 +1000,32 @@ def _sweep_checkpoint(config, input_dir, fit_identity, fit_digest, head, lorentz
         on_shell_parent_ry=request.parent_ry, on_shell_covered_kn=request.covered_kn,
         on_shell_names=list(request.names), on_shell_aliases=dict(request.aliases),
         on_shell_range_ev=list(request.omega_range_ev))
+    from file_io.tagged_arrays import _array_sha256, build_artifact_identity
+    if head is None:
+        head_ckpt_id = None
+    else:
+        head_digest = head.get("head_digest")
+        if not head_digest:
+            head_digest = build_artifact_identity(
+                cfg=config,
+                sections=("head", "coulomb"),
+                extras={
+                    "head": {
+                        "head_model": str(head.get("model", "")),
+                        "omega_p_sha256": _array_sha256(head.get("Omega_p")),
+                        "b_p_sha256": _array_sha256(head.get("B_p")),
+                    },
+                },
+            )["digest"]
+        head_ckpt_id = (
+            head.get("identity"),
+            head.get("body_digest"),
+            str(head_digest),
+            str(head.get("model", "")),
+        )
     return path, sweep_identity(
         schema="sigma-sweep-checkpoint-v1", w_digest=fit_digest, w_identity=fit_identity,
-        head=None if head is None else (head.get("identity"), head.get("body_digest")),
+        head=head_ckpt_id,
         e_qp_ev=np.asarray(e_qp_ev, np.float64), options=options,
         sigma_bands=[int(band_slices.b0), int(band_slices.b3), str(band_slices.sigma_range)],
         band_extrapolation=bool(config.sigma.band_extrapolation),

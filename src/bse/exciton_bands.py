@@ -1570,8 +1570,26 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
     path = args.dipole if getattr(args, "dipole", None) else \
         os.path.join(os.path.dirname(os.path.abspath(args.input)), "dipole.h5")
     n_occ = resolve_n_occ(None, input_file=args.input)
+    wfn_path = _parse_wfn_path(args.input)
+    # P0-10b: Authenticate dipole.h5 WFN fingerprint, k-grid, band window, and
+    # velocity operator (skip_vnl=False) unconditionally via authenticate_dipole_h5.
+    from file_io.dipole import authenticate_dipole_h5
+    from wfn_loader import WfnLoader as _DipWfnLoader
+    with _DipWfnLoader(wfn_path) as _dip_wfn:
+        authenticate_dipole_h5(
+            path,
+            wfn=_dip_wfn,
+            wfn_path=wfn_path,
+            nk=nk,
+            band_window=(n_occ - n_val, n_occ + n_cond),
+            expected_skip_vnl=False,
+            expected_vnl_mode="analytic",
+            require_vnl=True,
+            mesh=mesh_xy,
+            where="bse.exciton_bands head dipoles",
+        )
     velocity, deltaE, attrs = load_dipole_h5(
-        path, wfn_path=_parse_wfn_path(args.input), mesh_xy=mesh_xy,
+        path, wfn_path=wfn_path, mesh_xy=mesh_xy,
         band_rows=(n_occ, n_occ + n_cond), band_cols=(n_occ - n_val, n_occ),
         band_shape=(nc_pad, nv_pad))
     skip_vnl = attrs.get("skip_vnl")
@@ -1625,20 +1643,6 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
                                         "centroids_frac.txt")))
     prov = read_downfold_provenance(restart_file)
 
-    if prov is None:
-        if not os.path.isfile(deck_path):
-            raise SystemExit(
-                f"exciton_bands: the deck's centroids_file resolves to "
-                f"{deck_path}, which does not exist.  This driver refits "
-                f"psi(k+Q) at the centroid points rather than reading the "
-                f"stored coefficients, so it needs the coordinate table the "
-                f"restart's ISDF basis was built on.  Point centroids_file "
-                f"at it, or copy it beside {os.path.basename(input_file)}.  "
-                f"(bse.bse_jax reads this bundle without a centroid table at "
-                f"all, which is why the two drivers disagree about whether "
-                f"this file is needed.)")
-        return deck_path, None
-
     from file_io.centroids import (count_centroid_rows, read_centroid_header,
                                    read_centroid_table)
     from file_io.commit_state import open_h5_settled
@@ -1664,6 +1668,44 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
                     grid = tuple(int(x) for x in read_mf_header(wfn_p).fft_grid)
                 except Exception:  # noqa: BLE001
                     grid = None
+
+    if prov is None:
+        if not os.path.isfile(deck_path):
+            raise SystemExit(
+                f"exciton_bands: the deck's centroids_file resolves to "
+                f"{deck_path}, which does not exist.  This driver refits "
+                f"psi(k+Q) at the centroid points rather than reading the "
+                f"stored coefficients, so it needs the coordinate table the "
+                f"restart's ISDF basis was built on.  Point centroids_file "
+                f"at it, or copy it beside {os.path.basename(input_file)}.  "
+                f"(bse.bse_jax reads this bundle without a centroid table at "
+                f"all, which is why the two drivers disagree about whether "
+                f"this file is needed.)")
+        # P0-13b: Verify centroids_charge_md5 on non-downfolded native bundles too!
+        if receipt is not None:
+            if grid is not None:
+                _, idx_n, lat_n, _ = read_centroid_table(deck_path, grid)
+                dig_n = centroid_table_md5(idx_n, lat_n, grid)
+                if dig_n != receipt:
+                    raise ValueError(
+                        f"GATE exciton_bands_centroids_md5: centroids_file {deck_path} "
+                        f"md5={dig_n!r} disagrees with {restart_file} "
+                        f"centroids_charge_md5={receipt!r}; point centroids_file at the "
+                        f"centroid table that generated {os.path.basename(restart_file)}."
+                    )
+            else:
+                hdr_lat = read_centroid_header(deck_path)[1]
+                if hdr_lat is not None:
+                    _, idx_n, lat_n, _ = read_centroid_table(deck_path, hdr_lat)
+                    d_box = centroid_table_md5(idx_n, lat_n, lat_n)
+                    d_off = centroid_table_md5(idx_n, lat_n, (0, 0, 0))
+                    if receipt not in (d_box, d_off):
+                        raise ValueError(
+                            f"GATE exciton_bands_centroids_md5: centroids_file {deck_path} "
+                            f"lattice rows disagree with {restart_file} "
+                            f"centroids_charge_md5={receipt!r}."
+                        )
+        return deck_path, None
 
     def _child_matches(path: str, whence: str) -> bool:
         if not os.path.isfile(path):

@@ -74,6 +74,7 @@ __all__ = [
     "FINITE_Q_GROUP",
     "LEGACY_DELTA_E_DATASET",
     "DipoleSlabWriter",
+    "authenticate_dipole_h5",
     "band_energies_on_full_bz",
     "require_dipole_bands",
     "require_dipole_basis",
@@ -296,7 +297,6 @@ def velocity_stamp(path, *, wfn, wfn_path) -> tuple[str, str, np.ndarray]:
     ``prov_wfn_sha256``.  A ``psp.get_dipole_mtxels`` file has no
     ``velocity`` attribute: it is the DFT ``p + i[V_NL, r]``.
     """
-    import h5py
     from common.parallel_transport import wfn_fingerprint
 
     def text(value):
@@ -311,6 +311,151 @@ def velocity_stamp(path, *, wfn, wfn_path) -> tuple[str, str, np.ndarray]:
                                    want=wfn_fingerprint(wfn))
     label = text(attrs.get("velocity", "p + i[V_NL, r] (DFT velocity)"))
     return str(label), str(text(attrs.get(DIPOLE_BASIS_ATTR, "dft"))), energies
+
+
+def _attr_str(val, default: str = "") -> str:
+    if val is None:
+        return default
+    if isinstance(val, (bytes, np.bytes_)):
+        return bytes(val).decode("utf-8", "replace")
+    return str(val)
+
+
+def _attr_bool(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, (bytes, np.bytes_, str)):
+        s = _attr_str(val).strip().lower()
+        return s in ("1", "true", "yes", "on")
+    return bool(int(np.asarray(val).reshape(-1)[0]))
+
+
+def authenticate_dipole_h5(
+    dipole_path,
+    *,
+    wfn=None,
+    wfn_path=None,
+    wfn_sha256: str | None = None,
+    nk: int | None = None,
+    nb_needed: int | None = None,
+    band_window: tuple[int, int] | None = None,
+    require_basis: bool = False,
+    expected_skip_vnl: bool | None = None,
+    expected_vnl_mode: str | None = None,
+    expected_hubbard: bool | None = None,
+    expected_bispinor: bool | None = None,
+    expected_nspinor: int | None = None,
+    require_vnl: bool = False,
+    mesh=None,
+    where: str = "dipole consumer",
+    gate_name: str = "dipole_provenance",
+) -> dict:
+    """Single mandatory authentication entry point for ``dipole.h5`` across GW & BSE.
+
+    Unifies the 4 previously divergent dipole validation paths (``qsgw_head``,
+    ``head_correction``, ``absorption_common``/``bse_densify``, ``exciton_bands``):
+    always validates format v2, WFN fingerprint (never skipped under
+    ``LORRAX_SANITY=0``), full-BZ ``nk``, band window coverage, and operator
+    stamps (``skip_vnl``, ``vnl_mode``, ``hubbard``, ``bispinor``, ``nspinor``).
+    Uses rank-0 read + broadcast when ``mesh`` is provided.
+    """
+    from .commit_state import rank0_read_payload
+    from .tagged_arrays import file_content_sha256
+
+    def _read_meta():
+        with open_h5_settled(str(dipole_path), "r") as h5:
+            attrs = dict(h5.attrs)
+            shape = (
+                tuple(int(s) for s in h5[DIPOLE_DATASET].shape)
+                if DIPOLE_DATASET in h5 else ()
+            )
+        return attrs, shape
+
+    attrs, shape = rank0_read_payload(
+        str(dipole_path), stage="dipole.authenticate", read=_read_meta, mesh=mesh,
+    )
+    require_dipole_format(attrs, dipole_path=dipole_path)
+
+    eff_wfn_path = wfn_path or (getattr(wfn, "_filename", None) if wfn is not None else None)
+    if require_basis and eff_wfn_path is not None:
+        require_dipole_basis(attrs, dipole_path=dipole_path, wfn_path=eff_wfn_path)
+
+    want_sha = wfn_sha256
+    if want_sha is None and wfn is not None:
+        from common.parallel_transport import wfn_fingerprint
+        want_sha = wfn_fingerprint(wfn)
+    if want_sha is not None:
+        require_dipole_wfn_fingerprint(
+            attrs, dipole_path=dipole_path,
+            wfn_path=eff_wfn_path or "<WFN>", want=str(want_sha),
+        )
+
+    if nk is not None:
+        require_dipole_k_grid(attrs, nk=int(nk), dipole_path=dipole_path)
+
+    nb_rows = int(shape[2]) if len(shape) == 4 else int(attrs.get("nbands", 0))
+    nb_cols = int(shape[3]) if len(shape) == 4 else int(attrs.get("nbands", 0))
+    if band_window is not None:
+        require_dipole_bands(
+            attrs, nb_cols, int(band_window[0]), int(band_window[1]),
+            dipole_path=dipole_path, where=where,
+        )
+    elif nb_needed is not None and int(nb_needed) > 0:
+        require_dipole_bands(
+            attrs, nb_cols, 0, int(nb_needed),
+            dipole_path=dipole_path, where=where,
+        )
+
+    mismatches: list[str] = []
+    skip_vnl_file = _attr_bool(attrs.get("skip_vnl", attrs.get("prov_skip_vnl", 0)), False)
+    if require_vnl and skip_vnl_file:
+        mismatches.append("skip_vnl=True (missing i[V_NL, r] nonlocal commutator)")
+    if expected_skip_vnl is not None and skip_vnl_file != bool(expected_skip_vnl):
+        mismatches.append(f"skip_vnl: file={skip_vnl_file} vs expected={bool(expected_skip_vnl)}")
+    vnl_mode_file = _attr_str(attrs.get("prov_vnl_mode", attrs.get("vnl_mode", "")))
+    if expected_vnl_mode is not None and vnl_mode_file and vnl_mode_file != str(expected_vnl_mode):
+        mismatches.append(f"vnl_mode: file={vnl_mode_file!r} vs expected={str(expected_vnl_mode)!r}")
+    hubbard_raw = attrs.get("prov_hubbard", attrs.get("hubbard_u_included", None))
+    if expected_hubbard is not None and hubbard_raw is not None:
+        hub_file = _attr_bool(hubbard_raw, False)
+        if hub_file != bool(expected_hubbard):
+            mismatches.append(f"hubbard: file={hub_file} vs expected={bool(expected_hubbard)}")
+    bispinor_raw = attrs.get("prov_bispinor", attrs.get("bispinor", None))
+    if expected_bispinor is not None and bispinor_raw is not None:
+        bisp_file = _attr_bool(bispinor_raw, False)
+        if bisp_file != bool(expected_bispinor):
+            mismatches.append(f"bispinor: file={bisp_file} vs expected={bool(expected_bispinor)}")
+    nspinor_raw = attrs.get("prov_nspinor", attrs.get("nspinor", None))
+    if expected_nspinor is not None and nspinor_raw is not None:
+        ns_file = int(np.asarray(nspinor_raw).reshape(-1)[0])
+        if ns_file != int(expected_nspinor):
+            mismatches.append(f"nspinor: file={ns_file} vs expected={int(expected_nspinor)}")
+
+    if mismatches:
+        raise ValueError(
+            f"GATE {gate_name}: dipole operator provenance mismatch for {dipole_path!s} "
+            f"({where}): " + "; ".join(mismatches)
+        )
+
+    op_sig = (
+        f"skip_vnl={int(skip_vnl_file)};vnl_mode={vnl_mode_file};"
+        f"basis={_attr_str(attrs.get(DIPOLE_BASIS_ATTR, 'dft'))};"
+        f"bispinor={'' if bispinor_raw is None else int(_attr_bool(bispinor_raw))};"
+        f"hubbard={'' if hubbard_raw is None else int(_attr_bool(hubbard_raw))}"
+    )
+    return {
+        "attrs": attrs,
+        "shape": shape,
+        "nk": int(attrs.get("nk", shape[1] if len(shape) == 4 else -1)),
+        "nb_rows": nb_rows,
+        "nb_cols": nb_cols,
+        "skip_vnl": skip_vnl_file,
+        "vnl_mode": vnl_mode_file,
+        "basis": _attr_str(attrs.get(DIPOLE_BASIS_ATTR, "dft")),
+        "wfn_sha256": _attr_str(attrs.get("prov_wfn_sha256", "")),
+        "operator_sig": op_sig,
+        "dipole_sha256": file_content_sha256(dipole_path),
+    }
 
 
 @functools.lru_cache(maxsize=None)

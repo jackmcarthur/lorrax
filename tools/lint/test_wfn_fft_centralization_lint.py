@@ -67,7 +67,6 @@ _RULE1_LEGACY_RATCHET: dict[str, int] = {
     "src/centroid/es_nufft.py": 1,
     "src/centroid/refine_objective.py": 1,
     "src/centroid/refine_probes.py": 6,
-    "src/common/psi_G_store.py": 1,      # Wave 29G Lane 3 direct LocalFourierPlan -> H5 migrates to SphereBoxPlan
 }
 
 #: Exact monotonic ratchet for Rule 2 (complex .at[...].add/.set G-to-box scatter).
@@ -82,10 +81,8 @@ _RULE2_LEGACY_RATCHET: dict[str, int] = {
 
 #: Exact monotonic ratchet for Rule 3 (rogue direct-DFT phase GEMMs on G-spheres).
 _RULE3_LEGACY_RATCHET: dict[str, int] = {
-    # Temporary entries — burn to 0 after Wave 29H H3/H5 merge:
+    # Temporary entries — burn to 0 after Wave 29H H3 merges:
     "src/centroid/refine_face.py": 3,
-    "src/common/psi_G_store.py": 2,
-    "src/isdf/zeta_mubatch.py": 2,
 }
 
 #: Non-wavefunction-sphere legacy reference retained solely for unit tests.

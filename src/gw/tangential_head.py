@@ -378,8 +378,22 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 any(head_identity[key]!=value for key,value in handle['identity'].items()
                     if key in head_identity)):
             raise ValueError('GATE tangential_head_identity: current ladder and head identities differ')
-        head=dict(scalar,identity=handle['identity'],body_digest=handle['digest'])
+        from file_io.tagged_arrays import _array_sha256, build_artifact_identity
+        _head_art = build_artifact_identity(
+            cfg=config, meta=meta,
+            sections=("head", "coulomb"),
+            extras={
+                "head": {
+                    "head_model": str(scalar.get("model", "")),
+                    "omega_p_sha256": _array_sha256(scalar.get("Omega_p")),
+                    "b_p_sha256": _array_sha256(scalar.get("B_p")),
+                },
+            },
+        )
+        head=dict(scalar,identity=handle['identity'],body_digest=handle['digest'],
+                  head_digest=_head_art['digest'])
         head['provenance']=dict(head['provenance'],body_digest=handle['digest'],
+            head_digest=_head_art['digest'],
             head_identity=dict(handle['identity'],**head_identity))
         iteration=dataclasses.replace(response,
             sigma_energies_ry=np.asarray(wfns.enk[:,wfns.slices.sigma]),
@@ -449,7 +463,22 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
         v_op = QirrOperator.of(V_q)
         v_src = VSource.of(v_op.values)
         q0_hits = np.flatnonzero(np.asarray(v_op.full_rows) == 0)
-        v_is_q0_rep = (v_src.ndim == 3 and q0_hits.size == 1 and int(v_op.sym_idx[0]) == 0)
+        _s0 = int(v_op.sym_idx[0]) if np.asarray(v_op.sym_idx).size > 0 else -1
+        _perm0 = np.asarray(v_op.sym_perm)
+        _ltab0 = np.asarray(v_op.L_table)
+        _q0_is_id_op = (
+            0 <= _s0 < int(v_op.n_sym_spatial)
+            and _s0 < _perm0.shape[0]
+            and np.array_equal(_perm0[_s0], np.arange(_perm0.shape[1], dtype=_perm0.dtype))
+            and _s0 < _ltab0.shape[0]
+            and not np.any(_ltab0[_s0])
+        )
+        v_is_q0_rep = (
+            v_src.ndim == 3
+            and q0_hits.size == 1
+            and int(v_op.irr_idx[0]) == int(q0_hits[0])
+            and _q0_is_id_op
+        )
         q0_rep = int(q0_hits[0]) if v_is_q0_rep else -1
         v_has_q0_row = bool(v_is_q0_rep and v_src.is_resident)
         _owns_v_gamma = False
@@ -673,7 +702,24 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             elapsed_s=_time.perf_counter() - _t_head0,
             details=_head_details,
         )
-    head.update(identity=handle["identity"], body_digest=handle["digest"], completion=True)
+    from file_io.tagged_arrays import _array_sha256, build_artifact_identity
+    _head_art = build_artifact_identity(
+        cfg=config, meta=meta,
+        sections=("head", "coulomb"),
+        extras={
+            "head": {
+                "head_model": str(head.get("model", "")),
+                "omega_p_sha256": _array_sha256(head.get("Omega_p")),
+                "b_p_sha256": _array_sha256(head.get("B_p")),
+            },
+        },
+    )
+    head.update(
+        identity=handle["identity"],
+        body_digest=handle["digest"],
+        head_digest=_head_art["digest"],
+        completion=True,
+    )
     iteration = IterationHeadSamples(omegas=points, samples=tuple(samples),
         sigma_energies_ry=np.asarray(wfns.enk[:, wfns.slices.sigma]),
         sigma_occupations=np.asarray(wfns.occ[:, wfns.slices.sigma]) if occupation_state is None else

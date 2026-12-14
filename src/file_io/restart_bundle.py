@@ -32,7 +32,8 @@ from common.collectives import (
 )
 from runtime.padding import (authenticate_axis, authenticate_padded_axis,
     mesh_divisor, pad_to_axis, padded_axis, padded_mu_axis, padded_mu_extent)
-from .tagged_arrays import (BAND_WINDOW_SCHEMA_DATASET, BAND_WINDOW_SCHEMA_VERSION,
+from .tagged_arrays import (ARTIFACT_IDENTITY_DATASET, BAND_WINDOW_SCHEMA_DATASET,
+    BAND_WINDOW_SCHEMA_VERSION,
     BAND_WINDOW_CARRIER_DATASET, BISPINOR_V_RECEIPT_DATASET,
     CHARGE_ZETA_IDENTITY_DATASET, COULOMB_POLICY_DATASET,
     DOWNFOLD_PROVENANCE_GROUP, RESTART_LOGICAL_SHAPE_ATTR,
@@ -41,8 +42,10 @@ from .tagged_arrays import (BAND_WINDOW_SCHEMA_DATASET, BAND_WINDOW_SCHEMA_VERSI
     _decode_charge_zeta_identity, _encode_charge_zeta_identity,
     _loaded_band_axis, _log_restart_write, _logical_storage_shape,
     _mu_logical_shape, _restart_write_log_on, _shape_receipt_attrs,
-    _stamp_qirr, _validate_shape_receipt, coulomb_policy_from_config,
-    compare_coulomb_policy, parse_coulomb_policy, format_coulomb_policy)
+    _stamp_qirr, _validate_shape_receipt, allow_legacy_unstamped,
+    coulomb_policy_from_config,
+    compare_coulomb_policy, parse_coulomb_policy, format_coulomb_policy,
+    read_artifact_identity)
 from .commit_state import (GUARD_SETTLE_S, assert_committed, open_h5_settled,
                            rank0_read_payload, set_commit_state)
 
@@ -578,7 +581,9 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                                lazy_disk_v: bool = False,
                                validate_window: bool = False,
                                band_slices=None, n_rmu_logical=None,
-                               derive_psi_mun: bool = True):
+                               derive_psi_mun: bool = True,
+                               expected_kgrid=None,
+                               expected_nspinor: int | None = None):
     """Read raw parent faces (band-distributed) and canonical tensors through SlabIO.
 
     All metadata, window validation, Coulomb policy, and centroid/charge stamps
@@ -627,6 +632,10 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             centroid_hashes, charge_rep = (
                 _read_centroid_and_charge_stamps_from_open_h5(f))
             bare_lr_meta = _read_bare_lr_meta_from_open_h5(f)
+            stored_kgrid = (
+                tuple(int(x) for x in np.asarray(f["kgrid"][()]).reshape(-1))
+                if "kgrid" in f else None)
+            artifact_identity = read_artifact_identity(f)
             return {
                 "format_version": fmt,
                 "parent_k_rows": p_k_rows,
@@ -641,6 +650,8 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                 "centroid_hashes": centroid_hashes,
                 "charge_representation": charge_rep,
                 "bare_lr_meta": bare_lr_meta,
+                "kgrid": stored_kgrid,
+                "artifact_identity": artifact_identity,
             }
 
     meta = rank0_read_payload(
@@ -658,6 +669,8 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     centroid_hashes = meta["centroid_hashes"]
     charge_representation = meta["charge_representation"]
     bare_lr_meta = meta["bare_lr_meta"]
+    stored_kgrid = meta["kgrid"]
+    artifact_identity = meta["artifact_identity"]
 
     divisor = mesh_divisor(mesh_xy)
     n_rmu_disk = int(shapes["V_qmunu"][-1])
@@ -666,6 +679,18 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     nspinor = _check_nspinor(
         shapes["psi_parent_y"][2],
         f"read_restart_state_from_h5({filename})")
+    if expected_kgrid is not None and stored_kgrid is not None:
+        want_kg = tuple(int(x) for x in expected_kgrid)
+        if tuple(int(x) for x in stored_kgrid) != want_kg:
+            raise ValueError(
+                f"GATE restart_kgrid_mismatch: {filename} has "
+                f"kgrid={tuple(int(x) for x in stored_kgrid)} but this run has "
+                f"kgrid={want_kg}; regenerate with restart = false.")
+    if expected_nspinor is not None and int(nspinor) != int(expected_nspinor):
+        raise ValueError(
+            f"GATE restart_nspinor_mismatch: {filename} stores psi_parent_y with "
+            f"nspinor={int(nspinor)} but this run expects nspinor={int(expected_nspinor)}; "
+            f"regenerate with restart = false.")
 
     # Integrity cross-check of the stamped transverse extent against the
     # dataset it describes (audit 2026-07-28: the stamp used to be
@@ -987,7 +1012,6 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             np.ascontiguousarray(enk_full),
             NamedSharding(mesh_xy, P(None, None)))
 
-    del nspinor  # gated above; the extent itself rides on the arrays
     return SimpleNamespace(
         V_qmunu=V_qmunu, S_qmunu=S_qmunu, enk_full=enk_full,
         V0_noG0_munu=V0_noG0_munu, G0_mu_nu=G0_mu_nu,
@@ -1003,6 +1027,9 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
         centroid_hashes=centroid_hashes,
         charge_representation=charge_representation,
         bare_lr_channels=bare_lr_channels,
+        kgrid=stored_kgrid,
+        nspinor=int(nspinor),
+        artifact_identity=artifact_identity,
     )
 
 
@@ -1064,7 +1091,9 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
                               n_rmu_logical=None, *, retain_v_wedge=False,
                               return_v_host_spill: bool = False,
                               lazy_disk_v: bool = False,
-                              derive_psi_mun: bool = True):
+                              derive_psi_mun: bool = True,
+                              expected_kgrid=None,
+                              expected_nspinor: int | None = None):
     """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis.
 
     Window authentication, geometry, Coulomb policy, and centroid/charge
@@ -1090,7 +1119,9 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
         validate_window=True,
         band_slices=band_slices,
         n_rmu_logical=n_rmu_logical,
-        derive_psi_mun=bool(derive_psi_mun))
+        derive_psi_mun=bool(derive_psi_mun),
+        expected_kgrid=expected_kgrid,
+        expected_nspinor=expected_nspinor)
 
 
 class _AsyncRestartWriteSession:
@@ -1222,6 +1253,7 @@ def open_restart_bundle_v3_session(
     bispinor_v_receipt: str | None = None,
     file_attrs: dict | None = None,
     bare_lr_channels: dict | None = None,
+    artifact_identity: dict | None = None,
 ) -> _AsyncRestartWriteSession:
     """Open ONE async schema-v3 ``SlabIO`` session for a restart bundle (``mode='w'`` or ``'a'``)."""
     import time as _time
@@ -1482,6 +1514,14 @@ def open_restart_bundle_v3_session(
                 COULOMB_POLICY_DATASET,
                 np.asarray(format_coulomb_policy(coulomb_policy or {})
                            .encode("utf-8"), dtype="S"))
+            if artifact_identity is not None:
+                io.write_attr(
+                    ARTIFACT_IDENTITY_DATASET,
+                    np.asarray(
+                        json.dumps(artifact_identity, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                        dtype="S",
+                    ),
+                )
         if psi_parent_y_transverse is not None:
             io.write_attr("n_rmu_transverse_logical", np.int64(n_T))
         if file_attrs:
@@ -1552,12 +1592,12 @@ def open_restart_bundle_v3_session(
         if bare_lr_plan is not None:
             from common.collectives import (
                 _is_cpu_array as _is_cpu_arr,
-                restore_from_host as _restore_from_host,
+                restore_any_host_spill as _restore_any_host_spill,
             )
             lr_grp, f_src, lr_disk_shape, *_ = bare_lr_plan
             _t0 = _time.time()
             if _is_host_spill(f_src):
-                f_dev = _restore_from_host(f_src, consume=False)
+                f_dev = _restore_any_host_spill(f_src, consume=False)
                 if isinstance(f_dev, jax.Array) and not _is_cpu_arr(f_dev):
                     owned_device_arrays.append(f_dev)
             else:
@@ -1938,6 +1978,8 @@ def _read_metadata_from_open_h5(f, *, w_series="w_rpa"):
         charge_representation=charge_rep,
         format_version=_restart_format_version(f),
         gw_compute_mode=str(np.asarray(f.attrs.get("gw_compute_mode", "")).astype(str)).lower(),
+        coulomb_policy=_read_coulomb_policy_from_open_h5(f),
+        artifact_identity=read_artifact_identity(f),
         w0_provenance=_read_w0_provenance_from_open_h5(f),
         window_receipt=_extract_window_receipt(f),
         psi_populated_band_range_rel=_populated_psi_band_range_rel(f),
@@ -4085,6 +4127,20 @@ def read_lr_channels_meta(filename: str, *, mesh=None) -> dict | None:
             hk = g.attrs["head_kernel"]
             meta["head_kernel"] = hk.decode("utf-8") if isinstance(hk, bytes) else str(hk)
             meta["screening_diagrams"] = _series_attr(g)
+            if "bvec" in g.attrs:
+                meta["bvec"] = np.asarray(g.attrs["bvec"], dtype=np.float64)
+            elif "bvec" in g:
+                meta["bvec"] = np.asarray(g["bvec"][()], dtype=np.float64)
+            if "cell_volume" in g.attrs:
+                meta["cell_volume"] = float(g.attrs["cell_volume"])
+            for _ak in ("centroid_md5", "wfn_fingerprint"):
+                if _ak in g.attrs:
+                    meta[_ak] = _decode_attr_str(g.attrs[_ak])
+            meta["coulomb_policy"] = (
+                parse_coulomb_policy(g.attrs.get("coulomb_policy"))
+                or _read_coulomb_policy_from_open_h5(f)
+            )
+            meta["artifact_identity"] = read_artifact_identity(f)
             if "W0_qmunu" in f:
                 from symmetry_maps import dataset_q_storage, read_tables
                 tbl = (read_tables(f, "W0_qmunu")
@@ -4220,6 +4276,13 @@ def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
                 "has_w0_lr": bool(LR_CHANNELS_GROUP in f),
                 "coulomb_policy": _read_coulomb_policy_from_open_h5(f),
                 "qp_state_source": qp_rec,
+                "charge_zeta_identity": (
+                    _decode_charge_zeta_identity(
+                        f[CHARGE_ZETA_IDENTITY_DATASET][()],
+                        where=f"Downfold parent {filename}")
+                    if CHARGE_ZETA_IDENTITY_DATASET in f else None
+                ),
+                "artifact_identity": read_artifact_identity(f),
                 "w0_provenance": w0_prov,
                 "centroids_charge_md5": _decode_attr_str(f.attrs.get("centroids_charge_md5")),
                 "present": tuple(n for n in ("V_qmunu", "W0_qmunu", "V_qmunu_nohead", "W0_qmunu_nohead") if n in f),
@@ -6261,6 +6324,14 @@ def validate_kin_ion_against_run(
 	band_stop: int | None = None,
 	nspinor: int | None = None,
 	kpoints_full_crys=None,
+	wfn=None,
+	expected_wfn_fingerprint: str | None = None,
+	expected_soc: bool | None = None,
+	expected_truncation_2d: bool | None = None,
+	expected_fft_grid=None,
+	expected_ngkmax: int | None = None,
+	expected_pseudopotentials=None,
+	allow_legacy: bool | None = None,
 	print_fn=print,
 ) -> dict:
 	"""Validate pristine kinetic+ionic provenance before its slab is read.
@@ -6268,7 +6339,9 @@ def validate_kin_ion_against_run(
 	kin_ion is an operator on psi_L, so no four-current carrier enters it.
 	``kpoints_full_crys`` (the run's ``(nk, 3)`` full-BZ list, the order it
 	indexes the unfolded slab with) is checked against the file's own
-	(:func:`check_kpoints_against_run`)."""
+	(:func:`check_kpoints_against_run`). Also enforces WFN fingerprint, SOC,
+	2D truncation, FFT grid, ngkmax, and pseudopotential provenance stamps
+	written by ``gw.kin_ion_io``."""
 	raw_path = os.fspath(h5_path)
 	if not os.path.exists(raw_path):
 		raise FileNotFoundError(f"kin_ion file not found: {raw_path}")
@@ -6314,6 +6387,99 @@ def validate_kin_ion_against_run(
 		raise ValueError(
 			f"kin_ion.h5 has {int(attrs['_shape'][1])} bands but the run "
 			f"needs {int(band_stop)}.")
+
+	def _decode_attr_str(val) -> str:
+		if isinstance(val, bytes):
+			return val.decode("utf-8", "replace").strip()
+		if isinstance(val, np.ndarray) and val.ndim == 0:
+			return _decode_attr_str(val.item())
+		return str(val).strip()
+
+	_legacy_ok = allow_legacy_unstamped() if allow_legacy is None else bool(allow_legacy)
+	want_fp = expected_wfn_fingerprint
+	if want_fp is None and wfn is not None:
+		from common.parallel_transport import wfn_fingerprint as _wfn_fp
+		want_fp = _wfn_fp(wfn)
+	if expected_fft_grid is None and wfn is not None and getattr(wfn, "fft_grid", None) is not None:
+		expected_fft_grid = wfn.fft_grid
+	if expected_ngkmax is None and wfn is not None and getattr(wfn, "ngkmax", None) is not None:
+		expected_ngkmax = int(wfn.ngkmax)
+
+	if want_fp is not None:
+		stored_fp_raw = attrs.get("wfn_fingerprint")
+		stored_fp = "" if stored_fp_raw is None else _decode_attr_str(stored_fp_raw)
+		if not stored_fp:
+			if not _legacy_ok:
+				raise ValueError(
+					f"GATE kin_ion_provenance: {raw_path} lacks wfn_fingerprint stamp; "
+					"regenerate kin_ion.h5 from this WFN (or opt in via "
+					"LORRAX_ALLOW_LEGACY_UNSTAMPED=1).")
+		elif stored_fp != str(want_fp):
+			raise ValueError(
+				f"GATE kin_ion_provenance: {raw_path} wfn_fingerprint={stored_fp!r} "
+				f"does not match this run's WFN fingerprint {str(want_fp)!r}; "
+				"regenerate kin_ion.h5 from this WFN.")
+
+	stored_soc = attrs.get("soc")
+	if expected_soc is not None:
+		if stored_soc is None:
+			if not _legacy_ok:
+				raise ValueError(
+					f"GATE kin_ion_provenance: {raw_path} lacks 'soc' stamp "
+					f"(expected soc={bool(expected_soc)}).")
+		elif bool(stored_soc) != bool(expected_soc):
+			raise ValueError(
+				f"GATE kin_ion_provenance: {raw_path} has soc={bool(stored_soc)} "
+				f"but this run requires soc={bool(expected_soc)}; regenerate kin_ion.h5.")
+	elif nspinor is not None and int(nspinor) == 1 and stored_soc is not None and bool(stored_soc):
+		raise ValueError(
+			f"GATE kin_ion_provenance: {raw_path} has soc=True but this run uses "
+			"nspinor=1 (scalar non-SOC WFN); regenerate kin_ion.h5.")
+
+	stored_trunc = attrs.get("truncation_2d")
+	want_trunc = (
+		bool(expected_truncation_2d)
+		if expected_truncation_2d is not None
+		else ((int(sys_dim) == 2) if (sys_dim is not None and stored_trunc is not None) else None)
+	)
+	if want_trunc is not None:
+		if stored_trunc is None:
+			if expected_truncation_2d is not None and not _legacy_ok:
+				raise ValueError(
+					f"GATE kin_ion_provenance: {raw_path} lacks 'truncation_2d' stamp "
+					f"(expected truncation_2d={bool(want_trunc)}).")
+		elif bool(stored_trunc) != bool(want_trunc):
+			raise ValueError(
+				f"GATE kin_ion_provenance: {raw_path} has truncation_2d={bool(stored_trunc)} "
+				f"but this run requires truncation_2d={bool(want_trunc)}; regenerate kin_ion.h5.")
+
+	if expected_fft_grid is not None and "fft_grid" in attrs:
+		got_fg = tuple(int(x) for x in np.asarray(attrs["fft_grid"]).reshape(-1))
+		want_fg = tuple(int(x) for x in np.asarray(expected_fft_grid).reshape(-1))
+		if got_fg != want_fg:
+			raise ValueError(
+				f"GATE kin_ion_provenance: {raw_path} has fft_grid={got_fg} "
+				f"but this run uses fft_grid={want_fg}; regenerate kin_ion.h5.")
+
+	if expected_ngkmax is not None and "ngkmax" in attrs:
+		got_ngk = int(attrs["ngkmax"])
+		if got_ngk != int(expected_ngkmax):
+			raise ValueError(
+				f"GATE kin_ion_provenance: {raw_path} has ngkmax={got_ngk} "
+				f"but this run uses ngkmax={int(expected_ngkmax)}; regenerate kin_ion.h5.")
+
+	if expected_pseudopotentials is not None and "pseudopotentials" in attrs:
+		want_psp = (
+			expected_pseudopotentials
+			if isinstance(expected_pseudopotentials, str)
+			else str(list(expected_pseudopotentials))
+		)
+		got_psp = _decode_attr_str(attrs["pseudopotentials"])
+		if got_psp != want_psp:
+			raise ValueError(
+				f"GATE kin_ion_provenance: {raw_path} has pseudopotentials={got_psp!r} "
+				f"but this run uses {want_psp!r}; regenerate kin_ion.h5.")
+
 	print_fn("  kin_ion: pristine T+V_loc+V_NL; Hartree is built live in G-space.")
 	return attrs
 
@@ -6828,6 +6994,50 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     rmu_idx = np.asarray(zl.r_mu_fft_idx).astype(int)
     if int(rmu_idx.shape[0]) != int(zx["n_mu_logical"]):
         raise ValueError("VQ restart and zeta metadata disagree on logical centroids")
+    if agreed_path_exists(restart_file, is_file=True, mesh=mesh):
+        from file_io.wfn_basis import centroid_table_md5 as _cent_md5
+        def _read_vq_restart_stamps():
+            with open_h5_settled(restart_file, "r") as _rf:
+                _cm = _decode_attr_str(_rf.attrs.get("centroids_charge_md5"))
+                _rfp = None
+                from file_io.qp_wfn import QP_STATE_SOURCE_DATASET as _QP_DS
+                if _QP_DS in _rf:
+                    try:
+                        _raw = _rf[_QP_DS][()]
+                        _b = _raw if isinstance(_raw, bytes) else np.asarray(_raw).tobytes()
+                        _obj = json.loads(_b.decode("utf-8", "strict").rstrip("\x00"))
+                        if isinstance(_obj, dict):
+                            _rfp = _obj.get("wfn_fingerprint")
+                    except Exception:
+                        _rfp = None
+                return _cm, _rfp
+        _stamped_c_md5, _r_fp = rank0_read_payload(
+            restart_file, stage="restart.read_vq_payload.stamps",
+            read=_read_vq_restart_stamps, mesh=mesh,
+        )
+        if _stamped_c_md5:
+            _zeta_c_md5 = _cent_md5(rmu_idx, lattice, box)
+            if str(_zeta_c_md5) != str(_stamped_c_md5):
+                raise ValueError(
+                    f"GATE vq_zeta_centroids_mismatch: {zeta_file} centroid table md5="
+                    f"{_zeta_c_md5!r} disagrees with {restart_file} centroids_charge_md5="
+                    f"{_stamped_c_md5!r}; regenerate matching zeta_q.h5 and restart bundle."
+                )
+        _z_prov_raw = getattr(zl, "fit_provenance", None)
+        _z_fp = None
+        if _z_prov_raw:
+            try:
+                _z_prov = json.loads(str(_z_prov_raw))
+                if isinstance(_z_prov, dict):
+                    _z_fp = _z_prov.get("wfn_fingerprint")
+            except Exception:
+                _z_fp = None
+        if _r_fp and _z_fp and str(_r_fp) != str(_z_fp):
+            raise ValueError(
+                f"GATE vq_zeta_wfn_mismatch: {zeta_file} wfn_fingerprint={_z_fp!r} "
+                f"disagrees with {restart_file} wfn_fingerprint={_r_fp!r}; "
+                "regenerate matching zeta_q.h5 and restart bundle."
+            )
     rmu_idx = np.pad(rmu_idx, ((0, int(zx["psi"].shape[-1]) - rmu_idx.shape[0]), (0, 0)))
     zx["zeta_cutoff"] = float(zl.zeta_cutoff_ry)
     ifmax = np.asarray(zl.ifmax)
@@ -7382,9 +7592,33 @@ def read_eqp_energies(eqp_file: str, sym, band_window: tuple[int, int]) -> jax.A
 #: members (eV).  A constant, not a deck key: a file above it is not a
 #: star-symmetric QP spectrum.
 EQP_STAR_SPREAD_TOL_EV = 1.0e-3
+EQP_DFT_MATCH_TOL_EV = 1.0e-3 * RYD_TO_EV
 
 
-def _eqp_on_full_bz(sym, eqp_file: str, e_dft_full_ev: np.ndarray | None) -> np.ndarray:
+def _read_eqp_wfn_fingerprint_comment(eqp_file: str) -> str | None:
+    """Return optional ``# lorrax_wfn_fingerprint=<fp>`` header stamp from an eqp text file."""
+    if not eqp_file or not os.path.isfile(eqp_file):
+        return None
+    with open(eqp_file, encoding="utf-8", errors="replace") as fh:
+        for idx, line in enumerate(fh):
+            if idx > 32:
+                break
+            s = line.strip()
+            if s.startswith("#") and "lorrax_wfn_fingerprint=" in s:
+                _, _, rhs = s.partition("lorrax_wfn_fingerprint=")
+                fp = rhs.strip().split()[0] if rhs.strip() else ""
+                return fp or None
+    return None
+
+
+def _eqp_on_full_bz(
+    sym,
+    eqp_file: str,
+    e_dft_full_ev: np.ndarray | None,
+    *,
+    wfn_fingerprint: str | None = None,
+    dft_match_tol_ev: float | None = None,
+) -> np.ndarray:
     """A BerkeleyGW eqp file's QP energies on the full BZ, ``(nk_tot, nb)`` eV.
 
     The file is read in one of two forms, decided by its block count:
@@ -7428,10 +7662,18 @@ def _eqp_on_full_bz(sym, eqp_file: str, e_dft_full_ev: np.ndarray | None) -> np.
     from symmetry_maps import unfold_file_wedge_to_full_bz
 
     name = os.path.basename(eqp_file)
+    if wfn_fingerprint:
+        stamped_eqp_fp = _read_eqp_wfn_fingerprint_comment(eqp_file)
+        if stamped_eqp_fp and str(stamped_eqp_fp) != str(wfn_fingerprint):
+            raise ValueError(
+                f"GATE eqp_wfn_fingerprint_mismatch: {name} carries "
+                f"lorrax_wfn_fingerprint={stamped_eqp_fp!r} but this run's WFN has "
+                f"{str(wfn_fingerprint)!r}; regenerate eqp from this WFN.")
     kpts_file, _e_dft_file, e_qp_file, band_offset = read_bgw_eqp(eqp_file)
     nk_file = int(e_qp_file.shape[0])
     k_full = np.asarray(sym.unfolded_kpts, dtype=np.float64)
     nk_tot = int(k_full.shape[0])
+    caller_supplied_e_dft = e_dft_full_ev is not None
 
     if nk_file > nk_tot:
         raise ValueError(
@@ -7455,20 +7697,49 @@ def _eqp_on_full_bz(sym, eqp_file: str, e_dft_full_ev: np.ndarray | None) -> np.
                     f"every k of this wavefunction's grid.")
             own[ik] = hits[0]
         e_qp_full = np.asarray(e_qp_file)[own]
+        e_dft_from_file_full = np.asarray(_e_dft_file, dtype=np.float64)[own]
         if e_dft_full_ev is None:
-            e_dft_full_ev = np.asarray(_e_dft_file)[own]
+            e_dft_full_ev = e_dft_from_file_full
     elif nk_file == int(sym.nk_red):
         # FILE WEDGE: the service's unfold.
         e_qp_full = np.asarray(unfold_file_wedge_to_full_bz(sym, e_qp_file))
+        e_dft_from_file_full = np.asarray(
+            unfold_file_wedge_to_full_bz(sym, _e_dft_file), dtype=np.float64)
         if e_dft_full_ev is None:
-            e_dft_full_ev = np.asarray(
-                unfold_file_wedge_to_full_bz(sym, _e_dft_file))
+            e_dft_full_ev = e_dft_from_file_full
     else:
         raise ValueError(
             f"{name} holds {nk_file} k-blocks, but this deck's file wedge has "
             f"{int(sym.nk_red)} and its full BZ {nk_tot}.  The reader takes "
             f"either the wedge LORRAX's GW writes or exactly one block for "
             f"every full-BZ k.")
+
+    # ---- GATE eqp_dft_energy_match: verify E_DFT column against deck WFN ----
+    if caller_supplied_e_dft:
+        n_cmp = min(int(e_dft_from_file_full.shape[1]), int(np.shape(e_dft_full_ev)[1]))
+        if n_cmp > 0:
+            tol_dft_ev = (
+                EQP_DFT_MATCH_TOL_EV if dft_match_tol_ev is None else float(dft_match_tol_ev)
+            )
+            e_file_cmp = e_dft_from_file_full[:, :n_cmp]
+            e_run_cmp = np.asarray(e_dft_full_ev, dtype=np.float64)[:, :n_cmp]
+            valid = ~np.isnan(e_file_cmp) & ~np.isnan(e_run_cmp)
+            if np.any(valid):
+                diffs = np.where(valid, np.abs(e_file_cmp - e_run_cmp), 0.0)
+                flat_idx = int(np.argmax(diffs))
+                k_bad, b_bad = np.unravel_index(flat_idx, diffs.shape)
+                max_diff = float(diffs[k_bad, b_bad])
+                if max_diff > tol_dft_ev:
+                    raise ValueError(
+                        f"GATE eqp_dft_energy_match: {eqp_file}: E_DFT column "
+                        f"disagrees with the running WFN's eigenvalues by "
+                        f"{max_diff:.6f} eV (> tolerance {tol_dft_ev:.6f} eV) at "
+                        f"full-BZ k {int(k_bad)} {k_full[int(k_bad)].tolist()}, "
+                        f"band {band_offset + int(b_bad) + 1}: "
+                        f"eqp E_DFT={float(e_file_cmp[k_bad, b_bad]):+.6f} eV vs "
+                        f"WFN E_DFT={float(e_run_cmp[k_bad, b_bad]):+.6f} eV.  "
+                        f"This eqp file was generated from a different WFN / XC / "
+                        f"pseudopotential; regenerate eqp from this WFN.")
 
     # ---- the applied shifts must be star-symmetric ---------------------
     n = min(int(e_qp_full.shape[1]), int(np.shape(e_dft_full_ev)[1]))
@@ -7614,7 +7885,13 @@ def apply_eqp_corrections(
             f"and the WFN in {os.path.basename(input_file)} are not the same "
             f"k-grid.")
 
-    e_qp_full_ev = _eqp_on_full_bz(sym, eqp_file, enk_full * ry_to_ev)
+    try:
+        from common.parallel_transport import wfn_fingerprint as _wfn_fp
+        _eqp_wfn_fp = _wfn_fp(wfn)
+    except Exception:
+        _eqp_wfn_fp = None
+    e_qp_full_ev = _eqp_on_full_bz(
+        sym, eqp_file, enk_full * ry_to_ev, wfn_fingerprint=_eqp_wfn_fp)
 
     # This consumer's band axis is already LOCAL to the deck's ``b0``
     # (``enk_full`` spans [b0, b4) and the eqp window starts at b0), so
