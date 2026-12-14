@@ -663,6 +663,21 @@ def construct_diagonal_sector_round(samples, moments, meta, config, geometry, *,
         keep_budget=recipe['pole_budget'],retain_span=True,gram_keep=_SECTOR_GRAM_KEEP(),
         beside=budget.ledger.price(row))
     model,signed,vectors,diagnostics,y=reduced
+    real=int(geometry['real'])
+    finite=diagnostics[0].get('ritz_eigh_finite')
+    if finite is not None and not bool(np.all(np.asarray(finite)[:real])):
+        from distrib_la import native_eigh_jacobi
+        import warnings
+        warnings.warn(
+            f"tangential {geometry['sector']} round: local eigh returned non-finite eigenpairs; "
+            "re-solved the round by Jacobi",
+            RuntimeWarning, stacklevel=1,
+        )
+        del reduced,model,signed,vectors,diagnostics,y
+        reduced=reduce_round(states,infinity,tables,real=real,mesh_xy=mesh_xy,
+            native_eigh=native_eigh_jacobi,ordered=True,odd_moments=True,
+            keep_budget=recipe['pole_budget'],retain_span=True,gram_keep=_SECTOR_GRAM_KEEP())
+        model,signed,vectors,diagnostics,y=reduced
     _sector_gates(diagnostics,geometry['sector'],geometry['ids'],geometry['real'])
     # The returned planner must not retain the just-consumed full sample and
     # moment arrays through its accounting view after the caller releases them.
@@ -715,6 +730,11 @@ def _sector_gates(diagnostics, sector, ids, real):
                              f"passed={reduction[name][:real].tolist()}, "
                              f"Gram min/max={reduction['gram_min_relative'][:real].tolist()}, "
                              f"paired Schur S min/max={reduction['paired_min_relative'][:real].tolist()}; no repair")
+    if 'ritz_eigh_finite' not in reduction or not np.all(reduction['ritz_eigh_finite'][:real]):
+        raise ValueError(f"GATE tangential_sector_ritz_eigh_finite: sector={sector}, "
+                         f"parents={list(ids)[:real]}, "
+                         f"passed={reduction['ritz_eigh_finite'][:real].tolist() if 'ritz_eigh_finite' in reduction else 'missing'}; "
+                         "want: finite eigenvalues and eigenvectors of all sector eigensolves")
     if not np.all(zero['zero_policy'][:real]):
         bad=np.flatnonzero(~np.asarray(zero['zero_policy'][:real]))
         raise ValueError(f"GATE tangential_sector_zero_ritz: sector={sector}, parents={[list(ids)[i] for i in bad]}, "
@@ -976,6 +996,10 @@ def staged_cross(sectors, read, ids, real, meta, *, mesh_xy, sample_ids, cross_e
             raise ValueError(f'GATE tangential_sector_{name}: sector=CT, parents={[ids[i] for i in bad]}; '
                 f"Gram min/max={float(jnp.min(diagnostics['gram_min_relative'][:int(real)])):.9e}; "
                 f"threshold={gates['normalized_gram_validity']['threshold']}; no repair")
+    if 'eigh_finite' in diagnostics and not bool(jnp.all(diagnostics['eigh_finite'][:int(real)])):
+        bad=np.flatnonzero(~np.asarray(diagnostics['eigh_finite'][:int(real)])).tolist()
+        raise ValueError(f'GATE tangential_sector_eigh_finite: sector=CT, parents={[ids[i] for i in bad]}; '
+                         'want: finite eigenvalues, eigenvectors, and factors in staged CT reduction')
     models,zero=positive_cross_models(signed,mesh_xy=mesh_xy)
     if not bool(jnp.all(zero['zero_policy'][:int(real)])):
         raise ValueError('GATE tangential_sector_zero_ritz: sector=CT')
@@ -1058,11 +1082,10 @@ def construct_cross_sector_round(sectors, samples, moments, meta, config, *,
     signed,diagnostics=reduce_cross_round(*packed,cross,
         tuple(moments[f'M{i}'] for i in range(4)),mesh_xy=mesh_xy,
         eigh_plan=budget.eigenplan(side))
-    # rocSOLVER zheevd's silent mode (distrib_la.local_eigh): when a CT gate would refuse and the
-    # round's eighs came back non-finite, solve the round once more by Jacobi on the same live
-    # operands (the first round's outputs are released first, so the peak is the round's own).
-    gated=all(bool(jnp.all(diagnostics[name][:real])) for name in ('gram_valid','retained_metric_positive'))
-    if not gated and 'eigh_finite' in diagnostics and not bool(jnp.all(diagnostics['eigh_finite'][:real])):
+    # rocSOLVER zheevd's silent mode (distrib_la.local_eigh): whenever either eigh in the CT round
+    # returns non-finite eigenpairs/factors (even when the metric eigh passed and only the Ritz
+    # eigh failed!), solve the round once more by Jacobi on the same live operands.
+    if 'eigh_finite' in diagnostics and not bool(jnp.all(diagnostics['eigh_finite'][:real])):
         from types import SimpleNamespace
         from distrib_la import native_eigh_jacobi
         import warnings
@@ -1088,6 +1111,8 @@ def construct_cross_sector_round(sectors, samples, moments, meta, config, *,
                     'metric_initial_infinity_norm', 'metric_inverse_root_residual_relative',
                     'metric_inverse_root_iterations', 'retained_rank') if k in diagnostics)
                 + "; no repair")
+    if 'eigh_finite' in diagnostics and not bool(jnp.all(diagnostics['eigh_finite'][:real])):
+        raise ValueError("GATE tangential_sector_eigh_finite: sector=CT; non-finite eigenpairs or factors persisted after Jacobi retry")
     models,zero=positive_cross_models(signed,mesh_xy=mesh_xy)
     if not bool(jnp.all(zero['zero_policy'][:real])):
         raise ValueError('GATE tangential_sector_zero_ritz: sector=CT')
@@ -1496,14 +1521,12 @@ def reduce_sector_pencil(pencil, *, eigh, matmul, gates, matrix_sharding=None):
     cross-sector passivity or PSD repair is applied.
     """
     gamma, u = eigh(pencil[0], cut=gates["normalized_gram_keep"]["threshold"])   # checked where kept
-    finite = jnp.all(jnp.isfinite(gamma), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
     stage = joint_keep_stage(pencil, gamma, u, matmul=matmul, gates=gates, matrix_sharding=matrix_sharding)
     values, rotation = eigh(stage["reduced"])
-    finite = finite & jnp.all(jnp.isfinite(values), axis=-1) & jnp.all(jnp.isfinite(rotation), axis=(-2, -1))
     model, diagnostics = joint_output_stage(stage, values, rotation, matmul=matmul)
-    # A silent eigensolver failure (finite eigenvalues, NaN vectors) is named here, so the
-    # q-local caller re-solves by Jacobi instead of refusing a healthy metric.
-    return model, dict(diagnostics, eigh_finite=finite)
+    # A silent eigensolver failure (finite eigenvalues, NaN vectors/factors) is named in
+    # diagnostics["eigh_finite"], so the q-local caller re-solves by Jacobi instead of refusing a healthy metric.
+    return model, diagnostics
 
 
 # The joint CT reduction's two GEMM stages around its two eighs (``reduce_sector_pencil``
@@ -1517,6 +1540,7 @@ def joint_keep_stage(pencil, gamma, u, *, matmul, gates, matrix_sharding=None):
     from gw.tangential_reduction import _metric_inverse_root
 
     metric, value, oc, ot = pencil
+    metric_eigh_finite = jnp.all(jnp.isfinite(gamma), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
     top = gamma[:, -1]
     ratio = gamma[:, 0] / jnp.where(top > 0, top, 1)
     valid = ((top > 0) & jnp.all(jnp.isfinite(gamma), axis=-1)
@@ -1543,7 +1567,8 @@ def joint_keep_stage(pencil, gamma, u, *, matmul, gates, matrix_sharding=None):
     spread = 1 + jnp.arange(side, dtype=sentinel.dtype) / side
     return dict(reduced=_matrix_layout(reduced + null * (sentinel[:, None] * spread[None, :])[:, None, :],
                                        matrix_sharding), y=y,
-                oc=oc, ot=ot, keep=keep, valid=valid, ratio=ratio, corrected=corrected, diagnostics=diagnostics)
+                oc=oc, ot=ot, keep=keep, valid=valid, ratio=ratio, corrected=corrected,
+                metric_eigh_finite=metric_eigh_finite, diagnostics=diagnostics)
 
 
 def joint_output_stage(stage, values, rotation, *, matmul):
@@ -1553,10 +1578,20 @@ def joint_output_stage(stage, values, rotation, *, matmul):
     side = y.shape[-1]
     active = jnp.arange(side)[None] >= side - count[:, None]
     coefficients = matmul(y, rotation) * active[:, None, :]
-    return (matmul(stage["oc"], coefficients), matmul(stage["ot"], coefficients),
+    c_c = matmul(stage["oc"], coefficients)
+    c_t = matmul(stage["ot"], coefficients)
+    eigh_finite = (
+        stage.get("metric_eigh_finite", jnp.ones(count.shape, dtype=bool))
+        & jnp.all(jnp.isfinite(values), axis=-1)
+        & jnp.all(jnp.isfinite(rotation), axis=(-2, -1))
+        & jnp.all(jnp.isfinite(c_c), axis=(-2, -1))
+        & jnp.all(jnp.isfinite(c_t), axis=(-2, -1))
+    )
+    return (c_c, c_t,
             jnp.where(active, values, 1), active), dict(
                 stage["diagnostics"], gram_valid=stage["valid"], gram_min_relative=stage["ratio"],
-                retained_metric_positive=stage["corrected"], retained_rank=count)
+                retained_metric_positive=stage["corrected"], retained_rank=count,
+                eigh_finite=eigh_finite)
 
 
 def staged_round(read_diagonal, read_cross, ids, real, meta, config, geometry, *, mesh_xy,

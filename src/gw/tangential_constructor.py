@@ -569,7 +569,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 (round_reduction, round_zero, round_retained, round_permutation), (poles, active) = host_tree(
                     (tuple(round_diagnostics), tuple(vectors)))
                 # rocSOLVER zheevd can return finite eigenvalues with NaN eigenvectors and info 0
-                # (distrib_la.local_eigh). A local even-route round that reports it is solved once
+                # (distrib_la.local_eigh). A local round (even or ordered) that reports it is solved once
                 # more by Jacobi on the same, still-live inputs (no allocation lies between the solve
                 # and this read, so the peak is the round's own); every other round is untouched.
                 finite = round_reduction.get("ritz_eigh_finite")
@@ -619,7 +619,10 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 f"inverse-root residual={round_reduction['metric_inverse_root_residual_relative'][slot]}; "
                                 f"want: Gram min >= -floor (normalized_gram_validity; even route: the larger of it and gram_rounding_validity) "
                                 "and valid diagonal/retained metric; why: no PSD repair")
-                    if not round_reduction.get("ritz_eigh_finite", [True] * (slot + 1))[slot]:
+                    if "ritz_eigh_finite" not in round_reduction:
+                        raise ValueError(f"GATE tangential_ritz_eigh_finite: got: missing ritz_eigh_finite diagnostic at q={q}; "
+                                         "want: explicit eigenpair finiteness check on every tangential round")
+                    if not round_reduction["ritz_eigh_finite"][slot]:
                         raise ValueError(f"GATE tangential_ritz_eigh_finite: got: non-finite Ritz eigenpairs at q={q}; "
                                          "want: finite eigenvalues and eigenvectors of the reduced pencil; "
                                          "why: a silent eigensolver failure, not a physical zero-Ritz weight")

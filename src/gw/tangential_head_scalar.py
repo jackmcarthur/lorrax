@@ -22,11 +22,46 @@ def _all_valid(value,mesh):
 
 
 def _one_parent_eigh(a,*,cut=None):
-    """The scalar port has one parent; use its shared matrix solve policy."""
-    from distrib_la import eigh_local
+    """The scalar port has one parent; deflate exact-zero rows around the shared 2D eigh_local with Jacobi retry."""
+    import distrib_la
+    del cut
     if a.ndim!=3 or a.shape[0]!=1:
         raise ValueError('the scalar-head eigensolver expects exactly one parent')
-    values,vectors=eigh_local(a[0])
+    mat=0.5*(a[0]+jnp.conj(a[0].T))
+    n=int(mat.shape[-1])
+    dead=jnp.all(mat==0,axis=-1)
+    has_dead=jnp.any(dead)
+
+    def _solve_2d(m):
+        w,v=distrib_la.eigh_local(m)
+        if jax.devices()[0].platform!='gpu':
+            return w,v
+        good=(jnp.all(jnp.isfinite(w)) & jnp.all(jnp.isfinite(v)))
+        a_fin=jnp.all(jnp.isfinite(m))
+        return jax.lax.cond(
+            good | (~a_fin),
+            lambda _: (w,v),
+            lambda _: tuple(x[0] for x in distrib_la.native_eigh_jacobi(m[None])),
+            None,
+        )
+
+    def _deflated(m):
+        bound=jnp.max(jnp.sum(jnp.abs(m),axis=-1))
+        bound=jnp.where(bound>0,bound,1.0)
+        sentinel=-2.0*bound*(1.0+jnp.arange(n,dtype=bound.dtype)/float(max(n,1)))
+        m_d=m+jnp.diag(jnp.where(dead,sentinel,0.0).astype(m.dtype))
+        w,v=_solve_2d(m_d)
+        restored=jnp.where(w<-1.5*bound,0.0,w)
+        live_neg=jnp.any(restored<0)
+
+        def _reorder(op):
+            wi,vi=op
+            order=jnp.argsort(wi,stable=True)
+            return jnp.take(wi,order),jnp.take(vi,order,axis=-1)
+
+        return jax.lax.cond(live_neg,_reorder,lambda op: op,(restored,v))
+
+    values,vectors=jax.lax.cond(has_dead,_deflated,_solve_2d,mat)
     return values[None],vectors[None]
 
 

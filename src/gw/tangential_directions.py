@@ -320,7 +320,9 @@ def _leading_subspace_batch_kernel(
             return_subspace=True,
             return_converged=True,
         )
-        lam_loc = jnp.where(live[:, None], lam_loc, 0.0)
+        v_fin = jnp.all(jnp.isfinite(lam_loc), axis=-1) & jnp.all(jnp.isfinite(v_loc), axis=(-2, -1))
+        ok_loc = ok_loc & ((~live) | v_fin)
+        lam_loc = jnp.where(live[:, None], jnp.where(v_fin[:, None], lam_loc, jnp.nan), 0.0)
         v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
         lam_all = jax.lax.all_gather(lam_loc, ("x", "y"), axis=0, tiled=True)
         ok_all = jax.lax.all_gather(ok_loc, ("x", "y"), axis=0, tiled=True)
@@ -390,7 +392,12 @@ def _leading_dense_batch_kernel(
                     jnp.zeros_like(val))
 
         lam_loc, v_loc = jax.lax.cond(valid, _solve, _refuse, a)
-        lam_loc = jnp.where(live[:, None], lam_loc, jnp.zeros((), lam_loc.dtype))
+        v_fin = jnp.all(jnp.isfinite(v_loc), axis=(-2, -1))
+        lam_loc = jnp.where(
+            live[:, None],
+            jnp.where(v_fin[:, None], lam_loc, jnp.nan),
+            jnp.zeros((), lam_loc.dtype),
+        )
         v_loc = jnp.where(live[:, None, None], v_loc, jnp.zeros((), v_loc.dtype))
         lam_all = jax.lax.all_gather(lam_loc, ("x", "y"), axis=0, tiled=True)
         return lam_all, v_loc
@@ -821,6 +828,27 @@ def _rsvd_certify_residuals(
     return ok, worst_ratio, rho
 
 
+def _guard_dilation_zero_rows(dil, r_u):
+    """Put norm-preserving distinct negative sentinels on exact-zero rows of ``dil``.
+
+    Jordan-Wielandt dilations ``[[0, R], [R^H, 0]]`` acquire exact-zero rows when
+    the probe subspace is rank-deficient. Placing distinct sentinels in
+    ``[-0.75 * scale, -0.25 * scale]`` with ``scale = max(row_l2, col_l2) <= ||R||_2``
+    eliminates zero blocks without inflating ``||dil||_2`` (so ``checked_local_eigh``
+    preserves machine-precision residuals on the positive singular modes while
+    retaining Hermitian checks and GPU Jacobi retry).
+    """
+    dead = jnp.all(dil == 0, axis=-1)
+    row_l2 = jnp.max(jnp.linalg.norm(r_u, axis=-1), axis=-1)
+    col_l2 = jnp.max(jnp.linalg.norm(r_u, axis=-2), axis=-1)
+    scale = jnp.maximum(row_l2, col_l2)
+    scale = jnp.where(scale > 0.0, scale, 1.0)
+    n2 = dil.shape[-1]
+    sent = -scale[:, None] * (0.25 + 0.5 * jnp.arange(n2, dtype=jnp.float64)[None, :] / n2)
+    idx = jnp.arange(n2)
+    return dil.at[:, idx, idx].set(jnp.where(dead, sent, 0.0).astype(dil.dtype))
+
+
 def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int):
     """True when another subspace-iteration chunk can plausibly certify at least one unconverged row."""
     rem_steps = jnp.maximum(0, (max_extra - rnd) * _RSVD_EXTRA_CHUNK).astype(jnp.float64)
@@ -876,8 +904,9 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             dil = jnp.zeros((local_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
             dil = dil.at[:, :ell, ell:].set(r_u)
             dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
+            dil = _guard_dilation_zero_rows(dil, r_u)
             dil = jnp.where(live[:, None, None], dil, eye2[None])
-            w_d, evec_d = distrib_la.eigh_local(dil)
+            w_d, evec_d = distrib_la.checked_local_eigh(dil)
             s_cur = jnp.where(live[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
             top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
             # Multiply W^H @ (Q_u @ top_u) rather than (W^H @ Q_u) @ top_u to avoid
@@ -889,6 +918,13 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
                 s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=live)
+            eigh_fin = (
+                jnp.all(jnp.isfinite(w_d), axis=-1)
+                & jnp.all(jnp.isfinite(evec_d), axis=(-2, -1))
+                & jnp.all(jnp.isfinite(v_rot), axis=(-2, -1))
+            )
+            s_cur = jnp.where(live[:, None], jnp.where(eigh_fin[:, None], s_cur, jnp.nan), 0.0)
+            ok = ok & ((~live) | eigh_fin)
             return wh_u, s_cur, v_rot, ok, worst_ratio, rho
 
         v_start = jax.lax.fori_loop(0, n_iters, _power_step, v_init) if n_iters > 0 else v_init
@@ -917,13 +953,23 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             gram = jnp.matmul(wh, w)
             gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
             gram_safe = jnp.where(ok_fin[:, None, None], eye_n[None], gram)
-            lam_fb, evec_fb = distrib_la.eigh_local(gram_safe)
+            lam_fb, evec_fb = distrib_la.checked_local_eigh(gram_safe)
+            gram_fin = (
+                jnp.all(jnp.isfinite(lam_fb), axis=-1)
+                & jnp.all(jnp.isfinite(evec_fb), axis=(-2, -1))
+            )
             v_fb0 = evec_fb[:, :, ::-1][:, :, :ell]
             # Refine W^H W eigenvectors via one subspace step + Jordan-Wielandt
             # dilation so condition-number squaring O(eps * kappa^2) drops back to
             # O(eps * kappa) and Takagi conjugate-port closure holds on fallback too.
             v_ref_in = _power_step(0, v_fb0)
             _, s_fb, v_fb, _, _, _ = _extract_and_certify(v_ref_in)
+            fb_ok = (
+                gram_fin
+                & jnp.all(jnp.isfinite(s_fb), axis=-1)
+                & jnp.all(jnp.isfinite(v_fb), axis=(-2, -1))
+            )
+            s_fb = jnp.where(fb_ok[:, None], s_fb, jnp.nan)
             return (
                 jnp.where(ok_fin[:, None], s_loc, s_fb),
                 jnp.where(ok_fin[:, None, None], v_loc, v_fb),
@@ -935,7 +981,8 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             _exact_fallback,
             None,
         )
-        s_loc = jnp.where(live[:, None], s_loc, 0.0)
+        v_fin = jnp.all(jnp.isfinite(v_loc), axis=(-2, -1))
+        s_loc = jnp.where(live[:, None], jnp.where(v_fin[:, None], s_loc, jnp.nan), 0.0)
         v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
         s_all = jax.lax.all_gather(s_loc, ("x", "y"), axis=0, tiled=True)
         return s_all, v_loc
@@ -1036,12 +1083,39 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
         _tile_small, mesh=mesh, in_specs=(P(),),
         out_specs=P(None, "x", "y"), check_vma=False)
 
+    # Solve with zero-row-deflated checked_local_eigh and broadcast rank-(0,0)'s
+    # eigenpairs across ("x", "y") BEFORE _tile_small so degenerate multiplets,
+    # null-space blocks (rank < ell), 1-ULP SUMMA differences, or single-rank
+    # Jacobi retries can never tear eigenvectors across mesh ranks.
+    def _solve_bcast(a):
+        w, v = distrib_la.checked_local_eigh(a)
+        if px * py == 1:
+            return w, v
+        is_r0 = (jax.lax.axis_index("x") == 0) & (jax.lax.axis_index("y") == 0)
+        w_b = jax.lax.psum(jnp.where(is_r0, w, jnp.zeros_like(w)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+        v_b = jax.lax.psum(jnp.where(is_r0, v, jnp.zeros_like(v)), ("x", "y"))  # exact-reduce: rank-(0,0) eigh broadcast
+        return w_b, v_b
+
+    _eigh_r0_bcast = shard_map(
+        _solve_bcast, mesh=mesh, in_specs=(P(),), out_specs=(P(), P()),
+        check_vma=False)
+
+    def _face_finite_local(loc):
+        return jax.lax.pmin(
+            jnp.all(jnp.isfinite(loc), axis=(-2, -1)).astype(jnp.int32),
+            ("x", "y"),
+        ).astype(jnp.bool_)
+
+    _face_finite = shard_map(
+        _face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+        out_specs=P(), check_vma=False)
+
     def _ortho(y):
         # Two-pass Cholesky/eig orthogonalization on the tiny [b, ell, ell] Gram matrix.
         for _ in range(2):
             gram = _gather_small_fn(mm(y, y, transa="C"))
             gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-            lam, u = distrib_la.eigh_local(gram)
+            lam, u = _eigh_r0_bcast(gram)
             scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
             keep = lam > (ell * np.finfo(np.float64).eps) * scale
             inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
@@ -1080,7 +1154,8 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             dil = jnp.zeros((n_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
             dil = dil.at[:, :ell, ell:].set(r_u)
             dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
-            w_d, evec_d = distrib_la.eigh_local(dil)
+            dil = _guard_dilation_zero_rows(dil, r_u)
+            w_d, evec_d = _eigh_r0_bcast(dil)
             s = jnp.maximum(w_d[:, ::-1][:, :ell], 0.0)
             top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
             top_u_face = shard_map(
@@ -1102,6 +1177,12 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
                 s, res_col, n=n, ell=ell, k_cert=k_cert,
                 roundoff_floor=16.0 * float(np.finfo(np.float64).eps),
             )
+            eigh_fin = (
+                jnp.all(jnp.isfinite(w_d), axis=-1)
+                & jnp.all(jnp.isfinite(evec_d), axis=(-2, -1))
+                & _face_finite(v_right)
+            )
+            ok = ok & eigh_fin
             return wh_u, s, v_right, ok, worst_ratio, rho
 
         v_init = _ortho(omega)
@@ -1125,8 +1206,8 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
         _, s, v_right, ok_fin, _, _, _ = jax.lax.while_loop(
             _need_more, _extra_round, (wh_q0, s0, vr0, ok0, ratio0, rho0, jnp.int32(0))
         )
-        ok_fin = _agree_bool(ok_fin)
-        # Signal uncertified rows via NaN so _randomized_right_singular_vectors falls back to exact eigh.
+        ok_fin = _agree_bool(ok_fin & _face_finite(v_right))
+        # Signal uncertified or non-finite rows via NaN so _randomized_right_singular_vectors falls back to exact eigh.
         s = jnp.where(ok_fin[:, None], s, jnp.nan)
         return s, v_right
 

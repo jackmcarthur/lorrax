@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 from functools import partial
 
-from distrib_la import Plan, diagonal_like, eigh_local, face_sharding, hermitian_part, mesh_platform, on_face
+from distrib_la import Plan, checked_local_eigh, diagonal_like, face_sharding, hermitian_part, mesh_platform, on_face
 from lxkit import ordered_psum
 from gw.tangential_pencil import (_matrix_layout, join_vectors, on_tiles, split_vectors, tile_adjoint,
                                    tile_block, tile_count, tile_hermitian, tile_join, tile_split)
@@ -33,9 +33,15 @@ def _local_matmul(a, b, *, transa="N", transb="N"):
 
 
 def _local_eigh(a, cut=None):
-    """Rank-local Hermitian eigensolve (zero-row/ROCm/CUDA/CPU safe)."""
+    """Rank-local Hermitian eigensolve (zero-row deflated + GPU Jacobi retry)."""
     del cut
-    return eigh_local(a)
+    a_h = 0.5 * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
+    if a_h.ndim == 3:
+        return checked_local_eigh(a_h)
+    n = int(a_h.shape[-1])
+    batch = a_h.shape[:-2]
+    w, v = checked_local_eigh(a_h.reshape((-1, n, n)))
+    return w.reshape(batch + (n,)), v.reshape(batch + (n, n))
 
 
 def _f2b_tile(a, px: int, py: int):
@@ -1320,6 +1326,11 @@ def keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None, retain_span=
     """Stage 2: the H'_vv keep cut, its metric correction and the restricted pencil; ``schur`` goes to the second eigh."""
     scale = stage["scale"]
     h_vv, h_ww, h_wv = stage["h_vv"], stage["h_ww"], stage["h_wv"]
+    hvv_eigh_finite = (
+        stage.get("incident_eigh_finite", jnp.ones(gamma.shape[:-1], dtype=bool))
+        & jnp.all(jnp.isfinite(gamma), axis=-1)
+        & jnp.all(jnp.isfinite(u), axis=(-2, -1))
+    )
     validity = gates["normalized_gram_validity"]["threshold"]
     keep_cut = gates["normalized_gram_keep"]["threshold"] if gram_keep is None else gram_keep
     largest = gamma[:, -1]
@@ -1375,6 +1386,7 @@ def keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None, retain_span=
     out = dict(schur=schur, h_r=h_r, g_r=g_r, o_r=o_r, b_r=b_r, kept=kept, keep=keep, gamma=gamma, largest=largest,
                ratio=ratio, floor=floor, count=count, width=width, metric_ok=metric_ok,
                metric_relative=metric_relative, metric_diagnostics=metric_diagnostics,
+               hvv_eigh_finite=hvv_eigh_finite,
                scale=scale, inverse=stage["inverse"], diagonal_ok=stage["diagonal_ok"],
                paired=stage["paired"], side=stage["side"], half=stage["half"])
     if retain_span:
@@ -1387,6 +1399,11 @@ def paired_stage(stage, gamma_r, u_r, *, matmul, gates, matrix_sharding=None, gr
     # The Schur cut uses the same relative keep as the H'_vv cut (the sector threshold).
     keep_cut = gates["normalized_gram_keep"]["threshold"] if gram_keep is None else gram_keep
     kept, b_r, h_r, g_r = stage["kept"], stage["b_r"], stage["h_r"], stage["g_r"]
+    schur_eigh_finite = (
+        stage.get("hvv_eigh_finite", jnp.ones(gamma_r.shape[:-1], dtype=bool))
+        & jnp.all(jnp.isfinite(gamma_r), axis=-1)
+        & jnp.all(jnp.isfinite(u_r), axis=(-2, -1))
+    )
     # diag(S, I) is H_r's congruent form: its spectrum is spec(S) plus the unit
     # block, so the relative cut and the validity ratio are taken against
     # max(top(S), 1), as the whole-H_r cut was against top(H_r) >= 1. Relative
@@ -1434,10 +1451,21 @@ def paired_stage(stage, gamma_r, u_r, *, matmul, gates, matrix_sharding=None, gr
     del metric_r
     y = matmul(y, correction_r) * keep_r[:, None, :]
     del correction_r
-    reduced = tile_hermitian(matmul(y, matmul(g_r, y), transa="C"), matrix_sharding)
-    out = {k: v for k, v in stage.items() if k not in ("schur", "h_r", "b_r", "g_r")}
+    reduced_phys = tile_hermitian(matmul(y, matmul(g_r, y), transa="C"), matrix_sharding)
+    side_r = int(reduced_phys.shape[-1])
+    # 2*(||reduced||_F + 1) strictly exceeds max(|mu_phys|) <= ||reduced||_F,
+    # separating distinct inert sentinels strictly below EVERY physical pole (including mu < 0)
+    # so zero-block NaNs on rocSOLVER/ELPA/cuSOLVERMp and cross-device deflation reorders are avoided.
+    sentinel_r = -2.0 * (jnp.linalg.norm(reduced_phys, axis=(-2, -1)) + 1.0)
+    spread_r = 1.0 + jnp.arange(side_r, dtype=sentinel_r.dtype) / float(max(side_r, 1))
+    null_r_diag = diagonal_like(~keep_r, reduced_phys)
+    reduced = _matrix_layout(
+        reduced_phys + null_r_diag * (sentinel_r[:, None] * spread_r[None, :])[:, None, :],
+        matrix_sharding,
+    )
+    out = {k: v for k, v in stage.items() if k not in ("schur", "h_r", "b_r", "g_r", "hvv_eigh_finite")}
     out.update(reduced=reduced, y=y, keep_r=keep_r, count_r=count_r, gamma_r=gamma_r, ratio_r=ratio_r,
-               metric_r_ok=metric_r_ok,
+               metric_r_ok=metric_r_ok, schur_eigh_finite=schur_eigh_finite,
                schur_dropped_weight_fraction=schur_dropped_fraction,
                paired_metric_residual_relative=paired_metric_diagnostics["metric_inverse_root_residual_relative"],
                paired_metric_iterations=paired_metric_diagnostics["metric_inverse_root_iterations"])
@@ -1451,11 +1479,20 @@ def output_stage(stage, mu, rotation, *, matmul, gates, retain_span=False, matri
     gamma, largest, ratio, floor, count = stage["gamma"], stage["largest"], stage["ratio"], stage["floor"], stage["count"]
     gamma_r, ratio_r, count_r = stage["gamma_r"], stage["ratio_r"], stage["count_r"]
     validity = gates["normalized_gram_validity"]["threshold"]
-    c = matmul(o_r, matmul(y, rotation))
+    side_r = int(mu.shape[-1])
+    active_eig = jnp.arange(side_r)[None, :] >= (side_r - count_r[:, None])
+    ritz_eigh_finite = (
+        stage.get("schur_eigh_finite", jnp.ones(count_r.shape, dtype=bool))
+        & jnp.all(jnp.isfinite(mu), axis=-1)
+        & jnp.all(jnp.isfinite(rotation), axis=(-2, -1))
+    )
+    mu_phys = jnp.where(active_eig, mu, 0.0)
+    rot_phys = rotation * active_eig[:, None, :]
+    c = matmul(o_r, matmul(y, rot_phys))
     if retain_span:
         paired_span = stage["paired_span"]
         ms = matrix_sharding
-        ritz_w, ritz_v = tile_split(matmul(y, rotation), (width, width), -2, ms)
+        ritz_w, ritz_v = tile_split(matmul(y, rot_phys), (width, width), -2, ms)
         span_w, span_v = matmul(paired_span, ritz_w), matmul(paired_span, ritz_v)
         rest = int(paired_span.shape[-2]) - half
         (w_f, w_i), (v_f, v_i) = (tile_split(a, (half, rest), -2, ms) for a in (span_w, span_v))
@@ -1464,18 +1501,23 @@ def output_stage(stage, mu, rotation, *, matmul, gates, retain_span=False, matri
         coefficients = tile_join((.5 * w_f + inverse[:, :, None] * v_f, .5 * w_f - inverse[:, :, None] * v_f,
                                   v_i, w_i), -2, ms)
         coefficients = _matrix_layout(coefficients, matrix_sharding)
-    del o_r, y, rotation
-    cut = gates["normalized_gram_keep"]["threshold"] * jnp.max(jnp.abs(mu), axis=-1)
-    retained = jnp.abs(mu) > cut[:, None]
-    positive = retained & (mu > 0)
+    del o_r, y, rotation, rot_phys
+    cut = gates["normalized_gram_keep"]["threshold"] * jnp.max(jnp.abs(mu_phys), axis=-1)
+    retained = active_eig & (jnp.abs(mu_phys) > cut[:, None])
+    positive = retained & (mu_phys > 0)
     weight = jnp.sum(jnp.abs(c) ** 2, axis=-2)
     total = jnp.sum(weight, axis=-1)
     infinite_mu = jnp.sum(jnp.where(retained, 0, weight), axis=-1) / jnp.where(total > 0, total, 1)
     schur_dropped = stage.get("schur_dropped_weight_fraction", jnp.zeros_like(infinite_mu))
     infinite = infinite_mu + schur_dropped
-    safe = jnp.where(positive, mu, 1)
+    safe = jnp.where(positive, mu_phys, 1)
     b = c * (jnp.sqrt(2.0) / safe * positive)[:, None, :]
     poles2 = jnp.where(positive, 1 / safe**2, 1.0)
+    ritz_eigh_finite = (
+        ritz_eigh_finite
+        & jnp.all(jnp.isfinite(c), axis=(-2, -1))
+        & jnp.all(jnp.isfinite(b), axis=(-2, -1))
+    )
     budget = gates["zero_ritz_policy"]["threshold"]["max_dropped_weight_fraction"]
     gram_ok = ((largest > 0) & jnp.all(jnp.isfinite(gamma), axis=-1) & (gamma[:, 0] >= -floor)
                & jnp.all(jnp.isfinite(gamma_r), axis=-1) & (ratio_r >= validity))
@@ -1495,18 +1537,19 @@ def output_stage(stage, mu, rotation, *, matmul, gates, retain_span=False, matri
         "retained_metric_positive": stage["metric_ok"] & stage["metric_r_ok"],
         "retained_metric_relative": stage["metric_relative"],
         "positive_count": jnp.sum(positive, axis=-1, dtype=jnp.int64),
-        "negative_count": jnp.sum(retained & (mu < 0), axis=-1, dtype=jnp.int64),
+        "negative_count": jnp.sum(retained & (mu_phys < 0), axis=-1, dtype=jnp.int64),
         "infinite_weight_fraction": infinite,
         "infinite_weight_ok": infinite <= budget,
         "orientation_paired": jnp.broadcast_to(stage["paired"], count.shape),
+        "ritz_eigh_finite": ritz_eigh_finite,
     }
     if retain_span:
         coefficients = coefficients * retained[:, None, :]
-    pad = side - mu.shape[-1]
+    pad = side - mu_phys.shape[-1]
     b, c = (jnp.pad(a, ((0, 0), (0, 0), (0, pad))) for a in (b, c))
     poles2 = jnp.pad(poles2, ((0, 0), (0, pad)), constant_values=1)
-    mu, positive, retained = (jnp.pad(a, ((0, 0), (0, pad))) for a in (mu, positive, retained))
-    result = (b, poles2, positive), (c, mu, retained), diagnostics
+    mu_phys, positive, retained = (jnp.pad(a, ((0, 0), (0, pad))) for a in (mu_phys, positive, retained))
+    result = (b, poles2, positive), (c, mu_phys, retained), diagnostics
     if retain_span:
         return (*result, coefficients)
     return result

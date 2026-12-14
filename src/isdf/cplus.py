@@ -21,7 +21,7 @@ import numpy as np
 
 from common import rank_criterion
 from common.log import get_logger
-from distrib_la import eigh_local
+from distrib_la import checked_local_eigh
 
 log = get_logger(__name__)
 
@@ -31,8 +31,19 @@ def apply(B, Z):
     return B @ (jnp.conj(jnp.swapaxes(B, -1, -2)) @ Z)
 
 
+def _default_local_eigh(a):
+    """Zero-row-deflated, GPU-Jacobi-retried Hermitian eigensolve for 2D or batched stacks."""
+    a_h = 0.5 * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
+    if a_h.ndim == 3:
+        return checked_local_eigh(a_h)
+    n = int(a_h.shape[-1])
+    batch = a_h.shape[:-2]
+    w, v = checked_local_eigh(a_h.reshape((-1, n, n)))
+    return w.reshape(batch + (n,)), v.reshape(batch + (n, n))
+
+
 def factor(C_log, *, rcond: float, rank_log: bool, n_log: int,
-           where: str = "zeta rank_truncate", eigh=eigh_local):
+           where: str = "zeta rank_truncate", eigh=_default_local_eigh):
     """``(B, figures)``: B with B Bᴴ = C⁺ for a logical C_q stack, and the
     cut's per-q figures, which the caller hands to :func:`report` on the host
     after the program; see the module docstring.  ``where`` names the
@@ -127,7 +138,13 @@ def factor_from_eigh(lam, V, *, rcond: float, rank_log: bool,
         margin = (n_loose - n_keep) / jnp.maximum(n_keep, 1)
         figures["rank"] = (n_keep, lam_max[..., 0], lam_keep_min, lam_max[..., 0] / lam_keep_min,
                            lam_drop_hi, jnp.min(lam, axis=-1), margin)
-    return V * inv_sqrt[..., None, :].astype(V.dtype), figures
+    B = V * inv_sqrt[..., None, :].astype(V.dtype)
+    figures["finite"] = (
+        jnp.all(jnp.isfinite(lam), axis=-1)
+        & jnp.all(jnp.isfinite(V), axis=(-2, -1))
+        & jnp.all(jnp.isfinite(B), axis=(-2, -1))
+    )
+    return B, figures
 
 
 def report(figures, *, rcond: float, n_log: int,
@@ -139,6 +156,12 @@ def report(figures, *, rcond: float, n_log: int,
     replicated = all(getattr(a, "is_fully_replicated", False) for a in jax.tree.leaves(figures)
                      if isinstance(a, jax.Array))
     figures = host_tree(figures) if replicated else jax.tree.map(_host, figures)
+    if "finite" in figures and not bool(np.all(np.asarray(figures["finite"], dtype=bool))):
+        bad_q = np.flatnonzero(~np.asarray(figures["finite"], dtype=bool).reshape(-1)).tolist()
+        raise ValueError(
+            f"GATE isdf_cplus_finite: [{where}] got non-finite eigenpairs or C+ factor "
+            f"at q indices {bad_q} (n_log={n_log}); want finite eigenvalues and eigenvectors"
+        )
     _report_the_cut(figures, where=where,
                     kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM, rcond=rcond)
     if "rank" in figures:

@@ -40,7 +40,6 @@ __all__ = [
     "StaticGaugeHallTransaction",
     "assemble_delta_head_manifold",
     "assemble_head_manifold",
-    "build_iteration_head_samples",
     "build_iteration_head_response",
     "build_dft_head_response",
     "head_source",
@@ -522,6 +521,208 @@ def parallel_transport_link_state(path: str, *, mesh: Mesh):
         return True, load_link_singular_values(io, nb_logical=nb_outer)
 
 
+def _validate_head_artifact_provenance(
+    io,
+    path: str,
+    *,
+    wfn,
+    meta,
+    config=None,
+    caller: str,
+    require_links: bool = False,
+    strict_vnl_gate: bool = False,
+) -> tuple[dict[str, int], np.ndarray, np.ndarray]:
+    """Validate common provenance stamps inside an already-open ``SlabIO`` handle.
+
+    Unifies schema version, band manifold, head representation
+    (``effective_nspinor``, ``bispinor``), ``kgrid``, ``reciprocal_lattice_cart``,
+    ``wfn_fingerprint_utf8``, ``vnl_included``, and DFT+U
+    ``HUBBARD_PROVENANCE_ATTR`` validation across all three head loaders so they
+    cannot drift and no loader opens the HDF5 file twice.
+    """
+    from common.four_current_model import resolve_four_current_representation
+    from common.parallel_transport import wfn_fingerprint
+    from file_io.parallel_transport import (
+        HUBBARD_PROVENANCE_ATTR,
+        SCHEMA_VERSION,
+    )
+
+    int_names = [
+        "schema_version",
+        "band_start",
+        "band_stop",
+        "effective_nspinor",
+        "bispinor",
+    ]
+    if require_links:
+        int_names.extend((
+            "connection_complete",
+            "velocity_validation_complete",
+            "velocity_validation_passed",
+        ))
+    ints = {name: int(io.read_small(name, dtype=np.int64)) for name in int_names}
+    kgrid = np.asarray(io.read_small("kgrid", dtype=np.int32), dtype=np.int32)
+    reciprocal = np.asarray(
+        io.read_small("reciprocal_lattice_cart", dtype=np.float64),
+        dtype=np.float64,
+    )
+    fingerprint = _ascii_stamp(io, path, "wfn_fingerprint_utf8")
+    vnl_detail = ""
+    try:
+        vnl_included = int(io.read_small("vnl_included", dtype=np.int32))
+    except (KeyError, RuntimeError, OSError, ValueError) as exc:
+        vnl_included = None
+        vnl_detail = f"{type(exc).__name__}: {exc}"
+    if strict_vnl_gate and vnl_included != 1:
+        got = (
+            "no vnl_included stamp (" + vnl_detail + ")"
+            if vnl_included is None
+            else f"vnl_included = {vnl_included}"
+        )
+        raise ValueError(
+            "GATE sc_head_interband_commutator_velocity_operator: "
+            f"{path}: {got}.\n"
+            "  want: the full DFT velocity v = p + i[V_NL, r] (+ SOC), "
+            "stamped vnl_included = 1\n"
+            "  fix:  regenerate with get_dipole_mtxels "
+            "--parallel-transport-out <file> --parallel-transport-velocity-only "
+            "(without --skip-vnl)\n"
+            "  why:  r_ml = -i v_ml/(E_m - E_l) holds only for the velocity of "
+            "the Hamiltonian whose energies divide it; p alone is off by the "
+            "nonlocal commutator\n"
+            "  doc:  docs/self_consistency.md, 'Interband-commutator head'"
+        )
+    hubbard_got = hubbard_want = None
+    if config is not None:
+        hubbard_want = expected_hubbard_stamp(
+            config,
+            wfn=wfn,
+            fallback_dir=os.path.dirname(os.path.abspath(path)),
+            caller=caller,
+        )
+        try:
+            hubbard_got = _ascii_stamp(io, path, HUBBARD_PROVENANCE_ATTR)
+        except Exception:  # absent: pre-V_U artifact
+            hubbard_got = "none"
+
+    expected_nb = int(meta.b_id_4_user)
+    expected_kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
+    expected_reciprocal = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
+    refusals = []
+    if ints["schema_version"] != int(SCHEMA_VERSION):
+        refusals.append(
+            f"schema_version={ints['schema_version']}, "
+            f"expected {int(SCHEMA_VERSION)} (schema 5 stores the one "
+            "velocity i[H, r] and links on the point-group-closed shell "
+            "of common.parallel_transport.link_stencil; fix: rerun the "
+            "dipole step, get_dipole_mtxels, to regenerate the artifact)"
+        )
+    if require_links:
+        if ints["connection_complete"] != 1:
+            refusals.append("connection_complete is not 1")
+        if ints["velocity_validation_complete"] != 1:
+            refusals.append(
+                "mandatory finite-link DFT head validation is not complete"
+            )
+    if ints["band_start"] != 0 or ints["band_stop"] < expected_nb:
+        refusals.append(
+            f"band manifold [{ints['band_start']},{ints['band_stop']}) "
+            f"does not contain the head manifold [0,{expected_nb})"
+        )
+    elif require_links:
+        try:
+            judged = int(io.read_small("velocity_validation_band_stop", dtype=np.int64))
+        except (KeyError, RuntimeError, OSError, ValueError):
+            judged = ints["band_stop"]
+        if judged < expected_nb:
+            refusals.append(
+                f"the velocity gate judged bands [0,{judged}) only; the head "
+                f"needs [0,{expected_nb}) (regenerate with this deck)"
+            )
+    head_bispinor = resolve_four_current_representation(
+        int(meta.nspinor) == 4, None
+    ).scalar_head_bispinor
+    head_nspinor = 4 if head_bispinor else int(meta.nspinor_wfnfile)
+    if ints["effective_nspinor"] != head_nspinor:
+        refusals.append(
+            f"effective_nspinor={ints['effective_nspinor']} != current "
+            f"head {head_nspinor}"
+        )
+    if bool(ints["bispinor"]) != bool(head_bispinor):
+        refusals.append(
+            "bispinor convention differs from current run (a bispinor "
+            "run's head takes the two-spinor links since 2026-11-11)"
+        )
+    if vnl_included != 1:
+        got_vnl = (
+            f"missing ({vnl_detail})" if vnl_included is None else f"{vnl_included}"
+        )
+        refusals.append(
+            f"vnl_included={got_vnl} != 1 (full DFT velocity v = p + i[V_NL, r] "
+            "is required; regenerate without --skip-vnl)"
+        )
+    if not np.array_equal(kgrid, expected_kgrid):
+        refusals.append(f"kgrid={tuple(kgrid)} != current {tuple(expected_kgrid)}")
+    if not np.allclose(reciprocal, expected_reciprocal, rtol=0.0, atol=1.0e-13):
+        refusals.append("Cartesian reciprocal lattice differs from the current WFN")
+    if fingerprint != wfn_fingerprint(wfn):
+        refusals.append(
+            "WFN fingerprint differs (parallel-transport data are stale "
+            "or were generated from another DFT solution)"
+        )
+    if hubbard_want is not None and hubbard_got != hubbard_want:
+        refusals.append(
+            "DFT+U stamp differs (i[r,V_U] present/absent or different "
+            f"U/J/B/occupations): artifact={hubbard_got!r} deck={hubbard_want!r}"
+        )
+    if refusals:
+        kind = "QSGW parallel-transport head" if require_links else "DFT velocity stage"
+        raise ValueError(f"{path}: refusing {kind}:\n  - " + "\n  - ".join(refusals))
+    return ints, kgrid, reciprocal
+
+
+def _check_trs_velocity_parity(
+    velocity,
+    *,
+    path: str,
+    sym,
+    expected_nb: int,
+    expected_kgrid,
+    require_sym: bool,
+) -> None:
+    """Measure and enforce time-reversal odd parity on loaded ``v^DFT``."""
+    if sym is None:
+        if require_sym:
+            raise ValueError(
+                "GATE qsgw_head_needs_measured_trs: load_parallel_transport_"
+                "head requires SymMaps.trs_allowed; no symmetry object supplied."
+            )
+        return
+    if not hasattr(sym, "trs_allowed"):
+        raise ValueError(
+            "GATE qsgw_head_needs_measured_trs: head velocity loader "
+            "requires SymMaps.trs_allowed; the supplied symmetry "
+            "object has no verdict."
+        )
+    trs_measured = bool(sym.trs_allowed)
+    if trs_measured:
+        report_trs_velocity_parity(
+            f"{path}: v^DFT",
+            trs_velocity_parity_residual(
+                velocity[..., :expected_nb, :expected_nb],
+                kgrid=tuple(int(n) for n in expected_kgrid),
+                trs_measured=trs_measured,
+            ),
+            trs_measured=trs_measured,
+        )
+    else:
+        log.info(
+            f"  sanity[{path}: v^DFT]: the measured spin density says TIME "
+            f"REVERSAL IS BROKEN, so v(-k) = -conj(v(k)) is not an identity "
+            f"here; the parity diagnostic is not computed."
+        )
+
+
 def load_parallel_transport_head(
     path: str,
     *,
@@ -529,6 +730,7 @@ def load_parallel_transport_head(
     sym,
     wfn,
     meta,
+    config=None,
 ) -> ParallelTransportHeadData:
     """Load and validate the preprocessing artifact without mixed ownership.
 
@@ -536,25 +738,10 @@ def load_parallel_transport_head(
     dataset is read.  The stored links are manifold-dependent, so a
     strict subset or superset is rejected rather than sliced.
 
-    THE METADATA ARE RANK-0 / SMALL DATASETS, and they are read through
-    ``SlabIO.read_small`` — the same HDF5 library instance that reads the
-    payloads, in the SAME read-only handle.  Two earlier spellings are
-    worth naming because both were defects:
-
-    * ``read_slab(name, shape=())`` — refused before a byte moved ("slab
-      shape must be non-empty"): a scalar dataspace has no hyperslab, so
-      this loader died on the FIRST scalar and could never reach its own
-      refusal list, whatever the artifact contained;
-    * a short-lived serial-h5py owner opened and closed ahead of SlabIO —
-      correct about ORDERING and still a second HDF5 library instance on a
-      file the FFI wrote, which is the cohabitation class audit A1 exists
-      to retire (``docs/architecture/slab_io.md#one-owner``).
-
     One handle, one library, one open.
     """
     from file_io.parallel_transport import (
         COLLAPSED_POSITION_DATASET,
-        SCHEMA_VERSION,
         VELOCITY_DFT_DATASET,
         VELOCITY_KINETIC_DATASET,
         load_full_bz_links,
@@ -565,18 +752,8 @@ def load_parallel_transport_head(
     from file_io.slab_io import SlabIO
     from common.parallel_transport import (
         band_storage_extent, collapsed_axes, link_stencil,
-        link_stencil_orders, wfn_fingerprint)
+        link_stencil_orders)
 
-    int_names = (
-        "schema_version",
-        "connection_complete",
-        "velocity_validation_complete",
-        "velocity_validation_passed",
-        "band_start",
-        "band_stop",
-        "effective_nspinor",
-        "bispinor",
-    )
     validation_names = (
         "atol",
         "rtol",
@@ -590,124 +767,24 @@ def load_parallel_transport_head(
         "head_response_relative_frobenius",
         "head_response_trace_ratio",
     )
+    expected_nb = int(meta.b_id_4_user)
+    expected_kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
+    expected_reciprocal = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
     with SlabIO(path, mode="r", mesh=mesh) as io:
-        ints = {name: int(io.read_small(name, dtype=np.int64))
-                for name in int_names}
-        kgrid = np.asarray(io.read_small("kgrid", dtype=np.int32),
-                           dtype=np.int32)
-        reciprocal = np.asarray(
-            io.read_small("reciprocal_lattice_cart", dtype=np.float64),
-            dtype=np.float64,
+        ints, _kgrid, reciprocal = _validate_head_artifact_provenance(
+            io,
+            path,
+            wfn=wfn,
+            meta=meta,
+            config=config,
+            caller="sc_head_update = parallel_transport",
+            require_links=True,
         )
-        fingerprint = _ascii_stamp(
-            io, path, "wfn_fingerprint_utf8")
-
-        expected_nb = int(meta.b_id_4_user)
-        expected_kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
-        expected_reciprocal = (
-            np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat))
-        refusals = []
-        if ints["schema_version"] != int(SCHEMA_VERSION):
-            refusals.append(
-                f"schema_version={ints['schema_version']}, "
-                f"expected {int(SCHEMA_VERSION)} (schema 5 stores the one "
-                "velocity i[H, r] and links on the point-group-closed shell "
-                "of common.parallel_transport.link_stencil; fix: rerun the "
-                "dipole step, get_dipole_mtxels, to regenerate the artifact)"
-            )
-        if ints["connection_complete"] != 1:
-            refusals.append("connection_complete is not 1")
-        # The reconstruction error is measured, not judged, here: the head
-        # judges it on its Sigma correction (link_correction_bound).
-        if ints["velocity_validation_complete"] != 1:
-            refusals.append(
-                "mandatory finite-link DFT head validation is not complete"
-            )
-        # The links may run on an outer band set that contains the head's
-        # (``get_dipole_mtxels --parallel-transport-bands``): the head reads
-        # its block and the velocity gate must have judged at least it.
-        try:
-            judged = int(io.read_small("velocity_validation_band_stop",
-                                       dtype=np.int64))
-        except (KeyError, RuntimeError, OSError, ValueError):
-            judged = ints["band_stop"]
-        if ints["band_start"] != 0 or ints["band_stop"] < expected_nb:
-            refusals.append(
-                f"band manifold [{ints['band_start']},{ints['band_stop']}) "
-                f"does not contain the head manifold [0,{expected_nb})"
-            )
-        elif judged < expected_nb:
-            refusals.append(
-                f"the velocity gate judged bands [0,{judged}) only; the head "
-                f"needs [0,{expected_nb}) (regenerate with this deck)"
-            )
-        # The links feed the charge head: on a bispinor run they are the
-        # two-spinor links (scalar_head_bispinor, common.four_current_model).
-        from common.four_current_model import (
-            resolve_four_current_representation)
-        head_bispinor = resolve_four_current_representation(
-            int(meta.nspinor) == 4, None).scalar_head_bispinor
-        head_nspinor = 4 if head_bispinor else int(meta.nspinor_wfnfile)
-        if ints["effective_nspinor"] != head_nspinor:
-            refusals.append(
-                f"effective_nspinor={ints['effective_nspinor']} != current "
-                f"head {head_nspinor}"
-            )
-        if bool(ints["bispinor"]) != bool(head_bispinor):
-            refusals.append(
-                "bispinor convention differs from current run (a bispinor "
-                "run's head takes the two-spinor links since 2026-11-11)")
-        if not np.array_equal(kgrid, expected_kgrid):
-            refusals.append(
-                f"kgrid={tuple(kgrid)} != current {tuple(expected_kgrid)}")
-        if not np.allclose(reciprocal, expected_reciprocal,
-                           rtol=0.0, atol=1.0e-13):
-            refusals.append(
-                "Cartesian reciprocal lattice differs from the current WFN")
-        expected_fingerprint = wfn_fingerprint(wfn)
-        if fingerprint != expected_fingerprint:
-            refusals.append(
-                "WFN fingerprint differs (parallel-transport data are stale "
-                "or were generated from another DFT solution)"
-            )
-        # REFUSE BEFORE THE O(nk*nb^2) READS, still inside the handle.  Every
-        # operand above is replicated (a stamp, or this run's own config), so
-        # this raises on every rank or on none — and each rank's ``__exit__``
-        # then closes the collective handle, which is the ordering
-        # ``SlabIO.close`` requires.
-        #
-        # ALSO before the ``velocity_validation_*`` float read, deliberately:
-        # those 11 datasets (``atol``, ``rtol``, ``max_abs``, ...) are only
-        # written by ``complete_velocity_validation``, at the END of
-        # ``write_parallel_transport_artifact`` — never by
-        # ``initialize_parallel_transport_artifact``.  A velocity-only
-        # artifact (D2, ``--parallel-transport-velocity-only``) therefore
-        # NEVER has them, only ``velocity_validation_complete/passed = 0``
-        # (its unconditional init-time stamp).  Reading them before this
-        # refusal check crashed with a bare ``KeyError: "...doesn't exist"``
-        # on exactly that artifact class instead of the named refusal above
-        # (audit finding, 2026-08-23: reproduced live against a real
-        # velocity-only artifact through this exact loader,
-        # ``runs/Na/02_soc48b_qsgw_mpa/09_dft_velocity_headgate_p16_20260823/
-        # veloc_build/parallel_transport_velocity_only.h5``) — the
-        # "links-requiring consumer reading a velocity-only artifact must
-        # refuse, not crash" contract this artifact-schema split exists to
-        # keep.  ``velocity_validation_complete != 1`` is already one of the
-        # ``refusals`` above, so by the time this line is reached the floats
-        # are guaranteed present.
-        if refusals:
-            raise ValueError(
-                f"{path}: refusing QSGW parallel-transport head:\n  - "
-                + "\n  - ".join(refusals)
-            )
         validation = {
             key: float(io.read_small(f"velocity_validation_{key}",
                                      dtype=np.float64))
             for key in validation_names
         }
-        # The link error of link_correction_bound: the relative L2 on the
-        # head's elements (head_velocity_set).  An artifact that predates it
-        # carries only the transition (off-diagonal) relative L2.
         try:
             validation["link_relative_error"] = float(io.read_small(
                 "velocity_validation_head_set_relative_l2", dtype=np.float64))
@@ -718,9 +795,6 @@ def load_parallel_transport_head(
         nb_outer = int(ints["band_stop"])
         nb_storage = head_storage_extent(mesh, expected_nb)
         outer_storage = band_storage_extent(mesh, nb_outer)
-        # The stored link steps must be this lattice's link_stencil; an
-        # artifact from before the shell (three reduced axes only, schema
-        # 3) is refused above by its schema.
         stored_steps = stored_link_steps(io)
         want_steps = link_stencil(
             tuple(int(n) for n in expected_kgrid), expected_reciprocal).steps
@@ -749,19 +823,9 @@ def load_parallel_transport_head(
             ), expected_nb, mesh=mesh, nb_outer=nb_outer)
         except (KeyError, RuntimeError, OSError, ValueError):
             velocity_kinetic = None       # an artifact that predates it
-        # Small (O(nk*nb) real) host-resident diagnostic, read in the SAME
-        # handle as everything above -- one owner, one open, per this
-        # loader's own docstring.  Not consulted here; the D3(a) window
-        # preflight in ``sc_iteration.load_head_velocity_source`` reads it
-        # off the returned object.
         singular_values = load_link_singular_values(io, nb_logical=nb_outer)
         collapsed_position = None
         if collapsed_axes(expected_kgrid):
-            # A collapsed axis has no link stencil; its connection is the
-            # stored position operator.  An artifact that predates it has
-            # neither the stamp nor the dataset and refuses here by name
-            # instead of reading a short slab.  The reader's own words are
-            # kept so a transport fault is not mistaken for an old file.
             try:
                 stored_orders = np.asarray(io.read_small(
                     "link_stencil_orders", dtype=np.int32)).reshape(3)
@@ -800,35 +864,14 @@ def load_parallel_transport_head(
             f"{forward_neighbors.shape}, expected prefix "
             f"{expected_prefix} and at least {expected_nb} bands."
         )
-    # TIME-REVERSAL PARITY, MEASURED HERE AND NOT ASSUMED DOWNSTREAM.  The
-    # head lane differentiates this velocity and adds ``d_k Sigma`` and
-    # ``-i[A, Sigma]`` to it, all three terms carrying the SAME odd parity
-    # (module docstring, eq. 2) — so a sign error anywhere in that sum is
-    # visible in exactly this statistic and invisible in every other gate
-    # the artifact carries.  The verdict comes from the run's canonical
-    # SymMaps rather than the artifact because time reversal is a property
-    # of the DFT solution, and the fingerprint check above has already
-    # established that these are the same solution.
-    if not hasattr(sym, "trs_allowed"):
-        raise ValueError(
-            "GATE qsgw_head_needs_measured_trs: load_parallel_transport_"
-            "head requires SymMaps.trs_allowed; the supplied symmetry "
-            "object has no verdict.")
-    trs_measured = bool(sym.trs_allowed)
-    if trs_measured:
-        report_trs_velocity_parity(
-            f"{path}: v^DFT", trs_velocity_parity_residual(
-                velocity[..., :expected_nb, :expected_nb],
-                kgrid=tuple(int(n) for n in expected_kgrid),
-                trs_measured=trs_measured),
-            trs_measured=trs_measured)
-    else:
-        # Broken time reversal: eq. (2) is no identity and the verdict would
-        # be nan, so the O(nk nb^2) mirror of v is not built for a diagnostic
-        # (18.2 GiB per rank at CrI3 24x24, 750 bands, P16).
-        log.info(f"  sanity[{path}: v^DFT]: the measured spin density says TIME "
-              f"REVERSAL IS BROKEN, so v(-k) = -conj(v(k)) is not an identity "
-              f"here; the parity diagnostic is not computed.")
+    _check_trs_velocity_parity(
+        velocity,
+        path=path,
+        sym=sym,
+        expected_nb=expected_nb,
+        expected_kgrid=expected_kgrid,
+        require_sym=True,
+    )
     return ParallelTransportHeadData(
         forward_links=links,
         forward_neighbors=forward_neighbors,
@@ -850,29 +893,16 @@ def load_dft_velocity_head(
     wfn,
     meta,
     config=None,
+    sym=None,
 ) -> DftVelocityHeadData:
     """Load the completed exact-DFT velocity stage, and only that stage.
 
-    ``sc_head_update = dft_velocity`` takes this route; it has one owner so
-    a diagnostic and the driver cannot drift.
-
-    The key difference from :func:`load_parallel_transport_head` is
-    deliberate:
-
-    * ``connection_complete`` / ``velocity_validation_*`` are NOT required.
-      The velocity is written and checked by the dipole job on its own; the
-      link and velocity-validation stages exist to serve the
-      covariant correction this mode does not take.
-    Every other provenance refusal the PT loader emits is kept verbatim:
-    schema, band manifold, k grid, reciprocal lattice, WFN fingerprint.
-
-    Like the PT loader, the stamps come through ``SlabIO.read_small`` in
-    the same read-only handle as the payload — one HDF5 library instance
-    per file (``docs/architecture/slab_io.md#one-owner``).
+    ``sc_head_update = dft_velocity`` takes this route; it shares the unified
+    provenance validator (:func:`_validate_head_artifact_provenance`) and
+    TRS parity check (:func:`_check_trs_velocity_parity`) with the PT loader.
     """
-    from common.parallel_transport import band_storage_extent, wfn_fingerprint
+    from common.parallel_transport import band_storage_extent
     from file_io.parallel_transport import (
-        SCHEMA_VERSION,
         VELOCITY_DFT_DATASET,
         load_parallel_transport_tensor,
     )
@@ -880,69 +910,30 @@ def load_dft_velocity_head(
 
     nb = int(meta.b_id_4_user)
     with SlabIO(path, mode="r", mesh=mesh) as io:
-        schema = int(io.read_small("schema_version", dtype=np.int64))
-        band_start = int(io.read_small("band_start", dtype=np.int64))
-        band_stop = int(io.read_small("band_stop", dtype=np.int64))
-        kgrid = np.asarray(io.read_small("kgrid", dtype=np.int32),
-                           dtype=np.int32)
-        reciprocal = np.asarray(
-            io.read_small("reciprocal_lattice_cart", dtype=np.float64),
-            dtype=np.float64,
+        ints, _kgrid, reciprocal = _validate_head_artifact_provenance(
+            io,
+            path,
+            wfn=wfn,
+            meta=meta,
+            config=config,
+            caller="sc_head_update = dft_velocity",
+            require_links=False,
         )
-        fingerprint = _ascii_stamp(io, path, "wfn_fingerprint_utf8")
-        # DFT+U stamp; an artifact written before V_U has none and is the
-        # 'none' operator.  Checked only when the caller names its deck.
-        hubbard_got = hubbard_want = None
-        if config is not None:
-            from file_io.parallel_transport import HUBBARD_PROVENANCE_ATTR
-            hubbard_want = expected_hubbard_stamp(
-                config, wfn=wfn, fallback_dir=os.path.dirname(os.path.abspath(path)),
-                caller="sc_head_update = dft_velocity")
-            try:
-                hubbard_got = _ascii_stamp(io, path, HUBBARD_PROVENANCE_ATTR)
-            except Exception:                      # absent: pre-V_U artifact
-                hubbard_got = "none"
-        expected_reciprocal = (
-            np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
-        )
-        refusals = []
-        # Schema 5 is the first whose velocity can only be i[H, r]; older
-        # artifacts may hold the retired assembly.
-        if schema != int(SCHEMA_VERSION):
-            refusals.append(
-                f"schema_version={schema}, expected {SCHEMA_VERSION}; "
-                "regenerate the artifact with the dipole step "
-                "(python -m psp.get_dipole_mtxels -i <deck>)")
-        if band_start != 0 or band_stop < nb:
-            refusals.append(
-                f"band manifold [{band_start},{band_stop}) does not contain "
-                f"[0,{nb})"
-            )
-        if not np.array_equal(kgrid, np.asarray(wfn.kgrid, dtype=np.int32)):
-            refusals.append("k grid differs from the current WFN")
-        if not np.allclose(
-            reciprocal, expected_reciprocal, rtol=0.0, atol=1.0e-13
-        ):
-            refusals.append("reciprocal lattice differs from the current WFN")
-        if fingerprint != wfn_fingerprint(wfn):
-            refusals.append(
-                "WFN fingerprint differs from the velocity artifact")
-        if hubbard_want is not None and hubbard_got != hubbard_want:
-            refusals.append(
-                "DFT+U stamp differs (i[r,V_U] present/absent or different "
-                f"U/J/B/occupations): artifact={hubbard_got!r} deck={hubbard_want!r}")
-        # Rank-invariant operands, so this refuses everywhere or nowhere —
-        # before the (3, nk, nb, nb) read, still inside the handle.
-        if refusals:
-            raise ValueError(
-                f"{path}: refusing DFT velocity stage:\n  - "
-                + "\n  - ".join(refusals)
-            )
+        band_stop = int(ints["band_stop"])
         outer_storage = band_storage_extent(mesh, band_stop)
         velocity = head_band_block(load_parallel_transport_tensor(
             io, VELOCITY_DFT_DATASET, mesh=mesh, nk=int(meta.nk_tot),
             nb_storage=outer_storage,
         ), nb, mesh=mesh, nb_outer=band_stop)
+    eff_sym = sym if sym is not None else (wfn.symmetry() if hasattr(wfn, "symmetry") else None)
+    _check_trs_velocity_parity(
+        velocity,
+        path=path,
+        sym=eff_sym,
+        expected_nb=nb,
+        expected_kgrid=np.asarray(wfn.kgrid, dtype=np.int32),
+        require_sym=False,
+    )
     return DftVelocityHeadData(
         velocity_dft_cart=velocity,
         nb_logical=nb,
@@ -1324,36 +1315,40 @@ class InterbandCommutatorHeadData:
 
 
 def load_interband_commutator_head(
-    path: str, *, mesh: Mesh, wfn, meta, config,
+    path: str, *, mesh: Mesh, wfn, meta, config, sym=None,
 ) -> InterbandCommutatorHeadData:
-    """Load the DFT velocity stage and refuse a velocity without V_NL.
+    """Load the DFT velocity stage in one ``SlabIO`` open and refuse a velocity without V_NL.
 
     ``W = v/(E_m - E_l)`` is the interband position operator only when
     ``v = i[H, r]`` for the SAME ``H`` whose energies divide it, so the
-    velocity must carry ``i[V_NL, r]``.  The producer stamps that as
-    ``vnl_included``; a p-only artifact (``--skip-vnl``) or one that predates
-    the stamp refuses here.  Every other provenance check is
-    :func:`load_dft_velocity_head`'s.
+    velocity must carry ``i[V_NL, r]`` (``vnl_included = 1``).  Shares the
+    unified provenance validator and TRS parity check with the other loaders.
     """
     from common.parallel_transport import band_storage_extent, collapsed_axes
     from file_io.parallel_transport import (
         COLLAPSED_POSITION_DATASET,
+        VELOCITY_DFT_DATASET,
         load_parallel_transport_tensor,
     )
     from file_io.slab_io import SlabIO
 
     axes = tuple(int(a) for a in collapsed_axes(wfn.kgrid)) if wfn is not None else ()
+    nb_head = int(meta.b_id_4_user)
     position = None
     with SlabIO(path, mode="r", mesh=mesh) as io:
-        try:
-            vnl_included = int(io.read_small("vnl_included", dtype=np.int32))
-        except (KeyError, RuntimeError, OSError, ValueError) as exc:
-            vnl_included = None
-            detail = f"{type(exc).__name__}: {exc}"
-        if vnl_included == 1 and axes:
-            nb_head = int(meta.b_id_4_user)
-            nb_outer = max(nb_head, int(io.read_small("band_stop", dtype=np.int64)))
-            outer_storage = band_storage_extent(mesh, nb_outer)
+        ints, _kgrid, reciprocal = _validate_head_artifact_provenance(
+            io,
+            path,
+            wfn=wfn,
+            meta=meta,
+            config=config,
+            caller="sc_head_update = interband_commutator",
+            require_links=False,
+            strict_vnl_gate=True,
+        )
+        nb_outer = max(nb_head, int(ints["band_stop"]))
+        outer_storage = band_storage_extent(mesh, nb_outer)
+        if axes:
             try:
                 position = head_band_block(load_parallel_transport_tensor(
                     io, COLLAPSED_POSITION_DATASET, mesh=mesh,
@@ -1367,27 +1362,23 @@ def load_interband_commutator_head(
                     f"({type(exc).__name__}: {exc}); regenerate with "
                     "get_dipole_mtxels --parallel-transport-out "
                     "--parallel-transport-velocity-only") from exc
-    if vnl_included != 1:
-        got = ("no vnl_included stamp (" + detail + ")"
-               if vnl_included is None else f"vnl_included = {vnl_included}")
-        raise ValueError(
-            "GATE sc_head_interband_commutator_velocity_operator: "
-            f"{path}: {got}.\n"
-            "  want: the full DFT velocity v = p + i[V_NL, r] (+ SOC), "
-            "stamped vnl_included = 1\n"
-            "  fix:  regenerate with get_dipole_mtxels "
-            "--parallel-transport-out <file> --parallel-transport-velocity-only "
-            "(without --skip-vnl)\n"
-            "  why:  r_ml = -i v_ml/(E_m - E_l) holds only for the velocity of "
-            "the Hamiltonian whose energies divide it; p alone is off by the "
-            "nonlocal commutator\n"
-            "  doc:  docs/self_consistency.md, 'Interband-commutator head'")
-    base = load_dft_velocity_head(
-        path, mesh=mesh, wfn=wfn, meta=meta, config=config)
+        velocity = head_band_block(load_parallel_transport_tensor(
+            io, VELOCITY_DFT_DATASET, mesh=mesh, nk=int(meta.nk_tot),
+            nb_storage=outer_storage,
+        ), nb_head, mesh=mesh, nb_outer=nb_outer)
+    eff_sym = sym if sym is not None else (wfn.symmetry() if hasattr(wfn, "symmetry") else None)
+    _check_trs_velocity_parity(
+        velocity,
+        path=path,
+        sym=eff_sym,
+        expected_nb=nb_head,
+        expected_kgrid=np.asarray(wfn.kgrid, dtype=np.int32),
+        require_sym=False,
+    )
     return InterbandCommutatorHeadData(
-        velocity_dft_cart=base.velocity_dft_cart,
-        nb_logical=int(base.nb_logical),
-        reciprocal_lattice_cart=base.reciprocal_lattice_cart,
+        velocity_dft_cart=velocity,
+        nb_logical=nb_head,
+        reciprocal_lattice_cart=reciprocal,
         collapsed_position=position,
         collapsed_axes=axes,
     )
@@ -1618,16 +1609,15 @@ def stamp_qsgw_dipole_provenance(path, *, wfn_qp_path, config, wfn, meta,
 
     def _stamp():
         from file_io.commit_state import open_h5_settled
-        import h5py
         from wfn_loader import WfnLoader
         with open_h5_settled(str(path), "r+") as h5:
             nb_written = int(h5.attrs["nbands"])
-            wfn_qp = WfnLoader(str(wfn_qp_path))
-            for key, value in dipole_provenance(
-                    wfn=wfn_qp, wfn_path=str(wfn_qp_path),
-                    nb_written=nb_written, nspinor=int(wfn_qp.nspinor),
-                    **stamps).items():
-                h5.attrs[key] = value
+            with WfnLoader(str(wfn_qp_path)) as wfn_qp:
+                for key, value in dipole_provenance(
+                        wfn=wfn_qp, wfn_path=str(wfn_qp_path),
+                        nb_written=nb_written, nspinor=int(wfn_qp.nspinor),
+                        **stamps).items():
+                    h5.attrs[key] = value
 
     rank0_transaction(path, stage="qsgw_dipole_provenance", write=_stamp)
     log.info(f"  QSGW dipoles: {os.path.basename(str(path))} bound to "
@@ -1863,25 +1853,52 @@ def _v_window_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
     return _slice
 
 
-@lru_cache(maxsize=64)
-def _v_window_pair_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
-                          y0: int, y_len: int, y_pad: int):
-    """Cached 2-D slice+pad of ``(v[x, y], swapaxes(v[y, x], 2, 3))`` at ``P(None, None, 'x', 'y')``."""
+@lru_cache(maxsize=128)
+def _make_v_pair_slicer(
+    mesh: Mesh, x0: int, x_len: int, x_pad: int,
+    y0: int, y_len: int, y_pad: int, *, hermitian: bool, has_krows: bool,
+):
+    """Unified 2-D velocity slice+pad (+ optional k-row gather) at ``P(None, None, 'x', 'y')``."""
     out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
+    need_pad = x_pad > x_len or y_pad > y_len
+    pad_spec = ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len))
+
+    def _pad(sl):
+        return jnp.pad(sl, pad_spec) if need_pad else sl
+
+    def _slice_xy(v, a0, a_len, b0, b_len, r=None):
+        sl = jax.lax.slice_in_dim(
+            jax.lax.slice_in_dim(v, a0, a0 + a_len, axis=2), b0, b0 + b_len, axis=3
+        )
+        return jnp.take(sl, r, axis=1) if r is not None else sl
+
+    if has_krows:
+        @partial(jax.jit, out_shardings=(out_sh, out_sh))
+        def _slice_kr(v, r):
+            v_ou = _pad(_slice_xy(v, x0, x_len, y0, y_len, r))
+            if hermitian:
+                return v_ou, jnp.conj(v_ou)
+            v_uo_t = _pad(jnp.swapaxes(_slice_xy(v, y0, y_len, x0, x_len, r), 2, 3))
+            return v_ou, v_uo_t
+
+        return _slice_kr
 
     @partial(jax.jit, out_shardings=(out_sh, out_sh))
     def _slice(v):
-        def _pad(sl):
-            if x_pad > x_len or y_pad > y_len:
-                return jnp.pad(sl, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
-            return sl
-        v_ou = _pad(jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3))
-        v_uo_t = _pad(jnp.swapaxes(jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(v, y0, y0 + y_len, axis=2), x0, x0 + x_len, axis=3), 2, 3))
+        v_ou = _pad(_slice_xy(v, x0, x_len, y0, y_len))
+        if hermitian:
+            return v_ou, jnp.conj(v_ou)
+        v_uo_t = _pad(jnp.swapaxes(_slice_xy(v, y0, y_len, x0, x_len), 2, 3))
         return v_ou, v_uo_t
 
     return _slice
+
+
+def _v_window_pair_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                          y0: int, y_len: int, y_pad: int):
+    """Cached 2-D slice+pad of ``(v[x, y], swapaxes(v[y, x], 2, 3))`` at ``P(None, None, 'x', 'y')``."""
+    return _make_v_pair_slicer(
+        mesh, x0, x_len, x_pad, y0, y_len, y_pad, hermitian=False, has_krows=False)
 
 
 @lru_cache(maxsize=64)
@@ -1918,59 +1935,25 @@ def _psi_ou_slicer(mesh: Mesh, layout: str, o_len: int, o_pad: int,
     return _slice
 
 
-@lru_cache(maxsize=64)
 def _v_window_pair_slicer_krows(mesh: Mesh, x0: int, x_len: int, x_pad: int,
                                 y0: int, y_len: int, y_pad: int):
     """Fused k-row gather + 2-D slice+pad of ``(v[:, r, x, y], swapaxes(v[:, r, y, x], 2, 3))``."""
-    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
-
-    @partial(jax.jit, out_shardings=(out_sh, out_sh))
-    def _slice(v, r):
-        def _pad(sl):
-            if x_pad > x_len or y_pad > y_len:
-                return jnp.pad(sl, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
-            return sl
-        v_ou = _pad(jnp.take(jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3), r, axis=1))
-        v_uo_t = _pad(jnp.swapaxes(jnp.take(jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(v, y0, y0 + y_len, axis=2), x0, x0 + x_len, axis=3), r, axis=1), 2, 3))
-        return v_ou, v_uo_t
-
-    return _slice
+    return _make_v_pair_slicer(
+        mesh, x0, x_len, x_pad, y0, y_len, y_pad, hermitian=False, has_krows=True)
 
 
-@lru_cache(maxsize=64)
 def _v_window_hermitian_pair_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
                                     y0: int, y_len: int, y_pad: int):
     """Cached 2-D slice+pad of ``(v[x, y], conj(v[x, y]))`` for rectangular Hermitian ``v``."""
-    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
-
-    @partial(jax.jit, out_shardings=(out_sh, out_sh))
-    def _slice(v):
-        v_ou = jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3)
-        if x_pad > x_len or y_pad > y_len:
-            v_ou = jnp.pad(v_ou, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
-        return v_ou, jnp.conj(v_ou)
-
-    return _slice
+    return _make_v_pair_slicer(
+        mesh, x0, x_len, x_pad, y0, y_len, y_pad, hermitian=True, has_krows=False)
 
 
-@lru_cache(maxsize=64)
 def _v_window_hermitian_pair_slicer_krows(mesh: Mesh, x0: int, x_len: int, x_pad: int,
                                           y0: int, y_len: int, y_pad: int):
     """Fused k-row gather + 2-D slice+pad of ``(v[:, r, x, y], conj(v[:, r, x, y]))``."""
-    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
-
-    @partial(jax.jit, out_shardings=(out_sh, out_sh))
-    def _slice(v, r):
-        v_ou = jnp.take(jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3), r, axis=1)
-        if x_pad > x_len or y_pad > y_len:
-            v_ou = jnp.pad(v_ou, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
-        return v_ou, jnp.conj(v_ou)
-
-    return _slice
+    return _make_v_pair_slicer(
+        mesh, x0, x_len, x_pad, y0, y_len, y_pad, hermitian=True, has_krows=True)
 
 
 #: Canonical frequency carrier covering n_omega = 1, 16, 24, 40, 41, 48 in ONE compile.
@@ -2000,38 +1983,42 @@ def _trim_wings_omega(mesh: Mesh, n_omega: int, has_classes: bool):
     return _trim
 
 
-@lru_cache(maxsize=64)
-def _qv_window_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
-                      y0: int, y_len: int, y_pad: int):
-    """Cached 2-D slice+pad of symmetric ``q_v[:, x, y]`` at ``P(None, 'x', 'y')``."""
+@lru_cache(maxsize=128)
+def _make_qv_window_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                           y0: int, y_len: int, y_pad: int, *, has_krows: bool):
+    """Unified 2-D slice+pad (+ optional k-row gather) of symmetric ``q_v`` at ``P(None, 'x', 'y')``."""
     out_sh = NamedSharding(mesh, P(None, "x", "y"))
+    need_pad = x_pad > x_len or y_pad > y_len
+    pad_spec = ((0, 0), (0, x_pad - x_len), (0, y_pad - y_len))
+
+    if has_krows:
+        @partial(jax.jit, out_shardings=out_sh)
+        def _slice_kr(qv, r):
+            sl = jnp.take(jax.lax.slice_in_dim(
+                jax.lax.slice_in_dim(qv, x0, x0 + x_len, axis=1), y0, y0 + y_len, axis=2), r, axis=0)
+            return jnp.pad(sl, pad_spec) if need_pad else sl
+
+        return _slice_kr
 
     @partial(jax.jit, out_shardings=out_sh)
     def _slice(qv):
         sl = jax.lax.slice_in_dim(
             jax.lax.slice_in_dim(qv, x0, x0 + x_len, axis=1), y0, y0 + y_len, axis=2)
-        if x_pad > x_len or y_pad > y_len:
-            return jnp.pad(sl, ((0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
-        return sl
+        return jnp.pad(sl, pad_spec) if need_pad else sl
 
     return _slice
 
 
-@lru_cache(maxsize=64)
+def _qv_window_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                      y0: int, y_len: int, y_pad: int):
+    """Cached 2-D slice+pad of symmetric ``q_v[:, x, y]`` at ``P(None, 'x', 'y')``."""
+    return _make_qv_window_slicer(mesh, x0, x_len, x_pad, y0, y_len, y_pad, has_krows=False)
+
+
 def _qv_window_slicer_krows(mesh: Mesh, x0: int, x_len: int, x_pad: int,
                             y0: int, y_len: int, y_pad: int):
     """Fused k-row gather + 2-D slice+pad of symmetric ``q_v[r, x, y]``."""
-    out_sh = NamedSharding(mesh, P(None, "x", "y"))
-
-    @partial(jax.jit, out_shardings=out_sh)
-    def _slice(qv, r):
-        sl = jnp.take(jax.lax.slice_in_dim(
-            jax.lax.slice_in_dim(qv, x0, x0 + x_len, axis=1), y0, y0 + y_len, axis=2), r, axis=0)
-        if x_pad > x_len or y_pad > y_len:
-            return jnp.pad(sl, ((0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
-        return sl
-
-    return _slice
+    return _make_qv_window_slicer(mesh, x0, x_len, x_pad, y0, y_len, y_pad, has_krows=True)
 
 
 @lru_cache(maxsize=16)
@@ -2257,39 +2244,6 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
     return kernel
 
 
-def _head_wing_kernel(
-    mesh: Mesh,
-    *,
-    nb_logical: int,
-    include_surface: bool,
-    mu_block: int,
-    layout: str = "face",
-    classes: int = 0,
-    anti: bool = False,
-    x_window: tuple[int, int] | None = None,
-    y_window: tuple[int, int] | None = None,
-    exclude_box: tuple[int, int, int, int] | None = None,
-    share_yz_ring: bool = False,
-    same_endpoints: bool = False,
-    dual_rect: bool = False,
-    padded_omega: bool = False,
-    transport: bool = False,
-    mun_is_nmu: bool = False,
-    unsliced_psi: bool = False,
-) -> Callable:
-    """Build the canonical face head-wing kernel with bounded centroid tiles."""
-    if layout not in ("face", "axis"):
-        raise ValueError(f"_head_wing_kernel requires face or axis layout, got {layout!r}")
-    return _head_wing_kernel_face(
-        mesh, nb_logical=int(nb_logical), include_surface=bool(include_surface),
-        mu_block=int(mu_block), layout=layout, classes=int(classes), anti=bool(anti),
-        x_window=x_window, y_window=y_window, exclude_box=exclude_box,
-        share_yz_ring=bool(share_yz_ring), same_endpoints=bool(same_endpoints),
-        dual_rect=bool(dual_rect), padded_omega=bool(padded_omega),
-        transport=bool(transport), mun_is_nmu=bool(mun_is_nmu),
-        unsliced_psi=bool(unsliced_psi))
-
-
 def _head_wing_kernel_face(
     mesh: Mesh,
     *,
@@ -2321,6 +2275,8 @@ def _head_wing_kernel_face(
     optional fused class transport when ``transport=True``, and canonical frequency
     carrier loop bound ``n_live_blocks`` when ``padded_omega=True``).
     """
+    if layout not in ("face", "axis"):
+        raise ValueError(f"_head_wing_kernel_face requires face or axis layout, got {layout!r}")
     x_win = (0, int(nb_logical)) if x_window is None else (int(x_window[0]), int(x_window[1]))
     y_win = (0, int(nb_logical)) if y_window is None else (int(y_window[0]), int(y_window[1]))
     ex_box = None if exclude_box is None else tuple(int(v) for v in exclude_box)
@@ -3224,7 +3180,7 @@ def _head_wings_sharded_face(
             nb_full=max(n_occ_pad, n_unocc_pad), n_ends=n_ends_ring)
         ex_box = ((n_unocc_lo, n_occ_hi, n_unocc_lo, n_occ_hi)
                   if n_unocc_lo < n_occ_hi else None)
-        Y_out, Z_out = _head_wing_kernel(
+        Y_out, Z_out = _head_wing_kernel_face(
             mesh, nb_logical=int(nb_logical), include_surface=bool(include_surface),
             mu_block=mu_block, layout=wfns.layout, classes=n_classes, anti=with_anti,
             x_window=(0, n_occ_hi), y_window=(n_unocc_lo, int(nb_logical)),
@@ -3253,7 +3209,7 @@ def _head_wings_sharded_face(
             ns=int(bra_wfns.psi_nmu.shape[2]), nb_full=nb_full, n_ends=n_ends_ring)
         bra_mun_arg = bra_wfns.psi_nmu if mun_is_nmu else bra_wfns.psi_mun
         ket_mun_arg = ket_wfns.psi_nmu if mun_is_nmu else ket_wfns.psi_mun
-        Y_out, Z_out = _head_wing_kernel(
+        Y_out, Z_out = _head_wing_kernel_face(
             mesh, nb_logical=int(nb_logical),
             include_surface=bool(include_surface), mu_block=mu_block, layout=wfns.layout,
             classes=n_classes, anti=with_anti,
@@ -3276,30 +3232,6 @@ def _parent_face(carrier, slices):
     return SimpleNamespace(
         layout=carrier.layout, psi_mun=carrier.psi_mun, psi_nmu=carrier.psi_nmu,
         enk=carrier.enk, occ=carrier.occ, slices=slices)
-
-
-def _wing_transport(mesh: Mesh) -> Callable:
-    """``sum_c F_c . {Y,Z}_c[perm_c(mu)]`` on each rank's own centroid shard."""
-    key = ("head_wing_transport", id(mesh))
-    hit = _KERNEL_CACHE.get(key)
-    if hit is not None:
-        return hit
-    from gw.centroid_k_unfold import CentroidKUnfoldPlan
-    move = CentroidKUnfoldPlan.transport_classes
-
-    def _local(Y, Z, perm, mix):
-        return (move(Y, perm, class_axis=2, mu_axis=3, mesh_axis="x",
-                     mix=mix, mix_axis=1),
-                move(Z, perm, class_axis=1, mu_axis=2, mesh_axis="y",
-                     mix=mix, mix_axis=3))
-
-    kernel = jax.jit(shard_map(
-        _local, mesh=mesh,
-        in_specs=(P(None, None, None, "x"), P(None, None, "y", None),
-                  P(None, None), P()),
-        out_specs=(P(None, None, "x"), P(None, "y", None)), check_vma=False))
-    _KERNEL_CACHE[key] = kernel
-    return kernel
 
 
 def static_head_wings_sharded(
@@ -3483,24 +3415,6 @@ def _static_head_wings_sharded_face(
             psi_mun_arg, wfns.psi_nmu, weight_dev, pref_dev, *extra)
 
 
-def _static_wing_transport(mesh: Mesh) -> Callable:
-    """``sum_c C_c[perm_c(mu)]`` on each rank's own centroid shard."""
-    key = ("static_head_wing_transport", id(mesh))
-    hit = _KERNEL_CACHE.get(key)
-    if hit is not None:
-        return hit
-    from gw.centroid_k_unfold import CentroidKUnfoldPlan
-    move = CentroidKUnfoldPlan.transport_classes
-    kernel = jax.jit(shard_map(
-        lambda left, right, perm: (
-            move(left, perm, class_axis=0, mu_axis=1, mesh_axis="x"),
-            move(right, perm, class_axis=0, mu_axis=1, mesh_axis="y")),
-        mesh=mesh, in_specs=(P(None, "x"), P(None, "y"), P(None, None)),
-        out_specs=(P("x"), P("y")), check_vma=False))
-    _KERNEL_CACHE[key] = kernel
-    return kernel
-
-
 def static_intraband_body_sharded(
     wfns,
     surface_weight_kn,
@@ -3534,7 +3448,7 @@ def static_intraband_body_program(wfns, surface_weight_kn, *, mesh: Mesh, nb_log
     face, weight, plan, classes = _static_surface_operands(
         wfns, surface_weight_kn, nb_logical=nb_logical)
     host = np.asarray(weight)
-    support = np.flatnonzero(np.any(host.reshape(-1, host.shape[-1]) > 0.0, axis=0))
+    support = np.flatnonzero(np.any(host.reshape(-1, host.shape[-1]) != 0.0, axis=0))
     window = ((int(support[0]), int(support[-1]) + 1) if support.size else (0, 0))
     if plan is None:
         rows, perm = weight[:, None, :], np.zeros((1, 1), dtype=np.int32)
@@ -3556,166 +3470,24 @@ def static_intraband_body_program(wfns, surface_weight_kn, *, mesh: Mesh, nb_log
         mesh, face.layout, plan is not None, window, mun_is_nmu=mun_is_nmu), operands
 
 
-def _static_intraband_body_kernel(mesh: Mesh, layout: str, classes: bool,
-                                  window: tuple[int, int],
-                                  mun_is_nmu: bool = False) -> Callable:
-    """Each rank's ``(mu_X, nu_Y)`` tile, scanned over k rows and bounded
-    Fermi-surface band panels ``[lo, hi)`` (zero full-band ``all_gather``).
-    Peak ``O(n_mu^2/P + n_mu * panel_n / sqrt(P))``."""
-    mun_is_nmu = bool(mun_is_nmu)
-    key = ("static_intraband_body", id(mesh), layout, bool(classes),
-           tuple(int(v) for v in window), mun_is_nmu)
-    hit = _KERNEL_CACHE.get(key)
-    if hit is not None:
-        return hit
-    ax_x, ax_y = _mesh_xy(mesh)
-    p_x, p_y = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
-    if mun_is_nmu and p_x != p_y:
-        raise ValueError(
-            f"_static_intraband_body_kernel: mun_is_nmu=True requires square mesh, got {p_x}x{p_y}"
-        )
-    swap_xy = [(x * p_x + y, y * p_x + x) for x in range(p_x) for y in range(p_x)] if mun_is_nmu else []
-    from common.wfn_layout import psi_specs
-    from runtime.tiles import TILE_BYTES
-    nmu_spec, mun_spec = psi_specs(layout)
-    distributed_bands = layout == "face"
-    lo, hi = (int(v) for v in window)
-
-    def _local(psi_mun_local, psi_nmu_local, weight_rows, perm, prefactor):
-        nu_y = int(psi_nmu_local.shape[3])
-        mu_x = nu_y if mun_is_nmu else int(psi_mun_local.shape[2])
-        win_n = hi - lo
-        if win_n <= 0:
-            return jnp.zeros((1, mu_x, nu_y), dtype=jnp.complex128)
-        nb_loc_x = int(psi_nmu_local.shape[1])
-        nb_loc_y = nb_loc_x if mun_is_nmu else int(psi_mun_local.shape[3])
-        if classes:
-            perm_x = jax.lax.dynamic_slice_in_dim(
-                perm, jax.lax.axis_index(ax_x) * mu_x, mu_x, axis=1)
-            perm_y = jax.lax.dynamic_slice_in_dim(
-                perm, jax.lax.axis_index(ax_y) * nu_y, nu_y, axis=1)
-
-        per_band = max(1, 8 * (mu_x + nu_y))
-        panel_n = min(win_n, max(1, min(2048, int(TILE_BYTES) // per_band)))
-        n_panels = -(-win_n // panel_n)
-        pad_n = n_panels * panel_n - win_n
-        y0 = jax.lax.axis_index(ax_y) * nb_loc_y
-        x0 = jax.lax.axis_index(ax_x) * nb_loc_x
-        p_offsets = jnp.arange(panel_n, dtype=jnp.int32)
-
-        def _contract_panel(acc_p, left_p, right_p, w_p):
-            if not classes:
-                return acc_p + (left_p * w_p[0][None, :]) @ right_p
-
-            def _class_step(c_acc, c_xs):
-                px_c, py_c, w_c = c_xs
-                return c_acc + (left_p[px_c] * w_c[None, :]) @ right_p[:, py_c], None
-
-            acc_p, _ = jax.lax.scan(_class_step, acc_p, (perm_x, perm_y, w_p))
-            return acc_p
-
-        def row(acc, xs):
-            mun, nmu, w = xs                    # (s, mu_X, nb_loc_y), (nb_loc_x, s, nu_Y), (C, nb)
-            w_win = w[:, lo:hi]
-            if pad_n:
-                w_win = jnp.pad(w_win, ((0, 0), (0, pad_n)))
-            w_panels = w_win.reshape(w_win.shape[0], n_panels, panel_n)
-            w_panels = jnp.swapaxes(w_panels, 0, 1)  # (n_panels, C, panel_n)
-
-            def _panel_step(acc_p, p_xs):
-                p_idx, w_p = p_xs
-                g = lo + p_idx * panel_n + p_offsets
-                in_win = g < hi
-                if distributed_bands:
-                    loc_x = g - x0
-                    own_x = in_win & (loc_x >= 0) & (loc_x < nb_loc_x)
-                    nmu_p = jnp.take(nmu, jnp.clip(loc_x, 0, nb_loc_x - 1), axis=0)
-                    right_p = jnp.where(
-                        own_x[:, None],
-                        jnp.sum(jnp.square(jnp.abs(nmu_p)), axis=1),
-                        0.0,
-                    )
-                    right_p = jax.lax.psum(right_p, ax_x)  # exact-reduce: one owner per band row, zeros elsewhere
-
-                    if mun_is_nmu:
-                        left_p = jnp.swapaxes(
-                            right_p if p_x == 1 else jax.lax.ppermute(right_p, (ax_x, ax_y), swap_xy),
-                            0, 1,
-                        )
-                    else:
-                        loc_y = g - y0
-                        own_y = in_win & (loc_y >= 0) & (loc_y < nb_loc_y)
-                        mun_p = jnp.take(mun, jnp.clip(loc_y, 0, nb_loc_y - 1), axis=2)
-                        left_p = jnp.where(
-                            own_y[None, :],
-                            jnp.sum(jnp.square(jnp.abs(mun_p)), axis=0),
-                            0.0,
-                        )
-                        left_p = jax.lax.psum(left_p, ax_y)  # exact-reduce: one owner per band column, zeros elsewhere
-                else:
-                    idx = jnp.clip(g, 0, nb_loc_x - 1)
-                    right_p = jnp.where(
-                        in_win[:, None],
-                        jnp.sum(jnp.square(jnp.abs(jnp.take(nmu, idx, axis=0))), axis=1),
-                        0.0,
-                    )
-                    if mun_is_nmu:
-                        left_p = jnp.swapaxes(
-                            right_p if p_x == 1 else jax.lax.ppermute(right_p, (ax_x, ax_y), swap_xy),
-                            0, 1,
-                        )
-                    else:
-                        left_p = jnp.where(
-                            in_win[None, :],
-                            jnp.sum(jnp.square(jnp.abs(jnp.take(mun, idx, axis=2))), axis=0),
-                            0.0,
-                        )
-                return _contract_panel(acc_p, left_p, right_p, w_p), None
-
-            acc, _ = jax.lax.scan(
-                _panel_step, acc, (jnp.arange(n_panels, dtype=jnp.int32), w_panels))
-            return acc, None
-
-        acc, _ = jax.lax.scan(
-            row, jnp.zeros((mu_x, nu_y), dtype=jnp.float64),
-            (psi_mun_local, psi_nmu_local, weight_rows))
-        return (prefactor * acc).astype(jnp.complex128)[None]
-
-    kernel = jax.jit(shard_map(
-        _local, mesh=mesh,
-        in_specs=(nmu_spec if mun_is_nmu else mun_spec, nmu_spec, P(), P(), P()),
-        out_specs=P(None, "x", "y"), check_vma=False))
-    _KERNEL_CACHE[key] = kernel
-    return kernel
-
-
-def _static_metal_head_kernel(
+def _static_density_panel_kernel(
     mesh: Mesh, layout: str, classes: bool,
-    window: tuple[int, int], with_swap: bool,
+    window: tuple[int, int], *, want_wings: bool, with_swap: bool,
     mun_is_nmu: bool = False,
 ) -> Callable:
-    """Single-pass fused static metal head kernel over ``u = sum_s |psi|^2``.
+    """Unified single-pass static density-panel kernel over ``u = sum_s |psi|^2``.
 
     Scans the active Fermi-surface band window ``[lo, hi)`` in byte-bounded
-    panels ONCE, forming ``left_p = sum_s |psi_mun|^2`` and
-    ``right_p = sum_s |psi_nmu|^2`` once per panel, and simultaneously
-    accumulates:
-
-    1. Static density wings ``Y_x`` (``P('x')``) and ``Z_y`` (``P('y')``);
-    2. Static intraband Gamma body ``chi_FS = -C sum w_tet u u^T``
-       (``P(None, 'x', 'y')``);
-    3. When ``with_swap=True``, the static screening role's swap block
-       ``chi_FS - chi_FS^FD = -C sum (w_tet - w_fd) u u^T``
-       (``P(None, 'x', 'y')``).
-
-    Replaces three separate full passes over ``psi_mun`` / ``psi_nmu``
-    (``static_head_wings_sharded``, ``static_intraband_body_sharded``, and
-    ``static_fermi_surface_swap``) with ONE pass at identical
-    ``O(n_mu^2/P + n_mu * panel_n / sqrt(P))`` peak memory.
+    panels ONCE (peak ``O(n_mu^2/P + n_mu * panel_n / sqrt(P))``).
+    - ``want_wings=False, with_swap=False``: returns ``chi_FS`` only.
+    - ``want_wings=True, with_swap=False``: returns ``(Y_x, Z_y, chi_FS)``.
+    - ``want_wings=True, with_swap=True``: returns ``(Y_x, Z_y, chi_FS, chi_FS - chi_FS^FD)``.
     """
     mun_is_nmu = bool(mun_is_nmu)
-    key = ("static_metal_head_fused", id(mesh), layout, bool(classes),
-           tuple(int(v) for v in window), bool(with_swap), mun_is_nmu)
+    want_wings = bool(want_wings)
+    with_swap = bool(with_swap)
+    key = ("static_density_panel", id(mesh), layout, bool(classes),
+           tuple(int(v) for v in window), want_wings, with_swap, mun_is_nmu)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -3723,7 +3495,7 @@ def _static_metal_head_kernel(
     p_x, p_y = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
     if mun_is_nmu and p_x != p_y:
         raise ValueError(
-            f"_static_metal_head_kernel: mun_is_nmu=True requires square mesh, got {p_x}x{p_y}"
+            f"_static_density_panel_kernel: mun_is_nmu=True requires square mesh, got {p_x}x{p_y}"
         )
     swap_xy = [(x * p_x + y, y * p_x + x) for x in range(p_x) for y in range(p_x)] if mun_is_nmu else []
     from common.wfn_layout import psi_specs
@@ -3737,9 +3509,11 @@ def _static_metal_head_kernel(
         mu_x = nu_y if mun_is_nmu else int(psi_mun_local.shape[2])
         win_n = hi - lo
         if win_n <= 0:
+            b0_out = jnp.zeros((1, mu_x, nu_y), dtype=jnp.complex128)
+            if not want_wings:
+                return b0_out
             y0_out = jnp.zeros((mu_x,), dtype=jnp.float64)
             z0_out = jnp.zeros((nu_y,), dtype=jnp.float64)
-            b0_out = jnp.zeros((1, mu_x, nu_y), dtype=jnp.complex128)
             if with_swap:
                 return y0_out, z0_out, b0_out, b0_out
             return y0_out, z0_out, b0_out
@@ -3770,6 +3544,8 @@ def _static_metal_head_kernel(
         def _contract_panel(carry_p, left_p, right_p, w_p, ws_p):
             if not classes:
                 w0 = w_p[0]
+                if not want_wings:
+                    return carry_p + (left_p * w0[None, :]) @ right_p
                 if with_swap:
                     y_acc, z_acc, b_acc, s_acc = carry_p
                     return (
@@ -3784,6 +3560,14 @@ def _static_metal_head_kernel(
                     z_acc + w0 @ right_p,
                     b_acc + (left_p * w0[None, :]) @ right_p,
                 )
+
+            if not want_wings:
+                def _class_body(b_c, c_xs):
+                    px_c, py_c, w_c = c_xs
+                    return b_c + (left_p[px_c] * w_c[None, :]) @ right_p[:, py_c], None
+
+                carry_p, _ = jax.lax.scan(_class_body, carry_p, (perm_x, perm_y, w_p))
+                return carry_p
 
             if with_swap:
                 def _class_step(c_acc, c_xs):
@@ -3886,6 +3670,12 @@ def _static_metal_head_kernel(
             acc, _ = jax.lax.scan(_panel_step, acc, p_seq)
             return acc, None
 
+        if not want_wings:
+            acc, _ = jax.lax.scan(
+                row, jnp.zeros((mu_x, nu_y), dtype=jnp.float64),
+                (psi_mun_local, psi_nmu_local, weight_rows))
+            return (prefactor * acc).astype(jnp.complex128)[None]
+
         init = (
             jnp.zeros((mu_x,), dtype=jnp.float64),
             jnp.zeros((nu_y,), dtype=jnp.float64),
@@ -3907,14 +3697,37 @@ def _static_metal_head_kernel(
         return y_out, z_out, b_out
 
     in_specs = (nmu_spec if mun_is_nmu else mun_spec, nmu_spec, P(), P(), P()) + ((P(),) if with_swap else ())
-    out_specs = (P("x"), P("y"), P(None, "x", "y")) + (
-        (P(None, "x", "y"),) if with_swap else ())
+    if not want_wings:
+        out_specs = P(None, "x", "y")
+    else:
+        out_specs = (P("x"), P("y"), P(None, "x", "y")) + (
+            (P(None, "x", "y"),) if with_swap else ())
     kernel = jax.jit(shard_map(
         _local, mesh=mesh,
         in_specs=in_specs,
         out_specs=out_specs, check_vma=False))
     _KERNEL_CACHE[key] = kernel
     return kernel
+
+
+def _static_intraband_body_kernel(mesh: Mesh, layout: str, classes: bool,
+                                  window: tuple[int, int],
+                                  mun_is_nmu: bool = False) -> Callable:
+    """Each rank's ``(mu_X, nu_Y)`` tile, scanned over k rows and bounded Fermi-surface band panels."""
+    return _static_density_panel_kernel(
+        mesh, layout, classes, window,
+        want_wings=False, with_swap=False, mun_is_nmu=mun_is_nmu)
+
+
+def _static_metal_head_kernel(
+    mesh: Mesh, layout: str, classes: bool,
+    window: tuple[int, int], with_swap: bool,
+    mun_is_nmu: bool = False,
+) -> Callable:
+    """Single-pass fused static metal head kernel over ``u = sum_s |psi|^2``."""
+    return _static_density_panel_kernel(
+        mesh, layout, classes, window,
+        want_wings=True, with_swap=with_swap, mun_is_nmu=mun_is_nmu)
 
 
 def static_metal_head_blocks_sharded(
@@ -5356,6 +5169,12 @@ def finalize_iteration_head_rows(response, terms, *, wfn, meta, config):
     )
 
 
+def _meta_sys_dim(meta) -> int:
+    """Resolve ``meta.sys_dim`` as an integer (defaulting to 3 only when unset)."""
+    dim = getattr(meta, "sys_dim", 3)
+    return 3 if dim is None else int(dim)
+
+
 def iteration_head_sample_terms(
     response: IterationHeadResponse,
     omega_index: int,
@@ -5387,7 +5206,8 @@ def iteration_head_sample_terms(
         return HeadSample(
             vc0=0.0j, wcoul0=0.0j, source="head_correction=off",
             omega=response.omegas[index], S_cart=None,
-            response_kind=HeadResponseKind.OFF)
+            response_kind=HeadResponseKind.OFF,
+            sys_dim=_meta_sys_dim(meta))
     S_effective = response.S_direct[index]
     use_fold = (
         policy is HeadCorrection.FULL and W_body_gamma is not None)
@@ -5556,11 +5376,13 @@ def finalize_iteration_head_samples(
         getattr(config.head, "correction", HeadCorrection.FULL))
     if policy is HeadCorrection.OFF:
         from gw.head_correction import HeadResponseKind, HeadSample
+        sys_dim = _meta_sys_dim(meta)
         samples = tuple(
             HeadSample(
                 vc0=0.0j, wcoul0=0.0j, source="head_correction=off",
                 omega=z, S_cart=None,
-                response_kind=HeadResponseKind.OFF)
+                response_kind=HeadResponseKind.OFF,
+                sys_dim=sys_dim)
             for z in response.omegas)
         return IterationHeadSamples(
             omegas=response.omegas, samples=samples,
@@ -5839,6 +5661,7 @@ def head_samples_from_s(
                 static_kappa2=jnp.asarray(static_kappa2_bohr2, dtype=jnp.float64),
                 analytic_sphere=analytic_sphere, extra_chi=None)
     # Pass 2: read back once per row, in the caller's order.
+    sys_dim = _meta_sys_dim(meta)
     out = []
     for i, (label, z, S, _, is_static_metal) in enumerate(rows):
         if label == "override":
@@ -5858,6 +5681,7 @@ def head_samples_from_s(
                 omega=z,
                 S_cart=(S if label == "screened" else None),
                 response_kind=kind,
+                sys_dim=sys_dim,
             )
         )
     return tuple(out)
@@ -6278,7 +6102,7 @@ def head_velocity_terms(
             nb_logical=nb_logical, cell_volume=float(meta.cell_volume),
             nk_tot=int(meta.nk_tot), nspin=int(wfn.nspin),
             nspinor=int(meta.nspinor_wfnfile), bvec_cart=bvec_cart,
-            kgrid=kgrid)
+            kgrid=kgrid, is_2d=(_meta_sys_dim(meta) == 2))
     return HeadVelocityTerms(
         v_qp=v_qp, velocity_terms=(names, shares, bound, zeroed),
         drude_tensor=drude_tensor, fermi_surface=fermi_surface,
@@ -6333,24 +6157,24 @@ def build_iteration_head_response(
     normalization_nspinor = int(meta.nspinor_wfnfile)
     nodes = metal_response_nodes(
         omegas_ry, config, metal=surface_weight_qp_kn is not None)
-    S = head_s_tensor_sharded(
-        v_qp,
-        energies_qp_kn_ry,
-        occupations_qp_kn,
-        nodes,
-        mesh=mesh,
-        nb_logical=nb_logical,
-        cell_volume=float(meta.cell_volume),
-        nk_tot=int(meta.nk_tot),
-        nspin=int(wfn.nspin),
-        nspinor=normalization_nspinor,
-        eta_ry=resolved_eta_ry,
-        surface_weight_kn=surface_weight_qp_kn,
-        pair_split=pair_split,
-        drude_tensor=drude_tensor,
-    )
-    Y_x = Z_y = None
     if wfns_qp is not None:
+        S, sliced_v = head_s_tensor_sharded(
+            v_qp,
+            energies_qp_kn_ry,
+            occupations_qp_kn,
+            nodes,
+            mesh=mesh,
+            nb_logical=nb_logical,
+            cell_volume=float(meta.cell_volume),
+            nk_tot=int(meta.nk_tot),
+            nspin=int(wfn.nspin),
+            nspinor=normalization_nspinor,
+            eta_ry=resolved_eta_ry,
+            surface_weight_kn=surface_weight_qp_kn,
+            pair_split=pair_split,
+            drude_tensor=drude_tensor,
+            return_sliced_v=True,
+        )
         Y_x, Z_y = head_wings_sharded(
             v_qp,
             wfns_qp,
@@ -6365,7 +6189,28 @@ def build_iteration_head_response(
             eta_ry=resolved_eta_ry,
             surface_weight_kn=surface_weight_qp_kn,
             pair_split=pair_split,
+            pre_sliced_v=sliced_v,
         )
+        del sliced_v
+    else:
+        S = head_s_tensor_sharded(
+            v_qp,
+            energies_qp_kn_ry,
+            occupations_qp_kn,
+            nodes,
+            mesh=mesh,
+            nb_logical=nb_logical,
+            cell_volume=float(meta.cell_volume),
+            nk_tot=int(meta.nk_tot),
+            nspin=int(wfn.nspin),
+            nspinor=normalization_nspinor,
+            eta_ry=resolved_eta_ry,
+            surface_weight_kn=surface_weight_qp_kn,
+            pair_split=pair_split,
+            drude_tensor=drude_tensor,
+        )
+        Y_x = Z_y = None
+    timing.stage_wait((S, Y_x, Z_y))
     omegas = tuple(complex(z) for z in np.asarray(omegas_ry).reshape(-1))
     static_Y_x = static_Z_y = static_chi_fs = None
     static_chi_fs_swap = static_chi_fs_swap_key = None
@@ -6664,82 +6509,83 @@ def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
     from wfn_loader import WfnLoader
     attrs = read_dipole_metadata(path, mesh=mesh)
     text = lambda v: v.decode() if isinstance(v, bytes) else str(v)
-    dense_wfn = WfnLoader(text(attrs["prov_wfn_file"]))
-    representation, velocity = _head_velocity_operator(config, meta)
-    hubbard = expected_hubbard_stamp(
-        config, wfn=dense_wfn, fallback_dir=os.path.dirname(os.path.abspath(path)),
-        caller="head_dense_file")
-    bad = [f"{k}: file={g!r} deck={w!r}" for k, g, w in dipole_operator_mismatches(
-        path, hubbard=hubbard, **velocity)]
-    for label, got, want in (
-            ("prov_bispinor", attrs.get("prov_bispinor"),
-             representation.scalar_head_bispinor),
-            ("nspinor", int(dense_wfn.nspinor), int(wfn.nspinor)),
-            ("nspin", int(dense_wfn.nspin), int(wfn.nspin)),
-            ("ecutwfc", float(dense_wfn.ecutwfc), float(wfn.ecutwfc))):
-        if got is None or (type(want)(got) != want):
-            bad.append(f"{label}: file={got!r} deck={want!r}")
-    if bad:
-        raise ValueError(
-            "GATE head_dense_operator: the dense head set was built with "
-            "another velocity operator or Hamiltonian.\n"
-            f"  got:  head_dense_file = {path!r}; " + "; ".join(bad) + "\n"
-            "  want: the deck's operator i[H, r] (V_NL included, analytic, the "
-            "deck's DFT+U stamp) on the same representation, spin and cutoff\n"
-            "  fix:  rerun the dense NSCF and python -m psp.get_dipole_mtxels "
-            "with the GW deck's pseudopotentials, cutoff and Hubbard keys")
-    a_deck = np.asarray(wfn.avec, float) * float(wfn.alat)
-    a_file = np.asarray(dense_wfn.avec, float) * float(dense_wfn.alat)
-    x_deck = np.asarray(wfn.atom_positions, float) * float(wfn.alat)
-    x_file = np.asarray(dense_wfn.atom_positions, float) * float(dense_wfn.alat)
-    if (a_deck.shape != a_file.shape or x_deck.shape != x_file.shape
-            or not np.array_equal(np.asarray(wfn.atom_types),
-                                  np.asarray(dense_wfn.atom_types))
-            or np.abs(a_deck - a_file).max() > _HEAD_DENSE_LATTICE_TOL_BOHR
-            or np.abs(x_deck - x_file).max() > _HEAD_DENSE_LATTICE_TOL_BOHR):
-        raise ValueError(
-            "GATE head_dense_lattice: the dense head set is another crystal.\n"
-            f"  got:  {text(attrs['prov_wfn_file'])!r} lattice/atoms differ "
-            f"from the GW WFN beyond {_HEAD_DENSE_LATTICE_TOL_BOHR} bohr\n"
-            "  want: the GW deck's cell, species and positions\n"
-            "  fix:  run the dense NSCF from the GW deck's structure")
-    if not check_dipole_provenance(
-            path, wfn=dense_wfn, nval=int(attrs["prov_nval"]),
-            ncond=int(attrs["prov_ncond"]), nband=int(attrs["prov_nband"]),
-            bispinor=representation.scalar_head_bispinor, hubbard=hubbard,
-            mesh=mesh, **velocity):
-        raise ValueError(
-            "GATE dft_head_dipole_provenance: head_dense_file is not "
-            "authenticated by its own WFN.\n"
-            f"  got:  {path!r} (prov_wfn_file "
-            f"{text(attrs['prov_wfn_file'])!r})\n"
-            "  want: dipole.h5 regenerated from that WFN\n"
-            "  why:  the dense head must sum the transitions of one DFT solution")
-    if wfn_fingerprint(dense_wfn) == wfn_fingerprint(wfn):
-        return dataclasses.replace(mesh_source, velocity_path=path)
-    from file_io.dipole import require_dipole_bands
-    nb_file = int(attrs["prov_nb_written"])
-    n_occ = int(meta.nelec)
-    b4_sum = min(b4, nb_file)
-    need = min(b4 - n_occ, HEAD_DENSE_MIN_CONDUCTION)
-    require_dipole_bands(attrs, nb_file, 0, n_occ + max(need, 1),
-                         dipole_path=path, where="head_dense_file sum window")
-    if (b0 != 0 or int(dense_wfn.nelec) != n_occ
-            or not dense_wfn.occupations_are_exact_integer
-            or b4_sum - n_occ < need):
-        raise ValueError(
-            "GATE head_dense_window: the dense head set does not cover the "
-            "head's transitions.\n"
-            f"  got:  bands [0,{nb_file}) at {int(dense_wfn.nelec)} occupied "
-            f"(integer occupations: {bool(dense_wfn.occupations_are_exact_integer)}); "
-            f"chi window [{b0},{b4}) at {n_occ} occupied\n"
-            f"  want: a chi window from band 0, the same {n_occ} occupied bands, "
-            f"and >= {need} conduction bands (HEAD_DENSE_MIN_CONDUCTION = "
-            f"{HEAD_DENSE_MIN_CONDUCTION}, or the chi window)\n"
-            "  fix:  raise nbnd in the dense NSCF")
+    with WfnLoader(text(attrs["prov_wfn_file"]), mesh=mesh) as dense_wfn:
+        representation, velocity = _head_velocity_operator(config, meta)
+        hubbard = expected_hubbard_stamp(
+            config, wfn=dense_wfn, fallback_dir=os.path.dirname(os.path.abspath(path)),
+            caller="head_dense_file")
+        bad = [f"{k}: file={g!r} deck={w!r}" for k, g, w in dipole_operator_mismatches(
+            path, hubbard=hubbard, **velocity)]
+        for label, got, want in (
+                ("prov_bispinor", attrs.get("prov_bispinor"),
+                 representation.scalar_head_bispinor),
+                ("nspinor", int(dense_wfn.nspinor), int(wfn.nspinor)),
+                ("nspin", int(dense_wfn.nspin), int(wfn.nspin)),
+                ("ecutwfc", float(dense_wfn.ecutwfc), float(wfn.ecutwfc))):
+            if got is None or (type(want)(got) != want):
+                bad.append(f"{label}: file={got!r} deck={want!r}")
+        if bad:
+            raise ValueError(
+                "GATE head_dense_operator: the dense head set was built with "
+                "another velocity operator or Hamiltonian.\n"
+                f"  got:  head_dense_file = {path!r}; " + "; ".join(bad) + "\n"
+                "  want: the deck's operator i[H, r] (V_NL included, analytic, the "
+                "deck's DFT+U stamp) on the same representation, spin and cutoff\n"
+                "  fix:  rerun the dense NSCF and python -m psp.get_dipole_mtxels "
+                "with the GW deck's pseudopotentials, cutoff and Hubbard keys")
+        a_deck = np.asarray(wfn.avec, float) * float(wfn.alat)
+        a_file = np.asarray(dense_wfn.avec, float) * float(dense_wfn.alat)
+        x_deck = np.asarray(wfn.atom_positions, float) * float(wfn.alat)
+        x_file = np.asarray(dense_wfn.atom_positions, float) * float(dense_wfn.alat)
+        if (a_deck.shape != a_file.shape or x_deck.shape != x_file.shape
+                or not np.array_equal(np.asarray(wfn.atom_types),
+                                      np.asarray(dense_wfn.atom_types))
+                or np.abs(a_deck - a_file).max() > _HEAD_DENSE_LATTICE_TOL_BOHR
+                or np.abs(x_deck - x_file).max() > _HEAD_DENSE_LATTICE_TOL_BOHR):
+            raise ValueError(
+                "GATE head_dense_lattice: the dense head set is another crystal.\n"
+                f"  got:  {text(attrs['prov_wfn_file'])!r} lattice/atoms differ "
+                f"from the GW WFN beyond {_HEAD_DENSE_LATTICE_TOL_BOHR} bohr\n"
+                "  want: the GW deck's cell, species and positions\n"
+                "  fix:  run the dense NSCF from the GW deck's structure")
+        if not check_dipole_provenance(
+                path, wfn=dense_wfn, nval=int(attrs["prov_nval"]),
+                ncond=int(attrs["prov_ncond"]), nband=int(attrs["prov_nband"]),
+                bispinor=representation.scalar_head_bispinor, hubbard=hubbard,
+                mesh=mesh, **velocity):
+            raise ValueError(
+                "GATE dft_head_dipole_provenance: head_dense_file is not "
+                "authenticated by its own WFN.\n"
+                f"  got:  {path!r} (prov_wfn_file "
+                f"{text(attrs['prov_wfn_file'])!r})\n"
+                "  want: dipole.h5 regenerated from that WFN\n"
+                "  why:  the dense head must sum the transitions of one DFT solution")
+        if wfn_fingerprint(dense_wfn) == wfn_fingerprint(wfn):
+            return dataclasses.replace(mesh_source, velocity_path=path)
+        from file_io.dipole import require_dipole_bands
+        nb_file = int(attrs["prov_nb_written"])
+        n_occ = int(meta.nelec)
+        b4_sum = min(b4, nb_file)
+        need = min(b4 - n_occ, HEAD_DENSE_MIN_CONDUCTION)
+        require_dipole_bands(attrs, nb_file, 0, n_occ + max(need, 1),
+                             dipole_path=path, where="head_dense_file sum window")
+        if (b0 != 0 or int(dense_wfn.nelec) != n_occ
+                or not dense_wfn.occupations_are_exact_integer
+                or b4_sum - n_occ < need):
+            raise ValueError(
+                "GATE head_dense_window: the dense head set does not cover the "
+                "head's transitions.\n"
+                f"  got:  bands [0,{nb_file}) at {int(dense_wfn.nelec)} occupied "
+                f"(integer occupations: {bool(dense_wfn.occupations_are_exact_integer)}); "
+                f"chi window [{b0},{b4}) at {n_occ} occupied\n"
+                f"  want: a chi window from band 0, the same {n_occ} occupied bands, "
+                f"and >= {need} conduction bands (HEAD_DENSE_MIN_CONDUCTION = "
+                f"{HEAD_DENSE_MIN_CONDUCTION}, or the chi window)\n"
+                "  fix:  raise nbnd in the dense NSCF")
+        kgrid_sum = tuple(int(n) for n in dense_wfn.kgrid)
     return HeadSource(
         velocity_path=path, wfn=dense_wfn, nk_sum=int(attrs["nk"]),
-        kgrid_sum=tuple(int(n) for n in dense_wfn.kgrid),
+        kgrid_sum=kgrid_sum,
         band_window=(b0, b4_sum), dense=True)
 
 
@@ -6873,10 +6719,6 @@ def build_dft_head_response(
             "local-field fraction")
     metal = occupation_state is not None
     nodes = metal_response_nodes(z, config, metal=metal)
-    parts_key = (bool(_static_rows(z, config, metal=metal).any()),
-                 None if occupation_state is None else
-                 (float(occupation_state.mu_ry), occupation_state.occ_hash))
-    parts = None if frozen_parts is None else frozen_parts.get(parts_key)
     # The cell set's velocity (S_d,cell, the wings) is always the GW mesh's.
     dipole_path = (os.path.join(input_dir, "dipole.h5") if source.dense
                    else source.velocity_path)
@@ -6894,6 +6736,12 @@ def build_dft_head_response(
     parent_only_ctx = _can_use_parent_only_dft_head(
         wfns, wfn=wfn, occupation_state=occupation_state,
         energies=energies, occupations=occupations)
+    parts_key = (
+        bool(_static_rows(z, config, metal=metal).any()),
+        None if occupation_state is None else (float(occupation_state.mu_ry), occupation_state.occ_hash),
+        bool(parent_only_ctx is not None),
+    )
+    parts = None if frozen_parts is None else frozen_parts.get(parts_key)
     if parts is None:
         from file_io.commit_state import agreed_path_exists
         if not agreed_path_exists(dipole_path, mesh=mesh):
@@ -6979,7 +6827,7 @@ def build_dft_head_response(
                 nb_logical=nb_logical, cell_volume=float(meta.cell_volume),
                 nk_tot=int(meta.nk_tot), nspin=int(wfn.nspin),
                 nspinor=normalization_nspinor, bvec_cart=_head_bvec(wfn),
-                kgrid=wfn.kgrid)
+                kgrid=wfn.kgrid, is_2d=(_meta_sys_dim(meta) == 2))
             fd_weight = None
             if (wfns is not None
                     and occupation_state.smearing_family == "fd"
@@ -7141,54 +6989,6 @@ def metal_head_summary(response: IterationHeadResponse, occupation_state) -> str
         + ("" if kappa is None else f"; kappa_TF^2 = {kappa:.6f} bohr^-2")
         + ("" if response.fermi_surface is None
            else "; intraband cell: " + response.fermi_surface.describe()))
-
-
-def build_iteration_head_samples(
-    delta_h_dft,
-    forward_links,
-    forward_neighbors,
-    velocity_dft_cart,
-    U_dft_to_qp,
-    energies_qp_kn_ry,
-    occupations_qp_kn,
-    omegas_ry,
-    *,
-    surface_weight_qp_kn=None,
-    mesh: Mesh,
-    kgrid: tuple[int, int, int],
-    bvec_cart,
-    nb_logical: int,
-    sigma_energies_ry,
-    efermi_ry: float,
-    wfn,
-    meta,
-    config,
-    collapsed_position=None,
-) -> IterationHeadSamples:
-    """Backward-compatible direct-head builder used by small diagnostics."""
-    response = build_iteration_head_response(
-        delta_h_dft,
-        forward_links,
-        forward_neighbors,
-        velocity_dft_cart,
-        U_dft_to_qp,
-        energies_qp_kn_ry,
-        occupations_qp_kn,
-        omegas_ry,
-        surface_weight_qp_kn=surface_weight_qp_kn,
-        mesh=mesh,
-        kgrid=kgrid,
-        bvec_cart=bvec_cart,
-        nb_logical=nb_logical,
-        sigma_energies_ry=sigma_energies_ry,
-        efermi_ry=efermi_ry,
-        wfn=wfn,
-        meta=meta,
-        config=config,
-        collapsed_position=collapsed_position,
-    )
-    return finalize_iteration_head_samples(
-        response, wfn=wfn, meta=meta, config=config, mesh=mesh)
 
 
 @jax.jit

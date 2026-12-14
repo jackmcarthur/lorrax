@@ -2048,7 +2048,7 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
     ``_coulomb_roots`` share the exact same ``_LocalCoulombProgram`` executable
     even when intermediate allocations shift free device memory between them.
     """
-    from distrib_la import eigh_local
+    from distrib_la import checked_local_eigh
     from jax import shard_map
 
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
@@ -2079,9 +2079,9 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
             r = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
             real = (r * local_b + jnp.arange(local_b)) < nb
             v_loc = jnp.where(real[:, None, None], v_loc, 0.0)
-            # Direct batched eigh_local on (local_b, n, n): avoids vmap broadcasting
-            # RocsolverBatchedEighFfi's 1D workspace arena and runs a true batched solve.
-            lam, vec = eigh_local(v_loc)
+            # Direct batched checked_local_eigh on (local_b, n, n): deflates exact-zero
+            # pad rows and synthetic batch slots, and retries failed GPU slices by Jacobi.
+            lam, vec = checked_local_eigh(v_loc)
             scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
             supported = lam > tol * scale
             root = jnp.sqrt(jnp.where(supported, lam, 0.0))
@@ -2364,25 +2364,32 @@ def _coulomb_recon_1q_program(
     donate = (0,) if donate_vectors else ()
 
     if power == "sqrt":
-        @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=(face, rep, rep))
+        @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=(face, rep, rep, rep))
         def _recon_sqrt(vectors, lam):
             scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
             supported = lam > tol * scale
             root = jnp.sqrt(jnp.where(supported, lam, 0.0))
             scaled = vectors * root[:, None, :]
             h = panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
-            return h, jnp.any(lam < -tol * scale), jnp.sum(supported, axis=-1)
+            fin = (
+                jnp.all(jnp.isfinite(lam))
+                & jnp.all(jnp.isfinite(vectors))
+                & jnp.all(jnp.isfinite(h))
+            )
+            return h, jnp.any(lam < -tol * scale), jnp.sum(supported, axis=-1), fin
 
         return _recon_sqrt
 
-    @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=face)
+    @cuda_lhs_jit(mesh_xy, donate_argnums=donate, out_shardings=(face, rep))
     def _recon_inv(vectors, lam):
         scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
         supported = lam > tol * scale
         root = jnp.sqrt(jnp.where(supported, lam, 0.0))
         inv = jnp.where(supported, 1.0 / jnp.where(supported, root, 1.0), 0.0)
         scaled = vectors * inv[:, None, :]
-        return panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
+        hi = panel_matmul(scaled, vectors, mesh=mesh_xy, panel_bytes=panel_cap, transb="C")
+        fin = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(hi))
+        return hi, fin
 
     return _recon_inv
 
@@ -2438,7 +2445,7 @@ def _coulomb_roots_staged_1q(
     """
     from common import collectives
     from common.gpu_utils import host_bytes_per_process
-    from distrib_la import mesh_platform, plan as linalg_plan, workspace_bytes_per_rank
+    from distrib_la import checked_local_eigh, mesh_platform, plan as linalg_plan, workspace_bytes_per_rank
     from .gw_config import linalg_resolution
     from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
     from .v_source import VSource
@@ -2540,19 +2547,31 @@ def _coulomb_roots_staged_1q(
                             if v_masked is not v_1q:
                                 collectives.release_host_spill(v_1q)
                             v_1q = v_masked
-                        lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=True)
+                        if eigh_plan.is_native and ranks == 1:
+                            lam, vectors = checked_local_eigh(v_1q)
+                        else:
+                            lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=True)
                         if vectors is not v_1q:
                             collectives.release_host_spill(v_1q)
                         v_1q = None
 
-                        h_1q, neg_q, rank_q = recon_sqrt(vectors, lam)
-                        if bool(jax.device_get(neg_q)):
+                        h_1q, neg_q, rank_q, fin_h = recon_sqrt(vectors, lam)
+                        fin_h_val, neg_val, rank_val = jax.device_get((fin_h, neg_q, rank_q))
+                        if not bool(fin_h_val):
+                            raise ValueError(
+                                "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(1/2) factor"
+                            )
+                        if bool(neg_val):
                             raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
-                        ranks_out.append(int(np.asarray(jax.device_get(rank_q)).reshape(-1)[0]))
+                        ranks_out.append(int(np.asarray(rank_val).reshape(-1)[0]))
                         collectives.write_q_host_slice(h_spill, pos, h_1q, delete=True)
                         h_1q = None
 
-                        hi_1q = recon_inv(vectors, lam)
+                        hi_1q, fin_hi = recon_inv(vectors, lam)
+                        if not bool(jax.device_get(fin_hi)):
+                            raise ValueError(
+                                "GATE response_coulomb_finite: non-finite Coulomb V^(-1/2) factor"
+                            )
                         if hi_1q is not vectors:
                             collectives.release_host_spill(vectors)
                         vectors = None
