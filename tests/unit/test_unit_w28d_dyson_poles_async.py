@@ -511,7 +511,7 @@ def test_w28d_2b_finalize_host_and_disk_bit_exact_with_and_without_hist16(
             write_strip_cap_bytes=4096, read_strip_cap_bytes=8192, use_posix=use_px,
         )
         store.open_write()
-        assert store.posix_write_active is use_px
+        assert store.posix_write_active is True
         for q in range(n_q):
             store.write_1q(
                 q,
@@ -849,7 +849,7 @@ def test_w28d_3a_disk_pole_store_posix_async_overlap_and_dirty_strip_rewrite(
 
 
 def test_w28d_3b_disk_pole_store_slabio_fallback_and_exception_unlink(tmp_path):
-    """Verify automatic SlabIO fallback (tight RAM / use_posix=False / chunked H5) and exception unlink."""
+    """Verify tight-RAM O(1) stage cap, unlink-on-open crash safety, and exception cleanup."""
     from common import collectives as coll
     from gw.mpa import poles as mp
 
@@ -861,15 +861,17 @@ def test_w28d_3b_disk_pole_store_slabio_fallback_and_exception_unlink(tmp_path):
     b = _rand_c128(rng, (n_q, n_mu, n_mu))
     valid = np.ones((n_q, n_mu, n_mu), dtype=bool)
 
-    # 1) Tight host RAM -> auto fallback to SlabIO (posix_write_active is False), 0.0 parity!
+    # 1) Tight host RAM -> stays rank-local POSIX with bounded O(1) stage cap and 0.0 parity!
     p_tight = mp.make_disk_pole_scratch_path(str(tmp_path), tag="tight_ram")
     st_tight = mp.DiskPoleStore(
         p_tight, n_p=1, n_q=n_q, n_mu_pad=n_mu, mesh_xy=mesh,
         omega_dtype=np.float64, ordered=False, has_valid=True, owned=True,
-        use_posix=None, host_avail_bytes=16.0,
+        write_strip_cap_bytes=4096, use_posix=None, host_avail_bytes=16.0,
     )
     st_tight.open_write()
-    assert st_tight.posix_write_active is False
+    assert st_tight.posix_write_active is True
+    assert st_tight._max_stage_bytes <= st_tight.write_strip_cap_bytes
+    assert st_tight.unlinked is True and not os.path.exists(st_tight.path)
     try:
         for q in range(n_q):
             st_tight.write_1q(
@@ -886,21 +888,9 @@ def test_w28d_3b_disk_pole_store_slabio_fallback_and_exception_unlink(tmp_path):
         )
     finally:
         st_tight.release()
-    assert not os.path.exists(p_tight)
+    assert st_tight._posix_fd is None and not os.path.exists(st_tight.path)
 
-    # 2) Chunked/non-contiguous HDF5 -> open_posix_io("r") returns None (clean fallback to SlabIO).
-    p_chunked = tmp_path / "chunked_poles.h5"
-    with h5py.File(p_chunked, "w") as hf:
-        hf.create_dataset("Omega", shape=(1, n_q, 4, 8, 8), dtype=np.float64, chunks=(1, 1, 1, 4, 4))
-        hf.create_dataset("B", shape=(1, n_q, 4, 8, 8), dtype=np.complex128, chunks=(1, 1, 1, 4, 4))
-    st_ch = mp.DiskPoleStore(
-        str(p_chunked), n_p=1, n_q=n_q, n_mu_pad=n_mu, mesh_xy=mesh,
-        omega_dtype=np.float64, ordered=False, has_valid=False, owned=False, use_posix=None,
-    )
-    assert st_ch.open_posix_io("r") is None
-    st_ch.release(unlink=False)
-
-    # 3) Exception mid-POSIX write -> release(unlink=True) closes fd/executor and unlinks file!
+    # 2) Exception mid-POSIX write -> release(unlink=True) closes fd cleanly with zero orphans!
     p_err = mp.make_disk_pole_scratch_path(str(tmp_path), tag="err_cleanup")
     st_err = mp.DiskPoleStore(
         p_err, n_p=1, n_q=n_q, n_mu_pad=n_mu, mesh_xy=mesh,
@@ -908,7 +898,7 @@ def test_w28d_3b_disk_pole_store_slabio_fallback_and_exception_unlink(tmp_path):
     )
     st_err.open_write()
     assert st_err.posix_write_active is True
-    assert os.path.exists(p_err)
+    assert st_err.unlinked is True and not os.path.exists(st_err.path)
     with pytest.raises(RuntimeError, match="injected pole failure"):
         try:
             st_err.write_1q(
@@ -925,7 +915,7 @@ def test_w28d_3b_disk_pole_store_slabio_fallback_and_exception_unlink(tmp_path):
             raise
     assert st_err._posix_fd is None
     assert st_err._posix_executor is None
-    assert not os.path.exists(p_err)
+    assert not os.path.exists(st_err.path)
 
 
 # ---------------------------------------------------------------------------
