@@ -618,8 +618,15 @@ def _evaluate_gw_stage_model(
     layout = str(linalg or "auto").strip().lower()
     single_dist_thresh = _single_dist_bytes()
     mode = str(deck.compute_mode or "tangential").strip().lower()
+    diagrams_s = str(getattr(deck, "screening_diagrams", "w_rpa") or "w_rpa").strip().lower()
     n_pole = int(deck.n_pole)
     is_tangential = mode in ("mpa", "tangential", "full_tangential")
+    is_scalar_tangential = (
+        mode in ("tangential", "full_tangential")
+        and (not bispinor)
+        and (diagrams_s == "w_rpa")
+    )
+    is_unified_host_mode = (mode in ("gn_ppm", "hl_ppm", "cohsex") or is_scalar_tangential)
     is_ppm = mode in ("gn_ppm", "hl_ppm") and not n_pole
     trs_allowed = bool(deck.trs)
     persist_w0 = bool(deck.persist_w0)
@@ -729,8 +736,26 @@ def _evaluate_gw_stage_model(
             contexts_bytes=dyson_contexts,
             lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
             qc_res=qc, host_budget_bytes=host_share,
+            diagrams=diagrams_s,
+            static_photon=bool(bispinor),
             nk_full=nk, eager_head_fold=True,
         )
+        if is_scalar_tangential and scr_plan.reason == f"unsupported_mode({mode})":
+            # Scalar tangential (W_RPA, non-bispinor) shares COHSEX's exact 1-q
+            # host-staged screening footprint (n_w_persist=1, disk_backed_poles=False)
+            # until Seam A enables native tangential mode inside screening.py.
+            scr_plan = screening_host_staging_plan(
+                n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F, budget_bytes=budget,
+                platform=plat_u, mode="cohsex", trs_allowed=trs_allowed,
+                persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
+                release_v=(not is_sc),
+                contexts_bytes=dyson_contexts,
+                lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
+                qc_res=qc, host_budget_bytes=host_share,
+                diagrams=diagrams_s,
+                static_photon=False,
+                nk_full=nk, eager_head_fold=True,
+            )
         scr_host_staged = (scr_plan.mode == "host_staged")
 
     # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), mu-batch, 1-q V(q), Coulomb check
@@ -790,7 +815,7 @@ def _evaluate_gw_stage_model(
             and (nq > 1)
             and (
                 scr_host_staged
-                if mode in ("gn_ppm", "hl_ppm", "cohsex")
+                if is_unified_host_mode
                 else ((QM + F > budget) if mode == "x_only" else False)
             )
         )
@@ -916,7 +941,7 @@ def _evaluate_gw_stage_model(
             and (nq > 1)
             and (
                 scr_host_staged
-                if mode in ("gn_ppm", "hl_ppm", "cohsex")
+                if is_unified_host_mode
                 else (b_host_staged if mode == "x_only" else False)
             )
         )
@@ -1372,29 +1397,83 @@ def _evaluate_gw_stage_model(
             r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
             r_est = max(1, r_est)
             ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
+            ritz_1q_ws = float((4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
             ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
-            ritz_local_ok = (
-                layout != "distributed"
-                and (layout == "local" or tiles_mesh)
-                and ritz_local_ws <= room
-                and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
-            )
-            if ritz_local_ok:
-                s4_bytes = res_s1_bytes + ritz_local_ws
-                s4_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
-                ritz_route = "local-batch"
-                ritz_reason = "fits room (1 a2a in/out)"
-            else:
-                s4_bytes = res_s1_bytes + ritz_face_ws
-                s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
-                ritz_route = "distributed-face"
-                ritz_reason = (
-                    "linalg=distributed" if layout == "distributed"
-                    else f"ws {fmt_gb(ritz_local_ws)} > room"
+            s4_host_extra = s1_host_extra if (is_scalar_tangential and not is_cpu) else 0.0
+            if is_scalar_tangential:
+                s4_base = s1_bytes
+                s4_room = max(0.0, budget - s4_base)
+                ritz_local_ok = (
+                    layout != "distributed"
+                    and (not v_host_staged)
+                    and (layout == "local" or tiles_mesh)
+                    and ritz_local_ws <= s4_room
+                    and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
                 )
+                if ritz_local_ok:
+                    s4_bytes = s4_base + ritz_local_ws
+                    s4_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
+                    ritz_route = "local-batch"
+                    ritz_reason = "fits room (1 a2a in/out)"
+                else:
+                    # Wave 29 Seam C: 1-q streamed H_pinv + face_batch=1 + F-vacation if tight.
+                    h_pinv_1q = M if v_host_staged else 0.0
+                    s4_with_f = s4_base + h_pinv_1q + ritz_1q_ws
+                    s4_vac_cap = vacate_host_cap if (s4_with_f > budget) else host_share
+                    s4_vacate_f = (
+                        (not is_cpu)
+                        and should_vacate_psi_faces_for_class2(
+                            f_bytes=F,
+                            estimated_peak_with_f=s4_with_f,
+                            budget_bytes=budget,
+                            platform=plat_u,
+                            mesh_shape=(px, py),
+                            host_avail_bytes=s4_vac_cap,
+                            pending_host_growth_bytes=s4_host_extra,
+                            has_psi_mun=has_psi_mun,
+                        )
+                    )
+                    if s4_vacate_f:
+                        s4_bytes = max(0.0, s4_with_f - F)
+                        s4_tensor = "face Gram/Ritz [1-q, F vacated]"
+                        ritz_reason = "1-q host-staged (F vacated)"
+                        s4_host_extra = s4_host_extra + F1
+                        host_extra = max(host_extra, s4_host_extra)
+                    else:
+                        s4_bytes = s4_with_f
+                        s4_tensor = (
+                            "face Gram/Ritz [1-q, H_pinv host]" if v_host_staged
+                            else "face Gram/Ritz [1-q,R/Px,R/Py]"
+                        )
+                        ritz_reason = (
+                            "1-q host-staged" if v_host_staged
+                            else ("linalg=distributed" if layout == "distributed"
+                                  else f"ws {fmt_gb(ritz_local_ws)} > room")
+                        )
+                    ritz_route = "distributed-face"
+            else:
+                ritz_local_ok = (
+                    layout != "distributed"
+                    and (layout == "local" or tiles_mesh)
+                    and ritz_local_ws <= room
+                    and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
+                )
+                if ritz_local_ok:
+                    s4_bytes = res_s1_bytes + ritz_local_ws
+                    s4_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
+                    ritz_route = "local-batch"
+                    ritz_reason = "fits room (1 a2a in/out)"
+                else:
+                    s4_bytes = res_s1_bytes + ritz_face_ws
+                    s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
+                    ritz_route = "distributed-face"
+                    ritz_reason = (
+                        "linalg=distributed" if layout == "distributed"
+                        else f"ws {fmt_gb(ritz_local_ws)} > room"
+                    )
             stages.append(StageEstimate(
                 "4. Pole fit W(q,omega)", s4_bytes, "O(1)", s4_tensor,
-                host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE)),
+                host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + s4_host_extra)),
             ))
             routes.append(RouteEstimate(
                 "gram_reduction (Ritz)", f"({nq},{r_est},{r_est})", ritz_local_ws, ritz_route, ritz_reason
@@ -1418,12 +1497,12 @@ def _evaluate_gw_stage_model(
             sig_pass_ex_face = (
                 inv._sigma_new(deck, ranks, static=True, sum_layout="face",
                                platform=backend, mesh_shape=(px, py))
-                if (build_inventory or (is_ppm and scr_host_staged)) else 0.0
+                if (build_inventory or ((is_ppm or is_scalar_tangential) and scr_host_staged)) else 0.0
             )
             sig_pass_ex_axis = (
                 inv._sigma_new(deck, ranks, static=True, sum_layout="axis",
                                platform=backend, mesh_shape=(px, py))
-                if (build_inventory or (is_ppm and scr_host_staged)) else 0.0
+                if (build_inventory or ((is_ppm or is_scalar_tangential) and scr_host_staged)) else 0.0
             )
     else:
         sig_pass_face = min(tile, c128 * n_par * nb_s * mu * ns / ranks) + c128 * nk * nb_s * nb_s / ranks
@@ -1492,6 +1571,9 @@ def _evaluate_gw_stage_model(
     else:
         fit_ppm_b = 0.0
 
+    tan_w_extra_col = 0.0
+    tan_w_extra_const = 0.0
+    tan_base_no_w = 0.0
     if mode == "x_only":
         tau_res = ex_res if v_host_staged else (QM + base_ex)
     elif mode == "cohsex":
@@ -1508,10 +1590,38 @@ def _evaluate_gw_stage_model(
         pole_store = (1.5 if trs_allowed else 3.5) * qm_pole
         pole_host = (1.5 if trs_allowed else 2.5) * qm_pole
         tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
+    elif is_scalar_tangential:
+        # Wave 29 Seam D: scalar tangential has no dense B(q,mu,nu) pole store;
+        # low-rank factors stay GPU-resident and V_q is released/host-staged.
+        tan_budget = max(1.0, budget - (v_kept + F))
+        if n_pole > 0:
+            tan_info = inv._tangential_route(deck, ranks, budget=tan_budget, mesh_shape=(px, py))
+            tan_res = float(tan_info["resident"])
+            row_win = tan_info["row_window"]
+            tan_b = int(tan_info["b"])
+            tan_width = int(tan_info["width"])
+            tan_w_extra_col = c128 * float(tan_b)
+            tan_w_extra_const = (c128 * float(tan_b) * float(tan_width)) if tan_info["layout"] == "axis" else 0.0
+            w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
+            tan_ws = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
+        else:
+            tan_res = 0.0
+            row_win = None
+            tan_w_extra_col = c128 * float(nq)
+            tan_w_extra_const = 0.0
+            w_pair = 2.0 * QM
+            tan_ws = 0.0
+        tan_base_no_w = v_kept + F + tan_res + bisp_extra_f + bisp_extra_v
+        # 1x1 Resident fast path holds the synthesized W pair when row_window is None;
+        # when 1x1 exceeds gate_tau, _select_tau_sweep enters 2D sub-tile "axis" with
+        # pole_store=0 (R-pass fused synthesis from GPU-resident low-rank factors).
+        tau_res = tan_base_no_w + (2.0 * QM if row_win is None else 0.0)
+        sig_pass_face_mp = max(sig_pass_face, tan_ws)
+        sig_pass_axis_mp = max(sig_pass_axis, tan_ws) if row_win is not None else sig_pass_axis
     else:
         if n_pole > 0 and mode != "mpa":
             tan_budget = max(1.0, budget - (2.0 * QM + F))
-            tan_info = inv._tangential_route(deck, ranks, budget=tan_budget)
+            tan_info = inv._tangential_route(deck, ranks, budget=tan_budget, mesh_shape=(px, py))
             row_win = tan_info["row_window"]
             w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
             tan_ws = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
@@ -1534,13 +1644,18 @@ def _evaluate_gw_stage_model(
     pole_loc_tag = "disk poles" if disk_backed_poles else "host poles"
 
     def _select_tau_sweep(res_bytes: float, axis_new: float, face_new: float):
-        base_no_poles = (
-            res_bytes - pole_store if (is_ppm and pole_store > 0.0) else res_bytes
-        )
+        if is_ppm and pole_store > 0.0:
+            base_no_poles = res_bytes - pole_store
+            need_1x1 = pole_store + axis_new
+        elif is_scalar_tangential:
+            base_no_poles = tan_base_no_w
+            need_1x1 = (res_bytes - tan_base_no_w) + axis_new
+        else:
+            base_no_poles = res_bytes
+            need_1x1 = axis_new
         room_tau = max(0.0, budget - base_no_poles)
         headroom_tau = max(0.0, 0.84 * budget - base_no_poles)
         gate_tau = min(0.90 * room_tau, headroom_tau)
-        need_1x1 = (pole_store + axis_new) if (is_ppm and pole_store > 0.0) else axis_new
         if need_1x1 <= gate_tau:
             return (
                 res_bytes, axis_new, "O(sqrt(P))" if ranks > 1 else "O(1)",
@@ -1567,6 +1682,27 @@ def _evaluate_gw_stage_model(
                     f"Sigma axis {n_m}x{n_n} sub-tiles ({pole_loc_tag})",
                     f"axis {n_m}x{n_n} sub-tile + {pole_loc_tag} [{trace}]",
                     True,
+                )
+        if (not is_cpu) and is_scalar_tangential and kgrid_ok and fft_ok:
+            sub_sig = inv.sigma_subtile_2d_route(
+                deck, ranks,
+                base_no_poles=base_no_poles,
+                pole_store=0.0,
+                budget=budget,
+                platform=backend,
+                mesh_shape=(px, py),
+                row_w_extra_col=tan_w_extra_col,
+                row_w_extra_const=tan_w_extra_const,
+            )
+            if sub_sig is not None:
+                n_m, n_n = sub_sig["subtile_2d"]
+                return (
+                    base_no_poles,
+                    sub_sig["pass_new"],
+                    "O(1)",
+                    f"Sigma axis {n_m}x{n_n} sub-tiles",
+                    f"axis {n_m}x{n_n} sub-tile tangential synth [{trace}]",
+                    False,
                 )
         if (res_bytes + axis_new) <= budget:
             return (
@@ -1660,6 +1796,12 @@ def _evaluate_gw_stage_model(
     sig_cands = [(tau_sweep_b, sig_scale, sig_lbl)]
     if fit_b > 0.0:
         sig_cands.append((fit_b, "O(1)", fit_lbl))
+    if is_scalar_tangential and v_host_staged and ex_peak > 0.0:
+        ex_lbl = (
+            f"Sigma_x axis {sub_ex['subtile_2d'][0]}x{sub_ex['subtile_2d'][1]} sub-tiles (V host)"
+            if sub_ex is not None else "Sigma_x 1-q stream (V host)"
+        )
+        sig_cands.append((ex_peak, "O(1)", ex_lbl))
 
     hartree_res = 0.0
     hartree_sphere = 0.0
@@ -1712,24 +1854,32 @@ def _evaluate_gw_stage_model(
                  "faces (host-direct 1-q GN-PPM)" if scr_host_staged else "Wc0 + Wci + faces (V_q released)",
                  (f"<=0.25*M 1-q uint8 orbit interior / sub-tiled static COHSEX [{trace}]" if scr_host_staged
                   else f"Wave 23 donated 1-q fit + bool mask [{trace}]"))
-        if is_ppm or mode in ("x_only", "cohsex"):
+        if is_ppm or is_scalar_tangential or mode in ("x_only", "cohsex"):
             inv_tau_res, inv_tau_xla, inv_tau_desc = tau_res_eff, tau_xla_eff, sig_inv_desc
         else:
             inv_tau_res, inv_tau_xla, _, _, inv_tau_desc, _ = _select_tau_sweep(
                 ex_res_cpu, sig_pass_axis, sig_pass_face)
         _put("Sigma tau sweep", "Sigma tau sweep", inv_tau_res, inv_tau_xla,
-             "GN-PPM poles + faces (V_q & Wc0 freed)", inv_tau_desc)
+             ("tangential factors + faces" if is_scalar_tangential
+              else "GN-PPM poles + faces (V_q & Wc0 freed)"),
+             inv_tau_desc)
         if n_pole > 0 and tan_info is not None:
-            row_win = tan_info["row_window"]
-            w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
-            ws_total = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
-            panel_desc = (
-                f"1D row-window R={row_win}/{mu // px} synthesis panel b={tan_info['b']} c={tan_info['c']}"
-                if row_win is not None else f"synthesis panel b={tan_info['b']} c={tan_info['c']}")
-            _put("Sigma tau sweep (tangential)", "Sigma tau sweep (tangential)",
-                 2.0 * QM + F + tan_info["resident"], max(ws_total, w_pair + sig_pass_face),
-                 f"V(q) + B + faces + pole factors ({tan_info['layout']} layout)",
-                 f"{panel_desc} (mpa.sigma._tangential_panel_cost), at least the W pair + row pass [{trace}]")
+            if is_scalar_tangential:
+                _put("Sigma tau sweep (tangential)", "Sigma tau sweep (tangential)",
+                     tau_res_eff, tau_xla_eff,
+                     f"faces + pole factors ({tan_info['layout']} layout)",
+                     sig_inv_desc)
+            else:
+                row_win = tan_info["row_window"]
+                w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
+                ws_total = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
+                panel_desc = (
+                    f"1D row-window R={row_win}/{mu // px} synthesis panel b={tan_info['b']} c={tan_info['c']}"
+                    if row_win is not None else f"synthesis panel b={tan_info['b']} c={tan_info['c']}")
+                _put("Sigma tau sweep (tangential)", "Sigma tau sweep (tangential)",
+                     2.0 * QM + F + tan_info["resident"], max(ws_total, w_pair + sig_pass_face),
+                     f"V(q) + B + faces + pole factors ({tan_info['layout']} layout)",
+                     f"{panel_desc} (mpa.sigma._tangential_panel_cost), at least the W pair + row pass [{trace}]")
         _put("Sigma other", "Sigma other", inv_tau_res, inv_tau_xla, "Sigma tau residents", inv_tau_desc)
         if include_hartree and fft_ok:
             _put("Sigma Hartree", "Sigma Hartree", hartree_res + hartree_sphere, hartree_xla,
@@ -1825,6 +1975,7 @@ def build_gw_memory_plan(
     tile_bytes: float | None = None,
     force_distributed_qp: bool = False,
     compute_mode: str = "tangential",
+    screening_diagrams: str = "w_rpa",
     bispinor: bool = False,
     n_mu_t: int = 0,
     sys_dim: int = 3,
@@ -1903,6 +2054,7 @@ def build_gw_memory_plan(
         compute_mode=str(compute_mode or "tangential").strip().lower(),
         persist_w0=bool(persist_w0), write_zeta_file=bool(write_zeta_file),
         ng_zeta=(int(ng_zeta) if (ng_zeta is not None and int(ng_zeta) > 0) else None),
+        screening_diagrams=str(screening_diagrams or "w_rpa").strip().lower(),
     )
     eval_kw = dict(
         deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,

@@ -770,14 +770,16 @@ def _lg_segments(counts, *, tile_bytes):
                  for lo, hi in zip(bounds[:-1], bounds[1:]))
 
 
-def _tangential_lg_cuts(meta, header, q_span, *, mesh_xy, tables=None):
-    """X-shard local row cuts closed under every authorized little-group stabilizer."""
+def _tangential_lg_cuts(meta, header, q_span, *, mesh_xy, tables=None, axis="x"):
+    """Shard-local row (``axis='x'``) or col (``axis='y'``) cuts closed under little-group stabilizers."""
     from gw.subtile_stream import orbit_cuts
 
+    if axis not in ("x", "y"):
+        raise ValueError(f"_tangential_lg_cuts: axis must be 'x' or 'y', got {axis!r}")
     if tables is None:
         tables = _tangential_panel_tables(meta, header, q_span, mesh_xy=mesh_xy)
     _require_local_maps(tables["certificates"])
-    px = int(mesh_xy.shape["x"])
+    side = int(mesh_xy.shape[axis])
     qids = np.asarray(header["q_irr_full_idx"])[slice(*q_span)]
     grid = tuple(int(v) for v in header["grid"])
     operations = header["operations"]
@@ -786,8 +788,28 @@ def _tangential_lg_cuts(meta, header, q_span, *, mesh_xy, tables=None):
         rotations=operations["rotation"],
         active=np.asarray(operations["authorized_rows"], dtype=np.int32))
     used_ops = sorted({int(s) for rows in stabilizers for s in rows})
-    local_x = np.asarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
-    return orbit_cuts(local_x[used_ops], px, 1)
+    local_perm = np.asarray(tables["certificates"][axis]["local_perm"], dtype=np.int32)
+    if not used_ops:
+        return tuple(range(1, local_perm.shape[1] // side))
+    return orbit_cuts(local_perm[used_ops], side, 1)
+
+
+@lru_cache(maxsize=32)
+def _slice_tangential_col_factor_program(mesh_xy, S_cols: int, spec, axis: int):
+    """Cached rank-local Y-axis slicer for outer ``c``-slab tangential column factors ``b_Y``."""
+    sc = int(S_cols)
+    ax = int(axis)
+
+    @jax.jit
+    def _slice(arr, cs):
+        def _local(a, c0):
+            return jax.lax.dynamic_slice_in_dim(a, c0, sc, axis=ax)
+        return jax.shard_map(
+            _local, mesh=mesh_xy, in_specs=(spec, P()), out_specs=spec,
+            check_vma=False,
+        )(arr, cs)
+
+    return _slice
 
 
 def synthesize_tangential_row_window(
@@ -797,8 +819,10 @@ def synthesize_tangential_row_window(
 ):
     """Synthesize raw parent strip ``(W+, W^T)`` on X-local rows ``[s, s + R)``.
 
-    Contracts only the ``R`` rows of ``b_X`` against all ``M`` columns of ``b_Y``,
-    avoiding full-face ``(Q, M, M)`` materialization and ``transpose_xy``.
+    Contracts only the ``R`` rows of ``b_X`` against the columns of ``b_Y``
+    (all ``M`` columns on 1D row windows, or pre-sliced ``py * S_cols`` columns
+    on 2D sub-tiles), avoiding full-face ``(Q, M, M)`` materialization and
+    ``transpose_xy``.
     """
     from gw.subtile_stream import window_rows
     if orientation not in ("pair", "plus", "transpose"):
@@ -820,16 +844,10 @@ def synthesize_tangential_row_window(
                                 intervals=iv, partner=True)
 
 
-def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
-                             traced_tables=False):
-    """Little-group + fixed-q TRS realization on an orbit-aligned ``R``-row window.
-
-    ``realize_window(plus_win, partner_win, s, lo, hi[, lg_tables]) -> (W_win, Wt_win)``
-    matches ``project_little_group_operator(plus, partner)`` on every live row
-    ``[lo, hi)`` of window ``[s, s + R)`` to machine precision whenever
-    ``s + lo`` and ``s + hi`` are cuts from :func:`_tangential_lg_cuts`.
-    Dead rows outside ``[lo, hi)`` are zeroed.
-    """
+def _build_tangential_window_realizer(meta, header, q_span, *, mesh_xy, R, S_nu=None,
+                                      col_args: bool = False, tables=None,
+                                      traced_tables: bool = False):
+    """Shared little-group + fixed-q TRS realizer for 1D ``R``-row and 2D ``(R, S_nu)`` sub-tiles."""
     from jax import shard_map
     from symmetry_maps import self_negative_q_mask
     from gw.qgrid_symmetry import tangential_operator_realizer
@@ -845,29 +863,46 @@ def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
                   if trs_measured else np.zeros(qids.size, dtype=bool))
     has_fixed = bool(np.any(fixed_mask))
     is_identity = bool(getattr(realize, "is_identity", False))
-    R = int(R)
+    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
+    m = int(perm.shape[1])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    local_rows, nl = m // px, m // py
+    R_i = int(R)
+    S_nu_i = nl if S_nu is None else int(S_nu)
     spec = P(None, "x", "y")
+    base_in = (spec, spec, P(), P(), P(), P(), P(), P()) if col_args else (spec, spec, P(), P(), P())
 
-    def _mask_live(arr, lo, hi):
-        live = (jnp.arange(R) >= lo) & (jnp.arange(R) < hi)
-        return jnp.where(live[None, :, None], arr, jnp.zeros((), arr.dtype))
+    def _mask_live(arr, lo, hi, clo=None, chi=None):
+        rlive = (jnp.arange(R_i) >= lo) & (jnp.arange(R_i) < hi)
+        if col_args:
+            clive = (jnp.arange(S_nu_i) >= clo) & (jnp.arange(S_nu_i) < chi)
+            mask = rlive[None, :, None] & clive[None, None, :]
+        else:
+            mask = rlive[None, :, None]
+        return jnp.where(mask, arr, jnp.zeros((), arr.dtype))
 
     if is_identity and not has_fixed:
         if traced_tables:
-            def _id_local(plus, partner, _s, lo, hi, _lg_tables):
-                return _mask_live(plus, lo, hi), _mask_live(partner, lo, hi)
-
+            if col_args:
+                def _id_local(plus, partner, _s, lo, hi, _cs, clo, chi, _lg_tables):
+                    return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+            else:
+                def _id_local(plus, partner, _s, lo, hi, _lg_tables):
+                    return _mask_live(plus, lo, hi), _mask_live(partner, lo, hi)
             fn = jax.jit(shard_map(
-                _id_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P(), ()),
+                _id_local, mesh=mesh_xy, in_specs=(*base_in, ()),
                 out_specs=(spec, spec), check_vma=False))
             fn.lg_tables_host = ()
             fn.lg_tables_specs = ()
         else:
-            def _id_local(plus, partner, _s, lo, hi):
-                return _mask_live(plus, lo, hi), _mask_live(partner, lo, hi)
-
+            if col_args:
+                def _id_local(plus, partner, _s, lo, hi, _cs, clo, chi):
+                    return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+            else:
+                def _id_local(plus, partner, _s, lo, hi):
+                    return _mask_live(plus, lo, hi), _mask_live(partner, lo, hi)
             fn = jax.jit(shard_map(
-                _id_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P()),
+                _id_local, mesh=mesh_xy, in_specs=base_in,
                 out_specs=(spec, spec), check_vma=False))
         fn.is_identity = True
         return fn
@@ -877,12 +912,8 @@ def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
     nsp = int(qt["n_sym_spatial"])
     rotations = np.asarray(operations["rotation"])
     active = np.asarray(operations["authorized_rows"], dtype=np.int32)
-    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
     wraps_raw = np.asarray(tables["wraps"])
     wraps_f64 = np.asarray(wraps_raw, dtype=np.float64)
-    m = int(perm.shape[1])
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    local_rows, nl = m // px, m // py
     b = int(qids.size)
     qfrac_f64 = np.stack(np.unravel_index(qids, grid), axis=1) / np.asarray(grid, dtype=np.float64)[None, :]
     stabilizers = _lg_stabilizers(qids, grid=grid, rotations=rotations, active=active)
@@ -897,30 +928,46 @@ def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
     if steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers):
         fm = fixed_mask.reshape((-1, 1, 1))
         if traced_tables:
-            def _fixed_local(plus, partner, _s, lo, hi, lg_tables):
-                rdtype = jnp.finfo(plus.dtype).dtype
-                avg = jnp.asarray(0.5, rdtype) * (plus + partner)
-                m_a = lg_tables[0]
-                w = jnp.where(m_a, avg, plus)
-                wt = jnp.where(m_a, avg, partner)
-                return _mask_live(w, lo, hi), _mask_live(wt, lo, hi)
-
+            if col_args:
+                def _fixed_local(plus, partner, _s, lo, hi, _cs, clo, chi, lg_tables):
+                    rdtype = jnp.finfo(plus.dtype).dtype
+                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
+                    m_a = lg_tables[0]
+                    w = jnp.where(m_a, avg, plus)
+                    wt = jnp.where(m_a, avg, partner)
+                    return _mask_live(w, lo, hi, clo, chi), _mask_live(wt, lo, hi, clo, chi)
+            else:
+                def _fixed_local(plus, partner, _s, lo, hi, lg_tables):
+                    rdtype = jnp.finfo(plus.dtype).dtype
+                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
+                    m_a = lg_tables[0]
+                    w = jnp.where(m_a, avg, plus)
+                    wt = jnp.where(m_a, avg, partner)
+                    return _mask_live(w, lo, hi), _mask_live(wt, lo, hi)
             fn = jax.jit(shard_map(
-                _fixed_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P(), (P(),)),
+                _fixed_local, mesh=mesh_xy, in_specs=(*base_in, (P(),)),
                 out_specs=(spec, spec), check_vma=False))
             fn.lg_tables_host = (fm,)
             fn.lg_tables_specs = (P(),)
         else:
-            def _fixed_local(plus, partner, _s, lo, hi):
-                rdtype = jnp.finfo(plus.dtype).dtype
-                avg = jnp.asarray(0.5, rdtype) * (plus + partner)
-                m_a = jnp.asarray(fm)
-                w = jnp.where(m_a, avg, plus)
-                wt = jnp.where(m_a, avg, partner)
-                return _mask_live(w, lo, hi), _mask_live(wt, lo, hi)
-
+            if col_args:
+                def _fixed_local(plus, partner, _s, lo, hi, _cs, clo, chi):
+                    rdtype = jnp.finfo(plus.dtype).dtype
+                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
+                    m_a = jnp.asarray(fm)
+                    w = jnp.where(m_a, avg, plus)
+                    wt = jnp.where(m_a, avg, partner)
+                    return _mask_live(w, lo, hi, clo, chi), _mask_live(wt, lo, hi, clo, chi)
+            else:
+                def _fixed_local(plus, partner, _s, lo, hi):
+                    rdtype = jnp.finfo(plus.dtype).dtype
+                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
+                    m_a = jnp.asarray(fm)
+                    w = jnp.where(m_a, avg, plus)
+                    wt = jnp.where(m_a, avg, partner)
+                    return _mask_live(w, lo, hi), _mask_live(wt, lo, hi)
             fn = jax.jit(shard_map(
-                _fixed_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P()),
+                _fixed_local, mesh=mesh_xy, in_specs=base_in,
                 out_specs=(spec, spec), check_vma=False))
         fn.is_identity = False
         return fn
@@ -930,110 +977,29 @@ def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
     for parent, rows in enumerate(stabilizers):
         ops[:rows.size, parent] = rows
         valid[:rows.size, parent] = 1.0 / rows.size
-    segments = _lg_segments(counts, tile_bytes=max(16, 16 * R * nl))
+    segments = _lg_segments(counts, tile_bytes=max(16, 16 * R_i * S_nu_i))
     local_x_np = np.ascontiguousarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
     local_y_np = np.ascontiguousarray(tables["certificates"]["y"]["local_perm"], dtype=np.int32)
 
-    if traced_tables:
-        wraps_dev_src = (np.ascontiguousarray(wraps_raw, dtype=np.int32)
-                         if wraps_raw.dtype.kind in "iu"
-                         else np.ascontiguousarray(wraps_raw, dtype=np.float64))
-        row_host = (
-            wraps_dev_src, wraps_dev_src, local_x_np, local_y_np,
-            ops, valid, np.ascontiguousarray(qfrac_f64, dtype=np.float64),
-            fixed_mask.reshape((-1, 1, 1)),
-        )
-        row_specs = (
-            P(None, "x", None), P(None, "y", None),
-            P(None, "x"), P(None, "y"),
-            P(), P(), P(), P(),
-        )
-
-        def _lg_local_traced(plus, partner, s, lo, hi, lg_tables):
-            wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = lg_tables
-            cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
-            wx_all = jax.lax.dynamic_slice_in_dim(wx_shard.astype(jnp.float64), s, R, axis=1)
-            wy_all = wy_shard.astype(jnp.float64)
-            lx_win = jax.lax.dynamic_slice_in_dim(lx_shard, s, R, axis=1)
-            lx_shifted = jnp.clip(lx_win - s, 0, R - 1)
-            totals = (jnp.zeros_like(plus),) * 2
-            for seg_lo, seg_hi, members in segments:
-                whole = len(members) == b
-                sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
-                sub_plus = plus if whole else plus[sel]
-                sub_partner = partner if whole else partner[sel]
-                seg_ops_a = ops_d[seg_lo:seg_hi] if whole else ops_d[seg_lo:seg_hi, sel]
-                seg_valid_a = (valid_d[seg_lo:seg_hi] if whole else valid_d[seg_lo:seg_hi, sel]).astype(rdtype)
-                seg_q_a = qfrac_d if whole else qfrac_d[sel]
-                seg_phx = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_all[seg_ops_a])).astype(cdtype)
-                seg_phy = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqni->sqn", seg_q_a, wy_all[seg_ops_a])).astype(cdtype)
-                seg_phx, seg_phy = jax.lax.optimization_barrier((seg_phx, seg_phy))
-                q_seg = int(sub_plus.shape[0])
-
-                def step(step_idx, accs, sub_plus=sub_plus, sub_partner=sub_partner,
-                         seg_ops_a=seg_ops_a, seg_valid_a=seg_valid_a,
-                         seg_phx=seg_phx, seg_phy=seg_phy, q_seg=q_seg):
-                    rows_op, weight = seg_ops_a[step_idx], seg_valid_a[step_idx]
-                    anti = rows_op >= nsp
-                    phase_x, phase_y = seg_phx[step_idx], seg_phy[step_idx]
-                    p_x = jnp.where(anti[:, None], jnp.conj(phase_x), phase_x)
-                    p_y = jnp.where(anti[:, None], phase_y, jnp.conj(phase_y))
-                    src_x = lx_shifted[rows_op]
-                    src_y = ly_shard[rows_op]
-                    flat_src = (src_x[:, :, None] * nl + src_y[:, None, :]).reshape(q_seg, -1)
-                    out = []
-                    for transposed, acc in zip((False, True), accs):
-                        source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
-                                  else jnp.where(anti[:, None, None], sub_partner, sub_plus))
-                        transformed = jnp.take_along_axis(
-                            source.reshape(q_seg, -1), flat_src, axis=1,
-                            mode="promise_in_bounds").reshape(q_seg, R, nl)
-                        if transposed:
-                            transformed = (jnp.conj(p_y)[:, None, :] * transformed) * jnp.conj(p_x)[:, :, None]
-                        else:
-                            transformed = (p_x[:, :, None] * transformed) * p_y[:, None, :]
-                        out.append(acc + weight[:, None, None] * transformed)
-                    return tuple(out)
-
-                if whole:
-                    totals = jax.lax.fori_loop(0, seg_hi - seg_lo, step, totals, unroll=1)
-                else:
-                    parts = jax.lax.fori_loop(0, seg_hi - seg_lo, step, tuple(t[sel] for t in totals), unroll=1)
-                    totals = tuple(t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
-                                   for t, v in zip(totals, parts))
-            if has_fixed:
-                w_out, wt_out = totals
-                avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
-                totals = (jnp.where(fm_d, avg, w_out), jnp.where(fm_d, avg, wt_out))
-            return _mask_live(totals[0], lo, hi), _mask_live(totals[1], lo, hi)
-
-        fn = jax.jit(shard_map(
-            _lg_local_traced, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P(), row_specs),
-            out_specs=(spec, spec), check_vma=False))
-        fn.lg_tables_host = row_host
-        fn.lg_tables_specs = row_specs
-        fn.is_identity = False
-        return fn
-
-    def _lg_local(plus, partner, s, lo, hi):
-        x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+    def _run_lg_body(plus, partner, wx_all, wy_all, lx_shifted, ly_shifted,
+                     ops_src, valid_src, qfrac_src, fm_src, lo, hi, clo, chi, *,
+                     arrays_are_device: bool):
         cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
-        wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x * local_rows + s, R, axis=1)
-        wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), y * nl, nl, axis=1)
-        lx_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x_np), x * local_rows + s, R, axis=1)
-        # Orbit closure guarantees lx_win - s in [lo, hi) for every live row; clip dead rows in-bounds.
-        lx_shifted = jnp.clip(lx_win - s, 0, R - 1)
-        ly_shard = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y_np), y * nl, nl, axis=1)
         totals = (jnp.zeros_like(plus),) * 2
         for seg_lo, seg_hi, members in segments:
             whole = len(members) == b
             sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
             sub_plus = plus if whole else plus[sel]
             sub_partner = partner if whole else partner[sel]
-            seg_ops_a = jnp.asarray(ops[seg_lo:seg_hi] if whole else ops[seg_lo:seg_hi, list(members)])
-            seg_valid_a = jnp.asarray(
-                valid[seg_lo:seg_hi] if whole else valid[seg_lo:seg_hi, list(members)], dtype=rdtype)
-            seg_q_a = jnp.asarray(qfrac_f64 if whole else qfrac_f64[list(members)])
+            if arrays_are_device:
+                seg_ops_a = ops_src[seg_lo:seg_hi] if whole else ops_src[seg_lo:seg_hi, sel]
+                seg_valid_a = (valid_src[seg_lo:seg_hi] if whole else valid_src[seg_lo:seg_hi, sel]).astype(rdtype)
+                seg_q_a = qfrac_src if whole else qfrac_src[sel]
+            else:
+                seg_ops_a = jnp.asarray(ops_src[seg_lo:seg_hi] if whole else ops_src[seg_lo:seg_hi, list(members)])
+                seg_valid_a = jnp.asarray(
+                    valid_src[seg_lo:seg_hi] if whole else valid_src[seg_lo:seg_hi, list(members)], dtype=rdtype)
+                seg_q_a = jnp.asarray(qfrac_src if whole else qfrac_src[list(members)])
             seg_phx = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_all[seg_ops_a])).astype(cdtype)
             seg_phy = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqni->sqn", seg_q_a, wy_all[seg_ops_a])).astype(cdtype)
             seg_phx, seg_phy = jax.lax.optimization_barrier((seg_phx, seg_phy))
@@ -1048,15 +1014,15 @@ def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
                 p_x = jnp.where(anti[:, None], jnp.conj(phase_x), phase_x)
                 p_y = jnp.where(anti[:, None], phase_y, jnp.conj(phase_y))
                 src_x = lx_shifted[rows_op]
-                src_y = ly_shard[rows_op]
-                flat_src = (src_x[:, :, None] * nl + src_y[:, None, :]).reshape(q_seg, -1)
+                src_y = ly_shifted[rows_op]
+                flat_src = (src_x[:, :, None] * S_nu_i + src_y[:, None, :]).reshape(q_seg, -1)
                 out = []
                 for transposed, acc in zip((False, True), accs):
                     source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
                               else jnp.where(anti[:, None, None], sub_partner, sub_plus))
                     transformed = jnp.take_along_axis(
                         source.reshape(q_seg, -1), flat_src, axis=1,
-                        mode="promise_in_bounds").reshape(q_seg, R, nl)
+                        mode="promise_in_bounds").reshape(q_seg, R_i, S_nu_i)
                     if transposed:
                         transformed = (jnp.conj(p_y)[:, None, :] * transformed) * jnp.conj(p_x)[:, :, None]
                     else:
@@ -1073,15 +1039,117 @@ def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
         if has_fixed:
             w_out, wt_out = totals
             avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
+            totals = (jnp.where(fm_src, avg, w_out), jnp.where(fm_src, avg, wt_out))
+        return _mask_live(totals[0], lo, hi, clo, chi), _mask_live(totals[1], lo, hi, clo, chi)
+
+    if traced_tables:
+        wraps_dev_src = (np.ascontiguousarray(wraps_raw, dtype=np.int32)
+                         if wraps_raw.dtype.kind in "iu"
+                         else np.ascontiguousarray(wraps_raw, dtype=np.float64))
+        row_host = (
+            wraps_dev_src, wraps_dev_src, local_x_np, local_y_np,
+            ops, valid, np.ascontiguousarray(qfrac_f64, dtype=np.float64),
+            fixed_mask.reshape((-1, 1, 1)),
+        )
+        row_specs = (
+            P(None, "x", None), P(None, "y", None),
+            P(None, "x"), P(None, "y"),
+            P(), P(), P(), P(),
+        )
+
+        if col_args:
+            def _lg_local_traced(plus, partner, s, lo, hi, cs, clo, chi, lg_tables):
+                wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = lg_tables
+                wx_all = jax.lax.dynamic_slice_in_dim(wx_shard.astype(jnp.float64), s, R_i, axis=1)
+                wy_all = jax.lax.dynamic_slice_in_dim(wy_shard.astype(jnp.float64), cs, S_nu_i, axis=1)
+                lx_win = jax.lax.dynamic_slice_in_dim(lx_shard, s, R_i, axis=1)
+                ly_win = jax.lax.dynamic_slice_in_dim(ly_shard, cs, S_nu_i, axis=1)
+                lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
+                ly_shifted = jnp.clip(ly_win - cs, 0, S_nu_i - 1)
+                return _run_lg_body(
+                    plus, partner, wx_all, wy_all, lx_shifted, ly_shifted,
+                    ops_d, valid_d, qfrac_d, fm_d, lo, hi, clo, chi, arrays_are_device=True)
+        else:
+            def _lg_local_traced(plus, partner, s, lo, hi, lg_tables):
+                wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = lg_tables
+                wx_all = jax.lax.dynamic_slice_in_dim(wx_shard.astype(jnp.float64), s, R_i, axis=1)
+                wy_all = wy_shard.astype(jnp.float64)
+                lx_win = jax.lax.dynamic_slice_in_dim(lx_shard, s, R_i, axis=1)
+                lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
+                return _run_lg_body(
+                    plus, partner, wx_all, wy_all, lx_shifted, ly_shard,
+                    ops_d, valid_d, qfrac_d, fm_d, lo, hi, None, None, arrays_are_device=True)
+
+        fn = jax.jit(shard_map(
+            _lg_local_traced, mesh=mesh_xy, in_specs=(*base_in, row_specs),
+            out_specs=(spec, spec), check_vma=False))
+        fn.lg_tables_host = row_host
+        fn.lg_tables_specs = row_specs
+        fn.is_identity = False
+        return fn
+
+    if col_args:
+        def _lg_local(plus, partner, s, lo, hi, cs, clo, chi):
+            x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+            wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x * local_rows + s, R_i, axis=1)
+            wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), y * nl + cs, S_nu_i, axis=1)
+            lx_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x_np), x * local_rows + s, R_i, axis=1)
+            ly_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y_np), y * nl + cs, S_nu_i, axis=1)
+            lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
+            ly_shifted = jnp.clip(ly_win - cs, 0, S_nu_i - 1)
             fm_a = jnp.asarray(fixed_mask)[:, None, None]
-            totals = (jnp.where(fm_a, avg, w_out), jnp.where(fm_a, avg, wt_out))
-        return _mask_live(totals[0], lo, hi), _mask_live(totals[1], lo, hi)
+            return _run_lg_body(
+                plus, partner, wx_all, wy_all, lx_shifted, ly_shifted,
+                ops, valid, qfrac_f64, fm_a, lo, hi, clo, chi, arrays_are_device=False)
+    else:
+        def _lg_local(plus, partner, s, lo, hi):
+            x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+            wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x * local_rows + s, R_i, axis=1)
+            wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), y * nl, nl, axis=1)
+            lx_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x_np), x * local_rows + s, R_i, axis=1)
+            lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
+            ly_shard = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y_np), y * nl, nl, axis=1)
+            fm_a = jnp.asarray(fixed_mask)[:, None, None]
+            return _run_lg_body(
+                plus, partner, wx_all, wy_all, lx_shifted, ly_shard,
+                ops, valid, qfrac_f64, fm_a, lo, hi, None, None, arrays_are_device=False)
 
     fn = jax.jit(shard_map(
-        _lg_local, mesh=mesh_xy, in_specs=(spec, spec, P(), P(), P()),
+        _lg_local, mesh=mesh_xy, in_specs=base_in,
         out_specs=(spec, spec), check_vma=False))
     fn.is_identity = False
     return fn
+
+
+def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
+                             traced_tables=False):
+    """Little-group + fixed-q TRS realization on an orbit-aligned ``R``-row window.
+
+    ``realize_window(plus_win, partner_win, s, lo, hi[, lg_tables]) -> (W_win, Wt_win)``
+    matches ``project_little_group_operator(plus, partner)`` on every live row
+    ``[lo, hi)`` of window ``[s, s + R)`` to machine precision whenever
+    ``s + lo`` and ``s + hi`` are cuts from :func:`_tangential_lg_cuts`.
+    Dead rows outside ``[lo, hi)`` are zeroed.
+    """
+    return _build_tangential_window_realizer(
+        meta, header, q_span, mesh_xy=mesh_xy, R=R, S_nu=None, col_args=False,
+        tables=tables, traced_tables=traced_tables)
+
+
+def _tangential_subtile_realizer(meta, header, q_span, *, mesh_xy, R, S_nu, tables=None,
+                                 traced_tables=False):
+    """Little-group + fixed-q TRS realization on an orbit-aligned 2D ``(R, S_nu)`` sub-tile.
+
+    ``realize_subtile(plus_sub, partner_sub, s, lo, hi, cs, clo, chi[, lg_tables])``
+    matches ``project_little_group_operator(plus, partner)`` on every live entry
+    ``[lo, hi) x [clo, chi)`` of sub-tile ``[s, s + R) x [cs, cs + S_nu)`` to
+    machine precision whenever row and column spans are cuts from
+    :func:`_tangential_lg_cuts` (``axis='x'`` and ``axis='y'``).
+    Dead rows/columns outside ``[lo, hi) x [clo, chi)`` are zeroed.
+    """
+    return _build_tangential_window_realizer(
+        meta, header, q_span, mesh_xy=mesh_xy, R=R, S_nu=S_nu, col_args=True,
+        tables=tables, traced_tables=traced_tables)
 
 
 def _require_local_maps(certificates):
@@ -1550,15 +1618,18 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             return tangential_intervals(frequencies, np.asarray(indices), np.asarray(bounds))
 
         row_win_hint = schedule.get("row_window")
-        row_synth_spec = (
+        subtile_synth_spec = (
             dict(
                 header=header, layout=layout, width=int(width), n_chunks=int(n_chunks),
                 chunked=bool(chunked), panels=tuple(panels), weights_fn=weights_fn,
-                row_window=int(row_win_hint), nq=int(nq), m=int(m),
-                factor_specs=factor_specs,
+                nq=int(nq), m=int(m), factor_specs=factor_specs,
             )
-            if (weights_fn is _tangential_weights and not local and kmax > 0
-                and row_win_hint is not None)
+            if (weights_fn is _tangential_weights and not local and kmax > 0)
+            else None
+        )
+        row_synth_spec = (
+            dict(subtile_synth_spec, row_window=int(row_win_hint))
+            if (subtile_synth_spec is not None and row_win_hint is not None)
             else None
         )
         key = ("scalar-parent", mesh_xy, nq, m, width, n_chunks, ordered, q_wedge.wedge_key(),
@@ -1613,6 +1684,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             abs_syn.branch_orientation = branch_orientation
             abs_syn.w_kernel_for = lambda space: _get_w_kernel(branch_orientation(space))
             abs_syn._row_synth = row_synth_spec
+            abs_syn._subtile_synth = subtile_synth_spec
             on_planned(abs_syn)
     _band_fence('tau.factor_read', sync_ranks=timing.stage_sync())
     with timing.section('tau.factor_read'):
@@ -1695,6 +1767,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
     synthesis.branch_orientation = branch_orientation
     synthesis.w_kernel_for = lambda space: _get_w_kernel(branch_orientation(space))
     synthesis._row_synth = row_synth_spec
+    synthesis._subtile_synth = subtile_synth_spec
     def _rows(space):
         trs = hole_trs if (ordered and space == 'val') else particle_trs
         return f"{int(np.sum(trs == 0))}/{int(np.sum(trs == 1))}"
@@ -2338,9 +2411,11 @@ class SynthesisTau:
     """
 
     def __init__(self, spatial, synthesis, right_yr, right_proj, native, stage, meta, key, plans,
-                 kconv_tables=None, overlap=False, row_spatial_for=None, uses_face_summa=False):
+                 kconv_tables=None, overlap=False, row_spatial_for=None, uses_face_summa=False,
+                 has_slab_args=False):
         self._spatial, self._synthesis = spatial, synthesis
         self._row_spatial_for = row_spatial_for
+        self._has_slab_args = bool(has_slab_args)
         self.overlap = bool(overlap)
         self._uses_face_summa = bool(uses_face_summa)
         self._right = (right_yr, right_proj)
@@ -2365,7 +2440,15 @@ class SynthesisTau:
         orientation = "pair" if space is None or pick is None else pick(space)
         key = (self._key, self._synthesis.key) + (() if orientation == "pair" else (orientation,))
         if key not in _SYNTHESIS_TAU:
-            if self._row_spatial_for is not None:
+            if self._row_spatial_for is not None and self._has_slab_args:
+                subtile_spatial = self._row_spatial_for(orientation)
+
+                def tau(xn, yr, xr, yn, energies, weight, w_operands, e_ref_a, e_ref_b, kconv_tables,
+                        slab_windows, col_spec, t, _active):
+                    return subtile_spatial(
+                        xn, yr, xr, yn, energies, weight, e_ref_a, e_ref_b, t,
+                        w_operands, kconv_tables, slab_windows, col_spec)
+            elif self._row_spatial_for is not None:
                 row_spatial = self._row_spatial_for(orientation)
 
                 def tau(xn, yr, xr, yn, energies, weight, w_operands, e_ref_a, e_ref_b, kconv_tables, t,
@@ -2388,11 +2471,18 @@ class SynthesisTau:
             _SYNTHESIS_TAU[key] = (self._plans, tau)
         return _SYNTHESIS_TAU[key][1]
 
-    def window_arguments(self, xn, xr, energies, weight, e_ref_a, e_ref_b, space, intervals):
+    def window_arguments(self, xn, xr, energies, weight, e_ref_a, e_ref_b, space, intervals,
+                         *, right=None, factors_override=None, slab_windows=None, col_spec=None):
         w_operands = self._synthesis.window_operands(space, intervals)
+        if factors_override is not None:
+            w_operands = (factors_override, *w_operands[1:])
         tables = self._kconv_tables
-        return (xn, self._right[0], xr, self._right[1], energies, weight, w_operands,
+        r_yr, r_yn = self._right if right is None else right
+        base = (xn, r_yr, xr, r_yn, energies, weight, w_operands,
                 e_ref_a, e_ref_b, tables(space) if callable(tables) else tables)
+        if self._has_slab_args:
+            return (*base, slab_windows, col_spec)
+        return base
 
     def fits(self, compiled):
         """Whether ``compiled`` fits the budget beside the live stages.
@@ -2420,8 +2510,9 @@ class SynthesisTau:
         from runtime.aot_memory import aot_kernel_peak_bytes
         with timing.section('tau.memcheck'):
             peak = aot_kernel_peak_bytes(compiled)
-        _admit(compiled, self._meta, self._stage, native=self._native, counted=counted,
-               peak=peak)
+        if getattr(self._meta, "tangential_capacity", None) is not None:
+            _admit(compiled, self._meta, self._stage, native=self._native, counted=counted,
+                   peak=peak)
         self._admitted = True
         from gw.ppm_tau_kernel import sigma_pass_price
         plan = sigma_pass_price(self._spatial)
@@ -2642,10 +2733,15 @@ def _sigma_window_spec(
     )
 
 
-def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
-    """Build fused 1D μ-row W(τ) synthesis + ``realize_pair`` inside the Σ row scan.
+def _build_scalar_windowed_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout,
+                                         meta, mesh_xy, *, slab_plan=None):
+    """Build fused 1D μ-row or 2D ``SubTile2DGrid`` ``"axis"`` tangential W(τ) + ``realize_pair`` Σ kernel.
 
-    Returns ``None`` if no orbit cut splits the local rows (caller keeps full-face).
+    When ``slab_plan is None``, builds the 1D row-window synthesis kernel
+    (returning ``None`` when no orbit cut splits the local rows).
+    When ``slab_plan`` is a 2D ``SigmaSubTile2DPlan``, builds the unified 2D
+    ``(μ_b, ν_c)`` sub-tile ``"axis"`` synthesis kernel sharing ``SubTile2DGrid``'s
+    Col-Outer ``c`` / Row-Inner ``b`` loop and ``window_load_2d`` tables with GN-PPM.
     """
     from common.contract_bands import contract_bands_block_reshard
     from common.fft_helpers import (kconv_backend, klead_unfold_scratch_bytes,
@@ -2657,14 +2753,20 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
     from gw.ppm_tau_kernel import (_compact_bracket_intervals, _finish_brackets,
                                    _sigma_row_bytes, _tau_bracket_phases,
                                    sigma_kconv_tables, sigma_pass_bytes)
-    from gw.subtile_stream import (GREEN_ROWS_SPEC, _window_table, orbit_cuts, plan_windows,
-                                   projection_complete, scan_passes, window_green_rows,
-                                   window_load, window_rows, window_tables)
+    from gw.subtile_stream import (GREEN_ROWS_SPEC, _window_table, is_psi_nmu_sharding, orbit_cuts,
+                                   plan_windows, projection_complete, scan_passes,
+                                   window_green_rows, window_load, window_load_2d,
+                                   window_mun_rows_from_nmu, window_rows, window_tables,
+                                   window_tables_2d)
     from .sector_sigma import _zeros
 
-    rs = getattr(w_synthesis, "_row_synth", None)
+    is_2d = slab_plan is not None
+    rs = (getattr(w_synthesis, "_subtile_synth", None) if is_2d
+          else getattr(w_synthesis, "_row_synth", None))
     if rs is None:
         return None
+    if is_2d:
+        sum_layout = "axis"
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     nk = int(np.prod(kgrid))
     _, nb, n_rmu, ns = (int(v) for v in spec.face_kwargs["face_shape"])
@@ -2680,35 +2782,56 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
     backend = kconv_backend(mesh_xy, kgrid)
     use_fused_w_plan = (backend == "mathdx")
     b_max = max(p["count"] for p in rs["panels"])
-    row_sigma = _sigma_row_bytes(
-        nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-        ns=ns, nu=nu, partner=partner, static=False, fused_w=use_fused_w_plan)
-    row_w_extra = int(math.ceil(max(0.0, _W_PAIR_TILES - 2.0) * 16 * b_max * nu))
+    if is_2d:
+        R = int(slab_plan.R)
+        S_rows = int(slab_plan.S_rows)
+        S_cols = int(slab_plan.S_cols)
+        n_passes = int(slab_plan.W_max)
+        windows = None
+    else:
+        S_rows = local_rows
+        S_cols = nu
+        row_sigma = _sigma_row_bytes(
+            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
+            ns=ns, nu=nu, partner=partner, static=False, fused_w=use_fused_w_plan)
+        row_w_extra = int(math.ceil(max(0.0, _W_PAIR_TILES - 2.0) * 16 * b_max * nu))
+        if rs["layout"] == "axis":
+            row_w_extra += 16 * b_max * int(rs["width"])
+
+        def _combined_cuts():
+            g_c = set(orbit_cuts(g_tables.lsrc, px, ns))
+            w_c = set(orbit_cuts(w_tables.lsrc, px, 1))
+            lg_c = set(_tangential_lg_cuts(meta, rs["header"], (0, n_w), mesh_xy=mesh_xy))
+            return sorted(g_c & w_c & lg_c)
+
+        R, windows = plan_windows(local_rows, row_sigma + row_w_extra, _combined_cuts,
+                                  tile_bytes=rs.get("tile_bytes"))
+        if len(windows) <= 1 or int(R) >= local_rows:
+            return None
+        R = int(R)
+        n_passes = len(windows)
+
+    row_w_extra_eff = int(math.ceil(max(0.0, _W_PAIR_TILES - 2.0) * 16 * b_max * S_cols))
     if rs["layout"] == "axis":
-        row_w_extra += 16 * b_max * int(rs["width"])
-
-    def _combined_cuts():
-        g_c = set(orbit_cuts(g_tables.lsrc, px, ns))
-        w_c = set(orbit_cuts(w_tables.lsrc, px, 1))
-        lg_c = set(_tangential_lg_cuts(meta, rs["header"], (0, n_w), mesh_xy=mesh_xy))
-        return sorted(g_c & w_c & lg_c)
-
-    R, windows = plan_windows(local_rows, row_sigma + row_w_extra, _combined_cuts,
-                              tile_bytes=rs.get("tile_bytes"))
-    if len(windows) <= 1 or int(R) >= local_rows:
-        return None
-    R = int(R)
-    w_synthesis.tile_bytes = 16 * n_w * R * nu
+        row_w_extra_eff += 16 * b_max * int(rs["width"])
+    has_col_subtile = bool(is_2d and S_cols < nu)
+    n_right_global = py * S_cols
+    w_synthesis.tile_bytes = 16 * n_w * R * S_cols
 
     selectors = (None,) if spec.brackets is None else tuple(
         (int(lo), None if hi is None else int(hi)) for lo, hi in spec.brackets)
     n_br = len(selectors)
     mult = -1.0 / np.sqrt(float(nk))
-    tables = window_tables(g_tables, R, px, ns)
-    w_win_tables = window_tables(w_tables, R, px, 1)
+    if has_col_subtile:
+        tables = window_tables_2d(g_tables, R, S_cols, px, py, ns)
+        w_win_tables = window_tables_2d(w_tables, R, S_cols, px, py, 1)
+    else:
+        tables = window_tables(g_tables, R, px, ns)
+        w_win_tables = window_tables(w_tables, R, px, 1)
     use_fused_w = (backend == "mathdx") or (n_br == 1)
-    kconv9 = None if use_fused_w else make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
-    g_gemm = gemm_plan(mesh_xy, m=px * R * ns, k=nb, n=n_rmu * ns, nq=n_parent,
+    kconv9 = None if use_fused_w else make_kfft_klead_unfold(
+        mesh_xy, kgrid, w_win_tables if has_col_subtile else w_tables, norm="ortho")
+    g_gemm = gemm_plan(mesh_xy, m=px * R * ns, k=nb, n=n_right_global * ns, nq=n_parent,
                        dtype=jnp.complex128, layout=sum_layout, enable_active_range=True,
                        warmup=False)
     conv = make_kconv_klead_unfold(mesh_xy, kgrid, tables,
@@ -2716,58 +2839,66 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
                                    norm="ortho", mult=mult,
                                    w_tables=(w_win_tables if use_fused_w else None))
     use_conj_right = (sum_layout == "axis" and uses_device_conj_b(mesh_xy))
+    left_face_is_nmu = bool((not is_2d) and sum_layout == "face" and is_psi_nmu_sharding(prepared[0]))
     sizes = dict(nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig, n_rmu=n_rmu, ns=ns,
                  px=px, py=py, partner=partner, static=False)
     price = sigma_pass_bytes(
-        **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
+        **sizes, R=R, passes=n_passes, sum_layout=sum_layout,
         stores_rows_in_kernel=conv.stores_rows_in_kernel, fused_w=use_fused_w,
         conj_on_load=use_conj_right,
+        local_rows_override=(S_rows if is_2d else None),
+        nu_override=(S_cols if has_col_subtile else None),
         scratch=lambda rows: (
-            klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(nu), fused_w=True)
+            klead_unfold_scratch_bytes(kgrid, ns, int(rows) * int(S_cols), fused_w=True)
             if (use_fused_w and backend == "mathdx")
-            else sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=nu, mesh=mesh_xy)))
+            else sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=S_cols, mesh=mesh_xy)))
     output_blocks, stored_rows = price.pop("blocks"), price["stored_rows"]
-    price["new"] = float(price["new"]) + float(R * row_w_extra)
+    price["new"] = float(price["new"]) + float(R * row_w_extra_eff)
     price["R"] = int(R)
+    price["nu_eff"] = int(S_cols)
     project = contract_bands_block_reshard(
         mesh_xy, channels="none", layout="axis", face_shape=(n_parent, nb, px * R, ns),
-        right_face_shape=(n_parent, nb, n_rmu, ns), face_band_extent=nb_sig,
+        right_face_shape=(n_parent, nb, n_right_global, ns), face_band_extent=nb_sig,
         row_block=None if output_blocks == (None,) else stored_rows)
     finish = project.finish
     defer_finish = bool(spec.defer_finish)
     energy_windows = bool(spec.face_kwargs.get("energy_windows", False))
     partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
 
-    panel_row_plans = []
+    panel_plans = []
     for p in rs["panels"]:
         lo_q, hi_q = p["span"]
         count = int(p["count"])
-        w_gemm = gemm_plan(mesh_xy, m=px * R, k=rs["width"], n=n_rmu, nq=count,
+        w_gemm = gemm_plan(mesh_xy, m=px * R, k=rs["width"], n=n_right_global, nq=count,
                            dtype=np.complex128, layout=rs["layout"],
                            enable_active_range=True, warmup=False)
-        row_realize = _tangential_row_realizer(
-            meta, rs["header"], (lo_q, hi_q), mesh_xy=mesh_xy, R=R, tables=p["tables"],
-            traced_tables=True)
-        panel_row_plans.append((lo_q, hi_q, count, w_gemm, row_realize))
+        if is_2d:
+            win_realize = _tangential_subtile_realizer(
+                meta, rs["header"], (lo_q, hi_q), mesh_xy=mesh_xy, R=R, S_nu=S_cols,
+                tables=p["tables"], traced_tables=True)
+        else:
+            win_realize = _tangential_row_realizer(
+                meta, rs["header"], (lo_q, hi_q), mesh_xy=mesh_xy, R=R,
+                tables=p["tables"], traced_tables=True)
+        panel_plans.append((lo_q, hi_q, count, w_gemm, win_realize))
 
     width_k, n_chunks_k, chunked_k = int(rs["width"]), int(rs["n_chunks"]), bool(rs["chunked"])
     w_layout, weights_fn = rs["layout"], rs["weights_fn"]
 
-    def _make_row_spatial(orientation):
-        def _synth_window(factors_by_panel, poles_by_panel, intervals, row_lg_tables, e_ref_b, t_node, s, lo, hi):
+    def _make_windowed_spatial(orientation):
+        def _synth_window(factors_by_panel, poles_by_panel, intervals, lg_tables_list,
+                          e_ref_b, t_node, s_full, lo, hi, cs=None, clo=None, chi=None):
             pair_w = None
-            for (lo_q, hi_q, count, w_gemm, row_realize), factors, poles2, rr_lg in zip(
-                    panel_row_plans, factors_by_panel, poles_by_panel, row_lg_tables):
+            for (lo_q, hi_q, count, w_gemm, win_realize), factors, poles2, rr_lg in zip(
+                    panel_plans, factors_by_panel, poles_by_panel, lg_tables_list):
                 ranges = intervals[lo_q:hi_q]
                 if pair_w is not None:
                     pair_w, factors, poles2 = jax.lax.optimization_barrier((pair_w, factors, poles2))
                 if not chunked_k:
                     raw_plus, raw_part = synthesize_tangential_row_window(
                         *factors, poles2, jnp.clip(ranges, 0, width_k), e_ref_b, t_node,
-                        mesh_xy=mesh_xy, gemm=w_gemm, s=s, R=R, layout=w_layout,
+                        mesh_xy=mesh_xy, gemm=w_gemm, s=s_full, R=R, layout=w_layout,
                         weights_fn=weights_fn, active_range=True, orientation=orientation)
-                    part = (row_realize(raw_plus, raw_part, s, lo, hi, rr_lg)
-                            if orientation == "pair" else (raw_plus, raw_part))
                 else:
                     def _chunk(j, acc, factors=factors, poles2=poles2, ranges=ranges, w_gemm=w_gemm):
                         selected = jnp.clip(ranges - j * width_k, 0, width_k)
@@ -2779,29 +2910,38 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
                                 jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False)))
                             p_plus, p_part = synthesize_tangential_row_window(
                                 *faces, poles_j, selected, e_ref_b, t_node,
-                                mesh_xy=mesh_xy, gemm=w_gemm, s=s, R=R, layout=w_layout,
+                                mesh_xy=mesh_xy, gemm=w_gemm, s=s_full, R=R, layout=w_layout,
                                 weights_fn=weights_fn, active_range=True, orientation=orientation)
                             return acc[0] + p_plus, acc[1] + p_part
                         return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
                                             _add, lambda a: a, acc)
 
                     raw_plus, raw_part = jax.lax.fori_loop(
-                        0, n_chunks_k, _chunk, (_zeros(mesh_xy, (count, px * R, n_rmu))(),) * 2)
-                    part = (row_realize(raw_plus, raw_part, s, lo, hi, rr_lg)
-                            if orientation == "pair" else (raw_plus, raw_part))
+                        0, n_chunks_k, _chunk,
+                        (_zeros(mesh_xy, (count, px * R, n_right_global))(),) * 2)
+                if orientation == "pair" or getattr(win_realize, "is_identity", False):
+                    part = (win_realize(raw_plus, raw_part, s_full, lo, hi, cs, clo, chi, rr_lg)
+                            if is_2d else win_realize(raw_plus, raw_part, s_full, lo, hi, rr_lg))
+                else:
+                    part = (raw_plus, raw_part)
                 if pair_w is None and (lo_q, hi_q) == (0, n_w):
                     pair_w = part
                 else:
-                    base = (_zeros(mesh_xy, (n_w, px * R, n_rmu))(),) * 2 if pair_w is None else pair_w
+                    base = (_zeros(mesh_xy, (n_w, px * R, n_right_global))(),) * 2 if pair_w is None else pair_w
                     pair_w = tuple(b.at[lo_q:hi_q].add(v) for b, v in zip(base, part))
             return pair_w
 
-        @jax.jit
-        def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                    E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables):
+        def _body(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                  E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables,
+                  slab_windows=None, col_spec=None):
             factors_by_panel, poles_by_panel, intervals, w_load = w_operands[:4]
-            g_load, row_lg_tables = kconv_tables
-            rows_spec = GREEN_ROWS_SPEC if sum_layout == "axis" else P(None, None, "x", "y")
+            g_load, lg_tables_list = kconv_tables
+            if sum_layout == "axis":
+                rows_spec = GREEN_ROWS_SPEC
+            elif left_face_is_nmu:
+                rows_spec = P(None, "x", None, "y")
+            else:
+                rows_spec = P(None, None, "x", "y")
             right_spec = P(None, None, "y") if sum_layout == "axis" else P(None, "x", None, "y")
             rows_all = jax.lax.with_sharding_constraint(psi_coh_xn, NamedSharding(mesh_xy, rows_spec))
             g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
@@ -2814,10 +2954,12 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
             output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
                 (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
 
-            def _green_window(s):
+            def _green_window(s_in):
                 if sum_layout == "axis":
-                    return window_green_rows(rows_all, mesh_xy, s, R)
-                return window_rows(rows_all, mesh_xy, s, R, axis=2, spec=rows_spec)
+                    return window_green_rows(rows_all, mesh_xy, s_in, R)
+                if left_face_is_nmu:
+                    return window_mun_rows_from_nmu(rows_all, mesh_xy, s_in, R, input_layout="face")
+                return window_rows(rows_all, mesh_xy, s_in, R, axis=2, spec=rows_spec)
 
             def _one_pass(accs, Wp, Wtp, g_rows, left_w, w_pass, g_pass, rows_live):
                 w_prep = None if use_fused_w else kconv9(Wp, Wtp, w_pass, live=rows_live)
@@ -2885,17 +3027,50 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
 
                 return jax.lax.fori_loop(0, n_live, _bracket_step, accs)
 
-            def _step(s, lo, hi, accs):
-                Wp, Wtp = _synth_window(
-                    factors_by_panel, poles_by_panel, intervals, row_lg_tables,
-                    E_ref_B, t_node, s, lo, hi)
-                return _one_pass(accs, Wp, Wtp, _green_window(s),
-                                 jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
-                                 window_load(w_load, mesh_xy, s, lo, hi, R),
-                                 window_load(g_load, mesh_xy, s, lo, hi, R, ns),
-                                 jnp.stack([lo, hi]).astype(jnp.int32))
+            if is_2d:
+                cs, clo, chi = col_spec[0], col_spec[1], col_spec[2]
 
-            accs = scan_passes(windows, _step, accs)
+                def _slab_step(accs_cur, row_spec):
+                    s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
+                        (row_spec[0], row_spec[1], row_spec[2], row_spec[3]))
+
+                    def _do_pass(a):
+                        Wp, Wtp = _synth_window(
+                            factors_by_panel, poles_by_panel, intervals, lg_tables_list,
+                            E_ref_B, t_node, s_full, lo, hi, cs, clo, chi)
+                        if has_col_subtile:
+                            w_pass = window_load_2d(
+                                w_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, S_cols, 1)
+                            g_pass = window_load_2d(
+                                g_load, mesh_xy, s_full, lo, hi, R, cs, clo, chi, S_cols, ns)
+                        else:
+                            w_pass = window_load(w_load, mesh_xy, s_full, lo, hi, R)
+                            g_pass = window_load(g_load, mesh_xy, s_full, lo, hi, R, ns)
+                        return _one_pass(
+                            a, Wp, Wtp,
+                            _green_window(s_rel),
+                            jnp.conj(window_rows(left_all, mesh_xy, s_rel, R, axis=3, live=(lo, hi))),
+                            w_pass,
+                            g_pass,
+                            jnp.stack([lo, hi]).astype(jnp.int32),
+                        )
+
+                    return jax.lax.cond(hi > lo, _do_pass, lambda a: a, accs_cur), None
+
+                accs, _ = jax.lax.scan(_slab_step, accs, slab_windows, unroll=1)
+            else:
+                def _step(s, lo, hi, accs):
+                    Wp, Wtp = _synth_window(
+                        factors_by_panel, poles_by_panel, intervals, lg_tables_list,
+                        E_ref_B, t_node, s, lo, hi)
+                    return _one_pass(accs, Wp, Wtp, _green_window(s),
+                                     jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
+                                     window_load(w_load, mesh_xy, s, lo, hi, R),
+                                     window_load(g_load, mesh_xy, s, lo, hi, R, ns),
+                                     jnp.stack([lo, hi]).astype(jnp.int32))
+
+                accs = scan_passes(windows, _step, accs)
+
             if defer_finish:
                 if spec.brackets is None:
                     return jax.lax.with_sharding_constraint(
@@ -2906,33 +3081,72 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
                 return finish(accs)
             return _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mesh_xy)
 
+        if is_2d:
+            @jax.jit
+            def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                        E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables,
+                        slab_windows, col_spec):
+                return _body(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                             E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables,
+                             slab_windows=slab_windows, col_spec=col_spec)
+        else:
+            @jax.jit
+            def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                        E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables):
+                return _body(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                             E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables)
+
         _kernel.price = price
         return _kernel
 
     orient_cache: dict = {}
 
-    def _row_spatial_for(orientation):
+    def _windowed_spatial_for(orientation):
         if orientation not in orient_cache:
-            orient_cache[orientation] = _make_row_spatial(orientation)
+            orient_cache[orientation] = _make_windowed_spatial(orientation)
         return orient_cache[orientation]
 
-    primary = _row_spatial_for("pair")
-    spatial_key = (
-        "scalar-parent-row-synth", mesh_xy, kgrid, spec.brackets, sum_layout,
-        bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(), R, len(windows),
-        tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
-    log.debug(f"Sigma tangential 1D row synthesis: {len(windows)} row pass(es) of {R}/{local_rows} rows")
-    row_lg_tables = tuple(
+    primary = _windowed_spatial_for("pair")
+    if is_2d:
+        spatial_key = (
+            "scalar-parent-subtile-2d-synth", mesh_xy, kgrid, spec.brackets, "axis",
+            bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(), slab_plan.spec,
+            tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
+        log.debug(
+            f"Sigma tangential 2D sub-tile axis synthesis: "
+            f"{slab_plan.n_row_slabs}x{slab_plan.n_col_slabs} "
+            f"(S={S_rows}x{S_cols}, R={R}, W_max={n_passes})")
+    else:
+        spatial_key = (
+            "scalar-parent-row-synth", mesh_xy, kgrid, spec.brackets, sum_layout,
+            bool(left_face_is_nmu), bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(),
+            R, n_passes, tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
+        log.debug(f"Sigma tangential 1D row synthesis: {n_passes} row pass(es) of {R}/{local_rows} rows")
+    placed_lg_tables = tuple(
         tuple(device_put_process_local_cached(a, NamedSharding(mesh_xy, sp))
               for a, sp in zip(rr.lg_tables_host, rr.lg_tables_specs))
-        for _, _, _, _, rr in panel_row_plans
+        for _, _, _, _, rr in panel_plans
     )
     return SynthesisTau(
         primary, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
         "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
-        kconv_tables=(sigma_kconv_tables(mesh_xy, spec.k_unfold_plan), row_lg_tables),
-        overlap=window_pairing(mesh_xy), row_spatial_for=_row_spatial_for,
-        uses_face_summa=(sum_layout == "face" or getattr(w_synthesis, "layout", None) == "face"))
+        kconv_tables=(sigma_kconv_tables(mesh_xy, spec.k_unfold_plan), placed_lg_tables),
+        overlap=(False if is_2d else window_pairing(mesh_xy)),
+        row_spatial_for=_windowed_spatial_for,
+        uses_face_summa=((w_layout == "face") if is_2d else (sum_layout == "face" or w_layout == "face")),
+        has_slab_args=is_2d)
+
+
+def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
+    """Build fused 1D μ-row W(τ) synthesis + ``realize_pair`` inside the Σ row scan."""
+    return _build_scalar_windowed_synthesis_tau(
+        spec, w_synthesis, prepared, sum_layout, meta, mesh_xy, slab_plan=None)
+
+
+def _build_scalar_subtile_2d_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, slab_plan, meta, mesh_xy):
+    """Build unified 2D ``SubTile2DGrid`` ``"axis"`` tangential W(τ) + ``realize_pair`` Σ kernel."""
+    return _build_scalar_windowed_synthesis_tau(
+        spec, w_synthesis, prepared, "axis", meta, mesh_xy, slab_plan=slab_plan)
 
 
 def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
@@ -2942,19 +3156,25 @@ def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, s
         return row_tau
     from gw.ppm_accumulators import window_pairing
     from gw.ppm_tau_kernel import sigma_kconv_tables, sigma_pass_price
+    from gw.subtile_stream import is_psi_nmu_sharding
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     sigma_kij = _get_sigma_kij_kernel(
         mesh_xy=mesh_xy, kgrid=kgrid, brackets=spec.brackets,
         q_wedge=w_synthesis.q_wedge, sum_layout=sum_layout,
         defer_finish=spec.defer_finish, **spec.face_kwargs)
+    left_face_is_nmu = bool(sum_layout == "face" and is_psi_nmu_sharding(prepared[0]))
+    if sum_layout == "face" and hasattr(sigma_kij, "for_left_nmu"):
+        sigma_kij_fn = sigma_kij.for_left_nmu(left_face_is_nmu)
+    else:
+        sigma_kij_fn = sigma_kij
 
     def scalar_spatial(xn, yr, xr, yn, energies, weight, e_ref, t, interactions,
-                       g_load, sigma_kij=sigma_kij):
+                       g_load, sigma_kij=sigma_kij_fn):
         return sigma_kij(xn, yr, xr, yn, energies, weight, e_ref, t, *interactions, g_load)
     scalar_spatial.price = sigma_pass_price(sigma_kij)
     spatial_key = (
         "scalar-parent", mesh_xy, kgrid, spec.brackets, sum_layout,
-        bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(),
+        bool(left_face_is_nmu), bool(spec.defer_finish), w_synthesis.q_wedge.wedge_key(),
         tuple(sorted(spec.face_kwargs.items(), key=lambda kv: kv[0])))
     return SynthesisTau(
         scalar_spatial, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
@@ -3300,6 +3520,42 @@ def _prepare_batch_window_meta(plan, batch, k_unfold_plan, small):
     return prepared
 
 
+def _prepare_synth_window_meta(plan, k_unfold_plan, small):
+    """Hoist per-window ``(E_A_call, selector)`` once outside the 2D ``(c, b)`` slab loop."""
+    prepared = []
+    for row in plan:
+        win = row.window
+        weight = getattr(row, "band_weight", None)
+        interval = win.E_min is not None or win.E_max is not None
+        if (not isinstance(row.E_A, jax.Array)
+                and not isinstance(win.mask_A, jax.Array)
+                and not isinstance(weight, jax.Array)):
+            e_par = np.asarray(k_unfold_plan.parent_rows(row.E_A))
+            m_par = np.asarray(k_unfold_plan.parent_rows(win.mask_A), dtype=bool)
+            E_A_call = device_put_process_local_cached(e_par, small)
+            if interval:
+                lo_b = -np.inf if win.E_min is None else float(win.E_min)
+                hi_b = np.inf if win.E_max is None else float(win.E_max)
+                sel_np = m_par & (e_par > lo_b) & (e_par <= hi_b)
+            else:
+                sel_np = m_par
+            if weight is not None:
+                w_par = np.asarray(
+                    k_unfold_plan.parent_rows(weight), dtype=np.float64
+                ).reshape(sel_np.shape)
+                sel_np = sel_np.astype(np.float64) * w_par
+            selector = device_put_process_local(sel_np, small)
+        else:
+            E_A_call, support, parent_weight = _window_parent_inputs(row, k_unfold_plan, small)
+            state_bounds = device_put_process_local_cached(np.asarray((
+                -np.inf if win.E_min is None else win.E_min,
+                np.inf if win.E_max is None else win.E_max)), small)
+            selector = _window_selector(weight is not None, interval)(
+                support, E_A_call, parent_weight, state_bounds)
+        prepared.append((row, E_A_call, selector))
+    return prepared
+
+
 def _merge_pole_summary(dst: dict, src: dict) -> dict:
     """Exact elementwise merge of per-q ``summarize_sigma_poles`` extrema dicts."""
     out = dict(dst)
@@ -3337,21 +3593,29 @@ def choose_sigma_pole_slabs(
     live_room_bytes: float | None = None,
     poles_on_host: bool = False,
     poles_can_spill: bool = True,
+    is_tangential_synth: bool = False,
+    tangential_has_row_window: bool = False,
+    tangential_row_w_extra_col: float = 0.0,
+    tangential_row_w_extra_const: float = 0.0,
+    extra_row_cuts_fn=None,
+    extra_col_cuts_fn=None,
     _force_pole_slabs: int | None = None,
     _force_subtile_2d: tuple[int, int] | None = None,
 ):
     """Choose an automatic 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` or 1D ``"face"`` pole-slab plan for Sigma.
 
     3-step zero-knob cascade on GPU (when both row and column orbit tables exist):
-      1. If ``1×1`` resident ``"axis"`` (``conj_b=True``) + full poles fits
-         ``room_before_poles``, return ``None`` (``1×1`` resident ``"axis"``).
+      1. If ``1×1`` resident ``"axis"`` (``conj_b=True``) + full poles (or
+         tangential W-synthesis work) fits ``room_before_poles``, return
+         ``None`` (``1×1`` resident ``"axis"``).
       2. Search ``(N_mu, N_nu)`` with ``1 <= N_nu <= N_mu`` minimizing
          ``(N_mu * N_nu, N_nu, N_mu)`` such that
-         ``psi_left(S_mu) + psi_right(S_nu) + proj(S_mu, S_nu) + poles(S_mu, S_nu) + pass_tile(R(S_nu)) <= 0.92 * room_before_poles``,
+         ``psi_left(S_mu) + psi_right(S_nu) + proj(S_mu, S_nu) + poles(S_mu, S_nu) + pass_tile(R(S_nu)) <= 0.90 * room_before_poles``,
          then verify the actual orbit-aligned partition against ``room_before_poles``.
       3. If even max orbit-aligned ``(N_mu, N_nu)`` cannot fit (e.g. indivisible
          cubic orbit floor or ``len(col_cuts) == 0`` with huge ``N_b``), fall
-         back cleanly to ``"face"`` (with 1D ``K`` row-slabs if poles exceed room).
+         back cleanly to ``"face"`` (with 1D ``K`` row-slabs for pole stores,
+         or 1D ``row_window`` for tangential synthesis).
 
     Hard CPU guard: on CPU (``mesh_platform(mesh_xy) == 'cpu'``), ALWAYS returns
     ``None`` unless internal test-only ``_force_pole_slabs`` or ``_force_subtile_2d``
@@ -3361,37 +3625,27 @@ def choose_sigma_pole_slabs(
     from common.fft_helpers import kconv_backend, klead_unfold_scratch_bytes
     from gw.greens_function_kernel import has_antiunitary_rows, sigma_kconv_scratch
     from gw.ppm_tau_kernel import (
+        SigmaSubTile2DPlan, _sigma_row_bytes,
         plan_sigma_pole_slabs, plan_sigma_subtile_2d, sigma_pass_bytes, sigma_row_plan,
     )
-    from gw.subtile_stream import orbit_cuts
+    from gw.subtile_stream import SubTile2DGrid, build_subtile_2d_grid, orbit_cuts, plan_windows
     from common.gpu_utils import device_budget_bytes
 
     platform = str(mesh_platform(mesh_xy)).upper()
-    if _force_subtile_2d is not None:
-        req_r, req_c = int(_force_subtile_2d[0]), int(_force_subtile_2d[1])
-        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-        local_rows = max(1, int(face_shape[2]) // px)
-        local_cols = max(1, int(face_shape[2]) // py)
-        if (req_r <= 1 and req_c <= 1) or (req_r > 1 and local_rows < 2 and req_c <= 1):
-            return None
-        return plan_sigma_subtile_2d(
-            k_unfold_plan=k_unfold_plan,
-            q_wedge=q_wedge,
-            face_shape=face_shape,
-            face_band_extent=face_band_extent,
-            mesh_xy=mesh_xy,
-            kgrid=kgrid,
-            target_row_slabs=min(local_rows, max(1, req_r)),
-            target_col_slabs=min(local_cols, max(1, req_c)),
-            sum_layout="axis",
-            subtile_psi=True,
-        )
+    if _force_subtile_2d is None and _force_pole_slabs is None and platform == "CPU":
+        return None
 
-    if _force_pole_slabs is not None:
-        px = int(mesh_xy.shape["x"])
-        local_rows = max(1, int(face_shape[2]) // px)
+    kgrid_t = tuple(int(v) for v in kgrid)
+    nk = int(np.prod(kgrid_t))
+    _, nb, n_rmu, ns = (int(v) for v in face_shape)
+    nb_sig = nb if face_band_extent is None else int(face_band_extent)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    local_rows = max(1, n_rmu // px)
+    local_cols = max(1, n_rmu // py)
+
+    if _force_pole_slabs is not None and _force_subtile_2d is None:
         target_k = min(local_rows, int(_force_pole_slabs))
-        if local_rows < 2 or target_k <= 1:
+        if is_tangential_synth or local_rows < 2 or target_k <= 1:
             return None
         return plan_sigma_pole_slabs(
             k_unfold_plan=k_unfold_plan,
@@ -3403,16 +3657,6 @@ def choose_sigma_pole_slabs(
             target_slabs=target_k,
         )
 
-    if platform == "CPU":
-        return None
-
-    budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
-    ranks = max(1, int(mesh_xy.size))
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    kgrid_t = tuple(int(v) for v in kgrid)
-    nk = int(np.prod(kgrid_t))
-    _, nb, n_rmu, ns = (int(v) for v in face_shape)
-    nb_sig = nb if face_band_extent is None else int(face_band_extent)
     n_parent = int(k_unfold_plan.n_parent)
     g_tables = k_unfold_plan.unfold_load_tables()
     pair = dataclasses.replace(q_wedge, values=None, load=None, trs_rule="pair_transpose")
@@ -3421,8 +3665,95 @@ def choose_sigma_pole_slabs(
     partner = int(has_antiunitary_rows(k_unfold_plan))
     backend = kconv_backend(mesh_xy, kgrid_t)
     use_fused_w = (backend == "mathdx")
-    local_rows = max(1, n_rmu // px)
-    local_cols = max(1, n_rmu // py)
+    g_rsrc = getattr(g_tables, "rsrc", None)
+    w_rsrc = getattr(w_tables, "rsrc", None)
+    has_2d_tables = (g_rsrc is not None and w_rsrc is not None)
+
+    row_cuts_cache: list[int] | None = None
+    col_cuts_cache: list[int] | None = None
+
+    def _get_row_cuts() -> list[int]:
+        nonlocal row_cuts_cache
+        if row_cuts_cache is None:
+            rc = set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))
+            if extra_row_cuts_fn is not None:
+                rc &= set(extra_row_cuts_fn())
+            row_cuts_cache = sorted(rc)
+        return row_cuts_cache
+
+    def _get_col_cuts() -> list[int]:
+        nonlocal col_cuts_cache
+        if col_cuts_cache is None:
+            if not has_2d_tables:
+                col_cuts_cache = []
+            else:
+                cc = set(orbit_cuts(g_rsrc, py, ns)) & set(orbit_cuts(w_rsrc, py, 1))
+                if extra_col_cuts_fn is not None:
+                    cc &= set(extra_col_cuts_fn())
+                col_cuts_cache = sorted(cc)
+        return col_cuts_cache
+
+    def _row_w_extra(s_cols: int) -> int:
+        if not is_tangential_synth:
+            return 0
+        return int(math.ceil(
+            float(tangential_row_w_extra_col) * float(s_cols) + float(tangential_row_w_extra_const)
+        ))
+
+    def _row_plan_for(s_cols: int, cuts_fn):
+        if not is_tangential_synth:
+            return sigma_row_plan(
+                nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
+                n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
+                fused_w=use_fused_w, cuts=cuts_fn, nu_override=int(s_cols),
+            )
+        row_b = _sigma_row_bytes(
+            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
+            ns=ns, nu=int(s_cols), partner=partner, static=False, fused_w=use_fused_w,
+        ) + _row_w_extra(int(s_cols))
+        return plan_windows(local_rows, row_b, cuts_fn)
+
+    def _build_subtile_2d(req_r: int, req_c: int):
+        if not is_tangential_synth and extra_row_cuts_fn is None and extra_col_cuts_fn is None:
+            return plan_sigma_subtile_2d(
+                k_unfold_plan=k_unfold_plan,
+                q_wedge=q_wedge,
+                face_shape=face_shape,
+                face_band_extent=face_band_extent,
+                mesh_xy=mesh_xy,
+                kgrid=kgrid_t,
+                target_row_slabs=int(req_r),
+                target_col_slabs=int(req_c),
+                sum_layout="axis",
+                subtile_psi=True,
+                row_cuts=_get_row_cuts(),
+                col_cuts=_get_col_cuts() if has_2d_tables else None,
+            )
+        grid = build_subtile_2d_grid(
+            local_rows,
+            local_cols,
+            target_row_slabs=int(req_r),
+            target_col_slabs=int(req_c),
+            row_cuts=_get_row_cuts,
+            col_cuts=(_get_col_cuts if has_2d_tables else None),
+            row_plan_fn=_row_plan_for,
+        )
+        if grid is None:
+            return None
+        return SigmaSubTile2DPlan(
+            **{f.name: getattr(grid, f.name) for f in dataclasses.fields(SubTile2DGrid)},
+            sum_layout="axis",
+            subtile_psi=True,
+        )
+
+    if _force_subtile_2d is not None:
+        req_r, req_c = int(_force_subtile_2d[0]), int(_force_subtile_2d[1])
+        if (req_r <= 1 and req_c <= 1) or (req_r > 1 and local_rows < 2 and req_c <= 1):
+            return None
+        return _build_subtile_2d(min(local_rows, max(1, req_r)), min(local_cols, max(1, req_c)))
+
+    budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
+    ranks = max(1, int(mesh_xy.size))
 
     from ffi.fft import rocm_kbox_target
     _stores_in_kern = (
@@ -3439,11 +3770,15 @@ def choose_sigma_pole_slabs(
 
     # TRS GN/HL-PPM: Omega (8 B) + B (16 B) = 24 B/elem = 1.5*QM.
     # Non-TRS (ordered): Omega (8 B) + B (16 B) + B_odd (16 B) + B_branch (16 B) = 56 B/elem = 3.5*QM.
-    elem_bytes = (16.0 if omega_is_complex else 8.0) + (48.0 if has_odd else 16.0)
-    pole_bytes = (
-        elem_bytes * float(n_p_batch) * float(n_q_pole) * float(n_rmu) * float(n_rmu)
-        / float(ranks)
-    )
+    # Tangential synthesis: low-rank factors already live in F_bytes -> pole_bytes = 0.
+    if is_tangential_synth:
+        pole_bytes = 0.0
+    else:
+        elem_bytes = (16.0 if omega_is_complex else 8.0) + (48.0 if has_odd else 16.0)
+        pole_bytes = (
+            elem_bytes * float(n_p_batch) * float(n_q_pole) * float(n_rmu) * float(n_rmu)
+            / float(ranks)
+        )
     if live_room_bytes is not None:
         live_room = max(0.0, float(live_room_bytes))
     elif poles_on_host and budget_bytes is None:
@@ -3457,33 +3792,15 @@ def choose_sigma_pole_slabs(
         else (budget - float(F_bytes))
     )
 
-    row_cuts_cache: list[int] | None = None
-
-    def _get_row_cuts() -> list[int]:
-        nonlocal row_cuts_cache
-        if row_cuts_cache is None:
-            row_cuts_cache = sorted(
-                set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))
-            )
-        return row_cuts_cache
-
-    R_1x1, win_1x1 = sigma_row_plan(
-        nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-        n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-        fused_w=use_fused_w, cuts=_get_row_cuts,
-    )
-
-    g_rsrc = getattr(g_tables, "rsrc", None)
-    w_rsrc = getattr(w_tables, "rsrc", None)
-    has_2d_tables = (g_rsrc is not None and w_rsrc is not None)
+    R_1x1, win_1x1 = _row_plan_for(local_cols, _get_row_cuts)
 
     headroom_target = max(0.0, 0.84 * float(budget) - float(F_bytes))
     gate_1x1 = min(0.90 * max(0.0, room_before_poles), headroom_target)
 
     if has_2d_tables:
         # Stage 1: check 1x1 resident "axis" (conj_b=True on CUDA/ROCm) + full poles
-        # against the 84% headroom / 90% room pre-gate so near-budget decks try
-        # 2D sub-tiles before settling for 1x1 axis.
+        # (or tangential synthesis W work) against the 84% headroom / 90% room pre-gate
+        # so near-budget decks try 2D sub-tiles before settling for 1x1 axis.
         axis_1x1 = sigma_pass_bytes(
             nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
             n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
@@ -3491,7 +3808,15 @@ def choose_sigma_pole_slabs(
             stores_rows_in_kernel=_stores_in_kern, fused_w=use_fused_w,
             conj_on_load=True, scratch=_scratch_for(local_cols),
         )
-        need_axis_1x1 = pole_bytes + float(axis_1x1["new"])
+        if is_tangential_synth:
+            w_1x1_extra = (
+                float(R_1x1) * float(_row_w_extra(local_cols))
+                if tangential_has_row_window
+                else 32.0 * float(n_q_pole) * float(n_rmu) * float(n_rmu) / float(ranks)
+            )
+            need_axis_1x1 = w_1x1_extra + float(axis_1x1["new"])
+        else:
+            need_axis_1x1 = pole_bytes + float(axis_1x1["new"])
         if need_axis_1x1 <= gate_1x1:
             return None
 
@@ -3501,20 +3826,14 @@ def choose_sigma_pole_slabs(
             from gw.subtile_stream import select_subtile_2d_grid
 
             row_cuts = _get_row_cuts()
-            col_cuts = sorted(
-                set(orbit_cuts(g_rsrc, py, ns)) & set(orbit_cuts(w_rsrc, py, 1))
-            )
+            col_cuts = _get_col_cuts()
             row_plan_cache: dict[int, tuple[int, int]] = {}
-            pinned_poles = 0.0 if (poles_on_host or poles_can_spill) else pole_bytes
+            pinned_poles = 0.0 if (is_tangential_synth or poles_on_host or poles_can_spill) else pole_bytes
 
             def _need_est(est_sm: int, est_sn: int) -> float:
                 rp = row_plan_cache.get(est_sn)
                 if rp is None:
-                    r_e, w_e = sigma_row_plan(
-                        nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-                        n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-                        fused_w=use_fused_w, cuts=lambda: row_cuts, nu_override=est_sn,
-                    )
+                    r_e, w_e = _row_plan_for(est_sn, lambda: row_cuts)
                     rp = row_plan_cache[est_sn] = (int(r_e), len(w_e))
                 r_est, p_est = rp
                 pass_est = sigma_pass_bytes(
@@ -3525,11 +3844,15 @@ def choose_sigma_pole_slabs(
                     conj_on_load=True, local_rows_override=est_sm, nu_override=est_sn,
                     scratch=_scratch_for(est_sn),
                 )
-                poles_est = (
-                    pinned_poles
-                    + pole_bytes * (float(est_sm) / float(local_rows)) * (float(est_sn) / float(local_cols))
+                extra_est = (
+                    float(r_est) * float(_row_w_extra(est_sn))
+                    if is_tangential_synth
+                    else (
+                        pinned_poles
+                        + pole_bytes * (float(est_sm) / float(local_rows)) * (float(est_sn) / float(local_cols))
+                    )
                 )
-                return poles_est + float(pass_est["new"])
+                return extra_est + float(pass_est["new"])
 
             def _verify_act(cand) -> float:
                 pass_act = sigma_pass_bytes(
@@ -3540,13 +3863,17 @@ def choose_sigma_pole_slabs(
                     conj_on_load=True, local_rows_override=cand.S_rows, nu_override=cand.S_cols,
                     scratch=_scratch_for(cand.S_cols),
                 )
-                poles_act = (
-                    pinned_poles
-                    + pole_bytes
-                    * (float(cand.S_rows) / float(local_rows))
-                    * (float(cand.S_cols) / float(local_cols))
+                extra_act = (
+                    float(cand.R) * float(_row_w_extra(cand.S_cols))
+                    if is_tangential_synth
+                    else (
+                        pinned_poles
+                        + pole_bytes
+                        * (float(cand.S_rows) / float(local_rows))
+                        * (float(cand.S_cols) / float(local_cols))
+                    )
                 )
-                return poles_act + float(pass_act["new"])
+                return extra_act + float(pass_act["new"])
 
             chosen = select_subtile_2d_grid(
                 local_rows,
@@ -3557,20 +3884,7 @@ def choose_sigma_pole_slabs(
                 max_slabs=32,
                 max_row_slabs=len(row_cuts) + 1,
                 max_col_slabs=len(col_cuts) + 1,
-                build_fn=lambda n_mu, n_nu: plan_sigma_subtile_2d(
-                    k_unfold_plan=k_unfold_plan,
-                    q_wedge=q_wedge,
-                    face_shape=face_shape,
-                    face_band_extent=face_band_extent,
-                    mesh_xy=mesh_xy,
-                    kgrid=kgrid_t,
-                    target_row_slabs=n_mu,
-                    target_col_slabs=n_nu,
-                    sum_layout="axis",
-                    subtile_psi=True,
-                    row_cuts=row_cuts,
-                    col_cuts=col_cuts,
-                ),
+                build_fn=_build_subtile_2d,
                 verify_need_fn=_verify_act,
                 headroom_target_bytes=headroom_target,
             )
@@ -3578,6 +3892,11 @@ def choose_sigma_pole_slabs(
                 return chosen
         if need_axis_1x1 <= room_before_poles:
             return None
+
+    if is_tangential_synth:
+        # Stage 3 for tangential: no 1D host pole slabs; fall back cleanly to
+        # existing "face" + 1D row_window synthesis.
+        return None
 
     # Stage 3: Clean fallback to "face" (with 1D K row-slabs if full poles don't fit).
     price = sigma_pass_bytes(
@@ -3726,72 +4045,111 @@ def _integrate_sigma_batches(
 
         kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
         slab_plan = None
-        if scalar_subtile and not synthesis:
-            _pm = pole_meta
-            if _pm is None and host_pole_source is not None:
-                _pm = dict(
-                    n_q=int(host_pole_source.ledger["n_q"]),
-                    has_odd=(host_pole_source.B_odd is not None),
-                    omega_is_complex=bool(
-                        np.issubdtype(np.dtype(host_pole_source.Omega.dtype), np.complexfloating)
-                    ),
-                )
-            if _pm is not None or _force_pole_slabs is not None or _force_subtile_2d is not None:
-                _ranks = max(1, int(mesh_xy.size))
-                _seen_f: set[int] = set()
-                _F_bytes_tot = 0.0
-                for _a in (psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn):
-                    if _a is not None and id(_a) not in _seen_f:
-                        _seen_f.add(id(_a))
-                        _F_bytes_tot += float(int(_a.size) * int(_a.dtype.itemsize))
-                _F_bytes = _F_bytes_tot / float(_ranks)
-                _needs_pack = (
-                    not already_packed
-                    and getattr(meta, "mu_basis", None) is not None
-                    and not getattr(meta.mu_basis, "is_identity", False)
-                )
-                slab_plan = choose_sigma_pole_slabs(
-                    mesh_xy=mesh_xy,
-                    kgrid=kgrid,
-                    k_unfold_plan=k_unfold_plan,
-                    q_wedge=q_wedge,
-                    face_shape=face_kwargs["face_shape"],
-                    face_band_extent=face_kwargs.get("face_band_extent"),
-                    n_q_pole=int((_pm or {}).get("n_q", int(q_wedge.full_rows.size))),
-                    n_p_batch=min(int(n_poles), int(pole_batch_size)),
-                    has_odd=bool((_pm or {}).get("has_odd", False)),
-                    omega_is_complex=bool((_pm or {}).get("omega_is_complex", False)),
-                    F_bytes=_F_bytes,
-                    poles_on_host=bool(
-                        host_pole_source is not None
-                        and (getattr(host_pole_source, "disk_backed", False) or not _needs_pack)
-                    ),
-                    poles_can_spill=bool(host_pole_source is not None or consume_poles or owns_batches),
-                    _force_pole_slabs=_force_pole_slabs,
-                    _force_subtile_2d=_force_subtile_2d,
-                )
-                if slab_plan is not None:
-                    from gw.production_report import log_stage_row
-                    if slab_plan.is_2d_axis:
-                        log_stage_row(
-                            "layout",
-                            f"axis ({slab_plan.n_row_slabs}x{slab_plan.n_col_slabs} sub-tiles, "
-                            f"S={slab_plan.S_rows}x{slab_plan.S_cols}, R={slab_plan.R})",
-                        )
-                        log.debug(
-                            f"  Sigma 2D sub-tile axis: {slab_plan.n_row_slabs}x{slab_plan.n_col_slabs} "
-                            f"(S={slab_plan.S_rows}x{slab_plan.S_cols}, R={slab_plan.R}, W_max={slab_plan.W_max})"
-                        )
-                    else:
-                        log_stage_row(
-                            "pole staging",
-                            f"{slab_plan.n_slabs}-slab host poles "
-                            f"(S_rows={slab_plan.S_rows}, R={slab_plan.R})",
-                        )
-                        log.debug(
-                            f"  Sigma pole-store host staging: K={slab_plan.n_slabs} slabs "
-                            f"(S_rows={slab_plan.S_rows}, R={slab_plan.R}, W_max={slab_plan.W_max})"
-                        )
+        if scalar_subtile:
+            _ranks = max(1, int(mesh_xy.size))
+            _seen_f: set[int] = set()
+            _F_bytes_tot = 0.0
+            for _a in (psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn):
+                if _a is not None and id(_a) not in _seen_f:
+                    _seen_f.add(id(_a))
+                    _F_bytes_tot += float(int(_a.size) * int(_a.dtype.itemsize))
+            _F_bytes = _F_bytes_tot / float(_ranks)
+            if not synthesis:
+                _pm = pole_meta
+                if _pm is None and host_pole_source is not None:
+                    _pm = dict(
+                        n_q=int(host_pole_source.ledger["n_q"]),
+                        has_odd=(host_pole_source.B_odd is not None),
+                        omega_is_complex=bool(
+                            np.issubdtype(np.dtype(host_pole_source.Omega.dtype), np.complexfloating)
+                        ),
+                    )
+                if _pm is not None or _force_pole_slabs is not None or _force_subtile_2d is not None:
+                    _needs_pack = (
+                        not already_packed
+                        and getattr(meta, "mu_basis", None) is not None
+                        and not getattr(meta.mu_basis, "is_identity", False)
+                    )
+                    slab_plan = choose_sigma_pole_slabs(
+                        mesh_xy=mesh_xy,
+                        kgrid=kgrid,
+                        k_unfold_plan=k_unfold_plan,
+                        q_wedge=q_wedge,
+                        face_shape=face_kwargs["face_shape"],
+                        face_band_extent=face_kwargs.get("face_band_extent"),
+                        n_q_pole=int((_pm or {}).get("n_q", int(q_wedge.full_rows.size))),
+                        n_p_batch=min(int(n_poles), int(pole_batch_size)),
+                        has_odd=bool((_pm or {}).get("has_odd", False)),
+                        omega_is_complex=bool((_pm or {}).get("omega_is_complex", False)),
+                        F_bytes=_F_bytes,
+                        poles_on_host=bool(
+                            host_pole_source is not None
+                            and (getattr(host_pole_source, "disk_backed", False) or not _needs_pack)
+                        ),
+                        poles_can_spill=bool(host_pole_source is not None or consume_poles or owns_batches),
+                        _force_pole_slabs=_force_pole_slabs,
+                        _force_subtile_2d=_force_subtile_2d,
+                    )
+            else:
+                _tan_sub = getattr(w_synthesis, "_subtile_synth", None)
+                _tan_qw = getattr(w_synthesis, "q_wedge", None)
+                if _tan_sub is not None and _tan_qw is not None:
+                    _tan_res_bytes = float(sum(
+                        int(a.addressable_shards[0].data.nbytes)
+                        for a in jax.tree.leaves(w_synthesis.resident_operands())
+                    ))
+                    _b_max = max(int(p["count"]) for p in _tan_sub["panels"])
+                    _w_extra_col = max(0.0, _W_PAIR_TILES - 2.0) * 16.0 * float(_b_max)
+                    _w_extra_const = (
+                        16.0 * float(_b_max) * float(_tan_sub["width"])
+                        if _tan_sub["layout"] == "axis" else 0.0
+                    )
+                    _tan_nq = int(_tan_sub["nq"])
+                    _tan_hdr = _tan_sub["header"]
+                    slab_plan = choose_sigma_pole_slabs(
+                        mesh_xy=mesh_xy,
+                        kgrid=kgrid,
+                        k_unfold_plan=k_unfold_plan,
+                        q_wedge=_tan_qw,
+                        face_shape=face_kwargs["face_shape"],
+                        face_band_extent=face_kwargs.get("face_band_extent"),
+                        n_q_pole=_tan_nq,
+                        n_p_batch=1,
+                        has_odd=False,
+                        omega_is_complex=False,
+                        F_bytes=_F_bytes + _tan_res_bytes,
+                        is_tangential_synth=True,
+                        tangential_has_row_window=(getattr(w_synthesis, "_row_synth", None) is not None),
+                        tangential_row_w_extra_col=_w_extra_col,
+                        tangential_row_w_extra_const=_w_extra_const,
+                        extra_row_cuts_fn=lambda: _tangential_lg_cuts(
+                            meta, _tan_hdr, (0, _tan_nq), mesh_xy=mesh_xy, axis="x"),
+                        extra_col_cuts_fn=lambda: _tangential_lg_cuts(
+                            meta, _tan_hdr, (0, _tan_nq), mesh_xy=mesh_xy, axis="y"),
+                        _force_subtile_2d=_force_subtile_2d,
+                    )
+            if slab_plan is not None:
+                from gw.production_report import log_stage_row
+                if slab_plan.is_2d_axis:
+                    log_stage_row(
+                        "layout",
+                        f"axis ({slab_plan.n_row_slabs}x{slab_plan.n_col_slabs} sub-tiles, "
+                        f"S={slab_plan.S_rows}x{slab_plan.S_cols}, R={slab_plan.R})",
+                    )
+                    log.debug(
+                        f"  Sigma 2D sub-tile axis: {slab_plan.n_row_slabs}x{slab_plan.n_col_slabs} "
+                        f"(S={slab_plan.S_rows}x{slab_plan.S_cols}, R={slab_plan.R}, W_max={slab_plan.W_max})"
+                    )
+                else:
+                    log_stage_row(
+                        "pole staging",
+                        f"{slab_plan.n_slabs}-slab host poles "
+                        f"(S_rows={slab_plan.S_rows}, R={slab_plan.R})",
+                    )
+                    log.debug(
+                        f"  Sigma pole-store host staging: K={slab_plan.n_slabs} slabs "
+                        f"(S_rows={slab_plan.S_rows}, R={slab_plan.R}, W_max={slab_plan.W_max})"
+                    )
         is_subtile_2d_axis = (slab_plan is not None and slab_plan.is_2d_axis)
         if subtile_faces is not None and not is_subtile_2d_axis:
             # Overlap Green operand placement XLA compile with sweep/window setup.
@@ -3808,6 +4166,9 @@ def _integrate_sigma_batches(
                     defer_finish=defer_finish,
                     pole_slab_spec=(None if slab_plan is None else slab_plan.spec),
                     **face_kwargs)
+            if is_subtile_2d_axis:
+                return _build_scalar_subtile_2d_synthesis_tau(
+                    spec, w_synthesis, prepared, slab_plan, meta, mesh_xy)
             return _build_scalar_synthesis_tau(spec, w_synthesis, prepared, sum_layout, meta, mesh_xy)
 
         tau_kernel = (
@@ -3843,6 +4204,8 @@ def _integrate_sigma_batches(
             # A synthesis finishes W inside each τ node: its q/K panels are
             # storage work, never additional state-pole product windows.
             total_tau = sum(len(np.asarray(row.window.nodes.t)) for row in plan)
+            if slab_plan is not None:
+                total_tau *= int(slab_plan.n_slabs)
         else:
             for _lo in range(0, int(n_poles), batch_size):
                 _batch = tuple(range(_lo, min(_lo + batch_size, int(n_poles))))
@@ -3872,7 +4235,7 @@ def _integrate_sigma_batches(
     def _run_batch_windows(lo, width, Omega_cur, B_cur, B_odd_cur,
                            slab_win_dev=None, slab_idx: int | None = None,
                            col_spec_dev=None, prepared_override=None,
-                           prepped_windows=None):
+                           prepped_windows=None, factors_override=None):
         nonlocal psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn, subtile_faces
         nonlocal tau_kernel, window_index, sweep_started, n_sweeps, n_tau, max_b, max_d
         if B_odd_cur is not None:
@@ -3881,10 +4244,15 @@ def _integrate_sigma_batches(
             if odd_residue_off:
                 B_odd_cur = jnp.zeros_like(B_odd_cur)
         batch = tuple(range(int(lo), int(lo) + int(width)))
-        iter_items = (
-            prepped_windows if (prepped_windows is not None and not synthesis)
-            else [(r, None, None, None, None, None, None, None, None, None, None) for r in plan]
-        )
+        if prepped_windows is not None and not synthesis:
+            iter_items = prepped_windows
+        elif prepped_windows is not None and synthesis:
+            iter_items = [
+                (r, None, None, None, None, None, None, ea_h, sel_h, None, None)
+                for (r, ea_h, sel_h) in prepped_windows
+            ]
+        else:
+            iter_items = [(r, None, None, None, None, None, None, None, None, None, None) for r in plan]
         for (row, p_idx_h, bnds_h, ph_r_h, act_h, er_a_h, er_b_h,
              ea_h, sel_h, t_nodes_h, alpha_nodes_h) in iter_items:
             if p_idx_h is None:
@@ -3921,7 +4289,9 @@ def _integrate_sigma_batches(
                     active_count = device_put_process_local_cached(active_count, small)
                     e_ref_a = device_put_process_local_cached(np.float64(win.E_ref_A), small)
                     e_ref_b = device_put_process_local_cached(np.float64(win.E_ref_B), small)
-                if p_idx_h is None:
+                if ea_h is not None:
+                    E_A_call, selector = ea_h, sel_h
+                elif p_idx_h is None:
                     interval = win.E_min is not None or win.E_max is not None
                     # Place only the current window's parent support. The host
                     # plan shares branch support and retains no dense mask per
@@ -3967,7 +4337,11 @@ def _integrate_sigma_batches(
                     if synthesis:
                         return kernel.window_arguments(
                             xn, xr, E_A_call, selector, e_ref_a, e_ref_b, space,
-                            operands.get("intervals"))
+                            operands.get("intervals"),
+                            right=(yr, yn),
+                            factors_override=factors_override,
+                            slab_windows=slab_win_dev,
+                            col_spec=col_spec_dev)
                     base_args = (xn, yr, xr, yn, E_A_call, selector, B_branch, _Omega,
                                  pole_indices, bounds, phase_real, e_ref_a, e_ref_b, g_load)
                     if slab_win_dev is None:
@@ -4012,7 +4386,7 @@ def _integrate_sigma_batches(
                         chosen_layout, prepared, tau_kernel = prepare_green_operands(
                             subtile_faces, mesh_xy, build, label="Sigma",
                             receipt_stage=None if synthesis else "sigma.tau_sweep",
-                            materialize_left_face=bool(synthesis))
+                            materialize_left_face=False)
                         psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = prepared
                         if synthesis:
                             tau_kernel._right = (psi_coh_yr, psi_proj_yn)
@@ -4062,9 +4436,7 @@ def _integrate_sigma_batches(
                     if synthesis:
                         programs = _unique_synthesis_branches(
                             tau_kernel, plan, row.space,
-                            lambda sp: tau_kernel.window_arguments(
-                                psi_coh_xn, psi_proj_xr, E_A_call, selector,
-                                e_ref_a, e_ref_b, sp, operands.get("intervals")))
+                            lambda sp: arguments(tau_kernel, prepared, sp))
                         compiled_all = _compile_synthesis_with_overlap(
                             tau_kernel,
                             lambda ov, _cw=compile_window: [_cw(k, a, ov) for k, a in programs])
@@ -4119,6 +4491,7 @@ def _integrate_sigma_batches(
                                    Omega_full=None, B_full=None, B_odd_full=None,
                                    consume_last: bool = False):
         """Execute Col-Outer ``c`` / Row-Inner ``b`` 2D ``(μ_b, ν_c)`` sub-tile ``"axis"``."""
+        nonlocal window_index
         from gw.subtile_stream import gather_col_slab_program, gather_row_slab_program
 
         _, _, _, _ns = (int(v) for v in face_kwargs["face_shape"])
@@ -4173,8 +4546,26 @@ def _integrate_sigma_batches(
                     mesh_xy, slab_plan.S_rows, _ns, has_proj=True,
                     proj_nb=None, input_layout=_in_layout, proj_sharding_kind=_p_kind_r)
 
-            batch = tuple(range(int(lo), int(lo) + int(width)))
-            prepped_wins = _prepare_batch_window_meta(plan, batch, k_unfold_plan, small)
+            if synthesis:
+                prepped_wins = _prepare_synth_window_meta(plan, k_unfold_plan, small)
+                _tan_sub = w_synthesis._subtile_synth
+                _tan_chunked = bool(_tan_sub["chunked"])
+                _tan_y_spec = (
+                    P(None, *_tan_sub["factor_specs"][1])
+                    if _tan_chunked else _tan_sub["factor_specs"][1]
+                )
+                _tan_y_axis = 2 if _tan_chunked else 1
+                _full_factors = w_synthesis.resident_operands()[0]
+                _col_factor_slicer = (
+                    None if slab_plan.n_col_slabs == 1
+                    else _slice_tangential_col_factor_program(
+                        mesh_xy, slab_plan.S_cols, _tan_y_spec, _tan_y_axis)
+                )
+            else:
+                batch = tuple(range(int(lo), int(lo) + int(width)))
+                prepped_wins = _prepare_batch_window_meta(plan, batch, k_unfold_plan, small)
+                _full_factors = None
+                _col_factor_slicer = None
             if not prepped_wins:
                 return
 
@@ -4199,9 +4590,19 @@ def _integrate_sigma_batches(
                             psi_right_c, proj_right_c = col_gather(psi_coh_yr, proj_yn_src, cs_d, clo_d, chi_d)
                     col_spec_dev = (
                         device_put_process_local(np.asarray([cs, clo, chi], dtype=np.int32), small)
-                        if slab_plan.n_col_slabs > 1 else None
+                        if (synthesis or slab_plan.n_col_slabs > 1) else None
                     )
+                    factors_c = None
                     try:
+                        if synthesis:
+                            if _col_factor_slicer is None:
+                                factors_c = _full_factors
+                            else:
+                                with timing.section("tau.subtile_col_factor"):
+                                    factors_c = tuple(
+                                        (bx, _col_factor_slicer(by, cs_d))
+                                        for bx, by in _full_factors
+                                    )
                         for b_idx in range(slab_plan.n_row_slabs):
                             slab_idx = c_idx * slab_plan.n_row_slabs + b_idx
                             is_last_tile = bool(
@@ -4216,33 +4617,47 @@ def _integrate_sigma_batches(
                                     psi_left_b, proj_left_b = row_gather(psi_coh_xn, rs_d)
                                 else:
                                     psi_left_b, proj_left_b = row_gather(psi_coh_xn, proj_xr_src, rs_d)
-                            Omega_bc = B_bc = B_odd_bc = None
+                            Omega_bc = B_bc = B_odd_bc = slab_win_dev = None
                             try:
-                                with timing.section("tau.pole_slab_h2d"):
-                                    if pole_source is not None:
-                                        if getattr(pole_source, "disk_backed", False):
-                                            Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
-                                                rs, slab_plan.S_rows, cs, slab_plan.S_cols,
-                                                include_odd=True, consume=is_last_tile,
-                                                pole_slice=slice(int(lo), int(lo) + int(width)))
+                                if synthesis:
+                                    slab_win_dev = device_put_process_local(
+                                        slab_plan.row_windows[b_idx], small)
+                                    window_index = 0
+                                    _counter_box[0] = accumulator.window_counter()
+                                    _run_batch_windows(
+                                        0, 0, None, None, None,
+                                        slab_win_dev=slab_win_dev, slab_idx=slab_idx,
+                                        col_spec_dev=col_spec_dev,
+                                        prepared_override=(psi_left_b, psi_right_c, proj_left_b, proj_right_c),
+                                        prepped_windows=prepped_wins,
+                                        factors_override=factors_c)
+                                else:
+                                    with timing.section("tau.pole_slab_h2d"):
+                                        if pole_source is not None:
+                                            if getattr(pole_source, "disk_backed", False):
+                                                Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
+                                                    rs, slab_plan.S_rows, cs, slab_plan.S_cols,
+                                                    include_odd=True, consume=is_last_tile,
+                                                    pole_slice=slice(int(lo), int(lo) + int(width)))
+                                            else:
+                                                Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
+                                                    rs, slab_plan.S_rows, cs, slab_plan.S_cols,
+                                                    include_odd=True, consume=is_last_tile)
                                         else:
-                                            Omega_bc, B_bc, B_odd_bc = pole_source.read_subtile_2d(
-                                                rs, slab_plan.S_rows, cs, slab_plan.S_cols,
-                                                include_odd=True, consume=is_last_tile)
-                                    else:
-                                        Omega_bc = _slice_pole_4d_subtile(
-                                            Omega_full, rs, slab_plan.S_rows, cs, slab_plan.S_cols, mesh_xy)
-                                        B_bc = _slice_pole_4d_subtile(
-                                            B_full, rs, slab_plan.S_rows, cs, slab_plan.S_cols, mesh_xy)
-                                        B_odd_bc = _slice_pole_4d_subtile(
-                                            B_odd_full, rs, slab_plan.S_rows, cs, slab_plan.S_cols, mesh_xy)
-                                    slab_win_dev = device_put_process_local(slab_plan.row_windows[b_idx], small)
-                                _run_batch_windows(
-                                    lo, width, Omega_bc, B_bc, B_odd_bc,
-                                    slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                                    col_spec_dev=col_spec_dev,
-                                    prepared_override=(psi_left_b, psi_right_c, proj_left_b, proj_right_c),
-                                    prepped_windows=prepped_wins)
+                                            Omega_bc = _slice_pole_4d_subtile(
+                                                Omega_full, rs, slab_plan.S_rows, cs, slab_plan.S_cols, mesh_xy)
+                                            B_bc = _slice_pole_4d_subtile(
+                                                B_full, rs, slab_plan.S_rows, cs, slab_plan.S_cols, mesh_xy)
+                                            B_odd_bc = _slice_pole_4d_subtile(
+                                                B_odd_full, rs, slab_plan.S_rows, cs, slab_plan.S_cols, mesh_xy)
+                                        slab_win_dev = device_put_process_local(
+                                            slab_plan.row_windows[b_idx], small)
+                                    _run_batch_windows(
+                                        lo, width, Omega_bc, B_bc, B_odd_bc,
+                                        slab_win_dev=slab_win_dev, slab_idx=slab_idx,
+                                        col_spec_dev=col_spec_dev,
+                                        prepared_override=(psi_left_b, psi_right_c, proj_left_b, proj_right_c),
+                                        prepped_windows=prepped_wins)
                             finally:
                                 for _arr in (psi_left_b, proj_left_b):
                                     if isinstance(_arr, jax.Array) and not _arr.is_deleted():
@@ -4257,10 +4672,15 @@ def _integrate_sigma_batches(
                                         _arr.delete()
                             del psi_left_b, proj_left_b, Omega_bc, B_bc, B_odd_bc, slab_win_dev
                     finally:
+                        if synthesis and factors_c is not None and factors_c is not _full_factors:
+                            for (_bx_c, _by_c), (_bx_o, _by_o) in zip(factors_c, _full_factors):
+                                if (isinstance(_by_c, jax.Array) and _by_c is not _by_o
+                                        and not _by_c.is_deleted()):
+                                    _by_c.delete()
                         for _arr in (psi_right_c, proj_right_c):
                             if isinstance(_arr, jax.Array) and not _arr.is_deleted():
                                 _arr.delete()
-                    del psi_right_c, proj_right_c, col_spec_dev
+                    del psi_right_c, proj_right_c, col_spec_dev, factors_c
                     gc.collect()
             except BaseException:
                 for acc, started in zip(_all_accs, _started_amort):
@@ -4441,7 +4861,9 @@ def _integrate_sigma_batches(
                 Omega, B, B_odd = _pack_pole_fields(
                     meta.mu_basis, Omega, B, B_odd, consume=consume_poles)
             width = 0 if synthesis else int(Omega.shape[0])
-            if not synthesis and slab_plan is not None and is_subtile_2d_axis:
+            if synthesis and slab_plan is not None and is_subtile_2d_axis:
+                _run_subtile_2d_axis_batch(0, 0)
+            elif not synthesis and slab_plan is not None and is_subtile_2d_axis:
                 _del_spilled = bool(consume_poles or owns_batches)
                 if _del_spilled:
                     with timing.section("tau.pole_slab_spill"):
@@ -6174,6 +6596,7 @@ def compute_sigma_c_mpa_omega_grid(
         )
         _pre_subtile_faces = None
         if ((tangential or not host_staged)
+                and _force_subtile_2d is None
                 and tau_kernel_factory is None and sector_context is None
                 and getattr(wfns, "green_parent", None) is not None):
             from gw.subtile_stream import _compiled_green_placement
@@ -6289,7 +6712,6 @@ def compute_sigma_c_mpa_omega_grid(
                         from gw.subtile_stream import (
                             _compiled_green_placement,
                             _with_borrowed_green_faces,
-                            is_psi_nmu_sharding,
                         )
                         from gw.ppm_accumulators import _device_window_runner
                         from lxkit import device_vendor, memory
@@ -6303,12 +6725,15 @@ def compute_sigma_c_mpa_omega_grid(
                             scalar_subtile=True, tau_capacity=geometry.get("sc_tau_capacity"))
                         if spec.tau_capacity <= 0:
                             return
+                        is_gpu = device_vendor(mesh_xy.devices.flat[0]) in ("cuda", "rocm")
                         placement = _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces)
                         sum_layout = ("axis" if -agreed_chunk(-compiled_new_bytes(placement))
                                       <= memory.room(bucketed=False) else "face")
-                        _mat_left = bool(
-                            sum_layout == "face" and is_psi_nmu_sharding(_pre_subtile_faces[0])
-                        )
+                        if is_gpu and sum_layout != "axis":
+                            # Tight GPU runs enter 2D sub-tile "axis" inside _integrate_sigma_batches;
+                            # skip speculative 1D "face" compile-ahead.
+                            return
+                        _mat_left = False
                         if sum_layout != "axis":
                             placement = _compiled_green_placement(
                                 mesh_xy, sum_layout, _pre_subtile_faces,
@@ -6332,7 +6757,6 @@ def compute_sigma_c_mpa_omega_grid(
 
                         S = jax.ShapeDtypeStruct
                         out_sh, rep_sh = spec.output_sharding, spec.rep_sharding
-                        is_gpu = device_vendor(mesh_xy.devices.flat[0]) in ("cuda", "rocm")
                         abs_s = lambda sh, dt=jnp.complex128, s=rep_sh: S(
                             sh, dt, sharding=_default_format(len(sh), s))
                         if request is None and not spec.bracketed:
@@ -6416,7 +6840,9 @@ def compute_sigma_c_mpa_omega_grid(
                         tau_capacity=geometry.get("sc_tau_capacity"), omega_grid_ry=grid_ry,
                         keep_branches=keep_branches, print_fn=print_fn,
                         sector_label=(sector_context.get("sector_label")
-                                      if isinstance(sector_context, dict) else None))
+                                      if isinstance(sector_context, dict) else None),
+                        _force_pole_slabs=_force_pole_slabs,
+                        _force_subtile_2d=_force_subtile_2d)
                 except BaseException:
                     if owned:
                         synthesis.close()

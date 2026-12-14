@@ -107,6 +107,7 @@ class Deck:
     persist_w0: bool = True
     write_zeta_file: bool = True
     ng_zeta: int | None = None
+    screening_diagrams: str = "w_rpa"
 
 
 def _pad(n: int, p: int) -> int:
@@ -310,9 +311,14 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
         px = max(1, _mesh_shape(P, mesh_shape)[0])
         tile_1q = C16 * (3.0 / P + 4.0 / px) * u["mu"] * g_tile
         loop_peak = float(u["F"] + 2.0 * u["M"] + tile_1q)
+        _cm = str(d.compute_mode or "").strip().lower()
+        _diag = str(getattr(d, "screening_diagrams", "w_rpa") or "w_rpa").strip().lower()
         stays_on_host = (
             bool(return_host_spill) if return_host_spill is not None
-            else str(d.compute_mode or "").strip().lower() in ("gn_ppm", "hl_ppm", "cohsex", "x_only")
+            else (
+                _cm in ("gn_ppm", "hl_ppm", "cohsex", "x_only")
+                or (_cm in ("tangential", "full_tangential") and _diag == "w_rpa")
+            )
         )
         if stays_on_host:
             return loop_peak, True
@@ -377,9 +383,12 @@ def sigma_subtile_2d_route(
     mesh_shape: tuple[int, int] | None = None,
     static: bool = False,
     nb_override: int | None = None,
+    row_w_extra_col: float = 0.0,
+    row_w_extra_const: float = 0.0,
 ) -> dict | None:
     """Analytical 2D ``(N_mu, N_nu)`` sub-tile ``"axis"`` Sigma route mirroring ``choose_sigma_pole_slabs``."""
-    from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
+    from gw.ppm_tau_kernel import _sigma_row_bytes, sigma_pass_bytes, sigma_row_plan
+    from gw.subtile_stream import plan_windows, select_subtile_2d_grid
     from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
 
     plat_u = str(platform or "CUDA").strip().upper()
@@ -412,6 +421,14 @@ def sigma_subtile_2d_route(
     )
     g = max(1, -(-mu_loc // 256))
     cuts_fn = lambda: range(g, mu_loc, g)
+    has_w_extra = (float(row_w_extra_col) > 0.0 or float(row_w_extra_const) > 0.0)
+
+    def _w_extra_for(nu_val: int) -> int:
+        if not has_w_extra:
+            return 0
+        return int(math.ceil(
+            float(row_w_extra_col) * float(nu_val) + float(row_w_extra_const)
+        ))
 
     def _scratch_for(nu_val: int):
         if fused_w:
@@ -422,15 +439,22 @@ def sigma_subtile_2d_route(
                 d.kgrid, d.ns, int(rows) * int(nu_val), optin=0, fused_w=False)
         return lambda _rows: 0
 
-    from gw.subtile_stream import select_subtile_2d_grid
-
     row_plan_cache: dict[int, tuple[int, int]] = {}
     est_cache: dict[tuple[int, int], tuple[int, float, float]] = {}
 
     def _need_sig_sub(s_mu: int, s_nu: int) -> float:
         rp = row_plan_cache.get(s_nu)
+        w_extra = _w_extra_for(s_nu)
         if rp is None:
-            r_e, w_e = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w, nu_override=s_nu)
+            if has_w_extra:
+                row_b = _sigma_row_bytes(
+                    nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=_pad(d.nb_qp, P),
+                    ns=d.ns, nu=int(s_nu), partner=int(d.trs and not static), static=bool(static),
+                    fused_w=fused_w,
+                ) + w_extra
+                r_e, w_e = plan_windows(mu_loc, row_b, cuts_fn)
+            else:
+                r_e, w_e = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w, nu_override=s_nu)
             rp = row_plan_cache[s_nu] = (int(r_e), len(w_e))
         r_est, p_est = rp
         pass_est = sigma_pass_bytes(
@@ -441,7 +465,7 @@ def sigma_subtile_2d_route(
             scratch=_scratch_for(s_nu),
         )
         poles_sub = float(pole_store) * (float(s_mu) / float(mu_loc)) * (float(s_nu) / float(nu_loc))
-        pass_new = float(pass_est["new"])
+        pass_new = float(pass_est["new"]) + float(r_est) * float(w_extra)
         est_cache[(s_mu, s_nu)] = (r_est, poles_sub, pass_new)
         return poles_sub + pass_new
 
@@ -532,14 +556,16 @@ class _quiet:
         self._w.__exit__(*exc)
 
 
-def _tangential_route(d: Deck, P: int, *, budget: float) -> dict:
+def _tangential_route(d: Deck, P: int, *, budget: float,
+                      mesh_shape: tuple[int, int] | None = None) -> dict:
     """The tangential Sigma call's factor layout and synthesis panel (mpa.sigma's own route)."""
     from types import SimpleNamespace
+    from file_io.tangential_store import face_width
     from gw.mpa.sigma import (_tangential_panel_cost, _tangential_resident_bytes,
                               tangential_panel_route, tangential_row_window)
     from runtime.padding import combined_divisor
-    px, py = _mesh(P)
-    mu = _pad(d.nmu, P)
+    px, py = _mesh_shape(P, mesh_shape)
+    mu = _units(d, P, mesh_shape=mesh_shape)["mu"]
     meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=mu))
     header = {"n_q_irr": d.nq, "Kmax": d.n_pole}
     mesh = SimpleNamespace(shape={"x": px, "y": py}, size=P, axis_names=("x", "y"))
@@ -554,7 +580,8 @@ def _tangential_route(d: Deck, P: int, *, budget: float) -> dict:
                                           budget=budget, unit=unit, prefer_axis=route == "auto",
                                           row_window=row_win)
     b, c = (1, combined_divisor(px, py)) if best is None else best[2:]
-    return dict(layout=layout, b=b, c=c, row_window=row_win,
+    width = face_width(mesh, d.n_pole, (0, c) if c < d.n_pole else None)
+    return dict(layout=layout, b=b, c=c, width=int(width), row_window=row_win,
                 resident=_tangential_resident_bytes(meta, header, mesh_xy=mesh, layout=layout),
                 workspace=_tangential_panel_cost(meta, header, b, c, mesh_xy=mesh,
                                                  layout=layout,
