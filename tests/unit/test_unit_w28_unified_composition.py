@@ -336,7 +336,8 @@ def test_w28_unified_1x_psi_disk_v_disk_poles_w0lr_fast_persist_p4(monkeypatch, 
             assert ppm_uni.disk_pole_store is not None
             assert ppm_uni.B_q is None and ppm_uni.Omega_q is None
             scratch_poles_path = ppm_uni.disk_pole_store.path
-            assert os.path.exists(scratch_poles_path)
+            assert ppm_uni.disk_pole_store._posix_fd is not None and ppm_uni.disk_pole_store.unlinked
+            assert not os.path.exists(scratch_poles_path)
 
             # 3) Fast rank-0 persist_w0_and_head with ZERO SlabIO opens (writes W0_lr + head + route)
             slab_opens: list = []
@@ -1008,10 +1009,10 @@ def test_w28_audit_p1_1_disk_pole_source_multipole_needs_pack(monkeypatch, tmp_p
                     sig_disk = compute_sigma_c_mpa_omega_grid(
                         wfns_1x, disk_src, meta, mesh, consume_source=False, **common_kw, **mode_kw,
                     )
-                # Temporary packed DiskPoleSource scratch file MUST already be unlinked (only src_path remains!)
+                # Both original and temporary packed DiskPoleSource unlink on open (zero orphans!).
                 remaining_pre_rel = [p.name for p in scratch_dir.iterdir()]
-                assert remaining_pre_rel == [os.path.basename(src_path)], (
-                    f"Packed DiskPoleSource scratch leaked before source release: {remaining_pre_rel}"
+                assert remaining_pre_rel == [], (
+                    f"DiskPoleSource scratch directory entry leaked while open: {remaining_pre_rel}"
                 )
             finally:
                 disk_src.release()

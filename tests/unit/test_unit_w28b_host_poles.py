@@ -127,7 +127,7 @@ def test_w28b_1_disk_pole_source_ppm_bit_exact_parity_and_cleanup(
         d_q = coll.device_put_process_local(b_odd[0, q : q + 1], sh3) if ordered else None
         store.write_1q(q, o_q, b_q, g_q, d_q, delete=True)
     store.finish_writes()
-    assert os.path.exists(scratch_path)
+    assert store._posix_fd is not None and store.unlinked and not os.path.exists(store.path)
 
     # Verify count_invalid() matches numpy exactly.
     n_tot_q, inv_q = store.count_invalid()
@@ -258,7 +258,7 @@ def test_w28b_1b_disk_pole_source_multipole_mpa_and_dvs_guard(tmp_path, monkeypa
         consume=False,
     )
     scratch_path = disk_src.path
-    assert os.path.exists(scratch_path)
+    assert disk_src._store._posix_fd is not None and disk_src._store.unlinked and not os.path.exists(scratch_path)
     try:
         with disk_src:
             for ps in (slice(0, 1), slice(1, 2), slice(0, 2)):
@@ -511,7 +511,7 @@ def test_w28b_3_end_to_end_screening_to_sigma_c_bit_exact_parity(
                 assert ppm.B_q is None and ppm.Omega_q is None and ppm.valid_mask_q is None
                 assert ppm.disk_pole_store is not None
                 scratch_path = ppm.disk_pole_store.path
-                assert os.path.exists(scratch_path)
+                assert ppm.disk_pole_store._posix_fd is not None and ppm.disk_pole_store.unlinked and not os.path.exists(scratch_path)
             else:
                 assert ppm.disk_pole_store is None
                 assert coll.is_host_spill(ppm.B_q) and coll.is_host_spill(ppm.Omega_q)

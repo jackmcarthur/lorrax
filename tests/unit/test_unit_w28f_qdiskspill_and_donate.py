@@ -943,13 +943,12 @@ def test_w28f_audit_p0_2_slab_prefetcher_tail_tile_shape_change(tmp_path):
 
 
 def test_w28f_audit_p1_1_disk_pole_store_non_posix_release_and_open_write(tmp_path, monkeypatch):
-    """P1-1: non-POSIX DiskPoleStore.release() never raises sentinel error, and
+    """P1-1: uncommitted DiskPoleStore.release() never raises sentinel error, and
     open_write() re-raises the real exception without masking it."""
     from gw.mpa.poles import DiskPoleStore
-    from file_io.slab_io import SlabIO
 
     mesh = _mesh4((2, 2))
-    path = tmp_path / "poles_nonposix.h5"
+    path = tmp_path / "poles_rank_local.bin"
     store = DiskPoleStore(
         str(path),
         n_p=1,
@@ -963,13 +962,14 @@ def test_w28f_audit_p1_1_disk_pole_store_non_posix_release_and_open_write(tmp_pa
         use_posix=False,
     )
     store.open_write()
-    assert not store.posix_write_active
-    # Must NOT raise RuntimeError("DiskPoleStore.release") during uncommitted teardown!
+    assert store.posix_write_active
+    assert store.unlinked and not os.path.exists(store.path)
+    # Must NOT raise during uncommitted teardown!
     store.release(unlink=True)
-    assert not path.exists()
+    assert store._posix_fd is None and not os.path.exists(store.path)
 
     # open_write() failure must propagate the original ValueError, never masked by close().
-    path2 = tmp_path / "poles_fail.h5"
+    path2 = tmp_path / "poles_fail.bin"
     store2 = DiskPoleStore(
         str(path2),
         n_p=1,
@@ -983,8 +983,8 @@ def test_w28f_audit_p1_1_disk_pole_store_non_posix_release_and_open_write(tmp_pa
         use_posix=False,
     )
     monkeypatch.setattr(
-        SlabIO,
-        "create_dataset",
+        store2._scratch,
+        "ensure_open",
         lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("real_create_boom")),
     )
     with pytest.raises(ValueError, match="real_create_boom"):
