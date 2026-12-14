@@ -76,6 +76,7 @@ tile comes back.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 import numpy as np
 
@@ -1271,10 +1272,17 @@ def little_group_covariance_residual(
         devs = packed_arr[1:1 + n_pairs]
         worst_abs, worst_parent, worst_sym = -1.0, -1, -1
         for (p, s), dev in zip(pairs, devs.tolist()):
-            if dev > worst_abs:
+            if math.isnan(dev) or dev > worst_abs:
                 worst_abs, worst_parent, worst_sym = dev, p, s
+                if math.isnan(dev):
+                    break
+        max_rel = (
+            float("nan")
+            if math.isnan(scale) or math.isnan(worst_abs)
+            else ((worst_abs / scale) if scale > 0.0 else worst_abs)
+        )
         return {
-            "max_rel": (worst_abs / scale) if scale > 0.0 else worst_abs,
+            "max_rel": max_rel,
             "max_abs": worst_abs,
             "scale": scale,
             "worst_parent": int(worst_parent),

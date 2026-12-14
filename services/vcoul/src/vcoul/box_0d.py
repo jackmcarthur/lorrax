@@ -100,6 +100,7 @@ class Box0D:
         method=None,
         qmc_reps=None,
         analytic_sphere=False,  # ignored (box head is finite; no mini-BZ avg)
+        extra_chi=None,     # ignored (no metallic long-wave limit in 0D)
     ):
         """Box: V(q=0, G=0) is finite from the WS-truncated FFT.
 
@@ -110,7 +111,7 @@ class Box0D:
         ``kgrid`` is accepted and ignored so the three kernels share one
         call shape; a box has one k-point by construction.
         """
-        del S_cart, epshead, static_kappa2, nsamples, method, qmc_reps, kgrid
+        del S_cart, epshead, static_kappa2, nsamples, method, qmc_reps, kgrid, extra_chi
         if geometry.bdot is None or geometry.fft_grid is None:
             raise ValueError(
                 "Box0D.q0_average needs a CoulombGeometry carrying bdot and "

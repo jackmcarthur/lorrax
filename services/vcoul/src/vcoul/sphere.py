@@ -51,7 +51,22 @@ def fft_box_miller(fft_grid):
     return G_frac, G_int
 
 
-def bare_coulomb_sphere_mask(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry):
+_Q_CHUNK_SIZE = 16
+
+
+def _chunk_sphere_mask(q_cart_chunk, G_cart, cutoff: float) -> np.ndarray:
+    """Evaluate ``|q + G|^2 <= cutoff`` for one q-chunk using precomputed Cartesian vectors."""
+    qG_cart = q_cart_chunk[:, None, :] + G_cart[None, :, :]
+    qG_norm2 = (
+        qG_cart[..., 0] * qG_cart[..., 0]
+        + qG_cart[..., 1] * qG_cart[..., 1]
+        + qG_cart[..., 2] * qG_cart[..., 2]
+    )
+    return qG_norm2 <= cutoff
+
+
+def bare_coulomb_sphere_mask(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry,
+                             *, q_chunk_size: int = _Q_CHUNK_SIZE):
     """``(mask, G_int)`` — the predicate, evaluated for every (q, G).
 
     Parameters
@@ -79,16 +94,24 @@ def bare_coulomb_sphere_mask(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry):
     q_irr_frac = np.asarray(q_irr_frac, dtype=np.float64).reshape(-1, 3)
     G_frac, G_int = fft_box_miller(fft_grid)
 
-    # Per-q |q + G|² in Cartesian.  Broadcast over the n_rtot G's.
-    # qG_cart[q, r, :] = (q + G[r]) @ bvec_f
-    qG_frac = q_irr_frac[:, None, :] + G_frac[None, :, :]      # (n_q, n_rtot, 3)
-    qG_cart = qG_frac @ bvec_f                                  # (n_q, n_rtot, 3)
-    qG_norm2 = np.sum(qG_cart * qG_cart, axis=-1)               # (n_q, n_rtot)
-    mask = qG_norm2 <= float(vcoul_cutoff_ry)                   # (n_q, n_rtot)
+    n_q = int(q_irr_frac.shape[0])
+    n_rtot = int(G_frac.shape[0])
+    mask = np.empty((n_q, n_rtot), dtype=bool)
+    if n_q == 0:
+        return mask, G_int
+
+    chunk = max(1, int(q_chunk_size))
+    cutoff = float(vcoul_cutoff_ry)
+    G_cart = G_frac @ bvec_f                                    # (n_rtot, 3)
+    q_cart = q_irr_frac @ bvec_f                                # (n_q, 3)
+    for q0 in range(0, n_q, chunk):
+        q1 = min(q0 + chunk, n_q)
+        mask[q0:q1] = _chunk_sphere_mask(q_cart[q0:q1], G_cart, cutoff)
     return mask, G_int
 
 
-def bare_coulomb_sphere_indices(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry):
+def bare_coulomb_sphere_indices(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry,
+                                *, q_chunk_size: int = _Q_CHUNK_SIZE):
     """Per-q sphere ENUMERATION: ascending flat-FFT indices, plus sizes.
 
     Returns a dict with
@@ -113,21 +136,43 @@ def bare_coulomb_sphere_indices(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry):
     (≥ ecutwfc ≫ |q_max|²).  A q where it is not means the cutoff is
     wrong, and every consumer downstream assumes ``idx[0] == 0``.
     """
-    mask, G_int = bare_coulomb_sphere_mask(
-        fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry)
-    n_q_ibz = int(mask.shape[0])
+    bvec_f = np.asarray(bvec, dtype=np.float64)
+    q_irr_frac = np.asarray(q_irr_frac, dtype=np.float64).reshape(-1, 3)
+    G_frac, G_int = fft_box_miller(fft_grid)
+    n_q_ibz = int(q_irr_frac.shape[0])
+    if n_q_ibz == 0:
+        return {
+            "G_int": G_int,
+            "idx_per_q": [],
+            "ngk_per_q": np.empty((0,), dtype=np.int32),
+            "ngkmax": 0,
+        }
 
-    if not bool(np.all(mask[:, 0])):
-        bad = np.nonzero(~mask[:, 0])[0]
+    chunk = max(1, int(q_chunk_size))
+    cutoff = float(vcoul_cutoff_ry)
+    G_cart = G_frac @ bvec_f
+    q_cart = q_irr_frac @ bvec_f
+
+    ngk_per_q = np.empty((n_q_ibz,), dtype=np.int32)
+    idx_per_q: list[np.ndarray] = []
+    bad_rows: list[int] = []
+    for q0 in range(0, n_q_ibz, chunk):
+        q1 = min(q0 + chunk, n_q_ibz)
+        chunk_mask = _chunk_sphere_mask(q_cart[q0:q1], G_cart, cutoff)
+        if not bool(np.all(chunk_mask[:, 0])):
+            bad_rows.extend((q0 + np.nonzero(~chunk_mask[:, 0])[0]).tolist())
+        if not bad_rows:
+            ngk_per_q[q0:q1] = chunk_mask.sum(axis=1).astype(np.int32)
+            for local_q in range(q1 - q0):
+                idx_per_q.append(np.nonzero(chunk_mask[local_q])[0].astype(np.int32))
+
+    if bad_rows:
         raise RuntimeError(
             f"bare_coulomb_sphere_indices: G=(0,0,0) not in "
-            f"the per-q sphere at q-rows {bad.tolist()}.  Check "
+            f"the per-q sphere at q-rows {bad_rows}.  Check "
             f"vcoul_cutoff_ry ({vcoul_cutoff_ry} Ry) vs |q_max|².")
 
-    ngk_per_q = mask.sum(axis=1).astype(np.int32)               # (n_q,)
     ngkmax = int(ngk_per_q.max())
-    idx_per_q = [np.nonzero(mask[q])[0].astype(np.int32)
-                 for q in range(n_q_ibz)]
     return {
         "G_int": G_int,
         "idx_per_q": idx_per_q,

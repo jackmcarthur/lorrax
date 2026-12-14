@@ -377,9 +377,19 @@ def local_batch(kernel, mesh, *, resident=(), out_layout="face", nbatch=None):
             for i, a in enumerate(operands))
         in_specs = tuple(_batch_spec(a.ndim) if i in resident else face
                          for i, a in enumerate(inputs))
+        local_avals = tuple(
+            jax.ShapeDtypeStruct(
+                (int(a.shape[0]) // (px * py), *a.shape[1:]), a.dtype)
+            for a in inputs)
+        out_template = jax.eval_shape(kernel, *local_avals)
+        out_specs = (
+            jax.tree_util.tree_map(lambda _: face, out_template)
+            if on_face else
+            jax.tree_util.tree_map(lambda x: _batch_spec(x.ndim), out_template)
+        )
 
         @partial(shard_map, mesh=mesh, in_specs=in_specs,
-                   out_specs=face if on_face else _batch_spec(3), check_vma=False)
+                   out_specs=out_specs, check_vma=False)
         def work(*tiles):
             local = tuple(t if i in resident else _face_to_batch(t, px=px, py=py)
                           for i, t in enumerate(tiles))

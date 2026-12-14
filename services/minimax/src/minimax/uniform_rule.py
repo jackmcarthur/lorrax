@@ -93,14 +93,26 @@ def _openblas_controls():
     if _BLAS_CONTROLS is None or (scipy_loaded and not _BLAS_CONTROLS_SCIPY):
         import ctypes
         try:
-            with open("/proc/self/maps", encoding="ascii") as maps:
-                paths = sorted({line.split()[-1] for line in maps
-                                if "openblas" in line.rsplit("/", 1)[-1].lower()})
+            with open("/proc/self/maps", encoding="utf-8", errors="surrogateescape") as maps:
+                paths_set: set[str] = set()
+                for line in maps:
+                    parts = line.split(None, 5)
+                    if len(parts) < 6:
+                        continue
+                    path = parts[5].strip()
+                    if path.endswith("(deleted)"):
+                        continue
+                    if "openblas" in path.rsplit("/", 1)[-1].lower():
+                        paths_set.add(path)
+                paths = sorted(paths_set)
         except OSError:
             paths = []
         controls = []
         for path in paths:
-            lib = ctypes.CDLL(path)
+            try:
+                lib = ctypes.CDLL(path)
+            except OSError:
+                continue
             for suffix in ("64_", ""):
                 get = getattr(lib, f"scipy_openblas_get_num_threads{suffix}", None)
                 put = getattr(lib, f"scipy_openblas_set_num_threads{suffix}", None)

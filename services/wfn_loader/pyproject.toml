@@ -33,14 +33,5 @@ test = ["pytest>=8.0.0", "numpy"]
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-# The SAME two markers the monorepo registers.  Declared in both places on
-# purpose: `pytest services/wfn_loader/tests` from the monorepo root picks
-# THIS file as its rootdir config (it is the nearest pyproject.toml above
-# the argument), so a service that only registered them upstairs emits
-# PytestUnknownMarkWarning on exactly the invocation the charter calls its
-# standalone one.
-markers = [
-    "services: a standalone service's own suite, staged into the main one",
-    "wfn_loader: the wfn_loader service suite",
-]
+# `bench/` holds claims-style baseline drivers, not a pytest suite.
+norecursedirs = ["bench"]

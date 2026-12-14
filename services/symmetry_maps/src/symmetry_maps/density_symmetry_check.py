@@ -825,6 +825,10 @@ def _check_two_component_trs(
                 "GATE trs_qe_nonmagnetic_wfn_consistent: QE reports no t_rev "
                 f"row and m = 0, but {message}.")
         messages = (f"TRS off: SCF |m| = {m:.1e} muB/cell and {message}.",)
+    if basis == "no-evidence":
+        messages = (
+            "no TRS k-point evidence pairs available to verify time-reversal symmetry",
+        )
     charge_expected = float(getattr(loader, "num_electrons", np.nan))
     n_used = int(np.count_nonzero(covered))
     return DensitySymmetryReport(
@@ -848,6 +852,7 @@ def _check_two_component_trs(
         min_overlap_singular_value=min_singular,
         evidence_counts=tuple((kind, counts[kind]) for kind in
                               ("raw-pair", "spatial-pair", "trim")),
+        conclusive=(basis != "no-evidence"),
     )
 
 
@@ -1120,6 +1125,24 @@ def _all_processes_hit(loader, hit, identity: dict | None) -> bool:
                 and np.all(rows[:, 1:] == rows[0:1, 1:]))
 
 
+def _qe_schema_cache_id(loader) -> tuple:
+    req = getattr(loader, "_qe_schema_request", None)
+    req_norm = None if req is None else os.path.realpath(str(req))
+    two_component = (int(getattr(loader, "nspin", 1) or 1),
+                     int(getattr(loader, "nspinor", 1) or 1)) == (1, 2)
+    binding = getattr(loader, "qe_symmetry_binding", None)
+    if binding is None and two_component and hasattr(loader, "resolve_qe_symmetry"):
+        binding = loader.resolve_qe_symmetry()
+    if binding is None:
+        return (req_norm, None, None)
+    schema_path = getattr(binding, "schema_path", None)
+    return (
+        req_norm,
+        None if schema_path is None else os.path.realpath(str(schema_path)),
+        getattr(binding, "schema_sha256", None),
+    )
+
+
 def _cache_key(loader, nocc: int, tol_trs: float, max_k: int) -> tuple:
     path = os.path.realpath(str(getattr(loader, "path", "")))
     try:
@@ -1127,10 +1150,12 @@ def _cache_key(loader, nocc: int, tol_trs: float, max_k: int) -> tuple:
         stamp = (int(st.st_mtime_ns), int(st.st_size))
     except OSError:
         stamp = (0, 0)
-    # The collective world is in the key: a rank-0-only open (world 1) must
-    # not answer a later all-rank open whose peers enter the all-gather.
+    # The collective world and resolved qe_schema identity are in the key:
+    # a rank-0-only open (world 1) must not answer a later all-rank open, and
+    # changing qe_schema on the same WFN.h5 must not return a stale verdict.
     return (path, *stamp, _ALGORITHM_VERSION, int(nocc), float(tol_trs),
-            int(max_k), _evidence_partition(loader)[1])
+            int(max_k), _evidence_partition(loader)[1],
+            _qe_schema_cache_id(loader))
 
 
 def _enforce_policy(

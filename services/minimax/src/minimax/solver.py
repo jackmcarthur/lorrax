@@ -306,6 +306,10 @@ def noncrossing_imag_grids(R, omega_hat, eps, N_start=2, N_max=60):
 
     Returns t, w, N, err.
     """
+    N_max = int(N_max)
+    if N_max < 1:
+        raise ValueError(f"noncrossing_imag_grids: N_max must be >= 1; got {N_max}")
+    N_start = max(1, min(int(N_start), N_max))
     for N in range(N_start, N_max + 1):
         t, w, err = solve_noncrossing_imag(N, R, omega_hat)
         if err < eps:
@@ -542,9 +546,12 @@ def crossing_grids(A, eps, G_func, tau_max_func, eps_q=1e-3, N_max=500):
     -------
     tau, w, N, err
     """
+    N_max = int(N_max)
+    if N_max < 1:
+        raise ValueError(f"crossing_grids: N_max must be >= 1; got {N_max}")
     tmx = tau_max_func(eps_q)
     N_est = max(2, int(np.ceil(A * tmx / np.pi)))
-    N_lo = max(2, N_est - 5)
+    N_lo = min(max(2, N_est - 5), N_max)
 
     for N in range(N_lo, N_max + 1):
         tau, w, err = solve_crossing(N, A, G_func, tmx,

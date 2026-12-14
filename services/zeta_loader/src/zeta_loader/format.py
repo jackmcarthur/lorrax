@@ -125,6 +125,9 @@ def _open_settled(p):
             nap = min(2 * nap, 0.2)
 
 
+_COMMIT_STATE = "lorrax_io_committed"
+
+
 def probe_zeta_file(path: str | Path) -> ZetaFileProbe:
     """Read what can be read from ``path``.  **NEVER RAISES.**
 
@@ -160,6 +163,14 @@ def probe_zeta_file(path: str | Path) -> ZetaFileProbe:
     lattice: tuple | None = None
     try:
         with _open_settled(p) as f:
+            if _COMMIT_STATE in f:
+                committed = int(np.asarray(f[_COMMIT_STATE])[0])
+                if committed != 1:
+                    return ZetaFileProbe(
+                        True, False,
+                        f"GATE io_global_commit: {p} is not globally committed "
+                        f"({_COMMIT_STATE}={committed})",
+                        None, None, None, None)
             for _name, _mu_axis in _ZETA_DATASETS:
                 dset = f.get(_name)
                 if dset is not None and getattr(dset, "ndim", None) == 3:

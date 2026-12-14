@@ -218,6 +218,14 @@ class ZetaLoader:
                     assert_committed(f, path=self._path)
                 mf_h = read_mf_header_from_file(f)
                 isdf_h = read_isdf_header_from_file(f, centroid_lattice=centroid_lattice)
+                if mode == "r" and not bool(isdf_h.zeta_is_done):
+                    raise ValueError(
+                        f"{self._path} has isdf_header/zeta_is_done=False: the ζ fit "
+                        f"that wrote it did not finish, so its trailing q-blocks are "
+                        f"undefined.  Reading it would produce a physically "
+                        f"meaningless V_q / W / Σ without any error.  Delete the file "
+                        f"and re-run the fit (restart=false), or point at a complete "
+                        f"ζ.")
                 ds_n = ('zeta_q_G' if isdf_h.zeta_layout == 'G_flat'
                         else 'zeta_q')
                 z_sh = tuple(int(x) for x in f[ds_n].shape)
@@ -312,8 +320,12 @@ class ZetaLoader:
         # where only the consumer that happened to build tiles got it.
         if self.zeta_layout == 'G_flat':
             _ngk_hdr = self.ngkmax_zeta
-            if (_ngk_hdr is not None
-                    and int(_ngk_hdr) != int(self.n_G_sph_disk)):
+            if _ngk_hdr is None:
+                raise ValueError(
+                    f"{self._path}: zeta_layout='G_flat' requires "
+                    f"isdf_header/gvec_components (ngkmax_zeta is None); "
+                    f"the file is incomplete or corrupt.")
+            if int(_ngk_hdr) != int(self.n_G_sph_disk):
                 raise ValueError(
                     f"{self._path}: isdf_header/gvec_components has "
                     f"ngkmax={int(_ngk_hdr)} but zeta_q_G's G axis is "
@@ -732,15 +744,19 @@ class ZetaLoader:
         # which is set layout-aware in __init__.
         n_rmu_disk = int(self.n_rmu_disk)
         if mu is None:
-            return 0, n_rmu_disk
-        if isinstance(mu, slice):
-            start = 0 if mu.start is None else int(mu.start)
-            stop = n_rmu_disk if mu.stop is None else int(mu.stop)
+            lo, hi = 0, n_rmu_disk
+        elif isinstance(mu, slice):
             if mu.step not in (None, 1):
                 raise ValueError(f"mu slice must have step 1; got {mu.step}")
-            return start, stop
-        lo, hi = mu
-        return int(lo), int(hi)
+            lo = 0 if mu.start is None else int(mu.start)
+            hi = n_rmu_disk if mu.stop is None else int(mu.stop)
+        else:
+            lo, hi = mu
+            lo, hi = int(lo), int(hi)
+        if not (0 <= lo < hi <= n_rmu_disk):
+            raise ValueError(
+                f"mu range ({lo}, {hi}) must satisfy 0 <= mu_lo < mu_hi <= {n_rmu_disk}")
+        return lo, hi
 
     def _read_g_flat_disk(
         self,
@@ -793,11 +809,13 @@ class ZetaLoader:
             spec3 = spec_tuple + (None,) * max(0, 3 - len(spec_tuple))
             if np.array_equal(inv, np.arange(len(unique_q))):
                 return _zeta_q_squeeze_fn(self._mesh, spec3)(batched)
-            from common.collectives import device_put_process_local
+            from lxkit import device_put_process_local
             inv_dev = device_put_process_local(
                 inv.astype(np.int32), NamedSharding(self._mesh, P()))
             return _zeta_q_gather_fn(self._mesh, spec3)(batched, inv_dev)
 
+        spec3 = spec_tuple + (None,) * max(0, 3 - len(spec_tuple))
+        row_spec = P(None, *spec3[1:])
         rows = []
         for qi in q_indices:
             row = self.slab_io.read_slab(
@@ -806,10 +824,13 @@ class ZetaLoader:
                 dtype=np.complex128,
                 offset=(int(qi), mu_lo, 0),
                 mesh=self._mesh,
-                partition_spec=partition_spec,
+                partition_spec=row_spec,
             )
             rows.append(row)
-        return jnp.concatenate(rows, axis=0)
+        cat = jnp.concatenate(rows, axis=0)
+        if spec3[0] is not None:
+            return _zeta_q_reshard_fn(self._mesh, spec3)(cat)
+        return cat
 
 
 @functools.lru_cache(maxsize=16)
@@ -836,6 +857,12 @@ def _zeta_q_gather_fn(mesh: Mesh, spec3: tuple):
     return jax.jit(shard_map(
         _gather, mesh=mesh, in_specs=in_specs, out_specs=out_spec,
         check_vma=False))
+
+
+@functools.lru_cache(maxsize=16)
+def _zeta_q_reshard_fn(mesh: Mesh, spec3: tuple):
+    out_sh = NamedSharding(mesh, P(*spec3))
+    return jax.jit(lambda x: x, out_shardings=out_sh)
 
 
 def _is_contiguous(arr: np.ndarray) -> bool:

@@ -559,7 +559,7 @@ def resolve_qe_symmetry_binding(
         best, equivalent_schema_paths=aliases,
         scf_absolute_magnetization=None if best.n_antiunitary else scf_absolute_magnetization(
             [next(r for b, r in zip(bindings, receipts) if b is best)],
-            discover_qe_schema_paths(*anchors)))
+            discover_qe_schema_paths(*anchors, Path(best.schema_path).parent)))
     diagnostic = (
         f"authenticated {selected.schema_path} "
         f"(sha256={selected.schema_sha256[:12]}, "

@@ -31,16 +31,3 @@ store = ["h5py"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-# The SAME two markers the monorepo registers.  Declared in both places on
-# purpose: `pytest services/symmetry_maps/tests` from the monorepo root
-# picks THIS file as its rootdir config (it is the nearest pyproject.toml
-# above the argument), so a service that only registered them upstairs
-# emits PytestUnknownMarkWarning on exactly the invocation the charter
-# calls its standalone one.
-markers = [
-    "services: a standalone service's own suite, staged into the main one",
-    "symmetry_maps: the symmetry_maps service suite",
-]

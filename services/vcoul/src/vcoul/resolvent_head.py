@@ -127,8 +127,13 @@ def scalar_resolvent_head(kernel, geometry, kgrid, response, *, analytic_sphere=
         raise ValueError('GATE scalar_resolvent_head_sphere: analytic-sphere response actions unavailable')
     dimension = int(kernel.sys_dim)
     if dimension == 2:
+        from vcoul.slab_2d import Slab2D
+        if not isinstance(kernel, Slab2D):
+            raise TypeError(
+                "scalar_resolvent_head needs a Slab2D kernel for sys_dim == 2")
+        base_kernel = kernel if type(kernel) is Slab2D else Slab2D()
         # The same authenticated 16/24/32 WS/Duffy ladder as q0_average.
-        receipt = slab_minibz_photon_cubature(kernel, geometry, kgrid)
+        receipt = slab_minibz_photon_cubature(base_kernel, geometry, kgrid)
         ladder = []
         for chunk in receipt.chunks:
             count = int(chunk.physical_count)

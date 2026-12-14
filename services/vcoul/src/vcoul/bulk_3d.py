@@ -256,6 +256,10 @@ class Bulk3D:
 
         # Isotropic Ismail-Beigi gamma fallback (epshead-driven).  Kept for
         # back-compat with older runs that don't compute the dipole tensor.
+        if epshead is None:
+            raise ValueError(
+                "GATE bulk_q0_head_source: Bulk3D.q0_average requires one of "
+                "S_cart, static_kappa2, or epshead; all three are None")
         bvec = np.asarray(geometry.bvec, dtype=np.float64)
         q0_cart = np.array((0.001, 0.0, 0.0), dtype=np.float64) @ bvec
         q0sq = float(np.dot(q0_cart, q0_cart))
@@ -323,6 +327,8 @@ class Bulk3D:
         ``q0sph2``, matching :meth:`_vc0_mean` for exact correlated-sample
         cancellation in ``W^c(0) = wcoul0 - vc0``.
         """
+        if len(S_carts) == 0:
+            return np.empty((0,), dtype=np.complex128)
         S_np = np.ascontiguousarray(
             np.stack([np.asarray(s, dtype=np.complex128) for s in S_carts]))
         q0sph2_f = float(q0sph2)

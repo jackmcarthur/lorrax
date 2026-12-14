@@ -293,6 +293,10 @@ def v_qG_table(
         raise ValueError(
             f"gvec_components must be (n_q, 3, ngkmax); got {gvec.shape}")
     n_q, _, ngkmax = gvec.shape
+    if q_irr_frac.shape[0] != n_q:
+        raise ValueError(
+            f"v_qG_table: q_irr_frac has {q_irr_frac.shape[0]} rows, "
+            f"expected n_q={n_q} matching gvec_components")
     bvec_f = np.asarray(geometry.bvec, dtype=np.float64)
     fact = 1.0 / float(geometry.cell_volume)
     bdot = geometry.bdot
@@ -418,6 +422,10 @@ def head_slot_table(
             f"head_slot_table: gvec_components must be (n_q, 3, ngkmax); "
             f"got {gvec.shape}")
     n_q = gvec.shape[0]
+    if q_irr_frac.shape[0] != n_q:
+        raise ValueError(
+            f"head_slot_table: q_irr_frac has {q_irr_frac.shape[0]} rows, "
+            f"expected n_q={n_q} matching gvec_components")
     bvec_f = np.asarray(geometry.bvec, dtype=np.float64)
     fact = 1.0 / float(geometry.cell_volume)
     tie_rtol = float(head_tie_rtol)

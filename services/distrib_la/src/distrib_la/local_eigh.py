@@ -167,22 +167,60 @@ BATCHED_EIGH_ROUTE = {"ROCM": BatchedEighRow("lorrax_rocsolver_batched_eigh", {
     "float64":    EighWindow("syevd", min_batch=2, min_n=40, max_n=3120, workspace_tiles=5)})}
 
 
+def _operand_leg_key(a=None):
+    """Derive the ``lxkit`` leg key from concrete operand ``a``'s sharding/device, else None."""
+    if a is None:
+        return None
+    from lxkit import LEGS, device_vendor, leg_for_vendor
+    from distrib_la.resolve import mesh_platform
+    sharding = getattr(a, "sharding", None)
+    if sharding is not None:
+        mesh = getattr(sharding, "mesh", None)
+        if mesh is not None and getattr(getattr(mesh, "devices", None), "size", 0) > 0:
+            plat = mesh_platform(mesh)
+            return plat if plat in LEGS else None
+        dev_set = getattr(sharding, "device_set", None)
+        if dev_set:
+            leg = leg_for_vendor(device_vendor(next(iter(dev_set))))
+            return None if leg is None else leg.key
+    if not isinstance(a, jax.core.Tracer):
+        devs_fn = getattr(a, "devices", None)
+        if callable(devs_fn):
+            devs = devs_fn()
+            if devs:
+                leg = leg_for_vendor(device_vendor(next(iter(devs))))
+                return None if leg is None else leg.key
+    return None
+
+
 def _process_leg_key():
     from lxkit import device_vendor, leg_for_vendor
     leg = leg_for_vendor(device_vendor(jax.devices()[0]))
     return None if leg is None else leg.key
 
 
+_DEFAULT_PROCESS_LEG_KEY = _process_leg_key
+
+
+def _resolve_leg_key(a=None, leg_key=None):
+    if leg_key is not None:
+        return leg_key
+    if _process_leg_key is not _DEFAULT_PROCESS_LEG_KEY:
+        return _process_leg_key()
+    op_leg = _operand_leg_key(a)
+    return op_leg if op_leg is not None else _process_leg_key()
+
+
 def eigh_route(dtype, leg_key=None):
     """The route this leg uses for ``dtype`` (None = ``jnp.linalg.eigh`` unchanged)."""
     if not jnp.issubdtype(dtype, jnp.complexfloating):
         return None
-    return COMPLEX_EIGH_ROUTE.get(_process_leg_key() if leg_key is None else leg_key)
+    return COMPLEX_EIGH_ROUTE.get(_resolve_leg_key(leg_key=leg_key))
 
 
 def batched_eigh_row(shape, dtype, leg_key=None):
     """The :data:`BATCHED_EIGH_ROUTE` row that solves a ``shape``/``dtype`` stack, or None."""
-    row = BATCHED_EIGH_ROUTE.get(_process_leg_key() if leg_key is None else leg_key)
+    row = BATCHED_EIGH_ROUTE.get(_resolve_leg_key(leg_key=leg_key))
     win = None if row is None else row.windows.get(np.dtype(dtype).name)
     if win is None or len(shape) < 2:
         return None
@@ -231,9 +269,9 @@ def batched_workspace_bytes(shape, dtype, leg_key=None):
     return _workspace_bytes(shape, dtype, row.windows[np.dtype(dtype).name].driver, row.tile_bytes)
 
 
-def _require_target(target):
+def _require_target(target, leg=None):
     from distrib_la.loader import probe_target
-    leg = _process_leg_key()
+    leg = _resolve_leg_key(leg_key=leg)
     usable, reason = probe_target(target, leg)        # loads the leg and registers its targets
     if not usable:
         raise RuntimeError(f"GATE batched_eigh_target: got: {target} unusable on {leg}: {reason}; "
@@ -265,12 +303,15 @@ def _failed(w, v, info):
     return (info != 0) | ~jnp.all(jnp.isfinite(v), axis=(-2, -1)) | ~jnp.all(jnp.isfinite(w), axis=-1)
 
 
-def _native_batched_eigh(row, a):
+def _native_batched_eigh(row, a, *, leg=None):
     """eigh of a stack of full Hermitian matrices by ``row`` (one FFI call; no device control
     flow, no host read).  A matrix rocSOLVER reports failed, or leaves non-finite with info = 0
     (its silent mode, module docstring), is NaN in both w and v, on the device: jaxlib's failure
     contract, made explicit, for the caller's result check to refuse by name."""
-    _require_target(row.target)
+    if leg is None:
+        _require_target(row.target)
+    else:
+        _require_target(row.target, leg)
     win = row.windows[np.dtype(a.dtype).name]
     w, v, info = _batched_call(row.target, a, win.driver, row.tile_bytes)
     bad = _failed(w, v, info)
@@ -370,22 +411,25 @@ def _retry_nonfinite_with_jacobi(b, w, v, *, leg: str | None):
     return jax.lax.cond(any_retry, _retry, lambda _: (w, v), operand=None)
 
 
-def _solve(b):
+def _solve(b, *, leg=None):
     """The solve of a full Hermitian stack: the leg's batched target where its row covers the
     stack, else ``jnp.linalg.eigh``. A finite Hermitian matrix whose preferred GPU
     solver returns non-finite pairs is retried by the existing Jacobi owner on
     this SAME matrix (CUDA and ROCm: 2D or batched, real or complex). Both
     failures remain non-finite."""
-    row = batched_eigh_row(b.shape, b.dtype)
+    eff_leg = _resolve_leg_key(b, leg)
+    row = batched_eigh_row(b.shape, b.dtype, eff_leg)
     if row is None:
         result = jnp.linalg.eigh(b)
     elif b.ndim == 2:
-        w, v = _native_batched_eigh(row, b[None])
+        w, v = (_native_batched_eigh(row, b[None]) if leg is None
+                else _native_batched_eigh(row, b[None], leg=leg))
         result = w[0], v[0]
     else:
-        result = _native_batched_eigh(row, b)
+        result = (_native_batched_eigh(row, b) if leg is None
+                  else _native_batched_eigh(row, b, leg=leg))
     w, v = result
-    return _retry_nonfinite_with_jacobi(b, w, v, leg=_process_leg_key())
+    return _retry_nonfinite_with_jacobi(b, w, v, leg=eff_leg)
 
 
 def _full(a, UPLO, symmetrize_input):
@@ -405,7 +449,7 @@ def _reflector(n, dtype):
     return u / jnp.linalg.norm(u)
 
 
-def _reflected_eigh(a, UPLO, symmetrize_input, solve=None):
+def _reflected_eigh(a, UPLO, symmetrize_input, solve=None, *, leg=None):
     """eigh of A via B = H A H, H = I - 2 u u^H (Hermitian, unitary): same spectrum, V = H V_B.
     ``solve`` (default :func:`_solve`, the leg's) solves the full Hermitian B."""
     a = _full(a, UPLO, symmetrize_input)
@@ -429,7 +473,7 @@ def _reflected_eigh(a, UPLO, symmetrize_input, solve=None):
     b = (a_solve - 2 * u[:, None] * jnp.conj(au)[..., None, :]
          - 2 * au[..., :, None] * jnp.conj(u)[None, :]
          + 4 * uau * (u[:, None] * jnp.conj(u)[None, :]))
-    w, vb = (_solve if solve is None else solve)(b)
+    w, vb = _solve(b, leg=leg) if solve is None else solve(b)
     v = vb - 2 * u[:, None] * jnp.einsum("i,...ij->...j", jnp.conj(u), vb)[..., None, :]
     w = jnp.where(scalar[..., None], jnp.broadcast_to(jnp.real(alpha[..., 0]), w.shape), w)
     v = jnp.where(scalar[..., None, None], jnp.broadcast_to(eye, v.shape), v)
@@ -454,7 +498,8 @@ def eigh_local(a, UPLO=None, symmetrize_input=True):
     """``jnp.linalg.eigh(a, UPLO, symmetrize_input)``: ascending eigenvalues and the
     eigenvector columns, batched over leading axes, driven by the leg's route."""
     a = jnp.asarray(a)
-    leg = _process_leg_key()
+    op_leg = _operand_leg_key(a) if _process_leg_key is _DEFAULT_PROCESS_LEG_KEY else None
+    leg = op_leg if op_leg is not None else _process_leg_key()
     route = eigh_route(a.dtype, leg)
     row = None if route is not None else batched_eigh_row(a.shape, a.dtype, leg)
     if route is None and row is None:
@@ -469,7 +514,7 @@ def eigh_local(a, UPLO=None, symmetrize_input=True):
     if UPLO not in (None, "L", "U"):
         raise ValueError(f"UPLO must be 'L' or 'U', got {UPLO!r}")
     if route is None:                               # a real stack the batched row covers
-        return EighResult(*_solve(_full(a, UPLO, symmetrize_input)))
+        return EighResult(*_solve(_full(a, UPLO, symmetrize_input), leg=op_leg))
     if route == "reflector":
-        return EighResult(*_reflected_eigh(a, UPLO, symmetrize_input))
+        return EighResult(*_reflected_eigh(a, UPLO, symmetrize_input, leg=op_leg))
     raise ValueError(f"unknown complex eigh route {route!r}")
