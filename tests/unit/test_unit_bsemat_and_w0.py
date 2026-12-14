@@ -1016,3 +1016,262 @@ def test_noeh_header_and_rows_match_berkeleygw(tmp_path):
                                      vol_supercell=1.0, directions=np.array([[1.0, 0, 0]]),
                                      labels=("e",))
     assert [p.split("/")[-1] for p in one] == ["eigenvalues_noeh.dat"]
+
+
+def test_bsemat_export_imports_read_isdf_header_from_restart_bundle():
+    """Wave 30 regression: _export_context must import read_isdf_header from restart_bundle."""
+    import ast
+    from pathlib import Path
+    import file_io.restart_bundle as rb
+
+    assert hasattr(rb, "read_isdf_header")
+    src = Path(os.path.join(os.path.dirname(__file__), "..", "..", "src", "bse", "bsemat_export.py")).read_text()
+    tree = ast.parse(src)
+    imports = [
+        (node.module, [a.name for a in node.names])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and any(a.name == "read_isdf_header" for a in node.names)
+    ]
+    assert imports == [("file_io.restart_bundle", ["read_isdf_header"])]
+
+
+def test_bsemat_htransform_window_matches_fh_interp_initialize_wfns_signature(monkeypatch, tmp_path):
+    """Qflag=0 regression: htransform_window must only pass valid kwargs to fh_interp.initialize_wfns."""
+    import inspect
+    from types import SimpleNamespace
+    import bandstructure.fh_interp as fh_interp
+    import bandstructure.bse_setup as bse_setup
+    import bse.bsemat_export as bme
+    import gw.gw_config as gw_config
+
+    real_sig = inspect.signature(fh_interp.initialize_wfns)
+    captured = {}
+    closed = []
+
+    class _FakeWfn:
+        def close(self):
+            closed.append(True)
+
+    def _stub_setup(path, mesh_xy=None):
+        return _FakeWfn(), SimpleNamespace()
+
+    def _stub_init(*args, **kwargs):
+        bound = real_sig.bind(*args, **kwargs)
+        captured["kwargs"] = dict(kwargs)
+        captured["bound_keys"] = sorted(bound.arguments.keys())
+        meta = SimpleNamespace(nkx=1, nky=1, nkz=1)
+        basis = SimpleNamespace(ctilde=np.zeros((1, 4, 2)), basis_at_nodes=np.zeros((2, 2)))
+        enk = np.zeros((1, 4))
+        return args[0] if False else _FakeWfn(), SimpleNamespace(), meta, None, basis, enk
+
+    def _stub_cond(enk_sigma, **kwargs):
+        return 0, 2, None
+
+    def _stub_fi(**kwargs):
+        return SimpleNamespace(
+            psi_rmu_Y=jnp.zeros((1, 2, 1, 2), dtype=jnp.complex128),
+            enk_full=jnp.zeros((1, 2), dtype=jnp.float64),
+            n_mu_logical=2,
+        )
+
+    deck = tmp_path / "gw.in"
+    deck.write_text("[cohsex]\nwfn_file = WFN.h5\ncentroids_file = centroids.txt\nnval = 1\n")
+    monkeypatch.setattr(gw_config, "read_lorrax_input", lambda p: {
+        "wfn_file": "WFN.h5", "centroids_file": "centroids.txt", "nval": 1,
+    })
+    monkeypatch.setattr(gw_config, "linalg_resolution", lambda p: SimpleNamespace(layout="native"))
+    monkeypatch.setattr(fh_interp, "setup_wfn_and_sym", _stub_setup)
+    monkeypatch.setattr(fh_interp, "initialize_wfns", _stub_init)
+    monkeypatch.setattr(bse_setup, "resolve_conduction_window", _stub_cond)
+    monkeypatch.setattr(bse_setup, "compute_wfns_fi", _stub_fi)
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
+    psi, enk, receipts = bme.htransform_window(
+        str(deck), np.zeros((1, 3)), n_val=1, n_cond=1, n_rmu=2, n_rmu_pad=2, mesh_xy=mesh,
+    )
+    assert "distrib_la_batched_route" not in captured["kwargs"]
+    assert psi.shape == (1, 2, 1, 2)
+    assert enk.shape == (1, 2)
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+@pytest.mark.parametrize("use_scratch", [False, True])
+def test_1q_direct_and_exchange_summa_match_literal_in_ram_and_scratch_spill(tmp_path, ns, use_scratch):
+    """Strict 1-q streaming direct + 2D-SUMMA exchange matches literal E7 in RAM and RankLocalScratchFile spill."""
+    if jax.device_count() < 4:
+        pytest.skip("requires four virtual CPU devices")
+    from bse import bsemat_algebra as A
+    from bse.bsemat_export import (
+        _exchange_tcv_summa,
+        _row_programs,
+        _write_direct_and_exchange_1q,
+    )
+    from file_io import bgw_bsemat as F
+
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    nk, nv, nc, mu = 3, 3, 2, 16
+    side = 2
+    nv_pad = -(-nv // side) * side
+    nc_pad = -(-nc // side) * side
+    rng = np.random.default_rng(707 + ns + int(use_scratch))
+    draw = lambda shp: rng.normal(size=shp) + 1j * rng.normal(size=shp)
+    v_raw, c_raw = draw((nk, nv, ns, mu)), draw((nk, nc, ns, mu))
+    v_pad = np.pad(v_raw, ((0, 0), (0, nv_pad - nv), (0, 0), (0, 0)))
+    c_pad = np.pad(c_raw, ((0, 0), (0, nc_pad - nc), (0, 0), (0, 0)))
+
+    W_q = [draw((mu, mu)) for _ in range(nk)]
+    W_q = [0.5 * (w + w.conj().T) for w in W_q]
+    Vbar = draw((mu, mu))
+    Vbar = 0.5 * (Vbar + Vbar.conj().T)
+    z = draw((nk, mu))
+    y = draw((nk, mu))
+    w11 = np.array([0.7, 1.1, 0.9], dtype=np.float64)
+    iq_pair = np.array([[(i - j) % nk for j in range(nk)] for i in range(nk)], dtype=np.int32)
+    key_pair = iq_pair.copy()
+    lam_pair = np.array([[1.0 if i == j else 1.5 + 0.2 * ((i - j) % nk) for j in range(nk)] for i in range(nk)])
+    omega = 7.5
+
+    class _FakeStreamer:
+        is_ibz = {"W0_qmunu": False}
+
+        def __init__(self):
+            self._tiles = [jax.device_put(w, NamedSharding(mesh, P("x", "y"))) for w in W_q]
+
+        def parent_groups(self, ds, iqs):
+            return [(int(q), [int(q)]) for q in iqs]
+
+        def read_single_q(self, ds, iq):
+            return self._tiles[int(iq)]
+
+    p1y = jax.device_put(v_pad, NamedSharding(mesh, P(None, None, None, "y")))
+    p2y = jax.device_put(c_pad, NamedSharding(mesh, P(None, None, None, "y")))
+    Vbar_d = jax.device_put(Vbar, NamedSharding(mesh, P("x", "y")))
+    z_d = jax.device_put(z, NamedSharding(mesh, P(None, ("x", "y"))))
+    y_d = jax.device_put(y, NamedSharding(mesh, P(None, ("x", "y"))))
+
+    Ccv, T_cv = _exchange_tcv_summa(p2y, p1y, Vbar_d, mesh)
+    _, exch_prog = _row_programs(mesh)
+    exch_exe = exch_prog.lower(T_cv, Ccv, jax.device_put(np.asarray(0, np.int32), NamedSharding(mesh, P())), omega=omega).compile()
+
+    out_path = str(tmp_path / f"bsemat_ns{ns}_sp{int(use_scratch)}.h5")
+    shape = F.matrix_shape(nk, nv, nc)
+    with h5py.File(out_path, "w") as f:
+        f.create_group("mats")
+        for name in F.MATRICES:
+            f.create_dataset(name, shape=shape, dtype=np.float64)
+
+    with patch("lxkit.memory.room", return_value=1 << 40):
+        fro = _write_direct_and_exchange_1q(
+            out_path=out_path, shape=shape, nk=nk, n1_pad=nv_pad, n2_pad=nc_pad,
+            mu_pad=mu, omega=omega, mesh_xy=mesh,
+            p1y=p1y, p2y=p2y, iq_pair=iq_pair, key_pair=key_pair, lam_pair=lam_pair,
+            z_keys=z_d, y_keys=y_d, W11=w11, streamer=_FakeStreamer(),
+            T_cv=T_cv, Ccv=Ccv, exchange_exe=exch_exe,
+            chunk_bytes=1,  # force multi-chunk B=1
+            host_stage_limit=(1 if use_scratch else (1 << 30)),
+        )
+
+    cv_ref = A.pair_amplitudes(c_raw, v_raw)
+    exch_ref = A.exchange_part(cv_ref, cv_ref, Vbar, omega=omega)
+    W_stack = np.stack(W_q, axis=0)
+    with h5py.File(out_path, "r") as f:
+        mats = [f[name][..., 0] + 1j * f[name][..., 1] for name in F.MATRICES]
+    for kp in range(nk):
+        cc = A.pair_amplitudes(c_raw, np.broadcast_to(c_raw[kp], c_raw.shape))
+        vv = A.pair_amplitudes(v_raw, np.broadcast_to(v_raw[kp], v_raw.shape))
+        iqs = iq_pair[:, kp]
+        exact = A.direct_parts(cc, vv, W_stack[iqs], z[iqs], y[iqs], w11[iqs],
+                               omega=omega, lam_q=lam_pair[:, kp])
+        for m, want in enumerate(exact):
+            np.testing.assert_allclose(mats[m][kp], want.transpose(0, 2, 1, 4, 3), rtol=2e-12, atol=2e-12)
+    np.testing.assert_allclose(mats[3], exch_ref, rtol=2e-12, atol=2e-12)
+    for m in range(4):
+        np.testing.assert_allclose(np.sqrt(fro[m]), np.linalg.norm(mats[m]), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("ns", [1, 2])
+def test_1q_pair_density_gram_and_downfold_match_reference(ns):
+    """1-q _pair_density_gram_1q and 1-q streaming _downfold_stage match legacy downfold to < 1e-12."""
+    if jax.device_count() < 4:
+        pytest.skip("requires four virtual CPU devices")
+    import distrib_la as dla
+    from ffi import fft as F
+    from bse.bsemat_export import _DownfoldWProvider, _downfold_stage, _pair_density_gram_1q
+    from gw.downfold import BandWindow, pair_density_gram
+
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    mu, logical, nb, nq = 16, 13, 4, 3
+    rng = np.random.default_rng(999 + ns)
+    psi = rng.normal(size=(nq, nb, ns, mu)) + 1j * rng.normal(size=(nq, nb, ns, mu))
+    psi[..., logical:] = 0
+    sh = NamedSharding(mesh, P(None, None, None, ("x", "y")))
+    psid = jax.device_put(psi, sh)
+    psiX = jax.device_put(np.conj(psi).transpose(0, 3, 1, 2), NamedSharding(mesh, P(None, "x", None, None)))
+    psiY = jax.device_put(psi, NamedSharding(mesh, P(None, None, None, "y")))
+
+    with F.xla_reference():
+        S_ref = np.asarray(pair_density_gram(psiX, psiY, BandWindow((0, nb), (0, nb)), kgrid=(nq, 1, 1), mesh_xy=mesh))
+        for iq in range(nq):
+            S_1q = np.asarray(_pair_density_gram_1q(psiX, psiY, iq, kgrid=(nq, 1, 1), mesh_xy=mesh))[0]
+            np.testing.assert_allclose(S_1q, S_ref[iq], rtol=1e-12, atol=1e-12)
+
+    eye = np.eye(mu, dtype=complex)
+    eye[logical:, logical:] = 0
+    v = np.repeat(eye[:, :, None], nq, axis=2)
+    w = 0.7 * v
+    mat = NamedSharding(mesh, P("x", "y", None))
+    face = NamedSharding(mesh, P("x", "y"))
+    vd, wd = jax.device_put(v, mat), jax.device_put(w, mat)
+    z = np.zeros((nq, mu), complex)
+    z[:, 0] = 1
+    zd = jax.device_put(z, NamedSharding(mesh, P(None, ("x", "y"))))
+    yd = jax.device_put(np.zeros_like(z), zd.sharding)
+
+    class _FakeStreamer:
+        is_ibz = {"W0_qmunu": False, "V_qmunu": False}
+
+        def parent_groups(self, ds, iqs):
+            return [(int(q), [int(q)]) for q in iqs]
+
+        def read_single_q(self, ds, iq):
+            return jax.device_put(0.7 * eye if ds == "W0_qmunu" else eye, face)
+
+    original_plan = dla.plan
+    def unit_plan(op, m, **kw):
+        kw["backend"] = "off"
+        return original_plan(op, m, **kw)
+
+    with F.xla_reference(), patch.object(dla, "plan", side_effect=unit_plan), \
+         patch("file_io.restart_bundle.read_interaction_orbits", return_value=None), \
+         patch("common.gpu_utils.shared_device_room", return_value=1 << 40), \
+         patch.dict(os.environ, {"LORRAX_BANDS_GEMM_FFI": "0"}):
+        ref = _downfold_stage(
+            mu_small=6, rcond=1e-9, restart="unused", psi_win=psid, psi_1=psid, psi_2=psid,
+            n_rmu=logical, W_flat=wd, V_flat=vd, z_keys=zd, y_keys=yd,
+            W11=np.full(nq, 0.7), keys=[(q, (0, 0, 0)) for q in range(nq)], v_head_q=np.ones(nq),
+            Vbar=jax.device_put(eye, face), grid=np.array([nq, 1, 1]), mesh_xy=mesh)
+        got = _downfold_stage(
+            mu_small=6, rcond=1e-9, restart="unused", psi_win=psid, psi_1=psid, psi_2=psid,
+            n_rmu=logical, W_flat=None, V_flat=None, z_keys=zd, y_keys=yd,
+            W11=np.full(nq, 0.7), keys=[(q, (0, 0, 0)) for q in range(nq)], v_head_q=np.ones(nq),
+            Vbar=jax.device_put(eye, face), grid=np.array([nq, 1, 1]), mesh_xy=mesh,
+            streamer=_FakeStreamer())
+        try:
+            np.testing.assert_allclose(np.asarray(got["Vbar"]), np.asarray(ref["Vbar"]), rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(np.asarray(got["z_keys"]), np.asarray(ref["z_keys"]), rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(np.asarray(got["y_keys"]), np.asarray(ref["y_keys"]), rtol=1e-12, atol=1e-12)
+            ref_w = np.asarray(ref["W_flat"])
+            for iq in range(nq):
+                np.testing.assert_allclose(np.asarray(got["W_provider"].get(iq)), ref_w[:, :, iq], rtol=1e-12, atol=1e-12)
+            # Also verify RankLocalScratchFile spill roundtrip on _DownfoldWProvider.
+            sp = _DownfoldWProvider(nq, int(got["fig"]["mu_S_pad"]), mesh, spill=True)
+            try:
+                for iq in range(nq):
+                    sp.put(iq, got["W_provider"].get(iq))
+                for iq in range(nq):
+                    np.testing.assert_allclose(np.asarray(sp.get(iq)), ref_w[:, :, iq], rtol=1e-13, atol=1e-13)
+            finally:
+                sp.close()
+        finally:
+            got["W_provider"].close()

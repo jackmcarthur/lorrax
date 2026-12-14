@@ -134,23 +134,43 @@ def main(argv=None) -> int:
                    f"{len(result['q'])} stored q"
                    + (f"; max |Wc_BGW − Wc_LX|/|Wc_LX| = {max(rels):.4e}" if rels else
                       "; no LORRAX W(0) in the bundle to compare"))
-    if rank0:
-        import json
-        import os
-        receipt = os.path.join(cfg.output_dir, f"epsmat_{cfg.mode}.json")
-        with open(receipt, "w") as f:
-            json.dump(_json_safe({"mode": cfg.mode, "config": cfg.describe().splitlines(),
-                                  "result": result}), f, indent=1)
+    import json
+    import os
+    from common.collectives import rank0_transaction
+    from file_io.commit_state import _reserve_staging_path
+
+    receipt = os.path.join(cfg.output_dir, f"epsmat_{cfg.mode}.json")
+
+    def _write_receipt():
+        stages = {str(r["name"]): float(r["inclusive"]) for r in timing.records() if r["depth"] <= 1}
+        staging = _reserve_staging_path(receipt)
+        try:
+            with open(staging, "w", encoding="utf-8") as f:
+                json.dump(_json_safe({"mode": cfg.mode, "config": cfg.describe().splitlines(),
+                                      "stages": stages, "result": result}), f, indent=1)
+            os.replace(staging, receipt)
+        except BaseException:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+            raise
         log.info(f"  receipt {receipt}")
-        timing.report(print_fn=print, title="--- epsmat timing (s) ---")
-    barrier("epsmat.outputs_written")
+        timing.report(print_fn=print, title="--- epsmat timing (s) ---", max_depth=2)
+
+    rank0_transaction(receipt, stage="epsmat.outputs_written", write=_write_receipt, mesh=mesh)
+    return 0
+
+
+def cli_main(argv=None) -> int:
+    """Console-script entry point: validate argv pre-runtime, run, and finalize."""
+    from runtime.cli_seam import refuse_bad_argv
+    from runtime import run_main_and_finalize
+
+    refuse_bad_argv(build_parser(), argv)
+    run_main_and_finalize(lambda: main(argv))
     return 0
 
 
 if __name__ == "__main__":
-    from runtime import finalize_process
-
-    _rc = main()
-    if RUNTIME is not None:
-        finalize_process(_rc)
-    raise SystemExit(_rc)
+    cli_main()

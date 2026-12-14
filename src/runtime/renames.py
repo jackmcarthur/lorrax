@@ -316,6 +316,8 @@ CONSOLE_SCRIPT_PROGRAMS: dict[str, str] = {
     "lorrax-kin-ion": "gw.kin_ion_io",
     "lorrax-rotate-wfn": "postprocess.rotate_wfn_to_qp",
     "lorrax-tdgw": "tdagw.tdgw_jax",
+    "lorrax-epsmat": "gw.epsmat_cli",
+    "lorrax-bsemat": "bse.bsemat_cli",
 }
 
 

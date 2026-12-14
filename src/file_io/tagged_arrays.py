@@ -759,8 +759,11 @@ ARTIFACT_IDENTITY_SECTIONS = (
 
 
 def allow_legacy_unstamped(cfg=None) -> bool:
-    """True only when legacy unstamped artifacts were explicitly opted into via config."""
-    return bool(cfg is not None and getattr(cfg, "allow_legacy_unstamped_restart", False))
+    """True only when legacy unstamped artifacts were explicitly opted into via config or env."""
+    if cfg is not None and getattr(cfg, "allow_legacy_unstamped_restart", False):
+        return True
+    from runtime.env_flags import env_bool
+    return env_bool("LORRAX_ALLOW_LEGACY_UNSTAMPED", default=False)
 
 
 def _canon_json_value(v):

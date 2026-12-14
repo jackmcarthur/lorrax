@@ -534,6 +534,8 @@ def test_pyproject_packaging_and_renames_console_script_mapping(monkeypatch):
         "lorrax-kin-ion": "gw.kin_ion_io:cli_main",
         "lorrax-rotate-wfn": "postprocess.rotate_wfn_to_qp:cli_main",
         "lorrax-tdgw": "tdagw.tdgw_jax:cli_main",
+        "lorrax-epsmat": "gw.epsmat_cli:cli_main",
+        "lorrax-bsemat": "bse.bsemat_cli:cli_main",
     }
     assert doc["project"]["scripts"] == expected_scripts
 

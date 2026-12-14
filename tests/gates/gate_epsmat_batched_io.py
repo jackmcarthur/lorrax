@@ -291,12 +291,15 @@ def main():
     print(f"EPSMAT_BATCHED rank={rank} calls (per-q, batched): {report}", flush=True)
     rows_eps = nq_store - 1
     assert report["export bundle opens"][1] == 1, report
-    # The projection also opens its output, a copy of the bundle with the same name.
-    assert report["project bundle opens"][1] == 2, report
+    # Projection reads source bundle once and writes its output via an atomic staging .tmp.
+    assert report["project bundle opens"][1] == 1, report
     assert report["project epsmat.h5 SlabIO opens"][1] == 1, report  # [14]
     assert report["project epsmat.h5 matrix reads"] == (2 * rows_eps, rows_eps), report  # [14]
     for key, (s, b) in report.items():
-        assert b < s, (key, report)
+        if rank > 0 and "h5py opens" in key:
+            assert b == 0, (key, report)
+        else:
+            assert b < s, (key, report)
     print(f"EPSMAT_BATCHED PASS rank={rank} {n_cmp} datasets bitwise equal; "
           f"{nq_eps} epsmat q, {nq_store} stored q", flush=True)
     barrier("epsmat_batched.done")

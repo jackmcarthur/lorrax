@@ -250,23 +250,49 @@ def main(argv=None) -> int:
     startup = {r["name"][len("bsemat."):]: float(r["inclusive"]) for r in timing.records()
                if r["depth"] == 0 and (r["name"] == "bsemat.imports"
                                        or r["name"].startswith("bsemat.runtime_stack."))}
-    if jax.process_index() == 0:
+    from common.collectives import rank0_transaction
+    from file_io.commit_state import _reserve_staging_path
+
+    def _atomic_json(path: str, payload) -> None:
+        staging = _reserve_staging_path(path)
+        try:
+            with open(staging, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=1, default=str)
+            os.replace(staging, path)
+        except BaseException:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+            raise
+
+    def _write_receipts():
         timing.report(print_fn=log.info, title="--- bsemat timing (s) ---", max_depth=1, wall=wall)
         for s in ss:
             s["stages"]["startup"] = startup
             s["wall_process_s"] = wall
             path = a.summary if a.summary and len(ss) == 1 else os.path.splitext(s["out_path"])[0] + ".json"
-            with open(path, "w") as fh:
-                json.dump(s, fh, indent=1, default=str)
+            _atomic_json(path, s)
             log.info(f"[bsemat] wrote {s['out_path']} in {s['wall_total_s']:.1f} s from the load "
                      f"(own stages {sum(s['stages']['output'].values()):.1f} s, rows "
                      f"{s['wall_rows_s']:.1f} s, peak device {s['peak_device_bytes'] / 2**30:.2f} GiB)")
         if a.summary and len(ss) > 1:
-            with open(a.summary, "w") as fh:
-                json.dump(ss, fh, indent=1, default=str)
+            _atomic_json(a.summary, ss)
+
+    target_receipt = a.summary or (os.path.splitext(ss[0]["out_path"])[0] + ".json" if ss else a.output)
+    rank0_transaction(target_receipt, stage="bsemat.receipts", write=_write_receipts)
+    return 0
+
+
+def cli_main(argv=None) -> int:
+    """Console-script entry point: validate argv pre-runtime, run, and finalize."""
+    from runtime.cli_seam import refuse_bad_argv
+    from runtime import run_main_and_finalize
+
+    refuse_bad_argv(build_parser(), argv)
+    run_main_and_finalize(lambda: main(argv))
     return 0
 
 
 if __name__ == "__main__":
-    from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+    cli_main()

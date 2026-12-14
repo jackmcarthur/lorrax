@@ -182,9 +182,14 @@ def midgap_ry(wfn_file, nband):
         ifmax = np.asarray(w["mf_header/kpoints/ifmax"][()], dtype=np.int64)
     nb = min(int(nband), el.shape[-1])
     cells = list(np.ndindex(ifmax.shape))
-    vbm = max(float(el[s, k, : ifmax[s, k]].max()) for s, k in cells)
-    cbm = min(float(el[s, k, ifmax[s, k]: nb].min()) for s, k in cells)
-    return 0.5 * (vbm + cbm)
+    occ = [float(el[s, k, : min(int(ifmax[s, k]), nb)].max()) for s, k in cells if ifmax[s, k] > 0 and nb > 0]
+    unocc = [float(el[s, k, int(ifmax[s, k]): nb].min()) for s, k in cells if int(ifmax[s, k]) < nb]
+    if not occ or not unocc:
+        raise ValueError(
+            f"midgap_ry: {wfn_file} has no {'occupied' if not occ else 'unoccupied'} bands "
+            f"within nband={nb} (ifmax range [{int(ifmax.min())}, {int(ifmax.max())}])"
+        )
+    return 0.5 * (max(occ) + min(unocc))
 
 
 def create_epsmat_file(path, *, wfn_file, qpts, qgrid, nmtx, ecuts, nband,
