@@ -82,6 +82,7 @@ import abc
 import atexit
 import concurrent.futures
 import contextlib
+import functools
 import itertools
 import logging
 import math
@@ -129,8 +130,12 @@ __all__ = [
     # host staging without a collective
     "HostSpill",
     "is_host_spill",
+    "is_ram_q_host_spill",
     "is_disk_spill",
     "is_q_spill",
+    "q_host_spill_slot",
+    "init_q_host_spill_slot",
+    "set_q_host_spill_shard",
     "disk_q_spill_policy",
     "tier_pin_policy",
     "should_use_disk_q_spill",
@@ -3954,6 +3959,28 @@ def is_host_spill(obj) -> bool:
     return isinstance(obj, (HostSpill, QSpillBase)) or is_disk_spill(obj)
 
 
+def is_ram_q_host_spill(obj) -> bool:
+    """Return True iff ``obj`` is an in-RAM :class:`QHostSpill` (not disk spill or row view)."""
+    return isinstance(obj, QHostSpill)
+
+
+def q_host_spill_slot(spill: QHostSpill, q_idx: int):
+    """Return the per-device host shard dict at slot ``q_idx`` of an in-RAM :class:`QHostSpill`."""
+    return spill.q_shards[int(q_idx)]
+
+
+def init_q_host_spill_slot(spill: QHostSpill, q_idx: int) -> dict:
+    """Initialize an empty per-device host shard dict at slot ``q_idx`` and return it."""
+    slot: dict = {}
+    spill.q_shards[int(q_idx)] = slot
+    return slot
+
+
+def set_q_host_spill_shard(spill: QHostSpill, q_idx: int, dev, arr) -> None:
+    """Assign host buffer ``arr`` for device ``dev`` at slot ``q_idx`` of an in-RAM :class:`QHostSpill`."""
+    spill.q_shards[int(q_idx)][dev] = arr
+
+
 def ensure_q_host_spill(obj, *, consume: bool = True) -> QHostSpill:
     """Return a :class:`QHostSpill` (or :class:`QDiskSpill`) from a spill or ``jax.Array``.
 
@@ -4337,6 +4364,28 @@ def stream_q_host_row_slab_4d(
     )
 
 
+@functools.lru_cache(maxsize=32)
+def _get_unmeshed_stream_zeros_fn(global_shape: tuple[int, ...], j_dtype, sharding_4d):
+    import jax
+    import jax.numpy as jnp
+
+    def _mk_zeros():
+        return jnp.zeros(global_shape, dtype=j_dtype)
+
+    return jax.jit(_mk_zeros, out_shardings=sharding_4d)
+
+
+@functools.lru_cache(maxsize=32)
+def _get_unmeshed_stream_upd_4d_fn(sharding_4d):
+    import jax
+    import jax.numpy as jnp
+
+    def _upd_4d(dst, st, qi, ri, ci):
+        return jax.lax.dynamic_update_slice(dst, st, (jnp.int32(0), qi, ri, ci))
+
+    return jax.jit(_upd_4d, donate_argnums=(0,), out_shardings=sharding_4d)
+
+
 def stream_q_host_subtile_4d(
     spill: QHostSpill,
     rs: int,
@@ -4427,7 +4476,7 @@ def stream_q_host_subtile_4d(
     if mesh is not None:
         zero_fn = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)
     else:
-        zero_fn = jax.jit(lambda: jnp.zeros(global_shape, dtype=j_dtype), out_shardings=sharding_4d)
+        zero_fn = _get_unmeshed_stream_zeros_fn(global_shape, j_dtype, sharding_4d)
     out = zero_fn()
     if sm == 0 or sn == 0:
         jax.block_until_ready(out)
@@ -4452,13 +4501,7 @@ def stream_q_host_subtile_4d(
         def _put_idx(val: int):
             return device_put_process_local_cached(np.int32(val), rep)
     else:
-        upd_4d_fn = jax.jit(
-            lambda dst, st, qi, ri, ci: jax.lax.dynamic_update_slice(
-                dst, st, (jnp.int32(0), qi, ri, ci)
-            ),
-            donate_argnums=(0,),
-            out_shardings=sharding_4d,
-        )
+        upd_4d_fn = _get_unmeshed_stream_upd_4d_fn(sharding_4d)
         _idx_dev = local_devices[0]
         def _put_idx(val: int):
             return jax.device_put(np.int32(val), _idx_dev)
@@ -4795,6 +4838,29 @@ def replicate_to_mesh(host_array, mesh):
 # ---------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=32)
+def _transpose_xy_jit(ndim: int, mesh, is_bool: bool = False):
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    p = int(mesh.shape["x"])
+    if int(mesh.shape["y"]) != p:
+        raise ValueError(f"transpose_xy: mesh {dict(mesh.shape)} is not square")
+    spec = P(*((None,) * (int(ndim) - 2)), "x", "y")
+    sh = NamedSharding(mesh, spec)
+    sm = shard_map(
+        lambda t: to_transpose_partner(jnp.swapaxes(t, -1, -2), p),
+        mesh=mesh, in_specs=spec, out_specs=spec,
+    )
+    if is_bool:
+        def _run_bool(x):
+            return sm(x.astype(jnp.uint8)).astype(jnp.bool_)
+        return jax.jit(_run_bool, out_shardings=sh)
+    return jax.jit(sm, out_shardings=sh)
+
+
 def transpose_xy(x, mesh):
     """``swapaxes(x, -1, -2)`` of ``x`` sharded ``P(..., 'x', 'y')`` on the square mesh.
 
@@ -4806,20 +4872,23 @@ def transpose_xy(x, mesh):
     (μ, ν) pair: the local transpose.  Traceable under ``jit``; values are
     moved, never recomputed.
     """
+    import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
     if mesh is None:
         return jnp.swapaxes(x, -1, -2)
-    if x.dtype == jnp.bool_:          # collectives move bytes, not predicates
-        return transpose_xy(x.astype(jnp.uint8), mesh).astype(jnp.bool_)
-    from jax import shard_map
     p = int(mesh.shape["x"])
     if int(mesh.shape["y"]) != p:
         raise ValueError(f"transpose_xy: mesh {dict(mesh.shape)} is not square")
-    spec = P(*((None,) * (x.ndim - 2)), "x", "y")
-    return shard_map(
-        lambda t: to_transpose_partner(jnp.swapaxes(t, -1, -2), p),
-        mesh=mesh, in_specs=spec, out_specs=spec)(x)
+    if isinstance(x, jax.core.Tracer):
+        if x.dtype == jnp.bool_:      # collectives move bytes, not predicates
+            return transpose_xy(x.astype(jnp.uint8), mesh).astype(jnp.bool_)
+        from jax import shard_map
+        spec = P(*((None,) * (x.ndim - 2)), "x", "y")
+        return shard_map(
+            lambda t: to_transpose_partner(jnp.swapaxes(t, -1, -2), p),
+            mesh=mesh, in_specs=spec, out_specs=spec)(x)
+    return _transpose_xy_jit(int(x.ndim), mesh, bool(x.dtype == jnp.bool_))(x)
 
 
 def to_transpose_partner(t, p: int):
@@ -4959,7 +5028,7 @@ def _psum_kernel(ndim: int, mesh):
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
 
-    key = (int(ndim), id(mesh))
+    key = (int(ndim), _stream_mesh_key(mesh))
     fn = _PSUM_KERNELS.get(key)
     if fn is None:
         rest = (None,) * int(ndim)

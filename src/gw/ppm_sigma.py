@@ -80,10 +80,10 @@ class PPMBuildResult:
     disk_pole_store: object | None = None
 
 
-@lru_cache(maxsize=2)
-def _residue_program(space):
-    def _branch_residue(b, d):
-        return b + d if space == "cond" else b - d
+@lru_cache(maxsize=1)
+def _residue_program():
+    def _branch_residue(b, d, sign):
+        return b + sign.astype(jnp.finfo(d.dtype).dtype) * d
     return jax.jit(_branch_residue)
 
 
@@ -104,8 +104,14 @@ def _residue_for_space(space: str, B_q, B_odd_q=None, *, mesh_xy):
             f"_residue_for_space: space must be 'cond' or 'val'; got {space!r}")
     if B_odd_q is None:
         return B_q
+    from common.collectives import device_put_process_local_cached
     from .ppm_accumulators import _run_priced
-    return _run_priced(_residue_program(space), B_q, B_odd_q, mesh=mesh_xy,
+    sign_val = np.float64(1.0 if space == "cond" else -1.0)
+    sign_arg = (
+        device_put_process_local_cached(sign_val, NamedSharding(mesh_xy, P()))
+        if mesh_xy is not None else jnp.asarray(sign_val)
+    )
+    return _run_priced(_residue_program(), B_q, B_odd_q, sign_arg, mesh=mesh_xy,
                        label="Sigma branch residue")
 
 
@@ -426,21 +432,28 @@ class OnShellSigma:
         """The difference of two evaluations of one request (the ordered-residue twin)."""
         if other.request is not self.request:
             raise ValueError("OnShellSigma: a difference needs one request")
-        sub = _on_shell_binop_fn(self.mesh_xy, sub=True)
-        return replace(self, slots=sub(self.slots, other.slots),
-                       pair=None if self.pair is None else sub(self.pair, other.pair))
+        sub = _on_shell_binop_fn(self.mesh_xy)
+        sign = _on_shell_sign(self.mesh_xy, sub=True)
+        return replace(self, slots=sub(self.slots, other.slots, sign),
+                       pair=None if self.pair is None else sub(self.pair, other.pair, sign))
 
     def block_until_ready(self):
         jax.block_until_ready((self.pair, self.slots))
         return self
 
 
+def _on_shell_sign(mesh_xy, *, sub: bool):
+    from common.collectives import device_put_process_local_cached
+    return device_put_process_local_cached(
+        np.float64(-1.0 if sub else 1.0), NamedSharding(mesh_xy, P()))
+
+
 @lru_cache(maxsize=16)
-def _on_shell_binop_fn(mesh_xy, sub: bool = False):
-    def _binop(a, b):
+def _on_shell_binop_fn(mesh_xy):
+    def _binop(a, b, sign):
         if a is None:
             return None
-        return a - b if sub else a + b
+        return a + sign.astype(jnp.finfo(b.dtype).dtype) * b
     return jax.jit(_binop, out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
@@ -623,9 +636,10 @@ def add_on_shell_term(point: OnShellSigma, term) -> OnShellSigma:
     if isinstance(term, OnShellSigma):
         if term.request is not point.request:
             raise ValueError("on-shell term: evaluated on a different request")
-        add = _on_shell_binop_fn(point.mesh_xy, sub=False)
-        return replace(point, slots=add(point.slots, term.slots),
-                       pair=(None if point.pair is None else add(point.pair, term.pair)))
+        add = _on_shell_binop_fn(point.mesh_xy)
+        sign = _on_shell_sign(point.mesh_xy, sub=False)
+        return replace(point, slots=add(point.slots, term.slots, sign),
+                       pair=(None if point.pair is None else add(point.pair, term.pair, sign)))
     if term.ndim != 3:
         raise ValueError(f"on-shell term: a static (nk, nb, nb) term, got {term.shape}")
     pair, slots = _on_shell_static_term_fn(point.mesh_xy, point.request.n_table)(
@@ -3507,42 +3521,54 @@ def window_sigma_plan(config, *, head=None, session=None, frequencies_abs_ry=Non
                 host_occ=(None if host_occ is None else np.asarray(host_occ, np.float64)))
 
 
-@lru_cache(maxsize=8)
-def _window_rotation_fn(b_lo, n_a, nmu_sharding, mun_sharding, full_nmu, full_mun):
+@lru_cache(maxsize=16)
+def _window_rotation_fn(n_a, nmu_sharding, mun_sharding, full_nmu, full_mun):
     """psi_A -> psi_A U on both faces, every other band untouched (Eq. 2)."""
-    win = slice(int(b_lo), int(b_lo) + int(n_a))
+    na = int(n_a)
 
-    def rotate(psi_nmu, psi_mun, U, keep):
+    def rotate(psi_nmu, psi_mun, U, keep, b_lo):
         keep_n = keep.astype(psi_nmu.dtype)
-        rot_n = jnp.einsum("kmsu,kmi->kisu", psi_nmu[:, win], U.astype(psi_nmu.dtype))
-        rot_m = jnp.einsum("ksum,kmi->ksui", psi_mun[..., win], U.astype(psi_mun.dtype))
-        psi_nmu = (psi_nmu * keep_n[None, :, None, None]).at[:, win].set(rot_n)
-        psi_mun = (psi_mun * keep_n[None, None, None, :]).at[..., win].set(rot_m)
+        sub_n = jax.lax.dynamic_slice_in_dim(psi_nmu, b_lo, na, axis=1)
+        sub_m = jax.lax.dynamic_slice_in_dim(psi_mun, b_lo, na, axis=3)
+        rot_n = jnp.einsum("kmsu,kmi->kisu", sub_n, U.astype(psi_nmu.dtype))
+        rot_m = jnp.einsum("ksum,kmi->ksui", sub_m, U.astype(psi_mun.dtype))
+        psi_nmu = jax.lax.dynamic_update_slice_in_dim(
+            psi_nmu * keep_n[None, :, None, None], rot_n, b_lo, axis=1)
+        psi_mun = jax.lax.dynamic_update_slice_in_dim(
+            psi_mun * keep_n[None, None, None, :], rot_m, b_lo, axis=3)
         return psi_nmu, psi_mun
     return jax.jit(rotate, out_shardings=(nmu_sharding, mun_sharding))
 
 
-@lru_cache(maxsize=8)
-def _window_rotation_nmu_fn(b_lo, n_a, nmu_sharding, full_nmu):
+@lru_cache(maxsize=16)
+def _window_rotation_nmu_fn(n_a, nmu_sharding, full_nmu):
     """psi_A -> psi_A U on psi_nmu only (1× parent storage, Eq. 2)."""
-    win = slice(int(b_lo), int(b_lo) + int(n_a))
+    na = int(n_a)
 
-    def rotate(psi_nmu, U, keep):
+    def rotate(psi_nmu, U, keep, b_lo):
         keep_n = keep.astype(psi_nmu.dtype)
-        rot_n = jnp.einsum("kmsu,kmi->kisu", psi_nmu[:, win], U.astype(psi_nmu.dtype))
-        return (psi_nmu * keep_n[None, :, None, None]).at[:, win].set(rot_n)
+        sub_n = jax.lax.dynamic_slice_in_dim(psi_nmu, b_lo, na, axis=1)
+        rot_n = jnp.einsum("kmsu,kmi->kisu", sub_n, U.astype(psi_nmu.dtype))
+        return jax.lax.dynamic_update_slice_in_dim(
+            psi_nmu * keep_n[None, :, None, None], rot_n, b_lo, axis=1)
     return jax.jit(rotate, out_shardings=nmu_sharding)
 
 
 def _rotate_faces(psi_nmu, psi_mun, U, b_lo, keep):
+    from common.collectives import device_put_process_local_cached
+    sh = psi_nmu.sharding
+    rep = NamedSharding(sh.mesh, P()) if isinstance(sh, NamedSharding) else sh
+    u_dev = device_put_process_local_cached(U, rep)
+    keep_dev = device_put_process_local_cached(keep, rep)
+    blo_dev = device_put_process_local_cached(np.int32(b_lo), rep)
     if psi_mun is None:
         fn = _window_rotation_nmu_fn(
-            int(b_lo), int(U.shape[-1]), psi_nmu.sharding, tuple(psi_nmu.shape),
+            int(U.shape[-1]), psi_nmu.sharding, tuple(psi_nmu.shape),
         )
-        return fn(psi_nmu, jnp.asarray(U), jnp.asarray(keep)), None
-    fn = _window_rotation_fn(int(b_lo), int(U.shape[-1]), psi_nmu.sharding, psi_mun.sharding,
+        return fn(psi_nmu, u_dev, keep_dev, blo_dev), None
+    fn = _window_rotation_fn(int(U.shape[-1]), psi_nmu.sharding, psi_mun.sharding,
                              tuple(psi_nmu.shape), tuple(psi_mun.shape))
-    return fn(psi_nmu, psi_mun, jnp.asarray(U), jnp.asarray(keep))
+    return fn(psi_nmu, psi_mun, u_dev, keep_dev, blo_dev)
 
 
 #: The internal-line pairings of a non-diagonal line (``window_sigma_c``'s ``pairing``,
@@ -3784,13 +3810,16 @@ def _with_frequencies(request: OnShellRequest, extra_ry) -> OnShellRequest:
 
 
 @lru_cache(maxsize=16)
-def _window_block_fn(mesh_xy, b_lo, n_a, ndim):
+def _window_block_fn(mesh_xy, n_a, ndim):
     """The window block [b_lo, b_lo + n_a)^2 of a band-sharded Sigma, replicated."""
-    win = slice(int(b_lo), int(b_lo) + int(n_a))
+    na = int(n_a)
+    ax0 = int(ndim) - 2
+    ax1 = int(ndim) - 1
     rep = NamedSharding(mesh_xy, P())
 
-    def _slice_win(a):
-        return a[..., win, win]
+    def _slice_win(a, b_lo):
+        sub = jax.lax.dynamic_slice_in_dim(a, b_lo, na, axis=ax0)
+        return jax.lax.dynamic_slice_in_dim(sub, b_lo, na, axis=ax1)
     return jax.jit(_slice_win, out_shardings=rep)
 
 
@@ -4222,9 +4251,12 @@ def window_sigma_c(wfns, poles, window: dict, plan: dict, *, meta, mesh_xy, omeg
             head, enk_ry=enk_l[:, :nb_sig], occupations=pop_l[:, :nb_sig],
             efermi_ry=float(efermi_ry))
 
-    from common.collectives import gather_to_host
-    block4 = _window_block_fn(mesh_xy, b_lo, n_a, 4)
-    block3 = _window_block_fn(mesh_xy, b_lo, n_a, 3)
+    from common.collectives import device_put_process_local_cached, gather_to_host
+    _blo_dev = device_put_process_local_cached(np.int32(b_lo), NamedSharding(mesh_xy, P()))
+    _block4_fn = _window_block_fn(mesh_xy, n_a, 4)
+    _block3_fn = _window_block_fn(mesh_xy, n_a, 3)
+    block4 = lambda a: _block4_fn(a, _blo_dev)
+    block3 = lambda a: _block3_fn(a, _blo_dev)
     first = lambda x: x.point(0) if hasattr(x, "point") else x
     Uh = np.conj(np.swapaxes(U, -1, -2))
     if rho_w is not None:

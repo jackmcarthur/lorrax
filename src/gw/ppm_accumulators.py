@@ -90,7 +90,7 @@ class WindowTable:
         return sum(int(v.nbytes) for v in self.fields.values())
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _window_pick_program(replicated, grid=False):
     """``(table, w) -> (t_pad, pack, n_active, extras, w + 1)`` for row ``w``, on device.
 
@@ -128,7 +128,7 @@ def _window_pick_program(replicated, grid=False):
     return jax.jit(pick, out_shardings=replicated)
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def _zeros_program(sharding, shapes):
     """The accumulator's zero totals, made on device (no fill-value transfer)."""
     def _zeros():

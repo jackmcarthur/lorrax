@@ -534,9 +534,10 @@ def test_w27f_5_mpa_sigma_spill_4d_uses_write_q_host_slice_and_gates_pre_faces(m
     from common import collectives
     from gw.mpa import sigma as mpa_sigma
 
-    # A) Verify zero copy_to_host_async remains in mpa/sigma.py and _pre_subtile_faces is gated.
-    src_text = (REPO_ROOT / "src" / "gw" / "mpa" / "sigma.py").read_text(encoding="utf-8")
-    assert "copy_to_host_async" not in src_text
+    # A) Verify zero copy_to_host_async remains in mpa/{sigma,sigma_pole_source}.py and _pre_subtile_faces is gated.
+    for rel_name in ("sigma.py", "sigma_pole_source.py"):
+        src_text = (REPO_ROOT / "src" / "gw" / "mpa" / rel_name).read_text(encoding="utf-8")
+        assert "copy_to_host_async" not in src_text, f"copy_to_host_async found in {rel_name}"
     fn_src = inspect.getsource(mpa_sigma.compute_sigma_c_mpa_omega_grid)
     assert "if ((tangential or not host_staged)" in fn_src
     assert "_pre_subtile_faces = None" in fn_src.split("integrate_sigma_store(")[0].split("else:")[-1]

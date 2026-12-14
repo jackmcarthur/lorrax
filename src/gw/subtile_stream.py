@@ -1683,7 +1683,12 @@ def stream_passes(carry, *, mesh, plan, weights, count, node_rows, prepare, only
             def one(_, j):
                 n = c * chunk + j
                 return None, jax.lax.cond(n < count, lambda: node_rows(ops, n), skipped)
-            _, rows = jax.lax.scan(one, None, jnp.arange(chunk, dtype=jnp.int32), unroll=1)
+            _, rows = jax.lax.scan(
+                one,
+                None,
+                jax.lax.optimization_barrier(jnp.arange(chunk, dtype=jnp.int32)),
+                unroll=1,
+            )
             # Read behind a barrier: a counter-indexed slice must not be
             # rematerialized after the counter's in-place increment.
             w = jax.lax.optimization_barrier(

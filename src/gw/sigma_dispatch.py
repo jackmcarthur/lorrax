@@ -49,7 +49,7 @@ from common.log import get_logger, message
 
 log = get_logger(__name__)
 
-from common.collectives import device_put_process_local
+from common.collectives import device_put_process_local, device_put_process_local_cached
 from common.units import RYD_TO_EV
 from runtime.padding import PaddedAxis
 from .gw_config import (
@@ -374,6 +374,74 @@ def _concat_axis0_fn(sharding):
     return jax.jit(_concat, out_shardings=sharding)
 
 
+def _k_slab_out_sharding(sharding, k_axis: int):
+    """Preserve ``sharding`` when axis 0 and ``k_axis`` are unsharded, else ``None``."""
+    if not isinstance(sharding, NamedSharding):
+        return None
+    spec = tuple(sharding.spec)
+    if (len(spec) == 0 or spec[0] is None) and (
+        k_axis >= len(spec) or spec[k_axis] is None
+    ):
+        return sharding
+    return None
+
+
+def _moved_axis0_sharding(sharding, k_axis: int):
+    """Sharding after ``moveaxis(..., k_axis, 0)`` if ``sharding`` is a ``NamedSharding``."""
+    from jax.sharding import PartitionSpec as P
+    if not isinstance(sharding, NamedSharding):
+        return None
+    spec = list(sharding.spec)
+    if len(spec) <= k_axis:
+        spec.extend([None] * (k_axis + 1 - len(spec)))
+    ax = spec.pop(k_axis)
+    spec.insert(0, ax)
+    return NamedSharding(sharding.mesh, P(*spec))
+
+
+@lru_cache(maxsize=32)
+def _slice_select_k_slab_fn(out_sharding, k_axis: int, width: int):
+    """Fused axis-0 dynamic slice + k-row gather along ``k_axis`` (1 compile across ``i0``)."""
+    ax = int(k_axis)
+    w = int(width)
+
+    def _slab(value, start, rows):
+        part = jax.lax.dynamic_slice_in_dim(value, start, w, axis=0)
+        return jnp.take(part, rows, axis=ax)
+
+    if out_sharding is None:
+        return jax.jit(_slab)
+    return jax.jit(_slab, out_shardings=out_sharding)
+
+
+@lru_cache(maxsize=32)
+def _slice_moveaxis_to_0_fn(out_sharding, k_axis: int, width: int):
+    """Cached axis-0 dynamic slice + ``moveaxis(..., k_axis, 0)`` (1 compile across ``i0``)."""
+    ax = int(k_axis)
+    w = int(width)
+
+    def _slab(value, start):
+        part = jax.lax.dynamic_slice_in_dim(value, start, w, axis=0)
+        return jnp.moveaxis(part, ax, 0)
+
+    if out_sharding is None:
+        return jax.jit(_slab)
+    return jax.jit(_slab, out_shardings=out_sharding)
+
+
+@lru_cache(maxsize=32)
+def _moveaxis_from_0_fn(out_sharding, k_axis: int):
+    """Cached ``moveaxis(..., 0, k_axis)`` (1 compile across slabs)."""
+    ax = int(k_axis)
+
+    def _back(part):
+        return jnp.moveaxis(part, 0, ax)
+
+    if out_sharding is None:
+        return jax.jit(_back)
+    return jax.jit(_back, out_shardings=out_sharding)
+
+
 def sigma_result_on_kset(
     result: SigmaResult, *, kset: str, nk: int,
     select_rows: Callable | None = None,
@@ -451,14 +519,42 @@ def sigma_result_on_kset(
                 # a second 15.2 GB/rank cube).  Axis 0 is not the k axis,
                 # so selecting k slab by slab is the same gather; each slab
                 # costs at most ~1 GiB per device.
+                from jax.sharding import PartitionSpec as P
                 n_lead = int(shape[0])
                 per_row = max(1, value.nbytes // max(1, n_lead))
                 per_dev = per_row / max(1, len(value.sharding.device_set))
                 step = max(1, min(n_lead, int(2**30 // max(1.0, per_dev))))
+                val_sh = value.sharding
+                out_sh = _k_slab_out_sharding(val_sh, k_axis)
+                rep_sh = (
+                    NamedSharding(val_sh.mesh, P())
+                    if isinstance(val_sh, NamedSharding)
+                    else val_sh
+                )
+                sel_self = getattr(select_rows, "__self__", None)
+                sel_rows_host = (
+                    getattr(sel_self, "_rows", None)
+                    if getattr(select_rows, "__name__", None) == "select"
+                    else None
+                )
                 parts = []
-                for i0 in range(0, n_lead, step):
-                    part = jnp.moveaxis(value[i0:i0 + step], k_axis, 0)
-                    parts.append(jnp.moveaxis(select_rows(part), 0, k_axis))
+                if sel_rows_host is not None:
+                    rows_dev = device_put_process_local_cached(
+                        np.asarray(sel_rows_host, dtype=np.int32), rep_sh)
+                    for i0 in range(0, n_lead, step):
+                        w = min(step, n_lead - i0)
+                        i0_dev = device_put_process_local_cached(np.int32(i0), rep_sh)
+                        parts.append(
+                            _slice_select_k_slab_fn(out_sh, k_axis, w)(value, i0_dev, rows_dev)
+                        )
+                else:
+                    moved_sh = _moved_axis0_sharding(val_sh, k_axis)
+                    back_fn = _moveaxis_from_0_fn(out_sh, k_axis)
+                    for i0 in range(0, n_lead, step):
+                        w = min(step, n_lead - i0)
+                        i0_dev = device_put_process_local_cached(np.int32(i0), rep_sh)
+                        part = _slice_moveaxis_to_0_fn(moved_sh, k_axis, w)(value, i0_dev)
+                        parts.append(back_fn(select_rows(part)))
                 selected = (parts[0] if len(parts) == 1 else
                             _concat_axis0_fn(parts[0].sharding)(*parts))
                 del parts
