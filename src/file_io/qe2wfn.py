@@ -316,10 +316,17 @@ def _ensure_identity_first(
     return mtrx, tnp, time_rev
 
 
-def _has_origin_inversion(ntran: int, mtrx: np.ndarray, tnp: np.ndarray) -> bool:
-    """Match ``pw2bgw.f90::check_inversion``: -I with zero fractional translation."""
+def _has_origin_inversion(
+    ntran: int,
+    mtrx: np.ndarray,
+    tnp: np.ndarray,
+    sym_time_rev: np.ndarray | None = None,
+) -> bool:
+    """Match ``pw2bgw.f90::check_inversion``: unitary ``-I`` with zero fractional translation."""
     neg_eye = -np.eye(3, dtype=np.int32)
     for i in range(ntran):
+        if sym_time_rev is not None and bool(sym_time_rev[i]):
+            continue
         if np.array_equal(mtrx[i], neg_eye):
             if float(np.sum(np.abs(tnp[i]))) < _EPS6:
                 return True
@@ -441,12 +448,19 @@ def parse_qe_save(
     if out is None:
         raise ValueError(f"{xml_path}: missing <output> section.")
 
-    # Algorithmic checks (matching pw2bgw.f90 lines 384-385)
+    # Algorithmic checks (matching pw2bgw.f90 lines 384-385 + Berry-phase electric field)
     algo = _child(out, "algorithmic_info")
     if _parse_bool(_child_text(algo, "uspp"), default=False):
         raise ValueError(f"{xml_path}: USPP calculations are not supported by BerkeleyGW WFN.h5.")
     if _parse_bool(_child_text(algo, "paw"), default=False):
         raise ValueError(f"{xml_path}: PAW calculations are not supported by BerkeleyGW WFN.h5.")
+    efield_el = _child(inp, "electric_field")
+    efield_pot = (_child_text(efield_el, "electric_potential") or "").strip().lower()
+    if efield_pot in ("berry_phase", "homogenous_field", "homogeneous_field"):
+        raise ValueError(
+            f"{xml_path}: Berry-phase finite electric field ({efield_pot!r}) uses string-ordered "
+            "k-points and non-periodic Bloch gauge, which is not supported by BerkeleyGW WFN.h5."
+        )
 
     conv = _child(out, "convergence_info")
     wf_collected = _parse_bool(_child_text(conv, "wf_collected"), default=True)
@@ -623,10 +637,10 @@ def parse_qe_save(
                 f"real_or_complex=1 (flavor=1) requires nspin=1 and nspinor=1 "
                 f"(got nspin={nspin}, nspinor={nspinor})."
             )
-        if not _has_origin_inversion(ntran, mtrx_pad, tnp_pad):
+        if not _has_origin_inversion(ntran, mtrx_pad, tnp_pad, active_tr):
             raise ValueError(
-                "real_or_complex=1 (flavor=1) requires inversion symmetry about the origin "
-                "(mtrx=-I with tnp=0); use real_or_complex=2 for this system."
+                "real_or_complex=1 (flavor=1) requires unitary inversion symmetry about the origin "
+                "(mtrx=-I with tnp=0 and time_reversal=false); use real_or_complex=2 for this system."
             )
 
     if nspin == 2:
@@ -1826,27 +1840,58 @@ class _ProgressReporter:
             return
         flavor_txt = "complex" if meta.flavor == 2 else "real"
         gamma_txt = "  gamma_only=True" if meta.gamma_only else ""
-        hyb_txt = (
-            f"  hybrid(exx={meta.hybrid.exx_fraction:.3g}"
-            + (
-                f", omega={meta.hybrid.screening_parameter:.3g}"
-                if meta.hybrid.screening_parameter is not None else ""
+        xc_tags: list[str] = []
+        if meta.functional:
+            xc_tags.append(meta.functional)
+        if "dftU" in meta.xc_extensions:
+            xc_tags.append("DFT+U")
+        if "vdW" in meta.xc_extensions:
+            xc_tags.append("vdW")
+        if meta.hybrid is not None:
+            hyb_str = (
+                f"hybrid(exx={meta.hybrid.exx_fraction:.3g}"
+                + (
+                    f", omega={meta.hybrid.screening_parameter:.3g}"
+                    if meta.hybrid.screening_parameter is not None else ""
+                )
+                + ")"
             )
-            + ")"
-            if meta.hybrid is not None else ""
-        )
+            xc_tags.append(hyb_str)
+        xc_txt = f"  xc={'+'.join(xc_tags)}" if xc_tags else ""
         stripe_txt = (
             f"  lustre={stripe_info[0]}x{stripe_info[1] >> 20}MiB"
             if stripe_info is not None else ""
         )
         rank_word = "rank" if mpi_size == 1 else "ranks"
-        self.write_lines(
-            f"[qe2wfn] {meta.save_dir} ({save_format}) -> {out_path}\n"
+        lines = [
+            f"[qe2wfn] {meta.save_dir} ({save_format}) -> {out_path}",
             f"         kpts={meta.nrk}  bands={meta.mnband}  ng={ng:,}  ngktot={ngktot:,}  "
-            f"spin={meta.nspin}x{meta.nspinor}  flavor={meta.flavor} ({flavor_txt}){gamma_txt}\n"
+            f"spin={meta.nspin}x{meta.nspinor}  flavor={meta.flavor} ({flavor_txt}){gamma_txt}",
             f"         size={coeffs_bytes / 1e9:.2f} GB  backend={backend} "
-            f"({mpi_size} {rank_word}){stripe_txt}{hyb_txt}"
-        )
+            f"({mpi_size} {rank_word}){stripe_txt}{xc_txt}",
+        ]
+        if "dftU" in meta.xc_extensions or meta.hybrid is not None:
+            kinds = "/".join(
+                k for k, active in (("DFT+U", "dftU" in meta.xc_extensions), ("hybrid/EXX", meta.hybrid is not None))
+                if active
+            )
+            lines.append(
+                f"[qe2wfn] NOTE: {kinds} detected — WFN.h5 orbitals/eigenvalues are exact; "
+                "qe2wfn writes WFN.h5 only (not BGW vxc.dat/kih.dat/vxc_hybrid.dat)."
+            )
+        n_tr = int(np.count_nonzero(meta.sym_time_rev))
+        if n_tr > 0:
+            lines.append(
+                f"[qe2wfn] NOTE: {n_tr}/{meta.ntran} crystal symmetries include time-reversal (t_rev=true); "
+                "keep data-file-schema.xml alongside WFN.h5 (--copy-schema) for LORRAX "
+                "(stock BerkeleyGW requires no_t_rev=.true. in QE)."
+            )
+        if not meta.gamma_only and bool(np.all(meta.kgrid == 0)):
+            lines.append(
+                "[qe2wfn] NOTE: kgrid=[0, 0, 0] (explicit K_POINTS list in QE XML); "
+                "pass --kgrid NK1 NK2 NK3 [--kshift ...] if downstream BGW/LORRAX needs an explicit grid."
+            )
+        self.write_lines("\n".join(lines))
 
     def update(self, done_items: int, *, force: bool = False) -> None:
         if not self.enabled:
@@ -2160,10 +2205,44 @@ def _fill_band_slab(
 # Backend resolution (auto | slabio | h5py-mpio | h5py-serial)
 # ---------------------------------------------------------------------------
 
+def _sync_schema_copy(src_schema: str | os.PathLike[str], dst_dir: Path) -> None:
+    """Atomically copy ``data-file-schema.xml`` beside ``WFN.h5`` so it never stays stale."""
+    src = Path(src_schema).expanduser().resolve()
+    dst = (dst_dir / "data-file-schema.xml").resolve()
+    if src == dst:
+        return
+    tmp = dst_dir / f".data-file-schema.xml.qe2wfn.{os.getpid()}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _launcher_world_size() -> int:
-    """Best-effort MPI/Slurm rank count from launcher env without initializing MPI/JAX."""
-    for key in ("SLURM_NTASKS", "PMI_SIZE", "PMIX_SIZE", "PALS_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE"):
+    """Best-effort MPI/Slurm rank count from launcher env without initializing MPI/JAX.
+
+    Note: Inside a Slurm batch script (``#SBATCH -n 4``), Slurm exports allocation-level
+    ``SLURM_NTASKS=4`` (and on some sites even ``SLURM_PROCID=0``) in the single-process
+    batch shell where ``SLURM_STEP_ID`` is absent or ``batch`` and ``SLURM_STEP_NUM_TASKS``
+    is unset. Only treat ``SLURM_NTASKS`` as an active multi-rank launch when a real
+    numeric ``srun`` step (``SLURM_STEP_ID`` is digits) or ``SLURM_STEP_NUM_TASKS`` is set.
+    """
+    for key in ("PMI_SIZE", "PMIX_SIZE", "PALS_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE"):
         raw = os.environ.get(key, "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    step_tasks = os.environ.get("SLURM_STEP_NUM_TASKS", "").strip()
+    if step_tasks.isdigit() and int(step_tasks) > 0:
+        return int(step_tasks)
+    step_id = os.environ.get("SLURM_STEP_ID", "").strip()
+    if step_id.isdigit() and int(step_id) < 1_000_000_000 and "SLURM_PROCID" in os.environ:
+        raw = os.environ.get("SLURM_NTASKS", "").strip()
         if raw.isdigit() and int(raw) > 0:
             return int(raw)
     return 1
@@ -3013,9 +3092,7 @@ def _convert_posix_direct(
                 os.replace(tmp_path_str, out_resolved)
                 file_bytes = int(out_resolved.stat().st_size)
                 if copy_schema:
-                    dst_schema = out_resolved.parent / "data-file-schema.xml"
-                    if not dst_schema.exists():
-                        shutil.copy2(meta.schema_path, dst_schema)
+                    _sync_schema_copy(meta.schema_path, out_resolved.parent)
             if use_mpi:
                 file_bytes = int(comm.bcast(file_bytes, root=0))
         except BaseException:
@@ -3435,9 +3512,7 @@ def _convert_slabio(
                 os.replace(tmp_path_str, out_resolved)
                 local_fbytes[0] = int(out_resolved.stat().st_size)
                 if copy_schema:
-                    dst_schema = out_resolved.parent / "data-file-schema.xml"
-                    if not dst_schema.exists():
-                        shutil.copy2(str(plan["schema_path"]), dst_schema)
+                    _sync_schema_copy(str(plan["schema_path"]), out_resolved.parent)
             file_bytes = int(all_gather_processes(local_fbytes)[0, 0])
             barrier("qe2wfn_slabio_done")
         except BaseException:
@@ -3785,9 +3860,7 @@ def _convert_h5py(
                 os.replace(tmp_path_str, out_resolved)
                 file_bytes = int(out_resolved.stat().st_size)
                 if copy_schema:
-                    dst_schema = out_resolved.parent / "data-file-schema.xml"
-                    if not dst_schema.exists():
-                        shutil.copy2(meta.schema_path, dst_schema)
+                    _sync_schema_copy(meta.schema_path, out_resolved.parent)
             if comm is not None and mpi_size > 1:
                 file_bytes = int(comm.bcast(file_bytes, root=0))
         except BaseException:

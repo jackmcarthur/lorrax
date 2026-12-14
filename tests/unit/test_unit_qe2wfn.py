@@ -1389,3 +1389,101 @@ def test_posix_direct_workers_bit_exact_and_wfn_loader(tmp_path, tag, kwargs):
         with pytest.raises(ValueError, match="Non-finite"):
             qe_save_to_wfn_h5(bad_save, bad_out, workers=3, verbose=False)
         assert not bad_out.exists()
+
+
+# ---------------------------------------------------------------------------
+# 14. Hardening: Slurm batch-shell SLURM_NTASKS, copy_schema refresh, Berry-phase,
+#     anti-unitary origin inversion, and DFT+U / t_rev / kgrid=0 notices
+# ---------------------------------------------------------------------------
+
+def test_slurm_batch_shell_launcher_world_size_and_workers(tmp_path, monkeypatch):
+    """SLURM_NTASKS without SLURM_PROCID (batch shell, no srun) must not block --workers N."""
+    import file_io.qe2wfn as qmod
+
+    for k in ("PMI_SIZE", "PMIX_SIZE", "PALS_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE",
+              "SLURM_STEP_NUM_TASKS", "SLURM_STEP_ID", "SLURM_PROCID", "SLURM_NTASKS"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Plain Slurm batch script (#SBATCH -n 4, no srun): SLURM_NTASKS=4 (even with SLURM_PROCID=0)
+    # without numeric SLURM_STEP_ID / SLURM_STEP_NUM_TASKS -> world=1
+    monkeypatch.setenv("SLURM_NTASKS", "4")
+    monkeypatch.setenv("SLURM_PROCID", "0")
+    assert qmod._launcher_world_size() == 1
+    monkeypatch.setenv("SLURM_STEP_ID", "batch")
+    assert qmod._launcher_world_size() == 1
+    monkeypatch.setenv("SLURM_STEP_ID", "4294967294")  # SLURM_BATCH_SCRIPT (0xfffffffe)
+    assert qmod._launcher_world_size() == 1
+
+    save_dir = tmp_path / "batch_slurm.save"
+    _write_synthetic_qe_save(save_dir, nbnd=6, n_occ=2, seed=1401)
+    out_h5 = tmp_path / "WFN_batch.h5"
+    res = qe_save_to_wfn_h5(save_dir, out_h5, workers=2, verify_norm=True, verbose=False)
+    assert res.backend == "posix-direct"
+    assert res.mpi_size == 2
+
+    # Active srun step (numeric SLURM_STEP_ID + SLURM_PROCID + SLURM_NTASKS=4) -> world=4
+    monkeypatch.setenv("SLURM_STEP_ID", "0")
+    assert qmod._launcher_world_size() == 4
+    with pytest.raises(RuntimeError, match="Cannot combine --workers"):
+        qe_save_to_wfn_h5(save_dir, tmp_path / "WFN_bad.h5", workers=2, verbose=False)
+
+
+def test_hardening_refusals_copy_schema_refresh_and_notices(tmp_path, capsys):
+    # 1. Berry-phase electric field safely refused
+    berry_dir = tmp_path / "berry.save"
+    _write_synthetic_qe_save(berry_dir, nbnd=4, n_occ=2, seed=1402)
+    xml_p = berry_dir / "data-file-schema.xml"
+    xml_p.write_text(
+        xml_p.read_text(encoding="utf-8").replace(
+            "</input>",
+            "  <electric_field><electric_potential>Berry_Phase</electric_potential></electric_field>\n  </input>",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Berry-phase finite electric field"):
+        parse_qe_save(berry_dir)
+
+    # 2. Anti-unitary -I (time_reversal=true) must NOT satisfy real_or_complex=1 origin inversion
+    tr_inv_dir = tmp_path / "tr_inv.save"
+    syms_tr = [
+        (np.eye(3, dtype=np.int32), np.zeros(3), False),
+        (-np.eye(3, dtype=np.int32), np.zeros(3), True),
+    ]
+    _write_synthetic_qe_save(tr_inv_dir, symmetries=syms_tr, nbnd=4, n_occ=2, seed=1403)
+    with pytest.raises(ValueError, match="unitary inversion symmetry"):
+        parse_qe_save(tr_inv_dir, real_or_complex=1)
+
+    # 3. --copy-schema refreshes stale data-file-schema.xml atomically
+    stale_dst = tmp_path / "out_dir"
+    stale_dst.mkdir()
+    (stale_dst / "data-file-schema.xml").write_text("<stale/>", encoding="utf-8")
+
+    # 4. DFT+U + t_rev + kgrid=0 emit clear informative notes in banner
+    dftu_dir = tmp_path / "dftu_trev.save"
+    _write_synthetic_qe_save(dftu_dir, symmetries=syms_tr, nbnd=4, n_occ=2, seed=1404)
+    dftu_xml = dftu_dir / "data-file-schema.xml"
+    txt = dftu_xml.read_text(encoding="utf-8")
+    txt = txt.replace(
+        "<functional>PBE</functional>",
+        "<functional>PBE</functional>\n      <dftU new_format=\"true\"><lda_plus_u_kind>0</lda_plus_u_kind></dftU>",
+    )
+    # Remove monkhorst_pack tag to simulate explicit K_POINTS crystal list -> kgrid=[0, 0, 0]
+    import re as _re
+    txt = _re.sub(r"<monkhorst_pack[^>]*>.*?</monkhorst_pack>", "", txt)
+    dftu_xml.write_text(txt, encoding="utf-8")
+
+    qe_save_to_wfn_h5(
+        dftu_dir,
+        stale_dst / "WFN_dftu.h5",
+        copy_schema=True,
+        verify_norm=True,
+        verbose=True,
+    )
+    out = capsys.readouterr().out
+    assert "DFT+U" in out
+    assert "WFN.h5 only" in out
+    assert "time-reversal (t_rev=true)" in out
+    assert "kgrid=[0, 0, 0]" in out
+    # Stale schema was atomically overwritten with fresh XML
+    assert (stale_dst / "data-file-schema.xml").read_text(encoding="utf-8") == dftu_xml.read_text(encoding="utf-8")
+
