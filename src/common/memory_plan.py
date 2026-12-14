@@ -2775,12 +2775,19 @@ def build_kmeans_memory_plan(
     tile = _tile_bytes_default()
     step_mode = str(refine_step or "face").strip().lower()
     lim_ref = float(limit_bytes or total_bytes or budget_bytes or (80e9))
-    is_cuda = str(backend).upper() == "CUDA"
+    backend_u = str(backend).upper()
+    is_cuda = backend_u == "CUDA"
+    is_rocm = backend_u == "ROCM"
 
-    def _face_refine_bytes(p: int) -> tuple[float, str, str]:
-        from centroid.refine_face import _EXACT_PHASE_BYTES, grid_bytes_per_device
+    def _face_refine_bytes(p: int) -> tuple[float, float, str, str]:
+        from centroid.refine_face import (
+            _EXACT_PHASE_BYTES, _U_GRID_RESIDENT_FRACTION, FACE_L_HOST_FP32,
+            _owners_matrix_bytes, grid_bytes_per_device,
+        )
         from centroid.refine_sketch import default_sketch, floor_sketch
-        from centroid.refine_stage import FACE_GRID_FRACTION, FACE_GRID_MIN_PW, FACE_NUFFT, VALIDATION_PROBES, face_bytes_estimate
+        from centroid.refine_stage import (
+            FACE_GRID_FRACTION, FACE_GRID_MIN_PW, FACE_NUFFT, VALIDATION_PROBES, face_bytes_estimate,
+        )
 
         if p == ranks:
             m_px, m_py = px, py
@@ -2792,19 +2799,24 @@ def build_kmeans_memory_plan(
         k_floor = floor_sketch(nc, nk)
         n_occ_eff = int(n_occ) if n_occ > 0 else min(nb, max(1, nb // 4))
         n_j_eff = int(n_judged) if n_judged > 0 else min(nb, max(1, n_occ_eff))
-        # Determine route (owners vs 1-q mesh Cholesky)
+        # Determine route (owners vs 1-q mesh Cholesky) using exact multi-q owners peak
         lcm = math.lcm(m_px, m_py)
         n_pad_own = -(-nc // lcm) * lcm
-        on_mesh = (4.0 * c128 * n_pad_own * n_pad_own) > (0.5 * lim_ref)
+        on_mesh = _owners_matrix_bytes(n_pad_own, nk_stored, nd) > (0.5 * lim_ref)
         route = "mesh" if on_mesh else "owners"
-        use_chol = on_mesh and (m_px == m_py) and is_cuda
+        use_chol = on_mesh and (m_px == m_py) and (is_cuda or is_rocm)
         ws_b = 0.0
         ctx_b = 0.0
+        n_pad_m = -(-nc // nd) * nd
         if on_mesh and is_cuda:
-            local = max(1, -(-nc // nd) * m_py)
+            local = max(1, n_pad_m // m_px)
             ws_b = float(max(512 << 20, 10 * (local + 256) * 256 * 16))
             ctx_b = float(1.0e9 if use_chol else 2.0e9)
-        # Estimate g_bounds when not explicitly provided (cube-root of FFT box / 4)
+        elif on_mesh and is_rocm:
+            face_tile = c128 * (n_pad_m // m_px) * (n_pad_m // m_py)
+            ws_b = float(2.0 * face_tile) if use_chol else 0.0
+            ctx_b = 0.0
+        # Estimate g_bounds when not explicitly provided (cube-root of G-sphere)
         if g_bounds is not None:
             gb = tuple(int(v) for v in g_bounds)
         elif ng > 0:
@@ -2814,31 +2826,48 @@ def build_kmeans_memory_plan(
         else:
             gb = (4, 4, 4)
 
-        def _est_for_k(k_val: int) -> float:
+        def _est_for_k(k_val: int) -> tuple[float, float]:
             n_sk = min(nb, 4 * k_val)
             w_n, sig_n = FACE_NUFFT
+            u_grid_host_b = 0.0
             if ng >= FACE_GRID_MIN_PW:
                 g_b = float(grid_bytes_per_device(nk_stored, n_sk * ns, gb, nd, w_n, sig_n))
-                orb_b = g_b if g_b <= FACE_GRID_FRACTION * lim_ref else (
-                    c128 * (-(-nk_stored // nd)) * n_sk * ns * ng + min(48.0 * ng * nc, float(_EXACT_PHASE_BYTES)))
+                if g_b <= FACE_GRID_FRACTION * lim_ref:
+                    res_cap = _U_GRID_RESIDENT_FRACTION * lim_ref
+                    orb_b = min(g_b, res_cap) if g_b > res_cap else g_b
+                    u_grid_host_b = max(0.0, g_b - orb_b)
+                else:
+                    orb_b = c128 * (-(-nk_stored // nd)) * n_sk * ns * ng + min(48.0 * ng * nc, float(_EXACT_PHASE_BYTES))
             else:
                 orb_b = c128 * (-(-nk_stored // nd)) * n_sk * ns * ng + min(48.0 * ng * nc, float(_EXACT_PHASE_BYTES))
-            return face_bytes_estimate(
+            dev_est = face_bytes_estimate(
                 n_k=nk, n_s=ns, n_g=ng, n_points=nc, n_q=nk_stored, n_probes=int(n_probes),
                 n_validation=VALIDATION_PROBES, sketch=(min(n_j_eff, k_val), min(nb, 3 * k_val)),
                 n_sketch=n_sk, n_judged=n_j_eff, n_occ=n_occ_eff, mesh_shape=(m_px, m_py),
                 orbit_bytes=orb_b, limit_bytes=lim_ref, route=route, q_group=1,
                 solver_bytes=ws_b, cholesky_mesh=use_chol, provider_context_bytes=ctx_b,
             )
+            # Host-RAM spill peak per rank: u_grid_spill + cached FP32 L_host + overflow all-q Gram spills
+            host_est = u_grid_host_b
+            if use_chol:
+                face_tile = c128 * (n_pad_m // m_px) * (n_pad_m // m_py)
+                l_per_q = (0.5 if FACE_L_HOST_FP32 else 1.0) * face_tile
+                l_host_b = nk_stored * l_per_q
+                # Overflow Gram spills only occur when nk_stored face tiles exceed remaining GPU HBM headroom
+                gpu_res_headroom = max(0.0, 0.85 * lim_ref - dev_est)
+                n_gpu_fit = max(1, min(nk_stored, int(gpu_res_headroom // max(1.0, face_tile)) + 1))
+                g_spill_b = max(0, nk_stored - n_gpu_fit) * face_tile
+                host_est += max(l_host_b, g_spill_b)
+            return dev_est, host_est
 
         k_use = k_rule
-        est = _est_for_k(k_use)
+        est, host_est = _est_for_k(k_use)
         while k_use > k_floor and est > 0.85 * lim_ref:
             k_use -= 16
-            est = _est_for_k(k_use)
+            est, host_est = _est_for_k(k_use)
         note = (f"1-q face Cholesky (K={k_use}, {nk_stored} q)" if use_chol else
                 f"face {route} (K={k_use}, {nk_stored} q)")
-        return est, "O(1)" if on_mesh else "O(P)", note
+        return est, host_est, "O(1)" if on_mesh else "O(P)", note
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         # 1. Feature metric sweep (sampling_metric.py:294-310)
@@ -2860,8 +2889,10 @@ def build_kmeans_memory_plan(
             out.append(StageEstimate("3. Sketched QRCP", s_qrcp, "O(1)", f"sketch Y [{r_sk},{m_cand}]/P"))
         # 4. Coulomb refinement (unified with refine_stage.face_bytes_estimate / device_bytes_estimate)
         if refine:
+            host_ref: float | None = None
             if step_mode == "face":
-                s_ref, order_ref, note_ref = _face_refine_bytes(p)
+                s_ref, host_ref_v, order_ref, note_ref = _face_refine_bytes(p)
+                host_ref = host_ref_v if host_ref_v > 0.0 else None
             else:
                 nq_loc = -(-nk // p)
                 nb_eff = min(nb, (int(n_judged) or min(nb, 1216)) + 256)
@@ -2871,7 +2902,10 @@ def build_kmeans_memory_plan(
                 s_ref = 1.3 * (grams + psi_dev + at_pts)
                 order_ref = "O(P)"
                 note_ref = "kernel owners Grams + psi(k,b,mu)"
-            out.append(StageEstimate(f"{len(out) + 1}. Coulomb refine", s_ref, order_ref, note_ref))
+            out.append(StageEstimate(
+                f"{len(out) + 1}. Coulomb refine", s_ref, order_ref, note_ref,
+                host_peak_bytes=host_ref,
+            ))
         return tuple(out)
 
     stages = _stages_for_p(ranks)
@@ -2879,16 +2913,29 @@ def build_kmeans_memory_plan(
     min_p = (find_min_square_p(lambda p: max(s.peak_bytes for s in _stages_for_p(p)),
                                budget_bytes, current_p=ranks)
              if budget_bytes > 0.0 and peak >= 0.85 * budget_bytes else None)
+    host_stages = [s for s in stages if s.host_peak_bytes is not None and s.host_peak_bytes > 0.0]
+    if host_stages:
+        hp_stage = max(host_stages, key=lambda s: float(s.host_peak_bytes or 0.0))
+        host_peak_b: float | None = float(hp_stage.host_peak_bytes or 0.0)
+        host_peak_name: str | None = hp_stage.name
+        host_pols: tuple[str, ...] = ("unified 55% host spill cap (u_grid + L_host + overflow Gram)",)
+    else:
+        host_peak_b = None
+        host_peak_name = None
+        host_pols = ()
     return MemoryPlan(
         driver="centroids",
         budget_bytes=float(budget_bytes),
         limit_bytes=float(limit_bytes or budget_bytes),
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
-        backend=str(backend).upper(),
+        backend=backend_u,
         linalg=str(linalg),
         stages=stages,
         min_square_p=min_p,
+        host_peak_bytes=host_peak_b,
+        host_peak_stage=host_peak_name,
+        host_policies=host_pols,
         tile_bytes=tile,
     )
 

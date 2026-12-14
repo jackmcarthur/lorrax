@@ -315,9 +315,32 @@ def _metric_chunk_plan(
     local_bands = max(1, (budget // 2) // per_band)
     band_chunk = int(min(int(n_bands), local_bands * int(n_band_shards)))
     local_chunk = -(-band_chunk // int(n_band_shards))
-    per_k = (local_chunk * int(ns) * int(ngkmax) * c128
-             + 2 * int(n_windows) * int(ns) ** 2 * int(n_grid) * c128
-             + 2 * int(n_scalar_windows) * int(n_grid) * f64)
+    per_k_psi_band = max(1, int(ns) * int(ngkmax) * c128)
+    per_k_fixed = (2 * int(n_windows) * int(ns) ** 2 * int(n_grid) * c128
+                   + 2 * int(n_scalar_windows) * int(n_grid) * f64)
+    per_k = local_chunk * per_k_psi_band + per_k_fixed
+    k_cap = max(1, (budget // 2) // max(1, per_k))
+    k_chunk = bounded_partition_tile(int(n_parents), k_cap, 1)
+    # Prime-divisor k_chunk=1 trap: when n_parents is prime (e.g. 5 on 3x3x1 MoS2) and
+    # k_cap < n_parents, bounded_partition_tile drops k_chunk all the way to 1 (causing
+    # fragmented single-k WFN.h5 reads).  Shrink band_chunk instead so a divisor > 1 (or
+    # k_cap > 1) fits inside budget // 2 and WFN slabs stay contiguous across k.
+    if k_chunk == 1 and int(n_parents) > 1:
+        n_par_i = int(n_parents)
+        divisors = [d for d in range(n_par_i, 1, -1) if n_par_i % d == 0]
+        picked = False
+        for d in divisors:
+            avail_per_k = (budget // 2) // d - per_k_fixed
+            local_c_d = avail_per_k // per_k_psi_band
+            if local_c_d >= 1:
+                band_chunk = int(min(int(n_bands), int(local_c_d) * int(n_band_shards)))
+                local_chunk = -(-band_chunk // int(n_band_shards))
+                per_k = local_chunk * per_k_psi_band + per_k_fixed
+                k_chunk = d
+                picked = True
+                break
+        if not picked and k_cap > 1:
+            k_chunk = min(n_par_i, k_cap)
     if per_k > budget // 2:
         # One k runs: this route band-shards psi but does not spatially
         # shard the replicated D_k(r).
@@ -327,8 +350,6 @@ def _metric_chunk_plan(
             memory.admit("centroid feature metric (one k)",
                          memory.priced(per_k + budget // 2, "closed form"),
                          device_budget_bytes())
-    k_chunk = bounded_partition_tile(
-        int(n_parents), max(1, (budget // 2) // per_k), 1)
     return max(1, k_chunk), band_chunk, budget
 
 
@@ -555,7 +576,6 @@ def build_feature_metric_diagonal(
                                  sharding=band_sphere_spec(),
                                  bispinor=(mode == "transverse"),
                                  bispinor_lift=current_lift)
-                psi_g.block_until_ready()
             if band_sink is not None:
                 with timing.section("metric.band_sink"):
                     band_sink.add(lo, hi, psi_g)

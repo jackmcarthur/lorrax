@@ -49,6 +49,10 @@ def release_descent_caches() -> None:
     _DEVICE_LBFGS_CACHE.clear()
 
 
+class TrialStepRejected(RuntimeError):
+    """Recoverable conditioning/solve failure on a descent trial step (L-BFGS backs off)."""
+
+
 class RefineResult(NamedTuple):
     rows: np.ndarray                    # (N, 3) int64 on ``lattice``; row i is the moved row i of the input
     lattice: tuple[int, int, int]
@@ -183,7 +187,8 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
                   phase_a_objective: Callable | None = None,
                   phase_a_max_iters: int | None = None,
                   phase_a_stop: tuple[int, float] | None = None,
-                  on_phase_switch: Callable | None = None) -> RefineResult:
+                  on_phase_switch: Callable | None = None,
+                  on_iter: Callable | None = None) -> RefineResult:
     """Zero-SciPy two-loop L-BFGS descent of ``objective`` over the reduced variables of an orbit-closed set.
 
     Parameters
@@ -211,17 +216,19 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
             method="host", multiplicity_precond=multiplicity_precond,
             accept_cap=accept_cap, met=met,
             on_phase_switch=on_phase_switch or getattr(objective, "on_phase_switch", None),
+            on_iter=on_iter,
         )
     return _refine_points_host_single(
         objective, rows, lattice, Rinv, tau, avec, fine_lattice=fine_lattice,
         max_iters=max_iters, stop=stop, multiplicity_precond=multiplicity_precond,
-        accept_cap=accept_cap, met=met,
+        accept_cap=accept_cap, met=met, on_iter=on_iter,
     )
 
 
 def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                                stop: tuple[int, float], multiplicity_precond: bool = True,
-                               accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
+                               accept_cap: bool = False, met: Callable | None = None,
+                               on_iter: Callable | None = None) -> RefineResult:
     from symmetry_maps import snap_representatives_to_lattice
 
     (fine, m, Rinv_arr, tau_arr, rows0, orbit_id, rep_index, stabilizer, _, _, u0,
@@ -263,7 +270,12 @@ def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, av
         hit = trial_cache.get(key)
         if hit is not None:
             return True, hit[0], hit[1].copy(), trial
-        value, grad = objective(trial, fine)
+        try:
+            value, grad = objective(trial, fine)
+        except TrialStepRejected as err:
+            if n_evals == 0:
+                raise ValueError(f"GATE refine_face_value: {err}") from err
+            return False, 0.0, np.zeros(nf, dtype=np.float64), None
         n_evals += 1
         val = float(value)
         g_red = pull(grad)
@@ -385,6 +397,8 @@ def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, av
                     m_hist = min(m_hist + 1, L_BFGS_MEMORY)
                 x, j_cur, f_cur, g_raw, g_cur, rows_cur = x_new, j_new, f_new, gr_new, g_new, r_new
                 history_l.append(j_cur)
+                if on_iter is not None:
+                    on_iter(len(history_l) - 1, history_l, int(max_iters))
                 accepted_step = True
                 break
             if m_hist == 0 or attempt == 1:
@@ -432,6 +446,7 @@ def refine_points_two_phase(
     accept_cap: bool = False,
     met: Callable | None = None,
     on_phase_switch: Callable | None = None,
+    on_iter: Callable | None = None,
 ) -> RefineResult:
     """Deterministic 2-phase continuation: Phase A warm-start -> fresh L-BFGS-B reset -> Phase B exact polish.
 
@@ -448,6 +463,7 @@ def refine_points_two_phase(
             objective_b, rows, lattice, Rinv, tau, avec,
             fine_lattice=fine_lattice, max_iters=total_iters, stop=stop,
             multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
+            on_iter=on_iter,
         )
     if phase_a_max_iters is None:
         a_iters = max(2, min(8, total_iters // 3))
@@ -472,6 +488,7 @@ def refine_points_two_phase(
         objective_b, res_a.rows, res_a.lattice, Rinv, tau, avec,
         fine_lattice=fine_lattice, max_iters=b_iters, stop=stop,
         multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
+        on_iter=on_iter,
     )
     return RefineResult(
         res_b.rows, res_b.lattice, res_b.value_start, res_b.value,
@@ -485,7 +502,8 @@ def refine_points_scipy(objective: Callable, rows, lattice, Rinv, tau, avec, *, 
                         phase_a_objective: Callable | None = None,
                         phase_a_max_iters: int | None = None,
                         phase_a_stop: tuple[int, float] | None = None,
-                        on_phase_switch: Callable | None = None) -> RefineResult:
+                        on_phase_switch: Callable | None = None,
+                        on_iter: Callable | None = None) -> RefineResult:
     """:func:`refine_points` with SciPy's L-BFGS-B on ``J`` itself (no ``log J`` scaling, SciPy's own line search):
     the host descent of main before the Wave 20 kernel, kept for the face step of the refinement, which was
     measured with it.  Same arguments, same reduced variables (:func:`_orbit_setup`), same stop rule on the same
@@ -506,17 +524,19 @@ def refine_points_scipy(objective: Callable, rows, lattice, Rinv, tau, avec, *, 
             method="scipy", multiplicity_precond=multiplicity_precond,
             accept_cap=accept_cap, met=met,
             on_phase_switch=on_phase_switch or getattr(objective, "on_phase_switch", None),
+            on_iter=on_iter,
         )
     return _refine_points_scipy_single(
         objective, rows, lattice, Rinv, tau, avec, fine_lattice=fine_lattice,
         max_iters=max_iters, stop=stop, multiplicity_precond=multiplicity_precond,
-        accept_cap=accept_cap, met=met,
+        accept_cap=accept_cap, met=met, on_iter=on_iter,
     )
 
 
 def _refine_points_scipy_single(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                                 stop: tuple[int, float], multiplicity_precond: bool = True,
-                                accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
+                                accept_cap: bool = False, met: Callable | None = None,
+                                on_iter: Callable | None = None) -> RefineResult:
     from scipy.optimize import minimize
     from symmetry_maps import snap_representatives_to_lattice
 
@@ -556,7 +576,14 @@ def _refine_points_scipy_single(objective: Callable, rows, lattice, Rinv, tau, a
         if hit is not None:
             val, g_red = hit
         else:
-            value, grad = objective(trial, fine)
+            try:
+                value, grad = objective(trial, fine)
+            except TrialStepRejected as err:
+                if not evals:
+                    raise ValueError(f"GATE refine_face_value: {err}") from err
+                # Ill-conditioned trial step (near-duplicate centroids / vacuum overshoot):
+                # uphill penalty lets SciPy L-BFGS-B halve the step cleanly instead of aborting.
+                return 10.0 * evals[0][1] + 1.0, np.zeros(x.shape)
             val = float(value)
             g_red = pull(grad)
             if len(trial_cache) >= 8:
@@ -565,10 +592,14 @@ def _refine_points_scipy_single(objective: Callable, rows, lattice, Rinv, tau, a
         evals.append((x.copy(), val))
         if not iterates:
             iterates.append(evals[0])
+            if on_iter is not None:
+                on_iter(0, [iterates[0][1]], int(max_iters))
         return val, g_red.copy()
 
     def accepted(xk):
         iterates.append(next(e for e in reversed(evals) if np.array_equal(e[0], xk)))
+        if on_iter is not None:
+            on_iter(len(iterates) - 1, [j for _, j in iterates], int(max_iters))
         if met is not None and len(iterates) > 1 and met(rows_at(xk)):
             raise _Stop("tolerance")
         if len(iterates) > window and iterates[-1 - window][1] - iterates[-1][1] < rel * iterates[-1 - window][1]:
