@@ -3,13 +3,14 @@
 Eleven failure classes (`#1`–`#11`), each extracted from a root-caused
 production failure, plus the **10 Wave 26–28 systemic bug classes**
 ([`§12`](#systemic-bug-classes), cataloging 27 concrete anti-patterns across
-GWJAX, ISDF, Centroid Refinement, TDGW, BSE, Bandstructure, PSP, and Mixing,
-with bad-vs-good code, measured `80 Ry` / `60k` / `200k` / TDGW / BSE failure
-costs, and static CI lint seals). They are the checklist for new code and new
-claims, and other pages cite them by number (`#8`, `#12.1`–`#12.10`). Binding
-rulings live in [decisions](../architecture/decisions.md) and module placement
-in [layers](../architecture/layers.md); this page is how to judge work against
-them.
+**GWJAX, ISDF, Screening, Sigma, Downfold, BSE, Centroid Refinement, TDGW, and
+`SlabIO`**, with bad-vs-good code, measured `80 Ry` / `60k` / `200k` / TDGW /
+BSE failure costs, and static CI lint seals). Together with `AGENTS.md` and the
+single-source-of-truth [GW/BSE pipeline Gantt & optimality](../architecture/gw_pipeline_gantt.md),
+they form the mandatory pre-code checklist, and other pages cite them by number
+(`#8`, `#12.1`–`#12.10`). Binding rulings live in [decisions](../architecture/decisions.md)
+and module placement in [layers](../architecture/layers.md); this page is how
+to judge work against them.
 
 > **Four-GPU rule.** Every GPU verification leg runs at P = 4; a P = 1-only
 > verification never suffices for landing (unit and CPU cells are exempt).
@@ -274,23 +275,26 @@ after.
 Auditing production `80 Ry` 8×8 MoS₂ (`N_μ = 86,910`, `N_b = 20,032`, `N_G = 724,500`,
 `Q = 5`, `P = 16` A100-80GB where `1·M = 7.55 GB/rank`, `Q·M = 37.77 GB/rank`),
 `60k` Coulomb refinement (`N_μ = 60,032`), extrapolated `200k` (`P = 64`),
-small-system Tier-1/TDGW (`Si`, `MoS₂ 4×4`), and all 58 BSE/Bandstructure/PSP/Mixing
-modules surfaced **27 concrete recurring anti-patterns** across **10 systemic
-bug classes**. Every new PR must clear all ten; `AGENTS.md` summarizes the gate
-at startup, and `tools/lint/` enforces them statically on login nodes.
+small-system Tier-1/TDGW (`Si`, `MoS₂ 4×4`), and BSE/Downfold/`SlabIO` surfaced
+**27 concrete recurring anti-patterns** across **10 systemic bug classes**. Every
+new PR must clear all ten; `AGENTS.md` enforces the checklist at startup,
+[GW/BSE pipeline Gantt & optimality](../architecture/gw_pipeline_gantt.md) tracks
+live trace optimality across Stages 0–4, and `tools/lint/` enforces them
+statically on login nodes (`21` landed suites plus `*(Wave 28E/F)*` companion
+guards below).
 
 | Class | Systemic Bug Family | Anti-Patterns | Headline Measured `80 Ry` / `200k` / TDGW / BSE Cost | Enforcing CI Guard (`tools/lint/`) |
 |---|---|---:|---|---|
-| **12.1** | [Single-Threaded Host NumPy Scans on Large Spills](#bug-class-1) | 3 | `~93 s` Block A (`5m 22s` post-`V_q`), `25–55 s` Tier-3 WFN, `150–270 s` `60k` refine (`6–24%` GPU), `3.95 TB` `DiskPoleStore` scans | `test_hdf5_slab_io_hygiene.py` (Rule B), `test_host_transfer_chunking_lint.py` |
-| **12.2** | [Bespoke I/O, Serialized Slabs & Un-Prestriped TB Files](#bug-class-2) | 3 | `25.4 min` dead GPU in `V_q` (`ZStore.read_tile`), `229 s` Block B (`5m 22s` post-`V_q`), `396–455 s` (`4.9%` GPU) downfold, `68 min` un-prestriped `5.05 TB` `zeta` | `test_hdf5_slab_io_hygiene.py` (Rules 1–3 + Rule A) |
+| **12.1** | [Single-Threaded Host NumPy Scans on Large Spills](#bug-class-1) | 3 | `~93 s` Block A (`5m 22s` post-`V_q`), `25–55 s` Tier-3 WFN, `150–270 s` `60k` refine (`6–24%` GPU), `3.95 TB` `DiskPoleStore` scans | `test_host_transfer_chunking_lint.py`, `test_hdf5_slab_io_hygiene.py` *(Rule B, Wave 28E/F)* |
+| **12.2** | [Bespoke I/O, Serialized Slabs & Un-Prestriped TB Files](#bug-class-2) | 3 | `25.4 min` dead GPU in `V_q` (`ZStore.read_tile`), `229 s` Block B (`5m 22s` post-`V_q`), `396–455 s` (`4.9%` GPU) downfold, `68 min` un-prestriped `5.05 TB` `zeta` | `test_hdf5_slab_io_hygiene.py` *(Rules 1–3 landed; Rule A, Wave 28E/F)* |
 | **12.3** | [Off-Main-Thread JAX/NCCL/MPI Dispatch & Un-Drained Futures](#bug-class-3) | 2 | P0 multi-rank NCCL/`barrier()` deadlocks on worker `OSError`; concurrent `shard_map`/PJRT/BFC races (`StreamedBank`, `RouteGHostPipeline`) | `test_thread_collective_safety_lint.py` *(Wave 28E/F)* |
 | **12.4** | [Rank-Divergent RAM/FS Decisions, Premature Collectives & `MemAvailable` Double-Subtraction](#bug-class-4) | 3 | P0 deadlocks on Lustre negative dentry & un-agreed HBM probes; `@lru_cache` `memory.room()`; `HOST_BASE` / `MAP_POPULATE` double-subtraction; unnecessary `host_bytes_per_process()` collectives on small runs | `test_collective_determinism_lint.py` (Rule C), `test_ram_fs_agreement_lint.py` *(Wave 28E/F)* |
-| **12.5** | [GPU Memory Ownership, Hidden Collective Temps, Headroom & Silent Drops](#bug-class-5) | 4 | Guaranteed UAD on `unfold_isdf_operator` `.delete()`; `+11.64 GB` (up to `+62.7 GB`) XLA `%all_gather` temp; `92.5%` headroom bypass; silent provenance drops | `test_no_replicated_nb2.py`, `test_no_device_array_global_caches.py`, `test_delete_aliasing_lint.py`, `test_collective_temp_and_slice_lint.py`, `test_hardcoded_cap_and_headroom_lint.py`, `test_hdf5_slab_io_hygiene.py` *(Wave 28E/F)* |
-| **12.6** | [Scale-Breaking Chunk & Block Sizing (`80 Ry` & `200k`)](#bug-class-6) | 3 | `79.9 TB` NCCL (`row_step=1`), `23.7 min` `mb=224` (`5.31` vs `12.98 TF/s`), `~700 GB/rank` `vq_interp` OOM, `52.5M` rough-divisor subtiles | `test_mesh_divisibility_lint.py`, `test_chunk_scaling_lint.py`, `tests/test_chunk_scaling_regression.py` *(Wave 28E/F)* |
-| **12.7** | [Silent Solver Failures, `NaN`-Swallowing Exits & Unchecked Physics Substitutions](#bug-class-7) | 2 | Unchecked ROCm LU `_info`; `NaN`-swallowing `rel > tol` (`bse_gmres`/`w_ladder`); Haydock `0/0` NaN spectrum (`rc=0`); silent `w_r_static_real=True` / `sys_dim=0,1` / FR `j`-shell / `alpha_Z` corruption | `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`, `test_solver_and_error_hygiene_lint.py` *(Wave 28E/F)* |
-| **12.8** | [Cold-Start Bloat, Micro-Compile Storms & NVRTC Lock-Wait Misattribution](#bug-class-8) | 2 | `220` JAX compiles (`11.25 s`, `220..222` rank skew) in `kmeans_cli`; `8×` Magnus / `nk×` Chebyshev recompiles; raw-`room` & recycled-`id()` cache leaks; `15.3 s` / `6.5 s × 2` NVRTC lock-wait mislogged as `"disk-cache hit"` | `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`, `test_no_device_array_global_caches.py` |
+| **12.5** | [GPU Memory Ownership, Hidden Collective Temps, Headroom & Silent Drops](#bug-class-5) | 4 | Guaranteed UAD on `unfold_isdf_operator` `.delete()`; `+11.64 GB` (up to `+62.7 GB`) XLA `%all_gather` temp; `92.5%` headroom bypass; silent provenance drops | `test_no_replicated_nb2.py`, `test_no_device_array_global_caches.py`, `test_hdf5_slab_io_hygiene.py` + `test_delete_aliasing_lint.py`, `test_collective_temp_and_slice_lint.py`, `test_hardcoded_cap_and_headroom_lint.py` *(Wave 28E/F)* |
+| **12.6** | [Scale-Breaking Chunk & Block Sizing (`80 Ry` & `200k`)](#bug-class-6) | 3 | `79.9 TB` NCCL (`row_step=1`), `23.7 min` `mb=224` (`5.31` vs `12.98 TF/s`), `~700 GB/rank` `vq_interp` OOM, `52.5M` rough-divisor subtiles | `test_mesh_divisibility_lint.py` + `test_chunk_scaling_lint.py`, `tests/test_chunk_scaling_regression.py` *(Wave 28E/F)* |
+| **12.7** | [Silent Solver Failures, `NaN`-Swallowing Exits & Unchecked Physics Substitutions](#bug-class-7) | 2 | Unchecked ROCm LU `_info`; `NaN`-swallowing `rel > tol` (`w_ladder`); Haydock `0/0` NaN spectrum (`rc=0`); silent `w_r_static_real=True` / `sys_dim=0,1` / `truncation_2d` corruption | `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`, `test_solver_and_error_hygiene_lint.py` *(Wave 28E/F)* |
+| **12.8** | [Cold-Start Bloat, Micro-Compile Storms & NVRTC Lock-Wait Misattribution](#bug-class-8) | 2 | `220` JAX compiles (`11.25 s`, `220..222` rank skew) in `kmeans_cli`; `8×` TDGW Magnus recompiles; raw-`room` & recycled-`id()` cache leaks; `15.3 s` / `6.5 s × 2` NVRTC lock-wait mislogged as `"disk-cache hit"` | `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`, `test_no_device_array_global_caches.py` |
 | **12.9** | [Tier-1/Tier-2 Fast-Path Taxes, Missing Crossover Guards & Iterative Hot-Loop Ping-Pong](#bug-class-9) | 3 | `16.3 GB/rank` wasted PCIe in resident `MoS₂ 4×4`; `ZStore` async killing batch lookahead; 2-GEMM `V_q` FLOP inversion (`N_G < 2 N_μ`) + 4 compiles; `32×` GPU↔CPU ping-pong & per-refresh `nmu_to_mun_face` in TDGW | `test_host_transfer_chunking_lint.py`, `test_compile_hygiene_lint.py` + Tier-1/TDGW regression tests |
-| **12.10** | [Rank-0 Side-Effect Deadlocks, `P()` Replica Divergence & Scale-Only Untested Branches](#bug-class-10) | 2 | 6 rank-0 I/O deadlocks + unclosed `WfnLoader` GC hangs; 1-ulp `eigh` `P()` replica corruption (`w_omega_chain`/`exciton_bands`/`bse_gmres`); scale-only `nm > 1` VMA crash & `320 GB` default `gaussian` twin | `test_collective_determinism_lint.py`, `test_ram_fs_agreement_lint.py`, `test_no_raw_device_put.py` |
+| **12.10** | [Rank-0 Side-Effect Deadlocks, `P()` Replica Divergence & Scale-Only Untested Branches](#bug-class-10) | 2 | Rank-0 I/O deadlocks + unclosed `WfnLoader` GC hangs (`bse_io`/`bsemat_export`/`exciton_bands`/`htransform`); 1-ulp `eigh` `P()` replica corruption (`w_omega_chain`/`exciton_bands`); scale-only `nm > 1` VMA crash & `320 GB` default `gaussian` twin | `test_collective_determinism_lint.py`, `test_no_raw_device_put.py`, `test_ram_fs_agreement_lint.py` *(Wave 28E/F)* |
 
 ---
 
@@ -352,11 +356,11 @@ stats_q = _vq_gpu_stats_and_project(v_1q_dev, project_real=is_fixed_q[q])
 _parallel_copy_2d(dst_buf, host_strip)     # never 1-core slice copy on host spills
 ```
 
-*Enforced by:* `tools/lint/test_hdf5_slab_io_hygiene.py` (Rule B: bans unchunked
+*Enforced by:* `tools/lint/test_host_transfer_chunking_lint.py` and
+`tools/lint/test_hdf5_slab_io_hygiene.py` *(Rule B, Wave 28E/F: bans unchunked
 `np.{max,min,abs,sum,isfinite,conj,where,flatnonzero,copy,concatenate,...}` and
 `.real/.imag = ...` inside functions touching `QHostSpill`/`HostSpill` outside
-`_parallel_copy_2d` / `_map_host_chunks`) and
-`tools/lint/test_host_transfer_chunking_lint.py`.
+`_parallel_copy_2d` / `_map_host_chunks`)*.
 
 ---
 
@@ -425,11 +429,11 @@ with SlabIO(in_path, mode="r", mesh=mesh_xy) as rio, \
         wio.write_slab("W0_qmunu", solve(v_q), offset=(q, 0, 0), async_contig=True)
 ```
 
-*Enforced by:* `tools/lint/test_hdf5_slab_io_hygiene.py` (Rules 1–3: no
+*Enforced by:* `tools/lint/test_hdf5_slab_io_hygiene.py` (Rules 1–3 landed: no
 `probe_availability().ok`, no raw `h5py.File`, no monolithic huge-dataset `[:]`;
-Rule A: bans `pread`/`pwrite`/`get_offset`/`set_alloc_time`/`ALLOC_TIME_EARLY`
-outside `_slab_io_contig.py`/`_slab_io_rank.py`/`qe2wfn.py` and bans private
-`_slab_io_*` imports outside `src/file_io/`).
+*Rule A, Wave 28E/F:* bans `pread`/`pwrite`/`get_offset`/`set_alloc_time`/
+`ALLOC_TIME_EARLY` outside `_slab_io_contig.py`/`_slab_io_rank.py`/`qe2wfn.py`
+and bans private `_slab_io_*` imports outside `src/file_io/`).
 
 ---
 
@@ -515,8 +519,8 @@ identical across ranks.
      `device_budget_bytes()` / `host_bytes_per_process()`.
 10. **Un-agreed filesystem checks gating collectives & dynamic `memory.room()` inside `@lru_cache`.**
     - *Receipts:* 11+ P0 sites (`gw_init.py`, `screening.py`, `gw_output.py`,
-      `lr_channels.py`, `downfold_run.py`, `fh_interp.py`, `tangential_store.py`,
-      `orbital_magnetization.py`) branched on rank-local `os.path.exists` /
+      `lr_channels.py`, `downfold_run.py`, `fh_interp.py`, `tangential_store.py`)
+      branched on rank-local `os.path.exists` /
       `isfile` / `lexists` / `getsize` right before `barrier()`, `SlabIO`, or
       `shard_map` — a stale Lustre negative dentry on one rank causes a silent
       hang. Meanwhile `_coulomb_algebra_cached` (`response_bank.py`) called
@@ -751,16 +755,14 @@ n_sub = max(1, -(-local_dim // target))                       # tail-padded, O(1
       `N = 11,776` where `rocblas_ztrsm` silently corrupts outputs past `2^31` B,
       and `bse_densify.py` passing zero-padded complex matrices to raw
       `jnp.linalg.svd`, triggering ROCm Jacobi SVD hangs).
-    - *Iterative-loop & zero-divide `NaN` bombs:* `bse_gmres.py:527,786` and
-      `w_ladder.py:564` wrote `while_loop` conditions as `rel > tol` — which
-      evaluates to `False` on **`NaN`**, terminating immediately and reporting
-      **converged**! Conversely, `mixing/acceleration.py:635` tested `res <= tol`,
-      spinning all `maxit` GW iterations on `NaN`. In `absorption_haydock.py:103,114,291`,
+    - *Iterative-loop & zero-divide `NaN` bombs:* `w_ladder.py:564` (and
+      iterative Krylov loops) wrote `while_loop` conditions as `rel > tol` —
+      which evaluates to `False` on **`NaN`**, terminating immediately and
+      reporting **converged**! In `absorption_haydock.py:103,114,291`,
       zero-dipole polarizations (`z`/`b3` in 2D monolayers) or Krylov breakdown
       (`b_next == 0`) produced `0/0 = NaN` whose backward continued fraction
-      poisoned **every** `ω` and exited `rc = 0`. Unfloored `1/sqrt(lam)` in
-      `orbital.py:130` and `hubbard_ops.py:471` injected `NaN`/`Inf` on singular
-      overlap matrices.
+      poisoned **every** `ω` and exited `rc = 0`. Unfloored `1/sqrt(lam)` on
+      overlap matrices injected `NaN`/`Inf` on singular overlaps.
     - *Fix:* Reduce `bad = lax.pmax((infos != 0).astype(jnp.int32), axes) != 0`
       and NaN-poison **both** `W` and `Q` (and LU solution `xt`) on **both**
       CUDA and ROCm; `MPI_Allreduce` `info` in ScaLAPACK before returning; route
@@ -770,10 +772,7 @@ n_sub = max(1, -(-local_dim // target))                       # tail-padded, O(1
       eigenvalues cleanly.
 20. **Silent `except Exception: pass` on physics/budget/prewarm, unchecked `scipy.optimize` & unchecked physics substitutions.**
     - *Receipts:*
-      - Swallowed errors: `build_projectors_qe.py` wrapped the 3D `alpha_Z`
-        `G=0` shift in `except Exception: pass` (silently shifting every
-        eigenvalue!); `load_upf.py` swallowed relativistic `(lll, jjj)` SOC
-        metadata on UPFs; 4 drivers (`bse_jax.py`, `exciton_bands.py`,
+      - Swallowed errors: 4 drivers (`bse_jax.py`, `exciton_bands.py`,
         `kin_ion_io.py`, `production_report.py`) wrapped collective
         `resolve_device_budget_gb` in `except Exception: pass`;
         `minimax/solver.py` suppressed warnings and never checked `res.success`;
@@ -782,18 +781,12 @@ n_sub = max(1, -(-local_dim // target))                       # tail-padded, O(1
         `w_r_static_real = True` without checking `max|Im(W_R)|` (silently
         discarding `Im(W_R)` on non-reciprocal/broken-TRS magnets);
         `vq_interp.py:445` routed `sys_dim = 0` (0D) and `sys_dim = 1` (1D)
-        silently into 2D Ismail-Beigi slab truncation; `hubbard_ops.py:275`
-        matched `j = l+1/2` shells against the *first* `j = l-1/2` entry of
-        that `l` (pairing `4P_{3/2}` with semicore `3P_{1/2}` on FR UPFs!);
-        `dft_operators.py:128` / `build_projectors_qe.py:513` silently fell back
-        to 3D Coulomb when `truncation_2d=True` lacked `bvec`/`blat`;
-        `run_nscf.py` `--no-davidson --pseudobands` fed QE G-order `psi` into
-        `|k+G|²`-sorted `apply_H` with no inverse permutation.
+        silently into 2D Ismail-Beigi slab truncation; `truncation_2d=True`
+        silently fell back to 3D Coulomb when `bvec`/`blat` were absent.
     - *Fix:* Never swallow physics, provenance, or collective-budget errors;
       always check `if not res.success or not np.all(np.isfinite(res.x)): raise ...`;
       validate every physics simplification's precondition (reciprocity,
-      `sys_dim`, `(label, l)` shell pairing, `truncation_2d` vectors, G-order)
-      or fail closed with a named `GATE`.
+      `sys_dim`, `truncation_2d` vectors) or fail closed with a named `GATE`.
 
 ```python
 # BAD: discarded _info + NaN-swallowing exit + unchecked physics substitution
@@ -835,13 +828,11 @@ suppression).
       in `refine_face.py` produced **`220` JAX compiles (`11.25 s`)** and
       `min=220 max=222` cross-rank skew from unsynchronized single-device cache
       races; loop-local `shard_map`/`jit` persisted in
-      `tangential_directions.py`, `mpa/sigma.py`, `tdagw/propagate.py:956`
+      `tangential_directions.py`, `mpa/sigma.py`, and `tdagw/propagate.py:956`
       (`step_growth` recompiling the entire 48-step Magnus propagator on every
-      backtrack probe, up to `8×`!), and `psp/kpm_dos.py:243` (recompiling the
-      300-step Chebyshev loop per `ik`); raw unbucketed `room` and recycled
-      `id()` keys (`vq_interp.py:2885`, `fh_interp.py:3827`, `bse_setup.py:845`,
-      `orbital.py:137`, `acceleration.py:114`) leaked XLA executables and risked
-      stale symmetry-table reuse after GC.
+      backtrack probe, up to `8×`!); raw unbucketed `room` and recycled
+      `id()` keys (`vq_interp.py:2885`, `fh_interp.py:3827`, `bse_setup.py:845`)
+      leaked XLA executables and risked stale symmetry-table reuse after GC.
     - *Fix:* Construct `jax.jit` / `shard_map` in lazy cached builders keyed by
       complete static content fingerprints (bucketed `room`, never raw `id()`)
       — never at module import, inline `jax.jit(...)(...)`, or inside loops;
@@ -966,19 +957,16 @@ if due_every or policy.df > 0.0:
 ### 12.10 Rank-0 Transactions, `P()` Replica Consensus & Scale-Only Branch Verification {#bug-class-10}
 
 26. **Bare `if rank == 0:` side effects before barriers, unclosed collective `WfnLoader` & unordered Gram → per-rank `eigh` `P()` replica divergence.**
-    - *Receipts (rank-0 deadlocks & unclosed handles):* Six independent sites
-      (`bse_io.py:340`, `bsemat_export.py:1768`, `exciton_bands.py:3687`,
-      `htransform.py:411`, `run_nscf.py:376,414`, `run_dense_h.py:398`) ran bare
-      rank-0 I/O or per-rank convergence raises right before collective
-      `barrier()` / `gather_to_host()` / `psum_replicate()` without
-      `rank0_transaction` or collective status reduction; `exciton_bands.py`,
-      `htransform.py`, and `orbital_magnetization.py` left `WfnLoader` outside
+    - *Receipts (rank-0 deadlocks & unclosed handles):* Core BSE/bandstructure
+      writers (`bse_io.py:340`, `bsemat_export.py:1768`, `exciton_bands.py:3687`,
+      `htransform.py:411`) ran bare rank-0 I/O right before collective
+      `barrier()` / `gather_to_host()` without `rank0_transaction`;
+      `exciton_bands.py` and `htransform.py` left `WfnLoader` outside
       `with`/`try...finally`, risking GC `__del__` two-collective-domain hangs.
-    - *Receipts (`P()` replica divergence):* `w_omega_chain.py:109,428,444`,
-      `exciton_bands.py:907-969`, and `bse_gmres.py:376-388` accumulated
-      distributed Gram matrices with bare unordered `jnp.einsum`/`tensordot`,
-      ran local `eigh`/`eig` independently on every rank without
-      `broadcast_from_rank0`, and placed each rank's eigenvectors into
+    - *Receipts (`P()` replica divergence):* `w_omega_chain.py:109,428,444` and
+      `exciton_bands.py:907-969` accumulated distributed Gram matrices with
+      bare unordered `jnp.einsum`, ran local `eigh` independently on every rank
+      without `broadcast_from_rank0`, and placed each rank's eigenvectors into
       `NamedSharding(mesh, P())` — allowing 1-ulp reduction differences on
       degenerate subspaces to flip signs/rotations differently per rank and
       silently break replica consistency!
@@ -1026,8 +1014,9 @@ Z_rep = device_put_process_local(Z, NamedSharding(mesh, P()))
 ```
 
 *Enforced by:* `tools/lint/test_collective_determinism_lint.py`,
-`tools/lint/test_ram_fs_agreement_lint.py`,
-`tools/lint/test_no_raw_device_put.py`, and forced-branch multi-rank unit tests.
+`tools/lint/test_no_raw_device_put.py`,
+`tools/lint/test_ram_fs_agreement_lint.py` *(Wave 28E/F)*, and forced-branch
+multi-rank unit tests.
 
 ## Assessment rubric
 

@@ -21,10 +21,11 @@ Stages share the pricing, admission and measurement API `lxkit.memory`
 (`services/lxkit/src/lxkit/memory.py`). For the Three-Class execution & memory
 taxonomy, Wave 28 Final-Boss 10-stage table, and verified `16×A100-80GB`
 (`251 GiB` vs `503 GiB`) scaling ceilings (`86.9k → 126k fresh / 141.5k restart`),
-see [Execution & memory taxonomy](execution_taxonomy.md); for the six-lane
-stage-by-stage GPU HBM residency, host-spill (`QHostSpill`), and async PCIe
-overlap swimlanes of GWJAX, see
-[GWJAX async offload & residency Gantt](gw_async_offload_gantt.md). A quote can combine compiled-program
+see [Execution & memory taxonomy](execution_taxonomy.md); for the current Stage 0–4
+multi-lane pipeline Gantt, 3 residency tiers, and trace-backed optimality
+verdicts, see [GW/BSE pipeline Gantt & optimality](gw_pipeline_gantt.md)
+(low-level `collectives.py` sync-barrier reference:
+[GWJAX async offload reference](gw_async_offload_gantt.md)). A quote can combine compiled-program
 statistics (`memory_analysis`), provider size queries, measured vendor rows
 and shape-based proposals; its coverage matters
 ([§ Prices from measurement](#measured), [known gaps](#pricing-coverage)). No planner refuses on a price (owner

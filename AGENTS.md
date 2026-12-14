@@ -3,143 +3,147 @@
 **LORRAX** (**Lo**w-scaling **R**eal-space **R**eal-**A**xis e**X**cited state package) is
 a JAX GW and BSE code with ISDF compression. The GW driver is **GWJAX** (`gw.gw_jax`).
 
-This file is the entry point for an agent or developer about to read or change
-the source. It says where the code and its owner pages are, how to run the
-drivers and the test suite, and the coding conventions a change must follow.
-Read it before editing code.
+> [!IMPORTANT]
+> **STOP — Read Before Writing Code.** Every agent and contributor MUST read
+> these three documents on startup before editing line 1 of Python or C++:
+> 1. **This file (`AGENTS.md`)** — the 10 Mandatory Pre-Code Invariants below and core conventions.
+> 2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — failure rubrics (`#1`–`#11`) and the 10 Wave 26–28 systemic bug classes ([`§12`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)) with bad-vs-good code.
+> 3. **[`docs/architecture/gw_pipeline_gantt.md`](docs/architecture/gw_pipeline_gantt.md)** — single source of truth for the 3 Residency Tiers (GPU HBM / Host RAM / Disk), Stage 0–4 multi-lane pipeline Gantt, and trace-backed optimality verdicts.
 
 ## Mandatory Pre-Code Invariants (The 10 Systemic Bug Classes)
 
-Before writing or editing line 1 of Python or C++, verify your change against
-all **10 systemic bug classes** uncovered in Waves 26–28 across GWJAX, ISDF,
-Centroid Refinement, TDGW, BSE, Bandstructure, PSP, and Mixing (full catalog of
-27 concrete anti-patterns, bad-vs-good code snippets, and measured
-`80 Ry`/`60k`/`200k`/TDGW/BSE failure receipts in
-[`docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)):
+Before editing code in **GWJAX, ISDF, Screening, Sigma, Downfold, BSE, Centroid
+Refinement, TDGW, or `SlabIO`**, verify your change against all **10 systemic
+bug classes** (full bad-vs-good recipes and measured `80 Ry`/`60k`/`200k`/TDGW/BSE
+receipts in [`docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)).
+Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
+21 currently auto-discovered suites in `tools/lint/`.
 
 > **Tier-1 GPU-Resident & Tier-2 Host-Resident Preservation Mandate:**
 > Large-scale disk/async staging (`QDiskSpill`, `DiskPoleSource`, `DiskVStaticSource`,
 > async `ZStore` pools, 2D sub-tiling) MUST NEVER degrade or override **Tier-1
 > GPU-resident** (small/moderate systems & TDGW) or **Tier-2 Host-resident**
-> fast paths when operands already fit in GPU HBM or Host RAM. Every staging
-> tier, spill, or algorithmic rewrite (e.g., 2-GEMM `V_q`) must gate on explicit
-> HBM/Host headroom and analytic crossover thresholds (`N_G > 2.2 * N_μ`).
+> fast paths when operands already fit in GPU HBM or Host RAM. Gate every staging
+> tier, spill, or algorithmic rewrite on explicit headroom (`> 0.85·B`) and
+> analytic crossovers (`N_G > 2.2·N_μ` for 2-GEMM `V_q`).
 
 1. **No single-threaded NumPy scans on large host spills**
    ([`#12.1`](docs/dev/QUALITY_PATTERNS.md#bug-class-1)) — compute stats, masks,
-   conjugates, and radix histograms **on GPU before D2H** (`_valid_vq_gpu_stats`,
+   conjugates, and `hist16` **on GPU before D2H** (`_valid_vq_gpu_stats`,
    `_conj_donate_program`, `_omega_top16_hist_1q`), or route host copies/scans
    through threaded chunked helpers (`common.collectives._parallel_copy_2d`,
-   `_map_host_chunks`). *Guards:* `tools/lint/test_hdf5_slab_io_hygiene.py`
-   (host-spill NumPy scan rule), `tools/lint/test_host_transfer_chunking_lint.py`.
+   `_map_host_chunks`). *Guards:* `tools/lint/test_host_transfer_chunking_lint.py`,
+   `tools/lint/test_hdf5_slab_io_hygiene.py` *(Rule B, Wave 28E/F)*.
 2. **All bulk HDF5 & async contiguous I/O goes strictly through `SlabIO`**
    ([`#12.2`](docs/dev/QUALITY_PATTERNS.md#bug-class-2)) — use
    `SlabIO(..., expected_bytes=...)`, `create_dataset(..., early_alloc=True)`,
    `open_prefetch(...)`, and `write_slab(..., async_contig=True)`; zero raw
    `os.pread`/`os.pwrite`/`H5Dget_offset`/`ALLOC_TIME_EARLY` or private
    `file_io._slab_io_*` imports outside `src/file_io/`. *Guard:*
-   `tools/lint/test_hdf5_slab_io_hygiene.py`.
+   `tools/lint/test_hdf5_slab_io_hygiene.py` *(Rules 1–3 landed; Rule A, Wave 28E/F)*.
 3. **Zero off-main-thread JAX / NCCL / MPI / collective-HDF5 dispatch**
    ([`#12.3`](docs/dev/QUALITY_PATTERNS.md#bug-class-3)) — worker threads run
-   pure NumPy or pure POSIX I/O on private fds only; record sticky worker errors
+   pure NumPy or pure POSIX I/O on private fds only; keep sticky worker errors
    and agree via `common.collectives.agree_io_error` before any collective;
    drain every submitted future unconditionally in `try/finally` (or
    `with ThreadPoolExecutor`). *Guard:*
-   `tools/lint/test_thread_collective_safety_lint.py`.
+   `tools/lint/test_thread_collective_safety_lint.py` *(Wave 28E/F)*.
 4. **Collective agreement on ALL RAM, GPU room, and filesystem branches**
    ([`#12.4`](docs/dev/QUALITY_PATTERNS.md#bug-class-4)) — single owner
    `src/common/gpu_utils.py` for `/proc/meminfo`, `/sys/fs/cgroup`, and SLURM
-   caps; gate collective paths through `agreed_path_exists()` /
+   caps; gate collective FS paths via `agreed_path_exists()` /
    `rank0_read_payload`; short-circuit cheap local budget checks **before**
    calling collective `host_bytes_per_process()`; never call
    `lxkit.memory.room()` / `shared_device_room()` directly inside `@lru_cache`;
    never double-subtract already-committed (`MAP_POPULATE` / `HOST_BASE`) host
    buffers from live `MemAvailable`. *Guards:*
    `tools/lint/test_collective_determinism_lint.py`,
-   `tools/lint/test_ram_fs_agreement_lint.py`.
+   `tools/lint/test_ram_fs_agreement_lint.py` *(Wave 28E/F)*.
 5. **Safe GPU memory ownership, headroom parity & zero silent HDF5 drops**
    ([`#12.5`](docs/dev/QUALITY_PATTERNS.md#bug-class-5)) — guard potentially
    aliasing deletes with `if out is not inp: inp.delete()`, pass `consume=True`
    on `pack_operator`/donated kernels, chunk non-leading `all_gather`s via
-   `lax.scan` (no trailing slices on `all_to_all`/`all_gather`), enforce
-   `0.84 * budget` headroom on **both** `1×1 axis` early gates and
-   `select_subtile_2d_grid`, never silently disable fast paths on hardcoded byte
-   caps, and never silently `return None` on corrupt/present HDF5 groups or
-   `OSError`. *Guards:* `tools/lint/test_no_replicated_nb2.py`,
+   `lax.scan` (no trailing slices on collectives), enforce `0.84·budget`
+   headroom on **both** `1×1 axis` early gates and `select_subtile_2d_grid`,
+   never silently disable fast paths on hardcoded byte caps, and never silently
+   `return None` on corrupt/present HDF5 groups or `OSError`. *Guards:*
+   `tools/lint/test_no_replicated_nb2.py`,
    `tools/lint/test_no_device_array_global_caches.py`,
-   `tools/lint/test_delete_aliasing_lint.py`,
-   `tools/lint/test_collective_temp_and_slice_lint.py`,
-   `tools/lint/test_hardcoded_cap_and_headroom_lint.py`,
-   `tools/lint/test_hdf5_slab_io_hygiene.py`.
+   `tools/lint/test_hdf5_slab_io_hygiene.py`, plus `test_delete_aliasing_lint.py`,
+   `test_collective_temp_and_slice_lint.py`,
+   `test_hardcoded_cap_and_headroom_lint.py` *(Wave 28E/F)*.
 6. **Scale-proof chunk & block sizing (`80 Ry` & `200k` safe)**
    ([`#12.6`](docs/dev/QUALITY_PATTERNS.md#bug-class-6)) — never write
    `max(1, tiny_cap // big_dim)` inside collective loops, never floor chunk
    counts at `max(ndev, ...)` on overflow, never use upward exact-divisor loops
    on rough `local_dim`, and decouple `cuSOLVERMp` `LU`/`potrf` blocks
-   (`mb = 988 <= _LU_BLOCK_MAX = 1020 < 1024` workspace cliff) from `syevd`'s
-   `256` cap. *Guards:* `tools/lint/test_mesh_divisibility_lint.py`,
-   `tools/lint/test_chunk_scaling_lint.py`,
-   `tests/test_chunk_scaling_regression.py`.
+   (`mb = 988 <= _LU_BLOCK_MAX = 1020 < 1024` cliff) from `syevd`'s `256` cap.
+   *Guards:* `tools/lint/test_mesh_divisibility_lint.py`, plus
+   `tools/lint/test_chunk_scaling_lint.py` & `tests/test_chunk_scaling_regression.py`
+   *(Wave 28E/F)*.
 7. **Zero silent solver failures, `NaN`-swallowing loops, or unchecked physics substitutions**
-   ([`#12.7`](docs/dev/QUALITY_PATTERNS.md#bug-class-7)) — always check and
-   NaN-poison `info != 0` on **both** eigenvalues and eigenvectors across
-   **both** CUDA and ROCm (`MPI_Allreduce` `info` in ScaLAPACK); route dense LA
-   through `distrib_la`; never write `NaN`-swallowing exit predicates
-   (`rel > tol` → `False` on `NaN`) or unguarded `0/0` / `1/sqrt(lam)`
-   recurrences; validate preconditions on every physics simplification
-   (`w_r_static_real`, `sys_dim=0,1`, `truncation_2d`, FR `j`-shell pairing);
-   never write `except Exception: pass` on physics/budget/provenance; always
-   check `scipy.optimize` `.success`. *Guards:* `tools/lint/test_eigh_owner.py`,
+   ([`#12.7`](docs/dev/QUALITY_PATTERNS.md#bug-class-7)) — check and NaN-poison
+   `info != 0` on **both** eigenvalues and eigenvectors across CUDA and ROCm
+   (`MPI_Allreduce` `info` in ScaLAPACK); route dense LA through `distrib_la`;
+   never write `NaN`-swallowing exit predicates (`rel > tol`) or unguarded `0/0`
+   Haydock/overlap recurrences; validate preconditions on physics shortcuts
+   (`w_r_static_real`, `sys_dim=0,1`, `truncation_2d`); never write
+   `except Exception: pass` on physics/budget/provenance; always check
+   `scipy.optimize` `.success`. *Guards:* `tools/lint/test_eigh_owner.py`,
    `tools/lint/test_linalg_flag_forwarding.py`,
-   `tools/lint/test_solver_and_error_hygiene_lint.py`.
+   `tools/lint/test_solver_and_error_hygiene_lint.py` *(Wave 28E/F)*.
 8. **Cold-start `< 20 s` & compile-count hygiene**
    ([`#12.8`](docs/dev/QUALITY_PATTERNS.md#bug-class-8)) — zero module-level
-   `jax.jit`, zero inline uncached `jax.jit(...)(...)` (including backtrack /
-   per-`k` loops like `step_growth` & `kpm_dos`), zero unjitted eager loops in
-   `with jax.default_device(...)`, zero loop-local `shard_map`, zero raw-`room`
-   or recycled-`id()` cache keys, `-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` on
-   every `cuFFTDx` kernel, and separate `lock_wait_ms` from `disk_load_ms` in
-   `rtc::build`. *Guards:* `tools/lint/test_startup_hygiene_lint.py`,
+   `jax.jit`, zero inline uncached `jax.jit(...)(...)` (including backtrack loops
+   like `tdagw.propagate.step_growth`), zero unjitted eager loops in
+   `with jax.default_device(...)` (`es_nufft.prepare_sparse`), zero loop-local
+   `shard_map`, zero raw-`room` or recycled-`id()` cache keys,
+   `-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` on every `cuFFTDx` kernel, and
+   separate `lock_wait_ms` from `disk_load_ms` in `rtc::build`. *Guards:*
+   `tools/lint/test_startup_hygiene_lint.py`,
    `tools/lint/test_compile_hygiene_lint.py`,
    `tools/lint/test_no_device_array_global_caches.py`.
-9. **Tier-1 GPU-resident & Tier-2 Host-resident preservation, analytic crossover guards & iterative hot-loop hygiene**
+9. **Tier-1/Tier-2 fast-path preservation, crossover guards & TDGW hot-loop hygiene**
    ([`#12.9`](docs/dev/QUALITY_PATTERNS.md#bug-class-9)) — gate async staging,
-   worker pools, and host/disk spills on real HBM/Host pressure (`> 0.85 * budget`
-   or `placement == "disk"`) so small/moderate systems & TDGW stay Tier-1
-   GPU-resident (or Tier-2 Host-resident) with zero staging tax; gate every
-   asymptotic rewrite on an explicit crossover (`N_G > 2.2 * N_μ` for 2-GEMM
-   `V_q`); inside iterative/TDGW hot loops, hoist invariant projections
-   (`V/psi`, `psi_mun`) once at setup, eliminate GPU↔CPU ping-pong, and check
-   refresh predicates before `gather_to_host`. *Guards:*
-   `tools/lint/test_host_transfer_chunking_lint.py`,
+   worker pools, and host/disk spills on real HBM/Host pressure (`> 0.85·budget`
+   or `placement == "disk"`); gate every asymptotic rewrite on an explicit
+   crossover (`N_G > 2.2·N_μ` for 2-GEMM `V_q`); inside iterative/TDGW hot
+   loops, hoist invariant projections (`T_base[iq]`, `psi_mun`) once at setup,
+   eliminate GPU↔CPU ping-pong, and check refresh predicates before
+   `gather_to_host`. *Guards:* `tools/lint/test_host_transfer_chunking_lint.py`,
    `tools/lint/test_compile_hygiene_lint.py` + Tier-1/TDGW regression tests.
 10. **Rank-0 transactions, `P()` replica consensus & scale-only branch testing**
     ([`#12.10`](docs/dev/QUALITY_PATTERNS.md#bug-class-10)) — wrap every rank-0
-    I/O or validation block preceding a collective in `rank0_transaction` and
-    open `WfnLoader`/`SlabIO` in `with` blocks (preventing GC `__del__`
-    deadlocks); accumulate distributed Grams with `lxkit.ordered_psum` AND
+    I/O block preceding a collective in `rank0_transaction` and open
+    `WfnLoader`/`SlabIO` in `with` blocks (preventing GC `__del__` deadlocks);
+    accumulate distributed Grams with `lxkit.ordered_psum` AND
     `broadcast_from_rank0` any local `eigh`/`eig` feeding `NamedSharding(mesh, P())`;
-    unit-test every scale-triggered or optional-flag branch (`nm > 1` VMA
+    unit-test scale-triggered or optional-flag branches (`nm > 1` VMA
     `mark_varying`, default `gaussian` broadening twin, `--eqp` mesh sharding)
-    by forcing it on a small fixture. *Guards:*
+    by forcing them on small fixtures. *Guards:*
     `tools/lint/test_collective_determinism_lint.py`,
-    `tools/lint/test_ram_fs_agreement_lint.py`,
-    `tools/lint/test_no_raw_device_put.py`.
+    `tools/lint/test_no_raw_device_put.py`,
+    `tools/lint/test_ram_fs_agreement_lint.py` *(Wave 28E/F)*.
 
 ## Read first (where things are)
 
-1. **[`docs/master_index.md`](docs/master_index.md)** — the single-page Master
+1. **[`docs/architecture/gw_pipeline_gantt.md`](docs/architecture/gw_pipeline_gantt.md)**
+   — **single source of truth** for the 3 Residency Tiers (GPU HBM / Host RAM /
+   Disk), Stage 0–4 multi-lane Gantt timelines, and trace-backed optimality
+   verdicts.
+2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — failure
+   rubrics (`#1`–`#11`) and the 10 systemic bug classes (`§12`).
+3. **[`docs/master_index.md`](docs/master_index.md)** — the single-page Master
    "Index of Indexes" (six top-level maps, 20-row "I need to…" jump table,
    services × capabilities matrix, and known-gaps / invariants pointers).
-2. **[`docs/architecture/support_modules_index.md`](docs/architecture/support_modules_index.md)**
+4. **[`docs/architecture/support_modules_index.md`](docs/architecture/support_modules_index.md)**
    — canonical 2-D square-mesh routines & copy-ready recipes ("Copy, Don't
    Re-Implement") plus the implemented-vs-not-yet-implemented boundary.
-3. **[`docs/index.md`](docs/index.md#register)** — the documentation register
+5. **[`docs/index.md`](docs/index.md#register)** — the documentation register
    mapping every fact to its single authoritative page.
-4. **[`docs/codebase.md`](docs/codebase.md)** — full source tree and module map
-   across `src/` and all 7 standalone services ([`docs/architecture/services.md`](docs/architecture/services.md)).
-5. **[`docs/drivers.md`](docs/drivers.md)** — all drivers in chain order, their
-   flags, outputs, and refusals.
+6. **[`docs/codebase.md`](docs/codebase.md)** & **[`docs/drivers.md`](docs/drivers.md)**
+   — full source tree (`src/` + 7 services in [`docs/architecture/services.md`](docs/architecture/services.md))
+   and all drivers in chain order, their flags, outputs, and refusals.
 
 ## Key documentation
 
@@ -238,9 +242,11 @@ the task, flag it; do not silently violate it.
 - **k and q are flat axes, never folded into the FFT grid.** Store and shard k
   (and q) as an explicit leading axis and transform over the grid axes only, so
   the k axis stays independent of the spatial transform.
-- **Large read-only host caches go through `io_callback`, never jit arguments.**
-  ψ(G) lives on the host (`common/psi_G_store.py`) and is pulled per slice
-  inside the jit; a jit argument is replicated on every device.
+- **Large host-staged caches stream in bounded `<= 256–512 MiB` strips, never monolithic `jit` arguments.**
+  Host-staged `ψ(G)` (`common/psi_G_store.py`), `QHostSpill`, and `SlabIO.open_prefetch`
+  stream into device kernels via `RouteGHostPipeline` and `common.collectives`
+  (never raw `jax.device_put` or retired `io_callback`); a monolithic `jit`
+  argument replicates on every device and permanently locks PJRT's pinned BFC pool.
 - **Loops inside jit are `lax.scan` inside `shard_map`.** A Python-unrolled loop
   keeps one unsharded slot per trip alive.
 - **Sharding.** Mesh axes are named (`'x'`, `'y'`), layouts are

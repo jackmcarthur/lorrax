@@ -11,7 +11,8 @@ distributed kernel so every stage uses the single canonical layout and backend
 for its operation class:
 
 - **Per-stage closed-form prices, allocator pool, and admission:** [Memory model](memory-model.md).
-- **Six-lane PCIe H2D/D2H overlap, `QHostSpill`, and sync barriers:** [GWJAX async offload & residency Gantt](gw_async_offload_gantt.md).
+- **Stage 0–4 multi-lane pipeline Gantt, 3 residency tiers & trace optimality:** [GW/BSE pipeline Gantt & optimality](gw_pipeline_gantt.md).
+- **Low-level `collectives.py` sync barriers & Wave 24–27 CUPTI logs:** [GWJAX async offload reference](gw_async_offload_gantt.md).
 - **Distributed / local dense linear algebra (`distrib_la`):** [Dense solves and GEMMs on P devices](dense_linear_algebra.md).
 - **Host–device sync & transfer rules:** [Host–device sync](host_device_sync.md).
 - **Anti-pattern & verification rubrics:** [Quality patterns](../dev/QUALITY_PATTERNS.md).
