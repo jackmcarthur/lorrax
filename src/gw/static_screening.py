@@ -24,6 +24,8 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
                             centroid_indices=None, head_resolver=None, occupation_state=None,
                             tangential=None, quadrature=None,
                             host_staging_plan=None, tensors_filename=None,
+                            allow_direct_w0: bool = False,
+                            direct_w0_out: dict | None = None,
                             print_fn=print):
     """Return W(0) and its matching q→0 head from a live or retained state.
 
@@ -56,7 +58,8 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
         compute_screening_host_staged,
         screening_host_staging_plan_for_run,
     )
-    from .qsgw_head import build_dft_head_response, finalize_iteration_head_samples
+    from .qsgw_head import build_dft_head_response
+    from .sc_iteration import finalize_screening_head
     from .v_source import VSource
 
     quad, e_ref = ((None, 0.0) if occupation_state is not None else quadrature
@@ -71,7 +74,7 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             occupation_state=occupation_state)
     v_src = VSource.of(V_q)
     eff_plan = host_staging_plan
-    if eff_plan is None and not v_src.is_resident:
+    if (eff_plan is None or eff_plan.mode != "host_staged") and not v_src.is_resident:
         eff_plan = screening_host_staging_plan_for_run(
             ComputeMode.COHSEX, config, meta, mesh_xy,
             wfns=wfns, V_q=V_q, sym=sym,
@@ -80,6 +83,10 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             _force_host_staged=True,
         )
     if eff_plan is not None and eff_plan.mode == "host_staged":
+        if allow_direct_w0 and tensors_filename is not None and not eff_plan.disk_backed_w0:
+            from .gw_output import restart_tensor_writes_enabled
+            if restart_tensor_writes_enabled(config, tensors_filename):
+                eff_plan = dataclasses.replace(eff_plan, disk_backed_w0=True)
         roles = compute_screening_host_staged(
             wfns, V_q, [request], quad=quad, e_ref=e_ref,
             sym=sym, centroid_indices=centroid_indices, config=config,
@@ -89,6 +96,10 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             occupation_state=occupation_state,
             print_fn=print_fn,
         )
+        if direct_w0_out is not None and bool(roles.get("_w0_flushed_to_disk", False)):
+            direct_w0_out["written"] = True
+            if "_w0_direct_elapsed_s" in roles:
+                direct_w0_out["elapsed_s"] = float(roles["_w0_direct_elapsed_s"])
     else:
         roles = compute_screening(
             wfns, V_q, [request], quad=quad, e_ref=e_ref,
@@ -96,12 +107,24 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             meta=meta, mesh_xy=mesh_xy, print_fn=print_fn,
             iteration_head_response=response, occupation_state=occupation_state)
     W = roles["static"]
-    if response is None:
-        head = head_resolver.at(0.0j)
-    else:
-        head = finalize_iteration_head_samples(
-            response, wfn=head_resolver.wfn, meta=meta, config=config,
-            mesh=mesh_xy, requests=[request], W_by_role=roles).at(0.0j)
+    try:
+        if response is None:
+            head = head_resolver.at(0.0j)
+        else:
+            head = finalize_screening_head(
+                response, roles, config=config, wfn=head_resolver.wfn,
+                meta=meta, mesh_xy=mesh_xy, requests=[request],
+                mode=ComputeMode.COHSEX).at(0.0j)
+    finally:
+        if isinstance(roles, dict):
+            from common import collectives as _coll
+            _gamma_rows = roles.pop("_gamma_rows", None)
+            if isinstance(_gamma_rows, dict):
+                for _g in _gamma_rows.values():
+                    if _coll.is_host_spill(_g):
+                        _coll.release_host_spill(_g)
+                _gamma_rows.clear()
+            roles.pop("_folded_head_terms", None)
     return W, head
 
 

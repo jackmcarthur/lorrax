@@ -5791,26 +5791,75 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             dyson_pref = float(receipt["algebra"]["prefactor"])
             nb_span = int(q1 - q0)
             if need_value:
-                def _chi_1q(pos, _q, _cv=chi_value):
-                    return _cv if nb_span == 1 else _q_span_slice(_cv, pos, pos + 1, mesh_xy)
+                if nb_span == 1:
+                    def _chi_1q(pos, _q, _cv=chi_value):
+                        return _cv
 
-                def _dchi_1q(pos, _q, _dc=chi):
-                    return _dc if nb_span == 1 else _q_span_slice(_dc, pos, pos + 1, mesh_xy)
+                    def _dchi_1q(pos, _q, _dc=chi):
+                        return _dc
 
-                value, slope = dyson_sym_sweep_1q(
-                    roots,
-                    chi_1q_fn=_chi_1q,
-                    dchi_1q_fn=_dchi_1q,
-                    q_indices=range(q0, q1),
-                    n=n,
-                    pref=dyson_pref,
-                    mesh_xy=mesh_xy,
-                    backend=dyson_backend,
-                    batched_route=dyson_route,
-                    wfns=wfns,
-                    donate_chi=True,
-                    donate_dchi=True,
-                )
+                    value, slope = dyson_sym_sweep_1q(
+                        roots,
+                        chi_1q_fn=_chi_1q,
+                        dchi_1q_fn=_dchi_1q,
+                        q_indices=range(q0, q1),
+                        n=n,
+                        pref=dyson_pref,
+                        mesh_xy=mesh_xy,
+                        backend=dyson_backend,
+                        batched_route=dyson_route,
+                        wfns=wfns,
+                        donate_chi=True,
+                        donate_dchi=True,
+                    )
+                else:
+                    # P1-7: Unstack multi-q span into per-q slices before the 1-q sweep so
+                    # each consumed slice is freed immediately as wc/dwc outputs accumulate.
+                    chi_slices: list = []
+                    dchi_slices: list = []
+                    try:
+                        chi_slices = [
+                            _q_span_slice(chi_value, p_i, p_i + 1, mesh_xy)
+                            for p_i in range(nb_span)
+                        ]
+                        _coll_d.release_host_spill(chi_value)
+                        dchi_slices = [
+                            _q_span_slice(chi, p_i, p_i + 1, mesh_xy)
+                            for p_i in range(nb_span)
+                        ]
+                        _coll_d.release_host_spill(chi)
+
+                        def _chi_1q(pos, _q, _cs=chi_slices):
+                            sl = _cs[pos]
+                            _cs[pos] = None
+                            return sl
+
+                        def _dchi_1q(pos, _q, _ds=dchi_slices):
+                            sl = _ds[pos]
+                            _ds[pos] = None
+                            return sl
+
+                        value, slope = dyson_sym_sweep_1q(
+                            roots,
+                            chi_1q_fn=_chi_1q,
+                            dchi_1q_fn=_dchi_1q,
+                            q_indices=range(q0, q1),
+                            n=n,
+                            pref=dyson_pref,
+                            mesh_xy=mesh_xy,
+                            backend=dyson_backend,
+                            batched_route=dyson_route,
+                            wfns=wfns,
+                            donate_chi=True,
+                            donate_dchi=True,
+                        )
+                    finally:
+                        for _sl in chi_slices:
+                            if _sl is not None:
+                                _coll_d.release_host_spill(_sl)
+                        for _sl in dchi_slices:
+                            if _sl is not None:
+                                _coll_d.release_host_spill(_sl)
             else:
                 io_started = time.monotonic()
                 saved = read_tangential_bank(bank_handle, span, meta=meta, header=header,
@@ -5819,22 +5868,53 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 value = _squeeze_sample_axis(saved["Wc"])
                 del saved
                 slope_parts = []
-                with roots.open_session(range(q0, q1)):
-                    for pos, q_idx in enumerate(range(q0, q1)):
-                        h_1q = roots.read_1q(q_idx, mesh_xy)
-                        wc_1q = value if nb_span == 1 else _q_span_slice(value, pos, pos + 1, mesh_xy)
-                        dchi_1q = chi if nb_span == 1 else _q_span_slice(chi, pos, pos + 1, mesh_xy)
-                        try:
-                            s_1q = dyson_sym_slope_1q(
-                                h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
-                                mesh_xy=mesh_xy, donate_dchi=True, consume_h=True,
-                            )
-                        finally:
-                            _coll_d.release_host_spill(h_1q)
-                            if nb_span > 1:
-                                _coll_d.release_host_spill(wc_1q)
-                        slope_parts.append(s_1q)
-                slope = slope_parts[0] if len(slope_parts) == 1 else _concat_axis0(tuple(slope_parts))
+                dchi_slices_s: list = []
+                try:
+                    if nb_span > 1:
+                        dchi_slices_s = [
+                            _q_span_slice(chi, p_i, p_i + 1, mesh_xy)
+                            for p_i in range(nb_span)
+                        ]
+                        _coll_d.release_host_spill(chi)
+                    with roots.open_session(range(q0, q1)):
+                        for pos, q_idx in enumerate(range(q0, q1)):
+                            h_1q = wc_1q = dchi_1q = None
+                            try:
+                                h_1q = roots.read_1q(q_idx, mesh_xy)
+                                wc_1q = value if nb_span == 1 else _q_span_slice(value, pos, pos + 1, mesh_xy)
+                                if nb_span == 1:
+                                    dchi_1q = chi
+                                else:
+                                    dchi_1q = dchi_slices_s[pos]
+                                    dchi_slices_s[pos] = None
+                                s_1q = dyson_sym_slope_1q(
+                                    h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
+                                    mesh_xy=mesh_xy, donate_dchi=True, consume_h=True,
+                                )
+                            finally:
+                                if h_1q is not None:
+                                    _coll_d.release_host_spill(h_1q)
+                                if nb_span > 1 and wc_1q is not None:
+                                    _coll_d.release_host_spill(wc_1q)
+                                if dchi_1q is not None:
+                                    _coll_d.release_host_spill(dchi_1q)
+                            slope_parts.append(s_1q)
+                    if len(slope_parts) == 1:
+                        slope = slope_parts[0]
+                    else:
+                        slope = _concat_axis0(tuple(slope_parts))
+                        for _sp in slope_parts:
+                            _coll_d.release_host_spill(_sp)
+                        slope_parts.clear()
+                except BaseException:
+                    for _sp in slope_parts:
+                        _coll_d.release_host_spill(_sp)
+                    slope_parts.clear()
+                    raise
+                finally:
+                    for _sl in dchi_slices_s:
+                        if _sl is not None:
+                            _coll_d.release_host_spill(_sl)
             h = roots
         else:
             # The whole span solves on the held roots; a slice would be one more face per parent.
@@ -5890,13 +5970,14 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                 if _self_negative(full, meta):
                     roots_measured = receipt.setdefault("_trim_roots", {})
                     if iq not in roots_measured:
-                        if roots_staged:
-                            root = h.read_1q(iq, mesh_xy)[0]
-                        else:
-                            root = _parent_row(h, iq-q0, mesh_xy)
-                        roots_measured[iq] = _trim_field_program(xy_tile_mesh(root))(root, root)[0]
-                        if roots_staged:
-                            _rel_trim(root)
+                        # Pass 3D (1, mu, nu) directly (matches _parent_row and avoids
+                        # leaking a temporary 3D parent buffer from h.read_1q(...)[0]).
+                        root = h.read_1q(iq, mesh_xy) if roots_staged else _parent_row(h, iq-q0, mesh_xy)
+                        try:
+                            roots_measured[iq] = _trim_field_program(xy_tile_mesh(root))(root, root)[0]
+                        finally:
+                            if roots_staged:
+                                _rel_trim(root)
                     fields = tuple(_parent_row(a, iq-q0, mesh_xy) for a in (value, slope))
                     measured = _trim_field_program(xy_tile_mesh(fields[0]))(*fields)
                     receipt.setdefault("_trim_fields", []).append((iq, full, sample, measured))
@@ -5916,9 +5997,11 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         for iq in trim_parents:
                             part = slice(iq-q0,iq-q0+1)
                             h_part = h.read_1q(iq, mesh_xy) if roots_staged else h[part]
-                            _tr_odd_census(receipt,dyson.value,h_part,census_chi[part],value[part],z[sample:sample+1],int(qids[iq]))
-                            if roots_staged:
-                                _rel_odd(h_part)
+                            try:
+                                _tr_odd_census(receipt,dyson.value,h_part,census_chi[part],value[part],z[sample:sample+1],int(qids[iq]))
+                            finally:
+                                if roots_staged:
+                                    _rel_odd(h_part)
         return value, slope
 
     def solve_ordered_pair(raw, q0, q1):

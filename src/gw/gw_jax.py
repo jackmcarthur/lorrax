@@ -1229,7 +1229,8 @@ def _install_oneshot_head(
 def _persist_screening(
         V_q, W_by_role, centroid_indices, config, head_resolver, mesh_xy, meta, mode,
         print0, qp_solver, sym, tensors_filename, photon_response=None,
-        material_class=None, head_response=None, static_solve_inputs=None):
+        material_class=None, head_response=None, static_solve_inputs=None,
+        host_staging_plan=None):
     """Persist the screened static body and head on the canonical q set.
 
     ``static_solve_inputs`` (pole routes) lets ``restart_static_w`` run the
@@ -1277,6 +1278,7 @@ def _persist_screening(
                 centroid_indices=centroid_indices, material_class=material_class,
                 photon_response=photon_response, head_response=head_response,
                 static_solve_inputs=static_solve_inputs,
+                host_staging_plan=host_staging_plan,
                 stamp_route=_will_persist_w0_direct, print_fn=print0)
             if _will_persist_w0_direct and not _persisted:
                 stamp_w0_route(tensors_filename, config)
@@ -2641,6 +2643,44 @@ def _finalize_oneshot_host_staging_v(V_q, isdf, W_by_role, *, release_v, cohsex_
     return V_q
 
 
+@contextlib.contextmanager
+def _managed_oneshot_coulomb_cache(qp_solver):
+    """Guarantee ``release_coulomb_cache()`` runs after one-shot screening even on exception."""
+    try:
+        yield
+    finally:
+        from .gw_config import QPSolver as _QPSolver
+        if qp_solver is not _QPSolver.SELF_CONSISTENT:
+            from .tangential_screening import release_coulomb_cache
+            release_coulomb_cache()
+
+
+def _finalize_oneshot_screening(
+        V_q, W_by_role, centroid_indices, config, e_ref, head_resolver, mesh_xy, meta, mode,
+        oneshot_head_requests, oneshot_head_response, oneshot_host_staging,
+        oneshot_occupation_state, photon_response, print0, qp_solver, quad, sym,
+        tensors_filename, wfn, wfns_screening, *, material_class):
+    """Install one-shot head and persist screening outputs with host-staging plan forwarding."""
+    _oneshot_hs_plan = (
+        oneshot_host_staging[2]
+        if isinstance(oneshot_host_staging, tuple) and len(oneshot_host_staging) > 2
+        else None
+    )
+    _install_oneshot_head(
+        W_by_role, config, head_resolver, mesh_xy, meta, mode, oneshot_head_requests,
+        oneshot_head_response, wfn)
+    _persist_screening(
+        V_q, W_by_role, centroid_indices, config, head_resolver, mesh_xy, meta, mode, print0,
+        qp_solver, sym, tensors_filename, photon_response=photon_response,
+        material_class=material_class, head_response=oneshot_head_response,
+        host_staging_plan=_oneshot_hs_plan,
+        static_solve_inputs=(dict(
+            wfns=wfns_screening, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=centroid_indices,
+            occupation_state=oneshot_occupation_state)
+            if mode.is_pole_route and quad is not None else None))
+
+
 def _run_gw_stages(args, _t_main, _pre_main, opened):
 	"""The GW stages from the opened report to the completion line."""
 	(
@@ -2688,26 +2728,20 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		        V_q=V_q, bispinor_v_q_path=bispinor_v_q_path, head_resolver=head_resolver,
 		        isdf=isdf, sym=sym, tensors_filename=tensors_filename,
 		        wfns_screening=wfns_screening, wfns_transverse=wfns_transverse))
-		(
-		    V_q, precomputed_sigma_x, W_by_role, photon_response, green_parent_carrier, wfns_screening) = _run_oneshot_screening(
-		    V_q, bispinor_v_q_path, centroid_indices, config, e_ref, green_parent_carrier,
-		    head_resolver, isdf, material_class, mesh_xy, meta, mode, oneshot_head_response,
-		    oneshot_mpa_plan, oneshot_occupation_state, print0, qp_solver, quad, report, sym,
-		    tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, stages=stages,
-		    do_screened=do_screened, wfns_sigma=wfns_sigma,
-		    host_staging=oneshot_host_staging)
-		_install_oneshot_head(
-		    W_by_role, config, head_resolver, mesh_xy, meta, mode, oneshot_head_requests,
-		    oneshot_head_response, wfn)
-		_persist_screening(
-		    V_q, W_by_role, centroid_indices, config, head_resolver, mesh_xy, meta, mode, print0,
-		    qp_solver, sym, tensors_filename, photon_response=photon_response,
-		    material_class=material_class, head_response=oneshot_head_response,
-		    static_solve_inputs=(dict(
-		        wfns=wfns_screening, quad=quad, e_ref=e_ref, sym=sym,
-		        centroid_indices=centroid_indices,
-		        occupation_state=oneshot_occupation_state)
-		        if mode.is_pole_route and quad is not None else None))
+		with _managed_oneshot_coulomb_cache(qp_solver):
+			(
+			    V_q, precomputed_sigma_x, W_by_role, photon_response, green_parent_carrier, wfns_screening) = _run_oneshot_screening(
+			    V_q, bispinor_v_q_path, centroid_indices, config, e_ref, green_parent_carrier,
+			    head_resolver, isdf, material_class, mesh_xy, meta, mode, oneshot_head_response,
+			    oneshot_mpa_plan, oneshot_occupation_state, print0, qp_solver, quad, report, sym,
+			    tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, stages=stages,
+			    do_screened=do_screened, wfns_sigma=wfns_sigma,
+			    host_staging=oneshot_host_staging)
+			_finalize_oneshot_screening(
+			    V_q, W_by_role, centroid_indices, config, e_ref, head_resolver, mesh_xy, meta, mode,
+			    oneshot_head_requests, oneshot_head_response, oneshot_host_staging,
+			    oneshot_occupation_state, photon_response, print0, qp_solver, quad, sym,
+			    tensors_filename, wfn, wfns_screening, material_class=material_class)
 		del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
 		(
 		    static_head_terms) = _prepare_static_head(

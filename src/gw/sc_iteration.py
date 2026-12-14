@@ -2755,6 +2755,7 @@ def persist_static_w0_artifact(
     mode, W_by_role, V_q, *, tensors_filename, head_resolver, config, meta, mesh_xy,
     sym, centroid_indices, material_class=None, iteration_head=None, head_source=None,
     photon_response=None, head_response=None, head_wings=None, static_solve_inputs=None,
+    host_staging_plan=None,
     stamp_route: bool = False,
     print_fn=print,
 ) -> bool:
@@ -2765,8 +2766,11 @@ def persist_static_w0_artifact(
     rs_kw = dict(
         config=config, meta=meta, mesh_xy=mesh_xy, material_class=material_class,
         head_source=(head_resolver if head_source is None else head_source),
+        tensors_filename=tensors_filename,
         print_fn=print_fn,
     )
+    if host_staging_plan is not None:
+        rs_kw["host_staging_plan"] = host_staging_plan
     if static_solve_inputs is not None:
         rs_kw["static_solve_inputs"] = static_solve_inputs
     W_static = restart_static_w(mode, W_by_role, V_q, **rs_kw)
@@ -2789,6 +2793,8 @@ def persist_static_w0_artifact(
         pw_kw["head_wings"] = head_wings
     if isinstance(W_by_role, dict) and bool(W_by_role.get("_w0_flushed_to_disk", False)):
         pw_kw["w0_already_written"] = True
+        if "_w0_direct_elapsed_s" in W_by_role:
+            pw_kw["direct_w0_elapsed_s"] = float(W_by_role["_w0_direct_elapsed_s"])
     if stamp_route:
         pw_kw["stamp_route"] = True
     with timing.section("gw_jax.persist_w0"):
