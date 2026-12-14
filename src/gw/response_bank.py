@@ -5791,11 +5791,11 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             dyson_pref = float(receipt["algebra"]["prefactor"])
             nb_span = int(q1 - q0)
             if need_value:
-                def _chi_1q(pos, _q):
-                    return chi_value if nb_span == 1 else _q_span_slice(chi_value, pos, pos + 1, mesh_xy)
+                def _chi_1q(pos, _q, _cv=chi_value):
+                    return _cv if nb_span == 1 else _q_span_slice(_cv, pos, pos + 1, mesh_xy)
 
-                def _dchi_1q(pos, _q):
-                    return chi if nb_span == 1 else _q_span_slice(chi, pos, pos + 1, mesh_xy)
+                def _dchi_1q(pos, _q, _dc=chi):
+                    return _dc if nb_span == 1 else _q_span_slice(_dc, pos, pos + 1, mesh_xy)
 
                 value, slope = dyson_sym_sweep_1q(
                     roots,
