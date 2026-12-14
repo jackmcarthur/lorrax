@@ -21,10 +21,11 @@ from typing import Sequence
 import jax
 import numpy as np
 
-from common.collectives import barrier as _barrier, mesh_is_emulated
+from common.collectives import agree_io_error as _agree_io_error, barrier as _barrier, mesh_is_emulated
 
 from . import h5_journal as _journal
 from .io_timing import DISABLED, SlabIOTiming, enabled as _timing_enabled, timed
+from ._rank_local_scratch import detach_host_array
 from ._slab_io_contig import (
     PrefetchToken,
     QDiskSpill,
@@ -34,6 +35,7 @@ from ._slab_io_contig import (
     _ContigMultiDatasetWriter,
     _DEFAULT_STRIPE_BYTES,
     _DEFAULT_STRIP_BYTES,
+    _agree_host_avail_bytes,
     _is_native_byteorder,
     create_contiguous_datasets_early_alloc as _create_contig_early_alloc,
     probe_contiguous_dataset as _probe_contig_one,
@@ -67,6 +69,7 @@ __all__ = [
     "adaptive_chunk_bytes",
     "assert_available",
     "descend_inner_axis_plan",
+    "detach_host_array",
     "mesh_divisible_shape",
     "prechecked_ro_open",
     "probe_availability",
@@ -160,6 +163,7 @@ class SlabIO:
         self._created_specs: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
         self._early_alloc_specs: dict[str, tuple[tuple[int, ...], np.dtype]] = {}
         self._contig_writer: _ContigMultiDatasetWriter | None = None
+        self._contig_prefetchers: set = set()
         self._contig_deferred_attrs: list[tuple[str, object]] = []
         self._contig_deferred_ds_attrs: list[tuple[str, dict]] = []
         self._contig_deferred_slab_writes: list = []
@@ -204,6 +208,20 @@ class SlabIO:
             self._backend._deferred_slab_names.clear()
         self._backend.close(publish_metadata=False)
         self._backend_open = False
+
+    def _ensure_backend_open(self, *, op: str = "phdf5") -> None:
+        """Ensure the HDF5 backend is open, refusing to reopen while a contig prefetcher is active."""
+        if getattr(self, "_backend_open", True):
+            return
+        active_pfs = getattr(self, "_contig_prefetchers", None)
+        if active_pfs:
+            raise RuntimeError(
+                f"GATE slab_io_active_contig_prefetcher: cannot reopen PHDF5 backend on "
+                f"{self.path!r} for {op} while {len(active_pfs)} contiguous POSIX "
+                f"prefetcher(s) remain open; close active SlabPrefetcher(s) first to prevent "
+                f"concurrent POSIX pread + PHDF5 H5Dwrite races."
+            )
+        self._resume_backend_from_contig()
 
     def _resume_backend_from_contig(self) -> None:
         """Drain/close any active POSIX contig writer and reopen the HDF5 backend."""
@@ -273,8 +291,9 @@ class SlabIO:
         ):
             return True
 
-        # Optional collective host-RAM check for 1-q staging buffers when caller supplies it.
-        if host_avail_bytes is not None:
+        # Collective host-RAM check (min across processes so ranks never split POSIX vs PHDF5).
+        agreed_avail = _agree_host_avail_bytes(host_avail_bytes, self.mesh)
+        if agreed_avail is not None:
             world = max(1, int(self.mesh.size))
             n_loc = max(1, len(self.mesh.local_devices))
             stage_need = 0.0
@@ -284,7 +303,12 @@ class SlabIO:
                         stage_need,
                         float(sh[1] * sh[2] * int(dt.itemsize)) / float(world) * float(n_loc),
                     )
-            if stage_need > 0.0 and float(host_avail_bytes) < 1.25 * stage_need:
+                elif len(sh) == 4:
+                    stage_need = max(
+                        stage_need,
+                        float(sh[1] * sh[2] * sh[3] * int(dt.itemsize)) / float(world) * float(n_loc),
+                    )
+            if stage_need > 0.0 and agreed_avail < 1.25 * stage_need:
                 return False
 
         if self._contig_writer is not None:
@@ -303,6 +327,7 @@ class SlabIO:
             mesh=self.mesh,
             mode="a",
             reuse_matching=True,
+            require_committed=False,
         )
         ds_infos = {
             nm: (int(offsets[nm]), sh, dt)
@@ -337,12 +362,24 @@ class SlabIO:
         exc = self._context_error
         try:
             with self._timing.measure("close"):
+                for pf in list(self._contig_prefetchers):
+                    try:
+                        pf.close(suppress_error=True)
+                    except (OSError, RuntimeError):
+                        pass
+                self._contig_prefetchers.clear()
+
                 if self._contig_writer is not None:
                     w = self._contig_writer
                     self._contig_writer = None
                     has_err = exc is not None
                     try:
-                        w.close(fsync=(not has_err), agree_errors=(not has_err))
+                        agreed_err = w.close(
+                            fsync=(not has_err),
+                            agree_errors=True,
+                            commit=False,
+                            context_error=exc,
+                        )
                     finally:
                         attrs = list(self._contig_deferred_attrs)
                         ds_attrs = list(self._contig_deferred_ds_attrs)
@@ -350,7 +387,7 @@ class SlabIO:
                         self._contig_deferred_attrs.clear()
                         self._contig_deferred_ds_attrs.clear()
                         self._contig_deferred_slab_writes.clear()
-                    if not has_err and self.mode != "r":
+                    if not has_err and agreed_err is None and self.mode != "r":
                         _barrier("slab_io.contig_commit")
                         _publish_metadata(self.path, attrs, ds_attrs, slabs)
                 elif self._backend_open:
@@ -366,6 +403,13 @@ class SlabIO:
                     self._contig_deferred_attrs.clear()
                     self._contig_deferred_ds_attrs.clear()
                     self._contig_deferred_slab_writes.clear()
+                    # Always agree on 1-rank errors across ranks before barrier/metadata publish.
+                    try:
+                        _agree_io_error(exc, path=self.path, stage="slab_io.contig_close")
+                    except BaseException:
+                        if exc is not None:
+                            return
+                        raise
                     if exc is None:
                         _barrier("slab_io.contig_commit")
                         _publish_metadata(self.path, attrs, ds_attrs, slabs)
@@ -390,8 +434,6 @@ class SlabIO:
         can write disjoint byte ranges directly.
         ``attrs`` are stamped on the dataset during rank-0 metadata commit at ``close()``.
         """
-        if not getattr(self, "_backend_open", True):
-            self._resume_backend_from_contig()
         dvs = getattr(self, "_dvs", None)
         if dvs is not None:
             from .paths import DVS_COLLECTIVE_LIMIT
@@ -406,6 +448,30 @@ class SlabIO:
                     f"directory or a tmp/ symlink there")
         want_shape = tuple(int(s) for s in shape)
         want_dtype = np.dtype(dtype)
+        if not getattr(self, "_backend_open", True):
+            active_pfs = getattr(self, "_contig_prefetchers", None)
+            if active_pfs and early_alloc and _is_native_byteorder(want_dtype):
+                pf_names = {getattr(pf, "_name", None) for pf in active_pfs}
+                if str(name) in pf_names:
+                    raise RuntimeError(
+                        f"GATE slab_io_active_contig_prefetcher: cannot create dataset {name!r} "
+                        f"on {self.path!r} while an active contiguous prefetcher is reading it."
+                    )
+                _create_contig_early_alloc(
+                    self.path,
+                    {str(name): (want_shape, want_dtype)},
+                    attrs_by_name={str(name): dict(attrs)} if attrs else None,
+                    mesh=self.mesh,
+                    mode="a",
+                    reuse_matching=True,
+                    require_committed=False,
+                )
+                if hasattr(self, "_created_specs"):
+                    self._created_specs[str(name)] = (want_shape, want_dtype)
+                if hasattr(self, "_early_alloc_specs"):
+                    self._early_alloc_specs[str(name)] = (want_shape, want_dtype)
+                return
+            self._ensure_backend_open(op=f"create_dataset({name!r})")
         with _journal.op_scope("create", self.path, stack=self._stack, ds=name,
                                cnt=want_shape, mode=self.mode, handle=self._handle()):
             if getattr(self, "_backend_cls", _FfiBackend) is _FfiBackend:
@@ -493,14 +559,25 @@ class SlabIO:
                         nm, A, q_row=q_row, delete=bool(delete), overlap=bool(overlap),
                     )
                     return
+                if self._contig_writer.can_write_4d_face(
+                    nm, A, offset=offset, valid_shape=valid_shape,
+                ):
+                    self._contig_writer.write_4d_face(
+                        nm,
+                        A,
+                        offset=offset,
+                        valid_shape=valid_shape,
+                        delete=bool(delete),
+                        overlap=bool(overlap),
+                    )
+                    return
                 if self._contig_writer.write_nd_sharded(
                     nm, A, offset=offset, valid_shape=valid_shape,
                     delete=bool(delete), overlap=bool(overlap),
                 ):
                     return
 
-        if not self._backend_open:
-            self._resume_backend_from_contig()
+        self._ensure_backend_open(op=f"write_slab({name!r})")
         with _journal.op_scope("write", self.path, stack=self._stack, ds=name,
                                off=offset, cnt=tuple(A.shape) if hasattr(
                                    A, "shape") else None,
@@ -587,10 +664,12 @@ class SlabIO:
             allow_contig=allow_contig,
             require_committed=require_committed,
         )
-        if self.mode != "r" and not pf.is_contig:
+        if pf.is_contig:
+            self._contig_prefetchers.add(pf)
+        elif self.mode != "r":
             self._has_phdf5_prefetch = True
             if suspended_here or not self._backend_open:
-                self._resume_backend_from_contig()
+                self._ensure_backend_open(op=f"open_prefetch({name!r})")
         return pf
 
     def prefetch_slab(
@@ -755,8 +834,7 @@ class SlabIO:
         as_numpy: bool = False,
     ) -> jax.Array:
         """Collectively read a hyperslab sharded by ``partition_spec`` (zero-filled past dataset)."""
-        if not self._backend_open:
-            self._resume_backend_from_contig()
+        self._ensure_backend_open(op=f"read_slab({name!r})")
         mesh = mesh or self.mesh
         if shape is None and partition_spec is not None:
             shape = self._backend.padded_shape_for(
@@ -777,8 +855,7 @@ class SlabIO:
     @timed("read_small_sync")
     def read_small(self, name: str, *, dtype=None) -> np.ndarray:
         """Collectively read a small replicated dataset (including rank-0 scalars) as host ndarray."""
-        if not self._backend_open:
-            self._resume_backend_from_contig()
+        self._ensure_backend_open(op=f"read_small({name!r})")
         with _journal.op_scope("read", self.path, stack=self._stack, ds=name,
                                mode=self.mode, handle=self._handle()):
             return self._backend.read_whole(name, dtype=dtype)
@@ -786,8 +863,7 @@ class SlabIO:
     @timed("read_multi_dispatch")
     def read_multi(self, requests, *, partition_spec, mesh=None) -> list:
         """Collectively read N hyperslabs across datasets in one ``H5Dread_multi`` batch."""
-        if not self._backend_open:
-            self._resume_backend_from_contig()
+        self._ensure_backend_open(op="read_multi")
         requests = list(requests)
         first = requests[0]["name"] if requests else "-"
         with _journal.op_scope("read", self.path, stack=self._stack,
@@ -811,8 +887,7 @@ class SlabIO:
         mesh=None,
     ) -> jax.Array:
         """Collectively read n disjoint ascending windows of ``shape`` via one union ``H5Dread``."""
-        if not self._backend_open:
-            self._resume_backend_from_contig()
+        self._ensure_backend_open(op=f"read_slabs({name!r})")
         with _journal.op_scope("read", self.path, stack=self._stack, ds=name,
                                off=f"nwin{len(offsets)}",
                                cnt=tuple(int(s) for s in shape),

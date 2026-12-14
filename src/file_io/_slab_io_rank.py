@@ -29,7 +29,6 @@ disk or quota cannot hold is refused on every rank before any compute
 """
 from __future__ import annotations
 
-import ctypes
 import errno
 import mmap
 import os
@@ -39,7 +38,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
+from concurrent.futures import wait as _futures_wait
 from functools import lru_cache
 from pathlib import Path
 
@@ -48,8 +47,14 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
-from common.collectives import agree_io_error, all_gather_processes
+from common.collectives import _parallel_copy_2d, agree_io_error, all_gather_processes
 from common.log import get_logger
+from ._rank_local_scratch import (
+    RankLocalScratchFile,
+    _get_shared_stripe_pool,
+    detach_host_array,
+    fadvise_dontneed,
+)
 
 log = get_logger(__name__)
 
@@ -163,23 +168,6 @@ def _aligned(nbytes):
     return mmap.mmap(-1, max(int(nbytes), mmap.PAGESIZE), flags=flags)
 
 
-def _reserve(fd, nbytes):
-    """Allocate every byte where ``fallocate`` exists (never emulated by writing);
-    True when the bytes are allocated, False when the file stays sparse."""
-    try:
-        fallocate = ctypes.CDLL(None, use_errno=True).fallocate
-    except (OSError, AttributeError):
-        return False
-    fallocate.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_longlong]
-    if fallocate(int(fd), 0, 0, int(nbytes)) != 0:
-        err = ctypes.get_errno()
-        if err not in (errno.EOPNOTSUPP, errno.ENOSYS):
-            raise OSError(err, f"GATE streamed_bank_capacity: cannot reserve {nbytes} bytes: "
-                               f"{os.strerror(err)}")
-        return False
-    return True
-
-
 #: Bytes this process's live sparse file stores have promised: where fallocate
 #: fails the file stays sparse (and outside the quota) until it is written, so
 #: the free space a new store sees must leave them out.  A reserved store's
@@ -222,93 +210,81 @@ def _free_bytes(directory):
 
 
 class _Store:
-    """One device's records: a file (direct I/O where accepted) or a host buffer.
+    """One device's records: a :class:`RankLocalScratchFile` (O_DIRECT where accepted) or host mmap.
 
-    A direct-I/O call the filesystem rejects (EINVAL) moves this file to plain
-    buffered I/O for every later call; the bytes and offsets are unchanged.
+    A direct-I/O call the filesystem rejects (``EINVAL``) clears ``O_DIRECT`` in place via
+    ``fcntl(F_SETFL)`` (zero ``/proc/self/fd`` reopen) and activates buffered trailing eviction;
+    the bytes and offsets are unchanged.
     """
 
     def __init__(self, path, nbytes, kind):
-        self.path, self.fd, self.host, self.direct = Path(path), None, None, False
-        self.reserved = False
-        self._lock = threading.Lock()
-        self._retired_fds = []
+        self.path, self.host, self.view = Path(path), None, None
+        self._scratch: RankLocalScratchFile | None = None
         if kind == "host":
             self.host = _aligned(nbytes)
             self.view = np.frombuffer(self.host, dtype=np.uint8)
+            self.reserved = False
             return
-        if os.path.lexists(self.path):
-            os.unlink(self.path)
-        from .commit_state import prestripe_new_file
-        prestripe_new_file(self.path, stripe_count=4, stripe_size=4 << 20)
-        flags = os.O_RDWR | os.O_CREAT
+        self._scratch = RankLocalScratchFile(
+            explicit_path=str(self.path),
+            tag=self.path.name,
+            agree_prefix="streamed_bank",
+            total_bytes=int(nbytes),
+            stripe_workers=1,
+            unlink_on_open=True,
+            direct=True,
+            use_fallocate=True,
+        )
         try:
-            self.fd = os.open(self.path, flags | os.O_DIRECT, 0o600)
-            self.direct = True
-        except (AttributeError, OSError):
-            self.fd = os.open(self.path, flags, 0o600)
-        # The name goes at once: the bytes live exactly as long as this process's
-        # descriptor, so no way the process ends (refusal, kill, SIGKILL) leaves them.
-        os.unlink(self.path)
-        try:
-            self.reserved = _reserve(self.fd, nbytes)
-        except OSError:
-            self.close()
+            self._scratch.ensure_open(record_err=False)
+        except BaseException:
+            self._scratch.close(suppress_error=True, agree=False)
+            self._scratch = None
             raise
+        self.reserved = bool(self._scratch.reserved)
 
-    def _buffered(self, fd):
-        """After a rejected direct call on ``fd``: the buffered descriptor every later call uses."""
-        with self._lock:
-            if self.direct and fd == self.fd:
-                os.fsync(self.fd)
-                buffered = os.open(f"/proc/self/fd/{self.fd}", os.O_RDWR)
-                # Keep the old O_DIRECT descriptor open until close() so
-                # concurrent pwrite/pread calls holding ``fd`` never hit EBADF
-                # or a recycled descriptor.
-                self._retired_fds.append(self.fd)
-                self.fd, self.direct = buffered, False
-            return self.fd
+    @property
+    def fd(self) -> int | None:
+        return None if self._scratch is None else self._scratch.fd
 
-    def _call(self, op):
-        with self._lock:
-            fd, was_direct = self.fd, self.direct
-        try:
-            return op(fd)
-        except OSError as exc:
-            if exc.errno != errno.EINVAL or not was_direct:
-                raise
-            return op(self._buffered(fd))
+    @property
+    def direct(self) -> bool:
+        return False if self._scratch is None else self._scratch.direct
+
+    @direct.setter
+    def direct(self, value: bool) -> None:
+        if self._scratch is not None:
+            self._scratch.direct = bool(value)
 
     def write(self, source, offset):
         if self.host is not None:
-            np.copyto(self.view[offset:offset + len(source)], np.frombuffer(source, np.uint8))
+            _parallel_copy_2d(
+                self.view[offset:offset + len(source)],
+                np.frombuffer(source, np.uint8),
+            )
             return
-        done = 0
-        while done < len(source):
-            done += self._call(lambda fd: os.pwrite(fd, source[done:], offset + done))
-
-    def _read_once(self, fd, target, offset):
-        if hasattr(os, "preadv"):
-            return os.preadv(fd, [target], offset)
-        data = os.pread(fd, len(target), offset)
-        target[:len(data)] = data
-        return len(data)
+        sc = self._scratch
+        if sc is None or sc.fd is None:
+            raise OSError(errno.EBADF, f"GATE streamed_bank: store {self.path} is closed")
+        sc._pwrite_direct_aware(sc.fd, source, int(offset), len(source), stripe_pool=None, evict=True)
 
     def read(self, target, offset):
-        done = 0
-        while done < len(target):
-            got = self._call(lambda fd: self._read_once(fd, target[done:], offset + done))
-            if got <= 0:
-                raise OSError(f"GATE streamed_bank: short read of {self.path} at {offset + done}")
-            done += got
+        sc = self._scratch
+        if sc is None or sc.fd is None:
+            raise OSError(errno.EBADF, f"GATE streamed_bank: store {self.path} is closed")
+        sc._pread_direct_aware(sc.fd, target, int(offset), len(target), stripe_pool=None)
+        if not sc.direct:
+            fadvise_dontneed(sc.fd, int(offset), len(target))
+
+    def flush_eviction(self) -> None:
+        if self._scratch is not None:
+            self._scratch.flush_trailing_eviction()
 
     def close(self):
-        with self._lock:
-            fds = ([self.fd] if self.fd is not None else []) + list(self._retired_fds)
-            self.fd = None
-            self._retired_fds.clear()
-        for fd in fds:
-            os.close(fd)
+        sc = self._scratch
+        self._scratch = None
+        if sc is not None:
+            sc.close(suppress_error=True, agree=False)
         if self.host is not None:
             self.view = None
             self.host.close()
@@ -328,6 +304,7 @@ class StreamedBank:
     """
 
     in_flight = IN_FLIGHT
+    _drain = None  # Zero off-thread JAX drain executor (retained as None for contract checks).
 
     def __init__(self, mesh, *, root, label, kind, n_out, q, segments, tile, unwritten_zero=False):
         self.mesh, self.kind, self.n_out, self.q = mesh, kind, int(n_out), int(q)
@@ -369,7 +346,6 @@ class StreamedBank:
         self._write_bufs = []
         self._released = False
         self._pool = None
-        self._drain = None
         error = None
         try:
             need = self.nbytes * int(mesh.devices.size)
@@ -390,7 +366,7 @@ class StreamedBank:
             self._close_stores()
             self.fits = False
         if self.fits:
-            self._pool = ThreadPoolExecutor(IO_THREADS, thread_name_prefix="bank-io")
+            self._pool = _get_shared_stripe_pool()
         with _PROMISE_LOCK:
             self.promised = (self.nbytes * sum(not s.reserved for s in self.stores.values())
                              if kind == "file" else 0)
@@ -400,7 +376,7 @@ class StreamedBank:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        self.release(suppress_error=(exc_type is not None))
+        self.release(context_error=exc)
         return False
 
     def receipt(self):
@@ -490,17 +466,19 @@ class StreamedBank:
                 try:
                     for shard in host.addressable_shards:
                         store = self.stores[shard.device]
-                        source = np.asarray(shard.data).reshape(-1).view(np.uint8)
-                        nbytes = int(len(source))
+                        is_cpu_dev = getattr(shard.device, "platform", "cpu") == "cpu"
                         if store.direct:
+                            source = np.asarray(shard.data).reshape(-1).view(np.uint8)
+                            nbytes = int(len(source))
                             buf = self._borrow_aligned_write_buf(nbytes)
                             held_mmaps.append(buf)
-                            np.copyto(np.frombuffer(buf, np.uint8, count=nbytes), source)
+                            _parallel_copy_2d(np.frombuffer(buf, np.uint8, count=nbytes), source)
                             view = memoryview(buf)[:nbytes]
                         else:
-                            # Copy on main thread so ``host`` can be freed immediately
-                            # and CPU devices never alias live XLA buffers.
-                            owned = np.array(source, copy=True)
+                            # Zero-copy on GPU when C-contiguous; threaded _parallel_copy_2d on CPU
+                            # so ``host`` can be freed immediately without aliasing live XLA buffers.
+                            owned = detach_host_array(shard.data, is_cpu=is_cpu_dev).reshape(-1).view(np.uint8)
+                            nbytes = int(len(owned))
                             view = memoryview(owned)
                         entries.append((store, view, file_offset, nbytes))
                 except BaseException:
@@ -553,6 +531,7 @@ class StreamedBank:
         error = self._error
         try:
             for store in self.stores.values():
+                store.flush_eviction()
                 if store.fd is not None:
                     os.fsync(store.fd)
         except BaseException as exc:
@@ -710,7 +689,7 @@ class StreamedBank:
                 pass                    # a guess nobody read
         self._free += [buf for buf in local.values() if isinstance(buf, mmap.mmap)]
 
-    def release(self, *, suppress_error: bool = False):
+    def release(self, *, suppress_error: bool = False, context_error: BaseException | None = None):
         if self._released:
             return
         self._released = True
@@ -719,12 +698,7 @@ class StreamedBank:
             while self._inflight:
                 self._retire()
             self._drop_ahead()
-            pool, self._pool = self._pool, None
-            drain, self._drain = self._drain, None
-            if pool is not None:
-                pool.shutdown(wait=True)
-            if drain is not None:
-                drain.shutdown(wait=True)
+            self._pool = None
             write_bufs, self._write_bufs = self._write_bufs, []
             for buf in write_bufs:
                 if isinstance(buf, mmap.mmap) and not buf.closed:
@@ -737,7 +711,13 @@ class StreamedBank:
         except BaseException as exc:
             error = exc
         if not suppress_error:
-            agree_io_error(error, path=self.dir, stage="streamed_bank.release")
+            agreed_err = error or context_error
+            try:
+                agree_io_error(agreed_err, path=self.dir, stage="streamed_bank.release")
+            except RuntimeError:
+                if context_error is not None:
+                    return
+                raise
 
     def _close_stores(self):
         with _PROMISE_LOCK:

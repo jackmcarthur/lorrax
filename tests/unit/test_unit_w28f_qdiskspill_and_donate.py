@@ -66,6 +66,7 @@ def test_w28f_qdiskspill_parity_single_file_reuse_and_cleanup(tmp_path):
     h_ref = collectives.spill_to_q_host(c_dev, delete=False)
 
     # Small max_stage_bytes exercises strip-chunked POSIX pread/pwrite path.
+    # Pass unlink_on_open=False strictly here so this test can inspect the on-disk inode/size.
     with collectives.allocate_q_disk_spill(
         (q_count, n, n),
         np.complex128,
@@ -73,6 +74,7 @@ def test_w28f_qdiskspill_parity_single_file_reuse_and_cleanup(tmp_path):
         scratch_dir=str(tmp_path),
         tag="w28f_test",
         max_stage_bytes=1024,
+        unlink_on_open=False,
     ) as dspill:
         assert isinstance(dspill, QDiskSpill)
         assert collectives.is_disk_spill(dspill)
@@ -205,7 +207,8 @@ def test_w28f_qdiskspill_exception_unlinks_scratch_file(tmp_path):
     leaked_path = None
     with pytest.raises(RuntimeError, match="boom"):
         with collectives.allocate_q_disk_spill(
-            (2, 8, 8), np.complex128, sh, scratch_dir=str(tmp_path), tag="err_test"
+            (2, 8, 8), np.complex128, sh, scratch_dir=str(tmp_path), tag="err_test",
+            unlink_on_open=False,
         ) as dspill:
             collectives.write_q_host_slice(dspill, 0, arr[:1], delete=False)
             leaked_path = dspill.path

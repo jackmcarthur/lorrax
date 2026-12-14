@@ -102,6 +102,7 @@ _PROBE_FUNCTIONS = frozenset({
 
 #: Rule A: single-owner allowlist for POSIX pread/pwrite & low-level HDF5 layout/offset ops.
 _POSIX_H5_ALLOWED = frozenset({
+    "src/file_io/_rank_local_scratch.py",  # canonical rank-local scratch primitive + shared POSIX loops
     "src/file_io/_slab_io_contig.py",   # single authoritative async contiguous engine owned by SlabIO
     "src/file_io/_slab_io_rank.py",     # StreamedBank rank-local O_DIRECT tier owned by SlabIO
     "src/file_io/qe2wfn.py",            # sanctioned O_DIRECT WFN converter

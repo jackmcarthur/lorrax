@@ -1297,8 +1297,9 @@ def test_whole_close_abstract_program_has_only_faces_and_fixed_panels(side):
 
 
 def test_streamed_bank_store_buffered_concurrent_fallback_and_cleanup(tmp_path, monkeypatch):
-    """Concurrent O_DIRECT -> buffered fallback never hits EBADF; failed fit leaks no pool; release closes mmaps."""
+    """Concurrent O_DIRECT -> buffered fcntl(F_SETFL) in-place fallback never hits EBADF; failed fit leaks no pool; release closes mmaps."""
     import errno
+    import fcntl
     from file_io import _slab_io_rank as srank
     from file_io._slab_io_rank import StreamedBank, _Store
 
@@ -1309,12 +1310,20 @@ def test_streamed_bank_store_buffered_concurrent_fallback_and_cleanup(tmp_path, 
     orig_fd = store.fd
     store.direct = True
     real_pwrite = os.pwrite
+    real_fcntl = fcntl.fcntl
+    fcntl_cleared = []
+
+    def spy_fcntl(fd, cmd, *args):
+        if fd == orig_fd and cmd == fcntl.F_SETFL:
+            fcntl_cleared.append(int(args[0]))
+        return real_fcntl(fd, cmd, *args)
 
     def flaky_pwrite(fd, data, offset):
-        if fd == orig_fd:
+        if fd == orig_fd and store.direct:
             raise OSError(errno.EINVAL, "simulated O_DIRECT rejection")
         return real_pwrite(fd, data, offset)
 
+    monkeypatch.setattr(fcntl, "fcntl", spy_fcntl)
     monkeypatch.setattr(os, "pwrite", flaky_pwrite)
     barrier = threading.Barrier(n_threads)
     errors = []
@@ -1334,15 +1343,17 @@ def test_streamed_bank_store_buffered_concurrent_fallback_and_cleanup(tmp_path, 
         t.join()
     assert not errors, errors
     assert store.direct is False
-    assert store.fd != orig_fd
-    assert orig_fd in store._retired_fds
+    # In-place fcntl(F_SETFL, fl & ~O_DIRECT) keeps the exact same fd (zero /proc/self/fd reopen!).
+    assert store.fd == orig_fd
+    if hasattr(os, "O_DIRECT"):
+        assert fcntl_cleared, "Expected fcntl(F_SETFL) to clear O_DIRECT in place"
+        assert all((fl & os.O_DIRECT) == 0 for fl in fcntl_cleared)
     for slot in range(n_threads):
         buf = bytearray(slot_bytes)
         store.read(memoryview(buf), slot * slot_bytes)
         got = np.frombuffer(buf, dtype=np.float64)
         np.testing.assert_array_equal(got, np.full(slot_bytes // 8, slot + 1.0))
     store.close()
-    assert store._retired_fds == []
     with pytest.raises(OSError) as exc_info:
         os.fstat(orig_fd)
     assert exc_info.value.errno == errno.EBADF

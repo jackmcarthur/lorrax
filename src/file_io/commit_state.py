@@ -467,6 +467,18 @@ def size_aware_stripe_policy(
     return int(count), int(unit)
 
 
+def rank_local_stripe_policy(nranks: int | None = None) -> tuple[int, int]:
+    """Return ``(stripe_count, stripe_size)`` for rank-local Lustre scratch files.
+
+    Caps aggregate OST objects across all MPI ranks at ``<= 256`` so Lustre
+    MDS/OSS never collapses under rank-local scratch striping:
+    ``P <= 64 -> (4, 4 MiB)``, ``P == 128 -> (2, 4 MiB)``, ``P >= 256 -> (1, 4 MiB)``.
+    """
+    n = max(1, int(_default_nranks() if nranks is None else nranks))
+    sc = max(1, min(4, 256 // n))
+    return sc, _STRIPE_UNIT_MAX
+
+
 def _is_lustre_path(path: str, *, mounts=None) -> bool:
     """True when ``path``'s containing mount has fstype ``lustre``."""
     import os
