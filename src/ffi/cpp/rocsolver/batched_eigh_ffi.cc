@@ -79,6 +79,7 @@ using DsyevdjSb = RbStatus (*)(RbHandle, int, int, RbInt, double*, RbInt, RbStri
 
 struct Api {
     RbStatus (*create_handle)(RbHandle*) = nullptr;
+    RbStatus (*destroy_handle)(RbHandle) = nullptr;
     RbStatus (*set_stream)(RbHandle, lrx::gpu::Stream) = nullptr;
     RbStatus (*set_workspace)(RbHandle, void*, size_t) = nullptr;
     RbStatus (*start_query)(RbHandle) = nullptr;
@@ -118,6 +119,7 @@ static const Api& api() {
         };
 #define LRX_BIND(field, name) r.field = reinterpret_cast<decltype(r.field)>(need(name))
         LRX_BIND(create_handle, "rocblas_create_handle");
+        LRX_BIND(destroy_handle, "rocblas_destroy_handle");
         LRX_BIND(set_stream, "rocblas_set_stream");
         LRX_BIND(set_workspace, "rocblas_set_workspace");
         LRX_BIND(start_query, "rocblas_start_device_memory_size_query");
@@ -163,7 +165,12 @@ static ffi::Error device_handle(DeviceHandle** out) {
     if (!slot) {
         auto d = std::make_unique<DeviceHandle>();
         LORRAX_LIB_CHECK(api().create_handle(&d->h), 0, "rocblas_create_handle");
-        LORRAX_LIB_CHECK(api().set_workspace(d->h, nullptr, 0), 0, "rocblas_set_workspace(initialize)");
+        const RbStatus ws_st = api().set_workspace(d->h, nullptr, 0);
+        if (ws_st != 0) {
+            if (api().destroy_handle) (void)api().destroy_handle(d->h);
+            d->h = nullptr;
+            LORRAX_LIB_CHECK(ws_st, 0, "rocblas_set_workspace(initialize)");
+        }
         slot = std::move(d);
     }
     *out = slot.get();
@@ -279,14 +286,29 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer a,
         batch *= dims[i];
     }
     FFI_RETURN_IF_ERROR(valid_shape(kind, n, batch, lower, jacobi, tile_bytes));
-    if (v->element_type() != dt || v->element_count() != a.element_count() ||
-        w->element_type() != ffi::DataType::F64 || w->element_count() != static_cast<size_t>(batch * n) ||
-        info->element_count() != static_cast<size_t>(batch))
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-eigh-results: want v like a, f64 w and s32 info");
+    const auto dv = v->dimensions();
+    const auto dw = w->dimensions();
+    const auto di = info->dimensions();
+    const bool shapes_ok =
+        dv.size() == rank && std::equal(dims.begin(), dims.end(), dv.begin()) &&
+        dw.size() == rank - 1 && std::equal(dw.begin(), dw.end(), dims.begin()) &&
+        di.size() == rank - 2 && std::equal(di.begin(), di.end(), dims.begin());
+    if (v->element_type() != dt || w->element_type() != ffi::DataType::F64 || !shapes_ok)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-eigh-results: want v like a, f64 w [..., n] and s32 info [...]");
     if (!n || !batch) {
         if (arena->element_count() != 0)
             return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-eigh-workspace: empty solve needs zero-byte result");
+        if (batch > 0) {
+            LORRAX_GPU_CHECK(lrx::gpu::memset_async(
+                info->typed_data(), 0, static_cast<size_t>(batch) * sizeof(RbInt), stream));
+        }
         return ffi::Error::Success();
+    }
+    if (v->untyped_data() == w->untyped_data() ||
+        v->untyped_data() == static_cast<const void*>(info->typed_data()) ||
+        w->untyped_data() == static_cast<const void*>(info->typed_data())) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "GATE rocsolver-eigh-alias: v, w, and info must not alias each other");
     }
     DeviceHandle* dh = nullptr;
     FFI_RETURN_IF_ERROR(device_handle(&dh));

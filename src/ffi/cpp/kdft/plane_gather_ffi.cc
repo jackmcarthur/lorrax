@@ -49,9 +49,9 @@ static ffi::Error fail(const char* gate, const std::string& why,
 using lorrax_ffi::kconv_abi::PlaneGather;               // plane_gather_kernel.h, field for field
 
 // LDS of PB planes plus the kernel's static tables live[n_b] (1 B), rowb[rows] (4 B), foff[PB] (8 B),
-// 16 B slack (ffi.fft.kdft_plane_fft_pb mirrors it).
+// 32 B alignment slack (ffi.fft.kdft_plane_fft_pb mirrors it).
 static long long lds_bytes(int nb, int nc, int rows, int pb) {
-    return 16LL * nb * (nc | 1) * pb + nb + 4LL * std::max(1, rows) + 8LL * pb + 16;
+    return 16LL * nb * (nc | 1) * pb + nb + 4LL * std::max(1, rows) + 8LL * pb + 32;
 }
 static int plan_pb(int nb, int nc, int rows) {
     int pb = 0;

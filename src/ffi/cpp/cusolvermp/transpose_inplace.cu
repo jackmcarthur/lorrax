@@ -155,6 +155,7 @@ __global__ void transpose_inplace_square_kernel(T* data, int64_t n, int num_tile
 
 template <typename T>
 cudaError_t launch_transpose_inplace(int64_t n, T* data, cudaStream_t stream) {
+    if (n < 0) return cudaErrorInvalidValue;
     if (n <= 1) return cudaSuccess;
     if (data == nullptr) return cudaErrorInvalidValue;
     const int64_t tiles64 = (n + kTileDim - 1) / kTileDim;

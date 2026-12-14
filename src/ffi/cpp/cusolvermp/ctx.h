@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -85,6 +86,7 @@ bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void**
 bool release_device_workspace(LorraxCusolverMpCtx* ctx);
 void release_all_device_workspaces();
 void ensure_cublasmp(LorraxCusolverMpCtx* ctx);
+cudaError_t mark_host_workspace_async_locked(LorraxCusolverMpCtx* ctx);
 
 inline ::xla::ffi::Error ensure_local_blas(LorraxCusolverMpCtx* ctx)
 {
@@ -150,6 +152,10 @@ inline ::xla::ffi::Error transpose_tile(LorraxCusolverMpCtx* ctx, int64_t m, int
 template <typename T>
 inline ::xla::ffi::Error transpose_tile_inplace(LorraxCusolverMpCtx* ctx, int64_t n, T* data)
 {
+    if (n < 0) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInvalidArgument,
+                                 "transpose_tile_inplace: n must be >= 0");
+    }
     if (n <= 1) return ::xla::ffi::Error::Success();
     const cudaError_t st = transpose_inplace_square<T>(n, data, ctx->stream);
     if (st != cudaSuccess) {
@@ -169,8 +175,38 @@ struct NvtxRange {
     NvtxRange& operator=(const NvtxRange&) = delete;
 };
 
-inline size_t align256(size_t n) { return (n + 255) & ~size_t(255); }
-inline size_t align64(size_t n)  { return (n + 63) & ~size_t(63); }
+inline bool checked_add(size_t a, size_t b, size_t* out) {
+    if (a > std::numeric_limits<size_t>::max() - b) return false;
+    *out = a + b;
+    return true;
+}
+
+inline bool checked_mul(size_t a, size_t b, size_t* out) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) return false;
+    *out = a * b;
+    return true;
+}
+
+inline bool checked_align_up(size_t n, size_t alignment, size_t* out) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) return false;
+    const size_t mask = alignment - 1;
+    if (n > std::numeric_limits<size_t>::max() - mask) return false;
+    *out = (n + mask) & ~mask;
+    return true;
+}
+
+inline size_t align256(size_t n) {
+    if (n > std::numeric_limits<size_t>::max() - size_t(255)) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return (n + size_t(255)) & ~size_t(255);
+}
+inline size_t align64(size_t n) {
+    if (n > std::numeric_limits<size_t>::max() - size_t(63)) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return (n + size_t(63)) & ~size_t(63);
+}
 
 inline ::xla::ffi::Error cuda_err(const char* what, cudaError_t st)
 {
@@ -191,6 +227,76 @@ inline ::xla::ffi::Error cross_stream_wait_pooled(
     return st == cudaSuccess ? ::xla::ffi::Error::Success()
                              : cuda_err("cross_stream_wait_pooled", st);
 }
+
+// RAII cross-stream fence between XLA's execution stream and ctx->stream.
+// Once started, guarantees xla_stream waits on ctx->ev_ctx_out even on early
+// error returns so XLA cannot recycle operand/result/scratch buffers while
+// already-enqueued cuSOLVERMp/CUDA work on ctx->stream is still in flight.
+// Must be constructed AFTER locking ctx->ws_mu so its destructor runs while
+// ctx->ws_mu is still held.
+class ContextStreamJoin {
+public:
+    ContextStreamJoin(cudaStream_t xla_stream, LorraxCusolverMpCtx* ctx,
+                      const char* nvtx_tag = nullptr)
+        : xla_stream_(xla_stream), ctx_(ctx), nvtx_tag_(nvtx_tag) {}
+
+    ::xla::ffi::Error start() {
+        auto err = cross_stream_wait_pooled(ctx_->stream, xla_stream_, ctx_->ev_xla_in, nvtx_tag_);
+        if (err.success()) armed_ = true;
+        return err;
+    }
+
+    ::xla::ffi::Error finish() {
+        armed_ = false;
+        return cross_stream_wait_pooled(xla_stream_, ctx_->stream, ctx_->ev_ctx_out, nvtx_tag_);
+    }
+
+    ~ContextStreamJoin() {
+        if (armed_) {
+            (void)cross_stream_wait_pooled(xla_stream_, ctx_->stream, ctx_->ev_ctx_out);
+        }
+    }
+
+    ContextStreamJoin(const ContextStreamJoin&) = delete;
+    ContextStreamJoin& operator=(const ContextStreamJoin&) = delete;
+
+private:
+    cudaStream_t xla_stream_;
+    LorraxCusolverMpCtx* ctx_;
+    const char* nvtx_tag_;
+    bool armed_ = false;
+};
+
+// RAII host-workspace async-use guard. Must be constructed AFTER locking
+// ctx->ws_mu so any early error return after enqueueing a host-workspace user
+// records ctx's host-workspace readiness event on ctx->stream before unlock.
+class AsyncHostWsGuard {
+public:
+    explicit AsyncHostWsGuard(LorraxCusolverMpCtx* ctx) : ctx_(ctx) {}
+
+    void mark_active() { active_ = true; }
+
+    ::xla::ffi::Error finish() {
+        if (!active_) return ::xla::ffi::Error::Success();
+        active_ = false;
+        const cudaError_t st = mark_host_workspace_async_locked(ctx_);
+        return st == cudaSuccess ? ::xla::ffi::Error::Success()
+                                 : cuda_err("mark_host_workspace_async_locked", st);
+    }
+
+    ~AsyncHostWsGuard() {
+        if (active_) {
+            (void)mark_host_workspace_async_locked(ctx_);
+        }
+    }
+
+    AsyncHostWsGuard(const AsyncHostWsGuard&) = delete;
+    AsyncHostWsGuard& operator=(const AsyncHostWsGuard&) = delete;
+
+private:
+    LorraxCusolverMpCtx* ctx_;
+    bool active_ = false;
+};
 
 inline ::xla::ffi::Error resolve_ctx(int64_t ctx_key, const char* who,
                                      LorraxCusolverMpCtx** out)
@@ -255,9 +361,27 @@ inline ::xla::ffi::Error acquire_device_workspace_and_infos_locked(
 {
     *d_work_out = nullptr;
     *d_infos_out = nullptr;
-    const size_t work_aligned = align256(d_ws);
-    const size_t info_bytes = n_slots > 0 ? static_cast<size_t>(2 * n_slots) * sizeof(int) : 0;
-    const size_t total = work_aligned + info_bytes;
+    if (n_slots < 0) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInvalidArgument,
+                                 std::string(who) + ": n_slots must be >= 0");
+    }
+    size_t work_aligned = 0;
+    if (!checked_align_up(d_ws, 256, &work_aligned)) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kResourceExhausted,
+                                 std::string(who) + ": device workspace size overflow");
+    }
+    size_t info_bytes = 0;
+    if (n_slots > 0) {
+        if (!checked_mul(static_cast<size_t>(n_slots), size_t(2) * sizeof(int), &info_bytes)) {
+            return ::xla::ffi::Error(::xla::ffi::ErrorCode::kResourceExhausted,
+                                     std::string(who) + ": info buffer size overflow");
+        }
+    }
+    size_t total = 0;
+    if (!checked_add(work_aligned, info_bytes, &total)) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kResourceExhausted,
+                                 std::string(who) + ": total workspace size overflow");
+    }
     if (total == 0) return ::xla::ffi::Error::Success();
     void* dev_buf = nullptr;
     if (auto err = acquire_device_workspace_locked(ctx, scratch, total, who, &dev_buf); !err.success())

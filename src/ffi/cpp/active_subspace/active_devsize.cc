@@ -148,7 +148,9 @@ static ffi::Error project(lrx::gpu::Stream s, B v, B hv, B h, I active, R out,
         h.dimensions()[1] != cap || out->dimensions()[0] != cap || out->dimensions()[1] != cap)
         return ffi::Error::InvalidArgument("project buffer geometry");
     if (out->typed_data() != h.typed_data())
-        return ffi::Error::InvalidArgument("active projection requires declared input/output alias");
+        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(out->typed_data(), h.typed_data(),
+                                                h.size_bytes(),
+                                                lrx::gpu::kDeviceToDevice, s));
     const Fns* f = nullptr;
     FFI_RETURN_IF_ERROR(kernels(cubin_dir, &f));
     const int32_t* q = active.typed_data();
@@ -271,12 +273,20 @@ static ffi::Error store(lrx::gpu::Stream s, B v, B hv, B p, B hp, I range, R out
     if (range.dimensions()[0] != 2 || v.dimensions()[0] != hv.dimensions()[0] ||
         v.dimensions()[1] != hv.dimensions()[1] || p.dimensions()[0] != hp.dimensions()[0] ||
         p.dimensions()[1] != hp.dimensions()[1] || v.dimensions()[1] != p.dimensions()[1] ||
-        !fits(v.dimensions()[0]) || !fits(p.dimensions()[0]))
+        out->dimensions()[0] != v.dimensions()[0] || out->dimensions()[1] != v.dimensions()[1] ||
+        hout->dimensions()[0] != hv.dimensions()[0] || hout->dimensions()[1] != hv.dimensions()[1] ||
+        !fits(v.dimensions()[0]) || !fits(p.dimensions()[0]) || v.dimensions()[1] < 1)
         return ffi::Error::InvalidArgument("active store buffer geometry");
-    if (out->typed_data() != v.typed_data() || hout->typed_data() != hv.typed_data())
-        return ffi::Error::InvalidArgument("active store requires declared input/output aliases");
     const Fns* f = nullptr;
     FFI_RETURN_IF_ERROR(kernels(cubin_dir, &f));
+    if (out->typed_data() != v.typed_data())
+        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(out->typed_data(), v.typed_data(),
+                                                v.size_bytes(),
+                                                lrx::gpu::kDeviceToDevice, s));
+    if (hout->typed_data() != hv.typed_data())
+        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(hout->typed_data(), hv.typed_data(),
+                                                hv.size_bytes(),
+                                                lrx::gpu::kDeviceToDevice, s));
     void* o = out->typed_data();
     void* ho = hout->typed_data();
     const void* pp = p.typed_data();

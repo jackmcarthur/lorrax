@@ -398,6 +398,100 @@ std::string vec_to_string(const std::vector<T>& v) { return seq_to_string(v); }
     return true;
 }
 
+// Safe single-transfer byte ceiling below MPI-IO's signed 32-bit int count limit
+// (2 GiB - 1 MiB).
+inline constexpr size_t kMaxMpioTransferBytes = (size_t{1} << 31) - (size_t{1} << 20);
+
+// Execute an HDF5 hyperslab read or write in rank-invariant chunks strictly below
+// kMaxMpioTransferBytes.  Because `mem_dims` and `elt_bytes` are SPMD-replicated,
+// every rank executes the exact same number of collective H5Dread/H5Dwrite calls.
+template <typename XferFn>
+[[maybe_unused]] herr_t run_chunked_hyperslab_xfer(
+    hid_t filespace,
+    hid_t memspace,
+    const std::vector<hsize_t>& file_offset,
+    const std::vector<hsize_t>& file_count,
+    const std::vector<hsize_t>& mem_dims,
+    size_t elt_bytes,
+    bool force_empty,
+    XferFn&& xfer_fn)
+{
+    const size_t rank = mem_dims.size();
+    if (rank == 0) return -1;
+    bool local_empty = force_empty;
+    for (size_t d = 0; d < rank; ++d) {
+        if (file_count[d] == 0) { local_empty = true; break; }
+    }
+    std::vector<size_t> tail_bytes(rank, elt_bytes);
+    for (size_t d = rank; d-- > 1; ) {
+        const size_t md = (size_t)mem_dims[d];
+        if (md > 0 && tail_bytes[d] <= SIZE_MAX / md) {
+            tail_bytes[d - 1] = tail_bytes[d] * md;
+        } else {
+            tail_bytes[d - 1] = SIZE_MAX;
+        }
+    }
+    size_t sd = rank - 1;
+    for (size_t d = 0; d < rank; ++d) {
+        if (tail_bytes[d] <= kMaxMpioTransferBytes) {
+            sd = d;
+            break;
+        }
+    }
+    const size_t slice_bytes = tail_bytes[sd] > 0 ? tail_bytes[sd] : size_t{1};
+    const hsize_t step = (kMaxMpioTransferBytes / slice_bytes) > 0
+        ? (hsize_t)(kMaxMpioTransferBytes / slice_bytes) : hsize_t{1};
+
+    std::vector<hsize_t> outer(sd, 0);
+    std::vector<hsize_t> f_off(rank, 0), f_cnt(rank, 0), m_off(rank, 0);
+    for (;;) {
+        bool outer_in_range = !local_empty;
+        for (size_t d = 0; d < sd && outer_in_range; ++d) {
+            if (outer[d] >= file_count[d]) outer_in_range = false;
+        }
+        const hsize_t dim_len = mem_dims[sd];
+        for (hsize_t s = 0; s < dim_len; s += step) {
+            const hsize_t s_end = (s + step < dim_len) ? (s + step) : dim_len;
+            const bool chunk_empty = !outer_in_range || s >= file_count[sd];
+            if (chunk_empty) {
+                if (H5Sselect_none(filespace) < 0 || H5Sselect_none(memspace) < 0)
+                    return -1;
+            } else {
+                for (size_t d = 0; d < sd; ++d) {
+                    f_off[d] = file_offset[d] + outer[d];
+                    f_cnt[d] = 1;
+                    m_off[d] = outer[d];
+                }
+                const hsize_t hi = (s_end < file_count[sd]) ? s_end : file_count[sd];
+                f_off[sd] = file_offset[sd] + s;
+                f_cnt[sd] = hi - s;
+                m_off[sd] = s;
+                for (size_t d = sd + 1; d < rank; ++d) {
+                    f_off[d] = file_offset[d];
+                    f_cnt[d] = file_count[d];
+                    m_off[d] = 0;
+                }
+                if (H5Sselect_hyperslab(filespace, H5S_SELECT_SET,
+                                        f_off.data(), nullptr, f_cnt.data(), nullptr) < 0 ||
+                    H5Sselect_hyperslab(memspace, H5S_SELECT_SET,
+                                        m_off.data(), nullptr, f_cnt.data(), nullptr) < 0) {
+                    return -1;
+                }
+            }
+            const herr_t st = xfer_fn(memspace, filespace);
+            if (st < 0) return st;
+        }
+        if (sd == 0) break;
+        size_t d = sd;
+        while (d-- > 0) {
+            if (++outer[d] < mem_dims[d]) break;
+            outer[d] = 0;
+            if (d == 0) return 0;
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 }  // namespace lorrax_ffi::phdf5

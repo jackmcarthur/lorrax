@@ -232,29 +232,58 @@ inline ::xla::ffi::Error select_rhs_chunk(
     }
     // Check full width k = blk first (1 query on the fits-in-one-shot path);
     // otherwise bisect [1, blk - 1] for the widest chunk fitting `cap`.
+    // Never return early before collective agreement when world_size > 1, or
+    // one failing rank would leave peers hanging indefinitely in ncclAllReduce.
     int64_t chosen = blk;
-    if (auto e = query_local(blk); !e.success()) return e;
-    if (blk > 1 && cache.chunks[blk].d_ws > cap) {
+    ::xla::ffi::Error local_err = query_local(blk);
+    if (local_err.success() && blk > 1 && cache.chunks[blk].d_ws > cap) {
         int64_t lo = 1, hi = blk;
         while (hi - lo > 1) {
             const int64_t mid = lo + (hi - lo) / 2;
-            if (auto e = query_local(mid); !e.success()) return e;
+            local_err = query_local(mid);
+            if (!local_err.success()) break;
             (cache.chunks[mid].d_ws <= cap ? lo : hi) = mid;
         }
-        if (auto e = query_local(lo); !e.success()) return e;
-        chosen = lo;
+        if (local_err.success()) {
+            local_err = query_local(lo);
+        }
+        if (local_err.success()) {
+            chosen = lo;
+        }
     }
-    if (blk > 1 && ctx->world_size > 1) {
-        uint64_t k_agreed = static_cast<uint64_t>(chosen);
+    if (ctx->world_size > 1) {
+        // Use sentinel 0 on local error so ncclMin across uint64_t always
+        // propagates any rank's failure to every peer without hanging.
+        uint64_t k_agreed = local_err.success() ? static_cast<uint64_t>(chosen) : uint64_t(0);
         if (auto e = agree(ctx, d_agree, &k_agreed, 1, ncclMin, who); !e.success()) return e;
+        if (!local_err.success()) return local_err;
+        if (k_agreed == 0) {
+            return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                     std::string(who) + ": peer rank failed during " +
+                                     query_name + " chunk selection");
+        }
         chosen = static_cast<int64_t>(k_agreed);
         if (chosen < 1) chosen = 1;
         if (chosen > blk) chosen = blk;
-        if (auto e = query_local(chosen); !e.success()) return e;
-    }
-    const int64_t rk = blk % chosen;
-    if (rk > 0) {
-        if (auto e = query_local(rk); !e.success()) return e;
+        ::xla::ffi::Error post_err = query_local(chosen);
+        const int64_t rk = blk % chosen;
+        if (post_err.success() && rk > 0) {
+            post_err = query_local(rk);
+        }
+        uint64_t post_ok = post_err.success() ? uint64_t(1) : uint64_t(0);
+        if (auto e = agree(ctx, d_agree, &post_ok, 1, ncclMin, who); !e.success()) return e;
+        if (!post_err.success()) return post_err;
+        if (post_ok == 0) {
+            return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
+                                     std::string(who) + ": peer rank failed during " +
+                                     query_name + " agreed chunk setup");
+        }
+    } else {
+        if (!local_err.success()) return local_err;
+        const int64_t rk = blk % chosen;
+        if (rk > 0) {
+            if (auto e = query_local(rk); !e.success()) return e;
+        }
     }
     cache.by_cap[cap] = chosen;
     set_outputs(chosen);

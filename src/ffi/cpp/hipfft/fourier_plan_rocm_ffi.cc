@@ -644,25 +644,27 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
         } else {
             st.kind = Step::kFft;
             const fpc::FftRunGeom& g = ss.fft;
-            FftHandle h = nullptr;
-            if (A.fft_create(&h) != 0) return err("hipfftCreate");
-            if (A.fft_set_auto(h, 0) != 0) {
-                A.fft_destroy(h);
-                return err("hipfftSetAutoAllocation");
+            if (g.box > 1) {
+                FftHandle h = nullptr;
+                if (A.fft_create(&h) != 0) return err("hipfftCreate");
+                if (A.fft_set_auto(h, 0) != 0) {
+                    A.fft_destroy(h);
+                    return err("hipfftSetAutoAllocation");
+                }
+                int nn[3] = {g.nn[0], g.nn[1], g.nn[2]};
+                size_t work = 0;
+                const FftResult r = A.fft_make_many(
+                    h, g.rank, nn, nn, g.stride, g.dist, nn, g.stride, g.dist, kFftZ2Z, g.howmany, &work);
+                if (r != 0) {
+                    A.fft_destroy(h);
+                    return err("hipfftMakePlanMany failed (" + std::to_string(r) + ")");
+                }
+                st.fft = h;
+                st.loops = g.loops;
+                st.loop_stride = g.loop_stride;
+                st.work = work;
+                p.max_work = std::max(p.max_work, work);
             }
-            int nn[3] = {g.nn[0], g.nn[1], g.nn[2]};
-            size_t work = 0;
-            const FftResult r = A.fft_make_many(
-                h, g.rank, nn, nn, g.stride, g.dist, nn, g.stride, g.dist, kFftZ2Z, g.howmany, &work);
-            if (r != 0) {
-                A.fft_destroy(h);
-                return err("hipfftMakePlanMany failed (" + std::to_string(r) + ")");
-            }
-            st.fft = h;
-            st.loops = g.loops;
-            st.loop_stride = g.loop_stride;
-            st.work = work;
-            p.max_work = std::max(p.max_work, work);
         }
         p.steps.push_back(st);
     }
@@ -827,11 +829,23 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
         return bad("complex128 only");
     const int d = int(n.size());
     auto xd = x.dimensions();
-    if (d < 1 || d > 3 || int(xd.size()) < d) return bad("1 to 3 trailing transform axes");
+    auto yd = y->dimensions();
+    if (d < 1 || d > 3 || int(xd.size()) < d || yd.size() != xd.size())
+        return bad("1 to 3 trailing transform axes and matching x/y rank");
     int64_t batch = 1;
-    for (size_t i = 0; i + d < xd.size(); ++i) batch *= xd[i];
-    for (int ax = 0; ax < d; ++ax)
+    for (size_t i = 0; i + d < xd.size(); ++i) {
+        if (yd[i] != xd[i]) return bad("x and y leading batch dimensions differ");
+        batch *= xd[i];
+    }
+    const fpc::PlanAttrs attrs{to_slice(n), to_slice(kin), to_slice(kout), to_slice(in_idx),
+                               to_slice(out_idx), to_slice(sup_in), to_slice(sup_out),
+                               to_slice(gemm), to_slice(order), to_slice(scale)};
+    std::string attr_err;
+    if (!fpc::validate_plan_attrs(attrs, batch, &attr_err)) return bad(attr_err);
+    for (int ax = 0; ax < d; ++ax) {
         if (xd[xd.size() - d + ax] != kin[ax]) return bad("x extent does not match kin");
+        if (yd[yd.size() - d + ax] != kout[ax]) return bad("y extent does not match kout");
+    }
 
     fpc::PhaseArgs ph;
     ffi::Error parse_err = ffi::Error::Success();
@@ -841,10 +855,6 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
             [&](const char* msg) { parse_err = bad(msg); }))
         return parse_err;
     if (batch == 0) return ffi::Error::Success();
-
-    const fpc::PlanAttrs attrs{to_slice(n), to_slice(kin), to_slice(kout), to_slice(in_idx),
-                               to_slice(out_idx), to_slice(sup_in), to_slice(sup_out),
-                               to_slice(gemm), to_slice(order), to_slice(scale)};
     int dev = 0;
     LORRAX_GPU_CHECK(lrx::gpu::get_device(&dev));
     std::shared_ptr<Plan> p;
@@ -956,15 +966,22 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
                                                            p->inv_n, p->in_pos, stream));
                     src = dst;
                 }
-                const int dir = p->sign < 0 ? kFftForward : kFftBackward;
-                std::lock_guard<std::mutex> elk(p->exec_mu);
-                if (A.fft_set_stream(st.fft, stream) != 0) return err("hipfftSetStream");
-                if (st.work > 0 && A.fft_set_work(st.fft, work) != 0) return err("hipfftSetWorkArea");
-                auto* in = const_cast<Z*>(static_cast<const Z*>(src));
-                auto* out = static_cast<Z*>(dst);
-                for (int64_t l = 0; l < st.loops; ++l)
-                    if (A.fft_exec_z2z(st.fft, in + l * st.loop_stride, out + l * st.loop_stride, dir) != 0)
-                        return err("hipfftExecZ2Z (" + A.hipfft_path + ")");
+                if (st.fft == nullptr) {
+                    if (src != dst) {
+                        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(
+                            dst, src, size_t(batch) * prod(st.in_ext, d) * sizeof(Z),
+                            lrx::gpu::kDeviceToDevice, stream));
+                    }
+                } else {
+                    const int dir = p->sign < 0 ? kFftForward : kFftBackward;
+                    if (A.fft_set_stream(st.fft, stream) != 0) return err("hipfftSetStream");
+                    if (st.work > 0 && A.fft_set_work(st.fft, work) != 0) return err("hipfftSetWorkArea");
+                    auto* in = const_cast<Z*>(static_cast<const Z*>(src));
+                    auto* out = static_cast<Z*>(dst);
+                    for (int64_t l = 0; l < st.loops; ++l)
+                        if (A.fft_exec_z2z(st.fft, in + l * st.loop_stride, out + l * st.loop_stride, dir) != 0)
+                            return err("hipfftExecZ2Z (" + A.hipfft_path + ")");
+                }
             }
             LORRAX_GPU_CHECK(lrx::gpu::peek_at_last_error());
             src = dst;
@@ -988,15 +1005,22 @@ static ffi::Error run(lrx::gpu::Stream stream, ffi::AnyBuffer x, ffi::RemainingA
         }
         return ffi::Error::Success();
     };
-    ffi::Error result = execute();
-    if (p->last_use_ev != nullptr) {
+    ffi::Error result = ffi::Error::Success();
+    {
+        // Serialize plan execution (hipFFT handle stream/work-area binding) and
+        // order cross-stream reuse BEFORE launching kernels on `stream`.
         std::lock_guard<std::mutex> elk(p->exec_mu);
-        if (p->has_last_use && p->last_use_stream != stream) {
-            (void)lrx::gpu::stream_wait_event(stream, p->last_use_ev, 0);
+        if (p->last_use_ev != nullptr && p->has_last_use && p->last_use_stream != stream) {
+            const lrx::gpu::Error wst = lrx::gpu::stream_wait_event(stream, p->last_use_ev, 0);
+            if (wst != lrx::gpu::kSuccess)
+                result = err(std::string("hipStreamWaitEvent(last_use): ") + lrx::gpu::error_string(wst));
         }
-        if (lrx::gpu::event_record(p->last_use_ev, stream) == lrx::gpu::kSuccess) {
-            p->has_last_use = true;
-            p->last_use_stream = stream;
+        if (result.success()) result = execute();
+        if (p->last_use_ev != nullptr) {
+            if (lrx::gpu::event_record(p->last_use_ev, stream) == lrx::gpu::kSuccess) {
+                p->has_last_use = true;
+                p->last_use_stream = stream;
+            }
         }
     }
     if (any_gemm) {

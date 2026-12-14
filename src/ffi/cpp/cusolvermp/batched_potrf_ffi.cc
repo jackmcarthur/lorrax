@@ -49,13 +49,20 @@ static ffi::Error BatchedPotrfImpl(
     cudaStream_t xla_stream, LorraxCusolverMpCtx* ctx,
     ffi::ScratchAllocator& scratch, const T* d_A_in, T* d_L_out)
 {
+    if (ctx->p <= 0 || ctx->q <= 0 || nq < 0 || n < 1 || mb < 1 || nb < 1 ||
+        n % ctx->p != 0 || n % ctx->q != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrf: invalid batch/matrix/block/grid geometry");
+    if (nq == 0) return ffi::Error::Success();
+
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
-        ctx->stream, xla_stream, ctx->ev_xla_in, "potrf.cross_stream_wait"));
+    ContextStreamJoin stream_join(xla_stream, ctx, "potrf.cross_stream_wait");
+    FFI_RETURN_IF_ERROR(stream_join.start());
+    AsyncHostWsGuard h_ws_guard(ctx);
 
     const int Px = ctx->p, Py = ctx->q;
-    const int64_t lld_A = (n + Px - 1) / Px;
-    const int64_t local_cols = (n + Py - 1) / Py;
+    const int64_t lld_A = n / Px;
+    const int64_t local_cols = n / Py;
     const int64_t slice_elems = lld_A * local_cols;
     int64_t mb_eff = mb, nb_eff = nb;
     if (should_relabel_square(n, mb, nb, Px, Py)) {
@@ -89,10 +96,15 @@ static ffi::Error BatchedPotrfImpl(
     }
     debug_potrf_layout(n, mb, mb_eff, nb_eff, plan->d_ws);
 
-    const size_t h_ws_stride = align256(plan->h_ws);
+    size_t h_ws_stride = 0, h_total = 0;
+    if (!checked_align_up(plan->h_ws, 256, &h_ws_stride) ||
+        !checked_mul(static_cast<size_t>(nq), h_ws_stride, &h_total)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "cuSOLVERMp potrf: host workspace size overflow");
+    }
     {
         NvtxRange range("potrf.ensure_workspace");
-        FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
+        FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, h_total));
     }
     void* d_work = nullptr;
     int* d_infos = nullptr;
@@ -106,6 +118,7 @@ static ffi::Error BatchedPotrfImpl(
         void* h_ws_q = plan->h_ws > 0
             ? (static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_ws_stride)
             : nullptr;
+        if (plan->h_ws > 0) h_ws_guard.mark_active();
         cusolverStatus_t mp_st = mp::Potrf<T>(
             ctx->handle, CUBLAS_FILL_MODE_LOWER, n, d_L_out + q * slice_elems, 1, 1,
             plan->desc[0], d_work, plan->d_ws,
@@ -128,7 +141,8 @@ static ffi::Error BatchedPotrfImpl(
         }
     }
 
-    return cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out, "potrf.cross_stream_wait");
+    FFI_RETURN_IF_ERROR(h_ws_guard.finish());
+    return stream_join.finish();
 }
 
 static ffi::Error BatchedPotrfDispatch(
@@ -142,6 +156,18 @@ static ffi::Error BatchedPotrfDispatch(
     if (L_out->element_type() != dtype)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "batched_potrf: L output dtype must match A");
+    if (ctx->p <= 0 || ctx->q <= 0 || nq < 0 || n < 1 || mb < 1 || nb < 1 ||
+        n % ctx->p != 0 || n % ctx->q != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrf: invalid batch/matrix/block/grid geometry");
+    size_t tile_elems = 0, expected_elems = 0;
+    if (!checked_mul(static_cast<size_t>(n / ctx->p), static_cast<size_t>(n / ctx->q), &tile_elems) ||
+        !checked_mul(static_cast<size_t>(nq), tile_elems, &expected_elems))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrf: buffer element count overflow");
+    if (A.element_count() != expected_elems || L_out->element_count() != expected_elems)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrf: A/L buffer extents do not match (nq, n/Px, n/Py)");
     return dispatch_f64_c128(dtype, "batched_potrf", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         return BatchedPotrfImpl<T>(nq, n, mb, nb, stream, ctx, scratch,

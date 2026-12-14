@@ -638,11 +638,20 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
         return bad("complex128 only");
     const int d = int(a.n.len);
     auto xd = x.dimensions();
-    if (d < 1 || d > 3 || int(xd.size()) < d) return bad("1 to 3 trailing transform axes");
+    auto yd = y->dimensions();
+    if (d < 1 || d > 3 || int(xd.size()) < d || yd.size() != xd.size())
+        return bad("1 to 3 trailing transform axes and matching x/y rank");
     int64_t batch = 1;
-    for (size_t i = 0; i + d < xd.size(); ++i) batch *= xd[i];
-    for (int ax = 0; ax < d; ++ax)
+    for (size_t i = 0; i + d < xd.size(); ++i) {
+        if (yd[i] != xd[i]) return bad("x and y leading batch dimensions differ");
+        batch *= xd[i];
+    }
+    std::string attr_err;
+    if (!fpc::validate_plan_attrs(a, batch, &attr_err)) return bad(attr_err);
+    for (int ax = 0; ax < d; ++ax) {
         if (xd[xd.size() - d + ax] != a.kin[ax]) return bad("x extent does not match kin");
+        if (yd[yd.size() - d + ax] != a.kout[ax]) return bad("y extent does not match kout");
+    }
     if (batch == 0) return ffi::Error::Success();
 
     int dev = 0;
@@ -860,7 +869,6 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
                         return err("cudaMemcpyAsync");
                 } else {
                     const auto dir = p->sign < 0 ? CUFFT_FORWARD : CUFFT_INVERSE;
-                    std::lock_guard<std::mutex> elk(p->exec_mu);
                     if (cufftSetStream(st.fft, stream) != CUFFT_SUCCESS) return err("cufftSetStream");
                     if (st.work > 0 && cufftSetWorkArea(st.fft, work) != CUFFT_SUCCESS) return err("cufftSetWorkArea");
                     auto* in = const_cast<cufftDoubleComplex*>(static_cast<const cufftDoubleComplex*>(src));
@@ -893,15 +901,21 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
         }
         return ffi::Error::Success();
     };
-    ffi::Error result = execute();
-    if (p->last_use_ev != nullptr) {
+    ffi::Error result = ffi::Error::Success();
+    {
+        // Serialize plan execution (cuFFT handle stream/work-area binding) and
+        // order cross-stream reuse BEFORE launching kernels on `stream`.
         std::lock_guard<std::mutex> elk(p->exec_mu);
-        if (p->has_last_use && p->last_use_stream != stream) {
-            (void)cudaStreamWaitEvent(stream, p->last_use_ev, 0);
+        if (p->last_use_ev != nullptr && p->has_last_use && p->last_use_stream != stream) {
+            if (cudaStreamWaitEvent(stream, p->last_use_ev, 0) != cudaSuccess)
+                result = err("cudaStreamWaitEvent(last_use)");
         }
-        if (cudaEventRecord(p->last_use_ev, stream) == cudaSuccess) {
-            p->has_last_use = true;
-            p->last_use_stream = stream;
+        if (result.success()) result = execute();
+        if (p->last_use_ev != nullptr) {
+            if (cudaEventRecord(p->last_use_ev, stream) == cudaSuccess) {
+                p->has_last_use = true;
+                p->last_use_stream = stream;
+            }
         }
     }
     if (any_gemm) {

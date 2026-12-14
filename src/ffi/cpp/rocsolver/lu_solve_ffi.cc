@@ -81,6 +81,7 @@ enum Kind { kS = 0, kD = 1, kC = 2, kZ = 3 };
 
 struct Api {
     RbStatus (*create_handle)(RbHandle*) = nullptr;
+    RbStatus (*destroy_handle)(RbHandle) = nullptr;
     RbStatus (*set_stream)(RbHandle, lrx::gpu::Stream) = nullptr;
     RbStatus (*set_workspace)(RbHandle, void*, size_t) = nullptr;
     RbStatus (*start_query)(RbHandle) = nullptr;
@@ -119,6 +120,7 @@ static const Api& api() {
             return p;
         };
         r.create_handle = reinterpret_cast<decltype(r.create_handle)>(need("rocblas_create_handle"));
+        r.destroy_handle = reinterpret_cast<decltype(r.destroy_handle)>(need("rocblas_destroy_handle"));
         r.set_stream = reinterpret_cast<decltype(r.set_stream)>(need("rocblas_set_stream"));
         r.set_workspace = reinterpret_cast<decltype(r.set_workspace)>(need("rocblas_set_workspace"));
         r.start_query = reinterpret_cast<decltype(r.start_query)>(need("rocblas_start_device_memory_size_query"));
@@ -159,7 +161,12 @@ static ffi::Error device_handle(DeviceHandle** out) {
         auto d = std::make_unique<DeviceHandle>();
         LORRAX_LIB_CHECK(api().create_handle(&d->h), 0, "rocblas_create_handle");
         // No default managed reserve beside the explicitly sized call arena.
-        LORRAX_LIB_CHECK(api().set_workspace(d->h, nullptr, 0), 0, "rocblas_set_workspace(initialize)");
+        const RbStatus ws_st = api().set_workspace(d->h, nullptr, 0);
+        if (ws_st != 0) {
+            if (api().destroy_handle) (void)api().destroy_handle(d->h);
+            d->h = nullptr;
+            LORRAX_LIB_CHECK(ws_st, 0, "rocblas_set_workspace(initialize)");
+        }
         slot = std::move(d);
     }
     *out = slot.get();
@@ -369,13 +376,59 @@ static ffi::Error run(int mode, lrx::gpu::Stream stream,
     }
     if (mode < 0 || mode > 3) return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-mode: want 0..3");
     const int64_t n = da[rank - 1], nrhs = db[rank - 2];
+    if (n < 0 || nrhs < 0) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-shape: negative matrix extent");
+    }
     int64_t batch = 1;
-    for (size_t i = 0; i + 2 < rank; ++i) batch *= da[i];
-    if (n == 0 || nrhs == 0 || batch == 0) return ffi::Error::Success();
+    for (size_t i = 0; i + 2 < rank; ++i) {
+        if (da[i] < 0) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-shape: negative batch dim");
+        }
+        if (da[i] > 0 && batch > std::numeric_limits<int64_t>::max() / da[i]) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-int32: batch overflow");
+        }
+        batch *= da[i];
+    }
+    if (n == 0 || nrhs == 0 || batch == 0) {
+        if (batch > 0 && info_out != nullptr) {
+            if (static_cast<uint64_t>(batch) > std::numeric_limits<size_t>::max() / sizeof(RbInt)) {
+                return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-int32: info byte span overflow");
+            }
+            LORRAX_GPU_CHECK(lrx::gpu::memset_async(
+                info_out, 0, static_cast<size_t>(batch) * sizeof(RbInt), stream));
+        }
+        return ffi::Error::Success();
+    }
     if (n > INT32_MAX || nrhs > INT32_MAX) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-int32: n and nrhs must fit rocblas_int");
     }
-    const Blocking bk = blocking(n, nrhs, kind == kS ? 4 : (kind == kZ ? 16 : 8));
+    const size_t es = kind == kS ? 4 : (kind == kZ ? 16 : 8);
+    if (static_cast<uint64_t>(n) > std::numeric_limits<size_t>::max() / (static_cast<uint64_t>(n) * es) ||
+        static_cast<uint64_t>(n) > std::numeric_limits<size_t>::max() / (static_cast<uint64_t>(nrhs) * es)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-shape: matrix byte span overflow");
+    }
+    const size_t a_bytes = static_cast<size_t>(n) * static_cast<size_t>(n) * es;
+    const size_t b_bytes = static_cast<size_t>(n) * static_cast<size_t>(nrhs) * es;
+    if (static_cast<uint64_t>(batch) > std::numeric_limits<size_t>::max() / a_bytes ||
+        static_cast<uint64_t>(batch) > std::numeric_limits<size_t>::max() / b_bytes) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-shape: batched byte span overflow");
+    }
+    if (mode == 0) {
+        if (lu_out == nullptr || x_out == nullptr || info_out == nullptr) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-alias: null output pointer");
+        }
+        if (lu_out == x_out || (lu_out != a.untyped_data() && lu_out == b.untyped_data()) ||
+            (x_out != b.untyped_data() && x_out == a.untyped_data())) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                              "GATE rocsolver-lu-alias: lu_out must not alias x_out (or clobber unaliased input)");
+        }
+    } else {
+        if (x_out == nullptr || x_out == a.untyped_data()) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                              "GATE rocsolver-lu-alias: x_out must not alias read-only factor buffer a");
+        }
+    }
+    const Blocking bk = blocking(n, nrhs, es);
     DeviceHandle* dh = nullptr;
     FFI_RETURN_IF_ERROR(device_handle(&dh));
     std::lock_guard<std::mutex> lk(dh->m);
@@ -389,12 +442,11 @@ static ffi::Error run(int mode, lrx::gpu::Stream stream,
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
     const Ops op(Ap, dh->h, kind);
-    const size_t a_bytes = static_cast<size_t>(n) * n * op.es, b_bytes = static_cast<size_t>(n) * nrhs * op.es;
     if (lu_out != nullptr && lu_out != a.untyped_data()) {
-        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(lu_out, a.untyped_data(), batch * a_bytes, lrx::gpu::kDeviceToDevice, stream));
+        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(lu_out, a.untyped_data(), static_cast<size_t>(batch) * a_bytes, lrx::gpu::kDeviceToDevice, stream));
     }
     if (x_out != b.untyped_data()) {
-        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(x_out, b.untyped_data(), batch * b_bytes, lrx::gpu::kDeviceToDevice, stream));
+        LORRAX_GPU_CHECK(lrx::gpu::memcpy_async(x_out, b.untyped_data(), static_cast<size_t>(batch) * b_bytes, lrx::gpu::kDeviceToDevice, stream));
     }
     RbInt* ip = mode == 0 ? reinterpret_cast<RbInt*>(
         static_cast<char*>(workspace) + total - static_cast<size_t>(n) * sizeof(RbInt)) : nullptr;
@@ -434,6 +486,17 @@ static ffi::Error lu_solve(lrx::gpu::Stream stream, ffi::AnyBuffer a,
     if (lu->element_type() != a.element_type() || x->element_type() != b.element_type()) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-dtype: lu, x like a, b");
     }
+    const auto da = a.dimensions();
+    const auto db = b.dimensions();
+    const auto dlu = lu->dimensions();
+    const auto dx = x->dimensions();
+    const auto di = info->dimensions();
+    if (da.size() < 2 || dlu.size() != da.size() || !std::equal(da.begin(), da.end(), dlu.begin()) ||
+        dx.size() != db.size() || !std::equal(db.begin(), db.end(), dx.begin()) ||
+        di.size() != da.size() - 2 || !std::equal(di.begin(), di.end(), da.begin())) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "GATE rocsolver-lu-shape: output shapes lu/x/info must match a/b/batch");
+    }
     return run(0, stream, a, b, nullptr, lu->untyped_data(), x->untyped_data(), info->typed_data(),
                workspace->typed_data(), workspace->element_count());
 }
@@ -444,8 +507,23 @@ static ffi::Error tri_solve(lrx::gpu::Stream stream, ffi::AnyBuffer a,
     if (x->element_type() != b.element_type()) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-dtype: x like b");
     }
-    if (mode == 1 && piv.element_count() != a.element_count() / std::max<int64_t>(1, a.dimensions().back())) {
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "GATE rocsolver-lu-piv: want piv [..., n] for mode 1");
+    const auto da = a.dimensions();
+    const auto db = b.dimensions();
+    const auto dx = x->dimensions();
+    if (da.size() < 2) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "GATE rocsolver-lu-shape: want a [..., n, n] (rank >= 2)");
+    }
+    if (dx.size() != db.size() || !std::equal(db.begin(), db.end(), dx.begin())) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "GATE rocsolver-lu-shape: output x shape must match b");
+    }
+    if (mode == 1) {
+        const auto dp = piv.dimensions();
+        if (dp.size() != da.size() - 1 || !std::equal(dp.begin(), dp.end(), da.begin())) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                              "GATE rocsolver-lu-piv: want piv [..., n] matching a[..., n, n] for mode 1");
+        }
     }
     return run(static_cast<int>(mode), stream, a, b, mode == 1 ? piv.typed_data() : nullptr,
                nullptr, x->untyped_data(), nullptr, workspace->typed_data(), workspace->element_count());

@@ -61,7 +61,17 @@ static ffi::Error EighImpl(
     LorraxCusolverMpCtx* ctx,
     const T* d_A, T* d_operand, mp::RealOf_t<T>* d_W, T* d_Q)
 {
+    if (n < 1 || mb < 1 || nb < 1 || ctx->p <= 0 || ctx->q <= 0 ||
+        n % ctx->p != 0 || n % ctx->q != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "eigh: invalid matrix/block/grid geometry");
+    if (static_cast<const void*>(d_operand) == static_cast<const void*>(d_Q))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "eigh: A_out and Q_out must be distinct buffers");
+
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
+    ContextStreamJoin stream_join(xla_stream, ctx);
+    AsyncHostWsGuard h_ws_guard(ctx);
     const bool prof = profile_enabled();
     struct EventGuard {
         cudaEvent_t ev[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -79,11 +89,11 @@ static ffi::Error EighImpl(
         LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[0], ctx->stream));
     }
 
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
+    FFI_RETURN_IF_ERROR(stream_join.start());
     if (prof) LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[1], ctx->stream));
 
-    const int64_t llda = (n + ctx->p - 1) / ctx->p;
-    const int64_t lldc = (n + ctx->q - 1) / ctx->q;
+    const int64_t llda = n / ctx->p;
+    const int64_t lldc = n / ctx->q;
     const char jobz = compute_evecs ? 'V' : 'N';
     const MpPlan* plan = nullptr;
     if (const int rc = get_eigh_plan<T>(ctx, n, mb, nb, llda, jobz, d_A, d_W, d_Q, &plan)) {
@@ -96,9 +106,14 @@ static ffi::Error EighImpl(
         LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[3], ctx->stream));
     }
 
+    size_t d_ws_aligned = 0;
+    if (!checked_align_up(plan->d_ws, 256, &d_ws_aligned)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "eigh: device workspace size overflow");
+    }
     void* d_workspace = nullptr;
     FFI_RETURN_IF_ERROR(acquire_device_workspace_locked(
-        ctx, scratch, align256(plan->d_ws), "eigh", &d_workspace));
+        ctx, scratch, d_ws_aligned, "eigh", &d_workspace));
     if (static_cast<const void*>(d_operand) != static_cast<const void*>(d_A)) {
         const size_t operand_bytes = static_cast<size_t>(llda) * static_cast<size_t>(lldc) * sizeof(T);
         LORRAX_GPU_CHECK(cudaMemcpyAsync(d_operand, d_A, operand_bytes,
@@ -107,6 +122,7 @@ static ffi::Error EighImpl(
     FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, plan->h_ws));
     FFI_RETURN_IF_ERROR(reset_info(ctx));
 
+    if (plan->h_ws > 0) h_ws_guard.mark_active();
     const cusolverStatus_t mp_st = mp::Syevd<T>(
         ctx->handle, jobz, CUBLAS_FILL_MODE_LOWER, n,
         d_operand, 1, 1, plan->desc[0], d_W, d_Q, 1, 1, plan->desc[1],
@@ -118,7 +134,8 @@ static ffi::Error EighImpl(
 
     FFI_RETURN_IF_ERROR(read_info(ctx, "cusolverMpSyevd",
                                   "the tridiagonal eigensolver did not converge", n, mb));
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out));
+    FFI_RETURN_IF_ERROR(h_ws_guard.finish());
+    FFI_RETURN_IF_ERROR(stream_join.finish());
 
     if (prof) {
         LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[5], ctx->stream));
@@ -157,6 +174,17 @@ static ffi::Error EighDispatch(
     if (W_out->element_type() != ffi::DataType::F64)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "eigh: eigenvalue output W must be F64 (cuSOLVERMp convention)");
+    if (n < 1 || mb < 1 || nb < 1 || ctx->p <= 0 || ctx->q <= 0 ||
+        n % ctx->p != 0 || n % ctx->q != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "eigh: invalid matrix/block/grid geometry");
+    size_t expected_a = 0;
+    if (!checked_mul(static_cast<size_t>(n / ctx->p), static_cast<size_t>(n / ctx->q), &expected_a))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "eigh: tile extent overflow");
+    if (A.element_count() != expected_a || A_out->element_count() != expected_a ||
+        Q_out->element_count() != expected_a || W_out->element_count() != static_cast<size_t>(n))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "eigh: operand/result buffer extents do not match (n, p, q)");
     return dispatch_f64_c128(dtype, "eigh", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         return EighImpl<T>(n, mb, nb, compute_evecs, stream, scratch, ctx,
@@ -199,7 +227,9 @@ static ffi::Error BatchedEighImpl(
                           "batched_eigh_donated: A_out and Q_out must be distinct buffers");
 
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
+    ContextStreamJoin stream_join(xla_stream, ctx);
+    FFI_RETURN_IF_ERROR(stream_join.start());
+    AsyncHostWsGuard h_ws_guard(ctx);
     const bool needs_local_blas =
         !inplace_a || (static_cast<const void*>(d_A_out) != static_cast<const void*>(d_A));
     if (needs_local_blas) {
@@ -216,29 +246,29 @@ static ffi::Error BatchedEighImpl(
 
     const int64_t tile_elems = llda * llda;
     const size_t tile_bytes = inplace_a ? size_t(0) : (static_cast<size_t>(tile_elems) * sizeof(T));
-    const size_t ws_aligned = align256(plan->d_ws);
+    size_t ws_aligned = 0, total_dev_bytes = 0;
+    if (!checked_align_up(plan->d_ws, 256, &ws_aligned) ||
+        !checked_add(ws_aligned, tile_bytes, &total_dev_bytes)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "batched_eigh: device workspace size overflow");
+    }
     void* dev_buf = nullptr;
     FFI_RETURN_IF_ERROR(acquire_device_workspace_locked(
-        ctx, scratch, ws_aligned + tile_bytes,
+        ctx, scratch, total_dev_bytes,
         inplace_a ? "batched_eigh_donated" : "batched_eigh", &dev_buf));
     void* d_workspace = plan->d_ws > 0 ? dev_buf : nullptr;
     T* d_A_col = tile_bytes > 0
         ? reinterpret_cast<T*>(static_cast<char*>(dev_buf) + ws_aligned)
         : nullptr;
 
-    const size_t h_ws_stride = align64(plan->h_ws);
-    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
+    size_t h_ws_stride = 0, total_host_bytes = 0;
+    if (!checked_align_up(plan->h_ws, 64, &h_ws_stride) ||
+        !checked_mul(static_cast<size_t>(nq), h_ws_stride, &total_host_bytes)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "batched_eigh: host workspace size overflow");
+    }
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, total_host_bytes));
     FFI_RETURN_IF_ERROR(reset_infos(ctx, d_infos_out, nq));
-
-    // Ensure h_workspace is marked async-in-use even if an error aborts mid-batch
-    // after at least one Syevd call was enqueued on ctx->stream.
-    struct AsyncHostWsGuard {
-        LorraxCusolverMpCtx* ctx;
-        bool active = false;
-        ~AsyncHostWsGuard() {
-            if (active) (void)mark_host_workspace_async_locked(ctx);
-        }
-    } h_ws_guard{ctx, false};
 
     for (int64_t q = 0; q < nq; ++q) {
         T* A_q = inplace_a ? (d_A_out + q * tile_elems) : d_A_col;
@@ -255,7 +285,7 @@ static ffi::Error BatchedEighImpl(
         void* h_ws_q = plan->h_ws > 0
             ? (static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_ws_stride)
             : nullptr;
-        if (plan->h_ws > 0) h_ws_guard.active = true;
+        if (plan->h_ws > 0) h_ws_guard.mark_active();
         const cusolverStatus_t mp_st = mp::Syevd<T>(
             ctx->handle, jobz, CUBLAS_FILL_MODE_LOWER, n,
             A_q, 1, 1, plan->desc[0], d_W + q * n, Q_q, 1, 1, plan->desc[1],
@@ -269,12 +299,9 @@ static ffi::Error BatchedEighImpl(
             FFI_RETURN_IF_ERROR(transpose_tile_inplace<T>(ctx, llda, Q_q));
         }
     }
-    if (h_ws_guard.active) {
-        h_ws_guard.active = false;
-        LORRAX_GPU_CHECK(mark_host_workspace_async_locked(ctx));
-    }
+    FFI_RETURN_IF_ERROR(h_ws_guard.finish());
 
-    return cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out);
+    return stream_join.finish();
 }
 
 static ffi::Error BatchedEighDispatch(
@@ -427,10 +454,13 @@ extern "C" int lrx_eigh_workspace_bytes_block(
         (complex128 != 0 && complex128 != 1)) return -1;
     *device_bytes = 0; *host_bytes = 0;
     if (ctx_handle == 0) {
-        static const cusolverDnHandle_t handle = [] {
+        static std::mutex dn_mu;
+        static cusolverDnHandle_t handle = nullptr;
+        std::lock_guard<std::mutex> dn_lock(dn_mu);
+        if (!handle) {
             cusolverDnHandle_t h = nullptr;
-            return cusolverDnCreate(&h) == CUSOLVER_STATUS_SUCCESS ? h : nullptr;
-        }();
+            if (cusolverDnCreate(&h) == CUSOLVER_STATUS_SUCCESS) handle = h;
+        }
         if (!handle) return int(CUSOLVER_STATUS_NOT_INITIALIZED);
         cusolverDnParams_t params = nullptr;
         size_t ws_device = 0, ws_host = 0;
@@ -465,7 +495,8 @@ extern "C" int lrx_eigh_workspace_bytes_block(
     using namespace lorrax_ffi::cusolvermp;
     auto* ctx = reinterpret_cast<LorraxCusolverMpCtx*>(ctx_handle);
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
-    if (ctx->p != ctx->q || n % ctx->p || n % ctx->q || mb < 1 || (n / ctx->p) % mb)
+    if (ctx->p <= 0 || ctx->q <= 0 || ctx->p != ctx->q || n % ctx->p || n % ctx->q ||
+        mb < 1 || (n / ctx->p) % mb)
         return -2;
     const int64_t llda = n / ctx->p;
     const MpPlan* plan = nullptr;

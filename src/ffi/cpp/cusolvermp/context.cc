@@ -77,13 +77,15 @@ int64_t create_context(int rank, int world_size,
                        int p, int q,
                        bool grid_layout_col_major)
 {
-    if (p * q != world_size) {
+    if (p <= 0 || q <= 0 || world_size <= 0 || rank < 0 || rank >= world_size ||
+        static_cast<int64_t>(p) * static_cast<int64_t>(q) != static_cast<int64_t>(world_size)) {
         std::ostringstream os;
-        os << "create_cusolvermp_context: p*q (=" << p * q
-           << ") must equal world_size (=" << world_size << ")";
+        os << "create_cusolvermp_context: invalid grid/rank geometry (rank=" << rank
+           << ", world_size=" << world_size << ", p=" << p << ", q=" << q << ")";
         throw std::runtime_error(os.str());
     }
-    if (nccl_unique_id_nbytes != static_cast<int>(sizeof(ncclUniqueId))) {
+    if (nccl_unique_id_addr == 0 ||
+        nccl_unique_id_nbytes != static_cast<int>(sizeof(ncclUniqueId))) {
         std::ostringstream os;
         os << "create_cusolvermp_context: nccl_unique_id_nbytes ("
            << nccl_unique_id_nbytes << ") != sizeof(ncclUniqueId) ("
@@ -92,6 +94,36 @@ int64_t create_context(int rank, int world_size,
     }
 
     auto* ctx = new LorraxCusolverMpCtx{};
+    struct CreateGuard {
+        LorraxCusolverMpCtx* ctx = nullptr;
+        cudaEvent_t h_ws_ready_ev = nullptr;
+        bool h_ws_registered = false;
+        bool committed = false;
+        ~CreateGuard() {
+            if (committed || ctx == nullptr) return;
+            if (h_ws_registered) {
+                std::lock_guard<std::mutex> lock(h_ws_sync_mu);
+                h_ws_syncs.erase(ctx);
+            }
+            if (ctx->grid)   { (void)cusolverMpDestroyGrid(ctx->grid); ctx->grid = nullptr; }
+            if (ctx->handle) { (void)cusolverMpDestroy(ctx->handle); ctx->handle = nullptr; }
+            for (cudaEvent_t* ev : {&ctx->ev_xla_in, &ctx->ev_ctx_out,
+                                    &ctx->active_subspace_ev_xla_in,
+                                    &ctx->active_subspace_ev_ctx_out}) {
+                if (*ev) { (void)cudaEventDestroy(*ev); *ev = nullptr; }
+            }
+            if (h_ws_ready_ev) { (void)cudaEventDestroy(h_ws_ready_ev); h_ws_ready_ev = nullptr; }
+            if (ctx->stream) {
+                (void)cudaStreamSynchronize(ctx->stream);
+                (void)cudaStreamDestroy(ctx->stream);
+                ctx->stream = nullptr;
+            }
+            if (ctx->nccl_comm) { (void)ncclCommDestroy(ctx->nccl_comm); ctx->nccl_comm = nullptr; }
+            if (ctx->d_info)    { (void)cudaFree(ctx->d_info); ctx->d_info = nullptr; }
+            delete ctx;
+        }
+    } guard{ctx, nullptr, false, false};
+
     ctx->rank       = rank;
     ctx->world_size = world_size;
     ctx->p          = p;
@@ -172,18 +204,19 @@ int64_t create_context(int rank, int world_size,
              std::pair{&ctx->active_subspace_ev_ctx_out, "cudaEventCreate(active_subspace_ev_ctx_out)"}}) {
         throw_if_cuda(cudaEventCreateWithFlags(ev, cudaEventDisableTiming), label);
     }
-    cudaEvent_t h_ws_ready_ev = nullptr;
-    throw_if_cuda(cudaEventCreateWithFlags(&h_ws_ready_ev, cudaEventDisableTiming),
+    throw_if_cuda(cudaEventCreateWithFlags(&guard.h_ws_ready_ev, cudaEventDisableTiming),
                   "cudaEventCreate(h_ws_ready_ev)");
     ctx->active_subspace_host_ranges.resize(size_t(2) * size_t(world_size));
     {
         std::lock_guard<std::mutex> lock(h_ws_sync_mu);
-        h_ws_syncs[ctx] = HostWsSync{h_ws_ready_ev, false};
+        h_ws_syncs[ctx] = HostWsSync{guard.h_ws_ready_ev, false};
+        guard.h_ws_registered = true;
     }
     {
         std::lock_guard<std::mutex> lock(live_ctx_mu);
         live_ctxs.insert(ctx);
     }
+    guard.committed = true;
 
     return reinterpret_cast<int64_t>(ctx);
 }

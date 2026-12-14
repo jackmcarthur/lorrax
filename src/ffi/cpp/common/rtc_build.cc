@@ -51,6 +51,7 @@ const DriverApi& driver_api() {
     static DriverApi api = [] {
         DriverApi a;
         a.ModuleLoadData = &hipModuleLoadData;
+        a.ModuleUnload = &hipModuleUnload;
         a.ModuleGetFunction = &hipModuleGetFunction;
         a.LaunchKernel = &hipModuleLaunchKernel;
         a.ok = true;
@@ -79,13 +80,14 @@ const DriverApi& driver_api() {
             return p;
         };
         a.ModuleLoadData = reinterpret_cast<decltype(a.ModuleLoadData)>(need("cuModuleLoadData"));
+        a.ModuleUnload = reinterpret_cast<decltype(a.ModuleUnload)>(need("cuModuleUnload"));
         a.ModuleGetFunction = reinterpret_cast<decltype(a.ModuleGetFunction)>(need("cuModuleGetFunction"));
         a.LaunchKernel = reinterpret_cast<decltype(a.LaunchKernel)>(need("cuLaunchKernel"));
         a.CtxGetCurrent = reinterpret_cast<decltype(a.CtxGetCurrent)>(need("cuCtxGetCurrent"));
         a.GetErrorString = reinterpret_cast<decltype(a.GetErrorString)>(need("cuGetErrorString"));
         a.FuncSetAttribute = reinterpret_cast<decltype(a.FuncSetAttribute)>(need("cuFuncSetAttribute"));
         a.FuncGetAttribute = reinterpret_cast<decltype(a.FuncGetAttribute)>(need("cuFuncGetAttribute"));
-        a.ok = a.ModuleLoadData && a.ModuleGetFunction && a.LaunchKernel &&
+        a.ok = a.ModuleLoadData && a.ModuleUnload && a.ModuleGetFunction && a.LaunchKernel &&
                a.CtxGetCurrent && a.GetErrorString && a.FuncSetAttribute && a.FuncGetAttribute;
         return a;
     }();
@@ -554,8 +556,12 @@ static bool is_image(const std::vector<char>& b) {
 }
 
 // mkdir -p; true when the directory exists afterwards.
+// Checks stat() before mkdir() at both the target and each prefix so read-only
+// or DVS parent mounts returning EROFS/EACCES on mkdir() do not fail.
 static bool make_dirs(const std::string& dir) {
     if (dir.empty()) return false;
+    struct stat st{};
+    if (stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
     std::string cur;
     std::stringstream ss(dir);
     std::string part;
@@ -563,9 +569,11 @@ static bool make_dirs(const std::string& dir) {
     while (std::getline(ss, part, '/')) {
         if (part.empty()) continue;
         cur += part + "/";
+        struct stat pst{};
+        if (stat(cur.c_str(), &pst) == 0 && S_ISDIR(pst.st_mode)) continue;
         if (mkdir(cur.c_str(), 0775) != 0 && errno != EEXIST) return false;
     }
-    return exists(dir);
+    return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 static constexpr std::string_view kMagic = "LRXKCONV1\n";
@@ -640,30 +648,74 @@ static bool compile(const Program& p, std::vector<char>* image, std::string* whe
 }
 
 static std::string host_name() {
-    static const std::string h = [] {
-        char buf[256] = {};
-        return gethostname(buf, sizeof(buf) - 1) == 0 ? std::string(buf) : std::string("unknown");
-    }();
-    return h;
+    // Store in POD buffer (trivial destruction) so background workers can never
+    // observe a destroyed std::string static during process shutdown.
+    static std::once_flag once;
+    static char buf[256] = {};
+    std::call_once(once, [] {
+        if (gethostname(buf, sizeof(buf) - 1) != 0 || buf[0] == '\0') {
+            std::snprintf(buf, sizeof(buf), "unknown");
+        } else {
+            buf[sizeof(buf) - 1] = '\0';
+        }
+    });
+    return std::string(buf);
 }
 
-// True when `lock_path` belongs to a dead local process or is older than 180 s (stale lock).
-static bool lock_is_stale(const std::string& lock_path) {
+static void unlink_if_inode_matches(const std::string& path, dev_t dev, ino_t ino) {
+    struct stat cur{};
+    if (lstat(path.c_str(), &cur) == 0 && cur.st_dev == dev && cur.st_ino == ino) {
+        (void)unlink(path.c_str());
+    }
+}
+
+// True when `lock_path` belongs to a dead local process (with a complete trailing
+// newline tag and age >= 2 s so newly created locks are never misclassified) or
+// is older than 180 s (stale lock).  Records the stat (dev, ino) so callers only
+// unlink if the same lock inode is still present.
+static bool lock_is_stale(const std::string& lock_path, dev_t* dev_out = nullptr,
+                          ino_t* ino_out = nullptr) {
     struct stat st{};
-    if (stat(lock_path.c_str(), &st) != 0) return false;
-    if (std::time(nullptr) - st.st_mtime > 180) return true;
+    if (lstat(lock_path.c_str(), &st) != 0) return false;
+    if (dev_out) *dev_out = st.st_dev;
+    if (ino_out) *ino_out = st.st_ino;
+    const std::time_t age = std::time(nullptr) - st.st_mtime;
+    if (age > 180) return true;
+    if (age < 2) return false;
     const std::string body = read_file(lock_path);
+    const size_t nl = body.find('\n');
+    if (nl == std::string::npos) return false;
     const size_t colon = body.find(':');
-    if (colon == std::string::npos || body.compare(0, colon, host_name()) != 0) return false;
+    if (colon == std::string::npos || colon >= nl ||
+        body.compare(0, colon, host_name()) != 0) return false;
     char* end = nullptr;
     const long pid = std::strtol(body.c_str() + colon + 1, &end, 10);
-    return end != body.c_str() + colon + 1 && pid > 0 && kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH;
+    return end == body.c_str() + nl && pid > 0 &&
+           kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH;
 }
 
 struct LockFile {
     std::string path;
     bool held = false;
-    ~LockFile() { if (held) unlink(path.c_str()); }
+    bool has_inode = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    void record_inode(int fd) {
+        struct stat st{};
+        if (fstat(fd, &st) == 0) {
+            dev = st.st_dev;
+            ino = st.st_ino;
+            has_inode = true;
+        }
+    }
+    ~LockFile() {
+        if (!held) return;
+        if (has_inode) {
+            unlink_if_inode_matches(path, dev, ino);
+        } else {
+            (void)unlink(path.c_str());
+        }
+    }
 };
 
 static bool compile_with_stage(const Program& p, std::vector<char>* image, std::string* where, std::string* err) {
@@ -684,10 +736,15 @@ bool try_precompile(const Program& p, const std::string& cache_dir, const std::s
     LockFile lf{cache_path + ".lock", false};
     const int fd = open(lf.path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0664);
     if (fd < 0) {
-        if (errno == EEXIST && lock_is_stale(lf.path)) unlink(lf.path.c_str());
+        dev_t sdev = 0;
+        ino_t sino = 0;
+        if (errno == EEXIST && lock_is_stale(lf.path, &sdev, &sino)) {
+            unlink_if_inode_matches(lf.path, sdev, sino);
+        }
         return false;
     }
     lf.held = true;
+    lf.record_inode(fd);
     const std::string tag = host_name() + ":" + std::to_string(getpid()) + "\n";
     if (write(fd, tag.data(), tag.size()) < 0) {}
     close(fd);
@@ -701,6 +758,16 @@ bool try_precompile(const Program& p, const std::string& cache_dir, const std::s
 namespace {
 class PrewarmPool {
   public:
+    PrewarmPool() {
+        // Eagerly initialize all function-local statics touched by background
+        // worker threads BEFORE PrewarmPool completes construction so C++
+        // reverse-order static destruction always runs ~PrewarmPool() (and joins
+        // workers) BEFORE any of these statics are destroyed.
+        (void)host_name();
+        (void)rtc_api();
+        (void)node_meta_dir();
+        (void)read_version_file_cached("");
+    }
     static PrewarmPool& instance() {
         static PrewarmPool pool;
         return pool;
@@ -769,6 +836,17 @@ void prewarm_drain() {
     PrewarmPool::instance().drain();
 }
 
+static bool is_transient_module_load_error(Result cr) {
+#if defined(LRX_LEG_ROCM)
+    return cr == hipErrorOutOfMemory || cr == hipErrorInvalidContext ||
+           cr == hipErrorNotInitialized || cr == hipErrorDeinitialized;
+#else
+    return cr == CUDA_ERROR_OUT_OF_MEMORY || cr == CUDA_ERROR_INVALID_CONTEXT ||
+           cr == CUDA_ERROR_NOT_INITIALIZED || cr == CUDA_ERROR_DEINITIALIZED ||
+           cr == CUDA_ERROR_CONTEXT_IS_DESTROYED;
+#endif
+}
+
 bool build(const Program& p, const std::string& cache_dir, const std::string& cache_path,
            const std::string& key_hex, Image* out, std::string* where, std::string* err) {
     const DriverApi& api = driver_api();
@@ -801,6 +879,7 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
                 const int fd = open(lf.path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0664);
                 if (fd >= 0) {
                     lf.held = true;
+                    lf.record_inode(fd);
                     const std::string tag = host_name() + ":" + std::to_string(getpid()) + "\n";
                     if (write(fd, tag.data(), tag.size()) < 0) {}
                     close(fd);
@@ -823,7 +902,12 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
                     lock_wait_ms = ms_between(t_lock0, t_dl);
                     break;
                 }
-                if (lock_is_stale(lf.path)) { unlink(lf.path.c_str()); continue; }
+                dev_t sdev = 0;
+                ino_t sino = 0;
+                if (lock_is_stale(lf.path, &sdev, &sino)) {
+                    unlink_if_inode_matches(lf.path, sdev, sino);
+                    continue;
+                }
                 const auto now = Clock::now();
                 if (now >= deadline) {
                     lock_wait_ms = ms_between(t_lock0, now);
@@ -840,7 +924,7 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
     const auto t_mod0 = Clock::now();
     Module module = nullptr;
     Result cr = api.ModuleLoadData(&module, image.data());
-    if (cr != kOk && from_disk) {
+    if (cr != kOk && from_disk && !is_transient_module_load_error(cr)) {
         unlink(cache_path.c_str());
         from_disk = false; rebuilt_bad = true; disk_load_ms = 0.0;
         if (!compile_with_stage(p, &image, where, err)) return false;
@@ -852,7 +936,16 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
     out->fns.assign(p.entries.size(), nullptr);
     for (size_t i = 0; i < p.entries.size() && cr == kOk; ++i)
         cr = api.ModuleGetFunction(&out->fns[i], module, p.entries[i]);
-    if (cr != kOk) { *where = LRX_MODULE_API "ModuleGetFunction"; *err = err_string(cr); return false; }
+    if (cr != kOk) {
+        if (module != nullptr && api.ModuleUnload != nullptr) (void)api.ModuleUnload(module);
+        out->mod = nullptr;
+        out->fn = nullptr;
+        out->fns.clear();
+        *where = LRX_MODULE_API "ModuleGetFunction";
+        *err = err_string(cr);
+        return false;
+    }
+    out->mod = module;
     const auto t_end = Clock::now();
     const double total_ms = ms_between(t0, t_end);
     if (from_disk) {

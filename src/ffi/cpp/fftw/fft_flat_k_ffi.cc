@@ -41,11 +41,13 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <climits>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -374,11 +376,42 @@ static std::mutex& plan_mutex() {
     return m;
 }
 
+static inline bool fits_fftw_int(int64_t v) {
+    return v >= 1 && v <= static_cast<int64_t>(INT_MAX);
+}
+
+static inline bool checked_mul_i64(int64_t a, int64_t b, int64_t* out) {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return true;
+    }
+    if (a > std::numeric_limits<int64_t>::max() / b) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool checked_kgrid_i64(int64_t nkx, int64_t nky, int64_t nkz,
+                                     int64_t* nk_out) {
+    if (!fits_fftw_int(nkx) || !fits_fftw_int(nky) || !fits_fftw_int(nkz)) {
+        return false;
+    }
+    int64_t xy = 0;
+    return checked_mul_i64(nkx, nky, &xy) && checked_mul_i64(xy, nkz, nk_out);
+}
+
 // Returns nullptr if the engine is absent or the planner failed.
 static fftw_plan_t get_descriptor(const DescKey& k, void* in_hint,
                                   void* out_hint) {
     const FftwApi& api = fftw_api();
     if (!api.ok) return nullptr;
+    // Guard against silent int32 truncation in fftw_plan_many_dft.
+    if (!fits_fftw_int(k.d0) || !fits_fftw_int(k.d1) || !fits_fftw_int(k.d2) ||
+        !fits_fftw_int(k.t_in) || !fits_fftw_int(k.t_out) ||
+        !fits_fftw_int(k.dist_in) || !fits_fftw_int(k.dist_out) ||
+        !fits_fftw_int(k.n)) {
+        return nullptr;
+    }
     static std::map<DescKey, fftw_plan_t> cache;
     std::lock_guard<std::mutex> g(plan_mutex());
     auto it = cache.find(k);
@@ -479,8 +512,20 @@ static ffi::Error run_flat_batch(
     long d0, long d1, long d2, int64_t T, bool forward,
     double scale, const C128* in, C128* out)
 {
-    const int64_t nk = (int64_t)d0 * d1 * d2;
+    int64_t nk = 0;
+    if (!checked_kgrid_i64(d0, d1, d2, &nk) || !fits_fftw_int(T)) {
+        std::ostringstream os;
+        os << "mklfft.flat_k: FFTW3 int32 plan bounds exceeded: dims=("
+           << d0 << "," << d1 << "," << d2 << ") stride/T=" << T
+           << " (must fit [1, " << INT_MAX << "])";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
     const int64_t C = std::min<int64_t>(chunk_elems(nk), T);
+    int64_t chunk_buf_elems = 0;
+    if (!fits_fftw_int(C) || !checked_mul_i64(nk, C, &chunk_buf_elems)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "mklfft.flat_k: chunk buffer size exceeds int32/int64 bounds");
+    }
     const int64_t n_chunks = (T + C - 1) / C;
     const int nthr = static_cast<int>(
         std::min<int64_t>(team_threads(), n_chunks));
@@ -539,15 +584,28 @@ static ffi::Error FlatKDispatch(
                           "mklfft.flat_k: output shape must equal input shape");
     }
     const int64_t nk = dims[0];
-    if (nkx < 1 || nky < 1 || nkz < 1 || nk != nkx * nky * nkz) {
+    int64_t nk_check = 0;
+    if (!checked_kgrid_i64(nkx, nky, nkz, &nk_check) || nk != nk_check) {
         std::ostringstream os;
         os << "mklfft.flat_k: leading flat-k extent " << nk
-           << " != nkx*nky*nkz = " << nkx << "*" << nky << "*" << nkz;
+           << " invalid or != nkx*nky*nkz = " << nkx << "*" << nky << "*" << nkz
+           << " (each axis must be in [1, " << INT_MAX << "])";
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
     int64_t T = 1;
-    for (size_t i = 1; i < dims.size(); ++i) T *= dims[i];
+    for (size_t i = 1; i < dims.size(); ++i) {
+        if (!checked_mul_i64(T, dims[i], &T)) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                              "mklfft.flat_k: trail product overflows int64");
+        }
+    }
     if (T == 0) return ffi::Error::Success();  // empty trail: nothing to do
+    if (!fits_fftw_int(T)) {
+        std::ostringstream os;
+        os << "mklfft.flat_k: trail stride T=" << T
+           << " exceeds FFTW3 32-bit int limit (" << INT_MAX << ")";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
 
     const auto* in = static_cast<const C128*>(X.untyped_data());
     auto* out = static_cast<C128*>(Y->untyped_data());
@@ -589,12 +647,27 @@ static ffi::Error run_klead_stored(
     long d0, long d1, long d2, int64_t a, int64_t mx, int64_t b, int64_t my,
     double scale_i, double scale_f, const C128* g_in, const C128* vr, C128* s_out)
 {
-    const int64_t nk = d0 * d1 * d2;
-    const int64_t Tg = a * mx * b * my, Tv = mx * my;
+    int64_t nk = 0, ab = 0, Tv = 0, Tg = 0;
+    if (!checked_kgrid_i64(d0, d1, d2, &nk) ||
+        !checked_mul_i64(a, b, &ab) ||
+        !checked_mul_i64(mx, my, &Tv) ||
+        !checked_mul_i64(ab, Tv, &Tg) ||
+        !fits_fftw_int(Tg) || !fits_fftw_int(Tv)) {
+        std::ostringstream os;
+        os << "mklfft.klead_stored: FFTW3 int32 plan bounds exceeded: dims=("
+           << d0 << "," << d1 << "," << d2 << ") Tg=" << Tg << " Tv=" << Tv
+           << " (must fit [1, " << INT_MAX << "])";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
     const bool aliased = g_in == s_out;
     // --- stage 2: chunked IFFT(G) -> multiply by V_R (broadcast over a, b)
     //              -> FFT back into S, per ~4 MiB compact buffer.
     const int64_t C = std::min<int64_t>(chunk_elems(nk), Tg);
+    int64_t chunk_buf_elems = 0;
+    if (!fits_fftw_int(C) || !checked_mul_i64(nk, C, &chunk_buf_elems)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "mklfft.klead_stored: chunk buffer size exceeds int32/int64 bounds");
+    }
     const int64_t n_chunks = (Tg + C - 1) / C;
     const int nthr = static_cast<int>(
         std::min<int64_t>(team_threads(), n_chunks));
@@ -704,7 +777,8 @@ static ffi::Error GwConvDispatch(
             "mklfft.gw_conv: expected G/S (nk, a, mx, b, my) and W (nk, mx, my)");
     }
     const int64_t nk = gd[0], a = gd[1], mx = gd[2], b = gd[3], my = gd[4];
-    if (nkx < 1 || nky < 1 || nkz < 1 || nk != nkx * nky * nkz ||
+    int64_t nk_check = 0;
+    if (!checked_kgrid_i64(nkx, nky, nkz, &nk_check) || nk != nk_check ||
         wd[0] != nk || wd[1] != mx || wd[2] != my) {
         std::ostringstream os;
         os << "mklfft.gw_conv: shape mismatch — G(nk=" << nk << ",a=" << a
@@ -713,9 +787,19 @@ static ffi::Error GwConvDispatch(
            << nkx << "," << nky << "," << nkz << ")";
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
-    const int64_t Tg = a * mx * b * my;
-    const int64_t Tv = mx * my;
+    int64_t ab = 0, Tv = 0, Tg = 0, vr_elems = 0;
+    if (!checked_mul_i64(a, b, &ab) || !checked_mul_i64(mx, my, &Tv) ||
+        !checked_mul_i64(ab, Tv, &Tg) || !checked_mul_i64(nk, Tv, &vr_elems)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "mklfft.gw_conv: tile extent product overflows int64");
+    }
     if (Tg == 0 || Tv == 0) return ffi::Error::Success();
+    if (!fits_fftw_int(Tg) || !fits_fftw_int(Tv)) {
+        std::ostringstream os;
+        os << "mklfft.gw_conv: trail stride Tg=" << Tg << " or Tv=" << Tv
+           << " exceeds FFTW3 32-bit int limit (" << INT_MAX << ")";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
     if (!fftw_api().ok) return engine_absent_error();
 
     const auto* g_in = static_cast<const C128*>(G.untyped_data());
@@ -756,12 +840,25 @@ static ffi::Error KleadStoredDispatch(
                           "mklfft.kconv_klead: expected complex128 X/Y "
                           "(nk,a,mx,b,my) and K_R (nk,mx,my)");
     }
-    if (nkx < 1 || nky < 1 || nkz < 1 || xd[0] != nkx * nky * nkz ||
+    int64_t nk_check = 0;
+    if (!checked_kgrid_i64(nkx, nky, nkz, &nk_check) || xd[0] != nk_check ||
         kd[0] != xd[0] || kd[1] != xd[2] || kd[2] != xd[4]) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "mklfft.kconv_klead: X/K_R shapes disagree with the k grid");
     }
-    if (xd[1] * xd[2] * xd[3] * xd[4] == 0) return ffi::Error::Success();
+    int64_t ab = 0, Tv = 0, Tg = 0;
+    if (!checked_mul_i64(xd[1], xd[3], &ab) || !checked_mul_i64(xd[2], xd[4], &Tv) ||
+        !checked_mul_i64(ab, Tv, &Tg)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "mklfft.kconv_klead: tile extent product overflows int64");
+    }
+    if (Tg == 0) return ffi::Error::Success();
+    if (!fits_fftw_int(Tg) || !fits_fftw_int(Tv)) {
+        std::ostringstream os;
+        os << "mklfft.kconv_klead: trail stride Tg=" << Tg << " or Tv=" << Tv
+           << " exceeds FFTW3 32-bit int limit (" << INT_MAX << ")";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
     if (!fftw_api().ok) return engine_absent_error();
     return run_klead_stored((long)nkx, (long)nky, (long)nkz,
                             xd[1], xd[2], xd[3], xd[4], 1.0, scale,
@@ -797,15 +894,27 @@ static ffi::Error KminorConvDispatch(
     const std::array<int64_t, 6> expected = out_layout == 0
         ? std::array<int64_t, 6>{d0, d1, d2, d3, d4, nk}
         : std::array<int64_t, 6>{d0, nk, d3, d1, d4, d2};
-    if (nkx < 1 || nky < 1 || nkz < 1 || nk != nkx * nky * nkz ||
+    int64_t nk_check = 0;
+    if (!checked_kgrid_i64(nkx, nky, nkz, &nk_check) || nk != nk_check ||
         kd[0] != d1 || kd[1] != d2 || kd[2] != nk ||
         !std::equal(yd.begin(), yd.end(), expected.begin())) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "mklfft.kconv_kminor: X/K/Y shapes disagree with "
                           "the k grid, broadcast axes or output layout");
     }
-    const int64_t rows = d0 * d1 * d2 * d3 * d4;
+    int64_t r01 = 0, r23 = 0, r0123 = 0, rows = 0;
+    if (!checked_mul_i64(d0, d1, &r01) || !checked_mul_i64(d2, d3, &r23) ||
+        !checked_mul_i64(r01, r23, &r0123) || !checked_mul_i64(r0123, d4, &rows)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "mklfft.kconv_kminor: row product overflows int64");
+    }
     if (rows == 0) return ffi::Error::Success();
+    if (!fits_fftw_int(nk)) {
+        std::ostringstream os;
+        os << "mklfft.kconv_kminor: dist nk=" << nk
+           << " exceeds FFTW3 32-bit int limit (" << INT_MAX << ")";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
     if (!fftw_api().ok) return engine_absent_error();
     const auto* x_in = static_cast<const C128*>(X.untyped_data());
     const auto* k_in = static_cast<const C128*>(K.untyped_data());
@@ -815,6 +924,11 @@ static ffi::Error KminorConvDispatch(
                           "mklfft.kconv_kminor: transposed output cannot alias X");
     }
     const int64_t C = std::min<int64_t>(chunk_elems(nk), rows);
+    int64_t chunk_buf_elems = 0;
+    if (!fits_fftw_int(C) || !checked_mul_i64(nk, C, &chunk_buf_elems)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "mklfft.kconv_kminor: chunk size exceeds FFTW3 int32/int64 bounds");
+    }
     const int64_t n_chunks = (rows + C - 1) / C;
     const int nthr = static_cast<int>(std::min<int64_t>(team_threads(), n_chunks));
     ErrSink err;

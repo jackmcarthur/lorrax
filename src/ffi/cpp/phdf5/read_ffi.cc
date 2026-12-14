@@ -182,6 +182,11 @@ static ffi::Error ReadSlabsImpl(
         return ffi::Error(code, msg);
     };
 
+    // Serialize synchronous slab reads with ctx->writer_thread (async writes
+    // and async union reads) before touching HDF5 handles, ctx->h2d_event, or
+    // ctx->stream.
+    wait_writer_idle(ctx);
+
 #if LRX_LEG_DEVICE
     if (!ensure_read_buf(ctx, total_stage_bytes ? total_stage_bytes : 1)) {
         std::ostringstream os;
@@ -197,18 +202,61 @@ static ffi::Error ReadSlabsImpl(
     const size_t n_out = req.size();
     std::vector<hid_t> dsets, types, mems, files;
     std::vector<void*> bufs;
+    std::vector<size_t> req_idx;
     dsets.reserve(n_out);
     types.reserve(n_out);
     mems.reserve(n_out);
     files.reserve(n_out);
     bufs.reserve(n_out);
+    req_idx.reserve(n_out);
     auto close_all = [&]() {
         for (hid_t m : mems) H5Sclose(m);
         for (hid_t f : files) H5Sclose(f);
     };
+    static uint64_t kEmptySelectionDummy = 0;
+    bool need_chunked = (total_stage_bytes > kMaxMpioTransferBytes);
 
     for (size_t i = 0; i < n_out; ++i) {
-        if (req[i].bytes == 0) continue;
+        if (req[i].bytes == 0) {
+            if (!ctx->use_collective_read) continue;
+            // Collective reads MUST participate with H5Sselect_none + a valid
+            // dummy pointer even when this request has 0 bytes so all ranks
+            // stay in lockstep on H5Dread / H5Dread_multi.
+            if (req[i].ds < 0 || H5Iis_valid(req[i].ds) <= 0) {
+                close_all();
+                return fail(ffi::ErrorCode::kInvalidArgument,
+                            std::string(who) + ": ds_id is invalid");
+            }
+            hid_t fs = H5Dget_space(req[i].ds);
+            if (fs < 0) {
+                close_all();
+                return fail(ffi::ErrorCode::kInternal,
+                            std::string(who) + ": H5Dget_space failed");
+            }
+            std::string rank_err;
+            if (!check_dataset_rank(fs, (int)ndim, who, nullptr, &rank_err)) {
+                H5Sclose(fs);
+                close_all();
+                return fail(ffi::ErrorCode::kInvalidArgument, rank_err);
+            }
+            const hsize_t one = 1;
+            hid_t ms = H5Screate_simple(1, &one, nullptr);
+            if (ms < 0 || H5Sselect_none(fs) < 0 || H5Sselect_none(ms) < 0) {
+                if (ms >= 0) H5Sclose(ms);
+                H5Sclose(fs);
+                close_all();
+                return fail(ffi::ErrorCode::kInternal,
+                            std::string(who) + ": H5Sselect_none(empty) failed");
+            }
+            dsets.push_back(req[i].ds);
+            types.push_back(req[i].type);
+            mems.push_back(ms);
+            files.push_back(fs);
+            bufs.push_back(&kEmptySelectionDummy);
+            req_idx.push_back(i);
+            continue;
+        }
+        if (req[i].bytes > kMaxMpioTransferBytes) need_chunked = true;
         hid_t fs = H5I_INVALID_HID, ms = H5I_INVALID_HID;
         ffi::ErrorCode code = ffi::ErrorCode::kInternal;
         std::string err;
@@ -237,6 +285,7 @@ static ffi::Error ReadSlabsImpl(
         mems.push_back(ms);
         files.push_back(fs);
         bufs.push_back(dst_buf);
+        req_idx.push_back(i);
     }
 
     hid_t dxpl = ctx->use_collective_read ? ctx->dxpl_coll : ctx->dxpl_indep;
@@ -251,7 +300,21 @@ static ffi::Error ReadSlabsImpl(
         }
     }
     herr_t st = 0;
-    if (dsets.size() == 1) {
+    if (need_chunked) {
+        for (size_t j = 0; j < dsets.size() && st >= 0; ++j) {
+            const ReadSlabReq& r = req[req_idx[j]];
+            if (r.bytes > kMaxMpioTransferBytes) {
+                st = run_chunked_hyperslab_xfer(
+                    files[j], mems[j], r.offset, r.count, r.mem_dims,
+                    H5Tget_size(types[j]), /*force_empty=*/false,
+                    [&](hid_t ms, hid_t fs) {
+                        return H5Dread(dsets[j], types[j], ms, fs, dxpl, bufs[j]);
+                    });
+            } else {
+                st = H5Dread(dsets[j], types[j], mems[j], files[j], dxpl, bufs[j]);
+            }
+        }
+    } else if (dsets.size() == 1) {
         st = H5Dread(dsets[0], types[0], mems[0], files[0], dxpl, bufs[0]);
     } else if (!dsets.empty()) {
 #if H5_VERSION_GE(1, 14, 0)
@@ -444,7 +507,16 @@ static ffi::Error ReadMultiDispatch(
             return fail(ffi::ErrorCode::kInvalidArgument, err);
         }
         req[i].stage_off = total;
-        total += (req[i].bytes + 255) & ~size_t{255};
+        if (req[i].bytes > SIZE_MAX - 255) {
+            return fail(ffi::ErrorCode::kInvalidArgument,
+                        std::string(kWho) + ": aligned staging size overflow");
+        }
+        const size_t aligned = (req[i].bytes + 255) & ~size_t{255};
+        if (total > SIZE_MAX - aligned) {
+            return fail(ffi::ErrorCode::kInvalidArgument,
+                        std::string(kWho) + ": total staging size overflow");
+        }
+        total += aligned;
     }
     return ReadSlabsImpl(LRX_STREAM_ARG ctx, kWho, ndim, req, total, true);
 }
@@ -542,7 +614,13 @@ static void async_read_kchunk_union_worker(
     };
 
 #if LRX_LEG_DEVICE
-    (void)lrx::gpu::event_synchronize(ctx->h2d_event);
+    if (lrx::gpu::Error ce = lrx::gpu::event_synchronize(ctx->h2d_event);
+        ce != lrx::gpu::kSuccess) {
+        fail_task(ffi::ErrorCode::kInternal,
+            std::string("phdf5 read_kchunk_union: " LRX_GPU_API "EventSynchronize(prev h2d_event): ") +
+            lrx::gpu::error_string(ce));
+        return;
+    }
 #endif
     auto t_prev_h2d_done = now();
 
@@ -579,8 +657,24 @@ static void async_read_kchunk_union_worker(
     // windows stay collective.
     constexpr size_t kUnionChunkBytes = size_t{256} << 20;
     const hsize_t n_rows = mem_shape[0];
-    size_t row_bytes = element_size;
-    for (int d = 1; d < N_out; ++d) row_bytes *= (size_t)mem_shape[d];
+    size_t row_bytes = 0;
+    {
+        std::string rb_err;
+        std::vector<hsize_t> row_dims(mem_shape.begin() + 1, mem_shape.end());
+        if (!checked_buffer_bytes(row_dims, element_size,
+                                  "phdf5 read_kchunk_union(row)", &row_bytes, &rb_err)) {
+            fail_task(ffi::ErrorCode::kInvalidArgument, rb_err);
+            return;
+        }
+    }
+    if (row_bytes > kMaxMpioTransferBytes) {
+        std::ostringstream os;
+        os << "phdf5 read_kchunk_union: single row slice (" << row_bytes
+           << " bytes) exceeds MPI-IO safe transfer limit ("
+           << kMaxMpioTransferBytes << " bytes)";
+        fail_task(ffi::ErrorCode::kInvalidArgument, os.str());
+        return;
+    }
     hsize_t rows_per_chunk = (hsize_t)std::max<size_t>(
         1, kUnionChunkBytes / std::max<size_t>(row_bytes, 1));
     if (rows_per_chunk > n_rows) rows_per_chunk = std::max<hsize_t>(n_rows, 1);
@@ -592,10 +686,11 @@ static void async_read_kchunk_union_worker(
 #else
     constexpr int kStagingChunks = 3;  // +1 padded chunk for short-run coalesce
 #endif
-    if (!ensure_pinned(ctx, kStagingChunks * chunk_cap)) {
+    if (chunk_cap > SIZE_MAX / (size_t)kStagingChunks ||
+        !ensure_pinned(ctx, (size_t)kStagingChunks * chunk_cap)) {
         std::ostringstream os;
         os << "phdf5 read_kchunk_union: staging-buffer alloc of "
-           << kStagingChunks * chunk_cap << " bytes failed";
+           << (size_t)kStagingChunks * chunk_cap << " bytes failed";
         fail_task(ffi::ErrorCode::kResourceExhausted, os.str());
         return;
     }
@@ -647,12 +742,13 @@ static void async_read_kchunk_union_worker(
         return;
     }
 
-    bool independent = kchunk_axis < N_out - 1;
-    for (int k = 0; k < n_kchunk && independent; ++k) {
-        for (int d = kchunk_axis + 1; d < N_file; ++d) {
-            const hsize_t c = sharded_dim[d] ? per_rank_max_shape[d]
-                                             : file_counts[k][d];
-            if (c != extent[d]) { independent = false; break; }
+    // Decide independent vs collective strictly from rank-invariant replicated
+    // dims (never per-rank file_counts[k][d]) so every rank always enters the
+    // exact same HDF5/MPI-IO transfer mode.
+    bool independent = (kchunk_axis + 1 < N_file);
+    for (int d = kchunk_axis + 1; d < N_file && independent; ++d) {
+        if (sharded_dim[d] || per_rank_max_shape[d] != extent[d]) {
+            independent = false;
         }
     }
     const hid_t dxpl = independent ? ctx->dxpl_indep
@@ -672,7 +768,16 @@ static void async_read_kchunk_union_worker(
         bool* in_flight;
         ~PinnedBufSettler() {
 #if LRX_LEG_DEVICE
-            if (*in_flight) (void)lrx::gpu::event_synchronize(ctx->h2d_event);
+            if (*in_flight) {
+                const lrx::gpu::Error st = lrx::gpu::event_synchronize(ctx->h2d_event);
+                if (st != lrx::gpu::kSuccess) {
+                    std::fprintf(stderr,
+                        "[phdf5 ERROR rank=%d] " LRX_GPU_API "EventSynchronize(PinnedBufSettler) failed: %s\n",
+                        ctx->rank, lrx::gpu::error_string(st));
+                    std::fflush(stderr);
+                    return;
+                }
+            }
 #else
             (void)in_flight;
 #endif
@@ -764,7 +869,16 @@ static void async_read_kchunk_union_worker(
         }
         auto t_c2 = now();
 #if LRX_LEG_DEVICE
-        if (copies_in_flight) (void)lrx::gpu::event_synchronize(ctx->h2d_event);
+        if (copies_in_flight) {
+            if (lrx::gpu::Error se = lrx::gpu::event_synchronize(ctx->h2d_event);
+                se != lrx::gpu::kSuccess) {
+                fail_spaces(ffi::ErrorCode::kInternal,
+                    std::string("phdf5 read_kchunk_union: " LRX_GPU_API "EventSynchronize(h2d_event): ") +
+                    lrx::gpu::error_string(se));
+                return;
+            }
+            copies_in_flight = false;
+        }
 #endif
         if (npts_file > 0) {
             runs.clear();
@@ -824,7 +938,13 @@ static void async_read_kchunk_union_worker(
                     lrx::gpu::error_string(ce));
                 return;
             }
-            (void)lrx::gpu::event_record(ctx->h2d_event, ctx->stream);
+            if (lrx::gpu::Error re = lrx::gpu::event_record(ctx->h2d_event, ctx->stream);
+                re != lrx::gpu::kSuccess) {
+                fail_spaces(ffi::ErrorCode::kInternal,
+                    std::string("phdf5 read_kchunk_union: " LRX_GPU_API "EventRecord(h2d_event): ") +
+                    lrx::gpu::error_string(re));
+                return;
+            }
             copies_in_flight = true;
 #endif
         }
@@ -967,6 +1087,48 @@ static ffi::Future ReadKchunkUnionDispatch(
             }
             offsets[(size_t)k][d] = (hsize_t)off;
             counts[(size_t)k][d] = (hsize_t)cnt;
+        }
+    }
+
+    // Validate strictly monotonic, non-overlapping file_offsets across k so
+    // H5S_SELECT_OR file order matches for_each_union_run's k=0..n_kchunk-1 unpack order.
+    for (int64_t k = 1; k < n_kchunk; ++k) {
+        const int64_t* prev_off = off_host + (size_t)(k - 1) * N_file;
+        const int64_t* cur_off  = off_host + (size_t)k * N_file;
+        size_t diff_d = N_file;
+        for (size_t d = 0; d < N_file; ++d) {
+            if (prev_off[d] != cur_off[d]) {
+                diff_d = d;
+                break;
+            }
+        }
+        if (diff_d == N_file || prev_off[diff_d] > cur_off[diff_d]) {
+            std::ostringstream os;
+            os << "phdf5 read_kchunk_union: file_offsets must be strictly monotonic "
+               << "and non-overlapping at k=" << (k - 1) << " -> " << k;
+            return fail(ffi::ErrorCode::kInvalidArgument, os.str());
+        }
+        bool prev_empty = false, cur_empty = false;
+        for (size_t d = 0; d < N_file; ++d) {
+            if (counts[(size_t)(k - 1)][d] == 0) prev_empty = true;
+            if (counts[(size_t)k][d] == 0) cur_empty = true;
+        }
+        if (!prev_empty && !cur_empty) {
+            for (size_t d = (size_t)kax; d < diff_d; ++d) {
+                if (counts[(size_t)(k - 1)][d] > 1 || counts[(size_t)k][d] > 1) {
+                    std::ostringstream os;
+                    os << "phdf5 read_kchunk_union: interleaved windows along dim " << d
+                       << " at k=" << (k - 1) << " -> " << k;
+                    return fail(ffi::ErrorCode::kInvalidArgument, os.str());
+                }
+            }
+            const hsize_t gap = offsets[(size_t)k][diff_d] - offsets[(size_t)(k - 1)][diff_d];
+            if (counts[(size_t)(k - 1)][diff_d] > gap) {
+                std::ostringstream os;
+                os << "phdf5 read_kchunk_union: overlapping file_offsets at dim " << diff_d
+                   << " between k=" << (k - 1) << " and k=" << k;
+                return fail(ffi::ErrorCode::kInvalidArgument, os.str());
+            }
         }
     }
 

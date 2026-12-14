@@ -161,6 +161,13 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         g_fail.emplace(dev, where + " -- " + err);
         return fail("active-gemm-build", where + " -- " + err, ffi::ErrorCode::kInternal);
     }
+    struct ModuleGuard {
+        rtc::Module mod = nullptr;
+        ~ModuleGuard() {
+            if (mod != nullptr && rtc::driver_api().ModuleUnload != nullptr)
+                (void)rtc::driver_api().ModuleUnload(mod);
+        }
+    } mod_guard{img.mod};
     if (!img.from_disk)
         std::fprintf(stderr, "[active_gemm] " LRX_RTC_API " %s tile %dx%dx%d%s %s in %.1f ms%s\n",
                      img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", tm, tn, kTk,
@@ -208,6 +215,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
         FFI_RETURN_IF_ERROR(set_optin(k.d32, k.smem_d32));
 #endif
     }
+    mod_guard.mod = nullptr;
     g_cache.emplace(dev, k);
     *out = k;
     return ffi::Error::Success();
@@ -223,7 +231,7 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     const auto bad = [](const std::string& why) { return fail("active-gemm-operands", why); };
     if (nq < 1 || m < 1 || k < 1 || n < 1)
         return bad("want positive nq, m, K, n");
-    if (nq > 65535 || m > 65535LL * kTm || n > 2147483647LL || k > 2147483647LL ||
+    if (nq > 65535 || m > 65535LL * kTm || n > 2147483647LL || k > INT32_MAX - 64 ||
         m * k > (1LL << 62) / nq || k * n > (1LL << 62) / nq || m * n > (1LL << 62) / nq)
         return fail("active-gemm-grid", "got nq=" + std::to_string(nq) + ", m=" + std::to_string(m) +
                     "; want nq <= 65535 and m <= " + std::to_string(65535LL * kTm) +

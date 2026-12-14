@@ -374,12 +374,69 @@ static inline void set_id_remap_strides(SchedStep& st, int d, const int64_t* in_
     st.in_vol = stride;
 }
 
+// Validate plan attribute spans, positive extents, order bounds, and nonnegative
+// index arrays before indexing into any span or computing modulo positions.
+static inline bool validate_plan_attrs(const PlanAttrs& a, int64_t batch, std::string* bad_err) {
+    const int d = int(a.n.len);
+    if (d < 1 || d > 3) {
+        if (bad_err) *bad_err = "1 to 3 trailing transform axes required";
+        return false;
+    }
+    if (batch < 0) {
+        if (bad_err) *bad_err = "batch size must be >= 0";
+        return false;
+    }
+    if (a.kin.len != size_t(d) || a.kout.len != size_t(d) ||
+        a.sup_in.len != size_t(d) || a.sup_out.len != size_t(d) ||
+        a.gemm.len != size_t(d) || a.scale.len != size_t(d)) {
+        if (bad_err) *bad_err = "plan attribute span length mismatch (must equal d)";
+        return false;
+    }
+    int64_t total_in = 0, total_out = 0;
+    for (int ax = 0; ax < d; ++ax) {
+        if (a.n[ax] < 1 || a.kin[ax] < 1 || a.kout[ax] < 1) {
+            if (bad_err) *bad_err = "n[ax], kin[ax], and kout[ax] must be >= 1";
+            return false;
+        }
+        if (a.n[ax] > kIntMax || a.kin[ax] > kIntMax || a.kout[ax] > kIntMax) {
+            if (bad_err) *bad_err = "plan axis extent exceeds int32";
+            return false;
+        }
+        total_in += a.kin[ax];
+        total_out += a.kout[ax];
+    }
+    if (a.in_idx.len != size_t(total_in) || a.out_idx.len != size_t(total_out)) {
+        if (bad_err) *bad_err = "in_idx/out_idx span length does not match sum(kin)/sum(kout)";
+        return false;
+    }
+    for (size_t i = 0; i < a.in_idx.len; ++i) {
+        if (a.in_idx[i] < 0) {
+            if (bad_err) *bad_err = "in_idx entries must be >= 0";
+            return false;
+        }
+    }
+    for (size_t i = 0; i < a.out_idx.len; ++i) {
+        if (a.out_idx[i] < 0) {
+            if (bad_err) *bad_err = "out_idx entries must be >= 0";
+            return false;
+        }
+    }
+    for (size_t i = 0; i < a.order.len; ++i) {
+        if (a.order[i] >= d) {
+            if (bad_err) *bad_err = "order axis out of range [0, d)";
+            return false;
+        }
+    }
+    return true;
+}
+
 // Build the vendor-independent host step schedule.  Pass pair_optin_smem > 0 on
 // CUDA when mathdx_root is available to fuse trailing back-to-back GEMM pairs.
 static inline bool build_schedule(const PlanAttrs& a, int64_t batch, int64_t pair_optin_smem,
                                   const char* fft_lib_name, PlanSchedule* out, std::string* bad_err) {
     PlanSchedule& s = *out;
     s = PlanSchedule{};
+    if (!validate_plan_attrs(a, batch, bad_err)) return false;
     const int d = int(a.n.len);
     s.d = d;
     for (int ax = 1; ax < d; ++ax) {

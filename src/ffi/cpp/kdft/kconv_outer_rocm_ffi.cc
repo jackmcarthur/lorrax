@@ -293,7 +293,12 @@ static ffi::Error KleadOuterDecode(lrx::gpu::Stream stream, ffi::ScratchAllocato
         return fail("kdft-kconv-outer-operands", "want Pc (nk,nc,na,mx) and A ([bt,]nk,nc,nb,my) c128",
                     ffi::ErrorCode::kInvalidArgument);
     g.nc = pd[1];
-    if (bt * g.na * g.mx * g.nb * g.my == 0) return ffi::Error::Success();
+    if (bt * g.na * g.mx * g.nb * g.my == 0) {
+        if (A->size_bytes() > 0) {
+            LORRAX_GPU_CHECK(lrx::gpu::memset_async(A->untyped_data(), 0, A->size_bytes(), stream));
+        }
+        return ffi::Error::Success();
+    }
     const Built* b = nullptr;
     FFI_RETURN_IF_ERROR(build(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz), static_cast<int>(K),
                               conj_r ? 1 : 0, static_cast<int>(g.nc), vreal, cubin_dir, &b));

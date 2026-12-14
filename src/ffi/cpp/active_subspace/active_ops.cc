@@ -42,15 +42,20 @@ using lorrax_ffi::cusolvermp::LorraxCusolverMpCtx;
   } while (0)
 struct BlasHandle {
   cublasHandle_t h = nullptr;
-  BlasHandle() { cublasCreate(&h); }
-  ~BlasHandle() {
-    if (h)
-      cublasDestroy(h);
-  }
+  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+  BlasHandle() { status = cublasCreate(&h); }
+  // Intentionally do not call cublasDestroy in a thread_local destructor:
+  // at process exit the CUDA driver may already be torn down, causing a crash
+  // during TLS teardown.
+  ~BlasHandle() = default;
 };
-static cublasHandle_t handle() {
-  thread_local BlasHandle h;
-  return h.h;
+static ffi::Error get_handle(cublasHandle_t *out) {
+  thread_local BlasHandle state;
+  if (state.status != CUBLAS_STATUS_SUCCESS || state.h == nullptr)
+    return ffi::Error::Internal("cublasCreate failed: status " +
+                                std::to_string(static_cast<int>(state.status)));
+  *out = state.h;
+  return ffi::Error::Success();
 }
 static cuDoubleComplex *ptr(B a) {
   return reinterpret_cast<cuDoubleComplex *>(a.typed_data());
@@ -142,14 +147,12 @@ static ffi::Error distributed_orthogonalize(
       gathered_ranges->dimensions()[0] != int64_t(2) * ctx->world_size)
     return ffi::Error::InvalidArgument(
         "distributed orthogonalize buffer geometry");
-  if (out->typed_data() != p.typed_data())
-    return ffi::Error::InvalidArgument(
-        "distributed orthogonalize requires declared P output alias");
-
   // XLA gives every rank the same static descriptor geometry.  Serialize
-  // this context's active-subspace submissions locally; the fixed-size first
-  // collective then makes the dynamic range agreement explicit globally.
-  std::lock_guard<std::mutex> lock(ctx->active_subspace_mutex);
+  // this context's stream/NCCL/active-subspace submissions locally with the
+  // same lock hierarchy as cusolvermp/context.cc (ws_mu before
+  // active_subspace_mutex); the fixed-size first collective then makes the
+  // dynamic range agreement explicit globally.
+  std::scoped_lock lock(ctx->ws_mu, ctx->active_subspace_mutex);
   auto &host_ranges = ctx->active_subspace_host_ranges;
   if (host_ranges.size() != static_cast<size_t>(2) *
                                 static_cast<size_t>(ctx->world_size))
@@ -159,6 +162,10 @@ static ffi::Error distributed_orthogonalize(
   auto error = streams.start();
   if (!error.success())
     return error;
+  if (out->typed_data() != p.typed_data()) {
+    CUDA(cudaMemcpyAsync(out->typed_data(), p.typed_data(), p.size_bytes(),
+                         cudaMemcpyDeviceToDevice, ctx->stream));
+  }
   NCCL(ncclAllGather(range.typed_data(), gathered_ranges->typed_data(), 2,
                      ncclInt32, ctx->nccl_comm, ctx->stream));
   CUDA(cudaMemcpyAsync(host_ranges.data(), gathered_ranges->typed_data(),
@@ -179,14 +186,23 @@ static ffi::Error distributed_orthogonalize(
   if (!count)
     return streams.finish();
 
-  BLAS(cublasSetStream(handle(), ctx->stream));
-  BLAS(cublasSetWorkspace(handle(), scratch->typed_data(),
-                          scratch->dimensions()[0]));
+  cublasHandle_t h = nullptr;
+  if (auto herr = get_handle(&h); !herr.success())
+    return herr;
+  BLAS(cublasSetStream(h, ctx->stream));
+  BLAS(cublasSetWorkspace(h, scratch->typed_data(), scratch->dimensions()[0]));
+  struct WorkspaceDetachGuard {
+    cublasHandle_t handle = nullptr;
+    ~WorkspaceDetachGuard() {
+      if (handle != nullptr)
+        (void)cublasSetWorkspace(handle, nullptr, 0);
+    }
+  } ws_detach{h};
   const cuDoubleComplex one{1, 0}, zero{0, 0}, minus{-1, 0};
   auto *c = ptr(coefficients);
   const size_t coefficient_count = static_cast<size_t>(count * b);
   for (int pass = 0; pass < 2; ++pass) {
-    BLAS(cublasZgemm(handle(), CUBLAS_OP_C, CUBLAS_OP_N,
+    BLAS(cublasZgemm(h, CUBLAS_OP_C, CUBLAS_OP_N,
                      static_cast<int>(count), static_cast<int>(b),
                      static_cast<int>(d), &one,
                      ptr(v) + start * d, static_cast<int>(d), ptr(out),
@@ -194,7 +210,7 @@ static ffi::Error distributed_orthogonalize(
                      static_cast<int>(count)));
     NCCL(ncclAllReduce(c, c, 2 * coefficient_count, ncclDouble, ncclSum,
                        ctx->nccl_comm, ctx->stream));
-    BLAS(cublasZgemm(handle(), CUBLAS_OP_N, CUBLAS_OP_N,
+    BLAS(cublasZgemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
                      static_cast<int>(d), static_cast<int>(b),
                      static_cast<int>(count), &minus,
                      ptr(v) + start * d, static_cast<int>(d), c,

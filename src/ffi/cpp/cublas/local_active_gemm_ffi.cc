@@ -60,14 +60,14 @@ static ffi::Error BlasError(const char* operation, blas::Status status) {
 
 // A distinct handle is required here.  The active-subspace service binds its
 // own handle to short-lived XLA workspace and therefore must not be shared.
+// Intentionally omit blas::destroy in the TLS destructor: at process exit the
+// CUDA/ROCm runtime may already be torn down, causing crashes during TLS exit.
 struct LocalHandle {
   blas::Handle value = nullptr;
   blas::Status creation_status = blas::kNotInitialized;
 
   LocalHandle() { creation_status = blas::create(&value); }
-  ~LocalHandle() {
-    if (value != nullptr) blas::destroy(value);
-  }
+  ~LocalHandle() = default;
 };
 
 static ffi::Error GetHandle(lrx::gpu::Stream stream, void* workspace,
@@ -189,14 +189,19 @@ static ffi::Error DispatchWithBounds(
       a.element_type() != c_type ||
       a.element_type() != c_out->element_type())
     return ffi::Error::InvalidArgument("local active GEMM operand dtype mismatch");
-  if (c_in != nullptr && c_in->untyped_data() != c_out->untyped_data())
-    return ffi::Error::InvalidArgument(
-        "local active GEMM requires declared C input/output alias");
   if (c_in == nullptr && (beta_re != 0.0 || beta_im != 0.0))
     return ffi::Error::InvalidArgument(
         "local active GEMM without C requires beta = 0");
   if (workspace->dimensions()[0] < kWorkspaceBytes)
     return ffi::Error::InvalidArgument("local active GEMM workspace too small");
+  if (a.element_type() == ffi::DataType::F64 &&
+      (alpha_im != 0.0 || beta_im != 0.0))
+    return ffi::Error::InvalidArgument(
+        "local active GEMM real operands require real alpha/beta");
+  if (a.element_type() != ffi::DataType::F64 &&
+      a.element_type() != ffi::DataType::C128)
+    return ffi::Error::InvalidArgument(
+        "local active GEMM supports float64 and complex128");
 
   for (int64_t i = 0; i < n_bounds; ++i) {
     if (host_bounds[2 * i] < 0 ||
@@ -206,27 +211,35 @@ static ffi::Error DispatchWithBounds(
           "local active GEMM requires 0 <= lo <= hi <= storage K");
   }
 
+  if (c_in != nullptr && c_in->untyped_data() != c_out->untyped_data()) {
+    LORRAX_LOCAL_GPU(lrx::gpu::memcpy_async(
+        c_out->untyped_data(), c_in->untyped_data(), c_in->size_bytes(),
+        lrx::gpu::kDeviceToDevice, stream));
+  }
+
   blas::Handle handle = nullptr;
   FFI_RETURN_IF_ERROR(GetHandle(stream, workspace->typed_data(),
                                workspace->dimensions()[0], &handle));
+  // Always detach XLA's ephemeral workspace pointer from the cached TLS handle
+  // before returning so no future call can observe a recycled XLA allocation.
+  struct WorkspaceDetachGuard {
+    blas::Handle h = nullptr;
+    ~WorkspaceDetachGuard() {
+      if (h != nullptr) (void)blas::set_workspace(h, nullptr, 0);
+    }
+  } ws_detach{handle};
+
   if (a.element_type() == ffi::DataType::F64) {
-    if (alpha_im != 0.0 || beta_im != 0.0)
-      return ffi::Error::InvalidArgument(
-          "local active GEMM real operands require real alpha/beta");
     return Run(stream, handle, static_cast<const double*>(a.untyped_data()),
                static_cast<const double*>(b.untyped_data()),
                static_cast<double*>(c_out->untyped_data()), host_bounds,
                n_bounds, nq, m, k, n, alpha_re, beta_re);
   }
-  if (a.element_type() == ffi::DataType::C128) {
-    using T = std::complex<double>;
-    return Run(stream, handle, static_cast<const T*>(a.untyped_data()),
-               static_cast<const T*>(b.untyped_data()),
-               static_cast<T*>(c_out->untyped_data()), host_bounds, n_bounds,
-               nq, m, k, n, T(alpha_re, alpha_im), T(beta_re, beta_im));
-  }
-  return ffi::Error::InvalidArgument(
-      "local active GEMM supports float64 and complex128");
+  using T = std::complex<double>;
+  return Run(stream, handle, static_cast<const T*>(a.untyped_data()),
+             static_cast<const T*>(b.untyped_data()),
+             static_cast<T*>(c_out->untyped_data()), host_bounds, n_bounds,
+             nq, m, k, n, T(alpha_re, alpha_im), T(beta_re, beta_im));
 }
 
 static ffi::Error Dispatch(

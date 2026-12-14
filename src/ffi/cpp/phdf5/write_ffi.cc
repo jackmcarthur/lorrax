@@ -95,6 +95,11 @@ static void async_worker(
     };
     auto t0 = now();
 
+    auto fail_task = [&](ffi::ErrorCode code, const std::string& msg) {
+        announce_error(ctx, msg);
+        promise.SetError(ffi::Error(code, msg));
+    };
+
 #if LRX_LEG_DEVICE
     bool d2h_synced = !wait_for_d2h;
     struct WritePinnedSettler {
@@ -103,23 +108,33 @@ static void async_worker(
         bool* synced;
         ~WritePinnedSettler() {
             if (!active) return;
-            if (!*synced) (void)lrx::gpu::event_synchronize(ctx->d2h_event);
+            if (!*synced) {
+                const lrx::gpu::Error st = lrx::gpu::event_synchronize(ctx->d2h_event);
+                if (st != lrx::gpu::kSuccess) {
+                    std::fprintf(stderr,
+                        "[phdf5 ERROR rank=%d] " LRX_GPU_API "EventSynchronize(WritePinnedSettler) failed: %s\n",
+                        ctx->rank, lrx::gpu::error_string(st));
+                    std::fflush(stderr);
+                    return;
+                }
+            }
             settle_pinned_buf(ctx);
         }
     } pinned_settler{ctx, wait_for_d2h, &d2h_synced};
     if (wait_for_d2h) {
-        (void)lrx::gpu::event_synchronize(ctx->d2h_event);
+        const lrx::gpu::Error se = lrx::gpu::event_synchronize(ctx->d2h_event);
+        if (se != lrx::gpu::kSuccess) {
+            fail_task(ffi::ErrorCode::kInternal,
+                std::string("phdf5 async write: " LRX_GPU_API "EventSynchronize(d2h_event) failed: ") +
+                lrx::gpu::error_string(se));
+            return;
+        }
         d2h_synced = true;
     }
 #else
     (void)wait_for_d2h;
 #endif
     auto t_d2h = now();
-
-    auto fail_task = [&](ffi::ErrorCode code, const std::string& msg) {
-        announce_error(ctx, msg);
-        promise.SetError(ffi::Error(code, msg));
-    };
 
     const int rank = (int)offset.size();
     hid_t filespace = H5Dget_space(ds_id);
@@ -232,18 +247,39 @@ static void async_worker(
     const size_t bad_at = finite_width ? first_nonfinite(src_buf, bytes, finite_width)
                                        : SIZE_MAX;
     if (bad_at != SIZE_MAX) {
-        H5Sselect_none(filespace);
-        H5Sselect_none(memspace);
+        if (H5Sselect_none(filespace) < 0 || H5Sselect_none(memspace) < 0) {
+            fail_spaces("phdf5 async write: H5Sselect_none(nonfinite) failed", false);
+            return;
+        }
     }
     hid_t dxpl = collective ? ctx->dxpl_coll : ctx->dxpl_indep;
-    herr_t st = H5Dwrite(ds_id, native_type, memspace, filespace, dxpl, src_buf);
+    herr_t st = 0;
+    uint64_t selected_total = 0;
+    const size_t elt_size = H5Tget_size(native_type);
+    if (bytes > kMaxMpioTransferBytes) {
+        st = run_chunked_hyperslab_xfer(
+            filespace, memspace, offset, file_count, mem_dims, elt_size,
+            /*force_empty=*/(empty_selection || bad_at != SIZE_MAX),
+            [&](hid_t ms, hid_t fs) {
+                const herr_t cst = H5Dwrite(ds_id, native_type, ms, fs, dxpl, src_buf);
+                if (cst >= 0 && ctx->timing_enabled) {
+                    const hssize_t sel = H5Sget_select_npoints(fs);
+                    if (sel > 0) selected_total += static_cast<uint64_t>(sel);
+                }
+                return cst;
+            });
+    } else {
+        st = H5Dwrite(ds_id, native_type, memspace, filespace, dxpl, src_buf);
+        if (st >= 0 && ctx->timing_enabled) {
+            const hssize_t sel = H5Sget_select_npoints(filespace);
+            if (sel > 0) selected_total = static_cast<uint64_t>(sel);
+        }
+    }
     if (st < 0 && debug) H5Eprint2(H5E_DEFAULT, stderr);
     auto t_write = now();
     if (ctx->timing_enabled && st >= 0) {
-        const auto selected = H5Sget_select_npoints(filespace);
         ctx->write_calls.fetch_add(1, std::memory_order_relaxed);
-        ctx->write_bytes.fetch_add(static_cast<uint64_t>(selected) *
-                                   H5Tget_size(native_type),
+        ctx->write_bytes.fetch_add(selected_total * elt_size,
                                    std::memory_order_relaxed);
         ctx->write_ns.fetch_add(static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -381,15 +417,15 @@ static ffi::Future WriteDispatchImpl(
         if (c == 0) { empty_selection = true; break; }
     }
 
+    static uint64_t kEmptySelectionDummy = 0;
 #if !LRX_LEG_DEVICE
-    void* src_buf = A.untyped_data();
+    void* src_buf = (bytes == 0) ? static_cast<void*>(&kEmptySelectionDummy) : A.untyped_data();
     const bool wait_for_d2h = false;
     (void)empty_selection;
 #else
     void* src_buf = nullptr;
     bool wait_for_d2h = false;
-    if (empty_selection && finite_width == 0) {
-        static uint64_t kEmptySelectionDummy = 0;
+    if (bytes == 0 || (empty_selection && finite_width == 0)) {
         src_buf = &kEmptySelectionDummy;
     } else {
         if (!ensure_pinned(ctx, bytes)) {
@@ -416,7 +452,12 @@ static ffi::Future WriteDispatchImpl(
                 std::string("phdf5 write: " LRX_GPU_API "MemcpyAsync D2H failed: ") +
                 lrx::gpu::error_string(ce));
         }
-        (void)lrx::gpu::event_record(ctx->d2h_event, ctx->stream);
+        lrx::gpu::Error re = lrx::gpu::event_record(ctx->d2h_event, ctx->stream);
+        if (re != lrx::gpu::kSuccess) {
+            return fail(ffi::ErrorCode::kInternal,
+                std::string("phdf5 write: " LRX_GPU_API "EventRecord(d2h_event) failed: ") +
+                lrx::gpu::error_string(re));
+        }
     }
 #endif
 

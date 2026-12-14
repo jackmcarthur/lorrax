@@ -109,10 +109,26 @@ static ffi::Error ensure_aligned_pool(size_t need, char** out) {
     return ffi::Error::Success();
 }
 
-using WorkKey = std::tuple<int, int, int, int>;  // (ictxt, is_complex, n, g)
+using WorkKey = std::tuple<const void*, int, int, int, int>;  // (ctx, ictxt, is_complex, n, g)
+static std::mutex& work_cache_mu() {
+    static std::mutex mu;
+    return mu;
+}
 static std::map<WorkKey, WorkSizes>& work_cache() {
     static std::map<WorkKey, WorkSizes> cache;
     return cache;
+}
+static void purge_work_cache_for(lorrax_ffi::mesh::MeshCtx* ctx) {
+    if (ctx == nullptr) return;
+    std::lock_guard<std::mutex> lk(work_cache_mu());
+    auto& cache = work_cache();
+    for (auto it = cache.begin(); it != cache.end(); ) {
+        if (std::get<0>(it->first) == static_cast<const void*>(ctx)) {
+            it = cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 // One templated seam over the two ABIs.  pdsyevd has NO RWORK argument,
@@ -148,55 +164,129 @@ template <typename T>
 static ffi::Error EighImpl(
     int64_t nq, int64_t n, int64_t g,
     MeshCtx* ctx,
-    const T* A_in, double* W_out, T* Z_out)
+    const T* A_in, int64_t A_elems,
+    double* W_out, int64_t W_elems,
+    T* Z_out, int64_t Z_elems)
 {
-    const int p = ctx->p;
-    const int q = ctx->q;
-    const int ictxt = lorrax_ffi::scalapack::blacs_ctxt_for(ctx);
-
-    int nprow = 0, npcol = 0, myrow = 0, mycol = 0;
-    Cblacs_gridinfo(ictxt, &nprow, &npcol, &myrow, &mycol);
-    if (nprow != p || npcol != q) {
-        std::ostringstream os;
-        os << "scalapack.eigh: BLACS grid " << nprow << "x" << npcol
-           << " != ctx grid " << p << "x" << q;
-        return ffi::Error(ffi::ErrorCode::kInternal, os.str());
-    }
-
     constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+    if (ctx->p <= 0 || ctx->q <= 0 || ctx->comm == MPI_COMM_NULL) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "scalapack.eigh: invalid mesh context (p/q/comm)");
+    }
+    if (nq < 0) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "scalapack.eigh: nq must be >= 0");
+    }
     if (n < 1 || n > kMaxInt || g < 1 || g > kMaxInt) {
         std::ostringstream os;
         os << "GATE scalapack_eigh_int32_overflow: got n=" << n << ", g=" << g
            << "; want 1 <= n, g <= " << kMaxInt << " (LP64 Fortran int32 ABI)";
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
+    if (nq == 0) return ffi::Error::Success();
+
+    static std::once_flag work_cleanup_reg;
+    std::call_once(work_cleanup_reg, [] {
+        lorrax_ffi::mesh::register_mesh_cleanup_hook(&purge_work_cache_for);
+    });
+
+    const int p = ctx->p;
+    const int q = ctx->q;
+    const int ictxt = lorrax_ffi::scalapack::blacs_ctxt_for(ctx);
+
+    int nprow = 0, npcol = 0, myrow = 0, mycol = 0;
+    Cblacs_gridinfo(ictxt, &nprow, &npcol, &myrow, &mycol);
+
+    int local_setup_code = 0;
+    ffi::Error local_setup_err = ffi::Error::Success();
     const int i_n = static_cast<int>(n);
     const int i_g = static_cast<int>(g);
     const int izero = 0;
+    int np = 0, nq_lc = 0, lld = 1;
+    int64_t slice = 0, need_A = 0, need_W = 0;
+    int desc[9] = {};
+    int info = 0;
 
-    const int np    = numroc_(&i_n, &i_g, &myrow, &izero, &nprow);
-    const int nq_lc = numroc_(&i_n, &i_g, &mycol, &izero, &npcol);
-    const int lld   = std::max(np, 1);
-    const int64_t slice = static_cast<int64_t>(lld) * nq_lc;
-
-    int desc[9], info = 0;
-    descinit_(desc, &i_n, &i_n, &i_g, &i_g, &izero, &izero, &ictxt,
-              &lld, &info);
-    if (info != 0) {
+    if (nprow != p || npcol != q) {
         std::ostringstream os;
-        os << "scalapack.eigh: descinit info=" << info;
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+        os << "scalapack.eigh: BLACS grid " << nprow << "x" << npcol
+           << " != ctx grid " << p << "x" << q;
+        local_setup_code = 1;
+        local_setup_err = ffi::Error(ffi::ErrorCode::kInternal, os.str());
+    } else {
+        np    = numroc_(&i_n, &i_g, &myrow, &izero, &nprow);
+        nq_lc = numroc_(&i_n, &i_g, &mycol, &izero, &npcol);
+        lld   = std::max(np, 1);
+        slice = static_cast<int64_t>(np) * static_cast<int64_t>(nq_lc);
+        if (!lorrax_ffi::scalapack::checked_mul_i64(nq, slice, &need_A) ||
+            !lorrax_ffi::scalapack::checked_mul_i64(nq, n, &need_W)) {
+            local_setup_code = -1;
+            local_setup_err = ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                                         "scalapack.eigh: buffer element count overflow");
+        } else if (A_elems < need_A || Z_elems < need_A || W_elems < need_W) {
+            std::ostringstream os;
+            os << "scalapack.eigh: buffer element_count too small (got A=" << A_elems
+               << " Z=" << Z_elems << " W=" << W_elems << ", need A/Z>=" << need_A
+               << " W>=" << need_W << ")";
+            local_setup_code = -2;
+            local_setup_err = ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+        } else {
+            descinit_(desc, &i_n, &i_n, &i_g, &i_g, &izero, &izero, &ictxt,
+                      &lld, &info);
+            if (info != 0) {
+                std::ostringstream os;
+                os << "scalapack.eigh: descinit info=" << info;
+                local_setup_code = info < 0 ? info : -3;
+                local_setup_err = ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+            }
+        }
+    }
+    if (auto ag = lorrax_ffi::scalapack::agree_mpi_error(ctx->comm, local_setup_code);
+        ag.any()) {
+        if (local_setup_err.failure()) return local_setup_err;
+        return ffi::Error(ag.neg_abs ? ffi::ErrorCode::kInvalidArgument
+                                     : ffi::ErrorCode::kInternal,
+                          "scalapack.eigh: peer rank failed descriptor/buffer setup");
     }
 
-    // ---- workspace: cached per (ictxt, dtype, n, g), floored by netlib ----
-    const size_t a_bytes = static_cast<size_t>(slice ? slice : 1) * sizeof(T);
-    const WorkKey wkey{ictxt, std::is_same_v<T, double> ? 0 : 1, i_n, i_g};
+    // ---- workspace: cached per (ctx, ictxt, dtype, n, g), floored by netlib ----
+    if (slice > 0 &&
+        static_cast<size_t>(slice) > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        // Collective agreement below handles any single-rank overflow cleanly.
+    }
+    const size_t a_bytes = (slice > 0 && static_cast<size_t>(slice) <= std::numeric_limits<size_t>::max() / sizeof(T))
+                               ? static_cast<size_t>(slice) * sizeof(T)
+                               : sizeof(T);
+    const WorkKey wkey{static_cast<const void*>(ctx), ictxt,
+                       std::is_same_v<T, double> ? 0 : 1, i_n, i_g};
     WorkSizes ws;
-    if (auto it = work_cache().find(wkey); it != work_cache().end()) {
-        ws = it->second;
-    } else {
+    bool have_cached = false;
+    {
+        std::lock_guard<std::mutex> lk(work_cache_mu());
+        if (auto it = work_cache().find(wkey); it != work_cache().end()) {
+            ws = it->second;
+            have_cached = true;
+        }
+    }
+    if (!have_cached) {
         char* query_buf = nullptr;
-        if (auto e = ensure_aligned_pool(a_bytes, &query_buf); !e.success()) return e;
+        ffi::Error local_qprep_err = ffi::Error::Success();
+        int local_qprep_code = 0;
+        if (slice > 0 &&
+            static_cast<size_t>(slice) > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            local_qprep_code = 1;
+            local_qprep_err = ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                                         "scalapack.eigh: local block byte size overflow");
+        } else {
+            local_qprep_err = ensure_aligned_pool(a_bytes, &query_buf);
+            if (!local_qprep_err.success()) local_qprep_code = 1;
+        }
+        if (auto ag = lorrax_ffi::scalapack::agree_mpi_error(ctx->comm, local_qprep_code);
+            ag.any()) {
+            if (local_qprep_err.failure()) return local_qprep_err;
+            return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                              "scalapack.eigh: peer rank failed query buffer allocation");
+        }
         T* A_query = reinterpret_cast<T*>(query_buf);
         // NP0/MQ0/NQ0 are the "worst rank" local extents the reference
         // formulas are written against (row/col origin 0).  Compute every
@@ -217,33 +307,11 @@ static ffi::Error EighImpl(
             lrwork64 = 1LL + 9LL * n + 3LL * np0 * mq0;
         }
 
-        // The eigenvector BACK-TRANSFORM (pXunmtr/pXormtr) is a separate
-        // requirement that pXheevd's published LWORK formula does NOT
-        // always cover, and neither does MKL's query.  MEASURED: real
-        // symmetric n=32 on a 1x1 grid -> PDSYEVD asks for 2305 doubles,
-        // PDORMTR needs 3072, and the run comes back INFO=0 with correct
-        // EIGENVALUES and a silently garbage Z (the only visible sign is a
-        // `PDORMTR parameter number 16 had an illegal value` line on
-        // stderr from PXERBLA).  Complex escaped it only because
-        // pzheevd's formula happens to be larger.  Floor both with
-        // pXunmtr's own SIDE='L' bound.
-        // pXunmtr/pXormtr does not get all of WORK: pXheevd carves TAU, D,
-        // E, D2, E2 (5 vectors of length N) off the front and hands it the
-        // TAIL, so the floor has to cover the bound PLUS those offsets.
-        // 8N is that, with slack for vendor variation — an O(N) cushion on
-        // an O(N²/P) buffer.
         const int64_t unmtr =
             std::max<int64_t>(g * (g - 1) / 2, (np0 + mq0) * g) + g * g;
         lwork64 = std::max<int64_t>(lwork64, unmtr + 8LL * n);
 
-        // Vendor query (LWORK = -1): every pXheevd writes the required
-        // lengths into WORK(1)/RWORK(1)/IWORK(1) and returns.
-        //
-        // The query is MANDATORY on MKL, not a refinement: MKL's pzheevd
-        // returns an LWORK far above the netlib LWMIN on multi-rank grids
-        // (measured 368x at N=20000 on a 2x2 grid) and REJECTS the netlib
-        // minimum with INFO = -16.  So a failed query is fatal here — the
-        // formulas above are only a floor, never a substitute.
+        // Vendor query (LWORK = -1): mandatory on MKL (rejects LWMIN with info=-16).
         T      wq{};
         double rq = 0.0;
         int    iq = 0;
@@ -252,38 +320,54 @@ static ffi::Error EighImpl(
         call_evd<T>(&i_n, A_query, desc, W_out,
                     Z_out, desc, &wq, &minus1, &rq, &minus1, &iq, &minus1,
                     &info);
+        int local_q_code = 0;
+        ffi::Error local_q_err = ffi::Error::Success();
         if (info != 0) {
             std::ostringstream os;
             os << "scalapack.eigh: pXheevd workspace query failed, info="
                << info << " (the query is mandatory — MKL rejects the "
                           "reference LWMIN with info=-16)";
-            return ffi::Error(ffi::ErrorCode::kInternal, os.str());
+            local_q_code = info;
+            local_q_err = ffi::Error(ffi::ErrorCode::kInternal, os.str());
+        } else {
+            const double wqd = work_query_value<T>(wq);
+            const double kMaxIntD = static_cast<double>(kMaxInt);
+            if (!std::isfinite(wqd) || wqd < 0.0 || wqd > kMaxIntD ||
+                !std::isfinite(rq)  || rq  < 0.0 || rq  > kMaxIntD) {
+                std::ostringstream os;
+                os << "GATE scalapack_eigh_int32_overflow: pXheevd workspace query exceeds LP64 int32 ("
+                   << kMaxInt << "): n=" << n << " g=" << g << " grid=" << nprow << "x" << npcol
+                   << " wq=" << wqd << " rq=" << rq << " iq=" << iq;
+                local_q_code = 1;
+                local_q_err = ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+            } else {
+                lwork64  = std::max<int64_t>(lwork64,  static_cast<int64_t>(std::ceil(wqd)));
+                lrwork64 = std::max<int64_t>(lrwork64, static_cast<int64_t>(std::ceil(rq)));
+                liwork64 = std::max<int64_t>(liwork64, static_cast<int64_t>(iq));
+                if (lwork64 > kMaxInt || lrwork64 > kMaxInt || liwork64 > kMaxInt) {
+                    std::ostringstream os;
+                    os << "GATE scalapack_eigh_int32_overflow: pXheevd workspace exceeds LP64 int32 ("
+                       << kMaxInt << "): n=" << n << " g=" << g << " grid=" << nprow << "x" << npcol
+                       << " lwork=" << lwork64 << " lrwork=" << lrwork64 << " liwork=" << liwork64
+                       << "; increase the processor grid so local workspace fits int32.";
+                    local_q_code = 2;
+                    local_q_err = ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+                }
+            }
         }
-        const double wqd = work_query_value<T>(wq);
-        const double kMaxIntD = static_cast<double>(kMaxInt);
-        if (!std::isfinite(wqd) || wqd < 0.0 || wqd > kMaxIntD ||
-            !std::isfinite(rq)  || rq  < 0.0 || rq  > kMaxIntD) {
-            std::ostringstream os;
-            os << "GATE scalapack_eigh_int32_overflow: pXheevd workspace query exceeds LP64 int32 ("
-               << kMaxInt << "): n=" << n << " g=" << g << " grid=" << nprow << "x" << npcol
-               << " wq=" << wqd << " rq=" << rq << " iq=" << iq;
-            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
-        }
-        lwork64  = std::max<int64_t>(lwork64,  static_cast<int64_t>(std::ceil(wqd)));
-        lrwork64 = std::max<int64_t>(lrwork64, static_cast<int64_t>(std::ceil(rq)));
-        liwork64 = std::max<int64_t>(liwork64, static_cast<int64_t>(iq));
-        if (lwork64 > kMaxInt || lrwork64 > kMaxInt || liwork64 > kMaxInt) {
-            std::ostringstream os;
-            os << "GATE scalapack_eigh_int32_overflow: pXheevd workspace exceeds LP64 int32 ("
-               << kMaxInt << "): n=" << n << " g=" << g << " grid=" << nprow << "x" << npcol
-               << " lwork=" << lwork64 << " lrwork=" << lrwork64 << " liwork=" << liwork64
-               << "; increase the processor grid so local workspace fits int32.";
-            return ffi::Error(ffi::ErrorCode::kResourceExhausted, os.str());
+        if (auto ag = lorrax_ffi::scalapack::agree_mpi_error(ctx->comm, local_q_code);
+            ag.any()) {
+            if (local_q_err.failure()) return local_q_err;
+            return ffi::Error(ffi::ErrorCode::kInternal,
+                              "scalapack.eigh: peer rank failed pXheevd workspace query");
         }
         ws.lwork  = static_cast<int>(std::max<int64_t>(lwork64, 1));
         ws.lrwork = static_cast<int>(std::max<int64_t>(lrwork64, 1));
         ws.liwork = static_cast<int>(std::max<int64_t>(liwork64, 1));
-        work_cache().emplace(wkey, ws);
+        {
+            std::lock_guard<std::mutex> lk(work_cache_mu());
+            work_cache().emplace(wkey, ws);
+        }
 
         // Workspace can dwarf the local matrix block on a small grid, and
         // it is invisible to the JAX-side memory planner (it is malloc'd
@@ -311,15 +395,26 @@ static ffi::Error EighImpl(
     const size_t rw_span  = align64(rw_bytes);
     const size_t iw_span  = align64(iw_bytes);
     constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
-    if (a_span < a_bytes || w_span < w_bytes || rw_span < rw_bytes || iw_span < iw_bytes ||
+    char* pool_base = nullptr;
+    ffi::Error local_pool_err = ffi::Error::Success();
+    int local_pool_code = 0;
+    if ((slice > 0 && static_cast<size_t>(slice) > kMaxSz / sizeof(T)) ||
+        a_span < a_bytes || w_span < w_bytes || rw_span < rw_bytes || iw_span < iw_bytes ||
         a_span > kMaxSz - w_span || a_span + w_span > kMaxSz - rw_span ||
         a_span + w_span + rw_span > kMaxSz - iw_span) {
-        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
-                          "scalapack.eigh: pooled host workspace byte span overflow");
+        local_pool_code = 1;
+        local_pool_err = ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                                    "scalapack.eigh: pooled host workspace byte span overflow");
+    } else {
+        local_pool_err = ensure_aligned_pool(a_span + w_span + rw_span + iw_span, &pool_base);
+        if (!local_pool_err.success()) local_pool_code = 2;
     }
-    char* pool_base = nullptr;
-    if (auto e = ensure_aligned_pool(a_span + w_span + rw_span + iw_span, &pool_base); !e.success())
-        return e;
+    if (auto ag = lorrax_ffi::scalapack::agree_mpi_error(ctx->comm, local_pool_code);
+        ag.any()) {
+        if (local_pool_err.failure()) return local_pool_err;
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "scalapack.eigh: peer rank failed host workspace allocation");
+    }
     T*      A_scratch = reinterpret_cast<T*>(pool_base);
     T*      work      = reinterpret_cast<T*>(pool_base + a_span);
     double* rwork     = reinterpret_cast<double*>(pool_base + a_span + w_span);
@@ -327,7 +422,7 @@ static ffi::Error EighImpl(
 
     for (int64_t iq = 0; iq < nq; ++iq) {
         // pXheevd destroys A; stage the (read-only) XLA input.
-        if (slice) {
+        if (slice > 0) {
             std::memcpy(A_scratch, A_in + iq * slice,
                         static_cast<size_t>(slice) * sizeof(T));
         }
@@ -337,15 +432,24 @@ static ffi::Error EighImpl(
                     work, &ws.lwork,
                     rwork, &ws.lrwork,
                     iwork, &ws.liwork, &info);
-        if (info != 0) {
+        if (auto ag = lorrax_ffi::scalapack::agree_mpi_error(ctx->comm, info);
+            ag.any()) {
+            if (info != 0) {
+                std::ostringstream os;
+                os << "scalapack pXheevd (q=" << iq << ") info=" << info
+                   << (info > 0
+                       ? " (the algorithm failed to converge / the eigenvector"
+                         " back-transform failed on that block)"
+                       : " (bad argument)");
+                return ffi::Error(info > 0 ? ffi::ErrorCode::kInternal
+                                           : ffi::ErrorCode::kInvalidArgument,
+                                  os.str());
+            }
             std::ostringstream os;
-            os << "scalapack pXheevd (q=" << iq << ") info=" << info
-               << (info > 0
-                   ? " (the algorithm failed to converge / the eigenvector"
-                     " back-transform failed on that block)"
-                   : " (bad argument)");
-            return ffi::Error(info > 0 ? ffi::ErrorCode::kInternal
-                                       : ffi::ErrorCode::kInvalidArgument,
+            os << "scalapack pXheevd (q=" << iq << "): peer rank failed (max_pos="
+               << ag.pos << ", max_neg=-" << ag.neg_abs << ")";
+            return ffi::Error(ag.neg_abs && !ag.pos ? ffi::ErrorCode::kInvalidArgument
+                                                    : ffi::ErrorCode::kInternal,
                               os.str());
         }
     }
@@ -399,15 +503,21 @@ static ffi::Error EighDispatch(
             return EighImpl<double>(
                 nq, n, g, ctx,
                 static_cast<const double*>(A.untyped_data()),
+                static_cast<int64_t>(A.element_count()),
                 static_cast<double*>(W_out->untyped_data()),
-                static_cast<double*>(Z_out->untyped_data()));
+                static_cast<int64_t>(W_out->element_count()),
+                static_cast<double*>(Z_out->untyped_data()),
+                static_cast<int64_t>(Z_out->element_count()));
         case ffi::DataType::C128:
             using C128 = std::complex<double>;
             return EighImpl<C128>(
                 nq, n, g, ctx,
                 static_cast<const C128*>(A.untyped_data()),
+                static_cast<int64_t>(A.element_count()),
                 static_cast<double*>(W_out->untyped_data()),
-                static_cast<C128*>(Z_out->untyped_data()));
+                static_cast<int64_t>(W_out->element_count()),
+                static_cast<C128*>(Z_out->untyped_data()),
+                static_cast<int64_t>(Z_out->element_count()));
         default: {
             std::ostringstream os;
             os << "scalapack.eigh: unsupported dtype " << (int)dtype

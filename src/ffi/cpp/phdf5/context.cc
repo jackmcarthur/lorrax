@@ -943,6 +943,21 @@ void close_ctx(PhdfCtx* ctx, int64_t* timing_out)
     }
 
     if (ctx->file_id >= 0) closed_ok(H5Fclose(ctx->file_id), "H5Fclose");
+#if LRX_LEG_DEVICE
+    // Drain any in-flight async H2D/D2H transfers on ctx->stream (e.g. from a
+    // synchronous ReadSlabsImpl using ctx->read_buf) BEFORE destroying GPU
+    // events/stream or freeing host pinned staging buffers.
+    if (ctx->stream) {
+        const lrx::gpu::Error st = lrx::gpu::stream_synchronize(ctx->stream);
+        if (st != lrx::gpu::kSuccess) {
+            std::fprintf(stderr,
+                "[phdf5 ERROR rank=%d] " LRX_GPU_API "StreamSynchronize(close_ctx) "
+                "failed while closing '%s': %s\n",
+                ctx->rank, ctx->path.c_str(), lrx::gpu::error_string(st));
+            std::fflush(stderr);
+        }
+    }
+#endif
     release_plists_and_gpu(ctx);
 
     staging_free(ctx->pinned_buf);

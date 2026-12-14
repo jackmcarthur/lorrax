@@ -59,11 +59,13 @@
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -155,6 +157,7 @@ static void* take_free_locked(Pool* P, std::size_t want) {
 
 static int pool_alloc(void** out, std::size_t bytes, void* vp) {
     auto* P = static_cast<Pool*>(vp);
+    if (bytes > std::numeric_limits<std::size_t>::max() - (kAlign - 1)) return 0;
     std::size_t want = (bytes + kAlign - 1) / kAlign * kAlign;
     if (want == 0) want = kAlign;
     std::lock_guard<std::mutex> lk(P->mu);
@@ -267,6 +270,11 @@ static int rb_registry(std::vector<rocblas_handle>* hs, std::vector<int>* kinds)
 static bool rb_detach(rocblas_handle h) {
     return rocblas_set_workspace(h, nullptr, 0) == rocblas_status_success;
 }
+// Lock order: ALWAYS g_call_mu -> g_mu.
+// g_call_mu serializes ELPA solves against each other (protecting the process-global
+// lorrax_elpa_set_device_allocator hook, lorrax_elpa_gpu_status counters, and Handle* H)
+// and against purge_elpa_for_ctx so a cached Handle* is never destroyed mid-solve.
+static std::mutex g_call_mu;
 static std::mutex g_mu;
 static std::map<std::tuple<const void*, int64_t, int64_t, bool>, Handle> g_handles;
 static std::map<rocblas_handle, bool> g_rb_owned;   // every rocBLAS handle some Handle owns
@@ -284,7 +292,7 @@ static void purge_elpa_for_ctx(lorrax_ffi::mesh::MeshCtx* ctx) {
     int finalized = 0;
     if (fn_finalized) (void)fn_finalized(&finalized);
 
-    std::lock_guard<std::mutex> lk(g_mu);
+    std::scoped_lock lk(g_call_mu, g_mu);
     for (auto it = g_handles.begin(); it != g_handles.end(); ) {
         if (std::get<0>(it->first) == static_cast<const void*>(ctx)) {
             for (rocblas_handle rh : it->second.rb) {
@@ -366,13 +374,13 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
     }
     const int p = ctx->p, q = ctx->q;
     const int local = static_cast<int>(n / p);
+    int dev = 0;
+    if (lrx::gpu::get_device(&dev) != lrx::gpu::kSuccess)
+        return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: get_device failed");
     int err = ELPA_OK;
     elpa_t h = elpa_allocate(&err);
     if (h == nullptr || err != ELPA_OK)
         return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: elpa_allocate failed");
-    int dev = 0;
-    if (lrx::gpu::get_device(&dev) != lrx::gpu::kSuccess)
-        return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: get_device failed");
     std::string e;
     const std::pair<const char*, int> pre[] = {
         {"na", (int) n}, {"nev", (int) n}, {"local_nrows", local}, {"local_ncols", local},
@@ -402,15 +410,20 @@ static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t 
     }
     rb_registry(&after, &ka);
     Handle H{h, c->second, {}, {}};
+    bool detach_ok = true;
     for (std::size_t i = 0; i < after.size(); ++i) {
         if (g_rb_owned.count(after[i])) continue;      // another object's
         H.rb.push_back(after[i]);
         H.rb_kind.push_back(ka[i]);
-        g_rb_owned[after[i]] = true;
-        if (!rb_detach(after[i]))
-            return ffi::Error(ffi::ErrorCode::kInternal,
-                              "elpa.eigh: rocblas_set_workspace(h, nullptr, 0) failed at setup");
+        if (!rb_detach(after[i])) detach_ok = false;
     }
+    if (!detach_ok) {
+        int e2 = 0;
+        elpa_deallocate(h, &e2);
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          "elpa.eigh: rocblas_set_workspace(h, nullptr, 0) failed at setup");
+    }
+    for (rocblas_handle rh : H.rb) g_rb_owned[rh] = true;
     auto& slot = g_handles[key];
     slot = std::move(H);
     *out = &slot;
@@ -429,13 +442,38 @@ static bool rb_layout(const Handle& H, std::size_t back, std::size_t stedc, std:
         std::size_t b = other;
         if (H.rb_kind[i] == 0 && !blas0) { b = back; blas0 = true; }
         else if (H.rb_kind[i] == 1 && !solver0) { b = stedc; solver0 = true; }
+        if (b > std::numeric_limits<std::size_t>::max() - (kAlign - 1)) {
+            *need = std::numeric_limits<std::size_t>::max();
+            return false;
+        }
         b = (b + kAlign - 1) / kAlign * kAlign;
+        if (b > std::numeric_limits<std::size_t>::max() - at) {
+            *need = std::numeric_limits<std::size_t>::max();
+            return false;
+        }
         off->push_back(at);
         len->push_back(b);
         at += b;
     }
     *need = at;
     return at <= room;
+}
+
+static bool checked_mul_size(std::size_t a, std::size_t b, std::size_t* out) {
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return true;
+    }
+    if (a > std::numeric_limits<std::size_t>::max() / b) return false;
+    *out = a * b;
+    return true;
+}
+
+static bool agree_any_error(MPI_Comm comm, bool local_fail, int* mpi_rc_out = nullptr) {
+    int flag = local_fail ? 1 : 0;
+    const int rc = MPI_Allreduce(MPI_IN_PLACE, &flag, 1, MPI_INT, MPI_LOR, comm);
+    if (mpi_rc_out) *mpi_rc_out = rc;
+    return rc != MPI_SUCCESS || flag != 0;
 }
 
 struct WsAttrs {
@@ -445,66 +483,128 @@ struct WsAttrs {
 template <typename T>
 static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs,
                            lrx::gpu::Stream stream, lorrax_ffi::mesh::MeshCtx* ctx,
-                           const T* d_A, T* d_Aio, double* d_W, T* d_Q,
+                           const T* d_A, std::size_t a_count,
+                           T* d_Aio, std::size_t aio_count,
+                           double* d_W, std::size_t w_count,
+                           T* d_Q, std::size_t q_count,
                            void* d_ws, std::size_t ws_bytes, WsAttrs wa) {
     constexpr bool cplx = !std::is_same_v<T, double>;
     const int p = ctx->p;
-    if (nq < 0 || n <= 0)
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "elpa.eigh: nq must be >= 0 and n > 0");
-    if (p <= 0 || ctx->q != p)
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "elpa.eigh: needs a square mesh");
-    if (const std::string f = forced_option(); !f.empty())
+    if (nq < 0 || n <= 0 || n > INT_MAX)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
-                          "elpa.eigh: refusing ELPA_FORCE_ environment override '" + f +
-                          "' (it overrides the handler's pinned one-stage GPU settings); unset it");
-    if (n % p || (n / p) % nb || nb < 1 || (nb & (nb - 1)))
+                          "elpa.eigh: nq must be >= 0 and n in [1, INT_MAX]");
+    if (p <= 0 || ctx->q != p || ctx->comm == MPI_COMM_NULL)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "elpa.eigh: needs a valid square mesh");
+    // Check nb < 1 BEFORE (n / p) % nb to avoid integer division by zero (SIGFPE).
+    if (nb < 1 || nb > INT_MAX || (nb & (nb - 1)) != 0 || (n % p) != 0 || ((n / p) % nb) != 0)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
-                          "elpa.eigh: nb must be a power of two dividing N/p "
+                          "elpa.eigh: nb must be a power of two in [1, INT_MAX] dividing N/p "
                           "(ELPA's GPU kernels; otherwise it silently runs them on the host)");
     const int64_t local = n / p;
-    const std::size_t a_elems = static_cast<std::size_t>(local) * static_cast<std::size_t>(local);
-    const std::size_t abytes = a_elems * sizeof(T);
+    std::size_t a_elems = 0, abytes = 0, need_a = 0, need_w = 0, total_abytes = 0;
+    if (!checked_mul_size(static_cast<std::size_t>(local), static_cast<std::size_t>(local), &a_elems) ||
+        !checked_mul_size(a_elems, sizeof(T), &abytes) ||
+        !checked_mul_size(static_cast<std::size_t>(nq), a_elems, &need_a) ||
+        !checked_mul_size(static_cast<std::size_t>(nq), static_cast<std::size_t>(n), &need_w) ||
+        !checked_mul_size(static_cast<std::size_t>(nq), abytes, &total_abytes)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, "elpa.eigh: matrix/buffer extent overflow");
+    }
+    if (a_count != need_a || q_count != need_a || aio_count != need_a || w_count != need_w) {
+        std::ostringstream os;
+        os << "elpa.eigh: buffer element_count mismatch (got A=" << a_count
+           << " Q=" << q_count << " A_io=" << aio_count << " W=" << w_count
+           << ", expected A/Q/A_io=" << need_a << " W=" << need_w << ")";
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
+    }
+    if (nq > 0 && static_cast<const void*>(d_Aio) == static_cast<const void*>(d_Q))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "elpa.eigh: A_io must not alias Q_out");
     if (wa.pool > ws_bytes)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "elpa.eigh: workspace smaller than its pool_bytes attribute");
     if (nq == 0) return ffi::Error::Success();
-    auto ce = lrx::gpu::stream_synchronize(stream);
-    if (ce != lrx::gpu::kSuccess)
+
+    // Serialize the full ELPA call (global allocator hook, Handle* H, rocBLAS attachments).
+    std::lock_guard<std::mutex> call_lk(g_call_mu);
+
+    // Agree on rank-local preflight checks before entering collective get_handle().
+    ffi::Error pre_err = ffi::Error::Success();
+    if (const std::string f = forced_option(); !f.empty()) {
+        pre_err = ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                             "elpa.eigh: refusing ELPA_FORCE_ environment override '" + f +
+                             "' (it overrides the handler's pinned one-stage GPU settings); unset it");
+    }
+    if (!pre_err.failure()) {
+        auto ce = lrx::gpu::stream_synchronize(stream);
+        if (ce != lrx::gpu::kSuccess) {
+            pre_err = ffi::Error(ffi::ErrorCode::kInternal,
+                                 std::string("elpa.eigh: StreamSynchronize(xla) failed: ") +
+                                 lrx::gpu::error_string(ce));
+        }
+    }
+    if (agree_any_error(ctx->comm, pre_err.failure())) {
+        if (pre_err.failure()) return pre_err;
         return ffi::Error(ffi::ErrorCode::kInternal,
-                          std::string("elpa.eigh: StreamSynchronize(xla) failed: ") +
-                          lrx::gpu::error_string(ce));
+                          "elpa.eigh: peer rank failed pre-handle check (env/stream sync)");
+    }
+
     Handle* H = nullptr;
-    if (auto e = get_handle(ctx, n, nb, cplx, &H); e.failure()) return e;
+    ffi::Error handle_err = get_handle(ctx, n, nb, cplx, &H);
+    if (agree_any_error(ctx->comm, handle_err.failure())) {
+        if (handle_err.failure()) return handle_err;
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          "elpa.eigh: peer rank failed handle initialization");
+    }
     elpa_t h = H->h;
 
     // ELPA destroys its input: A_io is A's buffer (input_output_aliases); copy only if XLA
     // did not alias them (no extra memory: A_io is a separate output then).
+    ffi::Error setup_err = ffi::Error::Success();
+    bool rb_attached = false;
     if (static_cast<const void*>(d_Aio) != static_cast<const void*>(d_A)) {
-        ce = lrx::gpu::memcpy_async(d_Aio, d_A, static_cast<std::size_t>(nq) * abytes,
-                                    lrx::gpu::kDeviceToDevice, stream);
+        auto ce = lrx::gpu::memcpy_async(d_Aio, d_A, total_abytes,
+                                         lrx::gpu::kDeviceToDevice, stream);
         if (ce == lrx::gpu::kSuccess) ce = lrx::gpu::stream_synchronize(stream);
-        if (ce != lrx::gpu::kSuccess)
-            return ffi::Error(ffi::ErrorCode::kInternal,
-                              std::string("elpa.eigh: A copy failed: ") + lrx::gpu::error_string(ce));
+        if (ce != lrx::gpu::kSuccess) {
+            setup_err = ffi::Error(ffi::ErrorCode::kInternal,
+                                   std::string("elpa.eigh: A copy failed: ") + lrx::gpu::error_string(ce));
+        }
     }
 
     // rocBLAS: every handle of this object gets its region of the workspace's tail once per batch.
     std::vector<std::size_t> roff, rlen;
     std::size_t rneed = 0;
-    if (!rb_layout(*H, wa.back, wa.stedc, wa.other, ws_bytes - wa.pool, &roff, &rlen, &rneed))
-        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
-                          "elpa.eigh: ELPA created " + std::to_string(H->rb.size()) +
-                          " rocBLAS handles needing " + std::to_string(rneed) +
-                          " workspace bytes; the workspace's rocBLAS tail holds " +
-                          std::to_string(ws_bytes - wa.pool) +
-                          " (distrib_la._elpa.rocblas_bytes counts 2 * elpa_threads() + 1 handles; "
-                          "check OMP_NUM_THREADS)");
-    char* rb_base = static_cast<char*>(d_ws) + wa.pool;
-    for (std::size_t i = 0; i < H->rb.size(); ++i)
-        if (rocblas_set_workspace(H->rb[i], rb_base + roff[i], rlen[i]) != rocblas_status_success) {
-            for (auto rh : H->rb) rb_detach(rh);
-            return ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: rocblas_set_workspace failed");
+    if (!setup_err.failure()) {
+        if (!rb_layout(*H, wa.back, wa.stedc, wa.other, ws_bytes - wa.pool, &roff, &rlen, &rneed)) {
+            setup_err = ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                                   "elpa.eigh: ELPA created " + std::to_string(H->rb.size()) +
+                                   " rocBLAS handles needing " + std::to_string(rneed) +
+                                   " workspace bytes; the workspace's rocBLAS tail holds " +
+                                   std::to_string(ws_bytes - wa.pool) +
+                                   " (distrib_la._elpa.rocblas_bytes counts 2 * elpa_threads() + 1 handles; "
+                                   "check OMP_NUM_THREADS)");
         }
+    }
+    if (!setup_err.failure()) {
+        char* rb_base = static_cast<char*>(d_ws) + wa.pool;
+        for (std::size_t i = 0; i < H->rb.size(); ++i) {
+            if (rocblas_set_workspace(H->rb[i], rb_base + roff[i], rlen[i]) != rocblas_status_success) {
+                for (auto rh : H->rb) (void)rb_detach(rh);
+                setup_err = ffi::Error(ffi::ErrorCode::kInternal, "elpa.eigh: rocblas_set_workspace failed");
+                break;
+            }
+        }
+        rb_attached = !setup_err.failure();
+    }
+    if (agree_any_error(H->comm, setup_err.failure())) {
+        if (rb_attached) {
+            for (auto rh : H->rb) (void)rb_detach(rh);
+        }
+        if (setup_err.failure()) return setup_err;
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          "elpa.eigh: peer rank failed pre-solve copy/rocBLAS workspace setup");
+    }
+
     std::vector<rocblas_handle> reg_before;
     std::vector<int> kind_before;
     rb_registry(&reg_before, &kind_before);
@@ -517,6 +617,7 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
     int err = ELPA_OK;
     int fail_any = 0;
     int64_t fail_q = -1;
+    lrx::gpu::Error ce = lrx::gpu::kSuccess;
     {
         PoolScope scope(&pool);
         for (int64_t q = 0; q < nq; ++q) {
@@ -530,15 +631,8 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
                 if (compute_evecs) elpa_eigenvectors_double(h, A_q, W_q, Q_q, &err);
                 else               elpa_eigenvalues_double(h, A_q, W_q, &err);
             }
-            if (nq > 1 && q + 1 < nq) {
-                int fail = (err != ELPA_OK);
-                MPI_Allreduce(MPI_IN_PLACE, &fail, 1, MPI_INT, MPI_LOR, H->comm);
-                if (fail) {
-                    fail_any = 1;
-                    fail_q = q;
-                    break;
-                }
-            } else if (err != ELPA_OK) {
+            // Agree across ranks on EVERY slice (including nq == 1 and final slice).
+            if (agree_any_error(H->comm, err != ELPA_OK)) {
                 fail_any = 1;
                 fail_q = q;
                 break;
@@ -555,7 +649,10 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
     // detached (freed) here, counted, and owned by this object from the next call.
     std::size_t rb_unattached_bytes = 0;
     int rb_new = 0;
-    for (auto rh : H->rb) rb_detach(rh);
+    bool detach_failed = false;
+    for (auto rh : H->rb) {
+        if (!rb_detach(rh)) detach_failed = true;
+    }
     {
         std::vector<rocblas_handle> reg_after;
         std::vector<int> kind_after;
@@ -570,15 +667,36 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
             H->rb.push_back(reg_after[i]);
             H->rb_kind.push_back(kind_after[i]);
             g_rb_owned[reg_after[i]] = true;
-            rb_detach(reg_after[i]);
+            if (!rb_detach(reg_after[i])) detach_failed = true;
         }
     }
+    // Check live_pooled BEFORE returning on err != ELPA_OK so a pooled buffer
+    // outliving the call (aliasing XLA memory) is never masked by an ELPA error.
+    std::size_t live_pooled = 0;
+    for (const auto& kv : pool.live) if (kv.second.second) live_pooled += kv.second.first;
+
+    const bool local_post_fail = (live_pooled != 0) || detach_failed ||
+                                 (err != ELPA_OK) || (fail_any != 0) ||
+                                 (ce != lrx::gpu::kSuccess) || (f1 != f0);
+    int mpi_post_rc = MPI_SUCCESS;
+    const bool any_post_fail = agree_any_error(H->comm, local_post_fail, &mpi_post_rc);
+
+    if (live_pooled)      // a pooled buffer outliving the call would alias XLA memory
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          "elpa.eigh: ELPA kept " + std::to_string(live_pooled) +
+                          " pooled bytes past the call" +
+                          (err != ELPA_OK ? " (elpa_eigen* also returned: " +
+                                                std::string(elpa_strerr(err)) + ")"
+                                          : ""));
+    if (detach_failed)
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          "elpa.eigh: rocblas_set_workspace(h, nullptr, 0) detach failed after solve");
     if (err != ELPA_OK)
         return ffi::Error(ffi::ErrorCode::kInternal,
                           std::string("elpa.eigh: elpa_eigen* returned: ") + elpa_strerr(err));
     if (fail_any)
         return ffi::Error(ffi::ErrorCode::kInternal,
-                          "elpa.eigh: peer rank failed in batched elpa_eigen* at q=" +
+                          "elpa.eigh: peer rank failed in elpa_eigen* at q=" +
                           std::to_string(fail_q));
     if (ce != lrx::gpu::kSuccess)
         return ffi::Error(ffi::ErrorCode::kInternal,
@@ -591,12 +709,13 @@ static ffi::Error EighImpl(int64_t nq, int64_t n, int64_t nb, bool compute_evecs
                           std::to_string(last1) + "; " + std::to_string((int) rocblas_status_memory_error) +
                           " = rocblas_status_memory_error: a rocBLAS workspace region was too small, "
                           "see distrib_la._elpa.rocblas_regions); the result is discarded");
-    std::size_t live_pooled = 0;
-    for (const auto& kv : pool.live) if (kv.second.second) live_pooled += kv.second.first;
-    if (live_pooled)      // a pooled buffer outliving the call would alias XLA memory
+    if (mpi_post_rc != MPI_SUCCESS)
         return ffi::Error(ffi::ErrorCode::kInternal,
-                          "elpa.eigh: ELPA kept " + std::to_string(live_pooled) +
-                          " pooled bytes past the call");
+                          "elpa.eigh: MPI_Allreduce failed during post-solve error agreement");
+    if (any_post_fail)
+        return ffi::Error(ffi::ErrorCode::kInternal,
+                          "elpa.eigh: peer rank failed post-solve verification "
+                          "(ELPA status, DeviceSynchronize, rocBLAS status, live_pooled, or detach)");
     const char* rep = std::getenv("LORRAX_DEBUG_PRINT");
     if (rep && rep[0] && rep[0] != '0') {
         std::fprintf(stderr,
@@ -645,14 +764,24 @@ static ffi::Error DispatchCommon(int64_t nq, lrx::gpu::Stream stream, ffi::AnyBu
         case ffi::DataType::F64:
             return EighImpl<double>(nq, n, nb, compute_evecs, stream, ctx,
                                     static_cast<const double*>(A.untyped_data()),
-                                    static_cast<double*>(A_io->untyped_data()), W,
-                                    static_cast<double*>(Q_out->untyped_data()), ws, wsb, wa);
+                                    static_cast<std::size_t>(A.element_count()),
+                                    static_cast<double*>(A_io->untyped_data()),
+                                    static_cast<std::size_t>(A_io->element_count()),
+                                    W, static_cast<std::size_t>(W_out->element_count()),
+                                    static_cast<double*>(Q_out->untyped_data()),
+                                    static_cast<std::size_t>(Q_out->element_count()),
+                                    ws, wsb, wa);
         case ffi::DataType::C128:
             return EighImpl<std::complex<double>>(
                 nq, n, nb, compute_evecs, stream, ctx,
                 static_cast<const std::complex<double>*>(A.untyped_data()),
-                static_cast<std::complex<double>*>(A_io->untyped_data()), W,
-                static_cast<std::complex<double>*>(Q_out->untyped_data()), ws, wsb, wa);
+                static_cast<std::size_t>(A.element_count()),
+                static_cast<std::complex<double>*>(A_io->untyped_data()),
+                static_cast<std::size_t>(A_io->element_count()),
+                W, static_cast<std::size_t>(W_out->element_count()),
+                static_cast<std::complex<double>*>(Q_out->untyped_data()),
+                static_cast<std::size_t>(Q_out->element_count()),
+                ws, wsb, wa);
         default:
             return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                               "elpa.eigh: unsupported dtype (supported: F64, C128)");

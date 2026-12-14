@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -50,6 +51,7 @@ extern "C" {
 int  Csys2blacs_handle(MPI_Comm comm);
 void Cblacs_gridinit(int* ictxt, const char* order, int nprow, int npcol);
 void Cblacs_gridinfo(int ictxt, int* nprow, int* npcol, int* myrow, int* mycol);
+void Cblacs_gridexit(int ictxt);
 
 int  numroc_(const int* n, const int* nb, const int* iproc,
              const int* isrcproc, const int* nprocs);
@@ -93,14 +95,92 @@ void pzheevd_(const char* jobz, const char* uplo, const int* n,
 
 namespace lorrax_ffi::scalapack {
 
-// BLACS context per MeshCtx, created collectively on first use.  The map
-// is tiny (one entry per mesh shape) and lives for the process.  Inline =>
-// exactly one cache across all translation units of the library.
-inline int blacs_ctxt_for(lorrax_ffi::mesh::MeshCtx* ctx) {
+// Overflow-checked non-negative int64_t multiply for buffer element counts.
+inline bool checked_mul_i64(int64_t a, int64_t b, int64_t* out) {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return true;
+    }
+    if (a > std::numeric_limits<int64_t>::max() / b) return false;
+    *out = a * b;
+    return true;
+}
+
+// Collective error agreement over `comm` so a single rank failing a validation,
+// workspace query, allocation, or ScaLAPACK call never leaves peers hanging in
+// the next collective. Preserves sign distinction (pos vs neg) across ranks.
+struct MpiAgreedError {
+    int pos = 0;
+    int neg_abs = 0;
+    int mpi_rc = MPI_SUCCESS;
+    bool any() const { return mpi_rc != MPI_SUCCESS || pos != 0 || neg_abs != 0; }
+};
+
+inline MpiAgreedError agree_mpi_error(MPI_Comm comm, int local_code) {
+    int send[2] = {
+        local_code > 0 ? local_code : 0,
+        local_code < 0 ? (local_code == std::numeric_limits<int>::min()
+                              ? std::numeric_limits<int>::max()
+                              : -local_code)
+                       : 0,
+    };
+    int recv[2] = {0, 0};
+    MpiAgreedError out;
+    out.mpi_rc = MPI_Allreduce(send, recv, 2, MPI_INT, MPI_MAX, comm);
+    if (out.mpi_rc == MPI_SUCCESS) {
+        out.pos = recv[0];
+        out.neg_abs = recv[1];
+    }
+    return out;
+}
+
+inline std::mutex& blacs_cache_mu() {
     static std::mutex mu;
+    return mu;
+}
+
+inline std::map<int64_t, int>& blacs_cache() {
     static std::map<int64_t, int> cache;
+    return cache;
+}
+
+inline void purge_blacs_ctxt_for(lorrax_ffi::mesh::MeshCtx* ctx) {
+    if (ctx == nullptr) return;
     const int64_t key = reinterpret_cast<int64_t>(ctx);
-    std::lock_guard<std::mutex> lock(mu);
+    int ictxt = -1;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(blacs_cache_mu());
+        auto& cache = blacs_cache();
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            ictxt = it->second;
+            cache.erase(it);
+            found = true;
+        }
+    }
+    if (found) {
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (!finalized) {
+            Cblacs_gridexit(ictxt);
+        }
+    }
+}
+
+// BLACS context per MeshCtx, created collectively on first use and released via
+// mesh::register_mesh_cleanup_hook on MeshCtx destruction (prevents BLACS
+// context leaks and stale pointer-reuse UAF). Inline => one cache across all
+// translation units of the library.
+inline int blacs_ctxt_for(lorrax_ffi::mesh::MeshCtx* ctx) {
+    static std::once_flag cleanup_reg;
+    std::call_once(cleanup_reg, [] {
+        lorrax_ffi::mesh::register_mesh_cleanup_hook(&purge_blacs_ctxt_for);
+    });
+    const int64_t key = reinterpret_cast<int64_t>(ctx);
+    std::lock_guard<std::mutex> lock(blacs_cache_mu());
+    auto& cache = blacs_cache();
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     int ictxt = Csys2blacs_handle(ctx->comm);

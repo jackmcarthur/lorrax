@@ -113,14 +113,25 @@ static ffi::Error BatchedPotrsImpl(
     cudaStream_t xla_stream, LorraxCusolverMpCtx* ctx,
     ffi::ScratchAllocator& scratch, const T* d_L, const T* d_B_in, T* d_X_out)
 {
+    if (ctx->p <= 0 || ctx->q <= 0 || nq < 0 || n < 1 || mrhs < 1 ||
+        mb_a < 1 || nb_a < 1 || mb_b < 1 || nb_b < 1 ||
+        n % ctx->p != 0 || n % ctx->q != 0 || mrhs % ctx->q != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrs: invalid batch/matrix/RHS/block/grid geometry");
+    if (nq == 0) return ffi::Error::Success();
+    if (static_cast<const void*>(d_X_out) == static_cast<const void*>(d_L))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrs: X_out and L must be distinct buffers");
+
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
-        ctx->stream, xla_stream, ctx->ev_xla_in, "potrs.cross_stream_wait"));
+    ContextStreamJoin stream_join(xla_stream, ctx, "potrs.cross_stream_wait");
+    FFI_RETURN_IF_ERROR(stream_join.start());
+    AsyncHostWsGuard h_ws_guard(ctx);
 
     const int Px = ctx->p, Py = ctx->q;
-    const int64_t lld_A = (n + Px - 1) / Px;
-    const int64_t A_local_cols = (n + Py - 1) / Py;
-    const int64_t B_local_cols = (mrhs + Py - 1) / Py;
+    const int64_t lld_A = n / Px;
+    const int64_t A_local_cols = n / Py;
+    const int64_t B_local_cols = mrhs / Py;
     const int64_t A_slice = lld_A * A_local_cols;
     const int64_t B_slice = lld_A * B_local_cols;
 
@@ -168,10 +179,15 @@ static ffi::Error BatchedPotrsImpl(
     debug_potrs_layout(n, mrhs, mb_a_eff, nb_a_eff, mb_b_eff, nb_b_eff, n_chunks, chunk_cols, d_ws_s);
 
     const int64_t n_slots = nq * n_chunks;
-    const size_t h_ws_stride = align256(h_ws_s);
+    size_t h_ws_stride = 0, h_total = 0;
+    if (!checked_align_up(h_ws_s, 256, &h_ws_stride) ||
+        !checked_mul(static_cast<size_t>(n_slots), h_ws_stride, &h_total)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "cuSOLVERMp potrs: host workspace size overflow");
+    }
     {
         NvtxRange range("potrs.ensure_workspace");
-        FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(n_slots) * h_ws_stride));
+        FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, h_total));
     }
     void* d_work = nullptr;
     int* d_infos = nullptr;
@@ -194,6 +210,7 @@ static ffi::Error BatchedPotrsImpl(
             void* h_ws_qc = cur_chunk->h_ws > 0
                 ? (static_cast<char*>(ctx->h_workspace) + slot * h_ws_stride)
                 : nullptr;
+            if (cur_chunk->h_ws > 0) h_ws_guard.mark_active();
             cusolverStatus_t mp_st = mp::Potrs<T>(
                 ctx->handle, CUBLAS_FILL_MODE_LOWER, n, cur_cols * Py,
                 A_q, 1, 1, plan->descA, X_q + col_off * lld_A, 1, 1, cur_chunk->descB,
@@ -216,7 +233,8 @@ static ffi::Error BatchedPotrsImpl(
                     return info_error(ctx, "cusolverMpPotrs", "the solve failed", info, n, mb_a_eff, q);
     }
 
-    return cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out, "potrs.cross_stream_wait");
+    FFI_RETURN_IF_ERROR(h_ws_guard.finish());
+    return stream_join.finish();
 }
 
 static ffi::Error BatchedPotrsDispatch(
@@ -231,6 +249,22 @@ static ffi::Error BatchedPotrsDispatch(
     if (B.element_type() != dtype || X_out->element_type() != dtype)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "batched_potrs: L, B, X must share dtype");
+    if (ctx->p <= 0 || ctx->q <= 0 || nq < 0 || n < 1 || mrhs < 1 ||
+        mb_a < 1 || nb_a < 1 || mb_b < 1 || nb_b < 1 ||
+        n % ctx->p != 0 || n % ctx->q != 0 || mrhs % ctx->q != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrs: invalid batch/matrix/RHS/block/grid geometry");
+    size_t l_tile = 0, l_expected = 0, b_tile = 0, b_expected = 0;
+    if (!checked_mul(static_cast<size_t>(n / ctx->p), static_cast<size_t>(n / ctx->q), &l_tile) ||
+        !checked_mul(static_cast<size_t>(nq), l_tile, &l_expected) ||
+        !checked_mul(static_cast<size_t>(n / ctx->p), static_cast<size_t>(mrhs / ctx->q), &b_tile) ||
+        !checked_mul(static_cast<size_t>(nq), b_tile, &b_expected))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrs: buffer element count overflow");
+    if (L.element_count() != l_expected || B.element_count() != b_expected ||
+        X_out->element_count() != b_expected)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_potrs: L/B/X buffer extents do not match (nq, n, mrhs, Px, Py)");
     return dispatch_f64_c128(dtype, "batched_potrs", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         return BatchedPotrsImpl<T>(nq, n, mrhs, mb_a, nb_a, mb_b, nb_b, stream, ctx, scratch,

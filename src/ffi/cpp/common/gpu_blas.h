@@ -113,36 +113,64 @@ inline const char* unavailable() {
     return a.err.empty() ? nullptr : a.err.c_str();
 }
 inline Status create(Handle* h) {
-    if (unavailable() != nullptr) return kNotInitialized;
-    const Status s = detail::api().create(h);
-    if (s != kSuccess) return s;
-    return detail::api().set_atomics(*h, detail::kAtomicsNotAllowed);
+    if (h == nullptr) return kNotInitialized;
+    *h = nullptr;
+    const detail::Api& a = detail::api();
+    if (!a.err.empty() || a.create == nullptr || a.set_atomics == nullptr) return kNotInitialized;
+    const Status s = a.create(h);
+    if (s != kSuccess) {
+        *h = nullptr;
+        return s;
+    }
+    const Status as = a.set_atomics(*h, detail::kAtomicsNotAllowed);
+    if (as != kSuccess) {
+        if (a.destroy != nullptr && *h != nullptr) (void)a.destroy(*h);
+        *h = nullptr;
+        return as;
+    }
+    return kSuccess;
 }
 inline Status destroy(Handle h) {
-    return unavailable() != nullptr ? kNotInitialized : detail::api().destroy(h);
+    const detail::Api& a = detail::api();
+    if (!a.err.empty() || a.destroy == nullptr) return kNotInitialized;
+    return a.destroy(h);
 }
-inline Status set_stream(Handle h, Stream s) { return detail::api().set_stream(h, s); }
+inline Status set_stream(Handle h, Stream s) {
+    const detail::Api& a = detail::api();
+    if (!a.err.empty() || a.set_stream == nullptr) return kNotInitialized;
+    return a.set_stream(h, s);
+}
 inline Status set_workspace(Handle h, void* p, std::size_t n) {
-    return detail::api().set_workspace(h, p, n);
+    const detail::Api& a = detail::api();
+    if (!a.err.empty() || a.set_workspace == nullptr) return kNotInitialized;
+    return a.set_workspace(h, p, n);
 }
 inline Status gemm_strided_batched(Handle h, int m, int n, int k, const double* alpha,
                                    const double* a, int lda, int64_t sa, const double* b,
                                    int ldb, int64_t sb, const double* beta, double* c, int ldc,
                                    int64_t sc, int batch) {
-    return detail::api().dgemm_sb(h, detail::kOpNone, detail::kOpNone, m, n, k, alpha, a, lda,
-                                  sa, b, ldb, sb, beta, c, ldc, sc, batch);
+    const detail::Api& api = detail::api();
+    if (!api.err.empty() || api.dgemm_sb == nullptr) return kNotInitialized;
+    return api.dgemm_sb(h, detail::kOpNone, detail::kOpNone, m, n, k, alpha, a, lda,
+                        sa, b, ldb, sb, beta, c, ldc, sc, batch);
 }
 inline Status gemm_strided_batched(Handle h, int m, int n, int k, const Z* alpha, const Z* a,
                                    int lda, int64_t sa, const Z* b, int ldb, int64_t sb,
                                    const Z* beta, Z* c, int ldc, int64_t sc, int batch) {
-    return detail::api().zgemm_sb(h, detail::kOpNone, detail::kOpNone, m, n, k, alpha, a, lda,
-                                  sa, b, ldb, sb, beta, c, ldc, sc, batch);
+    const detail::Api& api = detail::api();
+    if (!api.err.empty() || api.zgemm_sb == nullptr) return kNotInitialized;
+    return api.zgemm_sb(h, detail::kOpNone, detail::kOpNone, m, n, k, alpha, a, lda,
+                        sa, b, ldb, sb, beta, c, ldc, sc, batch);
 }
 inline Status scal(Handle h, int n, const double* alpha, double* x, int incx) {
-    return detail::api().dscal(h, n, alpha, x, incx);
+    const detail::Api& api = detail::api();
+    if (!api.err.empty() || api.dscal == nullptr) return kNotInitialized;
+    return api.dscal(h, n, alpha, x, incx);
 }
 inline Status scal(Handle h, int n, const Z* alpha, Z* x, int incx) {
-    return detail::api().zscal(h, n, alpha, x, incx);
+    const detail::Api& api = detail::api();
+    if (!api.err.empty() || api.zscal == nullptr) return kNotInitialized;
+    return api.zscal(h, n, alpha, x, incx);
 }
 
 #else  // CUDA: cuBLAS, the calls the CUDA handlers made before this header existed.

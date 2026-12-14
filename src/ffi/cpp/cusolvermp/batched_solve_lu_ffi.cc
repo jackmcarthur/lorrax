@@ -36,6 +36,8 @@ namespace lorrax_ffi::cusolvermp_batched_solve_lu {
 
 namespace ffi = ::xla::ffi;
 namespace mp = lorrax_ffi::cusolvermp::mp;
+using lorrax_ffi::cusolvermp::AsyncHostWsGuard;
+using lorrax_ffi::cusolvermp::ContextStreamJoin;
 using lorrax_ffi::cusolvermp::LorraxCusolverMpCtx;
 using lorrax_ffi::cusolvermp::RhsChunk;
 using lorrax_ffi::cusolvermp::RhsChunkCache;
@@ -44,6 +46,9 @@ using lorrax_ffi::cusolvermp::acquire_device_workspace_and_infos_locked;
 using lorrax_ffi::cusolvermp::agree;
 using lorrax_ffi::cusolvermp::agree_rhs_cap;
 using lorrax_ffi::cusolvermp::align256;
+using lorrax_ffi::cusolvermp::checked_add;
+using lorrax_ffi::cusolvermp::checked_align_up;
+using lorrax_ffi::cusolvermp::checked_mul;
 using lorrax_ffi::cusolvermp::cross_stream_wait_pooled;
 using lorrax_ffi::cusolvermp::dispatch_f64_c128;
 using lorrax_ffi::cusolvermp::ensure_host_workspace_locked;
@@ -168,6 +173,44 @@ static void debug_lu_layout(const char* kind, int64_t n, int64_t nrhs, int64_t m
                  ws_f < 0 ? "n/a" : std::to_string(ws_f / 1e9).substr(0, 5).c_str(), ws_s / 1e9);
 }
 
+static ffi::Error validate_lu_geom(
+    const LorraxCusolverMpCtx* ctx, int64_t nq, int64_t n, int64_t nrhs,
+    int64_t mb_a, int64_t nb_a, int64_t mb_b, int64_t nb_b,
+    bool has_rhs, const char* who)
+{
+    if (ctx->p <= 0 || ctx->q <= 0) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          std::string(who) + ": invalid process grid dimensions");
+    }
+    if (nq < 0 || n < 1 || mb_a < 1 || nb_a < 1) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          std::string(who) + ": nq must be >= 0 and n/mb_a/nb_a must be >= 1");
+    }
+    if (n % ctx->p != 0 || n % ctx->q != 0) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          std::string(who) + ": n must be divisible by Px and Py");
+    }
+    if (has_rhs) {
+        if (nrhs < 1 || mb_b < 1 || nb_b < 1 || nrhs % ctx->q != 0) {
+            return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                              std::string(who) + ": nrhs/mb_b/nb_b must be >= 1 and nrhs divisible by Py");
+        }
+    }
+    return ffi::Error::Success();
+}
+
+static ffi::Error checked_batched_elems(
+    int64_t nq, int64_t rows, int64_t cols, const char* who, size_t* out)
+{
+    size_t tile = 0;
+    if (!checked_mul(static_cast<size_t>(rows), static_cast<size_t>(cols), &tile) ||
+        !checked_mul(static_cast<size_t>(nq), tile, out)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          std::string(who) + ": buffer element count overflow");
+    }
+    return ffi::Error::Success();
+}
+
 template <typename T>
 static ffi::Error BatchedSolveLuImpl(
     int64_t nq, int64_t n, int64_t nrhs,
@@ -177,14 +220,14 @@ static ffi::Error BatchedSolveLuImpl(
     const T* d_A_in, const T* d_B_in, T* d_A_factored_out, T* d_X_out,
     bool row_major = false)
 {
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, /*has_rhs=*/true, "batched_solve_lu"));
     if (nq == 0) return ffi::Error::Success();
-    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
 
     const int Px = ctx->p, Py = ctx->q;
-    const int64_t lld_A = (n + Px - 1) / Px;
-    const int64_t A_local_cols = (n + Py - 1) / Py;
-    const int64_t B_local_cols = (nrhs + Py - 1) / Py;
+    const int64_t lld_A = n / Px;
+    const int64_t A_local_cols = n / Py;
+    const int64_t B_local_cols = nrhs / Py;
     const int64_t A_slice = lld_A * A_local_cols;
     const int64_t B_slice = lld_A * B_local_cols;
     const int64_t ipiv_slice = lld_A + mb_a;
@@ -194,17 +237,22 @@ static ffi::Error BatchedSolveLuImpl(
     const bool inplace_a = row_major && (d_A_factored_out != nullptr) && a_square;
     const bool inplace_b = row_major && b_square;
 
-    if (inplace_a &&
+    if ((!row_major || inplace_a) &&
         (static_cast<const void*>(d_A_factored_out) == static_cast<const void*>(d_X_out) ||
          static_cast<const void*>(d_A_factored_out) == static_cast<const void*>(d_B_in))) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
-                          "batched_solve_lu_rm_donated: A and B/X must be distinct buffers");
+                          "batched_solve_lu: A_factored_out must be distinct from B_in and X_out");
     }
     if (inplace_b &&
         static_cast<const void*>(d_X_out) == static_cast<const void*>(d_A_in)) {
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "batched_solve_lu_rm: X_out and A_in must be distinct buffers");
     }
+
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
+    ContextStreamJoin stream_join(xla_stream, ctx);
+    FFI_RETURN_IF_ERROR(stream_join.start());
+    AsyncHostWsGuard h_ws_guard(ctx);
 
     if (!row_major) {
         if (d_A_factored_out != d_A_in) {
@@ -264,13 +312,21 @@ static ffi::Error BatchedSolveLuImpl(
         (row_major && !inplace_a && nq > 0) ? static_cast<size_t>(A_slice) * sizeof(T) : 0;
     const size_t tile_b_bytes =
         (row_major && !inplace_b && nq > 0) ? static_cast<size_t>(B_slice) * sizeof(T) : 0;
-    const size_t ipiv_aligned = align256(ipiv_bytes);
-    const size_t info_aligned = align256(info_bytes);
-    const size_t wsf_aligned = align256(d_ws_f);
-    const size_t wss_aligned = align256(d_ws_s);
-    const size_t tile_a_aligned = align256(tile_a_bytes);
-    const size_t total_dev =
-        ipiv_aligned + info_aligned + wsf_aligned + wss_aligned + tile_a_aligned + tile_b_bytes;
+    size_t ipiv_aligned = 0, info_aligned = 0, wsf_aligned = 0, wss_aligned = 0, tile_a_aligned = 0;
+    size_t total_dev = 0;
+    if (!checked_align_up(ipiv_bytes, 256, &ipiv_aligned) ||
+        !checked_align_up(info_bytes, 256, &info_aligned) ||
+        !checked_align_up(d_ws_f, 256, &wsf_aligned) ||
+        !checked_align_up(d_ws_s, 256, &wss_aligned) ||
+        !checked_align_up(tile_a_bytes, 256, &tile_a_aligned) ||
+        !checked_add(ipiv_aligned, info_aligned, &total_dev) ||
+        !checked_add(total_dev, wsf_aligned, &total_dev) ||
+        !checked_add(total_dev, wss_aligned, &total_dev) ||
+        !checked_add(total_dev, tile_a_aligned, &total_dev) ||
+        !checked_add(total_dev, tile_b_bytes, &total_dev)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "cuSOLVERMp LU: device workspace size overflow");
+    }
 
     int64_t* d_ipiv = nullptr;
     int* d_infos = nullptr;
@@ -293,10 +349,16 @@ static ffi::Error BatchedSolveLuImpl(
     }
 
     // Disjoint per-q / per-chunk host workspace slices so async getrf/getrs calls never race on ctx->h_workspace.
-    const size_t hwsf_stride = align256(h_ws_f);
-    const size_t hwss_stride = align256(h_ws_s);
-    const size_t h_per_q = hwsf_stride + static_cast<size_t>(n_chunks) * hwss_stride;
-    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_per_q));
+    size_t hwsf_stride = 0, hwss_stride = 0, h_chunks_bytes = 0, h_per_q = 0, h_total = 0;
+    if (!checked_align_up(h_ws_f, 256, &hwsf_stride) ||
+        !checked_align_up(h_ws_s, 256, &hwss_stride) ||
+        !checked_mul(static_cast<size_t>(n_chunks), hwss_stride, &h_chunks_bytes) ||
+        !checked_add(hwsf_stride, h_chunks_bytes, &h_per_q) ||
+        !checked_mul(static_cast<size_t>(nq), h_per_q, &h_total)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "cuSOLVERMp LU: host workspace size overflow");
+    }
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, h_total));
 
     for (int64_t q = 0; q < nq; ++q) {
         if (q > 0 && ipiv_bytes > 0)
@@ -326,6 +388,7 @@ static ffi::Error BatchedSolveLuImpl(
         char* h_q_base = static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_per_q;
         void* h_ws_f_buf = h_ws_f > 0 ? h_q_base : nullptr;
         int* info_q = d_infos + q * (1 + n_chunks);
+        if (h_ws_f > 0) h_ws_guard.mark_active();
         cusolverStatus_t mp_st = mp::Getrf<T>(
             ctx->handle, n, n, A_q, 1, 1, descA, d_ipiv,
             d_ws_f_buf, d_ws_f, h_ws_f_buf, h_ws_f, info_q);
@@ -342,6 +405,7 @@ static ffi::Error BatchedSolveLuImpl(
             void* h_ws_s_buf = cur_chunk->h_ws > 0
                 ? (h_q_base + hwsf_stride + static_cast<size_t>(c) * hwss_stride)
                 : nullptr;
+            if (cur_chunk->h_ws > 0) h_ws_guard.mark_active();
             mp_st = mp::Getrs<T>(
                 ctx->handle, CUBLAS_OP_N, n, cur_cols * Py,
                 A_q, 1, 1, descA, d_ipiv, X_q + col_off * lld_A, 1, 1, cur_chunk->descB,
@@ -373,7 +437,8 @@ static ffi::Error BatchedSolveLuImpl(
                         : info_error(ctx, "cusolverMpGetrs", "the solve failed", info, n, mb_a, q);
     }
 
-    return cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out);
+    FFI_RETURN_IF_ERROR(h_ws_guard.finish());
+    return stream_join.finish();
 }
 
 template <typename T>
@@ -382,16 +447,21 @@ static ffi::Error BatchedGetrfImpl(
     cudaStream_t xla_stream, ffi::ScratchAllocator& scratch, LorraxCusolverMpCtx* ctx,
     const T* d_A_in, T* d_LU_out, int64_t* d_ipiv_out)
 {
-    if (nq == 0) return ffi::Error::Success();
-    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
-    const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
-    const int64_t local_cols = (n + ctx->q - 1) / ctx->q;
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, 0, mb, nb, 0, 0, /*has_rhs=*/false, "cusolvermp.getrf"));
+    const int64_t lld_A = n / ctx->p;
+    const int64_t local_cols = n / ctx->q;
     if (ipiv_len != lld_A + mb) {
         std::ostringstream os;
         os << "cusolvermp.getrf: ipiv_len=" << ipiv_len << " != LOCr(M_A)+MB_A=" << (lld_A + mb);
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
+    if (nq == 0) return ffi::Error::Success();
+
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
+    ContextStreamJoin stream_join(xla_stream, ctx);
+    FFI_RETURN_IF_ERROR(stream_join.start());
+    AsyncHostWsGuard h_ws_guard(ctx);
     const int64_t A_slice = lld_A * local_cols;
     if (d_LU_out != d_A_in) {
         LORRAX_GPU_CHECK(cudaMemcpyAsync(d_LU_out, d_A_in, nq * A_slice * sizeof(T),
@@ -401,8 +471,13 @@ static ffi::Error BatchedGetrfImpl(
 
     LuPlan* plan = nullptr;
     FFI_RETURN_IF_ERROR(lu_plan<T>(ctx, n, 0, mb, nb, 0, 0, true, false, d_LU_out, d_ipiv_out, &plan));
-    const size_t h_ws_stride = align256(plan->h_ws_f);
-    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
+    size_t h_ws_stride = 0, h_total = 0;
+    if (!checked_align_up(plan->h_ws_f, 256, &h_ws_stride) ||
+        !checked_mul(static_cast<size_t>(nq), h_ws_stride, &h_total)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "cuSOLVERMp getrf: host workspace size overflow");
+    }
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, h_total));
     void* d_work = nullptr;
     int* d_infos = nullptr;
     FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
@@ -412,6 +487,7 @@ static ffi::Error BatchedGetrfImpl(
         void* h_ws_q = plan->h_ws_f > 0
             ? (static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_ws_stride)
             : nullptr;
+        if (plan->h_ws_f > 0) h_ws_guard.mark_active();
         cusolverStatus_t mp_st = mp::Getrf<T>(
             ctx->handle, n, n, d_LU_out + q * A_slice, 1, 1, plan->descA, d_ipiv_out + q * ipiv_len,
             d_work, plan->d_ws_f, h_ws_q, plan->h_ws_f, d_infos + q);
@@ -429,7 +505,8 @@ static ffi::Error BatchedGetrfImpl(
                 return info_error(ctx, "cusolverMpGetrf",
                                   "U has an exactly zero diagonal entry", infos[q], n, mb, q);
     }
-    return cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out);
+    FFI_RETURN_IF_ERROR(h_ws_guard.finish());
+    return stream_join.finish();
 }
 
 template <typename T>
@@ -440,18 +517,27 @@ static ffi::Error BatchedGetrsImpl(
     LorraxCusolverMpCtx* ctx,
     const T* d_LU, const int64_t* d_ipiv, const T* d_B_in, T* d_X_out)
 {
-    if (nq == 0) return ffi::Error::Success();
-    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
-    FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, /*has_rhs=*/true, "cusolvermp.getrs"));
     const int Py = ctx->q;
-    const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
-    const int64_t A_local_cols = (n + Py - 1) / Py;
-    const int64_t B_local_cols = (nrhs + Py - 1) / Py;
+    const int64_t lld_A = n / ctx->p;
+    const int64_t A_local_cols = n / Py;
+    const int64_t B_local_cols = nrhs / Py;
     if (ipiv_len != lld_A + mb_a) {
         std::ostringstream os;
         os << "cusolvermp.getrs: ipiv_len=" << ipiv_len << " != LOCr(M_A)+MB_A=" << (lld_A + mb_a);
         return ffi::Error(ffi::ErrorCode::kInvalidArgument, os.str());
     }
+    if (nq == 0) return ffi::Error::Success();
+    if (static_cast<const void*>(d_X_out) == static_cast<const void*>(d_LU)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "cusolvermp.getrs: X_out and LU must be distinct buffers");
+    }
+
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
+    ContextStreamJoin stream_join(xla_stream, ctx);
+    FFI_RETURN_IF_ERROR(stream_join.start());
+    AsyncHostWsGuard h_ws_guard(ctx);
     const int64_t A_slice = lld_A * A_local_cols;
     const int64_t B_slice = lld_A * B_local_cols;
     if (d_X_out != d_B_in) {
@@ -480,8 +566,13 @@ static ffi::Error BatchedGetrsImpl(
     debug_lu_layout("getrs", n, nrhs, mb_a, nb_a, mb_b, nb_b, n_chunks, chunk_cols, -1.0, double(d_ws_s));
 
     const int64_t n_slots = nq * n_chunks;
-    const size_t h_ws_stride = align256(h_ws_s);
-    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(n_slots) * h_ws_stride));
+    size_t h_ws_stride = 0, h_total = 0;
+    if (!checked_align_up(h_ws_s, 256, &h_ws_stride) ||
+        !checked_mul(static_cast<size_t>(n_slots), h_ws_stride, &h_total)) {
+        return ffi::Error(ffi::ErrorCode::kResourceExhausted,
+                          "cuSOLVERMp getrs: host workspace size overflow");
+    }
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, h_total));
     void* d_work = nullptr;
     int* d_infos = nullptr;
     FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
@@ -501,6 +592,7 @@ static ffi::Error BatchedGetrsImpl(
             void* h_ws_qc = cur_chunk->h_ws > 0
                 ? (static_cast<char*>(ctx->h_workspace) + slot * h_ws_stride)
                 : nullptr;
+            if (cur_chunk->h_ws > 0) h_ws_guard.mark_active();
             cusolverStatus_t mp_st = mp::Getrs<T>(
                 ctx->handle, CUBLAS_OP_N, n, cur_cols * Py, LU_q, 1, 1, plan->descA, piv_q,
                 X_q + col_off * lld_A, 1, 1, cur_chunk->descB,
@@ -521,7 +613,8 @@ static ffi::Error BatchedGetrsImpl(
                 if (int info = infos[q * n_chunks + c]; info != 0)
                     return info_error(ctx, "cusolverMpGetrs", "the solve failed", info, n, mb_a, q);
     }
-    return cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out);
+    FFI_RETURN_IF_ERROR(h_ws_guard.finish());
+    return stream_join.finish();
 }
 
 static ffi::Error check_ipiv_dims(const ffi::AnyBuffer& ipiv, int64_t nq, int64_t ipiv_len,
@@ -546,6 +639,13 @@ static ffi::Error BatchedGetrfDispatch(
     if (LU_out->element_type() != dtype || ipiv_out->element_type() != ffi::DataType::S64)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "cusolvermp.getrf: LU must match A and ipiv must be int64");
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, 0, mb, nb, 0, 0, /*has_rhs=*/false, "cusolvermp.getrf"));
+    size_t a_expected = 0;
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, n / ctx->q, "cusolvermp.getrf", &a_expected));
+    if (A.element_count() != a_expected || LU_out->element_count() != a_expected)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "cusolvermp.getrf: A/LU buffer extents do not match (nq, n/Px, n/Py)");
     FFI_RETURN_IF_ERROR(check_ipiv_dims(*ipiv_out, nq, ipiv_len, "cusolvermp.getrf"));
     return dispatch_f64_c128(dtype, "cusolvermp.getrf", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
@@ -569,6 +669,15 @@ static ffi::Error BatchedGetrsDispatch(
         ipiv.element_type() != ffi::DataType::S64)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "cusolvermp.getrs: LU/B/X must share dtype and ipiv must be int64");
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, /*has_rhs=*/true, "cusolvermp.getrs"));
+    size_t a_expected = 0, b_expected = 0;
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, n / ctx->q, "cusolvermp.getrs", &a_expected));
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, nrhs / ctx->q, "cusolvermp.getrs", &b_expected));
+    if (LU.element_count() != a_expected || B.element_count() != b_expected ||
+        X_out->element_count() != b_expected)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "cusolvermp.getrs: LU/B/X buffer extents do not match (nq, n, nrhs, Px, Py)");
     FFI_RETURN_IF_ERROR(check_ipiv_dims(ipiv, nq, ipiv_len, "cusolvermp.getrs"));
     return dispatch_f64_c128(dtype, "cusolvermp.getrs", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
@@ -583,7 +692,7 @@ static ffi::Error BatchedGetrsDispatch(
 
 static ffi::Error BatchedSolveLu(
     cudaStream_t stream, ffi::ScratchAllocator& scratch, ffi::AnyBuffer A, ffi::AnyBuffer B,
-    ffi::Result<ffi::AnyBuffer> X_out, void* lu, ffi::DataType lu_type,
+    ffi::Result<ffi::AnyBuffer> X_out, void* lu, ffi::DataType lu_type, size_t lu_elem_count,
     int64_t nq, int64_t n, int64_t nrhs, int64_t mb_a, int64_t nb_a,
     int64_t mb_b, int64_t nb_b, int64_t ctx_key)
 {
@@ -593,6 +702,15 @@ static ffi::Error BatchedSolveLu(
     if (B.element_type() != dtype || X_out->element_type() != dtype || lu_type != dtype)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "batched_solve_lu: A, B, X_out, LU_out must share dtype");
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, /*has_rhs=*/true, "batched_solve_lu"));
+    size_t a_expected = 0, b_expected = 0;
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, n / ctx->q, "batched_solve_lu", &a_expected));
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, nrhs / ctx->q, "batched_solve_lu", &b_expected));
+    if (A.element_count() != a_expected || lu_elem_count != a_expected ||
+        B.element_count() != b_expected || X_out->element_count() != b_expected)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_solve_lu: A/LU/B/X buffer extents do not match (nq, n, nrhs, Px, Py)");
     return dispatch_f64_c128(dtype, "batched_solve_lu", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         return BatchedSolveLuImpl<T>(nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, scratch, ctx,
@@ -610,7 +728,8 @@ static ffi::Error BatchedSolveLuFactorsDispatch(
     int64_t mb_b, int64_t nb_b, int64_t ctx_key)
 {
     return BatchedSolveLu(stream, scratch, A, B, X_out, LU_out->untyped_data(),
-                          LU_out->element_type(), nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ctx_key);
+                          LU_out->element_type(), LU_out->element_count(),
+                          nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ctx_key);
 }
 
 static ffi::Error BatchedSolveLuDispatch(
@@ -620,7 +739,7 @@ static ffi::Error BatchedSolveLuDispatch(
     int64_t mb_b, int64_t nb_b, int64_t ctx_key)
 {
     return BatchedSolveLu(stream, scratch, A, B, X_out, A.untyped_data(), A.element_type(),
-                          nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ctx_key);
+                          A.element_count(), nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, ctx_key);
 }
 
 static ffi::Error BatchedSolveLuRowMajorDispatch(
@@ -635,6 +754,15 @@ static ffi::Error BatchedSolveLuRowMajorDispatch(
     if (B.element_type() != dtype || X_out->element_type() != dtype)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "batched_solve_lu_rm: A, B, X_out must share dtype");
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, /*has_rhs=*/true, "batched_solve_lu_rm"));
+    size_t a_expected = 0, b_expected = 0;
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, n / ctx->q, "batched_solve_lu_rm", &a_expected));
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, nrhs / ctx->q, "batched_solve_lu_rm", &b_expected));
+    if (A.element_count() != a_expected || B.element_count() != b_expected ||
+        X_out->element_count() != b_expected)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_solve_lu_rm: A/B/X buffer extents do not match (nq, n, nrhs, Px, Py)");
     return dispatch_f64_c128(dtype, "batched_solve_lu_rm", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         return BatchedSolveLuImpl<T>(nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, scratch, ctx,
@@ -661,6 +789,15 @@ static ffi::Error BatchedSolveLuRowMajorDonatedDispatch(
     if (A_out->size_bytes() != A.size_bytes())
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
                           "batched_solve_lu_rm_donated: A_out must match A size");
+    FFI_RETURN_IF_ERROR(validate_lu_geom(
+        ctx, nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, /*has_rhs=*/true, "batched_solve_lu_rm_donated"));
+    size_t a_expected = 0, b_expected = 0;
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, n / ctx->q, "batched_solve_lu_rm_donated", &a_expected));
+    FFI_RETURN_IF_ERROR(checked_batched_elems(nq, n / ctx->p, nrhs / ctx->q, "batched_solve_lu_rm_donated", &b_expected));
+    if (A.element_count() != a_expected || A_out->element_count() != a_expected ||
+        B.element_count() != b_expected || X_out->element_count() != b_expected)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_solve_lu_rm_donated: A/B/X buffer extents do not match (nq, n, nrhs, Px, Py)");
     return dispatch_f64_c128(dtype, "batched_solve_lu_rm_donated", [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         return BatchedSolveLuImpl<T>(nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, scratch, ctx,
@@ -715,6 +852,8 @@ extern "C" int lrx_lu_workspace_bytes(
         nb_a < 1 || mb_b < 1 || nb_b < 1 || (complex128 != 0 && complex128 != 1)) return -1;
     *device_bytes = 0; *host_bytes = 0;
     auto* ctx = reinterpret_cast<lorrax_ffi::cusolvermp::LorraxCusolverMpCtx*>(ctx_handle);
+    if (ctx->p <= 0 || ctx->q <= 0 || n % ctx->p != 0 || n % ctx->q != 0 || nrhs % ctx->q != 0)
+        return -2;
     namespace lu = lorrax_ffi::cusolvermp_batched_solve_lu;
     return complex128
         ? lu::lu_workspace<std::complex<double>>(ctx, n, nrhs, mb_a, nb_a, mb_b, nb_b, device_bytes, host_bytes)

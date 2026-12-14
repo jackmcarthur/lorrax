@@ -5314,6 +5314,19 @@ static int probe_toolchain(int dev, const char* mathdx_root, char* err_buf, int 
     return 0;
 }
 
+static bool is_transient_build_error(std::string_view msg) {
+    return msg.find("timeout") != std::string_view::npos ||
+           msg.find("lock") != std::string_view::npos ||
+           msg.find("OUT_OF_MEMORY") != std::string_view::npos ||
+           msg.find("out of memory") != std::string_view::npos ||
+           msg.find("INVALID_CONTEXT") != std::string_view::npos ||
+           msg.find("CONTEXT_IS_DESTROYED") != std::string_view::npos ||
+           msg.find("NOT_INITIALIZED") != std::string_view::npos ||
+           msg.find("DEINITIALIZED") != std::string_view::npos ||
+           msg.find("EBUSY") != std::string_view::npos ||
+           msg.find("EAGAIN") != std::string_view::npos;
+}
+
 // nsr: the right endpoint width of mode 9 (0 = ns, every other mode).
 static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
                         std::string_view mathdx_root, std::string_view cubin_dir, const Built** out,
@@ -5329,12 +5342,18 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
         if (cr != CUDA_SUCCESS || ctx == nullptr) return fail("cuCtxGetCurrent", err_string(cr));
     }
     const Key key{ctx, mode, nkx, nky, nkz, ns, nsr, f32 ? 1 : 0, variant};
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
-    if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kernel build (cached failure)", it->second);
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
+        if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kernel build (cached failure)", it->second);
+    }
     auto sticky = [&](const char* where, const std::string& why,
                       ffi::ErrorCode code = ffi::ErrorCode::kInternal) {
-        g_fail.emplace(key, std::string(where) + " -- " + why);
+        const std::string detail = std::string(where) + " -- " + why;
+        if (!is_transient_build_error(detail)) {
+            std::lock_guard<std::mutex> lock(g_mu);
+            g_fail.emplace(key, detail);
+        }
         return fail(where, why, code);
     };
 
@@ -5360,6 +5379,13 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
     std::string where, err;
     if (!rtc::build(prep.prog, prep.dir, prep.path, prep.key_hex, &img, &where, &err))
         return sticky(where.c_str(), err);
+    struct ModGuard {
+        rtc::Module mod = nullptr;
+        ~ModGuard() {
+            if (mod != nullptr && driver_api().ModuleUnload != nullptr)
+                (void)driver_api().ModuleUnload(mod);
+        }
+    } mod_guard{img.mod};
     Built b = prep.b;
     b.fn = img.fn;
     if (!img.fns.empty()) b.fn2 = img.fns[0];
@@ -5421,7 +5447,12 @@ static ffi::Error build(int mode, int nkx, int nky, int nkz, int ns, bool f32,
                      prep.path.empty() ? "not cached (no cubin_dir)"
                                        : (img.from_disk ? prep.path.c_str() : (img.stored ? "stored" : "store FAILED")));
     }
-    *out = &(g_cache[key] = b);
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto [it, inserted] = g_cache.emplace(key, b);
+    if (inserted) {
+        mod_guard.mod = nullptr;
+    }
+    *out = &it->second;
     return ffi::Error::Success();
 }
 

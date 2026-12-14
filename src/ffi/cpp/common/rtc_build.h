@@ -85,6 +85,7 @@ inline constexpr const char* kOptOption = "--dopt=on";
 // without an opt-in).
 struct DriverApi {
     Result (*ModuleLoadData)(Module*, const void*) = nullptr;
+    Result (*ModuleUnload)(Module) = nullptr;
     Result (*ModuleGetFunction)(Function*, Module, const char*) = nullptr;
     Result (*LaunchKernel)(Function, unsigned, unsigned, unsigned,
                            unsigned, unsigned, unsigned, unsigned,
@@ -146,6 +147,7 @@ void mathdx_toolchain(const std::string& root, const std::string& cuda_inc, cons
 uint64_t key(const Program& p, std::string* missing);
 
 struct Image {
+    Module mod = nullptr;
     Function fn = nullptr;
     std::vector<Function> fns;                                   // p.entries, in order
     double ms = 0.0;

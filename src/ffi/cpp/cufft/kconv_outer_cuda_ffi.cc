@@ -231,11 +231,24 @@ static ffi::Error check_nvrtc_env(const CudaEnv& env, std::string_view mathdx_ro
                     "nvidia-mathdx wheel; fix: pip install nvidia-mathdx", ffi::ErrorCode::kFailedPrecondition);
     return ffi::Error::Success();
 }
+static bool is_transient_build_error(std::string_view msg) {
+    return msg.find("timeout") != std::string_view::npos ||
+           msg.find("lock") != std::string_view::npos ||
+           msg.find("OUT_OF_MEMORY") != std::string_view::npos ||
+           msg.find("out of memory") != std::string_view::npos ||
+           msg.find("INVALID_CONTEXT") != std::string_view::npos ||
+           msg.find("CONTEXT_IS_DESTROYED") != std::string_view::npos ||
+           msg.find("NOT_INITIALIZED") != std::string_view::npos ||
+           msg.find("DEINITIALIZED") != std::string_view::npos ||
+           msg.find("EBUSY") != std::string_view::npos ||
+           msg.find("EAGAIN") != std::string_view::npos;
+}
+
 static ffi::Error compile_outer_prog(const char* src, const char* prog_name,
                                      const char* kernel, std::vector<std::string> defs,
                                      const std::string& root, const std::string& cuda_inc,
                                      std::string_view cubin_dir, const std::string& file_stem,
-                                     int smem, rtc::Image* img, std::string* path_out) {
+                                     int smem, int smem_optin, rtc::Image* img, std::string* path_out) {
     rtc::Program prog;
     prog.src = src;
     prog.name = prog_name;
@@ -250,9 +263,28 @@ static ffi::Error compile_outer_prog(const char* src, const char* prog_name,
     if (!dir.empty()) *path_out = dir + "/" + file_stem + "_" + key_hex + ".cubin";
     std::string where, err;
     if (!rtc::build(prog, dir, *path_out, key_hex, img, &where, &err)) return fail(where.c_str(), err);
+    struct ModGuard {
+        rtc::Module mod = nullptr;
+        ~ModGuard() {
+            if (mod != nullptr && driver_api().ModuleUnload != nullptr)
+                (void)driver_api().ModuleUnload(mod);
+        }
+    } mod_guard{img->mod};
+    int stat_smem = 0;
+    const CUresult gr = driver_api().FuncGetAttribute(
+        &stat_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, img->fn);
+    if (gr != CUDA_SUCCESS) return fail("cuFuncGetAttribute", err_string(gr));
+    const long long total_smem = static_cast<long long>(smem) + static_cast<long long>(stat_smem);
+    if (total_smem > smem_optin) {
+        std::ostringstream os;
+        os << "got " << smem << " B dynamic + " << stat_smem << " B static = " << total_smem
+           << " B shared memory; want <= " << smem_optin << " B of opt-in shared memory on this device";
+        return fail("residency", os.str(), ffi::ErrorCode::kInvalidArgument);
+    }
     const CUresult cr = driver_api().FuncSetAttribute(
         img->fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem);
     if (cr != CUDA_SUCCESS) return fail("cuFuncSetAttribute", err_string(cr));
+    mod_guard.mod = nullptr;
     return ffi::Error::Success();
 }
 
@@ -272,11 +304,16 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
     if (ffi::Error e = query_cuda_env(&env); !e.success()) return e;
     const int eff_fma = (fma != 0 || !has_full_rate_dmma(env.cc_major, env.cc_minor)) ? 1 : 0;
     const Key key{env.ctx, nkx, nky, nkz, K, eff_fma, vreal};
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
-    if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kernel build (cached failure)", it->second);
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
+        if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kernel build (cached failure)", it->second);
+    }
     auto sticky = [&](ffi::Error e) {
-        g_fail.emplace(key, e.message());
+        if (!is_transient_build_error(e.message())) {
+            std::lock_guard<std::mutex> lock(g_mu);
+            g_fail.emplace(key, e.message());
+        }
         return e;
     };
     std::string cuda_inc, root;
@@ -307,7 +344,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
     std::string path;
     if (ffi::Error e = compile_outer_prog(kOuterSrc, "lrx_kconv_outer.cu", "lrx_kconv_outer",
                                           std::move(defs), root, cuda_inc, cubin_dir, stem.str(),
-                                          static_cast<int>(smem), &img, &path); !e.success())
+                                          static_cast<int>(smem), env.smem_optin, &img, &path); !e.success())
         return sticky(e);
     Built b;
     b.fn = img.fn; b.smem = b.smem_1v = static_cast<int>(smem); b.minb = minb; b.sms = env.sms;
@@ -326,7 +363,12 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
                      path.empty() ? "not cached (no cubin_dir)"
                                   : (img.from_disk ? path.c_str() : (img.stored ? "stored" : "store FAILED")));
     }
-    *out = &(g_cache[key] = b);
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto [it, inserted] = g_cache.emplace(key, b);
+    if (!inserted && img.mod != nullptr && driver_api().ModuleUnload != nullptr) {
+        (void)driver_api().ModuleUnload(img.mod);
+    }
+    *out = &it->second;
     return ffi::Error::Success();
 }
 
@@ -1566,11 +1608,16 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
 
     const int eff_fma = (fma != 0 || !has_full_rate_dmma(env.cc_major, env.cc_minor)) ? 1 : 0;
     const DKey key{env.ctx, nkx, nky, nkz, K, mb, conj_r, eff_fma, vstage, vreal};
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (auto it = g_dcache.find(key); it != g_dcache.end()) { *out = &it->second; return ffi::Error::Success(); }
-    if (auto it = g_dfail.find(key); it != g_dfail.end()) return fail("kernel build (cached failure)", it->second);
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (auto it = g_dcache.find(key); it != g_dcache.end()) { *out = &it->second; return ffi::Error::Success(); }
+        if (auto it = g_dfail.find(key); it != g_dfail.end()) return fail("kernel build (cached failure)", it->second);
+    }
     auto sticky = [&](ffi::Error e) {
-        g_dfail.emplace(key, e.message());
+        if (!is_transient_build_error(e.message())) {
+            std::lock_guard<std::mutex> lock(g_mu);
+            g_dfail.emplace(key, e.message());
+        }
         return e;
     };
     std::string cuda_inc, root;
@@ -1603,7 +1650,7 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     std::string path;
     if (ffi::Error e = compile_outer_prog(kDecodeSrc, "lrx_kconv_outer_decode.cu", "lrx_kconv_outer_decode",
                                           std::move(defs), root, cuda_inc, cubin_dir, stem.str(),
-                                          static_cast<int>(smem), &img, &path); !e.success())
+                                          static_cast<int>(smem), env.smem_optin, &img, &path); !e.success())
         return sticky(e);
     Built b;
     b.fn = img.fn; b.smem = static_cast<int>(smem); b.smem_1v = static_cast<int>(smem_1v);
@@ -1626,7 +1673,12 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
                      path.empty() ? "not cached (no cubin_dir)"
                                   : (img.from_disk ? path.c_str() : (img.stored ? "stored" : "store FAILED")));
     }
-    *out = &(g_dcache[key] = b);
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto [it, inserted] = g_dcache.emplace(key, b);
+    if (!inserted && img.mod != nullptr && driver_api().ModuleUnload != nullptr) {
+        (void)driver_api().ModuleUnload(img.mod);
+    }
+    *out = &it->second;
     return ffi::Error::Success();
 }
 
@@ -1754,7 +1806,13 @@ static ffi::Error KleadOuterDecode(cudaStream_t stream, ffi::ScratchAllocator sc
         na * nxb * nk * H * 32 >= (int64_t(1) << 31) || nb * nyb * nk * H * 32 >= (int64_t(1) << 31) ||
         nk * nc * nb * my >= (int64_t(1) << 31))
         return bad("an operand holds >= 2^31 elements (the load's 32-bit offsets); split the call");
-    if (bt * items * pairs == 0) return ffi::Error::Success();
+    if (bt * items * pairs == 0) {
+        if (A->size_bytes() > 0) {
+            if (cudaMemsetAsync(A->untyped_data(), 0, A->size_bytes(), stream) != cudaSuccess)
+                return fail("klead outer decode", "cudaMemsetAsync(empty A)");
+        }
+        return ffi::Error::Success();
+    }
     const Built* k = nullptr;
     if (ffi::Error e = build_decode(static_cast<int>(nkx), static_cast<int>(nky), static_cast<int>(nkz),
                                     static_cast<int>(4 * H), static_cast<int>(mb), conj_r ? 1 : 0, static_cast<int>(ksum),
