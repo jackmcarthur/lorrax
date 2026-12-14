@@ -126,13 +126,10 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     # Body and legacy fitting roles belong to their own constructions. A
     # coincident head-held coordinate stays independent in THIS pencil.
     fit.difference_update(held)
-    # Batch fit|held and baseline Gauss-Legendre orders into ONE callback evaluation
-    # so the head solver shares one warm-start sweep and one anchor schedule.
-    observe(
-        tuple(sorted(fit | held, key=lambda z: (z.real, z.imag)))
-        + tuple(map(complex, 1j * head_quadrature_rule(24)[0]))
-        + tuple(map(complex, 1j * head_quadrature_rule(48)[0]))
-    )
+    observe(sorted(fit|held,key=lambda z:(z.real,z.imag)))
+    # Batch both baseline Gauss-Legendre orders into one callback evaluation.
+    observe(tuple(map(complex,1j*head_quadrature_rule(24)[0]))
+            +tuple(map(complex,1j*head_quadrature_rule(48)[0])))
     inverse24,quad24=moment(24,observe_now=False)
     inverse48,quad48=moment(48,observe_now=False)
     if not np.isfinite([inverse24,inverse48]).all():
