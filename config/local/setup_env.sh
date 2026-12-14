@@ -27,24 +27,11 @@ if [[ -z "$UV" ]]; then
     UV="$HOME/.local/bin/uv"
 fi
 
-if [[ ! -x "$LORRAX_LOCAL_ENV/bin/python" ]]; then
-    "$UV" venv --python 3.12 "$LORRAX_LOCAL_ENV"
-fi
-
-echo "[local setup] installing LORRAX and JAX $LORRAX_LOCAL_JAX_VERSION (full pip CUDA closure)"
-"$UV" pip install --python "$LORRAX_LOCAL_ENV/bin/python" \
-    -e "$LORRAX_LOCAL_ROOT" \
-    "pytest>=8.0.0" cmake ninja \
-    "jax[cuda13]==$LORRAX_LOCAL_JAX_VERSION" \
-    nvidia-nvtx
-
-# The Mp libraries (and the header-only nvidia-mathdx) version independently of
-# the toolkit; install exactly the pinned set and nothing else (their dependency closures are already
-# satisfied by the jax[cuda13] install above).
-"$UV" pip install --python "$LORRAX_LOCAL_ENV/bin/python" --no-deps \
-    "nvidia-cusolvermp-cu13==$LORRAX_LOCAL_CUSOLVERMP_VERSION" \
-    "nvidia-cublasmp-cu13==$LORRAX_LOCAL_CUBLASMP_VERSION" \
-    "nvidia-mathdx==$LORRAX_LOCAL_MATHDX_VERSION"
+echo "[local setup] syncing locked LORRAX and CUDA 13 workspace into $LORRAX_LOCAL_ENV"
+(
+    cd "$LORRAX_LOCAL_ROOT"
+    UV_PROJECT_ENVIRONMENT="$LORRAX_LOCAL_ENV" "$UV" sync --frozen --extra cuda13 --group dev --group build
+)
 
 SITE="$(lorrax_local_site_packages)"
 CU13="$(lorrax_local_cuda_root)"
@@ -89,7 +76,7 @@ if [[ ! -e "$LORRAX_LOCAL_PHDF5/lib/libhdf5.so" ]]; then
     echo "[local setup] building parallel HDF5 $LORRAX_LOCAL_PHDF5_VERSION (once, ~5 min)"
     mkdir -p "$LORRAX_LOCAL_NATIVE"
     tarball="$LORRAX_LOCAL_NATIVE/hdf5-$LORRAX_LOCAL_PHDF5_VERSION.tar.gz"
-    [[ -e "$tarball" ]] || curl -sL -o "$tarball" \
+    [[ -e "$tarball" ]] || curl -fsL -o "$tarball" \
         "https://github.com/HDFGroup/hdf5/releases/download/hdf5_$LORRAX_LOCAL_PHDF5_VERSION/hdf5-$LORRAX_LOCAL_PHDF5_VERSION.tar.gz"
     tar xzf "$tarball" -C "$LORRAX_LOCAL_NATIVE"
     (

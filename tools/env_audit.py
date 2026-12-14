@@ -22,13 +22,9 @@ keep that set in sync with the grammar helpers the tree actually defines
 (``tools/lint/test_env_registry.py`` shares the same visitor and has the
 negative controls).
 
-OLD-INTERPRETER HONESTY: on Python < 3.8 string literals parse as
-``ast.Str``, not ``ast.Constant``.  The pre-2026-07-31 version tested only
-``ast.Constant`` and therefore printed NOTHING on the Frontera login
-node's python3 (3.7.0) — rc=0, empty report, indistinguishable from a
-tree with no env reads.  ``const_str`` below accepts both spellings, and
-the ``--selftest`` flag proves the walker sees a known fixture (run it if
-you doubt the interpreter).
+SELF-TEST HONESTY: ``const_str`` reads Python 3.12+ ``ast.Constant`` string
+literals, and the ``--selftest`` flag proves the walker sees a known fixture
+(run it if you doubt the interpreter).
 
 C++ ``getenv()`` reads are NOT covered by the AST walk; find those with
 ``grep -rn 'getenv(' src/ffi`` (``tools/lint/test_env_registry.py`` scans them
@@ -60,15 +56,9 @@ ENV_KWARG_CALLS = frozenset({"Gate"})
 
 
 def const_str(node):
-    """The str a literal node carries, or None.  Handles BOTH the modern
-    ``ast.Constant`` and the pre-3.8 ``ast.Str`` spelling (see module
-    docstring: testing only one of them made this tool a silent no-op on
-    python 3.7)."""
+    """The str a literal node carries, or None (Python 3.12+ ``ast.Constant``)."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
-    # Python < 3.8 (and deprecation-era trees): string literals are ast.Str.
-    if hasattr(ast, "Str") and isinstance(node, ast.Str):
-        return node.s
     return None
 
 

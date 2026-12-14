@@ -28,9 +28,9 @@ import shlex
 import time
 from typing import Callable, Sequence
 
+import runtime
 from runtime import (
     debug_print,
-    finalize_process,
     initialize_communicator_stack,
 )
 
@@ -78,7 +78,13 @@ def parse_chain_args(argv: Sequence[str] | None = None) -> list[tuple[str, list[
         "-s", "--stage", action="append", default=[],
         help="Repeatable stage spec ``name`` or ``name:args...`` (e.g. gw:'-i deck.in').",
     )
-    ns = parser.parse_args(list(argv) if argv is not None else None)
+    if argv is None:
+        runtime.read_verbose_switches()
+        parse_argv = None
+    else:
+        parse_argv = list(argv)
+        runtime.read_verbose_switches(parse_argv)
+    ns = parser.parse_args(parse_argv)
 
     plan: list[tuple[str, list[str]]] = []
     if ns.stages:
@@ -147,6 +153,7 @@ def run_chain(
         if rc != 0:
             return rc
         if idx + 1 < n_stages:
+            runtime.release_stage_caches()
             gc.collect()
     return 0
 
@@ -157,10 +164,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    rc = 1
-    try:
-        rc = main()
-    except SystemExit as exc:
-        rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-    finally:
-        finalize_process(rc)
+    runtime.run_main_and_finalize(main)

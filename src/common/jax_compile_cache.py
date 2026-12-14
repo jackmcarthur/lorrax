@@ -66,6 +66,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -107,7 +108,7 @@ class _CacheState:
         # this thread is compiling.
         self._compile_local = threading.local()
         self._ahead: dict = {}         # id(module) -> _Ahead, until its Compiled exists
-        self._ahead_once: dict = {}    # (id(program), arg_sig) -> Future for compile_ahead_once
+        self._ahead_once: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._pool = None              # compile_ahead's helper threads
         self.enabled = False
         self.dir = ""
@@ -142,6 +143,7 @@ class _CacheState:
         self._compile_sequence = 0
         self._publish_queue = None
         self._publish_thread = None
+        self.publish_errors: list[dict] = []
         self.probe_keys: set[str] = set()
         # Routes demoted at startup, name -> why: they change which programs
         # this run compiles, so the receipts and the startup facts carry them.
@@ -387,7 +389,7 @@ def _install_shard_slice_patch() -> None:
 # the one jax._src lookup this file observes (counts only; JAX decides)
 # ---------------------------------------------------------------------------
 def _install_observation_patch() -> None:
-    """Count persistent-cache probes and hits; rank 0 touches what it hits.
+    """Count persistent-cache probes and hits under ``_compile_event_lock``.
 
     ``get_executable_and_time`` is ``(cache_key, compile_options, backend,
     executable_devices, host_callbacks)`` on the supported 0.12 wheel (``runtime.jax_support``
@@ -402,8 +404,9 @@ def _install_observation_patch() -> None:
 
     @functools.wraps(_orig_get)
     def _observed_get(cache_key, *passthrough):
-        _STATE.probes += 1
-        _STATE.probe_keys.add(cache_key)
+        with _STATE._compile_event_lock:
+            _STATE.probes += 1
+            _STATE.probe_keys.add(cache_key)
         req = getattr(_STATE._compile_local, "current", None)
         if req is not None:
             req.cache_key = cache_key
@@ -412,13 +415,14 @@ def _install_observation_patch() -> None:
             executable, compile_time = _orig_get(cache_key, *passthrough)
         finally:
             dt = time.monotonic() - t0
-            _STATE.read_secs += dt
-            if threading.current_thread() is threading.main_thread():
-                _STATE.fg_read_secs += dt
+            is_main = threading.current_thread() is threading.main_thread()
+            with _STATE._compile_event_lock:
+                _STATE.read_secs += dt
+                if is_main:
+                    _STATE.fg_read_secs += dt
         if executable is not None:
-            _STATE.hits += 1
-            if _STATE.is_cache_writer and _STATE.namespace:
-                _touch((cache_key,))
+            with _STATE._compile_event_lock:
+                _STATE.hits += 1
             if (_STATE.compile_agreement_enabled and req is not None
                     and not req.published):
                 req.published = True
@@ -923,8 +927,34 @@ def _publisher_worker(q: "queue.Queue") -> None:
         state, module_name, key, occurrence = item
         try:
             _publish_compile_record(module_name, key, occurrence, state=state)
-        except Exception:                                  # noqa: BLE001
-            pass
+        except Exception as exc:                           # noqa: BLE001
+            _say(
+                f"ERROR: rank {state.proc_idx}/{state.n_proc}: failed to publish "
+                f"compile-agreement record for {module_name!r} "
+                f"(occurrence={occurrence}): {type(exc).__name__}: {exc}"
+            )
+            with state._compile_event_lock:
+                state.publish_errors.append({
+                    "rank": state.proc_idx,
+                    "module": module_name,
+                    "occurrence": occurrence,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+            # Best-effort error tombstone so a compiling peer refuses immediately
+            # instead of blocking forever waiting for this rank's key.
+            try:
+                _publish_compile_record(
+                    module_name,
+                    f"publish-error:{type(exc).__name__}:{exc}",
+                    occurrence,
+                    state=state,
+                )
+            except Exception as exc2:                      # noqa: BLE001
+                _say(
+                    f"ERROR: rank {state.proc_idx}/{state.n_proc}: failed to publish "
+                    f"error tombstone for {module_name!r} "
+                    f"(occurrence={occurrence}): {type(exc2).__name__}: {exc2}"
+                )
 
 
 def _enqueue_compile_record(module_name: str, key: str, occurrence: int) -> None:
@@ -1419,21 +1449,49 @@ def _ahead_arg_key(arg):
     return (type(arg), arg)
 
 
+def clear_compile_ahead_once() -> None:
+    """Clear cached :func:`compile_ahead_once` futures (e.g. between driver stages)."""
+    with _STATE._compile_event_lock:
+        _STATE._ahead_once.clear()
+
+
 def compile_ahead_once(program, *args) -> Future:
-    """Idempotent :func:`compile_ahead` deduplicated per ``(program, arg_signatures)``."""
+    """Idempotent :func:`compile_ahead` deduplicated per ``(program, arg_signatures)``.
+
+    Keyed through a :class:`weakref.WeakKeyDictionary` on ``program`` so a
+    garbage-collected program's ``id()`` can never alias a newly allocated
+    callable.
+    """
     try:
-        key = (id(program), tuple(_ahead_arg_key(a) for a in args))
-        hash(key)
+        arg_sig = tuple(_ahead_arg_key(a) for a in args)
+        hash(arg_sig)
+        weakref.ref(program)
     except TypeError:
         return compile_ahead(program, *args)
     s = _STATE
     with s._compile_event_lock:
-        fut = s._ahead_once.get(key)
-        if fut is not None and not (fut.done() and fut.exception() is not None):
-            return fut
+        try:
+            per_prog = s._ahead_once.get(program)
+        except TypeError:
+            per_prog = None
+            can_cache = False
+        else:
+            can_cache = True
+        if per_prog is not None:
+            fut = per_prog.get(arg_sig)
+            if fut is not None and not (fut.done() and fut.exception() is not None):
+                return fut
     fut = compile_ahead(program, *args)
-    with s._compile_event_lock:
-        s._ahead_once[key] = fut
+    if can_cache:
+        with s._compile_event_lock:
+            try:
+                per_prog = s._ahead_once.get(program)
+                if per_prog is None:
+                    per_prog = {}
+                    s._ahead_once[program] = per_prog
+                per_prog[arg_sig] = fut
+            except TypeError:
+                pass
     return fut
 
 
@@ -1504,13 +1562,18 @@ def compile_receipt(label: str, emit=None) -> str:
     ``emit`` writes the line (the SC map's record), else :func:`_say`.
     """
     s = _STATE
-    compiles, secs, hits = s.receipt_mark
-    delta_compiles = s.compiles - compiles
-    delta_hits = s.hits - hits
-    line = (f"{label} compile: real {delta_compiles} ({s.compile_secs - secs:.1f} s), "
+    with s._compile_event_lock:
+        compiles, secs, hits = s.receipt_mark
+        cur_compiles = s.compiles
+        cur_secs = s.compile_secs
+        cur_hits = s.hits
+        demotions = sorted(s.demotions)
+        s.receipt_mark = (cur_compiles, cur_secs, cur_hits)
+    delta_compiles = cur_compiles - compiles
+    delta_hits = cur_hits - hits
+    line = (f"{label} compile: real {delta_compiles} ({cur_secs - secs:.1f} s), "
             f"cache hits {delta_hits}"
-            + (f", demoted {', '.join(sorted(s.demotions))}" if s.demotions else ""))
-    s.receipt_mark = (s.compiles, s.compile_secs, s.hits)
+            + (f", demoted {', '.join(demotions)}" if demotions else ""))
     if s.proc_idx == 0:
         (emit or _say)(line)
     _check_cross_rank_hit_divergence(label, delta_compiles, delta_hits, emit=emit)
@@ -1539,35 +1602,37 @@ def _report_impl() -> None:
 def compile_cache_stats() -> dict:
     """Snapshot this rank's cache counters."""
     s = _STATE
-    return {
-        "enabled": s.enabled, "dir": s.dir, "n_proc": s.n_proc,
-        "proc_idx": s.proc_idx, "probes": s.probes, "hits": s.hits,
-        "compiles": s.compiles, "compile_secs": s.compile_secs,
-        "fg_compile_secs": s.fg_compile_secs, "fg_read_secs": s.fg_read_secs,
-        "cpu_heap_trims": s.cpu_heap_trims,
-        "cpu_heap_trim_bytes": s.cpu_heap_trim_bytes,
-        "cpu_heap_trim_secs": s.cpu_heap_trim_secs,
-        "compile_agreement_configured": s.compile_agreement_configured,
-        "compile_agreement_enabled": s.compile_agreement_enabled,
-        "compile_agreement_reason": s.compile_agreement_reason,
-        "compile_agreement_timeout_s": s.compile_agreement_timeout_s,
-        "compile_agreement_checks": s.compile_agreement_checks,
-        "compile_fingerprint_secs": s.compile_fingerprint_secs,
-        "compile_agreement_secs": s.compile_agreement_secs,
-        "compile_threads": compile_threads(),
-        "read_secs": s.read_secs, "namespace": s.namespace,
-        "is_cache_writer": s.is_cache_writer,
-        "node_local_cache": s.node_local,
-        "write_scope": (
-            "node-local; one elected writer per node-local cache directory"
-            if s.node_local else
-            "process-local; JAX writes on process 0 only"
-        ),
-        "hit_divergence_events": list(s.hit_divergence_events),
-        "keys": sorted(s.probe_keys),
-        "demotions": dict(s.demotions),
-        "vendor_caches": {k: os.environ.get(k) for k in s.vendor_caches},
-    }
+    with s._compile_event_lock:
+        return {
+            "enabled": s.enabled, "dir": s.dir, "n_proc": s.n_proc,
+            "proc_idx": s.proc_idx, "probes": s.probes, "hits": s.hits,
+            "compiles": s.compiles, "compile_secs": s.compile_secs,
+            "fg_compile_secs": s.fg_compile_secs, "fg_read_secs": s.fg_read_secs,
+            "cpu_heap_trims": s.cpu_heap_trims,
+            "cpu_heap_trim_bytes": s.cpu_heap_trim_bytes,
+            "cpu_heap_trim_secs": s.cpu_heap_trim_secs,
+            "compile_agreement_configured": s.compile_agreement_configured,
+            "compile_agreement_enabled": s.compile_agreement_enabled,
+            "compile_agreement_reason": s.compile_agreement_reason,
+            "compile_agreement_timeout_s": s.compile_agreement_timeout_s,
+            "compile_agreement_checks": s.compile_agreement_checks,
+            "compile_fingerprint_secs": s.compile_fingerprint_secs,
+            "compile_agreement_secs": s.compile_agreement_secs,
+            "compile_threads": compile_threads(),
+            "read_secs": s.read_secs, "namespace": s.namespace,
+            "is_cache_writer": s.is_cache_writer,
+            "node_local_cache": s.node_local,
+            "write_scope": (
+                "node-local; one elected writer per node-local cache directory"
+                if s.node_local else
+                "process-local; JAX writes on process 0 only"
+            ),
+            "hit_divergence_events": list(s.hit_divergence_events),
+            "publish_errors": list(s.publish_errors),
+            "keys": sorted(s.probe_keys),
+            "demotions": dict(s.demotions),
+            "vendor_caches": {k: os.environ.get(k) for k in s.vendor_caches},
+        }
 
 
 # the default location: one namespace per jax/jaxlib/FFI bundle, pruned by rank 0
@@ -1610,18 +1675,42 @@ def default_cache_root() -> Path:
 _FFI_IDENTITY_CACHE: dict[tuple, str] = {}
 
 
-def _ffi_identity() -> str:
-    """``ffi-<12 hex>``: the location-free native closure identity of the FFI legs
-    this process opened, or would open first
-    (:func:`lxkit.native_provider.native_closure_content_identity_or_expected`).
-    Every library a leg maps -- MPI, HDF5, LibSci, the GPU math/collective
+def _target_ffi_platform(platform: str | None = None) -> str:
+    """Deterministic target FFI leg key (``'CUDA'``, ``'ROCM'``, or ``'cpu'``).
+
+    Never branches on ``'jax' in sys.modules`` or on which ``.so`` files have
+    already been dlopened, so pre-JAX callers, Steps 6/7b/8, and post-SlabIO
+    ``native_cache_tag()`` queries always resolve the exact same target leg.
+    """
+    from lxkit import LEGS, leg_for_jax_platform, process_accelerator_leg
+
+    if platform is not None:
+        key = str(platform).strip()
+        if key in LEGS:
+            return key
+        if key.upper() in LEGS:
+            return key.upper()
+        leg = leg_for_jax_platform(key)
+        return leg.key if leg is not None else "cpu"
+    if os.environ.get("JAX_PLATFORM_NAME", "").strip().lower() == "cpu":
+        return "cpu"
+    accel = process_accelerator_leg()
+    return accel.key if accel is not None else "cpu"
+
+
+def _ffi_identity(platform: str | None = None) -> str:
+    """``ffi-<12 hex>``: the location-free native closure identity of this run's
+    target FFI leg (:func:`lxkit.native_provider.native_closure_content_identity_or_expected`).
+    Every library the leg maps -- MPI, HDF5, LibSci, the GPU math/collective
     libraries, the engine-private providers -- is in it by content hash, so a
     different library set is a different namespace and can never reuse an entry,
     while the same sealed bundle installed at two paths (an acceptance candidate
     and its published release) is one namespace.  ``noffi`` where no leg exists.
 
-    On GPU runs, skips hashing an unloaded ``cpu`` (host) leg, and memoizes the
-    computed tag across repeated startup queries (Steps 6, 7b, 8).
+    Target-leg selection is strictly static (:func:`_target_ffi_platform`): it
+    never inspects ``'jax' in sys.modules`` or whether ``liblorrax_ffi_host.so``
+    has been loaded yet, so ``scripts/perf_check.py``, Steps 6/7b/8, and
+    post-SlabIO ``native_cache_tag()`` always compute the exact same SHA-256.
     """
     try:
         from ffi.common import ffi_loader
@@ -1630,24 +1719,18 @@ def _ffi_identity() -> str:
     from lxkit import LEGS
     from lxkit import native_provider as _np
 
-    active_backend = ""
-    if "jax" in sys.modules:
-        try:
-            import jax as _jax
-            active_backend = str(_jax.default_backend()).lower()
-        except Exception:                                  # noqa: BLE001
-            active_backend = ""
-    on_gpu = active_backend not in ("", "cpu")
-    platforms = tuple(sorted(LEGS))
+    target_plat = _target_ffi_platform(platform)
+    loaded = ffi_loader.loaded_lib_path(target_plat)
+    cands = [Path(loaded)] if loaded else []
+    cands += [c for c in ffi_loader._candidate_paths(target_plat) if c.is_file()]
 
     def _state_key() -> tuple:
         return (
-            on_gpu,
-            tuple(
-                (p, ffi_loader.loaded_lib_path(p), os.environ.get(LEGS[p].so_env),
-                 id(_np._ENFORCED.get(_np._PLATFORM_LEG.get(p))))
-                for p in platforms
-            ),
+            target_plat,
+            loaded,
+            tuple(str(c) for c in cands),
+            os.environ.get(LEGS[target_plat].so_env),
+            id(_np._ENFORCED.get(_np._PLATFORM_LEG.get(target_plat))),
             bool(_np._REVERIFIED[0]),
         )
 
@@ -1657,18 +1740,14 @@ def _ffi_identity() -> str:
         return cached
 
     ids = []
-    for platform in platforms:
-        loaded = ffi_loader.loaded_lib_path(platform)
-        if on_gpu and platform == "cpu" and not loaded:
-            continue
-        cands = [Path(loaded)] if loaded else []
-        cands += [c for c in ffi_loader._candidate_paths(platform) if c.is_file()]
-        try:
-            ids.append(f"{platform}:{_np.native_closure_content_identity_or_expected(platform, cands)}")
-        except _np.ClosureNotEnforced:
-            continue                                       # no such leg here
-        except OSError as exc:                             # a leg that cannot load
-            ids.append(f"{platform}:unrecorded:{type(exc).__name__}")
+    try:
+        ids.append(
+            f"{target_plat}:{_np.native_closure_content_identity_or_expected(target_plat, cands)}"
+        )
+    except _np.ClosureNotEnforced:
+        pass                                               # no such leg here
+    except OSError as exc:                                 # a leg that cannot load
+        ids.append(f"{target_plat}:unrecorded:{type(exc).__name__}")
     result = "noffi" if not ids else "ffi-" + hashlib.sha256("|".join(ids).encode()).hexdigest()[:12]
     if len(_FFI_IDENTITY_CACHE) >= 16:
         _FFI_IDENTITY_CACHE.clear()
@@ -1676,10 +1755,10 @@ def _ffi_identity() -> str:
     return result
 
 
-def native_cache_tag() -> str:
+def native_cache_tag(platform: str | None = None) -> str:
     """The native closure component of any persistent cache's key (the same
     value the compile-cache namespace carries): see :func:`_ffi_identity`."""
-    return _ffi_identity()
+    return _ffi_identity(platform=platform)
 
 
 def cache_namespace() -> str:

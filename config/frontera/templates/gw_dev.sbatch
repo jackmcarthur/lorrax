@@ -25,7 +25,7 @@
 # ============================================================================
 #SBATCH -J gw_dev
 #SBATCH -p development
-#SBATCH -A PHY25006
+#SBATCH -A <YOUR_ACCOUNT>
 #SBATCH -N 8
 #SBATCH --ntasks-per-node=2
 #SBATCH -n 16
@@ -55,6 +55,7 @@ export LORRAX_BUNDLE="${LORRAX_BUNDLE:-$SCRATCH/lorrax_bundle/lorrax_cpu_bundle.
 # --- artifacts outside the repo (machine facts, $WORK-relative — no
 # user-literal paths; see env_vars.md §5 for why each is not auto-defaulted)
 export LORRAX_MPIWRAPPER_SO="${LORRAX_MPIWRAPPER_SO:-$WORK/lorrax_mpiwrapper/install/lib64/libmpiwrapper.so}"
+export LORRAX_FFI_HOST_SO="${LORRAX_FFI_HOST_SO:-$WORK/lorrax_ffi_wtA/build_host/liblorrax_ffi_host.so}"
 [ -f "$LORRAX_MPIWRAPPER_SO" ] || {
   echo "REFUSING: no MPIwrapper at $LORRAX_MPIWRAPPER_SO"
   echo "  build it (login node): config/frontera/build_mpiwrapper.sh"
@@ -131,7 +132,12 @@ fi
 
 # --- node-local runtime staging (frontera.md §3; loud fallback) ----
 . "$LORRAX_ROOT/config/frontera/stage_runtime.sh"
-export PYTHONPATH=$LORRAX_OVERLAY_DIR:$LORRAX_SRC_DIR
+export LORRAX_FFI_HOST_SO="${LORRAX_FFI_HOST_SO:-$WORK/lorrax_ffi_wtA/build_host/liblorrax_ffi_host.so}"
+_svc_pp=""
+for _s in "$(dirname "$LORRAX_SRC_DIR")"/services/*/src; do
+  [ -d "$_s" ] && _svc_pp="${_svc_pp}:${_s}"
+done
+export PYTHONPATH="${LORRAX_OVERLAY_DIR}:${LORRAX_SRC_DIR}${_svc_pp}"
 
 cd "$LORRAX_RUN_DIR"
 S=$SLURM_LOCALID

@@ -300,12 +300,32 @@ def refuse_old_deck_values(deck: str, params: dict) -> None:
             check_deck_value(deck, key, params[key])
 
 
+#: Installed console-script basenames (``[project.scripts]`` in root
+#: ``pyproject.toml``) -> canonical driver module name, so CLI flag renames
+#: refuse identically via console scripts and ``python -m <module>``.
+CONSOLE_SCRIPT_PROGRAMS: dict[str, str] = {
+    "lorrax-gw": "gw.gw_jax",
+    "gw_jax": "gw.gw_jax",
+    "lorrax-centroids": "centroid.kmeans_cli",
+    "lorrax-downfold": "gw.downfold_cli",
+    "lorrax-bse": "bse.bse_jax",
+    "lorrax-exciton-bands": "bse.exciton_bands",
+    "lorrax-htransform": "bandstructure.htransform",
+    "lorrax-qe2wfn": "file_io.qe2wfn",
+    "lorrax-dipole": "psp.get_dipole_mtxels",
+    "lorrax-kin-ion": "gw.kin_ion_io",
+    "lorrax-rotate-wfn": "postprocess.rotate_wfn_to_qp",
+    "lorrax-tdgw": "tdagw.tdgw_jax",
+}
+
+
 def main_program() -> str:
     """The running driver's module (``gw.gw_jax``), or the script's base name."""
     spec = getattr(sys.modules.get("__main__"), "__spec__", None)
     if spec is not None and spec.name:
         return spec.name
-    return os.path.splitext(os.path.basename(sys.argv[0] if sys.argv else ""))[0]
+    base = os.path.splitext(os.path.basename(sys.argv[0] if sys.argv else ""))[0]
+    return CONSOLE_SCRIPT_PROGRAMS.get(base, base)
 
 
 def old_cli_flags(argv: list[str], program: str | None = None) -> list[str]:

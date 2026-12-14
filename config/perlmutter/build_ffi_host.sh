@@ -221,9 +221,11 @@ unset _dynsyms
 
 # Build provenance beside the artifact — see the note in src/ffi/cpp/build.sh.
 _closure_sha="$("$LORRAX_VENV_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["record_sha256"])' "$SO_FILE.closure.json")"
+_cmake_cxx="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$BUILD/CMakeCache.txt" 2>/dev/null | head -1)"
+_cmake_cxx="${_cmake_cxx:-g++}"
 "$LORRAX_ROOT/src/ffi/cpp/stage/stamp_provenance.sh" "$SO_FILE" \
     "leg=host" \
-    "compiler=$(g++ --version 2>/dev/null | head -1)" \
+    "compiler=$("$_cmake_cxx" --version 2>/dev/null | head -1)" \
     "mpi=$LORRAX_PM_MPICH_MODULE" \
     "mpi_root=$LORRAX_PM_MPICH_ROOT" \
     "libsci=${LORRAX_PM_LIBSCI_MODULE}_mp" \

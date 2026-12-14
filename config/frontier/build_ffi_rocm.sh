@@ -12,24 +12,38 @@
 # CC supplies the HDF5 and MPI include paths, as on the host leg.
 # Overrides: LORRAX_OLCF_VENV, LORRAX_OLCF_ROCM, LORRAX_OLCF_MPICH,
 # LORRAX_OLCF_HDF5, LORRAX_ROCM_BUILD_DIR.
-set -eo pipefail
+set -euo pipefail
 ulimit -c 0
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+# Source the site MPI/HDF5/CMake pins BEFORE module loads and CMake/link so
+# lorrax_olcf_pin_mpi unloads darshan-runtime before any link runs.
+# shellcheck disable=SC1091
+source "$ROOT/config/frontier/ffi_mpi.sh"
 VENV=${LORRAX_OLCF_VENV:-$HOME/envs/lx-jax091-rocm7141}
+PRGENV_MOD=${LORRAX_OLCF_PRGENV:-$LORRAX_OLCF_PRGENV_MODULE}
 ROCM_MOD=${LORRAX_OLCF_ROCM:-rocm/7.14.1}
-MPICH_MOD=${LORRAX_OLCF_MPICH:-cray-mpich/9.0.1}
-HDF5_MOD=${LORRAX_OLCF_HDF5:-cray-hdf5-parallel/1.14.3.7}
+MPICH_MOD=${LORRAX_OLCF_MPICH:-$LORRAX_OLCF_MPICH_MODULE}
+HDF5_MOD=${LORRAX_OLCF_HDF5:-$LORRAX_OLCF_HDF5_MODULE}
+CMAKE_MOD=${LORRAX_OLCF_CMAKE:-$LORRAX_OLCF_CMAKE_MODULE}
 BUILD=${LORRAX_ROCM_BUILD_DIR:-$ROOT/src/ffi/cpp/build_rocm}
 
 export LMOD_PAGER=none
-module load PrgEnv-gnu/8.7.0 "$MPICH_MOD" "$HDF5_MOD" "$ROCM_MOD" cmake cray-python/3.12.12
+if ! type module >/dev/null 2>&1; then
+    # shellcheck disable=SC1091
+    source /opt/cray/pe/lmod/lmod/init/bash
+fi
+module load "$PRGENV_MOD"
+LORRAX_OLCF_MPICH_MODULE="$MPICH_MOD" lorrax_olcf_pin_mpi
+module load "$HDF5_MOD" "$ROCM_MOD" "$CMAKE_MOD" cray-python/3.12.12
 # No wrapper-injected LibSci: PrgEnv-gnu loads the site-default cray-libsci and
 # the CC wrapper would add its threaded pair to the link.  The leg's one host
 # BLAS is the sequential, locking OpenBLAS (build_openblas_seq.sh), which libelpa
 # links and resolves from its own prefix.
 module unload cray-libsci 2>/dev/null || true
+: "${HDF5_DIR:?cray-hdf5-parallel did not set HDF5_DIR}"
+: "${CRAY_MPICH_DIR:?cray-mpich did not set CRAY_MPICH_DIR}"
 # shellcheck disable=SC1091
-source "$VENV/bin/activate"         # cmake probes jax.ffi.include_dir() from here
+set +u; source "$VENV/bin/activate"; set -u   # cmake probes jax.ffi.include_dir() from here
 
 [ "${1:-}" = "--fresh" ] && rm -rf "$BUILD"
 # ELPA, the ROCM distributed eigh (config/frontier/build_elpa_hip.sh): its
@@ -64,8 +78,8 @@ cmake -S "$ROOT/src/ffi/cpp" -B "$BUILD" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER=CC \
     -DHDF5_ROOT="$HDF5_DIR" \
-    -DLORRAX_MPI_INCLUDE_DIR="$MPICH_DIR/include" \
-    -DLORRAX_MPICH_LIB_DIR="$MPICH_DIR/lib"
+    -DLORRAX_MPI_INCLUDE_DIR="$CRAY_MPICH_DIR/include" \
+    -DLORRAX_MPICH_LIB_DIR="$CRAY_MPICH_DIR/lib"
 cmake --build "$BUILD" -j 16
 SO="$BUILD/liblorrax_ffi_rocm.so"
 echo "[build_ffi_rocm] built $SO"
@@ -79,8 +93,6 @@ nm -D --defined-only "$SO" | grep -E " T (lrx_|lorrax_ffi_|Phdf)" | awk '{print 
 # ELPA prefix (libelpa and its OpenBLAS) from the leg's own RUNPATH, MPI/HDF5 from the
 # pinned directories.  The loader opens exactly those files and refuses a
 # process that maps another copy of any of them.
-# shellcheck disable=SC1091
-source "$ROOT/config/frontier/ffi_mpi.sh"
 "$VENV/bin/python" "$ROOT/src/ffi/cpp/stage/write_checkout_closure.py" "$SO" \
     --python "$VENV/bin/python" --library-dirs "$LORRAX_OLCF_RUNTIME_LIB_DIRS" || {
         echo "[build_ffi_rocm] FAILED: dependency closure" >&2; exit 1; }

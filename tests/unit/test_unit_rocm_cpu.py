@@ -55,7 +55,8 @@ def _configure(monkeypatch, dependency):
     monkeypatch.setattr(owner, '_process_leg',
                         lambda: SimpleNamespace(key='ROCM', blas_host_warmup=('float64', 'complex128')))
     monkeypatch.setattr(jax, 'local_devices', lambda: [
-        SimpleNamespace(local_hardware_id=i) for i in (3, 1, 3)])
+        SimpleNamespace(local_hardware_id=i, platform='gpu',
+                        device_kind='AMD Instinct MI250X') for i in (3, 1, 3)])
     def no_gemm(*a, **kw):
         raise AssertionError('preload compiled a GEMM')
     monkeypatch.setattr(jax, 'jit', no_gemm)

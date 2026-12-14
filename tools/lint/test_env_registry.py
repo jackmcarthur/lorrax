@@ -2,7 +2,7 @@
 
 RUNNABLE ON THE LOGIN NODE with plain ``python3`` — no jax, no h5py::
 
-    cd /work2/08271/jackmc/frontera/lorrax
+    cd <repo-root>
     python3 tools/lint/test_env_registry.py
 
 (also collects under pytest.)
