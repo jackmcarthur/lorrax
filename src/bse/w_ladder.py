@@ -233,9 +233,18 @@ def check_wbse_memory_limit(
     psi_one_side = 16 * nk * (nc + nv) * ns * n_mu
     psi_ring_bytes = 2 * (psi_one_side // px + psi_one_side // py)
     pair_vec_bytes = (32 * nc * nv * nk) // p
-    krylov_vecs = max(1, int(max_krylov_vecs)) + 2 * max(0, int(deflation_rank)) + 4
+    # 3*deflation_rank covers (U_q, K_q, hoisted C_z_conj).
+    krylov_vecs = max(1, int(max_krylov_vecs)) + 3 * max(0, int(deflation_rank)) + 4
     krylov_bytes = krylov_vecs * pair_vec_bytes
-    required_bytes = w_r_bytes + psi_ring_bytes + krylov_bytes
+    w_r_already_resident = bool(
+        room_bytes is None and include_w and isinstance(w_arr, jax.Array)
+    )
+    # When room_bytes comes from live _lx_memory.room(), an already-allocated W_R
+    # is already deducted from room_bytes; do not double-count it against free room.
+    required_bytes = (
+        (psi_ring_bytes + krylov_bytes) if w_r_already_resident
+        else (w_r_bytes + psi_ring_bytes + krylov_bytes)
+    )
 
     if room_bytes is None:
         run_state = _lx_memory.run()
@@ -541,14 +550,20 @@ def _choose_gmres_batch_size(dq: dict, mesh_xy: Mesh, chunk: int,
     else:
         budget_b = 4 << 30
     b_max = max(1, min(int(cap), chunk, budget_b // per_b_bytes))
-    best = 1
-    for cand in (96, 64, 48, 32, 24, 16, 12, 8, 6, 4, 2, 1):
-        if cand <= b_max:
-            if chunk % cand == 0:
-                return cand
-            if best == 1:
-                best = cand
-    return best
+    cands = tuple(c for c in (96, 64, 48, 32, 24, 16, 12, 8, 6, 4, 2, 1) if c <= b_max)
+    if not cands:
+        return 1
+    # Prefer an exact divisor of chunk only when it stays >= half of b_max;
+    # otherwise pick the candidate in [b_max//2, b_max] with minimal padded
+    # work so awkward tile_units widths (266, 714, 1064) never collapse B by 10-30x.
+    floor_b = max(1, (b_max + 1) // 2)
+    for cand in cands:
+        if cand >= floor_b and chunk % cand == 0:
+            return cand
+    high = [c for c in cands if c >= floor_b]
+    if high:
+        return min(high, key=lambda c: (((chunk + c - 1) // c) * c, -c))
+    return cands[0]
 
 
 _HERM_CHECK_CACHE: dict = {}
@@ -1042,17 +1057,17 @@ def sweep_q_wedge(
     z_list_ry = np.asarray(z_list_ry, dtype=np.complex128)
     if deflation_rank is None:
         deflation_rank = LADDER_DEFLATION_RANK if include_w else 0
-    check_wbse_memory_limit(
-        data, mesh_xy, include_w=include_w,
-        max_krylov_vecs=min(int(gmres_max_iter), 64),
-        deflation_rank=int(deflation_rank),
-    )
     physical = bool(data.get("physical_branches", False))
     op_fn = partial(ladder_matvec_operands if physical else matvec_operands,
                     include_W=include_w)
     moment_actions = None
     locked_b_size = int(gmres_batch_size) if gmres_batch_size is not None else None
     data = _psi_at_rest_2d(data, mesh_xy)
+    check_wbse_memory_limit(
+        data, mesh_xy, include_w=include_w,
+        max_krylov_vecs=min(int(gmres_max_iter), 64),
+        deflation_rank=int(deflation_rank),
+    )
     probe_planned = False
 
     import time as _time

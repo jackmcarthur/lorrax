@@ -931,7 +931,11 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
     if _all_k.size:
         _k_lo, _k_hi = int(_all_k.min()), int(_all_k.max())
         _k_span = str(_k_lo) if _k_lo == _k_hi else f"{_k_lo}-{_k_hi}"
-        _t_details.append(("poles", f"{_k_span} real Ritz poles per q on {nq} {_q_tag} ({len(dense_fit)} fit supports)"))
+        _n_fit = len(recipe["fit_ids"])
+        _n_line = _n_fit - len(dense_fit)
+        _fit_desc = (f"{_n_fit} fit supports: {_n_line} line + {len(dense_fit)} imag"
+                     if _n_line > 0 else f"{_n_fit} fit supports")
+        _t_details.append(("poles", f"{_k_span} real Ritz poles per q on {nq} {_q_tag} ({_fit_desc})"))
     # Surface passivity, held-out accuracy, reciprocity, and Gram conditioning receipts.
     if receipts:
         _wc_errs, _dwc_errs, _g_conds, _recip_vals = [], [], [], []

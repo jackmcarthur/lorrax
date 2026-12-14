@@ -48,7 +48,8 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     scalar_tol=float(recipe['bank_rule_tolerance'])
     sample_tol=float(recipe['direction_cutoff'])
     static_tol=shared_real_pole_gates_v1_r3b['retained_subspace_moments']['threshold']
-    cap=int(shared_real_pole_v1_r3b[recipe['accuracy']].get('sample_cap',
+    cap=int(shared_real_pole_v1_r3b.get(recipe['accuracy'],
+        shared_real_pole_v1_r3b['production']).get('sample_cap',
         shared_real_pole_v1_r3b['production']['sample_cap']))
     if not np.isfinite([eta,scalar_tol,sample_tol]).all() or min(eta,scalar_tol,sample_tol)<=0:
         raise ValueError('GATE ladder_head_budget: positive finite inherited accuracy budgets required')
