@@ -575,6 +575,9 @@ def _fit_mubatch(
     store_bytes, placement = zstore_layout(
         Q, int(mb.n_batch) * b, int(g_axis.carrier), n_vertex=len(vertices),
         n_ranks=P_, host_budget_bytes=host_budget)
+    from common.collectives import tier_pin_policy as _tier_pin_pol
+    if _tier_pin_pol() == "host" and placement == "disk":
+        placement = "host"
     resolved_plan = replace(
         plan, b=b, n_batch=int(mb.n_batch), c_out=int(c_out), n_blk=int(n_blk),
         store_bytes=store_bytes, placement=placement, host_budget_bytes=host_budget)
@@ -1301,7 +1304,64 @@ def fit_zeta_to_h5(
             # Multi-term channels hoist D_l/D_r SUMMA GEMMs across all terms
             # in one pass and fuse pad-diagonal regularization directly.
             need_pad_diag = (n_rmu_solve == n_rmu_padded and n_rmu_padded > n_rmu)
-            _c_host_staged = bool(v == 0 and getattr(mubatch_plan, "b_host_staged", False))
+            from common.collectives import (
+                disk_q_spill_policy as _disk_q_pol,
+                is_q_spill as _is_q_spill,
+                release_host_spill as _release_host_spill,
+                should_use_disk_q_spill as _should_disk_q,
+                tier_pin_policy as _tier_pin_pol,
+            )
+            _tier_pin_v = _tier_pin_pol()
+            _c_px, _c_py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            _c_ranks = max(1, _c_px * _c_py)
+            _c_m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(_c_ranks)
+            _c_qm_bytes = float(n_q_disk) * _c_m_bytes
+            _c_is_cuda = any(
+                str(getattr(d, "platform", "")).lower() == "cuda"
+                for d in mesh_xy.local_devices
+            )
+            _c_budget_est = (
+                float(mubatch_plan.budget_bytes)
+                if (mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0))
+                else 0.0
+            )
+            _c_eigh_extra = (
+                (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
+                else (5.0 if n_q_disk > 1 else 6.0)
+            ) * _c_m_bytes
+            _c_fac_needs_1q_host = bool(
+                v == 0
+                and (not _is_cpu_mesh)
+                and (n_q_disk > 1)
+                and (_c_budget_est > 0.0)
+                and (_faces_bytes + _c_qm_bytes + _c_eigh_extra > _c_budget_est)
+            )
+            _b_plan_staged = bool(getattr(mubatch_plan, "b_host_staged", False))
+            if _tier_pin_v == "gpu" and not _c_fac_needs_1q_host:
+                _b_plan_staged = False
+            _c_host_staged = bool(v == 0 and (_b_plan_staged or _c_fac_needs_1q_host))
+            _c_disk_spill = False
+            _c_disk_dir = None
+            if _c_host_staged:
+                _c_host_budget = None
+                if _disk_q_pol() == "auto" and _tier_pin_v == "auto" and not _is_cpu_mesh:
+                    try:
+                        from common.gpu_utils import host_bytes_per_process as _hbp
+                        _c_host_budget = float(_hbp(0.80))
+                    except Exception:
+                        _c_host_budget = None
+                _c_disk_spill = _should_disk_q(
+                    qm_bytes=_c_qm_bytes,
+                    host_budget_bytes=_c_host_budget,
+                    live_host_bytes=0.0,
+                    is_cpu=_is_cpu_mesh,
+                )
+                if _c_disk_spill:
+                    _c_disk_dir = (
+                        scratch_dir
+                        if scratch_dir
+                        else os.path.join(os.getcwd(), "tmp")
+                    )
             C_q = c_q_from_psi_sm(
                 kgrid=kgrid, mesh_xy=mesh_xy,
                 psi_mun_parent=psi_mun_parent, psi_nmu_parent=psi_nmu_parent,
@@ -1313,10 +1373,12 @@ def fit_zeta_to_h5(
                 n_logical=(float(n_rmu) if need_pad_diag else None),
                 equal_windows=(not _complete_pairs),
                 terms=terms,
-                return_q_host_spill=_c_host_staged)
-            from common.collectives import QHostSpill as _CQHostSpill
-            if isinstance(C_q, _CQHostSpill):
+                return_q_host_spill=_c_host_staged,
+                use_disk_spill=_c_disk_spill,
+                disk_spill_dir=_c_disk_dir)
+            if _is_q_spill(C_q):
                 if tuple(int(s) for s in C_q.shape) != (n_q_disk, n_rmu_padded, n_rmu_padded):
+                    _release_host_spill(C_q)
                     raise ValueError(
                         f"CCT host-stream C_q shape {tuple(C_q.shape)} != "
                         f"{(n_q_disk, n_rmu_padded, n_rmu_padded)}"
@@ -1395,7 +1457,7 @@ def fit_zeta_to_h5(
                 _local_ws = float(max(1, _q_per_rank)) * 5.5 * _eigh_n2
                 _single_ws = 5.5 * _eigh_n2
                 _tiles_mesh = (_eigh_mu % _eigh_px == 0 and _eigh_mu % _eigh_py == 0)
-                _c_is_host = isinstance(C_q_flat, _CQHostSpill)
+                _c_is_host = _is_q_spill(C_q_flat)
                 _local_ok = (
                     _linalg_mode != "distributed"
                     and (not _c_is_host)
@@ -1408,9 +1470,13 @@ def fit_zeta_to_h5(
                     _eigh_peak_est = _eigh_psi_dev + _eigh_f + 2.0 * _eigh_qm + _local_ws
                     _eigh_host_growth = 0.0
                 else:
-                    _dist_extra = (5.0 * _eigh_m if n_q_disk > 1 else 6.0 * _eigh_m) + _eigh_ctx
+                    _dist_mult = (
+                        (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
+                        else (5.0 if n_q_disk > 1 else 6.0)
+                    )
+                    _dist_extra = _dist_mult * _eigh_m + _eigh_ctx
                     if _c_is_host:
-                        # C_q_flat is already in QHostSpill and consume=True reuses it
+                        # C_q_flat is already in QHostSpill / QDiskSpill and consume=True reuses it
                         # in-place for B_host (0 B net new host allocation).
                         _eigh_peak_est = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
                         _eigh_host_growth = 0.0
@@ -1423,7 +1489,10 @@ def fit_zeta_to_h5(
                             (_eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m)
                             if _will_1q_spill else _res_est
                         )
-                        _eigh_host_growth = _eigh_qm if _will_1q_spill else 0.0
+                        _eigh_host_growth = (
+                            0.0 if (_will_1q_spill and _c_disk_spill)
+                            else (_eigh_qm if _will_1q_spill else 0.0)
+                        )
                 if not _is_cpu_mesh:
                     try:
                         from common.gpu_utils import shared_device_room as _shared_dev_room
@@ -1451,7 +1520,13 @@ def fit_zeta_to_h5(
                         C_q_flat, mesh_xy, vertex_mu_L=v,
                         n_rmu_logical=n_rmu_solve, solver_kind=_kind,
                         zeta_rcond=zeta_rcond, consume=(v == 0),
-                        return_q_host_spill=_c_host_staged)
+                        return_q_host_spill=_c_host_staged,
+                        use_disk_spill=_c_disk_spill,
+                        disk_spill_dir=_c_disk_dir)
+            except BaseException:
+                if _is_q_spill(C_q_flat):
+                    _release_host_spill(C_q_flat)
+                raise
             finally:
                 if _vac_carrier is not None:
                     psi_nmu_parent = _vac_carrier.psi_nmu
@@ -1459,16 +1534,15 @@ def fit_zeta_to_h5(
             if v == 0:
                 # The charge cut's kept rank, read on the host by its report.
                 _charge_rank = cplus.take_rank()
-            # The charge factor is one array (or QHostSpill); a current factor is (factor, piv).
+            # The charge factor is one array (or QHostSpill/QDiskSpill); a current factor is (factor, piv).
             L_q, lu_piv = _factor if v != 0 else (_factor, None)
             if v != 0 and lu_piv is None:
                 _kind = 'inverse'      # the mesh route: C⁻¹ on the face (core.transverse_factor_layout)
-            from common.collectives import QHostSpill as _QHostSpill
-            _is_b_host = isinstance(L_q, _QHostSpill)
+            _is_b_host = _is_q_spill(L_q)
             if not _is_b_host:
                 timing.stage_wait(L_q)
             log.debug(f"  μ_L={v} factor: {_kind} -> "
-                     f"{'hoisted pivoted LU' if lu_piv is not None else 'C^-1 on the face' if _kind == 'inverse' else 'B on host (QHostSpill)' if _is_b_host else 'B on the face'} "
+                     f"{'hoisted pivoted LU' if lu_piv is not None else 'C^-1 on the face' if _kind == 'inverse' else 'B staged (QSpill)' if _is_b_host else 'B on the face'} "
                      f"{tuple(L_q.shape)}, back-solve {'on the q owners' if lu_piv is not None else 'on the face'}")
         with timing.section("zeta_fit.factor_residency"):
             L_q, lu_piv = zeta_factor_resident(
@@ -1898,8 +1972,11 @@ class _Tier3ChannelRunner:
         store_bytes, placement = zstore_layout(
             Q, int(mb.n_batch) * b, int(self.g_axis.carrier),
             n_vertex=len(self.vertices), n_ranks=P_, host_budget_bytes=host_budget)
+        from common.collectives import tier_pin_policy as _t3_tier_pin
         if zstore_placement is not None:
             placement = str(zstore_placement)
+        elif _t3_tier_pin() == "host" and placement == "disk":
+            placement = "host"
         self.resolved_plan = replace(
             plan, b=b, n_batch=int(mb.n_batch), c_out=self.c_out, n_blk=self.n_blk,
             store_bytes=store_bytes, placement=placement, host_budget_bytes=host_budget)
@@ -2356,17 +2433,35 @@ def stream_parent_psi_and_zstores(
                 return buf
             return _alloc_slab(nb_slab)
 
-        def _pull_conj_host_chunk(raw_dev):
+        def _start_conj_chunk(raw_dev):
+            """Launch non-blocking GPU conjugate (+ async D2H on host-pass tier) so it overlaps next WFN read."""
             conj_dev = _conj_donate_program(mesh_xy)(raw_dev)
+            if is_host_passes:
+                for sh in conj_dev.addressable_shards:
+                    if hasattr(sh.data, "copy_to_host_async"):
+                        sh.data.copy_to_host_async()
+            return conj_dev
+
+        def _finish_conj_chunk(conj_dev):
+            """Materialize already-started GPU conjugate / async D2H chunk and release device buffer."""
+            if not is_host_passes:
+                return conj_dev
             try:
                 return {
-                    coords[id(sh.device)]: np.asarray(jax.device_get(sh.data))
+                    coords[id(sh.device)]: np.asarray(sh.data)
                     for sh in conj_dev.addressable_shards
                 }
             finally:
                 if hasattr(conj_dev, "delete") and not conj_dev.is_deleted():
                     conj_dev.delete()
                 del conj_dev
+
+        def _discard_pending_g(pending):
+            if pending is None:
+                return
+            _p_dev = pending[2]
+            if hasattr(_p_dev, "delete") and not _p_dev.is_deleted():
+                _p_dev.delete()
 
         def _copy_into_slab(dst, src_data, src0: int, dst0: int, n_copy: int):
             if n_copy <= 0:
@@ -2390,34 +2485,52 @@ def stream_parent_psi_and_zstores(
             # Symmetric L == R Tier 3: diagonal passes during the 1st read + off-diagonal a < b.
             n_sym_passes = len(sym_blocks) * (len(sym_blocks) + 1) // 2
             slab_cur = _alloc_slab(nb_l_car)
-            state = {"slab": slab_cur, "blk_idx": 0}
+            state = {"slab": slab_cur, "blk_idx": 0, "pending_g": None}
+
+            def _apply_sym_chunk(lo_p: int, wc_p: int, conj_dev_p):
+                src_data = _finish_conj_chunk(conj_dev_p)
+                try:
+                    while state["blk_idx"] < len(sym_blocks):
+                        idx_b = state["blk_idx"]
+                        s0, s1 = sym_blocks[idx_b]
+                        if lo_p + wc_p <= s0:
+                            break
+                        f0, l0 = max(lo_p, s0), min(lo_p + wc_p, s1)
+                        if l0 > f0:
+                            if f0 == s0:
+                                state["slab"] = _zero_slab(
+                                    state["slab"], nb_l_car, valid_len=(s1 - s0))
+                            state["slab"] = _copy_into_slab(
+                                state["slab"], src_data, f0 - lo_p, f0 - s0, l0 - f0)
+                        if lo_p + wc_p >= s1:
+                            for rnr in all_runners:
+                                rnr.run_pass(
+                                    l_len=s1 - s0, r_len=0, psi_l=state["slab"], psi_r=None,
+                                    include_l_in_r=0.0, accumulate=(idx_b > 0), diag=True,
+                                    pass_idx=idx_b, n_passes=n_sym_passes)
+                            state["blk_idx"] += 1
+                        else:
+                            break
+                finally:
+                    if (not is_host_passes) and hasattr(src_data, "delete") and not src_data.is_deleted():
+                        src_data.delete()
+
+            def _sym_completes_block(lo_c: int, wc_c: int) -> bool:
+                idx_b = state["blk_idx"]
+                return idx_b < len(sym_blocks) and (lo_c + wc_c >= sym_blocks[idx_b][1])
 
             def _on_g_chunk_sym(lo: int, wc: int, g_box: list):
-                if is_host_passes:
-                    src_data = _pull_conj_host_chunk(g_box.pop())
+                if state["pending_g"] is not None:
+                    pend = state["pending_g"]
+                    state["pending_g"] = None
+                    _apply_sym_chunk(*pend)
+                conj_dev = _start_conj_chunk(g_box.pop())
+                if _sym_completes_block(lo, wc):
+                    # Flush immediately at pass boundaries so run_pass sees +0 B extra GPU chunk.
+                    _apply_sym_chunk(lo, wc, conj_dev)
                 else:
-                    src_data = _conj_donate_program(mesh_xy)(g_box.pop())
-                while state["blk_idx"] < len(sym_blocks):
-                    idx_b = state["blk_idx"]
-                    s0, s1 = sym_blocks[idx_b]
-                    if lo + wc <= s0:
-                        break
-                    f0, l0 = max(lo, s0), min(lo + wc, s1)
-                    if l0 > f0:
-                        if f0 == s0:
-                            state["slab"] = _zero_slab(
-                                state["slab"], nb_l_car, valid_len=(s1 - s0))
-                        state["slab"] = _copy_into_slab(
-                            state["slab"], src_data, f0 - lo, f0 - s0, l0 - f0)
-                    if lo + wc >= s1:
-                        for rnr in all_runners:
-                            rnr.run_pass(
-                                l_len=s1 - s0, r_len=0, psi_l=state["slab"], psi_r=None,
-                                include_l_in_r=0.0, accumulate=(idx_b > 0), diag=True,
-                                pass_idx=idx_b, n_passes=n_sym_passes)
-                        state["blk_idx"] += 1
-                    else:
-                        break
+                    # Interior chunk: overlap GPU conj + async D2H behind next WFN.h5 read!
+                    state["pending_g"] = (lo, wc, conj_dev)
 
             try:
                 loaded = load_parent_psi_G(
@@ -2431,6 +2544,10 @@ def stream_parent_psi_and_zstores(
                     bispinor_lift=bispinor_lift, k_domain=k_domain,
                     mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
                     print_fn=print_fn)
+                if state["pending_g"] is not None:
+                    pend = state["pending_g"]
+                    state["pending_g"] = None
+                    _apply_sym_chunk(*pend)
                 _release_slab(state["slab"])
                 state["slab"] = None
                 # Off-diagonal pairs (a < b): load S_a and S_b with placement='host'/'device'.
@@ -2487,6 +2604,8 @@ def stream_parent_psi_and_zstores(
                         _release_slab(psi_b)
                     _release_slab(psi_a)
             finally:
+                _discard_pending_g(state.get("pending_g"))
+                state["pending_g"] = None
                 _release_slab(state.get("slab"))
             return SimpleNamespace(
                 faces=loaded.faces,
@@ -2503,64 +2622,86 @@ def stream_parent_psi_and_zstores(
         if is_host_passes:
             psi_l_buf = _zero_slab(psi_l_buf, nb_l_car, valid_len=nb_l_log)
         psi_r_buf = _alloc_slab(nb_r_car)
-        state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0}
+        state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0, "pending_g": None}
+
+        def _apply_asym_chunk(lo_p: int, wc_p: int, conj_dev_p):
+            src_data = _finish_conj_chunk(conj_dev_p)
+            try:
+                # Step A: accumulate into psi_L over [b0_l, b1_l_log).
+                f_l, l_l = max(lo_p, b0_l), min(lo_p + wc_p, b1_l_log)
+                if l_l > f_l:
+                    state["psi_l"] = _copy_into_slab(
+                        state["psi_l"], src_data, f_l - lo_p, f_l - b0_l, l_l - f_l)
+
+                # Step B: fill and fire completed right-window passes in order.
+                while state["pass_idx"] < len(r_splits):
+                    m = state["pass_idx"]
+                    r0, r1 = r_splits[m]
+                    if r0 == r1:
+                        # Empty right extra pass (R_1 == L): fires once psi_L is complete.
+                        if lo_p + wc_p < b1_l_log:
+                            break
+                        state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car, valid_len=0)
+                        for rnr in all_runners:
+                            rnr.run_pass(
+                                l_len=nb_l_log, r_len=0,
+                                psi_l=state["psi_l"], psi_r=state["psi_r"],
+                                include_l_in_r=(1.0 if m == 0 else 0.0),
+                                accumulate=(m > 0), diag=False,
+                                pass_idx=m, n_passes=len(r_splits))
+                        state["pass_idx"] += 1
+                        continue
+                    if lo_p + wc_p <= r0:
+                        break
+                    f_r, l_r = max(lo_p, r0), min(lo_p + wc_p, r1)
+                    if l_r > f_r:
+                        if f_r == r0:
+                            state["psi_r"] = _zero_slab(
+                                state["psi_r"], nb_r_car, valid_len=(r1 - r0))
+                        state["psi_r"] = _copy_into_slab(
+                            state["psi_r"], src_data, f_r - lo_p, f_r - r0, l_r - f_r)
+                    if lo_p + wc_p >= r1:
+                        for rnr in all_runners:
+                            rnr.run_pass(
+                                l_len=nb_l_log, r_len=r1 - r0,
+                                psi_l=state["psi_l"], psi_r=state["psi_r"],
+                                include_l_in_r=(1.0 if m == 0 else 0.0),
+                                accumulate=(m > 0), diag=False,
+                                pass_idx=m, n_passes=len(r_splits))
+                        state["pass_idx"] += 1
+                        continue
+                    break
+            finally:
+                if (not is_host_passes) and hasattr(src_data, "delete") and not src_data.is_deleted():
+                    src_data.delete()
+
+        def _asym_completes_pass(lo_c: int, wc_c: int) -> bool:
+            m = state["pass_idx"]
+            if m >= len(r_splits):
+                return False
+            r0, r1 = r_splits[m]
+            if r0 == r1:
+                return (lo_c + wc_c) >= b1_l_log
+            return (lo_c + wc_c) >= r1
 
         def _on_g_chunk_asym(lo: int, wc: int, g_box: list):
+            if state["pending_g"] is not None:
+                pend = state["pending_g"]
+                state["pending_g"] = None
+                _apply_asym_chunk(*pend)
             if state["pass_idx"] >= len(r_splits) and lo >= b1_l_log:
                 # Trailing [b4_fit, b4_full) tail (zeta_nband < b4): faces only!
                 raw = g_box.pop()
                 if hasattr(raw, "delete") and is_host_passes and not raw.is_deleted():
                     raw.delete()
                 return
-            if is_host_passes:
-                src_data = _pull_conj_host_chunk(g_box.pop())
+            conj_dev = _start_conj_chunk(g_box.pop())
+            if _asym_completes_pass(lo, wc):
+                # Flush immediately at pass boundaries so run_pass sees +0 B extra GPU chunk.
+                _apply_asym_chunk(lo, wc, conj_dev)
             else:
-                src_data = _conj_donate_program(mesh_xy)(g_box.pop())
-
-            # Step A: accumulate into psi_L over [b0_l, b1_l_log).
-            f_l, l_l = max(lo, b0_l), min(lo + wc, b1_l_log)
-            if l_l > f_l:
-                state["psi_l"] = _copy_into_slab(
-                    state["psi_l"], src_data, f_l - lo, f_l - b0_l, l_l - f_l)
-
-            # Step B: fill and fire completed right-window passes in order.
-            while state["pass_idx"] < len(r_splits):
-                m = state["pass_idx"]
-                r0, r1 = r_splits[m]
-                if r0 == r1:
-                    # Empty right extra pass (R_1 == L): fires once psi_L is complete.
-                    if lo + wc < b1_l_log:
-                        break
-                    state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car, valid_len=0)
-                    for rnr in all_runners:
-                        rnr.run_pass(
-                            l_len=nb_l_log, r_len=0,
-                            psi_l=state["psi_l"], psi_r=state["psi_r"],
-                            include_l_in_r=(1.0 if m == 0 else 0.0),
-                            accumulate=(m > 0), diag=False,
-                            pass_idx=m, n_passes=len(r_splits))
-                    state["pass_idx"] += 1
-                    continue
-                if lo + wc <= r0:
-                    break
-                f_r, l_r = max(lo, r0), min(lo + wc, r1)
-                if l_r > f_r:
-                    if f_r == r0:
-                        state["psi_r"] = _zero_slab(
-                            state["psi_r"], nb_r_car, valid_len=(r1 - r0))
-                    state["psi_r"] = _copy_into_slab(
-                        state["psi_r"], src_data, f_r - lo, f_r - r0, l_r - f_r)
-                if lo + wc >= r1:
-                    for rnr in all_runners:
-                        rnr.run_pass(
-                            l_len=nb_l_log, r_len=r1 - r0,
-                            psi_l=state["psi_l"], psi_r=state["psi_r"],
-                            include_l_in_r=(1.0 if m == 0 else 0.0),
-                            accumulate=(m > 0), diag=False,
-                            pass_idx=m, n_passes=len(r_splits))
-                    state["pass_idx"] += 1
-                    continue
-                break
+                # Interior chunk: overlap GPU conj + async D2H behind next WFN.h5 read!
+                state["pending_g"] = (lo, wc, conj_dev)
 
         try:
             loaded = load_parent_psi_G(
@@ -2574,11 +2715,17 @@ def stream_parent_psi_and_zstores(
                 bispinor_lift=bispinor_lift, k_domain=k_domain,
                 mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
                 print_fn=print_fn)
+            if state["pending_g"] is not None:
+                pend = state["pending_g"]
+                state["pending_g"] = None
+                _apply_asym_chunk(*pend)
             if state["pass_idx"] != len(r_splits):
                 raise RuntimeError(
                     f"stream_parent_psi_and_zstores: completed {state['pass_idx']}/"
                     f"{len(r_splits)} right passes for splits {r_splits!r}")
         finally:
+            _discard_pending_g(state.get("pending_g"))
+            state["pending_g"] = None
             _release_slab(state.get("psi_l"))
             _release_slab(state.get("psi_r"))
             state["psi_l"] = state["psi_r"] = None

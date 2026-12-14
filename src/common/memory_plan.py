@@ -585,6 +585,7 @@ def _evaluate_gw_stage_model(
     kgrid_ok: bool | None = None,
     build_inventory: bool = False,
     host_budget_bytes: float | None = None,
+    vacate_host_cap_bytes: float | None = None,
 ) -> _GWStageModel:
     """Single-source-of-truth GW stage memory, route, inventory, and host-bytes evaluator.
 
@@ -592,6 +593,7 @@ def _evaluate_gw_stage_model(
     ``Price`` entries (when ``build_inventory=True``), and per-rank host RAM peaks in
     one pass so ``common.memory_plan`` and ``gw.stage_inventory`` cannot drift.
     """
+    from common.collectives import should_use_disk_q_spill
     from gw import stage_inventory as inv
     from gw.screening import (
         screening_host_staging_plan,
@@ -670,8 +672,12 @@ def _evaluate_gw_stage_model(
     vacate_host_cap = (
         None if is_cpu
         else (
-            host_share_explicit if host_share_explicit is not None
-            else float(inv.host_share_for_platform(plat_u))
+            max(0.0, float(vacate_host_cap_bytes))
+            if vacate_host_cap_bytes is not None
+            else (
+                host_share_explicit if host_share_explicit is not None
+                else float(inv.host_share_for_platform(plat_u))
+            )
         )
     )
 
@@ -733,7 +739,14 @@ def _evaluate_gw_stage_model(
     coul_local_ws = float(max(1, q_per_rank) * 5.5 * n2)
     fac_core_loc = F + 2.0 * QM + coul_local_ws
     cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
-    dist_eigh_extra = (5.0 * M if nq > 1 else 6.0 * M) + ctx1_pending + cpu_eigh_pool
+    is_cuda_plat = plat_u == "CUDA"
+    # Wave 28F: CUDA cuSOLVERMp in-place buffer donation eliminates the 2*M
+    # C++ transpose scratch on 1-q face eigh (4*M vs 6*M on ROCm/CPU).
+    dist_eigh_extra = (
+        ((3.0 * M if nq > 1 else 4.0 * M) if is_cuda_plat else (5.0 * M if nq > 1 else 6.0 * M))
+        + ctx1_pending
+        + cpu_eigh_pool
+    )
     fac_core_dist_res = F + QM + dist_eigh_extra
     fac_dist_1q_host = (not is_cpu) and (nq > 1) and (fac_core_dist_res > budget)
     fac_core_dist = (
@@ -766,6 +779,9 @@ def _evaluate_gw_stage_model(
     s2_host_extra = 0.0
     b_host_staged = False
     v_host_staged = False
+    c_q_disk_spill = False
+    c_q_host_live = QM
+    v_is_disk_backed = bool(scr_plan is not None and getattr(scr_plan, "disk_backed_v", False))
     z_plan = None
     if restart:
         v_host_staged = bool(
@@ -779,11 +795,16 @@ def _evaluate_gw_stage_model(
             )
         )
         if v_host_staged:
-            # 1-q strip-chunked V_q load directly into QHostSpill (0 monolithic QM GPU alloc).
+            # 1-q strip-chunked V_q load directly into QHostSpill (or lazy
+            # DiskVStaticSource from restart.h5 when disk_backed_v=True -> 0 B host).
             s2_bytes = F + 1.0 * M + bisp_extra_f + bisp_extra_v
-            s2_tensor = "restart V(q) (1-q host) + psi(mu) load"
-            s2_host_extra = max(s2_host_extra, QM)
-            host_extra = max(host_extra, QM)
+            s2_tensor = (
+                "restart V(q) (disk-V) + psi(mu) load" if v_is_disk_backed
+                else "restart V(q) (1-q host) + psi(mu) load"
+            )
+            _v_rst_host = 0.0 if v_is_disk_backed else QM
+            s2_host_extra = max(s2_host_extra, _v_rst_host)
+            host_extra = max(host_extra, _v_rst_host)
         else:
             s2_bytes = QM + F + bisp_extra_f + bisp_extra_v
             s2_tensor = "restart V(q) + psi(mu) load"
@@ -804,6 +825,42 @@ def _evaluate_gw_stage_model(
                 deck, ranks, budget=budget, platform=backend,
                 host_budget=host_share_explicit, mesh_shape=(px, py),
             )
+            # Wave 28F Bug 2 + QDiskSpill: when QM exceeds 0.85*host_share,
+            # plan_zeta_route_g disables b_host_staged and falls back to
+            # source='host' holding C factor on GPU. Promote to Z-before-B
+            # ('host_passes') whenever 1-q host/disk C_q streaming is needed
+            # so C_q/B_q never sit on GPU during zeta mu-batch.
+            if (
+                (not is_cpu)
+                and (nq > 1)
+                and z_plan.source == "host"
+                and (not getattr(z_plan, "b_host_staged", False))
+                and ("C factor" in getattr(z_plan, "breakdown", {}))
+                and (fac_dist_1q_host or float(z_plan.hwm_bytes) > budget)
+            ):
+                from types import SimpleNamespace as _NS
+                from gw.gflat_memory_model import plan_zeta_route_g as _plan_zrg
+                _meta_z = _NS(
+                    nk_tot=deck.nk, nspinor=deck.ns,
+                    n_rmu_padded=mu, n_rmu=mu, fft_grid=tuple(deck.fft),
+                )
+                _rz = (3.0 * deck.ng / (4.0 * math.pi)) ** (1.0 / 3.0)
+                _naz = max(deck.fft)
+                _ncolz = min(math.prod(deck.fft) // _naz, math.ceil(1.2 * math.pi * _rz * _rz))
+                _meshz = _NS(shape={"x": px, "y": py}, size=int(ranks))
+                _ngzz = int(deck.ng_zeta) if (deck.ng_zeta is not None and int(deck.ng_zeta) > 0) else int(deck.ng)
+                _hbz = inv.host_share_for_platform(plat_u) if host_share_explicit is None else float(host_share_explicit)
+                with inv._quiet():
+                    z_plan = _plan_zrg(
+                        meta=_meta_z, mesh_xy=_meshz, n_q_selected=deck.nq,
+                        ngkmax=_ngzz, psi_ngkmax=deck.ng, fit_nb=int(u["nb"]),
+                        fit_nb_left=deck.nb_qp, n_col=_ncolz,
+                        n_s=min(_naz, math.ceil(2.4 * _rz) + 1),
+                        budget_gb=budget / GB, psi_face_bytes=F,
+                        n_parent=deck.n_parent, factor_on_face=True,
+                        host_budget_bytes=_hbz, backend=plat_u.lower(),
+                        force_source="host_passes",
+                    )
             psi_dev = (
                 PsiG if z_plan.source == "resident"
                 else (float(z_plan.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
@@ -856,7 +913,28 @@ def _evaluate_gw_stage_model(
                 else (b_host_staged if mode == "x_only" else False)
             )
         )
-        c_host_stream = bool((not is_cpu) and (nq > 1) and b_host_staged)
+        _fac_f_reserve = F1 if (fac_core_dist > 0.85 * budget) else 0.0
+        _t3_promoted = bool(z_plan is not None and z_plan.source == "host_passes")
+        c_q_disk_spill = bool(
+            (not is_cpu)
+            and (nq > 1)
+            and (b_host_staged or fac_dist_1q_host or _t3_promoted or scr_host_staged)
+            and should_use_disk_q_spill(
+                qm_bytes=QM,
+                host_budget_bytes=host_share,
+                live_host_bytes=_fac_f_reserve,
+                is_cpu=is_cpu,
+            )
+        )
+        c_q_host_live = min(QM, 1.0 * M + 0.5e9) if c_q_disk_spill else QM
+        # Wave 28F Bug 2 fix: decouple c_host_stream from b_host_staged so
+        # zeta C_q stays 1-q host/disk-streamed when fac_dist_1q_host or
+        # QDiskSpill is active (prevents 88.2k GPU collapse on 251 GiB).
+        c_host_stream = bool(
+            (not is_cpu)
+            and (nq > 1)
+            and (b_host_staged or fac_dist_1q_host or c_q_disk_spill or _t3_promoted)
+        )
 
         load_tmp = min(3.0 * PsiG, 2.0 * tile)
         load_b = psi_dev + F + load_tmp
@@ -887,9 +965,9 @@ def _evaluate_gw_stage_model(
             if (z_plan is not None and z_plan.source == "host_passes")
             else 0.0
         )
-        b_will_host = bool(fac_dist_1q_host or b_host_staged)
+        b_will_host = bool(fac_dist_1q_host or b_host_staged or c_host_stream)
         eigh_host_live = (
-            (psi_during_fac + QM + t3_z_live) if b_will_host
+            (psi_during_fac + c_q_host_live + t3_z_live) if b_will_host
             else (psi_dev if psi_cct_spill else 0.0)
         )
         fac_vacate_f = (
@@ -926,8 +1004,8 @@ def _evaluate_gw_stage_model(
                     else "zeta B eigh (dist 1-q)"
                 )
             if fac_dist_1q_host:
-                s2_host_extra = max(s2_host_extra, QM)
-                host_extra = max(host_extra, QM)
+                s2_host_extra = max(s2_host_extra, c_q_host_live)
+                host_extra = max(host_extra, c_q_host_live)
         if not is_cpu:
             if psi_cct_spill:
                 s2_host_extra = max(s2_host_extra, psi_dev)
@@ -944,7 +1022,8 @@ def _evaluate_gw_stage_model(
             return_host_spill=v_host_staged,
         )
         vq_b = vq_base + bisp_extra_v
-        vq_host_live = (QM + z_store_host) if vq_1q_host else z_store_host
+        vq_op_host = c_q_host_live if c_q_disk_spill else QM
+        vq_host_live = (vq_op_host + z_store_host) if vq_1q_host else z_store_host
         vq_vacate_f = (
             (not bispinor)
             and should_vacate_psi_faces_for_class2(
@@ -1036,8 +1115,11 @@ def _evaluate_gw_stage_model(
                     (dist_eigh_extra + M) if fac_dist_1q_host else dist_eigh_extra,
                     ("F vacated (C/B 1-q host)" if fac_vacate_f
                      else ("faces (C/B 1-q host)" if fac_dist_1q_host else "faces + C/B")),
-                    ("1-q host-staged face eigh 6*M + contexts"
-                     if fac_dist_1q_host else "1-q in-place face eigh (Q+5) M + contexts"),
+                    ("1-q host-staged face eigh 4*M + contexts" if is_cuda_plat
+                     else "1-q host-staged face eigh 6*M + contexts")
+                     if fac_dist_1q_host else
+                    ("1-q in-place face eigh (Q+3) M + contexts" if is_cuda_plat
+                     else "1-q in-place face eigh (Q+5) M + contexts"),
                     ranks)),
             )
             z_src = z_plan.source if z_plan is not None else "resident"
@@ -1062,8 +1144,9 @@ def _evaluate_gw_stage_model(
         else (f"{_psi_cnt}(npar={n_par},b,mu)/P (V(q) host-staged)" if s1_bytes < res_s1_bytes
               else f"{_psi_cnt}(npar={n_par},b,mu)/P + V(q)")
     )
+    _s1_v_host = 0.0 if v_is_disk_backed else (c_q_host_live if c_q_disk_spill else QM)
     s1_host_extra = (
-        QM if (not is_cpu and (v_host_staged or (is_sc and scr_host_staged))) else 0.0
+        _s1_v_host if (not is_cpu and (v_host_staged or (is_sc and scr_host_staged))) else 0.0
     )
     if not is_cpu:
         host_extra = max(host_extra, s1_host_extra)
@@ -1120,7 +1203,9 @@ def _evaluate_gw_stage_model(
         w_slice_b = F if chi_to_host else ((QM_scr + F) if scr_host_staged else (QM + QM_scr + F))
 
         ctx_term = _lx_mem.Term(dyson_contexts, source=f"lxkit.legs {backend} contexts")
-        loc_p, dist_p = dyson_route_prices(mu, n_q_scr, ranks, ctx_term, lu_ws, q_chunk=qc)
+        loc_p, dist_p = dyson_route_prices(
+            mu, n_q_scr, ranks, ctx_term, lu_ws, q_chunk=qc, donate_cuda=is_cuda_plat,
+        )
         beside_b = F + bisp_extra_v
         dyson_local_total = float(loc_p.bytes()) + beside_b
         # Resident distributed Dyson executes jit(_prep) while V_q, chi0, and W_out
@@ -1676,6 +1761,8 @@ def _evaluate_gw_stage_model(
     if not is_cpu:
         if disk_backed_poles:
             host_policies.append("DiskPoleSource")
+        if c_q_disk_spill or (scr_plan is not None and getattr(scr_plan, "disk_backed_chi0", False)):
+            host_policies.append("QDiskSpill")
         if scr_plan is not None and getattr(scr_plan, "disk_backed_v", False):
             host_policies.append("disk-V")
         if scr_plan is not None and getattr(scr_plan, "disk_backed_w0", False):
@@ -1750,6 +1837,7 @@ def build_gw_memory_plan(
     host_node_total_bytes: float | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
+    from common.collectives import should_use_disk_q_spill
     from gw import stage_inventory as inv
 
     tile = _tile_bytes_default() if tile_bytes is None else float(tile_bytes)
@@ -1816,6 +1904,7 @@ def build_gw_memory_plan(
         self_consistent=self_consistent, restart=restart,
         fft_ok=fft_ok, kgrid_ok=kgrid_ok, build_inventory=False,
         host_budget_bytes=eval_host_budget,
+        vacate_host_cap_bytes=host_budget_eff,
     )
     model = _evaluate_gw_stage_model(mesh_shape=mesh_shape, **eval_kw)
     scratch_disk = None

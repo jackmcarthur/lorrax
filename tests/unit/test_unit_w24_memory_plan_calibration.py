@@ -28,7 +28,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert 30e9 <= by["4. Self-energy Sigma"].peak_bytes <= 37e9
 
     # 2. 80 Ry 20k-band 60k (L=960) on 16xA100-80GB (63.4 GB budget): fits P=16
-    #    (and with Wave 27G Class II F-vacate + 5*M Dyson T2, fits down to P=9 at 57.88 GB!).
+    #    (and with Wave 28F CUDA donated 4*M eigh + 3*M+lu Dyson + QDiskSpill, fits down to P=4 at 56.93 GB!).
     p60 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=960, nb_chi=20032, n_mu=59648, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
@@ -36,7 +36,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
-    assert p60.min_square_p == 9
+    assert p60.min_square_p == 4
     assert p60.peak_bytes <= 63.4e9
     by60 = {s.name: s for s in p60.stages}
     # Wave 27: 2D (3x1) sub-tile axis Sigma fits comfortably under 60 GB (55.15 GB)
@@ -46,7 +46,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert by60["4. Self-energy Sigma"].scaling == "O(1)"
     assert "host" in by60["3. Screening chi0 & W"].bottleneck
 
-    # 3. 80 Ry 20k-band 73k (L=1216 higher protected window) on 16xA100-80GB: fits P=16!
+    # 3. 80 Ry 20k-band 73k (L=1216 higher protected window) on 16xA100-80GB: fits down to P=9 with Wave 28F!
     p73 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
@@ -54,7 +54,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
-    assert p73.min_square_p == 16
+    assert p73.min_square_p == 9
     assert p73.peak_bytes <= 63.4e9
     by73 = {s.name: s for s in p73.stages}
     assert by73["4. Self-energy Sigma"].peak_bytes < 62e9
@@ -75,7 +75,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=False,
         persist_w0=True, write_zeta_file=False,
     )
-    assert p73_notrs.min_square_p == 16
+    assert p73_notrs.min_square_p == 9
     assert p73_notrs.peak_bytes <= 63.4e9
     by73_nt = {s.name: s for s in p73_notrs.stages}
     # Wave 27: broken-TRS 73k upgrades from face K-slab fallback to 2D (3x2) sub-tile axis poles (57.25 GB).
@@ -350,7 +350,7 @@ def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
         persist_w0=True, write_zeta_file=False,
     )
     assert plan_73k.host_peak_bytes is not None and plan_73k.host_peak_bytes >= 46e9
-    assert plan_73k.min_square_p == 16
+    assert plan_73k.min_square_p == 9
     assert plan_73k.peak_bytes <= 63.4e9
 
 

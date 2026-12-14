@@ -940,6 +940,7 @@ def _write_cct_tile_to_q_host_spill(
         _is_cpu_array,
         _parallel_copy_2d,
         _pinned_burst_cap,
+        is_disk_spill,
         write_q_host_subtile,
     )
 
@@ -997,6 +998,7 @@ def _write_cct_tile_to_q_host_spill(
             u.delete()
         return
 
+    disk_mode = is_disk_spill(C_host)
     try:
         if _is_cpu_array(u):
             for dev, data, src_cols, lcols, is_contig in per_dev:
@@ -1007,20 +1009,34 @@ def _write_cct_tile_to_q_host_spill(
                     c0 = int(lcols[0])
                     w_v = int(lcols.size)
                     for q in range(nq):
-                        _parallel_copy_2d(
-                            C_host.q_shards[q][dev][0, :, c0:c0 + w_v],
-                            raw[q, :, :w_v],
-                        )
+                        if disk_mode:
+                            C_host.put_subtile_async(
+                                q, dev, 0, c0, np.array(raw[q, :, :w_v], copy=True, order="C"),
+                            )
+                        else:
+                            _parallel_copy_2d(
+                                C_host.q_shards[q][dev][0, :, c0:c0 + w_v],
+                                raw[q, :, :w_v],
+                            )
                 else:
                     for q in range(nq):
-                        _parallel_copy_2d(
-                            C_host.q_shards[q][dev][0],
-                            raw[q],
-                            src_cols=src_cols,
-                            dst_cols=lcols,
-                        )
+                        if disk_mode:
+                            C_host.put_cols_async(
+                                q, dev, 0, np.array(raw[q], copy=True, order="C"), src_cols, lcols,
+                            )
+                        else:
+                            _parallel_copy_2d(
+                                C_host.q_shards[q][dev][0],
+                                raw[q],
+                                src_cols=src_cols,
+                                dst_cols=lcols,
+                            )
         else:
-            strip_cap = _double_buf_strip_cap(_pinned_burst_cap())
+            eff_cap = (
+                min(_pinned_burst_cap(), int(C_host.max_stage_bytes))
+                if disk_mode else _pinned_burst_cap()
+            )
+            strip_cap = _double_buf_strip_cap(eff_cap)
             row_bytes = max(1, width * itemsize)
             strip_rows = max(1, min(ml, strip_cap // row_bytes))
             tasks = (
@@ -1067,17 +1083,30 @@ def _write_cct_tile_to_q_host_spill(
                         if is_contig:
                             c0 = int(lcols[0])
                             w_v = int(lcols.size)
-                            _parallel_copy_2d(
-                                C_host.q_shards[q_c][dev][0, r0_c:r1_c, c0:c0 + w_v],
-                                host_s[:, :w_v],
-                            )
+                            if disk_mode:
+                                C_host.put_subtile_async(
+                                    q_c, dev, r0_c, c0,
+                                    np.array(host_s[:, :w_v], copy=True, order="C"),
+                                )
+                            else:
+                                _parallel_copy_2d(
+                                    C_host.q_shards[q_c][dev][0, r0_c:r1_c, c0:c0 + w_v],
+                                    host_s[:, :w_v],
+                                )
                         else:
-                            _parallel_copy_2d(
-                                C_host.q_shards[q_c][dev][0, r0_c:r1_c],
-                                host_s,
-                                src_cols=src_cols,
-                                dst_cols=lcols,
-                            )
+                            if disk_mode:
+                                C_host.put_cols_async(
+                                    q_c, dev, r0_c,
+                                    np.array(host_s, copy=True, order="C"),
+                                    src_cols, lcols,
+                                )
+                            else:
+                                _parallel_copy_2d(
+                                    C_host.q_shards[q_c][dev][0, r0_c:r1_c],
+                                    host_s,
+                                    src_cols=src_cols,
+                                    dst_cols=lcols,
+                                )
                     for _, sub, _, _, _ in subs_c:
                         if hasattr(sub, "delete") and not sub.is_deleted():
                             sub.delete()
@@ -1103,10 +1132,13 @@ def _apply_pad_diag_q_host_spill(
     nl: int,
 ) -> None:
     """Apply ``apply_pad_diag`` (mean active trace on pad diagonal) directly on ``C_host`` (0 B GPU)."""
-    from common.collectives import all_gather_processes
+    from common.collectives import all_gather_processes, is_disk_spill
 
     nq = int(C_host.shape[0])
     dt = np.dtype(C_host.dtype)
+    disk_mode = is_disk_spill(C_host)
+    if disk_mode:
+        C_host.flush(agree=True)
     local_trace = np.zeros((nq,), dtype=np.float64)
     diag_targets = []
     for dev, (xi, yi) in dev_coords.items():
@@ -1118,7 +1150,10 @@ def _apply_pad_diag_q_host_spill(
         r_idx = g_idx - xi * ml
         c_idx = g_idx - yi * nl
         for q in range(nq):
-            local_trace[q] += float(np.sum(np.real(C_host.q_shards[q][dev][0, r_idx, c_idx])))
+            if disk_mode:
+                local_trace[q] += C_host.read_diag_sum(q, dev, r_idx, c_idx)
+            else:
+                local_trace[q] += float(np.sum(np.real(C_host.q_shards[q][dev][0, r_idx, c_idx])))
         pad_loc = pad_host[g_idx]
         if np.any(pad_loc):
             diag_targets.append((dev, r_idx[pad_loc], c_idx[pad_loc]))
@@ -1128,11 +1163,14 @@ def _apply_pad_diag_q_host_spill(
     scale = (total_trace * float(inv_n)).astype(dt)
     for dev, pr, pc in diag_targets:
         for q in range(nq):
-            buf = C_host.q_shards[q][dev]
-            if not buf.flags.writeable:
-                buf = np.array(buf, copy=True, order="C")
-                C_host.q_shards[q][dev] = buf
-            buf[0, pr, pc] += scale[q]
+            if disk_mode:
+                C_host.add_diag_elements(q, dev, pr, pc, scale[q])
+            else:
+                buf = C_host.q_shards[q][dev]
+                if not buf.flags.writeable:
+                    buf = np.array(buf, copy=True, order="C")
+                    C_host.q_shards[q][dev] = buf
+                buf[0, pr, pc] += scale[q]
 
 
 def precompile_cct_ahead(
@@ -1222,6 +1260,8 @@ def c_q_from_psi_sm(
     psi_right_nmu_parent=None, right_plan=None,
     psi_left_mun_r=None, psi_right_nmu_r=None,
     return_q_host_spill: bool = False,
+    use_disk_spill: bool = False,
+    disk_spill_dir: str | None = None,
 ):
     """Parent Gram on ``C_q(mu_X, nu_Y)``, with bounded symmetry-closed columns.
 
@@ -1456,9 +1496,10 @@ def c_q_from_psi_sm(
         return executable(*args, tables_dev)
 
     from common.collectives import (
+        allocate_q_disk_spill,
         allocate_q_host_spill,
         device_put_process_local_cached,
-        release_q_slice,
+        release_host_spill,
     )
     nq = len(rows)
     out_sh = meta['sharding']
@@ -1467,25 +1508,34 @@ def c_q_from_psi_sm(
     ml, nl = mu_l // px, mu_r // py
     mu_tiles_host = _cct_plan_host_tables(plan, meta['width'], ns, right_plan=r_plan)[0]
     dev_coords = _mesh_device_coords(mesh_xy)
+    _use_disk = bool(use_disk_spill)
     log.info(
-        f"  [ISDF CCT host-stream] streaming C_q ({output_bytes / 1e9:.2f} GB/rank) "
-        f"across {nt} column tiles (width={meta['width']}) directly into QHostSpill "
-        f"(0 B full-C_q GPU alloc)"
+        f"  [ISDF CCT {'disk' if _use_disk else 'host'}-stream] streaming C_q ({output_bytes / 1e9:.2f} GB/rank) "
+        f"across {nt} column tiles (width={meta['width']}) directly into "
+        f"{'QDiskSpill' if _use_disk else 'QHostSpill'} (0 B full-C_q GPU alloc)"
     )
-    C_host = allocate_q_host_spill((nq, mu_l, mu_r), pm_l.dtype, out_sh, preallocate=True)
+    if _use_disk:
+        C_host = allocate_q_disk_spill(
+            (nq, mu_l, mu_r), pm_l.dtype, out_sh,
+            scratch_dir=disk_spill_dir, tag="cq_bq",
+        )
+    else:
+        C_host = allocate_q_host_spill((nq, mu_l, mu_r), pm_l.dtype, out_sh, preallocate=True)
     try:
         # Zero any columns not touched by active symmetry-closed column tiles (padding slots).
-        for dev, (_, yi) in dev_coords.items():
-            visited = np.zeros((nl,), dtype=bool)
-            for beta in range(nt):
-                gcols = mu_tiles_host[beta, yi]
-                valid = gcols >= 0
-                if np.any(valid):
-                    visited[gcols[valid] - yi * nl] = True
-            unvisited = np.flatnonzero(~visited)
-            if unvisited.size:
-                for q in range(nq):
-                    C_host.q_shards[q][dev][0][:, unvisited] = 0
+        # QDiskSpill's sparse ftruncate file is already zero-filled.
+        if not _use_disk:
+            for dev, (_, yi) in dev_coords.items():
+                visited = np.zeros((nl,), dtype=bool)
+                for beta in range(nt):
+                    gcols = mu_tiles_host[beta, yi]
+                    valid = gcols >= 0
+                    if np.any(valid):
+                        visited[gcols[valid] - yi * nl] = True
+                unvisited = np.flatnonzero(~visited)
+                if unvisited.size:
+                    for q in range(nq):
+                        C_host.q_shards[q][dev][0][:, unvisited] = 0
         with timing.section("cct.host_stream"):
             for beta in range(nt):
                 beta_dev = device_put_process_local_cached(np.int32(beta), rep_sh)
@@ -1494,10 +1544,12 @@ def c_q_from_psi_sm(
                     C_host, u, mu_tiles_host[beta], dev_coords, nl, delete=True,
                 )
                 del u
+            if _use_disk:
+                C_host.flush(agree=True)
             if fuse_pad:
                 _apply_pad_diag_q_host_spill(C_host, pad_host, inv_n_host, dev_coords, ml, nl)
     except BaseException:
-        release_q_slice(C_host, 0, nq)
+        release_host_spill(C_host)
         raise
     return C_host
 
@@ -1510,7 +1562,7 @@ def _identity_pad_block_diagonal(
     donate: bool = False,
 ) -> jax.Array:
     """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
-    from common.collectives import QHostSpill
+    from common.collectives import is_disk_spill, is_q_spill
 
     nq, n_rmu, n_rmu2 = M.shape
     if n_rmu != n_rmu2:
@@ -1518,13 +1570,16 @@ def _identity_pad_block_diagonal(
     if n_rmu_logical > n_rmu:
         raise ValueError(
             f"n_rmu_logical={n_rmu_logical} > input extent {n_rmu}")
-    if isinstance(M, QHostSpill):
+    if is_q_spill(M):
         if n_rmu_logical == n_rmu:
             return M
         px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         ml, nl = int(n_rmu) // px, int(n_rmu) // py
         dev_coords = _mesh_device_coords(mesh_xy)
         one = np.dtype(M.dtype).type(1.0)
+        disk_mode = is_disk_spill(M)
+        if disk_mode:
+            M.flush(agree=True)
         for dev, (xi, yi) in dev_coords.items():
             lo = max(int(n_rmu_logical), xi * ml, yi * nl)
             hi = min((xi + 1) * ml, (yi + 1) * nl)
@@ -1534,11 +1589,14 @@ def _identity_pad_block_diagonal(
             r_idx = g_idx - xi * ml
             c_idx = g_idx - yi * nl
             for q in range(int(nq)):
-                buf = M.q_shards[q][dev]
-                if not buf.flags.writeable:
-                    buf = np.array(buf, copy=True, order="C")
-                    M.q_shards[q][dev] = buf
-                buf[0, r_idx, c_idx] += one
+                if disk_mode:
+                    M.add_diag_elements(q, dev, r_idx, c_idx, one)
+                else:
+                    buf = M.q_shards[q][dev]
+                    if not buf.flags.writeable:
+                        buf = np.array(buf, copy=True, order="C")
+                        M.q_shards[q][dev] = buf
+                    buf[0, r_idx, c_idx] += one
         return M
     sharding = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if n_rmu_logical == n_rmu:
@@ -1792,15 +1850,18 @@ def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
 
 def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                      consume: bool = False, _force_1q_host_spill: bool = False,
-                     return_q_host_spill: bool = False):
+                     return_q_host_spill: bool = False,
+                     use_disk_spill: bool = False,
+                     disk_spill_dir: str | None = None):
     """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE."""
     from dataclasses import replace
-    from common.collectives import QHostSpill
+    from common.collectives import is_disk_spill, is_q_spill
     from isdf import cplus
     from lxkit import memory
     from runtime.aot_memory import compiled_price
     from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds, plan
-    c_is_host_spill = isinstance(C_q, QHostSpill)
+    c_is_host_spill = is_q_spill(C_q)
+    c_is_disk_spill = is_disk_spill(C_q)
     c_shape, c_dtype = tuple(map(int, C_q.shape)), jnp.dtype(C_q.dtype)
     nq, n, _ = c_shape
     n_log, rcond = int(n_rmu_logical), float(zeta_rcond)
@@ -1828,15 +1889,17 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 _charge_factor_is_dist_face(eig_w, c_shape, c_dtype, whole_plan=True))
         return stream_1q_whole_cache[0]
 
-    def prepare(rounds, *, whole_plan: bool = False):
+    def prepare(rounds, *, whole_plan: bool = False, donate: bool = False):
         use_1q = _use_1q(whole_plan)
-        vkey = (rounds, bool(whole_plan), use_1q)
+        eff_donate = bool(donate and use_1q and not whole_plan)
+        vkey = (rounds, bool(whole_plan), use_1q, eff_donate)
         if vkey not in variants:
             operand = one_q_abs if (use_1q or c_is_host_spill) else C_q
             variants[vkey] = _charge_factor_program(
                 operand, mesh_xy, n_log, float(rcond), plan_room, rounds,
                 prefer_local_batch=(prefer_local_batch and not whole_plan),
-                force_distributed=use_1q)
+                force_distributed=use_1q,
+                donate=eff_donate)
         return variants[vkey]
 
     def price(rounds, phase):
@@ -1844,7 +1907,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         if key not in prices:
             whole_plan = (phase == 'whole')
             use_1q = _use_1q(whole_plan)
-            eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
+            eff_donate = bool(use_1q and not whole_plan)
+            eig, program, get_phase = prepare(rounds, whole_plan=whole_plan, donate=eff_donate)
             compiled = get_phase(phase)
             p_shape = (1, n, n) if (use_1q or c_is_host_spill) else c_shape
             route = None if (use_1q or c_is_host_spill) else eig.stack_route(c_shape, c_dtype, traced=False)
@@ -1937,63 +2001,99 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             use_1q_host_spill = bool(consume and nq > 1 and _force_1q_host_spill)
     if use_1q_host_spill:
         from common.collectives import (
-            AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES, allocate_q_host_spill,
-            release_q_slice, restore_q_host_spill, slice_host_spill, spill_to_q_host,
+            AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES, allocate_q_disk_spill,
+            allocate_q_host_spill, is_disk_spill as _is_disk_sp,
+            release_host_spill, release_q_slice, restore_q_host_spill,
+            slice_host_spill, spill_to_q_disk, spill_to_q_host,
         )
         from common.host_read import host_tree
         from common.progress import LoopProgress
         from distrib_la import ensure_sharding
         if use_1q or c_is_host_spill:
-            eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
+            eig, program, get_phase = prepare(
+                rounds, whole_plan=whole_plan, donate=(use_1q and not whole_plan),
+            )
             if whole_plan:
                 exec_whole = get_phase('whole')
-                step_fn = lambda c_q: program.finish((c_q,), exec_whole(c_q))
+                step_fn = lambda c_q, _retry_fn=None: program.finish((c_q,), exec_whole(c_q))
+            elif bool(getattr(get_phase, "donates_first", False)):
+                exec_first = get_phase('first')
+                def step_fn(c_q, _retry_fn=None):
+                    out_q, status_q = exec_first(c_q)
+                    if not eig.status_failed(status_q):
+                        return out_q
+                    del out_q
+                    c_retry = _retry_fn()
+                    try:
+                        return program.finish((c_retry,), get_phase('whole')(c_retry))
+                    finally:
+                        if hasattr(c_retry, "delete") and not c_retry.is_deleted():
+                            c_retry.delete()
             else:
-                step_fn = program.runner(get_phase('first'))
+                _runner = program.runner(get_phase('first'))
+                step_fn = lambda c_q, _retry_fn=None: _runner(c_q)
         else:
             eig, program, get_phase = _charge_factor_program(
                 one_q_abs, mesh_xy, n_log, float(rcond), plan_room, None,
                 prefer_local_batch=False, force_distributed=False)
-            step_fn = program.runner(get_phase('first'))
+            _runner = program.runner(get_phase('first'))
+            step_fn = lambda c_q, _retry_fn=None: _runner(c_q)
         qm_bytes = nq * slice_bytes
         eff_room_1q = agreed_room if c_is_host_spill else (agreed_room + qm_bytes)
         overlap = bool(eff_room_1q >= (chosen_bytes + slice_bytes))
         # Drain q-1 async D2H before q H2D when 1*M >= 512 MiB so multi-GB D2H
         # and H2D transfers never overlap inside PJRT's pinned host BFC pool.
         flush_before_h2d = bool(slice_bytes >= int(PINNED_BURST_FLUSH_BYTES))
+        _disk_route = bool(c_is_disk_spill or use_disk_spill)
         if c_is_host_spill:
+            _kind_lbl = "QDiskSpill" if c_is_disk_spill else "QHostSpill"
             log.info(
-                f"  [ISDF 1-q factor host] reusing pre-staged C_q QHostSpill "
+                f"  [ISDF 1-q factor {'disk' if c_is_disk_spill else 'host'}] reusing pre-staged C_q {_kind_lbl} "
                 f"({qm_bytes / 1e9:.2f} GB/rank, 0 B re-spill) across {nq} 1-q eigh solves "
                 f"(async_d2h={overlap}, return_q_host_spill={bool(return_q_host_spill)})"
             )
             C_q_host = C_q
             owns_c_host = bool(consume)
-            B_host = C_q_host if owns_c_host else allocate_q_host_spill(c_shape, c_dtype, face)
+            if owns_c_host:
+                B_host = C_q_host
+            elif _disk_route:
+                B_host = allocate_q_disk_spill(
+                    c_shape, c_dtype, face, scratch_dir=disk_spill_dir, tag="bq",
+                )
+            else:
+                B_host = allocate_q_host_spill(c_shape, c_dtype, face)
             del C_q, prepare, price, variants, prices
         else:
+            _kind_lbl = "QDiskSpill" if _disk_route else "QHostSpill"
             log.info(
                 f"  [ISDF 1-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
-                f"to QHostSpill across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
+                f"to {_kind_lbl} across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
                 f"> room {agreed_room / 1e9:.2f} GB, async_d2h={overlap}, "
                 f"return_q_host_spill={bool(return_q_host_spill)})"
             )
             C_q_face = ensure_sharding(C_q, face)
             del C_q, prepare, price, variants, prices
             with timing.section("cplus.1q_spill"):
-                C_q_host = spill_to_q_host(C_q_face, delete=True)
+                if _disk_route:
+                    C_q_host = spill_to_q_disk(
+                        C_q_face, delete=True, scratch_dir=disk_spill_dir, tag="cq_bq",
+                    )
+                else:
+                    C_q_host = spill_to_q_host(C_q_face, delete=True)
             del C_q_face
             owns_c_host = True
             B_host = C_q_host
         fig_list = []
         _cprog = LoopProgress(
             nq,
-            title="ISDF metric eigh C_q^+ (1-q host-staged)",
+            title=f"ISDF metric eigh C_q^+ (1-q {'disk' if _is_disk_sp(C_q_host) else 'host'}-staged)",
             item_name="q-point",
             max_updates=min(nq, 10),
             quiet_single=True,
         ).start()
         try:
+            if _is_disk_sp(C_q_host) and nq > 0:
+                C_q_host.prefetch(0)
             with AsyncQHostWriter() as writer:
                 for q in range(nq):
                     if flush_before_h2d and q > 0:
@@ -2001,13 +2101,19 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                             writer.flush()
                     with timing.section("cplus.1q_h2d"):
                         c_q = slice_host_spill(C_q_host, q, q + 1)
+                    if _is_disk_sp(C_q_host) and q + 1 < nq:
+                        C_q_host.prefetch(q + 1)
                     with timing.section("cplus.1q_eigh"):
-                        b_q, fig_q = step_fn(c_q)
+                        b_q, fig_q = step_fn(
+                            c_q,
+                            _retry_fn=(lambda _q=q: slice_host_spill(C_q_host, _q, _q + 1)),
+                        )
                         b_q.block_until_ready()
-                    if hasattr(c_q, "delete"):
+                    if hasattr(c_q, "delete") and not c_q.is_deleted():
                         c_q.delete()
                     del c_q
-                    # Release input slot q before flushing prior/submitting b_q so host RAM stays <= 1*QM.
+                    # Release input slot q before flushing prior/submitting b_q so host RAM stays <= 1*QM
+                    # (and QDiskSpill overwrites slot q in-place in the exact same single scratch file).
                     if owns_c_host:
                         release_q_slice(C_q_host, q, q + 1)
                     with timing.section("cplus.1q_d2h"):
@@ -2023,13 +2129,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 with timing.section("cplus.1q_restore"):
                     B = restore_q_host_spill(B_host, consume=True)
         except BaseException:
-            release_q_slice(B_host, 0, nq)
+            release_host_spill(B_host)
             if owns_c_host and C_q_host is not B_host:
-                release_q_slice(C_q_host, 0, nq)
+                release_host_spill(C_q_host)
             raise
         _cprog.finish(details=((
             "route",
-            f"1-q QHostSpill (C_q {'reused' if c_is_host_spill else 'spilled'}, "
+            f"1-q {'QDiskSpill' if _is_disk_sp(B_host) else 'QHostSpill'} "
+            f"(C_q {'reused' if c_is_host_spill else 'spilled'}, "
             f"async_d2h={overlap}, kept_on_host={bool(return_q_host_spill)})",
         ),))
         host_figs = [
@@ -2040,7 +2147,9 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         ]
         figures = jax.tree.map(lambda *xs: np.concatenate(xs, axis=0), *host_figs)
     elif use_1q:
-        eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
+        eig, program, get_phase = prepare(
+            rounds, whole_plan=whole_plan, donate=(not whole_plan),
+        )
         from common.collectives import device_put_process_local_cached
         from common.host_read import host_tree
         from common.progress import LoopProgress
@@ -2049,9 +2158,23 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         rep = NamedSharding(mesh_xy, P())
         if whole_plan:
             exec_whole = get_phase('whole')
-            step_fn = lambda c_q: program.finish((c_q,), exec_whole(c_q))
+            step_fn = lambda c_q, _retry_fn=None: program.finish((c_q,), exec_whole(c_q))
+        elif bool(getattr(get_phase, "donates_first", False)):
+            exec_first = get_phase('first')
+            def step_fn(c_q, _retry_fn=None):
+                out_q, status_q = exec_first(c_q)
+                if not eig.status_failed(status_q):
+                    return out_q
+                del out_q
+                c_retry = _retry_fn()
+                try:
+                    return program.finish((c_retry,), get_phase('whole')(c_retry))
+                finally:
+                    if hasattr(c_retry, "delete") and not c_retry.is_deleted():
+                        c_retry.delete()
         else:
-            step_fn = program.runner(get_phase('first'))
+            _runner = program.runner(get_phase('first'))
+            step_fn = lambda c_q, _retry_fn=None: _runner(c_q)
         fig_list = []
         B = ensure_sharding(C_q, face)
         del C_q, prepare, price, variants, prices
@@ -2066,14 +2189,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             q_dev = device_put_process_local_cached(np.int32(q), rep)
             c_q = take_q(B, q_dev)
             with timing.section("cplus.1q_eigh"):
-                b_q, fig_q = step_fn(c_q)
+                b_q, fig_q = step_fn(c_q, _retry_fn=(lambda _qd=q_dev: take_q(B, _qd)))
                 b_q.block_until_ready()
-            if hasattr(c_q, "delete"):
+            if hasattr(c_q, "delete") and not c_q.is_deleted():
                 c_q.delete()
             del c_q
             B = insert_q(B, b_q, q_dev)
             B.block_until_ready()
-            if hasattr(b_q, "delete"):
+            if hasattr(b_q, "delete") and not b_q.is_deleted():
                 b_q.delete()
             del b_q
             fig_list.append(fig_q)
@@ -2095,9 +2218,12 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         B, figures = program.runner(get_phase('first'))(C_q)
     cplus.report(figures, rcond=rcond, n_log=n_log)
     if return_q_host_spill and not use_1q_host_spill:
-        from common.collectives import spill_to_q_host
+        from common.collectives import spill_to_q_disk, spill_to_q_host
         with timing.section("cplus.1q_spill"):
-            B = spill_to_q_host(B, delete=True)
+            if use_disk_spill:
+                B = spill_to_q_disk(B, delete=True, scratch_dir=disk_spill_dir, tag="bq")
+            else:
+                B = spill_to_q_host(B, delete=True)
     return B
 
 
@@ -2119,7 +2245,8 @@ def _charge_factor_workspace(eig, shape, dtype, *, first, rounds=None,
 
 def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                            *, prefer_local_batch: bool = False,
-                           force_distributed: bool = False):
+                           force_distributed: bool = False,
+                           donate: bool = False):
     """The single factor equation, compiling each phase lazily once per room class."""
     from distrib_la import ROUTE_BATCH_RESHARD, checked_program, plan, room_class, RoomExhausted
     from isdf import cplus
@@ -2134,7 +2261,7 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
         _fmt_layout = None
     key = (_mesh_key(mesh_xy), tuple(C_q.shape), str(C_q.dtype), str(_fmt_layout),
            C_q.sharding, int(n_log), float(rcond), rounds, bool(prefer_local_batch),
-           bool(force_distributed),
+           bool(force_distributed), bool(donate),
            room if isinstance(room, RoomExhausted) else None)
 
     def build():
@@ -2146,6 +2273,8 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                       if (force_distributed and not eig.is_native
                           and eig.batched_route != ROUTE_BATCH_RESHARD)
                       else None)
+        use_donate_first = bool(donate and eig.backend == "cusolvermp" and dist_route is not None)
+
         @partial(checked_program, mesh=mesh_xy, out_shardings=(face, rep), in_shardings=(face,))
         def _fn(C):
             if int(n_log) < int(n):
@@ -2158,10 +2287,34 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                 B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
                     eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
             return B, figures
+
+        _first_don_jit = None
+        if use_donate_first:
+            def _fn_don(C):
+                if int(n_log) < int(n):
+                    live = jnp.arange(int(n)) < n_log
+                    C = jnp.where(live[:, None] & live[None, :], C, 0)
+                B, figures = cplus.factor(
+                    C, rcond=rcond, rank_log=True, n_log=n_log,
+                    eigh=lambda c: eig.batched(
+                        c, cut=rcond, _rounds=rounds, _route=dist_route, donate=True,
+                    ),
+                )
+                return B, figures
+
+            _first_don_jit = eig.make_donated_first_jit(
+                _fn_don,
+                in_shardings=(face,),
+                out_shardings=(face, rep),
+                donate_argnums=(0,),
+            )
+
         compiled = {}
         pending = {}
 
         def _first_jit():
+            if _first_don_jit is not None:
+                return _first_don_jit
             fn = getattr(_fn, "first", None)
             if fn is not None and hasattr(fn, "lower"):
                 return fn
@@ -2188,12 +2341,15 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                 fut = pending.pop(phase, None)
                 if fut is not None:
                     ex = fut.result()
+                elif phase == 'first' and _first_don_jit is not None:
+                    ex = _first_don_jit.lower(abstract_c).compile()
                 else:
                     ex = _fn.compiled(abstract_c)[0] if phase == 'first' else _fn.lower(abstract_c).compile()
                 compiled[phase] = ex
             return ex
 
         get_phase.start_ahead = start_ahead
+        get_phase.donates_first = use_donate_first
         return eig, _fn, get_phase
 
     return room_class(_charge_face_cache, key, int(room), build)
@@ -2218,7 +2374,8 @@ def precompile_charge_factor_ahead(
         prog_shape, jnp.complex128, sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
     _, _, get_phase = _charge_factor_program(
         abstract_c, mesh_xy, n_log, rcond, plan_room, None,
-        prefer_local_batch=prefer_local_batch, force_distributed=stream_1q)
+        prefer_local_batch=prefer_local_batch, force_distributed=stream_1q,
+        donate=stream_1q)
     return get_phase.start_ahead('first')
 
 
@@ -2402,6 +2559,8 @@ def factor_c_q(
     consume: bool = False,
     _force_1q_host_spill: bool = False,
     return_q_host_spill: bool = False,
+    use_disk_spill: bool = False,
+    disk_spill_dir: str | None = None,
 ) -> jax.Array:
     """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
     nq, n_rmu, n_rmu2 = C_q.shape
@@ -2439,7 +2598,9 @@ def factor_c_q(
     return _factor_c_q_face(
         C_q, mesh_xy, n_rmu_logical, zeta_rcond=zeta_rcond, consume=consume,
         _force_1q_host_spill=_force_1q_host_spill,
-        return_q_host_spill=return_q_host_spill)
+        return_q_host_spill=return_q_host_spill,
+        use_disk_spill=use_disk_spill,
+        disk_spill_dir=disk_spill_dir)
 
 
 def _lu_solve_local(LU, piv, Z):

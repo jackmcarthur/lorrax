@@ -138,6 +138,7 @@ class ScreeningHostStagingPlan:
     disk_backed_v: bool = False
     eager_head_fold: bool = False
     disk_backed_poles: bool = False
+    disk_backed_chi0: bool = False
 
 
 def _screening_host_bytes(
@@ -152,11 +153,14 @@ def _screening_host_bytes(
     release_w0: bool = True,
     eager_head_fold: bool = False,
     disk_backed_poles: bool = False,
+    disk_backed_chi0: bool = False,
 ) -> float:
     """Per-rank live host-RAM peak (bytes) for host-staged screening.
 
     Includes:
-    - Static / probe-start live set ``(v_live + w0_live + 1) * QM``
+    - Static / probe-start live set ``(v_live + w0_live) * QM + chi0_live`` where
+      ``chi0_live = min(QM, 1*M + 0.5 GB)`` when ``disk_backed_chi0=True``
+      (:class:`file_io.slab_io.QDiskSpill`, O(1) in ``n_q``) else ``QM``
     - Probe-end live set ``(v_kept + w0_kept + out_coef) * QM`` where non-releasable
       ``V_host`` (``release_v=False``, e.g. QSGW) or ``W0_host`` (``release_w0=False``)
       remains resident alongside ``Omega + B + valid`` (``+ a_odd`` when ``not trs_allowed``;
@@ -165,16 +169,20 @@ def _screening_host_bytes(
       and ``not eager_head_fold`` (0 B when eager GPU q=0 head-wing fold is active).
     """
     v_live = 0.0 if disk_backed_v else 1.0
+    chi0_live = (
+        min(float(qm_bytes), float(m_bytes) + 0.5e9)
+        if disk_backed_chi0 else float(qm_bytes)
+    )
     if is_ppm:
         w0_live = 0.0 if disk_backed_w0 else 1.0
         v_kept = 0.0 if (disk_backed_v or release_v) else 1.0
         w0_kept = 0.0 if (disk_backed_w0 or release_w0) else 1.0
         out_coef = 0.0 if disk_backed_poles else (1.5625 if trs_allowed else 2.5625)
-        start_peak = (v_live + w0_live + 1.0) * qm_bytes
-        end_peak = (v_kept + w0_kept + out_coef) * qm_bytes
+        start_peak = (v_live + w0_live) * float(qm_bytes) + chi0_live
+        end_peak = (v_kept + w0_kept + out_coef) * float(qm_bytes)
         gamma_bytes = 0.0 if eager_head_fold else 2.0 * float(m_bytes)
         return max(start_peak, end_peak) + gamma_bytes
-    return (v_live + 1.0) * qm_bytes
+    return v_live * float(qm_bytes) + chi0_live
 
 
 def screening_host_staging_plan(
@@ -205,6 +213,7 @@ def screening_host_staging_plan(
     eager_head_fold: bool = False,
     _force_host_staged: bool | None = None,
     _force_disk_poles: bool | None = None,
+    _force_disk_chi0: bool | None = None,
 ) -> ScreeningHostStagingPlan:
     """Single source of truth deciding resident vs host-staged screening (Tier 2 1-q Dyson).
 
@@ -251,13 +260,20 @@ def screening_host_staging_plan(
     resident_peak = max(resident_dyson, resident_persist, resident_fit)
 
     # Tier 2 1-q Dyson actual Phase 1 (A-build with panel_cap = 256 MiB) / Phase 2 (LU):
-    #   Static: max(4.0*M + lu_t2, 4.0*M + min(2.0*M, 256 MiB))
-    #   Probe (PPM, V_c kept live for 1-q fit / pass_v_to_callback): 5.0*M + lu_t2
+    #   CUDA (in-place donated solve_lu, zero C++ transpose scratch):
+    #     Static / Probe: max(3.0*M + lu_t2, 3.0*M + min(2.0*M, 256 MiB))
+    #   ROCm / non-donated:
+    #     Static: max(4.0*M + lu_t2, 4.0*M + min(2.0*M, 256 MiB))
+    #     Probe (PPM, V_c kept live): 5.0*M + lu_t2
     panel_cap_t2 = min(2.0 * M, slab_cap)
-    dyson_t2_static = max(4.0 * M + lu_t2, 4.0 * M + panel_cap_t2)
-    dyson_t2_core = (
-        max(dyson_t2_static, 5.0 * M + lu_t2) if is_ppm else dyson_t2_static
-    )
+    is_cuda_plat = str(platform or "").strip().upper() == "CUDA"
+    if is_cuda_plat:
+        dyson_t2_core = max(3.0 * M + lu_t2, 3.0 * M + panel_cap_t2)
+    else:
+        dyson_t2_static = max(4.0 * M + lu_t2, 4.0 * M + panel_cap_t2)
+        dyson_t2_core = (
+            max(dyson_t2_static, 5.0 * M + lu_t2) if is_ppm else dyson_t2_static
+        )
     dyson_t2 = dyson_t2_core + F + ctx
 
     def _resident(reason: str) -> ScreeningHostStagingPlan:
@@ -300,6 +316,9 @@ def screening_host_staging_plan(
     _dp_pol = disk_poles_policy()
     _force_dp_on = (_force_disk_poles is True) or (_force_disk_poles is None and _dp_pol == "on")
     _force_dp_off = (_force_disk_poles is False) or (_force_disk_poles is None and _dp_pol == "off")
+    _tier_pin = collectives.tier_pin_policy()
+    _dq_pol = collectives.disk_q_spill_policy()
+    _force_dq_on = (_force_disk_chi0 is True) or (_force_disk_chi0 is None and _dq_pol == "on")
 
     should_stage = (
         (_force_host_staged is True)
@@ -314,6 +333,7 @@ def screening_host_staging_plan(
     release_w0_eff = (not persist_w0) if release_w0 is None else bool(release_w0)
     eager_hf = bool(eager_head_fold)
     gamma_bytes = 0.0 if eager_hf else ((2.0 * M) if is_ppm else 0.0)
+    allow_auto_disk = (_tier_pin not in ("gpu", "host"))
     ppm_host_need = _screening_host_bytes(
         QM,
         is_ppm=is_ppm,
@@ -326,7 +346,8 @@ def screening_host_staging_plan(
         eager_head_fold=eager_hf,
     )
     disk_backed_w0 = bool(
-        persist_w0
+        allow_auto_disk
+        and persist_w0
         and is_ppm
         and host_budget_bytes is not None
         and ppm_host_need > float(host_budget_bytes)
@@ -335,7 +356,8 @@ def screening_host_staging_plan(
         (2.0 + (1.0 if (is_ppm and not disk_backed_w0) else 0.0)) * QM + gamma_bytes
     )
     disk_backed_v = bool(
-        persist_v
+        allow_auto_disk
+        and persist_v
         and release_v_eff
         and is_accelerator
         and host_budget_bytes is not None
@@ -344,10 +366,13 @@ def screening_host_staging_plan(
     _v_kept = 0.0 if (disk_backed_v or release_v_eff) else 1.0
     _w0_kept = 0.0 if (disk_backed_w0 or release_w0_eff) else 1.0
     _out_coef = 1.5625 if trs_allowed else 2.5625
-    pre_poles_end_peak = (_v_kept + _w0_kept + _out_coef) * QM + gamma_bytes
+    # Bug 3 fix: reserve vacated F bytes before DiskPoleSource decision when
+    # Dyson with F exceeds 0.85 * budget so pole_host never crowds out dyson_vacate_f.
+    _f_vacate_reserve = F if (budget > 0.0 and dyson_t2 > 0.85 * budget) else 0.0
+    pre_poles_end_peak = (_v_kept + _w0_kept + _out_coef) * QM + gamma_bytes + _f_vacate_reserve
     if _force_dp_on:
         disk_backed_poles = bool(is_ppm)
-    elif _force_dp_off:
+    elif _force_dp_off or (not allow_auto_disk):
         disk_backed_poles = False
     else:
         disk_backed_poles = bool(
@@ -356,6 +381,16 @@ def screening_host_staging_plan(
             and host_budget_bytes is not None
             and pre_poles_end_peak > float(host_budget_bytes)
         )
+    _v_live_chi = 0.0 if disk_backed_v else 1.0
+    _w0_live_chi = 0.0 if (not is_ppm or disk_backed_w0) else 1.0
+    _chi0_live_before = (_v_live_chi + _w0_live_chi) * QM + gamma_bytes + _f_vacate_reserve
+    disk_backed_chi0 = collectives.should_use_disk_q_spill(
+        qm_bytes=QM,
+        host_budget_bytes=host_budget_bytes,
+        live_host_bytes=_chi0_live_before,
+        is_cpu=(not is_accelerator),
+        force=_force_disk_chi0,
+    )
     staged_dyson = dyson_t2
     staged_persist = (
         0.0 if disk_backed_w0 else ((M + F + persist_stage) if persist_w0 else 0.0)
@@ -375,11 +410,14 @@ def screening_host_staging_plan(
         release_w0=release_w0_eff,
         eager_head_fold=eager_hf,
         disk_backed_poles=disk_backed_poles,
+        disk_backed_chi0=disk_backed_chi0,
     )
     if _force_host_staged is True:
         reason = f"forced_host_staged(T{dyson_tier})"
     elif is_ppm and _force_dp_on and not (is_accelerator and resident_peak > budget):
         reason = f"forced_disk_poles(T{dyson_tier})"
+    elif _force_dq_on and not (is_accelerator and resident_peak > budget):
+        reason = f"forced_disk_chi0(T{dyson_tier})"
     else:
         reason = f"resident_peak({resident_peak / 1e9:.2f}GB)>budget({budget / 1e9:.2f}GB)->T{dyson_tier}"
     return ScreeningHostStagingPlan(
@@ -395,6 +433,7 @@ def screening_host_staging_plan(
         disk_backed_v=disk_backed_v,
         eager_head_fold=eager_hf,
         disk_backed_poles=disk_backed_poles,
+        disk_backed_chi0=disk_backed_chi0,
     )
 
 
@@ -475,6 +514,7 @@ def screening_host_staging_plan_for_run(
     release_w0: bool | None = None,
     _force_host_staged: bool | None = None,
     _force_disk_poles: bool | None = None,
+    _force_disk_chi0: bool | None = None,
 ) -> ScreeningHostStagingPlan:
     """Resolve :class:`ScreeningHostStagingPlan` for a live GW run (one-shot or SC)."""
     from common.gpu_utils import device_budget_bytes, host_bytes_per_process
@@ -571,22 +611,65 @@ def screening_host_staging_plan_for_run(
         except (ValueError, RuntimeError):
             return 0.0
 
-    try:
-        host_budget = float(host_bytes_per_process())
-    except Exception:
-        host_budget = None
-    if host_budget is not None:
-        _v_live_host = _resident_host_spill_bytes_per_rank(V_q, ranks)
-        if _v_live_host > 0.0:
-            # host_bytes_per_process(0.9) samples live MemAvailable which ALREADY
-            # has V_q's resident host spill deducted; add 0.9 * V_q back so the
-            # total-demand thresholds (2*QM, 3*QM) do not double-count V_q.
-            host_budget = float(host_budget) + 0.9 * float(_v_live_host)
+    _obs = observing_window_source()
+    _lu_ws_res = _safe_lu_ws(0)
+    _lu_ws_t2 = _safe_lu_ws(2)
+
+    # Short-circuit cheap local resident/ineligibility checks BEFORE invoking
+    # collective host_bytes_per_process() (saves an MPI/JAX all-gather on small
+    # Tier-1 GPU-resident and CPU runs).
+    from .mpa.poles import disk_poles_policy
+    _dp_pol_run = disk_poles_policy()
+    _force_dp_run = (_force_disk_poles is True) or (_force_disk_poles is None and _dp_pol_run == "on")
+    _is_accel_run = str(platform or "").strip().upper() != "CPU"
+    _is_ppm_run = mode_s in ("gn_ppm", "hl_ppm")
+    _diag_s_run = str(getattr(diagrams, "value", diagrams)).strip().lower()
+    _src_s_run = str(source).strip().lower()
+    _m_run = 16.0 * float(n_mu) * float(n_mu) / float(ranks)
+    _qm_run = float(n_q) * _m_run
+    _qb_run = max(1, min(qc_res, (128 << 20) // max(1, int(_m_run))))
+    _build_over_run = max(0.0, float(6 * _qb_run - qc_res - 2) * _m_run - _lu_ws_res)
+    _slab_cap_run = float(256 << 20)
+    _persist_stage_run = min(_qm_run, max(_m_run, _slab_cap_run)) + min(_qm_run, _slab_cap_run)
+    _res_dyson_run = 2.0 * _qm_run + float(2 * qc_res + 2) * _m_run + F_bytes + _lu_ws_res + ctx_bytes + _build_over_run
+    _res_persist_run = (
+        (float(1 + (2 if _is_ppm_run else 1)) * _qm_run + F_bytes + _persist_stage_run)
+        if persist_w0 else 0.0
+    )
+    _res_fit_run = (((3.5625 if trs_allowed else 4.5625) * _qm_run + F_bytes + _m_run) if _is_ppm_run else 0.0)
+    _res_peak_run = max(_res_dyson_run, _res_persist_run, _res_fit_run)
+    _will_stage_run = (
+        (_force_host_staged is not False)
+        and (mode_s in ("gn_ppm", "hl_ppm", "cohsex"))
+        and (not _obs)
+        and (_diag_s_run == "w_rpa")
+        and (_src_s_run == "compute")
+        and (not static_photon)
+        and (not has_hc)
+        and (_is_accel_run or _force_host_staged is True)
+        and (
+            (_force_host_staged is True)
+            or (_is_accel_run and _res_peak_run > budget)
+            or (_is_ppm_run and _force_dp_run and (_is_accel_run or _force_host_staged is True))
+        )
+    )
+    host_budget = None
+    if _will_stage_run:
+        try:
+            host_budget = float(host_bytes_per_process())
+        except Exception:
+            host_budget = None
+        if host_budget is not None:
+            _v_live_host = _resident_host_spill_bytes_per_rank(V_q, ranks)
+            if _v_live_host > 0.0:
+                # host_bytes_per_process(0.9) samples live MemAvailable which ALREADY
+                # has V_q's resident host spill deducted; add 0.9 * V_q back so the
+                # total-demand thresholds (2*QM, 3*QM) do not double-count V_q.
+                host_budget = float(host_budget) + 0.9 * float(_v_live_host)
 
     _qp_s = str(
         getattr(getattr(config, "qp_solver", None), "value", getattr(config, "qp_solver", ""))
     ).strip().lower()
-    _obs = observing_window_source()
     release_v_eff = ((not _obs) and (_qp_s != "self_consistent")) if release_v is None else bool(release_v)
     release_w0_eff = (not persist_w0) if release_w0 is None else bool(release_w0)
     if eager_head_fold is not None:
@@ -615,8 +698,8 @@ def screening_host_staging_plan_for_run(
         release_v=release_v_eff,
         release_w0=release_w0_eff,
         contexts_bytes=ctx_bytes,
-        lu_ws_res_bytes=_safe_lu_ws(0),
-        lu_ws_t2_bytes=_safe_lu_ws(2),
+        lu_ws_res_bytes=_lu_ws_res,
+        lu_ws_t2_bytes=_lu_ws_t2,
         qc_res=qc_res,
         host_budget_bytes=host_budget,
         observing=_obs,
@@ -628,6 +711,7 @@ def screening_host_staging_plan_for_run(
         eager_head_fold=eager_hf_eff,
         _force_host_staged=_force_host_staged,
         _force_disk_poles=_force_disk_poles,
+        _force_disk_chi0=_force_disk_chi0,
     )
 
 
@@ -762,6 +846,25 @@ def vacate_psi_faces_for_class2(
         h_avail = host_avail_bytes
     else:
         budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
+        # Short-circuit cheap local device-budget / eligibility checks BEFORE
+        # calling collective host_bytes_per_process(fraction=0.85)!
+        if not should_vacate_psi_faces_for_class2(
+            f_bytes=f_bytes,
+            estimated_peak_with_f=estimated_peak_with_f,
+            budget_bytes=budget,
+            platform=platform,
+            mesh_shape=mesh_shape,
+            host_avail_bytes=None,
+            pending_host_growth_bytes=pending_host_growth_bytes,
+            green_left_active=green_left_active,
+            layout=layout,
+            room_bytes=room_bytes,
+            threshold=threshold,
+            has_psi_mun=has_psi_mun,
+            _force=_force,
+        ):
+            yield False
+            return
         if host_avail_bytes is None and str(platform).upper() != "CPU":
             try:
                 h_avail = float(host_bytes_per_process(fraction=0.85))
@@ -1357,22 +1460,42 @@ def compute_screening(
     log_stage_row("screening route", f"resident (batched) · Dyson {_res_dyson}")
     n_requests = len(requests)
 
+    from common.gpu_utils import device_budget_bytes as _res_dev_budget
+    _res_budget = float(_res_dev_budget())
+    _res_f_bytes = _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, sym=sym)
+    _res_ranks = max(1, int(mesh_xy.size))
+    _res_tier_pin = collectives.tier_pin_policy()
+
     def _store_role(role: str, idx: int, W: jax.Array) -> None:
-        """Bound the cross-role live set (see the docstring's LIVE-SET
-        BOUND note): every role's gated W but the LAST is immediately
-        spilled to host RAM, freeing its device buffer before the NEXT
-        role's chi0/W build can compete with it for HBM.  Restored
-        uniformly, after the whole loop, right before this function
-        returns."""
+        """Bound the cross-role live set while preserving Tier-1 GPU residency on small decks.
+
+        When keeping all completed roles on GPU alongside the next role's resident
+        Dyson working set fits ``<= 0.85 * device_budget_bytes()`` (or when
+        ``LORRAX_TIER_PIN=gpu``), skip the unnecessary host spill and cuSOLVERMp
+        workspace teardown.  Otherwise spill earlier roles to host RAM and restore
+        uniformly after the loop.
+        """
         if idx == n_requests - 1:
             W_by_role[role] = W
+            return
+        vals = getattr(W, "values", W)
+        w_sh = getattr(vals, "shape", ())
+        if len(w_sh) >= 3:
+            w_m = 16.0 * float(w_sh[-2]) * float(w_sh[-1]) / float(_res_ranks)
+            w_qm = float(w_sh[0]) * w_m
         else:
-            W_by_role[role] = dataclasses.replace(
-                W, values=collectives.spill_to_host(W.values))
-            # Free cuSOLVERMp persistent device workspace (up to ~2.15 GB on
-            # CUDA; quiet no-op on CPU/ROCm) before the next role's chi0 runs.
-            from .ppm_pipeline import release_cusolvermp_workspace
-            release_cusolvermp_workspace(mesh_xy)
+            w_m = 0.0
+            w_qm = 0.0
+        est_multi_role_peak = float(idx + 3) * w_qm + 4.0 * w_m + _res_f_bytes
+        if (_res_tier_pin == "gpu") or (_res_budget > 0.0 and est_multi_role_peak <= 0.85 * _res_budget):
+            W_by_role[role] = W
+            return
+        W_by_role[role] = dataclasses.replace(
+            W, values=collectives.spill_to_host(W.values))
+        # Free cuSOLVERMp persistent device workspace (up to ~2.15 GB on
+        # CUDA; quiet no-op on CPU/ROCm) before the next role's chi0 runs.
+        from .ppm_pipeline import release_cusolvermp_workspace
+        release_cusolvermp_workspace(mesh_xy)
 
     for idx, req in enumerate(requests):
         _w = f"W[{req.role}]"
@@ -2111,6 +2234,7 @@ def _compute_static_w_host_staged(
     folded_head_out: dict | None = None,
     fermi_surface_swap: jax.Array | None = None,
     occupation_state=None,
+    chi0_disk_spill=None,
     _force_posix_io: bool | None = None,
     print_fn: Callable = print,
 ):
@@ -2161,6 +2285,10 @@ def _compute_static_w_host_staged(
                         timing.stage_wait(chi0_q)
                 chi0_on_ibz = False
             else:
+                if chi0_disk_spill is not None:
+                    _st_mu = int(V_op_host.values.shape[1])
+                    _st_nq = nq_solve if use_ibz_w else int(meta.nk_tot)
+                    chi0_disk_spill.reset_for_reuse((_st_nq, _st_mu, _st_mu), np.complex128, nat)
                 with timing.section("chi.compile", announce=True,
                                     label=f"{_w} chi0 compile"):
                     precompile_chi0(wfns, quad, meta, mesh_xy,
@@ -2173,7 +2301,8 @@ def _compute_static_w_host_staged(
                               f"{nq_solve if use_ibz_w else int(meta.nk_tot)} q, mu={_mu})"):
                     chi0_q = compute_chi0(wfns, quad, meta, mesh_xy,
                                           energy_reference=e_ref, selected_q=q_sel,
-                                          return_host_spill=True)
+                                          return_host_spill=True,
+                                          out_spill=chi0_disk_spill)
                     if not collectives.is_host_spill(chi0_q):
                         timing.stage_wait(chi0_q)
                 chi0_on_ibz = use_ibz_w
@@ -2223,6 +2352,16 @@ def _compute_static_w_host_staged(
             # when 2D sub-tile chi0 streamed directly into QHostSpill, reuse it directly.
             if collectives.is_host_spill(chi0_q_solve):
                 chi0_host = chi0_q_solve
+            elif chi0_disk_spill is not None:
+                with timing.section("chi.spill_to_host"):
+                    chi0_disk_spill.reset_for_reuse(
+                        tuple(int(s) for s in chi0_q_solve.shape),
+                        np.dtype(chi0_q_solve.dtype),
+                        nat,
+                    )
+                    collectives.write_q_host_slice(chi0_disk_spill, 0, chi0_q_solve, delete=True)
+                    chi0_disk_spill.flush(agree=True)
+                    chi0_host = chi0_disk_spill
             else:
                 with timing.section("chi.spill_to_host"):
                     chi0_host = collectives.spill_to_q_host(chi0_q_solve, delete=True)
@@ -2879,6 +3018,20 @@ def compute_screening_host_staged(
     use_disk_poles = bool(
         probe_req is not None and getattr(host_plan, "disk_backed_poles", False)
     )
+    use_disk_chi0 = bool(getattr(host_plan, "disk_backed_chi0", False))
+    chi0_disk_spill = None
+    if use_disk_chi0:
+        _chi0_dir = _resolve_disk_pole_scratch_dir(
+            run_dir=run_dir, tensors_filename=tensors_filename,
+        )
+        _nat_chi = NamedSharding(mesh_xy, P(None, "x", "y"))
+        chi0_disk_spill = collectives.allocate_q_disk_spill(
+            (max(1, int(_v_shape_in[0])), int(_v_shape_in[1]), int(_v_shape_in[2])),
+            np.complex128,
+            _nat_chi,
+            scratch_dir=_chi0_dir,
+            tag="chi0",
+        )
 
     _disk_notes = []
     if disk_v is not None:
@@ -2887,6 +3040,8 @@ def compute_screening_host_staged(
         _disk_notes.append("direct-W0")
     if use_disk_poles:
         _disk_notes.append("disk-poles")
+    if use_disk_chi0:
+        _disk_notes.append("disk-chi0")
     _disk_tag = "+".join(_disk_notes) if _disk_notes else "host-staged"
     _hs_dyson = _dyson_la_route_label(
         getattr(config.backend, "w_dyson_solver", "auto"),
@@ -2902,6 +3057,8 @@ def compute_screening_host_staged(
         W_by_role["_v_disk_backed"] = True
     if use_disk_poles:
         W_by_role["_poles_disk_backed"] = True
+    if use_disk_chi0:
+        W_by_role["_chi0_disk_backed"] = True
     gamma_rows: dict = {}
     folded_head_terms: dict = {}
 
@@ -2912,36 +3069,44 @@ def compute_screening_host_staged(
         if tensors_filename is not None else False
     )
     direct_w0_state: dict = {}
-    if static_req is not None:
-        _want_direct_w0 = (
-            host_plan.disk_backed_w0
-            and probe_req is not None
-            and tensors_filename is not None
-            and _tensors_exist_live
-        )
-        W0_op_host, W0_gamma = _compute_static_w_host_staged(
-            wfns, V_op_host, quad,
-            e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
-            config=config, meta=meta, mesh_xy=mesh_xy,
-            disk_v=disk_v,
-            direct_w0_path=(tensors_filename if _want_direct_w0 else None),
-            host_plan=host_plan,
-            direct_w0_state=direct_w0_state,
-            iteration_head_response=iteration_head_response,
-            static_omega_ry=static_req.omega_ry,
-            folded_head_out=folded_head_terms,
-            fermi_surface_swap=static_fermi_surface_swap(
-                iteration_head_response, wfns, occupation_state,
-                meta=meta, mesh=mesh_xy),
-            occupation_state=occupation_state,
-            _force_posix_io=_force_posix_io,
-            print_fn=print_fn,
-        )
-        W_by_role["static"] = W0_op_host
-        if W0_gamma is not None:
-            gamma_rows["static"] = W0_gamma
+    try:
+        if static_req is not None:
+            _want_direct_w0 = (
+                host_plan.disk_backed_w0
+                and probe_req is not None
+                and tensors_filename is not None
+                and _tensors_exist_live
+            )
+            W0_op_host, W0_gamma = _compute_static_w_host_staged(
+                wfns, V_op_host, quad,
+                e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
+                config=config, meta=meta, mesh_xy=mesh_xy,
+                disk_v=disk_v,
+                direct_w0_path=(tensors_filename if _want_direct_w0 else None),
+                host_plan=host_plan,
+                direct_w0_state=direct_w0_state,
+                iteration_head_response=iteration_head_response,
+                static_omega_ry=static_req.omega_ry,
+                folded_head_out=folded_head_terms,
+                fermi_surface_swap=static_fermi_surface_swap(
+                    iteration_head_response, wfns, occupation_state,
+                    meta=meta, mesh=mesh_xy),
+                occupation_state=occupation_state,
+                chi0_disk_spill=chi0_disk_spill,
+                _force_posix_io=_force_posix_io,
+                print_fn=print_fn,
+            )
+            W_by_role["static"] = W0_op_host
+            if W0_gamma is not None:
+                gamma_rows["static"] = W0_gamma
+    except BaseException:
+        if chi0_disk_spill is not None:
+            chi0_disk_spill.close(suppress_error=True, agree=False)
+        raise
 
     if probe_req is None:
+        if chi0_disk_spill is not None:
+            chi0_disk_spill.close(suppress_error=True, agree=False)
         # COHSEX or static_only: keep W0 in QHostSpill; record live host hold.
         if _qm_live > 0.0:
             record_host_hold(
@@ -3035,6 +3200,7 @@ def compute_screening_host_staged(
                 release_w0=bool(release_w0),
                 eager_head_fold=eager_fold_probe,
                 disk_backed_poles=use_disk_poles,
+                disk_backed_chi0=use_disk_chi0,
             ),
         )
 
@@ -3065,39 +3231,50 @@ def compute_screening_host_staged(
 
     with timing.section("gw_jax.chi0_W_probe"):
         with jax_profile.trace_section("chi0_W_probe"):
-            if ordered:
-                _q_neg = q_negation_index(tuple(int(v) for v in meta.kgrid))
-                with timing.section("chi.compile", announce=True,
-                                    label=f"{_w} chi0 compile (ordered orientations)"):
-                    precompile_chi0_imag_ordered(
-                        wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
-                        energy_reference=e_ref, selected_q=q_sel_probe,
-                        return_host_spill=True)
-                with timing.section(
-                        "chi.exec", announce=True,
-                        label=f"{_w} chi0 build ORDERED ORIENTATIONS "
-                              f"({nq_probe} q, mu={_mu})"):
-                    chi0_probe = compute_chi0_imag_ordered(
-                        wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
-                        energy_reference=e_ref, selected_q=q_sel_probe,
-                        return_host_spill=True)
-                    if not collectives.is_host_spill(chi0_probe):
-                        timing.stage_wait(chi0_probe)
-            else:
-                with timing.section("chi.compile", announce=True,
-                                    label=f"{_w} chi0 compile"):
-                    precompile_chi0(wfns, quad_used, meta, mesh_xy,
-                                    energy_reference=e_ref, selected_q=q_sel_probe,
-                                    return_host_spill=True)
-                with timing.section(
-                        "chi.exec", announce=True,
-                        label=f"{_w} chi0 build ({len(np.asarray(quad_used.tau))} tau nodes, "
-                              f"{nq_probe} q, mu={_mu})"):
-                    chi0_probe = compute_chi0(wfns, quad_used, meta, mesh_xy,
-                                              energy_reference=e_ref, selected_q=q_sel_probe,
-                                              return_host_spill=True)
-                    if not collectives.is_host_spill(chi0_probe):
-                        timing.stage_wait(chi0_probe)
+            try:
+                if chi0_disk_spill is not None:
+                    # Single-file in-place reuse across chi0_static -> chi0_probe (same path/inode!).
+                    _pr_mu = int(V_op_host.values.shape[1])
+                    chi0_disk_spill.reset_for_reuse((nq_probe, _pr_mu, _pr_mu), np.complex128, nat)
+                if ordered:
+                    _q_neg = q_negation_index(tuple(int(v) for v in meta.kgrid))
+                    with timing.section("chi.compile", announce=True,
+                                        label=f"{_w} chi0 compile (ordered orientations)"):
+                        precompile_chi0_imag_ordered(
+                            wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
+                            energy_reference=e_ref, selected_q=q_sel_probe,
+                            return_host_spill=True)
+                    with timing.section(
+                            "chi.exec", announce=True,
+                            label=f"{_w} chi0 build ORDERED ORIENTATIONS "
+                                  f"({nq_probe} q, mu={_mu})"):
+                        chi0_probe = compute_chi0_imag_ordered(
+                            wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
+                            energy_reference=e_ref, selected_q=q_sel_probe,
+                            return_host_spill=True,
+                            out_spill=chi0_disk_spill)
+                        if not collectives.is_host_spill(chi0_probe):
+                            timing.stage_wait(chi0_probe)
+                else:
+                    with timing.section("chi.compile", announce=True,
+                                        label=f"{_w} chi0 compile"):
+                        precompile_chi0(wfns, quad_used, meta, mesh_xy,
+                                        energy_reference=e_ref, selected_q=q_sel_probe,
+                                        return_host_spill=True)
+                    with timing.section(
+                            "chi.exec", announce=True,
+                            label=f"{_w} chi0 build ({len(np.asarray(quad_used.tau))} tau nodes, "
+                                  f"{nq_probe} q, mu={_mu})"):
+                        chi0_probe = compute_chi0(wfns, quad_used, meta, mesh_xy,
+                                                  energy_reference=e_ref, selected_q=q_sel_probe,
+                                                  return_host_spill=True,
+                                                  out_spill=chi0_disk_spill)
+                        if not collectives.is_host_spill(chi0_probe):
+                            timing.stage_wait(chi0_probe)
+            except BaseException:
+                if chi0_disk_spill is not None:
+                    chi0_disk_spill.close(suppress_error=True, agree=False)
+                raise
 
             # Determine whether the fit runs on W0's wedge (GN-PPM with IBZ) or full zone (HL-PPM / nosym).
             on_wedge_fit = (
@@ -3481,6 +3658,16 @@ def compute_screening_host_staged(
             batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
             if collectives.is_host_spill(chi0_probe):
                 chi_probe_in = chi0_probe
+            elif chi0_disk_spill is not None:
+                with timing.section("chi.spill_to_host"):
+                    chi0_disk_spill.reset_for_reuse(
+                        tuple(int(s) for s in chi0_probe.shape),
+                        np.dtype(chi0_probe.dtype),
+                        nat,
+                    )
+                    collectives.write_q_host_slice(chi0_disk_spill, 0, chi0_probe, delete=True)
+                    chi0_disk_spill.flush(agree=True)
+                    chi_probe_in = chi0_disk_spill
             else:
                 with timing.section("chi.spill_to_host"):
                     chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
@@ -3712,8 +3899,12 @@ def compute_screening_host_staged(
                     collectives.release_host_spill(W_probe_gamma_box[0])
                 if disk_pole_store is not None:
                     disk_pole_store.release(unlink=True)
+                if chi0_disk_spill is not None:
+                    chi0_disk_spill.close(suppress_error=True, agree=False)
                 raise
 
+            if chi0_disk_spill is not None:
+                chi0_disk_spill.close(suppress_error=True, agree=False)
             if release_v and not can_release_v_per_q:
                 collectives.release_host_spill(V_op_host.values)
             if release_w0 and not can_release_w0_per_q and not disk_w0_active:

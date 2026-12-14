@@ -2582,6 +2582,9 @@ def _run_1q_host_staged_dyson(
         )
         flush_before_solve = (not d2h_done_on_submit) and (not flush_before_h2d)
         try:
+            chi_is_disk = collectives.is_disk_spill(chi_flat)
+            if chi_is_disk and nb > 0:
+                chi_flat.prefetch(0)
             for q0 in range(nb):
                 q1 = q0 + 1
                 if flush_before_h2d:
@@ -2597,15 +2600,17 @@ def _run_1q_host_staged_dyson(
                             V_c = v_slice_fn(q0)
                         elif v_is_spill:
                             V_c = collectives.slice_host_spill(V_flat, q0, q1)
-                            if release_v_on_consume and isinstance(V_flat, collectives.QHostSpill):
+                            if release_v_on_consume and collectives.is_q_spill(V_flat):
                                 collectives.release_q_slice(V_flat, q0, q1)
                         elif donate_v:
                             V_c = jnp.copy(V_flat[q0:q1])
                         else:
                             V_c = V_flat[q0:q1]
                         chi_c = collectives.slice_host_spill(chi_flat, q0, q1)
-                        if release_chi_on_consume and isinstance(chi_flat, collectives.QHostSpill):
+                        if release_chi_on_consume and collectives.is_q_spill(chi_flat):
                             collectives.release_q_slice(chi_flat, q0, q1)
+                        if chi_is_disk and q1 < nb:
+                            chi_flat.prefetch(q1)
                     if flush_before_solve:
                         # Drain q0-1 async D2H BEFORE peak solve -> 0 B net peak increase.
                         with timing.section("dyson.1q_d2h"):
@@ -2827,8 +2832,17 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         if route_for is not None and route_for((eff_qc, n_ext, n_ext), np.complex128) == ROUTE_BATCH_RESHARD:
             return False
         # Account for row-major C++ transpose scratch (d_A_col + d_B_col = 2 * tile_bytes)
-        # beside the (A_c, B_c) live tiles and cuSOLVERMp LU workspace.
-        rm_scratch = 2 * tile_bytes
+        # beside the (A_c, B_c) live tiles and cuSOLVERMp LU workspace; 0 when the donated
+        # in-place CUDA solve_lu handler is available.
+        _has_donated_lu = False
+        try:
+            from distrib_la import has_target as _dla_has_target
+            _has_donated_lu = bool(
+                _dla_has_target("lorrax_cusolvermp_batched_solve_lu_rm_donated", "CUDA")
+            )
+        except Exception:
+            _has_donated_lu = False
+        rm_scratch = 0 if _has_donated_lu else (2 * tile_bytes)
         run_state = _mem.run()
         if run_state:
             live_free = int(_mem.room(bucketed=False))
@@ -2906,6 +2920,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                     write_output: bool = True, async_writer=None,
                     progress_title: str | None = None):
         from common import collectives
+        from distrib_la import Plan as _DlaPlan
 
         nb = int(chi_flat.shape[0])
         v_spilled = (V_flat is not None) and collectives.is_host_spill(V_flat)
@@ -2929,8 +2944,13 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         try:
             if not host_staged and eff_qc >= nb:
                 A, B = _prepare_ab(V_flat, chi_flat, pref)
-                out_arr = p.batched(A, B)
+                out_arr = (
+                    p.batched(A, B, donate=True)
+                    if isinstance(p, _DlaPlan)
+                    else p.batched(A, B)
+                )
                 return out_arr
+            _p_accepts_donate = isinstance(p, _DlaPlan)
             if chi_spilled:
                 def _dist_solve_1q(V_c, chi_c, pref_c):
                     # When pass_v_to_callback=True, keep V_c intact (donate only chi_c
@@ -2941,7 +2961,10 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                         A_c, B_c = _ab_1q_donate(V_c, chi_c, pref_c)
                     del V_c, chi_c
                     try:
-                        W_c = p.batched(A_c, B_c)
+                        W_c = (
+                            p.batched(A_c, B_c, donate=True)
+                            if _p_accepts_donate else p.batched(A_c, B_c)
+                        )
                     except BaseException:
                         collectives.release_host_spill(A_c)
                         collectives.release_host_spill(B_c)
@@ -2986,7 +3009,10 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 q1 = q0 + w
                 q0_i = device_put_process_local_cached(np.int32(q0), rep0)
                 A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
-                W_c = p.batched(A_c, B_c)
+                W_c = (
+                    p.batched(A_c, B_c, donate=True)
+                    if _p_accepts_donate else p.batched(A_c, B_c)
+                )
                 del A_c, B_c
                 is_last = (q0 + w >= nb)
                 if write_output:
@@ -3082,7 +3108,8 @@ def _w_solve_pref_scalar(meta) -> float:
 
 def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
                        q_chunk=None, host_staged_tier: int = 0,
-                       keep_v_live: bool = False):
+                       keep_v_live: bool = False,
+                       donate_cuda: bool = False):
     """``(local, distributed)`` :class:`lxkit.memory.Price` of the W Dyson solve of
     ``stack`` q parents at side ``n`` on ``ranks`` devices (:func:`_dyson_route`'s
     admission, and ``gw.stage_inventory``'s).  ``contexts``: the providers'
@@ -3116,15 +3143,19 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
     qb = max(1, min(qc, (128 << 20) // max(1, int(tile))))
     ws = lu_workspace or memory.Term()
     extra_v_tile = 1 if (tier > 0 and keep_v_live) else 0
-    lu_tiles = live_stack + 2 * qc + 2 + extra_v_tile
+    rm_tiles = 0 if (tier > 0 and donate_cuda) else 2
+    lu_tiles = live_stack + 2 * qc + rm_tiles + extra_v_tile
     if tier > 0:
         # Tier 2 1-q Dyson: _ab_1q_donate caps panel_matmul scratch at 256 MiB
-        # (<= 2*M) while donating V_c -> B, so Phase 1 peaks at 4*M + min(2*M, 256 MiB)
-        # and Phase 2 (LU) peaks at 4*M + lu_ws (static) or 5*M + lu_ws (keep_v_live).
+        # (<= 2*M) while donating V_c -> B.  With CUDA donated solve_lu (rm_tiles=0),
+        # Phase 1 peaks at 3*M + min(2*M, 256 MiB) and Phase 2 (LU) peaks at
+        # 2*M + lu_ws (static) or 3*M + lu_ws (keep_v_live); off CUDA donation,
+        # Phase 1 peaks at 4*M + min(2*M, 256 MiB) and Phase 2 at 4*M / 5*M + lu_ws.
         panel_cap = min(2.0 * tile, float(256 << 20))
+        build_base = 3.0 if donate_cuda else 4.0
         build_over = max(
             0.0,
-            (4.0 * tile + panel_cap) - lu_tiles * tile - ws.at(int(ranks)),
+            (build_base * tile + panel_cap) - lu_tiles * tile - ws.at(int(ranks)),
         )
         build_src = "Tier 2 1-q A-build panel cap (<= 256 MiB) beyond the LU"
     else:
@@ -3225,7 +3256,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         return "distributed", room, qc
     local_price, mesh_price = dyson_route_prices(
         n, stack, ranks, contexts, lu_ws, q_chunk=qc, host_staged_tier=tier,
-        keep_v_live=bool(keep_v_live))
+        keep_v_live=bool(keep_v_live), donate_cuda=(platform == "CUDA"))
 
     def probe():
         from ffi import _services
@@ -3540,6 +3571,7 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                      complex_contour=False, compile_only=False,
                      selected_q=None, q_neg_idx=None,
                      return_host_spill: bool = False,
+                     out_spill=None,
                      _force_chi_subtile_2d: tuple[int, int] | None = None):
     """Execute, or only lower and compile, the gapped response kernel on ``args``.
 
@@ -3692,16 +3724,20 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
 
         nat = NamedSharding(mesh_xy, P(None, "x", "y"))
         hosts: list = []
+        owned_hosts: list = []
         accs: list = []
         upd_res = None
         try:
             if return_host_spill:
-                for _ in range(int(n_out)):
-                    hosts.append(
-                        allocate_q_host_spill(
+                if out_spill is not None and int(n_out) == 1:
+                    hosts.append(out_spill)
+                else:
+                    for _ in range(int(n_out)):
+                        h_new = allocate_q_host_spill(
                             (n_q_out, n_rmu, n_rmu), np.complex128, nat, preallocate=True,
                         )
-                    )
+                        hosts.append(h_new)
+                        owned_hosts.append(h_new)
             else:
                 _z_fn = _get_chi_resident_zeros_fn(mesh_xy, n_q_out, n_rmu)
                 for _ in range(int(n_out)):
@@ -3761,15 +3797,20 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                         cspec_d.delete()
                 del psi_right_c, cspec_d
         except BaseException:
-            for h in hosts:
+            for h in owned_hosts:
                 release_host_spill(h)
             hosts.clear()
+            owned_hosts.clear()
             for a in accs:
                 if isinstance(a, jax.Array) and not a.is_deleted():
                     a.delete()
             accs.clear()
             raise
         if return_host_spill:
+            from common.collectives import is_disk_spill
+            for h in hosts:
+                if is_disk_spill(h):
+                    h.flush(agree=True)
             return hosts[0] if int(n_out) == 1 else tuple(hosts)
         return accs[0] if int(n_out) == 1 else tuple(accs)
 
@@ -3827,11 +3868,24 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             # so they never overlap asynchronously with W.compile / W.exec.
             jax.block_until_ready(out)
             _release_axis_prepared()
+        if return_host_spill and out_spill is not None and int(n_out) == 1:
+            from common.collectives import is_disk_spill, write_q_host_slice
+            write_q_host_slice(out_spill, 0, out, delete=True)
+            if is_disk_spill(out_spill):
+                out_spill.flush(agree=True)
+            return out_spill
         return out
     if compile_only:
         kernel.lower(*args).compile()
         return None
-    return kernel(*args)
+    out = kernel(*args)
+    if return_host_spill and out_spill is not None and int(n_out) == 1:
+        from common.collectives import is_disk_spill, write_q_host_slice
+        write_q_host_slice(out_spill, 0, out, delete=True)
+        if is_disk_spill(out_spill):
+            out_spill.flush(agree=True)
+        return out_spill
+    return out
 
 
 def _laplace_chi_args(wfns, quad, energy_reference):
@@ -3848,11 +3902,13 @@ def _laplace_chi_args(wfns, quad, energy_reference):
 
 def compute_chi0(wfns, quad, meta, mesh_xy, *, energy_reference=0.0, selected_q=None,
                  return_host_spill: bool = False,
+                 out_spill=None,
                  _force_chi_subtile_2d: tuple[int, int] | None = None):
     """Compute χ₀(q) from a wavefunction bundle and minimax quadrature; see docs/theory/bispinor-gw.md#dyson."""
     return _run_minimax_chi(
         wfns, meta, mesh_xy, _laplace_chi_args(wfns, quad, energy_reference),
         selected_q=selected_q, return_host_spill=bool(return_host_spill),
+        out_spill=out_spill,
         _force_chi_subtile_2d=_force_chi_subtile_2d)
 
 
@@ -3900,6 +3956,7 @@ def _chi0_imag_ordered_kernel_args(wfns, quad, energy_reference):
 def compute_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *, q_neg_index,
                               energy_reference=0.0, selected_q=None,
                               return_host_spill: bool = False,
+                              out_spill=None,
                               _force_chi_subtile_2d: tuple[int, int] | None = None):
     """χ₀(q; iω_p) with BOTH particle-hole orientations carrying their own frequency weight — the route for a deck whose measured time-reversal verdict is false; see docs/theory/bispinor-gw.md#dyson."""
     args = _chi0_imag_ordered_kernel_args(wfns, quad, energy_reference)
@@ -3914,6 +3971,7 @@ def compute_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *, q_neg_index,
             wfns, meta, mesh_xy, args, complex_contour=True,
             selected_q=q_sel, q_neg_idx=q_neg_sel,
             return_host_spill=bool(return_host_spill),
+            out_spill=out_spill,
             _force_chi_subtile_2d=_force_chi_subtile_2d)
     if return_host_spill or _force_chi_subtile_2d is not None:
         q_neg = _validate_q_neg_involution(
@@ -3922,6 +3980,7 @@ def compute_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *, q_neg_index,
             wfns, meta, mesh_xy, args, complex_contour=True,
             q_neg_idx=tuple(int(q) for q in q_neg),
             return_host_spill=bool(return_host_spill),
+            out_spill=out_spill,
             _force_chi_subtile_2d=_force_chi_subtile_2d)
     F_q = _run_minimax_chi(wfns, meta, mesh_xy, args, complex_contour=True)
     # On the imaginary axis -conj(z) = z: the partner is the same sweep.

@@ -23,13 +23,16 @@ Invariants enforced here:
 """
 from __future__ import annotations
 
+import atexit
 import functools
 import hashlib
 import itertools
 import math
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -120,10 +123,10 @@ def _dispatch_pread_exact(fd: int, dst_arr: np.ndarray, file_offset: int, nbytes
     """Invoke ``_pread_exact``, honoring monkeypatches on either ``_slab_io_contig`` or ``restart_bundle``."""
     if _pread_exact is not _ORIG_PREAD_EXACT:
         return _pread_exact(fd, dst_arr, file_offset, nbytes)
-    rb = sys.modules.get("file_io.restart_bundle")
-    fn = getattr(rb, "_pread_exact", None) if rb is not None else None
-    if fn is not None and fn is not _ORIG_PREAD_EXACT:
-        return fn(fd, dst_arr, file_offset, nbytes)
+    rb = sys.modules["file_io.restart_bundle"] if "file_io.restart_bundle" in sys.modules else None
+    patched_pread = getattr(rb, "_pread_exact", None) if rb is not None else None
+    if patched_pread is not None and patched_pread is not _ORIG_PREAD_EXACT:
+        return patched_pread(fd, dst_arr, file_offset, nbytes)
     return _ORIG_PREAD_EXACT(fd, dst_arr, file_offset, nbytes)
 
 
@@ -131,10 +134,10 @@ def _dispatch_pwrite_exact(fd: int, src_arr: np.ndarray, file_offset: int, nbyte
     """Invoke ``_pwrite_exact``, honoring monkeypatches on either ``_slab_io_contig`` or ``restart_bundle``."""
     if _pwrite_exact is not _ORIG_PWRITE_EXACT:
         return _pwrite_exact(fd, src_arr, file_offset, nbytes)
-    rb = sys.modules.get("file_io.restart_bundle")
-    fn = getattr(rb, "_pwrite_exact", None) if rb is not None else None
-    if fn is not None and fn is not _ORIG_PWRITE_EXACT:
-        return fn(fd, src_arr, file_offset, nbytes)
+    rb = sys.modules["file_io.restart_bundle"] if "file_io.restart_bundle" in sys.modules else None
+    patched_pwrite = getattr(rb, "_pwrite_exact", None) if rb is not None else None
+    if patched_pwrite is not None and patched_pwrite is not _ORIG_PWRITE_EXACT:
+        return patched_pwrite(fd, src_arr, file_offset, nbytes)
     return _ORIG_PWRITE_EXACT(fd, src_arr, file_offset, nbytes)
 
 
@@ -172,10 +175,9 @@ def _pread_parallel(
                     first_err = exc
         if first_err is not None:
             raise first_err
-    except BaseException:
+    finally:
         if futs:
-            _futures_wait(futs)
-        raise
+            wait(futs)
 
 
 def _pwrite_parallel(
@@ -212,10 +214,9 @@ def _pwrite_parallel(
                     first_err = exc
         if first_err is not None:
             raise first_err
-    except BaseException:
+    finally:
         if futs:
-            _futures_wait(futs)
-        raise
+            wait(futs)
 
 
 def file_chunk_sha256_rows(
@@ -2616,3 +2617,851 @@ def _read_1q_face_strip_fallback(
         for st in strips:
             if isinstance(st, jax.Array) and not st.is_deleted():
                 st.delete()
+
+
+# ---------------------------------------------------------------------------
+# QDiskSpill: single reusable rank-local async POSIX scratch spill
+# ---------------------------------------------------------------------------
+
+_QSPILL_LOCK = threading.Lock()
+_QSPILL_SEQ = itertools.count(1)
+_ACTIVE_QSPILL_PATHS: set[str] = set()
+_QSPILL_ALIGN_BYTES = 4096
+_DEFAULT_QSPILL_STAGE_BYTES = 512 * 1024 * 1024  # 512 MiB staging ceiling
+_DEFAULT_QSPILL_STRIP_BYTES = 256 * 1024 * 1024  # 256 MiB double-buffered strip
+
+
+def _atexit_cleanup_qspill_paths() -> None:
+    """Last-resort unlink of any rank-local ``QDiskSpill`` scratch file on abrupt exit."""
+    with _QSPILL_LOCK:
+        paths = list(_ACTIVE_QSPILL_PATHS)
+        _ACTIVE_QSPILL_PATHS.clear()
+    for p in paths:
+        try:
+            if os.path.lexists(p):
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+atexit.register(_atexit_cleanup_qspill_paths)
+
+
+def _qspill_align(nbytes: int) -> int:
+    n = max(0, int(nbytes))
+    if n == 0:
+        return 0
+    return ((n + _QSPILL_ALIGN_BYTES - 1) // _QSPILL_ALIGN_BYTES) * _QSPILL_ALIGN_BYTES
+
+
+def _qspill_fadvise_willneed(fd: int, offset: int, nbytes: int) -> None:
+    """Best-effort Linux ``posix_fadvise(POSIX_FADV_WILLNEED)`` readahead hint."""
+    if nbytes <= 0:
+        return
+    adv = getattr(os, "posix_fadvise", None)
+    flag = getattr(os, "POSIX_FADV_WILLNEED", None)
+    if adv is None or flag is None:
+        return
+    try:
+        adv(int(fd), int(offset), int(nbytes), int(flag))
+    except OSError:
+        pass
+
+
+def _qspill_write_slot_worker(
+    fd: int,
+    writes: tuple[tuple[int, np.ndarray, int], ...],
+    stripe_pool: ThreadPoolExecutor | None,
+) -> None:
+    """Pure-POSIX worker writing one or more contiguous device buffers."""
+    for file_off, arr_c, nbytes in writes:
+        _pwrite_parallel(
+            fd, arr_c, file_off, nbytes, stripe_pool=stripe_pool,
+        )
+
+
+def _qspill_write_box_worker(
+    fd: int,
+    base_off: int,
+    arr_2d: np.ndarray,
+    nr_tot: int,
+    nc_tot: int,
+    r0: int,
+    c0: int,
+    itemsize: int,
+    stripe_pool: ThreadPoolExecutor | None,
+) -> None:
+    """Pure-POSIX worker writing a 2D ``(h, w)`` sub-block inside a ``(nr_tot, nc_tot)`` slot."""
+    h, w = int(arr_2d.shape[0]), int(arr_2d.shape[1])
+    if h <= 0 or w <= 0:
+        return
+    if c0 == 0 and w == nc_tot:
+        arr_c = arr_2d if arr_2d.flags.c_contiguous else np.ascontiguousarray(arr_2d)
+        off = int(base_off) + int(r0) * int(nc_tot) * int(itemsize)
+        _pwrite_parallel(fd, arr_c, off, h * w * int(itemsize), stripe_pool=stripe_pool)
+        return
+    row_stride = int(nc_tot) * int(itemsize)
+    col_off = int(c0) * int(itemsize)
+    row_bytes = w * int(itemsize)
+    for i in range(h):
+        row_arr = arr_2d[i]
+        if not row_arr.flags.c_contiguous:
+            row_arr = np.ascontiguousarray(row_arr)
+        _dispatch_pwrite_exact(
+            fd, row_arr, int(base_off) + (int(r0) + i) * row_stride + col_off, row_bytes,
+        )
+
+
+def _qspill_write_cols_worker(
+    fd: int,
+    base_off: int,
+    arr_2d: np.ndarray,
+    nc_tot: int,
+    r0: int,
+    col_runs: tuple[tuple[int, int, int, int], ...],
+    itemsize: int,
+) -> None:
+    """Pure-POSIX worker writing column runs ``(s0, s1, d0, d1)`` for rows ``[r0, r0+h)``."""
+    h = int(arr_2d.shape[0])
+    if h <= 0 or not col_runs:
+        return
+    row_stride = int(nc_tot) * int(itemsize)
+    for i in range(h):
+        row_off = int(base_off) + (int(r0) + i) * row_stride
+        row_view = arr_2d[i]
+        for s0, s1, d0, d1 in col_runs:
+            seg = row_view[s0:s1]
+            if not seg.flags.c_contiguous:
+                seg = np.ascontiguousarray(seg)
+            _dispatch_pwrite_exact(
+                fd, seg, row_off + int(d0) * int(itemsize), (int(d1) - int(d0)) * int(itemsize),
+            )
+
+
+def _qspill_read_slot_worker(
+    fd: int,
+    reads: tuple[tuple[int, np.ndarray, int], ...],
+    stripe_pool: ThreadPoolExecutor | None,
+) -> None:
+    """Pure-POSIX worker reading one or more contiguous device buffers."""
+    for file_off, dst, nbytes in reads:
+        _pread_parallel(
+            fd, dst, file_off, nbytes, stripe_pool=stripe_pool,
+        )
+
+
+def _qspill_prefetch_strip_worker(
+    fd: int,
+    slot_off: int,
+    slot_bytes: int,
+    reads: tuple[tuple[int, np.ndarray, int], ...],
+    stripe_pool: ThreadPoolExecutor | None,
+) -> None:
+    """Pure-POSIX worker issuing OS readahead + pre-reading strip 0 of a large slot."""
+    _qspill_fadvise_willneed(fd, slot_off, slot_bytes)
+    for file_off, dst, nbytes in reads:
+        _pread_parallel(
+            fd, dst, file_off, nbytes, stripe_pool=stripe_pool,
+        )
+
+
+def _qspill_resolve_local_shape(shape: tuple[int, ...], sharding) -> tuple[int, ...]:
+    if hasattr(sharding, "shard_shape"):
+        full_local = tuple(int(s) for s in sharding.shard_shape(shape))
+    else:
+        mesh = getattr(sharding, "mesh", None)
+        spec = getattr(sharding, "spec", None)
+        dims = []
+        for ax, ext in enumerate(shape):
+            fac = 1
+            if mesh is not None and spec is not None and ax < len(spec):
+                entry = spec[ax]
+                if isinstance(entry, tuple):
+                    for nm in entry:
+                        if nm is not None:
+                            fac *= int(mesh.shape[nm])
+                elif entry is not None:
+                    fac = int(mesh.shape[entry])
+            dims.append(int(ext) // max(1, fac))
+        full_local = tuple(dims)
+    return (1, *full_local[1:])
+
+
+def _qspill_ordered_local_devices(sharding) -> list:
+    assign = getattr(sharding, "_addressable_device_assignment", None)
+    if assign is not None:
+        return list(assign)
+    devs = list(getattr(sharding, "addressable_devices", ()))
+    if devs:
+        return devs
+    mesh = getattr(sharding, "mesh", None)
+    if mesh is not None and hasattr(mesh, "local_devices"):
+        return list(mesh.local_devices)
+    return list(jax.local_devices()[:1])
+
+
+class QDiskSpill:
+    """Single reusable rank-local async POSIX scratch spill for leading-q unsharded arrays.
+
+    Duck-type compatible with :class:`common.collectives.QHostSpill`, backed by ONE
+    rank-local raw binary POSIX scratch file (created lazily on first write, reused
+    in-place across ``C_q -> B_q`` and ``chi0_static -> chi0_probe`` via slot overwrite
+    or :meth:`reset_for_reuse`, and unlinked immediately in :meth:`close` / ``__exit__``).
+
+    Invariants:
+    - Background worker threads execute pure POSIX ``os.pread`` / ``os.pwrite`` and
+      NumPy slicing ONLY (zero JAX, zero MPI, zero HDF5).
+    - Staging buffers are strictly bounded (``<= max_stage_bytes``, default 512 MiB).
+    - Sticky worker exceptions are checked on the main thread and optionally agreed
+      across ranks via :func:`common.collectives.agree_io_error` before collectives.
+    """
+
+    is_disk_spill: bool = True
+
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        dtype,
+        sharding,
+        *,
+        scratch_dir: str | None = None,
+        tag: str = "qspill",
+        max_stage_bytes: int = _DEFAULT_QSPILL_STAGE_BYTES,
+        stripe_workers: int = 4,
+    ) -> None:
+        spec = getattr(sharding, "spec", None)
+        if spec is not None and len(spec) > 0 and spec[0] is not None:
+            raise ValueError(
+                f"QDiskSpill requires an unsharded leading q axis (spec[0] is None), "
+                f"got PartitionSpec {spec!r}"
+            )
+        shape_t = tuple(int(s) for s in shape)
+        if len(shape_t) < 1:
+            raise ValueError(f"QDiskSpill requires rank >= 1, got shape {shape_t!r}")
+        dt = np.dtype(dtype)
+        if not _is_native_byteorder(dt):
+            raise ValueError(f"QDiskSpill requires native-endian dtype, got {dt}")
+
+        try:
+            rank = int(jax.process_index())
+        except Exception:  # noqa: BLE001
+            rank = 0
+        pid = int(os.getpid())
+        uid = int(os.getuid()) if hasattr(os, "getuid") else 0
+        with _QSPILL_LOCK:
+            seq = next(_QSPILL_SEQ)
+        safe_tag = "".join(
+            ch if (ch.isalnum() or ch in ("_", "-")) else "_"
+            for ch in str(tag or "qspill")
+        )[:24]
+        base_dir = (
+            os.path.abspath(str(scratch_dir))
+            if scratch_dir
+            else os.path.abspath(tempfile.gettempdir())
+        )
+        self._scratch_dir = base_dir
+        self.path = os.path.join(
+            base_dir, f".lorrax_{safe_tag}_r{rank}_{pid}_{uid}_{seq}.bin",
+        )
+        self.max_stage_bytes = max(4096, int(max_stage_bytes))
+        self._stripe_workers = max(1, int(stripe_workers))
+        self._lock = threading.Lock()
+        self._fd: int | None = None
+        self._closed = False
+        self._worker_err: BaseException | None = None
+        self._write_exec: ThreadPoolExecutor | None = None
+        self._read_exec: ThreadPoolExecutor | None = None
+        self._stripe_pool: ThreadPoolExecutor | None = None
+        # Pending write futures: list of (q_idx, nbytes, future)
+        self._write_futs: list[tuple[int, int, object]] = []
+        self._in_flight_write_bytes: int = 0
+        # At most ONE prefetched slot (full or strip-0):
+        # None | ("full", q_idx, future, {dev: arr}) | ("strip", q_idx, byte_off, shape, future, {dev: arr})
+        self._prefetch_state: tuple | None = None
+
+        self._configure_layout(shape_t, dt, sharding)
+
+    def _configure_layout(self, shape_t: tuple[int, ...], dt: np.dtype, sharding) -> None:
+        self.shape = shape_t
+        self.dtype = dt
+        self.sharding = sharding
+        self.local_devices = _qspill_ordered_local_devices(sharding)
+        if not self.local_devices:
+            raise ValueError("QDiskSpill requires at least one addressable local device")
+        self._dev_to_idx = {dev: idx for idx, dev in enumerate(self.local_devices)}
+        self.local_shape = _qspill_resolve_local_shape(shape_t, sharding)
+        n_elem = 1
+        for s in self.local_shape:
+            n_elem *= int(s)
+        self.dev_slot_bytes = int(n_elem) * int(dt.itemsize)
+        self.dev_stride_bytes = _qspill_align(self.dev_slot_bytes)
+        self.slot_stride_bytes = max(
+            _QSPILL_ALIGN_BYTES, self.dev_stride_bytes * len(self.local_devices),
+        )
+        self._slot_valid: list[bool] = [False] * int(shape_t[0])
+        self._total_file_bytes = int(shape_t[0]) * self.slot_stride_bytes
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def size(self) -> int:
+        return int(math.prod(int(s) for s in self.shape))
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._closed)
+
+    @property
+    def nbytes_host(self) -> int:
+        total = int(self._in_flight_write_bytes)
+        pf = self._prefetch_state
+        if pf is not None:
+            buf_map = pf[-1]
+            for arr in buf_map.values():
+                total += int(getattr(arr, "nbytes", 0))
+        return total
+
+    @property
+    def nbytes_disk(self) -> int:
+        return int(self._total_file_bytes) if (self._fd is not None and not self._closed) else 0
+
+    def is_deleted(self) -> bool:
+        return bool(self._closed) or (not any(self._slot_valid))
+
+    def _slot_dev_offset(self, q_idx: int, dev_idx: int) -> int:
+        return int(q_idx) * self.slot_stride_bytes + int(dev_idx) * self.dev_stride_bytes
+
+    def _ensure_open(self) -> int:
+        if self._closed:
+            raise RuntimeError(f"QDiskSpill({self.path!r}) is already closed")
+        if self._fd is not None:
+            return self._fd
+        os.makedirs(self._scratch_dir, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
+        fd = os.open(self.path, flags, 0o600)
+        try:
+            if self._total_file_bytes > 0:
+                os.ftruncate(fd, self._total_file_bytes)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+            raise
+        self._fd = fd
+        with _QSPILL_LOCK:
+            _ACTIVE_QSPILL_PATHS.add(self.path)
+        return fd
+
+    def _ensure_write_exec(self) -> ThreadPoolExecutor:
+        if self._write_exec is None:
+            self._write_exec = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lorrax-qspill-wr",
+            )
+        return self._write_exec
+
+    def _ensure_read_exec(self) -> ThreadPoolExecutor:
+        if self._read_exec is None:
+            self._read_exec = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lorrax-qspill-rd",
+            )
+        return self._read_exec
+
+    def _ensure_stripe_pool(self) -> ThreadPoolExecutor | None:
+        if self._stripe_workers <= 1 or self.dev_slot_bytes <= _DEFAULT_STRIPE_BYTES:
+            return None
+        if self._stripe_pool is None:
+            self._stripe_pool = ThreadPoolExecutor(
+                max_workers=self._stripe_workers, thread_name_prefix="lorrax-qspill-st",
+            )
+        return self._stripe_pool
+
+    def _record_err(self, exc: BaseException) -> None:
+        with self._lock:
+            if self._worker_err is None:
+                self._worker_err = exc
+
+    def _drain_write_entries(self, entries: list[tuple[int, int, object]]) -> None:
+        if not entries:
+            return
+        futs = [e[2] for e in entries]
+        try:
+            for fut in futs:
+                try:
+                    fut.result()
+                except BaseException as exc:  # noqa: BLE001
+                    self._record_err(exc)
+        finally:
+            if futs:
+                wait(futs)
+
+    def _wait_slot_writes(self, q_idx: int) -> None:
+        q_i = int(q_idx)
+        keep: list[tuple[int, int, object]] = []
+        match: list[tuple[int, int, object]] = []
+        for entry in self._write_futs:
+            if entry[0] == q_i:
+                match.append(entry)
+                self._in_flight_write_bytes = max(0, self._in_flight_write_bytes - entry[1])
+            else:
+                keep.append(entry)
+        self._write_futs = keep
+        self._drain_write_entries(match)
+
+    def _drain_writes_until_budget(self, incoming_bytes: int, cap: int) -> None:
+        need = max(0, int(incoming_bytes))
+        limit = max(need, int(cap))
+        popped: list[tuple[int, int, object]] = []
+        while self._write_futs and (self._in_flight_write_bytes + need > limit):
+            entry = self._write_futs.pop(0)
+            self._in_flight_write_bytes = max(0, self._in_flight_write_bytes - entry[1])
+            popped.append(entry)
+        self._drain_write_entries(popped)
+
+    def _drop_prefetch(self, *, only_q: int | None = None) -> None:
+        pf = self._prefetch_state
+        if pf is None:
+            return
+        if only_q is not None and int(pf[1]) != int(only_q):
+            return
+        self._prefetch_state = None
+        fut = pf[2] if pf[0] == "full" else pf[4]
+        try:
+            fut.result()
+        except BaseException as exc:  # noqa: BLE001
+            self._record_err(exc)
+        finally:
+            wait([fut])
+
+    def check_errors(self, *, agree: bool = True, stage: str = "q_disk_spill") -> None:
+        """Raise any sticky background POSIX error (agreed across ranks when ``agree=True``)."""
+        with self._lock:
+            err = self._worker_err
+        if agree:
+            from common.collectives import agree_io_error
+            agree_io_error(err, path=self.path, stage=stage)
+        elif err is not None:
+            raise err
+
+    def flush(self, *, agree: bool = False) -> None:
+        """Wait for all pending background POSIX writes and prefetches, then check errors."""
+        entries = self._write_futs
+        self._write_futs = []
+        self._in_flight_write_bytes = 0
+        self._drain_write_entries(entries)
+        self._drop_prefetch()
+        self.check_errors(agree=agree)
+
+    def reset_for_reuse(self, shape: tuple[int, ...], dtype, sharding) -> None:
+        """Reuse the EXACT SAME rank-local scratch file for a new stage (e.g. ``chi0_static -> chi0_probe``)."""
+        if self._closed:
+            raise RuntimeError(f"QDiskSpill({self.path!r}) cannot reset after close()")
+        self.flush(agree=False)
+        spec = getattr(sharding, "spec", None)
+        if spec is not None and len(spec) > 0 and spec[0] is not None:
+            raise ValueError(
+                f"QDiskSpill requires an unsharded leading q axis (spec[0] is None), "
+                f"got PartitionSpec {spec!r}"
+            )
+        shape_t = tuple(int(s) for s in shape)
+        dt = np.dtype(dtype)
+        if not _is_native_byteorder(dt):
+            raise ValueError(f"QDiskSpill requires native-endian dtype, got {dt}")
+        self._configure_layout(shape_t, dt, sharding)
+        if self._fd is not None:
+            # Truncate to 0 then new size so prior stage's data is cleanly zero-filled
+            # while keeping the exact same open fd, inode, and file path.
+            os.ftruncate(self._fd, 0)
+            if self._total_file_bytes > 0:
+                os.ftruncate(self._fd, self._total_file_bytes)
+
+    def _normalize_slot_host_map(self, host_data) -> dict:
+        if isinstance(host_data, dict):
+            return host_data
+        if isinstance(host_data, (list, tuple)) and host_data and isinstance(host_data[0], tuple):
+            return dict(host_data)
+        if len(self.local_devices) != 1:
+            raise ValueError(
+                f"QDiskSpill.put_async requires a dict[Device, ndarray] when "
+                f"len(local_devices)={len(self.local_devices)} > 1"
+            )
+        return {self.local_devices[0]: np.asarray(host_data)}
+
+    def put_async(self, q_idx: int, host_data) -> None:
+        """Asynchronously write full host slot ``q_idx`` to disk (overlaps next GPU compute)."""
+        q_i = int(q_idx)
+        if q_i < 0 or q_i >= int(self.shape[0]):
+            raise IndexError(f"QDiskSpill.put_async q={q_i} out of bounds for nq={self.shape[0]}")
+        fd = self._ensure_open()
+        self._drop_prefetch(only_q=q_i)
+        self._wait_slot_writes(q_i)
+        slot_map = self._normalize_slot_host_map(host_data)
+        writes: list[tuple[int, np.ndarray, int]] = []
+        total_bytes = 0
+        for dev_idx, dev in enumerate(self.local_devices):
+            if dev not in slot_map:
+                raise KeyError(f"QDiskSpill.put_async missing device {dev!r} for q={q_i}")
+            arr = np.asarray(slot_map[dev], dtype=self.dtype)
+            if tuple(int(s) for s in arr.shape) != self.local_shape:
+                raise ValueError(
+                    f"QDiskSpill.put_async shape {tuple(arr.shape)} != expected {self.local_shape}"
+                )
+            arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+            off = self._slot_dev_offset(q_i, dev_idx)
+            nb = int(arr_c.nbytes)
+            writes.append((off, arr_c, nb))
+            total_bytes += nb
+        # Keep in-flight host buffers bounded: at most max(max_stage_bytes, 1 slot).
+        self._drain_writes_until_budget(total_bytes, max(self.max_stage_bytes, total_bytes))
+        ex = self._ensure_write_exec()
+        sp = self._ensure_stripe_pool()
+        fut = ex.submit(_qspill_write_slot_worker, fd, tuple(writes), sp)
+        self._write_futs.append((q_i, total_bytes, fut))
+        self._in_flight_write_bytes += total_bytes
+        self._slot_valid[q_i] = True
+
+    def put_strip_async(
+        self,
+        q_idx: int,
+        dev,
+        byte_offset_in_dev: int,
+        host_strip: np.ndarray,
+    ) -> None:
+        """Asynchronously write a contiguous byte strip into slot ``q_idx`` (bounded staging)."""
+        q_i = int(q_idx)
+        dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
+        fd = self._ensure_open()
+        self._drop_prefetch(only_q=q_i)
+        arr = np.asarray(host_strip, dtype=self.dtype)
+        arr_c = np.array(arr, copy=True, order="C") if not arr.flags.c_contiguous else arr
+        nb = int(arr_c.nbytes)
+        if int(byte_offset_in_dev) < 0 or int(byte_offset_in_dev) + nb > self.dev_slot_bytes:
+            raise IndexError(
+                f"QDiskSpill.put_strip_async [{byte_offset_in_dev}:{byte_offset_in_dev + nb}) "
+                f"out of bounds for dev_slot_bytes={self.dev_slot_bytes}"
+            )
+        self._drain_writes_until_budget(nb, self.max_stage_bytes)
+        off = self._slot_dev_offset(q_i, dev_idx) + int(byte_offset_in_dev)
+        ex = self._ensure_write_exec()
+        sp = self._ensure_stripe_pool()
+        fut = ex.submit(_qspill_write_slot_worker, fd, ((off, arr_c, nb),), sp)
+        self._write_futs.append((q_i, nb, fut))
+        self._in_flight_write_bytes += nb
+        self._slot_valid[q_i] = True
+
+    def put_subtile_async(
+        self,
+        q_idx: int,
+        dev,
+        r0: int,
+        c0: int,
+        host_2d: np.ndarray,
+    ) -> None:
+        """Asynchronously write a 2D ``(h, w)`` sub-block at ``(r0, c0)`` into a 3D slot."""
+        if len(self.local_shape) != 3:
+            raise ValueError(f"QDiskSpill.put_subtile_async requires 3D spill, got {self.local_shape}")
+        q_i = int(q_idx)
+        dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
+        fd = self._ensure_open()
+        self._drop_prefetch(only_q=q_i)
+        arr = np.asarray(host_2d, dtype=self.dtype)
+        arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+        nb = int(arr_c.nbytes)
+        self._drain_writes_until_budget(nb, self.max_stage_bytes)
+        base_off = self._slot_dev_offset(q_i, dev_idx)
+        nr_tot, nc_tot = int(self.local_shape[1]), int(self.local_shape[2])
+        ex = self._ensure_write_exec()
+        sp = self._ensure_stripe_pool()
+        fut = ex.submit(
+            _qspill_write_box_worker,
+            fd, base_off, arr_c, nr_tot, nc_tot, int(r0), int(c0), int(self.dtype.itemsize), sp,
+        )
+        self._write_futs.append((q_i, nb, fut))
+        self._in_flight_write_bytes += nb
+        self._slot_valid[q_i] = True
+
+    def put_cols_async(
+        self,
+        q_idx: int,
+        dev,
+        r0: int,
+        host_2d: np.ndarray,
+        src_cols: np.ndarray,
+        dst_cols: np.ndarray,
+    ) -> None:
+        """Asynchronously scatter column runs from ``host_2d`` into rows ``[r0, r0+h)`` of a 3D slot."""
+        from common.collectives import _contiguous_col_runs
+
+        if len(self.local_shape) != 3:
+            raise ValueError(f"QDiskSpill.put_cols_async requires 3D spill, got {self.local_shape}")
+        q_i = int(q_idx)
+        dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
+        runs = tuple(_contiguous_col_runs(src_cols, dst_cols))
+        if not runs:
+            return
+        fd = self._ensure_open()
+        self._drop_prefetch(only_q=q_i)
+        arr = np.asarray(host_2d, dtype=self.dtype)
+        arr_c = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+        nb = int(arr_c.nbytes)
+        self._drain_writes_until_budget(nb, self.max_stage_bytes)
+        base_off = self._slot_dev_offset(q_i, dev_idx)
+        nc_tot = int(self.local_shape[2])
+        ex = self._ensure_write_exec()
+        fut = ex.submit(
+            _qspill_write_cols_worker,
+            fd, base_off, arr_c, nc_tot, int(r0), runs, int(self.dtype.itemsize),
+        )
+        self._write_futs.append((q_i, nb, fut))
+        self._in_flight_write_bytes += nb
+        self._slot_valid[q_i] = True
+
+    def prefetch(self, q_idx: int) -> None:
+        """Asynchronously prefetch slot ``q_idx`` (or strip 0 + readahead if ``> max_stage_bytes``)."""
+        if self._closed or self._fd is None:
+            return
+        q_i = int(q_idx)
+        if q_i < 0 or q_i >= int(self.shape[0]) or not self._slot_valid[q_i]:
+            return
+        pf = self._prefetch_state
+        if pf is not None and int(pf[1]) == q_i:
+            return
+        self._drop_prefetch()
+        self._wait_slot_writes(q_i)
+        slot_bytes_total = self.dev_slot_bytes * len(self.local_devices)
+        ex = self._ensure_read_exec()
+        sp = self._ensure_stripe_pool()
+        if slot_bytes_total <= self.max_stage_bytes:
+            buf_map: dict = {}
+            reads: list[tuple[int, np.ndarray, int]] = []
+            for dev_idx, dev in enumerate(self.local_devices):
+                buf = np.empty(self.local_shape, dtype=self.dtype, order="C")
+                buf_map[dev] = buf
+                reads.append((self._slot_dev_offset(q_i, dev_idx), buf, self.dev_slot_bytes))
+            fut = ex.submit(_qspill_read_slot_worker, self._fd, tuple(reads), sp)
+            self._prefetch_state = ("full", q_i, fut, buf_map)
+        else:
+            # Large slot (> max_stage_bytes): advise kernel readahead + pre-read strip 0
+            # along leading local axis 1 (<= min(256 MiB, max_stage_bytes // 2)) so userspace
+            # host staging stays strictly bounded <= max_stage_bytes.
+            strip_cap = max(
+                int(self.dtype.itemsize),
+                min(_DEFAULT_QSPILL_STRIP_BYTES, self.max_stage_bytes // 2) // max(1, len(self.local_devices)),
+            )
+            if len(self.local_shape) >= 2 and int(self.local_shape[1]) > 1:
+                row_bytes = max(1, self.dev_slot_bytes // int(self.local_shape[1]))
+                s_rows = max(1, min(int(self.local_shape[1]), strip_cap // row_bytes))
+                st_shape = (1, s_rows, *self.local_shape[2:])
+            else:
+                st_shape = self.local_shape
+            st_bytes = int(math.prod(st_shape)) * int(self.dtype.itemsize)
+            buf_map = {}
+            reads = []
+            for dev_idx, dev in enumerate(self.local_devices):
+                buf = np.empty(st_shape, dtype=self.dtype, order="C")
+                buf_map[dev] = buf
+                reads.append((self._slot_dev_offset(q_i, dev_idx), buf, st_bytes))
+            slot_off = int(q_i) * self.slot_stride_bytes
+            fut = ex.submit(
+                _qspill_prefetch_strip_worker,
+                self._fd, slot_off, self.slot_stride_bytes, tuple(reads), sp,
+            )
+            self._prefetch_state = ("strip", q_i, 0, st_shape, fut, buf_map)
+
+    def get_slot_host(self, q_idx: int, *, agree: bool = True) -> dict:
+        """Read full slot ``q_idx`` into ``{dev: np.ndarray}``, consuming any pending prefetch."""
+        q_i = int(q_idx)
+        if q_i < 0 or q_i >= int(self.shape[0]):
+            raise IndexError(f"QDiskSpill.get_slot_host q={q_i} out of bounds for nq={self.shape[0]}")
+        if self._closed or not self._slot_valid[q_i]:
+            raise RuntimeError(f"QDiskSpill slot q={q_i} is unallocated or was already released")
+        self._wait_slot_writes(q_i)
+        pf = self._prefetch_state
+        if pf is not None and pf[0] == "full" and int(pf[1]) == q_i:
+            self._prefetch_state = None
+            _, _, fut, buf_map = pf
+            try:
+                fut.result()
+            except BaseException as exc:  # noqa: BLE001
+                self._record_err(exc)
+            finally:
+                wait([fut])
+            self.check_errors(agree=agree, stage="q_disk_spill.read")
+            return buf_map
+        fd = self._ensure_open()
+        sp = self._ensure_stripe_pool()
+        buf_map = {}
+        try:
+            for dev_idx, dev in enumerate(self.local_devices):
+                buf = np.empty(self.local_shape, dtype=self.dtype, order="C")
+                _pread_parallel(
+                    fd, buf, self._slot_dev_offset(q_i, dev_idx), self.dev_slot_bytes,
+                    stripe_pool=sp,
+                )
+                buf_map[dev] = buf
+        except BaseException as exc:  # noqa: BLE001
+            self._record_err(exc)
+        self.check_errors(agree=agree, stage="q_disk_spill.read")
+        return buf_map
+
+    def submit_read_strip(
+        self,
+        q_idx: int,
+        byte_offset_in_dev: int,
+        strip_shape: tuple[int, ...],
+    ) -> tuple:
+        """Submit an async POSIX strip read for all local devices at ``byte_offset_in_dev``."""
+        q_i = int(q_idx)
+        off_i = int(byte_offset_in_dev)
+        sh_t = tuple(int(s) for s in strip_shape)
+        if self._closed or not self._slot_valid[q_i]:
+            raise RuntimeError(f"QDiskSpill slot q={q_i} is unallocated or was already released")
+        self._wait_slot_writes(q_i)
+        pf = self._prefetch_state
+        if pf is not None and pf[0] == "strip" and int(pf[1]) == q_i and int(pf[2]) == off_i and pf[3] == sh_t:
+            self._prefetch_state = None
+            return (pf[4], pf[5])
+        if pf is not None and pf[0] == "full" and int(pf[1]) == q_i:
+            # Full slot was already prefetched; let finish slice it without re-reading.
+            return ("from_full", q_i, off_i, sh_t)
+        fd = self._ensure_open()
+        sp = self._ensure_stripe_pool()
+        ex = self._ensure_read_exec()
+        st_bytes = int(math.prod(sh_t)) * int(self.dtype.itemsize)
+        buf_map: dict = {}
+        reads: list[tuple[int, np.ndarray, int]] = []
+        for dev_idx, dev in enumerate(self.local_devices):
+            buf = np.empty(sh_t, dtype=self.dtype, order="C")
+            buf_map[dev] = buf
+            reads.append((self._slot_dev_offset(q_i, dev_idx) + off_i, buf, st_bytes))
+        fut = ex.submit(_qspill_read_slot_worker, fd, tuple(reads), sp)
+        return (fut, buf_map)
+
+    def finish_read_strip(self, token: tuple, *, agree: bool = False) -> dict:
+        """Complete a :meth:`submit_read_strip` token and return ``{dev: np.ndarray}``."""
+        if token and token[0] == "from_full":
+            _, q_i, off_i, sh_t = token
+            full_map = self.get_slot_host(q_i, agree=agree)
+            st_bytes = int(math.prod(sh_t)) * int(self.dtype.itemsize)
+            out: dict = {}
+            for dev, arr in full_map.items():
+                mv = memoryview(arr).cast("B")[off_i : off_i + st_bytes]
+                out[dev] = np.frombuffer(mv, dtype=self.dtype).reshape(sh_t).copy()
+            return out
+        fut, buf_map = token
+        try:
+            fut.result()
+        except BaseException as exc:  # noqa: BLE001
+            self._record_err(exc)
+        finally:
+            wait([fut])
+        self.check_errors(agree=agree, stage="q_disk_spill.read_strip")
+        return buf_map
+
+    def read_diag_sum(
+        self, q_idx: int, dev, r_idx: np.ndarray, c_idx: np.ndarray,
+    ) -> float:
+        """Sum real diagonal entries ``(r_idx, c_idx)`` directly from disk (0 B full-matrix RAM)."""
+        q_i = int(q_idx)
+        dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
+        self._wait_slot_writes(q_i)
+        if self._fd is None or not self._slot_valid[q_i]:
+            return 0.0
+        nc_tot = int(self.local_shape[2])
+        itemsize = int(self.dtype.itemsize)
+        base_off = self._slot_dev_offset(q_i, dev_idx)
+        buf = np.empty((1,), dtype=self.dtype)
+        total = 0.0
+        for r, c in zip(np.asarray(r_idx, dtype=np.int64), np.asarray(c_idx, dtype=np.int64)):
+            off = base_off + (int(r) * nc_tot + int(c)) * itemsize
+            _dispatch_pread_exact(self._fd, buf, off, itemsize)
+            total += float(np.real(buf[0]))
+        return total
+
+    def add_diag_elements(
+        self, q_idx: int, dev, r_idx: np.ndarray, c_idx: np.ndarray, delta,
+    ) -> None:
+        """Add ``delta`` to diagonal entries ``(r_idx, c_idx)`` in-place on disk."""
+        q_i = int(q_idx)
+        dev_idx = self._dev_to_idx[dev] if not isinstance(dev, int) else int(dev)
+        self._drop_prefetch(only_q=q_i)
+        self._wait_slot_writes(q_i)
+        fd = self._ensure_open()
+        nc_tot = int(self.local_shape[2])
+        itemsize = int(self.dtype.itemsize)
+        base_off = self._slot_dev_offset(q_i, dev_idx)
+        d_val = self.dtype.type(delta)
+        buf = np.empty((1,), dtype=self.dtype)
+        for r, c in zip(np.asarray(r_idx, dtype=np.int64), np.asarray(c_idx, dtype=np.int64)):
+            off = base_off + (int(r) * nc_tot + int(c)) * itemsize
+            _dispatch_pread_exact(fd, buf, off, itemsize)
+            buf[0] = buf[0] + d_val
+            _dispatch_pwrite_exact(fd, buf, off, itemsize)
+        self._slot_valid[q_i] = True
+
+    def release_slot(self, q_idx: int) -> None:
+        """Invalidate slot ``q_idx`` while keeping the single scratch file open for in-place reuse."""
+        q_i = int(q_idx)
+        if q_i < 0 or q_i >= len(self._slot_valid):
+            return
+        self._drop_prefetch(only_q=q_i)
+        self._wait_slot_writes(q_i)
+        self._slot_valid[q_i] = False
+
+    def close(self, *, suppress_error: bool = False, agree: bool = False) -> None:
+        """Drain all background threads, close fd, and immediately unlink the scratch file."""
+        entries = self._write_futs
+        self._write_futs = []
+        self._in_flight_write_bytes = 0
+        self._drain_write_entries(entries)
+        self._drop_prefetch()
+        if self._write_exec is not None:
+            ex = self._write_exec
+            self._write_exec = None
+            ex.shutdown(wait=True)
+        if self._read_exec is not None:
+            ex = self._read_exec
+            self._read_exec = None
+            ex.shutdown(wait=True)
+        if self._stripe_pool is not None:
+            sp = self._stripe_pool
+            self._stripe_pool = None
+            sp.shutdown(wait=True)
+        if self._fd is not None:
+            fd = self._fd
+            self._fd = None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with _QSPILL_LOCK:
+            _ACTIVE_QSPILL_PATHS.discard(self.path)
+        try:
+            if os.path.lexists(self.path):
+                os.unlink(self.path)
+        except OSError:
+            pass
+        self._closed = True
+        for i in range(len(self._slot_valid)):
+            self._slot_valid[i] = False
+        if not suppress_error:
+            self.check_errors(agree=agree, stage="q_disk_spill.close")
+
+    def delete(self) -> None:
+        self.close(suppress_error=True, agree=False)
+
+    def release(self) -> None:
+        self.close(suppress_error=True, agree=False)
+
+    def __enter__(self) -> "QDiskSpill":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(suppress_error=(exc_type is not None), agree=False)
+

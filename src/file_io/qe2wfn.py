@@ -2170,14 +2170,16 @@ def _launcher_world_size() -> int:
 
 
 def _read_mem_available_mb() -> float | None:
-    """Return node available host memory in MiB via ``common.gpu_utils``, or ``None``."""
+    """Return node available host memory in MiB via ``common.gpu_utils``, or ``None``.
+
+    Callers (:func:`_local_auto_chunk_mb`) reduce the returned cap across all
+    ranks before selecting any collective chunk size.
+    """
     try:
         from common.gpu_utils import get_host_memory_available_gb
-        avail_gb = get_host_memory_available_gb()
-        if avail_gb is None:
-            return None
-        return float(avail_gb) * 1024.0
-    except Exception:  # noqa: BLE001
+
+        return float(get_host_memory_available_gb()) * 1024.0
+    except (TypeError, ValueError, ImportError, OSError):
         return None
 
 

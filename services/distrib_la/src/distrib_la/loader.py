@@ -121,10 +121,12 @@ _CUDA_TARGET_SYMBOLS = {
     "lorrax_active_gemm_device_out": "ActiveGemmDeviceOutFfi",
     "lorrax_cusolvermp_eigh":             "EighMpFfi",
     "lorrax_cusolvermp_batched_eigh":     "CusolverMpBatchedEighFfi",
+    "lorrax_cusolvermp_batched_eigh_donated": "CusolverMpBatchedEighDonatedFfi",
     "lorrax_cusolvermp_batched_potrf":    "CusolverMpBatchedPotrfFfi",
     "lorrax_cusolvermp_batched_potrs":    "CusolverMpBatchedPotrsFfi",
     "lorrax_cusolvermp_batched_solve_lu_factors": "CusolverMpBatchedSolveLuFactorsFfi",
     "lorrax_cusolvermp_batched_solve_lu_rm": "CusolverMpBatchedSolveLuRowMajorFfi",
+    "lorrax_cusolvermp_batched_solve_lu_rm_donated": "CusolverMpBatchedSolveLuRowMajorDonatedFfi",
 }
 
 # The host variants: the SAME target names registered under platform="cpu"

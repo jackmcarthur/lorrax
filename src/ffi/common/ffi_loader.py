@@ -43,10 +43,12 @@ _LIB_PATHS: Dict[str, str] = {}
 _CUDA_TARGET_SYMBOLS = {
     "lorrax_cusolvermp_eigh": "EighMpFfi",
     "lorrax_cusolvermp_batched_eigh": "CusolverMpBatchedEighFfi",
+    "lorrax_cusolvermp_batched_eigh_donated": "CusolverMpBatchedEighDonatedFfi",
     "lorrax_cusolvermp_batched_potrf": "CusolverMpBatchedPotrfFfi",
     "lorrax_cusolvermp_batched_potrs": "CusolverMpBatchedPotrsFfi",
     "lorrax_cusolvermp_batched_solve_lu_factors": "CusolverMpBatchedSolveLuFactorsFfi",
     "lorrax_cusolvermp_batched_solve_lu_rm": "CusolverMpBatchedSolveLuRowMajorFfi",
+    "lorrax_cusolvermp_batched_solve_lu_rm_donated": "CusolverMpBatchedSolveLuRowMajorDonatedFfi",
     "lorrax_cublas_local_active_range_gemm": "CublasLocalActiveRangeGemmFfi",
     "lorrax_cublas_local_active_range_gemm_out": "CublasLocalActiveRangeGemmOutFfi",
     "lorrax_cublas_local_prepared_active_range_gemm": "CublasLocalPreparedActiveRangeGemmFfi",

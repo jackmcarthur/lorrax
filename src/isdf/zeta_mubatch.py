@@ -2256,16 +2256,18 @@ class ZStore:
     def __init__(self, *, mesh: Mesh, q_axis, mu_pad: int, g_axis, b: int,
                  placement: str, scratch_path: str | None = None,
                  packed_from_slot=None, n_batch: int | None = None,
-                 async_write: bool = True,
+                 async_write: bool | None = None,
                  async_stage_bytes: int = _DEFAULT_ZSTORE_ASYNC_STAGE_BYTES):
         """``q_axis``: stored q rows (carrier a multiple of P); ``g_axis``: the
         ζ sphere cut into whole G tiles (divisor = ``G_tile``).  Both are
         ``runtime.padding.PaddedAxis`` records the kernel and the finalize share.
 
-        ``async_write=True`` enables a strictly bounded 1-batch background writer
-        (single ``ThreadPoolExecutor(max_workers=1)`` + ONE reusable host staging
-        buffer capped at ``min(async_stage_bytes, 512 MiB)``) so batch ``β``'s
-        write overlaps batch ``β + 1``'s GPU compute with zero unbounded queuing.
+        ``async_write`` defaults to ``(placement == 'disk')``: disk-backed
+        stores run a strictly bounded 1-batch background writer (single
+        ``ThreadPoolExecutor(max_workers=1)`` + ONE reusable host staging
+        buffer capped at ``min(async_stage_bytes, 512 MiB)``), while host-placed
+        stores skip the extra thread pool and staging memcpy so drivers retain
+        GPU/D2H batch lookahead overlap.
         """
         self.mesh = mesh
         self.P = _mesh_size(mesh)
@@ -2281,7 +2283,7 @@ class ZStore:
         if stage_req <= 0:
             raise ValueError(f"ZStore: async_stage_bytes must be > 0, got {async_stage_bytes}")
         self._stage_cap = min(stage_req, _MAX_ZSTORE_ASYNC_STAGE_BYTES)
-        self._async_write = bool(async_write)
+        self._async_write = (str(placement) == "disk") if async_write is None else bool(async_write)
         self._writer_exec: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="zstore-write")
             if self._async_write else None
@@ -3291,13 +3293,26 @@ class ZetaG:
 
     def _use_2gemm_face(self, *, with_v: bool, need_zt: bool,
                         override: bool | None = None) -> bool:
-        """Use exact algebraic 2-GEMM ``V_q = conj(B M B^H)`` when ``write_zeta_file=False``."""
+        """Use exact algebraic 2-GEMM ``V_q = conj(B M B^H)`` when ``write_zeta_file=False`` and FLOP-favorable.
+
+        Analytic crossover: 2-GEMM replaces ``N_G``-width ``B^H Z`` + ``B (B^H Z)``
+        (``2 * mu_pad^2 * N_G``) with ``M = Z v Z^H`` (``mu_pad^2 * N_G``) plus
+        ``B M B^H`` (``2 * mu_pad^3``), winning strictly when ``N_G > 2.2 * mu_pad``.
+        For ``Q == 1`` small single-tile decks (``mu_pad < 8192`` and ``n_Gt <= 1``),
+        staying on 3-GEMM also avoids +2/+4 extra XLA compiles.
+        """
         if not with_v or need_zt or self.solver_kind != 'rank_truncate':
             return False
         if int(self.mesh.shape['x']) != int(self.mesh.shape['y']):
             return False
         if override is not None:
             return bool(override)
+        mu_pad = int(self.store.mu_pad)
+        n_g = int(self.store.g_axis.logical)
+        if float(n_g) <= 2.2 * float(mu_pad):
+            return False
+        if int(self.store.Q) == 1 and mu_pad < 8192 and int(self.store.n_Gt) <= 1:
+            return False
         return True
 
     @property
@@ -3485,7 +3500,7 @@ class ZetaG:
         """Overlap face-finalize XLA compiles with ``zeta_fit.mubatch.loop`` GPU work."""
         if self.solver_kind not in _FACE_KINDS:
             return []
-        from common.collectives import QHostSpill
+        from common.collectives import is_q_spill
         st, mesh, Q = self.store, self.mesh, self.store.Q
         mu = int(st.mu_pad)
         n_keep = int(keep_cols)
@@ -3494,7 +3509,7 @@ class ZetaG:
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
         need_zt = bool(with_zeta_io)
         use_2gemm = self._use_2gemm_face(with_v=bool(with_v), need_zt=need_zt)
-        b_is_host_spill = isinstance(self.L_q, QHostSpill)
+        b_is_host_spill = is_q_spill(self.L_q)
         s_spec = P(None, 'y', None) if use_2gemm else P(None, _XY, None)
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
                  _shape(mesh, s_spec, (Q, mu, n_keep)))
@@ -3610,7 +3625,7 @@ class ZetaG:
         stays bounded at ``1*QM`` via progressive ``release_q_slice``.
         """
         from common.collectives import (
-            QHostSpill, device_put_process_local, device_put_process_local_cached,
+            is_q_spill, device_put_process_local, device_put_process_local_cached,
             restore_q_host_spill,
         )
         from common.gpu_utils import shared_device_room
@@ -3651,7 +3666,7 @@ class ZetaG:
         agreed_live_room = live_room
         tile_bytes = _local_bytes(tile_shape)
         resident_need = qm_bytes + one_q_m + tile_bytes
-        b_is_host_spill = isinstance(self.L_q, QHostSpill)
+        b_is_host_spill = is_q_spill(self.L_q)
         use_1q_host_v = _should_use_1q_host_v(
             bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_live_room,
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v),
@@ -3853,10 +3868,12 @@ class ZetaG:
         from common.collectives import (
             AsyncQHostWriter,
             PINNED_BURST_FLUSH_BYTES,
-            QHostSpill,
             allocate_q_host_spill,
             device_put_process_local,
             device_put_process_local_cached,
+            is_disk_spill,
+            is_q_spill,
+            release_host_spill,
             release_q_slice,
             restore_q_host_spill_streaming,
             slice_host_spill,
@@ -3871,7 +3888,7 @@ class ZetaG:
         rep = NamedSharding(mesh, P())
         face_sh = NamedSharding(mesh, P(None, 'x', 'y'))
         t0_dev = device_put_process_local_cached(np.int32(0), rep)
-        b_is_host_spill = isinstance(self.L_q, QHostSpill)
+        b_is_host_spill = is_q_spill(self.L_q)
         B_host = None
         V_host = None
         B_q = None
@@ -4001,9 +4018,12 @@ class ZetaG:
             _vprog = LoopProgress(
                 Q * st.n_Gt, title=_v_title,
                 item_name="q-G-tile", max_updates=min(Q * st.n_Gt, 10)).start()
+            b_is_disk = is_disk_spill(B_host)
             with st.read_prefetch_session(single_q=True) as _posix_pf_active:
                 if Q > 0 and st.n_Gt > 0:
                     st.prefetch_tile(0, q_idx=0)
+                if b_is_disk and Q > 0:
+                    B_host.prefetch(0)
                 with AsyncQHostWriter() as v_writer:
                     for q in range(Q):
                         if B_next is not None:
@@ -4012,6 +4032,8 @@ class ZetaG:
                         else:
                             with timing.section("v_q.1q_b_stage"):
                                 B_q = slice_host_spill(B_host, q, q + 1)
+                        if b_is_disk and q + 1 < Q:
+                            B_host.prefetch(q + 1)
                         v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
                                if with_v else None)
                         ngk_q = device_put_process_local_cached(
@@ -4121,11 +4143,13 @@ class ZetaG:
                         v_writer.flush()
             _vprog.finish(details=((
                 "route",
-                f"1-q QHostSpill (B {'reused' if b_is_host_spill else 'spilled'}, "
+                f"1-q {'QDiskSpill' if b_is_disk else 'QHostSpill'} (B {'reused' if b_is_host_spill else 'spilled'}, "
                 f"2gemm={use_2gemm}, posix_prefetch={_posix_pf_active}, "
                 f"async_d2h={overlap}, kept_on_host={bool(return_host_spill)}, "
                 f"packed_v={skip_unpack_v})",
             ),))
+            if owns_b_host and b_is_disk and B_host is not None:
+                release_host_spill(B_host)
             if not with_v:
                 del S_rows
                 where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
@@ -4158,9 +4182,9 @@ class ZetaG:
             for _arr in (B_q, B_next, T_q, B_h):
                 _safe_delete_array(_arr)
             if owns_b_host and B_host is not None:
-                release_q_slice(B_host, 0, Q)
+                release_host_spill(B_host)
             if V_host is not None:
-                release_q_slice(V_host, 0, Q)
+                release_host_spill(V_host)
             raise
 
         where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face"
@@ -4194,9 +4218,9 @@ class ZetaG:
         is deleted. Generic ``contract_v``/``write_file`` calls remain reusable
         until that explicit retirement.
         """
-        from common.collectives import QHostSpill, release_q_slice
-        if isinstance(self.L_q, QHostSpill):
-            release_q_slice(self.L_q, 0, self.L_q.shape[0])
+        from common.collectives import is_q_spill, release_host_spill
+        if is_q_spill(self.L_q):
+            release_host_spill(self.L_q)
         self.L_q = self.lu_piv = None
 
     def close(self):

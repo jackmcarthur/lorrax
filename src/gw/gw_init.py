@@ -1701,7 +1701,7 @@ def _plan_route_g_for_channel(
 	_psi_ng = int(psi_ngkmax) if psi_ngkmax else _ngkmax
 	_r = (3.0 * _psi_ng / (4.0 * math.pi)) ** (1.0 / 3.0)
 	_n_a = max(int(v) for v in meta.fft_grid)
-	mubatch_plan = plan_zeta_route_g(
+	_z_plan_kw = dict(
 		meta=meta, mesh_xy=mesh_xy, n_q_selected=n_q_selected,
 		ngkmax=_ngkmax, psi_ngkmax=_psi_ng, fit_nb=_zeta_fit_nb,
 		fit_nb_left=int(_zl_log[1] - _zl_log[0]),
@@ -1717,7 +1717,24 @@ def _plan_route_g_for_channel(
 		n_vertex=int(n_vertex), n_parent=n_parent,
 		orbit_width=widest_unfold_orbit(k_unfold_plan),
 		factor_on_face=bool(factor_on_face),
-		force_source=force_source)
+		force_source=force_source,
+	)
+	mubatch_plan = plan_zeta_route_g(**_z_plan_kw)
+	# Wave 28F: when QM exceeds 0.85 * host_budget on an accelerator,
+	# plan_zeta_route_g drops b_host_staged=False and leaves C_q on GPU in
+	# source='host'. Promote to Z-before-B ('host_passes') so C_q/B_q stream
+	# via QHostSpill/QDiskSpill after psi(G) is freed instead of OOMing GPU.
+	from common.collectives import tier_pin_policy as _tier_pin_pol
+	if (
+		force_source is None
+		and n_q_selected > 1
+		and mubatch_plan.source == 'host'
+		and (not getattr(mubatch_plan, 'b_host_staged', False))
+		and ('C factor' in getattr(mubatch_plan, 'breakdown', {}))
+		and float(mubatch_plan.hwm_bytes) > float(mubatch_plan.budget_bytes)
+		and _tier_pin_pol() != 'gpu'
+	):
+		mubatch_plan = plan_zeta_route_g(**{**_z_plan_kw, 'force_source': 'host_passes'})
 	from gw.gflat_memory_model import log_mubatch_plan
 	log_mubatch_plan(mubatch_plan)
 	return {
@@ -4897,6 +4914,10 @@ def _should_return_v_host_spill(
         return bool(return_v_host_spill)
     if bool(getattr(cfg, "bispinor", False)) or not hasattr(zeta_path, "contract_v"):
         return False
+    from .ppm_pipeline import observing_window_source
+    if observing_window_source():
+        return False
+    from common.collectives import is_q_spill, tier_pin_policy
     from .gw_config import (
         ComputeMode, coerce_compute_mode, uses_static_photon_response,
     )
@@ -4909,8 +4930,7 @@ def _should_return_v_host_spill(
         return False
     mode = coerce_compute_mode(cfg.compute_mode)
     if mode is ComputeMode.X_ONLY:
-        from common.collectives import QHostSpill
-        return isinstance(getattr(zeta_path, "L_q", None), QHostSpill)
+        return is_q_spill(getattr(zeta_path, "L_q", None))
     if mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
         head_cfg = getattr(cfg, "head", None)
         has_hc = bool(
@@ -4923,6 +4943,8 @@ def _should_return_v_host_spill(
         plan = screening_host_staging_plan_for_run(
             mode, cfg, meta, mesh_xy, wfns=wfns, sym=sym, tensors_filename=None,
         )
+        if tier_pin_policy() == "gpu" and plan.mode == "resident":
+            return False
         return bool(plan.mode == "host_staged")
     return False
 
@@ -4933,6 +4955,9 @@ def _should_return_v_host_spill_restart(
     if return_v_host_spill is not None:
         return bool(return_v_host_spill)
     if bool(getattr(cfg, "bispinor", False)):
+        return False
+    from .ppm_pipeline import observing_window_source
+    if observing_window_source():
         return False
     from .gw_config import (
         ComputeMode, coerce_compute_mode, uses_static_photon_response,

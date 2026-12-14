@@ -1232,6 +1232,71 @@ def _describe_stack(route: StackRoute) -> str:
     return f"{route.route} on the whole mesh ({gb(route.program_bytes)}/rank of room {gb(route.room)}{sized})"
 
 
+def _eigh_sketch(a, mesh=None):
+    """Pre-solve Hermitian sketch ``(A^H W, ||A||_F)`` so donated eigh never reads ``A`` post-solve."""
+    from distrib_la._result_check import matrix_sketch
+    return matrix_sketch(a, mesh=mesh)
+
+
+def _eigh_errors_from_sketch(sketch, values, vectors, *, mesh=None, cut=None):
+    """Largest probe residual and orthogonality error using pre-solve ``(A^H W, ||A||_F)`` only."""
+    from lxkit import ordered_psum
+    from distrib_la._result_check import (
+        PROBES,
+        _all_ranks,
+        _face_probe_product,
+        _norm,
+        _probe_rows,
+        _rows,
+        probes,
+        used_probes,
+    )
+
+    ahw, norm_a = sketch
+    nd = vectors.ndim
+    n = int(vectors.shape[-1])
+    x, used = used_probes(values, vectors.dtype, cut)
+    vx = _face_probe_product(vectors, x, mesh=mesh)
+    vwx = _face_probe_product(vectors, values[..., :, None] * x, mesh=mesh)
+    gram = _face_probe_product(vectors, vx, mesh=mesh, adjoint=True) - x
+    norm_probes = x if mesh is None else jax.lax.with_sharding_constraint(x, NamedSharding(mesh, P()))
+    norm_x = jnp.maximum(_norm(norm_probes), jnp.finfo(values.dtype).tiny)
+    w = probes(n, vectors.dtype, salt=1)
+    if mesh is None:
+        proj_lhs = jnp.conj(jnp.swapaxes(ahw, -1, -2)) @ vx
+        proj_rhs = jnp.conj(w.T) @ vwx
+    else:
+        ahw_x = _probe_rows(ahw, mesh=mesh, source="y", target="x")
+        w_x = jax.lax.with_sharding_constraint(w, NamedSharding(mesh, P("x", None)))
+
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(_rows(nd, "x"), _rows(nd, "x"), _rows(nd, "x"), P("x", None)),
+            out_specs=(P(), P()),
+            check_vma=False,
+        )
+        def _proj(ahw_loc, vx_loc, vwx_loc, w_loc):
+            lhs = ordered_psum(jnp.einsum("...ik,...ij->...kj", jnp.conj(ahw_loc), vx_loc), "x")
+            rhs = ordered_psum(jnp.einsum("ik,...ij->...kj", jnp.conj(w_loc), vwx_loc), "x")
+            return lhs, rhs
+
+        proj_lhs, proj_rhs = _proj(ahw_x, vx, vwx, w_x)
+    diff = proj_lhs - proj_rhs
+    residual = jnp.linalg.norm(diff, axis=(-2, -1)) / (
+        np.sqrt(PROBES) * jnp.maximum(norm_a, jnp.finfo(values.dtype).tiny) * norm_x
+    )
+    orthogonality = _norm(
+        gram if used is None else jnp.where(used, gram, 0),
+        mesh,
+        _rows(nd, "y" if mesh is not None else "x"),
+    ) / norm_x
+    finite = _all_ranks(jnp.all(jnp.isfinite(values)), mesh)
+    return (
+        jnp.where(finite, jnp.max(residual), jnp.inf),
+        jnp.where(finite, jnp.max(orthogonality), jnp.inf),
+    )
+
+
 @dataclass(frozen=True)
 class Plan:
     """A resolved linear-algebra call: backend + layout contract + call.
@@ -1792,7 +1857,7 @@ class Plan:
         def program(phase, donate):
             gathered = False if phase == "first" else self._gathered(ops)
             key = scan_signature(self.op, self.backend, mesh, ops, kwargs,
-                                 extra=(tag, phase, gathered))
+                                 extra=(tag, phase, gathered, tuple(donate)))
             return cached_scan(key, lambda: jax.jit(
                 lambda *o: fn(*o, mesh=mesh, _phase=phase, **kwargs),
                 donate_argnums=donate))
@@ -1802,8 +1867,13 @@ class Plan:
         # are a separate program, compiled and run only on the reduced
         # failure flag, so their buffers are never reserved beside the first
         # attempt's (EIGHSTACK: n 18304, P4, 80 GB).
-        out = program("first", ())(*ops)
+        donate_first = (0,) if (bool(kwargs.get("donate", False)) and self.backend == "cusolvermp") else ()
+        out = program("first", donate_first)(*ops)
         if not _flag(out[-1], int(ops[0].shape[-1]), ops[0].dtype):
+            return out
+        if donate_first:
+            # Operand ops[0] was donated/consumed by the first attempt; cannot
+            # re-read it for retry, so return the failed result for raise_if_failed.
             return out
         _notices(out[-1], self.op, int(ops[0].shape[-1]), ops[0].dtype, site, final=False)
         del out
@@ -1817,12 +1887,33 @@ class Plan:
         return executable(*ops)
 
     def _checked_eigh(self, call, post):
-        from distrib_la._result_check import checked_eigh, eigh_layout, shifted
+        from distrib_la._result_check import checked, checked_eigh, eigh_layout, shifted
         from distrib_la.matmul import matmul
         backend = self.backend
 
         def safe(A, *, mesh, _phase="all", cut=None, **kwargs):
             # ``cut``: check what you use (checked_eigh), on every attempt of the chain.
+            req_donate = bool(kwargs.pop("donate", False))
+            use_donate = bool(req_donate and backend == "cusolvermp" and _phase == "first")
+            if use_donate:
+                def solve_don(a, **extra):
+                    return post(backend, *call(a, mesh=mesh, donate=True, **kwargs, **extra))
+
+                pin = eigh_layout(mesh, A.ndim)
+                deflate = partial(deflate_zero_rows, constrain=pin, mesh=mesh)
+                sketch = _eigh_sketch(A, mesh=mesh)
+                sketch, A = jax.lax.optimization_barrier((sketch, A))
+                (values, vectors), failed = checked(
+                    "eigh",
+                    [deflate(solve_don)],
+                    lambda r: _eigh_errors_from_sketch(sketch, *r, mesh=mesh, cut=cut),
+                    (A,),
+                    constrain=pin,
+                    final=False,
+                    mesh=mesh,
+                )
+                return values, vectors, failed
+
             def solve(a, **extra):
                 return post(backend, *call(a, mesh=mesh, **kwargs, **extra))
             # Zero rows leave the solver as distinct sentinels (deflate_zero_rows),
@@ -1894,14 +1985,15 @@ class Plan:
                            (X,), n=A.shape[-1], dtype=A.dtype, mesh=mesh)
         return safe
 
-    def __call__(self, A, *args, _rounds: int | None = None, **kwargs):
+    def __call__(self, A, *args, _rounds: int | None = None, donate: bool = False, **kwargs):
         """Run the op on ONE tile (no batch axis).
 
         ``A`` (and any further matrix operands, e.g. ``solve_lu``'s RHS)
         are moved to :attr:`in_sharding` first — see
         :func:`ensure_sharding`.  A native plan runs the in-tree JAX call
         where one exists (``eigh``) and raises otherwise, naming what owns
-        that route.
+        that route.  ``donate=True`` enables in-place CUDA cuSOLVERMp buffer
+        donation when supported and gracefully falls back on all other backends.
         """
         if self.is_native:
             fn = _NATIVE_CALLABLE.get(self.op)
@@ -1925,6 +2017,8 @@ class Plan:
                 f"go (one descriptor, one workspace).  Use plan.batched(); "
                 f"a stack of one is a legal stack.")
         ops = [ensure_sharding(x, self.in_sharding) for x in (A, *args)]
+        if bool(donate) and self.backend == "cusolvermp" and self.op in ("eigh", "solve_lu"):
+            kwargs = {**kwargs, "donate": True}
         if self._is_checked():
             from distrib_la._result_check import call_site
             site = call_site()
@@ -1933,7 +2027,7 @@ class Plan:
         return post(self.backend, *out) if post is not None else out
 
     def batched(self, A, *args, _route: str | None = None, _rounds: int | None = None,
-                **kwargs):
+                donate: bool = False, **kwargs):
         """Run the op on a STACK ``(nb, n, n)`` — uniform across backends.
 
         The same call for every backend, whatever the library underneath
@@ -2005,6 +2099,8 @@ class Plan:
         if self.op == "solve_lu" and self.backend == "cusolvermp":
             # The layout the room admits, as a keyword: the program caches key on it.
             kwargs = {**kwargs, "one_tile": self.lu_one_tile(int(A.shape[-1]))}
+        if bool(donate) and self.backend == "cusolvermp" and self.op in ("eigh", "solve_lu") and route == ROUTE_BACKEND_BATCHED:
+            kwargs = {**kwargs, "donate": True}
         if route == ROUTE_BACKEND_BATCHED:
             many, post = self._entry("many", rounds=rounds)
             if many is None:
@@ -2108,6 +2204,25 @@ class Plan:
         hi = len(tries) - 1
         i = hi - int(round(memory._agree(float(hi - idx))))
         return tries[i], run(tries[i])
+
+    def make_donated_first_jit(self, fn, *, in_shardings, out_shardings, donate_argnums=(0,)):
+        """Build a donating first-phase checked JIT for callers that can supply a fresh retry input."""
+        from distrib_la._result_check import _in_phase
+        rep = NamedSharding(self.mesh, P())
+        return jax.jit(
+            _in_phase(fn, "first"),
+            in_shardings=in_shardings,
+            out_shardings=(out_shardings, rep),
+            donate_argnums=tuple(donate_argnums),
+        )
+
+    @staticmethod
+    def status_failed(status) -> bool:
+        """Return whether a first-phase ``checked_program`` status tuple indicates retry is needed."""
+        if not status:
+            return False
+        from distrib_la._result_check import _flag
+        return bool(_flag(status))
 
     def _reshard_options(self, kwargs: dict):
         """Refuse keywords route (c) cannot honour.

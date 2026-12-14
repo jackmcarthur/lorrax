@@ -27,6 +27,7 @@ from . import h5_journal as _journal
 from .io_timing import DISABLED, SlabIOTiming, enabled as _timing_enabled, timed
 from ._slab_io_contig import (
     PrefetchToken,
+    QDiskSpill,
     SlabContigHandle,
     SlabPrefetcher,
     _ContigMultiDatasetWriter,
@@ -56,6 +57,7 @@ from ._slab_io_rank import StreamedBank, remove_stale_streamed_banks
 __all__ = [
     "AdaptiveChunkDecision",
     "PrefetchToken",
+    "QDiskSpill",
     "SlabContigHandle",
     "SlabIO",
     "SlabPrefetcher",
