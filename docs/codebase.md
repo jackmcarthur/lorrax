@@ -107,8 +107,6 @@ rest of `runtime` is L3.
 | `minimax_screening.py` | Adapts certified minimax rules to screening windows and fitted kernels. |
 | `mixed_basis_pair_convolution.py` | Pair convolution of two plane-wave-sphere operators onto a response sphere; real-space path only. |
 | `mpa/__init__.py` | Package for the MPA screening model: fit, schedule, driver and Σ. |
-| `mpa/diagnostics.py` | MPA-fit instruments: conditioning, held-out residuals, perturbation refits, residue widths. |
-| `mpa/evaluator.py` | MPA scalar oracle and the entry point to the minimax quadrature service. |
 | `mpa/fit_driver.py` | Runs the MPA fit stage: read a column block, fit, write, finalize. |
 | `mpa/model.py` | Builds one disk-bounded MPA screening model. |
 | `mpa/pade_fit.py` | Fits n_p complex poles to 2·n_p complex samples of W_c. |
@@ -203,7 +201,6 @@ rest of `runtime` is L3.
 | `four_current_model.py` | Defines shared packed-current model vocabulary and validation. |
 | `fourier_plan.py` | `LocalFourierPlan`: one local separable DFT with restricted per-axis supports. |
 | `gamma_matrices.py` | Supplies spinor gamma-matrix conventions. |
-| `gauss_legendre.py` | Compatibility re-export of `vcoul`'s finite-interval rule; no importers. |
 | `gpu_utils.py` | The run budget from this card's readers (`lxkit.memory.resolve`), the room, and host memory detection. |
 | `grouped_layout.py` | Describes grouped array layouts and transformations. |
 | `gvec_fft_box.py` | Maps reciprocal-vector spheres to and from FFT boxes. |
@@ -236,7 +233,6 @@ rest of `runtime` is L3.
 | `wfn_layout.py` | Describes wavefunction shardings and layout conversions. |
 | `wfn_transforms.py` | Loads and transforms wavefunctions in band chunks. |
 | `ws_images.py` | Per-pair Wigner–Seitz images of a coarse k-grid supercell. |
-| `zeta_projection.py` | Projects zeta data between basis layouts. |
 
 ## `src/centroid`
 

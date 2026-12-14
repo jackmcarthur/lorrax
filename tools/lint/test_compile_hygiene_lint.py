@@ -93,9 +93,7 @@ _LEGACY_UNJITTED_SHARD_MAP_RATCHET: dict[str, int] = {
     "src/bandstructure/fh_interp.py": 4,
     "src/bse/bse_preconditioner.py": 1,
     "src/common/collectives.py": 1,
-    "src/common/staged_reshard.py": 2,
     "src/common/wfn_transforms.py": 2,
-    "src/common/zeta_projection.py": 2,
     "src/gw/downfold.py": 1,
     "src/gw/ppm_tau_kernel.py": 1,
     "src/gw/subtile_stream.py": 4,
@@ -111,7 +109,6 @@ _LEGACY_UNJITTED_SHARD_MAP_RATCHET: dict[str, int] = {
 _LEGACY_UNBARRIERED_SCAN_SCHEDULE_RATCHET: dict[str, int] = {
     "services/symmetry_maps/src/symmetry_maps/maps.py": 1,
     "src/common/centroid_basis.py": 1,
-    "src/common/staged_reshard.py": 1,
 }
 
 #: Modules whose scan loops run inside ``cuda_lhs_jit`` callers even when the helper
