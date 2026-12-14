@@ -216,9 +216,9 @@ def _is_host_interaction(interaction) -> bool:
     """True when ``interaction`` (or its ``QirrOperator.values``) is host-staged."""
     if interaction is None:
         return False
-    from common.collectives import HostSpill, QHostSpill
+    from common.collectives import is_host_spill
     val = interaction.values if hasattr(interaction, "values") else interaction
-    return isinstance(val, (QHostSpill, HostSpill)) or hasattr(val, "read_subtile_3d")
+    return is_host_spill(val) or hasattr(val, "read_subtile_3d")
 
 
 @lru_cache(maxsize=16)
@@ -406,11 +406,11 @@ class _DiffStaticSource:
 
 
 def _as_static_subtile_source(val, mesh_xy: Mesh):
-    """Wrap a ``QHostSpill``, ``HostSpill``, resident ``jax.Array``, or virtual sub-tile reader."""
+    """Wrap a ``QSpillBase`` (``QHostSpill``/``QDiskSpill``), ``HostSpill``, resident ``jax.Array``, or virtual sub-tile reader."""
     if hasattr(val, "read_subtile_3d"):
         return val
-    from common.collectives import HostSpill, QHostSpill
-    if isinstance(val, QHostSpill):
+    from common.collectives import HostSpill, is_q_spill
+    if is_q_spill(val):
         return _QHostSpillStaticSource(val, mesh_xy)
     if isinstance(val, HostSpill):
         return _HostSpillStaticSource(val, mesh_xy)
@@ -423,16 +423,10 @@ def _restrict_host_operator(V, W):
         return V
     if not V.is_whole_zone():
         raise ValueError("screened_minus_bare: only a whole-zone operator restricts onto another wedge")
-    from common.collectives import QHostSpill
+    from common.collectives import is_host_spill, view_q_spill_rows
     rows = [int(r) for r in np.asarray(W.full_rows, dtype=np.int64).reshape(-1)]
-    if isinstance(V.values, QHostSpill):
-        view_spill = QHostSpill(
-            shape=(len(rows), int(V.values.shape[1]), int(V.values.shape[2])),
-            dtype=V.values.dtype,
-            sharding=V.values.sharding,
-            q_shards=[V.values.q_shards[r] for r in rows],
-        )
-        return dataclasses.replace(W, values=view_spill)
+    if is_host_spill(V.values):
+        return dataclasses.replace(W, values=view_q_spill_rows(V.values, rows))
     if hasattr(V.values, "select_rows"):
         return dataclasses.replace(W, values=V.values.select_rows(rows))
     return V.restrict(W)

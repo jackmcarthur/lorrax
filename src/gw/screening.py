@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import math
 import os
 import sys
 
@@ -270,6 +269,7 @@ def screening_host_staging_plan(
     frequency_integration: str = "pole_model",
     nk_full: int | None = None,
     eager_head_fold: bool = False,
+    allow_disk_backed_w0: bool = True,
     _force_host_staged: bool | None = None,
     _force_disk_poles: bool | None = None,
     _force_disk_chi0: bool | None = None,
@@ -406,7 +406,8 @@ def screening_host_staging_plan(
         eager_head_fold=eager_hf,
     )
     disk_backed_w0 = bool(
-        allow_auto_disk
+        allow_disk_backed_w0
+        and allow_auto_disk
         and persist_w0
         and is_ppm
         and host_budget_bytes is not None
@@ -541,6 +542,8 @@ def _resident_host_spill_bytes_per_rank(V_q, ranks: int) -> float:
     if v_val is None or not collectives.is_host_spill(v_val):
         return 0.0
     r = max(1, int(ranks))
+    if collectives.is_disk_spill(v_val):
+        return float(v_val.nbytes_host)
     if isinstance(v_val, collectives.QHostSpill):
         n_pop = sum(1 for sh in v_val.q_shards if sh is not None)
         if n_pop <= 0 or len(v_val.shape) < 2:
@@ -573,6 +576,8 @@ def screening_host_staging_plan_for_run(
     budget_bytes: float | None = None,
     release_v: bool | None = None,
     release_w0: bool | None = None,
+    allow_disk_backed_w0: bool = True,
+    extra_resident_f_bytes: float = 0.0,
     _force_host_staged: bool | None = None,
     _force_disk_poles: bool | None = None,
     _force_disk_chi0: bool | None = None,
@@ -616,7 +621,10 @@ def screening_host_staging_plan_for_run(
 
     from file_io.commit_state import agreed_path_exists
 
-    F_bytes = _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, sym=sym)
+    F_bytes = (
+        _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, sym=sym)
+        + max(0.0, float(extra_resident_f_bytes))
+    )
     trs_allowed = bool(getattr(sym, "trs_allowed", True)) if sym is not None else True
     _tensors_exist = (
         agreed_path_exists(tensors_filename, mesh=mesh_xy)
@@ -660,7 +668,7 @@ def screening_host_staging_plan_for_run(
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
 
     def _safe_lu_ws(tier: int) -> float:
-        if ranks <= 1 or str(platform).upper() != "CUDA":
+        if ranks <= 1 or str(platform).upper() not in ("CUDA", "ROCM"):
             return 0.0
         try:
             rm = dyson_room(
@@ -783,6 +791,7 @@ def screening_host_staging_plan_for_run(
         frequency_integration=_freq_int_run,
         nk_full=nk_full,
         eager_head_fold=eager_hf_eff,
+        allow_disk_backed_w0=bool(allow_disk_backed_w0),
         _force_host_staged=_force_host_staged,
         _force_disk_poles=_force_disk_poles,
         _force_disk_chi0=_force_disk_chi0,
@@ -1325,7 +1334,7 @@ def compute_static_w(
                 with timing.section("W.slice_to_ibz"):
                     if _v_is_spill:
                         if _v_op_csw.is_whole_zone():
-                            V_q_solve = _q_spill_view(
+                            V_q_solve = collectives.view_q_spill_rows(
                                 _v_op_csw.values,
                                 np.asarray(wedge[0]["full_rows"], dtype=np.int64),
                             )
@@ -1354,7 +1363,7 @@ def compute_static_w(
                             _v_op_csw.values, consume=False)
                         V_q_solve = dataclasses.replace(
                             _v_op_csw, values=_v_restored).unfold(mesh_xy)
-                        if (isinstance(_v_op_csw.values, collectives.QHostSpill)
+                        if (collectives.is_q_spill(_v_op_csw.values)
                                 or not collectives._is_cpu_array(_v_restored)):
                             collectives.release_host_spill(_v_restored)
                 else:
@@ -1728,95 +1737,38 @@ def compute_screening(
     return W_by_role
 
 
-class _QDiskSpillRowView:
-    """Zero-copy read-only logical row-subset view over a :class:`QDiskSpill`."""
-
-    is_disk_spill: bool = True
-
-    def __init__(self, backing, rows: list[int]) -> None:
-        self._backing = backing
-        self._rows = tuple(int(r) for r in rows)
-        self.shape = (len(self._rows), *tuple(int(s) for s in backing.shape[1:]))
-        self.dtype = np.dtype(backing.dtype)
-        self.sharding = backing.sharding
-        self.local_devices = backing.local_devices
-        self.local_shape = backing.local_shape
-        self.dev_slot_bytes = backing.dev_slot_bytes
-        self.max_stage_bytes = backing.max_stage_bytes
-
-    @property
-    def ndim(self) -> int:
-        return len(self.shape)
-
-    @property
-    def size(self) -> int:
-        return int(math.prod(self.shape))
-
-    def _map_q(self, q_idx: int) -> int:
-        return self._rows[int(q_idx)]
-
-    def is_deleted(self) -> bool:
-        return bool(self._backing.is_deleted())
-
-    def get_slot_host(self, q_idx: int, *, agree: bool = True):
-        return self._backing.get_slot_host(self._map_q(q_idx), agree=agree)
-
-    def prefetch(self, q_idx: int) -> None:
-        self._backing.prefetch(self._map_q(q_idx))
-
-    def submit_read_strip(self, q_idx: int, byte_off: int, shape: tuple[int, ...]):
-        return self._backing.submit_read_strip(self._map_q(q_idx), byte_off, shape)
-
-    def finish_read_strip(self, tok, *, agree: bool = True, raise_err: bool = True):
-        return self._backing.finish_read_strip(tok, agree=agree, raise_err=raise_err)
-
-    def check_errors(self, *, agree: bool = True, stage: str = "q_disk_spill") -> None:
-        self._backing.check_errors(agree=agree, stage=stage)
-
-    def flush(self, *, agree: bool = True) -> None:
-        self._backing.flush(agree=agree)
-
-    def release_slot(self, q_idx: int) -> None:
-        del q_idx  # Read-only view does not own backing slots.
-
-    def close(self, *, suppress_error: bool = False, agree: bool = True) -> None:
-        del suppress_error, agree  # Read-only view does not own backing scratch file.
-
-    def delete(self) -> None:
-        return None
+# Canonical implementations live in ``common.collectives``; keep local aliases
+# for backward-compatible test imports.
+_QDiskSpillRowView = collectives.QDiskSpillRowView
+_q_spill_view = collectives.view_q_spill_rows
 
 
-def _q_spill_view(qspill, row_indices):
-    """Zero-copy row-subset view of a ``QHostSpill``, ``QDiskSpill``, or ``HostSpill`` along axis 0."""
-    rows = [int(r) for r in np.asarray(row_indices).reshape(-1)]
-    if isinstance(qspill, collectives.QHostSpill):
-        return collectives.QHostSpill(
-            shape=(len(rows), *qspill.shape[1:]),
-            dtype=qspill.dtype,
-            sharding=qspill.sharding,
-            q_shards=[qspill.q_shards[r] for r in rows],
-        )
-    if isinstance(qspill, _QDiskSpillRowView):
-        return _QDiskSpillRowView(qspill._backing, [qspill._rows[r] for r in rows])
-    if collectives.is_disk_spill(qspill):
-        return _QDiskSpillRowView(qspill, rows)
-    if isinstance(qspill, collectives.HostSpill):
-        if not qspill.shards:
-            raise RuntimeError("_q_spill_view: HostSpill has no shards (already released)")
-        dt = np.dtype(qspill.shards[0][1].dtype)
-        q_shards = [
-            {dev: buf[r : r + 1] for dev, buf in qspill.shards}
-            for r in rows
-        ]
-        return collectives.QHostSpill(
-            shape=(len(rows), *tuple(int(s) for s in qspill.shape[1:])),
-            dtype=dt,
-            sharding=qspill.sharding,
-            q_shards=q_shards,
-        )
-    raise TypeError(
-        f"_q_spill_view expects QHostSpill, QDiskSpill, or HostSpill; got {type(qspill).__name__}"
-    )
+def release_screening_spills(W_by_role, *, keep_static: bool = False) -> None:
+    """Idempotently release host/disk spills and owned ``DiskPoleStore`` inside ``W_by_role``."""
+    if not isinstance(W_by_role, dict):
+        return
+    ppm = W_by_role.get("ppm_prefitted")
+    if ppm is not None:
+        store = getattr(ppm, "disk_pole_store", None)
+        if store is not None and hasattr(store, "release"):
+            store.release()
+        for attr in ("Omega_q", "B_q", "valid_mask_q", "B_odd_q"):
+            val = getattr(ppm, attr, None)
+            if collectives.is_host_spill(val):
+                collectives.release_host_spill(val)
+    roles = ("probe",) if keep_static else ("static", "probe")
+    for role in roles:
+        if role in W_by_role:
+            val = getattr(W_by_role[role], "values", W_by_role[role])
+            if collectives.is_host_spill(val):
+                collectives.release_host_spill(val)
+    gamma_rows = W_by_role.get("_gamma_rows")
+    if isinstance(gamma_rows, dict):
+        for g_val in gamma_rows.values():
+            if collectives.is_host_spill(g_val):
+                collectives.release_host_spill(g_val)
+        gamma_rows.clear()
+    W_by_role.pop("_folded_head_terms", None)
 
 
 def _slice_or_unfold_q_host(op_host, q: int, *, on_wedge: bool, mesh_xy):
@@ -2520,7 +2472,7 @@ def _compute_static_w_host_staged(
                                 np.asarray(w_full_rows, dtype=np.int64)
                             ]
                         else:
-                            V_solve_spill = _q_spill_view(V_op_host.values, w_full_rows)
+                            V_solve_spill = collectives.view_q_spill_rows(V_op_host.values, w_full_rows)
                     else:
                         raise ValueError("Host-staged static Dyson: V_q wedge disagrees with W wedge")
                     if chi0_on_ibz:
@@ -3100,13 +3052,9 @@ def _compute_static_w_host_staged(
                 W0_gamma = W0_gamma_box[0]
             else:
                 W0_gamma = (
-                    collectives.QHostSpill(
-                        shape=(1, *W0_host.shape[1:]),
-                        dtype=W0_host.dtype,
-                        sharding=W0_host.sharding,
-                        q_shards=[dict(W0_host.q_shards[0])],
-                    )
-                    if W0_host.q_shards and W0_host.q_shards[0] is not None else None
+                    collectives.view_q_spill_rows(W0_host, [0])
+                    if (collectives.is_q_spill(W0_host) and not W0_host.is_deleted())
+                    else None
                 )
 
             if use_ibz_w:
@@ -3709,7 +3657,7 @@ def compute_screening_host_staged(
                                 raise ValueError(
                                     "Host-staged probe Dyson: V_q wedge disagrees with W probe wedge"
                                 )
-                            V_probe_spill = _q_spill_view(V_op_host.values, wedge_probe[0]["full_rows"])
+                            V_probe_spill = collectives.view_q_spill_rows(V_op_host.values, wedge_probe[0]["full_rows"])
                         else:
                             V_probe_spill = V_op_host.values
 

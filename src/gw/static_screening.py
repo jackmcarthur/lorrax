@@ -249,6 +249,8 @@ def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
         except BaseException:
             collectives.release_host_spill(w0_spill)
             raise
+        if wc is not V_op.values and collectives.is_host_spill(wc):
+            collectives.release_host_spill(wc)
         del wc
         W0 = V_op.with_values(w0_spill)
     if not V_op.is_whole_zone():

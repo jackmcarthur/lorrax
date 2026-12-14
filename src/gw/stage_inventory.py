@@ -142,15 +142,19 @@ def _platform_contexts(platform: str = "CUDA") -> tuple[float, float]:
 
 
 def _units(d: Deck, P: int, *, mesh_shape: tuple[int, int] | None = None) -> dict:
-    mu, nb = _pad(d.nmu, P), _pad(d.nb, P)
     px, py = _mesh_shape(P, mesh_shape)
+    face_div = math.lcm(px, py)
+    mu = _pad(d.nmu, P)
+    nb_face = _pad(d.nb, face_div)
+    nb_g = _pad(d.nb, P)
     single_face = (int(d.ns) != 4 and px == py)
     M = C16 * mu * mu / P
-    F1 = C16 * d.n_parent * nb * d.ns * mu / P
+    F1 = C16 * d.n_parent * nb_face * d.ns * mu / P
     n_faces = 1 if single_face else 2
-    return dict(mu=mu, nb=nb, M=M, QM=d.nq * M, n2=C16 * mu * mu,
+    return dict(mu=mu, nb=nb_face, nb_face=nb_face, nb_g=nb_g,
+                M=M, QM=d.nq * M, n2=C16 * mu * mu,
                 F=n_faces * F1, F1=F1, n_faces=n_faces, single_face=single_face,
-                PsiG=C16 * d.n_parent * nb * d.ns * d.ng / P)
+                PsiG=C16 * d.n_parent * nb_g * d.ns * d.ng / P)
 
 
 #: The all-q Coulomb validation's program per q (Wave 22 gw_init._canonical_coulomb_stats:
@@ -347,8 +351,10 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
         and (kdft_refusal(d.kgrid) != "")
     )
     # Wave 23 Sigma_x slices sum bands to occupied states (bounded by nb_qp).
-    nb_eff = min(u["nb"], _pad(max(1, d.nb_qp), P)) if static else u["nb"]
-    sizes = dict(nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=_pad(d.nb_qp, P),
+    face_div = math.lcm(px, py)
+    nb_qp_pad = _pad(max(1, d.nb_qp), face_div)
+    nb_eff = min(u["nb_face"], nb_qp_pad) if static else u["nb_face"]
+    sizes = dict(nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=nb_qp_pad,
                  n_rmu=u["mu"], ns=d.ns, px=px, py=py,
                  partner=int(d.trs and not static), static=static)
     # Orbit cuts are a property of the centroid table; here every ``g``-th local row, at most
@@ -409,14 +415,16 @@ def sigma_subtile_2d_route(
         and (not rocm_kbox_ok)
         and (kdft_refusal(d.kgrid) != "")
     )
+    face_div = math.lcm(px, py)
+    nb_qp_pad = _pad(max(1, d.nb_qp), face_div)
     if nb_override is not None:
         nb_eff = int(nb_override)
     elif static:
-        nb_eff = min(u["nb"], _pad(max(1, d.nb_qp), P))
+        nb_eff = min(u["nb_face"], nb_qp_pad)
     else:
-        nb_eff = u["nb"]
+        nb_eff = u["nb_face"]
     sizes = dict(
-        nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=_pad(d.nb_qp, P),
+        nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=nb_qp_pad,
         n_rmu=u["mu"], ns=d.ns, px=px, py=py, partner=int(d.trs and not static), static=bool(static),
     )
     g = max(1, -(-mu_loc // 256))
@@ -448,7 +456,7 @@ def sigma_subtile_2d_route(
         if rp is None:
             if has_w_extra:
                 row_b = _sigma_row_bytes(
-                    nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=_pad(d.nb_qp, P),
+                    nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=nb_qp_pad,
                     ns=d.ns, nu=int(s_nu), partner=int(d.trs and not static), static=bool(static),
                     fused_w=fused_w,
                 ) + w_extra
@@ -515,7 +523,7 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     ng_z = int(d.ng_zeta) if (d.ng_zeta is not None and int(d.ng_zeta) > 0) else int(d.ng)
     with _quiet():
         z = plan_zeta_route_g(meta=meta, mesh_xy=mesh_arg, n_q_selected=d.nq, ngkmax=ng_z,
-                              psi_ngkmax=d.ng, fit_nb=u["nb"], fit_nb_left=d.nb_qp,
+                              psi_ngkmax=d.ng, fit_nb=u["nb_g"], fit_nb_left=d.nb_qp,
                               n_col=n_col, n_s=min(n_a, math.ceil(2.4 * r) + 1),
                               budget_gb=lim / GB, psi_face_bytes=u["F"],
                               n_parent=d.n_parent, factor_on_face=True,

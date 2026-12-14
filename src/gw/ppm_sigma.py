@@ -1562,12 +1562,12 @@ class _InvalidStaticSubtileSource:
                                 _tmp.delete()
             return dest
 
-        is_q_spill = (
+        is_ram_qhost = (
             isinstance(self.omega_q, _coll.QHostSpill)
             and isinstance(self.b_q, _coll.QHostSpill)
             and (self.valid_mask_q is None or isinstance(self.valid_mask_q, _coll.QHostSpill))
         )
-        if is_q_spill:
+        if is_ram_qhost:
             om_slot = self.omega_q.q_shards[q_src]
             b_slot = self.b_q.q_shards[q_src]
             val_slot = None if self.valid_mask_q is None else self.valid_mask_q.q_shards[q_src]
@@ -2992,20 +2992,24 @@ def compute_sigma_c_ppm_omega_grid(
                         and getattr(ppm.B_odd_q, "sharding", None) == _out_sharding)
                 )
             )
-            om_out_host = (
-                ppm.Omega_q if (consume_ppm and isinstance(ppm.Omega_q, _coll.QHostSpill))
-                else _coll.allocate_q_host_spill(ppm.Omega_q.shape, np.float64, _out_sharding)
-            )
-            b_out_host = (
-                ppm.B_q if (consume_ppm and isinstance(ppm.B_q, _coll.QHostSpill)
-                            and getattr(ppm.B_q, "sharding", None) == _out_sharding)
-                else _coll.allocate_q_host_spill(ppm.B_q.shape, np.complex128, _out_sharding)
-            )
+            def _resolve_live_pole_dst(src, dt, tag: str):
+                can_reuse = (
+                    consume_ppm
+                    and _coll.is_q_spill(src)
+                    and not isinstance(src, _coll.QDiskSpillRowView)
+                    and getattr(src, "sharding", None) == _out_sharding
+                )
+                if can_reuse:
+                    return src
+                if _coll.is_disk_spill(src):
+                    return _coll.allocate_q_disk_spill(src.shape, dt, _out_sharding, tag=tag)
+                return _coll.allocate_q_host_spill(src.shape, dt, _out_sharding)
+
+            om_out_host = _resolve_live_pole_dst(ppm.Omega_q, np.float64, "ppm_om_live")
+            b_out_host = _resolve_live_pole_dst(ppm.B_q, np.complex128, "ppm_b_live")
             d_out_host = (
-                None if not has_odd else
-                (ppm.B_odd_q if (consume_ppm and isinstance(ppm.B_odd_q, _coll.QHostSpill)
-                                 and getattr(ppm.B_odd_q, "sharding", None) == _out_sharding)
-                 else _coll.allocate_q_host_spill(ppm.B_odd_q.shape, np.complex128, _out_sharding))
+                None if not has_odd
+                else _resolve_live_pole_dst(ppm.B_odd_q, np.complex128, "ppm_bodd_live")
             )
             with timing.section("sigma.mask_live_poles"):
                 if _cpu_mask_qhost:
@@ -3034,7 +3038,7 @@ def compute_sigma_c_ppm_omega_grid(
                             b_q = _coll.device_put_process_local(b_q, _out_sharding)
                         if val_q.sharding != _out_sharding:
                             val_q = _coll.device_put_process_local(val_q, _out_sharding)
-                        if consume_ppm and has_valid_mask and isinstance(ppm.valid_mask_q, _coll.QHostSpill):
+                        if consume_ppm and has_valid_mask and _coll.is_q_spill(ppm.valid_mask_q):
                             _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
                         om_m, b_m, live_q = _ppm_1q_mask_live_fields(om_q, b_q, val_q, keep_inv_dev)
                         if isinstance(val_q, jax.Array) and not val_q.is_deleted():
@@ -3049,6 +3053,9 @@ def compute_sigma_c_ppm_omega_grid(
                             _coll.write_q_host_slice(d_out_host, q, d_m, delete=True)
                         if isinstance(live_q, jax.Array) and not live_q.is_deleted():
                             live_q.delete()
+                    for _dst in (om_out_host, b_out_host, d_out_host):
+                        if _dst is not None and _coll.is_disk_spill(_dst):
+                            _dst.flush(agree=True)
 
             poles = MemoryPoleSource(
                 om_out_host, b_out_host, d_out_host,

@@ -1337,19 +1337,21 @@ def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class):
     source for the sampled Sigma support and W's line sites
     (``qp_support.requested_reads_ev``).
     """
+    import numpy as np
     from .efermi import sigma_frame_mu_ev
     from .qp_support import requested_states
     from .tangential_recipe import active_band_mask
     e_ry = np.asarray(enk_dft, dtype=np.float64)
     metal = material_class == "metal" and occupation_state is not None
+    efermi_active_ry = float(occupation_state.mu_ry) if metal else float(wfn.efermi)
     mu_ev = sigma_frame_mu_ev(
         config, wfn, e_ry,
-        float(occupation_state.mu_ry) if metal else float(wfn.efermi),
+        efermi_active_ry,
         occupation_state if metal else None)
     energy = e_ry * RYD_TO_EV - mu_ev
     states = requested_states(
         config.sigma, config.sc.frozen_core_bands, energy,
-        np.ones(e_ry.shape, dtype=bool), active_band_mask(e_ry, float(wfn.efermi)))
+        np.ones(e_ry.shape, dtype=bool), active_band_mask(e_ry, efermi_active_ry))
     return energy, states, mu_ev
 
 
@@ -1387,30 +1389,8 @@ def _oneshot_sampled_support(config, enk_dft, wfn, meta, occupation_state,
 
 def _release_screening_spills(W_by_role) -> None:
     """Unconditionally release any host spills or owned ``DiskPoleStore`` inside ``W_by_role``."""
-    if not isinstance(W_by_role, dict):
-        return
-    from common import collectives as _coll
-
-    ppm = W_by_role.get("ppm_prefitted")
-    if ppm is not None:
-        store = getattr(ppm, "disk_pole_store", None)
-        if store is not None and hasattr(store, "release"):
-            store.release()
-        for attr in ("Omega_q", "B_q", "valid_mask_q", "B_odd_q"):
-            val = getattr(ppm, attr, None)
-            if _coll.is_host_spill(val):
-                _coll.release_host_spill(val)
-    for role in ("static", "probe"):
-        if role in W_by_role:
-            val = getattr(W_by_role[role], "values", W_by_role[role])
-            if _coll.is_host_spill(val):
-                _coll.release_host_spill(val)
-    gamma_rows = W_by_role.get("_gamma_rows")
-    if isinstance(gamma_rows, dict):
-        for g_val in gamma_rows.values():
-            if _coll.is_host_spill(g_val):
-                _coll.release_host_spill(g_val)
-        gamma_rows.clear()
+    from .screening import release_screening_spills
+    release_screening_spills(W_by_role, keep_static=False)
 
 
 def _run_oneshot_sigma(
@@ -1615,56 +1595,86 @@ def _solve_qp_stage(
     final_static_head_terms = static_head_terms
     if qp_solver is QPSolver.SELF_CONSISTENT:
         from common import collectives as _coll
+        from file_io.restart_bundle import is_disk_v_source as _is_disk_v
+        from .screening import ScreeningDiagrams, coerce_screening_diagrams
         _v_sc = getattr(V_q, "values", V_q)
         _sc_hc = getattr(isdf, "head_channel", None)
         _sc_has_hc = (
             _sc_hc is not None
             and str(getattr(_sc_hc, "mode", "off")) != "off"
         )
+        _sc_diagrams = coerce_screening_diagrams(
+            getattr(getattr(config, "screening", None), "diagrams", ScreeningDiagrams.W_RPA)
+        )
+        _sc_is_bispinor = bool(getattr(config, "bispinor", False))
         _sc_supports_v_host = (
-            config.compute_mode in (
-                ComputeMode.GN_PPM,
-                ComputeMode.HL_PPM,
-                ComputeMode.COHSEX,
-                ComputeMode.X_ONLY,
+            (
+                config.compute_mode in (
+                    ComputeMode.GN_PPM,
+                    ComputeMode.HL_PPM,
+                    ComputeMode.COHSEX,
+                    ComputeMode.X_ONLY,
+                )
+                or (
+                    config.compute_mode is ComputeMode.TANGENTIAL
+                    and _sc_diagrams is ScreeningDiagrams.W_RPA
+                    and not _sc_is_bispinor
+                )
             )
             and not uses_static_photon_response(config)
             and not _sc_has_hc
+            and (
+                config.compute_mode is ComputeMode.X_ONLY
+                or (_sc_diagrams is ScreeningDiagrams.W_RPA and not _sc_is_bispinor)
+            )
         )
-        if _v_sc is not None and _coll.is_host_spill(_v_sc) and not _sc_supports_v_host:
+        if _v_sc is not None and not _sc_supports_v_host:
             import dataclasses as _dc
-            _v_restored = _coll.restore_any_host_spill(_v_sc, consume=True)
-            V_q = _dc.replace(V_q, values=_v_restored) if hasattr(V_q, "values") else _v_restored
-            if hasattr(isdf, "V_qmunu"):
-                isdf.V_qmunu = V_q
+            if _is_disk_v(_v_sc):
+                _v_restored = _v_sc.materialize_device()
+                V_q = _dc.replace(V_q, values=_v_restored) if hasattr(V_q, "values") else _v_restored
+                if hasattr(isdf, "V_qmunu"):
+                    isdf.V_qmunu = V_q
+            elif _coll.is_host_spill(_v_sc):
+                _v_restored = _coll.restore_any_host_spill(_v_sc, consume=True)
+                V_q = _dc.replace(V_q, values=_v_restored) if hasattr(V_q, "values") else _v_restored
+                if hasattr(isdf, "V_qmunu"):
+                    isdf.V_qmunu = V_q
         from .sc_iteration import run_sc_driver
-        with contextlib.nullcontext(stages.open(
-                2, "Self-consistent QSGW", name="gw_jax.sc_driver")) as _stage:
-            # The chi0 time rules built so far (the minimax tau axis), under
-            # the SC banner; the end-of-run block does not repeat them.
-            from .production_report import log_chi_rules
-            log_chi_rules()
-            sc_result = run_sc_driver(
-                wfns_sigma, V_q, kin_ion,
-                wfns_transverse=wfns_transverse,
-                bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
-                photon_g0_vectors=isdf.photon_g0_vectors,
-                head_channel=getattr(isdf, 'head_channel', None),
-                wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
-                charge_zeta_identity=isdf.charge_zeta_identity,
-                quad=quad, e_ref=e_ref,
-                static_head_terms=static_head_terms,
-                head_resolver=head_resolver,
-                screening_model_fn=compute_screening_model,
-                config=config, meta=meta, mesh_xy=mesh_xy,
-                sym=sym, wfn=wfn, centroid_indices=centroid_indices,
-                band_slices=band_slices, input_dir=input_dir,
-                tensors_filename=tensors_filename,
-                enk_dft=enk_dft, material_class=material_class,
-                print_fn=print0, record_fn=report.progress)
-            _maps = list(getattr(sc_result, "rms_history_ev", ()) or ())
-            from .sc_report import last_run, sc_stage_verdict
-            _stage.result(sc_stage_verdict(last_run(), n_fallback=len(_maps)))
+        try:
+            with contextlib.nullcontext(stages.open(
+                    2, "Self-consistent QSGW", name="gw_jax.sc_driver")) as _stage:
+                # The chi0 time rules built so far (the minimax tau axis), under
+                # the SC banner; the end-of-run block does not repeat them.
+                from .production_report import log_chi_rules
+                log_chi_rules()
+                sc_result = run_sc_driver(
+                    wfns_sigma, V_q, kin_ion,
+                    wfns_transverse=wfns_transverse,
+                    bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
+                    photon_g0_vectors=isdf.photon_g0_vectors,
+                    head_channel=getattr(isdf, 'head_channel', None),
+                    wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
+                    charge_zeta_identity=isdf.charge_zeta_identity,
+                    quad=quad, e_ref=e_ref,
+                    static_head_terms=static_head_terms,
+                    head_resolver=head_resolver,
+                    screening_model_fn=compute_screening_model,
+                    config=config, meta=meta, mesh_xy=mesh_xy,
+                    sym=sym, wfn=wfn, centroid_indices=centroid_indices,
+                    band_slices=band_slices, input_dir=input_dir,
+                    tensors_filename=tensors_filename,
+                    enk_dft=enk_dft, material_class=material_class,
+                    print_fn=print0, record_fn=report.progress)
+                _maps = list(getattr(sc_result, "rms_history_ev", ()) or ())
+                from .sc_report import last_run, sc_stage_verdict
+                _stage.result(sc_stage_verdict(last_run(), n_fallback=len(_maps)))
+        finally:
+            _v_after = getattr(V_q, "values", V_q)
+            if _v_after is not None and _coll.is_host_spill(_v_after):
+                _coll.release_host_spill(_v_after)
+            if hasattr(isdf, "V_qmunu"):
+                isdf.V_qmunu = None
         stages.open(3, "Quasiparticle bands and outputs", name="gw_jax.qp_bands")
         sigma_result = sc_result.sigma_result_dft
         sigma_total = sc_result.sigma_total_dft

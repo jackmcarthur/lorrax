@@ -78,6 +78,7 @@ second chi0/W implementation or a disk round-trip.
 """
 from __future__ import annotations
 
+import abc
 import atexit
 import concurrent.futures
 import contextlib
@@ -140,7 +141,10 @@ __all__ = [
     "release_host_spill",
     "spill_to_host",
     "restore_from_host",
+    "QSpillBase",
     "QHostSpill",
+    "QDiskSpillRowView",
+    "view_q_spill_rows",
     "AsyncQHostWriter",
     "spill_to_q_host",
     "allocate_q_host_spill",
@@ -1702,8 +1706,8 @@ def is_disk_spill(obj) -> bool:
 
 
 def is_q_spill(obj) -> bool:
-    """Return whether ``obj`` is a per-q :class:`QHostSpill` or :class:`QDiskSpill`."""
-    return isinstance(obj, QHostSpill) or is_disk_spill(obj)
+    """Return whether ``obj`` is a per-q :class:`QSpillBase` (:class:`QHostSpill`, :class:`QDiskSpill`, or :class:`QDiskSpillRowView`)."""
+    return isinstance(obj, QSpillBase) or is_disk_spill(obj)
 
 
 def allocate_q_disk_spill(
@@ -1758,8 +1762,51 @@ def spill_to_q_disk(
     return spill
 
 
+class QSpillBase(abc.ABC):
+    """Abstract base for per-q spill containers (:class:`QHostSpill`, :class:`QDiskSpill`, :class:`QDiskSpillRowView`).
+
+    Unifies the per-q spill read/lifecycle surface without making
+    ``QDiskSpill`` subclass ``QHostSpill`` (which would route disk-backed
+    containers into RAM-only ``.q_shards`` fast paths).
+    """
+
+    shape: tuple[int, ...]
+    dtype: Any
+    sharding: Any
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def size(self) -> int:
+        return int(math.prod(int(s) for s in self.shape))
+
+    @property
+    def n_q(self) -> int:
+        return int(self.shape[0]) if self.shape else 0
+
+    @property
+    def q_shape(self) -> tuple[int, ...]:
+        return tuple(int(s) for s in self.shape[1:])
+
+    @abc.abstractmethod
+    def is_deleted(self) -> bool:
+        """Return whether all slots are released or the backing store is closed."""
+
+    @abc.abstractmethod
+    def delete(self) -> None:
+        """Release the spill container (idempotent)."""
+
+    @classmethod
+    def __subclasshook__(cls, subclass: type) -> Any:
+        if cls is QSpillBase and bool(getattr(subclass, "is_disk_spill", False)):
+            return True
+        return NotImplemented
+
+
 @dataclass
-class QHostSpill:
+class QHostSpill(QSpillBase):
     """Per-q host-staged shards of a leading-q unsharded array (e.g. ``P(None, 'x', 'y')``).
 
     Each entry ``q_shards[q]`` is either ``None`` (unallocated or already
@@ -1776,19 +1823,185 @@ class QHostSpill:
     sharding: Any
     q_shards: list[dict[Any, Any] | None]
 
-    @property
-    def ndim(self) -> int:
-        return len(self.shape)
-
-    @property
-    def size(self) -> int:
-        return int(math.prod(int(s) for s in self.shape))
-
     def is_deleted(self) -> bool:
         return (not self.q_shards) or all(slot is None for slot in self.q_shards)
 
     def delete(self) -> None:
         release_host_spill(self)
+
+
+class QDiskSpillRowView(QSpillBase):
+    """Zero-copy read-only logical row-subset view over a :class:`QDiskSpill`.
+
+    Delegates the full ``QDiskSpill`` read contract (including ``closed``,
+    ``nbytes_host``, ``nbytes_disk``, ``slot_valid``, ``path``, ``_agree_path``,
+    ``_scratch_dir``, ``dev_stride_bytes``, ``slot_stride_bytes``,
+    ``read_diag_sum``, and context-manager protocol) to its backing store
+    without taking ownership of the underlying scratch file descriptor.
+    """
+
+    is_disk_spill: bool = True
+
+    def __init__(self, backing, rows: list[int] | tuple[int, ...]) -> None:
+        import numpy as np
+
+        self._backing = backing
+        self._rows = tuple(int(r) for r in rows)
+        n_backing = int(backing.shape[0]) if getattr(backing, "shape", ()) else 0
+        for r in self._rows:
+            if r < 0 or r >= n_backing:
+                raise IndexError(
+                    f"QDiskSpillRowView row index {r} out of bounds for backing n_q={n_backing}"
+                )
+        self.shape = (len(self._rows), *tuple(int(s) for s in backing.shape[1:]))
+        self.dtype = np.dtype(backing.dtype)
+        self.sharding = backing.sharding
+        self.local_devices = backing.local_devices
+        self.local_shape = backing.local_shape
+        self.dev_slot_bytes = backing.dev_slot_bytes
+        self.dev_stride_bytes = getattr(backing, "dev_stride_bytes", backing.dev_slot_bytes)
+        self.slot_stride_bytes = getattr(
+            backing,
+            "slot_stride_bytes",
+            int(self.dev_stride_bytes) * max(1, len(self.local_devices)),
+        )
+        self.max_stage_bytes = backing.max_stage_bytes
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._backing, "closed", False))
+
+    @property
+    def nbytes_host(self) -> int:
+        return int(getattr(self._backing, "nbytes_host", 0))
+
+    @property
+    def nbytes_disk(self) -> int:
+        return int(getattr(self._backing, "nbytes_disk", 0))
+
+    @property
+    def path(self):
+        return getattr(self._backing, "path", None)
+
+    @property
+    def _agree_path(self):
+        return getattr(self._backing, "_agree_path", None)
+
+    @property
+    def _scratch_dir(self):
+        return getattr(self._backing, "_scratch_dir", None)
+
+    def _map_q(self, q_idx: int) -> int:
+        q_i = int(q_idx)
+        if q_i < 0 or q_i >= len(self._rows):
+            raise IndexError(
+                f"QDiskSpillRowView q={q_i} out of bounds for n_q={len(self._rows)}"
+            )
+        return self._rows[q_i]
+
+    def slot_valid(self, q_idx: int) -> bool:
+        mapped = self._map_q(q_idx)
+        fn = getattr(self._backing, "slot_valid", None)
+        if callable(fn):
+            return bool(fn(mapped))
+        slots = getattr(self._backing, "_slot_valid", None)
+        if slots is not None:
+            return bool(slots[mapped])
+        return not self.is_deleted()
+
+    def is_deleted(self) -> bool:
+        return bool(self._backing.is_deleted())
+
+    def get_slot_host(self, q_idx: int, *, agree: bool = True):
+        return self._backing.get_slot_host(self._map_q(q_idx), agree=agree)
+
+    def prefetch(self, q_idx: int) -> None:
+        self._backing.prefetch(self._map_q(q_idx))
+
+    def submit_read_strip(self, q_idx: int, byte_off: int, shape: tuple[int, ...]):
+        return self._backing.submit_read_strip(self._map_q(q_idx), byte_off, shape)
+
+    def finish_read_strip(self, tok, *, agree: bool = False, raise_err: bool = True):
+        return self._backing.finish_read_strip(tok, agree=agree, raise_err=raise_err)
+
+    def read_diag_sum(
+        self,
+        q_idx: int,
+        dev,
+        r_idx,
+        c_idx,
+        *,
+        agree: bool = False,
+    ) -> float:
+        return float(
+            self._backing.read_diag_sum(
+                self._map_q(q_idx), dev, r_idx, c_idx, agree=agree,
+            )
+        )
+
+    def check_errors(self, *, agree: bool = True, stage: str = "q_disk_spill") -> None:
+        self._backing.check_errors(agree=agree, stage=stage)
+
+    def flush(self, *, agree: bool = False) -> None:
+        self._backing.flush(agree=agree)
+
+    def release_slot(self, q_idx: int) -> None:
+        del q_idx  # Read-only view does not own backing slots.
+
+    def close(self, *, suppress_error: bool = False, agree: bool = False) -> None:
+        del suppress_error, agree  # Read-only view does not own backing scratch file.
+
+    def delete(self) -> None:
+        return None
+
+    def release(self) -> None:
+        return None
+
+    def __enter__(self) -> "QDiskSpillRowView":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        del exc_type, exc, tb
+        return None
+
+
+def view_q_spill_rows(qspill, row_indices):
+    """Zero-copy row-subset view of a ``QHostSpill``, ``QDiskSpill``, ``QDiskSpillRowView``, or ``HostSpill`` along axis 0."""
+    import numpy as np
+
+    rows = [int(r) for r in np.asarray(row_indices).reshape(-1)]
+    if isinstance(qspill, QHostSpill):
+        return QHostSpill(
+            shape=(len(rows), *qspill.shape[1:]),
+            dtype=qspill.dtype,
+            sharding=qspill.sharding,
+            q_shards=[
+                None if qspill.q_shards[r] is None else dict(qspill.q_shards[r])
+                for r in rows
+            ],
+        )
+    if isinstance(qspill, QDiskSpillRowView):
+        return QDiskSpillRowView(qspill._backing, [qspill._rows[r] for r in rows])
+    if is_disk_spill(qspill):
+        return QDiskSpillRowView(qspill, rows)
+    if isinstance(qspill, HostSpill):
+        if not qspill.shards:
+            raise RuntimeError("view_q_spill_rows: HostSpill has no shards (already released)")
+        dt = np.dtype(qspill.shards[0][1].dtype)
+        q_shards = [
+            {dev: buf[r : r + 1] for dev, buf in qspill.shards}
+            for r in rows
+        ]
+        return QHostSpill(
+            shape=(len(rows), *tuple(int(s) for s in qspill.shape[1:])),
+            dtype=dt,
+            sharding=qspill.sharding,
+            q_shards=q_shards,
+        )
+    raise TypeError(
+        f"view_q_spill_rows expects QHostSpill, QDiskSpill, QDiskSpillRowView, or HostSpill; "
+        f"got {type(qspill).__name__}"
+    )
 
 
 def _store_writable_q_shard(spill: QHostSpill, q_idx: int, dev, buf, *, is_cpu: bool) -> None:
@@ -3563,8 +3776,8 @@ def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
 
 
 def is_host_spill(obj) -> bool:
-    """Return whether ``obj`` is a staged :class:`HostSpill`, :class:`QHostSpill`, or :class:`QDiskSpill`."""
-    return isinstance(obj, (HostSpill, QHostSpill)) or is_disk_spill(obj)
+    """Return whether ``obj`` is a staged :class:`HostSpill` or :class:`QSpillBase` (``QHostSpill`` / ``QDiskSpill`` / ``QDiskSpillRowView``)."""
+    return isinstance(obj, (HostSpill, QSpillBase)) or is_disk_spill(obj)
 
 
 def ensure_q_host_spill(obj, *, consume: bool = True) -> QHostSpill:
@@ -4595,15 +4808,87 @@ _HOST_GATHER_BYTES = 1 << 16
 _HOST_GATHER_OCCURRENCE = itertools.count()
 
 
+_HOST_GATHER_HEADER_BYTES = 8
+
+
+def _host_gather_dtype_hash(dt) -> int:
+    """Deterministic 32-bit cross-process dtype fingerprint for :func:`_host_gather`."""
+    import zlib
+
+    tag = f"{dt.str}:{dt.descr!r}".encode("utf-8")
+    return int(zlib.crc32(tag) & 0xFFFFFFFF)
+
+
 def _host_gather(arr, tiled):
-    """Every rank's equal-shape host ``arr`` through the host control store."""
+    """Every rank's equal-shape host ``arr`` through the host control store.
+
+    Prepends an 8-byte ``(dtype_hash, nbytes)`` header per rank inside
+    :func:`reduce_bytes_to_all` and verifies all ranks published identical
+    ``(dtype_hash, nbytes)`` before concatenation so any rank-divergent
+    collective fails immediately with ``GATE host-gather-mismatch`` instead
+    of reshaping or silently corrupting unrelated data.
+    """
+    import struct
     import numpy as np
     from ffi.common.broadcast import reduce_bytes_to_all
 
+    world = int(process_count())
     key = f"lorrax/host-gather/v1/{next(_HOST_GATHER_OCCURRENCE)}"
-    raw = reduce_bytes_to_all(np.frombuffer(arr.tobytes(), np.uint8), key=key,
-                              reduce=np.concatenate, max_bytes=_HOST_GATHER_BYTES)
-    out = raw.view(arr.dtype).reshape((process_count(),) + arr.shape)
+    dt = np.dtype(arr.dtype)
+    dhash = _host_gather_dtype_hash(dt)
+    nbytes = int(arr.nbytes)
+    header = np.frombuffer(
+        struct.pack("<II", dhash, nbytes), dtype=np.uint8,
+    )
+    body = np.frombuffer(arr.tobytes(), dtype=np.uint8)
+    framed = np.concatenate((header, body))
+
+    def _reduce_checked(records):
+        if not records:
+            return np.empty((0,), dtype=np.uint8)
+        first = records[0]
+        if int(first.nbytes) < _HOST_GATHER_HEADER_BYTES:
+            raise RuntimeError(
+                f"GATE host-gather-mismatch: truncated header ({int(first.nbytes)} B) for {key}"
+            )
+        exp_hash, exp_nb = struct.unpack("<II", first[:_HOST_GATHER_HEADER_BYTES].tobytes())
+        payloads = []
+        for rank_i, rec in enumerate(records):
+            if int(rec.nbytes) < _HOST_GATHER_HEADER_BYTES:
+                raise RuntimeError(
+                    f"GATE host-gather-mismatch: rank {rank_i} sent truncated header "
+                    f"({int(rec.nbytes)} B) for {key}"
+                )
+            r_hash, r_nb = struct.unpack("<II", rec[:_HOST_GATHER_HEADER_BYTES].tobytes())
+            r_body_nb = int(rec.nbytes) - _HOST_GATHER_HEADER_BYTES
+            if r_hash != exp_hash or r_nb != exp_nb or r_body_nb != exp_nb:
+                raise RuntimeError(
+                    f"GATE host-gather-mismatch: rank {rank_i} sent "
+                    f"(dtype_hash=0x{r_hash:08x}, nbytes={r_nb}, body={r_body_nb}) != "
+                    f"rank 0 (dtype_hash=0x{exp_hash:08x}, nbytes={exp_nb}) for {key}"
+                )
+            payloads.append(rec[_HOST_GATHER_HEADER_BYTES:])
+        return np.concatenate(payloads) if payloads else np.empty((0,), dtype=np.uint8)
+
+    try:
+        raw = reduce_bytes_to_all(
+            framed,
+            key=key,
+            reduce=_reduce_checked,
+            max_bytes=_HOST_GATHER_BYTES + _HOST_GATHER_HEADER_BYTES * max(1, world),
+        )
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "ranks published sizes" in msg and "GATE host-gather-mismatch" not in msg:
+            raise RuntimeError(f"GATE host-gather-mismatch: {msg}") from exc
+        raise
+    expected_total = world * nbytes
+    if int(raw.nbytes) != expected_total:
+        raise RuntimeError(
+            f"GATE host-gather-mismatch: gathered {int(raw.nbytes)} B != expected "
+            f"{expected_total} B (world={world}, nbytes={nbytes}, dtype={dt}) for {key}"
+        )
+    out = raw.view(dt).reshape((world,) + arr.shape)
     return out.reshape((-1,) + arr.shape[1:]) if tiled else out
 
 

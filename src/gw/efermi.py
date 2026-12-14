@@ -373,7 +373,7 @@ def _mp1_values(E, chemical_potential, broadening, clamp_tol):
     # For an absurdly small width, avoid leaking the limiting inf*0 as NaN.
     correction = jnp.where(jnp.isfinite(x), x * gaussian, 0.0)
     return clamp_occupation_tail(
-        0.5 * (1.0 - jax.lax.erf(x)) - correction / (2.0 * jnp.sqrt(jnp.pi)),
+        0.5 * jax.lax.erfc(x) - correction / (2.0 * jnp.sqrt(jnp.pi)),
         clamp_tol)
 
 
@@ -483,6 +483,7 @@ def _fd_values_and_deriv_np(
 
 def _mp1_values_and_deriv_np(
     E: np.ndarray, mu: float, broadening: float, clamp_tol: float,
+    *, exempt_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Float64 tail-clamped BerkeleyGW MP1 ``(f, df/dmu)`` on host NumPy."""
     x = np.asarray((E - mu) / (2.0 * broadening), dtype=np.float64)
@@ -490,15 +491,21 @@ def _mp1_values_and_deriv_np(
     gaussian = np.exp(-x2)
     correction = np.where(np.isfinite(x), x * gaussian, 0.0)
     inv_2sqrtpi = 1.0 / (2.0 * math.sqrt(math.pi))
-    erf_x = np.fromiter(
-        (math.erf(v) for v in x.ravel()), dtype=np.float64, count=x.size,
+    # Use math.erfc(x) rather than (1 - math.erf(x)) to avoid catastrophic tail
+    # cancellation for x > 5.
+    erfc_x = np.fromiter(
+        (math.erfc(v) for v in x.ravel()), dtype=np.float64, count=x.size,
     ).reshape(x.shape)
-    raw = 0.5 * (1.0 - erf_x) - correction * inv_2sqrtpi
+    raw = 0.5 * erfc_x - correction * inv_2sqrtpi
     df = ((1.5 - x2) * gaussian) * (inv_2sqrtpi / broadening)
     if clamp_tol > 0.0:
         low_mask = np.abs(raw) < clamp_tol
+        if exempt_mask is not None:
+            low_mask = low_mask & (~exempt_mask)
         f = np.where(low_mask, 0.0, raw)
         high_mask = np.abs(1.0 - f) < clamp_tol
+        if exempt_mask is not None:
+            high_mask = high_mask & (~exempt_mask)
         f = np.where(high_mask, 1.0, f)
         df = np.where(low_mask | high_mask, 0.0, df)
     else:
@@ -526,102 +533,138 @@ def _solve_smearing_host_newton_bisect(
     """
     maximum = capacity * float(w.sum()) * float(E.shape[1])
 
-    def _eval(mu_val: float):
-        if family == "fd":
-            f, df = _fd_values_and_deriv_np(E, mu_val, broadening)
+    def _run_root(eff_clamp: float, exempt_mask: np.ndarray | None = None):
+        def _eval(mu_val: float):
+            if family == "fd":
+                f, df = _fd_values_and_deriv_np(E, mu_val, broadening)
+            else:
+                f, df = _mp1_values_and_deriv_np(
+                    E, mu_val, broadening, eff_clamp, exempt_mask=exempt_mask)
+            count = capacity * float(np.dot(w, np.sum(f, axis=1)))
+            dcount = capacity * float(np.dot(w, np.sum(df, axis=1)))
+            return f, count - target, dcount
+
+        e_min = float(np.min(E))
+        e_max = float(np.max(E))
+        tail = (64.0 if family == "fd" else _MP1_BRACKET_WIDTHS) * broadening
+        lo = e_min - tail
+        hi = e_max + tail
+        if target < 1.0e-10 * maximum or target > (1.0 - 1.0e-10) * maximum:
+            for _ in range(16):
+                _, g_lo, _ = _eval(lo)
+                if g_lo <= 0.0:
+                    break
+                tail *= 2.0
+                lo = e_min - tail
+            for _ in range(16):
+                _, g_hi, _ = _eval(hi)
+                if g_hi >= 0.0:
+                    break
+                tail *= 2.0
+                hi = e_max + tail
+
+        fill_frac = min(max(target / maximum, 0.0), 1.0)
+        e_flat = E.ravel()
+        w_flat = np.broadcast_to(w[:, None], E.shape).ravel()
+        order = np.argsort(e_flat, kind="mergesort")
+        e_sorted = e_flat[order]
+        w_cum = np.cumsum(w_flat[order])
+        w_tot = float(w_cum[-1]) if w_cum.size else 0.0
+        if w_tot > 0.0:
+            q_tgt = fill_frac * w_tot
+            q_tol = 1.0e-12 * w_tot
+            i_lo = min(int(np.searchsorted(w_cum, q_tgt - q_tol, side="left")), e_sorted.size - 1)
+            i_hi = min(int(np.searchsorted(w_cum, q_tgt + q_tol, side="left")), e_sorted.size - 1)
+            mu = 0.5 * (float(e_sorted[i_lo]) + float(e_sorted[i_hi]))
         else:
-            f, df = _mp1_values_and_deriv_np(E, mu_val, broadening, clamp_tol)
-        count = capacity * float(np.dot(w, np.sum(f, axis=1)))
-        dcount = capacity * float(np.dot(w, np.sum(df, axis=1)))
-        return f, count - target, dcount
-
-    e_min = float(np.min(E))
-    e_max = float(np.max(E))
-    tail = (64.0 if family == "fd" else _MP1_BRACKET_WIDTHS) * broadening
-    lo = e_min - tail
-    hi = e_max + tail
-    if target < 1.0e-10 * maximum or target > (1.0 - 1.0e-10) * maximum:
-        for _ in range(16):
-            _, g_lo, _ = _eval(lo)
-            if g_lo <= 0.0:
-                break
-            tail *= 2.0
-            lo = e_min - tail
-        for _ in range(16):
-            _, g_hi, _ = _eval(hi)
-            if g_hi >= 0.0:
-                break
-            tail *= 2.0
-            hi = e_max + tail
-
-    fill_frac = min(max(target / maximum, 0.0), 1.0)
-    e_flat = E.ravel()
-    w_flat = np.broadcast_to(w[:, None], E.shape).ravel()
-    order = np.argsort(e_flat, kind="mergesort")
-    e_sorted = e_flat[order]
-    w_cum = np.cumsum(w_flat[order])
-    w_tot = float(w_cum[-1]) if w_cum.size else 0.0
-    if w_tot > 0.0:
-        q_tgt = fill_frac * w_tot
-        q_tol = 1.0e-12 * w_tot
-        i_lo = min(int(np.searchsorted(w_cum, q_tgt - q_tol, side="left")), e_sorted.size - 1)
-        i_hi = min(int(np.searchsorted(w_cum, q_tgt + q_tol, side="left")), e_sorted.size - 1)
-        mu = 0.5 * (float(e_sorted[i_lo]) + float(e_sorted[i_hi]))
-    else:
-        mu = float(np.quantile(E, fill_frac))
-    if not (lo < mu < hi):
-        mu = 0.5 * (lo + hi)
-
-    eps = float(np.finfo(np.float64).eps)
-    tol_g = 1.0e-14 * max(1.0, abs(target))
-    newton_streak = 0
-    prev_span = hi - lo
-    f_cur = None
-
-    for _ in range(100):
-        f_cur, g, dg = _eval(mu)
-        if g < 0.0:
-            lo = mu
-        else:
-            hi = mu
-        span = hi - lo
-        tol_mu = 4.0 * eps * max(1.0, abs(lo), abs(hi))
-        if span <= tol_mu:
+            mu = float(np.quantile(E, fill_frac))
+        if not (lo < mu < hi):
             mu = 0.5 * (lo + hi)
-            f_cur, _, _ = _eval(mu)
-            break
-        if g == 0.0 and dg <= 0.0:
-            # Flat integer-fill gap plateau: snap to the exact occupied/empty midgap
-            # so IBZ and full-BZ runs land on the identical chemical potential.
-            occ_m = f_cur >= 0.5
-            emp_m = ~occ_m
-            if occ_m.any() and emp_m.any():
-                mid = 0.5 * (float(np.max(E[occ_m])) + float(np.min(E[emp_m])))
-                f_mid, g_mid, dg_mid = _eval(mid)
-                if g_mid == 0.0 and dg_mid <= 0.0:
-                    mu, f_cur = mid, f_mid
-            break
-        if dg > 0.0 and math.isfinite(dg):
-            step = g / dg
-            if abs(g) <= tol_g and abs(step) <= tol_mu:
-                cand = mu - step
-                if lo <= cand <= hi:
-                    mu = cand
-                    f_cur, _, _ = _eval(mu)
-                break
-            cand = mu - step
-            if lo < cand < hi and (newton_streak < 2 or span <= 0.5 * prev_span):
-                mu = cand
-                if span <= 0.5 * prev_span:
-                    prev_span = span
-                    newton_streak = 1
-                else:
-                    newton_streak += 1
-                continue
-        mu = 0.5 * (lo + hi)
-        prev_span = span
-        newton_streak = 0
 
+        eps = float(np.finfo(np.float64).eps)
+        tol_g = 1.0e-14 * max(1.0, abs(target))
+        newton_streak = 0
+        prev_span = hi - lo
+        f_cur = None
+        g = float("inf")
+
+        # 256 iterations guarantee >= 85 full bisections even when Newton takes
+        # 2 non-halving steps per bisection, covering wide semicore spans (~500 Ry)
+        # with narrow broadenings (<= 1e-5 Ry) to float64 precision.
+        for _ in range(256):
+            f_cur, g, dg = _eval(mu)
+            if g < 0.0:
+                lo = mu
+            else:
+                hi = mu
+            span = hi - lo
+            tol_mu = 4.0 * eps * max(1.0, abs(lo), abs(hi))
+            if span <= tol_mu:
+                mid = 0.5 * (lo + hi)
+                best = None
+                for cand in (mid, lo, hi):
+                    fc, gc, _ = _eval(cand)
+                    if best is None or abs(gc) < abs(best[1]):
+                        best = (cand, gc, fc)
+                mu, g, f_cur = best
+                break
+            if g == 0.0 and dg <= 0.0:
+                # Flat integer-fill gap plateau: snap to the exact occupied/empty midgap
+                # so IBZ and full-BZ runs land on the identical chemical potential.
+                occ_m = f_cur >= 0.5
+                emp_m = ~occ_m
+                if occ_m.any() and emp_m.any():
+                    mid = 0.5 * (float(np.max(E[occ_m])) + float(np.min(E[emp_m])))
+                    f_mid, g_mid, dg_mid = _eval(mid)
+                    if g_mid == 0.0 and dg_mid <= 0.0:
+                        mu, g, f_cur = mid, g_mid, f_mid
+                break
+            if dg > 0.0 and math.isfinite(dg):
+                step = g / dg
+                if abs(g) <= tol_g and abs(step) <= tol_mu:
+                    cand = mu - step
+                    if lo <= cand <= hi:
+                        mu = cand
+                        f_cur, g, _ = _eval(mu)
+                    break
+                cand = mu - step
+                if lo < cand < hi and (newton_streak < 2 or span <= 0.5 * prev_span):
+                    mu = cand
+                    if span <= 0.5 * prev_span:
+                        prev_span = span
+                        newton_streak = 1
+                    else:
+                        newton_streak += 1
+                    continue
+            mu = 0.5 * (lo + hi)
+            prev_span = span
+            newton_streak = 0
+
+        return float(mu), float(g), np.ascontiguousarray(f_cur, dtype=np.float64), lo, hi
+
+    mu, g, f_cur, lo, hi = _run_root(clamp_tol)
+    if family == "mp1" and clamp_tol > 0.0 and abs(g) > 1.0e-11:
+        # The target straddled a discontinuous MP1 far-tail clamp jump of size
+        # capacity * w_k * clamp_tol (> assert_fixed_n's 1e-10 tolerance).
+        # Exempt ONLY the state(s) crossing the clamp threshold across [lo, hi]
+        # (keeping all far-tail states snapped to exact 0/1) and re-solve; if
+        # a secondary threshold still blocks convergence, fall back to unclamped MP1.
+        f_lo, _ = _mp1_values_and_deriv_np(E, lo, broadening, clamp_tol)
+        f_hi, _ = _mp1_values_and_deriv_np(E, hi, broadening, clamp_tol)
+        f_raw, _ = _mp1_values_and_deriv_np(E, mu, broadening, 0.0)
+        exempt = (
+            ((f_lo == 0.0) != (f_hi == 0.0))
+            | ((f_lo == 1.0) != (f_hi == 1.0))
+            | (np.abs(np.abs(f_raw) - clamp_tol) <= 4.0 * clamp_tol)
+            | (np.abs(np.abs(1.0 - f_raw) - clamp_tol) <= 4.0 * clamp_tol)
+        )
+        mu2, g2, f2, _, _ = _run_root(clamp_tol, exempt_mask=exempt)
+        if abs(g2) < abs(g):
+            mu, g, f_cur = mu2, g2, f2
+        if abs(g) > 1.0e-11:
+            mu3, g3, f3, _, _ = _run_root(0.0)
+            if abs(g3) < abs(g):
+                mu, g, f_cur = mu3, g3, f3
     return float(mu), np.ascontiguousarray(f_cur, dtype=np.float64)
 
 

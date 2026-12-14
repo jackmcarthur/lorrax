@@ -3896,12 +3896,25 @@ def dyson_lu_workspace(n, px, py, platform="CUDA", room=None):
     """The distributed W Dyson's solve workspace outside XLA per rank (:class:`lxkit.memory.Term`)
     on a ``px x py`` mesh: cuSOLVERMp's on CUDA, ``distrib_la.workspace.lu_workspace_model``
     at the layout its solve plan runs in ``room`` (:func:`dyson_room`; the shapes against the
-    leg's measured rows; the source names the row); nothing for the other providers, whose
-    solve allocates inside its program.  Raises ``lu_layout``'s ValueError where cuSOLVERMp
+    leg's measured rows; the source names the row); ROCm ``native2d`` panel buffers on ROCm;
+    nothing for CPU/other providers.  Raises ``lu_layout``'s ValueError where cuSOLVERMp
     refuses the mesh (non-square, one tile over the room)."""
     from lxkit import memory
-    if platform != "CUDA":
-        return memory.Term(source=f"{platform} solve_lu: workspace inside the program")
+    plat_u = str(platform or "CUDA").strip().upper()
+    if plat_u == "ROCM":
+        n_i = max(0, int(n))
+        px_i, py_i = max(1, int(px)), max(1, int(py))
+        if px_i * py_i <= 1 or n_i <= 0:
+            return memory.Term(source="ROCM single-rank solve_lu: no distributed panel workspace")
+        panel_w = min(128, n_i)
+        # native2d panel copies across row/col communicators: 16 * w * n * (2/px + 2/py) per rank.
+        spread = 16.0 * float(panel_w) * float(n_i) * float(2 * py_i + 2 * px_i)
+        return memory.Term(
+            spread=spread,
+            source="ROCM native2d solve_lu panel workspace",
+        )
+    if plat_u != "CUDA":
+        return memory.Term(source=f"{plat_u} solve_lu: workspace inside the program")
     from ffi import _services
     _services.ensure_on_path()
     from distrib_la import lu_workspace_model
@@ -3912,7 +3925,8 @@ def dyson_contexts(platform="CUDA"):
     """The provider contexts the distributed W Dyson prices outside the pool: on CUDA both
     cuSOLVERMp grids a GW process holds (``distrib_la.provider_contexts``), else the leg's."""
     from lxkit import memory
-    return memory.contexts(layouts=2 if platform == "CUDA" else 1)
+    plat_u = str(platform or "CUDA").strip().upper()
+    return memory.contexts(layouts=2 if plat_u == "CUDA" else 1)
 
 
 def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
@@ -3954,7 +3968,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
     budget = device_budget_bytes()
     if ranks <= 1:
         return ("distributed", None, None) if dyson == "distributed" else ("local", None, None)
-    platform = mesh_platform(mesh_xy)
+    platform = str(mesh_platform(mesh_xy) or "CUDA").strip().upper()
     contexts = dyson_contexts(platform)
     # memory.resolve(..., linalg="distributed") holds second_context outside room(),
     # not inside budget; account for it against budget when contexts(layouts=2) withheld 0.
