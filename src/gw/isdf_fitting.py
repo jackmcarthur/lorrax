@@ -682,10 +682,16 @@ def _fit_mubatch(
     rows = None
     _h2d_summary = None
     _loop_failed = False
+    _st0_rank_local_lookahead = (
+        len(stores) == 1
+        and bool(getattr(stores[0], "_is_rank_local_disk", False))
+        and float(resolved_plan.hwm_bytes) <= float(resolved_plan.budget_bytes)
+    )
     _single_async = (
         len(stores) == 1
         and getattr(stores[0], "placement", "") == "disk"
         and bool(getattr(stores[0], "async_write_enabled", False))
+        and (not _st0_rank_local_lookahead)
     )
     try:
         with timing.section("zeta_fit.mubatch.loop"):
@@ -696,11 +702,15 @@ def _fit_mubatch(
                     rows = launch(beta)
                     if beta == 0:
                         _overlap_post_mubatch_compiles()
+                    if getattr(st0, "_uses_rank_local_slots", False):
+                        rows = (st0.prepare_rows(rows[0], consume=True),)
                     if use_host_psi:
                         jax.block_until_ready(rows)
-                    with timing.section("zeta_fit.mubatch.zstore_write"):
-                        st0.write_batch(beta, rows[0], consume_rows=True)
+                    r0 = rows[0]
                     rows = None
+                    with timing.section("zeta_fit.mubatch.zstore_write"):
+                        st0.write_batch(beta, r0, consume_rows=True)
+                    r0 = None
                     t_batch += time.perf_counter() - t0
                     n_run += 1
                     progress.step()
@@ -2076,11 +2086,17 @@ class _Tier3ChannelRunner:
         pending = None
         rows = None
         _pass_failed = False
+        _st0_rank_local_lookahead = (
+            len(self._store_list) == 1
+            and bool(getattr(self._store_list[0], "_is_rank_local_disk", False))
+            and float(self.resolved_plan.hwm_bytes) <= float(self.resolved_plan.budget_bytes)
+        )
         _single_async_pass = (
             len(self._store_list) == 1
             and (not accumulate)
             and getattr(self._store_list[0], "placement", "") == "disk"
             and bool(getattr(self._store_list[0], "async_write_enabled", False))
+            and (not _st0_rank_local_lookahead)
         )
         try:
             with timing.section("zeta_fit.tier3.pass"):
@@ -2138,11 +2154,15 @@ class _Tier3ChannelRunner:
                     st0 = self._store_list[0]
                     for beta in range(n_batch):
                         rows = launch(beta)
+                        if getattr(st0, "_uses_rank_local_slots", False):
+                            rows = (st0.prepare_rows(rows[0], consume=True),)
                         if self.is_host_passes:
                             jax.block_until_ready(rows)
-                        with timing.section("zeta_fit.mubatch.zstore_write"):
-                            st0.write_batch(beta, rows[0], accumulate=False, consume_rows=True)
+                        r0 = rows[0]
                         rows = None
+                        with timing.section("zeta_fit.mubatch.zstore_write"):
+                            st0.write_batch(beta, r0, accumulate=False, consume_rows=True)
+                        r0 = None
                         _pass_prog.step()
                     with timing.section("zeta_fit.mubatch.zstore_write"):
                         st0.sync()
@@ -2154,18 +2174,51 @@ class _Tier3ChannelRunner:
                 ):
                     st0 = self._store_list[0]
                     with st0.batch_prefetch_session() as _batch_pf_active:
-                        if _batch_pf_active:
+                        if _batch_pf_active and _st0_rank_local_lookahead:
+                            # 1-batch GPU/I/O overlap: planes_ex(beta+1) runs on GPU while
+                            # write_batch(beta, accumulate=True) runs strip-pipelined D2H + POSIX RMW!
+                            def _launch_p2_tiled(beta_i: int):
+                                out = launch(beta_i)
+                                return (st0.prepare_rows(out[0], consume=True),)
+
+                            if n_batch > 0:
+                                st0.prefetch_batch(0)
+                                pending = _launch_p2_tiled(0)
+                            for beta in range(n_batch):
+                                rows = pending
+                                if self.is_host_passes:
+                                    jax.block_until_ready(rows)
+                                if beta + 1 < n_batch:
+                                    st0.prefetch_batch(beta + 1)
+                                    pending = _launch_p2_tiled(beta + 1)
+                                else:
+                                    pending = None
+                                r0 = rows[0]
+                                rows = None
+                                with timing.section("zeta_fit.mubatch.zstore_write"):
+                                    st0.write_batch(
+                                        beta, r0, accumulate=True, consume_rows=True,
+                                    )
+                                r0 = None
+                                _pass_prog.step()
+                            with timing.section("zeta_fit.mubatch.zstore_write"):
+                                st0.sync()
+                        elif _batch_pf_active:
                             if n_batch > 0:
                                 st0.prefetch_batch(0)
                             for beta in range(n_batch):
                                 rows = launch(beta)
+                                if getattr(st0, "_uses_rank_local_slots", False):
+                                    rows = (st0.prepare_rows(rows[0], consume=True),)
                                 if self.is_host_passes:
                                     jax.block_until_ready(rows)
+                                r0 = rows[0]
+                                rows = None
                                 with timing.section("zeta_fit.mubatch.zstore_write"):
                                     st0.write_batch(
-                                        beta, rows[0], accumulate=True, consume_rows=True,
+                                        beta, r0, accumulate=True, consume_rows=True,
                                     )
-                                rows = None
+                                r0 = None
                                 if beta + 1 < n_batch:
                                     st0.prefetch_batch(beta + 1)
                                 _pass_prog.step()

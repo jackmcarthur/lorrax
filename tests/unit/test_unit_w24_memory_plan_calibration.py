@@ -279,7 +279,7 @@ def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
         assert p_res.source == "resident"
         assert p_res.b_host_staged is False
         assert p_res.b_host_bytes == 0.0
-        assert p_res.g_tile == 1968  # exact legacy g_tile
+        assert p_res.g_tile == 6336  # face-layout g_tile priced at Q=5 (not Q_pad=16)
         assert "C factor" in p_res.breakdown
 
     # 2. n4_tight (tight budget where vq_will_1q triggers): promotes cleanly to b_host_staged=True
@@ -294,7 +294,7 @@ def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
     assert p_tight.b_host_staged is True
     assert p_tight.b_host_bytes > 10e9
     assert "C factor" not in p_tight.breakdown
-    assert p_tight.g_tile > 1968  # 1-q g_tile widens dramatically over legacy!
+    assert p_tight.g_tile > 3248  # 1-q g_tile widens over multi-q face cap at 22 GB!
 
     # 3. 8x8 73k (20k bands, P=16, 63.4 GB): B_host frees 26.8 GB HBM so ψ(G) promotes
     #    from Tier-2 'host' to Tier-1 'resident', 1-q g_tile widens ~5x (1216 -> 6064),
@@ -399,7 +399,7 @@ def test_w24h_audit_ha_t3_bhost_will1q_rect_mesh_and_host_peak():
         force_source="resident",
     )
     assert p_force_res.b_host_staged is False
-    assert p_force_res.g_tile == 1008  # exact legacy g_tile at budget_gb=22.0 (0.20*22 GB cap)
+    assert p_force_res.g_tile == 3248  # face-layout g_tile at budget_gb=22.0 (Q=5, 0.20*22 GB cap)
 
     p_no_host_room = plan_zeta_route_g(
         meta=meta_45k, mesh_xy=mesh_sq, n_q_selected=5, ngkmax=151000,
@@ -408,7 +408,7 @@ def test_w24h_audit_ha_t3_bhost_will1q_rect_mesh_and_host_peak():
         factor_on_face=True, host_budget_bytes=1.0e9, backend="CUDA",
     )
     assert p_no_host_room.b_host_staged is False
-    assert p_no_host_room.g_tile == 1008
+    assert p_no_host_room.g_tile == 3248
 
     # LOW-3: rectangular (2, 8) mesh uses px=2 instead of isqrt(16)=4 for 1-q g_tile & vq_1q_route.
     p_sq = plan_zeta_route_g(

@@ -116,6 +116,7 @@ def _make_disk_zstore(
         packed_from_slot=packed_from_slot,
         n_batch=n_batch,
         async_write=False,
+        disk_backend="phdf5",
     )
     st._read_layout = read_layout
     rng = np.random.default_rng(seed)
@@ -268,6 +269,7 @@ def _make_zetag_from_disk(
         scratch_path=str(tmp_path / name),
         n_batch=n_batch,
         async_write=False,
+        disk_backend="phdf5",
     )
     rng = np.random.default_rng(seed)
     # Build complex Z_full (Q, mu_pad, g_carrier) with exact zeros on inactive pad slots

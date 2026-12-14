@@ -1649,13 +1649,13 @@ def load_parent_psi_G(
                 on_g_chunk_observe(lo, wc, g_chunk)
             with timing.section("psi_G_store.gslot.keep"):
                 if on_g_chunk is not None:
-                    if with_faces:
-                        jax.block_until_ready(accs)
                     g_box = [g_chunk]
                     del g_chunk
                     on_g_chunk(lo, wc, g_box)
                     g_box.clear()
                     g_chunk = None
+                    if with_faces:
+                        pending = accs
                 elif placement != "none" and n_copy > 0:
                     if placement == "device":
                         if single_chunk_keep:

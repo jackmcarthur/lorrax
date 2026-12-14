@@ -556,10 +556,31 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     )
     t1_res = _size_tier('resident', dev_psi_bytes=psi_bytes, nb_stage0=nb, base_total=base_with_b)
     t1_res_fits = bool(t1_res['fits'] and (t1_res['need_min'] <= 0.85 * target))
+    from common.collectives import should_use_disk_q_spill
+    _b_disk_stage = _c128(1, mu, mu, shard=P_) + 0.5e9
+    b_can_disk_spill = bool(
+        (not is_cpu) and factor_on_face and n_v == 1 and Q > 1
+        and (_b_disk_stage <= _HOST_BUDGET_FRACTION * raw_host_budget)
+        and should_use_disk_q_spill(
+            qm_bytes=c_fac_bytes,
+            host_budget_bytes=raw_host_budget,
+            is_cpu=is_cpu,
+        )
+    )
+    b_eff_host_bytes = (
+        min(float(c_fac_bytes), _b_disk_stage) if b_can_disk_spill else float(c_fac_bytes)
+    )
     can_spill_b = bool(
         (not is_cpu) and factor_on_face and n_v == 1 and Q > 1
-        and (c_fac_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget)
+        and (b_can_disk_spill or (c_fac_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget))
     )
+    _is_cuda_b = str(backend).strip().lower() in ("cuda", "gpu", "nvidia")
+    _fac_must_vacate_f = bool(
+        factor_on_face and n_v == 1 and Q > 1
+        and (((4.0 if _is_cuda_b else 6.0) * _c128(1, mu, mu, shard=P_)
+              + float(psi_face_bytes)) > float(budget))
+    )
+    _fac_f_host = float(psi_face_bytes) if _fac_must_vacate_f else 0.0
     t1_nob = None
 
     if force_source is None:
@@ -567,7 +588,11 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             selected_source = 'resident'
             b_host_staged = False
         else:
-            if can_spill_b and ((psi_bytes + c_fac_bytes) <= _HOST_TRANSIENT_FRACTION * raw_host_budget):
+            if (
+                can_spill_b
+                and ((psi_bytes + b_eff_host_bytes) <= _HOST_TRANSIENT_FRACTION * raw_host_budget)
+                and ((psi_bytes + b_eff_host_bytes + _fac_f_host) <= raw_host_budget)
+            ):
                 t1_nob = _size_tier('resident', dev_psi_bytes=psi_bytes, nb_stage0=nb,
                                     base_total=base_no_b)
             t1_nob_fits = bool(
@@ -581,7 +606,9 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                 b_host_staged = False
             elif (not is_cpu) and (psi_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget):
                 t2_b_host = bool(
-                    can_spill_b and ((psi_bytes + c_fac_bytes) <= _HOST_BUDGET_FRACTION * raw_host_budget)
+                    can_spill_b
+                    and ((psi_bytes + b_eff_host_bytes) <= _HOST_BUDGET_FRACTION * raw_host_budget)
+                    and ((psi_bytes + b_eff_host_bytes + _fac_f_host) <= raw_host_budget)
                 )
                 if t2_b_host or (not can_spill_b):
                     selected_source = 'host'
@@ -622,12 +649,12 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             can_spill_b and (
                 force_source == 'host_passes'
                 or (force_source == 'host'
-                    and (psi_bytes + c_fac_bytes) <= _HOST_BUDGET_FRACTION * raw_host_budget)
+                    and (psi_bytes + b_eff_host_bytes) <= _HOST_BUDGET_FRACTION * raw_host_budget)
             )
         )
 
     b_host_bytes = (
-        float(c_fac_bytes) if (b_host_staged and selected_source in ('resident', 'host')) else 0.0
+        float(b_eff_host_bytes) if (b_host_staged and selected_source in ('resident', 'host')) else 0.0
     )
     include_c_in_base = not (b_host_staged or selected_source in ('host_passes', 'device_passes'))
     base_sel = base_with_b if include_c_in_base else base_no_b
@@ -653,7 +680,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         n_Gt = math.ceil(N_G / g_max)
         g_tile = math.ceil(math.ceil(N_G / n_Gt) / P_) * P_
     else:
-        per_g = 6.0 * _c128(Q_pad, mu, 1, shard=P_)
+        q_g_eff = Q if factor_on_face else Q_pad
+        per_g = 6.0 * _c128(q_g_eff, mu, 1, shard=P_)
         g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
         g_tile = int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_))
         g_tile = min(g_tile, math.ceil(N_G / P_) * P_)
@@ -669,7 +697,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         psi_host_bytes = float(psi_bytes)
     elif selected_source == 'host_passes':
         prelim = _size_tier('host_passes', dev_psi_bytes=0.0, nb_stage0=nb, base_total=base_no_b)
-        b_t3_reserve = float(c_fac_bytes) if b_host_staged else 0.0
+        b_t3_reserve = float(b_eff_host_bytes) if b_host_staged else 0.0
         prelim_store, prelim_place = zstore_layout(
             Q, prelim['n_batch'] * prelim['b'], n_Gt * g_tile,
             n_vertex=n_v, n_ranks=P_,
@@ -788,7 +816,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     elif selected_source == 'host_passes':
         t3_reserve = max(
             psi_host_bytes + staging_reserve,
-            float(c_fac_bytes) if b_host_staged else 0.0,
+            float(b_eff_host_bytes) if b_host_staged else 0.0,
         )
         eff_host_budget = max(0.0, raw_host_budget - t3_reserve)
     elif selected_source == 'host':

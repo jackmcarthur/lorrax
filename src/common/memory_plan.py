@@ -899,6 +899,14 @@ def _evaluate_gw_stage_model(
                       if z_plan.source == "device_passes" else 0.0)
             )
             z_store_host = float(z_plan.store_bytes) if z_plan.placement == "host" else 0.0
+            z_disk_fit_stage = (
+                min(float(z_plan.store_bytes), 0.80e9)
+                if (not is_cpu and z_plan.placement == "disk") else 0.0
+            )
+            z_disk_vq_stage = (
+                min(float(z_plan.store_bytes), 0.54e9)
+                if (not is_cpu and z_plan.placement == "disk") else 0.0
+            )
             cpu_zstore = z_store_host if is_cpu else 0.0
             mb_min_base = float(z_plan.min_config_bytes)
             mb_base = mb_min_base if for_min_p else float(z_plan.hwm_bytes)
@@ -907,6 +915,7 @@ def _evaluate_gw_stage_model(
             b_host_b = float(getattr(z_plan, "b_host_bytes", 0.0))
             z_stage_host = (
                 z_store_host
+                + z_disk_fit_stage
                 + float(getattr(z_plan, "psi_host_bytes", 0.0))
                 + b_host_b
             )
@@ -929,6 +938,8 @@ def _evaluate_gw_stage_model(
             z_plan = None
             psi_dev = PsiG
             z_store_host = 0.0
+            z_disk_fit_stage = 0.0
+            z_disk_vq_stage = 0.0
             cpu_zstore = 0.0
             mb_min_base = PsiG + F + 2.0 * tile
             mubatch_b = mb_min_base
@@ -1055,7 +1066,8 @@ def _evaluate_gw_stage_model(
         )
         vq_b = vq_base + bisp_extra_v
         vq_op_host = c_q_host_live if c_q_disk_spill else QM
-        vq_host_live = (vq_op_host + z_store_host) if vq_1q_host else z_store_host
+        z_vq_host = z_store_host + z_disk_vq_stage
+        vq_host_live = (vq_op_host + z_vq_host) if vq_1q_host else z_vq_host
         vq_vacate_f = (
             (not bispinor)
             and should_vacate_psi_faces_for_class2(

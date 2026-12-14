@@ -701,7 +701,7 @@ def test_w28_audit_p0_1_p2_3_zstore_ffi_main_thread_and_large_batch_sync(monkeyp
     store_ffi = ZStore(
         mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
         placement="disk", scratch_path=str(tmp_path / "ffi_async.h5"),
-        async_write=True,
+        async_write=True, disk_backend="phdf5",
     )
     try:
         store_ffi._io.close()
@@ -740,7 +740,7 @@ def test_w28_audit_p0_1_p2_3_zstore_ffi_main_thread_and_large_batch_sync(monkeyp
     store_sync = ZStore(
         mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
         placement="disk", scratch_path=str(tmp_path / "ffi_sync.h5"),
-        async_write=False,
+        async_write=False, disk_backend="phdf5",
     )
     try:
         store_sync._io.close()

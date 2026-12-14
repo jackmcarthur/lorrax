@@ -1111,6 +1111,58 @@ def _parallel_copy_2d(
         raise
 
 
+def _parallel_add_2d(
+    dst,
+    src,
+    *,
+    min_bytes: int = 32 * 1024 * 1024,
+    max_workers: int | None = None,
+) -> None:
+    """Multi-threaded GIL-free in-place ``dst += src`` for large host arrays.
+
+    Splits contiguous leading-axis row blocks across ``_get_host_copy_pool``
+    threads when ``dst.nbytes >= min_bytes`` (default 32 MiB) and ``nrows >= 4``,
+    falling back to direct ``dst += src`` otherwise.
+    """
+    import numpy as np
+
+    if dst.size == 0 or src.size == 0:
+        return
+    if dst.shape != src.shape:
+        raise ValueError(
+            f"_parallel_add_2d shape mismatch: {dst.shape} != {src.shape}"
+        )
+    nbytes = int(dst.nbytes)
+    workers = _host_copy_workers(max_workers)
+    nrows = int(dst.shape[0]) if dst.ndim >= 1 else 0
+    if workers <= 1 or nbytes < int(min_bytes) or nrows < 4:
+        dst += src
+        return
+
+    n_tasks = min(workers, nrows)
+    edges = np.linspace(0, nrows, n_tasks + 1, dtype=np.int64)
+    tasks: list[tuple[Any, Any]] = []
+    for i in range(n_tasks):
+        r0, r1 = int(edges[i]), int(edges[i + 1])
+        if r1 > r0:
+            tasks.append((dst[r0:r1], src[r0:r1]))
+    if len(tasks) <= 1:
+        dst += src
+        return
+
+    def _add_chunk(d_view, s_view) -> None:
+        np.add(d_view, s_view, out=d_view)
+
+    pool = _get_host_copy_pool(min(workers, len(tasks)))
+    futs = [pool.submit(_add_chunk, d_v, s_v) for d_v, s_v in tasks]
+    try:
+        for f in futs:
+            f.result()
+    except BaseException:
+        concurrent.futures.wait(futs)
+        raise
+
+
 def _choose_strip_axis(
     local_shape: tuple[int, ...],
     itemsize: int,

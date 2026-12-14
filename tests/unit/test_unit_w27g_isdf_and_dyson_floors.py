@@ -463,7 +463,7 @@ def test_zstore_disk_passes_exact_expected_bytes_to_slab_io(tmp_path, monkeypatc
 
     st = ZStore(
         mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
-        placement="disk", scratch_path=str(scratch),
+        placement="disk", disk_backend="phdf5", scratch_path=str(scratch),
     )
     try:
         want_bytes = st.n_Gt * st.Q * st.n_batch * st.b * st.g_tile * 16

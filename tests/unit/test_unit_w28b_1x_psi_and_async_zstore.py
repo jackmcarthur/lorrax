@@ -818,6 +818,8 @@ def test_w28b_4_zstore_bounded_async_write_parity_and_safety(tmp_path, mesh_shap
             s_err._commit_serial_disk_shard = _boom
             if hasattr(s_err, "_io") and s_err._io is not None:
                 s_err._io.write_slab = _boom
+            if getattr(s_err, "_zspill", None) is not None:
+                s_err._zspill.put_batch_strip_async = _boom
 
         raised = False
         try:
