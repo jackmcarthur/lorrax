@@ -149,6 +149,8 @@ struct Image {
     Function fn = nullptr;
     std::vector<Function> fns;                                   // p.entries, in order
     double ms = 0.0;
+    double lock_wait_ms = 0.0;                                   // time waiting on peer rank .lock
+    double disk_load_ms = 0.0;                                   // actual disk read + module load time
     bool from_disk = false, stored = false, rebuilt_bad = false;
 };
 

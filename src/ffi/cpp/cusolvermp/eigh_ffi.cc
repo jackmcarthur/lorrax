@@ -168,14 +168,18 @@ static ffi::Error EighDispatch(
 }
 
 // Batched row-major eigh with async device infos[nq] and zero cudaStreamSynchronize:
-// per-q tile transpose into one reusable scratch tile leaves A read-only, while per-q
-// aligned host-workspace slices eliminate async D&C host-buffer races across q.
+// when d_A_out is provided (donated/aliased A on a square grid), each (llda x llda)
+// tile transposes in-place with zero d_A_col scratch (-1M GPU HBM) while keeping
+// d_A != d_Q (required by cusolverMpSyevd), and optional transpose_q transposes Q
+// back in-place after Syevd.  When d_A_out is null, a reusable scratch tile leaves
+// A read-only.  Per-q aligned host-workspace slices prevent async host races across q.
 template <typename T>
 static ffi::Error BatchedEighImpl(
     int64_t nq, int64_t n, int64_t mb, int64_t nb, bool compute_evecs,
     cudaStream_t xla_stream, ffi::ScratchAllocator& scratch,
     LorraxCusolverMpCtx* ctx,
-    const T* d_A, mp::RealOf_t<T>* d_W, T* d_Q, int* d_infos_out)
+    const T* d_A, mp::RealOf_t<T>* d_W, T* d_Q, int* d_infos_out,
+    T* d_A_out = nullptr, bool transpose_q = false)
 {
     if (nq < 0 || n <= 0)
         return ffi::Error(ffi::ErrorCode::kInvalidArgument,
@@ -189,9 +193,18 @@ static ffi::Error BatchedEighImpl(
                           "batched_eigh: mb == nb must divide n / p");
     if (nq == 0) return ffi::Error::Success();
 
+    const bool inplace_a = (d_A_out != nullptr);
+    if (inplace_a && static_cast<const void*>(d_A_out) == static_cast<const void*>(d_Q))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_eigh_donated: A_out and Q_out must be distinct buffers");
+
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
-    FFI_RETURN_IF_ERROR(ensure_local_blas(ctx));
+    const bool needs_local_blas =
+        !inplace_a || (static_cast<const void*>(d_A_out) != static_cast<const void*>(d_A));
+    if (needs_local_blas) {
+        FFI_RETURN_IF_ERROR(ensure_local_blas(ctx));
+    }
 
     const char jobz = compute_evecs ? 'V' : 'N';
     const MpPlan* plan = nullptr;
@@ -202,13 +215,16 @@ static ffi::Error BatchedEighImpl(
     }
 
     const int64_t tile_elems = llda * llda;
-    const size_t tile_bytes = static_cast<size_t>(tile_elems) * sizeof(T);
+    const size_t tile_bytes = inplace_a ? size_t(0) : (static_cast<size_t>(tile_elems) * sizeof(T));
     const size_t ws_aligned = align256(plan->d_ws);
     void* dev_buf = nullptr;
     FFI_RETURN_IF_ERROR(acquire_device_workspace_locked(
-        ctx, scratch, ws_aligned + tile_bytes, "batched_eigh", &dev_buf));
+        ctx, scratch, ws_aligned + tile_bytes,
+        inplace_a ? "batched_eigh_donated" : "batched_eigh", &dev_buf));
     void* d_workspace = plan->d_ws > 0 ? dev_buf : nullptr;
-    T* d_A_col = reinterpret_cast<T*>(static_cast<char*>(dev_buf) + ws_aligned);
+    T* d_A_col = tile_bytes > 0
+        ? reinterpret_cast<T*>(static_cast<char*>(dev_buf) + ws_aligned)
+        : nullptr;
 
     const size_t h_ws_stride = align64(plan->h_ws);
     FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
@@ -225,19 +241,32 @@ static ffi::Error BatchedEighImpl(
     } h_ws_guard{ctx, false};
 
     for (int64_t q = 0; q < nq; ++q) {
-        FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, llda, llda, d_A + q * tile_elems, d_A_col));
+        T* A_q = inplace_a ? (d_A_out + q * tile_elems) : d_A_col;
+        T* Q_q = d_Q + q * tile_elems;
+        if (inplace_a) {
+            if (static_cast<const void*>(d_A_out) == static_cast<const void*>(d_A)) {
+                FFI_RETURN_IF_ERROR(transpose_tile_inplace<T>(ctx, llda, A_q));
+            } else {
+                FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, llda, llda, d_A + q * tile_elems, A_q));
+            }
+        } else {
+            FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, llda, llda, d_A + q * tile_elems, d_A_col));
+        }
         void* h_ws_q = plan->h_ws > 0
             ? (static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_ws_stride)
             : nullptr;
         if (plan->h_ws > 0) h_ws_guard.active = true;
         const cusolverStatus_t mp_st = mp::Syevd<T>(
             ctx->handle, jobz, CUBLAS_FILL_MODE_LOWER, n,
-            d_A_col, 1, 1, plan->desc[0], d_W + q * n, d_Q + q * tile_elems, 1, 1, plan->desc[1],
+            A_q, 1, 1, plan->desc[0], d_W + q * n, Q_q, 1, 1, plan->desc[1],
             d_workspace, plan->d_ws, h_ws_q, plan->h_ws, d_infos_out + q);
         if (mp_st != CUSOLVER_STATUS_SUCCESS) {
             std::ostringstream os;
             os << "cusolverMpSyevd (q=" << q << ") failed: status=" << int(mp_st);
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
+        }
+        if (transpose_q) {
+            FFI_RETURN_IF_ERROR(transpose_tile_inplace<T>(ctx, llda, Q_q));
         }
     }
     if (h_ws_guard.active) {
@@ -287,6 +316,52 @@ static ffi::Error BatchedEighDispatch(
     });
 }
 
+static ffi::Error BatchedEighDonatedDispatch(
+    cudaStream_t stream, ffi::ScratchAllocator scratch,
+    ffi::AnyBuffer A,
+    ffi::Result<ffi::AnyBuffer> W_out,
+    ffi::Result<ffi::AnyBuffer> Q_out,
+    ffi::Result<ffi::AnyBuffer> infos_out,
+    ffi::Result<ffi::AnyBuffer> A_out,
+    int64_t nq, int64_t n, int64_t mb, int64_t nb, int64_t ctx_key,
+    bool compute_evecs, bool transpose_q)
+{
+    LorraxCusolverMpCtx* ctx = nullptr;
+    FFI_RETURN_IF_ERROR(resolve_ctx(ctx_key, "batched_eigh_donated", &ctx));
+    const auto dtype = A.element_type();
+    if (A_out->element_type() != dtype || A_out->size_bytes() != A.size_bytes())
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_eigh_donated: A_out must match A dtype and size");
+    if (Q_out->element_type() != dtype || Q_out->size_bytes() != A.size_bytes())
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_eigh_donated: output Q and input A must have matching dtype and size");
+    if (W_out->element_type() != ffi::DataType::F64)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_eigh_donated: eigenvalue output W must be F64");
+    if (infos_out->element_type() != ffi::DataType::S32)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_eigh_donated: infos output must be S32");
+    if (nq < 0 || n <= 0 || ctx->p <= 0 || ctx->p != ctx->q || n % ctx->p != 0)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_eigh_donated: invalid batch/matrix geometry for square grid");
+    const size_t llda = static_cast<size_t>(n / ctx->p);
+    if (A.element_count() != static_cast<size_t>(nq) * llda * llda ||
+        W_out->element_count() != static_cast<size_t>(nq) * static_cast<size_t>(n) ||
+        infos_out->element_count() != static_cast<size_t>(nq))
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_eigh_donated: operand/result buffer extents do not match (nq, n, llda)");
+    return dispatch_f64_c128(dtype, "batched_eigh_donated", [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        return BatchedEighImpl<T>(nq, n, mb, nb, compute_evecs, stream, scratch, ctx,
+                                  static_cast<const T*>(A.untyped_data()),
+                                  static_cast<double*>(W_out->untyped_data()),
+                                  static_cast<T*>(Q_out->untyped_data()),
+                                  static_cast<int*>(infos_out->untyped_data()),
+                                  static_cast<T*>(A_out->untyped_data()),
+                                  transpose_q);
+    });
+}
+
 }  // namespace lorrax_ffi::cusolvermp
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
@@ -313,6 +388,21 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Attr<int64_t>("nq").Attr<int64_t>("n")
         .Attr<int64_t>("mb").Attr<int64_t>("nb")
         .Attr<int64_t>("ctx_key").Attr<bool>("compute_evecs"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    CusolverMpBatchedEighDonatedFfi, lorrax_ffi::cusolvermp::BatchedEighDonatedDispatch,
+    xla::ffi::Ffi::Bind()
+        .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<xla::ffi::ScratchAllocator>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Ret<xla::ffi::AnyBuffer>()
+        .Ret<xla::ffi::AnyBuffer>()
+        .Ret<xla::ffi::AnyBuffer>()
+        .Ret<xla::ffi::AnyBuffer>()
+        .Attr<int64_t>("nq").Attr<int64_t>("n")
+        .Attr<int64_t>("mb").Attr<int64_t>("nb")
+        .Attr<int64_t>("ctx_key").Attr<bool>("compute_evecs")
+        .Attr<bool>("transpose_q"));
 
 extern "C" int lrx_eigh_workspace_bytes_block(
     int64_t ctx_handle, int64_t n, int64_t mb, int complex128,

@@ -55,6 +55,7 @@ using lorrax_ffi::cusolvermp::register_ctx_cleanup_hook;
 using lorrax_ffi::cusolvermp::resolve_ctx;
 using lorrax_ffi::cusolvermp::select_rhs_chunk;
 using lorrax_ffi::cusolvermp::transpose_tile;
+using lorrax_ffi::cusolvermp::transpose_tile_inplace;
 
 static std::mutex room_mu;
 static std::map<std::pair<int64_t, int64_t>, uint64_t> posted_rooms;
@@ -188,6 +189,23 @@ static ffi::Error BatchedSolveLuImpl(
     const int64_t B_slice = lld_A * B_local_cols;
     const int64_t ipiv_slice = lld_A + mb_a;
 
+    const bool a_square = (lld_A == A_local_cols);
+    const bool b_square = (lld_A == B_local_cols);
+    const bool inplace_a = row_major && (d_A_factored_out != nullptr) && a_square;
+    const bool inplace_b = row_major && b_square;
+
+    if (inplace_a &&
+        (static_cast<const void*>(d_A_factored_out) == static_cast<const void*>(d_X_out) ||
+         static_cast<const void*>(d_A_factored_out) == static_cast<const void*>(d_B_in))) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_solve_lu_rm_donated: A and B/X must be distinct buffers");
+    }
+    if (inplace_b &&
+        static_cast<const void*>(d_X_out) == static_cast<const void*>(d_A_in)) {
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_solve_lu_rm: X_out and A_in must be distinct buffers");
+    }
+
     if (!row_major) {
         if (d_A_factored_out != d_A_in) {
             LORRAX_GPU_CHECK(cudaMemcpyAsync(d_A_factored_out, d_A_in, nq * A_slice * sizeof(T),
@@ -198,11 +216,17 @@ static ffi::Error BatchedSolveLuImpl(
                                              cudaMemcpyDeviceToDevice, ctx->stream));
         }
     } else if (nq > 0) {
-        FFI_RETURN_IF_ERROR(ensure_local_blas(ctx));
+        const bool needs_out_of_place_a =
+            !inplace_a || (static_cast<const void*>(d_A_factored_out) != static_cast<const void*>(d_A_in));
+        const bool needs_out_of_place_b =
+            !inplace_b || (static_cast<const void*>(d_X_out) != static_cast<const void*>(d_B_in));
+        if (needs_out_of_place_a || needs_out_of_place_b) {
+            FFI_RETURN_IF_ERROR(ensure_local_blas(ctx));
+        }
     }
 
     int64_t* piv_tok = reinterpret_cast<int64_t*>(ctx->d_info);
-    T* d_A_tok = row_major ? const_cast<T*>(d_A_in) : d_A_factored_out;
+    T* d_A_tok = (row_major && !inplace_a) ? const_cast<T*>(d_A_in) : d_A_factored_out;
     LuPlan* plan = nullptr;
     const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b);
     uint64_t cap = 0;
@@ -223,19 +247,23 @@ static ffi::Error BatchedSolveLuImpl(
     const int64_t chunk_cols = kc * nb_b;
     const int64_t n_full = blk / kc;
     const int64_t n_chunks = n_full + (rem_k > 0 ? 1 : 0);
-    debug_lu_layout(row_major ? "solve_lu_rm" : "solve_lu", n, nrhs, mb_a, nb_a, mb_b, nb_b,
+    const char* dbg_kind = !row_major ? "solve_lu"
+                         : (inplace_a ? "solve_lu_rm_donated" : "solve_lu_rm");
+    debug_lu_layout(dbg_kind, n, nrhs, mb_a, nb_a, mb_b, nb_b,
                     n_chunks, chunk_cols, double(d_ws_f), double(d_ws_s));
 
     // Separate non-overlapping getrf and getrs device/host workspaces (sharing
     // one buffer gave wrong answers on 2D grids).  ipiv is internal and reused
-    // serially across q (1 * ipiv_slice instead of nq * ipiv_slice); row_major
-    // reuses ONE (lld_A x A_local_cols) + ONE (lld_A x B_local_cols) col-major
-    // tile per q instead of materializing full-batch A_T / B_T copies in XLA.
+    // serially across q (1 * ipiv_slice instead of nq * ipiv_slice).  For square
+    // local tiles in row_major mode, donated A and/or B/X transpose in-place with
+    // zero tile scratch (-1M each); non-square tiles fall back to d_A_col/d_B_col.
     const int64_t n_slots = nq * (1 + n_chunks);
     const size_t ipiv_bytes = nq > 0 ? static_cast<size_t>(ipiv_slice) * sizeof(int64_t) : 0;
     const size_t info_bytes = n_slots > 0 ? static_cast<size_t>(2 * n_slots) * sizeof(int) : 0;
-    const size_t tile_a_bytes = (row_major && nq > 0) ? static_cast<size_t>(A_slice) * sizeof(T) : 0;
-    const size_t tile_b_bytes = (row_major && nq > 0) ? static_cast<size_t>(B_slice) * sizeof(T) : 0;
+    const size_t tile_a_bytes =
+        (row_major && !inplace_a && nq > 0) ? static_cast<size_t>(A_slice) * sizeof(T) : 0;
+    const size_t tile_b_bytes =
+        (row_major && !inplace_b && nq > 0) ? static_cast<size_t>(B_slice) * sizeof(T) : 0;
     const size_t ipiv_aligned = align256(ipiv_bytes);
     const size_t info_aligned = align256(info_bytes);
     const size_t wsf_aligned = align256(d_ws_f);
@@ -273,11 +301,27 @@ static ffi::Error BatchedSolveLuImpl(
     for (int64_t q = 0; q < nq; ++q) {
         if (q > 0 && ipiv_bytes > 0)
             LORRAX_GPU_CHECK(cudaMemsetAsync(d_ipiv, 0, ipiv_bytes, ctx->stream));
-        T* A_q = row_major ? d_A_col : (d_A_factored_out + q * A_slice);
-        T* X_q = row_major ? d_B_col : (d_X_out + q * B_slice);
+        T* A_q = (row_major && !inplace_a) ? d_A_col : (d_A_factored_out + q * A_slice);
+        T* X_q = (row_major && !inplace_b) ? d_B_col : (d_X_out + q * B_slice);
         if (row_major) {
-            FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, A_local_cols, d_A_in + q * A_slice, d_A_col));
-            FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, B_local_cols, d_B_in + q * B_slice, d_B_col));
+            if (inplace_a) {
+                if (static_cast<const void*>(d_A_factored_out) == static_cast<const void*>(d_A_in)) {
+                    FFI_RETURN_IF_ERROR(transpose_tile_inplace<T>(ctx, lld_A, A_q));
+                } else {
+                    FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, A_local_cols, d_A_in + q * A_slice, A_q));
+                }
+            } else {
+                FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, A_local_cols, d_A_in + q * A_slice, d_A_col));
+            }
+            if (inplace_b) {
+                if (static_cast<const void*>(d_X_out) == static_cast<const void*>(d_B_in)) {
+                    FFI_RETURN_IF_ERROR(transpose_tile_inplace<T>(ctx, lld_A, X_q));
+                } else {
+                    FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, B_local_cols, d_B_in + q * B_slice, X_q));
+                }
+            } else {
+                FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, B_local_cols, d_B_in + q * B_slice, d_B_col));
+            }
         }
         char* h_q_base = static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_per_q;
         void* h_ws_f_buf = h_ws_f > 0 ? h_q_base : nullptr;
@@ -310,7 +354,11 @@ static ffi::Error BatchedSolveLuImpl(
             }
         }
         if (row_major) {
-            FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, B_local_cols, lld_A, d_B_col, d_X_out + q * B_slice));
+            if (inplace_b) {
+                FFI_RETURN_IF_ERROR(transpose_tile_inplace<T>(ctx, lld_A, X_q));
+            } else {
+                FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, B_local_cols, lld_A, d_B_col, d_X_out + q * B_slice));
+            }
         }
     }
 
@@ -598,6 +646,32 @@ static ffi::Error BatchedSolveLuRowMajorDispatch(
     });
 }
 
+static ffi::Error BatchedSolveLuRowMajorDonatedDispatch(
+    cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer A, ffi::AnyBuffer B,
+    ffi::Result<ffi::AnyBuffer> X_out, ffi::Result<ffi::AnyBuffer> A_out,
+    int64_t nq, int64_t n, int64_t nrhs, int64_t mb_a, int64_t nb_a,
+    int64_t mb_b, int64_t nb_b, int64_t ctx_key)
+{
+    LorraxCusolverMpCtx* ctx = nullptr;
+    FFI_RETURN_IF_ERROR(resolve_ctx(ctx_key, "batched_solve_lu_rm_donated", &ctx));
+    const auto dtype = A.element_type();
+    if (B.element_type() != dtype || X_out->element_type() != dtype || A_out->element_type() != dtype)
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_solve_lu_rm_donated: A, B, X_out, A_out must share dtype");
+    if (A_out->size_bytes() != A.size_bytes())
+        return ffi::Error(ffi::ErrorCode::kInvalidArgument,
+                          "batched_solve_lu_rm_donated: A_out must match A size");
+    return dispatch_f64_c128(dtype, "batched_solve_lu_rm_donated", [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        return BatchedSolveLuImpl<T>(nq, n, nrhs, mb_a, nb_a, mb_b, nb_b, stream, scratch, ctx,
+                                     static_cast<const T*>(A.untyped_data()),
+                                     static_cast<const T*>(B.untyped_data()),
+                                     static_cast<T*>(A_out->untyped_data()),
+                                     static_cast<T*>(X_out->untyped_data()),
+                                     /*row_major=*/true);
+    });
+}
+
 template <typename T>
 static int lu_workspace(LorraxCusolverMpCtx* ctx, int64_t n, int64_t nrhs, int64_t mb_a,
                         int64_t nb_a, int64_t mb_b, int64_t nb_b,
@@ -694,6 +768,21 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
         .Ctx<xla::ffi::ScratchAllocator>()
         .Arg<xla::ffi::AnyBuffer>()
         .Arg<xla::ffi::AnyBuffer>()
+        .Ret<xla::ffi::AnyBuffer>()
+        .Attr<int64_t>("nq").Attr<int64_t>("n").Attr<int64_t>("nrhs")
+        .Attr<int64_t>("mb_a").Attr<int64_t>("nb_a")
+        .Attr<int64_t>("mb_b").Attr<int64_t>("nb_b")
+        .Attr<int64_t>("ctx_key"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    CusolverMpBatchedSolveLuRowMajorDonatedFfi,
+    lorrax_ffi::cusolvermp_batched_solve_lu::BatchedSolveLuRowMajorDonatedDispatch,
+    xla::ffi::Ffi::Bind()
+        .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+        .Ctx<xla::ffi::ScratchAllocator>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Arg<xla::ffi::AnyBuffer>()
+        .Ret<xla::ffi::AnyBuffer>()
         .Ret<xla::ffi::AnyBuffer>()
         .Attr<int64_t>("nq").Attr<int64_t>("n").Attr<int64_t>("nrhs")
         .Attr<int64_t>("mb_a").Attr<int64_t>("nb_a")

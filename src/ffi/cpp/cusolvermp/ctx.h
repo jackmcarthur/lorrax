@@ -23,6 +23,7 @@
 #include "xla/ffi/api/ffi.h"
 
 #include "../common/ctx_registry.h"
+#include "transpose_inplace.h"
 
 namespace lorrax_ffi::cusolvermp {
 
@@ -140,6 +141,22 @@ inline ::xla::ffi::Error transpose_tile(LorraxCusolverMpCtx* ctx, int64_t m, int
         return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal,
                                  "cublasGeam(tile transpose) failed: status=" +
                                  std::to_string(int(st)));
+    }
+    return ::xla::ffi::Error::Success();
+}
+
+// Zero-allocation in-place transpose of a square (n x n) tile on ctx->stream:
+// maps row-major (n x n) <-> col-major (n x n) with zero extra GPU HBM.
+template <typename T>
+inline ::xla::ffi::Error transpose_tile_inplace(LorraxCusolverMpCtx* ctx, int64_t n, T* data)
+{
+    if (n <= 1) return ::xla::ffi::Error::Success();
+    const cudaError_t st = transpose_inplace_square<T>(n, data, ctx->stream);
+    if (st != cudaSuccess) {
+        std::ostringstream os;
+        os << "CUDA error (transpose_inplace_square): " << cudaGetErrorName(st)
+           << " -- " << cudaGetErrorString(st);
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInternal, os.str());
     }
     return ::xla::ffi::Error::Success();
 }

@@ -5,6 +5,7 @@
 // the image test (is_image).  Everything else -- the key rule, the disk format, the compile and
 // load sequence, the messages -- is shared text.
 #include "rtc_build.h"
+#include "mkl_thread_pin.h"
 
 #include <algorithm>
 #include <chrono>
@@ -772,11 +773,21 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
            const std::string& key_hex, Image* out, std::string* where, std::string* err) {
     const DriverApi& api = driver_api();
     if (!api.ok) { *where = "driver-api resolve"; *err = api.err; return false; }
-    const auto t0 = std::chrono::steady_clock::now();
+    using Clock = std::chrono::steady_clock;
+    auto ms_between = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t0 = Clock::now();
     std::vector<char> image;
+    double lock_wait_ms = 0.0;
+    double disk_load_ms = 0.0;
+    bool waited_for_peer = false;
     // A disk image must frame, hash AND be an image; one the module loader then refuses
     // is deleted and rebuilt once below.
     bool from_disk = !cache_path.empty() && disk_load(cache_path, key_hex, &image) && is_image(image);
+    if (from_disk) {
+        disk_load_ms = ms_between(t0, Clock::now());
+    }
     bool stored = false, rebuilt_bad = false;
     if (!from_disk) {
         // Coordinate cold builds across ranks sharing cache_path: one rank claims cache_path.lock
@@ -784,7 +795,8 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
         // wait briefly and load the published cubin instead of running redundant concurrent builds.
         LockFile lf{cache_path + ".lock", false};
         if (!cache_path.empty() && make_dirs(cache_dir)) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+            const auto t_lock0 = Clock::now();
+            const auto deadline = t_lock0 + std::chrono::seconds(120);
             while (!from_disk) {
                 const int fd = open(lf.path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0664);
                 if (fd >= 0) {
@@ -792,13 +804,31 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
                     const std::string tag = host_name() + ":" + std::to_string(getpid()) + "\n";
                     if (write(fd, tag.data(), tag.size()) < 0) {}
                     close(fd);
+                    const auto t_dl = Clock::now();
                     from_disk = disk_load(cache_path, key_hex, &image) && is_image(image);
+                    if (from_disk) {
+                        const auto t_dl_end = Clock::now();
+                        disk_load_ms = ms_between(t_dl, t_dl_end);
+                        if (waited_for_peer) lock_wait_ms = ms_between(t_lock0, t_dl);
+                    }
                     break;
                 }
                 if (errno != EEXIST) break;
-                if (disk_load(cache_path, key_hex, &image) && is_image(image)) { from_disk = true; break; }
+                waited_for_peer = true;
+                const auto t_dl = Clock::now();
+                if (disk_load(cache_path, key_hex, &image) && is_image(image)) {
+                    const auto t_dl_end = Clock::now();
+                    from_disk = true;
+                    disk_load_ms = ms_between(t_dl, t_dl_end);
+                    lock_wait_ms = ms_between(t_lock0, t_dl);
+                    break;
+                }
                 if (lock_is_stale(lf.path)) { unlink(lf.path.c_str()); continue; }
-                if (std::chrono::steady_clock::now() >= deadline) break;
+                const auto now = Clock::now();
+                if (now >= deadline) {
+                    lock_wait_ms = ms_between(t_lock0, now);
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
         }
@@ -807,25 +837,42 @@ bool build(const Program& p, const std::string& cache_dir, const std::string& ca
             if (!cache_path.empty()) stored = disk_store(cache_dir, cache_path, key_hex, image);
         }
     }
+    const auto t_mod0 = Clock::now();
     Module module = nullptr;
     Result cr = api.ModuleLoadData(&module, image.data());
     if (cr != kOk && from_disk) {
         unlink(cache_path.c_str());
-        from_disk = false; rebuilt_bad = true;
+        from_disk = false; rebuilt_bad = true; disk_load_ms = 0.0;
         if (!compile_with_stage(p, &image, where, err)) return false;
         stored = disk_store(cache_dir, cache_path, key_hex, image);
         cr = api.ModuleLoadData(&module, image.data());
     }
-    out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (cr != kOk) { *where = LRX_MODULE_API "ModuleLoadData"; *err = err_string(cr); return false; }
     cr = api.ModuleGetFunction(&out->fn, module, p.kernel);
     out->fns.assign(p.entries.size(), nullptr);
     for (size_t i = 0; i < p.entries.size() && cr == kOk; ++i)
         cr = api.ModuleGetFunction(&out->fns[i], module, p.entries[i]);
     if (cr != kOk) { *where = LRX_MODULE_API "ModuleGetFunction"; *err = err_string(cr); return false; }
+    const auto t_end = Clock::now();
+    const double total_ms = ms_between(t0, t_end);
+    if (from_disk) {
+        disk_load_ms += ms_between(t_mod0, t_end);
+    }
+    out->lock_wait_ms = lock_wait_ms;
+    out->disk_load_ms = disk_load_ms;
+    // Report truthful disk_load_ms (excluding peer .lock wait) on disk hits so callers
+    // never log a misleading "disk-cache hit ... in 15300 ms" after waiting on a peer rank.
+    out->ms = (from_disk && waited_for_peer) ? disk_load_ms : total_ms;
     out->from_disk = from_disk;
     out->stored = stored;
     out->rebuilt_bad = rebuilt_bad;
+    if (waited_for_peer && from_disk && lock_wait_ms >= 1.0 &&
+        (mklpin::announce_here() || mklpin::debug_print_here())) {
+        std::fprintf(stderr,
+            "[rtc_build] %s peer .lock wait %.1f ms, disk load %.1f ms (total %.1f ms, %s)\n",
+            p.kernel ? p.kernel : "kernel", lock_wait_ms, disk_load_ms, total_ms,
+            cache_path.c_str());
+    }
     return true;
 }
 

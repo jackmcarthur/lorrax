@@ -295,6 +295,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
     std::vector<std::string> defs = {
         "--std=c++17", "--device-as-default-execution-space",
         "--gpu-architecture=sm_" + std::to_string(env.cc_major) + std::to_string(env.cc_minor),
+        "-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY",
         "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
         "-DLRX_K=" + std::to_string(K), "-DLRX_THREADS=" + std::to_string(kThreads),
         "-DLRX_MINB=" + std::to_string(minb), "-DLRX_SM=" + std::to_string(env.cc_major * 100 + env.cc_minor * 10),
@@ -311,10 +312,17 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
     Built b;
     b.fn = img.fn; b.smem = b.smem_1v = static_cast<int>(smem); b.minb = minb; b.sms = env.sms;
     if (mklpin::announce_here() || mklpin::debug_print_here()) {
-        std::fprintf(stderr, "[kconv_outer] %s kgrid=(%d,%d,%d) K=%d %s sm_%d%d in %.1f ms (8x8 tile, %d threads, "
+        const char* build_kind = img.from_disk
+            ? (img.lock_wait_ms > 0.0 ? "peer-lock-wait + disk-cache hit" : "disk-cache hit")
+            : "NVRTC built";
+        const std::string wait_note = img.lock_wait_ms > 0.0
+            ? (" [lock_wait=" + std::to_string(static_cast<long long>(img.lock_wait_ms + 0.5)) + " ms]")
+            : std::string();
+        std::fprintf(stderr, "[kconv_outer] %s kgrid=(%d,%d,%d) K=%d %s sm_%d%d in %.1f ms%s (8x8 tile, %d threads, "
                      "%d blocks/SM, smem=%d B, cubin %s)\n",
-                     img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, eff_fma ? "fma" : "dmma",
-                     env.cc_major, env.cc_minor, img.ms, kThreads, minb, b.smem,
+                     build_kind, nkx, nky, nkz, K, eff_fma ? "fma" : "dmma",
+                     env.cc_major, env.cc_minor, img.ms, wait_note.c_str(),
+                     kThreads, minb, b.smem,
                      path.empty() ? "not cached (no cubin_dir)"
                                   : (img.from_disk ? path.c_str() : (img.stored ? "stored" : "store FAILED")));
     }
@@ -1578,6 +1586,7 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     std::vector<std::string> defs = {
         "--std=c++17", "--device-as-default-execution-space",
         "--gpu-architecture=sm_" + std::to_string(env.cc_major) + std::to_string(env.cc_minor),
+        "-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY",
         "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
         "-DLRX_K=" + std::to_string(K), "-DLRX_THREADS=" + std::to_string(threads),
         "-DLRX_MINB=" + std::to_string(minb), "-DLRX_MB=" + std::to_string(mb),
@@ -1601,13 +1610,19 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
     b.minb = minb; b.sms = env.sms; b.l2_bytes = env.l2_bytes; b.threads = threads;
     b.reg_mode = reg_mode; b.bt_reg = bt_reg;
     if (mklpin::announce_here() || mklpin::debug_print_here()) {
+        const char* build_kind = img.from_disk
+            ? (img.lock_wait_ms > 0.0 ? "peer-lock-wait + disk-cache hit" : "disk-cache hit")
+            : "NVRTC built";
+        const std::string wait_note = img.lock_wait_ms > 0.0
+            ? (" [lock_wait=" + std::to_string(static_cast<long long>(img.lock_wait_ms + 0.5)) + " ms]")
+            : std::string();
         std::fprintf(stderr, "[kconv_outer] decode %s kgrid=(%d,%d,%d) K=%d c-blocks=%d conj_r=%d K-sum=%s "
-                     "V=%s/%s mode=%s bt_reg=%d sm_%d%d in %.1f ms (%d threads, %d blocks/SM, smem=%d B of %d, "
+                     "V=%s/%s mode=%s bt_reg=%d sm_%d%d in %.1f ms%s (%d threads, %d blocks/SM, smem=%d B of %d, "
                      "cubin %s)\n",
-                     img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, mb, conj_r,
+                     build_kind, nkx, nky, nkz, K, mb, conj_r,
                      eff_fma ? "fma" : "dmma", vstage == 2 ? "staged2" : (vstage ? "staged" : "L2"), vreal ? "f64" : "c128",
                      reg_mode == 2 ? "reg-shfl" : (reg_mode == 1 ? "reg-1lane" : "smem-fusedx"), bt_reg,
-                     env.cc_major, env.cc_minor, img.ms, threads, minb, b.smem, env.smem_optin,
+                     env.cc_major, env.cc_minor, img.ms, wait_note.c_str(), threads, minb, b.smem, env.smem_optin,
                      path.empty() ? "not cached (no cubin_dir)"
                                   : (img.from_disk ? path.c_str() : (img.stored ? "stored" : "store FAILED")));
     }
