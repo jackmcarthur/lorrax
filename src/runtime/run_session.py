@@ -390,15 +390,18 @@ class RunSession:
             self._timed = True
             self.report.warnings()
             self.report.files(self.file_rows(files))
-        if published and not published_artifacts(
-                published, print_fn=(self.report.legacy_print
-                                     if self.report is not None else print)):
-            raise RuntimeError(
-                "GATE artifacts_unpublished: got: a required artifact is "
-                "missing or left uncommitted (manifest above); want: every "
-                "listed artifact present and committed; why: a run that "
-                "prints the completion line while a published artifact is "
-                "missing or inside its write transaction is not a usable run")
+        if published:
+            from common.collectives import barrier
+            barrier(f"{self.prefix}.pre_publish_check")
+            if not published_artifacts(
+                    published, print_fn=(self.report.legacy_print
+                                         if self.report is not None else print)):
+                raise RuntimeError(
+                    "GATE artifacts_unpublished: got: a required artifact is "
+                    "missing or left uncommitted (manifest above); want: every "
+                    "listed artifact present and committed; why: a run that "
+                    "prints the completion line while a published artifact is "
+                    "missing or inside its write transaction is not a usable run")
         if self.report is not None:
             self.report.finish(wall=wall)
         self._closed = True

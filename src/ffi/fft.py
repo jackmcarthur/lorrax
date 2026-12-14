@@ -278,6 +278,7 @@ def _is_node_local_path(p: str) -> bool:
 
 def stage_nvrtc_headers() -> str:
     """Copy NVRTC's header trees to node-local ``/tmp`` once per node (non-blocking); returns stage path or ""."""
+    import fcntl
     import os
     import threading
     if _NVRTC_STAGE:
@@ -295,9 +296,28 @@ def stage_nvrtc_headers() -> str:
     user = os.environ.get("USER") or str(os.getuid())
     base = f"/tmp/lorrax-{user}/nvrtc-include/{_nvrtc_stage_key(src, cinc)}"
     _NVRTC_STAGE.append(base)
-    if not os.path.exists(os.path.join(base, ".complete")):
-        threading.Thread(target=_copy_nvrtc_headers, args=(src, cinc, base),
-                         name="lorrax-nvrtc-headers", daemon=True).start()
+    if os.path.exists(os.path.join(base, ".complete")):
+        return base
+    try:
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        lock_fd = os.open(base + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            return base                            # another rank on this node holds LOCK_EX
+    except OSError:
+        return base
+    try:
+        threading.Thread(
+            target=_copy_nvrtc_headers, args=(src, cinc, base, lock_fd),
+            name="lorrax-nvrtc-headers", daemon=True,
+        ).start()
+    except Exception:                              # noqa: BLE001
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
     return base
 
 
@@ -368,74 +388,110 @@ def _parallel_copy_tree(pool, roots: list, extra_files: list = ()) -> None:
         pass
 
 
-def _copy_nvrtc_headers(src: str, cinc: str, base: str, ready=None) -> None:
+def _copy_nvrtc_headers(src: str, cinc: str, base: str, lock_fd: int | None = None) -> None:
     import concurrent.futures
     import fcntl
     import os
+    import secrets
     import shutil
-    import socket
+
+    def _atomic_install_dir(src_dir: str, dst_dir: str) -> None:
+        stale_dir = None
+        if os.path.exists(dst_dir):
+            stale_dir = f"{dst_dir}.stale.{os.getpid()}.{secrets.token_hex(4)}"
+            os.rename(dst_dir, stale_dir)
+        os.rename(src_dir, dst_dir)
+        if stale_dir is not None:
+            shutil.rmtree(stale_dir, ignore_errors=True)
+
+    tmp1: str | None = None
+    tmp2: str | None = None
     try:
         os.makedirs(os.path.dirname(base), exist_ok=True)
-        with open(base + ".lock", "a") as lock:
+        if lock_fd is None:
+            lock_fd = os.open(base + ".lock", os.O_CREAT | os.O_RDWR, 0o644)
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if ready is not None:
-                    ready.set()
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                if ready is not None:
-                    ready.set()  # another rank already holds the lock
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            workers = min(8, max(2, os.cpu_count() or 4))
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                if not (os.path.exists(os.path.join(base, ".complete"))
-                        or os.path.exists(os.path.join(base, ".complete_cufftdx"))):
-                    tmp = f"{base}.tmp.{socket.gethostname()}.{os.getpid()}"
-                    shutil.rmtree(tmp, ignore_errors=True)
-                    # Phase 1: cuFFTDx + commonDx + CCCL cuda/nv + top-level CUDA headers (~2-3 s).
-                    skip_dx = ("cublasdx", "cublasdx.hpp", "curanddx", "curanddx.hpp",
-                               "cusolverdx", "cusolverdx.hpp", "nvcompdx", "nvcompdx.hpp")
-                    roots = [(os.path.join(src, "include"), os.path.join(tmp, "nvidia/mathdx/include"), skip_dx)]
-                    cccl_dir = os.path.join(cinc, "cccl")
-                    if os.path.isdir(cccl_dir):
-                        for sub in ("cuda", "nv"):
-                            sp = os.path.join(cccl_dir, sub)
-                            if os.path.isdir(sp):
-                                roots.append((sp, os.path.join(tmp, "cuda_include/cccl", sub), ()))
-                    else:
-                        for sub in ("cuda", "nv"):
-                            sp = os.path.join(cinc, sub)
-                            if os.path.isdir(sp):
-                                roots.append((sp, os.path.join(tmp, "cuda_include", sub), ()))
-                    crt_dir = os.path.join(cinc, "crt")
-                    if os.path.isdir(crt_dir):
-                        roots.append((crt_dir, os.path.join(tmp, "cuda_include/crt"), ()))
-                    dst_cinc = os.path.join(tmp, "cuda_include")
-                    os.makedirs(dst_cinc, exist_ok=True)
-                    top_files = [(e.path, os.path.join(dst_cinc, e.name))
-                                 for e in os.scandir(cinc) if e.is_file(follow_symlinks=False)]
-                    _parallel_copy_tree(pool, roots, top_files)
-                    open(os.path.join(tmp, ".complete_cufftdx"), "w").close()
-                    shutil.rmtree(base, ignore_errors=True)
-                    os.rename(tmp, base)
-                if not os.path.exists(os.path.join(base, ".complete")):
-                    # Phase 2: cuBLASDx + CUTLASS headers (for LocalFourierPlan fused pair / kconv_outer).
-                    roots2, files2 = [], []
-                    for name in ("cublasdx",):
-                        sp = os.path.join(src, "include", name)
+                return
+        workers = min(8, max(2, os.cpu_count() or 4))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            if not (os.path.exists(os.path.join(base, ".complete"))
+                    or os.path.exists(os.path.join(base, ".complete_cufftdx"))):
+                tmp1 = f"{base}.p1.{os.getpid()}.{secrets.token_hex(4)}"
+                shutil.rmtree(tmp1, ignore_errors=True)
+                # Phase 1: cuFFTDx + commonDx + CCCL cuda/nv + top-level CUDA headers (~2-3 s).
+                skip_dx = ("cublasdx", "cublasdx.hpp", "curanddx", "curanddx.hpp",
+                           "cusolverdx", "cusolverdx.hpp", "nvcompdx", "nvcompdx.hpp")
+                roots = [(os.path.join(src, "include"), os.path.join(tmp1, "nvidia/mathdx/include"), skip_dx)]
+                cccl_dir = os.path.join(cinc, "cccl")
+                if os.path.isdir(cccl_dir):
+                    for sub in ("cuda", "nv"):
+                        sp = os.path.join(cccl_dir, sub)
                         if os.path.isdir(sp):
-                            roots2.append((sp, os.path.join(base, "nvidia/mathdx/include", name), ()))
-                    hpp = os.path.join(src, "include", "cublasdx.hpp")
-                    if os.path.isfile(hpp):
-                        files2.append((hpp, os.path.join(base, "nvidia/mathdx/include/cublasdx.hpp")))
-                    cut_src = os.path.join(src, "external/cutlass/include")
-                    if os.path.isdir(cut_src):
-                        roots2.append((cut_src, os.path.join(base, "nvidia/mathdx/external/cutlass/include"), ()))
-                    if roots2 or files2:
-                        _parallel_copy_tree(pool, roots2, files2)
-                    open(os.path.join(base, ".complete"), "w").close()
+                            roots.append((sp, os.path.join(tmp1, "cuda_include/cccl", sub), ()))
+                else:
+                    for sub in ("cuda", "nv"):
+                        sp = os.path.join(cinc, sub)
+                        if os.path.isdir(sp):
+                            roots.append((sp, os.path.join(tmp1, "cuda_include", sub), ()))
+                crt_dir = os.path.join(cinc, "crt")
+                if os.path.isdir(crt_dir):
+                    roots.append((crt_dir, os.path.join(tmp1, "cuda_include/crt"), ()))
+                dst_cinc = os.path.join(tmp1, "cuda_include")
+                os.makedirs(dst_cinc, exist_ok=True)
+                top_files = [(e.path, os.path.join(dst_cinc, e.name))
+                             for e in os.scandir(cinc) if e.is_file(follow_symlinks=False)]
+                _parallel_copy_tree(pool, roots, top_files)
+                with open(os.path.join(tmp1, ".complete_cufftdx"), "w"):
+                    pass
+                _atomic_install_dir(tmp1, base)
+                tmp1 = None
+            if not os.path.exists(os.path.join(base, ".complete")):
+                # Phase 2: cuBLASDx + CUTLASS headers staged into sibling tmp2, then
+                # installed atomically without touching live Phase-1 files.
+                tmp2 = f"{base}.p2.{os.getpid()}.{secrets.token_hex(4)}"
+                shutil.rmtree(tmp2, ignore_errors=True)
+                os.makedirs(tmp2, exist_ok=True)
+                roots2, files2 = [], []
+                cublas_src = os.path.join(src, "include", "cublasdx")
+                cublas_tmp = os.path.join(tmp2, "cublasdx")
+                if os.path.isdir(cublas_src):
+                    roots2.append((cublas_src, cublas_tmp, ()))
+                hpp_src = os.path.join(src, "include", "cublasdx.hpp")
+                hpp_tmp = os.path.join(tmp2, "cublasdx.hpp")
+                if os.path.isfile(hpp_src):
+                    files2.append((hpp_src, hpp_tmp))
+                cut_src = os.path.join(src, "external/cutlass/include")
+                cut_tmp = os.path.join(tmp2, "cutlass_include")
+                if os.path.isdir(cut_src):
+                    roots2.append((cut_src, cut_tmp, ()))
+                if roots2 or files2:
+                    _parallel_copy_tree(pool, roots2, files2)
+                os.makedirs(os.path.join(base, "nvidia/mathdx/include"), exist_ok=True)
+                if os.path.isdir(cublas_tmp):
+                    _atomic_install_dir(cublas_tmp, os.path.join(base, "nvidia/mathdx/include/cublasdx"))
+                if os.path.isfile(hpp_tmp):
+                    os.replace(hpp_tmp, os.path.join(base, "nvidia/mathdx/include/cublasdx.hpp"))
+                if os.path.isdir(cut_tmp):
+                    os.makedirs(os.path.join(base, "nvidia/mathdx/external/cutlass"), exist_ok=True)
+                    _atomic_install_dir(cut_tmp, os.path.join(base, "nvidia/mathdx/external/cutlass/include"))
+                tmp_marker = os.path.join(base, f".complete.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+                with open(tmp_marker, "w"):
+                    pass
+                os.replace(tmp_marker, os.path.join(base, ".complete"))
     except Exception:                                         # noqa: BLE001
-        if ready is not None:
-            ready.set()                                       # never block caller; wheel path stays in use
+        pass                                                  # never block caller; wheel path stays in use
+    finally:
+        if tmp1 is not None:
+            shutil.rmtree(tmp1, ignore_errors=True)
+        if tmp2 is not None:
+            shutil.rmtree(tmp2, ignore_errors=True)
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 #: Non-empty inside :func:`xla_reference`.
@@ -464,6 +520,9 @@ def xla_reference():
 _MATHDX_DOWN: list = []
 #: True when startup deferred the cold-cache mathdx toolchain probe until the first kconv plan compile.
 _MATHDX_PROBE_DEFERRED: list[bool] = [False]
+#: Monotonic sequence counters for dedicated kconv startup/probe KV keys.
+_MATHDX_DEFER_SEQ: list[int] = [0]
+_KCONV_DEMOTE_SEQ: list[int] = [0]
 
 
 def mathdx_refusal(kgrid, *, kminor: bool = False, optin: int | None = None) -> str:
@@ -1035,8 +1094,14 @@ def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
         why = ""
     except RuntimeError as e:
         why = str(e)
-    from common.collectives import all_gather_processes
-    if not int(np.max(all_gather_processes(np.asarray([int(bool(why))], dtype=np.int32)))):
+    from ffi.common.broadcast import reduce_bytes_to_all
+    _KCONV_DEMOTE_SEQ[0] += 1
+    verdict = reduce_bytes_to_all(
+        np.asarray([int(bool(why))], dtype=np.uint8),
+        key=f"lorrax/kconv/probe_verdict/{label}/v1/{_KCONV_DEMOTE_SEQ[0]}",
+        reduce=lambda rows: np.asarray([int(any(int(r[0]) for r in rows))], dtype=np.uint8),
+    )
+    if not int(verdict[0]):
         return False
     down_slot[:] = [why or peer_msg]
     from common.jax_compile_cache import record_demotion
@@ -1075,7 +1140,19 @@ def require_kconv(mesh: Mesh, *, announce: bool = True, defer_probe: bool = Fals
         for target in KCONV_TARGETS:
             _require_target(target, "CUDA")
         if defer_probe:
-            _MATHDX_PROBE_DEFERRED[0] = not has_valid_kconv_ready_stamp(mesh)
+            if int(jax.process_count()) <= 1:
+                _MATHDX_PROBE_DEFERRED[0] = not has_valid_kconv_ready_stamp(mesh)
+            else:
+                need = 0
+                if int(jax.process_index()) == 0:
+                    need = int(not has_valid_kconv_ready_stamp(mesh))
+                from ffi.common.broadcast import broadcast_bytes
+                _MATHDX_DEFER_SEQ[0] += 1
+                agreed = broadcast_bytes(
+                    np.asarray([need], dtype=np.uint8),
+                    key=f"lorrax/kconv/mathdx_defer/v1/{_MATHDX_DEFER_SEQ[0]}",
+                )
+                _MATHDX_PROBE_DEFERRED[0] = bool(int(agreed[0]))
         else:
             _MATHDX_PROBE_DEFERRED[0] = False
             if _demote_if_any_failed(
@@ -1456,12 +1533,12 @@ def _probe_kconv_compile(mesh: Mesh) -> None:
     pass/fail verdict from rank 0 through ``_demote_if_any_failed``'s
     control-store collective.
     """
+    if int(jax.process_count()) > 1 and int(jax.process_index()) != 0:
+        return
     dev = _local_mesh_dev(mesh)
     cubin_dir = cubin_cache_dir()
     stamp_payload = _kconv_ready_stamp_payload(dev)
     if _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload):
-        return
-    if int(jax.process_count()) > 1 and int(jax.process_index()) != 0:
         return
     try:
         with jax.default_device(dev):
@@ -1638,7 +1715,7 @@ def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int, *, has_pre_k:
         if mesh is not None:
             if mesh_ffi_platform(mesh) != "CUDA":
                 return
-        elif device_vendor(jax.devices()[0]) != "nvidia":
+        elif device_vendor(jax.devices()[0]) != "cuda":
             return
         attrs = pair_build_attrs()
         root, cdir = attrs.get("mathdx_root", ""), attrs.get("cubin_dir", "")
@@ -1685,6 +1762,8 @@ CUBIN_STORE = Path(__file__).resolve().parents[2] / "cubin_store"
 def seed_cubin_cache(store: str, cache: str) -> int:
     """Symlink any missing ``.cubin`` files from ``store`` into ``cache`` atomically; returns count."""
     import os
+    import secrets
+    import socket
     import warnings
     try:
         names = [e.name for e in os.scandir(store) if e.name.endswith(".cubin")]
@@ -1692,18 +1771,29 @@ def seed_cubin_cache(store: str, cache: str) -> int:
     except OSError:
         return 0
     n = 0
+    host = socket.gethostname()
+    pid = os.getpid()
     for name in names:
         dst = os.path.join(cache, name)
         if os.path.exists(dst):
             continue
-        tmp = f"{dst}.link.{os.getpid()}"
+        tmp = f"{dst}.link.{host}.{pid}.{secrets.token_hex(4)}"
+        created = False
         try:
             os.symlink(os.path.join(store, name), tmp)
+            created = True
             os.replace(tmp, dst)
+            created = False
             n += 1
         except OSError as e:
-            warnings.warn(f"[kconv] cubin store image {name} not linked into {cache}: {e}; "
-                          "it compiles once into the cache instead", RuntimeWarning, stacklevel=2)
+            if created:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            if not os.path.exists(dst):
+                warnings.warn(f"[kconv] cubin store image {name} not linked into {cache}: {e}; "
+                              "it compiles once into the cache instead", RuntimeWarning, stacklevel=2)
     return n
 
 

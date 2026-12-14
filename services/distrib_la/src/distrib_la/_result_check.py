@@ -270,13 +270,27 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
 @functools.lru_cache(maxsize=1)
 def _native_eigh_jit():
     from distrib_la.local_eigh import eigh_local
-    return jax.jit(deflate_zero_rows(eigh_local))
+    deflated = deflate_zero_rows(eigh_local)
+
+    def _checked(a):
+        w, v = deflated(a)
+        vec_fin = jnp.all(jnp.isfinite(v), axis=(-2, -1))
+        return jnp.where(vec_fin[..., None], w, jnp.nan), v
+
+    return jax.jit(_checked)
 
 
 @functools.lru_cache(maxsize=1)
 def _native_eigh_jacobi_jit():
     from distrib_la.local_eigh import eigh_local_jacobi
-    return jax.jit(deflate_zero_rows(eigh_local_jacobi))
+    deflated = deflate_zero_rows(eigh_local_jacobi)
+
+    def _checked(a):
+        w, v = deflated(a)
+        vec_fin = jnp.all(jnp.isfinite(v), axis=(-2, -1))
+        return jnp.where(vec_fin[..., None], w, jnp.nan), v
+
+    return jax.jit(_checked)
 
 
 def native_eigh(a):
@@ -301,17 +315,34 @@ def checked_local_eigh(a):
     valid = jnp.all(jnp.isfinite(scale) & (defect <= accept(a.shape[-1], a.dtype) * scale))
     def solve(value):
         w, v = native_eigh(value)
-        if jax.devices()[0].platform != 'gpu':
+        from lxkit import device_vendor
+        if device_vendor(jax.devices()[0]) not in ("cuda", "rocm"):
             return w, v
         # Divide-and-conquer failed on finite GaAs moments and on a finite
         # 288-column TlBr tail. Some GPU solvers return finite values and NaN vectors.
         good = jnp.all(jnp.isfinite(w), axis=-1) & jnp.all(jnp.isfinite(v), axis=(-2, -1))
+        if value.ndim == 2:
+            return jax.lax.cond(
+                good,
+                lambda _: (w, v),
+                lambda _: tuple(native_eigh_jacobi(value)),
+                None,
+            )
+        n = int(value.shape[-1])
+        batch_shape = value.shape[:-2]
+
         def repair(_):
             def row(args):
-                matrix, values, vectors, valid = args
-                return jax.lax.cond(valid, lambda _: (values, vectors),
+                matrix, values, vectors, is_good = args
+                return jax.lax.cond(is_good, lambda _: (values, vectors),
                                     lambda _: tuple(native_eigh_jacobi(matrix)), None)
-            return jax.lax.map(row, (value, w, v, good))
+            w_r, v_r = jax.lax.map(
+                row,
+                (value.reshape((-1, n, n)), w.reshape((-1, n)),
+                 v.reshape((-1, n, n)), good.reshape((-1,))),
+            )
+            return w_r.reshape(batch_shape + (n,)), v_r.reshape(batch_shape + (n, n))
+
         return jax.lax.cond(jnp.all(good), lambda _: (w, v), repair, None)
     def refuse(value):
         return (jnp.full(value.shape[:-1], jnp.nan, dtype=value.real.dtype),

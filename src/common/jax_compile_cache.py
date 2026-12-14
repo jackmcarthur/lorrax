@@ -475,6 +475,42 @@ def _install_node_local_cache_writer_patch() -> None:
 
 
 _CACHE_SCOPE_KV = "lorrax/compile_cache/scope/v1"
+_CACHE_ARM_KV = "lorrax/compile_cache/arm_ok/v1"
+
+
+def _agree_cache_arm_ok(local_ok: bool, proc_idx: int, n_proc: int,
+                        client, *, kv_prefix: str = _CACHE_ARM_KV) -> bool:
+    """Exchange a 1-byte arming verdict across ranks before early return or probe.
+
+    If ANY single rank failed to resolve/mkdir its cache directory, EVERY rank
+    disarms uniformly so ``_STATE.enabled``, ``_detect_cache_writer``, and
+    compile-agreement key prefixes never diverge.
+    """
+    if n_proc <= 1 or client is None:
+        return bool(local_ok)
+    from ffi.common.broadcast import publish_rank_record, rank_records, wait_for_key
+    timeout_ms = 60_000
+    try:
+        publish_rank_record(
+            client, kv_prefix, proc_idx, n_proc,
+            b"1" if local_ok else b"0",
+        )
+        verdict_key = f"{kv_prefix}/all_ok"
+        if proc_idx == 0:
+            wait_for_key(
+                client, f"{kv_prefix}/complete", timeout_ms,
+                what="compile-cache local arming status",
+            )
+            recs = rank_records(client, kv_prefix, n_proc)
+            all_ok = all(r == b"1" for r in recs)
+            client.key_value_set_bytes(verdict_key, b"1" if all_ok else b"0")
+            return all_ok
+        return wait_for_key(
+            client, verdict_key, timeout_ms,
+            what="compile-cache arming agreement verdict",
+        ) == b"1"
+    except Exception:                                      # noqa: BLE001
+        return False
 
 
 def _is_single_node_job(n_proc: int) -> bool:
@@ -530,18 +566,28 @@ def _detect_cache_writer(cache_path: Path, proc_idx: int, n_proc: int,
         if proc_idx == 0:
             nonce = uuid.uuid4().hex[:16]
             probe_file = cache_path / f".lorrax_cache_probe_{nonce}"
-            fd = os.open(
-                str(probe_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             try:
-                os.write(fd, b"0\n")
-            finally:
-                os.close(fd)
+                fd = os.open(
+                    str(probe_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                try:
+                    os.write(fd, b"0\n")
+                finally:
+                    os.close(fd)
+            except OSError:
+                try:
+                    client.key_value_set_bytes(f"{_CACHE_SCOPE_KV}/nonce", b"ERR")
+                except Exception:                          # noqa: BLE001
+                    pass
+                raise
             client.key_value_set_bytes(
                 f"{_CACHE_SCOPE_KV}/nonce", nonce.encode("ascii"))
         else:
-            nonce = wait_for_key(
+            nonce_bytes = wait_for_key(
                 client, f"{_CACHE_SCOPE_KV}/nonce", timeout_ms,
-                what="compile-cache visibility probe nonce").decode("ascii")
+                what="compile-cache visibility probe nonce")
+            if nonce_bytes == b"ERR":
+                return False, False
+            nonce = nonce_bytes.decode("ascii")
             probe_file = cache_path / f".lorrax_cache_probe_{nonce}"
 
         sees_rank0 = (proc_idx == 0) or probe_file.exists()
@@ -1881,6 +1927,9 @@ def ensure_jax_compile_cache() -> None:
                  f"not install ({type(exc).__name__}: {exc}); xla_compiles "
                  f"will read 0 whatever this run compiles.")
 
+    local_ok = True
+    local_reason = ""
+    cache_path: Path | None = None
     try:
         cache_dir, cache_source = _resolve_cache_base_dir()
     except Exception as exc:                               # noqa: BLE001
@@ -1892,40 +1941,42 @@ def ensure_jax_compile_cache() -> None:
         # process 0 and READ on its peers, with no real base directory.
         _jax.config.update("jax_persistent_cache_enable_xla_caches", "")
     if not cache_dir:
+        local_ok = False
+        local_reason = ("ISDF_JAX_CACHE_DIR=\"\" opt-out"
+                        if cache_source == "explicit" else cache_source)
+    if local_ok:
+        from jax._src import config as _jax_config
+        if not _cache_size_policy(n_proc, int(_jax_config.compilation_cache_max_size.value)):
+            local_ok = False
+            local_reason = "JAX_COMPILATION_CACHE_MAX_SIZE=0"
+    if local_ok:
+        # ONE directory per world size: entries are compiled for P devices.
+        cache_path = Path(cache_dir).expanduser() / f"np{n_proc}"
+        _STATE.dir = str(cache_path)
+        try:
+            cache_path.mkdir(parents=True, exist_ok=True)
+            _jax.config.update("jax_compilation_cache_dir", str(cache_path))
+            # Threshold 0 unless exported: JAX's 1 s default persisted 2 of 666
+            # executables on the MoS2 bispinor deck.
+            if os.environ.get("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS") is None:
+                _jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+            # JAX binds its cache object at the first compile that consults it
+            # (the mesh warm-up runs before this step) and a later config update
+            # does not rebind it; the reset makes the next compile read this dir.
+            from jax._src import compilation_cache as _cc
+            _cc.reset_cache()
+        except Exception as exc:                           # noqa: BLE001
+            local_ok = False
+            local_reason = f"cannot arm {cache_path} ({exc})"
+    if not _agree_cache_arm_ok(local_ok, proc_idx, n_proc, _STATE._compile_client):
         _disarm_persistent_cache(_jax)
+        _STATE.dir = ""
+        _STATE.enabled = False
         if proc_idx == 0:
-            reason = ("ISDF_JAX_CACHE_DIR=\"\" opt-out"
-                      if cache_source == "explicit" else cache_source)
+            reason = (local_reason if local_reason
+                      else "a peer process could not arm the persistent compile cache")
             _say(f"persistent compile cache OFF ({reason}). JAX's in-process "
                  f"executable cache remains active.")
-        return
-
-    from jax._src import config as _jax_config
-    if not _cache_size_policy(n_proc, int(_jax_config.compilation_cache_max_size.value)):
-        _disarm_persistent_cache(_jax)
-        if proc_idx == 0:
-            _say("persistent compile cache OFF (JAX_COMPILATION_CACHE_MAX_SIZE=0).")
-        return
-    # ONE directory per world size: entries are compiled for P devices.
-    cache_path = Path(cache_dir).expanduser() / f"np{n_proc}"
-    _STATE.dir = str(cache_path)
-    try:
-        cache_path.mkdir(parents=True, exist_ok=True)
-        _jax.config.update("jax_compilation_cache_dir", str(cache_path))
-        # Threshold 0 unless exported: JAX's 1 s default persisted 2 of 666
-        # executables on the MoS2 bispinor deck.
-        if os.environ.get("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS") is None:
-            _jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
-        # JAX binds its cache object at the first compile that consults it
-        # (the mesh warm-up runs before this step) and a later config update
-        # does not rebind it; the reset makes the next compile read this dir.
-        from jax._src import compilation_cache as _cc
-        _cc.reset_cache()
-    except Exception as exc:                               # noqa: BLE001
-        _disarm_persistent_cache(_jax)
-        if proc_idx == 0:
-            _say(f"DISABLED: cannot arm {cache_path} ({exc}). Every rank "
-                 f"compiles from scratch.")
         return
     _install_observation_patch()
     if n_proc > 1:

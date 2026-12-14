@@ -656,6 +656,39 @@ def _resolve_eigh_block(n: int, p: int, side: int | None, block: int | None, who
     return side, mb
 
 
+def _jit_add_batch(mesh: Mesh):
+    """Cached zero-copy donating 2D -> 3D rank-expand on ``P('x', 'y') -> P(None, 'x', 'y')``."""
+    key = ("_add_batch", _mesh_key(mesh))
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        @partial(shard_map, mesh=mesh, in_specs=P("x", "y"), out_specs=P(None, "x", "y"), check_vma=False)
+        def _expand(local_a):
+            return local_a.reshape((1,) + local_a.shape)
+
+        fn = jax.jit(_expand, donate_argnums=(0,))
+        _JIT_CACHE[key] = fn
+    return fn
+
+
+def _jit_drop_batch(mesh: Mesh):
+    """Cached zero-copy donating 3D -> 2D rank-squeeze on ``(P(), P(None, 'x', 'y'))``."""
+    key = ("_drop_batch", _mesh_key(mesh))
+    fn = _JIT_CACHE.get(key)
+    if fn is None:
+        @partial(
+            shard_map, mesh=mesh,
+            in_specs=(P(), P(None, "x", "y")),
+            out_specs=(P(), P("x", "y")),
+            check_vma=False,
+        )
+        def _squeeze(local_w, local_q):
+            return local_w.reshape(local_w.shape[1:]), local_q.reshape(local_q.shape[1:])
+
+        fn = jax.jit(_squeeze, donate_argnums=(0, 1))
+        _JIT_CACHE[key] = fn
+    return fn
+
+
 def distributed_eigh(
     A: jax.Array,
     *,
@@ -712,6 +745,14 @@ def distributed_eigh(
     # Prefer the batched async-info handler when exported so single-matrix eigh
     # also drops cudaStreamSynchronize and agrees on both info < 0 and info > 0.
     if loader.has_target(_BATCHED_EIGH_TARGET, "CUDA"):
+        is_traced = isinstance(A, jax.core.Tracer)
+        if donate and not is_traced:
+            A_3d = _jit_add_batch(mesh)(A)
+            W, Q = batched_distributed_eigh(
+                A_3d, mesh=mesh, compute_evecs=compute_evecs,
+                block=block, side=side, _columns=_columns, donate=True,
+            )
+            return _jit_drop_batch(mesh)(W, Q)
         W, Q = batched_distributed_eigh(
             A[None], mesh=mesh, compute_evecs=compute_evecs,
             block=block, side=side, _columns=_columns, donate=donate,
@@ -831,11 +872,7 @@ def batched_distributed_eigh(
     is_traced = isinstance(A, jax.core.Tracer)
     staged_pad = use_donated and (side != n) and not is_traced
 
-    base_key = ("batched_eigh", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
-                bool(compute_evecs), bool(_columns), int(ctx_key))
-    key = base_key if not use_donated else (*base_key, "donated", staged_pad)
-    cached = _JIT_CACHE.get(key)
-    if cached is None:
+    def _build_call_and_padded():
         W_local = jax.ShapeDtypeStruct((nq, side), jnp.float64)
         Q_local = jax.ShapeDtypeStruct((nq, side // p, side // q), A.dtype)
         infos_local = jax.ShapeDtypeStruct((nq,), jnp.int32)
@@ -895,6 +932,31 @@ def batched_distributed_eigh(
 
         face = NamedSharding(mesh, P(None, "x", "y"))
 
+        def _padded(a):
+            whole = jax.lax.with_sharding_constraint(
+                jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
+            W, Q = _call(whole)
+            if _columns:
+                W, Q = W[:, side - n:], Q[:, :n, side - n:]
+            else:
+                W, Q = W[:, side - n:], Q[:, side - n:, :n]
+            return W, jax.lax.with_sharding_constraint(Q, face)
+
+        return _call, _padded, face
+
+    if is_traced:
+        # Trace-safe: invoke shard_map body directly with ZERO inner jax.jit or
+        # nested donate_argnums; enclosing jax.jit owns donation and aliases {0: 3}.
+        _call, _padded, _ = _build_call_and_padded()
+        return _call(A) if side == n else _padded(A)
+
+    base_key = ("batched_eigh", _mesh_key(mesh), A.dtype, nq, n, side, mb, nb,
+                bool(compute_evecs), bool(_columns), int(ctx_key))
+    key = base_key if not use_donated else (*base_key, "donated", staged_pad)
+    cached = _JIT_CACHE.get(key)
+    if cached is None:
+        _call, _padded, face = _build_call_and_padded()
+
         if staged_pad:
             def _pad_only(a):
                 return jax.lax.with_sharding_constraint(
@@ -913,16 +975,6 @@ def batched_distributed_eigh(
                 jax.jit(_unpad_only, donate_argnums=(1,)),
             )
         else:
-            def _padded(a):
-                whole = jax.lax.with_sharding_constraint(
-                    jax.vmap(lambda m: pad_with_sentinels(m, side))(a), face)
-                W, Q = _call(whole)
-                if _columns:
-                    W, Q = W[:, side - n:], Q[:, :n, side - n:]
-                else:
-                    W, Q = W[:, side - n:], Q[:, side - n:, :n]
-                return W, jax.lax.with_sharding_constraint(Q, face)
-
             cached = jax.jit(
                 _call if side == n else _padded,
                 donate_argnums=(0,) if use_donated else (),
@@ -1012,13 +1064,15 @@ def batched_distributed_cholesky(
     *,
     mesh: Mesh,
     transposed: bool = False,
+    donate: bool = False,
 ) -> CusolverMpBatchedLowerL:
     """Factor each ``A[q]`` = ``L[q] L[q]^H`` via ``cusolverMpPotrf``.
 
     Input sharding: ``P(None, 'x', 'y')`` when ``transposed=False`` (the default),
     or already column-major per-slice ``P(None, 'y', 'x')`` with local shape
     ``(Nq, N/Py, N/Px)`` when ``transposed=True`` (skips the inner-dim transpose
-    temporary, saving one full face tile of HBM).
+    temporary, saving one full face tile of HBM).  ``A`` is preserved by default
+    (``donate=False``); pass ``donate=True`` to donate ``A`` in place.
     """
     if A.ndim != 3 or A.shape[1] != A.shape[2]:
         raise ValueError(
@@ -1051,10 +1105,10 @@ def batched_distributed_cholesky(
     mb = n // Px          # A's row block (per-rank local row count)
     nb = n // Py          # A's col block (per-rank local col count)
     is_trans = bool(transposed)
+    do_donate = bool(donate)
+    is_traced = isinstance(A, jax.core.Tracer)
 
-    key = ("potrf", _mesh_key(mesh), A.dtype, nq, n, mb, nb, int(ctx_key), is_trans)
-    jit_potrf = _JIT_CACHE.get(key)
-    if jit_potrf is None:
+    def _build_potrf():
         # Inner-dim transpose per slice: (Nq, N/Px, N/Py) row-major →
         # (Nq, N/Py, N/Px) row-major ≡ (N/Px, N/Py) col-major per slice.
         L_local_T = jax.ShapeDtypeStruct((nq, n // Py, n // Px), A.dtype)
@@ -1066,17 +1120,24 @@ def batched_distributed_cholesky(
                  check_vma=False)
         def _potrf(local_A):
             local_A_T = local_A if is_trans else jnp.transpose(local_A, (0, 2, 1))
-            # Alias A → L: factor in place, skip the D2D memcpy in the
-            # handler.  Saves ~1 GB transient VRAM per rank at Si scale.
+            # Alias local_A_T → L: factor in place, skip the D2D memcpy in the
+            # handler.  When donate=False XLA preserves caller's A intact.
             return jax.ffi.ffi_call(
                 _POTRF_TARGET, L_local_T,
                 input_output_aliases={0: 0},
             )(local_A_T, **attrs)
 
-        jit_potrf = jax.jit(_potrf, donate_argnums=(0,))
-        _JIT_CACHE[key] = jit_potrf
+        return _potrf
 
-    L_raw_T = jit_potrf(A)
+    if is_traced:
+        L_raw_T = _build_potrf()(A)
+    else:
+        key = ("potrf", _mesh_key(mesh), A.dtype, nq, n, mb, nb, int(ctx_key), is_trans, do_donate)
+        jit_potrf = _JIT_CACHE.get(key)
+        if jit_potrf is None:
+            jit_potrf = jax.jit(_build_potrf(), donate_argnums=(0,) if do_donate else ())
+            _JIT_CACHE[key] = jit_potrf
+        L_raw_T = jit_potrf(A)
     return CusolverMpBatchedLowerL(
         raw=L_raw_T, mesh=mesh, n=n, mb=mb, nb=nb, nbatch=nq)
 
@@ -1086,13 +1147,15 @@ def batched_distributed_potrs(
     B: jax.Array,
     *,
     mesh: Mesh,
+    donate: bool = False,
 ) -> jax.Array:
     """Solve ``A[q] X[q] = B[q]`` using :func:`batched_distributed_cholesky`'s
     factor.
 
     Input sharding: ``B`` in ``P(None, 'x', 'y')``.  Output has the same
     sharding.  No reshard — the caller's Z_col layout flows straight
-    through.
+    through.  ``B`` is preserved by default (``donate=False``); pass
+    ``donate=True`` to donate ``B`` in place.
 
     ***cuSOLVERMp 0.6.0 bug on 2D grids***: this FFI returns wrong
     answers (quiet, no error) when ``NRHS ≤ N`` on a 2D process grid
@@ -1135,11 +1198,10 @@ def batched_distributed_potrs(
     pad_cols = b_local_pad - b_local
     mb_a, nb_a = L.mb, L.nb
     mb_b, nb_b = L.mb, b_local_pad
+    do_donate = bool(donate)
+    is_traced = isinstance(L.raw, jax.core.Tracer) or isinstance(B, jax.core.Tracer)
 
-    key = ("potrs", _mesh_key(mesh), B.dtype,
-           nq, n, mrhs, mrhs_pad, mb_a, nb_a, mb_b, nb_b, int(ctx_key))
-    jit_potrs = _JIT_CACHE.get(key)
-    if jit_potrs is None:
+    def _build_potrs():
         X_local_T = jax.ShapeDtypeStruct((nq, b_local_pad, n // Px), B.dtype)
         attrs = dict(nq=nq, n=n, mrhs=mrhs_pad,
                      mb_a=mb_a, nb_a=nb_a, mb_b=mb_b, nb_b=nb_b,
@@ -1155,8 +1217,8 @@ def batched_distributed_potrs(
             if pad_cols > 0:
                 local_B = jnp.pad(local_B, ((0, 0), (0, 0), (0, pad_cols)))
             local_B_T = jnp.transpose(local_B, (0, 2, 1))
-            # Alias B → X: in-place solve, skip the D2D memcpy in the
-            # handler.  Saves ~1.7 GB transient VRAM per rank at Si scale.
+            # Alias local_B_T → X_T: in-place solve, skip D2D memcpy in the
+            # handler.  When donate=False XLA preserves caller's B intact.
             X_T = jax.ffi.ffi_call(
                 _POTRS_TARGET, X_local_T,
                 input_output_aliases={1: 0},
@@ -1166,7 +1228,16 @@ def batched_distributed_potrs(
             X_loc = jnp.transpose(X_T, (0, 2, 1))
             return X_loc[:, :, :b_local] if pad_cols > 0 else X_loc
 
-        jit_potrs = jax.jit(_potrs, donate_argnums=(1,))
+        return _potrs
+
+    if is_traced:
+        return _build_potrs()(L.raw, B)
+
+    key = ("potrs", _mesh_key(mesh), B.dtype,
+           nq, n, mrhs, mrhs_pad, mb_a, nb_a, mb_b, nb_b, int(ctx_key), do_donate)
+    jit_potrs = _JIT_CACHE.get(key)
+    if jit_potrs is None:
+        jit_potrs = jax.jit(_build_potrs(), donate_argnums=(1,) if do_donate else ())
         _JIT_CACHE[key] = jit_potrs
 
     return jit_potrs(L.raw, B)
@@ -1458,6 +1529,72 @@ def batched_distributed_solve_lu(
     is_traced = isinstance(A, jax.core.Tracer) or isinstance(B, jax.core.Tracer)
     staged_pad = use_rm_donated and needs_pad and not is_traced
 
+    if is_traced:
+        # Trace-safe: invoke shard_map body directly with ZERO inner jax.jit or
+        # nested donate_argnums; the enclosing jax.jit owns donation cleanly.
+        attrs = dict(nq=nq, n=side, nrhs=cols,
+                     mb_a=mb_a, nb_a=nb_a, mb_b=mb_b, nb_b=nb_b,
+                     ctx_key=int(ctx_key))
+        if use_rm_donated:
+            A_local = jax.ShapeDtypeStruct((nq, side // Px, side // Py), A.dtype)
+            X_local = jax.ShapeDtypeStruct((nq, side // Px, cols // Py), B.dtype)
+
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                     out_specs=P(None, "x", "y"),
+                     check_vma=False)
+            def _solve_rm_donated_traced(local_A, local_B):
+                local_A_p = _pad_tile(local_A, side // Px, side // Py, eye=True)
+                local_B_p = _pad_tile(local_B, side // Px, cols // Py, eye=False)
+                X, _a_dead = jax.ffi.ffi_call(
+                    _SOLVE_LU_RM_DONATED_TARGET, (X_local, A_local),
+                    input_output_aliases={0: 1, 1: 0},
+                )(local_A_p, local_B_p, **attrs)
+                if live == padded_shape:
+                    return X
+                return X[:, :live[0], :live[1]]
+
+            return _solve_rm_donated_traced(A, B)
+        if use_rm:
+            X_local = jax.ShapeDtypeStruct((nq, side // Px, cols // Py), B.dtype)
+
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                     out_specs=P(None, "x", "y"),
+                     check_vma=False)
+            def _solve_rm_traced(local_A, local_B):
+                local_A_p = _pad_tile(local_A, side // Px, side // Py, eye=True)
+                local_B_p = _pad_tile(local_B, side // Px, cols // Py, eye=False)
+                X = jax.ffi.ffi_call(
+                    _SOLVE_LU_RM_TARGET, X_local,
+                    input_output_aliases={1: 0},
+                )(local_A_p, local_B_p, **attrs)
+                if live == padded_shape:
+                    return X
+                return X[:, :live[0], :live[1]]
+
+            return _solve_rm_traced(A, B)
+
+        X_local_T = jax.ShapeDtypeStruct((nq, cols // Py, side // Px), B.dtype)
+        LU_local_T = jax.ShapeDtypeStruct((nq, side // Py, side // Px), A.dtype)
+
+        @partial(shard_map, mesh=mesh,
+                 in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                 out_specs=P(None, "x", "y"),
+                 check_vma=False)
+        def _solve_traced(local_A, local_B):
+            local_A_T = _pad_tile(jnp.transpose(local_A, (0, 2, 1)),
+                                  side // Py, side // Px, eye=True)
+            local_B_T = _pad_tile(jnp.transpose(local_B, (0, 2, 1)),
+                                  cols // Py, side // Px, eye=False)
+            X_T, _ = jax.ffi.ffi_call(
+                _SOLVE_LU_TARGET, (X_local_T, LU_local_T),
+                input_output_aliases={0: 1, 1: 0},
+            )(local_A_T, local_B_T, **attrs)
+            return jnp.transpose(X_T, (0, 2, 1))[:, :live[0], :live[1]]
+
+        return _solve_traced(A, B)
+
     base_key = ("solve_lu", _mesh_key(mesh), A.dtype,
                 nq, n, side, nrhs, cols, mb_a, nb_a, mb_b, nb_b, int(ctx_key), use_rm)
     key = base_key if not donate else (*base_key, "donate", use_rm_donated, is_traced)
@@ -1472,69 +1609,51 @@ def batched_distributed_solve_lu(
             A_local = jax.ShapeDtypeStruct((nq, side // Px, side // Py), A.dtype)
             X_local = jax.ShapeDtypeStruct((nq, side // Px, cols // Py), B.dtype)
 
-            if is_traced:
+            # Returning (A_dead, X) aligns XLA's input_output_alias {0:0, 1:1}
+            # with ffi_call's {0:1, 1:0} so XLA emits ZERO copies and 0 temp;
+            # the eager wrapper immediately calls A_dead.delete().
+            @partial(shard_map, mesh=mesh,
+                     in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                     out_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                     check_vma=False)
+            def _solve_rm_donated_core(local_A, local_B):
+                X, A_dead = jax.ffi.ffi_call(
+                    _SOLVE_LU_RM_DONATED_TARGET, (X_local, A_local),
+                    input_output_aliases={0: 1, 1: 0},
+                )(local_A, local_B, **attrs)
+                return A_dead, X
+
+            jit_core = jax.jit(_solve_rm_donated_core, donate_argnums=(0, 1))
+            if staged_pad:
                 @partial(shard_map, mesh=mesh,
-                         in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                         in_specs=P(None, "x", "y"),
                          out_specs=P(None, "x", "y"),
                          check_vma=False)
-                def _solve_rm_donated_traced(local_A, local_B):
-                    local_A_p = _pad_tile(local_A, side // Px, side // Py, eye=True)
-                    local_B_p = _pad_tile(local_B, side // Px, cols // Py, eye=False)
-                    X, _a_dead = jax.ffi.ffi_call(
-                        _SOLVE_LU_RM_DONATED_TARGET, (X_local, A_local),
-                        input_output_aliases={0: 1, 1: 0},
-                    )(local_A_p, local_B_p, **attrs)
-                    if live == padded_shape:
-                        return X
-                    return X[:, :live[0], :live[1]]
+                def _pad_a(local_A):
+                    return _pad_tile(local_A, side // Px, side // Py, eye=True)
 
-                cached = jax.jit(_solve_rm_donated_traced, donate_argnums=(0, 1))
-            else:
-                # Returning (A_dead, X) aligns XLA's input_output_alias {0:0, 1:1}
-                # with ffi_call's {0:1, 1:0} so XLA emits ZERO copies and 0 temp;
-                # the eager wrapper immediately calls A_dead.delete().
                 @partial(shard_map, mesh=mesh,
-                         in_specs=(P(None, "x", "y"), P(None, "x", "y")),
-                         out_specs=(P(None, "x", "y"), P(None, "x", "y")),
+                         in_specs=P(None, "x", "y"),
+                         out_specs=P(None, "x", "y"),
                          check_vma=False)
-                def _solve_rm_donated_core(local_A, local_B):
-                    X, A_dead = jax.ffi.ffi_call(
-                        _SOLVE_LU_RM_DONATED_TARGET, (X_local, A_local),
-                        input_output_aliases={0: 1, 1: 0},
-                    )(local_A, local_B, **attrs)
-                    return A_dead, X
+                def _pad_b(local_B):
+                    return _pad_tile(local_B, side // Px, cols // Py, eye=False)
 
-                jit_core = jax.jit(_solve_rm_donated_core, donate_argnums=(0, 1))
-                if staged_pad:
-                    @partial(shard_map, mesh=mesh,
-                             in_specs=P(None, "x", "y"),
-                             out_specs=P(None, "x", "y"),
-                             check_vma=False)
-                    def _pad_a(local_A):
-                        return _pad_tile(local_A, side // Px, side // Py, eye=True)
+                @partial(shard_map, mesh=mesh,
+                         in_specs=P(None, "x", "y"),
+                         out_specs=P(None, "x", "y"),
+                         check_vma=False)
+                def _unpad_x(local_X):
+                    return local_X[:, :live[0], :live[1]]
 
-                    @partial(shard_map, mesh=mesh,
-                             in_specs=P(None, "x", "y"),
-                             out_specs=P(None, "x", "y"),
-                             check_vma=False)
-                    def _pad_b(local_B):
-                        return _pad_tile(local_B, side // Px, cols // Py, eye=False)
-
-                    @partial(shard_map, mesh=mesh,
-                             in_specs=P(None, "x", "y"),
-                             out_specs=P(None, "x", "y"),
-                             check_vma=False)
-                    def _unpad_x(local_X):
-                        return local_X[:, :live[0], :live[1]]
-
-                    cached = (
-                        jax.jit(_pad_a, donate_argnums=(0,)) if n != side else None,
-                        jax.jit(_pad_b, donate_argnums=(0,)) if live != padded_shape else None,
-                        jit_core,
-                        jax.jit(_unpad_x, donate_argnums=(0,)) if live != padded_shape else None,
-                    )
-                else:
-                    cached = jit_core
+                cached = (
+                    jax.jit(_pad_a, donate_argnums=(0,)) if n != side else None,
+                    jax.jit(_pad_b, donate_argnums=(0,)) if live != padded_shape else None,
+                    jit_core,
+                    jax.jit(_unpad_x, donate_argnums=(0,)) if live != padded_shape else None,
+                )
+            else:
+                cached = jit_core
         elif use_rm:
             # Per-q row-major C++ solve: square B transposes in-place in X_out,
             # while non-donated A stays read-only via one reusable d_A_col scratch tile.
@@ -1584,7 +1703,7 @@ def batched_distributed_solve_lu(
             cached = jax.jit(_solve, donate_argnums=(0, 1) if donate else ())
         _JIT_CACHE[key] = cached
 
-    if use_rm_donated and not is_traced:
+    if use_rm_donated:
         if staged_pad:
             jit_pad_a, jit_pad_b, jit_core, jit_unpad_x = cached
             if jit_pad_a is not None:

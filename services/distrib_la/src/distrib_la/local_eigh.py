@@ -110,7 +110,7 @@ import numpy as np
 _LOG = logging.getLogger("lorrax.distrib_la")
 _JACOBI_FALLBACK_WARNED: set[tuple[str, str]] = set()
 
-__all__ = ["eigh_local", "EighResult", "COMPLEX_EIGH_ROUTE", "eigh_route",
+__all__ = ["eigh_local", "eigh_local_jacobi", "EighResult", "COMPLEX_EIGH_ROUTE", "eigh_route",
            "BATCHED_EIGH_ROUTE", "BatchedEighRow", "EighWindow", "batched_eigh_row",
            "batched_workspace_bytes"]
 
@@ -409,21 +409,28 @@ def _reflected_eigh(a, UPLO, symmetrize_input, solve=None):
     """eigh of A via B = H A H, H = I - 2 u u^H (Hermitian, unitary): same spectrum, V = H V_B.
     ``solve`` (default :func:`_solve`, the leg's) solves the full Hermitian B."""
     a = _full(a, UPLO, symmetrize_input)
-    u = _reflector(a.shape[-1], a.dtype)
-    au = a @ u                                    # A u           (..., n)
-    uau = jnp.real(jnp.einsum("i,...i->...", jnp.conj(u), au))[..., None, None]
-    # H A H = A - 2 u (A u)^H - 2 (A u) u^H + 4 (u^H A u) u u^H
-    b = (a - 2 * u[:, None] * jnp.conj(au)[..., None, :] - 2 * au[..., :, None] * jnp.conj(u)[None, :]
-         + 4 * uau * (u[:, None] * jnp.conj(u)[None, :]))
-    w, vb = (_solve if solve is None else solve)(b)
-    v = vb - 2 * u[:, None] * jnp.einsum("i,...ij->...j", jnp.conj(u), vb)[..., None, :]
-    # A scalar matrix (alpha I, the zero matrix of an empty padded slot among them)
-    # commutes with every unitary, so H A H = A keeps its structure and the solver
-    # still fails on it; its eigenpairs are exact by inspection.
+    # A scalar matrix (alpha I, including the zero matrix of an empty padded slot)
+    # commutes with every unitary, so H A H = A keeps its degenerate structure and
+    # rocSOLVER zheevd fails on it; substitute a well-separated diagonal BEFORE
+    # reflecting so _solve never wastes a 4-30x Jacobi fallback on scalar slots,
+    # then restore the exact (real(alpha), I) eigenpairs.
     n = a.shape[-1]
     eye = jnp.eye(n, dtype=a.dtype)
     alpha = a[..., :1, :1]
     scalar = jnp.all(a == alpha * eye, axis=(-2, -1))
+    safe_diag = jnp.diag(
+        1.0 + jnp.arange(n, dtype=a.real.dtype) / float(max(n, 1))
+    ).astype(a.dtype)
+    a_solve = jnp.where(scalar[..., None, None], safe_diag, a)
+    u = _reflector(n, a.dtype)
+    au = a_solve @ u                               # A_solve u     (..., n)
+    uau = jnp.real(jnp.einsum("i,...i->...", jnp.conj(u), au))[..., None, None]
+    # H A H = A - 2 u (A u)^H - 2 (A u) u^H + 4 (u^H A u) u u^H
+    b = (a_solve - 2 * u[:, None] * jnp.conj(au)[..., None, :]
+         - 2 * au[..., :, None] * jnp.conj(u)[None, :]
+         + 4 * uau * (u[:, None] * jnp.conj(u)[None, :]))
+    w, vb = (_solve if solve is None else solve)(b)
+    v = vb - 2 * u[:, None] * jnp.einsum("i,...ij->...j", jnp.conj(u), vb)[..., None, :]
     w = jnp.where(scalar[..., None], jnp.broadcast_to(jnp.real(alpha[..., 0]), w.shape), w)
     v = jnp.where(scalar[..., None, None], jnp.broadcast_to(eye, v.shape), v)
     return w, v
@@ -451,7 +458,7 @@ def eigh_local(a, UPLO=None, symmetrize_input=True):
     route = eigh_route(a.dtype, leg)
     row = None if route is not None else batched_eigh_row(a.shape, a.dtype, leg)
     if route is None and row is None:
-        if leg != "CUDA":
+        if leg not in ("CUDA", "ROCM"):
             return jnp.linalg.eigh(a, UPLO=UPLO, symmetrize_input=symmetrize_input)
         if UPLO not in (None, "L", "U"):
             raise ValueError(f"UPLO must be 'L' or 'U', got {UPLO!r}")
@@ -462,7 +469,7 @@ def eigh_local(a, UPLO=None, symmetrize_input=True):
     if UPLO not in (None, "L", "U"):
         raise ValueError(f"UPLO must be 'L' or 'U', got {UPLO!r}")
     if route is None:                               # a real stack the batched row covers
-        return EighResult(*_native_batched_eigh(row, _full(a, UPLO, symmetrize_input)))
+        return EighResult(*_solve(_full(a, UPLO, symmetrize_input)))
     if route == "reflector":
         return EighResult(*_reflected_eigh(a, UPLO, symmetrize_input))
     raise ValueError(f"unknown complex eigh route {route!r}")

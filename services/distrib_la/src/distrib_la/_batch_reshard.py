@@ -207,11 +207,13 @@ def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
     real = _real_mask(int(A.shape[0]), nbatch, py)
     A = jnp.where(real[:, None, None], A, jnp.zeros((), A.dtype))
     if op == "normal_eigh":
-        w, z = _normal_svd(A, native_eigh)
+        w, z = _normal_svd(A, checked_local_eigh)
     elif op == "checked_eigh":
         w, z = checked_local_eigh(A)
     else:
         w, z = native_eigh(A)
+    vec_fin = jnp.all(jnp.isfinite(z), axis=(-2, -1))
+    w = jnp.where(vec_fin[..., None], w, jnp.nan)
     return (jnp.where(real[:, None], w, jnp.zeros((), w.dtype)),
             jnp.where(real[:, None, None], z, jnp.zeros((), z.dtype)))
 
@@ -616,11 +618,12 @@ def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = 
     Supports single-operand eigh ops (``eigh``, ``checked_eigh``, ``normal_eigh``)
     and two-operand ``solve_lu`` (``A, B``).  When ``rounds >= 2`` and ``shifted=False``,
     inlines ``_face_to_batch`` (fused pair for ``solve_lu``), local compute, and
-    ``_batch_to_face`` into ONE outer ``shard_map`` wrapping a 1-stage software-pipelined
-    ``lax.scan`` (prefetching ``A_next`` and deferring ``Z_prev`` writeback overlapped
-    with ``local_op(A_cur)``), halving micro-slice ``m`` when ``local_share >= 2`` so
-    peak whole-matrix HBM stays <= non-pipelined HBM.  ``shifted=True`` stays on the
-    non-pipelined path.
+    ``_batch_to_face`` into ONE outer ``shard_map``: when ``local_share >= 2``, halves
+    micro-slice ``m`` and runs a 1-stage software-pipelined ``lax.scan`` (prefetching
+    ``A_next`` and deferring ``Z_prev`` writeback overlapped with ``local_op(A_cur)``);
+    when ``local_share < 2``, runs a sequential ``lax.scan`` inside the same single
+    ``shard_map`` so peak whole-matrix HBM stays at 1 matrix per rank (matching
+    ``analytic_op_bytes``).  ``shifted=True`` stays on the non-pipelined path.
     """
     nb = int(ops[0].shape[0])
     rounds = max(1, min(int(rounds), nb))
@@ -720,6 +723,15 @@ def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = 
                         )
 
                     out_all = (jnp.zeros((nb, n), real_dt), jnp.zeros_like(a_loc))
+
+                if local_share0 < 2 or n_rounds < 2:
+                    scan_starts = np.asarray(starts, np.int32)
+
+                    def _seq_step(out_all_c, start):
+                        return _writeback(out_all_c, start, _compute(_fetch(start))), None
+
+                    out_all, _ = jax.lax.scan(_seq_step, out_all, scan_starts, unroll=1)
+                    return out_all
 
                 in_0 = _fetch(starts[0])
                 in_cur = _fetch(starts[1])
