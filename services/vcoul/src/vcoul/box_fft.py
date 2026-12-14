@@ -47,7 +47,12 @@ def _round_up_fft_size(n: int, max_prime: int = 5) -> int:
     Mirrors BGW's setup_FFT_sizes / check_FFT_size with Nfac=3,
     which allows only factors of 2, 3, 5.
     """
-    primes = [2, 3, 5, 7, 11, 13][:max_prime]
+    n = int(n)
+    if n <= 1:
+        return 1
+    primes = [p for p in (2, 3, 5, 7, 11, 13) if p <= max_prime]
+    if not primes:
+        raise ValueError(f"max_prime must be >= 2; got {max_prime!r}")
     while True:
         rem = n
         for p in primes:
@@ -87,10 +92,8 @@ def compute_vcoul_box(
     bdot = np.asarray(bdot, dtype=np.float64)
     gvecs = np.asarray(gvecs, dtype=int)
 
-    # --- Step 1: Set up FFT grids ---
-    # Nfft: rounded-up FFT-friendly version of the WFN FFT grid
-    Nfft = np.array([_round_up_fft_size(int(g)) for g in fft_grid])
-    # dNfft: denser grid for real-space potential (n_in_box × Nfft)
+    # --- Step 1: Set up dense FFT grid ---
+    # dNfft: denser smooth grid for real-space potential (n_in_box × fft_grid)
     dkmax = fft_grid * N_IN_BOX
     dNfft = np.array([_round_up_fft_size(int(g)) for g in dkmax])
 

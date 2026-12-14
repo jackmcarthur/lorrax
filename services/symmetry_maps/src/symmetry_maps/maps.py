@@ -257,14 +257,10 @@ def map_full_kpoints_to_irreducible(
             f"positive, got {tol!r}.")
 
     images = np.einsum("sij,kj->ksi", sym, stored, optimize=True)
-    images = np.mod(images, 1.0)
-    images[images > 0.99999] = 0.0
-    full_wrapped = np.mod(full, 1.0)
-    full_wrapped[full_wrapped > 0.99999] = 0.0
 
-    # The same elementwise test |S k_bar - k| < tol on every (full row,
-    # stored row, operation), evaluated over bounded blocks of full rows
-    # (at most 2**24 compared coordinates per block) instead of one Python
+    # Exact minimum-image elementwise test |wrap(S k_bar - k)| < tol on every
+    # (full row, stored row, operation), evaluated over bounded blocks of full
+    # rows (at most 2**24 compared coordinates per block) instead of one Python
     # iteration per (full row, stored row): 8.5M iterations and 61 s at
     # Fe 20^3 (8000 x 1062 x 16).  The registered tie break is kept: the
     # HIGHEST stored row with any hit wins, then its LOWEST operation.
@@ -274,10 +270,10 @@ def map_full_kpoints_to_irreducible(
     matched = np.zeros(n_full, dtype=bool)
     block = max(1, (1 << 24) // (n_stored * n_sym * 3))
     for f0 in range(0, n_full, block):
-        target = full_wrapped[f0:f0 + block]
-        hit = np.all(
-            np.abs(images[None, :, :, :] - target[:, None, None, :]) < tol,
-            axis=3)                                   # (block, stored, sym)
+        target = full[f0:f0 + block]
+        delta = images[None, :, :, :] - target[:, None, None, :]
+        delta -= np.rint(delta)
+        hit = np.all(np.abs(delta) < tol, axis=3)     # (block, stored, sym)
         row_hit = hit.any(axis=2)
         any_hit = row_hit.any(axis=1)
         last = (n_stored - 1
@@ -3048,7 +3044,7 @@ class SymMaps:
     def _wrap_to_bz(kpts):
         """Wrap crystal-coordinate vectors into the first Brillouin zone."""
         wrapped = np.mod(np.asarray(kpts, dtype=np.float64), 1.0)
-        wrapped[wrapped > 0.99999] = 0.0
+        wrapped[wrapped > 1.0 - 1.0e-12] = 0.0
         return wrapped
 
     @staticmethod
@@ -3489,7 +3485,7 @@ class SymMaps:
                     )
                 return kg0
             q_inzone = np.mod(q_full, 1.0)
-            q_inzone[q_inzone > 0.9999] = 0.0
+            q_inzone[q_inzone > 1.0 - 1.0e-12] = 0.0
             return np.rint(q_inzone - q_full).astype(np.int32)
 
         k_full = np.asarray(self.unfolded_kpts[nk], dtype=np.float64)

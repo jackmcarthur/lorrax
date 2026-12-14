@@ -191,6 +191,52 @@ TOLERANCE_RANGE = (1.0, 10.0)
 #: The left window is "there" where its density exceeds this (bohr^-3): the
 #: material volume of the skin law, and of the by-hand line of the log.
 MATERIAL_DENSITY = 1.0e-3
+#: Outer valence-density cutoff (bohr^-3, ~3.5 A from outermost nuclei): below this,
+#: deep vacuum receives exact zero k-means weight while (VACUUM_SUPPORT_DENSITY,
+#: MATERIAL_DENSITY) smoothly tapers across the ~2 A bound-conduction / vdW surface skin.
+VACUUM_SUPPORT_DENSITY = 1.0e-5
+
+
+def material_support_weight(
+    rho_val,
+    cell_volume: float,
+    *,
+    n_val_electrons: float,
+    material_density: float = MATERIAL_DENSITY,
+    vacuum_density: float = VACUUM_SUPPORT_DENSITY,
+) -> tuple:
+    """Compactly supported C^1 valence-density envelope ``m in [0, 1]`` and ``vacuum_fraction``.
+
+    Rescales ``rho_val`` to ``n_val_electrons`` (electrons / bohr^3). Because valence
+    density decays exponentially into vacuum (``rho ~ exp(-2 kappa z)``), a cubic
+    smoothstep in ``ln(rho_val)`` between ``vacuum_density`` and ``material_density``
+    is a linear-in-distance taper over the ~2 A surface/Rydberg skin:
+      * ``rv >= material_density``  -> ``m == 1.0`` (full conduction-included Tr(D_L D_R) weight)
+      * ``vacuum_density < rv < material_density`` -> ``t^2 (3 - 2t)`` in log-density
+      * ``rv <= vacuum_density``    -> ``m == 0.0`` (exact zero in deep vacuum)
+    Falls back to all-ones if no grid point exceeds ``vacuum_density``.
+    """
+    import numpy as np
+    rv = np.maximum(np.asarray(rho_val, dtype=np.float64), 0.0)
+    omega = float(cell_volume)
+    dv = omega / max(rv.size, 1)
+    total = float(rv.sum()) * dv
+    if rv.size == 0 or total <= 0.0 or omega <= 0.0 or float(n_val_electrons) <= 0.0:
+        return np.ones_like(rv, dtype=np.float64), 0.0
+    rv = rv * (float(n_val_electrons) / total)
+    vac_mask = rv <= float(vacuum_density)
+    vac_frac = float(np.mean(vac_mask))
+    if bool(np.all(vac_mask)):
+        return np.ones_like(rv, dtype=np.float64), vac_frac
+    lo = math.log(float(vacuum_density))
+    hi = math.log(float(material_density))
+    if hi <= lo:
+        return (~vac_mask).astype(np.float64), vac_frac
+    safe_rv = np.where(vac_mask, float(vacuum_density), rv)
+    t = np.clip((np.log(safe_rv) - lo) / (hi - lo), 0.0, 1.0)
+    m = t * t * (3.0 - 2.0 * t)
+    m = np.where(vac_mask, 0.0, np.where(rv >= float(material_density), 1.0, m))
+    return m, vac_frac
 #: What the fitted and blind spectra cover: window tops (spinor bands), atoms
 #: per cell, residual.  ``(low, high)`` each.
 TESTED = {"L": (8, 72), "B": (40, 380), "atoms": (1, 8), "J_v": (1e-5, 1e-3)}
@@ -348,7 +394,8 @@ class PhaseSpace:
 
 def phase_space_floor(rho_left, rho_right, cell_volume: float, *,
                       left_bands: float, right_bands: float, n_atoms: int,
-                      residuals, n_bins: int = 70, n_k: int = 400
+                      residuals, n_bins: int = 70, n_k: int = 400,
+                      rho_occ=None, n_occ_spinor: float | None = None
                       ) -> PhaseSpace:
     """N_floor(J) from the densities of the two band windows (module
     docstring).
@@ -378,12 +425,23 @@ def phase_space_floor(rho_left, rho_right, cell_volume: float, *,
         raise ValueError("phase_space_floor needs positive densities and volume")
     rl = rl * (float(left_bands) / (rl.sum() * dv))
     rb = rb * (float(right_bands) / (rb.sum() * dv))
+    if rho_occ is not None and n_occ_spinor is not None and float(n_occ_spinor) > 0.0:
+        rv = np.maximum(np.asarray(rho_occ, dtype=np.float64).ravel(), 0.0)
+        if rv.size == rl.size and rv.sum() > 0.0:
+            rv_scaled = rv * (float(n_occ_spinor) / (rv.sum() * dv))
+            support, _ = material_support_weight(
+                rv_scaled, omega, n_val_electrons=float(n_occ_spinor))
+            rl = rl * support
+            material = rv_scaled > MATERIAL_DENSITY
+        else:
+            material = rl > MATERIAL_DENSITY
+    else:
+        material = rl > MATERIAL_DENSITY
     rb = np.maximum(rb, rl)                  # the right window holds the left one
     k_l = (3.0 * np.pi ** 2 * rl) ** (1.0 / 3.0)
     k_b = (3.0 * np.pi ** 2 * rb) ** (1.0 / 3.0)
     edge = dv * float(np.sum((k_l + k_b) ** 3)) / (6.0 * np.pi ** 2)
 
-    material = rl > MATERIAL_DENSITY
     if not material.any():
         material = np.ones_like(material)
     omega_mat = omega * float(material.mean())
@@ -432,7 +490,8 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
                            n_electrons: float, atomic_numbers,
                            tolerance_mev: float = DEFAULT_TOLERANCE,
                            n_semicore: float | None = None,
-                           densities=None, cell_volume: float | None = None):
+                           densities=None, cell_volume: float | None = None,
+                           rho_occ=None):
     """``(rule, species)`` for the selector's windows.
 
     ``left`` and ``right`` are 0-based half-open band windows of the file and
@@ -483,7 +542,9 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
                 for t in tolerances]
     space = phase_space_floor(
         densities[0], densities[1], cell_volume, left_bands=L, right_bands=B,
-        n_atoms=n_atoms, residuals=residual)
+        n_atoms=n_atoms, residuals=residual,
+        rho_occ=rho_occ,
+        n_occ_spinor=(n_occ_full if rho_occ is not None else None))
     floor = space.floors
     b_mat = min(B, max(space.right_material, L))
     hand = count_rule(L=L, B=b_mat, n_occ=n_occ, n_atoms=n_atoms,
@@ -502,7 +563,8 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
 
 __all__ = [
     "A_ATOM", "A_BAND", "AUTO_COUNT", "BUFFER", "CountRule", "J_V_MAX",
-    "DEFAULT_TOLERANCE", "GAMMA", "MATERIAL_DENSITY", "PhaseSpace",
+    "DEFAULT_TOLERANCE", "GAMMA", "MATERIAL_DENSITY", "VACUUM_SUPPORT_DENSITY",
+    "material_support_weight", "PhaseSpace",
     "count_argument", "phase_space_floor",
     "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "TOLERANCE_RANGE", "UNREFINED", "count_rule",
     "residual_coefficients", "same_tolerance", "tolerance_argument", "J5", "Q_EPS", "P_BAND", "HARD_SHELL_Z",

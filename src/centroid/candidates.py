@@ -132,6 +132,11 @@ def refuse_unless_select_certified(
     # this as INFO = the order of the leading minor that failed; the
     # equivalent here is the STEP it failed on and the candidate ROW that
     # carried it, and both are named rather than left to be re-derived.
+    if not np.isfinite(d_min) or not np.isfinite(float(d0max)):
+        raise RuntimeError(
+            f"pivoted-Cholesky REFUSES: non-finite Schur diagonal or Gram scale "
+            f"(d_min={d_min!r}, d0max={d0max!r})."
+        )
     if d_min < -floor:
         where = (f"candidate row {at_row} at step "
                  f"{'the initial diagonal' if at_step < 0 else at_step}"
@@ -279,6 +284,11 @@ def emit_complete_groups(cand_idx, dense_group_id, piv):
 def unpicked_over_floor(d_final, d0max, tol_rel) -> float:
     """Largest never-picked residual over the select's floor tol·max d0."""
     d_final = np.asarray(d_final)
+    if not np.all(np.isfinite(d_final)) or not np.isfinite(float(d0max)):
+        raise RuntimeError(
+            f"pivoted-Cholesky REFUSES: non-finite unpicked residual or Gram scale "
+            f"(d0max={d0max!r})."
+        )
     tol = (float(np.sqrt(np.finfo(d_final.dtype).eps)) if tol_rel is None
            else float(tol_rel))
     return float(np.max(d_final, initial=0.0)) / (tol * float(d0max))

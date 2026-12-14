@@ -182,16 +182,10 @@ def exact_translations(tau) -> np.ndarray:
     """``tau (n_sym, 3)`` with every component within ``TAU_SNAP_TOL`` of a fraction of denominator at most
     ``TAU_DENOMINATOR`` replaced by that fraction (others unchanged).
 
-    The space-group finder accepts translations to 1e-6, the point lattice needs them to a hundredth of a step
-    (2e-8 at 484000 points): a screw axis read as 1/2 + 5e-8 would otherwise refuse the lattice.
+    Delegates to :func:`symmetry_maps.exact_translations` (single authoritative owner).
     """
-    from fractions import Fraction
-    t = np.asarray(tau, dtype=np.float64).copy()
-    for idx in np.ndindex(t.shape):
-        frac = Fraction(float(t[idx])).limit_denominator(TAU_DENOMINATOR)
-        if abs(float(frac) - float(t[idx])) <= TAU_SNAP_TOL:
-            t[idx] = float(frac)
-    return t
+    from symmetry_maps import exact_translations as _exact_translations
+    return _exact_translations(tau, tol=TAU_SNAP_TOL, max_denominator=TAU_DENOMINATOR)
 
 
 def require_charge_channel(density_mode: str) -> None:
@@ -1393,18 +1387,24 @@ def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes:
     grid = tuple(int(v) for v in en.oversampled_grid(g_bounds, w=w, sigma=sigma))
     sizes = (f"kernel {2 * w} per axis, oversampling {sigma:g}, grid {grid}, {per_dev / 2.0 ** 30:.1f} GiB per "
              f"device against {allowed / 2.0 ** 30:.1f} allowed")
-    if n_pw >= FACE_GRID_MIN_PW and per_dev <= allowed:
-        return (int(w), float(sigma)), f"  [refine] orbitals at the points: interpolated from grids built once; {sizes}"
-    why = (f"at most {n_pw} plane waves per k, fewer than {FACE_GRID_MIN_PW}" if n_pw < FACE_GRID_MIN_PW
-           else "the grids do NOT fit")
+    if n_pw >= FACE_GRID_MIN_PW:
+        if per_dev <= allowed:
+            return (int(w), float(sigma)), f"  [refine] orbitals at the points: interpolated from grids built once; {sizes}"
+        return (int(w), float(sigma)), (
+            f"  [refine] orbitals at the points: streamed NUFFT grids (host-spilled, exceeds "
+            f"{allowed / 2.0 ** 30:.1f} GiB/dev); {sizes}"
+        )
+    why = f"at most {n_pw} plane waves per k, fewer than {FACE_GRID_MIN_PW}"
     return "direct", (f"  [refine] orbitals at the points: plane-wave sum at every evaluation, sharded over k "
                       f"({why}); {sizes}")
 
 
 def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: int, n_dev: int,
-                     *, n_k_stored: int | None = None) -> float:
-    """Bytes per card of the face step's orbital source (``(k, b)``-sharded grids or ``<= 512 MiB`` chunked direct)."""
-    from .refine_face import _EXACT_PHASE_BYTES, grid_bytes_per_device
+                     *, n_k_stored: int | None = None, limit_bytes: float | None = None) -> float:
+    """Bytes per card of the face step's orbital source (``(k, b)``-sharded / streamed NUFFT grids or chunked direct)."""
+    from .refine_face import (
+        _EXACT_PHASE_BYTES, _U_GRID_RESIDENT_FRACTION, _kb_grid_layout, grid_bytes_per_device,
+    )
     from .refine_objective import _g_bounds_from_miller
 
     live = np.asarray(live, dtype=bool)
@@ -1414,8 +1414,18 @@ def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: i
         k_loc = -(-nk_s // max(1, int(n_dev)))
         return 16.0 * k_loc * int(n_bands) * int(n_s) * n_g + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES))
     safe = np.where(live[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
-    return float(grid_bytes_per_device(nk_s, int(n_bands) * int(n_s), _g_bounds_from_miller(safe, live), n_dev,
-                                       int(orbitals[0]), float(orbitals[1])))
+    n_ch = int(n_bands) * int(n_s)
+    raw = float(grid_bytes_per_device(nk_s, n_ch, _g_bounds_from_miller(safe, live), n_dev,
+                                      int(orbitals[0]), float(orbitals[1])))
+    if limit_bytes is not None and raw > _U_GRID_RESIDENT_FRACTION * float(limit_bytes):
+        _, _, _, n_slots = _kb_grid_layout(nk_s, n_ch, max(1, int(n_dev)))
+        slots_per_dev = max(1, n_slots // max(1, int(n_dev)))
+        if slots_per_dev > 1:
+            slot_bytes = raw / float(slots_per_dev)
+            u_budget = _U_GRID_RESIDENT_FRACTION * float(limit_bytes)
+            k_res = max(1, min(slots_per_dev, int(u_budget // max(1.0, slot_bytes))))
+            return float(k_res) * slot_bytes
+    return raw
 
 
 def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int, n_probes: int, n_validation: int,
@@ -1560,7 +1570,7 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
             n_validation=VALIDATION_PROBES, sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch,
             n_judged=judged, n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
             orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev,
-                                         n_k_stored=n_k_stored),
+                                         n_k_stored=n_k_stored, limit_bytes=limit),
             limit_bytes=limit, route=how, q_group=q_group, solver_bytes=solver,
             cholesky_mesh=use_chol, provider_context_bytes=ctx_bytes)
 

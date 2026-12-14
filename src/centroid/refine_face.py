@@ -45,7 +45,11 @@ from common.collectives import (
     allocate_q_host_spill,
     device_put_process_local,
     device_put_process_local_cached,
+    is_host_spill,
+    is_q_spill,
     ordered_psum,
+    q_host_spill_nbytes,
+    release_host_spill,
     restore_q_host_spill_streaming,
     slice_host_spill,
     write_q_host_slice,
@@ -103,22 +107,22 @@ FACE_PHASE_A_RIDGE: float = 1e-9  # Phase A regularization for 2-phase continuat
 
 
 def _release_L_host_entry(entry) -> None:
-    """Release a host-cached ``L_q`` entry (``QHostSpill`` or plain shard dict)."""
+    """Release a host-cached ``L_q`` entry (host/disk spill or plain shard dict)."""
     if entry is None:
         return
-    if isinstance(entry, QHostSpill):
-        entry.delete()
+    if is_host_spill(entry):
+        release_host_spill(entry)
         return
-    if isinstance(entry, tuple) and entry and isinstance(entry[0], QHostSpill):
-        entry[0].delete()
+    if isinstance(entry, tuple) and entry and is_host_spill(entry[0]):
+        release_host_spill(entry[0])
 
 
 def _safe_delete_arr(arr) -> None:
-    """Idempotently delete a device array, Cholesky handle, ``QHostSpill``, or ``lu_fallback`` tuple."""
+    """Idempotently delete a device array, Cholesky handle, host/disk spill, or ``lu_fallback`` tuple."""
     if arr is None:
         return
-    if isinstance(arr, QHostSpill):
-        arr.delete()
+    if is_host_spill(arr):
+        release_host_spill(arr)
         return
     if isinstance(arr, tuple) and arr and arr[0] == "lu_fallback":
         if len(arr) > 2:
@@ -267,12 +271,8 @@ def _host_ram_per_process_bytes(mesh) -> float:
 def _u_grid_spill_process_bytes(src: dict) -> float:
     """Actual host RAM bytes held in THIS process by ``src['u_grid_spill']``."""
     sp = src.get("u_grid_spill")
-    if isinstance(sp, QHostSpill):
-        total = 0.0
-        for q_sh in sp.q_shards:
-            if isinstance(q_sh, dict):
-                total += sum(float(v.nbytes) for v in q_sh.values())
-        return total
+    if is_q_spill(sp):
+        return float(q_host_spill_nbytes(sp))
     return 0.0
 
 
@@ -434,7 +434,11 @@ def _trs_fold_gx(gx_full, trs_parent, trs_is_conj, nk_ibz: int):
 # ── orbitals at the points (zero dX/du storage, <= 512 MiB direct chunks) ────────────────────────────────────────────
 def _x_direct_eval_program(mesh, point_chunk: int, n_pad: int, point_sharded: bool):
     """Values-only plane-wave sum ``X`` in ``<= _EXACT_PHASE_BYTES`` point chunks (never stores ``dX/du``)."""
-    key = ("x_direct_eval", mesh, int(point_chunk), int(n_pad), bool(point_sharded))
+    key = (
+        ("x_values", mesh, int(point_chunk))
+        if (int(n_pad) == 0 and not point_sharded)
+        else ("x_direct_eval", mesh, int(point_chunk), int(n_pad), bool(point_sharded))
+    )
     if key not in _PROGRAMS:
         axes = tuple(mesh.axis_names)
         n_dev = int(mesh.devices.size)
@@ -544,37 +548,6 @@ def _direct_point_chunk(
     """Bounded point chunk ``pc`` using true per-G bytes (16 values-only, 32 pullback)."""
     phase_cap = _direct_phase_budget_bytes(card)
     return max(1, min(int(n_points), int(phase_cap // (max(1, int(bytes_per_g)) * max(1, int(ng))))))
-
-
-def _x_values_program(mesh, point_chunk: int):
-    """``X (nk_pad, n_b, n_s, N)`` alone by the plane-wave sum, k-sharded, points in chunks of ``point_chunk``."""
-    key = ("x_values", mesh, int(point_chunk))
-    if key not in _PROGRAMS:
-        axes = tuple(mesh.axis_names)
-
-        def local(psi, miller, live, kpts, u):
-            n = u.shape[0]
-            pc = max(1, min(int(point_chunk), n))
-            nt = -(-n // pc)
-            u_pad = jnp.pad(u, ((0, nt * pc - n), (0, 0))) if nt * pc > n else u
-
-            def one_k(a):
-                c, g, lv, kv = a
-                gk = g.astype(jnp.float64) + kv[None, :]
-                nb, ns, ng = c.shape
-                c2 = c.reshape(nb * ns, ng)
-
-                def one_chunk(u_c):
-                    return c2 @ jnp.where(lv[:, None], jnp.exp((2j * jnp.pi) * (gk @ u_c.T)), 0.0)
-                if nt == 1:
-                    val = one_chunk(u_pad)
-                else:
-                    val = jnp.moveaxis(lax.map(one_chunk, u_pad.reshape(nt, pc, 3)), 0, 1).reshape(nb * ns, nt * pc)
-                return val[:, :n].reshape(nb, ns, n)
-            return lax.map(one_k, (psi, miller, live, kpts))
-        _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(axes),) * 4 + (P(),),
-                                           out_specs=P(axes), check_vma=False))
-    return _PROGRAMS[key]
 
 
 def _x_grid_eval_program(mesh, w: int, sigma: float, chunk_bytes: int, nk_stored: int, nb: int, ns: int,
@@ -1853,7 +1826,7 @@ def _exact_values(exact: RefineProblem, u, n_log: int, mesh, *, band_slice: tupl
         if point_sharded:
             x_s = _x_direct_eval_program(mesh, point_chunk, npad, True)(*held, u)[:nk_stored]
         else:
-            x_k = _x_values_program(mesh, point_chunk)(*held, u)
+            x_k = _x_direct_eval_program(mesh, point_chunk, 0, False)(*held, u)
             x_s = _everywhere(mesh)(x_k)[:nk_stored]
             _safe_delete_arr(x_k)
     finally:
@@ -4673,8 +4646,8 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
         total = 0.0
         for ent in pcg["L_host"].values():
             sp_e = ent[0] if isinstance(ent, tuple) and ent else ent
-            if isinstance(sp_e, QHostSpill) and sp_e.q_shards and sp_e.q_shards[0]:
-                total += sum(float(v.nbytes) for v in sp_e.q_shards[0].values())
+            if is_q_spill(sp_e):
+                total += float(q_host_spill_nbytes(sp_e))
             elif isinstance(sp_e, dict):
                 total += sum(float(v.nbytes) for v in sp_e.values())
         return total
@@ -4708,7 +4681,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
         if entry is None:
             return False
         first = entry[0] if isinstance(entry, tuple) and entry else entry
-        if isinstance(first, QHostSpill):
+        if is_q_spill(first):
             return np.dtype(first.dtype) in (np.dtype(np.float32), np.dtype(np.complex64))
         if isinstance(first, dict) and first:
             dt = np.dtype(next(iter(first.values())).dtype)

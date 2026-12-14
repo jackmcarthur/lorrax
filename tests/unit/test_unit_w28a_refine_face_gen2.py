@@ -416,10 +416,12 @@ def test_w28a_subtile_outer_allq_trs_gram_parity_and_host_grouping(monkeypatch, 
         assert rel_g < 1e-13, f"ns={ns}: all-q TRS Gram grad err = {rel_g:.3e}"
         rf.release()
 
-        # Host-RAM-bounded q-grouping: restrict host RAM to 1 spilled q -> groups of 2 (3 passes for 5 q!)
+        # Host-RAM-bounded q-grouping: disable GPU-resident Gram (1 q GPU-resident) and restrict unified host RAM
+        # to 1.5 spilled q-tiles -> g_width = 1 GPU + 1 host = 2 -> 3 passes for 5 q!
         n_pad = rf._padded_extent(len(rows), mesh, for_mesh=True)
         g_tile_bytes = 16.0 * n_pad * n_pad / 4.0
-        monkeypatch.setattr(rf, "_host_ram_per_rank_bytes", lambda _m: (1.5 * g_tile_bytes) / rf._GRAM_HOST_FRACTION)
+        monkeypatch.setattr(rf, "FACE_GRAM_GPU_RESIDENT", False)
+        monkeypatch.setattr(rf, "_host_ram_per_rank_bytes", lambda _m: (1.5 * g_tile_bytes) / rf._UNIFIED_HOST_FRACTION)
         got_grp = rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals="direct", route="mesh")
         assert rf._STATE["last_mesh"]["allq_gram_passes"] == 3, rf._STATE["last_mesh"]
         np.testing.assert_allclose([got_grp.value, got_grp.j_v, got_grp.j_x],
@@ -509,7 +511,7 @@ def test_w28a_two_phase_continuation_and_1slot_ugrid_streaming_and_l2_cap(monkey
         )
         assert rf._STATE["last_two_phase"]["used"] is False
         assert np.isfinite(res_1p.value) and res_1p.value <= res_1p.value_start
-        # Verify n_q = 5 (< 8) stays single-phase when two_phase=None (default)
+        # Verify n_q = 5 (>= 4) auto-triggers 2-phase when two_phase=None, while n_q = 3 (< 4) stays single-phase
         rf.release()
         prob_5q = prob_8q._replace(
             kq=prob_8q.kq[:5],
@@ -521,18 +523,31 @@ def test_w28a_two_phase_continuation_and_1slot_ugrid_streaming_and_l2_cap(monkey
             mesh=mesh, fine_lattice=t.FINE, max_iters=8, stop=(3, 0.03),
             orbitals="direct", route="owners", accept_cap=True, two_phase=None,
         )
-        assert rf._STATE["last_two_phase"]["used"] is False
+        assert rf._STATE["last_two_phase"]["used"] is True
         assert np.isfinite(res_5q_auto.value)
-        # Verify explicit two_phase=True still enables 2-phase on n_q = 5 with ridge_a = 1e-9
         rf.release()
-        res_5q_explicit = rf.refine_face_two_phase(
-            prob_5q, rows_start, t.BOX, W, w_tau, t.AVEC,
+        prob_3q = prob_8q._replace(
+            kq=prob_8q.kq[:3],
+            couplings=prob_8q.couplings[:3],
+            q_weight=np.ones(3, dtype=np.float64),
+        )
+        res_3q_auto = rf.refine_face_two_phase(
+            prob_3q, rows_start, t.BOX, W, w_tau, t.AVEC,
+            mesh=mesh, fine_lattice=t.FINE, max_iters=8, stop=(3, 0.03),
+            orbitals="direct", route="owners", accept_cap=True, two_phase=None,
+        )
+        assert rf._STATE["last_two_phase"]["used"] is False
+        assert np.isfinite(res_3q_auto.value)
+        # Verify explicit two_phase=True still enables 2-phase on n_q = 3 with ridge_a = 1e-9
+        rf.release()
+        res_3q_explicit = rf.refine_face_two_phase(
+            prob_3q, rows_start, t.BOX, W, w_tau, t.AVEC,
             mesh=mesh, fine_lattice=t.FINE, max_iters=8, stop=(3, 0.03),
             orbitals="direct", route="owners", accept_cap=True, two_phase=True,
         )
-        info_5q = rf._STATE["last_two_phase"]
-        assert info_5q["used"] is True and info_5q["ridge_a"] == pytest.approx(1e-9)
-        assert np.isfinite(res_5q_explicit.value)
+        info_3q = rf._STATE["last_two_phase"]
+        assert info_3q["used"] is True and info_3q["ridge_a"] == pytest.approx(1e-9)
+        assert np.isfinite(res_3q_explicit.value)
     finally:
         rf.release()
 

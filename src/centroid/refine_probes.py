@@ -27,7 +27,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 from common.collectives import (
     device_put_process_local, device_put_process_local_cached, ordered_psum, ordered_psum_scatter,
 )
-from common.fourier_plan import LocalFourierPlan
+from common.sphere_fft import SphereBoxPlan
 from .refine_objective import (
     _fetch_ibz_parent_gpu, _g_bounds_from_miller, _ibz_g_unfold_tables, _ibz_has_scalar_gauge,
     _ibz_psi_resident, _is_id_k_mask, _psi_shape_cached, _resident,
@@ -117,8 +117,9 @@ def _axis_supports(g_int: np.ndarray, mask: np.ndarray | None, grid) -> tuple[np
     return tuple(sups)
 
 
-def _flat_compact(g_int: np.ndarray, grid, sups, mask: np.ndarray | None = None) -> np.ndarray:
-    """Map signed Miller ``(..., 3)`` into compact C-order box ``(len(s0), len(s1), len(s2))`` (dead -> 0)."""
+def _flat_compact(g_int: np.ndarray, grid, sups, mask: np.ndarray | None = None,
+                  *, dead_value: int = 0) -> np.ndarray:
+    """Map signed Miller ``(..., 3)`` into compact C-order box ``(len(s0), len(s1), len(s2))``."""
     n = np.asarray(grid, dtype=np.int64)
     g = np.asarray(g_int, dtype=np.int64)
     s0, s1, s2 = sups
@@ -127,7 +128,20 @@ def _flat_compact(g_int: np.ndarray, grid, sups, mask: np.ndarray | None = None)
     i1 = np.searchsorted(s1, np.mod(g[..., 1], n[1]))
     i2 = np.searchsorted(s2, np.mod(g[..., 2], n[2]))
     flat = ((i0 * k1 + i1) * k2 + i2).astype(np.int32)
-    return np.where(np.asarray(mask, dtype=bool), flat, np.int32(0)) if mask is not None else flat
+    return np.where(np.asarray(mask, dtype=bool), flat, np.int32(dead_value)) if mask is not None else flat
+
+
+def _probe_sphere_plans(grid, w_sups, l_sups, r_sups, mesh):
+    """Build canonical ``SphereBoxPlan`` + pruned FFT plans for ``(probe, left, right)``."""
+    splan_w = SphereBoxPlan.from_supports(grid, *w_sups)
+    splan_l = SphereBoxPlan.from_supports(grid, *l_sups)
+    splan_r = SphereBoxPlan.from_supports(grid, *r_sups)
+    return (
+        splan_w, splan_l,
+        splan_w.plan_to_rbox(norm="backward", mesh=mesh),
+        splan_l.plan_to_rbox(norm="backward", mesh=mesh),
+        splan_r.plan_to_gsphere(norm="backward", mesh=mesh),
+    )
 
 
 def _ibz_ul_host(problem, grid):
@@ -404,10 +418,12 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     if ibz_host is not None:
         parent_k = ibz_host[1]
         l_sups = _axis_supports(miller[parent_k], live[parent_k], grid)
-        a_l = _flat_compact(miller[parent_k], grid, l_sups, mask=live[parent_k])
+        ml_box = int(len(l_sups[0]) * len(l_sups[1]) * len(l_sups[2]))
+        a_l = _flat_compact(miller[parent_k], grid, l_sups, mask=live[parent_k], dead_value=ml_box)
     else:
         l_sups = _axis_supports(miller, live, grid)
-        a_l = _flat_compact(miller, grid, l_sups, mask=live)
+        ml_box = int(len(l_sups[0]) * len(l_sups[1]) * len(l_sups[2]))
+        a_l = _flat_compact(miller, grid, l_sups, mask=live, dead_value=ml_box)
     a_r = np.transpose(_flat_compact(ar_g, grid, r_sups, mask=ar_mask), (1, 0, 2))  # (nk, nq, n_G)
 
     kps = np.arange(nk_pad, dtype=np.int32)                         # canonical [0..nk_pad): matches k_cache 100%
@@ -479,20 +495,9 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
         return hit[1]
     _KERNEL.clear()
 
-    w_sh = tuple(int(len(a)) for a in w_sups)
-    l_sh = tuple(int(len(a)) for a in l_sups)
     r_sh = tuple(int(len(a)) for a in r_sups)
-    mw, ml_box, mr_out = int(np.prod(w_sh)), int(np.prod(l_sh)), int(np.prod(r_sh))
-
-    plan_w = LocalFourierPlan(
-        grid, (-3, -2, -1), sign=+1, norm="backward",
-        in_support={-3: w_sups[0], -2: w_sups[1], -1: w_sups[2]}, mesh=mesh)
-    plan_ul = LocalFourierPlan(
-        grid, (-3, -2, -1), sign=+1, norm="backward",
-        in_support={-3: l_sups[0], -2: l_sups[1], -1: l_sups[2]}, mesh=mesh)
-    plan_r = LocalFourierPlan(
-        grid, (-3, -2, -1), sign=-1, norm="backward",
-        out_support={-3: r_sups[0], -2: r_sups[1], -1: r_sups[2]}, mesh=mesh)
+    mr_out = int(np.prod(r_sh))
+    splan_w, splan_l, plan_w, plan_ul, plan_r = _probe_sphere_plans(grid, w_sups, l_sups, r_sups, mesh)
 
     use_ibz_stream = ibz_stream_mode > 0
     ibz_do_ng = ibz_stream_mode == 2
@@ -512,15 +517,13 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
         if hoist_w:
             if nbt == 1:
                 def _make_w_q1(xi_q):
-                    wb = jnp.zeros((pb, mw), xi_q.dtype).at[:, i_s].add(xi_q)
-                    return plan_w(wb.reshape(pb, w_sh[0], w_sh[1], w_sh[2]))
+                    return plan_w(splan_w.scatter_to_compact(xi_q, i_s, compact_index=True))
 
                 w_all = lax.map(_make_w_q1, xi[:, 0])               # (nq, pb, n1, n2, n3)
             else:
                 def _make_w_q(xi_q):
                     def _make_w_b(xi_b):
-                        wb = jnp.zeros((pb, mw), xi_b.dtype).at[:, i_s].add(xi_b)
-                        return plan_w(wb.reshape(pb, w_sh[0], w_sh[1], w_sh[2]))
+                        return plan_w(splan_w.scatter_to_compact(xi_b, i_s, compact_index=True))
 
                     return lax.map(_make_w_b, xi_q)
 
@@ -549,8 +552,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
                 return lax.map(one_batch_w, q_probe)
 
             def one_batch(xi_jb):
-                wb = jnp.zeros((pb, mw), u_blk.dtype).at[:, i_s].add(xi_jb)
-                w = plan_w(wb.reshape(pb, w_sh[0], w_sh[1], w_sh[2]))
+                w = plan_w(splan_w.scatter_to_compact(xi_jb, i_s, compact_index=True))
                 f = plan_r(w[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, mr_out)
                 t_g = jnp.take(f, ir_j, axis=-1, mode="clip").reshape(pb * n_blk, ns * ng)
                 out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
@@ -590,8 +592,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
 
                 def _make_ub_k(ka):
                     cb_k, il_k = ka
-                    box = jnp.zeros((lb, ns, ml_box), cb_k.dtype).at[:, :, il_k].add(cb_k)
-                    return plan_ul(box.reshape(lb, ns, l_sh[0], l_sh[1], l_sh[2]))
+                    return plan_ul(splan_l.scatter_to_compact(cb_k, il_k, compact_index=True))
 
                 if n_dev > 1:
                     ub_loc = lax.map(_make_ub_k, (cl_b, i_l))
@@ -620,8 +621,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
             if hoist_ul:
                 def _make_ul_k(ka):
                     cl_k, il_k = ka
-                    box = jnp.zeros((nl, ns, ml_box), cl_k.dtype).at[:, :, il_k].add(cl_k)
-                    return plan_ul(box.reshape(nl, ns, l_sh[0], l_sh[1], l_sh[2]))
+                    return plan_ul(splan_l.scatter_to_compact(cl_k, il_k, compact_index=True))
 
                 if n_dev > 1:
                     ul_loc = lax.map(_make_ul_k, (cl_arg, i_l))
@@ -661,15 +661,19 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
                             kg0_k[k_l], s_ph[k_l], is_id_k[k_l], n1, n2, n3)
 
                     if nlb == 1:
-                        box = jnp.zeros((nl, ns, ml_box), cl.dtype).at[:, :, il_k].add(cl)
-                        return _eval_u(_fin_u(plan_ul(box.reshape(nl, ns, l_sh[0], l_sh[1], l_sh[2]))), nl, ir_j, q_probe, crc)
+                        return _eval_u(
+                            _fin_u(plan_ul(splan_l.scatter_to_compact(cl, il_k, compact_index=True))),
+                            nl, ir_j, q_probe, crc,
+                        )
 
                     if nl_pad > nl:
                         cl = jnp.pad(cl, ((0, nl_pad - nl), (0, 0), (0, 0)))
 
                     def one_block(cb):
-                        box = jnp.zeros((lb, ns, ml_box), cb.dtype).at[:, :, il_k].add(cb)
-                        return _eval_u(_fin_u(plan_ul(box.reshape(lb, ns, l_sh[0], l_sh[1], l_sh[2]))), lb, ir_j, q_probe, crc)
+                        return _eval_u(
+                            _fin_u(plan_ul(splan_l.scatter_to_compact(cb, il_k, compact_index=True))),
+                            lb, ir_j, q_probe, crc,
+                        )
 
                     o = lax.map(one_block, cl.reshape(nlb, lb, ns, ng))
                     return jnp.moveaxis(o, 0, 2).reshape(nbt, pb, nl_pad, nb)[:, :, :nl]
@@ -819,20 +823,9 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, 
     ng_loc = int(ng_pad) // n_dev
     lb_tot = int(lb_loc) * n_dev
     m_r = int(np.prod(grid))
-    w_sh = tuple(int(len(a)) for a in w_sups)
-    l_sh = tuple(int(len(a)) for a in l_sups)
     r_sh = tuple(int(len(a)) for a in r_sups)
-    mw, ml_box, mr_out = int(np.prod(w_sh)), int(np.prod(l_sh)), int(np.prod(r_sh))
-
-    plan_w = LocalFourierPlan(
-        grid, (-3, -2, -1), sign=+1, norm="backward",
-        in_support={-3: w_sups[0], -2: w_sups[1], -1: w_sups[2]}, mesh=mesh)
-    plan_ul = LocalFourierPlan(
-        grid, (-3, -2, -1), sign=+1, norm="backward",
-        in_support={-3: l_sups[0], -2: l_sups[1], -1: l_sups[2]}, mesh=mesh)
-    plan_r = LocalFourierPlan(
-        grid, (-3, -2, -1), sign=-1, norm="backward",
-        out_support={-3: r_sups[0], -2: r_sups[1], -1: r_sups[2]}, mesh=mesh)
+    mr_out = int(np.prod(r_sh))
+    splan_w, splan_l, plan_w, plan_ul, plan_r = _probe_sphere_plans(grid, w_sups, l_sups, r_sups, mesh)
 
     sh_sp = PartitionSpec(axes)
     g_sp = PartitionSpec(None, None, axes)
@@ -840,13 +833,11 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, 
 
     def _make_w_batch(xb, i_s):
         # xb: (xi_p, ng_p) -> w_b: (xi_p, n1, n2, n3)
-        wb = jnp.zeros((xi_p, mw), xb.dtype).at[:, i_s].add(xb)
-        return plan_w(wb.reshape(xi_p, w_sh[0], w_sh[1], w_sh[2]))
+        return plan_w(splan_w.scatter_to_compact(xb, i_s, compact_index=True))
 
     def _make_ul(cl_loc, il_k):
         # cl_loc: (lb_loc, ns, ng) -> u_l: (lb_loc, ns, n1, n2, n3)
-        box = jnp.zeros((lb_loc, ns, ml_box), cl_loc.dtype).at[:, :, il_k].add(cl_loc)
-        return plan_ul(box.reshape(lb_loc, ns, l_sh[0], l_sh[1], l_sh[2]))
+        return plan_ul(splan_l.scatter_to_compact(cl_loc, il_k, compact_index=True))
 
     def _project_one_q(u_l, w_q, ir_j, crc_loc):
         # u_l: (lb_loc, ns, n1, n2, n3) [sharded by lb], w_q: (nbt, pb, n1, n2, n3) [rep],
@@ -1210,7 +1201,8 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     l_sups = _axis_supports(miller, live, grid)
     r_sups = _axis_supports(ar_g, ar_mask, grid)
     i_s_h = _flat_compact(pm, grid, w_sups)
-    a_l_h = _flat_compact(miller, grid, l_sups, mask=live)          # (nk, n_G)
+    ml_box = int(len(l_sups[0]) * len(l_sups[1]) * len(l_sups[2]))
+    a_l_h = _flat_compact(miller, grid, l_sups, mask=live, dead_value=ml_box)          # (nk, n_G)
     a_r_h = _flat_compact(ar_g, grid, r_sups, mask=ar_mask)         # (nq, nk, n_G)
     m_r = int(np.prod(grid))
 

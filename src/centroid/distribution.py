@@ -292,6 +292,60 @@ def grid_argmax(positions, scores, mesh: Mesh, grid_axis=MESH_AXES):
     return selected(positions, scores)
 
 
+def grid_weighted_random_points(positions, weights, n_c: int, key, *,
+                                n_logical: int, mesh: Mesh, grid_axis=MESH_AXES):
+    """Draw ``n_c`` weighted points without replacement via 2-stage distributed Gumbel-top-k.
+
+    Zero full-grid all-gather: each shard keeps only its local ``top_k(min(n_c, P_loc))``
+    and reduces hierarchically along each axis of ``grid_axis`` (``O(sqrt(P) * n_c)`` peak
+    on a 2D square mesh). Positive logical weights rank strictly above zero-weight logical
+    points (which break ties by ascending global index) and strictly above padding (``-inf``).
+    """
+    import jax.numpy as jnp
+    axes = require_axes(mesh, grid_axis, 'grid_weighted_random_points')
+    axis = axes[0] if len(axes) == 1 else axes
+    n_c = int(n_c)
+    n_log = int(n_logical)
+    mesh_shape = tuple(int(mesh.shape[a]) for a in axes)
+
+    @partial(shard_map, mesh=mesh,
+             in_specs=(PartitionSpec(axis, None), PartitionSpec(axis), PartitionSpec()),
+             out_specs=PartitionSpec(), check_vma=False)
+    def _sample(pts, w, prng_key):
+        p_loc = pts.shape[0]
+        shard_id = lax.axis_index(axis)
+        gidx = jnp.arange(p_loc, dtype=jnp.int64) + jnp.int64(shard_id) * p_loc
+        is_log = gidx < n_log
+        is_pos = is_log & jnp.isfinite(w) & (w > 0.0)
+        skey = jax.random.fold_in(prng_key, shard_id)
+        tiny = jnp.finfo(jnp.float64).tiny
+        eps = jnp.finfo(jnp.float64).eps
+        u = jax.random.uniform(skey, (p_loc,), dtype=jnp.float64,
+                               minval=tiny, maxval=1.0 - eps)
+        gumbel = -jnp.log(-jnp.log(u))
+        # Every finite w > 0 has log(max(w, tiny)) + gumbel >= -716.0.
+        # Logical zero-weight points sit in [-4.5e15, -1e4] (exact int in fp64,
+        # ascending gidx order), strictly below all positive weights and above -inf pad.
+        scores = jnp.where(
+            is_pos,
+            jnp.log(jnp.maximum(w.astype(jnp.float64), tiny)) + gumbel,
+            jnp.where(is_log, -1.0e4 - gidx.astype(jnp.float64), -jnp.inf),
+        )
+        k = min(n_c, p_loc)
+        sc, ix = lax.top_k(scores, k)
+        pt = pts[ix]
+        for ax_name, ax_size in zip(axes, mesh_shape):
+            if ax_size > 1:
+                sc = lax.all_gather(sc, ax_name, axis=0, tiled=True)
+                pt = lax.all_gather(pt, ax_name, axis=0, tiled=True)
+                k = min(n_c, sc.shape[0])
+                sc, ix = lax.top_k(sc, k)
+                pt = pt[ix]
+        return pt
+
+    return jax.jit(_sample)(positions, weights, key)
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # Grid-parallel iteration
 # ─────────────────────────────────────────────────────────────────────────

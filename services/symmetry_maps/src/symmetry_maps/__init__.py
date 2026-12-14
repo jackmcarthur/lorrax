@@ -285,6 +285,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "snap_representatives_to_lattice": ("symmetry_maps.lattice_rows", "snap_representatives_to_lattice"),
     "unfold_orbits_on_lattice": ("symmetry_maps.lattice_rows", "unfold_orbits_on_lattice"),
     # orbit_syms
+    "FFT_GRID_TAU_STEP_TOL": ("symmetry_maps.orbit_syms", "FFT_GRID_TAU_STEP_TOL"),
+    "TAU_SNAP_DENOMINATOR": ("symmetry_maps.orbit_syms", "TAU_SNAP_DENOMINATOR"),
+    "TAU_SNAP_TOL": ("symmetry_maps.orbit_syms", "TAU_SNAP_TOL"),
+    "exact_translations": ("symmetry_maps.orbit_syms", "exact_translations"),
+    "filter_lattice_invariant_group": ("symmetry_maps.orbit_syms", "filter_lattice_invariant_group"),
     "lattice_grid_point_group": ("symmetry_maps.orbit_syms", "lattice_grid_point_group"),
     "CLOSURE_TOL_DEFAULT": ("symmetry_maps.orbit_syms", "CLOSURE_TOL_DEFAULT"),
     "FULL_BZ_CONSEQUENCE": ("symmetry_maps.orbit_syms", "FULL_BZ_CONSEQUENCE"),
@@ -393,6 +398,11 @@ __all__ = [
     "snap_to_grid_and_split_wrap",
     "recover_atomic_space_group",
     "recover_symmorphic_density_point_group",
+    "exact_translations",
+    "filter_lattice_invariant_group",
+    "TAU_SNAP_DENOMINATOR",
+    "TAU_SNAP_TOL",
+    "FFT_GRID_TAU_STEP_TOL",
     # exact integer action on rows of a lattice (the FFT box or a centroid lattice)
     "lattice_integer_action", "require_invariant_lattice", "invariant_lattice", "fine_lattice",
     "unfold_orbits_on_lattice", "lattice_orbit_structure",

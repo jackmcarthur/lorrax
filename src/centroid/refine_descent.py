@@ -984,6 +984,34 @@ def _run_lbfgs_device_body(orb_pack, rows_pad0, lat_i32, m_logical, max_iters, w
     return fin[8], fin[6][0], fin[9], fin[10], fin[11], fin[5], fin[4], fin[6], fin[2]
 
 
+def _ops_in_descent_group(
+    R_ops: np.ndarray,
+    tau_ops: np.ndarray,
+    Rinv_desc: np.ndarray,
+    tau_desc: np.ndarray,
+    *,
+    tol: float = 1.0e-6,
+) -> bool:
+    """True iff every ``(R_ops[i], tau_ops[i])`` (``R = inv(Rinv)``) is in ``(Rinv_desc, tau_desc)``."""
+    R_desc = np.rint(np.linalg.inv(np.asarray(Rinv_desc, dtype=np.float64))).astype(np.int64)
+    t_desc = np.mod(np.asarray(tau_desc, dtype=np.float64), 1.0)
+    by_R: dict[bytes, list[np.ndarray]] = {}
+    for Rm, tm in zip(R_desc, t_desc):
+        by_R.setdefault(np.ascontiguousarray(Rm, dtype=np.int64).tobytes(), []).append(tm)
+    R_q = np.asarray(R_ops, dtype=np.float64)
+    R_q_int = np.rint(R_q).astype(np.int64)
+    if np.any(np.abs(R_q - R_q_int) > 1.0e-6):
+        return False
+    t_q = np.mod(np.asarray(tau_ops, dtype=np.float64), 1.0)
+    for Rm, tm in zip(R_q_int, t_q):
+        cands = by_R.get(np.ascontiguousarray(Rm, dtype=np.int64).tobytes())
+        if not cands:
+            return False
+        if not any(float(np.max(np.abs((tm - td) - np.rint(tm - td)))) <= tol for td in cands):
+            return False
+    return True
+
+
 def refine_points_device(problem, rows, lattice, Rinv, tau, avec, *, mesh, fine_lattice, max_iters: int,
                          stop: tuple[int, float], multiplicity_precond: bool = True,
                          accept_cap: bool = False, orbit_grad: bool = True,
@@ -1041,8 +1069,15 @@ def refine_points_device(problem, rows, lattice, Rinv, tau, avec, *, mesh, fine_
     rel_d = put_rep(np.float64(rel))
 
     tbl = ro._get_ibz_table(problem, ibz_tol) if ibz else None
+    if tbl is not None:
+        used_ops = np.unique(tbl.k_to_uniq)
+        if not _ops_in_descent_group(tbl.R_uniq[used_ops], tbl.tau_uniq[used_ops], Rinv_arr, tau_arr):
+            tbl = None
     u0_all = rows0.astype(np.float64) / m_arr.astype(np.float64)[None, :]
     perm_res = ro._ibz_perms_and_uniq_dev(tbl, u0_all, mesh, m_pad=m_pad) if tbl is not None else None
+    if perm_res is not None and perm_res[1][1]:
+        if not _ops_in_descent_group(tbl.R_uniq, tbl.tau_uniq, Rinv_arr, tau_arr):
+            perm_res = (perm_res[0], (None, False))
     expected_evals = max(1, min(int(max_iters) * 2, 40))
     st = ro._prepare_objective(
         problem, tbl, perm_res, m_pad, mesh, plan, kq_d, c_kf_d, w_d,

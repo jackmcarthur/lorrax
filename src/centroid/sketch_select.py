@@ -991,20 +991,73 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
     block_sm = shard_map(_block, mesh=mesh, in_specs=(P(None, None, CAND), P()),
                          out_specs=(P(CAND, None), P()), check_vma=False)
 
-    def _basis(C, sel, L_sel):
+    def _basis(C, sel, L_sel, n_dir):
         pad = sel < 0
         Cs = jnp.take(C, jnp.clip(sel, 0, m_b - 1), axis=1)
         Cs = jnp.where(pad[None, :], jnp.zeros((), C.dtype), Cs)
-        X = _right_solve_upper_h(Cs, L_sel)
+        eye_t = jnp.eye(t_pad, dtype=C.dtype)
+        l1_diag = jnp.real(jnp.diag(L_sel))
+        l1_ok = jnp.all(jnp.isfinite(L_sel)) & jnp.all(l1_diag > 0.0)
+        L_sel_safe = jnp.where(l1_ok, L_sel, eye_t)
+        X = _right_solve_upper_h(Cs, L_sel_safe)
         H2 = distrib_la.replicated_gram(X, axes=CAND)
+        H2 = 0.5 * (H2 + jnp.conj(H2.T))
         H2 = jnp.where(pad[:, None] | pad[None, :], jnp.zeros((), H2.dtype), H2)
         diag_idx = jnp.arange(t_pad)
         H2 = H2.at[diag_idx, diag_idx].add(pad.astype(H2.dtype))
-        X = _right_solve_upper_h(X, jnp.linalg.cholesky(H2))
-        return lax.all_gather(X, CAND, axis=0, tiled=True)
+        L2 = jnp.linalg.cholesky(H2)
+        d2 = jnp.real(jnp.diag(L2))
+        chol_ok = (
+            l1_ok
+            & jnp.all(jnp.isfinite(L2))
+            & (jnp.min(d2) > 0.5)
+            & (jnp.max(jnp.abs(H2 - eye_t)) < 1.0e-2)
+        )
+        L2_safe = jnp.where(chol_ok, L2, eye_t)
+        X_chol = _right_solve_upper_h(X, L2_safe)
 
-    basis_sm = shard_map(_basis, mesh=mesh, in_specs=(P(CAND, None), P(), P()),
-                         out_specs=P(), check_vma=False)
+        def _tsqr_svd(Cs_in):
+            q_cur, r_cur = jnp.linalg.qr(Cs_in, mode="reduced")
+            for ax_name in CAND:
+                ax_size = int(mesh.shape[ax_name])
+                if ax_size > 1:
+                    h_in = r_cur.shape[0]
+                    r_stack = lax.all_gather(r_cur, ax_name, axis=0, tiled=True)
+                    q_up, r_cur = jnp.linalg.qr(r_stack, mode="reduced")
+                    start = lax.axis_index(ax_name) * h_in
+                    q_sl = lax.dynamic_slice_in_dim(q_up, start, h_in, axis=0)
+                    q_cur = q_cur @ q_sl
+            u_r, s_vals, _ = jnp.linalg.svd(r_cur, full_matrices=False)
+            s_max = jnp.max(s_vals)
+            keep = (s_max > 0.0) & (s_vals > 1.0e-12 * s_max)
+            u_masked = jnp.where(keep[None, :], u_r, jnp.zeros((), u_r.dtype))
+            q_fb = q_cur @ u_masked
+            k_r = q_fb.shape[1]
+            if k_r < t_pad:
+                q_fb = jnp.pad(q_fb, ((0, 0), (0, t_pad - k_r)))
+            return q_fb, jnp.sum(keep).astype(jnp.int32)
+
+        def _tsqr_svd_guarded(Cs_in):
+            # All ranks hold identical finite status via logical all-reduce on CAND.
+            cs_fin = lax.pmin(jnp.all(jnp.isfinite(Cs_in)).astype(jnp.int32), CAND) > 0
+            return lax.cond(
+                cs_fin,
+                _tsqr_svd,
+                lambda z: (jnp.full_like(z, jnp.nan), jnp.int32(0)),
+                Cs_in,
+            )
+
+        X_out, n_dir_out = lax.cond(
+            chol_ok,
+            lambda _: (X_chol, n_dir),
+            _tsqr_svd_guarded,
+            Cs,
+        )
+        Q_full = lax.all_gather(X_out, CAND, axis=0, tiled=True)
+        return Q_full, n_dir_out, jnp.all(jnp.isfinite(Q_full))
+
+    basis_sm = shard_map(_basis, mesh=mesh, in_specs=(P(CAND, None), P(), P(), P()),
+                         out_specs=(P(), P(), P()), check_vma=False)
 
     def step(Y, d, active, gid, members, sizes, chosen, remaining, floor0, t_done):
         t0 = t_done.astype(jnp.float64)
@@ -1123,13 +1176,16 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
         L_sel = jnp.where(pad[:, None], jnp.zeros((), L.dtype), L_sel)
         diag_idx = jnp.arange(t_pad)
         L_sel = jnp.tril(L_sel).at[diag_idx, diag_idx].add(pad.astype(L.dtype))
-        Q = basis_sm(C, sel, L_sel)
+        Q, n_dir_eff, q_finite = basis_sm(C, sel, L_sel, n_dir)
         took = jnp.zeros((G + 1,), bool).at[jnp.where(acc >= 0, acc, G)].set(True)
         took = took.at[G].set(False)
-        return (Q, opiv, odtk, n_acc, n_pts, n_dir, s0, active & ~took[gid],
-                chosen | took, rem)
+        scores_finite = jnp.all(jnp.isfinite(values))
+        s0_ok = jnp.where(jnp.any(eligible), jnp.isfinite(s0), jnp.bool_(True))
+        finite_ok = q_finite & scores_finite & jnp.all(jnp.isfinite(odtk)) & s0_ok
+        return (Q, opiv, odtk, n_acc, n_pts, n_dir_eff, s0, active & ~took[gid],
+                chosen | took, rem, finite_ok)
 
-    out = (rep, rep, rep, rep, rep, rep, rep, NamedSharding(mesh, cand1), rep, rep)
+    out = (rep, rep, rep, rep, rep, rep, rep, NamedSharding(mesh, cand1), rep, rep, rep)
     return jax.jit(step, out_shardings=out)
 
 
@@ -1143,9 +1199,11 @@ def _deflate_kernel(mesh: Mesh, chunk: int):
                                       panel_bytes=_panel_bytes(),
                                       spec=P(None, None, CAND), chunk=int(chunk))
         d = d[0]
-        return Y, d, jnp.sum(jnp.where(active, d, 0.0))
+        trace = jnp.sum(jnp.where(active, d, 0.0))
+        d_finite = jnp.all(jnp.isfinite(d)) & jnp.isfinite(trace)
+        return Y, d, trace, d_finite
 
-    out = (cand, NamedSharding(mesh, P(CAND)), NamedSharding(mesh, P()))
+    out = (cand, NamedSharding(mesh, P(CAND)), NamedSharding(mesh, P()), NamedSharding(mesh, P()))
     return jax.jit(deflate, donate_argnums=(0,), out_shardings=out)
 
 
@@ -1226,6 +1284,11 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
     d = _residual_kernel(mesh)(Y)
     d0 = np.asarray(_mh.process_allgather(d, tiled=True))[:M]
     d0max = float(d0.max())
+    if not (np.isfinite(d0max) and np.all(np.isfinite(d0))):
+        Y.delete()
+        raise RuntimeError(
+            "GATE sketch_select_nonfinite: non-finite initial sketch diagonal"
+        )
     trG = float(d0.sum())
     tol = (float(np.sqrt(np.finfo(np.float64).eps)) if tol_rel is None
            else float(tol_rel))
@@ -1245,7 +1308,13 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
         exe = _admitted(select, args, "kmeans sketch select block", mesh, face=False)
         t_b = time.perf_counter()
         (Q, piv_b, dtk_b, n_acc, n_pts, n_dir_dev, s0, active, chosen,
-         remaining) = exe(*args)
+         remaining, finite_ok) = exe(*args)
+        if not bool(finite_ok):
+            del Q
+            Y.delete()
+            raise RuntimeError(
+                f"GATE sketch_select_nonfinite: non-finite basis or residual at block {n_blocks + 1}"
+            )
         n_acc, n_pts, n_dir = int(n_acc), int(n_pts), int(n_dir_dev)
         wall["block"] += time.perf_counter() - t_b
         if n_acc == 0:
@@ -1256,9 +1325,15 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
             dexe = _admitted(deflate, dargs, "kmeans sketch deflation (one pass)",
                              mesh, face=True)
             t_b = time.perf_counter()
-            Y, d, trace = dexe(*dargs)
+            Y, d, trace, d_finite = dexe(*dargs)
             jax.block_until_ready(d)
             wall["deflate"] += time.perf_counter() - t_b
+            if not bool(d_finite):
+                del Q
+                Y.delete()
+                raise RuntimeError(
+                    f"GATE sketch_select_nonfinite: non-finite deflated residual at block {n_blocks + 1}"
+                )
         else:
             trace = jnp.sum(jnp.where(active, d, 0.0))
         del Q
@@ -1284,6 +1359,10 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
     d_taken = (np.concatenate(dtk_parts) if dtk_parts else np.zeros((0,)))
     rank = int(np.sum(d_taken > tol * d0max))
     tr = np.asarray([1.0] + [float(t) / trG if trG > 0 else 0.0 for t in traces])
+    if not (np.all(np.isfinite(d_final)) and np.all(np.isfinite(d_taken)) and np.all(np.isfinite(tr))):
+        raise RuntimeError(
+            "GATE sketch_select_nonfinite: non-finite final sketch residuals or trace"
+        )
     return piv, rank, d_final, d_taken, tr, (0.0, -1, -1), n_blocks, d0max
 
 

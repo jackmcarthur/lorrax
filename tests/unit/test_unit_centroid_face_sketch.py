@@ -734,8 +734,8 @@ def test_where_the_orbitals_come_from():
     orbitals, text = orbital_route(big, miller, 272, 2, 4, 80e9)              # balanced (k,b)-sharded across 4 devs
     assert orbitals == (6, 1.5)
     assert "interpolated from grids built once; kernel 12 per axis, oversampling 1.5," in text
-    orbitals, text = orbital_route(big, miller, 272, 2, 4, 25e9)              # smaller card -> direct fallback
-    assert orbitals == "direct" and "the grids do NOT fit" in text and "plane-wave sum" in text
+    orbitals, text = orbital_route(big, miller, 272, 2, 4, 25e9)              # smaller card -> streamed NUFFT (never direct on large n_pw!)
+    assert orbitals == (6, 1.5) and "streamed NUFFT grids" in text
     small = big.copy()
     small[:, 19999:] = False                                                  # one plane wave short of the bar
     orbitals, text = orbital_route(small, miller, 272, 2, 4, 80e9)

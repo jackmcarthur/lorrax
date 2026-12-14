@@ -28,8 +28,10 @@ class Box0D:
     ``trunc_cell_box.f90``), times ``1/Ω``, in Ry.  Γ-only: a request at
     ``q ≠ 0`` raises ``NotImplementedError``.  Needs ``geometry.bdot`` and
     ``geometry.fft_grid``.  ``v(G=0)`` is finite and is not zeroed;
-    :meth:`q0_average` returns it as both members of the ``(vc0, wcoul0)``
-    pair.
+    :meth:`v_qG` returns ``v(G) / Ω`` (Ry), whereas :meth:`q0_average`
+    returns bare ``vc0_raw`` (``Ry·bohr^3``, no ``1/Ω``, matching
+    :class:`~vcoul.bulk_3d.Bulk3D` and :class:`~vcoul.slab_2d.Slab2D`) as
+    both members of the ``(vc0, wcoul0)`` pair.
     """
 
     sys_dim = SysDim.BOX_0D
@@ -47,8 +49,10 @@ class Box0D:
         be wrong by ``O(|q|)`` with no symptom.
 
         G=0 is NOT zeroed here, unlike 3D/2D.  Box truncation makes
-        ``v(G=0)`` finite, and :meth:`q0_average` returns exactly that
-        value as ``vc0``; this preserves the shipped ``v_qG`` behaviour.
+        ``v(G=0)`` finite: :meth:`v_qG` returns ``v_raw / Ω`` (Ry), while
+        :meth:`q0_average` returns bare ``v_raw`` (``Ry·bohr^3``, matching
+        :class:`~vcoul.bulk_3d.Bulk3D` and :class:`~vcoul.slab_2d.Slab2D`)
+        so downstream callers divide by ``cell_volume`` once.
         Whether the G=0 slot should additionally be zeroed to avoid
         double-counting against a rank-1 head injection is UNSETTLED and
         untestable while the 0-D V_q path is unreachable — no per-q sphere
@@ -116,6 +120,5 @@ class Box0D:
         fft_grid = np.asarray(geometry.fft_grid, dtype=int)
         g0 = np.array([[0, 0, 0]], dtype=int)
         vc0_raw = compute_vcoul_box(bdot, fft_grid, g0)[0]
-        vc0_mean = jnp.asarray(vc0_raw / float(geometry.cell_volume),
-                               dtype=jnp.complex128)
+        vc0_mean = jnp.asarray(vc0_raw, dtype=jnp.complex128)
         return vc0_mean, vc0_mean
