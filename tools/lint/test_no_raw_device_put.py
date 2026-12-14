@@ -39,11 +39,8 @@ _LEGACY_RATCHET: dict[str, int] = {
     "services/symmetry_maps/src/symmetry_maps/maps.py": 1,
     "services/wfn_loader/src/wfn_loader/loader.py": 2,
     "src/common/ws_images.py": 2,
-    "src/gw/qsgw_head.py": 1,
     "src/gw/response_pencil.py": 11,
     "src/gw/tangential_head_scalar.py": 1,
-    "src/isdf/core.py": 2,
-    "src/mixing/acceleration.py": 1,
 }
 
 

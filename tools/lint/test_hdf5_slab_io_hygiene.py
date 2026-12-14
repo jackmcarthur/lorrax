@@ -152,10 +152,8 @@ _RULE_C_HDF5_READER_FILES = frozenset({
     "src/bse/bse_loading.py",
     "src/gw/lr_channels.py",
 })
-#: Exact empirical legacy ceiling for Rule C (silent OSError/KeyError -> return None in HDF5 readers).
-_RULE_C_SILENT_EXCEPT_RATCHET: dict[str, int] = {
-    "src/gw/downfold_run.py": 1,
-}
+#: Strictly zero across repo for Rule C (zero silent OSError/KeyError -> return None in HDF5 readers).
+_RULE_C_SILENT_EXCEPT_RATCHET: dict[str, int] = {}
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:

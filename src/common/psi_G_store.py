@@ -42,7 +42,7 @@ from jax import shard_map
 from common.wfn_layout import (band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
                                PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
 from common.wfn_transforms import _priced_executable
-from common.gvec_fft_box import lattice_phase_tile, refuse_residue_overflow
+from common.gvec_fft_box import refuse_residue_overflow
 from common.gvec_fft_box import box_cells_to_miller
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from runtime.padding import spec_divisor

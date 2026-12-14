@@ -17,7 +17,6 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from .greens_function_kernel import build_G
-from .head_correction import static_head_terms_to_kij
 from .wavefunction_bundle import project as _project
 from .wavefunction_bundle import (SIGMA_CONV_G7D_SPEC, V_FFT5D_SPEC,
                                   sigma_conv_operand)

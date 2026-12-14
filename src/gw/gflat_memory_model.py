@@ -221,6 +221,37 @@ class MuBatchPlan:
         return "\n".join(lines)
 
 
+def should_promote_host_to_host_passes(
+    plan: "MuBatchPlan",
+    *,
+    n_q_selected: int,
+    is_cpu: bool,
+    is_cuda: bool,
+    psi_face_bytes: float,
+    m_bytes: float,
+    budget_bytes: float,
+    tier_pin: str = "auto",
+    ctx1_pending: float = 0.0,
+) -> bool:
+    """Single-source-of-truth Tier-3 ``host -> host_passes`` promotion predicate.
+
+    Shared by ``common.memory_plan`` and ``gw.gw_init`` so planner and runtime
+    agree 100% when ``QM > 0.85 * host_budget`` forces ``plan_zeta_route_g``
+    to drop ``b_host_staged`` and leave ``C factor`` on GPU in ``source='host'``.
+    """
+    if is_cpu or int(n_q_selected) <= 1 or str(tier_pin).strip().lower() == "gpu":
+        return False
+    if plan.source != "host" or bool(getattr(plan, "b_host_staged", False)):
+        return False
+    if "C factor" not in getattr(plan, "breakdown", {}):
+        return False
+    if float(plan.hwm_bytes) > float(budget_bytes):
+        return True
+    qm = float(int(n_q_selected)) * float(m_bytes)
+    dist_eigh_extra = (3.0 if is_cuda else 5.0) * float(m_bytes) + float(ctx1_pending)
+    return (float(psi_face_bytes) + qm + dist_eigh_extra) > float(budget_bytes)
+
+
 def log_mubatch_plan(plan: "MuBatchPlan", *, summary: bool = False,
                      fit: str | None = None) -> None:
     """Log the analytic proposal, or the selected batch/storage summary.

@@ -1733,26 +1733,6 @@ class QHostSpill:
         release_host_spill(self)
 
 
-def _materialize_q_shard_host(buf, *, is_cpu: bool):
-    """Return an independent C-contiguous host ``np.ndarray`` for one shard.
-
-    On accelerators (CUDA/ROCm), ``np.asarray(buf)`` already materializes a
-    fresh host buffer owned by the returned NumPy array (independent of
-    ``arr.delete()``), avoiding a redundant second CPU ``memcpy``.  On CPU,
-    ``np.asarray(buf)`` aliases the JAX CPU buffer, so we make one explicit
-    contiguous copy so ``arr.delete()`` and per-q ``release_q_slice`` remain
-    completely independent.
-    """
-    import numpy as np
-
-    if is_cpu:
-        return np.array(np.asarray(buf), copy=True, order="C")
-    host_arr = np.asarray(buf)
-    if host_arr.flags.c_contiguous:
-        return host_arr
-    return np.ascontiguousarray(host_arr)
-
-
 def _store_writable_q_shard(spill: QHostSpill, q_idx: int, dev, buf, *, is_cpu: bool) -> None:
     """Materialize one ``(1, *tail)`` shard into a writable C-contiguous slot of ``spill``.
 
@@ -2521,7 +2501,7 @@ class AsyncQHostWriter:
                 self.flush()
                 for ds in self._disk_spills:
                     if not ds.closed:
-                        ds.flush(agree=False)
+                        ds.flush(agree=True)
             else:
                 self.discard()
         finally:
@@ -2748,8 +2728,10 @@ def _stream_q_disk_slice_to_device(
                         )
                     else:
                         nxt_tok = None
-                    # Agree on the first strip (or on any error) before device transfers.
-                    buf_map = spill.finish_read_strip(cur_tok, agree=(idx == 0))
+                    # Record any rank-local strip I/O error without raising mid-loop so
+                    # all ranks finish the collective strip updates uniformly and agree
+                    # once at spill.check_errors(agree=True) below (zero NCCL deadlock).
+                    buf_map = spill.finish_read_strip(cur_tok, agree=False, raise_err=False)
                     cur_tok = nxt_tok
                     nxt_tok = None
                     strip_global_shape = (1, axis_factor * cur_rows, *shape_t[2:])
@@ -2781,7 +2763,7 @@ def _stream_q_disk_slice_to_device(
                 for tok in (cur_tok, nxt_tok):
                     if tok is not None:
                         try:
-                            spill.finish_read_strip(tok, agree=False)
+                            spill.finish_read_strip(tok, agree=False, raise_err=False)
                         except Exception:  # noqa: BLE001
                             pass
             spill.check_errors(agree=True, stage="q_disk_spill.stream_h2d")

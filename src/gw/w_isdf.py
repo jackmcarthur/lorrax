@@ -2488,13 +2488,13 @@ _PINNED_BURST_FLUSH_BYTES = PINNED_BURST_FLUSH_BYTES
 def _writer_d2h_done_on_submit(writer) -> bool:
     """Return True when ``writer.submit()`` finishes GPU D2H synchronously (host-only async I/O).
 
-    Writers such as :class:`file_io.restart_bundle.ContiguousH5RowAsyncWriter`
-    (and :class:`gw.gw_output.DirectW0SlabWriter` backed by one) complete all
-    GPU->host staging and free GPU buffers synchronously inside ``submit()``,
-    leaving only pure host ``os.pwrite`` on a background thread.  Flushing such
-    writers before ``q + 1`` H2D or Dyson solve would serialize disk writes with
-    compute for zero GPU/pinned-memory benefit; instead they drain only right
-    before the next ``submit()`` and at loop end.
+    Writers such as :meth:`file_io.slab_io.SlabIO.open_contig_writer`
+    (and :class:`gw.gw_output.DirectW0SlabWriter` backed by ``SlabIO(..., async_contig=True)``)
+    complete all GPU->host staging and free GPU buffers synchronously inside
+    ``submit()``, leaving only pure host ``os.pwrite`` on a background thread.
+    Flushing such writers before ``q + 1`` H2D or Dyson solve would serialize
+    disk writes with compute for zero GPU/pinned-memory benefit; instead they
+    drain only right before the next ``submit()`` and at loop end.
     """
     flag = getattr(writer, "d2h_done_on_submit", None)
     if flag is not None:

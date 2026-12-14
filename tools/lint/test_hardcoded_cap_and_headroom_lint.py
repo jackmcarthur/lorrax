@@ -21,12 +21,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: Exact empirical legacy ceiling for Rule 5.3B (Builder F-A tracks memory_plan.py).
-_RULE_53B_RATCHET: dict[str, int] = {
-    "src/common/memory_plan.py": 1,
-    "src/gw/mpa/sigma.py": 1,
-    "src/gw/stage_inventory.py": 1,
-}
+#: Strictly zero across repo for Rule 5.3B (no raw <= room/budget 1x1 short-circuit before router).
+_RULE_53B_RATCHET: dict[str, int] = {}
 
 _RAW_CAP_NAMES = frozenset({"room", "room_before_poles", "lim", "budget"})
 _SUBTILE_ROUTER_FUNCS = frozenset({"select_subtile_2d_grid", "sigma_subtile_2d_route"})
@@ -94,14 +90,15 @@ def scan_unguarded_axis_short_circuits(
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         nodes = _own_fn_nodes(fn)
-        has_router = any(
-            isinstance(n, ast.Call) and _call_name(n) in _SUBTILE_ROUTER_FUNCS
-            for n in nodes
-        )
-        if not has_router:
+        router_lines = [
+            n.lineno for n in nodes
+            if isinstance(n, ast.Call) and _call_name(n) in _SUBTILE_ROUTER_FUNCS
+        ]
+        if not router_lines:
             continue
+        min_router_lineno = min(router_lines)
         for n in nodes:
-            if isinstance(n, ast.If) and isinstance(n.test, ast.Compare):
+            if isinstance(n, ast.If) and n.lineno < min_router_lineno and isinstance(n.test, ast.Compare):
                 if (len(n.test.ops) == 1
                         and isinstance(n.test.ops[0], (ast.LtE, ast.Lt))
                         and len(n.test.comparators) == 1):

@@ -1033,10 +1033,11 @@ store    = n_v · 16·Q·μ·N_G/P                                host or disk (
    - **`O(1)` in $N_q$ Host RAM (`DiskPoleSource` + reusable rank-local `QDiskSpill` + `SlabIO`):**
      `DiskPoleSource` (`LORRAX_DISK_POLES=auto`, GPU `hist16`, `pack_to_disk`)
      removes the `1.56–2.56·QM` pole host-RAM wall, and reusable rank-local
-     `QDiskSpill` for `chi0`/`C_q`/`B_q` collapses active operator Host RAM from
-     `5·M` down to `1·M + 0.5 GB`, lifting `16×A100-80GB` (`251 GiB` `gpu_ss11`)
-     to **`N_μ ≈ 126k` fresh / `141.5k` restart** — identical to `503 GiB`
-     `pod` nodes ([exact ceiling table](execution_taxonomy.md#ceiling-table-16gpu)).
+     `QDiskSpill` (`LORRAX_DISK_Q_SPILL=auto`, governed by
+     `LORRAX_TIER_PIN=auto|gpu|host`) for `chi0`/`C_q`/`B_q` collapses active
+     operator Host RAM from `5·M` down to `1·M + 0.5 GB`, lifting
+     `16×A100-80GB` (`251 GiB` `gpu_ss11`) to **`N_μ ≈ 126k` fresh / `141.5k`
+     restart** — identical to `503 GiB` `pod` nodes ([exact ceiling table](execution_taxonomy.md#ceiling-table-16gpu)).
    - **Dyson `256 MiB` `panel_cap`, eager `q=0` head-wing fold, & `V_H` 1-$k$ streaming:**
      `w_isdf` clamps `_ab_from_slices`/`_ab_1q_donate` `panel_cap <= 256 MiB`,
      eager `q=0` head-wing fold eliminates `_gamma_rows` (`0 B` host, `-4·M`
@@ -1273,8 +1274,8 @@ On CPU the host `gw_conv` handler keeps a reused host arena of
 
 `gw/comm_model.py` prices one collective that moves `V` bytes per rank among
 `n_peers` other ranks as `T = α₀ + α_peer · n_peers + V / β`, with one
-machine's constants (`gw.comm_model.MACHINES`, measured with
-`tools/comm_model_bench.py`). It is a diagnostic: no planner picks a size or
+machine's constants (`gw.comm_model.MACHINES`, calibrated on Perlmutter /
+Frontier / Frontera). It is a diagnostic: no planner picks a size or
 a route from it. The route-G receipt prints each batch's collectives against
 `min_efficient_payload(n_peers) = 4·β·(α₀ + α_peer·n_peers)`, the payload at
 which latency is 20 % of the call, and the all-to-all floor at `β`.
@@ -1287,8 +1288,8 @@ which latency is 20 % of the call, and the all-to-all floor at `β`.
    from the runtime's own price function (`plan_zeta_route_g`, `dyson_route_prices`,
    `ppm_tau_kernel.sigma_row_plan`/`sigma_pass_bytes`, `density_band_chunk`), else the
    arrays `LORRAX_MEMORY_TRACE` shows the stage allocating. `minimum_p(deck)` gives
-   the smallest square mesh and its binding stage in seconds;
-   `tools/scale_dryrun/dryrun.py` prints the table. Every stage of five one-node
+   the smallest square mesh and its binding stage in seconds, and
+   `common.memory_plan` renders the GW MEMORY PLAN table. Every stage of five one-node
    runs (MoS₂/hBN N_μ 8160 and 16320, Al₂O₃ 4³ N_μ 6000 GN-PPM, and tangential on both Σ
    factor routes) prices within 0.80–1.22 of its measured peak, tangential Σ(τ) within
    5 %, and the nine-node MoS₂/hBN N_μ 60012 run at P = 36 within 0.83–1.07 on ζ C, V(q),

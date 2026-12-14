@@ -1440,33 +1440,6 @@ def _gn_ppm_fit_1q_from_w(
     return o, b, g, anti, ng, modes, omin, omax, rmin
 
 
-@partial(jax.jit, donate_argnums=(0,))
-def _gn_ppm_rescale_tail_b_slice(B_q, omega_q, tail_q, anchor):
-    """1-q tail-lane residue update ``B' = B * (anchor / Omega)`` without ``Wc0``.
-
-    On every tail lane ``eligible == True`` so ``B = -0.5 * Wc0 * Omega`` already
-    holds with ``Omega > 0``.  Dividing by ``where(tail, Omega, 1.0)`` keeps dead
-    ``Omega == 0`` lanes free of 0/0 NaNs while matching ``-0.5 * Wc0 * anchor``
-    to ``< 4e-16``.
-    """
-    B_c = jnp.asarray(B_q, dtype=jnp.complex128)
-    om = jnp.asarray(omega_q, dtype=jnp.float64)
-    t = jnp.asarray(tail_q, dtype=bool)
-    safe_om = jnp.where(t, om, jnp.asarray(1.0, dtype=jnp.float64))
-    scale = (jnp.asarray(anchor, dtype=jnp.float64) / safe_om).astype(jnp.complex128)
-    return jnp.where(t, B_c * scale, B_c)
-
-
-@partial(jax.jit, donate_argnums=(0,))
-def _gn_ppm_apply_tail_omega_inplace(omega_all, tail_mask, anchor):
-    """In-place ``Omega = where(tail, anchor, Omega)``."""
-    return jnp.where(
-        jnp.asarray(tail_mask, dtype=bool),
-        jnp.asarray(anchor, dtype=jnp.float64),
-        jnp.asarray(omega_all, dtype=jnp.float64),
-    )
-
-
 @jax.jit
 def _slice_1q_axis0(arr, q_i32):
     """Extract a 1-q leading slice ``arr[q:q + 1]`` with 1 compiled program."""

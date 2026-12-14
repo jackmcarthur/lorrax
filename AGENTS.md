@@ -25,7 +25,7 @@ enforced on login nodes by `bash tools/release_check.sh`.
 > GPU-resident** (small/moderate systems & TDGW) or **Tier-2 Host-resident**
 > fast paths when operands already fit in GPU HBM or Host RAM. Gate every staging
 > tier, spill, or algorithmic rewrite on explicit headroom (`> 0.85·B`) and
-> analytic crossovers (`N_G > 2.2·N_μ` for 2-GEMM `V_q`).
+> analytic crossovers (`N_G > 4.0·N_μ` + `3.5·M <= 0.85·room` for 2-GEMM `V_q`).
 
 1. **No single-threaded NumPy scans on large host spills**
    ([`#12.1`](docs/dev/QUALITY_PATTERNS.md#bug-class-1)) — compute stats, masks,
@@ -108,7 +108,7 @@ enforced on login nodes by `bash tools/release_check.sh`.
    ([`#12.9`](docs/dev/QUALITY_PATTERNS.md#bug-class-9)) — gate async staging,
    worker pools, and host/disk spills on real HBM/Host pressure (`> 0.85·budget`
    or `placement == "disk"`); gate every asymptotic rewrite on an explicit
-   crossover (`N_G > 2.2·N_μ` for 2-GEMM `V_q`); inside iterative/TDGW hot
+   crossover (`N_G > 4.0·N_μ` + `3.5·M <= 0.85·room` for 2-GEMM `V_q`); inside iterative/TDGW hot
    loops, hoist invariant projections (`T_base[iq]`, `psi_mun`, host `enk`/`occ`)
    once at setup, keep host NumPy ops pure NumPy (no GPU bounce), cap sample
    gathers at `<= 256 MiB`, and check refresh predicates (`due_every`) before

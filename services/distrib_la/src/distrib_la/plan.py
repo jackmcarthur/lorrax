@@ -2093,7 +2093,7 @@ class Plan:
 
         rounds = _rounds if _rounds is not None else self._decide(A, args, traced, route)[2]
         if rounds == 0:
-            return self._library_plan().batched(A, *args, **kwargs)
+            return self._library_plan().batched(A, *args, donate=donate, **kwargs)
         ops = tuple(ensure_sharding(x, self.batch_in_sharding)
                     for x in (A, *args))
         if self.op == "solve_lu" and self.backend == "cusolvermp":
@@ -2205,16 +2205,32 @@ class Plan:
         i = hi - int(round(memory._agree(float(hi - idx))))
         return tries[i], run(tries[i])
 
-    def make_donated_first_jit(self, fn, *, in_shardings, out_shardings, donate_argnums=(0,)):
+    def make_donated_first_jit(
+        self, fn, *, in_shardings, out_shardings, donate_argnums=(0,),
+        with_reporter: bool = False,
+    ):
         """Build a donating first-phase checked JIT for callers that can supply a fresh retry input."""
-        from distrib_la._result_check import _in_phase
+        from distrib_la._result_check import _in_phase, _notices, _signature
         rep = NamedSharding(self.mesh, P())
-        return jax.jit(
-            _in_phase(fn, "first"),
+        phased = _in_phase(fn, "first")
+        jitted = jax.jit(
+            phased,
             in_shardings=in_shardings,
             out_shardings=(out_shardings, rep),
             donate_argnums=tuple(donate_argnums),
         )
+        if not with_reporter:
+            return jitted
+
+        def report_first(args, status, *, final: bool = False):
+            if not status:
+                return
+            for (op, n, dtype, site), table in zip(
+                phased.infos.get(_signature(args), ()), status[1],
+            ):
+                _notices((status[0], table), op, n, dtype, site, final=final)
+
+        return jitted, report_first
 
     @staticmethod
     def status_failed(status) -> bool:

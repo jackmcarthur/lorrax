@@ -62,7 +62,6 @@ from common.staged_reshard import (
 from .fh_interp import (
     NODE_ROUTES,
     TOP_BLOCK_PAD,
-    _get_fold_box_jit,
     ibz_unfold_cache_key,
     _newton_inv_masked,
     admit_node_route,

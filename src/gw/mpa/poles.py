@@ -706,9 +706,13 @@ class DiskPoleStore:
         try:
             for name, (sh, dt) in specs.items():
                 io.create_dataset(name, shape=sh, dtype=dt, early_alloc=False)
-        except BaseException:
-            io._context_error = RuntimeError("DiskPoleStore.open_write failed")
-            io.close()
+        except BaseException as exc:
+            io._context_error = exc
+            try:
+                io.close()
+            except BaseException as close_exc:
+                if close_exc is not exc:
+                    log.debug(f"DiskPoleStore.open_write cleanup close suppressed {close_exc!r}")
             raise
         self._io = io
         self._io_mode = "w"
@@ -767,10 +771,28 @@ class DiskPoleStore:
         """Close any open ``SlabIO`` handle and unlink the scratch file if owned."""
         do_unlink = self.owned if unlink is None else bool(unlink)
         try:
-            if self._io is not None and self._io_mode in ("w", "a"):
-                # Uncommitted teardown: drain worker threads & close fd without committing.
-                self._io._context_error = RuntimeError("DiskPoleStore.release")
-            self.close_io()
+            io = self._io
+            mode = self._io_mode
+            if io is not None and mode in ("w", "a"):
+                if self.posix_write_active and getattr(io, "_contig_writer", None) is None:
+                    self._io = None
+                    self._io_mode = None
+                    self._posix_bufs = None
+                    io.close(fsync=False, agree_errors=False, commit=False)
+                else:
+                    # Uncommitted teardown on non-POSIX SlabIO: abort metadata commit
+                    # and suppress the synthetic sentinel so release() never masks a
+                    # real exception during finally-block cleanup.
+                    abort_tag = "DiskPoleStore.release.abort"
+                    sentinel = RuntimeError(abort_tag)
+                    io._context_error = sentinel
+                    try:
+                        self.close_io()
+                    except RuntimeError as close_exc:
+                        if close_exc is not sentinel and abort_tag not in str(close_exc):
+                            raise
+            else:
+                self.close_io()
         finally:
             self._released = True
             _unregister_and_unlink(self.path, owned=do_unlink)

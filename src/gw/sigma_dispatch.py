@@ -1965,6 +1965,70 @@ def _restore_spilled_screening_roles(W_by_role: dict, spilled_roles: dict) -> No
     spilled_roles.clear()
 
 
+def _should_spill_idle_w_for_sigma_x(
+    *,
+    consume_screening,
+    builds_static_screened: bool,
+    has_prefitted_ppm: bool,
+    mode: ComputeMode,
+    W_by_role: dict,
+    V_q,
+    wfns,
+    mesh_xy: Mesh,
+    precomputed_sigma_x=None,
+    omit_v_h: bool = False,
+) -> bool:
+    """Decide whether idle device-resident ``W_by_role`` must spill to host across ``Sigma_x + Hartree``.
+
+    Preserves full host spill whenever HBM is tight (``used + sx_extra > 0.85 * budget``)
+    or on emulated CPU unit tests, while skipping the redundant multi-GB D2H + H2D round
+    trip on Tier-1 GPU-resident decks when ``W`` + ``V_q`` + ``Sigma_x`` fits comfortably
+    within ``0.85 * budget`` (or when ``LORRAX_TIER_PIN=gpu``).  Uses only process-agreed
+    budget/room queries so all ranks take the identical branch.
+    """
+    if not (
+        bool(consume_screening)
+        and not builds_static_screened
+        and not has_prefitted_ppm
+        and mode is not ComputeMode.X_ONLY
+        and mode is not ComputeMode.COHSEX
+        and bool(W_by_role)
+    ):
+        return False
+    if precomputed_sigma_x is not None and omit_v_h:
+        return False
+    from common.collectives import tier_pin_policy
+    if tier_pin_policy() == "gpu":
+        return False
+    is_accel = any(
+        getattr(d, "platform", "cpu") != "cpu"
+        for d in getattr(mesh_xy, "local_devices", ())
+    )
+    if not is_accel:
+        return True
+    from common.gpu_utils import device_budget_bytes, shared_device_room
+    budget = float(device_budget_bytes())
+    live_room = float(shared_device_room("sigma.spill_w"))
+    if budget <= 0.0 or live_room <= 0.0:
+        return True
+    ranks = max(1, int(getattr(mesh_xy, "size", 1)))
+    v_arr = getattr(V_q, "values", V_q)
+    if isinstance(v_arr, jax.Array) and not v_arr.is_deleted() and v_arr.ndim >= 3:
+        qm_v = float(v_arr.size * v_arr.dtype.itemsize) / float(ranks)
+        m_v = qm_v / float(max(1, int(v_arr.shape[0])))
+    else:
+        qm_v = 0.0
+        m_v = 0.0
+    f_bytes = 0.0
+    for attr in ("psi_nmu", "psi_mun"):
+        a = getattr(wfns, attr, None)
+        if isinstance(a, jax.Array) and not a.is_deleted():
+            f_bytes += float(a.size * a.dtype.itemsize) / float(ranks)
+    sx_extra = max(4.0 * m_v, 1.5 * qm_v) + f_bytes + 0.5e9
+    live_used = max(0.0, budget - live_room)
+    return (live_used + sx_extra) > 0.85 * budget
+
+
 def compute_sigma_xc(
     mode: ComputeMode,
     *,
@@ -2011,13 +2075,17 @@ def compute_sigma_xc(
     _builds_static_screened = mode_builds_channels(
         mode, SigmaChannel.SX, SigmaChannel.COH)
     _has_prefitted_ppm = "ppm_prefitted" in W_by_role
-    _should_spill_w = (
-        bool(consume_screening)
-        and not _builds_static_screened
-        and not _has_prefitted_ppm
-        and mode is not ComputeMode.X_ONLY
-        and mode is not ComputeMode.COHSEX
-        and bool(W_by_role)
+    _should_spill_w = _should_spill_idle_w_for_sigma_x(
+        consume_screening=consume_screening,
+        builds_static_screened=_builds_static_screened,
+        has_prefitted_ppm=_has_prefitted_ppm,
+        mode=mode,
+        W_by_role=W_by_role,
+        V_q=V_q,
+        wfns=wfns,
+        mesh_xy=mesh_xy,
+        precomputed_sigma_x=precomputed_sigma_x,
+        omit_v_h=bool(omit_v_h),
     )
     _spilled_w: dict = {}
     try:

@@ -49,7 +49,7 @@ import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common.collectives import agree_io_error, all_gather_processes
-from common.log import get_logger, message as log_message
+from common.log import get_logger
 
 log = get_logger(__name__)
 

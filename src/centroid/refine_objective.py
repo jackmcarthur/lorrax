@@ -29,7 +29,6 @@ and ``dJ/du (N, 3)``, with (spin index ``s`` summed wherever it appears):
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 import sys
 from typing import Callable, NamedTuple
 

@@ -516,7 +516,6 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     basis is refit in memory.  With no file the fit is published there.  The
     log names which case applied.  ``None`` fits without any artifact.
     """
-    from isdf.galerkin import KMEANS_ABOVE, NODES_PER_FITTED_BAND
     if log_fn is None:
         log_fn = lambda *args, **kwargs: None
     fft_grid = tuple(int(v) for v in meta.fft_grid)
@@ -2781,7 +2780,6 @@ def _read_qp_rotations_metadata_and_slab_u(path: str, mesh_xy: Mesh,
         QP_ROT_WFN_FINGERPRINT_SCHEME_ATTR,
         _require_wfn_fingerprint,
         authenticate_qp_rotations_source_wfn,
-        broadcast_ibz_to_full_bz,
     )
     from file_io.restart_bundle import (
         open_h5_settled,

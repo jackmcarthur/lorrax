@@ -205,7 +205,7 @@ Import everything from top-level `distrib_la` (`services/distrib_la/src/distrib_
 
 ## 5. Mesh collectives, determinism & resharding {#collectives-reshard}
 
-- **Rank-ordered floating reductions** (required by `tools/lint/test_reduction_lint.py`):
+- **Rank-ordered floating reductions** (required by `tools/lint/test_collective_determinism_lint.py`):
   `lxkit.ordered_psum(x, axis_name)` (`services/lxkit/src/lxkit/collectives.py:278`),
   `lxkit.ordered_psum_scatter(x, axis_name, scatter_dimension=..., tiled=True)` (`:155`),
   `lxkit.ordered_sum`, `lxkit.ordered_norm` (all re-exported from `common.collectives`).
@@ -334,7 +334,7 @@ Check this table before searching for a helper or assuming a capability exists:
 | **Distributed 3-D spatial FFT (box split across ranks)** | **Not implemented** | All 3-D spatial FFTs (`local_{i,}fftn3`, `LocalFourierPlan`) require the 3 box axes replicated (`None`) and shard batch axes (bands / k / centroids). Do not shard spatial box axes into an FFT |
 | **Non-square 2-D meshes (`p_x != p_y`) or idle-rank truncation** | **Refused by policy** | `resolve_mesh` and `RuntimeStack.reshape` refuse non-square `P` ([design decisions](decisions.md)) |
 | **Route-G ζ-fit `ψ(G)` streaming & 1-q host offloading** | **Implemented (automatic)** | 3-tier `plan_zeta_route_g` (`resident` → `host` double-buffered `RouteGHostPipeline` → `host_passes`/`device_passes`, 1× `WFN.h5` read) + `b_host_staged` + 1-q `V(q)` / Screening / Dyson / GN-PPM (`QHostSpill`, `AsyncQHostWriter`) + `K`-slab `Σ_c` ([GWJAX async offload Gantt](gw_async_offload_gantt.md)) |
-| **Disk-backed `(μ, ν)` sub-tiled `χ₀` / `Σ_c` k-convolution** | **Not implemented** | k-convolution requires the full k axis on every rank; `χ₀` streams centroid row windows (`subtile_stream`) and spills `V`/`χ₀`/`W` via `QHostSpill`; `Σ_c` streams `K` host row slabs (`MemoryPoleSource`) |
+| **Disk-backed `(μ, ν)` sub-tiled `χ₀` / `Σ_c` k-convolution** | **Implemented** | k-convolution requires the full k axis on every rank; 2-D `(μ_b, ν_c)` sub-tiled `"axis"` `χ₀` writes directly to `QHostSpill` or reusable rank-local `QDiskSpill` (`LORRAX_DISK_Q_SPILL=auto`, `O(1)` in $N_q$ Host RAM), and 2-D sub-tiled `Σ_c` streams poles in `<= 256–512 MiB` strips from either `MemoryPoleSource` or `DiskPoleSource` (`LORRAX_DISK_POLES=auto`, `SlabIO` scratch) |
 | **Pure-JAX fallback for SlabIO, kconv, or distributed LA** | **Not implemented (by design)** | Native FFI pair (`liblorrax_ffi_host.so` + device leg) is mandatory at every `P`, including `P = 1` ([Installation](../installation/index.md)) |
 | **True JAX gather-to-root collective** | **Not available in JAX** | `common.collectives.gather_indexed_blocks_to_owner` uses chunked `all_gather_processes` bounded by `LORRAX_COLLECTIVE_CHUNK_MB` so peers drop chunks immediately |
 | **Generic `shard_map` wrapper helper** | **Deliberately absent** | Only named movement primitives (`contract_bands`, `staged_reshard`) exist ([Layers](layers.md)) |
@@ -348,11 +348,11 @@ Check this table before searching for a helper or assuming a capability exists:
 ## Static AST lint gates (checked before push) {#lint-gates}
 
 Run `bash tools/release_check.sh` (auto-discovers all `tools/lint/test_*.py`, or
-run any file standalone with plain Python). Any new module must pass all 15
+run any file standalone with plain Python). Any new module must pass all 28
 gates:
 
-- **Layering & services**: `test_layering.py` (L1 → L2 → L3; top-level service imports only), `test_runtime_first.py`, `test_runtime_cli_imports.py`, `test_crossfile_requests.py`.
-- **Startup & compile hygiene**: `test_startup_hygiene_lint.py` (no module-level `initialize_communicator_stack()` in new modules/libraries, PEP 562 lazy `__init__.py` hubs with zero top-level JAX/NumPy/SciPy/h5py, no `multihost_utils.process_allgather` in startup/FFI, no `invalidate_caches()` in loops or `packages_distributions()`, no blocking `.wait()` in NVRTC staging/runtime, `ensure_jax_compile_cache()` before `prepare_mesh()`, no top-level NumPy in CLI pre-runtime modules), `test_compile_hygiene_lint.py` (no `jax.jit` inside runtime loops, no banned dynamic `static_argnames`/`static_argnums`, no Python-unrolled bracket loops in Sigma kernels, no multi-axis `>= 4`-index `jnp.arange` fancy indexing, no `> 4`-operand `jnp.einsum`).
-- **Collectives & placement**: `test_reduction_lint.py` (use `ordered_psum` / `ordered_psum_scatter`), `test_no_raw_device_put.py` (use `device_put_process_local`), `test_no_replicated_nb2.py` (Invariant #8: no replicated `O(N_k N_b²)` / `O(N_μ²)` tensors or host gathers).
-- **Kernels & FFTs**: `test_eigh_owner.py` (use `distrib_la.eigh_local`), `test_fft_shardmap_context.py` (`local_{i,}fftn3` only inside `shard_map`).
-- **Config, arity & docs**: `test_env_grammar.py`, `test_env_registry.py`, `test_nested_call_arity.py`, `test_docs_register.py`.
+- **Layering & services (4)**: `test_layering.py` (L1 → L2 → L3; top-level service imports only), `test_runtime_first.py`, `test_runtime_cli_imports.py`, `test_crossfile_requests.py`.
+- **Startup, compile & solver hygiene (4)**: `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`, `test_no_device_array_global_caches.py`, `test_solver_and_error_hygiene_lint.py`.
+- **Collectives, I/O, RAM/FS & memory invariants (13)**: `test_collective_determinism_lint.py` (use `ordered_psum` / `ordered_psum_scatter`), `test_host_transfer_chunking_lint.py`, `test_hdf5_slab_io_hygiene.py`, `test_no_raw_device_put.py` (use `device_put_process_local`), `test_no_replicated_nb2.py` (Invariant #8: no replicated `O(N_k N_b²)` / `O(N_μ²)` tensors or host gathers), `test_numpy_mixed_indexing_lint.py`, `test_mesh_divisibility_lint.py`, `test_ram_fs_agreement_lint.py`, `test_thread_collective_safety_lint.py`, `test_collective_temp_and_slice_lint.py`, `test_chunk_scaling_lint.py`, `test_delete_aliasing_lint.py`, `test_hardcoded_cap_and_headroom_lint.py`.
+- **Kernels & FFTs (3)**: `test_eigh_owner.py` (use `distrib_la.eigh_local`), `test_linalg_flag_forwarding.py`, `test_fft_shardmap_context.py` (`local_{i,}fftn3` only inside `shard_map`).
+- **Config, arity & docs (4)**: `test_env_grammar.py`, `test_env_registry.py`, `test_nested_call_arity.py`, `test_docs_register.py`.

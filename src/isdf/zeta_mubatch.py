@@ -25,7 +25,7 @@ import os
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from functools import lru_cache, partial
 from typing import NamedTuple
 
 import numpy as np
@@ -2416,83 +2416,175 @@ class ZStore:
                                         beta_i: int, accumulate: bool) -> None:
         """Stream an already GPU-transposed shard ``(n_Gt, Q, c, g_tile)`` into ``self._host``.
 
-        Each strip is converted via ``np.asarray(...)`` at ``<= self._stage_cap``
-        (``<= 512 MiB``) directly into ``self._host`` with ZERO CPU 4-D transpose
-        and ZERO redundant ``_stage_buf`` double-copy.
+        Each strip is extracted via a single cached ``jax.lax.dynamic_slice``
+        kernel (constant strip width via ``_strip_schedule`` -> 1 XLA compile
+        regardless of offsets or non-divisible tails) and converted via
+        ``np.asarray(...)`` at ``<= self._stage_cap`` (``<= 512 MiB``) directly
+        into ``self._host`` with ZERO CPU 4-D transpose and ZERO ``_stage_buf``
+        double-copy.
         """
+        from common.collectives import _strip_schedule
+
         dst = self._host[dev_id]
+        is_jax = isinstance(tiled_gt_q_c_g, jax.Array)
+        i0_zero = np.int32(0)
         max_elems = max(1, self._stage_cap // 16)
         gt_elems = self.Q * self.c * self.g_tile
         if gt_elems <= max_elems:
             gt_step = max(1, min(self.n_Gt, max_elems // max(1, gt_elems)))
-            for gt0 in range(0, self.n_Gt, gt_step):
-                gn = min(gt_step, self.n_Gt - gt0)
-                arr = np.asarray(tiled_gt_q_c_g[gt0:gt0 + gn])
-                if accumulate:
-                    dst[gt0:gt0 + gn, :, beta_i] += arr
+            slice_fn = _zstore_slice_4d_fn(gt_step, self.Q, self.c, self.g_tile) if is_jax else None
+            for src_gt0, keep_from, dst_gt0 in _strip_schedule(self.n_Gt, gt_step):
+                gn = gt_step - keep_from
+                if is_jax:
+                    sub = slice_fn(tiled_gt_q_c_g, np.int32(src_gt0), i0_zero, i0_zero, i0_zero)
+                    try:
+                        arr = np.asarray(sub)
+                    finally:
+                        _safe_delete_array(sub)
                 else:
-                    dst[gt0:gt0 + gn, :, beta_i] = arr
+                    arr = np.asarray(tiled_gt_q_c_g[src_gt0:src_gt0 + gt_step])
+                if keep_from > 0:
+                    arr = arr[keep_from:]
+                if accumulate:
+                    dst[dst_gt0:dst_gt0 + gn, :, beta_i] += arr
+                else:
+                    dst[dst_gt0:dst_gt0 + gn, :, beta_i] = arr
             return
         cg_elems = self.c * self.g_tile
         if cg_elems <= max_elems:
             q_step = max(1, min(self.Q, max_elems // max(1, cg_elems)))
+            q_sched = _strip_schedule(self.Q, q_step)
+            slice_fn = _zstore_slice_4d_fn(1, q_step, self.c, self.g_tile) if is_jax else None
             for gt0 in range(self.n_Gt):
-                for q0 in range(0, self.Q, q_step):
-                    qn = min(q_step, self.Q - q0)
-                    arr = np.asarray(tiled_gt_q_c_g[gt0, q0:q0 + qn])
-                    if accumulate:
-                        dst[gt0, q0:q0 + qn, beta_i] += arr
+                gt0_i32 = np.int32(gt0)
+                for src_q0, keep_from, dst_q0 in q_sched:
+                    qn = q_step - keep_from
+                    if is_jax:
+                        sub = slice_fn(tiled_gt_q_c_g, gt0_i32, np.int32(src_q0), i0_zero, i0_zero)
+                        try:
+                            arr = np.asarray(sub)[0]
+                        finally:
+                            _safe_delete_array(sub)
                     else:
-                        dst[gt0, q0:q0 + qn, beta_i] = arr
+                        arr = np.asarray(tiled_gt_q_c_g[gt0, src_q0:src_q0 + q_step])
+                    if keep_from > 0:
+                        arr = arr[keep_from:]
+                    if accumulate:
+                        dst[gt0, dst_q0:dst_q0 + qn, beta_i] += arr
+                    else:
+                        dst[gt0, dst_q0:dst_q0 + qn, beta_i] = arr
             return
         g_step = max(1, min(self.g_tile, max_elems))
         c_step = max(1, min(self.c, max_elems // max(1, g_step)))
+        c_sched = _strip_schedule(self.c, c_step)
+        g_sched = _strip_schedule(self.g_tile, g_step)
+        slice_fn = _zstore_slice_4d_fn(1, 1, c_step, g_step) if is_jax else None
         for gt0 in range(self.n_Gt):
+            gt0_i32 = np.int32(gt0)
             for q0 in range(self.Q):
-                for c0 in range(0, self.c, c_step):
-                    cn = min(c_step, self.c - c0)
-                    for g0 in range(0, self.g_tile, g_step):
-                        gn_g = min(g_step, self.g_tile - g0)
-                        arr = np.asarray(tiled_gt_q_c_g[gt0, q0, c0:c0 + cn, g0:g0 + gn_g])
-                        if accumulate:
-                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] += arr
+                q0_i32 = np.int32(q0)
+                for src_c0, keep_c, dst_c0 in c_sched:
+                    cn = c_step - keep_c
+                    c0_i32 = np.int32(src_c0)
+                    for src_g0, keep_g, dst_g0 in g_sched:
+                        gn_g = g_step - keep_g
+                        if is_jax:
+                            sub = slice_fn(tiled_gt_q_c_g, gt0_i32, q0_i32, c0_i32, np.int32(src_g0))
+                            try:
+                                arr = np.asarray(sub)[0, 0]
+                            finally:
+                                _safe_delete_array(sub)
                         else:
-                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] = arr
+                            arr = np.asarray(
+                                tiled_gt_q_c_g[gt0, q0, src_c0:src_c0 + c_step, src_g0:src_g0 + g_step]
+                            )
+                        if keep_c > 0 or keep_g > 0:
+                            arr = arr[keep_c:, keep_g:]
+                        if accumulate:
+                            dst[gt0, q0, beta_i, dst_c0:dst_c0 + cn, dst_g0:dst_g0 + gn_g] += arr
+                        else:
+                            dst[gt0, q0, beta_i, dst_c0:dst_c0 + cn, dst_g0:dst_g0 + gn_g] = arr
 
     def _commit_serial_disk_shard(self, mu0: int, tiled_gt_q_c_g, beta_i: int) -> None:
         """Stream an already GPU-transposed shard ``(n_Gt, Q, c, g_tile)`` to serial ``SlabIO``."""
+        from common.collectives import _strip_schedule
+
         base_mu = beta_i * self.b + int(mu0)
+        is_jax = isinstance(tiled_gt_q_c_g, jax.Array)
+        i0_zero = np.int32(0)
         max_elems = max(1, self._stage_cap // 16)
         gt_elems = self.Q * self.c * self.g_tile
         if gt_elems <= max_elems:
             gt_step = max(1, min(self.n_Gt, max_elems // max(1, gt_elems)))
-            for gt0 in range(0, self.n_Gt, gt_step):
-                gn = min(gt_step, self.n_Gt - gt0)
+            slice_fn = _zstore_slice_4d_fn(gt_step, self.Q, self.c, self.g_tile) if is_jax else None
+            for src_gt0, keep_from, dst_gt0 in _strip_schedule(self.n_Gt, gt_step):
+                gn = gt_step - keep_from
+                if is_jax:
+                    sub = slice_fn(tiled_gt_q_c_g, np.int32(src_gt0), i0_zero, i0_zero, i0_zero)
+                    try:
+                        arr = np.asarray(sub)
+                    finally:
+                        _safe_delete_array(sub)
+                else:
+                    arr = np.asarray(tiled_gt_q_c_g[src_gt0:src_gt0 + gt_step])
+                if keep_from > 0:
+                    arr = arr[keep_from:]
                 buf = self._ensure_stage_buf(gn * gt_elems).reshape(gn, self.Q, self.c, self.g_tile)
-                np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0:gt0 + gn]))
-                self._io.write_slab('Z', buf, offset=(gt0, 0, base_mu, 0))
+                np.copyto(buf, arr)
+                self._io.write_slab('Z', buf, offset=(dst_gt0, 0, base_mu, 0))
             return
         cg_elems = self.c * self.g_tile
         if cg_elems <= max_elems:
             q_step = max(1, min(self.Q, max_elems // max(1, cg_elems)))
+            q_sched = _strip_schedule(self.Q, q_step)
+            slice_fn = _zstore_slice_4d_fn(1, q_step, self.c, self.g_tile) if is_jax else None
             for gt0 in range(self.n_Gt):
-                for q0 in range(0, self.Q, q_step):
-                    qn = min(q_step, self.Q - q0)
+                gt0_i32 = np.int32(gt0)
+                for src_q0, keep_from, dst_q0 in q_sched:
+                    qn = q_step - keep_from
+                    if is_jax:
+                        sub = slice_fn(tiled_gt_q_c_g, gt0_i32, np.int32(src_q0), i0_zero, i0_zero)
+                        try:
+                            arr = np.asarray(sub)[0]
+                        finally:
+                            _safe_delete_array(sub)
+                    else:
+                        arr = np.asarray(tiled_gt_q_c_g[gt0, src_q0:src_q0 + q_step])
+                    if keep_from > 0:
+                        arr = arr[keep_from:]
                     buf = self._ensure_stage_buf(qn * cg_elems).reshape(1, qn, self.c, self.g_tile)
-                    np.copyto(buf[0], np.asarray(tiled_gt_q_c_g[gt0, q0:q0 + qn]))
-                    self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu, 0))
+                    np.copyto(buf[0], arr)
+                    self._io.write_slab('Z', buf, offset=(gt0, dst_q0, base_mu, 0))
             return
         g_step = max(1, min(self.g_tile, max_elems))
         c_step = max(1, min(self.c, max_elems // max(1, g_step)))
+        c_sched = _strip_schedule(self.c, c_step)
+        g_sched = _strip_schedule(self.g_tile, g_step)
+        slice_fn = _zstore_slice_4d_fn(1, 1, c_step, g_step) if is_jax else None
         for gt0 in range(self.n_Gt):
+            gt0_i32 = np.int32(gt0)
             for q0 in range(self.Q):
-                for c0 in range(0, self.c, c_step):
-                    cn = min(c_step, self.c - c0)
-                    for g0 in range(0, self.g_tile, g_step):
-                        gn_g = min(g_step, self.g_tile - g0)
+                q0_i32 = np.int32(q0)
+                for src_c0, keep_c, dst_c0 in c_sched:
+                    cn = c_step - keep_c
+                    c0_i32 = np.int32(src_c0)
+                    for src_g0, keep_g, dst_g0 in g_sched:
+                        gn_g = g_step - keep_g
+                        if is_jax:
+                            sub = slice_fn(tiled_gt_q_c_g, gt0_i32, q0_i32, c0_i32, np.int32(src_g0))
+                            try:
+                                arr = np.asarray(sub)[0, 0]
+                            finally:
+                                _safe_delete_array(sub)
+                        else:
+                            arr = np.asarray(
+                                tiled_gt_q_c_g[gt0, q0, src_c0:src_c0 + c_step, src_g0:src_g0 + g_step]
+                            )
+                        if keep_c > 0 or keep_g > 0:
+                            arr = arr[keep_c:, keep_g:]
                         buf = self._ensure_stage_buf(cn * gn_g).reshape(1, 1, cn, gn_g)
-                        np.copyto(buf[0, 0], np.asarray(tiled_gt_q_c_g[gt0, q0, c0:c0 + cn, g0:g0 + gn_g]))
-                        self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu + c0, g0))
+                        np.copyto(buf[0, 0], arr)
+                        self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu + dst_c0, dst_g0))
 
     def _ensure_io(self, mode: str) -> None:
         """Ensure disk ``self._io`` is open in a compatible mode ('r' or 'a')."""
@@ -2746,23 +2838,58 @@ class ZStore:
         return True
 
     # -- write ------------------------------------------------------------
-    def prepare_rows(self, rows: jax.Array, *, consume: bool = True) -> jax.Array:
+    def prepare_rows(self, rows: jax.Array, *, consume: bool = True):
         """GPU-tile ``(Q, b, n_Gt·g_tile) -> (n_Gt, Q, b, g_tile)`` ahead of next-batch launch.
 
         Running this immediately after ``launch(beta)`` (with ``donate=consume``
         so peak HBM does not rise) queues the lightweight GPU transpose BEFORE
         ``launch(beta + 1)``, allowing ``write_batch(beta, tiled)`` to stream D2H
         with zero GPU kernels while ``launch(beta + 1)`` runs concurrently.
+
+        When a host-placed batch exceeds ``self._stage_cap`` (``512 MiB``),
+        splits the transposed output into a tuple of ``<= 512 MiB`` device
+        strips inside the SAME fused donated kernel BEFORE ``launch(beta + 1)``
+        so ``write_batch`` streams pure ``np.asarray(strip.data)`` with ZERO
+        GPU kernels enqueued behind ``beta + 1`` and ZERO compile storm.
         """
         if self.placement != 'host' or getattr(rows, "ndim", 0) != 3:
             return rows
+        shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
+        n_loc = max(1, len(self.mesh.local_devices))
+        total_local_bytes = n_loc * shard_elems * 16
+        if total_local_bytes > self._stage_cap:
+            max_elems = max(1, self._stage_cap // 16)
+            gt_elems = self.Q * self.c * self.g_tile
+            if gt_elems <= max_elems and self.n_Gt > 1:
+                gt_step = max(1, min(self.n_Gt, max_elems // max(1, gt_elems)))
+                bounds = tuple(
+                    (gt0, min(self.n_Gt, gt0 + gt_step))
+                    for gt0 in range(0, self.n_Gt, gt_step)
+                )
+                if 1 < len(bounds) <= 64:
+                    return _tile_rows_split_gt(
+                        self.mesh, self.Q, self.b, self.n_Gt, self.g_tile,
+                        bounds, donate=bool(consume),
+                    )(rows)
+            cg_elems = self.c * self.g_tile
+            if cg_elems <= max_elems and (self.n_Gt * self.Q) > 1:
+                q_step = max(1, min(self.Q, max_elems // max(1, cg_elems)))
+                q_bounds = tuple(
+                    (q0, min(self.Q, q0 + q_step))
+                    for q0 in range(0, self.Q, q_step)
+                )
+                if 1 < (self.n_Gt * len(q_bounds)) <= 64:
+                    return _tile_rows_split_q(
+                        self.mesh, self.Q, self.b, self.n_Gt, self.g_tile,
+                        q_bounds, donate=bool(consume),
+                    )(rows)
         return _tile_rows(
             self.mesh, self.Q, self.b, self.n_Gt, self.g_tile, donate=bool(consume),
         )(rows)
 
     def write_batch(self, beta: int, rows: jax.Array, *,
                     accumulate: bool = False, consume_rows: bool = False) -> None:
-        """``rows (Q, b, n_Gt·G_tile)`` (or pre-tiled ``(n_Gt, Q, b, G_tile)``) for batch ``beta``.
+        """``rows (Q, b, n_Gt·G_tile)`` (or pre-tiled ``(n_Gt, Q, b, G_tile)`` / strips) for batch ``beta``.
 
         When ``accumulate=True`` (Tier-3 multi-pass streaming), adds ``rows``
         into the existing batch slab in place (host ``+=`` or disk
@@ -2786,8 +2913,55 @@ class ZStore:
         if self.placement == 'host':
             # Bomb #8 fix: transpose (Q, b, n_Gt*g_tile) -> (n_Gt, Q, b, g_tile) ON GPU
             # BEFORE D2H so host staging receives contiguous (n_Gt, Q, c, g_tile) blocks
-            # with ZERO cache-thrashing CPU 4-D transpose!  Accept pre-tiled 4D arrays
-            # from prepare_rows() so lookahead loops enqueue zero GPU kernels behind beta+1.
+            # with ZERO cache-thrashing CPU 4-D transpose!  Accept pre-tiled 4D arrays or
+            # pre-split <=512 MiB strip tuples from prepare_rows() so lookahead loops
+            # enqueue zero GPU kernels behind beta+1.
+            if isinstance(rows, tuple):
+                strips = rows
+                try:
+                    if (
+                        strips
+                        and sum(int(s.shape[0]) for s in strips) == self.n_Gt
+                        and all(int(s.shape[1]) == self.Q for s in strips)
+                    ):
+                        gt0 = 0
+                        for st_arr in strips:
+                            gn = int(st_arr.shape[0])
+                            for shard in st_arr.addressable_shards:
+                                arr = np.asarray(shard.data)
+                                dst = self._host[shard.device.id]
+                                if acc_b:
+                                    dst[gt0:gt0 + gn, :, beta_i] += arr
+                                else:
+                                    dst[gt0:gt0 + gn, :, beta_i] = arr
+                            if consume_b:
+                                _safe_delete_array(st_arr)
+                            gt0 += gn
+                    else:
+                        gt0 = 0
+                        q0 = 0
+                        for st_arr in strips:
+                            qn = int(st_arr.shape[1])
+                            for shard in st_arr.addressable_shards:
+                                arr = np.asarray(shard.data)[0]
+                                dst = self._host[shard.device.id]
+                                if acc_b:
+                                    dst[gt0, q0:q0 + qn, beta_i] += arr
+                                else:
+                                    dst[gt0, q0:q0 + qn, beta_i] = arr
+                            if consume_b:
+                                _safe_delete_array(st_arr)
+                            q0 += qn
+                            if q0 >= self.Q:
+                                q0 = 0
+                                gt0 += 1
+                finally:
+                    if consume_b:
+                        for st_arr in strips:
+                            _safe_delete_array(st_arr)
+                self.bytes_written += self.Q * self.b * self.n_Gt * self.g_tile * 16
+                self.t_write += time.perf_counter() - t0
+                return
             from common.collectives import _parallel_copy_2d
 
             pre_tiled = getattr(rows, "ndim", 0) == 4
@@ -2892,8 +3066,10 @@ class ZStore:
                 # eliminate AB-BA NCCL/MPI-IO races, keeping tiled alive until _wait_async.
                 tiled = None
                 try:
-                    tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
-                    if consume_b and tiled is not rows:
+                    tiled = _tile_rows(
+                        self.mesh, self.Q, self.b, self.n_Gt, self.g_tile, donate=consume_b,
+                    )(rows)
+                    if consume_b and tiled is not rows and not rows.is_deleted():
                         jax.block_until_ready(tiled)
                         _safe_delete_array(rows)
                     self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
@@ -2914,8 +3090,10 @@ class ZStore:
                 # (ZERO off-thread SlabIO.write_slab calls!).
                 tiled = None
                 try:
-                    tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
-                    if consume_b and tiled is not rows:
+                    tiled = _tile_rows(
+                        self.mesh, self.Q, self.b, self.n_Gt, self.g_tile, donate=consume_b,
+                    )(rows)
+                    if consume_b and tiled is not rows and not rows.is_deleted():
                         jax.block_until_ready(tiled)
                         _safe_delete_array(rows)
                     if not self.async_write_enabled:
@@ -3094,6 +3272,65 @@ class ZStore:
                 f"(global volumes)")
 
 
+@lru_cache(maxsize=64)
+def _zstore_slice_4d_fn(s0: int, s1: int, s2: int, s3: int):
+    """Cached 4-D ``jax.lax.dynamic_slice`` kernel (1 compile per constant strip shape)."""
+    sizes = (int(s0), int(s1), int(s2), int(s3))
+
+    @jax.jit
+    def _fn(arr, i0, i1, i2, i3):
+        return jax.lax.dynamic_slice(arr, (i0, i1, i2, i3), sizes)
+
+    return _fn
+
+
+def _tile_rows_split_gt(mesh, Q, b, n_Gt, g_tile, bounds, *, donate: bool = False):
+    """Fused GPU transpose + split along ``n_Gt`` into ``<= 512 MiB`` strips (donating ``rows``)."""
+    donate_b = bool(donate)
+    bounds_t = tuple((int(s0), int(s1)) for s0, s1 in bounds)
+    key = ('tile_rows_split_gt', _mesh_id(mesh), Q, b, n_Gt, g_tile, bounds_t, donate_b)
+    fn = _kernel_cache.get(key)
+    if fn is None:
+        out_specs = tuple(P(None, None, _XY, None) for _ in bounds_t)
+
+        @partial(shard_map, mesh=mesh, in_specs=(P(None, _XY, None),),
+                 out_specs=out_specs, check_vma=False)
+        def _f(r):
+            q, c, _ = r.shape
+            tiled = jnp.transpose(r.reshape(q, c, n_Gt, g_tile), (2, 0, 1, 3))
+            return tuple(tiled[s0:s1] for s0, s1 in bounds_t)
+
+        fn = jax.jit(_f, donate_argnums=(0,)) if donate_b else jax.jit(_f)
+        _kernel_cache[key] = fn
+    return fn
+
+
+def _tile_rows_split_q(mesh, Q, b, n_Gt, g_tile, q_bounds, *, donate: bool = False):
+    """Fused GPU transpose + split along ``(n_Gt, Q)`` into ``<= 512 MiB`` strips (donating ``rows``)."""
+    donate_b = bool(donate)
+    qb_t = tuple((int(s0), int(s1)) for s0, s1 in q_bounds)
+    n_strips = int(n_Gt) * len(qb_t)
+    key = ('tile_rows_split_q', _mesh_id(mesh), Q, b, n_Gt, g_tile, qb_t, donate_b)
+    fn = _kernel_cache.get(key)
+    if fn is None:
+        out_specs = tuple(P(None, None, _XY, None) for _ in range(n_strips))
+
+        @partial(shard_map, mesh=mesh, in_specs=(P(None, _XY, None),),
+                 out_specs=out_specs, check_vma=False)
+        def _f(r):
+            q, c, _ = r.shape
+            tiled = jnp.transpose(r.reshape(q, c, n_Gt, g_tile), (2, 0, 1, 3))
+            return tuple(
+                tiled[gt0:gt0 + 1, q0:q1]
+                for gt0 in range(n_Gt)
+                for q0, q1 in qb_t
+            )
+
+        fn = jax.jit(_f, donate_argnums=(0,)) if donate_b else jax.jit(_f)
+        _kernel_cache[key] = fn
+    return fn
+
+
 def _tile_rows(mesh, Q, b, n_Gt, g_tile, *, donate: bool = False):
     """``(Q, b, n_Gt·G_tile)`` μ-sharded → ``(n_Gt, Q, b, G_tile)`` μ-sharded (local)."""
     donate_b = bool(donate)
@@ -3266,6 +3503,18 @@ def shell_positions(shell_slots, sel):
                     "consumer would read a ζ column that was never formed.")
             pos[q, j] = hit[0]
     return pos
+
+
+def _allow_2gemm_1q_headroom(one_q_m: int | float, eff_room_1q: int | float) -> bool:
+    """True when 1-q 2-GEMM finalize (``~3.5*M`` live HBM) fits within ``0.85 * eff_room_1q``.
+
+    Shared between :meth:`ZetaG.precompile_contract_v_ahead` and
+    :meth:`ZetaG._contract_v_face` so ahead compilation and runtime execution
+    agree 100% on 2-GEMM vs 3-GEMM selection (zero wasted XLA compiles).
+    """
+    if float(eff_room_1q) <= 0.0:
+        return True
+    return 3.5 * float(one_q_m) <= 0.85 * float(eff_room_1q)
 
 
 class ZetaG:
@@ -3564,6 +3813,19 @@ class ZetaG:
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v), is_accel=is_accel,
             force_1q_host_v=bool(return_host_spill),
         )
+        eff_room_1q = (
+            agreed_raw_room
+            + (qm_bytes if (not b_is_host_spill and bool(consume_fit_factor)) else 0)
+        )
+        if (
+            use_2gemm
+            and predict_1q_host
+            and not _allow_2gemm_1q_headroom(one_q_m, eff_room_1q)
+        ):
+            use_2gemm = False
+            s_spec = P(None, _XY, None)
+            carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
+                     _shape(mesh, s_spec, (Q, mu, n_keep)))
         t_abs = S((), jnp.int32, sharding=rep)
         if predict_1q_host:
             room_q_1q = _face_room(
@@ -3701,15 +3963,18 @@ class ZetaG:
             is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v or return_host_spill),
         )
         # 2-GEMM finalize holds B_q + M_q + T_q + SUMMA panel temps (~3.5*M) on
-        # device at once (vs ~2*M + tile for 3-GEMM).  If 1-q room is too tight
-        # to fit 3.5*M inside 85% of agreed_live_room, stay on 3-GEMM so V(q)
-        # never spikes HBM past the budget ceiling.
+        # device at once (vs ~2*M + tile for 3-GEMM).  If 1-q effective room is
+        # too tight to fit 3.5*M inside 85% of eff_room_1q, stay on 3-GEMM so
+        # V(q) never spikes HBM past the budget ceiling (matching precompile).
+        eff_room_1q = (
+            agreed_live_room
+            + (qm_bytes if (not b_is_host_spill and bool(consume_fit_factor)) else 0)
+        )
         if (
             use_2gemm
             and use_1q_host_v
             and _use_2gemm is None
-            and agreed_live_room > 0
-            and 3.5 * float(one_q_m) > 0.85 * float(agreed_live_room)
+            and not _allow_2gemm_1q_headroom(one_q_m, eff_room_1q)
         ):
             use_2gemm = False
             self._last_used_2gemm = False

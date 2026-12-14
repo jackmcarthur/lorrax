@@ -40,7 +40,6 @@ import numpy as np
 from common.band_degeneracy import (DEFAULT_MODE, DEGENERACY_TOL_RY,
                                     check_band_window)
 from common.units import RYD_TO_EV
-from runtime.padding import pad_axis
 from common.log import get_logger, message
 
 log = get_logger(__name__)

@@ -4872,15 +4872,19 @@ def _zero_and_validate_pole_chunk(
     """Zero any inactive padding lanes in a 16 MiB strip and validate finiteness/positivity."""
     if not all_r and not bool(np.all(rm_c)):
         bad_r = ~rm_c
-        om_c[:, bad_r, :] = 0
-        b_c[:, bad_r, :] = 0
-        if d_c is not None:
+        if om_c.flags.writeable:
+            om_c[:, bad_r, :] = 0
+        if b_c.flags.writeable:
+            b_c[:, bad_r, :] = 0
+        if d_c is not None and d_c.flags.writeable:
             d_c[:, bad_r, :] = 0
     if not all_c:
         bad_c = ~cm
-        om_c[:, :, bad_c] = 0
-        b_c[:, :, bad_c] = 0
-        if d_c is not None:
+        if om_c.flags.writeable:
+            om_c[:, :, bad_c] = 0
+        if b_c.flags.writeable:
+            b_c[:, :, bad_c] = 0
+        if d_c is not None and d_c.flags.writeable:
             d_c[:, :, bad_c] = 0
     return _validate_pole_chunk(om_c, b_c, d_c)
 
@@ -5272,9 +5276,11 @@ class MemoryPoleSource:
                         )
                         need_zero = (
                             (not all_r or not all_c)
-                            and om_arr.flags.writeable
-                            and b_arr.flags.writeable
-                            and (d_arr is None or d_arr.flags.writeable)
+                            and (
+                                om_arr.flags.writeable
+                                or b_arr.flags.writeable
+                                or (d_arr is not None and d_arr.flags.writeable)
+                            )
                         )
                         for r0 in range(0, local_rows, chunk_rows):
                             r1 = min(local_rows, r0 + chunk_rows)

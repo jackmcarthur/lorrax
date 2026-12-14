@@ -67,10 +67,8 @@ _RULE_4B_EXEMPT = frozenset({
     "services/lxkit/src/lxkit/deck_doctor.py",  # pure diagnostic text formatter
 })
 
-#: Exact empirical legacy ceiling for un-agreed memory helpers (Builder F-A tracks isdf_fitting.py).
-_RULE_4B_RATCHET: dict[str, int] = {
-    "src/gw/isdf_fitting.py": 1,
-}
+#: Strictly zero across repo for Rule 4B (all host RAM diagnostics live in common/gpu_utils.py).
+_RULE_4B_RATCHET: dict[str, int] = {}
 
 _DYNAMIC_MEM_PROBES = frozenset({
     "room",
@@ -103,9 +101,8 @@ _RULE_4D_EXEMPT = frozenset({
     "src/ffi/cpp/gate_one_odr.py",
 })
 
-#: Exact empirical legacy ceiling for un-agreed FS checks (Builder F-A: qe2wfn.py; excluded PSP: run_nscf.py).
+#: Exact empirical legacy ceiling for un-agreed FS checks (excluded PSP: run_nscf.py).
 _RULE_4D_RATCHET: dict[str, int] = {
-    "src/file_io/qe2wfn.py": 1,
     "src/psp/run_nscf.py": 1,
 }
 
@@ -260,8 +257,12 @@ def scan_dynamic_memory_probes_in_lru_cache(
 def _is_rank0_test(test: ast.expr) -> bool:
     s = ast.unparse(test)
     return (
-        any(tok in s for tok in _RANK0_GUARD_TOKENS)
-        and ("== 0" in s or "not " in s or "_rank0" in s or "is_rank0" in s or s.strip() == "rank0")
+        (
+            any(tok in s for tok in _RANK0_GUARD_TOKENS)
+            and ("== 0" in s or "not " in s or "_rank0" in s or "is_rank0" in s or s.strip() == "rank0")
+        )
+        or "rank == 0" in s
+        or "0 == rank" in s
     )
 
 

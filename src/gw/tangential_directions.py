@@ -12,7 +12,7 @@ sample only, so the producer selects them and stores the states
 from __future__ import annotations
 
 import math
-from functools import lru_cache, partial
+from functools import lru_cache
 
 import distrib_la
 import jax

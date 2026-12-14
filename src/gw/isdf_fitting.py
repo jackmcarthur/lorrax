@@ -97,13 +97,7 @@ def add_pad_diagonal_sharded(C, active_mask, n_logical, *, mesh_xy):
     return _add_pad_diagonal_program(mesh_xy, n)(C, pad, inv_n)
 
 
-def _host_mem(label):
-    """Rank-local host line: this process's VmRSS and the node's MemAvailable."""
-    from common.gpu_utils import get_host_memory_available_gb
-    from isdf.core import host_rss_gb
-    avail = get_host_memory_available_gb()
-    return (f"  [host mem] {label}: RSS {host_rss_gb():.1f} GiB, node MemAvailable "
-            f"{'?' if avail is None else f'{avail:.1f}'} GB")
+from common.gpu_utils import format_host_mem_line as _host_mem
 
 
 class ZetaChannel(NamedTuple):
@@ -690,6 +684,7 @@ def _fit_mubatch(
     _loop_failed = False
     _single_async = (
         len(stores) == 1
+        and getattr(stores[0], "placement", "") == "disk"
         and bool(getattr(stores[0], "async_write_enabled", False))
     )
     try:
@@ -1258,18 +1253,18 @@ def fit_zeta_to_h5(
     _is_cpu_mesh = all(
         getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices
     )
+    _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
+    _P_sp = max(1, _px_sp * _py_sp)
+    _faces_bytes = float(
+        (psi_mun_parent.size * psi_mun_parent.dtype.itemsize if psi_mun_parent is not None else 0)
+        + (psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize if psi_nmu_parent is not None else 0)
+    ) / _P_sp
     if (not _is_cpu_mesh
             and precomputed_zstores is None
             and parent_psi is not None
             and getattr(parent_psi, "psi_G", None) is not None):
         from .gw_init import should_spill_parent_psi_during_cct, spill_parent_psi_g
-        _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-        _P_sp = max(1, _px_sp * _py_sp)
         _psi_g_bytes = float(parent_psi.psi_G.size * parent_psi.psi_G.dtype.itemsize) / _P_sp
-        _faces_bytes = float(
-            (psi_mun_parent.size * psi_mun_parent.dtype.itemsize if psi_mun_parent is not None else 0)
-            + psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize
-        ) / _P_sp
         _cct_factor_bytes = _cct_factor_peak_bytes(
             n_q_disk,
             n_rmu_padded,
@@ -2084,6 +2079,7 @@ class _Tier3ChannelRunner:
         _single_async_pass = (
             len(self._store_list) == 1
             and (not accumulate)
+            and getattr(self._store_list[0], "placement", "") == "disk"
             and bool(getattr(self._store_list[0], "async_write_enabled", False))
         )
         try:
@@ -2459,10 +2455,11 @@ def stream_parent_psi_and_zstores(
         def _start_conj_chunk(raw_dev):
             """Launch non-blocking GPU conjugate (+ <=512 MiB async D2H on host-pass tier)."""
             conj_dev = _conj_donate_program(mesh_xy)(raw_dev)
+            started = False
             if is_host_passes:
                 from common.collectives import prefetch_small_shards_to_host_async
-                prefetch_small_shards_to_host_async(conj_dev)
-            return conj_dev
+                started = bool(prefetch_small_shards_to_host_async(conj_dev))
+            return conj_dev, started
 
         def _finish_conj_chunk(conj_dev):
             """Materialize already-started GPU conjugate / async D2H chunk and release device buffer."""
@@ -2470,7 +2467,11 @@ def stream_parent_psi_and_zstores(
                 return conj_dev
             try:
                 return {
-                    coords[id(sh.device)]: np.asarray(sh.data)
+                    coords[id(sh.device)]: (
+                        np.array(np.asarray(sh.data), copy=True, order="C")
+                        if getattr(sh.device, "platform", "") == "cpu"
+                        else np.asarray(sh.data)
+                    )
                     for sh in conj_dev.addressable_shards
                 }
             finally:
@@ -2546,9 +2547,9 @@ def stream_parent_psi_and_zstores(
                     pend = state["pending_g"]
                     state["pending_g"] = None
                     _apply_sym_chunk(*pend)
-                conj_dev = _start_conj_chunk(g_box.pop())
-                if _sym_completes_block(lo, wc):
-                    # Flush immediately at pass boundaries so run_pass sees +0 B extra GPU chunk.
+                conj_dev, d2h_started = _start_conj_chunk(g_box.pop())
+                if _sym_completes_block(lo, wc) or (is_host_passes and not d2h_started):
+                    # Flush immediately at pass boundaries or when chunk > 512 MiB (no async D2H overlap).
                     _apply_sym_chunk(lo, wc, conj_dev)
                 else:
                     # Interior chunk: overlap GPU conj + async D2H behind next WFN.h5 read!
@@ -2717,9 +2718,9 @@ def stream_parent_psi_and_zstores(
                 if hasattr(raw, "delete") and is_host_passes and not raw.is_deleted():
                     raw.delete()
                 return
-            conj_dev = _start_conj_chunk(g_box.pop())
-            if _asym_completes_pass(lo, wc):
-                # Flush immediately at pass boundaries so run_pass sees +0 B extra GPU chunk.
+            conj_dev, d2h_started = _start_conj_chunk(g_box.pop())
+            if _asym_completes_pass(lo, wc) or (is_host_passes and not d2h_started):
+                # Flush immediately at pass boundaries or when chunk > 512 MiB (no async D2H overlap).
                 _apply_asym_chunk(lo, wc, conj_dev)
             else:
                 # Interior chunk: overlap GPU conj + async D2H behind next WFN.h5 read!

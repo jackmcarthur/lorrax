@@ -90,27 +90,20 @@ _LEGACY_MULTIAXIS_ARANGE_RATCHET: dict[str, int] = {
 #: outer JITs).  ``src/gw/tangential_reduction.py``, ``unfold_load.py``, and every
 #: other module are held strictly at ZERO; counts may only shrink toward 0.
 _LEGACY_UNJITTED_SHARD_MAP_RATCHET: dict[str, int] = {
-    "src/bandstructure/fh_interp.py": 5,
-    "src/bse/bse_davidson_helpers.py": 2,
+    "src/bandstructure/fh_interp.py": 4,
     "src/bse/bse_preconditioner.py": 1,
     "src/common/collectives.py": 1,
     "src/common/staged_reshard.py": 2,
     "src/common/wfn_transforms.py": 2,
     "src/common/zeta_projection.py": 2,
-    "src/file_io/parallel_transport.py": 1,
-    "src/gw/cd/sigma.py": 1,
     "src/gw/downfold.py": 1,
     "src/gw/mpa/sigma.py": 1,
-    "src/gw/plane_wave_screening.py": 2,
-    "src/gw/ppm_accumulators.py": 1,
     "src/gw/ppm_tau_kernel.py": 1,
     "src/gw/subtile_stream.py": 4,
-    "src/gw/tangential_directions.py": 3,
     "src/gw/tangential_gates.py": 1,
-    "src/gw/tangential_head.py": 6,
     "src/gw/tangential_pencil.py": 1,
     "src/isdf/galerkin.py": 1,
-    "src/isdf/zeta_mubatch.py": 2,
+    "src/isdf/zeta_mubatch.py": 1,
 }
 
 #: Monotonic upper-bound ratchet for pre-existing non-``cuda_lhs_jit`` chunk-tiling

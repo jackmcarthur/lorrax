@@ -3459,7 +3459,8 @@ def _isdf_fft_grid(src_restart):
         return None
     try:
         return tuple(int(v) for v in read_mf_header(zeta).fft_grid)
-    except (OSError, KeyError, ValueError):
+    except (OSError, KeyError, ValueError) as exc:
+        log.warning(f"  [downfold/zeta] could not read fft_grid from {zeta}: {exc}")
         return None
 
 

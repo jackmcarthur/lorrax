@@ -186,12 +186,6 @@ def _parent_local_tables(plan, right_perm, right_wraps, mu_loc, nu_loc):
 	        local(right_wraps, y, nu_loc, jnp.float64))
 
 
-def _parent_conv_tables(plan, right_perm, right_wraps, mu_loc, nu_loc):
-	"""Slice the plan's typed tables for the native parent-load convolution on this rank."""
-	return _parent_conv_tables_local(
-		plan, *_parent_local_tables(plan, right_perm, right_wraps, mu_loc, nu_loc))
-
-
 def _parent_conv_vertices(tables, vertex_l, vertex_r):
 	"""Fold the post-unfold monomial into the right coefficient before the final conjugate."""
 	perm_l, phase_l = vertex_l
@@ -2018,10 +2012,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 step_fn = lambda c_q, _retry_fn=None: program.finish((c_q,), exec_whole(c_q))
             elif bool(getattr(get_phase, "donates_first", False)):
                 exec_first = get_phase('first')
+                _report_first = getattr(get_phase, "report_first", None)
                 def step_fn(c_q, _retry_fn=None):
+                    c_sig = jax.ShapeDtypeStruct(c_q.shape, c_q.dtype)
                     out_q, status_q = exec_first(c_q)
                     if not eig.status_failed(status_q):
                         return out_q
+                    if _report_first is not None:
+                        _report_first((c_sig,), status_q, final=False)
                     del out_q
                     c_retry = _retry_fn()
                     try:
@@ -2161,10 +2159,14 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             step_fn = lambda c_q, _retry_fn=None: program.finish((c_q,), exec_whole(c_q))
         elif bool(getattr(get_phase, "donates_first", False)):
             exec_first = get_phase('first')
+            _report_first = getattr(get_phase, "report_first", None)
             def step_fn(c_q, _retry_fn=None):
+                c_sig = jax.ShapeDtypeStruct(c_q.shape, c_q.dtype)
                 out_q, status_q = exec_first(c_q)
                 if not eig.status_failed(status_q):
                     return out_q
+                if _report_first is not None:
+                    _report_first((c_sig,), status_q, final=False)
                 del out_q
                 c_retry = _retry_fn()
                 try:
@@ -2289,6 +2291,7 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
             return B, figures
 
         _first_don_jit = None
+        _report_first_don = None
         if use_donate_first:
             def _fn_don(C):
                 if int(n_log) < int(n):
@@ -2302,11 +2305,12 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                 )
                 return B, figures
 
-            _first_don_jit = eig.make_donated_first_jit(
+            _first_don_jit, _report_first_don = eig.make_donated_first_jit(
                 _fn_don,
                 in_shardings=(face,),
                 out_shardings=(face, rep),
                 donate_argnums=(0,),
+                with_reporter=True,
             )
 
         compiled = {}
@@ -2350,6 +2354,7 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
 
         get_phase.start_ahead = start_ahead
         get_phase.donates_first = use_donate_first
+        get_phase.report_first = _report_first_don
         return eig, _fn, get_phase
 
     return room_class(_charge_face_cache, key, int(room), build)

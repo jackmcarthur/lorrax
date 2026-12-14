@@ -620,19 +620,6 @@ def _fused_decode(fused, L, R, W, pc, pc_t, conj_r):
     return _rank_partial(apply(L, R, W, prep(pc) if pc_t is None else pc_t, conj_r=conj_r))
 
 
-def _xla_block_pair(kconv, *, cast_real_w: bool = False):
-    """``(block_AB, block_A)`` for the XLA materialized-T/U fallback route."""
-    def chain(T, mu, W):
-        return _decode_tm(_xla_conv(kconv, T, W, cast_real_w=cast_real_w), mu[0])
-
-    return (
-        lambda xs, mu, nu, W: chain(
-            _encode_T_A(xs[0], mu[0], nu[0]) + xs[2] * _encode_T_B(xs[1], nu[1], mu[1]),
-            mu, W),
-        lambda xs, mu, nu, W: chain(_encode_T_A(xs[0], mu[0], nu[0]), mu, W),
-    )
-
-
 def _batch_legs_pair(psi_l, psi_r, X_b, *, swap_cv: bool, conj_r_val: bool = True):
     """Build batched ``(L, R, r_is_inv)`` for T_A (``swap_cv=False``) or T_B (``swap_cv=True``)."""
     if int(psi_r.shape[1]) <= int(psi_l.shape[1]):

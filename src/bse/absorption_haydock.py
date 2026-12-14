@@ -344,6 +344,12 @@ def absorption_from_haydock(
             dead = np.flatnonzero(betas[a, :n_iter - 1] <= 0.0)
             if dead.size:
                 n_eff = int(dead[0]) + 1
+        if not (
+            np.all(np.isfinite(alphas[a, :n_eff]))
+            and np.all(np.isfinite(betas[a, :max(0, n_eff - 1)]))
+        ):
+            eps2[:, a] = np.nan
+            continue
         cf = np.zeros_like(z)
         for n in range(n_eff - 1, 0, -1):
             cf = (betas[a, n - 1] ** 2) / (z - alphas[a, n] - cf)

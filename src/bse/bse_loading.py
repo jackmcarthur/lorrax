@@ -12,7 +12,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import device_put_process_local
 import common.timing as timing
-from runtime.padding import pad_axis, padded_mu_extent
+from runtime.padding import padded_mu_extent
 from common.band_degeneracy import (DEFAULT_MODE, DEGENERACY_TOL_RY,
                                     resolve_band_window)
 
@@ -25,7 +25,6 @@ from .bse_preconditioner import (compute_pair_amplitude_sharded,
                                  exchange_spin_weight)
 from .bse_window import (PAD_EPS_GUARD_RY, _log0, _parse_wfn_path, resolve_n_occ,
                          assert_bse_window_in_zeta_training)
-from file_io.restart_bundle import (apply_eqp_corrections)
 from common.log import get_logger
 
 log = get_logger(__name__)

@@ -56,7 +56,7 @@ of **three execution classes**, plus the **bridged BSE domain** fed by
 
 - **Canonical stages (Wave 28 Final-Boss):**
   - **ISDF metric eigensolve $C_q \to B_q$ (`isdf.core._factor_c_q_face`):** 1-$q$ face `eigh` with C++ buffer donation + in-place square-tile transpose (`6·M → 4·M`, eliminating `d_A_col` and donating `A → Q`) and `QHostSpill` / `QDiskSpill` storage.
-  - **Coulomb contraction $V_q = \langle \zeta_q | v_q | \zeta_q \rangle$ (`isdf.zeta_mubatch._contract_v_face_1q_host`):** exact algebraic **2-GEMM identity `V_q = conj(B_q M_q B_q^H)`** (gated on `write_zeta_file=False` AND analytic crossover `N_G > 2.2 * N_μ` so small/dense-centroid/TDGW runs never hit FLOP inversion or unamortized compiles; computed in `<= 3·M + panels` via `T = B @ M` then `V = conj(T @ B_h)`), fed by async `SlabIO.open_prefetch` tile reads from `ZStore`; computes finiteness, `max|V_q|`, `max|Im(V_q)|`, fixed-`q` imaginary zeroing, and packed-basis projection **on GPU before D2H** (`v_q_g_flat._valid_vq_gpu_stats`), eliminating the `93 s` Block A CPU scan.
+  - **Coulomb contraction $V_q = \langle \zeta_q | v_q | \zeta_q \rangle$ (`isdf.zeta_mubatch._contract_v_face_1q_host`):** exact algebraic **2-GEMM identity `V_q = conj(B_q M_q B_q^H)`** (gated on `write_zeta_file=False` AND analytic/empirical crossover `N_G > 4.0 * N_μ` plus 1-$q$ headroom `3.5·M <= 0.85·eff_room_1q` so small/dense-centroid/TDGW runs never hit FLOP inversion, HBM spikes, or unamortized compiles; computed in `<= 3.5·M` via `T = B @ M` then `V = conj(T @ B_h)`), fed by async `SlabIO.open_prefetch` tile reads from `ZStore`; computes finiteness, `max|V_q|`, `max|Im(V_q)|`, fixed-`q` imaginary zeroing, and packed-basis projection **on GPU before D2H** (`v_q_g_flat._valid_vq_gpu_stats`), eliminating the `93 s` Block A CPU scan.
   - **Dyson screening $W_q = (1 - V_q \chi_{0,q})^{-1} V_q$ + fused GN-PPM fit (`gw.w_isdf._run_1q_host_staged_dyson`, `gw.screening`, `gw.minimax_screening`, `gw.mpa.poles`):**
     - **Decoupled `cuSOLVERMp` LU block size (`_LU_BLOCK_MAX = 1020`, `mb = 988 < 1024` cliff):** decouples `solve_lu` from `syevd`'s `256` cap while staying strictly below cuSOLVERMp 0.9.1's `mb = 1024` workspace cliff (`2.15 GB` vs `12.94 GB`), delivering **`12.98 TF/s/GPU` vs `5.31 TF/s/GPU` (`2.44×` faster)**.
     - **C++ buffer donation + in-place square-tile transpose (`batched_solve_lu_ffi.cc`):** donates `(0, 1)` and eliminates `d_A_col + d_B_col`, cutting 1-$q$ Dyson GPU peak from **`5·M + lu_ws → 3·M + lu_ws`**.
@@ -65,7 +65,7 @@ of **three execution classes**, plus the **bridged BSE domain** fed by
   - **Basis downfold (`gw.downfold_cli`, `gw.downfold_run`):** 1-$q$ overlap congruence ($N_\mu \to N_{\mu,\text{small}}$) with hoisted `_pair_density_gram_parent_hoisted`, `SlabIO.open_prefetch` overlapping `1.21 TB` `V_q`/`W0` reads (`3–5×` faster Stage 3), and `G`-chunked `zeta_q.h5` transport.
 - **Canonical Primary Path (Strict `O(1)` GPU HBM AND `O(1)`-in-$N_q$ Host RAM):**
   1. **Zero monolithic `Q·M` on GPU:** stream **one $q$** onto `P(None, 'x', 'y')` (`M = 16 N_\mu^2 / P`), fuse per-$q$ model extraction/stats/packing on GPU while hot, and release via `consume=True` / `AsyncQHostWriter` bounded `<= 256–512 MiB` strips (never silencing async overlap on a `512 MiB` full-shard gate).
-  2. **Strict `O(1)` in $N_q$ Host RAM:** store `V_q` via `DiskVStaticSource`, `W0` via `DirectW0SlabWriter` (`0 B` `W0_host`), GN-PPM/MPA poles via **`DiskPoleSource`** (`LORRAX_DISK_POLES=auto`), and `chi0`/`C_q`/`B_q` via reusable rank-local **`QDiskSpill`** whenever `Q·M` threatens `251 GiB` node RAM — cutting active operator Host RAM from `Q·M` (`5·M = 37.8–50.0 GB/rank`) down to **`1·M + 0.5 GB`**, so `251 GiB` nodes match `503 GiB` nodes completely.
+  2. **Strict `O(1)` in $N_q$ Host RAM:** store `V_q` via `DiskVStaticSource`, `W0` via `DirectW0SlabWriter` (`0 B` `W0_host`), GN-PPM/MPA poles via **`DiskPoleSource`** (`LORRAX_DISK_POLES=auto`), and `chi0`/`C_q`/`B_q` via reusable rank-local **`QDiskSpill`** (`LORRAX_DISK_Q_SPILL=auto`, governed by `LORRAX_TIER_PIN=auto|gpu|host`) whenever `Q·M` threatens `251 GiB` node RAM — cutting active operator Host RAM from `Q·M` (`5·M = 37.8–50.0 GB/rank`) down to **`1·M + 0.5 GB`**, so `251 GiB` nodes match `503 GiB` nodes completely.
   3. **Single `SlabIO` I/O owner:** all async contiguous prefetching and writing (`open_prefetch`, `create_dataset(..., early_alloc=True)`, `write_slab(..., async_contig=True)`, mandatory `expected_bytes=`) live strictly inside `src/file_io/_slab_io_contig.py` behind `SlabIO` (zero bespoke POSIX `pread`/`pwrite` in drivers; see [Quality patterns §12.2](../dev/QUALITY_PATTERNS.md#bug-class-2)).
 - **Canonical Fast Path (Small Systems / Many GPUs where 1 $q$ fits inside 1 GPU):**
   **1-$q$-per-GPU resharding (`P(('x', 'y'), None, None)`, `[q_xy, μ, ν]`, `distrib_la` Route C / `q`-batched).** One volume-preserving `all_to_all` over `('x', 'y')` hands $\lceil Q / P \rceil$ whole matrices to each GPU for embarrassingly parallel local cuSOLVER / rocSOLVER / LAPACK with zero intra-solve communication. `distrib_la.decide_route` (`analytic_op_bytes`) selects Route C vs 2D face automatically ([Dense LA](dense_linear_algebra.md)).
@@ -246,9 +246,10 @@ node RAM) remain first-class zero-tax paths:
 
 - Never spawn async staging thread pools, allocate extra staging buffers, or
   spill `W_static` / `V_q` / poles to host or disk when operands fit within HBM
-  (`<= 0.85·B`, or host RAM for Tier-2).
+  (`<= 0.85·B`, or host RAM for Tier-2); honor `LORRAX_TIER_PIN=auto|gpu|host`
+  and `LORRAX_DISK_Q_SPILL=auto|1|0`.
 - Gate every asymptotic rewrite on an explicit analytic crossover (e.g.,
-  `N_G > 2.2 * N_μ` for 2-GEMM `V_q`), short-circuit cheap local budget checks
+  `N_G > 4.0 * N_μ` + `3.5·M <= 0.85·eff_room_1q` for 2-GEMM `V_q`), short-circuit cheap local budget checks
   before calling collective `host_bytes_per_process()`, and hoist invariant
   projections (`T_base[iq]`, TDGW `psi_mun`) outside iterative hot loops
   ([Quality patterns §12.9](../dev/QUALITY_PATTERNS.md#bug-class-9)).

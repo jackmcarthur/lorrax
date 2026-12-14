@@ -20,7 +20,6 @@ import jax
 from lxkit import ordered_psum, ordered_sum
 import jax.numpy as jnp
 import numpy as np
-import h5py
 
 import common.timing as timing
 from common.log import get_logger, record
@@ -1722,17 +1721,31 @@ def _plan_route_g_for_channel(
 	mubatch_plan = plan_zeta_route_g(**_z_plan_kw)
 	# Wave 28F: when QM exceeds 0.85 * host_budget on an accelerator,
 	# plan_zeta_route_g drops b_host_staged=False and leaves C_q on GPU in
-	# source='host'. Promote to Z-before-B ('host_passes') so C_q/B_q stream
-	# via QHostSpill/QDiskSpill after psi(G) is freed instead of OOMing GPU.
+	# source='host'. Promote to Z-before-B ('host_passes') via the shared
+	# predicate so planner (common.memory_plan) and runtime agree 100%.
 	from common.collectives import tier_pin_policy as _tier_pin_pol
+	from gw.gflat_memory_model import should_promote_host_to_host_passes as _should_promote_hp
+	_p_tot = max(1, p_x * p_y)
+	_is_cpu_m = all(getattr(d, 'platform', 'cpu') == 'cpu' for d in mesh_xy.local_devices)
+	_is_cuda_m = any(str(getattr(d, 'platform', 'cpu')).lower() == 'cuda' for d in mesh_xy.local_devices)
+	_m_bytes_z = 16.0 * float(mu) * float(mu) / float(_p_tot)
+	_ctx1_pend = 0.0
+	if _is_cuda_m and _p_tot > 1:
+		from lxkit import memory as _lx_mem
+		_ctx1_pend = float(_lx_mem.contexts().at(_p_tot))
 	if (
 		force_source is None
-		and n_q_selected > 1
-		and mubatch_plan.source == 'host'
-		and (not getattr(mubatch_plan, 'b_host_staged', False))
-		and ('C factor' in getattr(mubatch_plan, 'breakdown', {}))
-		and float(mubatch_plan.hwm_bytes) > float(mubatch_plan.budget_bytes)
-		and _tier_pin_pol() != 'gpu'
+		and _should_promote_hp(
+			mubatch_plan,
+			n_q_selected=n_q_selected,
+			is_cpu=_is_cpu_m,
+			is_cuda=_is_cuda_m,
+			psi_face_bytes=float(psi_face_bytes),
+			m_bytes=_m_bytes_z,
+			budget_bytes=float(mubatch_plan.budget_bytes),
+			tier_pin=_tier_pin_pol(),
+			ctx1_pending=_ctx1_pend,
+		)
 	):
 		mubatch_plan = plan_zeta_route_g(**{**_z_plan_kw, 'force_source': 'host_passes'})
 	from gw.gflat_memory_model import log_mubatch_plan

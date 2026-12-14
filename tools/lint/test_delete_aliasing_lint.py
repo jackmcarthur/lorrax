@@ -42,13 +42,12 @@ _IDENTITY_CAPABLE_HELPERS = frozenset({
 
 _EXPLICIT_DELETER_PREFIXES = ("release_", "delete_", "drop_", "close_", "free_", "clear_")
 
-#: Exact empirical legacy ceiling for Rule 5.1A (Builder F-A tracks gw_init.py / screening.py).
+#: Exact empirical legacy ceiling for Rule 5.1A.
 _RULE_51A_RATCHET: dict[str, int] = {
     "src/bandstructure/fh_interp.py": 1,
     "src/file_io/restart_bundle.py": 2,
     "src/gw/gw_init.py": 1,
     "src/gw/gw_output.py": 1,
-    "src/gw/screening.py": 1,
 }
 
 #: Strictly zero across repo (Rule 5.1B: no uncontracted caller-owned parameter deletes).

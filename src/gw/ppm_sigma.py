@@ -1326,16 +1326,6 @@ def _sharded_zeros_program(shape: tuple[int, ...], sharding):
 
 
 @lru_cache(maxsize=16)
-def _update_q_slice_program(sharding):
-    """In-place 1-q dynamic update preserving explicit output sharding on multi-process GPU."""
-    return jax.jit(
-        lambda dest, src_1q, q0: jax.lax.dynamic_update_slice_in_dim(dest, src_1q, q0, axis=0),
-        donate_argnums=(0,),
-        out_shardings=sharding,
-    )
-
-
-@lru_cache(maxsize=16)
 def _update_q_2d_strip_program(sharding):
     """In-place 2D local-strip dynamic update into a 3D ``(nq, px*S_mu, py*S_nu)`` sub-tile."""
     mesh = sharding.mesh

@@ -825,7 +825,9 @@ def batched_distributed_eigh(
 
     use_donated = bool(donate) and _has_optional_target(
         _BATCHED_EIGH_DONATED_TARGET, "CusolverMpBatchedEighDonatedFfi")
-    transpose_q_in_ffi = use_donated and bool(_columns) and (mb == side // p)
+    transpose_q_in_ffi = (
+        use_donated and bool(compute_evecs) and bool(_columns) and (mb == side // p)
+    )
     is_traced = isinstance(A, jax.core.Tracer)
     staged_pad = use_donated and (side != n) and not is_traced
 

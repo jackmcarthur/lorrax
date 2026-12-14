@@ -897,7 +897,8 @@ iterative/time-stepping workflows (`TDGW`, `QSGW`, Anderson).
       and host/disk spills strictly on real HBM/Host headroom (`> 0.85 * budget`
       or `placement == "disk"`), never trade GPU/D2H batch overlap for a
       synchronous `np.asarray` + async host transpose, and honor explicit Tier-1
-      / Tier-2 pins (`LORRAX_DISK_POLES=0`, resident guards).
+      / Tier-2 pins (`LORRAX_TIER_PIN=auto|gpu|host`, `LORRAX_DISK_Q_SPILL=auto`,
+      `LORRAX_DISK_POLES=0`, resident guards).
 24. **Missing analytic crossover guards on "turbo" algorithmic substitutions.**
     - *Receipts:* Wave 28D enabled 2-GEMM `V_q = conj(B_q M_q B_q^H)`
       (`zeta_mubatch.py:3696-3706`) unconditionally whenever `write_zeta_file=False`
@@ -908,8 +909,8 @@ iterative/time-stepping workflows (`TDGW`, `QSGW`, Anderson).
       **3 explicit `jax.block_until_ready` syncs** unamortized on `n_batch = 1–2`.
     - *Fix:* Every algebraic or schedule rewrite that changes asymptotic FLOPs
       or adds XLA executables MUST carry an explicit analytic crossover guard
-      (e.g., `N_G > 2.2 * mu_pad` plus a compile-amortization floor such as
-      `mu_pad >= 8192` or `n_Gt > 1` for `Q == 1`).
+      (e.g., `N_G > 4.0 * mu_pad` plus 1-$q$ HBM headroom `3.5 * M <= 0.85 * eff_room_1q`
+      and a compile-amortization floor such as `mu_pad >= 8192` or `n_Gt > 1` for `Q == 1`).
 25. **Uncached invariant projections & GPU↔CPU ping-pong inside iterative / time-stepping hot loops.**
     - *Receipts:*
       - `tdagw/snapshot_runtime.py:367-427`: inside `evaluate()` (called up to
@@ -940,8 +941,9 @@ use_2gemm = with_v and (not need_zt)               # FLOP inversion for N_G < 2*
 pops_host = np.asarray(gather_to_host(pops(rho)))  # syncs even when policy.df == 0!
 if policy.every > 0 and step % policy.every == 0: ...
 
-# GOOD: explicit FLOP + compile crossover + predicate-gated D2H
-use_2gemm = (with_v and (not need_zt) and (ng_zeta > 2.2 * mu_pad)
+# GOOD: explicit FLOP + HBM headroom + compile crossover + predicate-gated D2H
+use_2gemm = (with_v and (not need_zt) and (ng_zeta > 4.0 * mu_pad)
+             and (3.5 * one_q_m <= 0.85 * eff_room_1q)
              and (n_q > 1 or mu_pad >= 8192 or n_Gt > 1))
 due_every = (policy.every > 0 and chunks_since >= policy.every)
 if due_every or policy.df > 0.0:

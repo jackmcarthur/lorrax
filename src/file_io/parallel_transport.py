@@ -24,7 +24,6 @@ from common.parallel_transport import (
     build_g_table_index,
     build_neighbor_table,
     link_connection,
-    link_covariant_derivative,
     link_covariant_derivative_diagonal,
     link_stencil,
     g_wrap_for_step,

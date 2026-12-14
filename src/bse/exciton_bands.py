@@ -117,7 +117,7 @@ import contextlib
 import os
 import threading
 import time
-from functools import lru_cache, partial, wraps
+from functools import partial, wraps
 
 from runtime import debug_print, initialize_communicator_stack
 

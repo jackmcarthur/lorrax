@@ -100,7 +100,7 @@ out      = ordered_psum_scatter(left, 'x', scatter_dimension=m)    # small paylo
 ```
 
 Each `ordered_psum_scatter` (`lxkit.ordered_psum_scatter`, gated by
-`tools/lint/test_reduction_lint.py` for placement-independent determinism)
+`tools/lint/test_collective_determinism_lint.py` for placement-independent determinism)
 completes a μ or ν reduction and tiles a band axis in the same collective. A
 single-stage form needs either the replicated `(m, n, k)` result or a `(μ, μ)`
 gather. The body lives inside one `shard_map`, so the SPMD partitioner cannot

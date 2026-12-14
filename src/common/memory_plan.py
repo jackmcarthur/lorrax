@@ -828,18 +828,25 @@ def _evaluate_gw_stage_model(
             # Wave 28F Bug 2 + QDiskSpill: when QM exceeds 0.85*host_share,
             # plan_zeta_route_g disables b_host_staged and falls back to
             # source='host' holding C factor on GPU. Promote to Z-before-B
-            # ('host_passes') whenever 1-q host/disk C_q streaming is needed
-            # so C_q/B_q never sit on GPU during zeta mu-batch.
-            if (
-                (not is_cpu)
-                and (nq > 1)
-                and z_plan.source == "host"
-                and (not getattr(z_plan, "b_host_staged", False))
-                and ("C factor" in getattr(z_plan, "breakdown", {}))
-                and (fac_dist_1q_host or float(z_plan.hwm_bytes) > budget)
+            # ('host_passes') via the single-source-of-truth predicate shared
+            # with gw_init so planner and runtime agree 100%.
+            from common.collectives import tier_pin_policy as _tier_pin_pol
+            from gw.gflat_memory_model import (
+                plan_zeta_route_g as _plan_zrg,
+                should_promote_host_to_host_passes as _should_promote_hp,
+            )
+            if _should_promote_hp(
+                z_plan,
+                n_q_selected=nq,
+                is_cpu=is_cpu,
+                is_cuda=is_cuda_plat,
+                psi_face_bytes=F,
+                m_bytes=M,
+                budget_bytes=budget,
+                tier_pin=_tier_pin_pol(),
+                ctx1_pending=ctx1_pending,
             ):
                 from types import SimpleNamespace as _NS
-                from gw.gflat_memory_model import plan_zeta_route_g as _plan_zrg
                 _meta_z = _NS(
                     nk_tot=deck.nk, nspinor=deck.ns,
                     n_rmu_padded=mu, n_rmu=mu, fft_grid=tuple(deck.fft),

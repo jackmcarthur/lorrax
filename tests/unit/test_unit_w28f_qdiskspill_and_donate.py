@@ -829,3 +829,389 @@ def test_w28f_wfn_chunk_deferred_conj_d2h_overlap_parity_and_cleanup(monkeypatch
             band_range_right=(0, 12),
             **common_kw,
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 28F Audit Closure & Watchdog #2 Regressions (P0/P1/P2 + Resident)
+# ---------------------------------------------------------------------------
+
+
+def test_w28f_audit_p0_1_qdiskspill_deferred_err_agree_and_from_full_noread(tmp_path, monkeypatch):
+    """P0-1 & P1-9: finish_read_strip(raise_err=False) defers error to single agreed check,
+    reset_for_reuse flushes with agree=True, and from_full slices multi-strips without disk re-reads."""
+    from concurrent.futures import Future
+    from common import collectives
+    from file_io import _slab_io_contig as sic
+
+    mesh = _mesh4((2, 2))
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(28091)
+    arr = rng.normal(size=(2, 8, 8)) + 1j * rng.normal(size=(2, 8, 8))
+
+    with collectives.allocate_q_disk_spill(
+        (2, 8, 8), np.complex128, sh, scratch_dir=str(tmp_path), tag="p01",
+    ) as sp:
+        dev_arr = collectives.device_put_process_local(arr, sh)
+        collectives.write_q_host_slice(sp, 0, dev_arr, delete=True)
+        sp.flush(agree=True)
+
+        # P1-9: full prefetch followed by two strip reads must NOT call get_slot_host again.
+        sp.prefetch(0)
+        get_calls = {"n": 0}
+        orig_get = sp.get_slot_host
+
+        def _spy_get(*a, **kw):
+            get_calls["n"] += 1
+            return orig_get(*a, **kw)
+
+        monkeypatch.setattr(sp, "get_slot_host", _spy_get)
+        row_b = sp.dev_slot_bytes // 4
+        t0 = sp.submit_read_strip(0, 0, (1, 2, 4))
+        t1 = sp.submit_read_strip(0, 2 * row_b, (1, 2, 4))
+        assert t0[0] == "from_full" and t1[0] == "from_full"
+        s0 = sp.finish_read_strip(t0, agree=False, raise_err=False)
+        s1 = sp.finish_read_strip(t1, agree=False, raise_err=False)
+        assert get_calls["n"] == 0, "multi-strip from_full must slice prefetched buffer without re-reading"
+        assert sp._prefetch_state is None, "final strip must clear retained full prefetch map"
+        for dev in sp.local_devices:
+            got = np.concatenate([s0[dev], s1[dev]], axis=1)
+            sl = sh.devices_indices_map((2, 8, 8))[dev]
+            np.testing.assert_array_equal(got[0], arr[0, sl[1], sl[2]])
+
+        # P0-1a: finish_read_strip(raise_err=False) records worker error without raising mid-loop.
+        bad_fut: Future = Future()
+        bad_fut.set_exception(OSError("simulated strip pread failure"))
+        dummy_bufs = {d: np.zeros((1, 2, 4), dtype=np.complex128) for d in sp.local_devices}
+        out_map = sp.finish_read_strip((bad_fut, dummy_bufs), agree=False, raise_err=False)
+        assert set(out_map.keys()) == set(sp.local_devices)
+        with pytest.raises(RuntimeError, match="simulated strip pread failure"):
+            sp.check_errors(agree=True, stage="q_disk_spill.stream_h2d")
+
+        # P0-1b: reset_for_reuse must pass agree=True to flush().
+        seen_agree: list[bool] = []
+        sp._worker_err = None
+        orig_flush = sp.flush
+
+        def _spy_flush(*, agree=False):
+            seen_agree.append(bool(agree))
+            return orig_flush(agree=agree)
+
+        monkeypatch.setattr(sp, "flush", _spy_flush)
+        sp.reset_for_reuse((2, 8, 8), np.complex128, sh)
+        assert seen_agree == [True]
+        _ = sic  # verify module import clean
+
+
+def test_w28f_audit_p0_2_slab_prefetcher_tail_tile_shape_change(tmp_path):
+    """P0-2: SlabPrefetcher submitting a smaller tail tile while a full tile is in-flight
+    never overwrites or mismatches buffers for either token."""
+    from file_io.slab_io import SlabIO
+
+    mesh = _mesh4((2, 2))
+    rng = np.random.default_rng(28092)
+    full_data = rng.normal(size=(10, 2, 4, 4)) + 1j * rng.normal(size=(10, 2, 4, 4))
+    h5_path = tmp_path / "tail_prefetch.h5"
+
+    with SlabIO(str(h5_path), mode="w", mesh=mesh) as io:
+        io.create_dataset("A", shape=(10, 2, 4, 4), dtype=np.complex128, early_alloc=True)
+        arr = jax.device_put(full_data, NamedSharding(mesh, P(None, None, "x", "y")))
+        io.write_slab("A", arr, offset=(0, 0, 0, 0))
+
+    with SlabIO(str(h5_path), mode="r", mesh=mesh) as io:
+        with io.open_prefetch(
+            "A",
+            partition_spec=P(None, None, "x", "y"),
+            shard_shape=(6, 2, 4, 4),
+            dtype=np.complex128,
+            max_inflight=2,
+            allow_contig=True,
+            min_face_bytes=0,
+        ) as pf:
+            assert pf._mode == "nd"
+            # Submit full tile (6, 2, 4, 4) then tail tile (4, 2, 4, 4) BEFORE calling get(tok0)!
+            tok0 = pf.submit((0, 0, 0, 0), (6, 2, 4, 4))
+            tok1 = pf.submit((6, 0, 0, 0), (4, 2, 4, 4))
+            got0 = np.asarray(pf.get(tok0))
+            got1 = np.asarray(pf.get(tok1))
+            assert got0.shape == (6, 2, 4, 4)
+            assert got1.shape == (4, 2, 4, 4)
+            np.testing.assert_allclose(got0, full_data[:6], rtol=0, atol=0)
+            np.testing.assert_allclose(got1, full_data[6:], rtol=0, atol=0)
+
+
+def test_w28f_audit_p1_1_disk_pole_store_non_posix_release_and_open_write(tmp_path, monkeypatch):
+    """P1-1: non-POSIX DiskPoleStore.release() never raises sentinel error, and
+    open_write() re-raises the real exception without masking it."""
+    from gw.mpa.poles import DiskPoleStore
+    from file_io.slab_io import SlabIO
+
+    mesh = _mesh4((2, 2))
+    path = tmp_path / "poles_nonposix.h5"
+    store = DiskPoleStore(
+        str(path),
+        n_p=1,
+        n_q=2,
+        n_mu_pad=4,
+        mesh_xy=mesh,
+        omega_dtype=np.float64,
+        ordered=False,
+        has_valid=False,
+        owned=True,
+        use_posix=False,
+    )
+    store.open_write()
+    assert not store.posix_write_active
+    # Must NOT raise RuntimeError("DiskPoleStore.release") during uncommitted teardown!
+    store.release(unlink=True)
+    assert not path.exists()
+
+    # open_write() failure must propagate the original ValueError, never masked by close().
+    path2 = tmp_path / "poles_fail.h5"
+    store2 = DiskPoleStore(
+        str(path2),
+        n_p=1,
+        n_q=2,
+        n_mu_pad=4,
+        mesh_xy=mesh,
+        omega_dtype=np.float64,
+        ordered=False,
+        has_valid=False,
+        owned=True,
+        use_posix=False,
+    )
+    monkeypatch.setattr(
+        SlabIO,
+        "create_dataset",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("real_create_boom")),
+    )
+    with pytest.raises(ValueError, match="real_create_boom"):
+        store2.open_write()
+
+
+def test_w28f_audit_p1_2_memory_pole_source_mixed_writeability():
+    """P1-2: MemoryPoleSource zeroes writeable B padding even when Omega is read-only."""
+    from common.collectives import QHostSpill
+    from gw.mpa.sigma import MemoryPoleSource
+
+    mesh = _mesh4((2, 2))
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+    # Logical n_mu = 3, padded n_mu_pad = 4 -> row/col index 3 is inactive padding!
+    om_shards = {}
+    b_shards = {}
+    for dev in mesh.local_devices:
+        om = np.full((1, 2, 2), 1.5, dtype=np.float64)
+        sl = sh.devices_indices_map((1, 4, 4))[dev]
+        r_idx = np.arange(*sl[1].indices(4))
+        c_idx = np.arange(*sl[2].indices(4))
+        om[:, r_idx >= 3, :] = 0.0
+        om[:, :, c_idx >= 3] = 0.0
+        om.setflags(write=False)  # Clean read-only Omega (already zeroed in padding)
+        b = np.full((1, 2, 2), 2.0 + 1.0j, dtype=np.complex128)  # Writeable B with NON-ZERO padding!
+        om_shards[dev] = om
+        b_shards[dev] = b
+
+    om_sp = QHostSpill(shape=(1, 4, 4), dtype=np.dtype(np.float64), sharding=sh, q_shards=[om_shards])
+    b_sp = QHostSpill(shape=(1, 4, 4), dtype=np.dtype(np.complex128), sharding=sh, q_shards=[b_shards])
+    MemoryPoleSource(
+        om_sp,
+        b_sp,
+        None,
+        n_mu_logical=3,
+        mesh_xy=mesh,
+        provenance={"model": "gn_ppm"},
+        consume=True,
+        host_staged=True,
+    )
+    for dev in mesh.local_devices:
+        sl = sh.devices_indices_map((1, 4, 4))[dev]
+        r_idx = np.arange(*sl[1].indices(4))
+        c_idx = np.arange(*sl[2].indices(4))
+        b_out = b_sp.q_shards[0][dev]
+        if np.any(r_idx >= 3):
+            np.testing.assert_array_equal(b_out[:, r_idx >= 3, :], 0.0)
+        if np.any(c_idx >= 3):
+            np.testing.assert_array_equal(b_out[:, :, c_idx >= 3], 0.0)
+
+
+def test_w28f_audit_p1_4_allow_2gemm_1q_headroom_parity():
+    """P1-4: shared _allow_2gemm_1q_headroom helper matches 3.5*M <= 0.85*eff_room_1q."""
+    from isdf.zeta_mubatch import _allow_2gemm_1q_headroom
+
+    one_q_m = 10.0e9
+    # Tight room (35 GB > 0.85 * 30 GB = 25.5 GB) -> False
+    assert _allow_2gemm_1q_headroom(one_q_m, 30.0e9) is False
+    # After freeing QM on consume_fit_factor=True & not b_is_host_spill (+20 GB -> 50 GB):
+    # 35 GB <= 0.85 * 50 GB = 42.5 GB -> True
+    assert _allow_2gemm_1q_headroom(one_q_m, 50.0e9) is True
+    # Zero/unset room -> True
+    assert _allow_2gemm_1q_headroom(one_q_m, 0.0) is True
+
+
+def test_w28f_audit_p1_5_and_watchdog2_zstore_presplit_and_lookahead():
+    """P1-5 + Watchdog #2: host ZStore defaults async_write_enabled=False, prepare_rows
+    pre-splits >_stage_cap batches into <=_stage_cap device strips (gt-split & q-split)
+    matching un-split reference bit-exact for both accumulate=False and accumulate=True,
+    and _commit_host_stream_shard_tiled handles non-divisible tails via cached dynamic_slice."""
+    import inspect
+    from gw import isdf_fitting
+    from isdf.zeta_mubatch import ZStore
+    from runtime.padding import padded_axis
+
+    mesh = _mesh4((2, 2))
+    P_sz = int(mesh.size)
+    rng = np.random.default_rng(28095)
+
+    # Verify _single_async and _single_async_pass gate strictly on placement == "disk".
+    src_fit = inspect.getsource(isdf_fitting._fit_mubatch)
+    assert 'getattr(stores[0], "placement", "") == "disk"' in src_fit
+    src_t3 = inspect.getsource(isdf_fitting._Tier3ChannelRunner.run_pass)
+    assert 'getattr(self._store_list[0], "placement", "") == "disk"' in src_t3
+
+    # Case A: gt-split (n_Gt=5, Q=4, b=4, g_tile=4 -> shard_bytes=5*4*1*4*16=1280 B; cap=640 B -> 3 strips: 2,2,1)
+    q_ax = padded_axis(4, P_sz, name="q")
+    g_ax = padded_axis(20, 4, name="g")
+    st_gt = ZStore(
+        mesh=mesh, q_axis=q_ax, mu_pad=4, g_axis=g_ax, b=4,
+        placement="host", n_batch=2, async_stage_bytes=640,
+    )
+    assert st_gt.async_write_enabled is False
+    raw0 = rng.normal(size=(4, 4, 20)) + 1j * rng.normal(size=(4, 4, 20))
+    raw1 = rng.normal(size=(4, 4, 20)) + 1j * rng.normal(size=(4, 4, 20))
+    sh_rows = NamedSharding(mesh, P(None, ("x", "y"), None))
+    rows0 = jax.device_put(raw0, sh_rows)
+    rows1 = jax.device_put(raw1, sh_rows)
+
+    strips0 = st_gt.prepare_rows(rows0, consume=True)
+    assert isinstance(strips0, tuple) and len(strips0) == 3
+    assert [int(s.shape[0]) for s in strips0] == [2, 2, 1]
+    st_gt.write_batch(0, strips0, accumulate=False, consume_rows=True)
+    strips1 = st_gt.prepare_rows(rows1, consume=True)
+    st_gt.write_batch(0, strips1, accumulate=True, consume_rows=True)
+
+    ref_sum = (raw0 + raw1).reshape(4, 4, 5, 4).transpose(2, 0, 1, 3)
+    for t in range(5):
+        got_t = np.asarray(st_gt.read_tile(t))[:4]
+        np.testing.assert_allclose(got_t, ref_sum[t], rtol=0, atol=1e-14)
+
+    # Case B: q-split (n_Gt=2, Q=5, b=4, g_tile=4 -> gt_elems*16=320 B; cap=160 B -> q_step=2 -> 2*3=6 strips)
+    q_ax5 = padded_axis(5, P_sz, name="q5")
+    g_ax8 = padded_axis(8, 4, name="g8")
+    st_q = ZStore(
+        mesh=mesh, q_axis=q_ax5, mu_pad=4, g_axis=g_ax8, b=4,
+        placement="host", n_batch=1, async_stage_bytes=160,
+    )
+    raw_q = rng.normal(size=(5, 4, 8)) + 1j * rng.normal(size=(5, 4, 8))
+    strips_q = st_q.prepare_rows(jax.device_put(raw_q, sh_rows), consume=True)
+    assert isinstance(strips_q, tuple) and len(strips_q) == 6
+    st_q.write_batch(0, strips_q, accumulate=False, consume_rows=True)
+    ref_q = raw_q.reshape(5, 4, 2, 4).transpose(2, 0, 1, 3)
+    for t in range(2):
+        np.testing.assert_allclose(np.asarray(st_q.read_tile(t))[:5], ref_q[t], rtol=0, atol=1e-14)
+
+    # Case C: un-split 3D direct write_batch -> _commit_host_stream_shard_tiled cached dynamic_slice
+    st_direct = ZStore(
+        mesh=mesh, q_axis=q_ax5, mu_pad=4, g_axis=g_ax8, b=4,
+        placement="host", n_batch=1, async_stage_bytes=160,
+    )
+    st_direct.write_batch(0, jax.device_put(raw_q, sh_rows), accumulate=False, consume_rows=True)
+    for t in range(2):
+        np.testing.assert_allclose(np.asarray(st_direct.read_tile(t))[:5], ref_q[t], rtol=0, atol=1e-14)
+
+
+def test_w28f_audit_p2_1_disk_q_spill_env_forces_screening_staging(monkeypatch):
+    """P2-1: LORRAX_DISK_Q_SPILL=1 forces host_staged + disk_backed_chi0 even on Resident-eligible decks."""
+    from gw.screening import screening_host_staging_plan
+
+    monkeypatch.setenv("LORRAX_DISK_Q_SPILL", "1")
+    monkeypatch.delenv("LORRAX_TIER_PIN", raising=False)
+    plan = screening_host_staging_plan(
+        n_mu=256,
+        n_q=4,
+        ranks=4,
+        F_bytes=10.0e6,
+        budget_bytes=64.0e9,
+        platform="CUDA",
+        mode="gn_ppm",
+        trs_allowed=True,
+        host_budget_bytes=100.0e9,
+    )
+    assert plan.mode == "host_staged"
+    assert plan.disk_backed_chi0 is True
+
+
+def test_w28f_watchdog1_faces_bytes_defined_when_psi_g_is_none():
+    """Watchdog #1: fit_zeta_to_h5 defines _faces_bytes unconditionally even when parent_psi.psi_G is None."""
+    import ast
+    import inspect
+    from gw import isdf_fitting
+
+    src = inspect.getsource(isdf_fitting.fit_zeta_to_h5)
+    tree = ast.parse(src)
+    fn = tree.body[0]
+    top_assign_lines = [
+        n.lineno for n in fn.body
+        if isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "_faces_bytes" for t in n.targets)
+    ]
+    assert top_assign_lines, "_faces_bytes must be assigned unconditionally at top level of fit_zeta_to_h5"
+    first_load = min(
+        n.lineno for n in ast.walk(fn)
+        if isinstance(n, ast.Name) and n.id == "_faces_bytes" and isinstance(n.ctx, ast.Load)
+    )
+    assert top_assign_lines[0] < first_load
+
+
+def test_w28f_watchdog3_should_spill_idle_w_for_sigma_x_resident_vs_tight(monkeypatch):
+    """Watchdog #3: Resident accelerator decks skip redundant sigma.spill_w/restore_w while tight decks keep it."""
+    from gw import sigma_dispatch as SD
+    from gw.gw_config import ComputeMode
+    import common.gpu_utils as gu
+
+    mesh_gpu = SimpleNamespace(
+        size=4,
+        local_devices=[SimpleNamespace(platform="gpu")],
+    )
+    v_stub = jax.ShapeDtypeStruct((4, 16, 16), np.complex128)
+    wfns_stub = SimpleNamespace(psi_nmu=None, psi_mun=None)
+    W_roles = {"static": object(), "probe": object()}
+
+    # 1. Resident 63.4 GB GPU with 55 GB free -> skip spill (saves ~3.07s!)
+    monkeypatch.delenv("LORRAX_TIER_PIN", raising=False)
+    monkeypatch.setattr(gu, "device_budget_bytes", lambda: 63.4e9)
+    monkeypatch.setattr(gu, "shared_device_room", lambda _stage: 55.0e9)
+    assert SD._should_spill_idle_w_for_sigma_x(
+        consume_screening=True,
+        builds_static_screened=False,
+        has_prefitted_ppm=False,
+        mode=ComputeMode.GN_PPM,
+        W_by_role=W_roles,
+        V_q=v_stub,
+        wfns=wfns_stub,
+        mesh_xy=mesh_gpu,
+    ) is False
+
+    # 2. Tight 63.4 GB GPU with only 2.0 GB free -> MUST still spill!
+    monkeypatch.setattr(gu, "shared_device_room", lambda _stage: 2.0e9)
+    assert SD._should_spill_idle_w_for_sigma_x(
+        consume_screening=True,
+        builds_static_screened=False,
+        has_prefitted_ppm=False,
+        mode=ComputeMode.GN_PPM,
+        W_by_role=W_roles,
+        V_q=v_stub,
+        wfns=wfns_stub,
+        mesh_xy=mesh_gpu,
+    ) is True
+
+    # 3. LORRAX_TIER_PIN=gpu -> always skip spill
+    monkeypatch.setenv("LORRAX_TIER_PIN", "gpu")
+    assert SD._should_spill_idle_w_for_sigma_x(
+        consume_screening=True,
+        builds_static_screened=False,
+        has_prefitted_ppm=False,
+        mode=ComputeMode.GN_PPM,
+        W_by_role=W_roles,
+        V_q=v_stub,
+        wfns=wfns_stub,
+        mesh_xy=mesh_gpu,
+    ) is False

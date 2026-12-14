@@ -24,7 +24,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common.collectives import (barrier as _barrier, device_put_process_local,
                                 device_put_process_local_cached,
-                                device_put_process_tiles, gather_to_host)  # noqa: F401
+                                device_put_process_tiles)
 from common.log import get_logger, message as log_message
 from runtime import debug_print_enabled
 from runtime.padding import authenticate_padded_axis, padded_axis
@@ -47,8 +47,6 @@ _LARGE_READ_LAYOUT_BYTES = 1 << 30
 _READ_HEARTBEAT_SECONDS = 60.0
 _READ_LAYOUT_ANNOUNCED: set[str] = set()
 
-from runtime.env_flags import ENV_FALSE as _FALSE   # noqa: F401
-from runtime.env_flags import ENV_TRUE as _TRUE     # noqa: F401
 from runtime.env_flags import env_bool as _env_flag  # noqa: F401
 
 

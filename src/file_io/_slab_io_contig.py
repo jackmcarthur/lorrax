@@ -1679,11 +1679,11 @@ class SlabPrefetcher:
                 raise
         return self
 
-    def _ensure_nd_slots(
+    def _nd_dev_plans(
         self,
         shape: tuple[int, ...],
         sharding: NamedSharding,
-    ) -> tuple[list[tuple[object, tuple[tuple[int, int], ...], tuple[int, ...]]], list[list[tuple[object, np.ndarray]]]]:
+    ) -> list[tuple[object, tuple[tuple[int, int], ...], tuple[int, ...]]]:
         idx_map = sharding.devices_indices_map(shape)
         dev_plans = []
         for dev in self._mesh.local_devices:
@@ -1691,7 +1691,20 @@ class SlabPrefetcher:
             bounds = tuple(_slice_bounds(sl[d], shape[d]) for d in range(len(shape)))
             loc_sh = tuple(hi - lo for lo, hi in bounds)
             dev_plans.append((dev, bounds, loc_sh))
+        return dev_plans
+
+    def _ensure_nd_slots(
+        self,
+        shape: tuple[int, ...],
+        sharding: NamedSharding,
+    ) -> tuple[list[tuple[object, tuple[tuple[int, int], ...], tuple[int, ...]]], list[list[tuple[object, np.ndarray]]]]:
+        dev_plans = self._nd_dev_plans(shape, sharding)
         if self._buf_slots is None or self._slot_shape != shape:
+            # Drain all in-flight futures before replacing self._buf_slots so no
+            # worker thread can race with a tail-tile shape change.  Pending
+            # entries keep direct references to their own concrete slot_bufs.
+            if self._pending:
+                wait([old_fut for _, old_fut, _, _, _ in list(self._pending.values())])
             n_slots = self._max_inflight
             self._buf_slots = [
                 [(dev, np.empty(loc_sh, dtype=self._ds_dtype, order="C")) for dev, _, loc_sh in dev_plans]
@@ -1702,17 +1715,16 @@ class SlabPrefetcher:
 
     def _nd_read_into_slot(
         self,
-        slot_idx: int,
+        slot_bufs: list[tuple[object, np.ndarray]],
         dev_plans,
         offset: tuple[int, ...],
         shape: tuple[int, ...],
         valid_shape: tuple[int, ...] | None,
     ) -> None:
         fd = self._fd
-        slots = self._buf_slots
-        if fd is None or slots is None or self._info is None or self._ds_dtype is None:
+        if fd is None or self._info is None or self._ds_dtype is None:
             raise RuntimeError("SlabPrefetcher is closed")
-        bufs = slots[slot_idx]
+        bufs = slot_bufs
         vshape = shape if valid_shape is None else valid_shape
         file_off = int(self._info["offset"])
         itemsize = int(self._ds_dtype.itemsize)
@@ -1777,25 +1789,26 @@ class SlabPrefetcher:
             # Keep strictly bounded slots in flight.
             while len(self._pending) >= self._max_inflight:
                 oldest_seq = next(iter(self._pending))
-                _, old_fut, _, _ = self._pending.pop(oldest_seq)
+                _, old_fut, _, _, _ = self._pending.pop(oldest_seq)
                 try:
                     old_fut.result()
                 except BaseException:
                     pass
             spec = P() if self._partition_spec is None else self._partition_spec
             sharding = NamedSharding(self._mesh, spec)
-            dev_plans, _ = self._ensure_nd_slots(sh_t, sharding)
-            used_slots = {s for s, _, _, _ in self._pending.values()}
+            dev_plans, buf_slots = self._ensure_nd_slots(sh_t, sharding)
+            used_slots = {s for s, _, _, _, _ in self._pending.values()}
             slot_idx = (1 - self._active_slot) if self._max_inflight >= 2 else 0
             if slot_idx in used_slots:
                 for cand in range(self._max_inflight):
                     if cand not in used_slots:
                         slot_idx = cand
                         break
+            slot_bufs = buf_slots[slot_idx]
             fut = self._executor.submit(
-                self._nd_read_into_slot, slot_idx, dev_plans, off_t, sh_t, v_t,
+                self._nd_read_into_slot, slot_bufs, dev_plans, off_t, sh_t, v_t,
             )
-            self._pending[tok.seq] = (slot_idx, fut, sh_t, sharding)
+            self._pending[tok.seq] = (slot_idx, fut, sh_t, sharding, slot_bufs)
             self.prefetched_count += 1
             return tok
 
@@ -1821,18 +1834,15 @@ class SlabPrefetcher:
             sharding = NamedSharding(self._mesh, spec)
             try:
                 if pending is not None:
-                    slot_idx, fut, sh_t, sharding = pending
+                    slot_idx, fut, sh_t, sharding, slot_bufs = pending
                     fut.result()
                     self._active_slot = slot_idx
                     self.served_from_prefetch += 1
-                    if self._buf_slots is None:
-                        raise RuntimeError("SlabPrefetcher is closed")
-                    slot_bufs = self._buf_slots[self._active_slot]
                 else:
                     # Cache miss (e.g. caller submitted > max_inflight tokens or called get
                     # out-of-order): read into a fresh per-miss host buffer so we NEVER race
                     # with an in-flight worker writing into a shared double-buffer slot!
-                    dev_plans, _ = self._ensure_nd_slots(sh_t, sharding)
+                    dev_plans = self._nd_dev_plans(sh_t, sharding)
                     if self._fd is None or self._info is None or self._ds_dtype is None:
                         raise RuntimeError("SlabPrefetcher is closed")
                     miss_bufs = [
@@ -1942,7 +1952,7 @@ class SlabPrefetcher:
         pending = list(self._pending.values())
         self._pending.clear()
         self._fallback_reqs.clear()
-        for _, fut, _, _ in pending:
+        for _, fut, _, _, _ in pending:
             try:
                 fut.result()
             except BaseException as exc:
@@ -2544,6 +2554,32 @@ class _ContigMultiDatasetWriter:
         return err
 
 
+@functools.lru_cache(maxsize=32)
+def _face_1q_zeros_fn(mesh: Mesh, mu_p: int, dtype_str: str):
+    """Cached zero-allocator for a 1-q ``(1, mu_p, mu_p)`` face on ``P(None, 'x', 'y')``."""
+    sh_face = NamedSharding(mesh, P(None, "x", "y"))
+    j_dt = jnp.dtype(np.dtype(dtype_str))
+    mu_i = int(mu_p)
+
+    @functools.partial(jax.jit, out_shardings=sh_face)
+    def _zeros():
+        return jnp.zeros((1, mu_i, mu_i), dtype=j_dt)
+
+    return _zeros
+
+
+@functools.lru_cache(maxsize=16)
+def _face_1q_update_rows_fn(mesh: Mesh):
+    """Cached donated row-strip scatter into a 1-q ``P(None, 'x', 'y')`` face."""
+    sh_face = NamedSharding(mesh, P(None, "x", "y"))
+
+    @functools.partial(jax.jit, donate_argnums=(0,), out_shardings=sh_face)
+    def _update(dst, strip, r0):
+        return jax.lax.dynamic_update_slice_in_dim(dst, strip, r0, axis=1)
+
+    return _update
+
+
 def _read_1q_face_strip_fallback(
     slab_io,
     name: str,
@@ -2588,14 +2624,13 @@ def _read_1q_face_strip_fallback(
             mesh=mesh,
             partition_spec=P(None, "x", "y"),
         )
-    # Chunk along axis 1 in px-divisible strips and assemble on device.
-    sh_face = NamedSharding(mesh, P(None, "x", "y"))
+    # Chunk along axis 1 in px-divisible strips and scatter into a preallocated
+    # face via cached donated dynamic_update_slice (deleting each strip immediately).
+    from common.collectives import device_put_process_local_cached
 
-    @functools.partial(jax.jit, out_shardings=sh_face)
-    def _assemble(strips):
-        return jnp.concatenate(strips, axis=1)
-
-    strips = []
+    rep = NamedSharding(mesh, P())
+    upd_fn = _face_1q_update_rows_fn(mesh)
+    out = _face_1q_zeros_fn(mesh, mu_p, dt.str)()
     try:
         for r0 in range(0, mu_p, rows_global):
             r_cnt = min(rows_global, mu_p - r0)
@@ -2609,14 +2644,18 @@ def _read_1q_face_strip_fallback(
                 mesh=mesh,
                 partition_spec=P(None, "x", "y"),
             )
-            strips.append(st)
-        out = _assemble(tuple(strips))
-        out.block_until_ready()
+            try:
+                r0_dev = device_put_process_local_cached(np.int32(r0), rep)
+                out = upd_fn(out, st, r0_dev)
+                out.block_until_ready()
+            finally:
+                if isinstance(st, jax.Array) and not st.is_deleted():
+                    st.delete()
         return out
-    finally:
-        for st in strips:
-            if isinstance(st, jax.Array) and not st.is_deleted():
-                st.delete()
+    except BaseException:
+        if isinstance(out, jax.Array) and not out.is_deleted():
+            out.delete()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -3062,7 +3101,7 @@ class QDiskSpill:
         """Reuse the EXACT SAME rank-local scratch file for a new stage (e.g. ``chi0_static -> chi0_probe``)."""
         if self._closed:
             raise RuntimeError(f"QDiskSpill({self.path!r}) cannot reset after close()")
-        self.flush(agree=False)
+        self.flush(agree=True)
         spec = getattr(sharding, "spec", None)
         if spec is not None and len(spec) > 0 and spec[0] is not None:
             raise ValueError(
@@ -3234,10 +3273,13 @@ class QDiskSpill:
             return
         self._drop_prefetch()
         self._wait_slot_writes(q_i)
+        from common.collectives import _pinned_burst_cap
+
         slot_bytes_total = self.dev_slot_bytes * len(self.local_devices)
         ex = self._ensure_read_exec()
         sp = self._ensure_stripe_pool()
-        if slot_bytes_total <= self.max_stage_bytes:
+        full_prefetch_cap = min(self.max_stage_bytes, int(_pinned_burst_cap()))
+        if slot_bytes_total <= full_prefetch_cap:
             buf_map: dict = {}
             reads: list[tuple[int, np.ndarray, int]] = []
             for dev_idx, dev in enumerate(self.local_devices):
@@ -3328,8 +3370,9 @@ class QDiskSpill:
             self._prefetch_state = None
             return (pf[4], pf[5])
         if pf is not None and pf[0] == "full" and int(pf[1]) == q_i:
-            # Full slot was already prefetched; let finish slice it without re-reading.
-            return ("from_full", q_i, off_i, sh_t)
+            # Full slot was already prefetched; retain (fut, buf_map) across
+            # strips 0..K-1 so strips 1..K-1 slice in-memory without re-reading.
+            return ("from_full", q_i, off_i, sh_t, pf[2], pf[3])
         fd = self._ensure_open()
         sp = self._ensure_stripe_pool()
         ex = self._ensure_read_exec()
@@ -3343,12 +3386,39 @@ class QDiskSpill:
         fut = ex.submit(_qspill_read_slot_worker, fd, tuple(reads), sp)
         return (fut, buf_map)
 
-    def finish_read_strip(self, token: tuple, *, agree: bool = False) -> dict:
-        """Complete a :meth:`submit_read_strip` token and return ``{dev: np.ndarray}``."""
+    def finish_read_strip(
+        self,
+        token: tuple,
+        *,
+        agree: bool = False,
+        raise_err: bool = True,
+    ) -> dict:
+        """Complete a :meth:`submit_read_strip` token and return ``{dev: np.ndarray}``.
+
+        When ``raise_err=False`` (and ``agree=False``), background POSIX errors
+        are recorded into ``self._worker_err`` without raising mid-loop so a
+        caller can execute a single collective ``check_errors(agree=True)``
+        after every rank exits the strip loop uniformly.
+        """
         if token and token[0] == "from_full":
-            _, q_i, off_i, sh_t = token
-            full_map = self.get_slot_host(q_i, agree=agree)
+            _, q_i, off_i, sh_t, fut, full_map = token
+            try:
+                fut.result()
+            except BaseException as exc:  # noqa: BLE001
+                self._record_err(exc)
+            finally:
+                wait([fut])
             st_bytes = int(math.prod(sh_t)) * int(self.dtype.itemsize)
+            pf = self._prefetch_state
+            if (
+                pf is not None
+                and pf[0] == "full"
+                and int(pf[1]) == int(q_i)
+                and (int(off_i) + st_bytes) >= self.dev_slot_bytes
+            ):
+                self._prefetch_state = None
+            if agree or raise_err:
+                self.check_errors(agree=agree, stage="q_disk_spill.read_strip")
             out: dict = {}
             for dev, arr in full_map.items():
                 mv = memoryview(arr).cast("B")[off_i : off_i + st_bytes]
@@ -3361,7 +3431,8 @@ class QDiskSpill:
             self._record_err(exc)
         finally:
             wait([fut])
-        self.check_errors(agree=agree, stage="q_disk_spill.read_strip")
+        if agree or raise_err:
+            self.check_errors(agree=agree, stage="q_disk_spill.read_strip")
         return buf_map
 
     def read_diag_sum(

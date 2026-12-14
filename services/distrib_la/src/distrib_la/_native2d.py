@@ -42,7 +42,7 @@ jax is pinned to 0.9, and :func:`lxkit.mark_varying` is ``lax.pcast``.
 from __future__ import annotations
 
 import math
-from functools import partial
+from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
@@ -266,6 +266,37 @@ def _batched_kernel(mesh: Mesh, J: int, b: int):
     return fn
 
 
+@lru_cache(maxsize=32)
+def _cholesky_pad_eye_fn(mesh: Mesh, n: int, n_pad: int, dtype_str: str):
+    """Cached identity-padding kernel for face-sharded ``cholesky``."""
+    del dtype_str
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    n_i, np_i = int(n), int(n_pad)
+    pad = np_i - n_i
+
+    @partial(jax.jit, out_shardings=face_sh)
+    def _pad_eye(a):
+        out = jnp.pad(a, ((0, 0), (0, pad), (0, pad)))
+        idx = jnp.arange(n_i, np_i)
+        return out.at[:, idx, idx].set(1.0)
+
+    return _pad_eye
+
+
+@lru_cache(maxsize=32)
+def _cholesky_unpad_fn(mesh: Mesh, n: int, n_pad: int, dtype_str: str):
+    """Cached leading ``[:, :n, :n]`` unpad kernel for face-sharded ``cholesky``."""
+    del n_pad, dtype_str
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    n_i = int(n)
+
+    @partial(jax.jit, out_shardings=face_sh)
+    def _unpad(x):
+        return x[:, :n_i, :n_i]
+
+    return _unpad
+
+
 def cholesky(A: jax.Array, *, mesh: Mesh,
              block_size: int | None = None) -> jax.Array:
     """Cholesky-factor every ``A[q]``; DENSE in, DENSE out.
@@ -296,15 +327,9 @@ def cholesky(A: jax.Array, *, mesh: Mesh,
         n_pad = n
 
     face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    dt_str = str(A.dtype)
     if n_pad > n:
-        pad = n_pad - n
-
-        def _pad_eye(a):
-            out = jnp.pad(a, ((0, 0), (0, pad), (0, pad)))
-            idx = jnp.arange(n, n_pad)
-            return out.at[:, idx, idx].set(1.0)
-
-        A_work = jax.jit(_pad_eye, out_shardings=face_sh)(A)
+        A_work = _cholesky_pad_eye_fn(mesh, n, n_pad, dt_str)(A)
     else:
         A_work = A
 
@@ -315,7 +340,7 @@ def cholesky(A: jax.Array, *, mesh: Mesh,
     L_dense = jax.lax.with_sharding_constraint(
         tiles_to_dense(L_tiles, block_size), face_sh)
     if n_pad > n:
-        L_dense = jax.jit(lambda x: x[:, :n, :n], out_shardings=face_sh)(L_dense)
+        L_dense = _cholesky_unpad_fn(mesh, n, n_pad, dt_str)(L_dense)
     return L_dense
 
 

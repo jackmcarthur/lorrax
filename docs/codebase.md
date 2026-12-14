@@ -490,17 +490,30 @@ caller contracts ([substrate services](architecture/services.md)).
 
 ## Static AST lint gates (`tools/lint/`)
 
-All 15 gates are auto-discovered by `bash tools/release_check.sh` (no GPU required):
+All 28 gates are auto-discovered by `bash tools/release_check.sh` (no GPU required):
 
 | gate | enforces |
 |---|---|
 | `test_layering.py` | L1 → L2 → L3 import direction and service top-level-only boundaries |
-| `test_startup_hygiene_lint.py` | blocks startup latency regressions: no import-time `initialize_communicator_stack()` in libraries/new CLIs, PEP 562 lazy `__init__.py` hubs (zero top-level JAX/NumPy/SciPy/h5py), no `multihost_utils.process_allgather` in startup/FFI, no `invalidate_caches()` in loops or `packages_distributions()`, no blocking `.wait()` in NVRTC staging/runtime, `ensure_jax_compile_cache()` before `prepare_mesh()`, no top-level NumPy in CLI pre-runtimes |
-| `test_compile_hygiene_lint.py` | blocks compile-time/HLO regressions: no `jax.jit` inside runtime loops, no banned dynamic `static_argnames`/`static_argnums`, no Python-unrolled bracket loops in Sigma kernels, no multi-axis `>= 4`-index `jnp.arange` fancy indexing, no `> 4`-operand `jnp.einsum` |
-| `test_reduction_lint.py` | no raw `lax.psum` / `psum_scatter` / `pmean` outside `lxkit.collectives` (must use `ordered_psum` / `ordered_psum_scatter` or `# exact-reduce:`) |
+| `test_startup_hygiene_lint.py` | blocks startup latency regressions: no import-time `initialize_communicator_stack()` in libraries/new CLIs, PEP 562 lazy `__init__.py` hubs (zero top-level JAX/NumPy/SciPy/h5py), no `multihost_utils.process_allgather` in startup/FFI, no `invalidate_caches()` in loops or `packages_distributions()`, no blocking `.wait()` in NVRTC staging/runtime, `ensure_jax_compile_cache()` before `prepare_mesh()`, no top-level NumPy in CLI pre-runtime modules |
+| `test_compile_hygiene_lint.py` | blocks compile-time/HLO regressions: no `jax.jit` inside runtime loops, no banned dynamic `static_argnames`/`static_argnums`, no Python-unrolled bracket loops in Sigma kernels, no multi-axis `>= 4`-index `jnp.arange` fancy indexing, no `> 4`-operand `jnp.einsum`, no unjitted eager `shard_map(...)(...)`, R82/HloEvaluator scan barrier hygiene |
+| `test_collective_determinism_lint.py` | no raw `lax.psum` / `psum_scatter` / `pmean` outside `lxkit.collectives` (must use `ordered_psum` / `ordered_psum_scatter` or `# exact-reduce:`), plus cross-rank collective determinism |
+| `test_host_transfer_chunking_lint.py` | no direct `.copy_to_host_async()` outside `common/collectives.py` (enforces `<= 512 MiB` PJRT pinned-pool cap) |
+| `test_hdf5_slab_io_hygiene.py` | all bulk HDF5/POSIX contiguous I/O goes strictly through `SlabIO`; zero raw `pread`/`pwrite`/`H5Dget_offset`/`ALLOC_TIME_EARLY` or silent `OSError`/`KeyError` drops |
 | `test_no_raw_device_put.py` | no new raw `jax.device_put` outside `lxkit.placement` / `common.collectives` |
 | `test_no_replicated_nb2.py` | Invariant #8: no replicated `O(N_k N_b²)` / `O(N_μ²)` shardings, whole-matrix host gathers, or pickling sharded arrays |
+| `test_no_device_array_global_caches.py` | no module-level/global caches retaining concrete `jax.Array` handles or recycled `id()` keys |
+| `test_numpy_mixed_indexing_lint.py` | forbids mixed basic+fancy NumPy indexing shape-transposition traps |
+| `test_mesh_divisibility_lint.py` | enforces mesh-divisible padding and forbids upward exact-divisor loops on rough extents |
+| `test_ram_fs_agreement_lint.py` | single owner `common/gpu_utils.py` for `/proc/meminfo`/cgroup/SLURM RAM probes; cross-rank agreement on memory and filesystem branches |
+| `test_thread_collective_safety_lint.py` | zero off-main-thread JAX/NCCL/MPI/collective-HDF5 dispatch; unconditional future drains |
+| `test_collective_temp_and_slice_lint.py` | enforces chunked `lax.scan` gathers and bans unchunked trailing slices on collectives |
+| `test_chunk_scaling_lint.py` | scale-proof chunk & block sizing (`80 Ry` / `200k` safe; no `max(1, cap // big_dim)` floors) |
+| `test_delete_aliasing_lint.py` | guards potentially aliasing `.delete()` calls (`out is not inp`) and ownership contracts |
+| `test_hardcoded_cap_and_headroom_lint.py` | requires explicit `headroom_target_bytes=` on `select_subtile_2d_grid` and blocks unguarded `1×1 axis` short-circuits before subtile routing |
+| `test_solver_and_error_hygiene_lint.py` | zero discarded FFI solver `info`, zero silent `except: pass` on physics/budget/provenance, `.success` checks on `least_squares`, zero module-level `jax.jit`, C++ NVRTC `-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` & `lock_wait_ms` |
 | `test_eigh_owner.py` | no direct `jnp.linalg.eigh` in `src/` (must call `distrib_la.eigh_local`) |
+| `test_linalg_flag_forwarding.py` | forwards `linalg` / dense-LA backend flags through every driver and helper |
 | `test_fft_shardmap_context.py` | `local_{i,}fftn3` called only inside a `shard_map` builder (or ratcheted exception) |
 | `test_runtime_first.py` | `runtime` (and `blas_env.tune_at_import`) imported before `numpy`/`scipy`/`jax`/`h5py` |
 | `test_runtime_cli_imports.py` | runtime library modules never import standalone CLI drivers |

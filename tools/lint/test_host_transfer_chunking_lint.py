@@ -39,8 +39,6 @@ _BOUNDED_D2H_ALLOWLIST: dict[str, int] = {
     "src/common/psi_G_store.py": 1,
     # Double-buffered strip D2H explicitly capped by _double_buf_strip_cap(_pinned_burst_cap()) <= 512 MiB.
     "src/isdf/core.py": 1,
-    # 1-q 1-byte bool tail_mask slice (1/16th of a complex128 face; <= 512 MiB whenever face <= 8 GiB).
-    "src/gw/minimax_screening.py": 1,
 }
 
 

@@ -35,7 +35,6 @@ file.
 """
 from __future__ import annotations
 
-from functools import lru_cache
 import os
 import numpy as np
 
@@ -339,7 +338,6 @@ def _write_eigenvectors_serial(
     from common.collectives import (
         _reserve_staging_path, _unlink_if_present, agree_io_error, rank0_transaction,
     )
-    import h5py
 
     v0_x = v0_y = None
     if n_write > 0:

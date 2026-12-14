@@ -31,7 +31,6 @@ round-off.  Zero ``N x pairs`` intermediate tensors and zero persistent ``dX/du`
 from __future__ import annotations
 
 import math
-import os
 import time
 
 import numpy as np
