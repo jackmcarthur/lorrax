@@ -121,6 +121,9 @@ def zeta_slots(sphere_miller, ngk, miller, *, fill):
 
 #: Bytes per rank the two live operand panels of one product may hold.
 PANEL_BYTES = 64 << 20
+#: Target per-rank device byte ceiling for one G-strip of ζ during bare-sphere
+#: V_rec and V_e Gram contractions (QUALITY_PATTERNS §12.6, 256 MiB strip).
+G_STRIP_BYTES = 256 << 20
 
 
 def _square_side(mesh):
@@ -226,14 +229,78 @@ def _scale_columns(mesh):
     return _scale, _conj_scale
 
 
-def coulomb_gram(Zf, v, *, mesh):
+def _g_strip_width(mu_pad, n_valid, mesh, strip_bytes=G_STRIP_BYTES):
+    """Width (multiple of p*p) of one G-strip keeping (1, mu_pad, width) <= strip_bytes/rank."""
+    p = _square_side(mesh)
+    ranks = max(int(mesh.devices.size), 1)
+    bytes_per_g = max(16.0 * float(mu_pad) / ranks, 1.0)
+    raw = max(p * p, int(float(strip_bytes) // bytes_per_g))
+    raw = max(p * p, (raw // (p * p)) * (p * p))
+    return min(_pad_to(max(int(n_valid), 1), p * p), raw)
+
+
+def coulomb_gram(Zf, v, *, mesh, strip_bytes=G_STRIP_BYTES):
     """``V_s = Zᴴ diag(v) Z`` (Ry), ``(1, μ_pad, μ_pad)`` face, from ``Z_f`` and v ``(n_pad,)``.
 
     With every stored-sphere slot this is the bundle's own V_q (the
-    normalization gate); on the eps G list it is ``V_ε``.
+    normalization gate); on the eps G list it is ``V_ε``.  Streams G in bounded
+    strips when ``16 μ n / P > strip_bytes`` so the scaled copy never exceeds
+    one ``strip_bytes``/rank strip (default 256 MiB).
     """
     _, conj_scale = _scale_columns(mesh)
-    return _pm(conj_scale(Zf, jnp.asarray(v, jnp.float64)), Zf, mesh, transb="T")
+    mu_pad, n_pad = int(Zf.shape[1]), int(Zf.shape[2])
+    ranks = max(int(mesh.devices.size), 1)
+    v_arr = np.asarray(v, dtype=np.float64)
+    if 16 * mu_pad * n_pad / ranks <= float(strip_bytes):
+        scaled = conj_scale(Zf, jnp.asarray(v_arr, jnp.float64))
+        out = _pm(scaled, Zf, mesh, transb="T")
+        del scaled
+        return out
+    width = _g_strip_width(mu_pad, n_pad, mesh, strip_bytes=strip_bytes)
+    p = _square_side(mesh)
+    acc = None
+    for g0 in range(0, n_pad, width):
+        g1 = min(g0 + width, n_pad)
+        chunk = Zf[:, :, g0:g1]
+        v_c = v_arr[g0:g1]
+        if (g1 - g0) % p:
+            pad = _pad_to(g1 - g0, p) - (g1 - g0)
+            chunk = jnp.pad(chunk, ((0, 0), (0, 0), (0, pad)))
+            v_c = np.pad(v_c, (0, pad))
+        chunk = _on_face(mesh)(chunk)
+        scaled = conj_scale(chunk, jnp.asarray(v_c, jnp.float64))
+        part = _pm(scaled, chunk, mesh, transb="T")
+        del scaled, chunk
+        acc = part if acc is None else (acc + part)
+    return acc
+
+
+def coulomb_gram_from_z(Z, slots, v_vals, *, mesh, strip_bytes=G_STRIP_BYTES):
+    """``V_s = Zᴴ diag(v) Z`` streamed in <= ``strip_bytes``/rank strips directly from ``Z``.
+
+    Avoids materializing a full-sphere ``(1, μ_pad, ngk_full)`` face and its
+    scaled copy simultaneously during the bare-Coulomb normalization gate.
+    """
+    slots = np.asarray(slots, dtype=np.int32)
+    v_vals = np.asarray(v_vals, dtype=np.float64)
+    n_valid = int(slots.size)
+    mu_pad = int(Z.shape[1])
+    p = _square_side(mesh)
+    width = _g_strip_width(mu_pad, n_valid, mesh, strip_bytes=strip_bytes)
+    _, conj_scale = _scale_columns(mesh)
+    acc = None
+    for g0 in range(0, max(n_valid, 1), width):
+        g1 = min(g0 + width, n_valid)
+        s_c = slots[g0:g1]
+        n_pad_c = _pad_to(max(g1 - g0, 1), p)
+        v_c = np.zeros(n_pad_c, dtype=np.float64)
+        v_c[: g1 - g0] = v_vals[g0:g1]
+        Zs_c = zeta_face(Z, s_c, mesh=mesh, n_pad=n_pad_c)
+        scaled = conj_scale(Zs_c, jnp.asarray(v_c, jnp.float64))
+        part = _pm(scaled, Zs_c, mesh, transb="T")
+        del scaled, Zs_c
+        acc = part if acc is None else (acc + part)
+    return acc
 
 
 def hermitian(a):
@@ -357,14 +424,18 @@ def epsinv_block(Zf, chi, v_eps, *, mesh, n_valid, q0_head_value=None, q0_wings=
     n_pad = int(Zf.shape[2])
     vv = np.zeros(n_pad, dtype=np.float64)
     vv[: len(v_eps)] = np.asarray(v_eps, dtype=np.float64)
-    t1 = _pm(jnp.conj(Zf), _pm(chi, Zf, mesh, transa="T"), mesh, transa="T")
+    tmp = _pm(chi, Zf, mesh, transa="T")
+    t1 = _pm(Zf, tmp, mesh, transa="C")
+    del tmp
     head = 1.0 + 0.0j if q0_head_value is None else complex(q0_head_value)
     if q0_wings is None:
         w0b = wa0 = jnp.zeros(n_pad, jnp.complex128)
     else:
         w0b, wa0 = (jnp.asarray(w, jnp.complex128) for w in q0_wings)
-    return _block_finish(mesh, n_pad, q0_head_value is not None)(
+    out = _block_finish(mesh, n_pad, q0_head_value is not None)(
         t1, jnp.asarray(vv), jnp.int32(n_valid), jnp.complex128(head), w0b, wa0)
+    del t1
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -493,8 +564,13 @@ def project_block(block, Zf, v_eps, *, mesh, n_valid, drop_head):
     vv[: len(v_eps)] = np.asarray(v_eps, dtype=np.float64)
     scale, _ = _scale_columns(mesh)
     tm1 = _block_minus_one(mesh, n_pad, bool(drop_head))(block, jnp.int32(n_valid))
-    S = _pm(scale(Zf, jnp.asarray(vv)), tm1, mesh)
-    return _pm(jnp.conj(Zf), S, mesh, transb="T")
+    z_scaled = scale(Zf, jnp.asarray(vv))
+    S = _pm(z_scaled, tm1, mesh)
+    del tm1, z_scaled
+    # conj(Zf) @ S^T == conj(Zf @ S^H), avoiding an extra (1, μ, n) copy of conj(Zf).
+    out = jnp.conj(_pm(Zf, S, mesh, transb="C"))
+    del S
+    return out
 
 
 def face_spectrum(A_face, plan):
@@ -887,13 +963,19 @@ def fixed_q_zeta_basis(src, iq, Z, *, mesh):
     return policy.project_fixed_q(Z, full, antiunitary_partner=partner)
 
 
-def q_algebra(src, iq, mesh, *, rcond, print_fn=None):
+def q_algebra(src, iq, mesh, *, rcond, keep_v=True, keep_bk=True, print_fn=None):
     """Stored q ``iq`` on faces: ``(Z, B, K, chi, V, Wc, diag)``; gates V and W.
 
     ``Z`` is ζ̃ ``(1, μ_pad, ngkmax)`` μ-sharded; ``B``, ``K``, ``chi = B K Bᴴ``,
     ``V`` and ``Wc = W − V`` are ``(1, μ_pad, μ_pad)`` at ``P(None,'x','y')``
     (zero pad rows); ``diag`` holds the two gate figures and the range of
     K (−1 ≼ K ≼ 0 for a passive static response).
+
+    Frees intermediate faces as soon as their last consumer finishes so peak
+    device residency stays within one 1-q Dyson/eigh envelope (<= 4-5 M).
+    When ``keep_v=False`` (all q != 0), ``V`` is released immediately after
+    ``coulomb_whitener``; when ``keep_bk=False``, ``B`` and ``K`` are freed
+    right after ``chi``.
     """
     from isdf import cplus
     Z, V, W, basis = q_basis(src, iq, mesh)
@@ -903,12 +985,19 @@ def q_algebra(src, iq, mesh, *, rcond, print_fn=None):
         _refuse("epsmat_static_w_hermitian", f"|W − Wᴴ|/|W| = {herm_w:.3e}",
                 f"<= {STATIC_W_HERMITIAN_TOL:.0e}", "W(ω=0) is Hermitian, (E3) with a Hermitian static χ",
                 "the bundle's W0_qmunu is not a static screened interaction")
+    Wc = W - V
+    del W
     B, figures = coulomb_whitener(V, rcond=rcond, plan=src.eigh)
     cplus.report(figures, rcond=float(rcond), n_log=src.n_mu, where="epsmat V+")
-    Wc = W - V
+    if not keep_v:
+        del V
+        V = None
     K = whitened_correlation(Wc, B, mesh=mesh)
-    chi = response(B, K, mesh=mesh)
     ev = face_spectrum(K, src.eigh)
+    chi = response(B, K, mesh=mesh)
+    if not keep_bk:
+        del B, K
+        B = K = None
     log.info(f"  q {iq} {np.round(src.q_stored[iq], 6).tolist()}: |V_rec−V|/|V|={err_v:.2e} "
              f"|W−Wᴴ|/|W|={herm_w:.2e} K∈[{ev[0]:.4f}, {ev[-1]:.2e}]")
     diag = {"err_v": err_v, "herm_w": herm_w, "k_min": float(ev[0]), "k_max": float(ev[-1]),
@@ -927,15 +1016,10 @@ def q_basis(src, iq, mesh, *, with_w=True):
     """
     V, W, Z = read_q_rows(src, iq, mesh, with_w=with_w)
     Z, theta_removed = fixed_q_zeta_basis(src, iq, Z, mesh=mesh)
-    p = _square_side(mesh)
     sphere = src.zeta.gvecs(q=[int(iq)])[0]
     ngk = int(src.zeta.ngk_valid(q=[int(iq)])[0])
     v_sphere = lorrax_v(src, src.q_stored[iq], sphere[:ngk])
-    n_s = _pad_to(max(ngk, 1), p)
-    vs = np.zeros(n_s); vs[:ngk] = v_sphere
-    Zs = zeta_face(Z, np.arange(ngk), mesh=mesh, n_pad=n_s)
-    Vrec = coulomb_gram(Zs, vs, mesh=mesh)
-    del Zs
+    Vrec = coulomb_gram_from_z(Z, np.arange(ngk), v_sphere, mesh=mesh)
     err_v = float(jnp.linalg.norm(Vrec - V) / jnp.linalg.norm(V))
     if not np.isfinite(err_v) or err_v > V_RECONSTRUCTION_TOL:
         _refuse("epsmat_v_reconstruction", f"|Zᴴ v Z − V|/|V| = {err_v:.3e} at stored q {iq}",
@@ -1245,9 +1329,30 @@ def run_epsmat_export(cfg, mesh, *, print_fn=None):
         return _run_epsmat_export(cfg, mesh, src)
 
 
+def export_price(mu_pad, n_pad, ngk_max, ranks):
+    """Per-rank device bytes of one stored q of the export (``lxkit.memory.Price``).
+
+    Resident 1-q peak: max of (a) ``q_algebra`` eigh/whiten (5 μ faces + ζ_q),
+    and (b) ``epsinv_block`` / ``roundtrip_gate`` (3 μ faces + 2 n×n blocks +
+    ζ_q + Zf), plus two live SUMMA panels and one <= G_STRIP_BYTES G-strip.
+    Strictly O(1) in N_q.
+    """
+    from lxkit import memory
+    m_bytes = 16.0 * float(mu_pad) ** 2
+    z_bytes = 16.0 * float(mu_pad) * float(ngk_max)
+    n_bytes = 16.0 * float(n_pad) ** 2
+    zf_bytes = 16.0 * float(mu_pad) * float(n_pad)
+    spread = max(5.0 * m_bytes + z_bytes, 3.0 * m_bytes + 2.0 * n_bytes + z_bytes + zf_bytes)
+    return memory.priced(2.0 * PANEL_BYTES + min(float(G_STRIP_BYTES), z_bytes / max(int(ranks), 1)),
+                         "epsmat export: two SUMMA panels + G-strip",
+                         spread=spread, ranks=int(ranks))
+
+
 def _run_epsmat_export(cfg, mesh, src):
     from common import timing
     from common.collectives import barrier, process_rank
+    from common.gpu_utils import device_budget_bytes
+    from lxkit import memory
     from file_io import bgw_epsmat as be
     from file_io.slab_io import SlabIO
 
@@ -1258,6 +1363,14 @@ def _run_epsmat_export(cfg, mesh, src):
     os.makedirs(cfg.output_dir, exist_ok=True)
     rank0 = process_rank() == 0
     p = _square_side(mesh)
+    ranks = int(mesh.devices.size)
+    n_max_all = max(max(r.gspace.nmtx for r in rows) for _, _, rows in plans.values())
+    ngk_max = int(max(src.zeta.ngk_valid(q=list(range(src.q_stored.shape[0])))))
+    device_budget_bytes()
+    price = export_price(src.mu_pad, _pad_to(max(n_max_all, 1), p * p), ngk_max, ranks)
+    memory.admit("epsmat.export", [("1-q face streaming", price)], memory.room(bucketed=False))
+    log.info(f"  memory      {price.bytes() / 2**30:.3f} GiB per device per q "
+             f"(nmtx_max {n_max_all}, μ carrier {src.mu_pad}, ngk_max {ngk_max}; {price.describe()})")
     out = {}
     for name, (q_file, ecuts, rows) in plans.items():
         path = os.path.join(cfg.output_dir, f"{name}.h5")
@@ -1273,6 +1386,10 @@ def _run_epsmat_export(cfg, mesh, src):
                     (r.iq_file, r.gspace,
                      bare_v_bgw_units(src, r.q_file, comps[r.gspace.order[: r.gspace.nmtx]]))
                     for r in rows])
+            # Release full-ng ekin/order arrays on every rank right after skeleton write;
+            # the q loop only ever indexes order[:nmtx].
+            rows = [r._replace(gspace=r.gspace._replace(
+                ekin=None, order=r.gspace.order[: r.gspace.nmtx].copy())) for r in rows]
             barrier(f"epsmat.{name}.skeleton")
         diags, figs = [], []
         pending_diag = []
@@ -1284,9 +1401,11 @@ def _run_epsmat_export(cfg, mesh, src):
             for r in sorted(rows, key=lambda row: row.iq_store):
                 if parent_iq != r.iq_store:
                     algebra = None
+                    need_v = (name == "eps0mat" and cfg.q0_wings == "dipole")
                     with timing.section("q_algebra"):
-                        Z, B, K, chi, V, Wc, qd = q_algebra(src, r.iq_store, mesh, rcond=cfg.rcond)
-                    del B, K
+                        Z, _, _, chi, V, Wc, qd = q_algebra(
+                            src, r.iq_store, mesh, rcond=cfg.rcond,
+                            keep_v=need_v, keep_bk=False)
                     algebra, parent_iq = (Z, chi, V, Wc, qd), r.iq_store
                 Z, chi, V, Wc, qd = algebra
                 n = r.gspace.nmtx
@@ -1317,6 +1436,7 @@ def _run_epsmat_export(cfg, mesh, src):
                         chi, head, wings, tf = q0_dipole_terms(Zf, chi, V, W_face, wl, wr, v_eps,
                                                                mesh=mesh, v0=v0, chi00=chi00)
                         del W_face
+                        V = None
                         qw.update(tf, head_E8=complex(head_e8), head_E10=complex(head))
                         w_max_a, w_max_b = jax.device_get(
                             (jnp.max(jnp.abs(wings[1])), jnp.max(jnp.abs(wings[0]))))
@@ -1333,11 +1453,13 @@ def _run_epsmat_export(cfg, mesh, src):
                 with timing.section("roundtrip_gate"):
                     proj = project_block(blk6, Zf, v_eps, mesh=mesh, n_valid=n,
                                          drop_head=name == "eps0mat")
+                    del blk6
                     # v_eps[0] = 0 at q0, so V_ε carries no head term (the head is (E8)).
                     vv = np.zeros(n_pad); vv[:n] = v_eps
                     V_e = coulomb_gram(Zf, vv, mesh=mesh)
+                    del Zf
                     metrics_dev = _projection_metrics_dev(proj, V_e, chi, Wc, mesh)
-                del Zf, blk6, proj, V_e
+                    del proj, V_e
                 pending_diag.append((r, n, head, qw, qd, anti, metrics_dev, diag))
                 del Z, chi, V, Wc
             del algebra
