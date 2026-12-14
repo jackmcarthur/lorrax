@@ -1398,7 +1398,17 @@ def _evaluate_gw_stage_model(
             r_est = max(1, r_est)
             ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
             ritz_1q_ws = float((4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
+            # Live Job 63147766 / 63147044 calibration: Stage 4 tangential constructor
+            # runs distributed eigh on stacked multi-frequency Gram matrices (K_gram >= 2*mu
+            # in relaxed -> 30.19 GB measured at M=0.51 GB; ~3.4*mu in production -> 59.5 GB)
+            # plus whole-mesh passivity eigh (15.09 GB). Floor 1-q face workspace at
+            # 20*M (4*M passivity + 16*M stacked Gram lower bound) for production-size mu > 256
+            # so the planner never falsely predicts a tight budget fits before Gram compression.
+            if mu > 256:
+                ritz_1q_ws = max(ritz_1q_ws, 20.0 * M)
             ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
+            if mu > 256:
+                ritz_face_ws = max(ritz_face_ws, ritz_1q_ws)
             s4_host_extra = s1_host_extra if (is_scalar_tangential and not is_cpu) else 0.0
             if is_scalar_tangential:
                 s4_base = s1_bytes

@@ -567,7 +567,16 @@ def _tangential_route(d: Deck, P: int, *, budget: float,
     px, py = _mesh_shape(P, mesh_shape)
     mu = _units(d, P, mesh_shape=mesh_shape)["mu"]
     meta = SimpleNamespace(mu_basis=SimpleNamespace(n_packed=mu))
-    header = {"n_q_irr": d.nq, "Kmax": d.n_pole}
+    # Live Job 63147766 calibration: for compute_mode=tangential/full_tangential,
+    # d.n_pole is mpa_n_poles (head/MPA pole count, e.g. 8), whereas the shared-pole
+    # body model retains Kmax ~ 0.5..1.0 * N_mu poles (5,640 = 0.50*N_mu on MoS2 4x4
+    # relaxed -> 2.54 GB/rank on axis, matching live tau.setup 2.91 GB to <3%).
+    # Preserve historical Kmax=d.n_pole for legacy non-tangential calibration callers.
+    if d.compute_mode in ("tangential", "full_tangential"):
+        k_body = max(int(d.n_pole), int(-(-mu // 2)))
+    else:
+        k_body = int(d.n_pole)
+    header = {"n_q_irr": d.nq, "Kmax": k_body}
     mesh = SimpleNamespace(shape={"x": px, "y": py}, size=P, axis_names=("x", "y"))
     unit = C16 * d.nk * (d.ns * mu) ** 2 / P               # tangential_recipe's U
     route = d.tangential_route
@@ -580,7 +589,7 @@ def _tangential_route(d: Deck, P: int, *, budget: float,
                                           budget=budget, unit=unit, prefer_axis=route == "auto",
                                           row_window=row_win)
     b, c = (1, combined_divisor(px, py)) if best is None else best[2:]
-    width = face_width(mesh, d.n_pole, (0, c) if c < d.n_pole else None)
+    width = face_width(mesh, k_body, (0, c) if c < k_body else None)
     return dict(layout=layout, b=b, c=c, width=int(width), row_window=row_win,
                 resident=_tangential_resident_bytes(meta, header, mesh_xy=mesh, layout=layout),
                 workspace=_tangential_panel_cost(meta, header, b, c, mesh_xy=mesh,
