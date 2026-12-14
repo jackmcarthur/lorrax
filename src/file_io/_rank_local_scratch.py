@@ -93,6 +93,7 @@ _SCRATCH_LOCK = threading.Lock()
 _SCRATCH_SEQ = itertools.count(1)
 _ATEXIT_UNLINK_PATHS: set[str] = set()
 _ACTIVE_SCRATCH_COUNT = 0
+_STRIPE_POOL_REFS = 0
 
 
 def _maybe_register_stage_hook() -> None:
@@ -163,10 +164,30 @@ def _shutdown_shared_executors() -> None:
                 pass
 
 
-def _release_idle_shared_executors() -> None:
-    """Stage-boundary hook: recycle shared pools only when no scratch file is open."""
+def acquire_shared_stripe_pool() -> ThreadPoolExecutor:
+    """Acquire a refcounted hold on the shared I/O stripe pool (blocks idle teardown)."""
+    global _STRIPE_POOL_REFS
     with _SCRATCH_LOCK:
-        if _ACTIVE_SCRATCH_COUNT > 0:
+        _STRIPE_POOL_REFS += 1
+    try:
+        return _get_shared_stripe_pool()
+    except BaseException:
+        with _SCRATCH_LOCK:
+            _STRIPE_POOL_REFS = max(0, _STRIPE_POOL_REFS - 1)
+        raise
+
+
+def release_shared_stripe_pool() -> None:
+    """Release a refcounted hold acquired via :func:`acquire_shared_stripe_pool`."""
+    global _STRIPE_POOL_REFS
+    with _SCRATCH_LOCK:
+        _STRIPE_POOL_REFS = max(0, _STRIPE_POOL_REFS - 1)
+
+
+def _release_idle_shared_executors() -> None:
+    """Stage-boundary hook: recycle shared pools only when no scratch file or stripe handle is open."""
+    with _SCRATCH_LOCK:
+        if _ACTIVE_SCRATCH_COUNT > 0 or _STRIPE_POOL_REFS > 0:
             return
     _shutdown_shared_executors()
 
@@ -924,6 +945,7 @@ class RankLocalScratchFile:
         scratch_dir: str | None = None,
         tag: str = "scratch",
         agree_prefix: str = "rank_local_scratch",
+        agree_key: str | None = None,
         filename_prefix: str | None = None,
         explicit_path: str | None = None,
         total_bytes: int = 0,
@@ -974,8 +996,12 @@ class RankLocalScratchFile:
             self.path = os.path.join(
                 self._scratch_dir, f"{fname_pfx}_r{rank}_{pid}_{uid}_{seq}.bin",
             )
-        # Rank/PID-independent logical key for collective agree_io_error().
-        self.agree_key = f"{agree_prefix}:{safe_tag}:{seq}"
+        # Rank/PID/seq-independent deterministic logical key for collective agree_io_error().
+        self.agree_key = (
+            str(agree_key)
+            if (agree_key is not None and str(agree_key))
+            else f"{agree_prefix}:{safe_tag}:logical"
+        )
 
         self._lock = threading.Lock()
         self._fd_lock = threading.Lock()
@@ -1091,6 +1117,8 @@ class RankLocalScratchFile:
                 if self._total_bytes > 0:
                     if self._use_fallocate:
                         reserved = fallocate_fd(fd, self._total_bytes)
+                        if not reserved:
+                            os.ftruncate(fd, self._total_bytes)
                     else:
                         os.ftruncate(fd, self._total_bytes)
                 if self._unlink_on_open:
@@ -1533,20 +1561,37 @@ class RankLocalScratchFile:
             raise RuntimeError(f"RankLocalScratchFile({self.path!r}) cannot reset after close()")
         self.flush(agree=agree, stage=f"{stage}.flush")
         new_nb = max(0, int(new_total_bytes))
-        validate_scratch_dir(
-            self._scratch_dir,
-            new_nb,
-            mounts=self._mounts,
-            site=self._site,
-        )
+        try:
+            validate_scratch_dir(
+                self._scratch_dir,
+                new_nb,
+                mounts=self._mounts,
+                site=self._site,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            self.record_err(exc)
+            if agree:
+                self.check_errors(agree=True, stage=stage)
+            raise
         self._total_bytes = new_nb
         if self._fd is not None:
             try:
                 os.ftruncate(self._fd, 0)
                 if new_nb > 0:
-                    os.ftruncate(self._fd, new_nb)
+                    if self._use_fallocate:
+                        reserved = fallocate_fd(self._fd, new_nb)
+                        if not reserved:
+                            os.ftruncate(self._fd, new_nb)
+                        self.reserved = reserved
+                    else:
+                        os.ftruncate(self._fd, new_nb)
+                        self.reserved = False
+                else:
+                    self.reserved = False
             except OSError as exc:
                 self.record_err(exc)
+        else:
+            self.reserved = False
         if agree:
             self.check_errors(agree=True, stage=stage)
         elif self.worker_err is not None:
@@ -1622,6 +1667,7 @@ __all__ = [
     "_get_shared_hint_exec",
     "_get_shared_io_pool",
     "_get_shared_stripe_pool",
+    "acquire_shared_stripe_pool",
     "advise_dontneed_ranges",
     "advise_willneed_bounded",
     "align_bytes",
@@ -1635,6 +1681,7 @@ __all__ = [
     "pread_parallel",
     "pwrite_exact",
     "pwrite_parallel",
+    "release_shared_stripe_pool",
     "sync_file_range_kick",
     "validate_scratch_dir",
 ]

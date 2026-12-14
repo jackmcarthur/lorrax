@@ -33,7 +33,7 @@ from distrib_la import loader
 from distrib_la._collectives import broadcast_bytes
 from distrib_la._cyclic import cyclic_to_block, largest_divisor, pad_with_sentinels
 from jax import shard_map
-from distrib_la.resolve import mesh_key
+from distrib_la.resolve import mesh_key, mesh_platform
 
 #: ``distrib_la`` is independently installable: it logs on the ``lorrax.`` namespace directly.
 _LOG = logging.getLogger("lorrax.distrib_la")
@@ -379,6 +379,8 @@ def _lu_relabeled_tile_block(local: int) -> tuple[int, int]:
     ``< _LU_BLOCK_MIN`` rows per rank.
     """
     local = int(local)
+    if local < 1:
+        raise ValueError(f"_lu_relabeled_tile_block: local must be >= 1; got {local}")
     if local <= _BLOCK_MAX:
         return local, local
     raw_upper = min(_LU_BLOCK_MAX, max(_BLOCK_MAX, local // _LU_MIN_BLOCKS_PER_RANK))
@@ -422,6 +424,8 @@ def lu_one_tile(n: int, Px: int, Py: int, room=None) -> bool:
     (ValueError), as eigh and Cholesky refuse one, naming the square meshes that run it."""
     from distrib_la.workspace import GETRS_DEFAULT_ROOM, lu_one_tile_bytes
     n, Px, Py = int(n), int(Px), int(Py)
+    if n < 1 or Px < 1 or Py < 1:
+        raise ValueError(f"lu_one_tile: n, Px, Py must be >= 1; got n={n}, mesh=({Px}, {Py})")
     if Px == 1 or n // Px <= _BLOCK_MAX:
         return True
     if Px == Py and Px >= 4:
@@ -442,6 +446,24 @@ def lu_one_tile(n: int, Px: int, Py: int, room=None) -> bool:
         "(w_dyson_solver = local).")
 
 
+def _shares_buffer(a, b) -> bool:
+    """True when concrete operands ``a`` and ``b`` alias the same device buffer."""
+    if a is b:
+        return True
+    if isinstance(a, jax.core.Tracer) or isinstance(b, jax.core.Tracer):
+        return False
+    try:
+        sa = a.addressable_shards
+        sb = b.addressable_shards
+        if sa and len(sa) == len(sb):
+            ptrs_a = {int(s.data.unsafe_buffer_pointer()) for s in sa}
+            ptrs_b = {int(s.data.unsafe_buffer_pointer()) for s in sb}
+            return bool(ptrs_a & ptrs_b)
+    except Exception:                                          # noqa: BLE001
+        pass
+    return False
+
+
 def lu_layout(n: int, Px: int, Py: int, room=None, *, one_tile: bool | None = None) -> tuple[int, int, int]:
     """``(side, mb, nb)`` of the LU descriptors for an ``n x n`` operand.
 
@@ -452,11 +474,25 @@ def lu_layout(n: int, Px: int, Py: int, room=None, *, one_tile: bool | None = No
     cuSOLVERMp 0.9.1's 1024 workspace cliff; padding strictly ``< 128`` rows per rank).
     Each rank pads its own tile at its end (:func:`_pad_tile`), so the solve sees
     ``Pi (A + I_pad) Pi^T``: no data movement, X's live rows in place."""
+    n, Px, Py = int(n), int(Px), int(Py)
+    if n < 1:
+        raise ValueError(f"lu_layout: n must be >= 1; got n={n}")
+    if Px < 1 or Py < 1:
+        raise ValueError(f"lu_layout: mesh extents must be >= 1; got ({Px}, {Py})")
     local = n // Px
     if (lu_one_tile(n, Px, Py, room) if one_tile is None else one_tile):
+        if local < 1 or n // Py < 1:
+            raise ValueError(
+                f"lu_layout: n={n} is smaller than mesh extent ({Px}, {Py}) "
+                "(would produce zero-width descriptor blocks)")
         return n, local, n // Py
-    tile, block = _lu_relabeled_tile_block(local)
-    return Px * tile, block, block
+    if Px == Py:
+        tile, block = _lu_relabeled_tile_block(-(-n // Px))
+        return Px * tile, block, block
+    lcm = math.lcm(Px, Py)
+    k_min = -(-n // lcm)
+    k, block = _lu_relabeled_tile_block(k_min)
+    return lcm * k, block, block
 
 
 def rhs_layout(nrhs: int, Py: int, relabeled: bool) -> tuple[int, int]:
@@ -466,7 +502,14 @@ def rhs_layout(nrhs: int, Py: int, relabeled: bool) -> tuple[int, int]:
     still solve the RHS in chunks fitting the posted getrs room without tripping the 1024
     workspace cliff (cpp/cusolvermp/batched_solve_lu_ffi.cc, getrs_chunking).
     Columns are independent; padded columns are zero and dropped."""
+    nrhs, Py = int(nrhs), int(Py)
+    if nrhs < 1:
+        raise ValueError(f"rhs_layout: nrhs must be >= 1; got nrhs={nrhs}")
+    if Py < 1:
+        raise ValueError(f"rhs_layout: Py must be >= 1; got Py={Py}")
     local = nrhs // Py
+    if local < 1:
+        raise ValueError(f"rhs_layout: nrhs={nrhs} < Py={Py} (would produce nb_b=0)")
     if not relabeled or local <= _BLOCK_MAX:
         return nrhs, local
     tile, block = _lu_relabeled_tile_block(local)
@@ -566,6 +609,11 @@ def solve_layout(n: int, p: int) -> tuple[int, int]:
     rows per rank; 3954 -> 3956, block 172), and the padded rows carry
     sentinel eigenvalues below the spectrum (:func:`distributed_eigh`).
     """
+    n, p = int(n), int(p)
+    if n < 1 or p < 1:
+        raise ValueError(f"solve_layout: n and p must be >= 1; got n={n}, p={p}")
+    if n % p != 0:
+        raise ValueError(f"solve_layout: n={n} must be divisible by p={p}")
     local = n // p
     block = _largest_block(local)
     if local <= _BLOCK_MAX or block >= _BLOCK_MIN:
@@ -608,6 +656,11 @@ def _validate_mesh(mesh: Mesh):
     if "x" not in mesh.axis_names or "y" not in mesh.axis_names:
         raise ValueError(
             f"mesh must have axes ('x','y'); got {mesh.axis_names}")
+    plat = mesh_platform(mesh)
+    if plat != "CUDA":
+        raise ValueError(
+            f"cuSOLVERMp requires a CUDA mesh; got platform {plat!r} "
+            "(use ScaLAPACK on CPU, ELPA/local-batch on ROCm).")
     Px = int(mesh.shape["x"])
     Py = int(mesh.shape["y"])
     if Px * Py != jax.process_count():
@@ -640,6 +693,8 @@ def _validate_eigh_args(A: jax.Array, mesh: Mesh, *, ndim: int,
             f"status) on the rectangular one-tile-per-rank blocks a "
             f"non-square mesh produces.  Use a square mesh.")
     n = int(A.shape[-1])
+    if n < 1:
+        raise ValueError(f"{who}: matrix extent n must be >= 1; got n={n} (shape {A.shape})")
     if n % p != 0 or n % q != 0:
         raise ValueError(f"n={n} must be divisible by mesh shape ({p},{q}).")
     return p, q, n
@@ -970,9 +1025,9 @@ def batched_distributed_eigh(
                 return W, jax.lax.with_sharding_constraint(Q, face)
 
             cached = (
-                jax.jit(_pad_only, donate_argnums=(0,)),
+                jax.jit(_pad_only),
                 jax.jit(_call, donate_argnums=(0,)),
-                jax.jit(_unpad_only, donate_argnums=(1,)),
+                jax.jit(_unpad_only),
             )
         else:
             cached = jax.jit(
@@ -986,11 +1041,19 @@ def batched_distributed_eigh(
         whole = jit_pad(A)
         if not A.is_deleted():
             A.delete()
-        W, Q = jit_call(whole)
-        W_out, Q_out = jit_unpad(W, Q)
-        if not Q.is_deleted():
-            Q.delete()
-        return W_out, Q_out
+        W = Q = None
+        try:
+            try:
+                W, Q = jit_call(whole)
+            finally:
+                if not whole.is_deleted():
+                    whole.delete()
+            return jit_unpad(W, Q)
+        finally:
+            if W is not None and not W.is_deleted():
+                W.delete()
+            if Q is not None and not Q.is_deleted():
+                Q.delete()
     return cached(A)
 
 
@@ -1081,6 +1144,9 @@ def batched_distributed_cholesky(
     Px, Py = _validate_mesh(mesh)
     nq = int(A.shape[0])
     n = int(A.shape[1])
+    if n < 1:
+        raise ValueError(
+            f"batched_distributed_cholesky: N must be >= 1; got N={n} (shape {A.shape})")
     if n % Px != 0:
         raise ValueError(f"N={n} must be divisible by Px={Px}.")
     if n % Py != 0:
@@ -1179,6 +1245,9 @@ def batched_distributed_potrs(
     if int(B.shape[1]) != n:
         raise ValueError(f"B.shape[1]={B.shape[1]} != N={n}")
     mrhs = int(B.shape[2])
+    if mrhs < 1:
+        raise ValueError(
+            f"batched_distributed_potrs: Mrhs must be >= 1; got Mrhs={mrhs} (B.shape={B.shape})")
     if mrhs % Py != 0:
         raise ValueError(f"Mrhs={mrhs} must be divisible by Py={Py}.")
     if L.raw.dtype != B.dtype:
@@ -1506,6 +1575,12 @@ def batched_distributed_solve_lu(
     nq = int(A.shape[0])
     n = int(A.shape[1])
     nrhs = int(B.shape[2])
+    if n < 1:
+        raise ValueError(
+            f"batched_distributed_solve_lu: N must be >= 1; got N={n} (A.shape={A.shape})")
+    if nrhs < 1:
+        raise ValueError(
+            f"batched_distributed_solve_lu: NRHS must be >= 1; got NRHS={nrhs} (B.shape={B.shape})")
     if n % Px != 0:
         raise ValueError(f"N={n} must be divisible by Px={Px}.")
     if n % Py != 0:
@@ -1647,10 +1722,10 @@ def batched_distributed_solve_lu(
                     return local_X[:, :live[0], :live[1]]
 
                 cached = (
-                    jax.jit(_pad_a, donate_argnums=(0,)) if n != side else None,
-                    jax.jit(_pad_b, donate_argnums=(0,)) if live != padded_shape else None,
+                    jax.jit(_pad_a) if n != side else None,
+                    jax.jit(_pad_b) if live != padded_shape else None,
                     jit_core,
-                    jax.jit(_unpad_x, donate_argnums=(0,)) if live != padded_shape else None,
+                    jax.jit(_unpad_x) if live != padded_shape else None,
                 )
             else:
                 cached = jit_core
@@ -1703,30 +1778,49 @@ def batched_distributed_solve_lu(
             cached = jax.jit(_solve, donate_argnums=(0, 1) if donate else ())
         _JIT_CACHE[key] = cached
 
+    if donate and _shares_buffer(A, B):
+        B = B.copy()
+
     if use_rm_donated:
         if staged_pad:
             jit_pad_a, jit_pad_b, jit_core, jit_unpad_x = cached
-            if jit_pad_a is not None:
-                A_p = jit_pad_a(A)
-                if not A.is_deleted():
-                    A.delete()
-                A = A_p
-            if jit_pad_b is not None:
-                B_p = jit_pad_b(B)
-                if not B.is_deleted():
-                    B.delete()
-                B = B_p
-            a_dead, X = jit_core(A, B)
-            if not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
+            A_p = B_p = X = a_dead = None
+            try:
+                if jit_pad_a is not None:
+                    A_p = jit_pad_a(A)
+                    if not A.is_deleted():
+                        A.delete()
+                    A_run = A_p
+                else:
+                    A_run = A
+                if jit_pad_b is not None:
+                    B_p = jit_pad_b(B)
+                    if not B.is_deleted():
+                        B.delete()
+                    B_run = B_p
+                else:
+                    B_run = B
+                a_dead, X = jit_core(A_run, B_run)
+                if not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
+                    a_dead.delete()
+                if jit_unpad_x is not None:
+                    X_out = jit_unpad_x(X)
+                    if not X.is_deleted():
+                        X.delete()
+                    return X_out
+                res = X
+                X = None
+                return res
+            except BaseException:
+                for buf in (a_dead, X, B_p, A_p):
+                    if buf is not None and not isinstance(buf, jax.core.Tracer) and not buf.is_deleted():
+                        buf.delete()
+                raise
+        a_dead = None
+        try:
+            a_dead, X = cached(A, B)
+        finally:
+            if a_dead is not None and not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
                 a_dead.delete()
-            if jit_unpad_x is not None:
-                X_out = jit_unpad_x(X)
-                if not X.is_deleted():
-                    X.delete()
-                return X_out
-            return X
-        a_dead, X = cached(A, B)
-        if not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
-            a_dead.delete()
         return X
     return cached(A, B)

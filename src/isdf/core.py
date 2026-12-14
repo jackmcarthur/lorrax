@@ -1677,11 +1677,48 @@ def _policy_mode():
     return rank_criterion.resolve_policy_mode(os.environ.get(rank_criterion.POLICY_MODE_ENV))
 
 
-def _close_the_cut(spectrum, keep, *, where: str):
+def _close_the_cut(spectrum, keep, *, where: str, exclude=None):
     """Move a ζ rank cut off any degenerate block it slices, by DROPPING the block; ``(keep, figures)``, the figures for :func:`_report_the_cut`; see docs/architecture/zeta_fit_face_psi_cct.md."""
     v = jnp.asarray(spectrum)
     keep = jnp.asarray(keep, dtype=bool)
     n = v.shape[-1]
+    if exclude is not None:
+        excl = jnp.broadcast_to(jnp.asarray(exclude, dtype=bool), v.shape)
+        keep = keep & (~excl)
+        n_pre = jnp.sum(keep, axis=-1)
+        if n < 2:
+            return keep, {"closure": (n_pre, n_pre)}
+        # Move excluded pad modes to prefix [0..n_pad) while preserving ascending
+        # order of physical modes in [n_pad..n), so multiplet closure matches
+        # the unpadded physical spectrum identically.
+        order_p = jnp.argsort(jnp.where(excl, -jnp.inf, v), axis=-1)
+        v_ord = jnp.take_along_axis(v, order_p, axis=-1)
+        keep_ord = jnp.take_along_axis(keep, order_p, axis=-1)
+        excl_ord = jnp.take_along_axis(excl, order_p, axis=-1)
+        rtol = float(spectral_closure.DEFAULT_RTOL)
+        n_pad = jnp.sum(excl_ord, axis=-1)
+        c = n - n_pre
+        pos = jnp.arange(n - 1)
+        drop_edge = jnp.max(
+            jnp.where(excl_ord | keep_ord, 0.0, jnp.abs(v_ord)), axis=-1
+        )
+        lo = jnp.where(
+            pos == (c - 1)[..., None],
+            drop_edge[..., None],
+            jnp.abs(v_ord[..., :-1]),
+        )
+        hi = jnp.abs(v_ord[..., 1:])
+        scale = jnp.maximum(hi, lo)
+        linked = (scale > 0.0) & (jnp.abs(hi - lo) <= rtol * scale)
+        gap_above = (~linked) & (pos >= (c - 1)[..., None])
+        first_gap = jnp.min(jnp.where(gap_above, pos, n - 1), axis=-1)
+        interior = (c > n_pad) & (c < n)
+        c_new = jnp.where(interior, first_gap + 1, c)
+        keep_ord_new = (jnp.arange(n) >= c_new[..., None]) & (~excl_ord)
+        inv_order_p = jnp.argsort(order_p, axis=-1)
+        keep_new = jnp.take_along_axis(keep_ord_new, inv_order_p, axis=-1)
+        n_post = jnp.sum(keep_new, axis=-1)
+        return keep_new, {"closure": (n_pre, n_post)}
     n_pre = jnp.sum(keep, axis=-1)
     if n < 2:
         return keep, {"closure": (n_pre, n_pre)}
@@ -1887,8 +1924,9 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                      consume: bool = False, _force_1q_host_spill: bool = False,
                      return_q_host_spill: bool = False,
                      use_disk_spill: bool = False,
-                     disk_spill_dir: str | None = None):
-    """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE."""
+                     disk_spill_dir: str | None = None,
+                     pad_mask=None):
+    """The charge factor B (B Bᴴ = C⁺) of the padded CCT stack, ON THE FACE."""
     from dataclasses import replace
     from common.collectives import is_disk_spill, is_q_spill
     from isdf import cplus
@@ -1899,7 +1937,20 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     c_is_disk_spill = is_disk_spill(C_q)
     c_shape, c_dtype = tuple(map(int, C_q.shape)), jnp.dtype(C_q.dtype)
     nq, n, _ = c_shape
-    n_log, rcond = int(n_rmu_logical), float(zeta_rcond)
+    pad_mask_np = None
+    if pad_mask is not None:
+        pm = np.asarray(pad_mask, dtype=bool)
+        if pm.ndim != 1 or int(pm.shape[0]) != n:
+            raise ValueError(
+                f"_factor_c_q_face: pad_mask has shape {pm.shape}, expected ({n},)"
+            )
+        if bool(pm.any()):
+            pad_mask_np = pm
+    n_log = (
+        int(n) - int(np.count_nonzero(pad_mask_np))
+        if pad_mask_np is not None else int(n_rmu_logical)
+    )
+    rcond = float(zeta_rcond)
     room, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, c_shape, c_dtype)
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     one_q_abs = jax.ShapeDtypeStruct((1, n, n), c_dtype, sharding=face)
@@ -1934,7 +1985,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 operand, mesh_xy, n_log, float(rcond), plan_room, rounds,
                 prefer_local_batch=(prefer_local_batch and not whole_plan),
                 force_distributed=use_1q,
-                donate=eff_donate)
+                donate=eff_donate,
+                pad_mask=pad_mask_np)
         return variants[vkey]
 
     def price(rounds, phase):
@@ -2074,7 +2126,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         else:
             eig, program, get_phase = _charge_factor_program(
                 one_q_abs, mesh_xy, n_log, float(rcond), plan_room, None,
-                prefer_local_batch=False, force_distributed=False)
+                prefer_local_batch=False, force_distributed=False,
+                pad_mask=pad_mask_np)
             _runner = program.runner(get_phase('first'))
             step_fn = lambda c_q, _retry_fn=None: _runner(c_q)
         qm_bytes = nq * slice_bytes
@@ -2289,11 +2342,25 @@ def _charge_factor_workspace(eig, shape, dtype, *, first, rounds=None,
 def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                            *, prefer_local_batch: bool = False,
                            force_distributed: bool = False,
-                           donate: bool = False):
+                           donate: bool = False,
+                           pad_mask=None):
     """The single factor equation, compiling each phase lazily once per room class."""
     from distrib_la import ROUTE_BATCH_RESHARD, checked_program, plan, room_class, RoomExhausted
     from isdf import cplus
     nq, n, _ = C_q.shape
+    pad_mask_t = None
+    if pad_mask is not None:
+        pm_arr = np.asarray(pad_mask, dtype=bool)
+        if pm_arr.ndim != 1 or int(pm_arr.shape[0]) != int(n):
+            raise ValueError(
+                f"_charge_factor_program: pad_mask has shape {pm_arr.shape}, expected ({n},)"
+            )
+        if bool(pm_arr.any()):
+            pad_mask_t = tuple(bool(x) for x in pm_arr.tolist())
+    n_log_phys = (
+        int(n) - sum(pad_mask_t)
+        if pad_mask_t is not None else int(n_log)
+    )
     face, rep = NamedSharding(mesh_xy, P(None, 'x', 'y')), NamedSharding(mesh_xy, P())
     # Abstract operand so lazy compilation never retains a reference to concrete C_q.
     abstract_c = jax.ShapeDtypeStruct(C_q.shape, C_q.dtype, sharding=C_q.sharding)
@@ -2303,8 +2370,8 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
             and not getattr(_fmt_layout, 'tiling', ())):
         _fmt_layout = None
     key = (_mesh_key(mesh_xy), tuple(C_q.shape), str(C_q.dtype), str(_fmt_layout),
-           C_q.sharding, int(n_log), float(rcond), rounds, bool(prefer_local_batch),
-           bool(force_distributed), bool(donate),
+           C_q.sharding, int(n_log_phys), pad_mask_t, float(rcond), rounds,
+           bool(prefer_local_batch), bool(force_distributed), bool(donate),
            room if isinstance(room, RoomExhausted) else None)
 
     def build():
@@ -2318,16 +2385,27 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
                       else None)
         use_donate_first = bool(donate and eig.backend == "cusolvermp" and dist_route is not None)
 
+        def _mask_and_pad_arr(C):
+            if pad_mask_t is not None:
+                pad_arr = jnp.asarray(pad_mask_t, dtype=bool)
+                live = ~pad_arr
+                return jnp.where(live[:, None] & live[None, :], C, 0), pad_arr
+            if int(n_log_phys) < int(n):
+                pad_arr = jnp.arange(int(n)) >= int(n_log_phys)
+                live = ~pad_arr
+                return jnp.where(live[:, None] & live[None, :], C, 0), pad_arr
+            return C, None
+
         @partial(checked_program, mesh=mesh_xy, out_shardings=(face, rep), in_shardings=(face,))
         def _fn(C):
-            if int(n_log) < int(n):
-                live = jnp.arange(int(n)) < n_log
-                C = jnp.where(live[:, None] & live[None, :], C, 0)
+            C, pad_arr = _mask_and_pad_arr(C)
             if dist_route is not None:
-                B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
+                B, figures = cplus.factor(
+                    C, rcond=rcond, rank_log=True, n_log=n_log_phys, pad_mask=pad_arr,
                     eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds, _route=dist_route))
             else:
-                B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
+                B, figures = cplus.factor(
+                    C, rcond=rcond, rank_log=True, n_log=n_log_phys, pad_mask=pad_arr,
                     eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
             return B, figures
 
@@ -2335,11 +2413,9 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
         _report_first_don = None
         if use_donate_first:
             def _fn_don(C):
-                if int(n_log) < int(n):
-                    live = jnp.arange(int(n)) < n_log
-                    C = jnp.where(live[:, None] & live[None, :], C, 0)
+                C, pad_arr = _mask_and_pad_arr(C)
                 B, figures = cplus.factor(
-                    C, rcond=rcond, rank_log=True, n_log=n_log,
+                    C, rcond=rcond, rank_log=True, n_log=n_log_phys, pad_mask=pad_arr,
                     eigh=lambda c: eig.batched(
                         c, cut=rcond, _rounds=rounds, _route=dist_route, donate=True,
                     ),
@@ -2607,6 +2683,7 @@ def factor_c_q(
     return_q_host_spill: bool = False,
     use_disk_spill: bool = False,
     disk_spill_dir: str | None = None,
+    pad_mask=None,
 ) -> jax.Array:
     """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
     nq, n_rmu, n_rmu2 = C_q.shape
@@ -2633,8 +2710,9 @@ def factor_c_q(
         return inverse, None
 
     # Charge channel (vertex_mu_L == 0): _charge_factor_program immediately zeroes all
-    # pad rows/cols >= n_rmu_logical before eigh, so _identity_pad_block_diagonal would
-    # be a dead full-matrix GPU / QDiskSpill RMW pass and must be skipped.
+    # pad rows/cols (via pad_mask or >= n_rmu_logical) before eigh, so
+    # _identity_pad_block_diagonal would be a dead full-matrix GPU / QDiskSpill RMW
+    # pass and must be skipped.
     solver_kind = _resolve_solver_kind(0, solver_kind)
     if solver_kind != 'rank_truncate':
         raise ValueError(
@@ -2646,7 +2724,8 @@ def factor_c_q(
         _force_1q_host_spill=_force_1q_host_spill,
         return_q_host_spill=return_q_host_spill,
         use_disk_spill=use_disk_spill,
-        disk_spill_dir=disk_spill_dir)
+        disk_spill_dir=disk_spill_dir,
+        pad_mask=pad_mask)
 
 
 def _lu_solve_local(LU, piv, Z):

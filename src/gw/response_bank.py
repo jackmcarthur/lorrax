@@ -1767,16 +1767,15 @@ def operator_digest(values, mesh_xy, *, cache=True):
     hit = _OPERATOR_DIGESTS.get(id(values)) if cache else None
     if hit is not None and hit[0] is values:
         return hit[1]
-    if not isinstance(values, np.ndarray) and (
-            hasattr(values, "read_1q") or hasattr(values, "read_q")
-            or hasattr(values, "materialize_q_host_spill")
-            or hasattr(values, "_host_shards")
-            or type(values).__name__ in (
-                "VSource", "QHostSpill", "HostSpill", "QDiskSpill", "DiskVStaticSource",
-            )):
+    temp_sliced = None
+    if not isinstance(values, (np.ndarray, jax.Array)):
         from gw.v_source import VSource, is_v_source
         from common import collectives as _coll
-        if is_v_source(values) or _coll.is_host_spill(values) or hasattr(values, "read_q"):
+        from file_io.restart_bundle import is_disk_v_source as _is_disk_v
+        if (is_v_source(values)
+                or _coll.is_host_spill(values)
+                or _coll.is_q_spill(values)
+                or _is_disk_v(values)):
             v_src = VSource.of(values)
             if not v_src.is_resident:
                 eff_mesh = mesh_xy
@@ -1788,18 +1787,36 @@ def operator_digest(values, mesh_xy, *, cache=True):
                 if cache:
                     _OPERATOR_DIGESTS[id(values)] = (values, digest)
                 return digest
-            values_arr = v_src.source
+            if v_src._row_indices is not None:
+                eff_mesh = v_src.source.sharding.mesh if mesh_xy is None else mesh_xy
+                idx_np = np.asarray(v_src._row_indices, dtype=np.int32)
+                ragged_src = bool(
+                    (int(v_src.source.shape[1]) % int(eff_mesh.shape["x"]))
+                    or (int(v_src.source.shape[2]) % int(eff_mesh.shape["y"]))
+                )
+                if idx_np.size == 0 or (ragged_src and v_src.source.sharding.is_fully_replicated):
+                    values_arr = v_src.source[idx_np]
+                else:
+                    values_arr = v_src.read_q_span(0, int(idx_np.size), eff_mesh)
+                if values_arr is not v_src.source:
+                    temp_sliced = values_arr
+            else:
+                values_arr = v_src.source
         else:
             values_arr = values
     else:
         values_arr = values
-    mesh = values_arr.sharding.mesh if mesh_xy is None else mesh_xy
-    if ((values_arr.shape[1] % int(mesh.shape["x"]) or values_arr.shape[2] % int(mesh.shape["y"]))
-            and not values_arr.sharding.is_fully_replicated):
-        raise ValueError("operator_digest: a ragged matrix must already be replicated; no gather is allowed")
-    words = np.asarray(_operator_digest_program(mesh, tuple(values_arr.shape))(values_arr))
-    witness = "".join(f"{int(word):016x}" for word in words)
-    digest = hashlib.sha256(f"operator-mix128-v1:{tuple(values_arr.shape)}:{witness}".encode()).hexdigest()
+    try:
+        mesh = values_arr.sharding.mesh if mesh_xy is None else mesh_xy
+        if ((values_arr.shape[1] % int(mesh.shape["x"]) or values_arr.shape[2] % int(mesh.shape["y"]))
+                and not values_arr.sharding.is_fully_replicated):
+            raise ValueError("operator_digest: a ragged matrix must already be replicated; no gather is allowed")
+        words = np.asarray(_operator_digest_program(mesh, tuple(values_arr.shape))(values_arr))
+        witness = "".join(f"{int(word):016x}" for word in words)
+        digest = hashlib.sha256(f"operator-mix128-v1:{tuple(values_arr.shape)}:{witness}".encode()).hexdigest()
+    finally:
+        if temp_sliced is not None and isinstance(temp_sliced, jax.Array) and not temp_sliced.is_deleted():
+            temp_sliced.delete()
     if cache:
         _OPERATOR_DIGESTS[id(values)] = (values, digest)
     return digest
@@ -2445,6 +2462,7 @@ def _coulomb_roots_staged_1q(
     """
     from common import collectives
     from common.gpu_utils import host_bytes_per_process
+    import distrib_la as _dla
     from distrib_la import checked_local_eigh, mesh_platform, plan as linalg_plan, workspace_bytes_per_rank
     from .gw_config import linalg_resolution
     from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
@@ -2463,10 +2481,10 @@ def _coulomb_roots_staged_1q(
 
     platform = str(mesh_platform(mesh_xy)).upper()
     is_cpu = platform == "CPU"
-    try:
-        host_cap = float(host_bytes_per_process(fraction=0.50))
-    except Exception:
-        host_cap = None
+    host_cap = (
+        None if (is_cpu or force_disk is not None)
+        else float(host_bytes_per_process(fraction=0.50))
+    )
     use_disk = collectives.should_use_disk_q_spill(
         qm_bytes=2.0 * float(qm_bytes),
         host_budget_bytes=host_cap,
@@ -2525,6 +2543,26 @@ def _coulomb_roots_staged_1q(
         )
         mask_1q = _coulomb_keep_mask_kernel(mesh_xy, 0, 1)
 
+    _linalg_failed = getattr(_dla, "LinalgFailed", None)
+    _retry_exc_types = (ValueError,) if _linalg_failed is None else (ValueError, _linalg_failed)
+
+    def _load_v_1q(q_idx: int, *, copy_resident: bool):
+        v_raw = v_src.read_1q(q_idx, mesh_xy)
+        if copy_resident and v_src.is_resident:
+            # Never mutate caller's resident V_q via donated eigh; free transient slice (P1-8).
+            v_cur = jnp.copy(v_raw)
+            if v_raw is not v_src.source and isinstance(v_raw, jax.Array) and not v_raw.is_deleted():
+                v_raw.delete()
+            del v_raw
+        else:
+            v_cur = v_raw
+        if need_keep_mask:
+            v_masked = mask_1q(v_cur, mx, my)
+            if v_masked is not v_cur and v_cur is not v_src.source:
+                collectives.release_host_spill(v_cur)
+            v_cur = v_masked
+        return v_cur
+
     ranks_out: list[int] = []
     q_list = list(range(q0, q1))
     try:
@@ -2538,20 +2576,28 @@ def _coulomb_roots_staged_1q(
                 for pos, q in enumerate(q_list):
                     v_1q = lam = vectors = h_1q = hi_1q = None
                     try:
-                        v_1q = v_src.read_1q(q, mesh_xy)
-                        if v_src.is_resident:
-                            # Never mutate caller's resident V_q via donated eigh.
-                            v_1q = jnp.copy(v_1q)
-                        if need_keep_mask:
-                            v_masked = mask_1q(v_1q, mx, my)
-                            if v_masked is not v_1q:
-                                collectives.release_host_spill(v_1q)
-                            v_1q = v_masked
+                        v_1q = _load_v_1q(q, copy_resident=True)
                         if eigh_plan.is_native and ranks == 1:
                             lam, vectors = checked_local_eigh(v_1q)
                         else:
-                            lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=True)
-                        if vectors is not v_1q:
+                            try:
+                                lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=True)
+                            except _retry_exc_types as _eigh_exc:
+                                _is_check_fail = (
+                                    (_linalg_failed is not None and isinstance(_eigh_exc, _linalg_failed))
+                                    or "distrib_la_result_check" in str(_eigh_exc)
+                                )
+                                if not _is_check_fail:
+                                    raise
+                                # P0-7: Donated eigh failed backward-error check (e.g. cuSOLVERMp
+                                # near-zero cluster): re-read clean v_1q and retry with donate=False
+                                # to restore distrib_la's full shifted + fallback retry chain.
+                                if v_1q is not None and v_1q is not v_src.source:
+                                    collectives.release_host_spill(v_1q)
+                                v_1q = None
+                                v_1q = _load_v_1q(q, copy_resident=False)
+                                lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=False)
+                        if vectors is not v_1q and v_1q is not v_src.source:
                             collectives.release_host_spill(v_1q)
                         v_1q = None
 
@@ -2581,7 +2627,8 @@ def _coulomb_roots_staged_1q(
                         hi_1q = None
                     except BaseException:
                         for _buf in (v_1q, lam, vectors, h_1q, hi_1q):
-                            collectives.release_host_spill(_buf)
+                            if _buf is not v_src.source:
+                                collectives.release_host_spill(_buf)
                         raise
         if collectives.is_disk_spill(h_spill):
             h_spill.flush(agree=True)
@@ -4985,11 +5032,13 @@ class _MemberPair:
         self._q_rows = np.asarray(q_rows)
         self._pair = (view[0, self._q_rows], view[1, self._q_rows])
 
-    def take(self, i, rows, *, conjugate=False):
+    def take(self, i, rows, *, conjugate=False, copy=False):
         arr = self._pair[int(i)]
         rows_arr = np.asarray(rows)
         if np.array_equal(rows_arr, self._q_rows):
-            return _conj_array(arr) if conjugate else arr
+            if conjugate:
+                return _conj_array(arr)
+            return jnp.copy(arr) if copy else arr
         sharding = getattr(arr, "sharding", None)
         if isinstance(sharding, NamedSharding):
             from common.collectives import device_put_process_local_cached
@@ -5641,6 +5690,22 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     break
                 disk_group = -(-disk_group // 2)
         if residence == "device":
+            if subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)):
+                # P1-7: StreamedBank fell back to device residency while subtile_2d was
+                # sized assuming out_host_spill=True (no resident acc_box[0] budget).
+                # Re-plan consistently with out_host_spill=False for group_size (returns
+                # None to fall back to the priced direct stream when acc_box[0] won't fit).
+                subtile_2d = (
+                    _choose_tangential_subtile_2d(
+                        wfns, meta, mesh_xy,
+                        n_out=2 * int(group_size), n_q_out=len(response_rows),
+                        out_host_spill=False,
+                        _force_chi_subtile_2d=_force_2d,
+                    )
+                    if (vertex is None and getattr(wfns, "green_parent", None) is not None
+                        and "blocks" not in support)
+                    else None
+                )
             receipt["group_check"] = dict(chunk=check.chunk, agreed=group_size, analytic=check.analytic,
                 compiled=check.compiled_bytes, price=check.price, live=live, room=room,
                 recompiled=check.recompiled, seconds=check.seconds)
@@ -5751,22 +5816,30 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         return constant
 
     def solve(raw, partner, q0, q1, bank_handle, sample, need_value=True, layout="face",
-              constant=None):
+              constant=None, preserve_raw=False):
         """W and dW/ds of parents [q0, q1) at one sample, as the bank stores them.
 
         ``layout='batch'`` (a charge line sample beside a q-local selection)
         returns both in the batch layout.  ``constant``: the span's W_inf - V
         when the caller holds it (a line span's two solves), else read here.
+        ``preserve_raw=True`` keeps ``_MemberPair._pair`` buffers live across
+        orientation 0 when orientation 1 will still read ``raw`` (P0-1).
         """
         mirrored = partner and mirror is not None
         selected = (partner_qids if partner and not mirrored else qids)[q0:q1]
         rows = np.asarray([row_index[int(q)] for q in selected])
+        # Resident/photon Dyson programs compile fixed donate_argnums for chi rows, so
+        # copy _MemberPair._pair when orientation 1 will still read it; staged 1-q
+        # Dyson preserves _MemberPair._pair without copying by disabling donation.
+        copy_pair_for_donate = bool(preserve_raw and not (roots_staged and vertex is None))
 
         def chi_rows(fields, *, conjugate=False):
             """The rows of each field (0 χ, 1 dχ/ds), every field through one mirror call."""
             view = (raw if isinstance(raw, (_MemberRows, _MemberPair, _RowWindow))
                     else _MemberRows(raw, 0))
             if not mirrored:
+                if copy_pair_for_donate and isinstance(view, _MemberPair):
+                    return tuple(view.take(i, rows, conjugate=conjugate, copy=True) for i in fields)
                 return tuple(view.take(i, rows, conjugate=conjugate) for i in fields)
             # The partner rows are formed in parent tiles (runtime.tiles): one
             # tile's unfold transients beside the collected stacks.
@@ -5809,7 +5882,14 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             dyson_route = receipt["algebra"].get("batched_route", "auto")
             dyson_pref = float(receipt["algebra"]["prefactor"])
             nb_span = int(q1 - q0)
+            _preserved_ids = (
+                {id(raw._pair[0]), id(raw._pair[1])}
+                if (preserve_raw and isinstance(raw, _MemberPair))
+                else ()
+            )
+            _can_consume_dchi = (id(chi) not in _preserved_ids)
             if need_value:
+                _can_consume_chi = (id(chi_value) not in _preserved_ids)
                 if nb_span == 1:
                     def _chi_1q(pos, _q, _cv=chi_value):
                         return _cv
@@ -5828,8 +5908,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         backend=dyson_backend,
                         batched_route=dyson_route,
                         wfns=wfns,
-                        donate_chi=True,
-                        donate_dchi=True,
+                        donate_chi=_can_consume_chi,
+                        donate_dchi=_can_consume_dchi,
                     )
                 else:
                     # P1-7: Unstack multi-q span into per-q slices before the 1-q sweep so
@@ -5841,12 +5921,14 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             _q_span_slice(chi_value, p_i, p_i + 1, mesh_xy)
                             for p_i in range(nb_span)
                         ]
-                        _coll_d.release_host_spill(chi_value)
+                        if _can_consume_chi:
+                            _coll_d.release_host_spill(chi_value)
                         dchi_slices = [
                             _q_span_slice(chi, p_i, p_i + 1, mesh_xy)
                             for p_i in range(nb_span)
                         ]
-                        _coll_d.release_host_spill(chi)
+                        if _can_consume_dchi:
+                            _coll_d.release_host_spill(chi)
 
                         def _chi_1q(pos, _q, _cs=chi_slices):
                             sl = _cs[pos]
@@ -5894,7 +5976,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             _q_span_slice(chi, p_i, p_i + 1, mesh_xy)
                             for p_i in range(nb_span)
                         ]
-                        _coll_d.release_host_spill(chi)
+                        if _can_consume_dchi:
+                            _coll_d.release_host_spill(chi)
                     with roots.open_session(range(q0, q1)):
                         for pos, q_idx in enumerate(range(q0, q1)):
                             h_1q = wc_1q = dchi_1q = None
@@ -5906,16 +5989,17 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                                 else:
                                     dchi_1q = dchi_slices_s[pos]
                                     dchi_slices_s[pos] = None
+                                _don_dchi_s = True if nb_span > 1 else _can_consume_dchi
                                 s_1q = dyson_sym_slope_1q(
                                     h_1q, wc_1q, dchi_1q, n=n, pref=dyson_pref,
-                                    mesh_xy=mesh_xy, donate_dchi=True, consume_h=True,
+                                    mesh_xy=mesh_xy, donate_dchi=_don_dchi_s, consume_h=True,
                                 )
                             finally:
                                 if h_1q is not None:
                                     _coll_d.release_host_spill(h_1q)
                                 if nb_span > 1 and wc_1q is not None:
                                     _coll_d.release_host_spill(wc_1q)
-                                if dchi_1q is not None:
+                                if dchi_1q is not None and (nb_span > 1 or _can_consume_dchi):
                                     _coll_d.release_host_spill(dchi_1q)
                             slope_parts.append(s_1q)
                     if len(slope_parts) == 1:
@@ -6265,7 +6349,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                             del pair_p
                         else:
                             pair = list(solve(rows, 0, *span, bank_handle, sample, layout=line_layout,
-                                              constant=constant))
+                                              constant=constant, preserve_raw=bool(ordered)))
                             pair_m = None
                             if not ordered and line_width is None:
                                 rows = raw = None      # every row of this member is read

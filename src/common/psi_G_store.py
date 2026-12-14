@@ -1077,29 +1077,40 @@ def _should_use_fft_face_sampling(
     return int(ngk_src) > 0
 
 
-@lru_cache(maxsize=None)
-def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
-                       ngk_c: int, families: tuple = (), ngk_in: int | None = None,
-                       single_face: bool = False, force_mode: str | None = None,
-                       sphere_tx=None):
-    """Band-sharded ψ chunk → G-slot chunk (+ centroid sampling into 0+ face families).
+def _normalize_gslot_families(families: tuple) -> tuple[tuple[int, int, int, tuple[int, int, int]], ...]:
+    """Canonicalize centroid family specs to 4-tuples ``(mu_pad, ns_s, ns_o, lattice)``.
 
-    ``families`` is a tuple of ``(mu_pad, mu_t, n_spin_sample, n_spin_out, lattice)``.
-    Every family routes through :class:`common.sphere_fft.SphereBoxPlan` on each
-    rank's band-sharded G-sphere BEFORE the ``band -> G`` all-to-all:
-
-    * On-grid families (``lattice == fft_grid``) share ONE pruned 3D IFFT
-      (``SphereBoxPlan.plan_to_rbox(..., norm='ortho')``) + centroid gather.
-    * Off-grid families (``lattice != fft_grid``) route through
-      :meth:`SphereBoxPlan.to_points` (oversampled pruned 3D IFFT + Barnett ES
-      Type-2 NUFFT, ``< 1e-13`` in ``complex128``).
+    Also accepts legacy 5-tuples ``(mu_pad, _ignored_mu_t, ns_s, ns_o, lattice)``
+    from direct-DFT callers/tests while discarding the dead ``mu_t`` slot so
+    :func:`_gslot_face_kernel` never fragments its ``@lru_cache`` on tile bytes.
     """
+    out = []
+    for entry in families:
+        if len(entry) == 4:
+            mu_pad, ns_s, ns_o, lat = entry
+        elif len(entry) == 5:
+            mu_pad, _ignored_mu_t, ns_s, ns_o, lat = entry
+        else:
+            raise ValueError(
+                f"_gslot_face_kernel: expected 4-tuple (mu_pad, ns_s, ns_o, lattice) "
+                f"(or legacy 5-tuple); got {entry!r}"
+            )
+        out.append((int(mu_pad), int(ns_s), int(ns_o), tuple(int(v) for v in lat)))
+    return tuple(out)
+
+
+@lru_cache(maxsize=None)
+def _gslot_face_kernel_cached(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
+                              ngk_c: int, families: tuple = (), ngk_in: int | None = None,
+                              single_face: bool = False, force_mode: str | None = None,
+                              sphere_tx=None):
+    """Cached implementation of :func:`_gslot_face_kernel` on canonical 4-tuple families."""
     from common.gvec_fft_box import refuse_residue_overflow
     from common.sphere_fft import SphereBoxPlan, active_sphere_plan
 
     nx, ny, nz = (int(v) for v in fft_grid)
     fft_grid_i = (nx, ny, nz)
-    for _, _, _, _, lat in families:
+    for _, _, _, lat in families:
         refuse_residue_overflow(fft_grid_i, lat, "_gslot_face_kernel")
     n_rtot = nx * ny * nz
     XY = ('x', 'y')
@@ -1113,7 +1124,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     n_fam = len(families)
 
     fft_fam_indices = tuple(
-        i for i, (mu_pad, _, _, _, lat) in enumerate(families)
+        i for i, (mu_pad, _, _, lat) in enumerate(families)
         if _should_use_fft_face_sampling(
             fft_grid_i, lat, mu_pad, ngk_src, force_mode=force_mode)
     )
@@ -1170,7 +1181,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             fft_weights_t = tuple(fft_weights)
             fft_mu_pads_t = tuple(fft_mu_pads)
 
-            max_ns_fft = max(int(families[i][2]) for i in fft_fam_indices)
+            max_ns_fft = max(int(families[i][1]) for i in fft_fam_indices)
             n_bs = bc_loc * max_ns_fft
             bs_tile = max(1, min(n_bs, _FFT_BOX_TILE_BYTES // max(1, 16 * n_rtot)))
             n_bs_tiles = (n_bs + bs_tile - 1) // bs_tile
@@ -1216,7 +1227,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
 
                 out_accs = []
                 for idx_f, fam_i in enumerate(fft_fam_indices):
-                    mu_pad, _, ns_s, ns_o, _ = families[fam_i]
+                    mu_pad, ns_s, ns_o, _ = families[fam_i]
                     ay = carry[idx_f] if single_face else carry[2 * idx_f]
                     ax_ = None if single_face else carry[2 * idx_f + 1]
                     u_i = gathered[idx_f].reshape(bc_loc, max_ns_fft, mu_pad)
@@ -1261,7 +1272,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             off_mu_pads = []
             for i in offgrid_fam_indices:
                 mu_pad = int(families[i][0])
-                lat = tuple(int(v) for v in families[i][4])
+                lat = tuple(int(v) for v in families[i][3])
                 r_i = rw[2 * i][:mu_pad]
                 w_i = rw[2 * i + 1][:mu_pad]
                 lat_f = jnp.asarray(lat, dtype=jnp.float64)
@@ -1276,7 +1287,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
             off_lats_t = tuple(off_lats)
             off_mu_pads_t = tuple(off_mu_pads)
 
-            max_ns_off = max(int(families[i][2]) for i in offgrid_fam_indices)
+            max_ns_off = max(int(families[i][1]) for i in offgrid_fam_indices)
             n_bs_off = bc_loc * max_ns_off
             bs_tile_off = max(1, min(n_bs_off, _FFT_BOX_TILE_BYTES // max(1, 16 * ov_n_rtot)))
             n_bs_tiles_off = (n_bs_off + bs_tile_off - 1) // bs_tile_off
@@ -1294,7 +1305,7 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                 psi_k = psi[kk] if max_ns_off == ns else psi[kk, :, :max_ns_off, :]
                 out_accs = []
                 for idx_o, fam_i in enumerate(offgrid_fam_indices):
-                    mu_pad, _, ns_s, ns_o, _ = families[fam_i]
+                    mu_pad, ns_s, ns_o, _ = families[fam_i]
                     ay = carry[idx_o] if single_face else carry[2 * idx_o]
                     ax_ = None if single_face else carry[2 * idx_o + 1]
                     r_i = off_rmu_t[idx_o]
@@ -1372,6 +1383,38 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
     n_accs = n_fam if single_face else 2 * n_fam
     donate = tuple(range(4 + 2 * n_fam, 4 + 2 * n_fam + n_accs))
     return jax.jit(fn, donate_argnums=donate)
+
+
+def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
+                       ngk_c: int, families: tuple = (), ngk_in: int | None = None,
+                       single_face: bool = False, force_mode: str | None = None,
+                       sphere_tx=None):
+    """Band-sharded ψ chunk → G-slot chunk (+ centroid sampling into 0+ face families).
+
+    ``families`` is a tuple of ``(mu_pad, n_spin_sample, n_spin_out, lattice)``
+    (legacy 5-tuples with an ignored ``mu_t`` second element are normalized to
+    4-tuples before cache lookup so tile-byte choices never fragment the cache).
+    Every family routes through :class:`common.sphere_fft.SphereBoxPlan` on each
+    rank's band-sharded G-sphere BEFORE the ``band -> G`` all-to-all:
+
+    * On-grid families (``lattice == fft_grid``) share ONE pruned 3D IFFT
+      (``SphereBoxPlan.plan_to_rbox(..., norm='ortho')``) + centroid gather.
+    * Off-grid families (``lattice != fft_grid``) route through
+      :meth:`SphereBoxPlan.to_points` (oversampled pruned 3D IFFT + Barnett ES
+      Type-2 NUFFT, ``< 1e-13`` in ``complex128``).
+    """
+    fam_norm = _normalize_gslot_families(families)
+    fft_grid_i = tuple(int(v) for v in fft_grid)
+    ngk_in_norm = None if ngk_in is None else int(ngk_in)
+    return _gslot_face_kernel_cached(
+        mesh, fft_grid_i, int(nk), int(bc_w), int(ns), int(ngk_c),
+        fam_norm, ngk_in=ngk_in_norm, single_face=bool(single_face),
+        force_mode=force_mode, sphere_tx=sphere_tx,
+    )
+
+
+_gslot_face_kernel.cache_clear = _gslot_face_kernel_cached.cache_clear
+_gslot_face_kernel.cache_info = _gslot_face_kernel_cached.cache_info
 
 
 @lru_cache(maxsize=None)
@@ -1466,12 +1509,14 @@ def load_parent_psi_G(
     """Read ψ(G) of the raw parents ONCE; return the G-slot store and the faces.
 
     Each band chunk is read band-sharded (the loader's one collective union
-    read, ``WfnLoader.load``), moved to G slots by one all-to-all, sampled at
-    one or more centroid families by a direct DFT (a GEMM over the local G
-    slots), and then either kept on device (``placement='device'``), copied to
-    this process's host tile (``'host'``, the streaming case), or dropped
-    (``'none'``: faces only).  Nothing is read twice and nothing goes
-    device → host → device.
+    read, ``WfnLoader.load``), sampled at one or more centroid families by
+    pruned 3D IFFT / ES-NUFFT (:class:`common.sphere_fft.SphereBoxPlan`), moved
+    to G slots by one all-to-all, and then either kept on device
+    (``placement='device'``), copied to this process's host tile (``'host'``,
+    the streaming case), or dropped (``'none'``: faces only).  Nothing is read
+    twice and nothing goes device → host → device.  ``mu_tile_bytes`` is
+    retained as a legacy keyword argument and ignored (direct-DFT centroid
+    tiling has been retired).
 
     ``extra_centroid_families`` is an optional sequence of dicts
     ``{"meta", "centroid_indices", "centroid_lattice"?, "n_spin_sample"?}``
@@ -1571,16 +1616,9 @@ def load_parent_psi_G(
             raise ValueError(
                 f"load_parent_psi_G: the centroid carrier {mu_pad} does not "
                 f"divide over the {P_} ranks the face accumulators reduce onto")
-        # Balanced tile width with inert zero-padding on the tail tile: avoids
-        # divisor-only prime-factor cliffs (e.g. mu_pad=14408=8*1801 collapsing
-        # mu_t from 877 -> 8 and causing a ~100x slowdown).
-        mu_t_max = max(1, min(mu_pad, int(mu_tile_bytes) // (16 * max(ngk_l, 1))))
-        n_t = (mu_pad + mu_t_max - 1) // mu_t_max
-        mu_t = (mu_pad + n_t - 1) // n_t
-        mu_tile_pad = n_t * mu_t
-        r_mu = np.zeros((mu_tile_pad, 3), dtype=np.int32)
+        r_mu = np.zeros((mu_pad, 3), dtype=np.int32)
         r_mu[:n_rmu] = cidx_np
-        w_mu = np.zeros((mu_tile_pad,), dtype=np.float64)
+        w_mu = np.zeros((mu_pad,), dtype=np.float64)
         w_mu[:n_rmu] = 1.0 if mu_active_mask is None else mu_active_mask
         rw_args.extend((
             device_put_process_local(r_mu, rep),
@@ -1590,7 +1628,8 @@ def load_parent_psi_G(
             b0, m_f, mu_active_mask, n_rmu, mu_pad, b1 - b0, out_X, out_Y,
             stage_X, stage_Y)
         finishes.append(finish)
-        fam_specs.append((mu_pad, int(mu_t), int(ns_s), int(ns_o), lattice))
+        fam_specs.append((mu_pad, int(ns_s), int(ns_o), lattice))
+    del mu_tile_bytes  # legacy no-op (direct-DFT centroid tiling retired)
     fam_specs = tuple(fam_specs)
 
     store = host_tile = None
@@ -1604,7 +1643,7 @@ def load_parent_psi_G(
         and keep0 == b0 and keep1 == b1 and b0 < int(loader.nbands))
     alloc_store = (placement == "device" and not single_chunk_keep)
     zero_shapes, zero_specs = [], []
-    for mu_pad, _, _, ns_o, _ in fam_specs:
+    for mu_pad, _, ns_o, _ in fam_specs:
         fshape = (nk, nb_c, ns_o, mu_pad)
         if single_face:
             zero_shapes.append(fshape)
@@ -1654,7 +1693,7 @@ def load_parent_psi_G(
 
     host_tiles = None
     coords = None
-    if placement == "host":
+    if placement == "host" and on_g_chunk is None:
         from common.collectives import _advise_hugepage
         coords = _mesh_device_coords(mesh_xy)
         host_tiles = {}
@@ -1674,11 +1713,18 @@ def load_parent_psi_G(
     import time as _time
 
     def _start_ahead(kern, args):
+        abs_args = jax.tree.map(
+            lambda a: (
+                jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=getattr(a, "sharding", None))
+                if isinstance(a, jax.Array) else a
+            ),
+            args,
+        )
         key = (kern, tuple((tuple(a.shape), str(a.dtype), getattr(a, "sharding", None))
-                           for a in jax.tree.leaves(args)))
+                           for a in jax.tree.leaves(abs_args)))
         if key in _EXECUTABLES:
             return key, None
-        return key, compile_ahead(kern, *args)
+        return key, compile_ahead(kern, *abs_args)
 
     def _finish_priced(key, fut, stage, extra=0):
         if key not in _EXECUTABLES:
@@ -1704,17 +1750,17 @@ def load_parent_psi_G(
                 def _make_finish_1x(_f=fin):
                     def _finish_centroid_family_1x(y):
                         return _f(_convert(y), None, nk)[0]
-                    return jax.jit(_finish_centroid_family_1x)
+                    return jax.jit(_finish_centroid_family_1x, donate_argnums=(0,))
                 _fin_kern = _cached_jit(
-                    'centroid_finish_1x', (fin, int(nk), _convert), _make_finish_1x)
+                    'centroid_finish_1x', (fin, int(nk), _convert, True), _make_finish_1x)
                 finish_pending.append(_start_ahead(_fin_kern, (accs[i],)))
             else:
                 def _make_finish(_f=fin):
                     def _finish_centroid_family(y, x):
                         return _f(*_convert(y, x), nk)
-                    return jax.jit(_finish_centroid_family)
+                    return jax.jit(_finish_centroid_family, donate_argnums=(0, 1))
                 _fin_kern = _cached_jit(
-                    'centroid_finish', (fin, int(nk), _convert), _make_finish)
+                    'centroid_finish', (fin, int(nk), _convert, (0, 1)), _make_finish)
                 finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
     zero_i32 = device_put_process_local_cached(np.int32(0), rep)
     pending = None
@@ -1724,19 +1770,98 @@ def load_parent_psi_G(
         nonlocal pending_host
         if pending_host is None:
             return 0.0
-        _g_prev, _shards_prev, _src_prev, _dst_prev = pending_host
+        _g_prev, _shards_prev, _src_prev, _dst_prev, _d2h_started = pending_host
         pending_host = None
         _tk0 = _time.perf_counter()
         try:
-            from common.collectives import _parallel_copy_2d
+            from common.collectives import (
+                _dynamic_slice_dim,
+                _parallel_copy_2d,
+                _pinned_burst_cap,
+                _strip_schedule,
+            )
             with timing.section("psi_G_store.gslot.keep"):
+                _strip_cap_per_dev = max(
+                    1, min(64 << 20, _pinned_burst_cap() // max(1, len(_shards_prev)))
+                )
                 for _xy, _buf in _shards_prev:
-                    _arr = np.asarray(_buf)[:, _src_prev]
-                    _parallel_copy_2d(
-                        host_tiles[_xy][:, _dst_prev],
-                        _arr,
-                        conj=bool(store_conj),
+                    _dst_view = host_tiles[_xy][:, _dst_prev]
+                    _is_cpu = (
+                        not isinstance(_buf, jax.Array)
+                        or getattr(
+                            next(iter(_buf.devices()), None), "platform", "cpu"
+                        ) == "cpu"
                     )
+                    if (
+                        _d2h_started
+                        or _is_cpu
+                        or int(getattr(_buf, "nbytes", 0)) <= _strip_cap_per_dev
+                    ):
+                        _arr = np.asarray(_buf)[:, _src_prev]
+                        _parallel_copy_2d(
+                            _dst_view,
+                            _arr,
+                            conj=bool(store_conj),
+                        )
+                    else:
+                        # Bounded D2H strip copy (<= 64 MiB / device, <= _pinned_burst_cap()
+                        # across all local devices) so chunks larger than 512 MiB never
+                        # expand PJRT's non-shrinking pinned host BFC pool.
+                        _nk_s, _wb_s, _ns_s, _ng_s = (int(v) for v in _buf.shape)
+                        _item = int(np.dtype(_buf.dtype).itemsize)
+                        _k_slice_bytes = _wb_s * _ns_s * _ng_s * _item
+                        if _nk_s > 1 and _k_slice_bytes <= _strip_cap_per_dev:
+                            _k_step = max(
+                                1, min(_nk_s, _strip_cap_per_dev // max(1, _k_slice_bytes))
+                            )
+                            for _s0, _keep_from, _d0 in _strip_schedule(_nk_s, _k_step):
+                                _sub = _dynamic_slice_dim(_buf, 0, _s0, _k_step)
+                                try:
+                                    _sub_np = np.asarray(_sub)
+                                finally:
+                                    if hasattr(_sub, "delete") and not _sub.is_deleted():
+                                        _sub.delete()
+                                _n_take = _k_step - _keep_from
+                                _parallel_copy_2d(
+                                    _dst_view[_d0:_d0 + _n_take],
+                                    _sub_np[_keep_from:, _src_prev],
+                                    conj=bool(store_conj),
+                                )
+                        else:
+                            _b_src0, _b_src1, _ = _src_prev.indices(_wb_s)
+                            _nb_sel = max(0, _b_src1 - _b_src0)
+                            _b_slice_bytes = _ns_s * _ng_s * _item
+                            _b_step = max(
+                                1, min(_nb_sel, _strip_cap_per_dev // max(1, _b_slice_bytes))
+                            ) if _nb_sel > 0 else 1
+                            for _k_i in range(_nk_s):
+                                _k_sub = (
+                                    _dynamic_slice_dim(_buf, 0, _k_i, 1)
+                                    if _nk_s > 1 else _buf
+                                )
+                                try:
+                                    for _s0, _keep_from, _d0 in _strip_schedule(_nb_sel, _b_step):
+                                        _b_sub = _dynamic_slice_dim(
+                                            _k_sub, 1, _b_src0 + _s0, _b_step
+                                        )
+                                        try:
+                                            _b_np = np.asarray(_b_sub)
+                                        finally:
+                                            if hasattr(_b_sub, "delete") and not _b_sub.is_deleted():
+                                                _b_sub.delete()
+                                        _n_take = _b_step - _keep_from
+                                        _parallel_copy_2d(
+                                            _dst_view[_k_i:_k_i + 1, _d0:_d0 + _n_take],
+                                            _b_np[:, _keep_from:],
+                                            conj=bool(store_conj),
+                                        )
+                                finally:
+                                    if (
+                                        _k_sub is not _buf
+                                        and hasattr(_k_sub, "delete")
+                                        and not _k_sub.is_deleted()
+                                    ):
+                                        _k_sub.delete()
         finally:
             if _g_prev is not None and hasattr(_g_prev, "delete") and not _g_prev.is_deleted():
                 _g_prev.delete()
@@ -1773,7 +1898,8 @@ def load_parent_psi_G(
     )
     _open_pf = getattr(loader, "open_contig_band_prefetch", None) if _is_unpatched_loader_fn else None
     if callable(_open_pf) and _n_chunks > 1:
-        _chunk_host_bytes = nk * (w // P_) * int(loader.nspinor) * ngk_in * 16
+        _n_loc_pf = max(1, len(mesh_xy.local_devices))
+        _chunk_host_bytes = _n_loc_pf * nk * (w // P_) * int(loader.nspinor) * ngk_in * 16
         if _chunk_host_bytes <= (512 << 20):
             _read_pf = _open_pf(
                 k=k_spec,
@@ -1881,15 +2007,38 @@ def load_parent_psi_G(
                                 device_put_process_local_cached(np.int32(first - keep0), rep))
                         pending = (store, *accs) if with_faces else store
                     elif placement == "host":
+                        from types import SimpleNamespace as _SNS
+                        from common.collectives import (
+                            _pinned_burst_cap,
+                            prefetch_small_shards_to_host_async,
+                        )
                         dst = slice(first - keep0, last - keep0)
                         src = slice(first - lo, last - lo)
-                        _pending_shards = []
-                        for shard in g_chunk.addressable_shards:
-                            _buf = shard.data
-                            if hasattr(_buf, "copy_to_host_async"):
-                                _buf.copy_to_host_async()
-                            _pending_shards.append((coords[id(shard.device)], _buf))
-                        pending_host = (g_chunk, _pending_shards, src, dst)
+                        _d2h_started = bool(prefetch_small_shards_to_host_async(g_chunk))
+                        if (
+                            not _d2h_started
+                            and not isinstance(g_chunk, jax.Array)
+                            and (chunk_bytes * max(1, len(g_chunk.addressable_shards)))
+                            <= _pinned_burst_cap()
+                        ):
+                            class _SizedProxy:
+                                def __init__(self, _d, _nb):
+                                    self._d = _d
+                                    self.nbytes = _nb
+
+                                def __getattr__(self, name):
+                                    return getattr(self._d, name)
+
+                            _proxy = _SNS(addressable_shards=[
+                                _SNS(device=sh.device, data=_SizedProxy(sh.data, chunk_bytes))
+                                for sh in g_chunk.addressable_shards
+                            ])
+                            _d2h_started = bool(prefetch_small_shards_to_host_async(_proxy))
+                        _pending_shards = [
+                            (coords[id(shard.device)], shard.data)
+                            for shard in g_chunk.addressable_shards
+                        ]
+                        pending_host = (g_chunk, _pending_shards, src, dst, _d2h_started)
                         g_chunk = None
                         if with_faces:
                             pending = accs
@@ -1923,16 +2072,27 @@ def load_parent_psi_G(
             if _fin_fut is not None and _fin_key not in _EXECUTABLES:
                 _EXECUTABLES[_fin_key] = _fin_fut.result()
         _convert = _gslot_faces_kernel(mesh_xy, single_face=single_face)
+        accs_mut = list(accs)
+        accs = ()
         for i, fin in enumerate(finishes):
-            # _finish_centroid_faces already calls block_until_ready on the faces.
-            _acc_vals = (accs[i],) if single_face else (accs[2 * i], accs[2 * i + 1])
+            # Donate each family's accumulator buffers on the terminal exchange
+            # and clear our references immediately to avoid a 2x face HBM spike.
+            if single_face:
+                _acc_vals = (accs_mut[i],)
+                accs_mut[i] = None
+            else:
+                _acc_vals = (accs_mut[2 * i], accs_mut[2 * i + 1])
+                accs_mut[2 * i] = None
+                accs_mut[2 * i + 1] = None
             finished_faces.append(_finish_centroid_faces(
-                fin, _acc_vals, nk, convert=_convert))
+                fin, _acc_vals, nk, convert=_convert, donate=True))
+            del _acc_vals
+        accs_mut.clear()
     faces = finished_faces[0] if centroid_indices is not None else None
     extra_faces = tuple(finished_faces[1:] if centroid_indices is not None else finished_faces)
     n_fam = len(fam_specs)
     _n_fft_fam = sum(
-        1 for mu_pad, _, _, _, lat in fam_specs
+        1 for mu_pad, _, _, lat in fam_specs
         if _should_use_fft_face_sampling(fft_grid, lat, mu_pad, ngk_in)
     )
     _mode_lbl = (
@@ -1951,6 +2111,6 @@ def load_parent_psi_G(
     return ParentPsiG(
         store, host_tile, sidx, kvecs, (keep0, keep1), faces, extra_faces,
         host_tiles=host_tiles,
-        conjugated=bool(store_conj and placement == "host"),
+        conjugated=bool(store_conj and placement == "host" and host_tiles is not None),
         global_ngk_c=int(ngk_c),
     )

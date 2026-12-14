@@ -3,6 +3,7 @@ from ffi import _services
 _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
 import math
+import sys
 import time
 import weakref
 from dataclasses import dataclass
@@ -3221,14 +3222,20 @@ def dyson_sym_sweep_1q(
             raise
         finally:
             if posted:
-                for _leaf in jax.tree.leaves(last_out):
-                    if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
-                        jax.block_until_ready(_leaf)
-                if wc_parts and isinstance(wc_parts[-1], jax.Array) and not wc_parts[-1].is_deleted():
-                    jax.block_until_ready(wc_parts[-1])
-                if dwc_parts and isinstance(dwc_parts[-1], jax.Array) and not dwc_parts[-1].is_deleted():
-                    jax.block_until_ready(dwc_parts[-1])
-                p.chunk_room(n_ext, n_ext, None)
+                _active_exc = sys.exc_info()[1]
+                try:
+                    for _leaf in jax.tree.leaves(last_out):
+                        if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
+                            jax.block_until_ready(_leaf)
+                    if wc_parts and isinstance(wc_parts[-1], jax.Array) and not wc_parts[-1].is_deleted():
+                        jax.block_until_ready(wc_parts[-1])
+                    if dwc_parts and isinstance(dwc_parts[-1], jax.Array) and not dwc_parts[-1].is_deleted():
+                        jax.block_until_ready(dwc_parts[-1])
+                except BaseException:
+                    if _active_exc is None:
+                        raise
+                finally:
+                    p.chunk_room(n_ext, n_ext, None)
     if on_q_solved is not None:
         return None
     if len(wc_parts) == 1:
@@ -3444,11 +3451,14 @@ def _run_1q_host_staged_dyson(
                             writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
                     else:
                         if (sync_last_when_no_output and q0 == nb - 1
-                                and not getattr(writer, "has_pending", bool(getattr(writer, "_pending", None)))
-                                and isinstance(W_c, jax.Array)
-                                and not isinstance(W_c, jax.core.Tracer)
-                                and not W_c.is_deleted()):
-                            jax.block_until_ready(W_c)
+                                and not getattr(writer, "has_pending", bool(getattr(writer, "_pending", None)))):
+                            if (isinstance(W_c, jax.Array)
+                                    and not isinstance(W_c, jax.core.Tracer)
+                                    and not W_c.is_deleted()):
+                                jax.block_until_ready(W_c)
+                            else:
+                                # W_c was donated/deleted by on_q_solved; drain device stream cleanly.
+                                jax.effects_barrier()
                         collectives.release_host_spill(W_c)
                     W_c = None
                 except BaseException:
@@ -3491,7 +3501,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     if n_log > n_ext:
         raise ValueError(
             f"_get_w_solve_fn({mode}): n_rmu_logical={n_log} exceeds extent {n_ext}")
-    if room is None:
+    if mode != "distributed" or room is None:
         room_key = None
     else:
         r = int(room)
@@ -3662,11 +3672,20 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         try:
             if not host_staged and eff_qc >= nb:
                 A, B = _prepare_ab(V_flat, chi_flat, pref)
-                out_arr = (
-                    p.batched(A, B, donate=True)
-                    if isinstance(p, _DlaPlan)
-                    else p.batched(A, B)
-                )
+                try:
+                    out_arr = (
+                        p.batched(A, B, donate=True)
+                        if isinstance(p, _DlaPlan)
+                        else p.batched(A, B)
+                    )
+                except BaseException:
+                    collectives.release_host_spill(A)
+                    collectives.release_host_spill(B)
+                    raise
+                if out_arr is not A:
+                    collectives.release_host_spill(A)
+                if out_arr is not B:
+                    collectives.release_host_spill(B)
                 return out_arr
             _p_accepts_donate = isinstance(p, _DlaPlan)
             if chi_spilled:
@@ -3759,9 +3778,17 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             return out_arr
         finally:
             if posted:
-                if isinstance(out_arr, jax.Array) and not isinstance(out_arr, jax.core.Tracer) and not out_arr.is_deleted():
-                    jax.block_until_ready(out_arr)
-                p.chunk_room(n_ext, n_ext, None)
+                _active_exc = sys.exc_info()[1]
+                try:
+                    if (isinstance(out_arr, jax.Array)
+                            and not isinstance(out_arr, jax.core.Tracer)
+                            and not out_arr.is_deleted()):
+                        jax.block_until_ready(out_arr)
+                except BaseException:
+                    if _active_exc is None:
+                        raise
+                finally:
+                    p.chunk_room(n_ext, n_ext, None)
 
     _w_solve_cache[cache_key] = _solve_dist
     return _solve_dist
@@ -4010,22 +4037,8 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
 
 
 def _dyson_route(dyson, n, stack, mesh_xy):
-    """``("local" | "distributed", room)``: the deck's W plan, with the local plan
-    admitted only where one rank's whole matrices fit (``lxkit.memory.admit``),
-    and the distributed plan's room per rank beside the faces (None on one rank).
-    The room goes to the solve plan, so a leg's size route (distrib_la resolve guard
-    1b, ``one_device``) cannot put the whole matrices that did not fit back on a rank.
-
-    Local stages in rounds of at most P parents (1 whole matrix/rank/round plus one
-    LU pair, beside the face-tiled V, χ and W); distributed chunks the q axis via
-    :func:`dyson_q_chunk` when stacking all Q exceeds comfortable room
-    (:func:`dyson_route_prices`), plus its provider's solve workspace outside XLA
-    (:func:`dyson_lu_workspace`). Priced from the shapes against the fixed device
-    budget; distributed LU room is also capped by the current agreed allocator
-    room. φ in the memory rule covers XLA's temporaries.
-    """
-    route, room, _ = _dyson_route_plan(dyson, n, stack, mesh_xy)
-    return route, room
+    """Compat 2-tuple view of :func:`_dyson_route_plan` for unit tests."""
+    return _dyson_route_plan(dyson, n, stack, mesh_xy)[:2]
 
 
 def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
@@ -4618,7 +4631,15 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
             out = executable(args[0], *prepared, *args[3:])
         except BaseException:
             if sum_layout == "axis":
-                jax.block_until_ready(prepared)
+                try:
+                    live_prepared = [
+                        a for a in jax.tree.leaves(prepared)
+                        if isinstance(a, jax.Array) and not a.is_deleted()
+                    ]
+                    if live_prepared:
+                        jax.block_until_ready(live_prepared)
+                except BaseException:
+                    pass
                 _release_axis_prepared()
             raise
         if sum_layout == "axis":
@@ -6289,15 +6310,14 @@ def compute_chi0_direct_fractional(
     if occ_cols.size == 0 or unocc_cols.size == 0:
         nmu_y = int(psi_nmu_in.shape[3])
         nmu_x = nmu_y if left_is_nmu else int(psi_mun_in.shape[2])
-        zshape = (kmq.shape[0], nmu_x, nmu_y) if z.size == 1 else (z.size, kmq.shape[0], nmu_x, nmu_y)
+        zshape = (int(kmq.shape[0]), nmu_x, nmu_y) if z.size == 1 else (int(z.size), int(kmq.shape[0]), nmu_x, nmu_y)
         zspec = P(None, "x", "y") if z.size == 1 else P(None, None, "x", "y")
         zsharding = NamedSharding(mesh_xy, zspec)
         local_z = tuple(int(s) for s in zsharding.shard_shape(zshape))
         if int(np.prod(local_z, dtype=np.int64)) * 16 <= (16 << 20):
             buf = np.zeros(local_z, dtype=np.complex128)
             return device_put_process_tiles(zshape, zsharding, lambda _idx: buf)
-        return jax.jit(lambda: jnp.zeros(zshape, dtype=jnp.complex128),
-                       out_shardings=zsharding)()
+        return _cached_sharded_c128_zeros_program(mesh_xy, zshape, z.size != 1)()
     occ_lo, occ_hi = int(occ_cols[0]), int(occ_cols[-1]) + 1
     unocc_lo, unocc_hi = int(unocc_cols[0]), int(unocc_cols[-1]) + 1
     bpad = nb_full - nb
@@ -6323,28 +6343,46 @@ def compute_chi0_direct_fractional(
     return values[0] if z.size == 1 else values
 
 
+@lru_cache(maxsize=16)
+def _cached_sharded_c128_zeros_program(mesh_xy: Mesh, zshape: tuple[int, ...], is_4d: bool):
+    """Cached zero-array producer for empty-occupation fractional-contour early exit."""
+    zspec = P(None, None, "x", "y") if is_4d else P(None, "x", "y")
+    zsharding = NamedSharding(mesh_xy, zspec)
+    return jax.jit(
+        lambda: jnp.zeros(zshape, dtype=jnp.complex128),
+        out_shardings=zsharding,
+    )
+
+
 def precompile_solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                        n_rmu_logical=None,
                        distrib_la_batched_route: str = "batch_reshard",
-                       pref=None, axis=None, host_staged_tier: int | None = None):
+                       pref=None, axis=None,
+                       v_slice_fn=None, on_q_solved=None,
+                       pass_v_to_callback: bool = False,
+                       host_staged_tier: int | None = None):
     """AOT lower+compile of the W-solve jit (``solve_w``'s arguments); see docs/theory/bispinor-gw.md#dyson."""
     ensure_jax_compile_cache()
     n_logical = _require_w_operand_geometry(
-        V_q, chi0_q, meta, mesh_xy, n_rmu_logical=n_rmu_logical, axis=axis)
+        chi0_q if V_q is None else V_q, chi0_q, meta, mesh_xy,
+        n_rmu_logical=n_rmu_logical, axis=axis)
     if meta is None and pref is None:
         raise ValueError("precompile_solve_w: meta=None needs pref= (χ₀'s prefactor)")
     from common import collectives
-    v_spilled = collectives.is_host_spill(V_q)
+    v_spilled = (V_q is not None) and collectives.is_host_spill(V_q)
     chi_spilled = collectives.is_host_spill(chi0_q)
-    tier = 2 if (v_spilled or chi_spilled or (host_staged_tier is not None and int(host_staged_tier) > 0)) else 0
+    will_stage = bool(v_spilled or chi_spilled or v_slice_fn is not None or on_q_solved is not None)
+    tier = 2 if (will_stage or (host_staged_tier is not None and int(host_staged_tier) > 0)) else 0
+    nq_arg = int(chi0_q.shape[0])
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,
         distrib_la_batched_route=distrib_la_batched_route,
-        pref=pref, nq=None if meta is not None else int(V_q.shape[0]),
-        stack=int(V_q.shape[0]), host_staged_tier=tier)
+        pref=pref, nq=None if meta is not None else nq_arg,
+        stack=nq_arg, host_staged_tier=tier,
+        keep_v_live=bool(pass_v_to_callback))
     # Host-staged solves run 1-q via Python loops over spills, and the DISTRIBUTED
     # plan is a plain function around chunked jits + one FFI call, not a single jit.
-    if v_spilled or chi_spilled or not hasattr(solve_fn, "lower"):
+    if will_stage or not hasattr(solve_fn, "lower"):
         return
     solve_fn.lower(V_q, chi0_q, pref).compile()

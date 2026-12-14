@@ -34,6 +34,7 @@ full-zone literal G=0.  The V_q output sharding ``P(None, 'x', 'y')`` matches.
 from __future__ import annotations
 
 from functools import lru_cache, partial
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -1461,10 +1462,20 @@ def _zero_imag_inplace_parallel(buf: np.ndarray) -> None:
         list(pool.map(_zero_chunk, slices))
 
 
+def _max_nan_prop(cur: float, val: float) -> float:
+    """NaN-propagating scalar max (never swallows NaN like Python ``max`` or ``>``)."""
+    if math.isnan(cur):
+        return cur
+    if math.isnan(val) or val > cur:
+        return val
+    return cur
+
+
 def _scan_max_abs_and_2imag_parallel(
     buf: np.ndarray, *, want_imag: bool = False,
 ) -> tuple[float, float]:
     """Return ``(max|buf|, max(2*|Im(buf)|))`` with multi-threaded chunking on large slabs."""
+    buf = np.asarray(buf)
     if not buf.size:
         return 0.0, 0.0
     from concurrent.futures import ThreadPoolExecutor
@@ -1489,7 +1500,12 @@ def _scan_max_abs_and_2imag_parallel(
     slices = [view[r0:min(n_rows, r0 + step)] for r0 in range(0, n_rows, step)]
     with ThreadPoolExecutor(max_workers=len(slices)) as pool:
         parts = list(pool.map(_scan_chunk, slices))
-    return max(p[0] for p in parts), max(p[1] for p in parts)
+    s_max = 0.0
+    d_max = 0.0
+    for s_p, d_p in parts:
+        s_max = _max_nan_prop(s_max, s_p)
+        d_max = _max_nan_prop(d_max, d_p)
+    return s_max, d_max
 
 
 def _measure_covariance_host_spill(
@@ -1532,8 +1548,7 @@ def _measure_covariance_host_spill(
                 for buf in slot.values():
                     if buf.size:
                         v_max, _ = _scan_max_abs_and_2imag_parallel(buf, want_imag=False)
-                        if v_max > local_scale:
-                            local_scale = v_max
+                        local_scale = _max_nan_prop(local_scale, v_max)
                 del slot
         elif isinstance(V_host, QHostSpill):
             for q in range(nq_v):
@@ -1543,8 +1558,7 @@ def _measure_covariance_host_spill(
                 for buf in slot.values():
                     if buf.size:
                         v_max, _ = _scan_max_abs_and_2imag_parallel(buf, want_imag=False)
-                        if v_max > local_scale:
-                            local_scale = v_max
+                        local_scale = _max_nan_prop(local_scale, v_max)
         else:
             for q in range(nq_v):
                 v_q = slice_host_spill(V_host, q, q + 1)
@@ -1553,8 +1567,7 @@ def _measure_covariance_host_spill(
                         arr_np = np.asarray(sh.data)
                         if arr_np.size:
                             v_max, _ = _scan_max_abs_and_2imag_parallel(arr_np, want_imag=False)
-                            if v_max > local_scale:
-                                local_scale = v_max
+                            local_scale = _max_nan_prop(local_scale, v_max)
                 finally:
                     if isinstance(v_q, jax.Array) and not v_q.is_deleted():
                         v_q.delete()
@@ -1585,10 +1598,12 @@ def _measure_covariance_host_spill(
             del v_p
         n_avail += int(rep_p["n_ops_available"])
         n_sampled += int(rep_p["n_ops_sampled"])
-        if int(rep_p["n_ops_sampled"]) > 0 and float(rep_p["max_abs"]) > worst_abs:
-            worst_abs = float(rep_p["max_abs"])
-            worst_parent = p_i
-            worst_sym = int(rep_p["worst_sym"])
+        if int(rep_p["n_ops_sampled"]) > 0:
+            rep_abs = float(rep_p["max_abs"])
+            if (not math.isnan(worst_abs)) and (math.isnan(rep_abs) or rep_abs > worst_abs):
+                worst_abs = rep_abs
+                worst_parent = p_i
+                worst_sym = int(rep_p["worst_sym"])
     if n_avail == 0:
         return {
             "max_rel": float("nan"), "max_abs": float("nan"),
@@ -1597,7 +1612,11 @@ def _measure_covariance_host_spill(
             "n_parents": int(keep.size),
         }
     return {
-        "max_rel": (worst_abs / global_scale) if global_scale > 0.0 else worst_abs,
+        "max_rel": (
+            (worst_abs / global_scale)
+            if (math.isnan(global_scale) or global_scale > 0.0)
+            else worst_abs
+        ),
         "max_abs": worst_abs,
         "scale": global_scale,
         "worst_parent": int(worst_parent),
@@ -1609,10 +1628,10 @@ def _measure_covariance_host_spill(
 
 
 def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
-    """Exact bit-identical host fixed-q TRS projector on a ``QHostSpill`` or ``QDiskSpill`` (0 B GPU)."""
+    """Exact bit-identical host fixed-q TRS projector on ``QHostSpill``, ``QDiskSpill``, or ``HostSpill`` (0 B GPU)."""
     if not policy.trs_measured:
         return V_host, None
-    from common.collectives import QHostSpill, all_gather_processes, is_disk_spill
+    from common.collectives import HostSpill, QHostSpill, all_gather_processes, is_disk_spill
     from symmetry_maps import self_negative_q_mask
 
     fixed = np.asarray(self_negative_q_mask(q_full_idx, kgrid=policy.kgrid), dtype=bool)
@@ -1625,6 +1644,14 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
         )
     if not np.any(fixed):
         return V_host, None
+
+    def _host_spill_q_slice(dev, buf):
+        shd = getattr(V_host, "sharding", None)
+        if shd is not None and hasattr(shd, "addressable_devices_indices_map"):
+            idx_map = shd.addressable_devices_indices_map(V_host.shape)
+            if dev in idx_map:
+                return idx_map[dev][0]
+        return slice(0, int(buf.shape[0]))
 
     disk_backed = is_disk_spill(V_host)
     gpu_stats = _valid_vq_gpu_stats(V_host)
@@ -1677,13 +1704,40 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
                     gpu_stats["max_abs_raw"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
                 else:
                     invalidate_stats = True
+        elif isinstance(V_host, HostSpill):
+            for sh_i, (dev, buf) in enumerate(list(V_host.shards)):
+                if buf is None or not buf.size or not np.iscomplexobj(buf):
+                    continue
+                local_fixed = fixed[_host_spill_q_slice(dev, buf)]
+                if not np.any(local_fixed):
+                    continue
+                if (not isinstance(buf, np.ndarray)) or (not buf.flags.writeable):
+                    buf = np.array(buf, copy=True, order="C")
+                    V_host.shards[sh_i] = (dev, buf)
+                for loc_q in np.flatnonzero(local_fixed):
+                    _zero_imag_inplace_parallel(buf[int(loc_q)])
+            for q_i in fixed_qs:
+                gpu_stats["max_2abs_imag"][q_i] = 0.0
+                if gpu_stats["n_bad"][q_i] == 0.0:
+                    gpu_stats["max_abs_fin"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
+                    gpu_stats["max_abs_raw"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
+                else:
+                    invalidate_stats = True
         else:
             raise TypeError(
-                f"_project_fixed_q_host_spill expects QHostSpill or QDiskSpill; got {type(V_host).__name__}"
+                f"_project_fixed_q_host_spill expects QHostSpill, QDiskSpill, or HostSpill; "
+                f"got {type(V_host).__name__}"
             )
         if invalidate_stats:
-            V_host._vq_gpu_stats = None
-        removed = (global_dev / global_scale) if global_scale > 0.0 else global_dev
+            try:
+                V_host._vq_gpu_stats = None
+            except AttributeError:
+                pass
+        removed = (
+            (global_dev / global_scale)
+            if (math.isnan(global_scale) or global_scale > 0.0)
+            else global_dev
+        )
         return V_host, removed
 
     local_dev = 0.0
@@ -1700,11 +1754,9 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
                 if buf.size:
                     want_im = bool(is_fixed and np.iscomplexobj(buf))
                     s_val, d_val = _scan_max_abs_and_2imag_parallel(buf, want_imag=want_im)
-                    if s_val > local_scale:
-                        local_scale = s_val
+                    local_scale = _max_nan_prop(local_scale, s_val)
                     if want_im:
-                        if d_val > local_dev:
-                            local_dev = d_val
+                        local_dev = _max_nan_prop(local_dev, d_val)
                         if not buf.flags.writeable:
                             buf = np.array(buf, copy=True, order="C")
                             slot[dev] = buf
@@ -1724,18 +1776,37 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
                 if buf.size:
                     want_im = bool(is_fixed and np.iscomplexobj(buf))
                     s_val, d_val = _scan_max_abs_and_2imag_parallel(buf, want_imag=want_im)
-                    if s_val > local_scale:
-                        local_scale = s_val
+                    local_scale = _max_nan_prop(local_scale, s_val)
                     if want_im:
-                        if d_val > local_dev:
-                            local_dev = d_val
+                        local_dev = _max_nan_prop(local_dev, d_val)
                         if not buf.flags.writeable:
                             buf = np.array(buf, copy=True, order="C")
                             slot[dev] = buf
                         _zero_imag_inplace_parallel(buf)
+    elif isinstance(V_host, HostSpill):
+        for sh_i, (dev, buf) in enumerate(list(V_host.shards)):
+            if buf is None or not buf.size:
+                continue
+            buf_np = np.asarray(buf)
+            s_val, _ = _scan_max_abs_and_2imag_parallel(buf_np, want_imag=False)
+            local_scale = _max_nan_prop(local_scale, s_val)
+            if not np.iscomplexobj(buf_np):
+                continue
+            local_fixed = fixed[_host_spill_q_slice(dev, buf_np)]
+            if not np.any(local_fixed):
+                continue
+            if (not isinstance(buf, np.ndarray)) or (not buf.flags.writeable):
+                buf_np = np.array(buf_np, copy=True, order="C")
+                V_host.shards[sh_i] = (dev, buf_np)
+            for loc_q in np.flatnonzero(local_fixed):
+                row = buf_np[int(loc_q)]
+                _, d_val = _scan_max_abs_and_2imag_parallel(row, want_imag=True)
+                local_dev = _max_nan_prop(local_dev, d_val)
+                _zero_imag_inplace_parallel(row)
     else:
         raise TypeError(
-            f"_project_fixed_q_host_spill expects QHostSpill or QDiskSpill; got {type(V_host).__name__}"
+            f"_project_fixed_q_host_spill expects QHostSpill, QDiskSpill, or HostSpill; "
+            f"got {type(V_host).__name__}"
         )
     gathered = np.asarray(
         all_gather_processes(np.asarray([local_dev, local_scale], dtype=np.float64)),
@@ -1743,7 +1814,11 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
     )
     global_dev = float(np.max(gathered[:, 0]))
     global_scale = float(np.max(gathered[:, 1]))
-    removed = (global_dev / global_scale) if global_scale > 0.0 else global_dev
+    removed = (
+        (global_dev / global_scale)
+        if (math.isnan(global_scale) or global_scale > 0.0)
+        else global_dev
+    )
     return V_host, removed
 
 

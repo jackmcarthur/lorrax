@@ -210,8 +210,12 @@ def _local_stack_eigh(op: str, A, *, nbatch: int, py: int):
         w, z = _normal_svd(A, checked_local_eigh)
     elif op == "checked_eigh":
         w, z = checked_local_eigh(A)
-    else:
+    elif op == "eigh":
         w, z = native_eigh(A)
+    else:
+        raise ValueError(
+            f"_local_stack_eigh: unsupported op {op!r}; expected "
+            "eigh|checked_eigh|normal_eigh")
     vec_fin = jnp.all(jnp.isfinite(z), axis=(-2, -1))
     w = jnp.where(vec_fin[..., None], w, jnp.nan)
     return (jnp.where(real[:, None], w, jnp.zeros((), w.dtype)),
@@ -612,6 +616,9 @@ def reshard_program(op: str, mesh: Mesh, signature, rcond=None):
     return fn
 
 
+_ROUNDS_OPS = frozenset({"eigh", "checked_eigh", "normal_eigh", "solve_lu"})
+
+
 def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = False):
     """Route (c) on a face stack in ``rounds`` slices of ``m = ceil(B/rounds)`` matrices.
 
@@ -625,6 +632,14 @@ def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = 
     ``shard_map`` so peak whole-matrix HBM stays at 1 matrix per rank (matching
     ``analytic_op_bytes``).  ``shifted=True`` stays on the non-pipelined path.
     """
+    if op not in _ROUNDS_OPS:
+        raise ValueError(
+            f"reshard_rounds_call: unsupported op {op!r}; expected one of "
+            f"{sorted(_ROUNDS_OPS)} (use batch_reshard_call for cholesky/polar)")
+    if shifted and op == "solve_lu":
+        raise ValueError("reshard_rounds_call: shifted=True is supported only for eigh ops")
+    if not ops:
+        raise ValueError(f"reshard_rounds_call {op}: expected at least one operand")
     nb = int(ops[0].shape[0])
     rounds = max(1, min(int(rounds), nb))
     m0 = -(-nb // rounds)
@@ -702,7 +717,7 @@ def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = 
                         return jax.lax.dynamic_update_slice_in_dim(out_all, x_sl, start, axis=0)
 
                     out_all = jnp.zeros_like(b_loc)
-                else:
+                elif op in ("eigh", "checked_eigh", "normal_eigh"):
                     (a_loc,) = local_ops
 
                     def _fetch(start):
@@ -723,6 +738,10 @@ def reshard_rounds_call(op: str, mesh: Mesh, *ops, rounds: int, shifted: bool = 
                         )
 
                     out_all = (jnp.zeros((nb, n), real_dt), jnp.zeros_like(a_loc))
+                else:
+                    raise ValueError(
+                        f"reshard_rounds_call: unsupported op {op!r}; expected one of "
+                        f"{sorted(_ROUNDS_OPS)}")
 
                 if local_share0 < 2 or n_rounds < 2:
                     scan_starts = np.asarray(starts, np.int32)

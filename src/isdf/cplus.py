@@ -42,8 +42,62 @@ def _default_local_eigh(a):
     return w.reshape(batch + (n,)), v.reshape(batch + (n, n))
 
 
+def _pad_eigenmode_exclude(lam, V, *, pad_mask=None, n_logical: int | None = None,
+                           exclude=None):
+    """Identify the eigenmode mask ``exclude`` matching padded centroid slots.
+
+    Returns a boolean array of shape ``lam.shape`` (``True`` on non-physical pad
+    modes), or ``None`` when no pad modes exist.  Uses eigenvector pad-subspace
+    weight ``w_pad[..., j] = sum_{i in pad} |V[..., i, j]|^2`` so physical
+    near-null modes (including tiny negative roundoff eigenvalues) are NEVER
+    confused with deflated zero pad modes, and interleaved ``PackedCentroidBasis``
+    pads are handled identically to suffix pads across GPU, ``QHostSpill``, and
+    ``QDiskSpill``.
+    """
+    n = int(lam.shape[-1])
+    if exclude is not None:
+        return jnp.broadcast_to(jnp.asarray(exclude, dtype=bool), lam.shape)
+    pad_m = None
+    if pad_mask is not None:
+        if not isinstance(pad_mask, jax.core.Tracer):
+            pm_np = np.asarray(pad_mask, dtype=bool)
+            if pm_np.ndim != 1 or int(pm_np.shape[0]) != n:
+                raise ValueError(
+                    f"cplus.factor_from_eigh: pad_mask has shape {pm_np.shape}, want ({n},)"
+                )
+            if not bool(pm_np.any()):
+                return None
+            pad_m = jnp.asarray(pm_np, dtype=bool)
+        else:
+            pad_m = jnp.asarray(pad_mask, dtype=bool)
+            if pad_m.ndim != 1 or int(pad_m.shape[0]) != n:
+                raise ValueError(
+                    f"cplus.factor_from_eigh: pad_mask has shape {pad_m.shape}, want ({n},)"
+                )
+    elif n_logical is not None:
+        n_log_i = int(n_logical)
+        if n_log_i < 0 or n_log_i > n:
+            raise ValueError(
+                f"cplus.factor_from_eigh: n_logical={n_log_i} outside [0, {n}]"
+            )
+        if n_log_i >= n:
+            return None
+        pad_m = jnp.arange(n) >= n_log_i
+    else:
+        return None
+    w_pad = jnp.sum(
+        jnp.where(pad_m[:, None], jnp.abs(V) ** 2, 0.0),
+        axis=-2,
+    )
+    n_pad = jnp.sum(pad_m.astype(jnp.int32))
+    order = jnp.argsort(-w_pad, axis=-1)
+    rank_pos = jnp.argsort(order, axis=-1)
+    return rank_pos < n_pad
+
+
 def factor(C_log, *, rcond: float, rank_log: bool, n_log: int,
-           where: str = "zeta rank_truncate", eigh=_default_local_eigh):
+           where: str = "zeta rank_truncate", eigh=_default_local_eigh,
+           pad_mask=None):
     """``(B, figures)``: B with B Bᴴ = C⁺ for a logical C_q stack, and the
     cut's per-q figures, which the caller hands to :func:`report` on the host
     after the program; see the module docstring.  ``where`` names the
@@ -57,23 +111,41 @@ def factor(C_log, *, rcond: float, rank_log: bool, n_log: int,
     # DROPS eigenvalues < zeta_rcond·λ_max (the near-null
     # directions) → a conditioned, mesh-invariant ζ = C⁺Z.
     lam, V = eigh(C_log)             # Hermitian-PSD (the face's deflated pads come first)
-    return factor_from_eigh(lam, V, rcond=rcond, rank_log=rank_log, where=where)
+    return factor_from_eigh(
+        lam, V, rcond=rcond, rank_log=rank_log, where=where,
+        pad_mask=pad_mask, n_logical=(None if pad_mask is not None else n_log),
+    )
 
 
 def factor_from_eigh(lam, V, *, rcond: float, rank_log: bool,
-                     where: str = "zeta rank_truncate"):
+                     where: str = "zeta rank_truncate",
+                     pad_mask=None, n_logical: int | None = None,
+                     exclude=None):
     """The cut of :func:`factor` on eigenpairs already solved: ``(B, figures)``.
 
     ``lam`` ``(nq, n)`` ascending and ``V`` ``(nq, n, n)`` (eigenvectors as
     columns), e.g. from ``distrib_la``'s face eigensolve, where ``V`` sits at
     ``P(None,'x','y')``: ``B = V·diag(λ^(−1/2))`` over the kept modes is a
     column scaling, so ``B`` keeps ``V``'s layout and no rank holds an
-    ``n × n`` whole.  Exact-zero eigenvalues (zero pad rows) fall below any
-    cut.
+    ``n × n`` whole.  When ``pad_mask``, ``n_logical < n``, or ``exclude`` is
+    supplied, non-physical pad modes are excluded from the cut, multiplet
+    closure, certification, and rank-log statistics so padded carriers match
+    the unpadded physical Gram identically across GPU, ``QHostSpill``, and
+    ``QDiskSpill``.
     """
     from isdf.core import _certify_the_cut, _close_the_cut
-    lam_max = jnp.max(lam, axis=-1, keepdims=True)   # (nqb,1) largest λ per q
-    keep = lam > (rcond * lam_max)       # near-null cut
+    excl = _pad_eigenmode_exclude(
+        lam, V, pad_mask=pad_mask, n_logical=n_logical, exclude=exclude,
+    )
+    if excl is not None:
+        phys = ~excl
+        lam_max = jnp.max(jnp.where(phys, lam, -jnp.inf), axis=-1, keepdims=True)
+        lam_max = jnp.where(jnp.isfinite(lam_max), lam_max, 0.0)
+        keep = phys & (lam > (rcond * lam_max))       # near-null cut on physical modes only
+    else:
+        phys = None
+        lam_max = jnp.max(lam, axis=-1, keepdims=True)   # (nqb,1) largest λ per q
+        keep = lam > (rcond * lam_max)       # near-null cut
     # …and the near-null cut is not allowed to stop mid-multiplet.  THIS
     # IS THE SEAM the 6×6×6 saga's §6 conjectured about
     # (tests/known_failures/2026-08-10-ibz-cascade-vs-full-bz-sigma-\
@@ -87,7 +159,7 @@ def factor_from_eigh(lam, V, *, rcond: float, rank_log: bool,
     # That deck turned out to be covariant by luck — 0 of 16 q-stars
     # carried a non-constant n_keep, MEASURED after the fact, enforced by
     # nothing.  This is the enforcement.
-    keep, figures = _close_the_cut(lam, keep, where=where)
+    keep, figures = _close_the_cut(lam, keep, where=where, exclude=excl)
     # …and a cut that lands in a gap can still be a cut nobody has
     # certified.  THE GATE: when the criterion BINDS, the achieved
     # amplification must not exceed the ceiling any measurement supports
@@ -96,7 +168,8 @@ def factor_from_eigh(lam, V, *, rcond: float, rank_log: bool,
     # 2026-08-22 the ``rank_log`` block below announced exactly these
     # numbers and gated on neither.
     figures.update(_certify_the_cut(
-        lam, keep, kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM))
+        lam, keep, kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM,
+        exclude=excl))
     # B = V·diag(1/√λ_kept) ⇒ B Bᴴ = Σ_{keep} vᵢvᵢᴴ/λᵢ = C⁺.
     # Double-``where`` keeps rsqrt off the dropped (tiny/≤0) modes.
     inv_sqrt = jnp.where(
@@ -132,13 +205,28 @@ def factor_from_eigh(lam, V, *, rcond: float, rank_log: bool,
         lam_keep_min = jnp.min(
             jnp.where(keep, lam, jnp.inf), axis=-1)
         n_keep = jnp.sum(keep, axis=-1)
-        lam_drop_hi = jnp.max(
-            jnp.where(keep, -jnp.inf, lam), axis=-1)
-        n_loose = jnp.sum(lam > (rcond * 1e-4 * lam_max), axis=-1)
+        if excl is not None:
+            lam_drop_hi = jnp.max(
+                jnp.where(phys & (~keep), lam, -jnp.inf), axis=-1)
+            lam_min_phys = jnp.min(
+                jnp.where(phys, lam, jnp.inf), axis=-1)
+            n_loose = jnp.sum(
+                phys & (lam > (rcond * 1e-4 * lam_max)), axis=-1)
+        else:
+            lam_drop_hi = jnp.max(
+                jnp.where(keep, -jnp.inf, lam), axis=-1)
+            lam_min_phys = jnp.min(lam, axis=-1)
+            n_loose = jnp.sum(lam > (rcond * 1e-4 * lam_max), axis=-1)
         margin = (n_loose - n_keep) / jnp.maximum(n_keep, 1)
         figures["rank"] = (n_keep, lam_max[..., 0], lam_keep_min, lam_max[..., 0] / lam_keep_min,
-                           lam_drop_hi, jnp.min(lam, axis=-1), margin)
+                           lam_drop_hi, lam_min_phys, margin)
     B = V * inv_sqrt[..., None, :].astype(V.dtype)
+    if pad_mask is not None:
+        row_live = ~jnp.asarray(pad_mask, dtype=bool)
+        B = jnp.where(row_live[:, None], B, jnp.zeros((), dtype=B.dtype))
+    elif n_logical is not None and int(n_logical) < int(V.shape[-2]):
+        row_live = jnp.arange(int(V.shape[-2])) < int(n_logical)
+        B = jnp.where(row_live[:, None], B, jnp.zeros((), dtype=B.dtype))
     figures["finite"] = (
         jnp.all(jnp.isfinite(lam), axis=-1)
         & jnp.all(jnp.isfinite(V), axis=(-2, -1))

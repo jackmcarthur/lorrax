@@ -1562,17 +1562,23 @@ class _InvalidStaticSubtileSource:
                                 _tmp.delete()
             return dest
 
+        def _qhost_slot(sp, q_i: int):
+            slot = sp.q_shards[q_i]
+            if slot is None:
+                raise RuntimeError(
+                    f"_InvalidStaticSubtileSource: q={q_i} slot was already released"
+                )
+            return slot
+
         is_ram_qhost = (
             isinstance(self.omega_q, _coll.QHostSpill)
             and isinstance(self.b_q, _coll.QHostSpill)
             and (self.valid_mask_q is None or isinstance(self.valid_mask_q, _coll.QHostSpill))
         )
         if is_ram_qhost:
-            om_slot = self.omega_q.q_shards[q_src]
-            b_slot = self.b_q.q_shards[q_src]
-            val_slot = None if self.valid_mask_q is None else self.valid_mask_q.q_shards[q_src]
-            if om_slot is None or b_slot is None or (self.valid_mask_q is not None and val_slot is None):
-                raise RuntimeError(f"_InvalidStaticSubtileSource: q={q_src} slot was already released")
+            om_slot = _qhost_slot(self.omega_q, q_src)
+            b_slot = _qhost_slot(self.b_q, q_src)
+            val_slot = None if self.valid_mask_q is None else _qhost_slot(self.valid_mask_q, q_src)
             local_devices = _coll._ordered_local_devices(sharding_3d, list(b_slot.keys()))
             # 2-strip double-buffered H2D: cap each strip via _double_buf_strip_cap()
             # (respecting both _H2D_CHUNK_BYTES and PINNED_BURST_FLUSH_BYTES) and
@@ -1666,6 +1672,102 @@ class _InvalidStaticSubtileSource:
                 if isinstance(w_st, jax.Array) and not w_st.is_deleted():
                     w_st.delete()
                 del cur, nxt, w_st
+            return dest
+
+        is_disk_qspill = (
+            _coll.is_q_spill(self.omega_q)
+            and _coll.is_q_spill(self.b_q)
+            and (self.valid_mask_q is None or _coll.is_q_spill(self.valid_mask_q))
+            and (
+                _coll.is_disk_spill(self.omega_q)
+                or _coll.is_disk_spill(self.b_q)
+                or (self.valid_mask_q is not None and _coll.is_disk_spill(self.valid_mask_q))
+            )
+        )
+        if is_disk_qspill:
+            disk_spills = [
+                sp for sp in (self.omega_q, self.b_q, self.valid_mask_q)
+                if sp is not None and _coll.is_disk_spill(sp)
+            ]
+            ref_disk = disk_spills[0]
+            local_devices = _coll._ordered_local_devices(sharding_3d, list(ref_disk.local_devices))
+            local_cols_tot = int(ref_disk.local_shape[2])
+            max_stage = min(int(sp.max_stage_bytes) for sp in disk_spills)
+            strip_cap = max(
+                1, min(_coll._double_buf_strip_cap(max_stage), int(_INVALID_STATIC_STRIP_CAP_BYTES)),
+            )
+            elem_bytes = 25
+            row_bytes_full = max(1, local_cols_tot * elem_bytes)
+            strip_rows = max(1, min(int(sm), strip_cap // row_bytes_full))
+            row_bytes_sub = max(1, int(sn) * elem_bytes)
+            strip_cols = (
+                int(sn) if row_bytes_sub <= strip_cap
+                else max(1, min(int(sn), strip_cap // elem_bytes))
+            )
+            for sp in disk_spills:
+                sp.flush(agree=True)
+            om_item = int(np.dtype(self.omega_q.dtype).itemsize)
+            b_item = int(np.dtype(self.b_q.dtype).itemsize)
+            val_item = (
+                int(np.dtype(self.valid_mask_q.dtype).itemsize)
+                if self.valid_mask_q is not None else 1
+            )
+
+            def _read_qspill_row_strip(sp, item_b: int, r_abs: int, h_rows: int):
+                if _coll.is_disk_spill(sp):
+                    tok = sp.submit_read_strip(
+                        q_src, int(r_abs) * local_cols_tot * item_b, (1, h_rows, local_cols_tot),
+                    )
+                    return sp.finish_read_strip(tok, agree=False, raise_err=False)
+                # Mixed RAM QHostSpill alongside QDiskSpill: slice bounded 1-q host shard map.
+                slot = _qhost_slot(sp, q_src)
+                return {d: slot[d][:, r_abs : r_abs + h_rows, :] for d in local_devices}
+
+            for r_rel in range(0, int(sm), strip_rows):
+                h = min(strip_rows, int(sm) - r_rel)
+                r_abs = int(rs) + r_rel
+                om_map = _read_qspill_row_strip(self.omega_q, om_item, r_abs, h)
+                b_map = _read_qspill_row_strip(self.b_q, b_item, r_abs, h)
+                val_map = (
+                    None if self.valid_mask_q is None
+                    else _read_qspill_row_strip(self.valid_mask_q, val_item, r_abs, h)
+                )
+                for sp in disk_spills:
+                    sp.check_errors(agree=True, stage="invalid_static.q_disk_strip")
+                for c_rel in range(0, int(sn), strip_cols):
+                    w = min(strip_cols, int(sn) - c_rel)
+                    c0, c1 = int(cs) + c_rel, int(cs) + c_rel + w
+                    strip_shape = (1, px * h, py * w)
+                    om_p = [(d, np.ascontiguousarray(om_map[d][:, :, c0:c1])) for d in local_devices]
+                    b_p = [(d, np.ascontiguousarray(b_map[d][:, :, c0:c1])) for d in local_devices]
+                    val_p = (
+                        None if val_map is None
+                        else [(d, np.ascontiguousarray(val_map[d][:, :, c0:c1])) for d in local_devices]
+                    )
+                    om_s = b_s = val_s = w_st = None
+                    try:
+                        om_s = _coll.put_local_device_shards(strip_shape, sharding_3d, om_p)
+                        b_s = _coll.put_local_device_shards(strip_shape, sharding_3d, b_p)
+                        if val_p is not None:
+                            val_s = _coll.put_local_device_shards(strip_shape, sharding_3d, val_p)
+                        else:
+                            val_s = jnp.ones_like(om_s, dtype=bool)
+                        w_st = _ppm_1q_reconstruct_invalid_static(om_s, b_s, val_s, fb_dev)
+                        for _tmp in (om_s, b_s, val_s):
+                            if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                                _tmp.delete()
+                        om_s = b_s = val_s = None
+                        r_dev = _coll.device_put_process_local_cached(np.int32(r_rel), rep0)
+                        c_dev = _coll.device_put_process_local_cached(np.int32(c_rel), rep0)
+                        dest = upd_fn(dest, w_st, q_dev, r_dev, c_dev)
+                        if isinstance(w_st, jax.Array) and not w_st.is_deleted():
+                            w_st.delete()
+                        w_st = None
+                        jax.block_until_ready(dest)
+                    finally:
+                        for _tmp in (om_s, b_s, val_s, w_st):
+                            if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                                _tmp.delete()
             return dest
 
         # Legacy HostSpill fallback: slice 1-q then crop to [rs:rs+sm, cs:cs+sn].
@@ -2992,6 +3094,8 @@ def compute_sigma_c_ppm_omega_grid(
                         and getattr(ppm.B_odd_q, "sharding", None) == _out_sharding)
                 )
             )
+            _owned_live_spills: list = []
+
             def _resolve_live_pole_dst(src, dt, tag: str):
                 can_reuse = (
                     consume_ppm
@@ -3002,68 +3106,96 @@ def compute_sigma_c_ppm_omega_grid(
                 if can_reuse:
                     return src
                 if _coll.is_disk_spill(src):
-                    return _coll.allocate_q_disk_spill(src.shape, dt, _out_sharding, tag=tag)
-                return _coll.allocate_q_host_spill(src.shape, dt, _out_sharding)
-
-            om_out_host = _resolve_live_pole_dst(ppm.Omega_q, np.float64, "ppm_om_live")
-            b_out_host = _resolve_live_pole_dst(ppm.B_q, np.complex128, "ppm_b_live")
-            d_out_host = (
-                None if not has_odd
-                else _resolve_live_pole_dst(ppm.B_odd_q, np.complex128, "ppm_bodd_live")
-            )
-            with timing.section("sigma.mask_live_poles"):
-                if _cpu_mask_qhost:
-                    _mask_live_poles_qhost_spills(
-                        ppm.Omega_q,
-                        ppm.B_q,
-                        ppm.B_odd_q if has_odd else None,
-                        ppm.valid_mask_q if has_valid_mask else None,
-                        om_out_host,
-                        b_out_host,
-                        d_out_host,
-                        keep_invalid=bool(keep_invalid),
-                        consume_ppm=bool(consume_ppm),
-                    )
+                    dst = _coll.allocate_q_disk_spill(src.shape, dt, _out_sharding, tag=tag)
                 else:
-                    rep0 = NamedSharding(mesh_xy, P())
-                    keep_inv_dev = _coll.device_put_process_local(np.bool_(keep_invalid), rep0)
-                    for q in range(nq_h):
-                        om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
-                        b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
-                        val_q = (
-                            _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
-                            if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
-                        )
-                        if b_q.sharding != _out_sharding:
-                            b_q = _coll.device_put_process_local(b_q, _out_sharding)
-                        if val_q.sharding != _out_sharding:
-                            val_q = _coll.device_put_process_local(val_q, _out_sharding)
-                        if consume_ppm and has_valid_mask and _coll.is_q_spill(ppm.valid_mask_q):
-                            _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
-                        om_m, b_m, live_q = _ppm_1q_mask_live_fields(om_q, b_q, val_q, keep_inv_dev)
-                        if isinstance(val_q, jax.Array) and not val_q.is_deleted():
-                            val_q.delete()
-                        _coll.write_q_host_slice(om_out_host, q, om_m, delete=True)
-                        _coll.write_q_host_slice(b_out_host, q, b_m, delete=True)
-                        if has_odd:
-                            d_q = _coll.slice_host_spill(ppm.B_odd_q, q, q + 1)
-                            if d_q.sharding != _out_sharding:
-                                d_q = _coll.device_put_process_local(d_q, _out_sharding)
-                            d_m = _ppm_1q_mask_odd_field(d_q, live_q)
-                            _coll.write_q_host_slice(d_out_host, q, d_m, delete=True)
-                        if isinstance(live_q, jax.Array) and not live_q.is_deleted():
-                            live_q.delete()
-                    for _dst in (om_out_host, b_out_host, d_out_host):
-                        if _dst is not None and _coll.is_disk_spill(_dst):
-                            _dst.flush(agree=True)
+                    dst = _coll.allocate_q_host_spill(src.shape, dt, _out_sharding)
+                _owned_live_spills.append(dst)
+                return dst
 
-            poles = MemoryPoleSource(
-                om_out_host, b_out_host, d_out_host,
-                consume=consume_ppm, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy,
-                q_wedge=ppm.q_wedge, already_packed=already_packed,
-                active_mask=(mu_basis.active_mask if already_packed else None),
-                provenance=provenance_dict, host_staged=True,
-            )
+            om_out_host = b_out_host = d_out_host = None
+            try:
+                om_out_host = _resolve_live_pole_dst(ppm.Omega_q, np.float64, "ppm_om_live")
+                b_out_host = _resolve_live_pole_dst(ppm.B_q, np.complex128, "ppm_b_live")
+                d_out_host = (
+                    None if not has_odd
+                    else _resolve_live_pole_dst(ppm.B_odd_q, np.complex128, "ppm_bodd_live")
+                )
+                with timing.section("sigma.mask_live_poles"):
+                    if _cpu_mask_qhost:
+                        _mask_live_poles_qhost_spills(
+                            ppm.Omega_q,
+                            ppm.B_q,
+                            ppm.B_odd_q if has_odd else None,
+                            ppm.valid_mask_q if has_valid_mask else None,
+                            om_out_host,
+                            b_out_host,
+                            d_out_host,
+                            keep_invalid=bool(keep_invalid),
+                            consume_ppm=bool(consume_ppm),
+                        )
+                    else:
+                        rep0 = NamedSharding(mesh_xy, P())
+                        keep_inv_dev = _coll.device_put_process_local(np.bool_(keep_invalid), rep0)
+                        for q in range(nq_h):
+                            om_q = b_q = val_q = om_m = b_m = live_q = d_q = d_m = None
+                            try:
+                                om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
+                                b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
+                                val_q = (
+                                    _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
+                                    if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
+                                )
+                                if b_q.sharding != _out_sharding:
+                                    b_q = _coll.device_put_process_local(b_q, _out_sharding)
+                                if val_q.sharding != _out_sharding:
+                                    val_q = _coll.device_put_process_local(val_q, _out_sharding)
+                                if consume_ppm and has_valid_mask and _coll.is_q_spill(ppm.valid_mask_q):
+                                    _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
+                                om_m, b_m, live_q = _ppm_1q_mask_live_fields(om_q, b_q, val_q, keep_inv_dev)
+                                if isinstance(val_q, jax.Array) and not val_q.is_deleted():
+                                    val_q.delete()
+                                val_q = None
+                                _coll.write_q_host_slice(om_out_host, q, om_m, delete=True)
+                                om_m = None
+                                _coll.write_q_host_slice(b_out_host, q, b_m, delete=True)
+                                b_m = None
+                                if has_odd:
+                                    d_q = _coll.slice_host_spill(ppm.B_odd_q, q, q + 1)
+                                    if d_q.sharding != _out_sharding:
+                                        d_q = _coll.device_put_process_local(d_q, _out_sharding)
+                                    d_m = _ppm_1q_mask_odd_field(d_q, live_q)
+                                    _coll.write_q_host_slice(d_out_host, q, d_m, delete=True)
+                                    d_m = None
+                                if isinstance(live_q, jax.Array) and not live_q.is_deleted():
+                                    live_q.delete()
+                                live_q = None
+                            finally:
+                                for _tmp in (om_q, b_q, val_q, om_m, b_m, live_q, d_q, d_m):
+                                    if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                                        _tmp.delete()
+                        for _dst in (om_out_host, b_out_host, d_out_host):
+                            if _dst is not None and _coll.is_disk_spill(_dst):
+                                _dst.flush(agree=True)
+
+                _owns_all_out = (
+                    om_out_host is not ppm.Omega_q
+                    and b_out_host is not ppm.B_q
+                    and (d_out_host is None or d_out_host is not ppm.B_odd_q)
+                )
+                _owns_any_disk = any(_coll.is_disk_spill(sp) for sp in _owned_live_spills)
+                poles = MemoryPoleSource(
+                    om_out_host, b_out_host, d_out_host,
+                    consume=bool(consume_ppm or _owns_all_out),
+                    n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy,
+                    q_wedge=ppm.q_wedge, already_packed=already_packed,
+                    active_mask=(mu_basis.active_mask if already_packed else None),
+                    provenance=provenance_dict, host_staged=True,
+                    owns_disk_spills=_owns_any_disk,
+                )
+            except BaseException:
+                for _sp in _owned_live_spills:
+                    _coll.release_host_spill(_sp)
+                raise
             log.debug(
                 f"  {ansatz_name} fit -> host-staged one-pole source (no store); "
                 f"invalid policy={invalid_mode}")
@@ -3243,9 +3375,13 @@ def compute_sigma_c_ppm_omega_grid(
             analytic_line=False, odd_reference=False, consume_source=consume_ppm,
             _force_pole_slabs=_force_pole_slabs)
     finally:
-        if consume_ppm or getattr(poles, "disk_backed", False):
-            # When consume_ppm=False on DiskPoleSource, from_ppm_disk_store created an
-            # owned masked copy whose scratch file should still be unlinked here!
+        if (
+            consume_ppm
+            or getattr(poles, "disk_backed", False)
+            or getattr(poles, "owns_disk_spills", False)
+        ):
+            # When consume_ppm=False on DiskPoleSource or MemoryPoleSource with owned
+            # QDiskSpill buffers, release unlinks the owned scratch files here!
             poles.release()
     sigma_c_kij = result.sigma_c_kij
     if sigma_static_host is not None:
@@ -3973,7 +4109,7 @@ def window_sigma_c(wfns, poles, window: dict, plan: dict, *, meta, mesh_xy, omeg
     psi_nmu, psi_mun = _rotate_faces(carrier.psi_nmu, carrier.psi_mun, U, b_lo, keep)
     if rho_w is not None and psi_mun is None:
         from .subtile_stream import nmu_to_mun_face
-        psi_mun = nmu_to_mun_face(psi_nmu, mesh_xy)
+        psi_mun = nmu_to_mun_face(psi_nmu, mesh_xy, input_layout=wfns.layout)
     rep = NamedSharding(mesh_xy, P(None, None))
     from common.collectives import device_put_process_local
     put = lambda a: device_put_process_local(np.ascontiguousarray(a), rep)

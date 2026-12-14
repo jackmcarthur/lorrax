@@ -777,7 +777,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             budget = float(device_budget_bytes())
             live = float(_mem.room(bucketed=False)) if _mem.run() else None
             room = max(0.0, min(budget - f_bytes, live) if live is not None else (budget - f_bytes))
-            headroom_cap = max(0.0, 0.84 * budget - f_bytes) if budget > 0.0 else None
+            effective_live = max(f_bytes, budget - live) if live is not None else f_bytes
+            headroom_cap = max(0.0, 0.84 * budget - effective_live) if budget > 0.0 else None
             w_full_bytes = 16.0 * float(n_w) * float(n_mu_g) * float(n_mu_g) / float(px * py)
 
             def _scratch_for(nu_val: int):
@@ -1001,10 +1002,10 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             is NEVER materialized on GPU.
             """
             from .ppm_tau_kernel import sigma_pass_price
+            from .sigma_dispatch import _shares_buffer
             from .subtile_stream import (
-                gather_col_slab_program,
-                gather_row_slab_program,
                 prepare_green_operands,
+                prepare_subtile_2d_gather_programs,
             )
             from .wavefunction_bundle import parent_sigma_operands
 
@@ -1058,62 +1059,23 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                             f"S={plan_2d.S_rows}x{plan_2d.S_cols}, host-spill)",
                         )
                         _ns = int(_face_shape[3])
-                        _carrier = wfns.green_parent
                         _proj_nb = int(nb_full if window is None else window.carrier)
                         _proj_logical = int(nb_full if window is None else window.logical)
-                        _shared_proj = (
-                            _carrier is not None
-                            and getattr(_carrier, "green_left", None) is None
-                            and getattr(_carrier, "green_right", None) is None
-                            and eff_nb >= _proj_logical
+                        _shared_proj, col_gather, row_gather, proj_xr_src, proj_yn_src, _owned_proj = (
+                            prepare_subtile_2d_gather_programs(
+                                wfns, mesh_xy,
+                                S_rows=plan_2d.S_rows, S_cols=plan_2d.S_cols, ns=_ns,
+                                proj_nb=_proj_nb, proj_logical=_proj_logical,
+                                shared_proj_ok=(eff_nb >= _proj_logical),
+                                pad_single_face_fn=lambda nmu, lay: _pad_proj_faces_program(
+                                    mesh_xy, window, lay, single_face=True,
+                                )(nmu),
+                                pad_two_face_fn=lambda mun, nmu, lay: _pad_proj_faces_program(
+                                    mesh_xy, window, lay,
+                                )(mun, nmu),
+                            )
                         )
-                        _in_layout = getattr(wfns, "layout", "face")
-                        proj_xr_src = proj_yn_src = None
                         try:
-                            if _shared_proj:
-                                col_gather = gather_col_slab_program(
-                                    mesh_xy, plan_2d.S_cols, _ns, has_proj=True,
-                                    proj_nb=_proj_nb, proj_logical=_proj_logical,
-                                    input_layout=_in_layout)
-                                row_gather = gather_row_slab_program(
-                                    mesh_xy, plan_2d.S_rows, _ns, has_proj=True,
-                                    proj_nb=_proj_nb, proj_logical=_proj_logical,
-                                    input_layout=_in_layout)
-                            else:
-                                if _carrier.psi_mun is None:
-                                    proj_xr_src, proj_yn_src = _pad_proj_faces_program(
-                                        mesh_xy, window, _in_layout, single_face=True,
-                                    )(_carrier.psi_nmu)
-                                    _p_kind_r = "face_nmu" if _in_layout == "face" else "axis"
-                                    _p_kind_c = "axis" if _in_layout == "axis" else "yn"
-                                    if _in_layout == "axis":
-                                        from .subtile_stream import nmu_to_mun_face
-                                        _prev_xr = proj_xr_src
-                                        proj_xr_src = nmu_to_mun_face(
-                                            _prev_xr, mesh_xy, input_layout="axis",
-                                        ).transpose(0, 3, 1, 2)
-                                        if (isinstance(_prev_xr, jax.Array)
-                                                and _prev_xr is not proj_xr_src
-                                                and _prev_xr is not proj_yn_src
-                                                and _prev_xr is not _carrier.psi_mun
-                                                and _prev_xr is not _carrier.psi_nmu
-                                                and not _prev_xr.is_deleted()):
-                                            _prev_xr.delete()
-                                else:
-                                    proj_xr_src, proj_yn_src = _pad_proj_faces_program(
-                                        mesh_xy, window, _in_layout,
-                                    )(_carrier.psi_mun, _carrier.psi_nmu)
-                                    _p_kind_r = "axis" if _in_layout == "axis" else "xr"
-                                    _p_kind_c = "axis" if _in_layout == "axis" else "yn"
-                                col_gather = gather_col_slab_program(
-                                    mesh_xy, plan_2d.S_cols, _ns, has_proj=True,
-                                    proj_nb=None, input_layout=_in_layout,
-                                    proj_sharding_kind=_p_kind_c)
-                                row_gather = gather_row_slab_program(
-                                    mesh_xy, plan_2d.S_rows, _ns, has_proj=True,
-                                    proj_nb=None, input_layout=_in_layout,
-                                    proj_sharding_kind=_p_kind_r)
-
                             for c_idx in range(plan_2d.n_col_slabs):
                                 cs = int(plan_2d.col_starts[c_idx])
                                 clo, chi = (int(v) for v in plan_2d.col_spans[c_idx])
@@ -1168,11 +1130,10 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                             _arr.delete()
                                     del psi_right_c, proj_right_c, col_spec_dev
                         finally:
-                            for _src_arr in (proj_xr_src, proj_yn_src):
+                            for _src_arr in _owned_proj:
                                 if (isinstance(_src_arr, jax.Array)
-                                        and _src_arr is not _carrier.psi_mun
-                                        and _src_arr is not _carrier.psi_nmu
-                                        and not _src_arr.is_deleted()):
+                                        and not _src_arr.is_deleted()
+                                        and not _shares_buffer(_src_arr, g_mun, g_nmu, proj_nmu, proj_mun)):
                                     _src_arr.delete()
                             gc.collect()
                     else:
@@ -1182,11 +1143,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                             f"face ({plan_2d.n_row_slabs} row-slabs, host-spill)",
                         )
                         proj_l, proj_r = _windowed_eager(proj_nmu, proj_mun)
-                        from .subtile_stream import green_operand_program
-                        proj_l_ax, proj_r_ax = green_operand_program(mesh_xy, "face")(
-                            g_mun, g_nmu, proj_l, proj_r)
-                        ops_face = (g_mun, g_nmu, proj_l_ax, proj_r_ax)
+                        proj_l_ax = proj_r_ax = None
                         try:
+                            from .subtile_stream import green_operand_program
+                            proj_l_ax, proj_r_ax = green_operand_program(mesh_xy, "face")(
+                                g_mun, g_nmu, proj_l, proj_r)
+                            ops_face = (g_mun, g_nmu, proj_l_ax, proj_r_ax)
                             for b_idx in range(plan_2d.n_row_slabs):
                                 rs = int(plan_2d.row_starts[b_idx])
                                 slab_win_dev = device_put_process_local(
@@ -1209,7 +1171,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         finally:
                             for _arr in (proj_l_ax, proj_r_ax):
                                 if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
-                                        and _arr is not proj_nmu and _arr is not proj_mun):
+                                        and not _shares_buffer(_arr, proj_nmu, proj_mun, g_mun, g_nmu, proj_l, proj_r)):
+                                    _arr.delete()
+                            for _arr in (proj_l, proj_r):
+                                if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
+                                        and not _shares_buffer(_arr, proj_nmu, proj_mun, g_mun, g_nmu)):
                                     _arr.delete()
                             gc.collect()
                 else:
@@ -1227,7 +1193,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         trs_rule="conj",
                     )
                     mask_1q_fn = _mask_w_load_1q_program(mesh_xy)
-                    faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
+                    proj_l_1q, proj_r_1q = _windowed_eager(proj_nmu, proj_mun)
+                    faces = (g_mun, g_nmu, proj_l_1q, proj_r_1q)
                     chosen_lay = "face" if sum_layout == "face" else None
 
                     def _build_1q(lay_choice, prepared_ops):
@@ -1251,18 +1218,19 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         ).compile()
                         return compiled_1q, [compiled_1q], int(sigma_pass_price(kern)["scratch"])
 
-                    chosen_1q_lay, prepared_1q, compiled_1q = prepare_green_operands(
-                        faces, mesh_xy, _build_1q, label="Sigma_1q",
-                        _force_layout=chosen_lay,
-                    )
-                    _emit_static_layout_receipt(
-                        receipt_label, f"{chosen_1q_lay} (1-q host-spill)",
-                    )
-                    _src_sess = (
-                        src.open_session(q_order=q_list)
-                        if hasattr(src, "open_session") else contextlib.nullcontext()
-                    )
+                    prepared_1q = ()
                     try:
+                        chosen_1q_lay, prepared_1q, compiled_1q = prepare_green_operands(
+                            faces, mesh_xy, _build_1q, label="Sigma_1q",
+                            _force_layout=chosen_lay,
+                        )
+                        _emit_static_layout_receipt(
+                            receipt_label, f"{chosen_1q_lay} (1-q host-spill)",
+                        )
+                        _src_sess = (
+                            src.open_session(q_order=q_list)
+                            if hasattr(src, "open_session") else contextlib.nullcontext()
+                        )
                         with _src_sess:
                             for q_idx in q_list:
                                 iq_d = device_put_process_local_cached(np.int32(q_idx), _rep_sh)
@@ -1283,8 +1251,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     finally:
                         for _arr in prepared_1q:
                             if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
-                                    and _arr is not g_mun and _arr is not g_nmu
-                                    and _arr is not proj_nmu and _arr is not proj_mun):
+                                    and not _shares_buffer(_arr, g_mun, g_nmu, proj_nmu, proj_mun, proj_l_1q, proj_r_1q)):
+                                _arr.delete()
+                        for _arr in (proj_l_1q, proj_r_1q):
+                            if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
+                                    and not _shares_buffer(_arr, g_mun, g_nmu, proj_nmu, proj_mun)):
                                 _arr.delete()
                         del prepared_1q
                     if not q_list:

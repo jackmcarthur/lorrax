@@ -369,11 +369,19 @@ def _fit_mubatch(
         _zero_small_face = bool(
             ns == 4 and vertices == (0,) and bispinor_lift == LARGE_BLOCK_LIFT
         )
+        _face_b0 = int(getattr(meta, "b_id_0", b_lo))
+        if b_lo < _face_b0:
+            raise ValueError(
+                f"_fit_mubatch: fit band_range_full={band_range_full} starts before "
+                f"parent face band origin meta.b_id_0={_face_b0}"
+            )
+        _band_offset = b_lo - _face_b0
         _use_psi_face = (
             psi_nmu_parent is not None
+            and _band_offset >= 0
             and int(psi_nmu_parent.shape[0]) == n_par
             and int(psi_nmu_parent.shape[3]) == mu_pad
-            and int(psi_nmu_parent.shape[1]) >= nb
+            and int(psi_nmu_parent.shape[1]) >= _band_offset + nb
             and int(psi_nmu_parent.shape[2]) >= ns
         )
         if _use_psi_face:
@@ -403,7 +411,13 @@ def _fit_mubatch(
                                       ngkmax=int(wfn.ngkmax))
             zt_pre = None
     def _pad_band_weights(wf):
-        vals = np.asarray(jax.device_get(wf))[:nb]
+        arr = np.asarray(jax.device_get(wf))
+        vals = arr[_band_offset:_band_offset + nb]
+        if int(vals.shape[0]) != nb:
+            raise ValueError(
+                f"_fit_mubatch: band weights slice [{_band_offset}:{_band_offset + nb}) "
+                f"has length {int(vals.shape[0])}, expected {nb} (face length {int(arr.shape[0])})"
+            )
         return vals if nb_p == nb else np.pad(vals, (0, nb_p - nb))
     w_l, w_r = _pad_band_weights(weight_l_face), _pad_band_weights(weight_r_face)
     if debug_print_enabled() and jax.process_index() == 0:
@@ -483,6 +497,7 @@ def _fit_mubatch(
             use_psi_face=_use_psi_face,
             on_grid=_on_grid,
             zero_small_spinors=_zero_small_face,
+            band_offset=_band_offset,
         )
         from runtime.aot_memory import cached_compile
         if use_host_psi:
@@ -518,7 +533,8 @@ def _fit_mubatch(
         s0_peak_c = zmb.route_g_host_stage0_peak_bytes(
             n_src=n_par, n_pc=n_pc_c, ns=ns, b=int(mb_c.b), c=int(mb_c.c),
             ngk_l=ngk_l, P=P_, nb_c_max=max(nb_c_1_c, nb_c_2_c),
-            equal_windows=equal_windows, rows_bytes=rows_bytes)
+            equal_windows=equal_windows, rows_bytes=rows_bytes,
+            fft_box_vol=(0 if _use_psi_face else int(np.prod(fft_grid))))
         return max(d_bytes_c + rows_bytes, s0_peak_c - compiled_new_bytes(compiled))
 
     n_pg_plan = int(plan.r_sub)
@@ -584,15 +600,22 @@ def _fit_mubatch(
             split_kernels[stage] = zmb.make_route_g_kernel(**kern_args, stop_at=stage)
     # Compilation and WFN loading may have consumed the proposal's host headroom.
     from common.gpu_utils import host_bytes_per_process
-    host_budget = min(plan.host_budget_bytes, host_bytes_per_process(_ZSTORE_HOST_FRAC))
+    _n_loc_dev = len(mesh_xy.local_devices) if getattr(mesh_xy, "local_devices", None) else 1
+    host_budget = min(
+        plan.host_budget_bytes,
+        host_bytes_per_process(_ZSTORE_HOST_FRAC) / float(_n_loc_dev),
+    )
     if jax.default_backend() == 'cpu':
         # NumPy stores share CPU RAM with the pre-admitted batch; their pages
         # commit only as it writes, so a later live-room read alone is too late.
         from runtime.aot_memory import agreed_chunk
         devices = jax.local_device_count()
-        fit_host_bytes = -agreed_chunk(-int(fit_new_bytes) * devices)
-        host_budget = max(0.0, min(host_budget, memory.room(bucketed=False) * devices)
-                          - fit_host_bytes)
+        fit_host_bytes = -agreed_chunk(-int(fit_new_bytes) * devices) / float(_n_loc_dev)
+        host_budget = max(
+            0.0,
+            min(host_budget, memory.room(bucketed=False) * devices / float(_n_loc_dev))
+            - fit_host_bytes,
+        )
     store_bytes, placement = zstore_layout(
         Q, int(mb.n_batch) * b, int(g_axis.carrier), n_vertex=len(vertices),
         n_ranks=P_, host_budget_bytes=host_budget)
@@ -613,261 +636,285 @@ def _fit_mubatch(
         scratch_path=os.path.join(
             scratch_dir, "zeta_Z_store.scratch.h5" if v == 0
             else f"zeta_Z_store_mu{v}.scratch.h5")) for v in vertices]
-    n_batch = int(mb.n_batch)
-    log.debug(f"  μ-batch fit (route G): {n_batch} batches of {b} centroids "
-             f"(whole orbits per owner; planned {int(plan.b)}; planes {c_out} "
-             f"of each owner's {int(mb.c)} rows at a time, {n_blk} plane block(s), "
-             f"stage 0 in {-(-n_par // kern_args['n_pc'])} parent chunk(s)), "
-             f"{int(plan.r_sub)} planes per group, "
-             f"{n_par} parent k -> {nk}, ψ sphere {ngk_psi} "
-             f"slots ({s_ax.carrier // P_}/rank), channels μ_L={list(vertices)}, "
-             f"Z store {resolved_plan.placement}")
+    _fit_succeeded = False
+    try:
+        n_batch = int(mb.n_batch)
+        log.debug(f"  μ-batch fit (route G): {n_batch} batches of {b} centroids "
+                 f"(whole orbits per owner; planned {int(plan.b)}; planes {c_out} "
+                 f"of each owner's {int(mb.c)} rows at a time, {n_blk} plane block(s), "
+                 f"stage 0 in {-(-n_par // kern_args['n_pc'])} parent chunk(s)), "
+                 f"{int(plan.r_sub)} planes per group, "
+                 f"{n_par} parent k -> {nk}, ψ sphere {ngk_psi} "
+                 f"slots ({s_ax.carrier // P_}/rank), channels μ_L={list(vertices)}, "
+                 f"Z store {resolved_plan.placement}")
 
-    log.debug(_host_mem("fit start"))
-    from common.progress import LoopProgress
-    _fit_title = (
-        "ISDF basis fit zeta_q,mu(G)"
-        if tuple(vertices) == (0,) else
-        f"ISDF transverse basis fit zeta_q,mu(G) (mu_L={','.join(str(v) for v in vertices)})"
-    )
-    progress = LoopProgress(n_batch, title=_fit_title,
-                            item_name="mu-batch",
-                            max_updates=min(n_batch, 10)).start()
-    t_batch = 0.0
-    n_run = 0
-
-    host_pipeline = None
-    if use_host_psi:
-        host_pipeline = zmb.RouteGHostPipeline(
-            mesh=mesh_xy, fft_grid=fft_grid, ns=ns, b=b,
-            n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l, nb_l_tot=nb_p,
-            planes_ex=batch_executable, equal_windows=equal_windows,
-            nb_l_split=nb_l_split,
-            use_psi_face=_use_psi_face,
-            psi_face_shape=(
-                tuple(int(s) for s in psi_nmu_parent.shape) if _use_psi_face else None
-            ),
-            on_grid=_on_grid,
-            zero_small_spinors=_zero_small_face,
+        log.debug(_host_mem("fit start"))
+        from common.progress import LoopProgress
+        _fit_title = (
+            "ISDF basis fit zeta_q,mu(G)"
+            if tuple(vertices) == (0,) else
+            f"ISDF transverse basis fit zeta_q,mu(G) (mu_L={','.join(str(v) for v in vertices)})"
         )
+        progress = LoopProgress(n_batch, title=_fit_title,
+                                item_name="mu-batch",
+                                max_updates=min(n_batch, 10)).start()
+        t_batch = 0.0
+        n_run = 0
 
-    def launch(beta):
-        """Dispatch batch β (asynchronous); the caller writes it later."""
+        host_pipeline = None
         if use_host_psi:
-            slots = mb.mu[beta].astype(np.int32)
-            live = (slots >= 0).astype(np.float64)
-            lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
-                       for a in (mb.left_perm[beta], mb.left_L[beta]))
-            if _use_psi_face:
+            host_pipeline = zmb.RouteGHostPipeline(
+                mesh=mesh_xy, fft_grid=fft_grid, ns=ns, b=b,
+                n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l, nb_l_tot=nb_p,
+                planes_ex=batch_executable, equal_windows=equal_windows,
+                nb_l_split=nb_l_split,
+                use_psi_face=_use_psi_face,
+                psi_face_shape=(
+                    tuple(int(s) for s in psi_nmu_parent.shape) if _use_psi_face else None
+                ),
+                on_grid=_on_grid,
+                zero_small_spinors=_zero_small_face,
+                band_offset=_band_offset,
+            )
+
+        def launch(beta):
+            """Dispatch batch β (asynchronous); the caller writes it later."""
+            if use_host_psi:
+                slots = mb.mu[beta].astype(np.int32)
+                live = (slots >= 0).astype(np.float64)
+                lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
+                           for a in (mb.left_perm[beta], mb.left_L[beta]))
+                if _use_psi_face:
+                    return host_pipeline.run_batch(
+                        host_tiles, ops[0], ops[1], ops[2], None, None,
+                        _device_put_process_local(live, rep),
+                        *tabs, unf, lt,
+                        zero_small_spinors=zero_small_spinors,
+                        psi_nmu_parent=psi_nmu_parent,
+                        slots=_device_put_process_local(slots, rep),
+                    )
+                xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
                 return host_pipeline.run_batch(
-                    host_tiles, ops[0], ops[1], ops[2], None, None,
+                    host_tiles, ops[0], ops[1], ops[2], g3,
+                    _device_put_process_local(xmu, rep),
                     _device_put_process_local(live, rep),
                     *tabs, unf, lt,
                     zero_small_spinors=zero_small_spinors,
-                    psi_nmu_parent=psi_nmu_parent,
-                    slots=_device_put_process_local(slots, rep),
                 )
-            xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
-            return host_pipeline.run_batch(
-                host_tiles, ops[0], ops[1], ops[2], g3,
-                _device_put_process_local(xmu, rep),
-                _device_put_process_local(live, rep),
-                *tabs, unf, lt,
-                zero_small_spinors=zero_small_spinors,
+            return batch_executable(*launch_args(beta, mb))
+
+        if debug_print_enabled():
+            # The collectives of one batch, read from the compiled HLO: the
+            # stage-0 loop body's psum and all-to-all appear once and run per parent chunk.
+            hlo = batch_executable.as_text()
+            n_coll = {k: hlo.count(k + '(') + hlo.count(k + '-start(')
+                      for k in ('all-to-all', 'all-reduce', 'all-gather',
+                                'reduce-scatter', 'collective-permute')}
+            log.debug(f"[mubatch_dbg] route G collectives in the batch HLO (stage 0 once, run per "
+                      f"parent chunk): {n_coll}")
+        # Pre-construct ZetaG handles so post-loop V-contraction / wedge-packing
+        # XLA compilations can overlap with the GPU mubatch loop below.
+        zetas = {}
+        for ch, store in zip(channels, stores):
+            zetas[int(ch.vertex)] = zmb.ZetaG(
+                store, mesh=mesh_xy, L_q=ch.L_q, lu_piv=ch.lu_piv,
+                solver_kind=ch.solver_kind,
+                batched_route=distrib_la_batched_route,
+                n_rmu_solve=n_rmu_solve, n_rmu=int(meta.n_rmu), mu_basis=mu_basis,
+                ngk_per_q=ngk_per_q, gvec_components=gvec_components,
+                path=ch.output_file, print_fn=print_fn)
+
+        def _overlap_post_mubatch_compiles():
+            if vertices == (0,):
+                from common.collectives import is_q_spill as _is_vq_spill
+                z0 = zetas[0]
+                ch0 = channels[0]
+                _v_spill_ahead = bool(precompile_v_host_spill or _is_vq_spill(z0.L_q))
+                if (precompile_n_keep is not None
+                        and z0.solver_kind in ('rank_truncate', 'inverse')):
+                    z0.precompile_contract_v_ahead(
+                        int(precompile_n_keep),
+                        with_v=True,
+                        with_zeta_io=bool(ch0.write and defer_zeta_write),
+                        room_hint=room,
+                        consume_fit_factor=True,
+                        return_host_spill=_v_spill_ahead)
+                if precompile_sym is not None:
+                    from .gw_init import precompile_coulomb_wedge_ahead
+                    precompile_coulomb_wedge_ahead(
+                        sym=precompile_sym, centroid_indices=centroid_indices,
+                        meta=meta, mesh_xy=mesh_xy,
+                        return_host_spill=_v_spill_ahead)
+
+        def _log_split_timing(beta_i: int) -> None:
+            if not (split_kernels and beta_i in (1, 2)):
+                return
+            args = launch_args(beta_i, mb)
+            t_stage = {}
+            for stage, kfn in list(split_kernels.items()) + [('full', kernel)]:
+                ts = time.perf_counter()
+                jax.block_until_ready(kfn(*args))
+                t_stage[stage] = time.perf_counter() - ts
+            names = ['source', 'planes', 'kconv', 'full']
+            log.debug(
+                f"[mubatch_dbg] batch {beta_i + 1} route-G split (s): "
+                + " ".join(
+                    f"{n}={t_stage[n] - (t_stage[names[i - 1]] if i else 0.0):.3f}"
+                    for i, n in enumerate(names)
+                )
+                + f" total={t_stage['full']:.3f}"
             )
-        return batch_executable(*launch_args(beta, mb))
 
-    if debug_print_enabled():
-        # The collectives of one batch, read from the compiled HLO: the
-        # stage-0 loop body's psum and all-to-all appear once and run per parent chunk.
-        hlo = batch_executable.as_text()
-        n_coll = {k: hlo.count(k + '(') + hlo.count(k + '-start(')
-                  for k in ('all-to-all', 'all-reduce', 'all-gather',
-                            'reduce-scatter', 'collective-permute')}
-        log.debug(f"[mubatch_dbg] route G collectives in the batch HLO (stage 0 once, run per "
-                  f"parent chunk): {n_coll}")
-    # Pre-construct ZetaG handles so post-loop V-contraction / wedge-packing
-    # XLA compilations can overlap with the GPU mubatch loop below.
-    zetas = {}
-    for ch, store in zip(channels, stores):
-        zetas[int(ch.vertex)] = zmb.ZetaG(
-            store, mesh=mesh_xy, L_q=ch.L_q, lu_piv=ch.lu_piv,
-            solver_kind=ch.solver_kind,
-            batched_route=distrib_la_batched_route,
-            n_rmu_solve=n_rmu_solve, n_rmu=int(meta.n_rmu), mu_basis=mu_basis,
-            ngk_per_q=ngk_per_q, gvec_components=gvec_components,
-            path=ch.output_file, print_fn=print_fn)
-
-    def _overlap_post_mubatch_compiles():
-        if vertices == (0,):
-            from common.collectives import is_q_spill as _is_vq_spill
-            z0 = zetas[0]
-            ch0 = channels[0]
-            _v_spill_ahead = bool(precompile_v_host_spill or _is_vq_spill(z0.L_q))
-            if (precompile_n_keep is not None
-                    and z0.solver_kind in ('rank_truncate', 'inverse')):
-                z0.precompile_contract_v_ahead(
-                    int(precompile_n_keep),
-                    with_v=True,
-                    with_zeta_io=bool(ch0.write and defer_zeta_write),
-                    room_hint=room,
-                    consume_fit_factor=True,
-                    return_host_spill=_v_spill_ahead)
-            if precompile_sym is not None:
-                from .gw_init import precompile_coulomb_wedge_ahead
-                precompile_coulomb_wedge_ahead(
-                    sym=precompile_sym, centroid_indices=centroid_indices,
-                    meta=meta, mesh_xy=mesh_xy,
-                    return_host_spill=_v_spill_ahead)
-
-    pending = None
-    rows = None
-    _h2d_summary = None
-    _loop_failed = False
-    _st0_rank_local_lookahead = (
-        len(stores) == 1
-        and bool(getattr(stores[0], "_is_rank_local_disk", False))
-        and float(resolved_plan.hwm_bytes) <= float(resolved_plan.budget_bytes)
-    )
-    _single_async = (
-        len(stores) == 1
-        and getattr(stores[0], "placement", "") == "disk"
-        and bool(getattr(stores[0], "async_write_enabled", False))
-        and (not _st0_rank_local_lookahead)
-    )
-    try:
-        with timing.section("zeta_fit.mubatch.loop"):
-            if _single_async:
-                st0 = stores[0]
-                for beta in range(n_batch):
-                    t0 = time.perf_counter()
-                    rows = launch(beta)
-                    if beta == 0:
-                        _overlap_post_mubatch_compiles()
-                    if getattr(st0, "_uses_rank_local_slots", False):
-                        rows = (st0.prepare_rows(rows[0], consume=True),)
-                    if use_host_psi:
-                        jax.block_until_ready(rows)
-                    r0 = rows[0]
-                    rows = None
+        pending = None
+        rows = None
+        _h2d_summary = None
+        _loop_failed = False
+        _st0_rank_local_lookahead = (
+            len(stores) == 1
+            and bool(getattr(stores[0], "_is_rank_local_disk", False))
+            and float(resolved_plan.hwm_bytes) <= float(resolved_plan.budget_bytes)
+        )
+        _single_async = (
+            len(stores) == 1
+            and getattr(stores[0], "placement", "") == "disk"
+            and bool(getattr(stores[0], "async_write_enabled", False))
+            and (not _st0_rank_local_lookahead)
+        )
+        try:
+            with timing.section("zeta_fit.mubatch.loop"):
+                if _single_async:
+                    st0 = stores[0]
+                    for beta in range(n_batch):
+                        t0 = time.perf_counter()
+                        rows = launch(beta)
+                        if beta == 0:
+                            _overlap_post_mubatch_compiles()
+                        if getattr(st0, "_uses_rank_local_slots", False):
+                            rows = (st0.prepare_rows(rows[0], consume=True),)
+                        if use_host_psi:
+                            jax.block_until_ready(rows)
+                        r0 = rows[0]
+                        rows = None
+                        with timing.section("zeta_fit.mubatch.zstore_write"):
+                            st0.write_batch(beta, r0, consume_rows=True)
+                        r0 = None
+                        t_batch += time.perf_counter() - t0
+                        n_run += 1
+                        progress.step()
+                        if n_run % 10 == 0:
+                            log.debug(_host_mem(f"after μ-batch {n_run}"))
+                        _log_split_timing(beta)
+                        if debug_print_enabled():
+                            log.debug(f"[mubatch_dbg] batch={beta + 1}/{n_batch} "
+                                     f"{1e3 * (time.perf_counter() - t0):.0f}ms "
+                                     f"write_total={sum(st.t_write for st in stores):.2f}s")
                     with timing.section("zeta_fit.mubatch.zstore_write"):
-                        st0.write_batch(beta, r0, consume_rows=True)
-                    r0 = None
-                    t_batch += time.perf_counter() - t0
-                    n_run += 1
-                    progress.step()
-                    if n_run % 10 == 0:
-                        log.debug(_host_mem(f"after μ-batch {n_run}"))
-                    if split_kernels and beta in (1, 2):
-                        args = launch_args(beta, mb)
-                        t_stage = {}
-                        for stage, kfn in list(split_kernels.items()) + [('full', kernel)]:
-                            ts = time.perf_counter()
-                            jax.block_until_ready(kfn(*args))
-                            t_stage[stage] = time.perf_counter() - ts
-                        names = ['source', 'planes', 'kconv', 'full']
-                        log.debug(f"[mubatch_dbg] batch {beta + 1} route-G split (s): " + " ".join(
-                            f"{n}={t_stage[n] - (t_stage[names[i - 1]] if i else 0.0):.3f}"
-                            for i, n in enumerate(names)) + f" total={t_stage['full']:.3f}")
-                    if debug_print_enabled():
-                        log.debug(f"[mubatch_dbg] batch={beta + 1}/{n_batch} "
-                                 f"{1e3 * (time.perf_counter() - t0):.0f}ms "
-                                 f"write_total={sum(st.t_write for st in stores):.2f}s")
-                with timing.section("zeta_fit.mubatch.zstore_write"):
-                    st0.sync()
-            else:
-                # One batch of lookahead: β+1 is on the device while β is written.
-                # Pre-tile host-placed rows right after launch(β) (donating r) so
-                # _tile_rows executes BEFORE launch(β+1) on the GPU stream and
-                # write_batch(β) runs pure D2H overlapped behind launch(β+1).
-                def _launch_tiled(beta_i: int):
-                    out = launch(beta_i)
-                    uniq = len({id(x) for x in out}) == len(out)
-                    return tuple(
-                        st.prepare_rows(r, consume=uniq) if hasattr(st, "prepare_rows") else r
-                        for st, r in zip(stores, out)
+                        st0.sync()
+                else:
+                    # One batch of lookahead: β+1 is on the device while β is written.
+                    # Pre-tile host-placed rows right after launch(β) (donating r) so
+                    # _tile_rows executes BEFORE launch(β+1) on the GPU stream and
+                    # write_batch(β) runs pure D2H overlapped behind launch(β+1).
+                    def _launch_tiled(beta_i: int):
+                        out = launch(beta_i)
+                        uniq = len({id(x) for x in out}) == len(out)
+                        return tuple(
+                            st.prepare_rows(r, consume=uniq) if hasattr(st, "prepare_rows") else r
+                            for st, r in zip(stores, out)
+                        )
+
+                    pending = _launch_tiled(0)
+                    _overlap_post_mubatch_compiles()
+                    for beta in range(n_batch):
+                        t0 = time.perf_counter()
+                        rows = pending
+                        if use_host_psi:
+                            # Wait for planes_ex(beta) to finish and free D(beta)/Fa(beta)
+                            # before Stage 0(beta+1) allocates D(beta+1), while still
+                            # overlapping store.write_batch(beta, rows) with planes_ex(beta+1).
+                            jax.block_until_ready(rows)
+                        pending = _launch_tiled(beta + 1) if beta + 1 < n_batch else None
+                        leaf_ids = [
+                            id(a) for r_item in rows
+                            for a in (r_item if isinstance(r_item, tuple) else (r_item,))
+                        ]
+                        rows_uniq = len(set(leaf_ids)) == len(leaf_ids)
+                        with timing.section("zeta_fit.mubatch.zstore_write"):
+                            for store, r in zip(stores, rows):
+                                store.write_batch(beta, r, consume_rows=rows_uniq)
+                                if len(stores) > 1:
+                                    store.sync()          # one handle's collective writes at a time
+                        # r would otherwise retain the last output across the next launch.
+                        del r
+                        rows = None
+                        t_batch += time.perf_counter() - t0
+                        n_run += 1
+                        progress.step()
+                        if n_run % 10 == 0:
+                            log.debug(_host_mem(f"after μ-batch {n_run}"))
+                        _log_split_timing(beta)
+                        if debug_print_enabled():
+                            log.debug(f"[mubatch_dbg] batch={beta + 1}/{n_batch} "
+                                     f"{1e3 * (time.perf_counter() - t0):.0f}ms "
+                                     f"write_total={sum(st.t_write for st in stores):.2f}s")
+                    with timing.section("zeta_fit.mubatch.zstore_write"):
+                        for st in stores:
+                            st.sync()
+        except BaseException:
+            _loop_failed = True
+            raise
+        finally:
+            for _st in stores:
+                if hasattr(_st, "_wait_async"):
+                    _st._wait_async(suppress_error=_loop_failed)
+            if rows is not None:
+                jax.block_until_ready(rows)
+                rows = None
+            if pending is not None:
+                jax.block_until_ready(pending)
+                pending = None
+            if host_pipeline is not None:
+                if host_pipeline.h2d_chunks > 0:
+                    _h2d_summary = (
+                        f"{host_pipeline.h2d_bytes / 1e9:.2f} GB in {host_pipeline.h2d_chunks} chunks "
+                        f"(enqueue {host_pipeline.h2d_enqueue_s:.2f} s)"
                     )
+                host_pipeline.close()
+                host_pipeline = None
+            if use_host_psi and release_host_psi and parent_psi is not None:
+                parent_psi.release()
+        _fit_details = []
+        if charge_rank_text:
+            _fit_details.append(("effective rank", charge_rank_text))
+        if _h2d_summary is not None:
+            _fit_details.append(("host psi H2D", _h2d_summary))
+        progress.finish(details=tuple(_fit_details))
+        cbar = None
+        log.debug(_host_mem("pre-V_q (Z store full)"))
+        log.debug(f"  μ-batch timing: {n_run} batches {t_batch:.2f}s (store write incl. "
+                 f"the wait on the in-flight batch {sum(st.t_write for st in stores):.2f}s, "
+                 f"{resolved_plan.placement}, overlapped with the next batch)")
 
-                pending = _launch_tiled(0)
-                _overlap_post_mubatch_compiles()
-                for beta in range(n_batch):
-                    t0 = time.perf_counter()
-                    rows = pending
-                    if use_host_psi:
-                        # Wait for planes_ex(beta) to finish and free D(beta)/Fa(beta)
-                        # before Stage 0(beta+1) allocates D(beta+1), while still
-                        # overlapping store.write_batch(beta, rows) with planes_ex(beta+1).
-                        jax.block_until_ready(rows)
-                    pending = _launch_tiled(beta + 1) if beta + 1 < n_batch else None
-                    with timing.section("zeta_fit.mubatch.zstore_write"):
-                        for store, r in zip(stores, rows):
-                            store.write_batch(beta, r, consume_rows=(len(stores) == 1))
-                            if len(stores) > 1:
-                                store.sync()          # one handle's collective writes at a time
-                    # r would otherwise retain the last output across the next launch.
-                    del r
-                    rows = None
-                    t_batch += time.perf_counter() - t0
-                    n_run += 1
-                    progress.step()
-                    if n_run % 10 == 0:
-                        log.debug(_host_mem(f"after μ-batch {n_run}"))
-                    if split_kernels and beta in (1, 2):
-                        args = launch_args(beta, mb)
-                        t_stage = {}
-                        for stage, kfn in list(split_kernels.items()) + [('full', kernel)]:
-                            ts = time.perf_counter()
-                            jax.block_until_ready(kfn(*args))
-                            t_stage[stage] = time.perf_counter() - ts
-                        names = ['source', 'planes', 'kconv', 'full']
-                        log.debug(f"[mubatch_dbg] batch {beta + 1} route-G split (s): " + " ".join(
-                            f"{n}={t_stage[n] - (t_stage[names[i - 1]] if i else 0.0):.3f}"
-                            for i, n in enumerate(names)) + f" total={t_stage['full']:.3f}")
-                    if debug_print_enabled():
-                        log.debug(f"[mubatch_dbg] batch={beta + 1}/{n_batch} "
-                                 f"{1e3 * (time.perf_counter() - t0):.0f}ms "
-                                 f"write_total={sum(st.t_write for st in stores):.2f}s")
-    except BaseException:
-        _loop_failed = True
-        raise
+        # ---- ζ = C⁻¹ Z, held lazily; written only for a file consumer --------
+        _finalize_zeta_files(
+            channels=channels, stores=stores, zetas=zetas,
+            mesh_xy=mesh_xy, meta=meta, Q=Q, ngkmax=ngkmax,
+            defer_zeta_write=defer_zeta_write, print_fn=print_fn)
+        _fit_succeeded = True
+        return zetas, n_run, n_batch
     finally:
-        for _st in stores:
-            if hasattr(_st, "_wait_async"):
-                _st._wait_async(suppress_error=_loop_failed)
-        if rows is not None:
-            jax.block_until_ready(rows)
-            rows = None
-        if pending is not None:
-            jax.block_until_ready(pending)
-            pending = None
-        if host_pipeline is not None:
-            if host_pipeline.h2d_chunks > 0:
-                _h2d_summary = (
-                    f"{host_pipeline.h2d_bytes / 1e9:.2f} GB in {host_pipeline.h2d_chunks} chunks "
-                    f"(enqueue {host_pipeline.h2d_enqueue_s:.2f} s)"
-                )
-            host_pipeline.close()
-            host_pipeline = None
-        if use_host_psi and release_host_psi and parent_psi is not None:
-            parent_psi.release()
-    _fit_details = []
-    if charge_rank_text:
-        _fit_details.append(("effective rank", charge_rank_text))
-    if _h2d_summary is not None:
-        _fit_details.append(("host psi H2D", _h2d_summary))
-    progress.finish(details=tuple(_fit_details))
-    cbar = None
-    log.debug(_host_mem("pre-V_q (Z store full)"))
-    log.debug(f"  μ-batch timing: {n_run} batches {t_batch:.2f}s (store write incl. "
-             f"the wait on the in-flight batch {sum(st.t_write for st in stores):.2f}s, "
-             f"{resolved_plan.placement}, overlapped with the next batch)")
-
-    # ---- ζ = C⁻¹ Z, held lazily; written only for a file consumer --------
-    _finalize_zeta_files(
-        channels=channels, stores=stores, zetas=zetas,
-        mesh_xy=mesh_xy, meta=meta, Q=Q, ngkmax=ngkmax,
-        defer_zeta_write=defer_zeta_write, print_fn=print_fn)
-    return zetas, n_run, n_batch
+        if not _fit_succeeded:
+            for _st in stores:
+                if hasattr(_st, "close"):
+                    try:
+                        _st.close(collective=False, suppress_error=True)
+                    except TypeError:
+                        try:
+                            _st.close()
+                        except BaseException as _exc:
+                            log.debug("error unwind: ZStore.close() failed: %s", _exc)
+                    except BaseException as _exc:
+                        log.debug("error unwind: ZStore.close() failed: %s", _exc)
 
 
 def _cct_factor_peak_bytes(
@@ -906,12 +953,16 @@ def should_stage_charge_cct_host(
     n_rmu_padded: int,
     faces_bytes: float,
     mubatch_plan=None,
+    psi_g_dev_bytes: float = 0.0,
+    ctx1_pending_bytes: float | None = None,
 ) -> bool:
     """Single source of truth for charge-channel ``C_q`` / ``B_q`` host staging.
 
     Shared by :func:`fit_zeta_to_h5` and :mod:`gw.gw_init` (``precompile_cct_ahead``)
     so ahead-of-time CCT compilation always matches the runtime ``return_q_host_spill``
-    flag without a cold main-thread recompile.
+    flag without a cold main-thread recompile.  Aligned with ``common/memory_plan.py``
+    and the ``zeta_fit.cholesky`` peak estimator (includes ``ctx1_pending`` and
+    resident ``psi_G_dev``).
     """
     from common.collectives import tier_pin_policy as _tier_pin_pol
     from distrib_la import mesh_platform as _mesh_platform
@@ -941,15 +992,23 @@ def should_stage_charge_cct_host(
         if (mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0))
         else 0.0
     )
+    if ctx1_pending_bytes is not None:
+        ctx_extra = max(0.0, float(ctx1_pending_bytes))
+    elif (not is_cpu) and ranks > 1:
+        from lxkit import memory as _lx_mem
+        ctx_extra = float(_lx_mem.contexts().at(ranks))
+    else:
+        ctx_extra = 0.0
+    psi_dev = max(0.0, float(psi_g_dev_bytes))
     eigh_extra = (
         (3.0 if int(n_q_disk) > 1 else 4.0) if is_cuda
         else (5.0 if int(n_q_disk) > 1 else 6.0)
-    ) * m_bytes
+    ) * m_bytes + ctx_extra
     fac_needs_1q_host = bool(
         (not is_cpu)
         and (int(n_q_disk) > 1)
         and (budget_est > 0.0)
-        and (float(faces_bytes) + qm_bytes + eigh_extra > budget_est)
+        and (psi_dev + float(faces_bytes) + qm_bytes + eigh_extra > budget_est)
     )
     b_plan_staged = bool(getattr(mubatch_plan, "b_host_staged", False))
     if tier_pin == "gpu" and not fac_needs_1q_host:
@@ -1021,7 +1080,12 @@ def _release_fit_channels_and_zstores(channels, precomputed_zstores) -> None:
         for zs in list(precomputed_zstores.values()):
             if zs is not None and hasattr(zs, "close"):
                 try:
-                    zs.close()
+                    zs.close(collective=False, suppress_error=True)
+                except TypeError:
+                    try:
+                        zs.close()
+                    except BaseException as exc:
+                        log.debug("error unwind: ZStore.close() failed: %s", exc)
                 except BaseException as exc:
                     log.debug("error unwind: ZStore.close() failed: %s", exc)
 
@@ -1192,7 +1256,22 @@ def fit_zeta_to_h5(
             int(psi_mun_parent.shape[1]) != _ns_face
             or int(psi_mun_parent.shape[3]) != _nb_face):
         raise ValueError("fit_zeta_to_h5: parent face band/spin extents differ.")
-    _off = int(band_range_full[0])
+    _face_b0 = int(getattr(meta, "b_id_0", band_range_full[0]))
+    if int(band_range_full[0]) < _face_b0:
+        raise ValueError(
+            f"fit_zeta_to_h5: fit band_range_full={band_range_full} starts before "
+            f"parent face band origin meta.b_id_0={_face_b0}"
+        )
+    _b_hi_face = min(
+        int(band_range_full[1]),
+        int(getattr(meta, "b_id_4_user", 0) or band_range_full[1]),
+    )
+    if (_b_hi_face - _face_b0) > _nb_face:
+        raise ValueError(
+            f"fit_zeta_to_h5: fit window [{band_range_full[0]}, {_b_hi_face}) exceeds "
+            f"parent face bands [{_face_b0}, {_face_b0 + _nb_face})"
+        )
+    _off = _face_b0
     _idx = np.arange(_nb_face)
     weight_l_face = jnp.asarray(np.where(
         (_idx >= _left_log[0] - _off)
@@ -1312,8 +1391,9 @@ def fit_zeta_to_h5(
         _b_hi_pre = min(int(band_range_full[1]),
                         int(getattr(meta, "b_id_4_user", 0) or band_range_full[1]))
         _nb_pre = _b_hi_pre - _b_lo_pre
-        _wl_pre = np.asarray(jax.device_get(weight_l_face))[:_nb_pre]
-        _wr_pre = np.asarray(jax.device_get(weight_r_face))[:_nb_pre]
+        _band_off_pre = _b_lo_pre - _face_b0
+        _wl_pre = np.asarray(jax.device_get(weight_l_face))[_band_off_pre:_band_off_pre + _nb_pre]
+        _wr_pre = np.asarray(jax.device_get(weight_r_face))[_band_off_pre:_band_off_pre + _nb_pre]
         if _nb_p_pre != _nb_pre:
             _wl_pre = np.pad(_wl_pre, (0, _nb_p_pre - _nb_pre))
             _wr_pre = np.pad(_wr_pre, (0, _nb_p_pre - _nb_pre))
@@ -1344,9 +1424,10 @@ def fit_zeta_to_h5(
         )
         _use_psi_face_pre = (
             psi_nmu_parent is not None
+            and _band_off_pre >= 0
             and int(psi_nmu_parent.shape[0]) == _n_par_pre
             and int(psi_nmu_parent.shape[3]) == int(n_rmu_padded)
-            and int(psi_nmu_parent.shape[1]) >= _nb_pre
+            and int(psi_nmu_parent.shape[1]) >= _band_off_pre + _nb_pre
             and int(psi_nmu_parent.shape[2]) >= int(meta.nspinor)
         )
         _kern_args_pre = dict(
@@ -1355,7 +1436,8 @@ def fit_zeta_to_h5(
             nb_l_split=_nb_l_split_pre,
             use_psi_face=_use_psi_face_pre,
             on_grid=_on_grid_pre,
-            zero_small_spinors=_zero_small_pre)
+            zero_small_spinors=_zero_small_pre,
+            band_offset=_band_off_pre)
         _rep_sh = NamedSharding(mesh_xy, P())
         _rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
         _g_sh = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
@@ -1529,6 +1611,12 @@ def fit_zeta_to_h5(
                 _c_qm_bytes = float(n_q_disk) * _c_m_bytes
                 from distrib_la import mesh_platform as _mesh_platform_c
                 _c_is_cuda = (_mesh_platform_c(mesh_xy) == "CUDA")
+                _c_n_loc = max(1, len(mesh_xy.local_devices))
+                _c_psi_g_dev = (
+                    float(parent_psi.psi_G.size * parent_psi.psi_G.dtype.itemsize) / float(_c_ranks)
+                    if (parent_psi is not None and getattr(parent_psi, "psi_G", None) is not None)
+                    else 0.0
+                )
                 _c_host_staged = bool(
                     v == 0
                     and should_stage_charge_cct_host(
@@ -1537,6 +1625,7 @@ def fit_zeta_to_h5(
                         n_rmu_padded=n_rmu_padded,
                         faces_bytes=_faces_bytes,
                         mubatch_plan=mubatch_plan,
+                        psi_g_dev_bytes=_c_psi_g_dev,
                     )
                 )
                 _c_disk_spill = False
@@ -1549,11 +1638,17 @@ def fit_zeta_to_h5(
                             _c_host_budget = float(_hbp(0.80))
                         except Exception:
                             _c_host_budget = None
+                    if isinstance(precomputed_zstores, dict):
+                        for _zs in precomputed_zstores.values():
+                            if _zs is not None and hasattr(_zs, "sync"):
+                                _zs.sync()
                     _c_live_host = _estimate_live_host_bytes_for_cct(
                         parent_psi, precomputed_zstores, channels,
                     )
+                    from runtime.aot_memory import agreed_chunk as _agreed_chunk
+                    _c_live_host = float(-_agreed_chunk(-int(_c_live_host)))
                     _c_disk_spill = _should_disk_q(
-                        qm_bytes=_c_qm_bytes,
+                        qm_bytes=_c_qm_bytes * float(_c_n_loc),
                         host_budget_bytes=_c_host_budget,
                         live_host_bytes=_c_live_host,
                         is_cpu=_is_cpu_mesh,
@@ -1565,7 +1660,11 @@ def fit_zeta_to_h5(
                             if _out_ref
                             else os.path.join(os.getcwd(), "tmp")
                         )
-                _pass_pad_diag = bool(need_pad_diag and not (v == 0 and _c_disk_spill))
+                # Transverse channels (v != 0) use LU/inverse and need regularized
+                # pad diagonals when interleaved; charge (v == 0) uses rank_truncate
+                # eigh and excludes pad modes identically via pad_mask across GPU,
+                # QHostSpill, and QDiskSpill (never injects fake pad eigenvalues).
+                _pass_pad_diag = bool(need_pad_diag and v != 0)
                 C_q = c_q_from_psi_sm(
                     kgrid=kgrid, mesh_xy=mesh_xy,
                     psi_mun_parent=psi_mun_parent, psi_nmu_parent=psi_nmu_parent,
@@ -1698,18 +1797,20 @@ def fit_zeta_to_h5(
                                 else (_eigh_qm if _will_1q_spill else 0.0)
                             )
                     if not _is_cpu_mesh:
-                        try:
-                            from common.gpu_utils import shared_device_room as _shared_dev_room
-                            _raw_room = _shared_dev_room("zeta_fit.cholesky")
-                            _eigh_room = (
-                                float(max(0, int(_raw_room)))
-                                if isinstance(_raw_room, (int, float))
-                                else 0.0
-                            )
-                        except Exception:
-                            _eigh_room = None
+                        from common.gpu_utils import shared_device_room as _shared_dev_room
+                        _raw_room = _shared_dev_room("zeta_fit.cholesky")
+                        _eigh_room = (
+                            float(max(0, int(_raw_room)))
+                            if isinstance(_raw_room, (int, float))
+                            else 0.0
+                        )
                     psi_nmu_parent = None
                     psi_mun_parent = None
+                _charge_pad_mask = (
+                    (~np.asarray(mu_basis.active_mask, dtype=bool))
+                    if (v == 0 and need_pad_diag and mu_basis is not None)
+                    else None
+                )
                 try:
                     with _vacate_psi_faces(
                         _vac_carrier,
@@ -1723,7 +1824,13 @@ def fit_zeta_to_h5(
                         try:
                             _factor = factor_c_q(
                                 C_q_flat, mesh_xy, vertex_mu_L=v,
-                                n_rmu_logical=n_rmu_solve, solver_kind=_kind,
+                                n_rmu_logical=(
+                                    int(n_rmu)
+                                    if (v == 0 and _charge_pad_mask is not None)
+                                    else n_rmu_solve
+                                ),
+                                pad_mask=_charge_pad_mask,
+                                solver_kind=_kind,
                                 zeta_rcond=zeta_rcond, consume=(v == 0),
                                 return_q_host_spill=_c_host_staged,
                                 use_disk_spill=_c_disk_spill,
@@ -2103,7 +2210,8 @@ class _Tier3ChannelRunner:
             s0_peak_c = zmb.route_g_host_stage0_peak_bytes(
                 n_src=n_par, n_pc=n_pc_c, ns=self.ns_out, b=int(mb_c.b), c=int(mb_c.c),
                 ngk_l=ngk_l, P=P_, nb_c_max=max(nb_c_1_c, nb_c_2_c),
-                equal_windows=False, rows_bytes=rows_bytes)
+                equal_windows=False, rows_bytes=rows_bytes,
+                fft_box_vol=int(np.prod(fft_grid)))
             return max(d_bytes_c + rows_bytes, s0_peak_c - compiled_new_bytes(compiled))
 
         n_pg_plan = int(plan.r_sub)
@@ -2175,13 +2283,16 @@ class _Tier3ChannelRunner:
                 )
 
         b = int(mb.b)
-        host_budget = min(plan.host_budget_bytes, host_bytes_per_process(_ZSTORE_HOST_FRAC))
+        n_loc_dev = max(1, len(mesh_xy.local_devices))
+        host_budget = min(
+            plan.host_budget_bytes,
+            host_bytes_per_process(_ZSTORE_HOST_FRAC) / float(n_loc_dev),
+        )
         if host_budget_cap is not None:
             host_budget = max(0.0, min(host_budget, float(host_budget_cap)))
         if jax.default_backend() == 'cpu':
-            devices = jax.local_device_count()
-            fit_host_bytes = -agreed_chunk(-int(fit_new_bytes) * devices)
-            host_budget = max(0.0, min(host_budget, memory.room(bucketed=False) * devices)
+            fit_host_bytes = -agreed_chunk(-int(fit_new_bytes))
+            host_budget = max(0.0, min(host_budget, memory.room(bucketed=False))
                               - fit_host_bytes)
         store_bytes, placement = zstore_layout(
             Q, int(mb.n_batch) * b, int(self.g_axis.carrier),
@@ -2476,11 +2587,16 @@ class _Tier3ChannelRunner:
                         if self.is_host_passes:
                             jax.block_until_ready(rows)
                         pending = _launch_pass_tiled(beta + 1) if beta + 1 < n_batch else None
+                        leaf_ids = [
+                            id(a) for r_item in rows
+                            for a in (r_item if isinstance(r_item, tuple) else (r_item,))
+                        ]
+                        rows_uniq = len(set(leaf_ids)) == len(leaf_ids)
                         with timing.section("zeta_fit.mubatch.zstore_write"):
                             for st, r in zip(self._store_list, rows):
                                 st.write_batch(
                                     beta, r, accumulate=accumulate,
-                                    consume_rows=(len(self._store_list) == 1),
+                                    consume_rows=rows_uniq,
                                 )
                                 if len(self._store_list) > 1:
                                     st.sync()
@@ -2648,21 +2764,22 @@ def stream_parent_psi_and_zstores(
         bool(ns_load == 4 and int(meta.nspinor) == 4 and tuple(vertices) == (0,)
              and bispinor_lift == LARGE_BLOCK_LIFT)
     )
-    # Coordinate host RAM budget across live Tier-3 psi slabs + ALL channel runners
-    # (charge + transverse) so demand-paged ZStores never jointly exceed host RAM.
+    # Coordinate per-device host RAM budget across live Tier-3 psi slabs + ALL
+    # channel runners (charge + transverse) so demand-paged ZStores never jointly
+    # exceed host RAM (all quantities uniformly in per-device bytes).
     _n_local_dev = max(1, len(mesh_xy.local_devices))
     _psi_slab_bands = nb_l_car if (symmetric_mode and len(sym_blocks) == 1) else (nb_l_car + nb_r_car)
     _psi_slab_host_bytes = (
-        float(n_par * _psi_slab_bands * ns_load * ngk_l * 16 * _n_local_dev)
+        float(n_par * _psi_slab_bands * ns_load * ngk_l * 16)
         if is_host_passes else 0.0
     )
     _b_host_reserve = (
-        float(16 * int(sphere_idx.shape[0]) * int(meta.n_rmu_padded) ** 2 // P_ * _n_local_dev)
+        float(16 * int(sphere_idx.shape[0]) * int(meta.n_rmu_padded) ** 2 // P_)
         if getattr(plan, "b_host_staged", False) else 0.0
     )
     _rem_host_budget = max(
         0.0,
-        float(_host_bytes_per_proc(_T3_ZSTORE_HOST_FRAC))
+        float(_host_bytes_per_proc(_T3_ZSTORE_HOST_FRAC)) / float(_n_local_dev)
         - max(_psi_slab_host_bytes, _b_host_reserve),
     )
     import contextlib
@@ -2864,6 +2981,12 @@ def stream_parent_psi_and_zstores(
                     pend = state["pending_g"]
                     state["pending_g"] = None
                     _apply_sym_chunk(*pend)
+                if state["blk_idx"] >= len(sym_blocks):
+                    # Trailing [b4_fit, b4_full) tail (zeta_nband < b4): faces only!
+                    raw = g_box.pop()
+                    if hasattr(raw, "delete") and is_host_passes and not raw.is_deleted():
+                        raw.delete()
+                    return
                 conj_dev, d2h_started = _start_conj_chunk(g_box.pop())
                 if _sym_completes_block(lo, wc) or (is_host_passes and not d2h_started):
                     # Flush immediately at pass boundaries or when chunk > 512 MiB (no async D2H overlap).

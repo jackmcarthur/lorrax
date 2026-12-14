@@ -1644,7 +1644,15 @@ def open_restart_bundle_v3_session(
                 if hasattr(io, "prepare_contig_write"):
                     io.prepare_contig_write(tuple(_contig_batch_names))
 
-            def _write_1q_maybe_contig(slab_1q, q_idx: int, *, _nm=name, _sh=shape, _is3d=_is_3d_face_name):
+            def _write_1q_maybe_contig(
+                slab_1q,
+                q_idx: int,
+                *,
+                delete: bool = True,
+                _nm=name,
+                _sh=shape,
+                _is3d=_is_3d_face_name,
+            ):
                 mu_p = int(slab_1q.shape[1]) if hasattr(slab_1q, "shape") and len(slab_1q.shape) == 3 else 0
                 if _is3d and mu_p > 0 and mu_p == int(slab_1q.shape[2]) and (mu_p % _world == 0):
                     if io.prepare_contig_write((_nm,)):
@@ -1655,7 +1663,7 @@ def open_restart_bundle_v3_session(
                             valid_shape=(1, int(_sh[1]), int(_sh[2])),
                             async_contig=True,
                             overlap=True,
-                            delete=True,
+                            delete=bool(delete),
                         )
                         return
                 write_1q_face_sharded(io, _nm, slab_1q, mesh, offset_q=int(q_idx))
@@ -1694,10 +1702,7 @@ def open_restart_bundle_v3_session(
                 for q0 in range(nq_w):
                     slab = arr if nq_w == 1 else arr[q0:q0 + 1]
                     try:
-                        if slab is arr:
-                            write_1q_face_sharded(io, name, slab, mesh, offset_q=q0)
-                        else:
-                            _write_1q_maybe_contig(slab, q0)
+                        _write_1q_maybe_contig(slab, q0, delete=(slab is not arr))
                     finally:
                         if slab is not arr and isinstance(slab, jax.Array) and not slab.is_deleted():
                             slab.delete()
@@ -2894,16 +2899,7 @@ def read_coarse_interactions(filename, input_file, mesh_xy, *, include_interacti
     return payload
 
 
-@functools.lru_cache(maxsize=32)
-def _face_zeros_1q_program(mesh_xy, mu_pad: int, dtype):
-    """Cached zero-allocator for a 1-q ``(1, mu_pad, mu_pad)`` face tile."""
-    sh = NamedSharding(mesh_xy, P(None, "x", "y"))
-
-    @functools.partial(jax.jit, out_shardings=sh)
-    def _zeros():
-        return jnp.zeros((1, int(mu_pad), int(mu_pad)), dtype)
-
-    return _zeros
+from ._slab_io_contig import _face_zeros_1q_program
 
 
 @functools.lru_cache(maxsize=32)
@@ -3479,13 +3475,21 @@ class DiskVStaticSource:
                 dtype=self.dtype,
                 host_avail_bytes=host_avail_bytes,
             )
+            if pf.is_contig:
+                # Detach the pure-POSIX prefetcher before closing the idle
+                # read-only PHDF5 SlabIO so sio.close() releases the PHDF5
+                # handle cleanly without tearing down pf._row3d_pf or forcing
+                # fallback onto a closed SlabIO.
+                pf.detach_slab_io()
         except BaseException:
             sio.close()
             raise
         if pf.is_contig:
-            # Close the idle collective PHDF5 handle immediately once pure-POSIX
-            # SlabPrefetcher is active (uses its own O_RDONLY fd, never touches sio).
-            sio.close()
+            try:
+                sio.close()
+            except BaseException:
+                pf.close(suppress_error=True)
+                raise
             with pf:
                 self._session_pf = pf
                 self._session_sio = None
@@ -3578,13 +3582,30 @@ class DiskVStaticSource:
         # reads ONLY the local (r0:r1, c0:c1) box directly from disk (0 unused rows, 0 GPU bounce).
         is_ident = (self.mu_basis is None) or bool(getattr(self.mu_basis, "is_identity", False))
         if is_ident and self._session_pf is None and self._session_sio is None:
-            contig = SlabIO.open_contig_local(
-                self.path,
-                {self.dataset_name: (None, self.dtype)},
-                mode="r",
-                mesh=self.mesh_xy,
-                require_committed=True,
-            )
+            from common.collectives import agree_io_error
+
+            contig = None
+            open_err: BaseException | None = None
+            try:
+                contig = SlabIO.open_contig_local(
+                    self.path,
+                    {self.dataset_name: (None, self.dtype)},
+                    mode="r",
+                    mesh=self.mesh_xy,
+                    require_committed=True,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                open_err = exc
+            try:
+                agree_io_error(
+                    open_err,
+                    path=self.path,
+                    stage=f"restart.read_subtile_3d.open.{self.dataset_name}",
+                )
+            except BaseException:
+                if contig is not None:
+                    contig.close()
+                raise
             if contig is not None:
                 ml = self.n_can // px
                 nl = self.n_can // py
@@ -3593,25 +3614,34 @@ class DiskVStaticSource:
                     devs[ix, iy]: (ix, iy) for ix in range(px) for iy in range(py)
                 }
                 shards = []
-                with contig:
-                    for dev in self.mesh_xy.local_devices:
-                        ix, iy = coord_map[dev]
-                        g_r0 = ix * ml + r0
-                        g_r1 = min(ix * ml + r1, self.mu_logical)
-                        g_c0 = iy * nl + c0
-                        g_c1 = min(iy * nl + c1, self.mu_logical)
-                        vr = max(0, g_r1 - g_r0)
-                        vc = max(0, g_c1 - g_c0)
-                        buf = np.zeros((nq, h_sub, w_sub), dtype=self.dtype)
-                        if vr > 0 and vc > 0:
-                            for q_i in range(nq):
-                                blk = contig.read_block(
-                                    self.dataset_name,
-                                    (int(self.disk_rows[q_i]), g_r0, g_c0),
-                                    (1, vr, vc),
-                                )
-                                buf[q_i, :vr, :vc] = blk[0]
-                        shards.append((dev, buf))
+                read_err: BaseException | None = None
+                try:
+                    with contig:
+                        for dev in self.mesh_xy.local_devices:
+                            ix, iy = coord_map[dev]
+                            g_r0 = ix * ml + r0
+                            g_r1 = min(ix * ml + r1, self.mu_logical)
+                            g_c0 = iy * nl + c0
+                            g_c1 = min(iy * nl + c1, self.mu_logical)
+                            vr = max(0, g_r1 - g_r0)
+                            vc = max(0, g_c1 - g_c0)
+                            buf = np.zeros((nq, h_sub, w_sub), dtype=self.dtype)
+                            if vr > 0 and vc > 0:
+                                for q_i in range(nq):
+                                    blk = contig.read_block(
+                                        self.dataset_name,
+                                        (int(self.disk_rows[q_i]), g_r0, g_c0),
+                                        (1, vr, vc),
+                                    )
+                                    buf[q_i, :vr, :vc] = blk[0]
+                            shards.append((dev, buf))
+                except BaseException as exc:  # noqa: BLE001
+                    read_err = exc
+                agree_io_error(
+                    read_err,
+                    path=self.path,
+                    stage=f"restart.read_subtile_3d.read.{self.dataset_name}",
+                )
                 return restore_from_host(
                     HostSpill(
                         shape=(nq, px * h_sub, py * w_sub),
@@ -6879,23 +6909,32 @@ def _fix_sphere_wrap(zx):
                  f"sphere-derived center")
 
 
-def _zeta_parent_tables(restart_file, nq, kgrid):
+def _zeta_parent_tables(restart_file, nq, kgrid, *, mesh=None):
     """Stored ζ parent labels and authenticated ``QirrTables`` from paired V.
 
     The copied WFN header names stored k rows, which need not be the q-IBZ
     parents the ζ writer selected. Reading their prefix is not a q map.
     """
-    from symmetry_maps import read_tensor, read_tables
-    _, header = read_tensor(restart_file, "V_qmunu", metadata_only=True)
-    if header.table_hash is None:
-        raise ValueError("GATE vq_zeta_q_labels: IBZ ζ needs the paired V q-star tables")
-    tables = read_tables(restart_file, "V_qmunu")
-    q = np.asarray(tables.q_irr_frac, dtype=np.float64)
-    if (q.shape != (int(nq), 3)
-            or int(tables.n_q_full) != int(np.prod(kgrid))):
-        raise ValueError("GATE vq_zeta_q_labels: ζ parent extent/grid disagrees "
-                         "with the paired V q-star tables")
-    return np.array(q, copy=True), tables
+    def _read():
+        from symmetry_maps import read_tensor, read_tables
+        _, header = read_tensor(restart_file, "V_qmunu", metadata_only=True)
+        if header.table_hash is None:
+            raise ValueError("GATE vq_zeta_q_labels: IBZ ζ needs the paired V q-star tables")
+        tables = read_tables(restart_file, "V_qmunu")
+        q = np.asarray(tables.q_irr_frac, dtype=np.float64)
+        if (q.shape != (int(nq), 3)
+                or int(tables.n_q_full) != int(np.prod(kgrid))):
+            raise ValueError("GATE vq_zeta_q_labels: ζ parent extent/grid disagrees "
+                             "with the paired V q-star tables")
+        return np.array(q, copy=True), _pack_qirr_tables(tables)
+
+    q, packed = rank0_read_payload(
+        restart_file,
+        stage="restart.zeta_parent_tables",
+        read=_read,
+        mesh=mesh,
+    )
+    return q, _unpack_qirr_tables(packed)
 
 
 def _zeta_parent_qpoints(restart_file, nq, kgrid):
@@ -6970,218 +7009,200 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
             from zeta_loader import probe_zeta_file
             zeta_lattice = probe_zeta_file(zeta_file).centroid_lattice
     zl = open_zeta(zeta_file, mesh=mesh, centroid_lattice=zeta_lattice)
-    if box is None:
-        box = tuple(int(v) for v in np.asarray(zl.fft_grid).astype(int))
-    lattice = zeta_lattice or box
-    zx["_zeta_loader"] = zl
-    zx["ZG"] = _ZetaGTiles(zl, path=zeta_file,
-                           mu_carrier=int(zx["psi"].shape[-1]))
-    # ``ngk_per_q`` is ``isdf_header/ngk`` (the per-q ζ SPHERE size).
-    # ``zl.ngk`` is a DIFFERENT array — ``mf_header/kpoints/ngk``, the
-    # WFN's per-k G count, bound by ``bind_mf_attrs``.  Reading the wrong
-    # one truncates every sphere silently.
-    zx["gvec"] = np.asarray(zl.gvec_components).astype(np.int64)
-    zx["ngk"] = np.asarray(zl.ngk_per_q).astype(int)
-    fg = np.asarray(zl.fft_grid).astype(int)
-    qraw = np.array(zl.kpoints, copy=True)
-    zx["adot"] = np.asarray(zl.adot)
-    blat = float(np.real(zl.blat))
-    # BGW stores bvec in units of blat = 2π/alat; physical bohr⁻¹
-    # (|bvec^T g|² in Ry) needs the blat factor (measured: 10.4%
-    # makeVq-vs-disk residual without it).
-    zx["bvec"] = np.asarray(zl.bvec) * blat
-    zx["celvol"] = float(np.real(zl.cell_volume))
-    rmu_idx = np.asarray(zl.r_mu_fft_idx).astype(int)
-    if int(rmu_idx.shape[0]) != int(zx["n_mu_logical"]):
-        raise ValueError("VQ restart and zeta metadata disagree on logical centroids")
-    if agreed_path_exists(restart_file, is_file=True, mesh=mesh):
-        from file_io.wfn_basis import centroid_table_md5 as _cent_md5
-        def _read_vq_restart_stamps():
-            with open_h5_settled(restart_file, "r") as _rf:
-                _cm = _decode_attr_str(_rf.attrs.get("centroids_charge_md5"))
-                _rfp = None
-                from file_io.qp_wfn import QP_STATE_SOURCE_DATASET as _QP_DS
-                if _QP_DS in _rf:
-                    try:
-                        _raw = _rf[_QP_DS][()]
-                        _b = _raw if isinstance(_raw, bytes) else np.asarray(_raw).tobytes()
-                        _obj = json.loads(_b.decode("utf-8", "strict").rstrip("\x00"))
-                        if isinstance(_obj, dict):
-                            _rfp = _obj.get("wfn_fingerprint")
-                    except Exception:
-                        _rfp = None
-                return _cm, _rfp
-        _stamped_c_md5, _r_fp = rank0_read_payload(
-            restart_file, stage="restart.read_vq_payload.stamps",
-            read=_read_vq_restart_stamps, mesh=mesh,
-        )
-        if _stamped_c_md5:
-            _zeta_c_md5 = _cent_md5(rmu_idx, lattice, box)
-            if str(_zeta_c_md5) != str(_stamped_c_md5):
-                raise ValueError(
-                    f"GATE vq_zeta_centroids_mismatch: {zeta_file} centroid table md5="
-                    f"{_zeta_c_md5!r} disagrees with {restart_file} centroids_charge_md5="
-                    f"{_stamped_c_md5!r}; regenerate matching zeta_q.h5 and restart bundle."
-                )
-        _z_prov_raw = getattr(zl, "fit_provenance", None)
-        _z_fp = None
-        if _z_prov_raw:
-            try:
-                _z_prov = json.loads(str(_z_prov_raw))
-                if isinstance(_z_prov, dict):
-                    _z_fp = _z_prov.get("wfn_fingerprint")
-            except Exception:
-                _z_fp = None
-        if _r_fp and _z_fp and str(_r_fp) != str(_z_fp):
-            raise ValueError(
-                f"GATE vq_zeta_wfn_mismatch: {zeta_file} wfn_fingerprint={_z_fp!r} "
-                f"disagrees with {restart_file} wfn_fingerprint={_r_fp!r}; "
-                "regenerate matching zeta_q.h5 and restart bundle."
+    try:
+        if box is None:
+            box = tuple(int(v) for v in np.asarray(zl.fft_grid).astype(int))
+        lattice = zeta_lattice or box
+        zx["_zeta_loader"] = zl
+        zx["ZG"] = _ZetaGTiles(zl, path=zeta_file,
+                               mu_carrier=int(zx["psi"].shape[-1]))
+        # ``ngk_per_q`` is ``isdf_header/ngk`` (the per-q ζ SPHERE size).
+        # ``zl.ngk`` is a DIFFERENT array — ``mf_header/kpoints/ngk``, the
+        # WFN's per-k G count, bound by ``bind_mf_attrs``.  Reading the wrong
+        # one truncates every sphere silently.
+        zx["gvec"] = np.asarray(zl.gvec_components).astype(np.int64)
+        zx["ngk"] = np.asarray(zl.ngk_per_q).astype(int)
+        fg = np.asarray(zl.fft_grid).astype(int)
+        qraw = np.array(zl.kpoints, copy=True)
+        zx["adot"] = np.asarray(zl.adot)
+        blat = float(np.real(zl.blat))
+        # BGW stores bvec in units of blat = 2π/alat; physical bohr⁻¹
+        # (|bvec^T g|² in Ry) needs the blat factor (measured: 10.4%
+        # makeVq-vs-disk residual without it).
+        zx["bvec"] = np.asarray(zl.bvec) * blat
+        zx["celvol"] = float(np.real(zl.cell_volume))
+        rmu_idx = np.asarray(zl.r_mu_fft_idx).astype(int)
+        if int(rmu_idx.shape[0]) != int(zx["n_mu_logical"]):
+            raise ValueError("VQ restart and zeta metadata disagree on logical centroids")
+        if agreed_path_exists(restart_file, is_file=True, mesh=mesh):
+            from file_io.wfn_basis import centroid_table_md5 as _cent_md5
+            def _read_vq_restart_stamps():
+                with open_h5_settled(restart_file, "r") as _rf:
+                    _cm = _decode_attr_str(_rf.attrs.get("centroids_charge_md5"))
+                    _rfp = None
+                    from file_io.qp_wfn import QP_STATE_SOURCE_DATASET as _QP_DS
+                    if _QP_DS in _rf:
+                        try:
+                            _raw = _rf[_QP_DS][()]
+                            _b = _raw if isinstance(_raw, bytes) else np.asarray(_raw).tobytes()
+                            _obj = json.loads(_b.decode("utf-8", "strict").rstrip("\x00"))
+                            if isinstance(_obj, dict):
+                                _rfp = _obj.get("wfn_fingerprint")
+                        except Exception:
+                            _rfp = None
+                    return _cm, _rfp
+            _stamped_c_md5, _r_fp = rank0_read_payload(
+                restart_file, stage="restart.read_vq_payload.stamps",
+                read=_read_vq_restart_stamps, mesh=mesh,
             )
-    rmu_idx = np.pad(rmu_idx, ((0, int(zx["psi"].shape[-1]) - rmu_idx.shape[0]), (0, 0)))
-    zx["zeta_cutoff"] = float(zl.zeta_cutoff_ry)
-    ifmax = np.asarray(zl.ifmax)
-    zx["nk"], zx["nb"], zx["ns"], zx["n_mu"] = zx["psi"].shape
-    zx["nq"] = zx["ZG"].shape[0]
-    zx["ngkmax"] = zx["ZG"].shape[2]
-    zx["nx"], zx["ny"], zx["nz"] = [int(x) for x in fg]
-    zx["n_rtot"] = zx["nx"] * zx["ny"] * zx["nz"]
-    _sym_mats = getattr(zl, "sym_matrices", None)
-    if _sym_mats is not None:
-        zx["sym_matrices"] = np.asarray(_sym_mats, dtype=np.int64)
-    _ntran = getattr(zl, "ntran", None)
-    if _ntran is not None:
-        zx["ntran"] = int(_ntran)
-    zx["qirr_tables"] = None
-    zx["q_storage"] = "ibz" if zx["nq"] != zx["nk"] else "full_bz"
-    if require_full_bz_zeta and zx["nq"] != zx["nk"]:
-        raise ValueError(
-            f"vq_interp needs FULL-BZ zeta storage: zeta_q.h5 has nq={zx['nq']} "
-            f"but the k-grid has nk={zx['nk']} (IBZ cascade active).  "
-            f"Regenerate the fit with full-BZ zeta, or wait for the IBZ-zeta "
-            f"unfold (deferred; must route through the one SymMaps sym-action).")
-    if not require_full_bz_zeta and zx["nq"] != zx["nk"]:
-        qraw, _qirr_tables = _zeta_parent_tables(restart_file, zx["nq"], zx["kgrid"])
-        zx["qirr_tables"] = _qirr_tables
-        log_fn(
-            f"  [vq_interp] IBZ ζ accepted: nq={zx['nq']}, full-BZ nk={zx['nk']} "
-            f"(authenticated paired V q-star tables; n_sym_spatial="
-            f"{int(_qirr_tables.n_sym_spatial)}).")
-    elif zx["nq"] == zx["nk"] and agreed_path_exists(restart_file, is_file=True, mesh=mesh):
-        # Even when zeta_q.h5 stores all full-BZ q, attach paired V q-star
-        # metadata (zero /V_qmunu payload reads) so prepare_coarse can run
-        # strictly on q_irr and unfold the derived V_SRc/Fch on device.
-        try:
-            from symmetry_maps import read_tables, read_tensor
-            _, _vhdr = read_tensor(restart_file, "V_qmunu", metadata_only=True)
-            if _vhdr.table_hash is not None:
-                _vtbl = read_tables(restart_file, "V_qmunu")
-                if (int(_vtbl.n_q_full) == int(zx["nk"])
-                        and int(_vtbl.n_q_irr) < int(zx["nk"])):
-                    zx["qirr_tables"] = _vtbl
-        except (OSError, KeyError, ValueError):
-            pass
-    # ── q LABELS FOR A FULL-BZ ζ WRITTEN FROM A SYMMETRY-REDUCED WFN ──────
-    # ``mf_header`` is copied verbatim from the WFN, so ``kpoints/rk`` holds
-    # the WFN's k-list — the IBZ when the mean-field run used symmetry.  The ζ
-    # historical full-BZ ζ writer stored:
-    # ``_bgw_wrap_q(sym.kvecs_asints) / kgrid`` (gw/isdf_fitting.py, the
-    # ``q_irr_frac is None`` branch).  On the MoS2 4x4 deck that is 16 ζ tiles
-    # against a 10-row ``rk``, and ``qraw[:nq]`` silently returned 10 rows —
-    # surfacing three lines later as the misleading "duplicate k labels in rk
-    # list" (job 7882499 cell exb64s).  Reconstruct the writer's own list.
-    #
-    # THIS IS NOT TAKEN ON TRUST.  ``run_gates`` rebuilds V from ζ at EVERY q
-    # and compares it against the stored ``V_qmunu[q]`` at 5e-6
-    # (``makeVq_vs_disk_Vqmunu_allq_max``).  A permuted or mis-wrapped q list
-    # cannot pass that: each q's ζ would be checked against a different q's
-    # stored tile.  That battery is opt-in (``sigma_freq_debug_output``): run
-    # it once on a deck that takes this path.
-    if qraw.shape[0] < zx["nq"]:
-        _kg = np.asarray(zx["kgrid"], dtype=np.float64)
-        _idx = np.stack(np.meshgrid(np.arange(_kg[0]), np.arange(_kg[1]),
-                                    np.arange(_kg[2]), indexing="ij"),
-                        axis=-1).reshape(-1, 3).astype(np.float64)
-        _wrapped = np.where(_idx > _kg[None, :] / 2.0, _idx - _kg[None, :], _idx)
-        qfull = _wrapped / _kg[None, :]
-        # Necessary condition: every k the mean-field header DOES carry must
-        # appear in the reconstruction (catches a transposed grid or the wrong
-        # wrap convention, both of which would otherwise reach run_gates as a
-        # confusing numerical failure).
-        _have = {tuple(np.rint(v * _kg).astype(int) % _kg.astype(int))
-                 for v in qfull}
-        _missing = [tuple(np.rint(v * _kg).astype(int) % _kg.astype(int))
-                    for v in qraw if tuple(np.rint(v * _kg).astype(int)
-                                           % _kg.astype(int)) not in _have]
-        if _missing:
+            if _stamped_c_md5:
+                _zeta_c_md5 = _cent_md5(rmu_idx, lattice, box)
+                if str(_zeta_c_md5) != str(_stamped_c_md5):
+                    raise ValueError(
+                        f"GATE vq_zeta_centroids_mismatch: {zeta_file} centroid table md5="
+                        f"{_zeta_c_md5!r} disagrees with {restart_file} centroids_charge_md5="
+                        f"{_stamped_c_md5!r}; regenerate matching zeta_q.h5 and restart bundle."
+                    )
+            _z_prov_raw = getattr(zl, "fit_provenance", None)
+            _z_fp = None
+            if _z_prov_raw:
+                try:
+                    _z_prov = json.loads(str(_z_prov_raw))
+                    if isinstance(_z_prov, dict):
+                        _z_fp = _z_prov.get("wfn_fingerprint")
+                except Exception:
+                    _z_fp = None
+            if _r_fp and _z_fp and str(_r_fp) != str(_z_fp):
+                raise ValueError(
+                    f"GATE vq_zeta_wfn_mismatch: {zeta_file} wfn_fingerprint={_z_fp!r} "
+                    f"disagrees with {restart_file} wfn_fingerprint={_r_fp!r}; "
+                    "regenerate matching zeta_q.h5 and restart bundle."
+                )
+        rmu_idx = np.pad(rmu_idx, ((0, int(zx["psi"].shape[-1]) - rmu_idx.shape[0]), (0, 0)))
+        zx["zeta_cutoff"] = float(zl.zeta_cutoff_ry)
+        ifmax = np.asarray(zl.ifmax)
+        zx["nk"], zx["nb"], zx["ns"], zx["n_mu"] = zx["psi"].shape
+        zx["nq"] = zx["ZG"].shape[0]
+        zx["ngkmax"] = zx["ZG"].shape[2]
+        zx["nx"], zx["ny"], zx["nz"] = [int(x) for x in fg]
+        zx["n_rtot"] = zx["nx"] * zx["ny"] * zx["nz"]
+        _sym_mats = getattr(zl, "sym_matrices", None)
+        if _sym_mats is not None:
+            zx["sym_matrices"] = np.asarray(_sym_mats, dtype=np.int64)
+        _ntran = getattr(zl, "ntran", None)
+        if _ntran is not None:
+            zx["ntran"] = int(_ntran)
+        zx["qirr_tables"] = None
+        zx["q_storage"] = "ibz" if zx["nq"] != zx["nk"] else "full_bz"
+        if require_full_bz_zeta and zx["nq"] != zx["nk"]:
             raise ValueError(
-                f"reconstructed full-BZ q list does not contain "
-                f"{len(_missing)} of the {qraw.shape[0]} mf_header k-points "
-                f"(e.g. {_missing[0]}); the on-disk q ordering is not the "
-                f"C-order wrapped {tuple(int(v) for v in zx['kgrid'])} grid "
-                f"this reconstruction assumes.")
-        log.info(f"  [vq_interp] zeta_q.h5 holds {zx['nq']} full-BZ q but "
-                 f"mf_header/kpoints/rk has only {qraw.shape[0]} (the WFN is "
-                 f"symmetry-reduced).  q labels reconstructed as the BGW-"
-                 f"wrapped C-order {tuple(int(v) for v in zx['kgrid'])} grid; "
-                 f"run_gates' per-q makeVq-vs-disk check (sigma_freq_debug_output) "
-                 f"verifies it.")
-        qraw = qfull
-    if qraw.shape != (zx["nq"], 3):
-        raise ValueError("GATE vq_zeta_q_labels: no exact stored ζ q-row labeling")
-    zx["qfr_raw"] = qraw
-    zx["qfr"] = zx["qfr_raw"] - np.round(zx["qfr_raw"])  # BGW-wrapped, pre half-fix
-    kg = zx["kgrid"]
-    zx["k_int"] = np.rint(zx["qfr_raw"] * kg[None, :]).astype(int) % kg[None, :]
-    zx["k_lookup"] = {tuple(v): i for i, v in enumerate(zx["k_int"])}
-    assert len(zx["k_lookup"]) == zx["nq"], "duplicate k labels in rk list"
-    zx["rmu_frac"] = rows_to_frac(rmu_idx, lattice)   # centroid frac coords s_μ
-    zx["nv"] = int(ifmax.ravel()[0])
-    assert np.all(ifmax == zx["nv"]), "ifmax not uniform over k"
-    _fix_sphere_wrap(zx)
-    if zx["nq"] != zx["nk"]:
-        _kg_i = tuple(int(v) for v in zx["kgrid"])
-        _kg_f = np.asarray(_kg_i, dtype=np.float64)
-        _idx_f = np.stack(
-            np.unravel_index(np.arange(int(zx["nk"])), _kg_i), axis=-1
-        ).astype(np.float64)
-        _qfull = np.where(_idx_f > _kg_f[None, :] / 2.0,
-                          _idx_f - _kg_f[None, :], _idx_f) / _kg_f[None, :]
-        # Keep the exact sphere-wrapped parent sign on identity representatives.
-        if zx.get("qirr_tables") is not None:
-            _irr = np.asarray(zx["qirr_tables"].irr_idx_q, dtype=np.int64)
-            _sym = np.asarray(zx["qirr_tables"].sym_idx_q, dtype=np.int64)
-            for _p in range(int(zx["nq"])):
-                _hits = np.flatnonzero((_irr == _p) & (_sym == 0))
-                if _hits.size == 1:
-                    _qfull[int(_hits[0])] = zx["qfr"][_p]
-        zx["qfr_full"] = _qfull
-    else:
-        zx["qfr_full"] = zx["qfr"]
-    # SCOPE, before anything expensive.  The stamp is scalar metadata read
-    # with serial h5py (safe on every rank, no SlabIO handle), and it is the
-    # deck's own record of which Coulomb kernel built ``V_qmunu`` — the one
-    # fact this module cannot derive from geometry.  NOT re-announced here:
-    # ``bse_io`` already prints ``describe_coulomb_policy_stamp`` once per
-    # driver run, and the row-23 log shows that line sitting one screen above
-    # the gate failures it explained.  The stamp was never missing; nothing
-    # READ it.  So the fix is a refusal that quotes it, not a second copy.
-    from file_io import read_coulomb_policy_from_h5
-    zx["policy"] = read_coulomb_policy_from_h5(restart_file)
-    # ``require_slab=False`` is the REFIT caller, and it is not a bypass of
-    # the scope check — it is the observation that the scope check is about a
-    # part of this module the refit never touches.  Both slab-only facts
-    # (:func:`slab_scope_violations`) are properties of the b26p long-range
-    # MODEL and of ``v_slab_on_set``; the refit fits ζ at the target Q and
-    # contracts it with the kernel :func:`make_v_on_set` hands it, which on a
-    # bulk deck is the producer's own.  The check therefore moved to
-    # ``build_vq_evaluator`` — the model build — rather than being weakened,
-    # so an interp/both run on a bulk deck refuses exactly as loudly as
-    # before, one call later and before anything expensive still.
-    if require_slab:
-        assert_slab_scope(zx["bvec"], qfr=zx["qfr"], policy=zx["policy"],
-                          source=restart_file)
-    return zx
+                f"vq_interp needs FULL-BZ zeta storage: zeta_q.h5 has nq={zx['nq']} "
+                f"but the k-grid has nk={zx['nk']} (IBZ cascade active).  "
+                f"Regenerate the fit with full-BZ zeta, or wait for the IBZ-zeta "
+                f"unfold (deferred; must route through the one SymMaps sym-action).")
+        if not require_full_bz_zeta and zx["nq"] != zx["nk"]:
+            qraw, _qirr_tables = _zeta_parent_tables(restart_file, zx["nq"], zx["kgrid"], mesh=mesh)
+            zx["qirr_tables"] = _qirr_tables
+            log_fn(
+                f"  [vq_interp] IBZ ζ accepted: nq={zx['nq']}, full-BZ nk={zx['nk']} "
+                f"(authenticated paired V q-star tables; n_sym_spatial="
+                f"{int(_qirr_tables.n_sym_spatial)}).")
+        elif zx["nq"] == zx["nk"] and agreed_path_exists(restart_file, is_file=True, mesh=mesh):
+            # Even when zeta_q.h5 stores all full-BZ q, attach paired V q-star
+            # metadata once via rank0_read_payload (avoiding P-way serial HDF5 opens).
+            def _read_vq_qirr_meta():
+                from symmetry_maps import dataset_q_storage, read_tables
+                with open_h5_settled(restart_file, "r") as _rf:
+                    if "V_qmunu" not in _rf or dataset_q_storage(_rf["V_qmunu"]) != "ibz":
+                        return None
+                    try:
+                        _vtbl = read_tables(_rf, "V_qmunu")
+                    except (KeyError, ValueError):
+                        return None
+                    if (int(_vtbl.n_q_full) == int(zx["nk"])
+                            and int(_vtbl.n_q_irr) < int(zx["nk"])):
+                        return _pack_qirr_tables(_vtbl)
+                return None
+
+            _packed_vtbl = rank0_read_payload(
+                restart_file, stage="restart.read_vq_payload.qirr_tables",
+                read=_read_vq_qirr_meta, mesh=mesh,
+            )
+            if _packed_vtbl is not None:
+                zx["qirr_tables"] = _unpack_qirr_tables(_packed_vtbl)
+        # ── q LABELS FOR A FULL-BZ ζ WRITTEN FROM A SYMMETRY-REDUCED WFN ──────
+        if qraw.shape[0] < zx["nq"]:
+            _kg = np.asarray(zx["kgrid"], dtype=np.float64)
+            _idx = np.stack(np.meshgrid(np.arange(_kg[0]), np.arange(_kg[1]),
+                                        np.arange(_kg[2]), indexing="ij"),
+                            axis=-1).reshape(-1, 3).astype(np.float64)
+            _wrapped = np.where(_idx > _kg[None, :] / 2.0, _idx - _kg[None, :], _idx)
+            qfull = _wrapped / _kg[None, :]
+            _have = {tuple(np.rint(v * _kg).astype(int) % _kg.astype(int))
+                     for v in qfull}
+            _missing = [tuple(np.rint(v * _kg).astype(int) % _kg.astype(int))
+                        for v in qraw if tuple(np.rint(v * _kg).astype(int)
+                                               % _kg.astype(int)) not in _have]
+            if _missing:
+                raise ValueError(
+                    f"reconstructed full-BZ q list does not contain "
+                    f"{len(_missing)} of the {qraw.shape[0]} mf_header k-points "
+                    f"(e.g. {_missing[0]}); the on-disk q ordering is not the "
+                    f"C-order wrapped {tuple(int(v) for v in zx['kgrid'])} grid "
+                    f"this reconstruction assumes.")
+            log.info(f"  [vq_interp] zeta_q.h5 holds {zx['nq']} full-BZ q but "
+                     f"mf_header/kpoints/rk has only {qraw.shape[0]} (the WFN is "
+                     f"symmetry-reduced).  q labels reconstructed as the BGW-"
+                     f"wrapped C-order {tuple(int(v) for v in zx['kgrid'])} grid; "
+                     f"run_gates' per-q makeVq-vs-disk check (sigma_freq_debug_output) "
+                     f"verifies it.")
+            qraw = qfull
+        if qraw.shape != (zx["nq"], 3):
+            raise ValueError("GATE vq_zeta_q_labels: no exact stored ζ q-row labeling")
+        zx["qfr_raw"] = qraw
+        zx["qfr"] = zx["qfr_raw"] - np.round(zx["qfr_raw"])  # BGW-wrapped, pre half-fix
+        kg = zx["kgrid"]
+        zx["k_int"] = np.rint(zx["qfr_raw"] * kg[None, :]).astype(int) % kg[None, :]
+        zx["k_lookup"] = {tuple(v): i for i, v in enumerate(zx["k_int"])}
+        assert len(zx["k_lookup"]) == zx["nq"], "duplicate k labels in rk list"
+        zx["rmu_frac"] = rows_to_frac(rmu_idx, lattice)   # centroid frac coords s_μ
+        zx["nv"] = int(ifmax.ravel()[0])
+        assert np.all(ifmax == zx["nv"]), "ifmax not uniform over k"
+        _fix_sphere_wrap(zx)
+        if zx["nq"] != zx["nk"]:
+            _kg_i = tuple(int(v) for v in zx["kgrid"])
+            _kg_f = np.asarray(_kg_i, dtype=np.float64)
+            _idx_f = np.stack(
+                np.unravel_index(np.arange(int(zx["nk"])), _kg_i), axis=-1
+            ).astype(np.float64)
+            _qfull = np.where(_idx_f > _kg_f[None, :] / 2.0,
+                              _idx_f - _kg_f[None, :], _idx_f) / _kg_f[None, :]
+            # Keep the exact sphere-wrapped parent sign on identity representatives.
+            if zx.get("qirr_tables") is not None:
+                _irr = np.asarray(zx["qirr_tables"].irr_idx_q, dtype=np.int64)
+                _sym = np.asarray(zx["qirr_tables"].sym_idx_q, dtype=np.int64)
+                for _p in range(int(zx["nq"])):
+                    _hits = np.flatnonzero((_irr == _p) & (_sym == 0))
+                    if _hits.size == 1:
+                        _qfull[int(_hits[0])] = zx["qfr"][_p]
+            zx["qfr_full"] = _qfull
+        else:
+            zx["qfr_full"] = zx["qfr"]
+        from file_io import read_coulomb_policy_from_h5
+        zx["policy"] = rank0_read_payload(
+            restart_file, stage="restart.read_vq_payload.coulomb_policy",
+            read=lambda: read_coulomb_policy_from_h5(restart_file), mesh=mesh,
+        )
+        if require_slab:
+            assert_slab_scope(zx["bvec"], qfr=zx["qfr"], policy=zx["policy"],
+                              source=restart_file)
+        return zx
+    except BaseException:
+        try:
+            zl.close()
+        except BaseException:
+            pass
+        raise
 
 
 def check_dipole_provenance(

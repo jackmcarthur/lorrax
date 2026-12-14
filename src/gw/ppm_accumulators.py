@@ -28,7 +28,11 @@ the same window runner with a ``(capacity, n_omega)`` coefficient
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import weakref
+from collections import OrderedDict
+from collections.abc import MutableMapping
 from functools import lru_cache, partial
 
 log = logging.getLogger(__name__)
@@ -157,7 +161,98 @@ def _allocate_totals(sharding, shapes):
                        label="Sigma accumulator outputs")
 
 
-_WINDOW_COMPILED = {}
+class _WindowCompiledCache(MutableMapping):
+    """Weak-keyed + LRU-bounded compiled window executable cache.
+
+    Keys are ``(run, tree_def, leaf_sigs)`` where ``run`` is the ``jax.jit``
+    runner from ``_device_window_runner_cached``.  Holding only a weak key on
+    ``run`` guarantees that LRU eviction from ``_device_window_runner_cached``
+    never pins orphaned XLA executables in memory, while per-runner and
+    fallback LRU caps bound memory even for long-lived runners or non-weakref
+    keys in unit tests.
+    """
+
+    def __init__(self, *, maxsize_per_runner: int = 16, maxsize_fallback: int = 64):
+        self._maxsize_per_runner = max(1, int(maxsize_per_runner))
+        self._maxsize_fallback = max(1, int(maxsize_fallback))
+        self._by_runner: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._fallback: OrderedDict = OrderedDict()
+
+    @staticmethod
+    def _split_key(key):
+        if isinstance(key, tuple) and len(key) >= 1:
+            return key[0], key[1:]
+        return None, key
+
+    def _bucket_for(self, run, *, create: bool = False):
+        if run is None:
+            return None
+        try:
+            bucket = self._by_runner.get(run)
+        except TypeError:
+            return None
+        if bucket is None and create:
+            bucket = OrderedDict()
+            try:
+                self._by_runner[run] = bucket
+            except TypeError:
+                return None
+        return bucket
+
+    def __getitem__(self, key):
+        run, rest = self._split_key(key)
+        bucket = self._bucket_for(run, create=False)
+        if bucket is not None:
+            val = bucket[rest]
+            bucket.move_to_end(rest)
+            return val
+        val = self._fallback[key]
+        self._fallback.move_to_end(key)
+        return val
+
+    def __setitem__(self, key, value):
+        run, rest = self._split_key(key)
+        bucket = self._bucket_for(run, create=True)
+        if bucket is not None:
+            bucket[rest] = value
+            bucket.move_to_end(rest)
+            while len(bucket) > self._maxsize_per_runner:
+                bucket.popitem(last=False)
+            return
+        self._fallback[key] = value
+        self._fallback.move_to_end(key)
+        while len(self._fallback) > self._maxsize_fallback:
+            self._fallback.popitem(last=False)
+
+    def __delitem__(self, key):
+        run, rest = self._split_key(key)
+        bucket = self._bucket_for(run, create=False)
+        if bucket is not None and rest in bucket:
+            del bucket[rest]
+            if not bucket:
+                try:
+                    del self._by_runner[run]
+                except KeyError:
+                    pass
+            return
+        del self._fallback[key]
+
+    def __iter__(self):
+        for run, bucket in list(self._by_runner.items()):
+            for rest in list(bucket.keys()):
+                yield (run, *rest)
+        for k in list(self._fallback.keys()):
+            yield k
+
+    def __len__(self) -> int:
+        return sum(len(b) for b in list(self._by_runner.values())) + len(self._fallback)
+
+    def clear(self) -> None:
+        self._by_runner.clear()
+        self._fallback.clear()
+
+
+_WINDOW_COMPILED = _WindowCompiledCache(maxsize_per_runner=16, maxsize_fallback=64)
 
 # The overlapped window (lane LHS 2026-10-01, sandbox runs/DEV/730_lhs_20261001): two τ nodes
 # per loop trip, compiled with XLA's latency-hiding scheduler, so the second node's W(τ)
@@ -302,34 +397,59 @@ def _deferred_window_finish_local(z_mats_loc, z_diags_loc, *, px: int, py: int):
     ``('x', 'y')``, matching ``reduce_scatter_to_band_block`` and
     ``band_diagonal_slots`` (exact zeros on off-diagonal ``x != y`` ranks).
     """
+    if int(px) != int(py):
+        raise ValueError(
+            f"_deferred_window_finish_local requires a square mesh (px == py), "
+            f"got px={px}, py={py}"
+        )
     n_mat = len(z_mats_loc)
     n_cnt = len(z_diags_loc)
-    n_parent = int(z_mats_loc[0].shape[1])
-    nb = int(z_mats_loc[0].shape[2])
-    n_slot = int(z_diags_loc[0].shape[0])
+    if n_mat == 0 and n_cnt == 0:
+        return (), ()
+    if n_mat > 0:
+        n_parent = int(z_mats_loc[0].shape[1])
+        nb = int(z_mats_loc[0].shape[2])
+    else:
+        n_parent = int(z_diags_loc[0].shape[1])
+        nb = int(z_diags_loc[0].shape[2])
+    n_slot = int(z_diags_loc[0].shape[0]) if n_cnt > 0 else 0
     nb_x, nb_y = nb // px, nb // py
     n_ranks = px * py
 
-    m_stack = jnp.concatenate(z_mats_loc, axis=0)                  # (2*n_mat, k, nb, nb)
-    m_grid = m_stack.reshape(2 * n_mat, n_parent, px, nb_x, py, nb_y)
-    m_packed = jnp.moveaxis(m_grid, (2, 4), (0, 1)).reshape(n_ranks, -1)
-    m_blk = int(m_packed.shape[1])
+    parts = []
+    m_blk = 0
+    if n_mat > 0:
+        m_stack = jnp.concatenate(z_mats_loc, axis=0)                  # (2*n_mat, k, nb, nb)
+        m_grid = m_stack.reshape(2 * n_mat, n_parent, px, nb_x, py, nb_y)
+        m_packed = jnp.moveaxis(m_grid, (2, 4), (0, 1)).reshape(n_ranks, -1)
+        m_blk = int(m_packed.shape[1])
+        parts.append(m_packed)
 
-    d_stack = jnp.concatenate(z_diags_loc, axis=0)                 # (n_cnt*n_slot, k, nb)
-    d_by_x = jnp.moveaxis(
-        d_stack.reshape(n_cnt * n_slot, n_parent, px, nb_x), 2, 0
-    )                                                              # (px, n_cnt*n_slot, k, nb_x)
-    d_grid = jnp.zeros((px, py, n_cnt * n_slot, n_parent, nb_x), d_stack.dtype)
-    idx = jnp.arange(px)
-    d_grid = d_grid.at[idx, idx].set(d_by_x)
-    d_packed = d_grid.reshape(n_ranks, -1)
+    if n_cnt > 0:
+        d_stack = jnp.concatenate(z_diags_loc, axis=0)                 # (n_cnt*n_slot, k, nb)
+        d_by_x = jnp.moveaxis(
+            d_stack.reshape(n_cnt * n_slot, n_parent, px, nb_x), 2, 0
+        )                                                              # (px, n_cnt*n_slot, k, nb_x)
+        d_grid = jnp.zeros((px, py, n_cnt * n_slot, n_parent, nb_x), d_stack.dtype)
+        idx = jnp.arange(px)
+        d_grid = d_grid.at[idx, idx].set(d_by_x)
+        d_packed = d_grid.reshape(n_ranks, -1)
+        parts.append(d_packed)
 
-    packed = jnp.concatenate([m_packed, d_packed], axis=1)
+    packed = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=1)
     reduced = ordered_psum_scatter(packed, ("x", "y"), scatter_dimension=0, tiled=False)
 
-    m_out = reduced[:m_blk].reshape(n_mat, 2, n_parent, nb_x, nb_y)
-    d_out = reduced[m_blk:].reshape(n_cnt, n_slot, n_parent, nb_x, 1)
-    return tuple(m_out[i] for i in range(n_mat)), tuple(d_out[j] for j in range(n_cnt))
+    if n_mat > 0:
+        m_out = reduced[:m_blk].reshape(n_mat, 2, n_parent, nb_x, nb_y)
+        mats_res = tuple(m_out[i] for i in range(n_mat))
+    else:
+        mats_res = ()
+    if n_cnt > 0:
+        d_out = reduced[m_blk:].reshape(n_cnt, n_slot, n_parent, nb_x, 1)
+        diags_res = tuple(d_out[j] for j in range(n_cnt))
+    else:
+        diags_res = ()
+    return mats_res, diags_res
 
 
 _SLAB_LOCAL_ACC_MAX_BYTES = 512 * 1024 * 1024
@@ -482,13 +602,25 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
         if deferred:
             mesh = sharding.mesh
             px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+            if px != py:
+                raise ValueError(
+                    f"_device_window_runner deferred_reduce requires a square mesh (px == py), "
+                    f"got px={px}, py={py}"
+                )
             n_ranks = px * py
             t_mats, t_diags = total
             n_mat, n_cnt = len(t_mats), len(t_diags)
-            n_parent = (int(t_mats[0].shape[1]) // n_ranks if amortized_slab
-                        else int(t_mats[0].shape[1]))
-            nb = int(t_mats[0].shape[2])
-            n_slot = int(t_diags[0].shape[0])
+            if n_mat > 0:
+                n_parent = (int(t_mats[0].shape[1]) // n_ranks if amortized_slab
+                            else int(t_mats[0].shape[1]))
+                nb = int(t_mats[0].shape[2])
+            elif n_cnt > 0:
+                n_parent = (int(t_diags[0].shape[1]) // n_ranks if amortized_slab
+                            else int(t_diags[0].shape[1]))
+                nb = int(t_diags[0].shape[2])
+            else:
+                n_parent, nb = 0, 0
+            n_slot = int(t_diags[0].shape[0]) if n_cnt > 0 else 0
             mat_loc_spec = P(None, ("x", "y"), None, None)
             diag_loc_spec = P(None, ("x", "y"), None)
             loc_specs = ((mat_loc_spec,) * n_mat, (diag_loc_spec,) * n_cnt)
@@ -752,12 +884,16 @@ class DeviceOmegaAccumulator:
         ``ordered_psum_scatter`` collectives instead of ``N_mu * N_nu * n_windows``.
         When ``max_bytes`` is omitted, scales to ``min(4 GiB, max(512 MiB, 0.10 * room))``.
         Returns ``False`` (logging a diagnostic and falling back cleanly to per-window
-        finish) if grid, non-deferred, or ``2 * local_acc_bytes > cap_bytes``.
+        finish) if grid, non-deferred, rectangular mesh, or ``2 * local_acc_bytes > cap_bytes``.
         """
         if self._deferred_reduce is None or self.is_grid:
             return False
         if self._slab_amortized:
             return True
+        mesh = self._sharding.mesh
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        if px != py:
+            return False
         cap_b = _slab_local_acc_cap_bytes() if max_bytes is None else int(max_bytes)
         need_b = 2 * self.local_acc_bytes()
         if need_b > cap_b:
@@ -767,8 +903,7 @@ class DeviceOmegaAccumulator:
                 need_b / (1024.0 * 1024.0), cap_b / (1024.0 * 1024.0),
             )
             return False
-        mesh = self._sharding.mesh
-        n_ranks = int(mesh.shape["x"]) * int(mesh.shape["y"])
+        n_ranks = px * py
         t_mats, t_diags = self._total
         mat_sd = tuple(
             ((2, n_ranks * int(m.shape[1]), int(m.shape[2]), int(m.shape[3])), m.dtype)
@@ -779,8 +914,12 @@ class DeviceOmegaAccumulator:
             for d in t_diags
         )
         z_fn = _slab_local_zeros_program(mesh, mat_sd, diag_sd)
-        self._slab_reg_acc = z_fn()
-        self._slab_anti_acc = z_fn()
+        try:
+            self._slab_reg_acc = z_fn()
+            self._slab_anti_acc = z_fn()
+        except BaseException:
+            self.abort_slab_accumulation()
+            raise
         self._slab_has_reg = False
         self._slab_has_anti = False
         self._slab_amortized = True
@@ -1012,3 +1151,64 @@ class DeviceOmegaAccumulator:
         if self._slab_amortized:
             self.finish_slab_accumulation()
         return self._total
+
+
+@contextlib.contextmanager
+def amortized_slab_accumulation(accs, *, max_bytes: int | None = None):
+    """Atomically enable cross-slab deferred finish across all ``accs`` (all-or-none).
+
+    Checks aggregate ``sum(2 * a.local_acc_bytes()) <= cap_b`` before allocating
+    any rank-local buffer, enters ``try:`` before allocating the first buffer,
+    aborts all started accumulators on any exception, and finishes all started
+    accumulators on normal exit.
+    """
+    acc_list = [a for a in accs if a is not None]
+    eligible = [
+        a for a in acc_list
+        if getattr(a, "_deferred_reduce", None) is not None
+        and not getattr(a, "is_grid", False)
+        and not getattr(a, "_slab_amortized", False)
+        and (
+            int(a._sharding.mesh.shape["x"]) == int(a._sharding.mesh.shape["y"])
+            if getattr(getattr(a, "_sharding", None), "mesh", None) is not None
+            else True
+        )
+    ]
+    if not eligible:
+        yield False
+        return
+    cap_b = _slab_local_acc_cap_bytes() if max_bytes is None else int(max_bytes)
+    agg_need_b = sum(2 * int(a.local_acc_bytes()) for a in eligible)
+    if agg_need_b > cap_b:
+        log.info(
+            "  [ppm_accumulators] declining cross-slab local accumulation across %d "
+            "accumulator(s): aggregate 2 * local_acc=%.2f MiB > cap=%.2f MiB; "
+            "falling back to per-window finish",
+            len(eligible), agg_need_b / (1024.0 * 1024.0), cap_b / (1024.0 * 1024.0),
+        )
+        yield False
+        return
+    started: list = []
+    try:
+        for acc in eligible:
+            if acc.begin_slab_accumulation(max_bytes=agg_need_b):
+                started.append(acc)
+        yield bool(started)
+    except BaseException:
+        for acc in reversed(started):
+            try:
+                acc.abort_slab_accumulation()
+            except BaseException as _ab_exc:
+                log.debug("amortized_slab_accumulation abort failed: %s", _ab_exc)
+        raise
+    else:
+        try:
+            for acc in started:
+                acc.finish_slab_accumulation()
+        except BaseException:
+            for acc in reversed(started):
+                try:
+                    acc.abort_slab_accumulation()
+                except BaseException as _ab_exc:
+                    log.debug("amortized_slab_accumulation finish-unwind abort failed: %s", _ab_exc)
+            raise

@@ -408,7 +408,14 @@ def batched_distributed_solve_lu(
         _JIT_CACHE[key] = jit_solve
 
     if do_donate:
-        X, lu_dead = jit_solve(A, B)
-        lu_dead.delete()
+        from distrib_la._cusolvermp import _shares_buffer
+        if _shares_buffer(A, B):
+            B = B.copy()
+        lu_dead = None
+        try:
+            X, lu_dead = jit_solve(A, B)
+        finally:
+            if lu_dead is not None and not lu_dead.is_deleted():
+                lu_dead.delete()
         return X
     return jit_solve(A, B)

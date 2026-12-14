@@ -4335,7 +4335,10 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             if (not is_w_bse
                     and inputs.config.compute_mode in (
                         ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX)):
-                _v_is_already_spill = _coll.is_host_spill(getattr(_live_v, "values", _live_v))
+                from file_io.restart_bundle import is_disk_v_source as _is_disk_v_src
+                _live_v_raw = getattr(_live_v, "values", _live_v)
+                _v_is_disk_v = _is_disk_v_src(_live_v_raw)
+                _v_is_already_spill = _coll.is_host_spill(_live_v_raw) or _v_is_disk_v
                 _sc_host_plan = screening_host_staging_plan_for_run(
                     inputs.config.compute_mode, inputs.config, inputs.meta, inputs.mesh_xy,
                     wfns=wfns_qp,
@@ -4354,11 +4357,15 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                     if _cached_v_host is None:
                         from symmetry_maps import QirrOperator
                         _v_op_in = QirrOperator.of(_live_v)
+                        _v_op_is_disk = _is_disk_v_src(_v_op_in.values)
                         _already_spill = _coll.is_host_spill(_v_op_in.values)
-                        _v_q_host = _coll.ensure_q_host_spill(
-                            _v_op_in.values,
-                            consume=(_cache is not None and not _already_spill),
-                        )
+                        if _v_op_is_disk:
+                            _v_q_host = _v_op_in.values.materialize_q_host_spill()
+                        else:
+                            _v_q_host = _coll.ensure_q_host_spill(
+                                _v_op_in.values,
+                                consume=(_cache is not None and not _already_spill),
+                            )
                         if _cache is None and _v_q_host is not _v_op_in.values:
                             _owned_temp_v_host = _v_q_host
                         _cached_v_host = (
@@ -4367,7 +4374,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                         )
                         if _cache is not None:
                             _cache["_v_q_host"] = _cached_v_host
-                        if _cache is not None and not _already_spill:
+                        if _cache is not None and not _already_spill and not _v_op_is_disk:
                             # Replace the now-deleted GPU buffer on inputs so no later site
                             # can dereference a freed V_q array.
                             object.__setattr__(inputs, "V_q", _cached_v_host)
@@ -7170,7 +7177,7 @@ def run_sc_driver(
 
     from .gw_config import ScreeningDiagrams, coerce_screening_diagrams
     _driver_diagrams = coerce_screening_diagrams(
-        getattr(config.screening, "diagrams", ScreeningDiagrams.W_RPA))
+        getattr(getattr(config, "screening", None), "diagrams", ScreeningDiagrams.W_RPA))
     if _driver_diagrams is ScreeningDiagrams.W_BSE:
         from .screening import refuse_w_bse_without_trs
         refuse_w_bse_without_trs(config, sym)
@@ -7304,7 +7311,11 @@ def run_sc_driver(
                   if state_final is not None else None)
         )
         if _scr is not None:
-            for _w_art in (_scr.static_w, _scr.rpa_static_w, _scr.ladder_static_w):
+            for _w_art in (
+                getattr(_scr, "static_w", None),
+                getattr(_scr, "rpa_static_w", None),
+                getattr(_scr, "ladder_static_w", None),
+            ):
                 _sw_val = getattr(_w_art, "values", _w_art)
                 if _sw_val is not None and _sw_val is not _v_in_val:
                     if _coll.is_host_spill(_sw_val):
