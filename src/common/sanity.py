@@ -270,6 +270,26 @@ def _finite_stats(a: Any) -> tuple[int, int, float, int]:
     arr = np.asarray(a)
     if arr.size == 0:
         return 0, 0, 0.0, 0
+    if int(arr.nbytes) > (64 << 20):
+        # Bounded 16 MiB strip scan avoids 3x full-array temporary allocations.
+        tile_elems = max(1, (16 << 20) // max(1, int(arr.dtype.itemsize)))
+        flat = arr.reshape(-1)
+        is_c = np.iscomplexobj(arr)
+        n_bad = 0
+        n_nan = 0
+        max_abs = 0.0
+        for off in range(0, int(flat.size), tile_elems):
+            sub = flat[off:off + tile_elems]
+            fin = np.isfinite(sub.real) & (np.isfinite(sub.imag) if is_c else True)
+            isn = np.isnan(sub.real) | (np.isnan(sub.imag) if is_c else False)
+            nb_c = int(np.count_nonzero(~fin))
+            n_bad += nb_c
+            n_nan += int(np.count_nonzero(isn))
+            if nb_c < sub.size:
+                m_c = float(np.abs(sub[fin]).max())
+                if m_c > max_abs:
+                    max_abs = m_c
+        return n_bad, n_nan, max_abs, int(arr.size)
     finite = np.isfinite(arr.real) & (
         np.isfinite(arr.imag) if np.iscomplexobj(arr) else True)
     isnan = np.isnan(arr.real) | (
@@ -747,8 +767,25 @@ def check_q_conjugate_reciprocity(
             float(v) for v in np.asarray(jax.device_get(_negq_stats(a, neg))))
     else:
         arr = np.asarray(a)
-        dev = float(np.max(np.abs(arr - np.conj(arr[neg]))))
-        scale = float(np.max(np.abs(arr)))
+        if int(arr.nbytes) > (64 << 20):
+            tile_elems = max(1, (16 << 20) // max(1, int(arr.dtype.itemsize)))
+            dev = 0.0
+            scale = 0.0
+            for q_i in range(nq):
+                qf = arr[q_i].reshape(-1)
+                mf = arr[int(neg[q_i])].reshape(-1)
+                for off in range(0, int(qf.size), tile_elems):
+                    sub_q = qf[off:off + tile_elems]
+                    sub_m = mf[off:off + tile_elems]
+                    d_c = float(np.max(np.abs(sub_q - np.conj(sub_m))))
+                    s_c = float(np.max(np.abs(sub_q)))
+                    if d_c > dev:
+                        dev = d_c
+                    if s_c > scale:
+                        scale = s_c
+        else:
+            dev = float(np.max(np.abs(arr - np.conj(arr[neg]))))
+            scale = float(np.max(np.abs(arr)))
     return report_q_conjugate_residual(
         name, dev, scale, print_fn=print_fn, rtol=rtol, verbose=verbose)
 
@@ -806,8 +843,24 @@ def check_q_conjugate_pair(
             jax.device_get(_pair_stats(tensor, tensor_at_minus_q))))
     else:
         arr, mirror = np.asarray(tensor), np.asarray(tensor_at_minus_q)
-        dev = float(np.max(np.abs(arr - np.conj(mirror))))
-        scale = float(np.max(np.abs(arr)))
+        if int(arr.nbytes) > (64 << 20):
+            tile_elems = max(1, (16 << 20) // max(1, int(arr.dtype.itemsize)))
+            af = arr.reshape(-1)
+            mf = mirror.reshape(-1)
+            dev = 0.0
+            scale = 0.0
+            for off in range(0, int(af.size), tile_elems):
+                sub_a = af[off:off + tile_elems]
+                sub_m = mf[off:off + tile_elems]
+                d_c = float(np.max(np.abs(sub_a - np.conj(sub_m))))
+                s_c = float(np.max(np.abs(sub_a)))
+                if d_c > dev:
+                    dev = d_c
+                if s_c > scale:
+                    scale = s_c
+        else:
+            dev = float(np.max(np.abs(arr - np.conj(mirror))))
+            scale = float(np.max(np.abs(arr)))
     return report_q_conjugate_residual(
         name, dev, scale, print_fn=print_fn, rtol=rtol, verbose=verbose)
 

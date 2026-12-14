@@ -83,7 +83,7 @@ from vcoul import CoulombGeometry                                # noqa: E402
 
 
 def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
-                                 *, lattice, fft_grid):
+                                 *, lattice, fft_grid, mesh=None):
 	"""Fail fast when ``tmp/zeta_q.h5`` belongs to a different ISDF basis.
 
 	``tmp_dir`` is hardwired to ``<input_dir>/tmp`` and the ζ file is a fixed
@@ -118,7 +118,10 @@ def _check_zeta_h5_matches_basis(zeta_h5_path, n_rmu, print_fn=print,
 	3. **Centroid grid.**  Two centroid sets of the *same* size on different
 	   FFT grids pass (1) and produce silently wrong pair densities.
 	"""
-	if not os.path.exists(zeta_h5_path):
+	from file_io.commit_state import rank0_read_payload
+	if not rank0_read_payload(
+		zeta_h5_path, stage="zeta_guard.exists",
+		read=lambda: os.path.exists(zeta_h5_path), mesh=mesh):
 		return
 	# ONE open, one pass, and it NEVER RAISES — which is the whole reason
 	# this guard can run before the fit that is about to overwrite the
@@ -520,7 +523,7 @@ def _same_wfn_file(old_path, new_path, *, old_bytes=None, new_bytes=None):
 
 def _zeta_reuse_ok(zeta_h5_path, provenance_json, centroid_fft_idx,
                    print_fn=print, *, centroid_lattice, n_rmu_expected=None,
-                   q_irr_is_full_identity=False):
+                   q_irr_is_full_identity=False, mesh=None):
 	"""Can we skip the ζ fit and reuse ``zeta_h5_path`` as-is?
 
 	Returns ``True`` only when EVERY one of these holds:
@@ -556,7 +559,10 @@ def _zeta_reuse_ok(zeta_h5_path, provenance_json, centroid_fft_idx,
 	sits in front of a multi-hour step whose silent misuse produced a
 	−135 eV QP gap once already (job 7874375, the restart-window bug).
 	"""
-	if not os.path.exists(zeta_h5_path):
+	from file_io.commit_state import rank0_read_payload
+	if not rank0_read_payload(
+		zeta_h5_path, stage="zeta_reuse.exists",
+		read=lambda: os.path.exists(zeta_h5_path), mesh=mesh):
 		return False
 	try:
 		from file_io.restart_bundle import (read_isdf_header)
@@ -1564,7 +1570,8 @@ def _resolve_zeta_fit_contract(
 		print_fn=print_fn,
 		centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid),
 		n_rmu_expected=int(meta.n_rmu),
-		q_irr_is_full_identity=q_irr_identity)
+		q_irr_is_full_identity=q_irr_identity,
+		mesh=mesh_xy)
 	reuse_transverse = tuple(
 		bool(_zeta_reuse_ok(
 			path_T, provenance_T, centroids_transverse,
@@ -1572,7 +1579,8 @@ def _resolve_zeta_fit_contract(
 			centroid_lattice=off_box_lattice(
 				meta_transverse.mu_basis.lattice, meta.fft_grid),
 			n_rmu_expected=int(meta_transverse.n_rmu),
-			q_irr_is_full_identity=q_irr_identity))
+			q_irr_is_full_identity=q_irr_identity,
+			mesh=mesh_xy))
 		for path_T, provenance_T in
 		zip(transverse_paths, provenance_transverse))
 
@@ -2339,19 +2347,25 @@ def _vcoul_geometry_and_budget(
 
 
 def _vcoul_transverse_inputs(
-        cfg, zeta_h5_path):
+        cfg, zeta_h5_path, *, mesh=None):
     """Produce the authenticated transverse zeta paths for Coulomb projection."""
+    from file_io.commit_state import rank0_read_payload
     zeta_dir = os.path.dirname(getattr(zeta_h5_path, 'path', zeta_h5_path))
     zeta_T_paths = [
         os.path.join(zeta_dir, f"zeta_q_mu{mu_L}.h5") for mu_L in (1, 2, 3)
     ]
     tt_from_fit = getattr(zeta_h5_path, 'tt', None) is not None
-    bispinor_ready = (
-        cfg.bispinor
-        and (tt_from_fit or all(os.path.exists(p) for p in zeta_T_paths))
-    )
+    if cfg.bispinor and not tt_from_fit:
+        _missing = rank0_read_payload(
+            zeta_dir,
+            stage="vcoul_transverse.exists",
+            read=lambda: [p for p in zeta_T_paths if not os.path.exists(p)],
+            mesh=mesh,
+        )
+    else:
+        _missing = []
+    bispinor_ready = bool(cfg.bispinor and (tt_from_fit or not _missing))
     if cfg.bispinor and not bispinor_ready:
-        _missing = [p for p in zeta_T_paths if not os.path.exists(p)]
         raise FileNotFoundError(
             f"bispinor = true, but {len(_missing)} of 3 transverse ζ files "
             f"are missing:\n  "
@@ -3032,15 +3046,53 @@ def _host_spill_per_parent_finite_stats(values) -> np.ndarray:
     ), axis=0)
 
 
+def _reciprocity_strip_stats(
+    chunk_q: np.ndarray, chunk_n: np.ndarray | None, is_self: bool,
+) -> tuple[float, float]:
+    """Compute ``(dev_max, scale_max)`` on a <= 16 MiB host strip with zero full-shard temp."""
+    if not chunk_q.size:
+        return 0.0, 0.0
+    tile_elems = max(1, (16 << 20) // max(1, int(chunk_q.dtype.itemsize)))
+    best_dev = 0.0
+    best_scale = 0.0
+    q_flat = chunk_q.reshape(-1)
+    n_flat = None if chunk_n is None else chunk_n.reshape(-1)
+    n_tot = int(q_flat.size)
+    is_c = np.iscomplexobj(chunk_q)
+    for off in range(0, n_tot, tile_elems):
+        sub_q = q_flat[off:off + tile_elems]
+        s_val = float(np.max(np.abs(sub_q)))
+        if s_val > best_scale:
+            best_scale = s_val
+        if is_self:
+            if is_c:
+                d_val = float(np.max(2.0 * np.abs(sub_q.imag)))
+                if d_val > best_dev:
+                    best_dev = d_val
+        elif n_flat is not None:
+            sub_n = n_flat[off:off + tile_elems]
+            d_val = float(np.max(np.abs(sub_q - np.conj(sub_n))))
+            if d_val > best_dev:
+                best_dev = d_val
+    return best_dev, best_scale
+
+
 def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
-    """Exact full-BZ ``(max|V(q) - conj(V(-q))|, max|V(q)|)`` on host ``QHostSpill`` (0 B GPU)."""
-    from common.collectives import all_gather_processes
+    """Exact full-BZ ``(max|V(q) - conj(V(-q))|, max|V(q)|)`` on host ``QHostSpill`` (0 B GPU).
+
+    Streams 16 MiB row strips across worker threads (zero full-shard temp allocs).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from common.collectives import _host_copy_workers, all_gather_processes
     from symmetry_maps import q_negation_index
 
     neg = np.asarray(q_negation_index(tuple(int(v) for v in kgrid)), dtype=np.int64)
     nq = int(values.shape[0])
-    dev_loc = 0.0
-    scale_loc = 0.0
+    n_workers = _host_copy_workers()
+    strip_bytes = 16 << 20
+
+    tasks: list[tuple[np.ndarray, np.ndarray | None, bool]] = []
+    total_bytes = 0
     for q in range(nq):
         slot_q = values.q_shards[q]
         if slot_q is None:
@@ -3048,25 +3100,63 @@ def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
         qn = int(neg[q])
         slot_n = values.q_shards[qn]
         for dev, buf_q in slot_q.items():
-            if not buf_q.size:
+            arr_q = np.asarray(buf_q)
+            if not arr_q.size:
                 continue
-            s_val = float(np.max(np.abs(buf_q)))
-            if s_val > scale_loc:
-                scale_loc = s_val
-            if q == qn:
-                if np.iscomplexobj(buf_q):
-                    d_val = float(np.max(2.0 * np.abs(buf_q.imag)))
-                    if d_val > dev_loc:
-                        dev_loc = d_val
-            elif q < qn and slot_n is not None and dev in slot_n:
-                d_val = float(np.max(np.abs(buf_q - np.conj(slot_n[dev]))))
-                if d_val > dev_loc:
-                    dev_loc = d_val
+            total_bytes += int(arr_q.nbytes)
+            is_self = (q == qn)
+            arr_n = (
+                np.asarray(slot_n[dev])
+                if (not is_self and q < qn and slot_n is not None and dev in slot_n)
+                else None
+            )
+            if arr_q.ndim >= 2 and arr_q.shape[0] == 1 and arr_q.shape[1] > 1:
+                n_rows = int(arr_q.shape[1])
+                row_bytes = max(1, int(arr_q.nbytes) // n_rows)
+                step = max(1, strip_bytes // row_bytes)
+                for r0 in range(0, n_rows, step):
+                    r1 = min(n_rows, r0 + step)
+                    tasks.append((
+                        arr_q[:, r0:r1],
+                        None if arr_n is None else arr_n[:, r0:r1],
+                        is_self,
+                    ))
+            elif arr_q.ndim >= 1 and arr_q.shape[0] > 1:
+                n_rows = int(arr_q.shape[0])
+                row_bytes = max(1, int(arr_q.nbytes) // n_rows)
+                step = max(1, strip_bytes // row_bytes)
+                for r0 in range(0, n_rows, step):
+                    r1 = min(n_rows, r0 + step)
+                    tasks.append((
+                        arr_q[r0:r1],
+                        None if arr_n is None else arr_n[r0:r1],
+                        is_self,
+                    ))
+            else:
+                tasks.append((arr_q, arr_n, is_self))
+
+    if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
+        with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
+            results = list(pool.map(lambda t: _reciprocity_strip_stats(*t), tasks))
+    else:
+        results = [_reciprocity_strip_stats(*t) for t in tasks]
+
+    dev_loc = 0.0
+    scale_loc = 0.0
+    for d_val, s_val in results:
+        if d_val > dev_loc:
+            dev_loc = d_val
+        if s_val > scale_loc:
+            scale_loc = s_val
+
     gathered = np.asarray(
         all_gather_processes(np.asarray([dev_loc, scale_loc], dtype=np.float64)),
         dtype=np.float64,
     )
-    return float(np.max(gathered[:, 0])), float(np.max(gathered[:, 1]))
+    return (
+        max((float(row[0]) for row in gathered), default=0.0),
+        max((float(row[1]) for row in gathered), default=0.0),
+    )
 
 
 def _finalize_vq_views(
@@ -3475,8 +3565,9 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
                 vp = slice_host_spill(values, p_i, p_i + 1)
                 if sym_i == 0 and id_sym0:
                     return vp
+                out = None
                 try:
-                    return _unfold_op(
+                    out = _unfold_op(
                         vp,
                         irr_idx=np.asarray([0], dtype=np.int32),
                         sym_idx=np.asarray([sym_i], dtype=np.int32),
@@ -3487,8 +3578,9 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
                         n_sym_spatial=int(operator.n_sym_spatial),
                         trs_rule=operator.trs_rule,
                     )
+                    return out
                 finally:
-                    if isinstance(vp, jax.Array) and not vp.is_deleted():
+                    if isinstance(vp, jax.Array) and out is not vp and not vp.is_deleted():
                         vp.delete()
                     del vp
 
@@ -3708,8 +3800,9 @@ def _fsync_path(path) -> None:
 		os.close(fd)
 
 
-def _flush_zeta_files_if_disk(zeta_h5_path, cfg) -> None:
+def _flush_zeta_files_if_disk(zeta_h5_path, cfg, *, mesh=None) -> None:
 	"""Flush disk-backed zeta files with targeted fsync; skip for in-memory fits."""
+	from file_io.commit_state import rank0_read_payload
 	# Pure in-memory ZetaG (scalar route G) or in-memory BispinorFitV: no files written to disk.
 	is_in_memory_scalar = hasattr(zeta_h5_path, 'contract_v') and not cfg.bispinor
 	is_in_memory_bispinor = (
@@ -3718,16 +3811,23 @@ def _flush_zeta_files_if_disk(zeta_h5_path, cfg) -> None:
 	)
 	if is_in_memory_scalar or is_in_memory_bispinor:
 		return
-	paths = []
 	base_path = getattr(zeta_h5_path, 'path', zeta_h5_path)
-	if isinstance(base_path, (str, os.PathLike)) and os.path.exists(base_path):
-		paths.append(base_path)
-	if cfg.bispinor and isinstance(base_path, (str, os.PathLike)):
-		zeta_dir = os.path.dirname(os.fspath(base_path))
-		for mu_L in (1, 2, 3):
-			p = os.path.join(zeta_dir, f"zeta_q_mu{mu_L}.h5")
-			if os.path.exists(p):
-				paths.append(p)
+	if not isinstance(base_path, (str, os.PathLike)):
+		return
+	def _discover_disk_zeta_paths():
+		found = []
+		if os.path.exists(base_path):
+			found.append(os.fspath(base_path))
+		if cfg.bispinor:
+			zeta_dir = os.path.dirname(os.fspath(base_path))
+			for mu_L in (1, 2, 3):
+				p = os.path.join(zeta_dir, f"zeta_q_mu{mu_L}.h5")
+				if os.path.exists(p):
+					found.append(p)
+		return found
+	paths = rank0_read_payload(
+		base_path, stage="zeta_flush.exists",
+		read=_discover_disk_zeta_paths, mesh=mesh)
 	if not paths:
 		return
 	if jax.process_index() == 0:
@@ -3741,11 +3841,11 @@ def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=pr
 	from .compute_vcoul import compute_all_V_q
 	photon_g0_vectors = None
 
-	_flush_zeta_files_if_disk(zeta_h5_path, cfg)
+	_flush_zeta_files_if_disk(zeta_h5_path, cfg, mesh=mesh_xy)
 	(bvec, vcoul_cutoff_ry) = _vcoul_geometry_and_budget(
 	    cfg, mem_est, print_fn, wfn)
 	(zeta_dir, zeta_T_paths, bispinor_ready) = _vcoul_transverse_inputs(
-	    cfg, zeta_h5_path)
+	    cfg, zeta_h5_path, mesh=mesh_xy)
 	if bispinor_ready:
 	    if hasattr(zeta_h5_path, 'contract_v'):
 	        # The four-current tiles read the charge ζ file the fit wrote.
@@ -3867,11 +3967,8 @@ def check_zstore_host_ram(
     if store <= 0.0:
         return False, None
     if avail_bytes_per_rank is None:
-        from common.gpu_utils import get_host_memory_available_gb, _processes_on_this_node
-        avail_gb = get_host_memory_available_gb()
-        if avail_gb is None:
-            return False, None
-        avail = float(avail_gb) * 1e9 / max(1, int(_processes_on_this_node()))
+        from common.gpu_utils import host_bytes_per_process
+        avail = float(host_bytes_per_process(1.0))
     else:
         avail = float(avail_bytes_per_rank)
     if avail <= 0.0:
@@ -3919,12 +4016,13 @@ def _slice_charge_spinors(mesh):
 
 
 @lru_cache(maxsize=16)
-def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: int):
+def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: int,
+                                  *, donate: bool = False):
     """Reshard retained ``[0, nb_hartree)`` G-slot slice back to ``band_sphere_spec()``.
 
-    Slices ``[:, :nb_pad]`` inside an explicit ``shard_map`` on the G-slot layout BEFORE
-    the ``all_to_all`` so XLA GSPMD never propagates ``band_sphere_spec()`` backward over
-    all ``N_b`` bands (which allocated ``2 * psi_G`` = 33.2 GB temp on CrI3 3009-band).
+    Masks padded bands beyond ``nb_hartree`` on the G-sharded input BEFORE
+    ``all_to_all`` and streams per ``k`` inside ``lax.scan`` (leading-axis
+    ``split_axis=0``) so peak temp stays ``O(1/nk)`` instead of ``3x`` WFN.
     """
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
@@ -3933,22 +4031,32 @@ def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: in
     XY = ("x", "y")
     in_spec = P(None, None, None, XY)
     out_spec = band_sphere_spec()
-    p_total = int(mesh.size)
-    py = int(mesh.shape["y"])
     nb_pad_i = int(nb_pad)
-    nb_loc = nb_pad_i // p_total
+    nb_h_i = int(nb_hartree)
+    ngk_i = int(ngk_in)
 
     def _convert(psi_g):
-        sl = psi_g[:, :nb_pad_i, :, :]
-        gathered = jax.lax.all_to_all(sl, XY, split_axis=1, concat_axis=3, tiled=True)
-        gathered = gathered[:, :, :, :ngk_in]
-        rank = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
-        band_idx = rank * nb_loc + jnp.arange(nb_loc, dtype=jnp.int32)
-        mask = (band_idx < nb_hartree)[None, :, None, None]
-        return jnp.where(mask, gathered, jnp.zeros((), dtype=gathered.dtype))
+        nk = int(psi_g.shape[0])
+        b_mask = (jnp.arange(nb_pad_i, dtype=jnp.int32) < nb_h_i)[:, None, None]
+        z = jnp.int32(0)
 
-    return jax.jit(shard_map(_convert, mesh=mesh, in_specs=in_spec,
-                             out_specs=out_spec, check_vma=False))
+        def _one_k(_, k):
+            xk = jax.lax.dynamic_slice(
+                psi_g, (k, z, z, z),
+                (1, nb_pad_i, int(psi_g.shape[2]), int(psi_g.shape[3])),
+            )[0]
+            xk = jnp.where(b_mask, xk, jnp.zeros((), dtype=xk.dtype))
+            gk = jax.lax.all_to_all(xk, XY, split_axis=0, concat_axis=2, tiled=True)
+            if int(gk.shape[2]) != ngk_i:
+                gk = jax.lax.dynamic_slice_in_dim(gk, 0, ngk_i, axis=2)
+            return None, gk
+
+        _, out = jax.lax.scan(_one_k, None, jnp.arange(nk, dtype=jnp.int32), unroll=1)
+        return out
+
+    fn = shard_map(_convert, mesh=mesh, in_specs=in_spec,
+                   out_specs=out_spec, check_vma=False)
+    return jax.jit(fn, donate_argnums=(0,)) if donate else jax.jit(fn)
 
 
 @lru_cache(maxsize=16)
@@ -4025,9 +4133,10 @@ def _make_hartree_retain_callback(
         g_buf = state[0]
         state[0] = None
         state[1] = True
-        band_buf = _gslot_to_band_hartree_kernel(mesh_xy, nb_h, nb_h_pad, ngk_in)(g_buf)
+        band_buf = _gslot_to_band_hartree_kernel(
+            mesh_xy, nb_h, nb_h_pad, ngk_in, donate=True)(g_buf)
         jax.block_until_ready(band_buf)
-        if hasattr(g_buf, "delete"):
+        if hasattr(g_buf, "delete") and not g_buf.is_deleted():
             g_buf.delete()
         del g_buf
         retain_occupied_psi_G(
@@ -4890,7 +4999,15 @@ def _should_use_lazy_disk_v_restart(
         return False
     if bool(getattr(cfg, "bispinor", False)):
         return False
-    if tensors_filename is None or not os.path.exists(tensors_filename):
+    if tensors_filename is None:
+        return False
+    from file_io.commit_state import rank0_read_payload
+    if not rank0_read_payload(
+        tensors_filename,
+        stage="restart_lazy_disk_v.exists",
+        read=lambda: os.path.exists(tensors_filename),
+        mesh=mesh_xy,
+    ):
         return False
     from .gw_config import (
         ComputeMode, coerce_compute_mode, uses_static_photon_response,
@@ -5549,12 +5666,18 @@ def _prepare_restart_isdf(
         clear_bare_lr_channels()
         _bare_lr_restart = getattr(rs, "bare_lr_channels", None)
         if _bare_lr_restart is not None:
-            if int(_bare_lr_restart.get("n_rmu", -1)) == int(meta.n_rmu):
+            _bare_n_rmu = int(_bare_lr_restart.get("n_rmu", -1))
+            if _bare_n_rmu == int(meta.n_rmu):
                 deposit_bare_lr_channels(_bare_lr_restart)
                 log.debug(
                     f"  Restored bare W0_lr channels ({len(_bare_lr_restart['q_frac'])} q, "
                     f"n_L={_bare_lr_restart['gvec'].shape[1]}, n_rmu={int(meta.n_rmu)}) "
                     f"from {os.path.basename(str(tensors_filename))}."
+                )
+            else:
+                log.warning(
+                    "  Skipping bare W0_lr_bare channels from %s: n_rmu=%d != meta.n_rmu=%d",
+                    os.path.basename(str(tensors_filename)), _bare_n_rmu, int(meta.n_rmu),
                 )
         with timing.section("restart_load.charge_carrier"):
             (wfns, sigma_parent_carrier, green_parent_carrier, head_channel) = _restart_charge_carrier(
@@ -5582,7 +5705,11 @@ def _prepare_restart_isdf(
     _v_path = os.path.join(tmp_dir, "v_q_bispinor.h5")
     from .v_q_bispinor import forget_resident_bispinor_v
     forget_resident_bispinor_v(_v_path)       # a restart reads the file it pairs with
-    if cfg.bispinor and os.path.exists(_v_path):
+    from file_io.commit_state import rank0_read_payload
+    if cfg.bispinor and rank0_read_payload(
+        _v_path, stage="restart_bispinor_v.exists",
+        read=lambda: os.path.exists(_v_path), mesh=mesh_xy,
+    ):
         from file_io.restart_bundle import require_bispinor_v_pairing
         require_bispinor_v_pairing(tensors_filename, _v_path,
                                    _bispinor_v_policy(cfg, meta))

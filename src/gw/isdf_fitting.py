@@ -1490,8 +1490,15 @@ def fit_zeta_to_h5(
                 density='scalar' if v == 0 else 'current', vertex_mu_L=v,
                 zeta_layout='G_flat', gvec_components=_gflat_gvec_components,
                 ngk_per_q=_gflat_ngk_per_q, zeta_cutoff_ry=float(zeta_cutoff_ry))
+            _ngk_max_est = int(np.max(_gflat_ngk_per_q)) if np.size(_gflat_ngk_per_q) else 1
+            _zeta_expected_bytes = (
+                16 * max(1, int(q_irr_frac.shape[0]))
+                * max(1, int(n_rmu_solve))
+                * max(1, _ngk_max_est)
+            )
             with timing.section("zeta_fit.write_headers"):
-                with SlabIO(path, mode='w', mesh=mesh_xy):
+                with SlabIO(path, mode='w', mesh=mesh_xy,
+                            expected_bytes=_zeta_expected_bytes):
                     pass
                 def headers():
                     copy_mf_header(_wfn_src_path, path, dst_mode='a')
@@ -2284,118 +2291,276 @@ def stream_parent_psi_and_zstores(
         float(_host_bytes_per_proc(_T3_ZSTORE_HOST_FRAC))
         - max(_psi_slab_host_bytes, _b_host_reserve),
     )
-    primary_runner = _Tier3ChannelRunner(
-        wfn=wfn, meta=meta, centroid_indices=centroid_indices, mesh_xy=mesh_xy,
-        plan=plan, k_unfold_plan=k_unfold_plan, vertices=vertices,
-        vertex_terms=vertex_terms, q_irr_full_idx=q_irr_full_idx,
-        q_neg_idx=q_neg_eff, q_frac=q_frac, sphere_idx=sphere_idx,
-        ngk_per_q=ngk_per_q, gvec_components=gvec_components,
-        scratch_dir=scratch_dir, sidx_np=sidx_np, ngk_c=ngk_c,
-        nb_l_car=nb_l_car, nb_r_car=nb_r_car,
-        is_host_passes=is_host_passes, ns_out=int(meta.nspinor),
-        zero_small_spinors=primary_zero_small,
-        zstore_placement=zstore_placement, symmetric_mode=symmetric_mode,
-        host_budget_cap=_rem_host_budget)
-    if primary_runner.resolved_plan.placement == "host":
-        _rem_host_budget = max(0.0, _rem_host_budget - float(primary_runner.resolved_plan.store_bytes))
-    extra_runners = []
-    for grp in extra_channel_groups:
-        _rnr = _Tier3ChannelRunner(
-            wfn=wfn, meta=grp["meta"], centroid_indices=grp["centroid_indices"],
-            mesh_xy=mesh_xy, plan=grp["plan"], k_unfold_plan=grp["k_unfold_plan"],
-            vertices=grp["vertices"], vertex_terms=grp["vertex_terms"],
-            q_irr_full_idx=grp["q_irr_full_idx"], q_neg_idx=q_neg_eff,
-            q_frac=grp["q_frac"], sphere_idx=grp["sphere_idx"],
-            ngk_per_q=grp["ngk_per_q"], gvec_components=grp["gvec_components"],
-            scratch_dir=grp["scratch_dir"], sidx_np=sidx_np, ngk_c=ngk_c,
+    import contextlib
+    from common.collectives import _parallel_copy_2d
+
+    with contextlib.ExitStack() as _runner_stack:
+        primary_runner = _Tier3ChannelRunner(
+            wfn=wfn, meta=meta, centroid_indices=centroid_indices, mesh_xy=mesh_xy,
+            plan=plan, k_unfold_plan=k_unfold_plan, vertices=vertices,
+            vertex_terms=vertex_terms, q_irr_full_idx=q_irr_full_idx,
+            q_neg_idx=q_neg_eff, q_frac=q_frac, sphere_idx=sphere_idx,
+            ngk_per_q=ngk_per_q, gvec_components=gvec_components,
+            scratch_dir=scratch_dir, sidx_np=sidx_np, ngk_c=ngk_c,
             nb_l_car=nb_l_car, nb_r_car=nb_r_car,
-            is_host_passes=is_host_passes,
-            ns_out=int(grp.get("ns_out", grp["meta"].nspinor)),
-            zero_small_spinors=bool(grp.get("zero_small_spinors", False)),
-            zstore_placement=grp.get("zstore_placement", zstore_placement),
-            symmetric_mode=symmetric_mode,
+            is_host_passes=is_host_passes, ns_out=int(meta.nspinor),
+            zero_small_spinors=primary_zero_small,
+            zstore_placement=zstore_placement, symmetric_mode=symmetric_mode,
             host_budget_cap=_rem_host_budget)
-        if _rnr.resolved_plan.placement == "host":
-            _rem_host_budget = max(0.0, _rem_host_budget - float(_rnr.resolved_plan.store_bytes))
-        extra_runners.append(_rnr)
-    all_runners = [primary_runner, *extra_runners]
+        _runner_stack.callback(primary_runner.close)
+        if primary_runner.resolved_plan.placement == "host":
+            _rem_host_budget = max(0.0, _rem_host_budget - float(primary_runner.resolved_plan.store_bytes))
+        extra_runners = []
+        for grp in extra_channel_groups:
+            _rnr = _Tier3ChannelRunner(
+                wfn=wfn, meta=grp["meta"], centroid_indices=grp["centroid_indices"],
+                mesh_xy=mesh_xy, plan=grp["plan"], k_unfold_plan=grp["k_unfold_plan"],
+                vertices=grp["vertices"], vertex_terms=grp["vertex_terms"],
+                q_irr_full_idx=grp["q_irr_full_idx"], q_neg_idx=q_neg_eff,
+                q_frac=grp["q_frac"], sphere_idx=grp["sphere_idx"],
+                ngk_per_q=grp["ngk_per_q"], gvec_components=grp["gvec_components"],
+                scratch_dir=grp["scratch_dir"], sidx_np=sidx_np, ngk_c=ngk_c,
+                nb_l_car=nb_l_car, nb_r_car=nb_r_car,
+                is_host_passes=is_host_passes,
+                ns_out=int(grp.get("ns_out", grp["meta"].nspinor)),
+                zero_small_spinors=bool(grp.get("zero_small_spinors", False)),
+                zstore_placement=grp.get("zstore_placement", zstore_placement),
+                symmetric_mode=symmetric_mode,
+                host_budget_cap=_rem_host_budget)
+            _runner_stack.callback(_rnr.close)
+            if _rnr.resolved_plan.placement == "host":
+                _rem_host_budget = max(0.0, _rem_host_budget - float(_rnr.resolved_plan.store_bytes))
+            extra_runners.append(_rnr)
+        all_runners = [primary_runner, *extra_runners]
+        _runner_stack.callback(wfn.release_read_staging)
 
-    coords = _mesh_device_coords(mesh_xy)
-    rep = NamedSharding(mesh_xy, P())
-    gspec_p = P(None, None, None, ('x', 'y'))
+        coords = _mesh_device_coords(mesh_xy)
+        rep = NamedSharding(mesh_xy, P())
+        gspec_p = P(None, None, None, ('x', 'y'))
 
-    def _alloc_slab(nb_slab: int):
-        if is_host_passes:
-            return {
-                xy: np.zeros((n_par, int(nb_slab), ns_load, ngk_l), np.complex128)
-                for xy in coords.values()
-            }
-        return _gslot_zeros_kernel(
-            mesh_xy, ((n_par, int(nb_slab), ns_load, ngk_c),), (gspec_p,))()
-
-    def _zero_slab(buf, nb_slab: int):
-        if is_host_passes:
-            for arr in buf.values():
-                arr.fill(0.0)
-            return buf
-        return _alloc_slab(nb_slab)
-
-    def _copy_into_slab(dst, src_data, src0: int, dst0: int, n_copy: int):
-        if n_copy <= 0:
-            return dst
-        if is_host_passes:
-            s_sl = slice(src0, src0 + n_copy)
-            d_sl = slice(dst0, dst0 + n_copy)
-            for xy, arr in src_data.items():
-                dst[xy][:, d_sl] = arr[:, s_sl]
-            return dst
-        return _gslot_insert_kernel(mesh_xy, int(n_copy))(
-            dst, src_data,
-            device_put_process_local_cached(np.int32(src0), rep),
-            device_put_process_local_cached(np.int32(dst0), rep))
-
-    def _release_slab(buf):
-        if is_host_passes and isinstance(buf, dict):
-            buf.clear()
-
-    if symmetric_mode:
-        # Symmetric L == R Tier 3: diagonal passes during the 1st read + off-diagonal a < b.
-        n_sym_passes = len(sym_blocks) * (len(sym_blocks) + 1) // 2
-        slab_cur = _alloc_slab(nb_l_car)
-        state = {"slab": slab_cur, "blk_idx": 0}
-
-        def _on_g_chunk_sym(lo: int, wc: int, g_box: list):
+        def _alloc_slab(nb_slab: int):
             if is_host_passes:
-                raw = g_box.pop()
-                src_data = {
-                    coords[id(sh.device)]: np.conjugate(np.asarray(jax.device_get(sh.data)))
-                    for sh in raw.addressable_shards
+                return {
+                    xy: np.empty((n_par, int(nb_slab), ns_load, ngk_l), np.complex128)
+                    for xy in coords.values()
                 }
-                if hasattr(raw, "delete"):
+            return _gslot_zeros_kernel(
+                mesh_xy, ((n_par, int(nb_slab), ns_load, ngk_c),), (gspec_p,))()
+
+        def _zero_slab(buf, nb_slab: int, *, valid_len: int = 0):
+            if is_host_passes:
+                v_i = max(0, int(valid_len))
+                if v_i < int(nb_slab):
+                    for arr in buf.values():
+                        arr[:, v_i:].fill(0.0)
+                return buf
+            return _alloc_slab(nb_slab)
+
+        def _pull_conj_host_chunk(raw_dev):
+            conj_dev = _conj_donate_program(mesh_xy)(raw_dev)
+            try:
+                return {
+                    coords[id(sh.device)]: np.asarray(jax.device_get(sh.data))
+                    for sh in conj_dev.addressable_shards
+                }
+            finally:
+                if hasattr(conj_dev, "delete") and not conj_dev.is_deleted():
+                    conj_dev.delete()
+                del conj_dev
+
+        def _copy_into_slab(dst, src_data, src0: int, dst0: int, n_copy: int):
+            if n_copy <= 0:
+                return dst
+            if is_host_passes:
+                s_sl = slice(src0, src0 + n_copy)
+                d_sl = slice(dst0, dst0 + n_copy)
+                for xy, arr in src_data.items():
+                    _parallel_copy_2d(dst[xy][:, d_sl], arr[:, s_sl])
+                return dst
+            return _gslot_insert_kernel(mesh_xy, int(n_copy))(
+                dst, src_data,
+                device_put_process_local_cached(np.int32(src0), rep),
+                device_put_process_local_cached(np.int32(dst0), rep))
+
+        def _release_slab(buf):
+            if is_host_passes and isinstance(buf, dict):
+                buf.clear()
+
+        if symmetric_mode:
+            # Symmetric L == R Tier 3: diagonal passes during the 1st read + off-diagonal a < b.
+            n_sym_passes = len(sym_blocks) * (len(sym_blocks) + 1) // 2
+            slab_cur = _alloc_slab(nb_l_car)
+            state = {"slab": slab_cur, "blk_idx": 0}
+
+            def _on_g_chunk_sym(lo: int, wc: int, g_box: list):
+                if is_host_passes:
+                    src_data = _pull_conj_host_chunk(g_box.pop())
+                else:
+                    src_data = _conj_donate_program(mesh_xy)(g_box.pop())
+                while state["blk_idx"] < len(sym_blocks):
+                    idx_b = state["blk_idx"]
+                    s0, s1 = sym_blocks[idx_b]
+                    if lo + wc <= s0:
+                        break
+                    f0, l0 = max(lo, s0), min(lo + wc, s1)
+                    if l0 > f0:
+                        if f0 == s0:
+                            state["slab"] = _zero_slab(
+                                state["slab"], nb_l_car, valid_len=(s1 - s0))
+                        state["slab"] = _copy_into_slab(
+                            state["slab"], src_data, f0 - lo, f0 - s0, l0 - f0)
+                    if lo + wc >= s1:
+                        for rnr in all_runners:
+                            rnr.run_pass(
+                                l_len=s1 - s0, r_len=0, psi_l=state["slab"], psi_r=None,
+                                include_l_in_r=0.0, accumulate=(idx_b > 0), diag=True,
+                                pass_idx=idx_b, n_passes=n_sym_passes)
+                        state["blk_idx"] += 1
+                    else:
+                        break
+
+            try:
+                loaded = load_parent_psi_G(
+                    wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+                    band_range=band_range_read, band_chunk=w_chunk,
+                    centroid_indices=_load_cent, centroid_lattice=_load_lat,
+                    extra_centroid_families=extra_centroid_families,
+                    on_chunk=on_chunk, on_g_chunk=_on_g_chunk_sym,
+                    on_g_chunk_observe=on_g_chunk_observe,
+                    placement="none", bispinor=bool(bispinor or ns_load == 4),
+                    bispinor_lift=bispinor_lift, k_domain=k_domain,
+                    mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
+                    print_fn=print_fn)
+                _release_slab(state["slab"])
+                state["slab"] = None
+                # Off-diagonal pairs (a < b): load S_a and S_b with placement='host'/'device'.
+                load_place = "host" if is_host_passes else "device"
+                off_pass_idx = len(sym_blocks)
+                for a_idx, (a0, a1) in enumerate(sym_blocks):
+                    if a_idx + 1 >= len(sym_blocks):
+                        break
+                    pa = load_parent_psi_G(
+                        wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+                        band_range=(a0, a1), band_chunk=w_chunk,
+                        centroid_indices=None, placement=load_place,
+                        store_conj=is_host_passes,
+                        bispinor=bool(bispinor or ns_load == 4),
+                        bispinor_lift=bispinor_lift, k_domain=k_domain,
+                        show_progress=False,
+                        print_fn=lambda *_a, **_k: None)
+                    psi_a = _alloc_slab(nb_l_car)
+                    if is_host_passes:
+                        psi_a = _zero_slab(psi_a, nb_l_car, valid_len=(a1 - a0))
+                        psi_a = _copy_into_slab(psi_a, pa.local_host_tiles(mesh_xy), 0, 0, a1 - a0)
+                        pa.release()
+                    else:
+                        psi_a = _copy_into_slab(
+                            psi_a, _conj_donate_program(mesh_xy)(pa.psi_G), 0, 0, a1 - a0)
+                    del pa
+                    for b_idx in range(a_idx + 1, len(sym_blocks)):
+                        b0_, b1_ = sym_blocks[b_idx]
+                        pb = load_parent_psi_G(
+                            wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+                            band_range=(b0_, b1_), band_chunk=w_chunk,
+                            centroid_indices=None, placement=load_place,
+                            store_conj=is_host_passes,
+                            bispinor=bool(bispinor or ns_load == 4),
+                            bispinor_lift=bispinor_lift, k_domain=k_domain,
+                            show_progress=False,
+                            print_fn=lambda *_a, **_k: None)
+                        psi_b = _alloc_slab(nb_r_car)
+                        if is_host_passes:
+                            psi_b = _zero_slab(psi_b, nb_r_car, valid_len=(b1_ - b0_))
+                            psi_b = _copy_into_slab(psi_b, pb.local_host_tiles(mesh_xy), 0, 0, b1_ - b0_)
+                            pb.release()
+                        else:
+                            psi_b = _copy_into_slab(
+                                psi_b, _conj_donate_program(mesh_xy)(pb.psi_G), 0, 0, b1_ - b0_)
+                        del pb
+                        for rnr in all_runners:
+                            rnr.run_pass(
+                                l_len=a1 - a0, r_len=b1_ - b0_,
+                                psi_l=psi_a, psi_r=psi_b,
+                                include_l_in_r=0.0, accumulate=True, diag=False,
+                                pass_idx=off_pass_idx, n_passes=n_sym_passes)
+                        off_pass_idx += 1
+                        _release_slab(psi_b)
+                    _release_slab(psi_a)
+            finally:
+                _release_slab(state.get("slab"))
+            return SimpleNamespace(
+                faces=loaded.faces,
+                extra_faces=loaded.extra_faces,
+                zstores=primary_runner.stores,
+                extra_zstores=[r.stores for r in extra_runners],
+                resolved_plan=primary_runner.resolved_plan,
+                extra_resolved_plans=[r.resolved_plan for r in extra_runners],
+                n_passes=len(sym_blocks),
+            )
+
+        # Asymmetric L != R Tier 3: strictly 1x WFN read across all M right passes!
+        psi_l_buf = _alloc_slab(nb_l_car)
+        if is_host_passes:
+            psi_l_buf = _zero_slab(psi_l_buf, nb_l_car, valid_len=nb_l_log)
+        psi_r_buf = _alloc_slab(nb_r_car)
+        state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0}
+
+        def _on_g_chunk_asym(lo: int, wc: int, g_box: list):
+            if state["pass_idx"] >= len(r_splits) and lo >= b1_l_log:
+                # Trailing [b4_fit, b4_full) tail (zeta_nband < b4): faces only!
+                raw = g_box.pop()
+                if hasattr(raw, "delete") and is_host_passes and not raw.is_deleted():
                     raw.delete()
-                del raw
+                return
+            if is_host_passes:
+                src_data = _pull_conj_host_chunk(g_box.pop())
             else:
                 src_data = _conj_donate_program(mesh_xy)(g_box.pop())
-            while state["blk_idx"] < len(sym_blocks):
-                idx_b = state["blk_idx"]
-                s0, s1 = sym_blocks[idx_b]
-                if lo + wc <= s0:
-                    break
-                f0, l0 = max(lo, s0), min(lo + wc, s1)
-                if l0 > f0:
-                    if f0 == s0:
-                        state["slab"] = _zero_slab(state["slab"], nb_l_car)
-                    state["slab"] = _copy_into_slab(
-                        state["slab"], src_data, f0 - lo, f0 - s0, l0 - f0)
-                if lo + wc >= s1:
+
+            # Step A: accumulate into psi_L over [b0_l, b1_l_log).
+            f_l, l_l = max(lo, b0_l), min(lo + wc, b1_l_log)
+            if l_l > f_l:
+                state["psi_l"] = _copy_into_slab(
+                    state["psi_l"], src_data, f_l - lo, f_l - b0_l, l_l - f_l)
+
+            # Step B: fill and fire completed right-window passes in order.
+            while state["pass_idx"] < len(r_splits):
+                m = state["pass_idx"]
+                r0, r1 = r_splits[m]
+                if r0 == r1:
+                    # Empty right extra pass (R_1 == L): fires once psi_L is complete.
+                    if lo + wc < b1_l_log:
+                        break
+                    state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car, valid_len=0)
                     for rnr in all_runners:
                         rnr.run_pass(
-                            l_len=s1 - s0, r_len=0, psi_l=state["slab"], psi_r=None,
-                            include_l_in_r=0.0, accumulate=(idx_b > 0), diag=True,
-                            pass_idx=idx_b, n_passes=n_sym_passes)
-                    state["blk_idx"] += 1
-                else:
+                            l_len=nb_l_log, r_len=0,
+                            psi_l=state["psi_l"], psi_r=state["psi_r"],
+                            include_l_in_r=(1.0 if m == 0 else 0.0),
+                            accumulate=(m > 0), diag=False,
+                            pass_idx=m, n_passes=len(r_splits))
+                    state["pass_idx"] += 1
+                    continue
+                if lo + wc <= r0:
                     break
+                f_r, l_r = max(lo, r0), min(lo + wc, r1)
+                if l_r > f_r:
+                    if f_r == r0:
+                        state["psi_r"] = _zero_slab(
+                            state["psi_r"], nb_r_car, valid_len=(r1 - r0))
+                    state["psi_r"] = _copy_into_slab(
+                        state["psi_r"], src_data, f_r - lo, f_r - r0, l_r - f_r)
+                if lo + wc >= r1:
+                    for rnr in all_runners:
+                        rnr.run_pass(
+                            l_len=nb_l_log, r_len=r1 - r0,
+                            psi_l=state["psi_l"], psi_r=state["psi_r"],
+                            include_l_in_r=(1.0 if m == 0 else 0.0),
+                            accumulate=(m > 0), diag=False,
+                            pass_idx=m, n_passes=len(r_splits))
+                    state["pass_idx"] += 1
+                    continue
+                break
 
         try:
             loaded = load_parent_psi_G(
@@ -2403,70 +2568,21 @@ def stream_parent_psi_and_zstores(
                 band_range=band_range_read, band_chunk=w_chunk,
                 centroid_indices=_load_cent, centroid_lattice=_load_lat,
                 extra_centroid_families=extra_centroid_families,
-                on_chunk=on_chunk, on_g_chunk=_on_g_chunk_sym,
+                on_chunk=on_chunk, on_g_chunk=_on_g_chunk_asym,
                 on_g_chunk_observe=on_g_chunk_observe,
                 placement="none", bispinor=bool(bispinor or ns_load == 4),
                 bispinor_lift=bispinor_lift, k_domain=k_domain,
                 mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
                 print_fn=print_fn)
-            _release_slab(state["slab"])
-            state["slab"] = None
-            # Off-diagonal pairs (a < b): load S_a and S_b with placement='host'/'device'.
-            load_place = "host" if is_host_passes else "device"
-            off_pass_idx = len(sym_blocks)
-            for a_idx, (a0, a1) in enumerate(sym_blocks):
-                if a_idx + 1 >= len(sym_blocks):
-                    break
-                pa = load_parent_psi_G(
-                    wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
-                    band_range=(a0, a1), band_chunk=w_chunk,
-                    centroid_indices=None, placement=load_place,
-                    store_conj=is_host_passes,
-                    bispinor=bool(bispinor or ns_load == 4),
-                    bispinor_lift=bispinor_lift, k_domain=k_domain,
-                    show_progress=False,
-                    print_fn=lambda *_a, **_k: None)
-                psi_a = _alloc_slab(nb_l_car)
-                if is_host_passes:
-                    psi_a = _copy_into_slab(psi_a, pa.local_host_tiles(mesh_xy), 0, 0, a1 - a0)
-                    pa.release()
-                else:
-                    psi_a = _copy_into_slab(
-                        psi_a, _conj_donate_program(mesh_xy)(pa.psi_G), 0, 0, a1 - a0)
-                del pa
-                for b_idx in range(a_idx + 1, len(sym_blocks)):
-                    b0_, b1_ = sym_blocks[b_idx]
-                    pb = load_parent_psi_G(
-                        wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
-                        band_range=(b0_, b1_), band_chunk=w_chunk,
-                        centroid_indices=None, placement=load_place,
-                        store_conj=is_host_passes,
-                        bispinor=bool(bispinor or ns_load == 4),
-                        bispinor_lift=bispinor_lift, k_domain=k_domain,
-                        show_progress=False,
-                        print_fn=lambda *_a, **_k: None)
-                    psi_b = _alloc_slab(nb_r_car)
-                    if is_host_passes:
-                        psi_b = _copy_into_slab(psi_b, pb.local_host_tiles(mesh_xy), 0, 0, b1_ - b0_)
-                        pb.release()
-                    else:
-                        psi_b = _copy_into_slab(
-                            psi_b, _conj_donate_program(mesh_xy)(pb.psi_G), 0, 0, b1_ - b0_)
-                    del pb
-                    for rnr in all_runners:
-                        rnr.run_pass(
-                            l_len=a1 - a0, r_len=b1_ - b0_,
-                            psi_l=psi_a, psi_r=psi_b,
-                            include_l_in_r=0.0, accumulate=True, diag=False,
-                            pass_idx=off_pass_idx, n_passes=n_sym_passes)
-                    off_pass_idx += 1
-                    _release_slab(psi_b)
-                _release_slab(psi_a)
+            if state["pass_idx"] != len(r_splits):
+                raise RuntimeError(
+                    f"stream_parent_psi_and_zstores: completed {state['pass_idx']}/"
+                    f"{len(r_splits)} right passes for splits {r_splits!r}")
         finally:
-            _release_slab(state.get("slab"))
-            for rnr in all_runners:
-                rnr.close()
-            wfn.release_read_staging()
+            _release_slab(state.get("psi_l"))
+            _release_slab(state.get("psi_r"))
+            state["psi_l"] = state["psi_r"] = None
+
         return SimpleNamespace(
             faces=loaded.faces,
             extra_faces=loaded.extra_faces,
@@ -2474,107 +2590,5 @@ def stream_parent_psi_and_zstores(
             extra_zstores=[r.stores for r in extra_runners],
             resolved_plan=primary_runner.resolved_plan,
             extra_resolved_plans=[r.resolved_plan for r in extra_runners],
-            n_passes=len(sym_blocks),
+            n_passes=len(r_splits),
         )
-
-    # Asymmetric L != R Tier 3: strictly 1x WFN read across all M right passes!
-    psi_l_buf = _alloc_slab(nb_l_car)
-    psi_r_buf = _alloc_slab(nb_r_car)
-    state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0}
-
-    def _on_g_chunk_asym(lo: int, wc: int, g_box: list):
-        if state["pass_idx"] >= len(r_splits) and lo >= b1_l_log:
-            # Trailing [b4_fit, b4_full) tail (zeta_nband < b4): faces only!
-            raw = g_box.pop()
-            if hasattr(raw, "delete") and is_host_passes:
-                raw.delete()
-            return
-        if is_host_passes:
-            raw = g_box.pop()
-            src_data = {
-                coords[id(sh.device)]: np.conjugate(np.asarray(jax.device_get(sh.data)))
-                for sh in raw.addressable_shards
-            }
-            if hasattr(raw, "delete"):
-                raw.delete()
-            del raw
-        else:
-            src_data = _conj_donate_program(mesh_xy)(g_box.pop())
-
-        # Step A: accumulate into psi_L over [b0_l, b1_l_log).
-        f_l, l_l = max(lo, b0_l), min(lo + wc, b1_l_log)
-        if l_l > f_l:
-            state["psi_l"] = _copy_into_slab(
-                state["psi_l"], src_data, f_l - lo, f_l - b0_l, l_l - f_l)
-
-        # Step B: fill and fire completed right-window passes in order.
-        while state["pass_idx"] < len(r_splits):
-            m = state["pass_idx"]
-            r0, r1 = r_splits[m]
-            if r0 == r1:
-                # Empty right extra pass (R_1 == L): fires once psi_L is complete.
-                if lo + wc < b1_l_log:
-                    break
-                state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car)
-                for rnr in all_runners:
-                    rnr.run_pass(
-                        l_len=nb_l_log, r_len=0,
-                        psi_l=state["psi_l"], psi_r=state["psi_r"],
-                        include_l_in_r=(1.0 if m == 0 else 0.0),
-                        accumulate=(m > 0), diag=False,
-                        pass_idx=m, n_passes=len(r_splits))
-                state["pass_idx"] += 1
-                continue
-            if lo + wc <= r0:
-                break
-            f_r, l_r = max(lo, r0), min(lo + wc, r1)
-            if l_r > f_r:
-                if f_r == r0:
-                    state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car)
-                state["psi_r"] = _copy_into_slab(
-                    state["psi_r"], src_data, f_r - lo, f_r - r0, l_r - f_r)
-            if lo + wc >= r1:
-                for rnr in all_runners:
-                    rnr.run_pass(
-                        l_len=nb_l_log, r_len=r1 - r0,
-                        psi_l=state["psi_l"], psi_r=state["psi_r"],
-                        include_l_in_r=(1.0 if m == 0 else 0.0),
-                        accumulate=(m > 0), diag=False,
-                        pass_idx=m, n_passes=len(r_splits))
-                state["pass_idx"] += 1
-                continue
-            break
-
-    try:
-        loaded = load_parent_psi_G(
-            wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
-            band_range=band_range_read, band_chunk=w_chunk,
-            centroid_indices=_load_cent, centroid_lattice=_load_lat,
-            extra_centroid_families=extra_centroid_families,
-            on_chunk=on_chunk, on_g_chunk=_on_g_chunk_asym,
-            on_g_chunk_observe=on_g_chunk_observe,
-            placement="none", bispinor=bool(bispinor or ns_load == 4),
-            bispinor_lift=bispinor_lift, k_domain=k_domain,
-            mu_tile_bytes=mu_tile_bytes, single_face=bool(single_face),
-            print_fn=print_fn)
-        if state["pass_idx"] != len(r_splits):
-            raise RuntimeError(
-                f"stream_parent_psi_and_zstores: completed {state['pass_idx']}/"
-                f"{len(r_splits)} right passes for splits {r_splits!r}")
-    finally:
-        _release_slab(state.get("psi_l"))
-        _release_slab(state.get("psi_r"))
-        state["psi_l"] = state["psi_r"] = None
-        for rnr in all_runners:
-            rnr.close()
-        wfn.release_read_staging()
-
-    return SimpleNamespace(
-        faces=loaded.faces,
-        extra_faces=loaded.extra_faces,
-        zstores=primary_runner.stores,
-        extra_zstores=[r.stores for r in extra_runners],
-        resolved_plan=primary_runner.resolved_plan,
-        extra_resolved_plans=[r.resolved_plan for r in extra_runners],
-        n_passes=len(r_splits),
-    )

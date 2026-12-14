@@ -1252,7 +1252,11 @@ def choose_chi_subtile_2d(
     scr_1x1 = float(chi0_kconv_scratch(
         kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(R_1x1),
         n_right=n_rmu, ns=ns, mesh=mesh_xy))
-    if psi_1x1 + acc_full + float(R_1x1) * float(rb_1x1) + scr_1x1 <= room:
+    need_1x1 = psi_1x1 + acc_full + float(R_1x1) * float(rb_1x1) + scr_1x1
+    gate_1x1 = 0.90 * room
+    if headroom_target is not None:
+        gate_1x1 = min(gate_1x1, headroom_target)
+    if need_1x1 <= gate_1x1:
         return None
     if room <= 0.0:
         return None

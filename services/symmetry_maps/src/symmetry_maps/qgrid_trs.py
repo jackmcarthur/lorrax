@@ -1476,9 +1476,33 @@ class QgridTrsPolicy:
             (int(fixed.size),) + (1,) * (operator.ndim - 1))
         if not isinstance(operator, (jax.Array, jax.core.Tracer)):
             op_np = np.asarray(operator)
-            out = np.where(mask, np.real(op_np).astype(op_np.dtype), op_np)
-            dev = float(np.max(np.where(mask, 2.0 * np.abs(np.imag(op_np)), 0.0)))
-            scale = float(np.max(np.abs(op_np)))
+            if int(op_np.nbytes) > (64 << 20):
+                tile_elems = max(1, (16 << 20) // max(1, int(op_np.dtype.itemsize)))
+                out = np.empty_like(op_np)
+                dev = 0.0
+                scale = 0.0
+                is_c = np.iscomplexobj(op_np)
+                for q_i in range(int(op_np.shape[0])):
+                    src_f = op_np[q_i].reshape(-1)
+                    dst_f = out[q_i].reshape(-1)
+                    is_fix = bool(fixed[q_i])
+                    for off in range(0, int(src_f.size), tile_elems):
+                        sub = src_f[off:off + tile_elems]
+                        s_c = float(np.max(np.abs(sub)))
+                        if s_c > scale:
+                            scale = s_c
+                        if is_fix:
+                            if is_c:
+                                d_c = float(np.max(2.0 * np.abs(sub.imag)))
+                                if d_c > dev:
+                                    dev = d_c
+                            dst_f[off:off + tile_elems] = np.real(sub).astype(op_np.dtype)
+                        else:
+                            dst_f[off:off + tile_elems] = sub
+            else:
+                out = np.where(mask, np.real(op_np).astype(op_np.dtype), op_np)
+                dev = float(np.max(np.where(mask, 2.0 * np.abs(np.imag(op_np)), 0.0)))
+                scale = float(np.max(np.abs(op_np)))
             rem = (dev / scale) if scale > 0.0 else dev
             if defer_host_sync:
                 return out, np.asarray(rem, dtype=np.float64)

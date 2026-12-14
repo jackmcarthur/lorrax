@@ -461,6 +461,156 @@ def scan_passes(windows, step, carry):
     return carry
 
 
+_SLAB_GATHER_TEMP_CAP_BYTES = 512 << 20
+
+
+def _chunked_band_gather_to_ns_mu_b(
+    x, start_idx, *, S_i: int, spatial_axis: int, band_axis: int,
+    gather_axis_name: str, p_gather: int, across: tuple = (),
+    do_ppermute: bool = False, temp_cap_bytes: int = _SLAB_GATHER_TEMP_CAP_BYTES,
+):
+    """Gather band axis into ``(nk, ns, S_i, nb_full)`` using leading ``axis=0`` ``all_gather``.
+
+    Supports inputs ``(nk, nb_loc, ns, mu)`` (``band_axis=1, spatial_axis=3``)
+    and ``(nk, ns, mu, nb_loc)`` (``band_axis=3, spatial_axis=2``).  Chunks over
+    ``(k, mu)`` inside ``lax.scan`` whenever ``out_bytes > temp_cap_bytes``.
+    """
+    n_par = int(x.shape[0])
+    nb_loc = int(x.shape[band_axis])
+    ns_axis = 2 if band_axis == 1 else 1
+    ns_i = int(x.shape[ns_axis])
+    nb_full = nb_loc * int(p_gather)
+    itemsize = int(jnp.dtype(x.dtype).itemsize)
+    out_bytes = n_par * ns_i * S_i * nb_full * itemsize
+
+    if p_gather > 1 and out_bytes > temp_cap_bytes:
+        col_bytes = max(1, ns_i * nb_full * itemsize)
+        chunk = max(1, min(S_i, int(temp_cap_bytes // col_bytes)))
+        n_full = S_i // chunk
+        rem = S_i % chunk
+        s0_i32 = jnp.asarray(start_idx, dtype=jnp.int32)
+        z = jnp.int32(0)
+        out = jnp.empty((n_par, ns_i, S_i, nb_full), dtype=x.dtype)
+
+        def _gather_strip(k, off_s, width):
+            if band_axis == 1:
+                xk = jax.lax.dynamic_slice(
+                    x, (k, z, z, s0_i32 + off_s), (1, nb_loc, ns_i, width),
+                )[0]
+            else:
+                xk = jax.lax.dynamic_slice(
+                    x, (k, z, s0_i32 + off_s, z), (1, ns_i, width, nb_loc),
+                )[0]
+                xk = jnp.transpose(xk, (2, 0, 1))
+            if do_ppermute:
+                xk = jax.lax.ppermute(xk, ("x", "y"), perm=across)
+            g = jax.lax.all_gather(xk, gather_axis_name, axis=0, tiled=True)
+            return jnp.transpose(g, (1, 2, 0))
+
+        if n_full > 0:
+            n_full_i32 = jnp.int32(n_full)
+            chunk_i32 = jnp.int32(chunk)
+
+            def _step(acc, idx):
+                k = idx // n_full_i32
+                ci = idx % n_full_i32
+                off_s = ci * chunk_i32
+                g = _gather_strip(k, off_s, chunk)
+                return jax.lax.dynamic_update_slice(acc, g[None, :, :, :], (k, z, off_s, z)), None
+
+            out, _ = jax.lax.scan(
+                _step, out, jnp.arange(n_par * n_full, dtype=jnp.int32), unroll=1,
+            )
+        if rem > 0:
+            off_rem = jnp.int32(n_full * chunk)
+
+            def _step_rem(acc, k):
+                g = _gather_strip(k, off_rem, rem)
+                return jax.lax.dynamic_update_slice(acc, g[None, :, :, :], (k, z, off_rem, z)), None
+
+            out, _ = jax.lax.scan(
+                _step_rem, out, jnp.arange(n_par, dtype=jnp.int32), unroll=1,
+            )
+        return out
+
+    sl = (
+        x if (int(x.shape[spatial_axis]) == S_i and isinstance(start_idx, int) and start_idx == 0)
+        else jax.lax.dynamic_slice_in_dim(x, start_idx, S_i, axis=spatial_axis)
+    )
+    xt = jnp.transpose(sl, (1, 0, 2, 3)) if band_axis == 1 else jnp.transpose(sl, (3, 0, 1, 2))
+    if do_ppermute:
+        xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+    if p_gather > 1:
+        xt = jax.lax.all_gather(xt, gather_axis_name, axis=0, tiled=True)
+    return jnp.transpose(xt, (1, 2, 3, 0))
+
+
+def _chunked_band_gather_to_b_ns_mu(
+    x, start_idx, *, S_i: int, gather_axis_name: str, p_gather: int,
+    across: tuple = (), do_ppermute: bool = False,
+    temp_cap_bytes: int = _SLAB_GATHER_TEMP_CAP_BYTES,
+):
+    """Gather band axis of ``(nk, nb_loc, ns, mu)`` into ``(nk, nb_full, ns, S_i)`` via ``axis=0`` ``all_gather``."""
+    n_par, nb_loc, ns_i, mu_tot = (int(v) for v in x.shape)
+    nb_full = nb_loc * int(p_gather)
+    itemsize = int(jnp.dtype(x.dtype).itemsize)
+    out_bytes = n_par * nb_full * ns_i * S_i * itemsize
+
+    if p_gather > 1 and out_bytes > temp_cap_bytes:
+        row_bytes = max(1, nb_full * ns_i * itemsize)
+        chunk = max(1, min(S_i, int(temp_cap_bytes // row_bytes)))
+        n_full = S_i // chunk
+        rem = S_i % chunk
+        r0_i32 = jnp.asarray(start_idx, dtype=jnp.int32)
+        z = jnp.int32(0)
+        out = jnp.empty((n_par, nb_full, ns_i, S_i), dtype=x.dtype)
+
+        def _gather_strip(k, off_r, width):
+            xk = jax.lax.dynamic_slice(
+                x, (k, z, z, r0_i32 + off_r), (1, nb_loc, ns_i, width),
+            )[0]
+            if do_ppermute:
+                xk = jax.lax.ppermute(xk, ("x", "y"), perm=across)
+            return jax.lax.all_gather(xk, gather_axis_name, axis=0, tiled=True)
+
+        if n_full > 0:
+            n_full_i32 = jnp.int32(n_full)
+            chunk_i32 = jnp.int32(chunk)
+
+            def _step(acc, idx):
+                k = idx // n_full_i32
+                ci = idx % n_full_i32
+                off_r = ci * chunk_i32
+                g = _gather_strip(k, off_r, chunk)
+                return jax.lax.dynamic_update_slice(acc, g[None, :, :, :], (k, z, z, off_r)), None
+
+            out, _ = jax.lax.scan(
+                _step, out, jnp.arange(n_par * n_full, dtype=jnp.int32), unroll=1,
+            )
+        if rem > 0:
+            off_rem = jnp.int32(n_full * chunk)
+
+            def _step_rem(acc, k):
+                g = _gather_strip(k, off_rem, rem)
+                return jax.lax.dynamic_update_slice(acc, g[None, :, :, :], (k, z, z, off_rem)), None
+
+            out, _ = jax.lax.scan(
+                _step_rem, out, jnp.arange(n_par, dtype=jnp.int32), unroll=1,
+            )
+        return out
+
+    sl = (
+        x if (mu_tot == S_i and isinstance(start_idx, int) and start_idx == 0)
+        else jax.lax.dynamic_slice_in_dim(x, start_idx, S_i, axis=3)
+    )
+    xt = jnp.transpose(sl, (1, 0, 2, 3))
+    if do_ppermute:
+        xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+    if p_gather > 1:
+        xt = jax.lax.all_gather(xt, gather_axis_name, axis=0, tiled=True)
+    return jnp.transpose(xt, (1, 0, 2, 3))
+
+
 @lru_cache(maxsize=None)
 def _band_complete_left_nmu_program(mesh, is_face: bool):
     p = _require_square_mesh(mesh, "band_complete")
@@ -468,10 +618,14 @@ def _band_complete_left_nmu_program(mesh, is_face: bool):
     in_spec = P(None, "x", None, "y") if is_face else P(None, None, None, "y")
 
     def _left_from_nmu(x):
+        if is_face:
+            return _chunked_band_gather_to_ns_mu_b(
+                x, 0, S_i=int(x.shape[3]), spatial_axis=3, band_axis=1,
+                gather_axis_name="y", p_gather=p, across=across,
+                do_ppermute=(p > 1), temp_cap_bytes=_SLAB_GATHER_TEMP_CAP_BYTES,
+            )
         xt = jnp.transpose(x, (0, 2, 3, 1))
-        if p > 1:
-            xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
-        return jax.lax.all_gather(xt, "y", axis=3, tiled=True) if is_face else xt
+        return xt if p == 1 else jax.lax.ppermute(xt, ("x", "y"), perm=across)
 
     return jax.jit(jax.shard_map(
         _left_from_nmu, mesh=mesh, in_specs=in_spec,
@@ -515,10 +669,20 @@ def _projection_complete_1x_program(mesh, is_face: bool):
     in_spec = P(None, "x", None, "y") if is_face else P(None, None, None, "y")
 
     def _proj_from_nmu(x):
-        lx = x if p == 1 else jax.lax.ppermute(x, ("x", "y"), perm=across)
-        left_ax = jax.lax.all_gather(lx, "y", axis=1, tiled=True) if is_face else lx
-        rt = jnp.transpose(x, (0, 2, 3, 1))
-        right_ax = jax.lax.all_gather(rt, "x", axis=3, tiled=True) if is_face else rt
+        if is_face:
+            left_ax = _chunked_band_gather_to_b_ns_mu(
+                x, 0, S_i=int(x.shape[3]), gather_axis_name="y", p_gather=p,
+                across=across, do_ppermute=(p > 1),
+                temp_cap_bytes=_SLAB_GATHER_TEMP_CAP_BYTES,
+            )
+            right_ax = _chunked_band_gather_to_ns_mu_b(
+                x, 0, S_i=int(x.shape[3]), spatial_axis=3, band_axis=1,
+                gather_axis_name="x", p_gather=p, do_ppermute=False,
+                temp_cap_bytes=_SLAB_GATHER_TEMP_CAP_BYTES,
+            )
+            return left_ax, right_ax
+        left_ax = x if p == 1 else jax.lax.ppermute(x, ("x", "y"), perm=across)
+        right_ax = jnp.transpose(x, (0, 2, 3, 1))
         return left_ax, right_ax
 
     return jax.jit(jax.shard_map(
@@ -585,16 +749,17 @@ def _green_operand_program_impl(
                 return (left_mat, *tail)
             return tail
         # Transpose left (ns, mu) -> (mu, ns) and merge/(optional conj) right
-        # (ns, nu) -> (nu*ns) on the 1/p local face slice BEFORE all-gathering
-        # bands over 'y' / 'x'.
+        # (ns, nu) -> (nu*ns) on the 1/p local face slice BEFORE chunked
+        # leading-axis all-gathering of bands over 'y' / 'x'.
         if left_nmu_layout is not None:
             p = _require_square_mesh(mesh, "green_operand_program")
             if left_nmu_layout == "face":
                 def _gather_left_nmu(x):
-                    xt = jnp.transpose(x, (0, 3, 2, 1))
-                    if p > 1:
-                        xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
-                    return jax.lax.all_gather(xt, "y", axis=3, tiled=True)
+                    return _row_slab_local(
+                        x, jnp.int32(0), S_mu_i=int(x.shape[3]), px=px, py=py,
+                        across=across, left_is_nmu=True, input_layout="face",
+                        temp_cap_bytes=_SLAB_GATHER_TEMP_CAP_BYTES,
+                    )
                 left_out = jax.shard_map(
                     _gather_left_nmu, mesh=mesh,
                     in_specs=P(None, "x", None, "y"), out_specs=GREEN_ROWS_SPEC,
@@ -611,7 +776,11 @@ def _green_operand_program_impl(
                 )(left)
         elif int(left.shape[3]) % py == 0:
             def _gather_left(x):
-                return jax.lax.all_gather(jnp.transpose(x, (0, 2, 1, 3)), "y", axis=3, tiled=True)
+                return _row_slab_local(
+                    x, jnp.int32(0), S_mu_i=int(x.shape[2]), px=px, py=py,
+                    across=across, left_is_nmu=False, input_layout="face",
+                    temp_cap_bytes=_SLAB_GATHER_TEMP_CAP_BYTES,
+                )
             left_out = jax.shard_map(
                 _gather_left, mesh=mesh,
                 in_specs=P(None, None, "x", "y"), out_specs=GREEN_ROWS_SPEC,
@@ -625,9 +794,11 @@ def _green_operand_program_impl(
 
         if int(right.shape[1]) % px == 0:
             def _gather_right(x):
-                xr = x if (conj_flag or not jnp.issubdtype(x.dtype, jnp.complexfloating)) else jnp.conj(x)
-                xm = jnp.swapaxes(xr, 2, 3).reshape(xr.shape[0], xr.shape[1], xr.shape[2] * xr.shape[3])
-                return jax.lax.all_gather(xm, "x", axis=1, tiled=True)
+                return _col_slab_local(
+                    x, jnp.int32(0), S_nu_i=int(x.shape[3]), ns_i=int(x.shape[2]),
+                    px=px, conj_flag=conj_flag, input_layout="face",
+                    temp_cap_bytes=_SLAB_GATHER_TEMP_CAP_BYTES,
+                )
             right_out = jax.shard_map(
                 _gather_right, mesh=mesh,
                 in_specs=P(None, "x", None, "y"), out_specs=P(None, None, "y"),
@@ -719,9 +890,6 @@ def green_operand_program(mesh, sum_layout, *, conj_on_load: bool | None = None,
 # Cap per-chunk XLA all-gather layout-conversion temp inside 2D sub-tile slab
 # gathers (eliminates the +1.0x..+1.25x full-slab HBM spike when gathering along
 # non-major axes such as axis=1 / axis=3).
-_SLAB_GATHER_TEMP_CAP_BYTES = 256 << 20
-
-
 def _col_slab_local(
     x, c0, *, S_nu_i: int, ns_i: int, px: int, conj_flag: bool,
     input_layout: str, temp_cap_bytes: int,
@@ -793,8 +961,9 @@ def _col_slab_local(
     if (not conj_flag) and is_cplx:
         sl = jnp.conj(sl)
     xm = jnp.swapaxes(sl, 2, 3).reshape(sl.shape[0], sl.shape[1], S_nu_i * ns_i)
-    if input_layout == "face":
-        return jax.lax.all_gather(xm, "x", axis=1, tiled=True)
+    if input_layout == "face" and px > 1:
+        gt = jax.lax.all_gather(jnp.swapaxes(xm, 0, 1), "x", axis=0, tiled=True)
+        return jnp.swapaxes(gt, 0, 1)
     return xm
 
 
@@ -834,16 +1003,18 @@ def _row_slab_local(
                             x, (k, z, z, r0_i32 + ci * chunk_i32),
                             (1, nb_loc, ns_i, chunk),
                         )[0]
-                        xt = jnp.transpose(xk, (2, 1, 0))
                         if px > 1:
-                            xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+                            xk = jax.lax.ppermute(xk, ("x", "y"), perm=across)
+                        g = jax.lax.all_gather(xk, "y", axis=0, tiled=True)
+                        g = jnp.transpose(g, (2, 1, 0))
                     else:
                         xk = jax.lax.dynamic_slice(
                             x, (k, z, r0_i32 + ci * chunk_i32, z),
                             (1, ns_i, chunk, nb_loc),
                         )[0]
-                        xt = jnp.transpose(xk, (1, 0, 2))
-                    g = jax.lax.all_gather(xt, "y", axis=2, tiled=True)
+                        xt = jnp.transpose(xk, (2, 1, 0))
+                        g = jax.lax.all_gather(xt, "y", axis=0, tiled=True)
+                        g = jnp.transpose(g, (1, 2, 0))
                     acc = jax.lax.dynamic_update_slice(
                         acc, g[None, :, :, :], (k, ci * chunk_i32, z, z),
                     )
@@ -861,16 +1032,18 @@ def _row_slab_local(
                             x, (k, z, z, r0_i32 + off_rem),
                             (1, nb_loc, ns_i, rem),
                         )[0]
-                        xt = jnp.transpose(xk, (2, 1, 0))
                         if px > 1:
-                            xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+                            xk = jax.lax.ppermute(xk, ("x", "y"), perm=across)
+                        g = jax.lax.all_gather(xk, "y", axis=0, tiled=True)
+                        g = jnp.transpose(g, (2, 1, 0))
                     else:
                         xk = jax.lax.dynamic_slice(
                             x, (k, z, r0_i32 + off_rem, z),
                             (1, ns_i, rem, nb_loc),
                         )[0]
-                        xt = jnp.transpose(xk, (1, 0, 2))
-                    g = jax.lax.all_gather(xt, "y", axis=2, tiled=True)
+                        xt = jnp.transpose(xk, (2, 1, 0))
+                        g = jax.lax.all_gather(xt, "y", axis=0, tiled=True)
+                        g = jnp.transpose(g, (1, 2, 0))
                     acc = jax.lax.dynamic_update_slice(
                         acc, g[None, :, :, :], (k, off_rem, z, z),
                     )
@@ -883,18 +1056,23 @@ def _row_slab_local(
 
     if left_is_nmu:
         sl = jax.lax.dynamic_slice_in_dim(x, r0, S_mu_i, axis=3)
+        if input_layout == "face" and py > 1:
+            xt = jnp.transpose(sl, (1, 0, 3, 2))
+            if px > 1:
+                xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
+            g = jax.lax.all_gather(xt, "y", axis=0, tiled=True)
+            return jnp.transpose(g, (1, 2, 3, 0))
         xt = jnp.transpose(sl, (0, 3, 2, 1))
         if px > 1:
             xt = jax.lax.ppermute(xt, ("x", "y"), perm=across)
-        if input_layout == "face":
-            return jax.lax.all_gather(xt, "y", axis=3, tiled=True)
         return xt
 
     sl = jax.lax.dynamic_slice_in_dim(x, r0, S_mu_i, axis=2)
-    xt = jnp.transpose(sl, (0, 2, 1, 3))
-    if input_layout == "face":
-        return jax.lax.all_gather(xt, "y", axis=3, tiled=True)
-    return xt
+    if input_layout == "face" and py > 1:
+        xt = jnp.transpose(sl, (3, 0, 2, 1))
+        g = jax.lax.all_gather(xt, "y", axis=0, tiled=True)
+        return jnp.transpose(g, (1, 2, 3, 0))
+    return jnp.transpose(sl, (0, 2, 1, 3))
 
 
 @lru_cache(maxsize=None)
@@ -1019,8 +1197,11 @@ def gather_col_slab_program(mesh, S_nu: int, ns: int, has_proj: bool = True,
         psi_r = _gather_right_only(psi_nmu, cs)
         if proj_sharding_kind == "yn":
             def _proj_local(p, c0):
-                sl = jax.lax.dynamic_slice_in_dim(p, c0, S_nu_i, axis=2)
-                return jax.lax.all_gather(sl, "x", axis=3, tiled=True)
+                return _chunked_band_gather_to_ns_mu_b(
+                    p, c0, S_i=S_nu_i, spatial_axis=2, band_axis=3,
+                    gather_axis_name="x", p_gather=px,
+                    temp_cap_bytes=cap_b,
+                )
             proj_r = jax.shard_map(
                 _proj_local, mesh=mesh,
                 in_specs=(P(None, None, "y", "x"), P()),
@@ -1124,8 +1305,10 @@ def _gather_row_slab_program_impl(
         psi_l = _gather_left_only(psi_src, rs)
         if proj_sharding_kind == "xr":
             def _proj_local(p, r0):
-                sl = jax.lax.dynamic_slice_in_dim(p, r0, S_mu_i, axis=3)
-                return jax.lax.all_gather(sl, "y", axis=1, tiled=True)
+                return _chunked_band_gather_to_b_ns_mu(
+                    p, r0, S_i=S_mu_i, gather_axis_name="y", p_gather=py,
+                    temp_cap_bytes=cap_b,
+                )
             proj_l = jax.shard_map(
                 _proj_local, mesh=mesh,
                 in_specs=(P(None, "y", None, "x"), P()),
@@ -1143,10 +1326,10 @@ def _gather_row_slab_program_impl(
             )(psi_proj_xr, rs)
         else:  # "face_nmu": P(None, 'x', None, 'y') on square mesh
             def _proj_local(p, r0):
-                sl = jax.lax.dynamic_slice_in_dim(p, r0, S_mu_i, axis=3)
-                if px > 1:
-                    sl = jax.lax.ppermute(sl, ("x", "y"), perm=across)
-                return jax.lax.all_gather(sl, "y", axis=1, tiled=True)
+                return _chunked_band_gather_to_b_ns_mu(
+                    p, r0, S_i=S_mu_i, gather_axis_name="y", p_gather=py,
+                    across=across, do_ppermute=(px > 1), temp_cap_bytes=cap_b,
+                )
             proj_l = jax.shard_map(
                 _proj_local, mesh=mesh,
                 in_specs=(P(None, "x", None, "y"), P()),
@@ -1823,7 +2006,7 @@ def select_subtile_2d_grid(
     if headroom_target_bytes is not None:
         ht = float(headroom_target_bytes)
         if 0.0 < ht < base_target:
-            passes.append((ht, min(room, ht / max(float(safety), 1e-6))))
+            passes.append((ht, min(room, ht)))
     passes.append((base_target, room))
 
     for target, verify_cap in passes:

@@ -1182,6 +1182,37 @@ def _read_zg_rows(zg_tiles, rows_np, sharding, mesh_xy: Mesh):
     return _concat_axis0_fn(sharding)(*chunks)
 
 
+def _prepare_coarse_q_chunk_work(
+    q_chunk: int,
+    nq_work: int,
+    n_mu: int,
+    gpad: int,
+    ndev: int,
+    room_bytes,
+) -> int:
+    """Per-rank-budgeted q-chunk size for :func:`prepare_coarse`.
+
+    ``ZG`` (``(n_mu, gpad)``) and ``S``/``V_SRc``/``V_delta`` (``(n_mu, n_mu)``)
+    are 2D-sharded across all ``ndev`` devices, so per-device bytes scale as
+    ``1 / ndev`` (never ``* ndev``) and overflow floors at ``1`` (never
+    ``ndev``).
+    """
+    per_q_dev = max(
+        1,
+        (2 * int(n_mu) * int(gpad) * 16 + 4 * int(n_mu) * int(n_mu) * 16)
+        // max(1, int(ndev)),
+    )
+    if isinstance(room_bytes, (int, float, np.integer, np.floating)):
+        room_f = float(room_bytes)
+        if not np.isfinite(room_f):
+            cap_q = max(1, int(nq_work))
+        else:
+            cap_q = max(1, int(0.5 * max(0.0, room_f)) // per_q_dev)
+    else:
+        cap_q = 1
+    return max(1, min(int(q_chunk), int(nq_work), cap_q))
+
+
 def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                    eigh_backend: str = "auto", q_chunk: int = 48,
                    distrib_la_batched_route: str = "batch_reshard",
@@ -1242,8 +1273,6 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
 
     if keep_host_mirrors and nq_full > int(zx["nq"]):
         _diagnostic_host_bound('prepare_coarse host mirrors', 32 * nq_full * n_mu * n_mu)
-    q_chunk_work = int(min(q_chunk, nq_work,
-                           max(ndev, ndev * (5e9 // (n_mu * ngkmax * 16 * ndev)))))
 
     # ── host geometry/kernel prep (cheap per-q numpy vector math) ────────
     # v rows zero-padded to ngkmax (``v_sphere_padded``): pad channels
@@ -1280,6 +1309,10 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     zg_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
     gpad = int(padded_axis(ngkmax, mesh_xy, spec=P(None, "x", "y"), axis=2,
                            name="VQ interpolation sphere G").carrier)
+    q_chunk_work = _prepare_coarse_q_chunk_work(
+        q_chunk, nq_work, n_mu, gpad, ndev,
+        shared_device_room("BSE V(q) coarse chunk"),
+    )
     _chunk_programs: dict = {}
 
     def _chunk_parts(nb):

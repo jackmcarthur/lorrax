@@ -587,7 +587,7 @@ def pair_ws_code_fourier(X_R, table: dict, k, *, code=None, pin=None):
     item_bytes = int(np.dtype(out_dtype).itemsize)
     if pin is None:
         n_pair = m_dim * n_dim
-        budget = min(max(int(TILE_BYTES) // 4, 1 << 20), 64 << 20)
+        budget = min(max(int(TILE_BYTES) // 4, 1 << 20), 256 << 20)
         slab = max(1, min(n_pair, budget // max(1, n_c * nk * item_bytes)))
         X_flat = X_R.reshape((n_c, n_comp, n_pair) if batched_comp else (n_c, n_pair))
         c_flat = code.reshape(n_c, n_pair)

@@ -439,15 +439,25 @@ def load_bse_data_from_restart_sharded(
     if native_grid_only and kgrid_fine is not None:
         raise ValueError("native_grid_only=True does not accept an explicit kgrid_fine; "
                          "choose the native restart grid or an optical fine grid")
-    if eqp_file is not None and not os.path.isfile(eqp_file):
+    from file_io.commit_state import rank0_read_payload
+    if eqp_file is not None and not rank0_read_payload(
+        eqp_file, stage="bse_loading.eqp.isfile",
+        read=lambda: os.path.isfile(eqp_file), mesh=mesh_xy,
+    ):
         raise FileNotFoundError(
             f"GATE bse_missing_eqp: eqp_corrections file not found: {eqp_file}")
-    if qp_rotations_file is not None and not os.path.isfile(qp_rotations_file):
+    if qp_rotations_file is not None and not rank0_read_payload(
+        qp_rotations_file, stage="bse_loading.qp_rot.isfile",
+        read=lambda: os.path.isfile(qp_rotations_file), mesh=mesh_xy,
+    ):
         raise FileNotFoundError(
             f"GATE bse_missing_qp_rotations: qp_rotations_file not found: {qp_rotations_file}")
     if exchange_channel is None:
         exchange_channel = "singlet"
-        if input_file is not None and os.path.isfile(input_file):
+        if input_file is not None and rank0_read_payload(
+            input_file, stage="bse_loading.input.isfile",
+            read=lambda: os.path.isfile(input_file), mesh=mesh_xy,
+        ):
             from .bse_deck import deck_params, spin_kernel
             params, named = deck_params(input_file)
             exchange_channel = spin_kernel(params, named, _parse_wfn_path(input_file))["channel"]
@@ -455,7 +465,6 @@ def load_bse_data_from_restart_sharded(
 
     from common.collectives import _require_addressable
     _require_addressable(mesh_xy, origin="BSE restart reader")
-    from file_io.commit_state import rank0_read_payload
     from file_io.restart_bundle import (read_metadata, read_bse_payload,
                                         refuse_mpa_static_w, require_ladder_w0,
                                         resolve_bse_w_series)

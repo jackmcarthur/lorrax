@@ -2912,10 +2912,16 @@ def _interpolate_bse_data_to_grid(
     else:
         wfn_sym = ht.setup_wfn_and_sym(_parse_wfn_path(input_file), mesh_xy=mesh_xy)
     resolve_band_request(params, wfn_sym[0], log_fn)
+    from file_io.commit_state import rank0_read_payload
     from file_io.restart_bundle import read_downfold_provenance
     _is_downfolded = (
         restart_file is not None
-        and os.path.isfile(os.fspath(restart_file))
+        and bool(rank0_read_payload(
+            os.fspath(restart_file),
+            stage="bse_densify.restart.isfile",
+            read=lambda: os.path.isfile(os.fspath(restart_file)),
+            mesh=mesh_xy,
+        ))
         and read_downfold_provenance(restart_file) is not None
     )
     # Isolate the upper valence manifold above verified multiplet-clean global gaps
