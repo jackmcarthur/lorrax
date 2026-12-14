@@ -524,12 +524,12 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
         mu_tiles, permutations, wraps = right_native.cct_column_tiles(width)
         nt, _, width = mu_tiles.shape
     left_is_nmu = bool(left_is_nmu)
-    if left_is_nmu and (ns == 4 or px != py):
-        raise ValueError(
-            f"_c_q_parent_program: left_is_nmu=True requires non-bispinor square mesh, "
-            f"got ns={ns}, mesh={dict(mesh.shape)!r}"
-        )
     layout = 'face' if gemm.in_sharding_a.spec == P(None, 'x', 'y') else 'axis'
+    if left_is_nmu and (ns == 4 or px != py or layout != 'face'):
+        raise ValueError(
+            f"_c_q_parent_program: left_is_nmu=True requires non-bispinor square mesh "
+            f"and layout='face', got ns={ns}, mesh={dict(mesh.shape)!r}, layout={layout!r}"
+        )
     tiled_gemm_l = gemm_plan(mesh, m=hs*mu_l, n=hs*width*py, k=nb_l, nq=np_,
                              dtype=dtype, backend=gemm.backend,
                              alpha=gemm.alpha, beta=gemm.beta, layout=layout,
@@ -672,24 +672,24 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
 
         def projector(pm_src, pn_src, t_gemm, w, h, g):
             if left_is_nmu:
-                if layout == 'face':
-                    from distrib_la import panel_matmul
-                    from gw.greens_function_kernel import green_panel_bytes
-                    w_2d = jnp.broadcast_to(
-                        w.astype(pm_src.dtype)[None, :], (np_, int(pm_src.shape[1])),
+                if layout != 'face':
+                    raise ValueError(
+                        f"_c_q_parent_program: left_is_nmu=True requires layout='face', got {layout!r}"
                     )
-                    p_bytes = green_panel_bytes(
-                        n_rows=np_, m=hs * mu_l, n=hs * width * py, mesh=mesh,
-                    )
-                    d_raw = panel_matmul(
-                        pm_src, pn_src, mesh=mesh, panel_bytes=p_bytes,
-                        weights=w_2d, conj_b=True,
-                    )
-                    d = d_raw.reshape(np_, mu_l, hs, width * py, hs)
-                    return jnp.transpose(d, (0, 2, 1, 4, 3))
-                from gw.subtile_stream import nmu_to_mun_face
-                left = nmu_to_mun_face(pm_src, mesh, input_layout='axis')
-                right = pn_src
+                from distrib_la import panel_matmul
+                from gw.greens_function_kernel import green_panel_bytes
+                w_2d = jnp.broadcast_to(
+                    w.astype(pm_src.dtype)[None, :], (np_, int(pm_src.shape[1])),
+                )
+                p_bytes = green_panel_bytes(
+                    n_rows=np_, m=hs * mu_l, n=hs * width * py, mesh=mesh,
+                )
+                d_raw = panel_matmul(
+                    pm_src, pn_src, mesh=mesh, panel_bytes=p_bytes,
+                    weights=w_2d, conj_b=True,
+                )
+                d = d_raw.reshape(np_, mu_l, hs, width * py, hs)
+                return jnp.transpose(d, (0, 2, 1, 4, 3))
             else:
                 left = (jax.lax.dynamic_slice_in_dim(pm_src, 2*h, 2, axis=1) if ns == 4 else pm_src)
                 right = (jax.lax.dynamic_slice_in_dim(pn_src, 2*g, 2, axis=2) if ns == 4 else pn_src)
@@ -1004,9 +1004,10 @@ def _write_cct_tile_to_q_host_spill(
                     w_v = int(lcols.size)
                     for q in range(nq):
                         if disk_mode:
-                            C_host.put_subtile_async(
-                                q, dev, 0, c0, np.array(raw[q, :, :w_v], copy=True, order="C"),
-                            )
+                            src_q = raw[q, :, :w_v]
+                            dst_q = np.empty(src_q.shape, dtype=raw.dtype, order="C")
+                            _parallel_copy_2d(dst_q, src_q)
+                            C_host.put_subtile_async(q, dev, 0, c0, dst_q)
                         else:
                             _parallel_copy_2d(
                                 C_host.q_shards[q][dev][0, :, c0:c0 + w_v],
@@ -1015,9 +1016,10 @@ def _write_cct_tile_to_q_host_spill(
                 else:
                     for q in range(nq):
                         if disk_mode:
-                            C_host.put_cols_async(
-                                q, dev, 0, np.array(raw[q], copy=True, order="C"), src_cols, lcols,
-                            )
+                            src_q = raw[q]
+                            dst_q = np.empty(src_q.shape, dtype=raw.dtype, order="C")
+                            _parallel_copy_2d(dst_q, src_q)
+                            C_host.put_cols_async(q, dev, 0, dst_q, src_cols, lcols)
                         else:
                             _parallel_copy_2d(
                                 C_host.q_shards[q][dev][0],
@@ -1078,10 +1080,13 @@ def _write_cct_tile_to_q_host_spill(
                             c0 = int(lcols[0])
                             w_v = int(lcols.size)
                             if disk_mode:
-                                C_host.put_subtile_async(
-                                    q_c, dev, r0_c, c0,
-                                    np.array(host_s[:, :w_v], copy=True, order="C"),
-                                )
+                                if w_v == int(host_s.shape[1]) and host_s.flags.c_contiguous:
+                                    tile_buf = host_s
+                                else:
+                                    src_v = host_s[:, :w_v]
+                                    tile_buf = np.empty(src_v.shape, dtype=host_s.dtype, order="C")
+                                    _parallel_copy_2d(tile_buf, src_v)
+                                C_host.put_subtile_async(q_c, dev, r0_c, c0, tile_buf)
                             else:
                                 _parallel_copy_2d(
                                     C_host.q_shards[q_c][dev][0, r0_c:r1_c, c0:c0 + w_v],
@@ -1089,10 +1094,13 @@ def _write_cct_tile_to_q_host_spill(
                                 )
                         else:
                             if disk_mode:
+                                if host_s.flags.c_contiguous:
+                                    tile_buf = host_s
+                                else:
+                                    tile_buf = np.empty(host_s.shape, dtype=host_s.dtype, order="C")
+                                    _parallel_copy_2d(tile_buf, host_s)
                                 C_host.put_cols_async(
-                                    q_c, dev, r0_c,
-                                    np.array(host_s, copy=True, order="C"),
-                                    src_cols, lcols,
+                                    q_c, dev, r0_c, tile_buf, src_cols, lcols,
                                 )
                             else:
                                 _parallel_copy_2d(
@@ -1567,13 +1575,44 @@ def _identity_pad_block_diagonal(
     if is_q_spill(M):
         if n_rmu_logical == n_rmu:
             return M
+        from common.collectives import QHostSpill, allocate_q_disk_spill, _parallel_copy_2d
         px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         ml, nl = int(n_rmu) // px, int(n_rmu) // py
         dev_coords = _mesh_device_coords(mesh_xy)
         one = np.dtype(M.dtype).type(1.0)
         disk_mode = is_disk_spill(M)
-        if disk_mode:
-            M.flush(agree=True)
+        target = M
+        if not donate:
+            if disk_mode:
+                M.flush(agree=True)
+                target = allocate_q_disk_spill(
+                    tuple(int(s) for s in M.shape), M.dtype, M.sharding,
+                    scratch_dir=getattr(M, "scratch_dir", None), tag="cq_pad",
+                )
+                try:
+                    for q in range(int(nq)):
+                        target.put_async(q, M.get_slot_host(q, agree=True))
+                    target.flush(agree=True)
+                except BaseException:
+                    target.close(suppress_error=True, agree=False)
+                    raise
+            else:
+                new_q_shards = []
+                for q in range(int(nq)):
+                    slot_copy = {}
+                    for dev, buf in M.q_shards[q].items():
+                        c_buf = np.empty(buf.shape, dtype=buf.dtype, order="C")
+                        _parallel_copy_2d(c_buf, buf)
+                        slot_copy[dev] = c_buf
+                    new_q_shards.append(slot_copy)
+                target = QHostSpill(
+                    shape=tuple(int(s) for s in M.shape),
+                    dtype=M.dtype,
+                    sharding=M.sharding,
+                    q_shards=new_q_shards,
+                )
+        elif disk_mode:
+            target.flush(agree=True)
         for dev, (xi, yi) in dev_coords.items():
             lo = max(int(n_rmu_logical), xi * ml, yi * nl)
             hi = min((xi + 1) * ml, (yi + 1) * nl)
@@ -1584,14 +1623,16 @@ def _identity_pad_block_diagonal(
             c_idx = g_idx - yi * nl
             for q in range(int(nq)):
                 if disk_mode:
-                    M.add_diag_elements(q, dev, r_idx, c_idx, one)
+                    target.add_diag_elements(q, dev, r_idx, c_idx, one)
                 else:
-                    buf = M.q_shards[q][dev]
+                    buf = target.q_shards[q][dev]
                     if not buf.flags.writeable:
-                        buf = np.array(buf, copy=True, order="C")
-                        M.q_shards[q][dev] = buf
+                        c_buf = np.empty(buf.shape, dtype=buf.dtype, order="C")
+                        _parallel_copy_2d(c_buf, buf)
+                        target.q_shards[q][dev] = c_buf
+                        buf = c_buf
                     buf[0, r_idx, c_idx] += one
-        return M
+        return target
     sharding = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if n_rmu_logical == n_rmu:
         # Concrete no-op; traced callers retain the layout constraint.
@@ -2576,14 +2617,11 @@ def factor_c_q(
         raise ValueError(
             f"n_rmu_logical={n_rmu_logical} exceeds input extent {n_rmu}")
 
-    # Pad-block identity in-place.  No-op when n_rmu_logical == n_rmu.
-    # See ``_identity_pad_block_diagonal`` for why the logical block of
-    # the resulting factorisation is bit-identical to a logical-only
-    # factorisation.
-    C_q = _identity_pad_block_diagonal(
-        C_q, n_rmu_logical=n_rmu_logical, mesh_xy=mesh_xy, donate=True)
-
     if int(vertex_mu_L) != 0:
+        # Pad-block identity is needed only for transverse LU / inverse; pass
+        # donate=bool(consume) so consume=False never deletes or mutates caller's C_q.
+        C_q = _identity_pad_block_diagonal(
+            C_q, n_rmu_logical=n_rmu_logical, mesh_xy=mesh_xy, donate=bool(consume))
         t_kind = _resolve_solver_kind(
             int(vertex_mu_L), solver_kind, n_rmu=n_rmu_logical)
         if t_kind not in ('lu', 'inverse'):
@@ -2594,6 +2632,9 @@ def factor_c_q(
         _certify_transverse_factor(figures_q, where="zeta transverse ridge (face inverse)")
         return inverse, None
 
+    # Charge channel (vertex_mu_L == 0): _charge_factor_program immediately zeroes all
+    # pad rows/cols >= n_rmu_logical before eigh, so _identity_pad_block_diagonal would
+    # be a dead full-matrix GPU / QDiskSpill RMW pass and must be skipped.
     solver_kind = _resolve_solver_kind(0, solver_kind)
     if solver_kind != 'rank_truncate':
         raise ValueError(

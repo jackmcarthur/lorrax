@@ -2567,62 +2567,64 @@ def _compute_scalar_vq(
         and _basis is not None
         and not getattr(_basis, 'is_identity', False)
     )
-    with timing.section("gw_jax.V_q_compute"), jax_profile.trace_section("V_q_compute"):
-        with _zeta_ctx as zeta_io:
-            _cent_idx_np = (
-                np.asarray(jax.device_get(centroid_indices),
-                           dtype=np.int32)
-                if centroid_indices is not None else None)
-            if _keep_packed_v and getattr(zeta_io, 'zeta_layout', None) == 'G_flat':
-                _g_chunk = int(cfg.memory.vq_g_chunk_size)
-                V_q_raw, G0_all = compute_all_V_q_g_flat(
-                    zeta_io,
-                    kgrid=meta.kgrid, fft_grid=meta.fft_grid,
-                    bvec=bvec, cell_volume=meta.cell_volume,
-                    mesh_xy=mesh_xy,
-                    sys_dim=meta.sys_dim,
-                    bdot=np.asarray(wfn.bdot, dtype=np.float64)
-                        if meta.sys_dim == 0 else None,
-                    bare_coulomb_cutoff_ry=vcoul_cutoff_ry,
-                    bgw_v_grid_fn=bgw_v_grid_fn,
-                    mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
-                    g_chunk=(_g_chunk if _g_chunk > 0 else None),
-                    sym=sym,
+    try:
+        with timing.section("gw_jax.V_q_compute"), jax_profile.trace_section("V_q_compute"):
+            with _zeta_ctx as zeta_io:
+                _cent_idx_np = (
+                    np.asarray(jax.device_get(centroid_indices),
+                               dtype=np.int32)
+                    if centroid_indices is not None else None)
+                if _keep_packed_v and getattr(zeta_io, 'zeta_layout', None) == 'G_flat':
+                    _g_chunk = int(cfg.memory.vq_g_chunk_size)
+                    V_q_raw, G0_all = compute_all_V_q_g_flat(
+                        zeta_io,
+                        kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                        bvec=bvec, cell_volume=meta.cell_volume,
+                        mesh_xy=mesh_xy,
+                        sys_dim=meta.sys_dim,
+                        bdot=np.asarray(wfn.bdot, dtype=np.float64)
+                            if meta.sys_dim == 0 else None,
+                        bare_coulomb_cutoff_ry=vcoul_cutoff_ry,
+                        bgw_v_grid_fn=bgw_v_grid_fn,
+                        mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                        g_chunk=(_g_chunk if _g_chunk > 0 else None),
+                        sym=sym,
+                        centroid_indices=_cent_idx_np,
+                        centroid_lattice=meta.mu_basis.lattice,
+                        consume_fit_factor=True,
+                        retain_wedge=True,
+                        return_host_spill=bool(return_host_spill),
+                        keep_packed_v=True,
+                    )
+                else:
+                    V_q_raw, G0_all = compute_all_V_q(
+                        zeta_io,
+                        kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                        bvec=bvec, cell_volume=meta.cell_volume,
+                        mesh_xy=mesh_xy,
+                        sys_dim=meta.sys_dim,
+                        bdot=np.asarray(wfn.bdot, dtype=np.float64)
+                            if meta.sys_dim == 0 else None,
+                        mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                        bare_coulomb_cutoff=vcoul_cutoff_ry,
+                        bgw_v_grid_fn=bgw_v_grid_fn,
+                        sym=sym,
+                        centroid_indices=_cent_idx_np,
+                        centroid_lattice=meta.mu_basis.lattice,
+                        g_chunk_size=int(cfg.memory.vq_g_chunk_size),
+                        consume_fit_factor=True,
+                        retain_wedge=True,
+                        return_host_spill=bool(return_host_spill),
+                    )
+                head_channel = _build_head_channel(
+                    zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
+                    mesh_xy=mesh_xy, sym=sym,
                     centroid_indices=_cent_idx_np,
-                    centroid_lattice=meta.mu_basis.lattice,
-                    consume_fit_factor=True,
-                    retain_wedge=True,
-                    return_host_spill=bool(return_host_spill),
-                    keep_packed_v=True,
-                )
-            else:
-                V_q_raw, G0_all = compute_all_V_q(
-                    zeta_io,
-                    kgrid=meta.kgrid, fft_grid=meta.fft_grid,
-                    bvec=bvec, cell_volume=meta.cell_volume,
-                    mesh_xy=mesh_xy,
-                    sys_dim=meta.sys_dim,
-                    bdot=np.asarray(wfn.bdot, dtype=np.float64)
-                        if meta.sys_dim == 0 else None,
-                    mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
-                    bare_coulomb_cutoff=vcoul_cutoff_ry,
-                    bgw_v_grid_fn=bgw_v_grid_fn,
-                    sym=sym,
-                    centroid_indices=_cent_idx_np,
-                    centroid_lattice=meta.mu_basis.lattice,
-                    g_chunk_size=int(cfg.memory.vq_g_chunk_size),
-                    consume_fit_factor=True,
-                    retain_wedge=True,
-                    return_host_spill=bool(return_host_spill),
-                )
-            head_channel = _build_head_channel(
-                zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
-                mesh_xy=mesh_xy, sym=sym,
-                centroid_indices=_cent_idx_np,
-                vcoul_cutoff_ry=vcoul_cutoff_ry,
-                print_fn=print_fn)
-    if hasattr(zeta_h5_path, 'contract_v'):
-        zeta_h5_path.close()
+                    vcoul_cutoff_ry=vcoul_cutoff_ry,
+                    print_fn=print_fn)
+    finally:
+        if hasattr(zeta_h5_path, 'contract_v'):
+            zeta_h5_path.close()
     return V_q_raw, G0_all, head_channel
 
 
@@ -2725,11 +2727,47 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
                 QirrOperator(values=None, **canonical[0])):
             raise ValueError("GATE bare_coulomb_q_identity: canonical producer tables differ")
         return V_full.values, tables
-    from common.collectives import QHostSpill, is_host_spill
+    from common.collectives import (
+        QHostSpill, allocate_q_disk_spill, is_disk_spill, is_host_spill,
+    )
     from file_io.restart_bundle import is_disk_v_source
     rows_tuple = tuple(int(v) for v in np.asarray(tables['full_rows']))
     if is_disk_v_source(V_full):
         return V_full.select_rows(rows_tuple), tables
+    if is_disk_spill(V_full):
+        if rows_tuple == tuple(range(int(V_full.shape[0]))):
+            return V_full, tables
+        selected_disk = allocate_q_disk_spill(
+            (len(rows_tuple), *tuple(int(s) for s in V_full.shape[1:])),
+            V_full.dtype,
+            V_full.sharding,
+            scratch_dir=getattr(V_full, "scratch_dir", None),
+            tag="vq_sel",
+        )
+        try:
+            V_full.flush(agree=True)
+            for dst_q, src_q in enumerate(rows_tuple):
+                if dst_q + 1 < len(rows_tuple):
+                    V_full.prefetch(int(rows_tuple[dst_q + 1]))
+                slot_map = V_full.get_slot_host(int(src_q), agree=True)
+                selected_disk.put_async(dst_q, slot_map)
+            selected_disk.flush(agree=True)
+        except BaseException:
+            selected_disk.close(suppress_error=True, agree=False)
+            raise
+        if hasattr(V_full, "_vq_packed_basis"):
+            selected_disk._vq_packed_basis = V_full._vq_packed_basis
+        from .v_q_g_flat import _valid_vq_gpu_stats
+        _gstats = _valid_vq_gpu_stats(V_full)
+        if _gstats is not None:
+            _rows_idx = np.asarray(rows_tuple, dtype=np.int64)
+            selected_disk._vq_gpu_stats = {
+                "shape": tuple(int(s) for s in selected_disk.shape),
+                **{k: np.ascontiguousarray(_gstats[k][_rows_idx], dtype=np.float64)
+                   for k in ("n_bad", "n_nan", "max_abs_fin", "max_abs_raw",
+                             "max_2abs_imag", "max_abs_real_fin")},
+            }
+        return selected_disk, tables
     if is_host_spill(V_full):
         if isinstance(V_full, QHostSpill):
             selected_spill = QHostSpill(
@@ -2782,8 +2820,10 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
     """Pack selected canonical rows and attach the existing q-wedge tables."""
     from common.collectives import (
         AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES,
-        allocate_q_host_spill, is_host_spill, release_q_slice,
-        slice_host_spill,
+        allocate_q_disk_spill, allocate_q_host_spill,
+        disk_q_spill_policy, is_disk_spill, is_host_spill,
+        q_host_spill_nbytes, release_host_spill, release_q_slice,
+        should_use_disk_q_spill, slice_host_spill, tier_pin_policy,
     )
     from common.gpu_utils import shared_device_room
     from file_io.restart_bundle import is_disk_v_source
@@ -2822,7 +2862,36 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         live_room = int(shared_device_room("coulomb wedge pack 1q"))
         overlap = bool(live_room >= int(need) + 2 * int(slice_bytes))
         flush_before_h2d = bool(slice_bytes >= int(PINNED_BURST_FLUSH_BYTES))
-        packed_host = allocate_q_host_spill((nq, n_packed, n_packed), v_dtype, v_sh)
+        _in_is_disk = is_disk_spill(V_selected)
+        _is_cpu_pack = all(
+            getattr(d, "platform", "cpu") == "cpu" for d in v_sh.mesh.local_devices
+        )
+        _pack_qm_bytes = float(nq) * float(n_packed * n_packed * int(v_dtype.itemsize)) / float(max(1, ranks))
+        _pack_host_budget = None
+        if (not _in_is_disk) and disk_q_spill_policy() == "auto" and tier_pin_policy() == "auto" and not _is_cpu_pack:
+            try:
+                from common.gpu_utils import host_bytes_per_process as _hbp
+                _pack_host_budget = float(_hbp(0.80))
+            except Exception:
+                _pack_host_budget = None
+        _pack_live_host = 0.0 if (consume or _in_is_disk) else float(q_host_spill_nbytes(V_selected))
+        _use_disk_pack = bool(
+            _in_is_disk
+            or should_use_disk_q_spill(
+                qm_bytes=_pack_qm_bytes,
+                host_budget_bytes=_pack_host_budget,
+                live_host_bytes=_pack_live_host,
+                is_cpu=_is_cpu_pack,
+            )
+        )
+        if _use_disk_pack:
+            packed_host = allocate_q_disk_spill(
+                (nq, n_packed, n_packed), v_dtype, v_sh,
+                scratch_dir=getattr(V_selected, "scratch_dir", None),
+                tag="vq_packed",
+            )
+        else:
+            packed_host = allocate_q_host_spill((nq, n_packed, n_packed), v_dtype, v_sh)
         from .v_q_g_flat import _valid_vq_gpu_stats
         in_stats = _valid_vq_gpu_stats(V_selected)
         prev_vq_keep = None
@@ -2835,7 +2904,7 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
                             prev_vq_keep.delete()
                         prev_vq_keep = None
                     v_q = slice_host_spill(V_selected, q, q + 1)
-                    if consume and hasattr(V_selected, "q_shards"):
+                    if consume and is_host_spill(V_selected):
                         release_q_slice(V_selected, q, q + 1)
                     if q > 0 and not flush_before_h2d:
                         v_writer.flush()
@@ -2859,8 +2928,10 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         except BaseException:
             if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
                 prev_vq_keep.delete()
-            release_q_slice(packed_host, 0, nq)
+            release_host_spill(packed_host)
             raise
+        if consume and _in_is_disk:
+            release_host_spill(V_selected)
         packed_host._vq_packed_basis = basis
         if in_stats is not None:
             packed_host._vq_gpu_stats = {
@@ -4143,7 +4214,11 @@ def _make_hartree_retain_callback(
             nk=int(nk), nb=int(hartree_nb), ns=int(ns), ngkmax=ngk_in, mesh=mesh_xy)
     )
     if not retain:
-        return None, (lambda: None)
+        def _noop_retain(*, discard: bool = False) -> None:
+            del discard
+
+        _noop_retain.discard = _noop_retain
+        return None, _noop_retain
 
     nb_h = int(hartree_nb)
     nb_h_pad = int(padded_axis(nb_h, P_, name="Hartree retained bands").carrier)
@@ -4157,12 +4232,17 @@ def _make_hartree_retain_callback(
         False,
     ]
 
-    def _finish_retain() -> None:
+    def _finish_retain(*, discard: bool = False) -> None:
         if state[1] or state[0] is None:
             return
         g_buf = state[0]
         state[0] = None
         state[1] = True
+        if discard:
+            if hasattr(g_buf, "delete") and not g_buf.is_deleted():
+                g_buf.delete()
+            del g_buf
+            return
         band_buf = _gslot_to_band_hartree_kernel(
             mesh_xy, nb_h, nb_h_pad, ngk_in, donate=True)(g_buf)
         jax.block_until_ready(band_buf)
@@ -4174,6 +4254,8 @@ def _make_hartree_retain_callback(
             bispinor=bool(bispinor), bispinor_lift=bispinor_lift,
             mesh=mesh_xy, psi_G=band_buf)
         del band_buf
+
+    _finish_retain.discard = lambda: _finish_retain(discard=True)
 
     def _on_g_chunk_observe(lo: int, wc: int, g_chunk) -> None:
         if not state[1] and int(lo) < nb_h:
@@ -4251,25 +4333,29 @@ def load_dual_centroid_parent_psi_G(
 
     need_store = bool(need_charge_store or need_current_store)
     eff_placement = (str(placement) if need_store else "none")
-    loaded = load_parent_psi_G(
-        wfn=wfn, mesh_xy=mesh_xy, meta=meta_current,
-        band_range=band_range, band_chunk=band_chunk,
-        centroid_indices=centroid_indices_current,
-        centroid_lattice=_fallback_lattice(meta_current),
-        extra_centroid_families=({
-            "meta": meta_charge,
-            "centroid_indices": centroid_indices_charge,
-            "centroid_lattice": _fallback_lattice(meta_charge),
-            "n_spin_sample": 2,
-        },),
-        on_g_chunk_observe=_on_g_obs,
-        placement=eff_placement,
-        store_conj=bool(store_conj and eff_placement == "host"),
-        bispinor=True, bispinor_lift=current_lift, k_domain=k_domain,
-        mu_tile_bytes=int(TILE_BYTES // 4 if mu_tile_bytes is None else mu_tile_bytes),
-        store_band_range=store_band_range, print_fn=print_fn,
-    )
-    _flush_hartree()
+    try:
+        loaded = load_parent_psi_G(
+            wfn=wfn, mesh_xy=mesh_xy, meta=meta_current,
+            band_range=band_range, band_chunk=band_chunk,
+            centroid_indices=centroid_indices_current,
+            centroid_lattice=_fallback_lattice(meta_current),
+            extra_centroid_families=({
+                "meta": meta_charge,
+                "centroid_indices": centroid_indices_charge,
+                "centroid_lattice": _fallback_lattice(meta_charge),
+                "n_spin_sample": 2,
+            },),
+            on_g_chunk_observe=_on_g_obs,
+            placement=eff_placement,
+            store_conj=bool(store_conj and eff_placement == "host"),
+            bispinor=True, bispinor_lift=current_lift, k_domain=k_domain,
+            mu_tile_bytes=int(TILE_BYTES // 4 if mu_tile_bytes is None else mu_tile_bytes),
+            store_band_range=store_band_range, print_fn=print_fn,
+        )
+        _flush_hartree()
+    except BaseException:
+        _flush_hartree(discard=True)
+        raise
 
     store, sidx, kvecs, kept_range = (
         loaded.psi_G, loaded.sphere_index, loaded.kvecs_frac, loaded.band_range)
@@ -4439,6 +4525,24 @@ def _prepare_fresh_parent_faces(
     		_use_1x_pre = (
     			(not bool(getattr(cfg, "bispinor", False)))
     			and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
+    		from runtime.padding import mesh_divisor as _md_pre, padded_axis as _pa_pre
+    		from .isdf_fitting import should_stage_charge_cct_host as _should_stage_cct_pre
+    		_nb_c_pre = int(_pa_pre(
+    			int(band_slices.full_range[1] - band_slices.full_range[0]),
+    			int(_md_pre(mesh_xy)), name="ψ(G) band carrier").carrier)
+    		_n_face_copies_pre = 1 if _use_1x_pre else 2
+    		_faces_bytes_pre = (
+    			float(_n_face_copies_pre * 16 * int(_parent_zeta_plan.n_parent)
+    			      * _nb_c_pre * int(meta.nspinor) * int(meta.n_rmu_padded))
+    			/ float(max(1, int(mesh_xy.size)))
+    		)
+    		_ret_q_host_pre = _should_stage_cct_pre(
+    			mesh_xy,
+    			n_q_disk=_nq_pre,
+    			n_rmu_padded=int(meta.n_rmu_padded),
+    			faces_bytes=_faces_bytes_pre,
+    			mubatch_plan=_mb_plan,
+    		)
     		precompile_cct_ahead(
     			k_unfold_plan=_parent_zeta_plan, kgrid=meta.kgrid,
     			mesh_xy=mesh_xy,
@@ -4447,7 +4551,7 @@ def _prepare_fresh_parent_faces(
     			has_partners=_complete_pairs_pre, fft_close=_fft_close_pre,
     			fuse_pad_diag=_fuse_pad_pre,
     			equal_windows=(not _complete_pairs_pre),
-    			return_q_host_spill=bool(getattr(_mb_plan, "b_host_staged", False)),
+    			return_q_host_spill=_ret_q_host_pre,
     			left_is_nmu=_use_1x_pre)
     		precompile_charge_factor_ahead(
     			mesh_xy=mesh_xy, nq=_nq_pre, n_pad=int(meta.n_rmu_padded),
@@ -4562,32 +4666,37 @@ def _prepare_fresh_parent_faces(
     					_t3_plan,
     					n_r_passes=int(_t3_plan_T.n_r_passes),
     					r_pass_bands=int(_t3_plan_T.r_pass_bands))
-    			_t3 = stream_parent_psi_and_zstores(
-    				wfn=wfn, meta=meta, centroid_indices=centroid_indices,
-    				mesh_xy=mesh_xy, plan=_t3_plan, k_unfold_plan=_parent_zeta_plan,
-    				band_range_read=band_slices.full_range,
-    				band_range_left=zeta_contract.band_range_left,
-    				band_range_right=zeta_contract.band_range_right,
-    				vertices=(0,), vertex_terms=(current_fit_terms(0, None),),
-    				q_irr_full_idx=_q_c["q_irr_full_idx"], q_neg_idx=None,
-    				q_frac=_q_c["q_irr_frac"], sphere_idx=_q_c["sphere_idx_padded"],
-    				ngk_per_q=_q_c["ngk_per_q"], gvec_components=_q_c["gvec_components"],
-    				scratch_dir=tmp_dir, bispinor=True,
-    				bispinor_lift=representation.current_lift,
-    				primary_zero_small_spinors=bool(
-    					int(meta.nspinor) == 4
-    					and representation.charge_lift == LARGE_BLOCK_LIFT),
-    				k_domain=sym.parent_k_domain,
-    				load_meta=_meta_T_p, load_centroid_indices=_cent_T_p,
-    				load_centroid_lattice=_lat_t,
-    				extra_centroid_families=({
-    					"meta": meta, "centroid_indices": centroid_indices,
-    					"centroid_lattice": _lat_c, "n_spin_sample": 2,
-    				},),
-    				extra_channel_groups=_extra_grps,
-    				on_g_chunk_observe=_on_g_obs_h, mu_tile_bytes=int(TILE_BYTES // 4),
-    				print_fn=print0)
-    			_flush_h()
+    			try:
+    				_t3 = stream_parent_psi_and_zstores(
+    					wfn=wfn, meta=meta, centroid_indices=centroid_indices,
+    					mesh_xy=mesh_xy, plan=_t3_plan, k_unfold_plan=_parent_zeta_plan,
+    					band_range_read=band_slices.full_range,
+    					band_range_left=zeta_contract.band_range_left,
+    					band_range_right=zeta_contract.band_range_right,
+    					vertices=(0,), vertex_terms=(current_fit_terms(0, None),),
+    					q_irr_full_idx=_q_c["q_irr_full_idx"], q_neg_idx=None,
+    					q_frac=_q_c["q_irr_frac"], sphere_idx=_q_c["sphere_idx_padded"],
+    					ngk_per_q=_q_c["ngk_per_q"], gvec_components=_q_c["gvec_components"],
+    					scratch_dir=tmp_dir, bispinor=True,
+    					bispinor_lift=representation.current_lift,
+    					primary_zero_small_spinors=bool(
+    						int(meta.nspinor) == 4
+    						and representation.charge_lift == LARGE_BLOCK_LIFT),
+    					k_domain=sym.parent_k_domain,
+    					load_meta=_meta_T_p, load_centroid_indices=_cent_T_p,
+    					load_centroid_lattice=_lat_t,
+    					extra_centroid_families=({
+    						"meta": meta, "centroid_indices": centroid_indices,
+    						"centroid_lattice": _lat_c, "n_spin_sample": 2,
+    					},),
+    					extra_channel_groups=_extra_grps,
+    					on_g_chunk_observe=_on_g_obs_h, mu_tile_bytes=int(TILE_BYTES // 4),
+    					print_fn=print0)
+    				_flush_h()
+    			except BaseException:
+    				_flush_h(discard=True)
+    				raise
+    			wfn.release_read_staging()
     			parent_y, parent_x = _t3.extra_faces[0]
     			chunks['precomputed_zstores'] = _t3.zstores
     			chunks['mubatch'] = _t3.resolved_plan
@@ -4600,29 +4709,34 @@ def _prepare_fresh_parent_faces(
     			}
     		else:
     			# Charge reused, transverse needs Tier 3.
-    			_t3 = stream_parent_psi_and_zstores(
-    				wfn=wfn, meta=_meta_T_p, centroid_indices=_cent_T_p,
-    				mesh_xy=mesh_xy, plan=_t3_plan_T,
-    				k_unfold_plan=_chunks_T_pre['k_unfold_plan'],
-    				band_range_read=band_slices.full_range,
-    				band_range_left=zeta_contract.band_range_left,
-    				band_range_right=zeta_contract.band_range_right,
-    				vertices=_missing_T,
-    				vertex_terms=tuple(current_fit_terms(v, _meta_T_p.current_basis_rows) for v in _missing_T),
-    				q_irr_full_idx=_q_t["q_irr_full_idx"], q_neg_idx=None,
-    				q_frac=_q_t["q_irr_frac"], sphere_idx=_q_t["sphere_idx_padded"],
-    				ngk_per_q=_q_t["ngk_per_q"], gvec_components=_q_t["gvec_components"],
-    				scratch_dir=tmp_dir, bispinor=True,
-    				bispinor_lift=representation.current_lift,
-    				k_domain=sym.parent_k_domain,
-    				centroid_lattice=_lat_t,
-    				extra_centroid_families=({
-    					"meta": meta, "centroid_indices": centroid_indices,
-    					"centroid_lattice": _lat_c, "n_spin_sample": 2,
-    				},),
-    				on_g_chunk_observe=_on_g_obs_h, mu_tile_bytes=int(TILE_BYTES // 4),
-    				print_fn=print0)
-    			_flush_h()
+    			try:
+    				_t3 = stream_parent_psi_and_zstores(
+    					wfn=wfn, meta=_meta_T_p, centroid_indices=_cent_T_p,
+    					mesh_xy=mesh_xy, plan=_t3_plan_T,
+    					k_unfold_plan=_chunks_T_pre['k_unfold_plan'],
+    					band_range_read=band_slices.full_range,
+    					band_range_left=zeta_contract.band_range_left,
+    					band_range_right=zeta_contract.band_range_right,
+    					vertices=_missing_T,
+    					vertex_terms=tuple(current_fit_terms(v, _meta_T_p.current_basis_rows) for v in _missing_T),
+    					q_irr_full_idx=_q_t["q_irr_full_idx"], q_neg_idx=None,
+    					q_frac=_q_t["q_irr_frac"], sphere_idx=_q_t["sphere_idx_padded"],
+    					ngk_per_q=_q_t["ngk_per_q"], gvec_components=_q_t["gvec_components"],
+    					scratch_dir=tmp_dir, bispinor=True,
+    					bispinor_lift=representation.current_lift,
+    					k_domain=sym.parent_k_domain,
+    					centroid_lattice=_lat_t,
+    					extra_centroid_families=({
+    						"meta": meta, "centroid_indices": centroid_indices,
+    						"centroid_lattice": _lat_c, "n_spin_sample": 2,
+    					},),
+    					on_g_chunk_observe=_on_g_obs_h, mu_tile_bytes=int(TILE_BYTES // 4),
+    					print_fn=print0)
+    				_flush_h()
+    			except BaseException:
+    				_flush_h(discard=True)
+    				raise
+    			wfn.release_read_staging()
     			parent_y, parent_x = _t3.extra_faces[0]
     			if _chunks_T_pre is not None:
     				_chunks_T_pre['mubatch'] = _t3.resolved_plan
@@ -4685,7 +4799,7 @@ def _prepare_fresh_parent_faces(
     				ns=_ns_h3, k_domain=sym.parent_k_domain,
     				bispinor=bool(int(meta.nspinor) == 4),
     				bispinor_lift=(representation.charge_lift if int(meta.nspinor) == 4 else None))
-    			if not cfg.bispinor else (None, (lambda: None))
+    			if not cfg.bispinor else (None, (lambda *, discard=False: None))
     		)
     		_q_c = resolve_zeta_q_sphere(
     			wfn, sym, meta, centroid_indices,
@@ -4694,24 +4808,29 @@ def _prepare_fresh_parent_faces(
     		_use_1x_t3 = (
     			(not bool(getattr(cfg, "bispinor", False)))
     			and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
-    		_t3 = stream_parent_psi_and_zstores(
-    			wfn=wfn, meta=meta, centroid_indices=centroid_indices,
-    			mesh_xy=mesh_xy, plan=_mb_plan, k_unfold_plan=_parent_zeta_plan,
-    			band_range_read=band_slices.full_range,
-    			band_range_left=zeta_contract.band_range_left,
-    			band_range_right=zeta_contract.band_range_right,
-    			vertices=(0,), vertex_terms=(current_fit_terms(0, None),),
-    			q_irr_full_idx=_q_c["q_irr_full_idx"], q_neg_idx=None,
-    			q_frac=_q_c["q_irr_frac"], sphere_idx=_q_c["sphere_idx_padded"],
-    			ngk_per_q=_q_c["ngk_per_q"], gvec_components=_q_c["gvec_components"],
-    			scratch_dir=tmp_dir,
-    			bispinor=bool(int(meta.nspinor) == 4),
-    			bispinor_lift=representation.charge_lift,
-    			k_domain=sym.parent_k_domain,
-    			on_g_chunk_observe=_on_g_obs_h,
-    			single_face=_use_1x_t3,
-    			print_fn=print0)
-    		_flush_h()
+    		try:
+    			_t3 = stream_parent_psi_and_zstores(
+    				wfn=wfn, meta=meta, centroid_indices=centroid_indices,
+    				mesh_xy=mesh_xy, plan=_mb_plan, k_unfold_plan=_parent_zeta_plan,
+    				band_range_read=band_slices.full_range,
+    				band_range_left=zeta_contract.band_range_left,
+    				band_range_right=zeta_contract.band_range_right,
+    				vertices=(0,), vertex_terms=(current_fit_terms(0, None),),
+    				q_irr_full_idx=_q_c["q_irr_full_idx"], q_neg_idx=None,
+    				q_frac=_q_c["q_irr_frac"], sphere_idx=_q_c["sphere_idx_padded"],
+    				ngk_per_q=_q_c["ngk_per_q"], gvec_components=_q_c["gvec_components"],
+    				scratch_dir=tmp_dir,
+    				bispinor=bool(int(meta.nspinor) == 4),
+    				bispinor_lift=representation.charge_lift,
+    				k_domain=sym.parent_k_domain,
+    				on_g_chunk_observe=_on_g_obs_h,
+    				single_face=_use_1x_t3,
+    				print_fn=print0)
+    			_flush_h()
+    		except BaseException:
+    			_flush_h(discard=True)
+    			raise
+    		wfn.release_read_staging()
     		parent_y, parent_x = _t3.faces
     		chunks['precomputed_zstores'] = _t3.zstores
     		chunks['mubatch'] = _t3.resolved_plan
@@ -4734,25 +4853,29 @@ def _prepare_fresh_parent_faces(
     				hartree_nb=(_hartree_nb if _hartree_nb > 0 else None),
     				ns=_ns_h, k_domain=sym.parent_k_domain,
     				bispinor=False, bispinor_lift=None)
-    			if not cfg.bispinor else (None, (lambda: None))
+    			if not cfg.bispinor else (None, (lambda *, discard=False: None))
     		)
     		_use_1x_t12 = (
     			(not bool(getattr(cfg, "bispinor", False)))
     			and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
-    		_parent_psi = load_parent_psi_G(
-    			wfn=wfn, mesh_xy=mesh_xy, meta=meta,
-    			band_range=band_slices.full_range,
-    			band_chunk=int(_mb_plan.band_chunk),
-    			centroid_indices=centroid_indices,
-    			placement=("host" if _use_host_t2 else "device"),
-    			store_conj=_use_host_t2,
-    			on_g_chunk_observe=_on_g_obs_h,
-    			store_band_range=zeta_contract.fit_band_range,
-    			bispinor=bool(int(meta.nspinor) == 4),
-    			bispinor_lift=representation.charge_lift,
-    			k_domain=sym.parent_k_domain,
-    			single_face=_use_1x_t12, print_fn=print0)
-    		_flush_h()
+    		try:
+    			_parent_psi = load_parent_psi_G(
+    				wfn=wfn, mesh_xy=mesh_xy, meta=meta,
+    				band_range=band_slices.full_range,
+    				band_chunk=int(_mb_plan.band_chunk),
+    				centroid_indices=centroid_indices,
+    				placement=("host" if _use_host_t2 else "device"),
+    				store_conj=_use_host_t2,
+    				on_g_chunk_observe=_on_g_obs_h,
+    				store_band_range=zeta_contract.fit_band_range,
+    				bispinor=bool(int(meta.nspinor) == 4),
+    				bispinor_lift=representation.charge_lift,
+    				k_domain=sym.parent_k_domain,
+    				single_face=_use_1x_t12, print_fn=print0)
+    			_flush_h()
+    		except BaseException:
+    			_flush_h(discard=True)
+    			raise
     		parent_y, parent_x = _parent_psi.faces
     		chunks['parent_psi'] = _parent_psi._replace(faces=None, host_tile=None)
     		# The read phase is over: free the union reader's host staging
@@ -4789,6 +4912,7 @@ def _prepare_fresh_parent_faces(
     			              else zeta_contract.loader_k_chunk),
     			bispinor_lift=representation.charge_lift,
     			k_domain=sym.parent_k_domain)
+    		wfn.release_read_staging()
     		if ((not bool(getattr(cfg, "bispinor", False)))
     				and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"])
     				and parent_x is not None):
@@ -5035,10 +5159,13 @@ def _should_return_v_host_spill_restart(
         budget = float(device_budget_bytes())
         return bool(budget > 0.0 and (qm_bytes + face_bytes) > budget)
     if _cfg_supports_host_staged(cfg, mode):
+        from common.collectives import tier_pin_policy
         from .screening import screening_host_staging_plan_for_run
         plan = screening_host_staging_plan_for_run(
             mode, cfg, meta, mesh_xy, wfns=None, sym=sym, tensors_filename=None,
         )
+        if tier_pin_policy() == "gpu" and plan.mode == "resident":
+            return False
         return bool(plan.mode == "host_staged")
     return False
 
@@ -5200,6 +5327,7 @@ def _write_fresh_restart(
             transverse_wfn_data["centroid_indices"],
             transverse_wfn_data["meta"].mu_basis.lattice,
             meta.fft_grid)
+    _t_open0 = time.perf_counter()
     session = open_restart_bundle_v3_session(
         tensors_filename,
         n_rmu_logical=int(meta.n_rmu),
@@ -5235,6 +5363,9 @@ def _write_fresh_restart(
         file_attrs=file_attrs,
         bare_lr_channels=_bare_lr,
     )
+    if session is not None:
+        session._open_started_at = _t_open0
+        session._open_elapsed_s = time.perf_counter() - _t_open0
     if async_close:
         return session
     session.close()
@@ -5264,56 +5395,119 @@ def _prepare_fresh_isdf(
     (zeta_contract, charge_zeta_identity_receipt, _candidate_plan, _parent_green_plan, chunks, _parent_zeta_plan, _parent_green_faces, preloaded_current) = _prepare_fresh_parent_faces(
         band_slices, basis_wfn_fingerprint_binding, centroid_indices, cfg,
         load_centroids_band_chunked, mesh_xy, meta, print0, representation, sym, tmp_dir, wfn)
-    (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt) = _prepare_fitted_zeta(
-        WavefunctionBasisReceipt, _basis_band_interval, _parent_green_faces, _parent_zeta_plan,
-        band_slices, basis_wfn_fingerprint_binding, centroid_indices, cfg, chunks, mesh_xy,
-        meta, print0, representation, sym, tmp_dir, wfn, zeta_contract,
-        preloaded_current=preloaded_current)
-    (wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T) = _prepare_fresh_carriers(
-        _parent_green_faces,
-        _candidate_plan, _parent_green_plan, band_slices, cfg, charge_basis_receipt, mesh_xy, meta,
-        print0, sym, transverse_basis_receipt, transverse_wfn_data, wfn)
-    del _parent_green_faces
-    _v_host_spill = _should_return_v_host_spill(
-        cfg, meta, mesh_xy, wfns, sym, zeta_path,
-        return_v_host_spill=return_v_host_spill)
-    from .screening import _wfns_face_bytes_per_rank, vacate_psi_faces_for_class2
-    _vq_ranks = max(1, int(mesh_xy.size))
-    _vq_mu = int(getattr(meta, "n_rmu_padded", meta.n_rmu))
-    _vq_m = 16.0 * float(_vq_mu) * float(_vq_mu) / float(_vq_ranks)
-    _vq_nq = int(
-        getattr(getattr(zeta_path, "store", None), "Q", 0)
-        or (len(sym.q_irr_full_idx) if getattr(sym, "q_irr_full_idx", None) is not None else meta.nk_tot)
-    )
-    _vq_qm = float(max(1, _vq_nq)) * _vq_m
-    _vq_f = _wfns_face_bytes_per_rank(sigma_parent_carrier, meta, mesh_xy, sym=sym)
-    from common.collectives import is_host_spill as _is_hs
-    _vq_b_host = _is_hs(getattr(zeta_path, "L_q", None))
-    _vq_peak_est = (
-        (_vq_f + (2.0 * _vq_m if _v_host_spill else max(_vq_qm, 2.0 * _vq_m)))
-        if (_v_host_spill or _vq_b_host)
-        else (_vq_f + 2.0 * _vq_qm + _vq_m)
-    )
-    with vacate_psi_faces_for_class2(
-        (None if cfg.bispinor else sigma_parent_carrier),
-        mesh_xy,
-        estimated_peak_with_f=_vq_peak_est,
-        pending_host_growth_bytes=(_vq_qm if _v_host_spill else 0.0),
-        stage_label="V_q",
-    ):
-        (V_qmunu, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
-            basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym, wfn,
-            zeta_path, write_v_file=restart_tensor_writes_enabled(cfg, tensors_filename),
-            return_host_spill=_v_host_spill)
-    restart_session = _write_fresh_restart(
-        G0, V_qmunu, _candidate_plan, _to_file_order, band_slices,
-        basis_wfn_fingerprint_binding, centroid_indices, cfg, charge_zeta_identity_receipt,
-        get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
-        restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
-        tensors_filename, transverse_wfn_data, wfn, wfns_transverse, write_restart_state_to_h5,
-        async_close=(restart_session_out is not None))
-    if restart_session_out is not None and restart_session is not None:
-        restart_session_out.append(restart_session)
+    zeta_path = None
+    V_qmunu = None
+    try:
+        (zeta_path, mem_est, transverse_wfn_data, transverse_basis_receipt) = _prepare_fitted_zeta(
+            WavefunctionBasisReceipt, _basis_band_interval, _parent_green_faces, _parent_zeta_plan,
+            band_slices, basis_wfn_fingerprint_binding, centroid_indices, cfg, chunks, mesh_xy,
+            meta, print0, representation, sym, tmp_dir, wfn, zeta_contract,
+            preloaded_current=preloaded_current)
+        (wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T) = _prepare_fresh_carriers(
+            _parent_green_faces,
+            _candidate_plan, _parent_green_plan, band_slices, cfg, charge_basis_receipt, mesh_xy, meta,
+            print0, sym, transverse_basis_receipt, transverse_wfn_data, wfn)
+        del _parent_green_faces
+        _v_host_spill = _should_return_v_host_spill(
+            cfg, meta, mesh_xy, wfns, sym, zeta_path,
+            return_v_host_spill=return_v_host_spill)
+        from .screening import _wfns_face_bytes_per_rank, vacate_psi_faces_for_class2
+        _vq_ranks = max(1, int(mesh_xy.size))
+        _vq_mu = int(getattr(meta, "n_rmu_padded", meta.n_rmu))
+        _vq_m = 16.0 * float(_vq_mu) * float(_vq_mu) / float(_vq_ranks)
+        _vq_nq = int(
+            getattr(getattr(zeta_path, "store", None), "Q", 0)
+            or (len(sym.q_irr_full_idx) if getattr(sym, "q_irr_full_idx", None) is not None else meta.nk_tot)
+        )
+        _vq_qm = float(max(1, _vq_nq)) * _vq_m
+        _vq_f = _wfns_face_bytes_per_rank(sigma_parent_carrier, meta, mesh_xy, sym=sym)
+        from common.collectives import (
+            disk_q_spill_policy as _vq_disk_pol,
+            is_disk_spill as _vq_is_disk,
+            is_host_spill as _is_hs,
+            should_use_disk_q_spill as _vq_should_disk,
+            tier_pin_policy as _vq_tier_pin,
+        )
+        _vq_b_host = _is_hs(getattr(zeta_path, "L_q", None))
+        _vq_is_cpu = all(
+            getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices
+        )
+        _vq_host_budget = None
+        if _v_host_spill and _vq_disk_pol() == "auto" and _vq_tier_pin() == "auto" and not _vq_is_cpu:
+            try:
+                from common.gpu_utils import host_bytes_per_process as _hbp
+                _vq_host_budget = float(_hbp(0.80))
+            except Exception:
+                _vq_host_budget = None
+        _vq_will_disk = bool(
+            _v_host_spill
+            and (
+                _vq_is_disk(getattr(zeta_path, "L_q", None))
+                or _vq_should_disk(
+                    qm_bytes=_vq_qm,
+                    host_budget_bytes=_vq_host_budget,
+                    live_host_bytes=_vq_f,
+                    is_cpu=_vq_is_cpu,
+                )
+            )
+        )
+        _vq_peak_est = (
+            (_vq_f + (2.0 * _vq_m if _v_host_spill else max(_vq_qm, 2.0 * _vq_m)))
+            if (_v_host_spill or _vq_b_host)
+            else (_vq_f + 2.0 * _vq_qm + _vq_m)
+        )
+        with vacate_psi_faces_for_class2(
+            (None if cfg.bispinor else sigma_parent_carrier),
+            mesh_xy,
+            estimated_peak_with_f=_vq_peak_est,
+            pending_host_growth_bytes=(
+                0.0 if _vq_will_disk else (_vq_qm if _v_host_spill else 0.0)
+            ),
+            stage_label="V_q",
+        ):
+            (V_qmunu, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
+                basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym, wfn,
+                zeta_path, write_v_file=restart_tensor_writes_enabled(cfg, tensors_filename),
+                return_host_spill=_v_host_spill)
+        restart_session = _write_fresh_restart(
+            G0, V_qmunu, _candidate_plan, _to_file_order, band_slices,
+            basis_wfn_fingerprint_binding, centroid_indices, cfg, charge_zeta_identity_receipt,
+            get_enk_bandrange, mesh_xy, meta, print0, resolve_restart_q_storage_for_run,
+            restart_tensor_writes_enabled, sigma_parent_carrier, sym, take_pre_unfold,
+            tensors_filename, transverse_wfn_data, wfn, wfns_transverse, write_restart_state_to_h5,
+            async_close=(restart_session_out is not None))
+        if restart_session_out is not None and restart_session is not None:
+            restart_session_out.append(restart_session)
+    except BaseException:
+        from common.collectives import release_host_spill as _rel_spill
+        for _box in (chunks, preloaded_current):
+            if not isinstance(_box, dict):
+                continue
+            _zdict = _box.get("precomputed_zstores")
+            if isinstance(_zdict, dict):
+                for _zs in list(_zdict.values()):
+                    if _zs is not None and hasattr(_zs, "close"):
+                        try:
+                            _zs.close()
+                        except BaseException as _cleanup_exc:
+                            log.debug("error unwind: ZStore.close() failed: %s", _cleanup_exc)
+            _ppsi = _box.get("parent_psi")
+            if _ppsi is not None and hasattr(_ppsi, "release"):
+                try:
+                    _ppsi.release()
+                except BaseException as _cleanup_exc:
+                    log.debug("error unwind: parent_psi.release() failed: %s", _cleanup_exc)
+        if zeta_path is not None and hasattr(zeta_path, "close"):
+            try:
+                zeta_path.close()
+            except BaseException as _cleanup_exc:
+                log.debug("error unwind: zeta_path.close() failed: %s", _cleanup_exc)
+        if V_qmunu is not None:
+            try:
+                _rel_spill(getattr(V_qmunu, "values", V_qmunu))
+            except BaseException as _cleanup_exc:
+                log.debug("error unwind: release_host_spill(V_qmunu) failed: %s", _cleanup_exc)
+        raise
     if ((hasattr(zeta_path, 'contract_v') or cfg.bispinor)
             and jax.process_index() == 0):
         # Route G's stage split through V_q (read, faces, C, fit, V_q),
@@ -5789,7 +5983,14 @@ def _make_restart_session_closer(
         sessions.clear()
         if not pending:
             return False
-        t0 = time.perf_counter()
+        t_close0 = time.perf_counter()
+        open_starts = [
+            float(t_s)
+            for s in pending
+            for t_s in (getattr(s, "_open_started_at", None),)
+            if t_s is not None
+        ]
+        t_start = min(open_starts) if open_starts else t_close0
         first_err = None
         for sess in pending:
             try:
@@ -5801,6 +6002,9 @@ def _make_restart_session_closer(
             raise first_err
         if error is None:
             from common.production_report import emit_file_written
+            t_now = time.perf_counter()
+            t_drain = max(0.0, t_now - t_close0)
+            t_total = max(t_drain, t_now - t_start)
             dim_parts = []
             v_sh = shape_box.get("v_shape")
             if v_sh is not None:
@@ -5808,11 +6012,15 @@ def _make_restart_session_closer(
             p_sh = shape_box.get("psi_shape")
             if p_sh is not None:
                 dim_parts.append(f"psi_mu ({' x '.join(str(int(d)) for d in p_sh)})")
+            note_s = (
+                f"V_q, psi_mu (drain {t_drain:.1f}s)"
+                if open_starts else "V_q, psi_mu"
+            )
             emit_file_written(
                 os.path.basename(tensors_filename),
                 os.path.abspath(tensors_filename),
-                note="V_q, psi_mu",
-                elapsed_s=time.perf_counter() - t0,
+                note=note_s,
+                elapsed_s=t_total,
                 dims=", ".join(dim_parts),
             )
         return True
@@ -5877,6 +6085,7 @@ def prepare_isdf_and_wavefunctions(
 		shape_box=_restart_shapes,
 	)
 	_session_error = None
+	V_qmunu = None
 	try:
 		if not cfg.restart:
 		    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_fresh_isdf(
@@ -5909,9 +6118,14 @@ def prepare_isdf_and_wavefunctions(
 		# minimax_quadrature, and gw.head_dft before closing.
 		if not _can_defer_restart:
 			_close_restart()
+		_v_before_select = V_qmunu
 		V_qmunu, _coulomb_q_tables = _select_coulomb_q_rows(
 		    V_qmunu, sym=sym, centroid_indices=centroid_indices, meta=meta)
-		from common.collectives import _is_cpu_array
+		from common.collectives import _is_cpu_array, is_disk_spill as _is_ds_sel, release_host_spill as _rel_hs_sel
+		_v_before_val = getattr(_v_before_select, "values", _v_before_select)
+		if _is_ds_sel(_v_before_val) and _v_before_val is not getattr(V_qmunu, "values", V_qmunu):
+			_rel_hs_sel(_v_before_val)
+		del _v_before_select, _v_before_val
 		from .v_q_bispinor import ResidentBispinorV, bispinor_v_source
 		_res_v = (bispinor_v_source(os.path.join(tmp_dir, "v_q_bispinor.h5"))
 		          if cfg.bispinor else None)
@@ -5944,6 +6158,14 @@ def prepare_isdf_and_wavefunctions(
 				wfns_transverse, transverse_basis_receipt))
 	except BaseException as _exc:
 		_session_error = _exc
+		if V_qmunu is not None:
+			from common.collectives import is_disk_spill as _is_ds_err, release_host_spill as _rel_hs_err
+			_v_err_val = getattr(V_qmunu, "values", V_qmunu)
+			if _is_ds_err(_v_err_val):
+				try:
+					_rel_hs_err(_v_err_val)
+				except BaseException as _cleanup_exc:
+					log.debug("error unwind: release_host_spill(V_qmunu) failed: %s", _cleanup_exc)
 		raise
 	finally:
 		try:
