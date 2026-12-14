@@ -141,6 +141,56 @@ class ScreeningHostStagingPlan:
     disk_backed_chi0: bool = False
 
 
+#: Single source of truth for scalar compute modes eligible for host-staged
+#: screening (1-q ``VSource`` / ``DiskVStaticSource`` / ``QHostSpill`` /
+#: ``QDiskSpill`` / ``F``-vacation).  Explicitly excludes WBSE
+#: (``screening_diagrams != W_RPA``), bispinor/4-current routes, contour
+#: deformation, and legacy elementwise MPA.
+_SCALAR_HOST_STAGING_MODES: frozenset[str] = frozenset(
+    {"gn_ppm", "hl_ppm", "cohsex", "tangential"}
+)
+
+
+def _supports_host_staged_screening(
+    mode,
+    *,
+    screening_diagrams=ScreeningDiagrams.W_RPA,
+    source: str = "compute",
+    observing: bool = False,
+    static_photon: bool = False,
+    has_head_channel: bool = False,
+    bispinor: bool = False,
+    frequency_integration: str = "pole_model",
+) -> tuple[bool, str]:
+    """Single source of truth deciding whether a run supports host-staged screening.
+
+    Returns ``(eligible, reason)`` where ``reason`` is ``""`` when eligible or a
+    short stable code explaining why host staging is disabled (strictly ``False``
+    for ``W_BSE``/WBSE, bispinor/4-current, static photon, observing windows,
+    contour deformation, head-channel overrides, or unsupported modes).
+    """
+    mode_s = str(getattr(mode, "value", mode)).strip().lower()
+    if mode_s not in _SCALAR_HOST_STAGING_MODES:
+        return False, f"unsupported_mode({mode_s})"
+    if bool(bispinor):
+        return False, "bispinor_carrier"
+    if str(frequency_integration or "pole_model").strip().lower() == "contour_deformation":
+        return False, "contour_deformation"
+    if bool(observing):
+        return False, "observing_window_source"
+    diagrams_s = str(getattr(screening_diagrams, "value", screening_diagrams)).strip().lower()
+    if diagrams_s != "w_rpa":
+        return False, f"diagrams={diagrams_s}"
+    source_s = str(source).strip().lower()
+    if source_s != "compute":
+        return False, f"source={source_s}"
+    if bool(static_photon):
+        return False, "static_photon_response"
+    if bool(has_head_channel):
+        return False, "head_channel_active"
+    return True, ""
+
+
 def _screening_host_bytes(
     qm_bytes: float,
     *,
@@ -154,6 +204,7 @@ def _screening_host_bytes(
     eager_head_fold: bool = False,
     disk_backed_poles: bool = False,
     disk_backed_chi0: bool = False,
+    mode: str | None = None,
 ) -> float:
     """Per-rank live host-RAM peak (bytes) for host-staged screening.
 
@@ -164,16 +215,20 @@ def _screening_host_bytes(
     - Probe-end live set ``(v_kept + w0_kept + out_coef) * QM`` where non-releasable
       ``V_host`` (``release_v=False``, e.g. QSGW) or ``W0_host`` (``release_w0=False``)
       remains resident alongside ``Omega + B + valid`` (``+ a_odd`` when ``not trs_allowed``;
-      ``out_coef = 0.0`` when ``disk_backed_poles=True`` streams poles straight to disk)
+      ``out_coef = 0.0`` when ``disk_backed_poles=True`` streams poles straight to disk).
+      For ``mode == "tangential"``, ``pole_host = 0`` (low-rank tangential factors are
+      ~0.03 GB GPU-resident, zero dense PPM pole store).
     - Retained ``q = Gamma`` rows ``W0_gamma + W_probe_gamma = +2 * M`` when ``is_ppm``
       and ``not eager_head_fold`` (0 B when eager GPU q=0 head-wing fold is active).
     """
+    mode_s = "" if mode is None else str(getattr(mode, "value", mode)).strip().lower()
+    eff_ppm = bool(is_ppm) and (mode_s != "tangential")
     v_live = 0.0 if disk_backed_v else 1.0
     chi0_live = (
         min(float(qm_bytes), float(m_bytes) + 0.5e9)
         if disk_backed_chi0 else float(qm_bytes)
     )
-    if is_ppm:
+    if eff_ppm:
         w0_live = 0.0 if disk_backed_w0 else 1.0
         v_kept = 0.0 if (disk_backed_v or release_v) else 1.0
         w0_kept = 0.0 if (disk_backed_w0 or release_w0) else 1.0
@@ -209,6 +264,8 @@ def screening_host_staging_plan(
     source: str = "compute",
     static_photon: bool = False,
     has_head_channel: bool = False,
+    bispinor: bool = False,
+    frequency_integration: str = "pole_model",
     nk_full: int | None = None,
     eager_head_fold: bool = False,
     _force_host_staged: bool | None = None,
@@ -227,6 +284,7 @@ def screening_host_staging_plan(
     n_mu_i = max(0, int(n_mu))
     mode_s = str(getattr(mode, "value", mode)).strip().lower()
     is_ppm = mode_s in ("gn_ppm", "hl_ppm")
+    is_tangential = (mode_s == "tangential")
     n_q_i = max(1, int(n_q))
     if mode_s == "hl_ppm" and nk_full is not None:
         n_q_i = max(n_q_i, int(nk_full))
@@ -257,13 +315,14 @@ def screening_host_staging_plan(
     resident_fit = (
         ((3.5625 if trs_allowed else 4.5625) * QM + F + M) if is_ppm else 0.0
     )
-    resident_peak = max(resident_dyson, resident_persist, resident_fit)
+    resident_roots = (3.0 * QM + F) if is_tangential else 0.0
+    resident_peak = max(resident_dyson, resident_persist, resident_fit, resident_roots)
 
     # Tier 2 1-q Dyson actual Phase 1 (A-build with panel_cap = 256 MiB) / Phase 2 (LU):
     #   CUDA (in-place donated solve_lu, zero C++ transpose scratch):
-    #     Static / Probe: max(3.0*M + lu_t2, 3.0*M + min(2.0*M, 256 MiB))
+    #     Static / Probe / Tangential: max(3.0*M + lu_t2, 3.0*M + min(2.0*M, 256 MiB))
     #   ROCm / non-donated:
-    #     Static: max(4.0*M + lu_t2, 4.0*M + min(2.0*M, 256 MiB))
+    #     Static / Tangential: max(4.0*M + lu_t2, 4.0*M + min(2.0*M, 256 MiB))
     #     Probe (PPM, V_c kept live): 5.0*M + lu_t2
     panel_cap_t2 = min(2.0 * M, slab_cap)
     is_cuda_plat = str(platform or "").strip().upper() == "CUDA"
@@ -293,20 +352,18 @@ def screening_host_staging_plan(
     if _force_host_staged is False:
         return _resident("forced_resident")
 
-    diagrams_s = str(getattr(diagrams, "value", diagrams)).strip().lower()
-    source_s = str(source).strip().lower()
-    if mode_s not in ("gn_ppm", "hl_ppm", "cohsex"):
-        return _resident(f"unsupported_mode({mode_s})")
-    if observing:
-        return _resident("observing_window_source")
-    if diagrams_s != "w_rpa":
-        return _resident(f"diagrams={diagrams_s}")
-    if source_s != "compute":
-        return _resident(f"source={source_s}")
-    if static_photon:
-        return _resident("static_photon_response")
-    if has_head_channel:
-        return _resident("head_channel_active")
+    eligible, deny_reason = _supports_host_staged_screening(
+        mode_s,
+        screening_diagrams=diagrams,
+        source=source,
+        observing=observing,
+        static_photon=static_photon,
+        has_head_channel=has_head_channel,
+        bispinor=bispinor,
+        frequency_integration=frequency_integration,
+    )
+    if not eligible:
+        return _resident(deny_reason)
 
     is_accelerator = str(platform or "").strip().upper() != "CPU"
     if not is_accelerator and _force_host_staged is not True:
@@ -412,6 +469,7 @@ def screening_host_staging_plan(
         eager_head_fold=eager_hf,
         disk_backed_poles=disk_backed_poles,
         disk_backed_chi0=disk_backed_chi0,
+        mode=mode_s,
     )
     if _force_host_staged is True:
         reason = f"forced_host_staged(T{dyson_tier})"
@@ -622,10 +680,24 @@ def screening_host_staging_plan_for_run(
     from .mpa.poles import disk_poles_policy
     _dp_pol_run = disk_poles_policy()
     _force_dp_run = (_force_disk_poles is True) or (_force_disk_poles is None and _dp_pol_run == "on")
+    _dq_pol_run = collectives.disk_q_spill_policy()
+    _force_dq_run = (_force_disk_chi0 is True) or (_force_disk_chi0 is None and _dq_pol_run == "on")
     _is_accel_run = str(platform or "").strip().upper() != "CPU"
     _is_ppm_run = mode_s in ("gn_ppm", "hl_ppm")
-    _diag_s_run = str(getattr(diagrams, "value", diagrams)).strip().lower()
-    _src_s_run = str(source).strip().lower()
+    _bispinor_run = bool(getattr(config, "bispinor", False))
+    _freq_int_run = str(
+        getattr(getattr(config, "sigma", None), "frequency_integration", "pole_model")
+    ).strip().lower()
+    _eligible_run, _ = _supports_host_staged_screening(
+        mode_s,
+        screening_diagrams=diagrams,
+        source=source,
+        observing=_obs,
+        static_photon=static_photon,
+        has_head_channel=has_hc,
+        bispinor=_bispinor_run,
+        frequency_integration=_freq_int_run,
+    )
     _m_run = 16.0 * float(n_mu) * float(n_mu) / float(ranks)
     _qm_run = float(n_q) * _m_run
     _qb_run = max(1, min(qc_res, (128 << 20) // max(1, int(_m_run))))
@@ -638,19 +710,16 @@ def screening_host_staging_plan_for_run(
         if persist_w0 else 0.0
     )
     _res_fit_run = (((3.5625 if trs_allowed else 4.5625) * _qm_run + F_bytes + _m_run) if _is_ppm_run else 0.0)
-    _res_peak_run = max(_res_dyson_run, _res_persist_run, _res_fit_run)
+    _res_roots_run = (3.0 * _qm_run + F_bytes) if mode_s == "tangential" else 0.0
+    _res_peak_run = max(_res_dyson_run, _res_persist_run, _res_fit_run, _res_roots_run)
     _will_stage_run = (
         (_force_host_staged is not False)
-        and (mode_s in ("gn_ppm", "hl_ppm", "cohsex"))
-        and (not _obs)
-        and (_diag_s_run == "w_rpa")
-        and (_src_s_run == "compute")
-        and (not static_photon)
-        and (not has_hc)
+        and _eligible_run
         and (_is_accel_run or _force_host_staged is True)
         and (
             (_force_host_staged is True)
             or (_is_accel_run and _res_peak_run > budget)
+            or (_is_accel_run and _force_dq_run)
             or (_is_ppm_run and _force_dp_run and (_is_accel_run or _force_host_staged is True))
         )
     )
@@ -708,6 +777,8 @@ def screening_host_staging_plan_for_run(
         source=source,
         static_photon=static_photon,
         has_head_channel=has_hc,
+        bispinor=_bispinor_run,
+        frequency_integration=_freq_int_run,
         nk_full=nk_full,
         eager_head_fold=eager_hf_eff,
         _force_host_staged=_force_host_staged,
@@ -769,6 +840,27 @@ def should_vacate_psi_faces_for_class2(
         if headroom < spill_f:
             return False
     return True
+
+
+def psi_face_bytes_per_rank(carrier_or_wfns, mesh_xy) -> float:
+    """Live per-rank GPU bytes of ``psi_nmu`` (+ optional ``psi_mun``) on a carrier/bundle."""
+    if carrier_or_wfns is None or mesh_xy is None:
+        return 0.0
+    gp = getattr(carrier_or_wfns, "green_parent", None)
+    if gp is not None and (
+        getattr(carrier_or_wfns, "psi_nmu", None) is None
+        and getattr(carrier_or_wfns, "psi_mun", None) is None
+    ):
+        carrier = gp
+    else:
+        carrier = carrier_or_wfns
+    ranks = max(1, int(mesh_xy.size))
+    total = 0
+    for attr in ("psi_nmu", "psi_mun"):
+        arr = getattr(carrier, attr, None)
+        if isinstance(arr, jax.Array) and not arr.is_deleted():
+            total += int(np.prod(arr.shape)) * int(np.dtype(arr.dtype).itemsize)
+    return float(total) / float(ranks)
 
 
 @contextlib.contextmanager
@@ -4164,7 +4256,7 @@ def compute_screening_model(
                     mesh_xy=mesh_xy, tensors_filename=tensors_filename,
                     head_resolver=head_resolver, head_channel=head_channel,
                     print_fn=print_fn)
-            return screen_tangential_poles(
+            res = screen_tangential_poles(
                 wfns, V_q, meta, config, mesh_xy=mesh_xy, sym=sym,
                 centroid_indices=centroid_indices, run_dir=run_dir, label=label,
                 wfn=wfn, wfn_fingerprint_binding=wfn_fingerprint_binding,
@@ -4175,7 +4267,14 @@ def compute_screening_model(
                 bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
                 photon_g0_vectors=photon_g0_vectors,
                 photon_head_cache=photon_head_cache,
-                photon_head_state=photon_head_state, bank_source=bank_source)
+                photon_head_state=photon_head_state, bank_source=bank_source,
+                host_staging_plan=host_staging_plan)
+            if isinstance(res, dict):
+                if host_staging_plan is not None:
+                    res["_host_staging_plan"] = host_staging_plan
+                if tensors_filename is not None:
+                    res["_tensors_filename"] = tensors_filename
+            return res
         reuse_path = getattr(config.mpa, "fit_reuse_file", None)
         if reuse_path is not None:
             if mpa_plan is None:
@@ -4524,7 +4623,8 @@ def driver_persists_w0(mode, config) -> bool:
 
 def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
                      material_class=None, head_source=None, print_fn=print,
-                     static_solve_inputs=None):
+                     static_solve_inputs=None, host_staging_plan=None,
+                     tensors_filename=None):
     """The static W the driver persists as ``W0_qmunu``, or ``None``.
 
     Non-MPA modes: the ``static`` role, the Dyson W(ω = 0) (``V_q`` when
@@ -4579,6 +4679,14 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
             details=(("reason", why),),
         )
         return None
+    eff_plan = (
+        host_staging_plan if host_staging_plan is not None
+        else (W_by_role.get("_host_staging_plan") if isinstance(W_by_role, dict) else None)
+    )
+    eff_tensors = (
+        tensors_filename if tensors_filename is not None
+        else (W_by_role.get("_tensors_filename") if isinstance(W_by_role, dict) else None)
+    )
     if static_solve_inputs is not None and not bool(getattr(config, "bispinor", False)):
         def solve():
             log.info("  W0 for BSE: static Dyson solve at omega = 0 "
@@ -4589,7 +4697,9 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
             return build_static_screened_w(
                 s.pop("wfns"), V_q, config=config, meta=meta, mesh_xy=mesh_xy,
                 head_resolver=head_source,
-                quadrature=(s.pop("quad"), s.pop("e_ref")), print_fn=print_fn, **s)
+                quadrature=(s.pop("quad"), s.pop("e_ref")),
+                host_staging_plan=eff_plan, tensors_filename=eff_tensors,
+                print_fn=print_fn, **s)
 
         return solve
     handle = W_by_role["tangential"]
@@ -4598,7 +4708,9 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
         from .static_screening import build_static_screened_w
         W0, _ = build_static_screened_w(
             None, V_q, config=config, meta=meta, mesh_xy=mesh_xy,
-            tangential=handle, head_resolver=head_source, print_fn=print_fn)
+            tangential=handle, head_resolver=head_source,
+            host_staging_plan=eff_plan, tensors_filename=eff_tensors,
+            print_fn=print_fn)
         return W0
 
     return evaluate
@@ -4884,11 +4996,14 @@ def _gate_w(W_op, req: ScreeningRequest, *, mesh_xy=None,
 
 
 __all__ = [
+    "_SCALAR_HOST_STAGING_MODES",
+    "_supports_host_staged_screening",
     "ScreeningRequest",
     "ScreeningHostStagingPlan",
     "screening_host_staging_plan",
     "screening_host_staging_plan_for_run",
     "should_vacate_psi_faces_for_class2",
+    "psi_face_bytes_per_rank",
     "vacate_psi_faces_for_class2",
     "screening_requests_for",
     "compute_static_w",

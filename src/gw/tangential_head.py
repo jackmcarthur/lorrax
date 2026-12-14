@@ -442,14 +442,31 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                                         device_put_process_local_cached)
         from symmetry_maps import QirrOperator
         from .qsgw_head import _metal_intraband, _static_rows
+        from .v_source import VSource
         # q = 0 is its own orbit: extract its row inside _factored_gamma_head_fold
-        # (0 slice compiles); only materialize 2D v_gamma if static_metal_indices exist.
+        # (0 slice compiles) when V_q is resident; for non-resident VSource
+        # (QHostSpill/QDiskSpill/DiskVStaticSource) stream only the 1-q Gamma row
+        # and route through the existing v_indexed=False branch.
         v_op = QirrOperator.of(V_q)
+        v_src = VSource.of(v_op.values)
         q0_hits = np.flatnonzero(np.asarray(v_op.full_rows) == 0)
-        v_has_q0_row = (v_op.values.ndim == 3 and q0_hits.size == 1 and int(v_op.sym_idx[0]) == 0)
-        q0_rep = int(q0_hits[0]) if v_has_q0_row else -1
-        v_gamma = None if v_has_q0_row else v_op.representative_row(0)
-        v_mu_r, v_mu_c = int(v_op.values.shape[-2]), int(v_op.values.shape[-1])
+        v_is_q0_rep = (v_src.ndim == 3 and q0_hits.size == 1 and int(v_op.sym_idx[0]) == 0)
+        q0_rep = int(q0_hits[0]) if v_is_q0_rep else -1
+        v_has_q0_row = bool(v_is_q0_rep and v_src.is_resident)
+        _owns_v_gamma = False
+        if v_has_q0_row:
+            v_gamma = None
+        elif not v_src.is_resident:
+            if not v_is_q0_rep:
+                raise ValueError(
+                    "GATE tangential_head: non-resident VSource requires an "
+                    "identity Gamma representative row"
+                )
+            v_gamma = v_src.gamma_row(q0_rep, mesh_xy)
+            _owns_v_gamma = True
+        else:
+            v_gamma = v_op.representative_row(0)
+        v_mu_r, v_mu_c = int(v_src.shape[-2]), int(v_src.shape[-1])
         intraband = _metal_intraband(response)
         static_flags = _static_rows(points, config, metal=intraband is not None)
         static_metal_indices = [i for i, sf in enumerate(static_flags) if sf and intraband is not None]
@@ -506,7 +523,11 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 factored_s_by_idx[i] = s_eff_all[i]
         if static_metal_indices:
             v_gamma_3d = (v_op.values[q0_rep:q0_rep + 1] if v_has_q0_row
+                          else v_src.read_1q(q0_rep, mesh_xy) if not v_src.is_resident
                           else v_gamma[None])
+            if _owns_v_gamma and isinstance(v_gamma, jax.Array) and not v_gamma.is_deleted():
+                v_gamma.delete()
+                v_gamma = None
             # A metal's static row dresses W(Gamma, 0) through metal_static_gamma_body
             # (requires the single dense N_mu x N_mu matrix at z = 0). Reuse the
             # compiled executable rather than discarding the AOT compile.
@@ -526,6 +547,9 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 3*stats.output_size_in_bytes+stats.temp_size_in_bytes+native)
             ledger.live_stages = ambient+(name,)
         else:
+            if _owns_v_gamma and isinstance(v_gamma, jax.Array) and not v_gamma.is_deleted():
+                v_gamma.delete()
+                v_gamma = None
             name, _ = _reserve(meta, "head", resident, 0)
             ledger.live_stages = ambient+(name,)
     # Non-static-metal rows already folded directly in O(3 N_mu K) above;

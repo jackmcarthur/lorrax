@@ -2426,6 +2426,7 @@ def _prepare_oneshot_host_staging(
                 and do_screened
                 and not uses_static_photon_response(config)):
             from .screening import (
+                _SCALAR_HOST_STAGING_MODES,
                 _disk_v_restart_allowed,
                 _probe_disk_v,
                 screening_host_staging_plan_for_run,
@@ -2436,8 +2437,10 @@ def _prepare_oneshot_host_staging(
                 head_channel=getattr(isdf, "head_channel", None),
                 tensors_filename=tensors_filename,
             )
+            _mode_s = str(getattr(mode, "value", mode)).strip().lower()
             if (host_staging_plan.mode == "host_staged"
-                    and mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM)):
+                    and _mode_s in _SCALAR_HOST_STAGING_MODES
+                    and mode is not ComputeMode.COHSEX):
                 from .gw_output import restart_tensor_writes_enabled
                 from .ppm_pipeline import observing_window_source
                 from .sigma_dispatch import compute_bare_exchange_channel
@@ -2481,17 +2484,22 @@ def _prepare_oneshot_host_staging(
                 release_w0 = not will_persist_w0
                 import dataclasses as _dc
                 from common import collectives as _coll
-                from file_io.restart_bundle import is_disk_v_source as _is_disk_v
+                from file_io.restart_bundle import (
+                    DiskVStaticSource as _DiskVStaticSource,
+                    is_disk_v_source as _is_disk_v,
+                )
                 from symmetry_maps import QirrOperator as _QOp
                 v_op = _QOp.of(V_q)
                 _v_already_disk = _is_disk_v(v_op.values)
-                _can_drop_v_for_disk = (
-                    release_v
-                    and bool(getattr(host_staging_plan, "disk_backed_v", False))
-                    and tensors_filename is not None
-                    and _disk_v_restart_allowed(config, tensors_filename)
-                    and _probe_disk_v(tensors_filename, v_op, meta, mesh_xy) is not None
+                _disk_v_spec = (
+                    _probe_disk_v(tensors_filename, v_op, meta, mesh_xy)
+                    if (release_v
+                        and bool(getattr(host_staging_plan, "disk_backed_v", False))
+                        and tensors_filename is not None
+                        and _disk_v_restart_allowed(config, tensors_filename))
+                    else None
                 )
+                _can_drop_v_for_disk = _disk_v_spec is not None
                 if _can_drop_v_for_disk:
                     v_shape_in = tuple(int(s) for s in v_op.values.shape)
                     v_dtype_in = np.dtype(v_op.values.dtype)
@@ -2499,13 +2507,32 @@ def _prepare_oneshot_host_staging(
                     _was_spill = _coll.is_host_spill(v_op.values)
                     if not _v_already_disk:
                         _coll.release_host_spill(v_op.values)
-                    V_q = (
-                        v_op if isinstance(v_op.values, _coll.QHostSpill)
-                        else _dc.replace(
-                            v_op,
-                            values=_coll.allocate_q_host_spill(v_shape_in, v_dtype_in, v_sh_in),
+                    if mode is ComputeMode.TANGENTIAL:
+                        if _v_already_disk:
+                            V_q = v_op
+                        else:
+                            V_q = _dc.replace(
+                                v_op,
+                                values=_DiskVStaticSource(
+                                    path=_disk_v_spec.path,
+                                    dataset_name="V_qmunu",
+                                    shape=v_shape_in,
+                                    dtype=_disk_v_spec.dtype,
+                                    mesh_xy=mesh_xy,
+                                    mu_logical=_disk_v_spec.mu_logical,
+                                    n_can=_disk_v_spec.n_can,
+                                    disk_rows=tuple(int(r) for r in _disk_v_spec.parent_disk_rows),
+                                    mu_basis=_disk_v_spec.basis,
+                                ),
+                            )
+                    else:
+                        V_q = (
+                            v_op if isinstance(v_op.values, _coll.QHostSpill)
+                            else _dc.replace(
+                                v_op,
+                                values=_coll.allocate_q_host_spill(v_shape_in, v_dtype_in, v_sh_in),
+                            )
                         )
-                    )
                     if hasattr(isdf, "V_qmunu"):
                         isdf.V_qmunu = None
                     log.info(
@@ -2514,9 +2541,12 @@ def _prepare_oneshot_host_staging(
                         f"Stage 2 will stream 1-q V_qmunu from {os.path.basename(tensors_filename)}"
                     )
                 elif _v_already_disk:
-                    V_q = _dc.replace(
-                        v_op,
-                        values=v_op.values.materialize_q_host_spill(),
+                    V_q = (
+                        v_op if mode is ComputeMode.TANGENTIAL
+                        else _dc.replace(
+                            v_op,
+                            values=v_op.values.materialize_q_host_spill(),
+                        )
                     )
                 elif not _coll.is_host_spill(v_op.values):
                     V_q = _dc.replace(
@@ -2548,8 +2578,8 @@ def _prepare_oneshot_host_staging(
                 # V_q in QHostSpill instead of restoring full Q*M onto GPU beside W0_dev
                 # (cohsex_sigma streams V_q 2D sub-tiles directly from QHostSpill).
             else:
-                # Downstream mode is not host-staged (e.g. resident PPM/COHSEX, MPA,
-                # tangential, or CD): restore a pre-staged QHostSpill/DiskV cleanly once so
+                # Downstream mode is not host-staged (e.g. resident PPM/COHSEX/tangential,
+                # MPA, WBSE, or CD): restore a pre-staged QHostSpill/DiskV cleanly once so
                 # resident screening never sees an unexpected QHostSpill or DiskVStaticSource.
                 from common import collectives as _coll
                 from file_io.restart_bundle import is_disk_v_source as _is_disk_v

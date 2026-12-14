@@ -4920,6 +4920,37 @@ def _prepare_fresh_carriers(
                else transverse_wfn_data["meta"].mu_basis)
     return (wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T)
 
+def _cfg_supports_host_staged(cfg, mode) -> bool:
+    """Delegate host-staged mode eligibility to ``gw.screening._supports_host_staged_screening``."""
+    from .gw_config import ScreeningDiagrams, coerce_screening_diagrams, uses_static_photon_response
+    from .ppm_pipeline import observing_window_source
+    from .screening import _supports_host_staged_screening
+
+    head_cfg = getattr(cfg, "head", None)
+    has_hc = bool(
+        (head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off")
+        or (head_cfg is not None and bool(getattr(head_cfg, "uses_bgw_metal_q0shift", False)))
+    )
+    diagrams = coerce_screening_diagrams(
+        getattr(getattr(cfg, "screening", None), "diagrams", ScreeningDiagrams.W_RPA)
+    )
+    source = str(getattr(getattr(cfg, "screening", None), "source", "compute"))
+    freq_int = str(
+        getattr(getattr(cfg, "sigma", None), "frequency_integration", "pole_model")
+    )
+    ok, _ = _supports_host_staged_screening(
+        mode,
+        screening_diagrams=diagrams,
+        source=source,
+        observing=observing_window_source(),
+        static_photon=bool(uses_static_photon_response(cfg)),
+        has_head_channel=has_hc,
+        bispinor=bool(getattr(cfg, "bispinor", False)),
+        frequency_integration=freq_int,
+    )
+    return bool(ok)
+
+
 def _should_return_v_host_spill(
         cfg, meta, mesh_xy, wfns, sym, zeta_path, *, return_v_host_spill=None) -> bool:
     """Decide whether fresh scalar ``V_q`` should remain in ``QHostSpill`` across Stage 1 -> 2."""
@@ -4944,14 +4975,7 @@ def _should_return_v_host_spill(
     mode = coerce_compute_mode(cfg.compute_mode)
     if mode is ComputeMode.X_ONLY:
         return is_q_spill(getattr(zeta_path, "L_q", None))
-    if mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
-        head_cfg = getattr(cfg, "head", None)
-        has_hc = bool(
-            (head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off")
-            or (head_cfg is not None and bool(getattr(head_cfg, "uses_bgw_metal_q0shift", False)))
-        )
-        if has_hc:
-            return False
+    if _cfg_supports_host_staged(cfg, mode):
         from .screening import screening_host_staging_plan_for_run
         plan = screening_host_staging_plan_for_run(
             mode, cfg, meta, mesh_xy, wfns=wfns, sym=sym, tensors_filename=None,
@@ -5010,14 +5034,7 @@ def _should_return_v_host_spill_restart(
         )
         budget = float(device_budget_bytes())
         return bool(budget > 0.0 and (qm_bytes + face_bytes) > budget)
-    if mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
-        head_cfg = getattr(cfg, "head", None)
-        has_hc = bool(
-            (head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off")
-            or (head_cfg is not None and bool(getattr(head_cfg, "uses_bgw_metal_q0shift", False)))
-        )
-        if has_hc:
-            return False
+    if _cfg_supports_host_staged(cfg, mode):
         from .screening import screening_host_staging_plan_for_run
         plan = screening_host_staging_plan_for_run(
             mode, cfg, meta, mesh_xy, wfns=None, sym=sym, tensors_filename=None,
@@ -5071,14 +5088,9 @@ def _should_use_lazy_disk_v_restart(
     if not is_accel:
         return False
     mode = coerce_compute_mode(cfg.compute_mode)
-    if mode not in (ComputeMode.GN_PPM, ComputeMode.HL_PPM):
+    if mode is ComputeMode.COHSEX or not _cfg_supports_host_staged(cfg, mode):
         return False
-    head_cfg = getattr(cfg, "head", None)
-    has_hc = bool(
-        (head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off")
-        or (head_cfg is not None and bool(getattr(head_cfg, "uses_bgw_metal_q0shift", False)))
-    )
-    if has_hc or not _disk_v_restart_allowed(cfg, tensors_filename):
+    if not _disk_v_restart_allowed(cfg, tensors_filename):
         return False
     plan = screening_host_staging_plan_for_run(
         mode, cfg, meta, mesh_xy, wfns=None, sym=sym, tensors_filename=tensors_filename,

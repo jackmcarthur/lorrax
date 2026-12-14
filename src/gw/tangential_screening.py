@@ -270,30 +270,50 @@ def tangential_identity(wfns, meta, *, label, wfn, binding, centroid_indices):
 
 
 def _coulomb_resource(value, meta, sym, mesh_xy):
-    """The bare V parents' resource: the on-device operator, named by its token and digest.
+    """The bare V parents' resource: the operator (resident or staged ``VSource``), named by token and digest.
 
     ``value`` is the packed bare V (a ``QirrOperator`` on the run's q wedge,
-    or a full-q face [Q,mu_p,mu_p]), Ry; its wedge rows are the parents.  The
-    response owner roots the parents straight from this operator
-    (``response_bank._coulomb_roots``); no copy is staged on disk (54.6 GB and
-    41 s at Ni 20^3 when it was).  The identity is a device digest of the
-    packed parents, the same on every rank, so a bank's receipts and a
-    constructor resume bind the operator's values.  The packed layout follows
-    the mesh, so a bank built at another P does not match and is rebuilt.
+    a full-q face [Q,mu_p,mu_p], or a host/disk-staged ``VSource`` /
+    ``QHostSpill`` / ``QDiskSpill`` / ``DiskVStaticSource``), Ry; its wedge
+    rows are the parents.  The response owner roots the parents straight from
+    this operator (``response_bank._coulomb_roots`` or 1-q
+    ``_coulomb_roots_staged_1q``).  The identity is a device digest of the
+    packed parents, bit-identical across resident, host, and disk tiers.
     """
+    from common import collectives as _coll
     from symmetry_maps import QirrOperator
     from .response_bank import _operator_token, operator_digest
+    from .v_source import VSource, is_v_source
     basis = meta.mu_basis
     qids = np.asarray(sym.q_irr_full_idx, np.int64)
     op = QirrOperator.of(value)
     if op.n_full != meta.nk_tot or tuple(op.values.shape[1:]) != (basis.n_packed, basis.n_packed):
         raise ValueError("GATE tangential_coulomb: expected the packed bare V")
-    # The parents' rows are one array for the run (the wedge's own values, or
-    # one gather of a whole-zone operator), so the held roots and the digest
-    # are reused by every SC map.
+    v_vals = op.values
+    is_non_resident = (
+        (is_v_source(v_vals) and not v_vals.is_resident)
+        or _coll.is_host_spill(v_vals)
+        or hasattr(v_vals, "read_q")
+    )
+    # The parents' rows are one object for the run (the wedge's own values, or
+    # one gather/row-view of a whole-zone operator), so the held roots and the
+    # digest are reused by every SC map.
     held = _PARENT_ROWS.get("V")
-    if held is None or held[0] is not op.values or held[1] != tuple(qids.tolist()):
-        held = _PARENT_ROWS["V"] = (op.values, tuple(qids.tolist()), op.at_rows(qids))
+    if held is None or held[0] is not v_vals or held[1] != tuple(qids.tolist()):
+        if is_non_resident:
+            v_src = VSource.of(v_vals)
+            if np.array_equal(qids, np.asarray(op.full_rows)):
+                rows_obj = v_src
+            elif op.is_whole_zone():
+                rows_obj = v_src.select_rows(qids.tolist())
+            else:
+                raise ValueError(
+                    "QirrOperator.at_rows: rows other than the wedge's representatives need the unfold"
+                )
+        else:
+            raw_rows = op.at_rows(qids)
+            rows_obj = raw_rows.source if is_v_source(raw_rows) else raw_rows
+        held = _PARENT_ROWS["V"] = (v_vals, tuple(qids.tolist()), rows_obj)
     rows = held[2]
     return dict(path=None, dataset=None, basis="canonical", q_irr_full_idx=qids.tolist(),
                 sha256=operator_digest(rows, mesh_xy), operator=_operator_token(rows))
@@ -557,6 +577,20 @@ def compile_w_model_ahead(config, meta, sym, mesh_xy):
         compile_scalar_fit_ahead(config.mpa.n_poles, config.mpa.pole_solver)
 
 
+def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy) -> float:
+    """Estimated Stage 4 (tangential pole fit) per-rank GPU peak with live ``F``: ``F + M + ritz_1q_ws``."""
+    from .screening import psi_face_bytes_per_rank
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ranks = max(1, px * py)
+    mu = int(meta.mu_basis.n_packed)
+    f_bytes = psi_face_bytes_per_rank(wfns, mesh_xy)
+    m_bytes = 16.0 * float(mu) * float(mu) / float(ranks)
+    r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
+    r_est = max(1, int(r_est))
+    ritz_1q_ws = float((4 * r_est * r_est + 2 * mu * r_est) * 16) / float(ranks) + float(32 << 20)
+    return float(f_bytes) + m_bytes + ritz_1q_ws
+
+
 def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                         centroid_indices, run_dir, label, wfn,
                         wfn_fingerprint_binding, tensors_filename, occupation_state, print_fn,
@@ -564,7 +598,8 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                         material_class=None, wfns_transverse=None,
                         bispinor_v_q_path=None, mu_bases=None,
                         photon_g0_vectors=None, photon_head_cache=None,
-                        photon_head_state=None, bank_source=None):
+                        photon_head_state=None, bank_source=None,
+                        host_staging_plan=None):
     """Build current W; only one-shot models may use ISDF restart membership.
 
     SC labels own separate map scratch. ``restart`` may restore the invariant
@@ -610,7 +645,8 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                 tensors_filename=tensors_filename, occupation_state=occupation_state,
                 print_fn=print_fn, head_resolver=head_resolver, mpa_plan=mpa_plan,
                 iteration_head_response=iteration_head_response,
-                material_class=material_class)))
+                material_class=material_class,
+                host_staging_plan=host_staging_plan)))
     with timing.section("spole.screening_setup"):
         from file_io.tangential_store import initialize_tangential_bank
         from file_io.tagged_arrays import register_tangential_restart_member
@@ -780,7 +816,8 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
         if "stage" in residence:
             ledger.live_stages = (residence["stage"],)
         bank = dict(path=str(root / "bank.h5") if resident is None else resident,
-                    identity=identity, tables=tables, coulomb=coulomb, root=str(root))
+                    identity=identity, tables=tables, coulomb=coulomb, root=str(root),
+                    host_staging_plan=host_staging_plan, wfns=wfns)
         if photon:
             bank.update(photon_layout=photon_layout, mu_bases=mu_bases,
                         bispinor_v_q_path=bispinor_v_q_path,
@@ -895,14 +932,21 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                                  root=root, identity=identity)
         with timing.section("spole.constructor", announce=True,
                             label="tangential constructor"):
+            from .screening import vacate_psi_faces_for_class2
             for field in ("trim_input_gauge", "trim_coulomb_root_gauge"):
                 bank[field] = receipts.get("bank", {}).get(field)
             if (recipe.get("tail_compression") or {}).get("physical_support"):
                 # Also restored from the authenticated, matching producer on a
                 # constructor-only resume. A stale recipe cannot supply this bound.
                 bank["physical_support"] = receipts["moments"].get("physical_support")
-            result = construct_tangential_poles(bank, bank, meta, config,
-                mesh_xy=mesh_xy, output=str(root / "model.h5"), residence=model_rule)
+            est_s4_with_f = _tangential_stage4_peak_with_f(wfns, meta, mesh_xy)
+            with vacate_psi_faces_for_class2(
+                wfns, mesh_xy,
+                estimated_peak_with_f=est_s4_with_f,
+                stage_label="tangential Stage 4 pole fit",
+            ):
+                result = construct_tangential_poles(bank, bank, meta, config,
+                    mesh_xy=mesh_xy, output=str(root / "model.h5"), residence=model_rule)
         walls = dict(result.get("seconds", {}))
         rounds = walls.pop("rounds", 0)
         from lxkit import memory

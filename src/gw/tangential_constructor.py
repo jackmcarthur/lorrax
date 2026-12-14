@@ -649,7 +649,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 for lo, hi in runs:
                     coulomb_sqrt, part, receipt = response_coulomb_powers(
                         meta, coulomb_config, mesh_xy=mesh_xy, bank_io=bank,
-                        q_span=(lo, hi))
+                        q_span=(lo, hi), need_sqrt=False)
                     parts.append(part)
                     del coulomb_sqrt, part
                     # One parent's support rank and the resource hash; the resource

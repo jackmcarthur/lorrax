@@ -23,6 +23,7 @@ log = get_logger(__name__)
 def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
                             centroid_indices=None, head_resolver=None, occupation_state=None,
                             tangential=None, quadrature=None,
+                            host_staging_plan=None, tensors_filename=None,
                             print_fn=print):
     """Return W(0) and its matching q→0 head from a live or retained state.
 
@@ -30,10 +31,14 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
     Ry. Without ``tangential`` this is a direct Dyson solve, with no pole
     fit. A supplied model is the evaluated QSGW/one-shot state and is read
     through its existing synthesis owner. ``V_q`` is the matching bare
-    QirrOperator. The response body
-    and optional local-field head fold use the same transition manifold.
-    ``quadrature`` is the ``(quad, e_ref)`` static rule the caller already
-    built (the GW driver's); ``None`` builds it here.
+    QirrOperator (resident ``jax.Array`` or host/disk-staged ``VSource``).
+    The response body and optional local-field head fold use the same
+    transition manifold.  ``quadrature`` is the ``(quad, e_ref)`` static rule
+    the caller already built (the GW driver's); ``None`` builds it here.
+    When ``host_staging_plan`` selects ``"host_staged"`` (or ``V_q`` is
+    already non-resident), routes through :func:`compute_screening_host_staged`
+    so one-shot tangential static ``W0`` inherits 1-q ``disk_backed_v`` +
+    host-staged streaming automatically.
     """
     if tangential is not None:
         # A retained model belongs to its evaluated map. Rebuilding from a
@@ -43,9 +48,16 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
         return W, head_resolver.at(0.0j)
     if wfns is None:
         raise ValueError("Static Dyson screening requires wavefunction faces")
+    from .gw_config import ComputeMode
     from .minimax_screening import build_static_quadrature
-    from .screening import ScreeningRequest, compute_screening
+    from .screening import (
+        ScreeningRequest,
+        compute_screening,
+        compute_screening_host_staged,
+        screening_host_staging_plan_for_run,
+    )
     from .qsgw_head import build_dft_head_response, finalize_iteration_head_samples
+    from .v_source import VSource
 
     quad, e_ref = ((None, 0.0) if occupation_state is not None else quadrature
                    if quadrature is not None else build_static_quadrature(
@@ -57,11 +69,32 @@ def build_static_screened_w(wfns, V_q, *, config, meta, mesh_xy, sym=None,
             wfns, np.asarray([0.0j]), input_dir=config.input_dir,
             mesh=mesh_xy, wfn=head_resolver.wfn, meta=meta, config=config,
             occupation_state=occupation_state)
-    roles = compute_screening(
-        wfns, V_q, [request], quad=quad, e_ref=e_ref,
-        sym=sym, centroid_indices=centroid_indices, config=config,
-        meta=meta, mesh_xy=mesh_xy, print_fn=print_fn,
-        iteration_head_response=response, occupation_state=occupation_state)
+    v_src = VSource.of(V_q)
+    eff_plan = host_staging_plan
+    if eff_plan is None and not v_src.is_resident:
+        eff_plan = screening_host_staging_plan_for_run(
+            ComputeMode.COHSEX, config, meta, mesh_xy,
+            wfns=wfns, V_q=V_q, sym=sym,
+            iteration_head_response=response,
+            tensors_filename=tensors_filename,
+            _force_host_staged=True,
+        )
+    if eff_plan is not None and eff_plan.mode == "host_staged":
+        roles = compute_screening_host_staged(
+            wfns, V_q, [request], quad=quad, e_ref=e_ref,
+            sym=sym, centroid_indices=centroid_indices, config=config,
+            meta=meta, mesh_xy=mesh_xy, host_plan=eff_plan,
+            tensors_filename=tensors_filename,
+            iteration_head_response=response,
+            occupation_state=occupation_state,
+            print_fn=print_fn,
+        )
+    else:
+        roles = compute_screening(
+            wfns, V_q, [request], quad=quad, e_ref=e_ref,
+            sym=sym, centroid_indices=centroid_indices, config=config,
+            meta=meta, mesh_xy=mesh_xy, print_fn=print_fn,
+            iteration_head_response=response, occupation_state=occupation_state)
     W = roles["static"]
     if response is None:
         head = head_resolver.at(0.0j)
@@ -146,25 +179,55 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
 
 def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
     """Evaluate the retained map at zero, using the sole pole synthesis owner."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common import collectives
     from symmetry_maps import QirrOperator
     from .mpa.sector_sigma import sector_static_wc
     from .mpa.sigma import tangential_static_wc
     from .restart_q_storage import deposit_pre_unfold
+    from .v_source import VSource
 
     V_op = QirrOperator.of(V_q)
+    v_src = VSource.of(V_op.values)
     # Evaluated at V's q parents only: no full-q W is formed.  full_tangential
     # stores the CC sector (charge-sector W0; CT/TC/TT not stored).
     evaluate = (sector_static_wc if tangential.get("representation") == "sector-ordered-ph"
                 else tangential_static_wc)
     wc = evaluate(tangential, meta, mesh_xy=mesh_xy, rows=V_op.full_rows)
-    if tuple(wc.shape) != tuple(V_op.values.shape):
+    if tuple(wc.shape) != tuple(v_src.shape):
         raise ValueError(
             "GATE tangential_static_w: model Wc(0) has shape "
             f"{tuple(wc.shape)}; V_q is {V_op.n_wedge} parent q x "
-            f"{tuple(V_op.values.shape[1:])}; the two must share one "
+            f"{tuple(v_src.shape[1:])}; the two must share one "
             "packed centroid carrier")
-    W0 = V_op.with_values(V_op.values + wc)
-    del wc
+    if v_src.is_resident and not collectives.is_host_spill(wc):
+        W0 = V_op.with_values(V_op.values + wc)
+        del wc
+    else:
+        wc_src = VSource.of(wc)
+        face = NamedSharding(mesh_xy, P(None, "x", "y"))
+        nq = int(v_src.shape[0])
+        w0_spill = collectives.allocate_q_host_spill(
+            v_src.shape, np.complex128, face, preallocate=False,
+        )
+        try:
+            with v_src.open_session(q_order=range(nq)):
+                for q in range(nq):
+                    v_1q = v_src.read_1q(q, mesh_xy)
+                    wc_1q = wc_src.read_1q(q, mesh_xy)
+                    try:
+                        w0_1q = v_1q + wc_1q
+                    finally:
+                        if not v_src.is_resident:
+                            collectives.release_host_spill(v_1q)
+                        if not wc_src.is_resident:
+                            collectives.release_host_spill(wc_1q)
+                    collectives.write_q_host_slice(w0_spill, q, w0_1q, delete=True)
+        except BaseException:
+            collectives.release_host_spill(w0_spill)
+            raise
+        del wc
+        W0 = V_op.with_values(w0_spill)
     if not V_op.is_whole_zone():
         deposit_pre_unfold(
             "W0_qmunu", W0.values, n_rmu_logical=int(meta.n_rmu),
