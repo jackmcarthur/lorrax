@@ -39,7 +39,7 @@ class InputFileRow:
 
 
 _REMEDIES = {
-    "wfn": "check `wfn_file` in the deck and ensure pw2bgw produced WFN.h5",
+    "wfn": "check `wfn_file` in the deck and ensure pw2bgw or `python -m file_io.qe2wfn` produced WFN.h5",
     "centroids": "run `python -m centroid.kmeans_cli -i deck.in` to generate centroids",
     "dipole": "run `python -m psp.get_dipole_mtxels -i deck.in` to generate dipole.h5",
     "kin_ion": "run `python -m gw.kin_ion_io -i deck.in` to generate kin_ion.h5",
@@ -47,7 +47,7 @@ _REMEDIES = {
     "restart": "run GWJAX (`python -m gw.gw_jax -i deck.in` with `write_restart_tensors = true`) first",
     "eqp": "run GWJAX (`python -m gw.gw_jax -i deck.in`) to produce eqp1.dat, or drop `eqp_corrections`",
     "qp_rotations": "run GWJAX with full-matrix QP output to produce qp_wfn_rotations.h5",
-    "zeta": "run GWJAX with `write_zeta = true` first, or pass `--vq-mode refit`",
+    "zeta": "run GWJAX with `write_zeta_file = true` first, or pass `--vq-mode refit`",
     "upf": "stage the QE pseudopotential *.upf file(s) in the run directory",
     "deck": "check the `-i` / `--input` path",
 }
@@ -67,6 +67,33 @@ def _scalar_h5(h5, key: str):
     return None
 
 
+def _parse_eqp_body_row(raw: str) -> tuple[int, int, float, float] | None:
+    """Parse one BGW ``(2i8, 2f15.9)`` eqp body row, with ``.split()`` fallback."""
+    line = raw.rstrip("\r\n")
+    if len(line) >= 46:
+        try:
+            ispin = int(line[0:8])
+            iband = int(line[8:16])
+            edft = float(line[16:31])
+            eqp = float(line[31:46])
+            if ispin >= 1 and iband >= 1:
+                return ispin, iband, edft, eqp
+        except ValueError:
+            pass
+    parts = line.split()
+    if len(parts) >= 4:
+        try:
+            ispin = int(parts[0])
+            iband = int(parts[1])
+            edft = float(parts[2])
+            eqp = float(parts[3])
+            if ispin >= 1 and iband >= 1:
+                return ispin, iband, edft, eqp
+        except ValueError:
+            pass
+    return None
+
+
 def _inspect_eqp(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
     n_k, bands, cur = 0, [], []
     try:
@@ -75,14 +102,21 @@ def _inspect_eqp(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 parts = raw.split()
                 if not parts or parts[0].startswith("#"):
                     continue
+                body = _parse_eqp_body_row(raw) if n_k > 0 else None
+                if body is not None:
+                    cur.append(body[1])
+                    continue
                 if len(parts) == 4:
                     try:
-                        int(parts[0])
-                        cur.append(int(parts[1]))
+                        float(parts[0])
+                        float(parts[1])
+                        float(parts[2])
+                        int(parts[3])
                     except ValueError:
-                        if cur and not bands:
-                            bands = cur
-                        cur, n_k = [], n_k + 1
+                        continue
+                    if cur and not bands:
+                        bands = cur
+                    cur, n_k = [], n_k + 1
     except OSError as exc:
         return "unreadable", _gate("input_file_invalid", f"cannot read {sp.role} ({os.path.basename(path)}): {exc}", sp)
     bands = bands or cur
@@ -161,12 +195,20 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                     return f"nk={nk} mismatch", _gate("input_wfn_mismatch", f"{name} nk={nk}, want {sp.expected_nk}", sp)
                 wfn_verified = False
                 if sp.expected_wfn_fingerprint:
-                    raw_fp = a.get("wfn_fingerprint", h5.attrs.get("wfn_fingerprint"))
-                    if isinstance(raw_fp, bytes):
-                        raw_fp = raw_fp.decode("utf-8", "replace")
-                    got_fp = str(raw_fp or "").strip()
+                    got_fp = ""
+                    for _src in (a, h5.attrs):
+                        for _fk in ("prov_wfn_sha256", "wfn_fingerprint"):
+                            raw_fp = _src.get(_fk)
+                            if isinstance(raw_fp, bytes):
+                                raw_fp = raw_fp.decode("utf-8", "replace")
+                            cand = str(raw_fp or "").strip()
+                            if cand:
+                                got_fp = cand
+                                break
+                        if got_fp:
+                            break
                     if not got_fp:
-                        return "unstamped WFN", _gate("input_wfn_mismatch", f"{name} lacks WFN fingerprint stamp (wfn_fingerprint)", sp)
+                        return "unstamped WFN", _gate("input_wfn_mismatch", f"{name} lacks WFN fingerprint stamp (prov_wfn_sha256 / wfn_fingerprint)", sp)
                     if got_fp != str(sp.expected_wfn_fingerprint):
                         return "WFN mismatch", _gate("input_wfn_mismatch", f"{name} WFN fingerprint mismatch ({got_fp[:12]} != {str(sp.expected_wfn_fingerprint)[:12]})", sp)
                     wfn_verified = True
@@ -189,9 +231,13 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 return (", ".join(parts) + note) if parts else (sp.note or "ok"), None
 
             if k == "restart":
-                if sp.need_W and not any(key in h5 for key in ("W0_qmunu", "W_q", "W0_q", "V_q", "V_qmunu", "Vq")):
-                    return "missing W/V", _gate("input_file_invalid", f"{name} missing GW/BSE restart tensors (W0_qmunu/V_q)", sp)
-                n_mu = next((int(h5[key].shape[-1]) for key in ("W0_qmunu", "V_q", "V_qmunu", "psi_at_centroids", "psi_mu") if key in h5 and h5[key].ndim >= 2), None)
+                if sp.need_W:
+                    w_key = next((key for key in ("W0_qmunu", "W_q", "W0_q") if key in h5), None)
+                    if w_key is None:
+                        return "missing W0", _gate("input_file_invalid", f"{name} missing screened W restart tensor (W0_qmunu/W_q/W0_q)", sp)
+                    if "W0_ready" in h5[w_key].attrs and not bool(h5[w_key].attrs["W0_ready"]):
+                        return "W0_ready=False", _gate("input_file_invalid", f"{name} has {w_key} with W0_ready=False (incomplete screened W0)", sp)
+                n_mu = next((int(h5[key].shape[-1]) for key in ("W0_qmunu", "W_q", "W0_q", "V_q", "V_qmunu", "Vq", "psi_at_centroids", "psi_mu") if key in h5 and h5[key].ndim >= 2), None)
                 kg = h5.attrs.get("kgrid")
                 if kg is None and "kgrid" in h5:
                     kg = np.asarray(h5["kgrid"][()]).reshape(-1)
@@ -257,17 +303,14 @@ def validate_input_files(
         return rows, errs
 
     if collective:
-        try:
-            from common.collectives import rank0_read
-            key = f"preflight:{stage}:" + ",".join(f"{s.role}={os.path.basename(str(s.path or ''))}" for s in specs)
-            raw_rows, errs = rank0_read(key, stage=stage, read=_run)
-        except Exception:  # noqa: BLE001
-            raw_rows, errs = _run()
+        from common.collectives import rank0_read
+        key = f"preflight:{stage}:" + ",".join(f"{s.role}={os.path.basename(str(s.path or ''))}" for s in specs)
+        raw_rows, errs = rank0_read(key, stage=stage, read=_run)
     else:
         raw_rows, errs = _run()
 
     if strict and errs:
-        raise ValueError(errs[0])
+        raise ValueError("\n".join(errs))
     return [InputFileRow(*r) for r in raw_rows]
 
 

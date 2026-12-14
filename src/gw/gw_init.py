@@ -2430,7 +2430,15 @@ def check_zstore_host_ram(
             f"{avail / 1e9:.2f} GB/rank MemAvailable ({frac:.0%} >= "
             f"{float(warn_frac):.0%}); consider disk ZStore placement or more ranks."
         )
-        log.warning("  [zstore host-RAM guard] %s", msg)
+        from common.log import message as _log_msg
+        log.warning(
+            "  [zstore host-RAM guard] %s", msg,
+            extra=_log_msg(
+                "zstore_host_ram_guard",
+                found=("ZStore host RAM", f"{store / 1e9:.2f} GB/rank ({frac:.0%} of {avail / 1e9:.2f} GB/rank)"),
+                fix="use disk ZStore placement or increase rank count",
+            ),
+        )
         return True, msg
     return False, None
 
@@ -4668,9 +4676,15 @@ def _prepare_restart_isdf(
                         f"from {os.path.basename(str(tensors_filename))}."
                     )
                 else:
+                    from common.log import message as _log_msg
                     log.warning(
                         "  Skipping bare W0_lr_bare channels from %s: %s",
                         os.path.basename(str(tensors_filename)), "; ".join(_bare_bad),
+                        extra=_log_msg(
+                            "w0_lr_bare_skipped",
+                            found=("W0_lr_bare provenance", "; ".join(_bare_bad)),
+                            fix="re-run Stage 1 with matching symmetry/centroids or keep tmp/zeta_q.h5",
+                        ),
                     )
             with timing.section("restart_load.charge_carrier"):
                 (wfns, sigma_parent_carrier, green_parent_carrier, head_channel) = _restart_charge_carrier(

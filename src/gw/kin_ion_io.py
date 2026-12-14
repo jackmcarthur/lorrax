@@ -30,17 +30,21 @@ def build_argparser() -> argparse.ArgumentParser:
     """
     argp = argparse.ArgumentParser(description="Chunked kin+ion computation")
     argp.add_argument("-i", "--input", required=True, help="cohsex / GW input file")
-    argp.add_argument("-o", "--output", default=None, help="output HDF5 (default: kin_ion.h5)")
+    argp.add_argument("-o", "--output", "--out", dest="output", default=None,
+                      help="output HDF5 (default: kin_ion.h5)")
     argp.add_argument("--report-file", default=None,
                       help="human-readable report (default: kin_ion.out beside output)")
-    argp.add_argument("--sys_dim", type=int, default=None,
+    argp.add_argument("--sys_dim", "--sys-dim", dest="sys_dim", type=int, default=None,
                       help="confirm the DFT boundary: 0, 2, or 3; QE XML owns it "
                            "when bound, otherwise the input deck does.")
-    argp.add_argument("--pseudo_dir", default=None,
+    argp.add_argument("--pseudo_dir", "--pseudo-dir", dest="pseudo_dir", default=None,
                       help="directory containing *.upf files (default: input file dir)")
     # SOC projector selection is automatic: QE metadata when available,
     # scalar for nspinor=1, otherwise a wavefunction measurement.
     return argp
+
+
+build_parser = build_argparser
 
 
 if __name__ == "__main__":
@@ -721,6 +725,15 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
+def cli_main(argv=None) -> int:
+    """Console-script entry point: validate argv pre-runtime, run, and finalize."""
+    from runtime.cli_seam import refuse_bad_argv
     from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+
+    refuse_bad_argv(build_argparser(), argv)
+    run_main_and_finalize(lambda: main(argv))
+    return 0
+
+
+if __name__ == "__main__":
+    cli_main()

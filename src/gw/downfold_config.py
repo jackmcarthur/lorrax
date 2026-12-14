@@ -115,15 +115,31 @@ def _parse_range(raw: str, key: str) -> tuple[int, int]:
     return lo, hi
 
 
-def _is_cohsex_ini(path: str) -> bool:
-    """Return True if ``path`` parses as an INI file with a ``[cohsex]`` section."""
-    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
+    """Read a parent ``[cohsex]`` GW deck with BGW-aware parsing (K_POINTS / bare flags).
+
+    Returns ``{lower_key: stripped_value}`` when ``path`` defines a ``[cohsex]``
+    section, or ``None`` if unreadable, missing ``[cohsex]``, or malformed.
+    """
+    from gw.gw_config import _locate_input_blocks, _read_input_section
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            cp.read_string(fh.read())
-    except (OSError, configparser.Error):
-        return False
-    return cp.has_section("cohsex")
+            lines = fh.readlines()
+    except OSError:
+        return None
+    start, end, kp_idx, kp_end = _locate_input_blocks(lines)
+    if start is None or not lines[start].strip().lower().startswith("[cohsex]"):
+        return None
+    try:
+        section, _ = _read_input_section(end, kp_end, kp_idx, lines, start, path)
+    except (OSError, ValueError, configparser.Error):
+        return None
+    return {k.lower(): v.strip() for k, v in section.items()}
+
+
+def _is_cohsex_ini(path: str) -> bool:
+    """Return True if ``path`` parses as a GW deck with a ``[cohsex]`` section."""
+    return read_parent_cohsex_section(path) is not None
 
 
 def _parent_run_dir(source_restart: str) -> str:
@@ -187,16 +203,10 @@ def discover_parent_input_file(source_restart: str) -> str:
 
 
 def _read_parent_bse_band_counts(parent_input_file: str) -> tuple[int | None, int | None]:
-    """Read ``number_val_bands_fine/cond`` (or coarse fallback) from parent ``[cohsex]`` INI."""
-    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    try:
-        with open(parent_input_file, "r", encoding="utf-8", errors="replace") as fh:
-            cp.read_string(fh.read())
-    except (OSError, configparser.Error):
+    """Read ``number_val_bands_fine/cond`` (or coarse fallback) from parent ``[cohsex]`` deck."""
+    sec = read_parent_cohsex_section(parent_input_file)
+    if sec is None:
         return None, None
-    if not cp.has_section("cohsex"):
-        return None, None
-    sec = {k.lower(): v.strip() for k, v in cp.items("cohsex")}
     for vk, ck in (
         ("number_val_bands_fine", "number_cond_bands_fine"),
         ("number_val_bands_coarse", "number_cond_bands_coarse"),

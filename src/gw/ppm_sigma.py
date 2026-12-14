@@ -3357,9 +3357,15 @@ def compute_sigma_c_ppm_omega_grid(
             mixed = covered & ~stencil_eta_uniform(
                 omega_req_ev, e_rel_ev, coarse_windows_ev, base_eta_ev)
             if mixed.any():
+                from common.log import message as _log_msg
                 log.warning(
                     f"  WARNING Sigma omega-grid Z stencil straddles a coarse/near eta jump "
-                    f"for {int(np.count_nonzero(mixed))} state(s)")
+                    f"for {int(np.count_nonzero(mixed))} state(s)",
+                    extra=_log_msg(
+                        "sigma_z_stencil_eta_jump",
+                        found=("mixed-eta states", f"{int(np.count_nonzero(mixed))} state(s)"),
+                    ),
+                )
         omega_eta_ry = eta_ev / RYD_TO_EV
         group_fixed = tuple(bool(w[3]) for w in coarse_windows_ev)
     if populations is None:

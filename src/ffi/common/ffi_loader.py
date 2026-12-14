@@ -407,9 +407,17 @@ def _open_accelerator_before_host() -> None:
         except FfiLibraryNotBuilt:
             return
         except (FfiAbiMismatch, FfiLibraryUnusable) as exc:
+            from common.log import message as _log_msg
             msg = (f"lorrax_ffi: pre-opening {key} accelerator leg before host failed "
                    f"({type(exc).__name__}: {exc}); continuing with host leg only")
-            _LOG.warning("%s", msg)
+            _LOG.warning(
+                "%s", msg,
+                extra=_log_msg(
+                    "ffi_accelerator_preopen_failed",
+                    found=(f"{key} leg", f"{type(exc).__name__}: {exc}"),
+                    lines=("continuing with host leg only",),
+                ),
+            )
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
 

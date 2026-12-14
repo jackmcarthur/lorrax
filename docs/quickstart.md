@@ -150,7 +150,9 @@ The test suite is the same chain under pytest.
 
 ## 4. Your own crystal {#your-first-real-calculation}
 
-1. Make `WFN.h5` from a DFT run ([Preparing inputs from DFT](preprocessing.md)).
+1. Make `WFN.h5` from a DFT run ([Preparing inputs from DFT](preprocessing.md);
+   use `python -m file_io.qe2wfn --save-dir <prefix>.save --out WFN.h5 --workers 32`
+   as the fast parallel alternative to `pw2bgw.x + wfn2hdf.x`).
 2. In a new directory, put `WFN.h5`, the `*.upf` files of the DFT run, and
    `data-file-schema.xml` from the `.save` directory of the run that wrote
    the WFN.
@@ -165,16 +167,17 @@ the WFN refuses by name; rerun the step that wrote it.
 From here:
 
 - **Production QSGW.** Change the deck to the keys of
-  [production QSGW](how-to/production-qsgw.md) (`compute_mode = mpa`,
-  `sigma_w_model = tangential`, `qp_solver = self_consistent`) and rerun
+  [production QSGW](how-to/production-qsgw.md) (`compute_mode = tangential`,
+  `qp_solver = self_consistent`) and rerun
   step 4. A metal also needs [the metal keys](how-to/metals.md).
 - **Bands.** `$RUN bandstructure.htransform -i ht.in --qp-rotations
   qp_wfn_rotations.h5` interpolates the QP bands along the deck's
   `K_POINTS {crystal_b}` path. Its window rules (`nval` equal to the electron
   count, guard bands) are in
   [drivers](drivers.md#htransform-bandstructurehtransform).
-- **Excitons.** `$RUN bse.bse_jax -i gw.in`, with `number_val_bands_fine`
-  and `number_cond_bands_fine` (BerkeleyGW's names) in `gw.in`, in
+- **Excitons.** `$RUN bse.bse_jax -i gw.in`, with `number_val_bands_fine`,
+  `number_cond_bands_fine`, `dipole_file = dipole.h5`, and
+  `eqp_corrections = eqp1.dat` in `gw.in`, in
   the GW run directory. It reads the restart bundle the GW run wrote ([drivers](drivers.md#bse-bsebse_jax),
   [BSE](architecture/bse.md)).
 

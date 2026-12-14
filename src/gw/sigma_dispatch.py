@@ -1724,7 +1724,12 @@ def _compute_mpa_sigma(
             if mixed.any():
                 log.warning(
                     f"  WARNING Sigma omega-grid Z stencil straddles a coarse/near eta jump "
-                    f"for {int(np.count_nonzero(mixed))} state(s)")
+                    f"for {int(np.count_nonzero(mixed))} state(s)",
+                    extra=message(
+                        "sigma_z_stencil_eta_jump",
+                        found=("mixed-eta states", f"{int(np.count_nonzero(mixed))} state(s)"),
+                    ),
+                )
         else:
             omega_ev = np.asarray(request.frequencies_ry, dtype=np.float64) * RYD_TO_EV
             eta_ev, group = window_labels(omega_ev, patch, base_eta_ev)

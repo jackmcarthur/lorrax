@@ -297,19 +297,19 @@ def host_bytes_per_process(fraction: float = 0.9) -> float:
 
 
 def format_host_mem_line(label: str) -> str:
-    """Format a diagnostic rank-local host memory line (process VmRSS + node MemAvailable)."""
-    rss_gib = -1.0
+    """Format a diagnostic rank-local host memory line (process VmRSS + node MemAvailable, decimal GB)."""
+    rss_gb = -1.0
     try:
         with open("/proc/self/status", "r") as fh:
             for line in fh:
                 if line.startswith("VmRSS:"):
-                    rss_gib = float(line.split()[1]) / (1024.0 * 1024.0)
+                    rss_gb = float(line.split()[1]) * 1024.0 / 1e9
                     break
     except OSError:
-        rss_gib = -1.0
+        rss_gb = -1.0
     avail = get_host_memory_available_gb()
     return (
-        f"  [host mem] {label}: RSS {rss_gib:.1f} GiB, node MemAvailable "
+        f"  [host mem] {label}: RSS {rss_gb:.1f} GB, node MemAvailable "
         f"{'?' if avail is None else f'{avail:.1f}'} GB"
     )
 

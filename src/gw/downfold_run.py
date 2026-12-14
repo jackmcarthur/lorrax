@@ -1253,15 +1253,17 @@ def stage_bse_deck(
     }
 
     def _stage_deck_rank0() -> None:
-        cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        from gw.gw_config import _locate_input_blocks, _read_input_section
         with open(parent_abs, "r", encoding="utf-8") as fh:
-            cp.read_string(fh.read())
-
-        section = "cohsex" if cp.has_section("cohsex") else (cp.sections()[0] if cp.sections() else "cohsex")
-        if not cp.has_section(section):
-            cp.add_section(section)
-
-        items = dict(cp.items(section))
+            lines = fh.readlines()
+        start, end, kp_idx, kp_end = _locate_input_blocks(lines)
+        if start is not None:
+            sec_proxy, _ = _read_input_section(end, kp_end, kp_idx, lines, start, parent_abs)
+            section = sec_proxy.name
+            items = dict(sec_proxy.items())
+        else:
+            section = "cohsex"
+            items = {}
         resolved: dict[str, str] = {}
         for k, v in items.items():
             kl = k.lower()
@@ -3880,7 +3882,14 @@ def _isdf_fft_grid(src_restart):
     try:
         return tuple(int(v) for v in read_mf_header(zeta).fft_grid)
     except (OSError, KeyError, ValueError) as exc:
-        log.warning(f"  [downfold/zeta] could not read fft_grid from {zeta}: {exc}")
+        from common.log import message as _log_msg
+        log.warning(
+            f"  [downfold/zeta] could not read fft_grid from {zeta}: {exc}",
+            extra=_log_msg(
+                "downfold_zeta_fft_grid_unreadable",
+                found=(os.path.basename(zeta), str(exc)),
+            ),
+        )
         return None
 
 

@@ -1756,7 +1756,7 @@ def fit_head_hl_analytic(
             "plasmon relation omega_h^2 = omega_p^2 / (1 - eps_head^-1) is "
             "undefined for truncated 2D/0D cells (omega_p^2 ~ 1/L_z and "
             "1 - W(0)/v(0) depends on vacuum height).  Fix: use compute_mode = "
-            "gn_ppm, set head_omega_h_ry explicitly, or use real-axis GW."
+            "gn_ppm, set ppm_head_omega_h_ry explicitly, or use real-axis GW."
         )
     if not np.isfinite(omega_p_sq_ry) or float(omega_p_sq_ry) <= 0.0:
         raise ValueError(

@@ -1451,6 +1451,9 @@ def open_restart_bundle_v3_session(
             bare_lr_plan = (
                 BARE_LR_CHANNELS_GROUP, f_src, (nq_lr, nl_lr, int(n_rmu_logical)),
                 lr_q_frac, lr_bvec, lr_gvec, lr_sys_dim, lr_n_z, lr_vol,
+                bare_lr_channels.get("centroid_md5"),
+                bare_lr_channels.get("zeta_cutoff"),
+                bare_lr_channels.get("wfn_id"),
             )
 
     total_restart_bytes = 0
@@ -1571,11 +1574,11 @@ def open_restart_bundle_v3_session(
                     f"in {_time.time() - _t0:.1f} s (no data written)")
         if bare_lr_plan is not None:
             (lr_grp, _, lr_disk_shape, lr_q_frac, lr_bvec, lr_gvec,
-             lr_sys_dim, lr_n_z, lr_vol) = bare_lr_plan
+             lr_sys_dim, lr_n_z, lr_vol, lr_cent_md5, lr_zcut, lr_wfn_id) = bare_lr_plan
             io.write_attr(f"{lr_grp}/q_frac", lr_q_frac)
             io.write_attr(f"{lr_grp}/bvec", lr_bvec)
             io.write_attr(f"{lr_grp}/gvec", lr_gvec)
-            io.stamp_dataset_attrs(lr_grp, {
+            lr_attrs = {
                 "sys_dim": int(lr_sys_dim),
                 "n_z": int(lr_n_z),
                 "cell_volume": float(lr_vol),
@@ -1583,7 +1586,14 @@ def open_restart_bundle_v3_session(
                 "convention": (
                     "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega) (gw.lr_channels bare rows)"
                 ),
-            })
+            }
+            if lr_cent_md5:
+                lr_attrs["centroid_md5"] = str(lr_cent_md5)
+            if lr_zcut is not None:
+                lr_attrs["zeta_cutoff"] = float(lr_zcut)
+            if lr_wfn_id:
+                lr_attrs["wfn_id"] = str(lr_wfn_id)
+            io.stamp_dataset_attrs(lr_grp, lr_attrs)
             io.create_dataset(
                 f"{lr_grp}/F", shape=lr_disk_shape, dtype=np.complex128)
 
@@ -2673,7 +2683,7 @@ def _read_bare_lr_meta_from_open_h5(f) -> dict | None:
             f"GATE restart_w0_lr_bare_corrupt: {getattr(f, 'filename', '<h5>')}: "
             f"{BARE_LR_CHANNELS_GROUP} n_rmu_logical={n_rmu} != F.shape[-1]={f_shape[-1]}."
         )
-    return {
+    out = {
         "q_frac": np.ascontiguousarray(g["q_frac"][()], dtype=np.float64),
         "bvec": np.ascontiguousarray(g["bvec"][()], dtype=np.float64),
         "gvec": np.ascontiguousarray(g["gvec"][()], dtype=np.int32),
@@ -2684,6 +2694,17 @@ def _read_bare_lr_meta_from_open_h5(f) -> dict | None:
         "F_shape": f_shape,
         "F_dtype": np.dtype(g["F"].dtype),
     }
+    for _sk in ("centroid_md5", "wfn_id"):
+        if _sk in g.attrs:
+            _sv = g.attrs[_sk]
+            if isinstance(_sv, bytes):
+                _sv = _sv.decode("utf-8", "replace")
+            _sv_s = str(_sv).strip()
+            if _sv_s:
+                out[_sk] = _sv_s
+    if "zeta_cutoff" in g.attrs:
+        out["zeta_cutoff"] = float(g.attrs["zeta_cutoff"])
+    return out
 
 
 def _read_bare_lr_on_slab_io(io, bare_meta: dict, mesh_xy) -> dict:
@@ -2703,7 +2724,7 @@ def _read_bare_lr_on_slab_io(io, bare_meta: dict, mesh_xy) -> dict:
         partition_spec=P(None, None, ("x", "y")),
     )
     jax.block_until_ready(F_dev)
-    return {
+    out = {
         "F_spill": spill_to_host(F_dev),
         "q_frac": bare_meta["q_frac"],
         "bvec": bare_meta["bvec"],
@@ -2715,6 +2736,10 @@ def _read_bare_lr_on_slab_io(io, bare_meta: dict, mesh_xy) -> dict:
         "mesh_shape": (int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])),
         "device_ids": tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat),
     }
+    for _pk in ("centroid_md5", "wfn_id", "zeta_cutoff"):
+        if _pk in bare_meta and bare_meta[_pk] is not None:
+            out[_pk] = bare_meta[_pk]
+    return out
 
 
 def read_bare_lr_channels(filename, *, mesh):
@@ -7471,9 +7496,7 @@ def read_bgw_eqp(eqp_file: str):
 			if not header:
 				break
 			stripped = header.strip()
-			if not stripped:
-				break
-			if stripped.startswith("#"):
+			if not stripped or stripped.startswith("#"):
 				continue
 			parts = header.split()
 			if len(parts) < 4:
@@ -7482,15 +7505,43 @@ def read_bgw_eqp(eqp_file: str):
 			n_bands = int(parts[3])
 
 			e_dft_k, e_qp_k = [], []
-			for _ in range(n_bands):
+			expected_band: int | None = None
+			for row_i in range(n_bands):
 				row = f.readline()
+				if not row or len(row.rstrip("\r\n")) < 46:
+					raise ValueError(
+						f"GATE eqp_row_truncated: {os.path.basename(eqp_file)} ended or "
+						f"truncated at k-block {len(kpts)}, row {row_i + 1}/{n_bands}: {row!r}"
+					)
 				# (2i8, 2f15.9): ispin, iband (1-based ABSOLUTE), E_DFT, E_QP,
 				# read by COLUMN as BerkeleyGW does.  A value such as
 				# -1031.650469281 fills its 15 columns and fuses with the
 				# field before it; text past column 46 (the root file's Z*,
 				# Gamma*, status) is not a BGW field.
+				ispin = int(row[0:8])
+				iband = int(row[8:16])
+				if ispin != 1:
+					raise ValueError(
+						f"GATE eqp_ispin_unsupported: {os.path.basename(eqp_file)} has "
+						f"ispin={ispin} at k-block {len(kpts)}, band {iband}; "
+						"read_bgw_eqp supports single-spin (ispin=1) tables only"
+					)
 				if first_band is None:
-					first_band = int(row[8:16])
+					first_band = iband
+				if expected_band is None:
+					if iband != first_band:
+						raise ValueError(
+							f"GATE eqp_band_offset_mismatch: {os.path.basename(eqp_file)} "
+							f"k-block {len(kpts)} starts at band {iband}, expected {first_band}"
+						)
+					expected_band = iband
+				elif iband != expected_band:
+					raise ValueError(
+						f"GATE eqp_bands_noncontiguous: {os.path.basename(eqp_file)} "
+						f"k-block {len(kpts)} has band {iband}, expected contiguous band "
+						f"{expected_band}"
+					)
+				expected_band += 1
 				e_dft_k.append(float(row[16:31]))
 				e_qp_k.append(float(row[31:46]))
 			e_dft_blocks.append(e_dft_k)

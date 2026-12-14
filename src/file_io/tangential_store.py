@@ -3635,24 +3635,37 @@ def _retain_current_map_exports(targets, *, run_dir, label, identity, mesh_xy,
     return tuple(sorted(removed))
 
 
-def _export_is_current(path, *, identity, digest):
+def _export_is_current(path, *, identity, digest, kind="poles", recipe=None):
     """Whether an existing export was written from THIS model.
 
-    Metadata only, and bounded: both writers stamp the model identity into
-    the export's header, and the pole writer stamps the source model digest
-    into every construction receipt beside it.  An export that is not
-    committed, or carries another identity or digest, is not this model's
-    and the caller refuses it rather than deciding on its behalf.
+    Metadata only, and bounded: runs on rank 0 via :func:`rank0_read` so
+    every rank takes the exact same branch even under Lustre metadata latency.
+    For ``kind="poles"``, requires ``header.get("finalized")`` and a non-empty
+    set of construction receipts matching ``{digest}``.  For ``kind="w"``,
+    requires ``header.get("complete")`` and matching identity and recipe.
     """
-    try:
-        header = _read_header(path)
-    except (OSError, ValueError, KeyError):
-        return False
-    if _json(header.get("identity")) != _json(dict(identity)):
-        return False
-    stamped = {row.get("receipt", {}).get("source_model_digest")
-               for row in header.get("construction_receipts", ())}
-    return stamped <= {digest, None}
+    def _check():
+        try:
+            header = _read_header(path)
+        except (OSError, ValueError, KeyError):
+            return False
+        if _json(header.get("identity")) != _json(dict(identity)):
+            return False
+        if kind == "w":
+            if not bool(header.get("complete")):
+                return False
+            if recipe is not None and _json(header.get("recipe")) != _json(recipe):
+                return False
+            return True
+        if not bool(header.get("finalized")):
+            return False
+        stamped = {
+            row.get("receipt", {}).get("source_model_digest")
+            for row in header.get("construction_receipts", ())
+        }
+        return bool(stamped) and stamped == {digest}
+
+    return bool(rank0_read(path, stage=f"tangential_export_current.{kind}", read=_check))
 
 
 def export_tangential_outputs(handle, *, meta, config, mesh_xy, source_wfn,
@@ -3708,8 +3721,10 @@ def export_tangential_outputs(handle, *, meta, config, mesh_xy, source_wfn,
     for kind, path in targets.items():
         if not agreed_path_exists(path, mesh=mesh_xy):
             continue
-        if not _export_is_current(path, identity=handle["identity"],
-                                  digest=handle["digest"]):
+        if not _export_is_current(
+            path, identity=handle["identity"], digest=handle["digest"],
+            kind=kind, recipe=model.get("recipe"),
+        ):
             _refuse(f"export already exists: {path}; use a fresh output directory")
         del pending[kind]
         outputs[kind] = dict(path=str(path), status="retained", reason=(

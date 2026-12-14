@@ -469,6 +469,10 @@ def authenticate_dipole_h5(
         f"bispinor={'' if bispinor_raw is None else int(_attr_bool(bispinor_raw))};"
         f"hubbard={'' if hubbard_raw is None else int(_hubbard_is_active(hubbard_raw))}"
     )
+    dipole_sha256 = rank0_read_payload(
+        str(dipole_path), stage="dipole.authenticate.sha256",
+        read=lambda: file_content_sha256(dipole_path), mesh=mesh,
+    )
     return {
         "attrs": attrs,
         "shape": shape,
@@ -480,7 +484,7 @@ def authenticate_dipole_h5(
         "basis": _attr_str(attrs.get(DIPOLE_BASIS_ATTR, "dft")),
         "wfn_sha256": _attr_str(attrs.get("prov_wfn_sha256", "")),
         "operator_sig": op_sig,
-        "dipole_sha256": file_content_sha256(dipole_path),
+        "dipole_sha256": dipole_sha256,
     }
 
 

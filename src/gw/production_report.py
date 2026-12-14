@@ -1456,14 +1456,32 @@ def read_eqp_table(path, *, kpoints=None):
                 parts = line.split()
                 if not parts or parts[0].startswith("#"):
                     continue
+                raw = line.rstrip("\r\n")
+                body_row = None
+                if blocks and len(raw) >= 46:
+                    try:
+                        ispin = int(raw[0:8])
+                        iband = int(raw[8:16])
+                        edft = float(raw[16:31])
+                        eqp = float(raw[31:46])
+                        if ispin >= 1 and iband >= 1:
+                            body_row = (iband, edft, eqp)
+                    except ValueError:
+                        body_row = None
+                if body_row is not None:
+                    blocks[-1].append(body_row)
+                    continue
                 try:
-                    int(parts[0])
+                    ispin = int(parts[0])
                 except ValueError:                  # a k header: kx ky kz nb
                     ks.append([float(v) for v in parts[:3]])
                     blocks.append([])
                     continue
-                if blocks and len(parts) >= 4:      # spin band E_DFT E_QP
+                if blocks and ispin >= 1 and len(parts) >= 4:      # spin band E_DFT E_QP
                     blocks[-1].append((int(parts[1]), float(parts[2]), float(parts[3])))
+                elif len(parts) >= 4:               # integer k header like "0 0 0 4"
+                    ks.append([float(v) for v in parts[:3]])
+                    blocks.append([])
     except (OSError, ValueError):
         return None
     if not blocks or not blocks[0] or any(len(b) != len(blocks[0]) for b in blocks):

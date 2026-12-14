@@ -558,7 +558,7 @@ def _run_lr_program(name, program, *operands, admit: bool = True):
 
 
 def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
-          tensors_filename: str | None = None):
+          tensors_filename: str | None = None, wfn=None):
     """Read the channel rows and take Fχ, χFᴴ 1-q at a time before the Dyson solve.
 
     Returns the hand-off for :func:`finish`, or ``None`` when this run has no
@@ -638,6 +638,18 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
     mc_avg = bool(getattr(config.head, "mc_average_vcoul_body", False))
     _bvec_exp = getattr(meta, "bvec", None)
     _vol_exp = getattr(meta, "cell_volume", None)
+    if (_bvec_exp is None or _vol_exp is None) and wfn is not None:
+        try:
+            from ffi import _services
+            _services.ensure_on_path()
+            from vcoul import CoulombGeometry
+            _cg = CoulombGeometry.from_wfn(wfn)
+            if _bvec_exp is None:
+                _bvec_exp = _cg.bvec
+            if _vol_exp is None:
+                _vol_exp = _cg.cell_volume
+        except Exception:
+            pass
     _nz_exp = (
         slab_shells(np.asarray(_bvec_exp, dtype=np.float64))
         if (sys_dim == 2 and _bvec_exp is not None)
@@ -648,6 +660,15 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
         from file_io.wfn_basis import centroid_table_md5 as _lr_cent_md5
         _cent_md5_exp = _lr_cent_md5(centroid_indices, meta.mu_basis.lattice, meta.fft_grid)
     _zcut_exp = getattr(getattr(config, "head", None), "zeta_cutoff", None)
+    if _zcut_exp is None and wfn is not None and getattr(wfn, "ecutwfc", None) is not None:
+        _zcut_exp = float(wfn.ecutwfc)
+    _wfn_id_exp = getattr(meta, "wfn_id", None)
+    if not _wfn_id_exp and wfn is not None:
+        try:
+            from common.parallel_transport import wfn_fingerprint as _lr_wfn_fp
+            _wfn_id_exp = str(_lr_wfn_fp(wfn))
+        except Exception:
+            _wfn_id_exp = None
     if _bare_lr_matches(
         bare, q_frac=q_frac, sys_dim=sys_dim, mesh_xy=mesh_xy,
         n_rmu_expected=n_rmu_meta,
@@ -656,6 +677,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
         centroid_md5_expected=_cent_md5_exp,
         n_z_expected=_nz_exp,
         zeta_cutoff_expected=_zcut_exp,
+        wfn_id_expected=_wfn_id_exp,
     ):
         F, ch, n_z, head_kernel, n_rmu = restore_channel_rows_from_bare(
             bare, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,

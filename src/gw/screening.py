@@ -1146,9 +1146,15 @@ def vacate_psi_faces_for_class2(
                     collectives.release_host_spill(nmu_spill)
                     nmu_spill = None
                 if active_exc is not None:
+                    from common.log import message as _log_msg
                     log.warning(
                         f"  [vacate_F] suppressed secondary {type(restore_exc).__name__} "
-                        f"during restore while unwinding {type(active_exc).__name__}: {restore_exc}"
+                        f"during restore while unwinding {type(active_exc).__name__}: {restore_exc}",
+                        extra=_log_msg(
+                            "vacate_f_restore_suppressed",
+                            found=("secondary restore error", f"{type(restore_exc).__name__}: {restore_exc}"),
+                            lines=(f"suppressed while unwinding {type(active_exc).__name__}",),
+                        ),
                     )
                 else:
                     raise
@@ -1224,6 +1230,7 @@ def compute_static_w(
     ordered_orientations: bool = False,
     occupation_state=None,
     tensors_filename: str | None = None,
+    wfn=None,
 ):
     """W = (1 − Vχ₀)⁻¹V, solved and KEPT on the IBZ wedge when legal.
 
@@ -1498,7 +1505,8 @@ def compute_static_w(
                             lr = lr_channels.begin(
                                 chi0_q_solve, config=config, meta=meta, sym=sym,
                                 centroid_indices=centroid_indices, wedge=wedge,
-                                mesh_xy=mesh_xy, tensors_filename=tensors_filename)
+                                mesh_xy=mesh_xy, tensors_filename=tensors_filename,
+                                wfn=wfn)
                     with timing.section(
                             "W.exec", announce=True,
                             label=f"{_w} Dyson solve ({nq_solve} q, mu={_mu}, "
@@ -1654,6 +1662,7 @@ def compute_screening(
     iteration_head_response=None,
     occupation_state=None,
     tensors_filename: str | None = None,
+    wfn=None,
 ) -> dict[str, jax.Array]:
     """Evaluate W at each requested frequency.
 
@@ -1779,7 +1788,8 @@ def compute_screening(
                 fermi_surface_swap=static_fermi_surface_swap(
                     iteration_head_response, wfns, occupation_state,
                     meta=meta, mesh=mesh_xy),
-                tensors_filename=tensors_filename)
+                tensors_filename=tensors_filename,
+                wfn=wfn)
             with timing.section("W.gate"):
                 # On the wedge: the reciprocity half reads each wedge row's
                 # -q partner from the unfold tables, not the full zone.
@@ -2521,6 +2531,7 @@ def _compute_static_w_host_staged(
     chi0_disk_spill=None,
     _force_posix_io: bool | None = None,
     print_fn: Callable = print,
+    wfn=None,
 ):
     """Host-staged static role: ``chi0(0)`` -> ``chi0_host`` -> ``lr_channels`` -> 1-q Dyson -> ``W0_host``."""
     from common import sanity
@@ -2679,7 +2690,8 @@ def _compute_static_w_host_staged(
                     lr = lr_channels.begin(
                         chi0_host, config=config, meta=meta, sym=sym,
                         centroid_indices=centroid_indices, wedge=wedge,
-                        mesh_xy=mesh_xy, tensors_filename=_lr_restart_path)
+                        mesh_xy=mesh_xy, tensors_filename=_lr_restart_path,
+                        wfn=wfn)
 
                 batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
                 cov_deferred: list = []
@@ -3288,6 +3300,7 @@ def compute_screening_host_staged(
     occupation_state=None,
     _coarsen_extreme_tails: bool | None = None,
     _force_posix_io: bool | None = None,
+    wfn=None,
 ) -> dict:
     """Automatic host-staged screening + 1-q Dyson + fused 1-q GN/HL-PPM fit.
 
@@ -3520,6 +3533,7 @@ def compute_screening_host_staged(
                     chi0_disk_spill=chi0_disk_spill,
                     _force_posix_io=_force_posix_io,
                     print_fn=print_fn,
+                    wfn=wfn,
                 )
                 W_by_role["static"] = W0_op_host
                 if W0_gamma is not None:
@@ -4809,6 +4823,7 @@ def compute_screening_model(
             iteration_head_response=iteration_head_response,
             occupation_state=occupation_state,
             _coarsen_extreme_tails=_coarsen_extreme_tails,
+            wfn=wfn,
         )
     return compute_screening(
         wfns, V_q, requests, quad=quad, e_ref=e_ref, sym=sym,
@@ -4816,7 +4831,8 @@ def compute_screening_model(
         mesh_xy=mesh_xy, print_fn=print_fn, head_channel=head_channel,
         iteration_head_response=iteration_head_response,
         occupation_state=occupation_state,
-        tensors_filename=tensors_filename)
+        tensors_filename=tensors_filename,
+        wfn=wfn)
 
 
 @lru_cache(maxsize=8)

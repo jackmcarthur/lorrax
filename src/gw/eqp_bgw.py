@@ -146,6 +146,15 @@ def write_bgw_eqp(
 	kpts = np.asarray(kpoints_irr_frac, dtype=np.float64)
 	e_dft = np.asarray(e_dft_ev, dtype=np.float64)
 	e_qp = np.asarray(e_qp_ev, dtype=np.float64)
+	nspin = int(nspin)
+	if e_dft.ndim != 2:
+		raise ValueError(f"e_dft must be 2D (nk, nb); got shape {e_dft.shape}")
+	if nspin != 1:
+		raise ValueError(
+			f"GATE eqp_nspin_2d_refused: write_bgw_eqp received nspin={nspin} with "
+			f"2D eigenvalue array shape {e_dft.shape}; refusing to duplicate spin-1 "
+			"energies across spin channels."
+		)
 	nk, nb = e_dft.shape
 	if kpts.shape != (nk, 3):
 		raise ValueError(f"kpoints shape {kpts.shape} does not match e_dft {(nk, 3)}")
@@ -177,6 +186,16 @@ def write_bgw_eqp(
 		detail="%15.9f renders a NaN as the token 'nan', so the file would "
 		       "look complete while its numbers were not.")
 
+	if e_dft.size:
+		for _col_name, _col_arr in (("E_DFT", e_dft), ("E_QP", e_qp)):
+			for _ext in (float(np.min(_col_arr)), float(np.max(_col_arr))):
+				if np.isfinite(_ext) and len(f"{_ext:15.9f}") > 15:
+					raise ValueError(
+						f"GATE eqp_width_overflow: {os.path.basename(path)} {_col_name} "
+						f"contains {_ext:.9f} eV, which exceeds BGW fixed 15-char "
+						"f15.9 column width (allowed range (-1e4, 1e5) eV)."
+					)
+
 	abs_path = os.path.abspath(path)
 	if os.path.dirname(abs_path):
 		os.makedirs(os.path.dirname(abs_path), exist_ok=True)
@@ -192,9 +211,15 @@ def write_bgw_eqp(
 					# Fortran (2i8, 2f15.9) — BGW format consumes only 4 args
 					# even though the spec advertises 3f15.9; sigma_main.f90 passes
 					# (ispin, iband, E_DFT, E_QP).
-					fh.write(
-						f"{ispin:8d}{iband:8d}"
-						f"{float(e_dft[ik, ib]):15.9f}{float(e_qp[ik, ib]):15.9f}\n")
+					s_dft = f"{float(e_dft[ik, ib]):15.9f}"
+					s_qp = f"{float(e_qp[ik, ib]):15.9f}"
+					if len(s_dft) > 15 or len(s_qp) > 15:
+						raise ValueError(
+							f"GATE eqp_width_overflow: {os.path.basename(path)} row "
+							f"(ik={ik}, iband={iband}) formatted ({s_dft!r}, {s_qp!r}) "
+							"exceeds BGW fixed 15-char f15.9 column width."
+						)
+					fh.write(f"{ispin:8d}{iband:8d}{s_dft}{s_qp}\n")
 		fh.write(provenance_header())
 		for comment in comments:
 			line = str(comment)
@@ -211,12 +236,16 @@ def write_bgw_eqp(
 
 def _eqp_body_fields(line: str):
 	"""``(E_DFT, E_QP)`` text of a ``(2i8, 2f15.9)`` row, or None."""
-	head = line[:16]
-	if len(line.rstrip("\n")) < 46 or not (
+	raw = line.rstrip("\r\n")
+	head = raw[:16]
+	if len(raw) < 46 or not (
 			head[:8].strip().lstrip("-").isdigit()
 			and head[8:16].strip().isdigit()):
 		return None
-	return [line[16:31], line[31:46]]
+	tail = raw[46:]
+	if tail and not tail[0].isspace():
+		return None
+	return [raw[16:31], raw[31:46]]
 
 
 def verify_eqp_file(
@@ -634,6 +663,7 @@ def assemble_eqp(
 	# ω-relative eV of the SAME energies; both or neither.
 	e_eval_ev: np.ndarray | None = None,                   # (nk, nb)
 	e_eval_rel_ev: np.ndarray | None = None,               # (nk, nb)
+	on_shell_eval_rel_ev: np.ndarray | None = None,        # (nk, nb)
 	# The on-shell operand (dynamic modes): Sigma_c(E_DFT), Sigma_c(E_eval)
 	# and the exact dSigma_c/domega at E_eval.  Exclusive with the above.
 	sigma_c_on_shell: np.ndarray | None = None,           # (4, nk, nb)
@@ -731,6 +761,20 @@ def assemble_eqp(
 				"producer; a C(omega) curve or a second C(E_DFT) would duplicate it.")
 		sigma_c_at_dft = np.asarray(sigma_c_on_shell[ON_SHELL_AT_DFT], dtype=np.complex128)
 		z_factor = on_shell_z_factor(sigma_c_on_shell, print_fn=print_fn)
+		if on_shell_eval_rel_ev is not None and e_eval_rel_ev is not None:
+			_exp_eval = np.asarray(on_shell_eval_rel_ev, dtype=np.float64)
+			_got_eval = np.asarray(e_eval_rel_ev, dtype=np.float64)
+			_eval_gap = (
+				float(np.max(np.abs(_got_eval - _exp_eval)))
+				if _exp_eval.shape == _got_eval.shape else np.inf
+			)
+			if not _eval_gap <= _E_DFT_RECEIPT_MATCH_EV:
+				raise ValueError(
+					"GATE eqp_on_shell_eval_energies_mismatch: supplied eval energies "
+					f"differ from on-shell Sigma_c evaluation energies by {_eval_gap:.3e} eV "
+					f"(limit {_E_DFT_RECEIPT_MATCH_EV:.0e} eV); on-shell Sigma_c cannot be "
+					"re-linearized at arbitrary energies."
+				)
 		if e_eval_rel_ev is not None and e_dft_rel_ev is not None and not np.array_equal(
 				np.asarray(e_eval_rel_ev, dtype=np.float64),
 				np.asarray(e_dft_rel_ev, dtype=np.float64)):
@@ -1122,6 +1166,25 @@ def make_eqp_bgw(
 				f"have shape {e_eval_ev.shape}, but the sigma window on the "
 				f"IBZ is {e_dft_ev.shape}")
 		e_eval_rel_ev = e_eval_ev - efermi_ev
+		if _receipt.get("sigma_c_on_shell") is not None:
+			_ref_eval = (
+				np.asarray(_eval_rel_window, dtype=np.float64)
+				if _eval_rel_window is not None else np.asarray(e_dft_rel_ev, dtype=np.float64)
+			)
+			_eval_gap = (
+				float(np.max(np.abs(e_eval_rel_ev - _ref_eval)))
+				if _ref_eval.shape == e_eval_rel_ev.shape else np.inf
+			)
+			if not _eval_gap <= _E_DFT_RECEIPT_MATCH_EV:
+				raise ValueError(
+					"GATE eqp_on_shell_eval_energies_mismatch: --eval-energies "
+					f"({os.path.basename(eval_energies_path)}) differs from on-shell "
+					f"{os.path.basename(sigma_mnk_path)}'s stamped evaluation energies "
+					f"by {_eval_gap:.3e} eV (limit {_E_DFT_RECEIPT_MATCH_EV:.0e} eV). "
+					"An on-shell sigma_mnk.h5 stores Sigma_c and dSigma_c/domega only "
+					"at its stamped evaluation energies and cannot be re-linearized at "
+					"arbitrary --eval-energies."
+				)
 		log.info(f"  eqp1 linearized at {os.path.basename(eval_energies_path)} "
 		      f"(max |E_eval − E_DFT| = "
 		      f"{float(np.max(np.abs(e_eval_ev - e_dft_ev))):.4f} eV)")
@@ -1242,6 +1305,9 @@ def make_eqp_bgw(
 		e_dft_rel_ev=e_dft_rel_ev,
 		e_eval_ev=e_eval_ev,
 		e_eval_rel_ev=e_eval_rel_ev,
+		on_shell_eval_rel_ev=(
+			_eval_rel_window if _on_shell_rows is not None else None
+		),
 		dE_ev=finite_difference_spacing_ev,
 		nspin=1,
 		hartree_scalar_diag_ev=receipt_hartree_scalar,
