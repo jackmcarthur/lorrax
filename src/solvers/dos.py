@@ -197,6 +197,7 @@ def dos_weighted_windows(
     E_cross: float,
     E_max: float,
     *,
+    E_fermi: float = 0.0,
     galerkin_order: int = 1,
     tau: float | None = None,
     n_windows_target: int | None = None,
@@ -262,10 +263,7 @@ def dos_weighted_windows(
                     continue
                 n_eff = np.interp(trial, E_s, cdf) - np.interp(e_lo, E_s, cdf)
                 delta = trial - e_lo
-                eps_bar = 0.5 * (trial + e_lo) - E_cross + E_cross  # center from E_F=0 proxy
-                # Use center of window as ε̄ (distance from Fermi level)
-                # For conduction: ε̄ ≈ (e_lo + trial) / 2 measured from E_F
-                # We use E_cross as proxy for E_F offset since E_cross = E_F + ε_cross
+                eps_bar = 0.5 * (trial + e_lo) - float(E_fermi)
                 sigma_approx = delta / np.sqrt(12.0)
                 metric = n_eff * sigma_approx ** (2 * k) / max(eps_bar, 1e-30) ** (2 * k + 1)
                 if metric >= tau_val:
@@ -348,14 +346,37 @@ def geometric_windows(
     E_cross: float,
     E_max: float,
     F: float = 0.10,
+    E_fermi: float = 0.0,
 ) -> np.ndarray:
-    """Geometric window partition: ε_j = (1+F)^j · ε_cross.
+    """Geometric window partition relative to ``E_fermi``:
+    ``E_j = E_fermi + (1 + F)^j * (E_cross - E_fermi)``.
 
     Simple heuristic from Altman et al. — assumes free-electron DOS.
     Prefer dos_weighted_windows when the actual KPM DOS is available.
     """
+    E_cross = float(E_cross)
+    E_max = float(E_max)
+    F = float(F)
+    E_fermi = float(E_fermi)
+    if not (np.isfinite(F) and F > 0.0):
+        raise ValueError(f"geometric_windows requires finite F > 0, got F={F!r}")
+    if not (np.isfinite(E_cross) and np.isfinite(E_fermi) and E_cross > E_fermi):
+        raise ValueError(
+            f"geometric_windows requires E_cross > E_fermi "
+            f"(got E_cross={E_cross!r}, E_fermi={E_fermi!r})"
+        )
+    if not np.isfinite(E_max):
+        raise ValueError(f"geometric_windows requires finite E_max, got E_max={E_max!r}")
+    if E_max <= E_cross:
+        return np.array([E_cross, E_max], dtype=float)
     boundaries = [E_cross]
     while boundaries[-1] < E_max:
-        boundaries.append(boundaries[-1] * (1.0 + F))
+        next_b = E_fermi + (boundaries[-1] - E_fermi) * (1.0 + F)
+        if not (next_b > boundaries[-1]):
+            raise ValueError(
+                f"geometric_windows stalled at {boundaries[-1]!r} "
+                f"(E_fermi={E_fermi!r}, F={F!r})"
+            )
+        boundaries.append(next_b)
     boundaries[-1] = E_max
-    return np.array(boundaries)
+    return np.array(boundaries, dtype=float)

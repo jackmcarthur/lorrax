@@ -391,9 +391,14 @@ def sample_window_psi(wfn_file: str, centroid_indices, bands, mesh_xy: Mesh, *,
         psi_G = wfn.load(bands=(b_lo, b_hi), k="ibz", sharding=band_sphere_spec())
         g_index = wfn.box_index_dev(k="ibz", mesh=mesh_xy)
         r_mu = np.asarray(centroid_indices, dtype=np.int32)
+        from common.collectives import device_put_process_local
+        k_dev = (
+            device_put_process_local(np.ascontiguousarray(k_file), NamedSharding(mesh_xy, P()))
+            if mesh_xy is not None else jnp.asarray(k_file)
+        )
         psi_b = gflat_to_rmu(psi_G, g_index, r_mu, mesh=mesh_xy,
                              fft_grid=tuple(int(s) for s in wfn.fft_grid),
-                             kvecs_frac=jnp.asarray(k_file), norm="ortho")
+                             kvecs_frac=k_dev, norm="ortho")
         nb, n_rmu = b_hi - b_lo, int(r_mu.shape[0])
         order = np.argsort(rows)                 # file row of each flat grid row
         out = NamedSharding(mesh_xy, P(None, None, None, "x"))
@@ -402,7 +407,12 @@ def sample_window_psi(wfn_file: str, centroid_indices, bands, mesh_xy: Mesh, *,
         def _finish(a, order_):
             a = jnp.take(a[:, :nb], order_, axis=0)
             return jnp.pad(a, ((0, 0), (0, 0), (0, 0), (0, n_rmu_pad - n_rmu)))
-        psi = _finish(psi_b, jnp.asarray(order, dtype=jnp.int32))
+        order_dev = (
+            device_put_process_local(np.ascontiguousarray(order, dtype=np.int32),
+                                     NamedSharding(mesh_xy, P()))
+            if mesh_xy is not None else jnp.asarray(order, dtype=np.int32)
+        )
+        psi = _finish(psi_b, order_dev)
         return psi, k_file[order], rows
     finally:
         wfn.close()
@@ -468,7 +478,8 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
                   degeneracy_mode: str | None = None, eqp_file: str | None = None,
                   velocity_file: str | None = None, velocity_full_window: bool = False,
                   velocity_position_fix: bool = False,
-                  keep_window: bool = False) -> dict:
+                  keep_window: bool = False,
+                  keep_exchange_crosscheck: bool = False) -> dict:
     """The model bundle from a GW restart: W from the BSE loader, ψ from TDGW's WFN.
 
     W(q) (with its q = 0 head) comes from the BSE restart loader
@@ -612,9 +623,15 @@ def load_td_model(input_file: str, mesh_xy: Mesh, *, bands, wfn_file: str | None
     model = assemble_td_model(psi, data["W_R"], zeta_G, v_G, mesh_xy=mesh_xy, kgrid=kgrid,
                               k_frac=k_frac, band_lo=b_lo, n_bands=b_hi - b_lo,
                               n_rmu=n_rmu, receipts=receipts)
-    model["V_q0_stored"] = read_interaction_gamma(restart_file, "bare", mesh_xy)
-    model["V_q0_bse"] = data["V_q0"]
-    model["g0_X"] = data["g0_X"]
+    if keep_exchange_crosscheck:
+        model["V_q0_stored"] = read_interaction_gamma(restart_file, "bare", mesh_xy)
+        model["V_q0_bse"] = data["V_q0"]
+        model["g0_X"] = data["g0_X"]
+    else:
+        for _unused_k in ("V_q0", "g0_X", "g0_Y"):
+            _arr = data.pop(_unused_k, None)
+            if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                _arr.delete()
     for name, path in (("eqp_file", eqp_file), ("velocity_file", velocity_file)):
         if path is not None:
             receipts[name] = os.path.abspath(path)

@@ -148,29 +148,45 @@ def prepare_projected_source(source, mesh, *, rank=8):
     kmq = np.stack([inverse_flat[np.ravel_multi_index(tuple(((ijk - q) % kgrid).T), kgrid)]
                     for q in qijk])
 
-    _vertex_cache: dict[int, tuple] = {}
-
     def vertices(iq):
         iq_i = int(iq)
-        cached = _vertex_cache.get(iq_i)
-        if cached is not None:
-            return cached
         representative = min(iq_i, int(q_negative[iq_i]))
-        f, stats = factor_fn(V, omega, jnp.asarray(representative, jnp.int32),
-            jnp.asarray(q_negative[representative], jnp.int32), jnp.asarray(iq_i != representative))
-        stats = np.asarray(gather_to_host(stats))
-        if not np.isfinite(stats).all() or stats[0] < -1e-10:
+        rep_iq = (
+            device_put_process_local(np.asarray(representative, dtype=np.int32), rep)
+            if mesh is not None else jnp.asarray(representative, jnp.int32)
+        )
+        rep_neg = (
+            device_put_process_local(
+                np.asarray(q_negative[representative], dtype=np.int32), rep)
+            if mesh is not None else jnp.asarray(q_negative[representative], jnp.int32)
+        )
+        do_conj = (
+            device_put_process_local(
+                np.asarray(iq_i != representative, dtype=np.bool_), rep)
+            if mesh is not None else jnp.asarray(iq_i != representative)
+        )
+        f, stats = factor_fn(V, omega, rep_iq, rep_neg, do_conj)
+        stats_h = np.asarray(gather_to_host(stats))
+        if not np.isfinite(stats_h).all() or stats_h[0] < -1e-10:
+            for _a in (f, stats, rep_iq, rep_neg, do_conj):
+                if isinstance(_a, jax.Array) and not _a.is_deleted():
+                    _a.delete()
             raise ValueError("GATE td_snapshot_coulomb_psd: sketch has nonfinite/negative metric")
-        if stats[3] > 1e-10:
+        if stats_h[3] > 1e-10:
+            for _a in (f, stats, rep_iq, rep_neg, do_conj):
+                if isinstance(_a, jax.Array) and not _a.is_deleted():
+                    _a.delete()
             raise ValueError(f"GATE td_snapshot_coulomb_reciprocity: q/-q projected bare "
-                             f"interaction mismatch {stats[3]:.3g}")
-        partner = device_put_process_local(kmq[iq_i], rep)
-        T = np.asarray(gather_to_host(project_fn(psi, f, partner)))
-        out = (T, dict(q=iq_i, requested_rank=rank, effective_rank=int(stats[1]),
-                       omitted_coulomb_trace_fraction=float(stats[2]),
-                       coulomb_pairing_error=float(stats[3])))
-        _vertex_cache[iq_i] = out
-        return out
+                             f"interaction mismatch {stats_h[3]:.3g}")
+        partner = device_put_process_local(np.ascontiguousarray(kmq[iq_i]), rep)
+        t_dev = project_fn(psi, f, partner)
+        T = np.asarray(gather_to_host(t_dev))
+        for _a in (t_dev, f, stats, partner, rep_iq, rep_neg, do_conj):
+            if isinstance(_a, jax.Array) and not _a.is_deleted():
+                _a.delete()
+        return (T, dict(q=iq_i, requested_rank=rank, effective_rank=int(stats_h[1]),
+                        omitted_coulomb_trace_fraction=float(stats_h[2]),
+                        coulomb_pairing_error=float(stats_h[3])))
 
     nspin = int(getattr(meta, "nspin", 1))
     nspinor_file = int(getattr(meta, "nspinor_wfnfile", psi.shape[2]))
@@ -225,7 +241,8 @@ def authenticate_orbital_gauge(prepared, model, active):
         b = reference_psi[:, :na, :, :nmu]
         return jnp.linalg.norm(a - b) / jnp.maximum(jnp.linalg.norm(b), 1e-300)
 
-    error = float(jax.jit(gauge_error)(prepared["psi"], model_psi))
+    from common.collectives import gather_to_host
+    error = float(gather_to_host(jax.jit(gauge_error)(prepared["psi"], model_psi)))
     if not np.isfinite(error) or error > 1e-10:
         raise ValueError(f"GATE td_snapshot_orbital_gauge: relative source/model orbital "
                          f"difference {error:.3g}; identical sampled orbital gauge required")
@@ -355,13 +372,14 @@ def make_snapshot_evaluator(prepared, options):
     sample_projected = SS.make_projected_sampler(mesh, band_block=int(options.get("band_block", 32)))
     n_chi, n_sigma = prepared["nb_chi"], prepared["nb_sigma"]
     nk_pad = ((nk + mesh.size - 1) // mesh.size) * mesh.size
-    replicated = lambda value: device_put_process_local(np.asarray(value), rep)
+    def _contig(value):
+        arr = np.asarray(value)
+        return arr if arr.ndim == 0 else np.ascontiguousarray(arr)
+
+    replicated = lambda value: device_put_process_local(_contig(value), rep)
     gamma_dev = replicated(gamma)
     spin_weight_dev = replicated(prepared["spin_weight"])
     partner_devs = [replicated(prepared["kmq"][iq]) for iq in range(nk)]
-    # Cache time-independent bare Coulomb vertices T_base[iq] once at evaluator
-    # setup so repeated Anderson iterates and refreshes never re-factor/project.
-    t_base_cache = {iq: prepared["vertices"](iq) for iq in range(nk)}
 
     def evaluate(basis, *, equilibrium=False, fit_bases=None):
         U, external, rho_a = (np.asarray(basis[k]) for k in ("U", "e", "rho"))
@@ -378,120 +396,133 @@ def make_snapshot_evaluator(prepared, options):
                   for key in ("gamma", "injection", "m_h", "static")}
         receipts = []
         current_screens = {}
-        for iq in range(nk):
-            tq = time.perf_counter()
-            T_base, projection = t_base_cache[iq]
-            partner = prepared["kmq"][iq]
-            T = rotate_pair_vertices(T_base, U, partner, active)
-            t_project = time.perf_counter()
-            if (equilibrium or mode == "joint") and options.get("statistics") == "lossless_bath":
-                negative = int(prepared["q_negative"][iq])
-                screen = SS.lossless_bath_snapshot(T[:, :n_chi, :n_chi],
-                    energy[:, :n_chi], density[:, :n_chi, :n_chi], partner,
-                    fit_sites, check_sites, spin_weight=prepared["spin_weight"],
-                    max_order=int(options.get("max_order", 48)),
-                    fit_tolerance=float(options.get("fit_tolerance", 0.02)),
-                    max_pencil_bytes=int(options.get("max_pencil_bytes", 128 * 1024 ** 2)),
-                    representative=current_screens.get(negative) if negative < iq else None,
-                    self_negative=negative == iq)
-                current_screens[iq] = screen
-            elif equilibrium or mode == "joint":
-                Tdev = device_put_process_local(np.pad(T[:, :n_chi, :n_chi],
-                    ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0))), vertex_sh)
-                partner_dev = partner_devs[iq]
-                def sampler(sites):
-                    return np.asarray(gather_to_host(sample_projected(
-                        Tdev, energy_dev, density_dev, partner_dev, replicated(sites),
-                        gamma_dev, spin_weight_dev)))
-                negative = int(prepared["q_negative"][iq])
-                if options.get("statistics") == "retarded_reference":
-                    screen = SS.retarded_reference_snapshot(sampler, fit_sites, check_sites,
+        try:
+            for iq in range(nk):
+                tq = time.perf_counter()
+                T_base, projection = prepared["vertices"](iq)
+                partner = prepared["kmq"][iq]
+                T = rotate_pair_vertices(T_base, U, partner, active)
+                T_base = None
+                t_project = time.perf_counter()
+                if (equilibrium or mode == "joint") and options.get("statistics") == "lossless_bath":
+                    negative = int(prepared["q_negative"][iq])
+                    screen = SS.lossless_bath_snapshot(T[:, :n_chi, :n_chi],
+                        energy[:, :n_chi], density[:, :n_chi, :n_chi], partner,
+                        fit_sites, check_sites, spin_weight=prepared["spin_weight"],
                         max_order=int(options.get("max_order", 48)),
                         fit_tolerance=float(options.get("fit_tolerance", 0.02)),
                         max_pencil_bytes=int(options.get("max_pencil_bytes", 128 * 1024 ** 2)),
                         representative=current_screens.get(negative) if negative < iq else None,
-                        self_negative=negative == iq, collision_eta=eta,
-                        fit_basis=(fit_bases.setdefault(iq, {}) if fit_bases is not None
-                                   and negative >= iq else None))
-                elif negative < iq:
-                    screen = SS.screen_snapshot_partner(current_screens[negative], sampler, check_sites)
-                else:
-                    screen = SS.screen_snapshot(sampler, fit_sites, check_sites,
-                        max_order=int(options.get("max_order", 48)),
-                        fit_tolerance=float(options.get("fit_tolerance", 1e-3)),
-                        max_projection_order=int(options.get("max_projection_order", 400)),
-                        max_pencil_bytes=int(options.get("max_pencil_bytes", 128 * 1024 ** 2)),
-                        real_fit_sites=fit_sites.real if options.get("real_axis_fit", False) else None,
                         self_negative=negative == iq)
-                current_screens[iq] = screen
-            else:
+                    current_screens[iq] = screen
+                elif equilibrium or mode == "joint":
+                    Tdev = device_put_process_local(
+                        np.ascontiguousarray(np.pad(T[:, :n_chi, :n_chi],
+                            ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0)))), vertex_sh)
+                    try:
+                        partner_dev = partner_devs[iq]
+                        def sampler(sites):
+                            return np.asarray(gather_to_host(sample_projected(
+                                Tdev, energy_dev, density_dev, partner_dev, replicated(sites),
+                                gamma_dev, spin_weight_dev)))
+                        negative = int(prepared["q_negative"][iq])
+                        if options.get("statistics") == "retarded_reference":
+                            screen = SS.retarded_reference_snapshot(sampler, fit_sites, check_sites,
+                                max_order=int(options.get("max_order", 48)),
+                                fit_tolerance=float(options.get("fit_tolerance", 0.02)),
+                                max_pencil_bytes=int(options.get("max_pencil_bytes", 128 * 1024 ** 2)),
+                                representative=current_screens.get(negative) if negative < iq else None,
+                                self_negative=negative == iq, collision_eta=eta,
+                                fit_basis=(fit_bases.setdefault(iq, {}) if fit_bases is not None
+                                           and negative >= iq else None))
+                        elif negative < iq:
+                            screen = SS.screen_snapshot_partner(current_screens[negative], sampler, check_sites)
+                        else:
+                            screen = SS.screen_snapshot(sampler, fit_sites, check_sites,
+                                max_order=int(options.get("max_order", 48)),
+                                fit_tolerance=float(options.get("fit_tolerance", 1e-3)),
+                                max_projection_order=int(options.get("max_projection_order", 400)),
+                                max_pencil_bytes=int(options.get("max_pencil_bytes", 128 * 1024 ** 2)),
+                                real_fit_sites=fit_sites.real if options.get("real_axis_fit", False) else None,
+                                self_negative=negative == iq)
+                        current_screens[iq] = screen
+                    finally:
+                        if isinstance(Tdev, jax.Array) and not Tdev.is_deleted():
+                            Tdev.delete()
+                        Tdev = None
+                else:
+                    if iq not in cache:
+                        raise ValueError("GATE td_snapshot_equilibrium: evaluate equilibrium before frozen W")
+                    screen = cache[iq][0]
+                if equilibrium:
+                    cache[iq] = (screen, kr.evaluate(screen["correlation"], 0.0))
                 if iq not in cache:
-                    raise ValueError("GATE td_snapshot_equilibrium: evaluate equilibrium before frozen W")
-                screen = cache[iq][0]
-            if equilibrium:
-                cache[iq] = (screen, kr.evaluate(screen["correlation"], 0.0))
-            if iq not in cache:
-                raise ValueError("GATE td_snapshot_equilibrium: static Wc0 baseline missing")
-            t_screen = time.perf_counter()
-            rows = q_sigma_operators(T[:, active, :n_sigma].conj(),
-                energy[partner, :n_sigma], density[partner, :n_sigma, :n_sigma],
-                external, dict(retarded=screen["correlation"], lesser=screen["lesser"]),
-                eta=eta, active=active, static_wc0=cache[iq][1])
-            for key in totals:
-                totals[key] += rows[key] / nk
-            receipt = screen["receipt"]
-            receipts.append(dict(projection,
-                fit_order=int(receipt["fit_order"]),
-                bubble_check_error=float(receipt["bubble_check_error"]),
-                screening_check_error=float(receipt["screening_check_error"]),
-                noise_check_error=float(receipt["noise_check_error"]),
-                derived_by_crossing=bool(receipt.get("derived_by_crossing", False)),
-                crossing_noise_error=(float(receipt["noise_check_error"])
-                                      if receipt.get("derived_by_crossing", False) else 0.0),
-                self_negative_crossing=bool(receipt.get("self_negative_crossing", False)),
-                fit_method=receipt.get("fit_method"),
-                training_refit_error=receipt.get("training_refit_error"),
-                fit_pencil_shape=receipt.get("fit_pencil_shape"),
-                fit_pencil_bytes=receipt.get("fit_pencil_bytes"),
-                screening_density_approximation=receipt.get("screening_density_approximation"),
-                discarded_screening_coherence_norm=receipt.get("discarded_screening_coherence_norm"),
-                noise_approximation=receipt.get("noise_approximation"),
-                noise_check_kind=receipt.get("noise_check_kind"),
-                collective_normalization_error=receipt.get("collective_normalization_error"),
-                minimum_noise_residue=receipt.get("minimum_noise_residue"),
-                zero_gap_noise=receipt.get("zero_gap_noise"),
-                zero_gap_statistics=receipt.get("zero_gap_statistics"),
-                zero_gap_transition_count=receipt.get("zero_gap_transition_count"),
-                zero_gap_unequal_population_count=receipt.get("zero_gap_unequal_population_count"),
-                zero_gap_equal_population_static_count=receipt.get("zero_gap_equal_population_static_count"),
-                zero_gap_response_rank=receipt.get("zero_gap_response_rank"),
-                zero_gap_response_roundoff_residual=receipt.get("zero_gap_response_roundoff_residual"),
-                zero_gap_discarded_roundoff_response_norm=receipt.get("zero_gap_discarded_roundoff_response_norm"),
-                near_zero_unequal_population_count=receipt.get("near_zero_unequal_population_count"),
-                minimum_nonzero_transition_gap_ry=receipt.get("minimum_nonzero_transition_gap_ry"),
-                screening_gap_resolution_ry=receipt.get("screening_gap_resolution_ry"),
-                screening_gap_projection_count=receipt.get("screening_gap_projection_count"),
-                maximum_screening_gap_adjustment_ry=receipt.get("maximum_screening_gap_adjustment_ry"),
-                dense_workspace_bytes=receipt.get("dense_workspace_bytes"),
-                lag_decay_used=receipt.get("lag_decay_used"),
-                screening_population_roundoff_correction=receipt.get("screening_population_roundoff_correction"),
-                preliminary_transition_projection=receipt.get("preliminary_transition_projection"),
-                original_transition_counts=receipt.get("original_transition_counts"),
-                projected_transition_counts=receipt.get("projected_transition_counts"),
-                final_screened_model=receipt.get("final_screened_model"),
-                reference_zero_frequency_count=receipt.get("reference_zero_frequency_count"),
-                reference_signed_gain_pole_count=receipt.get("reference_signed_gain_pole_count"),
-                reference_complex_residue_pole_count=receipt.get("reference_complex_residue_pole_count"),
-                reference_maximum_pole_growth_ry=receipt.get("reference_maximum_pole_growth_ry"),
-                reference_collision_eta_ry=receipt.get("reference_collision_eta_ry"),
-                reference_laplace_margin_ry=receipt.get("reference_laplace_margin_ry"),
-                reference_support_margin_ry=receipt.get("reference_support_margin_ry"),
-                reference_modal_condition=receipt.get("reference_modal_condition"),
-                reference_modal_error=receipt.get("reference_modal_error"),
-                polarization_fit_basis=receipt.get("polarization_fit_basis"),
-                polarization_fit_basis_reused=receipt.get("polarization_fit_basis_reused"),
-                project_s=t_project - tq, screening_s=t_screen - t_project,
-                sigma_s=time.perf_counter() - t_screen))
+                    raise ValueError("GATE td_snapshot_equilibrium: static Wc0 baseline missing")
+                t_screen = time.perf_counter()
+                rows = q_sigma_operators(T[:, active, :n_sigma].conj(),
+                    energy[partner, :n_sigma], density[partner, :n_sigma, :n_sigma],
+                    external, dict(retarded=screen["correlation"], lesser=screen["lesser"]),
+                    eta=eta, active=active, static_wc0=cache[iq][1])
+                T = None
+                for key in totals:
+                    totals[key] += rows[key] / nk
+                receipt = screen["receipt"]
+                receipts.append(dict(projection,
+                    fit_order=int(receipt["fit_order"]),
+                    bubble_check_error=float(receipt["bubble_check_error"]),
+                    screening_check_error=float(receipt["screening_check_error"]),
+                    noise_check_error=float(receipt["noise_check_error"]),
+                    derived_by_crossing=bool(receipt.get("derived_by_crossing", False)),
+                    crossing_noise_error=(float(receipt["noise_check_error"])
+                                          if receipt.get("derived_by_crossing", False) else 0.0),
+                    self_negative_crossing=bool(receipt.get("self_negative_crossing", False)),
+                    fit_method=receipt.get("fit_method"),
+                    training_refit_error=receipt.get("training_refit_error"),
+                    fit_pencil_shape=receipt.get("fit_pencil_shape"),
+                    fit_pencil_bytes=receipt.get("fit_pencil_bytes"),
+                    screening_density_approximation=receipt.get("screening_density_approximation"),
+                    discarded_screening_coherence_norm=receipt.get("discarded_screening_coherence_norm"),
+                    noise_approximation=receipt.get("noise_approximation"),
+                    noise_check_kind=receipt.get("noise_check_kind"),
+                    collective_normalization_error=receipt.get("collective_normalization_error"),
+                    minimum_noise_residue=receipt.get("minimum_noise_residue"),
+                    zero_gap_noise=receipt.get("zero_gap_noise"),
+                    zero_gap_statistics=receipt.get("zero_gap_statistics"),
+                    zero_gap_transition_count=receipt.get("zero_gap_transition_count"),
+                    zero_gap_unequal_population_count=receipt.get("zero_gap_unequal_population_count"),
+                    zero_gap_equal_population_static_count=receipt.get("zero_gap_equal_population_static_count"),
+                    zero_gap_response_rank=receipt.get("zero_gap_response_rank"),
+                    zero_gap_response_roundoff_residual=receipt.get("zero_gap_response_roundoff_residual"),
+                    zero_gap_discarded_roundoff_response_norm=receipt.get("zero_gap_discarded_roundoff_response_norm"),
+                    near_zero_unequal_population_count=receipt.get("near_zero_unequal_population_count"),
+                    minimum_nonzero_transition_gap_ry=receipt.get("minimum_nonzero_transition_gap_ry"),
+                    screening_gap_resolution_ry=receipt.get("screening_gap_resolution_ry"),
+                    screening_gap_projection_count=receipt.get("screening_gap_projection_count"),
+                    maximum_screening_gap_adjustment_ry=receipt.get("maximum_screening_gap_adjustment_ry"),
+                    dense_workspace_bytes=receipt.get("dense_workspace_bytes"),
+                    lag_decay_used=receipt.get("lag_decay_used"),
+                    screening_population_roundoff_correction=receipt.get("screening_population_roundoff_correction"),
+                    preliminary_transition_projection=receipt.get("preliminary_transition_projection"),
+                    original_transition_counts=receipt.get("original_transition_counts"),
+                    projected_transition_counts=receipt.get("projected_transition_counts"),
+                    final_screened_model=receipt.get("final_screened_model"),
+                    reference_zero_frequency_count=receipt.get("reference_zero_frequency_count"),
+                    reference_signed_gain_pole_count=receipt.get("reference_signed_gain_pole_count"),
+                    reference_complex_residue_pole_count=receipt.get("reference_complex_residue_pole_count"),
+                    reference_maximum_pole_growth_ry=receipt.get("reference_maximum_pole_growth_ry"),
+                    reference_collision_eta_ry=receipt.get("reference_collision_eta_ry"),
+                    reference_laplace_margin_ry=receipt.get("reference_laplace_margin_ry"),
+                    reference_support_margin_ry=receipt.get("reference_support_margin_ry"),
+                    reference_modal_condition=receipt.get("reference_modal_condition"),
+                    reference_modal_error=receipt.get("reference_modal_error"),
+                    polarization_fit_basis=receipt.get("polarization_fit_basis"),
+                    polarization_fit_basis_reused=receipt.get("polarization_fit_basis_reused"),
+                    project_s=t_project - tq, screening_s=t_screen - t_project,
+                    sigma_s=time.perf_counter() - t_screen))
+        finally:
+            for _a in (energy_dev, density_dev):
+                if isinstance(_a, jax.Array) and not _a.is_deleted():
+                    _a.delete()
         Uh = U.conj().swapaxes(-1, -2)
         if prepared.get("head") is not None:
             from dataclasses import replace

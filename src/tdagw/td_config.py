@@ -572,6 +572,24 @@ def parse_td_deck(raw: dict, *, source: str = "<dict>") -> TdDeck:
     for k in ("control.timesteps.t0", "control.timesteps.dt_measure",
               "control.timesteps.tf"):
         vals[k] = float(vals[k]) / T_IN_ATTOSEC
+    if not (math.isfinite(vals["control.timesteps.t0"])
+            and math.isfinite(vals["control.timesteps.tf"])
+            and vals["control.timesteps.tf"] > vals["control.timesteps.t0"]):
+        raise _gate(
+            "td_timesteps",
+            f"tf = {vals['control.timesteps.tf'] * T_IN_ATTOSEC:g} as <= "
+            f"t0 = {vals['control.timesteps.t0'] * T_IN_ATTOSEC:g} as",
+            "tf > t0 (both finite)",
+            "set [control.timesteps] tf strictly greater than t0",
+        )
+    if not (math.isfinite(vals["control.timesteps.dt_measure"])
+            and vals["control.timesteps.dt_measure"] > 0.0):
+        raise _gate(
+            "td_timesteps",
+            f"dt_measure = {vals['control.timesteps.dt_measure'] * T_IN_ATTOSEC:g} as",
+            "dt_measure > 0 (finite)",
+            "set [control.timesteps] dt_measure > 0",
+        )
     ms = vals["control.timesteps.max_step"]
     vals["control.timesteps.max_step"] = (math.inf if ms is None
                                           else float(ms) / T_IN_ATTOSEC)
@@ -1053,7 +1071,7 @@ TD_KEY_DOCS = {
         "= `bundle_input`", "The GW deck of the rates: the GN-PPM deck of the bundle, which "
         "it must be (or default to) for `frozen` and `refreshed` screening (one "
         "wavefunction gauge); with `collision_screening = tangential` a one-shot "
-        "`sigma_w_model = tangential` deck on the bundle's wavefunctions and window "
+        "`compute_mode = tangential` deck on the bundle's wavefunctions and window "
         "(`dynsig_collision_occupations` refuses another window).", ("td_collision_source",)),
     "lorrax.collision_hermitian": (
         "", "The held Hermitian part ΔΣ^h added to K δρ at each refresh: `dynamic`, "

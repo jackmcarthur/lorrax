@@ -200,9 +200,30 @@ def _spec(ndim: int, k_axis: int):
 
 
 def _place(host, mesh, k_axis: Optional[int]):
-    host = np.asarray(host)
+    arr = np.asarray(host)
+    host = arr if arr.ndim == 0 else np.ascontiguousarray(arr)
     spec = P() if k_axis is None else _spec(host.ndim, k_axis)
     return device_put_process_local(host, NamedSharding(mesh, spec))
+
+
+def _replicate(host, mesh, dtype=None):
+    arr = np.asarray(host, dtype=dtype) if dtype is not None else np.asarray(host)
+    if arr.ndim > 0:
+        arr = np.ascontiguousarray(arr)
+    if mesh is None:
+        return jnp.asarray(arr)
+    return device_put_process_local(arr, NamedSharding(mesh, P()))
+
+
+def _delete_tree_arrays(tree) -> None:
+    """Explicitly free device buffers held by a pytree (e.g. chunk samples)."""
+    for leaf in jax.tree.leaves(tree):
+        if isinstance(leaf, jax.Array):
+            try:
+                if not leaf.is_deleted():
+                    leaf.delete()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _pad_k(a, k_axis: int, nk_pad: int, fill=0):
@@ -524,11 +545,12 @@ def _sample(ph, ops, spec: SampleSpec, drive, *, cell_volume, nspinor):
                 out[name] = eom.polarization(ops, rho, cell_volume=cell_volume,
                                              nspinor=nspinor)
             elif kind == "current":
-                if dsig_cache is None:
+                use_v0 = bool(o.get("use_v0", False))
+                if not use_v0 and dsig_cache is None:
                     dsig_cache = ph["dsig"](t, rho)
-                out[name] = eom.current(ops, rho, dsig_cache,
+                out[name] = eom.current(ops, rho, None if use_v0 else dsig_cache,
                                         cell_volume=cell_volume, nspinor=nspinor,
-                                        use_v0=bool(o.get("use_v0", False)),
+                                        use_v0=use_v0,
                                         inter_only=bool(o.get("inter_only", False)))
             elif kind in ("density_matrix", "lessG"):
                 b1, b2 = o["bslice1"], o["bslice2"]
@@ -935,7 +957,7 @@ def make_step_growth(cfg: PropagatorConfig, ops, model: SelfEnergyModel, mesh, *
     m = int(n_steps) // 2
 
     def probe(h: float):
-        norms, st = prog(x0, xh, ops, model.params, jnp.asarray(float(h), dtype=jnp.float64))
+        norms, st = prog(x0, xh, ops, model.params, _replicate(float(h), mesh, np.float64))
         norms_h = np.asarray(gather_to_host(norms))
         g = float((norms_h[-1] / norms_h[m - 1]) ** (1.0 / (int(n_steps) - m)))
         if not counters:
@@ -1099,7 +1121,7 @@ def stiff_basis(ops, model: SelfEnergyModel, mesh, *, t0: float, n_s: int, krylo
                          f"another stiff_modes (a gap in the Ritz moduli) or more stiff_krylov")
     q = z[:, :n]
     resid = abs(H[m, m - 1]) * np.linalg.norm(q[m - 1, :])
-    qd = jnp.asarray(q, jnp.float64)
+    qd = _replicate(q, mesh, np.float64)
     spec = NamedSharding(mesh, _spec(4, 1))
     off = lambda t: jnp.zeros((1, 3))
 
@@ -1405,7 +1427,7 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
         delta = upd.get("delta")
         if delta is None:
             delta = jnp.zeros_like(_state_rho(cfg, ops, carry))
-        carry = rebase(carry, upd["ops"], upd["params"], delta, jnp.asarray(t, jnp.float64))
+        carry = rebase(carry, upd["ops"], upd["params"], delta, _replicate(float(t), mesh, np.float64))
         refreshed["count"] += 1
         refreshed["dsigma"] += int(cfg.method in ("dp54", "rk4", "etdrk4"))
         return carry, upd["ops"], upd["params"]
@@ -1430,8 +1452,13 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
 
         for i0, i1, s0, s1 in chunk_plan(sstep, n_total, cfg.chunk, i_start, s_start):
             prog, new = program(("fixed", s1 - s0, i1 - i0), s1 - s0, False)
-            carry, samples = prog(carry, ops, params, jnp.asarray(mtsteps[i0:i1]),
-                                  jnp.asarray(sstep[i0:i1]), jnp.asarray(stheta[i0:i1]), s0)
+            carry, samples = prog(
+                carry, ops, params,
+                _replicate(mtsteps[i0:i1], mesh, np.float64),
+                _replicate(sstep[i0:i1], mesh, np.int64),
+                _replicate(stheta[i0:i1], mesh, np.float64),
+                _replicate(int(s0), mesh, np.int64),
+            )
             if split:
                 fc = fast_solve_counters(carry)
                 if fc["unconverged"]:
@@ -1446,6 +1473,8 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
                         f"the split scheme and its stability is unknown; fix: a smaller dt, more "
                         f"stiff_iter, or stiff_modes = 0")
             host = _gather_samples_chunked(samples)
+            _delete_tree_arrays(samples)
+            samples = None
             host[COUNTERS] = dict(_fixed_counters(cfg, s_start, s1, resume is None),
                                   sample_dsigma=(i1 - i_start) if needs else 0,
                                   new_program=new, jit_cache=_jit_cache_size(programs),
@@ -1453,6 +1482,7 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
                                   refresh_dsigma=refreshed["dsigma"])
             state = (lambda c=carry, s=s1, op=ops: _fixed_state(c, s, op))
             on_chunk(i0, i1, host, state, cfg.t0 + s1 * cfg.dt)
+            state = None
             s_end = s1
             if s1 < n_total:
                 carry, ops, params = after_chunk(carry, cfg.t0 + s1 * cfg.dt)
@@ -1473,10 +1503,16 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
             i1 = min(n_meas, i0 + cfg.chunk)
             last = i1 == n_meas
             prog, new = program(("dp54", i1 - i0, last), 0, last)
-            times = jnp.asarray(mtsteps[i0:i1])
-            carry, samples = prog(carry, ops, params, times,
-                                  jnp.zeros(i1 - i0, jnp.int64), jnp.zeros(i1 - i0), 0)
+            times = _replicate(mtsteps[i0:i1], mesh, np.float64)
+            carry, samples = prog(
+                carry, ops, params, times,
+                _replicate(np.zeros(i1 - i0, dtype=np.int64), mesh),
+                _replicate(np.zeros(i1 - i0, dtype=np.float64), mesh),
+                _replicate(0, mesh, np.int64),
+            )
             host = _gather_samples_chunked(samples)
+            _delete_tree_arrays(samples)
+            samples = None
             done = [int(gather_to_host(v))
                     for v in (carry.n_accepted, carry.n_rejected, carry.n_rhs)]
             host[COUNTERS] = dict(accepted=done[0] - base[0], rejected=done[1] - base[1],
@@ -1488,6 +1524,7 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
             state = (lambda c=carry: _dp54_state(c))
             t_now = float(gather_to_host(carry.t))
             on_chunk(i0, i1, host, state, t_now)
+            state = None
             if not last:
                 carry, ops, params = after_chunk(carry, t_now)
         if bool(gather_to_host(carry.failed)):

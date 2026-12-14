@@ -815,26 +815,90 @@ def check_state(dyn: dict, flags: dict) -> None:
 # The GN-PPM member's on-shell collision term (§1.5): W frozen at the run's own poles
 # ===========================================================================
 
+_COPY_DECK_PATH_KEYS = frozenset({
+    "wfn_file",
+    "centroids_file",
+    "kin_ion_file",
+    "dipole_file",
+    "eqp_file",
+    "eqp_corrections",
+    "eqp_co_corrections",
+    "qp_rotations_file",
+    "pseudo_dir",
+    "parallel_transport_file",
+    "static_gauge_hall_file",
+    "head_dense_file",
+    "bgw_vcoul_file",
+    "mpa_fit_reuse_file",
+    "cd_chi0_rules_file",
+    "sc_initial_qp_rotations_file",
+})
+
+
+def _rewrite_deck_path_value(val_raw: str, src_dir: str) -> str:
+    """Resolve a relative path-valued deck RHS against ``src_dir``, preserving comments/quotes."""
+    body, sep, comment = val_raw.partition("#")
+    val = body.strip()
+    if not val:
+        return val_raw.lstrip()
+    quote = ""
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        quote = val[0]
+        val = val[1:-1].strip()
+    if not val or val.lower() in (
+        "true", "false", "yes", "no", "on", "off", "0", "1", ".true.", ".false.", "none",
+    ):
+        return val_raw.lstrip()
+    if not os.path.isabs(val):
+        val = os.path.abspath(os.path.join(src_dir, val))
+    out_val = f"{quote}{val}{quote}" if quote else val
+    return f"{out_val}  #{comment}" if sep else out_val
+
+
 def _copy_gw_deck(deck: str, workdir: str, overrides: dict | None = None) -> str:
     """The GW deck in ``workdir`` with ``write_restart_tensors = false`` (rank 0 writes).
+
+    Relative path-valued keys (``wfn_file``, ``centroids_file``, ``kin_ion_file``,
+    ``dipole_file``, ``eqp_file``, ``eqp_corrections``, ``pseudo_dir``, etc.) are
+    rewritten to absolute paths relative to the original deck directory so the
+    copied deck resolves the exact same inputs after ``chdir(workdir)``.
 
     ``overrides`` {key: value text} replace (or append) those deck keys: a source
     at another sigma_regularization_ev, for instance.
     """
     os.makedirs(workdir, exist_ok=True)
+    src_dir = os.path.dirname(os.path.abspath(deck))
     sets = dict(write_restart_tensors="false", **{str(k): str(v) for k, v in (overrides or {}).items()})
-    lines = open(deck).read().splitlines()
-    key_of = lambda ln: ln.split("=", 1)[0].strip() if "=" in ln and not ln.lstrip().startswith("#") else None
+    with open(deck, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
     seen = set()
     for i, ln in enumerate(lines):
-        if key_of(ln) in sets:
-            seen.add(key_of(ln))
-            lines[i] = f"{key_of(ln)} = {sets[key_of(ln)]}"
+        stripped = ln.lstrip()
+        if not stripped or stripped.startswith(("#", ";", "[")):
+            continue
+        if "=" in ln:
+            lhs, rhs = ln.split("=", 1)
+            key = lhs.strip()
+            if key in sets:
+                seen.add(key)
+                lines[i] = f"{key} = {sets[key]}"
+            elif key.lower() in _COPY_DECK_PATH_KEYS:
+                lines[i] = f"{lhs.rstrip()} = {_rewrite_deck_path_value(rhs, src_dir)}"
+        else:
+            parts = stripped.split(None, 1)
+            if len(parts) == 2:
+                key, rhs = parts[0], parts[1]
+                if key in sets:
+                    seen.add(key)
+                    lines[i] = f"{key} = {sets[key]}"
+                elif key.lower() in _COPY_DECK_PATH_KEYS:
+                    lines[i] = f"{key} = {_rewrite_deck_path_value(rhs, src_dir)}"
     lines += [f"{k} = {v}" for k, v in sets.items() if k not in seen]
     out = os.path.join(workdir, os.path.basename(deck))
-    open(out, "w").write("\n".join(lines) + "\n")
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
     for name in ("dipole.h5",):              # the deck's implicit companions (not on the deck)
-        src = os.path.join(os.path.dirname(os.path.abspath(deck)), name)
+        src = os.path.join(src_dir, name)
         dst = os.path.join(workdir, name)
         if os.path.exists(src) and not os.path.lexists(dst):
             os.symlink(os.path.realpath(src), dst)
@@ -885,7 +949,7 @@ def gw_window_source(gw_deck: str, mesh: Mesh, *, workdir: str, screening: bool 
     member = src.get("member")
     if member not in ("gn_ppm", "tangential"):
         _refuse("dynsig_window_source", f"no window Sigma stage ran in {gw_deck}",
-                "a compute_mode = gn_ppm deck or a scalar sigma_w_model = tangential deck",
+                "a compute_mode = gn_ppm deck or a scalar compute_mode = tangential deck",
                 "point the source at a GN-PPM or tangential GW run")
     mode = str(getattr(src["config"].compute_mode, "value", src["config"].compute_mode))
     if member == "gn_ppm" and mode != "gn_ppm":

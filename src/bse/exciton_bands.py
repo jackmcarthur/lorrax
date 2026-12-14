@@ -124,8 +124,8 @@ from runtime import debug_print, initialize_communicator_stack
 from common.log import get_logger, message, record
 from common.provenance import lorrax_version, provenance_header
 from runtime.run_session import RunSession
-from .bse_deck import (DeckError, Key, check_fine_grid_keys, deck_params, deck_source,
-                       eqp_file, read_settings, refuse_retired_keys,
+from .bse_deck import (DeckError, Key, as_bool, check_fine_grid_keys, deck_params,
+                       deck_source, eqp_file, read_settings, refuse_retired_keys,
                        refuse_retired_solver, spin_kernel)
 from .bse_deck import _FALSE as _DECK_FALSE
 
@@ -1327,10 +1327,15 @@ def _precond_w_q0(args, data, log=None):
     Under ``full_bse`` it first measures W's q <-> -q reciprocity, here because
     W_q is about to be donated and the per-Q payloads carry only W_R:
     ``K = [[A, B], [B^H, A']]`` is Hermitian only for ``W(q) = conj(W(-q))``
-    (``bse_nontda.check_restart_reciprocity``, which refuses a stale restart)."""
+    (``bse_nontda.check_restart_reciprocity``, which refuses a stale restart).
+
+    On a ``kgrid_fine``-densified bundle ``W_q`` has already been replaced by
+    ``W_R`` and ``_W_q0_for_precond`` carries the fine q=0 slice directly."""
     if getattr(args, "full_bse", False) and data.get("W_q") is not None:
         from .bse_nontda import check_restart_reciprocity
         check_restart_reciprocity(data["W_q"], log=log, input_file=args.input)
+    if data.get("_W_q0_for_precond") is not None:
+        return data["_W_q0_for_precond"]
     if data.get("W_q") is None:
         return None
     return data["W_q"][:, :, 0, 0, 0]
@@ -2721,6 +2726,24 @@ def deck_settings(ap, args):
                 float(x) for x in str(params["kgrid_fine_shift"]).replace(",", " ").split()):
             raise DeckError("bse.exciton_bands does not take a shifted fine grid yet: its "
                             "k + Q list is Γ-centred; remove kgrid_fine_shift")
+        _has_kgrid_fine = bool(str(params.get("kgrid_fine", "") or "").strip())
+        if _has_kgrid_fine and getattr(args, "w_coarse_grid", None):
+            raise DeckError(
+                "GATE exb_kgrid_fine_w_coarse_grid: bse.exciton_bands cannot combine "
+                "`kgrid_fine` with `--w-coarse-grid` (got: both set; want: one or the "
+                "other).  Why: `kgrid_fine` already densifies the coarse W tile directly "
+                "into R-space in Stage 1 and drops `W_q`, leaving no fine `W_q` to "
+                "sub-sample in Stage 4.  Fix: drop `--w-coarse-grid` or remove "
+                "`kgrid_fine` from the deck.")
+        if (_has_kgrid_fine and "head_minibz_average" in named
+                and as_bool("head_minibz_average", params["head_minibz_average"])):
+            raise DeckError(
+                "GATE exb_kgrid_fine_head_minibz: bse.exciton_bands cannot combine "
+                "`kgrid_fine` with `head_minibz_average = true` (got: both set; want: "
+                "`head_minibz_average = false` under `kgrid_fine`).  Why: the tensor head "
+                "reads `dipole.h5` on the coarse WFN k-grid and cannot supply fine-grid "
+                "dipoles for `kgrid_fine`.  Fix: disable `head_minibz_average` or drop "
+                "`kgrid_fine` from the deck.")
     except DeckError as exc:
         ap.error(str(exc))
     for key, value in vars(settings).items():
@@ -2756,7 +2779,12 @@ def build_parser():
                          "grows linearly, and that is what to watch on a "
                          "densified (kgrid_fine) bundle.")
     ap.add_argument("--vq-mode", choices=("interp", "refit", "ongrid"),
-                    default="interp")
+                    default="interp",
+                    help="arbitrary-Q exchange tile route: 'interp' (default; "
+                         "F-scheme + b26p interpolation, 2D slab only), 'refit' "
+                         "(per-Q ISDF zeta refit against the producer Coulomb "
+                         "service; works in 3D bulk and 2D), or 'ongrid' (exact "
+                         "stored V_qmunu tiles at on-grid Q only)")
     ap.add_argument("--refit-window", choices=("zeta", "bse"), default="zeta",
                     help="which band window the per-Q exchange REFIT fits "
                          "zeta' on.  'zeta' (default, unchanged): the "
@@ -2829,14 +2857,22 @@ def build_parser():
                          "conduction caches land in the f'->0 compression zone "
                          "(a large default a from a dispersive top guard band "
                          "can collapse off-grid eps_c(k+Q) by eV).")
-    ap.add_argument("--alpha", type=float, default=0.30)  # matches vq_interp.ALPHA
-    ap.add_argument("--eps-tik", type=float, default=1e-4)  # matches vq_interp.EPS_TIK
+    ap.add_argument("--alpha", type=float, default=0.30,  # matches vq_interp.ALPHA
+                    help="Ewald range-separation parameter alpha (bohr^-1, "
+                         "default 0.30) used by --vq-mode=interp to split "
+                         "short-range and long-range exchange")
+    ap.add_argument("--eps-tik", type=float, default=1e-4,  # matches vq_interp.EPS_TIK
+                    help="Tikhonov regularization parameter (default 1e-4) for "
+                         "the --vq-mode=interp F-scheme least-squares fit")
     ap.add_argument("--px", type=int, default=None,
                     help="mesh rows; default = the run's square startup mesh")
     ap.add_argument("--py", type=int, default=None,
                     help="mesh columns; must equal --px, and px*py must be "
                          "the job's device count")
-    ap.add_argument("--out-prefix", type=str, default="exciton_bands")
+    ap.add_argument("--out-prefix", type=str, default="exciton_bands",
+                    help="output filename prefix for <prefix>.dat, "
+                         "<prefix>_continuum.dat, <prefix>.png, and default "
+                         "report <prefix>.out (default: exciton_bands)")
     ap.add_argument("--no-plot", action="store_true", default=False,
                     help="skip matplotlib .png plot generation (still writes .dat)")
     ap.add_argument(
@@ -2972,7 +3008,8 @@ def _estimate_exb_n_mu(params: dict, args) -> int:
 
 
 def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file: str,
-                    fine_plan, qpath_summary: str, n_q_path: int, linalg_layout: str) -> None:
+                    fine_plan, qpath_summary: str, n_q_path: int, linalg_layout: str,
+                    *, zeta_path: str | None = None) -> None:
     """Emit INPUT FLAGS, METHOD, PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY."""
     from bandstructure import fh_interp as ht
     from common.memory_plan import build_exciton_bands_memory_plan, device_memory_limits
@@ -3002,10 +3039,13 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
     if _cent_raw:
         _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
         _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
-    if str(getattr(args, "vq_mode", "interp")) == "interp":
-        _zeta_p = os.path.join(_in_dir, "zeta_q.h5")
-        if os.path.exists(_zeta_p):
-            _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
+    _zeta_p = str(zeta_path) if zeta_path else (
+        os.path.join(_in_dir, "zeta_q.h5")
+        if str(getattr(args, "vq_mode", "interp")) == "interp"
+        else ""
+    )
+    if _zeta_p and os.path.exists(_zeta_p):
+        _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
     if getattr(args, "eqp", None):
         _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
                                     min_bands=_min_b, expected_nk=int(sym.nk_tot)))
@@ -3219,6 +3259,35 @@ def _write_exb_outputs_tx(*, args, solver, nQ, nQ_path, n_val, n_cond, nkx, nky,
     )
 
 
+def _is_downfolded_restart(restart_file: str) -> bool:
+    """Return True when ``restart_file`` carries downfold provenance."""
+    from file_io import read_downfold_provenance
+    return read_downfold_provenance(restart_file) is not None
+
+
+def _pop_coarse_w_q(data: dict):
+    """Pop ``data['W_q']`` for ``--w-coarse-grid``, refusing densified bundles with no ``W_q``."""
+    W_q, data["W_q"] = data["W_q"], None
+    if W_q is None:
+        raise ValueError(
+            "GATE exb_kgrid_fine_w_coarse_grid: `--w-coarse-grid` requires "
+            "a native-grid `W_q` tile, which is absent after `kgrid_fine` "
+            "densification; drop `--w-coarse-grid` or `kgrid_fine`.")
+    return W_q
+
+
+def _build_checked_head_dipole_operand(args, data, nk, nc_pad, nv_pad, n_val, n_cond,
+                                       *, mesh_xy, log=log.debug):
+    """Build tensor-head dipoles for ``head_minibz_average``, refusing densified bundles."""
+    if bool(data.get("densified", False)):
+        raise ValueError(
+            "GATE exb_kgrid_fine_head_minibz: `head_minibz_average = true` "
+            "cannot be combined with a `kgrid_fine`-densified bundle because "
+            "`dipole.h5` is on the coarse WFN k-grid.")
+    return build_head_dipole_operand(
+        args, nk, nc_pad, nv_pad, n_val, n_cond, mesh_xy=mesh_xy, log=log)
+
+
 def main(argv=None):
     ap = build_parser()
     args = ap.parse_args(argv)
@@ -3340,6 +3409,7 @@ def main(argv=None):
         _emit_exb_intro(
             report, args, params, wfn, sym, _wfn_name, restart_file, _fine_plan,
             qpath_label_string(node_labels, nQ_path), nQ_path, _linalg_res.layout,
+            zeta_path=zeta_path,
         )
 
         # Everything above — the startup call, jax.distributed, mesh creation and its
@@ -3454,7 +3524,8 @@ def main(argv=None):
             wfn, sym, meta, _mesh, basis, enk_sigma = ht.initialize_wfns(
                 args.input, params, log, mesh_xy=mesh_xy, centroid_subset_idx=keep_idx,
                 wfn_sym=(wfn, sym), rank_record_fn=_path_rank_records.append, basis_path="auto",
-                k_storage="ibz")
+                k_storage="ibz",
+                decouple_galerkin_nodes=_is_downfolded_restart(restart_file))
             ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
             if enk_qp_full is not None:
                 _b0, _b1 = int(wfn.nelec) - int(params["nval"]), int(wfn.nelec) + int(params["ncond"])
@@ -3815,7 +3886,7 @@ def main(argv=None):
                 # loader's exact diagonal ``data["q0_head_ry"]``, not on W_q.
                 from .bse_densify import _srlr_terms, densify_w_srlr
                 w_head_mode = resolve_w_head_densify(None, params)
-                W_q, data["W_q"] = data["W_q"], None
+                W_q = _pop_coarse_w_q(data)
                 r_mu, _geom = _w_tile_gauge(
                     wfn, centroids_path, keep_idx, n_rmu, restart_file, log)
                 A_c, D_c, A_f, D_f = _srlr_terms(
@@ -3846,8 +3917,8 @@ def main(argv=None):
         # (P(None, 'x', 'y', None)) to match X and M with zero replication.
         head_args = ()
         if head_mbz:
-            D_head = build_head_dipole_operand(
-                args, nk, nc_pad, nv_pad, n_val, n_cond, mesh_xy=mesh_xy, log=log)
+            D_head = _build_checked_head_dipole_operand(
+                args, data, nk, nc_pad, nv_pad, n_val, n_cond, mesh_xy=mesh_xy, log=log)
             head_args = (
                 D_head if isinstance(D_head, jax.Array)
                 else device_put_process_local(np.asarray(D_head), sh.M),
@@ -4022,9 +4093,10 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
+def cli_main(argv=None) -> int:
+    """CLI entry point: validate argv before runtime startup, then run and finalize."""
     from runtime.cli_seam import refuse_bad_argv
-    refuse_bad_argv(build_parser())
+    refuse_bad_argv(build_parser(), argv)
     # ``runtime.finalize_process``, not a bare ``SystemExit``: the explicit
     # ``wfn.close()`` above removes the collective from ``__del__``, and this
     # removes the SECOND unordered collective — ``ffi.io._atexit_close_all``,
@@ -4035,4 +4107,9 @@ if __name__ == "__main__":
     # rank and then ends with ``os._exit``.  Same adopter pattern as
     # ``gw.gw_jax``, which is the sibling driver that has never hung.
     from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+    rc = run_main_and_finalize(main, argv)
+    return 0 if rc is None else int(rc)
+
+
+if __name__ == "__main__":
+    cli_main()

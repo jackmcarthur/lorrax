@@ -108,8 +108,15 @@ def _price_davidson_basis(capacity, X0, mesh_xy) -> None:
     n = int(np.prod(X0.shape[1:]))
     basis = memory.priced(0.0, "bse Davidson basis + images (2 capacity x N x 16 B / P)",
                           spread=2.0 * capacity * n * 16, ranks=int(mesh_xy.devices.size))
+    budget = device_budget_bytes()
     memory.book(basis)
-    memory.admit("bse.davidson_basis", basis, device_budget_bytes())
+    run_info = memory.run() if hasattr(memory, "run") else None
+    room = (
+        memory.room(bucketed=False)
+        if (hasattr(memory, "room") and (run_info is None or "budget" in run_info))
+        else budget
+    )
+    memory.admit("bse.davidson_basis", basis, room)
 
 
 def solve_bse_sharded(

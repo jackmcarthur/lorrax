@@ -228,7 +228,7 @@ def exciton_projection(ops: TdOperators, rho, *, n_val: int):
 
 
 def current_operator(ops: TdOperators, dsigma, *, use_v0: bool,
-                     inter_only: bool):
+                     inter_only: bool, rho=None, ntr: int | None = None):
     """v = i[H, r] in the band basis (TDGW ``MVelocityOperator``).
 
     v0 = v0_inter (+ diag(v0_intra) unless ``inter_only``); unless
@@ -239,8 +239,15 @@ def current_operator(ops: TdOperators, dsigma, *, use_v0: bool,
     v = ops.v0_inter
     if not inter_only and ops.v0_intra is not None:
         v = v.at[:, :, jnp.arange(nb), jnp.arange(nb)].set(ops.v0_intra)
-    ntr = dsigma.shape[0]
-    v = jnp.broadcast_to(v[:, None], (3, ntr) + v.shape[1:])
+    if rho is not None:
+        ntr_eff = int(rho.shape[0])
+    elif ntr is not None:
+        ntr_eff = int(ntr)
+    elif dsigma is not None:
+        ntr_eff = int(dsigma.shape[0])
+    else:
+        raise ValueError("current_operator requires rho, ntr, or dsigma")
+    v = jnp.broadcast_to(v[:, None], (3, ntr_eff) + v.shape[1:])
     if not use_v0:
         r = ops.r_inter[:, None]
         v = v + 1j * (dsigma[None] @ r - r @ dsigma[None])
@@ -249,11 +256,11 @@ def current_operator(ops: TdOperators, dsigma, *, use_v0: bool,
     return v
 
 
-def current(ops: TdOperators, rho, dsigma, *, cell_volume: float,
+def current(ops: TdOperators, rho, dsigma=None, *, cell_volume: float,
             nspinor: int, use_v0: bool, inter_only: bool):
     """j_i = -sum_k w_k Tr(rho_k v_i,k)/Omega (x2 if nspinor = 1), a.u.
 
     Returns (ntr, 3) complex (TDGW ``MCurrent``).
     """
-    v = current_operator(ops, dsigma, use_v0=use_v0, inter_only=inter_only)
+    v = current_operator(ops, dsigma, use_v0=use_v0, inter_only=inter_only, rho=rho)
     return -_expectation(ops.w_k, cell_volume, nspinor, rho, v)
