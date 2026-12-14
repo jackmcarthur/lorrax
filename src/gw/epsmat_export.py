@@ -1624,8 +1624,15 @@ def _run_epsmat_projection(cfg, mesh, src):
     from file_io import bgw_epsmat as be
     from file_io.slab_io import SlabIO
 
+    from file_io.commit_state import rank0_read_payload
     files = {name: os.path.join(cfg.bgw_reference, f"{name}.h5") for name in ("eps0mat", "epsmat")}
-    heads = {name: be.read_epsmat_header(p) for name, p in files.items() if os.path.isfile(p)}
+    present_names = rank0_read_payload(
+        cfg.bgw_reference,
+        stage="epsmat_export.inputs_isfile",
+        read=lambda: [name for name, p in files.items() if os.path.isfile(p)],
+        mesh=mesh,
+    )
+    heads = {name: be.read_epsmat_header(files[name]) for name in present_names}
     if "eps0mat" not in heads:
         _refuse("epsmat_project_inputs", f"no eps0mat.h5 under {cfg.bgw_reference}",
                 "BerkeleyGW's eps0mat.h5 (and epsmat.h5 for q ≠ 0)",

@@ -28,7 +28,10 @@ the same window runner with a ``(capacity, n_omega)`` coefficient
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache, partial
+
+log = logging.getLogger(__name__)
 
 
 import jax
@@ -334,6 +337,22 @@ def _deferred_window_finish_local(z_mats_loc, z_diags_loc, *, px: int, py: int):
 
 
 _SLAB_LOCAL_ACC_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _slab_local_acc_cap_bytes(room_bytes=None) -> int:
+    """Scale deferred rank-local slab accumulator cap to ``min(4 GiB, max(512 MiB, 0.10 * room))``."""
+    floor_b = int(_SLAB_LOCAL_ACC_MAX_BYTES)
+    ceil_b = max(floor_b, 4 << 30)
+    if room_bytes is None:
+        from common.gpu_utils import shared_device_room
+        room_bytes = shared_device_room("ppm_accumulators.slab_local_acc")
+    if isinstance(room_bytes, (int, float, np.integer, np.floating)):
+        room_f = float(room_bytes)
+        if not np.isfinite(room_f):
+            return ceil_b
+        if room_f > 0.0:
+            return min(ceil_b, max(floor_b, int(0.10 * room_f)))
+    return floor_b
 
 
 @lru_cache(maxsize=16)
@@ -729,20 +748,28 @@ class DeviceOmegaAccumulator:
             total_b += int(d.shape[0]) * int(d.shape[1]) * int(d.shape[2]) * int(d.dtype.itemsize)
         return int(total_b)
 
-    def begin_slab_accumulation(self, *, max_bytes: int = _SLAB_LOCAL_ACC_MAX_BYTES) -> bool:
-        """Enable cross-slab amortized ``finish()`` when ``2 * local_acc_bytes <= max_bytes``.
+    def begin_slab_accumulation(self, *, max_bytes: int | None = None) -> bool:
+        """Enable cross-slab amortized ``finish()`` when ``2 * local_acc_bytes <= cap_bytes``.
 
         Keeps rank-local ``(reg, anti)`` partial accumulators across all ``(c, b)``
         slabs and all windows, reducing once after the final slab via at most 2
         ``ordered_psum_scatter`` collectives instead of ``N_mu * N_nu * n_windows``.
-        Returns ``False`` (clean fallback to per-window finish) if grid, non-deferred,
-        or ``2 * local_acc_bytes > max_bytes``.
+        When ``max_bytes`` is omitted, scales to ``min(4 GiB, max(512 MiB, 0.10 * room))``.
+        Returns ``False`` (logging a diagnostic and falling back cleanly to per-window
+        finish) if grid, non-deferred, or ``2 * local_acc_bytes > cap_bytes``.
         """
         if self._deferred_reduce is None or self.is_grid:
             return False
         if self._slab_amortized:
             return True
-        if 2 * self.local_acc_bytes() > int(max_bytes):
+        cap_b = _slab_local_acc_cap_bytes() if max_bytes is None else int(max_bytes)
+        need_b = 2 * self.local_acc_bytes()
+        if need_b > cap_b:
+            log.info(
+                "  [ppm_accumulators] declining cross-slab local accumulation: "
+                "2 * local_acc=%.2f MiB > cap=%.2f MiB; falling back to per-window finish",
+                need_b / (1024.0 * 1024.0), cap_b / (1024.0 * 1024.0),
+            )
             return False
         mesh = self._sharding.mesh
         n_ranks = int(mesh.shape["x"]) * int(mesh.shape["y"])

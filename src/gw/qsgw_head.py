@@ -3515,7 +3515,7 @@ def _static_intraband_body_kernel(mesh: Mesh, layout: str, classes: bool,
                 perm, jax.lax.axis_index(ax_y) * nu_y, nu_y, axis=1)
 
         per_band = max(1, 8 * (mu_x + nu_y))
-        panel_n = min(win_n, max(1, min(256, int(TILE_BYTES) // per_band)))
+        panel_n = min(win_n, max(1, min(2048, int(TILE_BYTES) // per_band)))
         n_panels = -(-win_n // panel_n)
         pad_n = n_panels * panel_n - win_n
         y0 = jax.lax.axis_index(ax_y) * nb_loc_y
@@ -3672,7 +3672,7 @@ def _static_metal_head_kernel(
                 perm, jax.lax.axis_index(ax_y) * nu_y, nu_y, axis=1)
 
         per_band = max(1, 8 * (mu_x + nu_y))
-        panel_n = min(win_n, max(1, min(256, int(TILE_BYTES) // per_band)))
+        panel_n = min(win_n, max(1, min(2048, int(TILE_BYTES) // per_band)))
         n_panels = -(-win_n // panel_n)
         pad_n = n_panels * panel_n - win_n
         y0 = jax.lax.axis_index(ax_y) * nb_loc_y

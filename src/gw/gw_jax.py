@@ -887,7 +887,13 @@ def _prepare_isdf_carriers(
             bispinor_v_source(os.path.join(tmp_dir, 'v_q_bispinor.h5'))
             if wfns_transverse is not None else None
         )
-        if isinstance(bispinor_v_q_path, str) and not os.path.exists(bispinor_v_q_path):
+        from file_io.commit_state import rank0_read_payload
+        if isinstance(bispinor_v_q_path, str) and not rank0_read_payload(
+            bispinor_v_q_path,
+            stage="gw_jax.bispinor_v.exists",
+            read=lambda: os.path.exists(bispinor_v_q_path),
+            mesh=mesh_xy,
+        ):
             raise RuntimeError(
                 f"bispinor: {bispinor_v_q_path} is missing.  The V^{{i,j}} "
                 f"tile file is written by the non-restart pipeline "
@@ -2456,10 +2462,16 @@ def _prepare_oneshot_host_staging(
                 # probing tensors_filename (_probe_disk_v) or releasing/spilling V_q.
                 _close_isdf_restart_sessions(isdf)
                 release_v = not observing_window_source()
+                from file_io.commit_state import rank0_read_payload
                 will_persist_w0 = (
                     driver_persists_w0(mode, config)
                     and restart_tensor_writes_enabled(config, tensors_filename)
-                    and os.path.exists(tensors_filename)
+                    and bool(rank0_read_payload(
+                        tensors_filename,
+                        stage="gw_jax.persist_w0.exists",
+                        read=lambda: os.path.exists(tensors_filename),
+                        mesh=mesh_xy,
+                    ))
                 )
                 release_w0 = not will_persist_w0
                 import dataclasses as _dc

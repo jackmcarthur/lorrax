@@ -634,7 +634,9 @@ def unfold_isdf_operator(
     if (q_rows is None and square_defaults
             and idx_np.shape[0] == int(V_q_ibz.shape[0])
             and np.array_equal(idx_np, np.arange(idx_np.shape[0]))
-            and np.all(sym_np == 0)):
+            and np.all(sym_np == 0)
+            and np.array_equal(fwd_perm[0], np.arange(n_left))
+            and not np.any(left_L[0])):
         return (_unfold_identity, (V_q_ibz,)) if prepare else V_q_ibz
 
     pair_source = None

@@ -220,7 +220,10 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     consumer = acc0 + window + scr_1x1
     residents = u["F"] if v_on_host else (u["QM"] + u["F"])
     banks = (px + py) * u["F1"]
-    if residents + banks + consumer <= lim:
+    room = max(0.0, lim - residents)
+    headroom_target = max(0.0, 0.84 * lim - residents)
+    gate_1x1 = min(0.90 * room, headroom_target)
+    if banks + consumer <= gate_1x1:
         return dict(layout="axis", residents=residents, xla=banks + consumer,
                     banks=banks, acc0=acc0, window=window, scratch=scr_1x1,
                     source=f"axis banks (px+py) F1 + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
@@ -230,7 +233,6 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
         # Wave 27C/27D: 2D (mu_b, nu_c) sub-tile "axis" shrinks psi banks by (1/N_mu, 1/N_nu);
         # when v_on_host=True, acc0 also streams directly into QHostSpill (shrinking acc0 by
         # 1/(N_mu*N_nu)), whereas resident screening keeps acc0 resident on GPU.
-        room = lim - residents
         _last_terms: dict[tuple[int, int], tuple[float, float, float, float]] = {}
 
         def _need_chi_sub(s_mu: int, s_nu: int) -> float:
@@ -243,7 +245,6 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
             _last_terms[(s_mu, s_nu)] = (psi_sub, acc_sub, win_sub, scr_sub)
             return psi_sub + acc_sub + win_sub + scr_sub
 
-        headroom_target = max(0.0, 0.84 * lim - residents)
         sel = select_subtile_2d_grid(
             mu_loc, nu, need_bytes_fn=_need_chi_sub, room_bytes=room, safety=0.90,
             headroom_target_bytes=headroom_target, max_slabs=32,
@@ -259,6 +260,11 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
                 source=(f"axis {n_mu}x{n_nu} sub-tiles (S={s_mu}x{s_nu}{spill_tag}) "
                         f"+ one {win_sub / GB:.2f} GB row window"),
             )
+    if residents + banks + consumer <= lim:
+        return dict(layout="axis", residents=residents, xla=banks + consumer,
+                    banks=banks, acc0=acc0, window=window, scratch=scr_1x1,
+                    source=f"axis banks (px+py) F1 + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
+                           "row window")
     return dict(layout="face", residents=residents, xla=consumer,
                 banks=0.0, acc0=acc0, window=window, scratch=scr_1x1,
                 source=f"face (borrowed canonical faces) + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "

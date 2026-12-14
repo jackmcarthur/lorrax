@@ -1368,7 +1368,13 @@ def _evaluate_gw_stage_model(
             sig_ex_new = sig_pass_ex_face
     else:
         ex_res = ex_res_cpu if is_cpu else (QM + base_ex)
-        sig_ex_new = sig_pass_ex_axis if (ex_res + sig_pass_ex_axis <= budget) else sig_pass_ex_face
+        ex_room = max(0.0, budget - ex_res)
+        ex_gate = min(0.90 * ex_room, max(0.0, 0.84 * budget - ex_res))
+        sig_ex_new = (
+            sig_pass_ex_axis
+            if (sig_pass_ex_axis <= ex_gate or (is_cpu and (ex_res + sig_pass_ex_axis) <= budget))
+            else sig_pass_ex_face
+        )
     ex_peak = ex_res + sig_ex_new
     pole_store = 0.0
     pole_host = 0.0
@@ -1436,7 +1442,14 @@ def _evaluate_gw_stage_model(
     pole_loc_tag = "disk poles" if disk_backed_poles else "host poles"
 
     def _select_tau_sweep(res_bytes: float, axis_new: float, face_new: float):
-        if (res_bytes + axis_new) <= budget:
+        base_no_poles = (
+            res_bytes - pole_store if (is_ppm and pole_store > 0.0) else res_bytes
+        )
+        room_tau = max(0.0, budget - base_no_poles)
+        headroom_tau = max(0.0, 0.84 * budget - base_no_poles)
+        gate_tau = min(0.90 * room_tau, headroom_tau)
+        need_1x1 = (pole_store + axis_new) if (is_ppm and pole_store > 0.0) else axis_new
+        if need_1x1 <= gate_tau:
             return (
                 res_bytes, axis_new, "O(sqrt(P))" if ranks > 1 else "O(1)",
                 "rho_x + V_q tile (TILE cap)" if mode == "x_only" else "Sigma axis banks + tau sweep",
@@ -1444,7 +1457,6 @@ def _evaluate_gw_stage_model(
                 False,
             )
         if (not is_cpu) and is_ppm and pole_store > 0.0 and kgrid_ok and fft_ok:
-            base_no_poles = res_bytes - pole_store
             deck_sig = replace(deck, nq=nk) if mode == "hl_ppm" else deck
             sub_sig = inv.sigma_subtile_2d_route(
                 deck_sig, ranks,
@@ -1464,6 +1476,13 @@ def _evaluate_gw_stage_model(
                     f"axis {n_m}x{n_n} sub-tile + {pole_loc_tag} [{trace}]",
                     True,
                 )
+        if (res_bytes + axis_new) <= budget:
+            return (
+                res_bytes, axis_new, "O(sqrt(P))" if ranks > 1 else "O(1)",
+                "rho_x + V_q tile (TILE cap)" if mode == "x_only" else "Sigma axis banks + tau sweep",
+                f"axis sum-band + row pass [{trace}]",
+                False,
+            )
         if ((not is_cpu) and is_ppm and pole_store > 0.0
                 and max_slabs >= 2 and (res_bytes + face_new) > budget):
             # Wave 24C automatic K-slab host-staged pole_store (1x PCIe across all tau nodes).

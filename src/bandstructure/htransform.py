@@ -431,7 +431,7 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
         E, D, residual = grid_moments(
             fH_R, f_params, builders, kgrid, grid, n_return_bands, mesh,
             B_at_mu=B_at_mu, ctilde=ctilde, log_fn=report.legacy_print,
-            use_low_mem_eigh=use_low_mem_eigh)
+            use_low_mem_eigh=use_low_mem_eigh, consume=True)
         require_newton_converged(float(residual), where="moments grid")
         mu, m, f_top = occupied_sums(
             np.asarray(gather_to_host(E)), np.asarray(gather_to_host(D)),

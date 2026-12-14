@@ -28,9 +28,12 @@ peak-relative ``eta |Q - 1/d|`` on a crossing box
 """
 from __future__ import annotations
 
+import atexit
+import concurrent.futures
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
+import threading
 
 import numpy as np
 
@@ -126,14 +129,32 @@ def _pinned_blas_threads():
 
 
 # ----------------------------------------------------------------- row blocks
+_ROW_POOL_LOCK = threading.Lock()
+
+
+def _shutdown_row_pool() -> None:
+    """Shut down the process-wide minimax row-block thread pool on interpreter exit."""
+    global _ROW_POOL
+    with _ROW_POOL_LOCK:
+        pool = _ROW_POOL
+        _ROW_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=True)
+
+
+atexit.register(_shutdown_row_pool)
+
+
 def _row_pool():
     """One thread pool per process, as wide as the BLAS pin (or the cores)."""
     global _ROW_POOL
-    if _ROW_POOL is None:
-        from concurrent.futures import ThreadPoolExecutor
-        _ROW_POOL = ThreadPoolExecutor(max_workers=_blas_threads(),
-                                       thread_name_prefix="minimax-rows")
-    return _ROW_POOL
+    with _ROW_POOL_LOCK:
+        if _ROW_POOL is None:
+            _ROW_POOL = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_blas_threads(),
+                thread_name_prefix="minimax-rows",
+            )
+        return _ROW_POOL
 
 
 def _map_rows(block, rows, cols):
@@ -153,7 +174,13 @@ def _map_rows(block, rows, cols):
     bounds = [(lo, min(int(rows), lo + step)) for lo in range(0, int(rows), step)]
     if len(bounds) <= 1:
         return [block(0, int(rows))]
-    return list(_row_pool().map(lambda bound: block(*bound), bounds))
+    pool = _row_pool()
+    futs = [pool.submit(block, lo, hi) for lo, hi in bounds]
+    try:
+        return [f.result() for f in futs]
+    except BaseException:
+        concurrent.futures.wait(futs)
+        raise
 
 
 # ----------------------------------------------------------------- boundary cloud

@@ -1312,11 +1312,33 @@ def _make_v_term(mesh_xy, pair: bool):
                          out_specs=xspec, check_vma=False)
 
 
-_FACTORIZED_V_TILE_BYTES = 128 << 20
+_DEFAULT_FACTORIZED_V_TILE_BYTES = 128 << 20
+_FACTORIZED_V_TILE_BYTES = _DEFAULT_FACTORIZED_V_TILE_BYTES
 
 
-def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype):
-    """Rank-local factorized exchange encode ``S_part_y[b, nu_loc]`` tiled <= 128 MiB."""
+def _factorized_v_tile_bytes(room_bytes=None) -> int:
+    """Scale factorized exchange tile cap to ``min(1 GiB, 0.05 * room_bytes)``.
+
+    Honors explicit overrides of :data:`_FACTORIZED_V_TILE_BYTES`.
+    """
+    if int(_FACTORIZED_V_TILE_BYTES) != _DEFAULT_FACTORIZED_V_TILE_BYTES:
+        return max(1, int(_FACTORIZED_V_TILE_BYTES))
+    if room_bytes is None:
+        from common.gpu_utils import device_budget_bytes
+        room_f = float(device_budget_bytes())
+    elif isinstance(room_bytes, (int, float, np.integer, np.floating)):
+        room_f = float(room_bytes)
+    else:
+        return _DEFAULT_FACTORIZED_V_TILE_BYTES
+    if not np.isfinite(room_f):
+        return 1 << 30
+    if room_f <= 0.0:
+        return _DEFAULT_FACTORIZED_V_TILE_BYTES
+    return max(1, min(1 << 30, int(0.05 * room_f)))
+
+
+def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *, tile_bytes: int | None = None):
+    """Rank-local factorized exchange encode ``S_part_y[b, nu_loc]`` tiled to live room."""
     b = int(X_cx.shape[0])
     c_loc = int(X_cx.shape[1])
     nk = int(X_cx.shape[3])
@@ -1324,7 +1346,8 @@ def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype):
     nu_loc = int(psi_v_Y.shape[3])
     elem_bytes = int(jnp.dtype(out_dtype).itemsize)
     per_nu = max(1, elem_bytes * b * nk * ns * c_loc)
-    bn = max(1, min(nu_loc, _FACTORIZED_V_TILE_BYTES // per_nu))
+    cap_bytes = _factorized_v_tile_bytes() if tile_bytes is None else max(1, int(tile_bytes))
+    bn = max(1, min(nu_loc, cap_bytes // per_nu))
     if bn < nu_loc and bn >= 8:
         bn = (bn // 8) * 8
 
@@ -1347,7 +1370,7 @@ def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype):
     return S_part_y
 
 
-def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype):
+def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype, *, tile_bytes: int | None = None):
     """Rank-local factorized exchange decode ``V_part[b, nc, v_loc, nk]`` contracting ``u_blk`` onto ``pv_blk``."""
     b = int(U_x.shape[0])
     nk = int(psi_c_X.shape[0])
@@ -1360,7 +1383,8 @@ def _factorized_v_decode_local(U_x, psi_c_X, psi_v_X_vY, out_dtype):
     # Contract u_blk onto pv_blk first: v_loc = nv / py is py times smaller than nc,
     # cutting decode transient HBM and block count by py x.
     per_mu = max(1, elem_bytes * b * nk * v_loc * ns)
-    bm = max(1, min(mu_loc, _FACTORIZED_V_TILE_BYTES // per_mu))
+    cap_bytes = _factorized_v_tile_bytes() if tile_bytes is None else max(1, int(tile_bytes))
+    bm = max(1, min(mu_loc, cap_bytes // per_mu))
     if bm < mu_loc and bm >= 8:
         bm = (bm // 8) * 8
 

@@ -333,8 +333,9 @@ def test_gw_memory_plan_runA_and_runB_calibrated():
     scr_a = next(s for s in plan_a.stages if "Screening" in s.name)
     assert 41.0e9 <= scr_a.peak_bytes <= 47.0e9, f"Run A Screening={scr_a.peak_bytes / 1e9:.2f} GB"
 
-    # Run B: Staged 19 GB device, 17.5 GB host (measured: Screening 17.08 GB,
-    # Self-Energy 18.19 GB, Host RSS 30.46 GB).
+    # Run B: Staged 19 GB device, 17.5 GB host (with Wave 28B 1x psi_parent saving
+    # 1.14 GB and 0.84 headroom pre-gate: Screening 14.17 GB, Self-Energy 16.47 GB,
+    # Host RSS ~25.0 GB).
     plan_b = build_gw_memory_plan(
         budget_bytes=19.0e9, host_budget_bytes=17.5e9, **base_kw
     )
@@ -343,8 +344,8 @@ def test_gw_memory_plan_runA_and_runB_calibrated():
     )
     scr_b = next(s for s in plan_b.stages if "Screening" in s.name)
     sig_b = next(s for s in plan_b.stages if "Self-energy" in s.name)
-    assert 15.0e9 <= scr_b.peak_bytes <= 19.5e9, f"Run B Screening={scr_b.peak_bytes / 1e9:.2f} GB"
-    assert 17.0e9 <= sig_b.peak_bytes <= 21.0e9, f"Run B Sigma={sig_b.peak_bytes / 1e9:.2f} GB"
+    assert 13.5e9 <= scr_b.peak_bytes <= 19.5e9, f"Run B Screening={scr_b.peak_bytes / 1e9:.2f} GB"
+    assert 15.5e9 <= sig_b.peak_bytes <= 21.0e9, f"Run B Sigma={sig_b.peak_bytes / 1e9:.2f} GB"
     assert plan_b.host_peak_bytes is not None
     assert plan_b_unbounded_host.host_peak_bytes is not None
     assert plan_b.host_peak_bytes < 35.0e9, f"Run B Host={plan_b.host_peak_bytes / 1e9:.2f} GB"

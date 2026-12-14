@@ -643,13 +643,14 @@ def test_w27e_5_parallel_copy_reusable_stage_2strip_subtile_and_cct_scatter_p4(m
     )
     np.testing.assert_array_equal(dst_sc_rand, ref_sc_rand)
 
-    # B) _get_reusable_stage_buf reuses same underlying buffer & clears via runtime.release_stage_caches()
+    # B) _checkout_reusable_stage_buf reuses same underlying buffer & clears via runtime.release_stage_caches()
     collectives.clear_collectives_staging_cache()
-    b0 = collectives._get_reusable_stage_buf((1, 8, 8), np.complex128, slot=0)
-    b1 = collectives._get_reusable_stage_buf((1, 8, 8), np.complex128, slot=1)
-    assert b0.ctypes.data != b1.ctypes.data
-    b0_again = collectives._get_reusable_stage_buf((1, 4, 4), np.complex128, slot=0)
-    assert b0_again.ctypes.data == b0.ctypes.data
+    with collectives._checkout_reusable_stage_buf((1, 8, 8), np.complex128, slot=0) as b0:
+        b0_ptr = b0.ctypes.data
+        with collectives._checkout_reusable_stage_buf((1, 8, 8), np.complex128, slot=1) as b1:
+            assert b0_ptr != b1.ctypes.data
+    with collectives._checkout_reusable_stage_buf((1, 4, 4), np.complex128, slot=0) as b0_again:
+        assert b0_again.ctypes.data == b0_ptr
     assert len(collectives._REUSABLE_STAGE_BUF) == 2
     invoked = runtime.release_stage_caches()
     assert "common.collectives.clear_collectives_staging_cache" in invoked

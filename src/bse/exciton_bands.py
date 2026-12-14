@@ -1883,9 +1883,13 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
         _load_deps()
     if vq_mode == "ongrid":
         return ""
+    from file_io.commit_state import rank0_read_payload
     path = os.path.join(os.path.dirname(os.path.abspath(restart_file)),
                         "zeta_q.h5")
-    if os.path.isfile(path):
+    if rank0_read_payload(
+        path, stage="exciton_bands.zeta.isfile",
+        read=lambda: os.path.isfile(path),
+    ):
         from file_io.isdf_header import read_zeta_storage_metadata
         storage = read_zeta_storage_metadata(path)
         grid = tuple(int(v) for v in kgrid)
@@ -1904,7 +1908,10 @@ def require_zeta_for_interp(restart_file, vq_mode, kgrid) -> str:
                 f"exciton_bands: ζ has {storage['n_q']} rows for a {full}-q grid: {path}")
         if vq_mode == 'interp' and storage['n_q'] != full:
             ibz_v_ok = False
-            if os.path.isfile(restart_file):
+            if rank0_read_payload(
+                restart_file, stage="exciton_bands.restart.isfile",
+                read=lambda: os.path.isfile(restart_file),
+            ):
                 try:
                     from file_io.commit_state import open_h5_settled
                     from symmetry_maps import dataset_q_storage

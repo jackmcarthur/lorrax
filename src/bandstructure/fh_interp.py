@@ -92,6 +92,19 @@ SMALL_KGRID_XLA_MAX_NK = 128
 _WS_DISK_CACHE_VERSION = 1
 
 
+def _summa_panel_bytes(room_bytes) -> int:
+    """Scale 2D SUMMA ``panel_bytes`` to ``max(64 MiB, min(1 GiB, room // 8))``."""
+    floor_b = 64 << 20
+    ceil_b = 1 << 30
+    if isinstance(room_bytes, (int, float, np.integer, np.floating)):
+        room_f = float(room_bytes)
+        if not np.isfinite(room_f):
+            return ceil_b if room_f > 0.0 else floor_b
+        if room_f > 0.0:
+            return max(floor_b, min(ceil_b, int(room_f) // 8))
+    return floor_b
+
+
 def _make_flat_k_ifftn_fast(mesh_xy: Mesh, kgrid_t: tuple[int, int, int],
                             sharding_spec, *, norm: str = "backward"):
     """Flat-k IFFT dispatcher: XLA/cuFFT for small grids (<=128 k), else mathdx."""
@@ -478,7 +491,17 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
             nodes.shape == centroids_arr.shape
             and np.array_equal(nodes, centroids_arr))
         node_lat = cent_lat if same_as_centroids else fft_grid
-    publish = basis_path is not None and not os.path.lexists(basis_path)
+    if basis_path is not None:
+        from file_io.commit_state import rank0_read_payload
+        _basis_exists = bool(rank0_read_payload(
+            basis_path,
+            stage="htransform.galerkin_basis.lexists",
+            read=lambda: os.path.lexists(basis_path),
+            mesh=mesh_xy,
+        ))
+        publish = not _basis_exists
+    else:
+        publish = False
     if basis_path is not None and not publish:
         _prewarm_mesh_cliques(mesh_xy)
         try:
@@ -2263,8 +2286,7 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
     active_slice_arg = ((active_start, active_stop)
                         if active_band_range is not None else None)
     state_k_chunk = min(nk_work, int(tile_units(max(1, nb_co * nb_co * 16), nk_work)))
-    panel_bytes = max(4 * 1024 * 1024,
-                      min(64 * 1024 * 1024, _room_val // 16 if _room_val > 0 else 16 * 1024 * 1024))
+    panel_bytes = _summa_panel_bytes(_room_val)
 
     nb_pad = -(-nb_co // px) * px
     rank_pad = -(-_rank // py) * py
@@ -2911,16 +2933,26 @@ def resolve_qp_hamiltonian_state(
     nb_fit = int(ctilde.shape[1])
     fit0, fit1 = (int(v) for v in basis.band_range)
     mesh_xy = ctilde.sharding.mesh
+    from common.gpu_utils import shared_device_room
+    from file_io.commit_state import rank0_read_payload
+    _path_nonempty = bool(rank0_read_payload(
+        path,
+        stage="htransform.qp_rotations.getsize",
+        read=lambda: os.path.exists(path) and os.path.getsize(path) > 0,
+        mesh=mesh_xy,
+    ))
     use_slab_2d = (
         isinstance(ctilde.sharding, NamedSharding)
         and int(mesh_xy.size) > 1
         and "x" in mesh_xy.axis_names
         and "y" in mesh_xy.axis_names
         and int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"])
-        and os.path.getsize(path) > 0
+        and _path_nonempty
         and getattr(read_qp_rotations_artifact, "__module__", "") == "file_io.restart_bundle"
     )
-    panel_bytes = 16 * 1024 * 1024
+    panel_bytes = _summa_panel_bytes(
+        shared_device_room("resolve_qp_hamiltonian_state.summa_panel")
+    )
     ibz_unfold = getattr(basis, "ibz_unfold", None)
     if ibz_unfold is None and nodes is not None:
         ibz_unfold = getattr(nodes, "ibz_unfold", None)

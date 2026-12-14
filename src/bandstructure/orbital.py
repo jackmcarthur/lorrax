@@ -705,7 +705,7 @@ def _grid_moments_expect_compact_kernel(mesh, route: str, table: dict,
 
 def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                  n_states, mesh, *, B_at_mu, ctilde, log_fn=None,
-                 use_low_mem_eigh: bool = False):
+                 use_low_mem_eigh: bool = False, consume: bool = False):
     """Energies and band diagonals of the fitted states on a uniform q grid.
 
     Returns ``(E (Nq, n_states) Ry, D (n_op, Nq, n_states), newton
@@ -770,7 +770,8 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     )
     if use_grid_fft:
         box_fH = node_fold_box(fH_R, code, grid_plan, mesh)
-        fH_R.delete()
+        if consume and isinstance(fH_R, jax.Array) and not fH_R.is_deleted():
+            fH_R.delete()
     else:
         box_fH = None
 
@@ -907,7 +908,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     jax.block_until_ready(E)
     if box_fH is not None:
         box_fH.delete()
-    else:
+    elif consume and isinstance(fH_R, jax.Array) and not fH_R.is_deleted():
         fH_R.delete()
 
     # Component-batched operator evaluation: accept either a single callable

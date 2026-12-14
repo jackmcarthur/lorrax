@@ -3478,8 +3478,13 @@ def choose_sigma_pole_slabs(
     w_rsrc = getattr(w_tables, "rsrc", None)
     has_2d_tables = (g_rsrc is not None and w_rsrc is not None)
 
+    headroom_target = max(0.0, 0.84 * float(budget) - float(F_bytes))
+    gate_1x1 = min(0.90 * max(0.0, room_before_poles), headroom_target)
+
     if has_2d_tables:
-        # Stage 1: check 1x1 resident "axis" (conj_b=True on CUDA/ROCm) + full poles.
+        # Stage 1: check 1x1 resident "axis" (conj_b=True on CUDA/ROCm) + full poles
+        # against the 84% headroom / 90% room pre-gate so near-budget decks try
+        # 2D sub-tiles before settling for 1x1 axis.
         axis_1x1 = sigma_pass_bytes(
             nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
             n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
@@ -3487,7 +3492,8 @@ def choose_sigma_pole_slabs(
             stores_rows_in_kernel=_stores_in_kern, fused_w=use_fused_w,
             conj_on_load=True, scratch=_scratch_for(local_cols),
         )
-        if pole_bytes + float(axis_1x1["new"]) <= room_before_poles:
+        need_axis_1x1 = pole_bytes + float(axis_1x1["new"])
+        if need_axis_1x1 <= gate_1x1:
             return None
 
         # Stage 2: 2D (N_mu, N_nu) sub-tile "axis" search with N_nu <= N_mu,
@@ -3567,10 +3573,12 @@ def choose_sigma_pole_slabs(
                     col_cuts=col_cuts,
                 ),
                 verify_need_fn=_verify_act,
-                headroom_target_bytes=max(0.0, 0.84 * float(budget) - float(F_bytes)),
+                headroom_target_bytes=headroom_target,
             )
             if chosen is not None:
                 return chosen
+        if need_axis_1x1 <= room_before_poles:
+            return None
 
     # Stage 3: Clean fallback to "face" (with 1D K row-slabs if full poles don't fit).
     price = sigma_pass_bytes(
@@ -3582,11 +3590,15 @@ def choose_sigma_pole_slabs(
         scratch=_scratch_for(local_cols),
     )
     pass_need = float(price["new"])
-    if pole_bytes + pass_need <= room_before_poles:
+    if pole_bytes + pass_need <= gate_1x1:
         return None
     if local_rows < 2:
         return None
-    avail = room_before_poles - pass_need
+    avail = gate_1x1 - pass_need
+    if avail <= 0.0:
+        avail = 0.90 * max(0.0, room_before_poles) - pass_need
+    if avail <= 0.0:
+        avail = room_before_poles - pass_need
     target_k = (
         local_rows if avail <= 0.0
         else min(local_rows, max(2, int(math.ceil(pole_bytes / avail))))
@@ -4138,9 +4150,18 @@ def _integrate_sigma_batches(
                     _p_kind_c = "axis" if _in_layout == "axis" else "yn"
                     if _in_layout == "axis":
                         from gw.subtile_stream import nmu_to_mun_face
+                        _prev_xr = proj_xr_src
                         proj_xr_src = nmu_to_mun_face(
-                            proj_xr_src, mesh_xy, input_layout="axis",
+                            _prev_xr, mesh_xy, input_layout="axis",
                         ).transpose(0, 3, 1, 2)
+                        if (isinstance(_prev_xr, jax.Array)
+                                and _prev_xr is not proj_xr_src
+                                and _prev_xr is not proj_yn_src
+                                and (_carrier is None
+                                     or (_prev_xr is not _carrier.psi_mun
+                                         and _prev_xr is not _carrier.psi_nmu))
+                                and not _prev_xr.is_deleted()):
+                            _prev_xr.delete()
                 else:
                     proj_xr_src = pad_to_axis(_carrier.psi_mun, sigma_axis, axis=3).transpose(0, 3, 1, 2)
                     proj_yn_src = pad_to_axis(_carrier.psi_nmu, sigma_axis, axis=1).transpose(0, 2, 3, 1)
@@ -4828,6 +4849,43 @@ def _nonzero_mask_finite(arr: np.ndarray) -> np.ndarray:
     return arr != 0.0
 
 
+def _pad_chunk_has_nonzero(
+    arr_c: np.ndarray, rm_c: np.ndarray, cm: np.ndarray, all_r: bool, all_c: bool,
+) -> bool:
+    if (not all_r) and (not bool(np.all(rm_c))):
+        if bool(np.any(arr_c[:, ~rm_c, :] != 0)):
+            return True
+    if not all_c:
+        if bool(np.any(arr_c[:, :, ~cm] != 0)):
+            return True
+    return False
+
+
+def _zero_and_validate_pole_chunk(
+    om_c: np.ndarray,
+    b_c: np.ndarray,
+    d_c: np.ndarray | None,
+    rm_c: np.ndarray,
+    cm: np.ndarray,
+    all_r: bool,
+    all_c: bool,
+) -> tuple[int, int]:
+    """Zero any inactive padding lanes in a 16 MiB strip and validate finiteness/positivity."""
+    if not all_r and not bool(np.all(rm_c)):
+        bad_r = ~rm_c
+        om_c[:, bad_r, :] = 0
+        b_c[:, bad_r, :] = 0
+        if d_c is not None:
+            d_c[:, bad_r, :] = 0
+    if not all_c:
+        bad_c = ~cm
+        om_c[:, :, bad_c] = 0
+        b_c[:, :, bad_c] = 0
+        if d_c is not None:
+            d_c[:, :, bad_c] = 0
+    return _validate_pole_chunk(om_c, b_c, d_c)
+
+
 def _validate_pole_chunk(
     om_c: np.ndarray, b_c: np.ndarray, d_c: np.ndarray | None,
 ) -> tuple[int, int]:
@@ -5149,39 +5207,36 @@ class MemoryPoleSource:
                     cm = mask_1d[slices[2]]
                     dev_masks[dev] = (rm, cm, bool(np.all(rm)), bool(np.all(cm)))
 
-                def _apply_host_mask(buf, rm, cm, all_r, all_c, in_place: bool):
+                def _prepare_host_buf(buf, rm, cm, all_r, all_c, in_place: bool):
                     arr = np.asarray(buf)
                     if in_place:
-                        if all_r and all_c:
+                        if (all_r and all_c) or arr.flags.writeable:
                             return arr
-                        if arr.flags.writeable:
-                            if not all_r:
-                                arr[:, ~rm, :] = 0
-                            if not all_c:
-                                arr[:, :, ~cm] = 0
-                            return arr
-                        dirty = (
-                            ((not all_r) and bool(np.any(arr[:, ~rm, :] != 0)))
-                            or ((not all_c) and bool(np.any(arr[:, :, ~cm] != 0)))
-                        )
+                        # Read-only input with padding: check in threaded 16 MiB chunks so
+                        # GPU-zeroed poles take 0 copies and 0 single-threaded host scans.
+                        loc_r = int(arr.shape[1])
+                        loc_c = int(arr.shape[2])
+                        step_r = max(1, (16 << 20) // max(1, loc_c * int(arr.dtype.itemsize)))
+                        chk_tasks = [
+                            (arr[:, r0:min(loc_r, r0 + step_r), :],
+                             rm[r0:min(loc_r, r0 + step_r)], cm, all_r, all_c)
+                            for r0 in range(0, loc_r, step_r)
+                        ]
+                        nw_chk = _cpu_pool_workers(len(chk_tasks), int(arr.nbytes))
+                        if nw_chk > 1:
+                            with ThreadPoolExecutor(max_workers=nw_chk) as pool:
+                                dirty = any(pool.map(lambda t: _pad_chunk_has_nonzero(*t), chk_tasks))
+                        else:
+                            dirty = any(_pad_chunk_has_nonzero(*t) for t in chk_tasks)
                         if not dirty:
                             return arr
-                        arr = np.array(arr, copy=True, order="C")
-                        if not all_r:
-                            arr[:, ~rm, :] = 0
-                        if not all_c:
-                            arr[:, :, ~cm] = 0
-                        return arr
-                    out_arr = np.array(arr, copy=True, order="C")
-                    if not all_r:
-                        out_arr[:, ~rm, :] = 0
-                    if not all_c:
-                        out_arr[:, :, ~cm] = 0
+                    out_arr = np.empty(arr.shape, dtype=arr.dtype, order="C")
+                    _coll._parallel_copy_2d(out_arr, arr)
                     return out_arr
 
                 _CPU_CHUNK_BYTES = 16 * 1024 * 1024
                 local_counts = np.zeros((nq_tot, 2), dtype=np.int64)
-                val_tasks: list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None]] = []
+                val_tasks: list[tuple] = []
                 total_scan_bytes = 0
                 for q in range(nq_tot):
                     om_slot = Omega_p.q_shards[q]
@@ -5198,11 +5253,11 @@ class MemoryPoleSource:
                             d_dst.q_shards[q] = {}
                     for dev, om_buf in om_slot.items():
                         rm, cm, all_r, all_c = dev_masks[dev]
-                        om_arr = _apply_host_mask(om_buf, rm, cm, all_r, all_c, bool(consume))
-                        b_arr = _apply_host_mask(b_slot[dev], rm, cm, all_r, all_c, bool(consume))
+                        om_arr = _prepare_host_buf(om_buf, rm, cm, all_r, all_c, bool(consume))
+                        b_arr = _prepare_host_buf(b_slot[dev], rm, cm, all_r, all_c, bool(consume))
                         d_arr = (
                             None if d_slot is None else
-                            _apply_host_mask(d_slot[dev], rm, cm, all_r, all_c, bool(consume))
+                            _prepare_host_buf(d_slot[dev], rm, cm, all_r, all_c, bool(consume))
                         )
                         om_dst.q_shards[q][dev] = om_arr
                         b_dst.q_shards[q][dev] = b_arr
@@ -5216,6 +5271,12 @@ class MemoryPoleSource:
                             int(om_arr.nbytes) + int(b_arr.nbytes)
                             + (0 if d_arr is None else int(d_arr.nbytes))
                         )
+                        need_zero = (
+                            (not all_r or not all_c)
+                            and om_arr.flags.writeable
+                            and b_arr.flags.writeable
+                            and (d_arr is None or d_arr.flags.writeable)
+                        )
                         for r0 in range(0, local_rows, chunk_rows):
                             r1 = min(local_rows, r0 + chunk_rows)
                             val_tasks.append((
@@ -5223,15 +5284,29 @@ class MemoryPoleSource:
                                 om_arr[:, r0:r1, :],
                                 b_arr[:, r0:r1, :],
                                 None if d_arr is None else d_arr[:, r0:r1, :],
+                                rm[r0:r1],
+                                cm,
+                                True if not need_zero else all_r,
+                                True if not need_zero else all_c,
                             ))
                 n_workers = _cpu_pool_workers(len(val_tasks), total_scan_bytes)
                 if n_workers > 1:
                     with ThreadPoolExecutor(max_workers=n_workers) as pool:
                         val_results = list(
-                            pool.map(lambda t: _validate_pole_chunk(t[1], t[2], t[3]), val_tasks)
+                            pool.map(
+                                lambda t: _zero_and_validate_pole_chunk(
+                                    t[1], t[2], t[3], t[4], t[5], t[6], t[7]
+                                ),
+                                val_tasks,
+                            )
                         )
                 else:
-                    val_results = [_validate_pole_chunk(t[1], t[2], t[3]) for t in val_tasks]
+                    val_results = [
+                        _zero_and_validate_pole_chunk(
+                            t[1], t[2], t[3], t[4], t[5], t[6], t[7]
+                        )
+                        for t in val_tasks
+                    ]
                 for (q, *_), (nf_c, bc_c) in zip(val_tasks, val_results):
                     local_counts[q, 0] += nf_c
                     local_counts[q, 1] += bc_c

@@ -876,16 +876,6 @@ def _checkout_reusable_stage_buf(shape: tuple[int, ...], dtype, *, slot: int = 0
                     _REUSABLE_STAGE_BUF[slot_i] = raw
 
 
-def _get_reusable_stage_buf(shape: tuple[int, ...], dtype, *, slot: int = 0):
-    """Single-call convenience wrapper around :func:`_checkout_reusable_stage_buf`.
-
-    Callers holding staging views across host copies or H2D transfers must use
-    ``with _checkout_reusable_stage_buf(...):`` so the slot stays leased until
-    the transfer finishes.
-    """
-    with _checkout_reusable_stage_buf(shape, dtype, slot=slot) as buf:
-        return buf
-
 
 def _host_copy_workers(max_workers: int | None = None) -> int:
     """Thread count for parallel GIL-free NumPy host copies/scatters."""
@@ -1489,7 +1479,7 @@ def restore_from_host(spill: "HostSpill", *, consume: bool = False):
     try:
         for idx, (device, buf) in enumerate(spill.shards):
             if isinstance(buf, jax.Array):
-                arrays.append(buf)
+                arrays.append(buf if consume else buf.copy())
                 continue
             buf_np = np.asarray(buf)
             if int(buf_np.nbytes) > cap:
@@ -2378,8 +2368,13 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
                 arrays.append(jax.device_put(slot[dev], dev))
         else:
             for dev in local_devices:
-                cat = np.concatenate(
-                    [spill.q_shards[q][dev] for q in range(q0_i, q1_i)], axis=0)
+                q0_arr = spill.q_shards[q0_i][dev]
+                cat = np.empty(
+                    (q1_i - q0_i,) + tuple(int(s) for s in q0_arr.shape[1:]),
+                    dtype=q0_arr.dtype, order="C",
+                )
+                for idx_q, q in enumerate(range(q0_i, q1_i)):
+                    _parallel_copy_2d(cat[idx_q:idx_q + 1], spill.q_shards[q][dev])
                 arrays.append(jax.device_put(cat, dev))
         return jax.make_array_from_single_device_arrays(out_shape, spill.sharding, arrays)
 
@@ -2438,7 +2433,7 @@ def _restore_q_host_spill_direct(spill: QHostSpill, *, consume: bool = False):
         q0_arr = spill.q_shards[0][dev]
         cat = np.empty((nq,) + tuple(int(s) for s in q0_arr.shape[1:]), dtype=q0_arr.dtype)
         for q in range(nq):
-            cat[q:q + 1] = spill.q_shards[q][dev]
+            _parallel_copy_2d(cat[q:q + 1], spill.q_shards[q][dev])
             spill.q_shards[q] = None
         arrays.append(jax.device_put(cat, dev))
         del cat
@@ -2450,7 +2445,13 @@ def _restore_q_host_spill_direct(spill: QHostSpill, *, consume: bool = False):
         if nq == 1:
             cat = spill.q_shards[0][dev]
         else:
-            cat = np.concatenate([spill.q_shards[q][dev] for q in range(nq)], axis=0)
+            q0_arr = spill.q_shards[0][dev]
+            cat = np.empty(
+                (nq,) + tuple(int(s) for s in q0_arr.shape[1:]),
+                dtype=q0_arr.dtype, order="C",
+            )
+            for q in range(nq):
+                _parallel_copy_2d(cat[q:q + 1], spill.q_shards[q][dev])
         arrays.append(jax.device_put(cat, dev))
     out = jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
     if not is_cpu:
@@ -2881,7 +2882,10 @@ def ensure_q_host_spill(obj, *, consume: bool = True) -> QHostSpill:
         for dev, buf in obj.shards:
             raw = np.asarray(buf)
             for q in range(nq):
-                q_shards[q][dev] = np.array(raw[q:q + 1], copy=True, order="C")
+                src_q = raw[q:q + 1]
+                dst_q = np.empty(src_q.shape, dtype=dtype, order="C")
+                _parallel_copy_2d(dst_q, src_q)
+                q_shards[q][dev] = dst_q
         if consume:
             obj.release()
         return QHostSpill(

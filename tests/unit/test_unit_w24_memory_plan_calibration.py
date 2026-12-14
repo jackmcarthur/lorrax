@@ -237,12 +237,20 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     plan_sig_rocm = next(s for s in plan_rocm.stages if s.name == "4. Self-energy Sigma")
     assert min(p.bytes() for _, p in inv_rocm["Sigma tau sweep"]) == plan_sig_rocm.peak_bytes
     assert plan_sig_rocm.peak_bytes <= 66.35e9 and "axis" in plan_sig_rocm.bottleneck
-    # At 70 GB budget both ROCm and CPU stay in axis layout and differ by exactly conj_b_saving.
+    # Wave 28E: at 70 GB budget (0.84*70 = 58.8 GB), ROCm's 1x1 axis (62.77 GB) crosses
+    # the 0.84 headroom gate and upgrades cleanly to 2D sub-tile axis (< 58.8 GB), while CPU
+    # (no 2D sub-tile path) falls back to 1x1 axis (66.12 GB <= 70 GB).
     inv_rocm_70 = stage_prices(d_bigk, 4, budget=70.0e9, mesh_shape=(2, 2), platform="ROCM")
     inv_cpu_70 = stage_prices(d_bigk, 4, budget=70.0e9, mesh_shape=(2, 2), platform="CPU")
+    assert min(p.bytes() for _, p in inv_rocm_70["Sigma tau sweep"]) <= 0.84 * 70.0e9
+    assert min(p.bytes() for _, p in inv_cpu_70["Sigma tau sweep"]) <= 70.0e9
+    # At 85 GB budget (0.84*85 = 71.4 GB > 66.12 GB) both ROCm and CPU stay in 1x1 axis
+    # layout and differ by exactly conj_b_saving.
+    inv_rocm_85 = stage_prices(d_bigk, 4, budget=85.0e9, mesh_shape=(2, 2), platform="ROCM")
+    inv_cpu_85 = stage_prices(d_bigk, 4, budget=85.0e9, mesh_shape=(2, 2), platform="CPU")
     assert (
-        min(p.bytes() for _, p in inv_cpu_70["Sigma tau sweep"])
-        - min(p.bytes() for _, p in inv_rocm_70["Sigma tau sweep"])
+        min(p.bytes() for _, p in inv_cpu_85["Sigma tau sweep"])
+        - min(p.bytes() for _, p in inv_rocm_85["Sigma tau sweep"])
     ) == conj_b_saving
 
 

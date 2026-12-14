@@ -563,11 +563,26 @@ class QirrOperator:
                 arr = np.asarray(V)
                 dev = 0.0
                 scale = 0.0
+                tile_elems = max(1, (16 << 20) // max(1, int(arr.dtype.itemsize)))
+                chunked = int(arr.nbytes) > (64 << 20)
                 for i in range(nq):
                     w_i = arr[i]
                     m_i = arr[int(qn[i])]
-                    dev = float(np.maximum(dev, float(np.max(np.abs(w_i - np.conj(m_i))))))
-                    scale = float(np.maximum(scale, float(np.max(np.abs(w_i)))))
+                    if chunked:
+                        wf = w_i.reshape(-1)
+                        mf = m_i.reshape(-1)
+                        for off in range(0, int(wf.size), tile_elems):
+                            sub_w = wf[off:off + tile_elems]
+                            sub_m = mf[off:off + tile_elems]
+                            d_c = float(np.max(np.abs(sub_w - np.conj(sub_m))))
+                            s_c = float(np.max(np.abs(sub_w)))
+                            if d_c > dev:
+                                dev = d_c
+                            if s_c > scale:
+                                scale = s_c
+                    else:
+                        dev = float(np.maximum(dev, float(np.max(np.abs(w_i - np.conj(m_i))))))
+                        scale = float(np.maximum(scale, float(np.max(np.abs(w_i)))))
                 return dev, scale
             fn = _get_q_conjugate_pair_stats_jit(
                 V_shape=(nq, n_left, n_right),

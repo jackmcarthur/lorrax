@@ -1204,25 +1204,50 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
 
 @lru_cache(maxsize=None)
 def _gslot_faces_kernel(mesh: Mesh, single_face: bool = False):
-    """The 1/P accumulators on the two faces: ONE all-to-all per face.
+    """The 1/P accumulators on the two faces: k-streamed leading-axis ``all_to_all``.
 
     ψ_y ``(nk, n, s, μ_YX)`` → ``PSI_NMU_SPEC`` (bands split over x, the x
     slices of each y tile joined); ψ_x ``(nk, n, s, μ_XY)`` → bands split
     over y, the y slices of each x tile joined, then the local transpose to
-    ``PSI_MUNT_SPEC``.  Values are moved, never recomputed; every operand
-    is 1/P.
+    ``PSI_MUNT_SPEC`` fused inside the ``k`` scan so no full-face intermediate
+    ``fx`` or non-leading ``all_to_all`` repack buffer is materialized.
     """
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+
+    def _stream_ay(ay):
+        if px == 1:
+            return ay
+        nk = int(ay.shape[0])
+
+        def _one_k(_, k):
+            ak = jax.lax.dynamic_slice_in_dim(ay, k, 1, axis=0)[0]
+            return None, jax.lax.all_to_all(ak, "x", split_axis=0, concat_axis=2, tiled=True)
+
+        _, fy = jax.lax.scan(_one_k, None, jnp.arange(nk, dtype=jnp.int32), unroll=1)
+        return fy
+
+    def _stream_ax(ax_):
+        nk = int(ax_.shape[0])
+
+        def _one_k(_, k):
+            ak = jax.lax.dynamic_slice_in_dim(ax_, k, 1, axis=0)[0]
+            fk = (
+                ak if py == 1
+                else jax.lax.all_to_all(ak, "y", split_axis=0, concat_axis=2, tiled=True)
+            )
+            return None, jnp.transpose(fk, (2, 0, 1))
+
+        _, fx_t = jax.lax.scan(_one_k, None, jnp.arange(nk, dtype=jnp.int32), unroll=1)
+        return fx_t
+
     if single_face:
-        def local_1x(ay):
-            return jax.lax.all_to_all(ay, 'x', split_axis=1, concat_axis=3, tiled=True)
-        fn = shard_map(local_1x, mesh=mesh, in_specs=PSI_NMU_ACC_SPEC,
+        fn = shard_map(_stream_ay, mesh=mesh, in_specs=PSI_NMU_ACC_SPEC,
                        out_specs=PSI_NMU_SPEC, check_vma=False)
         return jax.jit(fn, donate_argnums=(0,))
 
     def local(ay, ax_):
-        fx = jax.lax.all_to_all(ax_, 'y', split_axis=1, concat_axis=3, tiled=True)
-        return (jax.lax.all_to_all(ay, 'x', split_axis=1, concat_axis=3, tiled=True),
-                jnp.transpose(fx, (0, 3, 1, 2)))
+        return _stream_ay(ay), _stream_ax(ax_)
+
     fn = shard_map(local, mesh=mesh, in_specs=(PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC),
                    out_specs=(PSI_NMU_SPEC, PSI_MUNT_SPEC), check_vma=False)
     return jax.jit(fn, donate_argnums=(0, 1))

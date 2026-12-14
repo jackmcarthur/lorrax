@@ -784,7 +784,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             budget = float(device_budget_bytes())
             live = float(_mem.room(bucketed=False)) if _mem.run() else None
             room = max(0.0, min(budget - f_bytes, live) if live is not None else (budget - f_bytes))
-            headroom_cap = (0.84 * budget - f_bytes) if budget > 0.0 else None
+            headroom_cap = max(0.0, 0.84 * budget - f_bytes) if budget > 0.0 else None
             w_full_bytes = 16.0 * float(n_w) * float(n_mu_g) * float(n_mu_g) / float(px * py)
 
             def _scratch_for(nu_val: int):
@@ -884,7 +884,10 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     stores_rows_in_kernel=stores_in_kern, fused_w=use_fused_w,
                     conj_on_load=False, scratch=_scratch_for(local_cols),
                 )
-                avail = 0.90 * room - float(pass_face["new"])
+                face_cap = 0.90 * room
+                if headroom_cap is not None and headroom_cap > float(pass_face["new"]):
+                    face_cap = min(face_cap, headroom_cap)
+                avail = face_cap - float(pass_face["new"])
                 target_k = (
                     min(32, len(row_cuts) + 1) if avail <= 0.0
                     else min(32, len(row_cuts) + 1, max(2, int(math.ceil(w_full_bytes / avail))))
@@ -1092,9 +1095,17 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                     _p_kind_c = "axis" if _in_layout == "axis" else "yn"
                                     if _in_layout == "axis":
                                         from .subtile_stream import nmu_to_mun_face
+                                        _prev_xr = proj_xr_src
                                         proj_xr_src = nmu_to_mun_face(
-                                            proj_xr_src, mesh_xy, input_layout="axis",
+                                            _prev_xr, mesh_xy, input_layout="axis",
                                         ).transpose(0, 3, 1, 2)
+                                        if (isinstance(_prev_xr, jax.Array)
+                                                and _prev_xr is not proj_xr_src
+                                                and _prev_xr is not proj_yn_src
+                                                and _prev_xr is not _carrier.psi_mun
+                                                and _prev_xr is not _carrier.psi_nmu
+                                                and not _prev_xr.is_deleted()):
+                                            _prev_xr.delete()
                                 else:
                                     proj_xr_src, proj_yn_src = _pad_proj_faces_program(
                                         mesh_xy, window, _in_layout,
@@ -1165,7 +1176,10 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                     del psi_right_c, proj_right_c, col_spec_dev
                         finally:
                             for _src_arr in (proj_xr_src, proj_yn_src):
-                                if isinstance(_src_arr, jax.Array) and not _src_arr.is_deleted():
+                                if (isinstance(_src_arr, jax.Array)
+                                        and _src_arr is not _carrier.psi_mun
+                                        and _src_arr is not _carrier.psi_nmu
+                                        and not _src_arr.is_deleted()):
                                     _src_arr.delete()
                             gc.collect()
                     else:
@@ -1694,6 +1708,139 @@ def _active_band_ceiling(parent_w: np.ndarray, nb_full: int, mesh_xy: Mesh) -> i
     return min(nb_pad, int(nb_full))
 
 
+_SLICE_BAND_TEMP_CAP_BYTES = 256 << 20
+
+
+def _slice_nmu_chunked(g_nmu_loc, *, px: int, src_x: int, dst_x: int,
+                       cap_bytes: int = _SLICE_BAND_TEMP_CAP_BYTES):
+    """Chunked ``ordered_psum_scatter`` along ``(k, dst_x)`` with bounded temp."""
+    from lxkit import ordered_psum_scatter
+
+    nk, _, ns, mu_y = (int(v) for v in g_nmu_loc.shape)
+    nb_sum = px * dst_x
+    ix = jax.lax.axis_index("x")
+    g_x = jnp.arange(nb_sum, dtype=jnp.int32).reshape(px, dst_x)
+    lo_x = ix * src_x
+    mine_x = (g_x >= lo_x) & (g_x < lo_x + src_x)
+    idx_x = jnp.where(mine_x, g_x - lo_x, jnp.int32(0))
+
+    itemsize = int(jnp.dtype(g_nmu_loc.dtype).itemsize)
+    per_d = max(1, px * ns * mu_y * itemsize)
+    d_chunk = max(1, min(dst_x, int(cap_bytes // per_d)))
+    n_full = dst_x // d_chunk
+    rem = dst_x % d_chunk
+    z = jnp.int32(0)
+    out = jnp.empty((nk, dst_x, ns, mu_y), dtype=g_nmu_loc.dtype)
+
+    if n_full > 0:
+        n_full_i32 = jnp.int32(n_full)
+        d_chunk_i32 = jnp.int32(d_chunk)
+
+        def _step(acc, step_idx):
+            k = step_idx // n_full_i32
+            di = step_idx % n_full_i32
+            d0 = di * d_chunk_i32
+            gk = jax.lax.dynamic_slice_in_dim(g_nmu_loc, k, 1, axis=0)[0]
+            m_sl = jax.lax.dynamic_slice(mine_x, (z, d0), (px, d_chunk))
+            i_sl = jax.lax.dynamic_slice(idx_x, (z, d0), (px, d_chunk))
+            contrib = jnp.where(
+                m_sl[:, :, None, None],
+                jnp.take(gk, i_sl, axis=0),
+                jnp.zeros((), gk.dtype),
+            )
+            part = ordered_psum_scatter(contrib, "x", scatter_dimension=0, tiled=False)
+            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, d0, z, z)), None
+
+        out, _ = jax.lax.scan(
+            _step, out, jnp.arange(nk * n_full, dtype=jnp.int32), unroll=1,
+        )
+    if rem > 0:
+        d0_rem = jnp.int32(n_full * d_chunk)
+        m_rem = jax.lax.dynamic_slice(mine_x, (z, d0_rem), (px, rem))
+        i_rem = jax.lax.dynamic_slice(idx_x, (z, d0_rem), (px, rem))
+
+        def _step_rem(acc, k):
+            gk = jax.lax.dynamic_slice_in_dim(g_nmu_loc, k, 1, axis=0)[0]
+            contrib = jnp.where(
+                m_rem[:, :, None, None],
+                jnp.take(gk, i_rem, axis=0),
+                jnp.zeros((), gk.dtype),
+            )
+            part = ordered_psum_scatter(contrib, "x", scatter_dimension=0, tiled=False)
+            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, d0_rem, z, z)), None
+
+        out, _ = jax.lax.scan(
+            _step_rem, out, jnp.arange(nk, dtype=jnp.int32), unroll=1,
+        )
+    return out
+
+
+def _slice_mun_chunked(g_mun_loc, *, py: int, src_y: int, dst_y: int,
+                       cap_bytes: int = _SLICE_BAND_TEMP_CAP_BYTES):
+    """Chunked ``ordered_psum_scatter`` along ``(k, dst_y)`` with bounded temp."""
+    from lxkit import ordered_psum_scatter
+
+    nk, ns, mu_x, _ = (int(v) for v in g_mun_loc.shape)
+    nb_sum = py * dst_y
+    iy = jax.lax.axis_index("y")
+    g_y = jnp.arange(nb_sum, dtype=jnp.int32).reshape(py, dst_y)
+    lo_y = iy * src_y
+    mine_y = (g_y >= lo_y) & (g_y < lo_y + src_y)
+    idx_y = jnp.where(mine_y, g_y - lo_y, jnp.int32(0))
+
+    itemsize = int(jnp.dtype(g_mun_loc.dtype).itemsize)
+    per_d = max(1, py * ns * mu_x * itemsize)
+    d_chunk = max(1, min(dst_y, int(cap_bytes // per_d)))
+    n_full = dst_y // d_chunk
+    rem = dst_y % d_chunk
+    z = jnp.int32(0)
+    out = jnp.empty((nk, ns, mu_x, dst_y), dtype=g_mun_loc.dtype)
+
+    if n_full > 0:
+        n_full_i32 = jnp.int32(n_full)
+        d_chunk_i32 = jnp.int32(d_chunk)
+
+        def _step(acc, step_idx):
+            k = step_idx // n_full_i32
+            di = step_idx % n_full_i32
+            d0 = di * d_chunk_i32
+            gk = jax.lax.dynamic_slice_in_dim(g_mun_loc, k, 1, axis=0)[0]
+            m_sl = jax.lax.dynamic_slice(mine_y, (z, d0), (py, d_chunk))
+            i_sl = jax.lax.dynamic_slice(idx_y, (z, d0), (py, d_chunk))
+            taken = jnp.transpose(jnp.take(gk, i_sl, axis=2), (2, 0, 1, 3))
+            contrib = jnp.where(
+                m_sl[:, None, None, :],
+                taken,
+                jnp.zeros((), gk.dtype),
+            )
+            part = ordered_psum_scatter(contrib, "y", scatter_dimension=0, tiled=False)
+            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, z, z, d0)), None
+
+        out, _ = jax.lax.scan(
+            _step, out, jnp.arange(nk * n_full, dtype=jnp.int32), unroll=1,
+        )
+    if rem > 0:
+        d0_rem = jnp.int32(n_full * d_chunk)
+        m_rem = jax.lax.dynamic_slice(mine_y, (z, d0_rem), (py, rem))
+        i_rem = jax.lax.dynamic_slice(idx_y, (z, d0_rem), (py, rem))
+
+        def _step_rem(acc, k):
+            gk = jax.lax.dynamic_slice_in_dim(g_mun_loc, k, 1, axis=0)[0]
+            taken = jnp.transpose(jnp.take(gk, i_rem, axis=2), (2, 0, 1, 3))
+            contrib = jnp.where(
+                m_rem[:, None, None, :],
+                taken,
+                jnp.zeros((), gk.dtype),
+            )
+            part = ordered_psum_scatter(contrib, "y", scatter_dimension=0, tiled=False)
+            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, z, z, d0_rem)), None
+
+        out, _ = jax.lax.scan(
+            _step_rem, out, jnp.arange(nk, dtype=jnp.int32), unroll=1,
+        )
+    return out
+
+
 @lru_cache(maxsize=32)
 def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int,
                                input_layout: str = "face", single_face: bool = False):
@@ -1721,19 +1868,7 @@ def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int,
         def _slice_local_1x(g_nmu_loc):
             if px == 1:
                 return g_nmu_loc[:, :nb_sum, :, :]
-            ix = jax.lax.axis_index("x")
-            g_x = jnp.arange(nb_sum, dtype=jnp.int32).reshape(px, dst_x)
-            lo_x = ix * src_x
-            mine_x = (g_x >= lo_x) & (g_x < lo_x + src_x)
-            idx_x = jnp.where(mine_x, g_x - lo_x, jnp.int32(0))
-            contrib_x = jnp.where(
-                mine_x[None, :, :, None, None],
-                jnp.take(g_nmu_loc, idx_x, axis=1),
-                jnp.zeros((), g_nmu_loc.dtype),
-            )
-            return jax.lax.psum_scatter(
-                contrib_x, "x", scatter_dimension=1, tiled=False
-            )  # exact-reduce: disjoint band owners along x, zeros elsewhere
+            return _slice_nmu_chunked(g_nmu_loc, px=px, src_x=src_x, dst_x=dst_x)
 
         return jax.jit(_slice_local_1x, in_shardings=(nmu_sh,), out_shardings=nmu_sh)
 
@@ -1769,36 +1904,12 @@ def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int,
         if py == 1:
             mun_out = g_mun_loc[:, :, :, :nb_sum]
         else:
-            iy = jax.lax.axis_index("y")
-            g_y = jnp.arange(nb_sum, dtype=jnp.int32).reshape(py, dst_y)
-            lo_y = iy * src_y
-            mine_y = (g_y >= lo_y) & (g_y < lo_y + src_y)
-            idx_y = jnp.where(mine_y, g_y - lo_y, jnp.int32(0))
-            contrib_y = jnp.where(
-                mine_y[None, None, None, :, :],
-                jnp.take(g_mun_loc, idx_y, axis=3),
-                jnp.zeros((), g_mun_loc.dtype),
-            )
-            mun_out = jax.lax.psum_scatter(
-                contrib_y, "y", scatter_dimension=3, tiled=False
-            )  # exact-reduce: disjoint band owners along y, zeros elsewhere
+            mun_out = _slice_mun_chunked(g_mun_loc, py=py, src_y=src_y, dst_y=dst_y)
 
         if px == 1:
             nmu_out = g_nmu_loc[:, :nb_sum, :, :]
         else:
-            ix = jax.lax.axis_index("x")
-            g_x = jnp.arange(nb_sum, dtype=jnp.int32).reshape(px, dst_x)
-            lo_x = ix * src_x
-            mine_x = (g_x >= lo_x) & (g_x < lo_x + src_x)
-            idx_x = jnp.where(mine_x, g_x - lo_x, jnp.int32(0))
-            contrib_x = jnp.where(
-                mine_x[None, :, :, None, None],
-                jnp.take(g_nmu_loc, idx_x, axis=1),
-                jnp.zeros((), g_nmu_loc.dtype),
-            )
-            nmu_out = jax.lax.psum_scatter(
-                contrib_x, "x", scatter_dimension=1, tiled=False
-            )  # exact-reduce: disjoint band owners along x, zeros elsewhere
+            nmu_out = _slice_nmu_chunked(g_nmu_loc, px=px, src_x=src_x, dst_x=dst_x)
         return mun_out, nmu_out
 
     return jax.jit(_slice_local, in_shardings=(mun_sh, nmu_sh),

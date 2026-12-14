@@ -1197,9 +1197,17 @@ def _gn_ppm_fit_kernel_ordered(Wc0_qmunu, Wc_probe_qmunu, z_probe, fallback,
     bit-identical.
     """
     Wc_probe = jnp.asarray(Wc_probe_qmunu, dtype=jnp.complex128)
+    n_mu = int(Wc_probe.shape[-1])
+    mu_log = (mu_active_mask if mu_active_mask is not None
+              else jnp.arange(n_mu) < n_log)
+    mode_mask = mu_log[:, None] & mu_log[None, :]
     Wc_probe_adj = jnp.conj(transpose_xy(Wc_probe, xy_mesh))
     herm = 0.5 * (Wc_probe + Wc_probe_adj)
-    anti = 0.5 * (Wc_probe - Wc_probe_adj)
+    anti = jnp.where(
+        mode_mask,
+        0.5 * (Wc_probe - Wc_probe_adj),
+        jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
+    )
     (omega_vals, B_vals, good, n_good, n_modes,
      omega_min, omega_max, pair_rel_min) = _gn_ppm_fit_kernel(
         Wc0_qmunu, herm, z_probe, fallback, n_log, mu_active_mask)
@@ -1470,6 +1478,21 @@ _HOST_POOL: ThreadPoolExecutor | None = None
 _HOST_POOL_WORKERS: int = 0
 _HOST_CHUNK_BYTES = 16 * 1024 * 1024
 _HOST_RADIX_EXTRACT_LIMIT = 4_000_000
+
+
+def _shutdown_host_cpu_pool() -> None:
+    """Cleanly shut down the reusable GN-PPM host chunk worker pool on exit."""
+    global _HOST_POOL, _HOST_POOL_WORKERS
+    with _HOST_POOL_LOCK:
+        pool = _HOST_POOL
+        _HOST_POOL = None
+        _HOST_POOL_WORKERS = 0
+    if pool is not None:
+        pool.shutdown(wait=True)
+
+
+import atexit as _atexit
+_atexit.register(_shutdown_host_cpu_pool)
 
 
 def _host_cpu_workers() -> int:
@@ -2473,7 +2496,16 @@ def finalize_host_staged_gn_ppm_fit(
                                 if nz.size * 8 <= inter_3d.nbytes:
                                     tail_records[q_idx][dev] = nz
                                 else:
-                                    tail_records[q_idx][dev] = np.ascontiguousarray(inter_3d != 0, dtype=bool)
+                                    m_loc_i, n_loc_i = int(inter_3d.shape[1]), int(inter_3d.shape[2])
+                                    dst_b = np.empty((1, m_loc_i, n_loc_i), dtype=bool, order="C")
+                                    rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
+                                    par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
+
+                                    def _fill_nz_b(r0: int, r1: int, _src=inter_3d[0], _dst=dst_b[0]):
+                                        np.not_equal(_src[r0:r1], 0, out=_dst[r0:r1])
+
+                                    _map_host_chunks(_fill_nz_b, rngs_i, workers=workers, parallel=par_i)
+                                    tail_records[q_idx][dev] = dst_b
                             rescued = ~tail_sel
                             if np.any(rescued):
                                 any_retained_loc = True
@@ -2535,10 +2567,19 @@ def finalize_host_staged_gn_ppm_fit(
                     def _run_bit_mask(bit_val: int) -> dict:
                         sp_b = collectives.allocate_q_host_spill(Omega_host.shape, bool, sh_3d)
                         for q in range(nq):
-                            sp_b.q_shards[q] = {
-                                d: np.ascontiguousarray((a & bit_val) != 0, dtype=bool)
-                                for d, a in cand_all[q].items()
-                            }
+                            slot_b = {}
+                            for d, a in cand_all[q].items():
+                                m_loc_i, n_loc_i = int(a.shape[1]), int(a.shape[2])
+                                dst_b = np.empty((1, m_loc_i, n_loc_i), dtype=bool, order="C")
+                                rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
+                                par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
+
+                                def _extract_bit(r0: int, r1: int, _src=a[0], _dst=dst_b[0], _bv=bit_val):
+                                    np.not_equal(_src[r0:r1] & _bv, 0, out=_dst[r0:r1])
+
+                                _map_host_chunks(_extract_bit, rngs_i, workers=workers, parallel=par_i)
+                                slot_b[d] = dst_b
+                            sp_b.q_shards[q] = slot_b
                         m_dev = collectives.restore_q_host_spill_streaming(sp_b, consume=True)
                         inter_dev = None
                         try:
@@ -2557,13 +2598,20 @@ def finalize_host_staged_gn_ppm_fit(
                     hi_spill = _run_bit_mask(2)
                     del cand_all
                     for q in range(nq):
-                        inter_q = {
-                            d: (
-                                lo_spill.q_shards[q][d].astype(np.uint8)
-                                | (hi_spill.q_shards[q][d].astype(np.uint8) << 1)
-                            )
-                            for d in lo_spill.q_shards[q]
-                        }
+                        inter_q = {}
+                        for d in lo_spill.q_shards[q]:
+                            lo_a = lo_spill.q_shards[q][d]
+                            hi_a = hi_spill.q_shards[q][d]
+                            m_loc_i, n_loc_i = int(lo_a.shape[1]), int(lo_a.shape[2])
+                            comb = np.empty((1, m_loc_i, n_loc_i), dtype=np.uint8, order="C")
+                            rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 1, _chunk_bytes)
+                            par_i = (workers > 1) and (m_loc_i * n_loc_i >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
+
+                            def _comb_bits(r0: int, r1: int, _lo=lo_a[0], _hi=hi_a[0], _dst=comb[0]):
+                                _dst[r0:r1] = _lo[r0:r1].astype(np.uint8) | (_hi[r0:r1].astype(np.uint8) << 1)
+
+                            _map_host_chunks(_comb_bits, rngs_i, workers=workers, parallel=par_i)
+                            inter_q[d] = comb
                         _absorb_q(q, inter_q, info_all[q])
                         info_all[q] = None
                         collectives.release_q_slice(lo_spill, q, q + 1)
@@ -2637,17 +2685,21 @@ def finalize_host_staged_gn_ppm_fit(
                             b_buf = np.array(b_buf, copy=True, order="C")
                             b_slot[dev] = b_buf
                         if sel.dtype == bool:
-                            if om_buf.flags.c_contiguous and b_buf.flags.c_contiguous:
-                                nz = np.flatnonzero(sel)
-                                om_flat = om_buf.reshape(-1)
-                                b_flat = b_buf.reshape(-1)
-                                scale = anchor_f64 / np.asarray(om_flat[nz], dtype=np.float64)
-                                b_flat[nz] *= scale
-                                om_flat[nz] = anchor_f64
-                            else:
-                                scale = anchor_f64 / np.asarray(om_buf[sel], dtype=np.float64)
-                                b_buf[sel] *= scale
-                                om_buf[sel] = anchor_f64
+                            m_loc_i, n_loc_i = int(om_buf.shape[1]), int(om_buf.shape[2])
+                            rngs_i = _row_chunk_ranges(m_loc_i, n_loc_i, 24, _chunk_bytes)
+                            par_i = (workers > 1) and (m_loc_i * n_loc_i * 24 >= 2 * 1024 * 1024 or len(rngs_i) >= 4)
+
+                            def _apply_bool_chunk(r0: int, r1: int, _om=om_buf[0], _b=b_buf[0], _s=sel[0]):
+                                s_c = _s[r0:r1]
+                                if not np.any(s_c):
+                                    return
+                                om_c = _om[r0:r1]
+                                b_c = _b[r0:r1]
+                                scale_c = anchor_f64 / np.asarray(om_c[s_c], dtype=np.float64)
+                                b_c[s_c] *= scale_c
+                                om_c[s_c] = anchor_f64
+
+                            _map_host_chunks(_apply_bool_chunk, rngs_i, workers=workers, parallel=par_i)
                         else:
                             nz = sel
                             if om_buf.flags.c_contiguous and b_buf.flags.c_contiguous:
