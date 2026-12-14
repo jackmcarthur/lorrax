@@ -836,6 +836,7 @@ class RationalKrylovPredictor:
             np.asarray(gather_to_host(_col_norm2_axis1(rhs)), dtype=np.float64))
         self._zs: list[complex] = []
         self._xs: list[jax.Array] = []
+        self._resids: list[float] = []
         self._G = np.zeros((self.nu, 0, 0), dtype=np.complex128)
         self._p = np.zeros((self.nu, 0), dtype=np.complex128)
 
@@ -843,7 +844,7 @@ class RationalKrylovPredictor:
         return len(self._zs)
 
     def add(self, z: complex, x: jax.Array, *, r_pred_ratio: float | None = None,
-            min_add_ratio: float = 1e-4) -> bool:
+            min_add_ratio: float = 1e-4, anchor_resid: float | None = None) -> bool:
         """Record a converged anchor ``X(z)`` if capacity allows, ``z`` is distinct,
         and (when ``len >= 2``) the prior prediction wasn't already ``< min_add_ratio``."""
         if self.max_anchors <= 0 or len(self._zs) >= self.max_anchors:
@@ -870,6 +871,8 @@ class RationalKrylovPredictor:
         self._p = np.concatenate([self._p, p_new[:, None]], axis=1)
         self._zs.append(zc)
         self._xs.append(x)
+        r_val = float(anchor_resid) if anchor_resid is not None else float("nan")
+        self._resids.append(float(_broadcast_rank0_host(np.asarray(r_val, dtype=np.float64))))
         return True
 
     def _solve_coeffs(self, z_new: complex, *, target_rhs: jax.Array | None = None,
@@ -945,8 +948,23 @@ class RationalKrylovPredictor:
             return None, None, max_rel
         c_l1 = float(np.max(np.sum(np.abs(coeffs), axis=1)))
         min_rel = float(np.min(rel_pred[keep_col]))
-        meta = dict(dz=dz, use_border=use_border, c_l1=c_l1, min_rel=min_rel, max_rel=max_rel)
+        meta = dict(dz=dz, use_border=use_border, c_l1=c_l1, min_rel=min_rel,
+                    max_rel=max_rel, A=A, ds=ds, A_eq=A_eq)
         return coeffs, meta, max_rel
+
+    def _analytic_r0_err_bound(self, coeffs: np.ndarray, *,
+                               solver_tol: float, use_border: bool,
+                               cur_resid: float | None = None) -> float:
+        L = len(self._zs)
+        res_vec = np.array(
+            [r if np.isfinite(r) else float(solver_tol) for r in self._resids],
+            dtype=np.float64,
+        )
+        err = np.sum(np.abs(coeffs[:, :L]) * res_vec[None, :], axis=1)
+        if use_border:
+            cr = float(cur_resid) if (cur_resid is not None and np.isfinite(cur_resid)) else float(solver_tol)
+            err = err + np.abs(coeffs[:, L]) * cr
+        return float(np.max(err)) if err.size else 0.0
 
     def predict_x0(self, z_new: complex, *, target_rhs: jax.Array | None = None,
                    cur_sol: jax.Array | None = None, min_gain: float = 0.5) -> jax.Array | None:
@@ -958,8 +976,8 @@ class RationalKrylovPredictor:
 
     def predict_x0_and_r0(self, z_new: complex, *, target_rhs: jax.Array | None = None,
                           cur_sol: jax.Array | None = None, min_gain: float = 0.5,
-                          solver_tol: float | None = None):
-        """Predict ``(x0, r0_analytic_or_None, max_rel_pred)`` with zero matvecs."""
+                          solver_tol: float | None = None, cur_resid: float | None = None):
+        """Predict ``(x0, r0_analytic_or_None, max_rel_pred)`` with rigorous residual bound."""
         coeffs, meta, max_rel = self._solve_coeffs(
             z_new, target_rhs=target_rhs, cur_sol=cur_sol, min_gain=min_gain)
         if coeffs is None:
@@ -967,8 +985,17 @@ class RationalKrylovPredictor:
         L = len(self._zs)
         c_x_host = coeffs[:, :L]
         c_cur_host = coeffs[:, L] if meta["use_border"] else None
-        can_r0 = (solver_tol is not None
-                  and meta["c_l1"] * float(solver_tol) < 0.1 * max(meta["min_rel"], 1e-15))
+        # Rigorous true-residual guarantee: ||(b - A x0) - r0_analytic|| / ||b|| <=
+        # sum_l |c_l| * resid_l. Requiring < 0.20 * solver_tol ensures the final true
+        # residual stays <= 0.20*tol + 0.25*tol = 0.45*tol < tol!
+        if solver_tol is not None:
+            r_err = self._analytic_r0_err_bound(
+                coeffs, solver_tol=float(solver_tol),
+                use_border=meta["use_border"], cur_resid=cur_resid)
+            can_r0 = (r_err < 0.20 * float(solver_tol)
+                      and r_err < 0.1 * max(meta["min_rel"], 1e-15))
+        else:
+            can_r0 = False
         if not can_r0:
             c_dev = _put_replicated(c_x_host, self.rhs)
             x0 = _combine_anchors_jit(c_dev, tuple(self._xs))
@@ -991,9 +1018,68 @@ class RationalKrylovPredictor:
         )
         return x0, r0, max_rel
 
+    def predict_x0_and_slope_x0(self, z_new: complex, *, min_gain: float = 0.5,
+                                solver_tol: float | None = None,
+                                with_slope: bool = False):
+        """Predict ``(x0, r0_or_None, max_rel, x0_sq_or_None)`` with ZERO extra device dots.
+
+        Uses ``X_pred(z) = sum_l c_l X_l`` on host as a zero-sync proxy RHS for Solve 2
+        ``(z I - H) X^(2) = X(z)``, reusing the already-equilibrated Gram matrix ``A_eq``.
+        """
+        coeffs, meta, max_rel = self._solve_coeffs(z_new, min_gain=min_gain)
+        if coeffs is None:
+            return None, None, max_rel, None
+        L = len(self._zs)
+        c_x_host = coeffs[:, :L]
+        if solver_tol is not None:
+            r_err = self._analytic_r0_err_bound(
+                coeffs, solver_tol=float(solver_tol), use_border=False)
+            can_r0 = (r_err < 0.20 * float(solver_tol)
+                      and r_err < 0.1 * max(meta["min_rel"], 1e-15))
+        else:
+            can_r0 = False
+        if can_r0:
+            dz = meta["dz"]
+            c_r_xs = c_x_host * dz[None, :]
+            c_r_b = -np.sum(c_x_host, axis=1)
+            x0, r0 = _combine_x0_and_r0_jit(
+                _put_replicated(c_x_host, self.rhs),
+                _put_replicated(c_r_xs, self.rhs),
+                _put_replicated(c_r_b, self.rhs),
+                self.rhs, None, tuple(self._xs), None, None,
+            )
+        else:
+            x0 = _combine_anchors_jit(_put_replicated(c_x_host, self.rhs), tuple(self._xs))
+            r0 = None
+
+        x0_sq = None
+        if with_slope and L >= 2:
+            # Zero-sync Solve-2 warm start: f_sq[j, m] = <dz_m X_m + B, sum_l c_l X_l>
+            dz = meta["dz"]
+            Gc = np.einsum("jml,jl->jm", self._G, c_x_host)            # (nu, L)
+            pc = np.sum(self._p * c_x_host, axis=1)                    # (nu,)
+            f_sq = np.conj(dz)[None, :] * Gc + pc[:, None]             # (nu, L)
+            t2_sq = np.real(np.sum(np.conj(c_x_host) * Gc, axis=1))    # (nu,)
+            A, ds, A_eq = meta["A"], meta["ds"], meta["A_eq"]
+            try:
+                d_all = np.linalg.solve(A_eq, (f_sq / ds)[..., None])[..., 0] / ds
+            except np.linalg.LinAlgError:
+                d_all = np.zeros_like(c_x_host)
+            Ad = np.einsum("jlm,jm->jl", A, d_all)
+            r2_sq = np.real(t2_sq - 2.0 * np.real(np.sum(np.conj(d_all) * f_sq, axis=1))
+                            + np.real(np.sum(np.conj(d_all) * Ad, axis=1)))
+            ok_sq = np.all(np.isfinite(d_all), axis=1) & np.isfinite(r2_sq) & (t2_sq > 0.0)
+            rel_sq = np.sqrt(np.maximum(r2_sq, 0.0) / np.where(t2_sq > 0.0, t2_sq, 1.0))
+            keep_sq = _broadcast_rank0_host(ok_sq & (rel_sq < float(min_gain)))
+            d_use = _broadcast_rank0_host(np.where(keep_sq[:, None], d_all, 0.0 + 0.0j))
+            if np.any(keep_sq):
+                x0_sq = _combine_anchors_jit(_put_replicated(d_use, self.rhs), tuple(self._xs))
+        return x0, r0, max_rel, x0_sq
+
     def clear(self) -> None:
         self._zs.clear()
         self._xs.clear()
+        self._resids.clear()
         self._G = np.zeros((self.nu, 0, 0), dtype=np.complex128)
         self._p = np.zeros((self.nu, 0), dtype=np.complex128)
 

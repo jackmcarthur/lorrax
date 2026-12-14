@@ -519,12 +519,13 @@ def _probe_scaling_bytes(data, mesh):
 
 
 def _choose_gmres_batch_size(dq: dict, mesh_xy: Mesh, chunk: int,
-                             *, m_restart: int = 48, cap: int = 16) -> int:
+                             *, m_restart: int = 48, cap: int = 96) -> int:
     """Choose batched-GMRES trial width ``B in [1, cap]`` from agreed GPU room.
 
     Keeps the Z-free restarted Krylov workspace ``(m_restart + 5) * B`` pair
     vectors within ``min(4 GiB, 20% of agreed room)`` per rank, preferring a
-    clean divisor of ``chunk`` to minimize tail padding and saturate GPU warps.
+    clean divisor of ``chunk`` to minimize tail padding, amortize per-iteration
+    NCCL collective latency, and saturate all GPU SMs.
     """
     from lxkit import memory as _lx_memory
     chunk = max(1, int(chunk))
@@ -544,7 +545,7 @@ def _choose_gmres_batch_size(dq: dict, mesh_xy: Mesh, chunk: int,
         budget_b = 4 << 30
     b_max = max(1, min(int(cap), chunk, budget_b // per_b_bytes))
     best = 1
-    for cand in (16, 12, 8, 6, 4, 2, 1):
+    for cand in (96, 64, 48, 32, 24, 16, 12, 8, 6, 4, 2, 1):
         if cand <= b_max:
             if chunk % cand == 0:
                 return cand
@@ -728,12 +729,14 @@ def _plan_probe_chunk(context, requested, *, n_pad, carry_bytes, stack_bytes):
         seed = seed_program.lower(probes, psi("psi_c_X", sh.psi_x),
                                   psi("psi_v_X", sh.psi_x), abstract(dq["V_q0"]),
                                   *seed_args).compile()
-        # Match runtime (x0, r0, r0_valid) pytree when Rational-Krylov x0 is active so _block compiles ONCE.
+        # Match runtime (x0, r0, r0_valid[, x0_sq]) pytree when Rational-Krylov x0 is active.
         rhs_bytes = 32*chunk*nc*nv*nk//p
         rk_fits = bool(use_rk_x0 and rhs_bytes <= (1 << 30))
         if rk_fits:
             r0_valid_s = jax.ShapeDtypeStruct((), jnp.bool_, sharding=NamedSharding(mesh, P()))
-            solve = solver.lower(rhs, diag, scalar, args, deflation, rhs, rhs, r0_valid_s).compile()
+            x0_sq_s = rhs if slope else None
+            solve = solver.lower(rhs, diag, scalar, args, deflation,
+                                 rhs, rhs, r0_valid_s, x0_sq_s).compile()
         else:
             solve = solver.lower(rhs, diag, scalar, args, deflation).compile()
         project = (_get_branch_projection_program(context["snapshot"], sh)
@@ -1188,8 +1191,8 @@ def sweep_q_wedge(
                 else:
                     defl_cur = None
                 if rk_pred is not None:
-                    x0_p, r0_p, rel_pred = rk_pred.predict_x0_and_r0(
-                        complex(z), solver_tol=gmres_tol)
+                    x0_p, r0_p, rel_pred, x0_sq_p = rk_pred.predict_x0_and_slope_x0(
+                        complex(z), solver_tol=gmres_tol, with_slope=with_slope)
                     if x0_p is None:
                         x0_cur = jnp.zeros_like(rhs)
                         r0_cur = rhs
@@ -1200,8 +1203,12 @@ def sweep_q_wedge(
                     else:
                         x0_cur, r0_cur = x0_p, rhs
                         r0_valid_cur = _put_replicated(np.bool_(False), rhs)
+                    x0_sq_cur = (
+                        (jnp.zeros_like(rhs) if x0_sq_p is None else x0_sq_p)
+                        if with_slope else None
+                    )
                 else:
-                    x0_cur, r0_cur, r0_valid_cur, rel_pred = None, None, None, None
+                    x0_cur, r0_cur, r0_valid_cur, x0_sq_cur, rel_pred = None, None, None, None, None
                 want_pair = bool(rk_pred is not None and len(rk_pred) < rk_pred.max_anchors)
                 result = apply_screening_resolvent_block(
                     G, complex(z), dq, matvec, diag_hq, gen, snapshot, sh,
@@ -1218,11 +1225,13 @@ def sweep_q_wedge(
                     x0=x0_cur,
                     r0=r0_cur,
                     r0_valid=r0_valid_cur,
+                    x0_sq=x0_sq_cur,
                     return_pair_solution=want_pair)
                 W_tile, resids, iters = result[:3]
                 if want_pair:
                     x_sol = result[4] if with_slope else result[3]
-                    rk_pred.add(complex(z), x_sol, r_pred_ratio=rel_pred)
+                    anc_res = float(np.max(np.asarray(gather_to_host(resids))[:n_real]))
+                    rk_pred.add(complex(z), x_sol, r_pred_ratio=rel_pred, anchor_resid=anc_res)
                 if with_slope or with_moments:
                     fields = dict(result[3]) if with_slope else {}
                     if iz == 0:

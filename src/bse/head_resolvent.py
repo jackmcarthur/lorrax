@@ -660,6 +660,8 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
                 x0=x0_val, r0=r0_val, r0_valid=r0v_val,
                 resid_relative_to=resid_relative_to)
 
+            res1_h = (np.asarray(gather_to_host(res1), dtype=np.float64)
+                      if predictor is not None else None)
             for j, idx in enumerate(blk_idx):
                 x_j = x_val[:, 3 * j:3 * (j + 1)]
                 xi_dev[idx] = project_head_response(
@@ -667,7 +669,8 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
                 res_dev[idx] = res1[3 * j:3 * (j + 1)]
                 it_dev[idx] = it1[3 * j:3 * (j + 1)]
                 if predictor is not None:
-                    predictor.add(z_blk[j], x_j, r_pred_ratio=preds1[j][2])
+                    r_j = float(np.max(res1_h[3 * j:3 * (j + 1)]))
+                    predictor.add(z_blk[j], x_j, r_pred_ratio=preds1[j][2], anchor_resid=r_j)
 
             if not with_slope:
                 del x_val
@@ -680,7 +683,8 @@ def solve_head_tensor(op: HeadOperator, data: dict, d_pair, z_values, *,
                 preds2 = [
                     predictor.predict_x0_and_r0(
                         z_blk[j], target_rhs=x_parts[j], cur_sol=x_parts[j],
-                        solver_tol=float(tol))
+                        solver_tol=float(tol),
+                        cur_resid=float(np.max(res1_h[3 * j:3 * (j + 1)])))
                     for j in range(nb)
                 ]
                 x0_sq, r0_sq, r0v_sq = _assemble_x0_r0(preds2, x_parts, x_val_live)

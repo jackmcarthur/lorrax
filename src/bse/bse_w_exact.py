@@ -525,7 +525,7 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
 
     @jax.jit
     def _block(rhs, diag_h, z, operands, tol_rt, deflation=None, x0=None, r0=None,
-               r0_valid=None):
+               r0_valid=None, x0_sq=None):
         # rhs: (2, nu, ...) — scan independent GMRES in batches of B over probe axis nu.
         nu = int(rhs.shape[1])
         B = max(1, min(batch_size, nu))
@@ -543,7 +543,9 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
             return jnp.moveaxis(arr.reshape((arr.shape[0], n_chunks, B) + rest), 1, 0)
 
         rhs_chunks = _chunk_axis1(rhs)
-        if x0 is not None and r0 is not None:
+        if x0 is not None and r0 is not None and x0_sq is not None:
+            scan_in = (rhs_chunks, _chunk_axis1(x0), _chunk_axis1(r0), _chunk_axis1(x0_sq))
+        elif x0 is not None and r0 is not None:
             scan_in = (rhs_chunks, _chunk_axis1(x0), _chunk_axis1(r0))
         elif x0 is not None:
             scan_in = (rhs_chunks, _chunk_axis1(x0))
@@ -557,13 +559,16 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
             ))
 
         def _solve_chunk(carry, item):
-            if x0 is not None and r0 is not None:
+            if x0 is not None and r0 is not None and x0_sq is not None:
+                rhs_b, x0_b, r0_b, x0_sq_b = item
+            elif x0 is not None and r0 is not None:
                 rhs_b, x0_b, r0_b = item
+                x0_sq_b = None
             elif x0 is not None:
                 rhs_b, x0_b = item
-                r0_b = None
+                r0_b, x0_sq_b = None, None
             else:
-                rhs_b, x0_b, r0_b = item, None, None
+                rhs_b, x0_b, r0_b, x0_sq_b = item, None, None, None
             x, k_used = _gmres_solve_core(
                 matvec, rhs_b, diag_h, z, operands, max_iter, tol_rt,
                 x0=x0_b, r0=r0_b, r0_valid=r0_valid,
@@ -586,14 +591,14 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
 
             s = read(x)
             if with_slope:
-                def solve(b, shift, *, reflected=False):
+                def solve(b, shift, *, reflected=False, x0_s=None):
                     # Legacy 2-tuple (U, C) deflation is z-specific; 4-tuple
-                    # (U_q, W_q, T_q, S_q) two-level deflation works at all z including -z.
+                    # (U_q, K_q, T_q, S_q) two-level deflation works at all z including -z.
                     defl_use = (None if (reflected and deflation is not None and len(deflation) == 2)
                                 else deflation)
                     result, count = _gmres_solve_core(
                         matvec, b, diag_h, shift, operands, max_iter, tol_rt,
-                        resid_relative_to=resid_relative_to,
+                        x0=x0_s, resid_relative_to=resid_relative_to,
                         deflation=defl_use, independent_batch_axis=ba_opt)
                     count = jnp.reshape(count, (B,))
                     norm = _col_norm(b)
@@ -610,7 +615,7 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
 
                 if with_reflection:
                     if omit_z0_cubed:
-                        squared, res2, cnt2 = solve(x, z)
+                        squared, res2, cnt2 = solve(x, z, x0_s=x0_sq_b)
 
                         def _at_zero_r(_):
                             return squared, x, res2, cnt2
@@ -627,7 +632,7 @@ def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
                             solve, rhs_b, z, x)
                     fields = {"dWc_ds": read(slope), "Wc_minus_z": read(reflected)}
                 else:
-                    squared, res2, cnt2 = solve(x, z)
+                    squared, res2, cnt2 = solve(x, z, x0_s=x0_sq_b)
                     if omit_z0_cubed:
                         z_safe = jnp.where(z == 0, jnp.asarray(1.0, dtype=z.dtype), 2 * z)
                         slope = jnp.where(z == 0, squared, -squared / z_safe)
@@ -716,14 +721,16 @@ def _get_block_moment_actions(matvec, sh, dtype, *, retain_branches=False,
 
 def _bind_tol(block, tol):
     """Bind the runtime ``tol`` so callers keep the 4-argument call shape."""
-    def call(rhs, diag_h, z, operands, deflation=None, x0=None, r0=None, r0_valid=None):
+    def call(rhs, diag_h, z, operands, deflation=None, x0=None, r0=None,
+             r0_valid=None, x0_sq=None):
         return block(rhs, diag_h, z, operands,
-                     jnp.asarray(tol, dtype=jnp.float64), deflation, x0, r0, r0_valid)
+                     jnp.asarray(tol, dtype=jnp.float64), deflation, x0, r0,
+                     r0_valid, x0_sq)
 
     call.lower = (lambda rhs, diag_h, z, operands, deflation=None, x0=None, r0=None,
-                  r0_valid=None: block.lower(
+                  r0_valid=None, x0_sq=None: block.lower(
                       rhs, diag_h, z, operands, jnp.asarray(tol, dtype=jnp.float64),
-                      deflation, x0, r0, r0_valid))
+                      deflation, x0, r0, r0_valid, x0_sq))
     return call
 
 
@@ -921,6 +928,7 @@ def apply_screening_resolvent_block(G_zeta, z, data, matvec, diag_h, gen,
                                     x0=None,
                                     r0=None,
                                     r0_valid=None,
+                                    x0_sq=None,
                                     return_pair_solution: bool = False):
     """Screened-Coulomb resolvent on a block of probe columns — the ONE engine.
 
@@ -1028,7 +1036,7 @@ def apply_screening_resolvent_block(G_zeta, z, data, matvec, diag_h, gen,
     # ladder_rung_slots build (bse_ring_comm).
     result = solver(rhs, diag_h, jnp.asarray(z, dtype=jnp.complex128),
                     operands_fn(data if solve_data is None else solve_data),
-                    deflation, x0, r0, r0_valid)
+                    deflation, x0, r0, r0_valid, x0_sq)
     s_all, resids, iters = result[:3]
 
     # --- Stage 3: PROJECT (pair -> zeta), reduce-scatter to W(mu_X, nu_Y). ---
