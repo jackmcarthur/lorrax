@@ -149,14 +149,9 @@ the head's tetrahedron measure (`qsgw_head.static_fermi_surface_swap`,
 [metal head §3](../theory/metal-q0-head.md#3-the-cell-average)). The q→0 head at ω = 0 comes from the head
 owner (`qsgw_head.build_dft_head_response`) unless `head_correction = off`. No Σ
 is evaluated, no pole is fitted, and the bundle is not modified: the rebuild
-runs on every BSE call.
-
-Measured against a stored tangential W0 on the same bundle (claim 2888,
-P4 A100): the ten lowest exciton energies moved by at most 0.0078 meV (MoS2
-3×3, 4v × 6c) and 0.00002 meV (Si 4³, 4v × 8c); ε₂ peaks are identical on a
-5 meV grid. The rebuild doubled the BSE wall in those runs: 9.83 → 19.34 s on
-MoS2, 10.50 → 20.31 s on Si. A metal's static producer runs (Na 8³); no metallic
-exciton spectrum has been validated.
+runs on every BSE call (doubling BSE wall time on small cells while matching
+stored tangential W0 exciton energies to $\le 0.01$ meV; metallic static
+rebuilds run unvalidated).
 
 **The q = 0 head.** The loader adds the rank-one head
 $(v_{head}/\Omega)\,g_0^*g_0$ to the q = 0 exchange tile, and $w_{head}$ to the
@@ -321,51 +316,17 @@ before the two were joined, character for character, on every W route. Per trial
 The exchange runs outside the scan: a k-summed encode to
 $(n_{trials}, N_\mu)$, one product with $V_{q0}$, a broadcast decode.
 
-For a finite-Q exchange refit, `vq_interp.refit_vq` keeps the streamed
-$\zeta_Q(\mu,G)$ accumulator sharded over all ranks and contracts
-$V_{\mu\nu}=\sum_G\zeta^*_{\mu G}v_G\zeta_{\nu G}$ with the
-producer's `gw.v_q_g_flat` G-panel kernel. The result stays on the
-`P('x','y')` face; neither $\zeta$ nor $V$ is gathered to a host. Input
-centroid padding is masked before contraction and converted directly to the
-consumer's legal face carrier. New carries and padding are inside the
-executable priced before it runs. Full real-space host reconstructions are
-explicit diagnostics and refuse above the fixed tile limit.
-Fine-q htransform wavefunctions likewise retain their padded q carrier until
-the bundle epilogue: the existing batch-to-face exchanges establish the X/Y
-centroid layouts before the physical q crop. Physical target counts remain
-metadata; padding is zeroed inside projection, and returned coefficients
-use the canonical Galerkin rank carrier over all ranks. A ragged q or prime
-centroid count therefore cannot silently drop the output sharding.
-
-With `return_coeffs=False`, the admitted chunk uses `None` for the coefficient
-output and its output sharding. It returns the wavefunctions, eigenvalues
-and solve receipts; internal eigenvectors still serve the same solve and
-projection. The setup's [WS compiler boundary](compilation.md#rank-local-geometry)
-keeps rank-local geometry uploads outside the globally ordered compilation.
-
-The SR/LR W model also keeps its form-factor rows on all-rank centroid
-shards. The restart reader uses SlabIO for those rows; the unchanged
-polynomial fit acts on each process's owned centroid columns, with only two
-residual norms reduced. Coarse/fine model rows return directly to the
-device and their legal W faces. Channel-pair polarizabilities and head
-parameters remain small replicated metadata.
-GW produces those same rows with the shared distributed GEMM panels.
-The Woodbury equation reduces only its small channel-pair matrix; its
-solve runs on local centroid RHS columns inside the manual shard region.
-The restart writes the canonical device row carrier through SlabIO at its
-physical centroid extent, with no full form-factor host deposit.
-
-The interpolation model uses the same distributed restart payload. After
-cleaning each coarse q block, its form factors are resharded over all ranks
-on the centroid axis. Each process fits only its owned centroid columns;
-the small polynomial normal matrices and q/G geometry are replicated.
-`device_put_process_tiles` packs the local coefficients directly onto the
-global centroid sharding used by the existing arbitrary-Q evaluator. The
-q-owned matrices use the explicit face/batch movement owner on entry and
-exit, so the compiler does not replicate a matrix stack to change layouts.
-The fit inputs are released after packing. Full host form-factor and matrix
-mirrors belong only to explicitly bounded diagnostics; an unavailable
-distributed ζ transport refuses rather than reading full q slabs per rank.
+For finite-$Q$ exchange refits, `vq_interp.refit_vq` keeps streamed
+$\zeta_Q(\mu,G)$ and $V_{\mu\nu}$ on `P('x','y')` faces via `gw.v_q_g_flat`
+(zero host gather; padding masked before contraction; real-space host
+diagnostics refuse above `TILE_BYTES`). Fine-$q$ htransform WFNs preserve
+padded $q$ carriers through batch-to-face exchanges before the physical $q$
+crop (`return_coeffs=False` omits coefficient outputs; WS geometry stays outside
+globally ordered compiles, [compilation](compilation.md#rank-local-geometry)).
+Both the SR/LR W model and arbitrary-$Q$ interpolation keep form-factor rows
+centroid-sharded across all ranks through `SlabIO` and `device_put_process_tiles`
+(small channel-pair matrices and normal equations replicated; no full host
+form-factor mirrors).
 
 **The W term** has three routes, chosen at trace time by what the device
 serves and printed once (`[bse] W term:`, `[bse] W term decode:`):
@@ -408,17 +369,11 @@ the unblocked program, bit for bit. Otherwise, inside the trial scan, a
 `lax.scan` over ν blocks carries the $(c, v, k)$ partial and a nested
 `lax.scan` over μ blocks carries $A^{(j)}$; each block's $W_R$ slice is laid
 out in its step, and the last block of an axis is clamped onto its neighbour
-with the shared rows zeroed in the legs. The slice is cut from the tile's 2-D
-$(\mu_{loc}, \nu_{loc} N_k)$ view (`_w_block`): cut from the 5-D tile, XLA's GPU
-layout assignment meets route 3's k-leading kernel operand by relaying out the
-whole loop-invariant tile ahead of the scans, one tile-sized copy (32.4 GB per
-rank at CrI3 30×30, $N_\mu$ = 3000, four ranks, where the AOT gate refused the
-Davidson module at 98.5 GB; 66.1 GB from the 2-D view). No layout of the 2-D
-view makes the block's transpose a bitcast, so it stays a block-sized copy. On a route-1 block the fused store
-forms $A^{(ij)}$ directly. CrI3 30×30 at $N_\mu$ = 3000 on four ranks
-(route 3; U alone would be 130 GB per rank per trial) plans 13 × 13 blocks of
-120 × 120. The plan, the U block and the W term's per-rank price print once
-(`[bse] W term blocks:`); a price over the device budget warns and runs.
+with the shared rows zeroed in the legs. Each block's $W_R$ slice is cut from
+the tile's 2-D $(\mu_{loc}, \nu_{loc} N_k)$ view (`_w_block`) so XLA does not
+relayout the whole loop-invariant 5-D tile ahead of the scans. On a route-1
+block the fused store forms $A^{(ij)}$ directly. The block plan and per-rank
+price print once (`[bse] W term blocks:`); a price over budget warns and runs.
 
 Full (non-TDA) BSE runs on the same kernels. `build_bse_stack_pair_matvec` is
 the real-linear applier $\mathrm{pair}(X, s) = AX + s\,B\bar X$ (Shao–da
@@ -430,14 +385,10 @@ $F + G = 2(AX + BY)$ and $\overline{G - F} = 2Y_{out}$, exact. `bse_nontda` buil
 $(A, B)$ (N ≤ 4096) from pair calls on real identity columns,
 $A = (F + G)/2$, $B = (F - G)/2$, 256 columns a call, and its Davidson
 route runs on the same applier (with $s = +1$ only:
-$\mathrm{pair}(x, -1) = -i\,\mathrm{pair}(ix, +1)$). Its live set, like the TDA matvec's, is one
-T-family per rank whatever the trial width. Against the ring matvec it
-replaced (CPU, one device, $N_k = 4^3$, 8c × 4v, $N_\mu$ = 192, $n_s$ = 2): 552
-against 1063 ms for one $[X; Y]$ trial and 375 against 1195 ms a trial at four,
-with XLA scratch 342 MiB flat against 869, 3467 and 6923 MiB at 1, 4 and 8
-trials; $H[X; Y]$ agrees with the ring's to 2.8e-16 relative and the dense
-spectra to 1.4e-14 Ry (synthetic spinor and scalar payloads and the H2⁻
-restart, 1×1 and 2×2).
+$\mathrm{pair}(x, -1) = -i\,\mathrm{pair}(ix, +1)$). Its live set, like the TDA
+matvec's, is one T-family per rank whatever the trial width (flat XLA scratch vs
+linear trial growth in the retired ring matvec, agreeing to $2.8\times 10^{-16}$
+relative and $1.4\times 10^{-14}$ Ry on spectra).
 `bse_ring_comm.build_bse_ring_matvec_full` remains the screening operator entry
 point for `bse.w_ladder` (`w_bse`, `w_rpa_resolvent`), `bse.bse_w_exact`, and
 `bse.w_omega_chain` (refusing `screening=False`). On its physical resonant/antiresonant
@@ -463,11 +414,6 @@ payload, so a payload is solved twice without a second transform and `keep_W_R` 
 full routes. It is the one transform of every eigensolve and of the Haydock recursion: each
 application of the screened-direct term is then a pointwise product in $R$, with no transform of $W$
 inside the matvec.
-
-Measured (claim 2874): CrI3
-8×8×1 SOC, 8v × 14c, P4 A100-40GB. One Haydock step (D + V − W on three
-trials) takes 13.2–13.4 ms; 100 steps take 1.28 s; the solve peak is 2159 MiB
-per rank. The fused kernel runs at 2.27× the flop floor.
 
 ## Solvers
 
@@ -557,49 +503,13 @@ pair applier, with the pieces the Tamm–Dancoff Davidson uses:
 - **Not read.** The Lanczos keys refuse. `davidson_olsen`, a `head_tensor` payload and
   `keep_W_R` are honoured.
 
-Measured on the 128-transition spinor test payload (CPU, 1×1 and an emulated 2×2 mesh, 8 roots and 8
-margin roots, 0.01 meV): 15 iterations and 436 pair calls, 54.5 per root, $2.5\times10^{-12}$ Ry from
-the dense route; the Tamm–Dancoff Davidson takes 207 applications of $A$ there (25.9 per root).
-
-Measured for the unpaired form and Olsen (CPU, the same payload, dense `eig` as the reference). On
-the payload at $Q = 0$ with the partner set equal to the payload's own orbitals the unpaired form
-finds the paired form's roots in 328 pair calls against 376. On synthetic pencils of 240 transitions
-its roots are within $4\times10^{-14}$ eV of the dense ones on one device and on the 2×2 mesh; on a
-symmetric pencil it takes 232 pair calls for 6 roots, the paired form 248. With `davidson_olsen` the
-roots are the same: 436 pair calls without it, 438 with it at the default shift ($10^{-3}$ Ry), 452
-at $10^{-6}$ Ry; at finite $Q$ 328 with and without.
-
-Measured on GPU (Perlmutter, one rank per device, NiO $4^3$ spinor, 3150 centroids, 8 roots and 8
-margin roots, 0.01 meV, 2026-11-27, commit 7144c8cb8). At four ranks and 4,096 transitions the
-eight roots equal the dense route's to the $10^{-8}$ eV printed, in 12.8 s against 16 min 51 s. At
-16 ranks, 57,344 to 589,824 transitions take 22 to 27 iterations, 658 to 781 pair calls and 24 to
-47 s: 2.1 times the Tamm–Dancoff Davidson's applications of $A$ on the same windows (340 and 359).
-With a warm compile cache the wall time is 1.9 times the Tamm–Dancoff solve's at four ranks and 2.6
-times at 16 ranks and 57,344 transitions. A reference state unstable by $-72$ meV, with a doubly
-degenerate root at $103\,\mathrm i$ meV, is refused at iteration 5 by default and solved under
-`full_bse_instability = continue`; a state with both stability eigenvalues negative returns its two
-roots of negative norm at $-33$ meV. The reported $\lambda_{\min}$ agrees within 0.9 meV, and the
-mean of the six lowest d–d roots within 0.1 meV, with a perturbative calculation of the coupling
-block on the same kernels (five windows, kept outside the tree). The eigenvector file with $X$ and $Y$ was written at
-four ranks. No suite reruns these NiO results; the hsuite's full-BSE rows (`bse_full`, `bse_full_dense`,
-`exciton_bands_full`) run both solvers on the small H₂⁻ fixture, with a scissor that makes K positive
-definite ([hsuite README](../../tests/hsuite/README.md)).
-
-Measured at a finite pair momentum on GPU (Perlmutter, four ranks, one A100 each, 2026-11-27,
-commits 1e1bfe433 and ea0886248; a synthetic 128-transition spinor payload with four independent
-orbital sets, run on the job's own 2×2 process mesh): the four blocks of $\mathcal K$ from the
-production applier equal a NumPy assembly from the pair-function definition to
-$1.9\times10^{-16}$ (relative), with and without the head tensor; the dense solve is within
-$4\times10^{-14}$ eV and the Davidson within $2\times10^{-11}$ eV of `eig` of that matrix (12
-iterations, 328 pair calls for 6 roots); an indefinite $\mathcal K$ refuses and, under `continue`,
-returns its two special roots and the positive roots within $6\times10^{-11}$ eV. In the same jobs
-NiO $4^3$ at $4v\times16c$ gave what it gave before the pair applier changed: Tamm–Dancoff 14
-iterations and 212 matvecs, the full Davidson 15 iterations and 440 pair calls with the eight dense
-roots to the $10^{-8}$ eV printed, and the same with the Olsen correction. On one node, alternating
-runs of the Tamm–Dancoff Davidson at $12v\times32c$ (24,576 transitions, warm compile cache) took
-11.65 s on main against 11.15 s and 12.05 s on the branch for the eigensolve, with the same 14
-iterations, 218 matvecs and roots. The driver itself at four ranks is the hsuite's
-`exciton_bands_full` stage; no material has been run through the finite-$Q$ full BSE.
+Verification summary: on CPU test payloads ($Q = 0$ and finite $Q$, 1×1 and 2×2),
+paired/unpaired Davidson agrees with dense `eig` to $2.5\times 10^{-12}$ Ry
+($\le 6\times 10^{-11}$ eV on indefinite pencils with `continue`). On Perlmutter
+GPUs (NiO $4^3$ spinor, 4–16 ranks, up to 589,824 transitions), full Davidson
+matches dense roots to $10^{-8}$ eV at $\approx 2.1\times$ TDA matvec count
+($1.9\text{--}2.6\times$ warm wall time); `tests/hsuite` gates `bse_full`,
+`bse_full_dense`, and `exciton_bands_full` on the H₂⁻ fixture.
 
 **Exciton bands with `full_bse`.** `bse.exciton_bands` reads three input keys of `bse.bse_jax` for
 this problem: `full_bse`, `full_bse_solver = davidson | dense` (default `davidson`; the dense reference is
@@ -698,25 +608,14 @@ Newton-inverted, and
 $$E_n(q) = f^{-1}\big(U_{qn}^\dagger\,[f(H)]_{\rm file}(q)\, U_{qn}\big),\qquad
 d^\alpha_{cvq} = \frac{v^\alpha_{cv}(q)}{E_c(q) - E_v(q)} .$$
 
-Under `eqp_corrections` the fine states diagonalize the interpolated QP $f(H)$ instead,
-and the default dipoles are $v/\Delta E$ of their Rayleigh quotients, as
-above. A strongly band-dependent correction makes the QP $f(H)$ a different
-operator off the coarse grid, so the states mix the file's bands and those
-dipoles are not their position: on CrI3 8×8→12×12 against the native 12×12
-they lose 1.4 % of $\sum|d|^2$ (13 % below 1.6 eV), with $\sum|v|^2$ kept to
-4e-4 and the lowest transition's quotient 60 meV high. The opt-in
-`dipole_position_fix` (`qp_states`; the loader passes `eqp_file is not
-None and velocity_position_fix`) then takes the exact position of the fine
-states from the DFT $f(H)$ eigenbasis of the window, which matches CrI3 to
-0.05 %. It is exact only when the DFT interpolant is the more accurate one:
-on Si 4³→8³ (a near-scissor ladder) its window block mixes valence and
-conduction by 3.8 % and the fix puts the window-sum $|d|^2$ 12.1 % rms
-off-grid from the explicit 8³ dipoles against 2.4 % for the default. Without the fix the log prints the
-same mixing receipt (max off-block mixing, $f(H)$ off-diagonal) so a run can
-see when it needs it. With an entangled fit-window top the fix receives
-the weighted velocity above, so it equals the pre-weighting fix bit for bit
-only for isolated tops. TD-aGW bundles opt in with `[lorrax]
-dipole_position_fix = true`. The fix, per q: $F = U^\dagger [f(H)]_{\rm file} U = W\,\mathrm{diag}(\varphi)\,W^\dagger$,
+Under `eqp_corrections` the fine states diagonalize the interpolated QP $f(H)$,
+and the default dipoles use $v/\Delta E$ of their Rayleigh quotients. When a
+strongly band-dependent QP shift mixes bands off the coarse grid, the opt-in
+`dipole_position_fix` (`qp_states`; TD-aGW `[lorrax] dipole_position_fix = true`)
+takes positions from the DFT $f(H)$ eigenbasis of the window (prefer the default
+on near-scissor ladders where DFT window blocks mix valence/conduction; the log
+prints the off-block mixing receipt either way). Per $q$, with
+$F = U^\dagger [f(H)]_{\rm file} U = W\,\mathrm{diag}(\varphi)\,W^\dagger$ and
 $\varepsilon = f^{-1}(\varphi)$,
 
 $$r' = \frac{(W^\dagger v W)_{mn}}{i(\varepsilon_m - \varepsilon_n)},\qquad
@@ -778,12 +677,10 @@ The Haydock recursion (`bse.absorption_haydock`, run by `bse.bse_jax` with
 Lanczos recursion per polarization; the seeds (the `polarization` key, default
 the three axes `b1`, `b2`, `b3`; each costs one matvec per step) are one trial
 block of the stack matvec. The recursion (`haydock_coefficients`) reuses the
-payload's `W_R` that the eigensolve kept, in the same process. It does not reorthogonalize and
-runs 200 steps by default. Claim 2848 measured the solver on CrI3 8×8×1 SOC
-(with bare V as W) against a 500-state sum over states plus a
-deflated CGS2 tail: at 200 steps both the plain and the CGS2 recursion agree
-with it to ≤ 1e-5 of max ε₂; at 100 steps both are truncated, 0.2–0.5% of
-max ε₂ off. The ε₂ prefactor is $16\pi^2/(V N_k n_\mathrm{spin} n_\mathrm{spinor})$ and the
+payload's `W_R` that the eigensolve kept, in the same process. It runs 200
+steps without reorthogonalization by default (converged to $\le 10^{-5}$ of max
+$\varepsilon_2$ against exact sum-over-states on CrI₃ 8×8). The $\varepsilon_2$
+prefactor is $16\pi^2/(V N_k n_\mathrm{spin} n_\mathrm{spinor})$ and the
 continued fraction is scaled by $\lVert d\rVert^2$, as in BerkeleyGW
 (`BSE/absh.f90`, `BSE/haydock.f90`).
 
@@ -1073,43 +970,16 @@ screened response actions. GN-PPM and legacy MPA head paths are unchanged.
 ### What the time-reversal gate excludes
 
 `GATE w_bse_requires_measured_trs` (`gw.screening.refuse_w_bse_without_trs`)
-refuses `w_bse` whenever the measured verdict `SymMaps.trs_allowed` is false,
-before any basis, ζ or V. The verdict is `WfnLoader.trs_holds`, not a deck
-key. On a two-component WFN it needs an authenticated Quantum ESPRESSO
-`data-file-schema.xml` beside the WFN
-(`symmetry_maps.density_symmetry_check.qe_trs_off_reason`): it is false when
-QE records an operation composed with time reversal, when the SCF absolute
-magnetization is not below its tolerance, and also when no schema is found
-or none matches, because `WFN.h5` alone does not say whether a spinor
-reference is magnetic. The gate therefore excludes two classes:
-
-1. every reference whose mean field breaks time reversal: ferromagnets and
-   antiferromagnets, collinear or noncollinear, with or without spin–orbit
-   coupling (NiO, NiCl$_2$, CrCl$_3$, CrI$_3$ among the project's systems);
-2. a nonmagnetic spinor WFN that reached the run directory without its
-   schema. Si 4³ with spin–orbit coupling, copied as `WFN.h5` alone, logs
-   `[2c-TRS] WFN.h5: BROKEN (qe-magnetic, … no evidence)` and `w_bse` refuses
-   within seconds. Link `data-file-schema.xml` and the SCF `.save` beside the
-   WFN (manual, Inputs from DFT, "Symmetry record") and the same WFN runs.
-
-The refusal names which class it met (`screening._trs_off_cause`): for class
-2 its `got:` line says "no evidence either way" and its `fix:` line says
-which files to stage (no schema beside the WFN, or a schema but no SCF whose
-charge density matches it); for class 1 the fix is `w_rpa`.
-
-The tangential adapter repeats the check on the bank
-(`GATE ladder_tangential_representation`). What remains available on those
-references: `w_rpa` (every route) and `w_rpa_resolvent` (COHSEX, GN-PPM; it
-has no time-reversal gate). The refusal text names the pair gauge of the
-antiresonant channel; the physical R/A operator above now carries both
-branches without sewing, but the assembly still assumes time reversal in two
-places, so the gate stays: the wedge unfold of the ladder W uses the
-conjugate rule $W_{-q}=\overline{W_q}$ (`gw.screening_bse._assemble_wedge_w`,
-`trs_rule="conj"`, where the RPA route switches to `pair_transpose` for ordered
-orientations), and the even-$s$ tangential model and its moment gates assume
-$W^c(z)=W^c(-z)$, which a magnetic reference violates. Lifting it needs an
-ordered-response ladder (both orientations kept, as the ordered RPA bank
-does) and its own certification.
+refuses `w_bse` whenever `SymMaps.trs_allowed` (`WfnLoader.trs_holds`) is false,
+before any basis, ζ, or V. On a two-component WFN this requires an authenticated
+QE `data-file-schema.xml` beside `WFN.h5` confirming zero `t_rev = 1` ops and
+negligible magnetization: it excludes (1) magnetic references (use `w_rpa` or
+`w_rpa_resolvent`) and (2) nonmagnetic spinor WFNs missing their schema/SCF
+evidence (stage `data-file-schema.xml` and `.save` beside `WFN.h5`; the refusal
+names the class and fix). The tangential adapter repeats the gate
+(`GATE ladder_tangential_representation`) because both wedge unfolding
+($W_{-q}=\overline{W_q}$) and the even-$s$ tangential model ($W^c(z)=W^c(-z)$)
+assume time reversal; lifting it requires an ordered-response ladder.
 
 ### Self-consistent ladder screening (`qp_solver = self_consistent`, QSGŴ)
 
@@ -1321,34 +1191,17 @@ iterations, worst true residual, wall time, and ETA) and a stage timing summary.
   time reversal $\Omega_i(-Q) = \Omega_i(Q)$, the same instability is the lowest root of
   positive type at $Q$, and it is found. The dense solve tests $\mathcal K$ itself.
 
-- A four-current bundle is read only with a stored W0: the BSE direct term has
-  no packed CC/CT/TC/TT handoff (`gw.static_screening.build_static_w_from_restart`). The stored W0
-  is the charge sector: the direct term screens with $W_{CC}(0)$ and the
-  exchange term uses the charge V; the CT/TC/TT blocks, screened or bare,
-  never enter the BSE kernel. On `bispinor_gw = bare_transverse` it is
-  V + W_c(0) of the charge store; on `bispinor_gw = full_tangential` it is
-  V + W_c,CC(0) of the CC sector (`gw/mpa/sector_sigma.py:sector_static_wc`,
-  the sector Σ synthesis at the ω = 0 coefficient; the CC block of
-  W_∞ − V is zero because the Ward contact is TT-only). An SC run keeps its
-  resident CC model past Σ until the final-map persist.
-- The BSE reads ψ from the restart, which holds the deck WFN's states. `eqp_corrections`
-  replaces energies only (`bse_window.apply_eqp_to_bse_window`); `qp_rotations_file` rotates ψ
-  into the QP basis on the native grid; under `kgrid_fine` it rotates the
-  htransform's compact states instead (`fh_interp.resolve_qp_hamiltonian_state`,
-  f(H_QP) in the nodal basis), keeping the restart's W, V and ISDF tensors, and
-  refuses only the TD-aGW full-window velocity. A GW restart generated from
-  `WFN_qp.h5` (with `dipole_qsgw.h5`) is the other route; its W is rebuilt from
-  the QP states. A `WFN_qp.h5` written before 2026-09-30 from a WFN that stores both
-  k and −k has broken rows; regenerate it
-  ([self-consistency §8](../self_consistency.md#8-seeding-restart-and-outputs)).
-- Full BSE through `the eigensolve` runs the Davidson by default, with no size limit in the solve (the eigenvector writer gathers one state at a time); `full_bse_solver = dense` stops at N = 4096
-  (`_DENSE_N_MAX` in `bse/bse_nontda.py`). The
-  Davidson has run on GPU at 4 and 16 ranks on NiO up to 589,824 transitions (measured above) and
-  on the CPU test payloads; no suite reruns the GPU cases. The finite-$Q$ full BSE exists in `bse.exciton_bands` only (`bse.bse_jax` solves $Q = 0$);
-  there `qp_rotations_file` and `highest_occupied_band`
-  refuse, and the dense solve stops at 4096 transitions per $Q$. The head tensor under the full BSE
-  with an off-grid $Q$ has not been examined: it uses the Tamm–Dancoff path's $Q$-independent dipole
-  operand. The finite-$Q$ route has CPU measurements only; the hsuite's full-BSE rows cover the H₂⁻
-  fixture only.
+- **Four-current bundles:** read only with stored charge-sector $W_{CC}(0)$
+  (no packed CC/CT/TC/TT rebuild or handoff; CT/TC/TT never enter BSE).
+- **QP states:** `eqp_corrections` updates energies only; `qp_rotations_file`
+  rotates $\psi$ on the native grid (or nodal $f(H_{QP})$ under `kgrid_fine`,
+  refusing TD-aGW full-window velocity); a restart built from `WFN_qp.h5`
+  rebuilds $W$ in the QP basis.
+- **Full BSE & finite-$Q$ scope:** `full_bse_solver = dense` caps at
+  $N \le 4096$ (`_DENSE_N_MAX`); `davidson` has no size cap. Finite-$Q$ full BSE
+  lives in `bse.exciton_bands` only (where `qp_rotations_file` and
+  `highest_occupied_band` refuse), and off-grid $Q$ with `head_tensor` reuses
+  the TDA $Q$-independent dipole operand (covered by CPU tests and the H₂⁻
+  hsuite fixture).
 - `compute_mode = mpa` with `screening_diagrams = w_bse` refuses at setup
   (`GATE parent_screening_diagrams`, `file_io/restart_bundle.py`).

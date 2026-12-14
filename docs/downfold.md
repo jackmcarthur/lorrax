@@ -108,8 +108,12 @@ $P = p^2$ on the mesh `('x','y')`; a single device is its $P = 1$ case.
 - **Never unfolds parent tensors to the full BZ:** reads parent `V_qmunu`,
   `W0_qmunu` (and optional `_nohead` twins), `W0_lr/Ft`, and optional
   `zeta_q.h5` natively on the parent's stored $Q_{\mathrm{ibz}}$ wedge, **one
-  $q$-point at a time** via `read_1q_face_sharded` (64 MiB P-aligned host strip
-  scatter into `P(None,'x','y')`).
+  $q$-point at a time** via `SlabIO.open_prefetch` (`4 × 64 MiB` async POSIX
+  prefetch, falling back to `read_1q_face_sharded` `256 MiB` strips into
+  `P(None,'x','y')`). Child output bundles and `zeta_q.h5` pass `expected_bytes=`
+  to `SlabIO` for size-aware Lustre prestriping, and optional `zeta_q.h5`
+  streams in bounded $G$-chunks via `_stream_transport_zeta_1q` (never
+  materializing full `(Q, μ, N_G)` on GPU).
 - **Never loads full parent $\psi$ onto device:** reads only the fit-window
   band slice `[b_lo, b_hi)` of raw-parent `psi_parent_y` (`nk_parent` rows,
   never unfolded to `nk_tot` in memory), and stamps `downfold_provenance/psi_populated_band_range`
@@ -119,20 +123,25 @@ $P = p^2$ on the mesh `('x','y')`; a single device is its $P = 1$ case.
   a basis large enough to pressure dense `kgrid_fine` BSE memory, the driver
   warns explicitly so users can choose a compact BSE-window basis (e.g.
   `mu_small = 24x` or an explicit count) before launching `bse.bse_jax`.
-- **Rectangular Mode-1 parent pair-density Grams:** `S_SS(q)` and `S_SL(q)`
-  are computed directly from raw-parent wavefunctions via rectangular
-  `isdf.core.c_q_from_psi_sm` (`CUDA` `mathdx` Mode-1 with `equal_windows`,
-  `ROCm` `kdft` Mode-1 with `equal_windows=False, q_sel=None`, `CPU` XLA/FFTW
-  fallback).
+- **Hoisted rectangular Mode-1 parent pair-density Grams:** `S_SS`, `S_SL`
+  (and optional `S_LL`) are evaluated across the parent wedge via
+  `_pair_density_gram_parent_hoisted` over rectangular `isdf.core.c_q_from_psi_sm`
+  (`CUDA` `mathdx` Mode-1 with `equal_windows`, `ROCm` `kdft` Mode-1 with
+  `equal_windows=False, q_sel=None`, `CPU` XLA/FFTW fallback), hoisting shared
+  parent transforms out of the per-$q$ loop.
 - **2D-sharded dense linear algebra:** `build_transfer` uses
   `distrib_la.plan("eigh", batched_route="auto")` on `S_SS(q)` and 2D SUMMA
   `panel_matmul` (`cuda_lhs_jit`) for $T_q$, congruence $T_q A_L T_q^\dagger$,
   and optional `observable_norm2`. No $O(\mu_L^2)$ object is ever replicated or
   gathered onto fewer than all $P$ ranks.
-- **Native $Q_{\mathrm{ibz}}$ child storage:** geometric orbit closure of
-  $\mathcal{R}^S$ is verified against the authenticated WFN space group
-  (`verify_centroid_orbit_closure`), and native child `QirrTables` are stamped
-  directly onto child `V_qmunu`, `W0_qmunu`, and `_nohead` twins.
+- **Native $Q_{\mathrm{ibz}}$ child storage & commit guard:** lattice-invariant
+  symmetries are filtered via `filter_lattice_invariant_group` (W29H),
+  geometric orbit closure of $\mathcal{R}^S$ is verified against the
+  authenticated WFN space group (`verify_centroid_orbit_closure`), native child
+  `QirrTables` are stamped onto child `V_qmunu`, `W0_qmunu`, and `_nohead`
+  twins, and W30-C `COMMIT_STATE=1` abort guards (Rule 9E) ensure uncommitted
+  or partial files never stamp committed before `write_lr_channels_to_h5`
+  finishes.
 
 ### Pre-flight `MEMORY PLAN`
 
@@ -146,7 +155,7 @@ phases:
    `mode = overlap`) or 1-$q$ $S_{LL}(q=0)$ (`mode = cur`).
 2. **`2. 1-q Gram & transfer`:** 1-$q$ $S_{SS}$, $S_{SL}$, $T_q$, `eigh(S_SS)`,
    and live fit-window $\psi$.
-3. **`3. 1-q Congruence & I/O`:** 1-$q$ $A_L(q)$ (+ 64 MiB host strip), $T_q$,
+3. **`3. 1-q Congruence & I/O`:** 1-$q$ $A_L(q)$ (+ `4 × 64 MiB` `SlabIO.open_prefetch` strip), $T_q$,
    SUMMA panel workspace, $A_S(q)$, live fit-window $\psi$, and (when
    `report_residual = true`) 1-$q$ $S_{LL}(q)$ + norm workspace.
 

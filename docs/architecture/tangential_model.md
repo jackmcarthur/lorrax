@@ -104,11 +104,14 @@ the map-0 buckets. No χ bank, W bank or streamed store survives its map.
 
 ## 2 The response bank
 
-**Coulomb roots.** $V$ is frequency independent: its roots `H[q,μ_X,ν_Y]` are
-solved once for all irreducible parents with the batched solver and held
-through the frequency loop.
+**Coulomb roots & `VSource`.** Bare Coulomb access wraps any residency tier
+(GPU-resident, `QHostSpill`, `QDiskSpill`, or `DiskVStaticSource`) behind
+`gw.v_source.VSource` (with dynamic traced `q0` preventing compile storms past
+`nq > 16`). Roots `H[q,μ_X,ν_Y]` are solved once for irreducible parents
+(batched or 1-$q$ when host/disk-backed) and shared across bank, moment, and
+constructor calls.
 
-**Shared-node rule.** All samples (imaginary axis by $\operatorname{Im}z$, then
+**Shared-node rule & 2D sub-tile `χ₀`.** All samples (imaginary axis by $\operatorname{Im}z$, then
 the line by $\operatorname{Re}z$) get one set of complex times $t$ from
 `minimax.response_group_rules`, fitted on every sample at once. Every node is
 **one Green-pair evaluation** $A(t)$ that serves every member's value and
@@ -125,7 +128,10 @@ The forward product is $A(t)=G_u(t)\,\overline{G_f(\bar t)}$; the reverse is
 $\overline{A(\bar t)}$ — the same damping with the orbital product reversed, not
 $\overline{A(t)}$. On a raw-parent plan the charge stream forms $A(t)$ with
 mathdx mode 11 from the two parent Greens, metals included
-([fractional χ₀ response face](fractional_chi0_response_face.md)).
+([fractional χ₀ response face](fractional_chi0_response_face.md)), and
+`integrate_response_group` shares Class I's **2D $(\mu_b, \nu_c)$ sub-tile
+`"axis"`** driver (`run_chi_subtile_2d_axis` over `1× psi_parent`, falling back
+to `"face"` SUMMA only on indivisible orbits or CPU).
 The nodes come from a stacked Hankel shift pencil; a sample set
 whose shared fit fails takes the closed-form imaginary-axis set when it fits the
 pencil's capacity, else is split in halves down to single samples, and one whose
@@ -133,62 +139,31 @@ pencil is wider than both halves' is split without a try. The rule never
 depends on the memory budget: the evaluation runs in groups of at most the group
 size, and each group streams its rule's whole node set for its own members. The
 group-size bound is the largest whose donated carry `[2·members, q, μ_X, ν_Y]` and
-compiled stream temporaries fit the map ledger and the device room (the budget
-less the bytes actually live). After the fitted rule partitions the samples,
-every tier uses one uniform carry sized to the largest actual group. Smaller
-groups leave zero rows in that carry; the planned bound creates no unused rows.
-When the samples do not fit one group, the stream runs once with every
-sample and its carry streams to SlabIO's per-rank tier
-([memory model](memory-model.md#streamed-chi-bank)); groups remain only
-when the disk refuses the bank and on the full-k Green route. A
-group consumes dense supports before fitted line panels. Its per-rank reader
-uses that same order, retaining each member's original value/slope row pair
-and skipping already committed members, including each sample's own q spans. A
-smaller group costs ⌈members/group⌉ passes over the same nodes and gives the same
-eqp. (Rules fitted per group gave eqp up to 14.6 meV off a 100× tighter
-reference on Na 8³ at group 1, against 0.21 meV for the all-sample rule.) The chosen group's executable is
-then checked before it runs ([memory model](memory-model.md#the-compiled-check)). The accuracies are
-sampled, not continuum certificates; a matched QP comparison is the acceptance
-check.
+compiled stream temporaries fit the map ledger and the device room. After the
+fitted rule partitions the samples, every tier uses one uniform carry sized to
+the largest actual group. When the samples do not fit one group, the stream runs
+once with every sample and writes to SlabIO's per-rank tier
+([memory model](memory-model.md#streamed-chi-bank)); groups remain only when the
+disk refuses the bank or on the full-k Green route. Dense supports are consumed
+before fitted line panels, and the chosen executable is checked before dispatch
+([memory model](memory-model.md#the-compiled-check)).
 
-**Where the pencils are computed.** Each proposal geometry's shift pencil (the
-stacked Hankel QR, the SVD of its $R^\dagger$ and the projected shift) depends on
-the geometry only, never on a decision. On a device leg it runs on the rank's
-GPU (`gw.response_pencil.DEVICE_PENCILS`, a source with the contract of
-`minimax.host_pencils`):
-- QR uses `distrib_la.batched_chol_qr2` (two-pass Cholesky-QR2 with automatic
-  rank-deficient fallback to Householder QR, avoiding slow sequential `geqrf`/
-  `orgqr` on tall-skinny Hankel stacks while preserving $\lVert Q^\dagger Q - I
-  \rVert \le 10^{-13}$). The SVD is the Hermitian dilation
-  $\left[\begin{smallmatrix}0&R^\dagger\\R&0\end{smallmatrix}\right]$ solved by
-  `distrib_la.eigh_local`. The projected shift is GEMMs.
-- The next geometry is dispatched before the current one is read, so the
-  device builds it while the host scans. Each consumed geometry costs one
-  device-to-host read of $(s, \text{shift})$, at most $192 + 192^2$ complex.
-- Every decision stays in minimax on the host: the node count, the sampled error,
-  the coefficient mass, stagnation and the group split.
-- Shapes are exact. Zero-padded buckets came back non-finite from the ROCm leg on
-  954 of the 1020 pencils of the Fe V2 tree; exact shapes on 0. Because a
-  rank's attempts are its own, every rank compiles each round's shapes before
-  the round (`DevicePencils.prepare` through `compile_ahead`), as the cross-rank
-  compile agreement requires.
-
-The dilation resolves a small singular value only to about $8\varepsilon\,\sigma_1$
-(`DevicePencils.sigma_error`); host LAPACK keeps it to about $10^{-4}$ relative.
-A source's acceptance at count $n$ stands only when
-$\texttt{sigma\_error}\cdot\sigma_1 \le 10^{-3}\,\sigma_n$
-(`minimax.complex_response._SOURCE_SIGMA_RTOL`). Otherwise minimax rebuilds that
-geometry with `host_pencils` and scans it again from the same pole order, so the
-rule is the host's bytes. A rejection there is the host's own. On Fe V2 only
-group [0:22] triggers it ($\sigma_{80}/\sigma_1 = 8.9\times10^{-15}$, a bound of
-$2.5\times10^{-2}$ against $\le 4.7\times10^{-5}$ for every other group).
-Rejected routes: rocSOLVER `gesvd`, 5.3 s per geometry against 0.34 s; its Jacobi
-driver, wrong singular values (relative error 0.96).
-
-Fe V2 P=4 (lane rcgpu): `bank.rule_construction` went 49.23 → 33.76 s. With the
-re-decision, eqp against int6/e5 went from 6.1e-7 / 1.53e-6 eV to
-2.4e-8 / 7.3e-8 eV, for +0.2–0.3 s. On CUDA the same `jnp` and `eigh_local` calls
-reach cuSOLVER; that leg has not been run.
+**Where the pencils are computed.** Each proposal geometry's shift pencil
+depends on geometry only and runs on the rank's GPU
+(`gw.response_pencil.DEVICE_PENCILS`, matching `minimax.host_pencils`):
+- QR uses `distrib_la.batched_chol_qr2` (two-pass CholQR2 with Householder
+  fallback, $\lVert Q^\dagger Q - I\rVert \le 10^{-13}$); SVD uses Hermitian
+  dilation via `distrib_la.eigh_local`; projected shift uses GEMMs.
+- Next geometry dispatches ahead of reading `(s, shift)` ($\le 192 + 192^2$
+  complex); all decisions stay in `minimax` on host.
+- Shapes are exact (zero-padded buckets caused ROCm non-finite pencils); ranks
+  precompile each round's shapes uniformly via `DevicePencils.prepare`
+  (`compile_ahead`).
+- Because dilation resolves small singular values to $\approx 8\varepsilon\sigma_1$
+  (`DevicePencils.sigma_error`), acceptance requires
+  $\texttt{sigma\_error}\cdot\sigma_1 \le 10^{-3}\,\sigma_n$; otherwise
+  `minimax` re-evaluates that geometry with `host_pencils` so the rule matches
+  host LAPACK.
 
 **Domain and occupations.** The transition interval spans every nonzero
 occupied/empty weight pair on the one branch support
@@ -228,10 +203,10 @@ authorizes as unitary, with a complete centroid map, $\chi_{-q}$ comes from
 that row and the $-q$ rows are not streamed (`response_bank._unitary_inversion`).
 Where QE types inversion only with time reversal (a PT-symmetric
 antiferromagnet), inversion alone is no symmetry and the $-q$ rows are
-streamed. It is consumed by the line selection (§3) and never stored. Rebuilding it from
-the $-q$ parent through the symmetry tables is not exact: the ISDF $V_q$ is
-covariant only to about $2\times10^{-6}$, and the ordered Gram amplifies that
-into a refusal (sandbox claim 2452, bcc Fe).
+streamed. It is consumed by the line selection (§3) and never stored (rebuilding
+from the $-q$ parent via symmetry tables loses $\sim 10^{-6}$ covariance that
+the ordered Gram amplifies). Under broken TRS, `_MemberPair` is preserved before
+`mirror()` so partner slots stay intact.
 
 **Dyson and derivative.** Per sample and bounded $q$ span, $W_c$ is solved from
 the roots and $\partial_sW=W(\partial_s\chi)W$ is formed from the committed $W$,
@@ -450,38 +425,23 @@ $$ W_{c,+}(q,\tau) = b\,\mathrm{diag}\big(d_j(\tau)\big)\,b^{\dagger}, \qquad
 d_j(\tau) = \frac{e^{-i(\Omega_j - E_{\rm ref})\tau}}{2\Omega_j} . \tag{SP 4} $$
 
 Synthesis uses the Green-function GEMM (`build_G`) at the irreducible parents,
-then the little-group realization and the fixed-q projection, all on the
-parent rows. The result is the parent pair $(W_p, W_p^{\mathsf T})$,
-$[n_{q,\rm irr},\mu,\mu]$; no full-q $W$ is formed (TASTE 97). The Σ kconv call
-unfolds the pair on its transform's load through the store's q-wedge tables
-(`_tangential_q_wedge`, pair-transpose rule, mathdx mode 9), as the GN-PPM
-wedge does, one row pass of whole centroid orbits at a time: the pass's rows of
-the pair enter mode 9 with the load tables cut to the pass on the device
-(`subtile_stream.window_load`), and the pass's parent Green comes from
-band-complete ψ by one local GEMM (`ppm_tau_kernel._sigma_subtile_kernel`).
-Mode 7 reads the Green's unfold tables placed once per run
-(`ppm_tau_kernel.sigma_kconv_tables`, through `symmetry_maps.device_load_tables`)
-and cut to the pass the same way, so no window program holds table
-constants. The passes are equal windows run as one `lax.scan`
-([memory model](memory-model.md#the-green-side-stages)). An endpoint map
-that crosses a mesh shard refuses (`GATE tangential_w_parent_local`). The factors are read once per Σ call and stay resident:
-$32\,n_{q,\rm irr}\,\mu\,\bar K/P$ bytes per rank face-sharded,
-`P(None,'x',None,'y')`, or $16\,n_{q,\rm irr}\,\mu\,\bar K(1/P_x+1/P_y)$ when the
-panel search admits the replicated pole columns ($\bar K$ the store's pole
-carrier). Where those do not fit, on a `linalg = local` deck whose whole parents fit per rank
-(`tangential_execution.whole_parent_execution`, the bank's rule), one copy is
-held instead, whole parents per rank in `distrib_la`'s batch layout
-($16\lceil n_{q,\rm irr}/P\rceil\mu\bar K$ bytes): each rank contracts its own
-parents over their live pole columns and only $W(\tau)$ moves, batch to face
-(`distrib_la.batch_gram`). The face SUMMA re-gathers $2(\mu/p)\bar K$ per
-parent at every τ node: 18.6 GB per rank per node at Ni 20³ P64, against
-the 0.85 GB tile. The budget left
-beside them sizes one parent panel × pole-column chunk of synthesis workspace:
-parent panels are a static loop inside the executable, chunks of one static
-width a device loop, one of each when everything fits. A store whose resident
-factors do not fit runs at one parent and one column multiple, with one
-`memory over budget` warning line. The synthesized $W$ always uses both mesh axes.
-The photon sectors synthesize through the same owner and placement rule
+then the little-group realization and fixed-q projection on the parent rows,
+producing $(W_p, W_p^{\mathsf T})$ $[n_{q,\rm irr},\mu,\mu]$ with no full-$q$
+$W$ formed. On GPU, scalar tangential $\Sigma_c$ runs on Class I's shared
+**2D $(\mu_b, \nu_c)$ sub-tile `"axis"`** engine (`SubTile2DGrid` /
+`_tangential_subtile_realizer`, `1× psi_parent`, `< 1e-12` parity vs `1×1`),
+cutting mode-9/mode-7 load tables per pass via `subtile_stream.window_load`
+inside one `lax.scan` ([memory model](memory-model.md#the-green-side-stages));
+an endpoint map crossing a mesh shard refuses (`GATE tangential_w_parent_local`).
+*(Open large-$N_\mu$ seam: `model.h5:factor` `(b_X, b_Y)` still sits GPU-resident
+rather than streaming per `(b, c)` slab from `QHostSpill`/disk; see
+[GW/BSE pipeline Gantt](gw_pipeline_gantt.md#open-seams).)* Factors read once
+per Σ call take $32\,n_{q,\rm irr}\,\mu\,\bar K/P$ face-sharded
+`P(None,'x',None,'y')`, $16\,n_{q,\rm irr}\,\mu\,\bar K(1/P_x+1/P_y)$ on the
+replicated-column route, or $16\lceil n_{q,\rm irr}/P\rceil\mu\bar K$ in whole-parent
+batch layout (`distrib_la.batch_gram`). Remaining budget sizes parent panels ×
+pole-column chunks; over-budget stores warn and run at minimum width. The photon
+sectors share the same placement rule
 ([bispinor sectors §7](bispinor_tangential_w.md#sector-sigma)).
 
 Unchunked distributed-face factors keep the same logical
@@ -497,44 +457,19 @@ current room before choosing the window's overlap. The room now includes
 the resident factors; a pre-read room must not admit another copy of that
 space through the ledger's live-row handback.
 
-**Two τ nodes per loop trip.** On GPU the scalar Σ τ window evaluates two τ
-nodes per trip of its device loop, so one node's W(τ) synthesis and
-exchanges run beside the other node's k-convolutions. Only that program is
-compiled with XLA's latency-hiding scheduler
-(`gw.ppm_accumulators.WINDOW_OVERLAP`, through `jax.jit(compiler_options=)`);
-the process-wide flag stays off. With one node per trip the scheduler gains
-nothing (+0.3 %). The window pairs only when its compiled paired executable
-fits the device budget beside the live stages
-(`gw.mpa.sigma.SynthesisTau.fits`: the largest executable peak any rank
-read, against the capacity ledger, so every rank decides alike; the ledger
-reservation takes the same figure, `gw.mpa.sigma._admit`); otherwise it runs one node per
-trip with the default schedule. The paired program holds a second node's
-live set (Ni 20³ P64: 9.76 → 16.95 GB compiled per rank), and its window
-line in gwjax.out's memory table says "two nodes per trip". Every
-counter-indexed read in its loops sits behind an optimization barrier and
-rematerialization is off for every program, so the R82 hazard (a rematerialized slice
-read after the loop counter's in-place increment) cannot arise there.
-At the Ni 20³ P64 tile a node takes 0.549 → 0.492 s (claim 3115).
+**Two τ nodes per loop trip.** On CUDA, scalar Σ pairs two τ nodes per loop
+trip with `gw.ppm_accumulators.WINDOW_OVERLAP` (`xla_gpu_enable_latency_hiding_scheduler`,
+never enabled on ROCm) whenever the paired executable fits the capacity ledger
+(`SynthesisTau.fits`), overlapping one node's synthesis/exchanges with the
+other's k-convolutions; otherwise it runs one node per trip. Counter-indexed
+reads sit behind R82 optimization barriers with rematerialization disabled.
 
-**Hole routing.** Conduction windows take $W_+(q)$. An ordered store routes
-valence windows to the particle–hole partner,
-
-$$ W_-(q,\tau) = W_+(-q,\tau)^{\mathsf T}, \tag{SP 5} $$
-
-TRS stores never take this branch.
-The valence branch reads the same parent pair through the q-negated load
-tables (`sector_sigma.hole_tables`: the particle tables at $-q$, the partner
-flag flipped, both phases conjugated), so no $-q$ gather or transpose of $W$
-is formed. The little-group projector always forms its transposed output the same way,
-as the average of the swapped pair, in the same loop step; it does no transpose
-exchange, whatever the group order (large groups pay local work instead: Na 8³
-Σ τ +7 % at P4). One tile exchange per τ node remains: the synthesis
-$W_p^{\mathsf T}$. Both local forms equal the exchanged transposes bit for bit
-(claim 2958). An exchange lets the
-off-diagonal ranks move their tiles while the diagonal ranks copy theirs and
-wait; that cost 26 % of a P16 node. The static $W(0)$ restart member
-unfolds the parent pair only at V's q parents and at their $-q$ rows
-(`_tangential_at_rows`); no full-q W is formed.
+**Hole routing.** Conduction windows take $W_+(q)$; ordered stores route valence
+windows to $W_-(q,\tau) = W_+(-q,\tau)^{\mathsf T}$ (SP 5) via q-negated load
+tables (`sector_sigma.hole_tables`) without gathering or transposing $W$ (TRS
+stores skip this branch). Little-group projection averages the swapped pair
+locally so only one $W_p^{\mathsf T}$ tile exchange remains per τ node. Static
+$W(0)$ unfolds only at $V$'s q parents and their $-q$ rows (`_tangential_at_rows`).
 
 **Two-component decks.** $W$ is spin-scalar; $G$ carries the spinor axes and the
 τ kernel broadcasts $W_q$ over both (`ppm_tau_kernel` `prep_w`).
@@ -603,13 +538,11 @@ moment faces and the line panels in face units,
 $N_{\rm line}(1+2S)\,n\,r_{\rm cap}/n^2$ (`selection_face_count`);
 reduction $D=14R^2+12nR$, $s_f=0$ (the face route quotes its parent program compiled at the conservative side and abstract operands, with an ordered round's kept span on `face_ritz_carrier`: `face_batch_width` starts at every parent and steps down in proportion to the room; the staged sector route bounds its stage programs by the same price, `stage_width`; a local paired, ordered round: $D=5R^2+3(2c)^2+12nR$ with $2c=2\min(R/2,K_{\rm budget})$, the kept-span carrier; compiled rounds hold 3.8-9.7 $R^2$ against 7.5-12 here); model
 checks $D=8n^2+4nR$, $s_f=2a$; CT cross reduction (local) $D=CT+8R^2+4nR+\max(C,T)R$,
-on the face the program price alone (no dense term beside it). A local round has $b=P$. The native cuSOLVERMp `eigh`
-adds a private $n^2/P$ operand tile beside its workspace, which
-`distrib_la.workspace_bytes_per_rank` includes. The ledger
-(`CapacityLedger`) owns admission: when a stage's aggregate with the named
-concurrent stages exceeds the device budget (`memory.per_device_gb`) less the
-runtime reserve, the row is recorded FAIL, one warning line is printed, and
-the stage is admitted and runs (owner 2026-10-01: no refusal on a price).
+on the face the program price alone. A local round has $b=P$. Native cuSOLVERMp
+`eigh` workspace is queried via `distrib_la.workspace_bytes_per_rank` (with
+buffer donation + in-place square-tile transpose eliminating the former
+`+1·M` `d_A_col` copy). The ledger (`CapacityLedger`) owns admission: over-budget
+stages log `FAIL` and one warning, then proceed ([decisions](decisions.md#warn-not-refuse)).
 
 Before a discarded face-batch program is compiled, its reduction row with
 zero program bytes is a lower bound of the final price. If that row already

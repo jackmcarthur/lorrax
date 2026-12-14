@@ -110,6 +110,7 @@ rest of `runtime` is L3.
 | `mpa/fit_driver.py` | Runs the MPA fit stage: read a column block, fit, write, finalize. |
 | `mpa/model.py` | Builds one disk-bounded MPA screening model. |
 | `mpa/pade_fit.py` | Fits n_p complex poles to 2·n_p complex samples of W_c. |
+| `mpa/poles.py` | Pole storage backends (`MemoryPoleSource`, `DiskPoleStore` / `DiskPoleSource` over `RankLocalScratchFile`) for GN/HL-PPM and MPA Σ. |
 | `mpa/sample_plan.py` | The complex-frequency sampling plan, as data. |
 | `mpa/sampling.py` | Double-parallel sample grid for the MPA fit. |
 | `mpa/sector_sigma.py` | Ordered photon sectors in the common Σ frequency-quadrature executor. |
@@ -171,6 +172,7 @@ rest of `runtime` is L3.
 | `tangential_tail.py` | Positive high-frequency resolvent reduction for the reciprocal charge response. |
 | `v_q_bispinor.py` | Builds the packed bare-current interaction operator. |
 | `v_q_g_flat.py` | Builds Coulomb matrices from flattened reciprocal-space data. |
+| `v_source.py` | Unified `VSource` streaming contract for GPU-resident, `QHostSpill`, and `DiskVStaticSource` (`SlabIO`) bare-Coulomb `V_q` faces. |
 | `vcoul.py` | Compatibility shim: the deck-facing q = 0 mini-BZ averages and Voronoi point wrapping over the `vcoul` service. |
 | `w_isdf.py` | Orchestrates independent-particle response and screened interaction stages. |
 | `wavefunction_bundle.py` | Bundles wavefunction arrays and band-basis projections. |
@@ -199,10 +201,12 @@ rest of `runtime` is L3.
 | `grouped_layout.py` | Describes grouped array layouts and transformations. |
 | `gvec_fft_box.py` | Maps reciprocal-vector spheres to and from FFT boxes. |
 | `host_read.py` | `host_tree`: one bit-exact device-to-host read of a pytree of small replicated device arrays. |
+| `input_preflight.py` | Upfront rank-0 input-file existence/size/HDF5 preflight and shared `INPUT FILES` table via `rank0_read`. |
 | `jax_compile_cache.py` | Configures and audits JAX compilation caches, compile agreement, and `compile_ahead`. |
 | `jax_profile.py` | Controls bounded JAX profiling captures. |
 | `kq_mapping.py` | Builds k/q index mappings. |
 | `log.py` | The `lorrax.*` loggers, their structured extras, and the three handlers a driver session installs (main log, rank stream, JSON sidecar). |
+| `memory_plan.py` | Unified pre-run `MEMORY PLAN` evaluator (`_evaluate_gw_stage_model`, `build_downfold_memory_plan`) shared with runtime admission. |
 | `meta.py` | Stores system metadata shared by calculation stages. |
 | `mtxel_sweep.py` | Evaluates matrix elements in bounded sweeps. |
 | `parallel_transport.py` | Constructs band-subspace parallel-transport links. |
@@ -218,6 +222,7 @@ rest of `runtime` is L3.
 | `scientific_output.py` | Formats shared scientific output records. |
 | `sharding_fit.py` | A `PartitionSpec` that divides the extents in hand. |
 | `spectral_closure.py` | Closes truncation cuts over spectral degeneracies. |
+| `sphere_fft.py` | `SphereBoxPlan`: canonical owner of 3-D wavefunction G-sphere ↔ FFT-box & off-grid NUFFT transforms. |
 | `staged_reshard.py` | Implements staged collective reshards. |
 | `timing.py` | Records scoped timing measurements. |
 | `units.py` | Defines unit conversions. |
@@ -241,8 +246,10 @@ rest of `runtime` is L3.
 | `kmeans_plot.py` | Produces centroid diagnostics and plots. |
 | `production_output.py` | Writes centroid-production reports and provenance. |
 | `refine_descent.py` | `--refine coulomb`: L-BFGS of an orbit-closed set in its reduced orbit variables, rows on the fine lattice. |
+| `refine_face.py` | Gen-2 2-D sharded 1-$q$ face Coulomb-refinement step: TRS `9→5`, real TRIM `dpotrf`/`dpotrs`, all-$q$ Gram, FP32 `L_host` + FP64 IR/PCG, streamed `FACE_NUFFT` ([`refine_face.md`](architecture/refine_face.md)). |
 | `refine_objective.py` | `--refine coulomb`: the Coulomb placement objective J and its gradient, one mesh program. |
 | `refine_probes.py` | `--refine coulomb`: Coulomb-coloured probes projected onto the pair densities on the mesh. |
+| `refine_sketch.py` | Band-sketch projections (`ChunkMixer`, `mix_band_chunks`, `spread_mixed`, `ShardedCarriedBands`) for `refine_face` wavefunction intake. |
 | `refine_stage.py` | `--refine coulomb`: the stage (the run's Coulomb kernel, q stars, refusals, closure verdict, receipt). |
 | `sampling_metric.py` | Resolves stored-k sampling weights and quadrature tables. |
 | `sketch_select.py` | Prunes the candidate pool by orbit-blocked QRCP on a Gaussian sketch of the q = 0 pair matrix. |
@@ -252,6 +259,8 @@ rest of `runtime` is L3.
 | Module | Role |
 |---|---|
 | `__init__.py` | PEP 562 lazy top-level file-I/O re-exports. |
+| `_rank_local_scratch.py` | `RankLocalScratchFile`: single owner of ephemeral rank-local POSIX scratch spills (`QDiskSpill`, `ZDiskSpill`, `DiskPoleStore`; `unlink_on_open=True`, `<= 256 MiB` stage cap). |
+| `_slab_io_contig.py` | Internal contiguous async POSIX I/O engine behind `SlabIO` (`open_prefetch`, `async_contig`, `early_alloc`, `QDiskSpill`, `ZDiskSpill`). |
 | `_slab_io_ffi.py` | Implements the native SlabIO transport binding. |
 | `_slab_io_rank.py` | SlabIO's per-rank streamed tier: an operator written segment by segment and read back by output. |
 | `_slab_io_serial.py` | Implements serial SlabIO transport. |
@@ -271,6 +280,7 @@ rest of `runtime` is L3.
 | `parallel_transport.py` | Reads and writes parallel-transport data. |
 | `paths.py` | Resolves configured input and output paths. |
 | `qe_save_reader.py` | Reads bounded Quantum ESPRESSO save-directory metadata. |
+| `qe2wfn.py` | Direct parallel QE `*.save/` → BerkeleyGW `WFN.h5` converter (`O_DIRECT` / `SlabIO` / `h5py-mpio` backends; `python -m file_io.qe2wfn`). |
 | `qp_wfn.py` | Reads and writes quasiparticle wavefunction data. |
 | `restart_bundle.py` | Reads the GW restart bundle (`file_io` re-exports `read_bgw_vcoul` from `vcoul`). |
 | `tangential_store.py` | Tangential model and construction-scratch I/O. |
@@ -490,7 +500,7 @@ caller contracts ([substrate services](architecture/services.md)).
 
 ## Static AST lint gates (`tools/lint/`)
 
-All 28 gates are auto-discovered by `bash tools/release_check.sh` (no GPU required):
+All 30 gates are auto-discovered by `bash tools/release_check.sh` (no GPU required):
 
 | gate | enforces |
 |---|---|
@@ -512,6 +522,8 @@ All 28 gates are auto-discovered by `bash tools/release_check.sh` (no GPU requir
 | `test_delete_aliasing_lint.py` | guards potentially aliasing `.delete()` calls (`out is not inp`) and ownership contracts |
 | `test_hardcoded_cap_and_headroom_lint.py` | requires explicit `headroom_target_bytes=` on `select_subtile_2d_grid` and blocks unguarded `1×1 axis` short-circuits before subtile routing |
 | `test_solver_and_error_hygiene_lint.py` | zero discarded FFI solver `info`, zero silent `except: pass` on physics/budget/provenance, `.success` checks on `least_squares`, zero module-level `jax.jit`, C++ NVRTC `-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` & `lock_wait_ms` |
+| `test_spill_and_backend_hygiene_lint.py` | Rules 9A–9E: `RankLocalScratchFile` single scratch-spill owner, `<= 256 MiB` stage cap, PHDF5 `has_side_effect=True`, `COMMIT_STATE=1` abort guard, CUDA/ROCm backend hygiene |
+| `test_wfn_fft_centralization_lint.py` | centralizes wavefunction 3-D G-sphere ↔ FFT-box transforms in `common.sphere_fft.SphereBoxPlan` and forbids ad-hoc direct-DFT phase GEMMs |
 | `test_eigh_owner.py` | no direct `jnp.linalg.eigh` in `src/` (must call `distrib_la.eigh_local`) |
 | `test_linalg_flag_forwarding.py` | forwards `linalg` / dense-LA backend flags through every driver and helper |
 | `test_fft_shardmap_context.py` | `local_{i,}fftn3` called only inside a `shard_map` builder (or ratcheted exception) |

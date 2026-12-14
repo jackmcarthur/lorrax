@@ -60,10 +60,13 @@ pivots refuse ([rank policy](architecture/rank_truncation_policy.md)). The heade
 rank=` line names the stop: `pool spent` (no unpicked candidate's residual
 is above the floor, so the count is the pool's rank, a lower bound on the
 pair-set rank) or `point budget` (the pool still held directions; the rank is
-not measured and kmeans warns `CentroidRankNotEstablished`). For the
-charge channel a `budget:` line gives the safe budget $N_\mu \approx 4S$,
-$S = (L^{1/3}+B^{1/3})^3$, for 5 meV RMS Σ_x beside the written count. It can
-over-spend by about 2.8×; no accurate count rule exists.
+not measured and kmeans warns `CentroidRankNotEstablished`). For the charge channel, `centroid.count_rule` computes the target point count
+`n_centroids = auto` for `--tolerance` (default `5.0` meV bare-exchange RMS)
+from the local Thomas–Fermi phase-space floor (`phase_space_floor`, falling
+back to the band-count floor when window densities are absent), and under
+`--refine auto|coulomb`, `refine_stage.grow_to_tolerance` verifies the achieved
+residual $J_v$ and grows $N_\mu$ up to 5 rounds if hard semicore shells need
+more points ([Coulomb refinement](architecture/coulomb_refinement.md#physics)).
 
 Reads the deck's `wfn_file` (`-i`; relative to the deck), else `WFN.h5` in the
 working directory. Writes `centroids_frac_<n>[<suffix>].txt`
@@ -79,14 +82,14 @@ the BSE (its restart reader, static-W rebuild and `kgrid_fine`), htransform,
 exciton bands, `lorrax-bsemat`, the downfold and `lx doctor`. A bispinor deck
 and TD-GW refuse it (`GATE centroid_lattice_unported`).
 
-Invoke: `python3 -m centroid.kmeans_cli n_centroids -i deck.in [--density-mode current]`.
+Invoke: `python3 -m centroid.kmeans_cli [n_centroids] -i deck.in [--density-mode current]`.
 The projector sweep partitions IBZ parents across ranks, so useful parallelism
 is capped by the parent count; the full-grid projector carriers are priced and
 refused before loading if they do not fit.
 
 | flag | default | meaning |
 |---|---|---|
-| `n_centroids` (positional) | 400 | centroids after pruning |
+| `n_centroids` (positional) | `auto` | target centroid count after pruning (`auto` uses `centroid.count_rule` for `--tolerance`; integer pins the count) |
 | `--oversample` | 3 | k-means candidate factor; 1.0 disables pruning |
 | `-i` / `--input` | unset | GW deck; left window = occupied + its `ncond`, right window = every WFN band; without `-i` the left window widens to every band and says so |
 | `--fit-window L0:L1,R0:R1` | unset | explicit left/right windows for candidates and pruning, in place of the deck's |
@@ -98,11 +101,21 @@ refused before loading if they do not fit.
 | `--sketch-gamma` | 0.7 | in-block acceptance cut $\gamma$, $0 < \gamma \le 1$ |
 | `--seed` | 0 | k-means start and the sketch (and the probes of `--refine`) |
 | `--out-suffix` | `''` / `_current` | table and report suffix |
-| `--refine` | `none` | `coulomb`: refine the selected set by the Coulomb-weighted fit residual (below) and write it on the fine lattice |
-| `--refine-iterations N` | 60 | cap on L-BFGS iterates of `--refine coulomb` |
-| `--refine-probes P` | 16 | Coulomb probes per $q$: $P-1$ random, 1 on the largest $v_q(G)$ |
+| `--tolerance` | `5.0` | target bare-exchange RMS error in meV (`1..10`) for `n_centroids auto` and `grow_to_tolerance` |
+| `--start` | `auto` | initial point generator: `auto` (`density` on 3-D bulk with Coulomb refinement; unpruned full-window `pool` on `sys_dim < 3` vacuum cells when fit window has unoccupied bands; else `pool`), `density`, or `pool` |
+| `--starts` | `0` (`auto`) | number of seeds to try (`0` = auto: stop once `--tolerance` is met, capped at 10 when `< 12` orbits else 3) |
+| `--refine` | `auto` | `auto`: refine when `refine_policy` allows, else fall back to `none`; `coulomb`: require Coulomb refinement (refuse if ineligible); `none`: skip refinement |
+| `--refine-step` | `face` | `face`: Gen-2 2-D sharded 1-$q$ face step ([`refine_face.md`](architecture/refine_face.md)); `kernel`: compact single-program step |
+| `--refine-iterations N` | `200` | cap on L-BFGS-B iterates of Coulomb refinement |
+| `--refine-probes P` | `auto` | Coulomb probes per $q$: `auto` uses 4 descent + 8 validation probes on `face`, and `max(8, min(16, ceil(64 / n_q)))` on `kernel` (1 deterministic on largest $v_q(G)$ + random) |
+| `--refine-sketch` | unset (`auto`) | expert `L,O,V` band-sketch override for `face` (`auto`: `K,K,2K` with `K >= 32` multiple of 16, floor `1.5` pairs/point) |
+| `--refine-face-route` | `auto` | `auto` \| `owners` \| `mesh` execution route for `--refine-step face` |
+| `--refine-stop-at` | `0.0` | experimental early-stop factor × `--tolerance` on `face` (checked every 5th accepted iterate; `0.0` disables) |
+| `--semicore-bands` | unset | display-only semicore band count for the by-hand count-rule table in `kmeans.out` |
 
-`--refine coulomb` adds one stage after the prune. It moves one representative
+`--refine auto` (default when eligible) or `--refine coulomb` adds the
+Coulomb-refinement stage ([Coulomb refinement](architecture/coulomb_refinement.md),
+[Refine face step](architecture/refine_face.md)). It moves one representative
 per orbit inside its site-symmetry subspace downhill in
 $J = \tfrac12(J_v + J_x)$, the Coulomb-weighted residual of the ISDF fit of
 the pair densities of the same windows ($J_x$ on the pairs whose right band
@@ -265,7 +278,7 @@ changed WFN refuses at every state join.
 table equals this run's, and the `fit_provenance` JSON is byte-identical (band
 ranges, pair-training domain, cutoffs, effective `zeta_rcond`/`zeta_ridge`, FFT
 grid, cutoffs, WFN identity). Mesh and P are excluded: a fit at P=4 is reusable
-at P=80. `LORRAX_FORCE_REFIT=1` forces a refit.
+at P=64. `LORRAX_FORCE_REFIT=1` forces a refit.
 
 Operating at thousands of centroids (the distributed plan, per-rank scalings):
 [dense solves on P devices](architecture/dense_linear_algebra.md#stage-plans). Environment variables:

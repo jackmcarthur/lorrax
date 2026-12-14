@@ -7,7 +7,7 @@ Update this page whenever a stage changes residency tier, async overlap, or meas
 - **Three-Class execution taxonomy & `16×A100` scaling ceilings:** [Execution & memory taxonomy](execution_taxonomy.md)
 - **Closed-form stage HBM formulas & `lxkit.memory.admit`:** [Memory model](memory-model.md)
 - **Anti-patterns & 10 Wave 26–28 systemic bug classes:** [Quality patterns](../dev/QUALITY_PATTERNS.md#systemic-bug-classes)
-- **Low-level `collectives.py` sync barriers & Wave 24–27 CUPTI logs:** [GWJAX async offload reference](gw_async_offload_gantt.md)
+- **Low-level `collectives.py` / `RankLocalScratchFile` primitives & sync barriers:** [GWJAX async offload reference](gw_async_offload_gantt.md)
 - **Single-owner parallel HDF5 / async contiguous I/O:** [SlabIO](slab_io.md)
 
 ---
@@ -33,7 +33,7 @@ Let $M = 16\,\mu^2 / P$ be one per-rank 2-D sharded `(μ_X, ν_Y)` operator face
 | `V_q` (`<ζ\|v\|ζ>`) | GPU HBM (`Q·M`) | `QHostSpill` or `DiskVStaticSource` (`SlabIO`) | `DiskVStaticSource` (`isdf_tensors.h5`, `early_alloc=True`) | GPU stats/projection before D2H (`_valid_vq_gpu_stats`); `SlabIO.open_prefetch` (`4×64 MiB` POSIX). |
 | `χ₀(0)` / `χ₀(iω_p)` | GPU HBM (`1×1 axis`) | `QHostSpill` (`write_q_host_subtile`, `preallocate=True`) | Reusable rank-local `QDiskSpill` (`static` reused by `probe`) | 2D sub-tile `"axis"` (`0` monolithic `Q·M` GPU acc); chunked `lax.scan` gathers (`<= 256 MiB` temp). |
 | `W(0)` / `W(iω_p)` | GPU HBM (no `W_static` bounce) | `DirectW0SlabWriter` (`0 B` `W0_host`) + 1-$q$ probe | `DirectW0SlabWriter` (`SlabIO` `async_contig=True`) | Decoupled `mb=988` LU (`2.44×` faster) + donated `3M + lu_ws`; `W0_lr` & `W0_lr_bare` embedded. |
-| GN-PPM `poles` (`Ω, B, B_odd`) | GPU HBM (`MemoryPoleSource`) | `QHostSpill` (`1.56·QM` TRS) | **`DiskPoleSource`** (`SlabIO` scratch, `1 ms/q` GPU `hist16`) | Double-buffered `<= 256–512 MiB` H2D (`stream_q_host_subtile_4d` / `read_subtile_2d`); GPU pad mask. |
+| GN-PPM `poles` (`Ω, B, B_odd`) | GPU HBM (`MemoryPoleSource`) | `QHostSpill` (`1.56·QM` TRS) | **`DiskPoleSource`** (`RankLocalScratchFile` scratch, `1 ms/q` GPU `hist16`) | Double-buffered `<= 256–512 MiB` H2D (`stream_q_host_subtile_4d` / `read_subtile_2d`); GPU pad mask. |
 | Downfolded BSE `W_R` (`f64`) | GPU HBM (`< 0.3 GB/GPU`) | GPU HBM (`< 0.3 GB/GPU`, via `downfold_cli`) | GPU HBM (`< 0.3 GB/GPU`, `200×` downfold from `86.9k → 6k`) | **Bridged BSE:** never stream `W_R` over PCIe/disk inside Davidson/Haydock (`200–500` matvecs). |
 
 > [!CAUTION]

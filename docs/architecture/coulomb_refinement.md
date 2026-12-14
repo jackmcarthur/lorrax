@@ -6,7 +6,7 @@ This page owns the physics, six-step evaluation pipeline, 1-slot device caches, 
 
 ## Reuse this for…
 
-Every module in `src/centroid/` (16 files) and its single responsibility:
+Every module in `src/centroid/` (18 files) and its single responsibility:
 
 | Module | Layer | Owns | Key entry points / types |
 |---|---|---|---|
@@ -21,6 +21,8 @@ Every module in `src/centroid/` (16 files) and its single responsibility:
 | `centroid/refine_probes.py` | L2 | Coulomb-coloured stochastic probes $\xi_{\mathbf{q},p}(\mathbf{G})$ and one-time alias-free 3-D FFT projection onto pair couplings $c[\mathbf{q},p,\mathbf{k},m,n]$ | `draw_probes`, `project_probes` |
 | `centroid/refine_objective.py` | L2 | Value $J = \tfrac{1}{2}(J_v + J_x)$, hand-written adjoint gradient $\partial J/\partial \mathbf{u}_\mu$, IBZ $k$-reduction, $G_{\mathbf{q}}$ little-group folding, bucketed $M_{\mathrm{pad}}$, variable-projection Gauss–Newton Hessian | `value_and_grad`, `gn_hessian`, `RefineProblem`, `RefineValue`, `IBZKTable`, `build_ibz_k_table`, `build_ibz_k_table_from_sym`, `k_minus_q` |
 | `centroid/refine_descent.py` | L1 | Host-side L-BFGS-B in site-symmetry reduced orbit variables with exact integer image regeneration on the fine lattice | `refine_points`, `reduced_basis`, `RefineResult`, `L_BFGS_MEMORY` |
+| `centroid/refine_face.py` | L2 | Gen-2 2-D sharded 1-$q$ face refinement step (TRS `9→5`, real TRIM `dpotrf`/`dpotrs`, all-$q$ Gram, FP32 `L_host` + FP64 IR/PCG, vacuum-slab mask, streamed `SphereBoxPlan` `FACE_NUFFT`; see [`refine_face.md`](refine_face.md)) | `face_value_and_grad`, `FaceRefineContext`, `ShardedCarriedBands` |
+| `centroid/refine_sketch.py` | L2 | Band-sketch projections and bounded `<= 512 MiB` wavefunction intake (`ChunkMixer`, `mix_band_chunks`, `spread_mixed`) for `--refine-step face` | `ChunkMixer`, `mix_band_chunks`, `spread_mixed`, `default_sketch`, `sketch_plan` |
 | `centroid/es_nufft.py` | L2 | Pure-JAX Barnett Exponential-of-Semicircle (ES) Type-2 3-D NUFFT with exact analytic gradients and `custom_vjp` (CUDA/ROCm/CPU portable) | `prepare_sparse`, `prepare_box`, `prepare_eval_weights`, `eval_nufft`, `eval_and_grad_nufft`, `pull_nufft`, `eval_bloch_nufft`, `pull_bloch_nufft` |
 | `centroid/charge_density.py` | L1 | Spatial Seitz symmetrization of real scalar fields on the FFT grid via `symmetry_maps` | `symmetrize_on_grid` |
 | `centroid/distribution.py` | L2 | Centroid-specific mesh policy (`_P_PER_SHARD_MIN`), grid-sharded Lloyd loop driver, `place_grid` / `place_points`, `grid_argmax` | `build_mesh`, `grid_parallel_loop`, `sum_over_grid`, `place`, `place_grid`, `place_points`, `grid_argmax`, `grid_points` |
@@ -43,7 +45,7 @@ Because $(1 - \Pi_{\mathbf{q}})V_{\mathbf{q}}(1 - \Pi_{\mathbf{q}}) \succeq 0$, 
 
 $$J_x \;=\; 1 - \frac{\sum_{\mathbf{q},p} w_{\mathbf{q}} \big[2\,\mathrm{Re}(a^\dagger b_D) - a^\dagger G_D a\big]}{\sum_{\mathbf{q},p} w_{\mathbf{q}} \|D c_p\|^2}, \qquad J \;=\; \tfrac{1}{2}(J_v + J_x).$$
 
-To eliminate the real-space grid from every optimization step, `refine_probes.draw_probes` draws $n_p = 16$ Coulomb-coloured probes per $\mathbf{q}$-star representative (`--refine-probes 16`): `N_DETERMINISTIC_PROBES = 1` deterministic unit vector on the largest $v_{\mathbf{q}}(\mathbf{G})$ slot (the $\mathbf{q}+\mathbf{G}=\mathbf{0}$ head at $\Gamma$) plus $15$ random unit-modulus probes scaled by $1/\sqrt{n_{\mathrm{rand}}}$, satisfying $\sum_p |\xi_{\mathbf{q},p}(\mathbf{G})|^2 = v_{\mathbf{q}}(\mathbf{G})$ identically. Projecting once onto the pair densities yields couplings $c_p[P] = \langle\rho_P | w_p\rangle$, giving the point-only stochastic trace estimator
+To eliminate the real-space grid from every optimization step, `refine_probes.draw_probes` draws Coulomb-coloured probes per $\mathbf{q}$-star representative (`--refine-probes auto`: 4 descent + 8 validation probes on default `--refine-step face`, or `max(8, min(16, ceil(64 / n_q)))` up to 16 on `--refine-step kernel`): `N_DETERMINISTIC_PROBES = 1` deterministic unit vector on the largest $v_{\mathbf{q}}(\mathbf{G})$ slot (the $\mathbf{q}+\mathbf{G}=\mathbf{0}$ head at $\Gamma$) plus random unit-modulus probes scaled by $1/\sqrt{n_{\mathrm{rand}}}$, satisfying $\sum_p |\xi_{\mathbf{q},p}(\mathbf{G})|^2 = v_{\mathbf{q}}(\mathbf{G})$ identically. Projecting once onto the pair densities yields couplings $c_p[P] = \langle\rho_P | w_p\rangle$, giving the point-only stochastic trace estimator
 
 $$\mathrm{tr}\big[(1 - \Pi_{\mathbf{q}}) V_{\mathbf{q}}\big] \;\approx\; \sum_{p=1}^{n_p} \Big(\|c_p\|^2 - b_p^\dagger\, (G_{\mathbf{q}} + \lambda_{\mathbf{q}}I)^{-1}\, b_p\Big), \qquad b_p = C_{\mathbf{q}} c_p, \quad G_{\mathbf{q}} = C_{\mathbf{q}} C_{\mathbf{q}}^\dagger. \tag{3}$$
 
@@ -73,7 +75,7 @@ Under `n_centroids auto` with `--refine auto|coulomb`, `kmeans_cli` uses `--star
 
 ## Six-step evaluation pipeline & bottlenecks {#pipeline}
 
-Every 3-D FFT in Coulomb refinement executes **once** in Step 0 (or once in `es_nufft` Half A setup). **Zero 3-D FFTs run inside the L-BFGS-B descent loop.**
+Every 3-D FFT in Coulomb refinement executes **once** in Step 0 (or once in `es_nufft` / `SphereBoxPlan` Half A setup). **Zero 3-D FFTs run inside the L-BFGS-B descent loop.** Default `--refine-step face` executes this pipeline on 2-D sharded 1-$q$ faces without materializing `N × pairs` or `dX/du` (with TRS `9→5`, real TRIM `dpotrf`/`dpotrs`, all-$q$ Gram, FP32 `L_host` + FP64 IR/PCG, vacuum-slab support masking, and streamed `SphereBoxPlan` `FACE_NUFFT` — see [`refine_face.md`](refine_face.md)); `--refine-step kernel` runs the compact single-program path summarized below:
 
 | Step | Frequency | Code owner (`src/centroid/`) | Operation & scaling |
 |---|---|---|---|
@@ -118,7 +120,7 @@ All device-resident state in `src/centroid/` uses strict **1-slot** (or small bo
 
 Before spending Lloyd k-means or probe projection, `refine_stage.refine_policy` checks eligibility (`--refine auto` records the skip reason and falls back to `--refine none`; `--refine coulomb` raises the named `GATE`):
 
-- **`refine_stage.device_bytes_estimate`**: estimates per-card peak of descent ($\texttt{DESCENT\_OVERHEAD} = 1.3$ times active Gram stacks + device `psi` + $2 N_k B n_s N$ + sharded couplings) vs probe projection. When `limit_bytes` is known (`memory_per_device_gb` or device `memory_stats()["bytes_limit"]`), it models the kernels' actual `shard_mode='k'` ($> 15\%$ HBM), `stream_k='auto'` ($> 25\%$ HBM), and adaptive probe block budgets (`_BLOCK_BYTES`, `_BATCH_BYTES` capped at 15%/14% HBM), admitting runs within `DEVICE_FRACTION = 0.85` of a card.
+- **`refine_stage.device_bytes_estimate`**: estimates per-card peak of descent ($\texttt{DESCENT\_OVERHEAD} = 1.3$ times active Gram stacks + device `psi` + $2 N_k B n_s N$ + sharded couplings) vs probe projection. When `limit_bytes` is known (explicit `memory_per_device_gb` or cross-rank agreed `card_bytes` via `common.gpu_utils`, never un-agreed per-rank `memory_stats()`), it models the kernels' actual `shard_mode='k'` ($> 15\%$ HBM), `stream_k='auto'` ($> 25\%$ HBM), and adaptive probe block budgets (`_BLOCK_BYTES`, `_BATCH_BYTES` capped at 15%/14% HBM), admitting runs within `DEVICE_FRACTION = 0.85` of a card.
 
 | Gate | Raised by | Condition / fix |
 |---|---|---|

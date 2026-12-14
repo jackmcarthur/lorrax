@@ -24,7 +24,7 @@ The run builds one mesh with axes `x` and `y`, $p_x = p_y = \sqrt{P}$, at startu
 
 A two-index operator in the ζ basis or on the points, $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;z)$, $G_\bk(\br_\mu,\br_\nu;t)$, is held as a face: the left index on `x`, the right on `y`, the $\bk$ or $\bq$ axis whole on every rank (`P(None,'x','y')`). The k axis is never split, because every k-convolution (§[2](#par-kconv)) needs whole columns.
 
-The canonical orbitals $\psi_{n\bk}(\br_\mu)$ are held at the raw parent k-points, in two faces with bands on one mesh axis and centroids on the other, $2\cdot16\,n_{\mathrm{par}}n_sN_\mu N_b/P$ bytes per rank at the padded extents. Some contractions prepare a band-complete carrier for their call or scan, retaining all bands beside one centroid face; that term scales as $1/\sqrt P$. The sub-tile streams of §[2.3](#par-kconv-passes) price that prepared layout against a bounded face route.
+The canonical orbitals $\psi_{n\bk}(\br_\mu)$ are held at the raw parent k-points. On square non-bispinor meshes GWJAX retains strictly **`1×` resident face** (`psi_nmu`, bands on `x` and centroids on `y`, $16\,n_{\mathrm{par}}n_sN_\mu N_b/P$ bytes per rank at padded extents), deriving transposed row/column slices on demand via one point-to-point `to_transpose_partner` swap; bispinor and TD-aGW routes retain both faces ($2\times$). Some contractions prepare a band-complete carrier for their call or scan, retaining all bands beside one centroid face; that term scales as $1/\sqrt P$. The 2-D sub-tile streams of §[2.3](#par-kconv-passes) shrink that prepared layout and interaction tiles to $O(1)$ per rank.
 
 ### <span class="n">1.3</span> Band sums as SUMMA {: #par-mesh-summa }
 
@@ -112,7 +112,7 @@ $c_{n\bar\bk}(\bG)$ are the plane-wave coefficients of `WFN.h5` at the parent $\
 
 $\overline{\psi(\bG)}$ of every parent is resident with its $\bG$ slots split over all $P$ ranks. A batch holds $b = P\,c$ centroids; rank $p$ owns $c$ of them, in whole symmetry orbits. Per batch:
 
-1. **Values at the centroids.** $\psi_{n\bar\bk}(\br_\mu)$ for the batch, a partial DFT over each rank's $\bG$ slots and one all-reduce.
+1. **Values at the centroids.** $\psi_{n\bar\bk}(\br_\mu)$ for the batch is gathered directly from the already-resident canonical face `psi_nmu_parent` via `_gather_xb_chunk_from_face` (zero Step-1 direct-DFT over $\bG$ slots and zero `ordered_psum`).
 2. **Projectors.** $\tilde P^L$ and $\tilde P^R$ of Eq. (3.1) on the rank's $\bG$ slice: one local GEMM per window.
 3. **To the owner.** One all-to-all moves each centroid's projectors from the $\bG$ split to its owner, who then holds every $\bG$ for its $c$ centroids.
 4. **On the owner, local only.** The typed unfold from parents to the full $\bk$ grid, the FFT to real-space planes, the k-convolution of Eq. (2.1) for every $\bq$, the conjugation closure, the selection of the stored $\bq$, and the forward FFT onto the ζ sphere $|\bq+\bG|^2\le E_\zeta$.
@@ -125,13 +125,13 @@ Steps 1–3 run per chunk of parents, two collectives per chunk. Every FFT runs 
 `isdf.zeta_mubatch.ZetaG.contract_v`
 {: .in-code }
 
-Each row of $Z_\bq(\mu,\bG)$ is written once to the Z store, $16\,Q\,N_\mu N_\bG/P$ bytes per rank, plus carrier padding. It occupies pageable host memory when all simultaneous stores fit 0.8 of the node's available memory over its processes, otherwise a SlabIO scratch file beside the ζ file. This host share is checked again after loading and compilation, immediately before allocating the stores. On CPU it is also capped by current physical room and reduced by the compiled fit workspace and lookahead, since NumPy stores and JAX share RAM. Then every $\bG$ tile is read once, tile $t+1$ while tile $t$ is contracted, and for the charge channel:
+Each row of $Z_\bq(\mu,\bG)$ is written once to the Z store, $16\,Q\,N_\mu N_\bG/P$ bytes per rank, plus carrier padding. It occupies pageable host memory when all simultaneous stores fit 0.8 of the node's available memory over its processes, otherwise a `ZDiskSpill` scratch file backed by `RankLocalScratchFile` (batch-leading contiguous unlinked POSIX scratch, `<= 256 MiB` stage cap). This host share is checked again after loading and compilation, immediately before allocating the stores. On CPU it is also capped by current physical room and reduced by the compiled fit workspace and lookahead, since NumPy stores and JAX share RAM. Then every $\bG$ tile is read once, tile $t+1$ while tile $t$ is contracted, and for the charge channel:
 
 $$
 \zeta_\bq(\mu,\bG_t) = B_\bq\big(B_\bq^\dagger Z_\bq(\mu,\bG_t)\big), \qquad V_\bq(\mu,\nu)\mathrel{+}=\sum_{\bG\in t}\zeta^*_{\bq\mu}(\bG)\,v(\bq+\bG)\,\zeta_{\bq\nu}(\bG) \tag{3.2}
 $$
 
-with $B_\bq B_\bq^\dagger = C_\bq^{+}$ the rank-truncated factor of [ISDF §2.4](isdf.md#isdf-rcond), held as a face. The tile moves to the face, both products are distributed GEMMs, and $V_\bq$ accumulates in its final face layout, so no rank holds a whole $(\mu,\nu)$ matrix. ζ is written to `zeta_q.h5` in the same pass only when a consumer reads the file. The current channels instead keep a pivoted LU per $\bq$ on the $\bq$ owners.
+with $B_\bq B_\bq^\dagger = C_\bq^{+}$ the rank-truncated factor of [ISDF §2.4](isdf.md#isdf-rcond), held as a face (or streamed 1-$\bq$ from `QHostSpill`/`QDiskSpill`). When `zeta_q.h5` is not requested and $N_\bG > 4.0\,N_\mu$ with $3.5\,M \le 0.85\,\text{room}$, GWJAX uses the equivalent 2-GEMM identity $V_\bq = \operatorname{conj}(B_\bq M_\bq B_\bq^H)$ with $M_\bq = \sum_{\bG} Z_\bq^\dagger(\bG)\,v(\bq+\bG)\,Z_\bq(\bG)$ accumulated directly across $\bG$ tiles before applying $B_\bq$ once at the end. Otherwise each tile moves to the face, both products are distributed GEMMs, and $V_\bq$ accumulates in its final face layout, so no rank holds a whole $(\mu,\nu)$ matrix. ζ is written to `zeta_q.h5` in the same pass only when a consumer reads the file. The current channels instead keep a pivoted LU per $\bq$ on the $\bq$ owners.
 
 Grouped current-channel Coulomb products also accumulate on centroid faces. A q-owner LU solves only its rectangular ζ tile before that tile moves to the face contraction; a group can contain both LU and inverse factors. Thus the six current-current outputs keep their $1/P$ face storage even when $Q<P$. The LU factors themselves still have a $16\lceil Q/P\rceil N_\mu^2$-byte floor per channel.
 
@@ -144,17 +144,17 @@ The planner prints its choices as `ISDF μ-batch plan` in `gwjax.out`. Per rank,
 
 | Object or step | Bytes or work per rank | Lives |
 |---|---|---|
-| $\overline{\psi(\bG)}$ slice | $16\,n_pn_bn_sN_{G\psi}/P$ | whole fit, on device |
-| $C_\bq^{+}$ factor, face-tiled | $16\,Q N_\mu^2/P$ | whole fit, on device |
+| $\overline{\psi(\bG)}$ slice | $16\,n_pn_bn_sN_{G\psi}/P$ | Tier 1 device, Tier 2 host RAM (`RouteGHostPipeline` 128 MiB H2D), or Tier 3 multi-pass slabs |
+| $C_\bq^{+}$ factor, face-tiled | $16\,Q N_\mu^2/P$ | whole fit on device (Tier 1), `QHostSpill` (Tier 2), or `QDiskSpill` (Tier 3) |
 | $C_\bq^{+}$ factor, whole q per owner, when selected | $16\,\lceil Q/P\rceil N_\mu^2$, before pivots and workspace | whole fit, on the q owners |
 | one batch | the largest of its three stages (projector exchange; unfold cylinder; plane groups) | per batch |
-| Z store | $16\,Q N_\mu N_\bG/P$ | host or disk |
+| Z store | $16\,Q N_\mu N_\bG/P$ | host RAM or `ZDiskSpill` (`RankLocalScratchFile`) |
 | finalize tile proposal | $6\cdot16\,\lceil Q/P\rceil N_\mu G_{\mathrm{tile}}$, targeted below a quarter of the budget; the complete compiled pass is admitted separately | per tile |
 | projector GEMMs | $2\,n_pn_s^2N_\mu n_bN_{G\psi}/P$ MACs | summed over batches |
 | projector all-to-all | $2\cdot16\,n_pn_s^2N_\mu N_{G\psi}/P$ bytes | summed over batches |
 | owner FFTs and k-convolutions | $O\big(N_\mu N_kn_s^2N_r(\log N_r+\log N_k)/P\big)$ | summed over batches |
 
-The batch takes every byte left after the resident terms; the parent chunk and the plane-group width take the fixed tile. No input key sizes the fit. When even the smallest batch (one orbit per owner, one plane per group) does not fit, the fit warns `memory over budget at zeta mu-batch` and runs that configuration; $\psi(\bG)$ is not streamed.
+`plan_zeta_route_g` automatically selects one of three $\psi(\bG)$ residency tiers with zero user switches: **Tier 1** GPU-resident when $\psi(\bG)$ fits HBM, **Tier 2** Host RAM streamed via double-buffered 128 MiB H2D chunks in `RouteGHostPipeline`, or **Tier 3** multi-pass right-band slabs (`host_passes` on GPU / `device_passes` on CPU) when full $\psi(\bG)$ exceeds host RAM. The batch takes every byte left after the resident terms; the parent chunk and the plane-group width take the fixed tile. No input key sizes the fit. When even the smallest batch (one orbit per owner, one plane per group) on Tier 3 does not fit, the fit warns `memory over budget at zeta mu-batch` and runs that configuration.
 
 The final Coulomb pass admits its compiled read, solve and contraction chain before allocating its outputs, including all pair outputs in a grouped current-channel pass. This is a device planning check with the same warn-and-run policy. It does not guarantee that the node's total host memory fits: compiler and vendor-library heaps are separate from the device-array price.
 

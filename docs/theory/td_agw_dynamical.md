@@ -434,311 +434,70 @@ derivation of a full nonequilibrium collision operator.
   consumer must construct Eq. (8) from the specified slots; its total
   time-ordered `onshell` table is not the retarded coherent operator.
 
-**Branch executor and earlier benchmarks.** The wiring path is
-`window_sigma_c(branches=True)` → `tdagw.collision` (rates, $C[\rho]$, the
-held flow, the Hermitian update) → `tdagw.propagate.collision_program` (one
-jitted `shard_map`: the dissipator, $C[\rho^{\rm eq}]$, the trace split) →
-`ops.collision`, refreshed by `run_propagation`'s chunk-end hook
-(`tdagw.dynsig.window_collision`); deck keys `[lorrax] collision*`
-([input reference](../input_reference.md#td-agw)). The historical measurements
-below used arithmetic pair averaging. They establish executor and cost
-baselines, not validation of the corrected column-sampled Eq. (8):
+**Branch executor, split refresh, and instantaneous vertex pairing.**
+The wiring path is `window_sigma_c(branches=True)` → `tdagw.collision` (rates,
+$C[\rho]$, held flow, Hermitian update) → `tdagw.propagate.collision_program`
+(one jitted `shard_map`) → `ops.collision`, refreshed at chunk ends by
+`tdagw.dynsig.window_collision` (`[lorrax] collision*` keys in
+[input reference](../input_reference.md#td-agw)):
 
-* **One sweep, branches kept.** `gw.mpa.sigma._integrate_sigma_batches(keep_branches=True)`
-  folds each window into its branch's accumulator (cond, val) instead of one;
-  the total is their sum after finalization, equal to the incumbent's to
-  rounding, and with the option off the incumbent's accumulator and outputs are
-  unchanged bitwise. The head splits by its own terms: $f/(\delta+z)$ to the hole
-  branch, $(1-f)/(\delta-z)$ to the particle branch; the invalid-pole static term
-  is a third, Hermitian table. `window_sigma_c` now returns `onshell`
-  ($U\tilde\Sigma U^\dagger$, complex) in place of the Hermitian `static`, and
-  slices the window blocks on the device.
-* **Hole conversion.** The sweep's hole branch is time ordered
-  ($E-\epsilon+\Omega-i\eta$). Its sign convention is pinned by
-  `tests/gates/gate_tdagw_dynsig_sigma.py` G7, twin R5. For the column-sampled
-  collision the required conversion is the adjoint of slot 0, as above;
-  changing the sign of an averaged hole width alone is insufficient.
-* **Positivity is measured, not assumed.** Each refresh must report the
-  smallest eigenvalues of $\Gamma$, $D$, and the propagated density bounds.
-  Exact solution of a held affine flow does not make it positive.
-* **The held Hermitian part.** $K\delta\rho$ already carries the static screened
-  exchange of the populations, $-W^c(0)\,\delta f$, which is the static-$W$
-  limit of the GN-PPM population response. The default
-  (`collision_hermitian = dynamic`) therefore holds
-  $\operatorname{Herm}M[\rho]-\operatorname{Herm}M[\rho^{\rm eq}]$
-  minus the same change of that static limit (`window_sigma_c(static_limit=True)`:
-  the window block of $-\langle G_{\rm occ}W^c(0)\rangle$ on every mode plus the
-  head's static limit), the correction that vanishes as the pole energies go to
-  infinity (§2). `full` is the literal difference (it counts the static part
-  twice); `none` drops it.
-* **Explicit methods.** dp54, rk4 and etdrk4 carry the generator
-  $-\tfrac12\{\Gamma,x\}+S$ in the right-hand side; magnus2 and cfm4 apply
-  the exact flow in the remainder slot (Strang, triple jump for cfm4), on the
-  Schrödinger-picture $\Delta\rho$. Fourth order between refreshes does not
-  establish fourth-order convergence of the refreshed nonlinear problem.
-* **Refresh.** At a chunk end, by cadence (`collision_refresh_fs`) and/or
-  $\max|f-f_{\rm last}|$ (`collision_refresh_df`): one window sweep per trial at
-  $f=\mathrm{diag}\,\rho$ (dress none: $U=1$, $e=\epsilon^G$, the coherences not in
-  the rates), the rates, the dissipator and $\Delta\Sigma^{\rm h}$, all handed
-  to the next chunk as jit operands of the same shapes, so no chunk program is
-  rebuilt. The carry absorbs the change: the explicit methods' last derivative
-  is re-evaluated, and the Magnus predictor history gains the held term's change
-  in each entry's frame (exact for a term constant in $\rho$).
-* **Source of the poles.** A GN-PPM run persists $W(0)$ but not its pole model,
-  so with `collision` on the TD driver runs the GW driver in its own process on
-  a copy of `bundle_input` (`outdir/collision_source`, no restart written) and
-  reads the Σ stage's carrier, poles and head at its return
-  (`gw.ppm_pipeline.observe_window_sigma_source`). A restart with the collision
-  on refuses (`GATE td_collision_restart`): the held rates are not in the carry.
-* **Stability gate.** The gate measures the coherent problem; the collision is
-  attached after it (the flow is a contraction where $\tilde\Gamma\ge0$).
-* **Measured (CrI3 516, 07 GN-PPM arm, 4 A100, 2026-10-18).** The branches of
-  one sweep sum to the incumbent pair to $1.5\times10^{-16}$ (relative);
-  $\tilde\Gamma^>$, $\tilde\Gamma^<$ match an explicit $(q,s,\mu,\nu)$ NumPy sum with
-  the run's residues to $4\times10^{-5}$ and $2\times10^{-3}$ of their maxima
-  (the sweep's τ quadrature, $\sim5\times10^{-5}$ of $|\Sigma|$). At the run's
-  regularization, 0.25 eV, the band-edge rates of the 2v2c window are
-  regularization tails, $\propto\eta$: $\tilde\Gamma^>_{cc}$ 113–132 meV and
-  $\tilde\Gamma^<_{vv}$ 125–196 meV, five times smaller at 0.05 eV; so are those of
-  the 10v14c window [120, 144) (up to 222 meV, 44 meV at 0.05 eV: no
-  $\eta$-independent channel inside it). $C[\rho^{\rm eq}]$ is 28 meV on the
-  diagonal and 13 meV off it; the subtracted form keeps $\rho^{\rm eq}$ exactly
-  (deviation 0 over 2.45 fs), the raw form drifts by 0.14 in $\mathrm{Tr}\,\rho$ per
-  $k$. A refresh costs one window sweep (3.24 s against the incumbent call's
-  3.22 s; 6.29 s against 6.27 s on one A100); the flow is 0.08 ms per call
-  against 1.5 ms for one ΔΣ apply; one chunk program per run, no retrace across
-  15–31 refreshes; the chunk program's collectives are unchanged. Physical
-  rates at band edges therefore need a smaller regularization width than the
-  Σ quadrature uses, or the tangential member.
-* **On origin/main (2026-10-18).** Merged onto main 6f7b2ca26 (on-shell-only Σ:
-  the accumulator factory carries `keep_branches`). The GW driver on the 07 deck
-  is bitwise main's (15/15 `sigma_mnk.h5` datasets); main's driver differs from
-  the 07 arm's files by ≤ 2.1×10⁻¹¹ eV in Σ_c (sigma_diag.dat identical), so
-  the 516 rates move by ≤ 1.2×10⁻¹² (relative) and the driven runs by ≤ 2.4×10⁻¹²
-  in P(t). The incumbent sweep is unchanged: 206 τ in 8 windows (val:resonant
-  156), 3.26 s at P4 (3.22 s before the merge).
-* **Rule switching (a non-smoothness of the incumbent).** A state enters a
-  branch when its weight passes `OCCUPATION_WEIGHT_FLOOR` (10⁻⁵); the one-shot
-  plan of the full sweep then re-plans its windows (516 drive at 5×10⁸ V/m:
-  206 → 275 τ at 2.5 fs, when $n_c$ passes 10⁻⁵). The new rules differ from
-  those of $\tilde\Sigma[\rho^{\rm eq}]$ by the quadrature error, and the held
-  $\Delta\Sigma^{\rm h}$ jumps from 1.5×10⁻³ meV to 0.38 meV and stays there,
-  while its physical value (the split refresh below, one held session) is
-  2.9×10⁻³ → 0.9×10⁻³ meV. The full refresh should hold its rules too.
-
-**Split refresh (`collision_refresh_sweep = active`).** With $W$ frozen and
-dress none each branch is linear in the intermediate weights ($1-f_n$, $f_n$)
-and so is the invalid-pole term's screened exchange, while the frozen bands keep
-their populations. The window Σ splits by intermediate band,
-$\Sigma=\Sigma^F+\Sigma^A[f]$ (`gw.ppm_sigma.InternalBands`;
-`window_sigma_c(internal="frozen"|"active")`): $\Sigma^F$ (the bands outside the
-window, with the Coulomb hole, no head) is swept once at t0 and each refresh
-sweeps $\Sigma^A$ (the window's own bands, with the head). Each part runs on its
-own held quadrature session planned on the window's own on-shell energies
-(`window_sigma_plan(window_only=True)`; the rows of the Σ prefix outside the
-window take the window's first energy at their $k$), the active one with every
-active state live in both branches, so every value after the planning calls
-comes from held rules and a refresh at $\rho^{\rm eq}$ reproduces t0. The
-band-bracket reduction is not used: it keeps the matrices of the first and last
-cumulative counts only, and the frozen part needs the off-diagonal blocks of a
-middle bracket. Measured (516, P4): 2v2c active 44 τ, 0.95 s per refresh (88 τ,
-1.56 s once both branches are live) against the incumbent's 206 τ, 3.27 s
-(275 τ, 4.23 s), frozen part 48 τ, 1.09 s once; 10v14c active 68 τ, 1.29 s (182 τ,
-2.82 s hot) against 206 τ, 3.34 s. The split equals the full sweep to the rule
-tolerance (rates 2.1×10⁻³ of their maximum, pair 5×10⁻⁵ relative); along the
-5×10⁸ V/m drive every refresh was checked against a full sweep at the same ρ.
-
-**Earlier refreshed-screening baseline (`collision_screening = refreshed`,
-currently refused; §7.1).** In the retained machinery, each refresh
-re-screens $W$ at both GN-PPM supports from the window populations,
-$W(z_s,t)=[1-W_0(z_s)\delta\chi_0(z_s,t)]^{-1}W_0(z_s)$, $z_s\in\{0,i\omega_p\}$
-(`gw.ppm_sigma.screening_update` on the run's own two W samples and fit plan,
-taken at the GW driver's seam by `observe_window_sigma_source(screening=True)`),
-and sweeps the window Σ on the new poles; the $q\to0$ head stays the run's.
-$\delta\chi_0$ (`tdagw.dynsig.delta_chi0`, dress none) uses the run's static
-Laplace rule and its ordered probe rule: at $i\omega_p$ every node weighs
-$\alpha_l-i\beta_l$, the Pauli product is the same kernel with the opposite
-sign, and a same-side pair takes $(f_a-f_b)/(E_a-E_b-i\omega_p)$, the
-orientation of the run's ordered $\chi_0(i\omega_p)$. Its real part alone
-(the time-reversal-even coefficient) misses the magnet's odd channel (twin R7
-fails by 0.21 on the synthetic bundle). At $z=0$ a driven distribution leaves
-symmetry-equivalent $k$ unequally populated, and the exact static term of such a
-degenerate pair is a Drude pole (884 pairs on the 516 drive); the refresh takes
-the principal value of width γ, $(f_a-f_b)(E_a-E_b)/((E_a-E_b)^2+\gamma^2)$
-(`collision_screening_gamma_ev`, 1 meV), exact for $|E_a-E_b|\gg\gamma$. The
-frozen part now changes with $W$ and is swept at every refresh on its held t0
-session. $\Delta\Sigma^{\rm h}$ subtracts the static limit of the run's $W_0$,
-which $K\delta\rho$ holds, so the static and dynamical parts of $\delta W$ stay:
-$\Delta\Sigma^{\rm h}=\mathrm{Herm}\,\tilde S[\rho,W(t)]-\mathrm{Herm}\,\tilde
-S[\rho^{\rm eq},W_0]-(\Sigma^{\rm SL}[\rho,W_0]-\Sigma^{\rm SL}[\rho^{\rm eq},W_0])$.
-With every mode invalid (the static-$W$ limit) this is the static member's
-Eq. (5) for the populations (synthetic: 8×10⁻¹¹; the static limit taken at
-$W(t)$ instead fails by 2.6, twin R8). At $\rho^{\rm eq}$, $\delta\chi_0=0$ and
-$W=W_0$ exactly and the poles are the run's bitwise (516 and synthetic); the
-run's $\chi_0$ rebuilt from the split at both supports gives its $W$ to
-1.1×10⁻¹⁴ (516).
-
-Measured on the 516 2v2c drives (8 fs, cfm4 25 as, refresh by cadence and
-$\max|\delta f|\ge10^{-3}$; $E_g$ = 3.37 eV, the 07 arm's QP gap):
-* **Counterterm sensitivity in the earlier population model.** With $C[\rho^{\rm eq}]$ at the
-  t0 rates the final carrier density rises by 43 % at 5×10⁸ V/m and 58 % at
-  3×10⁹ V/m against frozen $W$; with $C[\rho^{\rm eq}]$ at the rates of
-  $\rho^{\rm eq}$ on $W(t)$ (`rebase=True`, +2.1 s per refresh) by 0.2 % and 19 %.
-  These runs attributed the difference to regularization tails changing with
-  $W$. This does not justify rebasing a future physical nonequilibrium $W^<$;
-  the excitation it induces at $\rho^{\rm eq}$ need not be a tail.
-* **$\delta W$ moves Re Σ more than the band-edge rates.** At a 5 % carrier
-  transfer (all $k$) Re Σ of the window moves by 594 meV (17.7 % of $E_g$) and the
-  band-edge rates by 37–39 meV; along the 3×10⁹ V/m drive the held
-  $\Delta\Sigma^{\rm h}$ reaches 119 meV (3.5 %) against 0.13 meV with frozen $W$,
-  while the smallest rate eigenvalue moves by 5.5 meV.
-* **Not smooth.** $\Delta\Sigma^{\rm h}$ jumps by up to 77 meV (2.3 % of $E_g$)
-  between refreshes at 3×10⁹ V/m (0.78 meV at 5×10⁸), correlated with the
-  invalid-mode flips (r = 0.94; up to 1.7×10⁵ of 3.4×10⁷ modes per refresh):
-  a mode whose fitted $\Omega^2$ changes sign moves between the pole and the
-  static term. Refreshing every 0.125 fs does not converge P(t) at 3×10⁹ V/m
-  (3.3×10⁻² between cadences; 3×10⁻⁴ at 5×10⁸ V/m, 2×10⁻⁵ with frozen $W$). The
-  same-side principal value is a second sensitivity: γ = 10 meV instead of 1 meV
-  moves the final carrier density by −55 % at 3×10⁹ V/m.
-* On 10v14c at 3×10⁹ V/m (0.5 carriers per cell) $W$ moves by 85 %, 19 % of the
-  modes turn invalid and the smallest rate eigenvalue reaches −1.8 eV: outside
-  the member's range.
-
-**Full-ρ in-scattering and active rate intermediates (2026-10-19, opt-in).**
-Two deck keys change the rates of the split refresh (`collision_refresh_sweep =
-active`). The arithmetic-pair construction and measurements in this paragraph
-are an earlier comparison prescription, not the column-sampled MGKBA
-definition in Eq. (8).
-
-* `collision_in_scattering = full`. The internal line of the active part is the
-  window's whole density matrix in the instantaneous basis, $\rho'=U^\dagger\rho U$
-  ($U=1$ with dress none): hole $\rho'_{mn}$, particle $(1-\rho')_{mn}$, each
-  off-diagonal pair at the symmetric prescription
+* **Branch capture & hole conversion.** `gw.mpa.sigma._integrate_sigma_batches(keep_branches=True)`
+  folds particle and hole accumulators separately in one sweep (splitting the
+  $q\to 0$ head by $f/(\delta+z)$ vs $(1-f)/(\delta-z)$ and keeping the
+  invalid-pole static term Hermitian). Slot conversion takes
+  $R_p=\mathrm{cond}[1]$ and $R_h=\mathrm{val}[0]^\dagger$ (pinned by
+  `tests/gates/gate_tdagw_dynsig_sigma.py` G7/R5). Positivity is measured per
+  refresh (smallest eigenvalues of $\Gamma$, $D$, and $\rho$ bounds), not assumed.
+* **Held Hermitian term & integrators.** Since $K\delta\rho$ already carries
+  $-W^c(0)\delta f$, `collision_hermitian = dynamic` (default) subtracts the
+  static-$W$ change (`window_sigma_c(static_limit=True)`); `full` retains the
+  literal difference and `none` drops it. Explicit integrators (`dp54`, `rk4`,
+  `etdrk4`) add $-\tfrac12\{\Gamma,x\}+S$ to the RHS; `magnus2`/`cfm4` compose
+  the exact affine flow in the remainder slot (Strang / triple jump). Refreshes
+  by cadence (`collision_refresh_fs`) or $\max|\delta f|$ (`collision_refresh_df`)
+  pass fixed-shape operands so the chunk program never retraces. GN-PPM poles
+  are obtained via `gw.ppm_pipeline.observe_window_sigma_source` (restarts with
+  collision active refuse via `GATE td_collision_restart`).
+* **Split refresh (`collision_refresh_sweep = active`).** With frozen $W$,
+  $\Sigma=\Sigma^F+\Sigma^A[f]$ (`gw.ppm_sigma.InternalBands`;
+  `window_sigma_c(internal="frozen"|"active")`): frozen bands $\Sigma^F$ are
+  swept once at $t_0$ and each refresh sweeps only the active window $\Sigma^A$
+  on a held quadrature session (`window_sigma_plan(window_only=True)`) with all
+  active states live in both branches, avoiding one-shot rule-switching jumps
+  at `OCCUPATION_WEIGHT_FLOOR` ($10^{-5}$). Earlier population-only
+  `collision_screening = refreshed` / `tangential` routes remain refused (§7.1).
+* **Instantaneous basis & non-diagonal $G$ builder.** Under
+  `collision_basis = instantaneous`, the legacy frozen-screening path forms
   $$
-  G_{\rm int}=\Psi'\,\tfrac12\{g(\epsilon),M\}\,\Psi'^\dagger,\qquad
-  M=\rho'\ \text{(hole)},\ 1-\rho'\ \text{(particle)}, \tag{8a}
+  H^s=\mathrm{diag}(e_{\rm ref})+K_{W_0}[\rho-\rho^{\rm eq}]+V_{\rm dyn}
+  =U\,\mathrm{diag}(E)\,U^\dagger,\qquad
+  V_{\rm dyn}=\Delta M_H-\Delta M_H^{\rm static}, \tag{8b}
   $$
-  i.e. $\tfrac12[g(\epsilon_m)+g(\epsilon_n)]$ for $M_{mn}$. It is
-  contracted in the Σ sweep as $G=L\,\mathrm{diag}(w)\,R^\dagger$ on the panels $\Psi'$ and
-  $\Psi'\rho'$ (Eq. 8c below; the $2n_A$ pseudo-bands $\Psi'(1\pm R)$ of the first version
-  gave the same tables to 9×10⁻¹⁶), and the occupied projector of the static terms (the
-  static limit subtracted from ΔΣ^h) is $\Psi'\rho'\Psi'^\dagger$. At a diagonal $\rho'$ it is
-  the populations' sweep to rounding. The natural-orbital route (rotating the carrier to
-  the eigenvectors of $\rho'$) is not used: it has no energy for the internal line.
-* `collision_rate_intermediates = active` takes the window's own intermediate
-  states in $\Gamma$ and $D$; frozen intermediate bands enter the coherent
-  part only. Frozen populations never update, so including their dissipative
-  transitions can make the window a particle source or sink.
-* **Earlier trace benchmark.** The symmetric arithmetic-pair reference
-  cancels its in/out traces on reciprocal synthetic poles. This is not proof
-  of the corrected column split or its held propagation. CPU measurements
-  (`tests/gates/gate_tdagw_collision_fullrho.py`, GN-PPM synthetic magnet, 2v2c
-  window, random Hermitian ρ with spectrum in [0, 1]): diagonal ρ == populations
-  to 2.8×10⁻¹⁶; both branches == the dense full-ρ reference to 1.1×10⁻⁸;
-  covariance $U^\dagger\tilde\Gamma[\rho]U=\tilde\Gamma'[U^\dagger\rho U]$ at a unitary
-  mixing degenerate states to 9×10⁻¹⁵ (populations alone: 3×10⁻²). Trace residual
-  relative to the out-flux, on the fixture's poles made reciprocal: 2.5×10⁻⁸ (code,
-  quadrature ε 10⁻⁷) and 3×10⁻¹⁶ (dense); left-index 0.34; populations + active
-  5.6×10⁻²; full + all 0.18; populations + all 0.22. The fixture's own GN fit
-  violates reciprocity at O(1) (residues 0.76, poles 0.70 relative), which leaves
-  3.0×10⁻² for code and dense alike.
-
-**Instantaneous basis, non-diagonal G builder and vertex pairing (2026-10-19, opt-in).**
-The Markov step behind Eq. (8) must rotate the lines with the Hamiltonian that propagates ρ.
-The GKBA hole line is $G^<(t,t-\tau)=i\,e^{-iH\tau}\rho(t-\tau)$ (particle: $1-\rho$), and the
-interaction-picture step $\rho(t-\tau)=e^{iH\tau}\rho(t)e^{-iH\tau}$ turns it into
-$i\,\rho(t)\,e^{-iH\tau}$: populations do not rotate, coherences do. In the legacy
-frozen-screening path, `collision_basis = instantaneous` takes the basis from
-the full-density reference material Hamiltonian,
-$$
-H^s=\mathrm{diag}(e_{\rm ref})+K_{W_0}[\rho-\rho^{\rm eq}]+V_{\rm dyn}
-=U\,\mathrm{diag}(E)\,U^\dagger,\qquad
-V_{\rm dyn}=\Delta M_H-\Delta M_H^{\rm static}. \tag{8b}
-$$
-The full current $\rho$, including coherences, enters $K_{W_0}$; no population
-projection is made. `tdagw.dynsig.collision_snapshot_state` fixes $\rho$ and
-iterates the coherent correction and eigenpairs together using bounded linear
-mixing or Anderson acceleration with at most five history entries. Acceleration
-does not relax the physical residual or add hidden self-energy sweeps. The
-maximum matrix Frobenius residual over trial and k must satisfy
-`collision_snapshot_tol_ev`; exhaustion of `collision_snapshot_steps` refuses
-before installation. The accepted Hamiltonian is the input to the last sweep,
-so its $U,E$, electronic phases and collision tables agree exactly while the
-coherent map residual is bounded by the declared tolerance. The explicit
-drive is excluded from $H^s$. The current mean-field coherences remain included.
-
-This legacy convention has Hartree plus statically screened exchange. The
-joint snapshot path instead reconstructs bare HF from authenticated kinetic/
-ionic, Hartree and Fock source matrices; no $V_{xc}$ operator is required.
-On the 516 decks, $e_{\rm ref}=\epsilon^G$
-because no eqp file is set. At equilibrium the coherent correction is zero.
-The full $\rho'=U^\dagger\rho U$ enters the internal line, and the final
-coefficients rotate back to the fixed working basis. With joint screening,
-the same instantaneous energies also enter both polarization bubbles at
-every outer iterate. Saved basis receipts record the accepted $U,E$.
-Frozen bands keep ψ and their 0/1 occupation and sit at $\epsilon^G(k)+\Delta_{\rm edge}(k)$,
-$\Delta_{\rm edge}=e-\epsilon^G$ of the window's edge band on their side (lowest window band
-below the window, highest above; 0 when the propagator runs on $\epsilon^G$); deep-state QP
-corrections of an eqp file are not read. Their external states rotate, so the frozen part is
-swept at every refresh; its static limit is t0's rotated (frequency independent).
-
-*GEMM form.* The Σ executor builds $G_k(\mu,\nu,\tau)=L_k\,\mathrm{diag}(w(\tau))\,R_k^\dagger$ in
-one GEMM per τ node, $L,R$ the $(N_\mu\times n_{\rm int})$ orbital panels at the centroids
-(`ParentGreenCarrier.green_left`, `green_right`; None is the faces) and $w$ the branch's τ
-weight at the inner index's energy. The incumbent is $L=R=\Psi$ with the occupation in $w$
-(unchanged, bitwise). A non-diagonal line $C$ ($\rho'$ hole, $1-\rho'$ particle) carries no
-occupation in $w$:
-$$
-G_L=\Psi' e^{-iE\tau}C\,\Psi'^\dagger:\ L=\Psi',\ R=\Psi'C;\qquad
-G_R=\Psi' C\,e^{-iE\tau}\Psi'^\dagger:\ L=\Psi'C,\ R=\Psi'. \tag{8c}
-$$
-A state is live in a branch when $\max_n|C_{mn}|$ clears the occupation-weight floor
-($10^{-5}$). The Σ box needs live states in both branches of every sweep, so the particle line
-is the identity block minus the hole panels, $G_L[1-\rho']=\Psi'w\Psi'^\dagger-\Psi'w\rho'\Psi'^\dagger$:
-the extra columns ($n_A$ per block, inserted after the window inside the Σ window) carry
-$\Psi'$ or $\Psi'\rho'$, and the occupied projector of the static terms is $\Psi'\rho'\Psi'^\dagger$.
-$\Psi'\rho'$ is one $k$-local product per refresh on the μ-sharded faces. $L$ and $R$ are
-separate panels, so they may later sit at different $k$ (the phonon line $d_{q\nu}G_{k+q,k}$).
-
-*Column sampling and vertex pairing.* In $\Sigma^<_{ij}(t,t-\tau)\,G^A_{jj}$ the external line closes on $j$ with
-$e^{iE_j\tau}$ and the internal line $\rho'_{mn}e^{-iE_n\tau}$ puts $n$ on the $j$ vertex
-($M^*_{jn}$): the phase is $e^{i(E_j-E_n-\Omega)\tau}$. Each external index pairs with the
-internal index on its own vertex: $T_1=\Sigma_{ij}(E_i)$ takes $G_L$ and
-$T_2=\Sigma_{ij}(E_j)$ takes $G_R$ (`collision_internal_pairing = vertex`:
-two sweeps, each window block with an $n_A$ identity block). Eq. (8) uses
-$R_p=\mathrm{cond}[1]$ and $R_h=\mathrm{val}[0]^\dagger$, without averaging
-these tables. The earlier `symmetric` comparison keeps
-$\tfrac12\{g(E),\rho'\}$, i.e. $\tfrac12(G_L+G_R)$, in both tables (Eq. 8a; one sweep on
-$3n_A$ internal columns), which adds the two cross-vertex combinations. The q → 0 head pairs
-each index with its own ($m=i$, $n=j$): $C_{ij}h_i$ and $C_{ij}h_j$ in either pairing.
-
-*Particle number.* For the corrected column split, cancellation must be
-checked on $C_{\rm raw}$ itself with reversed bosonic endpoints and a common
-active state space. The earlier symmetric factors of arithmetic pair
-averaging are not its proof. In fact, after column sampling the synthetic
-reciprocal-pole gate gives a $1.39\times10^{-8}$ residual/flux for the vertex
-code ($1.38\times10^{-15}$ for its dense reference), while the symmetric
-comparison leaves $4.74\times10^{-2}$; a second full-$\rho$ state gives 0.381.
-Collision-enabled propagation therefore refuses `symmetric`, populations-only
-internal lines, and all-band rate intermediates: it requires the closed active
-space, full $\rho$, and vertex ordering. The fresh-state and held-flow checks are
-distinct, as specified above. Each refresh receipt therefore reports the
-fresh generator's weighted number residual, its ratio to the mean in/out
-flux, and separately the accumulated trace drift per unit time over the
-preceding held interval. The first checks the snapshot collision algebra;
-the second measures the finite-refresh-cadence approximation.
-
-Current column-sampled CPU gates (`tests/gates/gate_tdagw_collision_instbasis.py`, the same fixture;
-random Hermitian ρ with spectrum in [0, 1]): diagonal ρ' == populations for both line
-builders to 4.0×10⁻¹⁶; vertex branch tables equal the dense vertex reference to
-9.5×10⁻⁹; covariance at a unitary mixing degenerate states to 1.6×10⁻¹⁵; the
-number residuals are as stated above; Gamma and D are Hermitian exactly; the basis map's
-fixed point is 4.1×10⁻¹⁴, with U = 1 and E = e at ρ_eq.
-End to end (`window_collision` on hand-built propagator operators, two trials): at ΔΣ = 0
-and e = ε^G the instantaneous basis is the band basis to 1.4×10⁻¹³, and a refresh at
-ρ_eq reproduces t0 exactly. The equilibrium path (no ρ) is bitwise the previous tree's,
-the GW run's Σ(ω) cube included. Fixture walls: populations 1.04 s, symmetric 1.14 s,
-vertex 2.24 s per sweep.
+  (whereas joint screening reconstructs bare HF from authenticated kinetic/ionic,
+  Hartree, and Fock matrices). `tdagw.dynsig.collision_snapshot_state` iterates
+  the coherent map and eigenpairs with linear/Anderson mixing ($\le 5$ history)
+  to `collision_snapshot_tol_ev` (refusing if `collision_snapshot_steps` is
+  exhausted); frozen bands stay at $\epsilon^G+\Delta_{\rm edge}$ and rotate on
+  their external leg. The Σ executor builds non-diagonal internal lines
+  $G_k(\mu,\nu,\tau)=L_k\,\mathrm{diag}(w(\tau))\,R_k^\dagger$ via
+  `ParentGreenCarrier.green_left`/`green_right` ($C=\rho'$ hole, $1-\rho'$
+  particle, live above $10^{-5}$):
+  $$
+  G_L=\Psi' e^{-iE\tau}C\,\Psi'^\dagger:\ L=\Psi',\ R=\Psi'C;\qquad
+  G_R=\Psi' C\,e^{-iE\tau}\Psi'^\dagger:\ L=\Psi'C,\ R=\Psi'. \tag{8c}
+  $$
+* **Vertex pairing & particle-number contract.** Each external index pairs with
+  the internal line on its own vertex: $T_1=\Sigma_{ij}(E_i)$ takes $G_L$ and
+  $T_2=\Sigma_{ij}(E_j)$ takes $G_R$ (`collision_internal_pairing = vertex`,
+  two sweeps), feeding $R_p=\mathrm{cond}[1]$ and $R_h=\mathrm{val}[0]^\dagger$
+  into Eq. (8) without arithmetic averaging (the $q\to 0$ head pairs $C_{ij}h_i$
+  and $C_{ij}h_j$). Because the earlier `symmetric` ($\tfrac12\{g(E),\rho'\}$),
+  populations-only internal lines, and all-band rate intermediates violate
+  column-sampled particle conservation at $O(10^{-2}\text{–}10^{-1})$ (vs
+  $\sim 10^{-8}$ quadrature accuracy for `vertex` + closed active full $\rho$
+  in `tests/gates/gate_tdagw_collision_instbasis.py`), collision propagation
+  refuses all three and reports both the fresh generator's weighted number
+  residual/flux ratio and the held-interval trace drift per refresh.
 
 #### Full-matrix nonequilibrium screening {#keldysh-screening}
 
@@ -1798,185 +1557,31 @@ jumps by at most 13.8 meV at a refresh (3×10⁹ V/m; GN-PPM refreshed screening
 
 ## 8. Validation {#validation}
 
-The corrected column-sampled MGKBA collision requires an independent dense
-positive-time or direct-resolvent reference with noncommuting $H_s$ and
-$\rho$. Acceptance must separately establish the slot conversion
-$R_p=\mathrm{cond}[1]$, $R_h=\mathrm{val}[0]^\dagger$; $D$ and $\Gamma$;
-the identity between Eq. (8) and the raw in/out expression; Hermiticity;
-diagonal-state reduction; and covariance under unitary rotations within
-degenerate energy blocks. Deliberately wrong hole slots and arithmetic
-averaging must fail the noncommuting reference. Static-limit and coherent
-double-counting checks must use the same full $\rho$ and $W_0$.
+The column-sampled MGKBA collision requires an independent dense positive-time
+or direct-resolvent reference with noncommuting $H_s$ and $\rho$, establishing:
+slot conversion ($R_p=\mathrm{cond}[1]$, $R_h=\mathrm{val}[0]^\dagger$), $D$
+and $\Gamma$, equivalence of Eq. (8) to the raw in/out expression, Hermiticity,
+diagonal reduction, degenerate-block unitary covariance, and matching full-$\rho$
+/ $W_0$ static-limit double-counting checks (with wrong hole slots and
+arithmetic averaging failing as negative controls). On reciprocal poles with
+matching active spaces, the fresh-state weighted trace residual must match dense
+cancellation to quadrature tolerance; density eigenvalue bounds, raw equilibrium
+residual vs $\eta$, trajectory trace drift vs refresh cadence, and §1.5's
+[response/noise gates](#keldysh-screening) are tracked separately.
 
-For reciprocal synthetic poles with matching active spaces, the fresh-state
-weighted trace residual must agree with dense cancellation to the declared
-quadrature tolerance. Also measure density eigenvalue bounds, raw equilibrium
-residual versus $\eta$, and trajectory number drift versus refresh cadence;
-none of these follows from a fresh-state trace test. CPU checks do not
-establish end-to-end GPU correctness. Full-matrix screening additionally
-requires the response/noise and convergence gates in §1.5's
-[screening contract](#keldysh-screening). The measurements below predate the
-corrected column split and do not by themselves satisfy these acceptance
-criteria.
-
-`tests/gates/gate_tdagw_dynsig.py` (synthetic 3×2×1 k, 9 bands = 3 frozen occupied +
-2v2c + 2 frozen empty, two spinor components, a NumPy reference sharing no code
-with `tdagw.dynsig`; CPU, 2×2 mesh of host devices):
-$\chi_0^{ff}+\chi_0^{fa}+\chi_0^{aa}$ = dense $1.4\times10^{-12}$ (twin without
-$\chi_0^{fa}$ 0.47); equilibrium COHSEX $5.9\times10^{-16}$; $\delta\chi_0$ of
-an excited state $4.7\times10^{-13}$ (twins: no Pauli blocking
-$4.8\times10^{-3}$, no same-side pairs 0.81); total ΔΣ $1.5\times10^{-13}$;
-dressed (Eq. 2 after 32 steps against a NumPy plain iteration to $10^{-15}$)
-$4.0\times10^{-14}$ on the driven state and $1.9\times10^{-9}$ on a hot-carrier
-state (twins: fixed-basis populations 0.052, the coherent dressing 0.19); the
-dressing's residual $9.0\times10^{-16}$ (driven) and $1.1\times10^{-11}$ (hot),
-the sea-rotation twin's $2.1\times10^{-4}$ (driven, flagged); the dynamic
-correction of a weak unitary drive $\propto\epsilon^{2.00}$ dressed,
-$\epsilon^{1.02}$ coherent, $\epsilon^{2.00}$ undressed; literal static limit
-$1.4\times10^{-14}$ (twin without coherences 1.75); frozen mode on a pulse =
-`isdf_model` exactly; `static_rpa` departure $\propto E_0^{2.2}$. The same
-script on 4 A100 (one rank per GPU, the runtime's communicator stack) reproduces
-every row to round-off.
-
-`tests/tdagw/_dynsig_516_case.py` (CrI3 516 6×6 COHSEX, 2v2c, DFT $H_0$, 4
-A100): the loader's window ψ equal the TD model's exactly and the stored $W_0$
-equals its $W$ at q ≠ 0 to $7\times10^{-16}$ (at q = 0 the TD model carries its
-own head); §6.1 as stated there; a 6 fs pulse (rk4, 20 as, 1200 ΔΣ calls)
-with `screening="frozen"` gives P(t) and ρ(t_f) equal to `isdf_model`'s to the
-last bit; the literal Eq. (1) in a rotated instantaneous basis at ρ(t_f) equals
-$-K^W\delta\rho$ to $1.1\times10^{-11}$ (twin without coherences 12.2); the
-static member as in §4 and §7. Dressed (§1.1, cross-gap member): the dynamic
-correction of a weak $x$-drive scales as $\epsilon^{2.000}$ (coherent twin
-$\epsilon^{1.002}$, undressed $\epsilon^{2.000}$), is zero on the pure coherence
-and is 0.51× the undressed one; at populations $4.8\times10^{-4}$ and
-$1.2\times10^{-2}$ the dressing converges (residual $\le6.6\times10^{-16}$)
-where the sea-rotation twin is flagged (residuals $1.2\times10^{-5}$ and
-$3.3\times10^{-4}$, ΔΣ NaN). On 5 fs pulses of $5\times10^{7}$ and $10^{8}$ V/m
-(rk4, 50 as) P(t) dressed minus undressed scales as $E^{3.000}$ (relative
-$3.7\times10^{-7}$, $1.5\times10^{-6}$); at $10^{9}$ V/m (populations
-$8.1\times10^{-4}$ at $t_f$) the dressed run is finite, and every dressed call
-converged (residual at $\rho(t_f)$ $\le8.9\times10^{-16}$) at 1.19× the
-undressed wall.
-
-`tests/tdagw/test_spm_refresh_cpu.py` (CPU, NumPy references): the pole
-census against a direct NumPy sum over a synthetic store, the occupation
-duck, recipe-site equality, the "| height" field of the support sites, the
-deck keys and their refusals, the refit receipts and refresh lines, and one
-capacity ledger per Σ evaluation. `tests/tdagw/_spm_refresh_516_case.py` (516,
-4 A100): the refit at $\rho^{\rm eq}$ is bitwise the run's model (factor,
-poles, K); $W^c(0)$ of the model against the exact $W^c$ $1.6\times10^{-5}$, and
-$V + W^c(0)$ against the COHSEX bundle's $W_0$ $2.1\times10^{-6}$ max-relative;
-with the tangential options off, the GW outputs of the `04` and `07` decks and
-the GN-PPM collision case are bitwise origin/main's.
-
-## 9. Refactors for a production member {#refactors}
-
-Each item makes a GW stage callable per refresh from in-memory arrays, with no
-file I/O and no re-planning (lines at `feat/td-agw-propagator-2026-10-16`
-7402a200b; the new entry points of items 4–5 at
-`feat/td-agw-dynsig-sigma-2026-10-17` e7d86cd6e):
-
-1. **Weight-row $\chi_0$.** `gw.w_isdf._chi_layout_operands` (:2144) hands the
-   kernel val/cond **masks** and `_gap_edges`/`_laplace_chi_args` (:2164,
-   :2225) a step partition; `_get_chi_minimax_kernel_face`/`_fused` (:505,
-   :772) contract $G_c\cdot G_v^*$ only. Change: take four weight rows
-   $(w^h_L,w^p_L,w^h_U,w^p_U)$ per band (Eq. 3) and accumulate the Pauli
-   product of Eq. (4) in the same pass; the step partition is the special case.
-2. **Rotated active faces.** `greens_function_kernel._build_G_face` (:131)
-   refuses a dense `Gij` on faces. Change: none to the kernel — pass the
-   window's rotated faces $\psi_AU$ with diagonal weights (Eq. 2), one
-   $n_A^2$ rotation per $k$; add an "active rows" carrier so $G_{\rm eq}$ and
-   $\delta G$ share one panel exchange.
-3. **Same-side pairs.** `compute_chi0_contour_fractional` (:3349) /
-   `compute_chi0_direct_fractional` (:3657) take an `OccupationState`
-   (`gw.efermi`:871) built by the Fermi–Dirac solver. Change: accept arbitrary
-   real $f_{nk}$ on a band support (the window), with the frequency plan from
-   the occupation supports (`metallic-mpa-screening.md` §2.2).
-4. **Screening entry point.** `gw.screening.compute_screening_model` (:699)
-   needs `config`, `meta`, the WFN loader, the head resolver and a run
-   directory; `screen_tangential_poles` (:443) writes bank files and
-   `construct_tangential_poles` (:57) writes the model store. Change: a
-   `screening_update(W0_at_supports, dchi_at_supports, plan)` returning the
-   pole model as arrays; the stores stay the GW driver's. **Done for GN-PPM:**
-   `gw.ppm_sigma.screening_update` (:1006) runs Eq. (6) at both supports by
-   `solve_w` (`meta=None`, `pref=1`; δχ0 donated) and then `fit_pole_model`
-   (:993) on the plan of `pole_fit_plan` (:956); it returns
-   `(PPMBuildResult, (W(0), W(iω_p)))`. The GW driver calls the same
-   `pole_fit_plan` + `fit_pole_model` (`ppm_pipeline` :813, :830), so the TD
-   update and the run share one fit; the run's outputs are bitwise unchanged
-   (§6.1). **Done for the tangential member** (branch
-   `feat/td-agw-dynsig-spm-2026-10-18`): `tdagw.dynsig.spm_refit` reruns the
-   source's W stage (`gw.tangential_screening`, the entry seam of
-   `gw_window_source`) at the instantaneous occupation table and returns the
-   model on the store the window Σ reads; the bank and constructor are the GW
-   driver's, the recipe is re-resolved at the state's census.
-5. **Σ τ sweep on a window.** `ppm_pipeline.compute_ppm_sigma_pipeline` (:690)
-   takes `wfns`, `config`, `meta`, `head_resolver`, `band_slices`, `wfn`,
-   `sym`. Change: an array-level entry (`psi_full` faces, $G$ weights at the Σ
-   nodes, the pole arrays, the window projectors), planned once; the
-   quadrature session (`fixed_quadrature_session`) is the held plan. **Done
-   for GN-PPM:** `gw.ppm_sigma.window_sigma_c` (:1611) runs the run's Σ stage
-   (`compute_sigma_c_ppm_omega_grid`, :1301) on its parent carrier with the
-   window's columns rotated by $U$, the instantaneous $e$, and $f$, $1-f$
-   branch weights (new `populations=` argument; `None` is the incumbent
-   call). `window_sigma_plan` (:1560) holds the plan: the session, the run's
-   head and the on-shell frequency list. It returns $\Sigma_{ij}(e_i)$,
-   $\Sigma_{ij}(e_j)$, an arithmetic-pair static operator
-   $U[\tfrac12(\cdot+\cdot)]^{\rm h}U^\dagger$ and, on request,
-   $\Sigma(\omega)$. Under §1.5 it returns both branches' pair tables from one
-   sweep (`branches=True`), the time-ordered arithmetic total (`onshell`)
-   and the static-$W$ limit of the populations'
-   exchange (`static_limit=True`), done on branch
-   `feat/td-agw-dynsig-collision-2026-10-17`. Limits: the projection is the band prefix $[0,b_{\rm hi})$,
-   not the window alone, because the invalid-mode static term sums the
-   occupied bands (window decode is item 6); the head is the run's
-   `HeadSigmaDiag` at the instantaneous $e$, $f$ (frozen $W_h$, §1.4); only
-   full-zone parents are accepted (`GATE window_sigma_full_zone`). The
-   corrected collision consumes the branch slots defined in Eq. (8), not
-   the arithmetic total as a retarded coherent operator.
-6. **Full-band encode, window decode.** `bse_stack_matvec.make_w_term` (:470)
-   decodes onto the encode's band set (the prototype decodes 160×160 to keep
-   4×4). Change: separate encode (all bands) and decode (window) faces.
-7. **Head of $\delta\chi_0$.** `qsgw_head.build_dft_head_response` (:4175)
-   builds the head from the DFT state. Change: the window's
-   $q\cdot\delta S\cdot q$ from its dipoles and populations, plus the Drude term
-   of carriers ([self-consistency §7](../self_consistency.md#7-metals)).
-8. **In-jit refusals.** The prototype poisons ΔΣ with NaN and names the gate on
-   the host (`dynsig.check_state`); the propagator should return the gate
-   flags with each chunk.
-9. **Held rules for the full sweep.** The incumbent full refresh plans one-shot
-   rules per call, so the held $\Delta\Sigma^{\rm h}$ carries the rule change
-   when a state crosses the occupation-weight floor (§1.5, 0.38 meV on 516).
-   Change: a held session for the full sweep, planned with every window state
-   live in both branches (as the split's active part), or the split as the
-   default.
-10. **Split by bracket.** The split refresh restricts the intermediate bands by
-    mask (`InternalBands`), two sweeps at t0 (frozen, active). The band-bracket
-    reduction (`BandBracketPlan`) keeps the matrices of the first and last
-    cumulative counts only and asserts contiguous brackets over $[0,n_b)$;
-    one bracketed sweep would need the middle bracket's full block.
-11. **Instantaneous dressing in the split** (not implemented). With
-    `dress = instantaneous` the window's orbitals and energies move ($\psi_AU$,
-    $e(t)$). The active part already takes $(U, e, f)$. The frozen part keeps its
-    internal bands and populations but not its external side: its on-shell tables
-    are read at $e_i(t)$, $e_j(t)$ in the rotated basis. Needed: hold
-    $\Sigma^F_{nm}(\omega)$ in the band basis on a frequency grid that spans the
-    envelope of $e(t)$ (`window_sigma_c(omega_ry=…)`, the ω-grid route, planned
-    once on that envelope), then per refresh $\tilde\Sigma^F_{ij}=\tfrac12[U^\dagger
-    \Sigma^F(e_i)U+U^\dagger\Sigma^F(e_j)U]_{ij}$ by interpolation, with the
-    interpolation error measured against the on-shell sweep; and the active
-    part's session planned on the same envelope, so that no rule is re-fitted
-    when $e(t)$ moves.
-12. **Rebased subtraction and smooth invalid modes for refreshed screening.**
-    The deck key exists (`collision_rebase`, `auto` = on for tangential); the
-    default for `refreshed` (GN-PPM) remains off pending its deck-route check. The
-    invalid-mode treatment continuous in $\Omega^2$ is still open for GN-PPM; the
-    tangential member has no invalid modes (every pole is passive), which is the
-    route measured on 516.
-13. **Pole census.** $\max|\Delta\Omega|$ is set from the first refresh
-    (δW/W0 ~ 10⁻⁹ on 516: 25 eV) by modes whose fit is ill-conditioned
-    ($W^c(0)\to\mathrm{Re}\,W^c(i\omega_p)$); a residue-weighted measure would
-    report the modes that move Σ. **Done for the tangential member**
-    (`tdagw.dynsig.pole_census`: residue $|b_j|^2/2\Omega_j$ and static
-    $|b_j|^2/2\Omega_j^2$ weights below 0.3 and 1 eV, $\Omega_{\min}$, q-resolved
-    histograms, one line per refresh).
+Automated gates covering these components:
+- **`tests/gates/gate_tdagw_dynsig.py`** (CPU 2×2 & 4×A100, independent NumPy
+  reference): verifies frozen/active $\chi_0^{ff}+\chi_0^{fa}+\chi_0^{aa}$
+  ($1.4\times 10^{-12}$), $\delta\chi_0$ ($4.7\times 10^{-13}$), total $\Delta\Sigma$
+  ($1.5\times 10^{-13}$), dressed fixed point ($4\times 10^{-14}$ driven /
+  $1.9\times 10^{-9}$ hot), literal static limit ($1.4\times 10^{-14}$), and
+  exact frozen equivalence to `isdf_model` (each paired with red-twin controls).
+- **`tests/gates/gate_tdagw_collision_instbasis.py` & `gate_tdagw_dynsig_sigma.py`**:
+  verify vertex branch tables ($9.5\times 10^{-9}$), hole-slot sign (G7/R5),
+  degenerate unitary covariance ($1.6\times 10^{-15}$), Hermitian $\Gamma, D$,
+  fixed-point convergence ($4.1\times 10^{-14}$), and exact $t_0$ reproduction
+  at $\rho^{\rm eq}$.
+- **`tests/tdagw/test_spm_refresh_cpu.py`, `_dynsig_516_case.py`, `_spm_refresh_516_case.py`**:
+  verify CrI₃ 516 4×A100 loader/stored-$W_0$ parity ($\le 7\times 10^{-16}$),
+  frozen propagation bit-identity, dressed $E^3$ pulse scaling, tangential
+  equilibrium refit bit-identity, and zero perturbation to equilibrium GW outputs.

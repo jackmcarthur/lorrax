@@ -75,23 +75,23 @@ Startup refuses a provider missing a required target (`require_kconv`,
 
 | family | source (`src/ffi/cpp/`) | leg; build | registered targets (`lorrax_…`) |
 |---|---|---|---|
-| mathdx k-convolution | `cufft/kconv_mathdx_cuda_ffi.cc`, `cufft/kbox_stage.cuh`, `common/kconv_abi.h` | CUDA; NVRTC (plus headerless `m1reg` pow2 FFT, `rtc::PrewarmPool` background prewarm) | `mathdx_kconv_{pair,parent,plane,klead,klead_unfold_kf,klead_unfold_xblock,klead_lorentz_wparent,chi_unfold,chi_unfold_q,chi_vertex,kminor}`, `mathdx_kfft_{klead,klead_unfold,kminor}` |
+| mathdx k-convolution | `cufft/kconv_mathdx_cuda_ffi.cc`, `cufft/kbox_stage.cuh`, `common/kconv_abi.h` | CUDA; NVRTC (`-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY`, headerless `m1reg` pow2 FFT, `rtc::PrewarmPool` background prewarm) | `mathdx_kconv_{pair,parent,plane,klead,klead_unfold_kf,klead_unfold_xblock,klead_lorentz_wparent,chi_unfold,chi_unfold_q,chi_vertex,kminor}`, `mathdx_kfft_{klead,klead_unfold,kminor}` |
 | BSE outer-product k-convolution | `cufft/kconv_outer_cuda_ffi.cc`, `kdft/kconv_outer_{rocm_ffi.cc,kernel.h}` | CUDA (NVRTC DMMA + `WarpFft3D` + real `f64` `W_R` + batched decode + `t_groups`) & ROCM (hipRTC FMA + real `f64` `W_R` + batched trials) | `mathdx_kconv_klead_outer[_ksum\|_decode]`, `kdft_kconv_klead_outer[_decode]` |
 | plane FFT (mode 10) | `cufft/kconv_mathdx_cuda_ffi.cc` (`kPlaneSrc`), `kdft/plane_gather_{ffi.cc,kernel.h}` | CUDA (NVRTC, Good–Thomas & Cooley–Tukey ≤ 40) & ROCM (hipRTC, coprime ≤ 40) | `mathdx_plane_fft_gather`, `kdft_plane_fft_gather` |
 | little-group Reynolds projector | `lg_project/lg_project_{device_ffi.cc,host_ffi.cc,kernel.h}` | CUDA (NVRTC), ROCM (hipRTC), host (OpenMP C++) | `lg_project` |
 | Local Fourier plan | `cufft/fourier_plan_cuda_ffi.cc`, `cufft/fourier_plan.cu`, `common/fourier_plan_common.h` | CUDA; C++ (cuBLAS, cuFFT), nvcc remap, NVRTC cuBLASDx pair (`lrx_fourier_plan_prewarm_pair`) | `fourier_plan_mathdx`; legacy: `fourier_plan` |
 | Local Fourier plan, ROCM leg | `hipfft/fourier_plan_rocm_ffi.cc`, `common/fourier_plan_common.h` | ROCM; C++ over mapped rocBLAS + hipFFT (`dlsym`), hipRTC remap, ABI 14 explicit `u8` arena | `fourier_plan_rocm` |
-| run-time compilation & prewarm service | `common/rtc_build.{h,cc}`, `common/lrx_async_gather.h`, `common/kconv_abi.h`, `cufft/kbox_stage_src.h.in` | CUDA (NVRTC) & ROCM (hipRTC); `rtc::PrewarmPool` (2–4 CPU workers, urgent front-queue, atomic `.lock`), `/tmp/lorrax-<user>/rtc-meta` stat-validated metadata cache, two-phase `/tmp` header staging | none ([compilation §2](compilation.md#2-native-kernels-and-nvrtc-images)) |
+| run-time compilation & prewarm service | `common/rtc_build.{h,cc}`, `common/lrx_async_gather.h`, `common/kconv_abi.h`, `cufft/kbox_stage_src.h.in` | CUDA (NVRTC) & ROCM (hipRTC); `rtc::PrewarmPool` (2–4 CPU workers, urgent front-queue, atomic `.lock`, separate `lock_wait_ms` vs `disk_load_ms` accounting), `/tmp/lorrax-<user>/rtc-meta` stat-validated metadata cache, pure-Python `LOCK_EX` `/tmp` header staging (`stage_nvrtc_headers`) | none ([compilation §2](compilation.md#2-native-kernels-and-nvrtc-images)) |
 | kdft k-leading & k-minor pairs (modes 2–5) | `kdft/kdft_{klead,kminor}_{ffi.cc,kernel.h,plan.h}`, `kdft/kdft_{core,plan}.h` | ROCM; hipRTC, compile-time $O(N\log N)$ Stockham + Winograd + Rader ($N \le 40$) | `kdft_kconv_{klead,kminor}`, `kdft_kfft_{klead,kminor}` |
-| kdft k-box modes 1, 6, 7, 9, 11 | `kdft/kbox_{parent,plane,unfold,rspace}_{ffi.cc,kernel.h}` | ROCM; hipRTC, $O(N\log N)$ `line_fft` ([ROCm leg §2](rocm_leg.md#kdft)); C++ also compiles `KDftKconv{KleadUnfoldWParent,ChiUnfoldQ,ParentConj,PlaneConj}Ffi` (not yet registered in `ffi_loader.py`) | `kdft_kconv_{parent,plane,klead_unfold,chi_unfold,chi_vertex}`, `kdft_kfft_klead_unfold` |
+| kdft k-box modes 1, 6, 7, 9, 11 | `kdft/kbox_{parent,plane,unfold,rspace}_{ffi.cc,kernel.h}` | ROCM; hipRTC, $O(N\log N)$ `line_fft` + `LRX_ACC_F64` (`acc_f64` for `LRX_COMPLETE && !LRX_VTX`) ([ROCm leg §2](rocm_leg.md#kdft)); C++ also compiles `KDftKconv{KleadUnfoldWParent,ChiUnfoldQ,ParentConj,PlaneConj}Ffi` (not yet registered in `ffi_loader.py`) | `kdft_kconv_{parent,plane,klead_unfold,chi_unfold,chi_vertex}`, `kdft_kfft_klead_unfold` |
 | host flat-k FFT | `fftw/fft_flat_k_ffi.cc` | host; C++, FFTW3 ABI bound by `dlsym` | `mklfft_{flat_k,gw_conv,kconv_klead,kconv_kminor}` |
 | host CBLAS GEMM | `cblas/gemm_batch_ffi.cc` | host; C++ (`LORRAX_BANDS_GEMM_FFI`) | `mklblas_gemm_batch` |
-| distributed dense LA | `cusolvermp/`, `scalapack/`, `elpa/`, `mesh/` | CUDA: cuSOLVERMp (2 GiB-capped persistent high-water workspace + `ScratchAllocator` fallback); host: ScaLAPACK; ROCM: ELPA eigh | [below](#dense-linear-algebra-targets) |
+| distributed dense LA | `cusolvermp/`, `scalapack/`, `elpa/`, `mesh/` | CUDA: cuSOLVERMp (2 GiB-capped persistent high-water workspace + `ScratchAllocator` fallback, decoupled `mb = 988 < 1024` LU/potrf blocks, in-place donated square-tile transpose & `A is B` aliasing guard, W30-A RAII stream/workspace guards); host: ScaLAPACK; ROCM: ELPA eigh | [below](#dense-linear-algebra-targets) |
 | local active-range GEMM (vendor BLAS) | `cublas/local_active_gemm_ffi.cc` (leg-neutral over `common/gpu_blas.h`) | CUDA (cuBLAS) & ROCM (mapped `librocblas.so.5`); C++ | `cublas_local_active_range_gemm[_out]`, `cublas_local_prepared_active_range_gemm` |
 | active-range GEMM, device bounds | `active_gemm/active_gemm_device_ffi.cc`, `active_gemm_kernel.h` | CUDA & ROCM (`ACTIVE_LOCAL_ROUTE` default `device`); 3-stage `cp.async` DMMA (64×64 & 32×32) on sm_80+, XOR-swizzled MFMA on gfx90a/gfx94x, FMA elsewhere | `active_gemm_device[_out]` |
 | active subspace (device descriptors) | `active_subspace/active_devsize.cc`, `active_dev_kernel.h`, `active_ops.cc`, `active_eigh.cc` | CUDA (NVRTC 4-warp DMMA `devsize` + `active_ops.cc` `distributed_ortho` over NCCL) & ROCM (hipRTC `devsize` + `rocsolver_batched_eigh`); `ActiveSubspaceEighFfi` retained in C++ only | `active_subspace_{store,project,reconstruct,gram,ortho,subtract,subtract_gram}` (CUDA & ROCM); `active_subspace_distributed_ortho` (CUDA only) |
 | local rocSOLVER eigh & > 2 GiB LU | `rocsolver/batched_eigh_ffi.cc`, `rocsolver/lu_solve_ffi.cc` | ROCM; mapped rocSOLVER/rocBLAS; ABI 14/15 explicit `u8` workspace arenas ([ROCm leg §3](rocm_leg.md#batched-eigh)) | `rocsolver_batched_eigh`, `rocsolver_{lu,tri}_solve` |
-| parallel HDF5 | `phdf5/` | all 3 legs; C++ (HDF5, MPI; non-blocking GPU staging + `PinnedBufSettler` on CUDA/ROCM) | `phdf5_{read,read_multi,read_kchunk_union,write,write_independent}` |
+| parallel HDF5 | `phdf5/` | all 3 legs; C++ (HDF5, MPI; non-blocking GPU staging + `PinnedBufSettler`, `stream_synchronize(ctx->stream)` teardown, `has_side_effect=True` FFI calls) | `phdf5_{read,read_multi,read_kchunk_union,write,write_independent}` |
 
 **Architectures.** Every nvcc TU carries the SASS and PTX of
 `CMAKE_CUDA_ARCHITECTURES` (§2); every NVRTC/hipRTC kernel compiles for the
@@ -164,12 +164,14 @@ and an announced refusal, and is gated against the XLA path on the same device**
 
 ### Python-side module map
 
-* `ffi/io.py` (parallel HDF5), `ffi/fft.py` ([k-convolution router](kconv.md#router),
-  ROCm `kdft` rules, readiness stamps, non-blocking `stage_nvrtc_headers()`,
-  CUDA prewarm hooks, `LocalFourierPlan` FFI glue), `ffi/gemm.py` (host batched
+* `ffi/io.py` (parallel HDF5, `has_side_effect=True` on all FFI read/write
+  calls), `ffi/fft.py` ([k-convolution router](kconv.md#router), ROCm `kdft`
+  rules, readiness stamps, pure-Python `LOCK_EX` `stage_nvrtc_headers()`, CUDA
+  prewarm hooks, `LocalFourierPlan` FFI glue), `ffi/gemm.py` (host batched
   GEMM), `ffi/lg_project.py` (little-group Reynolds projector), `ffi/gate.py`
   (`lxkit.gate` bound to `ffi_loader.probe_target`), `ffi/common/families.py`
-  (`FAMILIES` per-leg table), and `ffi/common/ffi_loader.py`.
+  (`FAMILIES` per-leg table), and `ffi/common/ffi_loader.py`. Loader, probe,
+  and I/O memo tables are guarded by `threading.RLock()`.
 * Distributed dense linear algebra and active subspace live in
   `services/distrib_la` (`distrib_la.loader`), sharing `lxkit.native_provider`.
 
@@ -346,12 +348,16 @@ FFI facts.
   phdf5 path is unavailable ([availability](slab_io.md#availability)).
 * **One C++ source, all three legs.** `phdf5/` compiles into `CUDA`, `ROCM`,
   and `cpu`. On GPU legs (`phdf5/read_ffi.cc`), staged reads synchronize with
-  the XLA compute stream via non-blocking `stream_wait_event` and recycle
-  pinned host buffers on a background `PinnedBufSettler` thread rather than
-  blocking `event_synchronize`. On the host leg device staging collapses to
-  direct host buffers. Posted controls (`lrx_phdf5_post_control` keyed by
-  buffer address, ABI ≥ 7/8) carry per-call offsets/counts without extra XLA
-  control operands. Writable opens (`w`, `a`) enable collective metadata
+  the XLA compute stream via non-blocking `stream_wait_event`, recycle pinned
+  host buffers on a background `PinnedBufSettler` thread rather than blocking
+  `event_synchronize`, and call `stream_synchronize(ctx->stream)` in
+  `phdf5/context.cc` before releasing staging buffers or tearing down a
+  context. On the host leg device staging collapses to direct host buffers.
+  Every PHDF5 FFI call registers `has_side_effect=True` (Rule 9D, preventing
+  XLA DCE/reordering across posted-control barriers). Posted controls
+  (`lrx_phdf5_post_control` keyed by buffer address, ABI ≥ 7/8) carry per-call
+  offsets/counts without extra XLA control operands. Writable opens (`w`, `a`)
+  enable collective metadata
   (`coll_metadata = true`) to avoid MDS storms; read-only opens (`r`) keep
   metadata independent so Cray MPICH ROMIO does not stall. Lustre striping is
   applied via `MPI_Info` / native `ioctl`.
@@ -467,11 +473,14 @@ and `cpp/hipfft/fourier_plan_rocm_ffi.cc` (ROCm), sharing
   contiguous FFT run, nvcc remap kernels, and optional fused separable Bloch
   phases (`pre_kvecs`/`post_kvecs`). Caches per `(device, attributes, batch)`:
   device Fourier matrices, remap tables, and cuFFT plans without work areas;
-  work areas and ping-pong intermediates come from XLA's `ScratchAllocator`.
+  work areas and ping-pong intermediates come from XLA's `ScratchAllocator`
+  with RAII stream/workspace guards and `stream_wait_event` ordering on
+  staging buffers.
 * **ROCm leg (`lorrax_fourier_plan_rocm`).** Step-for-step port over mapped
   rocBLAS + hipFFT + hipRTC remap + optional Bloch phases (no fused pair; GEMM
   pairs run as two rocBLAS calls; `pre_kvecs` is applied on input when the plan
-  starts with a GEMM stage). Each ping-pong bank is sized by its largest
+  starts with a GEMM stage; `stream_synchronize(stream)` guards owned/staging
+  teardown). Each ping-pong bank is sized by its largest
   intermediate. `lrx_fourier_plan_workspace_bytes` (bound from `_rocm`) queries
   the exact arena (two aligned intermediate banks + shared hipFFT/rocBLAS work
   region), which is returned as an explicit trailing `uint8` FFI result (since
