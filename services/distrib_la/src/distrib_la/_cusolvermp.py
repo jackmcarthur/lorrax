@@ -929,8 +929,13 @@ def batched_distributed_eigh(
     if staged_pad:
         jit_pad, jit_call, jit_unpad = cached
         whole = jit_pad(A)
+        if not A.is_deleted():
+            A.delete()
         W, Q = jit_call(whole)
-        return jit_unpad(W, Q)
+        W_out, Q_out = jit_unpad(W, Q)
+        if not Q.is_deleted():
+            Q.delete()
+        return W_out, Q_out
     return cached(A)
 
 
@@ -1554,13 +1559,24 @@ def batched_distributed_solve_lu(
         if staged_pad:
             jit_pad_a, jit_pad_b, jit_core, jit_unpad_x = cached
             if jit_pad_a is not None:
-                A = jit_pad_a(A)
+                A_p = jit_pad_a(A)
+                if not A.is_deleted():
+                    A.delete()
+                A = A_p
             if jit_pad_b is not None:
-                B = jit_pad_b(B)
+                B_p = jit_pad_b(B)
+                if not B.is_deleted():
+                    B.delete()
+                B = B_p
             a_dead, X = jit_core(A, B)
             if not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
                 a_dead.delete()
-            return jit_unpad_x(X) if jit_unpad_x is not None else X
+            if jit_unpad_x is not None:
+                X_out = jit_unpad_x(X)
+                if not X.is_deleted():
+                    X.delete()
+                return X_out
+            return X
         a_dead, X = cached(A, B)
         if not isinstance(a_dead, jax.core.Tracer) and not a_dead.is_deleted():
             a_dead.delete()

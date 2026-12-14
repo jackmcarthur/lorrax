@@ -281,6 +281,15 @@ def test_xla_zero_copy_donation_aliasing_lu_and_eigh(tmp_path, monkeypatch):
         assert ma_lu.temp_size_in_bytes <= 64  # tuple-pointer metadata only; zero matrix temp
         assert ma_lu.alias_size_in_bytes == 2 * M
 
+        # 1b. solve_lu padded (N = 260 on 2x2, local = 130, relabeled/padded -> staged pad deletes A & B)
+        n_p = 520  # local=260 > _BLOCK_MAX=256; force one_tile=False so lu_layout pads 260 -> 264
+        A_pad_don = jax.device_put(np.zeros((1, n_p, n_p), np.complex128), face)
+        B_pad_don = jax.device_put(np.zeros((1, n_p, n_p), np.complex128), face)
+        X_pad_don = mp.batched_distributed_solve_lu(
+            A_pad_don, B_pad_don, mesh=mesh, one_tile=False, donate=True
+        )
+        assert A_pad_don.is_deleted() and B_pad_don.is_deleted() and X_pad_don.shape == (1, n_p, n_p)
+
         # 2. eigh block-cyclic (N = 256, mb = 64 -> C = 2) donated vs non-donated
         A_e_keep = jax.device_put(np.zeros((1, n, n), np.complex128), face)
         W_k, Q_k = mp.batched_distributed_eigh(
