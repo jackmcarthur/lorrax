@@ -83,6 +83,7 @@ import logging
 import os
 import sys
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import types
@@ -399,6 +400,19 @@ def _contig_fill_local_band_slab(
     return out
 
 
+def _shutdown_executor_quietly(pool: ThreadPoolExecutor | None) -> None:
+    """Shut down a worker ThreadPoolExecutor during GC / finalization without raising."""
+    if pool is None:
+        return
+    try:
+        pool.shutdown(wait=False)
+    except BaseException as exc:
+        _LOG.debug(
+            "WfnLoader worker pool finalizer shutdown ignored %s: %s",
+            type(exc).__name__, exc,
+        )
+
+
 def _contig_read_plan_worker(
     handle,
     dev_tasks: tuple[tuple[object, int, int, int], ...],
@@ -412,6 +426,7 @@ def _contig_read_plan_worker(
     position_in_reads: np.ndarray,
     unfold_mode: bool,
     io_threads: int = _CONTIG_DEFAULT_IO_THREADS,
+    stripe_pool: ThreadPoolExecutor | None = None,
 ) -> list[tuple[object, np.ndarray]]:
     """Pure-POSIX/NumPy worker building ``[(dev, host_ndarray), ...]`` for one read chunk."""
     unique_keys: list[tuple[int, int, int]] = []
@@ -425,11 +440,29 @@ def _contig_read_plan_worker(
     max_real = max((n_real for _, n_real, _ in unique_keys), default=0)
     use_pool = int(io_threads) > 1 and max_real >= 2
     built: dict[tuple[int, int, int], np.ndarray] = {}
-    if use_pool:
+    if use_pool and stripe_pool is not None:
+        for key in unique_keys:
+            b_rank_lo, n_real, local_nb = key
+            built[key] = _contig_fill_local_band_slab(
+                handle,
+                b_rank_lo=b_rank_lo,
+                n_real=n_real,
+                local_nb=local_nb,
+                ns=ns,
+                ngkmax=ngkmax,
+                ngktot=ngktot,
+                kpt_starts=kpt_starts,
+                ngk_arr=ngk_arr,
+                ibz_unique_sorted=ibz_unique_sorted,
+                position_in_reads=position_in_reads,
+                unfold_mode=unfold_mode,
+                stripe_pool=stripe_pool,
+            )
+    elif use_pool:
         with ThreadPoolExecutor(
             max_workers=min(int(io_threads), max_real),
             thread_name_prefix="wfn-pread",
-        ) as stripe_pool:
+        ) as local_pool:
             for key in unique_keys:
                 b_rank_lo, n_real, local_nb = key
                 built[key] = _contig_fill_local_band_slab(
@@ -445,7 +478,7 @@ def _contig_read_plan_worker(
                     ibz_unique_sorted=ibz_unique_sorted,
                     position_in_reads=position_in_reads,
                     unfold_mode=unfold_mode,
-                    stripe_pool=stripe_pool,
+                    stripe_pool=local_pool,
                 )
     else:
         for key in unique_keys:
@@ -521,6 +554,9 @@ class _WfnContigBandPrefetcher:
         self._exec: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="wfn-prefetch",
         )
+        self._exec_finalizer = weakref.finalize(
+            self, _shutdown_executor_quietly, self._exec,
+        )
         self._in_flight = None
         self._closed = False
 
@@ -592,6 +628,7 @@ class _WfnContigBandPrefetcher:
             ibz_unique_sorted=self._ibz_unique_sorted,
             position_in_reads=self._position_in_reads,
             unfold_mode=self._unfold,
+            stripe_pool=self._loader._ensure_contig_io_pool(),
         )
         self._in_flight = fut
         return (fut, global_shape, read_sharding, nb_padded)
@@ -661,6 +698,10 @@ class _WfnContigBandPrefetcher:
                     "WfnLoader contig prefetch close ignored in-flight error: %s: %s",
                     type(exc).__name__, exc,
                 )
+        fin = getattr(self, "_exec_finalizer", None)
+        self._exec_finalizer = None
+        if fin is not None:
+            fin.detach()
         ex = self._exec
         self._exec = None
         if ex is not None:
@@ -754,6 +795,8 @@ class WfnLoader:
         self._slab_io = None
         self._contig_handle = None
         self._contig_probed = False
+        self._contig_io_pool: ThreadPoolExecutor | None = None
+        self._contig_io_pool_finalizer = None
         self._phdf5_static_dev: dict | None = None
         self._coeffs_ds = None
         self._sym = None
@@ -988,6 +1031,35 @@ class WfnLoader:
     def _gvecs_raw(self, value) -> None:
         self._gvecs_raw_override = value
 
+    def _ensure_contig_io_pool(
+        self, io_threads: int = _CONTIG_DEFAULT_IO_THREADS,
+    ) -> ThreadPoolExecutor | None:
+        """Lazily create and reuse a persistent stripe pread worker pool on this loader."""
+        if int(io_threads) <= 1 or getattr(self, "_closed", False):
+            return None
+        pool = getattr(self, "_contig_io_pool", None)
+        if pool is None:
+            pool = ThreadPoolExecutor(
+                max_workers=int(io_threads),
+                thread_name_prefix="wfn-pread",
+            )
+            self._contig_io_pool = pool
+            self._contig_io_pool_finalizer = weakref.finalize(
+                self, _shutdown_executor_quietly, pool,
+            )
+        return pool
+
+    def _shutdown_contig_io_pool(self, *, wait: bool = True) -> None:
+        """Shut down the persistent contig stripe worker pool if active."""
+        fin = getattr(self, "_contig_io_pool_finalizer", None)
+        self._contig_io_pool_finalizer = None
+        if fin is not None:
+            fin.detach()
+        pool = getattr(self, "_contig_io_pool", None)
+        self._contig_io_pool = None
+        if pool is not None:
+            pool.shutdown(wait=wait)
+
     def _close_local_file(self) -> None:
         handle = getattr(self, "_file_handle", None)
         self._file_handle = None
@@ -997,6 +1069,10 @@ class WfnLoader:
         self._contig_handle = None
         self._contig_probed = False
         first_err: BaseException | None = None
+        try:
+            self._shutdown_contig_io_pool(wait=False)
+        except BaseException as exc:
+            first_err = exc
         for h in (handle, contig):
             if h is not None:
                 try:
@@ -1145,6 +1221,10 @@ class WfnLoader:
         contig, self._contig_handle = self._contig_handle, None
         self._contig_probed = False
         first_err: BaseException | None = None
+        try:
+            self._shutdown_contig_io_pool(wait=True)
+        except BaseException as exc:
+            first_err = exc
         for h in (handle, contig):
             if h is not None:
                 try:
@@ -1188,6 +1268,11 @@ class WfnLoader:
         contig = getattr(self, "_contig_handle", None)
         self._contig_handle = None
         self._contig_probed = False
+        try:
+            self._shutdown_contig_io_pool(wait=True)
+        except BaseException as exc:
+            if error is None:
+                error = exc
         for handle in (file_handle, slab_io, contig):
             if handle is not None:
                 try:
@@ -1384,6 +1469,7 @@ class WfnLoader:
         if not self._backend_was_auto or self.backend != "eager":
             return self.backend
         self._mesh = mesh
+        self._shutdown_contig_io_pool(wait=True)
         contig, self._contig_handle = self._contig_handle, None
         self._contig_probed = False
         if contig is not None:
@@ -2507,6 +2593,7 @@ class WfnLoader:
                 ibz_unique_sorted=ibz_unique_sorted,
                 position_in_reads=position_in_reads,
                 unfold_mode=bool(unfold),
+                stripe_pool=self._ensure_contig_io_pool(),
             )
         except BaseException as exc:
             read_err = exc
@@ -2785,6 +2872,7 @@ class WfnLoader:
         sharding: PartitionSpec | None = None,
         bispinor: bool = False,
         bispinor_lift: str | None = None,
+        pad_to: int | None = None,
     ) -> jax.Array:
         """ψ(G) for a (band_range, k-set) window.
 
@@ -2828,8 +2916,11 @@ class WfnLoader:
         named_sharding, p_band = self._default_sharding(
             sharding, n_k=len(k_idxs))
         from runtime.padding import padded_axis
+        raw_target = (
+            max(nb_logical, int(pad_to)) if pad_to is not None else nb_logical
+        )
         nb_padded = padded_axis(
-            nb_logical, p_band, name="WfnLoader.band").carrier
+            raw_target, p_band, name="WfnLoader.band").carrier
 
         # Backends produce 2-spinor ψ in the canonical layout
         # ``(n_k, nb_padded, nspinor, ngkmax)`` c128.  The optional

@@ -30,7 +30,7 @@ to name.
 """
 from __future__ import annotations
 
-from functools import partial
+from functools import lru_cache, partial
 
 import jax
 from lxkit import ordered_psum
@@ -151,6 +151,110 @@ def place(host_array, mesh: Mesh, *axes):
         host_array, NamedSharding(mesh, PartitionSpec(*axes)))
 
 
+@lru_cache(maxsize=32)
+def _place_grid_positions_fn(shape: tuple[int, int, int], carrier: int,
+                             mesh: Mesh, axes: tuple[str, ...]):
+    """Cached JIT building sharded fractional grid coordinates for ``shape``."""
+    import jax.numpy as jnp
+    axis = axes[0] if len(axes) == 1 else axes
+    positions_sharding = NamedSharding(mesh, PartitionSpec(axis, None))
+
+    @partial(jax.jit, out_shardings=positions_sharding)
+    def positions(n_logical):
+        index = jnp.arange(carrier, dtype=jnp.int64)
+        return jnp.where((index < n_logical)[:, None],
+                         _grid_fractions(index, shape), 0.)
+
+    return positions
+
+
+@lru_cache(maxsize=32)
+def _place_points_positions_fn(shape: tuple[int, int, int],
+                               mesh: Mesh, axes: tuple[str, ...]):
+    """Cached JIT mapping sharded flat grid indices to fractional coordinates."""
+    import jax.numpy as jnp
+    axis = axes[0] if len(axes) == 1 else axes
+    positions_sharding = NamedSharding(mesh, PartitionSpec(axis, None))
+
+    @partial(jax.jit, out_shardings=positions_sharding)
+    def positions(index, n_logical):
+        valid = jnp.arange(index.shape[0], dtype=jnp.int64) < n_logical
+        return jnp.where(valid[:, None], _grid_fractions(index, shape), 0.)
+
+    return positions
+
+
+@lru_cache(maxsize=32)
+def _grid_weighted_random_points_fn(n_c: int, mesh: Mesh, axes: tuple[str, ...]):
+    """Cached JIT for 2-stage distributed Gumbel-top-k weighted sampling."""
+    import jax.numpy as jnp
+    axis = axes[0] if len(axes) == 1 else axes
+    mesh_shape = tuple(int(mesh.shape[a]) for a in axes)
+
+    @partial(shard_map, mesh=mesh,
+             in_specs=(PartitionSpec(axis, None), PartitionSpec(axis),
+                       PartitionSpec(), PartitionSpec()),
+             out_specs=PartitionSpec(), check_vma=False)
+    def _sample(pts, w, prng_key, n_log):
+        p_loc = pts.shape[0]
+        shard_id = lax.axis_index(axis)
+        gidx = jnp.arange(p_loc, dtype=jnp.int64) + jnp.int64(shard_id) * p_loc
+        is_log = gidx < n_log
+        is_pos = is_log & jnp.isfinite(w) & (w > 0.0)
+        skey = jax.random.fold_in(prng_key, shard_id)
+        tiny = jnp.finfo(jnp.float64).tiny
+        eps = jnp.finfo(jnp.float64).eps
+        u = jax.random.uniform(skey, (p_loc,), dtype=jnp.float64,
+                               minval=tiny, maxval=1.0 - eps)
+        gumbel = -jnp.log(-jnp.log(u))
+        # Every finite w > 0 has log(max(w, tiny)) + gumbel >= -716.0.
+        # Logical zero-weight points sit in [-4.5e15, -1e4] (exact int in fp64,
+        # ascending gidx order), strictly below all positive weights and above -inf pad.
+        scores = jnp.where(
+            is_pos,
+            jnp.log(jnp.maximum(w.astype(jnp.float64), tiny)) + gumbel,
+            jnp.where(is_log, -1.0e4 - gidx.astype(jnp.float64), -jnp.inf),
+        )
+        k = min(n_c, p_loc)
+        sc, ix = lax.top_k(scores, k)
+        pt = pts[ix]
+        for ax_name, ax_size in zip(axes, mesh_shape):
+            if ax_size > 1:
+                sc = lax.all_gather(sc, ax_name, axis=0, tiled=True)
+                pt = lax.all_gather(pt, ax_name, axis=0, tiled=True)
+                k = min(n_c, sc.shape[0])
+                sc, ix = lax.top_k(sc, k)
+                pt = pt[ix]
+        return pt
+
+    return jax.jit(_sample)
+
+
+@lru_cache(maxsize=32)
+def _mask_tail_sentinel_fn(mesh: Mesh, axes: tuple[str, ...]):
+    """Cached donated shard_map kernel setting padded tail labels to ``-1``."""
+    import jax.numpy as jnp
+    axis = axes[0] if len(axes) == 1 else axes
+
+    @partial(shard_map, mesh=mesh,
+             in_specs=(PartitionSpec(axis), PartitionSpec()),
+             out_specs=PartitionSpec(axis), check_vma=False)
+    def _mask(lab, n_log):
+        p_loc = lab.shape[0]
+        gidx = jnp.arange(p_loc, dtype=jnp.int64) + jnp.int64(lax.axis_index(axis)) * p_loc
+        return jnp.where(gidx < n_log, lab, jnp.asarray(-1, dtype=lab.dtype))
+
+    return jax.jit(_mask, donate_argnums=(0,))
+
+
+def mask_tail_sentinel(labels, n_logical: int, mesh: Mesh, grid_axis=MESH_AXES):
+    """Set padded label entries at global index ``>= n_logical`` to ``-1`` in place."""
+    import numpy as np
+    axes = require_axes(mesh, grid_axis, 'mask_tail_sentinel')
+    n_log_dev = place(np.int64(n_logical), mesh)
+    return _mask_tail_sentinel_fn(mesh, axes)(labels, n_log_dev)
+
+
 def place_grid(rho, mesh: Mesh, grid_axis=MESH_AXES):
     """Build fractional grid positions and density directly on grid shards.
 
@@ -159,25 +263,19 @@ def place_grid(rho, mesh: Mesh, grid_axis=MESH_AXES):
     zero positions and weights beyond its padded extent.
     """
     import numpy as np
-    import jax.numpy as jnp
     from runtime.padding import padded_axis
 
     axes = require_axes(mesh, grid_axis, 'place_grid')
     axis = axes[0] if len(axes) == 1 else axes
     nx, ny, nz = map(int, rho.shape)
     tag = padded_axis(nx * ny * nz, n_shards(mesh, axes), name='k-means grid')
-    positions_sharding = NamedSharding(mesh, PartitionSpec(axis, None))
-
-    @partial(jax.jit, out_shardings=positions_sharding)
-    def positions():
-        index = jnp.arange(tag.carrier)
-        return jnp.where((index < tag.logical)[:, None],
-                         _grid_fractions(index, (nx, ny, nz)), 0.)
+    positions_fn = _place_grid_positions_fn((nx, ny, nz), tag.carrier, mesh, axes)
+    n_log_dev = place(np.int64(tag.logical), mesh)
 
     density = device_put_process_tiles(
         (tag.carrier,), NamedSharding(mesh, PartitionSpec(axis)),
         _padded_tile(np.asarray(rho, dtype=np.float64).reshape(-1), tag))
-    return positions(), density, tag
+    return positions_fn(n_log_dev), density, tag
 
 
 def place_points(flat_index, weights, grid_shape, mesh: Mesh,
@@ -187,7 +285,6 @@ def place_points(flat_index, weights, grid_shape, mesh: Mesh,
     ``grid_shape``) and their ``weights``, on grid shards.  Padding rows
     carry zero position and zero weight."""
     import numpy as np
-    import jax.numpy as jnp
     from runtime.padding import padded_axis
 
     axes = require_axes(mesh, grid_axis, 'place_points')
@@ -202,13 +299,10 @@ def place_points(flat_index, weights, grid_shape, mesh: Mesh,
     density = device_put_process_tiles(
         (tag.carrier,), rows,
         _padded_tile(np.asarray(weights, dtype=np.float64), tag))
+    positions_fn = _place_points_positions_fn(shape, mesh, axes)
+    n_log_dev = place(np.int64(tag.logical), mesh)
 
-    @partial(jax.jit, out_shardings=NamedSharding(mesh, PartitionSpec(axis, None)))
-    def positions(index):
-        valid = jnp.arange(tag.carrier) < tag.logical
-        return jnp.where(valid[:, None], _grid_fractions(index, shape), 0.)
-
-    return positions(index), density, tag
+    return positions_fn(index, n_log_dev), density, tag
 
 
 def _grid_fractions(index, shape):
@@ -301,49 +395,11 @@ def grid_weighted_random_points(positions, weights, n_c: int, key, *,
     on a 2D square mesh). Positive logical weights rank strictly above zero-weight logical
     points (which break ties by ascending global index) and strictly above padding (``-inf``).
     """
-    import jax.numpy as jnp
+    import numpy as np
     axes = require_axes(mesh, grid_axis, 'grid_weighted_random_points')
-    axis = axes[0] if len(axes) == 1 else axes
-    n_c = int(n_c)
-    n_log = int(n_logical)
-    mesh_shape = tuple(int(mesh.shape[a]) for a in axes)
-
-    @partial(shard_map, mesh=mesh,
-             in_specs=(PartitionSpec(axis, None), PartitionSpec(axis), PartitionSpec()),
-             out_specs=PartitionSpec(), check_vma=False)
-    def _sample(pts, w, prng_key):
-        p_loc = pts.shape[0]
-        shard_id = lax.axis_index(axis)
-        gidx = jnp.arange(p_loc, dtype=jnp.int64) + jnp.int64(shard_id) * p_loc
-        is_log = gidx < n_log
-        is_pos = is_log & jnp.isfinite(w) & (w > 0.0)
-        skey = jax.random.fold_in(prng_key, shard_id)
-        tiny = jnp.finfo(jnp.float64).tiny
-        eps = jnp.finfo(jnp.float64).eps
-        u = jax.random.uniform(skey, (p_loc,), dtype=jnp.float64,
-                               minval=tiny, maxval=1.0 - eps)
-        gumbel = -jnp.log(-jnp.log(u))
-        # Every finite w > 0 has log(max(w, tiny)) + gumbel >= -716.0.
-        # Logical zero-weight points sit in [-4.5e15, -1e4] (exact int in fp64,
-        # ascending gidx order), strictly below all positive weights and above -inf pad.
-        scores = jnp.where(
-            is_pos,
-            jnp.log(jnp.maximum(w.astype(jnp.float64), tiny)) + gumbel,
-            jnp.where(is_log, -1.0e4 - gidx.astype(jnp.float64), -jnp.inf),
-        )
-        k = min(n_c, p_loc)
-        sc, ix = lax.top_k(scores, k)
-        pt = pts[ix]
-        for ax_name, ax_size in zip(axes, mesh_shape):
-            if ax_size > 1:
-                sc = lax.all_gather(sc, ax_name, axis=0, tiled=True)
-                pt = lax.all_gather(pt, ax_name, axis=0, tiled=True)
-                k = min(n_c, sc.shape[0])
-                sc, ix = lax.top_k(sc, k)
-                pt = pt[ix]
-        return pt
-
-    return jax.jit(_sample)(positions, weights, key)
+    fn = _grid_weighted_random_points_fn(int(n_c), mesh, axes)
+    n_log_dev = place(np.int64(n_logical), mesh)
+    return fn(positions, weights, key, n_log_dev)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -362,12 +418,14 @@ def sum_over_grid(x, grid_axis):
 
 
 def grid_parallel_loop(mesh: Mesh, iterate, *, grid_axis=MESH_AXES,
-                       who: str = "grid_parallel_loop"):
+                       who: str = "grid_parallel_loop",
+                       extra_replicated_ndims: tuple[int, ...] = ()):
     """Compile a converge-until-done loop whose parallel axis is the grid.
 
-    ``iterate(positions, centroids, rho, metric)`` is called ONCE, inside a
+    ``iterate(positions, centroids, rho, metric, *extra)`` is called ONCE, inside a
     ``shard_map``, and sees this rank's slice of ``positions`` / ``rho``
-    plus the full replicated centroid list.  It must return
+    plus the full replicated centroid list and any trailing replicated operands
+    described by ``extra_replicated_ndims``.  It must return
     ``(centroids, steps, max_movement_sq)`` -- i.e. it owns the whole
     convergence loop, so the iteration never returns to the host and the
     Lloyd sweep costs zero syncs per step.
@@ -378,15 +436,18 @@ def grid_parallel_loop(mesh: Mesh, iterate, *, grid_axis=MESH_AXES,
         centroids (C, 3)  replicated             steps     ()     replicated
         rho       (P,)    split on grid_axis     max_mv_sq ()     replicated
         metric    (3, 3)  replicated
+        *extra            replicated (each with ndim from extra_replicated_ndims)
     """
     grid_axis = require_axes(mesh, grid_axis, who)
     grid_axis = grid_axis[0] if len(grid_axis) == 1 else grid_axis
 
+    extra_specs = tuple(PartitionSpec(*([None] * int(nd))) for nd in extra_replicated_ndims)
     in_specs = (
         PartitionSpec(grid_axis, None),   # positions
         PartitionSpec(None, None),        # centroids
         PartitionSpec(grid_axis),         # rho
         PartitionSpec(None, None),        # metric
+        *extra_specs,
     )
     out_specs = (
         PartitionSpec(None, None),        # centroids
@@ -395,11 +456,11 @@ def grid_parallel_loop(mesh: Mesh, iterate, *, grid_axis=MESH_AXES,
     )
 
     @jax.jit
-    def run(positions, centroids, rho, metric):
+    def run(positions, centroids, rho, metric, *extra):
         return shard_map(
             iterate, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
             check_vma=False,
-        )(positions, centroids, rho, metric)
+        )(positions, centroids, rho, metric, *extra)
     return run
 
 

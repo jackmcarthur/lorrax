@@ -100,8 +100,8 @@ def _accumulate_grid_pullback(accumulator, field, pullback, member_weight):
 
 @jax.jit
 def _spin_trace(density):
-    """Return ``Re tr_sigma(density)`` for ``(K, ns, ns, nx, ny, nz)``."""
-    return jnp.real(jnp.trace(density, axis1=1, axis2=2))
+    """Return ``Re tr_sigma(density)`` for ``(..., K, ns, ns, nx, ny, nz)``."""
+    return jnp.real(jnp.trace(density, axis1=-5, axis2=-4))
 
 
 @partial(jax.jit, donate_argnums=(0,))
@@ -290,47 +290,53 @@ def _metric_chunk_plan(
     n_grid: int,
     n_windows: int,
     n_scalar_windows: int = 0,
+    room_bytes: float | int | None = None,
 ) -> tuple[int, int, int]:
     """Return ``(k_chunk, band_chunk, budget_bytes)`` for the metric scan.
 
     One fixed tile (:data:`runtime.tiles.TILE_BYTES`) bounds the scan's FFT
-    box transient and another the resident k chunk, from the shapes alone
-    (TASTE 96): the band and k grouping of the metric's sums, and so the
-    k-means weights, never depend on the budget or the card.  The density
-    scan transforms every local band of one k at once,
-    ``2 * nb/P * ns * N_grid`` complex values, so the band chunk bounds that
-    transient.  A k chunk holds its ``psi(G)`` band shard plus the replicated
-    per-k density matrices and their psum buffer.  The k chunk divides the
-    parent count, so one executable serves every chunk.  A single k larger
-    than its tile runs alone, with one warning when it and the transient
-    exceed the budget: this route does not spatially shard ``D_k(r)``.
+    box transient, and a deterministic quantized tile (``{1, 2, 4} * TILE_BYTES``
+    bounded by ``0.15 * room_bytes`` when live device room is supplied, else
+    ``TILE_BYTES``) bounds the resident k chunk so multi-k WFN reads stay
+    contiguous whenever device memory permits while preserving TASTE 96
+    chunking determinism.  The density scan transforms every local band of
+    one k at once, ``2 * nb/P * ns * N_grid`` complex values, so the band
+    chunk bounds that transient.  A k chunk holds its ``psi(G)`` band shard
+    plus the local per-k density matrices and their reduction buffer.
     """
     from runtime.padding import bounded_partition_tile
     from runtime.tiles import TILE_BYTES
 
     c128 = np.dtype(np.complex128).itemsize
     f64 = np.dtype(np.float64).itemsize
-    budget = 2 * TILE_BYTES
+    fft_tile_budget = TILE_BYTES
+    k_budget = TILE_BYTES
+    if room_bytes is not None and float(room_bytes) > 0.0:
+        cap_room = min(4 * TILE_BYTES, int(0.15 * float(room_bytes)))
+        for mult in (2, 4):
+            if mult * TILE_BYTES <= cap_room:
+                k_budget = mult * TILE_BYTES
+    budget = fft_tile_budget + k_budget
     per_band = 2 * int(ns) * int(n_grid) * c128
-    local_bands = max(1, (budget // 2) // per_band)
+    local_bands = max(1, fft_tile_budget // per_band)
     band_chunk = int(min(int(n_bands), local_bands * int(n_band_shards)))
     local_chunk = -(-band_chunk // int(n_band_shards))
     per_k_psi_band = max(1, int(ns) * int(ngkmax) * c128)
     per_k_fixed = (2 * int(n_windows) * int(ns) ** 2 * int(n_grid) * c128
                    + 2 * int(n_scalar_windows) * int(n_grid) * f64)
     per_k = local_chunk * per_k_psi_band + per_k_fixed
-    k_cap = max(1, (budget // 2) // max(1, per_k))
+    k_cap = max(1, k_budget // max(1, per_k))
     k_chunk = bounded_partition_tile(int(n_parents), k_cap, 1)
     # Prime-divisor k_chunk=1 trap: when n_parents is prime (e.g. 5 on 3x3x1 MoS2) and
     # k_cap < n_parents, bounded_partition_tile drops k_chunk all the way to 1 (causing
     # fragmented single-k WFN.h5 reads).  Shrink band_chunk instead so a divisor > 1 (or
-    # k_cap > 1) fits inside budget // 2 and WFN slabs stay contiguous across k.
+    # k_cap > 1) fits inside k_budget and WFN slabs stay contiguous across k.
     if k_chunk == 1 and int(n_parents) > 1:
         n_par_i = int(n_parents)
         divisors = [d for d in range(n_par_i, 1, -1) if n_par_i % d == 0]
         picked = False
         for d in divisors:
-            avail_per_k = (budget // 2) // d - per_k_fixed
+            avail_per_k = k_budget // d - per_k_fixed
             local_c_d = avail_per_k // per_k_psi_band
             if local_c_d >= 1:
                 band_chunk = int(min(int(n_bands), int(local_c_d) * int(n_band_shards)))
@@ -341,14 +347,14 @@ def _metric_chunk_plan(
                 break
         if not picked and k_cap > 1:
             k_chunk = min(n_par_i, k_cap)
-    if per_k > budget // 2:
+    if per_k > k_budget:
         # One k runs: this route band-shards psi but does not spatially
         # shard the replicated D_k(r).
         from common.gpu_utils import device_budget_bytes
         from lxkit import memory
-        if per_k + budget // 2 > device_budget_bytes():
+        if per_k + fft_tile_budget > device_budget_bytes():
             memory.admit("centroid feature metric (one k)",
-                         memory.priced(per_k + budget // 2, "closed form"),
+                         memory.priced(per_k + fft_tile_budget, "closed form"),
                          device_budget_bytes())
     return max(1, k_chunk), band_chunk, budget
 
@@ -368,6 +374,7 @@ def build_feature_metric_diagonal(
     band_sink=None,
     valence_window: tuple[int, int] | None = None,
     valence_density_out: dict | None = None,
+    sketch_unoccupied: tuple[int, int, int, int] | None = None,
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
 
@@ -416,11 +423,15 @@ def build_feature_metric_diagonal(
     ``retain_psi_out``: the sink exists so that no process holds the whole
     band window, which is what the stash is.
     """
+    from jax.sharding import NamedSharding, PartitionSpec as P
     from common import timing
-    from common.collectives import (gather_to_host, process_rank_world,
-                                    single_device_mesh)
+    from common.collectives import (device_put_process_local, gather_to_host,
+                                    process_rank_world, single_device_mesh)
+    from common.sphere_fft import SphereBoxPlan
     from common.wfn_layout import band_sphere_spec
-    from gw.qsgw_density import rho_from_wfns
+    from gw.qsgw_density import (_resolve_agreed_room_bytes,
+                                 reduce_local_density, rho_from_wfns_local)
+    from runtime.padding import padded_axis
     from wfn_loader import IBZRows, WfnLoader
 
     if not isinstance(wfn, WfnLoader):
@@ -518,7 +529,31 @@ def build_feature_metric_diagonal(
             extra_rho_windows.append(val_range)
     extra_rho_tuple = tuple(extra_rho_windows)
 
-    edges = sorted({b for w in (*metric_windows, *extra_rho_tuple) for b in w})
+    sk_unocc_cfg: tuple[int, int, int, int] | None = None
+    sketched_m_slots: frozenset[int] = frozenset()
+    sketched_s_slots: frozenset[int] = frozenset()
+    if sketch_unoccupied is not None and band_sink is not None and mode == "charge":
+        u_lo, u_hi, r_lo, r_hi = (int(v) for v in sketch_unoccupied)
+        if (0 <= u_lo < u_hi <= int(wfn.nbands)
+                and 0 <= r_lo < r_hi <= int(getattr(band_sink, "n_rows", 0))
+                and (r_hi - r_lo) < (u_hi - u_lo)
+                and u_lo >= int(getattr(band_sink, "band0", 0))
+                and u_hi <= int(getattr(band_sink, "band0", 0)) + int(getattr(band_sink, "n_band", 0))
+                and (val_range is None or val_range[1] <= u_lo or val_range[0] >= u_hi)):
+            cand_m = frozenset(i for i, (a, b) in enumerate(metric_windows)
+                               if a <= u_lo and u_hi <= b)
+            cand_s = frozenset(i for i, (a, b) in enumerate(extra_rho_tuple)
+                               if a <= u_lo and u_hi <= b)
+            if cand_m or cand_s:
+                sk_unocc_cfg = (u_lo, u_hi, r_lo, r_hi)
+                sketched_m_slots = cand_m
+                sketched_s_slots = cand_s
+
+    edge_pts = {b for w in (*metric_windows, *extra_rho_tuple) for b in w}
+    if sk_unocc_cfg is not None:
+        edge_pts.add(sk_unocc_cfg[0])
+        edge_pts.add(sk_unocc_cfg[1])
+    edges = sorted(edge_pts)
     segments = []
     for s0, s1 in zip(edges[:-1], edges[1:]):
         m_slots = tuple(i for i, (a, b) in enumerate(metric_windows)
@@ -530,12 +565,15 @@ def build_feature_metric_diagonal(
 
     union_lo = edges[0]
     union_hi = edges[-1]
+    cached_room = _resolve_agreed_room_bytes()
+    room_arg = -1 if cached_room is None else cached_room
     k_chunk, band_chunk, budget = _metric_chunk_plan(
         n_parents=int(parents_used.size), n_bands=union_hi - union_lo,
         n_band_shards=int(mesh.devices.size), ns=ns,
         ngkmax=int(wfn.ngkmax), n_grid=n_grid,
         n_windows=len(metric_windows),
-        n_scalar_windows=len(extra_rho_tuple))
+        n_scalar_windows=len(extra_rho_tuple),
+        room_bytes=cached_room)
     log.debug(
         f"  {mode} metric plan: {len(parents_used)} parent(s) in "
         f"chunks of {k_chunk}, bands [{union_lo},{union_hi}) in chunks "
@@ -576,6 +614,16 @@ def build_feature_metric_diagonal(
         for s0, s1, m_slots, s_slots in segments
         for lo in range(s0, s1, band_chunk)
     ]
+    n_band_shards = int(mesh.devices.size)
+    max_subchunk_nb = max((hi - lo for lo, hi, _, _ in band_subchunks), default=1)
+    uniform_nb = padded_axis(
+        max_subchunk_nb, n_band_shards, name="sampling_metric.band").carrier
+    rep_sharding = NamedSharding(mesh, P())
+    can_prefetch = (
+        len(band_subchunks) > 1
+        and "load" not in getattr(wfn, "__dict__", {})
+        and hasattr(wfn, "open_contig_band_prefetch")
+    )
     row_fields = jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
     rho_rows = [jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
                 for _ in rho_windows]
@@ -585,58 +633,162 @@ def build_feature_metric_diagonal(
         chunk = tuple(int(p) for p in parents_used[c0:c0 + k_chunk])
         k_spec = IBZRows(chunk)
         box_index = wfn.box_index(k=k_spec, cache=False)
+        bidx_j = device_put_process_local(
+            np.asarray(box_index, dtype=np.int32), rep_sharding)
+        sphere_tx = SphereBoxPlan.from_box_index(box_index, fft_grid)
+        w_j = device_put_process_local(
+            np.ones(len(chunk), dtype=np.float64), rep_sharding)
         metric_density = [None] * len(metric_windows)
         scalar_density = [None] * len(extra_rho_tuple)
         if band_sink is not None:
             with timing.section("metric.band_sink"):
                 band_sink.begin(chunk)
-        for lo, hi, m_slots, s_slots in band_subchunks:
-            with timing.section("metric.load"):
-                psi_g = wfn.load(bands=(lo, hi), k=k_spec,
-                                 sharding=band_sphere_spec(),
-                                 bispinor=(mode == "transverse"),
-                                 bispinor_lift=current_lift)
-            if band_sink is not None:
-                with timing.section("metric.band_sink"):
-                    band_sink.add(lo, hi, psi_g)
-            if do_stash:
-                b_slices = []
-                parts = []
-                for sh in psi_g.addressable_shards:
-                    idx_b = sh.index[1]
-                    bs = 0 if idx_b.start is None else int(idx_b.start)
-                    be = int(psi_g.shape[1]) if idx_b.stop is None else int(idx_b.stop)
-                    b_slices.append((bs, be))
-                    parts.append(np.array(sh.data, dtype=np.complex128, copy=True))
-                stash_chunks.append((c0, c0 + len(chunk), lo, hi, tuple(b_slices), int(psi_g.shape[1])))
-                stash_shards[(c0, lo)] = parts
-            need_matrix = bool(m_slots) and (ns > 1)
-            part = rho_from_wfns(
-                psi_g, np.ones((len(chunk), hi - lo), dtype=np.float64),
-                np.ones(len(chunk)), mesh=mesh, box_index=box_index,
-                fft_grid=fft_grid, cell_volume=cell_volume,
-                spin_degeneracy=1.0,
-                return_spin_density_matrix=need_matrix,
-                per_k=True, memory_budget_bytes=budget)
-            if m_slots:
-                part_mat = (part[:, None, None].astype(jnp.complex128)
-                            if ns == 1 else part)
-                _add_to_slots(metric_density, m_slots, part_mat)
-                if s_slots:
-                    scalar_part = (_spin_trace(part) if ns > 1 else part)
-                    _add_to_slots(scalar_density, s_slots, scalar_part)
-                    del scalar_part
-                del part_mat
-            else:
-                # Extra scalar-only window segment: rho_from_wfns returns
-                # (K, nx, ny, nz) float64 directly (4x less HBM for ns=2).
-                _add_to_slots(scalar_density, s_slots, part)
-            # The first part may be the running density itself. Drop only
-            # this Python reference, never delete its device buffer.
-            del part, psi_g
+        use_sketch_unocc = (
+            sk_unocc_cfg is not None
+            and band_sink is not None
+            and getattr(band_sink, "declined", None) is None
+        )
+        chunk_host_bytes = (
+            len(chunk) * uniform_nb * int(wfn.nspinor) * int(wfn.ngkmax) * 16
+        ) // max(1, int(world))
+        prefetch = (
+            wfn.open_contig_band_prefetch(
+                k=k_spec,
+                sharding=band_sphere_spec(),
+                bispinor=(mode == "transverse"),
+                bispinor_lift=current_lift,
+            )
+            if (can_prefetch and chunk_host_bytes <= (512 << 20))
+            else None
+        )
+        try:
+            next_tok = (
+                prefetch.submit(
+                    band_subchunks[0][0], band_subchunks[0][1],
+                    pad_to=uniform_nb,
+                )
+                if prefetch is not None else None
+            )
+            for idx, (lo, hi, m_slots, s_slots) in enumerate(band_subchunks):
+                with timing.section("metric.load"):
+                    if prefetch is not None:
+                        psi_g = prefetch.get(next_tok)
+                        if idx + 1 < len(band_subchunks):
+                            nxt_lo, nxt_hi = band_subchunks[idx + 1][0], band_subchunks[idx + 1][1]
+                            next_tok = prefetch.submit(
+                                nxt_lo, nxt_hi, pad_to=uniform_nb)
+                        else:
+                            next_tok = None
+                    else:
+                        load_kw = dict(
+                            bands=(lo, hi), k=k_spec,
+                            sharding=band_sphere_spec(),
+                            bispinor=(mode == "transverse"),
+                            bispinor_lift=current_lift,
+                        )
+                        if (hi - lo) < uniform_nb:
+                            load_kw["pad_to"] = uniform_nb
+                        psi_g = wfn.load(**load_kw)
+                if band_sink is not None:
+                    with timing.section("metric.band_sink"):
+                        band_sink.add(lo, hi, psi_g)
+                if do_stash:
+                    b_slices = []
+                    parts = []
+                    for sh in psi_g.addressable_shards:
+                        idx_b = sh.index[1]
+                        bs = 0 if idx_b.start is None else int(idx_b.start)
+                        be = int(psi_g.shape[1]) if idx_b.stop is None else int(idx_b.stop)
+                        b_slices.append((bs, be))
+                        parts.append(np.array(sh.data, dtype=np.complex128, copy=True))
+                    stash_chunks.append((c0, c0 + len(chunk), lo, hi, tuple(b_slices), int(psi_g.shape[1])))
+                    stash_shards[(c0, lo)] = parts
+                if (use_sketch_unocc
+                        and sk_unocc_cfg[0] <= lo and hi <= sk_unocc_cfg[1]):
+                    m_slots_use = tuple(s for s in m_slots if s not in sketched_m_slots)
+                    s_slots_use = tuple(s for s in s_slots if s not in sketched_s_slots)
+                else:
+                    m_slots_use = m_slots
+                    s_slots_use = s_slots
+                if m_slots_use or s_slots_use:
+                    need_matrix = bool(m_slots_use) and (ns > 1)
+                    nb_cur = int(psi_g.shape[1])
+                    occ_cur = np.zeros((len(chunk), nb_cur), dtype=np.float64)
+                    occ_cur[:, :hi - lo] = 1.0
+                    part = rho_from_wfns_local(
+                        psi_g, occ_cur, w_j,
+                        mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
+                        sphere_tx=sphere_tx, fft_grid=fft_grid,
+                        cell_volume=cell_volume, spin_degeneracy=1.0,
+                        return_spin_density_matrix=need_matrix,
+                        per_k=True, memory_budget_bytes=budget,
+                        room_bytes=room_arg)
+                    if m_slots_use:
+                        _add_to_slots(metric_density, m_slots_use, part)
+                        if s_slots_use:
+                            scalar_part = (
+                                _spin_trace(part) if ns > 1 else jnp.copy(part)
+                            )
+                            _add_to_slots(scalar_density, s_slots_use, scalar_part)
+                            del scalar_part
+                    else:
+                        _add_to_slots(scalar_density, s_slots_use, part)
+                    del part
+                # Drop this Python reference without deleting buffers owned by accumulators.
+                del psi_g
+        finally:
+            if prefetch is not None:
+                prefetch.close()
         if band_sink is not None:
             with timing.section("metric.band_sink"):
                 band_sink.end()
+        if use_sketch_unocc:
+            _, _, r_lo, r_hi = sk_unocc_cfg
+            m_sk = tuple(sorted(sketched_m_slots))
+            s_sk = tuple(sorted(sketched_s_slots))
+            need_matrix_sk = bool(m_sk) and (ns > 1)
+            for r_s in range(r_lo, r_hi, uniform_nb):
+                r_e = min(r_s + uniform_nb, r_hi)
+                psi_sk = band_sink.chunk_rows_band_sharded(
+                    chunk, r_s, r_e, pad_to=uniform_nb)
+                if psi_sk is None:
+                    raise RuntimeError(
+                        "sampling_metric: sketched unoccupied band extraction "
+                        f"failed for rows [{r_s}, {r_e}); band_sink.declined="
+                        f"{getattr(band_sink, 'declined', None)!r}"
+                    )
+                nb_sk = int(psi_sk.shape[1])
+                occ_sk = np.zeros((len(chunk), nb_sk), dtype=np.float64)
+                occ_sk[:, :r_e - r_s] = 1.0
+                part_sk = rho_from_wfns_local(
+                    psi_sk, occ_sk, w_j,
+                    mesh=mesh, box_index=box_index, box_index_dev=bidx_j,
+                    sphere_tx=sphere_tx, fft_grid=fft_grid,
+                    cell_volume=cell_volume, spin_degeneracy=1.0,
+                    return_spin_density_matrix=need_matrix_sk,
+                    per_k=True, memory_budget_bytes=budget,
+                    room_bytes=room_arg)
+                if m_sk:
+                    _add_to_slots(metric_density, m_sk, part_sk)
+                    if s_sk:
+                        scalar_sk = (
+                            _spin_trace(part_sk) if ns > 1 else jnp.copy(part_sk)
+                        )
+                        _add_to_slots(scalar_density, s_sk, scalar_sk)
+                        del scalar_sk
+                else:
+                    _add_to_slots(scalar_density, s_sk, part_sk)
+                del part_sk, psi_sk
+        # ONE ordered_psum per k-chunk per active window (deferred from subchunks).
+        for i in range(len(metric_density)):
+            reduced = reduce_local_density(metric_density[i], mesh=mesh)
+            metric_density[i] = (
+                reduced[:, None, None].astype(jnp.complex128)
+                if ns == 1 else reduced
+            )
+        for i in range(len(scalar_density)):
+            scalar_density[i] = reduce_local_density(scalar_density[i], mesh=mesh)
+        del bidx_j, w_j
         chunk_weights = jnp.asarray(row_weights[c0:c0 + k_chunk])
         for w, (kind, slot) in enumerate(rho_sources):
             if kind == "metric":

@@ -16,10 +16,26 @@ _services.ensure_on_path()
 import symmetry_maps                                            # noqa: E402
 
 
+def _symmetrize_via_canonical(f: np.ndarray, canonical: np.ndarray) -> np.ndarray:
+    """Exact O(N_grid) Orbit-Stabilizer average using precomputed orbit canonical indices."""
+    flat = f.ravel()
+    if canonical.size != flat.size:
+        raise ValueError(
+            "canonical orbit table has wrong size: "
+            f"{canonical.size} != {flat.size}")
+    sums = np.bincount(canonical, weights=flat, minlength=flat.size)
+    counts = np.bincount(canonical, minlength=flat.size)
+    means = np.divide(sums, counts, out=np.zeros_like(sums), where=counts > 0)
+    return means[canonical].reshape(f.shape)
+
+
 def symmetrize_on_grid(
     field: np.ndarray,
     sym_ops: np.ndarray,
     translations_frac: np.ndarray | None = None,
+    *,
+    canonical: np.ndarray | None = None,
+    Rinv: np.ndarray | None = None,
 ) -> np.ndarray:
     """Average ``field`` over spatial Seitz operations on the FFT grid.
 
@@ -27,9 +43,13 @@ def symmetrize_on_grid(
     historical symmorphic API).  With ``translations_frac``, ``sym_ops`` are
     BGW reciprocal-space ``mtrx`` rows and the service builds the exact
     nonsymmorphic real-space pullback.  The latter is the centroid driver's
-    atom-derived space-group path.
+    atom-derived space-group path, evaluated in ``O(N_grid)`` via the
+    Orbit-Stabilizer theorem over the shared :func:`grid_orbit_canonical`
+    orbit partition (or directly using caller-supplied ``canonical``).
     """
     f = np.asarray(field, dtype=np.float64)
+    if canonical is not None:
+        return _symmetrize_via_canonical(f, np.asarray(canonical, dtype=np.int64).ravel())
     N = np.asarray(f.shape, dtype=np.int64)
     ops = np.asarray(sym_ops, dtype=np.int64).reshape(-1, 3, 3)
     if translations_frac is None:
@@ -53,25 +73,18 @@ def symmetrize_on_grid(
         raise ValueError(
             "translations_frac must have one row per symmetry; "
             f"got {tau.shape[0]} for {ops.shape[0]} operations")
-    Rinv = np.rint(np.linalg.inv(ops.astype(np.float64))).astype(np.int64)
-    ops, _, tau, _ = symmetry_maps.filter_lattice_invariant_group(N, ops, Rinv, tau)
+    if Rinv is not None:
+        rinv_arr = np.asarray(Rinv, dtype=np.int64).reshape(-1, 3, 3)
+        if rinv_arr.shape != ops.shape:
+            rinv_arr = np.rint(np.linalg.inv(ops.astype(np.float64))).astype(np.int64)
+    else:
+        rinv_arr = np.rint(np.linalg.inv(ops.astype(np.float64))).astype(np.int64)
+    ops, Rinv_f, tau_f, _ = symmetry_maps.filter_lattice_invariant_group(N, ops, rinv_arr, tau)
     if (ops.shape[0] <= 1
             and np.array_equal(ops[0], np.eye(3, dtype=np.int64))
-            and float(np.max(np.abs(tau[0]))) <= 1.0e-12):
+            and float(np.max(np.abs(tau_f[0]))) <= 1.0e-12):
         return f
-    flat = f.ravel()
-    acc = np.zeros_like(flat)
-    # Stream one service-owned row.  A stacked ``(n_ops, n_grid)`` int64
-    # table is needless persistent state (366 MiB already at one million
-    # grid points and 48 operations), while the scalar accumulator is the
-    # only object this projection needs to retain.
-    for op, shift in zip(ops, tau):
-        row = symmetry_maps.fft_grid_pullback_perm(
-            op[None, ...], shift[None, ...] * (2.0 * np.pi), N,
-            validate=True)
-        if row.shape != (1, flat.size):
-            raise ValueError(
-                "symmetry-service FFT-grid pullback has wrong shape: "
-                f"{row.shape} != {(1, flat.size)}")
-        acc += flat[row[0]]
-    return (acc / ops.shape[0]).reshape(f.shape)
+    from .kmeans_isdf import grid_orbit_canonical
+
+    canon = grid_orbit_canonical(f.shape, Rinv_f, tau_f, R=ops, validate=False)
+    return _symmetrize_via_canonical(f, canon)
