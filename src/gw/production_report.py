@@ -8,6 +8,7 @@ driver-wide ``LORRAX_DEBUG_PRINT`` switch and in the launcher's own log.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 
@@ -15,7 +16,7 @@ import numpy as np
 
 from common.production_report import ProductionReport, emit_milestone
 from common.report_blocks import (
-    LABEL, Message, ParameterRow, TimingRow, dimensionality_text, fixed, fmt_count,
+    LABEL, WIDTH, Message, ParameterRow, TimingRow, dimensionality_text, fixed, fmt_count,
     kv_lines, table_lines, timing_lines, underline, wrap_value)
 from common.scientific_output import band_range as _code_band_range
 from common.units import RYD_TO_EV
@@ -629,8 +630,270 @@ def chi_rule_rows(rules) -> list[str]:
     return [chi_rule_detail_row(row, single=kinds.count(row["kind"]) == 1) for row in rules]
 
 
+_EMITTED_MINIMAX_SIGS: set[tuple] = set()
+
+
+def _minimax_rule_sig(row: dict) -> tuple:
+    """Stable de-duplication key for one chi0 quadrature summary line."""
+    kind = str(row.get("kind", ""))
+    if kind == "line":
+        return (kind, round(float(row.get("varpi_ry", 0.0)), 8),
+                round(float(row.get("freq_max_ry", 0.0)), 8), int(row.get("nodes", 0)))
+    if kind == "direct":
+        return (kind, round(float(row.get("omega_ry", 0.0)), 8),
+                round(float(row.get("varpi_ry", 0.0)), 8))
+    return (
+        kind,
+        round(float(row.get("omega_ry", 0.0)), 8),
+        round(float(row.get("x_min", 0.0)), 8),
+        round(float(row.get("x_max", 0.0)), 8),
+        int(row.get("nodes", 0)),
+    )
+
+
+def _fmt_sci_compact(value: float, digits: int = 1) -> str:
+    return re.sub(r"e([+-])0*(\d)", r"e\1\2", f"{float(value):.{digits}e}")
+
+
+def _fmt_g_compact(value: float, sig: int = 3) -> str:
+    return re.sub(r"e([+-])0*(\d)", r"e\1\2", f"{float(value):.{sig}g}")
+
+
+def _extract_kappa0(row: dict, kappa0: float | None = None) -> float | None:
+    if kappa0 is not None:
+        return float(kappa0)
+    if row.get("kappa0") is not None:
+        return float(row["kappa0"])
+    note = str(row.get("note", "") or "")
+    m = re.search(r"\bk0=([0-9eE.+-]+)", note)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def format_minimax_summary(
+    row: dict, *, elapsed_s: float | None = None, kappa0: float | None = None,
+) -> str:
+    """Format ONE crisp ``<= 92``-col ``[minimax]`` summary line for a chi0 rule."""
+    kind = str(row.get("kind", "static"))
+    dt_full = f" | {float(elapsed_s):.2f} s" if elapsed_s is not None else ""
+    dt_tight = f" | {float(elapsed_s):.2f}s" if elapsed_s is not None else ""
+    k0 = _extract_kappa0(row, kappa0)
+    k0_part = f" | k0={k0:.2f}" if (k0 is not None and math.isfinite(k0) and k0 < 100.0) else (
+        f" | k0={_fmt_g_compact(k0, 3)}" if (k0 is not None and math.isfinite(k0)) else ""
+    )
+
+    if kind == "direct":
+        wr = _fmt_g_compact(row.get("omega_ry", 0.0), 3)
+        wi = _fmt_g_compact(row.get("varpi_ry", 0.0), 3)
+        line = f"[minimax] direct z={wr}+{wi}i Ry: exact ordered-pair scan{dt_full}"
+        return line[:WIDTH]
+
+    if kind == "line":
+        vp = _fmt_g_compact(row.get("varpi_ry", 0.0), 3)
+        pts = int(row.get("points", 0))
+        sweeps = int(row.get("sweeps", 1))
+        nodes = f"{int(row['nodes'])}x{sweeps}" if sweeps > 1 else str(int(row["nodes"]))
+        tgt = _fmt_eps_short(row.get("target", 1e-6))
+        line = f"[minimax] line varpi={vp} Ry ({pts}pt): N={nodes} tau | err<={tgt}{k0_part}{dt_full}"
+        if len(line) > WIDTH:
+            line = f"[minimax] line vp={vp}Ry ({pts}pt): N={nodes} | err<={tgt}{k0_part}{dt_tight}"
+        return line[:WIDTH]
+
+    x_min = float(row["x_min"])
+    x_max = float(row["x_max"])
+    ratio = x_max / max(x_min, 1e-300)
+    n = int(row["nodes"])
+    err = float(row["error"])
+    tgt_val = row.get("target")
+    err_s = _fmt_sci_compact(err, 1)
+    if tgt_val is not None and float(tgt_val) > 0.0:
+        cmp_op = "<=" if err <= float(tgt_val) * (1.0 + 1e-9) else ">"
+        tgt_s = _fmt_eps_short(float(tgt_val))
+        err_full = f"err={err_s} {cmp_op} {tgt_s}"
+        err_tight = f"err={err_s}{cmp_op}{tgt_s}"
+    else:
+        err_full = f"err={err_s}"
+        err_tight = err_full
+
+    e_lo = _fmt_g_compact(x_min, 3)
+    e_hi = _fmt_g_compact(x_max, 3)
+    r_s = _fmt_g_compact(ratio, 4)
+    r_s3 = _fmt_g_compact(ratio, 3)
+
+    if kind == "static":
+        candidates = (
+            f"[minimax] static 1/x: N={n} tau | E=[{e_lo}, {e_hi}] Ry (R={r_s}) | {err_full}{k0_part}{dt_full}",
+            f"[minimax] static 1/x: N={n} tau | E=[{e_lo},{e_hi}] Ry (R={r_s3}) | {err_tight}{k0_part}{dt_tight}",
+            f"[minimax] static: N={n} tau | E=[{e_lo},{e_hi}]Ry R={r_s3} | {err_tight}{k0_part}{dt_tight}",
+            f"[minimax] static: N={n} | [{e_lo},{e_hi}]Ry R={r_s3} | {err_tight}{k0_part}{dt_tight}",
+        )
+    elif kind == "imag":
+        wp = _fmt_g_compact(row.get("omega_ry", 0.0), 3)
+        src = str(row.get("source", "")).lower()
+        tag = "analytic" if "analytic" in src else "minimax"
+        odd = row.get("odd_error")
+        odd_part = (f" | odd={_fmt_sci_compact(odd, 1)}"
+                    if (odd is not None and math.isfinite(float(odd))) else "")
+        candidates = (
+            f"[minimax] imag iwp={wp} Ry ({tag}): N={n} tau | R={r_s} | {err_full}{odd_part}{k0_part}{dt_full}",
+            f"[minimax] imag iwp={wp}Ry ({tag}): N={n} tau | R={r_s3} | {err_tight}{odd_part}{k0_part}{dt_tight}",
+            f"[minimax] imag iwp={wp}Ry ({tag}): N={n} | R={r_s3} | {err_tight}{odd_part}{dt_tight}",
+        )
+    else:
+        wp = _fmt_g_compact(row.get("omega_ry", 0.0), 3)
+        candidates = (
+            f"[minimax] {kind} wp={wp} Ry: N={n} tau | R={r_s} | {err_full}{k0_part}{dt_full}",
+            f"[minimax] {kind} wp={wp}Ry: N={n} tau | R={r_s3} | {err_tight}{k0_part}{dt_tight}",
+            f"[minimax] {kind} wp={wp}Ry: N={n} | R={r_s3} | {err_tight}{dt_tight}",
+        )
+    for cand in candidates:
+        if len(cand) <= WIDTH:
+            return cand
+    return candidates[-1][:WIDTH]
+
+
+def emit_minimax_summary(
+    row: dict, *, elapsed_s: float | None = None, kappa0: float | None = None,
+    record_dedup: bool = True,
+) -> str:
+    """Emit ONE crisp ``<= 92``-col ``[minimax]`` summary line on rank 0."""
+    from common.log import block, get_logger
+    from common.timing import _rank0
+    line = format_minimax_summary(row, elapsed_s=elapsed_s, kappa0=kappa0)
+    if record_dedup:
+        _EMITTED_MINIMAX_SIGS.add(_minimax_rule_sig(row))
+    if _rank0():
+        get_logger("card").info(line, extra=block("card", phase="single"))
+    return line
+
+
+def format_head_dft_summary(
+    response,
+    *,
+    config=None,
+    meta=None,
+    elapsed_s: float | None = None,
+    occupation_state=None,
+    skipped_source: str | None = None,
+) -> str:
+    """Format ONE crisp ``<= 92``-col ``[head_dft]`` summary line for insulators or metals."""
+    if skipped_source is not None:
+        base = os.path.basename(str(skipped_source))
+        prefix = "[head_dft] skipped (reusing certified MPA head from "
+        avail = WIDTH - len(prefix) - 1
+        if len(base) > avail:
+            base = base[:max(avail - 3, 1)] + "..."
+        return f"{prefix}{base})"
+
+    dt_full = f" | {float(elapsed_s):.2f} s" if elapsed_s is not None else ""
+    dt_tight = f" | {float(elapsed_s):.2f}s" if elapsed_s is not None else ""
+
+    # Geometry & source label
+    sys_dim = getattr(getattr(config, "system", None), "sys_dim", None)
+    if sys_dim is None:
+        sys_dim = getattr(config, "sys_dim", None)
+    dim_tag = {0: "0D", 1: "1D", 2: "2D-slab", 3: "3D"}.get(
+        int(sys_dim) if sys_dim is not None else -1, "")
+    dim_short = {0: "0D", 1: "1D", 2: "2D", 3: "3D"}.get(
+        int(sys_dim) if sys_dim is not None else -1, "")
+
+    dense_file = getattr(getattr(config, "head", None), "dense_file", None)
+    if dense_file:
+        src_tag = f"dense={os.path.basename(str(dense_file))}"
+        if len(src_tag) > 22:
+            src_tag = "dense"
+    else:
+        src_tag = "dipole.h5"
+
+    is_metal = occupation_state is not None
+    tags_long = [src_tag] + ([dim_tag] if dim_tag else []) + (["metal"] if is_metal else [])
+    tags_short = [src_tag] + ([dim_short] if dim_short else []) + (["metal"] if is_metal else [])
+
+    omegas = getattr(response, "omegas", None)
+    nw = len(omegas) if omegas is not None else 0
+    b0 = getattr(meta, "b_id_0", None)
+    b4 = getattr(meta, "b_id_4_chi_user", None)
+    nelec = getattr(meta, "nelec", None)
+    band_full = ""
+    band_short = ""
+    if b0 is not None and b4 is not None:
+        occ_full = f" (occ={int(nelec)})" if (nelec is not None and not is_metal) else ""
+        occ_short = f" occ={int(nelec)}" if (nelec is not None and not is_metal) else ""
+        band_full = f" | bands=[{int(b0)},{int(b4)}){occ_full}"
+        band_short = f" | b=[{int(b0)},{int(b4)}){occ_short}"
+
+    # Optical / Drude diagnostic diagonal
+    diag_full = ""
+    diag_short = ""
+    drude = getattr(response, "drude_tensor", None)
+    if is_metal and drude is not None:
+        try:
+            d_arr = np.real(np.diag(np.asarray(drude, dtype=np.complex128))) * (8.0 * np.pi)
+            if d_arr.size == 3 and np.all(np.isfinite(d_arr)):
+                vals_f = ", ".join(f"{float(v):.2f}" for v in d_arr)
+                vals_s = ",".join(f"{float(v):.2f}" for v in d_arr)
+                diag_full = f" | Drude=({vals_f}) Ry^2"
+                diag_short = f" | Drude=({vals_s})Ry^2"
+        except (TypeError, ValueError, IndexError) as exc:
+            from common.log import get_logger
+            get_logger(__name__).debug("head_dft Drude summary skipped: %s", exc)
+    elif not is_metal:
+        s_dir = getattr(response, "S_direct", None)
+        if s_dir is not None and omegas is not None and len(omegas) > 0:
+            try:
+                om_arr = np.asarray(omegas, dtype=np.complex128)
+                idx0 = int(np.argmin(np.abs(om_arr)))
+                s0 = np.asarray(s_dir[idx0], dtype=np.complex128)
+                if s0.shape == (3, 3):
+                    eps0 = 1.0 - 8.0 * np.pi * np.real(np.diag(s0))
+                    if np.all(np.isfinite(eps0)):
+                        vals_f = ", ".join(f"{float(v):.2f}" for v in eps0)
+                        vals_s = ",".join(f"{float(v):.2f}" for v in eps0)
+                        diag_full = f" | eps0=({vals_f})"
+                        diag_short = f" | eps0=({vals_s})"
+            except (TypeError, ValueError, IndexError) as exc:
+                from common.log import get_logger
+                get_logger(__name__).debug("head_dft eps0 summary skipped: %s", exc)
+
+    candidates = (
+        f"[head_dft] full q->0 ({', '.join(tags_long)}): nw={nw}{band_full}{diag_full}{dt_full}",
+        f"[head_dft] ({', '.join(tags_short)}): nw={nw}{band_short}{diag_short}{dt_tight}",
+        f"[head_dft] {src_tag}: nw={nw}{band_short}{diag_short}{dt_tight}",
+        f"[head_dft] nw={nw}{band_short}{diag_short}{dt_tight}",
+    )
+    for cand in candidates:
+        if len(cand) <= WIDTH:
+            return cand
+    return candidates[-1][:WIDTH]
+
+
+def emit_head_dft_summary(
+    response,
+    *,
+    config=None,
+    meta=None,
+    elapsed_s: float | None = None,
+    occupation_state=None,
+    skipped_source: str | None = None,
+) -> str:
+    """Emit ONE crisp ``<= 92``-col ``[head_dft]`` summary line on rank 0."""
+    from common.log import block, get_logger
+    from common.timing import _rank0
+    line = format_head_dft_summary(
+        response, config=config, meta=meta, elapsed_s=elapsed_s,
+        occupation_state=occupation_state, skipped_source=skipped_source,
+    )
+    if _rank0():
+        get_logger("card").info(line, extra=block("card", phase="single"))
+    return line
+
+
 def log_chi_rules(*, elapsed_s: float | None = None) -> None:
-    """Emit newly recorded screening quadrature rules under stage 2 as a milestone card."""
+    """Emit newly recorded screening quadrature rules as crisp ``<= 92``-col ``[minimax]`` lines."""
     from common.log import get_logger, record
     new_items = quadrature_log.unshown_chi_rules()
     if not new_items:
@@ -639,27 +902,13 @@ def log_chi_rules(*, elapsed_s: float | None = None) -> None:
     rules = [v for _, v in new_items]
     log = get_logger(__name__)
     log.debug("chi0 rules", extra=record("screening.chi0_rules", rules=rules))
-    if len(rules) == 1 and rules[0].get("kind") == "static":
-        r = rules[0]
-        x_lo, x_hi = _ev(r["x_min"]), _ev(r["x_max"])
-        ratio = r["x_max"] / r["x_min"]
-        emit_milestone(
-            "Solved chi0 imaginary-time quadrature",
-            elapsed_s=elapsed_s,
-            details=(
-                ("rule", f"{int(r['nodes'])} nodes on [{x_lo}, {x_hi}] eV "
-                         f"(R = {ratio:.3g}, max rel err {r['error']:.1e})"),
-                ("source", str(r["source"])),
-            ),
-        )
-    else:
-        hdr = chi_rules_header()
-        tbl = [hdr, underline(hdr)] + chi_rule_rows(rules)
-        emit_milestone(
-            "Resolved chi0 quadrature rules",
-            elapsed_s=elapsed_s,
-            raw_lines=tbl,
-        )
+    for i, r in enumerate(rules):
+        sig = _minimax_rule_sig(r)
+        if sig in _EMITTED_MINIMAX_SIGS:
+            _EMITTED_MINIMAX_SIGS.discard(sig)
+            continue
+        dt = elapsed_s if (elapsed_s is not None and len(rules) == 1) else None
+        emit_minimax_summary(r, elapsed_s=dt, record_dedup=False)
     quadrature_log.mark_chi_shown(keys)
 
 
@@ -1576,8 +1825,12 @@ _STAGE_OF = (
         "zeta", "zeta fit", "zeta transverse",
         "Coulomb matrix <zeta|V_q|zeta>", "V(q)", "bare Coulomb V(q)",
     )),
+    ("Quadrature & q->0 head", (
+        "minimax tau-quadrature", "minimax quadrature",
+        "DFT head & wings (q->0)",
+    )),
     ("Screening", (
-        "minimax quadrature", "chi0", "chi0(z) quadrature",
+        "chi0", "chi0(z) quadrature",
         "polarizability chi0(z)", "polarizability chi0(z) & W(q,z)",
         "polarizability chi0 (GN-PPM)", "polarizability chi0 (HL-PPM)",
         "static polarizability chi0(0)",
@@ -2445,6 +2698,11 @@ class GWProductionReport(ProductionReport):
                       and not any(str(p).startswith("spole.")
                                   for p in r.get("path", ())[:-1])]
         minimax = outer("gw_jax.minimax_quadrature")
+        head_dft = total(
+            lambda r: r["name"] in ("gw.head_dft", "gw_jax.head_dft")
+            and "spole.screening_finalize" not in tuple(r.get("path", ()))[:-1]
+            and "gw.head_dft" not in tuple(r.get("path", ()))[:-1]
+            and "gw_jax.head_dft" not in tuple(r.get("path", ()))[:-1])
         w_persist = outer("gw_jax.persist_w0", "gw_jax.persist_ladder_w0", "gw_jax.static_head")
         inside = lambda band: _Band(sum(
             float(r["inclusive"]) for r in rows
@@ -2492,7 +2750,7 @@ class GWProductionReport(ProductionReport):
             screening_details.append(("spole rank synchronization",
                 total(lambda r: r in spole_rows and r["name"].startswith("spole.rank_wait."))))
             screening_support = (screening_total - chi0 - w_screen
-                                 - inside(minimax) - inside(w_persist)
+                                 - inside(minimax) - inside(head_dft) - inside(w_persist)
                                  - inside(sig_ppm_fit) - inside(sig_x)
                                  - inside(outer_prefixed("sigma.input_wait"))
                                  - sum(value for _, value in screening_details)).floor()
@@ -2523,7 +2781,8 @@ class GWProductionReport(ProductionReport):
                 ("V(q)", v_q),
                 ("restart load", restart_load),
                 ("ISDF setup + I/O", isdf_support),
-                ("minimax quadrature", minimax),
+                ("minimax tau-quadrature", minimax),
+                ("DFT head & wings (q->0)", head_dft),
                 ("chi0", chi0),
                 ("W", w_screen),
                 *screening_details,
@@ -2553,10 +2812,6 @@ class GWProductionReport(ProductionReport):
                 for r in rows
             )
             spole_chi0 = outer("spole.chi0")
-            head_dft = total(
-                lambda r: r["name"] == "gw.head_dft"
-                and "spole.screening_finalize" not in tuple(r.get("path", ()))[:-1]
-                and "gw.head_dft" not in tuple(r.get("path", ()))[:-1])
             bank_names = ("spole.bank", "spole.bank_setup", "spole.screening_setup")
             spole_bank = total(lambda r: r in spole_rows and r["name"] in bank_names)
             spole_head = total(lambda r: r in spole_rows and r["name"] == "spole.screening_finalize")
@@ -2569,9 +2824,10 @@ class GWProductionReport(ProductionReport):
             ladder_persist = outer("gw_jax.persist_ladder_w0")
             w0_persist_band = rpa_persist + ladder_persist
 
-            chi0_band = chi0 + minimax + spole_chi0
-            head_corr_band = spole_head + outer("gw_jax.static_head") + head_dft
-            dyson_band = (screening_total - chi0 - inside(minimax) - inside(spole_chi0)
+            chi0_band = chi0 + spole_chi0
+            head_corr_band = spole_head + outer("gw_jax.static_head")
+            dyson_band = (screening_total - chi0 - inside(minimax) - inside(head_dft)
+                          - inside(spole_chi0)
                           - inside(head_corr_band) - inside(w0_persist_band)
                           - inside(w_ladder) - inside(ladder_head) - inside(bgw_import)
                           - inside(sig_ppm_fit) - inside(sig_x)
@@ -2663,6 +2919,8 @@ class GWProductionReport(ProductionReport):
                 ("fit ISDF basis zeta_q,mu(G)", zeta),
                 ("fit transverse zeta_q,mu(G)", zeta_transverse),
                 ("Coulomb matrix <zeta|V_q|zeta>", v_q),
+                ("minimax tau-quadrature", minimax),
+                ("DFT head & wings (q->0)", head_dft),
                 ("import BerkeleyGW epsmat", bgw_import),
                 (chi0_label, chi0_band),
                 (dyson_label, dyson_band),

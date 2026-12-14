@@ -5441,16 +5441,21 @@ def open_zeta(path, **kwargs):
     return ZetaLoader(path, **kwargs)
 
 
-def read_dipole_metadata(path):
-    """Return small dipole provenance and coverage attributes."""
+def read_dipole_metadata(path, *, mesh=None):
+    """Return small dipole provenance and coverage attributes (rank-0 read when distributed)."""
     from .dipole import require_dipole_format
-    with open_h5_settled(path, "r") as f:
-        attrs = dict(f.attrs)
-        sh = tuple(int(s) for s in f["dipole_cart"].shape)
-        attrs["stored_band_rows"] = int(sh[-2])
-        attrs["stored_bands"] = int(sh[-1])
-    require_dipole_format(attrs, dipole_path=path)
-    return attrs
+
+    def _read():
+        with open_h5_settled(path, "r") as f:
+            attrs = dict(f.attrs)
+            sh = tuple(int(s) for s in f["dipole_cart"].shape)
+            attrs["stored_band_rows"] = int(sh[-2])
+            attrs["stored_bands"] = int(sh[-1])
+        require_dipole_format(attrs, dipole_path=path)
+        return attrs
+
+    return rank0_read_payload(
+        str(path), stage="restart.read_dipole_metadata", read=_read, mesh=mesh)
 
 
 def read_dipole_cv_block(path, *, nelec: int, mesh: Mesh, wfn_path):
@@ -5540,7 +5545,8 @@ def _parent_window_tile_reorder(mesh: Mesh):
 def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
                               nk_full, mesh: Mesh, carrier: int | None = None,
                               row_carrier: int | None = None,
-                              require_square: bool = False):
+                              require_square: bool = False,
+                              _dipole_shape: tuple[int, int, int, int] | None = None):
     """Parent-indexed Cartesian velocity blocks ``(parent, cart, band, band)`` or 2D-sharded tiles.
 
     Read through SlabIO: one collective read of the parent rows.
@@ -5562,19 +5568,27 @@ def read_dipole_parent_window(path, parent_rows, band_start, band_stop, *,
     from .dipole import DIPOLE_DATASET, require_dipole_format
     from .slab_io import SlabIO
 
-    def _read_parent_window_meta():
-        with open_h5_settled(path, "r") as f:
-            require_dipole_format(f.attrs, dipole_path=path)
-            sh = tuple(int(s) for s in f[DIPOLE_DATASET].shape)
-            if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
-                raise ValueError(
-                    f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
-                    f"1 <= nb_rows <= nb, got {sh}")
-            return int(sh[1]), int(sh[2]), int(sh[3])
+    if _dipole_shape is not None:
+        sh = tuple(int(s) for s in _dipole_shape)
+        if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
+            raise ValueError(
+                f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
+                f"1 <= nb_rows <= nb, got {sh}")
+        nk_file, nb_rows_file, nb_file = int(sh[1]), int(sh[2]), int(sh[3])
+    else:
+        def _read_parent_window_meta():
+            with open_h5_settled(path, "r") as f:
+                require_dipole_format(f.attrs, dipole_path=path)
+                sh = tuple(int(s) for s in f[DIPOLE_DATASET].shape)
+                if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
+                    raise ValueError(
+                        f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
+                        f"1 <= nb_rows <= nb, got {sh}")
+                return int(sh[1]), int(sh[2]), int(sh[3])
 
-    nk_file, nb_rows_file, nb_file = rank0_read_payload(
-        str(path), stage="restart.read_dipole_parent_window/meta",
-        read=_read_parent_window_meta, mesh=mesh)
+        nk_file, nb_rows_file, nb_file = rank0_read_payload(
+            str(path), stage="restart.read_dipole_parent_window/meta",
+            read=_read_parent_window_meta, mesh=mesh)
     if nk_file != int(nk_full):
         raise ValueError(
             "dipole_cart must retain its full-BZ file indexing; "
@@ -6513,6 +6527,8 @@ def check_dipole_provenance(
     wfn_fingerprint_binding=None,
     print_fn=print,
     hubbard=None,
+    mesh=None,
+    meta_out: dict | None = None,
 ) -> bool:
     """Does ``path`` match the WFN, window, and requested operator convention?
 
@@ -6522,6 +6538,11 @@ def check_dipole_provenance(
     turns it into a refusal and a permissive one still prints loudly.
     A MISSING stamp is reported as such and returns False — an
     unstamped file predates this guard and cannot be vouched for.
+
+    When distributed, reads HDF5 metadata ONCE on rank 0 via
+    :func:`rank0_read_payload` and broadcasts to all ranks.  If ``meta_out``
+    is provided, stores ``dipole_shape``, ``stored_band_rows`` and
+    ``stored_bands`` so callers avoid a second metadata open.
     """
     from psp.get_dipole_mtxels import (
         WFN_FINGERPRINT_SCHEME,
@@ -6530,26 +6551,40 @@ def check_dipole_provenance(
         _prov_show,
         wfn_fingerprint,
     )
-    from .dipole import prov_ne as _prov_ne
+    from .dipole import DIPOLE_DATASET, prov_ne as _prov_ne, require_dipole_format
     from common import sanity
     from common.parallel_transport import fingerprint_from_binding
 
-    from .dipole import require_dipole_format
-    try:
-        with open_h5_settled(str(path), "r", settle_s=GUARD_SETTLE_S) as h5:
-            require_dipole_format(h5.attrs, dipole_path=path)
-            attrs = {k: h5.attrs[k] for k in _PROV_ATTRS if k in h5.attrs}
-            ncond_mismatch = (
-                "prov_ncond" not in attrs
-                or _prov_ne(attrs["prov_ncond"], int(ncond)))
-            q0_ncond_ok, q0_ncond_detail = (False, "prov_ncond is absent")
-            if ncond_mismatch and "prov_ncond" in attrs:
-                q0_ncond_ok, q0_ncond_detail = _q0_ncond_coverage(
-                    h5, wfn=wfn, ncond=ncond, nband=nband)
-    except OSError as exc:
+    def _read_dipole_prov():
+        try:
+            with open_h5_settled(str(path), "r", settle_s=GUARD_SETTLE_S) as h5:
+                require_dipole_format(h5.attrs, dipole_path=path)
+                attrs_l = {k: h5.attrs[k] for k in _PROV_ATTRS if k in h5.attrs}
+                ncond_mis = (
+                    "prov_ncond" not in attrs_l
+                    or _prov_ne(attrs_l["prov_ncond"], int(ncond)))
+                q0_ok, q0_detail = (False, "prov_ncond is absent")
+                if ncond_mis and "prov_ncond" in attrs_l:
+                    q0_ok, q0_detail = _q0_ncond_coverage(
+                        h5, wfn=wfn, ncond=ncond, nband=nband)
+                dip_sh = (tuple(int(s) for s in h5[DIPOLE_DATASET].shape)
+                          if DIPOLE_DATASET in h5 else None)
+                return ("ok", attrs_l, bool(ncond_mis), bool(q0_ok), str(q0_detail), dip_sh)
+        except OSError as exc:
+            return ("oserror", type(exc).__name__, str(exc))
+
+    payload = rank0_read_payload(
+        str(path), stage="restart.check_dipole_provenance",
+        read=_read_dipole_prov, mesh=mesh)
+    if payload[0] == "oserror":
         print_fn(f"  [dipole provenance] cannot open {path} "
-                 f"({type(exc).__name__}: {exc})")
+                 f"({payload[1]}: {payload[2]})")
         return False
+    _, attrs, ncond_mismatch, q0_ncond_ok, q0_ncond_detail, dipole_shape = payload
+    if meta_out is not None and dipole_shape is not None and len(dipole_shape) == 4:
+        meta_out["dipole_shape"] = dipole_shape
+        meta_out["stored_band_rows"] = int(dipole_shape[2])
+        meta_out["stored_bands"] = int(dipole_shape[3])
 
     if "prov_wfn_sha256" not in attrs:
         print_fn(f"  [dipole provenance] {path} carries no provenance stamp "

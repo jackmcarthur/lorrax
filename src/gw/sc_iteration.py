@@ -4039,6 +4039,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 inputs.wfns_dft, np.asarray(head_omegas, dtype=np.complex128),
                 input_dir=inputs.input_dir, mesh=inputs.mesh_xy, wfn=inputs.wfn,
                 meta=inputs.meta, config=inputs.config,
+                wfn_fingerprint_binding=inputs.wfn_fingerprint_binding,
                 occupation_state=dft_head_state,
                 frozen_parts=(None if seed_cache is None else
                               seed_cache.setdefault("dft_head_frozen_parts", {})))
@@ -6901,7 +6902,7 @@ def run_sc_driver(
         fixed_dft_head_response = build_dft_head_response(
             wfns, np.asarray(fixed_head_omegas, dtype=np.complex128),
             input_dir=input_dir, mesh=mesh_xy, wfn=wfn, meta=meta,
-            config=config)
+            config=config, wfn_fingerprint_binding=wfn_fingerprint_binding)
         log.debug(
             "  SC head: cached fixed DFT direct response and wings for "
             f"{len(fixed_head_omegas)} frequency sample(s); each map folds "

@@ -8,22 +8,50 @@ import math
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy import linalg
-from scipy.special import ellipk, ellipkm1
+
+
+def _agm(a: float, b: float) -> float:
+    """Arithmetic-geometric mean to float64 precision (pure Python/NumPy, zero SciPy)."""
+    for _ in range(32):
+        an = 0.5 * (a + b)
+        bn = math.sqrt(a * b)
+        if abs(an - bn) <= 1.0e-16 * an:
+            return an
+        a, b = an, bn
+    return 0.5 * (a + b)
+
+
+def _solve_lower_tri_lyapunov(a_mat: np.ndarray) -> np.ndarray:
+    """Solve ``A M + M A^T = -I`` for strictly negative-diagonal lower-triangular ``A``."""
+    n = int(a_mat.shape[0])
+    m = np.zeros((n, n), dtype=np.float64)
+    for i in range(n):
+        for j in range(i + 1):
+            rhs = -1.0 if i == j else 0.0
+            if i > 0:
+                rhs -= float(a_mat[i, :i] @ m[:i, j])
+            if j > 0:
+                rhs -= float(m[i, :j] @ a_mat[j, :j])
+            val = rhs / float(a_mat[i, i] + a_mat[j, j])
+            m[i, j] = val
+            m[j, i] = val
+    return m
 
 
 def _elliptic_rates(n: int, a: float, b: float) -> NDArray:
     """b*dn((2j+1)K/(2n), k), k' = a/b; positive-nome evaluation.
 
     A product representation avoids forming 1-(a/b)**2 when a/b is small.
-    SciPy's elliptic integrals use the parameter m, not the modulus k.
+    Uses Gauss's AGM identity ``K(m)/K(1-m) = AGM(1, sqrt(m))/AGM(1, sqrt(1-m))``
+    with zero SciPy dependency.
     """
     ratio = a/b
     if not 0 < ratio <= 1:
         raise ValueError('Require 0 < a <= b.')
     if ratio == 1:
         return np.full(n, a)
-    ell = np.pi*ellipk(ratio*ratio)/ellipkm1(ratio*ratio)
+    kp = math.sqrt((1.0 - ratio) * (1.0 + ratio))
+    ell = math.pi * _agm(1.0, ratio) / _agm(1.0, kp)
     u = np.cos(np.pi*(np.arange(n)+0.5)/n)
     logphi = np.full(n, 0.5*np.log(ratio))
     cutoff = 1e-19*(-np.expm1(-2*ell))
@@ -53,9 +81,8 @@ def place_times(lo: float, hi: float, max_abs_real_z: float, degree: int) -> NDA
     rates = _elliptic_rates(n, a/scale, b/scale)
     bb = np.sqrt(2*rates)
     generator = -np.diag(rates)-np.triu(np.outer(bb, bb), 1)
-    moment = linalg.solve_continuous_lyapunov(generator.T, -np.eye(n))
-    moment = (moment+moment.T)/2
-    t = linalg.eigvalsh(moment)/scale
+    moment = _solve_lower_tri_lyapunov(generator.T)
+    t = np.linalg.eigvalsh(moment)/scale
     if not np.all(np.isfinite(t)) or np.any(t <= 0):
         raise ArithmeticError('Loss of positivity in the time Ritz spectrum.')
     return t
@@ -85,8 +112,7 @@ def _project(t, lo, hi, z, ordered):
         if np.any(scale == 0):
             raise ArithmeticError('Numerically null response time column')
         rhs = np.c_[target.real/magnitude, target.imag/magnitude]
-        c, _, _, sv = linalg.lstsq(matrix/scale, rhs, cond=1e-15,
-                                   lapack_driver='gelsd', check_finite=False)
+        c, _, _, sv = np.linalg.lstsq(matrix/scale, rhs, rcond=1e-15)
         coefficients[:, k] = (c[:, 0]+1j*c[:, 1])/scale
         condition = max(condition, float(sv[0]/sv[-1]))
     return coefficients, condition

@@ -38,9 +38,19 @@ import math
 
 import numpy as np
 
-from scipy.linalg import solve_triangular
-
 __all__ = ["noncrossing_levelled", "certify_noncrossing"]
+
+
+def _solve_upper_triangular(r_mat: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """Solve upper-triangular ``r_mat @ x = rhs`` in pure NumPy (zero SciPy import)."""
+    n = int(rhs.shape[0])
+    x = np.empty(n, dtype=np.float64)
+    for i in range(n - 1, -1, -1):
+        diag = float(r_mat[i, i])
+        if not math.isfinite(diag) or diag == 0.0:
+            raise np.linalg.LinAlgError("singular upper-triangular factor")
+        x[i] = (float(rhs[i]) - float(r_mat[i, i + 1:] @ x[i + 1:])) / diag
+    return x
 
 _ROUNDOFF = 1.0e-13          # |upper - lower| below this is double-precision noise (O(1) terms)
 _LAW_A, _LAW_B = 3.5456, 0.6845
@@ -155,7 +165,7 @@ def _level(xr, signs, s, R, rtol, mu=1e-6, maxit=40):
         cs = np.sqrt(np.einsum("ij,ij->j", B, B))
         Q, Rr = np.linalg.qr(B / cs)
         try:
-            c = solve_triangular(Rr, Q.T @ f, lower=False, check_finite=False)
+            c = _solve_upper_triangular(Rr, Q.T @ f)
         except np.linalg.LinAlgError:
             c = np.linalg.lstsq(Rr, Q.T @ f, rcond=None)[0]
         p = c / cs

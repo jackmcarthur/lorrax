@@ -10,6 +10,7 @@ LAPACK; two rules are compared by node count and error, not byte for byte.
 
 from __future__ import annotations
 
+import logging
 import warnings
 from functools import lru_cache
 from typing import Any
@@ -17,6 +18,8 @@ from typing import Any
 import numpy as np
 
 from minimax.records import Quadrature, runtime_provenance
+
+_log = logging.getLogger(__name__)
 from minimax.refusals import (
     SamplingUnsupported,
     UncertifiedSolveRefused,
@@ -150,17 +153,23 @@ def _announce_solved(quad: Quadrature, sum_abs_w: float,
     verdict = ("met its target" if met else
                f"MISSED its target: the n_max={int(n_max)} rule's max_err "
                f"exceeds {quad.error_bound:.0e}")
-    warnings.warn(
+    msg = (
         f"minimax: SOLVED {quad.family}/{quad.target} "
         f"{quad.range_param}={quad.range_value:g} target "
         f"{quad.error_bound:.0e} n_max={int(n_max)} -> "
         f"{quad.node_count} nodes, max_err {quad.max_error:.4g}, "
         f"sum|w| {sum_abs_w:.4g}, kappa0 {kappa} | "
         f"{quad.provenance.one_line()}.  Solved here at run time; it "
-        f"{verdict}.  Node positions can differ in the last digits between "
-        f"hosts because the solve goes through this machine's LAPACK: "
-        f"compare two rules by their node count and error, not byte for "
-        f"byte.",
+        f"{verdict}."
+    )
+    if met:
+        _log.debug(msg)
+        return
+    warnings.warn(
+        msg + "  Node positions can differ in the last digits between "
+        "hosts because the solve goes through this machine's LAPACK: "
+        "compare two rules by their node count and error, not byte for "
+        "byte.",
         RuntimeWarning, stacklevel=3)
 
 

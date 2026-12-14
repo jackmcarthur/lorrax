@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 from dataclasses import dataclass
 
 import numpy as np
@@ -22,18 +23,12 @@ def backend_tag() -> str:
 
     numpy and scipy versions plus the machine: node positions can differ in
     the last digits between hosts because the solve goes through the host's
-    LAPACK.  scipy is imported lazily and tolerated absent: the numpy-only
-    solvers (``levelled``) never need it.
+    LAPACK.  Inspects ``sys.modules.get("scipy")`` without cold-importing
+    SciPy so NumPy-only solvers (``levelled``, ``laplace_ritz``) stay 100%
+    SciPy-free.
     """
-    try:
-        import scipy                                   # noqa: PLC0415
-        scipy_v = scipy.__version__
-    except Exception:                                  # pragma: no cover
-        # Genuinely broad, and it is not a demotion: this value is a
-        # provenance LABEL, so "scipy could not be interrogated" must produce
-        # a distinct, stable tag rather than an exception that would take
-        # down a solve that does not need scipy at all.
-        scipy_v = "absent"
+    _sp = sys.modules.get("scipy")
+    scipy_v = getattr(_sp, "__version__", "unloaded") if _sp is not None else "unloaded"
     return (f"cpu:numpy-{np.__version__}/scipy-{scipy_v}/"
             f"{os.uname().machine if hasattr(os, 'uname') else 'unknown'}")
 

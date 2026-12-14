@@ -36,6 +36,7 @@ import math
 import os
 import sys
 import threading
+import time
 
 import jax
 import jax.numpy as jnp
@@ -321,6 +322,7 @@ class LaplaceMinimaxQuadrature:
     alpha_odd: np.ndarray | None = None
     max_error_odd: float = float("nan")
     n_odd_extra: int = 0
+    kappa0: float | None = None
 
     @property
     def node_count(self) -> int:
@@ -2755,6 +2757,7 @@ def solve_laplace_minimax_interval(
         alpha=np.asarray(alpha, dtype=np.float64),
         max_error=float(err_abs),
         provenance=served.provenance.one_line(),
+        kappa0=None if served.kappa0 is None else float(served.kappa0),
     )
 
 
@@ -2860,6 +2863,7 @@ def solve_laplace_minimax_imag_interval(
         alpha_odd=alpha_odd,
         max_error_odd=err_odd,
         n_odd_extra=int(n_extra),
+        kappa0=None if served.kappa0 is None else float(served.kappa0),
     )
 
 
@@ -2970,6 +2974,7 @@ def build_imag_quadrature(quad, omega_p, minimax_config, *, print_fn=None,
     ordered-orientation χ₀ route (magnets) — see
     :func:`solve_laplace_minimax_imag_interval`.
     """
+    t0 = time.perf_counter()
     quad_imag = solve_laplace_minimax_imag_interval(
         quad.x_min, quad.x_max, float(omega_p),
         target_error=float(minimax_config.target_error),
@@ -2977,20 +2982,37 @@ def build_imag_quadrature(quad, omega_p, minimax_config, *, print_fn=None,
         print_fn=print_fn,
         with_odd_kernel=bool(with_odd_kernel),
     )
+    elapsed_s = time.perf_counter() - t0
     if print_fn is not None:
+        from .production_report import emit_minimax_summary
         R = quad_imag.x_max / quad_imag.x_min
         n_even = quad_imag.node_count - int(quad_imag.n_odd_extra)
-        log.info(
+        log.debug(
             f"  PPM imag-freq quadrature (ωp={float(omega_p):.4f} Ry): "
             f"R={R:.1f}, nodes={n_even}, err~{quad_imag.max_error:.1e}"
             f"  [{quad_imag.provenance or 'provenance unrecorded'}]")
         if quad_imag.alpha_odd is not None:
-            log.info(
+            log.debug(
                 "  PPM imag-freq ODD kernel ωp/(x²+ωp²) (ordered "
                 f"orientations, TR-odd channel): +{quad_imag.n_odd_extra} "
                 f"nodes -> {quad_imag.node_count} total, "
                 f"err~{quad_imag.max_error_odd:.1e} (gate "
                 f"{max(float(minimax_config.target_error), float(quad_imag.max_error)):.1e})")
+        emit_minimax_summary(
+            {
+                "kind": "imag",
+                "omega_ry": float(omega_p),
+                "x_min": float(quad_imag.x_min),
+                "x_max": float(quad_imag.x_max),
+                "nodes": int(quad_imag.node_count),
+                "error": float(quad_imag.max_error),
+                "target": float(minimax_config.target_error),
+                "source": "minimax",
+                "kappa0": quad_imag.kappa0,
+                "odd_error": (None if quad_imag.alpha_odd is None else float(quad_imag.max_error_odd)),
+            },
+            elapsed_s=elapsed_s,
+        )
     return quad_imag
 
 
@@ -3012,18 +3034,36 @@ def build_imag_probe_response_rule(quad, omega_p, minimax_config, *,
     returned ``max_error`` / ``max_error_odd`` are absolute, measured on a
     dense log grid of the window, for the incumbent log line and gates.
     """
+    t0 = time.perf_counter()
     out = _imag_probe_response_rule(
         float(quad.x_min), float(quad.x_max), float(omega_p),
         float(minimax_config.target_error), bool(with_odd_kernel))
+    elapsed_s = time.perf_counter() - t0
     if print_fn is not None:
-        log.info(
+        from .production_report import emit_minimax_summary
+        log.debug(
             f"  PPM imag-freq quadrature (ωp={float(omega_p):.4f} Ry): "
             f"R={out.x_max / out.x_min:.1f}, "
             f"nodes={out.node_count}, err~{out.max_error:.1e}  [{out.provenance}]")
         if out.alpha_odd is not None:
-            log.info(
+            log.debug(
                 "  PPM imag-freq ODD kernel ωp/(x²+ωp²) (ordered orientations, TR-odd "
                 f"channel): same {out.node_count} times, err~{out.max_error_odd:.1e}")
+        emit_minimax_summary(
+            {
+                "kind": "imag",
+                "omega_ry": float(omega_p),
+                "x_min": float(out.x_min),
+                "x_max": float(out.x_max),
+                "nodes": int(out.node_count),
+                "error": float(out.max_error),
+                "target": float(minimax_config.target_error),
+                "source": "analytic",
+                "kappa0": out.kappa0,
+                "odd_error": (None if out.alpha_odd is None else float(out.max_error_odd)),
+            },
+            elapsed_s=elapsed_s,
+        )
     return out
 
 

@@ -1632,24 +1632,19 @@ class HeadResolver:
 
 
 def format_head_sample_diagnostics(head: HeadSample, *, include_screened: bool = True) -> str:
-    """Return a compact diagnostic summary for one resolved head sample."""
-
-    lines = [
-        "",
-        "-" * 72,
-        "  FINITE-SIZE CORRECTIONS",
-        "-" * 72,
-        f"  Head source: {head.source}",
-        f"  v(q→0)  = {head.vc0.real:12.3f} a.u.  (bare Coulomb head)",
-    ]
-    if include_screened:
-        if abs(head.omega) > 1.0e-14:
-            lines.append(f"  Head frequency ω = {head.omega} Ry")
-        lines.append(f"  W(q→0)  = {head.wcoul0.real:12.3f} a.u.  (screened Coulomb head)")
-        lines.append(
-            f"  ΔW      = {(head.wcoul0.real - head.vc0.real):12.3f} a.u.  (screening correction)"
-        )
-    return "\n".join(lines)
+    """Return a crisp <= 92-col diagnostic summary for one resolved head sample."""
+    src = str(head.source)
+    if not include_screened:
+        line = f"[head_sample] {src}: v0={head.vc0.real:.3f} a.u. (bare)"
+        return line if len(line) <= 92 else f"[head_sample] v0={head.vc0.real:.3f} a.u. (bare)"
+    dw = head.wcoul0.real - head.vc0.real
+    w_tag = f" w={head.omega:.3g}Ry" if abs(head.omega) > 1.0e-14 else ""
+    line = (f"[head_sample] {src}{w_tag}: "
+            f"v0={head.vc0.real:.3f} | W0={head.wcoul0.real:.3f} | dW={dw:.3f} a.u.")
+    if len(line) > 92:
+        line = (f"[head_sample]{w_tag}: "
+                f"v0={head.vc0.real:.3f} | W0={head.wcoul0.real:.3f} | dW={dw:.3f} a.u.")
+    return line[:92]
 
 
 # ---------------------------------------------------------------------------
@@ -1949,27 +1944,16 @@ def refuse_split_multiplet_head_occupations(energies_ry, occupations, *, where: 
 
 
 def format_static_head_diagnostics(head: StaticHeadTerms) -> str:
-    """Return a concise summary of the exact static COHSEX head terms."""
-
+    """Return a crisp <= 92-col summary of the exact static COHSEX head terms."""
     x_occ = _representative_entry(head.sigma_x_diag)
     sx_occ = _representative_entry(head.sigma_sx_diag)
-    sxmx_occ = _representative_entry(head.sigma_sx_minus_x_diag)
     coh_all = _representative_entry(head.sigma_coh_diag)
-    lines = [
-        "",
-        "-" * 72,
-        "  STATIC HEAD TERMS (exact COHSEX / BGW-style)",
-        "-" * 72,
-        f"  Head source: {head.source}",
-        f"  v_h(q→0)           = {head.vc0.real:12.6f} a.u.",
-        f"  W_h(q→0, ω=0)      = {head.wcoul0.real:12.6f} a.u.",
-        f"  W_h^c              = {head.wc_head_0.real:12.6f} a.u.",
-        f"  Σ^X head (occ)     = {x_occ.real:12.6e} Ry",
-        f"  Σ^SX head (occ)    = {sx_occ.real:12.6e} Ry",
-        f"  Σ^(SX-X) head(occ) = {sxmx_occ.real:12.6e} Ry",
-        f"  Σ^COH head (all)   = {coh_all.real:12.6e} Ry",
-    ]
-    return "\n".join(lines)
+    line = (
+        f"[head_static] v0={head.vc0.real:.3f} W0={head.wcoul0.real:.3f} "
+        f"Wc={head.wc_head_0.real:.3f} a.u. | "
+        f"X={x_occ.real:.2e} SX={sx_occ.real:.2e} COH={coh_all.real:.2e} Ry"
+    )
+    return line[:92]
 
 
 @functools.partial(jax.jit, static_argnames=('nk_tot', 'nb'))
