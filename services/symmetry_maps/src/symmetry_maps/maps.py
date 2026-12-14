@@ -773,7 +773,8 @@ def _permute_isdf_operator_axes_local(
             local_right = jax.lax.dynamic_slice_in_dim(
                 right_local_source_map, right_start, n_right_local,
                 axis=1)
-            source = local_left[:, :, None] * n_right_local + local_right[:, None, :]
+            source = (local_left.astype(jnp.int64)[:, :, None] * n_right_local
+                      + local_right.astype(jnp.int64)[:, None, :])
             rows = int(operator_local.shape[0])
             return jnp.take_along_axis(
                 operator_local.reshape(rows, -1), source.reshape(rows, -1),
@@ -1617,8 +1618,10 @@ def unfold_spin_centroid_operator(
     right_perm_ms = (right_perm[:, :, None] * ns + spin_slot).reshape(
         right_perm.shape[0], n_right * ns)
     right_wraps_ms = np.repeat(right_wraps, ns, axis=1)
-    right_local_perm = (right_perm_ms % ((n_right * ns) // int(mesh_xy.shape['y']))
-                        if axis_local else None)
+    right_local_perm = (
+        np.where(right_perm_ms < 0, -1,
+                 right_perm_ms % ((n_right * ns) // int(mesh_xy.shape['y'])))
+        if axis_local else None)
     pair = None
     if operator_transpose is not None:
         if operator_transpose.shape != operator_ibz.shape:
@@ -1636,7 +1639,7 @@ def unfold_spin_centroid_operator(
         trs_rule="pair_transpose",
         trs_pair_q_ibz=pair,
         left_logical_extent=logical_mu * ns,
-        right_logical_extent=n_right * ns,
+        right_logical_extent=(logical_mu * ns if right_sym_perm is None else n_right * ns),
         axis_local_sym_perm=local_perm,
         right_sym_perm=None if right_sym_perm is None else right_perm_ms,
         right_L_table=None if right_L_table is None else right_wraps_ms,
@@ -3736,19 +3739,19 @@ def _star_stats(A_full, members, refs, conj):
            A_full.dtype, repr(out_sh))
 
     def _build():
-        mem_j = jnp.asarray(members)
-        ref_j = jnp.asarray(refs)
-        conj_j = jnp.asarray(
-            np.asarray(conj).reshape((-1,) + (1,) * (ndim - 1)))
+        conj_shaped = np.asarray(conj).reshape((-1,) + (1,) * (ndim - 1))
 
         def _f(x):
+            # Host constants materialize inside the trace (see _take_rows) so
+            # multi-process NamedSharding arrays never mix with closed-over
+            # single-device constants.
             scale = jnp.max(jnp.abs(x))
             if n_mem == 0:
                 return jnp.stack([jnp.zeros_like(scale), scale])
-            gathered = x[ref_j]
+            gathered = x[jnp.asarray(refs)]
             ref_v = apply_band_matrix_symmetry(
-                gathered, antiunitary=conj_j)
-            return jnp.stack([jnp.max(jnp.abs(x[mem_j] - ref_v)), scale])
+                gathered, antiunitary=jnp.asarray(conj_shaped))
+            return jnp.stack([jnp.max(jnp.abs(x[jnp.asarray(members)] - ref_v)), scale])
         return _jit_with(_f, out_sh)
 
     vals = np.asarray(_cached_star_jit(key, _build)(A_full))

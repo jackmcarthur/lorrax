@@ -733,17 +733,21 @@ def locate_library(
 
     selected: dict[str, Path] = {}
     pinned_platforms: set[str] = set()
+    missing_pins: dict[str, tuple[str, str, Mapping[str, object]]] = {}
     for name, spec in specs.items():
         pin_name = str(spec["env"])
         pinned = env.get(pin_name)
         if pinned:
-            pinned_platforms.add(name)
             pin = Path(pinned)
             if not pin.is_file():
-                raise unusable_cls(
-                    f"{pin_name} is set to {pinned!r}, which is not a file.  "
-                    f"Refusing to fall back to another {spec['so_name']}: an "
-                    "explicit pin that cannot be honored is a refusal, not a hint.")
+                if name == platform:
+                    raise unusable_cls(
+                        f"{pin_name} is set to {pinned!r}, which is not a file.  "
+                        f"Refusing to fall back to another {spec['so_name']}: an "
+                        "explicit pin that cannot be honored is a refusal, not a hint.")
+                missing_pins[name] = (pin_name, pinned, spec)
+                continue
+            pinned_platforms.add(name)
             selected[name] = pin.resolve()
             continue
         for candidate in candidates.get(name, ()):
@@ -775,6 +779,13 @@ def locate_library(
         raise unusable_cls(
             f"sealed bundle {att.manifest_path} binds the {sorted(bundle_legs)} "
             f"legs, not {platform}; select a bundle built for this platform")
+    for name in sorted(bundle_legs):
+        if name in missing_pins:
+            pin_name, pinned, spec = missing_pins[name]
+            raise unusable_cls(
+                f"{pin_name} is set to {pinned!r}, which is not a file.  "
+                f"Refusing to fall back to another {spec['so_name']}: an "
+                "explicit pin that cannot be honored is a refusal, not a hint.")
     pinned_in_pair = pinned_platforms & bundle_legs
     if pinned_in_pair and pinned_in_pair != bundle_legs:
         raise unusable_cls(
@@ -966,26 +977,28 @@ def _elf_dynamic(path: Path) -> dict[int, list[str]]:
     """DT_NEEDED / DT_SONAME / DT_RPATH / DT_RUNPATH strings of an ELF64
     little-endian shared object; empty for anything else."""
     tags: dict[int, list[str]] = {}
-    with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0,
-                                           access=mmap.ACCESS_READ) as m:
-        if m[:4] != b"\x7fELF" or m[4] != 2 or m[5] != 1:
+    with open(path, "rb") as fh:
+        if os.fstat(fh.fileno()).st_size < 64:
             return tags
-        shoff, = struct.unpack_from("<Q", m, 0x28)
-        shentsize, shnum = struct.unpack_from("<HH", m, 0x3A)
-        sections = [struct.unpack_from("<4xI16xQQI", m, shoff + i * shentsize)
-                    for i in range(shnum)]          # (type, offset, size, link)
-        for sh_type, offset, size, link in sections:
-            if sh_type != 6:                        # SHT_DYNAMIC
-                continue
-            strtab = sections[link][1]
-            for j in range(size // 16):
-                tag, val = struct.unpack_from("<qQ", m, offset + 16 * j)
-                if tag == 0:
-                    break
-                if tag in (_DT_NEEDED, _DT_SONAME, _DT_RPATH, _DT_RUNPATH):
-                    end = m.find(b"\0", strtab + val)
-                    tags.setdefault(tag, []).append(
-                        m[strtab + val:end].decode("utf-8", "replace"))
+        with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            if m[:4] != b"\x7fELF" or m[4] != 2 or m[5] != 1:
+                return tags
+            shoff, = struct.unpack_from("<Q", m, 0x28)
+            shentsize, shnum = struct.unpack_from("<HH", m, 0x3A)
+            sections = [struct.unpack_from("<4xI16xQQI", m, shoff + i * shentsize)
+                        for i in range(shnum)]          # (type, offset, size, link)
+            for sh_type, offset, size, link in sections:
+                if sh_type != 6:                        # SHT_DYNAMIC
+                    continue
+                strtab = sections[link][1]
+                for j in range(size // 16):
+                    tag, val = struct.unpack_from("<qQ", m, offset + 16 * j)
+                    if tag == 0:
+                        break
+                    if tag in (_DT_NEEDED, _DT_SONAME, _DT_RPATH, _DT_RUNPATH):
+                        end = m.find(b"\0", strtab + val)
+                        tags.setdefault(tag, []).append(
+                            m[strtab + val:end].decode("utf-8", "replace"))
     return tags
 
 
@@ -1568,6 +1581,7 @@ class _Enforced:
     expected_abi: int | None = None
     strict_unstamped: bool = False
     watched_sigs: tuple[tuple[Path, tuple], ...] | None = None
+    reverified: bool = False
 
 
 _ENFORCED: dict[Path, _Enforced] = {}          # resolved leg -> enforcement
@@ -1682,14 +1696,23 @@ def native_closure_identity(platform: str | None = None) -> str:
     :class:`ClosureNotEnforced` when the leg has not been opened.
     """
     with _STATE_LOCK:
-        if not _REVERIFIED[0] and _ENFORCED:
+        if _ENFORCED and (not _REVERIFIED[0]
+                          or any(not e.reverified for e in _ENFORCED.values())):
             mapped = _mapped_sonames()
             verified = check_closure_mapping(_enforced_records(), mapped)
             _REVERIFIED[0] = True
             for enf in _ENFORCED.values():
+                enf.reverified = True
+                mine = {e.family for e in enf.record.entries}
+                prior_verified = dict(enf.verified or {})
                 late = {e.family: e for e in enf.record.entries
                         if e.role == "attest" and e.family in verified
-                        and e.family not in (enf.verified or {})}
+                        and e.family not in prior_verified}
+                updated = {**prior_verified,
+                           **{f: v for f, v in verified.items() if f in mine}}
+                if updated != prior_verified:
+                    enf.verified = updated
+                    enf.identity = _record_identity(enf.record, updated)
                 if late:
                     print(f"[lorrax native] closure {enf.record.platform} re-verified: "
                           + " ".join(_identity_item(e, verified[f]) for f, e in sorted(late.items())),

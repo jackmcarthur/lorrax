@@ -292,6 +292,9 @@ def _weights(box, times, eps, relative):
     from scipy import linalg
     if relative:
         a, b, c, top = (float(v) for v in box)
+        if not (a > 0.0 or b < 0.0):
+            raise ValueError(
+                f"relative weights require a sign-definite box (re_lo > 0 or re_hi < 0); got {box!r}")
         count = max(80, 8 * times.size)
         sign, near, far = (1.0, a, b) if a > 0.0 else (-1.0, -b, -a)
         x = sign * np.geomspace(near, far, count)
@@ -381,9 +384,17 @@ def analytic_box_rule(box, eps, *, mass_cap=83.0, relative=None):
     if not (np.isfinite([re_lo, re_hi, im_lo, im_hi]).all() and re_lo <= re_hi
             and 0.0 < im_lo <= im_hi):
         raise ValueError(f"invalid support box {box!r}")
+    eps = float(eps)
+    if not (math.isfinite(eps) and 0.0 < eps < 1.0):
+        raise ValueError(f"analytic_box_rule: eps must satisfy 0 < eps < 1; got {eps!r}")
     box = (re_lo, re_hi, im_lo, im_hi)
+    sign_definite = re_lo > 0.0 or re_hi < 0.0
     if relative is None:
-        relative = re_lo > 0.0 or re_hi < 0.0
+        relative = sign_definite
+    elif relative and not sign_definite:
+        raise ValueError(
+            f"analytic_box_rule: relative=True requires a sign-definite box "
+            f"(re_lo > 0 or re_hi < 0); got {box!r}")
     if relative:
         families = [(lambda r: _sector_rule(box, eps, r, True), _SECTOR_RUNGS)]
     else:

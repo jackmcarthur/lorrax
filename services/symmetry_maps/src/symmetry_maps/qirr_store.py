@@ -483,6 +483,19 @@ def _open_settled(target, mode):
             nap = min(2 * nap, 0.2)
 
 
+_COMMIT_STATE = "lorrax_io_committed"
+
+
+def _assert_committed(grp) -> None:
+    """Refuse a readable HDF5 file left inside an uncommitted collective write."""
+    root = getattr(grp, "file", grp)
+    if _COMMIT_STATE in root and int(root[_COMMIT_STATE][0]) != 1:
+        raise ValueError(
+            f"GATE io_global_commit: path={getattr(root, 'filename', '<h5>')}; "
+            "stage=qirr_store read; artifact is not globally committed. "
+            "Do not reuse this incomplete artifact; rebuild in a new run directory.")
+
+
 class QirrDest:
     """Context manager over "an h5 group, or a path to open one"."""
 
@@ -494,12 +507,21 @@ class QirrDest:
     def __enter__(self):
         h5py = _require_h5py()
         if isinstance(self._target, (h5py.File, h5py.Group)):
+            if self._mode == "r":
+                _assert_committed(self._target)
             return self._target
         if not isinstance(self._target, (str, bytes, os.PathLike)):
             raise TypeError(
                 f"qirr_store: expected an h5py File/Group or a path, got "
                 f"{type(self._target).__name__}")
         self._owned = _open_settled(self._target, self._mode)
+        if self._mode == "r":
+            try:
+                _assert_committed(self._owned)
+            except BaseException:
+                self._owned.close()
+                self._owned = None
+                raise
         return self._owned
 
     def __exit__(self, *exc):
@@ -1170,30 +1192,70 @@ def read_tensor(
 
         if metadata_only:
             return None, header
-        raw = ds[()]
 
-    if not unfold or shape_says == "full":
-        return raw, header
-
-    if n_mu_padded is not None and int(n_mu_padded) != int(can.n_mu):
-        pad = int(n_mu_padded) - int(can.n_mu)
+        target_mu = int(can.n_mu) if n_mu_padded is None else int(n_mu_padded)
+        pad = target_mu - int(can.n_mu)
         if pad < 0:
             raise ValueError(
                 f"qirr_store: {name!r} stores {can.n_mu} logical centroids "
                 f"and the caller asked to pad DOWN to {n_mu_padded}.  The "
                 f"pad only ever grows the extent; a smaller request means "
                 f"the caller and the file disagree about the centroid set.")
-        raw = np.pad(np.asarray(raw), ((0, 0), (0, pad), (0, pad)))
-        can = can.padded(int(n_mu_padded))
 
-    if mesh_xy is None:
-        raise ValueError(
-            f"qirr_store: {name!r} is stored on the q wedge "
-            f"({n_q_on_disk} of {can.n_q_full} q) and unfolding it needs a "
-            f"mesh; pass mesh_xy= or unfold=False to take the wedge.")
-    import jax.numpy as jnp
+        need_unfold = bool(unfold and shape_says != "full")
+        if need_unfold and mesh_xy is None:
+            raise ValueError(
+                f"qirr_store: {name!r} is stored on the q wedge "
+                f"({n_q_on_disk} of {can.n_q_full} q) and unfolding it needs a "
+                f"mesh; pass mesh_xy= or unfold=False to take the wedge.")
+
+        use_sharded = False
+        if mesh_xy is not None:
+            px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+            if need_unfold:
+                if target_mu % px or target_mu % py:
+                    raise ValueError(
+                        f"qirr_store: {name!r} μ extent {target_mu} is not "
+                        f"divisible by mesh ({px}, {py}); pass n_mu_padded=.")
+                use_sharded = True
+            elif target_mu % px == 0 and target_mu % py == 0:
+                use_sharded = True
+
+        if use_sharded:
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            from lxkit import device_put_process_tiles
+
+            sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+            global_shape = (n_q_on_disk, target_mu, target_mu)
+            n_mu_disk = int(can.n_mu)
+
+            def _read_tile(idx):
+                sl_q, sl_x, sl_y = idx
+                q0, q1, _ = sl_q.indices(n_q_on_disk)
+                x0, x1, _ = sl_x.indices(target_mu)
+                y0, y1, _ = sl_y.indices(target_mu)
+                x_end = min(x1, n_mu_disk)
+                y_end = min(y1, n_mu_disk)
+                if x1 <= n_mu_disk and y1 <= n_mu_disk:
+                    return np.asarray(ds[q0:q1, x0:x1, y0:y1])
+                buf = np.zeros((q1 - q0, x1 - x0, y1 - y0), dtype=ds.dtype)
+                if x0 < x_end and y0 < y_end:
+                    buf[:, :x_end - x0, :y_end - y0] = ds[q0:q1, x0:x_end, y0:y_end]
+                return buf
+
+            staged = device_put_process_tiles(global_shape, sh, _read_tile)
+            if not need_unfold:
+                return staged, header
+        else:
+            raw = ds[()]
+            if pad > 0:
+                raw = np.pad(np.asarray(raw), ((0, 0), (0, pad), (0, pad)))
+            return raw, header
+
+    if pad > 0:
+        can = can.padded(target_mu)
     full = unfold_isdf_operator(
-        jnp.asarray(raw),
+        staged,
         irr_idx=can.irr_idx_q,
         sym_idx=can.sym_idx_q,
         sym_perm=can.sym_perm,

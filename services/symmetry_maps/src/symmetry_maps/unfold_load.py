@@ -114,8 +114,12 @@ def unfold_load_tables(*, irr_idx, sym_idx, sym_perm, L_table, k_irr_frac, spin_
         perm_r, wraps_r = _merged(np.asarray(right_sym_perm, np.int32), np.asarray(right_L_table), ns_r)
     n_left, n_right = int(perm_l.shape[1]), int(perm_r.shape[1])
     logical_l = n_left if logical_centroid_extent is None else int(logical_centroid_extent) * ns
-    logical_r = (n_right if right_logical_centroid_extent is None
-                 else int(right_logical_centroid_extent) * ns_r)
+    if right_logical_centroid_extent is not None:
+        logical_r = int(right_logical_centroid_extent) * ns_r
+    elif right_sym_perm is None and logical_centroid_extent is not None:
+        logical_r = int(logical_centroid_extent) * ns_r
+    else:
+        logical_r = n_right
 
     def local(perm, axis, logical):
         used = perm[sym]
@@ -243,7 +247,8 @@ def apply_unfold_load_tables_local(G, Gt, t: UnfoldLoadTables, spin_host, spin_r
         src = jnp.concatenate((G, Gt), axis=0)[t.row + n_par * t.trs]
     flat = jnp.take_along_axis(
         src.reshape(src.shape[0], -1),
-        (jnp.maximum(t.lsrc, 0)[:, :, None] * nl + jnp.maximum(t.rsrc, 0)[:, None, :]).reshape(
+        (jnp.maximum(t.lsrc, 0).astype(jnp.int64)[:, :, None] * nl
+         + jnp.maximum(t.rsrc, 0).astype(jnp.int64)[:, None, :]).reshape(
             src.shape[0], -1), axis=1).reshape(src.shape)
     V = t.mph[:, :, None] * flat * t.nph[:, None, :]
     if t.conj_trs:   # maps._apply_unfold_phase_and_trs_local's conj arm

@@ -203,6 +203,7 @@ class Slab2D:
         method: str = "sobol",
         qmc_reps: int = 10,
         analytic_sphere: bool = False,
+        extra_chi=None,
         certificate_fn=None,
     ):
         """``(⟨v⟩, ⟨v/(1 − v qᵀSq)⟩)`` over the Γ mini-BZ cell, bare units.
@@ -216,6 +217,13 @@ class Slab2D:
         same exact nodes.
         """
         del nsamples, method, qmc_reps
+        if extra_chi is not None:
+            raise ValueError(
+                "GATE slab_q0_metallic_unsupported: extra_chi (the metallic "
+                "finite-q intraband response) is defined for the 3D bulk head "
+                "only; the 2D metallic q->0 head is unsupported.  Fix: run a "
+                "2D slab only on gapped systems (or use sys_dim=3 for bulk "
+                "metals).  doc: docs/services/vcoul.md.")
         if static_kappa2 is not None:
             raise ValueError(
                 "GATE slab_q0_metallic_unsupported: static_kappa2 is the 3D "

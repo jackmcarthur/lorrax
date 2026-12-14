@@ -45,6 +45,12 @@ def subspace_route(leg_key=None):
         from lxkit import leg_for_vendor
         leg = leg_for_vendor(device_vendor(jax.local_devices()[0]))
         leg_key = None if leg is None else leg.key
+    elif isinstance(leg_key, NamedSharding):
+        from distrib_la.resolve import mesh_platform
+        leg_key = mesh_platform(leg_key.mesh)
+    elif hasattr(leg_key, "devices") and hasattr(leg_key, "axis_names"):
+        from distrib_la.resolve import mesh_platform
+        leg_key = mesh_platform(leg_key)
     return SUBSPACE_ROUTE.get(leg_key, "xla")
 
 
@@ -511,7 +517,12 @@ def plan_subspace(*, capacity, n_eig, vector_sharding=None, max_block_size=None,
     handler refuse by GATE subspace_native_collectives).
     """
     _validate_plan_geometry(capacity, n_eig, vector_sharding, max_block_size)
-    local = _local_plan(subspace_route(), capacity, n_eig, max_block_size)
+    if vector_sharding is not None:
+        from distrib_la.resolve import mesh_platform
+        leg_key = mesh_platform(vector_sharding.mesh)
+    else:
+        leg_key = None
+    local = _local_plan(subspace_route(leg_key), capacity, n_eig, max_block_size)
     return _distribute(local, vector_sharding, native_collectives=native_collectives)
 
 
@@ -527,7 +538,12 @@ def plan_orthogonalization(*, capacity, max_block_size, vector_sharding=None,
     if not isinstance(max_block_size, int) or max_block_size < 1:
         raise ValueError('max_block_size must be a positive Python integer')
     _validate_plan_geometry(capacity, 1, vector_sharding, max_block_size)
-    route = subspace_route()
+    if vector_sharding is not None:
+        from distrib_la.resolve import mesh_platform
+        leg_key = mesh_platform(vector_sharding.mesh)
+    else:
+        leg_key = None
+    route = subspace_route(leg_key)
     if route == 'native':
         leg = native_leg()
         result = probe_target('lorrax_active_subspace_ortho', leg.key)

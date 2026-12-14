@@ -13,10 +13,46 @@ import jax.numpy as jnp
 __all__ = ["svd_local", "lstsq_local", "lstsq_hessenberg_local"]
 
 
+def _operand_leg_key(a=None):
+    """Derive the ``lxkit`` leg key from concrete operand ``a``'s sharding/device, else None."""
+    if a is None:
+        return None
+    from lxkit import LEGS, device_vendor, leg_for_vendor
+    from distrib_la.resolve import mesh_platform
+    sharding = getattr(a, "sharding", None)
+    if sharding is not None:
+        mesh = getattr(sharding, "mesh", None)
+        if mesh is not None and getattr(getattr(mesh, "devices", None), "size", 0) > 0:
+            plat = mesh_platform(mesh)
+            return plat if plat in LEGS else None
+        dev_set = getattr(sharding, "device_set", None)
+        if dev_set:
+            leg = leg_for_vendor(device_vendor(next(iter(dev_set))))
+            return None if leg is None else leg.key
+    if not isinstance(a, jax.core.Tracer):
+        devs_fn = getattr(a, "devices", None)
+        if callable(devs_fn):
+            devs = devs_fn()
+            if devs:
+                leg = leg_for_vendor(device_vendor(next(iter(devs))))
+                return None if leg is None else leg.key
+    return None
+
+
 def _process_leg_key():
     from lxkit import device_vendor, leg_for_vendor
     leg = leg_for_vendor(device_vendor(jax.devices()[0]))
     return None if leg is None else leg.key
+
+
+_DEFAULT_PROCESS_LEG_KEY = _process_leg_key
+
+
+def _resolve_leg_key(a=None):
+    if _process_leg_key is not _DEFAULT_PROCESS_LEG_KEY:
+        return _process_leg_key()
+    op_leg = _operand_leg_key(a)
+    return op_leg if op_leg is not None else _process_leg_key()
 
 
 def _inexact_dtype(dtype):
@@ -26,7 +62,7 @@ def _inexact_dtype(dtype):
 
 def svd_local(a, full_matrices=True, compute_uv=True):
     """JAX SVD of a rank-local matrix/stack, using the ROCm QR driver."""
-    if _process_leg_key() != "ROCM":
+    if _resolve_leg_key(a) != "ROCM":
         return jnp.linalg.svd(a, full_matrices=full_matrices, compute_uv=compute_uv)
     a = jnp.asarray(a)
     a = a.astype(_inexact_dtype(a.dtype))
@@ -46,7 +82,7 @@ def lstsq_local(a, b, rcond=None):
     eps*max(m,n), negative means eps. Zero padded columns retain min-norm0.
     Operands and the replicated small result retain their caller's layout.
     """
-    if _process_leg_key() != "ROCM":
+    if _resolve_leg_key(a) != "ROCM":
         return jnp.linalg.lstsq(a, b, rcond=rcond)
     a, b = jnp.asarray(a), jnp.asarray(b)
     if a.ndim != 2 or b.ndim not in (1, 2) or a.shape[0] != b.shape[0]:
@@ -82,7 +118,7 @@ def lstsq_hessenberg_local(h, g, active):
     """
     if h.ndim != 2 or h.shape[0] != h.shape[1]+1 or g.shape != (h.shape[0],):
         raise ValueError("lstsq_hessenberg_local wants h(cap+1,cap), g(cap+1)")
-    if _process_leg_key() != "ROCM" or not h.shape[1]:
+    if _resolve_leg_key(h) != "ROCM" or not h.shape[1]:
         return lstsq_local(h, g, rcond=None)[0]
     active = jnp.asarray(active)
     if not jnp.issubdtype(active.dtype, jnp.integer) or active.ndim:

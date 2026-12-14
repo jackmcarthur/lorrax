@@ -124,13 +124,25 @@ def _align(b: float) -> int:
 
 
 def elpa_threads() -> int:
-    """ELPA's ``omp_get_max_threads()`` in this process: OMP_NUM_THREADS's first value, else
-    the CPU affinity count (ELPA creates that many BLAS and solver handles per object)."""
+    """ELPA's OpenMP thread count in this process, aligned with C++ ``affinity_threads()``.
+
+    Takes ``OMP_NUM_THREADS``'s first positive value when set, capped by the
+    process's CPU affinity count (falling back to affinity count or
+    ``os.cpu_count()`` when unset, minimum 1).  ELPA creates ``2*T + 1``
+    rocBLAS/rocSOLVER handles per object.
+    """
     import os
+    try:
+        aff = max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        aff = None
     v = (os.environ.get("OMP_NUM_THREADS") or "").split(",")[0].strip()
     if v.isdigit() and int(v) > 0:
-        return int(v)
-    return max(1, len(os.sched_getaffinity(0)))
+        omp_max = int(v)
+        return max(1, min(omp_max, aff)) if aff is not None else max(1, omp_max)
+    if aff is not None:
+        return aff
+    return max(1, int(os.cpu_count() or 1))
 
 
 def rocblas_regions(side: int, p: int, dtype) -> Tuple[int, int, int]:
@@ -146,12 +158,12 @@ def rocblas_regions(side: int, p: int, dtype) -> Tuple[int, int, int]:
 
 
 def rocblas_bytes(side: int, p: int, dtype, threads: int | None = None) -> int:
-    """The rocBLAS tail of the workspace: one region per ELPA rocBLAS handle, 2 T for
-    T :func:`elpa_threads` (T BLAS + T solver handles per ELPA object; measured: 14 at T = 7,
-    gate job 5700378)."""
+    """The rocBLAS tail of the workspace: one region per ELPA rocBLAS handle, 2 T + 1 for
+    T :func:`elpa_threads` (matching ``src/ffi/cpp/elpa/eigh_ffi.cc``: BLAS handle 0,
+    solver handle 0, plus ``2 * max(1, T) - 1`` other handles)."""
     back, stedc, other = rocblas_regions(side, p, dtype)
     t = elpa_threads() if threads is None else int(threads)
-    return back + stedc + (2 * t - 2) * other
+    return back + stedc + (2 * max(1, t) - 1) * other
 
 
 def pool_bytes(side: int, p: int, dtype) -> int:

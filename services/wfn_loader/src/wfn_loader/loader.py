@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 import sys
 import warnings
@@ -141,10 +142,15 @@ def _occupation_summary(mf) -> _OccupationSummary:
             f"nspin={nspin}, nspinor={nspinor}, nkpts={nkpts}, "
             f"nbands={nbands}.")
     occs = np.asarray(mf.occs, dtype=np.float64)
+    expected_shape = (nspin, nkpts, nbands)
+    if occs.shape != expected_shape:
+        raise ValueError(
+            f"WFN occupations have shape {occs.shape}, expected "
+            f"{expected_shape}.")
     if np.size(mf.ifmax) > 0:
         nelec = int(np.max(mf.ifmax))
     else:
-        nelec = int(np.sum(occs[0, 0] > 0.5))
+        nelec = int(np.max(np.sum(occs > 0.5, axis=-1)))
     if not 0 <= nelec <= nbands:
         raise ValueError(
             f"WFN ifmax implies band boundary {nelec}, outside [0,{nbands}].")
@@ -158,11 +164,6 @@ def _occupation_summary(mf) -> _OccupationSummary:
         raise ValueError(
             "WFN k-point weights must be finite, nonnegative, and have "
             f"positive sum; got shape={weights.shape}, sum={weight_sum}.")
-    expected_shape = (nspin, nkpts, nbands)
-    if occs.shape != expected_shape:
-        raise ValueError(
-            f"WFN occupations have shape {occs.shape}, expected "
-            f"{expected_shape}.")
     capacity = 2.0 / (float(nspin) * float(nspinor))
     num_electrons = capacity * float(np.einsum(
         "k,skb->", weights / weight_sum, occs, optimize=True))
@@ -197,11 +198,12 @@ class WfnProvenance:
 
 def read_wfn_provenance(path: str) -> WfnProvenance:
     """Read one canonical MfHeader into the post-hoc authentication view."""
-    from file_io.commit_state import open_h5_settled
+    from file_io.commit_state import assert_committed, open_h5_settled
     from file_io.mf_header import read_mf_header_from_file
     resolved = str(Path(path).expanduser().resolve())
     WfnLoader.sync_read_staging()
     with open_h5_settled(resolved, "r") as handle:
+        assert_committed(handle, path=resolved)
         mf = read_mf_header_from_file(handle)
     summary = _occupation_summary(mf)
     energies = np.array(mf.energies, dtype=np.float64, copy=True)
@@ -927,10 +929,23 @@ class WfnLoader:
             self._occupations_are_exact_integer = occupation.exact_integer
             self._physical_density_band_stop = occupation.density_band_stop
             _nb = int(self.energies.shape[-1])
-            _occ_idx = max(0, min(self.nelec - 1, _nb - 1))
-            self.vbm = float(np.max(self.energies[:, :, _occ_idx]))
-            if _occ_idx + 1 < _nb:
-                self.cbm = float(np.min(self.energies[:, :, _occ_idx + 1]))
+            _occs = np.asarray(self.occs, dtype=np.float64)
+            _ifmax_arr = np.asarray(self.ifmax, dtype=np.int64)
+            if (_ifmax_arr.size == int(self.energies.shape[0]) * int(self.energies.shape[1])
+                    and np.any(_ifmax_arr > 0)):
+                _ifmax_sk = _ifmax_arr.reshape(self.energies.shape[:2])
+                _b_idx = np.arange(_nb, dtype=np.int64)[None, None, :]
+                _occ_mask = _b_idx < _ifmax_sk[:, :, None]
+            else:
+                _occ_mask = _occs > 0.5
+            if np.any(_occ_mask):
+                self.vbm = float(np.max(self.energies[_occ_mask]))
+            else:
+                _occ_idx = max(0, min(self.nelec - 1, _nb - 1))
+                self.vbm = float(np.max(self.energies[:, :, _occ_idx]))
+            _unocc_mask = ~_occ_mask
+            if np.any(_unocc_mask):
+                self.cbm = float(np.min(self.energies[_unocc_mask]))
                 self.efermi = 0.5 * (self.vbm + self.cbm)
             else:
                 self.cbm = float(self.vbm)
@@ -2710,11 +2725,11 @@ class WfnLoader:
         world = p_x * p_y
         ns = int(self.nspinor)
         ngkmax = int(self.ngkmax)
-        nb = nb_padded
-        if nb % world:
-            raise ValueError(
-                f"_phdf5_build: nb_padded={nb} not divisible by world={world}; "
-                "this is a loader bug — _default_sharding should have padded.")
+        nb_out = int(nb_padded)
+        from runtime.padding import spec_divisor
+        p_band = spec_divisor(self._mesh, out_sharding.spec, 1)
+        read_step = math.lcm(p_band, world)
+        nb = -(-nb_out // read_step) * read_step
         bands_per_rank = nb // world
         b_lo_logical = int(b_lo)
         b_hi_logical = int(b_hi)
@@ -2726,16 +2741,36 @@ class WfnLoader:
                 f"_phdf5_build: b_lo={b_lo_logical} >= mnband={mnband_file}; "
                 "entire band window past file extent")
 
-        psi_contig = self._contig_build(
-            b_lo=b_lo_logical,
-            b_hi=b_hi_logical,
-            k_idxs=k_idxs,
-            unfold=unfold,
-            nb_padded=nb,
-            out_sharding=out_sharding,
-        )
-        if psi_contig is not None:
-            return psi_contig
+        if nb == nb_out or not unfold:
+            psi_contig = self._contig_build(
+                b_lo=b_lo_logical,
+                b_hi=b_hi_logical,
+                k_idxs=k_idxs,
+                unfold=unfold,
+                nb_padded=nb_out,
+                out_sharding=out_sharding,
+            )
+            if psi_contig is not None:
+                return psi_contig
+        else:
+            full_band_sharding = NamedSharding(
+                self._mesh, P(None, ("x", "y"), None, None))
+            psi_contig = self._contig_build(
+                b_lo=b_lo_logical,
+                b_hi=b_hi_logical,
+                k_idxs=k_idxs,
+                unfold=unfold,
+                nb_padded=nb,
+                out_sharding=full_band_sharding,
+            )
+            if psi_contig is not None:
+                psi_out = _phdf5_reshard_and_slice_kernel(
+                    self._mesh, out_sharding.spec, nb_out)(psi_contig)
+                if (psi_out is not psi_contig
+                        and hasattr(psi_contig, "delete")
+                        and not psi_contig.is_deleted()):
+                    psi_contig.delete()
+                return psi_out
 
         self._ensure_phdf5_static()
 
@@ -2813,11 +2848,22 @@ class WfnLoader:
         # (bands_per_rank, ns, n_reads, ngkmax, 2) f64 sharded
         # P(('x','y'), None, None, None, None).
 
-        return self._phdf5_unfold_and_shard(
+        read_out_sharding = (
+            NamedSharding(self._mesh, P(None, ("x", "y"), None, None))
+            if nb != nb_out else out_sharding
+        )
+        psi = self._phdf5_unfold_and_shard(
             cnk_at_ibz, k_idxs=k_idxs, unfold=unfold, n_reads=n_reads,
             n_k=n_k, bands_per_rank=bands_per_rank, ns=ns, ngkmax=ngkmax,
-            position_in_reads=position_in_reads, out_sharding=out_sharding,
+            position_in_reads=position_in_reads, out_sharding=read_out_sharding,
             phase_rows=phase_rows)
+        if nb == nb_out:
+            return psi
+        psi_out = _phdf5_reshard_and_slice_kernel(
+            self._mesh, out_sharding.spec, nb_out)(psi)
+        if psi_out is not psi and hasattr(psi, "delete") and not psi.is_deleted():
+            psi.delete()
+        return psi_out
 
     def _phdf5_unfold_and_shard(
         self, cnk_at_ibz, *, k_idxs, unfold, n_reads, n_k, bands_per_rank,
@@ -3447,6 +3493,19 @@ def _phdf5_unfold_kernel(
         _per_rank, mesh=mesh, in_specs=in_specs, out_specs=out_specs,
         check_vma=False,
     ))
+
+
+@functools.lru_cache(maxsize=64)
+def _phdf5_reshard_and_slice_kernel(
+    mesh: Mesh, out_spec: PartitionSpec, nb_out: int,
+):
+    """Redistribute internal world-padded PHDF5 read and slice back to ``nb_out``."""
+    out_sharding = NamedSharding(mesh, out_spec)
+
+    def _slice(psi):
+        return psi[:, :nb_out, :, :]
+
+    return jax.jit(_slice, out_shardings=out_sharding)
 
 
 @functools.lru_cache(maxsize=None)

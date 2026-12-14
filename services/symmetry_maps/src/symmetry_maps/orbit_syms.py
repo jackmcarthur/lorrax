@@ -2132,13 +2132,29 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
         active_rotations = np.ascontiguousarray(
             rotations[active_rows], dtype=np.float64)
         grid_shape = (int(fft_grid[0]), int(fft_grid[1]), int(fft_grid[2]))
-        projected, norms = _device_group_average(grid_shape)(
-            flat,
-            jnp.asarray(coeffs_active),
-            jnp.asarray(shifts_active),
-            jnp.asarray(is_anti),
-            jnp.asarray(active_rotations),
-        )
+        field_sh = getattr(value, "sharding", None)
+        if (not isinstance(value, jax.core.Tracer)
+                and isinstance(field_sh, jax.sharding.NamedSharding)):
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            from lxkit import device_put_process_local
+            rep = NamedSharding(field_sh.mesh, P())
+            flat_sh = getattr(flat, "sharding", None)
+            out_flat_sh = flat_sh if isinstance(flat_sh, NamedSharding) else rep
+            projected, norms = _device_group_average(grid_shape, (out_flat_sh, rep))(
+                flat,
+                device_put_process_local(coeffs_active, rep),
+                device_put_process_local(shifts_active, rep),
+                device_put_process_local(is_anti, rep),
+                device_put_process_local(active_rotations, rep),
+            )
+        else:
+            projected, norms = _device_group_average(grid_shape)(
+                flat,
+                jnp.asarray(coeffs_active),
+                jnp.asarray(shifts_active),
+                jnp.asarray(is_anti),
+                jnp.asarray(active_rotations),
+            )
         norms = np.asarray(norms)
         if not bool(norms[-1]):
             raise ValueError("project_polar_fft_field: field contains non-finite values.")
@@ -2160,8 +2176,12 @@ def project_polar_fft_field(field, sym) -> PolarFFTFieldProjection:
             f"{residual_tolerance:.6e} = rotation-table closure defect "
             f"{rotation_table_closure_defect:.6e} + floating reduction "
             f"{floating_point_residual_bound:.6e} for {n_rows} rows.")
+    out_field = projected.reshape(value.shape)
+    if (on_device and not isinstance(value, jax.core.Tracer)
+            and isinstance(getattr(value, "sharding", None), jax.sharding.NamedSharding)):
+        out_field = jax.lax.with_sharding_constraint(out_field, value.sharding)
     return PolarFFTFieldProjection(
-        field=projected.reshape(value.shape),
+        field=out_field,
         relative_movement=movement,
         relative_residual=residual,
         rotation_table_closure_defect=rotation_table_closure_defect,
@@ -2368,7 +2388,7 @@ def _group_average(flat, table, rotations, rows, n_spatial):
 
 
 @functools.lru_cache(maxsize=8)
-def _device_group_average(grid_shape: tuple[int, int, int]):
+def _device_group_average(grid_shape: tuple[int, int, int], out_shardings=None):
     """:func:`_group_average` as one ``lax.scan``-based jitted program.
 
     Computes pullback indices on the fly from the certified integer affine
@@ -2419,7 +2439,7 @@ def _device_group_average(grid_shape: tuple[int, int, int]):
         finite_flag = jnp.all(jnp.isfinite(flat)).astype(jnp.float64)[None]
         return projected, jnp.concatenate((head_norms, row_norms, finite_flag))
 
-    return jax.jit(_run)
+    return jax.jit(_run, out_shardings=out_shardings) if out_shardings is not None else jax.jit(_run)
 
 
 @functools.lru_cache(maxsize=4)
@@ -2456,7 +2476,7 @@ def fft_grid_pullback_cached(sym_matrices, translations, fft_grid, *,
 
 
 @functools.lru_cache(maxsize=8)
-def _device_scalar_symmetrize(is_complex: bool):
+def _device_scalar_symmetrize(is_complex: bool, out_sharding=None):
     """Cached ``lax.scan`` scalar FFT-field Reynolds projector (O(1) HLO)."""
     def _run(flat, perm, is_anti):
         acc_dtype = jnp.complex128 if is_complex else jnp.float64
@@ -2472,7 +2492,7 @@ def _device_scalar_symmetrize(is_complex: bool):
         acc, _ = jax.lax.scan(step, jnp.zeros_like(flat_c), (perm, is_anti))
         return (acc / jnp.asarray(perm.shape[0], dtype=jnp.float64)).astype(flat.dtype)
 
-    return jax.jit(_run)
+    return jax.jit(_run, out_shardings=out_sharding) if out_sharding is not None else jax.jit(_run)
 
 
 def symmetrize_scalar_fft_field(field, sym):
@@ -2536,6 +2556,20 @@ def symmetrize_scalar_fft_field(field, sym):
     flat = val.reshape(lead_shape + (-1,))
 
     if on_device:
+        field_sh = getattr(val, "sharding", None)
+        if (not isinstance(val, jax.core.Tracer)
+                and isinstance(field_sh, jax.sharding.NamedSharding)):
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            from lxkit import device_put_process_local
+            rep = NamedSharding(field_sh.mesh, P())
+            flat_sh = getattr(flat, "sharding", None)
+            out_flat_sh = flat_sh if isinstance(flat_sh, NamedSharding) else rep
+            out_flat = _device_scalar_symmetrize(is_complex, out_flat_sh)(
+                flat,
+                device_put_process_local(np.asarray(perm, dtype=np.int32), rep),
+                device_put_process_local(np.asarray(is_anti, dtype=np.bool_), rep),
+            )
+            return jax.lax.with_sharding_constraint(out_flat.reshape(val.shape), field_sh)
         out_flat = _device_scalar_symmetrize(is_complex)(
             flat, jnp.asarray(perm, dtype=jnp.int32), jnp.asarray(is_anti, dtype=jnp.bool_)
         )

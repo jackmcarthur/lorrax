@@ -62,17 +62,35 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
     req = str(requested or "auto").lower()
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if req in ("auto", "distributed"):
-        import jax
-        if (mesh_platform(mesh) == "CUDA" and px == py
+        if (mesh_platform(mesh) == "CUDA" and px == py and px >= 2
                 and px * py == jax.process_count()
                 and has_target(_POTRF_TARGET, "CUDA")
                 and has_target(_POTRS_TARGET, "CUDA")):
             return "cusolvermp"
         return "native2d"
     if req in ("cusolvermp", "native2d"):
-        if req == "cusolvermp" and px != py:
-            raise ValueError(
-                f"cholesky_factor(backend='cusolvermp') requires a square mesh; got {px}x{py}")
+        if req == "cusolvermp":
+            plat = mesh_platform(mesh)
+            if plat != "CUDA":
+                raise ValueError(
+                    f"cholesky_factor(backend='cusolvermp') requires a CUDA mesh; got {plat!r}")
+            if px != py or px < 2:
+                raise ValueError(
+                    f"cholesky_factor(backend='cusolvermp') requires a square true-2D mesh "
+                    f"(px == py >= 2); got {px}x{py}")
+            from distrib_la.loader import probe_target
+            for target in (_POTRF_TARGET, _POTRS_TARGET):
+                usable, why = probe_target(target, "CUDA")
+                if not usable:
+                    raise RuntimeError(
+                        f"cholesky_factor(backend='cusolvermp') requested but FFI handler "
+                        f"{target!r} is not usable: {why}")
+            ndev = int(mesh.devices.size)
+            nproc = int(jax.process_count())
+            if px * py != nproc or ndev != nproc:
+                raise ValueError(
+                    f"cholesky_factor(backend='cusolvermp') requires one JAX process per mesh "
+                    f"device ({px}x{py} = {ndev} devices, got {nproc} process(es))")
         return req
     raise ValueError(f"unknown cholesky face backend {requested!r}; expected auto, cusolvermp, or native2d")
 
