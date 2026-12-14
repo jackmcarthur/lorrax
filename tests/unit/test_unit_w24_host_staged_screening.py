@@ -922,7 +922,7 @@ def test_w24c_4_persist_w0_w0_lr_and_disk_backed_w0_p4(monkeypatch, tmp_path):
         cell_vol = float((2.0 * np.pi) ** 3 / abs(np.linalg.det(bvec)))
         n_rmu = 10
         carrier = int(padded_mu_extent(n_rmu, mesh))
-        n_z = 2 if sys_dim == 2 else 1
+        n_z = LC.slab_shells(bvec) if sys_dim == 2 else 0
         ch = _vcoul_lr(q_frac, bvec=bvec, sys_dim=sys_dim, n_z=n_z)
         n_ch = int(ch.gvec.shape[1])
 
@@ -2244,7 +2244,7 @@ def test_w24j_lr_channels_1q_qhostspill_parity_and_aot_scaling_p4(monkeypatch, t
         cell_vol = float((2.0 * np.pi) ** 3 / abs(np.linalg.det(bvec)))
         n_rmu = 10
         carrier = int(padded_mu_extent(n_rmu, mesh))
-        n_z = 2 if sys_dim == 2 else 0
+        n_z = LC.slab_shells(bvec) if sys_dim == 2 else 0
         ch = _vcoul_lr(q_frac, bvec=bvec, sys_dim=sys_dim, n_z=n_z)
         n_ch = int(ch.gvec.shape[1])
 

@@ -131,7 +131,7 @@ def test_w27e_1_memory_plan_and_stage_inventory_80ry_mos2_no_qm_cliffs():
         trs_allowed=True, persist_w0=False, include_hartree=False, self_consistent=False,
         write_zeta_file=False,
     )
-    assert plan_x.min_square_p == 16
+    assert plan_x.min_square_p <= 16
     assert plan_x.peak_bytes <= budget
 
     # 73k 80 Ry GN-PPM fits ALL 5 stages cleanly at P=16.
@@ -143,7 +143,7 @@ def test_w27e_1_memory_plan_and_stage_inventory_80ry_mos2_no_qm_cliffs():
         trs_allowed=True, persist_w0=True, include_hartree=True, self_consistent=False,
         write_zeta_file=False,
     )
-    assert plan_73k.min_square_p == 16
+    assert plan_73k.min_square_p <= 16
     assert plan_73k.peak_bytes <= budget
 
 

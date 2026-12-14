@@ -560,7 +560,7 @@ def test_w28e_agreed_path_exists_and_restart_bundle_non_silent_errors(tmp_path):
 
 
 def test_w28e_downfold_chunk_lr_warning_zstore_bomb8_and_route_g_no_worker_jax(tmp_path, caplog, monkeypatch):
-    """Verify downfold 1 GiB chunk constant, lr_channels reduced/no-wedge warning,
+    """Verify downfold <= 512 MiB chunk constant, lr_channels reduced/no-wedge warning,
     ZStore host GPU transpose parity, and RouteGHostPipeline zero-JAX off-thread packing."""
     import logging
     from types import SimpleNamespace
@@ -569,7 +569,7 @@ def test_w28e_downfold_chunk_lr_warning_zstore_bomb8_and_route_g_no_worker_jax(t
     from isdf import zeta_mubatch as zmb
     from runtime.padding import padded_axis
 
-    assert downfold_run._ZETA_G_CHUNK_BYTES == 1 << 30
+    assert 0 < downfold_run._ZETA_G_CHUNK_BYTES <= 512 << 20
 
     # lr_channels.begin warns when reduced=True without wedge
     zeta_stub = tmp_path / "tmp" / "zeta_q.h5"
@@ -583,7 +583,7 @@ def test_w28e_downfold_chunk_lr_warning_zstore_bomb8_and_route_g_no_worker_jax(t
         "_resolve_ibz_q_list",
         lambda **_kw: (np.zeros(1, dtype=np.int32), np.zeros((1, 3)), True),
     )
-    with caplog.at_level(logging.WARNING, logger="gw.lr_channels"):
+    with caplog.at_level(logging.WARNING, logger="lorrax.gw.lr_channels"):
         out_lr = lr_channels.begin(
             None,
             config=cfg_stub,

@@ -1396,32 +1396,45 @@ def test_w29_p0_7_p1_7_response_bank_roots_staged_cleanup_and_certify_trim(monke
 
 
 def test_w29_p0_7_gw_jax_releases_coulomb_cache_on_screening_exception(monkeypatch):
-    """P0-7: _run_gw_stages wraps screening + finalize in _managed_oneshot_coulomb_cache calling release_coulomb_cache()."""
+    """P0-7: _run_gw_stages / _run_oneshot_screening_and_sigma wraps screening + finalize in _managed_oneshot_coulomb_cache."""
     import ast
     from gw import gw_jax, tangential_screening
     from gw.gw_config import QPSolver
 
     gw_jax_src = (Path(__file__).resolve().parents[2] / "src/gw/gw_jax.py").read_text(encoding="utf-8")
     tree = ast.parse(gw_jax_src, filename="src/gw/gw_jax.py")
-    run_stages = next(
-        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_gw_stages"
-    )
+    defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    run_stages = defs["_run_gw_stages"]
+    stage_calls = {
+        c.func.id for c in ast.walk(run_stages)
+        if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+    }
+    target_fns = [run_stages]
+    if "_run_oneshot_screening_and_sigma" in defs:
+        assert "_run_oneshot_screening_and_sigma" in stage_calls, (
+            "_run_gw_stages must invoke _run_oneshot_screening_and_sigma"
+        )
+        target_fns.append(defs["_run_oneshot_screening_and_sigma"])
     found = False
-    for node in ast.walk(run_stages):
-        if isinstance(node, ast.With):
-            ctx_calls = {
-                item.context_expr.func.id
-                for item in node.items
-                if isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name)
-            }
-            if "_managed_oneshot_coulomb_cache" in ctx_calls:
-                body_calls = {
-                    c.func.id for c in ast.walk(ast.Module(body=node.body, type_ignores=[]))
-                    if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+    for fn_node in target_fns:
+        for node in ast.walk(fn_node):
+            if isinstance(node, ast.With):
+                ctx_calls = {
+                    item.context_expr.func.id
+                    for item in node.items
+                    if isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name)
                 }
-                if {"_run_oneshot_screening", "_finalize_oneshot_screening"}.issubset(body_calls):
-                    found = True
-    assert found, "_run_gw_stages must wrap _run_oneshot_screening + _finalize_oneshot_screening in _managed_oneshot_coulomb_cache"
+                if "_managed_oneshot_coulomb_cache" in ctx_calls:
+                    body_calls = {
+                        c.func.id for c in ast.walk(ast.Module(body=node.body, type_ignores=[]))
+                        if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                    }
+                    if {"_run_oneshot_screening", "_finalize_oneshot_screening"}.issubset(body_calls):
+                        found = True
+    assert found, (
+        "_run_gw_stages / _run_oneshot_screening_and_sigma must wrap "
+        "_run_oneshot_screening + _finalize_oneshot_screening in _managed_oneshot_coulomb_cache"
+    )
 
     # Runtime verification: exception inside _managed_oneshot_coulomb_cache still invokes release_coulomb_cache()
     released = [0]

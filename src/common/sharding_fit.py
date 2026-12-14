@@ -132,6 +132,19 @@ def _largest_divisible_subset(mesh, names, dim: int):
     return ()
 
 
+def _spec_axes(entries) -> set[str]:
+    """Distinct mesh axis names referenced by ``PartitionSpec`` entries."""
+    axes: set[str] = set()
+    for e in entries:
+        if isinstance(e, str):
+            axes.add(e)
+        elif isinstance(e, tuple):
+            for name in e:
+                if isinstance(name, str):
+                    axes.add(name)
+    return axes
+
+
 def legal_spec(mesh, spec, shape, what: str = "", print_fn=None,
                itemsize: int = 16):
     """``spec``, with every mesh axis dropped that cannot divide its dimension.
@@ -185,8 +198,6 @@ def legal_spec(mesh, spec, shape, what: str = "", print_fn=None,
     key = (what, tuple(str(e) for e in entries), tuple(int(s) for s in shape))
     if key not in _ANNOUNCED:
         _ANNOUNCED.add(key)
-        if print_fn is None:
-            print_fn = _rank0_print
         det = "; ".join(
             f"axis {i} ({e}): {dim} % {n} != 0"
             + (f", kept {k}-way" if k > 1 else "")
@@ -203,15 +214,37 @@ def legal_spec(mesh, spec, shape, what: str = "", print_fn=None,
         for e in out:
             got *= shard_factor(mesh, e)
         gib = elems * int(itemsize) / float(got) / 1024 ** 3
-        print_fn(
-            f"  [sharding_fit] {what} {tuple(int(s) for s in shape)}: "
+        intended_gib = elems * int(itemsize) / float(want) / 1024 ** 3
+        factor = want // got if got else want
+        shape_t = tuple(int(s) for s in shape)
+        notice = (
+            f"  [sharding_fit] {what} {shape_t}: "
             f"{P(*entries)} -> {P(*out)}  [{det}].  Placement only — the "
             f"arithmetic and every collective are unchanged.  Per-device "
             f"residency for this array is now {gib:.3f} GiB "
-            f"(x{want // got if got else want} the intended "
-            f"{elems * int(itemsize) / float(want) / 1024 ** 3:.3f} GiB; "
+            f"(x{factor} the intended {intended_gib:.3f} GiB; "
             f"assumes {itemsize} B/element).  Durable fix: pad the extent — "
             "runtime.padding.padded_axis with the intended PartitionSpec.")
+        # Never let a 2D ('x','y') sharding spec degrade silently to fully
+        # replicated P(): an O(N_mu^2) tensor replicated across all P ranks
+        # must always surface as a structured WARNING.
+        replicated_2d = len(_spec_axes(entries)) >= 2 and want > 1 and got == 1
+        if print_fn is not None:
+            print_fn(notice)
+        if replicated_2d:
+            _rank0_warn(
+                notice,
+                what=what,
+                shape=shape_t,
+                want_spec=P(*entries),
+                got_spec=P(*out),
+                gib=gib,
+                intended_gib=intended_gib,
+                factor=factor,
+                det=det,
+            )
+        elif print_fn is None:
+            _rank0_print(notice)
     return P(*out)
 
 
@@ -224,8 +257,45 @@ def fit_sharding(mesh, spec, shape, what: str = "", print_fn=None,
         mesh, legal_spec(mesh, spec, shape, what, print_fn, itemsize))
 
 
+def _rank0_warn(
+    msg: str,
+    *,
+    what: str,
+    shape: tuple[int, ...],
+    want_spec,
+    got_spec,
+    gib: float,
+    intended_gib: float,
+    factor: int,
+    det: str,
+) -> None:
+    """Rank-0 WARNING when a 2D sharding spec degrades to fully replicated ``P()``."""
+    try:
+        import jax
+
+        if jax.process_index() != 0:
+            return
+    except Exception:
+        pass
+    from common.log import message
+
+    label = what or "array"
+    _LOG.warning(
+        msg,
+        extra=message(
+            "sharding_fit_replicated",
+            found=(
+                f"{label} {shape}",
+                f"{want_spec} -> {got_spec} ({det}; {gib:.3f} GiB/dev, x{factor} intended {intended_gib:.3f} GiB)",
+            ),
+            needs=f"extents divisible by {want_spec} so O(N_mu^2) arrays remain 2D-sharded",
+            fix="pad the extent with runtime.padding.padded_axis using the intended PartitionSpec",
+        ),
+    )
+
+
 def _rank0_print(msg):
-    """The default sink of a dropped-axis notice: a rank-0 DEBUG diagnostic."""
+    """The default sink of a non-2D/partial dropped-axis notice: a rank-0 DEBUG diagnostic."""
     try:
         import jax
 

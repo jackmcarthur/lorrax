@@ -329,11 +329,11 @@ def test_task1_diag_g_dipole_matches_apply_g_and_donate_psi(mesh_2x2, ns):
     )
     new_don_keys = [
         k for k in (set(wfn_transforms._KERNEL_CACHE) - before_keys)
-        if k[0] == "sweep_matrix_elements" and k[-1] is True
+        if k[0] == "sweep_matrix_elements" and k[-2] is True
     ]
     assert len(new_don_keys) == 1
     don_fn = wfn_transforms._KERNEL_CACHE[new_don_keys[0]]
-    keep_key = (*new_don_keys[0][:-1], False)
+    keep_key = (*new_don_keys[0][:-2], False, new_don_keys[0][-1])
     keep_fn = wfn_transforms._KERNEL_CACHE[keep_key]
     psi_probe = jax.tree_util.tree_map(lambda x: x.copy(), psi_sh)
     gvecs_j = jnp.asarray(gvecs, dtype=jnp.int32)

@@ -158,7 +158,6 @@ __all__ = [
     "vnl_operator",
     "vnl_velocity_operator",
     "dipole_operator",
-    "dirac_current_operator",
     "uniform_gauge_operator",
     "sum_operators",
     "sweep_matrix_elements",
@@ -748,25 +747,6 @@ def vnl_operator(geom: SweepGeometry, vnl_setup) -> Operator:
 
     return Operator(coeffs=coeffs, couple=couple, post=1.0,
                     key=('vnl', geom.ngkmax, geom.ns, id(vnl_setup)))
-
-
-def dirac_current_operator(geom: SweepGeometry) -> Operator:
-    """Uniform paramagnetic c alpha on the actual four-component carrier.
-
-    The existing sweep owns band sharding, masks and bra contraction. This
-    operator includes neither a nonlocal potential derivative nor a QP
-    correction; consumers combine those explicitly in band space.
-    """
-    from common.bispinor_init import apply_dirac_velocity_to_ket
-    if geom.ns != 4:
-        raise ValueError('Dirac current sweep requires four-component wavefunctions')
-
-    def op_g(psi, gvec, gmask, kvec):
-        # Spinor mixing only, diagonal in G: acts on the G slab.
-        return jnp.moveaxis(apply_dirac_velocity_to_ket(psi), 0, -1)
-
-    return Operator(apply_g=op_g, post=1.0, ncomp=3, consts=(),
-                    key=('dirac_current', geom.ngkmax, geom.ns))
 
 
 def dipole_operator(geom: SweepGeometry, *, bvec, blat,
@@ -1933,12 +1913,17 @@ def sweep_matrix_elements(
     jit_kw = {"donate_argnums": (0,)} if do_donate else {}
     row_key = None if (nr_log == geom.nb_logical and nr_pad == geom.nb) else (nr_log, nr_pad)
     panel_key = None if int(panel_cap) == int(TILE_BYTES) else int(panel_cap)
+    mesh_sig = (
+        tuple(mesh.axis_names),
+        tuple(mesh.devices.shape),
+        tuple(int(d.id) for d in mesh.devices.flat),
+    )
     fn = _cached_jit(
         'sweep_matrix_elements',
         (psi.shape, geom.ngkmax, geom.ns, nk, bool(use_scan),
          tuple((_operator_key(o), float(o.post), int(o.ncomp))
                for o in operators),
-         geom.fft_grid, tuple(plan), mesh, _sharding_key(psi)[1],
+         geom.fft_grid, tuple(plan), mesh_sig, _sharding_key(psi)[1],
          None if bidx_j is None else tuple(bidx_j.shape),
          tuple((tuple(int(d) for d in c.shape), str(c.dtype))
                for c in op_consts),
@@ -2028,26 +2013,3 @@ def blocks_to_host(H, *, nb: int, nb_rows: int | None = None,
                 out = np.empty((nk,) + blk.shape[1:], dtype=blk.dtype)
             out[a:a + blk.shape[0]] = blk
     return out
-
-
-def ring_shift_process_local(a, b, *, mesh):
-    """Ring-shift a pair of process-local arrays one step: rank r -> (r + 1) % nproc."""
-    nproc = int(jax.process_count())
-    devs_flat = list(mesh.devices.ravel())
-    slot_of_proc = {int(d.process_index): i for i, d in enumerate(devs_flat)}
-    perm = tuple((slot_of_proc[p], slot_of_proc[(p + 1) % nproc])
-                 for p in range(nproc))
-    axes = ("x", "y")
-    spec = P(axes)
-    sh = NamedSharding(mesh, spec)
-    mesh_sig = (tuple(mesh.devices.shape), tuple(int(d.id) for d in mesh.devices.flat))
-    fn = _cached_jit(
-        "ring_shift_pair", (mesh_sig, perm),
-        lambda: jax.jit(jax.shard_map(
-            lambda x, y: jax.lax.ppermute((x, y), axes, perm),
-            mesh=mesh, in_specs=(spec, spec), out_specs=(spec, spec),
-            check_vma=False)))
-    a_n, b_n = fn(
-        jax.make_array_from_process_local_data(sh, a),
-        jax.make_array_from_process_local_data(sh, b))
-    return a_n.addressable_shards[0].data, b_n.addressable_shards[0].data
