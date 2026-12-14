@@ -1075,8 +1075,9 @@ def _centroid_count_rule_summary(*, wfn, band_slices, zeta_ranges,
                 pred = int(round(pred, -1))
             ratio = float(n_rmu) / max(float(rule.refined), 1.0)
             text += f"; 5 meV RMS Sigma_x rule ~{pred} sites ({ratio:.2f}x)"
-    except Exception:                       # noqa: BLE001
-        pass
+    except Exception as exc:                       # noqa: BLE001
+        from common.log import get_logger
+        get_logger(__name__).debug("Sigma_x rule annotation skipped: %s", exc)
     return text
 
 
@@ -2299,8 +2300,9 @@ class GWProductionReport(ProductionReport):
                         z_parts.append(f"range [{float(zf.min()):.3f}, {float(zf.max()):.3f}]")
                         z_parts.append(f"{n_out} outside (0, 1]")
                         diag_kv.append(("Z-factor", "; ".join(z_parts)))
-            except Exception:                   # noqa: BLE001
-                pass
+            except Exception as exc:                   # noqa: BLE001
+                from common.log import get_logger
+                get_logger(__name__).debug("Z-factor summary skipped: %s", exc)
         if vxc_range_ev is not None:
             lo_v, hi_v = float(vxc_range_ev[0]), float(vxc_range_ev[1])
             ok_v = (-50.0 <= lo_v and hi_v <= 2.0)

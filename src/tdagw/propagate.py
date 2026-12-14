@@ -87,8 +87,8 @@ __all__ = ["METHODS", "PROGRESS", "COUNTERS", "dsigma_per_step", "PropagatorConf
            "place_operators", "place_kernel", "place_state", "make_conj_dev",
            "make_collision_maps", "collision_program", "place_window_blocks",
            "sample_plan", "chunk_plan", "initial_carry", "carry_to_host",
-           "carry_from_host", "coupling_radius", "magnus_dt_limit", "step_growth",
-           "coupling_arnoldi", "stiff_basis", "run_propagation"]
+           "carry_from_host", "coupling_radius", "magnus_dt_limit", "make_step_growth",
+           "step_growth", "coupling_arnoldi", "stiff_basis", "run_propagation"]
 
 METHODS = ("dp54", "rk4", "etdrk4", "magnus2", "cfm4")
 #: Bootstrap: while the predictor history is incomplete (first steps) the
@@ -858,37 +858,15 @@ def magnus_dt_limit(cfg: PropagatorConfig, sigma: float) -> tuple:
     return (np.inf if sigma <= 0.0 else y_lim / (STABILITY_MARGIN * sigma)), y_lim
 
 
-def step_growth(cfg: PropagatorConfig, ops, model: SelfEnergyModel, mesh, *, h: float,
-                t0: float, n_steps: int = PROBE_STEPS, eps: float = None, seed: int = 1,
-                counters: bool = False, tracking_reference: bool = False,
-                n_trials: int = 1):
-    """Growth per step of a small coherence under the scheme's own step at h, field off.
+def make_step_growth(cfg: PropagatorConfig, ops, model: SelfEnergyModel, mesh, *,
+                     t0: float, n_steps: int = PROBE_STEPS, eps: float = None,
+                     seed: int = 1, counters: bool = False,
+                     tracking_reference: bool = False, n_trials: int = 1):
+    """Build a reusable once-compiled probe ``probe(h) -> (g, norms[, counters])``.
 
-    The scheme-exact counterpart of :func:`coupling_radius`: from a random
-    Hermitian deviation (cv and vc blocks, logical k, largest entry ``eps``;
-    the deviation form keeps it exact, so the probe stays linear even where
-    the step is violently unstable; 1e-8 for the whole_rho frame, which
-    rounds at 1e-16 of the occupations) and a node history seeded from
-    independent ones (the predictor's parasitic roots start at full size),
-    ``n_steps`` steps of cfg's Magnus step past its bootstrap (predictor,
-    corrections, composition; E = 0) and
-    g = (|x_n| / |x_m|)^(1/(n - m)) over the second half (Frobenius norm).
-    It sees what the scalar recurrence leaves out: in the interaction picture
-    the coupling is time dependent, and a kernel's resonant-antiresonant
-    block rotates there at about the sum of two transition energies.  One
-    jitted call, h traced.  With the stiff split (cfg.stiff, ops.stiff) the
-    probe runs the split step, its history seeded the same way (slow parts
-    and coefficients of the independent seeds), and ``counters = True``
-    returns the closing-solve counters as a third value (a probe whose
-    closing solve failed measured another scheme: the gate refuses it).
-    ``tracking_reference=True`` measures the distance from a second trajectory
-    starting at rho_eq with zero deviation/history. This removes physical
-    field-free motion when a constant Hamiltonian correction does not commute
-    with rho_eq. Its default perturbation is 1e-7 to resolve that difference
-    above cancellation roundoff. ``n_trials`` matches trial-dependent model
-    operands; both trajectories use all those operands. The default stationary
-    probe retains its original arithmetic and perturbation size.
-    Returns (g, the norms after each step).
+    Hoists the seed setup and ``jax.jit`` outside backtracking loops so probing
+    multiple candidate steps ``h`` compiles the ``n_steps`` Magnus probe ONCE
+    instead of once per backtrack attempt.
     """
     whole = cfg.method == "magnus2" and cfg.frame == "whole_rho"
     if eps is None:              # the whole rho rounds at 1e-16 of its O(1) occupations
@@ -953,13 +931,57 @@ def step_growth(cfg: PropagatorConfig, ops, model: SelfEnergyModel, mesh, *, h: 
         c, norms = jax.lax.scan(body, carry, jnp.arange(int(n_steps)), unroll=1)
         return norms, (c[4] if len(c) == 5 else ())
 
-    norms, st = jax.jit(run)(x0, xh, ops, model.params, jnp.asarray(float(h)))
-    norms = np.asarray(gather_to_host(norms))
+    prog = jax.jit(run)
     m = int(n_steps) // 2
-    g = float((norms[-1] / norms[m - 1]) ** (1.0 / (int(n_steps) - m)))
-    if not counters:
-        return g, norms
-    return g, norms, (fast_solve_counters((None,) * 4 + (st,)) if st else None)
+
+    def probe(h: float):
+        norms, st = prog(x0, xh, ops, model.params, jnp.asarray(float(h), dtype=jnp.float64))
+        norms_h = np.asarray(gather_to_host(norms))
+        g = float((norms_h[-1] / norms_h[m - 1]) ** (1.0 / (int(n_steps) - m)))
+        if not counters:
+            return g, norms_h
+        return g, norms_h, (fast_solve_counters((None,) * 4 + (st,)) if st else None)
+
+    probe.compiled = prog
+    return probe
+
+
+def step_growth(cfg: PropagatorConfig, ops, model: SelfEnergyModel, mesh, *, h: float,
+                t0: float, n_steps: int = PROBE_STEPS, eps: float = None, seed: int = 1,
+                counters: bool = False, tracking_reference: bool = False,
+                n_trials: int = 1):
+    """Growth per step of a small coherence under the scheme's own step at h, field off.
+
+    The scheme-exact counterpart of :func:`coupling_radius`: from a random
+    Hermitian deviation (cv and vc blocks, logical k, largest entry ``eps``;
+    the deviation form keeps it exact, so the probe stays linear even where
+    the step is violently unstable; 1e-8 for the whole_rho frame, which
+    rounds at 1e-16 of the occupations) and a node history seeded from
+    independent ones (the predictor's parasitic roots start at full size),
+    ``n_steps`` steps of cfg's Magnus step past its bootstrap (predictor,
+    corrections, composition; E = 0) and
+    g = (|x_n| / |x_m|)^(1/(n - m)) over the second half (Frobenius norm).
+    It sees what the scalar recurrence leaves out: in the interaction picture
+    the coupling is time dependent, and a kernel's resonant-antiresonant
+    block rotates there at about the sum of two transition energies.  One
+    jitted call, h traced.  With the stiff split (cfg.stiff, ops.stiff) the
+    probe runs the split step, its history seeded the same way (slow parts
+    and coefficients of the independent seeds), and ``counters = True``
+    returns the closing-solve counters as a third value (a probe whose
+    closing solve failed measured another scheme: the gate refuses it).
+    ``tracking_reference=True`` measures the distance from a second trajectory
+    starting at rho_eq with zero deviation/history. This removes physical
+    field-free motion when a constant Hamiltonian correction does not commute
+    with rho_eq. Its default perturbation is 1e-7 to resolve that difference
+    above cancellation roundoff. ``n_trials`` matches trial-dependent model
+    operands; both trajectories use all those operands. The default stationary
+    probe retains its original arithmetic and perturbation size.
+    Returns (g, the norms after each step).
+    """
+    return make_step_growth(
+        cfg, ops, model, mesh, t0=t0, n_steps=n_steps, eps=eps, seed=seed,
+        counters=counters, tracking_reference=tracking_reference, n_trials=n_trials,
+    )(h)
 
 
 def _coherence_start(ops, seed: int = 0):
@@ -1271,6 +1293,28 @@ def _jit_cache_size(programs) -> int:
     return int(sum(int(getattr(p, "_cache_size", lambda: 0)()) for p in programs.values()))
 
 
+_SAMPLE_GATHER_CAP_BYTES = 256 << 20
+
+
+def _gather_sample_leaf(a, cap_bytes: int = _SAMPLE_GATHER_CAP_BYTES):
+    """Gather one sample leaf to host in <= 256 MiB strips along leading sample axis."""
+    if (isinstance(a, jax.Array) and a.ndim >= 1 and a.shape[0] > 1
+            and int(a.nbytes) > int(cap_bytes)):
+        spec = getattr(getattr(a, "sharding", None), "spec", None)
+        axis0_unsharded = (spec is None or len(spec) == 0 or spec[0] is None)
+        if axis0_unsharded:
+            per_row = max(1, int(a.nbytes) // int(a.shape[0]))
+            step = max(1, int(cap_bytes) // per_row)
+            parts = [np.asarray(gather_to_host(a[s:s + step]))
+                     for s in range(0, int(a.shape[0]), step)]
+            return np.concatenate(parts, axis=0)
+    return gather_to_host(a)
+
+
+def _gather_samples_chunked(samples, cap_bytes: int = _SAMPLE_GATHER_CAP_BYTES):
+    return jax.tree.map(lambda a: _gather_sample_leaf(a, cap_bytes), samples)
+
+
 def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
                     model: SelfEnergyModel, drive: Callable, mesh, *,
                     cell_volume: float, nspinor: int, count: int,
@@ -1369,6 +1413,21 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
     if fixed:
         sstep, stheta, n_total = sample_plan(cfg, mtsteps)
         s_end = s_start
+        rho_eq_host_src = None
+        rho_eq_host = None
+        whole_state = (cfg.method in ("rk4", "etdrk4")
+                       or (cfg.method == "magnus2" and cfg.frame == "whole_rho"))
+
+        def _fixed_state(c, s, op):
+            nonlocal rho_eq_host_src, rho_eq_host
+            leaves = carry_to_host(c)
+            if whole_state:
+                return leaves[0], leaves, s
+            if rho_eq_host_src is not op.rho_eq:
+                rho_eq_host = np.asarray(gather_to_host(op.rho_eq))
+                rho_eq_host_src = op.rho_eq
+            return rho_eq_host[None] + leaves[0], leaves, s
+
         for i0, i1, s0, s1 in chunk_plan(sstep, n_total, cfg.chunk, i_start, s_start):
             prog, new = program(("fixed", s1 - s0, i1 - i0), s1 - s0, False)
             carry, samples = prog(carry, ops, params, jnp.asarray(mtsteps[i0:i1]),
@@ -1386,15 +1445,13 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
                         f"unconverged fast part leaves the stiff modes explicit, the step is not "
                         f"the split scheme and its stability is unknown; fix: a smaller dt, more "
                         f"stiff_iter, or stiff_modes = 0")
-            host = jax.tree.map(gather_to_host, samples)
+            host = _gather_samples_chunked(samples)
             host[COUNTERS] = dict(_fixed_counters(cfg, s_start, s1, resume is None),
                                   sample_dsigma=(i1 - i_start) if needs else 0,
                                   new_program=new, jit_cache=_jit_cache_size(programs),
                                   refreshes=refreshed["count"],
                                   refresh_dsigma=refreshed["dsigma"])
-            state = (lambda c=carry, s=s1: (gather_to_host(c[0] if cfg.method in ("rk4", "etdrk4")
-                                                          else ops.rho_eq[None] + c[0]),
-                                            carry_to_host(c), s))
+            state = (lambda c=carry, s=s1, op=ops: _fixed_state(c, s, op))
             on_chunk(i0, i1, host, state, cfg.t0 + s1 * cfg.dt)
             s_end = s1
             if s1 < n_total:
@@ -1406,6 +1463,12 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
     else:
         base = (0, 0, 0) if resume is None else tuple(
             int(gather_to_host(v)) for v in (carry.n_accepted, carry.n_rejected, carry.n_rhs))
+
+        def _dp54_state(c):
+            leaves = carry_to_host(c)
+            # Dp54State leaf 1 is y (leaf 0 is scalar t): avoids double-gathering y.
+            return leaves[1], leaves, 0
+
         for i0 in range(i_start, n_meas, cfg.chunk):
             i1 = min(n_meas, i0 + cfg.chunk)
             last = i1 == n_meas
@@ -1413,7 +1476,7 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
             times = jnp.asarray(mtsteps[i0:i1])
             carry, samples = prog(carry, ops, params, times,
                                   jnp.zeros(i1 - i0, jnp.int64), jnp.zeros(i1 - i0), 0)
-            host = jax.tree.map(gather_to_host, samples)
+            host = _gather_samples_chunked(samples)
             done = [int(gather_to_host(v))
                     for v in (carry.n_accepted, carry.n_rejected, carry.n_rhs)]
             host[COUNTERS] = dict(accepted=done[0] - base[0], rejected=done[1] - base[1],
@@ -1422,7 +1485,7 @@ def run_propagation(cfg: PropagatorConfig, spec: SampleSpec, rho0, ops,
                                   new_program=new, jit_cache=_jit_cache_size(programs),
                                   refreshes=refreshed["count"],
                                   refresh_dsigma=refreshed["dsigma"])
-            state = (lambda c=carry: (gather_to_host(c.y), carry_to_host(c), 0))
+            state = (lambda c=carry: _dp54_state(c))
             t_now = float(gather_to_host(carry.t))
             on_chunk(i0, i1, host, state, t_now)
             if not last:

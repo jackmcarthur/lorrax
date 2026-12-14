@@ -26,22 +26,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: Monotonic ratchet for audited existing direct-slice sites (shrink to 0 as sites clean up).
+#: Exact empirical monotonic ratchet for audited direct-slice sites.
 _RULE_52A_RATCHET: dict[str, int] = {
     "src/centroid/refine_objective.py": 4,  # audited small/IBZ slices
     "src/centroid/refine_probes.py": 4,     # audited probe slices
     "src/centroid/sketch_select.py": 1,     # audited sketch slice
-    "src/gw/qsgw_density.py": 1,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/response_bank.py": 2,           # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/qsgw_density.py": 1,
+    "src/gw/response_bank.py": 2,
 }
 
-#: Monotonic ratchet for existing un-chunked non-leading-axis all_gather sites.
-#: Files actively being fixed by Builders 1 & 2 carry W28E ratchet markers.
+#: Exact empirical monotonic ratchet for audited un-chunked non-leading-axis all_gather sites.
 _RULE_52B_RATCHET: dict[str, int] = {
     "services/distrib_la/src/distrib_la/_panel_matmul.py": 2,
-    "services/symmetry_maps/src/symmetry_maps/qgrid_trs.py": 2,    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "services/symmetry_maps/src/symmetry_maps/unfold_load.py": 4,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/bse/bse_davidson_helpers.py": 2,   # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "services/symmetry_maps/src/symmetry_maps/qgrid_trs.py": 2,
+    "services/symmetry_maps/src/symmetry_maps/unfold_load.py": 4,
     "src/bse/bse_ring_comm.py": 6,
     "src/bse/bse_stack_matvec.py": 4,
     "src/bse/w_ladder.py": 1,
@@ -53,9 +51,8 @@ _RULE_52B_RATCHET: dict[str, int] = {
     "src/file_io/parallel_transport.py": 1,
     "src/file_io/restart_bundle.py": 1,
     "src/gw/lr_channels.py": 2,
-    "src/gw/minimax_screening.py": 2,       # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/minimax_screening.py": 2,
     "src/gw/qsgw_density.py": 3,
-    "src/gw/subtile_stream.py": 12,         # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
     "src/gw/tangential_directions.py": 3,
     "src/isdf/zeta_mubatch.py": 3,
 }

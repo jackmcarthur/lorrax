@@ -186,8 +186,8 @@ def release_cusolvermp_workspace(mesh_xy) -> None:
         fn = getattr(backend_module("cusolvermp"), "release_cusolvermp_workspace", None)
         if fn is not None:
             fn()
-    except Exception:                                          # noqa: BLE001
-        pass
+    except Exception as exc:                                   # noqa: BLE001
+        log.debug("cusolvermp workspace release skipped: %s", exc)
 
 
 def publish_window_hf_reference(kin_ion, sigma_result, static_head, meta, band_slices):
@@ -217,6 +217,40 @@ def _copy_device(tree):
     return jax.tree.map(lambda a: jnp.copy(a) if isinstance(a, jax.Array) else a, tree)
 
 
+def ensure_window_source_psi_mun(wfns):
+    """Materialize ``carrier.psi_mun`` once for TDGW window sources when HBM admits.
+
+    Wave 28 keeps 1x ``psi_nmu`` (``psi_mun=None``) by default on square meshes.
+    TDGW full-rho collision refreshes need both faces on every refresh, so
+    materializing ``psi_mun`` once at setup avoids a full-band ``ppermute``
+    transpose on every collision refresh.
+    """
+    carrier = getattr(wfns, "green_parent", None)
+    if carrier is None or getattr(carrier, "psi_mun", None) is not None:
+        return wfns
+    psi_nmu = getattr(carrier, "psi_nmu", None)
+    if not isinstance(psi_nmu, jax.Array) or psi_nmu.ndim != 4:
+        return wfns
+    sh = getattr(psi_nmu, "sharding", None)
+    mesh_xy = getattr(sh, "mesh", None)
+    spec = getattr(sh, "spec", None)
+    if (mesh_xy is None or tuple(getattr(mesh_xy, "axis_names", ())) != ("x", "y")
+            or int(mesh_xy.shape["x"]) != int(mesh_xy.shape["y"])):
+        return wfns
+    if spec not in (P(None, "x", None, "y"), P(None, None, None, "y")):
+        return wfns
+    from common.gpu_utils import device_budget_bytes
+    from .subtile_stream import nmu_to_mun_face
+    face_bytes = (
+        int(psi_nmu.size) * int(psi_nmu.dtype.itemsize)
+        // max(int(mesh_xy.size), 1)
+    )
+    if face_bytes > int(0.25 * device_budget_bytes()):
+        return wfns
+    carrier = dataclasses.replace(carrier, psi_mun=nmu_to_mun_face(psi_nmu, mesh_xy))
+    return dataclasses.replace(wfns, green_parent=carrier)
+
+
 def publish_window_source(**fields):
     """Hand a Sigma or W stage's objects to every open :class:`observe_window_sigma_source`.
 
@@ -232,12 +266,29 @@ def publish_window_source(**fields):
     copy = lambda a: None if a is None else jnp.copy(a)
     poles = fields.get("poles")
     if poles is not None:
+        if getattr(poles, "host_staged", False) or getattr(poles, "disk_pole_store", None) is not None:
+            raise ValueError(
+                "GATE window_source_host_staged_poles: got: host-staged or disk-backed poles "
+                f"(host_staged={getattr(poles, 'host_staged', False)}, "
+                f"disk_pole_store={getattr(poles, 'disk_pole_store', None) is not None}); "
+                "want: GPU-resident PPMBuildResult arrays; why: TDGW window source copies "
+                "device poles for repeated collision refreshes; fix: keep screening resident "
+                "(observing_window_source forces resident mode) or disable disk poles"
+            )
+        for _fname in ("B_q", "Omega_q", "valid_mask_q", "Wc0_q", "B_odd_q"):
+            _val = getattr(poles, _fname, None)
+            if _val is not None and not isinstance(_val, jax.Array):
+                raise ValueError(
+                    f"GATE window_source_host_staged_poles: got: poles.{_fname} of type "
+                    f"{type(_val).__name__}; want: jax.Array or None; why: TDGW window source "
+                    "requires GPU-resident poles; fix: keep screening resident"
+                )
         fields["poles"] = dataclasses.replace(
             poles, B_q=copy(poles.B_q), Omega_q=copy(poles.Omega_q),
             valid_mask_q=copy(poles.valid_mask_q), Wc0_q=copy(poles.Wc0_q),
             B_odd_q=copy(poles.B_odd_q))
     if "wfns" in fields:
-        fields["wfns"] = _copy_device(fields["wfns"])
+        fields["wfns"] = ensure_window_source_psi_mun(_copy_device(fields["wfns"]))
     if "screening_inputs" in fields:
         inputs = dict(fields["screening_inputs"])
         V = inputs["V_q"]                       # a jax.Array or a q-wedge operator over one

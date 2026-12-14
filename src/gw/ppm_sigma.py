@@ -15,6 +15,7 @@ import dataclasses
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, NamedTuple
+import weakref
 
 import jax
 import jax.numpy as jnp
@@ -3339,7 +3340,7 @@ class InternalBands:
 
 
 def window_sigma_plan(config, *, head=None, session=None, frequencies_abs_ry=None,
-                      window_only: bool = False) -> dict:
+                      window_only: bool = False, host_enk=None, host_occ=None) -> dict:
     """The held plan of :func:`window_sigma_c` from a GW run's config.
 
     ``head``: the run's ``head_correction.HeadSigmaDiag`` (frozen q -> 0 head,
@@ -3354,6 +3355,8 @@ def window_sigma_plan(config, *, head=None, session=None, frequencies_abs_ry=Non
     energies alone.  The rows of the Sigma band prefix outside the window,
     which the sweep evaluates and nobody reads (§9 item 6), take the energy
     of the window's first band at their k, so they add no frequency.
+    ``host_enk`` / ``host_occ``: optional cached host copies of ``wfns.enk``
+    and ``wfns.occ`` (float64) to avoid repeated D2H syncs across refreshes.
     """
     if window_only and frequencies_abs_ry is not None:
         raise ValueError(
@@ -3366,7 +3369,9 @@ def window_sigma_plan(config, *, head=None, session=None, frequencies_abs_ry=Non
                 out_of_grid=config.sigma.out_of_grid, head=head, session=session,
                 frequencies_abs_ry=(None if frequencies_abs_ry is None else
                                     np.asarray(frequencies_abs_ry, np.float64)),
-                window_only=bool(window_only))
+                window_only=bool(window_only),
+                host_enk=(None if host_enk is None else np.asarray(host_enk, np.float64)),
+                host_occ=(None if host_occ is None else np.asarray(host_occ, np.float64)))
 
 
 @lru_cache(maxsize=8)
@@ -3915,8 +3920,23 @@ def window_sigma_c(wfns, poles, window: dict, plan: dict, *, meta, mesh_xy, omeg
                          f"the LUMO ({int(s.b2) - int(s.b0)}) inside the Sigma sum "
                          f"({int(s.nb_sigma_sum)})")
     win = slice(b_lo, b_hi)
-    enk = np.asarray(jax.device_get(wfns.enk), np.float64)
-    occ = np.asarray(jax.device_get(wfns.occ), np.float64)
+    _host_ref = plan.get("_host_tables_ref")
+    if plan.get("host_enk") is not None and plan.get("host_occ") is not None and _host_ref is None:
+        enk = np.asarray(plan["host_enk"], np.float64)
+        occ = np.asarray(plan["host_occ"], np.float64)
+    elif _host_ref is not None and _host_ref() is wfns:
+        enk = plan["_host_enk"]
+        occ = plan["_host_occ"]
+    else:
+        _enk_h, _occ_h = jax.device_get((wfns.enk, wfns.occ))
+        enk = np.asarray(_enk_h, np.float64)
+        occ = np.asarray(_occ_h, np.float64)
+        try:
+            plan["_host_tables_ref"] = weakref.ref(wfns)
+            plan["_host_enk"] = enk
+            plan["_host_occ"] = occ
+        except TypeError:
+            pass
     enk_t = enk.copy()
     if window.get("e_frozen") is not None:
         e_fz = np.asarray(window["e_frozen"], np.float64)

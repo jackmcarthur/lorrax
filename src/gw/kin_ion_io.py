@@ -354,11 +354,8 @@ def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor
     from psp.pseudos import upf_input_note
     deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
     if deck_mem_gb > 0.0:
-        try:
-            from common.gpu_utils import resolve_device_budget_gb
-            resolve_device_budget_gb(deck_mem_gb)
-        except Exception:  # noqa: BLE001
-            pass
+        from common.gpu_utils import resolve_device_budget_gb
+        resolve_device_budget_gb(deck_mem_gb)
     report.environment(wfn=wfn, lines=(
         "Matrix storage : distributed band blocks on the X x Y mesh",
         "Output writer  : SlabIO collective write from the band shards",

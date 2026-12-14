@@ -493,6 +493,12 @@ def build_bse_ring_matvec_full(
                 plan_w_blocks,
             )
             from common.fft_helpers import klead_outer_decode_refusal, make_local_kconv_klead
+            from lxkit import mark_varying, varying_axes
+
+            def _mark_xy(a):
+                have = varying_axes(a)
+                miss = tuple(ax for ax in ("x", "y") if ax not in have)
+                return mark_varying(a, miss) if miss else a
 
             kgrid = (nkx, nky, nkz)
             outer_router = _make_outer_router(mesh_xy, kgrid)
@@ -558,8 +564,8 @@ def build_bse_ring_matvec_full(
                     def _nu_step(j, acc):
                         wr_acc, wa_acc = acc
                         (pv_j, pcA_j), n0 = _take_block((psi_v_Y, psi_c_A_Y), j, bn, nu_loc)
-                        A_r0 = jnp.zeros((nk, n_c, ns, bn), dtype=x_b.dtype)
-                        A_a0 = jnp.zeros((nk, n_v, ns, bn), dtype=x_b.dtype)
+                        A_r0 = _mark_xy(jnp.zeros((nk, n_c, ns, bn), dtype=x_b.dtype))
+                        A_a0 = _mark_xy(jnp.zeros((nk, n_v, ns, bn), dtype=x_b.dtype))
 
                         def _mu_step(i, a_pair):
                             ar, aa = a_pair
@@ -573,7 +579,7 @@ def build_bse_ring_matvec_full(
                         wa_acc = wa_acc + jnp.swapaxes(_decode_v(A_a, pcA_j, sqrt_nk), 0, 1)
                         return wr_acc, wa_acc
 
-                    z_b = jnp.zeros_like(x_b)
+                    z_b = _mark_xy(jnp.zeros(x_b.shape, dtype=x_b.dtype))
                     wr_b, wa_b = lax.fori_loop(0, nn, _nu_step, (z_b, z_b))
                     return carry, (wr_b, wa_b)
 

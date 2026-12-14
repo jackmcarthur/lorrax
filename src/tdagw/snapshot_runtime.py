@@ -148,21 +148,29 @@ def prepare_projected_source(source, mesh, *, rank=8):
     kmq = np.stack([inverse_flat[np.ravel_multi_index(tuple(((ijk - q) % kgrid).T), kgrid)]
                     for q in qijk])
 
+    _vertex_cache: dict[int, tuple] = {}
+
     def vertices(iq):
-        representative = min(int(iq), int(q_negative[iq]))
+        iq_i = int(iq)
+        cached = _vertex_cache.get(iq_i)
+        if cached is not None:
+            return cached
+        representative = min(iq_i, int(q_negative[iq_i]))
         f, stats = factor_fn(V, omega, jnp.asarray(representative, jnp.int32),
-            jnp.asarray(q_negative[representative], jnp.int32), jnp.asarray(iq != representative))
+            jnp.asarray(q_negative[representative], jnp.int32), jnp.asarray(iq_i != representative))
         stats = np.asarray(gather_to_host(stats))
         if not np.isfinite(stats).all() or stats[0] < -1e-10:
             raise ValueError("GATE td_snapshot_coulomb_psd: sketch has nonfinite/negative metric")
         if stats[3] > 1e-10:
             raise ValueError(f"GATE td_snapshot_coulomb_reciprocity: q/-q projected bare "
                              f"interaction mismatch {stats[3]:.3g}")
-        partner = device_put_process_local(kmq[iq], rep)
+        partner = device_put_process_local(kmq[iq_i], rep)
         T = np.asarray(gather_to_host(project_fn(psi, f, partner)))
-        return T, dict(q=int(iq), requested_rank=rank, effective_rank=int(stats[1]),
+        out = (T, dict(q=iq_i, requested_rank=rank, effective_rank=int(stats[1]),
                        omitted_coulomb_trace_fraction=float(stats[2]),
-                       coulomb_pairing_error=float(stats[3]))
+                       coulomb_pairing_error=float(stats[3])))
+        _vertex_cache[iq_i] = out
+        return out
 
     nspin = int(getattr(meta, "nspin", 1))
     nspinor_file = int(getattr(meta, "nspinor_wfnfile", psi.shape[2]))
@@ -348,6 +356,12 @@ def make_snapshot_evaluator(prepared, options):
     n_chi, n_sigma = prepared["nb_chi"], prepared["nb_sigma"]
     nk_pad = ((nk + mesh.size - 1) // mesh.size) * mesh.size
     replicated = lambda value: device_put_process_local(np.asarray(value), rep)
+    gamma_dev = replicated(gamma)
+    spin_weight_dev = replicated(prepared["spin_weight"])
+    partner_devs = [replicated(prepared["kmq"][iq]) for iq in range(nk)]
+    # Cache time-independent bare Coulomb vertices T_base[iq] once at evaluator
+    # setup so repeated Anderson iterates and refreshes never re-factor/project.
+    t_base_cache = {iq: prepared["vertices"](iq) for iq in range(nk)}
 
     def evaluate(basis, *, equilibrium=False, fit_bases=None):
         U, external, rho_a = (np.asarray(basis[k]) for k in ("U", "e", "rho"))
@@ -366,9 +380,9 @@ def make_snapshot_evaluator(prepared, options):
         current_screens = {}
         for iq in range(nk):
             tq = time.perf_counter()
-            T, projection = prepared["vertices"](iq)
+            T_base, projection = t_base_cache[iq]
             partner = prepared["kmq"][iq]
-            T = rotate_pair_vertices(T, U, partner, active)
+            T = rotate_pair_vertices(T_base, U, partner, active)
             t_project = time.perf_counter()
             if (equilibrium or mode == "joint") and options.get("statistics") == "lossless_bath":
                 negative = int(prepared["q_negative"][iq])
@@ -384,11 +398,11 @@ def make_snapshot_evaluator(prepared, options):
             elif equilibrium or mode == "joint":
                 Tdev = device_put_process_local(np.pad(T[:, :n_chi, :n_chi],
                     ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0))), vertex_sh)
-                partner_dev = replicated(partner)
+                partner_dev = partner_devs[iq]
                 def sampler(sites):
                     return np.asarray(gather_to_host(sample_projected(
                         Tdev, energy_dev, density_dev, partner_dev, replicated(sites),
-                        replicated(gamma), replicated(prepared["spin_weight"]))))
+                        gamma_dev, spin_weight_dev)))
                 negative = int(prepared["q_negative"][iq])
                 if options.get("statistics") == "retarded_reference":
                     screen = SS.retarded_reference_snapshot(sampler, fit_sites, check_sites,
@@ -683,6 +697,10 @@ def snapshot_collision(source, ops, *, mesh, k_frac, b_lo, ntr, model,
         record(t0)
 
     def refresh(t, rho, ops_now, params):
+        due_every = (policy.every > 0.0
+                     and float(t) - float(state["t_last"]) >= policy.every * (1.0 - 1e-9))
+        if not due_every and policy.df <= 0.0:
+            return None
         populations = np.asarray(gather_to_host(pops(rho)))[:, :nk]
         due, df, why = C.refresh_due(policy, t, state["t_last"], populations, state["f_last"])
         if not due:
@@ -737,14 +755,18 @@ def snapshot_collision(source, ops, *, mesh, k_frac, b_lo, ntr, model,
         t_hermitian = time.perf_counter()
         trace = np.asarray(out["trace"])
         elapsed = (float(t) - state["t_last"]) / fs
+        d_trace = trace - state["trace_last"]
+        trace_drift_per_fs = (
+            (d_trace / elapsed).tolist() if elapsed > 0.0 else np.zeros_like(d_trace).tolist()
+        )
         rec = dict(n=state["n"] + 1, t_fs=float(t) / fs, df=float(df), why=why,
                    **statistical_status,
                    screening=mode, wall_s=time.perf_counter() - wall, snapshot=snapshot,
                    sweep_s=t_swept - wall, build_s=t_built - t_swept,
                    hermitian_s=t_hermitian - t_built,
                    held_max_mev=float(jnp.max(jnp.abs(held))) * HA_IN_EV * 1e3,
-                   d_trace=(trace - state["trace_last"]).tolist(),
-                   trace_drift_per_fs=((trace - state["trace_last"]) / elapsed).tolist(),
+                   d_trace=d_trace.tolist(),
+                   trace_drift_per_fs=trace_drift_per_fs,
                    q_receipts=[row["screening_receipts"] for row in rows], **diagnostics(out))
         state.update(n=rec["n"], t_last=float(t), f_last=populations, trace_last=trace,
                      basis_last=bases, snapshot_held=held)

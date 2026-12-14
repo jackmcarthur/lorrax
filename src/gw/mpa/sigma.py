@@ -1421,6 +1421,31 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
             layout != "face" and px_m == py_m
             and _lg_ffi.is_lg_project_available(mesh_xy)
         )
+        def _make_panel_program(count, realize_pair, raw_p, orientation="pair"):
+            from distrib_la import gemm_plan
+            # As G's plan: pole columns outside a window's interval are
+            # never contracted, and no warm-up (the plan runs inside the
+            # window executable).  Whole parents per rank contract locally.
+            gemm = None if local else gemm_plan(
+                mesh_xy, m=m, k=width, n=m, nq=count, dtype=np.complex128, layout=layout,
+                enable_active_range=True, warmup=False)
+
+            def body(factors, poles2, ranges, e, t, lg_tables):
+                if orientation != "pair":
+                    # One orientation read, the realization the identity pair: form
+                    # that tile alone on this rank's faces (no transpose exchange).
+                    tile = synthesize_tangential_parents(
+                        *factors, poles2, ranges, e, t, mesh_xy=mesh_xy, gemm=gemm,
+                        layout=layout, weights_fn=weights_fn, active_range=True,
+                        orientation=orientation)
+                    return tile, tile
+                plus, transposed = synthesize_tangential_parents(
+                    *factors, poles2, ranges, e, t, mesh_xy=mesh_xy, gemm=gemm,
+                    layout=layout, weights_fn=weights_fn, active_range=True,
+                    raw_partner=raw_p)
+                return realize_pair(plus, transposed, lg_tables)
+            return jax.jit(body)
+
         native_workspace = 0
         panels = []
         for lo in range(0, nq, bcap):
@@ -1438,42 +1463,16 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 partner_is_untransposed=can_fuse_raw_partner, traced_tables=True)
             identity = bool(realize_pair.is_identity)
             raw_p = bool(getattr(realize_pair, "accepts_raw_partner", False))
-
-            def program(span=(lo, hi), count=count, realize_pair=realize_pair,
-                        raw_p=raw_p, orientation="pair"):
-                from distrib_la import gemm_plan
-                # As G's plan: pole columns outside a window's interval are
-                # never contracted, and no warm-up (the plan runs inside the
-                # window executable).  Whole parents per rank contract locally.
-                gemm = None if local else gemm_plan(
-                    mesh_xy, m=m, k=width, n=m, nq=count, dtype=np.complex128, layout=layout,
-                    enable_active_range=True, warmup=False)
-
-                def body(factors, poles2, ranges, e, t, lg_tables):
-                    if orientation != "pair":
-                        # One orientation read, the realization the identity pair: form
-                        # that tile alone on this rank's faces (no transpose exchange).
-                        tile = synthesize_tangential_parents(
-                            *factors, poles2, ranges, e, t, mesh_xy=mesh_xy, gemm=gemm,
-                            layout=layout, weights_fn=weights_fn, active_range=True,
-                            orientation=orientation)
-                        return tile, tile
-                    plus, transposed = synthesize_tangential_parents(
-                        *factors, poles2, ranges, e, t, mesh_xy=mesh_xy, gemm=gemm,
-                        layout=layout, weights_fn=weights_fn, active_range=True,
-                        raw_partner=raw_p)
-                    return realize_pair(plus, transposed, lg_tables)
-                return jax.jit(body)
             kind = ("synthesis" if weights_fn is _tangential_weights
                     else "synthesis." + weights_fn.__name__)
             panel_cache = {}
 
             def get_kernel(o, static=static, kind=kind, count=count, raw_p=raw_p,
-                           program=program, panel_cache=panel_cache):
+                           realize_pair=realize_pair, panel_cache=panel_cache):
                 if o not in panel_cache:
                     panel_cache[o] = _synthesis_program(
                         (static, kind, count, m, width, raw_p) + (() if o == "pair" else (o,)),
-                        partial(program, orientation=o))
+                        partial(_make_panel_program, count, realize_pair, raw_p, orientation=o))
                 return panel_cache[o]
 
             panels.append(dict(span=(lo, hi), get_kernel=get_kernel,
@@ -5388,7 +5387,7 @@ class MemoryPoleSource:
                 keep_fn = _logical_mu_fn(sharding_4d, n_mu, consume)
                 keep_extra = ()
 
-            def field(a):
+            def field(a, *, consume=consume):
                 if a is None:
                     return None
                 out = _run_priced(keep_fn, a, *keep_extra, mesh=mesh_xy,

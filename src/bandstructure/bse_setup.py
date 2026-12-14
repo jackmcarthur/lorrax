@@ -63,6 +63,7 @@ from .fh_interp import (
     NODE_ROUTES,
     TOP_BLOCK_PAD,
     _get_fold_box_jit,
+    ibz_unfold_cache_key,
     _newton_inv_masked,
     admit_node_route,
     build_fH_R,
@@ -412,7 +413,14 @@ def _project_fine_wfns(lam, U, L, b_min, b_max, nspinor, n_mu, n_mu_out):
     c = U[..., b_min:b_max]
     # Scale the skinny (..., rank, nb_fi) eigenvectors before multiplying by
     # L (..., t_carrier, rank) — avoids a full (..., t_carrier, nb_fi) division pass.
-    nodal = L @ (c / (-lam[..., None, b_min:b_max]))
+    # Guard against zero or positive Gibbs overshoot (f(eps) < 0 on fitted window).
+    neg_lam = -lam[..., None, b_min:b_max]
+    lam_floor = jnp.maximum(
+        1e-12 * jnp.max(jnp.abs(neg_lam), axis=-1, keepdims=True), 1e-12
+    )
+    valid_lam = neg_lam > lam_floor
+    scaled_c = jnp.where(valid_lam, c / jnp.where(valid_lam, neg_lam, 1.0), 0.0)
+    nodal = L @ scaled_c
     if n_mu_out == n_mu:
         # Keep the original projection when its physical width already tiles.
         targets = nodal[..., :nspinor*n_mu, :].reshape(
@@ -842,7 +850,7 @@ def compute_wfns_fi(
         _ckey = ("bse_setup_grid_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
                  grid_plan["cache_key"], int(bs), int(rank), int(nb_co),
                  int(b_min), int(b_max), int(nspinor), int(n_mu), int(mu_out),
-                 bool(return_coeffs), None if ibz_for_start is None else id(ibz_for_start))
+                 bool(return_coeffs), ibz_unfold_cache_key(ibz_for_start))
 
         def _cached_program(route):
             k = (_ckey, route)
@@ -904,7 +912,7 @@ def compute_wfns_fi(
         _ckey = ("bse_setup_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
                  int(bs), int(rank), int(nb_co), int(b_min), int(b_max),
                  int(nspinor), int(n_mu), int(mu_out), bool(return_coeffs),
-                 ws_table["_cache_key"], None if ibz_for_start is None else id(ibz_for_start))
+                 ws_table["_cache_key"], ibz_unfold_cache_key(ibz_for_start))
 
         def _cached_program(route):
             k = (_ckey, route)

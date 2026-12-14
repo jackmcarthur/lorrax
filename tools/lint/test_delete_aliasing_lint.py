@@ -42,21 +42,17 @@ _IDENTITY_CAPABLE_HELPERS = frozenset({
 
 _EXPLICIT_DELETER_PREFIXES = ("release_", "delete_", "drop_", "close_", "free_", "clear_")
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for Rule 5.1A (Builder F-A tracks gw_init.py / screening.py).
 _RULE_51A_RATCHET: dict[str, int] = {
-    "src/bandstructure/fh_interp.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/restart_bundle.py": 2,   # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/downfold_run.py": 1,          # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/gw_init.py": 2,               # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/gw_output.py": 1,             # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/screening.py": 3,             # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/bandstructure/fh_interp.py": 1,
+    "src/file_io/restart_bundle.py": 2,
+    "src/gw/gw_init.py": 1,
+    "src/gw/gw_output.py": 1,
+    "src/gw/screening.py": 1,
 }
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
-_RULE_51B_RATCHET: dict[str, int] = {
-    "src/bandstructure/orbital.py": 2,    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/mpa/sigma.py": 1,             # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-}
+#: Strictly zero across repo (Rule 5.1B: no uncontracted caller-owned parameter deletes).
+_RULE_51B_RATCHET: dict[str, int] = {}
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:

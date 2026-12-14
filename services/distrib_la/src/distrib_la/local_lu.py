@@ -139,16 +139,19 @@ def _workspace_result(a, b, mode):
 def _native_solve(row, a, b):
     """One FFI call for the whole stack.  The handler reads the row-major ``a`` as A^T
     (column-major) and factors it in place; ``b`` goes in as B^T row-major (= B column-major)
-    and comes back as X^T.  ``a``/``b`` alias the factor/solution (no extra n^2 buffer)."""
+    and comes back as X^T.  ``a``/``b`` alias the factor/solution (no extra n^2 buffer).
+    Singular pivots reported via ``info != 0`` poison the corresponding solution slice
+    with NaN (matching ``local_eigh.py``) instead of returning silent garbage."""
     _require_target(row.target)
     b, vec = _as_matrix_rhs(a, b)
     bt = jnp.swapaxes(b, -1, -2)
-    _lu, xt, _info, _workspace = jax.ffi.ffi_call(
+    _lu, xt, info, _workspace = jax.ffi.ffi_call(
         row.target,
         (jax.ShapeDtypeStruct(a.shape, a.dtype), jax.ShapeDtypeStruct(bt.shape, bt.dtype),
          jax.ShapeDtypeStruct(a.shape[:-2], jnp.int32), _workspace_result(a, b, 0)),
         input_output_aliases={0: 0, 1: 1},
         vmap_method="broadcast_all")(a, bt)
+    xt = jnp.where(info[..., None, None] != 0, jnp.nan, xt)
     x = jnp.swapaxes(xt, -1, -2)
     return x[..., 0] if vec else x
 

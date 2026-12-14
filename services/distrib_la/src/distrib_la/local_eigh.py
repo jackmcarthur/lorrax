@@ -324,19 +324,15 @@ def _jacobi_repair_batch(b, w, v, need_retry):
 def _retry_nonfinite_with_jacobi(b, w, v, *, leg: str | None):
     """Retry finite Hermitian matrices whose GPU eigensolve returned non-finite pairs.
 
-    CUDA retries any 2D or batched inexact Hermitian stack (re-solving only the
-    failed slice(s) in a batch) and logs a one-shot structured warning. ROCm
-    retains its measured single-matrix complex128 retry without injecting a host
-    callback into traced graphs (preserving JAX 0.9.1 persistent compile cache).
+    Both CUDA and ROCm retry any 2D or batched inexact Hermitian stack
+    (re-solving only the failed slice(s) in a batch). CUDA logs a one-shot
+    structured warning inside traced graphs; ROCm omits the host callback
+    inside traced graphs (preserving JAX 0.9.1 persistent compile cache).
     Non-finite inputs never trigger a retry and remain non-finite.
     """
-    if leg == "ROCM":
-        if b.ndim != 2 or b.dtype != jnp.complex128:
-            return w, v
-    elif leg == "CUDA":
-        if b.ndim < 2 or b.shape[-1] == 0 or not jnp.issubdtype(b.dtype, jnp.inexact):
-            return w, v
-    else:
+    if leg not in ("ROCM", "CUDA"):
+        return w, v
+    if b.ndim < 2 or b.shape[-1] == 0 or not jnp.issubdtype(b.dtype, jnp.inexact):
         return w, v
     if b.ndim > 2 and math.prod(b.shape[:-2]) == 0:
         return w, v
@@ -378,7 +374,7 @@ def _solve(b):
     """The solve of a full Hermitian stack: the leg's batched target where its row covers the
     stack, else ``jnp.linalg.eigh``. A finite Hermitian matrix whose preferred GPU
     solver returns non-finite pairs is retried by the existing Jacobi owner on
-    this SAME matrix (CUDA: 2D or batched; ROCm: single complex128). Both
+    this SAME matrix (CUDA and ROCm: 2D or batched, real or complex). Both
     failures remain non-finite."""
     row = batched_eigh_row(b.shape, b.dtype)
     if row is None:
@@ -387,7 +383,7 @@ def _solve(b):
         w, v = _native_batched_eigh(row, b[None])
         result = w[0], v[0]
     else:
-        return _native_batched_eigh(row, b)
+        result = _native_batched_eigh(row, b)
     w, v = result
     return _retry_nonfinite_with_jacobi(b, w, v, leg=_process_leg_key())
 

@@ -21,12 +21,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for Rule 5.3B (Builder F-A tracks memory_plan.py).
 _RULE_53B_RATCHET: dict[str, int] = {
-    "src/common/memory_plan.py": 1,      # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/mpa/sigma.py": 2,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/stage_inventory.py": 1,      # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/w_isdf.py": 1,               # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/common/memory_plan.py": 1,
+    "src/gw/mpa/sigma.py": 1,
+    "src/gw/stage_inventory.py": 1,
 }
 
 _RAW_CAP_NAMES = frozenset({"room", "room_before_poles", "lim", "budget"})

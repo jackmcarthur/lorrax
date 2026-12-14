@@ -41,10 +41,8 @@ _STATVFS_OWNERS = frozenset({
     "src/file_io/_slab_io_rank.py",
 })
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
-_RULE_4A_RATCHET: dict[str, int] = {
-    "src/file_io/qe2wfn.py": 2,          # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-}
+#: Monotonic legacy ratchet for raw host RAM / cgroup / disk probes (0 across repo).
+_RULE_4A_RATCHET: dict[str, int] = {}
 
 _RANK_LOCAL_MEM_HELPERS = frozenset({
     "detect_host_ram_budget",
@@ -69,10 +67,9 @@ _RULE_4B_EXEMPT = frozenset({
     "services/lxkit/src/lxkit/deck_doctor.py",  # pure diagnostic text formatter
 })
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for un-agreed memory helpers (Builder F-A tracks isdf_fitting.py).
 _RULE_4B_RATCHET: dict[str, int] = {
-    "src/gw/gw_init.py": 1,              # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/isdf_fitting.py": 1,         # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/gw/isdf_fitting.py": 1,
 }
 
 _DYNAMIC_MEM_PROBES = frozenset({
@@ -84,10 +81,8 @@ _DYNAMIC_MEM_PROBES = frozenset({
     "memory_stats",
 })
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
-_RULE_4C_RATCHET: dict[str, int] = {
-    "src/gw/response_bank.py": 1,        # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-}
+#: Monotonic legacy ratchet for dynamic memory probes inside @lru_cache (0 across repo).
+_RULE_4C_RATCHET: dict[str, int] = {}
 
 _COLLECTIVE_MARKERS = frozenset({
     "SlabIO",
@@ -101,33 +96,17 @@ _COLLECTIVE_MARKERS = frozenset({
 })
 
 _FS_CHECK_FUNCS = frozenset({"exists", "isfile", "is_file", "lexists", "getsize"})
-_RANK0_GUARD_TOKENS = ("process_index", "process_rank", "_rank0", "is_rank0")
+_RANK0_GUARD_TOKENS = ("process_index", "process_rank", "_rank0", "is_rank0", "rank0")
 _RANK0_WRAPPERS = frozenset({"rank0_read_payload", "rank0_read", "rank0_transaction"})
 _RULE_4D_EXEMPT = frozenset({
     "src/file_io/commit_state.py",
     "src/ffi/cpp/gate_one_odr.py",
 })
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for un-agreed FS checks (Builder F-A: qe2wfn.py; excluded PSP: run_nscf.py).
 _RULE_4D_RATCHET: dict[str, int] = {
-    "src/bse/bsemat_export.py": 2,       # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/_slab_io_ffi.py": 1,    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/mpa_store.py": 1,       # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/qe2wfn.py": 1,          # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/restart_bundle.py": 3,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/sigma_checkpoint.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/sigma_output.py": 1,    # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/static_gauge_head.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/tangential_store.py": 3,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/downfold_run.py": 6,         # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/epsmat_export.py": 2,        # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/gw_init.py": 2,              # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/gw_output.py": 2,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/screening.py": 4,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/tangential_screening.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/isdf/galerkin.py": 4,           # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/psp/orbital_magnetization.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/psp/run_nscf.py": 1,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/file_io/qe2wfn.py": 1,
+    "src/psp/run_nscf.py": 1,
 }
 
 
@@ -282,7 +261,7 @@ def _is_rank0_test(test: ast.expr) -> bool:
     s = ast.unparse(test)
     return (
         any(tok in s for tok in _RANK0_GUARD_TOKENS)
-        and ("== 0" in s or "not " in s or "_rank0" in s or "is_rank0" in s)
+        and ("== 0" in s or "not " in s or "_rank0" in s or "is_rank0" in s or s.strip() == "rank0")
     )
 
 
@@ -305,6 +284,9 @@ def scan_unagreed_fs_checks_in_collectives(
                 for a in n.args:
                     if isinstance(a, ast.Name):
                         r0_cbs.add(a.id)
+                for kw in n.keywords:
+                    if isinstance(kw.value, ast.Name):
+                        r0_cbs.add(kw.value.id)
 
         def _walk_fs(node: ast.AST, under_r0: bool) -> None:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not fn:

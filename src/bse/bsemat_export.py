@@ -430,7 +430,8 @@ def require_offgrid_zeta(restart, nk, exciton_Q, *, zeta_lattice):
            "kernel.x; it runs only on a full-zone zeta")
     fix = ("fix: put Q on the restart grid (every N_i Q_i an integer: qflag 2), or rerun GW with "
            "full-zone zeta storage")
-    if not os.path.exists(path):
+    from file_io.commit_state import agreed_path_exists
+    if not agreed_path_exists(path):
         raise ValueError(f"GATE bsemat_finite_q_offgrid: {why}, and {path} is absent. {fix}")
     with ZetaLoader(path, centroid_lattice=zeta_lattice) as zl:
         layout, nq = str(zl.q_layout), int(zl.n_q_on_disk)
@@ -1611,7 +1612,8 @@ def _q0_dipole_rows(ctx, q0_vector, W_flat):
         S_eff, S_d = (np.asarray(f[n][()]) for n in names[2:])
     if q0_vector is None:
         eps0 = os.path.join(os.path.dirname(os.path.abspath(bgw_eps)), "eps0mat.h5") if bgw_eps else None
-        if not eps0 or not os.path.exists(eps0):
+        from file_io.commit_state import agreed_path_exists
+        if not eps0 or not agreed_path_exists(eps0):
             raise ValueError("GATE bsemat_q0_vector: the dipole q0 body is direction dependent; "
                              "give --q0-vector (crystal) or an eps0mat.h5 beside --bgw-eps.")
         with open_h5_settled(eps0, "r") as e:

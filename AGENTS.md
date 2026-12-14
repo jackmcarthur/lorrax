@@ -16,8 +16,8 @@ Before editing code in **GWJAX, ISDF, Screening, Sigma, Downfold, BSE, Centroid
 Refinement, TDGW, or `SlabIO`**, verify your change against all **10 systemic
 bug classes** (full bad-vs-good recipes and measured `80 Ry`/`60k`/`200k`/TDGW/BSE
 receipts in [`docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)).
-Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
-21 currently auto-discovered suites in `tools/lint/`.
+All 28 static AST gates in `tools/lint/test_*.py` are auto-discovered and
+enforced on login nodes by `bash tools/release_check.sh`.
 
 > **Tier-1 GPU-Resident & Tier-2 Host-Resident Preservation Mandate:**
 > Large-scale disk/async staging (`QDiskSpill`, `DiskPoleSource`, `DiskVStaticSource`,
@@ -33,21 +33,21 @@ Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
    `_conj_donate_program`, `_omega_top16_hist_1q`), or route host copies/scans
    through threaded chunked helpers (`common.collectives._parallel_copy_2d`,
    `_map_host_chunks`). *Guards:* `tools/lint/test_host_transfer_chunking_lint.py`,
-   `tools/lint/test_hdf5_slab_io_hygiene.py` *(Rule B, Wave 28E/F)*.
+   `tools/lint/test_hdf5_slab_io_hygiene.py` (Rule B).
 2. **All bulk HDF5 & async contiguous I/O goes strictly through `SlabIO`**
    ([`#12.2`](docs/dev/QUALITY_PATTERNS.md#bug-class-2)) — use
    `SlabIO(..., expected_bytes=...)`, `create_dataset(..., early_alloc=True)`,
    `open_prefetch(...)`, and `write_slab(..., async_contig=True)`; zero raw
    `os.pread`/`os.pwrite`/`H5Dget_offset`/`ALLOC_TIME_EARLY` or private
    `file_io._slab_io_*` imports outside `src/file_io/`. *Guard:*
-   `tools/lint/test_hdf5_slab_io_hygiene.py` *(Rules 1–3 landed; Rule A, Wave 28E/F)*.
+   `tools/lint/test_hdf5_slab_io_hygiene.py` (Rules 1–3 & Rule A).
 3. **Zero off-main-thread JAX / NCCL / MPI / collective-HDF5 dispatch**
    ([`#12.3`](docs/dev/QUALITY_PATTERNS.md#bug-class-3)) — worker threads run
    pure NumPy or pure POSIX I/O on private fds only; keep sticky worker errors
    and agree via `common.collectives.agree_io_error` before any collective;
    drain every submitted future unconditionally in `try/finally` (or
    `with ThreadPoolExecutor`). *Guard:*
-   `tools/lint/test_thread_collective_safety_lint.py` *(Wave 28E/F)*.
+   `tools/lint/test_thread_collective_safety_lint.py`.
 4. **Collective agreement on ALL RAM, GPU room, and filesystem branches**
    ([`#12.4`](docs/dev/QUALITY_PATTERNS.md#bug-class-4)) — single owner
    `src/common/gpu_utils.py` for `/proc/meminfo`, `/sys/fs/cgroup`, and SLURM
@@ -58,7 +58,7 @@ Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
    never double-subtract already-committed (`MAP_POPULATE` / `HOST_BASE`) host
    buffers from live `MemAvailable`. *Guards:*
    `tools/lint/test_collective_determinism_lint.py`,
-   `tools/lint/test_ram_fs_agreement_lint.py` *(Wave 28E/F)*.
+   `tools/lint/test_ram_fs_agreement_lint.py`.
 5. **Safe GPU memory ownership, headroom parity & zero silent HDF5 drops**
    ([`#12.5`](docs/dev/QUALITY_PATTERNS.md#bug-class-5)) — guard potentially
    aliasing deletes with `if out is not inp: inp.delete()`, pass `consume=True`
@@ -69,18 +69,18 @@ Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
    `return None` on corrupt/present HDF5 groups or `OSError`. *Guards:*
    `tools/lint/test_no_replicated_nb2.py`,
    `tools/lint/test_no_device_array_global_caches.py`,
-   `tools/lint/test_hdf5_slab_io_hygiene.py`, plus `test_delete_aliasing_lint.py`,
+   `tools/lint/test_hdf5_slab_io_hygiene.py`, `test_delete_aliasing_lint.py`,
    `test_collective_temp_and_slice_lint.py`,
-   `test_hardcoded_cap_and_headroom_lint.py` *(Wave 28E/F)*.
+   `test_hardcoded_cap_and_headroom_lint.py`.
 6. **Scale-proof chunk & block sizing (`80 Ry` & `200k` safe)**
    ([`#12.6`](docs/dev/QUALITY_PATTERNS.md#bug-class-6)) — never write
    `max(1, tiny_cap // big_dim)` inside collective loops, never floor chunk
    counts at `max(ndev, ...)` on overflow, never use upward exact-divisor loops
    on rough `local_dim`, and decouple `cuSOLVERMp` `LU`/`potrf` blocks
    (`mb = 988 <= _LU_BLOCK_MAX = 1020 < 1024` cliff) from `syevd`'s `256` cap.
-   *Guards:* `tools/lint/test_mesh_divisibility_lint.py`, plus
-   `tools/lint/test_chunk_scaling_lint.py` & `tests/test_chunk_scaling_regression.py`
-   *(Wave 28E/F)*.
+   *Guards:* `tools/lint/test_mesh_divisibility_lint.py`,
+   `tools/lint/test_chunk_scaling_lint.py`, and
+   `tests/unit/test_unit_w28e_gw_bse_hardening.py`.
 7. **Zero silent solver failures, `NaN`-swallowing loops, or unchecked physics substitutions**
    ([`#12.7`](docs/dev/QUALITY_PATTERNS.md#bug-class-7)) — check and NaN-poison
    `info != 0` on **both** eigenvalues and eigenvectors across CUDA and ROCm
@@ -91,7 +91,7 @@ Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
    `except Exception: pass` on physics/budget/provenance; always check
    `scipy.optimize` `.success`. *Guards:* `tools/lint/test_eigh_owner.py`,
    `tools/lint/test_linalg_flag_forwarding.py`,
-   `tools/lint/test_solver_and_error_hygiene_lint.py` *(Wave 28E/F)*.
+   `tools/lint/test_solver_and_error_hygiene_lint.py`.
 8. **Cold-start `< 20 s` & compile-count hygiene**
    ([`#12.8`](docs/dev/QUALITY_PATTERNS.md#bug-class-8)) — zero module-level
    `jax.jit`, zero inline uncached `jax.jit(...)(...)` (including backtrack loops
@@ -102,16 +102,18 @@ Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
    separate `lock_wait_ms` from `disk_load_ms` in `rtc::build`. *Guards:*
    `tools/lint/test_startup_hygiene_lint.py`,
    `tools/lint/test_compile_hygiene_lint.py`,
-   `tools/lint/test_no_device_array_global_caches.py`.
+   `tools/lint/test_no_device_array_global_caches.py`,
+   `tools/lint/test_solver_and_error_hygiene_lint.py` (Rules 8A–8B).
 9. **Tier-1/Tier-2 fast-path preservation, crossover guards & TDGW hot-loop hygiene**
    ([`#12.9`](docs/dev/QUALITY_PATTERNS.md#bug-class-9)) — gate async staging,
    worker pools, and host/disk spills on real HBM/Host pressure (`> 0.85·budget`
    or `placement == "disk"`); gate every asymptotic rewrite on an explicit
    crossover (`N_G > 2.2·N_μ` for 2-GEMM `V_q`); inside iterative/TDGW hot
-   loops, hoist invariant projections (`T_base[iq]`, `psi_mun`) once at setup,
-   eliminate GPU↔CPU ping-pong, and check refresh predicates before
+   loops, hoist invariant projections (`T_base[iq]`, `psi_mun`, host `enk`/`occ`)
+   once at setup, keep host NumPy ops pure NumPy (no GPU bounce), cap sample
+   gathers at `<= 256 MiB`, and check refresh predicates (`due_every`) before
    `gather_to_host`. *Guards:* `tools/lint/test_host_transfer_chunking_lint.py`,
-   `tools/lint/test_compile_hygiene_lint.py` + Tier-1/TDGW regression tests.
+   `tools/lint/test_compile_hygiene_lint.py`, and Tier-1/TDGW regression tests.
 10. **Rank-0 transactions, `P()` replica consensus & scale-only branch testing**
     ([`#12.10`](docs/dev/QUALITY_PATTERNS.md#bug-class-10)) — wrap every rank-0
     I/O block preceding a collective in `rank0_transaction` and open
@@ -123,7 +125,7 @@ Guards marked `*(Wave 28E/F)*` are companion static gates landing alongside the
     by forcing them on small fixtures. *Guards:*
     `tools/lint/test_collective_determinism_lint.py`,
     `tools/lint/test_no_raw_device_put.py`,
-    `tools/lint/test_ram_fs_agreement_lint.py` *(Wave 28E/F)*.
+    `tools/lint/test_ram_fs_agreement_lint.py`.
 
 ## Read first (where things are)
 
@@ -176,8 +178,8 @@ and a small unit layer:
   with stored references and every rank's log scanned for failure signatures.
   It is the verdict for a driver or physics change, and only a compute-node run
   counts.
-- Lint, `tools/lint/`: **auto-discovered static AST lint suites**
-  (`21` landed in `tools/lint/test_*.py`: `test_layering.py`,
+- Lint, `tools/lint/`: **28 auto-discovered static AST lint suites**
+  (`tools/lint/test_*.py`: `test_layering.py`,
   `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`,
   `test_collective_determinism_lint.py`, `test_host_transfer_chunking_lint.py`,
   `test_hdf5_slab_io_hygiene.py`, `test_no_raw_device_put.py`,
@@ -187,8 +189,11 @@ and a small unit layer:
   `test_fft_shardmap_context.py`, `test_runtime_first.py`,
   `test_runtime_cli_imports.py`, `test_env_grammar.py`,
   `test_env_registry.py`, `test_nested_call_arity.py`,
-  `test_crossfile_requests.py`, `test_docs_register.py` — plus Wave 28E/F
-  companion guards for the 10 systemic bug classes above), run on any login node
+  `test_crossfile_requests.py`, `test_docs_register.py`,
+  `test_ram_fs_agreement_lint.py`, `test_thread_collective_safety_lint.py`,
+  `test_collective_temp_and_slice_lint.py`, `test_chunk_scaling_lint.py`,
+  `test_delete_aliasing_lint.py`, `test_hardcoded_cap_and_headroom_lint.py`,
+  and `test_solver_and_error_hygiene_lint.py`), run on any login node
   or CPU host via `bash tools/release_check.sh` (which also runs `pyflakes`
   F821/F823, `input_reference.md` drift, `> 1 MB` blob, secrets, and
   `git status` checks). They are not part of the default pytest set.

@@ -33,26 +33,19 @@ _RULE_3A_SANCTIONED = frozenset({
     "services/lxkit/src/lxkit/memory.py",  # CALIBRATE-only device.memory_stats() diagnostic poller
 })
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
-_RULE_3A_RATCHET: dict[str, int] = {
-    "src/file_io/_slab_io_rank.py": 3,   # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/isdf/zeta_mubatch.py": 2,       # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-}
+#: Monotonic legacy ratchet for Rule 3A (0 across all non-sanctioned files).
+_RULE_3A_RATCHET: dict[str, int] = {}
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
+#: Exact empirical legacy ceiling for Rule 3B (pending-future drains).
 _RULE_3B_RATCHET: dict[str, int] = {
-    "services/minimax/src/minimax/uniform_rule.py": 1,  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/common/collectives.py": 1,                     # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/ffi/fft.py": 2,                                # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/file_io/_slab_io_rank.py": 4,                  # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/gw/ppm_sigma.py": 3,                           # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
+    "src/common/collectives.py": 1,
+    "src/ffi/fft.py": 2,
+    "src/file_io/_slab_io_rank.py": 2,
+    "src/gw/ppm_sigma.py": 1,
 }
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
-_RULE_3C_RATCHET: dict[str, int] = {
-    "src/common/collectives.py": 1,      # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-    "src/isdf/zeta_mubatch.py": 1,       # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-}
+#: Monotonic legacy ratchet for Rule 3C (0 across repo).
+_RULE_3C_RATCHET: dict[str, int] = {}
 
 _BANNED_THREAD_CALLS = frozenset({
     "device_put",

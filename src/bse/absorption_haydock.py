@@ -73,8 +73,29 @@ def _identity(x):
     return x
 
 
-@jax.jit(static_argnames=("matvec_block", "n_iter", "constrain"))
-def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity):
+def _default_inner_real(u, v):
+    return jnp.einsum("a...,a...->a", u.conj(), v).real
+
+
+@lru_cache(maxsize=8)
+def _sharded_inner_real_fn(mesh_xy):
+    """Deterministic ``ordered_psum`` real inner product over ``('x', 'y')`` trial tiles."""
+    from lxkit import ordered_psum
+    x_spec = P(None, "x", "y", None)
+
+    def _local_dot(u, v):
+        loc = jnp.sum(jnp.real(u.conj() * v), axis=(1, 2, 3))
+        return ordered_psum(loc, ("x", "y"))
+
+    return jax.shard_map(
+        _local_dot, mesh=mesh_xy, in_specs=(x_spec, x_spec),
+        out_specs=P(), check_vma=False,
+    )
+
+
+@jax.jit(static_argnames=("matvec_block", "n_iter", "constrain", "inner_real"))
+def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity,
+                            inner_real=_default_inner_real):
     """Run a block Haydock recurrence (no reorthogonalisation).
 
     Parameters
@@ -89,6 +110,8 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity):
         Lanczos vectors so the loop body keeps them on the transition tiles:
         without it the propagator is free to carry them replicated, which costs
         a gather of every vector per step.
+    inner_real : callable ``(u, v) -> (block,)`` real inner product (uses
+        ``ordered_psum`` when called from :func:`haydock_program`).
 
     Returns
     -------
@@ -96,27 +119,37 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity):
     betas  : (block, n_iter) float — β_n = ‖r_n‖ for r_n = (H−α_n)s_n − β_{n−1} s_{n−1}.
     norms  : (block,) float        — ‖d^α‖.
     """
-    flat_shape = (d_block.shape[0], -1)
-    d_flat = d_block.reshape(flat_shape)
-    norms = jnp.linalg.norm(d_flat, axis=1)                                  # (block,)
+    norm2 = jnp.maximum(inner_real(d_block, d_block), 0.0)                   # (block,)
+    norms = jnp.sqrt(norm2)
+    alive0 = norms > 0.0
     bcast = (-1,) + (1,) * (d_block.ndim - 1)
-    s_curr = constrain(d_block / norms.reshape(bcast))
+    safe_norms = jnp.where(alive0, norms, 1.0)
+    s_curr = constrain(jnp.where(
+        alive0.reshape(bcast), d_block / safe_norms.reshape(bcast), 0.0))
     s_prev = constrain(jnp.zeros_like(s_curr))
 
     def body(carry, _):
-        s_curr, s_prev, b_curr = carry
+        s_curr, s_prev, b_curr, alive = carry
         Hs = constrain(matvec_block(s_curr))
-        a = jnp.einsum("a...,a...->a", s_curr.conj(), Hs).real               # (block,)
+        a = jnp.where(alive, inner_real(s_curr, Hs), 0.0)                    # (block,)
         a_b = a.reshape(bcast)
         b_b = b_curr.reshape(bcast)
-        r = constrain(Hs - a_b * s_curr - b_b * s_prev)
-        b_next = jnp.sqrt(jnp.einsum("a...,a...->a", r.conj(), r).real)    # (block,)
-        s_next = constrain(r / b_next.reshape(bcast))
-        return (s_next, s_curr, b_next), (a, b_next)
+        r = constrain(jnp.where(
+            alive.reshape(bcast), Hs - a_b * s_curr - b_b * s_prev, 0.0))
+        b_next_raw = jnp.sqrt(jnp.maximum(inner_real(r, r), 0.0))            # (block,)
+        hs_norm = jnp.sqrt(jnp.maximum(inner_real(Hs, Hs), 0.0))
+        eps_breakdown = 1e-14 * jnp.maximum(hs_norm, 1.0)
+        still_alive = alive & (b_next_raw > eps_breakdown)
+        b_next = jnp.where(still_alive, b_next_raw, 0.0)
+        safe_b = jnp.where(still_alive, b_next_raw, 1.0)
+        s_next = constrain(jnp.where(
+            still_alive.reshape(bcast), r / safe_b.reshape(bcast), 0.0))
+        s_prev_next = constrain(jnp.where(still_alive.reshape(bcast), s_curr, 0.0))
+        return (s_next, s_prev_next, b_next, still_alive), (a, b_next)
 
     init_b = jnp.zeros(d_block.shape[0], dtype=jnp.float64)
-    (_, _, _), (alphas_T, betas_T) = lax.scan(
-        body, (s_curr, s_prev, init_b), None, length=n_iter)
+    (_, _, _, _), (alphas_T, betas_T) = lax.scan(
+        body, (s_curr, s_prev, init_b, alive0), None, length=n_iter)
     # scan stacks along axis 0 → transpose to (block, n_iter)
     return alphas_T.T, betas_T.T, norms
 
@@ -129,6 +162,7 @@ def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_ta
     matvec_stack = build_bse_stack_matvec(mesh_xy, *kgrid, kernel="bse",
                                          exchange_channel=exchange_channel,
                                          factorized_v=bool(factorized_v))
+    inner_real = _sharded_inner_real_fn(mesh_xy)
     rep = NamedSharding(mesh_xy, P())
     m_sharding = (
         (NamedSharding(mesh_xy, P(None, "x", None, "y")),
@@ -152,7 +186,8 @@ def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_ta
 
         return haydock_recursion_block(
             matvec_block, d_seed, n_iter,
-            constrain=lambda x: jax.lax.with_sharding_constraint(x, sh.X))
+            constrain=lambda x: jax.lax.with_sharding_constraint(x, sh.X),
+            inner_real=inner_real)
 
     return _run
 
@@ -227,6 +262,17 @@ def write_haydock_outputs(*, out_prefix, directions, labels, alphas, betas, norm
     else:
         eps1 = np.stack([kramers_kronig_eps1(omegas_Ry, eps2[:, a])
                          for a in range(eps2.shape[1])], axis=1)
+    if not (np.all(np.isfinite(eps2)) and np.all(np.isfinite(eps1))
+            and np.all(np.isfinite(jdos))):
+        raise ValueError(
+            "GATE haydock_nonfinite_spectrum: got non-finite values in Haydock "
+            f"absorption spectrum (eps2_finite={bool(np.all(np.isfinite(eps2)))}, "
+            f"eps1_finite={bool(np.all(np.isfinite(eps1)))}, "
+            f"jdos_finite={bool(np.all(np.isfinite(jdos)))}); "
+            "want all finite spectral entries before writing output files; "
+            "why: writing NaN/Inf silently produces invalid .dat/.h5 with rc=0; "
+            "fix: inspect dipole norms, Haydock (alpha, beta), and eta_eV > 0"
+        )
     # ONE writer.  The (α, β) are replicated, so every rank holds the same
     # spectrum; at P>1 four ranks truncating the same h5 collided ("Unable to
     # synchronously create file (file signature not found)", rc 137 on
@@ -288,8 +334,18 @@ def absorption_from_haydock(
     n_pol, n_iter = alphas.shape
     eps2 = np.zeros((omegas_Ry.size, n_pol), dtype=np.float64)
     for a in range(n_pol):
+        if not (np.isfinite(norms[a]) and norms[a] > 0.0):
+            eps2[:, a] = 0.0
+            continue
+        # Truncate at first Krylov breakdown (betas[a, k] <= 0) so dead trailing
+        # entries never divide by zero or poison the backward continued fraction.
+        n_eff = n_iter
+        if n_iter > 1:
+            dead = np.flatnonzero(betas[a, :n_iter - 1] <= 0.0)
+            if dead.size:
+                n_eff = int(dead[0]) + 1
         cf = np.zeros_like(z)
-        for n in range(n_iter - 1, 0, -1):
+        for n in range(n_eff - 1, 0, -1):
             cf = (betas[a, n - 1] ** 2) / (z - alphas[a, n] - cf)
         g = 1.0 / (z - alphas[a, 0] - cf)
         eps2[:, a] = -pref * (norms[a] ** 2) * g.imag / np.pi

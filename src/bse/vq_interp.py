@@ -442,9 +442,22 @@ def make_v_on_set(zx, policy, log_fn=log.debug):
     ``v_slab_on_set`` byte for byte, so no slab result anywhere can move.
     """
     sys_dim = str((policy or {}).get("sys_dim", "")).strip()
-    if sys_dim != "3":
+    if sys_dim in ("0", "1"):
+        raise ValueError(
+            f"GATE vq_refit_sys_dim: got: sys_dim={sys_dim!r}; want: '2' or '3'; "
+            "why: vq_interp refit only implements 2D slab and 3D bulk Coulomb kernels "
+            "(silently routing 0D/1D into 2D slab truncation produces wrong physics); "
+            "fix: use on-grid BSE or implement 0D/1D truncation in vq_interp.make_v_on_set"
+        )
+    if sys_dim in ("2", ""):
         return lambda qfrac, GS, kind="slab", alpha=None: v_slab_on_set(
             zx, qfrac, GS, kind, alpha)
+    if sys_dim != "3":
+        raise ValueError(
+            f"GATE vq_refit_sys_dim: got: sys_dim={sys_dim!r}; want: '2' or '3'; "
+            "why: unrecognized dimensionality cannot be routed to a Coulomb kernel; "
+            "fix: set sys_dim = 2 or 3 in the deck/restart policy"
+        )
 
     from gw.compute_vcoul import compute_v_q_per_G
     from vcoul import build_v_head_miniBZ_fn_3d
@@ -1338,8 +1351,9 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                 ZG = jax.lax.with_sharding_constraint(ZGq, face3)
                 ZG = jnp.where(jnp.arange(n_mu)[None, :, None] < n_mu_logical, ZG, 0)
                 # S_q = R g_ε(Λ) R^H  (analytic Tikhonov filter of C_q; §12.3)
-                g = lam ** 2 / (lam ** 2
-                                + (eps_tik * lam.max(axis=1, keepdims=True)) ** 2)
+                lam_max = lam.max(axis=1, keepdims=True)
+                denom = lam ** 2 + (eps_tik * lam_max) ** 2
+                g = jnp.where(denom > 0.0, lam ** 2 / jnp.where(denom > 0.0, denom, 1.0), 0.0)
                 S = mm(R * g[:, None, :], R, transb="C")
                 Sc = jnp.conj(S)
                 # V_ref − V_LR in ONE GEMM: conj(ZG) * (v_ref - v_lr) @ ZG^T
@@ -1584,9 +1598,22 @@ def fit_lr_model(des, exclude=None):
     out = {}
     for g in des["specs"]:
         A = des["AtA"][g][sel].sum(0)
-        A = A + RIDGE * (np.trace(A) / A.shape[0]) * np.eye(A.shape[0])
-        out[g] = {key: np.linalg.solve(A, block[sel].sum(0))
-                  for key, block in des['AtY'][g].items()}
+        scale = max(float(np.trace(A)) / max(int(A.shape[0]), 1), 1e-30)
+        A = A + RIDGE * scale * np.eye(A.shape[0])
+        solved = {}
+        for key, block in des["AtY"][g].items():
+            rhs = block[sel].sum(0)
+            try:
+                coef = np.linalg.solve(A, rhs)
+            except np.linalg.LinAlgError:
+                coef = np.linalg.lstsq(A, rhs, rcond=None)[0]
+            if not np.all(np.isfinite(coef)):
+                raise ValueError(
+                    f"GATE vq_interp_lr_singular: non-finite LR fit coefficients "
+                    f"for channel gz={g} (trace={float(np.trace(A)):.3e})"
+                )
+            solved[key] = coef
+        out[g] = solved
     return out
 
 
@@ -2915,8 +2942,9 @@ def _refit_kernels(nk, nb, ns, n_mu, mesh_xy: Mesh):
     """
     from common.gpu_utils import shared_device_room
     from distrib_la import matmul
-    room = int(shared_device_room("BSE refit GEMM"))
-    key = (nk, nb, ns, n_mu, id(mesh_xy), room)
+    from lxkit import memory as _lx_memory
+    room = _lx_memory.bucket(int(shared_device_room("BSE refit GEMM")))
+    key = (nk, nb, ns, n_mu, mesh_xy, room)
     hit = _REFIT_KERNELS.get(key)
     if hit is not None:
         return hit
@@ -3036,7 +3064,7 @@ def _refit_batched_z_kernel(nk: int, nb: int, ns: int, n_mu: int, rank: int,
 def _pad_refit_zeta_for_gflat(zeta, *, n_mu_padded: int, mesh_xy: Mesh):
     """Zero-pad and place one logical ζ slab in the producer's μ layout."""
     n_mu, r_len = (int(v) for v in zeta.shape)
-    key = (id(mesh_xy), n_mu, int(n_mu_padded), r_len)
+    key = (mesh_xy, n_mu, int(n_mu_padded), r_len)
     fn = _REFIT_MU_PAD_KERNELS.get(key)
     if fn is None:
         out = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))

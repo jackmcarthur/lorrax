@@ -25,15 +25,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
-_RULE_6B_RATCHET: dict[str, int] = {
-    "src/bse/vq_interp.py": 1,           # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-}
+#: Strictly zero across repo (Rule 6B: no max(ndev, ndev * (... // ...)) overflow floors).
+_RULE_6B_RATCHET: dict[str, int] = {}
 
-#: W28E ratchet -> shrink to 0 after Builders 1 & 2 merge.
-_RULE_6D_RATCHET: dict[str, int] = {
-    "src/gw/qsgw_head.py": 2,            # W28E ratchet -> shrink to 0 after Builders 1 & 2 merge
-}
+#: Strictly zero across repo (Rule 6D: no hardcoded min(256, TILE_BYTES // ...) ceilings).
+_RULE_6D_RATCHET: dict[str, int] = {}
 
 _NDEV_NAMES = frozenset({"ndev", "n_dev", "n_devices", "world_size", "P"})
 

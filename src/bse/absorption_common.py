@@ -66,13 +66,19 @@ def _dipole_head_program(sharding, d_sharding, out_sharding, pair_axis: bool, pa
                    out_shardings=out_sharding)
 
 
+_DE_CV_ZERO_TOL = 1e-12
+
+
 @lru_cache(maxsize=16)
 def _divide_velocity_program(out_sharding):
-    """Cached ``velocity / delta[None]`` on the dipole's CV-sharded layout."""
+    """Cached ``velocity / delta[None]`` on the dipole's CV-sharded layout (zero-gap safe)."""
     import jax
+    import jax.numpy as jnp
 
     def divide(velocity, delta):
-        return velocity / delta[None]
+        d = delta[None]
+        ok = jnp.abs(d) > _DE_CV_ZERO_TOL
+        return jnp.where(ok, velocity / jnp.where(ok, d, 1.0), 0.0)
 
     return jax.jit(divide, out_shardings=out_sharding)
 
@@ -302,16 +308,20 @@ def exciton_dipoles_distributed(eigenvectors, d_block, n_states: int):
     else:
         d_sharding = out_sharding = sharding
 
-    d_block = jnp.asarray(d_block)
+    is_named = isinstance(sharding, NamedSharding)
+    if is_named:
+        from common.collectives import device_put_process_local
+        if not (isinstance(d_block, jax.Array)
+                and isinstance(getattr(d_block, "sharding", None), NamedSharding)):
+            d_block = device_put_process_local(np.asarray(d_block), d_sharding)
+    else:
+        d_block = jnp.asarray(d_block)
     if n_states == 0:
         return np.zeros((0, int(d_block.shape[0])), np.complex128)
     if n_states <= block:
         prog = _dipole_head_program(sharding, d_sharding, out_sharding, pair_axis, paired, n_states)
         return np.asarray(gather_to_host(prog(eigenvectors, d_block)), dtype=np.complex128)
     out = np.zeros((n_states, int(d_block.shape[0])), np.complex128)
-    is_named = isinstance(sharding, NamedSharding)
-    if is_named:
-        from common.collectives import device_put_process_local
     for i0 in range(0, n_states, block):
         size = min(block, n_states - i0)
         prog = _dipole_block_program(sharding, d_sharding, out_sharding, pair_axis, paired, size)
@@ -967,7 +977,9 @@ def slice_dipole_to_bse_window(dipole_cart, deltaE, n_occ, n_val, n_cond):
             f"GATE dipole_band_window: rectangular deltaE has {de_rows} rows "
             f"< n_occ={n_occ}; cannot form BSE ({n_occ}:{cond_hi}, "
             f"{val_lo}:{n_occ}) energy differences.")
-    d_alpha = v_cv / de_cv[None]
+    de_b = de_cv[None]
+    ok = np.abs(de_b) > _DE_CV_ZERO_TOL
+    d_alpha = np.where(ok, v_cv / np.where(ok, de_b, 1.0), 0.0)
     return d_alpha, de_cv
 
 
@@ -1056,7 +1068,9 @@ def window_dipoles(data, dipole_file, *, n_occ, wfn_path, wfn=None):
     if qp is None:
         if _is_jax_array(velocity) and _is_jax_array(delta):
             return _divide_velocity_program(velocity.sharding)(velocity, delta), delta
-        return velocity / delta[None], delta
+        de_b = np.asarray(delta)[None]
+        ok = np.abs(de_b) > _DE_CV_ZERO_TOL
+        return np.where(ok, np.asarray(velocity) / np.where(ok, de_b, 1.0), 0.0), delta
     if bool(attrs.get("skip_vnl", False)):
         raise ValueError(
             f"GATE bse_qp_dipole_velocity: got {dipole_file} with skip_vnl = "
@@ -1179,15 +1193,29 @@ def project_dipoles(d_alpha, directions):
 def broaden(omegas, centers, weights, width, kind="lorentzian"):
     """Σ_i w_i δ(ω - c_i) with a Lorentzian (half width ``width``) or a Gaussian
     (standard deviation ``width``) of unit area.  ``weights`` (n_centers, n_cols)
-    -> (n_omega, n_cols); all energies in one unit."""
+    -> (n_omega, n_cols); all energies in one unit.
+
+    Both Lorentzian and Gaussian kernels block over ``n_centers`` at
+    :data:`LORENTZ_BLOCK_ELEMENTS` so dense fine grids never materialize an
+    unbounded ``(n_omega, n_centers)`` host array.
+    """
     if kind == "lorentzian":
         return lorentzian_broaden(omegas, centers, weights, width)
     if kind != "gaussian":
         raise ValueError(f"broadening {kind!r}: want lorentzian or gaussian")
-    om = np.asarray(omegas, dtype=np.float64)[:, None]
-    c = np.asarray(centers, dtype=np.float64).reshape(-1)[None, :]
-    g = np.exp(-0.5 * ((om - c) / width) ** 2) / (np.sqrt(2.0 * np.pi) * width)
-    return g @ np.asarray(weights, dtype=np.float64).reshape(c.shape[1], -1)
+    om = np.asarray(omegas, dtype=np.float64)
+    c = np.asarray(centers, dtype=np.float64).reshape(-1)
+    w_arr = np.asarray(weights, dtype=np.float64).reshape(c.size, -1)
+    out = np.zeros((om.size, w_arr.shape[1]), dtype=np.float64)
+    if c.size == 0 or om.size == 0:
+        return out
+    inv_w = 1.0 / float(width)
+    norm = inv_w / np.sqrt(2.0 * np.pi)
+    step = max(1, LORENTZ_BLOCK_ELEMENTS // max(1, om.size))
+    for i in range(0, c.size, step):
+        delta = (om[:, None] - c[None, i:i + step]) * inv_w
+        out += (norm * np.exp(-0.5 * (delta * delta))) @ w_arr[i:i + step]
+    return out
 
 
 @lru_cache(maxsize=16)
@@ -1348,14 +1376,13 @@ def kramers_kronig_eps1(omegas, eps2):
     pref = (2.0 / np.pi) * do
     eps1 = np.empty(n, dtype=np.float64)
     blk = 512
+    tol = 1e-12 * max(float(np.max(w2)), 1.0)
     for i0 in range(0, n, blk):
         i1 = min(i0 + blk, n)
         diff = w2[None, :] - w2[i0:i1, None]                # (i1 - i0, n)
-        rows = np.arange(i1 - i0)
-        cols = rows + i0
-        diff[rows, cols] = 1.0                              # skip principal-value diagonal i == j
-        inv = 1.0 / diff
-        inv[rows, cols] = 0.0
+        pole = np.abs(diff) <= tol                          # skip i == j and w_j == -w_i
+        safe_diff = np.where(pole, 1.0, diff)
+        inv = np.where(pole, 0.0, 1.0 / safe_diff)
         eps1[i0:i1] = 1.0 + pref * (inv @ we)
     return eps1
 

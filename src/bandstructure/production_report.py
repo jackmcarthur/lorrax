@@ -600,11 +600,8 @@ class HTransformProductionReport(ProductionReport):
         # Honor deck memory_per_device_gb (collective across all ranks) and emit MEMORY PLAN.
         deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
         if deck_mem_gb > 0.0:
-            try:
-                from common.gpu_utils import resolve_device_budget_gb
-                resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
-            except Exception:  # noqa: BLE001
-                pass
+            from common.gpu_utils import resolve_device_budget_gb
+            resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
         budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(self.runtime)
         nb_fit = int(n_return_bands) + max(0, int(guard_bands))
         n_nodes_est = max(nb_fit * 22, 64)

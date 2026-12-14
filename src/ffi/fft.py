@@ -56,7 +56,7 @@ __all__ = [
     "KCONV_KLEAD_OUTER_TARGET", "klead_outer_refusal", "make_local_kconv_klead_outer",
     "KCONV_KLEAD_OUTER_DECODE_TARGET", "klead_outer_decode_refusal", "make_local_kconv_klead_outer_decode",
     "PLANE_FFT_GATHER_TARGET", "plane_fft_split", "plane_resident_bytes", "make_plane_fft_gather",
-    "prewarm_gw_kgrid", "prewarm_plane_fft", "prewarm_fourier_pair",
+    "prewarm_gw_kgrid", "prewarm_bse_kgrid", "prewarm_plane_fft", "prewarm_fourier_pair",
 ]
 
 #: NVIDIA mathdx targets (CUDA leg, ``cpp/cufft/kconv_{mathdx,outer}_cuda_ffi.cc``).
@@ -1464,6 +1464,20 @@ def prewarm_plane_fft(mesh: Mesh, nb: int, nc: int, rows: int) -> None:
         _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows)))
     except Exception:  # noqa: BLE001
         pass
+
+
+def prewarm_bse_kgrid(mesh: Mesh, kgrid, ns: int = 1) -> None:
+    """Best-effort background NVRTC prewarm of BSE k-FFT/k-conv cubins at WFN open (CUDA-only)."""
+    try:
+        kg = tuple(int(v) for v in kgrid)
+        if (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
+                and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"):
+            stage_nvrtc_headers()
+            _prewarm_mathdx(mesh, "grid", 5, *kg, int(ns))
+            _prewarm_mathdx(mesh, "grid", 2, *kg, int(ns))
+    except Exception as exc:  # noqa: BLE001
+        import logging
+        logging.getLogger(__name__).debug("[ffi.fft] prewarm_bse_kgrid skipped: %s", exc)
 
 
 def prewarm_gw_kgrid(

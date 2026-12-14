@@ -1029,21 +1029,24 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     mm = lambda a, b, **kw: distrib_la.matmul(
         a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw)
 
+    _gather_small_fn = shard_map(
+        _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
+        out_specs=P(), check_vma=False)
+    _tile_small_fn = shard_map(
+        _tile_small, mesh=mesh, in_specs=(P(),),
+        out_specs=P(None, "x", "y"), check_vma=False)
+
     def _ortho(y):
         # Two-pass Cholesky/eig orthogonalization on the tiny [b, ell, ell] Gram matrix.
         for _ in range(2):
-            gram = shard_map(
-                _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
-                out_specs=P(), check_vma=False)(mm(y, y, transa="C"))
+            gram = _gather_small_fn(mm(y, y, transa="C"))
             gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
             lam, u = distrib_la.eigh_local(gram)
             scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
             keep = lam > (ell * np.finfo(np.float64).eps) * scale
             inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
             t_rep = u * inv_rt[:, None, :]
-            t_face = shard_map(
-                _tile_small, mesh=mesh, in_specs=(P(),),
-                out_specs=P(None, "x", "y"), check_vma=False)(t_rep)
+            t_face = _tile_small_fn(t_rep)
             y = mm(y, t_face)
         return y
 
@@ -1073,9 +1076,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             # condition-number squaring and reuses wh_q = W^H Q_u for free extra steps.
             y = mm(w, v_cur)
             q_u = _ortho(y)
-            r_u = shard_map(
-                _gather_small, mesh=mesh, in_specs=(P(None, "x", "y"),),
-                out_specs=P(), check_vma=False)(mm(q_u, y, transa="C"))
+            r_u = _gather_small_fn(mm(q_u, y, transa="C"))
             dil = jnp.zeros((n_b, 2 * ell, 2 * ell), dtype=jnp.complex128)
             dil = dil.at[:, :ell, ell:].set(r_u)
             dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))

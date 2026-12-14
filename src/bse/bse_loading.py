@@ -733,6 +733,8 @@ def load_bse_data_from_restart_sharded(
                 "q0_head": q0_head,
             }
 
+    from .bse_davidson_helpers import w_q_is_real_in_r
+    _w_r_static_real = bool(need_W and W_q is not None and w_q_is_real_in_r(W_q, mesh_xy))
     data = {
         "psi_c_X": psi_c_X,
         "psi_c_Y": psi_c_Y,
@@ -770,7 +772,8 @@ def load_bse_data_from_restart_sharded(
         "q0_head": q0_head,
         "q0_head_ry": q0_head_ry,
         "w_loaded": bool(need_W),
-        "w_r_static_real": bool(need_W),
+        "w_r_static_real": _w_r_static_real,
+        "_w_r_static_real_verified": True,
         "exchange_channel": exchange_channel,
     }
     # The bundle holds the only references: the densifier pops the coarse W
@@ -834,15 +837,16 @@ def _load_ring_subset(restart_file, n_val, n_cond, px, py, eqp_file=None,
     """Adapt the shared BSE payload to the serial matvec's array names."""
     from common.collectives import resolve_mesh
     from .bse_window import apply_eqp_and_reslice_bands
+    mesh_xy = resolve_mesh()
     data = load_bse_data_from_restart_sharded(
-        restart_file, n_val, n_cond, mesh_xy=resolve_mesh(), input_file=input_file,
+        restart_file, n_val, n_cond, mesh_xy=mesh_xy, input_file=input_file,
         n_occ=n_occ, degeneracy_mode=degeneracy_mode,
         degeneracy_tol_ry=degeneracy_tol_ry, eqp_file=eqp_file)
     if eqp_file is not None and not data["densified"]:
         data["eps_v"], data["eps_c"], _ = apply_eqp_and_reslice_bands(
             restart_file, eqp_file, input_file, data["n_val"], data["n_cond"],
             n_occ, px, py, degeneracy_mode=degeneracy_mode,
-            degeneracy_tol_ry=degeneracy_tol_ry)
+            degeneracy_tol_ry=degeneracy_tol_ry, mesh_xy=mesh_xy)
     data["psi_c"], data["psi_v"] = data["psi_c_X"], data["psi_v_X"]
     data["nk"] = data["nkx"] * data["nky"] * data["nkz"]
     shape = (1, data["n_cond_pad"], data["n_val_pad"], data["nk"])

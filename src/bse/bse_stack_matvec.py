@@ -199,8 +199,9 @@ def _safe_delete_array(arr) -> None:
         try:
             if not arr.is_deleted():
                 arr.delete()
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).debug("buffer delete ignored: %s", exc)
 
 
 class _BseApplier:
