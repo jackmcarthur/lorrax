@@ -132,7 +132,6 @@ __all__ = [
     "disk_q_spill_policy",
     "tier_pin_policy",
     "should_use_disk_q_spill",
-    "QDiskSpill",
     "allocate_q_disk_spill",
     "spill_to_q_disk",
     "ensure_q_host_spill",
@@ -154,6 +153,7 @@ __all__ = [
     "write_q_host_subtile",
     "q_host_spill_nbytes",
     "put_local_device_shards",
+    "prefetch_small_shards_to_host_async",
     "PINNED_BURST_FLUSH_BYTES",
     "clear_collectives_staging_cache",
     # reductions and gathers
@@ -711,6 +711,35 @@ def _double_buf_strip_cap(cap: int | None = None) -> int:
     """Per-strip ceiling for 2-strip double-buffered transfers (``2 * strip <= cap``)."""
     eff = _pinned_burst_cap() if cap is None else max(1, int(cap))
     return max(1, min(eff // 2, 256 * 1024 * 1024))
+
+
+def prefetch_small_shards_to_host_async(arr) -> bool:
+    """Kick off non-blocking PJRT D2H on ``arr`` only when local shards fit ``<= 512 MiB``.
+
+    Single sanctioned owner for small-chunk async D2H prefetching (e.g.
+    overlapping Tier-3 WFN band-chunk conjugation/D2H behind the next main-thread
+    ``wfn.load``).  Refuses to issue unchunked ``copy_to_host_async()`` when the
+    local shard bytes exceed :func:`_pinned_burst_cap` so PJRT's non-shrinking
+    pinned host pool can never balloon.
+    """
+    shards = getattr(arr, "addressable_shards", None)
+    if not shards:
+        return False
+    total_bytes = 0
+    for sh in shards:
+        data = getattr(sh, "data", None)
+        if data is None:
+            return False
+        total_bytes += int(getattr(data, "nbytes", 0))
+    if total_bytes <= 0 or total_bytes > _pinned_burst_cap():
+        return False
+    started = False
+    for sh in shards:
+        data = sh.data
+        if hasattr(data, "copy_to_host_async"):
+            data.copy_to_host_async()
+            started = True
+    return started
 
 
 def _advise_hugepage(arr) -> bool:

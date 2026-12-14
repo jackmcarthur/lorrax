@@ -664,10 +664,10 @@ def _fit_mubatch(
 
     def _overlap_post_mubatch_compiles():
         if vertices == (0,):
-            from common.collectives import QHostSpill as _VQSpill
+            from common.collectives import is_q_spill as _is_vq_spill
             z0 = zetas[0]
             ch0 = channels[0]
-            _v_spill_ahead = bool(precompile_v_host_spill or isinstance(z0.L_q, _VQSpill))
+            _v_spill_ahead = bool(precompile_v_host_spill or _is_vq_spill(z0.L_q))
             if (precompile_n_keep is not None
                     and z0.solver_kind in ('rank_truncate', 'inverse')):
                 z0.precompile_contract_v_ahead(
@@ -730,7 +730,18 @@ def _fit_mubatch(
                     st0.sync()
             else:
                 # One batch of lookahead: β+1 is on the device while β is written.
-                pending = launch(0)
+                # Pre-tile host-placed rows right after launch(β) (donating r) so
+                # _tile_rows executes BEFORE launch(β+1) on the GPU stream and
+                # write_batch(β) runs pure D2H overlapped behind launch(β+1).
+                def _launch_tiled(beta_i: int):
+                    out = launch(beta_i)
+                    uniq = len({id(x) for x in out}) == len(out)
+                    return tuple(
+                        st.prepare_rows(r, consume=uniq) if hasattr(st, "prepare_rows") else r
+                        for st, r in zip(stores, out)
+                    )
+
+                pending = _launch_tiled(0)
                 _overlap_post_mubatch_compiles()
                 for beta in range(n_batch):
                     t0 = time.perf_counter()
@@ -740,10 +751,10 @@ def _fit_mubatch(
                         # before Stage 0(beta+1) allocates D(beta+1), while still
                         # overlapping store.write_batch(beta, rows) with planes_ex(beta+1).
                         jax.block_until_ready(rows)
-                    pending = launch(beta + 1) if beta + 1 < n_batch else None
+                    pending = _launch_tiled(beta + 1) if beta + 1 < n_batch else None
                     with timing.section("zeta_fit.mubatch.zstore_write"):
                         for store, r in zip(stores, rows):
-                            store.write_batch(beta, r)
+                            store.write_batch(beta, r, consume_rows=(len(stores) == 1))
                             if len(stores) > 1:
                                 store.sync()          # one handle's collective writes at a time
                     # r would otherwise retain the last output across the next launch.
@@ -1357,9 +1368,10 @@ def fit_zeta_to_h5(
                     is_cpu=_is_cpu_mesh,
                 )
                 if _c_disk_spill:
+                    _out_ref = output_files.get(v) or next(iter(output_files.values()), "")
                     _c_disk_dir = (
-                        scratch_dir
-                        if scratch_dir
+                        os.path.dirname(os.path.abspath(_out_ref))
+                        if _out_ref
                         else os.path.join(os.getcwd(), "tmp")
                     )
             C_q = c_q_from_psi_sm(
@@ -2176,15 +2188,26 @@ class _Tier3ChannelRunner:
                                 _pass_prog.step()
                             st0.sync()
                 else:
-                    pending = launch(0)
+                    def _launch_pass_tiled(beta_i: int):
+                        out = launch(beta_i)
+                        uniq = len({id(x) for x in out}) == len(out)
+                        return tuple(
+                            st.prepare_rows(r, consume=uniq) if hasattr(st, "prepare_rows") else r
+                            for st, r in zip(self._store_list, out)
+                        )
+
+                    pending = _launch_pass_tiled(0)
                     for beta in range(n_batch):
                         rows = pending
                         if self.is_host_passes:
                             jax.block_until_ready(rows)
-                        pending = launch(beta + 1) if beta + 1 < n_batch else None
+                        pending = _launch_pass_tiled(beta + 1) if beta + 1 < n_batch else None
                         with timing.section("zeta_fit.mubatch.zstore_write"):
                             for st, r in zip(self._store_list, rows):
-                                st.write_batch(beta, r, accumulate=accumulate)
+                                st.write_batch(
+                                    beta, r, accumulate=accumulate,
+                                    consume_rows=(len(self._store_list) == 1),
+                                )
                                 if len(self._store_list) > 1:
                                     st.sync()
                         del r
@@ -2434,12 +2457,11 @@ def stream_parent_psi_and_zstores(
             return _alloc_slab(nb_slab)
 
         def _start_conj_chunk(raw_dev):
-            """Launch non-blocking GPU conjugate (+ async D2H on host-pass tier) so it overlaps next WFN read."""
+            """Launch non-blocking GPU conjugate (+ <=512 MiB async D2H on host-pass tier)."""
             conj_dev = _conj_donate_program(mesh_xy)(raw_dev)
             if is_host_passes:
-                for sh in conj_dev.addressable_shards:
-                    if hasattr(sh.data, "copy_to_host_async"):
-                        sh.data.copy_to_host_async()
+                from common.collectives import prefetch_small_shards_to_host_async
+                prefetch_small_shards_to_host_async(conj_dev)
             return conj_dev
 
         def _finish_conj_chunk(conj_dev):

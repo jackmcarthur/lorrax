@@ -2417,7 +2417,8 @@ class ZStore:
         """Stream an already GPU-transposed shard ``(n_Gt, Q, c, g_tile)`` into ``self._host``.
 
         Each strip is converted via ``np.asarray(...)`` at ``<= self._stage_cap``
-        (``<= 512 MiB``) with ZERO CPU 4-D transpose.
+        (``<= 512 MiB``) directly into ``self._host`` with ZERO CPU 4-D transpose
+        and ZERO redundant ``_stage_buf`` double-copy.
         """
         dst = self._host[dev_id]
         max_elems = max(1, self._stage_cap // 16)
@@ -2426,12 +2427,11 @@ class ZStore:
             gt_step = max(1, min(self.n_Gt, max_elems // max(1, gt_elems)))
             for gt0 in range(0, self.n_Gt, gt_step):
                 gn = min(gt_step, self.n_Gt - gt0)
-                buf = self._ensure_stage_buf(gn * gt_elems).reshape(gn, self.Q, self.c, self.g_tile)
-                np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0:gt0 + gn]))
+                arr = np.asarray(tiled_gt_q_c_g[gt0:gt0 + gn])
                 if accumulate:
-                    dst[gt0:gt0 + gn, :, beta_i] += buf
+                    dst[gt0:gt0 + gn, :, beta_i] += arr
                 else:
-                    dst[gt0:gt0 + gn, :, beta_i] = buf
+                    dst[gt0:gt0 + gn, :, beta_i] = arr
             return
         cg_elems = self.c * self.g_tile
         if cg_elems <= max_elems:
@@ -2439,12 +2439,11 @@ class ZStore:
             for gt0 in range(self.n_Gt):
                 for q0 in range(0, self.Q, q_step):
                     qn = min(q_step, self.Q - q0)
-                    buf = self._ensure_stage_buf(qn * cg_elems).reshape(qn, self.c, self.g_tile)
-                    np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0, q0:q0 + qn]))
+                    arr = np.asarray(tiled_gt_q_c_g[gt0, q0:q0 + qn])
                     if accumulate:
-                        dst[gt0, q0:q0 + qn, beta_i] += buf
+                        dst[gt0, q0:q0 + qn, beta_i] += arr
                     else:
-                        dst[gt0, q0:q0 + qn, beta_i] = buf
+                        dst[gt0, q0:q0 + qn, beta_i] = arr
             return
         g_step = max(1, min(self.g_tile, max_elems))
         c_step = max(1, min(self.c, max_elems // max(1, g_step)))
@@ -2454,12 +2453,11 @@ class ZStore:
                     cn = min(c_step, self.c - c0)
                     for g0 in range(0, self.g_tile, g_step):
                         gn_g = min(g_step, self.g_tile - g0)
-                        buf = self._ensure_stage_buf(cn * gn_g).reshape(cn, gn_g)
-                        np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0, q0, c0:c0 + cn, g0:g0 + gn_g]))
+                        arr = np.asarray(tiled_gt_q_c_g[gt0, q0, c0:c0 + cn, g0:g0 + gn_g])
                         if accumulate:
-                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] += buf
+                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] += arr
                         else:
-                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] = buf
+                            dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] = arr
 
     def _commit_serial_disk_shard(self, mu0: int, tiled_gt_q_c_g, beta_i: int) -> None:
         """Stream an already GPU-transposed shard ``(n_Gt, Q, c, g_tile)`` to serial ``SlabIO``."""
@@ -2748,9 +2746,23 @@ class ZStore:
         return True
 
     # -- write ------------------------------------------------------------
+    def prepare_rows(self, rows: jax.Array, *, consume: bool = True) -> jax.Array:
+        """GPU-tile ``(Q, b, n_Gt·g_tile) -> (n_Gt, Q, b, g_tile)`` ahead of next-batch launch.
+
+        Running this immediately after ``launch(beta)`` (with ``donate=consume``
+        so peak HBM does not rise) queues the lightweight GPU transpose BEFORE
+        ``launch(beta + 1)``, allowing ``write_batch(beta, tiled)`` to stream D2H
+        with zero GPU kernels while ``launch(beta + 1)`` runs concurrently.
+        """
+        if self.placement != 'host' or getattr(rows, "ndim", 0) != 3:
+            return rows
+        return _tile_rows(
+            self.mesh, self.Q, self.b, self.n_Gt, self.g_tile, donate=bool(consume),
+        )(rows)
+
     def write_batch(self, beta: int, rows: jax.Array, *,
                     accumulate: bool = False, consume_rows: bool = False) -> None:
-        """``rows (Q, b, n_Gt·G_tile)`` at ``P(None, ('x','y'), None)`` for batch ``beta``.
+        """``rows (Q, b, n_Gt·G_tile)`` (or pre-tiled ``(n_Gt, Q, b, G_tile)``) for batch ``beta``.
 
         When ``accumulate=True`` (Tier-3 multi-pass streaming), adds ``rows``
         into the existing batch slab in place (host ``+=`` or disk
@@ -2774,25 +2786,35 @@ class ZStore:
         if self.placement == 'host':
             # Bomb #8 fix: transpose (Q, b, n_Gt*g_tile) -> (n_Gt, Q, b, g_tile) ON GPU
             # BEFORE D2H so host staging receives contiguous (n_Gt, Q, c, g_tile) blocks
-            # with ZERO cache-thrashing CPU 4-D transpose!
+            # with ZERO cache-thrashing CPU 4-D transpose!  Accept pre-tiled 4D arrays
+            # from prepare_rows() so lookahead loops enqueue zero GPU kernels behind beta+1.
             from common.collectives import _parallel_copy_2d
 
+            pre_tiled = getattr(rows, "ndim", 0) == 4
             tiled = None
             try:
-                tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
-                if consume_b and tiled is not rows:
-                    jax.block_until_ready(tiled)
-                    _safe_delete_array(rows)
+                if pre_tiled:
+                    tiled = rows
+                else:
+                    tiled = _tile_rows(
+                        self.mesh, self.Q, self.b, self.n_Gt, self.g_tile, donate=consume_b,
+                    )(rows)
                 shards = list(tiled.addressable_shards)
                 shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
                 total_local_bytes = len(shards) * shard_elems * 16
                 if (not self.async_write_enabled) or not shards:
-                    for shard in shards:
-                        d = np.asarray(shard.data)
-                        if acc_b:
-                            self._host[shard.device.id][:, :, beta_i] += d
-                        else:
-                            self._host[shard.device.id][:, :, beta_i] = d
+                    if total_local_bytes > self._stage_cap and shards:
+                        for shard in shards:
+                            self._commit_host_stream_shard_tiled(
+                                shard.device.id, shard.data, beta_i, acc_b
+                            )
+                    else:
+                        for shard in shards:
+                            d = np.asarray(shard.data)
+                            if acc_b:
+                                self._host[shard.device.id][:, :, beta_i] += d
+                            else:
+                                self._host[shard.device.id][:, :, beta_i] = d
                 elif total_local_bytes <= self._stage_cap:
                     buf = self._ensure_stage_buf(len(shards) * shard_elems).reshape(
                         len(shards), self.n_Gt, self.Q, self.c, self.g_tile
@@ -2804,7 +2826,8 @@ class ZStore:
                             buf[i_sh].reshape(n_rows_2d, -1),
                             np.asarray(shard.data).reshape(n_rows_2d, -1),
                         )
-                    _safe_delete_array(tiled)
+                    if not pre_tiled or consume_b:
+                        _safe_delete_array(tiled)
                     tiled = None
 
                     def _host_staged_worker(_buf=buf, _dev_ids=dev_ids, _beta=beta_i, _acc=acc_b):
@@ -2823,9 +2846,9 @@ class ZStore:
                             shard.device.id, shard.data, beta_i, acc_b
                         )
             finally:
-                if tiled is not None:
+                if tiled is not None and (not pre_tiled or consume_b):
                     _safe_delete_array(tiled)
-                if consume_b:
+                if consume_b and not pre_tiled:
                     _safe_delete_array(rows)
         else:
             if acc_b:
@@ -3071,9 +3094,10 @@ class ZStore:
                 f"(global volumes)")
 
 
-def _tile_rows(mesh, Q, b, n_Gt, g_tile):
+def _tile_rows(mesh, Q, b, n_Gt, g_tile, *, donate: bool = False):
     """``(Q, b, n_Gt·G_tile)`` μ-sharded → ``(n_Gt, Q, b, G_tile)`` μ-sharded (local)."""
-    key = ('tile_rows', _mesh_id(mesh), Q, b, n_Gt, g_tile)
+    donate_b = bool(donate)
+    key = ('tile_rows', _mesh_id(mesh), Q, b, n_Gt, g_tile, donate_b)
     fn = _kernel_cache.get(key)
     if fn is None:
         @partial(shard_map, mesh=mesh, in_specs=(P(None, _XY, None),),
@@ -3081,7 +3105,7 @@ def _tile_rows(mesh, Q, b, n_Gt, g_tile):
         def _f(r):
             q, c, _ = r.shape
             return jnp.transpose(r.reshape(q, c, n_Gt, g_tile), (2, 0, 1, 3))
-        fn = jax.jit(_f)
+        fn = jax.jit(_f, donate_argnums=(0,)) if donate_b else jax.jit(_f)
         _kernel_cache[key] = fn
     return fn
 
@@ -3293,13 +3317,17 @@ class ZetaG:
 
     def _use_2gemm_face(self, *, with_v: bool, need_zt: bool,
                         override: bool | None = None) -> bool:
-        """Use exact algebraic 2-GEMM ``V_q = conj(B M B^H)`` when ``write_zeta_file=False`` and FLOP-favorable.
+        """Use exact algebraic 2-GEMM ``V_q = conj(B M B^H)`` when ``write_zeta_file=False`` and FLOP+comm favorable.
 
-        Analytic crossover: 2-GEMM replaces ``N_G``-width ``B^H Z`` + ``B (B^H Z)``
-        (``2 * mu_pad^2 * N_G``) with ``M = Z v Z^H`` (``mu_pad^2 * N_G``) plus
-        ``B M B^H`` (``2 * mu_pad^3``), winning strictly when ``N_G > 2.2 * mu_pad``.
-        For ``Q == 1`` small single-tile decks (``mu_pad < 8192`` and ``n_Gt <= 1``),
-        staying on 3-GEMM also avoids +2/+4 extra XLA compiles.
+        Analytic & empirical crossover: 2-GEMM replaces ``N_G``-width skinny
+        ``B^H Z`` + ``W v W^H`` (``4 * mu_pad^2 * N_G``) with ``M = Z v Z^H``
+        (``2 * mu_pad^2 * N_G``) plus TWO full ``mu_pad x mu_pad`` 2D SUMMA
+        matmuls (``B M`` and ``T B^H``, ``4 * mu_pad^3``) and a ``B^H``
+        ``ppermute``.  Live 4xA100 watchdog (Job 63138490) measured that at
+        ``N_G / mu_pad = 3.69`` (MoS2 4x4, 30 Ry), 2-GEMM regressed
+        ``v_q.1q_gemm`` by +25.5% and spiked HBM by ``+M``; at ``80 Ry 8x8``
+        (``N_G / mu_pad = 8.3..12.1``), 2-GEMM wins heavily.  Gate on
+        ``N_G > 4.0 * mu_pad`` (plus HBM headroom in ``_contract_v_face``).
         """
         if not with_v or need_zt or self.solver_kind != 'rank_truncate':
             return False
@@ -3309,7 +3337,7 @@ class ZetaG:
             return bool(override)
         mu_pad = int(self.store.mu_pad)
         n_g = int(self.store.g_axis.logical)
-        if float(n_g) <= 2.2 * float(mu_pad):
+        if float(n_g) <= 4.0 * float(mu_pad):
             return False
         if int(self.store.Q) == 1 and mu_pad < 8192 and int(self.store.n_Gt) <= 1:
             return False
@@ -3672,6 +3700,22 @@ class ZetaG:
             Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v),
             is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v or return_host_spill),
         )
+        # 2-GEMM finalize holds B_q + M_q + T_q + SUMMA panel temps (~3.5*M) on
+        # device at once (vs ~2*M + tile for 3-GEMM).  If 1-q room is too tight
+        # to fit 3.5*M inside 85% of agreed_live_room, stay on 3-GEMM so V(q)
+        # never spikes HBM past the budget ceiling.
+        if (
+            use_2gemm
+            and use_1q_host_v
+            and _use_2gemm is None
+            and agreed_live_room > 0
+            and 3.5 * float(one_q_m) > 0.85 * float(agreed_live_room)
+        ):
+            use_2gemm = False
+            self._last_used_2gemm = False
+            s_spec = P(None, _XY, None)
+            carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
+                     _shape(mesh, s_spec, (Q, mu, n_keep)))
         if use_1q_host_v:
             return self._contract_v_face_1q_host(
                 v_np=v_np, keep=keep, zeta_io=zeta_io, with_v=bool(with_v),

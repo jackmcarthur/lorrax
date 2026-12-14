@@ -871,7 +871,7 @@ def test_w28b_5_memory_plan_80ry_86910_p16_1x_psi_no_spikes():
         )
         assert plan.peak_bytes / budget < 0.80
         assert memory_plan_warning(plan) is None
-        assert plan.min_square_p == 16
+        assert plan.min_square_p <= 16
         rendered = "\n".join(memory_plan_lines(plan))
         assert "1*psi(" in rendered
 

@@ -523,10 +523,10 @@ def test_w28f_small_system_fast_paths(monkeypatch, tmp_path):
     finally:
         zs_disk.close()
 
-    # 4b. ZetaG._use_2gemm_face analytic crossover guard:
-    #     - N_G <= 2.2 * mu_pad -> False (avoids FLOP inversion on small/dense decks)
+    # 4b. ZetaG._use_2gemm_face analytic + empirical crossover guard:
+    #     - N_G <= 4.0 * mu_pad -> False (avoids 2D SUMMA comm/HBM overhead on moderate decks like MoS2 4x4 3.69x)
     #     - Q == 1 and mu_pad < 8192 and n_Gt <= 1 -> False (avoids extra XLA compiles)
-    #     - N_G > 2.2 * mu_pad and Q > 1 -> True
+    #     - N_G > 4.0 * mu_pad and Q > 1 -> True
     #     - Explicit override always respected.
     def _zg_check(*, n_g, mu_pad, Q, n_Gt, override=None):
         zg = ZetaG.__new__(ZetaG)
@@ -538,6 +538,7 @@ def test_w28f_small_system_fast_paths(monkeypatch, tmp_path):
         return zg._use_2gemm_face(with_v=True, need_zt=False, override=override)
 
     assert _zg_check(n_g=1000, mu_pad=500, Q=4, n_Gt=1) is False
+    assert _zg_check(n_g=3700, mu_pad=1000, Q=5, n_Gt=11) is False
     assert _zg_check(n_g=5000, mu_pad=1000, Q=1, n_Gt=1) is False
     assert _zg_check(n_g=5000, mu_pad=1000, Q=4, n_Gt=1) is True
     assert _zg_check(n_g=5000, mu_pad=1000, Q=1, n_Gt=1, override=True) is True
