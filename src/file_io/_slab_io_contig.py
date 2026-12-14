@@ -3430,6 +3430,9 @@ class QDiskSpill:
     def _worker_err(self, value: BaseException | None) -> None:
         self._scratch.worker_err = value
 
+    def _record_err(self, exc: BaseException) -> None:
+        self._scratch.record_err(exc)
+
     @property
     def _err_surfaced(self) -> bool:
         return bool(self._scratch._err_surfaced)
@@ -4244,6 +4247,9 @@ class ZDiskSpill:
     @_worker_err.setter
     def _worker_err(self, value: BaseException | None) -> None:
         self._scratch.worker_err = value
+
+    def _record_err(self, exc: BaseException) -> None:
+        self._scratch.record_err(exc)
 
     @property
     def _err_surfaced(self) -> bool:
