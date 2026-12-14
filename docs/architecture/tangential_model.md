@@ -292,7 +292,13 @@ CT/TC actions. The Gram cut, the pole budget, the round extent and the CT
 joint span act only on these panels. So the producer selects while
 $W_q(z_a)$, $\partial_sW_q$ and $W_m$ are in hand (`LineSelection`, whole
 parents per rank when their blocks and the $n\times n$ eigensystem fit, else the
-face) and the bank stores the panels (§7). The constructor reads them
+face) and the bank stores the panels (§7). A probed ladder bank
+(`screening_diagrams = w_bse`, see
+[Direct tangential line-panel probing](bse.md#direct-tangential-line-panel-probing))
+supplies those same line panels directly without materializing dense
+$W_q(z_a)$ matrices, recording a per-parent `conjugate_direction`
+(`"conj_q"` at TRIM $q$, `"output"` at non-TRIM $q$) via `conj_q_mask` so
+`line_panel_states` applies the matching conjugate port. The constructor reads them
 (`line_panel_states`) and selects the supports on the imaginary axis from their
 dense samples per round. On the local route both sides run the same one-parent
 eigensolve of $W^\dagger W$ on the same equations, so $Q$ and every count are the ones
@@ -406,7 +412,7 @@ $10^{-12}$. The bare moments are checked where they are produced
 | `n_mu_logical`, `nspinor`, `centroid_digest` | basis identity; the operator is the spin-traced $\mu\times\mu$ charge response for `nspinor` 1, 2 and the four-component kinetic-balance carrier |
 | model: `factor [q, μ, components, Kmax]` complex128, `poles2_ry2 [q, Kmax]` float64, `K [q]` int64 | (W 14) per parent, units Ry$^{3/2}$ and Ry²; inactive columns have $b=0$, $\Lambda=1$ Ry² |
 | bank: `Wc`, `dWc_ds [q, a, μ, μ]` at the dense samples (every id outside the line span $[p_0,p_1)$, rows $a$ skipping it); `M1`, `M3` (+ `M0`, `M2` when ordered); `constant` for photon | dense samples and moments of §2 |
-| bank: `line_<family>_<sid> [q, 1+2S, rows, r]`, photon `…_cross [q, 2S, other rows, r]`; header `line_panels` (span, rows, widths, counts), mask `line_written [q, p₁−p₀]` | one line support's $Q$, then output and action per state of (SP 7), $S=2$ TRS, 4 ordered; `charge` rows in the canonical carrier, photon `C`/`T` rows in the packed sector order; $r$ is the carrier of the sample's widest count |
+| bank: `line_<family>_<sid> [q, 1+2S, rows, r]`, photon `…_cross [q, 2S, other rows, r]`; header `line_panels` (span, rows, widths, counts, optional `conjugate_direction` / `conj_q_mask`), optional `held_samples_omitted`, mask `line_written [q, p₁−p₀]` | one line support's $Q$, then output and action per state of (SP 7), $S=2$ TRS, 4 ordered; `charge` rows in the canonical carrier, photon `C`/`T` rows in the packed sector order; $r$ is the carrier of the sample's widest count; `conjugate_direction` / `conj_q_mask` selects TRIM `"conj_q"` vs non-TRIM `"output"` conjugate ports on probed ladder banks, and `held_samples_omitted` marks banks whose redundant held-out solves were skipped |
 
 A bank of a retired schema (v1, v2: dense line samples) is refused by name, and
 constructor resume then rebuilds it. `write_poles = true` exports $(b,\Lambda)$.
@@ -569,8 +575,8 @@ four-component charge store has its own `representation` row
 | `zero_ritz_policy` | $\lambda\le10^{-6}$ Ry² dropped within $10^{-6}$ factor weight; ordered also `infinite_weight_ok` | yes |
 | `finite_factors_poles` | finite `b`, positive finite active $\Lambda$, exact inert sentinels | yes |
 | `passivity` | V-whitened $-\operatorname{Herm}W_c(i\eta)$ in $[0,I]$ (W 9); ordered reports the anti-Hermitian part | yes |
-| `model_reciprocity` | TRS only: transpose symmetry at transpose-symmetric held samples | yes (TRS) |
-| `held_w` | held $W$, $\partial_sW$ relative errors | diagnostic |
+| `model_reciprocity` | TRS only: transpose symmetry at transpose-symmetric held samples (or against exact symmetric $M_1$ when `held_samples_omitted = true`) | yes (TRS) |
+| `held_w` | held $W$, $\partial_sW$ relative errors (`NOT_MEASURED` when `held_samples_omitted = true`) | diagnostic |
 | `full_m1_defect`, `full_m3_defect` | full-matrix moment defects | WARN only |
 | `capacity` | aggregate live bytes within the device budget; WARN above the $3U$ scaling target, $U=16N_q(n_{\rm spinor}n_\mu)^2/P$ | above budget |
 | `rule_validity`, `sc_rebuild` | bank and Σ certificates cover the current domains; SC rebuilds from current state | yes |

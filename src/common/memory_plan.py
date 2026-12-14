@@ -2052,6 +2052,7 @@ def build_gw_memory_plan(
     host_budget_bytes: float | None = None,
     ranks_per_node: int | None = None,
     host_node_total_bytes: float | None = None,
+    nb_zeta_left: int | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from common.collectives import should_use_disk_q_spill
@@ -2114,6 +2115,7 @@ def build_gw_memory_plan(
         persist_w0=bool(persist_w0), write_zeta_file=bool(write_zeta_file),
         ng_zeta=(int(ng_zeta) if (ng_zeta is not None and int(ng_zeta) > 0) else None),
         screening_diagrams=str(screening_diagrams or "w_rpa").strip().lower(),
+        nb_zeta_left=(int(nb_zeta_left) if (nb_zeta_left is not None and int(nb_zeta_left) > 0) else None),
     )
     eval_kw = dict(
         deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,

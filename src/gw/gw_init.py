@@ -894,13 +894,24 @@ def resolve_zeta_fit_edge(band_slices, zeta_nband):
 	return edge
 
 
-def zeta_fit_band_ranges(band_slices, zeta_nband, *, log=print):
+def _cfg_screening_diagrams(cfg):
+	scr = getattr(cfg, "screening", None)
+	return getattr(scr, "diagrams", None) if scr is not None else None
+
+
+def zeta_fit_band_ranges(band_slices, zeta_nband, *, screening_diagrams=None,
+                         log=print):
 	"""The two band ranges the ISDF ζ fit runs on: ``(left, right)``.
 
 	``left = (b0, b3)`` (all occupied + the Σ conduction window) and
-	``right = (b0, b4)`` (every band the χ0/Σ sums reach).  Both start at
-	band 0: every occupied state sits on both legs, so the deep×deep pairs,
-	each deep band's own |ψ_n|² among them, are fitted.  Until 2026-09-26
+	``right = (b0, b4)`` (every band the χ0/Σ sums reach) for RPA screening.
+	When ``screening_diagrams == 'w_bse'``, the BSE ladder direct kernel
+	reads ``c × c'`` pair densities over the entire screening manifold
+	``[b0, b4_chi)``, so the left leg widens to ``max(b3, b4_chi)`` to keep
+	both legs trained across every ladder band without inflating ``ncond``
+	or the Σ/QP matrix.  Both legs start at band 0: every occupied state sits
+	on both legs, so the deep×deep pairs, each deep band's own |ψ_n|² among
+	them, are fitted.  Until 2026-09-26
 	the right leg started at ``b1 = nocc − nval``, and a deck with
 	``nval < nocc`` left the block [0, b1)² unfitted while Σ still reported
 	those rows (reports/audits_2026-09-25/PAIRS.md).  With ``nval == nocc``
@@ -955,7 +966,15 @@ clears-fh-and-the-tile-null-still-refuses.md`` §3).
 	nothing downstream would notice.  :func:`assert_isdf_window_is_the_max`
 	states the invariant where it can fail; this is why.
 	"""
-	left = (band_slices.b0, band_slices.b3)
+	diag_str = (
+		str(getattr(screening_diagrams, "value", screening_diagrams)).strip().lower()
+		if screening_diagrams is not None else "w_rpa"
+	)
+	left_top = int(band_slices.b3)
+	if diag_str == "w_bse":
+		b4_chi = int(getattr(band_slices, "b4_chi", band_slices.b4))
+		left_top = max(left_top, b4_chi)
+	left = (band_slices.b0, left_top)
 	right = (band_slices.b0, band_slices.b4)
 	if zeta_nband is None:
 		return left, right
@@ -968,7 +987,13 @@ clears-fh-and-the-tile-null-still-refuses.md`` §3).
 			f"{band_slices.b4}).  zeta_nband can only NARROW the ζ-fit "
 			f"window; it cannot move it outside the loaded bands.")
 	assert_qp_matrix_fitted(band_slices, b4_zeta)
-	left = (band_slices.b0, band_slices.b3)
+	if diag_str == "w_bse" and b4_zeta < left_top:
+		raise ValueError(
+			f"GATE w_bse_zeta_nband: zeta_nband={b4_zeta} narrows the ζ fit "
+			f"below the w_bse screening manifold [{band_slices.b0}, {left_top}). "
+			f"The ladder direct kernel requires c×c' pair densities across all "
+			f"screening bands; raise zeta_nband to at least {left_top} or omit it.")
+	left = (band_slices.b0, left_top)
 	right = (band_slices.b0, b4_zeta)
 	log(f"    ζ-fit window DECOUPLED from the band sum: logical physical "
 	    f"edge zeta_nband={b4_zeta}; the loaded band carrier ends at "
@@ -1023,7 +1048,8 @@ def assert_zeta_fit_keeps_occupied(band_slices, band_range_left,
 				f"reach nocc={b2}.")
 
 def check_zeta_fit_windows(energies, band_range_left, band_range_right,
-                           zeta_nband, logical_band_stop, *, log=print):
+                           zeta_nband, logical_band_stop, *,
+                           logical_left_stop=None, log=print):
 	"""ARE THESE TWO WINDOWS POINT-GROUP-INVARIANT SUBSPACES?
 
 	The guard already exists — ``common.band_degeneracy`` — and the BSE has
@@ -1099,6 +1125,10 @@ def check_zeta_fit_windows(energies, band_range_left, band_range_right,
 		if (hi_storage == int(band_range_right[1])
 				and hi_storage > int(logical_band_stop)):
 			return int(logical_band_stop)
+		if (logical_left_stop is not None
+				and hi_storage == int(band_range_left[1])
+				and hi_storage > int(logical_left_stop)):
+			return int(logical_left_stop)
 		return hi_storage
 	for lo, hi_storage, what in (
 			(band_range_left[0], band_range_left[1], "ISDF left window"),
@@ -1458,7 +1488,8 @@ def _resolve_zeta_fit_contract(
 	zeta_edge = resolve_zeta_fit_edge(
 		band_slices, getattr(cfg, "zeta_nband", None))
 	band_range_left, band_range_right = zeta_fit_band_ranges(
-		band_slices, zeta_edge, log=print_fn)
+		band_slices, zeta_edge,
+		screening_diagrams=_cfg_screening_diagrams(cfg), log=print_fn)
 	assert_zeta_fit_keeps_occupied(
 		band_slices, band_range_left, band_range_right)
 	_check_centroid_selection_windows(
@@ -1466,12 +1497,15 @@ def _resolve_zeta_fit_contract(
 	logical_band_stop = (
 		int(zeta_edge) if zeta_edge is not None
 		else int(getattr(meta, "b_id_4_user", 0) or band_slices.b4))
+	logical_left_stop = (
+		int(getattr(meta, "b_id_4_chi_user", 0) or logical_band_stop)
+		if int(band_range_left[1]) > int(band_slices.b3) else None)
 	assert_isdf_window_is_the_max(
 		band_slices, band_range_right, zeta_edge, meta=meta, log=print_fn)
 	check_zeta_fit_windows(
 		getattr(wfn, "energies", None), band_range_left, band_range_right,
 		zeta_edge, logical_band_stop,
-		log=print_fn)
+		logical_left_stop=logical_left_stop, log=print_fn)
 
 	zeta_h5_path = os.path.join(tmp_dir, "zeta_q.h5")
 	_check_zeta_h5_matches_basis(
@@ -1699,6 +1733,7 @@ def _plan_route_g_for_channel(
 	_zeta_left, _zeta_right = zeta_fit_band_ranges(
 		band_slices,
 		resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None)),
+		screening_diagrams=_cfg_screening_diagrams(cfg),
 		log=lambda _message: None)
 	_b_hi_u = int(getattr(meta, "b_id_4_user", 0) or 0)
 	_zl_log = (int(_zeta_left[0]),
@@ -5464,6 +5499,7 @@ def _write_fresh_restart(
         zeta_fit_windows=zeta_fit_band_ranges(
             band_slices,
             _zeta_edge_w,
+            screening_diagrams=_cfg_screening_diagrams(cfg),
             log=lambda _message: None),
         qirr=_qirr,
         file_attrs=file_attrs,

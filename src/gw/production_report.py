@@ -2266,7 +2266,8 @@ class GWProductionReport(ProductionReport):
                 from common.gpu_utils import detect_host_ram_budget
                 _, _host_node_tot, _ranks_per_node = detect_host_ram_budget()
         _diagrams_obj = getattr(getattr(config, "screening", None), "diagrams", "w_rpa")
-        diagrams_val = str(getattr(_diagrams_obj, "value", _diagrams_obj) or "w_rpa")
+        _scr_diag = str(getattr(_diagrams_obj, "value", _diagrams_obj) or "w_rpa").strip().lower()
+        _nb_zeta_left = max(nb_sigma, nb_chi) if _scr_diag == "w_bse" else nb_sigma
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -2281,9 +2282,10 @@ class GWProductionReport(ProductionReport):
             n_pole=n_pole_est, persist_w0=persist_w0,
             include_hartree=include_hartree, self_consistent=is_sc,
             write_zeta_file=write_zeta, restart=restart,
+            screening_diagrams=_scr_diag,
             ranks_per_node=_ranks_per_node,
             host_node_total_bytes=_host_node_tot,
-            screening_diagrams=diagrams_val,
+            nb_zeta_left=_nb_zeta_left,
         )
         self.memory_plan(plan)
         planned = [

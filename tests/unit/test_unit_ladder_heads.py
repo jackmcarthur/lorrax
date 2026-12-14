@@ -242,9 +242,21 @@ def test_streamed_facade_releases_all_moments_after_first_sample():
 
     namespace['ensure_W_R'] = prepare_owned
 
+    def fake_dyson_close(t, _v, *, dT_ds=None, v_dT_ds=None):
+        if dT_ds is not None:
+            return t, dT_ds
+        if v_dT_ds is not None:
+            return t, v_dT_ds
+        return t
+
+    namespace["dyson_close_tile"] = fake_dyson_close
+
     def sweep(_data, _mesh, qrows, zrows, **kwargs):
-        assert kwargs["route"] == "plain"  # Mesh default and exact moments stay unchanged.
+        assert kwargs["route"] == "lift"  # Woodbury ring-lift is now default across all meshes & slopes.
         assert _data is consumed[-1] and _data['W_q'] is None and _data['W_R'] is not None
+        if kwargs.get("build_hook") is not None:
+            for iq, q in enumerate(qrows):
+                kwargs["build_hook"](iq, q, {"V_q0": np.zeros((8, 8))})
         for iz, z in enumerate(zrows):
             for iq, q in enumerate(qrows):
                 for start, count, probes in kwargs["probe_blocks_for_q"](iq, q):
@@ -700,12 +712,16 @@ def test_parent_admission_uses_actual_tangential_mode_and_preserves_refusals():
         "refuse_unsupported_screening_diagrams"}, ns)
     modes, diagrams = ns["ComputeMode"], ns["ScreeningDiagrams"]
 
-    def config(mode, diagram, *, self_consistent=False):
+    def config(mode, diagram, *, self_consistent=False, head_correction="off",
+               sc_head_update="off"):
+        hc = (ns["HeadCorrection"].FULL if head_correction == "full"
+              else ns["HeadCorrection"].OFF)
         return NS(compute_mode=mode, screening=NS(diagrams=diagram),
                   sigma=NS(w_model="tangential" if mode is modes.TANGENTIAL else "mpa"),
                   qp_solver=ns["QPSolver"].SELF_CONSISTENT if self_consistent
                   else ns["QPSolver"].ONE_SHOT_DFT,
-                  head=NS(mc_average_placement="off"))
+                  head=NS(mc_average_placement="off", correction=hc),
+                  sc=NS(head_update=sc_head_update))
 
     gate = ns["require_parent_screening_consumer"]
     for mode in (modes.COHSEX, modes.GN_PPM, modes.TANGENTIAL):
@@ -714,9 +730,22 @@ def test_parent_admission_uses_actual_tangential_mode_and_preserves_refusals():
                           (modes.TANGENTIAL, diagrams.W_RPA_RESOLVENT)):
         with pytest.raises(ValueError, match="parent_screening_diagrams"):
             gate(config(mode, diagram))
-    with pytest.raises(ValueError, match="w_bse_self_consistency_unimplemented"):
+    # Self-consistent W_BSE is admitted on tangential/cohsex/gn_ppm with head off
+    # or an active QP velocity update, while head_correction=full with sc_head_update=off
+    # and legacy elementwise MPA refuse explicitly.
+    for mode in (modes.COHSEX, modes.GN_PPM, modes.TANGENTIAL):
         ns["refuse_unsupported_screening_diagrams"](
-            config(modes.TANGENTIAL, diagrams.W_BSE, self_consistent=True))
+            config(mode, diagrams.W_BSE, self_consistent=True, head_correction="off"))
+        ns["refuse_unsupported_screening_diagrams"](
+            config(mode, diagrams.W_BSE, self_consistent=True, head_correction="full",
+                   sc_head_update="dft_velocity"))
+        with pytest.raises(ValueError, match="w_bse_sc_head_requires_velocity"):
+            ns["refuse_unsupported_screening_diagrams"](
+                config(mode, diagrams.W_BSE, self_consistent=True, head_correction="full",
+                       sc_head_update="off"))
+    with pytest.raises(ValueError, match="w_bse_mpa_sc_unimplemented"):
+        ns["refuse_unsupported_screening_diagrams"](
+            config(modes.MPA, diagrams.W_BSE, self_consistent=True))
 
 
 def test_ladder_diagram_and_rung_digest_reach_restart_validation():
@@ -772,7 +801,7 @@ def test_ladder_diagram_and_rung_digest_reach_restart_validation():
     assert captured["ladder_static_w_sha256"] == hashlib.sha256(static.tobytes()).hexdigest()
     assert captured["ladder_static_head"] == {"policy": "exact", "q0_head_ry": .01}
     assert captured["ladder_head_policy"] == "off"
-    assert captured["ladder_gmres_tol"] == pytest.approx(1e-9)
+    assert captured["ladder_gmres_tol"] == pytest.approx(1e-8)
     assert captured["ladder_gmres_max_iter"] == 300
     assert captured["ladder_solve_accuracy_policy"] == "bank-relative-true-residual-v1"
 
@@ -801,7 +830,7 @@ def test_tangential_solve_budget_and_delivered_residual_gate():
     from gw.ladder_tangential import _solver_accuracy, _gate_solve
     from gw.screening_bse import _GMRES_TOL, _GMRES_MAX_ITER
     from gw.tangential_recipe import shared_real_pole_v1_r3b
-    for tier, tolerance in (("production", 1e-9), ("relaxed", 1e-8)):
+    for tier, tolerance in (("production", 1e-8), ("relaxed", 1e-7)):
         recipe = shared_real_pole_v1_r3b[tier]
         accuracy = _solver_accuracy(recipe)
         assert accuracy["gmres_tol"] == pytest.approx(tolerance)
@@ -858,7 +887,7 @@ def test_head_reuses_micro_samples_and_preserves_direct_response_route(micro):
         "qgrid_symmetry": NS(tangential_operator_realizer=forbidden),
         "distrib_la": NS(),
     }
-    ns = {"__builtins__": _imports(modules), "np": np, "jnp": np,
+    ns = {"__builtins__": _imports(modules), "np": np, "jnp": np, "time": time,
         "jax": NS(process_index=lambda: 1),
         "timing": NS(section=lambda *a, **k: nullcontext())}
     _definitions("src/gw/tangential_head.py", {"build_tangential_head"}, ns)

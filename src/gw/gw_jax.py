@@ -713,7 +713,9 @@ def _report_sampling_and_bands(
         wfn, sym, band_slices.sigma_range, band_slices.sigma_range,
         nspinor=meta.nspinor)
     _zeta_ranges = zeta_fit_band_ranges(
-        band_slices, zeta_fit_edge, log=lambda *args, **kwargs: None)
+        band_slices, zeta_fit_edge,
+        screening_diagrams=config.screening.diagrams,
+        log=lambda *args, **kwargs: None)
     report.auxiliary_files(
         config=config, wfn=wfn, sym=sym, centroids=centroid_basis,
         zeta_ranges=_zeta_ranges, band_slices=band_slices, strict=True)
@@ -1621,6 +1623,9 @@ def _solve_qp_stage(
                     and not _sc_is_bispinor
                 )
             )
+            and coerce_screening_diagrams(
+                getattr(config.screening, "diagrams", ScreeningDiagrams.W_RPA)
+            ) is ScreeningDiagrams.W_RPA
             and not uses_static_photon_response(config)
             and not _sc_has_hc
             and (
@@ -1630,6 +1635,7 @@ def _solve_qp_stage(
         )
         if _v_sc is not None and not _sc_supports_v_host:
             import dataclasses as _dc
+            from file_io.restart_bundle import is_disk_v_source as _is_disk_v
             if _is_disk_v(_v_sc):
                 _v_restored = _v_sc.materialize_device()
                 V_q = _dc.replace(V_q, values=_v_restored) if hasattr(V_q, "values") else _v_restored

@@ -439,7 +439,9 @@ def coerce_screening_diagrams(value) -> ScreeningDiagrams:
 #: Predicates take the resolved :class:`LorraxConfig`.
 #:
 #: SUPPORTED, deliberately absent from this table: ``cohsex``, ``gn_ppm``,
-#: ``tangential`` (shared-pole model) and ``qp_solver = one_shot_dft``.
+#: ``tangential`` (shared-pole model) and both ``qp_solver = one_shot_dft``
+#: and ``qp_solver = self_consistent`` (QSGW-hat, via live per-map RPA rung,
+#: BSE ladder payload, and QP velocity dipoles).
 _W_BSE_REFUSALS: tuple[tuple[str, object, object, str, str, str], ...] = (
     (
         "w_bse_needs_a_screened_mode",
@@ -481,18 +483,33 @@ _W_BSE_REFUSALS: tuple[tuple[str, object, object, str, str, str], ...] = (
         "micro-reducible full-frequency ladder head and its shared-pole fit",
     ),
     (
-        "w_bse_self_consistency_unimplemented",
-        lambda cfg: cfg.qp_solver is QPSolver.SELF_CONSISTENT,
-        lambda cfg: f"qp_solver = {cfg.qp_solver.value}",
-        "qp_solver = one_shot_dft (the default)",
-        "run w_bse single-shot; for a QSGW loop keep screening_diagrams = "
-        "w_rpa until the per-iteration cycle lands",
-        "the ladder reads its kernel W_R back out of the restart file the "
-        "same run just wrote, so every SC iteration needs its own "
-        "persist/reload cycle with its own provenance.  That cycle is not "
-        "built; running without it would feed iteration N's ladder the "
-        "iteration-1 W(0) and report the result as QSGW-hat.  Named "
-        "deferral, DESIGN_2026-08-15.md section 1",
+        "w_bse_mpa_sc_unimplemented",
+        lambda cfg: (cfg.qp_solver is QPSolver.SELF_CONSISTENT
+                     and cfg.compute_mode is ComputeMode.MPA),
+        lambda cfg: f"compute_mode = {cfg.compute_mode.value}, qp_solver = {cfg.qp_solver.value}",
+        "compute_mode = tangential (or cohsex / gn_ppm) for self-consistent W_BSE",
+        "use compute_mode = tangential (the production full-frequency route) "
+        "with qp_solver = self_consistent and screening_diagrams = w_bse",
+        "legacy elementwise MPA writes per-element disk slabs from a restart "
+        "ladder handoff rather than the live in-memory SC ladder path; use "
+        "compute_mode = tangential for full-frequency self-consistent W_BSE",
+    ),
+    (
+        "w_bse_sc_head_requires_velocity",
+        lambda cfg: (
+            cfg.qp_solver is QPSolver.SELF_CONSISTENT
+            and getattr(cfg.head, "correction", HeadCorrection.OFF) is HeadCorrection.FULL
+            and str(getattr(getattr(cfg, "sc", None), "head_update", "off")) == "off"
+        ),
+        lambda cfg: "qp_solver = self_consistent, head_correction = full, sc_head_update = off",
+        "sc_head_update = parallel_transport, interband_commutator, or dft_velocity (or head_correction = off)",
+        "set sc_head_update = parallel_transport / interband_commutator / dft_velocity "
+        "(or provide parallel_transport.h5 / dipole.h5 for automatic selection), "
+        "or set head_correction = off",
+        "the self-consistent micro-reducible BSE ladder Gamma head contracts the "
+        "current map's velocity dipoles against its rotated QP BSE resolvent; "
+        "freezing unrotated DFT dipoles beside a QP-basis ladder operator mixes "
+        "incompatible bases and is refused rather than silently approximated",
     ),
     (
         "w_bse_head_placement_unimplemented",
@@ -3267,7 +3284,8 @@ def _apply_input_envelope(
                  or uses_bare_transverse_tangential(resolved)
                  or uses_full_bispinor_tangential(resolved))
             and bool(resolved.do_G0)
-            and resolved.sigma.w_model == "tangential"
+            and (resolved.sigma.w_model == "tangential"
+                 or resolved.screening.diagrams is ScreeningDiagrams.W_BSE)
             and resolved.head.correction is HeadCorrection.FULL):
         links = resolved.paths.parallel_transport_file
         dipole = os.path.join(resolved.input_dir or ".", "dipole.h5")

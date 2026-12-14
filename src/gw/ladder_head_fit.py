@@ -48,7 +48,8 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     scalar_tol=float(recipe['bank_rule_tolerance'])
     sample_tol=float(recipe['direction_cutoff'])
     static_tol=shared_real_pole_gates_v1_r3b['retained_subspace_moments']['threshold']
-    cap=int(shared_real_pole_v1_r3b[recipe['accuracy']].get('sample_cap',
+    cap=int(shared_real_pole_v1_r3b.get(recipe['accuracy'],
+        shared_real_pole_v1_r3b['production']).get('sample_cap',
         shared_real_pole_v1_r3b['production']['sample_cap']))
     if not np.isfinite([eta,scalar_tol,sample_tol]).all() or min(eta,scalar_tol,sample_tol)<=0:
         raise ValueError('GATE ladder_head_budget: positive finite inherited accuracy budgets required')
@@ -99,17 +100,30 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     # this material's previously failed frequencies or another global grid.
     path=(0j,complex(gap,eta),complex(2*gap,eta))
     fit=set(map(complex,legacy_z))|set(body_fit)|set(path)
-    # Guard the consumer's broadening over the EXISTING physical support
-    # geometry, not only two gaps. Broad sampling lines alone cannot certify
-    # narrower features between them at the eta read by Sigma.
-    real_sites=sorted({float(z.real) for z in fit|held if z.real>0})
-    guard=(0j,*(complex(x,eta) for x in real_sites))
+    # Guard the consumer's broadening over the existing physical support
+    # geometry within the low-energy optical edge [0, 2*gap]. Above 2*gap,
+    # guard midpoints along the existing smooth contour (min Im per real site)
+    # rather than collapsing continuum/plasmon supports down to Im(z) = eta,
+    # where a finite k-grid exposes discrete continuum spikes.
+    low_sites=sorted({float(z.real) for z in fit|held if 0<z.real<=2*gap*(1+1e-12)})
+    guard=(0j,*(complex(x,eta) for x in low_sites))
     midpoints={.5*(a+b):(a,b) for a,b in zip(guard[:-1],guard[1:])}
     held.update(midpoints)
     for i,point in enumerate(guard[1:],1):
         if point not in fit:
             held.add(point)
             midpoints[point]=(guard[i-1],guard[min(i+1,len(guard)-1)])
+    by_x={}
+    for z in fit|held:
+        if z.real>2*gap*(1+1e-12) and z.imag>eta:
+            x=float(z.real)
+            if x not in by_x or z.imag<by_x[x].imag:
+                by_x[x]=complex(z)
+    contour=tuple(by_x[x] for x in sorted(by_x))
+    for a,b in zip(contour[:-1],contour[1:]):
+        m=.5*(a+b)
+        if m not in fit and m not in held:
+            midpoints[m]=(a,b);held.add(m)
     # Body and legacy fitting roles belong to their own constructions. A
     # coincident head-held coordinate stays independent in THIS pencil.
     fit.difference_update(held)
@@ -250,7 +264,9 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
     raise ValueError('GATE ladder_head_refinement_cap: no certified scalar head')
 
 
-def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
+def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity,
+                          live_data=None,live_head_dipole=None,wfn=None,
+                          install_head_resolver=True):
     """Prepare one physical Gamma operator and certify its tangential head.
 
     The locally owned prepared payload and dipole survive adaptive batches;
@@ -259,8 +275,13 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
     import hashlib
     import json
     from pathlib import Path
-    from bse.w_ladder import prepare_ladder_head,LADDER_RESPONSE_CONVENTION
+    from bse.bse_gmres import (RationalKrylovPredictor,
+                             harvest_z_independent_deflation)
+    from bse.w_ladder import (LADDER_DEFLATION_ARNOLDI, LADDER_DEFLATION_RANK,
+                              LADDER_RESPONSE_CONVENTION, _choose_gmres_batch_size,
+                              prepare_ladder_head)
     from bse.head_resolvent import (build_head_rhs,head_prefactor,solve_head_tensor)
+    import jax.numpy as jnp
     from common.collectives import gather_to_host
     from vcoul import CoulombGeometry,get_kernel,scalar_resolvent_head
     from .head_correction import HeadSample,HeadResponseKind
@@ -273,10 +294,21 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
         raise ValueError('GATE ladder_head_policy: the scalar fit requires the full physical head')
     if any(getattr(config.head,name,None) is not None for name in ('vhead','whead_0freq','whead_imfreq')):
         raise ValueError('GATE ladder_head_override: physical response actions cannot fit constant overrides')
-    wfn=head_resolver.wfn
-    operator,data,dipole,delta=prepare_ladder_head(str(restart),mesh,
-        input_file=config.input_file,head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
-        head_n_occ=int(meta.nelec),include_w=True)
+    wfn=wfn if wfn is not None else head_resolver.wfn
+    if live_data is not None:
+        head_dipole_kw = (
+            dict(live_head_dipole=live_head_dipole)
+            if live_head_dipole is not None else
+            dict(head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
+                 head_n_occ=int(meta.nelec))
+        )
+        operator,data,dipole,delta=prepare_ladder_head(None,mesh,
+            input_file=config.input_file,include_w=True,
+            data=live_data,**head_dipole_kw)
+    else:
+        operator,data,dipole,delta=prepare_ladder_head(str(restart),mesh,
+            input_file=config.input_file,head_dipole_path=str(Path(config.input_dir)/'dipole.h5'),
+            head_n_occ=int(meta.nelec),include_w=True)
     rhs=build_head_rhs(dipole,operator.sh,physical_branches=True)
     nk=int(meta.nk_tot)
     pref=head_prefactor(float(meta.cell_volume),nk,int(wfn.nspin),int(meta.nspinor_wfnfile))
@@ -288,13 +320,56 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
     kernel=get_kernel(config.sys_dim)
     tensors,solves={},[]
     symmetric=lambda a:.5*(np.asarray(a)+np.swapaxes(np.asarray(a),-1,-2))
+    # Harvest one z-independent two-level deflation basis on the Gamma head
+    # operator using 6 exact R/A-split dipole seeds [(d_x,0),(d_y,0),(d_z,0),
+    # (0,d_x*),(0,d_y*),(0,d_z*)] (breaks C-parity lock-in AND deflates all 3
+    # degenerate polarizations in ~22 batched matvecs), and keep one persistent
+    # Rational-Krylov predictor + fixed batch_size across all evaluate(z) calls.
+    import time as _time
+    import jax
+    from common import timing as _timing
+    from common.production_report import emit_milestone
+    _t_lh = _time.perf_counter()
+    _t_hd0 = _time.perf_counter()
+    with _timing.section("gw_jax.ladder_head_deflation"):
+        _z_half = jnp.zeros_like(rhs[0])
+        _head_seeds = jax.lax.with_sharding_constraint(
+            jnp.concatenate([
+                jnp.stack([rhs[0], _z_half], axis=0),
+                jnp.stack([_z_half, rhs[1]], axis=0),
+            ], axis=1),
+            operator.sh.X_full,
+        )
+        head_defl, _, _head_defl_info = harvest_z_independent_deflation(
+            operator.matvec, operator.diag_h, operator.operands_fn(data),
+            _head_seeds,
+            n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * LADDER_DEFLATION_RANK),
+            rank=LADDER_DEFLATION_RANK, return_info=True)
+        del _z_half, _head_seeds
+    _t_hdefl = _time.perf_counter() - _t_hd0
+    from lxkit import memory as _lx_memory
+    _p_tot = max(1, int(mesh.size))
+    _rhs_bytes = max(1, int(rhs.size * rhs.dtype.itemsize) // _p_tot)
+    if _lx_memory.run():
+        from runtime.aot_memory import agreed_chunk
+        _room_h = int(agreed_chunk(int(_lx_memory.room(bucketed=False))))
+        _budget_h = min(1 << 30, max(0, _room_h // 6))
+    else:
+        _budget_h = 1 << 30
+    _max_head_anc = min(24, _budget_h // _rhs_bytes)
+    head_pred = (RationalKrylovPredictor(rhs, max_anchors=_max_head_anc)
+                 if _max_head_anc >= 1 else None)
+    _b_cap = _choose_gmres_batch_size(data, mesh, 96, cap=96)
+    _head_batch_size = 3 * max(1, _b_cap // 3)
 
     def evaluate(z):
         log.debug(f'ladder head: solving {len(z)} Gamma frequencies with exact response actions')
         result=solve_head_tensor(operator,data,dipole,z,pref=pref,
             max_iter=_GMRES_MAX_ITER,tol=_GMRES_TOL_TIGHT,rhs=rhs,
             arm='micro_reducible_bse',delta_cvk=delta,
-            with_slope=True,with_moments=not tensors)
+            with_slope=True,with_moments=not tensors,
+            deflation=head_defl,predictor=head_pred,with_reflection=False,
+            batch_size=_head_batch_size)
         if (not np.isfinite(result.resids).all() or np.max(result.resids)>_GMRES_TOL_TIGHT
                 or np.max(result.iters)>=_GMRES_MAX_ITER):
             raise ValueError('GATE ladder_head_solve: exact value/slope/reflection tolerance not met')
@@ -321,18 +396,20 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
             max_iterations=int(np.max(result.iters)),evenness=even))
         return dict(fields,z=np.asarray(z),Xi=xi)
 
-    import time as _time
-    from common import timing as _timing
-    from common.production_report import emit_milestone
-    _t_lh = _time.perf_counter()
     with _timing.section("gw_jax.ladder_head_fit"):
         plan=tangential_head_plan(config,meta.tangential_recipe,material_class='insulator')
-        model,state=fit_ladder_head_actions(evaluate,meta.tangential_recipe,plan_z(plan),gap=gap,mesh=mesh)
+        try:
+            model,state=fit_ladder_head_actions(evaluate,meta.tangential_recipe,plan_z(plan),gap=gap,mesh=mesh)
+        finally:
+            if head_pred is not None:
+                head_pred.clear()
+            head_defl = None
     cache=state['cache'];bare=state['fields']['vc0']
     samples=tuple(HeadSample(vc0=complex(bare),wcoul0=complex(bare+row['Wc']),
         source='bse_resolvent_micro_shared_hermite',omega=z,S_cart=row['Xi'],
         response_kind=HeadResponseKind.MICRO_REDUCIBLE) for z,row in cache.items())
-    head_resolver.install_samples(samples)
+    if install_head_resolver and head_resolver is not None:
+        head_resolver.install_samples(samples)
     point_hash=hashlib.sha256(np.asarray([[z.real,z.imag] for z in cache],dtype='<f8').tobytes()).hexdigest()
     head_identity=dict(identity,head_fit_policy=HEAD_FIT_POLICY,head_support_sha256=point_hash,
         head_gmres_tol=_GMRES_TOL_TIGHT,head_gmres_cap=_GMRES_MAX_ITER)
@@ -381,7 +458,9 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
                                 + (f" (tol {_hf_tol:.0e})" if _hf_tol else "")),
             ("Ritz Gram", f"cond {float(_last_att.get('gram_condition', 0.0)):.2e} "
                           f"(keep {float(_last_att.get('gram_keep', 0.0) or 0.0):.0e}), passive, no PSD repair"),
-            ("GMRES", f"tol {_GMRES_TOL_TIGHT:.0e}, max {_max_it}/{_GMRES_MAX_ITER} iters, "
+            ("GMRES", f"tol {_GMRES_TOL_TIGHT:.0e}, B={_head_batch_size}, "
+                      f"defl {_head_defl_info['r_keep']}/{_head_defl_info['rank']} ({_t_hdefl:.2f} s), "
+                      f"{len(solves)} batches, max {_max_it}/{_GMRES_MAX_ITER} iters, "
                       f"max rel res {_max_res:.2e} [PASS]"),
         ),
     )

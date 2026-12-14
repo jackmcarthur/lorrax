@@ -4364,6 +4364,7 @@ def compute_screening_model(
     release_w0: bool = False,
     _force_host_staged: bool | None = None,
     _coarsen_extreme_tails: bool | None = None,
+    ladder_live_state: dict | None = None,
     print_fn=print,
 ):
     """Build the screening representation consumed by one Sigma ansatz.
@@ -4436,7 +4437,7 @@ def compute_screening_model(
                     centroid_indices=centroid_indices, config=config, meta=meta,
                     mesh_xy=mesh_xy, tensors_filename=tensors_filename,
                     head_resolver=head_resolver, head_channel=head_channel,
-                    print_fn=print_fn)
+                    live_state=ladder_live_state, print_fn=print_fn)
             res = screen_tangential_poles(
                 wfns, V_q, meta, config, mesh_xy=mesh_xy, sym=sym,
                 centroid_indices=centroid_indices, run_dir=run_dir, label=label,
@@ -4526,7 +4527,8 @@ def compute_screening_model(
             mesh_xy=mesh_xy, tensors_filename=tensors_filename,
             head_resolver=head_resolver, head_channel=head_channel,
             static_only=static_only, print_fn=print_fn,
-            include_w=(diagrams is ScreeningDiagrams.W_BSE))
+            include_w=(diagrams is ScreeningDiagrams.W_BSE),
+            live_state=ladder_live_state)
     if diagrams is not ScreeningDiagrams.W_RPA:
         # EXHAUSTIVENESS, not defensive programming.  A member added to
         # ScreeningDiagrams without a branch here would otherwise fall into
