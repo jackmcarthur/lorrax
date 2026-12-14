@@ -309,7 +309,7 @@ def test_native2d_cholesky_and_lu_parity_and_hlo(mesh2x2):
     from distrib_la import _native2d as n2d
 
     b_cap, j_cap = n2d.block_size_for(8192, 2, 2)
-    assert 64 <= b_cap <= 256 and b_cap * j_cap == 8192 and (8192 // 2) % b_cap == 0
+    assert 64 <= b_cap <= n2d._CHOL_BLOCK_MAX and b_cap * j_cap == 8192 and (8192 // 2) % b_cap == 0
 
     rng = np.random.default_rng(101)
     for dt in (np.float64, np.complex128):

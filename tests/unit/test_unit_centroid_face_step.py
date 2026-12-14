@@ -491,7 +491,7 @@ def test_bounded_transients_change_nothing(monkeypatch):
     n_probe, n_left, n_g = problem.couplings.shape[1], t.LEFT[1] - t.LEFT[0], s.live.shape[1]
     monkeypatch.setattr(rf, "_CAPS_TILE_BYTES", 4 * n_probe * 1 * len(rows) * 16)    # 4 left bands per tile
     assert n_left == 6                                                               # two tiles, two zero bands
-    monkeypatch.setattr(rf, "_EXACT_PHASE_BYTES", 48 * n_g * 7)                      # 7 points per chunk
+    monkeypatch.setattr(rf, "_EXACT_PHASE_BYTES", 16 * n_g * 7)                      # 7 points per chunk (16 B/G)
     assert len(rows) == 20                                                           # three chunks, one zero point
     grid = es_nufft.oversampled_grid(_g_bounds_from_miller(s.miller, s.live), w=8, sigma=2.0)
     monkeypatch.setattr(rf, "_GRID_BUILD_BYTES", 3 * int(np.prod(grid)) * 16)        # 3 of the 7 channels per build

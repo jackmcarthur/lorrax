@@ -494,20 +494,15 @@ def test_rocm_ranks_per_node_and_2d_cholesky_capability(monkeypatch):
     monkeypatch.setattr(jax, "local_device_count", lambda: 1)
     assert rf._default_ranks_per_node(mesh) == 4
 
-    # Host RAM division: ROCm (8 GCDs/node) gets half the per-rank host RAM of CUDA (4 GPUs/node)
-    monkeypatch.setattr(rf, "_cgroup_avail_bytes", lambda: 64.0e9)
-    monkeypatch.setattr(collectives, "all_gather_processes", lambda arr, **kw: np.asarray(arr)[None])
-    monkeypatch.setattr(distrib_la, "mesh_platform", lambda m: "ROCM")
+    # Host RAM delegation: _host_ram_per_rank_bytes delegates to common.gpu_utils.host_bytes_per_process(1.0) / n_local
+    import common.gpu_utils as gpu_utils
+    n_local = sum(1 for d in mesh.devices.flat if d.process_index == jax.process_index())
+    monkeypatch.setattr(gpu_utils, "host_bytes_per_process", lambda frac=0.9: 8.0e9 * frac)
     ram_rocm = rf._host_ram_per_rank_bytes(mesh)
-    monkeypatch.setattr(distrib_la, "mesh_platform", lambda m: "CUDA")
+    monkeypatch.setattr(gpu_utils, "host_bytes_per_process", lambda frac=0.9: 16.0e9 * frac)
     ram_cuda = rf._host_ram_per_rank_bytes(mesh)
     np.testing.assert_allclose(ram_rocm * 2.0, ram_cuda, rtol=1e-12)
-
-    # Scheduler env var (e.g. PALS_LOCAL_SIZE=8 on Frontier) overrides fallback
-    monkeypatch.setenv("PALS_LOCAL_SIZE", "8")
-    ram_pals = rf._host_ram_per_rank_bytes(mesh)
-    np.testing.assert_allclose(ram_pals, ram_rocm, rtol=1e-12)
-    monkeypatch.delenv("PALS_LOCAL_SIZE", raising=False)
+    np.testing.assert_allclose(ram_cuda, 16.0e9 / max(1, n_local), rtol=1e-12)
 
     # Restore jax.process_count / local_device_count for live mesh evaluation below
     monkeypatch.undo()

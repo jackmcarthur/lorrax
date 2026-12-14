@@ -750,18 +750,62 @@ def _trs_g_gather_map(miller_src: np.ndarray, live_src: np.ndarray, k_src: np.nd
     return src_idx, valid_dst, bool(is_bij)
 
 
+def _plan_sharded_probe_batches(
+    nl: int,
+    nr: int,
+    n_p: int,
+    n_s: int,
+    m_r: int,
+    ng_pad: int,
+    ng_p: int,
+    n_dev: int,
+    budget: float,
+) -> tuple[int, int, int, int]:
+    """Return ``(lb_loc, pb, nbt, xi_stage_p)`` for :func:`project_probes_sharded`.
+
+    Scales FFT grid & ``all_to_all`` buffers directly with live ``budget`` (no hardcoded
+    512 MiB / 2 GiB caps on 80 GB GPUs) and decouples compute probe batching ``pb`` from
+    the ``<= 256 MiB`` PJRT H2D ``xi`` staging strip ``xi_stage_p``.
+    """
+    bud = max(1.0, float(budget))
+    grid_budget = int(0.08 * bud)
+    fft_budget = int(0.12 * bud)
+    tg_budget = min(2 << 30, int(0.06 * bud))
+    c_budget = min(1 << 30, int(0.03 * bud))
+
+    target_pb = min(int(n_p), 8)
+    lb_by_grid = max(1, int(grid_budget // max(1, int(n_s) * int(m_r) * 16)))
+    lb_by_g = max(1, int(tg_budget // max(1, int(n_s) * int(ng_pad) * 16)))
+    lb_by_c = max(1, int(c_budget // max(1, int(n_dev) * int(nr) * 16)))
+    while target_pb > 4 and int(fft_budget // max(1, target_pb * int(n_s) * int(m_r) * 16)) < 4:
+        target_pb = max(4, target_pb // 2)
+    lb_for_pb = max(1, int(fft_budget // max(1, target_pb * int(n_s) * int(m_r) * 16)))
+    lb_loc = max(1, min(-(-int(nl) // max(1, int(n_dev))), lb_by_grid, lb_by_g, lb_by_c, lb_for_pb))
+    lb_tot = lb_loc * max(1, int(n_dev))
+
+    pb_by_tg = max(1, int(tg_budget // max(1, lb_loc * int(n_s) * int(ng_pad) * 16)))
+    pb_by_fft = max(1, int(fft_budget // max(1, lb_loc * int(n_s) * int(m_r) * 16)))
+    pb_by_c = max(1, int(c_budget // max(1, lb_tot * int(nr) * 16)))
+    pb_cap = max(1, min(int(n_p), pb_by_tg, pb_by_fft, pb_by_c))
+    nbt = -(-int(n_p) // pb_cap)
+    pb = -(-int(n_p) // nbt)
+    xi_stage_p = max(1, min(pb, int((256 << 20) // max(1, int(ng_p) * 16))))
+    return lb_loc, pb, nbt, xi_stage_p
+
+
 def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, lb_loc: int, pb: int, nbt: int,
-                           n_p: int, nr: int):
+                           n_p: int, nr: int, xi_stage_p: int | None = None):
     """Compiled constant-shape lockstep ``shard_map`` kernels for G-sharded :func:`project_probes_sharded`.
 
     ``crc_loc`` stays sharded along ``G`` ``(nr, ns, ng_loc)`` (same HBM as row-sharding) so ``t_g`` crosses
     devices via ``lax.all_to_all`` (``1/P`` of ``all_gather`` NCCL volume!), followed by a local GEMM
     ``(pb * lb_tot, ns * ng_loc) @ (nr, ns * ng_loc)^T`` and a tiny ``ordered_psum`` over ``(pb, lb_tot, nr)``.
     """
+    xi_p = int(pb) if xi_stage_p is None else int(xi_stage_p)
     w_sups, l_sups, r_sups = supports
     sup_key = tuple(tuple(a.tobytes() for a in s) for s in (w_sups, l_sups, r_sups))
     key = ("sharded_probe_g", mesh, tuple(int(x) for x in grid), sup_key, int(ns), int(ng), int(ng_pad),
-           int(lb_loc), int(pb), int(nbt), int(n_p), int(nr))
+           int(lb_loc), int(pb), int(nbt), int(n_p), int(nr), int(xi_p))
     hit = _SHARDED_PROBE_CACHE.get(key)
     if hit is not None:
         return hit
@@ -793,9 +837,9 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, 
     rep_sp = PartitionSpec()
 
     def _make_w_batch(xb, i_s):
-        # xb: (pb, ng_p) -> w_b: (pb, n1, n2, n3)
-        wb = jnp.zeros((pb, mw), xb.dtype).at[:, i_s].add(xb)
-        return plan_w(wb.reshape(pb, w_sh[0], w_sh[1], w_sh[2]))
+        # xb: (xi_p, ng_p) -> w_b: (xi_p, n1, n2, n3)
+        wb = jnp.zeros((xi_p, mw), xb.dtype).at[:, i_s].add(xb)
+        return plan_w(wb.reshape(xi_p, w_sh[0], w_sh[1], w_sh[2]))
 
     def _make_ul(cl_loc, il_k):
         # cl_loc: (lb_loc, ns, ng) -> u_l: (lb_loc, ns, n1, n2, n3)
@@ -984,8 +1028,11 @@ def _apply_trs_occ_pair_mesh(mesh):
     return fn
 
 
-def split_probe_couplings(c_both, n_first: int, mesh, *, keep_padded: bool = False):
-    """Split fused couplings ``(nq_eff, n_a + n_b, nk, nl, nr)`` into ``(c_a, c_b)`` on device (zero host bounce)."""
+def split_probe_couplings(c_both, n_first: int, mesh, *, keep_padded: bool = False, consume: bool = True):
+    """Split fused couplings ``(nq_eff, n_a + n_b, nk, nl, nr)`` into ``(c_a, c_b)`` on device (zero host bounce).
+
+    When ``consume=True`` (default), deletes ``c_both`` after slicing to reclaim HBM immediately.
+    """
     n_a = int(n_first)
     if not isinstance(c_both, jax.Array):
         arr = np.asarray(c_both)
@@ -1020,7 +1067,8 @@ def split_probe_couplings(c_both, n_first: int, mesh, *, keep_padded: bool = Fal
 
     c_a = _slice_p(c_both, 0, n_a, _out_spec(n_a))
     c_b = _slice_p(c_both, n_a, n_tot_p, _out_spec(n_b))
-    c_both.delete()
+    if consume and c_a is not c_both and c_b is not c_both and not c_both.is_deleted():
+        c_both.delete()
     return c_a, c_b
 
 
@@ -1157,49 +1205,50 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
 
     ng_pad = -(-n_g_sph // n_dev) * n_dev
     ng_loc = ng_pad // n_dev
-    # Size (lb_loc, pb) for G-sharded all_to_all: t_g_sh = pb * lb_loc * ns * ng_pad * 16 (no n_dev blowup!)
-    target_pb = min(n_p, 8)
-    lb_by_grid = max(1, int(min(512 << 20, 0.08 * budget) // max(1, n_s * m_r * 16)))
-    lb_by_g = max(1, int((256 << 20) // max(1, n_s * ng_pad * 16)))
-    lb_by_c = max(1, int((256 << 20) // max(1, n_dev * nr * 16)))
-    lb_for_pb = max(1, int(min(2048 << 20, 0.12 * budget) // max(1, target_pb * n_s * m_r * 16)))
-    lb_loc = max(1, min(-(-nl // n_dev), lb_by_grid, lb_by_g, lb_by_c, lb_for_pb))
+    # Size (lb_loc, pb) from live device budget; decouple compute pb from <= 256 MiB xi H2D staging.
+    lb_loc, pb, nbt, xi_stage_p = _plan_sharded_probe_batches(
+        nl, nr, n_p, n_s, m_r, ng_pad, ng_p, n_dev, budget,
+    )
     lb_tot = lb_loc * n_dev
-    pb_by_tg = max(1, int((256 << 20) // max(1, lb_loc * n_s * ng_pad * 16)))
-    pb_by_fft = max(1, int(min(2048 << 20, 0.12 * budget) // max(1, lb_loc * n_s * m_r * 16)))
-    pb_by_c = max(1, int((256 << 20) // max(1, lb_tot * nr * 16)))
-    pb_by_xi = max(1, int((256 << 20) // max(1, ng_p * 16)))
-    pb_cap = max(1, min(n_p, pb_by_tg, pb_by_fft, pb_by_c, pb_by_xi))
-    nbt = -(-n_p // pb_cap)
-    pb = -(-n_p // nbt)
 
     make_w_fn, make_ul_fn, proj_q_fn = _sharded_probe_kernels(
-        mesh, grid, (w_sups, l_sups, r_sups), n_s, n_g_sph, ng_pad, lb_loc, pb, nbt, n_p, nr)
+        mesh, grid, (w_sups, l_sups, r_sups), n_s, n_g_sph, ng_pad, lb_loc, pb, nbt, n_p, nr,
+        xi_stage_p=xi_stage_p)
 
     sh_by_ax = NamedSharding(mesh, PartitionSpec(axes))
     rep = NamedSharding(mesh, PartitionSpec())
     i_s_d = device_put_process_local(np.ascontiguousarray(i_s_h), rep)
-    xi_b = np.zeros((nq, nbt * pb, ng_p), dtype=np.complex128)
-    xi_b[:, :n_p] = xi
-    xi_b = xi_b.reshape(nq, nbt, pb, ng_p)
+    n_tot_p = nbt * pb
+    n_xi_strips = -(-n_tot_p // xi_stage_p)
+    xi_flat = np.zeros((nq, n_xi_strips * xi_stage_p, ng_p), dtype=np.complex128)
+    xi_flat[:, :n_p] = xi
+    xi_strips = xi_flat.reshape(nq, n_xi_strips, xi_stage_p, ng_p)
 
     def _stage_make_w_q(q_idx: int):
-        """Stage ``xi_b[q_idx]`` H2D in ``(pb, ng_p)`` batches ``<= 256 MiB`` (PJRT safe on ultra-large spheres)."""
+        """Stage ``xi_strips[q_idx]`` H2D in ``<= 256 MiB`` strips independent of compute batching ``pb``."""
         parts = []
         try:
-            for bt in range(nbt):
-                xb_d = device_put_process_local(np.ascontiguousarray(xi_b[q_idx, bt]), rep)
+            for st in range(n_xi_strips):
+                xb_d = device_put_process_local(np.ascontiguousarray(xi_strips[q_idx, st]), rep)
                 try:
                     parts.append(make_w_fn(xb_d, i_s_d))
                 finally:
                     xb_d.delete()
-            if len(parts) == 1:
+            if len(parts) == 1 and xi_stage_p == pb and nbt == 1:
                 w_out = parts[0][None]
-                parts[0].delete()
+                if w_out is not parts[0] and not parts[0].is_deleted():
+                    parts[0].delete()
                 return w_out
-            w_out = jnp.stack(parts, axis=0)
+            if xi_stage_p == pb:
+                w_out = jnp.stack(parts, axis=0)
+            else:
+                w_cat = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+                w_out = w_cat[:n_tot_p].reshape((nbt, pb) + tuple(int(g) for g in grid))
+                if w_cat is not w_out and w_cat is not parts[0] and not w_cat.is_deleted():
+                    w_cat.delete()
             for _p in parts:
-                _p.delete()
+                if _p is not w_out and not _p.is_deleted():
+                    _p.delete()
             return w_out
         except Exception:
             for _p in parts:
