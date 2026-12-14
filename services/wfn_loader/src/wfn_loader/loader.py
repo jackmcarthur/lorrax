@@ -80,8 +80,10 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import types
 from pathlib import Path
@@ -210,6 +212,468 @@ def read_wfn_provenance(path: str) -> WfnProvenance:
         summary.exact_integer, summary.density_band_stop)
 
 
+_CONTIG_BAND_SUBBLOCK_BYTES = 32 << 20
+_CONTIG_PARALLEL_MIN_BYTES = 16 << 20
+_CONTIG_DEFAULT_IO_THREADS = 4
+
+
+def _advise_wfn_dontneed(handle, file_offset: int, byte_len: int) -> None:
+    """Drop read-once WFN.h5 band pages from Linux page cache without touching disk."""
+    fd = getattr(handle, "_fd", None)
+    if fd is None or int(byte_len) <= 0 or not hasattr(os, "posix_fadvise"):
+        return
+    try:
+        os.posix_fadvise(
+            int(fd), int(file_offset), int(byte_len), os.POSIX_FADV_DONTNEED,
+        )
+    except OSError:
+        pass
+
+
+def _contig_read_band_subblock_into(
+    handle,
+    dst_arr: np.ndarray,
+    *,
+    b_start: int,
+    sub_nb: int,
+    rel_b0: int,
+    ns: int,
+    kpt_starts: np.ndarray,
+    ngk_arr: np.ndarray,
+    ibz_unique_sorted: np.ndarray,
+    position_in_reads: np.ndarray,
+    unfold_mode: bool,
+    g_lo: int,
+    span_g: int,
+    dense_span: bool,
+) -> None:
+    """Pure-POSIX/NumPy worker: read ``[b_start : b_start + sub_nb)`` and unpack into ``dst_arr``."""
+    b_end_rel = rel_b0 + sub_nb
+    if dense_span:
+        raw = handle.read_block(
+            "wfns/coeffs",
+            (b_start, 0, g_lo, 0),
+            (sub_nb, ns, span_g, 2),
+        )
+        if unfold_mode:
+            for r_idx, ibz in enumerate(ibz_unique_sorted):
+                ibz_i = int(ibz)
+                s0 = int(kpt_starts[ibz_i]) - g_lo
+                ng = int(ngk_arr[ibz_i])
+                dst_arr[rel_b0:b_end_rel, :, r_idx, :ng, :] = raw[:, :, s0 : s0 + ng, :]
+        else:
+            cview = raw.view(np.complex128)[..., 0]
+            for j, r_idx in enumerate(position_in_reads):
+                ibz_i = int(ibz_unique_sorted[int(r_idx)])
+                s0 = int(kpt_starts[ibz_i]) - g_lo
+                ng = int(ngk_arr[ibz_i])
+                dst_arr[j, rel_b0:b_end_rel, :, :ng] = cview[:, :, s0 : s0 + ng]
+        del raw
+        return
+
+    # Sparse k subset: read each unique IBZ k-window individually without pulling the gap.
+    for r_idx, ibz in enumerate(ibz_unique_sorted):
+        ibz_i = int(ibz)
+        start = int(kpt_starts[ibz_i])
+        ng = int(ngk_arr[ibz_i])
+        raw = handle.read_block(
+            "wfns/coeffs",
+            (b_start, 0, start, 0),
+            (sub_nb, ns, ng, 2),
+        )
+        if unfold_mode:
+            dst_arr[rel_b0:b_end_rel, :, r_idx, :ng, :] = raw
+        else:
+            cview = raw.view(np.complex128)[..., 0]
+            for j in range(int(position_in_reads.size)):
+                if int(position_in_reads[j]) == r_idx:
+                    dst_arr[j, rel_b0:b_end_rel, :, :ng] = cview
+        del raw
+
+
+def _contig_fill_local_band_slab(
+    handle,
+    *,
+    b_rank_lo: int,
+    n_real: int,
+    local_nb: int,
+    ns: int,
+    ngkmax: int,
+    ngktot: int,
+    kpt_starts: np.ndarray,
+    ngk_arr: np.ndarray,
+    ibz_unique_sorted: np.ndarray,
+    position_in_reads: np.ndarray,
+    unfold_mode: bool,
+    stripe_pool: ThreadPoolExecutor | None = None,
+) -> np.ndarray:
+    """Pure-POSIX/NumPy build of one local device's contiguous band slab."""
+    n_reads = int(ibz_unique_sorted.size)
+    n_k = int(position_in_reads.size)
+    if unfold_mode:
+        out = np.zeros((local_nb, ns, n_reads, ngkmax, 2), dtype=np.float64)
+    else:
+        out = np.zeros((n_k, local_nb, ns, ngkmax), dtype=np.complex128)
+    if n_real <= 0 or n_reads <= 0:
+        return out
+
+    g_lo = int(kpt_starts[int(ibz_unique_sorted[0])])
+    last_ibz = int(ibz_unique_sorted[-1])
+    g_hi = int(kpt_starts[last_ibz]) + int(ngk_arr[last_ibz])
+    span_g = max(0, g_hi - g_lo)
+    used_g = sum(int(ngk_arr[int(ibz)]) for ibz in ibz_unique_sorted)
+    dense_span = bool(span_g > 0 and (used_g * 2 >= span_g or n_reads == 1))
+
+    band_bytes = max(1, int(ns) * max(1, span_g if dense_span else used_g) * 16)
+    max_step = max(1, _CONTIG_BAND_SUBBLOCK_BYTES // band_bytes)
+    total_bytes = int(n_real) * band_bytes
+
+    if (
+        stripe_pool is not None
+        and n_real >= 2
+        and total_bytes >= _CONTIG_PARALLEL_MIN_BYTES
+    ):
+        sub_step = max(1, min(max_step, -(-n_real // _CONTIG_DEFAULT_IO_THREADS)))
+        futs = []
+        try:
+            for rel_b0 in range(0, n_real, sub_step):
+                sub_nb = min(sub_step, n_real - rel_b0)
+                futs.append(stripe_pool.submit(
+                    _contig_read_band_subblock_into,
+                    handle,
+                    out,
+                    b_start=b_rank_lo + rel_b0,
+                    sub_nb=sub_nb,
+                    rel_b0=rel_b0,
+                    ns=ns,
+                    kpt_starts=kpt_starts,
+                    ngk_arr=ngk_arr,
+                    ibz_unique_sorted=ibz_unique_sorted,
+                    position_in_reads=position_in_reads,
+                    unfold_mode=unfold_mode,
+                    g_lo=g_lo,
+                    span_g=span_g,
+                    dense_span=dense_span,
+                ))
+            first_err: BaseException | None = None
+            for fut in futs:
+                try:
+                    fut.result()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+            if first_err is not None:
+                raise first_err
+        finally:
+            if futs:
+                wait(futs)
+    else:
+        for rel_b0 in range(0, n_real, max_step):
+            sub_nb = min(max_step, n_real - rel_b0)
+            _contig_read_band_subblock_into(
+                handle,
+                out,
+                b_start=b_rank_lo + rel_b0,
+                sub_nb=sub_nb,
+                rel_b0=rel_b0,
+                ns=ns,
+                kpt_starts=kpt_starts,
+                ngk_arr=ngk_arr,
+                ibz_unique_sorted=ibz_unique_sorted,
+                position_in_reads=position_in_reads,
+                unfold_mode=unfold_mode,
+                g_lo=g_lo,
+                span_g=span_g,
+                dense_span=dense_span,
+            )
+
+    if dense_span and g_lo == 0 and span_g == ngktot:
+        base_off = int(handle.offsets.get("wfns/coeffs", -1))
+        if base_off >= 0:
+            row_bytes = int(ns) * int(ngktot) * 16
+            _advise_wfn_dontneed(
+                handle,
+                base_off + int(b_rank_lo) * row_bytes,
+                int(n_real) * row_bytes,
+            )
+    return out
+
+
+def _contig_read_plan_worker(
+    handle,
+    dev_tasks: tuple[tuple[object, int, int, int], ...],
+    *,
+    ns: int,
+    ngkmax: int,
+    ngktot: int,
+    kpt_starts: np.ndarray,
+    ngk_arr: np.ndarray,
+    ibz_unique_sorted: np.ndarray,
+    position_in_reads: np.ndarray,
+    unfold_mode: bool,
+    io_threads: int = _CONTIG_DEFAULT_IO_THREADS,
+) -> list[tuple[object, np.ndarray]]:
+    """Pure-POSIX/NumPy worker building ``[(dev, host_ndarray), ...]`` for one read chunk."""
+    unique_keys: list[tuple[int, int, int]] = []
+    seen: set[tuple[int, int, int]] = set()
+    for _, b_rank_lo, n_real, local_nb in dev_tasks:
+        key = (b_rank_lo, n_real, local_nb)
+        if key not in seen:
+            seen.add(key)
+            unique_keys.append(key)
+
+    max_real = max((n_real for _, n_real, _ in unique_keys), default=0)
+    use_pool = int(io_threads) > 1 and max_real >= 2
+    built: dict[tuple[int, int, int], np.ndarray] = {}
+    if use_pool:
+        with ThreadPoolExecutor(
+            max_workers=min(int(io_threads), max_real),
+            thread_name_prefix="wfn-pread",
+        ) as stripe_pool:
+            for key in unique_keys:
+                b_rank_lo, n_real, local_nb = key
+                built[key] = _contig_fill_local_band_slab(
+                    handle,
+                    b_rank_lo=b_rank_lo,
+                    n_real=n_real,
+                    local_nb=local_nb,
+                    ns=ns,
+                    ngkmax=ngkmax,
+                    ngktot=ngktot,
+                    kpt_starts=kpt_starts,
+                    ngk_arr=ngk_arr,
+                    ibz_unique_sorted=ibz_unique_sorted,
+                    position_in_reads=position_in_reads,
+                    unfold_mode=unfold_mode,
+                    stripe_pool=stripe_pool,
+                )
+    else:
+        for key in unique_keys:
+            b_rank_lo, n_real, local_nb = key
+            built[key] = _contig_fill_local_band_slab(
+                handle,
+                b_rank_lo=b_rank_lo,
+                n_real=n_real,
+                local_nb=local_nb,
+                ns=ns,
+                ngkmax=ngkmax,
+                ngktot=ngktot,
+                kpt_starts=kpt_starts,
+                ngk_arr=ngk_arr,
+                ibz_unique_sorted=ibz_unique_sorted,
+                position_in_reads=position_in_reads,
+                unfold_mode=unfold_mode,
+                stripe_pool=None,
+            )
+
+    used_once: set[tuple[int, int, int]] = set()
+    shards: list[tuple[object, np.ndarray]] = []
+    for dev, b_rank_lo, n_real, local_nb in dev_tasks:
+        key = (b_rank_lo, n_real, local_nb)
+        arr = built[key]
+        if key in used_once:
+            arr = np.array(arr, copy=True, order="C")
+        else:
+            used_once.add(key)
+        shards.append((dev, arr))
+    return shards
+
+
+class _WfnContigBandPrefetcher:
+    """Depth-1 async pure-POSIX band-chunk host prefetcher for :class:`WfnLoader`.
+
+    Background thread executes ONLY :func:`_contig_read_plan_worker` (POSIX
+    ``SlabContigHandle.read_block`` + NumPy unpack); cross-rank error agreement,
+    strip-chunked H2D (``restore_from_host``), symmetry unfold, and bispinor lift
+    all run strictly on the main thread.
+    """
+
+    def __init__(
+        self,
+        loader: "WfnLoader",
+        handle,
+        *,
+        k: KSpec,
+        k_idxs: np.ndarray,
+        unfold: bool,
+        ibz_unique_sorted: np.ndarray,
+        position_in_reads: np.ndarray,
+        sharding: PartitionSpec,
+        named_sharding: NamedSharding,
+        p_band: int,
+        bispinor: bool,
+        bispinor_lift: str | None,
+        phase_rows: np.ndarray | None,
+    ) -> None:
+        self._loader = loader
+        self._handle = handle
+        self._k = k
+        self._k_idxs = k_idxs
+        self._unfold = bool(unfold)
+        self._ibz_unique_sorted = ibz_unique_sorted
+        self._position_in_reads = position_in_reads
+        self._sharding = sharding
+        self._named_sharding = named_sharding
+        self._p_band = int(p_band)
+        self._bispinor = bool(bispinor)
+        self._bispinor_lift = bispinor_lift
+        self._phase_rows = phase_rows
+        self._exec: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="wfn-prefetch",
+        )
+        self._in_flight = None
+        self._closed = False
+
+    def submit(self, b_lo: int, b_hi: int, *, pad_to: int | None = None):
+        if self._closed or self._exec is None:
+            raise RuntimeError("_WfnContigBandPrefetcher is closed")
+        b_lo_i, b_hi_i = int(b_lo), int(b_hi)
+        file_nb = int(self._loader.nbands)
+        b_hi_in_file = min(b_hi_i, file_nb)
+        if b_lo_i >= b_hi_in_file:
+            return None
+        nb_total = b_hi_i - b_lo_i
+        raw_target = max(nb_total, int(pad_to)) if pad_to is not None else nb_total
+        nb_padded = (
+            -(-raw_target // self._p_band) * self._p_band
+            if self._p_band > 1 else raw_target
+        )
+        world = int(self._loader._mesh.size)
+        ns = int(self._loader.nspinor)
+        ngkmax = int(self._loader.ngkmax)
+        n_reads = int(self._ibz_unique_sorted.size)
+        n_k = int(self._position_in_reads.size)
+        if self._unfold:
+            if nb_padded % world != 0:
+                nb_padded = -(-nb_padded // world) * world
+            global_shape = (nb_padded, ns, n_reads, ngkmax, 2)
+            read_sharding = NamedSharding(
+                self._loader._mesh, P(("x", "y"), None, None, None, None),
+            )
+            band_axis = 0
+        else:
+            global_shape = (n_k, nb_padded, ns, ngkmax)
+            read_sharding = self._named_sharding
+            band_axis = 1
+        dev_tasks = self._loader._contig_dev_band_tasks(
+            global_shape=global_shape,
+            sharding=read_sharding,
+            band_axis=band_axis,
+            b_lo=b_lo_i,
+            band_extent=b_hi_in_file,
+        )
+        if dev_tasks is None:
+            raise RuntimeError(
+                "_WfnContigBandPrefetcher requires band-only sharding"
+            )
+        ngktot = (
+            int(self._loader._kpt_starts[-1]) + int(self._loader.ngk[-1])
+            if len(self._loader.ngk) > 0 else 0
+        )
+        if self._in_flight is not None:
+            prev_fut = self._in_flight
+            self._in_flight = None
+            try:
+                prev_fut.result()
+            except BaseException as exc:
+                _LOG.debug(
+                    "WfnLoader contig prefetch ignored stale future error: %s: %s",
+                    type(exc).__name__, exc,
+                )
+        fut = self._exec.submit(
+            _contig_read_plan_worker,
+            self._handle,
+            dev_tasks,
+            ns=ns,
+            ngkmax=ngkmax,
+            ngktot=ngktot,
+            kpt_starts=np.asarray(self._loader._kpt_starts, dtype=np.int64),
+            ngk_arr=np.asarray(self._loader.ngk, dtype=np.int64),
+            ibz_unique_sorted=self._ibz_unique_sorted,
+            position_in_reads=self._position_in_reads,
+            unfold_mode=self._unfold,
+        )
+        self._in_flight = fut
+        return (fut, global_shape, read_sharding, nb_padded)
+
+    def get(self, token) -> jax.Array:
+        from common.collectives import HostSpill, agree_io_error, restore_from_host
+
+        fut, global_shape, read_sharding, nb_padded = token
+        if self._in_flight is fut:
+            self._in_flight = None
+        read_err: BaseException | None = None
+        shards = None
+        try:
+            shards = fut.result()
+        except BaseException as exc:
+            read_err = exc
+        agree_io_error(
+            read_err,
+            path=self._loader._path,
+            stage="wfn_loader.contig_prefetch",
+        )
+        if shards is None:
+            raise RuntimeError("_WfnContigBandPrefetcher returned no shards")
+        arr = restore_from_host(
+            HostSpill(shape=global_shape, sharding=read_sharding, shards=shards),
+            consume=True,
+        )
+        if self._unfold:
+            world = int(self._loader._mesh.size)
+            psi = self._loader._phdf5_unfold_and_shard(
+                arr,
+                k_idxs=self._k_idxs,
+                unfold=True,
+                n_reads=int(self._ibz_unique_sorted.size),
+                n_k=int(self._position_in_reads.size),
+                bands_per_rank=nb_padded // world,
+                ns=int(self._loader.nspinor),
+                ngkmax=int(self._loader.ngkmax),
+                position_in_reads=self._position_in_reads,
+                out_sharding=self._named_sharding,
+                phase_rows=self._phase_rows,
+            )
+            if hasattr(arr, "delete") and not arr.is_deleted():
+                arr.delete()
+        else:
+            psi = arr
+        if self._bispinor:
+            psi = self._loader._apply_bispinor_lift(
+                psi,
+                k=self._k,
+                sharding=self._named_sharding,
+                representation=self._bispinor_lift,
+            )
+        return psi
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        fut = self._in_flight
+        self._in_flight = None
+        if fut is not None:
+            try:
+                fut.result()
+            except BaseException as exc:
+                _LOG.debug(
+                    "WfnLoader contig prefetch close ignored in-flight error: %s: %s",
+                    type(exc).__name__, exc,
+                )
+        ex = self._exec
+        self._exec = None
+        if ex is not None:
+            ex.shutdown(wait=True)
+
+    def __enter__(self) -> "_WfnContigBandPrefetcher":
+        return self
+
+    def __exit__(self, *args) -> bool:
+        self.close()
+        return False
+
+
 def uniform_band_windows(b_lo: int, b_hi: int, width: int) -> list:
     """Fixed-width ``(lo, mask)`` windows covering a band range once.
 
@@ -288,6 +752,8 @@ class WfnLoader:
         self._gvecs_raw_override = None
         self._closed = False
         self._slab_io = None
+        self._contig_handle = None
+        self._contig_probed = False
         self._phdf5_static_dev: dict | None = None
         self._coeffs_ds = None
         self._sym = None
@@ -527,8 +993,19 @@ class WfnLoader:
         self._file_handle = None
         self._gvecs_raw_override = None
         self._coeffs_ds = None
-        if handle is not None:
-            handle.close()
+        contig = getattr(self, "_contig_handle", None)
+        self._contig_handle = None
+        self._contig_probed = False
+        first_err: BaseException | None = None
+        for h in (handle, contig):
+            if h is not None:
+                try:
+                    h.close()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
 
     # ------------------------------------------------------------------
     # Public identity (DESIGN DECISION 3)
@@ -665,8 +1142,18 @@ class WfnLoader:
         process calls it at the same point.  A no-op when no handle is open.
         """
         handle, self._slab_io = self._slab_io, None
-        if handle is not None:
-            handle.close()
+        contig, self._contig_handle = self._contig_handle, None
+        self._contig_probed = False
+        first_err: BaseException | None = None
+        for h in (handle, contig):
+            if h is not None:
+                try:
+                    h.close()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
 
     @staticmethod
     def sync_read_staging() -> None:
@@ -698,7 +1185,10 @@ class WfnLoader:
         self._coeffs_ds = None
         slab_io = getattr(self, "_slab_io", None)
         self._slab_io = None
-        for handle in (file_handle, slab_io):
+        contig = getattr(self, "_contig_handle", None)
+        self._contig_handle = None
+        self._contig_probed = False
+        for handle in (file_handle, slab_io, contig):
             if handle is not None:
                 try:
                     handle.close()
@@ -894,6 +1384,10 @@ class WfnLoader:
         if not self._backend_was_auto or self.backend != "eager":
             return self.backend
         self._mesh = mesh
+        contig, self._contig_handle = self._contig_handle, None
+        self._contig_probed = False
+        if contig is not None:
+            contig.close()
         backend = self._auto_pick_backend()
         if backend != self.backend:
             self._announce_backend(backend)
@@ -1875,6 +2369,231 @@ class WfnLoader:
                 self._slab_io = SlabIO(self._path, mode="r", mesh=self._mesh)
         return self._slab_io
 
+    def _ensure_contig_handle(self):
+        """Lazily probe & open a rank-local :class:`SlabContigHandle` for ``wfns/coeffs``.
+
+        Uses :meth:`file_io.slab_io.SlabIO.open_contig_local` (ONE rank-0 metadata
+        probe + rank-local POSIX ``os.O_RDONLY`` fd) so contiguous native-endian
+        ``WFN.h5`` files completely bypass PHDF5 ``read_ffi.cc``'s ``700 MiB``
+        pinned-buffer thrash and single-threaded 4D ``H5S_SELECT_OR`` reads.
+        Returns ``None`` on chunked, compressed, filtered, non-native, or short
+        datasets so callers fall back transparently to PHDF5 / eager.
+        """
+        if self._contig_probed:
+            return self._contig_handle
+        self._contig_probed = True
+        if self._closed or self._mesh is None:
+            return None
+        ngktot = (
+            int(self._kpt_starts[-1]) + int(self.ngk[-1])
+            if len(self.ngk) > 0 else 0
+        )
+        if ngktot <= 0:
+            return None
+        from file_io.slab_io import SlabIO
+        expected_shape = (int(self.nbands), int(self.nspinor), ngktot, 2)
+        self._contig_handle = SlabIO.open_contig_local(
+            self._path,
+            {"wfns/coeffs": (expected_shape, np.float64)},
+            mode="r",
+            mesh=self._mesh,
+            require_committed=True,
+        )
+        return self._contig_handle
+
+    def _contig_dev_band_tasks(
+        self,
+        *,
+        global_shape: tuple[int, ...],
+        sharding: NamedSharding,
+        band_axis: int,
+        b_lo: int,
+        band_extent: int,
+    ) -> tuple[tuple[object, int, int, int], ...] | None:
+        """Return per-local-device ``(dev, b_rank_lo, n_real, local_nb)`` or ``None`` if non-band sharded."""
+        idx_map = sharding.addressable_devices_indices_map(global_shape)
+        nb_logical = max(0, int(band_extent) - int(b_lo))
+        tasks: list[tuple[object, int, int, int]] = []
+        for dev in self._mesh.local_devices:
+            sl = idx_map[dev]
+            for ax in range(len(global_shape)):
+                if ax == band_axis:
+                    continue
+                s = sl[ax]
+                s0 = 0 if s.start is None else int(s.start)
+                s1 = int(global_shape[ax]) if s.stop is None else int(s.stop)
+                if s0 != 0 or s1 != int(global_shape[ax]):
+                    return None
+            bs = sl[band_axis]
+            b_off = 0 if bs.start is None else int(bs.start)
+            b_end = int(global_shape[band_axis]) if bs.stop is None else int(bs.stop)
+            local_nb = b_end - b_off
+            real_hi = min(b_off + local_nb, nb_logical)
+            n_real = max(0, real_hi - b_off)
+            tasks.append((dev, int(b_lo) + b_off, n_real, local_nb))
+        return tuple(tasks)
+
+    def _contig_build(
+        self,
+        *,
+        b_lo: int,
+        b_hi: int,
+        k_idxs: np.ndarray,
+        unfold: bool,
+        nb_padded: int,
+        out_sharding: NamedSharding,
+    ) -> jax.Array | None:
+        """Contiguous POSIX band-slab fast path via ``SlabIO.open_contig_local``.
+
+        Returns a sharded ``jax.Array`` bit-identical to :meth:`_phdf5_build` and
+        :meth:`_eager_build`, or ``None`` to fall back transparently to PHDF5.
+        """
+        handle = self._ensure_contig_handle()
+        if handle is None:
+            return None
+        from common.collectives import HostSpill, agree_io_error, restore_from_host
+
+        p_x = int(self._mesh.shape["x"])
+        p_y = int(self._mesh.shape["y"])
+        world = p_x * p_y
+        ns = int(self.nspinor)
+        ngkmax = int(self.ngkmax)
+        nb = int(nb_padded)
+        b_lo_logical = int(b_lo)
+        band_extent = min(int(b_hi), int(self.nbands))
+        ibz_unique_sorted, n_reads, position_in_reads, n_k = self._kplan(
+            k_idxs, unfold,
+        )
+        if unfold:
+            if nb % world != 0:
+                return None
+            global_shape = (nb, ns, n_reads, ngkmax, 2)
+            read_sharding = NamedSharding(
+                self._mesh, P(("x", "y"), None, None, None, None),
+            )
+            band_axis = 0
+            phase_rows = self._host_phase_rows_for_full_k(k_idxs)
+        else:
+            global_shape = (n_k, nb, ns, ngkmax)
+            read_sharding = out_sharding
+            band_axis = 1
+            phase_rows = None
+
+        dev_tasks = self._contig_dev_band_tasks(
+            global_shape=global_shape,
+            sharding=read_sharding,
+            band_axis=band_axis,
+            b_lo=b_lo_logical,
+            band_extent=band_extent,
+        )
+        if dev_tasks is None:
+            return None
+
+        ngktot = (
+            int(self._kpt_starts[-1]) + int(self.ngk[-1])
+            if len(self.ngk) > 0 else 0
+        )
+        read_err: BaseException | None = None
+        shards = None
+        try:
+            shards = _contig_read_plan_worker(
+                handle,
+                dev_tasks,
+                ns=ns,
+                ngkmax=ngkmax,
+                ngktot=ngktot,
+                kpt_starts=np.asarray(self._kpt_starts, dtype=np.int64),
+                ngk_arr=np.asarray(self.ngk, dtype=np.int64),
+                ibz_unique_sorted=ibz_unique_sorted,
+                position_in_reads=position_in_reads,
+                unfold_mode=bool(unfold),
+            )
+        except BaseException as exc:
+            read_err = exc
+        agree_io_error(
+            read_err,
+            path=self._path,
+            stage="wfn_loader.contig_read",
+        )
+        if shards is None:
+            return None
+
+        arr = restore_from_host(
+            HostSpill(shape=global_shape, sharding=read_sharding, shards=shards),
+            consume=True,
+        )
+        if not unfold:
+            return arr
+        try:
+            return self._phdf5_unfold_and_shard(
+                arr,
+                k_idxs=k_idxs,
+                unfold=True,
+                n_reads=n_reads,
+                n_k=n_k,
+                bands_per_rank=nb // world,
+                ns=ns,
+                ngkmax=ngkmax,
+                position_in_reads=position_in_reads,
+                out_sharding=out_sharding,
+                phase_rows=phase_rows,
+            )
+        finally:
+            if hasattr(arr, "delete") and not arr.is_deleted():
+                arr.delete()
+
+    def open_contig_band_prefetch(
+        self,
+        *,
+        k: KSpec = "ibz",
+        sharding: PartitionSpec | None = None,
+        bispinor: bool = False,
+        bispinor_lift: str | None = None,
+    ) -> _WfnContigBandPrefetcher | None:
+        """Open a depth-1 async pure-POSIX band-chunk prefetcher, or ``None`` if unavailable."""
+        if self.backend != "phdf5" or self._mesh is None:
+            return None
+        if bispinor and int(self.nspinor) != 2:
+            raise ValueError(
+                f"WfnLoader.open_contig_band_prefetch(bispinor=True) requires a 2-spinor WFN; "
+                f"file has nspinor={int(self.nspinor)}.")
+        _check_bispinor_lift(bispinor, bispinor_lift)
+        handle = self._ensure_contig_handle()
+        if handle is None:
+            return None
+        k_idxs, unfold = self._resolve_k(k)
+        named_sharding, p_band = self._default_sharding(sharding, n_k=len(k_idxs))
+        if named_sharding is None:
+            named_sharding = NamedSharding(self._mesh, P(*([None] * 4)))
+            p_band = 1
+        ibz_unique_sorted, _, position_in_reads, n_k = self._kplan(k_idxs, unfold)
+        if not unfold:
+            probe_tasks = self._contig_dev_band_tasks(
+                global_shape=(n_k, max(1, p_band), int(self.nspinor), int(self.ngkmax)),
+                sharding=named_sharding,
+                band_axis=1,
+                b_lo=0,
+                band_extent=min(1, int(self.nbands)),
+            )
+            if probe_tasks is None:
+                return None
+        phase_rows = self._host_phase_rows_for_full_k(k_idxs) if unfold else None
+        return _WfnContigBandPrefetcher(
+            self,
+            handle,
+            k=k,
+            k_idxs=k_idxs,
+            unfold=unfold,
+            ibz_unique_sorted=ibz_unique_sorted,
+            position_in_reads=position_in_reads,
+            sharding=sharding if sharding is not None else P(None, ("x", "y"), None, None),
+            named_sharding=named_sharding,
+            p_band=p_band,
+            bispinor=bool(bispinor),
+            bispinor_lift=bispinor_lift,
+            phase_rows=phase_rows,
+        )
+
     def _phdf5_build(
         self,
         *,
@@ -1885,7 +2604,7 @@ class WfnLoader:
         nb_padded: int,
         out_sharding: NamedSharding,
     ) -> jax.Array:
-        """Collective read through the slab_io public API + on-device unfold.
+        """Collective read through contiguous POSIX SlabIO (or PHDF5 fallback) + on-device unfold.
 
         Output: ``(n_k, nb_padded, nspinor, ngkmax)`` c128 sharded as
         ``out_sharding`` (typically ``P(None, ('x','y'), None, None)``).
@@ -1899,7 +2618,6 @@ class WfnLoader:
         living here (see its docstring, and _slab_io_ffi's
         ``_derive_window_counts``).
         """
-        self._ensure_phdf5_static()
         p_x = int(self._mesh.shape["x"])
         p_y = int(self._mesh.shape["y"])
         world = p_x * p_y
@@ -1915,21 +2633,24 @@ class WfnLoader:
         b_hi_logical = int(b_hi)
         mnband_file = int(self.nbands)
 
-        # ``load`` refuses ``b_hi > mnband``, so the min() is the
-        # file-extent backstop for a direct caller of _phdf5_build.  The
-        # per-rank clip inside SlabIO.read_slabs then handles the padded case: when
-        # ``b_lo + nb_padded > band_extent`` the tail rank(s) get a band
-        # count below bands_per_rank and the rank past the end gets 0,
-        # which is how the collective path matches the eager backend's
-        # zero-fill on BOTH kinds of pad row (past the logical window, and
-        # past the file).  Only the extreme case is ours to refuse:
-        # ``b_lo`` itself past EOF, which ``load``'s band-range check
-        # rejects upstream and this defends anyway.
         band_extent = min(b_hi_logical, mnband_file)
         if b_lo_logical >= mnband_file:
             raise ValueError(
                 f"_phdf5_build: b_lo={b_lo_logical} >= mnband={mnband_file}; "
                 "entire band window past file extent")
+
+        psi_contig = self._contig_build(
+            b_lo=b_lo_logical,
+            b_hi=b_hi_logical,
+            k_idxs=k_idxs,
+            unfold=unfold,
+            nb_padded=nb,
+            out_sharding=out_sharding,
+        )
+        if psi_contig is not None:
+            return psi_contig
+
+        self._ensure_phdf5_static()
 
         # Union-read k-plan (shared with the host twin via _kplan).
         ibz_unique_sorted, n_reads, position_in_reads, n_k = self._kplan(

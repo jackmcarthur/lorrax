@@ -3066,6 +3066,8 @@ class ZStore:
                     s1_nb = int(math.prod(strips_spec[1][2])) * zspill.itemsize
                     zspill.advise_batch_strip_willneed(beta_i, strips_spec[1][1], s1_nb)
             for idx_s, (st_arr, off_b, _sh) in enumerate(strips_spec):
+                if getattr(zspill, "_worker_err", None) is not None:
+                    break
                 tok_nxt = None
                 if idx_s + 1 < len(strips_spec):
                     prefetch_small_shards_to_host_async(strips_spec[idx_s + 1][0])
@@ -3079,6 +3081,10 @@ class ZStore:
                     tok_cur, agree=False, raise_err=False,
                 )
                 tok_cur = tok_nxt
+                if getattr(zspill, "_worker_err", None) is not None:
+                    # Abort cleanly without adding/writing uninitialized prev_buf garbage;
+                    # sticky _worker_err is surfaced collectively via agree_io_error at sync().
+                    break
                 for shard in st_arr.addressable_shards:
                     inc_h = np.asarray(shard.data)
                     prev_buf = prev_map[shard.device]
@@ -3128,8 +3134,12 @@ class ZStore:
                         beta_i, dev, off_b, np.array(arr, dtype=np.complex128, copy=True, order="C"),
                     )
                 return
+            if getattr(zspill, "_worker_err", None) is not None:
+                return
             tok = zspill.submit_read_batch_strip(beta_i, dev, off_b, arr.shape)
             prev = zspill.finish_read_batch_strip(tok, agree=False, raise_err=False)
+            if getattr(zspill, "_worker_err", None) is not None:
+                return
             if prev.size > 0:
                 if prev.ndim >= 2:
                     _parallel_add_2d(prev.reshape(-1, prev.shape[-1]), arr.reshape(-1, arr.shape[-1]))
@@ -4659,9 +4669,11 @@ class ZetaG:
                         jax.block_until_ready(S)
                         if consume_fit_factor:
                             self.release_fit_factor()
+                            _safe_delete_array(factor_op)
                         if temp_restored_factor is not None:
                             _safe_delete_array(temp_restored_factor)
                             temp_restored_factor = None
+                        factor_op = None
                     V = e_t_bh(T_q, B_h)
                     jax.block_until_ready(V)
                     _safe_delete_array(T_q)

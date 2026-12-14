@@ -857,6 +857,122 @@ def _cct_factor_peak_bytes(
     return float(n_q_disk) * one_q_tile_bytes * (2.5 + len(verts))
 
 
+def should_stage_charge_cct_host(
+    mesh_xy: Mesh,
+    *,
+    n_q_disk: int,
+    n_rmu_padded: int,
+    faces_bytes: float,
+    mubatch_plan=None,
+) -> bool:
+    """Single source of truth for charge-channel ``C_q`` / ``B_q`` host staging.
+
+    Shared by :func:`fit_zeta_to_h5` and :mod:`gw.gw_init` (``precompile_cct_ahead``)
+    so ahead-of-time CCT compilation always matches the runtime ``return_q_host_spill``
+    flag without a cold main-thread recompile.
+    """
+    from common.collectives import tier_pin_policy as _tier_pin_pol
+
+    tier_pin = _tier_pin_pol()
+    is_cpu = all(getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ranks = max(1, px * py)
+    m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(ranks)
+    qm_bytes = float(n_q_disk) * m_bytes
+    is_cuda = any(
+        str(getattr(d, "platform", "")).lower() == "cuda"
+        for d in mesh_xy.local_devices
+    )
+    budget_est = (
+        float(mubatch_plan.budget_bytes)
+        if (mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0))
+        else 0.0
+    )
+    eigh_extra = (
+        (3.0 if int(n_q_disk) > 1 else 4.0) if is_cuda
+        else (5.0 if int(n_q_disk) > 1 else 6.0)
+    ) * m_bytes
+    fac_needs_1q_host = bool(
+        (not is_cpu)
+        and (int(n_q_disk) > 1)
+        and (budget_est > 0.0)
+        and (float(faces_bytes) + qm_bytes + eigh_extra > budget_est)
+    )
+    b_plan_staged = bool(getattr(mubatch_plan, "b_host_staged", False))
+    if tier_pin == "gpu" and not fac_needs_1q_host:
+        b_plan_staged = False
+    return bool(b_plan_staged or fac_needs_1q_host)
+
+
+def _estimate_live_host_bytes_for_cct(
+    parent_psi,
+    precomputed_zstores,
+    channels,
+) -> float:
+    """Measure live process-local host bytes before deciding ``C_q`` ``QDiskSpill``."""
+    from common.collectives import is_q_spill, q_host_spill_nbytes
+
+    total = 0.0
+    if parent_psi is not None:
+        htiles = getattr(parent_psi, "host_tiles", None)
+        if isinstance(htiles, dict) and htiles:
+            total += float(sum(int(getattr(b, "nbytes", 0)) for b in htiles.values()))
+        else:
+            htile = getattr(parent_psi, "host_tile", None)
+            if htile is not None:
+                total += float(int(getattr(htile, "nbytes", 0)))
+        spilled_shards = getattr(parent_psi, "shards", None)
+        if isinstance(spilled_shards, (list, tuple)):
+            total += float(sum(
+                int(getattr(b, "nbytes", 0))
+                for _, b in spilled_shards
+                if b is not None
+            ))
+        elif isinstance(spilled_shards, dict):
+            total += float(sum(
+                int(getattr(b, "nbytes", 0))
+                for b in spilled_shards.values()
+                if b is not None
+            ))
+    if isinstance(precomputed_zstores, dict):
+        for zs in precomputed_zstores.values():
+            if zs is None:
+                continue
+            zhost = getattr(zs, "_host", None)
+            if isinstance(zhost, dict):
+                total += float(sum(int(getattr(b, "nbytes", 0)) for b in zhost.values()))
+            zsp = getattr(zs, "_zspill", None)
+            if zsp is not None:
+                total += float(int(getattr(zsp, "nbytes_host", 0) or 0))
+    for ch in channels or ():
+        lq = getattr(ch, "L_q", None)
+        if is_q_spill(lq):
+            total += float(q_host_spill_nbytes(lq))
+    return total
+
+
+def _release_fit_channels_and_zstores(channels, precomputed_zstores) -> None:
+    """Best-effort error-unwind cleanup of fitted channels and precomputed ZStores."""
+    from common.collectives import release_host_spill
+
+    for ch in channels or ():
+        try:
+            release_host_spill(getattr(ch, "L_q", None))
+        except BaseException as exc:
+            log.debug("error unwind: release_host_spill(L_q) failed: %s", exc)
+        try:
+            release_host_spill(getattr(ch, "lu_piv", None))
+        except BaseException as exc:
+            log.debug("error unwind: release_host_spill(lu_piv) failed: %s", exc)
+    if isinstance(precomputed_zstores, dict):
+        for zs in list(precomputed_zstores.values()):
+            if zs is not None and hasattr(zs, "close"):
+                try:
+                    zs.close()
+                except BaseException as exc:
+                    log.debug("error unwind: ZStore.close() failed: %s", exc)
+
+
 def fit_zeta_to_h5(
     wfn,
     sym,
@@ -1303,343 +1419,342 @@ def fit_zeta_to_h5(
 
     channels = []
     _charge_rank = None
-    for v in vertices:
-        with timing.section("zeta_fit.CCT"):
-            # γ̃^{μ_L} on both endpoints after the typed unfold: C_q is the
-            # channel's interpolation metric (Hermitian indefinite for μ_L ≠ 0).
-            terms = current_fit_terms(v, current_basis_rows)
-            _bname = 'Cartesian' if current_basis_rows is None else 'circular'
-            log.debug(f"  C_q on raw parents ({'charge γ̃^0=I' if v == 0 else f'current channel {v}'}"
-                     f"{'' if v == 0 else f', {_bname} basis: ' + ' + '.join(f'({w:.3g})U{i}{j}' for w, i, j in terms)}): "
-                     f"{k_unfold_plan.n_parent} -> {nk_tot} k rows")
-            C_q = None
-            # Complete every Cartesian pair's bounded column tile before
-            # weighting it, as route G completes the corresponding Z pair.
-            # This is linear-equivalent for real weights and essential for
-            # complex circular weights. Only the stored q rows are assembled.
-            # Multi-term channels hoist D_l/D_r SUMMA GEMMs across all terms
-            # in one pass and fuse pad-diagonal regularization directly.
-            need_pad_diag = (n_rmu_solve == n_rmu_padded and n_rmu_padded > n_rmu)
-            from common.collectives import (
-                disk_q_spill_policy as _disk_q_pol,
-                is_q_spill as _is_q_spill,
-                release_host_spill as _release_host_spill,
-                should_use_disk_q_spill as _should_disk_q,
-                tier_pin_policy as _tier_pin_pol,
-            )
-            _tier_pin_v = _tier_pin_pol()
-            _c_px, _c_py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-            _c_ranks = max(1, _c_px * _c_py)
-            _c_m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(_c_ranks)
-            _c_qm_bytes = float(n_q_disk) * _c_m_bytes
-            _c_is_cuda = any(
-                str(getattr(d, "platform", "")).lower() == "cuda"
-                for d in mesh_xy.local_devices
-            )
-            _c_budget_est = (
-                float(mubatch_plan.budget_bytes)
-                if (mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0))
-                else 0.0
-            )
-            _c_eigh_extra = (
-                (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
-                else (5.0 if n_q_disk > 1 else 6.0)
-            ) * _c_m_bytes
-            _c_fac_needs_1q_host = bool(
-                v == 0
-                and (not _is_cpu_mesh)
-                and (n_q_disk > 1)
-                and (_c_budget_est > 0.0)
-                and (_faces_bytes + _c_qm_bytes + _c_eigh_extra > _c_budget_est)
-            )
-            _b_plan_staged = bool(getattr(mubatch_plan, "b_host_staged", False))
-            if _tier_pin_v == "gpu" and not _c_fac_needs_1q_host:
-                _b_plan_staged = False
-            _c_host_staged = bool(v == 0 and (_b_plan_staged or _c_fac_needs_1q_host))
-            _c_disk_spill = False
-            _c_disk_dir = None
-            if _c_host_staged:
-                _c_host_budget = None
-                if _disk_q_pol() == "auto" and _tier_pin_v == "auto" and not _is_cpu_mesh:
-                    try:
-                        from common.gpu_utils import host_bytes_per_process as _hbp
-                        _c_host_budget = float(_hbp(0.80))
-                    except Exception:
-                        _c_host_budget = None
-                _c_disk_spill = _should_disk_q(
-                    qm_bytes=_c_qm_bytes,
-                    host_budget_bytes=_c_host_budget,
-                    live_host_bytes=0.0,
-                    is_cpu=_is_cpu_mesh,
+    try:
+        for v in vertices:
+            with timing.section("zeta_fit.CCT"):
+                # γ̃^{μ_L} on both endpoints after the typed unfold: C_q is the
+                # channel's interpolation metric (Hermitian indefinite for μ_L ≠ 0).
+                terms = current_fit_terms(v, current_basis_rows)
+                _bname = 'Cartesian' if current_basis_rows is None else 'circular'
+                log.debug(f"  C_q on raw parents ({'charge γ̃^0=I' if v == 0 else f'current channel {v}'}"
+                         f"{'' if v == 0 else f', {_bname} basis: ' + ' + '.join(f'({w:.3g})U{i}{j}' for w, i, j in terms)}): "
+                         f"{k_unfold_plan.n_parent} -> {nk_tot} k rows")
+                C_q = None
+                # Complete every Cartesian pair's bounded column tile before
+                # weighting it, as route G completes the corresponding Z pair.
+                # This is linear-equivalent for real weights and essential for
+                # complex circular weights. Only the stored q rows are assembled.
+                # Multi-term channels hoist D_l/D_r SUMMA GEMMs across all terms
+                # in one pass and fuse pad-diagonal regularization directly.
+                need_pad_diag = (n_rmu_solve == n_rmu_padded and n_rmu_padded > n_rmu)
+                from common.collectives import (
+                    disk_q_spill_policy as _disk_q_pol,
+                    is_q_spill as _is_q_spill,
+                    release_host_spill as _release_host_spill,
+                    should_use_disk_q_spill as _should_disk_q,
+                    tier_pin_policy as _tier_pin_pol,
                 )
-                if _c_disk_spill:
-                    _out_ref = output_files.get(v) or next(iter(output_files.values()), "")
-                    _c_disk_dir = (
-                        os.path.dirname(os.path.abspath(_out_ref))
-                        if _out_ref
-                        else os.path.join(os.getcwd(), "tmp")
+                _tier_pin_v = _tier_pin_pol()
+                _c_px, _c_py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+                _c_ranks = max(1, _c_px * _c_py)
+                _c_m_bytes = 16.0 * float(n_rmu_padded) * float(n_rmu_padded) / float(_c_ranks)
+                _c_qm_bytes = float(n_q_disk) * _c_m_bytes
+                _c_is_cuda = any(
+                    str(getattr(d, "platform", "")).lower() == "cuda"
+                    for d in mesh_xy.local_devices
+                )
+                _c_host_staged = bool(
+                    v == 0
+                    and should_stage_charge_cct_host(
+                        mesh_xy,
+                        n_q_disk=n_q_disk,
+                        n_rmu_padded=n_rmu_padded,
+                        faces_bytes=_faces_bytes,
+                        mubatch_plan=mubatch_plan,
                     )
-            C_q = c_q_from_psi_sm(
-                kgrid=kgrid, mesh_xy=mesh_xy,
-                psi_mun_parent=psi_mun_parent, psi_nmu_parent=psi_nmu_parent,
-                weight_l=weight_l_face, weight_r=weight_r_face,
-                gemm=_face_gemm, k_unfold_plan=k_unfold_plan,
-                q_rows=q_irr_full_idx,
-                q_neg_idx=_q_neg_idx,
-                pad_active_mask=(mu_basis.active_mask if need_pad_diag else None),
-                n_logical=(float(n_rmu) if need_pad_diag else None),
-                equal_windows=(not _complete_pairs),
-                terms=terms,
-                return_q_host_spill=_c_host_staged,
-                use_disk_spill=_c_disk_spill,
-                disk_spill_dir=_c_disk_dir)
-            if _is_q_spill(C_q):
-                if tuple(int(s) for s in C_q.shape) != (n_q_disk, n_rmu_padded, n_rmu_padded):
-                    _release_host_spill(C_q)
-                    raise ValueError(
-                        f"CCT host-stream C_q shape {tuple(C_q.shape)} != "
-                        f"{(n_q_disk, n_rmu_padded, n_rmu_padded)}"
+                )
+                _c_disk_spill = False
+                _c_disk_dir = None
+                if _c_host_staged:
+                    _c_host_budget = None
+                    if _disk_q_pol() == "auto" and _tier_pin_v == "auto" and not _is_cpu_mesh:
+                        try:
+                            from common.gpu_utils import host_bytes_per_process as _hbp
+                            _c_host_budget = float(_hbp(0.80))
+                        except Exception:
+                            _c_host_budget = None
+                    _c_live_host = _estimate_live_host_bytes_for_cct(
+                        parent_psi, precomputed_zstores, channels,
                     )
-                C_q_flat = C_q
-                del C_q
-            else:
-                # The producer already returns this face. An eager constraint
-                # would copy the complete stored-q stack despite matching layout.
-                C_q_flat = ensure_sharding(
-                    C_q.reshape(n_q_disk, n_rmu_padded, n_rmu_padded), flat_shard)
-                del C_q
-                # Completion and q selection already occurred on each bounded
-                # column tile. The mean pad diagonal commutes with that linear
-                # completion; factor/conditioning checks see the same stored rows.
-                timing.stage_wait(C_q_flat)
-
-        with timing.section("zeta_fit.cholesky"):
-            # The charge channel's rank-truncated pseudo-inverse B (on the face,
-            # ζ = B(BᴴZ) per G tile there), or a current channel's whole-tile
-            # pivoted LU on the q owners.
-            _kind = 'lu' if v != 0 else _resolve_solver_kind(
-                0, solver_kind,
-                n_rmu=n_rmu_solve, nq=int(C_q_flat.shape[0]))
-            from isdf import cplus
-            from .screening import vacate_psi_faces_for_class2 as _vacate_psi_faces
-            cplus.take_rank()                  # drop a stale rank (another fit's)
-            _vac_carrier = (
-                psi_faces_carrier
-                if (v == 0 and not bispinor and _kind == "rank_truncate"
-                    and psi_faces_carrier is not None)
-                else None
-            )
-            _eigh_peak_est = 0.0
-            _eigh_budget = None
-            _eigh_host_growth = 0.0
-            _eigh_room = None
-            if _vac_carrier is not None:
-                _eigh_px, _eigh_py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-                _eigh_ranks = max(1, _eigh_px * _eigh_py)
-                _eigh_mu = int(n_rmu_padded)
-                _eigh_n2 = 16.0 * float(_eigh_mu) * float(_eigh_mu)
-                _eigh_m = _eigh_n2 / float(_eigh_ranks)
-                _eigh_qm = float(n_q_disk) * _eigh_m
-                _c_nmu = getattr(_vac_carrier, "psi_nmu", None)
-                _c_mun = getattr(_vac_carrier, "psi_mun", None)
-                _eigh_f = (
-                    float(
-                        int(np.prod(_c_nmu.shape)) * int(np.dtype(_c_nmu.dtype).itemsize)
-                        + (
-                            int(np.prod(_c_mun.shape)) * int(np.dtype(_c_mun.dtype).itemsize)
-                            if isinstance(_c_mun, jax.Array) else 0
+                    _c_disk_spill = _should_disk_q(
+                        qm_bytes=_c_qm_bytes,
+                        host_budget_bytes=_c_host_budget,
+                        live_host_bytes=_c_live_host,
+                        is_cpu=_is_cpu_mesh,
+                    )
+                    if _c_disk_spill:
+                        _out_ref = output_files.get(v) or next(iter(output_files.values()), "")
+                        _c_disk_dir = (
+                            os.path.dirname(os.path.abspath(_out_ref))
+                            if _out_ref
+                            else os.path.join(os.getcwd(), "tmp")
                         )
-                    ) / float(_eigh_ranks)
-                    if isinstance(_c_nmu, jax.Array)
-                    else 0.0
-                )
-                _eigh_psi_dev = (
-                    float(
-                        int(np.prod(parent_psi.psi_G.shape))
-                        * int(np.dtype(parent_psi.psi_G.dtype).itemsize)
-                    ) / float(_eigh_ranks)
-                    if (parent_psi is not None
-                        and getattr(parent_psi, "psi_G", None) is not None)
-                    else 0.0
-                )
-                if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
-                    _eigh_budget = float(mubatch_plan.budget_bytes)
+                _pass_pad_diag = bool(need_pad_diag and not (v == 0 and _c_disk_spill))
+                C_q = c_q_from_psi_sm(
+                    kgrid=kgrid, mesh_xy=mesh_xy,
+                    psi_mun_parent=psi_mun_parent, psi_nmu_parent=psi_nmu_parent,
+                    weight_l=weight_l_face, weight_r=weight_r_face,
+                    gemm=_face_gemm, k_unfold_plan=k_unfold_plan,
+                    q_rows=q_irr_full_idx,
+                    q_neg_idx=_q_neg_idx,
+                    pad_active_mask=(mu_basis.active_mask if _pass_pad_diag else None),
+                    n_logical=(float(n_rmu) if _pass_pad_diag else None),
+                    equal_windows=(not _complete_pairs),
+                    terms=terms,
+                    return_q_host_spill=_c_host_staged,
+                    use_disk_spill=_c_disk_spill,
+                    disk_spill_dir=_c_disk_dir)
+                if _is_q_spill(C_q):
+                    if tuple(int(s) for s in C_q.shape) != (n_q_disk, n_rmu_padded, n_rmu_padded):
+                        _release_host_spill(C_q)
+                        raise ValueError(
+                            f"CCT host-stream C_q shape {tuple(C_q.shape)} != "
+                            f"{(n_q_disk, n_rmu_padded, n_rmu_padded)}"
+                        )
+                    C_q_flat = C_q
+                    del C_q
                 else:
-                    from common.gpu_utils import device_budget_bytes as _dev_budget_b
-                    _eigh_budget = float(_dev_budget_b())
-                from lxkit import memory as _lx_mem
-                _eigh_ctx = float(_lx_mem.contexts().at(_eigh_ranks)) if _eigh_ranks > 1 else 0.0
-                _linalg_mode = str(_lx_mem.run().get("linalg", "auto") or "auto").strip().lower()
-                _q_per_rank = (int(n_q_disk) + _eigh_ranks - 1) // _eigh_ranks
-                _local_ws = float(max(1, _q_per_rank)) * 5.5 * _eigh_n2
-                _single_ws = 5.5 * _eigh_n2
-                _tiles_mesh = (_eigh_mu % _eigh_px == 0 and _eigh_mu % _eigh_py == 0)
-                _c_is_host = _is_q_spill(C_q_flat)
-                _local_ok = (
-                    _linalg_mode != "distributed"
-                    and (not _c_is_host)
-                    and _tiles_mesh
-                    and (_eigh_budget > 0.0)
-                    and (_eigh_f + 2.0 * _eigh_qm + _local_ws <= _eigh_budget)
-                    and not (n_q_disk < _eigh_ranks and _single_ws > float(3 << 30))
+                    # The producer already returns this face. An eager constraint
+                    # would copy the complete stored-q stack despite matching layout.
+                    C_q_flat = ensure_sharding(
+                        C_q.reshape(n_q_disk, n_rmu_padded, n_rmu_padded), flat_shard)
+                    del C_q
+                    # Completion and q selection already occurred on each bounded
+                    # column tile. The mean pad diagonal commutes with that linear
+                    # completion; factor/conditioning checks see the same stored rows.
+                    timing.stage_wait(C_q_flat)
+
+            with timing.section("zeta_fit.cholesky"):
+                # The charge channel's rank-truncated pseudo-inverse B (on the face,
+                # ζ = B(BᴴZ) per G tile there), or a current channel's whole-tile
+                # pivoted LU on the q owners.
+                _kind = 'lu' if v != 0 else _resolve_solver_kind(
+                    0, solver_kind,
+                    n_rmu=n_rmu_solve, nq=int(C_q_flat.shape[0]))
+                from isdf import cplus
+                from .screening import vacate_psi_faces_for_class2 as _vacate_psi_faces
+                cplus.take_rank()                  # drop a stale rank (another fit's)
+                _vac_carrier = (
+                    psi_faces_carrier
+                    if (v == 0 and not bispinor and _kind == "rank_truncate"
+                        and psi_faces_carrier is not None)
+                    else None
                 )
-                if _local_ok:
-                    _eigh_peak_est = _eigh_psi_dev + _eigh_f + 2.0 * _eigh_qm + _local_ws
-                    _eigh_host_growth = 0.0
-                else:
-                    _dist_mult = (
-                        (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
-                        else (5.0 if n_q_disk > 1 else 6.0)
+                _eigh_peak_est = 0.0
+                _eigh_budget = None
+                _eigh_host_growth = 0.0
+                _eigh_room = None
+                if _vac_carrier is not None:
+                    _eigh_px, _eigh_py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+                    _eigh_ranks = max(1, _eigh_px * _eigh_py)
+                    _eigh_mu = int(n_rmu_padded)
+                    _eigh_n2 = 16.0 * float(_eigh_mu) * float(_eigh_mu)
+                    _eigh_m = _eigh_n2 / float(_eigh_ranks)
+                    _eigh_qm = float(n_q_disk) * _eigh_m
+                    _c_nmu = getattr(_vac_carrier, "psi_nmu", None)
+                    _c_mun = getattr(_vac_carrier, "psi_mun", None)
+                    _eigh_f = (
+                        float(
+                            int(np.prod(_c_nmu.shape)) * int(np.dtype(_c_nmu.dtype).itemsize)
+                            + (
+                                int(np.prod(_c_mun.shape)) * int(np.dtype(_c_mun.dtype).itemsize)
+                                if isinstance(_c_mun, jax.Array) else 0
+                            )
+                        ) / float(_eigh_ranks)
+                        if isinstance(_c_nmu, jax.Array)
+                        else 0.0
                     )
-                    _dist_extra = _dist_mult * _eigh_m + _eigh_ctx
-                    if _c_is_host:
-                        # C_q_flat is already in QHostSpill / QDiskSpill and consume=True reuses it
-                        # in-place for B_host (0 B net new host allocation).
-                        _eigh_peak_est = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
+                    _eigh_psi_dev = (
+                        float(
+                            int(np.prod(parent_psi.psi_G.shape))
+                            * int(np.dtype(parent_psi.psi_G.dtype).itemsize)
+                        ) / float(_eigh_ranks)
+                        if (parent_psi is not None
+                            and getattr(parent_psi, "psi_G", None) is not None)
+                        else 0.0
+                    )
+                    if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
+                        _eigh_budget = float(mubatch_plan.budget_bytes)
+                    else:
+                        from common.gpu_utils import device_budget_bytes as _dev_budget_b
+                        _eigh_budget = float(_dev_budget_b())
+                    from lxkit import memory as _lx_mem
+                    _eigh_ctx = float(_lx_mem.contexts().at(_eigh_ranks)) if _eigh_ranks > 1 else 0.0
+                    _linalg_mode = str(_lx_mem.run().get("linalg", "auto") or "auto").strip().lower()
+                    _q_per_rank = (int(n_q_disk) + _eigh_ranks - 1) // _eigh_ranks
+                    _local_ws = float(max(1, _q_per_rank)) * 5.5 * _eigh_n2
+                    _single_ws = 5.5 * _eigh_n2
+                    _tiles_mesh = (_eigh_mu % _eigh_px == 0 and _eigh_mu % _eigh_py == 0)
+                    _c_is_host = _is_q_spill(C_q_flat)
+                    _local_ok = (
+                        _linalg_mode != "distributed"
+                        and (not _c_is_host)
+                        and _tiles_mesh
+                        and (_eigh_budget > 0.0)
+                        and (_eigh_f + 2.0 * _eigh_qm + _local_ws <= _eigh_budget)
+                        and not (n_q_disk < _eigh_ranks and _single_ws > float(3 << 30))
+                    )
+                    if _local_ok:
+                        _eigh_peak_est = _eigh_psi_dev + _eigh_f + 2.0 * _eigh_qm + _local_ws
                         _eigh_host_growth = 0.0
                     else:
-                        _res_est = _eigh_psi_dev + _eigh_f + _eigh_qm + _dist_extra
-                        _will_1q_spill = (
-                            n_q_disk > 1 and _eigh_budget > 0.0 and _res_est > _eigh_budget
+                        _dist_mult = (
+                            (3.0 if n_q_disk > 1 else 4.0) if _c_is_cuda
+                            else (5.0 if n_q_disk > 1 else 6.0)
                         )
-                        _eigh_peak_est = (
-                            (_eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m)
-                            if _will_1q_spill else _res_est
-                        )
-                        _eigh_host_growth = (
-                            0.0 if (_will_1q_spill and _c_disk_spill)
-                            else (_eigh_qm if _will_1q_spill else 0.0)
-                        )
-                if not _is_cpu_mesh:
-                    try:
-                        from common.gpu_utils import shared_device_room as _shared_dev_room
-                        _raw_room = _shared_dev_room("zeta_fit.cholesky")
-                        _eigh_room = (
-                            float(max(0, int(_raw_room)))
-                            if isinstance(_raw_room, (int, float))
-                            else 0.0
-                        )
-                    except Exception:
-                        _eigh_room = None
-                psi_nmu_parent = None
-                psi_mun_parent = None
-            try:
-                with _vacate_psi_faces(
-                    _vac_carrier,
-                    mesh_xy,
-                    estimated_peak_with_f=_eigh_peak_est,
-                    budget_bytes=_eigh_budget,
-                    pending_host_growth_bytes=_eigh_host_growth,
-                    room_bytes=_eigh_room,
-                    stage_label="zeta_fit.cholesky (eigh)",
-                ):
-                    _factor = factor_c_q(
-                        C_q_flat, mesh_xy, vertex_mu_L=v,
-                        n_rmu_logical=n_rmu_solve, solver_kind=_kind,
-                        zeta_rcond=zeta_rcond, consume=(v == 0),
-                        return_q_host_spill=_c_host_staged,
-                        use_disk_spill=_c_disk_spill,
-                        disk_spill_dir=_c_disk_dir)
-            except BaseException:
-                if _is_q_spill(C_q_flat):
-                    _release_host_spill(C_q_flat)
-                raise
-            finally:
-                if _vac_carrier is not None:
-                    psi_nmu_parent = _vac_carrier.psi_nmu
-                    psi_mun_parent = _vac_carrier.psi_mun
-            if v == 0:
-                # The charge cut's kept rank, read on the host by its report.
-                _charge_rank = cplus.take_rank()
-            # The charge factor is one array (or QHostSpill/QDiskSpill); a current factor is (factor, piv).
-            L_q, lu_piv = _factor if v != 0 else (_factor, None)
-            if v != 0 and lu_piv is None:
-                _kind = 'inverse'      # the mesh route: C⁻¹ on the face (core.transverse_factor_layout)
-            _is_b_host = _is_q_spill(L_q)
-            if not _is_b_host:
-                timing.stage_wait(L_q)
-            log.debug(f"  μ_L={v} factor: {_kind} -> "
-                     f"{'hoisted pivoted LU' if lu_piv is not None else 'C^-1 on the face' if _kind == 'inverse' else 'B staged (QSpill)' if _is_b_host else 'B on the face'} "
-                     f"{tuple(L_q.shape)}, back-solve {'on the q owners' if lu_piv is not None else 'on the face'}")
-        with timing.section("zeta_fit.factor_residency"):
-            L_q, lu_piv = zeta_factor_resident(
-                L_q, lu_piv, mesh_xy, solver_kind=_kind)
-        del C_q_flat
+                        _dist_extra = _dist_mult * _eigh_m + _eigh_ctx
+                        if _c_is_host:
+                            # C_q_flat is already in QHostSpill / QDiskSpill and consume=True reuses it
+                            # in-place for B_host (0 B net new host allocation).
+                            _eigh_peak_est = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
+                            _eigh_host_growth = 0.0
+                        else:
+                            _res_est = _eigh_psi_dev + _eigh_f + _eigh_qm + _dist_extra
+                            _will_1q_spill = (
+                                n_q_disk > 1 and _eigh_budget > 0.0 and _res_est > _eigh_budget
+                            )
+                            _eigh_peak_est = (
+                                (_eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m)
+                                if _will_1q_spill else _res_est
+                            )
+                            _eigh_host_growth = (
+                                0.0 if (_will_1q_spill and _c_disk_spill)
+                                else (_eigh_qm if _will_1q_spill else 0.0)
+                            )
+                    if not _is_cpu_mesh:
+                        try:
+                            from common.gpu_utils import shared_device_room as _shared_dev_room
+                            _raw_room = _shared_dev_room("zeta_fit.cholesky")
+                            _eigh_room = (
+                                float(max(0, int(_raw_room)))
+                                if isinstance(_raw_room, (int, float))
+                                else 0.0
+                            )
+                        except Exception:
+                            _eigh_room = None
+                    psi_nmu_parent = None
+                    psi_mun_parent = None
+                try:
+                    with _vacate_psi_faces(
+                        _vac_carrier,
+                        mesh_xy,
+                        estimated_peak_with_f=_eigh_peak_est,
+                        budget_bytes=_eigh_budget,
+                        pending_host_growth_bytes=_eigh_host_growth,
+                        room_bytes=_eigh_room,
+                        stage_label="zeta_fit.cholesky (eigh)",
+                    ):
+                        try:
+                            _factor = factor_c_q(
+                                C_q_flat, mesh_xy, vertex_mu_L=v,
+                                n_rmu_logical=n_rmu_solve, solver_kind=_kind,
+                                zeta_rcond=zeta_rcond, consume=(v == 0),
+                                return_q_host_spill=_c_host_staged,
+                                use_disk_spill=_c_disk_spill,
+                                disk_spill_dir=_c_disk_dir)
+                        except BaseException:
+                            # Release C_q_flat BEFORE vacate_psi_faces.__exit__ restores psi_nmu to GPU.
+                            _release_host_spill(C_q_flat)
+                            raise
+                finally:
+                    if _vac_carrier is not None:
+                        psi_nmu_parent = _vac_carrier.psi_nmu
+                        psi_mun_parent = _vac_carrier.psi_mun
+                if v == 0:
+                    # The charge cut's kept rank, read on the host by its report.
+                    _charge_rank = cplus.take_rank()
+                # The charge factor is one array (or QHostSpill/QDiskSpill); a current factor is (factor, piv).
+                L_q, lu_piv = _factor if v != 0 else (_factor, None)
+                if v != 0 and lu_piv is None:
+                    _kind = 'inverse'      # the mesh route: C⁻¹ on the face (core.transverse_factor_layout)
+                _is_b_host = _is_q_spill(L_q)
+                if not _is_b_host:
+                    timing.stage_wait(L_q)
+                log.debug(f"  μ_L={v} factor: {_kind} -> "
+                         f"{'hoisted pivoted LU' if lu_piv is not None else 'C^-1 on the face' if _kind == 'inverse' else 'B staged (QSpill)' if _is_b_host else 'B on the face'} "
+                         f"{tuple(L_q.shape)}, back-solve {'on the q owners' if lu_piv is not None else 'on the face'}")
+            with timing.section("zeta_fit.factor_residency"):
+                L_q, lu_piv = zeta_factor_resident(
+                    L_q, lu_piv, mesh_xy, solver_kind=_kind)
+            del C_q_flat
 
-        # zeta_q.h5 carries the source WFN's mf_header verbatim and an
-        # isdf_header with the ζ-specific metadata.  SlabIO(mode='w') creates
-        # the inode collectively so H5Fcreate applies the Lustre striping
-        # hints (a rank-0 h5py create took the directory default: 1 stripe,
-        # one ROMIO aggregator at P>1, measured 2026-08-07); rank 0 then
-        # appends both header groups with mode='a'.  The ζ dataset is appended
-        # after the loop, one file at a time (_fit_mubatch).
-        if _write_file:
-            path = output_files[v]
-            _isdf_hdr = IsdfHeader.build(
-                r_mu_fft_idx=_cent_idx_np, fft_grid=meta.fft_grid,
-                lattice=meta.mu_basis.lattice,
-                density='scalar' if v == 0 else 'current', vertex_mu_L=v,
-                zeta_layout='G_flat', gvec_components=_gflat_gvec_components,
-                ngk_per_q=_gflat_ngk_per_q, zeta_cutoff_ry=float(zeta_cutoff_ry))
-            _ngk_max_est = int(np.max(_gflat_ngk_per_q)) if np.size(_gflat_ngk_per_q) else 1
-            _zeta_expected_bytes = (
-                16 * max(1, int(q_irr_frac.shape[0]))
-                * max(1, int(n_rmu_solve))
-                * max(1, _ngk_max_est)
-            )
-            with timing.section("zeta_fit.write_headers"):
-                with SlabIO(path, mode='w', mesh=mesh_xy,
-                            expected_bytes=_zeta_expected_bytes):
-                    pass
-                def headers():
-                    copy_mf_header(_wfn_src_path, path, dst_mode='a')
-                    write_isdf_header(path, _isdf_hdr, mode='a')
-                from common.collectives import rank0_transaction
-                rank0_transaction(path, stage="zeta_fit_headers", write=headers)
-        channels.append(ZetaChannel(v, L_q, lu_piv, _kind, _write_file, output_files[v]))
-    del _face_gemm
-    if (_parent_psi_spilled or hasattr(parent_psi, "restore")) and precomputed_zstores is None:
-        with timing.section("zeta_fit.restore_parent_psi"):
-            parent_psi = parent_psi.restore()
+            # zeta_q.h5 carries the source WFN's mf_header verbatim and an
+            # isdf_header with the ζ-specific metadata.  SlabIO(mode='w') creates
+            # the inode collectively so H5Fcreate applies the Lustre striping
+            # hints (a rank-0 h5py create took the directory default: 1 stripe,
+            # one ROMIO aggregator at P>1, measured 2026-08-07); rank 0 then
+            # appends both header groups with mode='a'.  The ζ dataset is appended
+            # after the loop, one file at a time (_fit_mubatch).
+            if _write_file:
+                path = output_files[v]
+                _isdf_hdr = IsdfHeader.build(
+                    r_mu_fft_idx=_cent_idx_np, fft_grid=meta.fft_grid,
+                    lattice=meta.mu_basis.lattice,
+                    density='scalar' if v == 0 else 'current', vertex_mu_L=v,
+                    zeta_layout='G_flat', gvec_components=_gflat_gvec_components,
+                    ngk_per_q=_gflat_ngk_per_q, zeta_cutoff_ry=float(zeta_cutoff_ry))
+                _ngk_max_est = int(np.max(_gflat_ngk_per_q)) if np.size(_gflat_ngk_per_q) else 1
+                _zeta_expected_bytes = (
+                    16 * max(1, int(q_irr_frac.shape[0]))
+                    * max(1, int(n_rmu_solve))
+                    * max(1, _ngk_max_est)
+                )
+                with timing.section("zeta_fit.write_headers"):
+                    with SlabIO(path, mode='w', mesh=mesh_xy,
+                                expected_bytes=_zeta_expected_bytes):
+                        pass
+                    def headers():
+                        copy_mf_header(_wfn_src_path, path, dst_mode='a')
+                        write_isdf_header(path, _isdf_hdr, mode='a')
+                    from common.collectives import rank0_transaction
+                    rank0_transaction(path, stage="zeta_fit_headers", write=headers)
+            channels.append(ZetaChannel(v, L_q, lu_piv, _kind, _write_file, output_files[v]))
+        del _face_gemm
+        if (_parent_psi_spilled or hasattr(parent_psi, "restore")) and precomputed_zstores is None:
+            with timing.section("zeta_fit.restore_parent_psi"):
+                parent_psi = parent_psi.restore()
 
-    _charge_rank_text = None
-    if _charge_rank is not None:
-        from isdf import cplus
-        _charge_rank_text = cplus.rank_text(_charge_rank)
-    _parent_psi_for_fit = parent_psi
-    if (release_host_psi and _parent_psi_for_fit is not None
-            and getattr(_parent_psi_for_fit, "host_tiles", None)):
-        # Drop the extra single-device host_tile alias so parent_psi.release()
-        # reclaims the host tiles immediately at the end of the mu-batch loop.
-        _parent_psi_for_fit = _parent_psi_for_fit._replace(host_tile=None)
-    parent_psi = None
-    t_mb0 = time.perf_counter()
-    zetas, n_run, n_total = _fit_mubatch(
-        wfn=wfn, meta=meta, centroid_indices=centroid_indices,
-        mesh_xy=mesh_xy, plan=mubatch_plan, parent_psi=_parent_psi_for_fit,
-        band_range_full=band_range_full, bispinor=bispinor,
-        bispinor_lift=bispinor_lift, k_unfold_plan=k_unfold_plan,
-        weight_l_face=weight_l_face, weight_r_face=weight_r_face,
-        channels=channels,
-        vertex_terms=_vertex_terms,
-        distrib_la_batched_route=distrib_la_batched_route,
-        n_rmu_solve=n_rmu_solve, q_irr_full_idx=q_irr_full_idx,
-        q_neg_idx=_q_neg_idx, q_frac=q_irr_frac,
-        sphere_idx=_gflat_sphere_idx_padded, ngk_per_q=_gflat_ngk_per_q,
-        mu_basis=mu_basis, gvec_components=_gflat_gvec_components,
-        scratch_dir=os.path.dirname(os.path.abspath(output_files[vertices[0]])),
-        print_fn=print_fn, defer_zeta_write=defer_zeta_write,
-        precompiled_route_g=_precompiled_route_g,
-        precomputed_tables=_precomputed_tables,
-        precompile_n_keep=_precompile_n_keep,
-        precompile_sym=sym,
-        precompile_v_host_spill=bool(
-            precompile_v_host_spill or getattr(mubatch_plan, "b_host_staged", False)
-        ),
-        charge_rank_text=_charge_rank_text,
-        release_host_psi=release_host_psi,
-        precomputed_zstores=precomputed_zstores)
-    del _parent_psi_for_fit
+        _charge_rank_text = None
+        if _charge_rank is not None:
+            from isdf import cplus
+            _charge_rank_text = cplus.rank_text(_charge_rank)
+        _parent_psi_for_fit = parent_psi
+        if (release_host_psi and _parent_psi_for_fit is not None
+                and getattr(_parent_psi_for_fit, "host_tiles", None)):
+            # Drop the extra single-device host_tile alias so parent_psi.release()
+            # reclaims the host tiles immediately at the end of the mu-batch loop.
+            _parent_psi_for_fit = _parent_psi_for_fit._replace(host_tile=None)
+        parent_psi = None
+        t_mb0 = time.perf_counter()
+        zetas, n_run, n_total = _fit_mubatch(
+            wfn=wfn, meta=meta, centroid_indices=centroid_indices,
+            mesh_xy=mesh_xy, plan=mubatch_plan, parent_psi=_parent_psi_for_fit,
+            band_range_full=band_range_full, bispinor=bispinor,
+            bispinor_lift=bispinor_lift, k_unfold_plan=k_unfold_plan,
+            weight_l_face=weight_l_face, weight_r_face=weight_r_face,
+            channels=channels,
+            vertex_terms=_vertex_terms,
+            distrib_la_batched_route=distrib_la_batched_route,
+            n_rmu_solve=n_rmu_solve, q_irr_full_idx=q_irr_full_idx,
+            q_neg_idx=_q_neg_idx, q_frac=q_irr_frac,
+            sphere_idx=_gflat_sphere_idx_padded, ngk_per_q=_gflat_ngk_per_q,
+            mu_basis=mu_basis, gvec_components=_gflat_gvec_components,
+            scratch_dir=os.path.dirname(os.path.abspath(output_files[vertices[0]])),
+            print_fn=print_fn, defer_zeta_write=defer_zeta_write,
+            precompiled_route_g=_precompiled_route_g,
+            precomputed_tables=_precomputed_tables,
+            precompile_n_keep=_precompile_n_keep,
+            precompile_sym=sym,
+            precompile_v_host_spill=bool(
+                precompile_v_host_spill or getattr(mubatch_plan, "b_host_staged", False)
+            ),
+            charge_rank_text=_charge_rank_text,
+            release_host_psi=release_host_psi,
+            precomputed_zstores=precomputed_zstores)
+        del _parent_psi_for_fit
+    except BaseException:
+        _release_fit_channels_and_zstores(channels, precomputed_zstores)
+        raise
     # ``isdf_header/zeta_is_done`` is the file's own claim that the writer
     # finished.
     for ch in channels:
@@ -2035,12 +2150,40 @@ class _Tier3ChannelRunner:
         return (_device_put_process_local(xmu, self.rep),
                 _device_put_process_local(live, self.rep), lt)
 
+    def take_stores(self) -> dict:
+        """Transfer ownership of populated ``ZStore`` instances to caller and detach from runner."""
+        stores = self.stores
+        self.stores = {}
+        self._store_list = []
+        return stores
+
     def close(self) -> None:
-        """Release any reusable host ring buffers held by Tier-3 host pipelines."""
+        """Release host pipelines and close any un-transferred ``ZStore`` scratch handles."""
+        first_err: BaseException | None = None
         if self.host_pipeline is not None:
-            self.host_pipeline.close()
+            try:
+                self.host_pipeline.close()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
         if self.diag_host_pipeline is not None:
-            self.diag_host_pipeline.close()
+            try:
+                self.diag_host_pipeline.close()
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        stores = self.stores
+        self.stores = {}
+        self._store_list = []
+        for st in list(stores.values()):
+            if st is not None and hasattr(st, "close"):
+                try:
+                    st.close()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def run_pass(
         self,
@@ -2489,10 +2632,13 @@ def stream_parent_psi_and_zstores(
 
         def _alloc_slab(nb_slab: int):
             if is_host_passes:
-                return {
-                    xy: np.empty((n_par, int(nb_slab), ns_load, ngk_l), np.complex128)
-                    for xy in coords.values()
-                }
+                from common.collectives import _advise_hugepage
+                out = {}
+                for xy in coords.values():
+                    buf = np.empty((n_par, int(nb_slab), ns_load, ngk_l), np.complex128)
+                    _advise_hugepage(buf)
+                    out[xy] = buf
+                return out
             return _gslot_zeros_kernel(
                 mesh_xy, ((n_par, int(nb_slab), ns_load, ngk_c),), (gspec_p,))()
 
@@ -2514,23 +2660,21 @@ def stream_parent_psi_and_zstores(
                 started = bool(prefetch_small_shards_to_host_async(conj_dev))
             return conj_dev, started
 
-        def _finish_conj_chunk(conj_dev):
-            """Materialize already-started GPU conjugate / async D2H chunk and release device buffer."""
+        def _finish_conj_chunk(conj_dev, d2h_started: bool = True):
+            """Wrap conjugated chunk for direct zero-extra-copy streaming into Tier-3 host slabs."""
             if not is_host_passes:
                 return conj_dev
-            try:
-                return {
-                    coords[id(sh.device)]: (
-                        np.array(np.asarray(sh.data), copy=True, order="C")
-                        if getattr(sh.device, "platform", "") == "cpu"
-                        else np.asarray(sh.data)
-                    )
-                    for sh in conj_dev.addressable_shards
-                }
-            finally:
+            return (conj_dev, bool(d2h_started), {})
+
+        def _release_conj_src(src_data):
+            if is_host_passes and isinstance(src_data, tuple) and len(src_data) == 3:
+                conj_dev, _, host_cache = src_data
+                host_cache.clear()
                 if hasattr(conj_dev, "delete") and not conj_dev.is_deleted():
                     conj_dev.delete()
-                del conj_dev
+                return
+            if (not is_host_passes) and hasattr(src_data, "delete") and not src_data.is_deleted():
+                src_data.delete()
 
         def _discard_pending_g(pending):
             if pending is None:
@@ -2539,14 +2683,53 @@ def stream_parent_psi_and_zstores(
             if hasattr(_p_dev, "delete") and not _p_dev.is_deleted():
                 _p_dev.delete()
 
+        _TIER3_D2H_STRIP_BYTES = 64 << 20
+
         def _copy_into_slab(dst, src_data, src0: int, dst0: int, n_copy: int):
             if n_copy <= 0:
                 return dst
             if is_host_passes:
                 s_sl = slice(src0, src0 + n_copy)
                 d_sl = slice(dst0, dst0 + n_copy)
-                for xy, arr in src_data.items():
-                    _parallel_copy_2d(dst[xy][:, d_sl], arr[:, s_sl])
+                if isinstance(src_data, dict):
+                    for xy, arr in src_data.items():
+                        _parallel_copy_2d(dst[xy][:, d_sl], arr[:, s_sl])
+                    return dst
+                conj_dev, d2h_started, host_cache = src_data
+                from common.collectives import _dynamic_slice_dim, _strip_schedule
+                for sh in conj_dev.addressable_shards:
+                    xy = coords[id(sh.device)]
+                    if getattr(sh.device, "platform", "") == "cpu":
+                        # Zero-copy host view straight into dst; conj_dev stays live until _release_conj_src.
+                        _parallel_copy_2d(dst[xy][:, d_sl], np.asarray(sh.data)[:, s_sl])
+                        continue
+                    shard_bytes = int(np.prod(sh.data.shape)) * int(np.dtype(sh.data.dtype).itemsize)
+                    if d2h_started or shard_bytes <= _TIER3_D2H_STRIP_BYTES:
+                        arr = host_cache.get(xy)
+                        if arr is None:
+                            arr = np.asarray(sh.data)
+                            host_cache[xy] = arr
+                        _parallel_copy_2d(dst[xy][:, d_sl], arr[:, s_sl])
+                    else:
+                        # > 512 MiB chunk without async D2H: stream bounded <= 64 MiB k-strips
+                        # straight into dst without allocating a full-chunk temporary NumPy copy.
+                        k_tot = int(sh.data.shape[0])
+                        per_k_bytes = max(1, int(np.prod(sh.data.shape[1:])) * int(np.dtype(sh.data.dtype).itemsize))
+                        k_step = max(1, min(k_tot, _TIER3_D2H_STRIP_BYTES // per_k_bytes))
+                        for src_k0, keep_from, dst_k0 in _strip_schedule(k_tot, k_step):
+                            sub = _dynamic_slice_dim(sh.data, 0, src_k0, k_step)
+                            try:
+                                sub_np = np.asarray(sub)
+                                if keep_from > 0:
+                                    sub_np = sub_np[keep_from:]
+                                k_len = int(sub_np.shape[0])
+                                _parallel_copy_2d(
+                                    dst[xy][dst_k0 : dst_k0 + k_len, d_sl],
+                                    sub_np[:, s_sl],
+                                )
+                            finally:
+                                if hasattr(sub, "delete") and not sub.is_deleted():
+                                    sub.delete()
                 return dst
             return _gslot_insert_kernel(mesh_xy, int(n_copy))(
                 dst, src_data,
@@ -2563,8 +2746,8 @@ def stream_parent_psi_and_zstores(
             slab_cur = _alloc_slab(nb_l_car)
             state = {"slab": slab_cur, "blk_idx": 0, "pending_g": None}
 
-            def _apply_sym_chunk(lo_p: int, wc_p: int, conj_dev_p):
-                src_data = _finish_conj_chunk(conj_dev_p)
+            def _apply_sym_chunk(lo_p: int, wc_p: int, conj_dev_p, d2h_started_p: bool = True):
+                src_data = _finish_conj_chunk(conj_dev_p, d2h_started_p)
                 try:
                     while state["blk_idx"] < len(sym_blocks):
                         idx_b = state["blk_idx"]
@@ -2588,8 +2771,7 @@ def stream_parent_psi_and_zstores(
                         else:
                             break
                 finally:
-                    if (not is_host_passes) and hasattr(src_data, "delete") and not src_data.is_deleted():
-                        src_data.delete()
+                    _release_conj_src(src_data)
 
             def _sym_completes_block(lo_c: int, wc_c: int) -> bool:
                 idx_b = state["blk_idx"]
@@ -2603,10 +2785,10 @@ def stream_parent_psi_and_zstores(
                 conj_dev, d2h_started = _start_conj_chunk(g_box.pop())
                 if _sym_completes_block(lo, wc) or (is_host_passes and not d2h_started):
                     # Flush immediately at pass boundaries or when chunk > 512 MiB (no async D2H overlap).
-                    _apply_sym_chunk(lo, wc, conj_dev)
+                    _apply_sym_chunk(lo, wc, conj_dev, d2h_started)
                 else:
                     # Interior chunk: overlap GPU conj + async D2H behind next WFN.h5 read!
-                    state["pending_g"] = (lo, wc, conj_dev)
+                    state["pending_g"] = (lo, wc, conj_dev, d2h_started)
 
             try:
                 loaded = load_parent_psi_G(
@@ -2641,12 +2823,24 @@ def stream_parent_psi_and_zstores(
                         bispinor_lift=bispinor_lift, k_domain=k_domain,
                         show_progress=False,
                         print_fn=lambda *_a, **_k: None)
-                    psi_a = _alloc_slab(nb_l_car)
                     if is_host_passes:
-                        psi_a = _zero_slab(psi_a, nb_l_car, valid_len=(a1 - a0))
-                        psi_a = _copy_into_slab(psi_a, pa.local_host_tiles(mesh_xy), 0, 0, a1 - a0)
-                        pa.release()
+                        pa_tiles = pa.local_host_tiles(mesh_xy)
+                        want_a = (n_par, int(nb_l_car), ns_load, ngk_l)
+                        if (
+                            (a1 - a0) == int(nb_l_car)
+                            and all(tuple(t.shape) == want_a for t in pa_tiles.values())
+                        ):
+                            psi_a = dict(pa_tiles)
+                            _pa_ht = getattr(pa, "host_tiles", None)
+                            if isinstance(_pa_ht, dict):
+                                _pa_ht.clear()
+                        else:
+                            psi_a = _alloc_slab(nb_l_car)
+                            psi_a = _zero_slab(psi_a, nb_l_car, valid_len=(a1 - a0))
+                            psi_a = _copy_into_slab(psi_a, pa_tiles, 0, 0, a1 - a0)
+                            pa.release()
                     else:
+                        psi_a = _alloc_slab(nb_l_car)
                         psi_a = _copy_into_slab(
                             psi_a, _conj_donate_program(mesh_xy)(pa.psi_G), 0, 0, a1 - a0)
                     del pa
@@ -2661,12 +2855,24 @@ def stream_parent_psi_and_zstores(
                             bispinor_lift=bispinor_lift, k_domain=k_domain,
                             show_progress=False,
                             print_fn=lambda *_a, **_k: None)
-                        psi_b = _alloc_slab(nb_r_car)
                         if is_host_passes:
-                            psi_b = _zero_slab(psi_b, nb_r_car, valid_len=(b1_ - b0_))
-                            psi_b = _copy_into_slab(psi_b, pb.local_host_tiles(mesh_xy), 0, 0, b1_ - b0_)
-                            pb.release()
+                            pb_tiles = pb.local_host_tiles(mesh_xy)
+                            want_b = (n_par, int(nb_r_car), ns_load, ngk_l)
+                            if (
+                                (b1_ - b0_) == int(nb_r_car)
+                                and all(tuple(t.shape) == want_b for t in pb_tiles.values())
+                            ):
+                                psi_b = dict(pb_tiles)
+                                _pb_ht = getattr(pb, "host_tiles", None)
+                                if isinstance(_pb_ht, dict):
+                                    _pb_ht.clear()
+                            else:
+                                psi_b = _alloc_slab(nb_r_car)
+                                psi_b = _zero_slab(psi_b, nb_r_car, valid_len=(b1_ - b0_))
+                                psi_b = _copy_into_slab(psi_b, pb_tiles, 0, 0, b1_ - b0_)
+                                pb.release()
                         else:
+                            psi_b = _alloc_slab(nb_r_car)
                             psi_b = _copy_into_slab(
                                 psi_b, _conj_donate_program(mesh_xy)(pb.psi_G), 0, 0, b1_ - b0_)
                         del pb
@@ -2686,8 +2892,14 @@ def stream_parent_psi_and_zstores(
             return SimpleNamespace(
                 faces=loaded.faces,
                 extra_faces=loaded.extra_faces,
-                zstores=primary_runner.stores,
-                extra_zstores=[r.stores for r in extra_runners],
+                zstores=(
+                    primary_runner.take_stores()
+                    if hasattr(primary_runner, "take_stores") else primary_runner.stores
+                ),
+                extra_zstores=[
+                    r.take_stores() if hasattr(r, "take_stores") else r.stores
+                    for r in extra_runners
+                ],
                 resolved_plan=primary_runner.resolved_plan,
                 extra_resolved_plans=[r.resolved_plan for r in extra_runners],
                 n_passes=len(sym_blocks),
@@ -2700,8 +2912,8 @@ def stream_parent_psi_and_zstores(
         psi_r_buf = _alloc_slab(nb_r_car)
         state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0, "pending_g": None}
 
-        def _apply_asym_chunk(lo_p: int, wc_p: int, conj_dev_p):
-            src_data = _finish_conj_chunk(conj_dev_p)
+        def _apply_asym_chunk(lo_p: int, wc_p: int, conj_dev_p, d2h_started_p: bool = True):
+            src_data = _finish_conj_chunk(conj_dev_p, d2h_started_p)
             try:
                 # Step A: accumulate into psi_L over [b0_l, b1_l_log).
                 f_l, l_l = max(lo_p, b0_l), min(lo_p + wc_p, b1_l_log)
@@ -2748,8 +2960,7 @@ def stream_parent_psi_and_zstores(
                         continue
                     break
             finally:
-                if (not is_host_passes) and hasattr(src_data, "delete") and not src_data.is_deleted():
-                    src_data.delete()
+                _release_conj_src(src_data)
 
         def _asym_completes_pass(lo_c: int, wc_c: int) -> bool:
             m = state["pass_idx"]
@@ -2774,10 +2985,10 @@ def stream_parent_psi_and_zstores(
             conj_dev, d2h_started = _start_conj_chunk(g_box.pop())
             if _asym_completes_pass(lo, wc) or (is_host_passes and not d2h_started):
                 # Flush immediately at pass boundaries or when chunk > 512 MiB (no async D2H overlap).
-                _apply_asym_chunk(lo, wc, conj_dev)
+                _apply_asym_chunk(lo, wc, conj_dev, d2h_started)
             else:
                 # Interior chunk: overlap GPU conj + async D2H behind next WFN.h5 read!
-                state["pending_g"] = (lo, wc, conj_dev)
+                state["pending_g"] = (lo, wc, conj_dev, d2h_started)
 
         try:
             loaded = load_parent_psi_G(
@@ -2809,8 +3020,14 @@ def stream_parent_psi_and_zstores(
         return SimpleNamespace(
             faces=loaded.faces,
             extra_faces=loaded.extra_faces,
-            zstores=primary_runner.stores,
-            extra_zstores=[r.stores for r in extra_runners],
+            zstores=(
+                primary_runner.take_stores()
+                if hasattr(primary_runner, "take_stores") else primary_runner.stores
+            ),
+            extra_zstores=[
+                r.take_stores() if hasattr(r, "take_stores") else r.stores
+                for r in extra_runners
+            ],
             resolved_plan=primary_runner.resolved_plan,
             extra_resolved_plans=[r.resolved_plan for r in extra_runners],
             n_passes=len(r_splits),
