@@ -920,16 +920,6 @@ def _prepare_oneshot_response(
         (host_staging_inputs.get("isdf") if host_staging_inputs is not None else None)
     )
     try:
-        if stages.one_shot and do_screened and stages.current is None:
-            # Stage 2 is the ``gw_jax.screening`` section: early bare exchange & V_q
-            # spill (when host-staged), the minimax rule, the head response, chi0 -> W,
-            # the head fold and the W persist.
-            stages.open(
-                2,
-                ("Static screened interaction W(q, 0)"
-                 if mode is ComputeMode.COHSEX else "Screened interaction W(q, omega)"),
-                name="gw_jax.screening",
-            )
         oneshot_host_staging = (
             _prepare_oneshot_host_staging(
                 config=config, do_screened=do_screened, mesh_xy=mesh_xy,
@@ -950,8 +940,10 @@ def _prepare_oneshot_response(
                             if getattr(config, "occ_smearing_family", None)
                             else None),
                         print_fn=print0)
+                _k0 = getattr(quad, "kappa0", None)
                 quadrature_log.record_minimax(
-                    "static", quad, target=config.minimax_config.target_error)
+                    "static", quad, target=config.minimax_config.target_error,
+                    note=("" if _k0 is None else f"k0={float(_k0):.4g}"))
             if stages.one_shot:
                 from .production_report import log_chi_rules
                 log_chi_rules(elapsed_s=_sec_mm.elapsed)
@@ -969,6 +961,7 @@ def _prepare_oneshot_response(
                 and config.screening.source == "compute"
                 and not packed_photon_replaces_charge_sigma(config)
                 and qp_solver is not QPSolver.SELF_CONSISTENT):
+            from .production_report import emit_head_dft_summary
             from .qsgw_head import build_dft_head_response
             from .sc_iteration import _sc_head_frequency_plan
             _reqs, oneshot_mpa_plan, _head_omegas = _sc_head_frequency_plan(
@@ -981,36 +974,48 @@ def _prepare_oneshot_response(
                 mode.is_pole_route
                 and config.mpa.fit_reuse_file is not None)
             if oneshot_omegas.size and not reused_mpa_fit_owns_head:
-                with timing.section("gw.head_dft"):
+                with timing.section("gw.head_dft") as _sec_head:
                     oneshot_head_response = build_dft_head_response(
                         wfns_sigma, oneshot_omegas,
                         input_dir=input_dir, mesh=mesh_xy,
                         wfn=wfn, meta=meta, config=config,
+                        wfn_fingerprint_binding=getattr(
+                            _isdf_ref, "wfn_fingerprint_binding", None),
                         occupation_state=(occupation_state
                                           if material_class == "metal" else None))
                 if material_class == "metal":
-                    from common.production_report import emit_milestone
                     from .qsgw_head import metal_head_summary
-                    _ms = metal_head_summary(oneshot_head_response, occupation_state)
-                    log.info("  " + _ms)
-                    emit_milestone("Built metallic Drude q->0 head response", details=(_ms,))
+                    log.debug("  " + metal_head_summary(oneshot_head_response, occupation_state))
+                emit_head_dft_summary(
+                    oneshot_head_response, config=config, meta=meta,
+                    elapsed_s=_sec_head.elapsed,
+                    occupation_state=(occupation_state
+                                      if material_class == "metal" else None))
                 log.debug(
                     "  head_correction=full: built direct DFT response and "
                     "head/body wings on the chi0 transition manifold; finalizing "
                     "once against the resident W(Gamma).")
             elif oneshot_omegas.size:
-                from common.production_report import emit_milestone
-                log.info(
+                emit_head_dft_summary(
+                    None, config=config, meta=meta,
+                    skipped_source=str(config.mpa.fit_reuse_file))
+                log.debug(
                     "  MPA fit reuse: deferring to the stored finalized full head; "
                     "skipped the redundant direct DFT head/body-wing allocation. "
                     "The live fit and sampling plan will still be authenticated.")
-                emit_milestone(
-                    "Reused certified MPA head fit",
-                    details=(("source", os.path.basename(str(config.mpa.fit_reuse_file))),),
-                )
         # Drain any still-open Stage-1 async restart write session strictly before
         # Stage-2 screening, disk_backed_v/w0 readers, or SlabIO(mode='a') appends.
         _close_isdf_restart_sessions(_isdf_ref)
+        if stages.one_shot and do_screened and stages.current is None:
+            # Stage 2 is the pure ``gw_jax.screening`` section: chi0 -> W,
+            # pole fit, post-Dyson head fold, and W persist (excluding CPU-only
+            # minimax quadrature and DFT head/wing preparation above).
+            stages.open(
+                2,
+                ("Static screened interaction W(q, 0)"
+                 if mode is ComputeMode.COHSEX else "Screened interaction W(q, omega)"),
+                name="gw_jax.screening",
+            )
     except BaseException as _exc:
         _close_isdf_restart_sessions(_isdf_ref, error=_exc)
         raise

@@ -2090,13 +2090,15 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
                      y_window: tuple[int, int] | None = None,
                      exclude_box: tuple[int, int, int, int] | None = None,
                      dual_rect: bool = False,
-                     padded_omega: bool = False) -> Callable:
+                     padded_omega: bool = False,
+                     per_k: bool = False) -> Callable:
     x_win = (0, int(nb_logical)) if x_window is None else (int(x_window[0]), int(x_window[1]))
     y_win = (0, int(nb_logical)) if y_window is None else (int(y_window[0]), int(y_window[1]))
     ex_box = None if exclude_box is None else tuple(int(v) for v in exclude_box)
     dual = bool(dual_rect)
     pad_om = bool(padded_omega)
-    key = ("head_s", id(mesh), bool(metal_split), x_win, y_win, ex_box, dual, pad_om)
+    keep_k = bool(per_k)
+    key = ("head_s", id(mesh), bool(metal_split), x_win, y_win, ex_box, dual, pad_om, keep_k)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -2196,6 +2198,17 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
                     out = out + jnp.matmul(vv2, w2)
                 return out
 
+            if keep_k:
+                if pad_om:
+                    def _f_idx_k(bi, b_acc):
+                        return b_acc.at[bi].add(_eval_blk(z_blocks[bi]))
+                    k_out = jax.lax.fori_loop(
+                        0, n_live_blocks, _f_idx_k,
+                        jnp.zeros((n_fb, nv * nv, block), dtype=jnp.complex128))
+                    return None, k_out
+                _, blk_out = jax.lax.scan(lambda _, zb: (None, _eval_blk(zb)), None, z_blocks, unroll=1)
+                return None, blk_out
+
             if pad_om:
                 def _f_idx(bi, b_acc):
                     return b_acc.at[bi].add(_eval_blk(z_blocks[bi]))
@@ -2207,6 +2220,11 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
         tr2_in = transition2 if dual else jnp.zeros((nk, 1, 1), dtype=bool)
         kp_in = keep if metal_split else jnp.zeros((nk, 1, 1), dtype=jnp.float64)
         kp2_in = keep2 if (metal_split and dual) else jnp.zeros((nk, 1, 1), dtype=jnp.float64)
+        if keep_k:
+            _, per_k_out = jax.lax.scan(
+                _k_step, None, (v_k_major, v_rev_k, dE, f_diff, transition, tr2_in, kp_in, kp2_in), unroll=1)
+            per_k_out = ordered_psum(per_k_out, (ax_x, ax_y))
+            return jnp.swapaxes(per_k_out, 2, 3).reshape(nk, n_padded, nv, nv)[:, :n_omega]
         init = jnp.zeros((n_fb, nv * nv, block), dtype=jnp.complex128)
         total, _ = jax.lax.scan(
             _k_step, init, (v_k_major, v_rev_k, dE, f_diff, transition, tr2_in, kp_in, kp2_in), unroll=1)
@@ -2231,7 +2249,7 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
         ) + ((P(None, None, "x", "y"),) if dual else ())
           + ((P(),) if pad_om else ())
           + split_specs,
-        out_specs=P(None, None, None),
+        out_specs=P(None, None, None, None) if keep_k else P(None, None, None),
         check_vma=False,
     )
     kernel = jax.jit(sm)
@@ -2257,6 +2275,7 @@ def _head_wing_kernel(
     padded_omega: bool = False,
     transport: bool = False,
     mun_is_nmu: bool = False,
+    unsliced_psi: bool = False,
 ) -> Callable:
     """Build the canonical face head-wing kernel with bounded centroid tiles."""
     if layout not in ("face", "axis"):
@@ -2267,7 +2286,8 @@ def _head_wing_kernel(
         x_window=x_window, y_window=y_window, exclude_box=exclude_box,
         share_yz_ring=bool(share_yz_ring), same_endpoints=bool(same_endpoints),
         dual_rect=bool(dual_rect), padded_omega=bool(padded_omega),
-        transport=bool(transport), mun_is_nmu=bool(mun_is_nmu))
+        transport=bool(transport), mun_is_nmu=bool(mun_is_nmu),
+        unsliced_psi=bool(unsliced_psi))
 
 
 def _head_wing_kernel_face(
@@ -2288,6 +2308,7 @@ def _head_wing_kernel_face(
     padded_omega: bool = False,
     transport: bool = False,
     mun_is_nmu: bool = False,
+    unsliced_psi: bool = False,
 ) -> Callable:
     """Contract velocity and density vertices on the vertex's own pair tiles.
 
@@ -2309,12 +2330,13 @@ def _head_wing_kernel_face(
     pad_om = bool(padded_omega)
     do_transport = bool(transport) and bool(classes)
     mun_is_nmu = bool(mun_is_nmu)
+    slice_psi_local = bool(unsliced_psi) and (layout == "axis")
     if dual and not share_yz:
         raise ValueError("_head_wing_kernel_face: dual_rect requires share_yz_ring=True")
     # Keep ``dual`` as the final key element (contract checked by test_w17_xla_compile_head_sigma).
     key = ("head_wings_face", id(mesh), bool(include_surface), int(mu_block),
            layout, int(classes), bool(anti), x_win, y_win, ex_box, share_yz,
-           same_end, pad_om, do_transport, mun_is_nmu, dual)
+           same_end, pad_om, do_transport, mun_is_nmu, slice_psi_local, dual)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -2366,15 +2388,45 @@ def _head_wing_kernel_face(
         x0 = rx * nbx
         y0 = ry * nby
         if layout == "axis":
-            bra_nmu_local = jax.lax.dynamic_slice_in_dim(bra_nmu_local, x0, nbx, axis=1)
-            ket_nmu_local = jax.lax.dynamic_slice_in_dim(ket_nmu_local, x0, nbx, axis=1)
-            if mun_is_nmu:
-                bx_y0 = rx * nby
-                bra_mun_local = jax.lax.dynamic_slice_in_dim(bra_mun_local, bx_y0, nby, axis=1)
-                ket_mun_local = jax.lax.dynamic_slice_in_dim(ket_mun_local, bx_y0, nby, axis=1)
+            if slice_psi_local:
+                nb_psi = int(bra_nmu_local.shape[1])
+                idx_o = x_start + x0 + jnp.arange(nbx)
+                mask_o = (idx_o < x_stop)[None, :, None, None]
+                idx_o_c = jnp.clip(idx_o, 0, nb_psi - 1)
+                bra_nmu_local = jnp.where(mask_o, jnp.take(bra_nmu_local, idx_o_c, axis=1), 0.0)
+                ket_nmu_local = (
+                    bra_nmu_local if same_end
+                    else jnp.where(mask_o, jnp.take(ket_nmu_local, idx_o_c, axis=1), 0.0)
+                )
+                if mun_is_nmu:
+                    idx_u = y_start + rx * nby + jnp.arange(nby)
+                    mask_u = (idx_u < y_stop)[None, :, None, None]
+                    idx_u_c = jnp.clip(idx_u, 0, nb_psi - 1)
+                    bra_mun_local = jnp.where(mask_u, jnp.take(bra_mun_local, idx_u_c, axis=1), 0.0)
+                    ket_mun_local = (
+                        bra_mun_local if same_end
+                        else jnp.where(mask_u, jnp.take(ket_mun_local, idx_u_c, axis=1), 0.0)
+                    )
+                else:
+                    nb_mun = int(bra_mun_local.shape[3])
+                    idx_u = y_start + y0 + jnp.arange(nby)
+                    mask_u = (idx_u < y_stop)[None, None, None, :]
+                    idx_u_c = jnp.clip(idx_u, 0, nb_mun - 1)
+                    bra_mun_local = jnp.where(mask_u, jnp.take(bra_mun_local, idx_u_c, axis=3), 0.0)
+                    ket_mun_local = (
+                        bra_mun_local if same_end
+                        else jnp.where(mask_u, jnp.take(ket_mun_local, idx_u_c, axis=3), 0.0)
+                    )
             else:
-                bra_mun_local = jax.lax.dynamic_slice_in_dim(bra_mun_local, y0, nby, axis=3)
-                ket_mun_local = jax.lax.dynamic_slice_in_dim(ket_mun_local, y0, nby, axis=3)
+                bra_nmu_local = jax.lax.dynamic_slice_in_dim(bra_nmu_local, x0, nbx, axis=1)
+                ket_nmu_local = jax.lax.dynamic_slice_in_dim(ket_nmu_local, x0, nbx, axis=1)
+                if mun_is_nmu:
+                    bx_y0 = rx * nby
+                    bra_mun_local = jax.lax.dynamic_slice_in_dim(bra_mun_local, bx_y0, nby, axis=1)
+                    ket_mun_local = jax.lax.dynamic_slice_in_dim(ket_mun_local, bx_y0, nby, axis=1)
+                else:
+                    bra_mun_local = jax.lax.dynamic_slice_in_dim(bra_mun_local, y0, nby, axis=3)
+                    ket_mun_local = jax.lax.dynamic_slice_in_dim(ket_mun_local, y0, nby, axis=3)
 
         ix = x_start + x0 + jnp.arange(nbx)
         iy = y_start + y0 + jnp.arange(nby)
@@ -2797,6 +2849,8 @@ def head_wings_sharded(
     body_ket_wfns=None,
     pair_split: "MetalPairSplit | None" = None,
     nb_rows_logical: int | None = None,
+    v_is_parent_indexed: bool = False,
+    pre_sliced_v: tuple | None = None,
 ):
     """Contract energy-scaled velocity jets with centroid vertices on canonical faces or parents.
 
@@ -2805,6 +2859,9 @@ def head_wings_sharded(
     (:func:`_head_wing_kernel_face`).  Rectangular Hermitian ``velocity_cart``
     of shape ``(3, nk, row_carrier, col_carrier)`` is supported whenever every
     occupied / partially-occupied state lies strictly inside ``[0, nb_rows_logical)``.
+    When ``v_is_parent_indexed=True`` on a parents-only bundle, ``velocity_cart``
+    already holds only the parent rows in ``classes.parent_rows`` order (zero
+    full-BZ unfold or k-row re-gather).
     """
     if getattr(wfns, "layout", None) not in ("face", "axis"):
         raise ValueError("head_wings_sharded requires a canonical face or axis layout")
@@ -2829,7 +2886,9 @@ def head_wings_sharded(
         mesh=mesh, nb_logical=nb_logical, nk_tot=nk_tot, nspin=nspin,
         nspinor=nspinor, eta_ry=eta_ry, surface_weight_kn=surface_weight_kn,
         body_bra_wfns=body_bra_wfns, body_ket_wfns=body_ket_wfns,
-        metal_split=split, nb_rows_logical=nb_rows_logical)
+        metal_split=split, nb_rows_logical=nb_rows_logical,
+        v_is_parent_indexed=bool(v_is_parent_indexed),
+        pre_sliced_v=pre_sliced_v)
 
 
 def _head_wings_sharded_face(
@@ -2853,6 +2912,8 @@ def _head_wings_sharded_face(
     _classes=None,
     _transport=None,
     _v_k_rows=None,
+    v_is_parent_indexed: bool = False,
+    pre_sliced_v: tuple | None = None,
 ):
     """Contract the face wings, or on parents-only storage the parents' own.
 
@@ -2886,10 +2947,18 @@ def _head_wings_sharded_face(
                 "rotates a polar time-odd vector, and a width-8 (a,I) jet has "
                 "no typed action here.")
         parent_rows = np.asarray(classes.parent_rows, dtype=np.int32)
+        if v_is_parent_indexed and int(v_all.shape[1]) != int(parent_rows.size):
+            raise ValueError(
+                f"head_wings_sharded(v_is_parent_indexed=True): velocity has "
+                f"{int(v_all.shape[1])} k-rows, expected {int(parent_rows.size)} parents.")
         parents = _parent_face(carrier, wfns.slices)
-        take_host = lambda a: None if a is None else np.asarray(
-            jax.device_get(a) if isinstance(a, jax.Array) else a,
-            dtype=np.float64)[parent_rows]
+        def take_host(a):
+            if a is None:
+                return None
+            arr = np.asarray(jax.device_get(a) if isinstance(a, jax.Array) else a, dtype=np.float64)
+            if v_is_parent_indexed and int(arr.shape[0]) == int(parent_rows.size):
+                return arr
+            return arr[parent_rows]
         mix = np.asarray(carrier.plan.sym.cartesian_action(
             classes.ops, axial=False, time_odd=True), dtype=np.float64)
         return _head_wings_sharded_face(
@@ -2899,7 +2968,8 @@ def _head_wings_sharded_face(
             surface_weight_kn=take_host(surface_weight_kn),
             nb_rows_logical=nb_rows_logical, _classes=classes,
             _transport=(np.asarray(classes.local_perm, dtype=np.int32), mix),
-            _v_k_rows=parent_rows,
+            _v_k_rows=None if v_is_parent_indexed else parent_rows,
+            pre_sliced_v=pre_sliced_v,
             metal_split=None if metal_split is None else (
                 metal_split[0][:, parent_rows], metal_split[1],
                 None if len(metal_split) < 3 or metal_split[2] is None else metal_split[2][parent_rows],
@@ -3102,7 +3172,11 @@ def _head_wings_sharded_face(
         # 1 giant XLA compile instead of 2 and half the ring traffic; mask the
         # Fermi-surface overlap box once on the partner rectangle.
         # For rectangular Hermitian velocity_cart, v_uo^T = conj(v_ou) directly.
-        if _v_k_rows is not None:
+        if (pre_sliced_v is not None and _v_k_rows is None
+                and pre_sliced_v[2:] == (0, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)
+                and int(pre_sliced_v[0].shape[1]) == nk_v_eff):
+            v_ou, v_uo_t = pre_sliced_v[0], pre_sliced_v[1]
+        elif _v_k_rows is not None:
             r_dev = device_put_process_local_cached(_v_k_rows, NamedSharding(mesh, P(None)))
             slicer_k = (_v_window_hermitian_pair_slicer_krows if is_rect
                         else _v_window_pair_slicer_krows)
@@ -3127,15 +3201,22 @@ def _head_wings_sharded_face(
             split_args = (*split_base, qv_tile)
         else:
             split_args = ()
-        sl_psi = _psi_ou_slicer(
-            mesh, wfns.layout, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad,
-            single_face=mun_is_nmu)
-        bn_o, bm_u = sl_psi(
-            bra_wfns.psi_nmu, bra_wfns.psi_nmu if mun_is_nmu else bra_wfns.psi_mun)
-        kn_o, km_u = (
-            (bn_o, bm_u) if same_end
-            else sl_psi(ket_wfns.psi_nmu, ket_wfns.psi_nmu if mun_is_nmu else ket_wfns.psi_mun)
-        )
+        use_unsliced_psi = (wfns.layout == "axis")
+        if use_unsliced_psi:
+            bn_o = bra_wfns.psi_nmu
+            bm_u = bra_wfns.psi_nmu if mun_is_nmu else bra_wfns.psi_mun
+            kn_o = bn_o if same_end else ket_wfns.psi_nmu
+            km_u = bm_u if same_end else (ket_wfns.psi_nmu if mun_is_nmu else ket_wfns.psi_mun)
+        else:
+            sl_psi = _psi_ou_slicer(
+                mesh, wfns.layout, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad,
+                single_face=mun_is_nmu)
+            bn_o, bm_u = sl_psi(
+                bra_wfns.psi_nmu, bra_wfns.psi_nmu if mun_is_nmu else bra_wfns.psi_mun)
+            kn_o, km_u = (
+                (bn_o, bm_u) if same_end
+                else sl_psi(ket_wfns.psi_nmu, ket_wfns.psi_nmu if mun_is_nmu else ket_wfns.psi_mun)
+            )
         n_ends_ring = 2 if same_end else 4
         mu_block = head_wing_mu_block(
             mu_local=mu_loc, nk=int(bra_wfns.psi_nmu.shape[0]),
@@ -3149,7 +3230,7 @@ def _head_wings_sharded_face(
             x_window=(0, n_occ_hi), y_window=(n_unocc_lo, int(nb_logical)),
             exclude_box=ex_box, share_yz_ring=True, same_endpoints=same_end,
             dual_rect=True, padded_omega=True, transport=do_transport,
-            mun_is_nmu=mun_is_nmu)(
+            mun_is_nmu=mun_is_nmu, unsliced_psi=use_unsliced_psi)(
                 v_ou, bm_u, km_u, bn_o, kn_o, e, f, surface, omega_dev,
                 pref_inter_a, pref_surface_a, eta_a, v_uo_t,
                 *split_args, *class_args, *transport_args, n_live_blocks_dev)
@@ -4372,6 +4453,45 @@ def metal_pair_split(velocity_cart, *, mesh: Mesh, bvec_cart, kgrid,
     )
 
 
+def _star_rotate_parent_s_tensor(S_parents: np.ndarray, sym) -> np.ndarray:
+    """Fold parent-only ``S_p(omega)`` ``(n_parent, n_omega, 3, 3)`` into full-BZ ``S(omega)``.
+
+    Under a symmetry operation ``k`` mapping parent ``p = irr[k]`` via real polar
+    time-odd Cartesian matrix ``R_k = sym.cartesian_action(s_k, axial=False, time_odd=True)``:
+
+        v^(k)_a = sum_c R_{k,ac} (conj(v^(p)_c) if anti[k] else v^(p)_c),
+
+    so the Adler-Wiser bilinear ``S^(k)_{ab}(omega) = sum_{mn} v^(k)*_{a,mn} v^(k)_{b,mn} w_{p,mn}(omega)``
+    transforms strictly as:
+
+        S^(k)(omega) = R_k @ S^(p)(omega)   @ R_k^T   (unitary)
+        S^(k)(omega) = R_k @ S^(p)(omega)^T @ R_k^T   (antiunitary; transpose keeps complex w(omega) unconjugated).
+
+    Summing over all full-BZ k-points gives ``S_full[w, a, b] = sum_{p,c,d} T[p, a, b, c, d] S_p[p, w, c, d]``.
+    """
+    from symmetry_maps import star_tables_of
+
+    S_p = np.asarray(S_parents, dtype=np.complex128)
+    n_parent = int(S_p.shape[0])
+    irr, sidx, nss = star_tables_of(sym)
+    irr_np = np.asarray(irr, dtype=np.int64)
+    sidx_np = np.asarray(sidx, dtype=np.int64)
+    anti_np = sidx_np >= int(nss)
+    R_k = np.asarray(sym.cartesian_action(sidx_np, axial=False, time_odd=True), dtype=np.float64)
+    if irr_np.size and (int(irr_np.min()) < 0 or int(irr_np.max()) >= n_parent):
+        raise ValueError(
+            f"_star_rotate_parent_s_tensor: irr indices out of [0, {n_parent})")
+    T = np.zeros((n_parent, 3, 3, 3, 3), dtype=np.float64)
+    for k in range(int(irr_np.size)):
+        p = int(irr_np[k])
+        R = R_k[k]
+        if anti_np[k]:
+            T[p] += np.einsum("ad,bc->abcd", R, R)
+        else:
+            T[p] += np.einsum("ac,bd->abcd", R, R)
+    return np.ascontiguousarray(np.einsum("pabcd,pwcd->wab", T, S_p), dtype=np.complex128)
+
+
 def head_s_tensor_sharded(
     velocity_cart,
     energies_kn_ry,
@@ -4389,6 +4509,8 @@ def head_s_tensor_sharded(
     pair_split: "MetalPairSplit | None" = None,
     drude_tensor=None,
     nb_rows_logical: int | None = None,
+    star_sym=None,
+    return_sliced_v: bool = False,
 ):
     """Build interband plus optional Drude ``S(omega)`` from current velocity.
 
@@ -4458,6 +4580,15 @@ def head_s_tensor_sharded(
                 f"need 0 < nb_rows_logical <= stored rows, got "
                 f"{nb_rows_eff}, {int(v.shape[2])}.")
     include_surface = surface_weight_kn is not None
+    use_star_sym = star_sym is not None
+    if use_star_sym and include_surface:
+        raise ValueError(
+            "head_s_tensor_sharded(star_sym=...): parent-only star rotation is "
+            "supported for insulators only (surface_weight_kn must be None).")
+    if use_star_sym and int(v.shape[0]) != 3:
+        raise ValueError(
+            "head_s_tensor_sharded(star_sym=...): requires width-3 Cartesian "
+            f"velocity; got width {int(v.shape[0])}.")
     if is_rect and include_surface:
         raise ValueError(
             "rectangular velocity_cart is not supported with metallic "
@@ -4496,6 +4627,7 @@ def head_s_tensor_sharded(
         np.int32((n_omega_i + 15) // 16), replicated)
     pref_a = device_put_process_local_cached(np.complex128(pref), replicated)
     eta_a = device_put_process_local_cached(np.float64(eta_ry), replicated)
+    sliced_v_out = None
     if n_occ_hi == 0 or n_unocc_lo >= int(nb_logical):
         interband_host = np.zeros((n_omega_i, int(v.shape[0]), int(v.shape[0])), dtype=np.complex128)
     else:
@@ -4516,6 +4648,10 @@ def head_s_tensor_sharded(
                       else _v_window_pair_slicer)
             v_ou, v_uo_t = slicer(
                 mesh, 0, n_occ_hi, n_occ_pad_x, n_unocc_lo, n_unocc_len, n_unocc_pad_y)(v)
+            if return_sliced_v:
+                sliced_v_out = (
+                    v_ou, v_uo_t, 0, n_occ_hi, n_occ_pad_x, n_unocc_lo, n_unocc_len, n_unocc_pad_y,
+                )
             e_x = _slice_pad_host(e, 1, 0, n_occ_hi, n_occ_pad_x, P(None, "x"))
             e_y = _slice_pad_host(e, 1, n_unocc_lo, n_unocc_len, n_unocc_pad_y, P(None, "y"))
             f_x = _slice_pad_host(f, 1, 0, n_occ_hi, n_occ_pad_x, P(None, "x"))
@@ -4551,7 +4687,8 @@ def head_s_tensor_sharded(
             interband = _s_tensor_kernel(
                 mesh, nb_logical=int(nb_logical), metal_split=metal_split,
                 x_window=(0, n_occ_hi), y_window=(n_unocc_lo, int(nb_logical)),
-                exclude_box=ex_box, dual_rect=True, padded_omega=True)(
+                exclude_box=ex_box, dual_rect=True, padded_omega=True,
+                per_k=use_star_sym)(
                     v_ou, e_x, e_y, f_x, f_y, omega_dev, pref_a, eta_a,
                     v_uo_t, n_live_blocks_dev, *sp_r)
         else:
@@ -4564,17 +4701,22 @@ def head_s_tensor_sharded(
                          moment)
             interband = _s_tensor_kernel(
                 mesh, nb_logical=int(nb_logical), metal_split=metal_split,
-                padded_omega=True)(
+                padded_omega=True, per_k=use_star_sym)(
                     v,
                     device_put_process_local(e, NamedSharding(mesh, P(None, "x"))),
                     device_put_process_local(e, NamedSharding(mesh, P(None, "y"))),
                     device_put_process_local(f, NamedSharding(mesh, P(None, "x"))),
                     device_put_process_local(f, NamedSharding(mesh, P(None, "y"))),
                     omega_dev, pref_a, eta_a, n_live_blocks_dev, *split)
-        interband_host = np.asarray(jax.device_get(interband), dtype=np.complex128)[:n_omega_i]
+        if use_star_sym:
+            interband_p = np.asarray(jax.device_get(interband), dtype=np.complex128)[:, :n_omega_i]
+            interband_host = _star_rotate_parent_s_tensor(interband_p, star_sym)
+        else:
+            interband_host = np.asarray(jax.device_get(interband), dtype=np.complex128)[:n_omega_i]
     rep3 = NamedSharding(mesh, P(None, None, None))
     if not include_surface:
-        return device_put_process_local(np.ascontiguousarray(interband_host), rep3)
+        out_s = device_put_process_local(np.ascontiguousarray(interband_host), rep3)
+        return (out_s, sliced_v_out) if return_sliced_v else out_s
     if int(v.shape[0]) != 3:
         raise ValueError(
             "packed energy-scaled transition jets do not yet have a derived "
@@ -4610,7 +4752,8 @@ def head_s_tensor_sharded(
     with np.errstate(divide="ignore", invalid="ignore"):
         inv_z2 = np.where(np.abs(z_host) > 1.0e-15, 1.0 / (z_host * z_host), 0.0 + 0.0j)
     total_host = interband_host + drude_host[None, :, :] * inv_z2[:, None, None]
-    return device_put_process_local(np.ascontiguousarray(total_host), rep3)
+    out_s = device_put_process_local(np.ascontiguousarray(total_host), rep3)
+    return (out_s, sliced_v_out) if return_sliced_v else out_s
 
 
 def _raw_hall_kernel(mesh: Mesh, *, nb_logical: int) -> Callable:
@@ -6373,18 +6516,22 @@ def _unfold_dipole_parent_tiles_kernel(mesh: Mesh):
 
 def read_authenticated_dipole_velocity(
     dipole_path, *, wfn, meta, config, mesh: Mesh, wfn_fingerprint_binding=None,
-    require_square: bool = False,
+    require_square: bool = False, parents_only: bool = False,
+    meta_out: dict | None = None,
 ):
     """Read file-wedge velocities and restore their polar time-odd full-k action.
 
     Returns ``(3, nk, row_carrier, S)`` at ``P(None, None, 'x', 'y')`` on the head
     carrier ``S = head_storage_extent(mesh, nb)``, zero past valid band extents
     (``row_carrier == S`` for square ``dipole.h5``; minimal ``px``-aligned carrier
-    for rectangular ``dipole.h5``).  The polar time-odd star unfold runs on device
-    per band tile with zero host round-trip and zero raw ``jax.device_put`` calls.
+    for rectangular ``dipole.h5``).  When ``parents_only=True``, returns the raw
+    file-wedge parents ``(3, n_parent, row_carrier, S)`` directly without unfolding
+    to full ``nk`` (eliminating ``_unfold_dipole_parent_tiles_kernel`` compile and
+    cutting velocity HBM by ``nk / n_parent``).
 
-    COLLECTIVE over ``mesh``: the parent rows are read through SlabIO, each
-    rank its band tile (``file_io.restart_bundle.read_dipole_parent_window``).
+    COLLECTIVE over ``mesh``: provenance metadata is read once on rank 0 and parent
+    rows are read through SlabIO, each rank its band tile
+    (``file_io.restart_bundle.read_dipole_parent_window``).
     """
     from symmetry_maps import star_tables_of
 
@@ -6397,10 +6544,13 @@ def read_authenticated_dipole_velocity(
         check_dipole_provenance,
         read_dipole_parent_window,
     )
+    dip_meta: dict = {}
     if not check_dipole_provenance(
             dipole_path,
             wfn=wfn,
             wfn_fingerprint_binding=wfn_fingerprint_binding,
+            mesh=mesh,
+            meta_out=dip_meta,
             **head_dipole_operator_stamps(
                 config, wfn=wfn, meta=meta,
                 fallback_dir=os.path.dirname(os.path.abspath(dipole_path)))):
@@ -6412,6 +6562,8 @@ def read_authenticated_dipole_velocity(
             "  want: dipole.h5 regenerated from this run's exact deck\n"
             "  why:  S_direct and the wings must use the same WFN and "
             "velocity operator as the finite-q charge response")
+    if meta_out is not None and dip_meta:
+        meta_out.update(dip_meta)
     sym = wfn.symmetry()
     b0, b4 = int(meta.b_id_0), int(meta.b_id_4_chi_user)
     nb = b4 - b0
@@ -6419,7 +6571,10 @@ def read_authenticated_dipole_velocity(
     carrier = head_storage_extent(mesh, nb)
     parents = read_dipole_parent_window(
         dipole_path, sym.kirr_fullids, b0, b4, nk_full=nk, mesh=mesh,
-        carrier=carrier, require_square=require_square)
+        carrier=carrier, require_square=require_square,
+        _dipole_shape=dip_meta.get("dipole_shape"))
+    if parents_only:
+        return parents
     irr, sidx, nss = star_tables_of(sym)
     irr_np = np.asarray(irr, dtype=np.int32)
     sidx_np = np.asarray(sidx, dtype=np.int32)
@@ -6478,7 +6633,7 @@ class HeadSource:
     dense: bool = False
 
 
-def head_source(config, *, wfn, meta, input_dir) -> HeadSource:
+def head_source(config, *, wfn, meta, input_dir, mesh=None) -> HeadSource:
     """Resolve and authenticate the head's sum set (``head_dense_file``).
 
     Unset is the GW mesh's ``<input_dir>/dipole.h5``, bit for bit today's
@@ -6507,7 +6662,7 @@ def head_source(config, *, wfn, meta, input_dir) -> HeadSource:
         check_dipole_provenance, dipole_operator_mismatches,
         read_dipole_metadata)
     from wfn_loader import WfnLoader
-    attrs = read_dipole_metadata(path)
+    attrs = read_dipole_metadata(path, mesh=mesh)
     text = lambda v: v.decode() if isinstance(v, bytes) else str(v)
     dense_wfn = WfnLoader(text(attrs["prov_wfn_file"]))
     representation, velocity = _head_velocity_operator(config, meta)
@@ -6552,7 +6707,7 @@ def head_source(config, *, wfn, meta, input_dir) -> HeadSource:
             path, wfn=dense_wfn, nval=int(attrs["prov_nval"]),
             ncond=int(attrs["prov_ncond"]), nband=int(attrs["prov_nband"]),
             bispinor=representation.scalar_head_bispinor, hubbard=hubbard,
-            **velocity):
+            mesh=mesh, **velocity):
         raise ValueError(
             "GATE dft_head_dipole_provenance: head_dense_file is not "
             "authenticated by its own WFN.\n"
@@ -6613,6 +6768,46 @@ def read_head_sum_set(source: HeadSource, *, mesh: Mesh):
     return velocity, np.ascontiguousarray(energies)
 
 
+def _can_use_parent_only_dft_head(
+    wfns, *, wfn, occupation_state, energies: np.ndarray, occupations: np.ndarray,
+):
+    """Return ``(sym, parent_rows)`` when an insulating parents-only bundle can stay on parents."""
+    if occupation_state is not None:
+        return None
+    if not (getattr(wfns, "layout", None) in ("face", "axis")
+            and getattr(wfns, "psi_mun", None) is None
+            and getattr(wfns, "psi_nmu", None) is None
+            and getattr(wfns, "green_parent", None) is not None):
+        return None
+    carrier = wfns.green_parent
+    plan = getattr(carrier, "plan", None)
+    if plan is None:
+        return None
+    sym = wfn.symmetry()
+    kirr = getattr(sym, "kirr_fullids", None)
+    if kirr is None:
+        return None
+    from symmetry_maps import star_tables_of
+    irr, sidx, _nss = star_tables_of(sym)
+    irr_np = np.asarray(irr, dtype=np.int64)
+    sidx_np = np.asarray(sidx, dtype=np.int64)
+    kirr_np = np.asarray(kirr, dtype=np.int64)
+    try:
+        classes = plan.operation_classes()
+    except ValueError:
+        return None
+    parent_rows = np.asarray(classes.parent_rows, dtype=np.int64)
+    if not (np.array_equal(parent_rows, kirr_np)
+            and np.array_equal(np.asarray(plan.irr_idx, dtype=np.int64), irr_np)
+            and np.array_equal(np.asarray(plan.sym_idx, dtype=np.int64), sidx_np)):
+        return None
+    # Explicit star-invariance guard on energies & occupations (zero unchecked shortcuts).
+    if not (np.allclose(energies, energies[parent_rows[irr_np]], rtol=0.0, atol=1.0e-13)
+            and np.allclose(occupations, occupations[parent_rows[irr_np]], rtol=0.0, atol=1.0e-13)):
+        return None
+    return sym, parent_rows
+
+
 def build_dft_head_response(
     wfns,
     omegas_ry,
@@ -6666,7 +6861,7 @@ def build_dft_head_response(
     """
     z = np.asarray(omegas_ry, dtype=np.complex128).reshape(-1)
     if source is None:
-        source = head_source(config, wfn=wfn, meta=meta, input_dir=input_dir)
+        source = head_source(config, wfn=wfn, meta=meta, input_dir=input_dir, mesh=mesh)
     if source.dense and occupation_state is not None:
         raise ValueError(
             "GATE head_dense_metal: head_dense_file is an insulator-only head.\n"
@@ -6696,26 +6891,36 @@ def build_dft_head_response(
         jax.device_get(wfns.occ[:, :nb_logical])
         if isinstance(wfns.occ, jax.Array) else wfns.occ[:, :nb_logical],
         dtype=np.float64)
+    parent_only_ctx = _can_use_parent_only_dft_head(
+        wfns, wfn=wfn, occupation_state=occupation_state,
+        energies=energies, occupations=occupations)
     if parts is None:
-        if not os.path.exists(dipole_path):
+        from file_io.commit_state import agreed_path_exists
+        if not agreed_path_exists(dipole_path, mesh=mesh):
             raise FileNotFoundError(
                 "head_correction=full requires dipole.h5 to build the direct "
                 f"head and wings; missing {dipole_path}.")
-        from file_io.restart_bundle import read_dipole_metadata
-        dip_meta = read_dipole_metadata(dipole_path)
-        stored_rows = int(dip_meta.get("stored_band_rows", dip_meta["stored_bands"]))
-        nb_rows_logical = min(nb_logical, max(0, stored_rows - b0))
+        parent_only = parent_only_ctx is not None
+        dip_meta: dict = {}
         # The one velocity owner at DeltaH = 0 and U = I: v_DFT, no Sigma
         # term (the SC dft_velocity head on the DFT states).  Held on the
         # devices, band-sharded on the head carrier, as the frozen part it is.
+        raw_vel = read_authenticated_dipole_velocity(
+            dipole_path, wfn=wfn, meta=meta, config=config, mesh=mesh,
+            wfn_fingerprint_binding=wfn_fingerprint_binding,
+            parents_only=parent_only, meta_out=dip_meta)
+        if "stored_band_rows" not in dip_meta and "stored_bands" not in dip_meta:
+            from file_io.restart_bundle import read_dipole_metadata
+            dip_meta = read_dipole_metadata(dipole_path, mesh=mesh)
+        stored_rows = int(dip_meta.get("stored_band_rows", dip_meta["stored_bands"]))
+        nb_rows_logical = min(nb_logical, max(0, stored_rows - b0))
+        occ_for_vel = occupations[parent_only_ctx[1]] if parent_only else occupations
         velocity_cart = qp_velocity(
-            read_authenticated_dipole_velocity(
-                dipole_path, wfn=wfn, meta=meta, config=config, mesh=mesh,
-                wfn_fingerprint_binding=wfn_fingerprint_binding),
-            occupations, mesh=mesh, nb_logical=nb_logical).dft_cart
+            raw_vel, occ_for_vel, mesh=mesh, nb_logical=nb_logical).dft_cart
     else:
         velocity_cart = parts["velocity_cart"]
         nb_rows_logical = int(parts.get("nb_rows_logical", min(nb_logical, int(velocity_cart.shape[2]))))
+        parent_only = bool(parts.get("parent_only", False)) and (parent_only_ctx is not None)
     carrier = head_storage_extent(mesh, nb_logical)
     if nb_rows_logical < nb_logical:
         from runtime.padding import padded_axis
@@ -6724,11 +6929,12 @@ def build_dft_head_response(
             name="dipole parent band rows").carrier)
     else:
         expected_row_carrier = carrier
-    if velocity_cart.shape[1:] != (int(meta.nk_tot), expected_row_carrier, carrier):
+    expected_nk = int(parent_only_ctx[1].size) if parent_only else int(meta.nk_tot)
+    if velocity_cart.shape[1:] != (expected_nk, expected_row_carrier, carrier):
         raise ValueError(
             "dipole/chi head manifold mismatch: sliced velocity has "
             f"{velocity_cart.shape}, expected "
-            f"(3,{int(meta.nk_tot)},{expected_row_carrier},{carrier}) for global "
+            f"(3,{expected_nk},{expected_row_carrier},{carrier}) for global "
             f"bands [{b0},{b4}) on the head carrier.")
 
     def on_carrier(a):
@@ -6810,25 +7016,51 @@ def build_dft_head_response(
         frozen_parts[parts_key] = dict(
             velocity_cart=velocity_cart,
             nb_rows_logical=int(nb_rows_logical),
+            parent_only=bool(parent_only),
             metal=(surface, drude_tensor, fermi_surface, pair_split,
                    static_kappa2, static_Y_x, static_Z_y, static_chi_fs,
                    static_chi_fs_swap, static_chi_fs_swap_key),
             sum_set=sum_set)
     surface_c = None if surface is None else on_carrier(surface)
-    S = head_s_tensor_sharded(
-        velocity_cart, on_carrier(energies), on_carrier(occupations), nodes,
-        mesh=mesh, nb_logical=nb_logical,
-        cell_volume=float(meta.cell_volume), nk_tot=int(meta.nk_tot),
-        nspin=int(wfn.nspin), nspinor=normalization_nspinor,
-        eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
-        pair_split=pair_split, drude_tensor=drude_tensor,
-        nb_rows_logical=nb_rows_logical)
-    Y_x, Z_y = head_wings_sharded(
-        velocity_cart, wfns, on_carrier(energies), on_carrier(occupations), nodes,
-        mesh=mesh, nb_logical=nb_logical, nk_tot=int(meta.nk_tot),
-        nspin=int(wfn.nspin), nspinor=normalization_nspinor,
-        eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
-        pair_split=pair_split, nb_rows_logical=nb_rows_logical)
+    if parent_only:
+        sym_p, p_rows = parent_only_ctx
+        e_s = on_carrier(energies[p_rows])
+        f_s = on_carrier(occupations[p_rows])
+        S, sliced_v = head_s_tensor_sharded(
+            velocity_cart, e_s, f_s, nodes,
+            mesh=mesh, nb_logical=nb_logical,
+            cell_volume=float(meta.cell_volume), nk_tot=int(meta.nk_tot),
+            nspin=int(wfn.nspin), nspinor=normalization_nspinor,
+            eta_ry=float(config.head.wcoul0_eta),
+            nb_rows_logical=nb_rows_logical,
+            star_sym=sym_p, return_sliced_v=True)
+        Y_x, Z_y = head_wings_sharded(
+            velocity_cart, wfns, e_s, f_s, nodes,
+            mesh=mesh, nb_logical=nb_logical, nk_tot=int(meta.nk_tot),
+            nspin=int(wfn.nspin), nspinor=normalization_nspinor,
+            eta_ry=float(config.head.wcoul0_eta),
+            nb_rows_logical=nb_rows_logical,
+            v_is_parent_indexed=True, pre_sliced_v=sliced_v)
+        del sliced_v
+    else:
+        e_c = on_carrier(energies)
+        f_c = on_carrier(occupations)
+        S, sliced_v = head_s_tensor_sharded(
+            velocity_cart, e_c, f_c, nodes,
+            mesh=mesh, nb_logical=nb_logical,
+            cell_volume=float(meta.cell_volume), nk_tot=int(meta.nk_tot),
+            nspin=int(wfn.nspin), nspinor=normalization_nspinor,
+            eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
+            pair_split=pair_split, drude_tensor=drude_tensor,
+            nb_rows_logical=nb_rows_logical, return_sliced_v=True)
+        Y_x, Z_y = head_wings_sharded(
+            velocity_cart, wfns, e_c, f_c, nodes,
+            mesh=mesh, nb_logical=nb_logical, nk_tot=int(meta.nk_tot),
+            nspin=int(wfn.nspin), nspinor=normalization_nspinor,
+            eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
+            pair_split=pair_split, nb_rows_logical=nb_rows_logical,
+            pre_sliced_v=sliced_v)
+        del sliced_v
     fold_scale = None
     if sum_set is not None:
         # The sum set's direct head on the same kernel and nodes, normalized
@@ -6837,7 +7069,7 @@ def build_dft_head_response(
         from gw.head_correction import head_fold_scale
         v_sum, e_sum = sum_set
         nb_sum = int(e_sum.shape[1])
-        sum_meta = read_dipole_metadata(source.velocity_path)
+        sum_meta = read_dipole_metadata(source.velocity_path, mesh=mesh)
         sum_rows = min(nb_sum, max(0, int(sum_meta.get("stored_band_rows", sum_meta["stored_bands"])) - b0))
         f_sum = np.zeros_like(e_sum)
         f_sum[:, :max(0, int(meta.nelec) - b0)] = 1.0

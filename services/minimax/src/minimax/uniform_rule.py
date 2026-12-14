@@ -61,6 +61,7 @@ __all__ = [
 #: gather too.
 _BLAS_THREADS = 16
 _BLAS_CONTROLS = None
+_BLAS_CONTROLS_SCIPY = False
 #: Complex entries per row block of a sampled term matrix (1 MiB): a worker's
 #: temporaries stay in its core's cache.
 _ROW_BLOCK_ENTRIES = 1 << 16
@@ -79,18 +80,18 @@ def _blas_threads():
 
 
 def _openblas_controls():
-    """``(get, set)`` for each OpenBLAS in this process; empty if none.
+    """``(get, set)`` for each OpenBLAS already mapped in this process; empty if none.
 
     numpy's and scipy's wheels each bundle one (``scipy_openblas64_`` and
-    ``scipy_openblas``), and the builder calls both. They are found by path
-    in ``/proc/self/maps``, since threadpoolctl is not in the runtime, once
-    per process, after importing ``scipy.linalg`` so that scipy's copy is
-    mapped (``import minimax`` alone never loads it).
+    ``scipy_openblas``).  They are found by path in ``/proc/self/maps``
+    without cold-importing ``scipy.linalg``; if ``scipy.linalg`` is later
+    imported by a SciPy consumer, a single rescan picks up its copy too.
     """
-    global _BLAS_CONTROLS
-    if _BLAS_CONTROLS is None:
+    global _BLAS_CONTROLS, _BLAS_CONTROLS_SCIPY
+    import sys
+    scipy_loaded = "scipy.linalg" in sys.modules
+    if _BLAS_CONTROLS is None or (scipy_loaded and not _BLAS_CONTROLS_SCIPY):
         import ctypes
-        import scipy.linalg  # noqa: F401  (maps scipy's OpenBLAS before the scan)
         try:
             with open("/proc/self/maps", encoding="ascii") as maps:
                 paths = sorted({line.split()[-1] for line in maps
@@ -111,6 +112,7 @@ def _openblas_controls():
                     controls.append((get, put))
                     break
         _BLAS_CONTROLS = tuple(controls)
+        _BLAS_CONTROLS_SCIPY = scipy_loaded
     return _BLAS_CONTROLS
 
 

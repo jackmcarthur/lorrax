@@ -9,9 +9,19 @@ import math
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss
-from .complex_response import (RESPONSE_MAX_KAPPA, RESPONSE_NODE_CAPACITY, RESPONSE_RULE_CAPACITY, ResponseGroupTree,
-                               response_imaginary_rule,
-                               response_group_rules)
+
+_COMPLEX_RESPONSE_NAMES = frozenset({
+    "RESPONSE_MAX_KAPPA", "RESPONSE_NODE_CAPACITY", "RESPONSE_RULE_CAPACITY",
+    "ResponseGroupTree", "response_imaginary_rule", "response_group_rules",
+})
+
+
+def __getattr__(name: str):
+    """Keep complex_response (SciPy) lazy so response_laplace_rule stays SciPy-free."""
+    if name in _COMPLEX_RESPONSE_NAMES:
+        from . import complex_response as _cr
+        return getattr(_cr, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @lru_cache(maxsize=256)
