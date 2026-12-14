@@ -648,8 +648,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
                 _bvec_exp = _cg.bvec
             if _vol_exp is None:
                 _vol_exp = _cg.cell_volume
-        except Exception:
-            pass
+        except (AttributeError, ImportError, TypeError, ValueError) as exc:
+            log.debug("lr_channels: CoulombGeometry.from_wfn fallback unavailable: %s", exc)
     _nz_exp = (
         slab_shells(np.asarray(_bvec_exp, dtype=np.float64))
         if (sys_dim == 2 and _bvec_exp is not None)
