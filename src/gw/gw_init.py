@@ -6698,8 +6698,8 @@ def prepare_isdf_and_wavefunctions(
 				if hasattr(_fut, "cancel"):
 					try:
 						_fut.cancel()
-					except BaseException:
-						pass
+					except BaseException as _cancel_exc:
+						log.debug("error unwind: cancel _COULOMB_AHEAD future failed: %s", _cancel_exc)
 			_COULOMB_AHEAD.clear()
 			from distrib_la import backend_module, mesh_platform
 			if mesh_platform(mesh_xy) == "CUDA":

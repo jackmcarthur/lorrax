@@ -459,8 +459,8 @@ def _shares_buffer(a, b) -> bool:
             ptrs_a = {int(s.data.unsafe_buffer_pointer()) for s in sa}
             ptrs_b = {int(s.data.unsafe_buffer_pointer()) for s in sb}
             return bool(ptrs_a & ptrs_b)
-    except Exception:                                          # noqa: BLE001
-        pass
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        _LOG.debug("_arrays_share_buffer fallback check failed: %s", exc)
     return False
 
 

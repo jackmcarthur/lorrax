@@ -1774,8 +1774,8 @@ class RouteGHostPipeline:
                     if not nxt_fut.cancel():
                         try:
                             nxt_fut.result()
-                        except BaseException:
-                            pass
+                        except BaseException as _fut_exc:
+                            log.debug("RouteGHostPipeline error unwind future drain failed: %s", _fut_exc)
                     nxt_fut = None
                 for _arr in (cur_chunk, prev_chunk, ph, D_l, D_r, D):
                     if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
@@ -1787,8 +1787,8 @@ class RouteGHostPipeline:
                     if not nxt_fut.cancel():
                         try:
                             nxt_fut.result()
-                        except BaseException:
-                            pass
+                        except BaseException as _fut_exc:
+                            log.debug("RouteGHostPipeline error unwind future drain failed: %s", _fut_exc)
                     nxt_fut = None
                 if prev_chunk is not None and hasattr(prev_chunk, "delete") and not prev_chunk.is_deleted():
                     prev_chunk.delete()
@@ -2787,8 +2787,8 @@ class ZStore:
                             io._backend._context_error = exc
                         try:
                             io.close()
-                        except BaseException:
-                            pass
+                        except BaseException as _close_exc:
+                            log.debug("ZStore.__init__ unwind io.close() failed: %s", _close_exc)
                     if self._exec_finalizer is not None:
                         self._exec_finalizer.detach()
                         self._exec_finalizer = None

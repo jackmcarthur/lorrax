@@ -2146,8 +2146,11 @@ class FitWriter:
                     io._backend._context_error = exc
                 try:
                     io.close()
-                except BaseException:
-                    pass
+                except BaseException as close_exc:
+                    import logging
+                    logging.getLogger(__name__).debug(
+                        "FitWriter.__init__ unwind io.close() failed: %s", close_exc
+                    )
             raise
 
     def __enter__(self):

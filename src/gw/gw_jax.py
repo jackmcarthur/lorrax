@@ -2682,6 +2682,54 @@ def _finalize_oneshot_screening(
             if mode.is_pole_route and quad is not None else None))
 
 
+def _run_oneshot_screening_and_sigma(
+        V_q, band_slices, bispinor_v_q_path, centroid_indices, config, do_screened, e_ref,
+        enk_dft, green_parent_carrier, head_resolver, input_dir, isdf, material_class,
+        mesh_xy, meta, mode, oneshot_head_requests, oneshot_head_response,
+        oneshot_host_staging, oneshot_mpa_plan, oneshot_occupation_state, print0,
+        qp_solver, quad, report, stages, sym, tensors_filename, tmp_dir, wfn, wfns,
+        wfns_screening, wfns_sigma, wfns_transverse):
+    """Run one-shot screening and self-energy stages with full spill unwind on error."""
+    W_by_role = {}
+    try:
+        with _managed_oneshot_coulomb_cache(qp_solver):
+            (
+                V_q, precomputed_sigma_x, W_by_role, photon_response,
+                green_parent_carrier, wfns_screening) = _run_oneshot_screening(
+                V_q, bispinor_v_q_path, centroid_indices, config, e_ref, green_parent_carrier,
+                head_resolver, isdf, material_class, mesh_xy, meta, mode, oneshot_head_response,
+                oneshot_mpa_plan, oneshot_occupation_state, print0, qp_solver, quad, report, sym,
+                tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, stages=stages,
+                do_screened=do_screened, wfns_sigma=wfns_sigma,
+                host_staging=oneshot_host_staging)
+            _finalize_oneshot_screening(
+                V_q, W_by_role, centroid_indices, config, e_ref, head_resolver, mesh_xy, meta, mode,
+                oneshot_head_requests, oneshot_head_response, oneshot_host_staging,
+                oneshot_occupation_state, photon_response, print0, qp_solver, quad, sym,
+                tensors_filename, wfn, wfns_screening, material_class=material_class)
+        del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
+        static_head_terms = _prepare_static_head(
+            config, do_screened, head_resolver, meta, mode, qp_solver,
+            oneshot_occupation_state)
+        (
+            V_q, sigma_result, W_by_role, photon_response,
+            precomputed_sigma_x, wfns_sigma, wfns_transverse) = _run_oneshot_sigma(
+            V_q, W_by_role, band_slices, bispinor_v_q_path, config, enk_dft, head_resolver,
+            input_dir, isdf, material_class, mesh_xy, meta, mode, oneshot_occupation_state,
+            photon_response, print0, qp_solver, quad, static_head_terms, sym, wfn, wfns_sigma,
+            wfns_transverse, report=report, stages=stages,
+            precomputed_sigma_x=precomputed_sigma_x)
+        return V_q, sigma_result, static_head_terms, wfns_sigma, wfns_transverse
+    except BaseException:
+        _release_screening_spills(W_by_role)
+        if V_q is not None:
+            from common import collectives as _coll
+            _coll.release_host_spill(getattr(V_q, "values", V_q))
+        if hasattr(isdf, "V_qmunu"):
+            isdf.V_qmunu = None
+        raise
+
+
 def _run_gw_stages(args, _t_main, _pre_main, opened):
 	"""The GW stages from the opened report to the completion line."""
 	(
@@ -2729,43 +2777,16 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		        V_q=V_q, bispinor_v_q_path=bispinor_v_q_path, head_resolver=head_resolver,
 		        isdf=isdf, sym=sym, tensors_filename=tensors_filename,
 		        wfns_screening=wfns_screening, wfns_transverse=wfns_transverse))
-		W_by_role = {}
-		try:
-			with _managed_oneshot_coulomb_cache(qp_solver):
-				(
-				    V_q, precomputed_sigma_x, W_by_role, photon_response, green_parent_carrier, wfns_screening) = _run_oneshot_screening(
-				    V_q, bispinor_v_q_path, centroid_indices, config, e_ref, green_parent_carrier,
-				    head_resolver, isdf, material_class, mesh_xy, meta, mode, oneshot_head_response,
-				    oneshot_mpa_plan, oneshot_occupation_state, print0, qp_solver, quad, report, sym,
-				    tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, stages=stages,
-				    do_screened=do_screened, wfns_sigma=wfns_sigma,
-				    host_staging=oneshot_host_staging)
-				_finalize_oneshot_screening(
-				    V_q, W_by_role, centroid_indices, config, e_ref, head_resolver, mesh_xy, meta, mode,
-				    oneshot_head_requests, oneshot_head_response, oneshot_host_staging,
-				    oneshot_occupation_state, photon_response, print0, qp_solver, quad, sym,
-				    tensors_filename, wfn, wfns_screening, material_class=material_class)
-			del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
-			(
-			    static_head_terms) = _prepare_static_head(
-			    config, do_screened, head_resolver, meta, mode, qp_solver,
-			    oneshot_occupation_state)
-			(
-			    V_q, sigma_result, W_by_role, photon_response,
-			    precomputed_sigma_x, wfns_sigma, wfns_transverse) = _run_oneshot_sigma(
-			    V_q, W_by_role, band_slices, bispinor_v_q_path, config, enk_dft, head_resolver,
-			    input_dir, isdf, material_class, mesh_xy, meta, mode, oneshot_occupation_state,
-			    photon_response, print0, qp_solver, quad, static_head_terms, sym, wfn, wfns_sigma,
-			    wfns_transverse, report=report, stages=stages,
-			    precomputed_sigma_x=precomputed_sigma_x)
-		except BaseException:
-			_release_screening_spills(W_by_role)
-			if V_q is not None:
-				from common import collectives as _coll
-				_coll.release_host_spill(getattr(V_q, "values", V_q))
-			if hasattr(isdf, "V_qmunu"):
-				isdf.V_qmunu = None
-			raise
+		(
+		    V_q, sigma_result, static_head_terms, wfns_sigma,
+		    wfns_transverse) = _run_oneshot_screening_and_sigma(
+		    V_q, band_slices, bispinor_v_q_path, centroid_indices, config, do_screened, e_ref,
+		    enk_dft, green_parent_carrier, head_resolver, input_dir, isdf, material_class,
+		    mesh_xy, meta, mode, oneshot_head_requests, oneshot_head_response,
+		    oneshot_host_staging, oneshot_mpa_plan, oneshot_occupation_state, print0,
+		    qp_solver, quad, report, stages, sym, tensors_filename, tmp_dir, wfn, wfns,
+		    wfns_screening, wfns_sigma, wfns_transverse)
+		del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
 		(
 		    enk_dft, final_static_head_terms, kin_ion, rotations_written, sc_result,
 		    sigma_result, sigma_total) = _solve_qp_stage(

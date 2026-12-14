@@ -4312,8 +4312,8 @@ try:
         _runtime_hooks.register_stage_cache_hook(
             "gw.w_isdf.clear_chi_precompile_cache", clear_chi_precompile_cache,
         )
-except Exception:  # noqa: BLE001
-    pass
+except (ImportError, AttributeError, RuntimeError) as _hook_exc:
+    log.debug("register_stage_cache_hook skipped for clear_chi_precompile_cache: %s", _hook_exc)
 
 
 def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
@@ -4638,8 +4638,8 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                     ]
                     if live_prepared:
                         jax.block_until_ready(live_prepared)
-                except BaseException:
-                    pass
+                except BaseException as _sync_exc:
+                    log.debug("error unwind: block_until_ready(prepared) failed: %s", _sync_exc)
                 _release_axis_prepared()
             raise
         if sum_layout == "axis":

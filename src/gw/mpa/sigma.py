@@ -1170,8 +1170,8 @@ def _clear_window_ahead() -> None:
         if hasattr(fut, "cancel"):
             try:
                 fut.cancel()
-            except BaseException:
-                pass
+            except BaseException as exc:
+                log.debug("_clear_window_ahead cancel failed: %s", exc)
     _WINDOW_AHEAD.clear()
 
 

@@ -283,7 +283,8 @@ def test_foreign_or_single_device_write_placement_stays_on_device(monkeypatch):
         return original(value, *args, **kwargs)
 
     with monkeypatch.context() as guard:
-        guard.setattr(io, 'gather_to_host', host_copy)
+        import common.collectives as _coll
+        guard.setattr(_coll, 'gather_to_host', host_copy)
         guard.setattr(np, 'asarray', no_device_array)
         placed = [io._onto_handle_mesh(a, target, 'A') for a in arrays]
         jax.block_until_ready(placed)

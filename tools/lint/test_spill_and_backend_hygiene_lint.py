@@ -80,17 +80,14 @@ _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
     "src/isdf/core.py": 11,             # local RAM-only QHostSpill scratch buffers
 }
 
-#: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**`` frozen),
-#: plus temporary Wave 30B parallel-merge ratchet for ``src/ffi/io.py``.
+#: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**``).
 _PENDING_W29H_ALLOWLIST: dict[str, dict[str, int]] = {
     "rule_9a_isinstance": {},
     "rule_9b_q_shards": {},
     "rule_9c_backend": {
         "src/ffi/cpp/gate_one_odr.py": 1,  # frozen src/ffi/cpp/** build harness
     },
-    "rule_9d_phdf5_side_effect": {
-        "src/ffi/io.py": 3,  # ratchet cap pending W30-B merge (drop to 0 post-merge)
-    },
+    "rule_9d_phdf5_side_effect": {},
 }
 
 _FORBIDDEN_PLATFORM_STRINGS = frozenset({"cuda", "rocm", "nvidia", "amd", "hip"})

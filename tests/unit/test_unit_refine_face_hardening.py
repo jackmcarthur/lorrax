@@ -213,15 +213,15 @@ def test_p03_evaluate_on_mesh_cholesky_deletes_buffers_on_exception(monkeypatch)
     real_chol = distrib_la.cholesky_factor
     real_solve = distrib_la.cholesky_solve
 
-    def _boom_on_second_solve(L, B, *, mesh, backend="auto"):
-        out = real_solve(L, B, mesh=mesh, backend=backend)
+    def _boom_on_second_solve(L, B, *, mesh, backend="auto", donate=False):
+        out = real_solve(L, B, mesh=mesh, backend=backend, donate=donate)
         tracked_solve.append(out)
         if len(tracked_solve) == 2:  # fail during adjoint z solve (q=0, grad=True)
             raise RuntimeError("synthetic mid-solve GPU error")
         return out
 
-    def _track_chol(A, *, mesh, backend="auto", transposed=False):
-        L, bk = real_chol(A, mesh=mesh, backend=backend, transposed=transposed)
+    def _track_chol(A, *, mesh, backend="auto", transposed=False, donate=False):
+        L, bk = real_chol(A, mesh=mesh, backend=backend, transposed=transposed, donate=donate)
         tracked_L.append(L)
         return L, bk
 
@@ -240,10 +240,10 @@ def test_p03_evaluate_on_mesh_cholesky_deletes_buffers_on_exception(monkeypatch)
         tracked_solve.clear()
         real_after_a_tracked: list = []
 
-        def _fail_q1_chol(A, *, mesh, backend="auto", transposed=False):
+        def _fail_q1_chol(A, *, mesh, backend="auto", transposed=False, donate=False):
             if len(tracked_L) == 1:
                 raise RuntimeError("synthetic q=1 failure")
-            L, bk = real_chol(A, mesh=mesh, backend=backend, transposed=transposed)
+            L, bk = real_chol(A, mesh=mesh, backend=backend, transposed=transposed, donate=donate)
             tracked_L.append(L)
             return L, bk
 

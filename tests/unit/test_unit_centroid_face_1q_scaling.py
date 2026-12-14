@@ -725,11 +725,11 @@ def test_native2d_non_pd_falls_back_to_lu_and_unrelated_runtime_error_reraises(m
     real_chol = distrib_la.cholesky_factor
     calls = {"n": 0}
 
-    def _nan_first_chol(A, *, mesh, backend="auto", transposed=False):
+    def _nan_first_chol(A, *, mesh, backend="auto", transposed=False, donate=False):
         calls["n"] += 1
         if calls["n"] == 1:
             return jnp.full_like(A, jnp.nan), backend
-        return real_chol(A, mesh=mesh, backend=backend, transposed=transposed)
+        return real_chol(A, mesh=mesh, backend=backend, transposed=transposed, donate=donate)
 
     monkeypatch.setattr(distrib_la, "cholesky_factor", _nan_first_chol)
     try:
@@ -743,7 +743,7 @@ def test_native2d_non_pd_falls_back_to_lu_and_unrelated_runtime_error_reraises(m
         rf.release()
 
     # 2. Unrelated RuntimeError (e.g. rank-local OOM) must NOT be caught into LU fallback
-    def _oom_chol(A, *, mesh, backend="auto", transposed=False):
+    def _oom_chol(A, *, mesh, backend="auto", transposed=False, donate=False):
         raise RuntimeError("CUDA out of memory on rank 3")
 
     monkeypatch.setattr(distrib_la, "cholesky_factor", _oom_chol)
@@ -758,9 +758,9 @@ def test_native2d_non_pd_falls_back_to_lu_and_unrelated_runtime_error_reraises(m
     real_solve = distrib_la.cholesky_solve
     solve_calls = {"n": 0}
 
-    def _corrupt_z_solve(L, B, *, mesh, backend="auto"):
+    def _corrupt_z_solve(L, B, *, mesh, backend="auto", donate=False):
         solve_calls["n"] += 1
-        out = real_solve(L, B, mesh=mesh, backend=backend)
+        out = real_solve(L, B, mesh=mesh, backend=backend, donate=donate)
         if solve_calls["n"] == 2:                                            # 2nd solve is z_loc for q=0
             return out * 0.0
         return out
