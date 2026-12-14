@@ -39,7 +39,7 @@ import threading
 import time
 import traceback
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from functools import lru_cache
 from pathlib import Path
 
@@ -124,13 +124,6 @@ def remove_stale_streamed_banks(paths):
             shutil.rmtree(path, ignore_errors=True)
             removed.append(str(path))
     return removed
-
-
-#: One dispatch at a time of the programs that land pieces in host memory: XLA
-#: keeps one async-copy event per (executable, copy instruction, device), so two
-#: drain threads dispatching the same program at once fail with "Async copy event
-#: already exists!" (Ni 20³ P64: the W bank's fields drain concurrently).
-_OFFLOAD = threading.Lock()
 
 
 def _compiled_program(builder, mesh, shape, sharding, n_scalars, *static):
@@ -373,6 +366,8 @@ class StreamedBank:
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
         self.written = np.zeros((self.n_out, len(self.shapes)), bool)
         self.stores, self._inflight, self._error = {}, deque(), None
+        self._write_bufs = []
+        self._released = False
         self._pool = None
         self._drain = None
         error = None
@@ -396,11 +391,17 @@ class StreamedBank:
             self.fits = False
         if self.fits:
             self._pool = ThreadPoolExecutor(IO_THREADS, thread_name_prefix="bank-io")
-            self._drain = ThreadPoolExecutor(1, thread_name_prefix="bank-drain")
         with _PROMISE_LOCK:
             self.promised = (self.nbytes * sum(not s.reserved for s in self.stores.values())
                              if kind == "file" else 0)
             _PROMISED[0] += self.promised
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release(suppress_error=(exc_type is not None))
+        return False
 
     def receipt(self):
         return dict(tier=self.kind, bytes_per_rank=self.nbytes, outputs=self.n_out,
@@ -408,24 +409,27 @@ class StreamedBank:
                     direct_io=all(s.direct for s in self.stores.values()))
 
     def put(self, p, carry, outputs):
-        """Store segment ``p``: carry row ``r`` as output ``o`` for each ``(r, o)``.  Returns at
-        once; a failure is held for :meth:`commit`."""
+        """Store segment ``p``: carry row ``r`` as output ``o`` for each ``(r, o)``.
+
+        All JAX/PJRT dispatches and D2H staging run strictly on the calling
+        (main) thread; ``bank-io`` worker threads execute ONLY pure-host
+        ``os.pwrite`` (or host buffer copies) on staged buffers so XLA/PJRT
+        is never touched from a background thread.  Any I/O worker failure is
+        captured into sticky ``self._error`` and agreed across ranks in
+        :meth:`commit`.
+        """
         # Writes invalidate anything read ahead.
         self._drop_ahead()
         if not self.fits:
             # Agreed on every rank at creation, so every rank refuses here alike.
             raise RuntimeError(f"GATE streamed_bank_capacity: store {self.label} was refused at "
                                f"creation and cannot be written: {self._refused}")
+        started = time.monotonic()
         outputs = tuple((int(r), int(o)) for r, o in outputs)
         digest = _record_digests(self.mesh, tuple(carry.shape))(carry)
-        # Every program the drain thread will run is compiled here, on the
-        # calling thread, in program order: compiling in the drain thread would
-        # interleave with the caller's next compiles in a rank-dependent order
-        # (the runtime's cross-rank compile agreement refuses that).
         work = self._pieces(p, carry, outputs)
-        while len(self._inflight) >= IN_FLIGHT:
-            self._retire()
-        self._inflight.append(self._drain.submit(self._drain_segment, p, carry, digest, outputs, work))
+        self._stage_and_submit_segment(p, carry, digest, outputs, work)
+        self.seconds["write"] += time.monotonic() - started
 
     def _pieces(self, p, carry, outputs):
         """``[(compiled, row, o, a), ...]``: every piece of segment ``p`` and its program."""
@@ -452,65 +456,95 @@ class StreamedBank:
                                                padded(16 * n16, self.align) // 16), row, o, a))
         return work
 
-    def _drain_segment(self, p, carry, digest, outputs, work):
-        started = time.monotonic()
-        staged = deque()
+    def _borrow_aligned_write_buf(self, nbytes: int) -> mmap.mmap:
+        for i, buf in enumerate(self._write_bufs):
+            if len(buf) >= nbytes:
+                return self._write_bufs.pop(i)
+        return _aligned(nbytes)
 
-        def stage(host, o, a):
-            while len(staged) >= PIECES_IN_FLIGHT:
-                staged.popleft().result()
-            staged.append(self._pool.submit(land, host, o, a))
+    def _land_host_piece(self, entries) -> None:
+        """Pure-host I/O task executed on ``bank-io`` worker threads (ZERO JAX/PJRT)."""
+        for store, view, offset, nbytes in entries:
+            store.write(view, offset)
+            # Written bytes are in the quota's used count now: they leave the promise
+            # (else a later store's probe counts them twice, Ni 20³ P64 map 1).
+            with _PROMISE_LOCK:
+                done = min(nbytes, self.promised)
+                self.promised -= done
+                _PROMISED[0] -= done
 
-        def land(host, o, a):
-            for shard in host.addressable_shards:
-                store = self.stores[shard.device]
-                # One synchronous device-to-host copy (PjRt returns only once the piece is
-                # on the host), never a view of an XLA host-offload output: at P64 such a
-                # view was written before its copy landed (bispinor χ digest mismatches).
-                source = np.asarray(shard.data).reshape(-1).view(np.uint8)
-                if store.direct:
-                    staging = getattr(_SCRATCH, "write", None)
-                    if staging is None or len(staging) < len(source):
-                        if isinstance(staging, mmap.mmap):
-                            staging.close()
-                        staging = _SCRATCH.write = _aligned(len(source))
-                    np.copyto(np.frombuffer(staging, np.uint8, count=len(source)), source)
-                    source = np.frombuffer(staging, np.uint8, count=len(source))
-                store.write(memoryview(source), o * self.S + self.starts[p] + 16 * a)
-                # Written bytes are in the quota's used count now: they leave the promise
-                # (else a later store's probe counts them twice, Ni 20³ P64 map 1).
-                with _PROMISE_LOCK:
-                    done = min(len(source), self.promised)
-                    self.promised -= done
-                    _PROMISED[0] -= done
-
-        for program, row, o, a in work:
-            with _OFFLOAD:
+    def _stage_and_submit_segment(self, p, carry, digest, outputs, work) -> None:
+        """Stage every piece on the main thread and submit pure-host writes to ``_pool``."""
+        try:
+            for program, row, o, a in work:
+                # Bound staged host RAM to PIECES_IN_FLIGHT pieces per rank.
+                while len(self._inflight) >= PIECES_IN_FLIGHT:
+                    self._retire()
+                # Main-thread JAX dispatch + synchronous D2H copy (never off-thread!).
                 host = (program(carry, np.int64(row)) if a is None
                         else program(carry, np.int64(row), np.int64(a)))
-            stage(host, o, 0 if a is None else a)
-            del host
-        del carry, work
-        while staged:
-            staged.popleft().result()
-        digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
-        for d in self.devices:
-            for row, o in outputs:
-                self.digests[d][o, p] = digests[d][row]
-        for _, o in outputs:
-            self.written[o, p] = True
-        return time.monotonic() - started
+                a_off = 0 if a is None else int(a)
+                file_offset = int(o) * self.S + self.starts[p] + 16 * a_off
+                entries = []
+                held_mmaps = []
+                try:
+                    for shard in host.addressable_shards:
+                        store = self.stores[shard.device]
+                        source = np.asarray(shard.data).reshape(-1).view(np.uint8)
+                        nbytes = int(len(source))
+                        if store.direct:
+                            buf = self._borrow_aligned_write_buf(nbytes)
+                            held_mmaps.append(buf)
+                            np.copyto(np.frombuffer(buf, np.uint8, count=nbytes), source)
+                            view = memoryview(buf)[:nbytes]
+                        else:
+                            # Copy on main thread so ``host`` can be freed immediately
+                            # and CPU devices never alias live XLA buffers.
+                            owned = np.array(source, copy=True)
+                            view = memoryview(owned)
+                        entries.append((store, view, file_offset, nbytes))
+                except BaseException:
+                    for buf in held_mmaps:
+                        self._write_bufs.append(buf)
+                    raise
+                finally:
+                    del host
+                try:
+                    fut = self._pool.submit(self._land_host_piece, entries)
+                except BaseException:
+                    for buf in held_mmaps:
+                        self._write_bufs.append(buf)
+                    raise
+                self._inflight.append((fut, held_mmaps))
+            digests = {s.device: np.asarray(s.data)[0, 0] for s in digest.addressable_shards}
+            for d in self.devices:
+                for row, o in outputs:
+                    self.digests[d][o, p] = digests[d][row]
+            for _, o in outputs:
+                self.written[o, p] = True
+        except BaseException:
+            # Drain all already-submitted bank-io futures before unwinding so no
+            # worker touches stores or pooled mmaps concurrently with teardown.
+            if self._inflight:
+                _futures_wait([f for f, _ in self._inflight])
+                while self._inflight:
+                    self._retire()
+            raise
 
     def _retire(self):
         started = time.monotonic()
+        fut, held_mmaps = self._inflight.popleft()
         try:
-            self.seconds["write"] += self._inflight.popleft().result()
+            fut.result()
         except BaseException as exc:
             # The agreed refusal carries the message and the innermost frame (stdout
             # may be routed away on a production rank).
             frame = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
             where = f" [{Path(frame.filename).name}:{frame.lineno} in {frame.name}]" if frame else ""
             self._error = self._error or RuntimeError(f"{type(exc).__name__}: {exc}{where}")
+        finally:
+            for buf in held_mmaps:
+                self._write_bufs.append(buf)
         self.seconds["wait"] += time.monotonic() - started
 
     def commit(self):
@@ -639,6 +673,9 @@ class StreamedBank:
                     at += length
         except BaseException as exc:
             self._read_error = self._read_error or exc
+            if futures:
+                _futures_wait(futures)
+                futures = []
             local = {d: local[d] if d in local else _aligned(n) for d in self.devices}
         return local, futures
 
@@ -673,7 +710,10 @@ class StreamedBank:
                 pass                    # a guess nobody read
         self._free += [buf for buf in local.values() if isinstance(buf, mmap.mmap)]
 
-    def release(self):
+    def release(self, *, suppress_error: bool = False):
+        if self._released:
+            return
+        self._released = True
         error = None
         try:
             while self._inflight:
@@ -685,14 +725,19 @@ class StreamedBank:
                 pool.shutdown(wait=True)
             if drain is not None:
                 drain.shutdown(wait=True)
+            write_bufs, self._write_bufs = self._write_bufs, []
+            for buf in write_bufs:
+                if isinstance(buf, mmap.mmap) and not buf.closed:
+                    buf.close()
             free, self._free = self._free, []
             for buf in free:
-                if isinstance(buf, mmap.mmap):
+                if isinstance(buf, mmap.mmap) and not buf.closed:
                     buf.close()
             self._close_stores()
         except BaseException as exc:
             error = exc
-        agree_io_error(error, path=self.dir, stage="streamed_bank.release")
+        if not suppress_error:
+            agree_io_error(error, path=self.dir, stage="streamed_bank.release")
 
     def _close_stores(self):
         with _PROMISE_LOCK:

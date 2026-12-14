@@ -289,7 +289,7 @@ def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
     return contract, g0_slice
 
 
-_ZETA_G_CHUNK_BYTES = 256 * 1024 * 1024
+_ZETA_G_CHUNK_BYTES = 1024 * 1024 * 1024
 
 
 def _stream_transport_zeta_1q(
@@ -1685,13 +1685,15 @@ def run_downfold(
                 )
 
         # Optional sibling zeta_q.h5 streaming (zero T_store!)
+        from file_io.commit_state import agreed_path_exists
+
         src_zeta_path = os.path.join(os.path.dirname(os.path.abspath(src)), "zeta_q.h5")
         out_zeta_path = ""
         zl_src = None
         zeta_slot_by_qfull: dict[int, int] = {}
         zeta_ngkmax = 0
         zeta_nq = 0
-        if os.path.isfile(src_zeta_path):
+        if agreed_path_exists(src_zeta_path, is_file=True, mesh=mesh_xy):
             hdr_z = read_recorded_isdf_header(src_zeta_path)
             if hdr_z.zeta_layout == "G_flat" and bool(hdr_z.zeta_is_done) and int(hdr_z.n_rmu) == mu_L:
                 zl_src = ZetaLoader(src_zeta_path, mesh=mesh_xy, centroid_lattice=hdr_z.centroid_lattice)
@@ -1701,9 +1703,15 @@ def run_downfold(
                 for zi, qf in enumerate(z_perm):
                     zeta_slot_by_qfull[int(qf)] = int(zi)
                 if len(zeta_slot_by_qfull) != zeta_nq or not set(zeta_slot_by_qfull).issubset(q_slots_set):
-                    log.info(
+                    log.warning(
                         f"  [downfold/zeta] skipping sibling zeta_q.h5 ({zeta_nq} q rows) because "
-                        f"it does not match parent restart q wedge ({n_q_disk} q rows)."
+                        f"it does not match parent restart q wedge ({n_q_disk} q rows).",
+                        extra=message(
+                            "downfold_sibling_zeta_q_mismatch",
+                            found=("zeta_q.h5 q rows", f"{zeta_nq} not matching parent {n_q_disk}"),
+                            needs="sibling zeta_q.h5 q wedge matching parent restart bundle",
+                            fix="regenerate sibling zeta_q.h5 with matching q storage if downfolded zeta is needed",
+                        ),
                     )
                     zl_src.close()
                     zl_src = None
@@ -1727,6 +1735,21 @@ def run_downfold(
                         copy_mf_header(src_zeta_path, out_zeta_path, dst_mode="w")
                         write_isdf_header(out_zeta_path, small_z_hdr, mode="a")
                     barrier("downfold.zeta_header")
+            else:
+                log.warning(
+                    f"  [downfold/zeta] skipping sibling {os.path.basename(src_zeta_path)}: "
+                    f"layout={hdr_z.zeta_layout!r}, done={bool(hdr_z.zeta_is_done)}, "
+                    f"n_rmu={int(hdr_z.n_rmu)} (expected layout='G_flat', done=True, n_rmu={mu_L}).",
+                    extra=message(
+                        "downfold_sibling_zeta_skipped",
+                        found=(
+                            "sibling zeta_q.h5",
+                            f"layout={hdr_z.zeta_layout!r}, done={bool(hdr_z.zeta_is_done)}, n_rmu={int(hdr_z.n_rmu)}",
+                        ),
+                        needs=f"layout='G_flat', zeta_is_done=True, n_rmu={mu_L}",
+                        fix="remove stale zeta_q.h5 or rerun Stage 1 with write_zeta_file=true if downfolded zeta is needed",
+                    ),
+                )
 
         # ---- Stage 6: Pre-create child bundle & run 1-q Q_ibz stream -----
         out_file = os.path.join(tmp_dir, f"isdf_tensors_{mu_S}.h5")
@@ -1752,9 +1775,16 @@ def run_downfold(
         norms = {n: (np.full(n_q_disk, np.nan), np.full(n_q_disk, np.nan)) for n in res_names}
 
         w0_series = geom.get("w0_provenance", {}).get("W0_qmunu")
+        expected_out_bytes = (
+            len(geom["present"]) * n_q_disk * mu_S * mu_S * 16
+            + nk_parent * nb_parent * ns * mu_S * 16
+            + nk_tot * nb_parent * 8
+            + (mu_S * 16 if g0_L_dev is not None else 0)
+            + (int(lr_meta["n_q"]) * int(lr_meta["n_L"]) * mu_S * 16 if lr_meta is not None else 0)
+        )
 
         with SlabIO(src, mode="r", mesh=mesh_xy) as src_io, \
-             SlabIO(out_file, mode="w", mesh=mesh_xy) as dst_io:
+             SlabIO(out_file, mode="w", mesh=mesh_xy, expected_bytes=expected_out_bytes) as dst_io:
             # Queue metadata attrs for SlabIO close
             dst_io.write_attr("restart_format_version", np.int64(RESTART_FORMAT_VERSION))
             dst_io.write_attr("psi_parent_k_rows", parent_k_rows.astype(np.int64))
@@ -1803,7 +1833,7 @@ def run_downfold(
                     if w0_series is not None:
                         t_attrs[W_SERIES_ATTR] = str(w0_series)
                 dst_io.create_dataset(name, shape=(n_q_disk, mu_S, mu_S),
-                                      dtype=np.complex128, attrs=t_attrs)
+                                      dtype=np.complex128, attrs=t_attrs, early_alloc=True)
 
             psi_attrs = _shape_receipt_attrs(
                 (nk_parent, band_tag.carrier, ns, mu_S_pad),
@@ -1825,6 +1855,17 @@ def run_downfold(
             if g0_L_dev is not None:
                 g0_attrs = _shape_receipt_attrs((mu_S_pad,), (mu_S,), axis_receipts=[(0, mu_S_tag)])
                 dst_io.create_dataset("G0_mu_nu", shape=(mu_S,), dtype=np.complex128, attrs=g0_attrs)
+            else:
+                log.warning(
+                    f"  [downfold] parent restart {os.path.basename(src)} lacks G0_mu_nu; "
+                    "child bundle will omit G0_mu_nu (downstream BSE q=0 head may refuse).",
+                    extra=message(
+                        "downfold_parent_missing_g0",
+                        found=("G0_mu_nu", "absent in parent restart"),
+                        needs="G0_mu_nu in parent restart for BSE q=0 head correction",
+                        fix="verify parent Stage 1 restart wrote G0_mu_nu",
+                    ),
+                )
 
             if lr_meta is not None:
                 dst_io.create_dataset(
@@ -1950,140 +1991,182 @@ def run_downfold(
 
                     with timing.section("downfold.transfer_1q", announce=True,
                                         label=f"1-q streaming transfer ({n_q_disk} q)"):
-                        for q_slot in range(n_q_disk):
-                            q_full = int(q_slots_full[q_slot])
+                        present_names = tuple(geom["present"])
+                        try:
+                            from common.gpu_utils import host_bytes_per_process
+                            _df_pf_avail = float(host_bytes_per_process(0.9)) / float(max(1, len(present_names)))
+                        except Exception:
+                            _df_pf_avail = None
+                        df_sched = [
+                            (qs, nm)
+                            for qs in range(n_q_disk)
+                            for nm in present_names
+                        ]
+                        with contextlib.ExitStack() as pf_stack:
+                            pf_by_name = {
+                                nm: pf_stack.enter_context(
+                                    src_io.open_prefetch(
+                                        nm,
+                                        partition_spec=P(None, "x", "y"),
+                                        shard_shape=(1, mu_L_pad, mu_L_pad),
+                                        dtype=np.complex128,
+                                        max_inflight=1,
+                                        io_threads=4,
+                                        host_avail_bytes=_df_pf_avail,
+                                    )
+                                )
+                                for nm in present_names
+                            }
+                            next_tok = None
+                            if df_sched:
+                                qs0, nm0 = df_sched[0]
+                                next_tok = pf_by_name[nm0].submit(
+                                    offset=(qs0, 0, 0),
+                                    valid_shape=(1, mu_L, mu_L),
+                                )
+                            sched_idx = 0
+                            for q_slot in range(n_q_disk):
+                                q_full = int(q_slots_full[q_slot])
 
-                            if _is_host_spill(S_SS_all):
-                                S_SS_p = _slice_host_spill(S_SS_all, q_slot, q_slot + 1)
-                                if isinstance(S_SS_all, _QHostSpill):
-                                    _release_q_slice(S_SS_all, q_slot, q_slot + 1)
-                                owns_ss_p = True
-                            else:
-                                S_SS_p = S_SS_all if n_q_disk == 1 else S_SS_all[q_slot:q_slot + 1]
-                                owns_ss_p = (S_SS_p is not S_SS_all)
-                            S_SS_q = _unpack_1q_gram(S_SS_p, basis_S, basis_S)
-                            if S_SS_p is not S_SS_q and owns_ss_p:
-                                S_SS_p.delete()
-
-                            if _is_host_spill(S_SL_all):
-                                S_SL_p = _slice_host_spill(S_SL_all, q_slot, q_slot + 1)
-                                if isinstance(S_SL_all, _QHostSpill):
-                                    _release_q_slice(S_SL_all, q_slot, q_slot + 1)
-                                owns_sl_p = True
-                            else:
-                                S_SL_p = S_SL_all if n_q_disk == 1 else S_SL_all[q_slot:q_slot + 1]
-                                owns_sl_p = (S_SL_p is not S_SL_all)
-                            S_SL_q = _unpack_1q_gram(S_SL_p, basis_S, basis_L)
-                            if S_SL_p is not S_SL_q and owns_sl_p:
-                                S_SL_p.delete()
-
-                            T_q, _, rep_q, ev_q = build_transfer(
-                                S_SS_q, S_SL_q, mesh_xy, rcond=cfg.downfold_rcond,
-                                print_fn=print_fn, announce=False,
-                                batched_route=df_batched_route,
-                            )
-                            if S_SL_q is not S_SL_all:
-                                S_SL_q.delete()
-                            reports[q_slot] = rep_q[0]
-                            ev_all[q_slot] = ev_q[0]
-                            ops_q = operands_fn(T_q, T_q)
-
-                            S_LL_q = None
-                            if cfg.report_residual:
-                                if _is_host_spill(S_LL_all):
-                                    S_LL_p = _slice_host_spill(S_LL_all, q_slot, q_slot + 1)
-                                    if isinstance(S_LL_all, _QHostSpill):
-                                        _release_q_slice(S_LL_all, q_slot, q_slot + 1)
-                                    owns_ll_p = True
+                                if _is_host_spill(S_SS_all):
+                                    S_SS_p = _slice_host_spill(S_SS_all, q_slot, q_slot + 1)
+                                    if isinstance(S_SS_all, _QHostSpill):
+                                        _release_q_slice(S_SS_all, q_slot, q_slot + 1)
+                                    owns_ss_p = True
                                 else:
-                                    S_LL_p = S_LL_all if n_q_disk == 1 else S_LL_all[q_slot:q_slot + 1]
-                                    owns_ll_p = (S_LL_p is not S_LL_all)
-                                S_LL_q = _unpack_1q_gram(S_LL_p, basis_L, basis_L)
-                                if S_LL_p is not S_LL_q and owns_ll_p:
-                                    S_LL_p.delete()
+                                    S_SS_p = S_SS_all if n_q_disk == 1 else S_SS_all[q_slot:q_slot + 1]
+                                    owns_ss_p = (S_SS_p is not S_SS_all)
+                                S_SS_q = _unpack_1q_gram(S_SS_p, basis_S, basis_S)
+                                if S_SS_p is not S_SS_q and owns_ss_p:
+                                    S_SS_p.delete()
 
-                            for name in geom["present"]:
-                                A_L_q = read_1q_face_sharded(
-                                    src_io, name, q_slot, mu_L, mu_L_pad, mesh_xy)
-                                A_S_q = project_fn(A_L_q, *ops_q)
-                                A_S_q.block_until_ready()
-                                if cfg.report_residual and name in res_names:
-                                    nL_val = float(np.asarray(jax.device_get(
-                                        observable_norm2(A_L_q, S_LL_q, mesh_xy)))[0])
-                                    nS_val = float(np.asarray(jax.device_get(
-                                        observable_norm2(A_S_q, S_SS_q, mesh_xy)))[0])
-                                    norms[name][0][q_slot] = nL_val
-                                    norms[name][1][q_slot] = nS_val
-                                    ratio = (nS_val / nL_val) if nL_val > 0.0 else np.nan
-                                    eps[name][q_slot] = (
-                                        float(np.sqrt(max(0.0, 1.0 - ratio)))
-                                        if np.isfinite(ratio) else np.nan
+                                if _is_host_spill(S_SL_all):
+                                    S_SL_p = _slice_host_spill(S_SL_all, q_slot, q_slot + 1)
+                                    if isinstance(S_SL_all, _QHostSpill):
+                                        _release_q_slice(S_SL_all, q_slot, q_slot + 1)
+                                    owns_sl_p = True
+                                else:
+                                    S_SL_p = S_SL_all if n_q_disk == 1 else S_SL_all[q_slot:q_slot + 1]
+                                    owns_sl_p = (S_SL_p is not S_SL_all)
+                                S_SL_q = _unpack_1q_gram(S_SL_p, basis_S, basis_L)
+                                if S_SL_p is not S_SL_q and owns_sl_p:
+                                    S_SL_p.delete()
+
+                                T_q, _, rep_q, ev_q = build_transfer(
+                                    S_SS_q, S_SL_q, mesh_xy, rcond=cfg.downfold_rcond,
+                                    print_fn=print_fn, announce=False,
+                                    batched_route=df_batched_route,
+                                )
+                                if S_SL_q is not S_SL_all:
+                                    S_SL_q.delete()
+                                reports[q_slot] = rep_q[0]
+                                ev_all[q_slot] = ev_q[0]
+                                ops_q = operands_fn(T_q, T_q)
+
+                                S_LL_q = None
+                                if cfg.report_residual:
+                                    if _is_host_spill(S_LL_all):
+                                        S_LL_p = _slice_host_spill(S_LL_all, q_slot, q_slot + 1)
+                                        if isinstance(S_LL_all, _QHostSpill):
+                                            _release_q_slice(S_LL_all, q_slot, q_slot + 1)
+                                        owns_ll_p = True
+                                    else:
+                                        S_LL_p = S_LL_all if n_q_disk == 1 else S_LL_all[q_slot:q_slot + 1]
+                                        owns_ll_p = (S_LL_p is not S_LL_all)
+                                    S_LL_q = _unpack_1q_gram(S_LL_p, basis_L, basis_L)
+                                    if S_LL_p is not S_LL_q and owns_ll_p:
+                                        S_LL_p.delete()
+
+                                for name in present_names:
+                                    tok_cur = next_tok
+                                    next_tok = None
+                                    A_L_q = pf_by_name[name].get(tok_cur)
+                                    sched_idx += 1
+                                    if sched_idx < len(df_sched):
+                                        nq_s, n_nm = df_sched[sched_idx]
+                                        next_tok = pf_by_name[n_nm].submit(
+                                            offset=(nq_s, 0, 0),
+                                            valid_shape=(1, mu_L, mu_L),
+                                        )
+                                    A_S_q = project_fn(A_L_q, *ops_q)
+                                    A_S_q.block_until_ready()
+                                    if cfg.report_residual and name in res_names:
+                                        nL_val = float(np.asarray(jax.device_get(
+                                            observable_norm2(A_L_q, S_LL_q, mesh_xy)))[0])
+                                        nS_val = float(np.asarray(jax.device_get(
+                                            observable_norm2(A_S_q, S_SS_q, mesh_xy)))[0])
+                                        norms[name][0][q_slot] = nL_val
+                                        norms[name][1][q_slot] = nS_val
+                                        ratio = (nS_val / nL_val) if nL_val > 0.0 else np.nan
+                                        eps[name][q_slot] = (
+                                            float(np.sqrt(max(0.0, 1.0 - ratio)))
+                                            if np.isfinite(ratio) else np.nan
+                                        )
+                                    A_L_q.delete()
+                                    write_1q_face_sharded(
+                                        dst_io, name, A_S_q, mesh_xy,
+                                        offset_q=q_slot, valid_mu=mu_S, valid_nu=mu_S,
                                     )
-                                A_L_q.delete()
-                                write_1q_face_sharded(
-                                    dst_io, name, A_S_q, mesh_xy,
-                                    offset_q=q_slot, valid_mu=mu_S, valid_nu=mu_S,
-                                )
-                                _safe_delete_written(A_S_q)
+                                    _safe_delete_written(A_S_q)
 
-                            if S_LL_q is not None and S_LL_q is not S_LL_all:
-                                S_LL_q.delete()
+                                if S_LL_q is not None and S_LL_q is not S_LL_all:
+                                    S_LL_q.delete()
 
-                            # While T_q is hot: transport q=0 head vector & wings, W0_lr, zeta_q
-                            if q_full == 0:
-                                if g0_L_dev is not None:
-                                    g0_S_dev = transform_head_vector(g0_L_dev, T_q, 0, mesh_xy)
-                                if (geom.get("head_wing_L") is not None
-                                        and geom.get("head_wing_R") is not None):
-                                    head_wing_L_S, head_wing_R_S = transform_head_wings(
-                                        geom["head_wing_L"], geom["head_wing_R"], T_q, mesh_xy,
-                                        mu_L_logical=mu_L, mu_S_logical=mu_S,
-                                        batched_route=df_batched_route,
+                                # While T_q is hot: transport q=0 head vector & wings, W0_lr, zeta_q
+                                if q_full == 0:
+                                    if g0_L_dev is not None:
+                                        g0_S_dev = transform_head_vector(g0_L_dev, T_q, 0, mesh_xy)
+                                    if (geom.get("head_wing_L") is not None
+                                            and geom.get("head_wing_R") is not None):
+                                        head_wing_L_S, head_wing_R_S = transform_head_wings(
+                                            geom["head_wing_L"], geom["head_wing_R"], T_q, mesh_xy,
+                                            mu_L_logical=mu_L, mu_S_logical=mu_S,
+                                            batched_route=df_batched_route,
+                                        )
+
+                                if lr_meta is not None and q_full in lr_slot_by_qfull:
+                                    lr_slot = lr_slot_by_qfull[q_full]
+                                    Ft_L_q = read_lr_channels_q_slice(
+                                        lr_reader, lr_slot, lr_meta["n_L"], mu_L, mu_L_pad, mesh_xy,
+                                        dtype=lr_meta["dtype"], partition_spec=P(None, None, "y"),
                                     )
+                                    Ft_S_q = transform_lr_q_slice(Ft_L_q, T_q, mesh_xy)
+                                    Ft_L_q.delete()
+                                    dst_io.write_slab(
+                                        f"{LR_CHANNELS_GROUP}/Ft", Ft_S_q,
+                                        offset=(lr_slot, 0, 0),
+                                        global_shape=(int(lr_meta["n_q"]), int(lr_meta["n_L"]), mu_S),
+                                        valid_shape=(1, int(lr_meta["n_L"]), mu_S),
+                                    )
+                                    dst_io.sync_writes()
+                                    _safe_delete_written(Ft_S_q)
 
-                            if lr_meta is not None and q_full in lr_slot_by_qfull:
-                                lr_slot = lr_slot_by_qfull[q_full]
-                                Ft_L_q = read_lr_channels_q_slice(
-                                    lr_reader, lr_slot, lr_meta["n_L"], mu_L, mu_L_pad, mesh_xy,
-                                    dtype=lr_meta["dtype"], partition_spec=P(None, None, "y"),
-                                )
-                                Ft_S_q = transform_lr_q_slice(Ft_L_q, T_q, mesh_xy)
-                                Ft_L_q.delete()
-                                dst_io.write_slab(
-                                    f"{LR_CHANNELS_GROUP}/Ft", Ft_S_q,
-                                    offset=(lr_slot, 0, 0),
-                                    global_shape=(int(lr_meta["n_q"]), int(lr_meta["n_L"]), mu_S),
-                                    valid_shape=(1, int(lr_meta["n_L"]), mu_S),
-                                )
-                                dst_io.sync_writes()
-                                _safe_delete_written(Ft_S_q)
+                                if dst_zeta_io is not None and q_full in zeta_slot_by_qfull:
+                                    z_slot = zeta_slot_by_qfull[q_full]
+                                    g0_cap = _stream_transport_zeta_1q(
+                                        src_io=zl_src.slab_io,
+                                        src_dset=zl_src._zeta_dataset_name,
+                                        dst_io=dst_zeta_io,
+                                        dst_dset="zeta_q_G",
+                                        q_src=z_slot,
+                                        q_dst=z_slot,
+                                        T_all=T_q,
+                                        q_T_dev=zero_i32,
+                                        mu_L=mu_L,
+                                        mu_L_pad=mu_L_pad,
+                                        mu_S=mu_S,
+                                        ngkmax=zeta_ngkmax,
+                                        mesh_xy=mesh_xy,
+                                        contract_q=z_contract_q,
+                                        slice_g0=z_slice_g0,
+                                        capture_g0=(q_full == 0),
+                                    )
+                                    if q_full == 0 and g0_cap is not None:
+                                        g0_from_zeta = g0_cap
 
-                            if dst_zeta_io is not None and q_full in zeta_slot_by_qfull:
-                                z_slot = zeta_slot_by_qfull[q_full]
-                                g0_cap = _stream_transport_zeta_1q(
-                                    src_io=zl_src.slab_io,
-                                    src_dset=zl_src._zeta_dataset_name,
-                                    dst_io=dst_zeta_io,
-                                    dst_dset="zeta_q_G",
-                                    q_src=z_slot,
-                                    q_dst=z_slot,
-                                    T_all=T_q,
-                                    q_T_dev=zero_i32,
-                                    mu_L=mu_L,
-                                    mu_L_pad=mu_L_pad,
-                                    mu_S=mu_S,
-                                    ngkmax=zeta_ngkmax,
-                                    mesh_xy=mesh_xy,
-                                    contract_q=z_contract_q,
-                                    slice_g0=z_slice_g0,
-                                    capture_g0=(q_full == 0),
-                                )
-                                if q_full == 0 and g0_cap is not None:
-                                    g0_from_zeta = g0_cap
-
-                            T_q.delete()
-                            if S_SS_q is not S_SS_all:
-                                S_SS_q.delete()
+                                T_q.delete()
+                                if S_SS_q is not S_SS_all:
+                                    S_SS_q.delete()
                 finally:
                     _release_host_spill(S_SS_all)
                     _release_host_spill(S_SL_all)
@@ -2208,11 +2291,14 @@ def run_downfold(
                 if w0_prov.get("gw_compute_mode") is not None:
                     f.attrs["gw_compute_mode"] = str(w0_prov["gw_compute_mode"])
 
-                # Head scalars & S_cart_head
+                # Head scalars & S_cart_head (warn explicitly on any missing parent group)
+                _missing_head_groups = []
                 if geom.get("vhead") is not None:
                     if "vhead" in f:
                         del f["vhead"]
                     f.create_dataset("vhead", data=np.asarray(geom["vhead"]))
+                else:
+                    _missing_head_groups.append("vhead")
                 if geom.get("whead") is not None:
                     if "whead" in f:
                         del f["whead"]
@@ -2222,10 +2308,14 @@ def run_downfold(
                     wh_series = w0_prov.get("whead") or w0_series
                     if wh_series is not None:
                         ds_wh.attrs[W_SERIES_ATTR] = str(wh_series)
+                else:
+                    _missing_head_groups.append("whead")
                 if geom.get("S_cart") is not None:
                     if "S_cart_head" in f:
                         del f["S_cart_head"]
                     f.create_dataset("S_cart_head", data=np.asarray(geom["S_cart"]))
+                else:
+                    _missing_head_groups.append("S_cart_head")
 
                 # Head wings (if present)
                 if head_wing_L_S is not None and head_wing_R_S is not None:
@@ -2248,6 +2338,19 @@ def run_downfold(
                         dsw = f.create_dataset(wname, data=np.asarray(wdata, dtype=np.complex128))
                         dsw.attrs["omega_ry"] = 0.0
                         dsw.attrs["convention"] = conv
+                else:
+                    _missing_head_groups.append("head_wing_L/R")
+                if _missing_head_groups:
+                    log.warning(
+                        f"  [downfold] parent restart {os.path.basename(src)} lacked "
+                        f"{', '.join(_missing_head_groups)}; omitted from child bundle.",
+                        extra=message(
+                            "downfold_parent_missing_head_groups",
+                            found=("missing parent head/wing groups", ", ".join(_missing_head_groups)),
+                            needs="vhead, whead, S_cart_head, and head_wing_L/R for complete BSE q=0 head transport",
+                            fix="check parent GW restart if downstream BSE requires these head/wing groups",
+                        ),
+                    )
 
                 # Native Q_ibz wedge stamps on V_qmunu, W0_qmunu, and _nohead twins
                 if store_child_wedge and child_qirr_tables is not None:
@@ -3225,13 +3328,16 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                           kgrid, g0_S, *, print_fn=print) -> str:
     """Transport ``zeta_q.h5`` from an explicit ``T`` stack (legacy compatibility surface)."""
     from common.collectives import single_device_mesh
+    from file_io.commit_state import agreed_path_exists
     from file_io.isdf_header import IsdfHeader, mark_zeta_done, write_isdf_header
     from file_io.mf_header import copy_mf_header
     from file_io.restart_bundle import open_zeta as ZetaLoader, read_recorded_isdf_header
     from file_io.slab_io import SlabIO
 
+    sh_T = getattr(T, "sharding", None)
+    _mesh_hint = sh_T.mesh if isinstance(sh_T, NamedSharding) else None
     src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
-    if not os.path.isfile(src_zeta):
+    if not agreed_path_exists(src_zeta, is_file=True, mesh=_mesh_hint):
         return ""
     hdr = read_recorded_isdf_header(src_zeta)
     if hdr.zeta_layout != "G_flat" or not bool(hdr.zeta_is_done):
@@ -3389,8 +3495,10 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             raise FileNotFoundError(f"downfold: parent_centroids_file = {named} does not exist.")
         return named, _isdf_fft_grid(src_restart)
 
+    from file_io.commit_state import agreed_path_exists
+
     src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
-    if os.path.isfile(src_zeta):
+    if agreed_path_exists(src_zeta, is_file=True):
         try:
             hdr = read_recorded_isdf_header(src_zeta)
             grid = tuple(int(v) for v in read_mf_header(src_zeta).fft_grid)

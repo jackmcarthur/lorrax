@@ -1024,7 +1024,9 @@ def initialize_parallel_transport_artifact(
 
     reciprocal = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
 
-    with SlabIO(str(path), mode="w", mesh=mesh) as io:
+    n_blocks = 1 + int(velocity_kinetic_kmajor is not None) + int(position is not None)
+    expected_bytes = n_blocks * 3 * int(nk) * int(nb) * int(nb) * 16
+    with SlabIO(str(path), mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
         io.create_dataset(
             VELOCITY_DFT_DATASET, shape=(3, nk, nb, nb),
             dtype=np.complex128,

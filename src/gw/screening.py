@@ -513,15 +513,21 @@ def screening_host_staging_plan_for_run(
     # HL-PPM probe screening and pole fit run on the full BZ (nq_probe = nk_full).
     n_q = max(n_q_v, nk_full) if mode_s == "hl_ppm" else n_q_v
 
+    from file_io.commit_state import agreed_path_exists
+
     F_bytes = _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, sym=sym)
     trs_allowed = bool(getattr(sym, "trs_allowed", True)) if sym is not None else True
+    _tensors_exist = (
+        agreed_path_exists(tensors_filename, mesh=mesh_xy)
+        if tensors_filename is not None else True
+    )
     persist_w0 = (
         driver_persists_w0(mode, config)
         and bool(getattr(config, "write_restart_tensors", True))
-        and (os.path.exists(tensors_filename) if tensors_filename is not None else True)
+        and _tensors_exist
     )
     persist_v = (
-        bool(_disk_v_restart_allowed(config, tensors_filename) and os.path.exists(tensors_filename))
+        bool(_disk_v_restart_allowed(config, tensors_filename) and _tensors_exist)
         if tensors_filename is not None
         else _disk_v_restart_allowed(config, None)
     )
@@ -1499,7 +1505,7 @@ def _slice_or_unfold_q_host(op_host, q: int, *, on_wedge: bool, mesh_xy):
         n_sym_spatial=int(op_host.n_sym_spatial),
         trs_rule=op_host.trs_rule,
     )
-    if isinstance(w_p, jax.Array) and not w_p.is_deleted():
+    if out is not w_p and isinstance(w_p, jax.Array) and not w_p.is_deleted():
         w_p.delete()
     return out
 
@@ -1802,7 +1808,7 @@ def _unfold_1q_packed_row(op_meta, row_1q, q_full: int, parent_idx: int, *, mesh
         n_sym_spatial=int(op_meta.n_sym_spatial),
         trs_rule=op_meta.trs_rule,
     )
-    if isinstance(row_1q, jax.Array) and not row_1q.is_deleted():
+    if out is not row_1q and isinstance(row_1q, jax.Array) and not row_1q.is_deleted():
         row_1q.delete()
     return out
 
@@ -1840,7 +1846,9 @@ def _resolve_direct_w0_spec(
     print_fn: Callable = print,
 ) -> _DirectW0Spec | None:
     """Return a validated :class:`_DirectW0Spec` when direct 1-q W0 streaming applies, else ``None``."""
-    if not direct_w0_path or not os.path.exists(direct_w0_path):
+    from file_io.commit_state import agreed_path_exists
+
+    if not direct_w0_path or not agreed_path_exists(direct_w0_path, mesh=mesh_xy):
         return None
     if len(chi0_shape) != 3:
         return None
@@ -2409,9 +2417,10 @@ def _compute_static_w_host_staged(
                               f"{'IBZ wedge' if use_ibz_w else 'full BZ'}{_route_suffix})"):
                     import contextlib as _cl
                     with _cl.ExitStack() as _static_stack:
-                        from file_io.restart_bundle import AsyncContiguousH5RowPrefetcher
-                        _v_sio = None
+                        from file_io.slab_io import SlabIO
+
                         _v_pf = None
+                        _v_toks: dict[int, object] = {}
                         _w0_writer = None
                         _use_posix_w0 = bool(direct_w0 is not None and direct_w0.use_posix_pwrite)
                         _pf_min_bytes = (
@@ -2426,99 +2435,111 @@ def _compute_static_w_host_staged(
                                 / float(max(1, int(mesh_xy.size)))
                             )
                             _v_pf_avail = max(0.0, _v_pf_avail - _m_w0_can)
-                        if disk_v is not None and _force_posix_io is not False:
-                            # Probe V_qmunu offset BEFORE DirectW0SlabWriter flips COMMIT_STATE=0.
-                            _v_pf = AsyncContiguousH5RowPrefetcher.try_open(
-                                disk_v.path,
-                                "V_qmunu",
-                                mu_logical=disk_v.mu_logical,
-                                mu_pad=disk_v.n_can,
-                                mesh_xy=mesh_xy,
-                                dtype=disk_v.dtype,
-                                host_avail_bytes=_v_pf_avail,
-                                min_face_bytes=_pf_min_bytes,
-                            )
-                        # Never mix POSIX pwrite and SlabIO("r") on the SAME file simultaneously.
-                        if (_use_posix_w0
-                                and disk_v is not None
-                                and _v_pf is None
-                                and os.path.abspath(disk_v.path) == os.path.abspath(direct_w0.path)):
-                            _use_posix_w0 = False
 
+                        _same_file = (
+                            direct_w0 is not None
+                            and disk_v is not None
+                            and os.path.abspath(disk_v.path) == os.path.abspath(direct_w0.path)
+                        )
                         if direct_w0 is not None:
                             from .gw_output import DirectW0SlabWriter
-                            if _use_posix_w0:
-                                _w0_writer = _static_stack.enter_context(
-                                    DirectW0SlabWriter(
-                                        direct_w0.path,
-                                        src_shape=tuple(int(s) for s in chi0_host.shape),
-                                        dtype=np.complex128,
-                                        n_rmu_logical=int(meta.n_rmu),
-                                        mesh=mesh_xy,
-                                        mu_basis=direct_w0.basis,
-                                        name="W0_qmunu",
-                                        slab_io=None,
-                                        overlap_dyson=direct_w0.overlap_dyson,
-                                        use_posix_pwrite=True,
-                                    ))
-                                if disk_v is not None:
-                                    if _v_pf is not None:
-                                        _v_pf = _static_stack.enter_context(_v_pf)
-                                    else:
-                                        from file_io.slab_io import SlabIO
-                                        _v_sio = _static_stack.enter_context(
-                                            SlabIO(disk_v.path, mode="r", mesh=mesh_xy))
-                            else:
-                                from file_io.slab_io import SlabIO
-                                _w0_sio = _static_stack.enter_context(
-                                    SlabIO(direct_w0.path, mode="a", mesh=mesh_xy))
-                                _w0_writer = _static_stack.enter_context(
-                                    DirectW0SlabWriter(
-                                        direct_w0.path,
-                                        src_shape=tuple(int(s) for s in chi0_host.shape),
-                                        dtype=np.complex128,
-                                        n_rmu_logical=int(meta.n_rmu),
-                                        mesh=mesh_xy,
-                                        mu_basis=direct_w0.basis,
-                                        name="W0_qmunu",
-                                        slab_io=_w0_sio,
-                                        overlap_dyson=bool(
-                                            direct_w0.overlap_dyson and disk_v is None
-                                        ),
-                                    ))
-                                if disk_v is not None:
-                                    _v_pf = None
-                                    if os.path.abspath(disk_v.path) == os.path.abspath(direct_w0.path):
-                                        _v_sio = _w0_sio
-                                    else:
-                                        _v_sio = _static_stack.enter_context(
-                                            SlabIO(disk_v.path, mode="r", mesh=mesh_xy))
-                        elif disk_v is not None:
-                            if _v_pf is not None:
-                                _v_pf = _static_stack.enter_context(_v_pf)
-                            else:
-                                from file_io.slab_io import SlabIO
+                            _w0_sio = _static_stack.enter_context(
+                                SlabIO(direct_w0.path, mode="a", mesh=mesh_xy)
+                            )
+                            if _same_file:
+                                # Open V_qmunu prefetcher on the SAME SlabIO handle so SlabIO
+                                # enforces same-file POSIX/PHDF5 consistency structurally.
+                                _v_pf = _static_stack.enter_context(
+                                    _w0_sio.open_prefetch(
+                                        "V_qmunu",
+                                        partition_spec=P(None, "x", "y"),
+                                        shard_shape=(1, disk_v.n_can, disk_v.n_can),
+                                        dtype=disk_v.dtype,
+                                        host_avail_bytes=_v_pf_avail,
+                                        min_face_bytes=_pf_min_bytes,
+                                        allow_contig=(_force_posix_io is not False),
+                                    )
+                                )
+                                _use_posix_w0 = bool(_use_posix_w0 and _v_pf.is_contig)
+                            _w0_writer = _static_stack.enter_context(
+                                DirectW0SlabWriter(
+                                    direct_w0.path,
+                                    src_shape=tuple(int(s) for s in chi0_host.shape),
+                                    dtype=np.complex128,
+                                    n_rmu_logical=int(meta.n_rmu),
+                                    mesh=mesh_xy,
+                                    mu_basis=direct_w0.basis,
+                                    name="W0_qmunu",
+                                    slab_io=_w0_sio,
+                                    overlap_dyson=bool(
+                                        direct_w0.overlap_dyson
+                                        and (_use_posix_w0 or disk_v is None)
+                                    ),
+                                    use_posix_pwrite=_use_posix_w0,
+                                )
+                            )
+                            if disk_v is not None and not _same_file:
                                 _v_sio = _static_stack.enter_context(
-                                    SlabIO(disk_v.path, mode="r", mesh=mesh_xy))
+                                    SlabIO(disk_v.path, mode="r", mesh=mesh_xy)
+                                )
+                                _v_pf = _static_stack.enter_context(
+                                    _v_sio.open_prefetch(
+                                        "V_qmunu",
+                                        partition_spec=P(None, "x", "y"),
+                                        shard_shape=(1, disk_v.n_can, disk_v.n_can),
+                                        dtype=disk_v.dtype,
+                                        host_avail_bytes=_v_pf_avail,
+                                        min_face_bytes=_pf_min_bytes,
+                                        allow_contig=(_force_posix_io is not False),
+                                    )
+                                )
+                        elif disk_v is not None:
+                            _v_sio = _static_stack.enter_context(
+                                SlabIO(disk_v.path, mode="r", mesh=mesh_xy)
+                            )
+                            _v_pf = _static_stack.enter_context(
+                                _v_sio.open_prefetch(
+                                    "V_qmunu",
+                                    partition_spec=P(None, "x", "y"),
+                                    shard_shape=(1, disk_v.n_can, disk_v.n_can),
+                                    dtype=disk_v.dtype,
+                                    host_avail_bytes=_v_pf_avail,
+                                    min_face_bytes=_pf_min_bytes,
+                                    allow_contig=(_force_posix_io is not False),
+                                )
+                            )
 
                         if _v_pf is not None and nq_solve > 0:
-                            _v_pf.prefetch(int(static_disk_rows[0]))
+                            _v_toks[0] = _v_pf.submit(
+                                (int(static_disk_rows[0]), 0, 0),
+                                (1, disk_v.n_can, disk_v.n_can),
+                                valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
+                            )
 
-                        def _read_static_v_q(q: int, _pf=_v_pf, _sio=_v_sio):
+                        def _read_static_v_q(q: int, _pf=_v_pf, _toks=_v_toks):
                             q_i = int(q)
                             row_idx = int(static_disk_rows[q_i])
-                            if _pf is not None:
-                                v_sl = _pf.take_to_device(row_idx)
-                                if q_i + 1 < nq_solve:
-                                    _pf.prefetch(int(static_disk_rows[q_i + 1]))
-                                if disk_v.basis is not None:
-                                    v_pk = disk_v.basis.pack_operator(
-                                        v_sl, spec=P(None, "x", "y"), consume=True)
-                                    if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
-                                        v_sl.delete()
-                                    v_sl = v_pk
-                                return v_sl
-                            return _read_v_row_packed(_sio, disk_v, row_idx, mesh_xy=mesh_xy)
+                            tok = _toks.pop(q_i, None)
+                            if tok is None:
+                                tok = _pf.submit(
+                                    (row_idx, 0, 0),
+                                    (1, disk_v.n_can, disk_v.n_can),
+                                    valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
+                                )
+                            v_sl = _pf.get(tok)
+                            if q_i + 1 < nq_solve:
+                                _toks[q_i + 1] = _pf.submit(
+                                    (int(static_disk_rows[q_i + 1]), 0, 0),
+                                    (1, disk_v.n_can, disk_v.n_can),
+                                    valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
+                                )
+                            if disk_v.basis is not None:
+                                v_pk = disk_v.basis.pack_operator(
+                                    v_sl, spec=P(None, "x", "y"), consume=True)
+                                if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+                                    v_sl.delete()
+                                v_sl = v_pk
+                            return v_sl
 
                         _v_slice_fn = _read_static_v_q if disk_v is not None else None
                         _sh_s = tuple(int(s) for s in chi0_host.shape)
@@ -2884,13 +2905,19 @@ def compute_screening_host_staged(
     gamma_rows: dict = {}
     folded_head_terms: dict = {}
 
+    from file_io.commit_state import agreed_path_exists
+
+    _tensors_exist_live = (
+        agreed_path_exists(tensors_filename, mesh=mesh_xy)
+        if tensors_filename is not None else False
+    )
     direct_w0_state: dict = {}
     if static_req is not None:
         _want_direct_w0 = (
             host_plan.disk_backed_w0
             and probe_req is not None
             and tensors_filename is not None
-            and os.path.exists(tensors_filename)
+            and _tensors_exist_live
         )
         W0_op_host, W0_gamma = _compute_static_w_host_staged(
             wfns, V_op_host, quad,
@@ -2954,7 +2981,7 @@ def compute_screening_host_staged(
         W_by_role["_w0_direct_streamed"] = True
     elif (host_plan.disk_backed_w0
             and tensors_filename is not None
-            and os.path.exists(tensors_filename)
+            and _tensors_exist_live
             and static_req is not None):
         from .gw_output import _stream_write_w0_slab, restart_tensor_writes_enabled
         from .restart_q_storage import resolve_restart_q_storage_for_run
@@ -3236,10 +3263,10 @@ def compute_screening_host_staged(
             hist16_acc_box: list = [None]
             hist16_loc_host: np.ndarray | None = None
             do_sanity_probe = sanity.sanity_enabled()
-            disk_w0_io_box: list = [None]
-            disk_v_io_box: list = [None]
             disk_w0_pf_box: list = [None]
             disk_v_pf_box: list = [None]
+            disk_w0_toks: dict[int, object] = {}
+            disk_v_toks: dict[int, object] = {}
             probe_writer_box: list = [None]
             _w0_need_unfold = (not on_wedge_fit) and (not W0_op_host.is_whole_zone())
 
@@ -3255,49 +3282,51 @@ def compute_screening_host_staged(
             def _read_probe_v_q(q: int):
                 q_i = int(q)
                 v_pf = disk_v_pf_box[0]
-                if v_pf is not None:
-                    row_idx = _probe_v_disk_row(q_i)
-                    v_sl = v_pf.take_to_device(row_idx)
-                    if q_i + 1 < nq_probe:
-                        v_pf.prefetch(_probe_v_disk_row(q_i + 1))
-                    if disk_v.basis is not None:
-                        v_pk = disk_v.basis.pack_operator(
-                            v_sl, spec=P(None, "x", "y"), consume=True)
-                        if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
-                            v_sl.delete()
-                        v_sl = v_pk
-                    if probe_v_disk_rows is None:
-                        parent_idx = int(V_op_host.irr_idx[q_i])
-                        v_sl = _unfold_1q_packed_row(
-                            V_op_host, v_sl, q_i, parent_idx, mesh_xy=mesh_xy)
-                    return v_sl
-                sio = disk_v_io_box[0]
-                if probe_v_disk_rows is not None:
-                    return _read_v_row_packed(
-                        sio, disk_v, int(probe_v_disk_rows[q_i]), mesh_xy=mesh_xy)
-                parent_idx = int(V_op_host.irr_idx[q_i])
-                v_par = _read_v_row_packed(
-                    sio, disk_v, int(disk_v.parent_disk_rows[parent_idx]), mesh_xy=mesh_xy)
-                return _unfold_1q_packed_row(V_op_host, v_par, q_i, parent_idx, mesh_xy=mesh_xy)
+                row_idx = _probe_v_disk_row(q_i)
+                tok = disk_v_toks.pop(q_i, None)
+                if tok is None:
+                    tok = v_pf.submit(
+                        (row_idx, 0, 0),
+                        (1, disk_v.n_can, disk_v.n_can),
+                        valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
+                    )
+                v_sl = v_pf.get(tok)
+                if q_i + 1 < nq_probe:
+                    disk_v_toks[q_i + 1] = v_pf.submit(
+                        (_probe_v_disk_row(q_i + 1), 0, 0),
+                        (1, disk_v.n_can, disk_v.n_can),
+                        valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
+                    )
+                if disk_v.basis is not None:
+                    v_pk = disk_v.basis.pack_operator(
+                        v_sl, spec=P(None, "x", "y"), consume=True)
+                    if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+                        v_sl.delete()
+                    v_sl = v_pk
+                if probe_v_disk_rows is None:
+                    parent_idx = int(V_op_host.irr_idx[q_i])
+                    v_sl = _unfold_1q_packed_row(
+                        V_op_host, v_sl, q_i, parent_idx, mesh_xy=mesh_xy)
+                return v_sl
 
             def _read_w0_q(q: int):
                 if disk_w0_active:
                     q_i = int(q)
                     row_idx = _probe_w0_disk_row(q_i)
                     w0_pf = disk_w0_pf_box[0]
-                    if w0_pf is not None:
-                        w0_sl = w0_pf.take_to_device(row_idx)
-                        if q_i + 1 < nq_probe:
-                            w0_pf.prefetch(_probe_w0_disk_row(q_i + 1))
-                    else:
-                        from file_io.restart_bundle import read_1q_face_sharded
-                        sio = disk_w0_io_box[0]
-                        w0_sl = read_1q_face_sharded(
-                            sio, "W0_qmunu", row_idx,
-                            mu_logical=int(meta.n_rmu),
-                            mu_pad=disk_w0_n_can,
-                            mesh_xy=mesh_xy,
-                            dtype=np.complex128,
+                    tok = disk_w0_toks.pop(q_i, None)
+                    if tok is None:
+                        tok = w0_pf.submit(
+                            (row_idx, 0, 0),
+                            (1, disk_w0_n_can, disk_w0_n_can),
+                            valid_shape=(1, int(meta.n_rmu), int(meta.n_rmu)),
+                        )
+                    w0_sl = w0_pf.get(tok)
+                    if q_i + 1 < nq_probe:
+                        disk_w0_toks[q_i + 1] = w0_pf.submit(
+                            (_probe_w0_disk_row(q_i + 1), 0, 0),
+                            (1, disk_w0_n_can, disk_w0_n_can),
+                            valid_shape=(1, int(meta.n_rmu), int(meta.n_rmu)),
                         )
                     if disk_w0_basis is not None:
                         w0_pk = disk_w0_basis.pack_operator(
@@ -3477,63 +3506,68 @@ def compute_screening_host_staged(
                             _probe_host_avail = float(host_bytes_per_process(0.9))
                         except Exception:
                             _probe_host_avail = None
+                    from file_io.slab_io import SlabIO
+
+                    _probe_w0_sio = None
                     if disk_w0_active:
-                        from file_io.restart_bundle import AsyncContiguousH5RowPrefetcher
-                        _w0_pf = (
-                            None if _force_posix_io is False else
-                            AsyncContiguousH5RowPrefetcher.try_open(
-                                disk_w0_path,
+                        _probe_w0_sio = _w0_stack.enter_context(
+                            SlabIO(disk_w0_path, mode="r", mesh=mesh_xy)
+                        )
+                        _w0_pf = _w0_stack.enter_context(
+                            _probe_w0_sio.open_prefetch(
                                 "W0_qmunu",
-                                mu_logical=int(meta.n_rmu),
-                                mu_pad=disk_w0_n_can,
-                                mesh_xy=mesh_xy,
+                                partition_spec=P(None, "x", "y"),
+                                shard_shape=(1, disk_w0_n_can, disk_w0_n_can),
                                 dtype=np.complex128,
                                 host_avail_bytes=_probe_host_avail,
                                 min_face_bytes=_probe_pf_min,
+                                allow_contig=(_force_posix_io is not False),
                             )
                         )
-                        if _w0_pf is not None:
-                            disk_w0_pf_box[0] = _w0_stack.enter_context(_w0_pf)
-                            if nq_probe > 0:
-                                disk_w0_pf_box[0].prefetch(_probe_w0_disk_row(0))
+                        disk_w0_pf_box[0] = _w0_pf
+                        if nq_probe > 0:
+                            disk_w0_toks[0] = _w0_pf.submit(
+                                (_probe_w0_disk_row(0), 0, 0),
+                                (1, disk_w0_n_can, disk_w0_n_can),
+                                valid_shape=(1, int(meta.n_rmu), int(meta.n_rmu)),
+                            )
+                        if _w0_pf.is_contig:
                             log.info(
-                                "  [screening disk_backed_w0] async 1-q POSIX pread lookahead "
+                                "  [screening disk_backed_w0] async 1-q SlabIO contig prefetch "
                                 f"active for W0_qmunu during {model_label} probe Dyson"
                             )
-                        else:
-                            from file_io.slab_io import SlabIO
-                            disk_w0_io_box[0] = _w0_stack.enter_context(
-                                SlabIO(disk_w0_path, mode="r", mesh=mesh_xy))
                     if disk_v is not None:
-                        from file_io.restart_bundle import AsyncContiguousH5RowPrefetcher
                         _v_pf_avail_p = _probe_host_avail
-                        if _v_pf_avail_p is not None and disk_w0_pf_box[0] is not None:
+                        if (_v_pf_avail_p is not None
+                                and disk_w0_pf_box[0] is not None
+                                and disk_w0_pf_box[0].is_contig):
                             _v_pf_avail_p = max(0.0, _v_pf_avail_p - _m_live)
-                        _v_pf_p = (
-                            None if _force_posix_io is False else
-                            AsyncContiguousH5RowPrefetcher.try_open(
-                                disk_v.path,
+                        if (_probe_w0_sio is not None
+                                and disk_w0_path is not None
+                                and os.path.abspath(disk_v.path) == os.path.abspath(disk_w0_path)):
+                            _probe_v_sio = _probe_w0_sio
+                        else:
+                            _probe_v_sio = _w0_stack.enter_context(
+                                SlabIO(disk_v.path, mode="r", mesh=mesh_xy)
+                            )
+                        _v_pf_p = _w0_stack.enter_context(
+                            _probe_v_sio.open_prefetch(
                                 "V_qmunu",
-                                mu_logical=disk_v.mu_logical,
-                                mu_pad=disk_v.n_can,
-                                mesh_xy=mesh_xy,
+                                partition_spec=P(None, "x", "y"),
+                                shard_shape=(1, disk_v.n_can, disk_v.n_can),
                                 dtype=disk_v.dtype,
                                 host_avail_bytes=_v_pf_avail_p,
                                 min_face_bytes=_probe_pf_min,
+                                allow_contig=(_force_posix_io is not False),
                             )
                         )
-                        if _v_pf_p is not None:
-                            disk_v_pf_box[0] = _w0_stack.enter_context(_v_pf_p)
-                            if nq_probe > 0:
-                                disk_v_pf_box[0].prefetch(_probe_v_disk_row(0))
-                        elif (disk_w0_io_box[0] is not None
-                                and disk_w0_path is not None
-                                and os.path.abspath(disk_v.path) == os.path.abspath(disk_w0_path)):
-                            disk_v_io_box[0] = disk_w0_io_box[0]
-                        else:
-                            from file_io.slab_io import SlabIO
-                            disk_v_io_box[0] = _w0_stack.enter_context(
-                                SlabIO(disk_v.path, mode="r", mesh=mesh_xy))
+                        disk_v_pf_box[0] = _v_pf_p
+                        if nq_probe > 0:
+                            disk_v_toks[0] = _v_pf_p.submit(
+                                (_probe_v_disk_row(0), 0, 0),
+                                (1, disk_v.n_can, disk_v.n_can),
+                                valid_shape=(1, disk_v.mu_logical, disk_v.mu_logical),
+                            )
                     _probe_writer = (
                         None if use_disk_poles else
                         _w0_stack.enter_context(collectives.AsyncQHostWriter())
@@ -3605,8 +3639,6 @@ def compute_screening_host_staged(
                                 async_writer=_probe_writer,
                                 progress_title=probe_progress_title)
                     probe_writer_box[0] = None
-                    disk_v_io_box[0] = None
-                    disk_w0_io_box[0] = None
                     disk_v_pf_box[0] = None
                     disk_w0_pf_box[0] = None
                 if disk_pole_store is not None:

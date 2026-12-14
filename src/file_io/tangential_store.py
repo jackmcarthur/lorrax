@@ -619,7 +619,11 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
     if previous is None:
         _INFLIGHT_DIGEST_BATCHES.pop(str(Path(path).resolve()), None)
         header["direct_extent"] = extent
-        with SlabIO(path, mode="w", mesh=mesh) as io:
+        expected_bytes = (
+            int(header["n_q_irr"]) * int(header["n_mu_logical"]) * int(components)
+            * max(1, int(extent or 1)) * 16
+        )
+        with SlabIO(path, mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
             _write_metadata(io, header)
             _write_header(io, header)
             if extent:
@@ -2454,7 +2458,8 @@ def write_bank_constant(payload, dest, *, header, mesh_xy):
     value = payload.read_slab("constant", shape=(nq, d, d), valid_shape=(nq, d, d),
                               offset=(0, 0, 0), dtype=np.complex128,
                               partition_spec=P(None, "x", "y"))
-    with SlabIO(str(dest), mode="w", mesh=mesh_xy) as io:
+    expected_bytes = int(nq) * int(d) * int(d) * 16
+    with SlabIO(str(dest), mode="w", mesh=mesh_xy, expected_bytes=expected_bytes) as io:
         io.write_slab("constant", value, offset=(0, 0, 0), global_shape=(nq, d, d))
         io.write_attr("constant_json", np.bytes_(_json(dict(record, commit=commit))))
     return dict(path=str(Path(dest).resolve()), identity=header["identity"], field="constant",
@@ -2584,8 +2589,10 @@ def initialize_tangential_bank(path, *, meta, tables, recipe, identity,
         Header for the unfinalized scratch file. Wc is in Ry, dWc/ds in
         Ry**-1, M1 in Ry**3 and M3 in Ry**5, with s=z_Ry**2.
     """
+    from file_io.commit_state import agreed_path_exists
+
     if (path.header_json is not None if isinstance(path, ResidentBankPayload)
-            else Path(path).exists()):
+            else agreed_path_exists(path, mesh=mesh_xy)):
         _refuse("scratch bank already exists; validate it before resuming")
     plan = _bank_plan(recipe)
     header = _metadata(meta, tables, recipe, identity, photon=photon_layout is not None)
@@ -3670,9 +3677,11 @@ def export_tangential_outputs(handle, *, meta, config, mesh_xy, source_wfn,
     # ``pending`` is what still has to be WRITTEN; ``targets`` stays whole,
     # because it is also this map's keep-set for retention below and a
     # retained export must not be released as if it belonged to an earlier map.
+    from file_io.commit_state import agreed_path_exists
+
     pending = dict(targets)
     for kind, path in targets.items():
-        if not path.exists():
+        if not agreed_path_exists(path, mesh=mesh_xy):
             continue
         if not _export_is_current(path, identity=handle["identity"],
                                   digest=handle["digest"]):
@@ -3685,7 +3694,7 @@ def export_tangential_outputs(handle, *, meta, config, mesh_xy, source_wfn,
                  "model; retained, not rewritten")
     bank_source = source.parent / "bank.h5"
     if "w" in pending:
-        if not bank_source.is_file():
+        if not agreed_path_exists(bank_source, is_file=True, mesh=mesh_xy):
             _refuse(f"write_w needs the current-map bank {bank_source}; "
                     "a model-only restart cannot supply frequency samples")
         bank_header = validate_tangential_bank(bank_source,

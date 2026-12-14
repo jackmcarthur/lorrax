@@ -262,6 +262,75 @@ def rank0_read_payload(path, *, stage, read, mesh=None):
     return _decode_payload(encoded)
 
 
+def agreed_path_exists(
+    path,
+    *,
+    is_file: bool = False,
+    lexists: bool = False,
+    mesh=None,
+) -> bool:
+    """Collectively agree on whether ``path`` exists on rank 0.
+
+    Prevents rank-divergent parallel-FS negative-dentry caches from splitting
+    ranks across collective boundaries (``SlabIO``, ``barrier``, ``shard_map``).
+    """
+    import os
+
+    if not path:
+        return False
+    target = os.fspath(path)
+
+    def _check() -> bool:
+        if lexists:
+            return bool(os.path.lexists(target))
+        if is_file:
+            return bool(os.path.isfile(target))
+        return bool(os.path.exists(target))
+
+    return bool(rank0_read_payload(
+        target, stage="fs.agreed_path_exists", read=_check, mesh=mesh,
+    ))
+
+
+def agreed_path_size(path, *, mesh=None) -> int:
+    """Collectively agree on ``os.path.getsize(path)`` on rank 0 (``-1`` if absent)."""
+    import os
+
+    if not path:
+        return -1
+    target = os.fspath(path)
+
+    def _size() -> int:
+        try:
+            return int(os.path.getsize(target))
+        except OSError:
+            return -1
+
+    return int(rank0_read_payload(
+        target, stage="fs.agreed_path_size", read=_size, mesh=mesh,
+    ))
+
+
+#: Default bytes per round-robin SHA256 chunk in :func:`file_chunk_digests`.
+DIGEST_CHUNK_BYTES = 256 << 20
+
+
+def file_chunk_digests(
+    path,
+    size: int,
+    rank: int,
+    world: int,
+    *,
+    chunk_bytes: int = DIGEST_CHUNK_BYTES,
+):
+    """Return this process's rows of the per-chunk SHA256 table via ``_slab_io_contig``."""
+    from ._slab_io_contig import file_chunk_sha256_rows
+
+    return file_chunk_sha256_rows(
+        str(path), int(size), int(rank), int(world), int(chunk_bytes),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Lustre striping policy — ONE zero-JAX owner for SlabIO + serial creators
 # ---------------------------------------------------------------------------

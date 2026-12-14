@@ -206,7 +206,8 @@ def write_kin_ion(path, H_irr, *, mesh, nb, star, kpoints, attrs) -> None:
 	from .slab_io import SlabIO
 	irr_idx_k, sym_idx_k, n_sym_spatial = star
 	n_rows = int(H_irr.shape[0])
-	with SlabIO(str(path), mode="w", mesh=mesh) as io:
+	expected_bytes = n_rows * int(nb) * int(nb) * 16
+	with SlabIO(str(path), mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
 		io.write_attr(IRR_IDX_DATASET, np.asarray(irr_idx_k, dtype=np.int32))
 		io.write_attr(SYM_IDX_DATASET, np.asarray(sym_idx_k, dtype=np.int32))
 		queue_star_kpoints(io, kpoints, n_rows=n_rows,

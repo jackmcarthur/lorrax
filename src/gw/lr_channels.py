@@ -542,7 +542,8 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
             bare = read_bare_lr_channels(cand_restart, mesh=mesh_xy)
             if bare is not None:
                 deposit_bare_lr_channels(bare)
-    has_zeta_file = os.path.isfile(zeta_path)
+    from file_io.commit_state import agreed_path_exists
+    has_zeta_file = agreed_path_exists(zeta_path, is_file=True, mesh=mesh_xy)
     if bare is None and not has_zeta_file:
         if bool(getattr(config, "write_restart_tensors", True)):
             from common.log import message as _log_msg
@@ -565,6 +566,18 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
             sym=sym, centroid_indices=centroid_indices, kgrid=tuple(meta.kgrid),
             lattice=meta.mu_basis.lattice, context="W long-range channels")
         if reduced:
+            if bool(getattr(config, "write_restart_tensors", True)):
+                from common.log import message as _log_msg
+                log.warning(
+                    f"W0_lr long-range channels skipped (sys_dim={sys_dim}): "
+                    "screening solve ran without a q-wedge bundle while IBZ q-reduction is active",
+                    extra=_log_msg(
+                        "w0_lr_skipped_reduced_without_wedge",
+                        found=("wedge", "None while IBZ q-reduction is active"),
+                        needs="explicit q-wedge bundle from screening to pair W0_lr rows with stored W0_qmunu",
+                        fix="run static screening with wedge capture enabled or reconstruct W0_lr via gw.downfold_run.reconstruct_w0_lr_sidecar",
+                    ),
+                )
             return None
         q_frac = np.asarray(q_frac, dtype=np.float64)
     mc_avg = bool(getattr(config.head, "mc_average_vcoul_body", False))

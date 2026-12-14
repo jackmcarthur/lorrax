@@ -1911,7 +1911,11 @@ def write_sigma_omega_h5(
 			write=_write_compact, validate_file=_validate_compact)
 		return abs_path
 
-	with SlabIO(abs_path, mode="w", mesh=mesh) as io:
+	expected_bytes = sum(
+		int(np.prod(shape)) * int(np.dtype(dtype).itemsize)
+		for _, shape, dtype, _, _, _ in ds_manifest
+	)
+	with SlabIO(abs_path, mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
 		if _run_ids:
 			io.stamp_dataset_attrs("/", _run_ids)
 		for name, data in meta_datasets:

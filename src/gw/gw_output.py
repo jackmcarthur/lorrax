@@ -557,8 +557,7 @@ class DirectW0SlabWriter:
         self._external_io = slab_io
         self._owns_io = slab_io is None
         self._overlap_dyson = bool(overlap_dyson)
-        self._use_posix_pwrite = bool(use_posix_pwrite and slab_io is None)
-        self._posix_writer = None
+        self._use_posix_pwrite = bool(use_posix_pwrite)
         self._io = None
         self._t0: float = 0.0
         self._pending_slab = None
@@ -566,6 +565,11 @@ class DirectW0SlabWriter:
         self._has_pending_write: bool = False
         self._written_count: int = 0
         self._logged: bool = False
+
+    @property
+    def d2h_done_on_submit(self) -> bool:
+        """True when ``SlabIO`` async contiguous write completes D2H before returning."""
+        return bool(self._io is not None and self._io.d2h_done_on_submit)
 
     @property
     def canonical_mu(self) -> int:
@@ -594,22 +598,17 @@ class DirectW0SlabWriter:
             if self._name == "W0_qmunu"
             else self._shape_attrs
         )
-        if self._use_posix_pwrite:
-            from file_io.restart_bundle import ContiguousH5RowAsyncWriter
-
-            pw = ContiguousH5RowAsyncWriter(
+        if self._external_io is None and self._use_posix_pwrite:
+            io = SlabIO.open_contig_writer(
                 self._filename,
-                self._name,
-                nq=self._nq,
-                mu_logical=self._n_rmu_logical,
-                mu_pad=int(self._padded_shape[1]),
-                dtype=self._dtype,
-                mesh_xy=self._mesh,
-                attrs=create_attrs,
+                {self._name: (self._shape, self._dtype)},
+                mesh=self._mesh,
+                mode="a",
+                attrs_by_name={self._name: create_attrs},
+                commit_on_close=True,
             )
-            self._posix_writer = pw.__enter__()
+            self._io = io
             return self
-
         io = (
             SlabIO(self._filename, mode="a", mesh=self._mesh)
             if self._external_io is None
@@ -622,7 +621,10 @@ class DirectW0SlabWriter:
                 shape=self._shape,
                 dtype=self._dtype,
                 attrs=create_attrs,
+                early_alloc=self._use_posix_pwrite,
             )
+            if self._use_posix_pwrite:
+                io.prepare_contig_write((self._name,))
         except BaseException:
             self._io = None
             if self._owns_io:
@@ -634,11 +636,11 @@ class DirectW0SlabWriter:
         import jax
         from common import timing
 
-        if self._posix_writer is not None:
+        if self._io is not None and self._io.d2h_done_on_submit:
             if self._has_pending_write:
                 self._has_pending_write = False
                 with timing.section("persist_w0.write_slab_sync"):
-                    self._posix_writer.flush()
+                    self._io.flush_contig()
             return
 
         slab = self._pending_slab
@@ -668,13 +670,17 @@ class DirectW0SlabWriter:
         overlap: bool = True,
         flush_prior: bool = True,
     ) -> None:
-        """Stream device slice ``arr`` at leading offset ``q0`` directly into ``SlabIO`` or POSIX pwrite."""
+        """Stream device slice ``arr`` at leading offset ``q0`` directly into ``SlabIO``."""
         import jax
         from common import timing
         from runtime.padding import authenticate_axis
 
         del spill  # W0_host is intentionally untouched (0 B host spill).
-        if self._posix_writer is not None:
+        if self._io is None:
+            raise RuntimeError(
+                f"DirectW0SlabWriter({self._name!r}): submit called outside context manager"
+            )
+        if self._io.d2h_done_on_submit:
             if flush_prior or self._has_pending_write:
                 self._drain_pending_slab()
             q_i = int(q0)
@@ -697,11 +703,17 @@ class DirectW0SlabWriter:
                         )
                     if w != 1:
                         raise ValueError(
-                            f"DirectW0SlabWriter({self._name!r}): POSIX writer requires 1-q slices, got {w}"
+                            f"DirectW0SlabWriter({self._name!r}): async contig writer requires 1-q slices, got {w}"
                         )
                     eff_overlap = bool(overlap and self._overlap_dyson)
-                    self._posix_writer.submit(
-                        q_i, slab, delete=owns_slab, overlap=eff_overlap,
+                    self._io.write_slab(
+                        self._name,
+                        slab,
+                        offset=(q_i, 0, 0),
+                        valid_shape=(1, self._n_rmu_logical, self._n_rmu_logical),
+                        async_contig=True,
+                        overlap=eff_overlap,
+                        delete=owns_slab,
                     )
                     self._written_count += w
                     self._has_pending_write = eff_overlap
@@ -712,11 +724,6 @@ class DirectW0SlabWriter:
                     arr.delete()
                 raise
             return
-
-        if self._io is None:
-            raise RuntimeError(
-                f"DirectW0SlabWriter({self._name!r}): submit called outside context manager"
-            )
         # Always finish and free the previous slab BEFORE unpacking/submitting the
         # next one so at most one slab is live in flight and unpack_operator never
         # coexists with a prior pending slab on GPU.
@@ -800,20 +807,6 @@ class DirectW0SlabWriter:
     def __exit__(self, exc_type, exc, tb) -> bool:
         import time
         from file_io.tagged_arrays import _log_restart_write
-
-        if self._posix_writer is not None:
-            pw = self._posix_writer
-            self._posix_writer = None
-            self._has_pending_write = False
-            try:
-                pw.__exit__(exc_type, exc, tb)
-            finally:
-                if exc_type is None and self._written_count >= self._nq and not self._logged:
-                    self._logged = True
-                    _log_restart_write(
-                        self._name, self._shape, self._dtype, time.time() - self._t0
-                    )
-            return False
 
         try:
             self._drain_pending_slab()
@@ -1291,7 +1284,7 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
     datasets were written; ``False`` under the same write policy that skips
     ``W0_qmunu`` (``write_restart_tensors = false``, or no file).
     """
-    from file_io.commit_state import open_h5_settled, set_commit_state
+    from file_io.commit_state import agreed_path_exists, open_h5_settled, set_commit_state
     from common import timing as _tmg
     from common.collectives import rank0_transaction
     from file_io.restart_bundle import LADDER_S_CART, LADDER_W0, LADDER_WHEAD
@@ -1302,7 +1295,7 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
 
     if not config.do_screened or not restart_tensor_writes_enabled(config, tensors_filename):
         return False
-    if not os.path.exists(tensors_filename):
+    if not agreed_path_exists(tensors_filename, mesh=mesh_xy):
         return False
     head = head_resolver.at(0.0 + 0.0j)       # resolved before any dataset is touched
     W_op = interaction_operator(W_q)
@@ -1478,11 +1471,13 @@ def persist_w0_and_head(
     would let the BSE rebuild a DFT tensor from ``dipole.h5`` beside a QSGW
     head scalar.
     """
+    from file_io.commit_state import agreed_path_exists
+
     if not config.do_screened:
         return False
     if not restart_tensor_writes_enabled(config, tensors_filename):
         return False
-    if not os.path.exists(tensors_filename):
+    if not agreed_path_exists(tensors_filename, mesh=mesh_xy):
         return False
     import time as _time
     _t_persist_w0 = _time.perf_counter()

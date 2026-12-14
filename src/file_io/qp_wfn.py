@@ -459,7 +459,8 @@ def _write_qp_rotations_h5_collective(
             "nk_full": int(np.asarray(irr_idx_k).size),
         }
 
-    with SlabIO(filepath, mode="w", mesh=mesh) as io:
+    expected_bytes = int(np.prod(u_shape)) * 16
+    with SlabIO(filepath, mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
         io.create_dataset(
             "U_mnk", shape=u_shape, dtype=np.complex128,
             attrs=ibz_attrs if ibz_attrs is not None else None)
@@ -1114,7 +1115,9 @@ def _write_source_header(output_path, wfn, *, nbands, energies_ry,
         nbands=int(nbands), ngk=ngk, occupations=occupations, nosym=False,
         shift=tuple(float(x) for x in wfn.shift))
     tables["mf_header/kpoints/el"][0] = energies_ry
-    with SlabIO(output_path, mode="w", mesh=mesh) as io:
+    nspinor = int(getattr(wfn, "nspinor", 1))
+    expected_bytes = int(nbands) * nspinor * int(np.sum(ngk)) * 16
+    with SlabIO(output_path, mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
         for name, value in tables.items():
             io.write_attr(name, value)
         io.write_attr("wfns/gvecs", gvecs)

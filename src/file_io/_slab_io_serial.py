@@ -68,7 +68,8 @@ class _SerialBackend(_DatasetGeometry):
         """Synchronous host writes retain no device input or native device work."""
         return 0
 
-    def __init__(self, path: str, mesh: Mesh, *, mode: str) -> None:
+    def __init__(self, path: str, mesh: Mesh, *, mode: str,
+                 skip_commit_check: bool = False) -> None:
         if int(process_count()) > 1:
             raise RuntimeError(
                 "SlabIO serial tier refusal\n"
@@ -152,7 +153,7 @@ class _SerialBackend(_DatasetGeometry):
                                    mode=mode):
                 self._h5 = open_h5_settled(self.path, mode)
                 from .commit_state import assert_committed, set_commit_state
-                if mode in ('a', 'r'):
+                if mode in ('a', 'r') and not skip_commit_check:
                     assert_committed(self._h5, path=self.path)
                 if mode != 'r':
                     set_commit_state(self._h5, False)
@@ -194,13 +195,33 @@ class _SerialBackend(_DatasetGeometry):
         shape: Sequence[int],
         dtype,
         attrs: dict | None = None,
+        early_alloc: bool = False,
     ) -> None:
         """Pre-create at logical shape; reuse on exact match, refuse on clash."""
         want_shape = tuple(int(s) for s in shape)
         want_dtype = np.dtype(dtype)
         with _journal.op_scope("create", self.path, stack=STACK_H5PY, ds=name,
                                cnt=want_shape, mode=self.mode):
-            if name in self._h5:
+            if early_alloc:
+                from ._slab_io_contig import create_early_alloc_dataset_on_h5
+                if name in self._h5:
+                    ds = self._h5[name]
+                    got_shape = tuple(int(s) for s in ds.shape)
+                    got_dtype = np.dtype(ds.dtype)
+                    if got_shape != want_shape or got_dtype != want_dtype:
+                        raise ValueError(
+                            f"SlabIO.create_dataset({name!r}) on "
+                            f"{os.path.basename(self.path)}: the dataset exists "
+                            f"as {got_shape}/{got_dtype.name} and you asked for "
+                            f"{want_shape}/{want_dtype.name}.  SlabIO neither "
+                            f"deletes-and-recreates (data loss) nor writes into "
+                            f"the previous geometry (wrong extent, no symptom); "
+                            f"pick one shape.")
+                create_early_alloc_dataset_on_h5(
+                    self._h5, name, shape=want_shape, dtype=want_dtype,
+                    reuse_matching=True,
+                )
+            elif name in self._h5:
                 ds = self._h5[name]
                 got_shape = tuple(int(s) for s in ds.shape)
                 got_dtype = np.dtype(ds.dtype)
@@ -417,7 +438,7 @@ class _SerialBackend(_DatasetGeometry):
 
         return jax.make_array_from_callback(out_shape, out_sharding, _block)
 
-    def close(self) -> None:
+    def close(self, *, publish_metadata: bool = True) -> None:
         """Close the h5py handle, release ownership claim, and publish deferred metadata."""
         if self._closed:
             return
@@ -440,4 +461,5 @@ class _SerialBackend(_DatasetGeometry):
         error = getattr(self, '_context_error', None) or getattr(self, '_write_error', None)
         if error is not None:
             raise error
-        _publish_metadata(self.path, attrs, ds_attrs)
+        if publish_metadata:
+            _publish_metadata(self.path, attrs, ds_attrs)

@@ -2170,17 +2170,15 @@ def _launcher_world_size() -> int:
 
 
 def _read_mem_available_mb() -> float | None:
-    """Return node ``MemAvailable`` in MiB from ``/proc/meminfo``, or ``None`` if unavailable."""
+    """Return node available host memory in MiB via ``common.gpu_utils``, or ``None``."""
     try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        return float(int(parts[1])) / 1024.0
-    except OSError:
+        from common.gpu_utils import get_host_memory_available_gb
+        avail_gb = get_host_memory_available_gb()
+        if avail_gb is None:
+            return None
+        return float(avail_gb) * 1024.0
+    except Exception:  # noqa: BLE001
         return None
-    return None
 
 
 def _estimate_local_ranks(mpi_size: int) -> int:

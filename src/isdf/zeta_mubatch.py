@@ -22,7 +22,6 @@ from __future__ import annotations
 import contextlib
 import math
 import os
-import sys
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -1132,8 +1131,8 @@ class RouteGHostPipeline:
         self, host_tiles: dict, *, p0: int, b0: int, width: int, slot: int,
         zero_small_spinors: bool, eff_end: int | None = None,
     ):
-        """Stage one ``(n_pc, width, ns, ngk_l)`` host chunk per local device asynchronously."""
-        from common.collectives import _advise_hugepage, put_local_device_shards
+        """Pack one ``(n_pc, width, ns, ngk_l)`` host chunk per local device (pure NumPy, ZERO JAX)."""
+        from common.collectives import _advise_hugepage
         ns_eff = self.ns
         n_pc = self.n_pc
         slot_idx = int(slot) & 1
@@ -1174,9 +1173,15 @@ class RouteGHostPipeline:
                     if avail < width:
                         buf[:, avail:, :, :] = 0.0
             local_shards.append((dev, buf))
+        return local_shards, int(width)
+
+    def _enqueue_device_chunk(self, packed):
+        """Main-thread H2D transfer of a worker-packed ``(local_shards, width)`` chunk."""
+        from common.collectives import put_local_device_shards
+        local_shards, width = packed
         t_h2d0 = time.perf_counter()
         out = put_local_device_shards(
-            (n_pc, int(width), ns_eff, self.ngk_g), self.psi_sharding, local_shards)
+            (self.n_pc, int(width), self.ns, self.ngk_g), self.psi_sharding, local_shards)
         self.h2d_enqueue_s += time.perf_counter() - t_h2d0
         self.h2d_bytes += sum(int(buf.nbytes) for _, buf in local_shards)
         self.h2d_chunks += 1
@@ -1342,8 +1347,11 @@ class RouteGHostPipeline:
                 hi_devs = [self._cached_i32(min(width, eff_end - b0)) for b0 in abs_b0s]
                 for k in range(len(abs_b0s)):
                     g_idx = lo_g + k
-                    cur_chunk = nxt_fut.result()
+                    packed_chunk = nxt_fut.result()
                     nxt_fut = None
+                    # Place worker-packed host buffers on device strictly on the main thread
+                    # (ZERO JAX / PJRT off-thread calls!).
+                    cur_chunk = self._enqueue_device_chunk(packed_chunk)
                     if both:
                         acc, tok = step_ex(
                             acc, cur_chunk, ph_cur, live, w_a, w_b,
@@ -2088,44 +2096,6 @@ def _single_pass_peak(tile, read_peak, step_peak, tail_peak, writer, zeta_io):
 
 _DEFAULT_ZSTORE_ASYNC_STAGE_BYTES = 256 << 20
 _MAX_ZSTORE_ASYNC_STAGE_BYTES = 512 << 20
-_ZSTORE_POSIX_IO_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB (16x Lustre 1 MiB stripe)
-
-
-def _zstore_is_native_byteorder(dtype: np.dtype) -> bool:
-    bo = np.dtype(dtype).byteorder
-    if bo in ("=", "|"):
-        return True
-    return bo == ("<" if sys.byteorder == "little" else ">")
-
-
-def _zstore_pread_exact(fd: int, dst_arr: np.ndarray, file_offset: int, nbytes: int) -> None:
-    """Read exactly ``nbytes`` from ``fd`` at ``file_offset`` into ``dst_arr`` (pure POSIX, zero-copy)."""
-    if nbytes <= 0:
-        return
-    mv = memoryview(dst_arr).cast("B")
-    if mv.nbytes < nbytes:
-        raise ValueError(f"_zstore_pread_exact: buffer too small ({mv.nbytes} < {nbytes})")
-    use_preadv = hasattr(os, "preadv")
-    pos = 0
-    while pos < nbytes:
-        want = min(_ZSTORE_POSIX_IO_CHUNK_BYTES, nbytes - pos)
-        if use_preadv:
-            got = os.preadv(fd, [mv[pos : pos + want]], file_offset + pos)
-            if got <= 0:
-                raise EOFError(
-                    f"Short POSIX preadv at offset {file_offset + pos} "
-                    f"(read {pos}/{nbytes} bytes)"
-                )
-            pos += got
-        else:
-            chunk = os.pread(fd, want, file_offset + pos)
-            if not chunk:
-                raise EOFError(
-                    f"Short POSIX pread at offset {file_offset + pos} "
-                    f"(read {pos}/{nbytes} bytes)"
-                )
-            mv[pos : pos + len(chunk)] = chunk
-            pos += len(chunk)
 
 
 def _probe_contiguous_zstore_dataset(
@@ -2135,75 +2105,25 @@ def _probe_contiguous_zstore_dataset(
     expected_dtype=np.complex128,
     mesh: Mesh | None = None,
 ) -> dict | None:
-    """Collectively probe whether ``ZStore`` dataset ``'Z'`` is raw contiguous native-endian.
+    """Thin public ``SlabIO.probe_contiguous`` adapter for ``ZStore`` dataset ``'Z'``."""
+    from file_io.slab_io import SlabIO
 
-    Performs ONE rank-0 ``open_h5_settled`` read and broadcasts metadata to all ranks.
-    Returns ``{'offset': int, 'shape': (n_Gt, Q, slots, g_tile), 'dtype': str}`` or
-    ``None`` when chunked, filtered, non-native endian, uncommitted, or short.
-    """
-    from file_io.commit_state import assert_committed, open_h5_settled, rank0_read_payload
-
-    path_s = os.fspath(path)
-    want_shape = tuple(int(s) for s in expected_shape)
-    want_dt = np.dtype(expected_dtype)
-
-    def _read():
-        if not os.path.exists(path_s):
-            return None
-        try:
-            with open_h5_settled(path_s, "r") as f:
-                assert_committed(f, path=path_s)
-                if "Z" not in f:
-                    return None
-                ds = f["Z"]
-                if ds.ndim != 4 or tuple(int(s) for s in ds.shape) != want_shape:
-                    return None
-                if (ds.chunks is not None
-                        or ds.compression is not None
-                        or bool(ds.fletcher32)
-                        or bool(ds.shuffle)
-                        or ds.scaleoffset is not None):
-                    return None
-                dt = np.dtype(ds.dtype)
-                if not _zstore_is_native_byteorder(dt) or dt != want_dt:
-                    return None
-                off = ds.id.get_offset()
-                if off is None or int(off) < 0:
-                    return None
-                need = int(off) + math.prod(want_shape) * int(dt.itemsize)
-                if int(os.stat(path_s).st_size) < need:
-                    return None
-                return {
-                    "offset": int(off),
-                    "shape": want_shape,
-                    "dtype": dt.str,
-                }
-        except Exception:
-            return None
-
-    return rank0_read_payload(
-        path_s, stage="zstore.posix_probe", read=_read, mesh=mesh,
+    return SlabIO.probe_contiguous(
+        path,
+        "Z",
+        expected_shape=tuple(int(s) for s in expected_shape),
+        expected_dtype=np.dtype(expected_dtype),
+        mesh=mesh,
+        require_committed=True,
     )
 
 
-def _slice_bounds(sl, extent: int) -> tuple[int, int]:
-    if isinstance(sl, slice):
-        start, stop, step = sl.indices(int(extent))
-        if step != 1:
-            raise ValueError(f"ZStore POSIX prefetcher requires contiguous slice step=1, got {sl!r}")
-        return int(start), int(stop)
-    idx = int(sl)
-    return idx, idx + 1
-
-
 class _ZStorePosixTilePrefetcher:
-    """Double-buffered pure-POSIX ``os.pread`` background tile prefetcher for ``ZStore``.
+    """Thin compatibility adapter delegating contiguous ``Z`` reads to ``SlabIO.open_contig_local``.
 
-    Zero MPI, zero HDF5, and zero JAX/NCCL calls execute on the single worker thread:
-    the worker fills the inactive host NumPy buffer slot for ``tile(t + 1)`` via
-    ``_zstore_pread_exact`` while the main thread transfers ``tile(t)`` through
-    ``common.collectives.restore_from_host`` (``<= 256-512 MiB`` strip-chunked H2D)
-    and runs GPU tile compute.
+    Production ``ZStore`` prefetching routes directly through :meth:`SlabIO.open_prefetch`;
+    this adapter exists solely to preserve unit-test contracts exercising per-rank offset plans
+    without any raw POSIX calls in ``zeta_mubatch.py``.
     """
 
     def __init__(
@@ -2225,492 +2145,77 @@ class _ZStorePosixTilePrefetcher:
         dev_plans: list[tuple[object, int, int, int, int, tuple[int, int, int, int]]],
         dtype=np.complex128,
     ) -> None:
+        del file_offset, P_, global_shape, sharding
         self._path = os.fspath(path)
-        self._file_offset = int(file_offset)
         self._n_Gt = int(n_Gt)
         self._Q = int(Q)
         self._Q_pad = int(Q_pad)
         self._slots = int(slots)
         self._g_tile = int(g_tile)
-        self._P = int(P_)
         self._mesh = mesh
         self._face_layout = bool(face_layout)
         self._single_q = bool(single_q)
-        self.mode_key = (self._face_layout, self._single_q)
-        self._global_shape = tuple(int(s) for s in global_shape)
-        self._sharding = sharding
         self._dev_plans = list(dev_plans)
         self._dtype = np.dtype(dtype)
-        self._itemsize = int(self._dtype.itemsize)
-        self._is_cpu = any(getattr(d, "platform", "cpu") == "cpu" for d in mesh.local_devices)
-        self._fd: int | None = None
-        self._executor: ThreadPoolExecutor | None = None
+        self._handle = None
         self._buf_slots: tuple[list[tuple[object, np.ndarray]], list[tuple[object, np.ndarray]]] | None = None
-        self._active_slot: int = 0
-        self._pending: tuple[tuple[int, int | None], int, object] | None = None
-        self._closed = False
-        self.tiles_prefetched: int = 0
-        self.tiles_served_from_prefetch: int = 0
-
-    @classmethod
-    def try_open(
-        cls,
-        store: "ZStore",
-        *,
-        single_q: bool,
-        host_avail_bytes: float | None = None,
-    ) -> "_ZStorePosixTilePrefetcher | None":
-        """Collectively probe dataset contiguity and host RAM headroom; return unopened prefetcher or ``None``."""
-        dt = np.dtype(np.complex128)
-        if not _zstore_is_native_byteorder(dt):
-            return None
-        face_layout = getattr(store, "_read_layout", "q") == "face"
-        single_q_b = bool(single_q)
-        slots = int(store.n_batch) * int(store.b)
-        if face_layout:
-            global_shape = (1, 1 if single_q_b else int(store.Q), slots, int(store.g_tile))
-            spec = P(None, None, _XY, None)
-        else:
-            global_shape = (1, int(store.P) if single_q_b else int(store.Q_pad), slots, int(store.g_tile))
-            spec = P(None, _XY, None, None)
-        sharding = NamedSharding(store.mesh, spec)
-        try:
-            idx_map = sharding.devices_indices_map(global_shape)
-        except Exception:
-            return None
-        dev_plans = []
-        tile_bytes_proc = 0
-        for dev in store.mesh.local_devices:
-            sl = idx_map[dev]
-            if len(sl) != 4:
-                return None
-            t_lo, t_hi = _slice_bounds(sl[0], global_shape[0])
-            q_lo, q_hi = _slice_bounds(sl[1], global_shape[1])
-            mu_lo, mu_hi = _slice_bounds(sl[2], global_shape[2])
-            g_lo, g_hi = _slice_bounds(sl[3], global_shape[3])
-            if (t_lo, t_hi) != (0, 1) or (g_lo, g_hi) != (0, int(store.g_tile)):
-                return None
-            loc_shape = (1, q_hi - q_lo, mu_hi - mu_lo, int(store.g_tile))
-            dev_plans.append((dev, q_lo, q_hi, mu_lo, mu_hi, loc_shape))
-            tile_bytes_proc += math.prod(loc_shape) * int(dt.itemsize)
-        if not dev_plans or tile_bytes_proc <= 0:
-            return None
-        if host_avail_bytes is None:
-            from common.gpu_utils import host_bytes_per_process
-            avail = float(host_bytes_per_process(0.9))
-        else:
-            avail = float(host_avail_bytes)
-        # Need room for 2 reusable host tile buffers plus comfortable headroom.
-        if avail < 2.5 * float(tile_bytes_proc):
-            return None
-        ds_shape = (int(store.n_Gt), int(store.Q), slots, int(store.g_tile))
-        info = _probe_contiguous_zstore_dataset(
-            store.path, ds_shape, expected_dtype=dt, mesh=store.mesh,
-        )
-        if info is None:
-            return None
-        return cls(
-            store.path,
-            file_offset=int(info["offset"]),
-            n_Gt=int(store.n_Gt),
-            Q=int(store.Q),
-            Q_pad=int(store.Q_pad),
-            slots=slots,
-            g_tile=int(store.g_tile),
-            P_=int(store.P),
-            mesh=store.mesh,
-            face_layout=face_layout,
-            single_q=single_q_b,
-            global_shape=global_shape,
-            sharding=sharding,
-            dev_plans=dev_plans,
-            dtype=dt,
-        )
 
     def __enter__(self) -> "_ZStorePosixTilePrefetcher":
-        self._fd = os.open(self._path, os.O_RDONLY)
-        try:
-            slot0 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
-                     for dev, _, _, _, _, sh in self._dev_plans]
-            slot1 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
-                     for dev, _, _, _, _, sh in self._dev_plans]
-            self._buf_slots = (slot0, slot1)
-            self._executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="zstore-pread",
-            )
-            self._closed = False
-        except BaseException:
-            self.close()
-            raise
+        from file_io.slab_io import SlabIO
+
+        self._handle = SlabIO.open_contig_local(
+            self._path,
+            {"Z": ((self._n_Gt, self._Q, self._slots, self._g_tile), self._dtype)},
+            mode="r",
+            mesh=self._mesh,
+            require_committed=False,
+        )
+        if self._handle is None:
+            raise RuntimeError(f"_ZStorePosixTilePrefetcher: {self._path} is not contiguous")
+        slot0 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
+                 for dev, _, _, _, _, sh in self._dev_plans]
+        slot1 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
+                 for dev, _, _, _, _, sh in self._dev_plans]
+        self._buf_slots = (slot0, slot1)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.close(suppress_error=(exc_type is not None))
+        self.close()
 
     def _read_into_slot(self, slot_idx: int, t: int, q_idx: int | None) -> None:
-        fd = self._fd
+        h = self._handle
         slots_pair = self._buf_slots
-        if fd is None or slots_pair is None:
+        if h is None or slots_pair is None:
             raise RuntimeError("_ZStorePosixTilePrefetcher is closed")
         bufs = slots_pair[slot_idx]
-        row_bytes = self._g_tile * self._itemsize
-        q_stride = self._slots * row_bytes
-        t_stride = self._Q * q_stride
-        t_base = self._file_offset + t * t_stride
-        if self._face_layout:
-            if self._single_q:
-                q_base = t_base + int(q_idx) * q_stride
-                for (_, _, _, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
-                    _zstore_pread_exact(
-                        fd, buf, q_base + mu_lo * row_bytes, (mu_hi - mu_lo) * row_bytes,
-                    )
-            else:
-                for (_, _, _, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
-                    if mu_lo == 0 and mu_hi == self._slots:
-                        _zstore_pread_exact(fd, buf, t_base, self._Q * q_stride)
-                    else:
-                        nbytes = (mu_hi - mu_lo) * row_bytes
-                        for qi in range(self._Q):
-                            _zstore_pread_exact(
-                                fd, buf[0, qi],
-                                t_base + qi * q_stride + mu_lo * row_bytes,
-                                nbytes,
-                            )
-        else:
-            if self._single_q:
-                q_base = t_base + int(q_idx) * q_stride
-                for (_, q_lo, _, _, _, _), (_, buf) in zip(self._dev_plans, bufs):
-                    if q_lo == 0:
-                        _zstore_pread_exact(fd, buf, q_base, q_stride)
-                    else:
-                        buf.fill(0)
-            else:
-                for (_, q_lo, q_hi, _, _, _), (_, buf) in zip(self._dev_plans, bufs):
-                    valid_q = max(0, min(q_hi, self._Q) - q_lo)
-                    if valid_q > 0:
-                        _zstore_pread_exact(
-                            fd, buf[0, :valid_q],
-                            t_base + q_lo * q_stride,
-                            valid_q * q_stride,
-                        )
-                    if valid_q < (q_hi - q_lo):
-                        buf[0, valid_q:] = 0
-
-    def _drain_pending(self, *, suppress_error: bool = False) -> None:
-        pending = self._pending
-        self._pending = None
-        if pending is not None:
-            _, _, fut = pending
-            try:
-                fut.result()
-            except BaseException:
-                if not suppress_error:
-                    raise
-
-    def _validate_key(self, t: int, q_idx: int | None) -> tuple[int, int | None]:
         t_i = int(t)
-        if not (0 <= t_i < self._n_Gt):
-            raise IndexError(f"ZStore tile t={t_i} out of range [0, {self._n_Gt})")
-        if self._single_q:
-            if q_idx is None:
-                raise ValueError("ZStore single-q prefetcher requires q_idx")
-            q_i = int(q_idx)
-            if not (0 <= q_i < self._Q):
-                raise IndexError(f"ZStore q_idx={q_i} out of range [0, {self._Q})")
-            return t_i, q_i
-        if q_idx is not None:
-            raise ValueError("ZStore multi-q prefetcher cannot take q_idx")
-        return t_i, None
+        for (_, q_lo, q_hi, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
+            if self._face_layout:
+                if self._single_q:
+                    arr = h.read_block("Z", (t_i, int(q_idx), mu_lo, 0), (1, 1, mu_hi - mu_lo, self._g_tile))
+                else:
+                    arr = h.read_block("Z", (t_i, 0, mu_lo, 0), (1, self._Q, mu_hi - mu_lo, self._g_tile))
+                np.copyto(buf, arr)
+            elif self._single_q:
+                if q_lo == 0:
+                    arr = h.read_block("Z", (t_i, int(q_idx), 0, 0), (1, 1, self._slots, self._g_tile))
+                    np.copyto(buf, arr)
+                else:
+                    buf.fill(0)
+            else:
+                valid_q = max(0, min(q_hi, self._Q) - q_lo)
+                if valid_q > 0:
+                    arr = h.read_block("Z", (t_i, q_lo, 0, 0), (1, valid_q, self._slots, self._g_tile))
+                    np.copyto(buf[0, :valid_q], arr[0])
+                if valid_q < (q_hi - q_lo):
+                    buf[0, valid_q:] = 0
 
-    def prefetch(self, t: int, q_idx: int | None = None) -> None:
-        """Schedule pure-POSIX background read of ``(t, q_idx)`` into the inactive buffer slot."""
-        key = self._validate_key(t, q_idx)
-        if self._pending is not None:
-            if self._pending[0] == key:
-                return
-            self._drain_pending()
-        if self._executor is None or self._closed:
-            raise RuntimeError("_ZStorePosixTilePrefetcher.prefetch called on closed prefetcher")
-        next_slot = 1 - self._active_slot
-        fut = self._executor.submit(self._read_into_slot, next_slot, key[0], key[1])
-        self._pending = (key, next_slot, fut)
-        self.tiles_prefetched += 1
-
-    def take_to_device(self, t: int, q_idx: int | None = None) -> jax.Array:
-        """Await (or synchronously read) ``(t, q_idx)`` and place onto device via ``restore_from_host``."""
-        from common.collectives import HostSpill, restore_from_host
-
-        key = self._validate_key(t, q_idx)
-        if self._pending is not None and self._pending[0] == key:
-            _, slot_idx, fut = self._pending
-            self._pending = None
-            fut.result()
-            self._active_slot = slot_idx
-            self.tiles_served_from_prefetch += 1
-        else:
-            self._drain_pending()
-            slot_idx = 1 - self._active_slot
-            self._read_into_slot(slot_idx, key[0], key[1])
-            self._active_slot = slot_idx
-        if self._buf_slots is None:
-            raise RuntimeError("_ZStorePosixTilePrefetcher is closed")
-        slot_bufs = self._buf_slots[self._active_slot]
-        if self._is_cpu:
-            shards = [(dev, buf.copy()) for dev, buf in slot_bufs]
-        else:
-            shards = list(slot_bufs)
-        return restore_from_host(
-            HostSpill(
-                shape=self._global_shape,
-                sharding=self._sharding,
-                shards=shards,
-            ),
-            consume=True,
-        )
-
-    def close(self, *, suppress_error: bool = False) -> None:
-        if self._closed and self._fd is None and self._executor is None:
-            return
-        self._closed = True
-        drain_err = None
-        try:
-            self._drain_pending(suppress_error=suppress_error)
-        except BaseException as exc:
-            drain_err = exc
-        finally:
-            if self._executor is not None:
-                try:
-                    self._executor.shutdown(wait=True)
-                finally:
-                    self._executor = None
-            if self._fd is not None:
-                fd = self._fd
-                self._fd = None
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self._buf_slots = None
-        if drain_err is not None and not suppress_error:
-            raise drain_err
-
-
-class _ZStorePosixBatchPrefetcher:
-    """1-buffer pure-POSIX ``os.pread`` prefetcher for Tier-3 Pass-2 ``write_batch(accumulate=True)``."""
-
-    def __init__(
-        self,
-        path: str,
-        *,
-        file_offset: int,
-        n_Gt: int,
-        Q: int,
-        n_batch: int,
-        b: int,
-        g_tile: int,
-        mesh: Mesh,
-        global_shape: tuple[int, int, int, int],
-        sharding: NamedSharding,
-        dev_plans: list[tuple[object, int, int, tuple[int, int, int, int]]],
-        dtype=np.complex128,
-    ) -> None:
-        self._path = os.fspath(path)
-        self._file_offset = int(file_offset)
-        self._n_Gt = int(n_Gt)
-        self._Q = int(Q)
-        self._n_batch = int(n_batch)
-        self._b = int(b)
-        self._slots = self._n_batch * self._b
-        self._g_tile = int(g_tile)
-        self._mesh = mesh
-        self._global_shape = tuple(int(s) for s in global_shape)
-        self._sharding = sharding
-        self._dev_plans = list(dev_plans)
-        self._dtype = np.dtype(dtype)
-        self._itemsize = int(self._dtype.itemsize)
-        self._is_cpu = any(getattr(d, "platform", "cpu") == "cpu" for d in mesh.local_devices)
-        self._fd: int | None = None
-        self._executor: ThreadPoolExecutor | None = None
-        self._bufs: list[tuple[object, np.ndarray]] | None = None
-        self._pending: tuple[int, object] | None = None
-        self._closed = False
-        self.batches_prefetched: int = 0
-        self.batches_served_from_prefetch: int = 0
-
-    @classmethod
-    def try_open(
-        cls,
-        store: "ZStore",
-        *,
-        host_avail_bytes: float | None = None,
-    ) -> "_ZStorePosixBatchPrefetcher | None":
-        dt = np.dtype(np.complex128)
-        if not _zstore_is_native_byteorder(dt):
-            return None
-        global_shape = (int(store.n_Gt), int(store.Q), int(store.b), int(store.g_tile))
-        sharding = NamedSharding(store.mesh, P(None, None, _XY, None))
-        try:
-            idx_map = sharding.devices_indices_map(global_shape)
-        except Exception:
-            return None
-        dev_plans = []
-        batch_bytes_proc = 0
-        for dev in store.mesh.local_devices:
-            sl = idx_map[dev]
-            if len(sl) != 4:
-                return None
-            mu_lo, mu_hi = _slice_bounds(sl[2], global_shape[2])
-            loc_shape = (int(store.n_Gt), int(store.Q), mu_hi - mu_lo, int(store.g_tile))
-            dev_plans.append((dev, mu_lo, mu_hi, loc_shape))
-            batch_bytes_proc += math.prod(loc_shape) * int(dt.itemsize)
-        if not dev_plans or batch_bytes_proc <= 0:
-            return None
-        if host_avail_bytes is None:
-            from common.gpu_utils import host_bytes_per_process
-            avail = float(host_bytes_per_process(0.9))
-        else:
-            avail = float(host_avail_bytes)
-        if avail < 2.5 * float(batch_bytes_proc):
-            return None
-        slots = int(store.n_batch) * int(store.b)
-        info = _probe_contiguous_zstore_dataset(
-            store.path,
-            (int(store.n_Gt), int(store.Q), slots, int(store.g_tile)),
-            expected_dtype=dt,
-            mesh=store.mesh,
-        )
-        if info is None:
-            return None
-        return cls(
-            store.path,
-            file_offset=int(info["offset"]),
-            n_Gt=int(store.n_Gt),
-            Q=int(store.Q),
-            n_batch=int(store.n_batch),
-            b=int(store.b),
-            g_tile=int(store.g_tile),
-            mesh=store.mesh,
-            global_shape=global_shape,
-            sharding=sharding,
-            dev_plans=dev_plans,
-            dtype=dt,
-        )
-
-    def __enter__(self) -> "_ZStorePosixBatchPrefetcher":
-        self._fd = os.open(self._path, os.O_RDONLY)
-        try:
-            self._bufs = [
-                (dev, np.empty(sh, dtype=self._dtype, order="C"))
-                for dev, _, _, sh in self._dev_plans
-            ]
-            self._executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="zstore-batch-pread",
-            )
-            self._closed = False
-        except BaseException:
-            self.close()
-            raise
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close(suppress_error=(exc_type is not None))
-
-    def _read_batch_into_bufs(self, beta: int) -> None:
-        fd = self._fd
-        bufs = self._bufs
-        if fd is None or bufs is None:
-            raise RuntimeError("_ZStorePosixBatchPrefetcher is closed")
-        row_bytes = self._g_tile * self._itemsize
-        q_stride = self._slots * row_bytes
-        t_stride = self._Q * q_stride
-        base_mu = int(beta) * self._b
-        for (_, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
-            nbytes = (mu_hi - mu_lo) * row_bytes
-            mu_off = (base_mu + mu_lo) * row_bytes
-            for t in range(self._n_Gt):
-                t_base = self._file_offset + t * t_stride + mu_off
-                for qi in range(self._Q):
-                    _zstore_pread_exact(fd, buf[t, qi], t_base + qi * q_stride, nbytes)
-
-    def _drain_pending(self, *, suppress_error: bool = False) -> None:
-        pending = self._pending
-        self._pending = None
-        if pending is not None:
-            _, fut = pending
-            try:
-                fut.result()
-            except BaseException:
-                if not suppress_error:
-                    raise
-
-    def prefetch(self, beta: int) -> None:
-        beta_i = int(beta)
-        if not (0 <= beta_i < self._n_batch):
-            raise IndexError(f"ZStore batch beta={beta_i} out of range [0, {self._n_batch})")
-        if self._pending is not None:
-            if self._pending[0] == beta_i:
-                return
-            self._drain_pending()
-        if self._executor is None or self._closed:
-            raise RuntimeError("_ZStorePosixBatchPrefetcher.prefetch called on closed prefetcher")
-        fut = self._executor.submit(self._read_batch_into_bufs, beta_i)
-        self._pending = (beta_i, fut)
-        self.batches_prefetched += 1
-
-    def take_to_device(self, beta: int) -> jax.Array:
-        from common.collectives import HostSpill, restore_from_host
-
-        beta_i = int(beta)
-        if not (0 <= beta_i < self._n_batch):
-            raise IndexError(f"ZStore batch beta={beta_i} out of range [0, {self._n_batch})")
-        if self._pending is not None and self._pending[0] == beta_i:
-            _, fut = self._pending
-            self._pending = None
-            fut.result()
-            self.batches_served_from_prefetch += 1
-        else:
-            self._drain_pending()
-            self._read_batch_into_bufs(beta_i)
-        if self._bufs is None:
-            raise RuntimeError("_ZStorePosixBatchPrefetcher is closed")
-        if self._is_cpu:
-            shards = [(dev, buf.copy()) for dev, buf in self._bufs]
-        else:
-            shards = list(self._bufs)
-        return restore_from_host(
-            HostSpill(
-                shape=self._global_shape,
-                sharding=self._sharding,
-                shards=shards,
-            ),
-            consume=True,
-        )
-
-    def close(self, *, suppress_error: bool = False) -> None:
-        if self._closed and self._fd is None and self._executor is None:
-            return
-        self._closed = True
-        drain_err = None
-        try:
-            self._drain_pending(suppress_error=suppress_error)
-        except BaseException as exc:
-            drain_err = exc
-        finally:
-            if self._executor is not None:
-                try:
-                    self._executor.shutdown(wait=True)
-                finally:
-                    self._executor = None
-            if self._fd is not None:
-                fd = self._fd
-                self._fd = None
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self._bufs = None
-        if drain_err is not None and not suppress_error:
-            raise drain_err
+    def close(self) -> None:
+        h = self._handle
+        self._handle = None
+        if h is not None:
+            h.close()
+        self._buf_slots = None
 
 
 def _safe_delete_array(arr) -> None:
@@ -2786,7 +2291,7 @@ class ZStore:
         self._stage_buf: np.ndarray | None = None
         self._closed = False
         self._exec_finalizer = (
-            weakref.finalize(self, self._writer_exec.shutdown, wait=False)
+            weakref.finalize(self, self._writer_exec.shutdown, wait=True)
             if self._writer_exec is not None else None
         )
         self.g_tile = g_axis.divisor
@@ -2815,9 +2320,13 @@ class ZStore:
         self.t_read = 0.0
         self._is_ffi_disk = False
         self._io = None
-        self._tile_prefetcher: _ZStorePosixTilePrefetcher | None = None
+        self._tile_prefetcher = None
+        self._tile_pf_io = None
+        self._tile_pf_mode_key: tuple[bool, bool] | None = None
+        self._tile_pf_tokens: dict[tuple[int, int | None], object] = {}
         self._tile_prefetcher_probed: tuple[bool, bool] | None = None
-        self._batch_prefetcher: _ZStorePosixBatchPrefetcher | None = None
+        self._batch_prefetcher = None
+        self._batch_pf_tokens: dict[int, object] = {}
         self._posix_tiles_read: int = 0
         self._slabio_tiles_read: int = 0
         if self.placement == 'host':
@@ -2834,7 +2343,6 @@ class ZStore:
                 for dev in mesh.local_devices}
         elif self.placement == 'disk':
             from file_io.slab_io import SlabIO
-            from file_io._slab_io_ffi import _FfiBackend
             if scratch_path is None:
                 raise ValueError("ZStore(disk) needs scratch_path")
             self.path = str(scratch_path)
@@ -2845,7 +2353,7 @@ class ZStore:
             self._io = SlabIO(
                 self.path, mode='w', mesh=mesh, expected_bytes=expected_bytes
             )
-            self._is_ffi_disk = isinstance(getattr(self._io, "_backend", None), _FfiBackend)
+            self._is_ffi_disk = int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
             self._io.create_dataset(
                 'Z', shape=(self.n_Gt, self.Q, self.n_batch * self.b,
                             self.g_tile), dtype=np.complex128)
@@ -2902,12 +2410,12 @@ class ZStore:
                 _safe_delete_array(prev_tiled)
                 self.t_write += time.perf_counter() - t0
 
-    def _commit_host_stream_shard(self, dev_id: int, raw_q_c_gt_g,
-                                  beta_i: int, accumulate: bool) -> None:
-        """Stream one shard ``(Q, c, n_Gt, g_tile)`` into ``self._host`` through ``self._stage_buf``.
+    def _commit_host_stream_shard_tiled(self, dev_id: int, tiled_gt_q_c_g,
+                                        beta_i: int, accumulate: bool) -> None:
+        """Stream an already GPU-transposed shard ``(n_Gt, Q, c, g_tile)`` into ``self._host``.
 
         Each strip is converted via ``np.asarray(...)`` at ``<= self._stage_cap``
-        (``<= 512 MiB``) so PJRT never allocates a multi-GB pinned D2H staging buffer.
+        (``<= 512 MiB``) with ZERO CPU 4-D transpose.
         """
         dst = self._host[dev_id]
         max_elems = max(1, self._stage_cap // 16)
@@ -2917,8 +2425,7 @@ class ZStore:
             for gt0 in range(0, self.n_Gt, gt_step):
                 gn = min(gt_step, self.n_Gt - gt0)
                 buf = self._ensure_stage_buf(gn * gt_elems).reshape(gn, self.Q, self.c, self.g_tile)
-                strip = np.asarray(raw_q_c_gt_g[:, :, gt0:gt0 + gn, :])
-                np.copyto(buf, strip.transpose(2, 0, 1, 3))
+                np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0:gt0 + gn]))
                 if accumulate:
                     dst[gt0:gt0 + gn, :, beta_i] += buf
                 else:
@@ -2931,7 +2438,7 @@ class ZStore:
                 for q0 in range(0, self.Q, q_step):
                     qn = min(q_step, self.Q - q0)
                     buf = self._ensure_stage_buf(qn * cg_elems).reshape(qn, self.c, self.g_tile)
-                    np.copyto(buf, np.asarray(raw_q_c_gt_g[q0:q0 + qn, :, gt0, :]))
+                    np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0, q0:q0 + qn]))
                     if accumulate:
                         dst[gt0, q0:q0 + qn, beta_i] += buf
                     else:
@@ -2946,14 +2453,14 @@ class ZStore:
                     for g0 in range(0, self.g_tile, g_step):
                         gn_g = min(g_step, self.g_tile - g0)
                         buf = self._ensure_stage_buf(cn * gn_g).reshape(cn, gn_g)
-                        np.copyto(buf, np.asarray(raw_q_c_gt_g[q0, c0:c0 + cn, gt0, g0:g0 + gn_g]))
+                        np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0, q0, c0:c0 + cn, g0:g0 + gn_g]))
                         if accumulate:
                             dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] += buf
                         else:
                             dst[gt0, q0, beta_i, c0:c0 + cn, g0:g0 + gn_g] = buf
 
-    def _commit_serial_disk_shard(self, mu0: int, raw_q_c_gt_g, beta_i: int) -> None:
-        """Stream one shard ``(Q, c, n_Gt, g_tile)`` to serial ``SlabIO`` via ``self._stage_buf``."""
+    def _commit_serial_disk_shard(self, mu0: int, tiled_gt_q_c_g, beta_i: int) -> None:
+        """Stream an already GPU-transposed shard ``(n_Gt, Q, c, g_tile)`` to serial ``SlabIO``."""
         base_mu = beta_i * self.b + int(mu0)
         max_elems = max(1, self._stage_cap // 16)
         gt_elems = self.Q * self.c * self.g_tile
@@ -2962,8 +2469,7 @@ class ZStore:
             for gt0 in range(0, self.n_Gt, gt_step):
                 gn = min(gt_step, self.n_Gt - gt0)
                 buf = self._ensure_stage_buf(gn * gt_elems).reshape(gn, self.Q, self.c, self.g_tile)
-                strip = np.asarray(raw_q_c_gt_g[:, :, gt0:gt0 + gn, :])
-                np.copyto(buf, strip.transpose(2, 0, 1, 3))
+                np.copyto(buf, np.asarray(tiled_gt_q_c_g[gt0:gt0 + gn]))
                 self._io.write_slab('Z', buf, offset=(gt0, 0, base_mu, 0))
             return
         cg_elems = self.c * self.g_tile
@@ -2973,7 +2479,7 @@ class ZStore:
                 for q0 in range(0, self.Q, q_step):
                     qn = min(q_step, self.Q - q0)
                     buf = self._ensure_stage_buf(qn * cg_elems).reshape(1, qn, self.c, self.g_tile)
-                    np.copyto(buf[0], np.asarray(raw_q_c_gt_g[q0:q0 + qn, :, gt0, :]))
+                    np.copyto(buf[0], np.asarray(tiled_gt_q_c_g[gt0, q0:q0 + qn]))
                     self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu, 0))
             return
         g_step = max(1, min(self.g_tile, max_elems))
@@ -2985,7 +2491,7 @@ class ZStore:
                     for g0 in range(0, self.g_tile, g_step):
                         gn_g = min(g_step, self.g_tile - g0)
                         buf = self._ensure_stage_buf(cn * gn_g).reshape(1, 1, cn, gn_g)
-                        np.copyto(buf[0, 0], np.asarray(raw_q_c_gt_g[q0, c0:c0 + cn, gt0, g0:g0 + gn_g]))
+                        np.copyto(buf[0, 0], np.asarray(tiled_gt_q_c_g[gt0, q0, c0:c0 + cn, g0:g0 + gn_g]))
                         self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu + c0, g0))
 
     def _ensure_io(self, mode: str) -> None:
@@ -2993,14 +2499,13 @@ class ZStore:
         if self.placement != 'disk':
             return
         from file_io.slab_io import SlabIO
-        from file_io._slab_io_ffi import _FfiBackend
         if self._io is not None:
             if mode == 'r' or getattr(self._io, 'mode', 'w') != 'r':
                 return
             self._io.close()
             self._io = None
         self._io = SlabIO(self.path, mode=mode, mesh=self.mesh)
-        self._is_ffi_disk = isinstance(getattr(self._io, "_backend", None), _FfiBackend)
+        self._is_ffi_disk = int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
         if mode != 'r':
             self._io.create_dataset(
                 'Z',
@@ -3017,45 +2522,108 @@ class ZStore:
                 self._io.close()
                 self._io = None
 
+    def _tile_slab_geom(
+        self, t: int, q_idx: int | None, *, face_layout: bool, single_q: bool,
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]:
+        """Return ``(offset, shape, valid_shape)`` for ``SlabPrefetcher`` tile read."""
+        t_i = int(t)
+        if not (0 <= t_i < self.n_Gt):
+            raise IndexError(f"ZStore tile t={t_i} out of range [0, {self.n_Gt})")
+        slots = int(self.n_batch) * int(self.b)
+        if single_q:
+            if q_idx is None:
+                raise ValueError("ZStore single-q prefetch requires q_idx")
+            q_i = int(q_idx)
+            if not (0 <= q_i < self.Q):
+                raise IndexError(f"ZStore q_idx={q_i} out of range [0, {self.Q})")
+        elif q_idx is not None:
+            raise ValueError("ZStore multi-q prefetch cannot take q_idx")
+        if face_layout:
+            if single_q:
+                return (t_i, int(q_idx), 0, 0), (1, 1, slots, self.g_tile), (1, 1, slots, self.g_tile)
+            return (t_i, 0, 0, 0), (1, self.Q, slots, self.g_tile), (1, self.Q, slots, self.g_tile)
+        if single_q:
+            return (t_i, int(q_idx), 0, 0), (1, self.P, slots, self.g_tile), (1, 1, slots, self.g_tile)
+        return (t_i, 0, 0, 0), (1, self.Q_pad, slots, self.g_tile), (1, self.Q, slots, self.g_tile)
+
     def open_read_prefetcher(
         self,
         *,
         single_q: bool = False,
         host_avail_bytes: float | None = None,
     ) -> bool:
-        """Collectively probe & open the pure-POSIX double-buffered tile prefetcher.
+        """Collectively probe & open ``SlabIO.open_prefetch`` double-buffered tile prefetcher.
 
-        Returns ``True`` if pure-POSIX prefetch is active, ``False`` if ``SlabIO``
-        fallback will be used (non-contiguous/filtered dataset, tight host RAM,
-        or host-placed store).
+        Returns ``True`` if contiguous async POSIX prefetch is active, ``False`` if
+        PHDF5 ``SlabIO`` fallback will be used (non-contiguous/filtered dataset, tight
+        host RAM, or host-placed store).
         """
+        from file_io.slab_io import SlabIO
+
         if self.placement != 'disk' or self._closed:
             return False
         face_layout = getattr(self, '_read_layout', 'q') == 'face'
-        mode_key = (bool(face_layout), bool(single_q))
+        single_q_b = bool(single_q)
+        mode_key = (bool(face_layout), single_q_b)
         if self._tile_prefetcher is not None:
-            if self._tile_prefetcher.mode_key == mode_key:
+            if self._tile_pf_mode_key == mode_key:
                 return True
             self.close_read_prefetcher()
         self.close_batch_prefetcher()
         self._seal_disk_for_posix_probe()
-        pf = _ZStorePosixTilePrefetcher.try_open(
-            self, single_q=bool(single_q), host_avail_bytes=host_avail_bytes,
+        if host_avail_bytes is None:
+            from common.gpu_utils import host_bytes_per_process
+            avail = float(host_bytes_per_process(0.9))
+        else:
+            avail = float(host_avail_bytes)
+        slots = int(self.n_batch) * int(self.b)
+        if face_layout:
+            shard_shape = (1, 1 if single_q_b else int(self.Q), slots, int(self.g_tile))
+            spec = P(None, None, _XY, None)
+        else:
+            shard_shape = (1, int(self.P) if single_q_b else int(self.Q_pad), slots, int(self.g_tile))
+            spec = P(None, _XY, None, None)
+        sio = SlabIO(self.path, mode='r', mesh=self.mesh)
+        pf = sio.open_prefetch(
+            'Z',
+            partition_spec=spec,
+            shard_shape=shard_shape,
+            dtype=np.complex128,
+            max_inflight=2,
+            io_threads=4,
+            host_avail_bytes=avail,
         )
         self._tile_prefetcher_probed = mode_key
-        if pf is None:
+        if not pf.is_contig:
+            pf.close(suppress_error=True)
+            sio.close()
             return False
-        pf.__enter__()
+        try:
+            pf.__enter__()
+        except BaseException:
+            sio.close()
+            raise
         self._tile_prefetcher = pf
+        self._tile_pf_io = sio
+        self._tile_pf_mode_key = mode_key
+        self._tile_pf_tokens = {}
         return True
 
     def close_read_prefetcher(self, *, suppress_error: bool = False) -> None:
-        """Drain & close the active POSIX tile prefetcher (guaranteed ``os.close``)."""
+        """Drain & close the active ``SlabPrefetcher`` tile reader."""
         pf = self._tile_prefetcher
+        sio = self._tile_pf_io
         self._tile_prefetcher = None
+        self._tile_pf_io = None
+        self._tile_pf_mode_key = None
+        self._tile_pf_tokens.clear()
         self._tile_prefetcher_probed = None
-        if pf is not None:
-            pf.close(suppress_error=suppress_error)
+        try:
+            if pf is not None:
+                pf.close(suppress_error=suppress_error)
+        finally:
+            if sio is not None:
+                sio.close()
 
     @contextlib.contextmanager
     def read_prefetch_session(
@@ -3064,7 +2632,7 @@ class ZStore:
         single_q: bool = False,
         host_avail_bytes: float | None = None,
     ):
-        """Scoped pure-POSIX double-buffered tile prefetcher with guaranteed cleanup."""
+        """Scoped ``SlabIO.open_prefetch`` double-buffered tile prefetcher with guaranteed cleanup."""
         active = self.open_read_prefetcher(
             single_q=single_q, host_avail_bytes=host_avail_bytes,
         )
@@ -3078,7 +2646,7 @@ class ZStore:
             self.close_read_prefetcher(suppress_error=exc_seen)
 
     def prefetch_tile(self, t: int, *, q_idx: int | None = None) -> bool:
-        """Schedule background pure-POSIX read of tile ``(t, q_idx)`` into the inactive host buffer."""
+        """Schedule background read of tile ``(t, q_idx)`` via ``SlabPrefetcher``."""
         if self.placement != 'disk' or self._closed:
             return False
         single_q = q_idx is not None
@@ -3089,42 +2657,69 @@ class ZStore:
                 return False
             if not self.open_read_prefetcher(single_q=single_q):
                 return False
-        elif self._tile_prefetcher.mode_key != mode_key:
+        elif self._tile_pf_mode_key != mode_key:
             if not self.open_read_prefetcher(single_q=single_q):
                 return False
-        self._tile_prefetcher.prefetch(int(t), None if q_idx is None else int(q_idx))
+        key = (int(t), None if q_idx is None else int(q_idx))
+        if key in self._tile_pf_tokens:
+            return True
+        off, sh, vsh = self._tile_slab_geom(
+            key[0], key[1], face_layout=face_layout, single_q=single_q,
+        )
+        self._tile_pf_tokens[key] = self._tile_prefetcher.submit(off, sh, valid_shape=vsh)
         return True
 
     def open_batch_prefetcher(self, *, host_avail_bytes: float | None = None) -> bool:
-        """Collectively probe & open the 1-buffer POSIX prefetcher for Pass-2 ``accumulate=True``."""
+        """Collectively probe & open ``SlabIO.open_prefetch`` for Pass-2 ``accumulate=True``."""
+        from file_io.slab_io import SlabIO
+
         if self.placement != 'disk' or self._closed:
             return False
         if self._batch_prefetcher is not None:
             return True
         self.close_read_prefetcher()
         self._seal_disk_for_posix_probe()
-        pf = _ZStorePosixBatchPrefetcher.try_open(
-            self, host_avail_bytes=host_avail_bytes,
-        )
-        # Reopen SlabIO in append mode for Pass-2 main-thread collective writes
-        # AFTER the serial rank-0 HDF5 probe has closed (zero cross-stack conflict).
+        if host_avail_bytes is None:
+            from common.gpu_utils import host_bytes_per_process
+            avail = float(host_bytes_per_process(0.9))
+        else:
+            avail = float(host_avail_bytes)
+        sio_r = SlabIO(self.path, mode='r', mesh=self.mesh)
+        try:
+            pf = sio_r.open_prefetch(
+                'Z',
+                partition_spec=P(None, None, _XY, None),
+                shard_shape=(int(self.n_Gt), int(self.Q), int(self.b), int(self.g_tile)),
+                dtype=np.complex128,
+                max_inflight=1,
+                io_threads=4,
+                host_avail_bytes=avail,
+            )
+        finally:
+            # Close read-only HDF5 handle BEFORE reopening SlabIO('a') so hdf5_owner
+            # never sees concurrent read/write HDF5 handles; contig SlabPrefetcher uses
+            # ONLY its own pure-POSIX O_RDONLY fd!
+            sio_r.close()
         self._ensure_io('a')
-        if pf is None:
+        if not pf.is_contig:
+            pf.close(suppress_error=True)
             return False
         pf.__enter__()
         self._batch_prefetcher = pf
+        self._batch_pf_tokens = {}
         return True
 
     def close_batch_prefetcher(self, *, suppress_error: bool = False) -> None:
-        """Drain & close the Pass-2 POSIX batch prefetcher (guaranteed ``os.close``)."""
+        """Drain & close the Pass-2 ``SlabPrefetcher`` batch prefetcher."""
         pf = self._batch_prefetcher
         self._batch_prefetcher = None
+        self._batch_pf_tokens.clear()
         if pf is not None:
             pf.close(suppress_error=suppress_error)
 
     @contextlib.contextmanager
     def batch_prefetch_session(self, *, host_avail_bytes: float | None = None):
-        """Scoped Pass-2 ``accumulate=True`` POSIX batch prefetcher with guaranteed cleanup."""
+        """Scoped Pass-2 ``accumulate=True`` ``SlabPrefetcher`` with guaranteed cleanup."""
         active = self.open_batch_prefetcher(host_avail_bytes=host_avail_bytes)
         exc_seen = False
         try:
@@ -3136,10 +2731,18 @@ class ZStore:
             self.close_batch_prefetcher(suppress_error=exc_seen)
 
     def prefetch_batch(self, beta: int) -> bool:
-        """Schedule background pure-POSIX read of Pass-2 prior batch ``beta``."""
+        """Schedule background contiguous read of Pass-2 prior batch ``beta``."""
         if self.placement != 'disk' or self._batch_prefetcher is None or self._closed:
             return False
-        self._batch_prefetcher.prefetch(int(beta))
+        beta_i = int(beta)
+        if not (0 <= beta_i < self.n_batch):
+            raise IndexError(f"ZStore batch beta={beta_i} out of range [0, {self.n_batch})")
+        if beta_i in self._batch_pf_tokens:
+            return True
+        self._batch_pf_tokens[beta_i] = self._batch_prefetcher.submit(
+            (0, 0, beta_i * self.b, 0),
+            (self.n_Gt, self.Q, self.b, self.g_tile),
+        )
         return True
 
     # -- write ------------------------------------------------------------
@@ -3149,7 +2752,7 @@ class ZStore:
 
         When ``accumulate=True`` (Tier-3 multi-pass streaming), adds ``rows``
         into the existing batch slab in place (host ``+=`` or disk
-        ``sync_writes -> read_slab/POSIX prefetch -> add -> write_slab``).
+        ``sync_writes -> read_slab/SlabPrefetcher -> add -> write_slab``).
 
         With ``async_write=True``, at most ONE batch is ever in flight on the
         dedicated writer thread, reusing ONE host staging buffer capped at
@@ -3167,57 +2770,61 @@ class ZStore:
                 self.close_batch_prefetcher()
             self._ensure_io('a')
         if self.placement == 'host':
-            shards = list(rows.addressable_shards)
-            shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
-            total_local_bytes = len(shards) * shard_elems * 16
-            if (not self.async_write_enabled) or not shards:
-                try:
+            # Bomb #8 fix: transpose (Q, b, n_Gt*g_tile) -> (n_Gt, Q, b, g_tile) ON GPU
+            # BEFORE D2H so host staging receives contiguous (n_Gt, Q, c, g_tile) blocks
+            # with ZERO cache-thrashing CPU 4-D transpose!
+            from common.collectives import _parallel_copy_2d
+
+            tiled = None
+            try:
+                tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
+                if consume_b and tiled is not rows:
+                    jax.block_until_ready(tiled)
+                    _safe_delete_array(rows)
+                shards = list(tiled.addressable_shards)
+                shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
+                total_local_bytes = len(shards) * shard_elems * 16
+                if (not self.async_write_enabled) or not shards:
                     for shard in shards:
-                        d = np.asarray(shard.data).reshape(
-                            self.Q, self.c, self.n_Gt, self.g_tile
-                        ).transpose(2, 0, 1, 3)
+                        d = np.asarray(shard.data)
                         if acc_b:
                             self._host[shard.device.id][:, :, beta_i] += d
                         else:
                             self._host[shard.device.id][:, :, beta_i] = d
-                finally:
-                    if consume_b:
-                        _safe_delete_array(rows)
-            elif total_local_bytes <= self._stage_cap:
-                buf = self._ensure_stage_buf(len(shards) * shard_elems).reshape(
-                    len(shards), self.Q, self.c, self.n_Gt, self.g_tile
-                )
-                dev_ids = tuple(shard.device.id for shard in shards)
-                try:
+                elif total_local_bytes <= self._stage_cap:
+                    buf = self._ensure_stage_buf(len(shards) * shard_elems).reshape(
+                        len(shards), self.n_Gt, self.Q, self.c, self.g_tile
+                    )
+                    dev_ids = tuple(shard.device.id for shard in shards)
+                    n_rows_2d = self.n_Gt * self.Q
                     for i_sh, shard in enumerate(shards):
-                        np.copyto(
-                            buf[i_sh],
-                            np.asarray(shard.data).reshape(self.Q, self.c, self.n_Gt, self.g_tile),
+                        _parallel_copy_2d(
+                            buf[i_sh].reshape(n_rows_2d, -1),
+                            np.asarray(shard.data).reshape(n_rows_2d, -1),
                         )
-                finally:
-                    if consume_b:
-                        _safe_delete_array(rows)
+                    _safe_delete_array(tiled)
+                    tiled = None
 
-                def _host_staged_worker(_buf=buf, _dev_ids=dev_ids, _beta=beta_i, _acc=acc_b):
-                    for i_sh, dev_id in enumerate(_dev_ids):
-                        d = _buf[i_sh].transpose(2, 0, 1, 3)
-                        if _acc:
-                            self._host[dev_id][:, :, _beta] += d
-                        else:
-                            self._host[dev_id][:, :, _beta] = d
+                    def _host_staged_worker(_buf=buf, _dev_ids=dev_ids, _beta=beta_i, _acc=acc_b):
+                        for i_sh, dev_id in enumerate(_dev_ids):
+                            if _acc:
+                                self._host[dev_id][:, :, _beta] += _buf[i_sh]
+                            else:
+                                self._host[dev_id][:, :, _beta] = _buf[i_sh]
 
-                self._pending_future = self._writer_exec.submit(_host_staged_worker)
-            else:
-                # Batch exceeds _stage_cap (512 MiB): run chunk-by-chunk staging on the
-                # calling thread so zstore-write never executes JAX device ops concurrently
-                # with batch beta+1's GPU compute.
-                try:
+                    self._pending_future = self._writer_exec.submit(_host_staged_worker)
+                else:
+                    # Batch exceeds _stage_cap (512 MiB): stream GPU-transposed strips on the
+                    # calling thread so zstore-write never executes JAX ops concurrently.
                     for shard in shards:
-                        raw = shard.data.reshape(self.Q, self.c, self.n_Gt, self.g_tile)
-                        self._commit_host_stream_shard(shard.device.id, raw, beta_i, acc_b)
-                finally:
-                    if consume_b:
-                        _safe_delete_array(rows)
+                        self._commit_host_stream_shard_tiled(
+                            shard.device.id, shard.data, beta_i, acc_b
+                        )
+            finally:
+                if tiled is not None:
+                    _safe_delete_array(tiled)
+                if consume_b:
+                    _safe_delete_array(rows)
         else:
             if acc_b:
                 prev = None
@@ -3225,7 +2832,13 @@ class ZStore:
                 try:
                     self._io.sync_writes()
                     if self._batch_prefetcher is not None:
-                        prev = self._batch_prefetcher.take_to_device(beta_i)
+                        tok = self._batch_pf_tokens.pop(beta_i, None)
+                        if tok is None:
+                            tok = self._batch_prefetcher.submit(
+                                (0, 0, beta_i * self.b, 0),
+                                (self.n_Gt, self.Q, self.b, self.g_tile),
+                            )
+                        prev = self._batch_prefetcher.get(tok)
                     else:
                         prev = self._io.read_slab(
                             'Z',
@@ -3272,69 +2885,45 @@ class ZStore:
                     if consume_b:
                         _safe_delete_array(rows)
             else:
-                if not self.async_write_enabled:
-                    tiled = None
-                    try:
-                        tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
+                # Serial CPU SlabIO fallback: ALWAYS write synchronously on the main thread
+                # (ZERO off-thread SlabIO.write_slab calls!).
+                tiled = None
+                try:
+                    tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
+                    if consume_b and tiled is not rows:
+                        jax.block_until_ready(tiled)
+                        _safe_delete_array(rows)
+                    if not self.async_write_enabled:
                         self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
                         jax.block_until_ready(tiled)
-                    finally:
-                        _safe_delete_array(tiled)
-                        if consume_b:
-                            _safe_delete_array(rows)
-                else:
-                    uniq_shards = []
-                    seen_mu = set()
-                    for shard in rows.addressable_shards:
-                        mu0 = int(shard.index[1].start or 0)
-                        if mu0 in seen_mu:
-                            continue
-                        seen_mu.add(mu0)
-                        uniq_shards.append((mu0, shard))
-                    shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
-                    total_local_bytes = len(uniq_shards) * shard_elems * 16
-                    if not uniq_shards:
-                        if consume_b:
-                            _safe_delete_array(rows)
-                    elif total_local_bytes <= self._stage_cap:
-                        buf = self._ensure_stage_buf(len(uniq_shards) * shard_elems).reshape(
-                            len(uniq_shards), self.n_Gt, self.Q, self.c, self.g_tile
-                        )
-                        mu_starts = tuple(mu0 for mu0, _ in uniq_shards)
-                        try:
-                            for i_sh, (_, shard) in enumerate(uniq_shards):
-                                np.copyto(
-                                    buf[i_sh],
-                                    np.asarray(shard.data).reshape(
-                                        self.Q, self.c, self.n_Gt, self.g_tile
-                                    ).transpose(2, 0, 1, 3),
-                                )
-                        finally:
-                            if consume_b:
-                                _safe_delete_array(rows)
-
-                        def _disk_serial_staged_worker(_buf=buf, _mu_starts=mu_starts,
-                                                       _beta=beta_i):
-                            base_off = _beta * self.b
-                            for i_sh, mu0 in enumerate(_mu_starts):
-                                self._io.write_slab(
-                                    'Z', _buf[i_sh], offset=(0, 0, base_off + mu0, 0)
-                                )
-
-                        self._pending_future = self._writer_exec.submit(_disk_serial_staged_worker)
                     else:
-                        # Batch exceeds _stage_cap (512 MiB): run chunk-by-chunk staging on
-                        # the calling thread so zstore-write never executes JAX device ops
-                        # concurrently with batch beta+1's GPU compute.
-                        try:
+                        uniq_shards = []
+                        seen_mu = set()
+                        for shard in tiled.addressable_shards:
+                            mu0 = int(shard.index[2].start or 0)
+                            if mu0 in seen_mu:
+                                continue
+                            seen_mu.add(mu0)
+                            uniq_shards.append((mu0, shard))
+                        shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
+                        total_local_bytes = len(uniq_shards) * shard_elems * 16
+                        if not uniq_shards:
+                            pass
+                        elif total_local_bytes <= self._stage_cap:
+                            base_off = beta_i * self.b
                             for mu0, shard in uniq_shards:
-                                raw = shard.data.reshape(
-                                    self.Q, self.c, self.n_Gt, self.g_tile
+                                self._io.write_slab(
+                                    'Z', np.asarray(shard.data),
+                                    offset=(0, 0, base_off + mu0, 0),
                                 )
-                                self._commit_serial_disk_shard(mu0, raw, beta_i)
-                        finally:
-                            if consume_b:
-                                _safe_delete_array(rows)
+                        else:
+                            for mu0, shard in uniq_shards:
+                                self._commit_serial_disk_shard(mu0, shard.data, beta_i)
+                finally:
+                    if tiled is not None:
+                        _safe_delete_array(tiled)
+                    if consume_b:
+                        _safe_delete_array(rows)
         self.bytes_written += self.Q * self.b * self.n_Gt * self.g_tile * 16
         self.t_write += time.perf_counter() - t0
 
@@ -3370,8 +2959,15 @@ class ZStore:
         q_count = 1 if single_q else self.Q
         if self.placement == 'disk':
             pf = self._tile_prefetcher
-            if pf is not None and pf.mode_key == (face_layout, single_q):
-                raw = pf.take_to_device(t, q_i if single_q else None)
+            if pf is not None and self._tile_pf_mode_key == (face_layout, single_q):
+                key = (t, q_i if single_q else None)
+                tok = self._tile_pf_tokens.pop(key, None)
+                if tok is None:
+                    off, sh, vsh = self._tile_slab_geom(
+                        key[0], key[1], face_layout=face_layout, single_q=single_q,
+                    )
+                    tok = pf.submit(off, sh, valid_shape=vsh)
+                raw = pf.get(tok)
                 self._posix_tiles_read += 1
             else:
                 self._ensure_io('r')

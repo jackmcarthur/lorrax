@@ -377,7 +377,8 @@ class DipoleSlabWriter:
             raise ValueError(
                 f"DipoleSlabWriter: nb_rows={self.nb_rows} must lie in [1, {self.nb}]")
         self.mesh = mesh
-        self._io = SlabIO(self.path, mode="w", mesh=mesh)
+        expected_bytes = 3 * self.nk * self.nb_rows * self.nb * 16
+        self._io = SlabIO(self.path, mode="w", mesh=mesh, expected_bytes=expected_bytes)
         try:
             self._io.create_dataset(
                 DIPOLE_DATASET, shape=(3, self.nk, self.nb_rows, self.nb),

@@ -335,7 +335,11 @@ def write_sigma_checkpoint(path, *, identity, cubes, mesh, host=None,
     sizes = [0]
 
     def write(staging):
-        with SlabIO(str(staging), mode="w", mesh=mesh) as io:
+        expected_bytes = sum(
+            int(np.prod(cube.shape)) * int(np.dtype(cube.dtype).itemsize)
+            for cube in present.values()
+        )
+        with SlabIO(str(staging), mode="w", mesh=mesh, expected_bytes=expected_bytes) as io:
             # Batch dataset creation ahead of slab writes so SlabIO queues all
             # writes asynchronously without draining between datasets.
             for name, cube in present.items():

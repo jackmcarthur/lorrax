@@ -783,7 +783,9 @@ def allocate_w_omega_collective(
     shape, dtype = _w_storage_geometry(
         n_omega, n_q_on_disk, n_mu, dtype, closure_verdict,
         where=f"allocate_w_omega_collective({name!r})")
-    with SlabIO(dest, mode=mode, mesh=mesh_xy) as io:
+    expected_bytes = int(np.prod(shape)) * int(np.dtype(dtype).itemsize)
+    with SlabIO(dest, mode=mode, mesh=mesh_xy,
+                expected_bytes=(expected_bytes if mode == "w" else None)) as io:
         io.create_dataset(name, shape=shape, dtype=dtype)
 
     if process_rank() == 0:
@@ -1632,7 +1634,12 @@ def allocate_fit_store_collective(
             "Lustre stripe policy")
     keys = PERSISTED_DIAGNOSTICS
     dtype = np.complex128 if dtype is None else dtype
-    with SlabIO(dest, mode="w", mesh=mesh_xy) as io:
+    n_pole_fields = 3 if ordered_residues else 2
+    expected_bytes = (
+        n_pole_fields * n_p * n_q * n_mu * n_mu * int(np.dtype(dtype).itemsize)
+        + len(keys) * n_q * n_mu * n_mu * 8
+    )
+    with SlabIO(dest, mode="w", mesh=mesh_xy, expected_bytes=expected_bytes) as io:
         io.create_dataset("Omega_p", shape=(n_p, n_q, n_mu, n_mu),
                           dtype=dtype)
         io.create_dataset("B_p", shape=(n_p, n_q, n_mu, n_mu), dtype=dtype)
@@ -3006,9 +3013,8 @@ class PoleReader:
                 "batches; pole reads are collective only.")
         self.src = src
         self.mesh_xy = mesh_xy
-        from file_io._slab_io_ffi import prechecked_ro_open
         from file_io.commit_state import assert_committed, rank0_read_payload
-        from file_io.slab_io import SlabIO
+        from file_io.slab_io import SlabIO, prechecked_ro_open
 
         if isinstance(src, (str, bytes, os.PathLike)):
             import dataclasses as _dc

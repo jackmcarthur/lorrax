@@ -419,34 +419,19 @@ class _DiskFieldDescriptor:
 
 
 # ---------------------------------------------------------------------------
-# DiskPoleStore — writable/mutable POSIX/SlabIO pole scratch store (screening -> PPM)
+# DiskPoleStore — writable/mutable SlabIO pole scratch store (screening -> PPM)
 # ---------------------------------------------------------------------------
 
 
-class _PosixPoleIO:
-    """Lightweight rank-local POSIX fd handle for contiguous ``DiskPoleStore`` datasets."""
-
-    def __init__(self, fd: int, mode: str, offsets: dict[str, int]) -> None:
-        self.fd: int | None = int(fd)
-        self.mode = str(mode)
-        self.offsets = dict(offsets)
-
-    def fsync(self) -> None:
-        if self.fd is not None and self.mode != "r":
-            os.fsync(self.fd)
-
-    def close(self) -> None:
-        fd = self.fd
-        self.fd = None
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+def _is_native_dtype(dt) -> bool:
+    bo = np.dtype(dt).byteorder
+    if bo in ("=", "|"):
+        return True
+    return (bo == "<" and sys.byteorder == "little") or (bo == ">" and sys.byteorder == "big")
 
 
 class DiskPoleStore:
-    """Scratch POSIX / ``SlabIO`` store holding raw/finalized GN/HL-PPM or MPA poles on disk.
+    """Scratch ``SlabIO`` store holding raw/finalized GN/HL-PPM or MPA poles on disk.
 
     Datasets (all rank-local contiguous, native ``phdf5`` dtypes only):
       * ``Omega``: ``(n_p, n_q, P, ml, nl)`` (``float64`` or ``complex128``)
@@ -455,14 +440,13 @@ class DiskPoleStore:
       * ``valid_mask_bits`` (if ``has_valid``): ``(n_q, P, ml, ceil(nl/32))`` (``int32``)
 
     When ``use_posix`` is enabled (default ``None`` = auto when native byteorder
-    and host headroom suffices), pre-allocates contiguous HDF5 datasets on rank 0
-    with ``ALLOC_TIME_EARLY`` + ``FILL_TIME_NEVER`` and writes each rank's
-    disjoint byte block asynchronously on a ``max_workers=1`` background thread
-    using pure POSIX ``os.pwritev``/``os.pwrite`` (ZERO MPI / HDF5 / JAX / NCCL
-    on the worker thread), overlapping ``q`` writes behind ``q + 1`` probe Dyson
-    while keeping the file 100% standard contiguous HDF5 readable by both POSIX
-    ``os.preadv`` and ``SlabIO``.  Automatically falls back to ``SlabIO`` when
-    ``use_posix=False``, host RAM headroom is tight, or datasets are non-contiguous.
+    and host headroom suffices), routes through :class:`file_io.slab_io.SlabIO`
+    early-allocated contiguous async POSIX mode (``early_alloc=True`` +
+    ``prepare_contig_write()`` / ``write_contig_batch()`` +
+    ``SlabIO.open_contig_local()``), overlapping ``q`` writes behind ``q + 1``
+    probe Dyson while keeping the file 100% standard contiguous HDF5.
+    Automatically falls back to PHDF5 ``SlabIO`` when ``use_posix=False``, host
+    RAM headroom is tight, or datasets are non-contiguous.
     """
 
     def __init__(
@@ -531,24 +515,42 @@ class DiskPoleStore:
         self._io = None
         self._io_mode: str | None = None
         self._posix_offsets: dict[str, int] | None = None
-        self._posix_fd: int | None = None
-        self._posix_executor: ThreadPoolExecutor | None = None
-        self._posix_pending_fut = None
         self._posix_bufs: dict[str, dict] | None = None
-        self._posix_write_active: bool = False
         self._released = False
         if self.owned:
             _register_scratch_path(self.path)
 
     @property
     def posix_write_active(self) -> bool:
-        """True while the pure-POSIX async background writer is open."""
-        return bool(self._posix_write_active)
+        """True while ``SlabIO``'s contiguous async POSIX writer is active."""
+        return bool(self._io is not None and self._io.d2h_done_on_submit)
 
     @property
     def posix_offsets(self) -> dict[str, int] | None:
-        """Cached contiguous HDF5 dataset byte offsets when POSIX I/O is active."""
+        """Cached contiguous HDF5 dataset byte offsets when contiguous I/O is active."""
         return None if self._posix_offsets is None else dict(self._posix_offsets)
+
+    @property
+    def _posix_fd(self) -> int | None:
+        """Live POSIX file descriptor of the active contiguous writer (or ``None``)."""
+        io = self._io
+        if io is None:
+            return None
+        cw = getattr(io, "_contig_writer", None)
+        if cw is not None:
+            return getattr(cw, "_fd", None)
+        return getattr(io, "_fd", None)
+
+    @property
+    def _posix_executor(self):
+        """Live background executor of the active contiguous writer (or ``None``)."""
+        io = self._io
+        if io is None:
+            return None
+        cw = getattr(io, "_contig_writer", None)
+        if cw is not None:
+            return getattr(cw, "_executor", None)
+        return getattr(io, "_executor", None)
 
     def _dataset_specs(self) -> dict[str, tuple[tuple[int, ...], np.dtype]]:
         ds_shape = (self.n_p, self.n_q, self.world, self.ml, self.nl)
@@ -565,39 +567,10 @@ class DiskPoleStore:
             )
         return specs
 
-    def _posix_row_offset(
-        self,
-        offsets: dict[str, int],
-        name: str,
-        *,
-        p_idx: int,
-        q_idx: int,
-        rank_idx: int,
-        r0: int = 0,
-    ) -> int:
-        if name == "valid_mask_bits":
-            row_bytes = self.n_words * 4
-            tile_bytes = self.ml * row_bytes
-            return (
-                int(offsets[name])
-                + (int(q_idx) * self.world + int(rank_idx)) * tile_bytes
-                + int(r0) * row_bytes
-            )
-        dt = self.omega_dtype if name == "Omega" else self.b_dtype
-        row_bytes = self.nl * int(dt.itemsize)
-        tile_bytes = self.ml * row_bytes
-        return (
-            int(offsets[name])
-            + (((int(p_idx) * self.n_q) + int(q_idx)) * self.world + int(rank_idx)) * tile_bytes
-            + int(r0) * row_bytes
-        )
-
     def _can_use_posix_write(self) -> bool:
-        from file_io.restart_bundle import _is_native_byteorder
-
         if self._use_posix is False:
             return False
-        if not (_is_native_byteorder(self.omega_dtype) and _is_native_byteorder(self.b_dtype)):
+        if not (_is_native_dtype(self.omega_dtype) and _is_native_dtype(self.b_dtype)):
             return False
         if self._use_posix is True:
             return True
@@ -638,95 +611,6 @@ class DiskPoleStore:
                 bufs["B_odd"][dev] = od_b
         self._posix_bufs = bufs
         return bufs
-
-    def _flush_posix_write(self) -> None:
-        fut = self._posix_pending_fut
-        self._posix_pending_fut = None
-        if fut is not None:
-            fut.result()
-
-    def _teardown_posix_write(self, *, fsync_and_commit: bool, suppress_worker_err: bool) -> None:
-        from file_io.restart_bundle import commit_posix_h5_file
-
-        worker_err = None
-        if self._posix_pending_fut is not None:
-            fut = self._posix_pending_fut
-            self._posix_pending_fut = None
-            try:
-                fut.result()
-            except BaseException as exc:  # noqa: BLE001
-                worker_err = exc
-        if self._posix_executor is not None:
-            ex = self._posix_executor
-            self._posix_executor = None
-            ex.shutdown(wait=True)
-        if self._posix_fd is not None:
-            fd = self._posix_fd
-            self._posix_fd = None
-            try:
-                if fsync_and_commit and worker_err is None:
-                    os.fsync(fd)
-            finally:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        self._posix_bufs = None
-        was_active = self._posix_write_active
-        self._posix_write_active = False
-        if worker_err is not None and not suppress_worker_err:
-            raise worker_err
-        if fsync_and_commit and was_active and worker_err is None:
-            commit_posix_h5_file(self.path, stage="disk_poles.posix_commit")
-
-    def _pwrite_1q_posix_worker(
-        self,
-        p_idx: int,
-        q_idx: int,
-        write_valid: bool,
-        write_odd: bool,
-    ) -> None:
-        """Pure-host POSIX worker thread: ZERO MPI / HDF5 / JAX / NCCL calls."""
-        from file_io.restart_bundle import _pwrite_exact
-
-        fd = self._posix_fd
-        offsets = self._posix_offsets
-        bufs = self._posix_bufs
-        if fd is None or offsets is None or bufs is None:
-            raise RuntimeError("DiskPoleStore POSIX writer is closed")
-        for dev, rank_idx in self._local_dev_ranks:
-            om_buf = bufs["Omega"][dev]
-            _pwrite_exact(
-                fd,
-                om_buf,
-                self._posix_row_offset(offsets, "Omega", p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx),
-                int(om_buf.nbytes),
-            )
-            b_buf = bufs["B"][dev]
-            _pwrite_exact(
-                fd,
-                b_buf,
-                self._posix_row_offset(offsets, "B", p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx),
-                int(b_buf.nbytes),
-            )
-            if write_valid:
-                vm_buf = bufs["valid_mask_bits"][dev]
-                _pwrite_exact(
-                    fd,
-                    vm_buf,
-                    self._posix_row_offset(
-                        offsets, "valid_mask_bits", p_idx=0, q_idx=q_idx, rank_idx=rank_idx
-                    ),
-                    int(vm_buf.nbytes),
-                )
-            if write_odd:
-                od_buf = bufs["B_odd"][dev]
-                _pwrite_exact(
-                    fd,
-                    od_buf,
-                    self._posix_row_offset(offsets, "B_odd", p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx),
-                    int(od_buf.nbytes),
-                )
 
     def _stage_1q_field_to_bufs(self, name: str, arr_1q: jax.Array, bufs: dict[str, dict]) -> None:
         """Stage a 1-q ``P(None, 'x', 'y')`` GPU array into reusable host buffers in ``<= 256 MiB`` strips."""
@@ -788,40 +672,31 @@ class DiskPoleStore:
         return elems * bpe + valid_b
 
     def open_write(self) -> "DiskPoleStore":
-        """Open the backing POSIX early-alloc writer (or ``SlabIO(mode='w')`` fallback) and create datasets."""
+        """Open ``SlabIO(mode='w')``, enabling async contiguous POSIX mode when eligible."""
+        from file_io.slab_io import SlabIO
+
         if self._released:
             raise RuntimeError("DiskPoleStore: cannot open after release()")
         if self._io is not None:
             self.close_io()
-        if self._posix_write_active:
-            self._teardown_posix_write(fsync_and_commit=False, suppress_worker_err=True)
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        if self._can_use_posix_write():
-            from file_io.restart_bundle import create_contiguous_datasets_early_alloc
-
-            offsets = create_contiguous_datasets_early_alloc(
+        want_contig = self._can_use_posix_write()
+        specs = self._dataset_specs()
+        if want_contig:
+            io = SlabIO.open_contig_writer(
                 self.path,
-                self._dataset_specs(),
+                specs,
                 mesh=self.mesh_xy,
-                expected_bytes=self.expected_bytes,
                 mode="w",
+                expected_bytes=self.expected_bytes,
+                reuse_matching=False,
+                commit_on_close=True,
             )
-            fd = os.open(self.path, os.O_RDWR)
-            try:
-                ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lorrax-pole-pwrite")
-            except BaseException:
-                os.close(fd)
-                raise
-            self._posix_offsets = offsets
-            self._posix_fd = fd
-            self._posix_executor = ex
-            self._posix_pending_fut = None
+            self._posix_offsets = io.contig_offsets
+            self._io = io
+            self._io_mode = "w"
             self._posix_bufs = None
-            self._posix_write_active = True
             return self
-
-        from file_io.slab_io import SlabIO
-
         io = SlabIO(
             self.path,
             mode="w",
@@ -829,45 +704,35 @@ class DiskPoleStore:
             expected_bytes=self.expected_bytes,
         )
         try:
-            ds_shape = (self.n_p, self.n_q, self.world, self.ml, self.nl)
-            io.create_dataset("Omega", shape=ds_shape, dtype=self.omega_dtype)
-            io.create_dataset("B", shape=ds_shape, dtype=self.b_dtype)
-            if self.ordered:
-                io.create_dataset("B_odd", shape=ds_shape, dtype=self.b_dtype)
-            if self.has_valid:
-                io.create_dataset(
-                    "valid_mask_bits",
-                    shape=(self.n_q, self.world, self.ml, self.n_words),
-                    dtype=np.int32,
-                )
+            for name, (sh, dt) in specs.items():
+                io.create_dataset(name, shape=sh, dtype=dt, early_alloc=False)
         except BaseException:
+            io._context_error = RuntimeError("DiskPoleStore.open_write failed")
             io.close()
             raise
         self._io = io
         self._io_mode = "w"
+        self._posix_bufs = None
         return self
 
-    def open_posix_io(self, mode: str = "r") -> _PosixPoleIO | None:
-        """Open a rank-local POSIX fd over contiguous datasets (``None`` triggers ``SlabIO`` fallback)."""
+    def open_posix_io(self, mode: str = "r"):
+        """Open a rank-local contiguous ``SlabContigHandle`` (``None`` triggers PHDF5 ``SlabIO`` fallback)."""
+        from file_io.slab_io import SlabIO
+
         if self._released:
             raise RuntimeError("DiskPoleStore: store was already released")
         if self._use_posix is False:
             return None
-        if self._posix_offsets is None:
-            from file_io.restart_bundle import probe_contiguous_nd_datasets
-
-            offsets = probe_contiguous_nd_datasets(
-                self.path,
-                self._dataset_specs(),
-                mesh=self.mesh_xy,
-                require_committed=False,
-            )
-            if offsets is None:
-                return None
-            self._posix_offsets = offsets
-        flags = os.O_RDONLY if mode == "r" else os.O_RDWR
-        fd = os.open(self.path, flags)
-        return _PosixPoleIO(fd=fd, mode=mode, offsets=self._posix_offsets)
+        h = SlabIO.open_contig_local(
+            self.path,
+            self._dataset_specs(),
+            mode=mode,
+            mesh=self.mesh_xy,
+            require_committed=False,
+        )
+        if h is not None:
+            self._posix_offsets = h.offsets
+        return h
 
     def open_io(self, mode: str = "r"):
         """Open (or reuse) a ``SlabIO`` handle in ``'r'`` or ``'a'`` mode."""
@@ -888,24 +753,23 @@ class DiskPoleStore:
         io = self._io
         self._io = None
         self._io_mode = None
+        self._posix_bufs = None
         if io is not None:
             io.close()
 
     def finish_writes(self) -> None:
-        """Drain, fsync, barrier, and commit writes so the scratch file is readable globally."""
-        if self._posix_write_active:
-            self._teardown_posix_write(fsync_and_commit=True, suppress_worker_err=False)
-            return
+        """Drain, fsync, agree, barrier, and commit writes so the scratch file is readable globally."""
         if self._io is not None and self._io_mode in ("w", "a"):
             self._io.sync_writes()
         self.close_io()
 
     def release(self, *, unlink: bool | None = None) -> None:
-        """Close any open POSIX/``SlabIO`` handles and unlink the scratch file if owned."""
+        """Close any open ``SlabIO`` handle and unlink the scratch file if owned."""
         do_unlink = self.owned if unlink is None else bool(unlink)
         try:
-            if self._posix_write_active or self._posix_fd is not None or self._posix_executor is not None:
-                self._teardown_posix_write(fsync_and_commit=False, suppress_worker_err=True)
+            if self._io is not None and self._io_mode in ("w", "a"):
+                # Uncommitted teardown: drain worker threads & close fd without committing.
+                self._io._context_error = RuntimeError("DiskPoleStore.release")
             self.close_io()
         finally:
             self._released = True
@@ -974,10 +838,11 @@ class DiskPoleStore:
         delete: bool = True,
         overlap: bool = True,
     ) -> None:
-        """Write one ``q`` of ``(o_q, b_q[, g_q][, anti_q])`` via async POSIX pwrite or ``SlabIO``."""
-        if self._posix_write_active:
+        """Write one ``q`` of ``(o_q, b_q[, g_q][, anti_q])`` via ``SlabIO`` (async contig or PHDF5)."""
+        if self.posix_write_active:
+            io = self._io
             try:
-                self._flush_posix_write()
+                io.flush_contig()
                 bufs = self._ensure_posix_1q_bufs()
                 self._stage_1q_field_to_bufs("Omega", o_q, bufs)
                 if delete:
@@ -995,17 +860,19 @@ class DiskPoleStore:
                     self._stage_1q_field_to_bufs("B_odd", anti_q, bufs)
                     if delete:
                         _delete_array(anti_q)
-                if self._posix_executor is None:
-                    raise RuntimeError("DiskPoleStore.write_1q: POSIX executor closed")
-                self._posix_pending_fut = self._posix_executor.submit(
-                    self._pwrite_1q_posix_worker,
-                    int(p_idx),
-                    int(q_idx),
-                    write_valid,
-                    write_odd,
-                )
-                if not overlap:
-                    self._flush_posix_write()
+                blocks: list[tuple[str, tuple[int, ...], np.ndarray]] = []
+                p_i = int(p_idx)
+                q_i = int(q_idx)
+                for dev, rank_idx in self._local_dev_ranks:
+                    blocks.append(("Omega", (p_i, q_i, rank_idx, 0, 0), bufs["Omega"][dev]))
+                    blocks.append(("B", (p_i, q_i, rank_idx, 0, 0), bufs["B"][dev]))
+                    if write_valid:
+                        blocks.append(
+                            ("valid_mask_bits", (q_i, rank_idx, 0, 0), bufs["valid_mask_bits"][dev])
+                        )
+                    if write_odd:
+                        blocks.append(("B_odd", (p_i, q_i, rank_idx, 0, 0), bufs["B_odd"][dev]))
+                io.write_contig_batch(blocks, overlap=bool(overlap))
             finally:
                 if delete:
                     for arr in (o_q, b_q, g_q, anti_q):
@@ -1041,14 +908,9 @@ class DiskPoleStore:
         delete: bool = False,
     ) -> None:
         """Stream full 4D ``(n_p, n_q, mu_pad, mu_pad)`` GPU arrays in bounded strips."""
-        if self._posix_write_active:
-            from file_io.restart_bundle import _pwrite_exact
-
-            self._flush_posix_write()
-            fd = self._posix_fd
-            offsets = self._posix_offsets
-            if fd is None or offsets is None:
-                raise RuntimeError("DiskPoleStore.write_4d_arrays: POSIX writer not open")
+        if self.posix_write_active:
+            io = self._io
+            io.flush_contig()
             dev_to_rank = dict(self._local_dev_ranks)
             rep0 = NamedSharding(self.mesh_xy, P())
             pairs = [("Omega", Omega_p), ("B", B_p)]
@@ -1074,19 +936,17 @@ class DiskPoleStore:
                                 r0_d = _coll.device_put_process_local_cached(np.int32(r0), rep0)
                                 slab = prog(arr, p_d, q_d, r0_d)
                                 try:
-                                    for sh in slab.addressable_shards:
-                                        buf = np.ascontiguousarray(
-                                            np.asarray(sh.data, dtype=dt).reshape(h, self.nl)
-                                        )
-                                        off = self._posix_row_offset(
-                                            offsets,
+                                    blocks = [
+                                        (
                                             name,
-                                            p_idx=p_i,
-                                            q_idx=q_i,
-                                            rank_idx=dev_to_rank[sh.device],
-                                            r0=r0,
+                                            (p_i, q_i, dev_to_rank[sh.device], r0, 0),
+                                            np.ascontiguousarray(
+                                                np.asarray(sh.data, dtype=dt).reshape(h, self.nl)
+                                            ),
                                         )
-                                        _pwrite_exact(fd, buf, off, int(buf.nbytes))
+                                        for sh in slab.addressable_shards
+                                    ]
+                                    io.write_contig_batch(blocks, overlap=False)
                                 finally:
                                     _delete_array(slab)
                     if delete:
@@ -1138,7 +998,7 @@ class DiskPoleStore:
 
     def read_q_row_strip_posix(
         self,
-        posix_io: _PosixPoleIO,
+        posix_io,
         q_idx: int,
         r0: int,
         r1: int,
@@ -1147,20 +1007,17 @@ class DiskPoleStore:
         p_idx: int = 0,
         devices: Sequence | None = None,
     ) -> dict[str, dict | None]:
-        """Read ``[r0:r1, :]`` local NumPy strips directly via pure POSIX ``os.preadv`` (0 GPU bounce)."""
-        from file_io.restart_bundle import _pread_exact
-
+        """Read ``[r0:r1, :]`` local NumPy strips via ``SlabContigHandle`` (0 GPU bounce)."""
         h = int(r1) - int(r0)
-        fd = posix_io.fd
-        offsets = posix_io.offsets
-        if fd is None:
-            raise RuntimeError("DiskPoleStore.read_q_row_strip_posix: handle closed")
         dev_ranks = (
             self._local_dev_ranks
             if devices is None
             else [(d, r) for d, r in self._local_dev_ranks if d in devices]
         )
         out: dict[str, dict | None] = {}
+        p_i = int(p_idx)
+        q_i = int(q_idx)
+        r0_i = int(r0)
         for f in fields:
             if f == "valid_mask":
                 if not self.has_valid:
@@ -1168,23 +1025,21 @@ class DiskPoleStore:
                     continue
                 dmap: dict = {}
                 for dev, rank_idx in dev_ranks:
-                    w_buf = np.empty((h, self.n_words), dtype=np.int32, order="C")
-                    off = self._posix_row_offset(
-                        offsets, "valid_mask_bits", p_idx=0, q_idx=q_idx, rank_idx=rank_idx, r0=r0
+                    w_buf = posix_io.read_block(
+                        "valid_mask_bits",
+                        (q_i, rank_idx, r0_i, 0),
+                        (h, self.n_words),
                     )
-                    _pread_exact(fd, w_buf, off, int(w_buf.nbytes))
                     dmap[dev] = unpack_bool_mask_bits_np(w_buf, col_start=0, n_cols=self.nl)
                 out[f] = dmap
             else:
-                dt = self.omega_dtype if f == "Omega" else self.b_dtype
                 dmap = {}
                 for dev, rank_idx in dev_ranks:
-                    buf = np.empty((h, self.nl), dtype=dt, order="C")
-                    off = self._posix_row_offset(
-                        offsets, f, p_idx=p_idx, q_idx=q_idx, rank_idx=rank_idx, r0=r0
+                    dmap[dev] = posix_io.read_block(
+                        f,
+                        (p_i, q_i, rank_idx, r0_i, 0),
+                        (h, self.nl),
                     )
-                    _pread_exact(fd, buf, off, int(buf.nbytes))
-                    dmap[dev] = buf
                 out[f] = dmap
         return out
 
@@ -1199,10 +1054,12 @@ class DiskPoleStore:
     ):
         """Yield ``(r0, r1, field_to_dev_map)`` of local NumPy strips ``(h, nl)`` (0 all-gather).
 
-        Uses pure POSIX ``os.preadv`` when ``io`` is a :class:`_PosixPoleIO` (or when
-        ``io is None`` and contiguous offsets are available), falling back seamlessly to
-        ``SlabIO`` otherwise.
+        Uses contiguous ``SlabContigHandle`` when ``io`` is a ``SlabContigHandle`` (or
+        when ``io is None`` and contiguous offsets are available), falling back seamlessly
+        to PHDF5 ``SlabIO`` otherwise.
         """
+        from file_io.slab_io import SlabContigHandle
+
         own_io = io is None
         own_posix = False
         if own_io:
@@ -1227,7 +1084,7 @@ class DiskPoleStore:
         cap = int(self.write_strip_cap_bytes if strip_bytes is None else strip_bytes)
         sr = max(1, min(self.ml, cap // max(1, self.nl * max(1, bpe))))
         try:
-            if isinstance(h_io, _PosixPoleIO):
+            if isinstance(h_io, SlabContigHandle):
                 for r0 in range(0, self.ml, sr):
                     h = min(sr, self.ml - r0)
                     r1 = r0 + h
@@ -1291,38 +1148,37 @@ class DiskPoleStore:
         p_idx: int = 0,
         field_maps: dict[str, dict],
     ) -> None:
-        """Write local NumPy ``{dev: (h, nl)}`` strips back via POSIX ``os.pwritev`` or ``SlabIO``."""
+        """Write local NumPy ``{dev: (h, nl)}`` strips back via ``SlabContigHandle`` or ``SlabIO``."""
+        from file_io.slab_io import SlabContigHandle
+
         h = int(r1) - int(r0)
         if h <= 0:
             return
-        if isinstance(io, _PosixPoleIO) or (io is None and self._posix_write_active):
-            from file_io.restart_bundle import _pwrite_exact
-
-            if isinstance(io, _PosixPoleIO):
-                fd = io.fd
-                offsets = io.offsets
-            else:
-                self._flush_posix_write()
-                fd = self._posix_fd
-                offsets = self._posix_offsets
-            if fd is None or offsets is None:
-                raise RuntimeError("DiskPoleStore.write_q_row_strip_np: POSIX handle closed")
+        if isinstance(io, SlabContigHandle):
             dev_to_rank = dict(self._local_dev_ranks)
+            p_i = int(p_idx)
+            q_i = int(q_idx)
+            r0_i = int(r0)
             for name, dev_map in field_maps.items():
                 if not dev_map:
                     continue
-                dt = self.omega_dtype if name == "Omega" else self.b_dtype
                 for dev, arr in dev_map.items():
-                    buf = np.ascontiguousarray(arr, dtype=dt)
-                    off = self._posix_row_offset(
-                        offsets,
-                        name,
-                        p_idx=p_idx,
-                        q_idx=q_idx,
-                        rank_idx=dev_to_rank[dev],
-                        r0=r0,
-                    )
-                    _pwrite_exact(fd, buf, off, int(buf.nbytes))
+                    io.write_block(name, (p_i, q_i, dev_to_rank[dev], r0_i, 0), arr)
+            return
+        if io is None and self.posix_write_active:
+            dev_to_rank = dict(self._local_dev_ranks)
+            p_i = int(p_idx)
+            q_i = int(q_idx)
+            r0_i = int(r0)
+            blocks = []
+            for name, dev_map in field_maps.items():
+                if not dev_map:
+                    continue
+                for dev, arr in dev_map.items():
+                    blocks.append((name, (p_i, q_i, dev_to_rank[dev], r0_i, 0), arr))
+            if blocks:
+                self._io.flush_contig()
+                self._io.write_contig_batch(blocks, overlap=False)
             return
 
         local_devs = _coll._ordered_local_devices(
@@ -3124,8 +2980,17 @@ def finalize_disk_gn_ppm_fit(
                                     p_rw, q, r0, r1, p_idx=0, field_maps=w_maps
                                 )
                     p_rw.fsync()
+            except BaseException as exc:
+                _fsync_err = exc
+            else:
+                _fsync_err = None
             finally:
                 p_rw.close()
+            _coll.agree_io_error(
+                _fsync_err,
+                path=store.path,
+                stage="disk_poles.posix_finalize_update",
+            )
             _coll.barrier("disk_poles.posix_finalize_update")
         else:
             a_io = store.open_io("a")

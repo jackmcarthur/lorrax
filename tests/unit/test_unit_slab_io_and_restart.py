@@ -859,7 +859,8 @@ def test_guard_readers_give_up_within_seconds(tmp_path):
     assert probe.exists and not probe.readable
     assert "truncated file" in probe.error
     t0 = time.monotonic()
-    assert read_coulomb_policy_from_h5(str(p)) is None
+    with pytest.raises(OSError, match="open_h5_settled"):
+        read_coulomb_policy_from_h5(str(p))
     t_guard = time.monotonic() - t0
     # Bounded by the guard wait, not the 60 s default.
     assert 4.0 < t_probe < commit_state.GUARD_SETTLE_S + 5.0, t_probe

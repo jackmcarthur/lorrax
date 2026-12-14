@@ -1609,15 +1609,11 @@ DIGEST_CHUNK_BYTES = 256 << 20
 
 def _chunk_digests(path, size, rank, world):
     """This process's rows of the per-chunk SHA256 table (other rows zero)."""
-    rows = np.zeros((max(1, -(-int(size) // DIGEST_CHUNK_BYTES)), 32), dtype=np.uint8)
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        for c in range(rank, rows.shape[0], world):
-            chunk = os.pread(fd, DIGEST_CHUNK_BYTES, c * DIGEST_CHUNK_BYTES)
-            rows[c] = np.frombuffer(hashlib.sha256(chunk).digest(), dtype=np.uint8)
-    finally:
-        os.close(fd)
-    return rows
+    from file_io.commit_state import file_chunk_digests
+
+    return file_chunk_digests(
+        path, size, rank, world, chunk_bytes=DIGEST_CHUNK_BYTES,
+    )
 
 
 def resource_digest(path):
@@ -2112,7 +2108,15 @@ def _build_local_coulomb_cached(mesh_xy, n_packed: int, n_logical: int, dense_la
 
 def _coulomb_algebra(mesh_xy, n_packed, n_logical, layout, room=None, nb=None):
     """One cached service plan for H=V^(1/2) and its supported inverse."""
+    from .gw_config import linalg_resolution
     eff_nb = int(mesh_xy.size) if nb is None else max(1, int(nb))
+    resolution = linalg_resolution({"linalg": layout})
+    # Resolve dynamic collective memory room OUTSIDE @lru_cache so:
+    # (1) a stale HBM probe is never frozen under key (..., None, ...), and
+    # (2) an all-rank collective never executes conditionally on LRU hit/miss.
+    if resolution.layout == "local" and room is None:
+        from common.gpu_utils import shared_device_room
+        room = shared_device_room("tangential bank Coulomb root eigh")
     return _coulomb_algebra_cached(
         mesh_xy, int(n_packed), int(n_logical), layout, _quantize_room(room), eff_nb)
 
@@ -2175,8 +2179,10 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
 
     if resolution.layout == "local":
         if room is None:
-            from common.gpu_utils import shared_device_room
-            room = _quantize_room(shared_device_room("tangential bank Coulomb root eigh"))
+            raise ValueError(
+                "GATE coulomb_algebra_room_unresolved: _coulomb_algebra_cached requires "
+                "quantized room resolved by caller _coulomb_algebra() outside @lru_cache."
+            )
         dec = decide_route(
             "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
             room=int(room), workspace_bytes=ws_coul,
@@ -2727,7 +2733,7 @@ class _DirectMomentCarrier:
             self.carry = None
         return totals
 
-    def release(self):
+    def release(self, *, suppress_error: bool = False):
         self.carry = None
 
 
@@ -2811,28 +2817,32 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
             n_out=n_batch * n_out, q=int(width), segments=seg_list, tile=tile_shape)
         if not bank.fits:
             return None
-        order = _moment_batch_major(mesh_xy, n_out, int(width), n_batch)
-        outputs = [(r, r) for r in range(n_batch * n_out)]
-        live = ledger.live_stages
-        in_flight = (bank.in_flight * 2 * n_batch * int(width) * n_out * 16
-                     * max(r * c for r, c, _ in seg_list))
-        carries, _ = _reserve(meta, "moment_pass_carry", 0, in_flight, book=False)
-        ledger.live_stages = live + (carries,)
-        memory.book(memory.priced(
-            in_flight, "moment passes in flight (carry and its batch-major copy)",
-            increment=True))
-        passes = _passes_ahead(bank.shapes, (n_out, nq), mesh_xy, common, tail, pass_builder)
-        from common.collectives import device_put_process_local_cached
-        rep0 = NamedSharding(mesh_xy, P())
-        for p, (k_p, fix_p, shape) in enumerate(passes):
-            carry = _group_zeros(mesh_xy, shape)
-            p_d = device_put_process_local_cached(np.int32(p), rep0)
-            carry = execute(k_p, common + tuple(fix_p) + tail + (carry, p_d),
-                            "moment_correlation", runtime_bytes=scratch)
-            bank.put(p, order(carry), outputs)
-            del carry
-        bank.commit()
-        ledger.live_stages = live
+        try:
+            order = _moment_batch_major(mesh_xy, n_out, int(width), n_batch)
+            outputs = [(r, r) for r in range(n_batch * n_out)]
+            live = ledger.live_stages
+            in_flight = (bank.in_flight * 2 * n_batch * int(width) * n_out * 16
+                         * max(r * c for r, c, _ in seg_list))
+            carries, _ = _reserve(meta, "moment_pass_carry", 0, in_flight, book=False)
+            ledger.live_stages = live + (carries,)
+            memory.book(memory.priced(
+                in_flight, "moment passes in flight (carry and its batch-major copy)",
+                increment=True))
+            passes = _passes_ahead(bank.shapes, (n_out, nq), mesh_xy, common, tail, pass_builder)
+            from common.collectives import device_put_process_local_cached
+            rep0 = NamedSharding(mesh_xy, P())
+            for p, (k_p, fix_p, shape) in enumerate(passes):
+                carry = _group_zeros(mesh_xy, shape)
+                p_d = device_put_process_local_cached(np.int32(p), rep0)
+                carry = execute(k_p, common + tuple(fix_p) + tail + (carry, p_d),
+                                "moment_correlation", runtime_bytes=scratch)
+                bank.put(p, order(carry), outputs)
+                del carry
+            bank.commit()
+            ledger.live_stages = live
+        except BaseException:
+            bank.release(suppress_error=True)
+            raise
         receipt["correlation_count"] += n_nodes
         receipt["moment_stream"] = dict(
             bank.receipt(), passes=len(bank.shapes), nodes=n_nodes,
@@ -3004,130 +3014,135 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
             if streamed is not None:
                 streamed, finish = streamed
             receipt["seconds"]["moment_stream"] = time.monotonic() - stream_started
-    per_q = streamed_per_q if streamed is not None else (12 if ordered else 8)
-    if streamed is None:
-        qwidth = moment_width(per_q)
-    receipt["q_width"] = int(qwidth)
-    receipt["q_batches"] = [[q0, min(q0 + qwidth, len(qids))] for q0 in range(0, len(qids), qwidth)]
-    # A batch's read-back and split run in turn beside the same residents: one part, the larger.
-    direct_moments = isinstance(streamed, _DirectMomentCarrier)
-    runs = (None if streamed is None or direct_moments else streamed.reader(
-        [(j * n_total, (j + 1) * n_total) for j in range(len(receipt["q_batches"]))],
-        run=partial(_run_priced, label="moment correlations")))
-    # The q batches in their own section. Each program a batch runs is priced by its own
-    # executable in its dispatch section (bank.dispatch.coulomb_sqrt, .moment_dyson); the
-    # batch's ledger row admits its outputs and is no price of this section.
-    q_batches = receipt["q_batches"]
-    with timing.section("bank.moment_batches"):
-        moment_prog = None
-        if q_batches:
-            moment_prog = LoopProgress(
-                len(q_batches),
-                title="response moments M1/M3",
-                item_name="q-batch",
-                max_updates=min(len(q_batches), 10),
-                quiet_single=True,
-            )
-            moment_prog.start()
-        for q0 in range(0,len(qids),qwidth):
-            q1 = min(q0+qwidth,len(qids))
-            ledger.live_stages = ambient
-            name,_ = _reserve(meta,"bank_outputs_moments",(per_q*(q1-q0)+16)*face_bytes, book=False)
-            ledger.live_stages = ambient+(name,)
-            complete = np.asarray(header["moment_written"])[q0:q1].all()
-            if complete and support_policy is not None:
-                # A partially completed bank can resume without its atomically
-                # committed per-q support receipt. Its stored Mj are *dressed*.
-                # Recover only the three equal-time terms in bare O0 and A0;
-                # the completed four physical moment arrays stay untouched.
-                with _moment_phase(receipt, "support_recovery"):
-                    h, _, _ = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0, q1), execute)
-                    a0, o0, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids[q0:q1]),
-                                                   execute=execute, ordered=True, first_pair_only=True)
-                    record_support(execute(moments.term, (h, o0), "moment_dyson"),
-                                   execute(moments.term, (h, a0), "moment_dyson"))
-                    del h, o0, a0
-                    receipt["correlation_count"] += 3
-            if not complete:
-                # The roots first: their factorization runs beside no total.
-                with _moment_phase(receipt, "coulomb"):
-                    h, hi, ranks = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0,q1), execute)
-                    del hi
-                with _moment_phase(receipt, "correlations"):
-                    if direct_moments:
-                        totals = streamed.take_batch(q0, q1)
-                        a0, a1, o0, o1 = totals if ordered else (*totals, None, None)
-                        del totals
-                    elif runs is not None:
-                        run = next(runs)
-                        totals = _batch_totals(run, finish, _moment_batch_split(mesh_xy, n_total, q1 - q0))
-                        del run
-                        a0, a1, o0, o1 = totals if ordered else (*totals, None, None)
-                        del totals
-                    elif ordered:
-                        a0, a1, o0, o1, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy,
-                            q_ids=tuple(qids[q0:q1]), execute=execute, ordered=True, vertex=vertex)
-                    else:
-                        a0, a1, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy,
-                                                  q_ids=tuple(qids[q0:q1]), execute=execute)
-                    # The batch's totals finish here, so their device time is theirs.
-                    timing.stage_wait((a0, a1) + ((o0, o1) if ordered else ()))
-                if _bank_strict_diagnostics(config):
-                    with _moment_phase(receipt, "diagnostics"):
-                        _check_bare_hermitian(mesh_xy, q0, receipt, A0=a0, A1=a1)
-                operands = (h,a0,a1,o0,o1) if ordered else (h,a0,a1)
-                with _moment_phase(receipt, "dyson"):
-                    result = (ordered_moments(moments, execute, *operands,
-                                              support=record_support if support_policy is not None else None) if ordered and vertex is None
-                              else execute(moments, operands + (() if vertex is None else (contact,)),
-                                           "moment_dyson"))
-                    timing.stage_wait(result)
-                names = (("constant", "M0", "M1", "M2", "M3") if vertex is not None else
-                         (("M0", "M1", "M2", "M3") if ordered else ("M1", "M3")))
-                values = dict(zip(names,result))
-                if direct_head is not None and q0 == 0:
-                    if int(qids[0]) != 0:
-                        raise ValueError("GATE photon_direct_gamma_parent: Γ is not the first q parent")
-                    from .photon_direct_head import add_direct_gamma_field
-                    for name, coefficient in (("constant", direct_head["constant"]),
-                            *((f"M{i}", direct_head["moments"][i]) for i in range(4))):
-                        values[name] = add_direct_gamma_field(values[name], coefficient,
-                            gamma_vectors=direct_head["gamma_vectors"],
-                            layout=bank_io["photon_layout"], mesh=mesh_xy)
-                if ordered and _bank_strict_diagnostics(config):
-                    with _moment_phase(receipt, "diagnostics"):
-                        _record_odd_moments(q0, *(values[name] for name in ("M0", "M1", "M2", "M3")),
-                                            receipt)
-                # One write for a fresh batch; partial restarts group identical
-                # commit masks so no already committed field is overwritten.
-                marked = np.asarray(header["moment_written"], bool)[q0:q1]
-                edges = np.r_[0, 1+np.flatnonzero(np.any(marked[1:] != marked[:-1],axis=1)), q1-q0]
-                fields = ("M1", "M3", "M0", "M2", "constant")[:marked.shape[1]]
-                for lo,hi in zip(edges[:-1],edges[1:]):
-                    if marked[lo].all():
-                        continue
-                    span = (int(q0+lo),int(q0+hi))
-                    full_q = (int(lo) == 0 and int(hi) == int(q1 - q0))
-                    io_started = time.monotonic()
-                    header = write_tangential_bank(bank_io["path"], q_span=span,
-                        **{name: (values[name] if full_q else _q_span_slice(values[name], int(lo), int(hi), mesh_xy))
-                           for i,name in enumerate(fields) if not marked[lo,i]},
-                        meta=meta, expected_identity=bank_io["identity"], mesh_xy=mesh_xy)
-                    receipt["seconds"]["io"] = receipt["seconds"].get("io",0.)+time.monotonic()-io_started
-                    receipt["batches"].append(dict(q_span=span,support_ranks=ranks[lo:hi]))
-                del h,a0,a1,operands,result,values
-                if ordered:
-                    del o0,o1
-                if runs is None and not direct_moments:
-                    receipt["correlation_count"] += 10 if ordered else 6
+    try:
+        per_q = streamed_per_q if streamed is not None else (12 if ordered else 8)
+        if streamed is None:
+            qwidth = moment_width(per_q)
+        receipt["q_width"] = int(qwidth)
+        receipt["q_batches"] = [[q0, min(q0 + qwidth, len(qids))] for q0 in range(0, len(qids), qwidth)]
+        # A batch's read-back and split run in turn beside the same residents: one part, the larger.
+        direct_moments = isinstance(streamed, _DirectMomentCarrier)
+        runs = (None if streamed is None or direct_moments else streamed.reader(
+            [(j * n_total, (j + 1) * n_total) for j in range(len(receipt["q_batches"]))],
+            run=partial(_run_priced, label="moment correlations")))
+        # The q batches in their own section. Each program a batch runs is priced by its own
+        # executable in its dispatch section (bank.dispatch.coulomb_sqrt, .moment_dyson); the
+        # batch's ledger row admits its outputs and is no price of this section.
+        q_batches = receipt["q_batches"]
+        with timing.section("bank.moment_batches"):
+            moment_prog = None
+            if q_batches:
+                moment_prog = LoopProgress(
+                    len(q_batches),
+                    title="response moments M1/M3",
+                    item_name="q-batch",
+                    max_updates=min(len(q_batches), 10),
+                    quiet_single=True,
+                )
+                moment_prog.start()
+            for q0 in range(0,len(qids),qwidth):
+                q1 = min(q0+qwidth,len(qids))
+                ledger.live_stages = ambient
+                name,_ = _reserve(meta,"bank_outputs_moments",(per_q*(q1-q0)+16)*face_bytes, book=False)
+                ledger.live_stages = ambient+(name,)
+                complete = np.asarray(header["moment_written"])[q0:q1].all()
+                if complete and support_policy is not None:
+                    # A partially completed bank can resume without its atomically
+                    # committed per-q support receipt. Its stored Mj are *dressed*.
+                    # Recover only the three equal-time terms in bare O0 and A0;
+                    # the completed four physical moment arrays stay untouched.
+                    with _moment_phase(receipt, "support_recovery"):
+                        h, _, _ = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0, q1), execute)
+                        a0, o0, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids[q0:q1]),
+                                                       execute=execute, ordered=True, first_pair_only=True)
+                        record_support(execute(moments.term, (h, o0), "moment_dyson"),
+                                       execute(moments.term, (h, a0), "moment_dyson"))
+                        del h, o0, a0
+                        receipt["correlation_count"] += 3
+                if not complete:
+                    # The roots first: their factorization runs beside no total.
+                    with _moment_phase(receipt, "coulomb"):
+                        h, hi, ranks = _coulomb_batch(meta, config, bank_io, mesh_xy, (q0,q1), execute)
+                        del hi
+                    with _moment_phase(receipt, "correlations"):
+                        if direct_moments:
+                            totals = streamed.take_batch(q0, q1)
+                            a0, a1, o0, o1 = totals if ordered else (*totals, None, None)
+                            del totals
+                        elif runs is not None:
+                            run = next(runs)
+                            totals = _batch_totals(run, finish, _moment_batch_split(mesh_xy, n_total, q1 - q0))
+                            del run
+                            a0, a1, o0, o1 = totals if ordered else (*totals, None, None)
+                            del totals
+                        elif ordered:
+                            a0, a1, o0, o1, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy,
+                                q_ids=tuple(qids[q0:q1]), execute=execute, ordered=True, vertex=vertex)
+                        else:
+                            a0, a1, _ = exact_bare_moments(wfns, meta, mesh_xy=mesh_xy,
+                                                      q_ids=tuple(qids[q0:q1]), execute=execute)
+                        # The batch's totals finish here, so their device time is theirs.
+                        timing.stage_wait((a0, a1) + ((o0, o1) if ordered else ()))
+                    if _bank_strict_diagnostics(config):
+                        with _moment_phase(receipt, "diagnostics"):
+                            _check_bare_hermitian(mesh_xy, q0, receipt, A0=a0, A1=a1)
+                    operands = (h,a0,a1,o0,o1) if ordered else (h,a0,a1)
+                    with _moment_phase(receipt, "dyson"):
+                        result = (ordered_moments(moments, execute, *operands,
+                                                  support=record_support if support_policy is not None else None) if ordered and vertex is None
+                                  else execute(moments, operands + (() if vertex is None else (contact,)),
+                                               "moment_dyson"))
+                        timing.stage_wait(result)
+                    names = (("constant", "M0", "M1", "M2", "M3") if vertex is not None else
+                             (("M0", "M1", "M2", "M3") if ordered else ("M1", "M3")))
+                    values = dict(zip(names,result))
+                    if direct_head is not None and q0 == 0:
+                        if int(qids[0]) != 0:
+                            raise ValueError("GATE photon_direct_gamma_parent: Γ is not the first q parent")
+                        from .photon_direct_head import add_direct_gamma_field
+                        for name, coefficient in (("constant", direct_head["constant"]),
+                                *((f"M{i}", direct_head["moments"][i]) for i in range(4))):
+                            values[name] = add_direct_gamma_field(values[name], coefficient,
+                                gamma_vectors=direct_head["gamma_vectors"],
+                                layout=bank_io["photon_layout"], mesh=mesh_xy)
+                    if ordered and _bank_strict_diagnostics(config):
+                        with _moment_phase(receipt, "diagnostics"):
+                            _record_odd_moments(q0, *(values[name] for name in ("M0", "M1", "M2", "M3")),
+                                                receipt)
+                    # One write for a fresh batch; partial restarts group identical
+                    # commit masks so no already committed field is overwritten.
+                    marked = np.asarray(header["moment_written"], bool)[q0:q1]
+                    edges = np.r_[0, 1+np.flatnonzero(np.any(marked[1:] != marked[:-1],axis=1)), q1-q0]
+                    fields = ("M1", "M3", "M0", "M2", "constant")[:marked.shape[1]]
+                    for lo,hi in zip(edges[:-1],edges[1:]):
+                        if marked[lo].all():
+                            continue
+                        span = (int(q0+lo),int(q0+hi))
+                        full_q = (int(lo) == 0 and int(hi) == int(q1 - q0))
+                        io_started = time.monotonic()
+                        header = write_tangential_bank(bank_io["path"], q_span=span,
+                            **{name: (values[name] if full_q else _q_span_slice(values[name], int(lo), int(hi), mesh_xy))
+                               for i,name in enumerate(fields) if not marked[lo,i]},
+                            meta=meta, expected_identity=bank_io["identity"], mesh_xy=mesh_xy)
+                        receipt["seconds"]["io"] = receipt["seconds"].get("io",0.)+time.monotonic()-io_started
+                        receipt["batches"].append(dict(q_span=span,support_ranks=ranks[lo:hi]))
+                    del h,a0,a1,operands,result,values
+                    if ordered:
+                        del o0,o1
+                    if runs is None and not direct_moments:
+                        receipt["correlation_count"] += 10 if ordered else 6
+                if moment_prog is not None:
+                    moment_prog.step()
             if moment_prog is not None:
-                moment_prog.step()
-        if moment_prog is not None:
-            moment_prog.finish()
-    if streamed is not None:
-        for key, value in streamed.seconds.items():
-            receipt["seconds"]["moment_stream_" + key] = value
-        streamed.release()
+                moment_prog.finish()
+        if streamed is not None:
+            for key, value in streamed.seconds.items():
+                receipt["seconds"]["moment_stream_" + key] = value
+            streamed.release()
+            streamed = None
+    finally:
+        if streamed is not None:
+            streamed.release(suppress_error=True)
     ledger.live_stages = ambient
     receipt["completion"] = bool(np.asarray(header["moment_written"]).all())
     return _finish_receipt(receipt,meta,header,started)
@@ -4779,11 +4794,17 @@ def response_bank_residence(meta, *, segments, n_samples, carry_per_sample, grou
         return "device", dict(receipt, reason="every sample fits one group on the devices")
     if segments is None:
         return "device", dict(receipt, reason="no row-pass engine on this stream; sample groups")
-    host_cap = int(host_bytes_per_process()) // 2
+    # host_reserved (e.g. a host-tier W bank created via MAP_POPULATE mmap) is
+    # ALREADY faulted into physical RAM and subtracted from live MemAvailable
+    # (and CPU lxkit.memory.room).  Add back 0.9 * host_reserved (full hr on CPU)
+    # before halving so we enforce (total + hr) <= 0.5 * 0.9 * M_0 instead of
+    # double-subtracting hr and collapsing to disk while 60%+ RAM is free.
+    hr = max(0, int(host_reserved))
+    host_cap = int(host_bytes_per_process() + 0.9 * hr) // 2
     if jax.default_backend() == "cpu":
         from lxkit import memory as _lx_memory
-        host_cap = min(host_cap, max(0, int(_lx_memory.room(bucketed=False)) // 2))
-    receipt["half_host_budget_bytes_per_rank"] = host_cap - int(host_reserved)
+        host_cap = min(host_cap, max(0, int(_lx_memory.room(bucketed=False) + hr) // 2))
+    receipt["half_host_budget_bytes_per_rank"] = host_cap - hr
     if total <= receipt["half_host_budget_bytes_per_rank"]:
         return "host", dict(receipt, reason="streamed; fits half the host budget")
     return "file", dict(receipt, reason="streamed; exceeds half the host budget")
@@ -4805,6 +4826,21 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
     reads nothing else from it (``gw.tangential_directions.LineSelection``).
     Samples on the imaginary axis and held samples are stored dense.
     """
+    _sb_holder = [None]
+    try:
+        return _produce_sample_bank_impl(
+            wfns, meta, config, mesh_xy=mesh_xy, sym=sym, sample_plan=sample_plan,
+            bank_io=bank_io, vertex=vertex, contact=contact,
+            direct_head=direct_head, print_fn=print_fn, _sb_holder=_sb_holder,
+        )
+    finally:
+        if _sb_holder[0] is not None:
+            _sb_holder[0].release(suppress_error=True)
+
+
+def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_io,
+                              vertex=None, contact=None, direct_head=None, print_fn=print,
+                              _sb_holder=None):
     _prewarm_response_imports()
     with timing.section('bank.setup', announce=True):
         header,qids,census = _bank_context(wfns,meta,sym,bank_io,mesh_xy)
@@ -5063,6 +5099,8 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                     kind=residence, n_out=2*disk_group, q=len(response_rows),
                     segments=segments[0], tile=segments[1])
                 if stream_bank.fits:
+                    if _sb_holder is not None:
+                        _sb_holder[0] = stream_bank
                     break
                 stream_bank = None
                 if check is None:
@@ -5595,6 +5633,9 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         receipt["bank_residence"]["bounced_records"] = stream_bank.bounced
         receipt["bank_residence"]["rereads"] = stream_bank.rereads
         stream_bank.release()
+        if _sb_holder is not None:
+            _sb_holder[0] = None
+        stream_bank = None
     if jax.process_index() == 0:
         passes = _direct_passes(wfns, meta, mesh_xy, len(response_rows)) if vertex is None else None
         layout = ("" if passes is None else

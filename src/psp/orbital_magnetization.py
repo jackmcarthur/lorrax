@@ -91,9 +91,11 @@ def dft_velocity_star_wedge(wfn, sym, *, nbnd, mesh, artifact, pseudos):
     from common.mtxel_sweep import blocks_to_host
     from symmetry_maps import KStarMap, star_tables_of, star_wedge_rows
 
+    from file_io.commit_state import agreed_path_exists
+
     is_full = getattr(sym, "parent_k_domain", "ibz") == "full_bz"
     artifact = Path(artifact)
-    if artifact.exists():
+    if agreed_path_exists(artifact, mesh=mesh):
         from file_io.parallel_transport import HUBBARD_PROVENANCE_ATTR
         from file_io.slab_io import SlabIO
         from gw.qsgw_head import _ascii_stamp, load_dft_velocity_head

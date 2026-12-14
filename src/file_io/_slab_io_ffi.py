@@ -165,7 +165,12 @@ def _large_read_progress(path: str, name: str, *, global_bytes: int,
 
     def landed() -> None:
         delay, beat = 1e-3, started + _READ_HEARTBEAT_SECONDS
-        while not all(r.is_ready() for r in pending):
+        while True:
+            try:
+                if all(r.is_ready() for r in pending):
+                    break
+            except RuntimeError:
+                break
             now = time.monotonic()
             if now >= beat:
                 beat = now + _READ_HEARTBEAT_SECONDS
@@ -175,6 +180,7 @@ def _large_read_progress(path: str, name: str, *, global_bytes: int,
                     "collective H5Dread has not returned")
             time.sleep(delay)
             delay = min(2 * delay, 0.25)
+        pending.clear()
         log.info(
             f"  [SlabIO.read] COMPLETE {label} "
             f"elapsed={time.monotonic() - started:.1f} s")
@@ -2767,6 +2773,7 @@ class _FfiBackend(_DatasetGeometry):
         *,
         mode: str,
         expected_bytes: int | None = None,
+        skip_commit_check: bool = False,
     ) -> None:
         # ``mode`` carries NO DEFAULT, for the reason ``SlabIO`` and
         # ``ffi.io.open_file`` carry none: a default of ``"w"`` sends a
@@ -2807,7 +2814,7 @@ class _FfiBackend(_DatasetGeometry):
             from ffi.io import assert_writable_open_available
             assert_writable_open_available(path)
             _assert_shared_directory(path)
-        if mode == "a" or (mode == "r" and not _is_prechecked_ro(path)):
+        if (mode == "a" and not skip_commit_check) or (mode == "r" and not _is_prechecked_ro(path)):
             # Invalidate an append before MPI-IO can mutate old committed data.
             # A reader checks before opening the collective handle as well,
             # unless the caller (e.g. WfnLoader) already opened and commit-checked
@@ -3887,7 +3894,7 @@ class _FfiBackend(_DatasetGeometry):
         return result
 
     # ------------------------------------------------------------------
-    def close(self):
+    def close(self, *, publish_metadata: bool = True):
         if not self.fh:
             return
         native_timing = None
@@ -4006,7 +4013,7 @@ class _FfiBackend(_DatasetGeometry):
         # to mutate.  ``mode`` is replicated; rank-local deferred metadata is
         # first turned into the all-rank error above, so this branch cannot
         # make ranks take different collective sequences.
-        if self.mode == "r":
+        if self.mode == "r" or not publish_metadata:
             return native_timing
         _publish_metadata(self.path, attrs, ds_attrs, slab_writes)
         return native_timing
