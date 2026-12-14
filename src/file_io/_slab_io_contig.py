@@ -2902,6 +2902,9 @@ class QDiskSpill:
         self.path = os.path.join(
             base_dir, f".lorrax_{safe_tag}_r{rank}_{pid}_{uid}_{seq}.bin",
         )
+        # Rank-identical logical path for collective agree_io_error() hashing
+        # (self.path includes rank/pid and must never be hashed across ranks).
+        self._agree_path = f"q_disk_spill:{safe_tag}:{seq}"
         self.max_stage_bytes = max(4096, int(max_stage_bytes))
         self._stripe_workers = max(1, int(stripe_workers))
         self._lock = threading.Lock()
@@ -3084,7 +3087,7 @@ class QDiskSpill:
             err = self._worker_err
         if agree:
             from common.collectives import agree_io_error
-            agree_io_error(err, path=self.path, stage=stage)
+            agree_io_error(err, path=self._agree_path, stage=stage)
         elif err is not None:
             raise err
 

@@ -1215,3 +1215,31 @@ def test_w28f_watchdog3_should_spill_idle_w_for_sigma_x_resident_vs_tight(monkey
         wfns=wfns_stub,
         mesh_xy=mesh_gpu,
     ) is False
+
+
+def test_w28f_19_qdiskspill_agree_path_is_rank_and_pid_independent(tmp_path, monkeypatch):
+    """Watchdog #3 P0 regression test: QDiskSpill.check_errors MUST pass a rank/PID-identical path to agree_io_error."""
+    import os
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    import common.collectives as col
+    from file_io.slab_io import QDiskSpill
+
+    mesh = _mesh4()
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    seen_paths: list[str] = []
+    monkeypatch.setattr(
+        col,
+        "agree_io_error",
+        lambda err, path="", stage="": seen_paths.append(str(path)),
+    )
+
+    with QDiskSpill((2, 4, 4), np.complex128, sh, scratch_dir=str(tmp_path), tag="cq_bq") as sp:
+        assert str(os.getpid()) in sp.path
+        assert str(os.getpid()) not in sp._agree_path
+        assert "_r0_" not in sp._agree_path
+        assert sp._agree_path.startswith("q_disk_spill:cq_bq:")
+        sp.check_errors(agree=True, stage="test_stage")
+    assert len(seen_paths) == 1
+    assert seen_paths[0] == sp._agree_path
+    assert seen_paths[0] != sp.path

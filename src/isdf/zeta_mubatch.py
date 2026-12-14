@@ -2858,7 +2858,11 @@ class ZStore:
         n_loc = max(1, len(self.mesh.local_devices))
         total_local_bytes = n_loc * shard_elems * 16
         if total_local_bytes > self._stage_cap:
-            max_elems = max(1, self._stage_cap // 16)
+            # Cap pre-split strips at <= 256 MiB (while respecting smaller explicit
+            # _stage_cap in tests) so write_batch can double-buffer strips[i+1] async
+            # D2H behind strips[i] host copy with 2 in-flight strips <= 512 MiB!
+            strip_cap = max(16, min(self._stage_cap, 256 * 1024 * 1024))
+            max_elems = max(1, strip_cap // 16)
             gt_elems = self.Q * self.c * self.g_tile
             if gt_elems <= max_elems and self.n_Gt > 1:
                 gt_step = max(1, min(self.n_Gt, max_elems // max(1, gt_elems)))
@@ -2917,21 +2921,35 @@ class ZStore:
             # pre-split <=512 MiB strip tuples from prepare_rows() so lookahead loops
             # enqueue zero GPU kernels behind beta+1.
             if isinstance(rows, tuple):
+                from common.collectives import (
+                    _parallel_copy_2d,
+                    prefetch_small_shards_to_host_async,
+                )
                 strips = rows
                 try:
+                    if strips:
+                        prefetch_small_shards_to_host_async(strips[0])
                     if (
                         strips
                         and sum(int(s.shape[0]) for s in strips) == self.n_Gt
                         and all(int(s.shape[1]) == self.Q for s in strips)
                     ):
                         gt0 = 0
-                        for st_arr in strips:
+                        for idx_s, st_arr in enumerate(strips):
+                            if idx_s + 1 < len(strips):
+                                prefetch_small_shards_to_host_async(strips[idx_s + 1])
                             gn = int(st_arr.shape[0])
                             for shard in st_arr.addressable_shards:
                                 arr = np.asarray(shard.data)
                                 dst = self._host[shard.device.id]
                                 if acc_b:
                                     dst[gt0:gt0 + gn, :, beta_i] += arr
+                                elif arr.nbytes >= 32 * 1024 * 1024 and self.c > 1:
+                                    for ig in range(gn):
+                                        for iq in range(self.Q):
+                                            _parallel_copy_2d(
+                                                dst[gt0 + ig, iq, beta_i], arr[ig, iq]
+                                            )
                                 else:
                                     dst[gt0:gt0 + gn, :, beta_i] = arr
                             if consume_b:
@@ -2940,13 +2958,20 @@ class ZStore:
                     else:
                         gt0 = 0
                         q0 = 0
-                        for st_arr in strips:
+                        for idx_s, st_arr in enumerate(strips):
+                            if idx_s + 1 < len(strips):
+                                prefetch_small_shards_to_host_async(strips[idx_s + 1])
                             qn = int(st_arr.shape[1])
                             for shard in st_arr.addressable_shards:
                                 arr = np.asarray(shard.data)[0]
                                 dst = self._host[shard.device.id]
                                 if acc_b:
                                     dst[gt0, q0:q0 + qn, beta_i] += arr
+                                elif arr.nbytes >= 32 * 1024 * 1024 and self.c > 1:
+                                    for iq in range(qn):
+                                        _parallel_copy_2d(
+                                            dst[gt0, q0 + iq, beta_i], arr[iq]
+                                        )
                                 else:
                                     dst[gt0, q0:q0 + qn, beta_i] = arr
                             if consume_b:
