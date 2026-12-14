@@ -27,7 +27,7 @@ _DEFERRED_EXPORTS = frozenset({
     "ScientificProductionReport", "kv_block_lines", "manual_stage", "stage_row",
     "emit_file_written", "emit_milestone", "Setting", "policy",
     "bgw_spin_kernel", "create_mesh_2d", "create_mesh_xy_from_flags",
-    "_find_restart_file", "write_eigenvectors_stream",
+    "_find_restart_file",
     "bse_method_rows", "bse_results_lines", "deck_flag_rows",
     "emit_bse_htransform_card", "spectrum_rows", "window_direct_gap",
 })
@@ -59,7 +59,6 @@ def _load_deps():
     from .bse_preconditioner import bgw_spin_kernel
     from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
     from file_io.restart_bundle import _find_restart_file
-    from .bse_io import write_eigenvectors_stream
     from .report_lines import (bse_method_rows, bse_results_lines, deck_flag_rows,
                                emit_bse_htransform_card, spectrum_rows,
                                window_direct_gap)
@@ -86,6 +85,10 @@ def _resolve_mesh(px, py):
 def __getattr__(name: str):
     if name == "BSE_KEYS":
         return _bse_keys()
+    if name == "write_eigenvectors_stream":
+        from .bse_io import write_eigenvectors_stream as _fn
+        globals()[name] = _fn
+        return _fn
     if name in _DEFERRED_EXPORTS:
         _load_deps()
         return globals()[name]
@@ -474,6 +477,7 @@ def _preview_lanczos(
                         eigenvalues_host[:dipoles.shape[0]] * RYD_TO_EV, dipoles, nk))
             if write_eigs is not None:
                 n_write = n_eig if write_eigs < 0 else min(write_eigs, n_eig)
+                from .bse_io import write_eigenvectors_stream
                 from .bse_window import _parse_wfn_path
                 with timing.section("bse.write_eigenvectors", announce=True) as _sec_w:
                     write_eigenvectors_stream(

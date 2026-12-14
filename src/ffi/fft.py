@@ -462,6 +462,8 @@ def xla_reference():
 #: Why the mathdx family cannot run on this job's devices: set once by
 #: :func:`require_kconv` when its probe compile fails on any process.
 _MATHDX_DOWN: list = []
+#: True when startup deferred the cold-cache mathdx toolchain probe until the first kconv plan compile.
+_MATHDX_PROBE_DEFERRED: list[bool] = [False]
 
 
 def mathdx_refusal(kgrid, *, kminor: bool = False, optin: int | None = None) -> str:
@@ -1044,7 +1046,24 @@ def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
     return True
 
 
-def require_kconv(mesh: Mesh, *, announce: bool = True) -> str:
+def _ensure_mathdx_probed(mesh: Mesh) -> None:
+    """Run deferred cold-cache mathdx probe once on the first actual kconv plan build."""
+    if not _MATHDX_PROBE_DEFERRED[0]:
+        return
+    _MATHDX_PROBE_DEFERRED[0] = False
+    try:
+        if kconv_backend(mesh) != "mathdx":
+            return
+    except Exception:  # noqa: BLE001
+        return
+    _demote_if_any_failed(
+        _probe_kconv_compile, mesh, _MATHDX_DOWN, "nvidia-mathdx",
+        "a peer process failed the mathdx probe compile",
+        "every k-convolution (Sigma, zeta fit, ladder W) runs on the XLA backend, "
+        "a full-k copy per call (docs/architecture/kconv.md#why-fused). ")
+
+
+def require_kconv(mesh: Mesh, *, announce: bool = True, defer_probe: bool = False) -> str:
     """Startup check of the router's backend on this mesh; returns it or refuses."""
     from ffi.gate import announce_once, mesh_ffi_platform
     precondition = _KCONV_DEVICE_PRECONDITION.get(mesh_ffi_platform(mesh))
@@ -1055,37 +1074,45 @@ def require_kconv(mesh: Mesh, *, announce: bool = True) -> str:
         root = mathdx_root()
         for target in KCONV_TARGETS:
             _require_target(target, "CUDA")
-        if _demote_if_any_failed(
-                _probe_kconv_compile, mesh, _MATHDX_DOWN, "nvidia-mathdx",
-                "a peer process failed the mathdx probe compile",
-                "every k-convolution (Sigma, zeta fit, ladder W) runs on the XLA backend, "
-                "a full-k copy per call (docs/architecture/kconv.md#why-fused). "):
-            return kconv_backend(mesh)
-        announce_once(("kconv", "backend", backend),
-                      f"[kconv] k-convolution router: CUDA -> nvidia-mathdx ({root}); "
-                      f"cubin cache {_cubin_cache_summary()}",
-                      scope="rank0", emit=announce)
+        if defer_probe:
+            _MATHDX_PROBE_DEFERRED[0] = not has_valid_kconv_ready_stamp(mesh)
+        else:
+            _MATHDX_PROBE_DEFERRED[0] = False
+            if _demote_if_any_failed(
+                    _probe_kconv_compile, mesh, _MATHDX_DOWN, "nvidia-mathdx",
+                    "a peer process failed the mathdx probe compile",
+                    "every k-convolution (Sigma, zeta fit, ladder W) runs on the XLA backend, "
+                    "a full-k copy per call (docs/architecture/kconv.md#why-fused). "):
+                return kconv_backend(mesh)
+        if announce:
+            announce_once(("kconv", "backend", backend),
+                          f"[kconv] k-convolution router: CUDA -> nvidia-mathdx ({root}); "
+                          f"cubin cache {_cubin_cache_summary()}",
+                          scope="rank0", emit=True)
     elif backend == "plan":
         for target in (FLAT_K_TARGET, GW_CONV_TARGET):
             _require_target(target, "cpu")
         _probe_host_engines(mesh)
-        announce_once(("kconv", "backend", backend),
-                      "[kconv] k-convolution router: cpu -> FFTW3-ABI host plan route",
-                      scope="rank0", emit=announce)
+        if announce:
+            announce_once(("kconv", "backend", backend),
+                          "[kconv] k-convolution router: cpu -> FFTW3-ABI host plan route",
+                          scope="rank0", emit=True)
     elif mesh_ffi_platform(mesh) == "ROCM" and not _XLA_REFERENCE:
         _demote_if_any_failed(
             _probe_kdft, mesh, _KDFT_DOWN, "kdft",
             "a peer process failed the kdft probe",
             "the ROCm k-leading pair runs on the XLA backend.")
-        announce_once(("kconv", "backend", backend),
-                      "[kconv] k-convolution router: ROCM -> XLA (jnp.fft k-axis transforms); "
-                      + ("k-leading pair also XLA (kdft demoted)" if _KDFT_DOWN else
-                         f"k-leading pair -> kdft (hipRTC; cache {cubin_cache_dir()})"),
-                      scope="rank0", emit=announce)
+        if announce:
+            announce_once(("kconv", "backend", backend),
+                          "[kconv] k-convolution router: ROCM -> XLA (jnp.fft k-axis transforms); "
+                          + ("k-leading pair also XLA (kdft demoted)" if _KDFT_DOWN else
+                             f"k-leading pair -> kdft (hipRTC; cache {cubin_cache_dir()})"),
+                          scope="rank0", emit=True)
     else:
-        announce_once(("kconv", "backend", backend),
-                      f"[kconv] k-convolution router: {mesh_ffi_platform(mesh)} -> XLA "
-                      f"(jnp.fft k-axis transforms)", scope="rank0", emit=announce)
+        if announce:
+            announce_once(("kconv", "backend", backend),
+                          f"[kconv] k-convolution router: {mesh_ffi_platform(mesh)} -> XLA "
+                          f"(jnp.fft k-axis transforms)", scope="rank0", emit=True)
     return backend
 
 
@@ -1168,19 +1195,99 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
     return None
 
 
+_DIST_INFO_INDEX: dict[tuple[str, ...], dict[str, str]] = {}
 _PKG_VERSION_CACHE: dict[tuple[str, int], str | None] = {}
 
 
+def _canonical_dist_name(name: str) -> str:
+    return "-".join(p for p in name.lower().replace("_", "-").replace(".", "-").split("-") if p)
+
+
+def _scan_dist_info_paths(paths: tuple[str, ...]) -> dict[str, str]:
+    """Single-pass ``os.scandir`` index ``canonical_name -> dist-info dir`` over ``sys.path``.
+
+    Avoids repeated CFS ``site-packages`` directory listings on missing
+    ``importlib.metadata.version(...)`` lookups and avoids importing
+    ``importlib.metadata`` altogether in the un-monkeypatched case.
+    """
+    cached = _DIST_INFO_INDEX.get(paths)
+    if cached is not None:
+        return cached
+    import os
+    index: dict[str, str] = {}
+    for base in paths:
+        if not base:
+            continue
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    ename = entry.name
+                    if not ename.endswith(".dist-info"):
+                        continue
+                    dist_part, sep, _ = ename[:-10].rpartition("-")
+                    if not sep or not dist_part:
+                        continue
+                    key = _canonical_dist_name(dist_part)
+                    if key not in index:
+                        index[key] = entry.path
+        except OSError:
+            continue
+    if len(_DIST_INFO_INDEX) >= 4:
+        _DIST_INFO_INDEX.clear()
+    _DIST_INFO_INDEX[paths] = index
+    return index
+
+
+def _read_dist_info_version(dist_info_dir: str) -> str | None:
+    import os
+    meta_path = os.path.join(dist_info_dir, "METADATA")
+    try:
+        with open(meta_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Version:"):
+                    return line.partition(":")[2].strip() or None
+                if not line.strip():
+                    break
+    except OSError:
+        pass
+    base = os.path.basename(dist_info_dir)
+    if base.endswith(".dist-info"):
+        _, sep, ver = base[:-10].rpartition("-")
+        if sep and ver:
+            return ver
+    return None
+
+
 def _pkg_version_cached(name: str) -> str | None:
-    """Memoized ``importlib.metadata.version(name)`` (returns ``None`` when absent)."""
-    from importlib import metadata
-    key = (name, id(metadata.version))
+    """Memoized wheel version lookup without repeated CFS ``importlib.metadata`` miss storms."""
+    import sys
+    # Honour explicit test monkeypatches on importlib.metadata.version transparently.
+    md = sys.modules.get("importlib.metadata")
+    if md is not None:
+        ver_fn = getattr(md, "version", None)
+        if ver_fn is not None and (
+            getattr(ver_fn, "__module__", "") != "importlib.metadata"
+            or getattr(ver_fn, "__qualname__", "") != "version"
+        ):
+            key = (name, id(ver_fn))
+            if key in _PKG_VERSION_CACHE:
+                return _PKG_VERSION_CACHE[key]
+            try:
+                ver = ver_fn(name)
+            except Exception:                                     # noqa: BLE001
+                ver = None
+            if len(_PKG_VERSION_CACHE) >= 32:
+                _PKG_VERSION_CACHE.clear()
+            _PKG_VERSION_CACHE[key] = ver
+            return ver
+
+    paths = tuple(sys.path)
+    key = (name, hash(paths))
     if key in _PKG_VERSION_CACHE:
         return _PKG_VERSION_CACHE[key]
-    try:
-        ver = metadata.version(name)
-    except metadata.PackageNotFoundError:
-        ver = None
+    index = _scan_dist_info_paths(paths)
+    dist_dir = index.get(_canonical_dist_name(name))
+    ver = _read_dist_info_version(dist_dir) if dist_dir is not None else None
     if len(_PKG_VERSION_CACHE) >= 32:
         _PKG_VERSION_CACHE.clear()
     _PKG_VERSION_CACHE[key] = ver
@@ -3821,9 +3928,10 @@ def require_fourier_plan(mesh: Mesh, *, announce: bool = True) -> str:
     if target is None:
         return "xla"
     _require_target(target, leg)
-    announce_once(("fourier_plan", leg.lower()),
-                  f"[fourier_plan] LocalFourierPlan {leg} leg: {target} "
-                  f"{_FOURIER_PLAN_ANNOUNCE[leg]}", scope="rank0", emit=announce)
+    if announce:
+        announce_once(("fourier_plan", leg.lower()),
+                      f"[fourier_plan] LocalFourierPlan {leg} leg: {target} "
+                      f"{_FOURIER_PLAN_ANNOUNCE[leg]}", scope="rank0", emit=True)
     return "ffi"
 
 
@@ -3838,13 +3946,9 @@ def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
 
 def pair_build_attrs() -> dict:
     """Fused cuBLASDx pair build attributes when installed wheel meets :data:`PAIR_MATHDX_MIN_VERSION`, else ``{}``."""
-    from importlib.metadata import PackageNotFoundError, version
     from ffi.gate import announce_once
     root = mathdx_root()
-    try:
-        wheel = version("nvidia-mathdx")
-    except PackageNotFoundError:
-        wheel = None
+    wheel = _pkg_version_cached("nvidia-mathdx")
     if not _mathdx_wheel_supported(wheel):
         min_str = ".".join(str(v) for v in PAIR_MATHDX_MIN_VERSION)
         announce_once(("fourier_plan", "pair-wheel", wheel),
@@ -3952,12 +4056,13 @@ _ROCM_OWN_EXTRA_TARGETS = {
 
 
 def _rocm_route_receipt(factory: Callable) -> Callable:
-    import inspect
-    sig = inspect.signature(factory)
     name = _rocm_route_name(factory.__name__)
+    _sig: list = []
 
     @functools.wraps(factory)
     def built(mesh, *args, **kwargs):
+        if _MATHDX_PROBE_DEFERRED[0]:
+            _ensure_mathdx_probed(mesh)
         from ffi.gate import announce_once, mesh_ffi_platform
         try:
             rocm = not _XLA_REFERENCE and mesh_ffi_platform(mesh) == "ROCM"
@@ -3980,7 +4085,10 @@ def _rocm_route_receipt(factory: Callable) -> Callable:
             route = " + ".join(used)
         else:
             route = "XLA" + (f" around {' + '.join(used)}" if used else " (no native ROCM target)")
-        kg = sig.bind_partial(mesh, *args, **kwargs).arguments.get("kgrid")
+        if not _sig:
+            import inspect
+            _sig.append(inspect.signature(factory))
+        kg = _sig[0].bind_partial(mesh, *args, **kwargs).arguments.get("kgrid")
         grid = None if kg is None else tuple(int(v) for v in kg)
         announce_once(("kconv", "rocm-route", name, grid, route),
                       f"[kconv] k-convolution router: ROCM {name} k-grid {grid} -> {route}", scope="rank0")

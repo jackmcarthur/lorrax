@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 
 
 def assign_qp_identity(reference_u, current_u, trusted_mask, *, priority_mask=None):
@@ -31,6 +30,8 @@ def assign_qp_identity(reference_u, current_u, trusted_mask, *, priority_mask=No
         columns is a gauge choice; the set of columns the multiplet takes is
         not, and every consumer reads energies, which are equal there.
     """
+    from scipy.optimize import linear_sum_assignment
+
     u = np.asarray(current_u)
     u0 = None if reference_u is None else np.asarray(reference_u)
     nk, nb = u.shape[:2]
@@ -183,6 +184,8 @@ def assign_qp_identity_from_overlaps(
     on every label in ``trusted_mask``, without materializing full ``(nk, nb, nb)``
     eigenvectors on host.
     """
+    from scipy.optimize import linear_sum_assignment
+
     ov = np.asarray(overlaps_k_tr_nb, dtype=np.float64)
     cols = np.asarray(cols_union, dtype=np.int64)
     if ov.ndim != 3 or ov.shape[1] != cols.size:

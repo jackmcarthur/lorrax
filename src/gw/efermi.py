@@ -485,14 +485,15 @@ def _mp1_values_and_deriv_np(
     E: np.ndarray, mu: float, broadening: float, clamp_tol: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Float64 tail-clamped BerkeleyGW MP1 ``(f, df/dmu)`` on host NumPy."""
-    from scipy.special import erf
-
-    x = (E - mu) / (2.0 * broadening)
+    x = np.asarray((E - mu) / (2.0 * broadening), dtype=np.float64)
     x2 = np.square(x)
     gaussian = np.exp(-x2)
     correction = np.where(np.isfinite(x), x * gaussian, 0.0)
     inv_2sqrtpi = 1.0 / (2.0 * math.sqrt(math.pi))
-    raw = 0.5 * (1.0 - erf(x)) - correction * inv_2sqrtpi
+    erf_x = np.fromiter(
+        (math.erf(v) for v in x.ravel()), dtype=np.float64, count=x.size,
+    ).reshape(x.shape)
+    raw = 0.5 * (1.0 - erf_x) - correction * inv_2sqrtpi
     df = ((1.5 - x2) * gaussian) * (inv_2sqrtpi / broadening)
     if clamp_tol > 0.0:
         low_mask = np.abs(raw) < clamp_tol

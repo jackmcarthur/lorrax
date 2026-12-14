@@ -31,7 +31,6 @@ import atexit
 import os
 import shutil
 import socket
-import sqlite3
 import time
 from pathlib import Path
 
@@ -110,6 +109,7 @@ def fold_into_snapshot(writer: Path, snapshot: Path) -> int:
     writer, snapshot = Path(writer), Path(snapshot)
     if not writer.is_file():
         return 0
+    import sqlite3
     src = sqlite3.connect(f"file:{writer}?mode=ro", uri=True)
     try:
         tables = src.execute(

@@ -97,7 +97,6 @@ module scope with no jax anywhere in the chain.
 """
 from __future__ import annotations
 
-import inspect
 import re
 import sys
 from typing import Any
@@ -438,6 +437,7 @@ def check_private_params() -> list[tuple[str, str]]:
     series' :data:`PRIVATE_PARAMS_BY_SERIES` rows).
     """
     import importlib
+    import inspect
 
     problems: list[tuple[str, str]] = []
     rows = required_private_params(tuple(describe().get("version_info", ())))
@@ -463,6 +463,7 @@ def check_private_params() -> list[tuple[str, str]]:
 def check_private_symbols() -> list[str]:
     """Verify privates that must merely exist. Returns problems."""
     import importlib
+    import inspect
 
     problems: list[str] = []
     for modname, attr in REQUIRED_PRIVATE_SYMBOLS:

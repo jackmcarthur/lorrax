@@ -25,17 +25,15 @@ base module's older LORRAX tree.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import importlib
-from importlib import machinery, metadata
+from importlib import machinery
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import tomllib
-from typing import Mapping, MutableSequence
-from urllib.parse import unquote, urlsplit
+from typing import Mapping, MutableSequence, NamedTuple
 
 
 SERVICE_ENTRYPOINT_GROUP = "lorrax.services"
@@ -45,8 +43,7 @@ class SourceClosureError(RuntimeError):
     """The selected application and service packages are not one closure."""
 
 
-@dataclass(frozen=True)
-class ServiceSpec:
+class ServiceSpec(NamedTuple):
     """One declared service distribution and its public import package."""
 
     distribution: str
@@ -54,8 +51,7 @@ class ServiceSpec:
     source_dir: Path | None = None
 
 
-@dataclass(frozen=True)
-class SourceClosureReceipt:
+class SourceClosureReceipt(NamedTuple):
     """The actual package origins accepted for this process."""
 
     mode: str
@@ -417,6 +413,8 @@ def _seal_source(
 
 
 def _installed_service_specs() -> tuple[ServiceSpec, ...]:
+    from importlib import metadata
+
     try:
         lorrax_dist = metadata.distribution("lorrax")
     except metadata.PackageNotFoundError as exc:
@@ -475,6 +473,7 @@ def _distribution_owns_origin(dist, origin: Path) -> bool:
             continue
     raw_direct_url = dist.read_text("direct_url.json")
     if raw_direct_url:
+        from urllib.parse import unquote, urlsplit
         try:
             url = json.loads(raw_direct_url).get("url", "")
             parsed = urlsplit(url)
@@ -490,6 +489,8 @@ def _seal_installed(
     runtime_init: Path,
     search_path: MutableSequence[str],
 ) -> SourceClosureReceipt:
+    from importlib import metadata
+
     specs = _installed_service_specs()
     accepted = []
     for spec in specs:
@@ -590,6 +591,7 @@ def start_version_probe(receipt: SourceClosureReceipt | None = None) -> None:
         return
     if receipt.mode != "source":
         try:
+            from importlib import metadata
             _VERSION_PROBE["version"] = f"LORRAX {metadata.version('lorrax')}"
         except Exception:                       # noqa: BLE001 - a stamp never fails a run
             pass
