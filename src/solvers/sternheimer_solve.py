@@ -257,31 +257,36 @@ def _sternheimer_core(op: SternheimerOp, b: jax.Array,
     # Dead-band: if ‖b‖ ≈ 0 the solution is x=0 and running CG on noise
     # would blow up.  Mask out those rows from the start.
     _DEAD = jnp.asarray(1e-14, dtype=dtype_r)
-    alive0 = (b_norm > _DEAD)
+    tiny_r = jnp.asarray(jnp.finfo(dtype_r).tiny, dtype=dtype_r)
+    alive0 = jnp.isfinite(b_norm) & (b_norm > _DEAD) & jnp.isfinite(rho0) & (rho0 > tiny_r)
 
     def body(state):
         x, r, z, p, rho, alive, i = state
 
         Ap = _apply_A_inline(op, p)
         pAp = jnp.real(_batched_dot(p, Ap))
-        eps_r = jnp.asarray(jnp.finfo(dtype_r).eps, dtype=dtype_r)
-        pAp_safe = jnp.where(pAp > eps_r, pAp, 1.0)
-        alpha = jnp.where(alive, rho / pAp_safe, 0.0)
+        pAp_ok = jnp.isfinite(pAp) & (pAp > tiny_r)
+        rho_ok = jnp.isfinite(rho) & (rho > tiny_r)
+        step_ok = alive & pAp_ok & rho_ok
+        pAp_safe = jnp.where(pAp_ok, pAp, 1.0)
+        alpha = jnp.where(step_ok, rho / pAp_safe, 0.0)
 
         alpha_c = alpha[:, None, None].astype(dtype_c)
         x_new = x + alpha_c * p
         r_new = r - alpha_c * Ap
 
-        # Per-band freeze: drop from the "alive" set once ‖r‖ < tol·‖b‖.
+        # Per-band freeze: drop from the "alive" set once ‖r‖ < tol·‖b‖ or non-finite/degenerate.
         r_new_norm = _batched_real_norm(r_new)
-        still_alive = alive & (r_new_norm > tol * b_norm_safe)
+        still_alive = step_ok & jnp.isfinite(r_new_norm) & (r_new_norm > tol * b_norm_safe)
 
         z_new = _precond_inline(op, r_new)
         rho_new = jnp.real(_batched_dot(r_new, z_new))
-        rho_safe = jnp.where(rho > eps_r, rho, 1.0)
-        beta = jnp.where(alive, rho_new / rho_safe, 0.0)
+        rho_new_ok = jnp.isfinite(rho_new) & (rho_new > tiny_r)
+        still_alive = still_alive & rho_new_ok
+        rho_safe = jnp.where(rho_ok, rho, 1.0)
+        beta = jnp.where(still_alive, rho_new / rho_safe, 0.0)
         beta_c = beta[:, None, None].astype(dtype_c)
-        p_new = z_new + beta_c * p
+        p_new = jnp.where(still_alive[:, None, None], z_new + beta_c * p, 0.0)
 
         return (x_new, r_new, z_new, p_new, rho_new, still_alive, i + 1)
 
@@ -311,11 +316,11 @@ def sternheimer_solve(op: SternheimerOp, b: jax.Array,
     Primal + custom JVP, so ``jax.jvp`` / ``jax.jacfwd`` work without
     autodiffing through the CG iterations.  The derivative of δu with respect
     to any element of ``op`` or ``b`` is obtained by differentiating the
-    converged linear equation implicitly:
+    converged linear equation ``A x = -b`` implicitly:
 
-        A ẋ = ḃ − Ȧ x
+        A ẋ = -(ḃ + Ȧ x)
 
-    which is the same operator A — one extra CG solve with the right RHS.
+    which is the same operator A — one extra CG solve with source ``ḃ + Ȧ x``.
 
     Parameters
     ----------
@@ -333,12 +338,13 @@ def sternheimer_solve(op: SternheimerOp, b: jax.Array,
 def _sternheimer_solve_jvp(tol, max_iter, use_schur, primals, tangents):
     """JVP rule via implicit differentiation.
 
-    Let  A x = b  with  x = sternheimer_solve(op, b).  Then
+    Let  A x = -b  with  x = sternheimer_solve(op, b).  Differentiating gives
 
-        A · ẋ = ḃ − Ȧ · x
-                      └──── linearise apply_A(op, x) wrt op, at fixed x ────┘
+        A · ẋ = -(ḃ + Ȧ · x)
+                       └──── linearise apply_A(op, x) wrt op, at fixed x ────┘
 
-    so ``ẋ`` is obtained by calling the primitive again with the tangent RHS.
+    Since ``_sternheimer_core(op, src)`` solves ``A · y = -src``, passing
+    ``rhs_tangent = ḃ + Ȧ · x`` yields ``A · ẋ = -(ḃ + Ȧ · x)``.
     The tangent solve also uses Schur warm-start when ``use_schur`` is True —
     its T-block initial guess is the standard k·p formula applied to the
     differentiated RHS (same Ritz vectors, same denominators).
@@ -346,7 +352,7 @@ def _sternheimer_solve_jvp(tol, max_iter, use_schur, primals, tangents):
     op, b = primals
     op_dot, b_dot = tangents
 
-    # Primal solve.
+    # Primal solve: A x = -b.
     x = _sternheimer_core(op, b, tol, max_iter, use_schur)
 
     # Compute Ȧ · x  via jax.jvp of _apply_A_inline w.r.t. op at fixed x.
@@ -356,11 +362,9 @@ def _sternheimer_solve_jvp(tol, max_iter, use_schur, primals, tangents):
         (op_dot,),
     )
 
-    # Effective RHS for the tangent solve:  rhs_tangent = ḃ − Ȧ · x
-    # The primitive negates its input, so we pass  +(ḃ − Ȧ·x)  and it
-    # internally solves A·ẋ = −(ḃ − Ȧ·x); but the WANTED equation is
-    # A·ẋ = ḃ − Ȧ·x, so we instead pass the NEGATED quantity.
-    rhs_tangent = -(b_dot - A_dot_x)                    # fed to _sternheimer_core which negates → + (ḃ − Ȧx)
+    # _sternheimer_core negates its second arg and solves A·ẋ = -rhs_tangent,
+    # so rhs_tangent = b_dot + A_dot_x solves A·ẋ = -(b_dot + A_dot_x).
+    rhs_tangent = b_dot + A_dot_x
     x_dot = _sternheimer_core(op, rhs_tangent, tol, max_iter, use_schur)
 
     return x, x_dot

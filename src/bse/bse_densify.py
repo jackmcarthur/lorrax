@@ -58,6 +58,11 @@ log = get_logger(__name__)
 
 _LR_CONVERT_CACHE: dict = {}
 
+
+def clear_lr_convert_cache() -> None:
+    """Drop compiled long-range row conversion executables cached by :func:`_lr_row_faces`."""
+    _LR_CONVERT_CACHE.clear()
+
 #: Relative imaginary threshold below which direct ``float64`` R-space W
 #: densification is accepted without falling back to ``complex128``.
 _REAL_W_R_DENSIFY_TOL = 1.0e-10
@@ -1502,6 +1507,11 @@ def densify_w_srlr(
                 "densify_w_srlr(real_output=True): non-real W_R detected "
                 "(max|Im|/max|Re|=%.3e >= %.1e); falling back to complex128",
                 ratio, _REAL_W_R_DENSIFY_TOL,
+                extra=message(
+                    id="bse_densify_w_r_non_real_fallback",
+                    found=("max|Im(W_R)| / max|Re(W_R)|", f"{ratio:.3e}"),
+                    needs=f"< {_REAL_W_R_DENSIFY_TOL:.1e}",
+                    lines=("falling back to complex128 R-space W densification",)),
             )
             if isinstance(W_fine, jax.Array) and not W_fine.is_deleted():
                 W_fine.delete()
@@ -2764,6 +2774,23 @@ def _resolve_coarse_valence_window(
     return params
 
 
+def _deck_full_bse_enabled(params: dict, data: dict | None = None) -> bool:
+    """Return True when ``full_bse`` is explicitly enabled in ``params`` or ``data``."""
+    if data is not None and bool(data.get("full_bse", False)):
+        return True
+    from gw.gw_config import _DECK_NAMED_KEYS
+    from .bse_deck import as_bool
+    named = params.get(_DECK_NAMED_KEYS)
+    if named is not None:
+        return "full_bse" in named and as_bool("full_bse", params.get("full_bse", ""))
+    raw = params.get("full_bse")
+    if isinstance(raw, bool):
+        return raw
+    if raw is None or str(raw).strip() == "":
+        return False
+    return as_bool("full_bse", raw)
+
+
 def _interpolate_bse_data_to_grid(
     data: dict,
     fine_grid: tuple[int, int, int],
@@ -2914,7 +2941,7 @@ def _interpolate_bse_data_to_grid(
     resolve_band_request(params, wfn_sym[0], log_fn)
     from file_io.commit_state import rank0_read_payload
     from file_io.restart_bundle import read_downfold_provenance
-    _is_downfolded = (
+    _restart_exists = (
         restart_file is not None
         and bool(rank0_read_payload(
             os.fspath(restart_file),
@@ -2922,8 +2949,8 @@ def _interpolate_bse_data_to_grid(
             read=lambda: os.path.isfile(os.fspath(restart_file)),
             mesh=mesh_xy,
         ))
-        and read_downfold_provenance(restart_file) is not None
     )
+    _is_downfolded = _restart_exists and read_downfold_provenance(restart_file) is not None
     # Isolate the upper valence manifold above verified multiplet-clean global gaps
     # (deep semicore >= 3.0 eV always; downfolded sub-manifold >= 0.5 eV when
     # tight BSE fine windows sit far above deeper valence manifolds).
@@ -2957,8 +2984,8 @@ def _interpolate_bse_data_to_grid(
     # both unfold_parent_faces AND _densified_w are skipped. Authenticate
     # coulomb_policy (sys_dim, mc_average_vcoul_body, use_bgw_vcoul,
     # bare_coulomb_cutoff) and coarse kgrid/nspinor unconditionally right here.
-    from file_io.tagged_arrays import read_coulomb_policy_from_h5 as _read_cp_dens
-    _dens_cp = _read_cp_dens(restart_file)
+    from file_io.restart_bundle import read_coulomb_policy_from_h5 as _read_cp_dens
+    _dens_cp = _read_cp_dens(restart_file) if _restart_exists else None
     if isinstance(_dens_cp, dict):
         _dens_bad = []
         if params.get("sys_dim") is not None and _dens_cp.get("sys_dim"):
@@ -2993,6 +3020,13 @@ def _interpolate_bse_data_to_grid(
                 f"GATE bse_densify_kgrid_mismatch: {restart_file} coarse kgrid="
                 f"{tuple(int(x) for x in coarse_grid)} != WFN kgrid={_w_kg}."
             )
+    if (
+        data.get("w_loaded", True)
+        and data.get("W_q") is not None
+        and _deck_full_bse_enabled(params, data)
+    ):
+        from .bse_nontda import check_restart_reciprocity
+        check_restart_reciprocity(data["W_q"], log=log_fn, input_file=input_file)
 
     # ── WHICH ISDF BASIS THE htransform FITS IN ───────────────────────────
     # On a NATIVE bundle: the deck's own table, and ``keep`` is None — this

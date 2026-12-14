@@ -1043,7 +1043,15 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
                 f"full BSE: {kind} root {j + 1}: omega = {w.real * ry_mev:+.6f} "
                 f"{w.imag * ry_mev:+.6f} i meV (residual "
                 f"{float(info['residuals'][j]) * ry_mev:.3e} meV); the reference state is not "
-                f"a minimum (lam_min = {float(info['lam_min']) * ry_mev:.6g} meV)")
+                f"a minimum (lam_min = {float(info['lam_min']) * ry_mev:.6g} meV)",
+                extra=message(
+                    id="bse_nontda_unstable_root",
+                    found=(f"{kind} root {j + 1}",
+                           f"{w.real * ry_mev:+.6f} {w.imag * ry_mev:+.6f}i meV"),
+                    needs="positive-definite stability matrix (lam_min > 0)",
+                    lines=(f"lam_min = {float(info['lam_min']) * ry_mev:.6g} meV; "
+                           f"residual = {float(info['residuals'][j]) * ry_mev:.3e} meV",)),
+            )
     LAST_DAVIDSON.clear()
     LAST_DAVIDSON.update(line=line, info=info, omega_ry=omega, n_special=n_special,
                          lam_min_ry=float(info["lam_min"]), special_vectors=special)

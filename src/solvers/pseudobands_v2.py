@@ -362,6 +362,7 @@ def _place_windows_v2(
     n_min: int,
     dim: int,
     k: int = 1,
+    E_fermi: float = 0.0,
 ) -> np.ndarray:
     """Place window boundaries with equal-error rule + n_min state floor.
 
@@ -393,7 +394,7 @@ def _place_windows_v2(
                 n_trial = np.interp(trial, E_s, cdf)
                 n_eff = n_trial - n_lo
                 delta = trial - e_lo
-                eps_bar = 0.5 * (trial + e_lo)
+                eps_bar = 0.5 * (trial + e_lo) - float(E_fermi)
                 sigma = delta / np.sqrt(12.0)
                 # Conservative effective-k=2 error metric σ⁴/ε⁵.  The full
                 # σ^(2k)/ε^(2k+1) bound assumes Gauss-optimal poles, which
@@ -526,7 +527,8 @@ def ritz_pseudobands_v2(
     else:
         boundaries = _place_windows_v2(
             dos.E_grid, dos.rho, E_start, dos.E_max,
-            n_windows_target=n_windows_target, n_min=k, dim=dim, k=k)
+            n_windows_target=n_windows_target, n_min=k, dim=dim, k=k,
+            E_fermi=E_fermi)
     N_S = len(boundaries) - 1
 
     if verbose:

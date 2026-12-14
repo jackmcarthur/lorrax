@@ -831,14 +831,29 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
     return _balanced(bm, mu_loc), _balanced(bn, nu_loc)
 
 
-def _w_plan(name, rank, W_R, mu, nu):
+def _remaining_room_bytes(memory_mod=None) -> float:
+    """Remaining device room (``memory.room(bucketed=False)``), falling back to
+    ``device_budget_bytes()`` when a mocked memory module omits ``room`` or leaves
+    ``memory.run()`` unpopulated."""
+    from common import gpu_utils
+    if memory_mod is None:
+        from lxkit import memory as memory_mod
+    budget = gpu_utils.device_budget_bytes()
+    run_info = memory_mod.run() if hasattr(memory_mod, "run") else None
+    if hasattr(memory_mod, "room") and (run_info is None or "budget" in run_info):
+        return memory_mod.room(bucketed=False)
+    return budget
+
+
+def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
     """The trace's block plan (:func:`plan_w_blocks`), announced once and priced.
 
     The price is the W term's per-rank live set: the resident ``W_R`` tile and ψ legs, and per
     trial the route's block transients (the stored U, the laid-out ``W_R`` block, A and its
     accumulator, the outer load's legs, the fused handler's scratch at most U/16).  It is
-    booked to the open section (``lxkit.memory.book``) and admitted against
-    ``device_budget_bytes()`` (``lxkit.memory.admit``: over it, one warning); it never sizes the blocks.
+    booked to the open section (``lxkit.memory.book``) and admitted against remaining device
+    room (``memory.room(bucketed=False)``; ``lxkit.memory.admit``: over it, one warning); it
+    never sizes the blocks.
     """
     from ffi.gate import announce_once
     mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
@@ -871,7 +886,8 @@ def _w_plan(name, rank, W_R, mu, nu):
     from lxkit import memory
     priced = memory.priced(price, "bse W term blocks (closed form)")
     memory.book(priced)
-    memory.admit("bse.w_term", priced, device_budget_bytes())
+    admit_room = _remaining_room_bytes(memory) if room_bytes is None else room_bytes
+    memory.admit("bse.w_term", priced, admit_room)
     return plan
 
 
@@ -1853,7 +1869,7 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
         psi_c_X = mu[0]
         name, _conv, fused = _w_route(outer_route, k_rank, mesh_xy, (nkx, nky, nkz), psi_c_X.shape[1],
             operand_dtypes=operand_dtypes)
-        plan = _w_plan(name, k_rank, W_R, mu, nu)
+        plan = _w_plan(name, k_rank, W_R, mu, nu, room_bytes=_remaining_room_bytes())
         return _blocked_w_term(
             plan, W_R, _w_layout(name), route_name=name, rank=k_rank,
             fused=fused, kconv=kconv, coupling=is_coupling,

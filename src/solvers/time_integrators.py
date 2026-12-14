@@ -202,8 +202,11 @@ def dp54_initial_state(rhs: Callable, t0, y0, first_step) -> Dp54State:
 
 
 def _min_step(t):
-    """``10 * |nextafter(t, +inf) - t|`` (SciPy's ``min_step``)."""
-    return 10.0 * jnp.abs(jnp.nextafter(t, jnp.inf) - t)
+    """``max(10 * |nextafter(t, +inf) - t|, 1e-15)`` (SciPy's ``min_step``, floored above subnormal zero)."""
+    return jnp.maximum(
+        10.0 * jnp.abs(jnp.nextafter(t, jnp.inf) - t),
+        jnp.asarray(1e-15, jnp.float64),
+    )
 
 
 def _dp54_accepted_step(rhs, state, t_bound, max_step, atol, rtol, count):
@@ -220,35 +223,38 @@ def _dp54_accepted_step(rhs, state, t_bound, max_step, atol, rtol, count):
         h = t_new - t
         y_new, f_new, ks = dp54_step(rhs, t, y, f, h)
         err = dp54_error_norm(ks, h, y, y_new, atol, rtol, count)
-        ok = err < 1.0
-        grow = jnp.where(err == 0.0, DP54_MAX_FACTOR,
+        bad = too_small | ~jnp.isfinite(err) | ~jnp.isfinite(h_abs)
+        ok = (~bad) & (err < 1.0)
+        safe_err = jnp.where(jnp.isfinite(err), err, 1.0)
+        grow = jnp.where(safe_err == 0.0, DP54_MAX_FACTOR,
                          jnp.minimum(DP54_MAX_FACTOR,
-                                     DP54_SAFETY * err ** DP54_ERROR_EXPONENT))
+                                     DP54_SAFETY * safe_err ** DP54_ERROR_EXPONENT))
         grow = jnp.where(rejected, jnp.minimum(1.0, grow), grow)
         shrink = jnp.maximum(DP54_MIN_FACTOR,
-                             DP54_SAFETY * err ** DP54_ERROR_EXPONENT)
-        h_next = jnp.abs(h) * jnp.where(ok, grow, shrink)
-        n_rej = n_rej + jnp.where(ok | too_small, 0, 1).astype(jnp.int32)
-        return (h_next, rejected | ~ok, ok | too_small, n_rej, too_small,
+                             DP54_SAFETY * safe_err ** DP54_ERROR_EXPONENT)
+        h_next = jnp.where(bad, h_abs, jnp.abs(h) * jnp.where(ok, grow, shrink))
+        done = ok | bad
+        n_rej = n_rej + jnp.where(done, 0, 1).astype(jnp.int32)
+        return (h_next, rejected | ~ok, done, n_rej, bad,
                 (y_new, f_new), ks, (t_new, h))
 
     zeros = jnp.zeros_like(y)
     init = (h_abs, jnp.asarray(False), jnp.asarray(False), jnp.int32(0),
             jnp.asarray(False), (zeros, zeros), (zeros,) * 7,
             (t, jnp.zeros_like(t)))
-    h_next, _, _, n_rej, too_small, (y_new, f_new), ks, (t_new, h) = \
+    h_next, _, _, n_rej, bad, (y_new, f_new), ks, (t_new, h) = \
         jax.lax.while_loop(lambda c: ~c[2], body, init)
-    n_tries = n_rej + jnp.where(too_small, 0, 1).astype(jnp.int32)
-    keep = lambda old, new: jnp.where(too_small, old, new)
+    n_tries = n_rej + jnp.where(bad, 0, 1).astype(jnp.int32)
+    keep = lambda old, new: jnp.where(bad, old, new)
     return Dp54State(
         t=keep(t, t_new), y=keep(y, y_new), f=keep(f, f_new), h_abs=h_next,
         t_old=keep(state.t_old, t), h_last=keep(state.h_last, h),
         y_old=keep(state.y_old, y),
         ks=tuple(keep(a, b) for a, b in zip(state.ks, ks)),
-        n_accepted=state.n_accepted + jnp.where(too_small, 0, 1).astype(jnp.int32),
+        n_accepted=state.n_accepted + jnp.where(bad, 0, 1).astype(jnp.int32),
         n_rejected=state.n_rejected + n_rej,
         n_rhs=state.n_rhs + 6 * n_tries,
-        failed=state.failed | too_small)
+        failed=state.failed | bad)
 
 
 def _emit_due(i, buf, st: Dp54State, sample_times, sample_fn):

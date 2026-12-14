@@ -1573,8 +1573,14 @@ def main(argv=None) -> int:
     return 0
 
 
-if __name__ == "__main__":
+def cli_main(argv=None) -> int:
+    """CLI entry point: validate argv before runtime startup, then run and finalize."""
     from runtime.cli_seam import refuse_bad_argv
-    refuse_bad_argv(build_parser())
+    refuse_bad_argv(build_parser(), argv)
     from runtime import run_main_and_finalize
-    run_main_and_finalize(main)
+    rc = run_main_and_finalize(main, argv)
+    return 0 if rc is None else int(rc)
+
+
+if __name__ == "__main__":
+    cli_main()

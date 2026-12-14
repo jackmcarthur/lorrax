@@ -229,12 +229,16 @@ def solve_projected_definite(Mr, S, n_roots):
     """
     import scipy.linalg as sla
 
+    if Mr.shape[0] == 0 or int(n_roots) <= 0:
+        return np.empty(0, dtype=float), np.empty((Mr.shape[0], 0), dtype=complex)
     L = np.linalg.cholesky(Mr)
     T = sla.solve_triangular(L, S, lower=True)
     Sh = sla.solve_triangular(L, T.T, lower=True).T
     mu, Yv = np.linalg.eigh(0.5j * (Sh - Sh.T))
     mu, Yv = mu[::-1], Yv[:, ::-1]
     keep = int(min(n_roots, np.sum(mu > 1e-14 * max(mu[0], 0.0))))
+    if keep == 0:
+        return np.empty(0, dtype=float), np.empty((Mr.shape[0], 0), dtype=complex)
     mu, Yv = mu[:keep], Yv[:, :keep]
     C = sla.solve_triangular(L.T, Yv, lower=False) / np.sqrt(2.0 * mu)[None, :]
     return 1.0 / mu, C
@@ -254,12 +258,16 @@ def solve_pencil_definite(G, St, n_roots):
     """
     import scipy.linalg as sla
 
+    if G.shape[0] == 0 or int(n_roots) <= 0:
+        return np.empty(0, dtype=float), np.empty((G.shape[0], 0), dtype=complex)
     L = np.linalg.cholesky(G)
     T = sla.solve_triangular(L, St, lower=True)
     Sh = sla.solve_triangular(L, T.conj().T, lower=True).conj().T
     mu, Yv = np.linalg.eigh(0.5 * (Sh + Sh.conj().T))
     mu, Yv = mu[::-1], Yv[:, ::-1]
     keep = int(min(n_roots, np.sum(mu > 1e-14 * max(mu[0], 0.0))))
+    if keep == 0:
+        return np.empty(0, dtype=float), np.empty((G.shape[0], 0), dtype=complex)
     mu, Yv = mu[:keep], Yv[:, :keep]
     C = sla.solve_triangular(L.conj().T, Yv, lower=False) / np.sqrt(mu)[None, :]
     return 1.0 / mu, C
@@ -282,7 +290,8 @@ def _metric_orthonormal(V, St):
     try:
         R = np.linalg.cholesky(G).conj().T
     except np.linalg.LinAlgError:
-        return V / np.sqrt(np.abs(np.real(np.diag(G))))[None, :]
+        diag_safe = np.maximum(np.abs(np.real(np.diag(G))), np.finfo(float).tiny)
+        return V / np.sqrt(diag_safe)[None, :]
     import scipy.linalg as sla
 
     return sla.solve_triangular(R, V.T, trans="T", lower=False).T
@@ -372,8 +381,11 @@ def _solve_pencil(G, St, n_roots, scale, *, definite):
         else:
             Qc = np.eye(m, dtype=complex)
         Nc = Qc[:, keep.shape[1]:]
-        om_s, C_s = solve_pencil_definite(Nc.conj().T @ G @ Nc, Nc.conj().T @ St @ Nc, n_stable)
-        C_s = Nc @ C_s
+        if Nc.shape[1] == 0 or n_stable == 0:
+            om_s, C_s = np.empty(0, dtype=float), np.empty((m, 0), dtype=complex)
+        else:
+            om_s, C_s = solve_pencil_definite(Nc.conj().T @ G @ Nc, Nc.conj().T @ St @ Nc, n_stable)
+            C_s = Nc @ C_s
     except np.linalg.LinAlgError:
         general = True
         ist = np.where(real & (sig > 0) & (w.real > 0))[0]
@@ -476,8 +488,11 @@ def _solve_projected(Mr, S, n_roots, scale, *, definite):
         else:
             Qc = np.eye(m)
         Nc = Qc[:, keep.shape[1]:]
-        om_s, C_s = solve_projected_definite(Nc.T @ Mr @ Nc, Nc.T @ S @ Nc, n_stable)
-        C_s = Nc @ C_s
+        if Nc.shape[1] == 0 or n_stable == 0:
+            om_s, C_s = np.empty(0, dtype=float), np.empty((m, 0), dtype=complex)
+        else:
+            om_s, C_s = solve_projected_definite(Nc.T @ Mr @ Nc, Nc.T @ S @ Nc, n_stable)
+            C_s = Nc @ C_s
     except np.linalg.LinAlgError:
         general = True
         ist = np.where(real & (sig > 0) & (w.real > 0))[0]
