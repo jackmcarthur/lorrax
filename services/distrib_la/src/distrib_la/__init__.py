@@ -114,113 +114,189 @@ punctilio — it is the failure mode.
 
 from __future__ import annotations
 
-from distrib_la.blocks import (diagonal_like, face_sharding, hermitian_block,
-                               hermitian_part, join_columns, on_face)
-from distrib_la.subspace import plan_orthogonalization, plan_subspace, subspace_route, SUBSPACE_ROUTE
-from distrib_la.active_subspace import LocalSubspacePlan, plan_local_subspace
-from distrib_la.workspace import eigh_stack_bytes, eigh_stack_proposal, resharded_eigh_scratch, local_eigh_workspace, local_lu_workspace, lu_workspace_bytes, lu_workspace_model, lu_workspace_query, matmul_workspace_bytes_per_rank, provider_contexts
-from distrib_la.loader import dial_key, has_target, probe_target
-from distrib_la.matmul import (
-    MATMUL_BACKEND_CHOICES,
-    matmul,
-    resolve_matmul_backend, route_bytes, staged_fits)
-from distrib_la.matmul_plan import GemmPlan, gemm_plan, local_gemm_plan
-from distrib_la._panel_matmul import (
-    batch_gram,
-    cuda_lhs_compiler_options,
-    cuda_lhs_jit,
-    panel_matmul,
-)
-from distrib_la._column_panels import column_norms, project_out, replicated_gram
-from distrib_la.plan import RoomExhausted, room_class, room_or_exhausted, room_test, workspace_bytes_per_rank  # noqa: E402
-from distrib_la.plan import (
-    ANALYTIC_TILE_BYTES,
-    BATCH_EIGH_TILES,
-    BATCHED_ROUTE_CHOICES,
-    BATCHED_ROUTE_DEFAULT,
-    BATCHED_ROUTES,
-    BATCHED_SCAN_UNROLL,
-    CHOLESKY_LOCAL_TILES,
-    DONATES,
-    ONE_DEVICE_LU_TILES,
-    ROUTE_BACKEND_BATCHED,
-    ROUTE_BATCH_RESHARD,
-    ROUTE_SCAN,
-    SINGLE_MATRIX_DISTRIBUTE_BYTES,
-    Plan,
-    RouteDecision,
-    RoutingDecision,
-    StackRoute,
-    analytic_op_bytes,
-    analytic_single_matrix_bytes,
-    decide_route,
-    eigh_rounds,
-    ensure_sharding,
-    new_stack_routes,
-    plan,
-    record_routing_decision,
-    reset_routing_decisions,
-    routing_decisions,
-)
-from distrib_la.polar import (PolarPlan, plan_polar_factor, polar_factor,
-                             right_singular_vectors, leading_eigenvectors,
-                             leading_eigenvectors_above, retain_leading_eigenvectors)
-from distrib_la.resolve import (
-    BACKEND_CHOICES,
-    CHOLESKY_BACKENDS,
-    EIGH_BACKENDS,
-    LU_BACKENDS,
-    NATIVE,
-    NATIVE2D,
-    ONE_DEVICE,
-    OPS,
-    backend_module,
-    list_backends,
-    mesh_is_cpu,
-    mesh_key,
-    mesh_platform,
-    one_device_max_n,
-    one_device_round_n,
-    resolve_backend,
-    size_route_note,
+import importlib
+import sys
+import types
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # blocks
+    "diagonal_like": ("distrib_la.blocks", "diagonal_like"),
+    "face_sharding": ("distrib_la.blocks", "face_sharding"),
+    "hermitian_block": ("distrib_la.blocks", "hermitian_block"),
+    "hermitian_part": ("distrib_la.blocks", "hermitian_part"),
+    "join_columns": ("distrib_la.blocks", "join_columns"),
+    "on_face": ("distrib_la.blocks", "on_face"),
+    # subspace & active_subspace
+    "plan_orthogonalization": ("distrib_la.subspace", "plan_orthogonalization"),
+    "plan_subspace": ("distrib_la.subspace", "plan_subspace"),
+    "subspace_route": ("distrib_la.subspace", "subspace_route"),
+    "SUBSPACE_ROUTE": ("distrib_la.subspace", "SUBSPACE_ROUTE"),
+    "LocalSubspacePlan": ("distrib_la.active_subspace", "LocalSubspacePlan"),
+    "plan_local_subspace": ("distrib_la.active_subspace", "plan_local_subspace"),
+    # workspace
+    "eigh_stack_bytes": ("distrib_la.workspace", "eigh_stack_bytes"),
+    "eigh_stack_proposal": ("distrib_la.workspace", "eigh_stack_proposal"),
+    "resharded_eigh_scratch": ("distrib_la.workspace", "resharded_eigh_scratch"),
+    "local_eigh_workspace": ("distrib_la.workspace", "local_eigh_workspace"),
+    "local_lu_workspace": ("distrib_la.workspace", "local_lu_workspace"),
+    "lu_workspace_bytes": ("distrib_la.workspace", "lu_workspace_bytes"),
+    "lu_workspace_model": ("distrib_la.workspace", "lu_workspace_model"),
+    "lu_workspace_query": ("distrib_la.workspace", "lu_workspace_query"),
+    "matmul_workspace_bytes_per_rank": ("distrib_la.workspace", "matmul_workspace_bytes_per_rank"),
+    "provider_contexts": ("distrib_la.workspace", "provider_contexts"),
+    # loader
+    "dial_key": ("distrib_la.loader", "dial_key"),
+    "has_target": ("distrib_la.loader", "has_target"),
+    "probe_target": ("distrib_la.loader", "probe_target"),
+    # matmul & matmul_plan & _panel_matmul & _column_panels
+    "MATMUL_BACKEND_CHOICES": ("distrib_la.matmul", "MATMUL_BACKEND_CHOICES"),
+    "matmul": ("distrib_la.matmul", "matmul"),
+    "resolve_matmul_backend": ("distrib_la.matmul", "resolve_matmul_backend"),
+    "route_bytes": ("distrib_la.matmul", "route_bytes"),
+    "staged_fits": ("distrib_la.matmul", "staged_fits"),
+    "GemmPlan": ("distrib_la.matmul_plan", "GemmPlan"),
+    "gemm_plan": ("distrib_la.matmul_plan", "gemm_plan"),
+    "local_gemm_plan": ("distrib_la.matmul_plan", "local_gemm_plan"),
+    "batch_gram": ("distrib_la._panel_matmul", "batch_gram"),
+    "cuda_lhs_compiler_options": ("distrib_la._panel_matmul", "cuda_lhs_compiler_options"),
+    "cuda_lhs_jit": ("distrib_la._panel_matmul", "cuda_lhs_jit"),
+    "panel_matmul": ("distrib_la._panel_matmul", "panel_matmul"),
+    "column_norms": ("distrib_la._column_panels", "column_norms"),
+    "project_out": ("distrib_la._column_panels", "project_out"),
+    "replicated_gram": ("distrib_la._column_panels", "replicated_gram"),
+    # plan
+    "RoomExhausted": ("distrib_la.plan", "RoomExhausted"),
+    "room_class": ("distrib_la.plan", "room_class"),
+    "room_or_exhausted": ("distrib_la.plan", "room_or_exhausted"),
+    "room_test": ("distrib_la.plan", "room_test"),
+    "workspace_bytes_per_rank": ("distrib_la.plan", "workspace_bytes_per_rank"),
+    "ANALYTIC_TILE_BYTES": ("distrib_la.plan", "ANALYTIC_TILE_BYTES"),
+    "BATCH_EIGH_TILES": ("distrib_la.plan", "BATCH_EIGH_TILES"),
+    "BATCHED_ROUTE_CHOICES": ("distrib_la.plan", "BATCHED_ROUTE_CHOICES"),
+    "BATCHED_ROUTE_DEFAULT": ("distrib_la.plan", "BATCHED_ROUTE_DEFAULT"),
+    "BATCHED_ROUTES": ("distrib_la.plan", "BATCHED_ROUTES"),
+    "BATCHED_SCAN_UNROLL": ("distrib_la.plan", "BATCHED_SCAN_UNROLL"),
+    "CHOLESKY_LOCAL_TILES": ("distrib_la.plan", "CHOLESKY_LOCAL_TILES"),
+    "DONATES": ("distrib_la.plan", "DONATES"),
+    "ONE_DEVICE_LU_TILES": ("distrib_la.plan", "ONE_DEVICE_LU_TILES"),
+    "ROUTE_BACKEND_BATCHED": ("distrib_la.plan", "ROUTE_BACKEND_BATCHED"),
+    "ROUTE_BATCH_RESHARD": ("distrib_la.plan", "ROUTE_BATCH_RESHARD"),
+    "ROUTE_SCAN": ("distrib_la.plan", "ROUTE_SCAN"),
+    "SINGLE_MATRIX_DISTRIBUTE_BYTES": ("distrib_la.plan", "SINGLE_MATRIX_DISTRIBUTE_BYTES"),
+    "Plan": ("distrib_la.plan", "Plan"),
+    "RouteDecision": ("distrib_la.plan", "RouteDecision"),
+    "RoutingDecision": ("distrib_la.plan", "RoutingDecision"),
+    "StackRoute": ("distrib_la.plan", "StackRoute"),
+    "analytic_op_bytes": ("distrib_la.plan", "analytic_op_bytes"),
+    "analytic_single_matrix_bytes": ("distrib_la.plan", "analytic_single_matrix_bytes"),
+    "decide_route": ("distrib_la.plan", "decide_route"),
+    "eigh_rounds": ("distrib_la.plan", "eigh_rounds"),
+    "ensure_sharding": ("distrib_la.plan", "ensure_sharding"),
+    "new_stack_routes": ("distrib_la.plan", "new_stack_routes"),
+    "plan": ("distrib_la.plan", "plan"),
+    "record_routing_decision": ("distrib_la.plan", "record_routing_decision"),
+    "reset_routing_decisions": ("distrib_la.plan", "reset_routing_decisions"),
+    "routing_decisions": ("distrib_la.plan", "routing_decisions"),
+    # polar
+    "PolarPlan": ("distrib_la.polar", "PolarPlan"),
+    "plan_polar_factor": ("distrib_la.polar", "plan_polar_factor"),
+    "polar_factor": ("distrib_la.polar", "polar_factor"),
+    "right_singular_vectors": ("distrib_la.polar", "right_singular_vectors"),
+    "leading_eigenvectors": ("distrib_la.polar", "leading_eigenvectors"),
+    "leading_eigenvectors_above": ("distrib_la.polar", "leading_eigenvectors_above"),
+    "retain_leading_eigenvectors": ("distrib_la.polar", "retain_leading_eigenvectors"),
+    # resolve
+    "BACKEND_CHOICES": ("distrib_la.resolve", "BACKEND_CHOICES"),
+    "CHOLESKY_BACKENDS": ("distrib_la.resolve", "CHOLESKY_BACKENDS"),
+    "EIGH_BACKENDS": ("distrib_la.resolve", "EIGH_BACKENDS"),
+    "LU_BACKENDS": ("distrib_la.resolve", "LU_BACKENDS"),
+    "NATIVE": ("distrib_la.resolve", "NATIVE"),
+    "NATIVE2D": ("distrib_la.resolve", "NATIVE2D"),
+    "ONE_DEVICE": ("distrib_la.resolve", "ONE_DEVICE"),
+    "OPS": ("distrib_la.resolve", "OPS"),
+    "backend_module": ("distrib_la.resolve", "backend_module"),
+    "list_backends": ("distrib_la.resolve", "list_backends"),
+    "mesh_is_cpu": ("distrib_la.resolve", "mesh_is_cpu"),
+    "mesh_key": ("distrib_la.resolve", "mesh_key"),
+    "mesh_platform": ("distrib_la.resolve", "mesh_platform"),
+    "one_device_max_n": ("distrib_la.resolve", "one_device_max_n"),
+    "one_device_round_n": ("distrib_la.resolve", "one_device_round_n"),
+    "resolve_backend": ("distrib_la.resolve", "resolve_backend"),
+    "size_route_note": ("distrib_la.resolve", "size_route_note"),
+    # local / batch / result_check / tolerance / nonnegative / chol_qr
+    "active_weights_on_load": ("distrib_la._active_local", "active_weights_on_load"),
+    "batch_layout": ("distrib_la._batch_reshard", "batch_layout"),
+    "is_batch_layout": ("distrib_la._batch_reshard", "is_batch_layout"),
+    "local_batch": ("distrib_la._batch_reshard", "local_batch"),
+    "checked_local_eigh": ("distrib_la._result_check", "checked_local_eigh"),
+    "checked_program": ("distrib_la._result_check", "checked_program"),
+    "checked_shapes": ("distrib_la._result_check", "checked_shapes"),
+    "native_eigh_jacobi": ("distrib_la._result_check", "native_eigh_jacobi"),
+    "eigh_local": ("distrib_la.local_eigh", "eigh_local"),
+    "eigh_route": ("distrib_la.local_eigh", "eigh_route"),
+    "COMPLEX_EIGH_ROUTE": ("distrib_la.local_eigh", "COMPLEX_EIGH_ROUTE"),
+    "svd_local": ("distrib_la.local_svd", "svd_local"),
+    "lstsq_local": ("distrib_la.local_svd", "lstsq_local"),
+    "lstsq_hessenberg_local": ("distrib_la.local_svd", "lstsq_hessenberg_local"),
+    "LOCAL_LU_ROUTE": ("distrib_la.local_lu", "LOCAL_LU_ROUTE"),
+    "lu_solve_local": ("distrib_la.local_lu", "lu_solve_local"),
+    "solve_local": ("distrib_la.local_lu", "solve_local"),
+    "local_lu_routes": ("distrib_la.local_lu", "routes"),
+    "tri_solve_local": ("distrib_la.local_lu", "tri_solve_local"),
+    "ROUNDOFF_MARGIN": ("distrib_la.tolerance", "ROUNDOFF_MARGIN"),
+    "roundoff_tol": ("distrib_la.tolerance", "roundoff_tol"),
+    "solve_nonnegative_quadratic": ("distrib_la.nonnegative", "solve_nonnegative_quadratic"),
+    "batched_chol_qr2": ("distrib_la.chol_qr", "batched_chol_qr2"),
+    "batched_gram_right_svd": ("distrib_la.chol_qr", "batched_gram_right_svd"),
+    "batched_hermitian_subspace_eigh": ("distrib_la.chol_qr", "batched_hermitian_subspace_eigh"),
+    "chol_qr2": ("distrib_la.chol_qr", "chol_qr2"),
+    "distributed_chol_qr2": ("distrib_la.chol_qr", "distributed_chol_qr2"),
+    # distributed face Cholesky factor + repeated triangular solves
+    "cholesky_factor": ("distrib_la._cholesky_face", "cholesky_factor"),
+    "cholesky_handle_raw": ("distrib_la._cholesky_face", "cholesky_handle_raw"),
+    "cholesky_solve": ("distrib_la._cholesky_face", "cholesky_solve"),
+    "cholesky_workspace_bytes": ("distrib_la._cholesky_face", "cholesky_workspace_bytes"),
+    "potrf_effective_block": ("distrib_la._cholesky_face", "potrf_effective_block"),
+    "potrf_padded_extent": ("distrib_la._cholesky_face", "potrf_padded_extent"),
+    "potrf_padded_tile": ("distrib_la._cholesky_face", "potrf_padded_tile"),
+    "potrf_relabel_block": ("distrib_la._cholesky_face", "potrf_relabel_block"),
+    "resolve_cholesky_face_backend": ("distrib_la._cholesky_face", "resolve_cholesky_face_backend"),
+    "wrap_cholesky_handle": ("distrib_la._cholesky_face", "wrap_cholesky_handle"),
+}
+
+
+_SHADOWING_SUBMODULES: frozenset[str] = frozenset(
+    mod_name.rsplit(".", 1)[-1]
+    for sym, (mod_name, _) in _LAZY_EXPORTS.items()
+    if sym == mod_name.rsplit(".", 1)[-1]
 )
 
-from ._active_local import active_weights_on_load
-from ._batch_reshard import batch_layout, is_batch_layout, local_batch
-from ._result_check import checked_local_eigh, checked_program, checked_shapes, native_eigh_jacobi
-from distrib_la.local_eigh import eigh_local, eigh_route, COMPLEX_EIGH_ROUTE
-from distrib_la.local_svd import svd_local, lstsq_local, lstsq_hessenberg_local
-from distrib_la.local_lu import (LOCAL_LU_ROUTE, lu_solve_local, solve_local, routes as local_lu_routes,
-                               tri_solve_local)
-from distrib_la.tolerance import ROUNDOFF_MARGIN, roundoff_tol
-from distrib_la.nonnegative import solve_nonnegative_quadratic
-from distrib_la.chol_qr import (
-    batched_chol_qr2,
-    batched_gram_right_svd,
-    batched_hermitian_subspace_eigh,
-    chol_qr2,
-    distributed_chol_qr2,
-)
 
-_LAZY_CHOLESKY_FACE = frozenset({
-    "cholesky_factor",
-    "cholesky_handle_raw",
-    "cholesky_solve",
-    "cholesky_workspace_bytes",
-    "potrf_effective_block",
-    "potrf_padded_extent",
-    "potrf_padded_tile",
-    "potrf_relabel_block",
-    "resolve_cholesky_face_backend",
-    "wrap_cholesky_handle",
-})
+class _LazyDistribLAModule(types.ModuleType):
+    """Prevent ``import distrib_la.<submod>`` from clobbering same-named public functions
+    (``distrib_la.plan``, ``distrib_la.matmul``) with the submodule object."""
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in _SHADOWING_SUBMODULES and isinstance(value, types.ModuleType):
+            value = getattr(value, _LAZY_EXPORTS[name][1])
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _LazyDistribLAModule
 
 
 def __getattr__(name: str):
-    if name in _LAZY_CHOLESKY_FACE:
-        from distrib_la import _cholesky_face
-        return getattr(_cholesky_face, name)
-    raise AttributeError(f"module 'distrib_la' has no attribute {name!r}")
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        val = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     "solve_nonnegative_quadratic",

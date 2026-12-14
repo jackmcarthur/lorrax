@@ -3157,8 +3157,6 @@ class SymMaps:
 
     def validate_atomic_symmetries(self, wfn, tol=1e-6):
         """Return a list of failures for spatial symmetries acting on atoms."""
-        from scipy.spatial import cKDTree
-
         atom_crys = np.asarray(wfn.atom_crys, dtype=np.float64)
         atom_types = np.asarray(wfn.atom_types)
         n_atoms = int(len(atom_crys))
@@ -3167,17 +3165,25 @@ class SymMaps:
         if n_atoms == 0 or ntran == 0:
             return failures
 
-        def _wrap01(pts):
-            w = np.mod(np.asarray(pts, dtype=np.float64), 1.0)
-            w[w >= 1.0] = 0.0
-            return w
+        def _periodic_nearest_linf(ref_pts: np.ndarray, query_pts: np.ndarray):
+            n_ref = int(ref_pts.shape[0])
+            n_q = int(query_pts.shape[0])
+            dists = np.empty(n_q, dtype=np.float64)
+            matches = np.empty(n_q, dtype=np.int64)
+            chunk_q = max(1, min(2048, 524_288 // max(1, n_ref)))
+            for start in range(0, n_q, chunk_q):
+                end = min(start + chunk_q, n_q)
+                d = (query_pts[start:end, None, :] - ref_pts[None, :, :] + 0.5) % 1.0 - 0.5
+                linf = np.max(np.abs(d), axis=2)
+                idx = np.argmin(linf, axis=1)
+                dists[start:end] = linf[np.arange(end - start), idx]
+                matches[start:end] = idx
+            return dists, matches
 
-        atom_wrapped = _wrap01(atom_crys)
-        species_trees = []
+        species_groups = []
         for sp in np.unique(atom_types):
             idx_sp = np.flatnonzero(atom_types == sp)
-            tree_sp = cKDTree(atom_wrapped[idx_sp], boxsize=1.0)
-            species_trees.append((idx_sp, tree_sp))
+            species_groups.append((idx_sp, atom_crys[idx_sp]))
 
         sym_mats = np.asarray(wfn.sym_matrices[:ntran], dtype=np.float64)
         rots = np.rint(np.linalg.inv(sym_mats)).astype(np.int64)
@@ -3187,29 +3193,24 @@ class SymMaps:
             rot = rots[sym_idx]
             tau = taus[sym_idx]
             transformed = self._wrap_to_bz(atom_crys @ rot.T + tau)
-            transformed_q = _wrap01(transformed)
 
             first_fail = None
-            for idx_sp, tree_sp in species_trees:
-                q_sp = transformed_q[idx_sp]
-                dists, matches = tree_sp.query(q_sp, k=1, p=np.inf)
+            for idx_sp, coords_sp in species_groups:
+                q_sp = transformed[idx_sp]
+                dists, matches = _periodic_nearest_linf(coords_sp, q_sp)
                 if np.all(dists <= tol) and np.unique(matches).size == matches.size:
                     continue
                 # Slow path only when a symmetry fails or two atoms of the same
                 # species collide within tol: exact greedy matching in atom_idx
                 # order preserves the first failing atom index and message.
                 used = np.zeros(idx_sp.size, dtype=bool)
-                coords_sp = atom_crys[idx_sp]
                 for local_i, atom_idx in enumerate(idx_sp):
                     if first_fail is not None and int(atom_idx) >= first_fail:
                         break
-                    nbrs = tree_sp.query_ball_point(
-                        q_sp[local_i], r=float(tol) + 1e-12, p=np.inf)
-                    free_nbrs = [j for j in nbrs if not used[j]]
-                    if not free_nbrs:
+                    free_arr = np.flatnonzero(~used)
+                    if free_arr.size == 0:
                         first_fail = int(atom_idx)
                         break
-                    free_arr = np.asarray(free_nbrs, dtype=np.int64)
                     metric = np.max(
                         np.abs(self._periodic_delta(coords_sp[free_arr], transformed[atom_idx])),
                         axis=1,

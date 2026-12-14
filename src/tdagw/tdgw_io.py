@@ -20,7 +20,6 @@ from __future__ import annotations
 import os
 
 import numpy as np
-import scipy.constants as _cst
 
 __all__ = ["HA_IN_EV", "T_IN_ATTOSEC", "EFIELD_IN_VPERM", "HBAR_IN_EV_AS", "kernel_file_bands",
            "TDGW_LAYOUT_VERSION", "efield_function", "read_header",
@@ -28,11 +27,12 @@ __all__ = ["HA_IN_EV", "T_IN_ATTOSEC", "EFIELD_IN_VPERM", "HBAR_IN_EV_AS", "kern
            "write_samples", "write_checkpoint", "read_checkpoint",
            "copy_samples", "dump_toml", "LORRAX_CHECKPOINT"]
 
-# TDGW/constants.py, verbatim definitions
-HA_IN_EV = _cst.physical_constants["Hartree energy in eV"][0]
-T_IN_ATTOSEC = _cst.physical_constants["atomic unit of time"][0] / _cst.atto
-EFIELD_IN_VPERM = _cst.physical_constants["atomic unit of electric field"][0]
-HBAR_IN_EV_AS = _cst.physical_constants["reduced Planck constant in eV s"][0] / _cst.atto
+# TDGW/constants.py, verbatim CODATA values (avoids ~420 ms / +228-module
+# scipy.constants import on startup; pinned against scipy.constants in unit tests).
+HA_IN_EV = 27.211386245981             # Hartree energy in eV
+T_IN_ATTOSEC = 24.188843265863998      # atomic unit of time [s] / 1e-18
+EFIELD_IN_VPERM = 514220675112.0       # atomic unit of electric field [V/m]
+HBAR_IN_EV_AS = 658.2119569509067      # reduced Planck constant [eV s] / 1e-18
 #: The tdgw.h5 layout version this writer emits (TDGW __version__ 0.3.0).
 TDGW_LAYOUT_VERSION = (0, 3, 0)
 

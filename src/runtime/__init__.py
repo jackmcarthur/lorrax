@@ -83,13 +83,27 @@ _tune_blas_at_import()
 # LORRAX is a DIFFERENT checkout's ``runtime`` package.  Measured: it raised
 # ``ModuleNotFoundError: No module named 'runtime.jax_support'`` from the
 # other tree.
-from .jax_support import enforce as _enforce_jax_support
-from .source_closure import ensure_source_closure as _ensure_source_closure
-from .pjrt_log_filter import (begin_clean_shutdown_log_filter as
-                              _begin_clean_shutdown_log_filter,
-                              install_pjrt_log_filter as
-                              _install_pjrt_log_filter,
-                              stop_pjrt_log_filter as _stop_pjrt_log_filter)
+# Step 5b/0a/PJRT helpers are imported lazily at call time (and reachable via
+# ``__getattr__`` for legacy internal callers) so bare ``import runtime`` stays
+# free of ``inspect``, ``urllib``, ``importlib.metadata``, and ``sqlite3``.
+_LAZY_RUNTIME_HELPERS = {
+    "_enforce_jax_support": (".jax_support", "enforce"),
+    "_ensure_source_closure": (".source_closure", "ensure_source_closure"),
+    "_begin_clean_shutdown_log_filter": (".pjrt_log_filter", "begin_clean_shutdown_log_filter"),
+    "_install_pjrt_log_filter": (".pjrt_log_filter", "install_pjrt_log_filter"),
+    "_stop_pjrt_log_filter": (".pjrt_log_filter", "stop_pjrt_log_filter"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_RUNTIME_HELPERS.get(name)
+    if spec is not None:
+        import importlib
+        mod_rel, attr = spec
+        val = getattr(importlib.import_module(mod_rel, __name__), attr)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # Canonical LORRAX boolean grammar for env knobs — ONE token set, case- and
@@ -263,6 +277,7 @@ def bootstrap(*, platform: str = "gpu") -> None:
     # bootstrap step: it puts this checkout's declared service packages ahead of
     # stale installed copies and refuses a LORRAX_CHECKOUT/runtime mismatch
     # before set_default_env's first possible JAX import.
+    from .source_closure import ensure_source_closure as _ensure_source_closure
     _closure = _ensure_source_closure(print_fn=rank0_print)
     if _resolve_proc_id() == 0:         # the header's Version row, read beside the imports
         from .source_closure import start_version_probe
@@ -1928,9 +1943,14 @@ def _open_device_leg_before_collectives() -> None:
             remedy=decision.get("launch_libraries_remedy", ""),
             unusable_cls=ffi_loader.FfiLibraryUnusable)
     # The explicit preload must precede both the first Tensile adapter and
-    # RCCL execution. A later small asynchronous GEMM cannot provide this.
-    from .vendor_kernels import start_blas_host_warmup
-    start_blas_host_warmup(proc_idx=int(jax.process_index()), say=_print_rank0)
+    # RCCL execution. Short-circuit legs (e.g. CUDA) that declare no
+    # ``blas_host_warmup`` without importing ``runtime.vendor_kernels``.
+    from lxkit import device_vendor, leg_for_vendor
+    _local_devs = jax.local_devices()
+    _leg = leg_for_vendor(device_vendor(_local_devs[0])) if _local_devs else None
+    if _leg is not None and _leg.blas_host_warmup:
+        from .vendor_kernels import start_blas_host_warmup
+        start_blas_host_warmup(proc_idx=int(jax.process_index()), say=_print_rank0)
 
 
 def initialize_communicator_stack(*, platform: str = "gpu",
@@ -2120,6 +2140,7 @@ def initialize_communicator_stack(*, platform: str = "gpu",
         # performance regression with no cause in the log.
         cache_error = f"{type(exc).__name__}: {exc}"
     try:
+        from .pjrt_log_filter import install_pjrt_log_filter as _install_pjrt_log_filter
         _install_pjrt_log_filter()
     except Exception as exc:                                  # noqa: BLE001
         # Log hygiene is never a reason to refuse a scientific run.  State
@@ -2138,10 +2159,14 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     _enforce_required_ffi(mesh, announce=debug_print_enabled())
     # -- 7b -----------------------------------------------------------------
     try:
-        from .vendor_kernels import arm_runtime_kernel_stores
         import jax as _jax_vk
-        _proc = int(_jax_vk.process_index())
-        arm_runtime_kernel_stores(proc_idx=_proc, say=_print_rank0)
+        from lxkit import device_vendor, leg_for_vendor
+        _local_vk = _jax_vk.local_devices()
+        _leg_vk = leg_for_vendor(device_vendor(_local_vk[0])) if _local_vk else None
+        if _leg_vk is not None and _leg_vk.runtime_kernel_stores:
+            from .vendor_kernels import arm_runtime_kernel_stores
+            _proc = int(_jax_vk.process_index())
+            arm_runtime_kernel_stores(proc_idx=_proc, say=_print_rank0)
         # The last LORRAX environment writes (OPENBLAS_NUM_THREADS when unset) happen here, and
         # then the environment freezes, before physics launches native worker threads: a later
         # setenv races native getenv (GATE env-frozen, runtime.env_guard; the rc 139 SIGSEGV).
@@ -2164,13 +2189,15 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     # epilogue that re-records them (htransform, gw_jax, bse_jax) breaks its
     # "rows + (untimed) == wall" property.  See ``_JAX_IMPORT_SECONDS``.
     _jax_import = min(_JAX_IMPORT_SECONDS[0], _t_boot - _t0)
+    _t_end = time.perf_counter()
     facts["elapsed"] = {
         "jax_import": _jax_import,
         "env_and_distributed": (_t_boot - _t0) - _jax_import,
+        "compile_cache": _t_cache_arm - _t_boot,
         "mesh_and_warmup": _t_mesh - _t_cache_arm,
-        "compile_cache": (_t_cache_arm - _t_boot) + (_t_cache - _t_mesh),
-        "measurement": time.perf_counter() - _t_cache,
-        "total": time.perf_counter() - _t0,
+        "ffi_gates": _t_cache - _t_mesh,
+        "measurement": _t_end - _t_cache,
+        "total": _t_end - _t0,
     }
     # Keep the exhaustive prose as the forensic rendering, but do not put it
     # in a production quantum-chemistry output.  The compact preamble states
@@ -2459,6 +2486,9 @@ def finalize_process(rc: int = 0):
                 if _finalize_barrier_ran:
                     # From this point the coordinator cancellation is rank zero
                     # closing its own service, not a peer disappearing mid-run.
+                    from .pjrt_log_filter import (
+                        begin_clean_shutdown_log_filter as _begin_clean_shutdown_log_filter,
+                    )
                     _begin_clean_shutdown_log_filter()
             except Exception as exc:                          # noqa: BLE001
                 _print_rank0(f"  [finalize] process barrier failed "
@@ -2472,6 +2502,7 @@ def finalize_process(rc: int = 0):
             pass
     # Keep stderr filtered while earlier-registered cache/library hooks run.
     # The explicit stop below drains and closes it after every exit hook.
+    from .pjrt_log_filter import stop_pjrt_log_filter as _stop_pjrt_log_filter
     atexit.unregister(_stop_pjrt_log_filter)
     try:
         atexit._run_exitfuncs()
@@ -2765,6 +2796,7 @@ def _enforce_supported_jax(say) -> None:
     lie in the leg's ``runtime.jax_support.SUPPORTED_WINDOWS`` row (the 0.12
     series; on ROCm also 0.9.1) for every driver invocation.
     """
+    from .jax_support import enforce as _enforce_jax_support
     _enforce_jax_support(announce=say)
 
 
@@ -2842,25 +2874,18 @@ def _local_node_rank() -> int:
 
 
 def _stage_nvrtc_headers_node_local(mesh, *, timeout_s: float = 15.0) -> str:
-    """Stage cuFFTDx/NVRTC headers node-locally before NVRTC compiles.
+    """Stage cuFFTDx/NVRTC headers node-locally in the background (strictly non-blocking).
 
-    Warm cache (``.kconv_probe_ready_*.json`` stamp hit): launches
-    ``stage_nvrtc_headers()`` strictly asynchronously in the background on
-    local rank 0 with ZERO sleep/wait and ZERO global barrier.
-
-    Cold cache (stamp miss): launches ``stage_nvrtc_headers()`` on local rank 0
-    of EVERY node (so worker nodes stage their node-local headers in parallel),
-    and waits via ``wait_nvrtc_headers_cufftdx(...)`` ONLY on global rank 0
-    before rank-0-only ``probe_toolchain()``.  No barrier is needed here
-    because ``require_kconv(mesh)`` runs ``_demote_if_any_failed`` global sync;
-    omitting the barrier avoids any multi-node warm/cold stamp skew deadlock.
+    Both warm and cold caches launch ``stage_nvrtc_headers()`` asynchronously on
+    local rank 0 of every node with ZERO sleep, ZERO blocking wait, and ZERO
+    global barrier.  On a cold NVRTC compile miss, ``rtc_build.cc::await_header_stage``
+    waits only when an actual kernel compile needs the staged tree.
     """
     import sys
     from ffi.fft import (
         has_valid_kconv_ready_stamp,
         kconv_backend,
         stage_nvrtc_headers,
-        wait_nvrtc_headers_cufftdx,
     )
 
     if kconv_backend(mesh) != "mathdx":
@@ -2875,16 +2900,10 @@ def _stage_nvrtc_headers_node_local(mesh, *, timeout_s: float = 15.0) -> str:
     if has_valid_kconv_ready_stamp(mesh):
         return stage_nvrtc_headers() if _local_node_rank() == 0 else ""
 
-    # Cold-cache path: local rank 0 on EVERY node starts background staging so
-    # worker nodes are staged before later compiles, while ONLY global rank 0
-    # waits ahead of rank-0-only probe_toolchain().  Zero global barrier here
-    # (require_kconv() already synchronizes via _demote_if_any_failed).
-    staged = ""
-    if _local_node_rank() == 0:
-        staged = stage_nvrtc_headers()
-        if staged and _resolve_proc_id() == 0:
-            wait_nvrtc_headers_cufftdx(staged, timeout_s=timeout_s)
-    return staged
+    # Cold-cache path: local rank 0 on EVERY node launches non-blocking
+    # background staging so headers copy to /tmp while startup and Stage 1
+    # run in parallel; never block startup waiting on CFS/DVS header copies.
+    return stage_nvrtc_headers() if _local_node_rank() == 0 else ""
 
 
 #: Canonical ``(module_name, hook_name)`` stage-cache clear hooks invoked by
@@ -2978,10 +2997,10 @@ def _enforce_required_ffi(mesh, *, announce: bool = True) -> None:
     # instead of opening thousands of headers concurrently over CFS/DVS.
     _stage_nvrtc_headers_node_local(mesh)
     # The k-convolution router has no dial: it resolves by device vendor.  On
-    # CUDA a missing nvidia-mathdx wheel or family target refuses here, and a
-    # probe compile that fails on any rank sends every rank to the XLA
-    # backend (docs/architecture/kconv.md#router).
-    require_kconv(mesh, announce=announce)
+    # CUDA a missing nvidia-mathdx wheel or family target refuses here, while
+    # cold-cache NVRTC probe compilation is deferred to the first actual kconv
+    # plan build so startup never blocks on header staging or NVRTC compiles.
+    require_kconv(mesh, announce=announce, defer_probe=True)
     # LocalFourierPlan's CUDA leg is one custom call in the same library.
     require_fourier_plan(mesh, announce=announce)
 
@@ -3366,8 +3385,8 @@ def format_startup_report(f: dict) -> list:
     el = f.get("elapsed")
     if el:
         parts = [f"{k}={el[k]:.2f}s" for k in (
-            "jax_import", "env_and_distributed", "mesh_and_warmup",
-            "compile_cache", "measurement", "total") if el.get(k) is not None]
+            "jax_import", "env_and_distributed", "compile_cache",
+            "mesh_and_warmup", "ffi_gates", "measurement", "total") if el.get(k) is not None]
         add("Startup timing | " + " | ".join(parts))
 
     c = f.get("collectives") or {}
@@ -3413,7 +3432,13 @@ def format_startup_report(f: dict) -> list:
     dials = [f"{d['env']}={d.get('mode') or 'err'}" for d in f.get("ffi_dials", ())]
     if dials:
         add("FFI dials      | " + " | ".join(dials))
-    lin = f.get("linalg") or {}
+    import sys as _sys
+    if (isinstance(f, _StartupFacts) and "linalg" in f._lazy
+            and "distrib_la" not in _sys.modules):
+        lin = {}
+        add("Distrib LA     | deferred (distrib_la unloaded)")
+    else:
+        lin = f.get("linalg") or {}
     if lin.get("error"):
         add(f"Distrib LA     | error={lin['error']}")
     else:

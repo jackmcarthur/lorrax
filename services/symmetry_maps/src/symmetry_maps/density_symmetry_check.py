@@ -206,6 +206,33 @@ def _periodic_max_delta(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.max(np.abs(delta)))
 
 
+def _periodic_first_match_linf(
+    ref: np.ndarray,
+    queries: np.ndarray,
+    tol: float,
+) -> np.ndarray:
+    """Smallest ``j`` per query row with ``_periodic_max_delta(ref[j], queries[i]) < tol``, else ``-1``.
+
+    Pure-NumPy vectorized minimum-image search chunked over query rows so peak
+    memory stays small without importing ``scipy.spatial.cKDTree``.
+    """
+    n_ref = int(ref.shape[0])
+    n_q = int(queries.shape[0])
+    out = np.full(n_q, -1, dtype=np.int64)
+    if n_ref == 0 or n_q == 0:
+        return out
+    chunk_q = max(1, min(2048, 524_288 // n_ref))
+    for start in range(0, n_q, chunk_q):
+        end = min(start + chunk_q, n_q)
+        d = ref[None, :, :] - queries[start:end, None, :]
+        d -= np.rint(d)
+        hits = np.max(np.abs(d), axis=2) < tol
+        has_hit = np.any(hits, axis=1)
+        if np.any(has_hit):
+            out[start:end][has_hit] = np.argmax(hits[has_hit], axis=1)
+    return out
+
+
 def _plan_two_component_evidence(
     kpoints: np.ndarray,
     sym_mats_k: np.ndarray,
@@ -219,8 +246,6 @@ def _plan_two_component_evidence(
     Every row is a spatial partner: the check runs only when QE types every
     row unitary (:func:`qe_trs_off_reason`).
     """
-    from scipy.spatial import cKDTree
-
     kpts = np.asarray(kpoints, dtype=np.float64)
     spatial = np.asarray(sym_mats_k, dtype=np.int64)
     nk = int(kpts.shape[0])
@@ -229,26 +254,12 @@ def _plan_two_component_evidence(
     if nk == 0:
         return candidates
 
-    def _wrap01(pts):
-        w = np.mod(pts, 1.0)
-        w[w >= 1.0] = 0.0
-        return w
-
-    kpts_w = _wrap01(kpts)
     neg_kpts = -kpts
-    neg_kpts_w = _wrap01(neg_kpts)
-    query_r = float(tol) + 1.0e-12
-
-    tree_k = cKDTree(kpts_w, boxsize=1.0)
-    raw_nbrs = tree_k.query_ball_point(neg_kpts_w, r=query_r, p=np.inf)
+    raw_hits = _periodic_first_match_linf(kpts, neg_kpts, tol)
     unmatched: list[int] = []
     for i in range(nk):
-        hit_j = None
-        for j in sorted(raw_nbrs[i]):
-            if _periodic_max_delta(kpts[j], neg_kpts[i]) < tol:
-                hit_j = int(j)
-                break
-        if hit_j is not None:
+        hit_j = int(raw_hits[i])
+        if hit_j >= 0:
             if hit_j == i:
                 candidates.append(_TRSEvidence("trim", i, hit_j))
             elif i < hit_j:
@@ -260,16 +271,13 @@ def _plan_two_component_evidence(
         # Layout (nk, n_sym, 3) -> flat = j * n_sym + s so ascending flat index
         # matches the exact (smallest j, smallest s) search order.
         imgs = np.einsum("sij,kj->ksi", spatial, kpts).reshape(nk * n_sym, 3)
-        tree_img = cKDTree(_wrap01(imgs), boxsize=1.0)
         unmatched_arr = np.asarray(unmatched, dtype=np.int64)
-        sp_nbrs = tree_img.query_ball_point(
-            neg_kpts_w[unmatched_arr], r=query_r, p=np.inf)
+        sp_hits = _periodic_first_match_linf(imgs, neg_kpts[unmatched_arr], tol)
         for u_idx, i in enumerate(unmatched):
-            for flat in sorted(sp_nbrs[u_idx]):
-                if _periodic_max_delta(imgs[flat], neg_kpts[i]) < tol:
-                    j, s = divmod(int(flat), n_sym)
-                    candidates.append(_TRSEvidence("spatial-pair", i, j, s))
-                    break
+            flat = int(sp_hits[u_idx])
+            if flat >= 0:
+                j, s = divmod(flat, n_sym)
+                candidates.append(_TRSEvidence("spatial-pair", i, j, s))
 
     priority = {"raw-pair": 0, "spatial-pair": 1, "trim": 2}
     candidates.sort(key=lambda e: (

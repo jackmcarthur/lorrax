@@ -417,6 +417,79 @@ def wrap_points_to_voronoi(randcart, bvec, nmax: int = 1):
     return randcart_j - candidate_shifts[best_idx]
 
 
+def _build_sobol_3d_dirnums() -> np.ndarray:
+    """Exact 32-bit 3D Joe-Kuo Sobol direction numbers (matches ``scipy.stats.qmc.Sobol(d=3, bits=32)``)."""
+    bits = 32
+    v = np.zeros((bits, 3), dtype=np.uint32)
+    # Dim 0: van der Corput base 2
+    for j in range(bits):
+        v[j, 0] = np.uint32(1) << np.uint32(bits - 1 - j)
+    # Dim 1: s=1, a=0, m=[1] -> m_k = (2 * m_{k-1}) ^ m_{k-1}
+    m1 = [0] * (bits + 1)
+    m1[1] = 1
+    for k in range(2, bits + 1):
+        m1[k] = (2 * m1[k - 1]) ^ m1[k - 1]
+    for j in range(bits):
+        v[j, 1] = np.uint32(m1[j + 1]) << np.uint32(bits - 1 - j)
+    # Dim 2: s=2, a=1 (x^2 + x + 1), m=[1, 3] -> m_k = (2*m_{k-1}) ^ (4*m_{k-2}) ^ m_{k-2}
+    m2 = [0] * (bits + 1)
+    m2[1], m2[2] = 1, 3
+    for k in range(3, bits + 1):
+        m2[k] = (2 * m2[k - 1]) ^ (4 * m2[k - 2]) ^ m2[k - 2]
+    for j in range(bits):
+        v[j, 2] = np.uint32(m2[j + 1]) << np.uint32(bits - 1 - j)
+    return v
+
+
+_SOBOL_3D_DIRNUMS = _build_sobol_3d_dirnums()
+
+
+def _sobol_3d_base2(m: int, *, scramble: bool = True, seed: int = 0) -> np.ndarray:
+    """Draw ``2**m`` 3D Sobol points in ``[0, 1)^3`` in pure NumPy (zero SciPy).
+
+    Uses 32-bit Joe-Kuo direction numbers in reflected Gray-code order
+    (bit-identical to ``scipy.stats.qmc.Sobol(d=3, scramble=False, bits=32)``)
+    with Matousek linear-matrix scrambling (LMS) + digital shift seeded
+    deterministically via ``np.random.default_rng(seed)`` when ``scramble=True``.
+    """
+    m_int = int(m)
+    if m_int < 0 or m_int > 32:
+        raise ValueError(f"_sobol_3d_base2: m={m_int} outside [0, 32]")
+    bits = 32
+    if scramble:
+        rng = np.random.default_rng(int(seed))
+        v_eff = np.zeros((m_int, 3), dtype=np.uint32)
+        for d in range(3):
+            # Lower-triangular GF(2) scramble matrix L_d with 1s on diagonal:
+            # column c has bit (bits-1-c) = 1 and uniform random bits below it.
+            l_cols = np.empty(bits, dtype=np.uint32)
+            for c in range(bits):
+                lo_bits = bits - 1 - c
+                rand_below = (
+                    int(rng.integers(0, 1 << lo_bits, dtype=np.uint64))
+                    if lo_bits > 0 else 0
+                )
+                l_cols[c] = np.uint32((1 << lo_bits) | rand_below)
+            for j in range(m_int):
+                word = int(_SOBOL_3D_DIRNUMS[j, d])
+                acc = np.uint32(0)
+                for c in range(bits):
+                    if (word >> (bits - 1 - c)) & 1:
+                        acc ^= l_cols[c]
+                v_eff[j, d] = acc
+        shift = rng.integers(0, 1 << bits, size=(3,), dtype=np.uint64).astype(np.uint32)
+    else:
+        v_eff = _SOBOL_3D_DIRNUMS[:m_int]
+        shift = np.zeros((3,), dtype=np.uint32)
+
+    pts = np.empty((1 << m_int, 3), dtype=np.uint32)
+    pts[0] = shift
+    for bit in range(m_int):
+        step = 1 << bit
+        pts[step : step * 2] = pts[step - 1 :: -1] ^ v_eff[bit]
+    return pts.astype(np.float64) * np.ldexp(1.0, -bits)
+
+
 def _iter_minibz_voronoi_batches(
     bvec, kgrid, *,
     nsamples: int = 2**18,
@@ -445,32 +518,15 @@ def _iter_minibz_voronoi_batches(
 
     want = str(method).lower()
     if want in ("sobol", "auto"):
-        try:
-            from scipy.stats import qmc as _qmc
-            import math as _math
-            m = max(1, int(_math.floor(_math.log2(max(2, int(nsamples))))))
-            for rep in range(max(1, int(qmc_reps))):
-                sob = _qmc.Sobol(d=3, scramble=True, seed=rep + int(seed_offset))
-                yield _map_unit_draw(sob.random_base2(m))
-            return
-        except Exception as exc:                                # noqa: BLE001
-            if want == "sobol":
-                raise RuntimeError(
-                    f"minibz_voronoi_batches: method='sobol' was requested "
-                    f"explicitly and the scrambled-Sobol draw is not "
-                    f"available ({type(exc).__name__}: {exc}).  This is a "
-                    f"REFUSAL, not a fallback: the uniform draw is a "
-                    f"different generator with a different sample count, so "
-                    f"serving it here would silently change every head "
-                    f"number in the run.  FIX: install scipy (the Sobol "
-                    f"generator is scipy.stats.qmc), or pass method='auto' "
-                    f"to accept an announced demotion, or method='uniform' "
-                    f"to ask for the fallback on purpose."
-                ) from exc
-            _announce_sobol_demotion(exc, int(nsamples))
-            nsamples = max(int(nsamples), _UNIFORM_FALLBACK_NSAMPLES)
+        import math as _math
+        m = max(1, int(_math.floor(_math.log2(max(2, int(nsamples))))))
+        for rep in range(max(1, int(qmc_reps))):
+            yield _map_unit_draw(
+                _sobol_3d_base2(m, scramble=True, seed=rep + int(seed_offset))
+            )
+        return
 
-    # Uniform fallback (also the path on systems without scipy.stats.qmc).
+    # Explicit uniform path (method="uniform" or unrecognized token).
     key = jax.random.PRNGKey(int(seed_offset))
     randvals = np.asarray(
         jax.random.uniform(key, (nsamples, 3), dtype=jnp.float64),

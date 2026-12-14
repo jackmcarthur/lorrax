@@ -21,62 +21,116 @@ from __future__ import annotations
 
 import configparser
 import contextlib
-from dataclasses import dataclass, field
 from functools import lru_cache, partial
 import glob
 import hashlib
+import math
 import os
 import re
+import sys
 from types import SimpleNamespace
-
-import h5py
-import numpy as np
-
-import jax
-import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec as P
+from typing import TYPE_CHECKING
 
 from common import timing
-from common.collectives import (
-    barrier,
-    device_put_process_local,
-    gather_to_host,
-    process_rank,
-    put_local_device_shards,
-    rank0_transaction,
-)
 from common.log import get_logger, message
-from file_io.commit_state import open_h5_settled, rank0_read_payload, set_commit_state
-from file_io.restart_bundle import (
-    _psi_nmu_to_mun_program,
-    read_downfold_geometry,
-    read_downfold_provenance,
-    read_interaction_orbits,
-    read_lr_channels_meta,
-    read_lr_channels_q_slice,
-    read_1q_face_sharded,
-    read_raw_parent_psi_slice,
-)
-from file_io.wfn_basis import centroid_table_md5 as _centroid_table_md5
-from gw.downfold import (
-    BandWindow,
-    R19_ANCHOR,
-    SelectionReport,
-    announce_ranks,
-    build_transfer,
-    congruence,
-    negate_q_index,
-    observable_norm2,
-    pair_density_gram_parent,
-    record_kept_rank,
-    select_cur_centroids,
-    slice_psi_chunk_y,
-    transform_head_vector,
-    transform_head_wings,
-    transform_lr_q_slice,
-)
 
 log = get_logger(__name__)
+
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "h5py", "np", "jax", "jnp", "NamedSharding", "P",
+    "barrier", "device_put_process_local", "gather_to_host",
+    "process_rank", "put_local_device_shards", "rank0_transaction",
+    "open_h5_settled", "rank0_read_payload", "set_commit_state",
+    "_psi_nmu_to_mun_program", "read_downfold_geometry",
+    "read_downfold_provenance", "read_interaction_orbits",
+    "read_lr_channels_meta", "read_lr_channels_q_slice",
+    "read_1q_face_sharded", "read_raw_parent_psi_slice",
+    "_centroid_table_md5",
+    "BandWindow", "R19_ANCHOR", "SelectionReport", "announce_ranks",
+    "build_transfer", "congruence", "negate_q_index", "observable_norm2",
+    "pair_density_gram_parent", "record_kept_rank", "select_cur_centroids",
+    "slice_psi_chunk_y", "transform_head_vector", "transform_head_wings",
+    "transform_lr_q_slice",
+})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    h5py = np = jax = jnp = NamedSharding = P = _LAZY
+    barrier = device_put_process_local = gather_to_host = _LAZY
+    process_rank = put_local_device_shards = rank0_transaction = _LAZY
+    open_h5_settled = rank0_read_payload = set_commit_state = _LAZY
+    _psi_nmu_to_mun_program = read_downfold_geometry = _LAZY
+    read_downfold_provenance = read_interaction_orbits = _LAZY
+    read_lr_channels_meta = read_lr_channels_q_slice = _LAZY
+    read_1q_face_sharded = read_raw_parent_psi_slice = _LAZY
+    _centroid_table_md5 = _LAZY
+    BandWindow = R19_ANCHOR = SelectionReport = announce_ranks = _LAZY
+    build_transfer = congruence = negate_q_index = observable_norm2 = _LAZY
+    pair_density_gram_parent = record_kept_rank = select_cur_centroids = _LAZY
+    slice_psi_chunk_y = transform_head_vector = transform_head_wings = _LAZY
+    transform_lr_q_slice = _LAZY
+
+
+def _load_deps() -> None:
+    """Lazily populate heavy runtime/JAX/HDF5 imports on first execution."""
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import h5py
+    import numpy as np
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import (
+        barrier,
+        device_put_process_local,
+        gather_to_host,
+        process_rank,
+        put_local_device_shards,
+        rank0_transaction,
+    )
+    from file_io.commit_state import open_h5_settled, rank0_read_payload, set_commit_state
+    from file_io.restart_bundle import (
+        _psi_nmu_to_mun_program,
+        read_downfold_geometry,
+        read_downfold_provenance,
+        read_interaction_orbits,
+        read_lr_channels_meta,
+        read_lr_channels_q_slice,
+        read_1q_face_sharded,
+        read_raw_parent_psi_slice,
+    )
+    from file_io.wfn_basis import centroid_table_md5 as _centroid_table_md5
+    from gw.downfold import (
+        BandWindow,
+        R19_ANCHOR,
+        SelectionReport,
+        announce_ranks,
+        build_transfer,
+        congruence,
+        negate_q_index,
+        observable_norm2,
+        pair_density_gram_parent,
+        record_kept_rank,
+        select_cur_centroids,
+        slice_psi_chunk_y,
+        transform_head_vector,
+        transform_head_wings,
+        transform_lr_q_slice,
+    )
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "DownfoldResult",
@@ -98,40 +152,81 @@ _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
 _TABLE_HEADER = "LORRAX ISDF centroid coordinates (fractional crystal units)\n"
 
 
-@dataclass
 class DownfoldResult:
     """Everything the run learned, for the report and for the provenance."""
 
-    source_file: str
-    output_file: str
-    mu_large: int
-    mu_small: int
-    n_q: int
-    n_bands: int
-    keep_idx: np.ndarray
-    selection: object
-    rank_per_q: np.ndarray
-    eps_w: dict = field(default_factory=dict)
-    norms: dict = field(default_factory=dict)
-    wrote_nohead: tuple = ()
-    centroid_file: str = ""
-    parent_centroid_file: str = ""
-    zeta_file: str = ""
-    mode: str = "overlap"
-    bse_deck_file: str = ""
-    wrote_w0_lr: bool = False
-    wrote_head_wings: bool = False
-    q_storage: str = "ibz"
-    kappa_per_q: np.ndarray = field(default_factory=lambda: np.empty((0,), dtype=np.float64))
-    window_left: tuple[int, int] = (0, 0)
-    window_right: tuple[int, int] = (0, 0)
-    n_occ: int = 0
-    nk_tot: int = 0
-    nk_parent: int = 0
-    kgrid: tuple[int, int, int] = (1, 1, 1)
-    w0_lr_source: str = ""
-    wfn_file: str = ""
-    parent_input_file: str = ""
+    def __init__(
+        self,
+        source_file: str,
+        output_file: str,
+        mu_large: int,
+        mu_small: int,
+        n_q: int,
+        n_bands: int,
+        keep_idx,
+        selection: object,
+        rank_per_q,
+        eps_w: dict | None = None,
+        norms: dict | None = None,
+        wrote_nohead: tuple = (),
+        centroid_file: str = "",
+        parent_centroid_file: str = "",
+        zeta_file: str = "",
+        mode: str = "overlap",
+        bse_deck_file: str = "",
+        wrote_w0_lr: bool = False,
+        wrote_head_wings: bool = False,
+        q_storage: str = "ibz",
+        kappa_per_q=None,
+        window_left: tuple[int, int] = (0, 0),
+        window_right: tuple[int, int] = (0, 0),
+        n_occ: int = 0,
+        nk_tot: int = 0,
+        nk_parent: int = 0,
+        kgrid: tuple[int, int, int] = (1, 1, 1),
+        w0_lr_source: str = "",
+        wfn_file: str = "",
+        parent_input_file: str = "",
+    ):
+        self.source_file = source_file
+        self.output_file = output_file
+        self.mu_large = mu_large
+        self.mu_small = mu_small
+        self.n_q = n_q
+        self.n_bands = n_bands
+        self.keep_idx = keep_idx
+        self.selection = selection
+        self.rank_per_q = rank_per_q
+        self.eps_w = {} if eps_w is None else eps_w
+        self.norms = {} if norms is None else norms
+        self.wrote_nohead = wrote_nohead
+        self.centroid_file = centroid_file
+        self.parent_centroid_file = parent_centroid_file
+        self.zeta_file = zeta_file
+        self.mode = mode
+        self.bse_deck_file = bse_deck_file
+        self.wrote_w0_lr = wrote_w0_lr
+        self.wrote_head_wings = wrote_head_wings
+        self.q_storage = q_storage
+        if kappa_per_q is None:
+            _load_deps()
+            kappa_per_q = np.empty((0,), dtype=np.float64)
+        self.kappa_per_q = kappa_per_q
+        self.window_left = window_left
+        self.window_right = window_right
+        self.n_occ = n_occ
+        self.nk_tot = nk_tot
+        self.nk_parent = nk_parent
+        self.kgrid = kgrid
+        self.w0_lr_source = w0_lr_source
+        self.wfn_file = wfn_file
+        self.parent_input_file = parent_input_file
+
+    def __repr__(self) -> str:
+        return (
+            f"DownfoldResult(source_file={self.source_file!r}, output_file={self.output_file!r}, "
+            f"mu_large={self.mu_large!r}, mu_small={self.mu_small!r}, mode={self.mode!r})"
+        )
 
 
 class _NoStages:
@@ -153,6 +248,7 @@ class _NoStages:
 
 def _safe_delete_written(arr) -> None:
     """Delete a JAX array after ``write_slab`` unless PHDF5 deferred a replicated <= 16 MiB write."""
+    _load_deps()
     if not isinstance(arr, jax.Array) or arr.is_deleted():
         return
     sh = getattr(arr, "sharding", None)
@@ -193,6 +289,7 @@ def resolve_restart_file(path: str) -> str:
 
 def _wedge_q_slots(tables) -> np.ndarray:
     """Full-BZ index of each wedge slot: ``irr_idx == i`` and ``sym_idx == 0``."""
+    _load_deps()
     irr = np.asarray(tables.irr_idx_q).astype(np.int64).ravel()
     sym = np.asarray(tables.sym_idx_q).astype(np.int64).ravel()
     n_ibz = int(np.asarray(tables.q_irr_frac).shape[0])
@@ -214,7 +311,7 @@ CHILD_COVARIANCE_TOL = 1e-9
 CHILD_COVARIANCE_KAPPA_EXPONENT = 0.41
 CHILD_COVARIANCE_KAPPA_COEFF = 8.3e5
 CHILD_COVARIANCE_KAPPA_SAFETY = 4.0
-_EPS_MACH = float(np.finfo(np.float64).eps)
+_EPS_MACH = float(sys.float_info.epsilon)
 
 
 def child_covariance_tol(kappa_eff) -> float:
@@ -223,7 +320,7 @@ def child_covariance_tol(kappa_eff) -> float:
         kap = float(kappa_eff)
     except (TypeError, ValueError):
         kap = float("nan")
-    if not np.isfinite(kap) or kap <= 0.0:
+    if not math.isfinite(kap) or kap <= 0.0:
         return float(CHILD_COVARIANCE_TOL)
     scaled = (CHILD_COVARIANCE_KAPPA_SAFETY * CHILD_COVARIANCE_KAPPA_COEFF
               * kap ** CHILD_COVARIANCE_KAPPA_EXPONENT * _EPS_MACH)
@@ -242,6 +339,7 @@ def _md5(path: str) -> str:
 @lru_cache(maxsize=16)
 def _slice_band_window_nmu_program(mesh_xy, start: int, stop: int, nb_pad: int):
     """Slice ``(nk_p, nb_all_pad, ns, mu_pad)`` along band axis 1 and zero-pad to ``nb_pad``."""
+    _load_deps()
     out_sh = NamedSharding(mesh_xy, P(None, "x", None, "y"))
     n_live = int(stop) - int(start)
     pad = int(nb_pad) - n_live
@@ -261,6 +359,7 @@ def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
 
     Uses ``lxkit.ordered_psum`` (native hardware ``all-reduce``, 0 extra slab memory).
     """
+    _load_deps()
     from jax import lax, shard_map
     from lxkit import ordered_psum
 
@@ -313,6 +412,7 @@ def _stream_transport_zeta_1q(
     chunk_bytes: int = _ZETA_G_CHUNK_BYTES,
 ):
     """Stream 1-q ``zeta_q_G`` transport in bounded ``G``-chunks ``<= chunk_bytes``/rank."""
+    _load_deps()
     py = max(1, int(mesh_xy.shape["y"]))
     px = max(1, int(mesh_xy.shape["x"]))
     row_bytes = max(
@@ -370,6 +470,7 @@ def _pair_density_gram_parent_hoisted(
     return_q_host_spill: bool = True,
 ):
     """Hoisted multi-q ``pair_density_gram_parent`` streaming directly into ``QHostSpill``."""
+    _load_deps()
     if not return_q_host_spill:
         return pair_density_gram_parent(
             psi_left_mun,
@@ -417,6 +518,7 @@ def _pair_density_gram_parent_hoisted(
 @lru_cache(maxsize=16)
 def _lr_dress_1q_kernels(mesh_xy):
     """2D-sharded 1-q Woodbury dressing using ``lxkit.ordered_psum`` (native hardware all-reduce)."""
+    _load_deps()
     from jax import shard_map
     from lxkit import ordered_psum
 
@@ -509,6 +611,7 @@ def dress_w0_lr_q_slice(F_q, chi0_q, W0_q, v_q, pref: float, mesh_xy):
 
     Returns ``(Ft_q at P(None, None, ('x', 'y')), P_q host (1, n_L, n_L))``.
     """
+    _load_deps()
     from distrib_la import ensure_sharding
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
@@ -599,6 +702,7 @@ def _warn_if_auto_mu_small_large(
 @lru_cache(maxsize=16)
 def _band_to_g_sharded(mesh_xy, ngk_pad: int):
     """Cached JIT: ``P(None, ('x','y'), None, None)`` -> ``P(None, None, None, ('x','y'))``."""
+    _load_deps()
     from jax import shard_map
 
     ngk_p = int(ngk_pad)
@@ -626,6 +730,7 @@ def _band_to_g_sharded(mesh_xy, ngk_pad: int):
 @lru_cache(maxsize=16)
 def _g_to_band_sharded(mesh_xy, ngkmax: int):
     """Cached JIT: ``P(None, None, None, ('x','y'))`` -> ``P(None, ('x','y'), None, None)``."""
+    _load_deps()
     from jax import shard_map
 
     ngk_m = int(ngkmax)
@@ -651,6 +756,7 @@ def _g_to_band_sharded(mesh_xy, ngkmax: int):
 @lru_cache(maxsize=16)
 def _concat_k_band_sharded(mesh_xy):
     """Cached JIT: concatenate single-k band-sharded slices along k-axis 0."""
+    _load_deps()
     out_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
 
     @partial(jax.jit, out_shardings=out_sh)
@@ -663,6 +769,7 @@ def _concat_k_band_sharded(mesh_xy):
 @lru_cache(maxsize=16)
 def _concat_b_band_sharded(mesh_xy):
     """Cached JIT: concatenate band-sharded strips along band-axis 1."""
+    _load_deps()
     out_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
 
     @partial(jax.jit, out_shardings=out_sh)
@@ -695,6 +802,7 @@ def _cached_wfn_window(
     falls back seamlessly to streaming when the window exceeds
     ``max_host_fraction`` of available host RAM.
     """
+    _load_deps()
     from common.gpu_utils import host_bytes_per_process
     from runtime.aot_memory import agreed_chunk
     from runtime.padding import padded_axis
@@ -937,6 +1045,7 @@ def _generate_small_centroids_for_window(
     Uses ``centroid.sampling_metric``, ``centroid.count_rule``, ``centroid.kmeans_isdf``,
     ``centroid.sketch_select``, and ``symmetry_maps`` directly (never importing any CLI).
     """
+    _load_deps()
     from centroid.charge_density import symmetrize_on_grid
     from centroid.count_rule import count_rule_for_windows
     from centroid.kmeans_isdf import (
@@ -1095,6 +1204,7 @@ def stage_bse_deck(
     Resolves every relative path key against ``os.path.dirname(parent_input_file)``
     to an absolute path and points ``centroids_file`` at ``child_centroids_file``.
     """
+    _load_deps()
     out_deck = os.path.join(os.path.abspath(output_restart), "bse.in")
     if process_rank() != 0:
         barrier("downfold.stage_bse_deck")
@@ -1234,6 +1344,7 @@ def run_downfold(
     cfg, mesh_xy, *, print_fn=print, stages=None, linalg: str | None = None
 ) -> DownfoldResult:
     """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'overlap'`` and ``mode = 'cur'``."""
+    _load_deps()
     from common.centroid_basis import PackedCentroidBasis
     from common.preprocessing_output import stage_row
     from common.psi_G_store import load_parent_psi_G
@@ -2470,6 +2581,7 @@ def run_downfold(
 
 def _match_shifted_gvecs(gv1: np.ndarray, gv2: np.ndarray, shift: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized ``O(N_G log N_G)`` matcher for ``gv1[s] + shift == gv2[d]``."""
+    _load_deps()
     nv1, nv2 = int(gv1.shape[0]), int(gv2.shape[0])
     if nv1 == 0 or nv2 == 0:
         empty = np.empty((0,), dtype=np.int32)
@@ -2499,6 +2611,7 @@ def _match_shifted_gvecs_table(
 
     Using fixed-shape ``(ngkmax,)`` arrays avoids variable-``n_ov`` XLA recompiles.
     """
+    _load_deps()
     dst = np.zeros((int(ngkmax),), dtype=np.int32)
     valid = np.zeros((int(ngkmax),), dtype=bool)
     src_idx, dst_idx = _match_shifted_gvecs(gv1, gv2, shift)
@@ -2527,6 +2640,7 @@ def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
     Returns:
       ``z_cols``: ``(n_L, mu_pad)`` at ``P(None, ('x', 'y'))``
     """
+    _load_deps()
     from jax import shard_map
 
     px = int(mesh_xy.shape["x"])
@@ -2573,6 +2687,7 @@ def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
 @lru_cache(maxsize=16)
 def _reshard_psi_mu_xy_program(mesh_xy):
     """Reshard unfolded ``(nk, nb_pad, ns, mu_packed)`` to ``P(None, None, None, ('x', 'y'))``."""
+    _load_deps()
     out_sh = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
 
     @partial(jax.jit, out_shardings=out_sh)
@@ -2585,6 +2700,7 @@ def _reshard_psi_mu_xy_program(mesh_xy):
 @lru_cache(maxsize=16)
 def _pad_mu_xy_program(mesh_xy, mu_xy_pad: int):
     """Pad axis 3 of ``(nk, nb_pad, ns, mu_packed)`` to ``mu_xy_pad`` at ``P(..., ('x','y'))``."""
+    _load_deps()
     out_sh = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
     target = int(mu_xy_pad)
 
@@ -2607,6 +2723,7 @@ def _reshard_wfn_k0_program(mesh_xy, axis_name: str):
     program then promotes the single-``k`` tile to ``P('x', None, None)`` or
     ``P('y', None, None)`` for the 2D band-chunk contraction.
     """
+    _load_deps()
     in_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
     out_sh = NamedSharding(mesh_xy, P(axis_name, None, None))
 
@@ -2642,11 +2759,11 @@ def _resolve_c_l_host_cache_budget_bytes(
         budget = float(host_bytes_per_process(fraction=_C_L_CACHE_HOST_FRACTION))
     else:
         avail = float(host_avail_per_proc_bytes)
-        if not np.isfinite(avail) or avail >= 1e18:
+        if not math.isfinite(avail) or avail >= 1e18:
             return _C_L_CACHE_FALLBACK_CAP_BYTES
         budget = float(_C_L_CACHE_HOST_FRACTION) * avail
     # host_bytes_per_process returns ~1e21 (1e12 GB) when /proc/meminfo is unreadable.
-    if not np.isfinite(budget) or budget >= 1e18:
+    if not math.isfinite(budget) or budget >= 1e18:
         return _C_L_CACHE_FALLBACK_CAP_BYTES
     return max(0.0, budget)
 
@@ -2686,6 +2803,7 @@ def _project_lr_Z_distributed(
     RHS to ``< 1e-13`` while keeping peak HBM under ``~1.5 GB/rank`` on 5,000+ band
     supercells.
     """
+    _load_deps()
     from common.collectives import restore_from_host, spill_to_host
     from runtime.padding import padded_axis
 
@@ -2929,6 +3047,7 @@ def _project_lr_Z_distributed(
 
 def _unfold_packed_psi_with_plan(psi_nmu_packed, plan, mesh_xy):
     """Unfold raw-parent ``(nk_p, nb, ns, mu_packed)`` -> full-BZ ``(nk, nb, ns, mu_packed)``."""
+    _load_deps()
     from file_io.restart_bundle import _unfold_face_program
     from distrib_la import ensure_sharding
 
@@ -2966,6 +3085,7 @@ def reconstruct_w0_lr_sidecar(
     raw-parent faces, and dresses ``(Ft, P)`` via Woodbury against stored ``W0_qmunu``.
     Writes the ``W0_lr`` group to ``out_h5`` (ready for ``w0_lr_file`` in ``[downfold]``).
     """
+    _load_deps()
     from common.centroid_basis import PackedCentroidBasis
     from file_io.centroids import load_centroid_basis
     from file_io.slab_io import SlabIO
@@ -3309,6 +3429,7 @@ reconstruct_w0_lr_for_restart = reconstruct_w0_lr_sidecar
 # ---------------------------------------------------------------------------
 
 def _announce_residual(eps: dict, print_fn) -> None:
+    _load_deps()
     log.info(
         "  [downfold/residual] eps_W(q) = sqrt(1 - ||W_S||^2/||W||^2), the "
         "relative error of the downfolded observable on the retained window."
@@ -3329,6 +3450,7 @@ def _announce_residual(eps: dict, print_fn) -> None:
 def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                           kgrid, g0_S, *, print_fn=print) -> str:
     """Transport ``zeta_q.h5`` from an explicit ``T`` stack (legacy compatibility surface)."""
+    _load_deps()
     from common.collectives import single_device_mesh
     from file_io.commit_state import agreed_path_exists
     from file_io.isdf_header import IsdfHeader, mark_zeta_done, write_isdf_header
@@ -3426,6 +3548,7 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
 
 def _zeta_q_to_restart_q(zl, kgrid, nq_disk, *, n_q=None, print_fn=print):
     """``perm[i]`` = the restart's flat-q index of zeta's q slot ``i``."""
+    _load_deps()
     kg = np.asarray(kgrid, dtype=np.int64)
     idx = np.stack(np.meshgrid(np.arange(kg[0]), np.arange(kg[1]),
                                np.arange(kg[2]), indexing="ij"),
@@ -3467,6 +3590,7 @@ def _isdf_fft_grid(src_restart):
 def _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn) -> None:
     if g0_S_host is None or g0_from_zeta is None:
         return
+    _load_deps()
     g0 = np.asarray(g0_S_host).ravel()[:g0_from_zeta.shape[0]]
     denom = max(float(np.max(np.abs(g0))), 1e-300)
     rel = float(np.max(np.abs(g0_from_zeta - g0))) / denom
@@ -3477,6 +3601,7 @@ def _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn) -> None:
 def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
                              print_fn=print) -> tuple:
     """Resolve the parent basis's centroid coordinates (compatibility helper)."""
+    _load_deps()
     from file_io.centroids import count_centroid_rows, write_centroid_file
     from file_io.mf_header import read_mf_header
     from file_io.restart_bundle import read_recorded_isdf_header
@@ -3545,6 +3670,7 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
 def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
                            print_fn):
     """Write the kept rows of ``parent_table`` and stamp ``centroids_charge_md5``."""
+    _load_deps()
     from file_io.centroids import read_centroid_header, read_centroid_table, write_centroid_file
 
     if not parent_table:

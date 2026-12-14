@@ -73,6 +73,9 @@ _PINNED_LAZY_HUBS = frozenset({
     "src/common/__init__.py",
     "src/file_io/__init__.py",
     "services/vcoul/src/vcoul/__init__.py",
+    "services/distrib_la/src/distrib_la/__init__.py",
+    "services/symmetry_maps/src/symmetry_maps/__init__.py",
+    "services/lxkit/src/lxkit/__init__.py",
 })
 
 #: Upper-bound ratchet for existing CLI drivers that still call
@@ -85,10 +88,7 @@ _LEGACY_MODULE_LEVEL_RUNTIME_DRIVERS: dict[str, int] = {}
 #: top-level submodule re-exports (counts may only shrink toward 0).
 #: ``src/runtime/__init__.py`` imports only stdlib-only relative startup helpers.
 _LEGACY_EAGER_INIT_RATCHET: dict[str, int] = {
-    "services/distrib_la/src/distrib_la/__init__.py": 22,
-    "services/lxkit/src/lxkit/__init__.py": 7,
     "services/minimax/src/minimax/__init__.py": 4,
-    "services/symmetry_maps/src/symmetry_maps/__init__.py": 9,
     "services/wfn_loader/src/wfn_loader/__init__.py": 1,
     "services/zeta_loader/src/zeta_loader/__init__.py": 1,
     "src/gw/coulomb/__init__.py": 4,
@@ -97,7 +97,7 @@ _LEGACY_EAGER_INIT_RATCHET: dict[str, int] = {
     "src/psp/radial/__init__.py": 3,
     "src/psp/upf/__init__.py": 2,
     "src/psp/upf/upf_model_2_0_1/__init__.py": 1,
-    "src/runtime/__init__.py": 7,
+    "src/runtime/__init__.py": 4,
     "src/solvers/__init__.py": 6,
 }
 
@@ -129,7 +129,80 @@ _LEGACY_PROCESS_ALLGATHER_RATCHET: dict[str, int] = {
 _CLI_PRERUNTIME_FILES = (
     "src/centroid/count_rule.py",
     "src/bse/bse_deck.py",
+    "src/gw/downfold_run.py",
 )
+
+#: Heavy third-party stacks forbidden at top level repo-wide (Rule 8, Wave 29).
+_BANNED_TOP_LEVEL_THIRD_PARTY = frozenset({
+    "scipy", "matplotlib", "pandas", "sklearn", "sympy", "PIL",
+    "spglib", "ase", "pymatgen", "numba", "lxml", "yaml", "pkg_resources",
+})
+
+#: Upper-bound ratchet for remaining legacy top-level heavy-stack imports (counts may only shrink).
+_LEGACY_TOP_LEVEL_HEAVY_STACK_RATCHET: dict[str, int] = {
+    "services/minimax/src/minimax/complex_response.py": 2,
+    "services/minimax/src/minimax/laplace_ritz.py": 2,
+    "services/minimax/src/minimax/levelled.py": 1,
+    "services/minimax/src/minimax/response_projection.py": 1,
+    "services/minimax/src/minimax/solver.py": 2,
+    "src/psp/radial/radial_jax.py": 1,
+    "src/psp/radial_tables.py": 1,
+    "src/tdagw/keldysh_rational.py": 1,
+    "src/tdagw/snapshot_collision.py": 1,
+    "src/tdagw/snapshot_screening.py": 1,
+}
+
+#: Hot-path subtrees and files where even function-body heavy SciPy imports are sealed (Rule 9).
+_HOT_PATH_SCIPY_PREFIXES = (
+    "services/vcoul/",
+    "services/symmetry_maps/",
+    "services/lxkit/",
+    "services/minimax/",
+    "src/runtime/",
+    "src/ffi/",
+)
+_HOT_PATH_SCIPY_FILES = frozenset({
+    "src/gw/efermi.py",
+    "src/tdagw/tdgw_io.py",
+})
+_HOT_PATH_BANNED_SCIPY_MODULES = frozenset({
+    "scipy",
+    "scipy.stats",
+    "scipy.constants",
+    "scipy.spatial",
+    "scipy.optimize",
+    "scipy.linalg",
+    "scipy.special",
+})
+#: Shrinking upper-bound ratchet for ``services/minimax/`` only (other hot paths are permanently 0).
+_LEGACY_HOT_PATH_SCIPY_RATCHET: dict[str, int] = {
+    "services/minimax/src/minimax/analytic_box.py": 1,
+    "services/minimax/src/minimax/complex_response.py": 2,
+    "services/minimax/src/minimax/laplace_ritz.py": 2,
+    "services/minimax/src/minimax/levelled.py": 1,
+    "services/minimax/src/minimax/matsubara_rules.py": 2,
+    "services/minimax/src/minimax/records.py": 1,
+    "services/minimax/src/minimax/response_projection.py": 1,
+    "services/minimax/src/minimax/solver.py": 2,
+    "services/minimax/src/minimax/uniform_rule.py": 1,
+}
+
+#: Stdlib bloat forbidden at top level in ``src/runtime/`` and ``services/lxkit/`` (Rule 10).
+_PRERUNTIME_BANNED_STDLIB = frozenset({
+    "importlib.metadata",
+    "inspect",
+    "sqlite3",
+    "xml",
+    "urllib",
+    "email",
+    "zipfile",
+})
+
+#: Upper-bound ratchet for conditional ``announce_once(..., emit=<var>)`` calls with non-trivial
+#: call expressions in the message argument (Rule 11).
+_LEGACY_EAGER_ANNOUNCE_ONCE_RATCHET: dict[str, int] = {
+    "services/lxkit/src/lxkit/gate.py": 1,
+}
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:
@@ -511,14 +584,20 @@ def scan_blocking_waits(
 
     hits: list[tuple[int, str]] = []
     for node in ast.walk(target):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "wait":
-                hits.append((node.lineno, lines[node.lineno - 1].strip()))
-            elif func_name is not None and node.func.attr == "join":
-                val = node.func.value
-                is_str_join = isinstance(val, ast.Constant) and isinstance(val.value, str)
-                is_path_join = isinstance(val, ast.Attribute) and val.attr == "path"
-                if not (is_str_join or is_path_join):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                if node.func.attr == "wait":
+                    hits.append((node.lineno, lines[node.lineno - 1].strip()))
+                elif func_name is None and node.func.attr.startswith("wait_nvrtc_headers"):
+                    hits.append((node.lineno, lines[node.lineno - 1].strip()))
+                elif func_name is not None and node.func.attr == "join":
+                    val = node.func.value
+                    is_str_join = isinstance(val, ast.Constant) and isinstance(val.value, str)
+                    is_path_join = isinstance(val, ast.Attribute) and val.attr == "path"
+                    if not (is_str_join or is_path_join):
+                        hits.append((node.lineno, lines[node.lineno - 1].strip()))
+            elif isinstance(node.func, ast.Name) and func_name is None:
+                if node.func.id.startswith("wait_nvrtc_headers"):
                     hits.append((node.lineno, lines[node.lineno - 1].strip()))
     hits.sort(key=lambda item: item[0])
     return hits
@@ -836,6 +915,242 @@ def test_no_sleep_on_warm_startup_path_in_runtime():
     )
 
 
+# ---------------------------------------------------------------------------
+# Rule 8 (Wave 29): Repo-wide banned top-level heavy-stack ratchet
+# ---------------------------------------------------------------------------
+
+def scan_top_level_banned_third_party(source: str, relpath: str) -> list[tuple[int, str]]:
+    """Return ``[(lineno, module)]`` for top-level imports in :data:`_BANNED_TOP_LEVEL_THIRD_PARTY`."""
+    tree = ast.parse(source, filename=relpath)
+    hits: list[tuple[int, str]] = []
+    for node in _iter_top_level_exec_nodes(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in _BANNED_TOP_LEVEL_THIRD_PARTY:
+                    hits.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            mod = node.module or ""
+            top = mod.split(".", 1)[0]
+            if top in _BANNED_TOP_LEVEL_THIRD_PARTY:
+                hits.append((node.lineno, mod))
+    return hits
+
+
+def test_no_top_level_banned_heavy_stack_imports():
+    """Repo-wide shrinking ratchet forbidding top-level scipy/matplotlib/pandas/etc. imports."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if not any(pkg in text for pkg in _BANNED_TOP_LEVEL_THIRD_PARTY):
+            continue
+        hits = scan_top_level_banned_third_party(text, rel)
+        budget = _LEGACY_TOP_LEVEL_HEAVY_STACK_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = ", ".join(f"L{ln} ({mod})" for ln, mod in hits)
+            violations.append(f"{rel} ({len(hits)} hit(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE startup-no-top-level-heavy-stack: got banned top-level third-party import(s) ["
+        + " | ".join(violations) + "]; "
+        "want zero new top-level scipy/matplotlib/pandas/sklearn/sympy/PIL/spglib/ase/"
+        "pymatgen/numba/lxml/yaml/pkg_resources imports; "
+        "why importing heavy third-party stacks at module scope costs 0.4-5.0 s on CFS; "
+        "fix replace with pure-NumPy/stdlib or defer inside the specific function that needs it."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 9 (Wave 29): Hot-path function-body ban on heavy SciPy imports
+# ---------------------------------------------------------------------------
+
+def _is_hot_banned_scipy(mod: str) -> bool:
+    if mod in _HOT_PATH_BANNED_SCIPY_MODULES:
+        return True
+    return any(
+        mod.startswith(prefix + ".")
+        for prefix in _HOT_PATH_BANNED_SCIPY_MODULES
+        if prefix != "scipy"
+    )
+
+
+def scan_hot_path_scipy_imports(source: str, relpath: str) -> list[tuple[int, str]]:
+    """Return ``[(lineno, module)]`` for any-scope (top-level or function-body) banned SciPy imports."""
+    tree = ast.parse(source, filename=relpath)
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _is_hot_banned_scipy(alias.name):
+                    hits.append((node.lineno, alias.name))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            mod = node.module or ""
+            if _is_hot_banned_scipy(mod):
+                hits.append((node.lineno, mod))
+            elif mod == "scipy":
+                for alias in node.names:
+                    cand = f"scipy.{alias.name}"
+                    if _is_hot_banned_scipy(cand):
+                        hits.append((node.lineno, cand))
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def test_no_hot_path_scipy_imports():
+    """Ban heavy scipy imports even inside function bodies on hot startup/physics paths."""
+    files = _repo_sources(ROOT)
+    checked = [
+        p for p in files
+        if p.relative_to(ROOT).as_posix().startswith(_HOT_PATH_SCIPY_PREFIXES)
+        or p.relative_to(ROOT).as_posix() in _HOT_PATH_SCIPY_FILES
+    ]
+    assert len(checked) >= 20, f"expected >=20 hot-path files, got {len(checked)}"
+
+    violations: list[str] = []
+    for path in checked:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if "scipy" not in text:
+            continue
+        hits = scan_hot_path_scipy_imports(text, rel)
+        budget = _LEGACY_HOT_PATH_SCIPY_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = ", ".join(f"L{ln} ({mod})" for ln, mod in hits)
+            violations.append(f"{rel} ({len(hits)} hit(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE startup-no-hot-path-scipy: got banned hot-path scipy import(s) ["
+        + " | ".join(violations) + "]; "
+        "want zero scipy.{stats,constants,spatial,optimize,linalg,special} imports in "
+        "vcoul/symmetry_maps/lxkit/runtime/ffi/efermi/tdgw_io (even inside function bodies); "
+        "why lazy hot-path scipy imports pull +228 to +681 modules (1.2-5.0 s on CFS) mid-run; "
+        "fix implement with pure NumPy or stdlib."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 10 (Wave 29): Pre-runtime stdlib bloat seal (src/runtime/ & services/lxkit/)
+# ---------------------------------------------------------------------------
+
+def scan_preruntimes_stdlib_bloat(source: str, relpath: str) -> list[tuple[int, str]]:
+    """Return ``[(lineno, import_desc)]`` for top-level heavy stdlib imports."""
+    tree = ast.parse(source, filename=relpath)
+    hits: list[tuple[int, str]] = []
+    for node in _iter_top_level_exec_nodes(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                top = name.split(".", 1)[0]
+                if (
+                    name == "importlib.metadata"
+                    or name.startswith("importlib.metadata.")
+                    or top in _PRERUNTIME_BANNED_STDLIB
+                ):
+                    hits.append((node.lineno, f"import {name}"))
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            mod = node.module or ""
+            top = mod.split(".", 1)[0]
+            if (
+                mod == "importlib.metadata"
+                or mod.startswith("importlib.metadata.")
+                or top in _PRERUNTIME_BANNED_STDLIB
+            ):
+                hits.append((node.lineno, f"from {mod} import ..."))
+            elif mod == "importlib" and any(a.name == "metadata" for a in node.names):
+                hits.append((node.lineno, "from importlib import metadata"))
+    return hits
+
+
+def test_no_preruntimes_stdlib_bloat():
+    """Forbid top-level importlib.metadata/inspect/sqlite3/xml/urllib/email/zipfile in runtime & lxkit."""
+    files = _repo_sources(ROOT)
+    checked = [
+        p for p in files
+        if p.relative_to(ROOT).as_posix().startswith(("src/runtime/", "services/lxkit/src/lxkit/"))
+    ]
+    assert len(checked) >= 15, f"expected >=15 runtime/lxkit modules, got {len(checked)}"
+
+    violations: list[str] = []
+    for path in checked:
+        rel = path.relative_to(ROOT).as_posix()
+        hits = scan_preruntimes_stdlib_bloat(path.read_text(encoding="utf-8"), rel)
+        for ln, desc in hits:
+            violations.append(f"{rel}:{ln}: {desc}")
+
+    assert not violations, (
+        "GATE startup-no-preruntimes-stdlib-bloat: got top-level heavy stdlib import(s) ["
+        + " | ".join(violations) + "]; "
+        "want zero top-level importlib.metadata/inspect/sqlite3/xml/urllib/email/zipfile in "
+        "src/runtime/ and services/lxkit/; "
+        "why these modules add +167 stdlib modules (~0.5-1.0 s on CFS) on every CLI invocation; "
+        "fix defer them inside the specific function that needs them."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule 11 (Wave 29): Guard conditional announce_once(..., emit=<var>) against eager calls
+# ---------------------------------------------------------------------------
+
+_TRIVIAL_STR_METHODS = frozenset({"format", "lower", "upper", "strip"})
+
+
+def scan_eager_announce_once_calls(source: str, relpath: str) -> list[tuple[int, str]]:
+    """Return ``[(lineno, snippet)]`` for ``announce_once(..., emit=<non-const>)`` evaluating calls in msg."""
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and _call_name(node) == "announce_once"):
+            continue
+        emit_kw = next((kw for kw in node.keywords if kw.arg == "emit"), None)
+        if emit_kw is None or isinstance(emit_kw.value, ast.Constant):
+            continue
+        msg_node = (
+            node.args[1]
+            if len(node.args) >= 2
+            else next((kw.value for kw in node.keywords if kw.arg in ("msg", "message")), None)
+        )
+        if msg_node is None:
+            continue
+        eager_calls = [
+            c for c in ast.walk(msg_node)
+            if isinstance(c, ast.Call)
+            and not (isinstance(c.func, ast.Attribute) and c.func.attr in _TRIVIAL_STR_METHODS)
+        ]
+        if eager_calls:
+            hits.append((node.lineno, lines[node.lineno - 1].strip()))
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def test_no_eager_calls_in_conditional_announce_once():
+    """Prevent ``announce_once(..., fn(), emit=flag)`` from running expensive ``fn()`` when ``flag=False``."""
+    files = _repo_sources(ROOT)
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if "announce_once" not in text:
+            continue
+        hits = scan_eager_announce_once_calls(text, rel)
+        budget = _LEGACY_EAGER_ANNOUNCE_ONCE_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = "; ".join(f"L{ln}: {s}" for ln, s in hits)
+            violations.append(f"{rel} ({len(hits)} hit(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE startup-no-eager-announce-once: got eager call(s) inside conditional announce_once(..., emit=var) ["
+        + " | ".join(violations) + "]; "
+        "want expensive message builders guarded with `if emit:` before announce_once(); "
+        "why Python evaluates arguments eagerly before announce_once sees emit=False (e.g. os.scandir on every rank); "
+        "fix wrap with `if announce: announce_once(..., emit=True)`."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests (prove every rule actually fires)
 # ===========================================================================
@@ -1048,6 +1363,57 @@ def test_control_no_sleep_on_warm_startup_path():
         "    return ''\n"
     )
     assert scan_runtime_sleep_on_warm_startup(good, "src/runtime/__init__.py") == []
+
+
+def test_control_w29_rules_8_to_11():
+    # Rule 8: top-level banned third-party
+    bad8 = (
+        "import scipy.linalg as sla\n"
+        "from matplotlib import pyplot\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import pandas\n"
+        "def ok():\n"
+        "    import scipy.optimize\n"
+    )
+    assert [ln for ln, _ in scan_top_level_banned_third_party(bad8, "src/gw/bad.py")] == [1, 2]
+
+    # Rule 9: hot-path any-scope scipy
+    bad9 = (
+        "def f():\n"
+        "    from scipy.stats import qmc\n"
+        "    import scipy.constants\n"
+        "    from scipy import special\n"
+    )
+    assert [ln for ln, _ in scan_hot_path_scipy_imports(bad9, "services/vcoul/src/vcoul/bad.py")] == [2, 3, 4]
+
+    # Rule 10: pre-runtime stdlib bloat
+    bad10 = (
+        "from importlib import machinery, metadata\n"
+        "import inspect\n"
+        "import sqlite3\n"
+        "from urllib.parse import urlsplit\n"
+        "def lazy():\n"
+        "    import inspect, sqlite3\n"
+    )
+    assert [ln for ln, _ in scan_preruntimes_stdlib_bloat(bad10, "src/runtime/bad.py")] == [1, 2, 3, 4]
+
+    # Rule 11a: wait_nvrtc_headers* bypass in runtime/__init__.py
+    bad11a = (
+        "def _stage(mesh):\n"
+        "    staged = stage_nvrtc_headers()\n"
+        "    wait_nvrtc_headers_cufftdx(staged, timeout_s=15.0)\n"
+    )
+    assert [ln for ln, _ in scan_blocking_waits(bad11a, "src/runtime/__init__.py", func_name=None)] == [3]
+
+    # Rule 11b: eager call inside conditional announce_once(..., emit=var)
+    bad11b = (
+        "def f(announce):\n"
+        "    announce_once(('k',), f'cache {_cubin_cache_summary()}', emit=announce)\n"
+        "    if announce:\n"
+        "        announce_once(('k',), f'cache {_cubin_cache_summary()}', emit=True)\n"
+    )
+    assert [ln for ln, _ in scan_eager_announce_once_calls(bad11b, "src/ffi/fft.py")] == [2]
 
 
 # ===========================================================================

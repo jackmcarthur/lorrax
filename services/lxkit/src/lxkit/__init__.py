@@ -39,51 +39,84 @@ what lives here is the decision procedure they all share.
 
 from __future__ import annotations
 
-from lxkit.gate import (
-    FFI_PLATFORM_MAP,
-    Gate,
-    MODE_HELP,
-    MODE_SPELLINGS,
-    announce_once,
-    device_vendor,
-    dial_key,
-    mesh_ffi_platform,
-    platform_from_env,
-    rank0,
-    rank_id,
-    reset_gate_state,
-)
-from lxkit import legs, memory, native_provider
-from lxkit.legs import (
-    LEGS,
-    PlatformLeg,
-    accelerator_leg_to_open_first,
-    accelerator_legs,
-    detect_node_devices,
-    leg_device_present,
-    leg_for_jax_platform,
-    leg_for_platform,
-    leg_for_vendor,
-    installed_plugin_names,
-    installed_plugin_leg,
-    process_accelerator_leg,
-    startup_gpu_leg,
-)
-from lxkit.cache import atomic_write_bytes, user_cache_dir, user_cache_root
-from lxkit.placement import (device_put_process_local, device_put_process_local_cached,
-                             device_put_process_tiles, placement_cache_stats)
-from lxkit.collectives import (install_reduction_guard, install_reduction_guard_from_env,
-                                ordered_norm, ordered_psum, ordered_psum_scatter, ordered_reduce,
-                                ordered_sum, ordered_transient_bytes, permute_rows_local, reduction_trace)
-from lxkit.probe import (
-    AVAILABLE,
-    LibraryNotBuilt,
-    LibraryUnusable,
-    ProbeResult,
-    missing_symbol,
-    not_loadable,
-    unknown_target,
-)
+import importlib
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    # submodules
+    "legs": ("lxkit.legs", None),
+    "memory": ("lxkit.memory", None),
+    "native_provider": ("lxkit.native_provider", None),
+    # gate
+    "FFI_PLATFORM_MAP": ("lxkit.gate", "FFI_PLATFORM_MAP"),
+    "Gate": ("lxkit.gate", "Gate"),
+    "MODE_HELP": ("lxkit.gate", "MODE_HELP"),
+    "MODE_SPELLINGS": ("lxkit.gate", "MODE_SPELLINGS"),
+    "announce_once": ("lxkit.gate", "announce_once"),
+    "device_vendor": ("lxkit.gate", "device_vendor"),
+    "dial_key": ("lxkit.gate", "dial_key"),
+    "mesh_ffi_platform": ("lxkit.gate", "mesh_ffi_platform"),
+    "platform_from_env": ("lxkit.gate", "platform_from_env"),
+    "rank0": ("lxkit.gate", "rank0"),
+    "rank_id": ("lxkit.gate", "rank_id"),
+    "reset_gate_state": ("lxkit.gate", "reset_gate_state"),
+    # legs
+    "LEGS": ("lxkit.legs", "LEGS"),
+    "PlatformLeg": ("lxkit.legs", "PlatformLeg"),
+    "accelerator_leg_to_open_first": ("lxkit.legs", "accelerator_leg_to_open_first"),
+    "accelerator_legs": ("lxkit.legs", "accelerator_legs"),
+    "detect_node_devices": ("lxkit.legs", "detect_node_devices"),
+    "leg_device_present": ("lxkit.legs", "leg_device_present"),
+    "leg_for_jax_platform": ("lxkit.legs", "leg_for_jax_platform"),
+    "leg_for_platform": ("lxkit.legs", "leg_for_platform"),
+    "leg_for_vendor": ("lxkit.legs", "leg_for_vendor"),
+    "installed_plugin_names": ("lxkit.legs", "installed_plugin_names"),
+    "installed_plugin_leg": ("lxkit.legs", "installed_plugin_leg"),
+    "process_accelerator_leg": ("lxkit.legs", "process_accelerator_leg"),
+    "startup_gpu_leg": ("lxkit.legs", "startup_gpu_leg"),
+    # cache
+    "atomic_write_bytes": ("lxkit.cache", "atomic_write_bytes"),
+    "user_cache_dir": ("lxkit.cache", "user_cache_dir"),
+    "user_cache_root": ("lxkit.cache", "user_cache_root"),
+    # placement
+    "device_put_process_local": ("lxkit.placement", "device_put_process_local"),
+    "device_put_process_local_cached": ("lxkit.placement", "device_put_process_local_cached"),
+    "device_put_process_tiles": ("lxkit.placement", "device_put_process_tiles"),
+    "placement_cache_stats": ("lxkit.placement", "placement_cache_stats"),
+    # collectives
+    "install_reduction_guard": ("lxkit.collectives", "install_reduction_guard"),
+    "install_reduction_guard_from_env": ("lxkit.collectives", "install_reduction_guard_from_env"),
+    "ordered_norm": ("lxkit.collectives", "ordered_norm"),
+    "ordered_psum": ("lxkit.collectives", "ordered_psum"),
+    "ordered_psum_scatter": ("lxkit.collectives", "ordered_psum_scatter"),
+    "ordered_reduce": ("lxkit.collectives", "ordered_reduce"),
+    "ordered_sum": ("lxkit.collectives", "ordered_sum"),
+    "ordered_transient_bytes": ("lxkit.collectives", "ordered_transient_bytes"),
+    "permute_rows_local": ("lxkit.collectives", "permute_rows_local"),
+    "reduction_trace": ("lxkit.collectives", "reduction_trace"),
+    # probe
+    "AVAILABLE": ("lxkit.probe", "AVAILABLE"),
+    "LibraryNotBuilt": ("lxkit.probe", "LibraryNotBuilt"),
+    "LibraryUnusable": ("lxkit.probe", "LibraryUnusable"),
+    "ProbeResult": ("lxkit.probe", "ProbeResult"),
+    "missing_symbol": ("lxkit.probe", "missing_symbol"),
+    "not_loadable": ("lxkit.probe", "not_loadable"),
+    "unknown_target": ("lxkit.probe", "unknown_target"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        mod = importlib.import_module(mod_name)
+        val = mod if attr_name is None else getattr(mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 def mark_varying(x, axes):

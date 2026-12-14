@@ -138,7 +138,6 @@ from types import SimpleNamespace
 from typing import Callable
 
 import numpy as np
-import scipy.linalg as sla
 
 import jax
 import jax.numpy as jnp
@@ -228,6 +227,8 @@ def solve_projected_definite(Mr, S, n_roots):
 
     Raises ``numpy.linalg.LinAlgError`` when ``M_r`` is not positive definite.
     """
+    import scipy.linalg as sla
+
     L = np.linalg.cholesky(Mr)
     T = sla.solve_triangular(L, S, lower=True)
     Sh = sla.solve_triangular(L, T.T, lower=True).T
@@ -251,6 +252,8 @@ def solve_pencil_definite(G, St, n_roots):
     pencil holds), and ``C`` (m, k) complex with ``c_i^H St c_j = delta_ij``.
     Raises ``numpy.linalg.LinAlgError`` when ``G`` is not positive definite.
     """
+    import scipy.linalg as sla
+
     L = np.linalg.cholesky(G)
     T = sla.solve_triangular(L, St, lower=True)
     Sh = sla.solve_triangular(L, T.conj().T, lower=True).conj().T
@@ -280,6 +283,8 @@ def _metric_orthonormal(V, St):
         R = np.linalg.cholesky(G).conj().T
     except np.linalg.LinAlgError:
         return V / np.sqrt(np.abs(np.real(np.diag(G))))[None, :]
+    import scipy.linalg as sla
+
     return sla.solve_triangular(R, V.T, trans="T", lower=False).T
 
 
@@ -335,6 +340,8 @@ def _solve_pencil(G, St, n_roots, scale, *, definite):
         om, C = solve_pencil_definite(G, St, n_roots)
         return dict(omega=om.astype(complex), C=C, n_unstable=0, n_negative=0,
                     keep=np.zeros((m, 0), complex), general=False)
+    import scipy.linalg as sla
+
     w, V = sla.eig(G, St)
     ok = np.isfinite(w)
     w, V = w[ok], V[:, ok]
@@ -416,6 +423,8 @@ def _solve_projected(Mr, S, n_roots, scale, *, definite):
         om, C = solve_projected_definite(Mr, S, n_roots)
         return dict(omega=om.astype(complex), C=C, n_unstable=0, n_negative=0,
                     keep=np.zeros((m, 0)), general=False)
+    import scipy.linalg as sla
+
     w, V = sla.eig(Mr, 1j * S)
     ok = np.isfinite(w)
     w, V = w[ok], V[:, ok]
@@ -527,6 +536,8 @@ def _projected_step(Mr, S, n_block, capacity, *, solve_indefinite, paired=True,
         general solve).
     reals : (2,) — ``lam_min(M_r)`` and the positive-definiteness floor.
     """
+    import scipy.linalg as sla
+
     m, nb = Mr.shape[0], n_block
     scale = float(np.max(np.abs(np.diag(Mr))))
     lam_min = float(sla.eigh(Mr, eigvals_only=True, subset_by_index=[0, 0])[0])
