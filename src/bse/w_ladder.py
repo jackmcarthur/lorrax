@@ -1831,12 +1831,13 @@ def sweep_q_wedge(
                 del evals_surr
             tel["times"]["precond"] += _time.perf_counter() - _ts1
 
-            # Oversample Solve 1 by r_ov = 4..8 and trim down to a clean
-            # multiplet-closed boundary of W_surr so Q_1_raw spans an exact
-            # little-group G_q-invariant subspace containing the true top-r_cap
-            # singular vectors (even across near-degenerate boundary modes and
-            # doublets/triplets straddling r_cap). Solve 2 stays strictly r_pad.
-            r_ov = max(4, min(8, (r_cap_q + 3) // 4)) if r_cap_q < nlog_q else 0
+            # Oversample Solve 1 by r_ov = 12..16 (asymptotically O(1) extra
+            # cols on large N_mu) and trim down to a clean multiplet-closed
+            # boundary of W_surr so Q_1_raw spans an exact little-group
+            # G_q-invariant subspace capturing the true top-r_cap singular
+            # vectors & singular values to ~1e-4 across SC iterations. Solve 2
+            # stays strictly r_pad.
+            r_ov = min(16, max(12, r_cap_q // 2)) if r_cap_q < nlog_q else 0
             r_probe_cap = min(nlog_q, r_cap_q + r_ov)
             r_probe_pad = max(
                 r_pad,
