@@ -4355,7 +4355,7 @@ def _integrate_sigma_batches(
                         return kernel.window_arguments(
                             xn, xr, E_A_call, selector, e_ref_a, e_ref_b, space,
                             operands.get("intervals"),
-                            right=(yr, yn),
+                            right=((yr, yn) if scalar_subtile else None),
                             factors_override=factors_override,
                             slab_windows=slab_win_dev,
                             col_spec=col_spec_dev)
