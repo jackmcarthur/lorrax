@@ -917,6 +917,421 @@ def apply_multishift_screening_resolvent_block(
     return W_tiles, [res_host[iz] for iz in range(nz)], [it_host[iz] for iz in range(nz)]
 
 
+_LINE_EXTRACT_CACHE: dict = {}
+_LINE_PANEL5_CACHE: dict = {}
+_LINE_SVD_ALIGN_CACHE: dict = {}
+_LINE_MASK_G2_CACHE: dict = {}
+_LINE_SLICE_COL_CACHE: dict = {}
+_PAD_MASK_STACK_CACHE: dict = {}
+_RAD_PAIR_DIFF_CACHE: dict = {}
+_TRANSPOSE_DEFECT_CACHE: dict = {}
+_SYM_TRANSPOSE_STACK_CACHE: dict = {}
+
+
+def _line_active_count(
+    sigma: np.ndarray, *, cutoff: float, multiplet_tol: float, r_cap: int,
+) -> int:
+    """Count active line directions from exact singular values with multiplet closure."""
+    sig = np.asarray(sigma, dtype=np.float64).reshape(-1)[:int(r_cap)]
+    s0 = float(sig[0]) if sig.size else 0.0
+    if s0 <= 0.0:
+        return 1
+    above = int(np.count_nonzero(sig > float(cutoff) * s0))
+    c = max(1, min(above, int(r_cap)))
+    while 0 < c < int(r_cap):
+        a, b = float(sig[c - 1]), float(sig[c])
+        if abs(a - b) > float(multiplet_tol) * max(abs(a), abs(b)):
+            break
+        c += 1
+    return int(c)
+
+
+def _slice_panel_cols(arr: jax.Array, col0: int, width: int, out_sh) -> jax.Array:
+    """Slice ``arr[:, col0:col0+width]`` with explicit ``P('x','y')`` output sharding."""
+    key = (arr.sharding, out_sh, tuple(int(s) for s in arr.shape), int(col0), int(width), str(arr.dtype))
+    fn = _LINE_SLICE_COL_CACHE.get(key)
+    if fn is None:
+        c0, w = int(col0), int(width)
+        @jax.jit(out_shardings=out_sh)
+        def _sl(a):
+            return a[:, c0:c0 + w]
+        fn = _sl
+        _LINE_SLICE_COL_CACHE[key] = fn
+    return fn(arr)
+
+
+def _svd_align_line_panel(
+    q1: jax.Array,
+    o1: jax.Array,
+    nlog: int,
+    r_cap: int,
+    mesh_xy: Mesh,
+    sh,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Rayleigh-Ritz thin SVD alignment of ``(Q_1, O_1 = W Q_1)`` at zero extra solves.
+
+    Diagonalizes the small ``(r_cap, r_cap)`` Gram matrix ``O_1^H O_1 = V_R Sigma^2 V_R^H``
+    (in descending singular-value order) and rotates ``Q_1_rot = Q_1 V_R``,
+    ``O_1_rot = O_1 V_R = U_1 diag(sigma)`` so columns are mutually orthogonal
+    and aligned with the exact singular vectors of ``W`` inside ``span(Q_1)``.
+    Eliminates in-subspace plasmon leakage into subleading columns under the
+    tangential constructor's column-equilibrated Gram truncation, and supplies
+    exact singular values ``sigma`` for direction cutoff / multiplet closure.
+    Returns ``(Q_1_rot, O_1_rot, U_1_rot, V_R [P()], sigma [P()])``.
+    """
+    import distrib_la
+    from common.collectives import ordered_psum
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    n_pad, r_pad = int(o1.shape[0]), int(o1.shape[1])
+    n_loc, r_loc = n_pad // px, r_pad // py
+    rc = int(r_cap)
+    sh_v = NamedSharding(mesh_xy, P("x", "y"))
+    sh_rep = NamedSharding(mesh_xy, P())
+    key = (sh_v, n_pad, r_pad, int(nlog), rc)
+    fn = _LINE_SVD_ALIGN_CACHE.get(key)
+    if fn is None:
+        pad_r = r_pad - rc
+
+        def _local_svd_align(q1_l, o1_l):
+            x_idx = jax.lax.axis_index("x")
+            y_idx = jax.lax.axis_index("y")
+            row_g = x_idx * n_loc + jnp.arange(n_loc, dtype=jnp.int32)
+            col_g = y_idx * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+            idx_r = jnp.arange(r_pad, dtype=jnp.int32)
+            q1_x = jax.lax.all_gather(q1_l, "y", axis=1, tiled=True) if py > 1 else q1_l
+            o1_x = jax.lax.all_gather(o1_l, "y", axis=1, tiled=True) if py > 1 else o1_l
+            mask_x = (row_g[:, None] < int(nlog)) & (idx_r[None, :] < rc)
+            q1_x = jnp.where(mask_x, q1_x, jnp.zeros((), dtype=q1_x.dtype))
+            o1_x = jnp.where(mask_x, o1_x, jnp.zeros((), dtype=o1_x.dtype))
+            o1_act = o1_x[:, :rc]
+            g_part = jnp.conj(o1_act).T @ o1_act
+            g_o = ordered_psum(g_part, axis_name="x") if px > 1 else g_part
+            g_o = 0.5 * (g_o + jnp.conj(g_o.T))
+            evals, vecs = distrib_la.eigh_local(g_o)
+            evals_d = jnp.maximum(evals[::-1], jnp.asarray(0.0, dtype=jnp.float64))
+            vr_act = vecs[:, ::-1].astype(jnp.complex128)
+            smax = jnp.maximum(evals_d[0], jnp.asarray(1e-30, dtype=jnp.float64))
+            keep = evals_d > (jnp.asarray(1e-24, dtype=jnp.float64) * smax)
+            safe_e = jnp.where(keep, evals_d, jnp.asarray(1.0, dtype=jnp.float64))
+            sigma_act = jnp.where(keep, jnp.sqrt(safe_e), jnp.asarray(0.0, dtype=jnp.float64))
+            inv_s_act = jnp.where(keep, 1.0 / jnp.sqrt(safe_e), jnp.asarray(0.0, dtype=jnp.float64))
+            if pad_r > 0:
+                vr = jnp.pad(vr_act, ((0, pad_r), (0, pad_r)))
+                sigma = jnp.pad(sigma_act, ((0, pad_r),))
+                inv_s = jnp.pad(inv_s_act, ((0, pad_r),))
+            else:
+                vr, sigma, inv_s = vr_act, sigma_act, inv_s_act
+            vr_col = jax.lax.dynamic_slice_in_dim(vr, y_idx * r_loc, r_loc, axis=1)
+            inv_s_col = jax.lax.dynamic_slice_in_dim(inv_s, y_idx * r_loc, r_loc, axis=0)
+            q1_rot_l = q1_x @ vr_col
+            o1_rot_l = o1_x @ vr_col
+            u1_rot_l = o1_rot_l * inv_s_col[None, :].astype(jnp.complex128)
+            mask_l = (row_g[:, None] < int(nlog)) & (col_g[None, :] < rc)
+            zero_c = jnp.zeros((), dtype=jnp.complex128)
+            return (
+                jnp.where(mask_l, q1_rot_l, zero_c),
+                jnp.where(mask_l, o1_rot_l, zero_c),
+                jnp.where(mask_l, u1_rot_l, zero_c),
+                vr,
+                sigma,
+            )
+
+        _mapped = jax.shard_map(
+            _local_svd_align,
+            mesh=mesh_xy,
+            in_specs=(P("x", "y"), P("x", "y")),
+            out_specs=(P("x", "y"), P("x", "y"), P("x", "y"), P(), P()),
+            check_vma=False,
+        )
+        fn = jax.jit(
+            _mapped,
+            in_shardings=(sh_v, sh_v),
+            out_shardings=(sh_v, sh_v, sh_v, sh_rep, sh_rep),
+        )
+        _LINE_SVD_ALIGN_CACHE[key] = fn
+    return fn(q1, o1)
+
+
+def _mask_panel_g2(
+    panel: jax.Array,
+    r_active: int,
+    *,
+    conj: bool,
+    nlog: int,
+    sh,
+) -> tuple[jax.Array, jax.Array]:
+    """Zero rows ``>= nlog`` and cols ``>= r_active`` and form probe block ``G_2``."""
+    from .bse_gmres import _put_replicated
+    n_pad, r_pad = int(panel.shape[0]), int(panel.shape[1])
+    sh_v = panel.sharding
+    key = (sh_v, sh.S_k0, n_pad, r_pad, int(nlog), bool(conj))
+    fn = _LINE_MASK_G2_CACHE.get(key)
+    if fn is None:
+        do_conj = bool(conj)
+
+        @jax.jit(out_shardings=(sh_v, sh.S_k0))
+        def _mask(a, r_act):
+            keep = (jnp.arange(n_pad)[:, None] < int(nlog)) & (jnp.arange(r_pad)[None, :] < r_act)
+            m = jnp.where(keep, a, jnp.zeros((), dtype=a.dtype))
+            g = jnp.conj(m).T if do_conj else m.T
+            return m, g
+
+        fn = _mask
+        _LINE_MASK_G2_CACHE[key] = fn
+    return fn(panel, _put_replicated(np.asarray(int(r_active), dtype=np.int32), panel))
+
+
+def _transpose_defect_tile(mat: jax.Array, mesh_xy: Mesh) -> float:
+    """Relative Frobenius transpose defect ``||M - M^T||_F / ||M||_F`` on ``P('x','y')``."""
+    from common.collectives import gather_to_host, ordered_psum, to_transpose_partner
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if px != py:
+        return float("inf")
+    sh = mat.sharding
+    key = (sh, tuple(int(s) for s in mat.shape), str(mat.dtype))
+    fn = _TRANSPOSE_DEFECT_CACHE.get(key)
+    if fn is None:
+        def _local(t):
+            diff = t - to_transpose_partner(jnp.swapaxes(t, -1, -2), px)
+            sums = jnp.stack((
+                jnp.sum(jnp.real(diff * jnp.conj(diff))),
+                jnp.sum(jnp.real(t * jnp.conj(t))),
+            ))
+            num2, den2 = ordered_psum(sums, ("x", "y"))
+            return jnp.sqrt(jnp.maximum(num2, 0.0)) / jnp.maximum(
+                jnp.sqrt(jnp.maximum(den2, 0.0)), 1e-30)
+
+        fn = jax.jit(
+            jax.shard_map(
+                _local, mesh=mesh_xy,
+                in_specs=(P("x", "y"),), out_specs=P(), check_vma=False,
+            ),
+            in_shardings=(sh,), out_shardings=NamedSharding(mesh_xy, P()),
+        )
+        _TRANSPOSE_DEFECT_CACHE[key] = fn
+    return float(np.asarray(gather_to_host(fn(mat))))
+
+
+def _symmetrize_transpose_stack(stack: jax.Array, mesh_xy: Mesh) -> jax.Array:
+    """Project ``(nb, n_pad, n_pad)`` on ``P(None,'x','y')`` onto ``0.5 * (A + A^T)``."""
+    from common.collectives import to_transpose_partner
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if px != py or int(stack.shape[0]) == 0:
+        return stack
+    sh = stack.sharding
+    key = (sh, tuple(int(s) for s in stack.shape), str(stack.dtype))
+    fn = _SYM_TRANSPOSE_STACK_CACHE.get(key)
+    if fn is None:
+        def _local(t):
+            return 0.5 * (t + to_transpose_partner(jnp.swapaxes(t, -1, -2), px))
+
+        fn = jax.jit(
+            jax.shard_map(
+                _local, mesh=mesh_xy,
+                in_specs=(P(None, "x", "y"),), out_specs=P(None, "x", "y"),
+                check_vma=False,
+            ),
+            in_shardings=(sh,), out_shardings=sh,
+        )
+        _SYM_TRANSPOSE_STACK_CACHE[key] = fn
+    return fn(stack)
+
+
+def _mask_canonical_pad_stack(stack: jax.Array, nlog: int) -> jax.Array:
+    """Zero canonical pad rows/cols ``>= nlog`` on ``(nb, n_pad, n_pad)`` face stack."""
+    n_pad = int(stack.shape[-1])
+    if nlog >= n_pad:
+        return stack
+    sh = stack.sharding
+    key = (int(nlog), n_pad, sh)
+    fn = _PAD_MASK_STACK_CACHE.get(key)
+    if fn is None:
+        @jax.jit(out_shardings=sh)
+        def _mask(a):
+            keep = jnp.arange(n_pad) < int(nlog)
+            return jnp.where(keep[None, :, None] & keep[None, None, :], a,
+                             jnp.zeros((), dtype=a.dtype))
+        fn = _mask
+        _PAD_MASK_STACK_CACHE[key] = fn
+    return fn(stack)
+
+
+def _extract_line_q1_probes(
+    evecs_li: jax.Array,
+    nlog: int,
+    r_cap: int,
+    r_pad: int,
+    r_active: int,
+    sh,
+) -> tuple[jax.Array, jax.Array]:
+    """Slice top ``r_cap`` right singular vectors of ``W_surr`` into ``(Q_1, G_1)``.
+
+    ``evecs_li`` is ``(n_pad, n_pad)`` on ``P('x','y')`` in ascending eigenvalue
+    order. Returns ``Q_1`` on ``P('x','y')`` ``(n_pad, r_pad)`` and probe block
+    ``G_1 = Q_1.T`` on ``sh.S_k0`` ``(r_pad, n_pad)``.
+    """
+    n_pad = int(evecs_li.shape[0])
+    key = (n_pad, int(nlog), int(r_cap), int(r_pad), sh.V, sh.S_k0)
+    fn = _LINE_EXTRACT_CACHE.get(key)
+    if fn is None:
+        @jax.jit(out_shardings=(sh.V, sh.S_k0))
+        def _extract(ev, r_act):
+            q_top = ev[:, n_pad - int(r_cap):][:, ::-1]
+            if int(r_pad) > int(r_cap):
+                q_raw = jnp.pad(q_top, ((0, 0), (0, int(r_pad) - int(r_cap))))
+            else:
+                q_raw = q_top
+            row_keep = jnp.arange(n_pad) < int(nlog)
+            col_keep = jnp.arange(int(r_pad)) < r_act
+            q1 = jnp.where(row_keep[:, None] & col_keep[None, :],
+                           q_raw.astype(jnp.complex128),
+                           jnp.zeros((), dtype=jnp.complex128))
+            return q1, q1.T
+        fn = _extract
+        _LINE_EXTRACT_CACHE[key] = fn
+    from .bse_gmres import _put_replicated
+    return fn(evecs_li, _put_replicated(np.asarray(int(r_active), dtype=np.int32), evecs_li))
+
+
+def _assemble_line_panel5(
+    q1: jax.Array,
+    o1: jax.Array,
+    o2: jax.Array,
+    m12: jax.Array,
+    nlog: int,
+    r_active: int,
+    mesh_xy: Mesh,
+    *,
+    symmetrize_trim: bool = False,
+    u1: Optional[jax.Array] = None,
+    sigma: Optional[jax.Array] = None,
+    vr: Optional[jax.Array] = None,
+) -> jax.Array:
+    """Assemble ``[Q_1, O_1, D_1, O_2, D_2]`` ``(5, n_pad, r_pad)`` on ``P(None,'x','y')``.
+
+    Supports both exact zero-Solve-2 conjugate-port routes after Rayleigh-Ritz
+    SVD alignment ``Q_1_rot = Q_1_raw V_R``, ``O_1_rot = U_1 diag(sigma)``:
+    - **TRIM ``conj_q``** (``u1 is None``): ``Q_2 = conj(Q_1)``,
+      ``M = V_R^H M_raw``, ``D_2 = Q_1 M``, ``D_1 = conj(Q_1) M^H``
+      (symmetrized when ``symmetrize_trim=True`` for machine-precision TRIM
+      reciprocity).
+    - **Non-TRIM ``output``** (``u1, sigma`` from ``O_1 = U_1 diag(sigma)``):
+      ``Q_2 = O_1``, ``O_2 = O_u diag(sigma) = W(conj(z)) O_1`` (elementwise
+      column scaling, zero extra collective), ``M = V_R^H M_raw``,
+      ``D_2 = Q_1 (M diag(sigma))``, ``D_1 = U_1 M^H`` — exact Bloch phase
+      ``e^{+iq.r}``, exact orthogonal columns in ``O_1``, and exact confluent
+      contractions ``Q_1^H D_2 = Q_1^H dW(conj(s))/ds O_1`` and
+      ``O_1^H D_1 = O_1^H dW(s)/ds Q_1``.
+    """
+    from common.collectives import ordered_psum_scatter
+    from .bse_gmres import _put_replicated
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    n_pad, r_pad = int(q1.shape[0]), int(q1.shape[1])
+    n_loc, r_loc = n_pad // px, r_pad // py
+    sh_v = NamedSharding(mesh_xy, P("x", "y"))
+    sh_p5 = NamedSharding(mesh_xy, P(None, "x", "y"))
+    sh_rep = NamedSharding(mesh_xy, P())
+    sym_flag = bool(symmetrize_trim)
+    use_output_port = (u1 is not None and sigma is not None)
+    has_vr = (vr is not None)
+    key = (sh_v, sh_p5, n_pad, r_pad, int(nlog), sym_flag, use_output_port, has_vr)
+    fn = _LINE_PANEL5_CACHE.get(key)
+    if fn is None:
+        if use_output_port:
+            def _local_build_out(q_l, o1_l, ou_l, u1_l, m_all, sig_all, r_act, *opt_vr):
+                x_idx = jax.lax.axis_index("x")
+                y_idx = jax.lax.axis_index("y")
+                row_g = x_idx * n_loc + jnp.arange(n_loc, dtype=jnp.int32)
+                col_g = y_idx * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+                idx_r = jnp.arange(r_pad, dtype=jnp.int32)
+                m_rot = (jnp.conj(opt_vr[0].T) @ m_all) if has_vr else m_all
+                m_keep = (idx_r[:, None] < r_act) & (idx_r[None, :] < r_act)
+                m_clean = jnp.where(m_keep, m_rot, jnp.zeros((), dtype=m_rot.dtype))
+                sig_clean = jnp.where(idx_r < r_act, sig_all, jnp.asarray(0.0, dtype=jnp.float64)).astype(jnp.complex128)
+                sig_y = jax.lax.dynamic_slice_in_dim(sig_clean, y_idx * r_loc, r_loc, axis=0)
+                o2_l = ou_l * sig_y[None, :]
+                m_eff = m_clean * sig_clean[None, :]
+                meff_y = jax.lax.dynamic_slice_in_dim(m_eff, y_idx * r_loc, r_loc, axis=0)
+                mh_y = jax.lax.dynamic_slice_in_dim(jnp.conj(m_clean.T), y_idx * r_loc, r_loc, axis=0)
+                d2_part = q_l @ meff_y
+                d1_part = u1_l @ mh_y
+                d2_l = (ordered_psum_scatter(d2_part, axis_name="y", scatter_dimension=1, tiled=True)
+                        if py > 1 else d2_part)
+                d1_l = (ordered_psum_scatter(d1_part, axis_name="y", scatter_dimension=1, tiled=True)
+                        if py > 1 else d1_part)
+                p5 = jnp.stack([q_l, o1_l, d1_l, o2_l, d2_l], axis=0)
+                mask = (row_g[:, None] < int(nlog)) & (col_g[None, :] < r_act)
+                return jnp.where(mask[None, :, :], p5, jnp.zeros((), dtype=p5.dtype))
+
+            in_sp = (P("x", "y"), P("x", "y"), P("x", "y"), P("x", "y"), P(), P(), P()) + ((P(),) if has_vr else ())
+            in_sh = (sh_v, sh_v, sh_v, sh_v, sh_rep, sh_rep, sh_rep) + ((sh_rep,) if has_vr else ())
+            _mapped = jax.shard_map(
+                _local_build_out, mesh=mesh_xy, in_specs=in_sp,
+                out_specs=P(None, "x", "y"), check_vma=False,
+            )
+            fn = jax.jit(_mapped, in_shardings=in_sh, out_shardings=sh_p5)
+        else:
+            def _local_build(q_l, o1_l, o2_l, m_all, r_act, *opt_vr):
+                x_idx = jax.lax.axis_index("x")
+                y_idx = jax.lax.axis_index("y")
+                row_g = x_idx * n_loc + jnp.arange(n_loc, dtype=jnp.int32)
+                col_g = y_idx * r_loc + jnp.arange(r_loc, dtype=jnp.int32)
+                idx_r = jnp.arange(r_pad, dtype=jnp.int32)
+                m_rot = (jnp.conj(opt_vr[0].T) @ m_all) if has_vr else m_all
+                m_keep = (idx_r[:, None] < r_act) & (idx_r[None, :] < r_act)
+                m_clean = jnp.where(m_keep, m_rot, jnp.zeros((), dtype=m_rot.dtype))
+                if sym_flag:
+                    o1_l = 0.5 * (o1_l + jnp.conj(o2_l))
+                    o2_l = jnp.conj(o1_l)
+                    m_clean = 0.5 * (m_clean + m_clean.T)
+                m_y = jax.lax.dynamic_slice_in_dim(m_clean, y_idx * r_loc, r_loc, axis=0)
+                mh_y = jax.lax.dynamic_slice_in_dim(jnp.conj(m_clean.T), y_idx * r_loc, r_loc, axis=0)
+                d2_part = q_l @ m_y
+                d1_part = jnp.conj(q_l) @ mh_y
+                d2_l = (ordered_psum_scatter(d2_part, axis_name="y", scatter_dimension=1, tiled=True)
+                        if py > 1 else d2_part)
+                d1_l = (ordered_psum_scatter(d1_part, axis_name="y", scatter_dimension=1, tiled=True)
+                        if py > 1 else d1_part)
+                p5 = jnp.stack([q_l, o1_l, d1_l, o2_l, d2_l], axis=0)
+                mask = (row_g[:, None] < int(nlog)) & (col_g[None, :] < r_act)
+                return jnp.where(mask[None, :, :], p5, jnp.zeros((), dtype=p5.dtype))
+
+            in_sp = (P("x", "y"), P("x", "y"), P("x", "y"), P(), P()) + ((P(),) if has_vr else ())
+            in_sh = (sh_v, sh_v, sh_v, sh_rep, sh_rep) + ((sh_rep,) if has_vr else ())
+            _mapped = jax.shard_map(
+                _local_build, mesh=mesh_xy, in_specs=in_sp,
+                out_specs=P(None, "x", "y"), check_vma=False,
+            )
+            fn = jax.jit(_mapped, in_shardings=in_sh, out_shardings=sh_p5)
+        _LINE_PANEL5_CACHE[key] = fn
+    r_dev = _put_replicated(np.asarray(int(r_active), dtype=np.int32), q1)
+    vr_tail = (vr,) if has_vr else ()
+    if use_output_port:
+        return fn(q1, o1, o2, u1, m12, sigma, r_dev, *vr_tail)
+    return fn(q1, o1, o2, m12, r_dev, *vr_tail)
+
+
+def _rademacher_pair_diff_ratio(
+    y_pos: jax.Array, y_neg: jax.Array, mesh_xy: Mesh, *, conj_second: bool = False,
+) -> float:
+    """``||Y_a - Y_b||_F / max(||Y_a||_F, 1e-30)`` on ``P('x','y')``."""
+    from common.collectives import gather_to_host
+    sh = y_pos.sharding
+    key = (sh, tuple(int(s) for s in y_pos.shape), str(y_pos.dtype), bool(conj_second))
+    fn = _RAD_PAIR_DIFF_CACHE.get(key)
+    if fn is None:
+        @jax.jit
+        def _ratio(a, b):
+            b_eff = jnp.conj(b) if conj_second else b
+            num = jnp.sqrt(jnp.maximum(jnp.real(jnp.sum(jnp.conj(a - b_eff) * (a - b_eff))), 0.0))
+            den = jnp.sqrt(jnp.maximum(jnp.real(jnp.sum(jnp.conj(a) * a)), 0.0))
+            return num / jnp.maximum(den, 1e-30)
+        fn = _ratio
+        _RAD_PAIR_DIFF_CACHE[key] = fn
+    return float(np.asarray(gather_to_host(fn(y_pos, y_neg))))
+
+
 def sweep_q_wedge(
     data: dict,
     mesh_xy: Mesh,
@@ -944,6 +1359,12 @@ def sweep_q_wedge(
     use_z_independent_deflation: bool = True,
     use_rational_x0: bool = True,
     telemetry: Optional[dict] = None,
+    dense_z_indices: Optional[tuple[int, ...]] = None,
+    line_panel_spec: Optional[dict] = None,
+    on_line_panel: Optional[Callable] = None,
+    dyson_close_fn: Optional[Callable] = None,
+    on_line_even: Optional[Callable] = None,
+    get_m1_q: Optional[Callable] = None,
 ):
     """Walk the q-wedge x probe-chunk x z-list with ONE compiled engine.
 
@@ -1038,11 +1459,23 @@ def sweep_q_wedge(
     skip_v_in_matvec = bool(lift and (include_w or data.get("physical_branches", False)))
     matvec, _, gen, snapshot, sh = build_ladder_resolvent(
         mesh_xy, data, include_w=include_w, include_v=(not skip_v_in_matvec))
-    if with_moments and skip_v_in_matvec:
+    if (with_moments or line_panel_spec is not None) and skip_v_in_matvec:
         matvec_moments, *_ = build_ladder_resolvent(
             mesh_xy, data, include_w=include_w, include_v=True)
     else:
         matvec_moments = matvec
+    eigh_plan_surr = None
+    if line_panel_spec is not None:
+        import distrib_la
+        eigh_plan_surr = distrib_la.plan(
+            "eigh", mesh_xy, n=int(data["V_q0"].shape[0]),
+            batched_route="batch_reshard",
+        )
+    dense_z_set = None if dense_z_indices is None else set(int(i) for i in dense_z_indices)
+    line_p0, line_p1 = (
+        tuple(int(v) for v in line_panel_spec["sample_span"])
+        if line_panel_spec is not None else (0, 0)
+    )
     # ROUTE A (the Woodbury ring lift), as two constant tiles and nothing else.
     n_pad = int(data["V_q0"].shape[0])
     if lift:
@@ -1105,11 +1538,27 @@ def sweep_q_wedge(
     def _solve_blocks(iq, q, dq, solve_dq, diag_hq, z_items):
         nonlocal probe_planned, locked_b_size, moment_actions
         from .bse_gmres import (
-            RationalKrylovPredictor, _put_replicated, build_ra_split_block_seeds,
+            RationalKrylovPredictor, _broadcast_rank0_host, _put_replicated,
+            apply_2level_deflated_precond, build_ra_split_block_seeds,
             farthest_first_z_order, harvest_z_independent_deflation,
         )
+        from .bse_w_exact import bilinear_confluent_block
+        from .bse_preconditioner import exchange_spin_weight
+
+        if line_panel_spec is not None and not z_outer:
+            line_items = [(iz, z) for iz, z in z_items if line_p0 <= iz < line_p1]
+            dense_items = [(iz, z) for iz, z in z_items
+                           if (dense_z_set is None or iz in dense_z_set)
+                           and not (line_p0 <= iz < line_p1)]
+        else:
+            line_items = []
+            dense_items = (
+                [(iz, z) for iz, z in z_items if iz in dense_z_set]
+                if dense_z_set is not None else list(z_items)
+            )
+        n_active_z = len(dense_items) + len(line_items)
         use_2level = bool(use_z_independent_deflation and not z_outer
-                          and deflation_rank > 0 and len(z_items) > 1)
+                          and deflation_rank > 0 and n_active_z > 1)
         if probe_chunk_plan is not None and not probe_planned:
             plan_ctx = dict(
                 data=dq, sh=sh, mesh=mesh_xy, matvec=matvec,
@@ -1118,7 +1567,7 @@ def sweep_q_wedge(
                 snapshot_v=(eye_v if lift else None), deflation_rank=deflation_rank,
                 max_iter=gmres_max_iter, tol=gmres_tol, with_slope=with_slope,
                 with_moments=with_moments, moment_actions=moment_actions,
-                z_outer=z_outer, nz=len(z_list_ry),
+                z_outer=z_outer, nz=max(1, n_active_z),
                 with_reflection=with_reflection,
                 omit_z0_cubed=omit_z0_cubed,
                 gmres_batch_size=gmres_batch_size,
@@ -1129,13 +1578,13 @@ def sweep_q_wedge(
             if locked_b_size is None and "locked_batch_size" in plan_ctx:
                 locked_b_size = int(plan_ctx["locked_batch_size"])
             probe_planned = True
-        # Walk z in farthest-first anchor order on q_outer multi-z sweeps so
+        # Walk dense z in farthest-first anchor order on q_outer multi-z sweeps so
         # Rational-Krylov x0 recycling gets well-spread anchors immediately.
-        if not z_outer and len(z_items) > 1:
-            z_ord = farthest_first_z_order([z for _iz, z in z_items])
-            z_walk = [z_items[idx] for idx in z_ord]
+        if not z_outer and len(dense_items) > 1:
+            z_ord = farthest_first_z_order([z for _iz, z in dense_items])
+            z_walk = [dense_items[idx] for idx in z_ord]
         else:
-            z_walk = list(z_items)
+            z_walk = list(dense_items)
 
         # Deflation: when q_outer with multiple z, harvest ONE z-independent
         # two-level basis (U_q, K_q, T_q, S_q) per q via R/A-split Block-Arnoldi
@@ -1143,6 +1592,8 @@ def sweep_q_wedge(
         defl_q = None
         defl_q_built = False
         defl_by_z: dict = {}
+        seeds_plain = None
+        t_surr_q = [None] * len(line_items) if line_items else []
         nlog_q = int(dq.get("n_rmu", n_pad))
         py_mesh = int(mesh_xy.shape["y"])
         p_tot = max(1, int(mesh_xy.size))
@@ -1163,12 +1614,48 @@ def sweep_q_wedge(
                                 and block_w == n_pad
                                 and (16 * n_pad * n_pad <= (128 << 20)))
             moments = {}
-            if with_moments and any(iz == 0 for iz, _z in z_walk):
+            need_moments_here = bool(
+                with_moments
+                and ((z_outer and any(iz == 0 for iz, _z in z_walk)) or (not z_outer))
+            )
+            if need_moments_here:
                 _tm0 = _time.perf_counter()
                 with _timing.section("w_ladder.moments"):
                     moments = _project_screening_actions(
                         moment_actions(rhs, op_fn(dq)), dq, snapshot, view=None)
                 tel["times"]["moments"] += _time.perf_counter() - _tm0
+            if use_2level and not defl_q_built:
+                _td0 = _time.perf_counter()
+                with _timing.section("w_ladder.deflation_harvest"):
+                    seeds = build_ra_split_block_seeds(rhs, n_pairs=4, n_live=n_real)
+                    if line_items:
+                        seeds_plain = seeds
+                    defl_q, _, d_info = harvest_z_independent_deflation(
+                        matvec, diag_hq, op_fn(solve_dq if lift else dq), seeds,
+                        n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * int(deflation_rank)),
+                        rank=int(deflation_rank), return_info=True)
+                tel["times"]["deflation"] += _time.perf_counter() - _td0
+                tel["r_keep_by_q"][iq] = int(d_info["r_keep"])
+                defl_q_built = True
+            elif line_items and deflation_rank > 0 and seeds_plain is None:
+                seeds_plain = build_ra_split_block_seeds(rhs, n_pairs=4, n_live=n_real)
+            # Zero-GMRES diagonal-preconditioner surrogate T_surr(z_a) for direct
+            # line-support direction selection while ``rhs`` is already resident.
+            # Uses pure ``diag_hq`` (deflation=None) so the surrogate is strictly
+            # invariant under the little group G_q (preserving degenerate O_h / C_4v
+            # boundary multiplets without seed-induced symmetry breaking) and faster.
+            if line_items:
+                _ts0 = _time.perf_counter()
+                with _timing.section("w_ladder.line_surrogate"):
+                    for li, (_liz, lz) in enumerate(line_items):
+                        x_surr = apply_2level_deflated_precond(
+                            rhs, diag_hq, complex(lz), None)
+                        t_blk = _project_screening_actions(
+                            {"T": x_surr}, dq, snapshot, view=None,
+                            snapshot_v=(eye_v if lift else None))["T"]
+                        t_surr_q[li] = _accumulate_columns(
+                            t_surr_q[li], t_blk, c0, n_real, n_pad, mesh_xy)
+                tel["times"]["precond"] += _time.perf_counter() - _ts0
             # Multi-shift batched GMRES when solving multiple shifts without
             # slopes or deflation.
             if len(z_walk) > 1 and not with_slope and deflation_rank == 0:
@@ -1182,26 +1669,16 @@ def sweep_q_wedge(
                         snapshot_v=(eye_v if lift else None),
                         operands_fn=op_fn, view=None, batch_size=b_size)
                 tel["times"]["gmres"] += _time.perf_counter() - _tg0
-                for (iz, z), W_tile, resids, iters in zip(z_walk, W_tiles, res_list, it_list):
+                for wi, ((iz, z), W_tile, resids, iters) in enumerate(
+                        zip(z_walk, W_tiles, res_list, it_list)):
                     if with_moments:
-                        fields = dict(moments) if iz == 0 else {}
+                        fields = dict(moments) if wi == 0 else {}
                         on_result(iq, q, iz, complex(z), c0, n_real,
                                   W_tile, resids, iters, fields)
                     else:
                         on_result(iq, q, iz, complex(z), c0, n_real,
                                   W_tile, resids, iters)
                 continue
-            if use_2level and not defl_q_built:
-                _td0 = _time.perf_counter()
-                with _timing.section("w_ladder.deflation_harvest"):
-                    seeds = build_ra_split_block_seeds(rhs, n_pairs=4, n_live=n_real)
-                    defl_q, _, d_info = harvest_z_independent_deflation(
-                        matvec, diag_hq, op_fn(solve_dq if lift else dq), seeds,
-                        n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * int(deflation_rank)),
-                        rank=int(deflation_rank), return_info=True)
-                tel["times"]["deflation"] += _time.perf_counter() - _td0
-                tel["r_keep_by_q"][iq] = int(d_info["r_keep"])
-                defl_q_built = True
             # Memory-guarded Rational-Krylov x0 + analytic-r0 predictor for multi-z q_outer solves.
             rk_pred = None
             if use_rational_x0 and not z_outer and len(z_walk) > 1 and physical:
@@ -1216,7 +1693,7 @@ def sweep_q_wedge(
                 max_anc = min(6, budget_rk // rhs_bytes)
                 if max_anc >= 1:
                     rk_pred = RationalKrylovPredictor(rhs, max_anchors=max_anc)
-            for iz, z in z_walk:
+            for wi, (iz, z) in enumerate(z_walk):
                 if use_2level:
                     defl_cur = defl_q
                 elif deflation_rank > 0:
@@ -1278,7 +1755,7 @@ def sweep_q_wedge(
                     rk_pred.add(complex(z), x_sol, r_pred_ratio=rel_pred, anchor_resid=anc_res)
                 if with_slope or with_moments:
                     fields = dict(result[3]) if with_slope else {}
-                    if iz == 0:
+                    if wi == 0 and moments:
                         fields.update(moments)
                     on_result(iq, q, iz, complex(z), c0, n_real,
                               W_tile, resids, iters, fields)
@@ -1287,6 +1764,247 @@ def sweep_q_wedge(
                               W_tile, resids, iters)
             if rk_pred is not None:
                 rk_pred.clear()
+            del rhs
+
+        # Direct tangential line-panel probing: select r_line = ceil(N_mu/16)
+        # orthonormal directions Q_1 from dense eigh(W_surr^H W_surr), solve ONLY
+        # Q_1 at z and conj(Q_1) at conj(z) on route='plain', and recover the
+        # exact confluent derivative block via Sigma_z-bilinear contraction
+        # (ZERO Solve 2, exact 1e-15 TRIM reciprocity).
+        if line_items and on_line_panel is not None:
+            import distrib_la
+            r_cap_q = max(1, min(int(line_panel_spec["cap"]), nlog_q))
+            r_pad = int(line_panel_spec["width"])
+            cutoff = float(line_panel_spec["cutoff"])
+            multiplet_tol = float(line_panel_spec.get("multiplet_tol", 1e-3))
+            w_x = exchange_spin_weight(int(dq["psi_c_X"].shape[2]), "singlet")
+
+            _ts1 = _time.perf_counter()
+            with _timing.section("w_ladder.line_surrogate"):
+                t_surr_stack = jax.lax.with_sharding_constraint(
+                    jnp.stack(t_surr_q, axis=0).astype(jnp.complex128),
+                    NamedSharding(mesh_xy, P(None, "x", "y")))
+                del t_surr_q
+                if lift and dyson_close_fn is not None:
+                    w_surr_stack = dyson_close_fn(t_surr_stack, dq["V_q0"])
+                else:
+                    w_surr_stack = t_surr_stack
+                del t_surr_stack
+                w_surr_stack = _mask_canonical_pad_stack(w_surr_stack, nlog_q)
+                g_surr = distrib_la.hermitian_part(
+                    distrib_la.matmul(w_surr_stack, w_surr_stack, transa="C",
+                                      mesh=mesh_xy, batched_route="auto"))
+                del w_surr_stack
+                _evals_surr, evecs_surr = eigh_plan_surr.batched(g_surr)
+                del g_surr, _evals_surr
+            tel["times"]["precond"] += _time.perf_counter() - _ts1
+
+            # Build full-H (route='plain') diagonal + 2-level deflation ONCE per q.
+            _tp0 = _time.perf_counter()
+            with _timing.section("w_ladder.precond_diag"):
+                diag_hq_plain = (
+                    build_preconditioner_diagonal_sharded(
+                        dq, mesh_xy, include_W=include_w, use_tda=False,
+                        exchange_channel="singlet")
+                    if lift else diag_hq
+                )
+            tel["times"]["precond"] += _time.perf_counter() - _tp0
+
+            defl_q_plain = None
+            if deflation_rank > 0 and seeds_plain is not None:
+                _tdp0 = _time.perf_counter()
+                with _timing.section("w_ladder.deflation_harvest"):
+                    defl_q_plain, _, _ = harvest_z_independent_deflation(
+                        matvec_moments, diag_hq_plain, op_fn(dq), seeds_plain,
+                        n_arnoldi=max(LADDER_DEFLATION_ARNOLDI, 2 * int(deflation_rank)),
+                        rank=int(deflation_rank), return_info=True)
+                tel["times"]["deflation"] += _time.perf_counter() - _tdp0
+            del seeds_plain
+
+            sym_trim_q = False
+            if get_m1_q is not None:
+                m1_q = get_m1_q(iq)
+                if m1_q is not None:
+                    sym_trim_q = bool(_transpose_defect_tile(m1_q, mesh_xy) <= 1e-11)
+            else:
+                sym_trim_q = bool(_transpose_defect_tile(dq["V_q0"], mesh_xy) <= 1e-11)
+
+            # Cross-frequency multi-shift batching: pack up to g_sz line
+            # frequencies into a single static-width _ms_chunk_jit call (e.g.
+            # 8 freqs x 12 cols = 96 cols on Si -> 4 calls instead of 30!).
+            b_line = max(1, int(locked_b_size or r_pad))
+            n_li = len(line_items)
+            g_sz = max(1, min(n_li, b_line // r_pad))
+            chunk_w = (g_sz * r_pad) if g_sz >= 2 else min(b_line, r_pad)
+            ops_plain = op_fn(dq)
+
+            def _solve_probe_group(g_list_in, z_list_in):
+                k_grp = len(g_list_in)
+                n_live = k_grp * r_pad
+                g_cat = jnp.concatenate(g_list_in, axis=0) if k_grp > 1 else g_list_in[0]
+                if g_sz >= 2 and n_live < chunk_w:
+                    g_cat = jax.lax.with_sharding_constraint(
+                        jnp.pad(g_cat, ((0, chunk_w - n_live), (0, 0))),
+                        sh.S_k0,
+                    )
+                n_eff = int(g_cat.shape[0])
+                rhs_all = build_probe_rhs(g_cat, dq, gen, sh)
+                z_np = np.repeat(np.asarray(z_list_in, dtype=np.complex128), r_pad)
+                if n_eff > n_live:
+                    z_np = np.pad(z_np, (0, n_eff - n_live), constant_values=z_np[0])
+                z_dev = _put_replicated(z_np, rhs_all)
+                tol_rt = _put_replicated(np.asarray(float(gmres_tol), dtype=np.float64), rhs_all)
+                if n_eff == chunk_w:
+                    x_all, res_all, it_all = _ms_chunk_jit(
+                        matvec_moments, int(gmres_max_iter), rhs_all,
+                        diag_hq_plain, z_dev, ops_plain, tol_rt, defl_q_plain)
+                else:
+                    n_ch = (n_eff + chunk_w - 1) // chunk_w
+                    x_ch, r_ch, it_ch = [], [], []
+                    for ic in range(n_ch):
+                        s0, s1 = ic * chunk_w, min(n_eff, (ic + 1) * chunk_w)
+                        rc = rhs_all[:, s0:s1]
+                        zc_sl = z_dev[s0:s1]
+                        if s1 - s0 < chunk_w:
+                            dp = chunk_w - (s1 - s0)
+                            rc = jnp.pad(rc, ((0, 0), (0, dp)) + ((0, 0),) * (rhs_all.ndim - 2))
+                            zc_sl = jnp.pad(zc_sl, ((0, dp),), constant_values=z_np[0])
+                        xc, resc, itc = _ms_chunk_jit(
+                            matvec_moments, int(gmres_max_iter), rc,
+                            diag_hq_plain, zc_sl, ops_plain, tol_rt, defl_q_plain)
+                        live = s1 - s0
+                        x_ch.append(xc[:, :live])
+                        r_ch.append(resc[:live])
+                        it_ch.append(itc[:live])
+                    x_all = jnp.concatenate(x_ch, axis=1)
+                    res_all = jnp.concatenate(r_ch, axis=0)
+                    it_all = jnp.concatenate(it_ch, axis=0)
+                del rhs_all
+                o_all = _project_screening_actions(
+                    {"wc": x_all}, dq, snapshot, view=None)["wc"]
+                out = []
+                for j in range(k_grp):
+                    a0, a1 = j * r_pad, (j + 1) * r_pad
+                    o_j = o_all if (k_grp == 1 and n_eff == r_pad) else _slice_panel_cols(o_all, a0, r_pad, sh.V)
+                    out.append((o_j, res_all[a0:a1], it_all[a0:a1], x_all[:, a0:a1]))
+                del x_all, o_all
+                return out
+
+            for g0 in range(0, n_li, g_sz):
+                grp_idx = list(range(g0, min(n_li, g0 + g_sz)))
+                q1_raw_grp, g1_grp, z1_grp = [], [], []
+                for li in grp_idx:
+                    _iz, lz = line_items[li]
+                    q1_l, g1_l = _extract_line_q1_probes(
+                        evecs_surr[li], nlog_q, r_cap_q, r_pad, r_cap_q, sh)
+                    q1_raw_grp.append(q1_l)
+                    g1_grp.append(g1_l)
+                    z1_grp.append(complex(lz))
+                _tg0 = _time.perf_counter()
+                with _timing.section("w_ladder.gmres_body"):
+                    sol1_grp = _solve_probe_group(g1_grp, z1_grp)
+                    del g1_grp
+                    # Free Rayleigh-Ritz thin SVD alignment of (Q_1, O_1 = W Q_1)
+                    # inside span(Q_1): orthogonalizes O_1 columns to match exact
+                    # singular vectors of W and yields exact singular values for
+                    # direction-cutoff + multiplet-closure selection.
+                    q1_rot_grp, o1_rot_grp, u1_grp, vr_grp, sig_grp = [], [], [], [], []
+                    for j in range(len(grp_idx)):
+                        q1_r, o1_r, u1_r, vr_r, sig_r = _svd_align_line_panel(
+                            q1_raw_grp[j], sol1_grp[j][0], nlog_q, r_cap_q, mesh_xy, sh)
+                        q1_rot_grp.append(q1_r)
+                        o1_rot_grp.append(o1_r)
+                        u1_grp.append(u1_r)
+                        vr_grp.append(vr_r)
+                        sig_grp.append(sig_r)
+                    del q1_raw_grp
+                    sig_host = _broadcast_rank0_host(
+                        np.asarray(gather_to_host(jnp.stack(sig_grp, axis=0)), dtype=np.float64))
+                    r_act_grp = [
+                        _line_active_count(sig_host[j], cutoff=cutoff,
+                                           multiplet_tol=multiplet_tol, r_cap=r_cap_q)
+                        for j in range(len(grp_idx))
+                    ]
+                    g2_grp = []
+                    for j, r_act in enumerate(r_act_grp):
+                        src_j = q1_rot_grp[j] if sym_trim_q else u1_grp[j]
+                        _, g2_j = _mask_panel_g2(
+                            src_j, r_act, conj=sym_trim_q, nlog=nlog_q, sh=sh)
+                        g2_grp.append(g2_j)
+                    z2_grp = [zc.conjugate() for zc in z1_grp]
+                    sol2_grp = _solve_probe_group(g2_grp, z2_grp)
+                    del g2_grp
+                    panels_out = []
+                    for j, li in enumerate(grp_idx):
+                        iz, _lz = line_items[li]
+                        zc = z1_grp[j]
+                        r_act = r_act_grp[j]
+                        _o1_raw, res1, it1, x1 = sol1_grp[j]
+                        o2, res2, it2, x2 = sol2_grp[j]
+                        if sym_trim_q:
+                            o1_chk, _ = _mask_panel_g2(
+                                o1_rot_grp[j], r_act, conj=False, nlog=nlog_q, sh=sh)
+                            o_rec = _rademacher_pair_diff_ratio(
+                                o1_chk, o2, mesh_xy, conj_second=True)
+                            del o1_chk
+                            if not np.isfinite(o_rec) or o_rec > max(1e3 * float(gmres_tol), 1e-5):
+                                raise ValueError(
+                                    f"GATE ladder_tangential_reciprocity: TRIM q={iq} z={zc} "
+                                    f"||O1 - conj(O2)||/||O1||={o_rec:.3e}")
+                        m12 = bilinear_confluent_block(
+                            x1, x2, zc.conjugate(), spin_weight=w_x, mesh_xy=mesh_xy)
+                        panel_5 = _assemble_line_panel5(
+                            q1_rot_grp[j], o1_rot_grp[j], o2, m12, nlog_q, r_act, mesh_xy,
+                            symmetrize_trim=sym_trim_q,
+                            u1=(None if sym_trim_q else u1_grp[j]),
+                            sigma=(None if sym_trim_q else sig_grp[j]),
+                            vr=vr_grp[j])
+                        panels_out.append((iz, panel_5, r_act,
+                                           jnp.maximum(res1, res2), jnp.maximum(it1, it2)))
+                tel["times"]["gmres"] += _time.perf_counter() - _tg0
+                del q1_rot_grp, o1_rot_grp, sol1_grp, sol2_grp, u1_grp, vr_grp, sig_grp
+                for iz, panel_5, r_act, r_max_l, it_max_l in panels_out:
+                    on_line_panel(iq, iz, panel_5, r_act, r_max_l, it_max_l, sym_trim_q)
+                del panels_out
+            del evecs_surr
+
+            # Rademacher -z evenness check across line frequencies on route='plain'.
+            if with_slope and not with_reflection and on_line_even is not None:
+                _tr0 = _time.perf_counter()
+                with _timing.section("w_ladder.rademacher_check"):
+                    g_rad = _rademacher_probes(nlog_q, n_pad, py_mesh, n_vec=4)
+                    rhs_rad = build_probe_rhs(g_rad, dq, gen, sh)
+                    z_both = [complex(z) for _iz, z in line_items] + [
+                        -complex(z) for _iz, z in line_items]
+                    tot_rad = len(z_both) * int(g_rad.shape[0])
+                    rad_batch = chunk_w if chunk_w <= tot_rad else min(b_line, tot_rad)
+                    y_both, r_both, it_both = apply_multishift_screening_resolvent_block(
+                        g_rad, z_both, dq, matvec_moments, diag_hq_plain,
+                        gen, snapshot, sh, max_iter=gmres_max_iter, tol=gmres_tol,
+                        rhs=rhs_rad, operands_fn=op_fn, deflation=defl_q_plain,
+                        view=None, batch_size=rad_batch)
+                tel["times"]["rademacher"] += _time.perf_counter() - _tr0
+                n_li = len(line_items)
+                for li, (iz, lz) in enumerate(line_items):
+                    r_max = float(max(
+                        np.max(np.asarray(r_both[li])),
+                        np.max(np.asarray(r_both[n_li + li])),
+                    ))
+                    it_max = int(max(
+                        np.max(np.asarray(it_both[li])),
+                        np.max(np.asarray(it_both[n_li + li])),
+                    ))
+                    if not np.isfinite(r_max) or r_max > gmres_tol or it_max >= gmres_max_iter:
+                        raise ValueError(
+                            f"GATE ladder_tangential_solve: Rademacher -z check iq={iq} z={complex(lz)}: "
+                            f"residual {r_max:.3e} (tol {gmres_tol:.3e}), iters {it_max}/{gmres_max_iter}")
+                    on_line_even(iq, iz, _rademacher_pair_diff_ratio(
+                        y_both[li], y_both[n_li + li], mesh_xy))
+                del rhs_rad, y_both
+            del defl_q_plain
+            if lift:
+                del diag_hq_plain
+
         if with_slope and not with_reflection and on_rademacher is not None:
             rad_items = [(iz, complex(z)) for iz, z in z_walk if complex(z).real != 0.0]
             if rad_items:
@@ -1548,6 +2266,8 @@ def compute_wc_qwedge(
     live_head_dipole=None,
     with_reflection: bool = True,
     gmres_batch_size: Optional[int] = None,
+    line_panel_spec: Optional[dict] = None,
+    skip_z_indices: Optional[tuple[int, ...]] = None,
 ) -> WLadderWedge:
     """Ladder ``W(z) - v`` bodies for every irreducible q and every requested z.
 
@@ -1705,9 +2425,24 @@ def compute_wc_qwedge(
     # columns are NaN inside ``W_tile`` and ``_accumulate_columns`` takes only
     # the first ``n_real``.
     nz, nq = int(z_list_ry.size), int(len(q_list))
+    if line_panel_spec is not None and on_q is None:
+        raise ValueError("compute_wc_qwedge(line_panel_spec=...) requires on_q=")
+    line_p0, line_p1 = (
+        tuple(int(v) for v in line_panel_spec["sample_span"])
+        if line_panel_spec is not None else (0, 0)
+    )
+    line_set = set(range(line_p0, line_p1))
+    skip_set = set(int(i) for i in (skip_z_indices or ()))
+    dense_z_indices = tuple(
+        iz for iz in range(nz) if iz not in line_set and iz not in skip_set
+    )
+    solved_z_indices = tuple(iz for iz in range(nz) if iz not in skip_set)
+    line_panels_by_q: dict[int, dict[int, tuple[jax.Array, int]]] = {}
+    line_sym_trim_by_q: dict[int, bool] = {}
     tiles = [[None] * nq for _ in range(nz)]
     resid = np.zeros((nz, nq, n_pad), dtype=np.float64)
     iters = np.zeros((nz, nq, n_pad), dtype=np.int32)
+    solved_cols_mask = np.zeros((nz, nq, n_pad), dtype=bool)
     slope_names = (("dWc_ds", "Wc_minus_z") if with_reflection else ("dWc_ds",))
     response_tiles = ({name: [[None] * nq for _ in range(nz)]
                        for name in slope_names} if with_slope else {})
@@ -1742,8 +2477,9 @@ def compute_wc_qwedge(
         face = 16*n_pad*n_pad//n_dev
         slope_slots = (2 if with_reflection else 1) * int(with_slope)
         if on_q is not None:
-            bank_fields = (1 + slope_slots) * nz + 4 * int(with_moments) + int(route == "lift")
-            stack_fields = bank_fields + nz
+            n_dense_q = max(1, len(dense_z_indices))
+            bank_fields = (1 + slope_slots) * n_dense_q + 4 * int(with_moments) + int(route == "lift")
+            stack_fields = bank_fields + n_dense_q
         else:
             bank_fields = nq*((1 + slope_slots)*(1 if on_z is not None else nz)
                               + 4*int(with_moments) + int(route == "lift"))
@@ -1757,6 +2493,7 @@ def compute_wc_qwedge(
             tiles[iz][iq], W_tile, c0, n_real, n_pad, mesh_xy)
         resid[iz, iq, c0:c0 + n_real] = np.asarray(gather_to_host(resids))[:n_real]
         iters[iz, iq, c0:c0 + n_real] = np.asarray(gather_to_host(its))[:n_real]
+        solved_cols_mask[iz, iq, c0:c0 + n_real] = True
         progress.update(iz, iq, c0, n_real, iters[iz, iq, c0:c0 + n_real],
                         resid[iz, iq, c0:c0 + n_real], chunk)
         for name, value in (fields or {}).items():
@@ -1766,6 +2503,18 @@ def compute_wc_qwedge(
             elif name in response_tiles:
                 response_tiles[name][iz][iq] = _accumulate_columns(
                     response_tiles[name][iz][iq], value, c0, n_real, n_pad, mesh_xy)
+
+    def _on_line_panel(iq, iz, panel_5, r_active, res_l, it_l, sym_trim_q=False):
+        line_panels_by_q.setdefault(iq, {})[iz] = (panel_5, int(r_active))
+        line_sym_trim_by_q[iq] = bool(sym_trim_q)
+        res_h = np.asarray(gather_to_host(res_l))[:r_active]
+        it_h = np.asarray(gather_to_host(it_l))[:r_active]
+        resid[iz, iq, :r_active] = res_h
+        iters[iz, iq, :r_active] = it_h
+        solved_cols_mask[iz, iq, :r_active] = True
+
+    def _on_line_even(iq, iz, even_ratio):
+        rad_even[iz, iq] = float(even_ratio)
 
     def _on_rademacher(iq, iz, zc, g_rad, y_neg, rad_res, rad_its):
         rad_res_h = np.asarray(gather_to_host(rad_res))
@@ -1799,9 +2548,14 @@ def compute_wc_qwedge(
     tel = {"times": {"precond": 0.0, "deflation": 0.0, "moments": 0.0,
                      "gmres": 0.0, "rademacher": 0.0, "dyson": 0.0},
            "r_keep_by_q": {}}
+    n_solved_z = len(solved_z_indices)
+    z_desc = (
+        f"{len(dense_z_indices)} dense + {len(line_set)} line z"
+        if line_set else f"{n_solved_z} z"
+    )
     stage_title = (
-        f"ladder W_BSE body ({nq} q x {nz} z, N_mu={nlog})" if include_w
-        else f"RPA resolvent W body ({nq} q x {nz} z, N_mu={nlog})"
+        f"ladder W_BSE body ({nq} q x {z_desc}, N_mu={nlog})" if include_w
+        else f"RPA resolvent W body ({nq} q x {z_desc}, N_mu={nlog})"
     )
     bar_steps = nz if on_z is not None else nq
     bar_item = "frequency" if on_z is not None else "q-point"
@@ -1874,8 +2628,9 @@ def compute_wc_qwedge(
         lp.step(note=f"z {iz + 1}/{nz} · iters {float(it_z.mean()):.1f}/{int(it_z.max())} · res {float(res_z.max()):.2e}")
 
     def _step_q_bar(iq):
-        it_q = iters[:, iq, :nlog]
-        res_q = resid[:, iq, :nlog]
+        m_q = solved_cols_mask[:, iq, :]
+        it_q = iters[:, iq, :][m_q] if np.any(m_q) else iters[:, iq, :nlog]
+        res_q = resid[:, iq, :][m_q] if np.any(m_q) else resid[:, iq, :nlog]
         rk = tel["r_keep_by_q"].get(iq)
         dr = int(tel.get("deflation_rank", 0))
         d_txt = f" · defl {rk}/{dr}" if (rk is not None and dr > 0) else ""
@@ -1884,69 +2639,89 @@ def compute_wc_qwedge(
 
     def _on_q_done(iq, q):
         v_q = v_by_q.pop(iq, None) if route == "lift" else None
-        t_rows = [tiles[iz][iq] for iz in range(nz)]
-        for iz in range(nz):
-            tiles[iz][iq] = None
-        t_q = jax.lax.with_sharding_constraint(
-            jnp.stack(t_rows, axis=0).astype(jnp.complex128),
-            NamedSharding(mesh_xy, P(None, "x", "y")))
-        del t_rows
+        d_ids = dense_z_indices
         slope_q = {}
-        if route == "lift":
-            _tdy0 = _time.perf_counter()
-            with _timing.section("w_ladder.dyson_close"):
-                if with_slope:
-                    s_rows = [response_tiles["dWc_ds"][iz][iq] for iz in range(nz)]
-                    for iz in range(nz):
-                        response_tiles["dWc_ds"][iz][iq] = None
-                    s_in = jax.lax.with_sharding_constraint(
-                        jnp.stack(s_rows, axis=0).astype(jnp.complex128),
-                        NamedSharding(mesh_xy, P(None, "x", "y")))
-                    del s_rows
-                    v_mask = np.asarray([_is_z0_bilinear(z_list_ry[iz]) for iz in range(nz)], dtype=bool)
-                    wc_q, ds_q = dyson_close_q(t_q, v_q, slope_q=s_in, v_dT_mask=v_mask)
-                    del s_in
-                    slope_q["dWc_ds"] = ds_q
-                    if "Wc_minus_z" in response_tiles:
-                        wn_rows = [response_tiles["Wc_minus_z"][iz][iq] for iz in range(nz)]
-                        for iz in range(nz):
-                            response_tiles["Wc_minus_z"][iz][iq] = None
-                        wn_in = jax.lax.with_sharding_constraint(
-                            jnp.stack(wn_rows, axis=0).astype(jnp.complex128),
+        if d_ids:
+            t_rows = [tiles[iz][iq] for iz in d_ids]
+            for iz in d_ids:
+                tiles[iz][iq] = None
+            t_q = jax.lax.with_sharding_constraint(
+                jnp.stack(t_rows, axis=0).astype(jnp.complex128),
+                NamedSharding(mesh_xy, P(None, "x", "y")))
+            del t_rows
+            if route == "lift":
+                _tdy0 = _time.perf_counter()
+                with _timing.section("w_ladder.dyson_close"):
+                    if with_slope:
+                        s_rows = [response_tiles["dWc_ds"][iz][iq] for iz in d_ids]
+                        for iz in d_ids:
+                            response_tiles["dWc_ds"][iz][iq] = None
+                        s_in = jax.lax.with_sharding_constraint(
+                            jnp.stack(s_rows, axis=0).astype(jnp.complex128),
                             NamedSharding(mesh_xy, P(None, "x", "y")))
-                        del wn_rows
-                        slope_q["Wc_minus_z"] = dyson_close_q(wn_in, v_q)
-                        del wn_in
-                else:
-                    wc_q = dyson_close_q(t_q, v_q)
-            tel["times"]["dyson"] += _time.perf_counter() - _tdy0
-            del t_q
+                        del s_rows
+                        v_mask = np.asarray([_is_z0_bilinear(z_list_ry[iz]) for iz in d_ids], dtype=bool)
+                        wc_q, ds_q = dyson_close_q(t_q, v_q, slope_q=s_in, v_dT_mask=v_mask)
+                        del s_in
+                        slope_q["dWc_ds"] = ds_q
+                        if "Wc_minus_z" in response_tiles:
+                            wn_rows = [response_tiles["Wc_minus_z"][iz][iq] for iz in d_ids]
+                            for iz in d_ids:
+                                response_tiles["Wc_minus_z"][iz][iq] = None
+                            wn_in = jax.lax.with_sharding_constraint(
+                                jnp.stack(wn_rows, axis=0).astype(jnp.complex128),
+                                NamedSharding(mesh_xy, P(None, "x", "y")))
+                            del wn_rows
+                            slope_q["Wc_minus_z"] = dyson_close_q(wn_in, v_q)
+                            del wn_in
+                    else:
+                        wc_q = dyson_close_q(t_q, v_q)
+                tel["times"]["dyson"] += _time.perf_counter() - _tdy0
+                del t_q
+            else:
+                wc_q = t_q
+                for name in response_tiles:
+                    rows = [response_tiles[name][iz][iq] for iz in d_ids]
+                    for iz in d_ids:
+                        response_tiles[name][iz][iq] = None
+                    slope_q[name] = _stack_rows(rows)
+                    del rows
+            _assert_pad_block_is_zero(wc_q, nlog)
+            if line_panel_spec is not None and with_moments:
+                m1_chk = moment_tiles.get("M1", [None] * nq)[iq]
+                if m1_chk is not None and _transpose_defect_tile(m1_chk, mesh_xy) <= 1e-11:
+                    wc_q = _symmetrize_transpose_stack(wc_q, mesh_xy)
+                    if "dWc_ds" in slope_q:
+                        slope_q["dWc_ds"] = _symmetrize_transpose_stack(slope_q["dWc_ds"], mesh_xy)
         else:
-            wc_q = t_q
-            for name in response_tiles:
-                rows = [response_tiles[name][iz][iq] for iz in range(nz)]
-                for iz in range(nz):
-                    response_tiles[name][iz][iq] = None
-                slope_q[name] = _stack_rows(rows)
-                del rows
+            wc_q = jax.lax.with_sharding_constraint(
+                jnp.zeros((0, n_pad, n_pad), dtype=jnp.complex128),
+                NamedSharding(mesh_xy, P(None, "x", "y")))
+            if with_slope:
+                slope_q["dWc_ds"] = wc_q
         del v_q
-        _assert_pad_block_is_zero(wc_q, nlog)
-        if with_slope or with_moments:
+        if with_slope or with_moments or line_panel_spec is not None:
             fields_q = {}
             for name, arr in slope_q.items():
-                _assert_pad_block_is_zero(arr, nlog)
+                if int(arr.shape[0]) > 0:
+                    _assert_pad_block_is_zero(arr, nlog)
                 fields_q[name] = arr
             del slope_q
+            if line_panel_spec is not None or skip_set:
+                fields_q["dense_z_indices"] = d_ids
+            if line_panel_spec is not None:
+                fields_q["line_panels"] = line_panels_by_q.pop(iq, {})
+                fields_q["line_sym_trim"] = bool(line_sym_trim_by_q.pop(iq, False))
             if with_slope and not with_reflection:
                 evens_q = np.zeros((nz,), dtype=np.float64)
-                imag_idx = [iz for iz in range(nz)
+                imag_pos = [(pos, iz) for pos, iz in enumerate(d_ids)
                             if complex(z_list_ry[iz]) != 0.0 and complex(z_list_ry[iz]).real == 0.0]
-                if imag_idx:
-                    imag_stack = jnp.stack([wc_q[iz] for iz in imag_idx], axis=0)
+                if imag_pos:
+                    imag_stack = jnp.stack([wc_q[pos] for pos, _iz in imag_pos], axis=0)
                     imag_vals = _hermitian_diff_ratio_batch(imag_stack, mesh_xy)
-                    for iz, val in zip(imag_idx, imag_vals):
+                    for (_pos, iz), val in zip(imag_pos, imag_vals):
                         evens_q[iz] = float(val)
-                for iz in range(nz):
+                for iz in solved_z_indices:
                     zc = complex(z_list_ry[iz])
                     if zc != 0.0 and zc.real != 0.0:
                         evens_q[iz] = float(rad_even[iz, iq])
@@ -1975,6 +2750,13 @@ def compute_wc_qwedge(
         with_slope=with_slope, with_moments=with_moments,
         probe_chunk_plan=plan_probes,
         telemetry=tel,
+        dense_z_indices=(dense_z_indices if (line_set or skip_set) else None),
+        line_panel_spec=line_panel_spec,
+        on_line_panel=(_on_line_panel if line_panel_spec is not None else None),
+        dyson_close_fn=(dyson_close_q if (line_panel_spec is not None and route == "lift") else None),
+        on_line_even=(_on_line_even if (line_panel_spec is not None and not with_reflection) else None),
+        get_m1_q=((lambda iq: moment_tiles["M1"][iq])
+                  if (line_panel_spec is not None and with_moments) else None),
     )
     if not with_reflection:
         sweep_kwargs["with_reflection"] = False
@@ -1992,14 +2774,19 @@ def compute_wc_qwedge(
         # Woodbury slope when with_slope=True).
         tiles = [_close_z_row(iz, z_list_ry[iz]) for iz in range(nz)]
 
-    it_log = iters[:, :, :nlog]
-    res_log = resid[:, :, :nlog]
+    it_log = iters[solved_cols_mask] if np.any(solved_cols_mask) else iters[:, :, :nlog]
+    res_log = resid[solved_cols_mask] if np.any(solved_cols_mask) else resid[:, :, :nlog]
     ts = tel["times"]
     rk_vals = list(tel["r_keep_by_q"].values())
     dr = int(tel.get("deflation_rank", 0))
+    line_note = (
+        f", line_probe=r<={int(line_panel_spec['cap'])} (TRIM conj_q / non-TRIM O1, bilinear slope)"
+        if line_panel_spec is not None else ""
+    )
+    held_note = f", skipped={len(skip_set)} held" if skip_set else ""
     details_body = [
         ("solver", f"route={route}, chunk={chunk}/{n_pad}, GMRES batch B={tel.get('batch_size', 1)}, "
-                   f"W_R={tel.get('w_r_dtype', 'n/a')}"),
+                   f"W_R={tel.get('w_r_dtype', 'n/a')}{line_note}{held_note}"),
         ("GMRES", f"tol {float(gmres_tol):.0e}, iters mean {float(it_log.mean()) if it_log.size else 0.0:.1f} "
                   f"max {int(it_log.max()) if it_log.size else 0}/{int(gmres_max_iter)}, "
                   f"max rel res {float(res_log.max()) if res_log.size else 0.0:.2e}"),

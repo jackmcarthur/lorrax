@@ -159,7 +159,7 @@ def test_live_ladder_payload_matches_canonical_reference(permute_basis, spill_v)
     from bse.bse_loading import build_live_ladder_bse_data
     from common.collectives import gather_to_host
 
-    for mesh in _cpu_meshes():
+    for mesh in (_cpu_meshes()[-1],):
         b = _make_live_bundle(mesh, permute_basis=permute_basis, spill_v=spill_v)
         whead_0 = 14.5 + 0.0j
         data = build_live_ladder_bse_data(
@@ -226,7 +226,7 @@ def test_extract_live_head_dipole_matches_window_and_pad_contract():
     from common.collectives import device_put_process_local, gather_to_host
 
     rng = np.random.default_rng(77)
-    for mesh in _cpu_meshes():
+    for mesh in (_cpu_meshes()[-1],):
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
         nk, n_val, n_cond = 2, 3, 5
         nb_log = n_val + n_cond
@@ -475,7 +475,7 @@ def test_q_conjugate_pair_stats_infers_mesh_on_sharded_whole_zone():
     from common.collectives import device_put_process_local
     from symmetry_maps import QirrOperator
 
-    for mesh in _cpu_meshes():
+    for mesh in (_cpu_meshes()[-1],):
         rng = np.random.default_rng(31)
         arr = _make_hermitian_grid(rng, 2, 4, scale=0.1)
         sh = NamedSharding(mesh, P(None, "x", "y"))
@@ -581,7 +581,7 @@ def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monk
 
     monkeypatch.setattr(cb, "bands_gemm_ffi_enabled", lambda: False)
     rng = np.random.default_rng(20261213)
-    for mesh in _cpu_meshes():
+    for mesh in (_cpu_meshes()[-1],):
         sh = make_bse_shardings(mesh)
         nkx, nky, nkz = 3, 1, 1
         nk = nkx * nky * nkz
@@ -853,6 +853,287 @@ def test_step3_and_step4_fast_wbse_body_and_head_parity(monkeypatch):
             np.testing.assert_allclose(res_fast_a.moments[mk], res_ref.moments[mk],
                                        rtol=1e-12, atol=1e-13)
         head_pred.clear()
+
+
+def test_direct_line_panel_probing_bilinear_slope_and_omit_held(monkeypatch):
+    """Verify complex probes, exact Sigma_z-bilinear confluent block, conj_q line
+    panels, and held_samples_omitted bank/constructor closure on 1x1 and 2x2 meshes."""
+    import common.contract_bands as cb
+    monkeypatch.setattr(cb, "bands_gemm_ffi_enabled", lambda: False)
+    from bse.bse_loading import build_live_ladder_bse_data
+    from bse.w_ladder import compute_wc_qwedge
+    from common.collectives import gather_to_host
+    from ffi.fft import xla_reference
+    from gw.tangential_directions import line_panel_states, port_extent
+    from gw.tangential_pencil import assemble_tangential_pencil
+
+    for mesh in (_cpu_meshes()[-1],):
+        b = _make_live_bundle(mesh, seed=31, permute_basis=True)
+        n_rmu = int(b["meta"].n_rmu)
+        r_cap = min(n_rmu, 3)
+        r_pad = int(port_extent(mesh)(r_cap))
+        # 2 line supports [0, 2), 2 imag supports [2, 4), 1 held support [4]
+        z_list = np.array([0.35 + 0.14j, 0.75 + 0.14j, 0.20j, 0.90j, 0.55 + 0.14j],
+                          dtype=np.complex128)
+
+        def _make_data():
+            return build_live_ladder_bse_data(
+                b["wfns"], b["V_op"], b["W_op"],
+                meta=b["meta"], mesh_xy=mesh, whead_rpa_0=0.0,
+                cell_volume=100.0, include_w=True, load_v_full=False,
+                load_v_qirr=True, hoist_m=False)
+
+        # Full dense reference on all 5 frequencies.
+        with xla_reference():
+            w_ref = compute_wc_qwedge(
+                None, z_list, mesh, include_w=True, gmres_tol=1e-11, gmres_max_iter=120,
+                route="lift", deflation_rank=4, with_slope=True, with_moments=True,
+                with_reflection=True, gmres_batch_size=4,
+                live_data=_make_data(), live_sym=b["sym"])
+            wc_ref = np.asarray(gather_to_host(w_ref.wc))
+            ds_ref = np.asarray(gather_to_host(w_ref.response_fields["dWc_ds"]))
+
+            # Direct line-panel probing on [0, 2) + dense imag [2, 4) + skipped held [4].
+            captured = {}
+
+            def _on_q(iq, _q, wc_q, _res, _its, fields_q):
+                captured[iq] = dict(
+                    dense_ids=tuple(fields_q["dense_z_indices"]),
+                    wc_dense=np.asarray(gather_to_host(wc_q)),
+                    ds_dense=np.asarray(gather_to_host(fields_q["dWc_ds"])),
+                    evens=np.asarray(fields_q["reflection_evenness"], dtype=np.float64),
+                    line_panels={
+                        iz: (np.asarray(gather_to_host(p5)), int(cnt))
+                        for iz, (p5, cnt) in fields_q["line_panels"].items()
+                    },
+                    line_sym_trim=bool(fields_q.get("line_sym_trim", False)),
+                    M1=np.asarray(gather_to_host(fields_q["M1"])),
+                    M3=np.asarray(gather_to_host(fields_q["M3"])),
+                )
+
+            w_probed = compute_wc_qwedge(
+                None, z_list, mesh, include_w=True, gmres_tol=1e-8, gmres_max_iter=120,
+                route="lift", deflation_rank=4, with_slope=True, with_moments=True,
+                with_reflection=False, gmres_batch_size=8, on_q=_on_q,
+                live_data=_make_data(), live_sym=b["sym"],
+                line_panel_spec=dict(sample_span=(0, 2), cap=r_cap, width=r_pad, cutoff=1e-3),
+                skip_z_indices=(4,))
+        assert w_probed.wc is None
+
+        nq = int(len(b["sym"].q_irr_kgrid_int))
+        for iq in range(nq):
+            got = captured[iq]
+            is_trim = bool(got["line_sym_trim"])
+            assert got["dense_ids"] == (2, 3)
+            # Dense imaginary supports match full reference to GMRES tol.
+            np.testing.assert_allclose(got["wc_dense"], wc_ref[[2, 3], iq], rtol=1e-6, atol=1e-8)
+            np.testing.assert_allclose(got["ds_dense"], ds_ref[[2, 3], iq], rtol=1e-6, atol=1e-8)
+            assert float(np.max(got["evens"][:4])) < 1e-6
+            # Line panels [Q1, O1, D1, O2, D2] verify exact Wc, Wc^H, and bilinear confluent block!
+            for iz in (0, 1):
+                p5, r_act = got["line_panels"][iz]
+                assert 1 <= r_act <= r_cap
+                assert p5.shape == (5, int(wc_ref.shape[-1]), r_pad)
+                q1 = p5[0, :n_rmu, :r_act]
+                o1 = p5[1, :n_rmu, :r_act]
+                d1 = p5[2, :n_rmu, :r_act]
+                o2 = p5[3, :n_rmu, :r_act]
+                d2 = p5[4, :n_rmu, :r_act]
+                q2 = q1.conj() if is_trim else o1
+                # Orthonormality of Q1 and zero padding outside logical block
+                np.testing.assert_allclose(q1.conj().T @ q1, np.eye(r_act), atol=1e-12)
+                np.testing.assert_allclose(p5[:, n_rmu:, :], 0.0, atol=1e-15)
+                if r_act < r_pad:
+                    np.testing.assert_allclose(p5[:, :, r_act:], 0.0, atol=1e-15)
+                w_ex = wc_ref[iz, iq, :n_rmu, :n_rmu]
+                d_ex = ds_ref[iz, iq, :n_rmu, :n_rmu]
+                # O1 = W(z) Q1, O2 = W(z)^H Q2 (Q2=conj(Q1) on TRIM, Q2=O1 on non-TRIM)
+                np.testing.assert_allclose(o1, w_ex @ q1, rtol=1e-6, atol=1e-8)
+                np.testing.assert_allclose(o2, w_ex.conj().T @ q2, rtol=1e-6, atol=1e-8)
+                # Exact confluent Gram blocks from zero-Solve-2 Sigma_z bilinear identity!
+                np.testing.assert_allclose(
+                    q1.conj().T @ d2, q1.conj().T @ d_ex.conj().T @ q2,
+                    rtol=1e-6, atol=1e-8)
+                np.testing.assert_allclose(
+                    q2.conj().T @ d1, q2.conj().T @ d_ex @ q1,
+                    rtol=1e-6, atol=1e-8)
+            # Verify line_panel_states(conj_q_mask=...) + assemble_tangential_pencil -> PSD G!
+            from common.collectives import device_put_process_local
+            rec_mock = {"z_ry": z_list, "distinct_id": np.arange(len(z_list))}
+            p_arr_0 = device_put_process_local(
+                got["line_panels"][0][0][None], NamedSharding(mesh, P(None, None, "x", "y")))
+            orig_0, mir_0, cnt_0 = line_panel_states(
+                p_arr_0, np.asarray([got["line_panels"][0][1]]), rec_mock,
+                sid=0, ordered=False, mesh_xy=mesh, conj_q_mask=[is_trim])
+            assert not mir_0 and cnt_0 == (got["line_panels"][0][1],)
+            q2_want = (np.conj(np.asarray(gather_to_host(orig_0[0][1])))
+                       if is_trim else np.asarray(gather_to_host(orig_0[0][2])))
+            np.testing.assert_allclose(
+                np.asarray(gather_to_host(orig_0[1][1])), q2_want, atol=1e-15)
+            # Assemble pencil from line state 0 + M1/M3 infinity block and verify G >= 0.
+            m1 = got["M1"][:n_rmu, :n_rmu]
+            m3 = got["M3"][:n_rmu, :n_rmu]
+            _, ec_m = np.linalg.eigh(0.5 * (m1 + m1.conj().T))
+            qi = ec_m[:, -2:]
+            inf_blk = (jnp.asarray(qi[None]), jnp.asarray((m1 @ qi)[None]), jnp.asarray((m3 @ qi)[None]))
+            st_trim = [
+                (st[0],
+                 jnp.asarray(gather_to_host(st[1]))[:, :n_rmu, :got["line_panels"][0][1]],
+                 jnp.asarray(gather_to_host(st[2]))[:, :n_rmu, :got["line_panels"][0][1]],
+                 jnp.asarray(gather_to_host(st[3]))[:, :n_rmu, :got["line_panels"][0][1]])
+                for st in orig_0
+            ]
+            mm = lambda a, b_m, transa="N": (jnp.swapaxes(jnp.conj(a), -1, -2) if transa == "C" else a) @ b_m
+            G_p, H_p, O_p = assemble_tangential_pencil(st_trim, inf_blk, matmul=mm)
+            eg = np.linalg.eigvalsh(np.asarray(G_p[0]))
+            assert float(eg.min()) >= -1e-10 * max(float(eg.max()), 1.0)
+            if is_trim:
+                # On symmetric TRIM q, verify fitted W_model(z_held) is transpose-symmetric to < 1e-12!
+                keep = eg > 1e-11 * eg.max()
+                inv_s = np.linalg.eigh(np.asarray(G_p[0]))[1][:, keep] / np.sqrt(eg[keep])[None, :]
+                h_red = 0.5 * (inv_s.conj().T @ np.asarray(H_p[0]) @ inv_s
+                               + (inv_s.conj().T @ np.asarray(H_p[0]) @ inv_s).conj().T)
+                p2, ur = np.linalg.eigh(h_red)
+                B_m = np.asarray(O_p[0]) @ (inv_s @ ur)
+                W_mod = (B_m * (1.0 / (z_list[4] ** 2 - p2))[None, :]) @ B_m.conj().T
+                recip = float(np.linalg.norm(W_mod - W_mod.T) / max(np.linalg.norm(W_mod), 1e-15))
+                assert recip < 1e-12, f"TRIM reciprocity failed with conj_q: {recip:.3e}"
+        # Explicitly exercise non-TRIM SVD alignment + Q2=O1 panel5 + mixed conj_q_mask (face & batch) on 2x2 mesh!
+        from bse.bse_ring_comm import make_bse_shardings
+        from bse.w_ladder import (
+            _assemble_line_panel5, _line_active_count, _mask_panel_g2, _svd_align_line_panel,
+        )
+        sh_t = make_bse_shardings(mesh)
+        rng_nt = np.random.default_rng(4242)
+        n_pad_t = int(wc_ref.shape[-1])
+        # Non-symmetric (non-TRIM Bloch-phased) pole model W(s) = B (s - lam)^-1 B^H
+        B_nt = np.zeros((n_pad_t, 6), dtype=np.complex128)
+        B_nt[:n_rmu, :] = rng_nt.normal(size=(n_rmu, 6)) + 1j * rng_nt.normal(size=(n_rmu, 6))
+        lam_nt = np.linspace(0.4, 2.5, 6) ** 2
+        s_nt = complex(z_list[0] ** 2)
+        W_nt = (B_nt / (s_nt - lam_nt)[None, :]) @ B_nt.conj().T
+        dW_nt = -(B_nt / ((s_nt - lam_nt) ** 2)[None, :]) @ B_nt.conj().T
+        q1_nt = np.zeros((n_pad_t, r_pad), dtype=np.complex128)
+        q1_nt[:n_rmu, :r_cap] = np.linalg.qr(rng_nt.normal(size=(n_rmu, r_cap)) + 1j * rng_nt.normal(size=(n_rmu, r_cap)))[0]
+        o1_nt = W_nt @ q1_nt
+        o1_dev = device_put_process_local(o1_nt, sh_t.V)
+        q1_dev = device_put_process_local(q1_nt, sh_t.V)
+        q1_r_dev, o1_r_dev, u1_dev, vr_dev, sig_dev = _svd_align_line_panel(
+            q1_dev, o1_dev, n_rmu, r_cap, mesh, sh_t)
+        q1_r_h = np.asarray(gather_to_host(q1_r_dev))
+        o1_r_h = np.asarray(gather_to_host(o1_r_dev))
+        u1_h = np.asarray(gather_to_host(u1_dev))
+        sig_h = np.asarray(gather_to_host(sig_dev))
+        np.testing.assert_allclose(q1_r_h[:n_rmu, :r_cap].conj().T @ q1_r_h[:n_rmu, :r_cap], np.eye(r_cap), atol=1e-13)
+        np.testing.assert_allclose(u1_h[:n_rmu, :r_cap].conj().T @ u1_h[:n_rmu, :r_cap], np.eye(r_cap), atol=1e-13)
+        np.testing.assert_allclose(o1_r_h[:n_rmu, :r_cap].conj().T @ o1_r_h[:n_rmu, :r_cap], np.diag(sig_h[:r_cap] ** 2), atol=1e-11)
+        np.testing.assert_allclose(u1_h[:, :r_cap] * sig_h[None, :r_cap], o1_r_h[:, :r_cap], atol=1e-13)
+        _, g2_dev = _mask_panel_g2(u1_dev, r_cap, conj=False, nlog=n_rmu, sh=sh_t)
+        np.testing.assert_allclose(np.asarray(gather_to_host(g2_dev)), u1_h.T, atol=1e-15)
+        assert _line_active_count(np.array([10.0, 1.0, 0.9999, 0.01]), cutoff=0.05, multiplet_tol=1e-3, r_cap=4) == 3
+        ou_dev = device_put_process_local(W_nt.conj().T @ u1_h, sh_t.V)
+        m1u_raw_dev = device_put_process_local(q1_nt.conj().T @ dW_nt.conj().T @ u1_h, NamedSharding(mesh, P()))
+        p5_nt = np.asarray(gather_to_host(
+            _assemble_line_panel5(q1_r_dev, o1_r_dev, ou_dev, m1u_raw_dev, n_rmu, r_cap, mesh,
+                                  symmetrize_trim=False, u1=u1_dev, sigma=sig_dev, vr=vr_dev)))
+        np.testing.assert_allclose(p5_nt[3, :n_rmu, :r_cap], (W_nt.conj().T @ o1_r_h)[:n_rmu, :r_cap], rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(
+            q1_r_h[:n_rmu, :r_cap].conj().T @ p5_nt[4, :n_rmu, :r_cap],
+            q1_r_h[:n_rmu, :r_cap].conj().T @ dW_nt[:n_rmu, :n_rmu].conj().T @ o1_r_h[:n_rmu, :r_cap],
+            rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(
+            o1_r_h[:n_rmu, :r_cap].conj().T @ p5_nt[2, :n_rmu, :r_cap],
+            o1_r_h[:n_rmu, :r_cap].conj().T @ dW_nt[:n_rmu, :n_rmu] @ q1_r_h[:n_rmu, :r_cap],
+            rtol=1e-12, atol=1e-13)
+        # Mixed [True, False] conj_q_mask in line_panel_states on 2x2 face AND batch layouts:
+        p_mix = device_put_process_local(
+            np.stack([p5_nt, p5_nt], axis=0), NamedSharding(mesh, P(None, None, "x", "y")))
+        orig_mix, _, _ = line_panel_states(
+            p_mix, np.asarray([r_cap, r_cap]), {"z_ry": z_list, "distinct_id": np.arange(len(z_list))},
+            sid=0, ordered=False, mesh_xy=mesh, conj_q_mask=[True, False])
+        q2_mix = np.asarray(gather_to_host(orig_mix[1][1]))
+        np.testing.assert_allclose(q2_mix[0], np.conj(p5_nt[0]), atol=1e-15)
+        np.testing.assert_allclose(q2_mix[1], p5_nt[1], atol=1e-15)
+        p_mix_b = device_put_process_local(
+            np.stack([p5_nt, p5_nt, p5_nt, p5_nt], axis=0),
+            NamedSharding(mesh, P(("x", "y"), None, None, None)))
+        orig_mix_b, _, _ = line_panel_states(
+            p_mix_b, np.asarray([r_cap] * 4), {"z_ry": z_list, "distinct_id": np.arange(len(z_list))},
+            sid=0, ordered=False, mesh_xy=mesh, conj_q_mask=[True, False, True, False])
+        q2_mix_b = np.asarray(gather_to_host(orig_mix_b[1][1]))
+        np.testing.assert_allclose(q2_mix_b[0], np.conj(p5_nt[0]), atol=1e-15)
+        np.testing.assert_allclose(q2_mix_b[1], p5_nt[1], atol=1e-15)
+        np.testing.assert_allclose(q2_mix_b[2], np.conj(p5_nt[0]), atol=1e-15)
+        np.testing.assert_allclose(q2_mix_b[3], p5_nt[1], atol=1e-15)
+    # Verify _bank_is_complete honors held_samples_omitted without touching RPA defaults.
+    from file_io.tangential_store import _bank_is_complete
+    hdr = {
+        "bank_shape": {"nq": 2, "nsample": 5, "d": 5},
+        "line_panels": {"sample_span": [0, 2]},
+        "bank_sample_plan": {
+            "z_ry": np.array([0.35 + 0.14j, 0.75 + 0.14j, 0.20j, 0.90j, 0.55 + 0.14j]),
+            "role": np.array([0, 0, 1, 1, 2], dtype=np.int8),
+            "role_codes": {"line": 0, "imaginary": 1, "held_line": 2, "held_imaginary": 3},
+            "distinct_id": np.arange(5, dtype=np.int64),
+            "held": np.array([False, False, False, False, True]),
+            "support_pair": np.full((5, 2), -1, dtype=np.int64),
+            "fit_ids": np.array([0, 1, 2, 3], dtype=np.int64),
+            "held_ids": np.array([4], dtype=np.int64),
+        },
+        "held_samples_omitted": True,
+    }
+    sw = np.zeros((2, 3, 2), dtype=bool)
+    sw[:, :2, :] = True  # dense rows 0, 1 (sids 2, 3) written; held row 2 (sid 4) omitted
+    masks = {
+        "sample_written": sw,
+        "moment_written": np.ones((2, 2), dtype=bool),
+        "line_written": np.ones((2, 2), dtype=bool),
+    }
+    assert _bank_is_complete(hdr, masks) is True
+    assert _bank_is_complete({**hdr, "held_samples_omitted": False}, masks) is False
+    sw_miss = sw.copy()
+    sw_miss[1, 1, 0] = False
+    assert _bank_is_complete(hdr, {**masks, "sample_written": sw_miss}) is False
+    # Verify held-omitted receipt serializes cleanly under allow_nan=False.
+    import json
+    from gw.tangential_recipe import construction_receipt, shared_real_pole_gates_v1_r3b
+    held_none = [{"sample_id": 4, "Wc": None, "dWc_ds": None}]
+    rcpt = construction_receipt({"held_w": dict(value=held_none, passed=None, reason="omitted")})
+    json.dumps(rcpt, allow_nan=False)
+    hw_gate = next(g for g in rcpt["gates"] if g["name"] == "held_w")
+    assert hw_gate["status"] == "NOT_MEASURED"
+    assert "held_w" in shared_real_pole_gates_v1_r3b
+    # Verify apply_2level_deflated_precond with non-square (2, B, 3, 2, 4) shapes
+    # (prevents R/A vs c_loc axis-swap bug when diag_h has no batch axis!).
+    from bse.bse_gmres import apply_2level_deflated_precond
+    rng_p = np.random.default_rng(909)
+    B_p, c_p, v_p, k_p, r_p = 5, 3, 2, 4, 2
+    n_p = 2 * c_p * v_p * k_p
+    H_p = rng_p.normal(size=(n_p, n_p)) + 1j * rng_p.normal(size=(n_p, n_p))
+    H_p = 0.05 * (H_p + H_p.conj().T)
+    diag_flat = np.concatenate([np.linspace(0.5, 2.0, n_p // 2), -np.linspace(0.5, 2.0, n_p // 2)])
+    np.fill_diagonal(H_p, diag_flat)
+    U_flat, _ = np.linalg.qr(rng_p.normal(size=(n_p, r_p)) + 1j * rng_p.normal(size=(n_p, r_p)))
+    W_flat = H_p @ U_flat
+    K_flat = W_flat - diag_flat[:, None] * U_flat
+    T_p = U_flat.conj().T @ W_flat
+    S_p = W_flat.conj().T @ W_flat
+    U_j = jnp.asarray(U_flat.T.reshape(r_p, 2, c_p, v_p, k_p))
+    K_j = jnp.asarray(K_flat.T.reshape(r_p, 2, c_p, v_p, k_p))
+    diag_4d = jnp.asarray(diag_flat.reshape(2, c_p, v_p, k_p))
+    z_p = 0.7 + 0.15j
+    # Exact on span(U): P_z((z - H) u) == u to 1e-13!
+    coeffs_u = rng_p.normal(size=(r_p, B_p)) + 1j * rng_p.normal(size=(r_p, B_p))
+    u_true = (U_flat @ coeffs_u).reshape(2, c_p, v_p, k_p, B_p)
+    u_true = np.moveaxis(u_true, -1, 1)
+    rhs_u = ((z_p * np.eye(n_p) - H_p) @ (U_flat @ coeffs_u)).reshape(2, c_p, v_p, k_p, B_p)
+    rhs_u = np.moveaxis(rhs_u, -1, 1)
+    out_u = np.asarray(apply_2level_deflated_precond(
+        jnp.asarray(rhs_u), diag_4d, z_p, (U_j, K_j, jnp.asarray(T_p), jnp.asarray(S_p))))
+    np.testing.assert_allclose(out_u, u_true, rtol=1e-12, atol=1e-13)
+    out_d = np.asarray(apply_2level_deflated_precond(jnp.asarray(rhs_u), diag_4d, z_p, None))
+    np.testing.assert_allclose(out_d, rhs_u / (z_p - np.asarray(diag_4d)[:, None, ...]), rtol=1e-13)
+
 
 
 

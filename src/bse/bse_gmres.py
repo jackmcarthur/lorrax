@@ -776,6 +776,78 @@ def harvest_z_independent_deflation(matvec, diag_h, operands, seed, *,
     return (U_q, K_q, T_q, S_q), ritz
 
 
+_PRECOND_2LEVEL_CACHE: dict = {}
+
+
+def apply_2level_deflated_precond(
+    rhs: jax.Array,
+    diag_h: jax.Array,
+    z: complex,
+    deflation,
+) -> jax.Array:
+    """Apply the zero-GMRES two-level deflated preconditioner ``P_z(rhs)``.
+
+    Uses the exact identity from :func:`_gmres_solve_core`::
+
+        C_z = (z - diag_h) U_q - K_q = (z - H) U_q
+        G_z = |z|^2 I - conj(z) T_q - z T_q^H + S_q
+        P_z v = (z - diag_h)^{-1} (v + K_q G_z^{-1} C_z^H v)
+
+    Exact on ``span(U_q)`` (captured low-energy bound excitons) and exact
+    diagonal resolvent on the orthogonal interband continuum, at zero
+    BSE matvec cost.  ``rhs`` has shape ``(2, B, *rest)`` on ``sh.X_full``.
+    """
+    has_defl4 = deflation is not None and len(deflation) == 4
+    key = (rhs.ndim, diag_h.ndim, str(rhs.dtype), has_defl4)
+    fn = _PRECOND_2LEVEL_CACHE.get(key)
+    if fn is None:
+        dims = "cdefghij"[:rhs.ndim - 1]
+
+        if has_defl4:
+            @jax.jit
+            def _apply_defl4(b, diag_, z_s, U_q, K_q, T_q, S_q):
+                real_dtype = jnp.finfo(b.dtype).dtype
+                one_r = jnp.asarray(1.0, dtype=real_dtype)
+                diag0 = jnp.squeeze(diag_, axis=1) if diag_.ndim == b.ndim else diag_
+                dz0 = z_s - diag0
+                dz0_safe = jnp.where(jnp.abs(dz0) < 1e-14,
+                                     jnp.asarray(1e-14, dtype=dz0.dtype), dz0)
+                m_inv0 = (1.0 / dz0_safe).astype(b.dtype)
+                r = int(T_q.shape[0])
+                eye_r = jnp.eye(r, dtype=b.dtype)
+                Gz = (jnp.abs(z_s) ** 2 * eye_r
+                      - jnp.conj(z_s) * T_q - z_s * jnp.conj(T_q.T) + S_q)
+                Gz = 0.5 * (Gz + jnp.conj(Gz.T))
+                scale = jnp.maximum(jnp.max(jnp.abs(jnp.diag(Gz))), one_r)
+                Gz = Gz + (jnp.asarray(1e-14, dtype=real_dtype) * scale) * eye_r
+                G_inv = jnp.linalg.solve(Gz, eye_r)
+                C_z_conj = jnp.conj(dz0[None, ...] * U_q - K_q)
+                b_b0 = jnp.moveaxis(b, 1, 0)
+                rhs_proj = jnp.einsum(f"r{dims},b{dims}->rb", C_z_conj, b_b0)
+                alpha = G_inv @ rhs_proj
+                k_alpha = jnp.einsum(f"rb,r{dims}->b{dims}", alpha, K_q).astype(b.dtype)
+                out_b0 = m_inv0[None, ...] * (b_b0 + k_alpha)
+                return jnp.moveaxis(out_b0, 0, 1)
+
+            fn = _apply_defl4
+        else:
+            @jax.jit
+            def _apply_diag(b, diag_, z_s):
+                diag_b = jnp.expand_dims(diag_, axis=1) if diag_.ndim == b.ndim - 1 else diag_
+                dz = z_s - diag_b
+                dz_safe = jnp.where(jnp.abs(dz) < 1e-14,
+                                    jnp.asarray(1e-14, dtype=dz.dtype), dz)
+                return (1.0 / dz_safe).astype(b.dtype) * b
+
+            fn = _apply_diag
+        _PRECOND_2LEVEL_CACHE[key] = fn
+    z_dev = _put_replicated(np.asarray(complex(z), dtype=np.complex128), rhs)
+    if has_defl4:
+        U_q, K_q, T_q, S_q = deflation
+        return fn(rhs, diag_h, z_dev, U_q, K_q, T_q, S_q)
+    return fn(rhs, diag_h, z_dev)
+
+
 @jax.jit
 def _col_inner_axis1(a, b):
     axes = (0,) + tuple(range(2, a.ndim))

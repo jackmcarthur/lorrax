@@ -185,11 +185,9 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         from bse.w_ladder import compute_wc_qwedge
         from file_io.tangential_store import (_conversion_bytes, tangential_bank_writer,
                                                validate_tangential_bank)
-        from .gw_config import linalg_resolution
         from .response_bank import (_bank_context, _receipt, _finish_receipt,
                                     _reserve, bank_points)
-        from .tangential_directions import charge_line_selection
-        from .tangential_execution import line_selection_execution, line_selection_room
+        from .tangential_directions import port_extent
         prepare()
         header, qids, census = _bank_context(wfns, meta, sym, bank_io, mesh_xy)
         if bool(header.get("ordered")) or not bool(sym.trs_allowed):
@@ -204,38 +202,33 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
         ledger, basis = meta.tangential_capacity, meta.mu_basis
         ambient = ledger.live_stages
         p0, p1 = map(int, header["line_panels"]["sample_span"])
-        n, nq = int(basis.n_packed), len(qids)
+        n = int(basis.n_packed)
         face_bytes = 16*n*n//int(mesh_xy.size)
-        selection = None
+        recipe = meta.tangential_recipe
+        held_ids = tuple(int(i) for i in recipe["held_ids"])
+        line_panel_spec = None
         if p1 > p0:
-            backend = linalg_resolution({"linalg": config.backend.linalg}).eigh_backend
-            # Under q_outer streaming, line selection runs after the q sweep
-            # completes with only [value, slope] restored for one sample at a time.
-            line_carry = 2*nq*face_bytes
-            execution, resident, workspace = line_selection_execution(
-                [n], mesh=mesh_xy, ledger=ledger, nq=nq,
-                carry=line_carry, eigh_backend=backend)
-            room = line_selection_room(ledger, resident, carry=line_carry) if execution == "face" else None
-            selection = charge_line_selection(meta, mesh_xy=mesh_xy, ordered=False,
-                execution=execution, nq=nq, eigh_backend=backend, room=room)
-            sample_receipt["line_selection"] = dict(execution=execution,
-                samples=[p0, p1], resident_bytes_per_rank=resident,
-                workspace_bytes_per_rank=workspace)
+            r_cap = max(1, min(int(meta.n_rmu), int(recipe["line_direction_cap"])))
+            r_pad = int(port_extent(mesh_xy)(r_cap))
+            line_panel_spec = dict(
+                sample_span=(p0, p1),
+                cap=r_cap,
+                width=r_pad,
+                cutoff=float(recipe["direction_cutoff"]),
+                multiplet_tol=float(recipe["multiplet_relative_tolerance"]),
+            )
+            sample_receipt["line_selection"] = dict(
+                execution="direct_probe",
+                conjugate_direction="trim_conj_q_else_output",
+                samples=[p0, p1],
+                cap=r_cap,
+                width=r_pad,
+                held_omitted=True,
+            )
 
-        from common.collectives import (
-            allocate_q_host_spill, restore_q_host_spill, write_q_host_slice,
-        )
         nz = int(len(points))
         sh_qface = NamedSharding(mesh_xy, P(None, "x", "y"))
         sh_qsface = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-        line_spills_w = {
-            iz: allocate_q_host_spill((nq, n, n), jnp.complex128, sh_qface)
-            for iz in range(p0, p1)
-        }
-        line_spills_s = {
-            iz: allocate_q_host_spill((nq, n, n), jnp.complex128, sh_qface)
-            for iz in range(p0, p1)
-        }
         max_even_by_z = np.zeros((nz,), dtype=np.float64)
         max_res_by_z = np.zeros((nz,), dtype=np.float64)
         max_it_by_z = np.zeros((nz,), dtype=np.int64)
@@ -289,18 +282,29 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
             ensure_W_R(bse_data, True, mesh_xy, consume_W_q=True)
 
         # ONE collective tangential_bank_writer transaction covers all nq dense
-        # writes, moments, and post-sweep line-panel commits (eliminating nq
-        # repeated Lustre/DVS MPI-IO open/close & metadata flush cycles).
-        with tangential_bank_writer(bank_io["path"], meta=meta,
-                expected_identity=bank_io["identity"], mesh_xy=mesh_xy) as (_, _cur, write):
+        # writes, moments, and direct per-q line-panel commits (zero host spill).
+        with tangential_bank_writer(
+            bank_io["path"], meta=meta, expected_identity=bank_io["identity"],
+            mesh_xy=mesh_xy, omit_held=bool(held_ids),
+            line_conjugate_direction=("output" if p1 > p0 else None),
+        ) as (_, _cur, write):
+            if p1 > p0:
+                _cur["line_panels"]["conj_q_mask"] = [False] * int(len(qids))
             def accept_q(iq, _q, wc_q, residuals_q, iterations_q, fields_q):
-                for iz in range(nz):
+                if p1 > p0:
+                    _cur["line_panels"]["conj_q_mask"][int(iq)] = bool(
+                        fields_q.get("line_sym_trim", False)
+                    )
+                dense_ids = tuple(int(i) for i in fields_q.get("dense_z_indices", range(nz)))
+                line_panels_q = fields_q.get("line_panels") or {}
+                solved_ids = sorted(set(dense_ids) | set(line_panels_q))
+                for iz in solved_ids:
                     _gate_solve(residuals_q[iz], iterations_q[iz],
                                 accuracy=state["solver"], where=f"Wc/slope q={iq} z={points[iz]}")
                     max_res_by_z[iz] = max(max_res_by_z[iz], float(np.max(residuals_q[iz])))
                     max_it_by_z[iz] = max(max_it_by_z[iz], int(np.max(iterations_q[iz])))
                 evens_q = np.asarray(fields_q["reflection_evenness"], dtype=np.float64)
-                for iz in range(nz):
+                for iz in solved_ids:
                     even_iz = float(evens_q[iz])
                     if not np.isfinite(even_iz) or even_iz > 2e-6:
                         raise ValueError(
@@ -309,15 +313,16 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                             "the even-s pole model cannot represent this response")
                     max_even_by_z[iz] = max(max_even_by_z[iz], even_iz)
 
-                # Reserve packing temporary for this q's (Wc, dWc_ds) and moments.
+                # Reserve packing temporary for this q's dense (Wc, dWc_ds) and moments.
                 m_raw = {
                     name: jax.lax.with_sharding_constraint(fields_q[name][None], sh_qface)
                     for name in ("M0", "M1", "M2", "M3")
                 }
                 ds_q = fields_q["dWc_ds"]
-                all_ops = (wc_q, ds_q, *m_raw.values())
+                n_dense = int(len(dense_ids))
+                all_ops = ((wc_q, ds_q) if n_dense > 0 else ()) + tuple(m_raw.values())
                 canonical_bytes = sum(int(a.size * a.dtype.itemsize) // int(mesh_xy.size) for a in all_ops)
-                packed_bytes = (2 * nz + 4) * face_bytes if not basis.is_identity else 0
+                packed_bytes = (2 * n_dense + 4) * face_bytes if not basis.is_identity else 0
                 packing_temporary = max(
                     _conversion_bytes(basis, a.shape, a.sharding.spec, unpack=False, operator=True)[2]
                     for a in all_ops
@@ -342,31 +347,46 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 worst_odd_ratios[:] = np.maximum(worst_odd_ratios, ratios_q)
                 del m_packed["M0"], m_packed["M2"]
 
-                wc_p = basis.pack_operator(wc_q)
-                if not basis.is_identity:
-                    wc_p.block_until_ready()
-                del wc_q
-                ds_p = basis.pack_operator(ds_q)
-                if not basis.is_identity:
-                    ds_p.block_until_ready()
-                del ds_q
-
-                # Spill line-panel samples [p0, p1) to host RAM so GPU HBM holds
-                # zero cross-q line state while preserving exact multi-q column width.
-                for iz in range(p0, p1):
-                    write_q_host_slice(line_spills_w[iz], iq, wc_p[iz:iz + 1], delete=True)
-                    write_q_host_slice(line_spills_s[iz], iq, ds_p[iz:iz + 1], delete=True)
-
                 write(q_span=(iq, iq + 1), M1=m_packed["M1"], M3=m_packed["M3"])
                 del m_packed
-                dense_spans = ((0, p0), (p1, nz)) if p1 > p0 else ((0, nz),)
-                for s0, s1 in dense_spans:
-                    if s1 <= s0:
-                        continue
-                    w_sub = jax.lax.with_sharding_constraint(wc_p[s0:s1][None], sh_qsface)
-                    d_sub = jax.lax.with_sharding_constraint(ds_p[s0:s1][None], sh_qsface)
-                    write(q_span=(iq, iq + 1), sample_span=(s0, s1), Wc=w_sub, dWc_ds=d_sub)
-                del wc_p, ds_p
+
+                if n_dense > 0:
+                    wc_p = basis.pack_operator(wc_q)
+                    if not basis.is_identity:
+                        wc_p.block_until_ready()
+                    del wc_q
+                    ds_p = basis.pack_operator(ds_q)
+                    if not basis.is_identity:
+                        ds_p.block_until_ready()
+                    del ds_q
+                    # Group dense_ids into maximal contiguous spans for bank writes.
+                    k0 = 0
+                    while k0 < n_dense:
+                        k1 = k0 + 1
+                        while k1 < n_dense and dense_ids[k1] == dense_ids[k1 - 1] + 1:
+                            k1 += 1
+                        s0, s1 = dense_ids[k0], dense_ids[k1 - 1] + 1
+                        w_sub = jax.lax.with_sharding_constraint(wc_p[k0:k1][None], sh_qsface)
+                        d_sub = jax.lax.with_sharding_constraint(ds_p[k0:k1][None], sh_qsface)
+                        write(q_span=(iq, iq + 1), sample_span=(s0, s1), Wc=w_sub, dWc_ds=d_sub)
+                        k0 = k1
+                    del wc_p, ds_p
+
+                for iz in range(p0, p1):
+                    panel_5, r_act = line_panels_q.pop(iz)
+                    p_arr = jax.lax.with_sharding_constraint(panel_5[None], sh_qsface)
+                    if not basis.is_identity:
+                        p_arr = basis.pack_axis(p_arr, 2, spec=P(None, None, "x", "y"))
+                        p_arr.block_until_ready()
+                    write(
+                        q_span=(iq, iq + 1),
+                        line=dict(
+                            sample=int(iz),
+                            panels={"charge": p_arr},
+                            counts={"charge": np.asarray([int(r_act)], np.int64)},
+                        ),
+                    )
+                    del p_arr, panel_5
                 ledger.live_stages = ambient
 
             wedge = compute_wc_qwedge(None, points, mesh_xy,
@@ -374,38 +394,14 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
                 probe_chunk=chunk, with_slope=True, with_moments=True,
                 with_reflection=False, on_q=accept_q,
-                live_data=bse_data, live_sym=sym)
+                live_data=bse_data, live_sym=sym,
+                line_panel_spec=line_panel_spec,
+                skip_z_indices=(held_ids if held_ids else None))
             if need_head:
                 # Share the single resident W_R with head() instead of rebuilding it.
                 state["shared_head_data"] = bse_data
             else:
                 del bse_data
-
-            # Complete line-panel selection across all nq parents from host spill.
-            if p1 > p0:
-                from lxkit import memory
-                from runtime.aot_memory import compiled_new_bytes
-                from .response_bank import _compiled
-                for iz in range(p0, p1):
-                    value = restore_q_host_spill(line_spills_w.pop(iz), consume=True)
-                    slope = restore_q_host_spill(line_spills_s.pop(iz), consume=True)
-                    ledger.live_stages = ambient
-                    stage, _ = _reserve(meta, "ladder_line_selection", resident,
-                                        workspace, book=False)
-                    ledger.live_stages = ambient + (stage,)
-                    memory.book(memory.priced(resident + selection.eigh_bytes(),
-                        "ladder line selection: admitted cut blocks and compiled eigh", increment=True),
-                        stage="bank.line_select")
-                    pair = [value, slope]
-                    del value, slope
-                    lines = selection.select(iz, pair)
-                    memory.book(memory.priced(sum(compiled_new_bytes(_compiled(selection.to_face, args))
-                        for _, _, args in selection.panel_fields(lines)),
-                        "ladder line panels: compiled at their fields", increment=True),
-                        stage="bank.line_panels")
-                    write(q_span=(0, nq), line=selection.panels(iz, lines))
-                    del lines
-                    ledger.live_stages = ambient
 
         moment_receipt["odd_moment_ratios"] = [float(worst_odd_ratios[0]), float(worst_odd_ratios[1])]
         sample_receipt["evenness"] = [dict(sample=int(iz), relative=float(max_even_by_z[iz]))

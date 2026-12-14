@@ -642,7 +642,7 @@ def plan_room(room):
 
 
 @lru_cache(maxsize=None)
-def face_round_check_program(mesh, ordered, eigh_plan, room=None):
+def face_round_check_program(mesh, ordered, eigh_plan, room=None, *, held_omitted: bool = False):
     """Whole-mesh adapter for the scalar model's existing gate equations.
 
     ``eigh_plan`` is the n x n plan (``face_eigh``); distrib_la decides from
@@ -655,7 +655,8 @@ def face_round_check_program(mesh, ordered, eigh_plan, room=None):
     gates = (shared_real_pole_gates_ordered_v1 if ordered else
              shared_real_pole_gates_v1_r3b)
     return face_program(partial(_round_check_equations, matmul=face_matmul(mesh),
-                                eigh=eigh_plan.batched, gates=gates, ordered=ordered),
+                                eigh=eigh_plan.batched, gates=gates, ordered=ordered,
+                                held_omitted=bool(held_omitted)),
                         mesh, outputs='scalars')
 
 

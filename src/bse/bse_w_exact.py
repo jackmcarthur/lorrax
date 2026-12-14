@@ -788,6 +788,66 @@ def z0_bilinear_slope_tile(
     return fn(x_val, x_sq, jnp.asarray(float(spin_weight), dtype=jnp.float64))
 
 
+_CONFLUENT_BILINEAR_CACHE: dict = {}
+
+
+def bilinear_confluent_block(
+    x_1: jax.Array,
+    x_2: jax.Array,
+    z_bar: complex,
+    *,
+    spin_weight: float,
+    mesh_xy: Mesh,
+) -> jax.Array:
+    """Exact confluent Gram block ``Q_1^H dW_c(conj(s))/ds Q_2`` via ``Sigma_z``.
+
+    Because ``K = Sigma_z H`` is Hermitian at every ``q``, ``R(conj(z))^H Sigma_z
+    = Sigma_z R(z)``, so for ``X_1 = R(z) B Q_1`` and ``X_2 = R(conj(z)) B Q_2``::
+
+        Q_1^H dW_c(conj(s))/ds Q_2 = -(w_x / (2 conj(z))) X_1^H Sigma_z X_2
+
+    Eliminates Solve 2 (``R^2``) completely on tangential line supports.
+    Returns a replicated ``(r, r)`` complex128 matrix on ``P()``.
+    """
+    from common.collectives import ordered_psum
+    sh = make_bse_shardings(mesh_xy)
+    r = int(x_1.shape[1])
+    key = (sh.X_full, tuple(int(s) for s in x_1.shape), tuple(int(s) for s in x_2.shape),
+           str(x_1.dtype))
+    fn = _CONFLUENT_BILINEAR_CACHE.get(key)
+    if fn is None:
+        rep_sh = NamedSharding(mesh_xy, P())
+
+        def _local_block(x1, x2, pref):
+            x1r = x1[0].reshape((r, -1))
+            x1a = x1[1].reshape((r, -1))
+            x2r = x2[0].reshape((r, -1))
+            x2a = x2[1].reshape((r, -1))
+            g_loc = (jnp.conj(x1r) @ x2r.T) - (jnp.conj(x1a) @ x2a.T)
+            g_tot = ordered_psum(g_loc, axis_name=("x", "y"))
+            return pref * g_tot
+
+        _mapped = jax.shard_map(
+            _local_block,
+            mesh=mesh_xy,
+            in_specs=(sh.X_full.spec, sh.X_full.spec, P()),
+            out_specs=P(),
+            check_vma=False,
+        )
+        fn = jax.jit(
+            _mapped,
+            in_shardings=(sh.X_full, sh.X_full, rep_sh),
+            out_shardings=rep_sh,
+        )
+        _CONFLUENT_BILINEAR_CACHE[key] = fn
+    from .bse_gmres import _put_replicated
+    pref = _put_replicated(
+        np.asarray(-float(spin_weight) / (2.0 * complex(z_bar)), dtype=np.complex128),
+        x_1,
+    )
+    return fn(x_1, x_2, pref)
+
+
 _PROBE_RHS_CACHE = {}
 
 
@@ -827,49 +887,19 @@ def build_probe_rhs(G_zeta, data, gen, sh):
     authenticate_padded_axis(
         n_probe, n_probe, sh.X.mesh, name="BSE probe carrier",
         spec=P("y", None), axis=0)
-    n_rmu = int(data["V_q0"].shape[0])
     nk = int(data["nkx"] * data["nky"] * data["nkz"])
     # Process-local (scorecard AA.1): the probe block is identical on every
     # rank; ``np.broadcast_to`` keeps the host operand a zero-copy view, so
     # each rank materialises only its own shard — where plain ``device_put``
     # of the materialised broadcast paid a P × n_probe·n_rmu·nk·8 B
     # assert_equal all-gather.  LORRAX_CHECK_REPLICA=1 re-arms the check.
-    # REAL probe blocks only, refused rather than cast.  The stage-1 seed is
-    # float64 all the way to ``gen``, and ``np.asarray(x, dtype=np.float64)``
-    # on a complex array DISCARDS the imaginary part with a ComplexWarning —
-    # not an error — so a caller handing this a complex probe block (a
-    # Lanczos start vector, a rotated basis) would get a silently wrong tile.
-    # Every probe in the tree today is a real unit column or the identity, so
-    # this is a real assumption being stated, not a capability being removed.
-    G0 = np.asarray(G_zeta)
-    if np.iscomplexobj(G0):
-        raise TypeError(
-            "the probe block is complex; the screening seed is real-valued "
-            "(float64 through the transition generator) and casting here "
-            "would discard the imaginary part silently.  Split a complex "
-            "probe into its real and imaginary blocks and solve both, or "
-            "widen the generator's dtype deliberately.")
-    G = np.asarray(G0, dtype=np.float64)
-    # UPLOAD THE PROBE BLOCK, BROADCAST ON DEVICE.  ``np.broadcast_to`` is a
-    # 0-stride VIEW on host, but ``device_put_process_local`` slices a
-    # hyperslab out of it and numpy materialises the contiguous copy right
-    # there — so uploading the broadcast paid n_probe·n_rmu·nk·8 B of host
-    # allocation, memcpy and H2D for a tensor carrying only n_probe·n_rmu
-    # numbers, once per (q, probe block).  Broadcasting on device divides that
-    # by nk: 9x on the gnppm fixture, 216x on a 6x6x6 grid, and the seed is
-    # rebuilt at every irreducible q.  MEASURED 2026-08-16
-    # (evidence/sync_audit, chunk = full basis): H2D over a 5-q wedge
-    # 54.7 -> 6.1 MiB, per-q staging 16.0 -> 15.5 ms at 1 process and
-    # 23.1 -> 21.7 ms at 4.  Bit-identical — a broadcast is a copy.
-    #
-    # NOT hoisted out of the q loop, though the uploaded block IS
-    # q-independent: holding one staged tensor per probe block across q costs
-    # n_rmu·n_rmu·nk·8 B of DEVICE memory regardless of chunking, which is
-    # exactly the budget ``probe_chunk`` exists to bound.  Measured, the hoist
-    # buys a further 6.1 MiB of H2D per wedge over this; it is not worth
-    # taking the memory knob back.
-    g = device_put_process_local(
-        np.ascontiguousarray(G, dtype=np.float64), sh.S_k0)
+    if isinstance(G_zeta, jax.Array):
+        g = jax.lax.with_sharding_constraint(G_zeta, sh.S_k0)
+    else:
+        G0 = np.asarray(G_zeta)
+        probe_dtype = np.complex128 if np.iscomplexobj(G0) else np.float64
+        g = device_put_process_local(
+            np.ascontiguousarray(G0, dtype=probe_dtype), sh.S_k0)
     physical = bool(data.get("physical_branches", False))
     args = (data["psi_c_A_X"], data["psi_v_A_X"]) if physical else ()
     return _get_probe_rhs_program(gen, sh, nk, physical_branches=physical)(

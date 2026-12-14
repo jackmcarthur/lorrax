@@ -212,6 +212,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # Line supports off the imaginary axis arrive as their stored states;
         # the dense fitted samples (imaginary axis) are selected per round.
         line_lo, line_hi = (int(v) for v in header["line_panels"]["sample_span"])
+        line_conj_dir = str(header["line_panels"].get("conjugate_direction", "output"))
+        line_conj_mask_hdr = header["line_panels"].get("conj_q_mask")
+        held_omitted = bool(header.get("held_samples_omitted", False))
         dense_fit = [int(i) for i in recipe["fit_ids"] if not line_lo <= int(i) < line_hi]
         budget = ConstructorCapacity(meta, resolution, mesh_xy=mesh_xy,
                                      ledger=ledger, upstream=upstream,
@@ -394,8 +397,15 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 # release it before admitting the dense pencil.
             with phase("direction_selection"):
                 # Synthetic local slots select nothing, as a dense selection's do.
+                round_conj_mask = (
+                    np.asarray([bool(line_conj_mask_hdr[q]) if i < real else False
+                                for i, q in enumerate(ids)], dtype=bool)
+                    if line_conj_mask_hdr is not None else None
+                )
                 line_states = {sid: line_panel_states(panels, np.where(np.arange(len(counts)) < real, counts, 0),
-                                                      recipe, sid=sid, ordered=ordered, mesh_xy=mesh_xy)
+                                                      recipe, sid=sid, ordered=ordered, mesh_xy=mesh_xy,
+                                                      conjugate_direction=line_conj_dir,
+                                                      conj_q_mask=round_conj_mask)
                                for sid, (panels, counts) in line.items()}
                 round_states, round_counts, round_roles = select_round_states(
                     samples, recipe, sample_ids=dense_fit, real=real, mesh_xy=mesh_xy, eigh_plan=eig,
@@ -666,24 +676,28 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 # Callee I/O admission needs the actual arrays that survive the
                 # Coulomb call, not the earlier pre-call live set.
                 budget.live((*round_model, *round_signed, qi, inverse_sqrt))
-            with phase("sample_batch_read"):
-                # Read here, not with the fitted samples: the held panels would
-                # otherwise stay resident through the reduction.
-                with bank_rounds.phase() as bank_io:
-                    held, _ = read_round_samples(bank_io, meta=meta, header=header, q_ids=ids,
-                                                 partition_spec=read_spec,
-                                                 sample_span=(held_lo, held_hi), fields=("Wc", "dWc_ds"))
-                pick_idx = tuple(i - held_lo for i in held_ids)
-                if pick_idx == tuple(range(held["Wc"].shape[1])):
-                    held = (held["Wc"], held["dWc_ds"])
-                else:
-                    pick = kernels.take(pick_idx)
-                    held = tuple(pick(held[name]) for name in ("Wc", "dWc_ds"))
-                budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held))
+            if not held_omitted:
+                with phase("sample_batch_read"):
+                    # Read here, not with the fitted samples: the held panels would
+                    # otherwise stay resident through the reduction.
+                    with bank_rounds.phase() as bank_io:
+                        held, _ = read_round_samples(bank_io, meta=meta, header=header, q_ids=ids,
+                                                     partition_spec=read_spec,
+                                                     sample_span=(held_lo, held_hi), fields=("Wc", "dWc_ds"))
+                    pick_idx = tuple(i - held_lo for i in held_ids)
+                    if pick_idx == tuple(range(held["Wc"].shape[1])):
+                        held = (held["Wc"], held["dWc_ds"])
+                    else:
+                        pick = kernels.take(pick_idx)
+                        held = tuple(pick(held[name]) for name in ("Wc", "dWc_ds"))
+                    budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held))
             with phase("moment_read"):
                 with moment_rounds.phase() as moment_io:
                     exact, _ = read_round_samples(moment_io, meta=meta, header=moment_header, q_ids=ids,
                                                   partition_spec=read_spec, fields=("M1", "M3"))
+                if held_omitted:
+                    m1_dummy = exact["M1"][:, None]
+                    held = (m1_dummy, m1_dummy)
                 budget.live((*round_model, *round_signed, qi, inverse_sqrt, *held,
                              *exact.values()))
             with phase("passivity_held"):
@@ -708,7 +722,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         batch_op_bytes = batch_eigh_bytes = 0
                         if 1 < int(real) <= int(mesh_xy.size):
                             batch_op_bytes = 16 * (
-                                (3 + 2 * len(held_ids)) * n * n
+                                (3 + (0 if held_omitted else 2 * len(held_ids))) * n * n
                                 + n * check_cols
                                 + n * int(qi.shape[-1])
                             )
@@ -742,17 +756,21 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                             b_src = tuple(distrib_la.batch_layout(a, mesh_xy) for a in check_src)
                             b_signed = b_src if (ordered and round_signed) else ()
                             b_inv = distrib_la.batch_layout(inverse_sqrt, mesh_xy)
-                            f4b = face4_to_batch(mesh_xy)
-                            b_held = tuple(f4b(h) for h in held)
                             b_moments = (distrib_la.batch_layout(exact["M1"], mesh_xy),
                                          distrib_la.batch_layout(exact["M3"], mesh_xy))
+                            if held_omitted:
+                                b_held = (b_moments[0][:, None], b_moments[0][:, None])
+                            else:
+                                f4b = face4_to_batch(mesh_xy)
+                                b_held = tuple(f4b(h) for h in held)
                             b_qi = distrib_la.batch_layout(qi, mesh_xy)
                             passive, held_errors, reciprocity, moment_defects = check_round(
                                 b_src, b_signed, b_inv, b_held, b_moments, b_qi,
                                 real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
                                 eta_ry=recipe["eta_ev"] / RYD_TO_EV,
                                 mesh_xy=mesh_xy, eigh_plan=_local_eigenplan(mesh_xy, n),
-                                ordered=ordered, room=None, all_live=False)
+                                ordered=ordered, room=None, all_live=False,
+                                held_omitted=held_omitted)
                             del b_src, b_signed, b_inv, b_held, b_moments, b_qi
                         else:
                             check_plan = staged_eigh(
@@ -764,14 +782,16 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                 real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
                                 eta_ry=recipe["eta_ev"] / RYD_TO_EV,
                                 mesh_xy=mesh_xy, eigh_plan=check_plan, ordered=ordered,
-                                room=None, all_live=all_rounds_full)
+                                room=None, all_live=all_rounds_full,
+                                held_omitted=held_omitted)
                 else:
                     passive, held_errors, reciprocity, moment_defects = check_round(
                         round_model, round_signed, inverse_sqrt, held, (exact["M1"], exact["M3"]), qi,
                         real=real, nodes=[_sample_point(recipe, i) for i in held_ids],
                         eta_ry=recipe["eta_ev"] / RYD_TO_EV,
                         mesh_xy=mesh_xy, eigh_plan=local_eigh, ordered=ordered,
-                        room=None, all_live=all_rounds_full)
+                        room=None, all_live=all_rounds_full,
+                        held_omitted=held_omitted)
                 del inverse_sqrt, held, exact
             _tprog.step(note=f"{_r_pfx}passivity + held checks")
             with phase("gates"):
@@ -795,8 +815,14 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         dict(reduction=reductions[slot], zero=row_of(round_zero), passive=row_of(passive),
                              retained=row_of(round_retained),
                              moment_defects={name: row_of(value) for name, value in moment_defects.items()},
-                             held=[{"sample_id": sample_id, "Wc": float(held_errors[slot, 0, i]),
-                                    "dWc_ds": float(held_errors[slot, 1, i])} for i, sample_id in enumerate(held_ids)],
+                             held=(
+                                 [{"sample_id": sample_id, "Wc": None, "dWc_ds": None}
+                                  for sample_id in held_ids]
+                                 if held_omitted else
+                                 [{"sample_id": sample_id, "Wc": float(held_errors[slot, 0, i]),
+                                   "dWc_ds": float(held_errors[slot, 1, i])}
+                                  for i, sample_id in enumerate(held_ids)]
+                             ),
                              # Preserve the receipt's sample-major W,dW rows, each with one parent.
                              reciprocity={key: value[slot].T.reshape(-1, 1).tolist()
                                           for key, value in reciprocity.items()},
@@ -947,9 +973,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 _all_passive = _all_passive and bool(np.all(_pass_blk["passivity"]))
             for _h in (_meas.get("held") or ()) if isinstance(_meas, dict) else ():
                 if isinstance(_h, dict):
-                    if "Wc" in _h and np.isfinite(float(_h["Wc"])):
+                    if _h.get("Wc") is not None and np.isfinite(float(_h["Wc"])):
                         _wc_errs.append(float(_h["Wc"]))
-                    if "dWc_ds" in _h and np.isfinite(float(_h["dWc_ds"])):
+                    if _h.get("dWc_ds") is not None and np.isfinite(float(_h["dWc_ds"])):
                         _dwc_errs.append(float(_h["dWc_ds"]))
             _red = _meas.get("reduction") if isinstance(_meas, dict) else None
             if isinstance(_red, dict):
@@ -978,6 +1004,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             _cert_parts.append(f"reciprocity {max(_recip_vals):.2e}")
         if _g_conds:
             _cert_parts.append(f"Gram cond {max(_g_conds):.2e}")
+        if held_omitted:
+            _cert_parts.append("held W omitted")
         _t_details.append(("certificate", "; ".join(_cert_parts)))
     _tprog.finish(details=tuple(_t_details))
     if common_tail:
