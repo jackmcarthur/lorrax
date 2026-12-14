@@ -1669,6 +1669,23 @@ def _bank_masks(header):
     return {key: np.asarray(header[key], dtype=bool) for key in keys}
 
 
+def _bank_is_complete(header, masks=None):
+    """Whether every required field of a scratch bank is committed."""
+    masks = _bank_masks(header) if masks is None else masks
+    if header.get("held_samples_omitted"):
+        held_ids = [int(i) for i in header["bank_sample_plan"]["held_ids"]]
+        held_rows = dense_sample_rows(header, held_ids)
+        samples = masks["sample_written"]
+        fit_mask = np.ones(samples.shape[1], dtype=bool)
+        if held_rows:
+            fit_mask[held_rows] = False
+        return bool(
+            samples[:, fit_mask, :].all()
+            and all(bool(m.all()) for k, m in masks.items() if k != "sample_written")
+        )
+    return all(bool(mask.all()) for mask in masks.values())
+
+
 def _bank_moment_fields(header):
     """Moment datasets of one bank: M1/M3, plus M0/M2 when it carries odd moments."""
     return (_BANK_MOMENT_FIELDS + (_BANK_ODD_MOMENT_FIELDS if header.get("odd_moments") else ())
@@ -2803,7 +2820,7 @@ def _validate_bank(path, *, expected_identity, mesh_xy,
                         if (name not in file or file[name].shape != dims
                                 or file[name].dtype != np.dtype(np.complex128)):
                             _refuse(f"scratch bank {name} line-panel geometry/dtype mismatch")
-    complete = all(bool(mask.all()) for mask in masks.values())
+    complete = _bank_is_complete(header, masks)
     if header.get("complete") and (not complete or not header.get("final_commit")):
         _refuse("scratch bank invalid completion transaction")
     if header.get("complete"):
@@ -2829,7 +2846,7 @@ def write_tangential_bank(path, *, q_span, sample_span=None, Wc=None,
     """
     with tangential_bank_writer(path, meta=meta, expected_identity=expected_identity,
                                  mesh_xy=mesh_xy) as (_, header, write):
-        if not (all(mask.all() for mask in _bank_masks(header).values())
+        if not (_bank_is_complete(header)
                 and line is None
                 and all(value is None for value in (Wc, dWc_ds, M1, M3, M0, M2, constant))):
             write(q_span=q_span, sample_span=sample_span, Wc=Wc, dWc_ds=dWc_ds,
@@ -2838,7 +2855,9 @@ def write_tangential_bank(path, *, q_span, sample_span=None, Wc=None,
 
 
 @contextmanager
-def tangential_bank_writer(path, *, meta, expected_identity, mesh_xy):
+def tangential_bank_writer(path, *, meta, expected_identity, mesh_xy,
+                           omit_held: bool = False,
+                           line_conjugate_direction: str | None = None):
     """One collective transaction for bounded slices of one frequency.
 
     Yield the existing read handle, authenticated header and slice writer.
@@ -2857,6 +2876,12 @@ def tangential_bank_writer(path, *, meta, expected_identity, mesh_xy):
         error = exc
     # Every serial metadata reader must close before any collective writer opens.
     agree_io_refusal(error, path=str(path), stage="tangential.bank_writer")
+    if omit_held:
+        header["held_samples_omitted"] = True
+    if line_conjugate_direction is not None:
+        if line_conjugate_direction not in ("output", "conj_q"):
+            _refuse(f"unknown line_conjugate_direction {line_conjugate_direction!r}")
+        header["line_panels"]["conjugate_direction"] = str(line_conjugate_direction)
     with _bank_io(path, "a", mesh_xy) as io:
         def write(**fields):
             prepared = _prepare_bank_write(header, meta=meta, mesh_xy=mesh_xy, **fields)
@@ -2875,7 +2900,7 @@ def _write_bank_masks(io, header):
 
 def _complete_bank(path, header):
     """Stamp a fully written bank only after its collective handle closes."""
-    if all(mask.all() for mask in _bank_masks(header).values()):
+    if _bank_is_complete(header):
         header["complete"] = True
         header["final_commit"] = hashlib.sha256(_json(header).encode()).hexdigest()
         _stamp_header(path, header, "tangential_bank.complete")
@@ -3735,11 +3760,20 @@ def export_tangential_outputs(handle, *, meta, config, mesh_xy, source_wfn,
         path = pending["w"]
         output_header = initialize_tangential_bank(path, meta=meta, tables=tables,
             recipe=bank_header["recipe"], identity=handle["identity"], mesh_xy=mesh_xy)
+        if bank_header.get("held_samples_omitted"):
+            output_header["held_samples_omitted"] = True
+        if "conjugate_direction" in (bank_header.get("line_panels") or {}):
+            output_header["line_panels"]["conjugate_direction"] = bank_header["line_panels"]["conjugate_direction"]
+        if "conj_q_mask" in (bank_header.get("line_panels") or {}):
+            output_header["line_panels"]["conj_q_mask"] = list(bank_header["line_panels"]["conj_q_mask"])
         previous = ledger.live_stages
         with SlabIO(bank_source, mode="r", mesh=mesh_xy) as io, \
                 SlabIO(path, mode="a", mesh=mesh_xy) as output_io:
             p0, p1 = _panel_span(bank_header)
-            dense = [i for i in range(bank_header["bank_shape"]["nsample"]) if not p0 <= i < p1]
+            skip_held = (set(int(h) for h in _bank_plan(bank_header["bank_sample_plan"])["held_ids"])
+                         if bank_header.get("held_samples_omitted") else set())
+            dense = [i for i in range(bank_header["bank_shape"]["nsample"])
+                     if not p0 <= i < p1 and i not in skip_held]
             for q in range(bank_header["bank_shape"]["nq"]):
                 for field in _bank_sample_fields(bank_header) + _bank_moment_fields(bank_header):
                     sample = _sample_field(bank_header, field) is not None

@@ -1639,21 +1639,42 @@ def _padding_mask(mesh, active):
     return jax.jit(apply_mask)
 
 
-def line_panel_states(panels, counts, recipe, *, sid, ordered, mesh_xy):
+def line_panel_states(panels, counts, recipe, *, sid, ordered, mesh_xy,
+                      conjugate_direction: str = "output",
+                      conj_q_mask=None):
     """States of one stored line sample, in ``select_round_states`` order.
 
     ``panels`` [B, 1+2S, n, r] (``line_panels``), ``counts`` int [B]. Returns
     ``(originals, mirrors, widths)``: originals at z (s = z^2 on the TRS route)
-    and conj z, the conj z state's direction being the same panel as the z
-    state's output O; mirrors at -z and -conj z on the same directions.
+    and conj z.  By default (``conjugate_direction == 'output'``), the conj z
+    state's direction is ``O = W(z) Q`` (exact Bloch phase ``e^{+iq.r}`` and
+    left singular subspace at non-TRIM q); when ``conjugate_direction == 'conj_q'``
+    or for parent slots flagged ``True`` in ``conj_q_mask`` (exact transpose-symmetric
+    TRIM q), the conj z state's direction is ``conj(Q)``, guaranteeing machine-
+    precision TRIM reciprocity for any orthonormal direction subspace ``Q``.
     """
     k = _round_kernels(mesh_xy, "face" if is_face_stack(panels) else "batch")
     field = k.columns(int(panels.shape[1]))(panels)
     z = _sample_point(recipe, sid)
     s = z if ordered else z ** 2
     q, o = field[0], field[1]
-    originals = [(s, q, o, field[2]), (s.conjugate(), o, field[3], field[4])]
-    mirrors = ([(-s, q, field[5], field[6]), (-s.conjugate(), o, field[7], field[8])]
+    if conj_q_mask is not None:
+        m_bool = np.asarray(conj_q_mask, dtype=bool).reshape(-1)
+        if bool(m_bool.all()):
+            q2 = jnp.conj(q)
+        elif not bool(m_bool.any()):
+            q2 = o
+        else:
+            from common.collectives import device_put_process_local
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            b_axis = q.sharding.spec[0] if getattr(q, "sharding", None) is not None else None
+            m_dev = device_put_process_local(
+                m_bool.reshape(-1, 1, 1), NamedSharding(mesh_xy, P(b_axis, None, None)))
+            q2 = jnp.where(m_dev, jnp.conj(q), o)
+    else:
+        q2 = jnp.conj(q) if conjugate_direction == "conj_q" else o
+    originals = [(s, q, o, field[2]), (s.conjugate(), q2, field[3], field[4])]
+    mirrors = ([(-s, q, field[5], field[6]), (-s.conjugate(), q2, field[7], field[8])]
                if ordered else [])
     return originals, mirrors, tuple(int(c) for c in counts)
 

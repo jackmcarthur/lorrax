@@ -69,7 +69,7 @@ $K = q + G$ in 1/bohr:
 | `slab_minibz_photon_cubature`, `slab_minibz_graded_photon_cubature`, `validate_slab_minibz_photon_receipt`, `SlabMinibzPhotonReceipt` | Exact slab Wigner–Seitz polygon cubature (Γ-to-edge Duffy triangulation, 7 geometric radial panels, fixed 16/24/32 Gauss–Legendre ladder, 32 edge points), shared by `Slab2D.q0_average`, `Slab2D.q0_average_transverse_tensor`, and bispinor Γ completions. |
 | `iter_minibz_photon_samples`, `bulk_photon_D_raw`, `transverse_projector`, `apply_transverse_projector`, `COULOMB_GAUGE_TT_SIGN` | Streamed Sobol `(C, Tx, Ty, Tz)` Coulomb-gauge photon samples and transverse projector primitives. |
 | `Bulk3D.q0_average`, `Bulk3D.q0_average_screened`, `Slab2D.q0_average`, `*.q0_average_transverse_tensor` | q→0 cell averages `(⟨v⟩, ⟨v/(1 - v qᵀSq)⟩)` in bare units and bare TT head, § [q→0 cell averages](#q0-cell-averages). |
-| `scalar_resolvent_head(kernel, geometry, kgrid, response, *, analytic_sphere=False)` | Macroscopic scalar completion of microscopic `Xi`, exact `dXi_ds`, and high-frequency `M1`/`M3` (including the nonlinear $M_1^2$ completion term); certifies every action on the slab ladder and refuses `analytic_sphere=True`. |
+| `scalar_resolvent_head(kernel, geometry, kgrid, response, *, analytic_sphere=False)` | Macroscopic scalar completion of microscopic `Xi`, exact `dXi_ds`, and high-frequency `M1`/`M3` (including the nonlinear $M_1^2$ completion term); certifies every action on the slab ladder, accelerates 3D mini-BZ chunks via a lazy-jitted GPU kernel on CUDA/ROCm (with NumPy CPU/x32 fallback), and refuses `analytic_sphere=True`. |
 | `gauss_legendre_interval(order, left, right)` | Cached read-only f64 Gauss–Legendre rules on finite intervals. |
 | `bare_coulomb_sphere_indices`, `bare_coulomb_sphere_mask`, `fft_box_miller` | `|q+G|² <= cutoff` predicate; sentinel padding stays on the LORRAX side (`common.coulomb_sphere`). |
 | `compute_vcoul_box`, `read_bgw_vcoul`, `fill_v_grid_for_q`, `BGWVcoulTable` | 0D cell-box FFT and BGW `vcoul` parser (`find_q_index` has no shifted-q₀ fallback). |
@@ -125,8 +125,11 @@ work per rank, gathered once in process order).
 
 ## Backends and cost
 
-Host NumPy plus jitted JAX helpers (`wrap_points_to_voronoi`,
-`Bulk3D._screened_{rows,sums}`); no `.so`, no mesh required. Optional SciPy
+Host NumPy plus lazy-jitted JAX helpers (`wrap_points_to_voronoi`,
+`Bulk3D._screened_{rows,sums}`, and the 3D `scalar_resolvent_head` chunk
+kernel, which packs symmetric $3\times 3$ tensors into 6 components with
+power-of-2 $n_z$ padding on GPU and falls back to host NumPy on CPU or x32);
+no `.so`, no mesh required. Optional SciPy
 for Sobol draws. `v_qG_table` takes milliseconds at setup; 3D Sobol draws run
 once per calculation (`nmc = 2**18`, doubled by centrosymmetrization) and are
 off the GPU steady state.

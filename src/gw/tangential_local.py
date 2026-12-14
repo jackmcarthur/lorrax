@@ -1142,7 +1142,8 @@ def book_check_eighs(eigh_plan, n, executable=None):
 
 
 def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_directions, *, real, nodes, eta_ry,
-                mesh_xy, eigh_plan, ordered, room=None, admit_local=None, all_live=False):
+                mesh_xy, eigh_plan, ordered, room=None, admit_local=None, all_live=False,
+                held_omitted: bool = False):
     """Run ``round_checks`` through the plan matching the arrays' layout.
 
     A face round given ``room`` decides its eighs against ``room(price)``, the room beside
@@ -1165,7 +1166,8 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
                                               face_round_check_program, plan_room)
         if eigh_plan.n not in (None, int(check_model[0].shape[-2])):
             raise ValueError('whole-mesh tangential checks need the n x n eigh plan')
-        program = lambda plan: face_round_check_program(mesh_xy, bool(ordered), plan, plan_room(plan))
+        program = lambda plan: face_round_check_program(
+            mesh_xy, bool(ordered), plan, plan_room(plan), held_omitted=bool(held_omitted))
         n, rows = int(check_model[0].shape[-2]), []
         for slot in range(int(real)):
             pick = partial(_leading_row, slot=slot)
@@ -1177,7 +1179,7 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
                 # The same deck eigh request as the round's own face plan.
                 eigh_plan, room = face_eigh(mesh_xy, n, room=room(face_check_bytes(mesh_xy, n, int(check_model[0].shape[-1]))),
                                             backend=eigh_plan.requested), None
-            executable, run = face_compiled(("check", mesh_xy, bool(ordered), eigh_plan), eigh_plan.budget_bytes,
+            executable, run = face_compiled(("check", mesh_xy, bool(ordered), bool(held_omitted), eigh_plan), eigh_plan.budget_bytes,
                                             lambda _, plan=eigh_plan: program(plan), args)
             book_check_eighs(eigh_plan, n, executable)
             rows.append(jax.tree.map(np.asarray, run(*args)))
@@ -1187,7 +1189,8 @@ def check_round(model, signed, inverse_coulomb_sqrt, held, moments, infinity_dir
     # Batch-layout equations run inside shard_map and therefore require the
     # plan's public trace-safe native callable. Face arrays were dispatched
     # above and use the plan's eager ``batched`` surface in their own program.
-    program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered), bool(all_live))
+    program = round_checks(mesh_xy, eigh_plan.native_fn, bool(ordered), bool(all_live),
+                           held_omitted=bool(held_omitted))
     from common.collectives import device_put_process_local_cached
     from gw.tangential_directions import device_points
     live = _live_mask(mesh_xy, int(check_model[0].shape[0]), int(real))
@@ -1243,7 +1246,8 @@ def _leading_row_program(sharding):
 
 
 def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
-                           *, matmul, eigh, gates, ordered, return_samples=False):
+                           *, matmul, eigh, gates, ordered, return_samples=False,
+                           held_omitted: bool = False):
     """Shared gate equations; optionally return the samples already evaluated.
 
     The default four-result API is unchanged. Scalar-head support selection
@@ -1285,12 +1289,17 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
         is_slope = idx >= n_held
         s_idx = jnp.where(is_slope, idx - n_held, idx)
         coefficient = jax.lax.dynamic_index_in_dim(coeffs, idx, axis=0, keepdims=False)
+        value = matmul(factor * coefficient[None, None, :], factor, transb='C')[0]
+        if held_omitted:
+            err = jnp.asarray(jnp.nan, dtype=jnp.float64)
+            # Model-side TRIM reciprocity check against exact symmetric M1 reference.
+            rec = {} if ordered else tangential_reciprocity(value, m1[0], gates=gates, mesh=face_mesh)
+            return (err, rec, value) if return_samples else (err, rec)
         exact = jax.lax.cond(
             is_slope,
             lambda: jax.lax.dynamic_index_in_dim(dw[0], s_idx, axis=0, keepdims=False),
             lambda: jax.lax.dynamic_index_in_dim(wc[0], s_idx, axis=0, keepdims=False),
         )
-        value = matmul(factor * coefficient[None, None, :], factor, transb='C')[0]
         err = (jnp.linalg.norm(value - exact)
                / jnp.maximum(jnp.linalg.norm(exact), jnp.finfo(jnp.float64).tiny))
         rec = {} if ordered else tangential_reciprocity(value, exact, gates=gates, mesh=face_mesh)
@@ -1309,7 +1318,7 @@ def _round_check_equations(model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
 
 
 @lru_cache(maxsize=None)
-def round_checks(mesh_xy, native_eigh, ordered, all_live=False):
+def round_checks(mesh_xy, native_eigh, ordered, all_live=False, held_omitted=False):
     """Passivity, held W and dW/ds, and moment defects of a round's models, each parent on its own rank.
 
     Arguments ``(live [P], model, signed, V^-1/2 [P, n, n], Wc and dWc/ds [P, S, n, n]
@@ -1335,7 +1344,8 @@ def round_checks(mesh_xy, native_eigh, ordered, all_live=False):
     def check(model, signed, inverse, wc, dw, z, eta, m1, m3, qi):
         return _round_check_equations(
             model, signed, inverse, wc, dw, z, eta, m1, m3, qi,
-            matmul=_mm, eigh=native_eigh, gates=gates, ordered=ordered)
+            matmul=_mm, eigh=native_eigh, gates=gates, ordered=ordered,
+            held_omitted=bool(held_omitted))
 
     def parents(model, signed, inverse, wc, dw, z, eta, m1, m3, qi):
         """The check of a rank's local parents: the equations are written for one parent (its

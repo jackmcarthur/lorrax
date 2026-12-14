@@ -108,6 +108,7 @@ class Deck:
     write_zeta_file: bool = True
     ng_zeta: int | None = None
     screening_diagrams: str = "w_rpa"
+    nb_zeta_left: int | None = None
 
 
 def _pad(n: int, p: int) -> int:
@@ -513,9 +514,10 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     else:
         mesh_arg = int(P)
     ng_z = int(d.ng_zeta) if (d.ng_zeta is not None and int(d.ng_zeta) > 0) else int(d.ng)
+    fit_nb_left = int(d.nb_zeta_left) if (d.nb_zeta_left is not None and int(d.nb_zeta_left) > 0) else int(d.nb_qp)
     with _quiet():
         z = plan_zeta_route_g(meta=meta, mesh_xy=mesh_arg, n_q_selected=d.nq, ngkmax=ng_z,
-                              psi_ngkmax=d.ng, fit_nb=u["nb"], fit_nb_left=d.nb_qp,
+                              psi_ngkmax=d.ng, fit_nb=u["nb"], fit_nb_left=fit_nb_left,
                               n_col=n_col, n_s=min(n_a, math.ceil(2.4 * r) + 1),
                               budget_gb=lim / GB, psi_face_bytes=u["F"],
                               n_parent=d.n_parent, factor_on_face=True,

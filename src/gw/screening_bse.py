@@ -526,6 +526,42 @@ def _gate_w_strict(W, req, stage, rule_id, diagram_name, *, print_fn, kgrid, mes
             f"  doc:  docs/input_reference.md '## Screening', "
             f"screening_diagrams; docs/dev/QUALITY_PATTERNS.md #7.") from exc
 
+def _build_rpa_static_rung(
+    wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta, mesh_xy,
+    head_resolver, rpa_static_direct_head=None, wfn=None, print_fn=print,
+    include_w=True, stage_label: str = "RPA input W[static] for the ladder kernel",
+    gate_label: str = "W[static] (RPA, ladder kernel) finiteness + hermiticity gate",
+):
+    """Shared RPA static W(0) + strict gate + optional static head builder."""
+    from .gw_config import HeadCorrection
+
+    W0_rpa_wedge = compute_static_w(
+        wfns, V_q, quad, e_ref=e_ref, sym=sym,
+        centroid_indices=centroid_indices, config=config, meta=meta,
+        mesh_xy=mesh_xy, role="static", head_channel=None)
+    W0_rpa_full = W0_rpa_wedge.unfold(mesh_xy)
+    with timing.section("W.gate", announce=True, label=gate_label):
+        _gate_w_or_refuse(
+            W0_rpa_full, ScreeningRequest(0.0 + 0.0j, "static"),
+            stage=stage_label, sym=sym, print_fn=print_fn,
+            kgrid=tuple(meta.kgrid), include_w=include_w, mesh_xy=mesh_xy)
+    rpa_iteration_head = None
+    wfn_eff = wfn if wfn is not None else getattr(head_resolver, "wfn", None)
+    if config.head.correction is HeadCorrection.FULL:
+        from .qsgw_head import (
+            build_dft_head_response, finalize_iteration_head_samples)
+        static_request = ScreeningRequest(0.0 + 0.0j, "static")
+        direct = rpa_static_direct_head
+        if direct is None:
+            direct = build_dft_head_response(
+                wfns, np.asarray([0.0j]), input_dir=config.input_dir,
+                mesh=mesh_xy, wfn=wfn_eff, meta=meta, config=config)
+        rpa_iteration_head = finalize_iteration_head_samples(
+            direct, wfn=wfn_eff, meta=meta, config=config, mesh=mesh_xy,
+            requests=[static_request], W_by_role={"static": W0_rpa_full})
+    return W0_rpa_wedge, W0_rpa_full, rpa_iteration_head
+
+
 def prepare_ladder_restart(
     wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta, mesh_xy,
     tensors_filename, head_resolver, head_channel=None, print_fn=print,
@@ -581,33 +617,15 @@ def prepare_ladder_restart(
     _t_rung = _time.perf_counter()
     # The ladder kernel reads the RPA W over the full zone from the bundle;
     # the ladder's own W is assembled on the wedge (_assemble_wedge_w).
-    W0_rpa = compute_static_w(
-        wfns, V_q, quad, e_ref=e_ref, sym=sym,
+    _wedge, W0_rpa, rpa_iteration_head = _build_rpa_static_rung(
+        wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
         centroid_indices=centroid_indices, config=config, meta=meta,
-        mesh_xy=mesh_xy, role="static", head_channel=None).unfold(mesh_xy)
-    with timing.section("W.gate", announce=True,
-                        label="W[static] (RPA, ladder kernel) "
-                              "finiteness + hermiticity gate"):
-        _gate_w_or_refuse(
-            W0_rpa, ScreeningRequest(0.0 + 0.0j, "static"),
-            stage="RPA input W[static] for the ladder kernel",
-            sym=sym, print_fn=print_fn, kgrid=tuple(meta.kgrid),
-            include_w=include_w)
-
-    rpa_iteration_head = None
-    from .gw_config import HeadCorrection
-    if config.head.correction is HeadCorrection.FULL:
-        from .qsgw_head import (
-            build_dft_head_response, finalize_iteration_head_samples)
-        static_request = ScreeningRequest(0.0 + 0.0j, "static")
-        direct = build_dft_head_response(
-            wfns, np.asarray([0.0j]), input_dir=config.input_dir,
-            mesh=mesh_xy, wfn=head_resolver.wfn,
-            meta=meta, config=config)
-        rpa_iteration_head = finalize_iteration_head_samples(
-            direct, wfn=head_resolver.wfn, meta=meta,
-            config=config, mesh=mesh_xy, requests=[static_request],
-            W_by_role={"static": W0_rpa})
+        mesh_xy=mesh_xy, head_resolver=head_resolver, print_fn=print_fn,
+        include_w=include_w,
+        stage_label="RPA input W[static] for the ladder kernel",
+        gate_label="W[static] (RPA, ladder kernel) finiteness + hermiticity gate",
+    )
+    del _wedge
     with timing.section("gw_jax.persist_w0"):
         # W0 and its head were produced by the ordinary static RPA owners.
         # The dynamic bank remains W_BSE; its input rung must record RPA.
@@ -623,15 +641,101 @@ def prepare_ladder_restart(
             static_head_only=True, print_fn=print_fn)
     _assert_restart_is_loadable(tensors_filename, include_w=include_w,
                                 print_fn=print_fn)
+    _n_mu_disp = int(getattr(meta, "n_rmu", W0_rpa.shape[-1]))
     emit_milestone(
         f"Prepared RPA static W(0) rung for {diagram_name}",
         elapsed_s=_time.perf_counter() - _t_rung,
         details=(
-            ("tensors", f"{int(W0_rpa.shape[0])} q, n_mu = {int(getattr(meta, 'n_rmu', W0_rpa.shape[-1]))}; W0_qmunu persisted"),
+            ("tensors", f"{int(W0_rpa.shape[0])} q, n_mu = {_n_mu_disp}; W0_qmunu persisted"),
             ("checks", "finite, Herm, q/-q recip PASS"),
         ),
     )
     return W0_rpa
+
+
+def prepare_ladder_live(
+    wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta, mesh_xy,
+    head_resolver, head_channel=None, rpa_static_direct_head=None, wfn=None,
+    print_fn=print, include_w=True,
+):
+    """Build the current-map RPA static rung and static head entirely in memory.
+
+    Self-consistent counterpart to :func:`prepare_ladder_restart`: runs on
+    live rotated ``wfns``, computes this map's RPA ``W0_rpa`` and static RPA
+    head without mutating ``isdf_tensors_*.h5``, and returns a bundle consumed
+    by the in-memory BSE ladder builder (and retained on the accepted final
+    map for end-of-SC restart persistence).
+    """
+    diagram_name = _resolvent_diagram_name(include_w)
+    if head_channel is not None:
+        raise ValueError(
+            f"GATE {diagram_name}_head_placement_unimplemented: "
+            f"head_channel got: {type(head_channel).__name__}; want: None "
+            "from mc_average_placement = off; why: the physical ladder "
+            "head already includes the finite-G response, and a second "
+            "post-solve head rescale has no derived composition. Fix the "
+            "parse gate, do not serve this here.")
+    if not config.do_screened:
+        raise ValueError(
+            f"GATE {diagram_name}_requires_screening: screening_diagrams = "
+            f"{diagram_name} reached the screening stage with do_screened = false.")
+    if not bool(getattr(sym, "trs_allowed", False)):
+        raise ValueError(
+            f"GATE {diagram_name}_requires_measured_trs: live ladder screening "
+            "requires measured time-reversal symmetry (SymMaps.trs_allowed=True).")
+    # Check live map occupations & positive gap directly on wfns.
+    b0 = int(wfns.slices.b0)
+    n_val = int(wfns.slices.b2) - b0
+    nb_log = min(int(wfns.slices.b4_chi), int(wfns.slices.b4_logical)) - b0
+    occ_live = np.asarray(jax.device_get(wfns.occ[:, :nb_log]), dtype=np.float64)
+    enk_live = np.asarray(jax.device_get(wfns.enk[:, :nb_log]), dtype=np.float64)
+    val_err = float(np.max(np.abs(occ_live[:, :n_val] - 1.0))) if n_val > 0 else 1.0
+    cond_err = float(np.max(np.abs(occ_live[:, n_val:nb_log]))) if nb_log > n_val else 1.0
+    gap_ry = (float(np.min(enk_live[:, n_val:nb_log].min(axis=1)
+                           - enk_live[:, :n_val].max(axis=1)))
+              if (n_val > 0 and nb_log > n_val) else -1.0)
+    if (not np.isfinite(gap_ry) or gap_ry <= 0.0
+            or val_err > 1.0e-6 or cond_err > 1.0e-6):
+        raise ValueError(
+            f"GATE {diagram_name}_insulators_only: current map is not an "
+            f"integer-occupied insulator (gap = {gap_ry:.6g} Ry, "
+            f"max|f_v-1| = {val_err:.3e}, max|f_c| = {cond_err:.3e}).")
+
+    import time as _time
+    from common.production_report import emit_milestone
+    _t_rung = _time.perf_counter()
+    W0_rpa_wedge, W0_rpa_full, rpa_iteration_head = _build_rpa_static_rung(
+        wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+        centroid_indices=centroid_indices, config=config, meta=meta,
+        mesh_xy=mesh_xy, head_resolver=head_resolver,
+        rpa_static_direct_head=rpa_static_direct_head, wfn=wfn,
+        print_fn=print_fn, include_w=include_w,
+        stage_label="RPA input W[static] for the live ladder kernel",
+        gate_label="W[static] (RPA, live ladder kernel) finiteness + hermiticity gate",
+    )
+    if rpa_iteration_head is not None:
+        s0 = rpa_iteration_head.at(0.0 + 0.0j)
+    else:
+        s0 = head_resolver.at(0.0 + 0.0j)
+    whead_rpa_0 = complex(s0.wcoul0)
+    head_source = str(s0.source)
+
+    _n_mu_disp = int(getattr(meta, "n_rmu", W0_rpa_full.shape[-1]))
+    emit_milestone(
+        f"Prepared live RPA static W(0) rung for {diagram_name}",
+        elapsed_s=_time.perf_counter() - _t_rung,
+        details=(
+            ("tensors", f"{int(W0_rpa_full.shape[0])} q, n_mu = {_n_mu_disp}; in-memory (SC live)"),
+            ("checks", "finite, Herm, q/-q recip PASS"),
+        ),
+    )
+    return dict(
+        W0_rpa_wedge=W0_rpa_wedge,
+        W0_rpa_full=W0_rpa_full,
+        rpa_iteration_head=rpa_iteration_head,
+        whead_rpa_0=whead_rpa_0,
+        head_source=head_source,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -640,7 +744,8 @@ def prepare_ladder_restart(
 
 def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                   include_w=True, print_fn=print, gmres_tol=None,
-                  config=None, meta=None, wfn=None, on_z=None):
+                  config=None, meta=None, wfn=None, on_z=None,
+                  live_data=None, live_sym=None, live_head_dipole=None):
     """One call into ``bse.w_ladder``, with the residual gate on its output.
 
     ``gmres_tol`` defaults to the PRODUCTION constant :data:`_GMRES_TOL`.
@@ -668,7 +773,7 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
     """
     from bse.w_ladder import compute_wc_qwedge   # noqa: PLC0415 (cycle)
 
-    if not input_file:
+    if live_data is None and not input_file:
         raise ValueError(
             "GATE w_bse_needs_the_deck_path: config.input_file got: None; "
             "want: a parsed deck path; why: the ladder facade resolves the "
@@ -725,14 +830,25 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                         "ladder facade so the resolvent normalization is "
                         "defined")
                 from bse.head_resolvent import head_prefactor
-                head_kwargs = {
-                    "head_dipole_path": os.path.join(
-                        config.input_dir, "dipole.h5"),
-                    "head_n_occ": int(meta.nelec),
-                    "head_pref": head_prefactor(
-                        float(meta.cell_volume), int(meta.nk_tot),
-                        int(wfn.nspin), int(meta.nspinor_wfnfile)),
-                }
+                pref = head_prefactor(
+                    float(meta.cell_volume), int(meta.nk_tot),
+                    int(wfn.nspin), int(meta.nspinor_wfnfile))
+                if live_head_dipole is not None:
+                    head_kwargs = {
+                        "live_head_dipole": live_head_dipole,
+                        "head_pref": pref,
+                    }
+                else:
+                    head_kwargs = {
+                        "head_dipole_path": os.path.join(
+                            config.input_dir, "dipole.h5"),
+                        "head_n_occ": int(meta.nelec),
+                        "head_pref": pref,
+                    }
+        live_kwargs = (
+            dict(live_data=live_data, live_sym=live_sym)
+            if live_data is not None else {}
+        )
         stream = None
         if on_z is not None:
             from lxkit import memory
@@ -778,7 +894,7 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                     gmres_tol=tol, gmres_max_iter=_GMRES_MAX_ITER,
                     probe_chunk=probe_chunk,
                     input_file=input_file, on_z=stream,
-                    **head_kwargs)
+                    **live_kwargs, **head_kwargs)
             finally:
                 _lprog.__exit__(None, None, None)
         else:
@@ -787,7 +903,7 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                 gmres_tol=tol, gmres_max_iter=_GMRES_MAX_ITER,
                 probe_chunk=probe_chunk,
                 input_file=input_file, on_z=None,
-                **head_kwargs)
+                **live_kwargs, **head_kwargs)
     resid = _wedge_field(wedge, _RESIDUAL_FIELDS, np.float64)
     iters = _wedge_field(wedge, _ITERATION_FIELDS, np.int64)
     # AN ABSENT RESIDUAL IS A REFUSAL, NOT A SKIPPED CHECK.  "no residuals
@@ -831,7 +947,9 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
     return wedge
 
 
-def _finalize_ladder_head(wedge, *, config, meta, head_resolver, print_fn=print):
+def _finalize_ladder_head(wedge, *, config, meta, head_resolver, print_fn=print,
+                          wfn=None, wfns=None, efermi_ry=0.0,
+                          install_head_resolver: bool = True):
     """Install the micro-reducible resolvent head without a second fold."""
     from common.production_report import emit_milestone
     from .gw_config import HeadCorrection
@@ -866,16 +984,21 @@ def _finalize_ladder_head(wedge, *, config, meta, head_resolver, print_fn=print)
         ),
     )
     from .qsgw_head import IterationHeadSamples, head_samples_from_s
+    wfn_eff = wfn if wfn is not None else head_resolver.wfn
     samples = head_samples_from_s(
-        xi_long, result.z, wfn=head_resolver.wfn,
+        xi_long, result.z, wfn=wfn_eff,
         meta=meta, config=config, response_kind="micro_reducible",
         source_prefix="bse_resolvent_micro")
+    sig_e = (np.asarray(jax.device_get(wfns.enk[:, wfns.slices.sigma]), dtype=np.float64)
+             if wfns is not None else np.empty((0, 0), dtype=np.float64))
+    sig_f = (np.asarray(jax.device_get(wfns.occ[:, wfns.slices.sigma]), dtype=np.float64)
+             if wfns is not None else np.empty((0, 0), dtype=np.float64))
     resolved = IterationHeadSamples(
         omegas=tuple(complex(z) for z in result.z), samples=samples,
-        sigma_energies_ry=np.empty((0, 0), dtype=np.float64),
-        sigma_occupations=np.empty((0, 0), dtype=np.float64),
-        efermi_ry=0.0)
-    head_resolver.install_samples(samples)
+        sigma_energies_ry=sig_e, sigma_occupations=sig_f,
+        efermi_ry=float(efermi_ry))
+    if install_head_resolver and head_resolver is not None:
+        head_resolver.install_samples(samples)
     return resolved
 
 
@@ -986,9 +1109,17 @@ def _assemble_wedge_w(wc_wedge, V_q, *, sym, centroid_indices, meta,
         # FILE order; V_q and the wedge tables are in the run's packed basis.
         wc_wedge = mu_basis.pack_operator(wc_wedge)
     mu_target = int(np.asarray(tables["sym_perm"]).shape[-1])
+    from common import collectives as _coll
     V_wedge = QirrOperator.of(V_q).at_rows(sym.q_irr_full_idx)
+    _v_restored = None
+    if _coll.is_host_spill(V_wedge):
+        _v_restored = _coll.restore_any_host_spill(V_wedge, consume=False)
+        V_wedge = _v_restored
     W_wedge = _assert_mu_width(
         wc_wedge, mu_target, where=f"W[{label}] wedge") + V_wedge
+    if _v_restored is not None:
+        _coll.release_host_spill(_v_restored)
+        del _v_restored
     cov = policy.measure_covariance(
         W_wedge, q_irr_frac=tables["q_irr_frac"],
         q_irr_full_idx=sym.q_irr_full_idx, sym_mats_k=sym.sym_mats_k,
@@ -1008,7 +1139,7 @@ def _assemble_wedge_w(wc_wedge, V_q, *, sym, centroid_indices, meta,
 def compute_screening_ladder(
     mode, wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta,
     mesh_xy, tensors_filename, head_resolver, head_channel=None,
-    static_only=False, print_fn=print, include_w=True,
+    static_only=False, print_fn=print, include_w=True, live_state=None,
 ):
     """``{role: W_q}`` from the resolvent, for the non-MPA modes.
 
@@ -1030,18 +1161,16 @@ def compute_screening_ladder(
     ``tests/test_w_bse_wiring_closure.py``) -- the RPA arm was a
     wiring-closure-only knob before this axis grew a second member; it is
     now itself a served ``screening_diagrams`` value.
+
+    When ``live_state`` is provided (self-consistent QSGW), the RPA rung,
+    BSE ladder payload, and QP velocity dipoles are assembled in memory from
+    this map's live state without touching ``isdf_tensors_*.h5``.
     """
     diagram_name = _resolvent_diagram_name(include_w)
     requests = screening_requests_for(mode, config)
     if static_only:
         requests = [r for r in requests if r.role == "static"]
     if not requests:
-        # X_ONLY is refused at parse time under both resolvent diagrams;
-        # MPA goes through make_ladder_wc_source under w_bse (refused at
-        # parse time under w_rpa_resolvent -- see
-        # gw_config._W_RPA_RESOLVENT_REFUSALS).  Reaching here with no
-        # request means a mode whose plan is empty asked for a resolvent W
-        # anyway.
         raise ValueError(
             f"compute_screening_ladder: compute_mode = "
             f"{getattr(mode, 'value', mode)} declares no screening "
@@ -1049,12 +1178,54 @@ def compute_screening_ladder(
             f"{diagram_name} W.  MPA's shared frequency walk goes through "
             f"gw.screening_bse.make_ladder_wc_source instead.")
 
-    prepare_ladder_restart(
-        wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
-        centroid_indices=centroid_indices, config=config, meta=meta,
-        mesh_xy=mesh_xy, tensors_filename=tensors_filename,
-        head_resolver=head_resolver, head_channel=head_channel,
-        print_fn=print_fn, include_w=include_w)
+    prepared_live = None
+    live_data = None
+    live_head_dipole = None
+    wfn_eff = (live_state.get("wfn") if live_state is not None else None) or getattr(head_resolver, "wfn", None)
+    if live_state is not None:
+        from bse.bse_loading import build_live_ladder_bse_data
+        from bse.w_ladder import extract_live_head_dipole
+        from .gw_config import HeadCorrection
+        prepared_live = prepare_ladder_live(
+            wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=centroid_indices, config=config, meta=meta,
+            mesh_xy=mesh_xy, head_resolver=head_resolver,
+            head_channel=head_channel,
+            rpa_static_direct_head=live_state.get("rpa_static_direct_head"),
+            wfn=wfn_eff, print_fn=print_fn, include_w=include_w)
+        live_data = build_live_ladder_bse_data(
+            wfns, V_q, prepared_live["W0_rpa_full"], meta=meta, mesh_xy=mesh_xy,
+            whead_rpa_0=prepared_live["whead_rpa_0"],
+            cell_volume=float(meta.cell_volume),
+            include_w=include_w, load_v_full=False, load_v_qirr=True,
+            hoist_m=False)
+        # Drop unfolded full-BZ RPA W0 once live_data holds W_q; retain compact wedge.
+        w0_full = prepared_live.pop("W0_rpa_full")
+        if (w0_full is not prepared_live["W0_rpa_wedge"].values
+                and isinstance(w0_full, jax.Array) and not w0_full.is_deleted()):
+            w0_full.delete()
+        del w0_full
+        if config.head.correction is HeadCorrection.FULL:
+            v_qp = live_state.get("v_qp")
+            if v_qp is None:
+                raise ValueError(
+                    "GATE w_bse_sc_head_requires_velocity: live SC ladder head "
+                    "requires QP-rotated velocity v_qp")
+            live_head_dipole = extract_live_head_dipole(
+                v_qp, live_data["eps_c"], live_data["eps_v"],
+                n_occ=int(meta.nelec),
+                n_val=int(live_data["n_val"]),
+                n_cond=int(live_data["n_cond"]),
+                n_val_pad=int(live_data["n_val_pad"]),
+                n_cond_pad=int(live_data["n_cond_pad"]),
+                mesh_xy=mesh_xy)
+    else:
+        prepare_ladder_restart(
+            wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=centroid_indices, config=config, meta=meta,
+            mesh_xy=mesh_xy, tensors_filename=tensors_filename,
+            head_resolver=head_resolver, head_channel=head_channel,
+            print_fn=print_fn, include_w=include_w)
 
     # THE z-LIST COMES FROM THE ROLE PLAN, not from a second table.
     # cohsex -> [0]; gn_ppm -> [0, i*omega_p].  One source of truth for
@@ -1073,18 +1244,13 @@ def compute_screening_ladder(
     # ONE z AT A TIME: each role's wedge operator is assembled and
     # gated as soon as its z is solved, then dropped, so the resident set is
     # one wedge rather than the (n_z, n_q, mu, mu) stack.
-    W_by_role: dict[str, jax.Array] = {}
+    W_by_role: dict[str, object] = {}
 
     def _deliver(i, _z, wc_z):
         req = requests[i]
         W_q = _assemble_wedge_w(
             wc_z, V_q, sym=sym, centroid_indices=centroid_indices,
             meta=meta, mesh_xy=mesh_xy, label=req.role, print_fn=print_fn)
-        # THE SAME GATE THE RPA PATH RUNS, at the same tolerances.
-        # Hermiticity and W_q = conj(W_{-q}) are EXPECTED to hold for the
-        # resolvent on a TRS deck at omega in {0} u iR; if this fires it is
-        # evidence about the operator, not an inconvenience.  Do not
-        # loosen it (design section 4).
         with timing.section("W.gate", announce=True,
                             label=f"W[{req.role}] ({diagram_name}) "
                                   f"finiteness + hermiticity gate"):
@@ -1095,20 +1261,31 @@ def compute_screening_ladder(
         W_by_role[req.role] = W_q
 
     wedge = _ladder_wedge(
-        tensors_filename, z_list, mesh_xy,
+        None if live_state is not None else tensors_filename, z_list, mesh_xy,
         input_file=getattr(config, "input_file", ""),
         include_w=include_w, print_fn=print_fn,
-        config=config, meta=meta, wfn=head_resolver.wfn, on_z=_deliver)
+        config=config, meta=meta, wfn=wfn_eff, on_z=_deliver,
+        live_data=live_data, live_sym=(sym if live_state is not None else None),
+        live_head_dipole=live_head_dipole)
+    del live_data, live_head_dipole
     # The assembled W's are not returned until the facade's wedge is proven
     # to be this run's wedge.
     _assert_wedge_matches_run(wedge, sym)
-    _finalize_ladder_head(
+    iteration_head = _finalize_ladder_head(
         wedge, config=config, meta=meta, head_resolver=head_resolver,
-        print_fn=print_fn)
+        print_fn=print_fn, wfn=wfn_eff,
+        wfns=(wfns if live_state is not None else None),
+        efermi_ry=float(e_ref),
+        install_head_resolver=(live_state is None))
     if len(W_by_role) != len(requests):
         raise ValueError(
             f"{diagram_name}: the facade delivered {len(W_by_role)} "
             f"z-slabs for a {len(requests)}-frequency request.")
+    if live_state is not None:
+        if iteration_head is not None:
+            W_by_role["iteration_head"] = iteration_head
+        W_by_role["_rpa_static_w"] = prepared_live["W0_rpa_wedge"]
+        W_by_role["_rpa_static_head"] = prepared_live["rpa_iteration_head"]
     return W_by_role
 
 
@@ -1191,6 +1368,7 @@ def make_ladder_wc_source(
 __all__ = [
     "compute_screening_ladder",
     "make_ladder_wc_source",
+    "prepare_ladder_live",
     "prepare_ladder_restart",
     "refuse_fractional_occupations",
 ]

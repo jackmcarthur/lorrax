@@ -535,6 +535,15 @@ class SCMapScreeningArtifacts:
     #: the operands of ``dipole_qsgw.h5`` (``qsgw_head.write_qsgw_dipole``);
     #: ``None`` on a run with no velocity head.
     qsgw_velocity: tuple | None = None
+    #: For SC ``screening_diagrams = w_bse``: this map's RPA static rung
+    #: (compact IBZ ``QirrOperator``) and its static RPA head, persisted once
+    #: as ``W0_qmunu``/``whead`` (stamped ``w_rpa``) after convergence.
+    rpa_static_w: object | None = None
+    rpa_static_head: object | None = None
+    #: For SC ``screening_diagrams = w_bse`` under ``cohsex`` / ``gn_ppm``:
+    #: this map's ladder ``W(0)``, persisted beside ``W0_qmunu`` as
+    #: ``W0_ladder_qmunu``/``whead_ladder`` after convergence.
+    ladder_static_w: object | None = None
 
 
 @dataclass(frozen=True)
@@ -3805,7 +3814,8 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                         + "; inactive velocity rotation=identity")
 
     def _screening(mpa_plan, iteration_head_response, *, producer=None,
-                   quad_override=None, V_q_override=None, **extra_kw):
+                   quad_override=None, e_ref_override=None, V_q_override=None,
+                   **extra_kw):
         """Call the driver-owned producer/reuse provider at one map seam."""
         extra_t = (dict(
             wfns_transverse=wfns_transverse_qp,
@@ -3825,7 +3835,8 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 inputs.config.compute_mode, wfns_qp,
                 inputs.V_q if V_q_override is None else V_q_override,
                 quad=inputs.quad if quad_override is None else quad_override,
-                e_ref=inputs.e_ref, sym=inputs.sym,
+                e_ref=inputs.e_ref if e_ref_override is None else e_ref_override,
+                sym=inputs.sym,
                 centroid_indices=inputs.centroid_indices, config=inputs.config,
                 meta=inputs.meta, mesh_xy=inputs.mesh_xy,
                 run_dir=os.path.join(inputs.input_dir, "tmp", "mpa"),
@@ -3849,6 +3860,16 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         mesh_xy=inputs.mesh_xy, material_class=inputs.material_class,
         tangential_recipe=getattr(inputs.meta, 'tangential_recipe', None))
 
+    from .gw_config import ScreeningDiagrams, coerce_screening_diagrams
+    _sc_diagrams = coerce_screening_diagrams(
+        getattr(inputs.config.screening, "diagrams", ScreeningDiagrams.W_RPA))
+    is_w_bse = (_sc_diagrams is ScreeningDiagrams.W_BSE)
+    if is_w_bse and (entry_occ_state is not None or metal_occ_state is not None
+                     or inputs.material_class == "metal"):
+        raise ValueError(
+            "GATE w_bse_insulators_only: self-consistent screening_diagrams = w_bse "
+            "requires an insulating integer-occupied spectrum on every SC map.")
+
     # Per-iteration QSGW q->0 head.  The opt-in map is stationary even for
     # accelerators that evaluate one carry repeatedly: at iteration zero
     # DeltaH=0 and U=I, so this reconstructs the DFT head through the same
@@ -3860,14 +3881,17 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     iteration_static_head_terms = inputs.static_head_terms
     head_occ_kn = None
     qsgw_velocity = None
+    ladder_live_state = None
     # The four-current bank's velocity on this map (parallel_transport):
     # this map's qp_velocity; None reads the dipole velocity (dft_velocity).
     photon_velocity = None
     pt = getattr(inputs, "parallel_transport", None)
-    fixed_dft_full_head = (inputs.fixed_dft_head_response is not None or
+    fixed_dft_full_head = (not is_w_bse and (
+        inputs.fixed_dft_head_response is not None or
         (pt is None and inputs.config.sigma.w_model == "tangential"
-         and folds_scalar_head(inputs.config)))
-    if pt is not None or fixed_dft_full_head:
+         and folds_scalar_head(inputs.config))))
+    if pt is not None or fixed_dft_full_head or (
+            is_w_bse and inputs.config.head.correction is HeadCorrection.FULL):
         from .head_correction import compute_static_head_terms_from_sample
     if pt is not None:
         from .qsgw_head import (
@@ -3940,7 +3964,72 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                                  correction=None),
                          U_full, wfns_qp.enk[:, :nb_storage],
                          int(pt.nb_logical))
-    if pt is not None and uses_direct_bispinor_tangential_head(inputs.config):
+    if pt is not None and is_w_bse:
+        # Self-consistent W_BSE builds its own micro-reducible Gamma ladder head
+        # from this map's rotated QP velocity and QP energies; only the static
+        # z = 0 RPA direct response is built here (to fold with this map's static
+        # RPA rung W0_rpa for the internal q=0 diagonal head).
+        from .qsgw_head import rotate_velocity_active_to_qp
+        v_qp_ladder = rotate_velocity_active_to_qp(
+            velocity.dft_cart, U_full, mesh=inputs.mesh_xy)
+        rpa_static_direct_head = None
+        if inputs.config.head.correction is HeadCorrection.FULL:
+            rpa_static_direct_head = build_iteration_head_response(
+                velocity,
+                U_full,
+                wfns_qp.enk[:, :nb_storage],
+                head_occ_kn,
+                np.asarray([0.0j], dtype=np.complex128),
+                surface_weight_qp_kn=None,
+                mesh=inputs.mesh_xy,
+                kgrid=tuple(int(n) for n in inputs.wfn.kgrid),
+                bvec_cart=pt.reciprocal_lattice_cart,
+                nb_logical=int(pt.nb_logical),
+                sigma_energies_ry=np.asarray(E_full, dtype=np.float64),
+                efermi_ry=head_efermi_ry,
+                wfn=inputs.wfn,
+                meta=inputs.meta,
+                config=inputs.config,
+                wfns_qp=wfns_qp,
+                eta_ry=None,
+                velocity_kinetic_cart=getattr(pt, "velocity_kinetic_cart", None),
+            )
+            _record_head_block(
+                inputs, int(state.iteration), rpa_static_direct_head,
+                np.asarray(jax.device_get(wfns_qp.enk[:, :nb_storage])))
+        velocity_kind = (
+            "QSGW finite-link covariant velocity" if forward_links is not None
+            else "QSGW interband-commutator velocity"
+            if isinstance(pt, InterbandCommutatorHeadData)
+            else "QP-rotated DFT p-matrix velocity")
+        _record_sc(
+            inputs,
+            f"    SC head: micro-reducible BSE ladder Gamma head on "
+            f"{velocity.label} (nb={pt.nb_logical})")
+        _sc_run().map(int(state.iteration)).head_summary = (
+            f"BSE ladder micro-reducible head ({velocity_kind}, nb={pt.nb_logical})")
+        ladder_live_state = dict(
+            rpa_static_direct_head=rpa_static_direct_head,
+            v_qp=v_qp_ladder,
+            velocity_label=velocity.label,
+            wfn=inputs.wfn,
+            is_sc=True,
+        )
+    elif is_w_bse:
+        if inputs.config.head.correction is HeadCorrection.FULL:
+            raise ValueError(
+                "GATE w_bse_sc_head_requires_velocity: self-consistent "
+                "screening_diagrams = w_bse with head_correction = full "
+                "requires a QP velocity source (sc_head_update = "
+                "parallel_transport, interband_commutator, or dft_velocity).")
+        ladder_live_state = dict(
+            rpa_static_direct_head=None,
+            v_qp=None,
+            velocity_label=None,
+            wfn=inputs.wfn,
+            is_sc=True,
+        )
+    elif pt is not None and uses_direct_bispinor_tangential_head(inputs.config):
         # The four-current bank builds the direct Gamma head from U^H v U of
         # this velocity (response_bank.compute_photon_bank); here only the
         # per-map head block is formed from it.
@@ -4093,10 +4182,18 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         screening_host_staging_plan_for_run,
     )
     _fresh_screening = (screening_reuse is None)
-    _keep_static_w = (
-        not inputs.config.compute_mode.is_pole_route
-        and driver_persists_w0(inputs.config.compute_mode, inputs.config)
+    _keep_ladder_static_w = (
+        is_w_bse
+        and not inputs.config.compute_mode.is_pole_route
         and bool(getattr(inputs.config, "write_restart_tensors", True))
+    )
+    _keep_static_w = (
+        _keep_ladder_static_w
+        or (
+            not inputs.config.compute_mode.is_pole_route
+            and driver_persists_w0(inputs.config.compute_mode, inputs.config)
+            and bool(getattr(inputs.config, "write_restart_tensors", True))
+        )
     )
     _cache = inputs.screening_seed_cache
     _cached_v_host = _cache.get("_v_q_host") if _cache is not None else None
@@ -4105,11 +4202,6 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     if screening_reuse is not None:
         W_by_role = screening_reuse
     elif elementwise_mpa and inputs.quad is None:
-        # The external fit is valid only for the occupation state stamped in
-        # it.  Once the SC spectrum changes, keep its exactly reconstructed
-        # sample geometry but run the canonical producer on this map's live
-        # occupations.  ``build_mpa_fit`` needs only the original frequency
-        # ceiling from the quadrature object when an explicit plan is given.
         from types import SimpleNamespace
         from .mpa import sample_plan as _sample_plan
         from .screening import compute_screening_model as _live_screening
@@ -4123,8 +4215,21 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         _sc_host_plan = None
         _sc_screen_extra = {}
         _v_for_screen = _live_v
-        if inputs.config.compute_mode in (
-                ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
+        if is_w_bse:
+            _sc_screen_extra["ladder_live_state"] = ladder_live_state
+            # Refresh the static minimax quadrature when this map's spectrum
+            # moved off the DFT seed so the static RPA rung W0_rpa[G_n] stays
+            # certified for map n's actual gap and conduction-tail span.
+            if int(state.iteration) > 0 or inputs.initial_state_role != "dft_seed":
+                from .minimax_screening import build_static_quadrature
+                _q_map, _eref_map = build_static_quadrature(
+                    wfns_qp, inputs.config.minimax_config,
+                    print_fn=lambda *_a, **_k: None)
+                _sc_screen_extra["quad_override"] = _q_map
+                _sc_screen_extra["e_ref_override"] = _eref_map
+        if (not is_w_bse
+                and inputs.config.compute_mode in (
+                    ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX)):
             from common import collectives as _coll
             _v_is_already_spill = _coll.is_host_spill(getattr(_live_v, "values", _live_v))
             _sc_host_plan = screening_host_staging_plan_for_run(
@@ -4170,7 +4275,30 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             mpa_plan, iteration_head_response,
             V_q_override=_v_for_screen, **_sc_screen_extra)
 
-    if iteration_head_response is not None:
+    rpa_static_w_map = None
+    rpa_static_head_map = None
+    if is_w_bse and isinstance(W_by_role, dict):
+        rpa_static_w_map = W_by_role.pop("_rpa_static_w", None)
+        rpa_static_head_map = W_by_role.pop("_rpa_static_head", None)
+        if not bool(getattr(inputs.config, "write_restart_tensors", True)):
+            rpa_static_w_map = None
+            rpa_static_head_map = None
+        if inputs.config.head.correction is HeadCorrection.FULL:
+            iteration_head = W_by_role.get("iteration_head")
+            if iteration_head is None:
+                raise RuntimeError(
+                    "GATE w_bse_sc_missing_head: self-consistent W_BSE screening "
+                    "returned no micro-reducible iteration_head")
+            if bool(inputs.config.do_G0):
+                iteration_static_head_terms = compute_static_head_terms_from_sample(
+                    iteration_head.at(0.0 + 0.0j),
+                    occ=np.asarray(wfns_qp.occ[:, :inputs.meta.nb_sigma]),
+                    cell_volume=float(inputs.meta.cell_volume),
+                    nk_tot=int(inputs.meta.nk_tot),
+                )
+        # Release temporary map velocity / static-head carriers before Sigma.
+        ladder_live_state = None
+    elif iteration_head_response is not None:
         iteration_head = finalize_screening_head(
             iteration_head_response, W_by_role, config=inputs.config,
             wfn=inputs.wfn, meta=inputs.meta, mesh_xy=inputs.mesh_xy,
@@ -4257,7 +4385,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     from .ppm_pipeline import release_cusolvermp_workspace
     from .restart_q_storage import take_lr_channels, take_pre_unfold
     release_cusolvermp_workspace(inputs.mesh_xy)
-    if _fresh_screening and not _keep_static_w:
+    # Self-consistent W_BSE retains the map's static RPA rung (rpa_static_w_map)
+    # for final-map W0_qmunu persistence even on tangential routes where no
+    # static ladder role is kept.  Do not wipe its pre-unfold wedge capture or
+    # LR channels before run_sc_driver's single final persist_w0_and_head call.
+    _keep_rpa_static_w = (rpa_static_w_map is not None)
+    if _fresh_screening and not (_keep_static_w or _keep_rpa_static_w):
         take_pre_unfold("W0_qmunu")
         take_lr_channels()
     _consume_screening = (
@@ -4465,11 +4598,16 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 # Restart owns only static W.  Retaining the full role table
                 # would keep a second large probe-frequency W alive for no
                 # consumer in GN/HL-PPM.
-                static_w=(W_by_role.get("static") if _keep_static_w else None),
+                static_w=(W_by_role.get("static")
+                          if (_keep_static_w and not is_w_bse) else None),
                 iteration_head=iteration_head,
                 static_head_terms=iteration_static_head_terms,
                 tangential=W_by_role.get("tangential"),
                 qsgw_velocity=qsgw_velocity,
+                rpa_static_w=rpa_static_w_map,
+                rpa_static_head=rpa_static_head_map,
+                ladder_static_w=(W_by_role.get("static")
+                                 if _keep_ladder_static_w else None),
             ),
             exact_hartree_dft=exact_hartree_dft,
         ),
@@ -5552,6 +5690,10 @@ def _sc_checkpoint_identity(inputs, shape, history_depth):
     identity = dict(deck_sha256=hashlib.sha256("\n".join(lines).encode()).hexdigest(),
                     wfn=str(wfn), carry=[int(v) for v in shape],
                     history_depth=int(history_depth))
+    _diag_id = getattr(getattr(inputs.config, "screening", None), "diagrams", None)
+    _diag_str = str(getattr(_diag_id, "value", _diag_id or "w_rpa"))
+    if _diag_str != "w_rpa":
+        identity["screening_diagrams"] = _diag_str
     if inputs.config.bispinor:
         # A trajectory mapped on another four-current carrier does not continue.
         from common.four_current_model import resolve_four_current_representation
@@ -6882,13 +7024,33 @@ def run_sc_driver(
     else:
         kin_ion = device_put_process_local(np.asarray(kin_ion), kin_sh)
 
+    from .gw_config import ScreeningDiagrams, coerce_screening_diagrams
+    _driver_diagrams = coerce_screening_diagrams(
+        getattr(config.screening, "diagrams", ScreeningDiagrams.W_RPA))
+    if _driver_diagrams is ScreeningDiagrams.W_BSE:
+        from .screening import refuse_w_bse_without_trs
+        refuse_w_bse_without_trs(config, sym)
+        if material_class == "metal":
+            raise ValueError(
+                "GATE w_bse_insulators_only: self-consistent screening_diagrams = w_bse "
+                "refuses metallic systems (material_class = 'metal').")
+
     parallel_transport = load_head_velocity_source(
         config, input_dir, mesh=mesh_xy, sym=sym, wfn=wfn, meta=meta,
         material_class=material_class, print_fn=print_fn)
+    if (_driver_diagrams is ScreeningDiagrams.W_BSE
+            and config.head.correction is HeadCorrection.FULL
+            and parallel_transport is None):
+        raise ValueError(
+            "GATE w_bse_sc_head_requires_velocity: self-consistent "
+            "screening_diagrams = w_bse with head_correction = full requires "
+            "a live QP velocity source (sc_head_update = parallel_transport, "
+            "interband_commutator, or dft_velocity).")
     fixed_dft_head_response = None
     # A metal's frozen head needs its DFT fixed-N state, which the map
     # solves (``_fixed_dft_head_occupation_state``); it is built there.
     if (parallel_transport is None
+            and _driver_diagrams is not ScreeningDiagrams.W_BSE
             and config.head.correction is HeadCorrection.FULL
             and config.sigma.w_model != "tangential"
             and material_class != "metal"):
@@ -7065,7 +7227,54 @@ def run_sc_driver(
         and (mpa or bool(getattr(config, "write_restart_tensors", True)))
     )
     try:
-        if persist_w0:
+        if _driver_diagrams is ScreeningDiagrams.W_BSE:
+            from .gw_output import (
+                persist_ladder_w0, persist_w0_and_head,
+                restart_tensor_writes_enabled, stamp_w0_route,
+            )
+            from file_io.commit_state import agreed_path_exists
+            if (tensors_filename is not None
+                    and restart_tensor_writes_enabled(config, tensors_filename)
+                    and agreed_path_exists(tensors_filename, mesh=mesh_xy)):
+                if screening.rpa_static_w is None:
+                    raise RuntimeError(
+                        "GATE persist_sc_requires_final_static_w: "
+                        "screening.rpa_static_w got: None for SC w_bse; want: "
+                        "accepted final-map RPA static rung W0_rpa.")
+                rpa_config = dataclasses.replace(
+                    config,
+                    screening=dataclasses.replace(
+                        config.screening, diagrams=ScreeningDiagrams.W_RPA))
+                with timing.section("gw_jax.persist_w0"):
+                    persist_w0_and_head(
+                        screening.rpa_static_w,
+                        tensors_filename=tensors_filename,
+                        head_resolver=head_resolver,
+                        iteration_head=screening.rpa_static_head,
+                        config=rpa_config, meta=meta, mesh_xy=mesh_xy,
+                        sym=sym, centroid_indices=centroid_indices,
+                        static_head_only=True, print_fn=print_fn)
+                stamp_w0_route(tensors_filename, config)
+                if screening.ladder_static_w is not None:
+                    with timing.section("gw_jax.persist_ladder_w0"):
+                        persist_ladder_w0(
+                            screening.ladder_static_w,
+                            tensors_filename=tensors_filename,
+                            head_resolver=(screening.iteration_head or head_resolver),
+                            config=config, meta=meta, mesh_xy=mesh_xy,
+                            sym=sym, centroid_indices=centroid_indices,
+                            print_fn=print_fn)
+                else:
+                    from common.production_report import emit_milestone as _emit_ms_w0
+                    log.info(
+                        "  SC Ladder W(0) NOT stored: this route holds no static "
+                        "ladder role (compute_mode = tangential); final-map RPA "
+                        "W0_qmunu retained.")
+                    _emit_ms_w0(
+                        "Retained final-map RPA W0_qmunu (ladder W(0) not stored on tangential route)",
+                        details=(("note", "tangential route holds no static ladder role; final-map RPA W0_qmunu persisted"),),
+                    )
+        elif persist_w0:
             final_w = screening.tangential if mpa else screening.static_w
             if final_w is None:
                 raise RuntimeError(
@@ -7093,9 +7302,10 @@ def run_sc_driver(
     finally:
         from common import collectives as _coll
         from .restart_q_storage import clear_bare_lr_channels
-        _sw_val = getattr(screening.static_w, "values", screening.static_w)
-        if isinstance(_sw_val, _coll.QHostSpill):
-            _coll.release_q_slice(_sw_val, 0, int(_sw_val.shape[0]))
+        for _w_art in (screening.static_w, screening.rpa_static_w, screening.ladder_static_w):
+            _sw_val = getattr(_w_art, "values", _w_art)
+            if _coll.is_host_spill(_sw_val):
+                _coll.release_host_spill(_sw_val)
         if inputs.screening_seed_cache is not None:
             _v_cached = inputs.screening_seed_cache.pop("_v_q_host", None)
             _vc_val = getattr(_v_cached, "values", _v_cached)
@@ -7131,7 +7341,8 @@ def run_sc_driver(
     from .tangential_screening import release_coulomb_cache
     release_coulomb_cache()
     screening = dataclasses.replace(
-        screening, static_w=None, tangential=None, qsgw_velocity=None)
+        screening, static_w=None, tangential=None, qsgw_velocity=None,
+        rpa_static_w=None, rpa_static_head=None, ladder_static_w=None)
     state_final = dataclasses.replace(
         state_final,
         outputs=dataclasses.replace(

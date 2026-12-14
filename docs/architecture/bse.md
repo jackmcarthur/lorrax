@@ -311,9 +311,11 @@ before the two were joined, character for character, on every W route. Per trial
 2. the screened direct W term into the rank's $(\mu_{loc}, \nu_{loc})$ partial
    of $(n_c, n_v, N_k)$ with no collective in the body: on the fused outer
    decode path (`lorrax_mathdx_kconv_klead_outer_decode` / `kdft`), multiple
-   trials share one real `float64` `W_R` load (`output='R'` from `srlr`,
-   halving BSE `W_R` HBM capacity and traffic) with `t_groups` SM wave-tail
-   balancing;
+   trials share one GPU-resident `W_R` load — automatically compressed to real
+   `float64` when `W_R` is verified real on the grid (`maybe_real_w_r`,
+   halving HBM capacity and traffic; `output='R'` from `srlr`) with an
+   automatic `complex128` fallback when imaginary parts are present — with
+   `t_groups` SM wave-tail balancing;
 3. one reduce-scatter back to the `X` layout.
 
 The exchange runs outside the scan: a k-summed encode to
@@ -436,9 +438,13 @@ with XLA scratch 342 MiB flat against 869, 3467 and 6923 MiB at 1, 4 and 8
 trials; $H[X; Y]$ agrees with the ring's to 2.8e-16 relative and the dense
 spectra to 1.4e-14 Ry (synthetic spinor and scalar payloads and the H2⁻
 restart, 1×1 and 2×2).
-`bse_ring_comm.build_bse_ring_matvec_full` remains the screening operator of
-`bse.w_ladder` (`w_bse`, `w_rpa_resolvent`), `bse.bse_w_exact` and
-`bse.w_omega_chain`, and refuses `screening=False`.
+`bse_ring_comm.build_bse_ring_matvec_full` remains the screening operator entry
+point for `bse.w_ladder` (`w_bse`, `w_rpa_resolvent`), `bse.bse_w_exact`, and
+`bse.w_omega_chain` (refusing `screening=False`). On its physical resonant/antiresonant
+branch, it delegates the direct screened rung directly to
+`bse_stack_matvec.make_physical_w_term` and evaluates the exchange term in
+factorized form (sharing the same GPU-resident `W_R`, fused kernels, and trial
+blocking as optical BSE without materializing separate 4-D `M`/`M_A` buffers).
 
 Two builder options carry the finite-$Q$ and head-tensor forms; without them the builder traces what
 it traced before. `partner=True` returns $\mathrm{couple}(X, Y_c, s) = AX + sBY_c$, with the
@@ -846,30 +852,17 @@ same field ([TD-aGW end to end](../how-to/td-agw-workflow.md#circular-drives)).
 
 ## W_BSE: the ladder in GW screening
 
-`screening_diagrams = w_bse` is a GW option: Σ uses the ladder-corrected
-$W^c(z)=C(z-H)^{-1}B$, with density vertices at both ends and a static
-direct rung in $H$ (`gw.screening_bse`, `bse.w_ladder`). The stage persists the RPA W(0), then
-solves the resolvent one z at a time with ψ held 2-D at 1/P, by GMRES with a
-recycled spectral deflation per (q, z) (`bse_gmres.harvest_spectral_deflation`).
-Keys, supported modes and refusals: [input reference](../input_reference.md).
-This changes the screening in $\Sigma=iGW$; it does not add a matching
-self-energy vertex or close the self-consistent Hedin equations.
-
-The optional ring lift closes $W^c=vT(I-T)^{-1}$ through the shared checked
-LU plan and face GEMM. Explicit face transposes preserve the right solve;
-no whole centroid matrix is gathered on every rank. The complete executable
-and native workspace are admitted beside the live response and Coulomb banks.
-A fitting local solve remains available, with the existing mesh provider as
-its capacity backup. `auto` retains `plain` on multiple devices; slopes and
-moments use that full-operator route.
-
-The direct rung scans individual trials within each probe block. Its encoded
-`T(mu,nu,s,s,k)` and FFT/decode scratch are reused, so this largest temporary
-does not acquire the probe-block width. The trial vectors retain their
-distributed conduction/valence layout; the ring encoders move band slices
-without gathering the complete transition window on every rank. Exchange
-and diagonal terms remain batched; their smaller trial/centroid buffers and
-the returned trial block still grow with the probe count.
+`screening_diagrams = w_bse` is a GW option: $\Sigma$ uses the ladder-corrected
+screened interaction $W^c(z) = C(z - H)^{-1}B$, with density vertices at both
+ends and the static RPA direct rung $-W^{\rm RPA}(0)$ in $H$
+(`gw.screening_bse`, `bse.w_ladder`). The stage persists the static RPA $W(0)$
+and solves the BSE resolvent across irreducible $q$ and frequencies $z$.
+Keys, supported modes, and parse refusals live in the
+[input reference](../input_reference.md). This changes the screening inside
+$\Sigma = iGW$; it does not add a matching self-energy vertex or close the
+self-consistent Hedin equations. Solver, preconditioner, probing, and memory
+mechanics are documented below after the physical formulation and applicability
+contracts.
 
 ### Physical resonant and antiresonant branches
 
@@ -968,7 +961,11 @@ replace ladder slopes or moments with RPA values.
 The tangential adapter samples this operator at the ordinary recipe's
 complex supports, supplies its exact slopes and moments to the existing
 constructor, and passes the resulting shared real poles to the unchanged
-Σ executor. Canonical centroid outputs are packed through the run's one
+$\Sigma$ executor. At complex line supports ($\operatorname{Re} z \ne 0$),
+the adapter probes only the active tangential subspace rather than building
+dense $N_\mu \times N_\mu$ matrices (see
+[Direct tangential line-panel probing](#direct-tangential-line-panel-probing)
+below). Canonical centroid outputs are packed through the run's one
 basis owner before fitting. The identity binds the branch convention,
 static-rung digest, head policy and solver tolerance/iteration cap; an RPA bank or another rung cannot
 authenticate as this ladder. The elementwise `mpa` parent handoff remains
@@ -1039,8 +1036,11 @@ is distinct from the body's high-frequency $\mathcal M_1$ above.
 
 `ladder_head_fit` reuses the body recipe's fit/held supports, the incumbent
 MPA span supports, static and imaginary-axis moment observations. Its guards
-use the actual gap and the existing physical supports projected
-onto the consumer eta, with independent midpoint checks. Moment-quadrature
+project supports within the low-energy optical edge $[0, 2E_{\mathrm{gap}}]$
+onto the consumer $\eta$ with independent midpoint checks, while guarding
+higher-energy continuum supports ($> 2E_{\mathrm{gap}}$) along their smooth
+contour height rather than probing finite-k-mesh continuum spikes at
+$\operatorname{Im} z = \eta$. Moment-quadrature
 nodes remain independent observations until selected: after an inverse-moment
 failure, the largest measured contribution to that error becomes one support.
 This avoids near-static/infinity columns that add conditioning loss without
@@ -1064,18 +1064,11 @@ Policy version, supports, solve controls, promotions and budgets are recorded
 in the head provenance; a head is rebuilt and certified even on body restart.
 
 The response-action scalar average currently supports the production slab
-polygon and the ordinary bulk mini-BZ draw. Tangential `w_bse` with a full
+polygon and the ordinary bulk mini-BZ draw (using the GPU-accelerated 3D
+`scalar_resolvent_head` evaluator in [`vcoul`](../services/vcoul.md)).
+Tangential `w_bse` with a full
 head refuses the bulk analytic-sphere option rather than guessing its
 screened response actions. GN-PPM and legacy MPA head paths are unchanged.
-
-### Cost and progress
-
-Per irreducible q and z the stage solves $N_\mu$ probe columns by block GMRES,
-each iteration one ring matvec per column (manual, Ladder vertex corrections
-§2.1). The stage prints its size once (pairs per q, $N_\mu$, q and z counts,
-tolerance and cap) and one line per solved probe block: GMRES iterations
-(mean, max), largest true residual, block wall, elapsed time and the time
-left (`bse.w_ladder.ResolventProgress`; the first block carries the compile).
 
 ### What the time-reversal gate excludes
 
@@ -1118,17 +1111,131 @@ $W^c(z)=W^c(-z)$, which a magnetic reference violates. Lifting it needs an
 ordered-response ladder (both orientations kept, as the ordered RPA bank
 does) and its own certification.
 
-### Self-consistency is a separate, refused extension
+### Self-consistent ladder screening (`qp_solver = self_consistent`, QSGŴ)
 
-The implemented ladder route is single-shot. A self-consistent map would
-need its own current energies, occupied/empty pair window, wavefunctions,
-velocity vertices and freshly screened static rung
-$W^{\rm RPA}[G_n](0)$, followed by a new ladder bank, head and poles before
-evaluating that map's Σ. The resulting map also needs an identity binding
-all of these objects. Reusing the initial rung while updating $G$ defines
-a frozen-kernel approximation, not that self-consistent ladder map.
-`w_bse_self_consistency_unimplemented` therefore remains a refusal; shared
-Σ/pole infrastructure by itself does not certify this extension.
+`screening_diagrams = w_bse` is supported under `qp_solver = self_consistent`
+for `compute_mode = tangential` (full-frequency QSGŴ), `cohsex`, and `gn_ppm`
+on measured-TRS insulators. On every SC map $n$, the loop builds all ladder
+operands live in memory from map $n$'s own rotated wavefunctions `wfns_qp`,
+current QP + scissored-tail energies, freshly screened static RPA rung
+$W^{\rm RPA}[G_n](0)$ and its current-map static RPA head, and (under
+`head_correction = full`) map $n$'s rotated QP velocity dipoles (`sc_head_update`
+in `parallel_transport`, `interband_commutator`, or `dft_velocity`, resolved
+automatically from `parallel_transport.h5` / `dipole.h5` when unnamed).
+Intermediate SC maps never mutate `isdf_tensors_*.h5`; each map binds its own
+current-map identity (`ladder_static_w_sha256`, `ladder_static_head`, and
+`ladder_head_velocity_sha256`) and rebuilds the ladder bank, certified scalar
+head, and tangential poles before evaluating $\Sigma$. At SC convergence,
+`run_sc_driver` persists the accepted final map's RPA static rung `W0_qmunu`
+(stamped `w_rpa`), stamps `gw_screening_diagrams = w_bse`, and (on `cohsex` /
+`gn_ppm`) stores `W0_ladder_qmunu` beside it.
+
+Refusals retained under self-consistency:
+- `GATE w_bse_mpa_sc_unimplemented`: legacy elementwise `compute_mode = mpa`
+  (use `compute_mode = tangential`).
+- `GATE w_bse_sc_head_requires_velocity`: `head_correction = full` with
+  `sc_head_update = off` (freezing unrotated DFT dipoles beside a QP-basis
+  ladder operator is refused).
+- `GATE w_bse_insulators_only` (checked on every SC map if the gap closes or
+  partial occupations appear) and `GATE w_bse_requires_measured_trs`.
+
+The live payload builder handles single-face GW wavefunction storage
+(`1× psi_parent`, where `psi_mun` is omitted on square meshes) via a single
+point-to-point partner swap and supports host- or disk-backed `V_q` sources
+seamlessly.
+
+### Solver mechanics: batched GMRES, 2-level deflation, and Woodbury lift
+
+The subsections above define the physical ladder operator and its certification
+gates. Internally, `bse.w_ladder` and `bse.bse_gmres` evaluate that exact
+operator using four solver optimizations layered thinly over the shared BSE
+matvec:
+
+1. **Shared GPU-resident matvec and `W_R` compression.** The ladder operator
+   reuses `bse_stack_matvec.make_physical_w_term` and factorized exchange
+   directly rather than maintaining a separate 4-D `M`/`M_A` matvec. Its static
+   $W_R$ stays GPU-resident across all frequencies and $q$-points, compressed
+   automatically to real `float64` whenever verified real on the grid (with
+   automatic `complex128` fallback).
+2. **Batched GMRES with Rational-Krylov warm starts.** Probe columns are solved
+   in blocks (up to 96 columns per batch, bounded by the outer trial tile
+   budget) so every fused direct-W kernel amortizes its `W_R` load across
+   multiple columns. When solving a sequence of frequencies at fixed $q$,
+   previous-frequency solutions supply an initial guess $x_0$ via a small
+   Rational-Krylov projection, and the initial residual $r_0$ is assembled
+   analytically without an extra matvec.
+3. **Frequency-independent 2-level deflation preconditioner.** A simple
+   diagonal preconditioner $(z - D)^{-1}$ slows down when low-lying bound
+   excitons or plasmons sit near the imaginary axis. To eliminate those slow
+   modes without rebuilding a preconditioner at every frequency, `bse_gmres`
+   runs one short Block-Arnoldi harvest per irreducible $q$ on the unshifted
+   BSE operator $H$ (shared across all $z$ at that $q$). At each frequency $z$,
+   the preconditioner applies exact diagonal inversion $(z - D)^{-1}$ corrected
+   by a small low-rank Woodbury projection onto the harvested basis (with the
+   left projection matrix $C_z^\dagger$ hoisted outside the GMRES inner loop).
+   Because the subspace is tiny and harvested once per $q$, applying the
+   preconditioner costs a negligible fraction of a BSE matvec while cutting
+   GMRES iterations substantially.
+4. **Woodbury lift (`route = "lift"`).** Splitting $H = H_0 + \eta K^{\rm H}$
+   separates the Hartree exchange rank-$N_\mu$ term from the direct-only
+   operator $H_0 = D - \eta K^{\rm d}$. Solving $(z - H_0)^{-1}$ on the
+   $N_\mu$ density vertices and closing the Hartree Dyson equation
+   $W^c = v T (I - T)^{-1}$ via batched LU / face GEMM removes the strong
+   long-range plasmon eigenvalues from the iterative solver; at $z = 0$, the
+   static response uses the exact $z = 0$ bilinear identity. The `auto` route
+   selects `lift` or `plain` based on the run geometry; both compute the exact
+   same operator, slopes, and moments to the requested true-residual tolerance.
+
+### Direct tangential line-panel probing
+
+In `compute_mode = tangential`, imaginary-axis supports supply dense
+$N_\mu \times N_\mu$ matrices, whereas complex line supports
+($\operatorname{Re} z \ne 0$) enter the tangential pencil only through a narrow
+panel of dominant singular directions $Q$ (typically $r \sim 8\text{--}16$
+columns; see [Tangential model §3](tangential_model.md#3-directions)).
+Building all $N_\mu$ columns at every line support would waste most of the
+solver time on discarded directions. `gw.ladder_tangential` therefore probes
+each line support directly:
+
+1. **Pure-diagonal surrogate direction finder.** At each line support $z$, a
+   cheap $G_q$-invariant diagonal surrogate $W_{\rm surr}(z)$ (built without
+   deflation so in-subspace plasmon modes cannot leak into the probing basis)
+   identifies an oversampled set of candidate directions ($r_{\rm ov} = 12\text{--}16$).
+   The probe count is automatically closed across crystal-degenerate multiplets
+   so symmetry doublets or triplets are never split at the cutoff.
+2. **Exact probing and Rayleigh–Ritz SVD alignment.** The exact ladder
+   resolvent is solved only on those $r_{\rm ov}$ probe columns (rather than
+   all $N_\mu$), and a small Rayleigh–Ritz SVD rotates the probed span onto the
+   exact dominant singular vectors of $W^c_q(z)$ before trimming to the active
+   rank.
+3. **Per-$q$ reciprocity and zero-Solve-2 confluent slopes.** The conjugate
+   line direction uses $\bar Q$ at TRIM $q$-points (where $W_q(z)$ is complex
+   symmetric) and the solved output $O_1 = W^c_q(z) Q$ at non-TRIM $q$-points.
+   Exact confluent slopes $\partial_z W^c_q(z) Q = -C(z - H)^{-2} B Q$ are
+   evaluated directly from the two value-solve vectors via the $\Sigma_z$-bilinear
+   identity, eliminating a separate second GMRES solve for slopes.
+4. **Omitted held-out solves.** Because the line supports are probed directly
+   and dense imaginary-axis samples already anchor the fit, redundant held-out
+   sample solves are omitted (`held_samples_omitted = true`); model acceptance
+   continues to enforce the exact passivity, high-frequency moment, evenness,
+   and reciprocity gates.
+
+### Memory envelope, scaling regime, and progress
+
+`screening_diagrams = w_bse` targets modest correlated systems (up to roughly
+30 atoms on a single 4-GPU NVLink node) where static $W_R$ stays GPU-resident
+throughout the solve rather than streaming over PCIe or disk. Before launching
+the resolvent loop, `w_ladder` evaluates the live memory envelope (`W_R`, trial
+and Krylov blocks, and Woodbury workspace) and refuses upfront with
+`GATE w_bse_memory_limit` — reporting the measured footprint and practical
+remedies — rather than silently hitting an out-of-memory failure mid-solve.
+With direct line probing active, dense imaginary-axis solves account for the
+majority (~70%) of `w_bse` runtime.
+
+Progress and timing telemetry follow the standard GW/BSE format: the stage logs
+its operator dimensions, route, tolerance, and cap once, followed by per-block
+and per-`q` `ResolventProgress` / `LoopProgress` updates (GMRES mean/max
+iterations, worst true residual, wall time, and ETA) and a stage timing summary.
 
 ## Refusals
 
@@ -1141,6 +1248,10 @@ a frozen-kernel approximation, not that self-consistent ladder map.
 | `GATE bse_ladder_w0` | `restart_bundle.require_ladder_w0` (`bse_loading`, `read_bse_payload`) | `bse_screening_diagrams = w_bse` on a file without a ready `W0_ladder_qmunu` stamped `w_bse` and its `whead_ladder`, or with a rebuilt static W |
 | `GATE bse_ladder_w0_fine_grid` | `bse_loading.load_bse_data_from_restart_sharded` | `bse_screening_diagrams = w_bse` with `kgrid_fine` |
 | `GATE w_bse_bispinor_uncertified` | `gw_config.refuse_unsupported_screening_diagrams` (GW parse) | `screening_diagrams = w_bse` with `bispinor = true`: the ladder is certified on scalar and two-component references only |
+| `GATE w_bse_memory_limit` | `bse.w_ladder` (pre-solve memory guard) | GPU-resident `W_R` plus batched GMRES / Krylov / lift scratch exceeds the single-node device memory envelope |
+| `GATE w_bse_mpa_sc_unimplemented` | `gw_config.refuse_unsupported_screening_diagrams` | `screening_diagrams = w_bse` with `qp_solver = self_consistent` and legacy elementwise `compute_mode = mpa` (use `tangential`) |
+| `GATE w_bse_sc_head_requires_velocity` | `gw_config` / `gw.sc_iteration` | `screening_diagrams = w_bse` under `qp_solver = self_consistent` with `head_correction = full` and `sc_head_update = off` |
+| `GATE ladder_tangential_reciprocity` | `gw.ladder_tangential` | TRIM transpose symmetry or non-TRIM reciprocity violation on probed tangential ladder panels |
 | `GATE bsemat_ladder_w0` | `bsemat_export.export_w0_provenance` | the bsemat export with `bse_screening_diagrams = w_bse`: the export's head split reads the RPA head tensor and wings |
 | `GATE bse_static_w_inputs` | `static_screening.build_static_w_from_restart` | a rebuild without `-i` |
 | `GATE bse_static_w_bispinor_sectors` | the same | a four-current bundle without W0: the BSE has no packed CC/CT/TC/TT handoff, and a scalar rebuild would omit the coupled sectors |
@@ -1193,7 +1304,6 @@ a frozen-kernel approximation, not that self-consistent ladder map.
 | `GATE bse_head_override` | `bse_head` | `vhead` or `whead_0freq` in the input file with an empty or non-numeric value |
 | `GATE bse_q0_head` | `bse_loading.load_bse_data_from_restart_sharded` | the ISDF tensor file lacks a piece of the $q = 0$ head the load needs: the head vector `G0_mu_nu`, the cell volume, or a head value; the message names the piece |
 | `GATE exb_htransform_on_grid` | `bse.exciton_bands` (the on-grid check of the htransform conduction cache) | the largest on-grid conduction-energy error $\max\lvert\Delta\varepsilon_c\rvert$ at or above 0.05 Ry, or a smallest overlap singular value at or below 0.5, against the stored grid; the message gives both numbers |
-vert \ge 0.05$ Ry or minimum overlap singular value $\le 0.5$ against the stored grid; the message gives both numbers |
 
 ## Limits
 

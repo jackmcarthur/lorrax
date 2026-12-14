@@ -796,7 +796,14 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
                 error = exc
             agree_io_error(error, path=root / 'sectors.json', stage='tangential.published_handle')
             _mark_photon_head(handle, config)
-            return dict(tangential=handle)
+            published = dict(tangential=handle)
+            if bank_source is not None and "rpa_artifacts" in bank_source:
+                rpa_w, rpa_head = bank_source["rpa_artifacts"]()
+                if rpa_w is not None:
+                    published["_rpa_static_w"] = rpa_w
+                if rpa_head is not None:
+                    published["_rpa_static_head"] = rpa_head
+            return published
         tables = _tangential_tables(meta, sym, centroid_indices, meta.mu_basis.lattice)
     if resume_constructor == "committed":
         coulomb = None
@@ -1037,4 +1044,10 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
         rank0_transaction(
             summary, stage="tangential.construction_receipt",
             write=lambda: summary.write_text(_json(compact) + "\n"))
+        if bank_source is not None and "rpa_artifacts" in bank_source:
+            rpa_w, rpa_head = bank_source["rpa_artifacts"]()
+            if rpa_w is not None:
+                result["_rpa_static_w"] = rpa_w
+            if rpa_head is not None:
+                result["_rpa_static_head"] = rpa_head
         return result

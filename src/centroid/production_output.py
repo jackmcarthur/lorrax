@@ -134,6 +134,12 @@ def resolve_sigma_ncond(args, wfn, print_fn=print) -> None:
     """
     deck = getattr(args, "sigma_deck", None)
     if deck is not None:
+        if str(deck.get("screening_diagrams", "w_rpa")).strip().lower() == "w_bse":
+            # w_bse evaluates c x c' direct-kernel pair densities across the
+            # entire screening manifold, so leave sigma_ncond unset to select
+            # centroids on the full square [0, top) x [0, top).
+            args.sigma_ncond = None
+            return
         from gw.gw_config import resolve_band_request
         args.sigma_ncond = int(resolve_band_request(deck, wfn, print_fn)["ncond"])
 
