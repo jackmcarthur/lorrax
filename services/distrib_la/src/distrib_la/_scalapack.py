@@ -250,8 +250,8 @@ def distributed_eigh(
 Host-platform (JAX CPU backend) twin of the cuSOLVERMp batched solve — the
 portable backend for the ``distributed_lu`` axis.  Identical call contract:
 
-    A : (Nq, N, N)     P(None, 'x', 'y')   (donated — factored in place)
-    B : (Nq, N, NRHS)  P(None, 'x', 'y')
+    A : (Nq, N, N)     P(None, 'x', 'y')   (preserved unless donate=True)
+    B : (Nq, N, NRHS)  P(None, 'x', 'y')   (preserved unless donate=True)
     X : same shape/sharding as B
 
 The BLACS grid is built on the mesh context's rank-remapped MPI comm ("C"
@@ -300,11 +300,15 @@ def batched_distributed_solve_lu(
     B: jax.Array,
     *,
     mesh: Mesh,
+    donate: bool = False,
 ) -> jax.Array:
     """Solve ``A[q] X[q] = B[q]`` via per-q ScaLAPACK ``getrf`` + ``getrs``.
 
-    See the module docstring for the sharding contract.  ``A`` is donated
-    (the LU factors scribble over its buffer); pivots stay internal.
+    See the module docstring for the sharding contract.  When ``donate=False``
+    (default), ``A`` and ``B`` remain live and valid after the call; when
+    ``donate=True``, both are donated on eager calls.  Inside an outer trace
+    (``jax.jit`` / ``shard_map``), invokes the ``shard_map`` body directly with
+    zero nested ``donate_argnums``.
     """
     if A.ndim != 3 or A.shape[1] != A.shape[2]:
         raise ValueError(
@@ -356,10 +360,10 @@ def batched_distributed_solve_lu(
         g = n // gmax                      # square block (MB_A == NB_A)
     nb_b = nrhs // Py if Py > 1 else nrhs
 
-    key = ("scalapack_lu", _mesh_key(mesh), A.dtype,
-           nq, n, nrhs, g, nb_b, int(ctx_key))
-    jit_solve = _JIT_CACHE.get(key)
-    if jit_solve is None:
+    is_traced = isinstance(A, jax.core.Tracer) or isinstance(B, jax.core.Tracer)
+    do_donate = bool(donate)
+
+    def _build_solve(*, return_dead: bool = False):
         X_local_T = jax.ShapeDtypeStruct((nq, nrhs // Py, n // Px), B.dtype)
         LU_local_T = jax.ShapeDtypeStruct((nq, n // Py, n // Px), A.dtype)
         attrs = dict(nq=nq, n=n, nrhs=nrhs, g=g, nb_b=nb_b,
@@ -367,21 +371,44 @@ def batched_distributed_solve_lu(
 
         @partial(shard_map, mesh=mesh,
                  in_specs=(P(None, "x", "y"), P(None, "x", "y")),
-                 out_specs=P(None, "x", "y"),
+                 out_specs=((P(None, "x", "y"), P(None, "x", "y"))
+                            if return_dead else P(None, "x", "y")),
                  check_vma=False)
         def _solve(local_A, local_B):
             # Inner transpose: row-major shard → col-major local block
             # (same convention as every FFI wrapper).
             local_A_T = jnp.transpose(local_A, (0, 2, 1))
             local_B_T = jnp.transpose(local_B, (0, 2, 1))
-            # The factors overwrite A and X overwrites B, both declared.
-            X_T, _ = jax.ffi.ffi_call(
+            # The factors overwrite A_T and X overwrites B_T, both declared.
+            X_T, LU_T = jax.ffi.ffi_call(
                 _SOLVE_LU_TARGET, (X_local_T, LU_local_T),
                 input_output_aliases={0: 1, 1: 0},
             )(local_A_T, local_B_T, **attrs)
-            return jnp.transpose(X_T, (0, 2, 1))
+            X = jnp.transpose(X_T, (0, 2, 1))
+            if return_dead:
+                # Zero-copy reshape keeps LU_T at A's exact local shape so XLA
+                # can alias BOTH donated inputs (B -> X, A -> lu_dead) without
+                # an extra transpose; caller deletes lu_dead immediately.
+                return X, jax.lax.reshape(LU_T, local_A.shape)
+            return X
 
-        jit_solve = jax.jit(_solve, donate_argnums=(0, 1))
+        return _solve
+
+    if is_traced:
+        return _build_solve()(A, B)
+
+    key = ("scalapack_lu", _mesh_key(mesh), A.dtype,
+           nq, n, nrhs, g, nb_b, int(ctx_key), do_donate)
+    jit_solve = _JIT_CACHE.get(key)
+    if jit_solve is None:
+        jit_solve = jax.jit(
+            _build_solve(return_dead=do_donate),
+            donate_argnums=(0, 1) if do_donate else (),
+        )
         _JIT_CACHE[key] = jit_solve
 
+    if do_donate:
+        X, lu_dead = jit_solve(A, B)
+        lu_dead.delete()
+        return X
     return jit_solve(A, B)

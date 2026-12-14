@@ -1561,8 +1561,9 @@ def _enforce_gpu_placement() -> None:
     import numpy as np
     from common.collectives import all_gather_processes
 
+    from lxkit import device_vendor
     gpus = [device for device in jax.local_devices()
-            if device.platform in ("gpu", "cuda", "rocm")]
+            if device.platform == "gpu" or device_vendor(device) in ("cuda", "rocm")]
     if len(gpus) > 1 and jax.process_count() > 1:
         raise RuntimeError(
             f"GATE one_gpu_per_process: process {jax.process_index()} of "
@@ -3324,16 +3325,14 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None,
 
 
 def _device_memory_facts(device, total, *, verbose: bool = True) -> dict:
-    """Memory rule on this card; with ``verbose=True``, also max outside-pool
-    bytes across processes after communicator warm-up (diagnostic only)."""
+    """Memory rule on this card; with ``verbose=True``, also local outside-pool
+    bytes after communicator warm-up (diagnostic only; never enters a collective
+    under rank-local ``verbose``)."""
     worst = -1
     if verbose:
-        import numpy as np
-        from common.collectives import all_gather_processes
         from .xla_memory import outside_pool_bytes
         outside = outside_pool_bytes(getattr(device, "local_hardware_id", 0) or 0)
-        worst = int(np.max(np.asarray(all_gather_processes(
-            np.asarray(-1 if outside is None else outside, dtype=np.int64)))))
+        worst = -1 if outside is None else int(outside)
     reservation = pool_reservation_bytes(total) if total else None
     from common.gpu_utils import device_budget_bytes
     return {"total": total, "headroom": None if not total else total - reservation,
@@ -3349,7 +3348,7 @@ def device_memory_summary(d: dict | None) -> tuple[str | None, str | None]:
     if not d or not d.get("total"):
         return None, None
     out = d.get("outside_max")
-    seen = "unread" if out is None else f"{out / 1e9:.2f} GB (max over ranks)"
+    seen = "unread" if out is None else f"{out / 1e9:.2f} GB (rank 0)"
     line = (f"card {d['total'] / 1e9:.2f} GB | pool {d['reservation'] / 1e9:.2f} GB "
             f"({d['headroom'] / 1e9:.2f} GB outside it) | budget "
             f"{d['budget'] / 1e9:.2f} GB | outside the pool after warm-up {seen}")

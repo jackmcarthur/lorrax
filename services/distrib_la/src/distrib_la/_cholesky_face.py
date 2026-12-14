@@ -106,16 +106,24 @@ def cholesky_factor(
     mesh: Mesh,
     backend: str = "auto",
     transposed: bool = False,
+    donate: bool = False,
 ):
     """Factor Hermitian positive-definite stack ``A (nq, N, N)`` on the 2D face.
 
     Returns ``(L_handle, backend_name)``.  Pass ``L_handle`` directly into
     :func:`cholesky_solve` for repeated triangular solves with zero extra
-    factorizations and zero permutation mismatch.
+    factorizations and zero permutation mismatch.  ``A`` is preserved by default
+    (``donate=False``); pass ``donate=True`` to donate ``A`` in place on
+    ``backend='cusolvermp'`` (safely ignored on ``native2d``).
     """
     bk = resolve_cholesky_face_backend(mesh, backend)
     if bk == "cusolvermp":
-        return batched_distributed_cholesky(A, mesh=mesh, transposed=bool(transposed)), "cusolvermp"
+        return (
+            batched_distributed_cholesky(
+                A, mesh=mesh, transposed=bool(transposed), donate=bool(donate),
+            ),
+            "cusolvermp",
+        )
     if transposed:
         raise ValueError("cholesky_factor(transposed=True) is only supported on backend='cusolvermp'")
     return native2d_cholesky(A, mesh=mesh), "native2d"
@@ -149,12 +157,14 @@ def cholesky_solve(
     *,
     mesh: Mesh,
     backend: str = "auto",
+    donate: bool = False,
 ) -> jax.Array:
     """Solve ``A[q] X[q] = B[q]`` on ``P(None, 'x', 'y')`` reusing ``L`` from :func:`cholesky_factor`.
 
     When ``L`` is real ``float64`` (e.g. a real-symmetric TRIM ``q`` factor) and ``B`` is complex
     ``complex128``, solves ``[Re(B), Im(B)]`` in one real ``dpotrs`` call with zero extra
-    communication and recombines ``Re(X) + i Im(X)``.
+    communication and recombines ``Re(X) + i Im(X)``.  ``B`` is preserved by default
+    (``donate=False``); pass ``donate=True`` to donate ``B`` in place on ``cusolvermp``.
     """
     l_raw = L.raw if isinstance(L, CusolverMpBatchedLowerL) else L
     if (jnp.issubdtype(l_raw.dtype, jnp.floating)
@@ -163,20 +173,24 @@ def cholesky_solve(
         b_real = split_fn(B).astype(l_raw.dtype)
         try:
             x_real = (
-                batched_distributed_potrs(L, b_real, mesh=mesh)
+                batched_distributed_potrs(L, b_real, mesh=mesh, donate=True)
                 if isinstance(L, CusolverMpBatchedLowerL)
                 else native2d_potrs(L, b_real, mesh=mesh)
             )
         finally:
-            if isinstance(b_real, jax.Array) and not b_real.is_deleted():
+            if (not isinstance(b_real, jax.core.Tracer)
+                    and isinstance(b_real, jax.Array)
+                    and not b_real.is_deleted()):
                 b_real.delete()
         try:
             return join_fn(x_real)
         finally:
-            if isinstance(x_real, jax.Array) and not x_real.is_deleted():
+            if (not isinstance(x_real, jax.core.Tracer)
+                    and isinstance(x_real, jax.Array)
+                    and not x_real.is_deleted()):
                 x_real.delete()
     if isinstance(L, CusolverMpBatchedLowerL):
-        return batched_distributed_potrs(L, B, mesh=mesh)
+        return batched_distributed_potrs(L, B, mesh=mesh, donate=bool(donate))
     return native2d_potrs(L, B, mesh=mesh)
 
 

@@ -219,7 +219,9 @@ def _singular_values(evals):
 def _normal_svd(A, eigh):
     """Ascending singular values and right singular vectors from eigh(A.H @ A)."""
     evals, v = eigh(_normal_matrix(A))
-    return _singular_values(evals), v
+    s = _singular_values(evals)
+    vec_fin = jnp.all(jnp.isfinite(v), axis=(-2, -1))
+    return jnp.where(vec_fin[..., None], s, jnp.nan), v
 
 
 @lru_cache(maxsize=8)
@@ -232,7 +234,8 @@ def _retry_batch_normal(mesh):
     """
     from distrib_la._batch_reshard import _replicate_batch_vector
     from distrib_la._result_check import native_eigh, native_eigh_jacobi
-    solver = native_eigh_jacobi if mesh.devices.flat[0].platform == "gpu" else native_eigh
+    from distrib_la.resolve import mesh_is_cpu
+    solver = native_eigh if mesh_is_cpu(mesh) else native_eigh_jacobi
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     batch = P(("x", "y"), None, None)
 
@@ -256,7 +259,11 @@ def _retry_batch_normal(mesh):
                     lambda: (jnp.full_like(s, jnp.where(scale == 0, 0., jnp.nan)),
                              jnp.eye(a.shape[-1], dtype=a.dtype)))
 
-            return jax.lax.cond(jnp.all(jnp.isfinite(s)), lambda: (s, v), recover)
+            return jax.lax.cond(
+                jnp.all(jnp.isfinite(s)) & jnp.all(jnp.isfinite(v)),
+                lambda: (s, v),
+                recover,
+            )
 
         new_s, new_v = jax.lax.map(row, (w, local_s, vectors))
         return _replicate_batch_vector(new_s, px=px, py=py), new_v
@@ -670,7 +677,9 @@ def _direction_svd_kernel(eigh_plan, ndim, tau=None):
 
     @jax.jit(out_shardings=(rep, tile))
     def spectrum(mu, v, scale):
-        return unstack(_singular_values((mu - 1) * scale[..., None] if shifted else mu), v)
+        s = _singular_values((mu - 1) * scale[..., None] if shifted else mu)
+        vec_fin = jnp.all(jnp.isfinite(v), axis=(-2, -1))
+        return unstack(jnp.where(vec_fin[..., None], s, jnp.nan), v)
 
     def extract(w):
         if eigh_plan.stack_route(stack(w).shape, w.dtype, "normal_eigh").route == ROUTE_BATCH_RESHARD:

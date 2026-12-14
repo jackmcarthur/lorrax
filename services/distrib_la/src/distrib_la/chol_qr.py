@@ -29,7 +29,7 @@ import jax
 import jax.numpy as jnp
 from lxkit import ordered_psum
 
-from distrib_la.local_eigh import eigh_local
+from distrib_la._result_check import native_eigh
 
 __all__ = [
     "chol_qr2",
@@ -210,7 +210,7 @@ def batched_gram_right_svd(Y):
     if Y.ndim < 2:
         raise ValueError(f"batched_gram_right_svd: expected rank >= 2, got shape {Y.shape}")
     gram = _sym(jnp.matmul(_herm(Y), Y))
-    lam, u = eigh_local(gram)
+    lam, u = native_eigh(gram)
     lam_desc = lam[..., ::-1]
     u_desc = u[..., ::-1]
     s = jnp.sqrt(jnp.maximum(lam_desc, 0.0))
@@ -298,8 +298,8 @@ def batched_hermitian_subspace_eigh(
         return vals, vecs
 
     if ell >= n:
-        w, v = eigh_local(_sym(A))
-        ok_all = jnp.ones(batch_shape, dtype=bool)
+        w, v = native_eigh(_sym(A))
+        ok_all = jnp.all(jnp.isfinite(w), axis=-1) & jnp.all(jnp.isfinite(v), axis=(-2, -1))
         return _pack(w[..., ::-1], v[..., ::-1], ok_all)
 
     n_batch = math.prod(batch_shape) if batch_shape else 1
@@ -337,7 +337,7 @@ def batched_hermitian_subspace_eigh(
     def _ritz(x_cur, step_idx):
         y_cur = jnp.matmul(a_flat, x_cur)
         h_cur = _sym(jnp.matmul(_herm(x_cur), y_cur))
-        mu, u = eigh_local(h_cur)
+        mu, u = native_eigh(h_cur)
         mu = mu[..., ::-1]
         u = u[..., ::-1]
         v_cur = jnp.matmul(x_cur, u)
@@ -362,7 +362,11 @@ def batched_hermitian_subspace_eigh(
         # significant negative mode enters the dominant subspace.
         psd_ok = mu[:, -1] >= -1e-8 * v_norm[:, 0]
         nonzero_ok = (v_norm[:, 0] > 0.0) | is_zero_a
-        finite_ok = jnp.all(jnp.isfinite(mu), axis=-1) & jnp.isfinite(row_res)
+        finite_ok = (
+            jnp.all(jnp.isfinite(mu), axis=-1)
+            & jnp.all(jnp.isfinite(u), axis=(-2, -1))
+            & jnp.isfinite(row_res)
+        )
         row_ok = (row_res <= tol_val) & psd_ok & nonzero_ok & finite_ok
         can_iter = psd_ok & finite_ok
         if mask_flat is not None:
@@ -387,10 +391,14 @@ def batched_hermitian_subspace_eigh(
 
         def _fallback_eigh(_):
             a_safe = jnp.where(ok_fin[:, None, None], eye_n[None, :, :], _sym(a_flat))
-            w_all, q_all = eigh_local(a_safe)
+            w_all, q_all = native_eigh(a_safe)
+            fb_ok = (
+                jnp.all(jnp.isfinite(w_all), axis=-1)
+                & jnp.all(jnp.isfinite(q_all), axis=(-2, -1))
+            )
             m_fb = jnp.where(ok_fin[:, None], mu_fin, w_all[:, ::-1][:, :ell])
             v_fb = jnp.where(ok_fin[:, None, None], v_fin, q_all[:, :, ::-1][:, :, :ell])
-            return m_fb, v_fb, jnp.ones((n_batch,), dtype=bool)
+            return m_fb, v_fb, ok_fin | fb_ok
 
         mu_fin, v_fin, ok_fin = jax.lax.cond(
             jnp.all(ok_fin),
@@ -462,6 +470,10 @@ def distributed_chol_qr2(rows, axes, *, fallback_qr=None, rcond: float | None = 
         flat_in = rows_in.reshape(width, -1)
         q_local, r_local = jnp.linalg.qr(flat_in.T, mode="reduced")
         r_stack = jax.lax.all_gather(r_local, axes, axis=0, tiled=True)
+        if int(r_stack.shape[0]) < width:
+            raise ValueError(
+                f"distributed_chol_qr2: global vector length {int(r_stack.shape[0])} < width {width}"
+            )
         q_small, r_out = jnp.linalg.qr(r_stack, mode="reduced")
         height = r_local.shape[0]
         start = jax.lax.axis_index(axes) * height

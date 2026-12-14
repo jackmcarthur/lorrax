@@ -293,15 +293,17 @@ def _prepared_native(a, b, c, *, active_bounds, alpha, beta):
     return result
 
 
-def _panel_contraction(mesh, active=True):
+def _panel_contraction(mesh, active=True, *, fp64=True):
     """``(left, right, bounds, c, weights=None, conj_b=False, alpha=1, beta=None)``:
     ``beta * c + alpha * left[:, :, lo:hi] @ diag(weights) @ op(right[:, lo:hi])`` per row
     (``c=None``: fresh product; ``conj_b=True``: ``conj(right)`` on load),
     accumulating in place (``c`` aliased to the result).
     ``active=False`` on GPU uses the prepared cuBLAS/rocBLAS target for full-K
-    in-place accumulation (no host bounds read, no stream sync)."""
+    in-place accumulation (no host bounds read, no stream sync).  Both native
+    device handlers are FP64/C128-only, so ``fp64=False`` always uses the pure
+    JAX active/matmul route."""
     platform = mesh_platform(mesh)
-    route = active_local_route(platform)
+    route = active_local_route(platform) if fp64 else "xla"
     if not active and route == "device":
         from .loader import probe_target
         usable, reason = probe_target(_PREPARED_TARGET, platform)
@@ -334,8 +336,8 @@ def _panel_contraction(mesh, active=True):
         from ._active_local import active_local_matmul
 
         def contract(left, right, bounds, c, *, weights=None, conj_b=False, alpha=1.0, beta=None):
-            a_val = np.complex128(alpha)
-            b_val = np.complex128(0.0 if c is None else (1.0 if beta is None else beta))
+            a_val = complex(alpha)
+            b_val = complex(0.0 if c is None else (1.0 if beta is None else beta))
             if conj_b and right.dtype.kind == "c":
                 right = jnp.conj(right)
             if bounds is None:
@@ -375,7 +377,7 @@ def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
     moved in the one exchange.
     """
     from ._batch_reshard import local_batch
-    contract = _panel_contraction(mesh)
+    contract = _panel_contraction(mesh, fp64=(b.dtype in (jnp.float64, jnp.complex128)))
     bounds = bounds.astype(jnp.int32)
 
     def gram(b, c, w, limits):
@@ -427,7 +429,7 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     # In-place GEMM accumulation whenever active, accumulating into caller C
     # (including 2x2 meshes where n_panel <= 2), or >= 3 panels (FP64/C128 for native device FFI).
     in_place = active or (fp64 and (accumulate or n_panel >= 3))
-    contract = _panel_contraction(mesh, active) if in_place else None
+    contract = _panel_contraction(mesh, active, fp64=fp64) if in_place else None
     owner = np.arange(p, dtype=np.int32)[None, :]
     position = np.arange(width, dtype=np.int32)
 

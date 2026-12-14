@@ -18,11 +18,11 @@ from lxkit import device_vendor
 from lxkit import ordered_psum
 
 from distrib_la._active_local import interval_rows
+from distrib_la._result_check import checked_local_eigh
 from distrib_la.active_subspace import (LocalSubspacePlan, _orthogonalization_range, native_fields,
                                        native_leg, plan_local_subspace)
 from distrib_la.chol_qr import batched_chol_qr2, distributed_chol_qr2
 from distrib_la.loader import probe_target
-from distrib_la.local_eigh import eigh_local
 
 
 #: Subspace provider by ``lxkit`` leg key -- a backend preference of this
@@ -229,10 +229,13 @@ class XlaSubspacePlan:
                 a = jnp.where(inside[:, None] & inside[None, :], h[:size, :size], 0)
                 # The lower triangle is the matrix (LAPACK's UPLO='L', as the host route).
                 a = jnp.tril(a) + jnp.conj(jnp.tril(a, -1)).T
+                a = 0.5 * (a + jnp.conj(a.T))
                 bound = jnp.max(jnp.sum(jnp.abs(a), axis=1))
                 shift = jnp.where(bound > 0, 2 * bound, 1.0)
-                a = a + jnp.diag(jnp.where(inside, 0.0, shift)).astype(a.dtype)
-                w, v = eigh_local(a, UPLO='L', symmetrize_input=False)
+                idx = jnp.arange(size, dtype=shift.dtype)
+                sentinels = shift * (1.0 + idx / float(max(size, 1)))
+                a = a + jnp.diag(jnp.where(inside, 0.0, sentinels)).astype(a.dtype)
+                w, v = checked_local_eigh(a)
                 n = min(size, b)
                 values = jnp.full((b,), jnp.inf, jnp.float64).at[:n].set(w[:n])
                 vectors = jnp.zeros((cap, b), jnp.complex128).at[:size, :n].set(v[:, :n])

@@ -1191,18 +1191,20 @@ _IMPL: dict[tuple[str, str], dict[str, Any]] = {
 #: this module has no business duplicating.
 _NATIVE_CALLABLE = {"eigh": lambda A, *a, **k: native_eigh(A)}
 
-#: Which operands an op DONATES.  Declared per OP, not per backend: the
-#: caller has to know whether its buffers survive the call before it knows
-#: which library will run, and "it depends on the backend" is not an answer
-#: a call site can act on.  ``solve_lu`` donates BOTH A and B (the LU
-#: factors scribble over A; the solve is in-place on B); the eigh backends
-#: donate nothing (``pXheevd`` destroys its input, so the handler stages
-#: each q into scratch, and the cuSOLVERMp wrapper has neither
-#: ``donate_argnums`` nor ``input_output_aliases`` on that path); cholesky
-#: donates its operand on the cuSOLVERMp route and the declaration is the
-#: conservative union.
+#: Which operands an op donates BY DEFAULT (``donate=False``).  Explicit
+#: opt-in donation is declared in :data:`DONATABLE` — callers that want buffer
+#: donation pass ``donate=True`` to :meth:`Plan.__call__` or
+#: :meth:`Plan.batched`; under the default ``donate=False``, every backend
+#: preserves all input operands live and valid after the call.
 DONATES: dict[str, tuple[int, ...]] = {
     "eigh":     (),
+    "cholesky": (),
+    "solve_lu": (),
+}
+
+#: Which positional operands an op CAN donate when called with ``donate=True``.
+DONATABLE: dict[str, tuple[int, ...]] = {
+    "eigh":     (0,),
     "cholesky": (0,),
     "solve_lu": (0, 1),
 }
@@ -1411,8 +1413,13 @@ class Plan:
 
     @property
     def donates(self) -> tuple[int, ...]:
-        """Positional operands this call donates (per OP, not per backend)."""
+        """Positional operands this call donates by default (empty; see :data:`DONATES`)."""
         return DONATES[self.op]
+
+    @property
+    def donatable(self) -> tuple[int, ...]:
+        """Positional operands this call can donate with explicit ``donate=True``."""
+        return DONATABLE[self.op]
 
     @property
     def module(self):
@@ -1844,6 +1851,179 @@ class Plan:
         raise_if_failed(failed, self.op, int(A.shape[-1]), A.dtype, site)
         return tuple(result) if len(result) > 1 else result[0]
 
+    def _run_eager_donated_solve_lu(self, raw_call, ops, kwargs, tag):
+        """3-stage eager donated LU solve: read-only sketch -> eager backend -> postcheck.
+
+        Keeps ``A`` and ``B`` concrete (``is_traced=False``) across the solver boundary so
+        ``_cusolvermp.batched_distributed_solve_lu`` runs ``staged_pad`` and
+        ``_solve_rm_donated_core`` (+ immediate ``a_dead.delete()``) at true ``3M + lu_ws`` peak,
+        and ``_scalapack.batched_distributed_solve_lu`` donates with zero nested ``donate_argnums``.
+        """
+        from distrib_la._result_check import checked, matrix_sketch, rhs_sketch, solve_errors
+
+        A, B = ops
+        mesh = self.mesh
+        n_side = int(A.shape[-1])
+        a_dtype = A.dtype
+
+        sk_key = scan_signature(self.op, self.backend, mesh, (A, B), {}, extra=(tag, "lu_sketch"))
+        jit_sketch = cached_scan(
+            sk_key,
+            lambda: jax.jit(lambda a, b: (*matrix_sketch(a, mesh), *rhs_sketch(b, mesh))),
+        )
+        sketch = jit_sketch(A, B)
+
+        X = raw_call(A, B, mesh=mesh, **kwargs)
+
+        post_key = scan_signature(
+            self.op, self.backend, mesh, (X,), {},
+            extra=(tag, "lu_postcheck", n_side, str(a_dtype)),
+        )
+        jit_post = cached_scan(
+            post_key,
+            lambda: jax.jit(
+                lambda sk, x: checked(
+                    "solve_lu", (lambda y: y,), lambda y: solve_errors(sk, y, mesh),
+                    (x,), n=n_side, dtype=a_dtype, mesh=mesh,
+                ),
+                donate_argnums=(1,),
+            ),
+        )
+        return jit_post(sketch, X)
+
+    def _run_eager_donated_eigh(self, raw_call, raw_post, ops, kwargs, tag):
+        """3-stage eager donated eigh: presketch -> eager deflate + backend + restore -> postcheck.
+
+        Keeps ``A`` concrete (``is_traced=False``) across the solver boundary so
+        ``_cusolvermp`` runs ``staged_pad`` (``side != n``) and ``transpose_q_in_ffi``
+        (``side == n``) at true ``4M`` peak with zero nested ``donate_argnums``.
+        """
+        from lxkit import ordered_sum, permute_rows_local
+        from distrib_la._result_check import (
+            _add_diagonal,
+            _any_rank,
+            _face,
+            checked,
+            eigh_layout,
+        )
+
+        (A,) = ops
+        mesh = self.mesh
+        n_side = int(A.shape[-1])
+        a_dtype = A.dtype
+        ndim = A.ndim
+        call_kwargs = dict(kwargs)
+        cut = call_kwargs.pop("cut", None)
+        pin = eigh_layout(mesh, ndim)
+        diag_sharding = NamedSharding(mesh, P(*((None,) * (ndim - 2)), "x"))
+
+        # Stage 1: read-only pre-solve sketch + zero-row mask in one pass over A.
+        pre_key = scan_signature(self.op, self.backend, mesh, (A,), {}, extra=(tag, "eigh_presketch"))
+
+        def _build_presketch():
+            def _presketch(a):
+                sk = _eigh_sketch(a, mesh=mesh)
+                dead = jax.lax.with_sharding_constraint(jnp.all(a == 0, axis=-1), diag_sharding)
+                has_dead = _any_rank(jnp.any(dead), mesh)
+                has_dead_row = jnp.any(dead, axis=-1, keepdims=True)
+                return sk, dead, has_dead, has_dead_row
+            return jax.jit(_presketch)
+
+        sketch, dead_mask, has_dead, has_dead_row = cached_scan(pre_key, _build_presketch)(A)
+
+        # Stage 2a: if any exact-zero rows exist, stamp distinct diagonal sentinels in place.
+        any_dead = bool(np.asarray(has_dead.addressable_data(0)))
+        bound = None
+        if any_dead:
+            def_key = scan_signature(self.op, self.backend, mesh, (A,), {}, extra=(tag, "eigh_deflate_inplace"))
+
+            def _build_deflate():
+                def _deflate(mat, dead_rows):
+                    rows = ordered_sum(jnp.abs(mat), axis=-1, mesh=mesh, spec=_face(mat.ndim))
+                    bnd = jnp.max(rows, axis=-1)
+                    bnd = jnp.where(bnd > 0, bnd, 1)
+                    sentinel = -2 * bnd[..., None] * (1 + jnp.arange(n_side, dtype=bnd.dtype) / n_side)
+                    diagonal = jax.lax.with_sharding_constraint(
+                        jnp.where(dead_rows, sentinel, 0).astype(mat.dtype), diag_sharding,
+                    )
+                    return _add_diagonal(mat, diagonal, mesh), bnd
+                return jax.jit(_deflate, donate_argnums=(0,))
+
+            A, bound = cached_scan(def_key, _build_deflate)(A, dead_mask)
+
+        # Stage 2b: eager backend call (is_traced=False) unlocking staged_pad & 4M peak.
+        W, Q = raw_call(A, mesh=mesh, **call_kwargs)
+        if raw_post is not None:
+            W, Q = raw_post(self.backend, W, Q)
+
+        # Stage 2c: if deflated, restore zero eigenvalues and reorder negative live modes in place.
+        if any_dead:
+            res_key = scan_signature(self.op, self.backend, mesh, (W, Q), {}, extra=(tag, "eigh_restore_deflated"))
+
+            def _build_restore():
+                axes = tuple(mesh.axis_names)
+
+                def _restore(values, vectors, bnd, dead_row_flag):
+                    restored = jnp.where(values < -1.5 * bnd[..., None], 0, values)
+                    live_negative = _any_rank(jnp.any((restored < 0) & dead_row_flag), mesh)
+
+                    def _reorder(operands):
+                        w_in, v_in = operands
+
+                        @jax.shard_map(mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False)
+                        def _agree_order(w_loc):
+                            ord_loc = jnp.argsort(w_loc, axis=-1, stable=True).astype(jnp.int32)
+                            is_r0 = jnp.bool_(True)
+                            for ax in axes:
+                                is_r0 = is_r0 & (jax.lax.axis_index(ax) == 0)
+                            return jax.lax.psum(jnp.where(is_r0, ord_loc, jnp.int32(0)), axes)  # exact-reduce: rank-0 int32 broadcast
+
+                        order = _agree_order(w_in)
+
+                        @jax.shard_map(mesh=mesh, in_specs=(_face(v_in.ndim), P()),
+                                       out_specs=_face(v_in.ndim), check_vma=False)
+                        def _columns(q_loc, source):
+                            shape = q_loc.shape
+                            rows_v = jnp.swapaxes(q_loc, -1, -2).reshape(-1, shape[-1], shape[-2])
+                            rows_v = permute_rows_local(
+                                rows_v, source.reshape(-1, source.shape[-1]), mesh_axis="y",
+                                parts=int(mesh.shape["y"]), is_local=int(mesh.shape["y"]) == 1,
+                            )
+                            return jnp.swapaxes(rows_v.reshape(
+                                shape[:-2] + (shape[-1], shape[-2])), -1, -2)
+
+                        return pin((jnp.take_along_axis(w_in, order, axis=-1), _columns(v_in, order)))
+
+                    return pin(jax.lax.cond(live_negative, _reorder, pin, (restored, vectors)))
+
+                return jax.jit(_restore, donate_argnums=(0, 1))
+
+            W, Q = cached_scan(res_key, _build_restore)(W, Q, bound, has_dead_row)
+
+        # Stage 3: post-solve backward-error check against the original pre-deflation sketch.
+        post_key = scan_signature(
+            self.op, self.backend, mesh, (W, Q), {"cut": cut},
+            extra=(tag, "eigh_postcheck", n_side, str(a_dtype)),
+        )
+
+        def _build_postcheck():
+            def _post(sk, w, q):
+                (w_out, q_out), failed = checked(
+                    "eigh",
+                    (lambda w_i, q_i: (w_i, q_i),),
+                    lambda r: _eigh_errors_from_sketch(sk, *r, mesh=mesh, cut=cut),
+                    (w, q),
+                    n=n_side,
+                    dtype=a_dtype,
+                    constrain=pin,
+                    final=True,
+                    mesh=mesh,
+                )
+                return w_out, q_out, failed
+            return jax.jit(_post, donate_argnums=(1, 2))
+
+        return cached_scan(post_key, _build_postcheck)(sketch, W, Q)
+
     def _program(self, fn, ops, kwargs, tag, site):
         """A checked entry as one cached program for an eager call; a traced caller inlines it.
 
@@ -1853,6 +2033,15 @@ class Plan:
         if any(isinstance(o, jax.core.Tracer) for o in ops):
             return fn(*ops, mesh=self.mesh, _phase=traced_phase(), **kwargs)
         mesh = self.mesh
+        req_donate = bool(kwargs.get("donate", False))
+        raw_call = getattr(fn, "_raw_call", None)
+        if req_donate and raw_call is not None:
+            if self.op == "solve_lu" and self.backend in ("cusolvermp", "scalapack"):
+                return self._run_eager_donated_solve_lu(raw_call, ops, kwargs, tag)
+            if self.op == "eigh" and self.backend == "cusolvermp":
+                return self._run_eager_donated_eigh(
+                    raw_call, getattr(fn, "_raw_post", None), ops, kwargs, tag,
+                )
 
         def program(phase, donate):
             gathered = False if phase == "first" else self._gathered(ops)
@@ -1862,12 +2051,17 @@ class Plan:
                 lambda *o: fn(*o, mesh=mesh, _phase=phase, **kwargs),
                 donate_argnums=donate))
         if self.op != "eigh":
-            return program("all", self.donates)(*ops)
+            donate_args = (
+                self.donatable
+                if (req_donate and self.backend in ("cusolvermp", "scalapack"))
+                else ()
+            )
+            return program("all", donate_args)(*ops)
         # An eager eigh runs its first attempt and check alone; the retries
         # are a separate program, compiled and run only on the reduced
         # failure flag, so their buffers are never reserved beside the first
         # attempt's (EIGHSTACK: n 18304, P4, 80 GB).
-        donate_first = (0,) if (bool(kwargs.get("donate", False)) and self.backend == "cusolvermp") else ()
+        donate_first = (0,) if (req_donate and self.backend == "cusolvermp") else ()
         out = program("first", donate_first)(*ops)
         if not _flag(out[-1], int(ops[0].shape[-1]), ops[0].dtype):
             return out
@@ -1949,6 +2143,8 @@ class Plan:
             attempts = {"first": attempts[:1], "retry": attempts[1:], "all": attempts}[_phase]
             (values, vectors), failed = checked_eigh(attempts, A, mesh=mesh, final=_phase != "first", cut=cut)
             return values, vectors, failed
+        safe._raw_call = call
+        safe._raw_post = post
         return safe
 
     def chunk_room(self, n: int, nrhs: int, nbytes) -> None:
@@ -1983,6 +2179,7 @@ class Plan:
             X = call(A, B, mesh=mesh, **kwargs)
             return checked("solve_lu", (lambda x: x,), lambda x: solve_errors(sketch, x, mesh),
                            (X,), n=A.shape[-1], dtype=A.dtype, mesh=mesh)
+        safe._raw_call = call
         return safe
 
     def __call__(self, A, *args, _rounds: int | None = None, donate: bool = False, **kwargs):
@@ -2008,7 +2205,7 @@ class Plan:
             return fn(A, *args, **kwargs)
         if (_rounds is None and self.op == "eigh" and self._measured_applies()
                 and _measured_rounds(self, A, args, True) == 0):
-            return self._library_plan()(A, *args, **kwargs)
+            return self._library_plan()(A, *args, donate=donate, **kwargs)
         one, post = self._entry("one")
         if one is None:
             raise NotImplementedError(
@@ -2017,7 +2214,10 @@ class Plan:
                 f"go (one descriptor, one workspace).  Use plan.batched(); "
                 f"a stack of one is a legal stack.")
         ops = [ensure_sharding(x, self.in_sharding) for x in (A, *args)]
-        if bool(donate) and self.backend == "cusolvermp" and self.op in ("eigh", "solve_lu"):
+        if bool(donate) and (
+            (self.backend == "cusolvermp" and self.op in ("eigh", "solve_lu", "cholesky"))
+            or (self.backend == "scalapack" and self.op == "solve_lu")
+        ):
             kwargs = {**kwargs, "donate": True}
         if self._is_checked():
             from distrib_la._result_check import call_site
@@ -2056,7 +2256,7 @@ class Plan:
             from distrib_la._batch_reshard import batch_layout_eigh_call
             from distrib_la._result_check import call_site
             W, Z = batch_layout_eigh_call("checked_eigh", self.mesh, A)
-            if not bool(jnp.all(jnp.isfinite(W))):
+            if not (bool(jnp.all(jnp.isfinite(W))) and bool(jnp.all(jnp.isfinite(Z)))):
                 raise RuntimeError(
                     f"distrib_la eigh (batch layout): a member of the {tuple(A.shape)} stack is "
                     f"not Hermitian to roundoff or not finite; refused (caller {call_site()})")
@@ -2099,7 +2299,10 @@ class Plan:
         if self.op == "solve_lu" and self.backend == "cusolvermp":
             # The layout the room admits, as a keyword: the program caches key on it.
             kwargs = {**kwargs, "one_tile": self.lu_one_tile(int(A.shape[-1]))}
-        if bool(donate) and self.backend == "cusolvermp" and self.op in ("eigh", "solve_lu") and route == ROUTE_BACKEND_BATCHED:
+        if bool(donate) and route == ROUTE_BACKEND_BATCHED and (
+            (self.backend == "cusolvermp" and self.op in ("eigh", "solve_lu", "cholesky"))
+            or (self.backend == "scalapack" and self.op == "solve_lu")
+        ):
             kwargs = {**kwargs, "donate": True}
         if route == ROUTE_BACKEND_BATCHED:
             many, post = self._entry("many", rounds=rounds)
