@@ -1059,6 +1059,7 @@ def _generate_small_centroids_for_window(
     from centroid.sampling_metric import build_feature_metric_diagonal, full_k_quadrature_weights
     from centroid.sketch_select import prune_candidates_by_sketch
     from symmetry_maps import (
+        filter_lattice_invariant_group,
         recover_atomic_space_group,
         snap_representatives_to_lattice,
         unfold_orbits_on_lattice,
@@ -1079,6 +1080,7 @@ def _generate_small_centroids_for_window(
             np.asarray(atom_crys, dtype=np.float64),
             np.asarray(atom_types),
         )
+        R, Rinv, tau, _ = filter_lattice_invariant_group(fft_grid, R, Rinv, tau)
         n_sym = int(R.shape[0])
         orbit_aware = (n_sym > 1)
 

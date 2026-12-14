@@ -4797,7 +4797,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                         return progs["matvec"](x_loc, v, kq_q, lam_q)
 
                     def _pre_z(r):
-                        return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk))
+                        return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk, donate=True))
 
                     if disp == 0.0:
                         z_try, ok_z, ir_z, _ = _ir_refine_solve(_mv_z, _pre_z, r2_loc, mesh)
@@ -4825,8 +4825,10 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                         L_q = None
                         g_face_z, _ = _build_1q_gram(q, kq_q)
                         try:
-                            L_q, _ = cholesky_factor(g_face_z, mesh=mesh, backend=chol_bk, transposed=use_trans)
-                            z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk)
+                            L_q, _ = cholesky_factor(
+                                g_face_z, mesh=mesh, backend=chol_bk, transposed=use_trans, donate=use_trans,
+                            )
+                            z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk, donate=True)
                             z_loc = from_face(z_face)
                             _safe_delete_arr(z_face)
                             z_face = None
@@ -4874,7 +4876,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                             is_lu = True
                             need_res_check = True
                 else:
-                    z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk)
+                    z_face = cholesky_solve(L_q, to_face(r2_loc), mesh=mesh, backend=chol_bk, donate=True)
                     z_loc = from_face(z_face)
                     _safe_delete_arr(z_face)
                     z_face = None
@@ -4995,8 +4997,10 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                 g_face = g_face_in
                 g_face_in = None
             try:
-                L_q, _ = cholesky_factor(g_face, mesh=mesh, backend=chol_bk, transposed=use_trans)
-                a_face = cholesky_solve(L_q, to_face(b_loc), mesh=mesh, backend=chol_bk)
+                L_q, _ = cholesky_factor(
+                    g_face, mesh=mesh, backend=chol_bk, transposed=use_trans, donate=use_trans,
+                )
+                a_face = cholesky_solve(L_q, to_face(b_loc), mesh=mesh, backend=chol_bk, donate=True)
                 a_loc = from_face(a_face)
                 _safe_delete_arr(a_face)
                 a_face = None
@@ -5115,7 +5119,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                     return progs["matvec"](x_loc, v, kq_q, lam_q)
 
                 def _pre(r):
-                    return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk))
+                    return from_face(cholesky_solve(L_q, to_face(r), mesh=mesh, backend=chol_bk, donate=True))
 
                 if disp == 0.0:
                     if not is_fp32_L:

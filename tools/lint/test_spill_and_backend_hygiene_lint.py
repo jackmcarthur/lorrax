@@ -44,17 +44,20 @@ _CANONICAL_SPILL_OWNER = "src/common/collectives.py"
 #: (or intentional empty-shell reuse that must NOT reuse a closed ``QDiskSpill``).
 #: Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {
-    "src/gw/gw_init.py": 1,       # L2772 (after is_disk_spill at L2737)
-    "src/gw/gw_jax.py": 1,        # L2541 (empty QHostSpill shell reuse)
-    "src/gw/mpa/sigma.py": 6,     # _can_cpu_mask / _can_cpu_census (1-q QDiskSpill fallback)
-    "src/gw/ppm_sigma.py": 9,     # _InvalidStaticSubtileSource / _cpu_count_disjoint / _cpu_mask_qhost
-    "src/gw/screening.py": 3,     # _resident_host_spill_bytes_per_rank + empty shell reuse
-    "src/gw/v_q_g_flat.py": 3,    # _measure_covariance_host_spill / _project_fixed_q_host_spill (after is_disk_spill)
+    "src/centroid/refine_face.py": 1,  # L3181 _stage_L_from_host (local FP32 L_q dict/QHostSpill)
+    "src/gw/gw_init.py": 1,            # L2796 (after is_disk_spill)
+    "src/gw/gw_jax.py": 1,             # L2541 (empty QHostSpill shell reuse)
+    "src/gw/mpa/sigma.py": 6,          # _can_cpu_mask / _can_cpu_census (1-q QDiskSpill fallback)
+    "src/gw/ppm_sigma.py": 9,          # _InvalidStaticSubtileSource / _cpu_count_disjoint / _cpu_mask_qhost
+    "src/gw/screening.py": 3,          # _resident_host_spill_bytes_per_rank + empty shell reuse
+    "src/gw/v_q_g_flat.py": 3,         # _measure_covariance_host_spill / _project_fixed_q_host_spill (after is_disk_spill)
 }
 
 #: Audited RAM-only ``.q_shards`` access inside verified fast paths / local-only QHostSpills.
 #: Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
+    "src/centroid/refine_face.py": 1,   # L3181 _stage_L_from_host (local FP32 L_q cache)
+    "src/gw/gw_init.py": 5,             # RAM fast paths strictly after is_disk_spill branches
     "src/gw/minimax_screening.py": 15,  # local RAM-only QHostSpill scratch buffers
     "src/gw/mpa/sigma.py": 12,          # _can_cpu_mask / _can_cpu_census RAM fast path
     "src/gw/ppm_sigma.py": 20,          # RAM fast paths with 1-q QDiskSpill fallback
@@ -63,26 +66,12 @@ _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
     "src/isdf/core.py": 11,             # local RAM-only QHostSpill scratch buffers
 }
 
-#: Temporary Wave 29H shrinking allowlist for files owned by parallel builders
-#: H1 (``src/ffi/fft.py``, ``src/ffi/cpp/gate_one_odr.py``),
-#: H3 (``src/centroid/refine_face.py``), and
-#: H5 (``src/gw/gw_init.py``, ``src/gw/isdf_fitting.py``, ``src/gw/downfold_run.py``).
-#: ZERO entries are permitted for files owned by Builder H2.
-#: Burn every entry below to 0 once H1/H3/H5 merge!
+#: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**`` frozen).
 _PENDING_W29H_ALLOWLIST: dict[str, dict[str, int]] = {
-    "rule_9a_isinstance": {
-        "src/centroid/refine_face.py": 7,  # H3
-        "src/gw/downfold_run.py": 5,       # H5
-    },
-    "rule_9b_q_shards": {
-        "src/centroid/refine_face.py": 5,  # H3
-        "src/gw/gw_init.py": 5,            # H5 (L3101/3198/3202 + L2777/2798)
-    },
+    "rule_9a_isinstance": {},
+    "rule_9b_q_shards": {},
     "rule_9c_backend": {
-        "src/ffi/cpp/gate_one_odr.py": 1,  # H1 (L81 backend in ("gpu", "cuda"))
-        "src/ffi/fft.py": 1,               # H1 (L1641 device_vendor != "nvidia")
-        "src/gw/gw_init.py": 1,            # H5 (L1730 .platform == "cuda")
-        "src/gw/isdf_fitting.py": 2,       # H5 (L883, L1453 .platform == "cuda")
+        "src/ffi/cpp/gate_one_odr.py": 1,  # frozen src/ffi/cpp/** build harness
     },
 }
 
