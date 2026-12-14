@@ -1,9 +1,16 @@
-# GWJAX Async Offload, Overlap & Residency Gantt Manual {#top}
+# GWJAX Async Offload, Overlap & Residency Reference {#top}
 
-This page is the **single architectural source of truth** for host–device data
-movement, asynchronous pipeline overlap, GPU HBM residency, host RAM & PJRT
-pinned-pool lifecycle, collective HDF5 I/O, and observability (`timing.section`
-/ `LoopProgress`) across every core stage of `gw.gw_jax`.
+> [!NOTE]
+> **Single source of truth for the current Wave 28 pipeline:** For the
+> up-to-date Three Residency Tiers (GPU HBM / Host RAM / Disk, including
+> permanent `1× psi_parent`, `DiskPoleSource`, `QDiskSpill`, `SlabIO.open_prefetch`,
+> 2-GEMM `V_q`, `mb=988` / donated Dyson & `eigh`), Stage 0–4 multi-lane Gantt
+> timelines, and trace-backed optimality verdicts, see
+> **[GW/BSE Pipeline Gantt & Optimality](gw_pipeline_gantt.md)**.
+>
+> This page remains the detailed reference for low-level `src/common/collectives.py`
+> primitives, master sync/flush barrier contracts ([§4](#sync-contracts)), and
+> Wave 24–27 CUPTI/ROCm validation logs ([§5](#empirical-validation)).
 
 Use this manual before adding a new host spill, async transfer, stage loop,
 timing hook, or memory-saving route in GWJAX:
