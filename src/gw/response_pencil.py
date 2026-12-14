@@ -57,9 +57,17 @@ import jax.numpy as jnp
 import numpy as np
 
 
+def _checked_eigh_2d(dilation):
+    """Zero-row-deflated, GPU-Jacobi-retried Hermitian eigensolve for a 2D dilation."""
+    from distrib_la import checked_local_eigh
+    d_h = 0.5 * (dilation + jnp.conj(dilation.T))
+    w, v = checked_local_eigh(d_h[None])
+    return w[0], v[0]
+
+
 def _pencil(zps, columns, padding, step, *, size, rank):
     """``(s[:rank], shift[rank, rank])`` of ``minimax.host_pencils`` for one geometry."""
-    from distrib_la import batched_chol_qr2, eigh_local
+    from distrib_la import batched_chol_qr2
     rows = jnp.arange(size, dtype=jnp.float64)[:, None]
     base = -padding + (rows + columns[None, :].astype(jnp.float64))*step     # base[:, columns]
     block = 1/(base[None] - zps[:, None, None])                              # (P, size, C)
@@ -71,7 +79,7 @@ def _pencil(zps, columns, padding, step, *, size, rank):
     k = a.shape[1]
     dilation = jnp.zeros((size + k, size + k), a.dtype)
     dilation = dilation.at[:size, size:].set(a).at[size:, :size].set(jnp.conj(a.T))
-    w, v = eigh_local(dilation)
+    w, v = _checked_eigh_2d(dilation)
     top = math.sqrt(2.)*v[:, ::-1][:, :rank]                                  # descending sigma
     return w[::-1][:rank], jnp.conj(top[:size].T)@(shifted.reshape(size, -1)@q)@top[size:]
 
@@ -104,7 +112,7 @@ def _use_bucketed_pencil() -> bool:
 def _pencil_bucketed(zp_flat, col_flat, pole_id, live_col, size_val, padding, step,
                      *, size_buck, m_buck, max_rank):
     """Bucketed ``(s[:max_rank], shift[max_rank, max_rank])`` with distinct negative sentinels."""
-    from distrib_la import batched_chol_qr2, eigh_local
+    from distrib_la import batched_chol_qr2
     rows = jnp.arange(size_buck, dtype=jnp.float64)[:, None]
     row_live = jnp.arange(size_buck, dtype=jnp.int32)[:, None] < size_val
     valid = row_live & live_col[None, :]
@@ -130,7 +138,7 @@ def _pencil_bucketed(zp_flat, col_flat, pole_id, live_col, size_val, padding, st
     live_dim = jnp.concatenate([row_live[:, 0], col_live_k[0]])
     dilation = dilation.at[jnp.arange(dim), jnp.arange(dim)].set(
         jnp.where(live_dim, 0.0, sentinel).astype(a.dtype))
-    w, v = eigh_local(dilation)
+    w, v = _checked_eigh_2d(dilation)
     top = math.sqrt(2.) * v[:, ::-1][:, :max_rank]
     return w[::-1][:max_rank], jnp.conj(top[:size_buck].T) @ (shifted @ q) @ top[size_buck:]
 

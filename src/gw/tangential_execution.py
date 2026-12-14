@@ -1316,12 +1316,12 @@ def _stage_programs(mesh, ordered, odd_moments, keep_budget, retain_span, gram_k
         stage = paired_members(pencil, active, gates=gates, matrix_sharding=ms,
                                density_gram=density_gram)
         if density_gram == 'incident-2eV':
-            from distrib_la import eigh_local
+            from distrib_la import checked_local_eigh
             from gw.tangential_incident import condition_incident_gram
             rep = NamedSharding(mesh, P())
             stage = condition_incident_gram(
                 stage, pencil, active, gates=gates, matrix_sharding=ms,
-                eigh=lambda a: eigh_local(jax.lax.with_sharding_constraint(a, rep)))
+                eigh=lambda a: checked_local_eigh(jax.lax.with_sharding_constraint(a, rep)))
         stage['paired'] = jnp.broadcast_to(stage['paired'], (points.shape[0],))
         return arrays(stage)
 

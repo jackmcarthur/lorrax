@@ -69,9 +69,12 @@ def _tail_eigenspace(factor, poles2, counts, transfer, *, far, matmul, eigen, ma
         normalized = other / jnp.where(etrace > 0, etrace, 1.)
         gram = jnp.where(etrace > 0, (optical + normalized) * 0.5, optical)
     # Padded parents and null physical residues differ: dummy directions must
-    # sort below every genuine zero before truncating the positive Gram.
+    # sort below every genuine zero before truncating the positive Gram, using
+    # distinct sentinels in [-2*scale, -scale] so rocSOLVER/ELPA/cuSOLVERMp never
+    # see an exact degenerate sentinel cluster.
     scale = jnp.maximum(1, jnp.max(jnp.abs(gram), axis=(-2, -1)))
-    gram = gram - jnp.eye(far) * ((~valid) * scale[:, None])[:, None, :]
+    spread = 1.0 + jnp.arange(far, dtype=scale.dtype) / float(max(far, 1))
+    gram = gram - jnp.eye(far) * ((~valid) * (scale[:, None] * spread[None, :]))[:, None, :]
     values, directions = eigen(herm(gram))
     descending = values[:, ::-1]
     following = jnp.concatenate((descending[:, 1:], -scale[:, None]), axis=-1)
@@ -101,7 +104,11 @@ def _trace_rank(factor, poles2, counts, transfer, *, trace_fraction, **kwargs):
     # A zero positive trace gives no preferred directions. Preserve the full parent.
     resolved = allowed & reached
     chosen = low + jnp.min(jnp.where(resolved, pos, high[:, None]), axis=1)
-    return jnp.where(jnp.all(~valid | jnp.isfinite(values), axis=1), chosen, -1)
+    eigh_ok = (
+        jnp.all(~valid | jnp.isfinite(values), axis=1)
+        & jnp.all(jnp.isfinite(directions), axis=(-2, -1))
+    )
+    return jnp.where(eigh_ok, chosen, -1)
 
 
 def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul, eigens,
@@ -134,7 +141,8 @@ def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul
     v = jnp.where(on[:, None, :], v, 0)
     projected = matmul(v, omega[:, :, None] * v, transa='C')
     above = 2 * (1 + jnp.max(omega, axis=1))
-    projected += jnp.eye(kept) * ((~on) * above[:, None])[:, None, :]
+    spread_k = 1.0 + jnp.arange(kept, dtype=above.dtype) / float(max(kept, 1))
+    projected += jnp.eye(kept) * ((~on) * (above[:, None] * spread_k[None, :]))[:, None, :]
     xbox, rotation = eigens[1](herm(projected))
     high_factor = matmul(matmul(a, v), rotation) * jnp.sqrt(2 * xbox)[:, None, :]
     # Return the original carrier so a parent with an indivisible boundary can
@@ -156,6 +164,14 @@ def balanced_tail(factor, poles2, active, counts, transfer, *, far, kept, matmul
         d = jnp.where(valid, omega - transfer, 1)
         static_trace = jnp.sum(jnp.sum(abs(a)**2, axis=1) / d, axis=1)
         bound = jnp.where(keep > 0, 2 * static_trace, 0.)
+    eigh_ok = (
+        jnp.all(jnp.isfinite(descending), axis=-1)
+        & jnp.all(jnp.isfinite(directions), axis=(-2, -1))
+        & jnp.all(jnp.isfinite(xbox), axis=-1)
+        & jnp.all(jnp.isfinite(rotation), axis=(-2, -1))
+        & jnp.all(jnp.isfinite(b), axis=(-2, -1))
+    )
+    bound = jnp.where(eigh_ok, bound, jnp.nan)
     return b, w, live, bound
 
 
@@ -166,7 +182,7 @@ def _program(mesh, far, kept, local, plans, room_key, tolerance, exterior=None):
     from gw.tangential_local import BATCH, _mm
 
     sharding = None if local else NamedSharding(mesh, P(None, 'x', 'y'))
-    eigens = (plans[0].native_fn, checked_local_eigh) if local else tuple(p.batched for p in plans)
+    eigens = (checked_local_eigh, checked_local_eigh) if local else tuple(p.batched for p in plans)
     core = partial(balanced_tail, far=far, kept=kept, matmul=_mm if local else face_matmul(mesh),
                    eigens=eigens, matrix_sharding=sharding, multiplet_tol=tolerance, exterior=exterior)
     if local:
@@ -215,12 +231,13 @@ def reduce_tail_round(model, poles, active, recipe, *, target, mesh, local, budg
 
 @lru_cache(maxsize=None)
 def _trace_program(mesh, far, local, plan, room_key, tolerance, fraction, exterior=None):
+    from distrib_la import checked_local_eigh
     from gw.tangential_execution import face_matmul, face_program
     from gw.tangential_local import BATCH, _mm
 
     sharding = None if local else NamedSharding(mesh, P(None, 'x', 'y'))
     core = partial(_trace_rank, far=far, matmul=_mm if local else face_matmul(mesh),
-                   eigen=plan.native_fn if local else plan.batched, matrix_sharding=sharding,
+                   eigen=checked_local_eigh if local else plan.batched, matrix_sharding=sharding,
                    multiplet_tol=tolerance, trace_fraction=fraction, exterior=exterior)
     if local:
         return jax.jit(jax.shard_map(core, mesh=mesh, in_specs=(P(BATCH),)*3 + (P(),),

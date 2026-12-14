@@ -20,26 +20,27 @@ from gw.tangential_ordered_tail import (
 
 @lru_cache(maxsize=None)
 def _program(mesh, extents, plans):
+    from distrib_la import checked_local_eigh
+
+    del plans
     far, complement, kept, width = extents
     optical, exterior, ritz = (
-        partial(fn, matmul=_mm, eigh=plan.native_fn, face=None)
-        for fn, plan in zip(
-            (_optical_metric, _paired_exterior_metric, _ritz), plans, strict=True
-        )
+        partial(fn, matmul=_mm, eigh=checked_local_eigh, face=None)
+        for fn in (_optical_metric, _paired_exterior_metric, _ritz)
     )
 
     def single(b, p2, counts, limits):
         total, low, nopt, nextra = counts
         high = total - low
         index = jnp.minimum(low + jnp.arange(far), total - 1)
-        a, raw, t, opt_spectrum, v = optical(
+        a, raw, t, opt_spectrum, v, opt_ok = optical(
             b[None], jnp.sqrt(jnp.maximum(p2, 0)), index, high, limits[0]
         )
         ci = jnp.clip(far - 1 - nopt - jnp.arange(complement), 0, far - 1)
-        c, ext_spectrum, u = exterior(raw, t, v, ci, high - nopt, limits)
+        c, ext_spectrum, u, ext_ok = exterior(raw, t, v, ci, high - nopt, limits)
         oi = jnp.maximum(0, far - 1 - jnp.arange(kept))
         ei = jnp.clip(complement - 1 - (jnp.arange(kept) - nopt), 0, complement - 1)
-        out, energies = ritz(a, t, v, c, u, oi, ei, nopt, nextra)
+        out, energies, ritz_ok = ritz(a, t, v, c, u, oi, ei, nopt, nextra)
         col = jnp.arange(width)
         active = col < low + nopt + nextra
         source = jnp.clip(col - low, 0, kept - 1)
@@ -49,7 +50,14 @@ def _program(mesh, extents, plans):
         (spliced,) = _splice(
             b[None, :, :width], out, low, low + nopt + nextra, face=None
         )
-        return spliced[0], poles, active, opt_spectrum[0], ext_spectrum[0], energies
+        ok = (
+            opt_ok
+            & ext_ok
+            & ritz_ok
+            & jnp.all(jnp.isfinite(spliced))
+            & jnp.all(jnp.isfinite(poles))
+        )
+        return spliced[0], poles, active, opt_spectrum[0], ext_spectrum[0], energies, ok
 
     def local(b, p2, counts, limits):
         # Parent rounds contain one q per physical device.
@@ -129,10 +137,18 @@ def project_local(
     price_round(
         executable, mesh, budget.ledger.price(budget.ledger.entries[-1]), whole=True
     )
-    b, p, a, os, es, ritz = executable(*args)
-    os, es, ritz = jax.device_get(
-        tuple(device_put_process_local(a, rep) for a in (os, es, ritz))
+    b, p, a, os, es, ritz, ok = executable(*args)
+    os, es, ritz, ok = jax.device_get(
+        tuple(device_put_process_local(x, rep) for x in (os, es, ritz, ok))
     )
+    if (
+        not bool(np.all(np.asarray(ok, dtype=bool)))
+        or not np.isfinite(os).all()
+        or not np.isfinite(es).all()
+    ):
+        raise ValueError(
+            "Ordered local tail projection returned nonfinite eigenpairs or factors"
+        )
     info = []
     for slot, q in enumerate(ids):
         # A smaller optical prefix changes the exterior complement. Recompute that round

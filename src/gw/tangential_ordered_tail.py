@@ -136,8 +136,10 @@ def ordered_gate_factors(positive, conjugated_partner):
 
 def _pad_nulls(g, live):
     """Sort null carrier padding below every physical Gram eigenvector, including genuine nulls."""
+    n = int(g.shape[-1])
     scale = jnp.maximum(1.0, jnp.max(jnp.abs(g)))
-    return g - jnp.diag(jnp.where(live, 0.0, scale))[None]
+    spread = 1.0 + jnp.arange(n, dtype=scale.dtype) / float(max(n, 1))
+    return g - jnp.diag(jnp.where(live, 0.0, scale * spread))[None]
 
 
 def _optical_metric(b, t_all, indices, high, transfer, *, matmul, eigh, face):
@@ -149,7 +151,8 @@ def _optical_metric(b, t_all, indices, high, transfer, *, matmul, eigh, face):
     d = t - transfer
     gram = raw / (d[:, None] + d[None, :])[None]
     values, directions = eigh(tile_hermitian(_pad_nulls(gram, valid), face))
-    return a, raw, t, values, directions
+    opt_ok = jnp.all(jnp.isfinite(values)) & jnp.all(jnp.isfinite(directions))
+    return a, raw, t, values, directions, opt_ok
 
 
 def _columns(matrix, indices, logical_count, face):
@@ -171,7 +174,8 @@ def _exterior_metric(raw, t, v, indices, n_complement, limits, *, matmul, eigh, 
     values, directions = eigh(
         tile_hermitian(_pad_nulls(small, jnp.arange(indices.size) < n_complement), face)
     )
-    return complement, values, directions
+    ext_ok = jnp.all(jnp.isfinite(values)) & jnp.all(jnp.isfinite(directions))
+    return complement, values, directions, ext_ok
 
 
 _paired_exterior_metric = partial(_exterior_metric, both_signs=True)
@@ -188,10 +192,19 @@ def _ritz(
     union = optical + matmul(complement, extra)
     projected = matmul(union, t[None, :, None] * union, transa="C")
     on = ranks < n_optical + n_extra
-    projected += jnp.diag(jnp.where(on, 0.0, 2 * (1 + jnp.max(t))))[None]
+    k = int(projected.shape[-1])
+    above = 2.0 * (1.0 + jnp.max(t))
+    spread_k = 1.0 + jnp.arange(k, dtype=above.dtype) / float(max(k, 1))
+    projected = projected + jnp.diag(jnp.where(on, 0.0, above * spread_k))[None]
     energies, rotation = eigh(tile_hermitian(projected, face))
     amplitude = matmul(matmul(a, union), rotation)
-    return amplitude * jnp.sqrt(2 * energies)[:, None, :], energies[0]
+    out = amplitude * jnp.sqrt(2 * energies)[:, None, :]
+    ritz_ok = (
+        jnp.all(jnp.isfinite(energies))
+        & jnp.all(jnp.isfinite(rotation))
+        & jnp.all(jnp.isfinite(out))
+    )
+    return out, energies[0], ritz_ok
 
 
 def _splice(parent, child, low_index, active_index, *, face):
@@ -311,27 +324,37 @@ def project_ordered_branch(
     )
     indices = device_static(np.minimum(low + np.arange(far), count - 1))
     t_all = device(np.sqrt(np.maximum(all_poles, 0.0)))
-    a, raw, t, opt_values, v = execute(
+    a, raw, t, opt_values, v, opt_ok = execute(
         _optical_metric, eigenplan(far), (b, t_all, indices, device_static(high), limits[0]), (b, poles2)
     )
-    spectrum = np.asarray(jax.device_get(device_put_process_local(opt_values, rep)))[0, ::-1][:high]
+    opt_vals_h, opt_ok_h = jax.device_get(
+        (device_put_process_local(opt_values, rep), device_put_process_local(opt_ok, rep))
+    )
+    if not bool(np.asarray(opt_ok_h)) or not np.isfinite(opt_vals_h).all():
+        raise ValueError("Ordered tail optical eigensolve returned nonfinite eigenpairs")
+    spectrum = np.asarray(opt_vals_h)[0, ::-1][:high]
     optical = _whole_prefix(spectrum, window.n_centroids - low, tolerance=multiplet_tol, far=far)
     physical_comp = high - optical
     comp = extent(physical_comp)
     ci = device_static(np.clip(far - 1 - optical - np.arange(comp), 0, far - 1))
-    complement, ext_values, ev = execute(
+    complement, ext_values, ev, ext_ok = execute(
         _paired_exterior_metric if exterior_metric == "retarded_advanced" else _exterior_metric,
         eigenplan(comp),
         (raw, t, v, ci, device_static(physical_comp), limits),
         (b, poles2, a, raw, t, v),
     )
     del raw, opt_values
-    spectrum = np.asarray(jax.device_get(device_put_process_local(ext_values, rep)))[0, ::-1][:physical_comp]
+    ext_vals_h, ext_ok_h = jax.device_get(
+        (device_put_process_local(ext_values, rep), device_put_process_local(ext_ok, rep))
+    )
+    if not bool(np.asarray(ext_ok_h)) or not np.isfinite(ext_vals_h).all():
+        raise ValueError("Ordered tail exterior eigensolve returned nonfinite eigenpairs")
+    spectrum = np.asarray(ext_vals_h)[0, ::-1][:physical_comp]
     extra = _whole_prefix(spectrum, window.target - window.n_centroids, tolerance=multiplet_tol, far=far)
     kept = extent(optical + extra)
     oi = device_static(np.maximum(0, far - 1 - np.arange(kept)))
     ei = device_static(np.clip(comp - 1 - (np.arange(kept) - optical), 0, comp - 1))
-    out, energies = execute(
+    out, energies, ritz_ok = execute(
         _ritz,
         eigenplan(kept),
         (a, t, v, complement, ev, oi, ei, device_static(optical), device_static(extra)),
@@ -339,9 +362,16 @@ def project_ordered_branch(
     )
     del a, v, complement, ev, ext_values
     total = low + optical + extra
-    new_e = np.asarray(jax.device_get(device_put_process_local(energies, rep)))[: optical + extra]
-    if not np.isfinite(new_e).all() or new_e.min() < np.sqrt(t2[low]) * (1.0 - 1.0e-10):
-        raise ValueError("Ordered far Ritz frequencies left the physical positive support")
+    energies_h, ritz_ok_h = jax.device_get(
+        (device_put_process_local(energies, rep), device_put_process_local(ritz_ok, rep))
+    )
+    new_e = np.asarray(energies_h)[: optical + extra]
+    if (
+        not bool(np.asarray(ritz_ok_h))
+        or not np.isfinite(new_e).all()
+        or new_e.min() < np.sqrt(t2[low]) * (1.0 - 1.0e-10)
+    ):
+        raise ValueError("Ordered far Ritz frequencies or factors left the physical positive support")
     (result,) = execute(_splice, None, (b, out, device_static(low), device_static(total)), (b, out, poles2))
     sentinels = np.ones(poles2.shape, dtype=np.float64)
     sentinels[0, :low] = t2[:low]

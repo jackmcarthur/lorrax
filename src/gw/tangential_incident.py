@@ -11,7 +11,7 @@ from gw.tangential_reduction import (
 )
 
 
-def bounds(g, h, tags, strengths, live, anchors, width, gate, L, eigh):
+def bounds(g, h, tags, strengths, live, anchors, width, gate, L, eigh, *, return_finite: bool = False):
     """Return scalar and enriched lower bounds on each multiplet's resolvent energy."""
     n = g.shape[-1]
     ids = jax.vmap(lambda m: jnp.nonzero(m, size=width, fill_value=0)[0])(anchors)
@@ -27,8 +27,19 @@ def bounds(g, h, tags, strengths, live, anchors, width, gate, L, eigh):
         jax.lax.rsqrt(jnp.where(diagonal > 0, diagonal, 1.0)),
         0.0,
     )
-    energy, u = eigh(scale[:, :, None] * baa * scale[:, None, :])
-    keep = energy > gate * energy[:, -1:]
+    mat = scale[:, :, None] * baa * scale[:, None, :]
+    mat = 0.5 * (mat + jnp.conj(jnp.swapaxes(mat, -1, -2)))
+    s_inc = -(jnp.linalg.norm(mat, axis=(-2, -1)) + 1.0)
+    sp_inc = 1.0 + jnp.arange(width, dtype=s_inc.dtype) / float(max(width, 1))
+    mat = mat + jnp.eye(width, dtype=mat.dtype)[None] * (
+        (~active) * (s_inc[:, None] * sp_inc[None, :])
+    )[:, None, :]
+    energy, u = eigh(mat)
+    eigh_finite = jnp.all(jnp.isfinite(energy), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
+    n_act = jnp.sum(active, axis=-1, keepdims=True)
+    live_e = jnp.arange(width)[None, :] >= (width - n_act)
+    top_e = jnp.where(n_act > 0, energy[:, -1:], 0.0)
+    keep = live_e & (energy > gate * top_e)
     inv = jnp.where(keep, jax.lax.rsqrt(jnp.where(keep, energy, 1.0)), 0.0)
     basis = scale[:, :, None] * u * inv[:, None, :]
     adj = basis.conj().swapaxes(-1, -2)
@@ -58,7 +69,9 @@ def bounds(g, h, tags, strengths, live, anchors, width, gate, L, eigh):
         tags, strengths, live, gv, bv, potential, overlap, complement
     )
     counted = jnp.sum(anchors, axis=1)
-    valid = (counted > 0) & (counted <= min(n, width)) & jnp.any(keep, axis=1)
+    valid = (counted > 0) & (counted <= min(n, width)) & jnp.any(keep, axis=1) & eigh_finite
+    if return_finite:
+        return low, better, valid, eigh_finite
     return low, better, valid
 
 
@@ -101,7 +114,7 @@ def condition_incident_gram(s, pencil, active_columns, *, gates, matrix_sharding
     anchor = imag & (point.imag == first)
     nominal = (int(s["o_w"].shape[-2]) + 3) // 4
     buffer = min(s["h_vv"].shape[-1], 1 << max(0, nominal - 1).bit_length())
-    _, filtered, valid = bounds(
+    _, filtered, valid, eigh_finite = bounds(
         gram(s["h_vv"]),
         gram(s["h_ww"]),
         tag,
@@ -112,6 +125,7 @@ def condition_incident_gram(s, pencil, active_columns, *, gates, matrix_sharding
         gates["normalized_gram_keep"]["threshold"],
         2.0 / RYD_TO_EV,
         eigh,
+        return_finite=True,
     )
     mean = filtered.sum(axis=-1, keepdims=True) / jnp.maximum(
         1, live.sum(axis=-1, keepdims=True)
@@ -127,4 +141,5 @@ def condition_incident_gram(s, pencil, active_columns, *, gates, matrix_sharding
         s[key] = s[key] * factor[:, None, :]
     s["scale"] = s["scale"] * factor
     s["diagonal_ok"] = s["diagonal_ok"] & valid
+    s["incident_eigh_finite"] = eigh_finite
     return s
