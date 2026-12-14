@@ -526,16 +526,17 @@ def test_w28f_9b_tdgw_t_base_cached_once_and_numpy_collision(monkeypatch):
         prepared,
         {"b_lo": 0, "n_active": nb, "screening": "frozen", "eta_ry": 0.05, "adiabatic_ry": 0.05},
     )
-    assert vertex_calls == [0, 1], f"expected one-shot setup cache, got {vertex_calls}"
+    # Wave 31.5 High #4: no unbounded all-q vertex cache is materialized at setup.
+    assert vertex_calls == [], f"expected zero eager setup vertex cache calls, got {vertex_calls}"
     basis = {
         "U": np.tile(np.eye(nb, dtype=np.complex128), (nk, 1, 1)),
         "e": prepared["energy"],
         "rho": np.tile(np.diag([1.0, 0.0]).astype(np.complex128), (nk, 1, 1)),
     }
     ev(basis, equilibrium=True)
-    for _ in range(4):
-        ev(basis, equilibrium=False)
-    assert vertex_calls == [0, 1], f"vertices(iq) recomputed on iterates: {vertex_calls}"
+    assert vertex_calls == [0, 1], f"expected 1-q streamed vertex calls on eq eval, got {vertex_calls}"
+    ev(basis, equilibrium=False)
+    assert vertex_calls == [0, 1, 0, 1], f"expected 1-q streamed vertex calls per eval, got {vertex_calls}"
 
 
 def test_w28f_9c_ppm_window_source_gates_host_staged_poles_and_caches_psi_mun():

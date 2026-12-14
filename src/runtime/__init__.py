@@ -2931,6 +2931,8 @@ _STAGE_CACHE_HOOK_SPECS: tuple[tuple[str, str], ...] = (
     ("gw.mpa.sigma_tangential", "clear_w_loads"),
     ("centroid.refine_face", "clear_refine_face_caches"),
     ("common.jax_compile_cache", "clear_compile_ahead_once"),
+    ("common.device_index", "clear_device_index_cache"),
+    ("bse.bse_densify", "clear_lr_convert_cache"),
 )
 
 _REGISTERED_STAGE_CACHE_HOOKS: dict[str, object] = {}
