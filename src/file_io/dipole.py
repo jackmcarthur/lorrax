@@ -330,6 +330,17 @@ def _attr_bool(val, default: bool = False) -> bool:
     return bool(int(np.asarray(val).reshape(-1)[0]))
 
 
+def _hubbard_is_active(val) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, (int, np.integer)):
+        return bool(int(val))
+    s = _attr_str(val).strip().lower()
+    return s not in ("", "none", "false", "0", "no", "off")
+
+
 def authenticate_dipole_h5(
     dipole_path,
     *,
@@ -342,7 +353,7 @@ def authenticate_dipole_h5(
     require_basis: bool = False,
     expected_skip_vnl: bool | None = None,
     expected_vnl_mode: str | None = None,
-    expected_hubbard: bool | None = None,
+    expected_hubbard: bool | str | None = None,
     expected_bispinor: bool | None = None,
     expected_nspinor: int | None = None,
     require_vnl: bool = False,
@@ -416,10 +427,25 @@ def authenticate_dipole_h5(
     if expected_vnl_mode is not None and vnl_mode_file and vnl_mode_file != str(expected_vnl_mode):
         mismatches.append(f"vnl_mode: file={vnl_mode_file!r} vs expected={str(expected_vnl_mode)!r}")
     hubbard_raw = attrs.get("prov_hubbard", attrs.get("hubbard_u_included", None))
-    if expected_hubbard is not None and hubbard_raw is not None:
-        hub_file = _attr_bool(hubbard_raw, False)
-        if hub_file != bool(expected_hubbard):
-            mismatches.append(f"hubbard: file={hub_file} vs expected={bool(expected_hubbard)}")
+    if expected_hubbard is not None:
+        if isinstance(expected_hubbard, (bool, np.bool_)):
+            if hubbard_raw is not None:
+                hub_file = _hubbard_is_active(hubbard_raw)
+                if hub_file != bool(expected_hubbard):
+                    mismatches.append(f"hubbard: file={hub_file} vs expected={bool(expected_hubbard)}")
+        else:
+            want_hub = _attr_str(expected_hubbard, "none").strip() or "none"
+            if "prov_hubbard" in attrs:
+                got_hub = _attr_str(attrs["prov_hubbard"], "none").strip() or "none"
+                if got_hub != want_hub:
+                    mismatches.append(f"hubbard: file={got_hub!r} vs expected={want_hub!r}")
+            elif "hubbard_u_included" in attrs:
+                hub_file = _hubbard_is_active(attrs["hubbard_u_included"])
+                want_active = _hubbard_is_active(want_hub)
+                if hub_file != want_active:
+                    mismatches.append(f"hubbard: file={hub_file} vs expected={want_active}")
+            elif _hubbard_is_active(want_hub):
+                mismatches.append(f"hubbard: file='none' vs expected={want_hub!r}")
     bispinor_raw = attrs.get("prov_bispinor", attrs.get("bispinor", None))
     if expected_bispinor is not None and bispinor_raw is not None:
         bisp_file = _attr_bool(bispinor_raw, False)
@@ -441,7 +467,7 @@ def authenticate_dipole_h5(
         f"skip_vnl={int(skip_vnl_file)};vnl_mode={vnl_mode_file};"
         f"basis={_attr_str(attrs.get(DIPOLE_BASIS_ATTR, 'dft'))};"
         f"bispinor={'' if bispinor_raw is None else int(_attr_bool(bispinor_raw))};"
-        f"hubbard={'' if hubbard_raw is None else int(_attr_bool(hubbard_raw))}"
+        f"hubbard={'' if hubbard_raw is None else int(_hubbard_is_active(hubbard_raw))}"
     )
     return {
         "attrs": attrs,
@@ -529,7 +555,9 @@ class DipoleSlabWriter:
                 DIPOLE_DATASET, shape=(3, self.nk, self.nb_rows, self.nb),
                 dtype=np.complex128)
         except BaseException as exc:
-            self._io._backend._context_error = exc
+            self._io._context_error = exc
+            if getattr(self._io, "_backend", None) is not None:
+                self._io._backend._context_error = exc
             self.close()
             raise
         self._finalized = False
@@ -539,7 +567,9 @@ class DipoleSlabWriter:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         if self._io is not None:
-            self._io._backend._context_error = exc
+            self._io._context_error = exc
+            if getattr(self._io, "_backend", None) is not None:
+                self._io._backend._context_error = exc
         self.close()
 
     def write_k_slab(self, velocity_kmajor, *, k_offset: int,

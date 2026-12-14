@@ -452,7 +452,7 @@ def _check_dipole_provenance(dipole_path, *, params, wfn, print_fn) -> None:
         nb_needed=nband,
         expected_skip_vnl=False,
         expected_vnl_mode="analytic",
-        expected_hubbard=(None if hubbard is None else bool(getattr(hubbard, "enabled", hubbard))),
+        expected_hubbard=hubbard,
         expected_bispinor=params.get("_charge_bispinor"),
         expected_nspinor=int(getattr(wfn, "nspinor", 0) or 0) or None,
         require_vnl=True,

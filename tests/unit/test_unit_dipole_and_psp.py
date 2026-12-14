@@ -131,10 +131,23 @@ def test_real_window_reader_padding_and_optical_outputs(tmp_path,side,legacy):
         eps_v=jax.device_put(np.pad(e[:,4:11],((0,0),(0,cp-7)),constant_values=-1000),rep))
     seen=[]
     real_read=SlabIO.read_slab
+    real_open_pf=SlabIO.open_prefetch
     def read(self,name,**kw):
         seen.append((name,kw.copy()))
         return real_read(self,name,**kw)
-    with patch.object(SlabIO,"read_slab",read),patch.object(np,"asarray",side_effect=no_global_host):
+    def open_pf(self,name,**kw):
+        pf=real_open_pf(self,name,**kw)
+        if pf is not None and getattr(pf,"is_contig",False):
+            real_sub=pf.submit
+            def sub(offset,shape,valid_shape=None,**skw):
+                seen.append((name,{"partition_spec":kw.get("partition_spec"),
+                    "shape":shape,"valid_shape":valid_shape,"offset":offset}))
+                return real_sub(offset,shape,valid_shape=valid_shape,**skw)
+            pf.submit=sub
+        return pf
+    with (patch.object(SlabIO,"read_slab",read),
+          patch.object(SlabIO,"open_prefetch",open_pf),
+          patch.object(np,"asarray",side_effect=no_global_host)):
         velocity,delta,attrs=load_dipole_h5(path,wfn_path=wfn,mesh_xy=mesh,
             band_rows=rows,band_cols=cols)
         with patch.object(AC,"_deck_wfn_fingerprint",return_value="fixture"):

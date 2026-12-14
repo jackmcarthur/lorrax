@@ -359,7 +359,11 @@ class SlabIO:
             return
         self._closed = True
         native = None
-        exc = self._context_error
+        exc = (
+            self._context_error
+            if self._context_error is not None
+            else getattr(getattr(self, "_backend", None), "_context_error", None)
+        )
         try:
             with self._timing.measure("close"):
                 for pf in list(self._contig_prefetchers):

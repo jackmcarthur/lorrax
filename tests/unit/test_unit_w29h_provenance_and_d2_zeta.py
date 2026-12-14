@@ -505,15 +505,51 @@ def test_w29h_p0_10_unified_authenticate_dipole_and_head_correction_no_sanity_by
         f.attrs["prov_nspinor"] = 1
         f.attrs["prov_skip_vnl"] = False
         f.attrs["prov_vnl_mode"] = "analytic"
+        f.attrs["prov_hubbard"] = "none"
         f.attrs["prov_bispinor"] = False
         f.create_dataset(DIPOLE_DATASET, data=np.zeros((3, 2, 4, 4), dtype=np.complex128))
 
-    # Matching authenticate_dipole_h5 succeeds and returns digest + operator_sig
+    # Matching authenticate_dipole_h5 succeeds (both bool and string 'none' Hubbard stamps)
     rcpt = authenticate_dipole_h5(
         str(dip), wfn_sha256="fp_dipole_A", nk=2,
         nb_needed=4, expected_skip_vnl=False, expected_vnl_mode="analytic",
+        expected_hubbard="none",
     )
     assert rcpt["wfn_sha256"] == "fp_dipole_A" and len(rcpt["dipole_sha256"]) == 64
+    assert "hubbard=0" in rcpt["operator_sig"]
+    authenticate_dipole_h5(
+        str(dip), wfn_sha256="fp_dipole_A", nk=2,
+        nb_needed=4, expected_hubbard=False,
+    )
+    with pytest.raises(ValueError, match="GATE dipole_provenance.*hubbard"):
+        authenticate_dipole_h5(str(dip), wfn_sha256="fp_dipole_A", expected_hubbard=True)
+    with pytest.raises(ValueError, match="GATE dipole_provenance.*hubbard"):
+        authenticate_dipole_h5(
+            str(dip), wfn_sha256="fp_dipole_A", expected_hubbard='{"formulation":"dudarev"}',
+        )
+
+    # Active DFT+U JSON stamp matches itself and bool True, and refuses 'none' or different JSON.
+    dip_u = tmp_path / "dipole_u.h5"
+    with h5py.File(dip_u, "w") as f:
+        f.attrs[DIPOLE_FORMAT_ATTR] = DIPOLE_FORMAT_VERSION
+        f.attrs["nk"] = 2
+        f.attrs["nbands"] = 4
+        f.attrs["prov_wfn_sha256"] = "fp_dipole_A"
+        f.attrs["prov_skip_vnl"] = False
+        f.attrs["prov_vnl_mode"] = "analytic"
+        f.attrs["prov_hubbard"] = '{"formulation":"dudarev","U":5.0}'
+        f.create_dataset(DIPOLE_DATASET, data=np.zeros((3, 2, 4, 4), dtype=np.complex128))
+    rcpt_u = authenticate_dipole_h5(
+        str(dip_u), wfn_sha256="fp_dipole_A", expected_hubbard='{"formulation":"dudarev","U":5.0}',
+    )
+    assert "hubbard=1" in rcpt_u["operator_sig"]
+    authenticate_dipole_h5(str(dip_u), wfn_sha256="fp_dipole_A", expected_hubbard=True)
+    with pytest.raises(ValueError, match="GATE dipole_provenance.*hubbard"):
+        authenticate_dipole_h5(str(dip_u), wfn_sha256="fp_dipole_A", expected_hubbard="none")
+    with pytest.raises(ValueError, match="GATE dipole_provenance.*hubbard"):
+        authenticate_dipole_h5(
+            str(dip_u), wfn_sha256="fp_dipole_A", expected_hubbard='{"formulation":"dudarev","U":4.0}',
+        )
 
     # Wrong WFN fingerprint refuses!
     with pytest.raises(ValueError, match="GATE velocity_wfn_fingerprint"):
@@ -523,11 +559,19 @@ def test_w29h_p0_10_unified_authenticate_dipole_and_head_correction_no_sanity_by
     with pytest.raises(ValueError, match="GATE dipole_provenance.*skip_vnl"):
         authenticate_dipole_h5(str(dip), wfn_sha256="fp_dipole_A", expected_skip_vnl=True)
 
-    # head_correction._check_dipole_provenance MUST refuse wrong WFN EVEN WITH LORRAX_SANITY=0!
+    # head_correction._check_dipole_provenance SUCCEEDS on matching WFN + prov_hubbard='none',
+    # and MUST refuse wrong WFN EVEN WITH LORRAX_SANITY=0!
     monkeypatch.setenv("LORRAX_SANITY", "0")
     from common import parallel_transport
-    monkeypatch.setattr(parallel_transport, "wfn_fingerprint", lambda _w: "fp_dipole_WRONG")
     wfn_stub = _fake_wfn(nspinor=1)
+    monkeypatch.setattr(parallel_transport, "wfn_fingerprint", lambda _w: "fp_dipole_A")
+    _check_dipole_provenance(
+        str(dip),
+        params={"nval": 2, "ncond": 2, "nband": 4},
+        wfn=wfn_stub,
+        print_fn=lambda *_: None,
+    )
+    monkeypatch.setattr(parallel_transport, "wfn_fingerprint", lambda _w: "fp_dipole_WRONG")
     with pytest.raises(ValueError, match="GATE velocity_wfn_fingerprint"):
         _check_dipole_provenance(
             str(dip),
