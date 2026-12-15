@@ -8,8 +8,11 @@ and its conditioning are owned by [ISDF](isdf-zeta-vq.md) and the
 band windows and the counts it takes are in
 [ISDF exchange accuracy](isdf-exchange-accuracy.md#selection-window).
 Full-grid pivoting below is a design, not an implemented route. Continuous
-refinement of the selected points is implemented as one stage of the selection,
-`kmeans_cli --refine coulomb` (off by default; [drivers](../drivers.md)).
+refinement of the selected points is implemented as the final stage of
+selection (`kmeans_cli --refine auto`, default; `--refine-step face` by default
+for the Gen-2 face-sharded band-sketch step, or `--refine-step kernel` for the
+earlier full-band step; `--refine none` disables refinement;
+[drivers](../drivers.md)).
 
 When snapping merges candidates, the selector restores the candidate pool
 from the highest-weight unoccupied FFT-grid points. Symmetric selection
@@ -239,7 +242,8 @@ on rows in exact integers (orbit packing, k unfold, q wedge, nonsymmorphic
 translations on the lattice); off the box the ζ fit and the faces evaluate ψ
 at the rows with the signed Miller index of each G, never the box residue
 phase (on the box they keep the residue phase and its bits). The
-one stage that writes such rows is the Coulomb refinement (`--refine coulomb`:
+one stage that writes such rows is the Coulomb refinement (`--refine auto`
+by default, or `--refine coulomb`, using `--refine-step face` by default:
 the Coulomb-weighted fit residual, whole orbits moved in their site subspace,
 rows on 483840³). Saving unsnapped Lloyd points is not a supported route.
 

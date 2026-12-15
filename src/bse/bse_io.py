@@ -212,7 +212,7 @@ def _write_eigenvectors_skeleton(
     bse_hamiltonian_size = nk * int(n_cond) * int(n_val) * ns
     evec_sz = bse_hamiltonian_size if use_tda else 2 * bse_hamiltonian_size
     shape = (nQ, int(n_write), nk, int(n_cond), int(n_val), ns, 2)
-    expected_bytes = 4 * int(np.prod(shape)) * 8
+    expected_bytes = (1 if use_tda else 4) * int(np.prod(shape)) * 8
     destination = os.fspath(output_file)
     staging = _reserve_staging_path(destination) if atomic else destination
     try:

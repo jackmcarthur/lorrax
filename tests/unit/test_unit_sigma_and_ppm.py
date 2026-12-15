@@ -2075,7 +2075,7 @@ def test_tangential_schedule_nq_local_guard_and_padded_gamma_supercell(monkeypat
         assert budget < tot_ax
         meta.tangential_capacity = _DummyCap(nq_irr, nmu, budget)
         sched = mpa_sigma._tangential_memory_schedule(
-            meta, hdr, mesh_xy=mesh, layout="face", linalg="local",
+            meta, hdr, mesh_xy=mesh, layout="face",
             extents=(nmu, nmu), factors=1)
         assert sched["factor_layout"] == ("local" if expect_local else "face")
 
@@ -2106,7 +2106,7 @@ def test_tangential_schedule_nq_local_guard_and_padded_gamma_supercell(monkeypat
     monkeypatch.setattr(mpa_sigma_tangential, "_tangential_panel_tables", lambda *a, **k: dict(certificates={}))
     monkeypatch.setattr(mpa_sigma_tangential, "_require_local_maps", lambda *a, **k: None)
     sched_s = mpa_sigma._tangential_memory_schedule(
-        meta_s, hdr_s, mesh_xy=mesh, layout="face", linalg="local",
+        meta_s, hdr_s, mesh_xy=mesh, layout="face",
         extents=None, allow_row_window=False)
     assert sched_s["factor_layout"] == "face"
     assert sched_s["parent_capacity"] == 1

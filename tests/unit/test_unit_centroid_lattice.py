@@ -519,22 +519,6 @@ def test_tile_positions_tables_and_stamps_agree_on_a_doubled_lattice(tmp_path):
         got[name] = (w_tile_centroid_frac(wfn, path, None, 40, restart_file=full),
                      w_tile_centroid_frac(wfn, path, keep, 5, restart_file=child))
 
-        # The downfold's kept table: the parent's lattice, the digest of rows
-        # and lattice stamped on the child bundle.
-        out_dir = tmp_path / name
-        out_dir.mkdir()
-        out_file = str(out_dir / "restart.h5")
-        h5py.File(out_file, "w").close()
-        kept_path, parent_path = downfold_run._write_centroid_subset(
-            None, keep, out_file, path, box, print_fn=None)
-        assert parent_path == os.path.abspath(path)
-        _, kept_rows, kept_lattice, _ = read_centroid_table(kept_path, box)
-        assert kept_lattice == lattice and np.array_equal(kept_rows, r[keep])
-        with h5py.File(out_file, "r") as f:
-            assert f.attrs["centroids_charge_md5"] == centroid_table_md5(
-                r[keep], lattice, box)
-        got[name] += (rows_to_frac(kept_rows, kept_lattice),)
-
         # The downfold's parent-table search matches a table by its row
         # count, in either spelling.
         bundle = tmp_path / f"{name}_bundle"
@@ -556,11 +540,6 @@ def test_tile_positions_tables_and_stamps_agree_on_a_doubled_lattice(tmp_path):
     with pytest.raises(ValueError, match="GATE w_pair_centroids"):
         w_tile_centroid_frac(wfn, fine_path, None, 40,
                              restart_file=str(tmp_path / "box.h5"))
-    # Without an FFT grid the downfold cannot write a lattice table's kept
-    # rows (the writer must tell the lattice from the box): it says so.
-    assert downfold_run._write_centroid_subset(
-        None, keep, str(tmp_path / "box" / "restart.h5"), fine_path, None,
-        print_fn=None) == ("", os.path.abspath(fine_path))
 
 
 def test_zeta_readers_without_rows_open_on_the_table_lattice(tmp_path):

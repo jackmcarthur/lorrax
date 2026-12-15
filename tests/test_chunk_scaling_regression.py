@@ -199,7 +199,6 @@ def test_refine_probes_sharded_batches_never_collapse(sc, ns):
 @pytest.mark.parametrize("sc", SCALES, ids=lambda s: s["name"])
 @pytest.mark.parametrize("ns", [1, 2])
 def test_refine_sketch_and_objective_chunks_scale_cleanly(sc, ns):
-    from centroid.refine_objective import _sketch_load_band_chunk
     from centroid.refine_sketch import (
         _HOST_STAGE_BYTES,
         _spread_mixed_row_step,
@@ -213,13 +212,6 @@ def test_refine_sketch_and_objective_chunks_scale_cleanly(sc, ns):
     assert step >= 4, f"{sc['name']} ns={ns}: spread_mixed step collapsed to {step}"
     assert nk_loc * step * ns * sc["ng"] * 16 <= _HOST_STAGE_BYTES
     assert sc["nk"] * step * ns * sc["ng"] * 16 <= 0.5 * sc["card_bytes"]
-
-    b_per_dev, b_chunk = _sketch_load_band_chunk(
-        sc["nk"], ns, sc["ng"], sc["P"], sc["card_bytes"], mode="ng",
-    )
-    assert b_per_dev >= 8, f"{sc['name']} ns={ns}: b_per_dev collapsed to {b_per_dev}"
-    assert b_chunk == b_per_dev * sc["P"]
-    assert b_per_dev * sc["nk"] * ns * sc["ng"] * 16 <= 0.5 * sc["card_bytes"]
 
     # Dynamic host/device caps scale above old 12/16 GiB walls on 80 GB GPUs & 512 GB nodes
     assert keep_device_budget_bytes(sc["card_bytes"]) >= 18e9

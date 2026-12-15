@@ -602,7 +602,7 @@ def test_w28_unified_memory_plan_80ry_86k_and_60k_p16_gpu_ss11():
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032,
         nspinor=1, mesh_shape=(4, 4), budget_bytes=63.4e9, ngkmax=45000,
         fft_grid=(120, 120, 120), kgrid=(3, 3, 1), compute_mode="gn_ppm",
-        linalg="distributed", host_budget_bytes=None,
+        host_budget_bytes=None,
     )
     p86_restart = build_gw_memory_plan(**common_80, n_mu=86910, restart=True)
     F1_86 = 16.0 * 5.0 * 20032.0 * 86910.0 / 16.0
@@ -648,19 +648,14 @@ def test_w28_unified_memory_plan_80ry_86k_and_60k_p16_gpu_ss11():
         assert p60.stages[0].peak_bytes == pytest.approx(F1_60, rel=1e-3)
 
 
-def test_w28_audit_p0_1_p2_3_zstore_ffi_main_thread_and_large_batch_sync(monkeypatch, tmp_path):
-    """P0-1 & P2-3: ZStore._is_ffi_disk runs write_slab on calling thread (zero AB-BA race) with
-    _prev_ffi_tiled lifecycle drained in _wait_async; large-batch fallback (> _stage_cap) runs on
+def test_w28_audit_p0_1_p2_3_zstore_ffi_main_thread_and_large_batch_sync(tmp_path):
+    """P2-3: ZStore refuses removed disk_backend='phdf5'; large-batch fallback (> _stage_cap) runs on
     calling thread (zero concurrent JAX device ops on zstore-write)."""
-    import threading
-
     from common.collectives import device_put_process_local
-    from file_io._slab_io_ffi import _FfiBackend
     from isdf.zeta_mubatch import ZStore
     from runtime.padding import padded_axis
 
     mesh = _mesh4()
-    main_tid = threading.get_ident()
     q_axis = padded_axis(3, 4, name="q")
     g_axis = padded_axis(16, 4, name="G")
     n_mu, b = 16, 8
@@ -672,93 +667,14 @@ def test_w28_audit_p0_1_p2_3_zstore_ffi_main_thread_and_large_batch_sync(monkeyp
         for _ in range(n_mu // b)
     ]
 
-    # A) P0-1: _FfiBackend disk store calls write_slab strictly on main thread & holds _prev_ffi_tiled
-    events: list[tuple] = []
-    written_slabs: list[tuple[tuple, np.ndarray]] = []
-    fail_on_sync = [False]
+    with pytest.raises(ValueError, match="phdf5.*removed|rank_local"):
+        ZStore(
+            mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
+            placement="disk", scratch_path=str(tmp_path / "ffi_removed.h5"),
+            async_write=True, disk_backend="phdf5",
+        )
 
-    class _MockFfiBackend(_FfiBackend):
-        def __init__(self):
-            pass  # bypass real C++ FFI handle init
-
-    class _MockFfiSlabIO:
-        def __init__(self):
-            self._backend = _MockFfiBackend()
-
-        def write_slab(self, name, arr, *, offset):
-            events.append(("write", threading.get_ident(), arr.is_deleted(), tuple(offset)))
-            assert threading.get_ident() == main_tid, "P0-1 violated: _FfiBackend write_slab ran off main thread!"
-            assert not arr.is_deleted()
-            written_slabs.append((tuple(offset), np.asarray(jax.device_get(arr)).copy()))
-
-        def sync_writes(self):
-            events.append(("sync", threading.get_ident()))
-            assert threading.get_ident() == main_tid
-            if fail_on_sync[0]:
-                fail_on_sync[0] = False
-                raise OSError("injected FFI sync_writes error")
-
-        def close(self):
-            events.append(("close", threading.get_ident()))
-
-    # 1) async_write=True: _prev_ffi_tiled stays live until next _wait_async() calls sync_writes()
-    store_ffi = ZStore(
-        mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
-        placement="disk", scratch_path=str(tmp_path / "ffi_async.h5"),
-        async_write=True, disk_backend="phdf5",
-    )
-    try:
-        store_ffi._io.close()
-        store_ffi._io = _MockFfiSlabIO()
-        store_ffi._is_ffi_disk = True
-        assert isinstance(store_ffi._io._backend, _FfiBackend)
-
-        d0 = device_put_process_local(batches[0], row_sh)
-        store_ffi.write_batch(0, d0, consume_rows=True)
-        assert d0.is_deleted()
-        assert store_ffi._pending_future is None, "_is_ffi_disk must NOT use _writer_exec!"
-        prev0 = store_ffi._prev_ffi_tiled
-        assert prev0 is not None and not prev0.is_deleted()
-
-        # Writing batch 1 drains batch 0 (sync_writes BEFORE prev0.delete()) on main thread
-        d1 = device_put_process_local(batches[1], row_sh)
-        store_ffi.write_batch(1, d1, consume_rows=True)
-        assert d1.is_deleted()
-        assert prev0.is_deleted()
-        prev1 = store_ffi._prev_ffi_tiled
-        assert prev1 is not None and not prev1.is_deleted()
-
-        # sync() drains prev1 and propagates sync_writes errors cleanly without leaking prev1
-        fail_on_sync[0] = True
-        with pytest.raises(OSError, match="injected FFI sync_writes error"):
-            store_ffi.sync()
-        assert prev1.is_deleted()
-        assert store_ffi._prev_ffi_tiled is None
-        assert len(written_slabs) == 2
-        assert all(ev[1] == main_tid for ev in events)
-    finally:
-        store_ffi.close()
-
-    # 2) async_write=False: syncs and deletes tiled immediately inside write_batch
-    events.clear()
-    store_sync = ZStore(
-        mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
-        placement="disk", scratch_path=str(tmp_path / "ffi_sync.h5"),
-        async_write=False, disk_backend="phdf5",
-    )
-    try:
-        store_sync._io.close()
-        store_sync._io = _MockFfiSlabIO()
-        store_sync._is_ffi_disk = True
-        d0 = device_put_process_local(batches[0], row_sh)
-        store_sync.write_batch(0, d0, consume_rows=True)
-        assert d0.is_deleted()
-        assert store_sync._prev_ffi_tiled is None
-        assert [ev[0] for ev in events] == ["write", "sync"]
-    finally:
-        store_sync.close()
-
-    # B) P2-3: total_local_bytes > _stage_cap on BOTH host and serial-disk runs on calling thread
+    # B) P2-3: total_local_bytes > _stage_cap on BOTH host and rank-local disk runs safely
     for placement in ("host", "disk"):
         p_path = str(tmp_path / f"p23_{placement}.h5")
         st = ZStore(
@@ -1030,7 +946,7 @@ def test_w28_audit_p1_1_disk_pole_source_multipole_needs_pack(monkeypatch, tmp_p
 def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
     """P2-1: create_contiguous_3d_dataset_early_alloc reuses matching raw contiguous dataset in place
     (same byte offset, ZERO 2x file growth) and recreates cleanly on shape/dtype/chunking mismatch."""
-    from file_io.restart_bundle import (
+    from file_io._slab_io_contig import (
         commit_posix_h5_file,
         create_contiguous_3d_dataset_early_alloc,
     )

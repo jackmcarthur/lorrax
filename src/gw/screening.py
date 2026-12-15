@@ -176,7 +176,7 @@ def _supports_host_staged_screening(
         return False, f"unsupported_mode({mode_s})"
     if bool(bispinor):
         return False, "bispinor_carrier"
-    if str(frequency_integration or "pole_model").strip().lower() == "contour_deformation":
+    if mode_s == "cd" or str(frequency_integration or "pole_model").strip().lower() == "contour_deformation":
         return False, "contour_deformation"
     if bool(observing):
         return False, "observing_window_source"
@@ -863,13 +863,12 @@ def screening_host_staging_plan_for_run(
     )
 
     ctx_term = dyson_contexts(platform) if ranks > 1 else _mem.Term()
-    sec_ctx = (
-        float(_mem.run().get("second_context", 0.0))
-        if (ranks > 1 and str(platform).upper() == "CUDA" and ctx_term.fixed == 0.0)
-        else 0.0
-    )
-    ctx_bytes = float(ctx_term.fixed) + sec_ctx
-    dyson_budget = max(0.0, budget - sec_ctx)
+    run_info = _mem.run()
+    is_cuda_multi = ranks > 1 and str(platform).upper() == "CUDA"
+    sec_ctx = float(run_info.get("second_context", 0.0)) if is_cuda_multi else 0.0
+    opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if is_cuda_multi else 0.0
+    ctx_bytes = float(ctx_term.fixed) + sec_ctx + opened_ctx
+    dyson_budget = max(0.0, budget - sec_ctx - opened_ctx)
     qm_bytes = 16.0 * float(n_q) * float(n_mu) * float(n_mu) / float(ranks)
     alloc_room_res = max(0.0, float(dyson_budget) - 2.0 * qm_bytes - float(F_bytes))
     alloc_room_t2 = max(0.0, float(dyson_budget) - float(F_bytes))
@@ -1305,11 +1304,9 @@ def screening_requests_for(
     if mode is ComputeMode.HL_PPM:
         return [static, ScreeningRequest(
             omega_ry=complex(float(config.ppm.omega_p), 0.0), role="probe")]
-    if mode.is_pole_route:
-        # MPA owns a shared multi-frequency disk walk, not independent W
-        # requests.  ``gw.mpa.model.build_mpa_fit`` is called by the driver
-        # directly; the gw_config.UNIMPLEMENTED_MODES row that used to gate
-        # that path has been deleted.
+    if mode.is_pole_route or mode is ComputeMode.CD:
+        # Tangential builds its shared-pole bank directly; CD streams W(z)
+        # on the fly inside gw.cd.sigma. Neither uses discrete PPM requests.
         return []
     raise ValueError(
         f"screening_requests_for: unknown compute mode {mode!r}")
@@ -1595,12 +1592,7 @@ def compute_static_w(
             try:
                 with timing.section("W.compile", announce=True,
                                     label=f"{_w} Dyson compile"):
-                    precompile_solve_w(V_q_solve, chi0_q_solve, meta, mesh_xy,
-                                       dyson_solver=config.backend.w_dyson_solver,
-                                       distrib_la_batched_route=(
-                                           getattr(config.backend,
-                                                   "distrib_la_batched_route",
-                                                   "batch_reshard")))
+                    precompile_solve_w(V_q_solve, chi0_q_solve, meta, mesh_xy)
                 if (head_channel is None
                         or str(getattr(head_channel, "mode", "off")) == "off"):
                     # W0's dressed long-range channels for the SR/LR densifier
@@ -1620,11 +1612,7 @@ def compute_static_w(
                             label=f"{_w} Dyson solve ({nq_solve} q, mu={_mu}, "
                                   f"{'IBZ wedge' if use_ibz_w else 'full BZ'})"):
                         W_q_solve = solve_w(
-                            V_q_solve, chi0_q_solve, meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=(
-                                getattr(config.backend,
-                                        "distrib_la_batched_route", "batch_reshard")))
+                            V_q_solve, chi0_q_solve, meta, mesh_xy)
                         # χ₀ is donated inside solve_w — the reference is
                         # now invalid.  Do NOT touch ``chi0_q_solve`` after this.
                         del chi0_q_solve
@@ -1672,18 +1660,10 @@ def compute_static_w(
                         # The copy is the price of the second solve; it is one
                         # (nq, μ, μ) transient, live only across the first LU.
                         W_body0 = solve_w(
-                            V_body_solve, chi0_q_solve.copy(), meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=(
-                                getattr(config.backend,
-                                        "distrib_la_batched_route", "batch_reshard")))
+                            V_body_solve, chi0_q_solve.copy(), meta, mesh_xy)
                         del V_body_solve
                         W_bare = solve_w(
-                            V_bare_solve, chi0_q_solve, meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=(
-                                getattr(config.backend,
-                                        "distrib_la_batched_route", "batch_reshard")))
+                            V_bare_solve, chi0_q_solve, meta, mesh_xy)
                         del chi0_q_solve, V_bare_solve
                         W_q_solve = _hc.combine_head_channel(
                             W_body0, W_bare, head_channel, q_index=q_idx)
@@ -1838,11 +1818,8 @@ def compute_screening(
     # nest with lr_channels.begin/finish progress cards on n_q > 1 decks.
     from .production_report import log_stage_row
     _res_nq = int(V_q.shape[0]) if hasattr(V_q, "shape") else int(getattr(meta, "nk_tot", 1))
-    _cfg_backend = getattr(config, "backend", None)
     _res_dyson = _dyson_la_route_label(
-        getattr(_cfg_backend, "w_dyson_solver", "auto"),
-        meta, _res_nq, mesh_xy, host_staged_tier=0,
-        batched_route=getattr(_cfg_backend, "distrib_la_batched_route", None))
+        "auto", meta, _res_nq, mesh_xy, host_staged_tier=0)
     log_stage_row("screening route", f"resident (batched) · Dyson {_res_dyson}")
     n_requests = len(requests)
 
@@ -2582,10 +2559,9 @@ def _dyson_la_route_label(
     except Exception:
         pass
     try:
-        from .gw_config import normalize_w_dyson_solver
-        from .w_dyson import _dyson_route_plan
+        from .w_dyson import _dyson_route_plan, _normalize_dyson_mode
         n_rmu = int(getattr(meta, "n_rmu_padded", getattr(meta, "n_rmu", 1)))
-        dyson_norm = normalize_w_dyson_solver(dyson_solver)
+        dyson_norm = _normalize_dyson_mode(dyson_solver)
         route, room, _ = _dyson_route_plan(
             dyson_norm, n_rmu, max(1, int(nq)), mesh_xy,
             host_staged_tier=int(host_staged_tier),
@@ -2801,7 +2777,6 @@ def _compute_static_w_host_staged(
                         mesh_xy=mesh_xy, tensors_filename=_lr_restart_path,
                         wfn=wfn)
 
-                batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
                 cov_deferred: list = []
                 removed_dev_vals: list = []
                 finite_dev_list: list = []
@@ -3223,8 +3198,6 @@ def _compute_static_w_host_staged(
                             solve_w(
                                 None if (_v_slice_fn is not None) else V_solve_spill,
                                 chi0_host, meta, mesh_xy,
-                                dyson_solver=config.backend.w_dyson_solver,
-                                distrib_la_batched_route=batched_route,
                                 v_slice_fn=_v_slice_fn,
                                 on_q_solved=_on_static_q, out_host=W0_host,
                                 release_chi=True, write_output=True, host_staged_tier=2,
@@ -3576,9 +3549,7 @@ def compute_screening_host_staged(
             _disk_notes.append("disk-chi0")
         _disk_tag = "+".join(_disk_notes) if _disk_notes else "host-staged"
         _hs_dyson = _dyson_la_route_label(
-            getattr(config.backend, "w_dyson_solver", "auto"),
-            meta, int(_v_shape_in[0]), mesh_xy, host_staged_tier=int(host_plan.dyson_tier),
-            batched_route=getattr(config.backend, "distrib_la_batched_route", None))
+            "auto", meta, int(_v_shape_in[0]), mesh_xy, host_staged_tier=int(host_plan.dyson_tier))
         log_stage_row(
             "screening route",
             f"1-q {_disk_tag} · Dyson {_hs_dyson}",
@@ -4217,7 +4188,6 @@ def compute_screening_host_staged(
                             raise
                         return None
 
-                    batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
                     if collectives.is_host_spill(chi0_probe):
                         chi_probe_in = chi0_probe
                     elif chi0_disk_spill is not None:
@@ -4387,8 +4357,6 @@ def compute_screening_host_staged(
                             ):
                                 solve_w(
                                     V_probe_spill, chi_probe_in, meta, mesh_xy,
-                                    dyson_solver=config.backend.w_dyson_solver,
-                                    distrib_la_batched_route=batched_route,
                                     v_slice_fn=_hl_v_slice_fn,
                                     on_q_solved=_on_probe_q,
                                     pass_v_to_callback=bool(_hl_v_slice_fn is not None),
@@ -4748,117 +4716,57 @@ def compute_screening_model(
             requests, V_q, config=config, sym=sym, meta=meta, mesh_xy=mesh_xy,
             tensors_filename=tensors_filename, head_resolver=head_resolver,
             print_fn=print_fn)
+    if mode is ComputeMode.CD:
+        if static_only:
+            return {}
+        # Contour deformation (gw.cd): the ISDF W(z) is streamed by the
+        # Sigma consumer from this handle; nothing is fitted or persisted.
+        log.debug("  screening: contour_deformation -- W(z) streamed at the CD nodes by "
+                 "gw.cd.sigma (bank response-quadrature chi0, bank Dyson pair); no W bank written")
+        return {"cd_stream": dict(
+            V_q=V_q, imaginary_nodes=int(config.sigma.cd_imaginary_nodes),
+            knot_step_ev=float(config.sigma.cd_knot_step_ev),
+            residue_reach_ev=config.sigma.cd_residue_reach_ev,
+            knot_chunk=int(config.sigma.cd_knot_chunk), band_tile=int(config.sigma.cd_band_tile),
+            chi0_rule_tolerance=float(config.sigma.cd_chi0_rule_tolerance),
+            chi0_rule_capacity=int(config.sigma.cd_chi0_rule_capacity),
+            chi0_rules_file=str(config.sigma.cd_chi0_rules_file),
+            chi0_band_windows=str(config.sigma.cd_chi0_band_windows),
+            chi0_remote_margin_ev=float(config.sigma.cd_chi0_remote_margin_ev),
+            own_energy_band_min=int(config.sigma.cd_own_energy_band_min),
+            checkpoint=str(config.sigma.cd_checkpoint), run_dir=run_dir)}
     if mode.is_pole_route:
         if static_only:
             return {}
-        if getattr(config.sigma, "frequency_integration", "pole_model") == "contour_deformation":
-            # Contour deformation (gw.cd): the ISDF W(z) is streamed by the
-            # Sigma consumer from this handle; nothing is fitted or persisted.
-            log.debug("  screening: contour_deformation -- W(z) streamed at the CD nodes by "
-                     "gw.cd.sigma (bank response-quadrature chi0, bank Dyson pair); no W bank written")
-            return {"cd_stream": dict(
-                V_q=V_q, imaginary_nodes=int(config.sigma.cd_imaginary_nodes),
-                knot_step_ev=float(config.sigma.cd_knot_step_ev),
-                residue_reach_ev=config.sigma.cd_residue_reach_ev,
-                knot_chunk=int(config.sigma.cd_knot_chunk), band_tile=int(config.sigma.cd_band_tile),
-                chi0_rule_tolerance=float(config.sigma.cd_chi0_rule_tolerance),
-                chi0_rule_capacity=int(config.sigma.cd_chi0_rule_capacity),
-                chi0_rules_file=str(config.sigma.cd_chi0_rules_file),
-                chi0_band_windows=str(config.sigma.cd_chi0_band_windows),
-                chi0_remote_margin_ev=float(config.sigma.cd_chi0_remote_margin_ev),
-                own_energy_band_min=int(config.sigma.cd_own_energy_band_min),
-                checkpoint=str(config.sigma.cd_checkpoint), run_dir=run_dir)}
-        if config.sigma.w_model == "tangential":
-            from .tangential_screening import screen_tangential_poles
-            bank_source = None
-            if diagrams is ScreeningDiagrams.W_BSE:
-                from .ladder_tangential import make_ladder_tangential_source
-                bank_source = make_ladder_tangential_source(
-                    wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
-                    centroid_indices=centroid_indices, config=config, meta=meta,
-                    mesh_xy=mesh_xy, tensors_filename=tensors_filename,
-                    head_resolver=head_resolver, head_channel=head_channel,
-                    live_state=ladder_live_state, print_fn=print_fn)
-            res = screen_tangential_poles(
-                wfns, V_q, meta, config, mesh_xy=mesh_xy, sym=sym,
-                centroid_indices=centroid_indices, run_dir=run_dir, label=label,
-                wfn=wfn, wfn_fingerprint_binding=wfn_fingerprint_binding,
-                tensors_filename=tensors_filename, occupation_state=occupation_state,
-                print_fn=print_fn, head_resolver=head_resolver, mpa_plan=mpa_plan,
-                iteration_head_response=iteration_head_response,
-                material_class=material_class, wfns_transverse=wfns_transverse,
-                bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
-                photon_g0_vectors=photon_g0_vectors,
-                photon_head_cache=photon_head_cache,
-                photon_head_state=photon_head_state, bank_source=bank_source,
-                host_staging_plan=host_staging_plan)
-            if isinstance(res, dict):
-                if host_staging_plan is not None:
-                    res["_host_staging_plan"] = host_staging_plan
-                if tensors_filename is not None:
-                    res["_tensors_filename"] = tensors_filename
-            return res
-        reuse_path = getattr(config.mpa, "fit_reuse_file", None)
-        if reuse_path is not None:
-            if mpa_plan is None:
-                if quad is None:
-                    raise ValueError(
-                        "mpa_fit_reuse_file needs either the live MPA plan "
-                        "or the current screening quadrature")
-                from .mpa.model import make_mpa_plan
-                mpa_plan = make_mpa_plan(
-                    config, quad, material_class=material_class)
-            from .mpa.model import validate_reused_mpa_fit
-            fit_path = validate_reused_mpa_fit(
-                reuse_path, config=config, live_plan=mpa_plan, sym=sym,
-                centroid_indices=centroid_indices, meta=meta,
-                mesh_xy=mesh_xy, wfn=wfn,
-                wfn_fingerprint_binding=wfn_fingerprint_binding,
-                charge_zeta_identity=charge_zeta_identity,
-                charge_zeta_source_path=tensors_filename,
-                occupation_state=occupation_state,
-                material_class=material_class, print_fn=print_fn)
-            return {"mpa_fit": fit_path, "mpa_fit_reused": True}
-        if quad is None:
-            raise ValueError(
-                "MPA screening has no quadrature and no certified-fit reuse "
-                "provider served an existing fit. A normal screening build "
-                "requires quad; a reuse harness must return its already-"
-                "resolved path as {'mpa_fit': path}.")
-        if head_resolver is None:
-            raise ValueError("MPA screening requires a head resolver")
-        from .mpa.model import build_mpa_fit
-        # ``wc_source = None`` is the RPA seam default (``mpa.model._solve_wc``,
-        # the Dyson solve of the sampled chi).  Under w_bse the same per-z,
-        # per-wedge-q Wc(z) slabs come off the ladder resolvent instead; the
-        # sample plan, the Pade fit and the SlabIO store lifecycle are the
-        # same objects either way.
-        wc_source = None
+        from .tangential_screening import screen_tangential_poles
+        bank_source = None
         if diagrams is ScreeningDiagrams.W_BSE:
-            from .screening_bse import make_ladder_wc_source
-            wc_source = make_ladder_wc_source(
+            from .ladder_tangential import make_ladder_tangential_source
+            bank_source = make_ladder_tangential_source(
                 wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
                 centroid_indices=centroid_indices, config=config, meta=meta,
                 mesh_xy=mesh_xy, tensors_filename=tensors_filename,
                 head_resolver=head_resolver, head_channel=head_channel,
-                print_fn=print_fn)
-        fit_path, iteration_head = build_mpa_fit(
-            run_dir, label, wfns=wfns, wfn=wfn, V_q=V_q, quad=quad, sym=sym,
-            wfn_fingerprint_binding=wfn_fingerprint_binding,
-            charge_zeta_identity=charge_zeta_identity,
-            charge_zeta_source_path=tensors_filename,
-            centroid_indices=centroid_indices, head_resolver=head_resolver,
-            config=config, meta=meta, mesh_xy=mesh_xy,
-            energy_reference=e_ref, plan=mpa_plan,
+                live_state=ladder_live_state, print_fn=print_fn)
+        res = screen_tangential_poles(
+            wfns, V_q, meta, config, mesh_xy=mesh_xy, sym=sym,
+            centroid_indices=centroid_indices, run_dir=run_dir, label=label,
+            wfn=wfn, wfn_fingerprint_binding=wfn_fingerprint_binding,
+            tensors_filename=tensors_filename, occupation_state=occupation_state,
+            print_fn=print_fn, head_resolver=head_resolver, mpa_plan=mpa_plan,
             iteration_head_response=iteration_head_response,
-            occupation_state=occupation_state,
-            material_class=material_class,
-            head_channel=head_channel,
-            wc_source=wc_source, print_fn=print_fn)
-        result = {"mpa_fit": fit_path}
-        if iteration_head is not None:
-            result["iteration_head"] = iteration_head
-        return result
+            material_class=material_class, wfns_transverse=wfns_transverse,
+            bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
+            photon_g0_vectors=photon_g0_vectors,
+            photon_head_cache=photon_head_cache,
+            photon_head_state=photon_head_state, bank_source=bank_source,
+            host_staging_plan=host_staging_plan)
+        if isinstance(res, dict):
+            if host_staging_plan is not None:
+                res["_host_staging_plan"] = host_staging_plan
+            if tensors_filename is not None:
+                res["_tensors_filename"] = tensors_filename
+        return res
 
     if diagrams in (ScreeningDiagrams.W_BSE, ScreeningDiagrams.W_RPA_RESOLVENT):
         from .screening_bse import compute_screening_ladder
@@ -5116,12 +5024,12 @@ def driver_persists_w0(mode, config) -> bool:
         getattr(config.screening, "diagrams", ScreeningDiagrams.W_RPA))
     if diagrams is not ScreeningDiagrams.W_RPA:
         return False
+    if mode is ComputeMode.CD:
+        return False
     if mode.is_pole_route:
-        sigma = getattr(config, "sigma", None)
-        return (getattr(sigma, "w_model", "mpa") == "tangential"
-                and (not bool(getattr(config, "bispinor", False))
-                     or uses_bare_transverse_tangential(config)
-                     or uses_full_bispinor_tangential(config)))
+        return (not bool(getattr(config, "bispinor", False))
+                or uses_bare_transverse_tangential(config)
+                or uses_full_bispinor_tangential(config))
     return True
 
 
@@ -5162,6 +5070,8 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
     ``head_correction = full`` without a finalized ω = 0 sample.  A BSE on
     that restart rebuilds the scalar static response through its owner.
     """
+    if mode is ComputeMode.CD:
+        return None
     if not mode.is_pole_route:
         return W_by_role.get("static", V_q)
     from .gw_config import folds_scalar_head

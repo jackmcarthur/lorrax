@@ -110,6 +110,8 @@ lorrax-dipole = "psp.get_dipole_mtxels:cli_main"
 lorrax-kin-ion = "gw.kin_ion_io:cli_main"
 lorrax-rotate-wfn = "postprocess.rotate_wfn_to_qp:cli_main"
 lorrax-tdgw = "tdagw.tdgw_jax:cli_main"
+lorrax-epsmat = "gw.epsmat_cli:cli_main"
+lorrax-bsemat = "bse.bsemat_cli:cli_main"
 
 # The installed-form source-closure manifest.  Names are distributions and
 # values are their public import packages.  The bare-source form cross-checks this

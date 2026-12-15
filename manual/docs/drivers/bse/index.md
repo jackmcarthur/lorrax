@@ -5,171 +5,182 @@ page: overview
 
 # BSE driver
 
-`bse.bse_jax` Exciton energies, eigenvectors and absorption spectra from the Bethe–Salpeter equation.
+`bse.bse_jax` Exciton energies, eigenvectors, and optical absorption spectra from the Bethe–Salpeter equation.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="overview"></div>
 
-The BSE driver runs after GW, in the GW run directory. It takes the wavefunctions and the static screened interaction $W$ that the GW run stored, solves the Bethe–Salpeter equation for optical ($\bQ = 0$) excitons, and writes their energies, their eigenvectors and the absorption spectrum. Its settings are extra lines in the GW input file, under the names of BerkeleyGW's `absorption.inp` wherever the meaning is the same.
+The BSE driver runs after GW, in the GW run directory or in a downfolded bundle directory. It reads the wavefunctions and static screened interaction $W(0)$ that the GW run stored, solves the Bethe–Salpeter equation for optical ($\bQ = 0$) excitons, and writes their energies, eigenvectors, and absorption spectra. All BSE settings go in the `[bse]` table of the same `lorrax.toml` file used for GW.
 {: .lead }
 
 ```bash
-python -m bse.bse_jax -i gw.in
+python -m bse.bse_jax -i lorrax.toml
 ```
 
-On a cluster the same command runs under `srun` with one rank per GPU ([Running on clusters](../../using/clusters.md)).
+On a cluster, run the same command under `srun` with one MPI rank per GPU ([Running on clusters](../../using/clusters.md)).
 
 ## Common calculations {: #recipes }
 
-Each line below is one calculation. Open it to see the lines to add to the GW input file; the GW keys stay as they are. The first three use the silicon example of the repository ([`examples/Si_soc`](https://github.com/jackmcarthur/lorrax/tree/main/examples/Si_soc)): spin–orbit coupling, so 8 valence spinor bands, and GW on a 6 × 6 × 6 grid. The last two use its MoS₂ example.
+Open any row below to see what to add to your GW `lorrax.toml`; the `[system]` and `[gw]` tables stay unchanged. The silicon examples follow [`examples/Si_soc`](https://github.com/jackmcarthur/lorrax/tree/main/examples/Si_soc), which includes spin–orbit coupling (8 valence spinor bands) and GW on a 6 × 6 × 6 grid; the large-cell and exciton-band examples use monolayer MoS₂.
 
-??? treatment recipe "I ran GW on a 6 × 6 × 6 grid. I want the 10 lowest excitons and the absorption spectrum on that grid."
-    ```ini
-    [cohsex]
-    # ... the keys of the GW run, unchanged ...
-
-    number_val_bands_fine  = 8           # valence bands, counted down from the gap
-    number_cond_bands_fine = 8           # conduction bands, counted up from the gap
-    eqp_corrections        = eqp1.dat    # quasiparticle energies from the GW run
-    number_eigenvalues     = 10
-    write_eigenvectors     = -1          # write all 10 to eigenvectors.h5
-    dipole_file            = dipole.h5   # oscillator strengths and spectra
-    haydock                              # the full spectrum, by Haydock recursion
-    energy_resolution      = 0.1         # broadening in eV
-    ```
-
-    The exciton energies and oscillator strengths go to `eigenvalues_b1.dat`, `_b2` and `_b3`, one file for each Cartesian polarization, and the spectrum to `absorption_haydock_b1_eh.dat`, `_b2` and `_b3`. Without `eqp_corrections` the run uses the DFT energies.
-
-??? treatment recipe "I ran GW on 6 × 6 × 6. I want the 10 lowest excitons on a 10 × 10 × 10 grid."
-    ```ini
-    kgrid_fine               = 10 10 10
-    number_val_bands_fine    = 8
-    number_cond_bands_fine   = 8
-    number_cond_bands_coarse = 16         # conduction bands that enter the interpolation
-    eqp_co_corrections       = eqp1.dat   # QP energies on the GW grid
+??? treatment recipe "I ran GW on a 6 × 6 × 6 grid. I want the 10 lowest excitons on a 10 × 10 × 10 grid."
+    ```toml
+    [bse]
+    nval                     = 8
+    ncond                    = 8
+    number_cond_bands_coarse = 16       # coarse conduction bands entering interpolation
+    kgrid_fine               = [10, 10, 10]
+    eqp_corrections          = "auto"   # eqp1.dat (G0W0) or qp_wfn_rotations.h5 (QSGW)
     number_eigenvalues       = 10
-    write_eigenvectors       = -1
+    write_eigenvectors       = -1       # write all 10 states to eigenvectors.h5
+    energy_resolution        = 0.1      # broadening in eV
     ```
 
-    The bands, the quasiparticle energies, the dipoles and $W$ are interpolated from the GW grid to the fine grid before the solve. No DFT run on the fine grid is needed. `kgrid_fine_shift` moves the grid off Γ, as `kgrid.x` does. Keep `number_cond_bands_coarse` at least four bands above `number_cond_bands_fine`. The interpolation of $W$ is described on [Short- and long-range W](../../theory/w-range-splitting.md).
+    This is the standard production route: LORRAX interpolates the bands, quasiparticle energies, dipoles, and $W(0)$ from the coarse GW grid to the fine grid in memory before solving, so no fine-grid DFT calculation is needed. Add `kshift_fine` if you want to shift the fine grid off $\Gamma$, and keep `number_cond_bands_coarse` at least four bands above `ncond`. If `dipole.h5` is present in the run directory, it is discovered automatically; see [Short- and long-range W](../../theory/w-range-splitting.md) for how $W(0)$ is interpolated.
+
+??? treatment recipe "I ran GW on a 6 × 6 × 6 grid. I want the 10 lowest excitons and the full absorption spectrum on that grid."
+    ```toml
+    [bse]
+    nval               = 8
+    ncond              = 8
+    eqp_corrections    = "auto"
+    number_eigenvalues = 10
+    write_eigenvectors = -1
+    haydock            = true           # full-window spectrum by Haydock recursion
+    energy_resolution  = 0.1            # broadening in eV
+    ```
+
+    With `dipole.h5` present in the run directory, the exciton energies and oscillator strengths are written to `eigenvalues_b1.dat`, `_b2`, and `_b3` (one file per Cartesian polarization), and the full-window spectrum is written to `absorption_haydock_b1_eh.dat`, `_b2`, and `_b3`. Omitting `eqp_corrections` solves the BSE with DFT band energies.
+
+??? treatment recipe "My cell is large and GW needed thousands of centroids. I want to downfold V and W(0) before fine-grid BSE."
+    ```toml
+    [bse]
+    nval               = 8
+    ncond              = 8
+    number_eigenvalues = 20
+    kgrid_fine         = [24, 24, 1]
+    eqp_corrections    = "auto"
+    energy_resolution  = 0.1
+
+    [downfold]
+    output_restart     = "bse_small"    # inherits [bse] nval/ncond and source_restart = "."
+    n_centroids        = "auto"         # compact orbit-closed BSE basis (1.0 meV target)
+    ```
+
+    ```bash
+    python -m gw.downfold_cli -i lorrax.toml && cd bse_small && python -m bse.bse_jax -i lorrax.toml
+    ```
+
+    Downfolding compresses $V$, $W(0)$, and the long-range `W0_lr` channels from the large GW basis of $N_{\mu_L}$ points onto a compact BSE-window basis of $N_{\mu_S}$ points. That reduces interaction memory by $(N_{\mu_L}/N_{\mu_S})^2$ while keeping full fine-grid `srlr` accuracy, and stages a ready-to-run `lorrax.toml` inside `bse_small` (or `bse.in` when downfolding a legacy INI parent; [Downfold utility](../../utilities/downfold.md)).
 
 ??? treatment recipe "I want the full BSE, without the Tamm–Dancoff approximation."
-    ```ini
+    ```toml
+    [bse]
     full_bse = true
     ```
 
-    Add the line to either input above. The solver keeps the $\pm\Omega$ pairing of the full problem and returns the positive energies with their eigenvectors $(X, Y)$. In BerkeleyGW this calculation needs the extended kernel; here the one key is enough.
+    Add this line to either `[bse]` block above. The solver preserves the $\pm\Omega_S$ pairing of the full resonant–antiresonant problem and returns the positive excitation energies together with $(X^S, Y^S)$. Whereas BerkeleyGW requires building an extended kernel for this calculation, here a single key suffices.
 
 ??? treatment recipe "I want to diagonalize in BerkeleyGW. Write `bsemat.h5`, with the extended kernel."
-    ```ini
-    number_val_bands  = 12
-    number_cond_bands = 12
-    extended_kernel   = true      # every band block, for absorption.x with full_bse
+    ```toml
+    [bse]
+    nval            = 12
+    ncond           = 12
+    extended_kernel = true              # all band blocks, for absorption.x with full_bse
     ```
 
     ```bash
-    python -m bse.bsemat_cli -i gw.in --wfn-co WFN_co.h5 -o bsemat.h5
+    python -m bse.bsemat_cli -i lorrax.toml --wfn-co WFN_co.h5 -o bsemat.h5
     ```
 
-    `absorption.x` reads the file in place of the output of `kernel.x`. `WFN_co.h5` is the coarse-grid wavefunction file that `absorption.x` will read, on the full grid without symmetry reduction. Leave `extended_kernel` out for the Tamm–Dancoff kernel. More on [BerkeleyGW export and import](../berkeleygw-export.md#bsemat).
+    BerkeleyGW's `absorption.x` reads `bsemat.h5` in place of the output of `kernel.x`. Here `WFN_co.h5` is the full-grid coarse wavefunction file (without symmetry reduction) that `absorption.x` will read. Omit `extended_kernel` if you only need the Tamm–Dancoff kernel; see [BerkeleyGW export and import](../berkeleygw-export.md#bsemat).
 
 ??? treatment recipe "I want the exciton band structure along a path of exciton momentum $\bQ$, on an interpolated grid."
-    ```ini
-    kgrid_fine               = 18 18 1
-    number_val_bands_fine    = 6
-    number_cond_bands_fine   = 8
+    ```toml
+    [bse]
+    kgrid_fine               = [18, 18, 1]
+    nval                     = 6
+    ncond                    = 8
     number_cond_bands_coarse = 22
-    eqp_co_corrections       = eqp1.dat
+    eqp_corrections          = "auto"
     number_eigenvalues       = 8
-
-    K_POINTS crystal_b
-    3
-      0.000000000000 0.000000000000 0.000  2   #G
-      0.003000000000 0.003000000000 0.000  4
-      0.333333333333 0.333333333333 0.000  1   #K
+    qpath = { coords = [[0.0, 0.0, 0.0], [0.003, 0.003, 0.0], [0.333333333333, 0.333333333333, 0.0]], labels = ["G", "", "K"], counts = [2, 4, 1] }
     ```
 
     ```bash
-    python -m bse.exciton_bands -i gw.in --vq-mode refit --refit-window bse \
+    python -m bse.exciton_bands -i lorrax.toml --vq-mode refit --refit-window bse \
         --cert-grade visualization --q-per-segment 1
     ```
 
-    These lines are those of the MoS₂ example in the repository ([`examples/MoS2_SOC_2026`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026)): a monolayer, GW on a 3 × 3 × 1 grid. The path is written as in Quantum ESPRESSO's `crystal_b`: each count is the number of steps to the next corner. The energies $\Omega_S(\bQ)$ go to `exciton_bands.dat`, with a plot beside it. The flags, and what is served for bulk crystals, are on the [exciton-bands](../exciton-bands/index.md) page.
+    These settings follow the monolayer MoS₂ example in [`examples/MoS2_SOC_2026`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026), which starts from GW on a 3 × 3 × 1 grid. The energies $\Omega_S(\bQ)$ go to `exciton_bands.dat` along with a plot; see the [Exciton bands](../exciton-bands/index.md) page for path syntax, exchange options, and bulk crystals.
 
-## The keys you will set {: #keys }
+## Essential keys {: #keys }
 
-| Key | What it sets |
+| `[bse]` key | Purpose |
 |---|---|
-| `number_val_bands_fine`, `number_cond_bands_fine` | The bands in the BSE, counted from the gap. Spinor bands count one each. |
-| `number_eigenvalues` | How many of the lowest excitons to compute. The default is 5. |
-| `eqp_corrections` | The file of quasiparticle energies, `eqp1.dat` from GW. With `kgrid_fine` the key is `eqp_co_corrections`. |
-| `kgrid_fine` | The k grid of the BSE, when it is finer than the GW grid. |
-| `dipole_file` | `dipole.h5`. It gives every exciton its oscillator strength and switches the spectra on. |
-| `haydock` | Compute the full absorption spectrum by Haydock recursion, with `number_iterations` steps (default 200). |
-| `energy_resolution` | The broadening of the spectra, in eV. The default is 0.1. |
-| `write_eigenvectors` | How many eigenvectors to write to `eigenvectors.h5`; `-1` writes all that were computed. |
-| `full_bse` | Solve the full BSE instead of the Tamm–Dancoff approximation. |
-| `spin_triplet` | Triplet excitons of a calculation without spinors. The default there is the singlet. |
+| `nval`, `ncond` | Active valence and conduction bands counted from the gap (required; spinor bands count one each). |
+| `number_eigenvalues` | Number of lowest excitons to converge (default `5`). |
+| `kgrid_fine`, `kshift_fine` | Fine $\bk$-grid and optional subgrid shift for in-memory band and `srlr` $W(0)$ interpolation. |
+| `eqp_corrections` | `"auto"` (selects `qp_wfn_rotations.h5` for QSGW or `eqp1.dat` for G0W0), explicit path, or `"none"` for DFT energies. |
+| `dipole_file` | Velocity matrix elements (`dipole.h5` is auto-discovered if present; set `dipoles = false` to skip optical post-processing). |
+| `energy_resolution`, `broadening_type` | Optical broadening in eV, defaulting to `0.1`, and line shape (`"gaussian"` by default, or `"lorentzian"`). |
+| `haydock`, `number_iterations` | Run TDA Haydock recursion after Davidson for the full-window spectrum (default `200` steps). |
+| `write_eigenvectors` | Number of exciton states written to `eigenvectors.h5` (`0` for none, `-1` or `true` for all computed). |
+| `full_bse`, `spin_channel` | Enable non-TDA coupling beyond the Tamm–Dancoff approximation and choose the kernel channel (`"auto"`, `"singlet"`, `"triplet"`, `"spinor"`, or `"rpa"`). |
 
-Every key, with its default, is on [Input keywords](keywords.md).
+Every key, default, and `[expert]` override is documented on [Input keywords](keywords.md).
 
 ## What it writes {: #files }
 
-| File | Holds |
+| File | Contents |
 |---|---|
-| `bse.out` | The run report: settings, exciton energies, timings, files written. |
-| `eigenvalues*.dat` | Exciton energies in eV and, with `dipole_file`, their oscillator strengths, in BerkeleyGW's layout. |
-| `eigenvectors.h5` | The eigenvectors $A^S_{cv\bk}$, in BerkeleyGW's layout. |
+| `bse.out` | Run report with settings, Davidson convergence, top exciton energies, timings, and written files. |
+| `eigenvalues*.dat` | Exciton energies in eV and oscillator strengths in BerkeleyGW format (opt-in `eigenvalues*_noeh.dat` requires `[expert] write_noeh_transitions = true` or `--write-noeh-transitions`). |
+| `eigenvectors.h5` | Exciton amplitudes $A^S_{cv\bk}$ (or $X^S, Y^S$) in BerkeleyGW 4.0 layout, written in parallel across ranks. |
 | `absorption*_eh.dat`, `absorption*_noeh.dat` | $\varepsilon_2(\omega)$ and $\varepsilon_1(\omega)$ from the computed excitons, and without the electron–hole interaction. |
-| `absorption_haydock*_eh.dat` | The full spectrum from the Haydock recursion. |
+| `absorption_haydock.h5`, `absorption_haydock*_eh.dat` | Full-window Haydock spectrum and continued-fraction coefficients when `haydock = true`. |
 
-`absorption_eh.dat` sums only the excitons that were computed, so it is complete only below the highest of them. For the spectrum of the whole band window use `haydock`. The suffixes `_b1`, `_b2`, `_b3` are the Cartesian $x$, $y$, $z$ polarizations; with `polarization` set there is one file without a suffix. The layouts are on [Files](files.md).
+`absorption_eh.dat` sums only the excitons that were computed, so it is complete only below the highest of them. For the spectrum of the whole band window, set `haydock = true`. When `polarization` is omitted, spectra and eigenvalue files receive `_b1`, `_b2`, and `_b3` suffixes for the Cartesian $x$, $y$, and $z$ polarizations; setting `polarization` produces a single unsuffixed file. Full layouts are documented on [Files](files.md).
 
 ## What to converge {: #converge }
 
-- **The k grid.** Exciton binding energies converge slowly with the grid, most of all in two dimensions. In the MoS₂ example of the repository the lowest exciton binds by 0.86 eV on a 6 × 6 grid and by 0.53 eV on 24 × 24. Raise `kgrid_fine` until the energies you report stop moving.
-- **The bands.** `number_val_bands_fine` and `number_cond_bands_fine`. The low excitons need few bands; a spectrum up to high energy needs every band that has a transition there.
-- **The Haydock steps.** The default of 200 reproduced a sum over 500 states to $10^{-5}$ of the peak height for CrI₃ on 8 × 8 × 1. With 100 steps the peaks were 0.2 to 0.5 % off.
-- **The GW run behind it.** $W$ and the quasiparticle energies are the GW run's, so its convergence, in bands and in the number of ISDF points, carries over.
+- **The fine $\bk$-grid (`kgrid_fine`).** Exciton binding energies converge slowly with $\bk$-sampling, especially in two dimensions. In the repository's monolayer MoS₂ example, the lowest exciton binding energy drops from 0.86 eV on a 6 × 6 grid to 0.53 eV on a 24 × 24 grid. Increase `kgrid_fine` until the energies you report stop moving.
+- **The band window (`nval`, `ncond`).** Low-lying bound excitons require only a few bands around the gap, whereas an absorption spectrum up to higher energies needs every band that contributes transitions in that range.
+- **The Haydock steps (`number_iterations`).** The default of 200 steps reproduced a 500-state sum to $10^{-5}$ of the peak height for CrI₃ on an 8 × 8 × 1 grid, whereas 100 steps differed by 0.2–0.5%.
+- **The underlying GW run.** Static $W(0)$ and the quasiparticle energies come directly from the GW run, so its convergence in bands and ISDF centroids propagates straight into the BSE.
 
 ## How it works {: #what }
 
 <div class="stages" markdown>
 
 1. **Read**
-   The bands at the ISDF points, the energies, the bare interaction $V_\bq(\mu,\nu)$ and the static $W_\bq(\mu,\nu;0)$ come from the ISDF tensor file of the GW run. The $\bq \to 0$ head of $W$ is added.
-2. **Interpolate, with `kgrid_fine`**
-   The bands go to the fine grid by H-transform interpolation. $W$ is split into a short-range part, which is smooth in $\bq$ and Fourier-interpolated, and a long-range part, which is evaluated at every fine $\bq$.
+   The wavefunctions at the ISDF points, band energies, bare exchange $V_{\bq=0}(\mu,\nu)$, and static $W_\bq(\mu,\nu;0)$ are loaded from the GW (or downfolded) restart bundle `tmp/isdf_tensors_<N_mu>.h5`, and the $\bq \to 0$ head of $W$ is prepared.
+2. **Interpolate with `kgrid_fine`**
+   When `kgrid_fine` is set, bands, quasiparticle energies, and dipoles are interpolated in memory by H-transform. Static $W(0)$ is split into a smooth short-range remainder and a singular long-range part, then assembled directly in real space on the fine grid.
 3. **Solve**
-   The Hamiltonian is never stored. A block Davidson applies it to trial vectors: the diagonal $E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}$, the exchange through $V_{\bq=0}$, and the direct term as a convolution in $\bk$ with $W$. It stops when the residual of every exciton is below `davidson_tol_mev`, 0.01 meV by default, and it does not return unconverged energies.
+   Rather than materializing the BSE Hamiltonian, distributed block Davidson applies it matrix-free to trial vectors, combining diagonal transition energies, rank-$N_\mu$ bare exchange through $V_{\bq=0}$, and the direct term as an FFT convolution in $\bk$ with $W_\bR$. The iteration stops once every requested root has a residual below `davidson_tol_mev` (0.01 meV by default).
 4. **Dipoles and spectra**
-   The velocity matrix elements of `dipole.h5` give each exciton its dipole. The spectrum of the computed excitons is a sum over them; the Haydock recursion gives the spectrum of the whole window without eigenvectors.
+   Velocity matrix elements from `dipole.h5` give each converged exciton its oscillator strength and produce the sum-over-states absorption spectra. If `haydock = true`, a Lanczos recursion then evaluates the full-window absorption spectrum without forming any additional eigenvectors.
 
 </div>
 
 <figure class="flowchart" markdown>
 [![BSE driver overview](../../assets/figures/b1.png)](../../assets/figures/b1.png)
-<figcaption><strong>Fig. B1.</strong> The four stages: bands and $W$ carried to the BSE grid; the Tamm–Dancoff Hamiltonian; its product with a trial vector, exchange branch above and direct branch below; the eigensolve and the spectrum.</figcaption>
+<figcaption><strong>Fig. B1.</strong> The four stages of the BSE pipeline: bringing bands and static $W$ to the BSE grid, defining the Tamm–Dancoff Hamiltonian, applying the exchange and direct branches matrix-free, and computing eigenpairs and optical absorption.</figcaption>
 </figure>
 
-The equations are on [Theory](theory.md), and the kernels the keys select are tabulated on [Input keywords](keywords.md#kernel). Collinear spin-polarized wavefunctions are not supported; spinor wavefunctions are.
+The underlying equations are given on [Theory](theory.md), and the kernel combinations are tabulated on [Input keywords](keywords.md#kernel). Both spin-restricted and full two-component spinor wavefunctions are supported; collinear spin-polarized wavefunctions (`nspin = 2`) are not.
 
-## Excitons on QSGW states {: #qsgw }
+### Excitons on QSGW states {: #qsgw }
 
-`eqp_corrections` changes the energies only; the wavefunctions stay those of the WFN the GW run read. There are two ways to use QSGW:
-
-- **QSGW energies, DFT states.** Run the BSE in the directory of the self-consistent run with `eqp_corrections = eqp1.dat`.
-- **QSGW states.** Run the BSE in the directory of the self-consistent run with `qp_rotations_file = qp_wfn_rotations.h5` and without the eqp key. The BSE is then solved in the eigenbasis of the QSGW Hamiltonian. The Haydock spectrum is not available on this route.
+Setting `eqp_corrections = "auto"` in a QSGW run directory detects `qp_wfn_rotations.h5` automatically and solves the BSE in the rotated QSGW eigenbasis (this route cannot be combined with `haydock = true`). If you prefer to keep the DFT orbitals and apply only the diagonal QSGW quasiparticle energies, set `eqp_corrections = "eqp1.dat"` explicitly.
 
 ## When the run stops {: #refusals }
 
-The driver stops with a one-line message when it cannot do what the input file asks. The ones a first run usually meets:
+The driver checks the input deck and restart bundle before launching the eigensolver and stops with a clear message if something is inconsistent:
 
-!!! refuses
-    - The band window cuts a degenerate multiplet, for example a Kramers pair. The message names band counts that work. `band_degeneracy = snap` widens the window instead.
-    - `number_val_bands_fine` or `number_cond_bands_fine` asks for more bands than the GW run kept.
-    - The ISDF tensor file does not belong to this input file: other centroids, another band window or another WFN.
-    - `kgrid_fine` on a GW run made without the $\bq \to 0$ head, or on one that did not store the long-range part of $W$ (a self-consistent tangential run).
-    - A GW run with `compute_mode = mpa`: it stores no static $W$ the BSE can read.
-    - The Davidson did not converge within `solver_max_iter` iterations.
-    - A key of a retired solver or option. The message names the replacement.
+- **Cut degenerate multiplet.** Under the default `band_degeneracy = "strict"`, cutting across a degenerate multiplet such as a Kramers pair halts the run and prints valid band counts. Set `band_degeneracy = "snap"` in `[expert]` to widen the window automatically.
+- **Window out of range or bundle mismatch.** Requesting more bands than the GW (or downfolded) $\zeta$-fit kept, or running with a restart bundle that does not match the current centroids, band window, or wavefunction file, halts the run.
+- **Missing `W0_lr` under `kgrid_fine`.** Fine-grid `srlr` interpolation requires a $\bq \to 0$ head and `W0_lr` data in the restart bundle; self-consistent or four-component tangential GW runs and legacy downfolded bundles without `W0_lr` cannot use `kgrid_fine`.
+- **No static $W(0)$.** Multipole restarts (`frequency_dependence = "mpa"`) store no static $W(0)$ and stop with an error. Non-MPA restarts without `W0_qmunu` (such as Hartree–Fock runs) rebuild static Dyson $W(0)$ in memory whenever `G0_mu_nu` is available.
+- **Unconverged Davidson or obsolete keys.** Reaching `solver_max_iter` stops without writing partial results, and retired solver keywords stop and print their replacements.

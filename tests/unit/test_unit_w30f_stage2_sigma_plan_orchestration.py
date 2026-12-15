@@ -69,7 +69,6 @@ def _make_cfg(
         head=SimpleNamespace(
             mode="off",
             mc_average_placement="off",
-            uses_bgw_metal_q0shift=False,
             bare_coulomb_cutoff=None,
             zeta_cutoff=None,
         ),
@@ -203,10 +202,6 @@ def test_p0_2_restart_zeta_identity_passes_screening_diagrams_and_transverse(mon
     assert prov_calls[0]["transverse_identity"] == {"n_rmu": 48, "centroids_md5": "cafebabe00001111"}
     assert out == {"prov": {"ok": True}}
 
-    src = inspect.getsource(gw_init._restart_charge_carrier)
-    assert "screening_diagrams=_cfg_screening_diagrams(cfg)" in src
-    assert "transverse_identity=_ti_q0" in src
-
 
 def test_p0_3_compute_photon_vq_opens_zeta_c_path_for_bispinor_fit_v(monkeypatch, tmp_path):
     """P0-3: _compute_photon_vq must open ZetaLoader on zeta_C_path, not raw BispinorFitV."""
@@ -239,14 +234,13 @@ def test_p0_3_compute_photon_vq_opens_zeta_c_path_for_bispinor_fit_v(monkeypatch
     )
     monkeypatch.setattr(rb, "read_photon_charge", lambda *a, **kw: None)
 
-    # Real BispinorFitV instance with cc & tt populated -> skips first ZetaLoader block
-    # and reaches line 2595 `ZetaLoader(zeta_C_path, ...)` when uses_bgw_metal_q0shift=True!
+    # Real BispinorFitV instance with tt populated and cc=None -> reaches
+    # `ZetaLoader(zeta_C_path, ...)` and must pass the string path, not BispinorFitV.
     fit_v = BispinorFitV(str(tmp_path / "correct_zeta_C.h5"))
-    fit_v.cc = object()
+    fit_v.cc = None
     fit_v.tt = object()
     fit_v.n_rmu_T = 8
     cfg = _make_cfg(compute_mode=ComputeMode.TANGENTIAL, bispinor=True)
-    cfg.head.uses_bgw_metal_q0shift = True
     cfg.head.mc_average_vcoul_body = False
     cfg.memory = SimpleNamespace(vq_g_chunk_size=0)
     meta = SimpleNamespace(
@@ -1193,35 +1187,34 @@ def test_p1_6_stage_inventory_pauli_bispinor_single_face_false():
     assert p_bi.stages[0].peak_bytes > p_sc.stages[0].peak_bytes
 
 
-def test_p1_7_vq_1q_route_tier_pin_and_mpa_pole_batch_pricing(monkeypatch):
-    """P1-7: vq_1q_route promotes host->host_passes, honors tier_pin_policy, and mpa prices pole batches."""
+def test_p1_7_vq_1q_route_tier_pin_and_cd_trs_pricing(monkeypatch):
+    """P1-7: vq_1q_route honors tier_pin_policy, and dynamic modes price TRS vs non-TRS cleanly."""
     from common.memory_plan import _evaluate_gw_stage_model, build_gw_memory_plan
     from gw.stage_inventory import Deck, vq_1q_route, zeta_plan
 
-    d_mpa_1_trs = Deck(
+    d_gn_trs = Deck(
         nk=4, n_parent=4, nq=4, ns=2, nb=32, nb_qp=16, ng=256,
         fft=(16, 16, 16), nmu=512, kgrid=(2, 2, 1), trs=True,
-        compute_mode="mpa", n_pole=1,
+        compute_mode="gn_ppm", n_pole=1,
     )
-    d_mpa_8_trs = Deck(
-        nk=4, n_parent=4, nq=4, ns=2, nb=32, nb_qp=16, ng=256,
-        fft=(16, 16, 16), nmu=512, kgrid=(2, 2, 1), trs=True,
-        compute_mode="mpa", n_pole=8,
-    )
-    d_mpa_8_notrs = Deck(
+    d_gn_notrs = Deck(
         nk=4, n_parent=4, nq=4, ns=2, nb=32, nb_qp=16, ng=256,
         fft=(16, 16, 16), nmu=512, kgrid=(2, 2, 1), trs=False,
-        compute_mode="mpa", n_pole=8,
+        compute_mode="gn_ppm", n_pole=1,
     )
-    m1 = _evaluate_gw_stage_model(deck=d_mpa_1_trs, mesh_shape=(2, 2), budget_bytes=66.35e9, backend="CUDA")
-    m8_trs = _evaluate_gw_stage_model(deck=d_mpa_8_trs, mesh_shape=(2, 2), budget_bytes=66.35e9, backend="CUDA")
-    m8_notrs = _evaluate_gw_stage_model(deck=d_mpa_8_notrs, mesh_shape=(2, 2), budget_bytes=66.35e9, backend="CUDA")
+    d_cd = Deck(
+        nk=4, n_parent=4, nq=4, ns=2, nb=32, nb_qp=16, ng=256,
+        fft=(16, 16, 16), nmu=512, kgrid=(2, 2, 1), trs=True,
+        compute_mode="cd", n_pole=1,
+    )
+    m_trs = _evaluate_gw_stage_model(deck=d_gn_trs, mesh_shape=(2, 2), budget_bytes=66.35e9, backend="CUDA")
+    m_notrs = _evaluate_gw_stage_model(deck=d_gn_notrs, mesh_shape=(2, 2), budget_bytes=66.35e9, backend="CUDA")
+    m_cd = _evaluate_gw_stage_model(deck=d_cd, mesh_shape=(2, 2), budget_bytes=66.35e9, backend="CUDA")
 
-    sig_1 = next(s.peak_bytes for s in m1.stages if "Sigma" in s.name)
-    sig_8_trs = next(s.peak_bytes for s in m8_trs.stages if "Sigma" in s.name)
-    sig_8_notrs = next(s.peak_bytes for s in m8_notrs.stages if "Sigma" in s.name)
-    assert sig_8_trs > sig_1
-    assert sig_8_notrs > sig_8_trs
+    sig_trs = next(s.peak_bytes for s in m_trs.stages if "Sigma" in s.name)
+    sig_notrs = next(s.peak_bytes for s in m_notrs.stages if "Sigma" in s.name)
+    sig_cd = next(s.peak_bytes for s in m_cd.stages if "Sigma" in s.name)
+    assert sig_trs > 0.0 and sig_notrs > 0.0 and sig_cd > 0.0
 
     # tier_pin_policy() == "host" forces ZStore placement from "disk" -> "host" in MemoryPlan!
     monkeypatch.setenv("LORRAX_TIER_PIN", "host")

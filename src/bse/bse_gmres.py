@@ -303,25 +303,6 @@ def build_preconditioner_diagonal_sharded(
     return jax.lax.with_sharding_constraint(diag_full, diag_sharding)
 
 
-def apply_spectral_deflation(v: jax.Array, deflation) -> jax.Array:
-    """``P v = v + U (T^{-1} - I) U^H v`` — the rank-k spectral preconditioner.
-
-    ``deflation = (U, C)``: ``U`` is ``(k,) + v.shape``, orthonormal, spanning an
-    approximate invariant subspace of the right-preconditioned operator
-    ``A = (z - H) diag(z - D)^{-1}``, and ``C = T^{-1} - I`` with
-    ``T = U^H A U``.  On an exact invariant subspace ``A P`` maps those
-    eigenvalues to 1 and leaves the rest of the spectrum alone, so GMRES stops
-    paying iterations for them.  ``P`` is a fixed preconditioner: any ``U``
-    with ``T`` invertible gives the SAME solution to tolerance, and a poor
-    ``U`` only costs iterations.  The coefficient ``U^H v`` is one
-    ``(k,)`` all-reduce; the update is local.
-    """
-    U, C = deflation
-    axes = tuple(range(v.ndim))
-    c = jnp.tensordot(jnp.conj(U), v, axes=(tuple(a + 1 for a in axes), axes))
-    return v + jnp.tensordot(C @ c, U, axes=(0, 0)).astype(v.dtype)
-
-
 #: ``(id(matvec), n_arnoldi, shape, dtype) -> (matvec, jitted Arnoldi)``.
 _ARNOLDI_CACHE: dict = {}
 

@@ -123,7 +123,7 @@ def test_w28e_2_1x1_axis_headroom_pre_gates_and_verify_cap():
     plan_big = build_gw_memory_plan(
         nk=9, nq_irr=5, nb_sigma=256, nb_chi=2048, n_mu=16384, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=200e9, limit_bytes=200e9, total_bytes=200e9,
-        backend="CUDA", linalg="distributed", ngkmax=100000, ng_zeta=64000,
+        backend="CUDA", ngkmax=100000, ng_zeta=64000,
         compute_mode="gn_ppm", n_parent=5, fft_grid=(96, 96, 48), kgrid=(3, 3, 1),
     )
     sig_big = next(s for s in plan_big.stages if "Self-energy" in s.name)
@@ -133,7 +133,7 @@ def test_w28e_2_1x1_axis_headroom_pre_gates_and_verify_cap():
     plan_cliff = build_gw_memory_plan(
         nk=9, nq_irr=5, nb_sigma=256, nb_chi=2048, n_mu=16384, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=sig_cliff_budget, limit_bytes=sig_cliff_budget,
-        total_bytes=sig_cliff_budget, backend="CUDA", linalg="distributed",
+        total_bytes=sig_cliff_budget, backend="CUDA",
         ngkmax=100000, ng_zeta=64000, compute_mode="gn_ppm", n_parent=5,
         fft_grid=(96, 96, 48), kgrid=(3, 3, 1),
     )

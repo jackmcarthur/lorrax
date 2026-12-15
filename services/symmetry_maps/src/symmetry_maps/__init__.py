@@ -200,14 +200,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # directed_edges
     "apply_band_matrix_symmetry": ("symmetry_maps.directed_edges", "apply_band_matrix_symmetry"),
     "directed_edge_orbit_table": ("symmetry_maps.directed_edges", "directed_edge_orbit_table"),
-    "q_stencil_orbit_table": ("symmetry_maps.directed_edges", "q_stencil_orbit_table"),
     # maps
     "KStarMap": ("symmetry_maps.maps", "KStarMap"),
     "SpatialOperatorTables": ("symmetry_maps.maps", "SpatialOperatorTables"),
     "SymMaps": ("symmetry_maps.maps", "SymMaps"),
     "bgw_integer_q_to_fractional": ("symmetry_maps.maps", "bgw_integer_q_to_fractional"),
     "bgw_signed_q_representative": ("symmetry_maps.maps", "bgw_signed_q_representative"),
-    "common_uniform_grid_indices": ("symmetry_maps.maps", "common_uniform_grid_indices"),
     "find_irreducible_bz_points": ("symmetry_maps.maps", "find_irreducible_bz_points"),
     "build_spatial_operator_tables": ("symmetry_maps.maps", "build_spatial_operator_tables"),
     "map_full_kpoints_to_irreducible": ("symmetry_maps.maps", "map_full_kpoints_to_irreducible"),
@@ -264,7 +262,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "QirrDest": ("symmetry_maps.qirr_store", "QirrDest"),
     "QirrHeader": ("symmetry_maps.qirr_store", "QirrHeader"),
     "QirrTables": ("symmetry_maps.qirr_store", "QirrTables"),
-    "allocate_qirr_placeholder": ("symmetry_maps.qirr_store", "allocate_qirr_placeholder"),
     "dataset_q_storage": ("symmetry_maps.qirr_store", "dataset_q_storage"),
     "qirr_attr_str": ("symmetry_maps.qirr_store", "qirr_attr_str"),
     "qirr_generator_commit": ("symmetry_maps.qirr_store", "qirr_generator_commit"),
@@ -296,7 +293,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CentroidClosureVerdict": ("symmetry_maps.orbit_syms", "CentroidClosureVerdict"),
     "PolarFFTFieldProjection": ("symmetry_maps.orbit_syms", "PolarFFTFieldProjection"),
     "QgridSymmetryResolution": ("symmetry_maps.orbit_syms", "QgridSymmetryResolution"),
-    "real_space_action_tables": ("symmetry_maps.orbit_syms", "real_space_action_tables"),
     "canonicalize_orbit": ("symmetry_maps.orbit_syms", "canonicalize_orbit"),
     "centroid_source_map_and_wrap": ("symmetry_maps.orbit_syms", "centroid_source_map_and_wrap"),
     "fft_grid_pullback_perm": ("symmetry_maps.orbit_syms", "fft_grid_pullback_perm"),
@@ -305,11 +301,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "grid_point_image_perm": ("symmetry_maps.orbit_syms", "grid_point_image_perm"),
     "orbit_images": ("symmetry_maps.orbit_syms", "orbit_images"),
     "permutation_orbit_labels": ("symmetry_maps.orbit_syms", "permutation_orbit_labels"),
-    "r_action_forward": ("symmetry_maps.orbit_syms", "r_action_forward"),
     "r_action_forward_one": ("symmetry_maps.orbit_syms", "r_action_forward_one"),
     "snap_to_grid_and_split_wrap": ("symmetry_maps.orbit_syms", "snap_to_grid_and_split_wrap"),
     "recover_atomic_space_group": ("symmetry_maps.orbit_syms", "recover_atomic_space_group"),
-    "recover_symmorphic_density_point_group": ("symmetry_maps.orbit_syms", "recover_symmorphic_density_point_group"),
     "resolve_qgrid_symmetry": ("symmetry_maps.orbit_syms", "resolve_qgrid_symmetry"),
     "verify_centroid_orbit_closure": ("symmetry_maps.orbit_syms", "verify_centroid_orbit_closure"),
     # qgrid_trs
@@ -317,7 +311,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_qgrid_trs_policy": ("symmetry_maps.qgrid_trs", "build_qgrid_trs_policy"),
     "little_group_covariance_residual": ("symmetry_maps.qgrid_trs", "little_group_covariance_residual"),
     "little_group_projection_is_identity": ("symmetry_maps.qgrid_trs", "little_group_projection_is_identity"),
-    "minus_q_parent_partners": ("symmetry_maps.qgrid_trs", "minus_q_parent_partners"),
     "project_little_group_operator": ("symmetry_maps.qgrid_trs", "project_little_group_operator"),
     "self_negative_q_mask": ("symmetry_maps.qgrid_trs", "self_negative_q_mask"),
     "trs_pair_coherent_unfold_sym_idx": ("symmetry_maps.qgrid_trs", "trs_pair_coherent_unfold_sym_idx"),
@@ -352,7 +345,6 @@ __all__ = [
     "kgrid_shift_map", "bgw_integer_q_to_fractional",
     "bgw_signed_q_representative",
     "q_negation_index",
-    "common_uniform_grid_indices",
     "find_irreducible_bz_points",
     "map_full_kpoints_to_irreducible",
     # QE schema receipt: the operation-type provenance missing from WFN.h5
@@ -363,7 +355,7 @@ __all__ = [
     # k-stars (band-index IBZ<->full BZ)
     "KStarMap", "star_select", "star_broadcast", "star_spread",
     # directed band-matrix edges: pure table + the one symmetry action
-    "directed_edge_orbit_table", "q_stencil_orbit_table",
+    "directed_edge_orbit_table",
     "apply_band_matrix_symmetry",
     # the two named unfolds (file wedge vs star wedge) + canonical flat-IBZ primitives
     "unfold_file_wedge_to_full_bz", "unfold_star_wedge_to_full_bz",
@@ -388,16 +380,15 @@ __all__ = [
     "unfold_psi", "spinor_rotation_for_sym_row", "apply_spinor_rotation",
     "tau_phase_row", "tau_phase_row_jax", "unfold_reciprocal_carriers",
     # real-space orbits
-    "real_space_action_tables", "lattice_grid_point_group", "orbit_images", "canonicalize_orbit",
+    "lattice_grid_point_group", "orbit_images", "canonicalize_orbit",
     "centroid_source_map_and_wrap",
     "permutation_orbit_labels",
     "fft_grid_pullback_perm", "grid_point_image_perm",
     "PolarFFTFieldProjection", "project_polar_fft_field",
     "symmetrize_scalar_fft_field",
-    "r_action_forward", "r_action_forward_one",
+    "r_action_forward_one",
     "snap_to_grid_and_split_wrap",
     "recover_atomic_space_group",
-    "recover_symmorphic_density_point_group",
     "exact_translations",
     "filter_lattice_invariant_group",
     "TAU_SNAP_DENOMINATOR",
@@ -417,7 +408,7 @@ __all__ = [
     # q_irr restart tensors: the wedge on disk, the unfold on read
     "write_qirr_tensor", "read_tensor", "read_tables",
     "dataset_q_storage", "stamp_qirr_tensor",
-    "allocate_qirr_placeholder", "QirrTables", "QirrHeader",
+    "QirrTables", "QirrHeader",
     "QIRR_FORMAT_VERSION", "QIRR_RANK_BY_VERSION",
     # ...and the format's own PLUMBING, on the public API rather than reached
     # for through ``symmetry_maps.qirr_store``.  A second store writing
@@ -439,7 +430,7 @@ __all__ = [
     # the q-axis TRS POLICY that consumes that measurement, and the
     # covariance statistic the unfold's own contract rests on
     "QgridTrsPolicy", "build_qgrid_trs_policy",
-    "little_group_covariance_residual", "minus_q_parent_partners",
+    "little_group_covariance_residual",
     "project_little_group_operator", "little_group_projection_is_identity",
     "self_negative_q_mask",
     "trs_pair_coherent_unfold_sym_idx", "trs_project_self_negative_q_rows",

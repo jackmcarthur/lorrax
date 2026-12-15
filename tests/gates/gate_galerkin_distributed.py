@@ -18,7 +18,7 @@ def main():
     from isdf.galerkin import (GalerkinBasis, NodalInterp, _compact_rows,
         _coefficient_matrix, _loewdin, _nodal_face, _quadrature_metric,
         _quadrature_normal, _rank_carrier, iter_galerkin_rchunks)
-    resolve_device_budget_gb(linalg='distributed')
+    resolve_device_budget_gb()
     from common.collectives import prepare_mesh
     mesh = prepare_mesh(stack.mesh)
     p = int(mesh.shape['x'])

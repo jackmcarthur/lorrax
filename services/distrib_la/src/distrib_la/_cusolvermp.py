@@ -166,6 +166,8 @@ def get_or_init_context(mesh: Mesh, *, col_major: bool = False) -> int:
         h = _make_ctx(mesh, col_major)
         _CTX_KEYS[key] = loader.bind_context("CUDA", _ctx_config(key), h)
         _CTX_CACHE[key] = h
+        from lxkit import memory
+        memory.note_distributed_context_open()
         return h
 
 

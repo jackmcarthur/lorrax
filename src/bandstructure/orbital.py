@@ -393,8 +393,7 @@ def _pad_parents_2d_kernel(mesh, nb_pad: int):
 
 def path_orbital_moments(parents, sym, window, source_coefficients,
                          path_coefficients, kpath, kgrid, mesh, energies,
-                         deps_tol_ry, *, B_at_mu,
-                         use_low_mem_eigh: bool = False):
+                         deps_tol_ry, *, B_at_mu):
     """Wavepacket moments ``(q, 3, band)`` mu_B of the path states.
 
     Streams one Cartesian velocity component at a time 2D-sharded on
@@ -452,7 +451,7 @@ def path_orbital_moments(parents, sym, window, source_coefficients,
         v_a = unfold_fn(p_win_2d, irr_dev, trs_dev, rot_a)
         vp_a = interpolate_band_operator(
             v_a, source_coefficients, path_coefficients, kpath_np,
-            kgrid, mesh, B_at_mu=B_at_mu, use_low_mem_eigh=use_low_mem_eigh)
+            kgrid, mesh, B_at_mu=B_at_mu)
         v_a.delete()
         v_parts.append(np.asarray(gather_to_host(vp_a))[:n_q_ret])
         vp_a.delete()
@@ -560,8 +559,7 @@ def _check_shapes(operator_cart, source_coefficients, kgrid):
 
 def interpolate_band_operator(operator_cart, source_coefficients,
                               path_coefficients, kpath, kgrid, mesh, *,
-                              B_at_mu, image_record_fn=None,
-                              use_low_mem_eigh: bool = False):
+                              B_at_mu, image_record_fn=None):
     """Return (q_carrier,component,band,band) matrices in the path basis.
 
     ``operator_cart`` is (component,k,n,n), ``source_coefficients`` is
@@ -666,7 +664,9 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                 image_record_fn(a0 + j, operator_R[:, j])
         if code_is_host:
             if width not in stream_routes:
-                _pr_sh = (face_comp_sh if use_low_mem_eigh
+                from lxkit import memory as _lx_memory
+                _force_face = _lx_memory.force_distributed_la() and int(mesh.size) > 1
+                _pr_sh = (face_comp_sh if _force_face
                           else NamedSharding(mesh, P(("x", "y"), None, None, None)))
                 _pr_val = jax.ShapeDtypeStruct(
                     (step, width, rank, rank), operator_R.dtype, sharding=_pr_sh)
@@ -675,7 +675,7 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                     _program_stream_pass,
                     (_pr_val, c_tab_host_sh[0]),
                     rank=rank, mesh_xy=mesh,
-                    routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+                    routes=("face",) if _force_face else NODE_ROUTES,
                     cache_key=("orbital_path_op_stream", _mesh_key(mesh),
                                int(rank), int(step), int(width)))
             rt_s, rot_fn = stream_routes[width]
@@ -700,7 +700,7 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                     _program_batch,
                     (q_tab, path_coefficients, operator_R, table["code"]),
                     rank=rank, mesh_xy=mesh,
-                    routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+                    routes=NODE_ROUTES,
                     cache_key=scan_cache_key)
             parts.append(jax.block_until_ready(
                 scans[width](q_tab, path_coefficients, operator_R, table["code"])))
@@ -813,7 +813,7 @@ def _grid_moments_expect_compact_kernel(mesh, route: str, table: dict,
 
 def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                  n_states, mesh, *, B_at_mu, ctilde, log_fn=None,
-                 use_low_mem_eigh: bool = False, consume: bool = False):
+                 consume: bool = False):
     """Energies and band diagonals of the fitted states on a uniform q grid.
 
     Returns ``(E (Nq, n_states) Ry, D (n_op, Nq, n_states), newton
@@ -869,8 +869,7 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
     _qbat_room_f = (float(_qbat_room)
                     if isinstance(_qbat_room, (int, float, np.integer, np.floating))
                     else 0.0)
-    _force_face = should_force_face_route(
-        analytic_plane_bytes, _qbat_room_f, use_low_mem_eigh=use_low_mem_eigh)
+    _force_face = should_force_face_route(analytic_plane_bytes, _qbat_room_f)
     _n_box = int(grid_plan["n_box"])
     _box_fH_b = 16.0 * float(_n_box) * float(rank) * float(rank) / float(_p_dev)
     _fold_peak_need = 2.0 * _box_fH_b

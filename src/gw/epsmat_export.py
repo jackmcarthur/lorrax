@@ -266,8 +266,6 @@ def _add_face_donate(mesh):
         return acc + part
 
     return _add
-
-
 def coulomb_gram(Zf, v, *, mesh, strip_bytes=G_STRIP_BYTES):
     """``V_s = Zᴴ diag(v) Z`` (Ry), ``(1, μ_pad, μ_pad)`` face, from ``Z_f`` and v ``(n_pad,)``.
 

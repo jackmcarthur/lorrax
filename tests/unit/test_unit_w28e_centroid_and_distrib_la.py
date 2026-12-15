@@ -34,7 +34,7 @@ def test_w28e_rank_hbm_budget_bytes_collective_agreement_and_host_fallback(monke
     """_rank_hbm_budget_bytes agrees min across processes and delegates host fallback to gpu_utils."""
     import common.collectives as collectives
     import common.gpu_utils as gpu_utils
-    from centroid import refine_objective as ro
+    from centroid import refine_probes as ro
 
     mesh = _mesh22()
 
@@ -240,7 +240,7 @@ def test_w28e_refine_probes_decoupled_xi_staging_and_split_consume(monkeypatch):
     """project_probes_sharded supports xi_stage_p < pb with exact parity; split_probe_couplings honors consume=False."""
     import jax
     from centroid import refine_probes as rp
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_sketch import ShardedCarriedBands
 
     mesh = _mesh22()

@@ -583,9 +583,8 @@ def retain_iteration_scratch(run_dir, label, *, print_fn=print):
     passed the Sigma gates, so a failure keeps the last usable generation, and
     the current one survives convergence for constructor resume.  Only exact
     managed names are eligible; scanning rather than removing only ``N-1``
-    also clears stale later maps of a longer earlier run.  This is
-    ``gw.mpa.model.retain_iteration_artifacts``'s rule, through the same
-    removal owner.  Run-lifetime artifacts (the photon route's static
+    also clears stale later maps of a longer earlier run, through the shared
+    managed-artifact removal owner.  Run-lifetime artifacts (the photon route's static
     reference) live beside the generations, never inside one.
     """
     import os
@@ -622,19 +621,15 @@ def compile_w_model_ahead(config, meta, sym, mesh_xy):
     """Submit the scalar tangential W model's shape-fixed compiles before the zeta fit.
 
     H = V^(1/2) of the bare V's parents takes its shape from the centroid
-    basis and the q wedge, and the scalar head's pole fit from the deck's
-    ``n_poles``; both compile on helper threads
+    basis and the q wedge and compiles on a helper thread
     (``common.jax_compile_cache.compile_ahead``) while the zeta fit and V run,
-    instead of when the bank and the head first need them.
+    instead of when the bank first needs it.
     """
-    from .gw_config import HeadCorrection, uses_full_bispinor_tangential
+    from .gw_config import uses_full_bispinor_tangential
     if config.sigma.w_model != "tangential" or uses_full_bispinor_tangential(config):
         return
     from .response_bank import compile_coulomb_roots_ahead
     compile_coulomb_roots_ahead(meta, config, mesh_xy, len(sym.q_irr_full_idx))
-    if config.head.correction is not HeadCorrection.OFF:
-        from .mpa.fit_driver import compile_scalar_fit_ahead
-        compile_scalar_fit_ahead(config.mpa.n_poles, config.mpa.pole_solver)
 
 
 def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy, *, wfns_extra=None, mu_bases=None) -> float:
@@ -696,8 +691,7 @@ def screen_tangential_poles(wfns, V_q, meta, config, *, mesh_xy, sym,
     # A time-reversal-broken metal runs on this route (METAL 2026-09-16): the
     # ordered bank keeps both particle-hole orientations with the odd channel
     # (8d3ad5fe) and its kernels return the physical orientation FT_q[chi]
-    # (86307cff). GATE mpa_ordered_metal stays on the MPA route, which fits one
-    # residue with no odd channel (gw.mpa.model._require_metal_time_reversal).
+    # (86307cff), carrying both orientations with fractional occupations.
     if material_class == "metal" and not bool(getattr(sym, "trs_allowed", True)):
         log.info("  tangential screening: time-reversal-broken METAL; ordered bank "
                  "(both orientations, odd channel) with fractional occupations")

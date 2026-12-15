@@ -147,7 +147,7 @@ def _meta(nk, mu):
 
 def _config():
     from gw.gw_config import HeadCorrection
-    return SimpleNamespace(backend=SimpleNamespace(w_dyson_solver="local"),
+    return SimpleNamespace(backend=SimpleNamespace(),
                            head=SimpleNamespace(correction=HeadCorrection.FULL),
                            mpa=SimpleNamespace(metal_origin_shift_ry=None))
 

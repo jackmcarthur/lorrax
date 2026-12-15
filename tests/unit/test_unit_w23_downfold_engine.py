@@ -16,8 +16,7 @@ Covers all 6 W23 downfold tasks:
      verifying observable parity, ``W0_lr`` split parity, native ``Q_ibz`` wedge unfold
      round-trip, ``g0_S`` & covariant ``head_wing_L/R`` transport, ``centroids_charge_md5``
      without ``zeta_q.h5``, and auto-staged ``bse.in``.
-  6. ``gw.downfold_run.reconstruct_w0_lr_sidecar`` & ``dress_w0_lr_q_slice`` parity
-     against direct ``gw.lr_channels.dress``, plus downfold ingestion via ``w0_lr_file``.
+  6. External ``W0_lr`` sidecar ingestion via ``w0_lr_file`` in ``run_downfold``.
 """
 from __future__ import annotations
 
@@ -75,8 +74,6 @@ from gw.downfold_config import (
 )
 from gw.downfold_run import (
     _unfold_packed_psi_with_plan,
-    dress_w0_lr_q_slice,
-    reconstruct_w0_lr_sidecar,
     run_downfold,
 )
 from runtime.padding import mesh_divisor, padded_axis, padded_mu_axis, padded_mu_extent
@@ -498,7 +495,7 @@ def test_downfold_config_defaults_autodiscovery_and_gates(tmp_path):
     """Verify DEFAULT_RCOND=1e-8, auto-discovery, BSE band inheritance, and GATE refusals."""
     assert DEFAULT_RCOND == 1e-8
     assert DOWNFOLD_DEFAULTS["downfold_rcond"] == 1e-8
-    assert DOWNFOLD_DEFAULTS["mode"] == "overlap"
+    assert DOWNFOLD_DEFAULTS["mode"] == "auto"
     assert DOWNFOLD_DEFAULTS["write_bse_deck"] is True
 
     parent_dir = tmp_path / "gw_run"
@@ -529,7 +526,7 @@ def test_downfold_config_defaults_autodiscovery_and_gates(tmp_path):
         "mu_small = 16x\n"
     )
     cfg = DownfoldConfig.from_input_file(str(df_in))
-    assert cfg.mode == "overlap"
+    assert cfg.mode == "auto"
     assert cfg.downfold_rcond == 1e-8
     assert cfg.parent_input_file == os.path.abspath(str(gw_in))
     assert cfg.bse_val_bands == 3 and cfg.bse_cond_bands == 4
@@ -946,20 +943,18 @@ def _build_fixture_na_gw_parent(
             f.create_dataset("head_wing_L", data=head_wing_L)
             f.create_dataset("head_wing_R", data=head_wing_R)
 
-        set_commit_state(f, True)
+        if include_w0_lr and lr_ref is not None:
+            g_lr = f.create_group(LR_CHANNELS_GROUP)
+            g_lr.create_dataset("Ft", data=np.asarray(lr_ref["Ft"], dtype=np.complex128))
+            g_lr.create_dataset("P", data=np.asarray(lr_ref["P"], dtype=np.complex128))
+            g_lr.create_dataset("gvec", data=np.asarray(lr_ref["gvec"], dtype=np.int32))
+            g_lr.create_dataset("v", data=np.asarray(lr_ref["v"], dtype=np.float64))
+            g_lr.create_dataset("q_frac", data=np.asarray(lr_ref["q_frac"], dtype=np.float64))
+            g_lr.attrs["n_z"] = 0
+            g_lr.attrs["sys_dim"] = 3
+            g_lr.attrs["head_kernel"] = "point"
 
-    if include_w0_lr and lr_ref is not None:
-        from file_io.slab_io import SlabIO
-        from gw.gw_output import _write_lr_channels_on_slab_io
-        ft_pad = np.zeros((n_q, n_L, mu_L_pad), dtype=np.complex128)
-        ft_pad[:, :, :mu_L] = lr_ref["Ft"]
-        ft_dev = device_put_process_local(ft_pad, NamedSharding(mesh2x2, P(None, None, ("x", "y"))))
-        with SlabIO(str(out_h5), mode="a", mesh=mesh2x2) as io:
-            _write_lr_channels_on_slab_io(
-                io, Ft=ft_dev, P=lr_ref["P"], gvec=lr_ref["gvec"], v=lr_ref["v"],
-                q_frac=lr_ref["q_frac"], n_z=0, sys_dim=3, head_kernel="point",
-                n_rmu_logical=mu_L, mesh=mesh2x2,
-            )
+        set_commit_state(f, True)
 
     return dict(
         parent_dir=parent_dir,
@@ -1311,18 +1306,16 @@ def test_exact_span_observable_and_head_wing_fold_parity(mesh2x2):
 
 
 # ===========================================================================
-# Task 6: reconstruct_w0_lr_sidecar & dress_w0_lr_q_slice exact parity
+# Task 6: External W0_lr sidecar ingestion in run_downfold
 # ===========================================================================
 
-def test_reconstruct_w0_lr_sidecar_exact_parity_and_downfold_ingestion(mesh2x2, tmp_path):
-    """reconstruct_w0_lr_sidecar reproduces GW lr_channels.dress < 1e-11 without zeta_q.h5!"""
+def test_w0_lr_sidecar_downfold_ingestion(mesh2x2, tmp_path):
+    """run_downfold ingests an external W0_lr sidecar via w0_lr_file with exact parity."""
     with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
         fft_grid = tuple(int(v) for v in wfn.fft_grid)
         idx_L = _make_orbit_closed_set(wfn, np.array([[0, 0, 0], [6, 6, 6], [1, 2, 3]]))
         idx_S = _make_orbit_closed_set(wfn, np.array([[4, 4, 4], [2, 5, 7]]))
 
-    # Build a legacy parent bundle WITH exact G-sphere V_q, real compute_chi0, true Dyson W0_q,
-    # and WITHOUT W0_lr or zeta_q.h5 on disk!
     parent = _build_fixture_na_gw_parent(
         mesh2x2, tmp_path / "legacy_gw", indices_L=idx_L,
         fit_window=(0, 8, 0, 8),
@@ -1331,46 +1324,20 @@ def test_reconstruct_w0_lr_sidecar_exact_parity_and_downfold_ingestion(mesh2x2, 
     )
     assert read_lr_channels_meta(str(parent["bundle_h5"]), mesh=mesh2x2) is None
 
-    # 1. Direct unit check of dress_w0_lr_q_slice vs gw.lr_channels.dress
-    mu_L = int(idx_L.shape[0])
-    mu_L_pad = int(padded_mu_extent(mu_L, mesh2x2))
-    n_L = int(parent["lr_ref"]["F_bare"].shape[1])
-    for qi in range(parent["W0_q"].shape[0]):
-        F_pad = np.zeros((1, n_L, mu_L_pad), dtype=np.complex128)
-        F_pad[0, :, :mu_L] = parent["lr_ref"]["F_bare"][qi]
-        chi_pad = np.zeros((1, mu_L_pad, mu_L_pad), dtype=np.complex128)
-        chi_pad[0, :mu_L, :mu_L] = parent["lr_ref"]["chi0"][qi]
-        W_pad = np.zeros((1, mu_L_pad, mu_L_pad), dtype=np.complex128)
-        W_pad[0, :mu_L, :mu_L] = parent["W0_q"][qi]
-        Ft_d, P_d = dress_w0_lr_q_slice(
-            device_put_process_local(F_pad, NamedSharding(mesh2x2, P(None, None, ("x", "y")))),
-            device_put_process_local(chi_pad, NamedSharding(mesh2x2, P(None, "x", "y"))),
-            device_put_process_local(W_pad, NamedSharding(mesh2x2, P(None, "x", "y"))),
-            parent["lr_ref"]["v"][qi:qi + 1],
-            parent["lr_ref"]["pref"],
-            mesh2x2,
-        )
-        Ft_got = np.asarray(gather_to_host(Ft_d))[0, :, :mu_L]
-        rel_ft = float(np.linalg.norm(Ft_got - parent["lr_ref"]["Ft"][qi]) / max(float(np.linalg.norm(parent["lr_ref"]["Ft"][qi])), 1e-30))
-        rel_p = float(np.linalg.norm(P_d[0] - parent["lr_ref"]["P"][qi]) / max(float(np.linalg.norm(parent["lr_ref"]["P"][qi])), 1e-30))
-        assert rel_ft < 1e-12, f"dress_w0_lr_q_slice Ft mismatch q={qi}: {rel_ft:.3e}"
-        assert rel_p < 1e-12, f"dress_w0_lr_q_slice P mismatch q={qi}: {rel_p:.3e}"
-
-    # 2. Full end-to-end reconstruct_w0_lr_sidecar on legacy bundle (zero Route-G FFTs!)
     sidecar = tmp_path / "w0_lr_sidecar.h5"
-    reconstruct_w0_lr_sidecar(
-        str(parent["bundle_h5"]), str(parent["gw_in"]), str(sidecar), mesh2x2,
-    )
-    with h5py.File(sidecar, "r") as f:
-        Ft_rec = np.asarray(f[f"{LR_CHANNELS_GROUP}/Ft"])
-        P_rec = np.asarray(f[f"{LR_CHANNELS_GROUP}/P"])
-    rel_Ft_all = float(np.linalg.norm(Ft_rec - parent["lr_ref"]["Ft"]) / np.linalg.norm(parent["lr_ref"]["Ft"]))
-    rel_P_all = float(np.linalg.norm(P_rec - parent["lr_ref"]["P"]) / np.linalg.norm(parent["lr_ref"]["P"]))
-    # Wave 24N stationary-C W.lr_channels changes reduction order within eps * kappa (~5.3e5 * 2.2e-16 = 1.2e-10).
-    assert rel_Ft_all < 5e-11, f"reconstruct_w0_lr_sidecar Ft mismatch: {rel_Ft_all:.3e}"
-    assert rel_P_all < 1e-11, f"reconstruct_w0_lr_sidecar P mismatch: {rel_P_all:.3e}"
+    lr_ref = parent["lr_ref"]
+    with h5py.File(sidecar, "w") as f:
+        g_lr = f.create_group(LR_CHANNELS_GROUP)
+        g_lr.create_dataset("Ft", data=np.asarray(lr_ref["Ft"], dtype=np.complex128))
+        g_lr.create_dataset("P", data=np.asarray(lr_ref["P"], dtype=np.complex128))
+        g_lr.create_dataset("gvec", data=np.asarray(lr_ref["gvec"], dtype=np.int32))
+        g_lr.create_dataset("v", data=np.asarray(lr_ref["v"], dtype=np.float64))
+        g_lr.create_dataset("q_frac", data=np.asarray(lr_ref["q_frac"], dtype=np.float64))
+        g_lr.attrs["n_z"] = 0
+        g_lr.attrs["sys_dim"] = 3
+        g_lr.attrs["head_kernel"] = "point"
+        set_commit_state(f, True)
 
-    # 3. Feed reconstructed sidecar into run_downfold via w0_lr_file!
     cent_S_file = tmp_path / "centroids_small_for_sidecar.txt"
     write_centroid_file(str(cent_S_file), idx_S, fft_grid, fft_grid, header="test sidecar small")
     out_df = tmp_path / "child_with_sidecar"
@@ -1389,4 +1356,4 @@ def test_reconstruct_w0_lr_sidecar_exact_parity_and_downfold_ingestion(mesh2x2, 
     assert res.wrote_w0_lr is True
     meta_child = read_lr_channels_meta(res.output_file, mesh=mesh2x2)
     assert meta_child is not None
-    np.testing.assert_allclose(meta_child["P"], parent["lr_ref"]["P"], rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(meta_child["P"], lr_ref["P"], rtol=1e-11, atol=1e-12)

@@ -517,11 +517,12 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     hs = min(ns, 2)
     left_native, parity = plan.dirac_halves() if ns == 4 else (plan, None)
     right_native, _ = r_plan.dirac_halves() if ns == 4 else (r_plan, None)
+    requested_width = int(width)
     if traced_tables:
-        nt, width = right_native.cct_column_shape(width)
+        nt, width = right_native.cct_column_shape(requested_width)
         mu_tiles = permutations = wraps = None
     else:
-        mu_tiles, permutations, wraps = right_native.cct_column_tiles(width)
+        mu_tiles, permutations, wraps = right_native.cct_column_tiles(requested_width)
         nt, _, width = mu_tiles.shape
     left_is_nmu = bool(left_is_nmu)
     layout = 'face' if gemm.in_sharding_a.spec == P(None, 'x', 'y') else 'axis'
@@ -821,17 +822,24 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     if stream_tile:
         run_tile = _build_cq_runner(with_c0=False, with_beta=True, with_pad=False)
         return run_tile, None, dict(
-            tiles=nt, width=width, output_shape=(nq, mu_l, width * py),
+            tiles=nt, width=width, requested_width=requested_width,
+            output_shape=(nq, mu_l, width * py),
             full_shape=(nq, mu_l, mu_r), sharding=out,
         )
 
     if init_zero:
         run = _build_cq_runner(with_c0=False, with_beta=False, with_pad=bool(fuse_pad_diag))
-        return run, None, dict(tiles=nt, width=width, output_shape=(nq, mu_l, mu_r), sharding=out)
+        return run, None, dict(
+            tiles=nt, width=width, requested_width=requested_width,
+            output_shape=(nq, mu_l, mu_r), sharding=out,
+        )
 
     run = _build_cq_runner(with_c0=True, with_beta=False, with_pad=False)
     zero = _zero_face_program(out, int(nq), int(mu_l), dtype, int(mu_r))
-    return run, zero, dict(tiles=nt, width=width, output_shape=(nq, mu_l, mu_r), sharding=out)
+    return run, zero, dict(
+        tiles=nt, width=width, requested_width=requested_width,
+        output_shape=(nq, mu_l, mu_r), sharding=out,
+    )
 
 
 def _cct_term_spec(ns: int, gamma_L: int, gamma_R: int, equal_windows: bool, terms):
@@ -1504,7 +1512,8 @@ def c_q_from_psi_sm(
         f"CCT {len(rows)}/{nk} q rows, {meta['tiles']} symmetry-closed column tiles"
     )
     memory.admit(source, [(source, memory.priced(0, source, spread=need*world, ranks=world))], room)
-    tables_dev = _cct_plan_tables_device(plan, meta['width'], ns, mesh_xy, right_plan=r_plan)
+    req_w = int(meta.get('requested_width', meta['width']))
+    tables_dev = _cct_plan_tables_device(plan, req_w, ns, mesh_xy, right_plan=r_plan)
     if not stream_tile:
         return executable(*args, tables_dev)
 
@@ -1518,7 +1527,7 @@ def c_q_from_psi_sm(
     nt = int(meta['tiles'])
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
     ml, nl = mu_l // px, mu_r // py
-    mu_tiles_host = _cct_plan_host_tables(plan, meta['width'], ns, right_plan=r_plan)[0]
+    mu_tiles_host = _cct_plan_host_tables(plan, req_w, ns, right_plan=r_plan)[0]
     dev_coords = _mesh_device_coords(mesh_xy)
     _use_disk = bool(use_disk_spill)
     log.info(
@@ -1859,10 +1868,11 @@ def _charge_factor_room_plan(mesh_xy, shape, dtype):
         max(0, int(room) - int(reserve)),
         stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
         available_bytes=int(room)) if int(room) > 0 else room
-    # Route ``linalg="local"`` through the same ``distrib_la.plan(..., budget_bytes=plan_room)``
-    # pricing path as ``linalg="auto"``: ``decide_route`` picks ``ROUTE_BATCH_RESHARD`` when
-    # local-batch fits and is faster (with zero cuSOLVERMp bootstrap via ``workspace_bytes_per_rank``)
-    # and switches to distributed-face when ``Q << P`` (e.g. Q=1 at P=576) or local exceeds room.
+    # Always route through ``distrib_la.plan(..., budget_bytes=plan_room)``:
+    # ``decide_route`` picks ``ROUTE_BATCH_RESHARD`` when local-batch fits and is
+    # faster (respecting ``memory.force_distributed_la()``, with zero cuSOLVERMp
+    # bootstrap via ``workspace_bytes_per_rank``) and switches to distributed-face
+    # when ``Q << P`` (e.g. Q=1 at P=576) or local exceeds room.
     prefer_local_batch = False
     return room, plan_room, prefer_local_batch
 

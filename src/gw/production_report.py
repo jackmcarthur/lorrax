@@ -52,7 +52,7 @@ _MODE_METHOD = {
     "cohsex": ("COHSEX", "static COHSEX (partial band sum)"),
     "gn_ppm": ("GN-PPM", "Godby-Needs plasmon-pole GW"),
     "hl_ppm": ("HL-PPM", "Hybertsen-Louie plasmon-pole GW"),
-    "mpa": ("MPA", "multipole GW (MPA)"),
+    "cd": ("contour-deformation", "contour-deformation GW"),
     "tangential": ("tangential", "tangential GW"),
 }
 _DIM_EFFECT = {
@@ -81,12 +81,19 @@ def deck_flags(path) -> list[tuple[str, str]]:
     """Every ``key = value`` the deck at ``path`` sets in its GW section, as
     written and in its order (``#`` starts a comment); empty when the file
     cannot be read.  The INPUT FLAGS echo: no default is listed."""
-    rows, seen, section = [], set(), None
+    from common.deck_toml import deck_display_rows, is_toml_deck
     try:
         with open(path, encoding="utf-8", errors="replace") as stream:
-            lines = stream.read().splitlines()
+            text = stream.read()
     except OSError:
         return []
+    if is_toml_deck(str(path), text):
+        try:
+            return deck_display_rows(str(path), sections=("system", "gw", "expert"))
+        except (OSError, ValueError):
+            return []
+    rows, seen, section = [], set(), None
+    lines = text.splitlines()
     sections = [m.group(1).lower() for m in map(_DECK_HEAD.match, lines) if m]
     wanted = _DECK_SECTION if _DECK_SECTION in sections else (sections[0] if sections else None)
     for line in lines:
@@ -140,9 +147,7 @@ def method_rows(config) -> list[tuple[str, str]]:
     """The METHOD block: terse QE-style summary of what calculation is running."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
     short, _what = _MODE_METHOD.get(mode, (mode, mode))
-    sig_cfg = getattr(config, "sigma", None)
-    freq_int = str(getattr(sig_cfg, "frequency_integration", "pole_model") or "pole_model")
-    is_cd = (mode == "mpa" and freq_int == "contour_deformation")
+    is_cd = (mode == "cd")
     if is_cd:
         short = "contour-deformation"
     sc = solver == "self_consistent"
@@ -177,7 +182,6 @@ def method_rows(config) -> list[tuple[str, str]]:
                     "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
                     "hl_ppm": f"HL-PPM; z = 0, {omega_p:.2f} eV",
                     "cohsex": "static z = 0",
-                    "mpa": "double-parallel MPA",
                     "tangential": "tangential pole model",
                 }.get(mode, mode)
                 screening = f"{diag_tag} ({suffix})"
@@ -270,7 +274,7 @@ def parameter_rows(config) -> list[ParameterRow]:
     mode_obj = getattr(config, "compute_mode", None)
     mode = getattr(mode_obj, "value", str(mode_obj or ""))
     needs_scr = bool(getattr(mode_obj, "needs_screening", mode != "x_only"))
-    is_dyn = bool(getattr(mode_obj, "is_dynamic", mode in ("gn_ppm", "hl_ppm", "mpa", "tangential")))
+    is_dyn = bool(getattr(mode_obj, "is_dynamic", mode in ("gn_ppm", "hl_ppm", "cd", "tangential")))
     solver_obj = getattr(config, "qp_solver", None)
     sc = getattr(solver_obj, "value", str(solver_obj or "")) == "self_consistent"
 
@@ -280,7 +284,6 @@ def parameter_rows(config) -> list[ParameterRow]:
     sig = getattr(config, "sigma", None)
     mpa = getattr(config, "mpa", None)
     ppm = getattr(config, "ppm", None)
-    freq_int = str(getattr(sig, "frequency_integration", "pole_model") or "pole_model") if sig is not None else "pole_model"
 
     # 1. Core physical controls (SC loop, cutoffs, broadening, frequency grid, extrapolation)
     sc_cfg = getattr(config, "sc", None)
@@ -351,18 +354,12 @@ def parameter_rows(config) -> list[ParameterRow]:
                 "head MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
                 src("mpa_n_poles", "mpa_sampling_schedule"),
             ))
-    elif mode == "mpa" and mpa is not None:
-        if freq_int == "contour_deformation" and sig is not None:
-            rows.append(ParameterRow(
-                "contour deformation",
-                f"{int(getattr(sig, 'cd_imaginary_nodes', 96))} imag, step {float(getattr(sig, 'cd_knot_step_ev', 0.0625)):g} eV",
-                src("frequency_integration", "cd_imaginary_nodes", "cd_knot_step_ev"),
-            ))
-        elif getattr(mpa, "n_poles", None) is not None:
-            rows.append(ParameterRow(
-                "MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
-                src("mpa_n_poles", "mpa_sampling_schedule", "mpa_pole_solver"),
-            ))
+    elif mode == "cd" and sig is not None:
+        rows.append(ParameterRow(
+            "contour deformation",
+            f"{int(getattr(sig, 'cd_imaginary_nodes', 96))} imag, step {float(getattr(sig, 'cd_knot_step_ev', 0.0625)):g} eV",
+            src("compute_mode", "cd_imaginary_nodes", "cd_knot_step_ev"),
+        ))
     elif mode in ("gn_ppm", "hl_ppm") and ppm is not None:
         wp = getattr(ppm, "omega_p", None)
         inv = getattr(ppm, "invalid_mode", "static_cohsex")
@@ -400,7 +397,7 @@ def parameter_rows(config) -> list[ParameterRow]:
             mv = f"{float(mm_err):.0e}" + (f" (max {int(mm_max)} nodes)" if mm_max else "")
             rows.append(ParameterRow("minimax_target", mv, src("minimax_target_error", "minimax_max_nodes")))
 
-    if is_dyn and sig is not None and freq_int == "pole_model" and getattr(sig, "quadrature_eps", None) is not None:
+    if is_dyn and sig is not None and mode != "cd" and getattr(sig, "quadrature_eps", None) is not None:
         rows.append(ParameterRow(
             "Sigma quad eps", f"{float(sig.quadrature_eps):.0e}",
             src("sigma_quadrature_eps", "sigma_window_edge_factor"),
@@ -420,11 +417,6 @@ def parameter_rows(config) -> list[ParameterRow]:
             ridge = float(getattr(backend, "zeta_ridge", 0.0) or 0.0)
             rv = f"{float(rcond):.0e}" + (f" (ridge {ridge:.2g})" if ridge > 0 else "")
             rows.append(ParameterRow("zeta_rcond", rv, src("zeta_rcond", "zeta_ridge")))
-        linalg = str(getattr(backend, "linalg", "auto"))
-        dyson_s = getattr(backend, "w_dyson_solver", None)
-        eigh_s = getattr(backend, "eigh_backend", None)
-        la_val = linalg + (f" (Dyson {dyson_s}, eigh {eigh_s})" if dyson_s and eigh_s else "")
-        rows.append(ParameterRow("linalg", la_val, src("linalg", "w_dyson_solver", "eigh_backend")))
 
     rst_q = getattr(config, "restart_q_storage_raw", None)
     rot_k = getattr(config, "qp_rotations_k_storage", None)
@@ -486,7 +478,6 @@ def memory_budget_table_lines(
     nspinor: int,
     mesh_shape: tuple[int, int],
     budget_bytes: float,
-    linalg: str,
     platform: str = "CUDA",
     ngkmax: int = 0,
     ng_zeta: int | None = None,
@@ -511,7 +502,7 @@ def memory_budget_table_lines(
     plan = build_gw_memory_plan(
         nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
         n_mu=n_mu, nspinor=nspinor, mesh_shape=mesh_shape,
-        budget_bytes=budget_bytes, linalg=linalg, backend=platform,
+        budget_bytes=budget_bytes, backend=platform,
         ngkmax=ngkmax, ng_zeta=ng_zeta, tile_bytes=tile_bytes,
         force_distributed_qp=force_distributed_qp,
         compute_mode=compute_mode, bispinor=bispinor, n_mu_t=n_mu_t,
@@ -555,14 +546,12 @@ def routing_decisions_table_lines(decisions) -> list[str]:
 
 
 def linalg_memory_line(config, *, n_mu: int, n_q_irr: int, processes: int) -> str:
-    """The dense-linalg MEMORY MODEL row: the whole N_mu x N_mu matrices a
-    rank holds under ``local``, or the 2D distribution."""
-    layout = str(config.backend.linalg).strip().lower()
+    """The dense-linalg MEMORY MODEL row: per-rank whole-matrix and 2D-face footprints."""
+    del config
     q_per_rank = (int(n_q_irr) + int(processes) - 1) // int(processes)
-    if layout == "local":
-        return (f"local: {q_per_rank} whole N_mu x N_mu matrices per rank "
-                f"({_fmt_mem_gib(q_per_rank * int(n_mu) ** 2 * 16)})")
-    return f"{layout}: N_mu x N_mu matrices 2D-distributed (N_mu = {int(n_mu)})"
+    return (f"auto: N_mu = {int(n_mu)} (local-batch {q_per_rank} x N_mu^2 = "
+            f"{_fmt_mem_gib(q_per_rank * int(n_mu) ** 2 * 16)}/rank; "
+            f"2D-face 1 x N_mu^2/P = {_fmt_mem_gib(int(n_mu) ** 2 * 16 / max(1, int(processes)))}/rank)")
 
 
 
@@ -1956,7 +1945,7 @@ class GWProductionReport(ProductionReport):
                      "cpu": "FFTW3-ABI host plan route"}.get(
                          platform, "XLA, jnp.fft k-axis transforms")
             kernels = [
-                ("dense linalg", f"{config.backend.linalg} layout"),
+                ("dense linalg", "auto (capacity/speed-routed)"),
                 ("k-convolutions", f"{platform}, {kconv} (zeta fit and Sigma)"),
             ]
             for dial in f.get("ffi_dials", ()):
@@ -2084,9 +2073,6 @@ class GWProductionReport(ProductionReport):
                 "static Hall gauge", str(hall_f), kind="generic",
                 required=False, note=("ok" if os.path.exists(hall_f) else "absent -> sigma_H=0"),
             ))
-        mpa_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
-        if mpa_reuse:
-            specs.append(InputFileSpec("MPA fit reuse", str(mpa_reuse), kind="generic", required=True))
         init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
         if init_rot:
             specs.append(InputFileSpec("SC warm-start", str(init_rot), kind="qp_rotations",
@@ -2119,9 +2105,15 @@ class GWProductionReport(ProductionReport):
         key overrides it), for the symmetry block's time-reversal row."""
         allowed = bool(sym.trs_allowed)
         mode = config.compute_mode.value
-        if mode in ("mpa", "tangential"):
-            from .mpa.model import chi0_orientation_route
-            return "MPA chi0: " + chi0_orientation_route(material_class, trs_allowed=allowed)
+        if mode == "tangential":
+            if str(material_class) != "insulator":
+                route = "fractional-occupation ordered pairs (independent of global TRS completion)"
+            elif not allowed:
+                route = ("global time reversal MEASURED BROKEN; ordered orientations use "
+                         "one contour sweep plus the q-negated conjugate partner, retaining the TR-odd channel")
+            else:
+                route = "global time reversal MEASURED to hold; incumbent symmetric completion retained bit-for-bit"
+            return "tangential chi0: " + route
         if mode == "gn_ppm":
             return ("GN probe: " + ("ordered orientations with the time-odd channel"
                                     if not allowed else "symmetric completion")
@@ -2270,7 +2262,7 @@ class GWProductionReport(ProductionReport):
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
             budget_bytes=budget, limit_bytes=limit_b, total_bytes=total_b,
-            linalg=str(config.backend.linalg), backend=platform,
+            backend=platform,
             ngkmax=ngkmax, ng_zeta=ng_zeta, tile_bytes=float(TILE_BYTES),
             force_distributed_qp=force_dist_qp, compute_mode=str(mode_val),
             bispinor=bool(getattr(config, "bispinor", False)),

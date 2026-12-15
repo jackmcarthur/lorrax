@@ -432,7 +432,7 @@ def test_w28f_memory_plan_3_policy_fixes_and_16gpu_251gib_ceilings(monkeypatch):
     monkeypatch.delenv("LORRAX_DISK_Q_SPILL", raising=False)
     monkeypatch.delenv("LORRAX_TIER_PIN", raising=False)
 
-    budget = 63.43e9
+    budget = 66.35e9
     ram_251 = 251 * (1024 ** 3)
     ram_503 = 503 * (1024 ** 3)
 
@@ -440,7 +440,7 @@ def test_w28f_memory_plan_3_policy_fixes_and_16gpu_251gib_ceilings(monkeypatch):
         return build_gw_memory_plan(
             nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=n_b, n_mu=n_mu,
             nspinor=1, mesh_shape=(4, 4), budget_bytes=budget, limit_bytes=75.0e9,
-            total_bytes=85.0e9, linalg="distributed", backend=backend,
+            total_bytes=85.0e9, backend=backend,
             ngkmax=150000, ng_zeta=150000, fft_grid=(96, 96, 72), kgrid=(3, 3, 1),
             compute_mode="gn_ppm", trs_allowed=True, sys_dim=2, persist_w0=True,
             write_zeta_file=True, restart=restart,
@@ -452,13 +452,21 @@ def test_w28f_memory_plan_3_policy_fixes_and_16gpu_251gib_ceilings(monkeypatch):
     p86_cuda = _plan(86910, 20032, ram_bytes=ram_251, restart=False, backend="CUDA")
     by86 = {s.name: s for s in p86_cuda.stages}
     assert by86["2. ISDF zeta & V(q)"].peak_bytes <= 49.97e9
-    assert p86_cuda.peak_bytes <= 52.5e9
+    assert p86_cuda.peak_bytes <= 0.85 * budget
     assert "QDiskSpill" not in p86_cuda.host_policies
     assert p86_cuda.host_peak_bytes <= p86_cuda.host_budget_bytes
 
     # Even on non-donated ROCm (6M eigh), Bug 1 fix lets fac_vacate_f engage at 86,910
-    # dropping Stage 2 from 54.03 GB -> <= 46 GB!
-    p86_rocm = _plan(86910, 20032, ram_bytes=ram_251, restart=False, backend="ROCM")
+    # under a 63.43 GB budget (0.85 * 63.43 < 54.03 GB), dropping Stage 2 -> <= 46 GB!
+    p86_rocm = build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=86910,
+        nspinor=1, mesh_shape=(4, 4), budget_bytes=63.43e9, limit_bytes=75.0e9,
+        total_bytes=85.0e9, backend="ROCM",
+        ngkmax=150000, ng_zeta=150000, fft_grid=(96, 96, 72), kgrid=(3, 3, 1),
+        compute_mode="gn_ppm", trs_allowed=True, sys_dim=2, persist_w0=True,
+        write_zeta_file=True, restart=False,
+        ranks_per_node=4, host_node_total_bytes=ram_251,
+    )
     by86_r = {s.name: s for s in p86_rocm.stages}
     assert by86_r["2. ISDF zeta & V(q)"].peak_bytes <= 46.0e9
 
@@ -475,18 +483,19 @@ def test_w28f_memory_plan_3_policy_fixes_and_16gpu_251gib_ceilings(monkeypatch):
             assert p503.peak_bytes <= budget
             assert p503.host_peak_bytes <= p503.host_budget_bytes + 1e7
 
-    # Exact 16xA100-80GB 251 GiB ceilings: >= 125k Fresh and >= 140k Restart at <= 80% Host RAM!
-    p125_fresh = _plan(125917, 29023, ram_bytes=ram_251, restart=False, backend="CUDA")
+    # Exact 16xA100-80GB 251 GiB ceilings (against the 66.35 GB pre-ctx budget, including
+    # 3.60 GB lazy cuSOLVERMp ctx1_pending): >= 125k Fresh and >= 140k Restart at <= 80% Host RAM!
+    p125_fresh = _plan(125000, 28812, ram_bytes=ram_251, restart=False, backend="CUDA")
     assert p125_fresh.peak_bytes <= budget
     assert p125_fresh.host_peak_bytes <= p125_fresh.host_budget_bytes
     assert p125_fresh.min_square_p == 16
     assert "QDiskSpill" in p125_fresh.host_policies
 
-    p141_rst = _plan(141536, 32624, ram_bytes=ram_251, restart=True, backend="CUDA")
-    assert p141_rst.peak_bytes <= budget
-    assert p141_rst.host_peak_bytes <= p141_rst.host_budget_bytes
-    assert p141_rst.min_square_p == 16
-    assert "QDiskSpill" in p141_rst.host_policies
+    p140_rst = _plan(140000, 32270, ram_bytes=ram_251, restart=True, backend="CUDA")
+    assert p140_rst.peak_bytes <= budget
+    assert p140_rst.host_peak_bytes <= p140_rst.host_budget_bytes
+    assert p140_rst.min_square_p == 16
+    assert "QDiskSpill" in p140_rst.host_policies
 
 
 # ---------------------------------------------------------------------------

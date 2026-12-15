@@ -12,7 +12,7 @@ Covers:
    skipping eager full-``V_q`` preload at restart load while matching resident
    ``Sigma_x`` and host-staged screening to ``< 1e-13``.
 3. Strictly 1-q bounded POSIX ``os.pread`` lookahead prefetcher and
-   ``ContiguousH5RowAsyncWriter`` bit-exact parity (unpadded and padded,
+   ``_ContigMultiDatasetWriter`` bit-exact parity (unpadded and padded,
    including 0-valid-row trailing ranks), graceful fallbacks (chunked,
    compressed, tight host RAM, indivisible ``mu_p``), exception-safe teardown,
    end-to-end POSIX direct-W0 + W0 prefetch with ``disk_v`` active, and
@@ -415,9 +415,13 @@ def test_w28c_lazy_disk_v_sigma_x_and_screening_parity_p4(tmp_path):
 def test_w28c_posix_pwrite_and_pread_bit_exact_parity_p4(tmp_path, mu_l, mu_p):
     """_ContigMultiDatasetWriter + AsyncContiguousH5RowPrefetcher achieve 0.0 bit-exact parity."""
     from common.collectives import device_put_process_local
-    from file_io import _slab_io_contig as contig
     from file_io.commit_state import COMMIT_STATE, read_commit_state
-    from file_io.restart_bundle import AsyncContiguousH5RowPrefetcher
+    from file_io._slab_io_contig import (
+        AsyncContiguousH5RowPrefetcher,
+        _ContigMultiDatasetWriter,
+        commit_posix_h5_file,
+        create_contiguous_3d_dataset_early_alloc,
+    )
 
     mesh = _mesh4((2, 2))
     face = NamedSharding(mesh, P(None, "x", "y"))
@@ -434,14 +438,14 @@ def test_w28c_posix_pwrite_and_pread_bit_exact_parity_p4(tmp_path, mu_l, mu_p):
 
     # Tiny strip_bytes forces multi-strip loop (s_chunk = 1 or 2 rows per strip).
     tiny_strip = mu_p * 16 * 2
-    file_off = contig.create_contiguous_3d_dataset_early_alloc(
-        str(h5_p), "W0_qmunu", shape=(nq, mu_l, mu_l), dtype=np.complex128,
-        attrs={"W0_ready": False}, mesh=mesh,
+    off = create_contiguous_3d_dataset_early_alloc(
+        str(h5_p), "W0_qmunu", shape=(nq, mu_l, mu_l),
+        dtype=np.complex128, attrs={"W0_ready": False}, mesh=mesh,
     )
-    with contig._ContigMultiDatasetWriter(
+    with _ContigMultiDatasetWriter(
         str(h5_p),
         mesh=mesh,
-        dataset_infos={"W0_qmunu": (file_off, (nq, mu_l, mu_l), np.complex128)},
+        dataset_infos={"W0_qmunu": (off, (nq, mu_l, mu_l), np.dtype(np.complex128))},
         strip_bytes=tiny_strip,
     ) as wr:
         # While writer is open, commit state must be 0 (uncommitted).
@@ -451,7 +455,7 @@ def test_w28c_posix_pwrite_and_pread_bit_exact_parity_p4(tmp_path, mu_l, mu_p):
             wr.write_3d_face_1q("W0_qmunu", q_arr, q_row=q, delete=True, overlap=True)
             assert q_arr.is_deleted(), "GPU slab must be freed immediately after host stage"
         wr.sync_writes()
-    contig.commit_posix_h5_file(str(h5_p))
+    commit_posix_h5_file(str(h5_p))
 
     assert read_commit_state(h5_p) == 1
     with h5py.File(h5_p, "r") as hf:
@@ -486,9 +490,12 @@ def test_w28c_posix_pwrite_and_pread_bit_exact_parity_p4(tmp_path, mu_l, mu_p):
 def test_w28c_posix_prefetch_fallbacks_and_error_teardown_p4(tmp_path):
     """Verify graceful None fallback on chunked/compressed/tight-RAM/indivisible datasets and safe unwind."""
     from common.collectives import device_put_process_local
-    from file_io import _slab_io_contig as contig
     from file_io.commit_state import read_commit_state, set_commit_state
-    from file_io.restart_bundle import AsyncContiguousH5RowPrefetcher
+    from file_io._slab_io_contig import (
+        AsyncContiguousH5RowPrefetcher,
+        _ContigMultiDatasetWriter,
+        create_contiguous_3d_dataset_early_alloc,
+    )
 
     mesh = _mesh4((2, 2))
     face = NamedSharding(mesh, P(None, "x", "y"))
@@ -521,14 +528,14 @@ def test_w28c_posix_prefetch_fallbacks_and_error_teardown_p4(tmp_path):
     err_h5 = tmp_path / "err_pwrite.h5"
     with h5py.File(err_h5, "w"):
         pass
-    err_off = contig.create_contiguous_3d_dataset_early_alloc(
-        str(err_h5), "W0_qmunu", shape=(2, 16, 16), dtype=np.complex128,
-        attrs={"W0_ready": False}, mesh=mesh,
+    err_off = create_contiguous_3d_dataset_early_alloc(
+        str(err_h5), "W0_qmunu", shape=(2, 16, 16),
+        dtype=np.complex128, attrs={"W0_ready": False}, mesh=mesh,
     )
-    wr = contig._ContigMultiDatasetWriter(
+    wr = _ContigMultiDatasetWriter(
         str(err_h5),
         mesh=mesh,
-        dataset_infos={"W0_qmunu": (err_off, (2, 16, 16), np.complex128)},
+        dataset_infos={"W0_qmunu": (err_off, (2, 16, 16), np.dtype(np.complex128))},
     )
     with pytest.raises(RuntimeError, match="injected mid-write error"):
         with wr:
@@ -536,6 +543,7 @@ def test_w28c_posix_prefetch_fallbacks_and_error_teardown_p4(tmp_path):
             wr.write_3d_face_1q("W0_qmunu", q0, q_row=0, delete=True, overlap=True)
             raise RuntimeError("injected mid-write error")
     assert wr._fd is None
+    assert wr._lane is None
     assert read_commit_state(err_h5) == 0
 
 

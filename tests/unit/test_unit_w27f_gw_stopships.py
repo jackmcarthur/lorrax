@@ -808,7 +808,7 @@ def test_w27f_audit_p1_2_80ry_86910_fit_ppm_and_staged_fit_under_76gb():
         fft=(160, 160, 128), nmu=86910, kgrid=(8, 8, 1), trs=True, sys_dim=2,
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False, ng_zeta=130000,
     )
-    prices = stage_prices(deck, 16, budget=budget, platform="CUDA", linalg="distributed")
+    prices = stage_prices(deck, 16, budget=budget, platform="CUDA")
     fit_price = dict(prices["GN-PPM fit"])["only"]
     assert fit_price.bytes() < 76.0e9
     assert "0.75*QM" not in fit_price.xla.source
@@ -816,7 +816,7 @@ def test_w27f_audit_p1_2_80ry_86910_fit_ppm_and_staged_fit_under_76gb():
     plan = build_gw_memory_plan(
         nk=64, n_parent=10, nq_irr=10, nb_sigma=1216, nb_chi=20032, n_mu=86910, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=budget, limit_bytes=76.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, ng_zeta=130000,
+        backend="CUDA", ngkmax=200000, ng_zeta=130000,
         compute_mode="gn_ppm", sys_dim=2, fft_grid=(160, 160, 128), kgrid=(8, 8, 1),
         trs_allowed=True, persist_w0=True, include_hartree=False, self_consistent=False,
         write_zeta_file=False,
@@ -1035,7 +1035,7 @@ def test_w27f_audit_p2_2_memory_plan_qsgw_passes_release_v_false():
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False, ng_zeta=130000,
     )
     common_kw = dict(
-        deck=deck, mesh_shape=(4, 4), budget_bytes=63.4e9, linalg="distributed",
+        deck=deck, mesh_shape=(4, 4), budget_bytes=63.4e9,
         backend="CUDA", host_budget_bytes=51.2e9,
     )
     m_oneshot = _evaluate_gw_stage_model(**common_kw, self_consistent=False)

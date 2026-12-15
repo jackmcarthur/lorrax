@@ -49,7 +49,7 @@ _TINY_CONSTANT_ALLOWLIST = frozenset({
 _LEGACY_RAW_ID_CACHE_KEY_RATCHET: dict[str, int] = {
     "src/gw/mpa/sector_sigma.py": 1,  # _SECTOR_NODES (strong-ref value tuple)
     "src/gw/ppm_tau_kernel.py": 1,    # _sigma_kij_kernel_cache (id(mesh_xy))
-    "src/gw/qsgw_head.py": 20,        # _KERNEL_CACHE (id(mesh) in jit closures)
+    "src/gw/qsgw_head.py": 19,        # _KERNEL_CACHE (id(mesh) in jit closures)
     "src/gw/qsgw_utils.py": 3,        # _ADD_BAND_DIAG* / _QSGW_BUILD_KERNEL_CACHE
     "src/gw/response_bank.py": 1,     # _STREAM_KERNELS (id(parent) in jit closure)
     "src/gw/sc_iteration.py": 4,      # _DIAG_HAMILTONIAN / _KSHARD_EIGH / _SIGMA_OMEGA / _EXACT_DIAG

@@ -58,7 +58,6 @@ common fold owner dresses it, on this route as on the MPA route
 (``qsgw_head.iteration_head_sample_terms`` -> ``metal_static_gamma_body``;
 ``tests/test_metal_static_fold.py``).
 """
-from types import SimpleNamespace
 from functools import lru_cache, partial
 
 
@@ -321,7 +320,7 @@ def _gamma_stabilizer_tables(meta, header):
 
 
 def tangential_head_plan(config, recipe, *, material_class):
-    """Use the MPA sample-plan owner on the current logical energy span.
+    """Build the scalar-head double-parallel frequency grid on the snapped span.
 
     The span is snapped up onto the build grid (``snap_outward``), so the
     head sample nodes are a function of a grid cell, not of the exact span.
@@ -329,27 +328,25 @@ def tangential_head_plan(config, recipe, *, material_class):
     ulp of the SC input move every node by one ulp and the fitted head poles
     by ~1e-5 relative: CrI3 8x8 SC map-1 conduction eqp moved ~0.1 meV.
     """
-    from .mpa.model import make_mpa_plan
+    from .head_fit import head_sample_grid
     from .sigma_box_plan import snap_outward
     span = snap_outward(float(recipe["census"]["energy_span_ry"]), 1., +1)
-    return make_mpa_plan(config, SimpleNamespace(x_max=span),
-                         material_class=material_class)
+    return head_sample_grid(config, span, material_class=material_class)
 
 
 def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                            mesh_xy, wfn, response, head_resolver, plan,
                            material_class, occupation_state):
-    """Return a small MPA head fit and current-map scalar head samples.
+    """Return a small scalar head fit and current-map scalar head samples.
 
     The total Gamma body is V + Pi_G[Wc(z)], in Ry (module docstring). Its factor
     matrix and every mu² result are sharded over both processor axes.
-    The fit uses unbroadened complex sample coordinates; the existing MPA
+    The fit uses unbroadened complex sample coordinates; the existing
     Sigma-head consumer owns its causal evaluation convention.
     """
     from file_io.tangential_store import open_tangential_model, read_tangential_matrix
     from .gw_config import HeadCorrection
-    from .mpa.model import fit_head_samples, head_moment_report
-    from .mpa.sample_plan import plan_z
+    from .head_fit import fit_head_samples, head_moment_report
     from .qsgw_head import (IterationHeadSamples, finalize_iteration_head_rows,
                             head_moment_m1, iteration_head_sample_terms,
                             metal_response_nodes)
@@ -357,8 +354,6 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
     from .qgrid_symmetry import tangential_operator_realizer
     import distrib_la
 
-    if config.head.uses_bgw_metal_q0shift:
-        raise ValueError("GATE tangential_head: shifted finite-q BGW head is not a Gamma head")
     response_samples = getattr(response, "samples", ())
     micro = bool(response_samples and all(
         str(getattr(getattr(sample, "response_kind", None), "value",
@@ -404,22 +399,23 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
     if plan is None:
         plan = tangential_head_plan(config, meta.tangential_recipe,
                                       material_class=material_class)
-    z = np.asarray(plan_z(plan), np.complex128)
-    points = tuple(map(complex, z)) if response is None else tuple(response.omegas)
-    if response is not None and not np.array_equal(np.asarray(points[:len(z)]), z):
-        raise ValueError("GATE tangential_head: response and MPA scalar sample grids differ")
+    z = np.asarray(plan, dtype=np.complex128)
+    if config.head.correction is not HeadCorrection.FULL:
+        raise ValueError("GATE tangential_head: full head policy required")
+    if response is None:
+        raise ValueError("GATE tangential_head: full head requires the direct response and wings")
+    points = tuple(response.omegas)
+    if not np.array_equal(np.asarray(points[:len(z)]), z):
+        raise ValueError("GATE tangential_head: response and scalar head sample grids differ")
     # A metal's static row takes the body at z = 0, as its head operands do.
     nodes = metal_response_nodes(points, config, metal=material_class == "metal")
-    full =config.head.correction is HeadCorrection.FULL
-    if full and response is None:
-        raise ValueError("GATE tangential_head: full head requires the direct response and wings")
     ledger = meta.tangential_capacity
     ambient = ledger.live_stages
     samples = []
     factored_s_by_idx = {}
     evaluate_compiled = None
     args = None
-    if full and not micro:
+    if not micro:
         if header is None:
             from file_io.tangential_store import validate_tangential_model
             header = validate_tangential_model(handle["path"], expected_identity=handle["identity"],
@@ -593,7 +589,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 # macroscopic Coulomb term; a Schur fold here counts twice.
                 samples.append(response_samples[index])
                 continue
-            if full and index in factored_s_by_idx:
+            if index in factored_s_by_idx:
                 terms.append(dict(
                     omega=complex(response.omegas[index]),
                     static_row=bool(static_flags[index]),
@@ -603,20 +599,13 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                     source_prefix="head_schur",
                 ))
                 continue
-            total = None
-            if full:
-                value = evaluate_compiled(
-                    device_put_process_local(np.complex128(nodes[index]), rep_sh), *args)
-                total = value[0]
-            if response is None:
-                samples.append(head_resolver.at(point))
-            else:
-                terms.append(iteration_head_sample_terms(response, index, total,
-                    meta=meta, config=config, mesh=mesh_xy))
-            del total
-            if full:
-                del value
-        if full and not micro:
+            value = evaluate_compiled(
+                device_put_process_local(np.complex128(nodes[index]), rep_sh), *args)
+            total = value[0]
+            terms.append(iteration_head_sample_terms(response, index, total,
+                meta=meta, config=config, mesh=mesh_xy))
+            del total, value
+        if not micro:
             del b, poles, counts, factored_s_by_idx
             if args is not None:
                 del args, evaluate_compiled
@@ -682,8 +671,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
         # The rows past the fit nodes include the imaginary-axis moment rule,
         # folded through this same exact Gamma body (qsgw_head.head_moment_m1).
         head = fit_head_samples(samples[:len(z)], z, int(config.mpa.n_poles),
-            model=("bse_resolvent_micro_" if micro else "qsgw_schur_" if full else
-                   "dft_direct_")+config.mpa.pole_solver,
+            model=("bse_resolvent_micro_" if micro else "qsgw_schur_") + config.mpa.pole_solver,
             solve=config.mpa.pole_solver, occupation_state=occupation_state,
             moment_m1=head_moment_m1(samples, points, metal=material_class == "metal"))
     if jax.process_index() == 0:

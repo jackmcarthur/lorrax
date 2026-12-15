@@ -2143,7 +2143,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     Follows Axis 1 of the unified 3-axis Sigma tiling law for scalar stores:
     ``"axis"`` when resident factors <= 0.35 * budget (and panels fit);
     else ``"local"`` (slab-sliced ``batch_gram``) when ``nq >= P // 2`` and
-    ``local_res <= 0.40 * budget`` (and ``linalg != "distributed"``);
+    ``local_res <= 0.40 * budget`` (and not forced distributed);
     else ``"face"``.
     """
     del allow_row_window
@@ -2179,6 +2179,13 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                         - admission["aggregate_bytes_per_rank"])
     multiple = combined_divisor(px, py)
 
+    from lxkit import memory as _lx_mem
+    linalg_eff = (
+        "distributed"
+        if (linalg is None and _lx_mem.force_distributed_la() and (px * py) > 1)
+        else linalg
+    )
+
     def _schedule_reply(receipt, layout_val, b_val, c_val, res_val, proj_bytes):
         out = dict(
             status=receipt["device_budget_status"], unit_bytes=U, factor_layout=layout_val,
@@ -2197,7 +2204,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     if not sector:
         axis1_layout, _ = choose_tangential_w_layout(
             nq, rows_w, kmax, mesh_xy=mesh_xy, budget_bytes=budget,
-            linalg=linalg, factor_components=int(header.get("factor_components", 1)),
+            linalg=linalg_eff, factor_components=int(header.get("factor_components", 1)),
             prefer_axis=prefer_axis, factors=factors)
         if axis1_layout == "axis":
             layout, best = tangential_panel_route(
@@ -2207,11 +2214,11 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                 # Axis panels did not fit; re-evaluate local vs face.
                 axis1_layout, _ = choose_tangential_w_layout(
                     nq, rows_w, kmax, mesh_xy=mesh_xy, budget_bytes=budget,
-                    linalg=linalg, factor_components=int(header.get("factor_components", 1)),
-                    prefer_axis=False if linalg == "distributed" else True,
+                    linalg=linalg_eff, factor_components=int(header.get("factor_components", 1)),
+                    prefer_axis=False if linalg_eff == "distributed" else True,
                     factors=factors)
                 if axis1_layout == "axis":
-                    axis1_layout = ("local" if (prefer_axis and linalg != "distributed"
+                    axis1_layout = ("local" if (prefer_axis and linalg_eff != "distributed"
                                                 and nq >= (px * py) // 2
                                                 and int(header.get("factor_components", 1)) == 1
                                                 and _tangential_resident_bytes(
@@ -2258,7 +2265,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
         layout, best = tangential_panel_route(
             meta, header, mesh_xy=mesh_xy, layout=layout,
             budget=budget, unit=U, extents=extents, prefer_axis=prefer_axis)
-        if (prefer_axis and layout != "axis" and linalg == "local" and nq >= (px * py) // 2):
+        if (prefer_axis and layout != "axis" and linalg_eff != "distributed" and nq >= (px * py) // 2):
             from gw.tangential_execution import whole_parent_execution
             execution, whole_resident, whole_workspace = whole_parent_execution(
                 lambda e: (_tangential_local_price(meta, header, mesh_xy=mesh_xy, extents=extents,

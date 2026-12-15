@@ -81,30 +81,6 @@ def local_fftn3(x_local, *, axes: tuple[int, ...] = (-3, -2, -1), norm: str | No
     return jnp.fft.fftn(x_local, axes=axes, norm=norm)
 
 
-def make_sharded_ifftn_3d(
-	mesh: Mesh,
-	in_spec: P,
-	out_spec: P,
-	*,
-	norm: str | None = None,
-	axes: tuple[int, int, int] = (-3, -2, -1),
-):
-    """
-    Uses shard_map to run FFT independently on each device's local data.
-    The FFT axes (last 3) must NOT be sharded - only batch dims can be sharded.
-    Args:
-        mesh: The device mesh
-        in_spec: PartitionSpec for input (e.g., P(None, ('x','y'), None, None, None, None))
-        out_spec: PartitionSpec for output (same as in_spec for FFT)
-
-    Returns:
-        A function that performs 3D IFFT on sharded data
-    """
-    def _wrap(x_local):
-        return local_ifftn3(x_local, axes=axes, norm=norm)
-
-    return shard_map(_wrap, mesh=mesh, in_specs=(in_spec,), out_specs=out_spec)
-
 # ---------------------------------------------------------------------------
 # The DONATED transform, memoised — one program per (mesh, spec, axes, norm)
 # ---------------------------------------------------------------------------

@@ -5,6 +5,23 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-15 — `write_wfn_h5` defaults to `false`; QP wavefunction rotation hardened
+
+`write_wfn_h5` in GW decks now defaults to `false` (previously `true`). Compact
+`qp_wfn_rotations.h5` is still written unconditionally on every GW run and is
+consumed directly by BSE, `htransform`, and SC restart.
+
+- **Results that move.** None. Existing physics outputs (`eqp0.dat`, `eqp1.dat`,
+  `sigma_diag.dat`, `sigma_mnk.h5`, `qp_wfn_rotations.h5`) are unchanged. One-shot
+  runs with `write_wfn_h5 = true` now also write `WFN_qp.h5` on symmetry-reduced
+  IBZ WFNs (previously silently skipped) via `reduce_full_bz_to_file_wedge`, and
+  metallic `occ`/`ifmin`/`ifmax` and `mf_header` (`cell_symmetry`, `gspace/components`)
+  are preserved verbatim.
+- **What to change.** Add `write_wfn_h5 = true` to your deck (under `[gw.output]`
+  in `lorrax.toml` or top-level in legacy `.in`) if you want `WFN_qp.h5` (and
+  `dipole_qsgw.h5` WFN_qp provenance binding in QSGW) written automatically at
+  end-of-run, or run `lorrax-rotate-wfn WFN.h5 qp_wfn_rotations.h5` on demand.
+
 ## 2026-12-08 — `kmeans_cli`: the Coulomb refinement runs on the face step by default; its whole-mesh route rebuilt
 
 `--refine-step` defaults to `face`, the step of the entry of 2026-12-07; `--refine-step kernel`

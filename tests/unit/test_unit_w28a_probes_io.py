@@ -306,7 +306,7 @@ def _build_synthetic_3x3_crystal(mesh, *, ns: int, has_trs: bool, n_band: int = 
                                  dedup_occ: bool = True, narrow_scale: bool = False, seed: int = 2840):
     """Build a synthetic 3x3x1 crystal (9 full-BZ k, 1 TRIM Gamma with arbitrary complex phase + 4 non-TRIM
     TRS pairs, nonzero Umklapp G_0, non-divisible ng=23, nq=5) with ShardedCarriedBands and brute ground truth."""
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_probes import draw_probes
     from centroid.refine_sketch import ChunkMixer, apply_trs_G, unique_exact_bands
     from common.collectives import device_put_process_local

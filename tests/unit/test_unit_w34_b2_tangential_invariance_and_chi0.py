@@ -234,7 +234,7 @@ def test_w34_b2_b_face_stream_to_file_zero_leak_and_stationarity(monkeypatch, tm
     ledger.live_stages = ()
     meta.tangential_capacity = ledger
     config = NS(
-        backend=NS(linalg="distributed"),
+        backend=NS(),
         debug=NS(sigma_freq_debug_output=False),
         sigma=NS(w_model="tangential", w_accuracy="compact"),
     )

@@ -1175,8 +1175,8 @@ def compute_screening_ladder(
             f"compute_screening_ladder: compute_mode = "
             f"{getattr(mode, 'value', mode)} declares no screening "
             f"requests, so there is no frequency at which to evaluate the "
-            f"{diagram_name} W.  MPA's shared frequency walk goes through "
-            f"gw.screening_bse.make_ladder_wc_source instead.")
+            f"{diagram_name} W.  Tangential W_BSE goes through "
+            f"gw.ladder_tangential.make_ladder_tangential_source instead.")
 
     prepared_live = None
     live_data = None
@@ -1289,85 +1289,8 @@ def compute_screening_ladder(
     return W_by_role
 
 
-def make_ladder_wc_source(
-    wfns, V_q, *, quad, e_ref, sym, centroid_indices, config, meta, mesh_xy,
-    tensors_filename, head_resolver, head_channel=None, print_fn=print,
-):
-    """The ``wc_source`` seam MPA's ``build_mpa_fit`` calls instead of its Dyson.
-
-    Returns a callable with ``mpa.model._solve_wc``'s signature
-    ``(sample_path, V, z, q_idx, meta, mesh_xy, dyson_solver=None, *,
-    wc_ready=None)``.  Same
-    per-z, per-wedge-q ``Wc(z)`` slabs written into the same SlabIO sample
-    store; the fit, the store lifecycle and the pole consumer are
-    untouched.  What changes is only where the slab came from.
-
-    The RPA static leg + persist runs ONCE, on first call, because MPA's
-    sample plan is not known until ``build_mpa_fit`` has built it -- and
-    because the ladder kernel needs the same ``W(0)`` whatever the plan
-    turns out to be.
-    """
-    from file_io import mpa_store
-    # The dataset name is READ FROM the module that owns the store rather
-    # than re-typed here: two spellings of one HDF5 key is the shadow-
-    # accounting shape (QUALITY_PATTERNS #3).
-    from .mpa.model import _WC
-
-    state = {"prepared": False}
-
-    def _wc_from_ladder(sample_path, V, z, q_idx, meta_, mesh_,
-                        dyson_solver=None, *, wc_ready=None):
-        z_all = np.asarray(z, dtype=np.complex128)
-        wc_ready = (
-            np.zeros(z_all.size, dtype=bool) if wc_ready is None else
-            np.asarray(wc_ready, dtype=bool))
-        if wc_ready.shape != (z_all.size,):
-            raise ValueError(
-                "ladder MPA wc_ready must have one bit per frequency")
-        if not state["prepared"]:
-            prepare_ladder_restart(
-                wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
-                centroid_indices=centroid_indices, config=config, meta=meta,
-                mesh_xy=mesh_xy, tensors_filename=tensors_filename,
-                head_resolver=head_resolver, head_channel=head_channel,
-                print_fn=print_fn)
-            state["prepared"] = True
-        shape = (z_all.size, q_idx.size, meta_.n_rmu, meta_.n_rmu)
-        mu_target = int(V.shape[-1])
-        mu_basis = getattr(meta_, "mu_basis", None)
-
-        def _write_slab(index, _z, wc_z):
-            if wc_ready[index]:
-                return
-            Wc = _assert_mu_width(
-                wc_z, mu_target, where=f"MPA Wc slab z[{index}]")
-            if mu_basis is not None:
-                # The store keeps the canonical centroid order.
-                Wc = mu_basis.unpack_operator(Wc)
-            Wc.block_until_ready()
-            mpa_store.write_w_slab_collective(
-                sample_path, _WC, index, Wc, mesh_xy=mesh_,
-                global_shape=shape)
-            del Wc
-
-        # Stream one z slab at a time instead of stacking all n_z slabs in HBM.
-        wedge = _ladder_wedge(
-            tensors_filename, z_all, mesh_,
-            input_file=getattr(config, "input_file", ""),
-            include_w=True, print_fn=print_fn,
-            config=config, meta=meta_, wfn=head_resolver.wfn,
-            on_z=_write_slab)
-        _assert_wedge_matches_run(wedge, sym)
-        return _finalize_ladder_head(
-            wedge, config=config, meta=meta_, head_resolver=head_resolver,
-            print_fn=print_fn)
-
-    return _wc_from_ladder
-
-
 __all__ = [
     "compute_screening_ladder",
-    "make_ladder_wc_source",
     "prepare_ladder_live",
     "prepare_ladder_restart",
     "refuse_fractional_occupations",

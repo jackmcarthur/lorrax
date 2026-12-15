@@ -163,7 +163,6 @@ sigma_freq_debug_output = false
 GNPPM_DECK = _DECK_COMMON + """restart = false
 compute_mode = gn_ppm
 qp_solver = one_shot_dft
-linalg = local
 sigma_regularization_ev = 0.25
 sigma_diag_file = gnppm_sigma.dat
 eqp0_file = gnppm_eqp0.dat
@@ -208,7 +207,6 @@ K_POINTS {{crystal_b}}
 _EXCITED_BASE = _DECK_COMMON + """restart = true
 compute_mode = cohsex
 qp_solver = one_shot_dft
-linalg = local
 htransform_qr_eps = 1e-2
 """
 # bse.exciton_bands: one conduction band, so the window's top band lies below
@@ -260,7 +258,7 @@ _SIDE = "2" if rank_session._resolve_proc_count() == 4 else "1"
 # Restarted steps: each reads the tmp/ state (zeta, V(q), W0) the chain has
 # written and covers one more route.
 def _restart_deck(prefix, body):
-    return _DECK_COMMON + "restart = true\nlinalg = local\n" + body + f"""\
+    return _DECK_COMMON + "restart = true\n" + body + f"""\
 sigma_diag_file = {prefix}_sigma.dat
 eqp0_file = {prefix}_eqp0.dat
 eqp1_file = {prefix}_eqp1.dat
@@ -300,7 +298,6 @@ bispinor_gw = full_tangential
 compute_mode = tangential
 mpa_n_poles = 2
 sigma_regularization_ev = 0.25
-linalg = local
 """
 
 
@@ -363,7 +360,7 @@ solver_max_iter = 40
 number_eigenvalues = 2
 """),
     # The compile check (steady_compile_problems), run only when named in
-    # --only: the bisp_sc deck on the face route (linalg = distributed at P4)
+    # --only: the bisp_sc deck on the face route (LORRAX_FORCE_DISTRIBUTED_LA=1 at P4)
     # for three maps, so map 2 is a steady map. It ends unconverged by design.
     "bisp_sc3.in": _bisp_deck("bsc3", """restart = false
 qp_solver = self_consistent
@@ -371,7 +368,7 @@ sc_max_iter = 3
 sc_tol_ev = 1e-9
 sc_head_update = dft_velocity
 density_self_consistent = true
-""").replace("linalg = local\n", "linalg = distributed\n"),
+"""),
 })
 _P = ["--px", _SIDE, "--py", _SIDE]
 
@@ -398,7 +395,6 @@ occ_smearing_width_ry = 0.01
 qp_solver = self_consistent
 sc_max_iter = 2
 sc_tol_ev = {sc_tol}
-linalg = {linalg}
 write_qsgw_datasets = true
 sigma_freq_debug_output = false
 sigma_diag_file = na_sigma.dat
@@ -594,6 +590,12 @@ STAGES = (
 
 # Stages that run in a subdirectory of the run (their own fixture).
 _STAGE_DIR = {name: NA_DIR for name in ("na_dipole", "na_sc")}
+# Per-stage env overrides (applied in-process for the stage and restored after).
+_STAGE_ENV = {
+    "bisp_sc3": {"LORRAX_FORCE_DISTRIBUTED_LA": "1"},
+    **({"na_dipole": {"LORRAX_FORCE_DISTRIBUTED_LA": "1"},
+        "na_sc": {"LORRAX_FORCE_DISTRIBUTED_LA": "1"}} if _SIDE == "2" else {}),
+}
 
 # One exciton root per line of a BSE driver's rank-0 log (bse.report_lines.exciton_energy_lines).
 BSE_ROOT_ROW = r"^\s*S\d+\s+([0-9.+-]+)\s*$"
@@ -733,8 +735,7 @@ def _centroid_file(run):
 
 def write_na_deck(run_na):
     (run_na / "na.in").write_text(NA_DECK.format(
-        centroids=_centroid_file(run_na), sc_tol=NA_SC_TOL_EV,
-        linalg="distributed" if _SIDE == "2" else "local"))
+        centroids=_centroid_file(run_na), sc_tol=NA_SC_TOL_EV))
 
 
 def write_decks(run):
@@ -805,6 +806,10 @@ def run_stage(run, name, module, argv, env, timeout):
     os.dup2(stream.fileno(), 2)
     sys.stdout = sys.stderr = stream
     cwd, saved_argv = os.getcwd(), sys.argv
+    stage_env = _STAGE_ENV.get(name, {})
+    saved_env = {k: os.environ.get(k) for k in stage_env}
+    for k, v in stage_env.items():
+        os.environ[k] = v
     rc = 0
     start = None
     guard = None
@@ -849,6 +854,11 @@ def run_stage(run, name, module, argv, env, timeout):
         stream.close()
         os.chdir(cwd)
         sys.argv = saved_argv
+        for k, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
     record = rank_record(log, name, rank, rc)
     record["compile"] = compile_census(log.read_text(errors="replace"), *start) if start else {}
     failed = bool(rc or record["hits"])

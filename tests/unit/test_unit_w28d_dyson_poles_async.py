@@ -102,7 +102,8 @@ def test_w28d_1a_dyson_posix_writer_overlaps_pwrite_with_next_q_compute(
     monkeypatch.setattr("gw.w_dyson._PINNED_BURST_FLUSH_BYTES", 1)
 
     # Deterministic handshake proving q=0 os.pwrite runs CONCURRENTLY with q=1 H2D & Dyson solve!
-    orig_pwrite_exact = restart_bundle._pwrite_exact
+    from file_io import _slab_io_contig as contig
+    orig_pwrite_exact = contig._pwrite_exact
     pwrite_q0_entered = threading.Event()
     h2d_q1_saw_pwrite_active = [False]
     solve_q1_entered = threading.Event()
@@ -125,7 +126,7 @@ def test_w28d_1a_dyson_posix_writer_overlaps_pwrite_with_next_q_compute(
                 pwrite_q0_saw_solve_q1[0] = True
         return orig_pwrite_exact(fd, src_arr, file_offset, nbytes)
 
-    monkeypatch.setattr(restart_bundle, "_pwrite_exact", _mock_pwrite)
+    monkeypatch.setattr(contig, "_pwrite_exact", _mock_pwrite)
 
     solve_q_counter = [0]
 
@@ -748,7 +749,8 @@ def test_w28d_3a_disk_pole_store_posix_async_overlap_and_dirty_strip_rewrite(
         write_strip_cap_bytes=4096, read_strip_cap_bytes=8192, use_posix=True,
     )
 
-    orig_pwrite = restart_bundle._pwrite_exact
+    from file_io import _slab_io_contig as contig
+    orig_pwrite = contig._pwrite_exact
     pwrite_q0_entered = threading.Event()
     q1_compute_entered = threading.Event()
     overlapped = [False]
@@ -766,7 +768,7 @@ def test_w28d_3a_disk_pole_store_posix_async_overlap_and_dirty_strip_rewrite(
                 overlapped[0] = True
         return orig_pwrite(fd, src_arr, file_offset, nbytes)
 
-    monkeypatch.setattr(restart_bundle, "_pwrite_exact", _spy_pwrite)
+    monkeypatch.setattr(contig, "_pwrite_exact", _spy_pwrite)
     store.open_write()
     assert store.posix_write_active is True
     try:
@@ -788,7 +790,7 @@ def test_w28d_3a_disk_pole_store_posix_async_overlap_and_dirty_strip_rewrite(
         assert all(tid != main_tid for tid in worker_tids), "write_1q pwrite must run on worker thread"
 
         # Restore original pwrite, then verify 0.0 bit-exact POSIX AND SlabIO readback!
-        monkeypatch.setattr(restart_bundle, "_pwrite_exact", orig_pwrite)
+        monkeypatch.setattr(contig, "_pwrite_exact", orig_pwrite)
         p_io = store.open_posix_io("r")
         assert p_io is not None
         try:
@@ -825,7 +827,7 @@ def test_w28d_3a_disk_pole_store_posix_async_overlap_and_dirty_strip_rewrite(
                 pwrite_p5[0] += 1
                 return orig_pwrite(fd, src_arr, file_offset, nbytes)
 
-            monkeypatch.setattr(restart_bundle, "_pwrite_exact", _count_p5)
+            monkeypatch.setattr(contig, "_pwrite_exact", _count_p5)
             elig = valid & np.isfinite(om) & (om > 0.0)
             store, st = mp.finalize_disk_gn_ppm_fit(
                 store, z_probe=1.0j, fallback_omega=1.0,

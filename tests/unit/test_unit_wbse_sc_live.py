@@ -423,8 +423,8 @@ def test_sc_wbse_config_gates_and_auto_head_update(tmp_path):
                 "sc_head_update = off\n",
                 make_dipole=True)
 
-    # Legacy elementwise MPA + SC + W_BSE still refuses.
-    with pytest.raises(ValueError, match="GATE w_bse_mpa_sc_unimplemented"):
+    # Legacy elementwise MPA refuses.
+    with pytest.raises(ValueError, match="elementwise body MPA was removed"):
         _parse(
             "compute_mode = mpa\nqp_solver = self_consistent\n"
             "screening_diagrams = w_bse\nhead_correction = off\n")
@@ -586,7 +586,7 @@ def test_sc_iteration_preserves_rpa_pre_unfold_capture_for_tangential_wbse():
 
     src = Path("src/gw/sc_iteration.py").read_text()
     assert "_keep_rpa_static_w = (rpa_static_w_map is not None)" in src
-    assert "if _fresh_screening and not (_keep_static_w or _keep_rpa_static_w):" in src
+    assert "if not (_keep_static_w or _keep_rpa_static_w):" in src
 
 
 def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monkeypatch):

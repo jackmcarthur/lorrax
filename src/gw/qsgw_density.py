@@ -120,7 +120,6 @@ from runtime.padding import pad_axis, spec_divisor
 __all__ = ["rho_from_wfns", "rho_from_wfns_local", "reduce_local_density",
            "rho_r_to_G", "band_rotation_spec",
            "distributed_eigh_bands", "symmetrise_density",
-           "hartree_from_orbitals", "rotate_bands",
            "rotate_band_axis", "rotate_band_matrix",
            "DENSITY_TAIL_ELECTRON_TOL", "density_tail_electrons",
            "density_active_band_count", "sc_density_active_band_floor",
@@ -1244,70 +1243,6 @@ def rho_r_to_G(rho_r, *, mesh: Mesh):
 # this row does — so ``watch=True`` waits, it does not transfer and it does
 # not add residency.  Nothing is donated across the boundary (the ρ scan
 # takes ψ̃ as a plain argument), so the block cannot cost a donation either.
-# What it gives up is the overlap between this einsum's device work and the
-# handful of Python statements that follow it in
-# ``rebuild_hartree_dft_basis`` (shape checks and a ``_cached_jit`` lookup,
-# µs).  Without the block this row would be the dispatch alone and the
-# rotation would be charged to ``vh.rho``, which is the one split the
-# breakdown exists to make.
-@timing.timed("vh.rotate_bands", watch=True)
-def rotate_bands(psi_G, U_qp, *, mesh: Mesh):
-    """ψ̃_nk(G) = Σ_m U_qp[k,m,n] ψ_mk(G) — one sharded einsum, on the sphere.
-
-    Eigenvectors are COLUMNS (``U_qp[k, m, n]`` = component m of QP band
-    n), matching ``distrib_la``, ``jnp.linalg.eigh`` and
-    ``sc_iteration._rotate_to_dft_basis``.
-
-    ``U_qp`` is :func:`band_rotation_spec` — m on 'x', n on 'y' — so the
-    sum over m reduces along 'x' alone and no rank holds a full (nb, nb).
-
-    This is :func:`rotate_band_axis` on ψ's band axis; what is local here
-    is the mesh padding (ψ's band axis is padded to the mesh divisor and
-    U is zero-padded to match) and the second constraint that re-splits
-    the result from U's free axis 'y' onto ``_band_spec``'s ('x','y').
-
-    WHY RETURN ψ̃ RATHER THAN FOLD THE ROTATION INTO ρ.  ψ̃ is needed
-    TWICE per iteration: once to build ρ, once to contract ⟨m|V_H|n⟩ in
-    the QP basis.  Rotating once and reusing it replaces an ``nk·nb³``
-    matrix rotation (U†VU) with nothing, and removes a basis change from
-    a ~400 Ry term.  Materialising ψ̃ is not an extra cost — the matrix
-    elements need it resident anyway.
-    """
-    psi = jnp.asarray(psi_G, dtype=jnp.complex128)
-    p_prod = spec_divisor(mesh, _band_spec(), 1)
-    psi = pad_axis(psi, p_prod, axis=1).array
-    nb_pad = int(psi.shape[1])
-    U = jnp.asarray(U_qp, dtype=jnp.complex128)
-    if U.shape[1] != nb_pad or U.shape[2] != nb_pad:
-        # ZERO pad: a pad ROW of U would build a rotated pad band out of
-        # physical ones; zeros keep ψ̃'s pad bands exactly zero.
-        U = jnp.pad(U, ((0, 0), (0, nb_pad - int(U.shape[1])),
-                        (0, nb_pad - int(U.shape[2]))))
-    band_xy = NamedSharding(mesh, _band_spec())
-
-    def build():
-        @jax.jit
-        def fn(psi_, U_):
-            # ``rotate_band_axis`` emits psi at P(None,'x',None,None), U at
-            # band_rotation_spec, the einsum, and the landing constraint
-            # P(None,'y',None,None) -- U's own free axis.
-            out = rotate_band_axis(psi_, U_, mesh=mesh, axis=1, to_qp=True)
-            # THE SECOND CONSTRAINT, AND THE ORDER IS THE WHOLE POINT.
-            # Constraining straight to ('x','y') forced XLA to finish the
-            # reduction before it could re-split, i.e. to all-reduce the
-            # FULL global psi_tilde across 'x' -- measured
-            # c128[16,640,2,11008], 3.36 GiB/rank, 4.93 s at b600/P=64
-            # (audit 2026-08-05).  From the 'y' landing this step is FREE:
-            # a rank holding its whole y-block replicated over 'x' takes
-            # its own x-th sub-slice with no communication at all.
-            return jax.lax.with_sharding_constraint(out, band_xy)
-        return fn
-
-    fn = _cached_jit('rotate_bands',
-                     (psi.shape, U.shape, _sharding_key(psi)), build)
-    return fn(psi, U)
-
-
 # FORCED SYNC, ALREADY IMPLIED BY THE CALLER.  ``watch=True`` blocks on
 # both returned arrays (the section walks tuples).  ``gw_iteration_map``
 # does ``np.asarray(E_qp_ry)`` on the next line for the Fermi level and
@@ -1350,8 +1285,8 @@ def _eigh_pad_sentinel(H):
 
 @timing.timed("sc.eigh", watch=True)
 def distributed_eigh_bands(H, *, mesh: Mesh,
-                           distrib_la_batched_route: str = "batch_reshard",
-                           distrib_la_backend: str = "distributed",
+                           distrib_la_batched_route: str = "auto",
+                           distrib_la_backend: str = "auto",
                            eigenvalues_only: bool = False):
     """(E, U_qp) for every k through the ``distrib_la`` batched surface.
 
@@ -1487,42 +1422,3 @@ def distributed_eigh_bands(H, *, mesh: Mesh,
         if not eigenvalues_only:
             U = U[:, :nb, :nb]
     return E, (None if eigenvalues_only else U)
-
-
-def hartree_from_orbitals(psi_G, occ, kweights, wfn, *, mesh: Mesh,
-                          box_index, fft_grid, truncation_2d: bool,
-                          spin_degeneracy: float, sym_perm=None,
-                          expected_electrons=None, print_fn=None):
-    """ψ → ρ(r) → V_H(r).  ``psi_G`` must ALREADY be the rotated orbitals.
-
-    No ``U`` argument: rotate once with :func:`rotate_bands` and pass ψ̃
-    here, so the same ψ̃ also builds ⟨m|V_H|n⟩ directly in the QP basis.
-    Rotating inside would force the matrix elements to be built in the DFT
-    basis and rotated afterwards — an ``nk·nb³`` U†VU and a second basis
-    change on a ~400 Ry term, both avoidable.
-
-    Composes :func:`rho_from_wfns` with
-    ``psp.get_DFT_mtxels.build_hartree_potential``, which takes ρ in REAL
-    space and does its own transform — so V_H lands on the ψ box grid,
-    which is what ``common.mtxel_sweep.local_potential_operator`` needs,
-    and no ρ(G) step enters.
-
-    ``expected_electrons`` is ``f_spin · Σ_k w_k Σ_n f_nk``.  Pass it: it
-    is the only check that a rotated, re-occupied density still holds the
-    right charge, and V_H is a ~400 Ry term.
-    """
-    from gw.hartree import hartree_potential_from_rho
-
-    rho_r = rho_from_wfns(psi_G, occ, kweights, mesh=mesh,
-                          box_index=box_index, fft_grid=fft_grid,
-                          cell_volume=float(wfn.cell_volume),
-                          spin_degeneracy=spin_degeneracy,
-                          U=None, sym_perm=sym_perm)
-    with timing.section("vh.poisson"):
-        V_H_r = hartree_potential_from_rho(
-            rho_r, wfn, truncation_2d=bool(truncation_2d),
-            expected_electrons=expected_electrons,
-            already_symmetrized=(sym_perm is not None),
-            mesh=mesh,
-            print_fn=print_fn)
-    return rho_r, V_H_r

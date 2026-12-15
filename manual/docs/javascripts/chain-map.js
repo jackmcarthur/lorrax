@@ -7,15 +7,16 @@
 (function () {
   // data-driver -> what to highlight: a stage (focus), a helper box (helper) or an option chip of the focused stage (chip)
   const FOCUS = {
-    nscf: { focus: 'mf', chip: 'nscf-lorrax' }, pw2bgw: { helper: 'pw2bgw' },
+    nscf: { focus: 'mf', chip: 'nscf-lorrax' }, qe2wfn: { helper: 'qe2wfn' }, pw2bgw: { helper: 'qe2wfn' },
     centroids: { helper: 'centroids' }, 'kin-ion': { helper: 'kin-ion' }, dipole: { helper: 'dipole' },
     gw: { focus: 'gw' }, htransform: { helper: 'htransform' }, downfold: { helper: 'downfold' },
     bse: { focus: 'bse', chip: 'bse' }, 'exciton-bands': { focus: 'bse', chip: 'exciton-bands' }
   };
   // files each driver reads and writes (the Files page row); in-process hand-offs are drawn dashed
   const EDGES = [
-    ['scf', 'nscf', 'prefix.save'], ['scf', 'pw2bgw', 'prefix.save'],
+    ['scf', 'nscf', 'prefix.save'], ['scf', 'qe2wfn', 'prefix.save'], ['scf', 'pw2bgw', 'prefix.save'],
     ['nscf', 'dipole', 'WFN.h5'], ['nscf', 'centroids', 'WFN.h5'], ['nscf', 'kin-ion', 'WFN.h5'], ['nscf', 'gw', 'WFN.h5'],
+    ['qe2wfn', 'dipole', 'WFN.h5'], ['qe2wfn', 'centroids', 'WFN.h5'], ['qe2wfn', 'kin-ion', 'WFN.h5'], ['qe2wfn', 'gw', 'WFN.h5'],
     ['pw2bgw', 'dipole', 'WFN.h5'], ['pw2bgw', 'centroids', 'WFN.h5'], ['pw2bgw', 'kin-ion', 'WFN.h5'], ['pw2bgw', 'gw', 'WFN.h5'],
     ['centroids', 'gw', 'centroids_frac_<N>.txt'], ['dipole', 'gw', 'dipole.h5'], ['kin-ion', 'gw', 'kin_ion.h5'],
     ['gw', 'downfold', 'restart bundle'], ['gw', 'bse', 'restart bundle'], ['gw', 'bse', 'eqp1.dat'], ['downfold', 'bse', 'compressed restart'],
@@ -69,12 +70,12 @@
         const lab = document.querySelector(`label[for="${inp.id}"]`), txt = lab ? lab.textContent.trim().toUpperCase() : '';
         const key = Object.keys(TAB).find(k => txt.startsWith(k));
         if (!key) return;
-        document.querySelectorAll('.chain-map[data-page="theory"][data-driver="gw"]').forEach(el => { el.dataset.treatment = TAB[key]; render(el); });
+        document.querySelectorAll('.workflow-map[data-page="theory"][data-driver="gw"], .chain-map[data-page="theory"][data-driver="gw"]').forEach(el => { el.dataset.treatment = TAB[key]; render(el); });
       });
     });
   }
-  function run() { document.querySelectorAll('.chain-map[data-driver]').forEach(render); bindTabs(); }
-  window.addEventListener('resize', () => document.querySelectorAll('.chain-map').forEach(fit));
+  function run() { document.querySelectorAll('.workflow-map[data-driver], .chain-map[data-driver]').forEach(render); bindTabs(); }
+  window.addEventListener('resize', () => document.querySelectorAll('.workflow-map, .chain-map').forEach(fit));
   if (window.document$) window.document$.subscribe(run); else document.addEventListener('DOMContentLoaded', run);
   window.LX_CHAIN = { FOCUS, EDGES, render };
 })();

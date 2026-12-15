@@ -312,7 +312,6 @@ def test_w28e_agree_io_error_before_collectives_writer_and_prefetcher(tmp_path, 
     barrier / rank0_transaction / 'y'-axis scatter so peers never deadlock."""
     from common import collectives as coll
     from file_io import _slab_io_contig as contig
-    from file_io import restart_bundle
     from file_io.slab_io import SlabIO
 
     mesh = _make_mesh((2, 2))
@@ -340,15 +339,15 @@ def test_w28e_agree_io_error_before_collectives_writer_and_prefetcher(tmp_path, 
     monkeypatch.setattr(coll, "agree_io_error", _spy_agree)
     monkeypatch.setattr(coll, "barrier", _spy_barrier)
 
-    file_off = contig.create_contiguous_3d_dataset_early_alloc(
+    off = contig.create_contiguous_3d_dataset_early_alloc(
         path, "W0_qmunu", shape=(nq, mu, mu), dtype=np.complex128, mesh=mesh,
     )
     wr = contig._ContigMultiDatasetWriter(
         path,
         mesh=mesh,
-        dataset_infos={"W0_qmunu": (file_off, (nq, mu, mu), np.complex128)},
+        dataset_infos={"W0_qmunu": (off, (nq, mu, mu), np.dtype(np.complex128))},
     )
-    monkeypatch.setattr(restart_bundle, "_pwrite_exact", _boom_pwrite)
+    monkeypatch.setattr(contig, "_pwrite_exact", _boom_pwrite)
     try:
         wr.write_3d_face_1q(
             "W0_qmunu",
@@ -356,7 +355,7 @@ def test_w28e_agree_io_error_before_collectives_writer_and_prefetcher(tmp_path, 
             q_row=0,
             overlap=True,
         )
-        # Must NOT raise on submit(1): sticky _worker_err lets collective gather finish!
+        # Must NOT raise on second write: sticky _worker_err lets collective gather finish!
         wr.write_3d_face_1q(
             "W0_qmunu",
             coll.device_put_process_local(np.zeros((1, mu, mu), np.complex128), sh3),

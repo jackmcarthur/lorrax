@@ -446,7 +446,7 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 60_0
         except Exception:                                     # noqa: BLE001
             try:
                 client.key_value_set_bytes(kv_key, b"ERR")
-            except Exception:                                 # noqa: BLE001
+            except (RuntimeError, OSError, ValueError):
                 pass
             return False
 

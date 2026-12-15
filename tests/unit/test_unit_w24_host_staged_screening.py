@@ -377,7 +377,6 @@ def _make_gn_ppm_config(*, fallback_omega: float = 2.0, invalid_mode: str = "sta
         varpi_near_ry=0.1,
         varpi_far_ry=1.0,
         metal_origin_shift_ry=None,
-        pole_batch_size=4,
     )
     return NS(
         compute_mode=ComputeMode.GN_PPM,
@@ -396,10 +395,7 @@ def _make_gn_ppm_config(*, fallback_omega: float = 2.0, invalid_mode: str = "sta
             source="compute",
             coarsen_extreme_tails=bool(coarsen_extreme_tails),
         ),
-        backend=NS(
-            w_dyson_solver="local",
-            distrib_la_batched_route="batch_reshard",
-        ),
+        backend=NS(),
         head=NS(correction=HeadCorrection.OFF),
         debug=NS(
             gn_ppm_coarsen_extreme_tails=bool(coarsen_extreme_tails),
@@ -573,7 +569,7 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
         ("static_photon", dict(static_photon=True)),
         ("head_channel", dict(has_head_channel=True)),
         ("observing", dict(observing=True)),
-        ("mpa_mode", dict(mode=ComputeMode.MPA)),
+        ("cd_mode", dict(mode=ComputeMode.CD)),
     ]:
         p_dis = screening_host_staging_plan(
             n_mu=73728, n_q=8, ranks=64, F_bytes=10e9,
@@ -1417,7 +1413,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
         monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "cuda_async")
         live_free_a = (15 << 30) + (768 << 20)  # 15.75 GiB
         base_a = 4 << 30
-        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+        memory.set_budget(28 << 30, limit_bytes=32 << 30)
         monkeypatch.setattr("gw.w_dyson.dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
 
         def _room_a(*, bucketed: bool = True):
@@ -1451,7 +1447,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
         queried_caps.clear()
         room_bucketed_flags.clear()
         base_b = (3 << 30) + (128 << 20)
-        memory.set_budget(30 << 30, limit_bytes=32 << 30, linalg="auto")
+        memory.set_budget(30 << 30, limit_bytes=32 << 30)
 
         def _query_additive(_m, _n, _nrhs, _dt, cap, _bud):
             queried_caps.append(int(cap))
@@ -1491,7 +1487,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
         posted_caps.clear()
         queried_caps.clear()
         monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "bfc")
-        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+        memory.set_budget(28 << 30, limit_bytes=32 << 30)
         monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_shared)
         w_isdf._w_solve_cache.clear()
         fn_d = w_isdf._get_w_solve_fn(
@@ -1511,7 +1507,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
         posted_caps.clear()
         queried_caps.clear()
         monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "cuda_async")
-        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+        memory.set_budget(28 << 30, limit_bytes=32 << 30)
         peer_avail = (12 << 30) + (512 << 20)
         peer_base = (4 << 30) + (64 << 20)
         monkeypatch.setattr(_aot_mem, "agreed_chunk", lambda v: min(int(v), peer_avail))
@@ -1561,7 +1557,7 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
         monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_shared)
         monkeypatch.setattr("gw.w_dyson.dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
         monkeypatch.setattr(jax, "block_until_ready", _spy_block)
-        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+        memory.set_budget(28 << 30, limit_bytes=32 << 30)
 
         # Tier 2 (write_output=False, no pending writer)
         events.clear()

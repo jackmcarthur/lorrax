@@ -123,11 +123,6 @@ def required_input_paths(config, deck: Path, *, n_rmu: int) -> tuple[InputPath, 
             rows.append(InputPath("BerkeleyGW Coulomb symmetry WFN",
                                   _resolve_beside(deck, sym_wfn)))
 
-    fit_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
-    if fit_reuse:
-        rows.append(InputPath("authenticated MPA fit reuse",
-                              _resolve_beside(deck, fit_reuse)))
-
     if bool(getattr(config, "restart", False)):
         rows.append(InputPath(
             "ISDF restart tensors",
@@ -249,12 +244,11 @@ def _backend_lines(
 
     devices = jax.local_devices()
     mesh = Mesh(np.asarray(devices[:1]).reshape(1, 1), ("x", "y"))
-    # What the run will request: the W Dyson LU on the mesh under
-    # linalg = distributed (the local plan is a per-q JAX LU), and the eigh.
-    requests = ((("solve_lu", "distributed"),)
-                if config.backend.w_dyson_solver == "distributed" else ()) + (
-        ("eigh", config.backend.eigh_backend),
-    )
+    # On P > 1 meshes, probe both distributed solve_lu and distributed eigh
+    # unconditionally so missing providers are caught before launching.
+    px, py = science_mesh
+    requests = ((("solve_lu", "distributed"), ("eigh", "distributed"))
+                if px * py > 1 else (("eigh", "auto"),))
     lines = []
     for op, requested in requests:
         try:
@@ -319,11 +313,8 @@ def _lu_workspace_lines(config, *, n_rmu: int, science_mesh: tuple[int, int]) ->
             high = dyson_lu_workspace(n, px, py, room=1 << 62)
         except ValueError:
             high = None
-        if high is None and config.backend.w_dyson_solver == "distributed":
-            _fail("LX-DECK-LU-MESH", str(exc), "a square science mesh for the distributed W Dyson",
-                  "launch on a square rank count, or set w_dyson_solver = local")
         if high is None:
-            return [f"{head} refused (only the local Dyson is admitted): {exc}"]
+            return [f"{head} refused (distributed W Dyson requires a square science mesh): {exc}"]
         return [f"{head} one tile per rank only, admitted where the run's room holds "
                 f"{high.fixed / 1e9:.2f} GB/rank (else refused) model={high.source}"]
     high = dyson_lu_workspace(n, px, py, room=1 << 62)

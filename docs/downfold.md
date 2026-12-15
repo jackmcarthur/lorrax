@@ -1,11 +1,13 @@
 # The downfold driver
 
-`gw.downfold_cli` compresses a finished GW restart bundle from its large GW ISDF
-basis ($\mu_L$ centroids, sized for thousands of $\chi_0$/$\Sigma$ bands) onto a
-compact BSE-window ISDF basis ($\mu_S$ centroids), writing a drop-in child
-restart bundle natively on the parent's irreducible $Q_{\mathrm{ibz}}$ wedge
-with transported long-range channels (`W0_lr`), covariant head wings, child
-centroid table, and a ready-to-run `bse.in` deck.
+`gw.downfold_cli` (`lorrax-downfold`) compresses a finished GW restart bundle
+from its large GW ISDF basis ($\mu_L$ centroids, sized for thousands of
+$\chi_0$/$\Sigma$ bands) onto a compact BSE-window ISDF basis ($\mu_S$
+centroids), writing a drop-in child restart bundle natively on the parent's
+irreducible $Q_{\mathrm{ibz}}$ wedge with transported long-range channels
+(`W0_lr`), covariant head wings, child centroid table, and a ready-to-run
+`<output_restart>/lorrax.toml` (for TOML parents) or `<output_restart>/bse.in`
+(for legacy INI parents).
 
 `bse.bse_jax` (including fine-grid `kgrid_fine` densification with
 `w_head_densify = srlr`, e.g., $3\times 3\times 1 \to 20\times 20\times 1$) and
@@ -20,21 +22,24 @@ memory-lean dense-grid BSE calculation ($N_{\mu_S} \sim 4{,}000\text{--}6{,}000$
    converged quasiparticle energies (`write_restart_tensors = true`, default).
    Static-Dyson routes (`cohsex`, `gn_ppm`, `hl_ppm`, and one-shot scalar
    `tangential`) persist `W0_lr` beside `W0_qmunu` on the irreducible
-   $Q_{\mathrm{ibz}}$ wedge.
+   $Q_{\mathrm{ibz}}$ wedge — even when `[gw] write_zeta_file = false`, because
+   Stage 1 embeds `W0_lr_bare` inside `isdf_tensors_<N>.h5`.
    - If an older parent bundle was written without `W0_lr` (and without
      `zeta_q.h5`), backfill the long-range channels once using
      `gw.downfold_run.reconstruct_w0_lr_sidecar` (bounded-HBM 2D-sharded
      projection of only the $n_L$ long-range $G_z$ plane waves, zero full-sphere
      Route-G FFTs) and pass the sidecar via `w0_lr_file`.
-2. **Run downfold** (`python3 -u -m gw.downfold_cli -i downfold.in`) targeting
-   the BSE valence/conduction window (`bse_val_bands` / `bse_cond_bands`, or
-   auto-inherited from `parent_input_file`).
+2. **Run downfold** (`lorrax-downfold -i lorrax.toml` or
+   `python3 -u -m gw.downfold_cli -i downfold.in`) targeting the BSE
+   valence/conduction window (`nval`/`ncond` in `[downfold]`,
+   `bse_val_bands`/`bse_cond_bands`, or auto-inherited from `[bse]` /
+   `parent_input_file`).
 3. **Validate on a small grid** (`3x3 -> 4x4` or coarse grid): run the same
    `bse.bse_jax` deck on parent and child and confirm the lowest exciton
    eigenvalues agree to **1–2 meV** (see [Procedure](#procedure)).
-4. **Run dense BSE** (`kgrid_fine = 20 20 1`, `w_head_densify = srlr`) or
+4. **Run dense BSE** (`kgrid_fine = [20, 20, 1]`, `w_head_densify = srlr`) or
    `bse.exciton_bands` directly in `output_restart` using the auto-staged
-   `bse.in` deck.
+   `lorrax.toml` (or `bse.in` for INI parents).
 
 ## Equations
 
@@ -108,17 +113,20 @@ $P = p^2$ on the mesh `('x','y')`; a single device is its $P = 1$ case.
 - **Never unfolds parent tensors to the full BZ:** reads parent `V_qmunu`,
   `W0_qmunu` (and optional `_nohead` twins), `W0_lr/Ft`, and optional
   `zeta_q.h5` natively on the parent's stored $Q_{\mathrm{ibz}}$ wedge, **one
-  $q$-point at a time** via `SlabIO.open_prefetch` (`4 × 64 MiB` async POSIX
-  prefetch, falling back to `read_1q_face_sharded` `256 MiB` strips into
-  `P(None,'x','y')`). Child output bundles and `zeta_q.h5` pass `expected_bytes=`
-  to `SlabIO` for size-aware Lustre prestriping, and optional `zeta_q.h5`
-  streams in bounded $G$-chunks via `_stream_transport_zeta_1q` (never
+  $q$-point at a time** ($N_q^0$ device workspace) via `SlabIO.open_prefetch`
+  (`4 × 64 MiB` async POSIX prefetch, falling back to `read_1q_face_sharded`
+  strips bounded to $\le 256\text{ MiB/rank}$ into `P(None,'x','y')`). Child
+  output bundles and `zeta_q.h5` pass `expected_bytes=` to `SlabIO` for
+  size-aware Lustre prestriping, and optional `zeta_q.h5`, WFN, and $\psi$
+  transfers stream in bounded $\le 256\text{ MiB/rank}$ strips (never
   materializing full `(Q, μ, N_G)` on GPU).
-- **Never loads full parent $\psi$ onto device:** reads only the fit-window
-  band slice `[b_lo, b_hi)` of raw-parent `psi_parent_y` (`nk_parent` rows,
-  never unfolded to `nk_tot` in memory), and stamps `downfold_provenance/psi_populated_band_range`
-  on the child bundle so narrow-window reads (`WFN.h5` Stage 3) never touch
-  unused bands and downstream readers refuse out-of-window accesses loudly.
+- **Never loads full parent $\psi$ onto device:** reads only the exact
+  fit-window band slice `[b_lo, b_hi)` of raw-parent `psi_parent_y`
+  (`single_face=True`, keeping `1x` `psi_parent` on non-bispinor square meshes;
+  `nk_parent` rows, never unfolded to `nk_tot` in memory), and stamps
+  `downfold_provenance/psi_populated_band_range` on the child bundle so
+  narrow-window reads (`WFN.h5` Stage 3) never touch unused bands and downstream
+  readers refuse out-of-window accesses loudly.
 - **Fine-grid `mu_small = auto` budget guard:** when `mu_small = auto` produces
   a basis large enough to pressure dense `kgrid_fine` BSE memory, the driver
   warns explicitly so users can choose a compact BSE-window basis (e.g.
@@ -128,20 +136,23 @@ $P = p^2$ on the mesh `('x','y')`; a single device is its $P = 1$ case.
   `_pair_density_gram_parent_hoisted` over rectangular `isdf.core.c_q_from_psi_sm`
   (`CUDA` `mathdx` Mode-1 with `equal_windows`, `ROCm` `kdft` Mode-1 with
   `equal_windows=False, q_sel=None`, `CPU` XLA/FFTW fallback), hoisting shared
-  parent transforms out of the per-$q$ loop.
-- **2D-sharded dense linear algebra:** `build_transfer` uses
-  `distrib_la.plan("eigh", batched_route="auto")` on `S_SS(q)` and 2D SUMMA
-  `panel_matmul` (`cuda_lhs_jit`) for $T_q$, congruence $T_q A_L T_q^\dagger$,
-  and optional `observable_norm2`. No $O(\mu_L^2)$ object is ever replicated or
-  gathered onto fewer than all $P$ ranks.
-- **Native $Q_{\mathrm{ibz}}$ child storage & commit guard:** lattice-invariant
-  symmetries are filtered via `filter_lattice_invariant_group` (W29H),
-  geometric orbit closure of $\mathcal{R}^S$ is verified against the
-  authenticated WFN space group (`verify_centroid_orbit_closure`), native child
-  `QirrTables` are stamped onto child `V_qmunu`, `W0_qmunu`, and `_nohead`
-  twins, and W30-C `COMMIT_STATE=1` abort guards (Rule 9E) ensure uncommitted
-  or partial files never stamp committed before `write_lr_channels_to_h5`
-  finishes.
+  parent transforms out of the per-$q$ loop into `QHostSpill` or gated disk
+  `QDiskSpill` ($N_q^0$ host RAM when hoisted Grams exceed host headroom).
+- **2D-sharded dense linear algebra:** `build_transfer` honors `linalg`
+  (`local`, `distributed`, or `auto`, inherited from `[expert] linalg` or the
+  parent deck) across all `eigh` stages via `distrib_la.plan("eigh", ...)` on
+  `S_SS(q)` and 2D SUMMA `panel_matmul` (`cuda_lhs_jit`) for $T_q$, congruence
+  $T_q A_L T_q^\dagger$, and optional `observable_norm2`. No $O(\mu_L^2)$ object
+  is ever replicated or gathered onto fewer than all $P$ ranks.
+- **Native $Q_{\mathrm{ibz}}$ child storage, pre-commit gates & atomic commit:**
+  lattice-invariant symmetries are filtered via `filter_lattice_invariant_group`
+  (W29H), geometric orbit closure of $\mathcal{R}^S$ is verified against the
+  authenticated WFN space group (`verify_centroid_orbit_closure`), and native
+  child `QirrTables` are stamped onto child `V_qmunu`, `W0_qmunu`, and `_nohead`
+  twins. Pre-commit gates verify finiteness, Hermiticity, the $q = 0$ head-wing
+  Schur fold, and $\zeta(q = 0, G = 0)$–$g_0$ parity before atomic
+  `rank0_transaction` staging (`os.replace` + `COMMIT_STATE` verification)
+  publishes the child bundle, centroids, and staged deck.
 
 ### Pre-flight `MEMORY PLAN`
 
@@ -159,15 +170,18 @@ phases:
    SUMMA panel workspace, $A_S(q)$, live fit-window $\psi$, and (when
    `report_residual = true`) 1-$q$ $S_{LL}(q)$ + norm workspace.
 
-Because only a single $q$ slice is live at once, memory is **independent of
-$n_q$**. On a large 2D supercell such as $\mathrm{MoS}_2$ $8\times 8$
-($\mu_L = 45{,}120 \to \mu_S = 6{,}144$, $P = 16$), peak device memory is only
-**~4–8 GB/rank** (far below GW's ~35–39 GB/rank).
+Because only a single $q$ slice is live at once, device workspace scales as
+**$N_q^0$** (independent of $n_q$). On a large 2D supercell such as $\mathrm{MoS}_2$
+$8\times 8$ ($\mu_L = 45{,}120 \to \mu_S = 6{,}144$, $P = 16$), peak device
+memory is only **~4–8 GB/rank** (far below GW's ~35–39 GB/rank).
 
 ## Input
 
-`gw.downfold_cli` reads its own `[downfold]` INI file, never a GW `[cohsex]`
-deck. The [input reference](input_reference.md#downfold-the-downfold-input-file)
+`gw.downfold_cli` (`lorrax-downfold`) reads either the `[downfold]` table of a
+unified `lorrax.toml` deck (automatically inheriting `nval`/`ncond` from `[bse]`,
+`verbose` from `[system]`, `linalg` from `[expert]`, `source_restart = "."`, and
+`parent_input_file`) or a standalone `[downfold]` INI file (never a bare GW
+`[cohsex]` INI deck). The [input reference](input_reference.md#downfold-the-downfold-input-file)
 owns the complete key table and defaults; `python3 -m gw.downfold_cli --print-schema`
 prints every key and default without importing JAX. Unknown keys refuse
 (`GATE downfold_unknown_keys`).
@@ -215,15 +229,24 @@ Key highlights:
   $S_{SS}(q)$, matching GW `zeta_rcond = 1e-8`. Avoid coarser cuts like `1e-6`,
   which over-truncate narrow BSE windows and cause rank jumps across $q$ that
   degrade Wigner–Seitz `srlr` interpolation.
-- **`parent_input_file` (optional):** when omitted, auto-discovered as the
-  unique `[cohsex]` `*.in` file in the parent run directory (refuses if 0 or
-  more than 1).
+- **`parent_input_file` (optional):** when omitted, defaults to the same
+  `lorrax.toml` (when invoked on a TOML deck) or is auto-discovered as the
+  unique `[gw]`/`[cohsex]` `.toml`/`.in` deck in the parent run directory
+  (refuses if 0 or more than 1).
 - **`w0_lr_file` (optional):** path to an HDF5 sidecar holding `W0_lr`
   (produced by `gw.downfold_run.reconstruct_w0_lr_sidecar`) for legacy parents
   that lack a `W0_lr` group.
-- **`write_bse_deck` (default `true`):** stages `<output_restart>/bse.in`
-  copied from `parent_input_file` with all relative paths resolved to absolute
-  paths and `centroids_file` pointed to the child centroid table.
+- **`linalg` (default `""` = inherit `[expert] linalg` or parent deck, else `auto`):**
+  selects `local`, `distributed`, or `auto` dense eigensolve routing consistently
+  across all `eigh` stages.
+- **`verbose` (default `false`; inherits `[system] verbose` in `lorrax.toml`):**
+  enables verbose diagnostics in `downfold.out`.
+- **`write_bse_deck` (default `true`):** stages `<output_restart>/lorrax.toml`
+  when `parent_input_file` is `lorrax.toml`, or `<output_restart>/bse.in` for
+  legacy INI parents, resolving all relative paths to absolute paths, pointing
+  `centroids_file` to the child centroid table, and clamping coarse BSE band
+  counts (`number_val_bands_coarse`/`number_cond_bands_coarse`) to the retained
+  window.
 - **`memory_per_device_gb` (default `0.0` = auto):** optional per-device memory
   budget cap in GB honored by both `MEMORY PLAN` and `lxkit.memory`.
 
@@ -285,8 +308,9 @@ Key highlights:
 
 ## Output
 
-All tensor artifacts live under `<output_restart>/tmp/`, with `bse.in` and
-`downfold.out` in `<output_restart>/`:
+All tensor artifacts live under `<output_restart>/tmp/`, with `lorrax.toml`
+(for TOML parents) or `bse.in` (for INI parents) and `downfold.out` in
+`<output_restart>/`:
 
 - `tmp/isdf_tensors_<mu_S>.h5`:
   - `V_qmunu`, `W0_qmunu` (and optional `_nohead` twins) stored natively on the
@@ -315,9 +339,11 @@ All tensor artifacts live under `<output_restart>/tmp/`, with `bse.in` and
 - `tmp/zeta_q.h5` (optional): streamed 1-$q$ transported $\zeta_S(q)$ when the
   parent carries a finished `G_flat` `zeta_q.h5`, verified at $(q=0, G=0)$
   against `G0_mu_nu`.
-- `bse.in` (when `write_bse_deck = true`): ready-to-run BSE deck copied from
-  `parent_input_file` with absolute paths and `centroids_file` pointing to
-  `tmp/centroids_frac_<mu_S>_downfold.txt`.
+- `lorrax.toml` / `bse.in` (when `write_bse_deck = true`): ready-to-run BSE deck
+  staged as `<output_restart>/lorrax.toml` for TOML parents or `bse.in` for
+  legacy INI parents, with absolute paths, `centroids_file` pointing to
+  `tmp/centroids_frac_<mu_S>_downfold.txt`, and coarse BSE band counts clamped
+  to the retained window.
 - `downfold.out`: 92-column production run report.
 
 ## Limits

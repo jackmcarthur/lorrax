@@ -5,7 +5,7 @@ page: deps
 
 # Dependencies
 
-`psp.run_nscf` What run_nscf needs and what reads its output.
+`psp.run_nscf` Upstream inputs, downstream consumers, caches, and runtime behavior.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="nscf" data-page="deps"></div>
@@ -18,14 +18,11 @@ page: deps
 
 #### Reads, produced by
 
-`<prefix>.save`
-:   QE `pw.x` SCF, built with HDF5
+`<prefix>.save`, `*.upf`
+:   QE `pw.x` SCF (HDF5) and pseudopotentials
 
-`*.upf`
-:   pseudopotential library, via the QE run
-
-reference `WFN.h5`
-:   any BerkeleyGW-format writer (optional, `--ref_wfn`)
+Reference `WFN.h5`
+:   Optional (`--ref_wfn`)
 
 </div>
 
@@ -33,39 +30,28 @@ reference `WFN.h5`
 
 #### Read by
 
-`centroids`
+`centroids`, `gw`
 :   `WFN.h5`
 
-`dipole`
-:   `WFN.h5`, with the UPF files
-
-`kin-ion`
-:   `WFN.h5`, with the UPF files
-
-`gw`
-:   `WFN.h5`
+`dipole`, `kin-ion`
+:   `WFN.h5` and `*.upf`
 
 </div>
 
 </div>
 
-The downstream readers look for a QE `data-file-schema.xml` in the directory of `WFN.h5` or the two above it, and use it only if its k rows and operations match the file. `run_nscf` writes none, and the SCF `.save` matches only when the SCF ran on the same k set. Without a match:
+Downstream utilities look for a matching Quantum ESPRESSO `data-file-schema.xml` in the `WFN.h5` directory or up to two parent directories above it, binding the schema only when its $\bk$-points and symmetry operations agree with `WFN.h5`. Because `psp.run_nscf` writes no XML schema, an SCF `.save` directory matches only when the SCF ran on the same $\bk$-grid. Without a matching schema:
 
-- the time-reversal type of each operation is unknown, and the run report says so (`SYMMETRY PROVENANCE WARNING`);
-- with fully relativistic UPF files and `nspinor = 2`, building $V^{\mathrm{NL}}$ in dipole and kin-ion refuses, because the spin–orbit mode is not recorded in `WFN.h5`.
+- the time-reversal type of each symmetry operation cannot be verified, so downstream run reports log a symmetry-provenance warning;
+- on fully relativistic spin–orbit runs with `nspinor = 2`, `dipole` and `kin-ion` stop with an error because `WFN.h5` does not record QE's `lspinorb` flag (use QE `nscf` + `pw2bgw.x` in that case).
 
 ## Caches {: #caches }
 
-!!! cache "$SCRATCH/.cache/lorrax/jax_compile/&lt;namespace&gt;/np&lt;P&gt;"
-    **Reused when** the JAX persistent compile cache is enabled (the default)<br>
-    **and matching** the lowered program, compile options, jaxlib and backend; the Davidson solver is compiled once per run for the padded G sphere.<br>
-    <span class="refuse">Recompiles on a miss. `ISDF_JAX_CACHE_DIR` moves the cache; an empty value turns it off.</span>
+!!! cache "`$SCRATCH/.cache/lorrax/jax_compile/<namespace>/np<P>`"
+    **Reused when** the JAX persistent compile cache is enabled (default) and the compiled program, flags, `jaxlib`, and backend match; Davidson compiles once per run for the padded $\bG$-sphere. Set `ISDF_JAX_CACHE_DIR` to move the cache, or set it empty to disable caching.
 
 ## Runtime {: #runtime }
 
-- `runtime.bootstrap()` runs at import, before `jax`: environment defaults, `jax.distributed` initialization, and a CPU fallback when no GPU backend is usable.
-- k-points are dealt round-robin over processes; each rank sets up every k-point of a round in the same order, so the compiled programs agree across ranks.
-- Results are gathered with an all-gather whose memory grows linearly with the process count; rank 0 alone writes the HDF5 files.
-- `psp.xc` needs the patched `jax_xc` of `config/xc/README.md` on the import path; the native FFI pair is required as for every driver.
-- Launch geometry is owned by the machine pages under [Installation](../../using/installation.md).
-
+- Irreducible $\bk$-points are distributed round-robin across MPI ranks on GPUs, falling back to CPU automatically if no GPU backend is available.
+- Solved eigenpairs are gathered to rank 0 for sequential HDF5 output, so host memory during the gather scales with the number of ranks.
+- Running `psp.run_nscf` requires the patched `jax_xc` PBE kernels and LORRAX's native FFI libraries; see [Installation](../../using/installation.md).

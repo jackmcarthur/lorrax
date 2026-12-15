@@ -20,6 +20,7 @@ long-range ``G_z`` plane waves (zero full-sphere Route-G FFTs).
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 from functools import lru_cache, partial
 import glob
 import hashlib
@@ -32,6 +33,7 @@ from typing import TYPE_CHECKING
 
 from common import timing
 from common.log import get_logger, message
+from runtime.tiles import CPU_SCAN_CHUNK_BYTES, PJRT_DOUBLE_BUF_BYTES
 
 log = get_logger(__name__)
 
@@ -262,7 +264,7 @@ def _safe_delete_written(arr) -> None:
     if not isinstance(arr, jax.Array) or arr.is_deleted():
         return
     sh = getattr(arr, "sharding", None)
-    if getattr(sh, "is_fully_replicated", False) and int(arr.nbytes) <= (16 << 20):
+    if getattr(sh, "is_fully_replicated", False) and int(arr.nbytes) <= CPU_SCAN_CHUNK_BYTES:
         return
     arr.delete()
 
@@ -305,53 +307,31 @@ def resolve_restart_file(path: str, *, mesh=None, local_only: bool = False) -> s
     ))
 
 
-def _read_recorded_isdf_header_rank0(path: str, *, mesh=None):
+def _read_recorded_isdf_header_rank0(path: str, *, mesh=None, mesh_xy=None):
     """Read ``isdf_header`` on rank 0 only and broadcast to all ranks (no P-rank MDS storm)."""
     _load_deps()
     from file_io.isdf_header import IsdfHeader
     from file_io.restart_bundle import read_recorded_isdf_header
 
+    eff_mesh = mesh if mesh is not None else mesh_xy
+
     def _read():
         hdr = read_recorded_isdf_header(path)
-        return {
-            "density": str(hdr.density),
-            "vertex_mu_L": int(hdr.vertex_mu_L),
-            "r_mu_fft_idx": np.asarray(hdr.r_mu_fft_idx, dtype=np.int32),
-            "r_mu_crystal": np.asarray(hdr.r_mu_crystal, dtype=np.float64),
-            "zeta_is_done": bool(hdr.zeta_is_done),
-            "zeta_layout": str(hdr.zeta_layout),
-            "gvec_components": (
-                None if hdr.gvec_components is None
-                else np.asarray(hdr.gvec_components, dtype=np.int32)
-            ),
-            "ngk_per_q": (
-                None if hdr.ngk_per_q is None
-                else np.asarray(hdr.ngk_per_q, dtype=np.int32)
-            ),
-            "zeta_cutoff_ry": (
-                None if hdr.zeta_cutoff_ry is None else float(hdr.zeta_cutoff_ry)
-            ),
-            "fit_provenance": (
-                None if hdr.fit_provenance is None else str(hdr.fit_provenance)
-            ),
-            "centroid_lattice": (
-                None if hdr.centroid_lattice is None
-                else tuple(int(v) for v in hdr.centroid_lattice)
-            ),
-        }
+        return {f.name: getattr(hdr, f.name) for f in dataclasses.fields(IsdfHeader)}
 
     payload = rank0_read_payload(
-        str(path), stage="downfold.read_recorded_isdf_header", read=_read, mesh=mesh,
+        str(path), stage="downfold.read_recorded_isdf_header", read=_read, mesh=eff_mesh,
     )
     return IsdfHeader(**payload)
 
 
-def _load_centroid_basis_rank0(centroids_file: str, fft_grid, *, sym, mesh=None):
+def _load_centroid_basis_rank0(centroids_file: str, fft_grid, *, sym, mesh=None, mesh_xy=None):
     """Rank-0 centroid text read + broadcast + local orbit-closure check (no P-rank MDS storm)."""
     _load_deps()
     from file_io.centroids import LoadedCentroids, read_centroid_table, rows_to_frac
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
+    eff_mesh = mesh if mesh is not None else mesh_xy
     box = tuple(int(v) for v in fft_grid)
 
     def _read():
@@ -365,7 +345,7 @@ def _load_centroid_basis_rank0(centroids_file: str, fft_grid, *, sym, mesh=None)
         )
 
     abs_path, centroids_frac, centroid_indices, lattice, source_n_rmu = rank0_read_payload(
-        str(centroids_file), stage="downfold.load_centroid_basis", read=_read, mesh=mesh,
+        str(centroids_file), stage="downfold.load_centroid_basis", read=_read, mesh=eff_mesh,
     )
     sym_matrices = np.asarray(sym.sym_matrices)
     n_sym = int(sym_matrices.shape[0])
@@ -507,6 +487,56 @@ def _md5(path: str) -> str:
 # On-device cached helpers (zero jit-in-loop, zero ordered_psum)
 # ---------------------------------------------------------------------------
 
+def _unlink_staging_rank0(*paths: str) -> None:
+    """Best-effort rank-0 unlink of private staging files (no collective, no os.path.exists)."""
+    if process_rank() != 0:
+        return
+    for p in paths:
+        if p:
+            _unlink_if_present(p)
+
+
+def _consume_consolidated_orbits(geom: dict, mu_L: int, print_fn):
+    """Consume ``QirrTables`` embedded in consolidated ``read_downfold_geometry``."""
+    status = geom.get("interaction_orbits_status")
+    if status == "full":
+        print_fn(
+            "  [downfold/star] the parent stores V_qmunu on the FULL BZ, "
+            "so it carries no centroid source map and this run's "
+            "selection is POINT-GRANULAR: orbit closure is UNMEASURED, "
+            "which is an absence and not a pass, and the child cannot be "
+            "wedge-stored (there is no wedge in its lineage).  Set the "
+            "PARENT run's restart_q_storage = auto to get both."
+        )
+        return None
+    if status == "error":
+        print_fn(
+            f"  [downfold/star] the parent's q_irr tables could not be read "
+            f"({geom.get('interaction_orbits_error')}).  Falling back to a "
+            "POINT-GRANULAR selection with closure UNMEASURED — an absence, not a pass."
+        )
+        return None
+    tables = geom.get("interaction_orbits")
+    if tables is None:
+        return None
+    perm = np.asarray(tables.sym_perm)
+    if int(perm.shape[1]) < int(mu_L):
+        raise ValueError(
+            f"downfold: the parent's stored sym_perm describes {int(perm.shape[1])} centroids "
+            f"but the bundle declares mu_L={mu_L}.  The table and the tensor are not about the same "
+            "centroid set, and selecting orbits against the wrong table would produce a child whose "
+            "'orbits' are arbitrary index classes."
+        )
+    print_fn(
+        f"  [downfold/star] parent centroid source map read from its own "
+        f"q_irr tables: {int(perm.shape[0])} op rows "
+        f"({int(tables.n_sym_spatial)} spatial + TRS) over "
+        f"{int(perm.shape[1])} centroids, {int(np.asarray(tables.q_irr_frac).shape[0])} "
+        f"of {int(np.asarray(tables.irr_idx_q).shape[0])} q on the wedge."
+    )
+    return tables
+
+
 @lru_cache(maxsize=16)
 def _slice_band_window_nmu_program(mesh_xy, n_live: int, nb_pad: int):
     """Slice ``(nk_p, nb_all_pad, ns, mu_pad)`` at dynamic ``start`` along band axis 1 and zero-pad to ``nb_pad``."""
@@ -525,43 +555,63 @@ def _slice_band_window_nmu_program(mesh_xy, n_live: int, nb_pad: int):
 
 
 @lru_cache(maxsize=16)
-def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
+def _downfold_zeta_kernels(mesh_xy, mu_L_file: int, scatter_xy: bool = False):
     """Cached on-device sharded ``z_S[q] = conj(T[q]) @ z_L[q]`` and g0 slice kernels.
 
-    Uses ``lxkit.ordered_psum`` (native hardware ``all-reduce``, 0 extra slab memory).
+    Uses ``lxkit.ordered_psum_scatter`` when ``scatter_xy=True`` so ``z_S[q]``
+    lands rank-disjoint on ``P(None, ('x', 'y'), None)`` (hitting ``SlabIO``
+    ``async_contig=True`` natively), and ``lxkit.ordered_psum`` onto
+    ``P(None, 'x', None)`` otherwise.
     """
     _load_deps()
     from jax import lax, shard_map
-    from lxkit import ordered_psum
+    from lxkit import ordered_psum, ordered_psum_scatter
 
     n_mu_l = int(mu_L_file)
+    py = int(mesh_xy.shape["y"])
+    use_scatter = bool(scatter_xy) and py > 1
 
-    def _contract_local(T_all, q_idx, z_L_q):
-        # T_all: (n_q_or_1, mu_S_x, mu_L_y), z_L_q: (1, mu_L_y, ngkmax)
-        T_q = lax.dynamic_slice_in_dim(T_all, q_idx, 1, axis=0)[0]
-        col_idx = lax.axis_index("y") * int(T_q.shape[1]) + jnp.arange(int(T_q.shape[1]))
-        T_q = jnp.where(col_idx[None, :] < n_mu_l, T_q, 0)
-        part = jnp.conj(T_q) @ z_L_q[0]
-        return ordered_psum(part, "y")[None]
+    if use_scatter:
+        def _contract_local(T_all, q_idx, z_L_q):
+            T_q = lax.dynamic_slice_in_dim(T_all, q_idx, 1, axis=0)[0]
+            col_idx = lax.axis_index("y") * int(T_q.shape[1]) + jnp.arange(int(T_q.shape[1]))
+            T_q = jnp.where(col_idx[None, :] < n_mu_l, T_q, 0)
+            part = jnp.conj(T_q) @ z_L_q[0]
+            return ordered_psum_scatter(part, "y", scatter_dimension=0, tiled=True)[None]
+
+        out_spec = P(None, ("x", "y"), None)
+        g0_spec = P(("x", "y"))
+    else:
+        def _contract_local(T_all, q_idx, z_L_q):
+            # T_all: (n_q_or_1, mu_S_x, mu_L_y), z_L_q: (1, mu_L_y, ngkmax)
+            T_q = lax.dynamic_slice_in_dim(T_all, q_idx, 1, axis=0)[0]
+            col_idx = lax.axis_index("y") * int(T_q.shape[1]) + jnp.arange(int(T_q.shape[1]))
+            T_q = jnp.where(col_idx[None, :] < n_mu_l, T_q, 0)
+            part = jnp.conj(T_q) @ z_L_q[0]
+            return ordered_psum(part, "y")[None]
+
+        out_spec = P(None, "x", None)
+        g0_spec = P("x")
 
     contract = jax.jit(
         shard_map(
             _contract_local, mesh=mesh_xy,
             in_specs=(P(None, "x", "y"), P(), P(None, "y", None)),
-            out_specs=P(None, "x", None), check_vma=False,
-        )
+            out_specs=out_spec, check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh_xy, out_spec),
     )
 
     def _g0_col(z_S_q):
         return z_S_q[0, :, 0]
 
-    g0_slice = jax.jit(_g0_col, out_shardings=NamedSharding(mesh_xy, P("x")))
+    g0_slice = jax.jit(_g0_col, out_shardings=NamedSharding(mesh_xy, g0_spec))
     return contract, g0_slice
 
 
-_ZETA_G_CHUNK_BYTES = 256 * 1024 * 1024
+_ZETA_G_CHUNK_BYTES = PJRT_DOUBLE_BUF_BYTES
 _ZETA_G_CHUNK_MAX_BYTES = 1024 * 1024 * 1024
-_PSI_WRITE_STRIP_BYTES = 256 * 1024 * 1024
+_PSI_WRITE_STRIP_BYTES = PJRT_DOUBLE_BUF_BYTES
 _HEAD_WING_FOLD_TOL = 1e-6
 _FACE_HERM_REL_TOL = 1e-6
 
@@ -582,8 +632,6 @@ def _effective_zeta_g_chunk_bytes(
 
 def _overlap_psi_band_chunk(nb_win_pad: int, mesh_xy) -> int:
     """Band-chunk width for Stage 3 overlap ``psi^S`` sampling using ``band_divisor = lcm(px, py)``."""
-    import math
-
     band_div = max(1, int(math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))))
     cap = max(band_div, -(-256 // band_div) * band_div)
     return min(cap, max(band_div, int(nb_win_pad)))
@@ -854,12 +902,18 @@ def _stream_transport_zeta_1q(
                 if isinstance(z_L_chunk, jax.Array) and not z_L_chunk.is_deleted():
                     z_L_chunk.delete()
                 z_L_chunk = None
-                fin_next = fin_accum_fn(z_S_chunk, fin_acc)
+                _z_spec = getattr(getattr(z_S_chunk, "sharding", None), "spec", None)
+                if _z_spec == P(None, ("x", "y"), None):
+                    fin_next = _all_finite_accum_program(mesh_xy, P(None, ("x", "y"), None))(
+                        z_S_chunk, fin_acc,
+                    )
+                else:
+                    fin_next = fin_accum_fn(z_S_chunk, fin_acc)
                 fin_acc.delete()
                 fin_acc = fin_next
                 if capture_g0 and g0 == 0:
                     g0_dev = slice_g0(z_S_chunk)
-                if to_xy_fn is not None:
+                if _z_spec != P(None, ("x", "y"), None) and to_xy_fn is not None:
                     z_S_write = to_xy_fn(z_S_chunk)
                     z_S_chunk.delete()
                     z_S_chunk = None
@@ -918,6 +972,7 @@ def _pair_density_gram_parent_hoisted(
     q_rows,
     band_offset: int = 0,
     return_q_host_spill: bool = True,
+    psi_left_nmu=None,
     use_disk_spill: bool = False,
     disk_spill_dir: str | None = None,
 ):
@@ -927,8 +982,23 @@ def _pair_density_gram_parent_hoisted(
     from isdf.core import c_q_from_psi_sm
 
     grid = tuple(int(v) for v in kgrid)
-    left_is_nmu = (psi_left_mun is None) or is_psi_nmu_sharding(psi_left_mun)
-    nb_pad = int(psi_right_nmu.shape[1]) if left_is_nmu else int(psi_left_mun.shape[3])
+    use_left_nmu = (
+        psi_left_mun is None
+        or psi_left_nmu is not None
+        or is_psi_nmu_sharding(psi_left_mun)
+    )
+    if use_left_nmu:
+        left_nmu = (
+            psi_left_nmu if psi_left_nmu is not None
+            else (psi_right_nmu if psi_left_mun is None else psi_left_mun)
+        )
+        nb_pad = int(left_nmu.shape[1])
+        c_left_mun = None
+        c_left_nmu = left_nmu
+    else:
+        nb_pad = int(psi_left_mun.shape[3])
+        c_left_mun = psi_left_mun
+        c_left_nmu = None
     off = int(band_offset)
     (bl0, bl1), (br0, br1) = window.left, window.right
     w_right = np.zeros((nb_pad,), dtype=np.float64)
@@ -942,7 +1012,8 @@ def _pair_density_gram_parent_hoisted(
     w_right[r0:r1] = 1.0
     w_left[l0:l1] = 1.0
     return c_q_from_psi_sm(
-        psi_left_mun,
+        c_left_mun,
+        psi_nmu_parent=c_left_nmu,
         psi_right_nmu_parent=psi_right_nmu,
         weight_l=w_right,
         weight_r=w_left,
@@ -970,10 +1041,6 @@ def _lr_dress_1q_kernels(mesh_xy):
     py = int(mesh_xy.shape["y"])
 
     def _fchi_local(f_y, mat_xy, pref):
-        # f_y: (1, n_L, mu/py), mat_xy: (1, mu/px, mu/py)
-        # Compute f_y @ mat_xy^T? Wait: (F @ M)[q, a, nu] = sum_mu F[q, a, mu] M[q, mu, nu].
-        # With f_x at P(None, None, 'x') and mat_xy at P(None, 'x', 'y'):
-        # part[q, a, nu_y] = sum_{mu_x} f_x[q, a, mu_x] * mat_xy[q, mu_x, nu_y] -> psum('x') -> P(None, None, 'y')!
         part = jnp.einsum("qam,qmn->qan", f_y, mat_xy)
         return pref * ordered_psum(part, "x")
 
@@ -987,7 +1054,6 @@ def _lr_dress_1q_kernels(mesh_xy):
     )
 
     def _chifh_local(mat_xy, f_y, pref):
-        # (M @ F^H)[q, mu_x, a] = sum_{nu_y} mat_xy[q, mu_x, nu_y] * conj(f_y[q, a, nu_y]) -> psum('y') -> P(None, 'x', None)
         part = jnp.einsum("qmn,qan->qma", mat_xy, jnp.conj(f_y))
         return pref * ordered_psum(part, "y")
 
@@ -1017,7 +1083,6 @@ def _lr_dress_1q_kernels(mesh_xy):
     )
 
     def _solve_local(f_x, chifh_x, fchiw_x, v_rep):
-        # f_x, fchiw_x: (1, n_L, mu/px) at P(None, None, 'x'); chifh_x: (1, mu/px, n_L) at P(None, 'x', None)
         G_x = f_x + fchiw_x
         Q = ordered_psum(jnp.einsum("qam,qmb->qab", G_x, chifh_x), "x")
         A = jnp.eye(Q.shape[-1], dtype=Q.dtype)[None] + Q * v_rep[:, None, :]
@@ -1093,6 +1158,8 @@ def dress_w0_lr_q_slice(F_q, chi0_q, W0_q, v_q, pref: float, mesh_xy):
                        jnp.asarray(FchiW), jnp.asarray(np.asarray(v_q, dtype=np.float64).reshape(1, -1)))
     sh_out = NamedSharding(mesh_xy, P(None, None, ("x", "y") if mu_pad % (px * py) == 0 else None))
     return device_put_process_local(np.asarray(Ft_h, dtype=np.complex128), sh_out), np.asarray(P_h, dtype=np.complex128)
+
+
 
 
 #: Threshold above which ``mu_small = auto`` warns about downstream fine-grid BSE W_R HBM.
@@ -1322,7 +1389,9 @@ def _cached_wfn_window(
         getattr(g_sharding, "_addressable_device_assignment", None)
         or [d for d in mesh_xy.devices.flat if d.process_index == jax.process_index()]
     )
-    cache_bytes = len(local_devs) * nk_raw * nb_cache * ns * ngk_loc * 16
+    n_loc = max(1, len(local_devs))
+    cache_bytes = n_loc * nk_raw * nb_cache * ns * ngk_loc * 16
+    # host_bytes_per_process is already process-agreed via all_gather_processes.
     host_cap = int(host_bytes_per_process(float(max_host_fraction)))
     if cache_bytes > host_cap:
         log.info(
@@ -1345,17 +1414,17 @@ def _cached_wfn_window(
     }
     from common.collectives import PINNED_BURST_FLUSH_BYTES
 
-    ngk_proc = len(local_devs) * ngk_loc
-    d2h_cap = max(1, min(int(PINNED_BURST_FLUSH_BYTES), 256 << 20))
+    ngk_proc = n_loc * ngk_loc
+    strip_cap = max(1, min(int(PINNED_BURST_FLUSH_BYTES), int(max_h2d_strip_bytes), 256 << 20))
     bytes_per_band = max(1, nk_raw * ns * ngk_proc * 16)
-    max_bands = max(p_size, d2h_cap // bytes_per_band)
+    max_bands = max(p_size, strip_cap // bytes_per_band)
     chunk_b = min(nb_cache, max(p_size, (max_bands // p_size) * p_size))
     # Match _serve_ibz: chunk over k whenever the populate per-process transfer
-    # would exceed d2h_cap on nk_raw * chunk_b * ns * ngk_proc * 16.
-    if nk_raw > 1 and (nk_raw * chunk_b * ns * ngk_proc * 16) > d2h_cap:
+    # would exceed strip_cap on nk_raw * chunk_b * ns * ngk_proc * 16.
+    if nk_raw > 1 and (nk_raw * chunk_b * ns * ngk_proc * 16) > strip_cap:
         chunk_b = min(nb_cache, p_size)
         bytes_per_k_chunk = max(1, chunk_b * ns * ngk_proc * 16)
-        k_step = max(1, d2h_cap // bytes_per_k_chunk)
+        k_step = max(1, strip_cap // bytes_per_k_chunk)
     else:
         k_step = nk_raw
 
@@ -1408,22 +1477,20 @@ def _cached_wfn_window(
             ibz_rows: np.ndarray, b_lo: int, b_hi: int, *, pad_to: int | None = None
         ) -> jax.Array:
             nb_logical = b_hi - b_lo
-            raw_target = (
-                max(nb_logical, int(pad_to)) if pad_to is not None else nb_logical
-            )
+            raw_target = max(nb_logical, int(pad_to)) if pad_to is not None else nb_logical
             nb_padded = int(
                 padded_axis(raw_target, p_size, name="downfold.wfn_cache_b").carrier
             )
             nk_req = int(ibz_rows.size)
-            strip_limit = max(1, int(max_h2d_strip_bytes))
-            # Respect the <= 512 MiB PJRT pinned-pool H2D strip invariant per device shard.
+            strip_limit = strip_cap
+            # Respect <= 256 MiB/device (== per-rank on 1-GPU/rank) PJRT pinned-pool H2D strip invariant.
             bytes_per_k_pband = max(1, p_size * ns * ngk_loc * 16)
             if nk_req > 1 and nk_req * bytes_per_k_pband > strip_limit:
-                k_step = max(1, strip_limit // bytes_per_k_pband)
+                k_step_s = max(1, strip_limit // bytes_per_k_pband)
                 out = _zeros_band_sharded(mesh_xy, nk_req, nb_padded, ns, ngkmax)()
                 try:
-                    for k0 in range(0, nk_req, k_step):
-                        k_part = _serve_ibz(ibz_rows[k0:k0 + k_step], b_lo, b_hi, pad_to=pad_to)
+                    for k0 in range(0, nk_req, k_step_s):
+                        k_part = _serve_ibz(ibz_rows[k0:k0 + k_step_s], b_lo, b_hi, pad_to=pad_to)
                         try:
                             out = scatter_k(
                                 out, k_part, device_put_process_local(np.int32(k0), rep_sh_c)
@@ -1737,17 +1804,23 @@ def _generate_small_centroids_for_window(
         indices = np.asarray(keep_idx, dtype=np.int32)
     else:
         indices = np.asarray(indices, dtype=np.int32)
-    # Broadcast final indices_S from rank 0 so all ranks hold bit-identical rows.
-    indices = np.asarray(
-        rank0_read_payload(
-            "downfold.small_centroids_final",
-            stage="downfold.broadcast_indices_S",
-            read=lambda: np.asarray(indices, dtype=np.int32),
-            mesh=mesh_xy,
-        ),
-        dtype=np.int32,
+    # Cross-rank consensus: broadcast rank 0's (indices, lattice) so all ranks
+    # hold bit-identical small centroids even if floating-point tie-breaks diverged.
+    hdr_local = np.array([int(indices.shape[0]), *fft_grid], dtype=np.int64)
+    hdr_bcast = np.asarray(
+        broadcast_from_process(hdr_local, src_rank=0, mesh=mesh_xy), dtype=np.int64
     )
-    return indices, fft_grid
+    n_pts_bcast = int(hdr_bcast[0])
+    lattice_bcast = (int(hdr_bcast[1]), int(hdr_bcast[2]), int(hdr_bcast[3]))
+    idx_buf = (
+        np.ascontiguousarray(indices, dtype=np.int32)
+        if (process_rank() == 0 and indices.shape == (n_pts_bcast, 3))
+        else np.zeros((n_pts_bcast, 3), dtype=np.int32)
+    )
+    indices = np.asarray(
+        broadcast_from_process(idx_buf, src_rank=0, mesh=mesh_xy), dtype=np.int32
+    )
+    return indices, lattice_bcast
 
 
 # ---------------------------------------------------------------------------
@@ -1773,7 +1846,6 @@ _DECK_PATH_KEYS = frozenset({
     "sc_initial_qp_rotations_file",
     "head_dense_file",
     "bgw_vcoul_file",
-    "mpa_fit_reuse_file",
     "cd_chi0_rules_file",
     "eqp0_file",
     "eqp1_file",
@@ -1794,15 +1866,20 @@ def stage_bse_deck(
     window: BandWindow | None = None,
     n_occ: int | None = None,
 ) -> str:
-    """Stage ``<output_restart>/bse.in`` copied from ``parent_input_file``.
+    """Stage ``<output_restart>/lorrax.toml`` (for TOML parents) or ``bse.in`` (for INI parents).
 
     Resolves every relative path key against ``os.path.dirname(parent_input_file)``
     to an absolute path and points ``centroids_file`` at ``child_centroids_file``.
     """
     _load_deps()
-    out_deck = os.path.join(os.path.abspath(output_restart), "bse.in")
+    from common.deck_toml import is_toml_deck, stage_downfold_bse_toml
     parent_abs = os.path.abspath(parent_input_file)
     parent_dir = os.path.dirname(parent_abs)
+    parent_is_toml = is_toml_deck(parent_abs)
+    out_deck = os.path.join(
+        os.path.abspath(output_restart),
+        "lorrax.toml" if parent_is_toml else "bse.in",
+    )
 
     # Resolve implicit parent defaults symmetrically on ALL ranks BEFORE the
     # rank-0 transaction so agreed_path_exists never runs asymmetrically on rank 0.
@@ -1813,6 +1890,30 @@ def stage_bse_deck(
     }
 
     def _stage_deck_rank0() -> None:
+        if parent_is_toml:
+            deck_text = stage_downfold_bse_toml(
+                parent_abs,
+                child_centroids_file,
+                default_parent_present=default_parent_present,
+                window=window,
+                n_occ=n_occ,
+            )
+            os.makedirs(os.path.dirname(out_deck), exist_ok=True)
+            deck_staging = _reserve_staging_path(out_deck)
+            try:
+                with open(deck_staging, "w", encoding="utf-8") as fh:
+                    fh.write(deck_text)
+                os.replace(deck_staging, out_deck)
+                deck_staging = ""
+            finally:
+                if deck_staging:
+                    try:
+                        os.unlink(deck_staging)
+                    except OSError:
+                        pass
+            log.info(f"  [downfold] staged ready-to-run BSE deck: {out_deck}")
+            return
+
         from gw.gw_config import _locate_input_blocks, _read_input_section
         with open(parent_abs, "r", encoding="utf-8") as fh:
             lines = fh.readlines()
@@ -1849,7 +1950,8 @@ def stage_bse_deck(
 
         # If the downfold window is VBM-centered symmetric, set the BSE band counts
         # to match the downfolded window (overriding wider parent BSE defaults and
-        # clamping coarse band counts when present so BSE never escapes the window).
+        # clamping any explicit coarse counts so staged bse.in never trips
+        # GATE bse_window_outside_zeta_fit).
         if window is not None and n_occ is not None and window.symmetric:
             nv = int(n_occ) - int(window.left[0])
             nc = int(window.left[1]) - int(n_occ)
@@ -1915,19 +2017,27 @@ def _unpack_1q_gram(gram_packed, left_basis, right_basis):
 # Main 1-q Q_ibz Streaming Downfold Pipeline
 # ---------------------------------------------------------------------------
 
-def _resolve_parent_centroid_path(cfg, src, mu_L, geom, out_tmp_dir, parent_gw_cfg, print_fn, *, mesh=None):
-    """Locate parent centroid coordinate table (explicit, deck, zeta header, or sibling)."""
+def _resolve_parent_centroid_path(
+    cfg, src, mu_L, geom, out_tmp_dir, parent_gw_cfg, print_fn, *, mesh=None, mesh_xy=None,
+):
+    """Locate parent centroid coordinate table via rank-0 lookup (no P-rank MDS storm)."""
+    _load_deps()
     from file_io.commit_state import agreed_path_exists
 
-    if getattr(cfg, "parent_centroids_file", ""):
-        return os.path.abspath(cfg.parent_centroids_file)
+    eff_mesh = mesh if mesh is not None else mesh_xy
+    explicit = str(getattr(cfg, "parent_centroids_file", "") or "").strip()
+    if explicit:
+        return os.path.abspath(explicit)
     deck_cent = getattr(getattr(parent_gw_cfg, "paths", None), "centroids_file", "") or ""
     if deck_cent:
         p_dir = os.path.dirname(os.path.abspath(cfg.parent_input_file))
         cand = deck_cent if os.path.isabs(deck_cent) else os.path.normpath(os.path.join(p_dir, deck_cent))
-        if agreed_path_exists(cand, is_file=True, mesh=mesh):
-            return os.path.abspath(cand)
-    found, _ = resolve_parent_centroids(cfg, src, mu_L, geom, out_tmp_dir, print_fn=print_fn, mesh=mesh)
+        cand_abs = os.path.abspath(cand)
+        if agreed_path_exists(cand_abs, is_file=True, mesh=eff_mesh):
+            return cand_abs
+    found, _ = resolve_parent_centroids(
+        cfg, src, mu_L, geom, out_tmp_dir, print_fn=print_fn, mesh=eff_mesh,
+    )
     if found:
         return os.path.abspath(found)
     raise ValueError(
@@ -1938,38 +2048,10 @@ def _resolve_parent_centroid_path(cfg, src, mu_L, geom, out_tmp_dir, parent_gw_c
     )
 
 
-def _resolve_downfold_linalg_runtime(
-    explicit_linalg: str | None, cfg, parent_gw_cfg
-) -> str:
-    """Resolve effective downfold ``linalg`` without importing standalone CLI modules."""
-    valid = ("auto", "local", "distributed")
-    exp_val = str(explicit_linalg or "").strip().lower()
-    cfg_val = str(getattr(cfg, "linalg", "") or "").strip().lower()
-    if exp_val in ("local", "distributed"):
-        return exp_val
-    if cfg_val in valid:
-        return cfg_val
-    if exp_val in valid:
-        return exp_val
-    backend = getattr(parent_gw_cfg, "backend", None)
-    b_linalg = str(getattr(backend, "linalg", "") or "").strip().lower()
-    b_prov = str(getattr(backend, "linalg_provenance", "") or "").strip().lower()
-    if b_linalg in valid and (b_linalg == "distributed" or b_prov == "deck"):
-        return b_linalg
-    for raw in (
-        getattr(getattr(parent_gw_cfg, "cohsex", None), "linalg", None),
-        getattr(parent_gw_cfg, "linalg", None),
-    ):
-        val = str(raw or "").strip().lower()
-        if val in valid:
-            return val
-    return "auto"
-
-
 def run_downfold(
-    cfg, mesh_xy, *, print_fn=print, stages=None, linalg: str | None = None
+    cfg, mesh_xy, *, print_fn=print, stages=None
 ) -> DownfoldResult:
-    """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'overlap'`` and ``mode = 'cur'``."""
+    """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'auto'``, ``'overlap'``, and ``'cur'``."""
     _load_deps()
     from common.centroid_basis import PackedCentroidBasis
     from common.preprocessing_output import stage_row
@@ -2020,37 +2102,23 @@ def run_downfold(
         device_budget_bytes()
 
     src = resolve_restart_file(cfg.source_restart, mesh=mesh_xy)
-    mode = str(getattr(cfg, "mode", "overlap")).strip().lower()
-    log.info(f"  [downfold] parent bundle: {src}  (mode={mode})")
+    req_mode = str(getattr(cfg, "mode", "auto")).strip().lower()
+    log.info(f"  [downfold] parent bundle: {src}  (mode={req_mode})")
 
     out_dir = os.path.abspath(cfg.output_restart)
     tmp_dir = os.path.join(out_dir, "tmp")
     rank0_transaction(
-        tmp_dir,
-        stage="downfold.mkdir",
-        write=lambda: os.makedirs(tmp_dir, exist_ok=True),
+        tmp_dir, stage="downfold.mkdir", write=lambda: os.makedirs(tmp_dir, exist_ok=True),
     )
 
-    # ---- Stage 1: rank-0 metadata & symmetry authentication --------------
+    # ---- Stage 1: consolidated rank-0 metadata & symmetry authentication -
+    explicit_lr_file = str(getattr(cfg, "w0_lr_file", "") or "").strip()
     stg.begin(1, "Parent metadata & symmetry", name="downfold.stage_meta")
     with timing.section("downfold.load_meta", announce=True, label="parent bundle metadata"):
-        geom = read_downfold_geometry(src, mesh=mesh_xy)
-
-        def _read_parent_psi_pop_range():
-            prov = read_downfold_provenance(src)
-            if not prov or prov.get("psi_populated_band_range") is None:
-                return None
-            arr = np.asarray(prov["psi_populated_band_range"], dtype=np.int64).reshape(-1)
-            if arr.size < 2:
-                return None
-            return (int(arr[0]), int(arr[1]))
-
-        parent_pop_range = rank0_read_payload(
-            src,
-            stage="downfold.parent_psi_populated_band_range",
-            read=_read_parent_psi_pop_range,
-            mesh=mesh_xy,
+        geom = read_downfold_geometry(
+            src, mesh=mesh_xy, include_orbits=True, include_lr_meta=(not explicit_lr_file),
         )
+        parent_pop_range = geom.get("psi_populated_band_range")
         mu_L = int(geom["n_rmu_logical"])
         mu_L_pad = int(padded_mu_extent(mu_L, mesh_xy))
         kgrid = tuple(int(v) for v in geom["kgrid"])
@@ -2059,7 +2127,7 @@ def run_downfold(
         nk_parent = int(geom["nk_parent"])
         ns = int(geom["nspinor"])
         parent_k_rows = np.asarray(geom["parent_k_rows"], dtype=np.int64)
-        parent_tables = read_interaction_orbits(src, mu_L, print_fn, mesh=mesh_xy)
+        parent_tables = _consume_consolidated_orbits(geom, mu_L, print_fn)
         is_parent_ibz = (parent_tables is not None and geom.get("v_q_storage") == "ibz")
         if is_parent_ibz:
             q_slots_full = _wedge_q_slots(parent_tables)
@@ -2070,30 +2138,51 @@ def run_downfold(
         parent_input = getattr(cfg, "parent_input_file", "")
         if not parent_input:
             from gw.downfold_config import discover_parent_input_file
-            parent_input = str(rank0_read_payload(
-                src,
-                stage="downfold.discover_parent_input",
-                read=lambda: discover_parent_input_file(src),
-                mesh=mesh_xy,
-            ))
+            parent_input = discover_parent_input_file(src)
         parent_gw_cfg = LorraxConfig.from_input_file(parent_input)
-        df_linalg = _resolve_downfold_linalg_runtime(linalg, cfg, parent_gw_cfg)
-        _bt_linalg_kw = {"linalg": df_linalg}
-        _hw_linalg_kw = {"linalg": df_linalg}
-        _sel_linalg_kw = {"linalg": df_linalg}
 
-    # Refuse mode="overlap" on QP-rotated parent bundles (WFN.h5 carries DFT orbitals, not QP-rotated)
+    # Resolve mode="auto" from parent QP-rotation provenance, and keep explicit
+    # mode="overlap" refusing on QP-rotated parents (WFN.h5 carries DFT orbitals).
     qp_src = geom.get("qp_state_source")
-    if mode == "overlap" and isinstance(qp_src, dict) and qp_src.get("qp_wfn_stamp") is not None:
+    is_qp_rotated = isinstance(qp_src, dict) and qp_src.get("qp_wfn_stamp") is not None
+    if req_mode == "auto":
+        mode = "cur" if is_qp_rotated else "overlap"
+        log.info(
+            f"  [downfold] mode=auto -> {mode} "
+            f"({'QP-rotated parent bundle' if is_qp_rotated else 'DFT-orbital parent bundle'})"
+        )
+    else:
+        mode = req_mode
+    if mode == "overlap" and is_qp_rotated:
         raise ValueError(
             "GATE downfold_overlap_qp_wfn: got: mode='overlap' on a QP-rotated parent bundle; "
-            "want: mode='cur' (or DFT-orbital parent for mode='overlap'); "
+            "want: mode='cur' (or mode='auto', or DFT-orbital parent for mode='overlap'); "
             "why: overlap mode resamples psi_S from WFN.h5 (DFT orbitals), which disagrees with "
-            "QP-rotated parent psi_L; fix: set mode = cur in [downfold]."
+            "QP-rotated parent psi_L; fix: set mode = cur or mode = auto in [downfold]."
         )
+    if mode == "cur":
+        raw_mu_s = cfg.mu_small
+        if isinstance(raw_mu_s, str) and _MULT_RE.match(raw_mu_s):
+            raise ValueError(
+                f"GATE downfold_mu_small_multiplier_mode: got: mu_small={raw_mu_s!r} with "
+                f"resolved mode='cur' (requested mode={req_mode!r}); "
+                "want: integer or 'auto' for mode = cur (multipliers like '16x' apply to mode = overlap); "
+                "why: band-multiplier sizing scales fresh BSE-window centroid generation; "
+                "fix: pass an explicit integer mu_small or mu_small = auto."
+            )
+        if str(raw_mu_s).strip().lower() == "from_file":
+            raise ValueError(
+                "GATE downfold_cur_centroids_file_small: got: centroids_file_small set with "
+                f"mu_small unset under resolved mode='cur' (requested mode={req_mode!r}); "
+                "want: integer or 'auto' mu_small without centroids_file_small; "
+                "why: CUR selects a subset of parent centroids rather than projecting onto an external table; "
+                "fix: omit centroids_file_small and set mu_small = <int> or mu_small = auto."
+            )
 
     wfn = WfnLoader(parent_gw_cfg.paths.wfn_file, mesh=mesh_xy)
     zl_src = None
+    staging_zeta = ""
+    staging_out = ""
     try:
         fft_grid = tuple(int(v) for v in wfn.fft_grid)
         # P0-11: Authenticate parent WFN fingerprint & Coulomb policy against parent_gw_cfg + wfn.
@@ -2232,13 +2321,12 @@ def run_downfold(
         # ---- Stage 2: Read ONLY the BSE fit-window slice of parent psi ---
         stg.begin(2, "Fit-window wavefunctions", name="downfold.stage_psi_win")
         single_face_ok = _can_use_single_face(mesh_xy, ns)
-        _psi_band_div = int(np.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])))
         with timing.section("downfold.load_psi_win", announce=True, label="parent fit-window psi slice"):
             psi_L_nmu_win_canon = read_raw_parent_psi_slice(
                 src, mesh_xy,
                 band_range=(b_lo - b0_parent, b_hi - b0_parent),
                 mu_pad=mu_L_pad,
-                band_divisor=_psi_band_div,
+                band_divisor=int(mesh_divisor(mesh_xy)),
             )
             nb_win_pad = int(psi_L_nmu_win_canon.shape[1])
             psi_L_nmu_win = basis_L.pack_axis(psi_L_nmu_win_canon, 3)
@@ -2264,7 +2352,7 @@ def run_downfold(
             )
             with _wfn_cache_ctx as _wfn_cached:
                 wfn_cache_active = bool(_wfn_cached)
-                wfn_cache_nb = max(0, _cache_hi - int(b_lo)) if wfn_cache_active else 0
+                wfn_cache_nb = max(0, int(b_hi) - int(b_lo)) if wfn_cache_active else 0
                 with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
                     if cent_small_in:
                         loaded_S = _load_centroid_basis_rank0(
@@ -2309,7 +2397,8 @@ def run_downfold(
 
                 # Sample psi^S directly from WFN.h5 ONLY on the retained band window [b_lo, b_hi)
                 # (load_parent_psi_G pads the band axis to P = mesh_divisor(mesh_xy) with exact
-                # zero-pad tail past b_hi via meta_S.b_id_4_user, matching read_raw_parent_psi_slice).
+                # zero-pad tail past b_hi via meta_S.b_id_4_user, and single_face=True avoids
+                # allocating a second psi_mun copy).
                 with timing.section("downfold.sample_psi_small", announce=True, label="sample psi at small centroids"):
                     nb_win = int(b_hi - b_lo)
                     log.info(
@@ -2343,22 +2432,15 @@ def run_downfold(
                         print_fn=print_fn,
                     )
                     psi_S_nmu_win_canon, _ = loaded_psi_S.faces
-                    nb_S_cur = int(psi_S_nmu_win_canon.shape[1])
-                    if nb_S_cur != nb_win_pad:
-                        sh_nmu = NamedSharding(mesh_xy, P(None, "x", None, "y"))
-                        if nb_S_cur < nb_win_pad:
-                            psi_S_nmu_win_canon = jax.lax.with_sharding_constraint(
-                                jnp.pad(
-                                    psi_S_nmu_win_canon,
-                                    ((0, 0), (0, nb_win_pad - nb_S_cur), (0, 0), (0, 0)),
-                                ),
-                                sh_nmu,
-                            )
-                        else:
-                            psi_S_nmu_win_canon = jax.lax.with_sharding_constraint(
-                                psi_S_nmu_win_canon[:, :nb_win_pad, :, :],
-                                sh_nmu,
-                            )
+                    if int(psi_S_nmu_win_canon.shape[1]) != nb_win_pad:
+                        _psi_s_pad = _slice_band_window_nmu_program(
+                            mesh_xy, nb_win, nb_win_pad
+                        )(
+                            psi_S_nmu_win_canon,
+                            device_put_process_local(np.int32(0), NamedSharding(mesh_xy, P())),
+                        )
+                        psi_S_nmu_win_canon.delete()
+                        psi_S_nmu_win_canon = _psi_s_pad
                     psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
                     psi_S_mun_win = (
                         None if single_face_ok
@@ -2392,7 +2474,6 @@ def run_downfold(
                     sym_perm=(None if parent_tables is None
                               else np.asarray(parent_tables.sym_perm)[:, :mu_L]),
                     validate_ceiling=(str(cfg.mu_small).strip().lower() == "auto"),
-                    **_sel_linalg_kw,
                 )
                 S_LL_q0_canon.delete()
                 mu_S = int(sel.mu_small)
@@ -2479,11 +2560,14 @@ def run_downfold(
         emit_row("layout", _downfold_layout)
         log.info(f"  layout  {_downfold_layout}")
         # Optional W0_lr & zeta_q.h5 sources
-        explicit_lr_file = str(getattr(cfg, "w0_lr_file", "") or "").strip()
         lr_src_path = explicit_lr_file
-        if not lr_src_path and geom.get("has_w0_lr"):
+        if explicit_lr_file:
+            lr_meta = read_lr_channels_meta(explicit_lr_file, mesh=mesh_xy)
+        elif geom.get("has_w0_lr"):
             lr_src_path = src
-        lr_meta = read_lr_channels_meta(lr_src_path, mesh=mesh_xy) if lr_src_path else None
+            lr_meta = geom.get("w0_lr_meta")
+        else:
+            lr_meta = None
         if explicit_lr_file and lr_meta is None:
             raise ValueError(
                 f"GATE downfold_w0_lr_file_missing_group: got: w0_lr_file={explicit_lr_file!r} "
@@ -2562,8 +2646,6 @@ def run_downfold(
 
         src_zeta_path = os.path.join(os.path.dirname(os.path.abspath(src)), "zeta_q.h5")
         out_zeta_path = ""
-        staging_zeta = ""
-        staging_out = ""
         zl_src = None
         zeta_slot_by_qfull: dict[int, int] = {}
         zeta_ngkmax = 0
@@ -2579,7 +2661,7 @@ def run_downfold(
                     _z_pobj = _df_json.loads(str(hdr_z.fit_provenance))
                     if isinstance(_z_pobj, dict):
                         _z_fp = _z_pobj.get("wfn_fingerprint")
-                except Exception:
+                except (ValueError, TypeError):
                     _z_fp = None
             _z_prov_bad = []
             if str(_z_cent_md5) != str(parent_cent_md5_live):
@@ -2942,7 +3024,9 @@ def run_downfold(
                         )
                         if hasattr(dst_zeta_io, "prepare_contig_write"):
                             dst_zeta_io.prepare_contig_write(("zeta_q_G",))
-                        z_contract_q, z_slice_g0 = _downfold_zeta_kernels(mesh_xy, mu_L)
+                        z_contract_q, z_slice_g0 = _downfold_zeta_kernels(
+                            mesh_xy, mu_L, scatter_xy=(mu_S_pad % world_m == 0),
+                        )
                         rep_sh = NamedSharding(mesh_xy, P())
                         zero_i32 = device_put_process_local(np.int32(0), rep_sh)
 
@@ -3113,7 +3197,6 @@ def run_downfold(
                                     T_q, _, rep_q, ev_q = build_transfer(
                                         S_SS_q, S_SL_q, mesh_xy, rcond=cfg.downfold_rcond,
                                         print_fn=print_fn, announce=False,
-                                        **_bt_linalg_kw,
                                     )
                                     if S_SL_q is not S_SL_all:
                                         S_SL_q.delete()
@@ -3146,7 +3229,6 @@ def run_downfold(
                                             head_wing_L_S, head_wing_R_S = transform_head_wings(
                                                 geom["head_wing_L"], geom["head_wing_R"], T_q, mesh_xy,
                                                 mu_L_logical=mu_L, mu_S_logical=mu_S,
-                                                **_hw_linalg_kw,
                                             )
                                             if not (np.all(np.isfinite(head_wing_L_S))
                                                     and np.all(np.isfinite(head_wing_R_S))):
@@ -3656,11 +3738,9 @@ def run_downfold(
             staging_out = ""
             staging_zeta = ""
         except BaseException:
-            if process_rank() == 0:
-                if staging_out:
-                    _unlink_if_present(staging_out)
-                if staging_zeta:
-                    _unlink_if_present(staging_zeta)
+            _unlink_staging_rank0(staging_out, staging_zeta)
+            staging_out = ""
+            staging_zeta = ""
             for _buf in (
                 psi_L_nmu_win, psi_L_mun_win, psi_S_nmu_win, psi_S_mun_win,
                 psi_S_nmu_win_canon, g0_L_dev, g0_S_dev,
@@ -3719,6 +3799,7 @@ def run_downfold(
             parent_input_file=os.path.abspath(parent_input),
         )
     finally:
+        _unlink_staging_rank0(staging_out, staging_zeta)
         if zl_src is not None:
             try:
                 zl_src.close()
@@ -5002,7 +5083,7 @@ def _zeta_q_to_restart_q(zl, kgrid, nq_disk, *, n_q=None, print_fn=print):
     return perm
 
 
-def _isdf_fft_grid(src_restart, *, mesh=None):
+def _isdf_fft_grid(src_restart, *, mesh=None, local_only: bool = False):
     from file_io.mf_header import read_mf_header
     zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
 
@@ -5014,7 +5095,7 @@ def _isdf_fft_grid(src_restart, *, mesh=None):
         except (OSError, KeyError, ValueError) as exc:
             return None, str(exc)
 
-    if mesh is None and "jax" not in sys.modules:
+    if local_only or (mesh is None and "jax" not in sys.modules):
         grid, err = _read()
     else:
         _load_deps()
@@ -5053,21 +5134,22 @@ def _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn) -> None:
     log.info(f"  [downfold/zeta] g0 cross-check: zeta_S(q=0, G=0) vs g0_S -> {verdict} (max rel {rel:.3e}).")
     if not np.isfinite(rel) or rel >= 1e-8:
         raise ValueError(
-            f"GATE downfold_zeta_g0_mismatch: got: max rel diff {rel:.3e} between "
-            "zeta_S(q=0, G=0) and g0_S; want: < 1e-8; "
-            "why: downfolded zeta_q.h5 disagrees with downfolded G0_mu_nu; "
+            f"GATE downfold_zeta_g0_mismatch: got: max rel diff={rel:.3e} between "
+            "zeta_S(q=0, G=0) and g0_S; want: finite < 1e-8; "
+            "why: downfolded zeta_q.h5 disagrees with transported G0_mu_nu; "
             "fix: verify sibling zeta_q.h5 matches parent restart bundle."
         )
 
 
 def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
-                             print_fn=print, mesh=None) -> tuple:
-    """Resolve the parent basis's centroid coordinates (compatibility helper)."""
+                             print_fn=print, mesh=None, mesh_xy=None) -> tuple:
+    """Resolve the parent basis's centroid coordinates (rank-0 MDS-safe lookup)."""
     _load_deps()
     from file_io.centroids import count_centroid_rows, write_centroid_file
     from file_io.mf_header import read_mf_header
     from file_io.restart_bundle import read_recorded_isdf_header
 
+    eff_mesh = mesh if mesh is not None else mesh_xy
     stamped = geom.get("centroids_charge_md5")
     if isinstance(stamped, bytes):
         stamped = stamped.decode("utf-8")
@@ -5079,19 +5161,14 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             return True, "content-verified against centroids_charge_md5"
         return False, "content does NOT match centroids_charge_md5"
 
-    from file_io.commit_state import agreed_path_exists
+    def _locate_rank0():
+        named = str(getattr(cfg, "parent_centroids_file", "") or "").strip()
+        if named:
+            if not os.path.isfile(named):
+                raise FileNotFoundError(f"downfold: parent_centroids_file = {named} does not exist.")
+            return ("found", named, _isdf_fft_grid(src_restart, local_only=True), None)
 
-    named = str(getattr(cfg, "parent_centroids_file", "") or "").strip()
-    if named:
-        if not agreed_path_exists(named, is_file=True, mesh=mesh):
-            raise FileNotFoundError(f"downfold: parent_centroids_file = {named} does not exist.")
-        return named, _isdf_fft_grid(src_restart, mesh=mesh)
-
-    src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
-    bundle_dir = os.path.dirname(os.path.abspath(src_restart))
-    zeta_write_box: dict = {}
-
-    def _probe_parent_centroids():
+        src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
         if os.path.isfile(src_zeta):
             try:
                 hdr = read_recorded_isdf_header(src_zeta)
@@ -5108,9 +5185,9 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
                     ok, _ = _verdict(idx, lattice, grid)
                     if ok:
                         out = os.path.join(out_dir, f"centroids_frac_{mu_large}_parent.txt")
-                        zeta_write_box["args"] = (out, idx, lattice, grid)
-                        return ("zeta", out, grid)
+                        return ("from_zeta", out, grid, (idx, lattice, src_zeta))
 
+        bundle_dir = os.path.dirname(os.path.abspath(src_restart))
         search_dirs = [bundle_dir, os.path.dirname(bundle_dir)]
         cands: list = []
         for d in search_dirs:
@@ -5123,37 +5200,31 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
             except (OSError, ValueError):
                 continue
             if n_rows == int(mu_large):
-                return ("file", c, None)
-        return ("none", "", None)
+                return ("found", c, None, None)
+        return ("missing", "", None, None)
 
-    kind, resolved_path, resolved_grid = rank0_read_payload(
-        src_restart,
-        stage="downfold.probe_parent_centroids",
-        read=_probe_parent_centroids,
-        mesh=mesh,
+    status, path_out, grid_out, zeta_payload = rank0_read_payload(
+        src_restart, stage="downfold.resolve_parent_centroids", read=_locate_rank0, mesh=eff_mesh,
     )
-    if kind == "zeta":
-        def _write_parent_centroids():
-            out, idx, lattice, grid = zeta_write_box["args"]
-            staging = _reserve_staging_path(out)
+    if status == "from_zeta" and zeta_payload is not None:
+        idx, lattice, src_zeta = zeta_payload
+
+        def _write_parent_cent() -> None:
+            staging = _reserve_staging_path(path_out)
             try:
                 write_centroid_file(
-                    staging, idx, lattice, grid,
+                    staging, idx, lattice, grid_out,
                     header=_TABLE_HEADER + f"downfold parent basis from {src_zeta}",
                 )
-                os.replace(staging, out)
-                staging = None
+                os.replace(staging, path_out)
+                staging = ""
             finally:
-                if staging is not None:
+                if staging:
                     _unlink_if_present(staging)
 
-        rank0_transaction(
-            resolved_path,
-            stage="downfold.parent_centroids",
-            write=_write_parent_centroids,
-        )
-        return resolved_path, resolved_grid
-    return resolved_path, None
+        rank0_transaction(path_out, stage="downfold.parent_centroids", write=_write_parent_cent)
+        return path_out, grid_out
+    return path_out, grid_out
 
 
 def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
@@ -5189,6 +5260,7 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
     out = os.path.join(os.path.dirname(out_file),
                        f"centroids_frac_{len(keep_idx)}_downfold.txt")
     kept = rows[np.asarray(keep_idx)]
+
     def _write_subset():
         staging = _reserve_staging_path(out)
         try:

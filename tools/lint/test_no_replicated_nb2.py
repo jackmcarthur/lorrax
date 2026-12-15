@@ -169,12 +169,10 @@ _SHARDMAP_COLLECTIVES = frozenset({
 #: and non-divisible-mesh fallback sites.  Counts may only decrease toward 0;
 #: every non-listed module in ``src/`` and ``services/*/src/`` has budget 0.
 _LEGACY_RATCHET: dict[str, int] = {
-    "src/bse/bse_w_exact.py": 8,
     "src/bse/vq_interp.py": 1,
     "src/file_io/parallel_transport.py": 2,
     "src/gw/cohsex_sigma.py": 1,
     "src/gw/gw_output.py": 2,
-    "src/gw/head_correction.py": 1,
     "src/gw/sc_iteration.py": 7,
     "src/gw/sc_state_identity.py": 2,
     "src/gw/sigma_x_bispinor.py": 1,

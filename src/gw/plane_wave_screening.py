@@ -41,19 +41,16 @@ Owners composed (nothing is rebuilt here): ``gw.compute_vcoul.compute_v_q_per_G`
 and the ``vcoul`` kernel's ``q0_average``, ``gw.mixed_basis_pair_convolution``
 (the sphere and its alias cap), ``gw.w_isdf.solve_w`` (the Dyson solve; ``linalg``
 local or distributed through ``distrib_la``), ``gw.head_correction``'s
-``fold_small_head_wings_sharded``, and ``gw.mpa.pade_fit.fit_mpa_poles_batched``.
+``fold_small_head_wings_sharded``.
 
 Memory per rank, complex128, one stack = 16·n_q·M²/P (M the sphere carrier): the Dyson
 stage holds the χ and W samples (2·n_z stacks) and one sample's workspace (local
-16·5·M², distributed 16·4·n_q·M²/P); the fit stage holds the W^c samples and the poles
-(n_z + 3·n_p stacks) and the fit transient of ``fit_q_batch`` q rows (about 8.5 kB per
-element at n_p = 8, read from the compiled executable).  ``plan_q_chunks`` derives the
-wedge-q chunk count from the device budget; ``describe()`` prints the law.
+16·5·M², distributed 16·4·n_q·M²/P); ``describe()`` prints the law.
 """
 from __future__ import annotations
 
 import dataclasses
-from functools import lru_cache, partial
+from functools import lru_cache
 
 import numpy as np
 import jax
@@ -267,16 +264,13 @@ class SphereScreening:
     """
 
     def __init__(self, mesh: Mesh, *, sphere: SphereSet, geometry, sys_dim: int, kgrid,
-                 linalg: str = "local", v_head_fn=None):
-        if linalg not in ("local", "distributed", "auto"):
-            raise ValueError(f"SphereScreening: linalg must be 'local' or 'distributed', got {linalg!r}")
+                 v_head_fn=None):
         self.mesh = mesh
         self.P = int(mesh.shape["x"]) * int(mesh.shape["y"])
         self.sphere = sphere
         self.geometry = geometry
         self.sys_dim = int(sys_dim)
         self.kgrid = tuple(int(v) for v in kgrid)
-        self.linalg = linalg
         self.axis: PaddedAxis = padded_axis(sphere.width, self.P, name="response sphere slots")
         self.M = int(self.axis.carrier)
         g0 = np.flatnonzero(np.all(np.abs(sphere.frac - np.rint(sphere.frac)) < 1e-12, axis=1))
@@ -289,14 +283,12 @@ class SphereScreening:
                                 carrier=self.M, v_head_fn=v_head_fn)
         self._V = _diag_embed(mesh)(self.v.astype(np.complex128))
         self._q0_kernel = vcoul.get_kernel(self.sys_dim)
-        self._fit_temp: dict = {}
 
     # ------------------------------------------------------------------ Dyson
     def solve(self, chi):
         """W_q = (I − v χ_q)⁻¹ v at every wedge q, ``chi (n_q, M, M)`` BerkeleyGW units (donated)."""
         from .w_isdf import solve_w
-        return solve_w(self._V, chi, None, self.mesh, dyson_solver=self.linalg,
-                       pref=1.0, axis=self.axis)
+        return solve_w(self._V, chi, None, self.mesh, pref=1.0, axis=self.axis)
 
     def solve_samples(self, chi_z):
         """``solve`` at each leading z of ``chi_z (n_z, n_q, M, M)``; W stacked the same way
@@ -344,135 +336,20 @@ class SphereScreening:
         v[self.gamma, 0] = float(np.real(vc0))
         return Wc, v
 
-    # ------------------------------------------------------------------ poles
-    def fit_poles(self, Wc_z, z_samples, n_p: int, *, Wc_negative=None, rcond: float = 1.0e-13,
-                  solve: str = "loewner", budget_bytes: int | None = None):
-        """The MPA model of every element, ``pade_fit.fit_mpa_poles_batched`` on local tiles.
-
-        ``Wc_z (2n_p, n_q, M, M)`` at the samples ``z_samples (2n_p,)``
-        (``mpa.sampling.double_parallel_grid``); ``Wc_negative`` the same element at
-        ``−z`` (the ordered fit; returns ``B_odd``).  Returns ``(Omega, B, B_odd, cond)``:
-        ``(n_p, n_q, M, M)`` at ``P(None, None, 'x', 'y')`` with zeros on pad elements
-        and on the Γ wings (structural zeros, not fitted); ``B_odd`` is ``None`` for
-        the even fit; ``cond`` the largest pole-fit condition number over fitted elements.
-
-        The fit's transient is per element; the local q rows run in batches of
-        ``self.fit_q_batch(...)`` (one when everything fits, TASTE 96)."""
-        qb = self.fit_q_batch(n_p, ordered=Wc_negative is not None, rcond=rcond, solve=solve,
-                              budget_bytes=budget_bytes)
-        return _fit_tiles(self.mesh, int(n_p), float(rcond), solve, Wc_negative is not None,
-                          self.gamma, qb)(
-            Wc_z, Wc_z if Wc_negative is None else Wc_negative, np.asarray(z_samples, np.complex128),
-            np.asarray(self.sphere.ngk, np.int32))
-
-    def fit_q_batch(self, n_p: int, *, ordered: bool = False, rcond: float = 1.0e-13,
-                    solve: str = "loewner", budget_bytes: int | None = None) -> int:
-        """q rows per fit batch: half the device budget over the compiled per-q-row transient."""
-        key = (int(n_p), bool(ordered), float(rcond), solve)
-        if key not in self._fit_temp:
-            sd = jax.ShapeDtypeStruct
-            spec = NamedSharding(self.mesh, P(None, None, "x", "y"))
-            w = sd((2 * int(n_p), 1, self.M, self.M), jnp.complex128, sharding=spec)
-            f = _fit_tiles(self.mesh, int(n_p), float(rcond), solve, bool(ordered), None, 1)
-            mem = f.lower(w, w, sd((2 * int(n_p),), jnp.complex128),
-                          sd((1,), jnp.int32)).compile().memory_analysis()
-            self._fit_temp[key] = max(1, int(getattr(mem, "temp_size_in_bytes", 0)))
-        if budget_bytes is None:
-            from common.gpu_utils import device_budget_bytes
-            budget_bytes = int(device_budget_bytes())
-        n_loc = self.sphere.n
-        return int(max(1, min(n_loc, (int(budget_bytes) // 2) // self._fit_temp[key])))
-
-    def plan_q_chunks(self, n_z: int, n_p: int, *, budget_bytes: int | None = None,
-                      ordered: bool = False) -> int:
-        """Wedge-q chunks for the caller's χ → W → poles pass: one when everything fits.
-
-        Per rank, for n_c wedge rows: the Dyson stage holds the χ and W samples
-        (2·n_z stacks) plus one sample's workspace, and the fit stage the W^c samples
-        and the poles (n_z + 3·n_p stacks) plus one q row's fit transient
-        (``fit_q_batch``'s compiled figure).  Past one chunk the caller reruns the χ τ
-        loop per chunk (the pair convolution's cost), so the remedy there is more ranks."""
-        if budget_bytes is None:
-            from common.gpu_utils import device_budget_bytes
-            budget_bytes = int(device_budget_bytes())
-        self.fit_q_batch(n_p, ordered=ordered, budget_bytes=budget_bytes)
-        temp_q = self._fit_temp[(int(n_p), bool(ordered), 1.0e-13, "loewner")]
-        n_q, M, Pn = self.sphere.n, self.M, self.P
-        row = _C16 * M * M / Pn
-        work = (_C16 * 5 * M * M if self.linalg == "local" else _C16 * 4 * n_q * M * M / Pn)
-        for n_c in range(1, n_q + 1):
-            nq_c = -(-n_q // n_c)
-            need = max(2 * int(n_z) * row * nq_c + work,
-                       (int(n_z) + 3 * int(n_p)) * row * nq_c + temp_q)
-            if need <= budget_bytes:
-                return n_c
-        # One wedge row per chunk runs (the response sphere carrier M at P).
-        from lxkit import memory
-        memory.admit("plane-wave screening (one wedge row)",
-                     memory.priced(need, "closed form"), budget_bytes)
-        return n_q
-
     # ------------------------------------------------------------------ receipt
     def describe(self, n_z: int | None = None, n_p: int | None = None) -> str:
+        from .w_dyson import _dyson_route_plan
         n_q, M, Pn = self.sphere.n, self.M, self.P
+        route, _, _ = _dyson_route_plan("auto", M, n_q, self.mesh)
         gb = lambda b: f"{b / 1e9:.3f} GB"
         per = _C16 * n_q * M * M / Pn
         s = (f"[pw-screening] n_q={n_q} (Γ row {self.gamma}); sphere width {self.sphere.width} "
              f"(ngk {int(self.sphere.ngk.min())}..{int(self.sphere.ngk.max())}), carrier M={M}, "
-             f"P={Pn}; sys_dim={self.sys_dim}; linalg={self.linalg}; one (n_q, M, M) stack "
+             f"P={Pn}; sys_dim={self.sys_dim}; dyson={route}; one (n_q, M, M) stack "
              f"{gb(per)}/rank")
         if n_z is not None and n_p is not None:
-            dy = (_C16 * 5 * -(-n_q // Pn) * M * M if self.linalg == "local"
+            dy = (_C16 * 5 * -(-n_q // Pn) * M * M if route == "local"
                   else _C16 * 4 * n_q * M * M / Pn)
             s += (f"; law per rank: Dyson stage χ + W samples {gb(2 * n_z * per)} + workspace "
-                  f"{gb(dy)}; fit stage W^c samples {gb(n_z * per)} + poles {gb(3 * n_p * per)} "
-                  f"+ the fit transient (budget-derived q batch)")
+                  f"{gb(dy)}")
         return s
-
-
-@lru_cache(maxsize=None)
-def _fit_tiles(mesh, n_p, rcond, solve, ordered, gamma, qb):
-    """One compiled fit of every local element, ``qb`` q rows at a time (``lax.map``)."""
-    from .mpa import pade_fit
-    eig = "lapack" if solve == "thiele" else "jax_qr"     # mpa.fit_driver's policy
-    spec = P(None, None, "x", "y")
-
-    def _local(w, wn, z, ngk):
-        n_z, n_q, mx, my = w.shape
-        rows = jax.lax.axis_index("x") * mx + jnp.arange(mx)
-        cols = jax.lax.axis_index("y") * my + jnp.arange(my)
-
-        def one_q(args):
-            wq, wnq, nq, iq = args                                         # (n_z, mx, my)
-            live = (rows[:, None] < nq) & (cols[None, :] < nq)
-            if gamma is not None:        # the Γ wings are structural zeros, not fitted
-                wing = (rows[:, None] == 0) != (cols[None, :] == 0)
-                live = live & ~((iq == gamma) & wing)
-            tile = jnp.transpose(wq, (1, 2, 0)).reshape(-1, n_z)
-            if ordered:
-                neg = jnp.transpose(wnq, (1, 2, 0)).reshape(-1, n_z)
-                Om, B, D, diag = pade_fit.fit_mpa_poles_batched(
-                    tile, z, n_p, W_negative_tile=neg, return_odd=True, rcond=rcond, eig=eig,
-                    solve=solve)
-            else:
-                Om, B, diag = pade_fit.fit_mpa_poles_batched(tile, z, n_p, rcond=rcond, eig=eig,
-                                                             solve=solve)
-                D = jnp.zeros_like(B)
-            shape = lambda a: jnp.transpose(a.reshape(mx, my, n_p), (2, 0, 1))
-            Om, B, D = (jnp.where(live[None], shape(a), 0.0 + 0.0j) for a in (Om, B, D))
-            cond = jnp.max(jnp.where(live, diag["cond_pade"].reshape(mx, my), 0.0))
-            return Om, B, D, cond
-
-        xs = (jnp.moveaxis(w, 1, 0), jnp.moveaxis(wn, 1, 0), ngk, jnp.arange(n_q))
-        Om, B, D, cond = jax.lax.map(one_q, xs, batch_size=min(int(qb), n_q))
-        mv = lambda a: jnp.moveaxis(a, 0, 1)                                # (n_p, n_q, mx, my)
-        return mv(Om), mv(B), mv(D), jax.lax.pmax(jnp.max(cond), ("x", "y"))
-
-    f = shard_map(_local, mesh=mesh, in_specs=(spec, spec, P(None), P(None)),
-                  out_specs=(spec, spec, spec, P()), check_vma=False)
-
-    @jax.jit
-    def run(w, wn, z, ngk):
-        Om, B, D, cond = f(w, wn, z, ngk)
-        return Om, B, (D if ordered else None), cond
-    return run

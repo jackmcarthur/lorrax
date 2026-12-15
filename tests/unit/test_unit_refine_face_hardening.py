@@ -89,7 +89,7 @@ def test_p03_strip_sync_in_refine_face_and_refine_sketch_loaders(monkeypatch):
     from jax.sharding import NamedSharding, PartitionSpec as P
     from centroid import refine_face as rf
     from centroid import refine_sketch as rs
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from tests.unit import test_unit_centroid_refine as t
 
     mesh = t._mesh((2, 2))
@@ -388,7 +388,7 @@ def test_pure_trs_ibz_odd_refine_sketch_no_index_error_and_parity(monkeypatch, n
     from centroid import refine_face as rf
     from centroid import refine_sketch as rs
     from centroid import refine_stage as rstage
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from tests.unit import test_unit_centroid_refine as t
 
     mesh = t._mesh((2, 2))

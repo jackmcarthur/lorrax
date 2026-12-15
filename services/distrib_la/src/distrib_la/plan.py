@@ -103,12 +103,12 @@ __all__ = ["Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",
            "BATCHED_ROUTE_DEFAULT", "ROUTE_SCAN",
            "ROUTE_BACKEND_BATCHED", "ROUTE_BATCH_RESHARD"]
 
-#: Analytic per-rank workspace tile target (2 GiB; matches runtime.budget.TILE_BYTES
+#: Analytic per-rank workspace tile target (1 GiB; matches runtime.tiles.TILE_BYTES
 #: without crossing the L3 service boundary).
-ANALYTIC_TILE_BYTES = 2 << 30
+ANALYTIC_TILE_BYTES = 1 << 30
 #: Pure byte-driven threshold above which an under-subscribed FP64 batch (nb < P)
 #: prefers a whole-mesh distributed provider when available and within room
-#: (3.0 GiB = 1.5 * ANALYTIC_TILE_BYTES; zero hardcoded matrix dimensions, uniform
+#: (1.5 GiB = 1.5 * ANALYTIC_TILE_BYTES; zero hardcoded matrix dimensions, uniform
 #: across CUDA, ROCm, and CPU).
 SINGLE_MATRIX_DISTRIBUTE_BYTES = (3 * ANALYTIC_TILE_BYTES) // 2
 #: Whole n^2 tiles a rank holds per local matrix across ops (single source of truth):
@@ -698,6 +698,11 @@ def decide_route(
         return _finish("distributed-face", False, 1, 0,
                        workspace_bytes if workspace_bytes is not None else _eval_provider(),
                        "checked retry stays on whole mesh")
+    from lxkit import memory as _lx_memory
+    if _lx_memory.force_distributed_la() and whole_mesh_available and ranks_eff > 1 and tiles_mesh:
+        return _finish("distributed-face", False, 1, 0,
+                       workspace_bytes if workspace_bytes is not None else _eval_provider(),
+                       "LORRAX_FORCE_DISTRIBUTED_LA=1")
 
     per_node_eff = _effective_per_node(plat) if per_node is None else max(1, int(per_node))
     speed_dist, u_local, eta_mp = _speed_prefers_distributed(
@@ -1062,33 +1067,31 @@ def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False) -> int:
     """Dense-plan scratch allocated outside compiled buffers.
 
     Delegates to :func:`distrib_la.workspace.workspace_bytes_per_rank`, except that
-    on a ``linalg=local`` CUDA run a pricing query for a ``cusolvermp`` eigh plan uses
-    the sound single-GPU ``cusolverDn`` hardware upper bound (``ctx=0``) rather than
-    bootstrapping a live ~1.65 GB/rank cuSOLVERMp NCCL context that never executes.
+    on CUDA when no cuSOLVERMp context is open yet, a pricing query for a
+    ``cusolvermp`` eigh plan uses the sound distributed upper bound rather than
+    bootstrapping a live cuSOLVERMp NCCL context that may never execute.
     """
     from distrib_la import _cusolvermp, workspace as _ws
     if (op == "eigh" and isinstance(plan, Plan) and plan.backend == "cusolvermp"
             and mesh_platform(plan.mesh) == "CUDA"
             and not _cusolvermp.has_context(plan.mesh)):
-        from lxkit import memory
-        if memory.run().get("linalg", "local") in ("local", "auto"):
-            norm_shapes = _ws._shapes(shapes)
-            dt = np.dtype(dtype)
-            if dt not in (np.dtype("float64"), np.dtype("complex128")):
-                raise TypeError("workspace query supports float64 and complex128")
-            if (len(norm_shapes) != 1 or len(norm_shapes[0]) not in (2, 3)
-                    or norm_shapes[0][-2] != norm_shapes[0][-1]):
-                raise ValueError("eigh shapes must be ((n,n),) or ((batch,n,n),)")
-            n = int(norm_shapes[0][-1])
-            if plan.n is not None and plan.n != n:
-                raise ValueError("eigh shape differs from the planned n")
-            px, py = int(plan.mesh.shape["x"]), int(plan.mesh.shape["y"])
-            if len(norm_shapes[0]) == 3 and plan.known_route(norm_shapes[0], dt) == ROUTE_BATCH_RESHARD:
-                return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
-            if n % px or n % py:
-                raise ValueError("eigh shape must tile the plan mesh")
-            side, _ = _cusolvermp.solve_layout(n, px) if px == py else (n, max(1, n // px))
-            return int(3.5 * (side // px) * (side // py) * dt.itemsize + (64 << 20))
+        norm_shapes = _ws._shapes(shapes)
+        dt = np.dtype(dtype)
+        if dt not in (np.dtype("float64"), np.dtype("complex128")):
+            raise TypeError("workspace query supports float64 and complex128")
+        if (len(norm_shapes) != 1 or len(norm_shapes[0]) not in (2, 3)
+                or norm_shapes[0][-2] != norm_shapes[0][-1]):
+            raise ValueError("eigh shapes must be ((n,n),) or ((batch,n,n),)")
+        n = int(norm_shapes[0][-1])
+        if plan.n is not None and plan.n != n:
+            raise ValueError("eigh shape differs from the planned n")
+        px, py = int(plan.mesh.shape["x"]), int(plan.mesh.shape["y"])
+        if len(norm_shapes[0]) == 3 and plan.known_route(norm_shapes[0], dt) == ROUTE_BATCH_RESHARD:
+            return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
+        if n % px or n % py:
+            raise ValueError("eigh shape must tile the plan mesh")
+        side, _ = _cusolvermp.solve_layout(n, px) if px == py else (n, max(1, n // px))
+        return int(3.5 * (side // px) * (side // py) * dt.itemsize + (64 << 20))
     return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
 
 
@@ -2765,9 +2768,13 @@ def plan(op: str, mesh_xy: Mesh, *, backend: str = "auto",
         # A room caps the size route of ``distributed`` as well (guard 1b): one
         # whole matrix per rank must fit it, or the leg's library runs.
         resolved = resolve_backend(op, backend, mesh_xy, n=n, room=budget_bytes)
+    from lxkit import memory as _lx_memory
     if (route_defaulted and batched_route == ROUTE_BATCH_RESHARD
             and ((op == "solve_lu" and resolved == NATIVE2D)
-                 or _size_routed_library(op, backend, mesh_xy, n, resolved))):
+                 or _size_routed_library(op, backend, mesh_xy, n, resolved)
+                 or (_lx_memory.force_distributed_la()
+                     and resolved not in (NATIVE, ONE_DEVICE)
+                     and int(mesh_xy.size) > 1))):
         # Route (c) solves each matrix WHOLE on one device: exactly what the size
         # route just ruled out for this n.  Left as the default it ran a 20480
         # complex LU on one GCD of a plan that reports the leg library (MI250X P4,

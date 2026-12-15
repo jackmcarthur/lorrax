@@ -210,7 +210,7 @@ def test_w27_gw_memory_plan_prime_mu_zero_phantom_context(p):
         compute_mode="gn_ppm", persist_w0=True,
         mesh_shape=(side, side),
         budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=80.0e9,
-        backend="CUDA", linalg="auto",
+        backend="CUDA",
     )
     # Prime mu=257 is padded to a multiple of P by _units(); tiles_mesh MUST be True,
     # so neither coulomb_sqrt nor sample_dyson gets forced to distributed-face with +3.6 GB!

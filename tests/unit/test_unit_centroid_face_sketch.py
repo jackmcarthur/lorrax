@@ -392,14 +392,17 @@ def test_face_step_on_exact_blocks_is_the_kernel():
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_face
     from centroid.refine_face import value_and_grad_face
-    from centroid.refine_objective import RefineProblem, value_and_grad
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_sketch import apply_sketch, carried_rows, exact_bands, sketch_plan
     s = t._system()
     probe_miller, xi = t.complete_probes()
     c = t.brute_couplings(xi, probe_miller)
     original = t._problem(c)
     rows = t._general_rows()
-    ref = value_and_grad(original, rows, t.FINE, mesh=t._mesh((1, 1)), use_ub=False, use_kconv=False, ibz=False)
+    one = t._mesh((1, 1))
+    ref = value_and_grad_face(original, rows, t.FINE, mesh=one, orbitals="direct", route="owners")
+    ref_caps = refine_face.exchange_sums_face(original, original, rows, t.FINE, mesh=one, orbitals="direct", route="owners").band_caps
+    refine_face.release()
     blocks, left, right, n_occ = sketch_plan(t.LEFT, t.RIGHT, t.N_OCC, (32, 32, 64), seed=0)   # the rule's sizes
     assert all(m is None for _, _, m in blocks) and (left, right, n_occ) == ((0, 6), (6, 13), 10)
     judged, occupied = exact_bands(t.LEFT, t.RIGHT, t.N_OCC)                   # every left band: the kernel's rows
@@ -412,7 +415,7 @@ def test_face_step_on_exact_blocks_is_the_kernel():
     exact = RefineProblem(read_psi_G=lambda k: carried[int(k), 13:], miller=s.miller, live=s.live, kpts=s.kpts,
                           kq=original.kq, couplings=np.ascontiguousarray(c[..., :no]), q_weight=original.q_weight,
                           left=(0, 6), right=(6, 10), n_occ=10, ridge_rel=t.RIDGE)
-    tiny = 1e-12 * ref.band_caps[..., 0].max()
+    tiny = 1e-12 * ref_caps[..., 0].max()
     for shape in ((1, 1), (2, 2)):
         for orbitals in ("direct", (8, 2.0)):
             got = value_and_grad_face(sketched, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals)
@@ -420,7 +423,7 @@ def test_face_step_on_exact_blocks_is_the_kernel():
             assert np.linalg.norm(got.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad)
             sums = refine_face.exchange_sums_face(sketched, exact, rows, t.FINE, mesh=t._mesh(shape),
                                                   orbitals=orbitals)
-            np.testing.assert_allclose(sums.band_caps, ref.band_caps, rtol=1e-10, atol=tiny)
+            np.testing.assert_allclose(sums.band_caps, ref_caps, rtol=1e-10, atol=tiny)
         refine_face.release()
 
 
@@ -695,7 +698,8 @@ def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
     # nothing is kept, and nothing runs, where the sweep's chunks cannot serve
     wfn = loader()
     keep = lambda args, w=wfn: keep_face_bands(args, w, w.symmetry(), mesh, windows=windows, deck=None)
-    assert keep(SimpleNamespace(refine_sketch=None, refine_step="kernel", seed=3)) is None
+    with pytest.raises(ValueError, match="GATE refine_options"):
+        keep(SimpleNamespace(refine_sketch=None, refine_step="kernel", seed=3))
     bare = keep(SimpleNamespace(seed=3))                                       # no --refine-step: the face step
     assert bare is not None and bare.mixer is not None
     bare.drop()

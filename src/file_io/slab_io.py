@@ -563,7 +563,7 @@ class SlabIO:
         and dispatches pure-POSIX ``os.pwrite`` on a background thread; transparently
         falls back to collective PHDF5 / serial ``write_slab`` otherwise.
         """
-        if async_contig and not require_finite and not self._has_phdf5_prefetch:
+        if async_contig and not self._has_phdf5_prefetch:
             nm = str(name)
             if self._contig_writer is None or not self._contig_writer.has_dataset(nm):
                 if nm not in self._created_specs and global_shape is not None:
@@ -573,6 +573,16 @@ class SlabIO:
                 if spec is not None and _is_native_byteorder(spec[1]) and isinstance(A, jax.Array):
                     self.prepare_contig_write((nm,))
             if self._contig_writer is not None and self._contig_writer.has_dataset(nm):
+                if require_finite and isinstance(A, jax.Array) and np.issubdtype(np.dtype(A.dtype), np.inexact):
+                    import jax.numpy as jnp
+                    if not bool(jax.device_get(jnp.all(jnp.isfinite(A)))):
+                        if delete and not A.is_deleted():
+                            A.delete()
+                        raise ValueError(
+                            f"GATE slab_io_write_finite: got: a non-finite value in {name!r}; "
+                            "want: every value finite (write_slab require_finite=True); "
+                            "nothing written"
+                        )
                 if self._contig_writer.can_write_3d_face(nm, A):
                     q_row = 0 if offset is None else int(offset[0])
                     self._contig_writer.write_3d_face_1q(
@@ -807,6 +817,7 @@ class SlabIO:
         stripe_bytes: int = _DEFAULT_STRIPE_BYTES,
         reuse_matching: bool = True,
         commit_on_close: bool = True,
+        require_committed: bool = True,
     ) -> _ContigMultiDatasetWriter:
         """Create/reuse early-alloc contiguous dataset(s) and return a standalone async POSIX writer.
 
@@ -827,6 +838,7 @@ class SlabIO:
             expected_bytes=0 if expected_bytes is None else max(0, int(expected_bytes)),
             mode=mode,
             reuse_matching=reuse_matching,
+            require_committed=require_committed,
         )
         ds_infos = {
             nm: (int(offsets[nm]), sh, dt)

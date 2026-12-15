@@ -528,7 +528,6 @@ All 31 gates are auto-discovered by `bash tools/release_check.sh` (no GPU requir
 | `test_wave32_canonical_guards_lint.py` | Rules 10A–10E: zero blocking memory/collective probes inside traced JAX bodies, zero unbucketed live `room` in compiled cache keys, single owners for `_scratch_dir` & room helpers, logical `b4_logical`/`b_id_4_user` provenance, strict face->`None` `real_rows` polarity, `QDiskSpill` prefetch/sweep discipline, and multi-node `src/ffi/fft.py` KV locality (`_cubin_cache_locality`, `host_tag`, `eff_rank`) |
 | `test_wfn_fft_centralization_lint.py` | centralizes wavefunction 3-D G-sphere ↔ FFT-box transforms in `common.sphere_fft.SphereBoxPlan` and forbids ad-hoc direct-DFT phase GEMMs |
 | `test_eigh_owner.py` | no direct `jnp.linalg.eigh` in `src/` (must call `distrib_la.eigh_local`) |
-| `test_linalg_flag_forwarding.py` | forwards `linalg` / dense-LA backend flags through every driver and helper |
 | `test_fft_shardmap_context.py` | `local_{i,}fftn3` called only inside a `shard_map` builder (or ratcheted exception) |
 | `test_runtime_first.py` | `runtime` (and `blas_env.tune_at_import`) imported before `numpy`/`scipy`/`jax`/`h5py` |
 | `test_runtime_cli_imports.py` | runtime library modules never import standalone CLI drivers |

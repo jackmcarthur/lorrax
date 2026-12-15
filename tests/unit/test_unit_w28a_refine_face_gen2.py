@@ -23,7 +23,7 @@ import pytest
 
 def _build_trs_3x3x1_fixture(ns: int = 1, *, seed: int = 42, trim_paired: bool = True, n_pts: int = 12):
     """Build a synthetic 3x3x1 crystal with physical |G+k|^2 <= Ecut spheres and exact TRS."""
-    from centroid.refine_objective import RefineProblem
+    from centroid.refine_probes import RefineProblem
     from centroid.refine_sketch import apply_sketch, apply_trs_G, sketch_plan, trs_pair_trim_blocks
     from centroid.refine_stage import _pair_q_table, _trs_k_map, _trs_q_selection
 

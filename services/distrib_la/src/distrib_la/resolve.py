@@ -961,3 +961,29 @@ def backend_module(backend: str):
         f"no FFI backend module named {backend!r} "
         f"(known: cusolvermp, elpa, scalapack, native2d, one_device; 'native' is "
         f"jnp + the caller's own routes and has no module).")
+
+
+def _operand_leg_key(a=None):
+    """Derive the ``lxkit`` leg key from concrete operand ``a``'s sharding/device, else None."""
+    if a is None:
+        return None
+    import jax
+    from lxkit import LEGS, device_vendor, leg_for_vendor
+    sharding = getattr(a, "sharding", None)
+    if sharding is not None:
+        mesh = getattr(sharding, "mesh", None)
+        if mesh is not None and getattr(getattr(mesh, "devices", None), "size", 0) > 0:
+            plat = mesh_platform(mesh)
+            return plat if plat in LEGS else None
+        dev_set = getattr(sharding, "device_set", None)
+        if dev_set:
+            leg = leg_for_vendor(device_vendor(next(iter(dev_set))))
+            return None if leg is None else leg.key
+    if not isinstance(a, jax.core.Tracer):
+        devs_fn = getattr(a, "devices", None)
+        if callable(devs_fn):
+            devs = devs_fn()
+            if devs:
+                leg = leg_for_vendor(device_vendor(next(iter(devs))))
+                return None if leg is None else leg.key
+    return None

@@ -60,7 +60,7 @@ def host_share_for_platform(platform: str = "CUDA") -> float:
 def default_budget_for_platform(
     platform: str = "CUDA", linalg: str = "auto", *, ranks: int | None = None,
 ) -> float:
-    """Default per-rank device planning budget for ``platform``, ``linalg``, and ``ranks``."""
+    """Default per-rank device planning budget for ``platform`` and ``ranks``."""
     from lxkit import leg_for_platform
     plat_u = str(platform or "CUDA").strip().upper()
     layout = str(linalg or "auto").strip().lower()
@@ -100,7 +100,7 @@ class Deck:
     ``tangential_route``: ``"auto"``, the Σ schedule's own choice (replicated pole columns
     where they fit, else the face panels); ``"face"`` or ``"axis"`` holds it there.
     ``compute_mode``: GW self-energy ansatz (``"gn_ppm"``, ``"hl_ppm"``, ``"cohsex"``,
-    ``"mpa"``, ``"tangential"``, ``"x_only"``).  ``persist_w0``: whether ``W0_qmunu`` is
+    ``"cd"``, ``"tangential"``, ``"x_only"``).  ``persist_w0``: whether ``W0_qmunu`` is
     written to the ISDF tensor file.  ``write_zeta_file``: whether ``tmp/zeta_q.h5`` is
     written (post-W21 ``af81f6017`` can skip it while retaining the tensor file).
     ``ng_zeta``: ζ(G) sphere G-count (``None`` falls back to ``ng``)."""
@@ -732,14 +732,10 @@ def stage_bytes(d: Deck, P: int, *, budget: float | None = None,
     """``{stage: (route, bytes per rank, budget)}``: each stage's cheapest route that fits its
     budget, else its cheapest route."""
     out = {}
+    lim = float(budget) if budget is not None else default_budget_for_platform(platform, str(linalg), ranks=int(P))
     for name, routes in _stage_prices(d, int(P), budget=budget, platform=str(platform),
                                       linalg=str(linalg)):
-        rows = [(r, p.bytes(),
-                 (float(budget) if budget is not None
-                  else default_budget_for_platform(
-                      platform, "distributed" if r == "distributed" else "local",
-                      ranks=int(P))))
-                for r, p in routes]
+        rows = [(r, p.bytes(), lim) for r, p in routes]
         fit = [r for r in rows if r[1] <= r[2]]
         out[name] = (fit or sorted(rows, key=lambda r: r[1] - r[2]))[0]
     return out

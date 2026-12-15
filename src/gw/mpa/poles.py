@@ -1267,6 +1267,23 @@ class DiskPoleStore(RankLocalScratchMixin):
 # ---------------------------------------------------------------------------
 
 
+def _pole_range(ledger, pole_slice, where):
+    """Normalise ``pole_slice`` against the ledger's pole count."""
+    if pole_slice is None:
+        lo, hi = 0, ledger["n_p"]
+    elif isinstance(pole_slice, (int, np.integer)):
+        lo, hi = int(pole_slice), int(pole_slice) + 1
+    else:
+        lo, hi, step = pole_slice.indices(ledger["n_p"])
+        if step != 1:
+            raise ValueError(f"{where} requires a contiguous pole slice")
+    if not (0 <= lo < hi <= ledger["n_p"]):
+        raise IndexError(
+            f"{where}: pole range [{lo},{hi}) is outside "
+            f"[0,{ledger['n_p']})")
+    return int(lo), int(hi)
+
+
 class DiskPoleSource:
     """Disk-backed pole source for ``Sigma_c`` matching :class:`MemoryPoleSource`'s interface."""
 
@@ -1592,8 +1609,6 @@ class DiskPoleSource:
         self, rs: int, S_mu: int, cs: int, S_nu: int, *, include_odd: bool = True, consume: bool = False, pole_slice=None,
     ):
         """Stream one 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from rank-local POSIX to devices."""
-        from file_io.mpa_store import _pole_range
-
         del consume
         if self._released:
             raise RuntimeError("DiskPoleSource: poles were already released")
@@ -1629,8 +1644,6 @@ class DiskPoleSource:
         self, pole_slice=None, *, unfold: bool = False, return_sharded: bool = False,
         to_unit=None, include_odd: bool = False, consume: bool = False,
     ):
-        from file_io.mpa_store import _pole_range
-
         if not return_sharded or to_unit not in (None, "Ry"):
             raise ValueError(
                 f"DiskPoleSource serves sharded Ry batches only; got return_sharded={return_sharded}, to_unit={to_unit!r}"

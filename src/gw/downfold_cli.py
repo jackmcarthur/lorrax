@@ -79,20 +79,21 @@ log = get_logger(__name__)
 RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
-    "barrier", "process_rank", "DOWNFOLD_DEFAULTS", "DownfoldConfig",
+    "barrier", "process_rank", "rank0_transaction",
+    "DOWNFOLD_DEFAULTS", "DownfoldConfig",
 })
 
 if TYPE_CHECKING:
     from typing import Any
     _LAZY: Any = None
-    barrier = process_rank = DOWNFOLD_DEFAULTS = DownfoldConfig = _LAZY
+    barrier = process_rank = rank0_transaction = DOWNFOLD_DEFAULTS = DownfoldConfig = _LAZY
 
 
 def _load_deps():
     global _DEPS_LOADED
     if _DEPS_LOADED:
         return
-    from common.collectives import barrier, process_rank
+    from common.collectives import barrier, process_rank, rank0_transaction
     from gw.downfold_config import DOWNFOLD_DEFAULTS, DownfoldConfig
 
     _ns = locals()
@@ -125,33 +126,43 @@ def _resolve_report_path(input_file: str, report_file: str) -> str:
         return os.path.abspath(report_file)
     input_abs = os.path.abspath(input_file)
     input_dir = os.path.dirname(input_abs) or "."
+    def _resolve_local() -> str:
+        from common.deck_toml import extract_downfold_toml, is_toml_deck
+        if is_toml_deck(input_abs):
+            try:
+                out_raw = str(extract_downfold_toml(input_abs).get("output_restart") or "").strip()
+                if out_raw:
+                    out_dir = (
+                        out_raw if os.path.isabs(out_raw)
+                        else os.path.normpath(os.path.join(input_dir, out_raw))
+                    )
+                    return os.path.join(out_dir, report_file)
+            except (OSError, ValueError):
+                pass
+            return os.path.join(input_dir, report_file)
+        cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        try:
+            with open(input_abs, "r", encoding="utf-8", errors="replace") as fh:
+                cp.read_string(fh.read())
+            if cp.has_section("downfold") and cp.has_option("downfold", "output_restart"):
+                out_raw = cp.get("downfold", "output_restart").strip()
+                if out_raw:
+                    out_dir = (
+                        out_raw if os.path.isabs(out_raw)
+                        else os.path.normpath(os.path.join(input_dir, out_raw))
+                    )
+                    return os.path.join(out_dir, report_file)
+        except (OSError, configparser.Error):
+            pass
+        return os.path.join(input_dir, report_file)
 
-    def _read_text() -> str:
-        with open(input_abs, "r", encoding="utf-8", errors="replace") as fh:
-            return fh.read()
-
-    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    try:
-        from common.collectives import process_count
-        if process_count() > 1:
-            from file_io.commit_state import rank0_read_payload
-            text = str(rank0_read_payload(
-                input_abs, stage="downfold.resolve_report_path", read=_read_text,
-            ))
-        else:
-            text = _read_text()
-        cp.read_string(text)
-        if cp.has_section("downfold") and cp.has_option("downfold", "output_restart"):
-            out_raw = cp.get("downfold", "output_restart").strip()
-            if out_raw:
-                out_dir = (
-                    out_raw if os.path.isabs(out_raw)
-                    else os.path.normpath(os.path.join(input_dir, out_raw))
-                )
-                return os.path.join(out_dir, report_file)
-    except (OSError, configparser.Error):
-        pass
-    return os.path.join(input_dir, report_file)
+    from common.collectives import process_count
+    if process_count() > 1:
+        from file_io.commit_state import rank0_read_payload
+        return str(rank0_read_payload(
+            input_abs, stage="downfold.resolve_report_path", read=_resolve_local,
+        ))
+    return _resolve_local()
 
 
 def _load_downfold_defaults_static() -> dict:
@@ -198,26 +209,44 @@ def _print_schema() -> None:
     )
 
 
-def resolve_downfold_linalg(cfg, *, downfold_input: str | None = None) -> str:
-    """Resolve ``linalg`` for downfold from ``cfg.linalg`` or parent deck (default ``'auto'``)."""
-    del downfold_input  # cfg.linalg is parsed and validated by DownfoldConfig.from_input_file
+def _emit_preflight(cfg, mesh, report) -> None:
+    """Run rank-0 host-only HDF5 header preflight + MEMORY PLAN inside ``rank0_transaction``."""
+    from common.memory_plan import build_downfold_memory_plan, device_memory_limits
+    from gw.downfold_report import peek_downfold_memory_inputs
 
-    valid = ("local", "distributed", "auto")
-    direct = getattr(cfg, "linalg", None)
-    if direct is not None:
-        val = str(direct).strip().lower()
-        if val in valid:
-            return val
+    def _preflight_rank0() -> None:
+        preflight = peek_downfold_memory_inputs(cfg)
+        budget_b, limit_b, total_b, backend, _ = device_memory_limits(RUNTIME)
+        if float(cfg.memory_per_device_gb or 0.0) > 0.0:
+            budget_b = float(cfg.memory_per_device_gb) * 1e9
+            if limit_b <= 0.0:
+                limit_b = budget_b
+            if total_b <= 0.0:
+                total_b = limit_b
+        mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
+        plan = build_downfold_memory_plan(
+            mu_large=int(preflight["mu_large"]),
+            mu_small=int(preflight["mu_small"]),
+            nk_parent=int(preflight["nk_parent"]),
+            nk_tot=int(preflight["nk_tot"]),
+            nq_disk=int(preflight["nq_disk"]),
+            nb_window=int(preflight["nb_window"]),
+            nb_parent=int(preflight["nb_parent"]),
+            nspinor=int(preflight["nspinor"]),
+            mode=str(preflight.get("resolved_mode") or cfg.mode),
+            report_residual=bool(cfg.report_residual),
+            mu_small_auto=(str(cfg.mu_small).strip().lower() == "auto"),
+            has_w0_lr=bool(preflight.get("has_w0_lr") or cfg.w0_lr_file),
+            mesh_shape=mesh_shape,
+            budget_bytes=budget_b,
+            limit_bytes=limit_b,
+            total_bytes=total_b,
+            backend=backend,
+        )
+        report.memory_plan(plan)
+        report.input_parameters(cfg, preflight)
 
-    parent_input = str(getattr(cfg, "parent_input_file", "") or "").strip()
-    if parent_input:
-        from gw.downfold_config import read_parent_cohsex_section
-        sec = read_parent_cohsex_section(parent_input)
-        if sec is not None and "linalg" in sec:
-            raw = sec["linalg"].strip().lower()
-            if raw in valid:
-                return raw
-    return "auto"
+    rank0_transaction(str(cfg.source_restart), stage="downfold.preflight", write=_preflight_rank0)
 
 
 def main(argv=None) -> int:
@@ -230,14 +259,12 @@ def main(argv=None) -> int:
 
     _ensure_runtime()
 
-    from common.memory_plan import build_downfold_memory_plan, device_memory_limits
     from common.preprocessing_output import StageSequence
     from common.report_blocks import Message
     from gw.downfold_report import (
         DOWNFOLD_STAGES,
         DownfoldProductionReport,
         downfold_file_rows,
-        peek_downfold_memory_inputs,
     )
 
     report_path = _resolve_report_path(args.input, args.report_file)
@@ -253,7 +280,7 @@ def main(argv=None) -> int:
         report.devices(mesh_role="basis axes X x Y")
 
         cfg = DownfoldConfig.from_input_file(args.input, print_fn=report.legacy_print)
-        if cfg.verbose:
+        if bool(getattr(cfg, "verbose", False)):
             report.debug = True
 
         mesh = RUNTIME.mesh
@@ -262,61 +289,19 @@ def main(argv=None) -> int:
                 build_parser().error("--px and --py must be given together")
             mesh = RUNTIME.reshape(int(args.px), int(args.py), print_fn=report.legacy_print)
 
-        df_linalg = resolve_downfold_linalg(cfg)
-
-        # Pre-flight MEMORY PLAN + INPUT PARAMETERS on rank 0 (fast host-only HDF5 header read)
-        from common.collectives import rank0_transaction
-
-        def _preflight_memory_plan():
-            preflight = peek_downfold_memory_inputs(cfg)
-            budget_b, limit_b, total_b, backend, _ = device_memory_limits(RUNTIME)
-            if float(cfg.memory_per_device_gb or 0.0) > 0.0:
-                budget_b = float(cfg.memory_per_device_gb) * 1e9
-                if limit_b <= 0.0:
-                    limit_b = budget_b
-                if total_b <= 0.0:
-                    total_b = limit_b
-            mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
-            plan = build_downfold_memory_plan(
-                mu_large=int(preflight["mu_large"]),
-                mu_small=int(preflight["mu_small"]),
-                nk_parent=int(preflight["nk_parent"]),
-                nk_tot=int(preflight["nk_tot"]),
-                nq_disk=int(preflight["nq_disk"]),
-                nb_window=int(preflight["nb_window"]),
-                nb_parent=int(preflight["nb_parent"]),
-                nspinor=int(preflight["nspinor"]),
-                mode=cfg.mode,
-                report_residual=bool(cfg.report_residual),
-                mu_small_auto=(str(cfg.mu_small).strip().lower() == "auto"),
-                has_w0_lr=bool(preflight.get("has_w0_lr") or cfg.w0_lr_file),
-                mesh_shape=mesh_shape,
-                budget_bytes=budget_b,
-                limit_bytes=limit_b,
-                total_bytes=total_b,
-                backend=backend,
-                linalg=df_linalg,
-            )
-            report.memory_plan(plan)
-            report.input_parameters(cfg, preflight)
-
-        rank0_transaction(
-            str(cfg.source_restart),
-            stage="downfold.preflight_memory_plan",
-            write=_preflight_memory_plan,
-        )
+        _emit_preflight(cfg, mesh, report)
 
         # Imported HERE, after pre-flight validation & MEMORY PLAN, so bad inputs
         # refuse before paying heavy kernel import cost.
         from gw.downfold_run import run_downfold
 
         result = run_downfold(
-            cfg, mesh, print_fn=report.legacy_print, stages=stages, linalg=df_linalg
+            cfg, mesh, print_fn=report.legacy_print, stages=stages
         )
         stages.end()
 
         report.downfold_results(cfg, result)
-        if getattr(result.selection, "requested_auto", False) and cfg.mode == "cur":
+        if getattr(result.selection, "requested_auto", False) and str(getattr(result, "mode", cfg.mode)).strip().lower() == "cur":
             from gw.downfold import AUTO_HAZARD
 
             report.warn(

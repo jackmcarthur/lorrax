@@ -440,36 +440,31 @@ def test_stream_parent_psi_and_zstores_m1_matches_m2_and_resident(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_zstore_disk_passes_exact_expected_bytes_to_slab_io(tmp_path, monkeypatch):
+def test_zstore_disk_passes_exact_expected_bytes_to_slab_io(tmp_path):
     from file_io import _slab_io_ffi as sff
-    from file_io import slab_io as slab_io_mod
     from isdf.zeta_mubatch import ZStore
     from runtime.padding import padded_axis
 
     mesh = _mesh2x2()
-    recorded = []
-    real_slab_io = slab_io_mod.SlabIO
-
-    def spy_slab_io(path, *, mode, mesh=None, expected_bytes=None):
-        recorded.append((path, mode, expected_bytes))
-        return real_slab_io(path, mode=mode, mesh=mesh, expected_bytes=expected_bytes)
-
-    monkeypatch.setattr(slab_io_mod, "SlabIO", spy_slab_io)
-
     Q, mu_pad, ngkmax, b, g_tile = 5, 24, 30, 8, 12
     q_axis = padded_axis(Q, 4, name="q")
     g_axis = padded_axis(ngkmax, g_tile, name="g")
-    scratch = tmp_path / "zstore_expected.h5"
+    scratch = tmp_path / "zstore_expected"
+
+    with pytest.raises(ValueError, match="phdf5.*removed|rank_local"):
+        ZStore(
+            mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
+            placement="disk", disk_backend="phdf5", scratch_path=str(scratch),
+        )
 
     st = ZStore(
         mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
-        placement="disk", disk_backend="phdf5", scratch_path=str(scratch),
+        placement="disk", scratch_path=str(scratch),
     )
     try:
-        want_bytes = st.n_Gt * st.Q * st.n_batch * st.b * st.g_tile * 16
-        assert len(recorded) == 1
-        assert recorded[0] == (str(scratch), "w", want_bytes)
-        assert st._io.expected_bytes == want_bytes
+        want_per_dev = st.n_Gt * st.Q * st.n_batch * st.c * st.g_tile * 16
+        assert st._is_rank_local_disk is True
+        assert st._zspill.n_batch * st._zspill.batch_bytes == want_per_dev
     finally:
         st.close()
 
@@ -725,3 +720,56 @@ def test_cusolvermp_distributed_eigh_workspace_includes_d_a_col_tile(monkeypatch
     assert det_loc["local"] is True
     assert det_loc["dynamic_xla_scratch_bytes"] == 0
     assert det_loc["device_bytes"] == 999_000
+
+
+def test_cct_parent_program_records_requested_width_distinct_from_realized_orbit_width():
+    """Regression: when requested width < max symmetry orbit width, meta preserves requested_width."""
+    import jax.numpy as jnp
+    from distrib_la import gemm_plan
+    from isdf.core import _c_q_parent_program, _cct_plan_host_tables
+
+    mesh = _mesh2x2()
+
+    class _OrbitExceedsCapPlan:
+        def __init__(self):
+            self.mesh_xy = mesh
+            self.n_full = 1
+            self.spin_action_full = np.ones((1, 1, 1), dtype=np.complex128)
+            self.L_table = np.zeros((1, 1), dtype=np.int32)
+            self.centroid_local_perm = np.arange(8, dtype=np.int32).reshape(1, 8)
+            self.irr_idx = np.zeros((1,), dtype=np.int32)
+            self.sym_idx = np.zeros((1,), dtype=np.int32)
+            self.k_parent_frac = np.zeros((1, 3), dtype=np.float64)
+            self.n_sym_spatial = 1
+            self.fft_grid = (2, 2, 1)
+
+        def cct_column_tiles(self, w: int):
+            # Request w <= 2 yields 2 tiles of realized width 4; request w >= 4 collapses to 1 tile of width 4.
+            if int(w) <= 2:
+                tiles = np.zeros((2, 2, 4), dtype=np.int32)
+                perms = np.zeros((2, 1, 2, 4), dtype=np.int32)
+                wraps = np.zeros((2, 1, 2, 4, 3), dtype=np.int32)
+                return tiles, perms, wraps
+            tiles = np.zeros((1, 2, 4), dtype=np.int32)
+            perms = np.zeros((1, 1, 2, 4), dtype=np.int32)
+            wraps = np.zeros((1, 1, 2, 4, 3), dtype=np.int32)
+            return tiles, perms, wraps
+
+        def cct_column_shape(self, w: int):
+            t, _, _ = self.cct_column_tiles(w)
+            return int(t.shape[0]), int(t.shape[2])
+
+    plan = _OrbitExceedsCapPlan()
+    gemm = gemm_plan(mesh, m=8, n=8, k=4, nq=1, dtype=jnp.complex128, layout="face", warmup=False)
+    for stream_tile, init_zero in ((True, False), (False, True), (False, False)):
+        _, _, meta = _c_q_parent_program(
+            plan, (1, 1, 1), gemm, (1, 1, 8, 4), jnp.complex128, 1, False, 2,
+            init_zero=init_zero, traced_tables=True, stream_tile=stream_tile,
+        )
+        assert meta["tiles"] == 2
+        assert meta["width"] == 4
+        assert meta["requested_width"] == 2
+        mu_req = _cct_plan_host_tables(plan, meta["requested_width"], 1)[0]
+        mu_bad = _cct_plan_host_tables(plan, meta["width"], 1)[0]
+        assert mu_req.shape[0] == meta["tiles"] == 2
+        assert mu_bad.shape[0] == 1  # old buggy path passed meta["width"] and broke indexing!

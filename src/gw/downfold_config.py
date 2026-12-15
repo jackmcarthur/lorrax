@@ -3,10 +3,12 @@
 The downfold reads a finished GW calculation's restart bundle off disk and writes
 a smaller, natively wedge-stored restart bundle on the retained BSE window.
 
-Two modes are supported:
-- ``overlap`` (default): fresh-centroid overlap projection onto a precomputed
-  small centroid table (``centroids_file_small``) or fresh orbit-closed BSE-window
-  centroids generated on the fly using the interior count rule / ``mu_small``.
+Three modes are supported:
+- ``auto`` (default): selects ``cur`` automatically on QP-rotated parent bundles
+  (whose orbitals differ from ``WFN.h5``) and ``overlap`` on DFT-orbital parents.
+- ``overlap``: fresh-centroid overlap projection onto a precomputed small centroid
+  table (``centroids_file_small``) or fresh orbit-closed BSE-window centroids
+  generated on the fly using the interior count rule / ``mu_small``.
 - ``cur``: orbit-closed CUR subset selection from the parent's centroids.
 
 FORMAT.  One ``[downfold]`` section, ``key = value``, ``#`` comments.
@@ -72,9 +74,8 @@ DOWNFOLD_DEFAULTS = {
     "downfold_tolerance_mev": 1.0,
 
     # ---- how it runs -------------------------------------------------
-    "mode": "overlap",
+    "mode": "auto",
     "plan": "auto",
-    "linalg": "",
     "report_residual": False,
     "residual_refuse_above": None,
     "memory_per_device_gb": 0.0,
@@ -83,7 +84,7 @@ DOWNFOLD_DEFAULTS = {
 }
 
 #: Keys whose value is lower-cased and stripped before coercion.
-_NORMALIZE_STR = ("mode", "plan", "mu_small", "linalg")
+_NORMALIZE_STR = ("mode", "plan", "mu_small")
 
 _RANGE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
 _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
@@ -146,7 +147,20 @@ def _is_file(path: str) -> bool:
 
 
 def _read_parent_cohsex_section_local(path: str) -> dict[str, str] | None:
-    """Local single-process read of a parent ``[cohsex]`` or ``[gw]`` deck."""
+    """Local single-process read of a parent ``[cohsex]``/``[gw]`` INI or unified ``lorrax.toml`` GW deck."""
+    from common.deck_toml import flatten_gw_bse_toml, is_toml_deck, load_toml_deck
+    if is_toml_deck(path):
+        try:
+            raw = load_toml_deck(path)
+            if "gw" not in raw and "system" not in raw:
+                return None
+            sec_view, _ = flatten_gw_bse_toml(raw, path=path)
+        except (OSError, ValueError):
+            return None
+        return {
+            k.lower(): ("true" if v is True else "false" if v is False else str(v).strip())
+            for k, v in sec_view.items()
+        }
     from gw.gw_config import _locate_input_blocks, _read_input_section
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -228,7 +242,8 @@ def discover_parent_input_file(source_restart: str) -> str:
         in_files = [
             os.path.join(parent_dir, name)
             for name in entries
-            if name.endswith(".in") and os.path.isfile(os.path.join(parent_dir, name))
+            if (name.endswith(".in") or name.endswith(".toml"))
+            and os.path.isfile(os.path.join(parent_dir, name))
         ]
         cohsex_decks = [p for p in in_files if _read_parent_cohsex_section_local(p) is not None]
         if len(cohsex_decks) == 1:
@@ -236,8 +251,8 @@ def discover_parent_input_file(source_restart: str) -> str:
         if len(cohsex_decks) == 0:
             raise _gate(
                 "parent_input_missing",
-                got=f"0 [cohsex]/[gw] *.in files in {parent_dir}",
-                want="exactly one [cohsex] or [gw] input deck (e.g. gw.in or cohsex.in)",
+                got=f"0 [cohsex]/[gw] *.in or *.toml files in {parent_dir}",
+                want="exactly one [cohsex] or [gw] input deck (e.g. gw.in, cohsex.in, or lorrax.toml)",
                 why="downfold needs the parent GW deck to locate WFN.h5 and authenticate raw-parent symmetries",
                 fix="set parent_input_file = /path/to/parent/gw.in explicitly in [downfold]",
             )
@@ -260,7 +275,7 @@ def discover_parent_input_file(source_restart: str) -> str:
 
 
 def _read_parent_bse_band_counts(parent_input_file: str) -> tuple[int | None, int | None]:
-    """Read ``number_val_bands_fine/cond`` (or coarse fallback) from parent ``[cohsex]`` deck."""
+    """Read BSE valence/conduction band counts from parent GW INI or ``lorrax.toml``."""
     sec = read_parent_cohsex_section(parent_input_file)
     if sec is None:
         return None, None
@@ -279,47 +294,74 @@ def _read_parent_bse_band_counts(parent_input_file: str) -> tuple[int | None, in
 
 
 def read_downfold_input(filename: str) -> dict:
-    """Parse a ``[downfold]`` input file into a plain dict of typed values.
+    """Parse a ``[downfold]`` INI file or unified ``lorrax.toml`` into typed values.
 
     Type-driven coercion off :data:`DOWNFOLD_DEFAULTS`. Unknown keys REFUSE.
     Routes file reads through :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
     """
-    text = _read_text_file(filename, stage="downfold.read_downfold_input")
+    from common.collectives import process_count
+    from common.deck_toml import DeckSectionView, extract_downfold_toml, is_toml_deck
 
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    try:
-        parser.read_string(text)
-    except configparser.Error as exc:
-        raise _gate(
-            "parse_error",
-            got=f"INI parse failure in {filename}: {exc}",
-            want="valid INI with one [downfold] section and 'key = value' lines",
-            why="malformed syntax cannot be parsed unambiguously",
-            fix="fix the INI syntax under [downfold] (use '#' for comments)",
-        ) from exc
-
-    if parser.has_section("downfold"):
+    if is_toml_deck(filename):
+        if process_count() > 1:
+            from file_io.commit_state import rank0_read_payload
+            raw_df = rank0_read_payload(
+                filename,
+                stage="downfold.read_downfold_input",
+                read=lambda: extract_downfold_toml(filename),
+            )
+        else:
+            raw_df = extract_downfold_toml(filename)
+        sec = DeckSectionView(raw_df)
+        named = {k.lower(): v for k, v in sec.items()}
+        parser = None
         section = "downfold"
-    elif parser.sections():
-        section = parser.sections()[0]
     else:
-        raise _gate(
-            "missing_section",
-            got=f"{filename} has no section header",
-            want="a [downfold] section header",
-            why="downfold uses its own [downfold] input deck rather than a GW [cohsex] deck",
-            fix="add '[downfold]' as the first non-comment line",
-        )
-    if section != "downfold":
-        raise _gate(
-            "wrong_section",
-            got=f"[{section}] in {filename}",
-            want="[downfold]",
-            why="pointing downfold at a [cohsex] GW deck is refused so unrelated GW keys are not ignored",
-            fix="create a dedicated [downfold] input file naming source_restart and output_restart",
-        )
+        text = _read_text_file(filename, stage="downfold.read_downfold_input")
 
-    named = {k.lower(): v for k, v in parser.items(section)}
+        parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        try:
+            parser.read_string(text)
+        except configparser.Error as exc:
+            raise _gate(
+                "parse_error",
+                got=f"INI parse failure in {filename}: {exc}",
+                want="valid INI with one [downfold] section and 'key = value' lines",
+                why="malformed syntax cannot be parsed unambiguously",
+                fix="fix the INI syntax under [downfold] (use '#' for comments)",
+            ) from exc
+
+        if parser.has_section("downfold"):
+            section = "downfold"
+        elif parser.sections():
+            section = parser.sections()[0]
+        else:
+            raise _gate(
+                "missing_section",
+                got=f"{filename} has no section header",
+                want="a [downfold] section header",
+                why="downfold uses its own [downfold] input deck rather than a GW [cohsex] deck",
+                fix="add '[downfold]' as the first non-comment line",
+            )
+        if section != "downfold":
+            raise _gate(
+                "wrong_section",
+                got=f"[{section}] in {filename}",
+                want="[downfold]",
+                why="pointing downfold at a [cohsex] GW deck is refused so unrelated GW keys are not ignored",
+                fix="create a dedicated [downfold] input file naming source_restart and output_restart",
+            )
+        named = {k.lower(): v for k, v in parser.items(section)}
+        sec = None
+
+    if "linalg" in named:
+        raise _gate(
+            "retired_linalg",
+            got=f"linalg = {named['linalg']!r} in {filename}",
+            want="no linalg key (linear algebra routing is automatic from memory and matrix size)",
+            why="the linalg deck key was retired; downfold routes local vs distributed automatically",
+            fix="remove `linalg` from the [downfold] deck",
+        )
     unknown = sorted(set(named) - {k.lower() for k in DOWNFOLD_DEFAULTS})
     if unknown:
         raise _gate(
@@ -336,19 +378,19 @@ def read_downfold_input(filename: str) -> dict:
             out[key] = default
             continue
         raw = named[key]
-        if key in _NORMALIZE_STR:
-            raw = raw.strip().lower()
+        if key in _NORMALIZE_STR and raw is not None:
+            raw = str(raw).strip().lower()
         try:
             if isinstance(default, bool):
-                out[key] = parser.getboolean(section, key)
+                out[key] = sec.getboolean(key) if sec is not None else parser.getboolean(section, key)
             elif isinstance(default, int) and not isinstance(default, bool):
-                out[key] = parser.getint(section, key)
+                out[key] = sec.getint(key) if sec is not None else parser.getint(section, key)
             elif isinstance(default, float):
-                out[key] = parser.getfloat(section, key)
+                out[key] = sec.getfloat(key) if sec is not None else parser.getfloat(section, key)
             elif default is None:
-                out[key] = raw.strip()
+                out[key] = str(raw).strip() if raw is not None else None
             else:
-                out[key] = raw.strip()
+                out[key] = str(raw).strip()
         except ValueError as exc:
             raise _gate(
                 "invalid_value",
@@ -412,7 +454,6 @@ class DownfoldConfig:
     memory_per_device_gb: float = 0.0
     write_bse_deck: bool = True
     downfold_tolerance_mev: float = 1.0
-    linalg: str = ""
     verbose: bool = False
 
     def resolve_window(self, n_occ: int, n_bands: int) -> BandWindow:
@@ -559,13 +600,13 @@ class DownfoldConfig:
 
         # -- mode / plan ---------------------------------------------------
         mode = str(params["mode"]).strip().lower()
-        if mode not in ("overlap", "cur"):
+        if mode not in ("auto", "overlap", "cur"):
             raise _gate(
                 "mode",
                 got=f"mode={mode!r}",
-                want="'overlap' (fresh-centroid overlap projection) or 'cur' (orbit-closed subset)",
-                why="only overlap and cur are implemented downfold modes",
-                fix="set mode = overlap (default) or mode = cur",
+                want="'auto' (default: 'cur' on QP-rotated parents, 'overlap' on DFT parents), 'overlap', or 'cur'",
+                why="only auto, overlap, and cur are implemented downfold modes",
+                fix="set mode = auto (default), mode = overlap, or mode = cur",
             )
         plan = str(params["plan"]).strip().lower()
         if plan == "local":
@@ -584,20 +625,11 @@ class DownfoldConfig:
                 why="there is one downfold plan",
                 fix="delete the key or set plan = auto",
             )
-        linalg = str(params.get("linalg") or "").strip().lower()
-        if linalg not in ("", "auto", "local", "distributed"):
-            raise _gate(
-                "linalg",
-                got=f"linalg={linalg!r}",
-                want="'auto', 'local', 'distributed', or empty (inherit from parent deck)",
-                why="linalg selects the dense linear-algebra routing policy for downfold eigensolves",
-                fix="set linalg = auto, local, or distributed (or omit to inherit from parent_input_file)",
-            )
 
         # -- mu_small ------------------------------------------------------
         raw_mu = str(params.get("mu_small") or "").strip().lower()
         if raw_mu in ("", "none"):
-            if mode == "overlap":
+            if mode in ("auto", "overlap"):
                 mu_small: int | str = "from_file" if centroids_small else "auto"
             else:
                 raise _gate(
@@ -610,7 +642,7 @@ class DownfoldConfig:
         elif raw_mu == "auto":
             mu_small = "auto"
         elif _MULT_RE.match(raw_mu):
-            if mode != "overlap":
+            if mode not in ("auto", "overlap"):
                 raise _gate(
                     "mu_small_multiplier_mode",
                     got=f"mu_small={raw_mu!r} with mode={mode!r}",
@@ -691,7 +723,7 @@ class DownfoldConfig:
             )
         raw_refuse = str(params.get("residual_refuse_above") or "").strip()
         if raw_refuse in ("", "None"):
-            refuse_above = None
+            refuse_above: float | None = None
         else:
             try:
                 refuse_above = float(raw_refuse)
@@ -782,7 +814,6 @@ class DownfoldConfig:
             memory_per_device_gb=mem_gb,
             write_bse_deck=bool(params["write_bse_deck"]),
             downfold_tolerance_mev=tol_mev,
-            linalg=linalg,
             verbose=bool(params["verbose"]),
         )
 
@@ -813,8 +844,6 @@ class DownfoldConfig:
             f"  report_residual   {self.report_residual}",
             f"  write_bse_deck    {self.write_bse_deck}",
         ]
-        if self.linalg:
-            lines.append(f"  linalg            {self.linalg}")
         if self.centroids_file_small:
             lines.append(f"  small centroids   {self.centroids_file_small}")
         if self.parent_centroids_file:

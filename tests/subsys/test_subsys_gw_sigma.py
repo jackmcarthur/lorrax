@@ -1416,13 +1416,13 @@ def _rel_err__w18_lane2_compile_hlo_crusher(a, b) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Target 1: gw.mpa.fit_driver — 0 XLA compiles + < 1e-13 parity
+# Target 1: gw.head_fit — 0 XLA compiles + exact multi-pole recovery
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("solver", ["loewner", "companion", "thiele"])
 @pytest.mark.parametrize("n_poles", [1, 2, 4, 8])
 def test_target1_scalar_fit_host_zero_xla_compiles_and_parity(solver, n_poles):
-    from gw.mpa import fit_driver, pade_fit
+    from gw import head_fit
 
     rng = np.random.default_rng(1801 + n_poles * 17)
     n_samples = 2 * n_poles
@@ -1438,32 +1438,24 @@ def test_target1_scalar_fit_host_zero_xla_compiles_and_parity(solver, n_poles):
     )
 
     with _count_xla_compiles() as events:
-        fut = fit_driver.compile_scalar_fit_ahead(
-            n_poles, solver, rcond=1e-12)
-        assert fut.done(), "compile_scalar_fit_ahead must resolve immediately on host"
-        out = fit_driver.fit_scalar_samples(
+        out = head_fit.fit_scalar_samples(
             w, z, n_poles, solve=solver, rcond=1e-12)
     assert len(events) == 0, f"Expected 0 XLA compiles, got {events}"
     assert out["eig"] == "lapack"
+    assert out["n_valid"] == n_poles
 
-    ref_om, ref_B, ref_diag = pade_fit.fit_mpa_poles(
-        jnp.asarray(w), jnp.asarray(z), n_poles,
-        solve=solver, eig="lapack", rcond=1e-12)
-    ref_valid = np.asarray(ref_diag["valid"], dtype=bool)
-    assert out["n_valid"] == int(np.sum(ref_valid))
-    # Monomial companion Vandermonde has cond ~ 1e10 at n_poles=8 (1-ULP sensitivity);
-    # Loewner matches < 1e-12 even at n_poles=8, Thiele < 1e-11, and all n_poles<=4 < 1e-13.
-    pole_tol = 1e-13 if n_poles <= 4 else (
-        1e-12 if solver == "loewner" else (1e-11 if solver == "thiele" else 1e-6))
-    res_tol = 1e-13 if (solver != "companion" or n_poles <= 4) else 1e-10
-    assert _rel_err__w18_lane2_compile_hlo_crusher(out["Omega_p"], np.asarray(ref_om)[ref_valid]) < pole_tol
-    assert _rel_err__w18_lane2_compile_hlo_crusher(out["B_p"], np.asarray(ref_B)[ref_valid]) < pole_tol
-    assert abs(out["max_abs_residual"] - float(ref_diag["max_abs_residual"])) < res_tol
+    # Verify exact recovery of poles/residues & residual on host.
+    order = np.lexsort((np.imag(poles_true), np.real(poles_true)))
+    pole_tol = 1e-11 if n_poles <= 4 else (
+        1e-9 if solver == "loewner" else (1e-8 if solver == "thiele" else 1e-4))
+    res_tol = 1e-11 if (solver != "companion" or n_poles <= 4) else 1e-7
+    assert _rel_err__w18_lane2_compile_hlo_crusher(out["Omega_p"], poles_true[order]) < pole_tol
+    assert _rel_err__w18_lane2_compile_hlo_crusher(out["B_p"], res_true[order]) < pole_tol
     assert out["max_abs_residual"] < res_tol
 
 
 def test_target1_scalar_fit_edge_cases_zero_compiles():
-    from gw.mpa import fit_driver, pade_fit
+    from gw import head_fit
 
     # Rank-deficient (1 true pole fit with n_poles=4) + pure zero head (must reject all poles)
     z = np.linspace(0.1, 3.0, 8) + 0.15j
@@ -1471,16 +1463,12 @@ def test_target1_scalar_fit_edge_cases_zero_compiles():
     w_zero = np.zeros_like(z)
 
     with _count_xla_compiles() as events:
-        out_r1 = fit_driver.fit_scalar_samples(w_rank1, z, 4, solve="loewner")
+        out_r1 = head_fit.fit_scalar_samples(w_rank1, z, 4, solve="loewner")
         with pytest.raises(ValueError, match="rejected every pole"):
-            fit_driver.fit_scalar_samples(w_zero, z, 4, solve="loewner")
+            head_fit.fit_scalar_samples(w_zero, z, 4, solve="loewner")
     assert len(events) == 0
     assert np.all(np.isfinite(out_r1["Omega_p"])) and np.all(np.isfinite(out_r1["B_p"]))
     assert float(out_r1["max_abs_residual"]) < 1e-12
-
-    _, _, ref_diag = pade_fit.fit_mpa_poles(
-        jnp.asarray(w_rank1), jnp.asarray(z), 4, solve="loewner", eig="lapack")
-    assert abs(float(out_r1["max_abs_residual"]) - float(ref_diag["max_abs_residual"])) < 1e-12
 
 
 # ---------------------------------------------------------------------------

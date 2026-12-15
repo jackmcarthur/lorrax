@@ -14,10 +14,8 @@ from gw.gw_config import read_lorrax_input
 
 CD_DECK = """[cohsex]
 sys_dim = 3
-compute_mode = mpa
-sigma_frequency_integration = contour_deformation
+compute_mode = cd
 head_correction = off
-linalg = local
 use_band_extrapolation = false
 """
 
@@ -35,9 +33,9 @@ def test_cd_refuses_self_consistent_and_keeps_one_shot(tmp_path):
             read(CD_DECK + extra)
         assert all(part in str(refusal.value) for part in ("got:", "want:", "why:")), refusal.value
     for extra in ("", "qp_solver = auto\n", "qp_solver = one_shot_dft\n"):
-        assert read(CD_DECK + extra)["sigma_frequency_integration"] == "contour_deformation"
-    pole = read("[cohsex]\nsys_dim = 3\ncompute_mode = mpa\nqp_solver = self_consistent\n")
-    assert pole["sigma_frequency_integration"] == "pole_model"
+        assert read(CD_DECK + extra)["compute_mode"] == "cd"
+    pole = read("[cohsex]\nsys_dim = 3\ncompute_mode = tangential\nqp_solver = self_consistent\n")
+    assert pole["compute_mode"] == "tangential"
 
 
 # ==========================================================================

@@ -19,6 +19,14 @@ TILE_BYTES = 1 << 30
 #: Bounds for budget-scaled tile caps (:func:`static_cap_bytes` / :func:`scaled_tile_bytes`).
 MIN_SCALED_TILE_BYTES = 512 << 20
 MAX_SCALED_TILE_BYTES = 4 << 30
+#: Single-buffered PJRT pinned H2D/D2H staging cap (512 MiB).
+PJRT_H2D_CHUNK_BYTES = 512 << 20
+#: Double-buffered / per-rank host/disk strip cap (256 MiB).
+PJRT_DOUBLE_BUF_BYTES = 256 << 20
+#: Collective HDF5 / Lustre / scratch stripe size (64 MiB).
+IO_STRIPE_BYTES = 64 << 20
+#: CPU L2 scan / POSIX chunk / zero-tile fast-path (16 MiB).
+CPU_SCAN_CHUNK_BYTES = 16 << 20
 
 
 def static_cap_bytes(fraction: float = 0.03, *, floor: int = MIN_SCALED_TILE_BYTES,
@@ -88,6 +96,10 @@ __all__ = [
     "TILE_BYTES",
     "MIN_SCALED_TILE_BYTES",
     "MAX_SCALED_TILE_BYTES",
+    "PJRT_H2D_CHUNK_BYTES",
+    "PJRT_DOUBLE_BUF_BYTES",
+    "IO_STRIPE_BYTES",
+    "CPU_SCAN_CHUNK_BYTES",
     "static_cap_bytes",
     "scaled_tile_bytes",
     "tile_units",

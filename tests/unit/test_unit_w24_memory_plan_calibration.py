@@ -18,7 +18,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     anchor = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=5057, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -32,7 +32,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     p60 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=960, nb_chi=20032, n_mu=59648, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -50,7 +50,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     p73 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -71,7 +71,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     p73_notrs = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=False,
         persist_w0=True, write_zeta_file=False,
     )
@@ -92,7 +92,7 @@ def test_w24d_cpu_memory_plan_labels_and_unified_ram():
     plan_cpu = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
         mesh_shape=(6, 6), budget_bytes=104e9, limit_bytes=128e9, total_bytes=128e9,
-        linalg="distributed", backend="CPU", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CPU", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -110,7 +110,7 @@ def test_w24d_cpu_memory_plan_labels_and_unified_ram():
     plan_small_cpu = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=104e9, limit_bytes=128e9, total_bytes=128e9,
-        linalg="distributed", backend="CPU", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CPU", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -135,30 +135,20 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     plan_btrs = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20000, n_mu=59648, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=73.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=False,
         persist_w0=True, write_zeta_file=False,
     )
     sig_inv_b = min(p.bytes() for _, p in inv_btrs["Sigma tau sweep"])
     plan_sig = next(s for s in plan_btrs.stages if s.name == "4. Self-energy Sigma")
     assert abs(sig_inv_b - plan_sig.peak_bytes) / 1e9 < 1.0
-    # stage_prices(linalg="auto") prices pre-ctx1 (contexts = ctx1+ctx2 including P=16 peer NCCL),
-    # while linalg="distributed" uses post-ctx1 (ctx1_pending = 0.0 GB), matching
-    # build_gw_memory_plan(linalg="distributed") to the exact byte (0.0 B)!
-    from gw.stage_inventory import _platform_contexts
-    ctx_p16 = sum(_platform_contexts("CUDA", ranks=16))
+    # stage_prices and build_gw_memory_plan agree to the exact byte (0.0 B), both
+    # pricing pending distributed context (+3.6 GB on CUDA) identically.
     chi_inv_b = min(p.bytes() for _, p in inv_btrs["chi0"])
     w_inv_b = next(p.bytes() for name, p in inv_btrs["W"] if "dist" in name)
     persist_inv_b = min(p.bytes() for _, p in inv_btrs["W persist"])
     plan_w = next(s for s in plan_btrs.stages if s.name == "3. Screening chi0 & W")
-    assert abs(max(chi_inv_b, w_inv_b - ctx_p16, persist_inv_b) - plan_w.peak_bytes) < 1.0
-    inv_btrs_dist = stage_prices(
-        d_btrs, 16, mesh_shape=(4, 4), platform="CUDA", budget=63.4e9, linalg="distributed"
-    )
-    w_inv_dist = next(p.bytes() for name, p in inv_btrs_dist["W"] if "dist" in name)
-    chi_inv_dist = min(p.bytes() for _, p in inv_btrs_dist["chi0"])
-    persist_inv_dist = min(p.bytes() for _, p in inv_btrs_dist["W persist"])
-    assert max(chi_inv_dist, w_inv_dist, persist_inv_dist) == plan_w.peak_bytes
+    assert max(chi_inv_b, w_inv_b, persist_inv_b) == plan_w.peak_bytes
 
     # Also verify exact W-dominated Tier-2 parity (nq=2 so 4M + F + lu_t2 > QM + F + window):
     d_t2w = Deck(
@@ -167,28 +157,23 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
     inv_t2w = stage_prices(d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=14.5e9)
-    inv_t2w_dist = stage_prices(
-        d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=14.5e9, linalg="distributed"
-    )
     plan_t2w = mp.build_gw_memory_plan(
         nk=4, n_parent=2, nq_irr=2, nb_sigma=400, nb_chi=4000, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=14.5e9, limit_bytes=18.0e9, total_bytes=20.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=80000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=80000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(96, 96, 96), kgrid=(2, 2, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
     w_t2_inv = next(p.bytes() for name, p in inv_t2w["W"] if "dist" in name)
-    w_t2_inv_dist = next(p.bytes() for name, p in inv_t2w_dist["W"] if "dist" in name)
     plan_w_t2 = next(s for s in plan_t2w.stages if s.name == "3. Screening chi0 & W")
     assert "T2" in plan_w_t2.bottleneck
-    assert abs((w_t2_inv - ctx_p16) - plan_w_t2.peak_bytes) < 1.0
-    assert w_t2_inv_dist == plan_w_t2.peak_bytes
+    assert w_t2_inv == plan_w_t2.peak_bytes
 
     # Aud3 #7 & #14: CPU device_passes accounts for psi_dev > 0 and prints "node share".
     plan_cpu = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20000, n_mu=73216, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=45.0e9, limit_bytes=55.0e9, total_bytes=55.0e9,
-        linalg="distributed", backend="CPU", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CPU", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -201,7 +186,7 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     plan_t12 = mp.build_gw_memory_plan(
         nk=16, n_parent=16, nq_irr=16, nb_sigma=256, nb_chi=4000, n_mu=32000, nspinor=1,
         mesh_shape=(2, 4), budget_bytes=63.4e9, limit_bytes=73.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=120000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=120000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(64, 64, 48), kgrid=(4, 4, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -232,13 +217,18 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     plan_rocm = mp.build_gw_memory_plan(
         nk=3072, n_parent=512, nq_irr=512, nb_sigma=40, nb_chi=200, n_mu=4096, nspinor=1,
         mesh_shape=(2, 2), budget_bytes=66.35e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="ROCM", ngkmax=10000, compute_mode="gn_ppm",
+        backend="ROCM", ngkmax=10000, compute_mode="gn_ppm",
         sys_dim=3, fft_grid=(32, 32, 32), kgrid=(16, 16, 12), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
     plan_sig_rocm = next(s for s in plan_rocm.stages if s.name == "4. Self-energy Sigma")
-    assert min(p.bytes() for _, p in inv_rocm["Sigma tau sweep"]) == plan_sig_rocm.peak_bytes
-    assert plan_sig_rocm.peak_bytes <= 66.35e9 and "axis" in plan_sig_rocm.bottleneck
+    sig_rocm_inv = max(
+        min(p.bytes() for _, p in inv_rocm[k])
+        for k in ("Sigma exchange", "GN-PPM fit", "Sigma tau sweep")
+    )
+    assert sig_rocm_inv == plan_sig_rocm.peak_bytes
+    assert plan_sig_rocm.peak_bytes <= 66.35e9
+    assert any("axis" in p.xla.source for _, p in inv_rocm["Sigma tau sweep"])
     # Wave 28E: at 70 GB budget (0.84*70 = 58.8 GB), ROCm's 1x1 axis (62.77 GB) crosses
     # the 0.84 headroom gate and upgrades cleanly to 2D sub-tile axis (< 58.8 GB), while CPU
     # (no 2D sub-tile path) falls back to 1x1 axis (66.12 GB <= 70 GB).
@@ -347,7 +337,7 @@ def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
     plan_73k = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -448,7 +438,7 @@ def test_w24h_audit_ha_t3_bhost_will1q_rect_mesh_and_host_peak():
     plan_vq = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=400, nb_chi=2000, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=20.0e9, limit_bytes=25.0e9, total_bytes=30.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=40000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=40000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(96, 96, 96), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -477,7 +467,7 @@ def test_w24j_host_peak_calibration_ng_zeta_3qm_and_35qm_spill():
     p_8x8 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=5057, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=32.0e9, limit_bytes=36.0e9, total_bytes=40.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=151000, ng_zeta=45000,
+        backend="CUDA", ngkmax=151000, ng_zeta=45000,
         compute_mode="gn_ppm", sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1),
         trs_allowed=True, persist_w0=True, write_zeta_file=False,
     )
@@ -514,7 +504,7 @@ def test_w24j_host_peak_calibration_ng_zeta_3qm_and_35qm_spill():
     p_spill = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9, total_bytes=85.0e9,
-        linalg="distributed", backend="CUDA", ngkmax=151000, ng_zeta=30000,
+        backend="CUDA", ngkmax=151000, ng_zeta=30000,
         compute_mode="gn_ppm", sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1),
         trs_allowed=True, persist_w0=True, write_zeta_file=False,
     )
@@ -541,7 +531,7 @@ def test_w24j_host_peak_calibration_ng_zeta_3qm_and_35qm_spill():
     )
     cfg_stub = SimpleNamespace(
         compute_mode=SimpleNamespace(value="gn_ppm"),
-        backend=SimpleNamespace(linalg="distributed"),
+        backend=SimpleNamespace(),
         head=SimpleNamespace(zeta_cutoff=20.0),
         sc=SimpleNamespace(eigh="auto", force_distributed_eigh=False),
         sys_dim=2, bispinor=False, write_restart_tensors=True,
@@ -586,7 +576,7 @@ def test_w24k_sigma_k_slabs_clamp_and_stage_inventory_parity():
     plan_tight = mp.build_gw_memory_plan(
         nk=36, n_parent=19, nq_irr=19, nb_sigma=400, nb_chi=1600, n_mu=940, nspinor=1,
         mesh_shape=(2, 2), budget_bytes=0.25e9, limit_bytes=0.30e9, total_bytes=0.35e9,
-        linalg="distributed", backend="CUDA", ngkmax=40000, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=40000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(64, 64, 48), kgrid=(6, 6, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
@@ -616,7 +606,7 @@ def test_w24k_sigma_k_slabs_clamp_and_stage_inventory_parity():
     plan_one = mp.build_gw_memory_plan(
         nk=4, n_parent=2, nq_irr=2, nb_sigma=4, nb_chi=8, n_mu=4, nspinor=1,
         mesh_shape=(4, 1), budget_bytes=100.0, limit_bytes=100.0, total_bytes=100.0,
-        linalg="distributed", backend="CUDA", ngkmax=64, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=64, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(8, 8, 8), kgrid=(2, 2, 1), trs_allowed=True,
         persist_w0=False, write_zeta_file=False,
     )
@@ -630,7 +620,7 @@ def test_w24k_sigma_k_slabs_clamp_and_stage_inventory_parity():
     plan_two = mp.build_gw_memory_plan(
         nk=4, n_parent=2, nq_irr=2, nb_sigma=4, nb_chi=8, n_mu=4, nspinor=1,
         mesh_shape=(2, 2), budget_bytes=100.0, limit_bytes=100.0, total_bytes=100.0,
-        linalg="distributed", backend="CUDA", ngkmax=64, compute_mode="gn_ppm",
+        backend="CUDA", ngkmax=64, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(8, 8, 8), kgrid=(2, 2, 1), trs_allowed=True,
         persist_w0=False, write_zeta_file=False,
     )

@@ -857,7 +857,7 @@ def test_w28b_5_memory_plan_80ry_86910_p16_1x_psi_no_spikes():
         plan = build_gw_memory_plan(
             nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=86910,
             nspinor=1, mesh_shape=(4, 4), budget_bytes=budget, limit_bytes=75.0e9,
-            total_bytes=85.0e9, linalg="distributed", backend="CUDA",
+            total_bytes=85.0e9, backend="CUDA",
             ngkmax=724454, ng_zeta=180000, fft_grid=(180, 180, 72),
             kgrid=(3, 3, 1), compute_mode="gn_ppm", trs_allowed=True,
             sys_dim=2, persist_w0=True, include_hartree=True,
@@ -885,14 +885,14 @@ def test_w28b_5_memory_plan_80ry_86910_p16_1x_psi_no_spikes():
     chi = chi0_route(deck, 16, budget=budget, mesh_shape=(4, 4), v_on_host=True, platform="CUDA")
     assert chi["subtile_2d"] == (3, 2)
     assert float(chi["residents"] + chi["xla"]) <= 46.0e9
-    prices = stage_prices(deck, 16, mesh_shape=(4, 4), platform="CUDA", budget=budget, linalg="distributed")
+    prices = stage_prices(deck, 16, mesh_shape=(4, 4), platform="CUDA", budget=budget)
     assert dict(prices["W"])["distributed"].bytes() <= 49.0e9
     assert dict(prices["Sigma tau sweep"])["only"].bytes() <= 50.2e9
 
     # Non-square mesh and bispinor (ns=4) MUST keep 2x psi_parent automatically!
     plan_rect = build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=86910,
-        nspinor=1, mesh_shape=(8, 2), budget_bytes=budget, linalg="distributed",
+        nspinor=1, mesh_shape=(8, 2), budget_bytes=budget,
         backend="CUDA", ngkmax=724454, fft_grid=(180, 180, 72), kgrid=(3, 3, 1),
         compute_mode="gn_ppm",
     )
@@ -901,7 +901,7 @@ def test_w28b_5_memory_plan_80ry_86910_p16_1x_psi_no_spikes():
 
     plan_bisp = build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=64, nb_chi=256, n_mu=1024,
-        nspinor=4, mesh_shape=(2, 2), budget_bytes=budget, linalg="distributed",
+        nspinor=4, mesh_shape=(2, 2), budget_bytes=budget,
         backend="CUDA", ngkmax=10000, fft_grid=(32, 32, 32), kgrid=(3, 3, 1),
         compute_mode="gn_ppm",
     )

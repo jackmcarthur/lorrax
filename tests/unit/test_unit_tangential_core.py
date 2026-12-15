@@ -585,7 +585,6 @@ def test_cri3_p16_staged_eigh_no_double_charge_and_nq1_supercell_gate():
     from gw import tangential_capacity as tc
     from gw import tangential_constructor as tcon
     from gw import tangential_execution as te
-    from gw.gw_config import linalg_resolution
     from gw.tangential_recipe import CapacityLedger
 
     class _FakeCudaDevice:
@@ -631,7 +630,7 @@ def test_cri3_p16_staged_eigh_no_double_charge_and_nq1_supercell_gate():
     s_inf = ledger.reserve("inf", resident_bytes_per_rank=held_inf, workspace_bytes_per_rank=0, book=False)
     s_ret = ledger.reserve("ret", resident_bytes_per_rank=retained, workspace_bytes_per_rank=0, book=False)
     live_after_free = (s_inf["stage"], s_ret["stage"])
-    res_local = linalg_resolution({"linalg": "local"})
+    res_local = None
 
     with (
         patch.object(tc, "_local_eigenplan", return_value=fake_local),

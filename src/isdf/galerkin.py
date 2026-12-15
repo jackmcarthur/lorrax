@@ -1675,13 +1675,11 @@ def _quadrature_metric(phi, labels, *, block_bytes: int = QUADRATURE_BLOCK_BYTES
     return w, _weighted_gram(phi, w, mesh_xy)
 
 
-def _loewdin(gram, *, mesh_xy=None, n_bands=None, batched_route: str = "auto"):
+def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     """Distributed ``G^{-1/2}`` per k and ``max_k ||G_k - 1||_2``.
 
     A Gram whose smallest eigenvalue is within ``nb`` ulp of its largest
     is singular to roundoff and is refused. Dummy band pads have G=1.
-    ``batched_route='face'`` forces whole-mesh distributed eigensolves (honoring
-    ``linalg = distributed``) without local ``batch_reshard``.
     """
     from common.collectives import single_device_mesh
     from common.gpu_utils import shared_device_room
@@ -1692,12 +1690,9 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None, batched_route: str = "auto"):
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if not isinstance(gram, jax.Array):
         gram = device_put_process_local(gram, face)
-    route_norm = str(batched_route).strip().lower()
-    plan_route = "auto" if route_norm == "face" else route_norm
-    plan_room = None if route_norm == "face" else shared_device_room('nodal band Gram eigh')
     vals, vecs = linalg_plan('eigh', mesh_xy, backend='distributed',
-        n=int(gram.shape[-1]), batched_route=plan_route,
-        budget_bytes=plan_room).batched(gram)
+        n=int(gram.shape[-1]), batched_route='auto',
+        budget_bytes=shared_device_room('nodal band Gram eigh')).batched(gram)
     vals_host = np.asarray(gather_to_host(vals))
     floor = nb * np.finfo(np.float64).eps * np.abs(vals_host).max(axis=-1)
     if not np.all(vals_host > floor[:, None]):
@@ -2179,7 +2174,6 @@ def fit_galerkin_basis(
         extra_rank_pad: int = 0,
         rank_record_fn=None,
         k_storage: str = "ibz",
-        batched_route: str = "auto",
         need_backmap: bool = True,
         progress_fn=None,
 ) -> GalerkinBasis:
@@ -2305,8 +2299,7 @@ def fit_galerkin_basis(
         try:
             w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy,
                                          k_weights=k_weights)
-            inv_half, eps = _loewdin(
-                gram, mesh_xy=mesh_xy, n_bands=nb, batched_route=batched_route)
+            inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
             del gram
         except ValueError:
             if not can_expand:
@@ -2339,8 +2332,7 @@ def fit_galerkin_basis(
                         exp_phi, exp_labels, mesh_xy=mesh_xy,
                         k_weights=k_weights)
                     exp_inv_half, exp_eps = _loewdin(
-                        exp_gram, mesh_xy=mesh_xy, n_bands=nb,
-                        batched_route=batched_route)
+                        exp_gram, mesh_xy=mesh_xy, n_bands=nb)
                     del exp_gram
                 except ValueError:
                     del exp_phi
@@ -2521,14 +2513,12 @@ def _psi_matrix(psi, mesh, bands):
 
 
 def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
-                      coefficient_blocks=None, batched_route: str = "auto"):
+                      coefficient_blocks=None):
     """Face factor ``B B^H = G^+`` of the coefficient node Gram.
 
     Coefficient blocks, normal products, eigensystems and the inverse factor
     stay tiled over the mesh. Only the linear diagonal and eigenvalues are
     replicated. The relative eigenvalue cutoff remains ``refit_rcond**2``.
-    ``batched_route='face'`` forces whole-mesh distributed eigensolves (honoring
-    ``linalg = distributed``) without local ``batch_reshard``.
     """
     from common.gpu_utils import shared_device_room
     from distrib_la import plan as linalg_plan
@@ -2544,11 +2534,9 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
         gram = _run_priced('Galerkin refit node Gram', add_gram,
                            (block, gram), mesh_xy)
     unit, scale = _normalize_gram_kernel(mesh_xy, n_nodes)(gram)
-    route_norm = str(batched_route).strip().lower()
-    plan_route = "auto" if route_norm == "face" else route_norm
-    plan_room = None if route_norm == "face" else shared_device_room('Galerkin node Gram eigh')
     lam, vec = linalg_plan('eigh', mesh_xy, backend='distributed', n=n,
-                           batched_route=plan_route, budget_bytes=plan_room).batched(unit)
+                           batched_route='auto',
+                           budget_bytes=shared_device_room('Galerkin node Gram eigh')).batched(unit)
     cut = jnp.asarray(float(basis.refit_rcond) ** 2, dtype=jnp.float64)
     return _gram_factor_kernel(mesh_xy, n_nodes)(lam, vec, scale, cut)
 
@@ -2574,8 +2562,7 @@ def _zeta_kernel(mesh: Mesh, nspinor: int):
 def iter_galerkin_rchunks(
         source, basis: GalerkinBasis, meta, mesh_xy: Mesh, *,
         r_chunk_ranges, retained_band_range: tuple[int, int],
-        receipt: dict | None = None,
-        batched_route: str = "auto"):
+        receipt: dict | None = None):
     """Yield bounded basis rows and requested WFN rows together.
 
     The least-squares rows of the coefficient space on the grid,
@@ -2625,8 +2612,7 @@ def iter_galerkin_rchunks(
         band_range=(int(lo) - b_start, int(hi) - b_start), band_carrier=bc)
         for lo, hi in source.band_chunk_ranges]
     factor = _node_gram_factor(basis, nspinor=nspinor, mesh_xy=mesh_xy,
-                               coefficient_blocks=phis,
-                               batched_route=batched_route)
+                               coefficient_blocks=phis)
     n_face = int(factor.shape[1])
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     p = int(mesh_xy.shape['x'])

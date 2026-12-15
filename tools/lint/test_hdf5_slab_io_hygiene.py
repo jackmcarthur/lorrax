@@ -52,8 +52,6 @@ _LEGACY_H5PY_OPEN_RATCHET: dict[str, int] = {
     "src/bandstructure/htransform.py": 1,
     "src/bse/absorption_common.py": 1,
     "src/bse/bse_io.py": 1,
-    "src/bse/bse_w_exact.py": 1,
-    "src/bse/dump_window_dipoles.py": 1,
     "src/file_io/qp_wfn.py": 1,
     "src/gw/ppm_pipeline.py": 1,
     "src/psp/run_sternheimer.py": 1,

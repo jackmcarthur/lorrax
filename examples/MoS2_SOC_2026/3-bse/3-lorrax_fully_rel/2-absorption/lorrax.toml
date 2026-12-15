@@ -1,0 +1,38 @@
+[system]
+coulomb_truncation = "slab"
+kgrid = [3, 3, 1]
+
+[gw]
+calculation = "g0w0"
+frequency_dependence = "hl_ppm"
+number_bands = 200
+nval = 26
+ncond = 22
+sigma_omega_range = [-65.0, 14.0]
+broadening = 0.25
+band_extrapolation = false
+centroids_file = "centroids.txt"
+
+[bse]
+nval = 6
+ncond = 8
+number_cond_bands_coarse = 22
+kgrid_fine = [8, 8, 1]
+kshift_fine = [0.47, 0.37, 0.0]
+eqp_corrections = "eqp_co.dat"
+dipole_file = "dipole.h5"
+use_velocity = true
+polarization = [1, 1, 0]
+number_eigenvalues = 3072
+write_eigenvectors = -1
+broadening_type = "gaussian"
+energy_resolution = 0.15
+omega_range_ev = [0.0, 17.0, 0.01]
+
+[expert]
+zeta_nband = 200
+ppm_invalid_mode = "static_limit"
+ppm_omega_p = 200.0
+mc_average_vcoul_body = false
+davidson_m_max = 6144
+davidson_margin = 0

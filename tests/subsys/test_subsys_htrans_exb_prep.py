@@ -242,7 +242,8 @@ def test_htransform_svqb_ws_fft_q_local_parseval_and_galerkin_cache(mesh2x2, tmp
     e1 = wf.put_rep(np.arange(-3.0, 2.0)[:, None], mesh2x2); q_ex = bse_setup.uniform_kgrid_frac((2, 2, 2), (0.1, -0.2, 0.0))
     with xla_reference():
         og = bse_setup.compute_wfns_fi(ctilde=c1, B_at_mu=b1, enk_sigma=e1, kgrid_co=(1, 1, 1), kgrid_fine=(2, 2, 2), kgrid_shift=(0.1, -0.2, 0.0), band_window_fi=(0, 3), mesh_xy=mesh2x2, batch_size=8, return_coeffs=True)
-        oe = bse_setup.compute_wfns_fi(ctilde=c1, B_at_mu=b1, enk_sigma=e1, kgrid_co=(1, 1, 1), q_list=q_ex, band_window_fi=(0, 3), mesh_xy=mesh2x2, batch_size=4, return_coeffs=True, use_low_mem_eigh=True)
+        with patch.dict(os.environ, {"LORRAX_FORCE_DISTRIBUTED_LA": "1"}):
+            oe = bse_setup.compute_wfns_fi(ctilde=c1, B_at_mu=b1, enk_sigma=e1, kgrid_co=(1, 1, 1), q_list=q_ex, band_window_fi=(0, 3), mesh_xy=mesh2x2, batch_size=4, return_coeffs=True)
     np.testing.assert_allclose(wf.gather(og.enk_full), wf.gather(oe.enk_full), atol=1e-12)
 
     # 6. H1/H2 lean read_galerkin_basis + galerkin_basis_cache_path + resolve_qp_hamiltonian_state SlabIO + H5 report timings

@@ -677,7 +677,7 @@ def test_qsgw_head_2d_sys_dim_closes_hl_head_3d_only_bypass():
     )
     S_arr = np.zeros((1, 3, 3), dtype=np.complex128)
     S_arr[0] = np.diag([-0.05, -0.05, 0.0])
-    with patch("gw.vcoul.compute_q0_averages_screened", return_value=(12.0 + 0.0j, [4.0 + 0.0j])):
+    with patch("gw.head_correction.compute_q0_averages_screened", return_value=(12.0 + 0.0j, [4.0 + 0.0j])):
         samples_2d = qh.head_samples_from_s(
             S_arr, [0.0j], wfn=None, meta=meta_2d, config=cfg_full
         )

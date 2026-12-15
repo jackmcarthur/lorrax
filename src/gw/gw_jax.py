@@ -556,7 +556,7 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None, *, include_fourier_pair: b
         # even in tangential mode.
         minimax = (
             cm in (ComputeMode.COHSEX, ComputeMode.GN_PPM,
-                   ComputeMode.HL_PPM, ComputeMode.MPA)
+                   ComputeMode.HL_PPM, ComputeMode.CD)
             or (tangential and write_restart)
         )
         plane_spec, fourier_pair = None, None
@@ -853,7 +853,8 @@ def _prepare_isdf_carriers(
             solve_oneshot_occupations(
                 config, wfn, wfns, material_class, mesh_xy=mesh_xy, print_fn=print0)
             if (qp_solver is not QPSolver.SELF_CONSISTENT
-                and (mode.is_pole_route or mode is ComputeMode.X_ONLY)) else None)
+                and (mode.is_pole_route or mode is ComputeMode.CD
+                     or mode is ComputeMode.X_ONLY)) else None)
         if oneshot_occupation_state is not None:
             from common.production_report import emit_milestone
             log.debug(
@@ -978,12 +979,9 @@ def _prepare_oneshot_response(
                 config, quad, material_class=material_class,
                 tangential_recipe=getattr(meta, "tangential_recipe", None),
                 include_static_g0=False)
-            oneshot_head_requests = None if mode.is_pole_route else _reqs
+            oneshot_head_requests = None if (mode.is_pole_route or mode is ComputeMode.CD) else _reqs
             oneshot_omegas = np.asarray(_head_omegas, dtype=np.complex128)
-            reused_mpa_fit_owns_head = (
-                mode.is_pole_route
-                and config.mpa.fit_reuse_file is not None)
-            if oneshot_omegas.size and not reused_mpa_fit_owns_head:
+            if oneshot_omegas.size:
                 with timing.section("gw.head_dft") as _sec_head:
                     oneshot_head_response = build_dft_head_response(
                         wfns_sigma, oneshot_omegas,
@@ -1005,14 +1003,6 @@ def _prepare_oneshot_response(
                     "  head_correction=full: built direct DFT response and "
                     "head/body wings on the chi0 transition manifold; finalizing "
                     "once against the resident W(Gamma).")
-            elif oneshot_omegas.size:
-                emit_head_dft_summary(
-                    None, config=config, meta=meta,
-                    skipped_source=str(config.mpa.fit_reuse_file))
-                log.debug(
-                    "  MPA fit reuse: deferring to the stored finalized full head; "
-                    "skipped the redundant direct DFT head/body-wing allocation. "
-                    "The live fit and sampling plan will still be authenticated.")
         # Drain any still-open Stage-1 async restart write session strictly before
         # Stage-2 screening, disk_backed_v/w0 readers, or SlabIO(mode='a') appends.
         _close_isdf_restart_sessions(_isdf_ref)
@@ -1148,8 +1138,6 @@ def _run_oneshot_screening(
                     wf_binding_transverse=isdf.wf_binding_transverse,
                     wfn_fingerprint_binding=isdf.wfn_fingerprint_binding,
                     energy_reference=e_ref,
-                    dyson_solver=config.backend.w_dyson_solver,
-                    distrib_la_batched_route=config.backend.distrib_la_batched_route,
                     print_fn=print0)
                 _W_charge = None
                 if not _dynamic_packed:
@@ -1208,11 +1196,8 @@ def _screening_result(W_by_role, V_q, config, mode):
 	if mode is ComputeMode.TANGENTIAL or "tangential" in W_by_role:
 		head = " + q->0 head" if config.head.correction is HeadCorrection.FULL else ""
 		return f"W(q, omega) tangential model{head} ready"
-	if "cd_stream" in W_by_role:
+	if mode is ComputeMode.CD or "cd_stream" in W_by_role:
 		return f"CD streaming W(q, z) configured on {_n_q_of(V_q)} q (evaluated in Stage 3)"
-	if mode is ComputeMode.MPA or "mpa_fit" in W_by_role:
-		n_p = int(getattr(getattr(config, "mpa", None), "n_poles", 0) or 0)
-		return f"MPA fit ({n_p} poles) ready on {_n_q_of(V_q)} q"
 	roles = _screening_roles(W_by_role, config, mode)
 	if not roles:
 		return "screened response built"
@@ -1338,6 +1323,7 @@ def _prepare_static_head(config, do_screened, head_resolver, meta, mode,
                 static_head_terms = _compute_static_head(
                     head_resolver, meta, do_screened,
                     require_screened=(do_screened and not mode.is_pole_route
+                                      and mode is not ComputeMode.CD
                                       and qp_solver is not QPSolver.SELF_CONSISTENT),
                     occupation_state=occupation_state)
     return (static_head_terms)
@@ -1794,9 +1780,47 @@ def _sigma_output_fields(
     return (e_eval_ev, efermi_dft_ev, final_static_head_terms, grid_debug, h_transverse, head_at_dft_ry, omega_dft_rel_ev, photon_head_sigma_basis, photon_head_sigma_diag_tskn_ry, sig_coh, sig_h, sig_h_scalar, sig_sx, sig_x, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev, sigma_lorentz_skij_ry, sigma_omega_h5_path, sigma_total, sigma_xc_at_dft_ev)
 
 
+def _host_eigh_broadcast_rank0(H_qp: np.ndarray, mesh_xy) -> tuple[np.ndarray, np.ndarray]:
+    """Run small host ``np.linalg.eigh(H_qp)`` on rank 0 only and broadcast ``(E, U)``.
+
+    Prevents degenerate/sign-flip eigenvector gauge divergence across ranks when
+    multiple processes rotate disjoint slices of ``WFN_qp.h5``.
+    """
+    import numpy as np
+    from common.collectives import (
+        agree_io_error,
+        broadcast_from_process,
+        process_count,
+        process_rank,
+    )
+
+    nk_h, nb_h = int(H_qp.shape[0]), int(H_qp.shape[1])
+    world = process_count()
+    if world <= 1:
+        e_loc, u_loc = np.linalg.eigh(H_qp)
+        return (
+            np.ascontiguousarray(e_loc, dtype=np.float64),
+            np.ascontiguousarray(u_loc, dtype=np.complex128),
+        )
+    err = None
+    e_loc = np.zeros((nk_h, nb_h), dtype=np.float64)
+    u_loc = np.zeros((nk_h, nb_h, nb_h), dtype=np.complex128)
+    if process_rank() == 0:
+        try:
+            e_r0, u_r0 = np.linalg.eigh(H_qp)
+            e_loc = np.ascontiguousarray(e_r0, dtype=np.float64)
+            u_loc = np.ascontiguousarray(u_r0, dtype=np.complex128)
+        except BaseException as exc:  # noqa: BLE001
+            err = exc
+    agree_io_error(err, path="H_qp", stage="gw_jax.host_eigh_rank0")
+    e_out = broadcast_from_process(e_loc, src_rank=0, mesh=mesh_xy)
+    u_out = broadcast_from_process(u_loc, src_rank=0, mesh=mesh_xy)
+    return e_out, u_out
+
+
 def _diagonalize_qp_hamiltonian(
         band_slices, config, input_dir, kin_ion, mesh_xy, print0, qp_solver, sigma_total, wfn,
-        sc_result=None, *, stages):
+        sc_result=None, *, stages, sym=None, sigma_kset=None):
     """Produce the QP eigensystem and initialize output timing.
 
     SC: the accepted map's spectrum, as the SC driver wrote it to eqp0/eqp1
@@ -1813,11 +1837,11 @@ def _diagonalize_qp_hamiltonian(
         qp_eigh,
         qp_hamiltonian_sum,
     )
+    from lxkit import memory as _lx_mem
     _sc_cfg = getattr(config, "sc", None)
-    _requested_eigh = str(getattr(_sc_cfg, "eigh", "auto")).strip().lower()
     _force_dist_qp = bool(
         getattr(_sc_cfg, "force_distributed_eigh", False)
-        or _requested_eigh in ("cusolvermp", "scalapack", "elpa")
+        or (_lx_mem.force_distributed_la() and int(mesh_xy.size) > 1)
     )
     sanity.refuse_nonfinite("kin_ion (from kin_ion.h5)", kin_ion,
                             print_fn=print0,
@@ -1841,7 +1865,7 @@ def _diagonalize_qp_hamiltonian(
                int(np.prod(H_qp.shape)) * int(H_qp.dtype.itemsize) * 3 // max(1, int(mesh_xy.size)))
         _reason = (f"nb={int(H_qp.shape[-1])} <= 128 host LAPACK (rank-0 + bcast)"
                    if _is_host_qp else
-                   f"sc.eigh={_requested_eigh}" + (" (forced)" if _force_dist_qp else " (nb > 128 / sharded)"))
+                   ("auto (forced)" if _force_dist_qp else "auto (nb > 128 / sharded)"))
         Plan.record_routing_decision(
             stage="gw_jax.qp_bands", op="qp_eigh",
             shape=f"{tuple(H_qp.shape)} {H_qp.dtype}", workspace_bytes=_ws,
@@ -1875,6 +1899,7 @@ def _diagonalize_qp_hamiltonian(
         write_qp_wfn_oneshot(
             U_full, E_full, wfn=wfn, band_slices=band_slices,
             input_dir=input_dir, qp_solver=qp_solver, mesh=mesh_xy,
+            sym=sym, sigma_kset=sigma_kset,
             print_fn=print0)
     return (E_full, U_full, _t_out)
 
@@ -2134,6 +2159,8 @@ def _write_gw_results(
             dims=f"U_mnk ({_u_sh}), E_qp ({_e_sh})",
         )
         rotations_written = True
+    from common.collectives import rank0_transaction
+
     def _write_rank0_outputs():
         write_freq_debug(
             results, config=config,
@@ -2173,8 +2200,9 @@ def _write_gw_results(
         )
         timing.record("gw_jax.output", time.perf_counter() - _t_out)
 
-    from common.collectives import rank0_transaction
-    rank0_transaction(input_dir, stage="gw.write_results", write=_write_rank0_outputs)
+    rank0_transaction(
+        input_dir, stage="gw_jax.write_results", write=_write_rank0_outputs,
+    )
     if one_shot:
         write_oneshot_sigma_lorentz(
             config, input_dir, sigma_result, sym, band_slices, print0)
@@ -2292,7 +2320,10 @@ def _published_artifacts(rows):
 
 def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
                       sigma_result=None):
-    """Produce the report rows for consumed and generated files."""
+    """Produce the report rows for consumed and generated files (rank 0 only)."""
+    from common.collectives import process_rank
+    if process_rank() != 0:
+        return []
     raw_columns = getattr(
         sigma_result, "sigma_c_at_dft_diag_unextrap_ev", None) is not None
     _file_rows = [
@@ -2343,9 +2374,6 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
         _hall_f = getattr(config.paths, "static_gauge_hall_file", None)
         if _hall_f and os.path.exists(_hall_f):
             _file_rows.insert(5, ("static gauge Hall", "read", str(_hall_f)))
-    _mpa_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
-    if _mpa_reuse and os.path.exists(_mpa_reuse):
-        _file_rows.insert(5, ("reused MPA fit", "read", str(_mpa_reuse)))
     _init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
     if _init_rot and os.path.exists(_init_rot):
         _file_rows.insert(5, ("SC initial QP rotations", "read", str(_init_rot)))
@@ -2356,8 +2384,7 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
     if _hub_occ and os.path.exists(_hub_occ):
         _file_rows.insert(5, ("DFT+U occupations", "read", str(_hub_occ)))
     _wfn_qp = os.path.join(input_dir, "WFN_qp.h5")
-    # The row is shown when the file was written, or when the deck asked for
-    # it (write_wfn_h5 is on by default, and the one-shot writer may skip it).
+    # Shown when the file was written or explicitly requested via write_wfn_h5.
     _wfn_qp_asked = "write_wfn_h5" in (getattr(config, "raw_input_keys", ()) or ())
     if bool(config.debug.write_wfn_h5) and (os.path.exists(_wfn_qp) or _wfn_qp_asked):
         _file_rows.append((QP_WFN_FILE_ROLE,
@@ -2803,7 +2830,8 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 			(
 			    E_full, U_full, _t_out) = _diagonalize_qp_hamiltonian(
 			    band_slices, config, input_dir, kin_ion, mesh_xy, print0, qp_solver, sigma_total, wfn,
-			    sc_result, stages=stages)
+			    sc_result, stages=stages, sym=sym,
+			    sigma_kset=getattr(sigma_result, "kset", None))
 			(
 			    h_transverse_diag_ry, head_sigma_split_skn_ry, sig_coh_diag_ry,
 			    sig_h_diag_ry, sig_h_scalar_diag_ry, sig_sx_diag_ry, sigma_c_diag_at_dft_ry,
@@ -2855,9 +2883,10 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		    _completion_artifacts.append((
 		        "SC QP rotations",
 		        os.path.join(input_dir, "qp_wfn_rotations.h5"), True))
-		    if bool(config.debug.write_wfn_h5):
-		        _completion_artifacts.append((
-		            "SC QP WFN", os.path.join(input_dir, "WFN_qp.h5"), True))
+		if bool(config.debug.write_wfn_h5):
+		    _completion_artifacts.append((
+		        "SC QP WFN" if sc_result is not None else "QP WFN (one-shot)",
+		        os.path.join(input_dir, "WFN_qp.h5"), True))
 		if not _published_artifacts(tuple(_completion_artifacts)):
 		    raise RuntimeError(
 		        "GATE gw_artifacts_unpublished: got: a required artifact is "

@@ -5,390 +5,182 @@ page: theory
 
 # Theory
 
-`bse.bse_jax` The equations each stage of the BSE driver evaluates.
+`bse.bse_jax` Equations evaluated at each stage of the optical Bethe–Salpeter solver.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="bse" data-page="theory"></div>
 
-<div class="section-cards"></div>
+In LORRAX, every quantity entering the optical Bethe–Salpeter equation at $\bQ = 0$ comes from the ISDF restart bundle left behind by GW or compressed by [`gw.downfold_cli`](../../utilities/downfold.md): wavefunctions at the $N_\mu$ interpolation points $\br_\mu$, band energies, bare exchange $V_\bq(\mu,\nu)$, and the static screened interaction $W_\bq(\mu,\nu;0)$. Rather than assembling the full electron–hole Hamiltonian, LORRAX applies it matrix-free in the ISDF basis, keeping the direct term at $O(N_k \log N_k)$ through FFT convolution and solving for the lowest excitons by distributed block Davidson.
 
-## <span class="n">1</span> Bands and interactions on the BSE grid {: #grid }
+## Bands, quasiparticle energies, and static W {: #grid }
 
-Every BSE quantity is assembled from what the GW run left in the ISDF tensor file: band values at the ISDF points, the band energies, $V_\bq(\mu,\nu)$ and the static $W_\bq(\mu,\nu;0)$. When the input file sets `kgrid_fine`, bands and $W$ are first carried from the GW grid $\bk_{\mathrm{co}}$ to the finer BSE grid $\bk_{\mathrm{fi}}$; below, $\bk$ always denotes a point of the grid the BSE runs on.
-{: .intro }
-
-### <span class="n">1.1</span> The transition window {: #grid-window }
-
-`bse_loading.load_bse_data_from_restart_sharded`
-{: .in-code }
-
-The transition basis $|cv\bk\rangle$ pairs the $n_v$ highest occupied bands with the $n_c$ lowest empty ones around the occupied count $n_{\mathrm{occ}}$ (`highest_occupied_band`, else the WFN's `ifmax`):
+<span id="grid-window"></span>The BSE acts in the space of vertical electron–hole transitions $|cv\bk\rangle$ pairing $n_v$ valence bands below the highest occupied band $n_{\mathrm{occ}}$ with $n_c$ conduction bands above it on the active BSE grid of $N_k$ points:
 
 $$
-v \in [\,n_{\mathrm{occ}} - n_v,\; n_{\mathrm{occ}}\,), \qquad c \in [\,n_{\mathrm{occ}},\; n_{\mathrm{occ}} + n_c\,), \qquad N = n_c\, n_v\, N_k \tag{1.1}
+v \in [\,n_{\mathrm{occ}} - n_v,\; n_{\mathrm{occ}}\,), \qquad c \in [\,n_{\mathrm{occ}},\; n_{\mathrm{occ}} + n_c\,), \qquad N = n_c\, n_v\, N_k.
 $$
 
-Every window band must lie in both band windows of the GW run's ζ fit, because the direct term reads $v v'$ and $c c'$ pair densities. $n_c$ and $n_v$ are padded to the device mesh with zero ψ and energies of $\pm 10^3$ Ry. The pad states decouple and are dropped on output.
+Every band in this window must lie inside both legs of the GW run's $\zeta$-fit window, because the direct kernel involves $v v'$ and $c c'$ pair densities. Under the default `band_degeneracy = "strict"`, placing a window edge inside a degenerate multiplet (within 1 meV) stops the run and prints valid band counts; setting `band_degeneracy = "snap"` widens the window outward so multiplets stay intact.
 
-!!! note
-    A window edge inside a degenerate multiplet is not accepted under `band_degeneracy = strict`. `snap` widens the window outward. The run solves the widened window and `eigenvectors.h5` records it.
+<span id="grid-qp"></span>The restart bundle stores mean-field band energies $E_{n\bk}$ on the coarse GW grid $\bk_{\mathrm{co}}$. When `eqp_corrections` points to `eqp1.dat`, LORRAX unfolds the quasiparticle energies from the irreducible wedge by crystal symmetry, $E^{\mathrm{QP}}_{n, S\bk_{\mathrm{irr}}} = E^{\mathrm{QP}}_{n\bk_{\mathrm{irr}}}$, replacing the energies on the diagonal of the Hamiltonian while leaving the wavefunctions unchanged. Passing `qp_wfn_rotations.h5` (or `"auto"` in a QSGW directory) rotates the states themselves into the eigenbasis of the QSGW Hamiltonian.
 
-### <span class="n">1.2</span> Quasiparticle energies {: #grid-qp }
-
-`restart_bundle.apply_eqp_corrections`
-{: .in-code }
-
-The ISDF tensor file holds mean-field energies $E_{n\bk}$ on the full grid. `eqp_corrections` reads `eqp1.dat`, on the irreducible wedge or the full zone, and unfolds a wedge file through the symmetry service, so for $\bk = S\bk_{\mathrm{irr}}$:
+<span id="grid-bands"></span>When `kgrid_fine` is set, LORRAX runs one in-memory H-transform over the coarse GW band window to obtain both the wavefunctions at the centroids and the quasiparticle energies at every fine point $\bk_{\mathrm{fi}}$, requiring no fine-grid DFT run:
 
 $$
-E^{\mathrm{QP}}_{n\bk} = E^{\mathrm{QP}}_{n\bk_{\mathrm{irr}}} \quad (n \text{ in the file}), \qquad E^{\mathrm{QP}}_{n\bk} = E_{n\bk} \quad (\text{otherwise}) \tag{1.2}
+\big\{\psi_{n\bk_{\mathrm{co}}}(\br_\mu),\, E^{\mathrm{QP}}_{n\bk_{\mathrm{co}}}\big\} \;\longrightarrow\; \big\{\psi_{n\bk_{\mathrm{fi}}}(\br_\mu),\, E^{\mathrm{QP}}_{n\bk_{\mathrm{fi}}}\big\}, \qquad n \in [\,n_{\mathrm{occ}} - n_v,\; n_{\mathrm{occ}} + n_c\,).
 $$
 
-Only energies change. ψ always comes from the file. Without `kgrid_fine` the window is re-sliced on the corrected spectrum, because a QP shift can move the gap. With it, the QP energies enter the band interpolation of §1.3.
+Each fine axis must be at least as dense as the coarse axis, though the two grids do not have to be commensurate. Keep `number_cond_bands_coarse` at least four bands above `ncond` so the highest interpolated conduction states remain accurate. For large fine grids, `htransform` uses unified `1-R` streaming over real-space lattice vectors $\bR$ so the interpolated Hamiltonian and wavefunctions never exceed device headroom; the nodal Galerkin construction is detailed on the [htransform](../../utilities/htransform.md#how) page. Below, $\bk$ always denotes the active BSE grid.
 
-### <span class="n">1.3</span> Band interpolation {: #grid-bands }
-
-`bse_densify._interpolate_bse_data_to_grid`
-{: .in-code }
-
-When `kgrid_fine` differs from the GW grid, one H-transform over the GW band window gives the window bands and their QP energies at every fine point:
-
-$$
-\big\{\psi_{n\bk_{\mathrm{co}}}(\br_\mu),\, E^{\mathrm{QP}}_{n\bk_{\mathrm{co}}}\big\} \;\longrightarrow\; \big\{\psi_{n\bk_{\mathrm{fi}}}(\br_\mu),\, E^{\mathrm{QP}}_{n\bk_{\mathrm{fi}}}\big\}, \qquad n \in [\,n_{\mathrm{occ}} - n_v,\; n_{\mathrm{occ}} + n_c\,) \tag{1.3}
-$$
-
-The method, its basis keys and its quality checks are on the [htransform](../../utilities/htransform.md#how) page. Each fine axis must be at least the coarse one; nesting is not required. The GW input file's `nval` and `ncond` (or `number_bands_protected`, resolved as in GW) and `number_bands` fix the interpolation window, and fewer than four conduction bands above the BSE window draw a warning.
-
-### <span class="n">1.4</span> Static W, the q → 0 head and densification {: #grid-w }
-
-`bse_head._inject_q0_head` · `bse_densify.make_w_densifier`
-{: .in-code }
-
-$W_\bq(\mu,\nu;0)$ is the W0 stored in the ISDF tensor file. It is a Dyson $W(0)$, which a one-shot tangential run also stores, or $V + W^c(0)$ of the tangential model on a QSGW or bispinor run. Without a stored W0 the run rebuilds a static Dyson $W$ on every call. The $\bq \to 0$ head enters as a rank-one term on the $\bq = 0$ tiles, with $g_0(\mu) = \zeta_{\bq=0,\mu}(\bG = 0)$. The input keys `vhead` and `whead_0freq` override the stored values:
+<span id="grid-w"></span>Static screening $W_\bq(\mu,\nu;0)$ comes from the stored Dyson $W(0)$ in the restart bundle (or $V + W^c(0)$ for QSGW and four-component tangential runs; on non-MPA bundles missing `W0_qmunu`, LORRAX rebuilds static Dyson $W(0)$ in memory). On the coarse grid, the $\bq \to 0$ heads enter as rank-one $\Gamma$ contributions built from $g_0(\mu) = \zeta_{\bq=0,\mu}(\bG = 0)$,
 
 $$
 V_{\bq=0}(\mu,\nu) \mathrel{+}= \frac{V^{\mathrm{head}}}{\Omega_{\mathrm{cell}}}\, g_0^*(\mu)\, g_0(\nu), \qquad
-W_{\bq=0}(\mu,\nu;0) \mathrel{+}= \frac{W^{\mathrm{head}}}{\Omega_{\mathrm{cell}}}\, g_0^*(\mu)\, g_0(\nu) \tag{1.4}
+W_{\bq=0}(\mu,\nu;0) \mathrel{+}= \frac{W^{\mathrm{head}}}{\Omega_{\mathrm{cell}}}\, g_0^*(\mu)\, g_0(\nu),
 $$
 
-On a densifying run the $W$ head is held back. Fourier interpolation through $\bR$ is exact on the coarse points and accurate where $W$ is analytic in $\bq$, but the head ($\sim 1/q^2$ in bulk) and the $G_z \neq 0$ plane waves of a slab are not. We therefore split $W = W^{\mathrm{SR}} + W^{\mathrm{LR}}$. The long-range part is known at any $\bq$, and only the smooth short-range part is interpolated,
+where $\Omega_{\mathrm{cell}}$ is the unit-cell volume, and a single inverse transform produces $W_\bR = \mathrm{IFFT}_{\bq\to\bR} W_\bq$ for the direct kernel.
+
+Under `kgrid_fine`, direct Fourier interpolation of $W_\bq$ would ring badly because of the $1/q^2$ head in bulk crystals and the non-analytic $G_z \ne 0$ plane waves in 2D slabs. LORRAX therefore splits $W_\bq$ into a smooth short-range remainder $W^{\mathrm{SR}}_\bq$ and a singular long-range part $W^{\mathrm{LR}}_\bq = w(|\bq|)\,\tilde\zeta^\dagger_\bq [v_L^{-1} - P_\bq]^{-1}\tilde\zeta_\bq / \Omega_{\mathrm{cell}}$ reconstructed from `W0_lr` ([Short- and long-range W](../../theory/w-range-splitting.md)). Instead of transforming to fine $\bq$ and round-tripping through a full fine FFT, LORRAX assembles the fine real-space interaction $W_\bR^{\mathrm{fi}}$ directly in real space using unitary FFT normalization $1/\sqrt{N_{k,\mathrm{fi}}}$:
 
 $$
-W_{\bq_{\mathrm{fi}}}(\mu,\nu;0) = \underbrace{\mathrm{FFT}_{\bR \to \bq_{\mathrm{fi}}}\,\mathrm{IFFT}_{\bq_{\mathrm{co}} \to \bR}\big[W_{\bq_{\mathrm{co}}} - W^{\mathrm{LR}}_{\bq_{\mathrm{co}}}\big]}_{[W^{\mathrm{SR}}]^{\mathrm{interp}}_{\bq_{\mathrm{fi}}}} + W^{\mathrm{LR}}_{\bq_{\mathrm{fi}}} \tag{1.5}
+W_{\bR}^{\mathrm{fi}}(\mu,\nu) = \big[W^{\mathrm{SR}}\big]_{\bR}^{\mathrm{fi}}(\mu,\nu) + \mathrm{IFFT}_{\bq_{\mathrm{fi}}\to\bR}\!\big[w(|\bq_{\mathrm{fi}}|)\,W^{\mathrm{LR}}_{\bq_{\mathrm{fi}}}(\mu,\nu)\big] + \frac{h_{\mathrm{fi}}}{\Omega_{\mathrm{cell}}\sqrt{N_{k,\mathrm{fi}}}}\, g_0^*(\mu)\, g_0(\nu).
 $$
 
-The long-range part is the `srlr` model (`w_head_densify = srlr`, the only model), $W^{\mathrm{LR}}_\bq = w(|\bq|)\,\tilde\zeta^\dagger_\bq D_\bq\tilde\zeta_\bq/\Omega_{\mathrm{cell}}$ with $D_\bq = [v_L^{-1} - P_\bq]^{-1}$, built from the ISDF coefficients $\zeta_{\bq\mu}(\bG_L)$ at the long-range plane waves $\bG_L$, dressed by the short-range local fields and fitted from the file's `W0_lr`. Γ lies on both grids and takes the head $h(\bq) = \bar W_{00}\,s(\bq)/\langle s\rangle_{\Gamma_c}$, with $s(\bq) = v(\bq)/\big(1 - v(\bq)\,\bq\cdot S\cdot\bq\big)$, averaged over the fine grid's Γ cell. Here $\bar W_{00}$ is the $W^{\mathrm{head}}$ of (1.4) and $\Gamma_c$ is the coarse Γ cell. The model, the plane waves $\bG_L$, the window and the Γ head are derived on [Short- and long-range W](../../theory/w-range-splitting.md). Without `kgrid_fine` only the last transform, $W_\bR = \mathrm{IFFT}_{\bq\to\bR}W_\bq$, runs.
+Building $W_\bR^{\mathrm{fi}}$ directly in real space eliminates the fine $\mathrm{FFT}\to\mathrm{IFFT}$ round-trip, halves peak fine-$W$ memory, and supports non-commensurate grids cleanly. Because [`gw.downfold_cli`](../../utilities/downfold.md) transports `W0_lr` onto the compact basis $N_{\mu_S}$, the same direct real-space assembly runs unchanged on downfolded bundles.
 
 <figure class="flowchart" markdown>
 [![Static W for the BSE](../../assets/figures/b4.png)](../../assets/figures/b4.png)
-<figcaption><strong>Fig. B4.</strong> Static $W$ for the BSE: the static $W$ and the polarizability in plane waves on the GW grid (stage 1), the Schur complement on the long-range plane waves (stage 2), and the fine-grid assembly with the $\bq = 0$ head (stage 3). At Γ the head is re-attached on the fine grid ([Short- and long-range W §5](../../theory/w-range-splitting.md#c1)).</figcaption>
+<figcaption markdown="span"><strong>Fig. B4.</strong> Static $W$ densification for the BSE across three stages: forming static $W(0)$ and plane-wave polarizability blocks on the GW grid, taking the Schur complement on the long-range plane waves $\bG_L$, and assembling the fine-grid interaction in real space with the $\bq = 0$ head (see [Short- and long-range W](../../theory/w-range-splitting.md#c1)).</figcaption>
 </figure>
 
-### <span class="n">1.5</span> The exchange tile on the fine grid {: #grid-v }
+<span id="grid-v"></span>For $\bQ = 0$ bare exchange, only the $\bq = 0$ tile $V_{\bq=0}(\mu,\nu)$ enters. Because its body depends only on the centroids and the $\bG$-sphere and never sees the $\bk$-grid, it transfers to the fine grid unchanged unless `head_minibz_average = true` updates the fine mini-BZ head scalar. At $\bQ = 0$, that head term is annihilated by Bloch orthogonality $\langle u_{c\bk}|u_{v\bk}\rangle = 0$ up to the ISDF residual anyway.
 
-`bse.vq_interp`
-{: .in-code }
+## The BSE Hamiltonian {: #ham }
 
-A $\bQ = 0$ exciton's exchange uses the single $\bq = 0$ tile. Its body is built from the centroids and the G-sphere and never sees the k-grid, so it is carried to the fine grid unchanged:
-
-$$
-V^{\mathrm{fi}}_{\bq=0}(\mu,\nu) = V^{\mathrm{co}}_{\bq=0}(\mu,\nu) \qquad (\texttt{head\_minibz\_average = false}) \tag{1.6}
-$$
-
-Only the head scalar depends on the grid. `head_minibz_average = true` rebuilds the tile with the fine grid's mini-BZ head (see [the q → 0 head](../../theory/q0-head.md#minibz)); at $\bQ = 0$ the head is annihilated by $\langle u_{c\bk}|u_{v\bk}\rangle = 0$ up to the ISDF residual.
-
-## <span class="n">2</span> The BSE Hamiltonian {: #ham }
-
-The Hamiltonian couples electron–hole pairs through the bare exchange $V$ and the statically screened direct interaction $W$. It is defined by its matrix elements in $|cv\bk\rangle$ and applied only as a product (§3).
-{: .intro }
-
-### <span class="n">2.1</span> Tamm–Dancoff Hamiltonian {: #ham-tda }
-
-In the TDA, the default, the solvers diagonalize the resonant block:
+<span id="ham-tda"></span>In the default Tamm–Dancoff approximation (TDA), LORRAX diagonalizes the Hermitian resonant block $A$, coupling vertical transitions through the bare exchange $V$ and the attractive statically screened direct interaction $W$:
 
 $$
-\langle cv\bk|H|c'v'\bk'\rangle = \big(E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}\big)\,\delta_{cc'}\delta_{vv'}\delta_{\bk\bk'} + w_x\,\langle cv\bk|V|c'v'\bk'\rangle - \langle cv\bk|W|c'v'\bk'\rangle \tag{2.1}
+\langle cv\bk|A|c'v'\bk'\rangle = \big(E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}\big)\,\delta_{cc'}\delta_{vv'}\delta_{\bk\bk'} + w_x\,\langle cv\bk|V|c'v'\bk'\rangle - \langle cv\bk|W|c'v'\bk'\rangle.
 $$
 
-With `local_fields = true` the $W$ term is dropped (the RPA kernel $D + w_x V$, BerkeleyGW's `local_fields`) and $W$ is never built.
-
-### <span class="n">2.2</span> Kernel matrix elements {: #ham-kernel }
-
-`bse_preconditioner.compute_pair_amplitude`
-{: .in-code }
-
-In the ISDF basis the exchange is a $\bq = 0$ product of transition densities, and the direct term couples $\bk$ to $\bk'$ through $W$ at momentum transfer $\bk - \bk'$:
+<span id="ham-kernel"></span>In the ISDF basis, the bare exchange is a $\bq = 0$ product of transition densities $M_{cv\bk}(\br_\mu)$, whereas the direct interaction couples $\bk$ to $\bk'$ through $W$ evaluated at momentum transfer $\bk - \bk'$:
 
 $$
 \begin{aligned}
 \langle cv\bk|V|c'v'\bk'\rangle &= \frac{1}{N_k}\sum_{\mu\nu} M_{cv\bk}(\br_\mu)\, V_{\bq=0}(\mu,\nu)\, M^*_{c'v'\bk'}(\br_\nu), \qquad M_{cv\bk}(\br_\mu) = \sum_s \psi^*_{c\bk,s}(\br_\mu)\psi_{v\bk,s}(\br_\mu),\\
-\langle cv\bk|W|c'v'\bk'\rangle &= \frac{1}{N_k}\sum_{\mu\nu}\sum_{ts} \big(\psi^*_{c\bk,t}\psi_{c'\bk',t}\big)(\br_\mu)\, W_{\bk-\bk'}(\mu,\nu;0)\, \big(\psi_{v\bk,s}\psi^*_{v'\bk',s}\big)(\br_\nu)
-\end{aligned} \tag{2.2}
+\langle cv\bk|W|c'v'\bk'\rangle &= \frac{1}{N_k}\sum_{\mu\nu}\sum_{ts} \big(\psi^*_{c\bk,t}\psi_{c'\bk',t}\big)(\br_\mu)\, W_{\bk-\bk'}(\mu,\nu;0)\, \big(\psi_{v\bk,s}\psi^*_{v'\bk',s}\big)(\br_\nu).
+\end{aligned}
 $$
 
-$s$, $t$ are spinor components. $W$ is the charge-sector interaction, one $W$ for every spinor pair. A four-current run contributes its $W_{CC}(0)$.
+Here $s$ and $t$ index spinor components, and $W$ is the charge-sector static interaction (taking $W_{CC}(0)$ for four-component runs).
 
-### <span class="n">2.3</span> The full problem {: #ham-full }
+<span id="ham-spin"></span>A spin-restricted calculation stores one of two degenerate spin channels per transition, while a spinor calculation already sums both components inside $M_{cv\bk}$. Consequently, the exchange spin weight is $w_x = 2$ for spin-restricted singlets with $n_{\mathrm{spinor}} = 1$, and $w_x = 1$ for two-component spinors with $n_{\mathrm{spinor}} = 2$. For non-spinor wavefunctions, `spin_channel = "triplet"` drops the exchange ($w_x = 0$); setting `spin_channel = "rpa"` drops the direct term $W$ altogether, yielding the RPA local-field kernel $D + w_x V$.
 
-`bse_stack_matvec.build_bse_stack_matvec_full`
-{: .in-code }
-
-With `full_bse = true`, every route solves the full resonant–antiresonant problem, with $A$ the block of Eq. (2.1) and $B = w_x V^B - W^B$ the coupling block:
+<span id="ham-full"></span>When `full_bse = true`, resonant excitations $X^S$ couple to antiresonant de-excitations $Y^S$ through the complex-symmetric block $B = w_x V^B - W^B$:
 
 $$
-\begin{pmatrix} A & B \\ -B^* & -A^* \end{pmatrix}\begin{pmatrix} X^S \\ Y^S \end{pmatrix} = \Omega_S \begin{pmatrix} X^S \\ Y^S \end{pmatrix}, \qquad X^{S\dagger}X^S - Y^{S\dagger}Y^S = 1 \tag{2.3}
+\begin{pmatrix} A & B \\ -B^* & -A^* \end{pmatrix}\begin{pmatrix} X^S \\ Y^S \end{pmatrix} = \Omega_S \begin{pmatrix} X^S \\ Y^S \end{pmatrix}, \qquad X^{S\dagger}X^S - Y^{S\dagger}Y^S = 1.
 $$
 
-$A$ is Hermitian and $B$ complex-symmetric; the eigenvalues are real and come in $\pm\Omega_S$ pairs when $A \pm B$ are stable. $A$ is Hermitian only if $W_\bq = W^*_{-\bq}$, which the dense solver checks before building.
+Whenever the stability matrix $\begin{pmatrix}A & B \\ B^* & A^*\end{pmatrix}$ is positive definite, all eigenvalues are real and occur in exact $\pm\Omega_S$ pairs.
 
-### <span class="n">2.4</span> Spin and spinor factors {: #ham-spin }
+## Matrix-free Hamiltonian action {: #hx }
 
-`bse_preconditioner.exchange_spin_weight`
-{: .in-code }
-
-A spin-restricted scalar run stores one of two degenerate spin channels per transition; a spinor run's pair amplitude already sums both components in $M$. The exchange weight is therefore:
+<span id="hx-sum"></span>Because LORRAX never materializes $H$, TDA Davidson, full-BSE Davidson, Haydock recursion, and GW ladder screening ([Ladder vertex corrections](../../theory/ladder-w.md)) all access $H$ solely through its action on trial vectors $X_{cv\bk}$:
 
 $$
-w_x = \begin{cases} 2 & n_{\mathrm{spinor}} = 1 \ \text{(singlet)} \\ 1 & n_{\mathrm{spinor}} = 2 \end{cases} \tag{2.4}
+(HX)_{cv\bk} = \big(E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}\big)X_{cv\bk} + (VX)_{cv\bk} - (WX)_{cv\bk}.
 $$
 
-On a non-spinor WFN the triplet kernel (`spin_triplet`) has no exchange, $w_x = 0$; a spinor WFN has the one kernel with $w_x = 1$. The same $n_{\mathrm{spinor}}$ enters the absorption prefactor (§5.3), read from the WFN.
-
-## <span class="n">3</span> The matrix-free product HX {: #hx }
-
-The solvers see $H$ only through its action on a block of trial vectors $X_{cv\bk}$. Exchange is a dense rank-$N_\mu$ product; the direct term is a k-convolution done by FFT, $O(N_k \log N_k)$ instead of $O(N_k^2)$. The same product gives the GW screening its ladder diagrams, where the resolvent of $H$ is applied by Krylov solves ([Ladder vertex corrections](../../theory/ladder-w.md)).
-{: .intro }
-
-### <span class="n">3.1</span> Exchange {: #hx-x }
-
-`bse_stack_matvec._make_v_term`
-{: .in-code }
-
-The trial vector becomes a transition density at the points, its Coulomb potential in the ζ basis, and a contraction back onto the transitions:
+<span id="hx-x"></span>The bare exchange is a low-rank product through the $N_\mu$ centroids. LORRAX contracts the trial vector into a transition density $\rho(\br_\mu)$, applies $V_{\bq=0}$ once, and projects the resulting potential back onto the transitions:
 
 $$
-\rho(\br_\mu) = \frac{w_x}{\sqrt{N_k}}\sum_{c'v'\bk'}\psi_{c'\bk'}(\br_\mu)\psi^*_{v'\bk'}(\br_\mu)\,X_{c'v'\bk'}, \quad
-(V\rho)(\mu) = \sum_\nu V_{\bq=0}(\mu,\nu)\,\rho(\br_\nu), \quad
-(VX)_{cv\bk} = \frac{1}{\sqrt{N_k}}\sum_\mu \psi^*_{c\bk}(\br_\mu)\psi_{v\bk}(\br_\mu)\,(V\rho)(\mu) \tag{3.1}
+\rho(\br_\mu) = \frac{w_x}{\sqrt{N_k}}\sum_{c'v'\bk'}\psi_{c'\bk'}(\br_\mu)\psi^*_{v'\bk'}(\br_\mu)\,X_{c'v'\bk'}, \qquad
+(VX)_{cv\bk} = \frac{1}{\sqrt{N_k}}\sum_\mu \psi^*_{c\bk}(\br_\mu)\psi_{v\bk}(\br_\mu)\,\big(V_{\bq=0}\rho\big)(\mu).
 $$
 
-The net factor is $w_x/N_k$, which reproduces the exchange of Eq. (2.2). It runs once per trial block, outside the per-trial loop.
+For large band windows where storing the pair tensor $M_{cv\bk}(\br_\mu)$ would consume too much memory, LORRAX automatically switches to contracting $\psi_c$ and $\psi_v$ on the fly with the exact same result.
 
-### <span class="n">3.2</span> Direct term {: #hx-d }
-
-`bse_stack_matvec._encode_T_A` · `_decode_tm`
-{: .in-code }
-
-The trial vector becomes an electron–hole amplitude in real space (electron at $\br_\mu$, hole at $\br_\nu$); the $\bk'$ sum against $W_{\bk-\bk'}$ is a convolution, done with unitary FFTs and $W_\bR$ formed once per solve:
+<span id="hx-d"></span>In the direct term, transforming $X_{cv\bk}$ into a real-space electron–hole amplitude $\Phi_\bk(\br_\mu,\br_\nu)$ turns the $O(N_k^2)$ sum over $\bk'$ against $W_{\bk-\bk'}$ into an $O(N_k \log N_k)$ convolution evaluated by unitary FFT against the precomputed real-space tensor $W_\bR$:
 
 $$
 \Phi_{\bk}(\br_\mu,\br_\nu) = \sum_{cv}\psi_{c\bk}(\br_\mu)\,X_{cv\bk}\,\psi^*_{v\bk}(\br_\nu), \qquad
-(W\Phi)_\bk = \mathrm{FFT}_{\bR\to\bk}\big[W_\bR(\mu,\nu)\,\Phi_\bR(\br_\mu,\br_\nu)\big] = \frac{1}{\sqrt{N_k}}\sum_{\bk'}W_{\bk-\bk'}(\mu,\nu)\,\Phi_{\bk'}(\br_\mu,\br_\nu) \tag{3.2}
+(W\Phi)_\bk = \mathrm{FFT}_{\bR\to\bk}\!\Big[W_\bR(\mu,\nu)\,\mathrm{IFFT}_{\bk\to\bR}\Phi_\bk(\br_\mu,\br_\nu)\Big],
 $$
 
-with $\Phi_\bR = \mathrm{IFFT}_{\bk\to\bR}\Phi_\bk$. The decode $(WX)_{cv\bk} = \frac{1}{\sqrt{N_k}}\sum_{\mu\nu}\psi^*_{c\bk}(\br_\mu)(W\Phi)_\bk(\br_\mu,\br_\nu)\psi_{v\bk}(\br_\nu)$ gives the net $1/N_k$ of Eq. (2.2). Spinor indices of $\Phi$ are summed implicitly.
+followed by decoding back to the transition basis, $(WX)_{cv\bk} = \frac{1}{\sqrt{N_k}}\sum_{\mu\nu}\psi^*_{c\bk}(\br_\mu)(W\Phi)_\bk(\br_\mu,\br_\nu)\psi_{v\bk}(\br_\nu)$ (with spinor indices summed implicitly). Before the eigensolve begins, `maybe_real_w_r` checks whether $\max|\mathrm{Im}\,W_\bR| < 10^{-12}\max|W_\bR|$ across the mesh and compresses `complex128` $W_\bR$ to real `float64` whenever it holds (typical for physical static $W_\bR$ in real/time-reversal gauges and static retarded $W_\bR$ even with spin–orbit coupling), halving $W_\bR$ storage, HBM bandwidth, and direct-kernel multiply work while leaving genuinely complex $W_\bR$ untouched. Full BSE reuses the exact same exchange and direct kernels by combining the resonant and antiresonant blocks into paired actions on $(X, Y)$.
 
 <figure class="flowchart" markdown>
 [![The BSE matvec](../../assets/figures/b2.png)](../../assets/figures/b2.png)
-<figcaption><strong>Fig. B2.</strong> The Tamm–Dancoff matvec: exchange through the transition density and its potential (stage 1), direct term as a k-convolution of the real-space amplitude with $W_\bR$ (stage 2), and the contraction and assembly into $(HX)_{cv\bk}$ (stage 3). The Objects column gives the band-basis matrix elements each output applies.</figcaption>
+<figcaption><strong>Fig. B2.</strong> Matrix-free Tamm–Dancoff action in three stages: bare exchange through the transition density $\rho(\br_\mu)$, direct attraction as a $\bk$-space FFT convolution with $W_\bR$, and final assembly into $(HX)_{cv\bk}$.</figcaption>
 </figure>
 
-### <span class="n">3.3</span> Assembly {: #hx-sum }
+## Iterative diagonalization {: #solve }
 
-`bse_stack_matvec.build_bse_stack_matvec`
-{: .in-code }
-
-The three terms add up to the product the solvers consume:
+<span id="solve-krylov"></span>To find the lowest excitons without building $H$, LORRAX runs distributed block Davidson. At each step, the solver projects $H$ onto an orthonormal search subspace $Q = [q_1, \ldots, q_m]$, solves the small projected eigenproblem $Q^\dagger H Q\, y_S = \Omega_S y_S$ with Ritz vectors $A^S = Q y_S$, and appends preconditioned residuals for every unconverged root:
 
 $$
-(HX)_{cv\bk} = \big(E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}\big)X_{cv\bk} + (VX)_{cv\bk} - (WX)_{cv\bk} \tag{3.3}
+|r_S\rangle = (H - \Omega_S)|S\rangle, \qquad t_{S,cv\bk} = \frac{r_{S,cv\bk}}{H_{\mathrm{diag}, cv\bk} - \Omega_S + \epsilon}.
 $$
 
-This stack matvec serves the TDA Davidson and Haydock. The full problem of Eq. (2.3) uses the same kernels through a pair applier, $\mathrm{pair}(X, s) = A X + s\,B \bar X$ (`build_bse_stack_pair_matvec`), from which the products on $(X, Y)$ follow by sums and differences.
+Here $\epsilon$ is `davidson_eps_shift`, and $H_{\mathrm{diag}}$ is either the exact diagonal of $H$ under the default `davidson_precond = "exact"` or the bare transition energy $E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}$ under `"bare"`. The iteration stops once $\lVert r_S\rVert$ falls below `davidson_tol_mev` (0.01 meV by default) for every requested root. LORRAX also tracks `davidson_margin` extra buffer roots (default 8) above the requested count so multiplets at the top of the window converge whole, and restarts cleanly whenever the basis reaches `davidson_m_max`.
 
-## <span class="n">4</span> Eigensolvers {: #solve }
+<span id="solve-routes"></span>Three solver routes cover TDA, full BSE, and small-system reference checks:
 
-The iterative routes diagonalize $H$ projected onto a subspace $Q$ built from products $HX$; the dense route assembles the whole problem.
-{: .intro }
-
-### <span class="n">4.1</span> Subspace projection {: #solve-krylov }
-
-`bse_solve.solve_bse_sharded`
-{: .in-code }
-
-The Davidson keeps an orthonormal basis $Q = [q_1, \ldots, q_m]$ of start vectors and preconditioned residuals. The eigenpairs of the projected matrix give the Ritz pairs:
-
-$$
-Q^\dagger H Q\, y_S = \Omega_S\, y_S, \qquad A^S = Q y_S \tag{4.1}
-$$
+| Route | Settings | Returns | Notes |
+|---|---|---|---|
+| TDA Davidson | default | $\Omega_S$, $A^S$ | Standard production solver; restarts at `davidson_m_max`. |
+| Full BSE, Davidson | `full_bse = true` | $\Omega_S$, $(X^S, Y^S)$ | Structure-preserving paired subspace $(X, Y)$ and $(\bar{Y}, \bar{X})$ that maintains exact $\pm\Omega_S$ symmetry. |
+| Full BSE, dense | `full_bse = true`, `[expert] full_bse_solver = "dense"` | $\Omega_S$, $(X^S, Y^S)$ | Explicit Hermitian-definite pencil diagonalization for at most 4096 transitions, used as a reference check. |
 
 <figure class="flowchart" markdown>
 [![BSE eigenpairs](../../assets/figures/b3.png)](../../assets/figures/b3.png)
-<figcaption><strong>Fig. B3.</strong> BSE eigenpairs. Stage 1: the Davidson diagonalizes $H$ in a growing subspace $Q$ of residual corrections; the figure also draws the Lanczos and thick-restart solvers, which were retired on 2026-11-27. Stage 2: the dense full-BSE pencil for small systems.</figcaption>
+<figcaption><strong>Fig. B3.</strong> BSE eigensolvers: iterative Davidson projection in a growing subspace of preconditioned residuals, alongside the dense full-BSE definite pencil for small reference systems.</figcaption>
 </figure>
 
-### <span class="n">4.2</span> Comparing the routes {: #solve-routes }
+## Dipoles and optical absorption {: #abs }
 
-The tabs give each route's update or projection.
+<span id="abs-dip"></span>Optical oscillator strengths require transition dipoles from `dipole.h5`, which stores velocity matrix elements $\langle c\bk|\hat v_\alpha|v\bk\rangle$ (or momentum $\hat p_\alpha$ when built with [`--skip-vnl`](../../utilities/dipole.md#-skip-vnl)). LORRAX forms the position dipole using the dipole file's own band energies, so applying `eqp_corrections` shifts the BSE Hamiltonian without rescaling the dipoles; under `kgrid_fine`, the dipoles are interpolated alongside the bands.
 
-| Route | Flags | Hamiltonian | Returns | Limits |
-|---|---|---|---|---|
-| Davidson | default | TDA | $\Omega_S$, $A^S$ | memory $2m_{\max}$ vectors |
-| Full BSE, Davidson | `full_bse = true` | full | $\Omega_S$, $(X^S, Y^S)$ | positive definite stability matrix, or `full_bse_instability = continue` |
-| Full BSE, dense | `full_bse = true`, `full_bse_solver = dense` | full | $\Omega_S$, $(X^S, Y^S)$ | $N \le 4096$, counted on the mesh-padded transition dimension |
-
-=== "Davidson"
-    **Block Davidson** <span class="status production">Production</span>
-
-    The default solver. Each step adds the preconditioned residual of every unconverged root and restarts when the basis reaches `davidson_m_max`. The block holds the `number_eigenvalues` lowest roots and `davidson_margin` margin roots above them, which are solved but not reported.
-
-    The preconditioner is the exact diagonal of $H$ (`exact`, the default) or the transition energy (`bare`, shown below), and $\epsilon$ is `davidson_eps_shift`. The solve stops when every reported root's residual $\lVert r_S\rVert$ is below `davidson_tol_mev`, 0.01 meV by default.
-
-    $$
-    |r_S\rangle = (H - \Omega_S)|S\rangle, \qquad t_{S,cv\bk} = \frac{r_{S,cv\bk}}{E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk} - \Omega_S + \epsilon}, \qquad Q \to [\,Q,\ t_S\,] \tag{4.2}
-    $$
-
-    Subspace
-    :   residual corrections, optional Olsen projection
-
-    ```bash
-    python -m bse.bse_jax -i gw.in
-    ```
-
-=== "Full BSE, Davidson"
-    **Structure-preserving Davidson** <span class="status supported">Supported</span>
-
-    The default solver of `full_bse = true`. It solves the pencil of the dense route without assembling $A$ and $B$. Each trial vector $(X, Y)$ enters the basis with its partner $(\bar Y, \bar X)$, so the projected problem keeps the $\pm\Omega_S$ pairing. Every product comes from the pair applier of §3.3.
-
-    The stability matrix must be positive definite. `full_bse_instability = continue` reports the unstable roots and returns the positive ones.
-
-    Subspace
-    :   paired residual corrections, exact diagonal preconditioner
-
-    ```bash
-    # input key in the -i input file: full_bse = true
-    python -m bse.bse_jax -i gw.in
-    ```
-
-=== "Full BSE, dense"
-    **Dense definite pencil** <span class="status supported">Supported</span>
-
-    $A$ and $B$ are read off the full matvec column by column, and Eq. (2.3) is solved as a Hermitian-definite pencil. $K$ must be positive definite, which means a stable spectrum. The run stops with a message otherwise.
-
-    $$
-    \begin{pmatrix} A & B \\ B^* & A^* \end{pmatrix}\begin{pmatrix} X \\ Y \end{pmatrix} = \Omega_S \begin{pmatrix} 1 & 0 \\ 0 & -1 \end{pmatrix}\begin{pmatrix} X \\ Y \end{pmatrix} \tag{4.3}
-    $$
-
-    Subspace
-    :   the whole transition space, $N \le 4096$ on the mesh-padded transition dimension
-
-    ```bash
-    # input keys in the -i input file: full_bse = true, full_bse_solver = dense
-    python -m bse.bse_jax -i gw.in
-    ```
-
-## <span class="n">5</span> Dipoles and the absorption spectrum {: #abs }
-
-The optical response needs the transition dipoles. In production the spectrum comes from the Haydock recursion, and eigenvectors with their dipoles give per-state strengths when they are wanted.
-{: .intro }
-
-### <span class="n">5.1</span> Velocity to position form {: #abs-dip }
-
-`absorption_common.slice_dipole_to_bse_window`
-{: .in-code }
-
-`dipole.h5` holds velocity matrix elements, and the position form follows up to a constant phase,
+<span id="abs-ds"></span>Contracting the transition dipoles with each converged exciton state gives the exciton dipole along polarization $\alpha$, with both resonant and antiresonant amplitudes entering under `full_bse`:
 
 $$
-d^\alpha_{cv\bk} = \frac{\langle c\bk|\hat v_\alpha|v\bk\rangle}{E_{c\bk} - E_{v\bk}} = i\,\langle c\bk|\hat r_\alpha|v\bk\rangle \tag{5.1}
+d^\alpha_{cv\bk} = \frac{\langle c\bk|\hat v_\alpha|v\bk\rangle}{E_{c\bk} - E_{v\bk}} = i\,\langle c\bk|\hat r_\alpha|v\bk\rangle, \qquad
+d^\alpha_S = \sum_{cv\bk} \left( X^S_{cv\bk}\, d^{\alpha*}_{cv\bk} - Y^S_{cv\bk}\, d^{\alpha}_{cv\bk} \right) = -i\,\langle 0|\hat r_\alpha|S\rangle,
 $$
 
-The denominator uses the dipole file's own band energies, so `eqp_corrections` changes the Hamiltonian but not the dipoles. A `--skip-vnl` file, the momentum alone, corresponds to BerkeleyGW's `use_momentum` ([dipole utility](../../utilities/dipole.md#-skip-vnl)). Under `kgrid_fine` the dipoles are carried to the fine grid with the bands.
-
-### <span class="n">5.2</span> Exciton dipoles {: #abs-ds }
-
-`absorption_common.exciton_dipole_projections`
-{: .in-code }
-
-`dipole_file` contracts each computed eigenvector with the window's dipoles; under `full_bse` both halves of the pair of Eq. (2.3) enter,
+where $X^S = A^S$ and $Y^S = 0$ in TDA. Because the exchange block $B$ pairs $Y^S$ with the conjugate pair density $\rho^*_{cv\bk} = \psi^*_{c\bk}\psi_{v\bk}$, the de-excitation enters with the minus sign $-Y^S d^\alpha$. The left eigenvector is $(X^S, -Y^S)$, so left and right dipoles coincide and only $|d^\alpha_S|^2$ enters absorption. With the normalization $X^{S\dagger}X^S - Y^{S\dagger}Y^S = 1$, the first moment satisfies
 
 $$
-d^\alpha_S = \sum_{cv\bk} \left( X^S_{cv\bk}\, d^{\alpha*}_{cv\bk} - Y^S_{cv\bk}\, d^{\alpha}_{cv\bk} \right) = -i\,\langle 0|\hat r_\alpha|S\rangle \tag{5.2}
+\sum_S \Omega_S\,|d^\alpha_S|^2 = d^{\alpha\dagger} A\,d^\alpha + \mathrm{Re}\!\left(d^{\alpha\dagger} B\,d^{\alpha*}\right).
 $$
 
-with $X^S = A^S$ and $Y^S = 0$ under the TDA. The exchange term of $B$ pairs $Y$ with the conjugate pair density, so the transition density of $|S\rangle$ is $\sum_t (X^S_t \rho_t + Y^S_t \rho^*_t)$ with $\rho_t = \psi_{c\bk}\psi^*_{v\bk}$, and $\langle c\bk|\hat r_\alpha|v\bk\rangle = -i\,d^\alpha_{cv\bk}$ gives the de-excitation its $-Y^S d^\alpha$. The left eigenvector is $(X^S, -Y^S)$, so the left and right dipoles coincide and only $|d^\alpha_S|^2$ enters $\varepsilon_2$.
+Under the pure RPA local-field kernel (`spin_channel = "rpa"`) on a time-reversal-symmetric window, the exchange terms cancel and full BSE obeys the window $f$-sum rule $\sum_S \Omega_S |d^\alpha_S|^2 = \sum_{cv\bk} \Delta E_{cv\bk} |d^\alpha_{cv\bk}|^2$, whereas TDA omits $d^{\alpha\dagger} K^x d^\alpha$. Including $W$ breaks the window sum rule in both approximations.
 
-With $X^{S\dagger}X^S - Y^{S\dagger}Y^S = 1$ the roots $\pm\Omega_S$ resolve the identity, and the first moment is
-
-$$
-\sum_S \Omega_S\, |d^\alpha_S|^2 = d^{\alpha\dagger} A\, d^\alpha + \mathrm{Re}\left( d^{\alpha\dagger} B\, d^{\alpha*} \right) \tag{5.2a}
-$$
-
-With the local-field kernel alone (`local_fields`) on a time-reversal-symmetric window the kernel terms cancel and the sum is the window's $\sum_{cv\bk} \Delta E_{cv\bk}\, |d^\alpha_{cv\bk}|^2$, the f-sum rule. The TDA misses it by $d^{\alpha\dagger} K^x d^\alpha$; the screened term $W$ breaks it on both routes.
-
-### <span class="n">5.3</span> Spectrum {: #abs-eps }
-
-`absorption_common.eps2_from_exciton_dipoles`
-{: .in-code }
-
-The imaginary part of the dielectric function is a broadened sum over excitons. The line shape is a Gaussian by default and a Lorentzian with `lorentzian_broadening`. Eq. (5.3) is the Lorentzian,
+<span id="abs-eps"></span><span id="abs-kk"></span>The imaginary part of the macroscopic dielectric function is a broadened sum over the positive-frequency excitons, using a Gaussian line shape $G_\eta$ by default or a Lorentzian $L_\eta$ when `broadening_type = "lorentzian"`:
 
 $$
-\varepsilon^\alpha_2(\omega) = \kappa\sum_S |d^\alpha_S|^2\, L_\eta(\omega - \Omega_S), \qquad L_\eta(x) = \frac{\eta/\pi}{x^2 + \eta^2}, \qquad \kappa = \frac{16\pi^2}{\Omega_{\mathrm{cell}}\, N_k\, n_{\mathrm{spin}}\, n_{\mathrm{spinor}}} \tag{5.3}
+\varepsilon^\alpha_2(\omega) = \kappa\sum_S |d^\alpha_S|^2\,\delta_\eta(\omega - \Omega_S), \qquad
+G_\eta(x) = \frac{1}{\sqrt{2\pi}\,\eta}\,e^{-x^2/(2\eta^2)}, \quad
+L_\eta(x) = \frac{\eta/\pi}{x^2 + \eta^2}, \qquad
+\kappa = \frac{16\pi^2}{\Omega_{\mathrm{cell}}\, N_k\, n_{\mathrm{spin}}\, n_{\mathrm{spinor}}},
 $$
 
-with $N_k$ the BSE grid and $\eta$ = `energy_resolution`. The Gaussian has the standard deviation `energy_resolution`. For spinors $\kappa = 8\pi^2/(\Omega_{\mathrm{cell}} N_k)$. Under `full_bse` the sum runs over the positive roots. The mirror pole at $-\Omega_S$, of equal weight, is left out, as under the TDA and in BerkeleyGW.
+where $\eta$ is `energy_resolution`. The real part $\varepsilon_1(\omega)$ follows from a Kramers–Kronig principal-value integral over the output frequency grid, and the independent-particle spectrum $\varepsilon^{0,\alpha}_2(\omega)$ replaces $(\Omega_S, d^\alpha_S)$ with the bare transitions $(E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}, d^\alpha_{cv\bk})$.
 
-### <span class="n">5.4</span> Haydock continued fraction {: #abs-haydock }
-
-`absorption_haydock.haydock_recursion_block`
-{: .in-code }
-
-With `haydock = true`, `bse.bse_jax` evaluates the same sum without eigenvectors, after the eigensolve. It runs a Lanczos recursion on the TDA Hamiltonian $D + w_x V - W$ from the dipole vector $|d_\alpha\rangle = \sum_{cv\bk} d^\alpha_{cv\bk}|cv\bk\rangle$, one for each polarization, and keeps `number_iterations` coefficients $a_n$, $b_n$,
+<span id="abs-haydock"></span>When you need the absorption spectrum across the entire band window rather than only the lowest Davidson states, setting `haydock = true` runs a Lanczos recursion on the TDA Hamiltonian starting from the dipole vector $|d_\alpha\rangle = \sum_{cv\bk} d^\alpha_{cv\bk}|cv\bk\rangle$ for `number_iterations` steps. The resulting tridiagonal coefficients $a_n$ and $b_n$ yield the spectrum directly as a continued fraction without forming any eigenvectors:
 
 $$
-\varepsilon^\alpha_2(\omega) = -\frac{\kappa}{\pi}\,\lVert d_\alpha\rVert^2\,\mathrm{Im}\,g^\alpha(\omega + i\eta), \qquad g^\alpha(z) = \cfrac{1}{z - a_1 - \cfrac{b_1^2}{z - a_2 - \cfrac{b_2^2}{z - a_3 - \cdots}}} \tag{5.4}
+\varepsilon^\alpha_2(\omega) = -\frac{\kappa}{\pi}\,\lVert d_\alpha\rVert^2\,\mathrm{Im}\,g^\alpha(\omega + i\eta), \qquad g^\alpha(z) = \cfrac{1}{z - a_1 - \cfrac{b_1^2}{z - a_2 - \cfrac{b_2^2}{z - a_3 - \cdots}}}.
 $$
-
-### <span class="n">5.5</span> ε₁ and the joint density of states {: #abs-kk }
-
-`absorption_common.kramers_kronig_eps1` · `jdos_from_transitions`
-{: .in-code }
-
-The output also carries $\varepsilon_1$, by a Kramers–Kronig integral over the computed grid, and the independent-particle spectrum,
-
-$$
-\varepsilon_1(\omega) = 1 + \frac{2}{\pi}\,\mathcal{P}\!\int \frac{\omega'\,\varepsilon_2(\omega')}{\omega'^2 - \omega^2}\,d\omega', \qquad
-\varepsilon^{0,\alpha}_2(\omega) = \kappa\sum_{cv\bk}|d^\alpha_{cv\bk}|^2\,L_\eta\big(\omega - (E_{c\bk} - E_{v\bk})\big) \tag{5.5}
-$$
-
-## Notation {: #notation }
-
-| Symbol | Meaning |
-|---|---|
-| $\bk_{\mathrm{co}}$, $\bk_{\mathrm{fi}}$; $N_k$ | GW and BSE k-grids; points of the BSE grid |
-| $n_v$, $n_c$, $n_{\mathrm{occ}}$, $N$ | window bands; occupied count; transition dimension $n_c n_v N_k$ |
-| $\br_\mu$, $\zeta_{\bq\mu}(\br)$, $N_\mu$ | ISDF points, interpolation vectors, their number |
-| $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;0)$, $W_\bR$ | bare and static screened interaction in the ζ basis; $W$ in real space |
-| $W^{\mathrm{SR}}$, $W^{\mathrm{LR}}$, $h(\bq)$ | short- and long-range parts of $W$; the head model |
-| $V^{\mathrm{head}}$, $W^{\mathrm{head}}$, $g_0(\mu)$ | $\bq \to 0$ heads; $\zeta_{\bq=0,\mu}(\bG=0)$ |
-| $E_{n\bk}$, $E^{\mathrm{QP}}_{n\bk}$ | mean-field and quasiparticle energies |
-| $M_{cv\bk}(\br_\mu)$, $\rho$, $\Phi$ | pair amplitude; transition density; real-space electron–hole amplitude |
-| $A$, $B$, $X^S$, $Y^S$ | resonant and coupling blocks; resonant and antiresonant amplitudes |
-| $w_x$ | exchange spin weight |
-| $\Omega_S$, $A^S_{cv\bk}$ | exciton energies and TDA amplitudes |
-| $d^\alpha_{cv\bk}$, $d^\alpha_S$ | transition and exciton dipoles |
-| $\kappa$, $\eta$, $L_\eta$ | absorption prefactor; broadening; Lorentzian |
-| $a_n$, $b_n$, $g^\alpha$ | Haydock coefficients and continued fraction |
-| $\Omega_{\mathrm{cell}}$, $n_{\mathrm{spin}}$, $n_{\mathrm{spinor}}$ | cell volume; spin and spinor counts |
 
 ## References {: #refs }
 
-1. M. Rohlfing and S. G. Louie, Phys. Rev. B 62, 4927 (2000).
-2. G. Onida, L. Reining and A. Rubio, Rev. Mod. Phys. 74, 601 (2002).
-3. J. Deslippe et al., Comput. Phys. Commun. 183, 1269 (2012).
-4. R. Haydock, V. Heine and M. J. Kelly, J. Phys. C 5, 2845 (1972).
-5. E. R. Davidson, J. Comput. Phys. 17, 87 (1975).
-6. M. Shao, F. H. da Jornada, C. Yang, J. Deslippe and S. G. Louie, Linear Algebra Appl. 488, 148 (2016).
-7. J. Lu and L. Ying, J. Comput. Phys. 302, 329 (2015).
-
+1. M. Rohlfing and S. G. Louie, *Phys. Rev. B* **62**, 4927 (2000).
+2. G. Onida, L. Reining, and A. Rubio, *Rev. Mod. Phys.* **74**, 601 (2002).
+3. J. Deslippe et al., *Comput. Phys. Commun.* **183**, 1269 (2012).
+4. R. Haydock, V. Heine, and M. J. Kelly, *J. Phys. C* **5**, 2845 (1972).
+5. E. R. Davidson, *J. Comput. Phys.* **17**, 87 (1975).
+6. M. Shao, F. H. da Jornada, C. Yang, J. Deslippe, and S. G. Louie, *Linear Algebra Appl.* **488**, 148 (2016).
+7. J. Lu and L. Ying, *J. Comput. Phys.* **302**, 329 (2015).

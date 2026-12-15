@@ -64,13 +64,11 @@ def main():
 
     errors = []
     with patch.object(owner, '_coulomb_roots', roots):
-        h, hi, receipt = response_coulomb_powers(meta, {'linalg': 'local'},
+        h, hi, receipt = response_coulomb_powers(meta, {},
             mesh_xy=mesh, bank_io=bank, q_span=(0, nq))
         assert len(solves) == 1
-        for layout, span in [('distributed', (0, nq)), ('local', (0, nq)),
-                             ('distributed', (1, 4)), ('distributed', (4, 5)),
-                             ('local', (0, 2)), ('distributed', (3, 5))]:
-            a, b, got = response_coulomb_powers(meta, {'linalg': layout},
+        for span in [(0, nq), (0, nq), (1, 4), (4, 5), (0, 2), (3, 5)]:
+            a, b, got = response_coulomb_powers(meta, {},
                 mesh_xy=mesh, bank_io=bank, q_span=span)
             assert len(solves) == 1 and len(owner._COULOMB_ROOTS) == 1
             if span == (0, nq):
@@ -101,7 +99,7 @@ def main():
         marker = Miss(label)
         with patch.object(owner, '_coulomb_roots', side_effect=marker):
             try:
-                owner._coulomb_batch(test_meta, {'linalg': 'distributed'}, test_bank,
+                owner._coulomb_batch(test_meta, {}, test_bank,
                                     test_mesh, span, lambda *a: None)
             except Miss as error:
                 assert error is marker

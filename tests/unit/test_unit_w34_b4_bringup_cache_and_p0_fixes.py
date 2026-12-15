@@ -754,12 +754,28 @@ def test_qp_eigh_rank0_only_and_degenerate_gauge_invariance(monkeypatch):
     assert np.array_equal(E1, E0)
     assert np.array_equal(U1, U0)
 
-    # AST check: gw_jax.py has no duplicate _small_host_qp or np.linalg.eigh
+    # AST check: gw_jax.py has no duplicate _small_host_qp and zero unguarded
+    # np.linalg.eigh calls outside the rank-0-only _host_eigh_broadcast_rank0 helper.
     gw_jax_src = (_REPO / "src" / "gw" / "gw_jax.py").read_text()
     tree = ast.parse(gw_jax_src)
     func_names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
     assert "_small_host_qp" not in func_names
-    assert "np.linalg.eigh" not in gw_jax_src
+
+    def _check_no_unguarded_eigh(node: ast.AST) -> None:
+        if isinstance(node, ast.FunctionDef) and node.name == "_host_eigh_broadcast_rank0":
+            return
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "eigh"
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "linalg"
+        ):
+            raise AssertionError(f"unguarded linalg.eigh in gw_jax.py line {node.lineno}")
+        for child in ast.iter_child_nodes(node):
+            _check_no_unguarded_eigh(child)
+
+    _check_no_unguarded_eigh(tree)
 
 
 # ---------------------------------------------------------------------------
@@ -1116,19 +1132,18 @@ def test_downfold_project_lr_z_batches_k_reads_in_chunks(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# (e) B-6: Zero Inline jax.jit(lambda ...) in centroid/refine_{objective,probes}.py
+# (e) B-6: Zero Inline jax.jit(lambda ...) in centroid/refine_probes.py
 # ---------------------------------------------------------------------------
 
 def test_centroid_refine_zero_inline_jit_lambdas_and_helper_parity():
-    """AST proves zero jax.jit(lambda ...) remain in refine_objective.py and refine_probes.py,
+    """AST proves zero jax.jit(lambda ...) remain in refine_probes.py,
     and @lru_cache module-level helpers hit cache and produce exact results."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-    from centroid import refine_objective as ro
     from centroid import refine_probes as rp
 
-    for rel in ("src/centroid/refine_objective.py", "src/centroid/refine_probes.py"):
+    for rel in ("src/centroid/refine_probes.py",):
         tree = ast.parse((_REPO / rel).read_text())
         bad_lines: list[int] = []
         for node in ast.walk(tree):
@@ -1150,26 +1165,19 @@ def test_centroid_refine_zero_inline_jit_lambdas_and_helper_parity():
     rep = P()
     arr4 = jax.device_put(jnp.arange(2 * 4 * 1 * 3, dtype=jnp.complex128).reshape(2, 4, 1, 3), NamedSharding(mesh, rep))
 
-    ro.release_refine_caches()
-    # Objective helpers: exact parity + cache hit on repeat call
-    z1 = ro._jit_zeros(mesh, rep, (2, 3), "complex128")()
-    z2 = ro._jit_zeros(mesh, rep, (2, 3), "complex128")()
+    rp.release_refine_caches()
+    # Probe helpers: exact parity + cache hit on repeat call
+    z1 = rp._jit_zeros(mesh, rep, (2, 3), "complex128")()
+    z2 = rp._jit_zeros(mesh, rep, (2, 3), "complex128")()
     assert z1.shape == (2, 3) and np.all(np.asarray(z2) == 0)
-    assert ro._jit_zeros.cache_info().hits >= 1
+    assert rp._jit_zeros.cache_info().hits >= 1
 
-    padded = ro._jit_pad_4d(mesh, rep, 1, 2)(arr4)
-    assert padded.shape == (3, 4, 1, 5)
-    np.testing.assert_array_equal(np.asarray(padded)[:2, :, :, :3], np.asarray(arr4))
-
-    sliced = ro._jit_slice_axis0(mesh, rep, 1)(arr4)
+    sliced = rp._jit_slice_axis0(mesh, rep, 1)(arr4)
     np.testing.assert_array_equal(np.asarray(sliced), np.asarray(arr4)[:1])
 
-    idx = jax.device_put(jnp.asarray([1, 0], dtype=jnp.int32), NamedSharding(mesh, rep))
-    taken = ro._jit_take_axis0_pad3(mesh, rep, 1)(arr4, idx)
-    assert taken.shape == (2, 4, 1, 4)
-    np.testing.assert_array_equal(np.asarray(taken)[:, :, :, :3], np.asarray(arr4)[[1, 0]])
+    sliced1 = rp._jit_slice_axis1(mesh, rep, 1, 3)(arr4)
+    np.testing.assert_array_equal(np.asarray(sliced1), np.asarray(arr4)[:, 1:3])
 
-    # Probe helpers: exact parity + cache hit on repeat call
     s4_a = rp._jit_slice_4d_k_b(mesh, rep, 1, 1, 3, kpad=2)(arr4)
     s4_b = rp._jit_slice_4d_k_b(mesh, rep, 1, 1, 3, kpad=2)(arr4)
     assert s4_a.shape == (3, 2, 1, 3)
@@ -1177,9 +1185,6 @@ def test_centroid_refine_zero_inline_jit_lambdas_and_helper_parity():
     np.testing.assert_array_equal(np.asarray(s4_a), np.asarray(s4_b))
     assert rp._jit_slice_4d_k_b.cache_info().hits >= 1
 
-    tk = rp._jit_take0_slice1(mesh, rep, 1, 3)(arr4, idx)
-    np.testing.assert_array_equal(np.asarray(tk), np.asarray(arr4)[[1, 0], 1:3])
-
-    ro.release_refine_caches()
-    assert ro._jit_zeros.cache_info().currsize == 0
+    rp.release_refine_caches()
+    assert rp._jit_zeros.cache_info().currsize == 0
     assert rp._jit_slice_4d_k_b.cache_info().currsize == 0

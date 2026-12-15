@@ -66,13 +66,20 @@ def _clean_zero(value: float, digits: int = 4) -> float:
 
 
 def _deck_flags_from_file(path: str) -> list[tuple[str, str]]:
-    """Every ``key = value`` set in the deck's ``[cohsex]`` section, in order."""
-    rows, seen, section = [], set(), None
+    """Every ``key = value`` set in the deck's bandstructure/GW section, in order."""
+    from common.deck_toml import deck_display_rows, is_toml_deck
     try:
         with open(path, encoding="utf-8", errors="replace") as stream:
-            lines = stream.read().splitlines()
+            text = stream.read()
     except OSError:
         return []
+    if is_toml_deck(str(path), text):
+        try:
+            return deck_display_rows(str(path), sections=("system", "bands", "gw", "expert"))
+        except (OSError, ValueError):
+            return []
+    rows, seen, section = [], set(), None
+    lines = text.splitlines()
     sections = [m.group(1).lower() for m in map(_DECK_HEAD.match, lines) if m]
     wanted = _DECK_SECTION if _DECK_SECTION in sections else (sections[0] if sections else None)
     for line in lines:
@@ -183,8 +190,7 @@ def htransform_method_rows(*, params, args, energy_source: str,
     return rows
 
 
-def htransform_parameter_rows(*, params, args, eigh_backend: str,
-                              batched_route: str, linalg_layout: str) -> list[ParameterRow]:
+def htransform_parameter_rows(*, params, args) -> list[ParameterRow]:
     """Compact 3-column PARAMETERS table ordered from most important to least."""
     rows: list[ParameterRow] = []
     guard = int(getattr(args, "guard_bands", 4)) if args is not None else 4
@@ -208,20 +214,13 @@ def htransform_parameter_rows(*, params, args, eigh_backend: str,
             f"{float(params.get('htransform_qr_eps', 1.0e-3) or 1.0e-3):.1e}",
             "deck",
         ))
-    rows.append(ParameterRow(
-        "linalg",
-        f"{linalg_layout} (eigh {eigh_backend}, batched {batched_route})",
-        "deck" if "linalg" in params else "default",
-    ))
     return rows
 
 
-def htransform_numerical_rows(*, params, args, eigh_backend: str,
-                              batched_route: str, linalg_layout: str) -> list[tuple[str, str]]:
+def htransform_numerical_rows(*, params, args) -> list[tuple[str, str]]:
     """Backward-compatible 2-tuple view of :func:`htransform_parameter_rows`."""
     return [(r.name, r.value) for r in htransform_parameter_rows(
-        params=params, args=args, eigh_backend=eigh_backend,
-        batched_route=batched_route, linalg_layout=linalg_layout,
+        params=params, args=args,
     )]
 
 
@@ -535,8 +534,7 @@ class HTransformProductionReport(ProductionReport):
         super().begin(input_file=input_file)
 
     def intro(self, *, input_file: str, args, params, wfn, sym, wfn_path: str,
-              energy_source: str, eigh_backend: str, batched_route: str,
-              linalg_layout: str, n_return_bands: int, guard_bands: int,
+              energy_source: str, n_return_bands: int, guard_bands: int,
               kpath_data=None, fine_enabled: bool = False,
               centroid_path: str = "", qp_rotations_path: str | None = None,
               eqp_path: str | None = None, velocity_path: str | None = None,
@@ -556,10 +554,7 @@ class HTransformProductionReport(ProductionReport):
         ):
             wrapped = wrap_value(value, first_col=LABEL + 2)
             self.emit_lines(kv_lines([(label, wrapped[0])]) + wrapped[1:])
-        self.parameters(htransform_parameter_rows(
-            params=params, args=args, eigh_backend=eigh_backend,
-            batched_route=batched_route, linalg_layout=linalg_layout,
-        ))
+        self.parameters(htransform_parameter_rows(params=params, args=args))
         self._coarse_grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
         from common.input_preflight import InputFileSpec, validate_input_files
         _grid = self._coarse_grid
@@ -601,9 +596,8 @@ class HTransformProductionReport(ProductionReport):
             material_class=material_class))
         # Honor deck memory_per_device_gb (collective across all ranks) and emit MEMORY PLAN.
         deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
-        if deck_mem_gb > 0.0:
-            from common.gpu_utils import resolve_device_budget_gb
-            resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
+        from common.gpu_utils import resolve_device_budget_gb
+        resolve_device_budget_gb(deck_mem_gb)
         budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(self.runtime)
         nb_fit = int(n_return_bands) + max(0, int(guard_bands))
         from bandstructure.fh_interp import estimate_htransform_node_count
@@ -637,7 +631,7 @@ class HTransformProductionReport(ProductionReport):
             n_mu_out=n_nodes_est if fine_enabled else 0,
             mesh_shape=mesh_shape, budget_bytes=budget_b,
             limit_bytes=limit_b, total_bytes=total_b,
-            backend=backend, linalg=str(linalg_layout),
+            backend=backend,
             kgrid_coarse=self._coarse_grid,
             kgrid_fine=_kg_fi,
             q_chunk=int(params.get("wfn_fi_q_chunk") or 0),

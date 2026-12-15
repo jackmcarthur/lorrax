@@ -7,7 +7,7 @@ a JAX GW and BSE code with ISDF compression. The GW driver is **GWJAX** (`gw.gw_
 > **STOP — Read Before Writing Code.** Every agent and contributor MUST read
 > these three documents on startup before editing line 1 of Python or C++:
 > 1. **This file (`AGENTS.md`)** — the 10 Mandatory Pre-Code Invariants below and core conventions.
-> 2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — failure rubrics (`#1`–`#11`) and the 10 Wave 26–32 systemic bug classes ([`§12`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)) with bad-vs-good code.
+> 2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — failure rubrics (`#1`–`#11`) and the 10 Wave 26–34 systemic bug classes ([`§12`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)) with bad-vs-good code.
 > 3. **[`docs/architecture/gw_pipeline_gantt.md`](docs/architecture/gw_pipeline_gantt.md)** — single source of truth for the 3 Residency Tiers (GPU HBM / Host RAM / Disk), Stage 0–4 multi-lane pipeline Gantt, and trace-backed optimality verdicts.
 
 ## Mandatory Pre-Code Invariants (The 10 Systemic Bug Classes)
@@ -16,7 +16,7 @@ Before editing code in **GWJAX, ISDF, Screening, Sigma, Downfold, BSE, Centroid
 Refinement, TDGW, or `SlabIO`**, verify your change against all **10 systemic
 bug classes** (full bad-vs-good recipes and measured `80 Ry`/`60k`/`200k`/TDGW/BSE
 receipts in [`docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)).
-All auto-discovered static AST gates in `tools/lint/test_*.py` (currently 31
+All auto-discovered static AST gates in `tools/lint/test_*.py` (currently 30
 suites) are enforced on login nodes by `bash tools/release_check.sh`.
 
 > **Tier-1 GPU-Resident & Tier-2 Host-Resident Preservation Mandate:**
@@ -26,6 +26,13 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
 > fast paths when operands already fit in GPU HBM or Host RAM. Gate every staging
 > tier, spill, or algorithmic rewrite on explicit headroom (`> 0.85·B`) and
 > analytic crossovers (`N_G > 4.0·N_μ` + `3.5·M <= 0.85·room` for 2-GEMM `V_q`).
+
+> **The 5 $N_q^0$ Workspace Rules:**
+> 1. **One $q$ on GPU; tile floor is $N_q^0$:** stream dense ISDF/screening/downfold 1-$q$ at a time (`3–4 M`, `M = 16 N_μ² / P`) — tile size sets the hard floor, extra RAM only buys speed.
+> 2. **Three-tier spill, zero silent OOM:** spill GPU HBM → Host RAM → unlinked rank-local scratch (`QDiskSpill` / `DiskPoleSource`) with bit-exact answers and zero disk tax on small/medium jobs.
+> 3. **One $\psi$ face, never two:** keep `1× psi_nmu` on square non-bispinor meshes and derive transposed slices on demand via `to_transpose_partner`.
+> 4. **Bounded strips (`<= 256–512 MiB`):** chunk all H2D/D2H transfers, WFN slabs, and collectives — never stage monolithic $N_q \cdot M$ or $N_G \cdot N_\mu$ slabs on GPU.
+> 5. **Square meshes (`P = p²`) & optional `zeta_q.h5`:** enforce perfect-square GPU grids and support `[gw] write_zeta_file = false` via embedded `W0_lr_bare` in `isdf_tensors_<N>.h5` (saving ~0.4–5 TB).
 
 1. **No single-threaded NumPy scans on large host spills**
    ([`#12.1`](docs/dev/QUALITY_PATTERNS.md#bug-class-1)) — compute stats, masks,
@@ -46,8 +53,12 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
    pure NumPy or pure POSIX I/O on private fds only; keep sticky worker errors
    and agree via `common.collectives.agree_io_error` before any collective;
    drain every submitted future unconditionally in `try/finally` (or
-   `with ThreadPoolExecutor`). *Guard:*
-   `tools/lint/test_thread_collective_safety_lint.py`.
+   `with ThreadPoolExecutor`); inherit `file_io._collective_io_guard.CollectiveIOGuard`
+   for collective async-I/O handles so `__exit__` always runs unconditional
+   cross-rank error agreement without rank-local flags, and pass explicit
+   `scratch_dir=` on every `RankLocalScratchFile`. *Guards:*
+   `tools/lint/test_thread_collective_safety_lint.py`,
+   `tools/lint/test_wave32_canonical_guards_lint.py` (Rules 10L-a..10L-d).
 4. **Collective agreement on ALL RAM, GPU room, and filesystem branches**
    ([`#12.4`](docs/dev/QUALITY_PATTERNS.md#bug-class-4)) — single owner
    `src/common/gpu_utils.py` for `/proc/meminfo`, `/sys/fs/cgroup`, and SLURM
@@ -95,7 +106,6 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
    (`w_r_static_real`, `sys_dim=0,1`, `truncation_2d`); never write
    `except Exception: pass` on physics/budget/provenance; always check
    `scipy.optimize` `.success`. *Guards:* `tools/lint/test_eigh_owner.py`,
-   `tools/lint/test_linalg_flag_forwarding.py`,
    `tools/lint/test_solver_and_error_hygiene_lint.py`.
 8. **Cold-start `< 20 s` & compile-count hygiene**
    ([`#12.8`](docs/dev/QUALITY_PATTERNS.md#bug-class-8)) — zero module-level
@@ -112,7 +122,7 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
    `tools/lint/test_compile_hygiene_lint.py`,
    `tools/lint/test_no_device_array_global_caches.py`,
    `tools/lint/test_solver_and_error_hygiene_lint.py` (8A–8B),
-   `tools/lint/test_wave32_canonical_guards_lint.py` (10B.2, 10E.3).
+   `tools/lint/test_wave32_canonical_guards_lint.py` (Rules 10A–10L, incl. 10B.2, 10E.3, 10F/10H, 10G, 10I, 10Jb, 10K).
 9. **Tier-1/Tier-2 fast-path preservation, crossover guards & TDGW hot-loop hygiene**
    ([`#12.9`](docs/dev/QUALITY_PATTERNS.md#bug-class-9)) — gate async staging,
    worker pools, and host/disk spills on real HBM/Host pressure (`> 0.85·budget`
@@ -139,14 +149,16 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
     `tools/lint/test_ram_fs_agreement_lint.py`,
     `tools/lint/test_wave32_canonical_guards_lint.py` (10D, 10E.1).
 
-### Canonical 1-Primitive Owners (Wave 32 — Never Re-Implement)
+### Canonical 1-Primitive Owners (Wave 32–34 — Never Re-Implement)
 
 | Capability | Canonical Owner / API | Rule (`test_wave32_canonical_guards_lint.py`) |
 |---|---|---|
-| Live room-scaled cap | `lxkit.memory.room_cap_bytes`, `room_or_none` (`services/lxkit/src/lxkit/memory.py`) | Power-of-2 bucketed; no duplicate `_agreed_room_bytes` / `_remaining_room_bytes` (10B.2, 10C.2) |
+| Live room-scaled cap | `lxkit.memory.room_cap_bytes`, `room_or_none` (`services/lxkit/src/lxkit/memory.py`) | Power-of-2 bucketed; zero unbucketed `memory.room` in compiled shapes/keys; no duplicate `_agreed_room_bytes` / `_remaining_room_bytes` (10B.2, 10C.2) |
 | Compile-safe static cap | `runtime.tiles.static_cap_bytes`, `tile_units` (`src/runtime/tiles.py`) | Fixed deck budget only; zero collectives, safe near trace boundaries (10A, 10B.2) |
-| Per-$q$ spill interface | `QSpillBase`, `iter_q_spill_slots`, `.scratch_dir`, `resolve_scratch_dir` (`src/common/collectives.py`) | No `._scratch_dir`/`_scratch` probes or concrete `isinstance(..., QDiskSpill)` (10C.1, 10C.3) |
+| Collective async-I/O handle | `file_io._collective_io_guard.CollectiveIOGuard` (`src/file_io/_collective_io_guard.py`) | Symmetric `__exit__` cross-rank `agree_io_error`, approved shared pools, explicit `scratch_dir=` on `RankLocalScratchFile` (10L-a..10L-d) |
+| Per-$q$ spill interface | `QSpillBase`, `iter_q_spill_slots`, `.scratch_dir`, `resolve_scratch_dir` (`src/common/collectives.py`) | No `._scratch_dir`/`_scratch` probes or concrete `isinstance(..., QDiskSpill)` (10C.1, 10C.3); detach shards via `iter_device_shard_strips` (10F/10H) |
 | Class II batched $q$-sweep | `common.q_sweep.staged_q_sweep` (`src/common/q_sweep.py`) | Bounded `B_q = k·P` waves with overlapped `.prefetch()` / async D2H (10E.2) |
+| 3-axis Sigma tiling & Tier/`P` invariance | `SubTile2DGrid`, 3-axis `Σ` tiling, `tangential_recipe.py` | Baseline-inclusive `memory.admit`, `peak.resident_increment`, bit-identical answers across residency tiers and `P` (10K) |
 | Symmetry $k-q$ & trivial view | `SymMaps.kminq_column`, `SymMaps.trivial_view()` (`services/symmetry_maps/src/symmetry_maps/maps.py`) | Single owner for $(k-q)$ indexing and unreduced parent fallback |
 | Logical band-edge provenance | `BandSlices.b4_logical`, `Meta.b_id_4_user` (`b_id_4_{chi,sigma}_user`) | Never stamp mesh-padded `b4` into `ArtifactIdentity` or restart dicts (10D) |
 
@@ -201,7 +213,7 @@ and a small unit layer:
   with stored references and every rank's log scanned for failure signatures.
   It is the verdict for a driver or physics change, and only a compute-node run
   counts.
-- Lint, `tools/lint/`: all auto-discovered static AST lint suites (currently 31
+- Lint, `tools/lint/`: all auto-discovered static AST lint suites (currently 30
   suites — see [`docs/codebase.md#static-ast-lint-gates-toolslint`](docs/codebase.md#static-ast-lint-gates-toolslint)),
   run on any login node via `bash tools/release_check.sh` (also runs `pyflakes`
   F821/F823, `input_reference.md` drift, `> 1 MB` blob, secrets, and `git status`).
@@ -280,7 +292,7 @@ the task, flag it; do not silently violate it.
 ### Distributed-Memory I/O (8-point contract)
 Every multi-rank I/O path (drivers, preprocessors, exporters) must satisfy these 8 invariants (rationale and examples in [`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md) §12):
 
-1. **Bounded `B_q = k·P` (via `common.q_sweep.staged_q_sweep`) or 1-q device HBM:** never materialize full `(N_k, N_μ, N_μ)` or full-G tensors on device; stream bounded `B_q = k·P` waves / 1-q faces and `lxkit.memory.admit` the peak.
+1. **Bounded `B_q = k·P` (via `common.q_sweep.staged_q_sweep`) or 1-q device HBM:** never materialize full `(N_k, N_μ, N_μ)` or full-G tensors on device; stream bounded `B_q = k·P` waves / 1-q faces / bounded chunks and `lxkit.memory.admit` the peak.
 2. **Bounded host RAM & PJRT `<= 256–512 MiB` strips:** spill large host intermediates via `file_io._rank_local_scratch.RankLocalScratchFile` (never unbounded host arrays) and keep every `device_get` / `device_put_process_tiles` transfer `<= 256 MiB/rank`.
 3. **Deadlock-immune collective errors:** never write bare `if rank == 0: ...; barrier()`; use `rank0_transaction`, `rank0_read_payload`, `agreed_path_exists`, and `agree_io_error` (or `comm.allgather`/`bcast` in MPI-only tools) so any 1-rank failure propagates cleanly to all peers.
 4. **Zero Lustre MDS open storms:** read headers, configs, WFNs, UPFs, and globs once on rank 0 via `rank0_read_payload` (and pass `mesh=` to `WfnLoader`/`ZetaLoader`), never concurrently on all `P` ranks.

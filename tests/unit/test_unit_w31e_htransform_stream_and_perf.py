@@ -945,23 +945,31 @@ def test_ws_cache_no_bytesio_report_budget_memory_plan_and_hsuite_h2_parity(
     plan_ibz = mp.build_htransform_memory_plan(
         nk_coarse=27, nk_ibz=4, nb_fit=200, nspinor=1, n_nodes=8000, nk_target=60,
         fft_points=96 * 96 * 96, mesh_shape=(4, 4), budget_bytes=66e9,
-        backend="CUDA", linalg="auto", kgrid_coarse=(3, 3, 3),
+        backend="CUDA", kgrid_coarse=(3, 3, 3),
     )
     plan_full = mp.build_htransform_memory_plan(
         nk_coarse=27, nk_ibz=27, nb_fit=200, nspinor=1, n_nodes=8000, nk_target=60,
         fft_points=96 * 96 * 96, mesh_shape=(4, 4), budget_bytes=66e9,
-        backend="CUDA", linalg="auto", kgrid_coarse=(3, 3, 3),
+        backend="CUDA", kgrid_coarse=(3, 3, 3),
     )
     assert plan_ibz.stages[0].peak_bytes < plan_full.stages[0].peak_bytes
 
-    # Large 80-Ry-like system triggers Class-II 1-R streaming in Stage 2!
+    # Large 80-Ry-like system triggers Class-II 1-R streaming in Stage 2 (auto-routes
+    # q-batched on 66 GB and drops to < 10 GB face route automatically on tighter budget)!
     plan_big = mp.build_htransform_memory_plan(
         nk_coarse=27, nk_ibz=4, nb_fit=692, nspinor=1, n_nodes=28000, nk_target=60,
         fft_points=180 * 180 * 80, mesh_shape=(4, 4), budget_bytes=66e9,
-        backend="CUDA", linalg="distributed", kgrid_coarse=(3, 3, 3),
+        backend="CUDA", kgrid_coarse=(3, 3, 3),
     )
     assert "1-R" in plan_big.stages[1].bottleneck
-    assert plan_big.stages[1].peak_bytes < 10.0e9
+    assert plan_big.stages[1].peak_bytes < 35.0e9
+    plan_big_tight = mp.build_htransform_memory_plan(
+        nk_coarse=27, nk_ibz=4, nb_fit=692, nspinor=1, n_nodes=28000, nk_target=60,
+        fft_points=180 * 180 * 80, mesh_shape=(4, 4), budget_bytes=20e9,
+        backend="CUDA", kgrid_coarse=(3, 3, 3),
+    )
+    assert "1-R" in plan_big_tight.stages[1].bottleneck
+    assert plan_big_tight.stages[1].peak_bytes < 10.0e9
 
     # 4. Verify H2- hsuite fixture parity vs tests/hsuite/reference/htransform.npz (< 1e-4 eV)!
     hsuite_wfn = ROOT / "tests/hsuite/fixture/WFN.h5"
@@ -991,7 +999,6 @@ def test_ws_cache_no_bytesio_report_budget_memory_plan_and_hsuite_h2_parity(
             f"restart = true\n"
             f"compute_mode = cohsex\n"
             f"qp_solver = one_shot_dft\n"
-            f"linalg = local\n"
             f"htransform_qr_eps = 1e-2\n\n"
             f"K_POINTS {{crystal_b}}\n"
             f"3\n"

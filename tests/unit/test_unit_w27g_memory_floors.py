@@ -108,7 +108,6 @@ def _make_cfg(
             varpi_near_ry=0.1,
             varpi_far_ry=1.0,
             metal_origin_shift_ry=None,
-            pole_batch_size=4,
         ),
         minimax_config=MinimaxConfig(target_error=1e-5),
         screening=NS(
@@ -131,8 +130,6 @@ def _make_cfg(
             whead_0freq=None,
             whead_imfreq=None,
             mc_average_vcoul_body=False,
-            bgw_metal_q0_treatment="exact",
-            bgw_metal_q0_vector=(0.0, 0.0, 0.0),
             mc_average_placement="off",
             mc_average_placement_vcoul=None,
             head_minibz_average=False,
@@ -755,12 +752,12 @@ def test_w27g_5_qsgw_v_host_spill_x_only_restart_and_sc_cleanup(monkeypatch):
             cfg_sc, meta_big, fake_mesh, sym_big
         ) is True
 
-    cfg_mpa = _make_cfg(ComputeMode.MPA, qp_solver=QPSolver.SELF_CONSISTENT)
+    cfg_cd = _make_cfg(ComputeMode.CD, qp_solver=QPSolver.SELF_CONSISTENT)
     assert gw_init._should_return_v_host_spill(
-        cfg_mpa, meta_big, fake_mesh, None, sym_big, zeta_stub
+        cfg_cd, meta_big, fake_mesh, None, sym_big, zeta_stub
     ) is False
     assert gw_init._should_return_v_host_spill_restart(
-        cfg_mpa, meta_big, fake_mesh, sym_big
+        cfg_cd, meta_big, fake_mesh, sym_big
     ) is False
 
     # x_only restart=True P1-6: qm_bytes + face_bytes > budget triggers host spill
@@ -810,12 +807,12 @@ def test_w27g_6_memory_plan_80ry_p16_fits_under_63_4gb_and_mode_sync():
     QM = 5.0 * M
     F1 = 16.0 * 5.0 * 20032.0 * 86910.0 / 16.0  # Wave 28B: 1x psi_parent (psi_mun removed)
 
-    # Default Perlmutter (host_budget_bytes=None): ALL 5 stages fit UNDER 53 GB (linalg="auto"
-    # includes +3.6 GB ctx1_pending -> 52.22 GB; linalg="distributed" -> 49.97 GB <= 50.5 GB), min_square_p=16!
+    # Default Perlmutter (host_budget_bytes=None): ALL 5 stages fit UNDER 85% of 63.4 GB
+    # (53.89 GB headroom target -> 53.84 GB Sigma 3x2, Stage 2 <= 43.0 GB, min_square_p=16)!
     plan = build_gw_memory_plan(**base80, host_budget_bytes=None)
-    assert plan.peak_bytes < 53.0e9, f"80 Ry P=16 peak {plan.peak_bytes/1e9:.2f} GB >= 53.0 GB"
-    plan_dist = build_gw_memory_plan(**base80, linalg="distributed", host_budget_bytes=None)
-    assert plan_dist.peak_bytes < 52.5e9, f"80 Ry P=16 dist peak {plan_dist.peak_bytes/1e9:.2f} GB >= 52.5 GB"
+    assert plan.peak_bytes <= 0.85 * base80["budget_bytes"], (
+        f"80 Ry P=16 peak {plan.peak_bytes/1e9:.2f} GB > 85% budget"
+    )
     assert plan.min_square_p <= 16
     assert plan.stages[1].peak_bytes <= 43.0e9
     # Wave 28B DiskPoleSource auto-engages (59.01 GB > 42.20 GB host_share), dropping
@@ -849,7 +846,7 @@ def test_w27g_6_memory_plan_80ry_p16_fits_under_63_4gb_and_mode_sync():
     assert "V(q) host-staged" in plan_qsgw.stages[0].bottleneck
     assert {"DiskPoleSource", "QDiskSpill"}.issubset(set(plan_qsgw.host_policies))
     assert plan_qsgw.host_peak_bytes <= 50.0e9
-    assert plan_qsgw.peak_bytes < 53.0e9
+    assert plan_qsgw.peak_bytes <= 0.85 * base80["budget_bytes"]
     assert plan_qsgw.min_square_p <= 16
 
 

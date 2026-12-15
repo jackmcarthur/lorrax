@@ -277,9 +277,10 @@ def test_bse_setup_skips_ws_box_on_regime_d_and_emits_layout(mesh2x2, monkeypatc
     assert out_fft.layout.startswith("q-batched (ws-box ") and out_fft.layout.endswith(", qc=8)")
     assert any(f"layout  {out_fft.layout}" in ln for ln in logs_fft)
 
-    # use_low_mem_eigh=True -> face (dist-eigh) + zero WS-box fold!
+    # LORRAX_FORCE_DISTRIBUTED_LA=1 -> face (dist-eigh) + zero WS-box fold!
     fold_calls[0] = 0
     logs_face: list[str] = []
+    monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
     out_face = bse_setup.compute_wfns_fi(
         ctilde=basis.ctilde,
         B_at_mu=basis.basis_at_nodes,
@@ -289,9 +290,9 @@ def test_bse_setup_skips_ws_box_on_regime_d_and_emits_layout(mesh2x2, monkeypatc
         band_window_fi=(0, 6),
         mesh_xy=mesh2x2,
         batch_size=8,
-        use_low_mem_eigh=True,
         log_fn=logs_face.append,
     )
+    monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
     assert fold_calls[0] == 0
     assert out_face.layout == "face (dist-eigh)"
     np.testing.assert_allclose(
@@ -328,8 +329,12 @@ def test_orbital_grid_moments_ws_box_guard_and_distributed_parity(mesh2x2, monke
         lambda idx: ops_np[idx],
     )
 
-    def _run_case(room_val: int, use_low_mem: bool):
+    def _run_case(room_val: int, force_dist: bool):
         monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _tag: int(room_val))
+        if force_dist:
+            monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
+        else:
+            monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
         fH_R, f_params, _, _ = fh_interp.build_fH_R(
             basis.ctilde, energies.T, (2, 2, 1), mesh2x2
         )
@@ -351,8 +356,8 @@ def test_orbital_grid_moments_ws_box_guard_and_distributed_parity(mesh2x2, monke
             mesh2x2,
             B_at_mu=basis.basis_at_nodes,
             ctilde=basis.ctilde,
-            use_low_mem_eigh=use_low_mem,
         )
+        monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
         return np.asarray(E), np.asarray(D), float(res), fold_count[0]
 
     E_fft, D_fft, _, folds_fft = _run_case(int(16e9), False)
@@ -489,7 +494,7 @@ def test_h_transform_sequential_active_and_force_face(mesh2x2, monkeypatch):
     assert res_q["layout"] == "q-batched (compact, qc=4)"
     assert any("layout  q-batched (compact, qc=4)" in ln for ln in logs_q)
 
-    # Explicit use_low_mem_eigh=True -> routes=("face",) (never compiles q-batched).
+    # Explicit LORRAX_FORCE_DISTRIBUTED_LA=1 -> routes=("face",) (never compiles q-batched).
     seen_routes: list[tuple[str, ...]] = []
     orig_admit = fh_interp.admit_node_route
 
@@ -499,11 +504,12 @@ def test_h_transform_sequential_active_and_force_face(mesh2x2, monkeypatch):
 
     monkeypatch.setattr(fh_interp, "admit_node_route", _spy_admit)
     logs_f: list[str] = []
+    monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
     res_f = fh_interp.h_transform(
         meta, basis.ctilde, energies.T, loader, kpath_data, logs_f.append, mesh2x2,
         band_start=0, n_return_bands=6, B_at_mu=basis.basis_at_nodes, sym=sym,
-        use_low_mem_eigh=True,
     )
+    monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
     assert seen_routes == [("face",)]
     assert res_f["layout"] == "face (dist-eigh)"
     np.testing.assert_allclose(
@@ -688,25 +694,13 @@ def test_bse_densify_distributed_on_grid_metrics_parity(mesh2x2):
 
 
 def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkeypatch, tmp_path):
-    """linalg=distributed forwards face route in galerkin, downfold, downfold_cli, and orbital."""
+    """Auto-routing and LORRAX_FORCE_DISTRIBUTED_LA=1 across galerkin, downfold, and orbital."""
     import distrib_la
     from bandstructure import fh_interp, orbital
-    from gw import downfold, downfold_cli
+    from gw import downfold
     from isdf import galerkin
 
-    # 1. downfold_cli.resolve_downfold_linalg parses parent deck (default "auto")
-    p_dist = tmp_path / "gw_dist.in"
-    p_dist.write_text("[cohsex]\nlinalg = distributed\n", encoding="utf-8")
-    p_omit = tmp_path / "gw_omit.in"
-    p_omit.write_text("[cohsex]\nwfn_file = WFN.h5\n", encoding="utf-8")
-    assert downfold_cli.resolve_downfold_linalg(
-        SimpleNamespace(parent_input_file=str(p_dist))
-    ) == "distributed"
-    assert downfold_cli.resolve_downfold_linalg(
-        SimpleNamespace(parent_input_file=str(p_omit))
-    ) == "auto"
-
-    # 2. Spy on distrib_la.plan for galerkin._loewdin, _node_gram_factor,
+    # 1. Spy on distrib_la.plan for galerkin._loewdin, _node_gram_factor,
     #    downfold.build_transfer, and downfold.transform_head_wings!
     import distrib_la.nonnegative as nonnegative
 
@@ -727,39 +721,35 @@ def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkey
     eye_sh = jax.make_array_from_callback(
         eye.shape, NamedSharding(mesh2x2, P(None, "x", "y")), lambda idx: eye[idx]
     )
-    galerkin._loewdin(eye_sh, mesh_xy=mesh2x2, n_bands=4, batched_route="face")
+    galerkin._loewdin(eye_sh, mesh_xy=mesh2x2, n_bands=4)
     assert recorded[-1]["backend"] == "distributed"
     assert recorded[-1]["batched_route"] == "auto"
-    assert recorded[-1]["budget_bytes"] is None
 
-    # downfold.build_transfer with batched_route="face"
+    # downfold.build_transfer auto-routes with budget_bytes
     s_ss = jax.make_array_from_callback(
         (1, 4, 4), NamedSharding(mesh2x2, P(None, "x", "y")), lambda idx: eye[:1][idx]
     )
-    downfold.build_transfer(
-        s_ss, s_ss, mesh2x2, rcond=1e-6, announce=False, batched_route="face"
-    )
-    assert recorded[-1]["backend"] == "distributed"
+    downfold.build_transfer(s_ss, s_ss, mesh2x2, rcond=1e-6, announce=False)
+    assert recorded[-1]["backend"] == "auto"
     assert recorded[-1]["batched_route"] == "auto"
-    assert recorded[-1]["budget_bytes"] is None
 
-    # downfold.transform_head_wings with batched_route="face"
+    # downfold.transform_head_wings auto-routes with budget_bytes
     L_w = np.ones((3, 4), dtype=np.complex128)
     R_w = L_w.conj().T.copy()
     downfold.transform_head_wings(
-        L_w, R_w, s_ss, mesh2x2, mu_L_logical=4, mu_S_logical=4, batched_route="face"
+        L_w, R_w, s_ss, mesh2x2, mu_L_logical=4, mu_S_logical=4
     )
-    assert recorded[-1]["backend"] == "distributed"
+    assert recorded[-1]["backend"] == "auto"
     assert recorded[-1]["batched_route"] == "auto"
-    assert recorded[-1]["budget_bytes"] is None
 
-    # 3. orbital.interpolate_band_operator with use_low_mem_eigh=True passes routes=("face",)
-    seen_orb_routes: list[tuple[str, ...]] = []
+    # 2. orbital.interpolate_band_operator honors LORRAX_FORCE_DISTRIBUTED_LA=1 via memory.admit
+    chosen_orb_routes: list[str] = []
     orig_admit = fh_interp.admit_node_route
 
     def _spy_orb_admit(*a, **kw):
-        seen_orb_routes.append(tuple(kw.get("routes", ())))
-        return orig_admit(*a, **kw)
+        rt, fn = orig_admit(*a, **kw)
+        chosen_orb_routes.append(rt)
+        return rt, fn
 
     monkeypatch.setattr(fh_interp, "admit_node_route", _spy_orb_admit)
     loader, sym, meta, centroids, _, _, _, _ = _make_synthetic_system(
@@ -767,18 +757,16 @@ def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkey
     )
     basis = galerkin.fit_galerkin_basis(
         loader, sym, meta, centroids, mesh2x2, (0, 4),
-        batched_route="face",
     )
     assert any(
-        r["op"] == "eigh" and r["backend"] == "distributed" and r["budget_bytes"] is None
+        r["op"] == "eigh" and r["backend"] == "distributed"
         for r in recorded
     )
     recorded.clear()
-    galerkin._node_gram_factor(basis, nspinor=1, mesh_xy=mesh2x2, batched_route="face")
+    galerkin._node_gram_factor(basis, nspinor=1, mesh_xy=mesh2x2)
     assert recorded[-1]["op"] == "eigh"
     assert recorded[-1]["backend"] == "distributed"
     assert recorded[-1]["batched_route"] == "auto"
-    assert recorded[-1]["budget_bytes"] is None
     op_cart = jax.make_array_from_callback(
         (1, 1, 4, 4),
         NamedSharding(mesh2x2, P(None, None, "x", "y")),
@@ -790,11 +778,13 @@ def test_linalg_distributed_forwarding_galerkin_downfold_orbital(mesh2x2, monkey
         NamedSharding(mesh2x2, P(("x", "y"), None, None)),
         lambda idx: np.zeros((4, rank, 4), dtype=np.complex128)[idx],
     )
+    monkeypatch.setenv("LORRAX_FORCE_DISTRIBUTED_LA", "1")
     orbital.interpolate_band_operator(
         op_cart, basis.ctilde, path_c, np.zeros((4, 3)), (1, 1, 1), mesh2x2,
-        B_at_mu=basis.basis_at_nodes, use_low_mem_eigh=True,
+        B_at_mu=basis.basis_at_nodes,
     )
-    assert seen_orb_routes == [("face",)]
+    monkeypatch.delenv("LORRAX_FORCE_DISTRIBUTED_LA", raising=False)
+    assert chosen_orb_routes == ["face"]
     fh_interp.clear_node_tables()
 
 
@@ -813,7 +803,7 @@ def test_memory_plans_honest_pricing_scaling_and_distributed():
         nk_coarse=9, nb_fit=692, nspinor=1, n_nodes=23000, nk_target=60,
         fft_points=144 * 144 * 60, mesh_shape=(4, 4),
         budget_bytes=66.0e9, limit_bytes=79.5e9, total_bytes=80.0e9,
-        backend="CUDA", linalg="auto", kgrid_coarse=(3, 3, 1),
+        backend="CUDA", kgrid_coarse=(3, 3, 1),
     )
     s2_qbat = ht_qbat.stages[1]
     assert 20.0e9 <= s2_qbat.peak_bytes <= 32.0e9, f"got {s2_qbat.peak_bytes / 1e9:.2f} GB"
@@ -821,20 +811,20 @@ def test_memory_plans_honest_pricing_scaling_and_distributed():
     assert "q-batched" in s2_qbat.bottleneck
     assert all(len(ln) <= blocks.WIDTH for ln in mp.memory_plan_lines(ht_qbat, verbose=True))
 
-    ht_dist = mp.build_htransform_memory_plan(
+    # Tight budget routes htransform automatically to face (O(1))!
+    ht_face = mp.build_htransform_memory_plan(
         nk_coarse=9, nb_fit=692, nspinor=1, n_nodes=23000, nk_target=60,
         fft_points=144 * 144 * 60, mesh_shape=(4, 4),
-        budget_bytes=66.0e9, limit_bytes=79.5e9, total_bytes=80.0e9,
-        backend="CUDA", linalg="distributed", kgrid_coarse=(3, 3, 1),
+        budget_bytes=20.0e9, limit_bytes=24.0e9, total_bytes=25.0e9,
+        backend="CUDA", kgrid_coarse=(3, 3, 1),
     )
-    s2_dist = ht_dist.stages[1]
-    assert s2_dist.scaling == "O(1)"
-    assert "face" in s2_dist.bottleneck
-    assert s2_dist.peak_bytes < 15.0e9
-    # allow_smaller=True finds a smaller square P < 16 when it easily fits budget!
-    assert ht_dist.min_square_p is not None and ht_dist.min_square_p < 16
+    s2_face = ht_face.stages[1]
+    assert s2_face.scaling == "O(1)"
+    assert "face" in s2_face.bottleneck
+    assert s2_face.peak_bytes < 15.0e9
+    assert ht_face.min_square_p is not None and ht_face.min_square_p <= 16
 
-    # 2. build_bse_memory_plan: linalg=distributed forces face, O(P) on q-batched,
+    # 2. build_bse_memory_plan: automatic face routing on tight budget, O(P) on q-batched,
     #    unsharded top_block_eigh in face_new, and O(sqrt(P)) on psi_legs-dominant Stage 3.
     bse_kw = dict(
         nk_bse=400, n_val=64, n_cond=64, n_mu=6144, nspinor=1,
@@ -844,20 +834,20 @@ def test_memory_plans_honest_pricing_scaling_and_distributed():
         nk_coarse=9, ht_nb_fit=608, ht_rank=20862, wfn_fi_q_chunk=16,
         kgrid_coarse=(3, 3, 1), kgrid_fine=(20, 20, 1),
     )
-    bse_auto = mp.build_bse_memory_plan(linalg="auto", **bse_kw)
+    bse_auto = mp.build_bse_memory_plan(**bse_kw)
     assert bse_auto.stages[1].scaling == "O(P)"
     assert "q-batched" in bse_auto.stages[1].bottleneck
 
-    bse_dist = mp.build_bse_memory_plan(linalg="distributed", **bse_kw)
-    assert bse_dist.stages[1].scaling == "O(1)"
-    assert "face" in bse_dist.stages[1].bottleneck
-    assert bse_dist.stages[1].peak_bytes < bse_auto.stages[1].peak_bytes
+    bse_tight = mp.build_bse_memory_plan(**{**bse_kw, "budget_bytes": 24.0e9})
+    assert bse_tight.stages[1].scaling == "O(1)"
+    assert "face" in bse_tight.stages[1].bottleneck
+    assert bse_tight.stages[1].peak_bytes < bse_auto.stages[1].peak_bytes
     # Verify unsharded 5 * 16 * r_pad * (nb + 32) (~1.07 GB) stays present even at huge P=256!
-    bse_dist_bigp = mp.build_bse_memory_plan(
-        linalg="distributed", **{**bse_kw, "mesh_shape": (16, 16)}
+    bse_tight_bigp = mp.build_bse_memory_plan(
+        **{**bse_kw, "budget_bytes": 24.0e9, "mesh_shape": (16, 16)}
     )
     unsharded_floor = 5.0 * 16.0 * 20864 * (608 + 32)
-    assert bse_dist_bigp.stages[1].peak_bytes >= unsharded_floor
+    assert bse_tight_bigp.stages[1].peak_bytes >= unsharded_floor
 
     # psi_legs dominant on Stage 3 (include_w=False, large nv/nc) -> O(sqrt(P))!
     bse_psi = mp.build_bse_memory_plan(
@@ -867,38 +857,36 @@ def test_memory_plans_honest_pricing_scaling_and_distributed():
     )
     assert bse_psi.stages[1].scaling == "O(sqrt(P))"
 
-    # 3. build_exciton_bands_memory_plan: includes Stage-2 htransform peak, honors linalg,
-    #    and uses allow_smaller=True.
+    # 3. build_exciton_bands_memory_plan: includes Stage-2 htransform peak, auto-routes to face
+    #    when tight, and uses allow_smaller=True.
     exb_kw = dict(
         nk_bse=64, nk_coarse=9, n_val=16, n_cond=16, n_mu=6144, nspinor=1,
         n_q_path=20, vq_mode="interp", tda=True, n_roots=10, max_subspace=60,
         mesh_shape=(4, 4), budget_bytes=66.0e9, limit_bytes=79.5e9,
         total_bytes=80.0e9, backend="CUDA", ht_nb_fit=400, ht_rank=16000,
     )
-    exb_auto = mp.build_exciton_bands_memory_plan(linalg="auto", **exb_kw)
-    exb_dist = mp.build_exciton_bands_memory_plan(linalg="distributed", **exb_kw)
+    exb_auto = mp.build_exciton_bands_memory_plan(**exb_kw)
+    exb_tight = mp.build_exciton_bands_memory_plan(**{**exb_kw, "budget_bytes": 15.0e9})
     assert "q-batched" in exb_auto.stages[1].bottleneck
-    assert "face" in exb_dist.stages[1].bottleneck
-    assert exb_dist.stages[1].peak_bytes < exb_auto.stages[1].peak_bytes
-    assert exb_dist.min_square_p is not None and exb_dist.min_square_p < 16
+    assert "face" in exb_tight.stages[1].bottleneck
+    assert exb_tight.stages[1].peak_bytes < exb_auto.stages[1].peak_bytes
     assert all(len(ln) <= blocks.WIDTH for ln in mp.memory_plan_lines(exb_auto, verbose=True))
 
-    # 4. build_gw_memory_plan: ritz_local_ok requires layout != "distributed"!
+    # 4. build_gw_memory_plan: tangential Ritz auto-routes by capacity!
     gw_tang = mp.build_gw_memory_plan(
         nk=16, nq_irr=6, nb_sigma=40, nb_chi=200, n_mu=800, nspinor=1,
         mesh_shape=(2, 2), budget_bytes=66.0e9, limit_bytes=79.5e9,
-        total_bytes=80.0e9, backend="CUDA", linalg="distributed",
+        total_bytes=80.0e9, backend="CUDA",
         compute_mode="tangential",
     )
     ritz_routes = [r for r in gw_tang.routes if "Ritz" in r.op]
-    assert ritz_routes and ritz_routes[0].route == "distributed-face"
-    assert ritz_routes[0].reason == "linalg=distributed"
+    assert ritz_routes and ritz_routes[0].route == "local-batch"
 
-    # Also verify bse_jax uses open_h5_settled (no raw h5py.File) and forwards linalg.
+    # Also verify bse_jax uses open_h5_settled (no raw h5py.File) and sets device budget unconditionally.
     bse_jax_src = Path(__file__).resolve().parents[2] / "src/bse/bse_jax.py"
     bse_jax_txt = bse_jax_src.read_text(encoding="utf-8")
     assert "h5py.File(" not in bse_jax_txt
-    assert "resolve_device_budget_gb(deck_mem_gb, _linalg_layout)" in bse_jax_txt
+    assert "resolve_device_budget_gb(deck_mem_gb)" in bse_jax_txt
 
 
 # ===========================================================================

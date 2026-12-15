@@ -364,7 +364,6 @@ def load_bse_data_from_restart_sharded(
     w_head_gamma_cell: str = "fine",
     degeneracy_mode: str = DEFAULT_MODE,
     degeneracy_tol_ry: float = DEGENERACY_TOL_RY,
-    distrib_la_batched_route: str | None = None,
     htransform_a_band: int | None = None,
     htransform_rank_record_fn=None,
     htransform_quality_record_fn=None,
@@ -879,7 +878,6 @@ def load_bse_data_from_restart_sharded(
             data = _interpolate_bse_data_to_grid(
                 data, fine_grid, restart_file, input_file, mesh_xy,
                 head_channel=head_channel,
-                distrib_la_batched_route=distrib_la_batched_route,
                 htransform_a_band=htransform_a_band,
                 htransform_rank_record_fn=htransform_rank_record_fn,
                 htransform_quality_record_fn=htransform_quality_record_fn,

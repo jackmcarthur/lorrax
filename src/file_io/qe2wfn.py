@@ -46,15 +46,36 @@ import shutil
 import struct
 import sys
 import time
-from typing import Sequence
+from typing import Sequence, TYPE_CHECKING
 import xml.etree.ElementTree as ET
 
 # runtime before numpy: sets OPENBLAS_THREAD_TIMEOUT once (runtime.blas_env; pure stdlib, zero JAX).
 import runtime  # noqa: F401
-import h5py
-import numpy as np
 
-from .commit_state import open_h5_settled, prestripe_new_file
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    h5py = np = open_h5_settled = prestripe_new_file = _LAZY
+
+_DEPS_LOADED = False
+
+
+def _load_deps() -> None:
+    """Defer heavy numpy/h5py imports until conversion or metadata helpers run."""
+    global _DEPS_LOADED, h5py, np, open_h5_settled, prestripe_new_file
+    if _DEPS_LOADED:
+        return
+    import h5py as _h5py
+    import numpy as _np
+    from .commit_state import (
+        open_h5_settled as _open_h5_settled,
+        prestripe_new_file as _prestripe_new_file,
+    )
+    h5py = _h5py
+    np = _np
+    open_h5_settled = _open_h5_settled
+    prestripe_new_file = _prestripe_new_file
+    _DEPS_LOADED = True
 
 __all__ = [
     "BACKENDS",
@@ -265,6 +286,7 @@ def qe_ft_to_bgw_tnp(rotation: np.ndarray, fractional_translation: np.ndarray) -
        truncation toward zero.
     3. Multiply by ``2 * pi``.
     """
+    _load_deps()
     mat = np.asarray(rotation, dtype=np.int64)
     ft = np.asarray(fractional_translation, dtype=np.float64)
     if mat.shape != (3, 3) or ft.shape != (3,):
@@ -406,6 +428,7 @@ def parse_qe_save(
     real_or_complex: int = 2,
 ) -> QEMetadata:
     """Parse ``data-file-schema.xml`` from a QE ``*.save/`` directory."""
+    _load_deps()
     if real_or_complex not in (1, 2):
         raise ValueError(f"real_or_complex must be 1 or 2, got {real_or_complex!r}.")
 
@@ -899,6 +922,7 @@ def build_gspace_components(
     ``nk = (nr3 - 1) // 2`` and cutoff ``|i b1 + j b2 + k b3|^2 <= ecutrho / blat^2``,
     sorted by ``(round(|G|^2 * 1e8), g1, g2, g3)``.
     """
+    _load_deps()
     ni = (int(fft_grid[0]) - 1) // 2
     nj = (int(fft_grid[1]) - 1) // 2
     nk = (int(fft_grid[2]) - 1) // 2
@@ -948,6 +972,7 @@ def unfold_gamma_only_gvecs(
       ``c_full[:, :, 1] = c_half[:, src_idx, 1] * im_sign`` yields
       ``c(0)`` real, ``c(+G) = c(G)``, ``c(-G) = c(G)*``, preserving norm 1.
     """
+    _load_deps()
     mh = np.asarray(miller_half, dtype=np.int32)
     if mh.ndim != 2 or mh.shape[1] != 3:
         raise ValueError(f"Expected MillerIndices shape (ng_half, 3), got {mh.shape}.")
@@ -1479,6 +1504,7 @@ def preflight_qe_save(
     (present, non-empty, valid ``MillerIndices``), and every ``wfc*`` / ``wfcup*`` / ``wfcdw*``
     file discovered from XML (present, non-empty, non-truncated, exact shape/record markers).
     """
+    _load_deps()
     report, *_ = _preflight_and_scan_save(
         save_dir,
         kgrid=kgrid,
@@ -1982,6 +2008,7 @@ def _real_wfng_k(
     -------
     ``(nbnd, ngk, 1)`` float64 orthonormal real wavefunctions.
     """
+    _load_deps()
     eps2 = 1.0e-2
     eps5 = 1.0e-5
     eps6 = 1.0e-6
@@ -2040,6 +2067,7 @@ def _real_wfng_band_blocks(energies_k: np.ndarray, blk_bands: int) -> list[tuple
     bit-identical Gram-Schmidt output to processing all bands at once. (An individual
     degenerate subspace of width ``d`` is always kept intact.)
     """
+    _load_deps()
     eps5 = 1.0e-5
     nb = int(energies_k.shape[0])
     if nb <= 0:
@@ -2128,6 +2156,7 @@ def _create_coeffs_dataset_nofill(
     Disabling HDF5 fill writes avoids writing 100% zeros before streaming a
     multi-hundred-GB wavefunction tensor.
     """
+    _load_deps()
     wfns_grp = h5f["wfns"]
     dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
     dcpl.set_layout(h5py.h5d.CONTIGUOUS)
@@ -2154,6 +2183,7 @@ def _create_aligned_h5(
     comm=None,
 ) -> h5py.File:
     """Create a new HDF5 file with optional file-offset alignment and MPI-IO driver."""
+    _load_deps()
     fapl = h5py.h5p.create(h5py.h5p.FILE_ACCESS)
     if comm is not None:
         from mpi4py import MPI  # type: ignore[import-not-found]
@@ -2325,6 +2355,7 @@ def _posix_direct_supported() -> bool:
 
 def _resolve_backend(backend: str) -> str:
     """Validate backend selection (single unified ``posix-direct`` engine)."""
+    _load_deps()
     choice = str(backend).strip().lower()
     if choice in ("slabio", "h5py-mpio", "h5py-serial"):
         raise ValueError(
@@ -2391,6 +2422,7 @@ def _posix_direct_worker_run(
     progress_cb=None,
 ) -> tuple[np.ndarray, list[tuple[int, bytes]], bool]:
     """Execute one worker's disjoint slices of ``wfns/coeffs`` using aligned ``O_DIRECT`` pwrite."""
+    _load_deps()
     nst = nspin * nspinor
     ngktot = int(np.sum(ngk, dtype=np.int64))
     band_bytes = nst * ngktot * flavor * 8
@@ -2591,6 +2623,7 @@ def _posix_direct_worker_run(
 
 def _posix_direct_mp_entry(payload: tuple, res_q) -> None:
     """Top-level multiprocessing worker entry for ``--workers > 1``."""
+    _load_deps()
     worker_rank = int(payload[0])
     try:
         (
@@ -2659,6 +2692,7 @@ def _convert_posix_direct(
     head/tail edge bytes are flushed by rank 0 via buffered ``pwrite`` + ``fsync`` after
     a barrier before atomic ``os.replace``.
     """
+    _load_deps()
     use_mp_pool = False
     if comm is not None:
         rank = int(comm.Get_rank())
@@ -3113,6 +3147,7 @@ def qe_save_to_wfn_h5(
     verbose : emit concise rank-0 progress output to stdout.
     """
     t0 = time.monotonic()
+    _load_deps()
     if chunk_mb is not None and chunk_mb <= 0.0:
         raise ValueError(f"chunk_mb must be positive, got {chunk_mb!r}.")
     if int(workers) < 1:
@@ -3150,8 +3185,14 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python -m file_io.qe2wfn",
         description="Direct parallel Quantum ESPRESSO *.save/ (.hdf5 or .dat) to BerkeleyGW WFN.h5 converter.",
     )
-    p.add_argument("--save-dir", required=True, help="Path to QE prefix.save directory.")
-    p.add_argument("--out", required=True, help="Output BerkeleyGW WFN.h5 path.")
+    p.add_argument(
+        "-i", "--input",
+        default=None,
+        help="Optional unified lorrax.toml deck with a [qe2wfn] table (CLI flags override [qe2wfn]).",
+    )
+    p.add_argument("--save-dir", default=None, help="Path to QE prefix.save directory (or [qe2wfn] save_dir).")
+    p.add_argument("--out", "-o", "--output", dest="out", default=None,
+                   help="Output BerkeleyGW WFN.h5 path (or [qe2wfn] out / [system] wfn_file).")
     p.add_argument(
         "--backend",
         choices=BACKENDS,
@@ -3217,7 +3258,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--copy-schema",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Copy/refresh data-file-schema.xml next to output WFN.h5 (default: on; pass --no-copy-schema to disable).",
+        help="Atomically copy data-file-schema.xml next to output WFN.h5 (default: enabled; pass --no-copy-schema to disable).",
     )
     p.add_argument(
         "--log-file",
@@ -3232,8 +3273,38 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+build_parser = _build_parser
+
+
+def resolve_qe2wfn_args(parser: argparse.ArgumentParser, argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI args and merge optional ``-i lorrax.toml`` ``[qe2wfn]`` defaults (CLI > TOML > default)."""
+    args = parser.parse_args(argv)
+    if args.input is not None:
+        from common.deck_toml import explicit_cli_dests, extract_qe2wfn_toml, is_toml_deck
+
+        if not is_toml_deck(args.input):
+            parser.error(f"-i/--input for qe2wfn expects a lorrax.toml file with [qe2wfn], got {args.input!r}")
+        try:
+            tbl = extract_qe2wfn_toml(args.input)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        explicit = explicit_cli_dests(parser, argv)
+        for key in (
+            "save_dir", "out", "backend", "workers", "kgrid", "kshift",
+            "nbnd", "real_or_complex", "symm_type", "chunk_mb",
+            "verify_norm", "copy_schema", "log_file", "quiet",
+        ):
+            if key in tbl and key not in explicit:
+                setattr(args, key, tbl[key])
+    if not args.save_dir:
+        parser.error("--save-dir is required (or set save_dir in [qe2wfn] of -i lorrax.toml)")
+    if not args.out:
+        parser.error("--out is required (or set out in [qe2wfn] / wfn_file in [system] of -i lorrax.toml)")
+    return args
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    args = resolve_qe2wfn_args(_build_parser(), argv)
     qe_save_to_wfn_h5(
         args.save_dir,
         args.out,
@@ -3253,9 +3324,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-build_parser = _build_parser
-cli_main = main
+def cli_main(argv: Sequence[str] | None = None) -> int:
+    """Console-script entry point: validate argv pre-runtime and run."""
+    from runtime.cli_seam import refuse_bad_argv
+
+    refuse_bad_argv(build_parser(), argv)
+    return int(main(argv) or 0)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(cli_main())

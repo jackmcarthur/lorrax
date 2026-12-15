@@ -29,7 +29,7 @@ def minimum_process_budget_gb(local_gb: float) -> float:
 # The run's device budget (lxkit.memory.resolve on this card's readers)
 # ============================================================================
 
-def resolve_device_budget_gb(deck_gb: float = 0.0, linalg: str = "local") -> float:
+def resolve_device_budget_gb(deck_gb: float = 0.0, linalg: str = "auto") -> float:
     """THE run budget in decimal GB per device, recorded once in ``lxkit.memory``
     (:func:`lxkit.memory.resolve`): the card total and the bytes outside the allocator now
     from this process's leg readers; CPU: ``MemTotal`` over the processes on the node.

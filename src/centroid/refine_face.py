@@ -59,7 +59,7 @@ from common.collectives import (
 from common.log import get_logger
 from . import es_nufft as _en
 from .refine_descent import TrialStepRejected
-from .refine_objective import RefineProblem, RefineValue, _g_bounds_from_miller, _rank_hbm_budget_bytes
+from .refine_probes import RefineProblem, RefineValue, _g_bounds_from_miller, _rank_hbm_budget_bytes
 from .refine_sketch import _grid_slot_update_program
 
 log = get_logger(__name__)

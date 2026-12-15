@@ -1986,7 +1986,6 @@ def _fit_charge_zeta_channel(
                 band_range_left=band_range_left,
                 band_range_right=band_range_right,
                 band_norms=_band_norms,
-                distrib_la_batched_route=cfg.backend.distrib_la_batched_route,
                 zeta_rcond=cfg.backend.zeta_rcond,
                 write_ibz_only=_write_ibz_only_charge,
                 zeta_cutoff_ry=_zeta_cutoff,
@@ -2142,7 +2141,6 @@ def _fit_transverse_zeta_channels(
             bispinor=True,
             band_range_left=band_range_left, band_range_right=band_range_right,
             band_norms=_band_norms,
-            distrib_la_batched_route=cfg.backend.distrib_la_batched_route,
             bispinor_lift=representation.current_lift,
             write_ibz_only=_write_ibz_only_transverse,
             zeta_cutoff_ry=_zeta_cutoff,
@@ -3476,8 +3474,7 @@ def _cfg_supports_host_staged(cfg, mode) -> bool:
 
     head_cfg = getattr(cfg, "head", None)
     has_hc = bool(
-        (head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off")
-        or (head_cfg is not None and bool(getattr(head_cfg, "uses_bgw_metal_q0shift", False)))
+        head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off"
     )
     diagrams = coerce_screening_diagrams(
         getattr(getattr(cfg, "screening", None), "diagrams", ScreeningDiagrams.W_RPA)
@@ -4408,63 +4405,6 @@ def _restart_charge_carrier(
     	f"{_restart_plan.n_full} full k rows in screening and "
     	"Σ through the typed local unfold; no full-k face "
     	"was formed.")
-    if bool(getattr(cfg.head, 'uses_bgw_metal_q0shift', False)):
-    	zeta_path = os.path.join(tmp_dir, "zeta_q.h5")
-    	bvec = CoulombGeometry.from_wfn(wfn).bvec
-    	vcoul_cutoff_ry = (
-    		float(wfn.ecutwfc)
-    		if cfg.head.bare_coulomb_cutoff is None
-    		else float(cfg.head.bare_coulomb_cutoff))
-    	zeta_cutoff_ry = (
-    		float(wfn.ecutwfc)
-    		if cfg.head.zeta_cutoff is None
-    		else float(cfg.head.zeta_cutoff))
-    	cent_idx_np = np.asarray(
-    		jax.device_get(centroid_indices), dtype=np.int32)
-    	# Authenticate tmp/zeta_q.h5 via _zeta_reuse_ok before reading the finite-q0 head
-    	# channel (closes P0-8 metal_q0shift bypass).
-    	_zeta_edge_q0 = resolve_zeta_fit_edge(band_slices, getattr(cfg, "zeta_nband", None))
-    	_bl_q0, _br_q0 = zeta_fit_band_ranges(
-    		band_slices, _zeta_edge_q0,
-    		screening_diagrams=_cfg_screening_diagrams(cfg),
-    		log=lambda _m: None)
-    	_log_stop_q0 = (
-    		int(_zeta_edge_q0) if _zeta_edge_q0 is not None
-    		else int(getattr(meta, "b_id_4_user", 0) or band_slices.b4))
-    	_rep_q0 = resolve_four_current_representation(cfg.bispinor, cfg.bispinor_gw)
-    	_ti_q0 = _transverse_centroid_identity(cfg, meta, sym, mesh_xy)
-    	_prov_q0 = _zeta_fit_provenance(
-    		wfn=wfn, meta=meta, cfg=cfg,
-    		band_range_left=_bl_q0, band_range_right=_br_q0,
-    		logical_band_stop=_log_stop_q0,
-    		zeta_cutoff=zeta_cutoff_ry, zeta_vcoul_cutoff=vcoul_cutoff_ry,
-    		write_ibz_only=True, band_norms=getattr(wfn, "band_norms", None),
-    		carrier_bispinor=bool(int(meta.nspinor) == 4),
-    		carrier_lift=_rep_q0.charge_lift, vertex_mu_L=0,
-    		transverse_identity=_ti_q0)
-    	if not _zeta_reuse_ok(
-    		zeta_path, _prov_q0, cent_idx_np,
-    		print_fn=print0,
-    		centroid_lattice=off_box_lattice(meta.mu_basis.lattice, meta.fft_grid),
-    		n_rmu_expected=int(meta.n_rmu),
-    		q_irr_is_full_identity=bool(sym.q_irr_is_full_identity),
-    		mesh=mesh_xy,
-    	):
-    		raise ValueError(
-    			f"GATE restart_metal_q0shift_zeta_provenance: {zeta_path} failed "
-    			"provenance validation against this run's WFN/centroids/cutoffs/kgrid; "
-    			"regenerate with restart = false.")
-    	with ZetaLoader(zeta_path, mesh=mesh_xy, centroid_lattice=off_box_lattice(
-    			meta.mu_basis.lattice, meta.fft_grid)) as zeta_io:
-    		head_channel = _build_head_channel(
-    			zeta_io, cfg=cfg, meta=meta, wfn=wfn,
-    			bvec=bvec, mesh_xy=mesh_xy, sym=sym,
-    			centroid_indices=cent_idx_np,
-    			vcoul_cutoff_ry=vcoul_cutoff_ry,
-    			print_fn=print0)
-    	log.debug(
-    		"  [bgw q0 provenance] restart reused V_q and ζ fit; "
-    		"loaded only the finite-q0 head channel from tmp/zeta_q.h5.")
     return (wfns, sigma_parent_carrier, green_parent_carrier, head_channel)
 
 def _restart_current_carrier(
@@ -5119,7 +5059,7 @@ def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym,
             "config = config.with_band_request(wfn, print_fn) first.")
     from common import Meta
     from .wavefunction_bundle import BandSlices
-    from .gw_config import uses_four_spinor_finite_q_charge
+    from .gw_config import ComputeMode, uses_four_spinor_finite_q_charge
     charge_bispinor = uses_four_spinor_finite_q_charge(
         config.bispinor, config.bispinor_gw)
     from common.centroid_basis import PackedCentroidBasis
@@ -5127,8 +5067,7 @@ def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym,
         centroid_indices, sym, lattice, mesh_xy)
     log.debug(f"  {mu_basis.describe()}")
     coarse = None
-    if (config.compute_mode.is_dynamic
-            and getattr(config.sigma, "frequency_integration", "pole_model") != "contour_deformation"):
+    if config.compute_mode.is_dynamic and config.compute_mode is not ComputeMode.CD:
         # b3 counts bands as on main; the coarse class is a Sigma read class,
         # the same for the one-shot and every SC map.
         coarse = coarse_class_for_deck(config, wfn, print0)

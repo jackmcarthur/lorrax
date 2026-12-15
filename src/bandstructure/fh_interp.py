@@ -653,7 +653,6 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              centroid_lattice=None,
                              decouple_galerkin_nodes: bool | str = False,
                              k_storage: str = "full_bz",
-                             batched_route: str = "auto",
                              progress_fn=None):
     """Resolve htransform policy around the reusable nodal fit service.
 
@@ -745,7 +744,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
             node_indices=cur_nodes, centroid_lattice=cent_lat, node_lattice=cur_lat,
             log_fn=log_fn, band_chunk_size=band_chunk_size, bispinor=bispinor,
             refit_rcond=qr_eps, rank_record_fn=rank_record_fn, k_storage="ibz",
-            batched_route=batched_route, need_backmap=bool(need_backmap), progress_fn=progress_fn,
+            need_backmap=bool(need_backmap), progress_fn=progress_fn,
         )
 
     # Fit strictly on IBZ k_domain="ibz" (when sym.nk_red < sym.nk_tot) so
@@ -1090,22 +1089,18 @@ def _put_ws_code_host_spill(shape: tuple[int, ...], sharding: NamedSharding,
                             payload: dict, index_key_fn):
     """Stage ``(n_c, r0, r1)`` int16 WS tiles directly into a 1-R ``QHostSpill`` on host (0 GPU round-trips)."""
     n_c = int(shape[0])
-    spill = allocate_q_host_spill(shape, np.int16, sharding, preallocate=True)
+    spill = allocate_q_host_spill(shape, np.int16, sharding, preallocate=False)
     dev_map = sharding.addressable_devices_indices_map(shape)
     dev_arrays = [
         (dev, np.asarray(payload[index_key_fn(ix[1:])], dtype=np.int16))
         for dev, ix in dev_map.items()
     ]
     for r in range(n_c):
-        slot = spill.q_shards[r]
-        if slot is None:
-            slot = spill.q_shards[r] = {}
-        for dev, arr in dev_arrays:
-            dst = slot.get(dev)
-            if dst is not None and dst.shape == (1,) + arr.shape[1:]:
-                np.copyto(dst, arr[r:r + 1])
-            else:
-                slot[dev] = np.ascontiguousarray(arr[r:r + 1], dtype=np.int16)
+        spill.put_slot_host(
+            r,
+            {dev: np.ascontiguousarray(arr[r:r + 1], dtype=np.int16)
+             for dev, arr in dev_arrays},
+        )
     return spill
 
 
@@ -4497,10 +4492,6 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
             input_dir, band_range, centroid_subset_idx=centroid_subset_idx)
     else:
         basis_path = _resolve(basis_path) if basis_path else None
-    from gw.gw_config import linalg_resolution
-    _galerkin_route = (
-        "face" if linalg_resolution(params).layout == "distributed" else "auto"
-    )
     _decouple_req: bool | str = decouple_galerkin_nodes
     if (isinstance(decouple_galerkin_nodes, str)
             and decouple_galerkin_nodes.strip().lower() == "auto"):
@@ -4527,7 +4518,6 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         centroid_lattice=centroid_basis.lattice,
         decouple_galerkin_nodes=_decouple_req,
         k_storage=k_storage,
-        batched_route=_galerkin_route,
         progress_fn=progress_fn,
     )
     log_fn(f"Loaded wavefunctions: nk={sym.nk_tot}, "
@@ -4819,7 +4809,6 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 return_coeffs: bool = False, B_at_mu=None,
                 metal_efermi_ry: float | None = None,
                 on_fH_built=None,
-                use_low_mem_eigh: bool = False,
                 use_active_projector: bool | None = None):
     """Band energies on ``kpath_data`` from the nodal fH (module docstring).
 
@@ -5045,13 +5034,12 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                     use_grid_fft=False,
                     top_block_pad=pad_cols,
                 )
-                _force_face = should_force_face_route(
-                    analytic_qbat_new, _room_f, use_low_mem_eigh=use_low_mem_eigh)
-                if _force_face and not use_low_mem_eigh:
+                _force_face = should_force_face_route(analytic_qbat_new, _room_f)
+                if _force_face:
                     log_fn(
                         f"  htransform: routing kpath fH(q) to 'face' (q-batched workspace "
                         f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
-                        f"> 90% of {_room_f / 1e9:.2f} GB room)")
+                        f"vs {_room_f / 1e9:.2f} GB room)")
                 # Separate face vs q-batched sizing: face solves 1 q at a time
                 # across the 2D mesh and NEVER pads batch_size up to P.
                 if not stream_eval:
@@ -5134,8 +5122,7 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                        + (" [q-local shard_map fused]" if fused_one_pass else "")
                        if route == "q-batched" else
                        f"one q at a time, ({rank}, {rank}) tiled over the mesh")
-                    + (" [Class-II 1-R streamed]" if stream_eval else "")
-                    + ("  [linalg = distributed]" if use_low_mem_eigh else ""))
+                    + (" [Class-II 1-R streamed]" if stream_eval else ""))
             with timing.section("ht.kpath_loop"):
                 lambda_q_list = []
                 active_selection_list = []

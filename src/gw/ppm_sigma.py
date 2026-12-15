@@ -2020,7 +2020,7 @@ def _mpa_sweep_kwargs(sigma_cfg, mpa_cfg, screening_diagrams, *,
         edge_factor=float(sigma_cfg.window_edge_factor),
         quadrature_eps=float(sigma_cfg.quadrature_eps),
         omega_grid_step_ry=float(sigma_cfg.omega_step_ev) / RYD_TO_EV,
-        pole_batch_size=int(mpa_cfg.pole_batch_size),
+        pole_batch_size=4,
         expected_screening_diagrams=screening_diagrams,
         sigma_branches=branches,
         fixed_quadrature_session=fixed_quadrature_session,
@@ -3543,19 +3543,16 @@ def add_window_parts(a: dict, b: dict) -> dict:
     return out
 
 
-def tangential_window_source(model: dict, meta, *, efermi_ry: float, linalg) -> dict:
+def tangential_window_source(model: dict, meta, *, efermi_ry: float) -> dict:
     """The ``poles`` argument of :func:`window_sigma_c` for a scalar tangential model.
 
     ``model`` is the screening handle (``path``, ``identity``, ``digest``, ``K``) of
     ``gw.tangential_screening.screen_tangential_poles``; ``meta`` the bundle whose
     ``tangential_recipe`` and ``tangential_capacity`` built it (the Σ stage's
     eta gate and model validation read them); ``efermi_ry`` the omega frame of the
-    run's tangential Σ stage (``efermi.resolve_sigma_efermi_ry``); ``linalg`` the
-    deck's resolved dense layout (``gw_config.linalg_resolution(...).layout``),
-    which places the W(τ) synthesis.
+    run's tangential Σ stage (``efermi.resolve_sigma_efermi_ry``).
     """
-    return dict(member="tangential", model=dict(model), meta=meta, efermi_ry=float(efermi_ry),
-                linalg=linalg)
+    return dict(member="tangential", model=dict(model), meta=meta, efermi_ry=float(efermi_ry))
 
 
 def fresh_tangential_capacity(meta, mesh_xy):
@@ -3616,8 +3613,7 @@ def _tangential_window_run(wfns_t, source, meta_t, mesh_xy, plan, pop, internal_
             efermi_ry=efermi, request=request,
             omega_grid_ry=None if request is not None else omega_grid_ry,
             branches=branches, fixed_quadrature_session=plan.get("session"),
-            keep_branches=keep_branches, print_fn=print_fn),
-        linalg=source.get("linalg"))
+            keep_branches=keep_branches, print_fn=print_fn))
     return replace(res, efermi_ry=efermi)
 
 

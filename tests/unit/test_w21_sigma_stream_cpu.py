@@ -591,7 +591,7 @@ def test_b3_semicore_coarse_patching_gn_hl_ppm_and_node_reduction():
     from gw.mpa.sigma import _augment_mpa_pole_summaries
 
     # 1. semicore_patch_route covers all dynamic modes (including GN/HL-PPM) and excludes static.
-    for m in (ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.MPA, ComputeMode.TANGENTIAL):
+    for m in (ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.CD, ComputeMode.TANGENTIAL):
         assert semicore_patch_route(m) is True
     for m in (ComputeMode.X_ONLY, ComputeMode.COHSEX):
         assert semicore_patch_route(m) is False

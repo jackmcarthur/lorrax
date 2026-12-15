@@ -17,11 +17,6 @@ from common.collectives import device_put_process_local, device_put_process_loca
 from common.log import get_logger
 from common.progress import LoopProgress
 from common.units import RYD_TO_EV
-from file_io.restart_bundle import (
-    PoleReader,
-    open_pole_reader,
-    validate_fit_store,
-)
 from gw import quadrature_log
 from gw.efermi import occupation_floor_reach_ry
 from gw.ppm_accumulators import DeviceOmegaAccumulator, _run_priced
@@ -1422,10 +1417,12 @@ def integrate_sigma_store(
             _force_pole_slabs=_force_pole_slabs,
             _force_subtile_2d=_force_subtile_2d)
 
-    if isinstance(fit_src, (PoleReader, MemoryPoleSource, DiskPoleSource)):
+    if isinstance(fit_src, (MemoryPoleSource, DiskPoleSource)):
         return run(fit_src)
-    with open_pole_reader(fit_src, mesh_xy=mesh_xy) as reader:
-        return run(reader)
+    raise TypeError(
+        "compute_sigma_c_mpa_omega_grid non-tangential execution requires a "
+        f"MemoryPoleSource or DiskPoleSource; got {type(fit_src).__name__}. "
+        "Elementwise body MPA disk stores were removed; use compute_mode = tangential or cd.")
 
 
 def _insulator_branch_arrays(enk_sum, occ_sum, efermi_ry):
@@ -1582,7 +1579,6 @@ def compute_sigma_c_mpa_omega_grid(
     omega_eta_ry=None,
     omega_group=None,
     group_fixed=None,
-    linalg=None,
     keep_branches=False,
     print_fn=print,
     consume_source=False,
@@ -1593,8 +1589,6 @@ def compute_sigma_c_mpa_omega_grid(
 
     ``omega_eta_ry``/``omega_group``/``group_fixed``: the SC coarse windows'
     per-frequency broadening and window labels (``sigma_box_plan.plan_sigma_windows``).
-    ``linalg``: the deck's resolved dense layout, which places a tangential
-    model's W(τ) synthesis (:func:`_tangential_memory_schedule`).
     ``consume_source=True`` permits the fresh one-pole in-memory source's
     FINAL read to transfer its canonical fields into the packed executor,
     after the census/plan. It requires ``odd_reference=False``; borrowed,
@@ -1685,7 +1679,7 @@ def compute_sigma_c_mpa_omega_grid(
             if sector_context is None:
                 schedule = _tangential_memory_schedule(
                     meta, ledger, mesh_xy=mesh_xy, layout=wfns.layout,
-                    linalg=linalg, prefer_axis=True,
+                    prefer_axis=True,
                 )
             else:
                 schedule = sector_context["schedule"](ledger)
@@ -1704,28 +1698,17 @@ def compute_sigma_c_mpa_omega_grid(
         n_poles = int(ledger["n_p"])
         ordered_residues = bool(ledger["ordered_residues"])
     else:
-        ledger = validate_fit_store(
-            fit_src, expected_identity=fit_identity,
-            expected_screening_diagrams=expected_screening_diagrams)
-        n_poles = int(ledger["n_p"])
-        ordered_residues = bool(ledger["ordered_residues"])
+        raise TypeError(
+            "compute_sigma_c_mpa_omega_grid requires sigma_w_model='tangential' or a "
+            f"MemoryPoleSource / DiskPoleSource; got {type(fit_src).__name__}. "
+            "Elementwise body MPA disk stores were removed; use compute_mode = tangential or cd.")
     pole_batch_size = _bounded_pole_batch_size(pole_batch_size)
     with timing.section("sigma.branches"):
         branches = (_branches(
             wfns, omega_grid_ry, efermi_ry,
             occupation_state=occupation_state)
             if sigma_branches is None else tuple(sigma_branches))
-    # ONE collective handle for the census walk, the planner, and the
-    # executor walk — the whole Σ stage of this iteration.  The reader
-    # does its h5py reads (ledger, unfold tables) before that handle
-    # exists and none after, so no serial-h5py open on this store
-    # overlaps or interleaves with the FFI one anywhere inside a Σ stage
-    # (audit A1; hdf5_owner enforces it).  The context manager is the
-    # release path: a refusal from the planner or the executor must still
-    # close the handle on every rank.
-    with (open_tangential_model(fit_src, mesh_xy=mesh_xy) if tangential else
-          fit_src if isinstance(fit_src, _POLE_SOURCE_TYPES) else
-          open_pole_reader(fit_src, mesh_xy=mesh_xy)) as reader:
+    with (open_tangential_model(fit_src, mesh_xy=mesh_xy) if tangential else fit_src) as reader:
         # One bounded extrema census serves both routes.  In particular, the
         # production route does not read residues into a host histogram and
         # never constructs a sampled state-pole lattice.

@@ -1574,11 +1574,13 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         return ("distributed", None, None) if dyson == "distributed" else ("local", None, None)
     platform = str(mesh_platform(mesh_xy) or "CUDA").strip().upper()
     contexts = dyson_contexts(platform)
-    # memory.resolve(..., linalg="distributed") holds second_context outside room(),
-    # not inside budget; account for it against budget when contexts(layouts=2) withheld 0.
-    sec_ctx = float(memory.run().get("second_context", 0.0)) if (
-        platform == "CUDA" and contexts.fixed == 0.0) else 0.0
-    dyson_budget = max(0.0, budget - sec_ctx)
+    # Account for vendor contexts already deducted from room() outside budget
+    # (lazy distributed_context once opened, plus any withheld second_context).
+    run_info = memory.run()
+    sec_ctx = float(run_info.get("second_context", 0.0)) if platform == "CUDA" else 0.0
+    opened_ctx = float(run_info.get("distributed_context_bytes", 0.0)) if platform == "CUDA" else 0.0
+    dyson_budget = max(0.0, budget - sec_ctx - opened_ctx)
+    effective_budget = max(0.0, budget - opened_ctx)
     alloc_room = memory.room()
     donate_cuda = platform == "CUDA"
     qc = (1 if tier > 0 else
@@ -1606,12 +1608,12 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         from distrib_la import resolve_backend
         resolve_backend("solve_lu", "distributed", mesh_xy, n=int(n), room=room)
     routes = (("local", local_price),) + (() if refused else (("distributed", mesh_price),))
-    route = memory.admit(site, routes, budget, probe=probe)
-    if route == "local" and local_price.bytes() > budget:
+    route = memory.admit(site, routes, effective_budget, probe=probe)
+    if route == "local" and local_price.bytes() > effective_budget:
         raise RuntimeError(f"GATE w_dyson_capacity: {site} has no admitted route; "
                            + (f"the distributed solve is refused ({refused}); " if refused else "")
                            + f"whole-parent algebra needs {int(local_price.bytes())} bytes/rank "
-                           f"over budget {int(budget)} and its distributed fallback did not fit")
+                           f"over budget {int(effective_budget)} and its distributed fallback did not fit")
     return ("local", None, None) if route == "local" else ("distributed", room, qc)
 
 
@@ -1620,9 +1622,18 @@ def _dyson_route(dyson, n, stack, mesh_xy):
     return _dyson_route_plan(dyson, n, stack, mesh_xy)[:2]
 
 
+def _normalize_dyson_mode(value) -> str:
+    s = ("auto" if value is None else str(value)).strip().lower()
+    if s in ("auto", "local"):
+        return "local"
+    if s == "distributed":
+        return "distributed"
+    raise ValueError(f"W Dyson plan {value!r} invalid; expected auto, local, or distributed.")
+
+
 def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
                         dyson_solver=None,
-                        distrib_la_batched_route: str = "batch_reshard",
+                        distrib_la_batched_route: str = "auto",
                         pref=None, nq=None, stack=None,
                         host_staged_tier: int = 0,
                         keep_v_live: bool = False):
@@ -1632,10 +1643,9 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     response sphere): χ₀'s prefactor and the q count come from the caller.
     ``stack`` is the operands' q extent, which prices the local plan
     (:func:`_dyson_route`)."""
-    from .gw_config import normalize_w_dyson_solver
     nq = int(meta.nk_tot) if nq is None else int(nq)
     stack_n = nq if stack is None else int(stack)
-    dyson = normalize_w_dyson_solver(dyson_solver)
+    dyson = _normalize_dyson_mode(dyson_solver)
     routed, room, routed_qc = _dyson_route_plan(
         dyson, int(n_rmu), stack_n, mesh_xy, host_staged_tier=int(host_staged_tier),
         keep_v_live=bool(keep_v_live))
@@ -1703,7 +1713,7 @@ def _require_w_operand_geometry(V_q, chi0_q, meta, mesh_xy, *,
 
 def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
             n_rmu_logical=None,
-            distrib_la_batched_route: str = "batch_reshard",
+            distrib_la_batched_route: str = "auto",
             pref=None, axis=None,
             v_slice_fn=None,
             on_q_solved=None,
@@ -1810,7 +1820,7 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
 
 def precompile_solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                        n_rmu_logical=None,
-                       distrib_la_batched_route: str = "batch_reshard",
+                       distrib_la_batched_route: str = "auto",
                        pref=None, axis=None,
                        v_slice_fn=None, on_q_solved=None,
                        pass_v_to_callback: bool = False,

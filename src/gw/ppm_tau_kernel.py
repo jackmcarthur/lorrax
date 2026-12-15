@@ -91,7 +91,6 @@ def _live_band_mask(enk, sel, *, energy_windows=False, E_min=None, E_max=None):
             live = live & (enk <= E_max)
     return live
 
-
 def _support_band_interval(enk, sel, *, energy_windows=False,
                            E_min=None, E_max=None, band_range=None):
     """Tau-invariant smallest half-open band interval ``[lo, hi)`` per parent."""

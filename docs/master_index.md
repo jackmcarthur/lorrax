@@ -33,12 +33,12 @@ single owner rather than duplicating facts.
 
 ### Static Quality & Release Gates (30 Landed AST Suites) {#quality-gates}
 
-Run `bash tools/release_check.sh` on any login node or CPU host (zero GPU required). It auto-discovers all **30** landed `tools/lint/test_*.py` suites alongside `pyflakes` F821/F823, `tools/gen_input_reference.py` drift, `> 1 MB` blob scan, secrets scan, and `git status` cleanliness:
+Run `bash tools/release_check.sh` on any login node or CPU host (zero GPU required). It auto-discovers all **29** landed `tools/lint/test_*.py` suites alongside `pyflakes` F821/F823, `tools/gen_input_reference.py` drift, `> 1 MB` blob scan, secrets scan, and `git status` cleanliness:
 
 - **Architecture & layering (4):** `test_layering.py`, `test_runtime_first.py`, `test_runtime_cli_imports.py`, `test_crossfile_requests.py`.
 - **Startup & compile hygiene (4):** `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`, `test_no_device_array_global_caches.py`, `test_solver_and_error_hygiene_lint.py`.
 - **Collectives, host transfer, SlabIO, scratch spills, RAM/FS & memory invariants (14):** `test_collective_determinism_lint.py`, `test_host_transfer_chunking_lint.py`, `test_hdf5_slab_io_hygiene.py`, `test_spill_and_backend_hygiene_lint.py`, `test_no_raw_device_put.py`, `test_no_replicated_nb2.py`, `test_numpy_mixed_indexing_lint.py`, `test_mesh_divisibility_lint.py`, `test_ram_fs_agreement_lint.py`, `test_thread_collective_safety_lint.py`, `test_collective_temp_and_slice_lint.py`, `test_chunk_scaling_lint.py`, `test_delete_aliasing_lint.py`, `test_hardcoded_cap_and_headroom_lint.py`.
-- **Kernels & FFT owners (4):** `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`, `test_fft_shardmap_context.py`, `test_wfn_fft_centralization_lint.py`.
+- **Kernels & FFT owners (3):** `test_eigh_owner.py`, `test_fft_shardmap_context.py`, `test_wfn_fft_centralization_lint.py`.
 - **Config, arity & docs contracts (4):** `test_env_grammar.py`, `test_env_registry.py`, `test_nested_call_arity.py`, `test_docs_register.py`.
 
 Full per-gate table: [`docs/codebase.md`](codebase.md#static-ast-lint-gates-toolslint) · [`support_modules_index.md`](architecture/support_modules_index.md#lint-gates).

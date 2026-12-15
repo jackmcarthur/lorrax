@@ -59,7 +59,6 @@ __all__ = [
     "drude_memory_damping",
     "metal_head_summary",
     "interband_commutator_velocity",
-    "finalize_iteration_head_sample",
     "finalize_iteration_head_rows",
     "finalize_iteration_head_samples",
     "iteration_head_sample_terms",
@@ -5022,17 +5021,14 @@ def static_gauge_hall_transaction(
     driver-local star reconstruction, wavefunction reopen, band-matrix gather,
     FFT, current operator, or second Hall contraction is introduced here.
     """
-    from common.mtxel_sweep import (
-        UniformGaugeCurrentMatrixElements, UniformGaugeMatrixElements)
+    from common.mtxel_sweep import UniformGaugeCurrentMatrixElements
     from common.parallel_transport import wfn_fingerprint
     from symmetry_maps import unfold_file_wedge_to_full_bz
 
-    if not isinstance(uniform_gauge, (
-            UniformGaugeCurrentMatrixElements, UniformGaugeMatrixElements)):
+    if not isinstance(uniform_gauge, UniformGaugeCurrentMatrixElements):
         raise TypeError(
             "static gauge Hall production requires the canonical "
             "uniform-gauge current transaction")
-    complete = isinstance(uniform_gauge, UniformGaugeMatrixElements)
 
     start, stop = int(band_start), int(band_stop)
     logical = stop - start
@@ -5056,12 +5052,6 @@ def static_gauge_hall_transaction(
             "Gamma_raw[nk,3,nb,nb] with both band carriers covering the "
             f"logical interval: got {gamma.shape}, nk_tot={nk_tot}, "
             f"logical bands={logical}")
-    storage = int(gamma.shape[2])
-    if (complete and tuple(uniform_gauge.lambda_raw.shape) != (
-            nk_tot, 3, 3, storage, storage)):
-        raise ValueError(
-            "uniform-gauge Hall transaction has an invalid exact-contact "
-            f"shape {uniform_gauge.lambda_raw.shape}")
 
     fingerprint = str(
         uniform_gauge.hamiltonian_config_operator_fingerprint).strip()
@@ -5376,31 +5366,6 @@ def _fold_static_kappa2(response, W_body_gamma, cell_volume, mesh):
             "static Schur fold produced nonphysical screening: "
             f"kappa_eff^2={kappa2!r}")
     return float(kappa2)
-
-
-def finalize_iteration_head_sample(
-    response: IterationHeadResponse,
-    omega_index: int,
-    W_body_gamma=None,
-    *,
-    wfn,
-    meta,
-    config,
-    mesh: Mesh,
-):
-    r"""Finalize one response frequency while its total body W is resident.
-
-    This is the disk-bounded MPA seam: the caller passes total screened
-    W_body_gamma, never Wc, and only the replicated 3x3 Schur result
-    survives the call. Left and right wings remain independent at complex
-    frequency.
-    """
-    terms = iteration_head_sample_terms(
-        response, omega_index, W_body_gamma, meta=meta, config=config, mesh=mesh)
-    if not isinstance(terms, dict):
-        return terms
-    return finalize_iteration_head_rows(
-        response, [terms], wfn=wfn, meta=meta, config=config)[0]
 
 
 def finalize_iteration_head_rows(response, terms, *, wfn, meta, config):
@@ -5856,8 +5821,8 @@ def head_samples_from_s(
     no ``D / z^2``.
     """
     from gw.head_correction import (
-        HeadResponseKind, HeadSample, resolve_head_override)
-    from gw.vcoul import compute_q0_averages, compute_q0_averages_screened
+        HeadResponseKind, HeadSample, compute_q0_averages,
+        compute_q0_averages_screened, resolve_head_override)
 
     # This is the first host readback of ``S_cart_omega`` for callers that
     # do not already sync it (``finalize_iteration_head_samples`` now does,
@@ -5967,7 +5932,7 @@ def metal_static_rows(omegas, config) -> np.ndarray:
     interband ``S(0)`` and wings, no ``D/z^2``, no dynamic intraband wing; the
     sample owners read it as Thomas-Fermi with the static fold.
     """
-    from gw.mpa.sampling import metal_origin_shift
+    from gw.head_fit import metal_origin_shift
     z = np.asarray(omegas, dtype=np.complex128).reshape(-1)
     origin = 1j * metal_origin_shift(config.mpa.metal_origin_shift_ry, "Ry")
     return (np.abs(z) <= 1.0e-14) | (np.abs(z - origin) <= 1.0e-14)
@@ -6035,7 +6000,7 @@ def head_quadrature_omegas(config) -> tuple[complex, ...]:
                               uses_direct_bispinor_tangential_head)
     head = config.head
     if (coerce_head_correction(getattr(head, "correction", HeadCorrection.FULL))
-            is HeadCorrection.OFF or bool(getattr(head, "uses_bgw_metal_q0shift", False))
+            is HeadCorrection.OFF
             or uses_direct_bispinor_tangential_head(config)):
         return ()
     xi, _ = head_quadrature_rule()
@@ -6167,7 +6132,7 @@ def metal_static_gamma_body(W_gamma, response, *, meta, config, mesh: Mesh):
     from gw.w_isdf import solve_w
     # solve_w donates its chi operand; the response keeps its own block.
     return solve_w(W_gamma, jnp.array(response.static_chi_fs, copy=True), meta, mesh,
-                   dyson_solver=config.backend.w_dyson_solver, pref=1.0)
+                   pref=1.0)
 
 
 def static_fermi_surface_swap(response, wfns, occupation_state, *, meta, mesh: Mesh):

@@ -561,13 +561,9 @@ def test_backend_checks_rocm_and_cuda_parity():
     assert _resolve_route_g_platform("gpu", syn_mesh) != "CUDA"
 
     # 2. gw_config._input_backend allows "rocm".
-    linalg_stub = SimpleNamespace(
-        layout="auto", provenance="test", w_dyson_solver="auto",
-        batched_route="batch_reshard", eigh_backend="auto", charge_zeta_solve="auto",
-    )
     params_stub = {"zeta_ridge": 1e-12, "zeta_rcond": 1e-12, "gamma_contract_mode": "auto"}
-    b_rocm = _input_backend(linalg_stub, params_stub, "rocm")
-    assert b_rocm.linalg == "auto"
+    b_rocm = _input_backend(params_stub, "rocm")
+    assert b_rocm.zeta_rcond == 1e-12
 
     # 3. w_isdf.dyson_lu_workspace prices ROCm native2d panels (case-insensitive) for P > 1.
     ws_rocm_p4 = dyson_lu_workspace(4096, 2, 2, platform="rocm")
@@ -600,7 +596,7 @@ def test_planner_drifts_1_through_7():
     # Drift #1: P=1 CUDA has 0 B distributed/second context overhead.
     plan_p1 = build_gw_memory_plan(
         nk=4, nq_irr=2, nb_sigma=16, nb_chi=32, n_mu=256, nspinor=1,
-        mesh_shape=(1, 1), budget_bytes=20e9, linalg="auto", backend="CUDA",
+        mesh_shape=(1, 1), budget_bytes=20e9, backend="CUDA",
         ngkmax=1000, compute_mode="gn_ppm", fft_grid=(16, 16, 16), kgrid=(2, 2, 1),
     )
     s3_p1 = next(s for s in plan_p1.stages if s.name.startswith("3."))
@@ -638,7 +634,7 @@ def test_planner_drifts_1_through_7():
     # Drift #5: Bispinor Stage 2 & Stage 3 include bisp_extra_f (strictly larger than scalar).
     base_kw = dict(
         nk=4, nq_irr=2, nb_sigma=16, nb_chi=64, n_mu=512,
-        mesh_shape=(2, 2), budget_bytes=32e9, linalg="auto", backend="CUDA",
+        mesh_shape=(2, 2), budget_bytes=32e9, backend="CUDA",
         ngkmax=2000, compute_mode="cohsex", fft_grid=(16, 16, 16), kgrid=(2, 2, 1),
     )
     plan_sc = build_gw_memory_plan(**base_kw, nspinor=2, bispinor=False)
@@ -650,7 +646,7 @@ def test_planner_drifts_1_through_7():
     # Drift #6: production_report.memory_budget_table_lines forwards screening_diagrams="w_bse".
     drift6_kw = dict(
         nk=16, nq_irr=16, nb_sigma=64, nb_chi=256, n_mu=8192, nspinor=1,
-        mesh_shape=(2, 2), budget_bytes=6e9, linalg="distributed",
+        mesh_shape=(2, 2), budget_bytes=6e9,
         ngkmax=10000, compute_mode="tangential", fft_grid=(32, 32, 32), kgrid=(4, 4, 1),
         n_pole=1000,
     )

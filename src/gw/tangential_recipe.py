@@ -1422,26 +1422,6 @@ def support_rule_line_sites(energies_ev, mu_ev, eta_ev, height_ev, reads_ev, cou
                           exact_edge=branch_masks is not None)
 
 
-def matsubara_indices(beta_ry_inv, bandwidth_ry, tier, recipe=shared_real_pole_v1_r3b):
-    """Bosonic Matsubara indices at this accuracy tier: 0 plus a log-spaced ladder up to the bandwidth.
-
-    ``nu_n = 2 pi n / beta``.  The ladder spans ``nu_1 .. nu_top`` with
-    ``n_top = ceil(bandwidth beta / 2 pi)`` (frequencies above the bandwidth are
-    the exact M1/M3 moment tail) and carries :func:`imaginary_sample_count`
-    distinct indices for span ``kappa = n_top``.  No deck key: beta is the
-    Fermi-Dirac width's inverse and the count is the tier's.
-    """
-    beta, width = float(beta_ry_inv), float(bandwidth_ry)
-    if not (math.isfinite(beta) and beta > 0.0 and math.isfinite(width) and width > 0.0):
-        raise ValueError(
-            f"GATE matsubara_indices: got beta={beta_ry_inv!r}, bandwidth={bandwidth_ry!r}; "
-            "want finite positive values; why: the ladder spans nu_1 .. bandwidth")
-    n_top = max(1, math.ceil(width * beta / (2.0 * math.pi)))
-    count = imaginary_sample_count(float(n_top), tier, recipe) if n_top > 1 else 1
-    positive = np.unique(np.rint(np.geomspace(1.0, float(n_top), max(1, count))).astype(np.int64))
-    return np.concatenate(([0], positive)).astype(np.int64)
-
-
 def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
                               support_reads_ev, support_session=None, occupation_state=None,
                               required_reads_ev=None):

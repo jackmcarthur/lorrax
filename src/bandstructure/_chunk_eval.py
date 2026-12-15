@@ -36,7 +36,8 @@ def should_force_face_route(
     use_low_mem_eigh: bool = False, threshold: float = 0.90,
 ) -> bool:
     """Single-source-of-truth route gate shared by htransform, bse_setup, and orbital."""
-    if bool(use_low_mem_eigh):
+    from lxkit import memory
+    if bool(use_low_mem_eigh) or (memory.force_distributed_la() and jax.device_count() > 1):
         return True
     room_f = float(room_bytes) if isinstance(room_bytes, (int, float, np.integer, np.floating)) else 0.0
     return room_f > 0.0 and float(analytic_qbat_new) > float(threshold) * room_f

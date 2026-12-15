@@ -168,30 +168,7 @@ BATCHED_EIGH_ROUTE = {"ROCM": BatchedEighRow("lorrax_rocsolver_batched_eigh", {
     "float64":    EighWindow("syevd", min_batch=2, min_n=40, max_n=3120, workspace_tiles=5)})}
 
 
-def _operand_leg_key(a=None):
-    """Derive the ``lxkit`` leg key from concrete operand ``a``'s sharding/device, else None."""
-    if a is None:
-        return None
-    from lxkit import LEGS, device_vendor, leg_for_vendor
-    from distrib_la.resolve import mesh_platform
-    sharding = getattr(a, "sharding", None)
-    if sharding is not None:
-        mesh = getattr(sharding, "mesh", None)
-        if mesh is not None and getattr(getattr(mesh, "devices", None), "size", 0) > 0:
-            plat = mesh_platform(mesh)
-            return plat if plat in LEGS else None
-        dev_set = getattr(sharding, "device_set", None)
-        if dev_set:
-            leg = leg_for_vendor(device_vendor(next(iter(dev_set))))
-            return None if leg is None else leg.key
-    if not isinstance(a, jax.core.Tracer):
-        devs_fn = getattr(a, "devices", None)
-        if callable(devs_fn):
-            devs = devs_fn()
-            if devs:
-                leg = leg_for_vendor(device_vendor(next(iter(devs))))
-                return None if leg is None else leg.key
-    return None
+from distrib_la.resolve import _operand_leg_key
 
 
 def _process_leg_key():
@@ -237,25 +214,15 @@ def _workspace_bytes(shape, dtype, driver, tile_bytes, *, lower=1):
     or queried arena. Only the native qualified driver is queried here.
     """
     import ctypes
-    from distrib_la.loader import get_lib
-    query_name = "lrx_rocsolver_eigh_workspace_bytes"
-    lib = get_lib("ROCM")
-    if not hasattr(lib, query_name):
-        raise RuntimeError(f"GATE local_eigh_workspace: native provider must export {query_name}; rebuild the whole native pair")
-    query = getattr(lib, query_name)
-    query.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int,
-                      ctypes.c_int, ctypes.c_int64, ctypes.POINTER(ctypes.c_uint64),
-                      ctypes.c_void_p, ctypes.c_size_t]
-    query.restype = ctypes.c_int
+    from distrib_la.loader import _rocsolver_workspace_query
     n, batch = int(shape[-1]), math.prod(shape[:-2])
     kind = {"float64": 1, "complex128": 3}[np.dtype(dtype).name]
-    out, error = ctypes.c_uint64(), ctypes.create_string_buffer(512)
-    status = query(kind, n, batch, int(lower), int(driver.endswith("j")), int(tile_bytes),
-                   ctypes.byref(out), error, ctypes.sizeof(error))
-    if status:
-        raise RuntimeError(f"GATE local_eigh_workspace: shape={shape}, dtype={dtype}, driver={driver}: "
-                           + error.value.decode("utf-8", errors="replace"))
-    return int(out.value)
+    return _rocsolver_workspace_query(
+        "lrx_rocsolver_eigh_workspace_bytes", "local_eigh_workspace",
+        [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int,
+         ctypes.c_int, ctypes.c_int64],
+        (kind, n, batch, int(lower), int(driver.endswith("j")), int(tile_bytes)),
+        f"shape={shape}, dtype={dtype}, driver={driver}")
 
 
 def batched_workspace_bytes(shape, dtype, leg_key=None):

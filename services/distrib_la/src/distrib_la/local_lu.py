@@ -63,30 +63,7 @@ LOCAL_LU_ROUTE = {"ROCM": LocalLuRow("lorrax_rocsolver_lu_solve", "lorrax_rocsol
 _MODE_LU, _MODE_L, _MODE_LT = 1, 2, 3
 
 
-def _operand_leg_key(a=None):
-    """Derive the ``lxkit`` leg key from concrete operand ``a``'s sharding/device, else None."""
-    if a is None:
-        return None
-    from lxkit import LEGS, device_vendor, leg_for_vendor
-    from distrib_la.resolve import mesh_platform
-    sharding = getattr(a, "sharding", None)
-    if sharding is not None:
-        mesh = getattr(sharding, "mesh", None)
-        if mesh is not None and getattr(getattr(mesh, "devices", None), "size", 0) > 0:
-            plat = mesh_platform(mesh)
-            return plat if plat in LEGS else None
-        dev_set = getattr(sharding, "device_set", None)
-        if dev_set:
-            leg = leg_for_vendor(device_vendor(next(iter(dev_set))))
-            return None if leg is None else leg.key
-    if not isinstance(a, jax.core.Tracer):
-        devs_fn = getattr(a, "devices", None)
-        if callable(devs_fn):
-            devs = devs_fn()
-            if devs:
-                leg = leg_for_vendor(device_vendor(next(iter(devs))))
-                return None if leg is None else leg.key
-    return None
+from distrib_la.resolve import _operand_leg_key
 
 
 def _process_leg_key():
@@ -149,23 +126,13 @@ def _workspace_bytes(mode, n, nrhs, dtype):
     scratch buffer. The native owner caches sizes by current device and shape.
     """
     import ctypes
-    from distrib_la.loader import get_lib
+    from distrib_la.loader import _rocsolver_workspace_query
     kinds = {"float32": 0, "float64": 1, "complex64": 2, "complex128": 3}
-    lib = get_lib("ROCM")
-    name = "lrx_rocsolver_lu_workspace_bytes"
-    if not hasattr(lib, name):
-        raise RuntimeError(f"GATE local_lu_workspace: native provider must export {name}; rebuild the whole native pair")
-    query = getattr(lib, name)
-    query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
-                      ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_size_t]
-    query.restype = ctypes.c_int
-    out, error = ctypes.c_uint64(), ctypes.create_string_buffer(512)
-    status = query(mode, kinds[np.dtype(dtype).name], n, nrhs,
-                   ctypes.byref(out), error, ctypes.sizeof(error))
-    if status:
-        raise RuntimeError(f"GATE local_lu_workspace: mode={mode}, n={n}, nrhs={nrhs}, dtype={dtype}: "
-                           + error.value.decode("utf-8", errors="replace"))
-    return int(out.value)
+    return _rocsolver_workspace_query(
+        "lrx_rocsolver_lu_workspace_bytes", "local_lu_workspace",
+        [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64],
+        (mode, kinds[np.dtype(dtype).name], n, nrhs),
+        f"mode={mode}, n={n}, nrhs={nrhs}, dtype={dtype}")
 
 
 def _workspace_result(a, b, mode):

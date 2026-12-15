@@ -17,6 +17,6 @@ for stage in 1-kernel 2-absorption; do
     ln -sfn ../../../2-gw/3-lorrax_fully_rel/2-sigma/tmp "$stage/tmp"
     ln -sfn ../../../2-gw/3-lorrax_fully_rel/2-sigma/eqp1.dat "$stage/eqp_co.dat"
 done
-ln -sfn ../../../2-gw/3-lorrax_fully_rel/2-sigma/gw.in 1-kernel/gw.in
+ln -sfn ../../../2-gw/3-lorrax_fully_rel/2-sigma/lorrax.toml 1-kernel/lorrax.toml
 ln -sfn ../1-kernel/bsemat.h5 2-absorption/bsemat.h5
 printf 'Linked LORRAX screening, QP energies and wavefunctions for BSE.\n'

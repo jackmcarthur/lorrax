@@ -72,12 +72,23 @@ def rotate_wfn_coefficients(wfn_file, rot_file, output_file, verbose=True,
     """Write one authenticated QP WFN through the canonical format owner.
 
     COLLECTIVE over ``mesh`` (default: the run's canonical mesh).
+    Metadata and small tables are read once on rank 0 via
+    :func:`file_io.restart_bundle.read_qp_rotations_header`; ``U_mnk`` is
+    streamed per k-point directly from disk via :class:`file_io.qp_wfn.QPRotationsSlabSource`
+    without full-BZ materialization.
     """
     import numpy as np
-    from common.collectives import resolve_mesh
+    from common.collectives import agree_io_error, resolve_mesh
     from common.log import get_logger
-    from file_io.qp_wfn import (authenticate_qp_rotations_source_wfn, write_qp_wfn_h5)
-    from file_io.restart_bundle import (read_kirr_to_kfull, read_qp_rotations_artifact)
+    from file_io.qp_wfn import (
+        QPRotationsSlabSource,
+        authenticate_qp_rotations_source_wfn,
+        write_qp_wfn_h5,
+    )
+    from file_io.restart_bundle import (
+        read_kirr_to_kfull,
+        read_qp_rotations_header,
+    )
     from ffi import _services
     _services.ensure_on_path()
     from wfn_loader import WfnLoader
@@ -85,53 +96,86 @@ def rotate_wfn_coefficients(wfn_file, rot_file, output_file, verbose=True,
     log = get_logger(__name__)    # function-local, like every import here: no jax before the runtime
     verbose = verbose and _is_rank0()
 
-    artifact = read_qp_rotations_artifact(rot_file)
+    # Refuse in-place collision before opening any collective handles.
+    collision_err = None
+    try:
+        if os.path.realpath(os.path.abspath(os.fspath(output_file))) == os.path.realpath(
+            os.path.abspath(os.fspath(wfn_file))
+        ):
+            raise ValueError(
+                f"GATE qp_wfn_inplace_overwrite: output {output_file!r} resolves "
+                f"to input WFN {wfn_file!r}; refusing to overwrite the input WFN."
+            )
+    except BaseException as exc:  # noqa: BLE001
+        collision_err = exc
+    agree_io_error(collision_err, path=output_file, stage="rotate_wfn.preflight_path")
+
+    # Rank-0 committed metadata read + broadcast (never loads U_mnk into host RAM).
+    header = read_qp_rotations_header(rot_file, mesh=mesh)
     with WfnLoader(wfn_file, mesh=mesh) as source_wfn:
         authenticate_qp_rotations_source_wfn(
-            artifact, source_wfn, artifact_path=rot_file)
-        kirr_to_kfull = read_kirr_to_kfull(
-            rot_file, source_wfn.kpoints, artifact["kpoints_crys"], artifact=artifact)
+            header, source_wfn, artifact_path=rot_file, mesh=mesh)
 
-        source_kgrid = np.asarray(source_wfn.kgrid, dtype=np.int64)
-        artifact_kgrid = np.asarray(artifact["kgrid"], dtype=np.int64)
-        if not np.array_equal(source_kgrid, artifact_kgrid):
-            raise ValueError(
-                f"QP rotations kgrid {artifact_kgrid.tolist()} does not "
-                f"match source WFN kgrid {source_kgrid.tolist()}.")
+        preflight_err = None
+        kirr_to_kfull = None
+        band_start = band_stop = 0
+        u_source = None
+        E_wedge_ry = None
+        final_state_kwargs = {}
+        try:
+            kirr_to_kfull = read_kirr_to_kfull(
+                rot_file, source_wfn.kpoints, header["kpoints_crys"], artifact=header)
 
-        band_start, band_stop = (
-            int(x) for x in np.asarray(artifact["band_range"]).tolist())
-        if not (0 <= band_start < band_stop <= int(source_wfn.nbands)):
-            raise ValueError(
-                f"QP rotations band range [{band_start}, {band_stop}) is "
-                f"outside source WFN [0, {int(source_wfn.nbands)}).")
+            source_kgrid = np.asarray(source_wfn.kgrid, dtype=np.int64)
+            artifact_kgrid = np.asarray(header["kgrid"], dtype=np.int64)
+            if not np.array_equal(source_kgrid, artifact_kgrid):
+                raise ValueError(
+                    f"QP rotations kgrid {artifact_kgrid.tolist()} does not "
+                    f"match source WFN kgrid {source_kgrid.tolist()}.")
 
-        U_wedge = np.asarray(
-            artifact["U_mnk"][kirr_to_kfull], dtype=np.complex128)
-        E_wedge_ry = np.asarray(
-            artifact["E_qp_nk_rydberg"][kirr_to_kfull], dtype=np.float64)
-        final_state_kwargs = _stored_final_state_args(
-            artifact, kirr_to_kfull)
+            band_start, band_stop = (
+                int(x) for x in np.asarray(header["band_range"]).tolist())
+            if not (0 <= band_start < band_stop <= int(source_wfn.nbands)):
+                raise ValueError(
+                    f"QP rotations band range [{band_start}, {band_stop}) is "
+                    f"outside source WFN [0, {int(source_wfn.nbands)}).")
+
+            u_source = QPRotationsSlabSource(
+                rot_file, header=header, kirr_to_kfull=kirr_to_kfull,
+            )
+            E_wedge_ry = np.asarray(
+                header["E_qp_nk_rydberg"][kirr_to_kfull], dtype=np.float64)
+            final_state_kwargs = _stored_final_state_args(header, kirr_to_kfull)
+        except BaseException as exc:  # noqa: BLE001
+            preflight_err = exc
+        agree_io_error(preflight_err, path=rot_file, stage="rotate_wfn.preflight")
+
         if verbose:
             log.info(f"Rotation file: {rot_file}")
-            log.info(f"  Full-BZ U shape: {artifact['U_mnk'].shape}")
+            log.info(
+                f"  Stored U shape: {header['U_shape']} "
+                f"(k_storage={header['U_k_storage']}, nk_full={header['nk_full']})"
+            )
             log.info(f"  WFN wedge rows: {len(kirr_to_kfull)}")
             log.info(f"  Band range: [{band_start}, {band_stop})")
-            log.info(f"  K-grid: {artifact_kgrid.tolist()}")
-            if artifact["occupation_provenance"] is not None:
+            log.info(f"  K-grid: {np.asarray(header['kgrid'], dtype=np.int64).tolist()}")
+            if header["occupation_provenance"] is not None:
                 log.info("  Occupations: stored final fixed-N table "
-                         f"({artifact['occupation_provenance']['occ_hash']})")
-            if "E_full_nk_rydberg" in artifact:
+                         f"({header['occupation_provenance']['occ_hash']})")
+            if "E_full_nk_rydberg" in header:
                 log.info("  Energies: stored complete final ladder")
 
         write_qp_wfn_h5(
             output_file,
             wfn=source_wfn,
-            U_kmn=U_wedge,
+            U_kmn=u_source,
             enk_active_qp_ry=E_wedge_ry,
             band_start=band_start,
             band_stop=band_stop,
             mesh=mesh,
+            qp_solver=header.get("qp_solver"),
+            qp_energy_definition=header.get("qp_energy_definition"),
+            sigma_eval_provenance=header.get("sigma_eval_provenance"),
             **final_state_kwargs,
         )
 

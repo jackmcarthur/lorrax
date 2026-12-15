@@ -670,7 +670,6 @@ READERS = (
     ("bse/w_ladder.py", "require_rpa_rung", "the ladder's direct rung"),
     ("bse/w_ladder.py", "prepare_ladder_head", "the ladder head's rung reload"),
     ("bse/w_ladder.py", "compute_wc_qwedge", "the ladder resolvent's rung reload"),
-    ("bse/bse_w_exact.py", "main", "the resolvent cross-check"),
     ("bse/bsemat_export.py", "export_w0_provenance", "the bsemat export's announcer"),
     ("bse/bsemat_export.py", "_export_context", "the bsemat export"),
     ("gw/epsmat_export.py", "open_export_source", "the epsmat export"),
@@ -934,6 +933,38 @@ def test_eigenvectors_h5_is_berkeleygw_layout(tmp_path):
     _check_eigenvalues_dat(tmp_path)
 
 
+def test_bse_io_tda_prestripe_hint_is_1x_while_full_bse_is_4x(tmp_path, monkeypatch):
+    """TDA eigenvectors only populate 1 of 4 BGW datasets (no 4x over-prestriping); full-BSE keeps 4x."""
+    from file_io import commit_state
+
+    rng = np.random.default_rng(7)
+    wfn = str(tmp_path / "WFN_ps.h5")
+    _wfn(wfn)
+    evals_ry = np.array([0.20, 0.21])
+    seen: list[int] = []
+    orig_ps = commit_state.prestripe_new_file
+
+    def _spy(path, *, expected_bytes, **kw):
+        seen.append(int(expected_bytes))
+        return orig_ps(path, expected_bytes=expected_bytes, **kw)
+
+    monkeypatch.setattr(commit_state, "prestripe_new_file", _spy)
+    one_dset_bytes = int(np.prod((1, NW, NK, NC, NV, 1, 2))) * 8
+
+    out_tda = str(tmp_path / "tda_ps.h5")
+    write_eigenvectors_stream(out_tda, evals_ry, _amplitudes(rng, 1), NV, NC, 2, 1, 1, NW,
+                              use_tda=True, spin_kernel=1, wfn_path=wfn, wfn_grid=True)
+    out_full = str(tmp_path / "full_ps.h5")
+    write_eigenvectors_stream(out_full, evals_ry, _amplitudes(rng, 2), NV, NC, 2, 1, 1, NW,
+                              use_tda=False, spin_kernel=0, wfn_path=wfn, wfn_grid=True)
+    assert seen == [one_dset_bytes, 4 * one_dset_bytes]
+    with h5py.File(out_tda, "r") as f:
+        assert set(f["exciton_data"].keys()) >= {
+            "eigenvalues", "eigenvectors", "eigenvectors_left",
+            "eigenvectors_deexcitation", "eigenvectors_deexcitation_left",
+        }
+
+
 def _check_eigenvalues_dat(tmp_path):
     """Three axes -> eigenvalues_b1..b3.dat, one polarization -> eigenvalues.dat;
     the triplet run writes the same files and rows, its header ' mg '."""
@@ -1079,7 +1110,6 @@ def test_bsemat_htransform_window_matches_fh_interp_initialize_wfns_signature(mo
     monkeypatch.setattr(gw_config, "read_lorrax_input", lambda p: {
         "wfn_file": "WFN.h5", "centroids_file": "centroids.txt", "nval": 1,
     })
-    monkeypatch.setattr(gw_config, "linalg_resolution", lambda p: SimpleNamespace(layout="native"))
     monkeypatch.setattr(fh_interp, "setup_wfn_and_sym", _stub_setup)
     monkeypatch.setattr(fh_interp, "initialize_wfns", _stub_init)
     monkeypatch.setattr(bse_setup, "resolve_conduction_window", _stub_cond)

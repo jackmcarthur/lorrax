@@ -1123,7 +1123,7 @@ def fit_zeta_to_h5(
     bispinor_lift: str | None = None,
     solver_kind: str = 'auto',
     zeta_rcond: float = ZETA_RCOND_DEFAULT,
-    distrib_la_batched_route: str = "batch_reshard",
+    distrib_la_batched_route: str = "auto",
     write_ibz_only: bool = True,
     zeta_cutoff_ry: float | None = None,
     k_unfold_plan=None,
@@ -1774,7 +1774,10 @@ def fit_zeta_to_h5(
                         effective_linalg_resident_peak as _eff_linalg_peak,
                     )
                     _eigh_ctx = float(_lx_mem.contexts().at(_eigh_ranks)) if _eigh_ranks > 1 else 0.0
-                    _linalg_mode = str(_lx_mem.run().get("linalg", "auto") or "auto").strip().lower()
+                    _linalg_mode = (
+                        "distributed" if (_lx_mem.force_distributed_la() and _eigh_ranks > 1)
+                        else "auto"
+                    )
                     _tiles_mesh = (_eigh_mu % _eigh_px == 0 and _eigh_mu % _eigh_py == 0)
                     _c_is_host = _is_q_spill(C_q_flat)
                     _dist_mult = (
