@@ -160,7 +160,7 @@ def test_downfold_run_resolves_budget_with_agree_hook_intact(
 def test_downfold_overlap_stage3_reads_only_retained_window_with_exact_parity(
     mesh2x2, tmp_path, monkeypatch, band_range_str, b_lo, b_hi, expected_pad
 ):
-    """mode='overlap' reads ONLY [b_lo, b_lo + nb_win_pad) from WFN.h5 and matches full-band < 1e-13."""
+    """mode='overlap' reads ONLY exact [b_lo, b_hi) from WFN.h5 and matches full-band < 1e-13."""
     from common import psi_G_store
     from common.collectives import gather_to_host
     from file_io.centroids import write_centroid_file
@@ -222,7 +222,7 @@ def test_downfold_overlap_stage3_reads_only_retained_window_with_exact_parity(
 
     assert len(seen_loads) == 1
     got_range, got_b_id_4_user = seen_loads[0]
-    assert got_range == (b_lo, b_lo + expected_pad)
+    assert got_range == (b_lo, b_hi)
     assert got_b_id_4_user == b_hi
     assert (got_range[1] - got_range[0]) < nb_total
 

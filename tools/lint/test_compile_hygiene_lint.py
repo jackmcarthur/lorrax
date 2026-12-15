@@ -94,7 +94,6 @@ _LEGACY_UNJITTED_SHARD_MAP_RATCHET: dict[str, int] = {
     "src/bse/bse_preconditioner.py": 1,
     "src/common/collectives.py": 1,
     "src/common/wfn_transforms.py": 2,
-    "src/gw/downfold.py": 1,
     "src/gw/ppm_tau_kernel.py": 1,
     "src/gw/subtile_stream.py": 4,
     "src/gw/tangential_gates.py": 1,

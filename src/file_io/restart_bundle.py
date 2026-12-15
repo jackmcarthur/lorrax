@@ -221,6 +221,7 @@ def read_downfold_provenance(filename) -> dict | None:
     plus ``keep_idx`` / ``retained_rank_per_q`` as numpy arrays when present.
     """
     with open_h5_settled(filename, "r", settle_s=GUARD_SETTLE_S) as f:
+        assert_committed(f, path=filename)
         if DOWNFOLD_PROVENANCE_GROUP not in f:
             return None
         g = f[DOWNFOLD_PROVENANCE_GROUP]
@@ -4104,13 +4105,14 @@ def read_raw_parent_psi_slice(
     *,
     mu_pad: int | None = None,
     return_mun: bool = False,
+    band_divisor: int | None = None,
 ):
     """Read raw-parent ``psi_parent_y`` slice directly into 2D ``P(None, 'x', None, 'y')``.
 
     Never unfolds to full BZ and never 1D-reshards.  Pads the band axis to
-    ``lcm(px, py)`` (matching ``distrib_la.gemm_plan(..., layout='face')`` and
-    square-mesh ``to_transpose_partner``) and the centroid axis to ``mu_pad``
-    (default ``padded_mu_extent(mu_disk, mesh_xy)``).
+    ``lcm(px, py)`` (or ``lcm(lcm(px, py), band_divisor)`` when ``band_divisor``
+    is supplied, e.g. ``mesh_divisor(mesh_xy) = px * py``) and the centroid axis
+    to ``mu_pad`` (default ``padded_mu_extent(mu_disk, mesh_xy)``).
     """
     from .slab_io import SlabIO
 
@@ -4137,7 +4139,15 @@ def read_raw_parent_psi_slice(
     _check_populated_psi_band_range(pop_rel, b0, b1, src=str(src))
     nb_slice = b1 - b0
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    band_div = int(np.lcm(px, py))
+    base_div = int(np.lcm(px, py))
+    if band_divisor is not None:
+        req_div = int(band_divisor)
+        if req_div < 1:
+            raise ValueError(
+                f"read_raw_parent_psi_slice({src}): band_divisor must be >= 1; got {band_divisor!r}")
+        band_div = int(np.lcm(base_div, req_div))
+    else:
+        band_div = base_div
     nb_pad = int(padded_axis(nb_slice, band_div, name="raw parent psi bands").carrier)
     mu_carrier = int(padded_mu_extent(mu_disk, mesh_xy) if mu_pad is None else mu_pad)
     if mu_carrier < mu_disk or mu_carrier % py:
@@ -4161,48 +4171,55 @@ def read_raw_parent_psi_slice(
     return psi_nmu
 
 
+def _read_lr_channels_meta_from_open_h5(f):
+    """Extract ``(meta, packed_qirr_tables)`` from an open HDF5 handle, or ``None``."""
+    from .tagged_arrays import LR_CHANNELS_GROUP
+
+    if LR_CHANNELS_GROUP not in f:
+        return None
+    g = f[LR_CHANNELS_GROUP]
+    sh = tuple(int(s) for s in g["Ft"].shape)
+    dt = g["Ft"].dtype
+    meta = {k: np.asarray(g[k][()]) for k in ("P", "gvec", "v", "q_frac")}
+    meta["n_q"] = int(sh[0])
+    meta["n_L"] = int(sh[1])
+    meta["n_mu_logical"] = int(sh[2])
+    meta["dtype"] = dt
+    meta["n_z"] = int(g.attrs["n_z"])
+    meta["sys_dim"] = int(g.attrs["sys_dim"])
+    hk = g.attrs["head_kernel"]
+    meta["head_kernel"] = hk.decode("utf-8") if isinstance(hk, bytes) else str(hk)
+    meta["screening_diagrams"] = _series_attr(g)
+    if "bvec" in g.attrs:
+        meta["bvec"] = np.asarray(g.attrs["bvec"], dtype=np.float64)
+    elif "bvec" in g:
+        meta["bvec"] = np.asarray(g["bvec"][()], dtype=np.float64)
+    if "cell_volume" in g.attrs:
+        meta["cell_volume"] = float(g.attrs["cell_volume"])
+    for _ak in ("centroid_md5", "wfn_fingerprint"):
+        if _ak in g.attrs:
+            meta[_ak] = _decode_attr_str(g.attrs[_ak])
+    meta["coulomb_policy"] = (
+        parse_coulomb_policy(g.attrs.get("coulomb_policy"))
+        or _read_coulomb_policy_from_open_h5(f)
+    )
+    meta["artifact_identity"] = read_artifact_identity(f)
+    if "W0_qmunu" in f:
+        from symmetry_maps import dataset_q_storage, read_tables
+        tbl = (read_tables(f, "W0_qmunu")
+               if dataset_q_storage(f["W0_qmunu"]) == "ibz" else None)
+    else:
+        tbl = None
+    return meta, _pack_qirr_tables(tbl)
+
+
 def read_lr_channels_meta(filename: str, *, mesh=None) -> dict | None:
     """Read ``W0_lr`` metadata in ONE rank-0 open (returns ``None`` if absent)."""
-    from .tagged_arrays import LR_CHANNELS_GROUP
 
     def _read():
         with open_h5_settled(filename, "r") as f:
-            if LR_CHANNELS_GROUP not in f:
-                return None
-            g = f[LR_CHANNELS_GROUP]
-            sh = tuple(int(s) for s in g["Ft"].shape)
-            dt = g["Ft"].dtype
-            meta = {k: np.asarray(g[k][()]) for k in ("P", "gvec", "v", "q_frac")}
-            meta["n_q"] = int(sh[0])
-            meta["n_L"] = int(sh[1])
-            meta["n_mu_logical"] = int(sh[2])
-            meta["dtype"] = dt
-            meta["n_z"] = int(g.attrs["n_z"])
-            meta["sys_dim"] = int(g.attrs["sys_dim"])
-            hk = g.attrs["head_kernel"]
-            meta["head_kernel"] = hk.decode("utf-8") if isinstance(hk, bytes) else str(hk)
-            meta["screening_diagrams"] = _series_attr(g)
-            if "bvec" in g.attrs:
-                meta["bvec"] = np.asarray(g.attrs["bvec"], dtype=np.float64)
-            elif "bvec" in g:
-                meta["bvec"] = np.asarray(g["bvec"][()], dtype=np.float64)
-            if "cell_volume" in g.attrs:
-                meta["cell_volume"] = float(g.attrs["cell_volume"])
-            for _ak in ("centroid_md5", "wfn_fingerprint"):
-                if _ak in g.attrs:
-                    meta[_ak] = _decode_attr_str(g.attrs[_ak])
-            meta["coulomb_policy"] = (
-                parse_coulomb_policy(g.attrs.get("coulomb_policy"))
-                or _read_coulomb_policy_from_open_h5(f)
-            )
-            meta["artifact_identity"] = read_artifact_identity(f)
-            if "W0_qmunu" in f:
-                from symmetry_maps import dataset_q_storage, read_tables
-                tbl = (read_tables(f, "W0_qmunu")
-                       if dataset_q_storage(f["W0_qmunu"]) == "ibz" else None)
-            else:
-                tbl = None
-            return meta, _pack_qirr_tables(tbl)
+            assert_committed(f, path=filename)
+            return _read_lr_channels_meta_from_open_h5(f)
 
     loaded = rank0_read_payload(
         filename, stage="restart.read_lr_channels_meta", read=_read, mesh=mesh)
@@ -4249,11 +4266,17 @@ def _decode_attr_str(val):
     return str(val)
 
 
-def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
+def read_downfold_geometry(
+    filename: str,
+    *,
+    mesh=None,
+    include_orbits: bool = False,
+    include_lr_meta: bool = False,
+) -> dict:
     """The small, replicated facts, read in ONE rank-0 serial open and broadcast."""
     from .tagged_arrays import LR_CHANNELS_GROUP
     from .qp_wfn import QP_STATE_SOURCE_DATASET, _validate_qp_state_source
-    from symmetry_maps import dataset_q_storage
+    from symmetry_maps import dataset_q_storage, read_tables
 
     def _read():
         with open_h5_settled(filename, "r") as f:
@@ -4289,6 +4312,39 @@ def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
                 qp_rec = _validate_qp_state_source(
                     json.loads(payload_qp.decode("utf-8", "strict").rstrip("\x00")),
                     path=str(filename))
+            whead_attrs = {}
+            if "whead" in f:
+                for _wk in ("head_correction", "response_kind", "head_source"):
+                    if _wk in f["whead"].attrs:
+                        whead_attrs[_wk] = _decode_attr_str(f["whead"].attrs[_wk])
+            s_cart_attrs = {}
+            if "S_cart_head" in f:
+                if "convention" in f["S_cart_head"].attrs:
+                    s_cart_attrs["convention"] = _decode_attr_str(f["S_cart_head"].attrs["convention"])
+                if "omega_ry" in f["S_cart_head"].attrs:
+                    s_cart_attrs["omega_ry"] = float(f["S_cart_head"].attrs["omega_ry"])
+            pop_range = None
+            if DOWNFOLD_PROVENANCE_GROUP in f:
+                _pg = f[DOWNFOLD_PROVENANCE_GROUP]
+                if "psi_populated_band_range" in _pg.attrs:
+                    _pr = np.asarray(_pg.attrs["psi_populated_band_range"], dtype=np.int64).reshape(-1)
+                    if _pr.size >= 2:
+                        pop_range = (int(_pr[0]), int(_pr[1]))
+            orbits_packed = None
+            orbits_status = None
+            orbits_err = None
+            if include_orbits:
+                try:
+                    _v_st = str(dataset_q_storage(f["V_qmunu"]))
+                    if _v_st != "ibz":
+                        orbits_status = "full"
+                    else:
+                        orbits_packed = _pack_qirr_tables(read_tables(f, "V_qmunu"))
+                        orbits_status = "ibz"
+                except (KeyError, ValueError, OSError) as exc:
+                    orbits_status = "error"
+                    orbits_err = f"{type(exc).__name__}: {exc}"
+            lr_packed = _read_lr_channels_meta_from_open_h5(f) if include_lr_meta else None
             geom = {
                 "n_rmu_logical": (int(np.asarray(f["n_rmu_logical"])[()])
                                   if "n_rmu_logical" in f
@@ -4303,6 +4359,7 @@ def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
                 "zeta_fit_windows": (
                     np.asarray(f[ZETA_FIT_WINDOWS_DATASET])[:].astype(np.int64)
                     if ZETA_FIT_WINDOWS_DATASET in f else None),
+                "psi_populated_band_range": pop_range,
                 "nb": int(f[psi_key].shape[1]),
                 "nk": int(f["enk_full"].shape[0]),
                 "nk_parent": int(f[psi_key].shape[0]),
@@ -4313,11 +4370,13 @@ def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
                 "nspinor": int(f[psi_key].shape[2]),
                 "vhead": (np.asarray(f["vhead"])[()] if "vhead" in f else None),
                 "whead": (np.asarray(f["whead"][:]) if "whead" in f else None),
+                "whead_attrs": whead_attrs,
                 "omega_grid": (np.asarray(f["whead"].attrs["omega_grid"])
                                if "whead" in f and "omega_grid" in f["whead"].attrs
                                else None),
                 "S_cart": (np.asarray(f["S_cart_head"][:])
                            if "S_cart_head" in f else None),
+                "S_cart_attrs": s_cart_attrs,
                 "S_cart_direct": (np.asarray(f["S_cart_head_direct"][:])
                                   if "S_cart_head_direct" in f else None),
                 "head_wing_L": (np.asarray(f["head_wing_L"][:])
@@ -4342,10 +4401,24 @@ def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
                 "centroids_charge_md5": _decode_attr_str(f.attrs.get("centroids_charge_md5")),
                 "present": tuple(n for n in ("V_qmunu", "W0_qmunu", "V_qmunu_nohead", "W0_qmunu_nohead") if n in f),
             }
-            return geom, w0_prov
+            return geom, w0_prov, (orbits_status, orbits_packed, orbits_err), lr_packed
 
-    geom, w0_prov = rank0_read_payload(
+    geom, w0_prov, orbits_rec, lr_packed = rank0_read_payload(
         filename, stage="restart.read_downfold_geometry", read=_read, mesh=mesh)
+    if include_orbits:
+        o_status, o_packed, o_err = orbits_rec
+        geom["interaction_orbits_status"] = o_status
+        geom["interaction_orbits_error"] = o_err
+        geom["interaction_orbits"] = (
+            _unpack_qirr_tables(o_packed) if (o_status == "ibz" and o_packed is not None) else None
+        )
+    if include_lr_meta:
+        if lr_packed is None:
+            geom["w0_lr_meta"] = None
+        else:
+            lr_m, lr_ptbl = lr_packed
+            lr_m["tables"] = _unpack_qirr_tables(lr_ptbl)
+            geom["w0_lr_meta"] = lr_m
     # The downfolded U is the stored W0's series; after a w_bse GW run that
     # is the RPA rung, not the ladder W of the run's Sigma.  Said, not refused.
     log.info("  W0 provenance: " + describe_w0_provenance(

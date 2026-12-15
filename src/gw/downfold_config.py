@@ -15,6 +15,7 @@ UNKNOWN KEYS ARE REFUSED, not ignored.
 from __future__ import annotations
 
 import configparser
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -73,6 +74,7 @@ DOWNFOLD_DEFAULTS = {
     # ---- how it runs -------------------------------------------------
     "mode": "overlap",
     "plan": "auto",
+    "linalg": "",
     "report_residual": False,
     "residual_refuse_above": None,
     "memory_per_device_gb": 0.0,
@@ -81,7 +83,7 @@ DOWNFOLD_DEFAULTS = {
 }
 
 #: Keys whose value is lower-cased and stripped before coercion.
-_NORMALIZE_STR = ("mode", "plan", "mu_small")
+_NORMALIZE_STR = ("mode", "plan", "mu_small", "linalg")
 
 _RANGE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
 _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
@@ -116,10 +118,10 @@ def _parse_range(raw: str, key: str) -> tuple[int, int]:
 
 
 def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
-    """Read a parent ``[cohsex]`` GW deck with BGW-aware parsing (K_POINTS / bare flags).
+    """Read a parent ``[cohsex]`` or ``[gw]`` GW deck with BGW-aware parsing (K_POINTS / bare flags).
 
     Returns ``{lower_key: stripped_value}`` when ``path`` defines a ``[cohsex]``
-    section, or ``None`` if unreadable, missing ``[cohsex]``, or malformed.
+    or ``[gw]`` section, or ``None`` if unreadable, missing the header, or malformed.
     """
     from gw.gw_config import _locate_input_blocks, _read_input_section
     try:
@@ -128,7 +130,8 @@ def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
     except OSError:
         return None
     start, end, kp_idx, kp_end = _locate_input_blocks(lines)
-    if start is None or not lines[start].strip().lower().startswith("[cohsex]"):
+    header = lines[start].strip().lower() if start is not None else ""
+    if start is None or not (header.startswith("[cohsex]") or header.startswith("[gw]")):
         return None
     try:
         section, _ = _read_input_section(end, kp_end, kp_idx, lines, start, path)
@@ -138,7 +141,7 @@ def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
 
 
 def _is_cohsex_ini(path: str) -> bool:
-    """Return True if ``path`` parses as a GW deck with a ``[cohsex]`` section."""
+    """Return True if ``path`` parses as a GW deck with a ``[cohsex]`` or ``[gw]`` section."""
     return read_parent_cohsex_section(path) is not None
 
 
@@ -346,6 +349,8 @@ class DownfoldConfig:
     memory_per_device_gb: float = 0.0
     write_bse_deck: bool = True
     downfold_tolerance_mev: float = 1.0
+    linalg: str = ""
+    verbose: bool = False
 
     def resolve_window(self, n_occ: int, n_bands: int) -> BandWindow:
         """Resolve explicit or VBM-centered BSE window into an authenticated :class:`BandWindow`."""
@@ -516,6 +521,15 @@ class DownfoldConfig:
                 why="there is one downfold plan",
                 fix="delete the key or set plan = auto",
             )
+        linalg = str(params.get("linalg") or "").strip().lower()
+        if linalg not in ("", "auto", "local", "distributed"):
+            raise _gate(
+                "linalg",
+                got=f"linalg = {linalg!r}",
+                want="'' (inherit from parent deck), 'auto', 'local', or 'distributed'",
+                why="only auto, local, and distributed linear-algebra routes are supported",
+                fix="set linalg = auto, local, or distributed (or omit to inherit from parent_input_file)",
+            )
 
         # -- mu_small ------------------------------------------------------
         raw_mu = str(params.get("mu_small") or "").strip().lower()
@@ -601,15 +615,35 @@ class DownfoldConfig:
                 fix="set downfold_tolerance_mev between 1.0 and 10.0 (e.g. 1.0 for 1 meV BSE target)",
             )
         raw_refuse = str(params.get("residual_refuse_above") or "").strip()
-        refuse_above = float(raw_refuse) if raw_refuse not in ("", "None") else None
+        if raw_refuse not in ("", "None"):
+            try:
+                refuse_above: float | None = float(raw_refuse)
+            except ValueError as exc:
+                raise _gate(
+                    "residual_refuse_above",
+                    got=f"residual_refuse_above={raw_refuse!r}",
+                    want="a finite positive float (> 0) or unset",
+                    why="residual_refuse_above thresholds the relative observable error eps_W",
+                    fix="set residual_refuse_above to a finite positive float (e.g. 0.05) or leave unset",
+                ) from exc
+            if not math.isfinite(refuse_above) or refuse_above <= 0.0:
+                raise _gate(
+                    "residual_refuse_above",
+                    got=f"residual_refuse_above={refuse_above!r}",
+                    want="a finite positive float (> 0)",
+                    why="non-finite or non-positive thresholds cannot meaningfully gate eps_W",
+                    fix="set residual_refuse_above to a finite positive float (e.g. 0.05) or leave unset",
+                )
+        else:
+            refuse_above = None
         mem_gb = float(params.get("memory_per_device_gb") or 0.0)
-        if mem_gb < 0.0:
+        if not math.isfinite(mem_gb) or mem_gb < 0.0:
             raise _gate(
                 "memory_budget",
                 got=f"memory_per_device_gb={mem_gb!r}",
-                want=">= 0.0 (0 = auto-detect)",
-                why="negative device memory budgets are unphysical",
-                fix="set memory_per_device_gb >= 0.0",
+                want="a finite float >= 0.0 (0 = auto-detect)",
+                why="non-finite or negative device memory budgets are unphysical",
+                fix="set memory_per_device_gb to a finite float >= 0.0",
             )
         if w0_lr_file and not os.path.isfile(w0_lr_file):
             raise _gate(
@@ -660,6 +694,8 @@ class DownfoldConfig:
             memory_per_device_gb=mem_gb,
             write_bse_deck=bool(params["write_bse_deck"]),
             downfold_tolerance_mev=tol_mev,
+            linalg=linalg,
+            verbose=bool(params["verbose"]),
         )
 
     # -- reporting ---------------------------------------------------------
@@ -689,6 +725,8 @@ class DownfoldConfig:
             f"  report_residual   {self.report_residual}",
             f"  write_bse_deck    {self.write_bse_deck}",
         ]
+        if self.linalg:
+            lines.append(f"  linalg            {self.linalg}")
         if self.centroids_file_small:
             lines.append(f"  small centroids   {self.centroids_file_small}")
         if self.parent_centroids_file:

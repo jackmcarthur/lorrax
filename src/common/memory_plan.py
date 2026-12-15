@@ -3208,8 +3208,10 @@ def build_downfold_memory_plan(
 
         psi_l_one = c128 * nk_p * nb_win * ns * mu_l / p
         psi_s_one = c128 * nk_p * nb_win * ns * mu_s / p
-        # Live fit-window wavefunctions: nmu (+ mun when S_LL needed) on L, nmu+mun on S.
-        psi_live = (2.0 if (is_cur or need_res) else 1.0) * psi_l_one + 2.0 * psi_s_one
+        # Live fit-window wavefunctions: 1x psi_nmu on L and 1x psi_nmu on S
+        # (2x only for ns==4 bispinor, where left_is_nmu=True is unsupported).
+        n_faces = 2.0 if ns == 4 else 1.0
+        psi_live = n_faces * (psi_l_one + psi_s_one)
 
         # 1. Fit-window psi & small basis selection/sampling (Stage-3 band-chunk buffer).
         b_chunk = min(256, nb_proj)
@@ -3220,9 +3222,8 @@ def build_downfold_memory_plan(
             s1 = psi_live + max(m_ll, cur_psi_chunk)
             s1_lbl = "psi_win + 1-q S_LL(q=0)/P"
         else:
-            # Fresh psi_S sampling band-chunk buffer: both (nmu, mun) chunk faces of
-            # min(256, nb_projected) bands alongside fit-window psi.
-            psi_s_chunk = 2.0 * c128 * b_chunk * nk_p * ns * mu_s / p
+            # Fresh psi_S sampling band-chunk buffer (single_face=True allocates 1x nmu face).
+            psi_s_chunk = c128 * b_chunk * nk_p * ns * mu_s / p
             s1 = psi_live + psi_s_chunk
             s1_lbl = "psi_win + fresh psi_S chunk/P"
 

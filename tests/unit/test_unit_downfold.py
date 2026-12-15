@@ -376,3 +376,526 @@ def test_stage_bse_deck_overrides_band_window_and_emits_fine_grid_hint(tmp_path)
     assert "number_cond_bands_fine = 128" in txt
     assert "eqp_co_corrections" in txt
     assert "w_head_densify = srlr" in txt
+
+
+def _require_mesh2x2():
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip(
+            f"requires 4 JAX devices (got {len(devs)}; "
+            "set XLA_FLAGS=--xla_force_host_platform_device_count=4)"
+        )
+    return Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+
+
+def test_p0_1_overlap_band_padding_parity_nonmultiple_of_P(tmp_path, monkeypatch):
+    """P0-1: overlap mode handles nb_win % P != 0 (ceil(nb/lcm) != ceil(nb/P)) and tail b_hi == nbands."""
+    from common import psi_G_store
+    from common.collectives import gather_to_host
+    from file_io.centroids import write_centroid_file
+    from file_io.restart_bundle import read_raw_parent_psi_slice
+    from gw.downfold_config import DownfoldConfig
+    from gw.downfold_run import run_downfold
+    from tests.unit.test_unit_w23_downfold_engine import (
+        _build_fixture_na_gw_parent,
+        _make_orbit_closed_set,
+        _sample_parent_psi_exact,
+    )
+    from wfn_loader import WfnLoader
+
+    mesh2x2 = _require_mesh2x2()
+    with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
+        fft_grid = tuple(int(v) for v in wfn.fft_grid)
+        sym = wfn.symmetry()
+        nb_total = int(wfn.nbands)
+        idx_L = _make_orbit_closed_set(wfn, np.array([[0, 0, 0], [6, 6, 6], [1, 2, 3]]))
+        idx_S = _make_orbit_closed_set(wfn, np.array([[4, 4, 4], [2, 5, 7]]))
+        ref_psi_S_all = _sample_parent_psi_exact(wfn, sym, idx_S, fft_grid, (0, nb_total))
+
+    parent = _build_fixture_na_gw_parent(
+        mesh2x2, tmp_path / "parent_p01", indices_L=idx_L,
+        include_w0_lr=False, include_head_wings=False,
+    )
+
+    # 1. Direct read_raw_parent_psi_slice band_divisor check: nb_win=5 on 2x2 has lcm(2,2)=2 -> 6, P=4 -> 8.
+    psi_lcm = read_raw_parent_psi_slice(str(parent["bundle_h5"]), mesh2x2, band_range=(1, 6))
+    psi_p4 = read_raw_parent_psi_slice(
+        str(parent["bundle_h5"]), mesh2x2, band_range=(1, 6), band_divisor=4
+    )
+    assert int(psi_lcm.shape[1]) == 6
+    assert int(psi_p4.shape[1]) == 8
+    psi_p4_host = np.asarray(gather_to_host(psi_p4), dtype=np.complex128)
+    assert np.all(psi_p4_host[:, 5:, :, :] == 0.0), "padded tail past b_hi must be exact zero"
+
+    cent_S_file = tmp_path / "cent_small.txt"
+    write_centroid_file(str(cent_S_file), idx_S, fft_grid, fft_grid, header="p01 small")
+
+    # 2. Full overlap downfold with nb_win=5 (band_range=1:6, 5 % 4 == 1) and tail window 9:14 (b_hi == nbands).
+    seen_calls: list[tuple[tuple[int, int], bool]] = []
+    orig_load = psi_G_store.load_parent_psi_G
+
+    def _spy_load(*args, **kwargs):
+        seen_calls.append((tuple(kwargs["band_range"]), bool(kwargs.get("single_face", False))))
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(psi_G_store, "load_parent_psi_G", _spy_load)
+
+    for tag, b_lo, b_hi in (
+        ("interior_5", 1, 6),
+        ("tail_5", nb_total - 5, nb_total),
+    ):
+        seen_calls.clear()
+        out_dir = tmp_path / f"child_{tag}"
+        df_in = tmp_path / f"df_{tag}.in"
+        df_in.write_text(
+            "[downfold]\n"
+            f"source_restart = {parent['parent_dir']}\n"
+            f"output_restart = {out_dir}\n"
+            "mode = overlap\n"
+            f"centroids_file_small = {cent_S_file}\n"
+            f"band_range = {b_lo}:{b_hi}\n"
+            "downfold_rcond = 1e-8\n"
+            "linalg = local\n",
+            encoding="utf-8",
+        )
+
+        cfg = DownfoldConfig.from_input_file(str(df_in))
+        res = run_downfold(cfg, mesh2x2)
+        assert len(seen_calls) == 1
+        assert seen_calls[0] == ((b_lo, b_hi), True)
+        psi_child = read_raw_parent_psi_slice(
+            res.output_file, mesh2x2, band_range=(b_lo, b_hi), band_divisor=4
+        )
+        got = np.asarray(gather_to_host(psi_child), dtype=np.complex128)[:, :5, :, :len(idx_S)]
+        ref = ref_psi_S_all[:, b_lo:b_hi, :, :]
+        rel = float(np.max(np.abs(got - ref)) / max(float(np.max(np.abs(ref))), 1e-30))
+        assert rel < 1e-13, f"overlap nb_win=5 ({tag}) parity drift rel={rel:.3e}"
+
+    # 3. Verify _cached_wfn_window never misses when b_hi == wfn.nbands and nb_win % P != 0.
+    from gw.downfold_run import _cached_wfn_window
+
+    with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
+        orig_wfn_load = wfn.load
+        orig_load_calls: list[tuple[int, int]] = []
+
+        def _counting_orig_load(*, bands, k="full_bz", sharding=None, bispinor=False, bispinor_lift=None, pad_to=None):
+            orig_load_calls.append((int(bands[0]), int(bands[1])))
+            return orig_wfn_load(
+                bands=bands, k=k, sharding=sharding,
+                bispinor=bispinor, bispinor_lift=bispinor_lift, pad_to=pad_to,
+            )
+
+        monkeypatch.setattr(wfn, "load", _counting_orig_load)
+        tail_lo, tail_hi = nb_total - 5, nb_total
+        with _cached_wfn_window(wfn, mesh2x2, (tail_lo, tail_hi)) as active:
+            assert active is True
+            populate_calls = len(orig_load_calls)
+            meta_tail = SimpleNamespace(
+                nspinor=int(wfn.nspinor),
+                nk_tot=int(sym.nk_tot),
+                fft_grid=fft_grid,
+                b_id_4_user=tail_hi,
+                memory_per_device_gb=0.0,
+            )
+            loaded = orig_load(
+                wfn=wfn,
+                mesh_xy=mesh2x2,
+                meta=meta_tail,
+                band_range=(tail_lo, tail_hi),
+                band_chunk=8,
+                centroid_indices=idx_S,
+                centroid_lattice=fft_grid,
+                placement="none",
+                bispinor=False,
+                k_domain=sym.parent_k_domain,
+                single_face=True,
+                print_fn=lambda *a, **k: None,
+            )
+            assert len(orig_load_calls) == populate_calls, (
+                "_cached_wfn_window missed on tail window b_hi == wfn.nbands!"
+            )
+            loaded.faces[0].delete()
+
+
+def test_p0_2_linalg_and_verbose_schema_validation_and_forwarding(tmp_path, monkeypatch):
+    """P0-2: DownfoldConfig validates linalg/verbose/finite gates and forwards linalg='local' intact."""
+    import distrib_la
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local
+    from gw.downfold import build_transfer, pool_gram_spectrum
+    from gw.downfold_cli import resolve_downfold_linalg
+    from gw.downfold_config import DownfoldConfig
+
+    src_dir = tmp_path / "src_parent"
+    src_dir.mkdir()
+    (src_dir / "gw.in").write_text("[gw]\nwfn_file = WFN.h5\n", encoding="utf-8")
+    dst_dir = tmp_path / "dst_child"
+
+    # 1. Valid linalg + verbose parsing.
+    for lin in ("", "auto", "local", "distributed"):
+        deck = tmp_path / f"ok_{lin or 'empty'}.in"
+        deck.write_text(
+            "[downfold]\n"
+            f"source_restart = {src_dir}\n"
+            f"output_restart = {dst_dir}\n"
+            "mode = cur\n"
+            "band_range = 1:8\n"
+            "mu_small = 16\n"
+            f"linalg = {lin}\n"
+            "verbose = true\n"
+            "residual_refuse_above = 0.05\n"
+            "memory_per_device_gb = 32.0\n",
+            encoding="utf-8",
+        )
+        cfg = DownfoldConfig.from_input_file(str(deck))
+        assert cfg.linalg == lin
+        assert cfg.verbose is True
+        assert cfg.residual_refuse_above == pytest.approx(0.05)
+        assert cfg.memory_per_device_gb == pytest.approx(32.0)
+
+    # 2. Invalid linalg / non-finite / out-of-range numeric gates refused.
+    for bad_key, bad_val, needle in (
+        ("linalg", "bogus", "downfold_linalg"),
+        ("residual_refuse_above", "nan", "downfold_residual_refuse_above"),
+        ("residual_refuse_above", "inf", "downfold_residual_refuse_above"),
+        ("residual_refuse_above", "0.0", "downfold_residual_refuse_above"),
+        ("residual_refuse_above", "-0.1", "downfold_residual_refuse_above"),
+        ("memory_per_device_gb", "nan", "downfold_memory_budget"),
+        ("memory_per_device_gb", "inf", "downfold_memory_budget"),
+        ("memory_per_device_gb", "-2.0", "downfold_memory_budget"),
+    ):
+        bad_deck = tmp_path / f"bad_{bad_key}_{bad_val}.in"
+        bad_deck.write_text(
+            "[downfold]\n"
+            f"source_restart = {src_dir}\n"
+            f"output_restart = {dst_dir}\n"
+            "mode = cur\n"
+            "band_range = 1:8\n"
+            "mu_small = 16\n"
+            f"{bad_key} = {bad_val}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=needle):
+            DownfoldConfig.from_input_file(str(bad_deck))
+
+    # 3. resolve_downfold_linalg: honors cfg.linalg directly, falls back to parent [gw]/[cohsex] when empty.
+    parent_gw = tmp_path / "gw_parent.in"
+    parent_gw.write_text("[gw]\nlinalg = distributed\n", encoding="utf-8")
+    deck_local = tmp_path / "df_local.in"
+    deck_local.write_text(
+        "[downfold]\n"
+        f"source_restart = {src_dir}\n"
+        f"output_restart = {dst_dir}\n"
+        f"parent_input_file = {parent_gw}\n"
+        "mode = cur\n"
+        "band_range = 1:8\n"
+        "mu_small = 16\n"
+        "linalg = local\n",
+        encoding="utf-8",
+    )
+    assert resolve_downfold_linalg(DownfoldConfig.from_input_file(str(deck_local))) == "local"
+
+    deck_inherit = tmp_path / "df_inherit.in"
+    deck_inherit.write_text(
+        "[downfold]\n"
+        f"source_restart = {src_dir}\n"
+        f"output_restart = {dst_dir}\n"
+        f"parent_input_file = {parent_gw}\n"
+        "mode = cur\n"
+        "band_range = 1:8\n"
+        "mu_small = 16\n",
+        encoding="utf-8",
+    )
+    assert resolve_downfold_linalg(DownfoldConfig.from_input_file(str(deck_inherit))) == "distributed"
+
+    # 4. pool_gram_spectrum & build_transfer forward linalg='local' as backend='off', batched_route='batch_reshard'.
+    mesh2x2 = _require_mesh2x2()
+    seen_plans: list[tuple[str, str]] = []
+    orig_plan = distrib_la.plan
+
+    def _spy_plan(op, *args, **kwargs):
+        if op == "eigh":
+            seen_plans.append((str(kwargs.get("backend")), str(kwargs.get("batched_route"))))
+        return orig_plan(op, *args, **kwargs)
+
+    monkeypatch.setattr(distrib_la, "plan", _spy_plan)
+    rng = np.random.default_rng(7)
+    A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))
+    H = A @ A.conj().T + np.eye(8)
+    S_q0 = device_put_process_local(H, NamedSharding(mesh2x2, P("x", "y")))
+    ev_pool = pool_gram_spectrum(S_q0, mesh2x2, 8, linalg="local")
+    assert ev_pool.shape == (8,) and np.all(np.isfinite(ev_pool))
+    assert seen_plans[-1] == ("off", "batch_reshard")
+
+    S_stack = device_put_process_local(H[None, :, :], NamedSharding(mesh2x2, P(None, "x", "y")))
+    T_x, _, _, ev_bt = build_transfer(
+        S_stack, S_stack, mesh2x2, rcond=1e-10, announce=False, linalg="local"
+    )
+    assert ev_bt.shape == (1, 8) and np.all(np.isfinite(ev_bt))
+    assert seen_plans[-1] == ("off", "batch_reshard")
+    T_x.delete()
+
+
+def test_p0_4_precommit_gates_nan_rejection_and_atomic_staging(tmp_path, monkeypatch):
+    """P0-4 & P0-3: assert_committed, _gate_g0_against_zeta, non-finite/non-Hermitian/NaN residual reject pre-commit."""
+    import h5py
+    from file_io.commit_state import set_commit_state
+    from file_io.restart_bundle import read_downfold_provenance
+    from gw import downfold_run as dr
+    from gw.downfold_config import DownfoldConfig
+    from gw.downfold_report import peek_downfold_memory_inputs
+    from tests.unit.test_unit_w23_downfold_engine import (
+        _build_fixture_na_gw_parent,
+        _make_orbit_closed_set,
+    )
+    from wfn_loader import WfnLoader
+
+    # 1. _gate_g0_against_zeta passes on match and raises on mismatch or NaN.
+    g0 = np.array([1.0 + 0.5j, -0.25 + 0.75j, 2.0 - 1.0j], dtype=np.complex128)
+    dr._gate_g0_against_zeta(g0 * (1.0 + 1e-12), g0, lambda *a, **k: None)
+    with pytest.raises(ValueError, match="downfold_zeta_g0_mismatch"):
+        dr._gate_g0_against_zeta(g0 * 1.05, g0, lambda *a, **k: None)
+    g0_nan = g0.copy()
+    g0_nan[1] = np.nan
+    with pytest.raises(ValueError, match="downfold_zeta_g0_mismatch"):
+        dr._gate_g0_against_zeta(g0_nan, g0, lambda *a, **k: None)
+
+    # 2. assert_committed refuses uncommitted bundles (COMMIT_STATE=0) in peek & read_downfold_provenance.
+    uncommitted = tmp_path / "uncommitted.h5"
+    with h5py.File(uncommitted, "w") as fh:
+        fh.create_dataset("V_qmunu", shape=(1, 4, 4), dtype=np.complex128)
+        set_commit_state(fh, False)
+    uncommitted_cfg = SimpleNamespace(
+        source_restart=str(uncommitted),
+        mode="cur",
+        mu_small="16",
+        centroids_file_small="",
+        band_range_left=(0, 4),
+        band_range_right=(0, 4),
+        bse_val_bands=None,
+        bse_cond_bands=None,
+        w0_lr_file="",
+        report_residual=False,
+    )
+    with pytest.raises(ValueError, match="io_global_commit"):
+        peek_downfold_memory_inputs(uncommitted_cfg)
+    with pytest.raises(ValueError, match="io_global_commit"):
+        read_downfold_provenance(str(uncommitted))
+
+    mesh2x2 = _require_mesh2x2()
+    with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
+        idx_L = _make_orbit_closed_set(wfn, np.array([[0, 0, 0], [6, 6, 6], [1, 2, 3]]))
+
+    def _run_poisoned(tag: str, *, poison: str):
+        parent = _build_fixture_na_gw_parent(
+            mesh2x2, tmp_path / f"parent_{tag}", indices_L=idx_L,
+            include_w0_lr=False, include_head_wings=False,
+        )
+        if poison in ("nan", "non_hermitian"):
+            with h5py.File(parent["bundle_h5"], "r+") as fh:
+                W0 = np.array(fh["W0_qmunu"][...])
+                if poison == "nan":
+                    W0[0, 0, 0] = np.nan + 0.0j
+                else:
+                    W0[0, 0, 1] += 10.0 + 5.0j
+                fh["W0_qmunu"][...] = W0
+                set_commit_state(fh, True)
+        out_dir = tmp_path / f"child_{tag}"
+        df_in = tmp_path / f"df_{tag}.in"
+        extra = "report_residual = true\nresidual_refuse_above = 0.5\n" if poison == "nan_residual" else ""
+        df_in.write_text(
+            "[downfold]\n"
+            f"source_restart = {parent['parent_dir']}\n"
+            f"output_restart = {out_dir}\n"
+            "mode = cur\n"
+            "band_range = 1:8\n"
+            "mu_small = 49\n"
+            "downfold_rcond = 1e-8\n"
+            "linalg = local\n"
+            + extra,
+            encoding="utf-8",
+        )
+        return DownfoldConfig.from_input_file(str(df_in)), out_dir
+
+    # 3a. Non-finite W0_qmunu refuses before commit and leaves no published file or .tmp artifact.
+    cfg_nan, out_nan = _run_poisoned("nan", poison="nan")
+    with pytest.raises(ValueError, match="downfold_nonfinite"):
+        dr.run_downfold(cfg_nan, mesh2x2)
+    assert not list((out_nan / "tmp").glob("isdf_tensors_*.h5"))
+    assert not list((out_nan / "tmp").glob("*.tmp"))
+
+    # 3b. Non-Hermitian W0_qmunu refuses before commit and leaves no published file or .tmp artifact.
+    cfg_nh, out_nh = _run_poisoned("nh", poison="non_hermitian")
+    with pytest.raises(ValueError, match="downfold_non_hermitian"):
+        dr.run_downfold(cfg_nh, mesh2x2)
+    assert not list((out_nh / "tmp").glob("isdf_tensors_*.h5"))
+    assert not list((out_nh / "tmp").glob("*.tmp"))
+
+    # 3c. NaN eps_W must NOT be swallowed by residual_refuse_above (must trip GATE & leave no published file).
+    import jax.numpy as jnp
+    cfg_nr, out_nr = _run_poisoned("nan_res", poison="nan_residual")
+    dr._load_deps()
+    monkeypatch.setattr(
+        dr, "observable_norm2",
+        lambda A, S, m: jnp.asarray([jnp.nan], dtype=jnp.float64),
+    )
+    with pytest.raises(ValueError, match="downfold_residual_above_limit"):
+        dr.run_downfold(cfg_nr, mesh2x2)
+    assert not list((out_nr / "tmp").glob("isdf_tensors_*.h5"))
+    assert not list((out_nr / "tmp").glob("*.tmp"))
+
+
+def test_p0_6_parent_gw_header_bse_coarse_clamp_head_attrs_and_magnetic_trs(tmp_path):
+    """P0-6: [gw] parent deck, stage_bse_deck coarse-band clamp, whead/S_cart_head attrs, magnetic extend_trs=False."""
+    import configparser
+    import h5py
+    from file_io.commit_state import set_commit_state
+    from file_io.restart_bundle import read_downfold_geometry
+    from gw.downfold import BandWindow
+    from gw.downfold_config import (
+        DownfoldConfig,
+        discover_parent_input_file,
+        read_parent_cohsex_section,
+    )
+    from gw.downfold_run import run_downfold, stage_bse_deck
+    from tests.unit.test_unit_w23_downfold_engine import (
+        _build_fixture_na_gw_parent,
+        _make_orbit_closed_set,
+    )
+    from wfn_loader import WfnLoader
+
+    # 1. [gw] parent header accepted by read_parent_cohsex_section and discover_parent_input_file.
+    p_dir = tmp_path / "gw_header_parent"
+    (p_dir / "tmp").mkdir(parents=True)
+    gw_in = p_dir / "gw.in"
+    gw_in.write_text(
+        "[gw]\n"
+        "wfn_file = WFN.h5\n"
+        "kgrid_fine = 4 4 4\n"
+        "number_val_bands_coarse = 20\n"
+        "number_cond_bands_coarse = 30\n"
+        "number_val_bands_fine = 16\n"
+        "number_cond_bands_fine = 24\n",
+        encoding="utf-8",
+    )
+    sec = read_parent_cohsex_section(str(gw_in))
+    assert sec["wfn_file"] == "WFN.h5"
+    assert sec["number_cond_bands_coarse"] == "30"
+    fake_bundle = p_dir / "tmp" / "isdf_tensors_16.h5"
+    fake_bundle.write_bytes(b"")
+    assert discover_parent_input_file(str(fake_bundle)) == str(gw_in.resolve())
+
+    # 2. stage_bse_deck clamps number_val_bands_coarse & number_cond_bands_coarse when present,
+    #    and omits them when absent in parent deck.
+    out_clamp = tmp_path / "staged_clamp"
+    cent_f = out_clamp / "tmp" / "centroids_frac_16_downfold.txt"
+    cent_f.parent.mkdir(parents=True)
+    cent_f.write_text("# c\n", encoding="utf-8")
+    staged = stage_bse_deck(
+        str(gw_in), str(out_clamp), str(cent_f),
+        window=BandWindow(left=(2, 9), right=(2, 9)),
+        n_occ=5,
+    )
+    cp = configparser.ConfigParser()
+    cp.read(staged)
+    sec_name = "gw" if "gw" in cp else "cohsex"
+    assert int(cp[sec_name]["number_val_bands_coarse"]) == 3
+    assert int(cp[sec_name]["number_cond_bands_coarse"]) == 4
+    assert int(cp[sec_name]["number_val_bands_fine"]) == 3
+    assert int(cp[sec_name]["number_cond_bands_fine"]) == 4
+
+    gw_no_coarse = p_dir / "gw_no_coarse.in"
+    gw_no_coarse.write_text("[gw]\nwfn_file = WFN.h5\n", encoding="utf-8")
+    staged_nc = stage_bse_deck(
+        str(gw_no_coarse), str(tmp_path / "staged_nc"), str(cent_f),
+        window=BandWindow(left=(2, 9), right=(2, 9)),
+        n_occ=5,
+    )
+    cp_nc = configparser.ConfigParser()
+    cp_nc.read(staged_nc)
+    sec_nc = "gw" if "gw" in cp_nc else "cohsex"
+    assert "number_cond_bands_coarse" not in cp_nc[sec_nc]
+    assert "number_val_bands_coarse" not in cp_nc[sec_nc]
+
+    # 3. whead / S_cart_head attrs preserved AND magnetic parent (no TRS rows) keeps extend_trs=False.
+    mesh2x2 = _require_mesh2x2()
+    with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
+        fft_grid = tuple(int(v) for v in wfn.fft_grid)
+        sym = wfn.symmetry()
+        idx_L = _make_orbit_closed_set(wfn, np.array([[0, 0, 0], [6, 6, 6], [1, 2, 3]]))
+        sym_mats_sp = np.asarray(sym.sym_matrices, dtype=np.int32)
+        tnp_sp = np.asarray(sym.translations, dtype=np.float64)
+
+    parent = _build_fixture_na_gw_parent(
+        mesh2x2, tmp_path / "parent_p06", indices_L=idx_L,
+        include_w0_lr=False, include_head_wings=True,
+    )
+    from file_io.centroids import rows_to_frac
+    from file_io.restart_bundle import read_interaction_orbits
+    from symmetry_maps import QirrTables, stamp_qirr_tensor, verify_centroid_orbit_closure
+
+    parent_tables = read_interaction_orbits(
+        str(parent["bundle_h5"]), len(idx_L), lambda *a, **k: None, mesh=mesh2x2
+    )
+    n_spat = int(parent_tables.n_sym_spatial)
+    verdict_L = verify_centroid_orbit_closure(
+        rows_to_frac(idx_L, fft_grid), sym_mats_sp, tnp=tnp_sp,
+    )
+    # Convert parent q_irr tables to magnetic (spatial-only, no TRS rows; sym_idx_q < n_spat).
+    mag_tables = QirrTables(
+        irr_idx_q=np.asarray(parent_tables.irr_idx_q),
+        sym_idx_q=np.asarray(parent_tables.sym_idx_q) % n_spat,
+        q_irr_frac=np.asarray(parent_tables.q_irr_frac),
+        sym_perm=np.asarray(parent_tables.sym_perm)[:n_spat, :],
+        L_table=np.asarray(parent_tables.L_table)[:n_spat, :],
+        n_sym_spatial=n_spat,
+    )
+    with h5py.File(parent["bundle_h5"], "r+") as fh:
+        wh = fh["whead"] if "whead" in fh else fh.create_dataset("whead", data=np.complex128(1.23))
+        wh.attrs["head_correction"] = "analytic_3d"
+        wh.attrs["response_kind"] = "rpa"
+        wh.attrs["head_source"] = "gw_exact_head"
+        sc = fh["S_cart_head"] if "S_cart_head" in fh else fh.create_dataset(
+            "S_cart_head", data=np.eye(3, dtype=np.complex128)
+        )
+        sc.attrs["convention"] = "cart_dipole_ry"
+        sc.attrs["omega_ry"] = np.float64(0.0)
+        for tname in ("V_qmunu", "W0_qmunu"):
+            if tname in fh:
+                stamp_qirr_tensor(
+                    fh, tname, tables=mag_tables,
+                    closure_verdict=verdict_L,
+                    n_rmu_logical=len(idx_L), data_ready=True,
+                )
+        set_commit_state(fh, True)
+
+    out_dir = tmp_path / "child_p06"
+    df_in = tmp_path / "df_p06.in"
+    df_in.write_text(
+        "[downfold]\n"
+        f"source_restart = {parent['parent_dir']}\n"
+        f"output_restart = {out_dir}\n"
+        "mode = cur\n"
+        "band_range = 1:8\n"
+        "mu_small = 49\n"
+        "downfold_rcond = 1e-8\n"
+        "linalg = local\n",
+        encoding="utf-8",
+    )
+    cfg = DownfoldConfig.from_input_file(str(df_in))
+    res = run_downfold(cfg, mesh2x2)
+
+    child_geom = read_downfold_geometry(res.output_file, mesh=mesh2x2)
+    assert child_geom["whead_attrs"]["head_correction"] == "analytic_3d"
+    assert child_geom["whead_attrs"]["response_kind"] == "rpa"
+    assert child_geom["whead_attrs"]["head_source"] == "gw_exact_head"
+    assert child_geom["S_cart_attrs"]["convention"] == "cart_dipole_ry"
+    assert float(child_geom["S_cart_attrs"]["omega_ry"]) == pytest.approx(0.0)
+    child_tables = read_interaction_orbits(
+        res.output_file, len(idx_L), lambda *a, **k: None, mesh=mesh2x2
+    )
+    assert int(child_tables.sym_perm.shape[0]) == n_spat, (
+        f"magnetic parent (no TRS) must preserve n_sym_spatial={n_spat} rows, "
+        f"got {child_tables.sym_perm.shape[0]}"
+    )
+
