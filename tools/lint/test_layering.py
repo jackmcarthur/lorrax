@@ -242,6 +242,10 @@ _L2_MODULES = frozenset({
     "common.spectral_closure",  # where that truncation is allowed to land
     "common.pivoted_cholesky",  # row selection + numerical certificates
     "centroid.kmeans_isdf",    # density-weighted Lloyd loop under a metric
+    "centroid.face_grid",      # FACE NUFFT sampling/pullback & agreed-room helpers
+    "centroid.face_gram",      # FACE tiled TRS + Hermitian owner Gram
+    "centroid.face_split",     # FACE load-balanced owner Cholesky & probe split
+    "centroid.face_projection",  # FACE band-parallel probe projection
 })
 # ``common.minimax`` was here ("minimax quadrature: a Remez problem").  It is
 # the ``minimax`` SERVICE now — ``services/minimax/src/minimax/solver.py`` —

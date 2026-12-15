@@ -42,6 +42,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P, SingleDeviceSharding
 from common.collectives import (
     QHostSpill,
     _parallel_copy_2d,
+    agree_io_error,
     allocate_q_host_spill,
     device_put_process_local,
     device_put_process_local_cached,
@@ -57,14 +58,45 @@ from common.collectives import (
     write_q_host_subtile,
 )
 from common.log import get_logger
-from . import es_nufft as _en
+from . import es_nufft as _en, face_gram as _face_gram, face_grid as _face_grid, face_split as _face_split
+from .face_grid import (
+    _PROGRAMS,
+    _agreed_sum_2d,
+    _agreed_sum_small,
+    _allocator_room,
+    _extract_trs_k_meta,
+    _face_room_bytes,
+    _kb_grid_layout,
+    _owners_matrix_bytes,
+    _padded_extent,
+    _safe_delete_arr,
+    _trs_expand_x,
+    _trs_fold_gx,
+)
+from .face_gram import (
+    _BoundScalarJit,
+    _apply_trs_pair_mat,
+    _gram_program,
+    _trace_g,
+    _trs_gram_schedule,
+)
+from .face_split import (
+    _CONTRACTION_TILE_BYTES,
+    _analytic_grad_one_q,
+    _contraction_tile_bytes,
+    _forms,
+    _m_tile_size,
+    _occupied_mask,
+    _rhs,
+    _solve_owner_q,
+    _trim_q_mask,
+)
 from .refine_descent import TrialStepRejected
 from .refine_probes import RefineProblem, RefineValue, _g_bounds_from_miller, _rank_hbm_budget_bytes
 from .refine_sketch import _grid_slot_update_program
 
 log = get_logger(__name__)
 
-_PROGRAMS: dict = {}
 _STATE: dict = {}          # device tables & host PCG preconditioner cache (:func:`release` empties it)
 _PROVIDERS: dict = {}      # per (mesh, extent, name asked): what distrib_la's distributed solver resolves to
 MESH_SOLVER = "distributed"    # distributed backend: cuSOLVERMp (CUDA), ScaLAPACK (CPU), native2d (ROCm)
@@ -80,7 +112,6 @@ _EXACT_DEFAULT_NUFFT = (6, 1.5)  # default ES-NUFFT (w, sigma) for streamed exac
 _CAPS_TILE_BYTES = 256 << 20   # (left bands x probes, n_s N_loc) tile of the exchange sums
 _DEFAULT_EXACT_PHASE_BYTES = 512 << 20
 _EXACT_PHASE_BYTES = _DEFAULT_EXACT_PHASE_BYTES  # default/override phase cap (scales to min(2 GiB, 10% card))
-_CONTRACTION_TILE_BYTES = 256 << 20  # default GEMM working buffer inside _forms / _rhs / _analytic_grad (scales with card)
 _SUBTILE_BYTES = 128 << 20     # max (sub_i x sub_j) subtile inside _gram_subtiled_program
 _HOST_STAGE_BYTES = 256 << 20  # max chunk for D2H / H2D staging of recycled L_q (<= 512 MiB PJRT rule)
 _PCG_RTOL = 1e-11
@@ -116,22 +147,6 @@ def _release_L_host_entry(entry) -> None:
         return
     if isinstance(entry, tuple) and entry and is_host_spill(entry[0]):
         release_host_spill(entry[0])
-
-
-def _safe_delete_arr(arr) -> None:
-    """Idempotently delete a device array, Cholesky handle, host/disk spill, or ``lu_fallback`` tuple."""
-    if arr is None:
-        return
-    if is_host_spill(arr):
-        release_host_spill(arr)
-        return
-    if isinstance(arr, tuple) and arr and arr[0] == "lu_fallback":
-        if len(arr) > 2:
-            _safe_delete_arr(arr[2])
-        return
-    raw = arr.raw if hasattr(arr, "raw") else arr
-    if isinstance(raw, jax.Array) and not raw.is_deleted():
-        raw.delete()
 
 
 def _release_orbital_source_entry(src) -> None:
@@ -177,7 +192,7 @@ def _release_q_table_entry(entry) -> None:
         for k_t, v_t in tbl.items():
             if k_t == "groups":
                 _release_q_table_groups(v_t)
-            else:
+            elif v_t is not entry[0]:
                 _safe_delete_arr(v_t)
 
 
@@ -232,22 +247,6 @@ def card_bytes(mesh, limit: float | None = None) -> float:
     return _CARD[mesh]
 
 
-def _agreed_sum_small(a, axes, n_dev: int):
-    """Bitwise-identical rank-ordered sum via ``all_gather`` for tiny scalars/vectors driving control flow."""
-    if n_dev <= 1:
-        return a
-    return jnp.sum(lax.all_gather(a, axes, axis=0, tiled=False), axis=0)
-
-
-def _agreed_sum_2d(a, mesh):
-    """Bitwise-identical 2-stage rank-ordered sum (``O(sqrt(P))`` gather scratch) for ``(N, 3)`` gradients."""
-    out = a
-    for ax in mesh.axis_names:
-        if int(mesh.shape[ax]) > 1:
-            out = jnp.sum(lax.all_gather(out, ax, axis=0, tiled=False), axis=0)
-    return out
-
-
 def _default_ranks_per_node(mesh) -> int:
     """Platform-aware fallback MPI ranks-per-node when scheduler env vars are unavailable.
 
@@ -297,21 +296,6 @@ def _u_grid_spill_process_bytes(src: dict) -> float:
     if is_q_spill(sp):
         return float(q_host_spill_nbytes(sp))
     return 0.0
-
-
-def _padded_extent(n: int, mesh, *, for_mesh: bool = False) -> int:
-    """Pad point/probe extent to the mesh.
-
-    When ``for_mesh=True``, uses :func:`distrib_la.potrf_padded_extent` so ``N_pad`` is divisible by
-    ``P = Px * Py`` (exact point sharding) AND ``local = N_pad / Px`` has a ``>= 128`` relabel block on
-    square meshes (preventing prime-tile ``mb = 1..7`` collapse in ``batched_potrf_ffi.cc``).
-    """
-    if for_mesh:
-        from distrib_la import potrf_padded_extent
-        return int(potrf_padded_extent(int(n), mesh, for_mesh=True))
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    m = px * py // math.gcd(px, py)
-    return -(-int(n) // m) * m
 
 
 def _resolve_mesh_cholesky_backend(mesh, provider_name: str | None) -> str | None:
@@ -371,87 +355,12 @@ def _pcg_recycle_enabled(n_pad: int, use_chol: bool) -> bool:
     return int(n_pad) >= 1024
 
 
-# ── (k, channel_block) grid layout & TRS partner helpers ──────────────────────────────────────────────────────────────
-def _kb_grid_layout(nk_stored: int, n_ch: int, n_dev: int) -> tuple[int, int, int, int]:
-    """``(n_blk, ch_loc, n_ch_pad, n_slots)`` for balanced ``(k, channel_block)`` sharding over ``n_dev`` devices.
-
-    Every device owns ``slots_per_dev = n_slots // n_dev`` grids of ``ch_loc`` channels with ZERO idle GPUs
-    even when ``nk_stored < n_dev`` (e.g. ``nk=1`` or ``nk=5`` on ``P=16``).
-    """
-    nk_i = max(1, int(nk_stored))
-    nd = max(1, int(n_dev))
-    nc = max(1, int(n_ch))
-    n_blk = nd // math.gcd(nk_i, nd)
-    ch_loc = -(-nc // n_blk)
-    n_ch_pad = ch_loc * n_blk
-    n_slots = nk_i * n_blk
-    return n_blk, ch_loc, n_ch_pad, n_slots
-
-
+# ── (k, channel_block) grid layout & TRS partner helpers (L2 definitions in face_grid.py) ───────────────────────────
 def grid_bytes_per_device(n_k: int, n_channels: int, g_bounds, n_dev: int, w: int, sigma: float) -> int:
     """Bytes of the interpolation grids one device holds under balanced ``(k, channel_block)`` sharding."""
     n_blk, ch_loc, _, n_slots = _kb_grid_layout(int(n_k), int(n_channels), max(1, int(n_dev)))
     slots_per_dev = n_slots // max(1, int(n_dev))
     return slots_per_dev * _en.nufft_grid_bytes(ch_loc, g_bounds, w=int(w), sigma=float(sigma))
-
-
-def _extract_trs_k_meta(reader, nk: int) -> tuple[list[int], np.ndarray | None, np.ndarray | None]:
-    """Return ``(k_indices, trs_parent_pos, trs_is_conj)`` when ``reader`` certifies exact TRS k-partners.
-
-    Checks explicit ``trs_k_*`` attributes first, then falls back to ``sharded_carrier``'s lockstep
-    ``(slot_of_k, is_conj_of_k, k_par_of_k)`` metadata (which constructs ``-k`` by exact ``apply_trs_G``).
-    Returns ``(list(range(nk)), None, None)`` when TRS k-reduction does not apply.
-    """
-    trs_k_idx = getattr(reader, "trs_k_indices", None)
-    trs_parent = getattr(reader, "trs_k_parent_pos", None)
-    trs_is_conj = getattr(reader, "trs_k_is_conj", None)
-    if trs_k_idx is not None and trs_parent is not None and trs_is_conj is not None:
-        return (
-            [int(v) for v in trs_k_idx],
-            np.asarray(trs_parent, dtype=np.int32),
-            np.asarray(trs_is_conj, dtype=bool),
-        )
-    carrier = getattr(reader, "sharded_carrier", None)
-    if carrier is not None and len(carrier) >= 6:
-        _, _, _, slot_of_k, is_conj_of_k, k_par_of_k = carrier[:6]
-        ic = np.asarray(is_conj_of_k, dtype=bool)
-        kp = np.asarray(k_par_of_k, dtype=np.int64)
-        sl = np.asarray(slot_of_k, dtype=np.int64)
-        if len(ic) == int(nk) and bool(np.any(ic)):
-            parents = [int(k) for k in range(int(nk)) if not ic[k]]
-            par_pos = {k: i for i, k in enumerate(parents)}
-            if (len(parents) < int(nk)
-                    and all(int(kp[k]) in par_pos and int(sl[k]) == int(sl[int(kp[k])]) for k in range(int(nk)))):
-                p_pos = np.asarray([par_pos[int(kp[k])] for k in range(int(nk))], dtype=np.int32)
-                return parents, p_pos, ic
-    return list(range(int(nk))), None, None
-
-
-def _trs_expand_x(x_ibz, trs_parent, trs_is_conj):
-    """Expand ``X_ibz (nk_ibz, nb, ns, N_loc)`` to full-BZ ``X (nk, nb, ns, N_loc)`` via exact pointwise ``T``."""
-    x_raw = x_ibz[trs_parent]                                               # (nk, nb, ns, N_loc)
-    ns = int(x_ibz.shape[2])
-    if ns == 1:
-        x_t = jnp.conj(x_raw)
-    elif ns == 2:
-        x_t = jnp.stack([jnp.conj(x_raw[:, :, 1, :]), -jnp.conj(x_raw[:, :, 0, :])], axis=2)
-    else:
-        raise ValueError(f"_trs_expand_x supports nspinor 1 or 2; got {ns}")
-    return jnp.where(trs_is_conj[:, None, None, None], x_t, x_raw)
-
-
-def _trs_fold_gx(gx_full, trs_parent, trs_is_conj, nk_ibz: int):
-    """Exact Wirtinger adjoint of :func:`_trs_expand_x`: fold ``gX (nk, nb, ns, N_loc)`` onto ``nk_ibz`` parents."""
-    ns = int(gx_full.shape[2])
-    if ns == 1:
-        g_t = jnp.conj(gx_full)
-    elif ns == 2:
-        g_t = jnp.stack([-jnp.conj(gx_full[:, :, 1, :]), jnp.conj(gx_full[:, :, 0, :])], axis=2)
-    else:
-        raise ValueError(f"_trs_fold_gx supports nspinor 1 or 2; got {ns}")
-    g_mapped = jnp.where(trs_is_conj[:, None, None, None], g_t, gx_full)
-    out = jnp.zeros((int(nk_ibz),) + gx_full.shape[1:], dtype=gx_full.dtype)
-    return out.at[trs_parent].add(g_mapped)
 
 
 # ── orbitals at the points (zero dX/du storage, <= 512 MiB direct chunks) ────────────────────────────────────────────
@@ -680,45 +589,6 @@ def _as_face(mesh):
     if key not in _PROGRAMS:
         _PROGRAMS[key] = jax.jit(lambda a: a, out_shardings=NamedSharding(mesh, P(None, "x", "y")))
     return _PROGRAMS[key]
-
-
-class _BoundScalarJit:
-    """Thin callable binding default trailing replicated scalar(s) onto a cached JIT executable.
-
-    ZERO extra JIT compilation: calling or lowering invokes the exact same cached executable in
-    ``_PROGRAMS`` (accessible via ``._jit``) with trailing ``jnp.float64`` / ``jnp.bool_`` operand(s).
-    """
-
-    def __init__(self, fn, mesh, defaults: tuple[tuple[object, object], ...], *, n_base_args: int):
-        self._jit = fn
-        self._mesh = mesh
-        self._defaults = defaults
-        self._n_base = int(n_base_args)
-
-    def _extra_vals(self, n_given: int):
-        rep = NamedSharding(self._mesh, P())
-        missing = self._defaults[max(0, int(n_given) - self._n_base):]
-        return tuple(
-            device_put_process_local_cached(np.asarray(val, dtype=dt), rep)
-            for dt, val in missing
-        )
-
-    def _extra_avals(self, n_given: int):
-        rep = NamedSharding(self._mesh, P())
-        missing = self._defaults[max(0, int(n_given) - self._n_base):]
-        return tuple(
-            jax.ShapeDtypeStruct((), jnp.dtype(dt), sharding=rep)
-            for dt, _ in missing
-        )
-
-    def __call__(self, *args):
-        return self._jit(*args, *self._extra_vals(len(args)))
-
-    def lower(self, *args, **kwargs):
-        return self._jit.lower(*args, *self._extra_avals(len(args)), **kwargs)
-
-    def _cache_size(self) -> int:
-        return self._jit._cache_size()
 
 
 def _dev_cache_key(dev) -> tuple[str, int]:
@@ -1906,14 +1776,6 @@ def _exact_values(exact: RefineProblem, u, n_log: int, mesh, *, band_slice: tupl
 
 
 # ── the pair Gram, subtiled O(1 x tile) ──────────────────────────────────────────────────────────────────────────────
-def _trace_g(x, kq, left, right):
-    """``Re tr G_q (n_q,)`` from ``X`` (replicated)."""
-    (l0, l1), (r0, r1) = left, right
-    dl = jnp.einsum("kmsu,kmtu->kstu", jnp.conj(x[:, l0:l1]), x[:, l0:l1])
-    dr = jnp.einsum("knsu,kntu->kstu", jnp.conj(x[:, r0:r1]), x[:, r0:r1])
-    return jnp.real(jnp.einsum("kstu,qkstu->q", dl, jnp.conj(dr[kq])))
-
-
 def _trace_g_sharded(x_loc, kq_q, left, right, axes, n_dev: int):
     """Exact scalar ``Re tr G_q`` from point-sharded ``x_loc (nk, nb, ns, n_loc)`` (1-scalar psum)."""
     (l0, l1), (r0, r1) = left, right
@@ -1930,51 +1792,6 @@ def _subtile_count(local_dim: int, ns: int) -> int:
     if ld <= target:
         return 1
     return -(-ld // target)
-
-
-def _gram_program(mesh, left, right, n_log: int, ridge_rel: float | None = None, stream: bool = False):
-    """``G + lam (n_q, N_pad, N_pad)`` at ``P(None, 'x', 'y')`` from replicated ``X`` (owners route / tests).
-
-    ``ridge_rel`` is traced as a ``jnp.float64`` scalar operand (never in the cache key).  Passing a float
-    binds it via :class:`_BoundScalarJit` onto the exact same cached executable for legacy callers.
-    """
-    key = ("gram", mesh, tuple(left), tuple(right), int(n_log), bool(stream))
-    if key not in _PROGRAMS:
-        (l0, l1), (r0, r1) = left, right
-
-        def local(x, kq, idx_x, idx_y, ridge_rel_d):
-            lam = (ridge_rel_d / float(n_log)) * _trace_g(x, kq, left, right)
-            vi, vj = idx_x < n_log, idx_y < n_log
-            xi = jnp.where(vi[None, None, None, :], x[..., jnp.minimum(idx_x, n_log - 1)], 0.0)
-            xj = jnp.where(vj[None, None, None, :], x[..., jnp.minimum(idx_y, n_log - 1)], 0.0)
-            eye = idx_x[:, None] == idx_y[None, :]
-            diag = lambda lam_q: jnp.where(eye, jnp.where(vi, lam_q, 1.0)[:, None], 0.0).astype(x.dtype)
-            if stream:
-                def one_k(g_acc, a):
-                    xi_l, xj_l, kp = a
-                    al_k = jnp.einsum("msi,mtj->sitj", jnp.conj(xi_l), xj_l)
-
-                    def one_q(kp_q):
-                        ar = jnp.einsum("nsi,ntj->sitj", jnp.conj(xi[kp_q, r0:r1]), xj[kp_q, r0:r1])
-                        return jnp.einsum("sitj,sitj->ij", al_k, jnp.conj(ar))
-                    return g_acc + lax.map(one_q, kp), None
-                g, _ = lax.scan(one_k, lax.map(diag, lam), (xi[:, l0:l1], xj[:, l0:l1], kq.T))
-                return g
-            ar = lax.map(lambda a: jnp.einsum("nsi,ntj->sitj", jnp.conj(a[0]), a[1]),
-                         (xi[:, r0:r1], xj[:, r0:r1]))
-
-            def one_k_kept(g_acc, a):
-                xi_l, xj_l, kp = a
-                al_k = jnp.einsum("msi,mtj->sitj", jnp.conj(xi_l), xj_l)
-                return g_acc + lax.map(lambda kp_q: jnp.einsum("sitj,sitj->ij", al_k, jnp.conj(ar[kp_q])), kp), None
-            g, _ = lax.scan(one_k_kept, lax.map(diag, lam), (xi[:, l0:l1], xj[:, l0:l1], kq.T))
-            return g
-        _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(), P(), P("x"), P("y"), P()),
-                                           out_specs=P(None, "x", "y"), check_vma=False))
-    fn = _PROGRAMS[key]
-    if ridge_rel is None:
-        return fn
-    return _BoundScalarJit(fn, mesh, ((np.float64, float(ridge_rel)),), n_base_args=4)
 
 
 def _gram_subtiled_program(mesh, left, right, n_log: int, n_pad: int, ns: int, ridge_rel: float | None = None,
@@ -2094,23 +1911,6 @@ def _gram_panel_cap_bytes(card: float, room: float | None = None) -> float:
     return max(float(_GRAM_PANEL_CAP_BYTES), cap)
 
 
-def _trim_q_mask(kq_h: np.ndarray, kpts_h: np.ndarray) -> np.ndarray:
-    """Boolean mask ``(n_q,)`` marking TRIM momenta ``2 q in Z^3`` (always includes ``q = Gamma``)."""
-    kq_arr = np.asarray(kq_h, dtype=np.int64)
-    kp = np.asarray(kpts_h, dtype=np.float64)
-    n_q, nk = kq_arr.shape
-    arange_k = np.arange(nk, dtype=np.int64)
-    out = np.zeros(n_q, dtype=bool)
-    for q in range(n_q):
-        row = kq_arr[q]
-        if not np.array_equal(row[row], arange_k):
-            continue
-        dq2 = 2.0 * (kp[row] - kp)
-        if np.all(np.abs(dq2 - np.rint(dq2)) < 1e-9):
-            out[q] = True
-    return out
-
-
 def _k_minus_map(kpts_h: np.ndarray) -> np.ndarray | None:
     """Involution ``k_minus[k]`` with ``kpts[k] + kpts[k_minus[k]] in Z^3``, or ``None`` if not TRS-closed."""
     kp = np.asarray(kpts_h, dtype=np.float64)
@@ -2224,39 +2024,6 @@ def _x_trs_projector_closed(x_loc, kpts_h: np.ndarray, left, right, mesh,
     return bool(np.isfinite(err_val) and err_val <= 1e-12)
 
 
-def _trs_gram_schedule(nk: int, k_indices: list[int], trs_parent_h, trs_is_conj_h):
-    """Build exact ``(k_indices, trs_parent, trs_is_conj, k_fwd, k_bwd, has_bwd)`` for TRS single-pass Gram."""
-    if trs_parent_h is not None and trs_is_conj_h is not None and len(k_indices) < int(nk):
-        nk_trs = len(k_indices)
-        tp = np.asarray(trs_parent_h, dtype=np.int32)
-        tc = np.asarray(trs_is_conj_h, dtype=bool)
-        k_fwd = np.full(nk_trs, -1, dtype=np.int32)
-        k_bwd = np.full(nk_trs, -1, dtype=np.int32)
-        has_bwd = np.zeros(nk_trs, dtype=bool)
-        ok = True
-        for k in range(int(nk)):
-            p = int(tp[k])
-            if p < 0 or p >= nk_trs:
-                ok = False
-                break
-            if not tc[k]:
-                if k_fwd[p] >= 0:
-                    ok = False
-                    break
-                k_fwd[p] = k
-            else:
-                if k_bwd[p] >= 0:
-                    ok = False
-                    break
-                k_bwd[p] = k
-                has_bwd[p] = True
-        if ok and bool(np.all(k_fwd >= 0)):
-            k_bwd = np.where(has_bwd, k_bwd, k_fwd)
-            return list(k_indices), tp, tc, k_fwd, k_bwd, has_bwd
-    ar = np.arange(int(nk), dtype=np.int32)
-    return list(range(int(nk))), ar, np.zeros(int(nk), dtype=bool), ar, ar, np.zeros(int(nk), dtype=bool)
-
-
 def _subtile_count_allq(local_dim: int, ns: int, nk_trs: int, n_q_grp: int) -> int:
     """Balanced subtile count ``n_sub`` keeping per-q subtile ``<= 128 MiB`` and all-q scratch ``<= 512 MiB``."""
     ld = max(1, int(local_dim))
@@ -2293,19 +2060,6 @@ def _gram_gather_panels_program(mesh, n_pad: int, nk_trs: int | None = None):
             local, mesh=mesh, in_specs=(P(None, None, None, axes), P()),
             out_specs=(P(None, None, None, "x"), P(None, None, None, "y")), check_vma=False))
     return _PROGRAMS[key]
-
-
-def _apply_trs_pair_mat(p_mat, is_c, ns: int):
-    """Pointwise TRS image ``P_{-k}`` from ``P_k``: ``conj(P)`` for ``ns=1``, ``eps conj(P) eps^T`` for ``ns=2``."""
-    pc = jnp.conj(p_mat)
-    if int(ns) == 1:
-        return jnp.where(is_c, pc, p_mat)
-    # p_mat: (2, si, 2, sj) -> eps @ conj(p_mat) @ eps^T
-    p_t = jnp.stack((
-        jnp.stack((pc[1, :, 1, :], -pc[1, :, 0, :]), axis=1),
-        jnp.stack((-pc[0, :, 1, :], pc[0, :, 0, :]), axis=1),
-    ), axis=0)
-    return jnp.where(is_c, p_t, p_mat)
 
 
 def _gram_subtile_allq_program(mesh, left, right, n_log: int, n_pad: int, ns: int,
@@ -2611,245 +2365,65 @@ def _assemble_gram_group_allq(x_loc, kq_grp_h: np.ndarray, lam_grp_h: np.ndarray
             _safe_delete_arr(_buf)
 
 
-# ── zero-N*pairs factored contractions & exact analytic Wirtinger gradient ───────────────────────────────────────────
-def _contraction_tile_bytes(card: float | None = None) -> int:
-    """Dynamic GEMM tile byte cap: ``min(1 GiB, max(256 MiB, int(0.05 * card)))``."""
-    if card is None or float(card) <= 0.0:
-        return int(_CONTRACTION_TILE_BYTES)
-    return min(1 << 30, max(int(_CONTRACTION_TILE_BYTES), int(0.05 * float(card))))
-
-
-def _m_tile_size(nl: int, n_p: int, ns: int, n_loc: int, *, card_bytes: float | None = None) -> int:
-    """Left-band tile ``lb`` so ``(lb * n_p, ns * n_loc)`` complex128 scratch stays within contraction tile cap."""
-    per_m = max(1, int(n_p) * int(ns) * int(n_loc) * 16)
-    return max(1, min(int(nl), int(_contraction_tile_bytes(card_bytes) // per_m)))
-
-
-def _forms(xl, xr, v, *, card_bytes: float | None = None):
-    """``T^v (P, n_k, L, R)`` for ``v (N_loc, P)`` using k-streamed factored GEMMs (ZERO ``N x pairs`` array!)."""
-    nk, nl, ns, n_loc = xl.shape
-    nr = xr.shape[1]
-    n_p = v.shape[1]
-    v_c = jnp.conj(v)                                                        # (N_loc, P)
-    lb = _m_tile_size(nl, n_p, ns, n_loc, card_bytes=card_bytes)
-    nt = -(-nl // lb)
-
-    def one_k(_, args):
-        xl_k, xr_k = args                                                    # (L, ns, N_loc), (R, ns, N_loc)
-        xr2 = xr_k.reshape(nr, ns * n_loc)
-        if nt == 1:
-            y = (jnp.conj(xl_k)[:, None, :, :] * v_c.T[None, :, None, :]).reshape(nl * n_p, ns * n_loc)
-            t_k = jnp.transpose((y @ xr2.T).reshape(nl, n_p, nr), (1, 0, 2))
-            return None, t_k
-        xl_pad = jnp.pad(xl_k, ((0, nt * lb - nl), (0, 0), (0, 0))) if nt * lb > nl else xl_k
-
-        def one_tile(_, xl_t):
-            y = (jnp.conj(xl_t)[:, None, :, :] * v_c.T[None, :, None, :]).reshape(lb * n_p, ns * n_loc)
-            return None, jnp.transpose((y @ xr2.T).reshape(lb, n_p, nr), (1, 0, 2))
-
-        _, tiles = lax.scan(one_tile, None, xl_pad.reshape(nt, lb, ns, n_loc))  # (nt, P, lb, R)
-        return None, jnp.transpose(tiles, (1, 0, 2, 3)).reshape(n_p, nt * lb, nr)[:, :nl, :]
-
-    _, t_all = lax.scan(one_k, None, (xl, xr))                               # (nk, P, L, R)
-    return jnp.transpose(t_all, (1, 0, 2, 3))
-
-
-def _rhs(xl, xr, coef, *, card_bytes: float | None = None):
-    """``sum_kmn C_mu;kmn coef[p, k, m, n]``: ``(N_loc, P)`` via k-streamed factored GEMMs (ZERO ``N x pairs``!)."""
-    nk, nl, ns, n_loc = xl.shape
-    nr = xr.shape[1]
-    n_p = coef.shape[0]
-    lb = _m_tile_size(nl, n_p, ns, n_loc, card_bytes=card_bytes)
-    nt = -(-nl // lb)
-    coef_k = jnp.transpose(coef, (1, 0, 2, 3))                               # (nk, P, L, R)
-
-    def one_k(acc, args):
-        xl_k, xr_k, c_k = args                                               # (L, ns, N_loc), (R, ns, N_loc), (P, L, R)
-        xr2 = xr_k.reshape(nr, ns * n_loc)
-        if nt == 1:
-            z = (c_k.reshape(n_p * nl, nr) @ xr2).reshape(n_p, nl, ns, n_loc)
-            part = jnp.einsum("msu,pmsu->up", jnp.conj(xl_k), z)
-            return acc + part, None
-        pad = nt * lb - nl
-        xl_pad = jnp.pad(xl_k, ((0, pad), (0, 0), (0, 0))) if pad else xl_k
-        c_pad = jnp.pad(c_k, ((0, 0), (0, pad), (0, 0))) if pad else c_k
-
-        def one_tile(b_in, targs):
-            xl_t, c_t = targs                                                # (lb, ns, N_loc), (P, lb, R)
-            z = (c_t.reshape(n_p * lb, nr) @ xr2).reshape(n_p, lb, ns, n_loc)
-            return b_in + jnp.einsum("msu,pmsu->up", jnp.conj(xl_t), z), None
-
-        b_new, _ = lax.scan(
-            one_tile, acc,
-            (xl_pad.reshape(nt, lb, ns, n_loc), jnp.transpose(c_pad.reshape(n_p, nt, lb, nr), (1, 0, 2, 3))),
-        )
-        return b_new, None
-
-    b_out, _ = lax.scan(one_k, jnp.zeros((n_loc, n_p), dtype=xl.dtype), (xl, xr, coef_k))
-    return b_out
-
-
-def _analytic_grad_one_q(x_loc, kq_row, c_q, ta, tz, a_loc, z_loc, wv, wx, aa_sum, za_re, *,
-                         left, right, occ_j, n_log: int, ridge_rel: float, card_bytes: float | None = None):
-    """Exact closed-form Wirtinger cotangent ``dS_q / dX`` (zero ``jax.grad`` AD tape, zero ``N x pairs``!).
-
-    Satisfies ``delta S_q = Re sum gX * delta X`` to machine precision for both ``n_s = 1`` and ``n_s = 2``.
-    Works identically on replicated ``x_loc`` (owners route) and point-sharded ``x_loc`` (mesh route).
-    """
-    (l0, l1), (r0, r1) = left, right
-    nk, nb, ns, n_loc = x_loc.shape
-    nl, nr = l1 - l0, r1 - r0
-    n_p = a_loc.shape[1]
-
-    r_v = c_q - jnp.conj(ta)                                                 # (P, nk, L, R)
-    ea = -wv * r_v - wx * (r_v * occ_j - jnp.conj(tz))                       # (P, nk, L, R)
-    ez = -wx * r_v                                                           # (P, nk, L, R)
-    alpha = (ridge_rel / float(n_log)) * (wv * aa_sum + 2.0 * wx * za_re)
-
-    # Local spin-density matrices for the ridge term (small: (nk, ns, ns, n_loc))
-    dl_all = jnp.einsum("kmsu,kmtu->kstu", jnp.conj(x_loc[:, l0:l1]), x_loc[:, l0:l1])
-    dr_all = jnp.einsum("knsu,kntu->kstu", jnp.conj(x_loc[:, r0:r1]), x_loc[:, r0:r1])
-
-    lb = _m_tile_size(nl, n_p, ns, n_loc, card_bytes=card_bytes)
-    nt_l = -(-nl // lb)
-    rb = _m_tile_size(nr, n_p, ns, n_loc, card_bytes=card_bytes)
-    nt_r = -(-nr // rb)
-
-    ea_k = jnp.transpose(ea, (1, 0, 2, 3))                                   # (nk, P, L, R)
-    ez_k = jnp.transpose(ez, (1, 0, 2, 3))
-    a_t, z_t = a_loc.T, z_loc.T                                              # (P, n_loc)
-    ac_t, zc_t = jnp.conj(a_t), jnp.conj(z_t)
-
-    def one_k(gx_acc, args):
-        k_i, kp_i, ea_i, ez_i = args
-        xl_k = x_loc[k_i, l0:l1]                                             # (L, ns, n_loc)
-        xr_k = x_loc[kp_i, r0:r1]                                            # (R, ns, n_loc)
-        xr2 = xr_k.reshape(nr, ns * n_loc)
-        xlc2 = jnp.conj(xl_k).reshape(nl, ns * n_loc)
-
-        # 1. g_xl_k: 2 * sum_p (a_p * conj(ea_i[p] @ xr_k) + z_p * conj(ez_i[p] @ xr_k))
-        if nt_l == 1:
-            qa = (ea_i.reshape(n_p * nl, nr) @ xr2).reshape(n_p, nl, ns, n_loc)
-            qz = (ez_i.reshape(n_p * nl, nr) @ xr2).reshape(n_p, nl, ns, n_loc)
-            g_xl = 2.0 * jnp.sum(
-                a_t[:, None, None, :] * jnp.conj(qa) + z_t[:, None, None, :] * jnp.conj(qz), axis=0)
-        else:
-            pad_l = nt_l * lb - nl
-            ea_p = jnp.pad(ea_i, ((0, 0), (0, pad_l), (0, 0))) if pad_l else ea_i
-            ez_p = jnp.pad(ez_i, ((0, 0), (0, pad_l), (0, 0))) if pad_l else ez_i
-
-            def _ltile(_, targs):
-                e_a, e_z = targs
-                qa = (e_a.reshape(n_p * lb, nr) @ xr2).reshape(n_p, lb, ns, n_loc)
-                qz = (e_z.reshape(n_p * lb, nr) @ xr2).reshape(n_p, lb, ns, n_loc)
-                return None, 2.0 * jnp.sum(
-                    a_t[:, None, None, :] * jnp.conj(qa) + z_t[:, None, None, :] * jnp.conj(qz), axis=0)
-
-            _, parts_l = lax.scan(
-                _ltile, None,
-                (jnp.transpose(ea_p.reshape(n_p, nt_l, lb, nr), (1, 0, 2, 3)),
-                 jnp.transpose(ez_p.reshape(n_p, nt_l, lb, nr), (1, 0, 2, 3))),
-            )
-            g_xl = parts_l.reshape(nt_l * lb, ns, n_loc)[:nl]
-
-        # 2. g_xr_k: 2 * sum_p (conj(a_p) * (ea_i[p]^T @ conj(xl_k)) + conj(z_p) * (ez_i[p]^T @ conj(xl_k)))
-        ea_t = jnp.transpose(ea_i, (0, 2, 1))                                # (P, R, L)
-        ez_t = jnp.transpose(ez_i, (0, 2, 1))
-        if nt_r == 1:
-            pa = (ea_t.reshape(n_p * nr, nl) @ xlc2).reshape(n_p, nr, ns, n_loc)
-            pz = (ez_t.reshape(n_p * nr, nl) @ xlc2).reshape(n_p, nr, ns, n_loc)
-            g_xr = 2.0 * jnp.sum(ac_t[:, None, None, :] * pa + zc_t[:, None, None, :] * pz, axis=0)
-        else:
-            pad_r = nt_r * rb - nr
-            eat_p = jnp.pad(ea_t, ((0, 0), (0, pad_r), (0, 0))) if pad_r else ea_t
-            ezt_p = jnp.pad(ez_t, ((0, 0), (0, pad_r), (0, 0))) if pad_r else ez_t
-
-            def _rtile(_, targs):
-                e_a, e_z = targs
-                pa = (e_a.reshape(n_p * rb, nl) @ xlc2).reshape(n_p, rb, ns, n_loc)
-                pz = (e_z.reshape(n_p * rb, nl) @ xlc2).reshape(n_p, rb, ns, n_loc)
-                return None, 2.0 * jnp.sum(ac_t[:, None, None, :] * pa + zc_t[:, None, None, :] * pz, axis=0)
-
-            _, parts_r = lax.scan(
-                _rtile, None,
-                (jnp.transpose(eat_p.reshape(n_p, nt_r, rb, nl), (1, 0, 2, 3)),
-                 jnp.transpose(ezt_p.reshape(n_p, nt_r, rb, nl), (1, 0, 2, 3))),
-            )
-            g_xr = parts_r.reshape(nt_r * rb, ns, n_loc)[:nr]
-
-        # 3. Ridge trace derivative (exact for scalar and spinor n_s=2)
-        g_xl = g_xl + (2.0 * alpha) * jnp.einsum("msu,stu->mtu", jnp.conj(xl_k), jnp.conj(dr_all[kp_i]))
-        g_xr = g_xr + (2.0 * alpha) * jnp.einsum("nsu,stu->ntu", jnp.conj(xr_k), jnp.conj(dl_all[k_i]))
-
-        gx_acc = gx_acc.at[k_i, l0:l1].add(g_xl)
-        gx_acc = gx_acc.at[kp_i, r0:r1].add(g_xr)
-        return gx_acc, None
-
-    gx_out, _ = lax.scan(
-        one_k, jnp.zeros_like(x_loc),
-        (jnp.arange(nk, dtype=jnp.int32), kq_row, ea_k, ez_k),
-    )
-    return gx_out
-
-
-def _occupied_mask(right, n_occ: int) -> np.ndarray:
-    r0, r1 = right
-    return (np.arange(r1 - r0) < max(0, min(int(n_occ), r1) - r0)).astype(np.float64)
-
-
-# ── the q owners route (small/medium N where 4*N^2 fits half a card) ─────────────────────────────────────────────────
-def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float | None = None, grad: bool = True):
+# ── the q owners route (small/medium N where 4*N^2 fits half a card; L2 contractions in face_split.py) ──────────────
+def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float | None = None, grad: bool = True,
+               *, real_trim: bool = False):
     """The owners' route: one Cholesky and two solves per q, zero ``N x pairs``, variational residuals, analytic grad.
 
     ``ridge_rel`` is traced as a ``jnp.float64`` scalar operand (never in the cache key).
+    When ``real_trim=True``, accepts an additional ``trim_b`` mask (from :func:`_trim_q_mask`) and runs
+    exact real ``dpotrf`` + real triangular solves on certified real-symmetric TRIM ``q``-points
+    (4x fewer FLOPs for 3D multi-TRIM grids such as 4x4x4 Si with 8 TRIM ``q``-points).
     """
-    key = ("q", mesh, tuple(left), tuple(right), int(n_occ), int(n_log), bool(grad))
+    key = ("q", mesh, tuple(left), tuple(right), int(n_occ), int(n_log), bool(grad), bool(real_trim))
     if key not in _PROGRAMS:
         axes = tuple(mesh.axis_names)
         n_dev = int(mesh.devices.size)
-        (l0, l1), (r0, r1) = left, right
         occ = _occupied_mask(right, n_occ)
+        real_tol = float(_face_split._REAL_TOL)
 
-        def local(x, g_b, kq_b, c_b, wv_b, wx_b, real_b, ridge_rel_d):
-            xl = x[:, l0:l1]
+        def _body(x, g_b, kq_b, c_b, wv_b, wx_b, real_b, trim_b, ridge_rel_d):
             occ_j = jnp.asarray(occ)
             n_pad = g_b.shape[-1]
             eye = jnp.eye(n_pad, dtype=g_b.dtype)
             tr_all = _trace_g(x, kq_b, left, right)
 
             def solve_q(args):
-                g, kq_row, c_q, real, tr_q = args
-                xr = x[kq_row][:, r0:r1]
-                b = _rhs(xl, xr, c_q)
-                chol = jnp.linalg.cholesky(g + (1.0 - real) * eye)
-
-                def cs(r):
-                    r_pad = jnp.pad(r, ((0, n_pad - n_log), (0, 0)))
-                    y = jax.scipy.linalg.solve_triangular(chol, r_pad, lower=True)
-                    return jax.scipy.linalg.solve_triangular(chol, y, lower=True, trans="C")[:n_log]
-
-                a = cs(b)
-                ta = _forms(xl, xr, a)
-                lam_q = (ridge_rel_d / float(n_log)) * tr_q
-                r_v = c_q - jnp.conj(ta)
-                aa_sum = jnp.sum(jnp.abs(a) ** 2)
-                res_v = jnp.sum(jnp.abs(r_v) ** 2) + lam_q * aa_sum
-                res_x = jnp.sum(jnp.abs(r_v) ** 2 * occ_j)
-                if not grad:
-                    return a, res_v, res_x
-                r2 = _rhs(xl, xr, r_v * occ_j)
-                z = cs(r2)
-                tz = _forms(xl, xr, z)
-                za_re = jnp.real(jnp.sum(jnp.conj(z) * a))
-                return a, z, ta, tz, res_v, res_x, aa_sum, za_re
+                g, kq_row, c_q, real, tr_q, wv, wx, is_trim = args
+                g_use = g + (1.0 - real) * eye
+                q_data = (kq_row, c_q, tr_q, wv, wx)
+                if real_trim:
+                    g_phys = g_use[:n_log, :n_log]
+                    im_max = jnp.max(jnp.abs(g_phys.imag))
+                    re_max = jnp.max(jnp.abs(g_phys.real))
+                    use_real = (
+                        (is_trim > 0.5)
+                        & jnp.isfinite(im_max)
+                        & jnp.isfinite(re_max)
+                        & (im_max < real_tol * re_max)
+                    )
+                    return lax.cond(
+                        use_real,
+                        lambda gm: _solve_owner_q(
+                            gm.real, x, q_data, occ_j, left=left, right=right, n_log=n_log,
+                            ridge_rel_d=ridge_rel_d, grad=grad),
+                        lambda gm: _solve_owner_q(
+                            gm, x, q_data, occ_j, left=left, right=right, n_log=n_log,
+                            ridge_rel_d=ridge_rel_d, grad=grad),
+                        g_use,
+                    )
+                return _solve_owner_q(
+                    g_use, x, q_data, occ_j, left=left, right=right, n_log=n_log,
+                    ridge_rel_d=ridge_rel_d, grad=grad)
 
             if not grad:
-                a_b, res_v, res_x = lax.map(solve_q, (g_b, kq_b, c_b, real_b, tr_all))
+                a_b, res_v, res_x = lax.map(solve_q, (g_b, kq_b, c_b, real_b, tr_all, wv_b, wx_b, trim_b))
                 # wv_b = 0.5 * w / norm_v => 2 * wv_b * res_v = w * res_v / norm_v = J_v contribution
                 j_parts = jnp.stack([2.0 * jnp.sum(wv_b * res_v), 2.0 * jnp.sum(wx_b * res_x)])
                 return _agreed_sum_small(j_parts, axes, n_dev), a_b
 
-            a_b, z_b, ta_b, tz_b, res_v, res_x, aa_b, za_b = lax.map(solve_q, (g_b, kq_b, c_b, real_b, tr_all))
+            a_b, z_b, ta_b, tz_b, res_v, res_x, aa_b, za_b = lax.map(
+                solve_q, (g_b, kq_b, c_b, real_b, tr_all, wv_b, wx_b, trim_b))
 
             def grad_step(gx_acc, args):
                 kq_row, c_q, ta, tz, a, z, wv, wx, aa_s, za_r = args
@@ -2865,15 +2439,26 @@ def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float | Non
             return j_parts, gx
 
         by_q = P(axes)
+        if real_trim:
+            def local(x, g_b, kq_b, c_b, wv_b, wx_b, real_b, trim_b, ridge_rel_d):
+                return _body(x, g_b, kq_b, c_b, wv_b, wx_b, real_b, trim_b, ridge_rel_d)
+
+            in_specs = (P(), P(axes, None, None), P(axes, None), P(axes, None, None, None, None),
+                        by_q, by_q, by_q, by_q, P())
+        else:
+            def local(x, g_b, kq_b, c_b, wv_b, wx_b, real_b, ridge_rel_d):
+                return _body(x, g_b, kq_b, c_b, wv_b, wx_b, real_b, jnp.zeros_like(real_b), ridge_rel_d)
+
+            in_specs = (P(), P(axes, None, None), P(axes, None), P(axes, None, None, None, None),
+                        by_q, by_q, by_q, P())
+
         _PROGRAMS[key] = jax.jit(shard_map(
-            local, mesh=mesh,
-            in_specs=(P(), P(axes, None, None), P(axes, None), P(axes, None, None, None, None),
-                      by_q, by_q, by_q, P()),
+            local, mesh=mesh, in_specs=in_specs,
             out_specs=(P(), P()) if grad else (P(), P(axes, None, None)), check_vma=False))
     fn = _PROGRAMS[key]
     if ridge_rel is None:
         return fn
-    return _BoundScalarJit(fn, mesh, ((np.float64, float(ridge_rel)),), n_base_args=7)
+    return _BoundScalarJit(fn, mesh, ((np.float64, float(ridge_rel)),), n_base_args=8 if real_trim else 7)
 
 
 # ── point-sharded 1-q mesh programs (ALL P GPUs 100% active at width=1!) ─────────────────────────────────────────────
@@ -3750,15 +3335,130 @@ def _caps_1q_sharded_program(mesh):
 
 
 # ── tables of one problem on one mesh ────────────────────────────────────────────────────────────────────────────────
+def _coupling_strip_program(sharding, tile: tuple[int, ...], mesh):
+    """Fixed-shape local shard slice for strip-chunked D2H staging of large coupling arrays."""
+    key = ("coupling_strip", mesh, sharding, tuple(int(v) for v in tile))
+    if key not in _PROGRAMS:
+        t_sz = tuple(int(v) for v in tile)
+
+        def take(x, start):
+            return lax.dynamic_slice(x, start, t_sz)
+
+        if isinstance(sharding, NamedSharding) and not sharding.is_fully_replicated:
+            spec = sharding.spec
+            take = shard_map(take, mesh=sharding.mesh, in_specs=(spec, P()), out_specs=spec, check_vma=False)
+        _PROGRAMS[key] = jax.jit(take)
+    return _PROGRAMS[key]
+
+
 def _on_this_process(a, mesh) -> np.ndarray:
-    """A host copy of ``a`` on every process (gathering in ``<= 256 MiB`` q-slices when huge)."""
+    """Copy ``a`` to each host, gathering at most one ``<= _HOST_STAGE_BYTES`` strip at a time.
+
+    Uses cached :func:`_everywhere` (never uncached per-strip ``gather_to_host`` / ``process_allgather``),
+    deletes temporary replicated GPU strips immediately after host copy, and agrees host allocation/staging
+    errors across processes via :func:`agree_io_error`.
+    """
     if not isinstance(a, jax.Array):
         return np.asarray(a)
-    if getattr(a, "is_fully_addressable", True):
-        return np.asarray(a)
-    if not getattr(a.sharding, "is_fully_replicated", False):
-        a = _everywhere(mesh)(a)
-    return np.asarray(a.addressable_data(0))
+    if a.nbytes <= _HOST_STAGE_BYTES:
+        if getattr(a.sharding, "is_fully_replicated", False):
+            return np.asarray(a.addressable_data(0))
+        if getattr(a, "is_fully_addressable", True):
+            return np.asarray(a)
+        rep_a = _everywhere(mesh)(a)
+        try:
+            return np.asarray(rep_a.addressable_data(0))
+        finally:
+            if rep_a is not a:
+                _safe_delete_arr(rep_a)
+
+    sh = a.sharding
+    local = sh.shard_shape(a.shape)
+    parts = tuple(n // m for n, m in zip(a.shape, local))
+    room = _HOST_STAGE_BYTES // (math.prod(parts) * a.dtype.itemsize)
+    if room < 1:
+        raise ValueError(
+            f"GATE refine_coupling_strip: got {_HOST_STAGE_BYTES} bytes, want at least "
+            f"{math.prod(parts) * a.dtype.itemsize} to transfer one value per shard. "
+            "Use fewer ranks or increase the strip budget."
+        )
+    tile = list(local)
+    for axis in reversed(range(a.ndim)):
+        tile[axis] = min(local[axis], room)
+        room //= tile[axis]
+    take = _coupling_strip_program(sh, tuple(tile), mesh)
+    rep = NamedSharding(sh.mesh, P()) if isinstance(sh, NamedSharding) else sh
+
+    def layout(sizes):
+        return tuple(x for pair in zip(parts, sizes) for x in pair)
+
+    error = None
+    out = None
+    try:
+        out = np.empty(layout(local), dtype=a.dtype)
+    except MemoryError as exc:
+        error = exc
+    agree_io_error(error, path="FACE couplings", stage="allocate host table")
+    counts = tuple(-(-n // t) for n, t in zip(local, tile))
+    for index in np.ndindex(counts):
+        # Overlap only the final strip so every dispatch reuses one compiled shape.
+        start = tuple(min(i * t, n - t) for i, t, n in zip(index, tile, local))
+        dst = tuple(s for b, t in zip(start, tile) for s in (slice(None), slice(b, b + t)))
+        block = take(a, device_put_process_local_cached(np.asarray(start, dtype=np.int64), rep))
+        rep_block = None
+        try:
+            if getattr(block.sharding, "is_fully_replicated", False):
+                src_h = np.asarray(block.addressable_data(0)).reshape(layout(tile))
+            elif getattr(block, "is_fully_addressable", True):
+                src_h = np.asarray(block).reshape(layout(tile))
+            else:
+                rep_block = _everywhere(mesh)(block)
+                src_h = np.asarray(rep_block.addressable_data(0)).reshape(layout(tile))
+            dst_view = out[dst]
+            if dst_view.squeeze().ndim == 0:
+                dst_view[...] = src_h
+            else:
+                _parallel_copy_2d(dst_view.squeeze(), src_h.squeeze())
+            del src_h
+        except Exception as exc:
+            error = exc
+        finally:
+            if rep_block is not None and rep_block is not block and rep_block is not a:
+                _safe_delete_arr(rep_block)
+            if block is not a:
+                _safe_delete_arr(block)
+        agree_io_error(error, path="FACE couplings", stage="stage host strip")
+    return out.reshape(a.shape)
+
+
+def _owner_probe_batch(c, mesh, nq: int, nr: int):
+    """Place ``(q, probe, k, left, right)`` couplings on q owners, zeroing padded q with zero leaked buffers."""
+    from distrib_la import batch_layout
+
+    if not isinstance(c, jax.Array):
+        host = np.ascontiguousarray(c[:nq, ..., :nr], dtype=np.complex128)
+        tmp = _put_q_array_chunked(host, NamedSharding(mesh, P()))
+        out = batch_layout(tmp, mesh)
+        if out is not tmp:
+            _safe_delete_arr(tmp)
+        return out
+    pad = (-int(nq)) % int(mesh.devices.size)
+    by_q = NamedSharding(mesh, P(tuple(mesh.axis_names)))
+    if c.shape[0] == int(nq) and c.shape[-1] == int(nr) and c.dtype == jnp.complex128:
+        if not pad and c.sharding.is_equivalent_to(by_q, c.ndim):
+            return c
+        if c.sharding.is_fully_replicated:
+            return batch_layout(c, mesh)
+    key = ("owner_probe_batch", mesh, int(nq), int(nr))
+    if key not in _PROGRAMS:
+        nq_i, nr_i = int(nq), int(nr)
+
+        def place(x):
+            live = x[:nq_i, ..., :nr_i].astype(jnp.complex128)
+            return jnp.pad(live, ((0, pad),) + ((0, 0),) * 4)
+
+        _PROGRAMS[key] = jax.jit(place, out_shardings=by_q)
+    return _PROGRAMS[key](c)
 
 
 def _q_band_tile_on_device(couplings, q: int, m0: int, m1: int, no: int, mesh) -> jax.Array:
@@ -3881,20 +3581,31 @@ def _q_tables(problem: RefineProblem, mesh, n_log: int, *, for_mesh: bool = Fals
 
     wv = 0.5 * w / norm_v
     wx = 0.5 * w / norm_x if no > 0 else np.zeros_like(w)
+    trim_h = _trim_q_mask(kq, np.asarray(problem.kpts, dtype=np.float64))
     n_pad = _padded_extent(n_log, mesh, for_mesh=for_mesh)
     idx = np.arange(n_pad, dtype=np.int32)
     out = dict(
         kq=put(kq), n_pad=n_pad, no=no, norm_v=norm_v, norm_x=norm_x, n_q=n_q,
-        kq_h=kq, wv_h=wv, wx_h=wx, w_h=w,
+        kq_h=kq, wv_h=wv, wx_h=wx, w_h=w, trim_h=trim_h,
         idx_x=device_put_process_local(idx, NamedSharding(mesh, P("x"))),
         idx_y=device_put_process_local(idx, NamedSharding(mesh, P("y"))),
     )
     if not for_mesh:
-        c_full = c_host if c_host is not None else np.stack([_q_slice_host(c_raw, q, mesh) for q in range(n_q)])
+        def put_b(a):
+            tmp = put(a)
+            b = batch_layout(tmp, mesh)
+            if b is not tmp:
+                _safe_delete_arr(tmp)
+            return b
+
+        c_src = c_raw if isinstance(c_raw, jax.Array) else c_host
         out.update(
-            kq_b=batch_layout(put(kq), mesh), c_b=batch_layout(put(c_full), mesh),
-            wv_b=batch_layout(put(wv), mesh), wx_b=batch_layout(put(wx), mesh),
-            real_b=batch_layout(put(np.ones(n_q)), mesh),
+            kq_b=put_b(kq),
+            c_b=_owner_probe_batch(c_src, mesh, n_q, r1 - r0),
+            wv_b=put_b(wv),
+            wx_b=put_b(wx),
+            real_b=put_b(np.ones(n_q, dtype=np.float64)),
+            trim_b=put_b(trim_h.astype(np.float64)),
         )
     slots[key] = (problem.couplings, int(n_log), out)
     return out
@@ -4260,37 +3971,52 @@ def _band_caps(exact: RefineProblem, a_b, u, n_log: int, mesh, *, sharded_a: lis
     from distrib_la import batch_layout
     rep = NamedSharding(mesh, P())
     put = lambda a: _put_q_array_chunked(np.ascontiguousarray(a), rep)
+
+    def put_b(a):
+        tmp = put(a)
+        b = batch_layout(tmp, mesh)
+        if b is not tmp:
+            _safe_delete_arr(tmp)
+        return b
+
     n_q_ex = len(np.asarray(exact.q_weight))
-    c = np.asarray(_on_this_process(exact.couplings, mesh), dtype=np.complex128)[:n_q_ex, ..., :no]
-    kq_b = batch_layout(put(np.asarray(exact.kq, dtype=np.int32)), mesh)
-    c_b = batch_layout(put(c), mesh)
-    w_b = batch_layout(put(np.asarray(exact.q_weight, dtype=np.float64)), mesh)
-    dedup_plan = _exact_dedup_plan(exact, l0, l1, o0, o1)
-    if dedup_plan is not None and dedup_plan["n_unique"] < nl + no:
-        exact_u = _unique_exact_problem(exact, dedup_plan)
-        x_u = _exact_values(
-            exact_u, u, n_log, mesh, band_slice=(0, dedup_plan["n_unique"]),
-            orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=card,
-        )
-        jm, om = dedup_plan["judged_in_unique"], dedup_plan["occ_in_unique"]
-        j_contig = len(jm) > 0 and np.array_equal(jm, np.arange(int(jm[0]), int(jm[0]) + len(jm), dtype=np.int32))
-        o_contig = len(om) > 0 and np.array_equal(om, np.arange(int(om[0]), int(om[0]) + len(om), dtype=np.int32))
-        if j_contig and o_contig:
-            x_e = x_u
-            caps = _caps_program(
-                mesh, (int(jm[0]), int(jm[-1]) + 1), (int(om[0]), int(om[-1]) + 1)
-            )(x_e, a_b, kq_b, c_b, w_b)
+    kq_b = c_b = w_b = x_e = caps = None
+    try:
+        kq_b = put_b(np.asarray(exact.kq, dtype=np.int32))
+        c_b = _owner_probe_batch(exact.couplings, mesh, n_q_ex, no)
+        w_b = put_b(np.asarray(exact.q_weight, dtype=np.float64))
+        dedup_plan = _exact_dedup_plan(exact, l0, l1, o0, o1)
+        if dedup_plan is not None and dedup_plan["n_unique"] < nl + no:
+            exact_u = _unique_exact_problem(exact, dedup_plan)
+            x_u = _exact_values(
+                exact_u, u, n_log, mesh, band_slice=(0, dedup_plan["n_unique"]),
+                orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=card,
+            )
+            jm, om = dedup_plan["judged_in_unique"], dedup_plan["occ_in_unique"]
+            j_contig = len(jm) > 0 and np.array_equal(jm, np.arange(int(jm[0]), int(jm[0]) + len(jm), dtype=np.int32))
+            o_contig = len(om) > 0 and np.array_equal(om, np.arange(int(om[0]), int(om[0]) + len(om), dtype=np.int32))
+            if j_contig and o_contig:
+                x_e = x_u
+                caps = _caps_program(
+                    mesh, (int(jm[0]), int(jm[-1]) + 1), (int(om[0]), int(om[-1]) + 1)
+                )(x_e, a_b, kq_b, c_b, w_b)
+            else:
+                try:
+                    x_e = _take_band_axis(x_u, np.concatenate([jm, om]), mesh, point_sharded=False)
+                finally:
+                    _safe_delete_arr(x_u)
+                caps = _caps_program(mesh, (0, nl), (nl, nl + no))(x_e, a_b, kq_b, c_b, w_b)
         else:
-            x_e = _take_band_axis(x_u, np.concatenate([jm, om]), mesh, point_sharded=False)
-            _safe_delete_arr(x_u)
-            caps = _caps_program(mesh, (0, nl), (nl, nl + no))(x_e, a_b, kq_b, c_b, w_b)
-    else:
-        x_e = _exact_values(exact, u, n_log, mesh, orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=card)
-        caps = _caps_program(mesh, (l0, l1), (o0, o1))(x_e, a_b, kq_b, c_b, w_b)
-    out = np.asarray(caps.addressable_data(0), dtype=np.float64)
-    _safe_delete_arr(x_e)
-    del x_e, kq_b, c_b, w_b, caps
-    return out
+            x_e = _exact_values(exact, u, n_log, mesh, orbitals=orbitals, chunk_bytes=int(chunk_bytes), card=card)
+            caps = _caps_program(mesh, (l0, l1), (o0, o1))(x_e, a_b, kq_b, c_b, w_b)
+        return np.asarray(caps.addressable_data(0), dtype=np.float64)
+    finally:
+        _safe_delete_arr(x_e)
+        _safe_delete_arr(caps)
+        _safe_delete_arr(kq_b)
+        _safe_delete_arr(w_b)
+        if c_b is not exact.couplings:
+            _safe_delete_arr(c_b)
 
 
 # ── route verdict & workspace accounting ─────────────────────────────────────────────────────────────────────────────
@@ -4300,22 +4026,6 @@ def device_matrix_fits(n_pad: int, card: float, fraction: float = 0.5, copies: i
     if int(n_q) > 1:
         return _owners_matrix_bytes(n_pad, n_q, ranks, copies=copies) <= fraction * float(card)
     return copies * 16 * int(n_pad) ** 2 <= fraction * float(card)
-
-
-def _owners_matrix_bytes(n_pad: int, n_q: int, ranks: int, *, copies: int = 4) -> float:
-    """Per-device peak HBM bytes for the ``'owners'`` route across ``n_q`` pair Grams of extent ``n_pad``.
-
-    Accounts for all ``n_q`` distributed face tiles (``n_q * tile``), ``ceil(n_q / P)`` owned full matrices
-    in ``g_b``, and Cholesky factor + triangular-solve working copies (at least ``copies * N_pad^2 * 16``).
-    """
-    p = max(1, int(ranks))
-    nq = max(1, int(n_q))
-    mat = 16.0 * float(int(n_pad) ** 2)
-    tile = mat / float(p)
-    nq_loc = int(-(-nq // p))
-    gather_peak = (float(nq) * tile if p > 1 else 0.0) + float(nq_loc) * mat
-    solve_peak = float(nq_loc + 2) * mat
-    return max(float(copies) * mat, gather_peak, solve_peak)
 
 
 def mesh_group_width(n_pad: int, n_q: int, ranks: int, card: float, *, cholesky: bool = False) -> int:
@@ -4465,14 +4175,6 @@ def route_text(n_points: int, n_q: int, mesh, route: str = "auto", card: float |
     return head + (f"by the whole mesh, two LU solves per q (distrib_la solve_lu: {name}){asked}"
                    + ("" if route != "auto" else ": a pair Gram with its working copies does not fit a q owner")
                    + f"; {int(n_q)} q in {groups} group{'s' if groups != 1 else ''} of at most {width}")
-
-
-def _allocator_room():
-    """The allocator's present room per device, agreed over the processes, or ``None`` when no budget is on record."""
-    from lxkit import memory
-    if "budget" not in memory.run():
-        return None
-    return int(memory.room())
 
 
 def _mesh_setup(mesh, n_pad: int, n_q: int, card: float, held: float) -> dict:
@@ -5500,7 +5202,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
     rep = NamedSharding(mesh, P())
     u = device_put_process_local(rows.astype(np.float64) / np.asarray(lattice, dtype=np.float64)[None, :], rep)
     nufft_weights = None
-    x = x_stored = None
+    x = x_stored = dx = None
     succeeded = False
     try:
         if orbitals != "direct" and "u_grid_spill" in src:
@@ -5508,9 +5210,15 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
             gshape = src.get("u_grid_shape") or tuple(int(v) for v in src["u_grid_cur"][1].shape[2:5])
             nufft_weights = _nufft_prepare_weights_program(
                 mesh, gshape, int(w_k), float(sigma), need_grad=bool(grad))(u)
-        x, x_stored = _orbitals_eval(
-            src, u, n_log, int(t["n_pad"]), mesh, orbitals, int(chunk_bytes),
-            point_sharded=use_chol_mesh, nufft_weights=nufft_weights)
+        sampled = None
+        if grad and how == "owners":
+            sampled = _face_grid.sample(src, u, n_q, mesh, orbitals, int(chunk_bytes), card)
+        if sampled is not None:
+            x, dx = sampled
+        else:
+            x, x_stored = _orbitals_eval(
+                src, u, n_log, int(t["n_pad"]), mesh, orbitals, int(chunk_bytes),
+                point_sharded=use_chol_mesh, nufft_weights=nufft_weights)
         grad_host = a_out = None
         is_sharded_a = False
         if how == "mesh":
@@ -5548,27 +5256,55 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
             tile = (t["n_pad"] // px) * (t["n_pad"] // py)
             gram_bytes = (nk + 2) * ns * ns * tile * 16
             stream = gram_bytes + 2 * n_q * tile * 16 > 0.6 * card
-            g_face = _gram_program(mesh, left, right, n_log, stream=stream)(x, t["kq"], t["idx_x"], t["idx_y"], ridge_d)
+            room_eval = _face_room_bytes(mesh, card)
+            g_face = _face_gram.gram_owner(
+                mesh, left, right, n_log, x, t, src, ridge_d, room=room_eval, stream=stream)
             if int(mesh.devices.size) > 1 and tuple(g_face.sharding.spec) != (None, "x", "y"):
                 g_face = _as_face(mesh)(g_face)
-            g_b = batch_layout(g_face, mesh)
-            if g_b is not g_face and not g_face.is_deleted():
-                g_face.delete()
             _STATE["last_route"] = (how, bool(stream))
-            q_args = (x, g_b, t["kq_b"], t["c_b"], t["wv_b"], t["wx_b"], t["real_b"], ridge_d)
+            split_result = None
+            if grad and not stream:
+                split_result = _face_split.try_split(
+                    problem, mesh, x, g_face, t, ridge_d, card, n_log, real_trim_q=FACE_REAL_TRIM_Q)
             q_key = (mesh, left, right, int(problem.n_occ), n_log)
+            use_rt = bool(FACE_REAL_TRIM_Q and np.any(t["trim_h"]))
             if grad:
-                j_parts, gx = _q_program(*q_key)(*q_args)
-                g_b.delete()
-                grad_host = _orbitals_pull(
-                    src, u, gx, x_stored, n_log, mesh, orbitals, int(chunk_bytes),
-                    point_sharded=False, nufft_weights=nufft_weights)
+                if split_result is not None:
+                    j_parts, gx = split_result
+                    _safe_delete_arr(g_face)
+                else:
+                    g_b = batch_layout(g_face, mesh)
+                    if g_b is not g_face and not g_face.is_deleted():
+                        g_face.delete()
+                    q_args = (
+                        (x, g_b, t["kq_b"], t["c_b"], t["wv_b"], t["wx_b"], t["real_b"], t["trim_b"], ridge_d)
+                        if use_rt
+                        else (x, g_b, t["kq_b"], t["c_b"], t["wv_b"], t["wx_b"], t["real_b"], ridge_d)
+                    )
+                    j_parts, gx = _q_program(*q_key, real_trim=use_rt)(*q_args)
+                    g_b.delete()
+                    del q_args
+                if dx is not None:
+                    grad_host = _face_grid.pull(src, gx, dx, mesh)
+                else:
+                    grad_host = _orbitals_pull(
+                        src, u, gx, x_stored, n_log, mesh, orbitals, int(chunk_bytes),
+                        point_sharded=False, nufft_weights=nufft_weights)
                 gx.delete()
             else:
-                j_parts, a_out = _q_program(*q_key, grad=False)(*q_args)
+                g_b = batch_layout(g_face, mesh)
+                if g_b is not g_face and not g_face.is_deleted():
+                    g_face.delete()
+                q_args = (
+                    (x, g_b, t["kq_b"], t["c_b"], t["wv_b"], t["wx_b"], t["real_b"], t["trim_b"], ridge_d)
+                    if use_rt
+                    else (x, g_b, t["kq_b"], t["c_b"], t["wv_b"], t["wx_b"], t["real_b"], ridge_d)
+                )
+                j_parts, a_out = _q_program(*q_key, grad=False, real_trim=use_rt)(*q_args)
                 g_b.delete()
-            del q_args
+                del q_args
             jp_h = np.asarray(j_parts.addressable_data(0), dtype=np.float64)
+            _safe_delete_arr(j_parts)
             j_v, j_x_raw = float(jp_h[0]), float(jp_h[1])
 
         j_x = j_x_raw if t["no"] > 0 else 0.0
@@ -5576,6 +5312,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
         succeeded = True
         return j_v, j_x, grad_host, a_out, u, n_log, is_sharded_a, int(t["n_pad"])
     finally:
+        _safe_delete_arr(dx)
         if nufft_weights is not None:
             for _wt in nufft_weights:
                 _safe_delete_arr(_wt)
@@ -5754,7 +5491,7 @@ def refine_face_two_phase(
     chunk_bytes: int = 24 << 20,
     route: str = "auto",
     budget: float | None = None,
-    method: str = "scipy",
+    method: str = "balanced",
     multiplicity_precond: bool = True,
     accept_cap: bool = False,
     met=None,
@@ -5771,7 +5508,7 @@ def refine_face_two_phase(
     whenever ``n_q >= 3`` and ``max_iters >= 8``; explicit ``two_phase=False`` disables it.
 
     Phase A optimizes on ``[Gamma, diag-edge]`` weighted ``[w_0, sum(w_{q>0})]`` at ``FACE_PHASE_A_RIDGE``
-    (``1e-9``), then resets L-BFGS-B cleanly and polishes on all IBZ ``q`` at exact ``problem.ridge_rel``,
+    (``1e-9``), then resets L-BFGS cleanly and polishes on all IBZ ``q`` at exact ``problem.ridge_rel``,
     reusing the already-built ``u_grid`` orbital source across both phases.
     """
     from . import refine_descent as _descent
@@ -5797,7 +5534,16 @@ def refine_face_two_phase(
         ):
             phase_b_state["near_stop"] = True
 
-    descend = _descent.refine_points_scipy if str(method).lower() == "scipy" else _descent.refine_points
+    m_key = str(method).strip().lower()
+    if m_key in ("balanced", "face"):
+        descend = _descent.refine_points_face
+    elif m_key == "host":
+        descend = _descent.refine_points
+    else:
+        raise ValueError(
+            f"GATE refine_options: got method={method!r}; want 'balanced', 'face', or 'host'; "
+            "why: unsupported face descent method; fix: use method='balanced' or method='host'"
+        )
 
     def obj_b(trial, lat):
         t_e = time.perf_counter()
@@ -5818,7 +5564,7 @@ def refine_face_two_phase(
             obj_b, rows, lattice, Rinv, tau, avec,
             fine_lattice=fine_lattice, max_iters=int(max_iters), stop=stop,
             multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
-            on_iter=_on_iter_b,
+            on_iter=_on_iter_b, mesh=mesh,
         )
         _STATE["last_two_phase"] = dict(used=False, n_q=n_q, evals_a=0, evals_b=eval_counts["b"])
         return res
@@ -5852,7 +5598,7 @@ def refine_face_two_phase(
             multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
             phase_a_objective=obj_a, phase_a_max_iters=phase_a_max_iters,
             phase_a_stop=phase_a_stop, on_phase_switch=_on_switch,
-            on_iter=_on_iter_b,
+            on_iter=_on_iter_b, mesh=mesh,
         )
     finally:
         _on_switch()

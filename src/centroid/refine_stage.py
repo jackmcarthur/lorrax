@@ -25,8 +25,8 @@ full k grid in the file they are formed while the sampling stage sweeps the file
 lowered until the step fits a card (:func:`face_sketch_sizes`); step 4 draws two probe sets: the descent's
 (``FACE_PROBES`` per q unless ``--refine-probes`` is given) on the sketched pairs, and ``VALIDATION_PROBES``
 independent ones, never descended on, on the sketched pairs and on the exact pairs of the estimate (left bands
-within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is SciPy's L-BFGS-B on the host
-(``refine_descent.refine_points_scipy``: ``J`` itself, not ``log J``; ``FACE_DESCENT``) on
+within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is the balanced host L-BFGS on
+``J`` itself (``refine_descent.refine_points_face``; ``FACE_DESCENT == "balanced"``) on
 ``refine_face.value_and_grad_face``, which reads the sketched bands only.  The exchange-error estimate is
 ``refine_face.exchange_sums_face`` with the validation probes: one more solve of the size of an evaluation and
 the exact bands summed over their plane waves, once per start at the result (and at every
@@ -509,8 +509,8 @@ VALIDATION_PROBES = 8           # probes per q of the face step's estimate, inde
 VALIDATION_SEED = 104729        # offset of their seed: another stream than the descent's probes
 STOP_CHECK_EVERY = 5            # --refine-stop-at on the face step: the estimate at every 5th accepted iterate
 FACE_KEEP_FRACTION = 0.25       # share of a card one k chunk of the bands kept from the weight sweep may fill
-FACE_DESCENT = "scipy"          # the face step's host descent: "scipy" (L-BFGS-B on J itself,
-#                                 refine_descent.refine_points_scipy) or "host" (the log-J L-BFGS of
+FACE_DESCENT = "balanced"       # the face step's host descent: "balanced" (balanced L-BFGS on J itself,
+#                                 refine_descent.refine_points_face) or "host" (the log-J L-BFGS of
 #                                 refine_descent.refine_points, the kernel step's under --refine-stop-at)
 
 
@@ -1788,8 +1788,10 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
         n_pad_l = _padded_extent(int(n_points), mesh, for_mesh=(how == "mesh"))
         est_txt = f"{est_bytes / 1e9:.1f} GB/card" if est_bytes else "unbounded"
         trs_txt = f", TRS k {nk_stored}/{len(kpts)} q {len(qs_trs)}/{len(q_all)}" if trs_q_reduced else ""
+        storage = "local derivatives when resident" if (how == "owners" and orbitals != "direct") else "zero-dX"
         log.info(f"  [refine] layout: route={how}, N={int(n_points)} (N_pad={n_pad_l}), "
-                 f"K={face.sizes[0]} ({face.pairs_per_point:.1f} pairs/pt), zero-pairs/zero-dX{trs_txt}, est {est_txt}")
+                 f"K={face.sizes[0]} ({face.pairs_per_point:.1f} pairs/pt), zero-pairs/{storage}{trs_txt}, "
+                 f"descent={FACE_DESCENT}, est {est_txt}")
     fine = fine_lattice(fft_grid, Rinv, tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")
     return RefineContext(
@@ -1845,8 +1847,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     Every k and q of the file's grid with unit weight and no symmetry reduction (the sketched pair set is not
     symmetric under the operations).  Two sets of probes: the descent's on the sketched pairs, what J and its
     gradient see; and ``VALIDATION_PROBES`` of another seed stream, which the points are never moved on, on the
-    sketched pairs and on the exact pairs (judged left bands x occupied right bands).  The descent is the host
-    L-BFGS-B of ``refine_descent.refine_points_scipy`` on ``refine_face.value_and_grad_face``; the estimate is
+    sketched pairs and on the exact pairs (judged left bands x occupied right bands).  The descent is the balanced
+    host L-BFGS of ``refine_descent.refine_points_face`` on ``refine_face.value_and_grad_face``; the estimate is
     ``refine_face.exchange_sums_face`` with the validation probes, once at the result, and with
     ``--refine-stop-at`` at every ``STOP_CHECK_EVERY``-th accepted iterate.
     """
@@ -1858,9 +1860,17 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
     from . import refine_face as _face
+    from . import refine_probes as _rp
+    from .face_projection import project_pair
     from .refine_probes import RefineProblem, draw_probes, project_probes, release_refine_caches, split_probe_couplings
 
     face = ctx.face
+    if getattr(args, "require_probe_rms", None) is not None and (
+            face.n_judged <= 0 or face.n_exact <= face.n_judged):
+        _refuse("refine_probe_rms", "empty validation window",
+                "near-gap left bands and occupied right bands",
+                "an empty exchange sample cannot certify the RMS bound",
+                "expand the fit windows or drop --require-probe-rms")
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
     n_probe = probe_count(args)
     qs, weights, q_is_trim, use_trs_q = _trs_q_selection(
@@ -1893,20 +1903,36 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
         t_p0 = time.perf_counter()
         # Fuse Call 1 (validation probes) + Call 2 (descent probes) into ONE sweep over the sketched rows!
         xi_both = np.concatenate([xi_val, xi], axis=1)
-        c_both = project_probes(problem, qpts, probe_miller, xi_both, fft_grid=fft_grid, mesh=mesh,
-                                keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
-        c_val, c_des = split_probe_couplings(c_both, int(xi_val.shape[1]), mesh, keep_padded=keep_pad_c)
-        validation = problem._replace(couplings=c_val)
-        problem = problem._replace(couplings=c_des)
         exact = None
         if face.n_exact > face.n_judged:
             exact = RefineProblem(
                 read_psi_G=face.read_exact, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=kq_sel,
                 couplings=None, q_weight=weights, left=face.left_e, right=face.right_e, n_occ=face.n_occ_e,
                 ridge_rel=RIDGE_REL)
-            c_ex = project_probes(exact, qpts, probe_miller, xi_val, fft_grid=fft_grid, mesh=mesh,
-                                  keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
-            exact = exact._replace(couplings=c_ex if keep_pad_c else _face._on_this_process(c_ex, mesh))
+        pair = project_pair(
+            problem, exact, qpts, probe_miller, xi_both, xi_val,
+            fft_grid=fft_grid, mesh=mesh, card_bytes=ctx.card_bytes, keep_padded=keep_pad_c,
+            cache=_rp._SHARDED_PROBE_CACHE,
+        )
+        if pair is None:
+            c_both = project_probes(problem, qpts, probe_miller, xi_both, fft_grid=fft_grid, mesh=mesh,
+                                    keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
+            c_ex = None
+        else:
+            c_both, c_ex = pair
+            del pair
+        c_val, c_des = split_probe_couplings(c_both, int(xi_val.shape[1]), mesh, keep_padded=keep_pad_c)
+        validation = problem._replace(couplings=c_val)
+        problem = problem._replace(couplings=c_des)
+        if exact is not None:
+            if c_ex is None:
+                c_ex = project_probes(exact, qpts, probe_miller, xi_val, fft_grid=fft_grid, mesh=mesh,
+                                      keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
+            c_ex_out = c_ex if keep_pad_c else _face._on_this_process(c_ex, mesh)
+            if c_ex_out is not c_ex:
+                _face._safe_delete_arr(c_ex)
+            exact = exact._replace(couplings=c_ex_out)
+            del c_ex, c_ex_out
         ctx.validation_by_q_key[q_key] = (validation, exact)
         release_refine_caches()
         t_probe = time.perf_counter() - t_p0
@@ -1967,7 +1993,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     t_desc = time.perf_counter()
     # Deterministic 2-phase continuation ([Gamma, diag-edge]@1e-9 -> all-q@1e-9) when enabled
     # (auto on dense grids n_q >= 8 & max_iters >= 8, or explicit args.refine_two_phase=True for n_q >= 3),
-    # descending with SciPy's L-BFGS-B on J (FACE_DESCENT) and keeping L_host warm for final validation.
+    # descending with the balanced L-BFGS on J (FACE_DESCENT) and keeping L_host warm for final validation.
     res = _face.refine_face_two_phase(
         problem, rows, fft_grid, Rinv, tau, ctx.avec,
         mesh=mesh, fine_lattice=fine, max_iters=int(args.refine_iterations), stop=STOP_RULE,
@@ -2054,7 +2080,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                    x_near=score["near_rms"], x_near_max=score["near_max"], x_near_kmean=score["near_kmean"],
                    x_all=score["all_rms"], x_near_resid=score["near_resid"], x_near_sx=score["near_sx"],
                    x_near_bands=score["near_bands"], x_signed=score["signed"],
-                   step="face", sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
+                   step="face", descent=FACE_DESCENT, sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
                    exact_bands=int(face.n_exact), x_bands=np.asarray(face.judged, dtype=np.int64),
                    validation_probes=(VALIDATION_PROBES - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
                    j_v_validation=j_v_val, j_x_validation=j_x_val, estimates=int(t_face["estimates"]),

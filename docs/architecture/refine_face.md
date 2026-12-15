@@ -27,11 +27,16 @@ bands, `n_p` descent probes (`4` default; `8` validation probes).
 | `centroid/refine_stage.py` | host | policy (`refine_policy`, `face_sketch_sizes`, `face_bytes_estimate`), band intake (`keep_face_bands`, `face_bands`), orbital route (`orbital_route`), stage (`prepare_refine_context`, `refine_selection`) |
 | `centroid/refine_sketch.py` | host + mesh | sketch sizing (`default_sketch`, `fitted_sketch`, `block_mix`) and G-sharded mixing (`ChunkMixer`, `ShardedCarriedBands`, `mix_band_chunks`, `spread_mixed`) |
 | `centroid/refine_face.py` | mesh | `value_and_grad_face`, streamed `exchange_sums_face`, `route_verdict`, agreed `card_bytes`, 1-$q$ subtiled Gram + donated Cholesky / FP32-`L_host` FP64-IR/PCG programs |
+| `centroid/face_grid.py` | L2 mesh | live-room helper `_face_room_bytes` (`lxkit.memory.room()`), general single-pass NUFFT orbital sampling & pullback (`sample`/`pull`) |
+| `centroid/face_gram.py` | L2 mesh | general tiled TRS + Hermitian owner Gram (`gram_owner`) for scalar & spinor (`ns=1/2`), arbitrary `nk`/`nq`/`nb`/`P` (single-node NVLink mirroring, multi-node local upper) |
+| `centroid/face_split.py` | L2 mesh | general load-balanced owner Cholesky (`try_split`): remainder-1 real-TRIM split (`n_q % P == 1`) and `P > n_q` probe-parallel split across arbitrary `P` |
+| `centroid/face_projection.py` | L2 mesh | general band-parallel probe projection (`project_pair`) for arbitrary `nk`/`nq`/`P` and `ns=1/2` |
 
 Collaborators: `refine_probes.project_probes` / `project_probes_sharded`
-(`all_to_all` probe projections), `refine_descent.refine_points_scipy` (SciPy
-L-BFGS-B on $J$ in reduced orbit coordinates with `_ops_in_descent_group`
-closure), `es_nufft` / `common.sphere_fft.SphereBoxPlan` (`eval_bloch_nufft` &
+(`all_to_all` probe projections), `refine_descent.refine_points_face` (zero-SciPy
+rank-0 coordinated Strong-Wolfe balanced L-BFGS on $J$ in reduced orbit
+coordinates with `_ops_in_descent_group` closure), `es_nufft` /
+`common.sphere_fft.SphereBoxPlan` (`eval_bloch_nufft` &
 `pull_bloch_nufft`), `sampling_metric.build_feature_metric_diagonal` (vacuum-slab
 support mask + `band_sink`), and `distrib_la` (`cholesky_factor` /
 `cholesky_solve` with `donate=use_trans`, `batch_layout`, `plan("solve_lu")`).
@@ -51,8 +56,9 @@ Call order in `kmeans_cli.select_points`:
    agreed `card_bytes`, resolves `face_sketch_sizes`, acquires sketched/exact
    bands, and selects `orbital_route` (1-slot or multi-slot streamed `u_grid`
    ES-NUFFT vs direct PW below `FACE_GRID_MIN_PW`).
-4. `refine_selection`: projects probes once per $q$ set, descends via
-   `refine_points_scipy` (`2`-phase continuation `FACE_TWO_PHASE` for `n_q >= 4`,
+4. `refine_selection`: projects probes once per $q$ set (using band-parallel
+   `face_projection.project_pair` when admitted), descends via
+   `refine_points_face` (`2`-phase continuation `FACE_TWO_PHASE` for `n_q >= 4`,
    stopping when $J$ drops `< 3%` over 5 accepted iterates or `--refine-stop-at`
    passes), evaluates streamed `exchange_sums_face` (reusing `L_host` at `disp=0`),
    and checks cross-rank SHA-256 agreement (`GATE refine_rank_agreement`).

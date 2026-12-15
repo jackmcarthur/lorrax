@@ -426,7 +426,7 @@ def test_p0_4_and_p0_5_recoverable_trial_backoff_and_lu_room_guard(monkeypatch):
         monkeypatch.setattr(rf, "mesh_workspace_bytes", real_ws)
         rf.release()
 
-    # 2. P0-5: L-BFGS-B descent recovers cleanly when a trial step triggers TrialStepRejected!
+    # 2. P0-5: balanced host L-BFGS recovers cleanly when a trial step triggers TrialStepRejected!
     calls = {"n": 0}
 
     def _flaky_obj(trial_rows, lat):
@@ -446,7 +446,7 @@ def test_p0_4_and_p0_5_recoverable_trial_backoff_and_lu_room_guard(monkeypatch):
     avec = np.eye(3, dtype=np.float64) * 5.0
     fine_lat = (1 << 16, 1 << 16, 1 << 16)
     start = np.array([[20, 20, 20], [90, 80, 70]], dtype=np.int64)
-    res = rd.refine_points_scipy(
+    res = rd.refine_points_face(
         _flaky_obj, start, (128, 128, 128), Rinv, tau, avec,
         fine_lattice=fine_lat, max_iters=6, stop=(3, 1e-6), accept_cap=True,
     )
@@ -457,7 +457,7 @@ def test_p0_4_and_p0_5_recoverable_trial_backoff_and_lu_room_guard(monkeypatch):
         raise rd.TrialStepRejected("GATE refine_face_value: broken initial x0")
 
     with pytest.raises(ValueError, match="GATE refine_face_value:"):
-        rd.refine_points_scipy(
+        rd.refine_points_face(
             _broken_x0, start, (128, 128, 128), Rinv, tau, avec,
             fine_lattice=(128, 128, 128), max_iters=4, stop=(3, 1e-6),
         )
