@@ -1075,28 +1075,32 @@ def _hash_factor_batch(factor, poles_host, *, nmu, components, kmax, mesh):
             i_loc = ry * m_sub
             mu0 = rx * m_blk + i_loc
             rows_n = max(0, min(m_sub, m_blk - i_loc, nmu - mu0))
-        if rows_n <= 0:
-            continue
         if written == 0:
             row_lo = mu0 * components
             row_hash[:, row_lo:row_lo + rows_n * components] = zero_digest
             continue
-        bytes_per_row = max(1, components * row_bytes)
-        bytes_per_q = max(1, rows_n * bytes_per_row)
-        if bytes_per_q <= _HASH_STRIP_BYTES:
-            q_step = max(1, min(b_len, _HASH_STRIP_BYTES // bytes_per_q))
-            r_step = rows_n
-        else:
-            q_step = 1
-            r_step = max(1, min(rows_n, _HASH_STRIP_BYTES // bytes_per_row))
+        # A local JAX slice can trigger a process-wide compile agreement.
+        # Use the same padded shape and slice sequence even on a rank with
+        # no valid rows. Only the host may trim the padding independently.
         sdata = shard.data
+        padded_rows = int(sdata.shape[1])
+        if not padded_rows:
+            continue
+        rows_per_strip = max(1, _HASH_STRIP_BYTES // (components * row_bytes))
+        q_step = max(1, rows_per_strip // padded_rows)
+        r_step = min(padded_rows, rows_per_strip)
         for q0 in range(0, b_len, q_step):
             q1 = min(q0 + q_step, b_len)
             dq_n = q1 - q0
-            for r0 in range(0, rows_n, r_step):
-                r1 = min(r0 + r_step, rows_n)
+            for r0 in range(0, padded_rows, r_step):
+                stop = min(r0 + r_step, padded_rows)
+                strip = np.asarray(sdata[q0:q1, r0:stop, :, :written])
+                r1 = min(stop, rows_n)
+                if r0 >= r1:
+                    del strip
+                    continue
                 dr_n = r1 - r0
-                strip = np.asarray(sdata[q0:q1, r0:r1, :, :written])
+                strip = strip[:, :dr_n]
                 if strip.dtype != _LE_C16 or not strip.flags.c_contiguous:
                     strip = np.ascontiguousarray(strip, dtype=_LE_C16)
                 n_strip_rows = dr_n * components
