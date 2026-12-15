@@ -67,9 +67,10 @@ class _FakeKV:
 # (a) Cold Bring-Up, Native Closure Memoization, Warm Cache & Writer-First Dedup
 # ---------------------------------------------------------------------------
 
-def test_native_closure_identity_memoizes_step5e_and_defers_h5py(tmp_path, monkeypatch):
+def test_native_closure_identity_memoizes_step5e_and_prefers_h5py(tmp_path, monkeypatch):
     """Step 5e memoizes verified ClosureIdentity so Step 6 avoids a second /proc/self/maps scan,
-    and open_and_attest defaults to prefer_process_hdf5=False (no eager h5py import)."""
+    and open_and_attest defaults to prefer_process_hdf5=True so wheel h5py binds its HDF5 ABI
+    before RTLD_GLOBAL dlopen of site parallel HDF5."""
     from lxkit import native_provider as npv
 
     fake_so = (tmp_path / "libcufft.so.11").resolve()
@@ -137,7 +138,7 @@ def test_native_closure_identity_memoizes_step5e_and_defers_h5py(tmp_path, monke
             build_hint="test",
         )
         assert lib is fake_lib and origin == fake_leg
-        assert prefer_hdf5_calls[0] == 0, "Step 5e must not eagerly call _prefer_process_hdf5 (import h5py)"
+        assert prefer_hdf5_calls[0] == 1, "Step 5e must call _prefer_process_hdf5 before RTLD_GLOBAL dlopen"
         assert maps_calls[0] == 1, f"expected 1 _mapped_sonames scan in Step 5e, got {maps_calls[0]}"
         assert npv._ENFORCED[fake_leg].reverified is True
         assert npv._REVERIFIED[0] is True

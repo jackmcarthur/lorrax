@@ -2143,7 +2143,7 @@ def open_and_attest(
     abi_symbols: Mapping[str, str],
     build_hint: str,
     strict_unstamped: bool = False,
-    prefer_process_hdf5: bool = False,
+    prefer_process_hdf5: bool = True,
     unusable_cls: Type[OSError] = LibraryUnusable,
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
@@ -2166,7 +2166,7 @@ def _open_and_attest_locked(
     abi_symbols: Mapping[str, str],
     build_hint: str,
     strict_unstamped: bool = False,
-    prefer_process_hdf5: bool = False,
+    prefer_process_hdf5: bool = True,
     unusable_cls: Type[OSError] = LibraryUnusable,
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
@@ -2183,8 +2183,9 @@ def _open_and_attest_locked(
                 return prior.lib, prior.origin
         except OSError:
             pass
-    # Defer ``import h5py`` past Step 5e bring-up: auditwheel h5py carries a
-    # private mangled SONAME and eager multi-rank h5py imports stall CFS/DVS.
+    # Must run BEFORE RTLD_GLOBAL dlopen of site parallel HDF5 (e.g. Cray
+    # HDF5 1.14.3 on Perlmutter) so wheel h5py (HDF5 2.0.0) binds its own
+    # ABI-compatible libhdf5 symbols first.
     if prefer_process_hdf5:
         _prefer_process_hdf5(unusable_cls=unusable_cls)
     manifest = _discover_manifest(selected)
