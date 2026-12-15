@@ -231,16 +231,20 @@ exchanges:
   when `width == n`), and `4 * n^2 * item` for `cholesky`/`matmul`
   (`CHOLESKY_LOCAL_TILES`). Stack queries (`include_face=True`) add the face
   output `ceil(nb * n_pad * width * item / P)` and admitted gathered-retry scratch.
-- **Hard HBM wall + 2-D comm/utilization crossover (`_speed_prefers_distributed`):**
+- **Hard HBM wall + op-/interconnect-aware 2-D crossover (`_speed_prefers_distributed`):**
   For a stack of `nb` matrices on `P` ranks, local-batch GPU utilization is
   $u = \mathrm{nb} / (\lceil \mathrm{nb}/P\rceil P)$ and 2-D distributed
-  efficiency is $\eta_{\mathrm{mp}} = 0.55\,t / (t + 2500)$ with
-  $t = n\,(s/16)^{2/3}/\sqrt{P}$. When $\mathrm{nb} \ge P$ or $u \ge \eta_{\mathrm{mp}}$,
-  `local-batch` (route (c)) wins in the fewest rounds fitting `room` (falling
-  back to the whole-mesh provider only when even 1 whole matrix/rank exceeds
-  `room`). When $\mathrm{nb} < P$ and $u < \eta_{\mathrm{mp}}$, `distributed-face`
-  wins on speed if a whole-mesh provider is available and fits `room`. Without
-  `room`, `local-batch` is admitted while single-round working set fits
+  efficiency is $\eta_{\mathrm{mp}} = 1 / (1/\eta_0 + L_{\mathrm{bw}}/L + (L_{\mathrm{lat}}/L)^2)$
+  with local effective tile $L = n\,f_{\mathrm{dt}}/\sqrt{P}$ ($f_{\mathrm{dt}} = 1$
+  for `complex128`, $0.5^{2/3}$ for real `eigh`, $0.5$ otherwise) and op-,
+  backend-, and single-vs-multi-node-aware $(\eta_0, L_{\mathrm{bw}}, L_{\mathrm{lat}})$
+  (single-node `P <= 4`, `n < 4096` stays on `local-batch` when it fits `room`).
+  When $\mathrm{nb} \ge P$ or $u \ge \eta_{\mathrm{mp}}$, `local-batch` (route (c))
+  wins in the fewest rounds fitting `room` (falling back to the whole-mesh
+  provider only when even 1 whole matrix/rank exceeds `room`). When
+  $\mathrm{nb} < P$ and $u < \eta_{\mathrm{mp}}$, `distributed-face` wins on
+  speed if a whole-mesh provider is available and fits `room`. Without `room`,
+  `local-batch` is admitted while single-round working set fits
   `ANALYTIC_TILE_BYTES` (2 GiB) and speed does not prefer distributed.
 - **Runtime admission & pricing:** `eigh_stack_bytes(plan, shape, dtype, phase='all')`
   and `Plan.mesh_bytes` use closed-form analytic bytes plus the provider's
@@ -425,6 +429,14 @@ All spectral cuts agree on device-0 bits on device (`_agree_kernel`), close any
 boundary multiplet (relative gap $\le \mathrm{multiplet\_tol}$), and transfer
 only one small int64 count/status word to the host; returned spectra are lazy
 `RetainedSpectrum` handles whose values cross to host only if accessed.
+
+**`real_rows` is batch-layout-only.** Passing a non-`None` `real_rows` to
+`right_singular_vectors`, `leading_eigenvectors`, `leading_eigenvectors_above`,
+or `retain_leading_eigenvectors` on a `'face'` stack (`P(None,...,'x','y')`)
+raises `ValueError("real_rows applies to a batch-layout stack only")`. Callers
+that accept both layouts must enforce strict `face -> None` polarity (e.g.,
+`real_rows=(None if is_face_stack(W) else real)`; enforced statically by
+`tools/lint/test_wave32_canonical_guards_lint.py` Rule 10E.1).
 
 ## Tall-skinny QR, subspace eigh, and non-negative quadratics
 

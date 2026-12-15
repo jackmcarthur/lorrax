@@ -981,7 +981,7 @@ def test_w26_ppm_accumulators_rocm_and_non_cuda_guard(monkeypatch):
     )
     assert acc_cpu._gpu is False
     # On mocked ROCm:
-    monkeypatch.setattr(lxkit, "device_vendor", lambda _d: "rocm")
+    monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "ROCM")
     acc_rocm = pa.DeviceOmegaAccumulator.grid(
         collectives.device_put_process_local(np.array([0.2]), NamedSharding(mesh, P())),
         shape=(1, 4, 4),
@@ -990,7 +990,7 @@ def test_w26_ppm_accumulators_rocm_and_non_cuda_guard(monkeypatch):
     )
     assert acc_rocm._gpu is False
     # On mocked CUDA:
-    monkeypatch.setattr(lxkit, "device_vendor", lambda _d: "cuda")
+    monkeypatch.setattr(distrib_la, "mesh_platform", lambda _m: "CUDA")
     acc_cuda = pa.DeviceOmegaAccumulator.grid(
         collectives.device_put_process_local(np.array([0.2]), NamedSharding(mesh, P())),
         shape=(1, 4, 4),

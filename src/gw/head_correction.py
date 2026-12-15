@@ -1964,47 +1964,6 @@ def format_static_head_diagnostics(head: StaticHeadTerms) -> str:
     return line[:92]
 
 
-@functools.partial(jax.jit, static_argnames=('nk_tot', 'nb'))
-def _expand_band_diagonal_to_kij_jit(diag, *, nk_tot: int, nb: int):
-    """JIT'd body of :func:`expand_band_diagonal_to_kij`."""
-    eye = jnp.eye(nb, dtype=jnp.complex128)
-    if diag.ndim == 2:
-        return eye[None, :, :] * diag[:, :, None]
-    one_k = eye[None, :, :] * diag[None, :, None]
-    return jnp.broadcast_to(one_k, (nk_tot, nb, nb))
-
-
-def expand_band_diagonal_to_kij(diag: jnp.ndarray, nk_tot: int) -> jnp.ndarray:
-    """Broadcast a band-diagonal shift to a dense ``(nk, nb, nb)`` matrix; see docs/theory/four-current-head-corrections.md#static-head."""
-    diag_arr = jnp.asarray(diag, dtype=jnp.complex128)
-    if diag_arr.ndim == 1:
-        nb = int(diag_arr.shape[0])
-    elif diag_arr.ndim == 2:
-        if int(diag_arr.shape[0]) != int(nk_tot):
-            raise ValueError(
-                f"k-dependent diagonal has {diag_arr.shape[0]} rows, "
-                f"expected nk_tot={nk_tot}")
-        nb = int(diag_arr.shape[1])
-    else:
-        raise ValueError("band diagonal must be (nb,) or (nk,nb)")
-    return _expand_band_diagonal_to_kij_jit(diag_arr, nk_tot=int(nk_tot), nb=nb)
-
-
-def static_head_terms_to_kij(
-    head: StaticHeadTerms,
-    *,
-    nk_tot: int,
-    do_screened: bool,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Expand exact static head shifts to dense ``(k, i, j)`` matrices; see docs/theory/four-current-head-corrections.md#static-head."""
-
-    sx_diag = head.sigma_sx_diag if do_screened else head.sigma_x_diag
-    return (
-        expand_band_diagonal_to_kij(sx_diag, nk_tot),
-        expand_band_diagonal_to_kij(head.sigma_coh_diag, nk_tot),
-    )
-
-
 def compute_ppm_head_sigma_diag(
     head: HeadGNParams,
     *,
@@ -2330,12 +2289,6 @@ def _head_rank1_scalars(vhead, whead, cell_volume, omega_index, dtype):
     return v_scalar, np.asarray(complex(w_val) * inv_V, dtype=np_dtype)
 
 
-@jax.jit
-def _add_rank1_kgrid_tail(tensor, g0, scalar):
-    g0g0 = jnp.conj(g0)[:, None] * g0[None, :]
-    return tensor.at[..., 0, 0, 0, :, :].add(scalar * g0g0)
-
-
 def _add_rank1_sharded_impl(arr, g0_X, g0_Y, scalar):
     upd = scalar * (jnp.conj(g0_X)[:, None] * g0_Y[None, :])
     return arr + upd if arr.ndim == 2 else arr.at[:, :, 0, 0, 0].add(upd)
@@ -2358,29 +2311,6 @@ def _get_add_rank1_both(donate: bool):
     if donate:
         return jax.jit(_add_rank1_both_impl, donate_argnums=(0, 1))
     return jax.jit(_add_rank1_both_impl)
-
-
-def apply_q0_head_rank1(
-    V_qmunu: jnp.ndarray,
-    W_qmunu: jnp.ndarray | None,
-    G0_mu_nu: jnp.ndarray,
-    vhead: complex | float | None,
-    whead: jnp.ndarray | complex | float | None,
-    cell_volume: float,
-    *,
-    omega_index: int = 0,
-):
-    """Inject the q=0 Coulomb head as a rank-1 update in the centroid basis; see docs/theory/bispinor-gw.md#head."""
-    v_scalar, w_scalar = _head_rank1_scalars(
-        vhead, whead, cell_volume, omega_index,
-        dtype=(W_qmunu.dtype if W_qmunu is not None else V_qmunu.dtype))
-
-    if v_scalar is not None:
-        # V layout: (..., nkx, nky, nkz, n_μ, n_ν); q=0 is index 0 on each k axis.
-        V_qmunu = _add_rank1_kgrid_tail(V_qmunu, G0_mu_nu, v_scalar)
-    if W_qmunu is not None and w_scalar is not None:
-        W_qmunu = _add_rank1_kgrid_tail(W_qmunu, G0_mu_nu, w_scalar)
-    return V_qmunu, W_qmunu
 
 
 def apply_q0_head_rank1_sharded(

@@ -413,7 +413,7 @@ def test_w27f_2_route_g_host_pipeline_persistent_executor_and_preresolve():
 
 
 def test_w27f_3_off_grid_separable_phase_table_parity_483840():
-    from common.gvec_fft_box import box_cells_to_miller, lattice_phase_tile
+    from common.gvec_fft_box import box_cells_to_miller
     from common.sphere_fft import SphereBoxPlan
 
     fft_grid = (19, 20, 17)  # mixed odd and even box dimensions
@@ -447,7 +447,6 @@ def test_w27f_3_off_grid_separable_phase_table_parity_483840():
     )
     max_err = float(np.max(np.abs(val_got - val_ref)))
     assert max_err < 1e-13, f"max off-grid ES-NUFFT error {max_err:.3e} >= 1e-13"
-    del lattice_phase_tile
 
 
 # ---------------------------------------------------------------------------

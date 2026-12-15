@@ -429,8 +429,8 @@ def build_feature_metric_diagonal(
                                     process_rank_world, single_device_mesh)
     from common.sphere_fft import SphereBoxPlan
     from common.wfn_layout import band_sphere_spec
-    from gw.qsgw_density import (_resolve_agreed_room_bytes,
-                                 reduce_local_density, rho_from_wfns_local)
+    from gw.qsgw_density import reduce_local_density, rho_from_wfns_local
+    from lxkit import memory as _lx_mem
     from runtime.padding import padded_axis
     from wfn_loader import IBZRows, WfnLoader
 
@@ -565,7 +565,7 @@ def build_feature_metric_diagonal(
 
     union_lo = edges[0]
     union_hi = edges[-1]
-    cached_room = _resolve_agreed_room_bytes()
+    cached_room = _lx_mem.room_or_none(bucketed=False)
     room_arg = -1 if cached_room is None else cached_room
     k_chunk, band_chunk, budget = _metric_chunk_plan(
         n_parents=int(parents_used.size), n_bands=union_hi - union_lo,

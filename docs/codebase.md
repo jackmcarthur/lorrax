@@ -69,11 +69,6 @@ rest of `runtime` is L3.
 | `comm_model.py` | O(1) collective cost model used by the planners. |
 | `compute_vcoul.py` | Dispatches Coulomb-matrix construction by dimensionality. |
 | `contour_accumulator.py` | The contour accumulator `A[o] += p[o]·c` of the response-bank streams, in XLA. |
-| `coulomb/__init__.py` | Compatibility package: dimension-aware adapters over the `vcoul` service. |
-| `coulomb/base.py` | Compatibility import of the `vcoul` Coulomb kernels. |
-| `coulomb/box_0d.py` | Compatibility import of the `vcoul` 0-D cell-box kernel. |
-| `coulomb/bulk_3d.py` | Compatibility import of the `vcoul` 3-D bulk kernel. |
-| `coulomb/slab_2d.py` | Compatibility import of the `vcoul` 2-D slab kernel. |
 | `degen_average.py` | Averages band quantities over degeneracy blocks. |
 | `downfold.py` | Builds and applies reduced interaction bases. |
 | `downfold_cli.py` | Command-line entry point for interaction downfolding. |
@@ -220,6 +215,7 @@ rest of `runtime` is L3.
 | `progress.py` | Renders rank-aware progress lines on the `lorrax.progress` logger. |
 | `provenance.py` | Defines provenance stamps and validation helpers. |
 | `psi_G_store.py` | Maintains the host-resident reciprocal-wavefunction cache. |
+| `q_sweep.py` | `staged_q_sweep`: canonical bounded `B_q = k·P` / 1-$q$ host/disk-staged $q$-sweep engine with overlapped `.prefetch()` and async D2H writeback. |
 | `rank_criterion.py` | Applies the shared numerical-rank criterion. |
 | `report_blocks.py` | Pure text blocks of the main log (header, Devices, outputs table, closing line) and their primitives. |
 | `sanity.py` | Runs scientific sanity checks and diagnostics. |
@@ -339,6 +335,7 @@ The method and the flags: [band interpolation and exciton bands](how-to/htransfo
 | Module | Role |
 |---|---|
 | `__init__.py` | Package marker. |
+| `_chunk_eval.py` | Shared chunked `f(H)` evaluation engine (`should_force_face_route`, `size_qbatched_batch`, `size_face_batch`, `run_chunked_eval`) for `bse_setup` and `fh_interp`. |
 | `htransform.py` | The htransform driver: `python -m bandstructure.htransform`; band coloring and grid moments. |
 | `fh_interp.py` | The $f(H)$ interpolation library: the node set (`htransform_nodes`), the $f$-transform, `build_fH_R` (with the back-map), the per-pair WS code tables, the top-block solve and its route admission, the path solve, Newton inversion, the QP rotation of the compact state. |
 | `bse_setup.py` | Fine-k wavefunctions at the coarse centroids from the same $f(H)$ (`compute_wfns_fi`), for BSE densification and exciton bands. |
@@ -466,7 +463,7 @@ modules meet at one contract, ΔΣ = `apply(params, rho, t)`.
 | `renames.py` | Single table of renamed deck keys, values, CLI flags, and HDF5 names. |
 | `run_session.py` | One driver invocation: report, stdout, timing, refusal, file table. |
 | `source_closure.py` | Seals one coherent source tree of the application and its services (stdlib-only). |
-| `tiles.py` | The fixed 1 GiB tile (`TILE_BYTES`) every streamed loop sizes against. |
+| `tiles.py` | The fixed 1 GiB tile (`TILE_BYTES`), `tile_units`, and compile-safe budget cap `static_cap_bytes`. |
 | `vendor_kernels.py` | Vendor first-use policy: persistent kernel stores (rocFFT) and synchronous ROCm `rocblas_initialize` preload. |
 | `xla_memory.py` | XLA's GPU memory pool: its configuration and whether its numbers are real. |
 
@@ -505,7 +502,7 @@ caller contracts ([substrate services](architecture/services.md)).
 
 ## Static AST lint gates (`tools/lint/`)
 
-All 30 gates are auto-discovered by `bash tools/release_check.sh` (no GPU required):
+All 31 gates are auto-discovered by `bash tools/release_check.sh` (no GPU required):
 
 | gate | enforces |
 |---|---|
@@ -527,7 +524,8 @@ All 30 gates are auto-discovered by `bash tools/release_check.sh` (no GPU requir
 | `test_delete_aliasing_lint.py` | guards potentially aliasing `.delete()` calls (`out is not inp`) and ownership contracts |
 | `test_hardcoded_cap_and_headroom_lint.py` | requires explicit `headroom_target_bytes=` on `select_subtile_2d_grid` and blocks unguarded `1×1 axis` short-circuits before subtile routing |
 | `test_solver_and_error_hygiene_lint.py` | zero discarded FFI solver `info`, zero silent `except: pass` on physics/budget/provenance, `.success` checks on `least_squares`, zero module-level `jax.jit`, C++ NVRTC `-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` & `lock_wait_ms` |
-| `test_spill_and_backend_hygiene_lint.py` | Rules 9A–9E: `RankLocalScratchFile` single scratch-spill owner, `<= 256 MiB` stage cap, PHDF5 `has_side_effect=True`, `COMMIT_STATE=1` abort guard, CUDA/ROCm backend hygiene |
+| `test_spill_and_backend_hygiene_lint.py` | Rules 9A–9E & 10C.3: `RankLocalScratchFile` single scratch-spill owner, concrete `QHostSpill`/`QDiskSpill`/`QDiskSpillRowView` guard, `<= 256 MiB` stage cap, PHDF5 `has_side_effect=True`, `COMMIT_STATE=1` abort guard, CUDA/ROCm backend hygiene |
+| `test_wave32_canonical_guards_lint.py` | Rules 10A–10E: zero blocking memory/collective probes inside traced JAX bodies, zero unbucketed live `room` in compiled cache keys, single owners for `_scratch_dir` & room helpers, logical `b4_logical`/`b_id_4_user` provenance, strict face->`None` `real_rows` polarity, `QDiskSpill` prefetch/sweep discipline, and multi-node `src/ffi/fft.py` KV locality (`_cubin_cache_locality`, `host_tag`, `eff_rank`) |
 | `test_wfn_fft_centralization_lint.py` | centralizes wavefunction 3-D G-sphere ↔ FFT-box transforms in `common.sphere_fft.SphereBoxPlan` and forbids ad-hoc direct-DFT phase GEMMs |
 | `test_eigh_owner.py` | no direct `jnp.linalg.eigh` in `src/` (must call `distrib_la.eigh_local`) |
 | `test_linalg_flag_forwarding.py` | forwards `linalg` / dense-LA backend flags through every driver and helper |

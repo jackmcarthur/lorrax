@@ -10,6 +10,11 @@ neither move an operator to the host nor prescribe a processor mesh.
 from functools import lru_cache
 
 import jax.numpy as jnp
+from gw.tangential_constructor import (
+    _contiguous_q_spans,
+    _require_all_parents_placed,
+    _round_face_factor,
+)
 from gw.tangential_pencil import (_matrix_layout, _matrix_take_columns, tile_adjoint,
                                    tile_block, tile_join)
 from common.log import get_logger
@@ -17,21 +22,16 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 
-
-def _contiguous_q_spans(ids, real):
-    """Canonical q spans from a (possibly permuted) constructor round.
-
-    A round's contiguous parents are one span: one store write per model and
-    round. Its public factor copy is the round's own factor's size, and the
-    store admits it against the current map capacity ledger.
-    """
-    ordered=sorted(range(real),key=lambda slot:ids[slot])
-    spans=[]
-    for slot in ordered:
-        if not spans or ids[slot]!=ids[spans[-1][-1]]+1:
-            spans.append([])
-        spans[-1].append(slot)
-    return tuple((ids[slots[0]],ids[slots[-1]]+1,tuple(slots)) for slots in spans)
+@lru_cache(maxsize=None)
+def _local_q_program(mesh, fn, n_batch_in: int, n_rep_in: int = 0, n_out: int = 1):
+    """Cached q-local ``shard_map`` wrapper on ``P(('x','y'))`` for sector equations."""
+    import jax
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    spec = P(("x", "y"))
+    in_specs = (spec,) * int(n_batch_in) + (P(),) * int(n_rep_in)
+    out_specs = spec if int(n_out) == 1 else (spec,) * int(n_out)
+    return jax.jit(shard_map(fn, mesh=mesh, in_specs=in_specs, out_specs=out_specs, check_vma=False))
 
 
 @lru_cache(maxsize=None)
@@ -410,7 +410,8 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
                         if name=='CT_C':
                             ct_host_census=census
                         poles,active,counts,width=census
-                        factor=face_rows(mesh_xy,tuple(range(real)),width)(treated_factor if is_face(treated_factor) else to_face(treated_factor))
+                        factor=_round_face_factor(
+                            mesh_xy,treated_factor,real,width,is_face_layout=is_face(treated_factor))
                         for q0,q1,slots in _contiguous_q_spans(ids,real):
                             public=canonical_factors(mesh_xy,slots,components=3 if family else 1)(factor)
                             filename=root/(name+'.h5') if sector_models is None else sector_models[name]
@@ -432,8 +433,7 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
             _sprog.step()
     _sprog.finish()
     ledger.live_stages=upstream
-    if sorted(placed)!=list(range(header['n_q_irr'])):
-        raise ValueError('GATE tangential_sector_rounds: each parent must be written once')
+    _require_all_parents_placed(placed,header['n_q_irr'],gate='tangential_sector_rounds')
     handle=write_tangential_sector_manifest(root/'sectors.json',models=stores,bank=bank,
         identity=bank['identity'],receipts=dict(rounds=receipts,status='CONSTRUCTED',
             acceptance='signed-retained-H-v1',sigma_accuracy='NOT_MEASURED'),mesh_xy=mesh_xy)
@@ -572,13 +572,8 @@ def sector_held_errors(signed, samples, z, *, mesh_xy):
 @lru_cache(maxsize=None)
 def _local_held_program(mesh):
     from functools import partial
-    import jax
-    from jax import shard_map
-    from jax.sharding import PartitionSpec as P
     from gw.tangential_local import _mm
-    spec=P(('x','y'))
-    return jax.jit(shard_map(partial(_sector_held_equations,mm=_mm),mesh=mesh,
-        in_specs=(spec,)*6+(P(),),out_specs=spec,check_vma=False))
+    return _local_q_program(mesh, partial(_sector_held_equations, mm=_mm), 6, 1, 1)
 
 
 def _sector_held_equations(left,right,mu,active,w,d,z,*,mm):
@@ -605,36 +600,25 @@ def sector_recipe(recipe, n):
     return result
 
 
+def _sector_local_meta(meta, basis, components: int):
+    import copy
+    local_meta = copy.copy(meta)
+    local_meta.mu_basis = basis
+    n = int(components) * basis.n_logical
+    local_meta.n_rmu = n
+    local_meta.n_rmu_padded = int(components) * basis.n_packed
+    return local_meta, n, sector_recipe(meta.tangential_recipe, n)
+
+
 def construct_diagonal_sector_round(samples, moments, meta, config, geometry, *, mesh_xy,
                                      retained=(), line=None):
-    """Run the q-local selection/reduction program for CC or TT (one whole parent per rank).
-
-    Samples and M0..M3 are parent-local stacks, [P,S,n,n] and [P,n,n], the
-    samples at the dense fitted ids ``geometry['sample_ids']``; ``line`` maps
-    each line-panel sample to its stored (panels, counts) for this sector.
-    ``geometry`` carries the endpoint basis, header, round ids/real and the
-    sector name. TT uses n=3*n_T with mu-major Cartesian rows. The unchanged
-    recipe fractions set its widths and 1.8*n pole budget. Capacity remains
-    the whole-map ledger; no fictitious independent sector allowance is created.
-
-    Returns the sorted positive model, signed model, original-pencil span,
-    selected state/infinity panels and replicated diagnostics. The latter
-    are needed by the CT joint projection in the same map, never cached.
-    """
-    import copy
+    """Run the q-local selection/reduction program for CC or TT (one whole parent per rank)."""
     import numpy as np
     from gw.gw_config import linalg_resolution
     from gw.tangential_capacity import ConstructorCapacity,round_padding_output_bytes
     from gw.tangential_directions import port_extent
     from gw.tangential_local import reduce_round,recipe_panel_widths,recipe_infinity_width,pad_states
-    components=int(geometry['components'])
-    basis=geometry['basis']
-    n=components*basis.n_logical
-    local_meta=copy.copy(meta)
-    local_meta.mu_basis=basis
-    local_meta.n_rmu=n
-    local_meta.n_rmu_padded=components*basis.n_packed
-    recipe=sector_recipe(meta.tangential_recipe,n)
+    local_meta,n,recipe=_sector_local_meta(meta,geometry['basis'],int(geometry['components']))
     budget=ConstructorCapacity(local_meta,linalg_resolution({'linalg':config.backend.linalg}),
                                mesh_xy=mesh_xy,ledger=meta.tangential_capacity,
                                upstream=meta.tangential_capacity.live_stages,
@@ -782,33 +766,18 @@ def _sector_selection(samples, moments, line, recipe, geometry, n, eig, *, mesh_
 
 
 def staged_sector(read, ids, real, meta, config, geometry, *, mesh_xy, route):
-    """One round's CC or TT on the face: the selection of the round's ``len(ids)`` slots at once
-    (``read(ids, real)`` returns their samples, moments and line panels), their tables, and the
-    staged reduction (``face_reduce_decoupled``):
-    GEMM stages over the widest halving of the round whose program fits beside its stacks
-    (``stage_width``), each eigh once over the round's stack, on route (c) where its shape
-    price fits beside its boundary (``staged_eigh``). Returns what the q-local round returns."""
-    import copy
-    import jax
+    """One round's CC or TT on the face via staged selection and ``face_reduce_decoupled``."""
     import numpy as np
     import distrib_la
     from common import timing
-    from contextlib import contextmanager
     from gw.gw_config import linalg_resolution
-    from gw.tangential_capacity import ConstructorCapacity,staged_sector_bytes,_shard_bytes,_local_eigenplan
+    from gw.tangential_capacity import ConstructorCapacity,staged_sector_bytes,_shard_bytes
     from gw.tangential_directions import port_extent
     from gw.tangential_local import recipe_panel_widths,recipe_infinity_width,pad_states
     from gw.tangential_execution import (face_reduce_decoupled,face_ritz_carrier,face_reduction_bytes,
-                                          staged_eigh,stage_width)
-    components=int(geometry['components'])
-    basis=geometry['basis']
+                                          staged_eigh,staged_eigh_context,stage_width)
     name=geometry['sector']
-    n=components*basis.n_logical
-    local_meta=copy.copy(meta)
-    local_meta.mu_basis=basis
-    local_meta.n_rmu=n
-    local_meta.n_rmu_padded=components*basis.n_packed
-    recipe=sector_recipe(meta.tangential_recipe,n)
+    local_meta,n,recipe=_sector_local_meta(meta,geometry['basis'],int(geometry['components']))
     ledger=meta.tangential_capacity
     ambient=ledger.live_stages
     budget=ConstructorCapacity(local_meta,linalg_resolution({'linalg':config.backend.linalg}),
@@ -857,17 +826,7 @@ def staged_sector(read, ids, real, meta, config, geometry, *, mesh_xy, route):
                             backend=budget._resolution.eigh_backend)
                 for (m,bound),label in zip(boundaries,labels))
 
-    @contextmanager
-    def eigh_row(k,plan,stack):
-        # The eigh of stack k runs beside its boundary: one row for both while it runs.
-        stage=ledger.reserve(f"sector.staged.{name}.eigh{k}.{len(ledger.entries)}",
-            resident_bytes_per_rank=boundaries[k][1]+held+distrib_la.eigh_stack_bytes(plan,stack.shape,stack.dtype),
-            workspace_bytes_per_rank=0,concurrent_with=ambient)['stage']
-        ledger.live_stages=(*ambient,stage)
-        try:
-            yield
-        finally:
-            ledger.live_stages=(*ambient,row['stage'])
+    eigh_row=staged_eigh_context(ledger,f"sector.staged.{name}",boundaries,ambient,row['stage'],held_extra=held)
     try:
         reduced=face_reduce_decoupled(states,infinity,tables,mesh=mesh_xy,eigh_plans=plans,width=stage,
             ordered=True,odd_moments=True,keep_budget=recipe['pole_budget'],retain_span=True,
@@ -942,12 +901,11 @@ def staged_cross(sectors, read, ids, real, meta, *, mesh_xy, sample_ids, cross_e
     import numpy as np
     import distrib_la
     from common import timing
-    from contextlib import contextmanager
     from common.collectives import device_put_process_local
     from jax.sharding import NamedSharding,PartitionSpec as P
     from gw.tangential_capacity import staged_cross_bytes,_shard_bytes
     from gw.tangential_execution import (_assemble,face_cross_bytes,face_cross_decoupled,parent_rows,
-                                          staged_eigh,stage_width)
+                                          staged_eigh,staged_eigh_context,stage_width)
     from gw.tangential_local import parent_rounds
     from gw.tangential_recipe import shared_real_pole_gates_ordered_v1 as gates
     ledger=meta.tangential_capacity
@@ -986,16 +944,7 @@ def staged_cross(sectors, read, ids, real, meta, *, mesh_xy, sample_ids, cross_e
                                 backend=eigh_backend)
                     for (m,bound),label in zip(boundaries,('metric','Ritz')))
 
-        @contextmanager
-        def eigh_row(k,plan,stack):
-            stage_name=ledger.reserve(f"sector.staged.CT.eigh{k}.{len(ledger.entries)}",
-                resident_bytes_per_rank=boundaries[k][1]+distrib_la.eigh_stack_bytes(plan,stack.shape,stack.dtype),
-                workspace_bytes_per_rank=0,concurrent_with=released)['stage']
-            ledger.live_stages=(*released,stage_name)
-            try:
-                yield
-            finally:
-                ledger.live_stages=(*released,stack_row['stage'])
+        eigh_row=staged_eigh_context(ledger,"sector.staged.CT",boundaries,released,stack_row['stage'])
         signed,diagnostics=face_cross_decoupled(pencil,mesh=mesh_xy,eigh_plans=plans,width=stage,
                                                 eigh_rows=eigh_row)
         del pencil
@@ -1215,12 +1164,7 @@ def _pack_cross_spans(sectors, widths, actions, *, mesh_xy, execution):
 @lru_cache(maxsize=None)
 def _local_compact_program(mesh,width):
     from functools import partial
-    import jax
-    from jax import shard_map
-    from jax.sharding import PartitionSpec as P
-    spec=P(('x','y'))
-    return jax.jit(shard_map(partial(_compact_sector_equations,width=width),mesh=mesh,
-        in_specs=(spec,spec),out_specs=(spec,spec),check_vma=False))
+    return _local_q_program(mesh, partial(_compact_sector_equations, width=width), 2, 0, 2)
 
 
 def _compact_sector_equations(y,signed,*,width,matrix_sharding=None):
@@ -1249,13 +1193,8 @@ def positive_cross_models(signed, *, mesh_xy):
 @lru_cache(maxsize=None)
 def _local_positive_cross_program(mesh):
     from functools import partial
-    import jax
-    from jax import shard_map
-    from jax.sharding import PartitionSpec as P
     from gw.tangential_recipe import shared_real_pole_gates_ordered_v1 as gates
-    spec=P(('x','y'))
-    return jax.jit(shard_map(partial(_positive_cross_equations,gates=gates),mesh=mesh,
-        in_specs=(spec,)*4,out_specs=(spec,spec),check_vma=False))
+    return _local_q_program(mesh, partial(_positive_cross_equations, gates=gates), 4, 0, 2)
 
 
 def _positive_cross_equations(left,right,mu,active,*,gates,matrix_sharding=None):
@@ -1360,16 +1299,13 @@ def cross_round_actions(samples, states, roles, recipe, *, sample_ids, mesh_xy, 
 
 @lru_cache(maxsize=None)
 def _local_cross_action_program(mesh,mirror,imaginary,conjugate):
-    import jax
-    from jax import shard_map
-    from jax.sharding import PartitionSpec as P
+    from functools import partial
     from gw.tangential_local import _mm
-    def apply(panels,q,node,sample):
-        return _cross_products(panels,q,node,sample,mirror=mirror,
-            imaginary=imaginary,conjugate=conjugate,mm=_mm)
-    batch=P(('x','y'))
-    return jax.jit(shard_map(apply,mesh=mesh,in_specs=(batch,batch,P(),P()),
-                            out_specs=(batch,batch),check_vma=False))
+    return _local_q_program(
+        mesh,
+        partial(_cross_products, mirror=mirror, imaginary=imaginary, conjugate=conjugate, mm=_mm),
+        2, 2, 2,
+    )
 
 
 def reduce_cross_round(charge, transverse, cross, moments, *, mesh_xy, eigh_plan):
@@ -1391,15 +1327,11 @@ def reduce_cross_round(charge, transverse, cross, moments, *, mesh_xy, eigh_plan
 @lru_cache(maxsize=None)
 def _local_cross_parent_program(mesh,native_eigh):
     from functools import partial
-    import jax
-    from jax import shard_map
-    from jax.sharding import PartitionSpec as P
     from gw.tangential_local import _mm
     from gw.tangential_recipe import shared_real_pole_gates_ordered_v1 as gates
-    spec=P(('x','y'))
-    body=partial(_cross_reduce_equations,mm=_mm,eigh=native_eigh,gates=gates)
-    return jax.jit(shard_map(body,mesh=mesh,in_specs=(spec,)*4,
-                            out_specs=(spec,spec),check_vma=False))
+    return _local_q_program(
+        mesh, partial(_cross_reduce_equations, mm=_mm, eigh=native_eigh, gates=gates), 4, 0, 2,
+    )
 
 
 def _cross_reduce_equations(charge,transverse,cross,moments,*,mm,eigh,gates,matrix_sharding=None):
@@ -1724,12 +1656,7 @@ def sector_execution(meta, config, mu_bases, nq, *, mesh_xy, upstream):
     # one parent per rank), at each sector's conservative side.
     held=0
     for family,basis in enumerate(mu_bases):
-        components=3 if family else 1
-        local_meta=copy.copy(meta)
-        local_meta.mu_basis=basis
-        local_meta.n_rmu=components*basis.n_logical
-        local_meta.n_rmu_padded=components*basis.n_packed
-        local_recipe=sector_recipe(recipe,local_meta.n_rmu)
+        local_meta,_,local_recipe=_sector_local_meta(meta,basis,3 if family else 1)
         # The diagonal selection holds this sector's dense samples, moments
         # and its own line panels; the cross panels are the CT round's.
         faces=selection_face_count(local_recipe,n=local_meta.n_rmu_padded,logical_n=local_meta.n_rmu,

@@ -1924,8 +1924,79 @@ class RankLocalScratchFile:
         self.close(suppress_error=(exc_type is not None), agree=False)
 
 
+class RankLocalScratchMixin:
+    """Shared delegation mixin for stores backed by ``self._scratch: RankLocalScratchFile``."""
+
+    _scratch: RankLocalScratchFile
+    _scratch_stage_prefix: str = "rank_local_scratch"
+
+    @property
+    def scratch_dir(self) -> str:
+        return self._scratch.scratch_dir
+
+    @property
+    def _scratch_dir(self) -> str:
+        return self._scratch.scratch_dir
+
+    @property
+    def closed(self) -> bool:
+        return self._scratch.closed
+
+    @property
+    def _fd(self) -> int | None:
+        return self._scratch.fd
+
+    @property
+    def _unlinked(self) -> bool:
+        return self._scratch.unlinked
+
+    @property
+    def _worker_err(self) -> BaseException | None:
+        return self._scratch.worker_err
+
+    @_worker_err.setter
+    def _worker_err(self, value: BaseException | None) -> None:
+        self._scratch.worker_err = value
+
+    def _record_err(self, exc: BaseException) -> None:
+        self._scratch.record_err(exc)
+
+    @property
+    def _err_surfaced(self) -> bool:
+        return bool(self._scratch._err_surfaced)
+
+    @property
+    def nbytes_disk(self) -> int:
+        return (
+            int(self._scratch.total_bytes)
+            if (self._scratch.fd is not None and not self._scratch.closed)
+            else 0
+        )
+
+    def _ensure_open(self, *, record_err: bool = True) -> int | None:
+        return self._scratch.ensure_open(record_err=record_err)
+
+    def check_errors(self, *, agree: bool = True, stage: str | None = None) -> None:
+        self._scratch.check_errors(
+            agree=agree, stage=self._scratch_stage_prefix if stage is None else stage,
+        )
+
+    def flush(self, *, agree: bool = False) -> None:
+        self._scratch.flush(agree=agree, stage=f"{self._scratch_stage_prefix}.flush")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if hasattr(self, "close"):
+            self.close(suppress_error=(exc_type is not None), agree=False)
+        else:
+            self.release()
+
+
 __all__ = [
     "RankLocalScratchFile",
+    "RankLocalScratchMixin",
     "SerialLane",
     "_ALIGN_BYTES",
     "_DEFAULT_STAGE_BYTES",

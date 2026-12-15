@@ -8,11 +8,12 @@ Guards every concrete XLA compile-time and HLO-bloat regression fixed across Wav
    cleanly permitting deferred factory callbacks passed to cache helpers
    (``_cached_jit``, ``_synthesis_program``) and the 3 audited one-time setup
    loops in ``_SANCTIONED_SETUP_JIT_LOOPS``.
-2. **No banned dynamic range/count names in ``static_argnames`` or ``static_argnums``**:
+2. **No banned dynamic range/count/room names in ``static_argnames`` or ``static_argnums``**:
    forbids specializing XLA executables on ``ri_bands``, ``band_lo``, ``band_hi``,
-   ``n_live``, ``m_logical``, or ``m_count`` (either by name via ``static_argnames``
-   or by position via ``static_argnums`` on a decorated function) — forces traced
-   ``int32`` scalars and masks (1 compile instead of N).
+   ``n_live``, ``m_logical``, ``m_count``, or live-room names (``room``,
+   ``room_bytes``, ``live_room``, ``free_bytes``, ``budget_bytes``,
+   ``avail_bytes``, ``avail_room``) — forces traced ``int32`` scalars, masks,
+   or power-of-2 bucketed caps (1 compile instead of N).
 3. **No unrolled Python bracket loops in sigma tau/sector kernels**:
    forbids Python-unrolled ``for ... in range(n_br)`` / ``range(n_brackets)`` or
    ``zip(bracket_masks, ...)`` / ``zip(*bracketed)`` inside
@@ -48,7 +49,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: Dynamic per-bracket / per-step range & count names banned from static specialization.
+#: Dynamic per-bracket / per-step range, count, and live-room names banned from static specialization.
 BANNED_STATIC_ARG_NAMES = frozenset({
     "ri_bands",
     "band_lo",
@@ -56,6 +57,13 @@ BANNED_STATIC_ARG_NAMES = frozenset({
     "n_live",
     "m_logical",
     "m_count",
+    "room",
+    "room_bytes",
+    "live_room",
+    "free_bytes",
+    "budget_bytes",
+    "avail_bytes",
+    "avail_room",
 })
 
 #: Audited one-time setup/warmup loops permitted to construct ``jax.jit`` executables.
@@ -1209,13 +1217,17 @@ def test_control_banned_static_args():
         "g = jax.jit(f1, static_argnames=('m_logical', 'm_count'))\n"
         "@partial(jax.jit, static_argnums=(1,))\n"
         "def f3(x, n_live): return x\n"
+        "@partial(jax.jit, static_argnames=('room_bytes',))\n"
+        "def f4(x, room_bytes=None): return x\n"
+        "@partial(jax.jit, static_argnums=(1,))\n"
+        "def f5(x, room): return x\n"
         "@partial(jax.jit, static_argnames=('layout',))\n"
         "def ok1(x, layout='face'): return x\n"
         "@partial(jax.jit, static_argnums=(1,))\n"
         "def ok2(x, layout): return x\n"
     )
     hits = scan_banned_static_args(bad, "src/gw/bad_static.py")
-    assert [ln for ln, _ in hits] == [3, 5, 7, 9], hits
+    assert [ln for ln, _ in hits] == [3, 5, 7, 9, 10, 13], hits
 
 
 def test_control_unrolled_bracket_loops():

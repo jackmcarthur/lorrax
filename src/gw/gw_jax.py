@@ -585,49 +585,11 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None, *, include_fourier_pair: b
 
 
 def _expand_q_grid_only(sym):
-    """Expand q-grid tables to all physical q while preserving k-space symmetry.
-
-    ``w_accuracy = ordered_optical`` requires measured ``+q`` and ``-q``
-    factors on every physical q (``tangential_ordered_delivery.ordered_partners``).
-    Unlike ``sym.trivial_view()``, this keeps the full k-space symmetry group
-    and irreducible parent k-points (``nk_red``, ``irr_idx_k``,
-    ``kirr_fullids``, ``sym_idx_k``, ``parent_k_domain``) intact.
-
-    Preserves ``SymMaps``'s lazy ``kqfull_map`` / ``kq_map`` / ``all_unfolded_qpt_ids``
-    ``@cached_property`` semantics so expanding q on a large k-grid never eagerly
-    materializes an ``O(N_k^2)`` table (49 GB/rank at 64k).
-    """
-    from copy import copy
-    from functools import cached_property
-    _load_deps()
-    identity = np.flatnonzero(
-        np.all(np.asarray(sym.sym_matrices) == np.eye(3, dtype=int), axis=(1, 2))
-        & np.all(np.isclose(np.asarray(sym.translations), 0, atol=1e-12), axis=1))
-    if identity.size != 1:
-        raise ValueError(
-            "ordered_optical q-grid expansion requires one authenticated identity row")
-    id_row = int(identity[0])
-    view = copy(sym)
-    rows = np.arange(int(sym.nk_tot), dtype=np.int32)
-    view.irr_idx_q = rows.copy()
-    view.q_irr_full_idx = rows.copy()
-    view.sym_idx_q = np.full_like(rows, id_row)
-    view.q_irr_kgrid_int = np.asarray(sym.kvecs_asints).copy()
-    sym_dict = getattr(sym, "__dict__", {})
-    kq_is_lazy = isinstance(getattr(type(sym), "kq_map", None), cached_property)
-    if "kqfull_map" in sym_dict or not kq_is_lazy:
-        if hasattr(sym, "kqfull_map"):
-            view.kq_map = np.asarray(sym.kqfull_map).copy()
-    else:
-        # Keep kq_map / kqfull_map lazy: clear any reduced-q cached entry and
-        # redirect the backing reduced-q coordinates to the full q grid so a
-        # future lazy read of view.kq_map produces the exact full-q table.
-        view.__dict__.pop("kq_map", None)
-        if hasattr(sym, "_q_map_integer_coords"):
-            view._q_map_reduced_integer_coords = None
-        if hasattr(sym, "_q_map_full_points"):
-            view._q_map_reduced_points = sym._q_map_full_points
-    return view
+    """Expand q-grid tables to all physical q while preserving k-space symmetry and lazy kq maps."""
+    if hasattr(sym, "expand_q_grid_only"):
+        return sym.expand_q_grid_only()
+    from symmetry_maps import SymMaps
+    return SymMaps.expand_q_grid_only(sym)
 
 
 def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_provenance):

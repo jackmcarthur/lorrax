@@ -1920,8 +1920,9 @@ _VNL_SLAB_MAX_BYTES = 256 << 20
 def _effective_vnl_r_chunk(r_chunk: int, n_comp: int, nG: int, ns: int, nb: int,
                            itemsize: int) -> int:
     """Bound transient ``(n_comp, r_chunk, nG)`` + ``(n_comp, r_chunk, ns, nb)`` slab <= 256 MiB."""
+    from runtime.tiles import tile_units
     per_r = max(1, int(n_comp) * (int(nG) + int(ns) * int(nb)) * max(1, int(itemsize)))
-    return min(max(1, int(r_chunk)), max(1, int(_VNL_SLAB_MAX_BYTES) // per_r))
+    return tile_units(per_r, max(1, int(r_chunk)), cap_bytes=_VNL_SLAB_MAX_BYTES)
 
 
 @functools.partial(

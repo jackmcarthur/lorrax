@@ -181,22 +181,25 @@ def _pin_rm(y):
 
 
 def _rank_hbm_budget_bytes(mesh) -> int:
-    """Collectively agreed per-device HBM/RAM budget in bytes (generalizes across CUDA, ROCm, and CPU)."""
+    """Collectively agreed per-device HBM/RAM budget in bytes, honoring ``device_budget_bytes()``."""
+    from lxkit import memory as _lx_mem
+    if "budget" in _lx_mem.run():
+        from common.gpu_utils import device_budget_bytes
+        bud = float(device_budget_bytes() or 0.0)
+        if bud > 0.0:
+            return max(1, int(bud))
     from common.collectives import all_gather_processes
     from common.gpu_utils import get_host_memory_total_gb
 
     devs = [d for d in mesh.devices.flat if d.process_index == jax.process_index()] or list(jax.local_devices())
-    limits = []
-    for d in devs:
-        stats = (d.memory_stats() or {}) if hasattr(d, "memory_stats") else {}
-        lim = int(stats.get("bytes_limit") or 0)
-        if lim > 0:
-            limits.append(lim)
-    if limits:
-        local_lim = min(limits)
-    else:
-        host_gb = float(get_host_memory_total_gb() or 0.0)
-        local_lim = int(host_gb * 1e9) // max(1, len(devs)) if host_gb > 0.0 else (1 << 34)
+    limits = [
+        int((d.memory_stats() or {}).get("bytes_limit") or 0)
+        for d in devs if hasattr(d, "memory_stats")
+    ]
+    limits = [lim for lim in limits if lim > 0]
+    host_gb = float(get_host_memory_total_gb() or 0.0)
+    fallback_lim = int(host_gb * 1e9) // max(1, len(devs)) if host_gb > 0.0 else (1 << 34)
+    local_lim = min(limits) if limits else fallback_lim
     gathered = np.asarray(all_gather_processes(np.array([float(local_lim)], dtype=np.float64)), dtype=np.float64)
     return max(1, int(np.min(gathered)))
 

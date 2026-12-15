@@ -138,18 +138,6 @@ def test_w27f_1_tail_coarsening_bit_exact_full_bz_no_monolithic_restore(
         tail_divisor=ms.GN_PPM_EXTREME_TAIL_DIVISOR,
         xy_mesh=mesh,
     )
-    # Verify _coarsen_gn_ppm_tail_mask (compute_omega_out=False) agrees bit-exactly with impl.
-    (tail_m, anchor_m, n_low_m, n_high_m, omin_m, omax_m) = ms._coarsen_gn_ppm_tail_mask(
-        om_dev, val_dev, q_neg, jnp.asarray(fallback_omega, jnp.float64),
-        tail_divisor=ms.GN_PPM_EXTREME_TAIL_DIVISOR,
-        xy_mesh=mesh,
-    )
-    np.testing.assert_array_equal(np.asarray(tail_m), np.asarray(tail_ref))
-    assert float(anchor_m) == float(anchor_rep_ref)
-    assert int(n_low_m) == int(n_low_ref)
-    assert int(n_high_m) == int(n_high_ref)
-    assert float(omin_m) == float(omin_ref)
-    assert float(omax_m) == float(omax_ref)
 
     tail_ref_np = np.asarray(tail_ref)
     om_ref_np = np.asarray(omega_out_ref)

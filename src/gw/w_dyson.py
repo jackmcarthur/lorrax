@@ -113,14 +113,11 @@ def _post_cusolvermp_lu_chunk_room(
     else:
         return False
 
-    def _q64(x: int) -> int:
-        return 0 if x < (64 << 20) else (int(x) >> 26) << 26
-
     from common import collectives as _coll
     from runtime.aot_memory import agreed_chunk as _agreed_chunk
     try:
         avail_room = int(_agreed_chunk(int(avail_room)))
-        hi_cap = _q64(avail_room)
+        hi_cap = _mem.bucket(avail_room, step=64 << 20, zero_below=True)
         p.chunk_room(n_ext, n_ext, hi_cap)
         q_hi = int(lu_workspace_query(
             mesh_xy, n_ext, n_ext, np.complex128, hi_cap, p.budget_bytes))
@@ -130,7 +127,7 @@ def _post_cusolvermp_lu_chunk_room(
             base = int(lu_workspace_query(
                 mesh_xy, n_ext, n_ext, np.complex128, 0, p.budget_bytes))
             base = int(np.max(_coll.all_gather_processes(np.asarray(base, dtype=np.int64))))
-            cap = _q64(max(0, avail_room - base))
+            cap = _mem.bucket(max(0, avail_room - base), step=64 << 20, zero_below=True)
             if cap != 0:
                 p.chunk_room(n_ext, n_ext, cap)
         return True
@@ -149,48 +146,113 @@ def staged_batch_q_width(
     max_mult: int = 16,
     room_fraction: float = 0.25,
 ) -> int:
-    """Choose room-sized ``B_q = k * P`` for ``ROUTE_BATCH_RESHARD`` staged sweeps.
+    """Choose room-sized ``B_q = k * P`` for ``ROUTE_BATCH_RESHARD`` staged sweeps."""
+    from common.q_sweep import choose_q_batch_width
 
-    Returns a power-of-two multiple ``B_q = k * ranks >= ranks`` whenever
-    ``n_q >= ranks`` (or ``n_q >= 2`` on single rank) and at least ``ranks``
-    matrices plus rank-local solver workspace fit inside
-    ``room_fraction * avail_room``; otherwise falls back to ``1`` (giant
-    supercells or short ``n_q < ranks`` spans).
-    """
-    n_q_i = max(1, int(n_q))
-    p = max(1, int(ranks))
-    min_b = p if p > 1 else 2
-    if n_q_i < min_b or float(avail_room) <= 0.0:
-        return 1
-    tile = 16.0 * float(n_ext) * float(n_ext) / float(p)
-    whole_ws = 2.0 * float(p) * tile
-    budget = float(room_fraction) * float(avail_room)
-    if float(matrices_per_q) * float(min_b) * tile + whole_ws > budget:
-        return 1
-    max_b = int((budget - whole_ws) // max(1.0, float(matrices_per_q) * tile))
-    if p == 1:
-        k = min(int(max_mult), max_b, n_q_i)
-        if k < 2:
-            return 1
-        return 1 << (k.bit_length() - 1)
-    k = min(int(max_mult), max_b // p, n_q_i // p)
-    if k < 1:
-        return 1
-    return (1 << (k.bit_length() - 1)) * p
+    return choose_q_batch_width(
+        n_q, n_ext, int(ranks), avail_room,
+        matrices_per_q=matrices_per_q, max_mult=max_mult,
+        room_fraction=room_fraction,
+    )
+
+
+def _pad_zero_q_program(mesh_xy: Mesh, pad_rows: int):
+    """Cached zero-comm axis-0 zero padding on ``P(None, 'x', 'y')``."""
+    from common.q_sweep import _pad_face_q_program
+    return _pad_face_q_program(mesh_xy, int(pad_rows), "zero")
 
 
 @lru_cache(maxsize=32)
-def _pad_zero_q_program(mesh_xy: Mesh, pad_rows: int):
-    """Cached zero-comm axis-0 zero padding on ``P(None, 'x', 'y')``."""
-    pad_i = int(pad_rows)
-    spec = P(None, "x", "y")
+def _fused_batch_sym_dyson_program(
+    mesh_xy: Mesh,
+    n_ext: int,
+    has_dchi: bool,
+    output_layout: str = "face",
+    donate_h: bool = False,
+    donate_chi: bool = True,
+    donate_dchi: bool = True,
+):
+    """Fused face->batch reshard + 100% rank-local symmetric Dyson (+ optional batch->face).
 
-    def _local(x):
-        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0)))
+    Replaces 7 distributed SUMMA ``panel_matmul`` calls + resharded LU solve with
+    ONE fused ``all_to_all`` over ``('x', 'y')``, rank-local ``dyson_sym_wc`` /
+    ``dyson_sym_pair`` (using ``jnp.matmul`` + ``distrib_la.solve_local``), and
+    ONE fused return ``all_to_all`` (or zero return collective when
+    ``output_layout == 'batch'``).
+    """
+    from distrib_la import solve_local
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    p_size = px * py
+    face_spec = P(None, "x", "y")
+    batch_spec = P(("x", "y"), None, None)
+    on_face = str(output_layout) == "face"
+    out_spec = face_spec if on_face else batch_spec
+    out_sh = NamedSharding(mesh_xy, out_spec)
+    if has_dchi:
+        in_specs = (face_spec, face_spec, face_spec, P())
+        out_specs = (out_spec, out_spec)
+        out_shardings = (out_sh, out_sh)
+        donate = tuple(i for i, flg in ((1, donate_chi), (2, donate_dchi)) if flg) if on_face else ()
+    else:
+        in_specs = (face_spec, face_spec, P())
+        out_specs = out_spec
+        out_shardings = out_sh
+        donate = ((1,) if donate_chi else ((0,) if donate_h else ())) if on_face else ()
+
+    def _to_batch(arrs):
+        if p_size == 1:
+            return arrs
+        b_pad, m_loc, n_loc = arrs[0].shape
+        k_loc = b_pad // p_size
+        n_in = len(arrs)
+        cat = jax.lax.all_to_all(
+            jnp.concatenate(arrs, axis=2),
+            ("x", "y"), split_axis=0, concat_axis=0, tiled=True,
+        ).reshape(px, py, k_loc, m_loc, n_in, n_loc)
+        return tuple(
+            jnp.transpose(cat[:, :, :, :, idx, :], (2, 0, 3, 1, 4)).reshape(k_loc, px * m_loc, py * n_loc)
+            for idx in range(n_in)
+        )
+
+    def _to_face(arrs):
+        if p_size == 1:
+            return arrs
+        k_loc, m_full, n_full = arrs[0].shape
+        m_loc, n_loc = m_full // px, n_full // py
+        packed = [
+            jnp.transpose(
+                a.reshape(k_loc, px, m_loc, py, n_loc),
+                (1, 3, 0, 2, 4),
+            ).reshape(p_size * k_loc, m_loc, n_loc)
+            for a in arrs
+        ]
+        cat = jax.lax.all_to_all(
+            jnp.concatenate(packed, axis=2),
+            ("x", "y"), split_axis=0, concat_axis=0, tiled=True,
+        )
+        return tuple(cat[:, :, idx * n_loc : (idx + 1) * n_loc] for idx in range(len(arrs)))
+
+    def _body(*args):
+        pref_s = args[-1]
+        mats = _to_batch(args[:-1])
+        eye = jnp.eye(n_ext, dtype=mats[0].dtype)
+        if has_dchi:
+            wc_loc, dwc_loc = dyson_sym_pair(
+                mats[0], mats[1], mats[2],
+                n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
+            )
+            return _to_face((wc_loc, dwc_loc)) if on_face else (wc_loc, dwc_loc)
+        wc_loc = dyson_sym_wc(
+            mats[0], mats[1],
+            n=n_ext, pref=pref_s, mm=jnp.matmul, solve=solve_local, eye=eye,
+        )
+        return _to_face((wc_loc,))[0] if on_face else wc_loc
 
     return jax.jit(
-        jax.shard_map(_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
-        out_shardings=NamedSharding(mesh_xy, spec),
+        jax.shard_map(_body, mesh=mesh_xy, in_specs=in_specs, out_specs=out_specs, check_vma=False),
+        donate_argnums=donate,
+        out_shardings=out_shardings,
     )
 
 
@@ -360,12 +422,10 @@ def dyson_sym_1q_donated(
     from common import collectives
     from distrib_la import Plan as _DlaPlan, ROUTE_BATCH_RESHARD, plan as linalg_plan
 
+    from lxkit import memory as _lx_mem
+
     n_ext = int(n)
-    if room is None:
-        room_key = None
-    else:
-        r = int(room)
-        room_key = r if r < (1 << 28) else (r >> 28) << 28
+    room_key = None if room is None else _lx_mem.bucket(room, step=256 << 20)
     eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
     p = (
         lu_plan if lu_plan is not None else
@@ -449,13 +509,15 @@ def dyson_sym_1q_donated(
 
 def dyson_sym_sweep_1q(
     h_source,
-    chi_1q_fn,
+    chi_1q_fn=None,
     *,
     q_indices,
     n: int,
     pref: float,
     mesh_xy: Mesh,
     dchi_1q_fn=None,
+    chi_span_fn=None,
+    output_layout: str = "face",
     backend: str = "auto",
     batched_route: str = "auto",
     room: int | None = None,
@@ -469,32 +531,42 @@ def dyson_sym_sweep_1q(
     """Run a staged donated symmetric Dyson sweep over ``q_indices`` with optional ``F``-vacation.
 
     Whenever a room-sized ``B_q = k * P >= P`` batch fits in device room,
-    executes parallel rank-local ``ROUTE_BATCH_RESHARD`` LU batches (zero
-    per-q cuSOLVERMp NCCL overhead); otherwise falls back cleanly to 1-q
-    ``dyson_sym_1q_donated`` with single-negotiation cuSOLVERMp chunk room.
-    Vacates idle ``psi`` faces via :func:`gw.screening.vacate_psi_faces_for_class2`
-    whenever estimated peak exceeds ``vacate_threshold * budget``.  Returns
-    stacked face arrays ``(wc_all, dwc_all)`` (or ``wc_all`` if
-    ``dchi_1q_fn is None``), or ``None`` when ``on_q_solved(pos, q, wc_1q, dwc_1q)``
-    consumes each 1-q slice directly.
+    reshards ``(H, chi[, dchi])`` in ONE fused ``all_to_all``, runs all 7
+    matmuls + LU solve 100% rank-locally inside ONE ``shard_map`` (zero SUMMA
+    collectives), and returns either ``face`` or ``batch`` layout.  Otherwise
+    falls back cleanly to 1-q ``dyson_sym_1q_donated`` with single-negotiation
+    cuSOLVERMp chunk room.  Accepts either per-q ``chi_1q_fn`` / ``dchi_1q_fn``
+    or span-batched ``chi_span_fn(pos0, pos1) -> (chi_chunk, dchi_chunk)``.
     """
     from common import collectives
     from common.gpu_utils import device_budget_bytes
-    from distrib_la import (
-        Plan as _DlaPlan, ROUTE_BATCH_RESHARD, lu_workspace_bytes, mesh_platform,
-        plan as linalg_plan,
+    from common.q_sweep import (
+        choose_q_batch_width,
+        concat_face_q,
+        pad_face_q,
+        slice_face_q,
+        staged_q_sweep,
     )
-    from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
-    from .v_source import VSource, _concat_q_program, _slice_q_span_program
+    from distrib_la import (
+        Plan as _DlaPlan, ROUTE_BATCH_RESHARD, batch_layout as _to_batch_layout,
+        lu_workspace_bytes, mesh_platform, plan as linalg_plan,
+    )
+    from .screening import psi_face_bytes_per_rank
+    from .v_source import VSource
+    from lxkit import memory as _lx_mem
+
+    if chi_1q_fn is None and chi_span_fn is None:
+        raise ValueError("dyson_sym_sweep_1q requires chi_1q_fn or chi_span_fn")
+    if output_layout not in ("face", "batch"):
+        raise ValueError(
+            f"dyson_sym_sweep_1q: output_layout {output_layout!r}; expected 'face' or 'batch'"
+        )
 
     n_ext = int(n)
     q_list = [int(q) for q in q_indices]
+    n_q_list = len(q_list)
     v_h = VSource.of(h_source)
-    if room is None:
-        room_key = None
-    else:
-        r = int(room)
-        room_key = r if r < (1 << 28) else (r >> 28) << 28
+    room_key = None if room is None else _lx_mem.bucket(room, step=256 << 20)
     eff_route = ROUTE_BATCH_RESHARD if str(backend) == "off" else str(batched_route)
     p = linalg_plan(
         "solve_lu", mesh_xy, backend=str(backend), n=n_ext,
@@ -511,18 +583,11 @@ def dyson_sym_sweep_1q(
         )
     except Exception:
         avail_room = 0.0
-    n_q_list = len(q_list)
-    b_q = (
-        staged_batch_q_width(
-            n_q_list, n_ext, ranks, avail_room, matrices_per_q=6.0, max_mult=16,
-        )
-        if (
-            isinstance(p, _DlaPlan)
-            and eff_route != "distributed"
-            and (n_ext % px == 0)
-            and (n_ext % py == 0)
-        )
-        else 1
+
+    b_q = choose_q_batch_width(
+        n_q_list, n_ext, mesh_xy, avail_room,
+        matrices_per_q=6.0, max_mult=16,
+        allow_batch_reshard=bool(isinstance(p, _DlaPlan) and eff_route != "distributed"),
     )
     lu_ws_est = (
         int(lu_workspace_bytes(mesh_xy, n_ext, np.complex128, p.budget_bytes))
@@ -536,272 +601,204 @@ def dyson_sym_sweep_1q(
     else:
         est_peak_with_f = float(f_bytes) + 3.0 * float(tile_bytes) + float(lu_ws_est) + float(ctx_b)
 
+    use_direct_batch_out = bool(
+        output_layout == "batch" and on_q_solved is None and b_q > 1
+        and (n_q_list == b_q or (b_q > ranks and n_q_list == ranks))
+    )
+    rep0 = NamedSharding(mesh_xy, P())
+    pref_d = device_put_process_local_cached(np.complex128(pref), rep0) if b_q > 1 else None
     wc_parts: list = []
     dwc_parts: list = []
-    last_out = None
-    with vacate_psi_faces_for_class2(
-        wfns, mesh_xy,
-        estimated_peak_with_f=est_peak_with_f,
-        stage_label=(
-            f"tangential {b_q}-q batched symmetric Dyson" if b_q > 1
-            else "tangential 1-q symmetric Dyson"
-        ),
-        threshold=vacate_threshold,
-        _force=_force_vacate,
-    ):
-        posted = (
-            _post_cusolvermp_lu_chunk_room(
-                p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
-            )
-            if b_q == 1 else False
-        )
+    state = {"last_out": None, "has_slope": dchi_1q_fn is not None}
+    posted = False
+
+    def _gather_1q(fn, q_chunk, pos0: int, donate: bool):
+        parts: list = []
         try:
-            with v_h.open_session(q_list):
-                if b_q > 1:
-                    rep0 = NamedSharding(mesh_xy, P())
-                    pref_d = device_put_process_local_cached(np.complex128(pref), rep0)
-                    zero_i32 = device_put_process_local_cached(np.int32(0), rep0)
-                    prep_fn = _sym_dyson_prep_1q_program(
-                        mesh_xy, n_ext, donate_chi=True, batch_width=b_q,
-                    )
-                    fin_fn = _sym_dyson_finish_wc_1q_program(mesh_xy, n_ext, batch_width=b_q)
-                    add_hh_own_fn = _sym_dyson_add_hh_1q_program(
-                        mesh_xy, n_ext, consume_h=True, batch_width=b_q,
-                    )
-                    add_hh_keep_fn = _sym_dyson_add_hh_1q_program(
-                        mesh_xy, n_ext, consume_h=False, batch_width=b_q,
-                    )
-                    slope_fn = _sym_dyson_slope_1q_program(
-                        mesh_xy, n_ext, donate_w=True, donate_dchi=True, batch_width=b_q,
-                    )
-
-                    def _concat_and_release(parts_list, release_parts: bool):
-                        if len(parts_list) == 1:
-                            arr = parts_list[0]
-                            return arr if release_parts else jnp.copy(arr)
-                        out = _concat_q_program(mesh_xy, len(parts_list))(*parts_list)
-                        if release_parts:
-                            for _el in parts_list:
-                                if _el is not out:
-                                    collectives.release_host_spill(_el)
-                        return out
-
-                    for start in range(0, n_q_list, b_q):
-                        stop = min(n_q_list, start + b_q)
-                        q_chunk = q_list[start:stop]
-                        chunk_len = len(q_chunk)
-                        pad_rows = b_q - chunk_len
-                        h_work = chi_work = A_b = B_b = Y_b = wc_b = w_b = dchi_work = dwc_b = None
-                        owns_h_work = False
-                        chi_list: list = []
-                        dchi_list: list = []
-                        try:
-                            is_contig = (
-                                chunk_len == 1
-                                or q_chunk == list(range(q_chunk[0], q_chunk[0] + chunk_len))
-                            )
-                            if is_contig:
-                                h_raw = v_h.read_q_span(q_chunk[0], q_chunk[-1] + 1, mesh_xy)
-                                owns_h_raw = (not v_h.is_resident) or (h_raw is not v_h.source)
-                            else:
-                                h_parts = [v_h.read_1q(q_i, mesh_xy) for q_i in q_chunk]
-                                h_raw = _concat_and_release(h_parts, release_parts=True)
-                                owns_h_raw = True
-                            if pad_rows > 0:
-                                h_work = _pad_zero_q_program(mesh_xy, pad_rows)(h_raw)
-                                if owns_h_raw and h_work is not h_raw:
-                                    collectives.release_host_spill(h_raw)
-                                owns_h_work = True
-                            else:
-                                h_work = h_raw
-                                owns_h_work = owns_h_raw
-                            h_raw = None
-
-                            for i_c, q_i in enumerate(q_chunk):
-                                chi_list.append(chi_1q_fn(start + i_c, q_i))
-                            chi_raw = _concat_and_release(chi_list, release_parts=bool(donate_chi))
-                            chi_list.clear()
-                            if pad_rows > 0:
-                                chi_work = _pad_zero_q_program(mesh_xy, pad_rows)(chi_raw)
-                                if chi_work is not chi_raw:
-                                    collectives.release_host_spill(chi_raw)
-                            else:
-                                chi_work = chi_raw
-                            chi_raw = None
-
-                            A_b, B_b = prep_fn(h_work, chi_work, pref_d)
-                            if A_b is not chi_work and B_b is not chi_work:
-                                collectives.release_host_spill(chi_work)
-                            chi_work = None
-
-                            Y_b = p.batched(A_b, B_b, _route=ROUTE_BATCH_RESHARD)
-                            if Y_b is not A_b:
-                                collectives.release_host_spill(A_b)
-                            if Y_b is not B_b:
-                                collectives.release_host_spill(B_b)
-                            A_b = B_b = None
-
-                            wc_b = fin_fn(h_work, Y_b)
-                            if wc_b is not Y_b:
-                                collectives.release_host_spill(Y_b)
-                            Y_b = None
-
-                            if dchi_1q_fn is not None:
-                                w_b = (add_hh_own_fn if owns_h_work else add_hh_keep_fn)(h_work, wc_b)
-                                if owns_h_work and w_b is not h_work:
-                                    collectives.release_host_spill(h_work)
-                                h_work = None
-                                owns_h_work = False
-
-                                for i_c, q_i in enumerate(q_chunk):
-                                    dchi_list.append(dchi_1q_fn(start + i_c, q_i))
-                                dchi_raw = _concat_and_release(
-                                    dchi_list, release_parts=bool(donate_dchi),
-                                )
-                                dchi_list.clear()
-                                if pad_rows > 0:
-                                    dchi_work = _pad_zero_q_program(mesh_xy, pad_rows)(dchi_raw)
-                                    if dchi_work is not dchi_raw:
-                                        collectives.release_host_spill(dchi_raw)
-                                else:
-                                    dchi_work = dchi_raw
-                                dchi_raw = None
-
-                                dwc_b = slope_fn(w_b, dchi_work, pref_d)
-                                if dwc_b is not w_b:
-                                    collectives.release_host_spill(w_b)
-                                w_b = None
-                                if dwc_b is not dchi_work:
-                                    collectives.release_host_spill(dchi_work)
-                                dchi_work = None
-                            else:
-                                if owns_h_work and h_work is not None:
-                                    collectives.release_host_spill(h_work)
-                                h_work = None
-                                owns_h_work = False
-
-                            if on_q_solved is not None:
-                                sl1 = _slice_q_span_program(mesh_xy, 1)
-                                for i_c, q_i in enumerate(q_chunk):
-                                    qi_dev = device_put_process_local_cached(np.int32(i_c), rep0)
-                                    wc_i = sl1(wc_b, qi_dev)
-                                    dwc_i = None if dwc_b is None else sl1(dwc_b, qi_dev)
-                                    on_q_solved(start + i_c, q_i, wc_i, dwc_i)
-                                collectives.release_host_spill(wc_b)
-                                if dwc_b is not None:
-                                    collectives.release_host_spill(dwc_b)
-                                wc_b = dwc_b = None
-                            else:
-                                if pad_rows > 0:
-                                    sl_real = _slice_q_span_program(mesh_xy, chunk_len)
-                                    wc_real = sl_real(wc_b, zero_i32)
-                                    collectives.release_host_spill(wc_b)
-                                    wc_b = None
-                                    wc_parts.append(wc_real)
-                                    if dwc_b is not None:
-                                        dwc_real = sl_real(dwc_b, zero_i32)
-                                        collectives.release_host_spill(dwc_b)
-                                        dwc_b = None
-                                        dwc_parts.append(dwc_real)
-                                else:
-                                    wc_parts.append(wc_b)
-                                    wc_b = None
-                                    if dwc_b is not None:
-                                        dwc_parts.append(dwc_b)
-                                        dwc_b = None
-                        except BaseException:
-                            for _el in chi_list:
-                                if donate_chi:
-                                    collectives.release_host_spill(_el)
-                            for _el in dchi_list:
-                                if donate_dchi:
-                                    collectives.release_host_spill(_el)
-                            if owns_h_work and h_work is not None:
-                                collectives.release_host_spill(h_work)
-                            for _buf in (chi_work, A_b, B_b, Y_b, wc_b, w_b, dchi_work, dwc_b):
-                                if _buf is not None:
-                                    collectives.release_host_spill(_buf)
-                            raise
-                else:
-                    for pos, q in enumerate(q_list):
-                        h_1q = v_h.read_1q(q, mesh_xy)
-                        owns_h = not v_h.is_resident
-                        chi_1q = None
-                        try:
-                            chi_1q = chi_1q_fn(pos, q)
-                            dchi_loader = (
-                                None if dchi_1q_fn is None
-                                else (lambda _p=pos, _q=q: dchi_1q_fn(_p, _q))
-                            )
-                            res = dyson_sym_1q_donated(
-                                h_1q, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
-                                dchi_1q_fn=dchi_loader, lu_plan=p,
-                                donate_chi=donate_chi, donate_dchi=donate_dchi,
-                                consume_h=owns_h, post_chunk_room=False,
-                            )
-                        except BaseException:
-                            if donate_chi and chi_1q is not None:
-                                collectives.release_host_spill(chi_1q)
-                            raise
-                        finally:
-                            if owns_h:
-                                collectives.release_host_spill(h_1q)
-                        last_out = res
-                        if on_q_solved is not None:
-                            if posted and pos == n_q_list - 1:
-                                for _leaf in jax.tree.leaves(res):
-                                    if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
-                                        jax.block_until_ready(_leaf)
-                            if dchi_1q_fn is None:
-                                on_q_solved(pos, q, res, None)
-                            else:
-                                on_q_solved(pos, q, res[0], res[1])
-                        else:
-                            if dchi_1q_fn is None:
-                                wc_parts.append(res)
-                            else:
-                                wc_parts.append(res[0])
-                                dwc_parts.append(res[1])
+            for i_c, q_i in enumerate(q_chunk):
+                parts.append(fn(pos0 + i_c, q_i))
+            return concat_face_q(parts, mesh_xy, release_parts=bool(donate))
         except BaseException:
-            for _buf in wc_parts:
-                collectives.release_host_spill(_buf)
-            for _buf in dwc_parts:
-                collectives.release_host_spill(_buf)
-            wc_parts.clear()
-            dwc_parts.clear()
+            if donate:
+                for el in parts:
+                    collectives.release_host_spill(el)
             raise
-        finally:
-            if posted:
-                _active_exc = sys.exc_info()[1]
-                try:
-                    for _leaf in jax.tree.leaves(last_out):
-                        if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
-                            jax.block_until_ready(_leaf)
-                    if wc_parts and isinstance(wc_parts[-1], jax.Array) and not wc_parts[-1].is_deleted():
-                        jax.block_until_ready(wc_parts[-1])
-                    if dwc_parts and isinstance(dwc_parts[-1], jax.Array) and not dwc_parts[-1].is_deleted():
-                        jax.block_until_ready(dwc_parts[-1])
-                except BaseException:
-                    if _active_exc is None:
-                        raise
-                finally:
-                    p.chunk_room(n_ext, n_ext, None)
-    if on_q_solved is not None:
-        return None
-    if len(wc_parts) == 1:
-        wc_all = wc_parts[0]
-    else:
-        wc_all = jnp.concatenate(wc_parts, axis=0)
+
+    def _pad_owned(arr, target_b: int, owns: bool):
+        if arr is None or int(arr.shape[0]) >= target_b:
+            return arr, owns
+        padded = pad_face_q(arr, target_b, mesh_xy, mode="zero")
+        if owns and padded is not arr:
+            collectives.release_host_spill(arr)
+        return padded, True
+
+    def _step(chunk_in, q_chunk, pos_chunk, _reload):
+        h_work = chunk_in[0]
+        pos0, pos1 = pos_chunk[0], pos_chunk[-1] + 1
+        target_b = int(h_work.shape[0])
+        if b_q > 1:
+            chi_work = dchi_work = None
+            owns_chi = bool(donate_chi)
+            owns_dchi = bool(donate_dchi)
+            try:
+                if chi_span_fn is not None:
+                    raw = chi_span_fn(pos0, pos1)
+                    chi_work, dchi_work = raw if (isinstance(raw, tuple) and len(raw) == 2) else (raw, None)
+                    if dchi_work is None and dchi_1q_fn is not None:
+                        dchi_work = _gather_1q(dchi_1q_fn, q_chunk, pos0, donate_dchi)
+                        owns_dchi = True
+                else:
+                    chi_work = _gather_1q(chi_1q_fn, q_chunk, pos0, donate_chi)
+                    owns_chi = True
+                    if dchi_1q_fn is not None:
+                        dchi_work = _gather_1q(dchi_1q_fn, q_chunk, pos0, donate_dchi)
+                        owns_dchi = True
+                chi_work, owns_chi = _pad_owned(chi_work, target_b, owns_chi)
+                dchi_work, owns_dchi = _pad_owned(dchi_work, target_b, owns_dchi)
+                has_slope = dchi_work is not None
+                if has_slope:
+                    state["has_slope"] = True
+                prog = _fused_batch_sym_dyson_program(
+                    mesh_xy, n_ext, has_dchi=has_slope,
+                    output_layout=("batch" if use_direct_batch_out else "face"),
+                    donate_h=(not v_h.is_resident or h_work is not v_h.source),
+                    donate_chi=owns_chi, donate_dchi=bool(owns_dchi and dchi_work is not chi_work),
+                )
+                res = prog(h_work, chi_work, dchi_work, pref_d) if has_slope else prog(h_work, chi_work, pref_d)
+                out_ids = {id(x) for x in jax.tree.leaves(res)}
+                if owns_chi and chi_work is not None and id(chi_work) not in out_ids:
+                    collectives.release_host_spill(chi_work)
+                if owns_dchi and dchi_work is not None and id(dchi_work) not in out_ids:
+                    collectives.release_host_spill(dchi_work)
+                return res
+            except BaseException:
+                if owns_chi:
+                    collectives.release_host_spill(chi_work)
+                if owns_dchi:
+                    collectives.release_host_spill(dchi_work)
+                raise
+
+        q0 = q_chunk[0]
+        owns_h = (not v_h.is_resident) or (h_work is not v_h.source)
+        chi_1q = dchi_1q_val = None
+        try:
+            if chi_span_fn is not None:
+                raw = chi_span_fn(pos0, pos0 + 1)
+                chi_1q, dchi_1q_val = raw if (isinstance(raw, tuple) and len(raw) == 2) else (raw, None)
+                if dchi_1q_val is not None:
+                    state["has_slope"] = True
+            else:
+                chi_1q = chi_1q_fn(pos0, q0)
+            dchi_loader = (
+                None if (dchi_1q_val is not None or dchi_1q_fn is None)
+                else (lambda _p=pos0, _q=q0: dchi_1q_fn(_p, _q))
+            )
+            return dyson_sym_1q_donated(
+                h_work, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
+                dchi_1q=dchi_1q_val, dchi_1q_fn=dchi_loader, lu_plan=p,
+                donate_chi=donate_chi, donate_dchi=donate_dchi,
+                consume_h=owns_h, post_chunk_room=False,
+            )
+        except BaseException:
+            if donate_chi:
+                collectives.release_host_spill(chi_1q)
+            if donate_dchi:
+                collectives.release_host_spill(dchi_1q_val)
+            raise
+
+    def _on_done(res, q_chunk, pos_chunk):
+        state["last_out"] = res
+        has_pair = isinstance(res, tuple) and len(res) == 2
+        wc_b, dwc_b = res if has_pair else (res, None)
+        if on_q_solved is not None:
+            if posted and pos_chunk[-1] == n_q_list - 1:
+                for _leaf in jax.tree.leaves(res):
+                    if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
+                        jax.block_until_ready(_leaf)
+            if len(q_chunk) == 1:
+                on_q_solved(pos_chunk[0], q_chunk[0], wc_b, dwc_b)
+            else:
+                for i_c, q_i in enumerate(q_chunk):
+                    wc_i = slice_face_q(wc_b, i_c, 1, mesh_xy)
+                    dwc_i = None if dwc_b is None else slice_face_q(dwc_b, i_c, 1, mesh_xy)
+                    on_q_solved(pos_chunk[i_c], q_i, wc_i, dwc_i)
+                collectives.release_host_spill(wc_b)
+                if dwc_b is not None:
+                    collectives.release_host_spill(dwc_b)
+        else:
+            wc_parts.append(wc_b)
+            if dwc_b is not None:
+                dwc_parts.append(dwc_b)
+
+    try:
+        from .screening import vacate_psi_faces_for_class2
+        with vacate_psi_faces_for_class2(
+            wfns, mesh_xy,
+            estimated_peak_with_f=est_peak_with_f,
+            stage_label=(
+                f"tangential {b_q}-q fused local symmetric Dyson" if b_q > 1
+                else "tangential 1-q symmetric Dyson"
+            ),
+            threshold=vacate_threshold,
+            _force=_force_vacate,
+        ):
+            posted = (
+                _post_cusolvermp_lu_chunk_room(
+                    p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
+                )
+                if b_q == 1 else False
+            )
+            try:
+                staged_q_sweep(
+                    q_list, mesh_xy=mesh_xy, batch_q=b_q, pad_mode="zero",
+                    inputs=(v_h,), outputs=(), step_fn=_step, on_chunk_done=_on_done,
+                )
+            finally:
+                if posted:
+                    _active_exc = sys.exc_info()[1]
+                    try:
+                        for _leaf in jax.tree.leaves(state["last_out"]):
+                            if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
+                                jax.block_until_ready(_leaf)
+                        if wc_parts and isinstance(wc_parts[-1], jax.Array) and not wc_parts[-1].is_deleted():
+                            jax.block_until_ready(wc_parts[-1])
+                        if dwc_parts and isinstance(dwc_parts[-1], jax.Array) and not dwc_parts[-1].is_deleted():
+                            jax.block_until_ready(dwc_parts[-1])
+                    except BaseException:
+                        if _active_exc is None:
+                            raise
+                    finally:
+                        p.chunk_room(n_ext, n_ext, None)
+    except BaseException:
         for _buf in wc_parts:
             collectives.release_host_spill(_buf)
-    if dchi_1q_fn is None:
-        return wc_all
-    if len(dwc_parts) == 1:
-        dwc_all = dwc_parts[0]
-    else:
-        dwc_all = jnp.concatenate(dwc_parts, axis=0)
         for _buf in dwc_parts:
             collectives.release_host_spill(_buf)
+        wc_parts.clear()
+        dwc_parts.clear()
+        raise
+
+    if on_q_solved is not None:
+        return None
+    if use_direct_batch_out:
+        wc_all = wc_parts[0]
+        if not state["has_slope"]:
+            return wc_all
+        return wc_all, dwc_parts[0]
+    wc_all = concat_face_q(wc_parts, mesh_xy, release_parts=True)
+    if output_layout == "batch":
+        wc_b_out = _to_batch_layout(wc_all, mesh_xy)
+        if wc_b_out is not wc_all:
+            collectives.release_host_spill(wc_all)
+        wc_all = wc_b_out
+    if not state["has_slope"]:
+        return wc_all
+    dwc_all = concat_face_q(dwc_parts, mesh_xy, release_parts=True)
+    if output_layout == "batch":
+        dwc_b_out = _to_batch_layout(dwc_all, mesh_xy)
+        if dwc_b_out is not dwc_all:
+            collectives.release_host_spill(dwc_all)
+        dwc_all = dwc_b_out
     return wc_all, dwc_all
 
 
@@ -810,17 +807,14 @@ def dyson_a_build_q_block(
     tile_bytes: float,
     room_bytes: float | None = None,
 ) -> int:
-    """Room-aware Dyson A-build q-block width ``qb`` in ``[1, qc]``.
-
-    Scales the q-block cap with available device room
-    (``max(128 MiB, 0.15 * room)``) so multi-GB GPU pools batch multiple ``q``
-    parents per ``panel_matmul`` instead of collapsing to ``qb = 1`` at
-    ``M > 128 MiB``.
-    """
-    cap = float(128 << 20)
-    if room_bytes is not None and float(room_bytes) > 0.0:
-        cap = max(cap, 0.15 * float(room_bytes))
-    return max(1, min(int(qc), int(cap // max(1.0, float(tile_bytes)))))
+    """Room-aware Dyson A-build q-block width ``qb`` in ``[1, qc]``."""
+    from lxkit import memory
+    from runtime.tiles import tile_units
+    cap = memory.room_cap_bytes(
+        0.15, floor=128 << 20, ceil=1 << 50,
+        room_bytes=0 if room_bytes is None else room_bytes, snap=False,
+    )
+    return tile_units(tile_bytes, max(1, int(qc)), cap_bytes=cap)
 
 
 def dyson_panel_cap_bytes(
@@ -830,11 +824,12 @@ def dyson_panel_cap_bytes(
     width: int = 1,
 ) -> int:
     """Room-aware ``panel_matmul`` cap for Dyson A-build: ``min(2 * w * M, max(256 MiB, 0.10 * room))``."""
-    w = max(1, int(width))
-    cap = float(256 << 20)
-    if room_bytes is not None and float(room_bytes) > 0.0:
-        cap = max(cap, 0.10 * float(room_bytes))
-    return max(1, int(min(2.0 * float(w) * float(tile_bytes), cap)))
+    from lxkit import memory
+    cap = memory.room_cap_bytes(
+        0.10, floor=256 << 20, ceil=1 << 50,
+        room_bytes=0 if room_bytes is None else room_bytes, snap=False,
+    )
+    return max(1, int(min(2.0 * float(max(1, int(width))) * float(tile_bytes), float(cap))))
 
 
 def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
@@ -878,23 +873,9 @@ _PINNED_BURST_FLUSH_BYTES = PINNED_BURST_FLUSH_BYTES
 
 
 def _writer_d2h_done_on_submit(writer) -> bool:
-    """Return True when ``writer.submit()`` finishes GPU D2H synchronously (host-only async I/O).
-
-    Writers such as :meth:`file_io.slab_io.SlabIO.open_contig_writer`
-    (and :class:`gw.gw_output.DirectW0SlabWriter` backed by ``SlabIO(..., async_contig=True)``)
-    complete all GPU->host staging and free GPU buffers synchronously inside
-    ``submit()``, leaving only pure host ``os.pwrite`` on a background thread.
-    Flushing such writers before ``q + 1`` H2D or Dyson solve would serialize
-    disk writes with compute for zero GPU/pinned-memory benefit; instead they
-    drain only right before the next ``submit()`` and at loop end.
-    """
-    flag = getattr(writer, "d2h_done_on_submit", None)
-    if flag is not None:
-        return bool(flag)
-    pw = getattr(writer, "_posix_writer", None)
-    if pw is not None:
-        return bool(getattr(pw, "d2h_done_on_submit", False))
-    return False
+    """Return True when ``writer.submit()`` finishes GPU D2H synchronously (host-only async I/O)."""
+    from common.q_sweep import writer_d2h_done_on_submit
+    return writer_d2h_done_on_submit(writer)
 
 
 def _run_1q_host_staged_dyson(
@@ -917,17 +898,11 @@ def _run_1q_host_staged_dyson(
     donate_v: bool = False,
     sync_last_when_no_output: bool = False,
 ):
-    """Unified 1-q host-staged Dyson executor shared by local and distributed solvers.
-
-    Owns ``LoopProgress``, ``dyson.1q_{h2d,solve,d2h}`` timers, the PJRT
-    pinned-burst flush guard (:data:`_PINNED_BURST_FLUSH_BYTES`), pipelined
-    :class:`common.collectives.AsyncQHostWriter`, optional ``v_slice_fn(q)``
-    1-q Coulomb provider, progressive ``V``/``chi`` host release, and
-    exception-safe GPU cleanup.
-    """
-    import contextlib
+    """Unified 1-q host-staged Dyson executor routed through :func:`common.q_sweep.staged_q_sweep`."""
     from common import collectives
+    from common.q_sweep import staged_q_sweep
 
+    del n_ext, donate_v
     if not collectives.is_host_spill(chi_flat):
         raise ValueError(
             "_run_1q_host_staged_dyson requires host-staged chi0 (Tier 2); "
@@ -940,130 +915,85 @@ def _run_1q_host_staged_dyson(
     out_shape = tuple(int(s) for s in chi_flat.shape)
     nb = out_shape[0]
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
-    v_is_spill = (V_flat is not None) and collectives.is_host_spill(V_flat)
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    shard_bytes = 16 * (int(n_ext) // px) * (int(n_ext) // py)
-
     out_spill = (
         out_host if out_host is not None else
         (collectives.allocate_q_host_spill(out_shape, np.complex128, nat)
          if write_output else None)
     )
-    if async_writer is not None and out_spill is not None and hasattr(async_writer, "register_disk_spill"):
-        async_writer.register_disk_spill(out_spill)
-    writer_cm = (
-        contextlib.nullcontext(async_writer) if async_writer is not None
-        else collectives.AsyncQHostWriter(disk_spills=[out_spill])
-    )
-    prog = None
-    if progress_title and nb >= 1:
-        from common.progress import LoopProgress
-        prog = LoopProgress(
-            nb, title=progress_title, item_name="q-point",
-            max_updates=min(nb, 10), quiet_single=True,
-        )
-        prog.start()
-    with writer_cm as writer:
-        d2h_done_on_submit = _writer_d2h_done_on_submit(writer)
-        # Drain q-1 async D2H BEFORE q H2D when 1*M >= 512 MiB (avoid overlapping
-        # multi-GB D2H/H2D bursts in PJRT's pinned BFC pool) or when v_slice_fn
-        # may run GPU work (e.g. unfold_isdf_operator) during 1-q V staging.
-        # Skip BOTH pre-H2D and pre-solve flushes when the writer already completed
-        # GPU D2H inside submit() (pure host os.pwrite overlaps q+1 H2D & Dyson,
-        # flushing only right before the next submit() and at loop end).
-        flush_before_h2d = (not d2h_done_on_submit) and (
-            (shard_bytes >= _PINNED_BURST_FLUSH_BYTES) or (v_slice_fn is not None)
-        )
-        flush_before_solve = (not d2h_done_on_submit) and (not flush_before_h2d)
+    has_out = bool(write_output and out_spill is not None)
+    consume_idx = set()
+    if release_v_on_consume and v_slice_fn is None:
+        consume_idx.add(0)
+    if release_chi_on_consume:
+        consume_idx.add(1)
+
+    def _step(chunk_in, q_chunk, _pos_chunk, _reload):
+        q0 = q_chunk[0]
+        V_c = None
+        chi_c = chunk_in[1]
+        W_c = None
         try:
-            chi_is_disk = collectives.is_disk_spill(chi_flat)
-            if chi_is_disk and nb > 0:
-                chi_flat.prefetch(0)
-            for q0 in range(nb):
-                q1 = q0 + 1
-                if flush_before_h2d:
-                    with timing.section("dyson.1q_d2h"):
-                        writer.flush()
+            if v_slice_fn is not None:
+                with timing.section("dyson.1q_h2d"):
+                    V_c = v_slice_fn(q0)
+            else:
+                V_c = chunk_in[0]
+            with timing.section("dyson.1q_solve"):
+                W_c = solve_1q_fn(V_c, chi_c, pref)
+            if W_c is not chi_c:
+                collectives.release_host_spill(chi_c)
+            chi_c = None
+            if not pass_v_to_callback:
+                if W_c is not V_c:
+                    collectives.release_host_spill(V_c)
                 V_c = None
-                chi_c = None
-                W_c = None
-                owns_v_c = bool(v_slice_fn is not None or v_is_spill or donate_v)
-                try:
-                    with timing.section("dyson.1q_h2d"):
-                        if v_slice_fn is not None:
-                            V_c = v_slice_fn(q0)
-                        elif v_is_spill:
-                            V_c = collectives.slice_host_spill(V_flat, q0, q1)
-                            if release_v_on_consume and collectives.is_q_spill(V_flat):
-                                collectives.release_q_slice(V_flat, q0, q1)
-                        elif donate_v:
-                            V_c = jnp.copy(V_flat[q0:q1])
-                        else:
-                            V_c = V_flat[q0:q1]
-                        chi_c = collectives.slice_host_spill(chi_flat, q0, q1)
-                        if release_chi_on_consume and collectives.is_q_spill(chi_flat):
-                            collectives.release_q_slice(chi_flat, q0, q1)
-                        if chi_is_disk and q1 < nb:
-                            chi_flat.prefetch(q1)
-                    if flush_before_solve:
-                        # Drain q0-1 async D2H BEFORE peak solve -> 0 B net peak increase.
-                        with timing.section("dyson.1q_d2h"):
-                            writer.flush()
-                    with timing.section("dyson.1q_solve"):
-                        W_c = solve_1q_fn(V_c, chi_c, pref)
-                    if W_c is not chi_c:
-                        collectives.release_host_spill(chi_c)
-                    chi_c = None
-                    if not pass_v_to_callback:
-                        if owns_v_c and W_c is not V_c:
-                            collectives.release_host_spill(V_c)
-                        V_c = None
-                    if on_q_solved is not None:
-                        res = (
-                            on_q_solved(q0, W_c, V_c) if pass_v_to_callback
-                            else on_q_solved(q0, W_c)
-                        )
-                        if res is not None:
-                            if res is not W_c:
-                                collectives.release_host_spill(W_c)
-                            W_c = res
-                    if pass_v_to_callback:
-                        if owns_v_c and W_c is not V_c:
-                            collectives.release_host_spill(V_c)
-                        V_c = None
-                    if write_output and out_spill is not None:
-                        with timing.section("dyson.1q_d2h"):
-                            writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
-                    else:
-                        if (sync_last_when_no_output and q0 == nb - 1
-                                and not getattr(writer, "has_pending", bool(getattr(writer, "_pending", None)))):
-                            if (isinstance(W_c, jax.Array)
-                                    and not isinstance(W_c, jax.core.Tracer)
-                                    and not W_c.is_deleted()):
-                                jax.block_until_ready(W_c)
-                            else:
-                                # W_c was donated/deleted by on_q_solved; drain device stream cleanly.
-                                jax.effects_barrier()
+            if on_q_solved is not None:
+                res = (
+                    on_q_solved(q0, W_c, V_c) if pass_v_to_callback
+                    else on_q_solved(q0, W_c)
+                )
+                if res is not None:
+                    if res is not W_c:
                         collectives.release_host_spill(W_c)
-                    W_c = None
-                except BaseException:
-                    collectives.release_host_spill(W_c)
-                    if owns_v_c:
-                        collectives.release_host_spill(V_c)
-                    collectives.release_host_spill(chi_c)
-                    raise
-                if prog is not None:
-                    prog.step(
-                        count=q1 - q0,
-                        note=(f"q {q0 + 1}..{q1} / {nb}" if (q1 - q0) > 1 else None),
-                    )
-            with timing.section("dyson.1q_d2h"):
-                writer.flush()
-            if prog is not None:
-                prog.finish()
+                    W_c = res
+            if pass_v_to_callback:
+                if W_c is not V_c:
+                    collectives.release_host_spill(V_c)
+                V_c = None
+            if not has_out:
+                if (sync_last_when_no_output and q0 == nb - 1
+                        and not getattr(async_writer, "has_pending", bool(getattr(async_writer, "_pending", None)))):
+                    if (isinstance(W_c, jax.Array)
+                            and not isinstance(W_c, jax.core.Tracer)
+                            and not W_c.is_deleted()):
+                        jax.block_until_ready(W_c)
+                    else:
+                        jax.effects_barrier()
+                collectives.release_host_spill(W_c)
+                W_c = None
+            return W_c
         except BaseException:
-            writer.discard()
+            collectives.release_host_spill(W_c)
+            if v_slice_fn is not None:
+                collectives.release_host_spill(V_c)
             raise
+
+    staged_q_sweep(
+        range(nb),
+        mesh_xy=mesh_xy,
+        batch_q=1,
+        inputs=(None if v_slice_fn is not None else V_flat, chi_flat),
+        consume_inputs=frozenset(consume_idx),
+        outputs=((out_spill,) if has_out else ()),
+        step_fn=_step,
+        overlap_d2h=True,
+        async_writer=async_writer,
+        progress_title=progress_title,
+        timing_prefix="dyson.1q",
+        flush_before_h2d_hint=(v_slice_fn is not None),
+        pinned_burst_bytes=int(_PINNED_BURST_FLUSH_BYTES),
+        cleanup_outputs_on_error=(out_host is None),
+    )
     return out_spill
 
 
@@ -1087,11 +1017,8 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     if n_log > n_ext:
         raise ValueError(
             f"_get_w_solve_fn({mode}): n_rmu_logical={n_log} exceeds extent {n_ext}")
-    if mode != "distributed" or room is None:
-        room_key = None
-    else:
-        r = int(room)
-        room_key = r if r < (1 << 28) else (r >> 28) << 28
+    from lxkit import memory as _lx_mem
+    room_key = None if (mode != "distributed" or room is None) else _lx_mem.bucket(room, step=256 << 20)
     route_key = str(distrib_la_batched_route) if mode == "distributed" else ""
     qc_key = None if (mode != "distributed" or q_chunk is None) else max(1, int(q_chunk))
     cache_key = (mode, _mesh_key(mesh_xy), n_ext, n_log, route_key, room_key, qc_key)
@@ -1195,11 +1122,13 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     def _chunk_prep(width: int):
         fn = chunk_prep_cache.get(width)
         if fn is None:
-            @cuda_lhs_jit(mesh_xy, out_shardings=(nat, nat))
-            def _prep(V_all, W_all, pref, q0):
-                V_c = jax.lax.dynamic_slice_in_dim(V_all, q0, width, axis=0)
-                chi_c = jax.lax.dynamic_slice_in_dim(W_all, q0, width, axis=0)
-                return _ab_from_slices(V_c, chi_c, pref, width)
+            @cuda_lhs_jit(mesh_xy, donate_argnums=(0, 1), out_shardings=(nat, nat))
+            def _prep(V_c, chi_c, pref):
+                V_m = _mask_face(V_c)
+                chi_m = _mask_face(pref * chi_c)
+                panel_cap = dyson_panel_cap_bytes(tile_bytes, room_key, width=width)
+                prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
+                return _identity_minus(prod), V_m
             fn = chunk_prep_cache[width] = _prep
         return fn
 
@@ -1210,10 +1139,6 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         panel_cap = dyson_panel_cap_bytes(tile_bytes, room_key, width=1)
         prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
         return _identity_minus(prod), V_m
-
-    @partial(jax.jit, donate_argnums=(0,), out_shardings=nat)
-    def _chunk_write(W_all, W_c, q0):
-        return jax.lax.dynamic_update_slice_in_dim(W_all, W_c, q0, axis=0)
 
     def _post_dyson_chunk_room(eff_qc: int, *, keep_v: bool = False) -> bool:
         return _post_cusolvermp_lu_chunk_room(
@@ -1313,9 +1238,12 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 )
                 return out_arr
             # Resident q-chunked distributed Dyson: materialize only eff_qc parents
-            # in (A, B) plus C++ 1-q transpose scratch (d_A_col, d_B_col) and update chi_flat in place.
+            # (zero-padding a ragged tail to constant eff_qc to avoid a 2nd SUMMA/LU compile)
+            # and update chi_flat in place.
+            from common.q_sweep import pad_face_q, slice_face_q, update_face_q
+
             W_acc = chi_flat
-            rep0 = NamedSharding(mesh_xy, P())
+            prep_fixed = _chunk_prep(eff_qc)
             prog = None
             if progress_title and nb >= 1:
                 from common.progress import LoopProgress
@@ -1327,24 +1255,40 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             for q0 in range(0, nb, eff_qc):
                 w = min(eff_qc, nb - q0)
                 q1 = q0 + w
-                q0_i = device_put_process_local_cached(np.int32(q0), rep0)
-                A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
+                V_c = slice_face_q(V_flat, q0, w, mesh_xy)
+                chi_c = slice_face_q(W_acc, q0, w, mesh_xy)
+                if w < eff_qc:
+                    V_pad = pad_face_q(V_c, eff_qc, mesh_xy, mode="zero")
+                    if V_pad is not V_c:
+                        collectives.release_host_spill(V_c)
+                    V_c = V_pad
+                    chi_pad = pad_face_q(chi_c, eff_qc, mesh_xy, mode="zero")
+                    if chi_pad is not chi_c:
+                        collectives.release_host_spill(chi_c)
+                    chi_c = chi_pad
+                A_c, B_c = prep_fixed(V_c, chi_c, pref)
+                del V_c, chi_c
                 W_c = (
                     p.batched(A_c, B_c, donate=True)
                     if _p_accepts_donate else p.batched(A_c, B_c)
                 )
                 del A_c, B_c
+                if w < eff_qc:
+                    W_real = slice_face_q(W_c, 0, w, mesh_xy)
+                    if W_real is not W_c:
+                        collectives.release_host_spill(W_c)
+                else:
+                    W_real = W_c
                 is_last = (q0 + w >= nb)
                 if write_output:
-                    W_acc = _chunk_write(W_acc, W_c, q0_i)
+                    W_acc = update_face_q(W_acc, W_real, q0, mesh_xy)
                 elif (posted and is_last
-                      and isinstance(W_c, jax.Array)
-                      and not isinstance(W_c, jax.core.Tracer)
-                      and not W_c.is_deleted()):
-                    jax.block_until_ready(W_c)
-                if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                    W_c.delete()
-                del W_c
+                      and isinstance(W_real, jax.Array)
+                      and not isinstance(W_real, jax.core.Tracer)
+                      and not W_real.is_deleted()):
+                    jax.block_until_ready(W_real)
+                collectives.release_host_spill(W_real)
+                del W_c, W_real
                 if prog is not None:
                     prog.step(
                         count=w,

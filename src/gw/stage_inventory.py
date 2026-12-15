@@ -401,51 +401,59 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
     return resident, False
 
 
-def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
-               platform: str = "CUDA",
-               mesh_shape: tuple[int, int] | None = None) -> float:
-    """The Σ node's new bytes (``ppm_tau_kernel.sigma_pass_bytes``), every local row a cut."""
-    from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
+def _sigma_platform_spec(d: Deck, P: int, *, static: bool, platform: str = "CUDA",
+                         mesh_shape: tuple[int, int] | None = None,
+                         nb_override: int | None = None):
+    """Shared analytical Sigma sizes, orbit cuts, and kconv scratch builder for ``d`` at ``P``."""
     from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
     px, py = _mesh_shape(P, mesh_shape)
     u = _units(d, P, mesh_shape=mesh_shape)
     plat_u = str(platform or "CUDA").strip().upper()
     fused_w = plat_u == "CUDA"
-    # Match runtime mpa/sigma.py:3094-3108: ROCm k-box stores rows in kernel when
-    # kdft_kbox_refusal is empty (64 KiB LDS single arm); beyond kdft's verified
-    # range, ROCm falls back to hipFFT whose plan workspace prices one FFT batch.
     rocm_kbox_ok = (plat_u == "ROCM") and (kdft_kbox_refusal(d.kgrid, d.ns) == "")
     stores_rows_in_kernel = fused_w or rocm_kbox_ok
     rocm_hipfft_fallback = (
-        (plat_u == "ROCM")
-        and (not rocm_kbox_ok)
-        and (kdft_refusal(d.kgrid) != "")
+        (plat_u == "ROCM") and (not rocm_kbox_ok) and (kdft_refusal(d.kgrid) != "")
     )
-    # Wave 23 Sigma_x slices sum bands to occupied states (bounded by nb_qp).
     face_div = math.lcm(px, py)
     nb_qp_pad = _pad(max(1, d.nb_qp), face_div)
-    nb_eff = min(u["nb_face"], nb_qp_pad) if static else u["nb_face"]
-    sizes = dict(nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=nb_qp_pad,
-                 n_rmu=u["mu"], ns=d.ns, px=px, py=py,
-                 partner=int(d.trs and not static), static=static)
-    # Orbit cuts are a property of the centroid table; here every ``g``-th local row, at most
-    # 256 cuts a rank (the window search is quadratic in the cut count).
-    L = u["mu"] // px
-    g = max(1, -(-L // 256))
-    R, windows = sigma_row_plan(**sizes, cuts=lambda: range(g, L, g), fused_w=fused_w)
-    if fused_w:
-        scratch_fn = lambda rows: klead_unfold_scratch_bytes(
-            d.kgrid, d.ns, rows * (u["mu"] // py), optin=OPTIN_SMEM, fused_w=True)
-    elif rocm_hipfft_fallback:
-        scratch_fn = lambda rows: klead_unfold_scratch_bytes(
-            d.kgrid, d.ns, rows * (u["mu"] // py), optin=0, fused_w=False)
-    else:
-        scratch_fn = lambda _rows: 0
+    nb_eff = (
+        int(nb_override) if nb_override is not None
+        else (min(u["nb_face"], nb_qp_pad) if static else u["nb_face"])
+    )
+    sizes = dict(
+        nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=nb_qp_pad,
+        n_rmu=u["mu"], ns=d.ns, px=px, py=py, partner=int(d.trs and not static), static=bool(static),
+    )
+    mu_loc = max(1, u["mu"] // px)
+    g = max(1, -(-mu_loc // 256))
+    cuts_fn = lambda: range(g, mu_loc, g)
+
+    def scratch_for(nu_val: int):
+        if fused_w:
+            return lambda rows: klead_unfold_scratch_bytes(
+                d.kgrid, d.ns, int(rows) * int(nu_val), optin=OPTIN_SMEM, fused_w=True)
+        if rocm_hipfft_fallback:
+            return lambda rows: klead_unfold_scratch_bytes(
+                d.kgrid, d.ns, int(rows) * int(nu_val), optin=0, fused_w=False)
+        return lambda _rows: 0
+
+    return plat_u, u, sizes, fused_w, stores_rows_in_kernel, cuts_fn, scratch_for
+
+
+def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
+               platform: str = "CUDA",
+               mesh_shape: tuple[int, int] | None = None) -> float:
+    """The Σ node's new bytes (``ppm_tau_kernel.sigma_pass_bytes``), every local row a cut."""
+    from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
+    plat_u, u, sizes, fused_w, stores_rows_in_kernel, cuts_fn, scratch_for = _sigma_platform_spec(
+        d, P, static=static, platform=platform, mesh_shape=mesh_shape)
+    R, windows = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w)
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
         stores_rows_in_kernel=stores_rows_in_kernel, fused_w=fused_w,
         conj_on_load=(plat_u in ("CUDA", "ROCM")),
-        scratch=scratch_fn)
+        scratch=scratch_for(u["mu"] // sizes["py"]))
     return price["new"]
 
 
@@ -463,111 +471,30 @@ def sigma_subtile_2d_route(
     row_w_extra_col: float = 0.0,
     row_w_extra_const: float = 0.0,
 ) -> dict | None:
-    """Analytical 2D ``(N_mu, N_nu)`` sub-tile ``"axis"`` Sigma route mirroring ``choose_sigma_pole_slabs``."""
-    from gw.ppm_tau_kernel import _sigma_row_bytes, sigma_pass_bytes, sigma_row_plan
-    from gw.subtile_stream import plan_windows, select_subtile_2d_grid
-    from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
+    """Analytical 2D ``(N_mu, N_nu)`` sub-tile ``"axis"`` Sigma route via :func:`gw.ppm_tau_kernel.choose_sigma_subtile_plan`.
 
-    plat_u = str(platform or "CUDA").strip().upper()
-    if plat_u == "CPU":
-        return None
-    room_before_poles = float(budget) - float(base_no_poles)
-    if room_before_poles <= 0.0:
-        return None
-    px, py = _mesh_shape(P, mesh_shape)
-    u = _units(d, P, mesh_shape=mesh_shape)
-    mu_loc = max(1, u["mu"] // px)
-    nu_loc = max(1, u["mu"] // py)
-    fused_w = plat_u == "CUDA"
-    rocm_kbox_ok = (plat_u == "ROCM") and (kdft_kbox_refusal(d.kgrid, d.ns) == "")
-    stores_rows_in_kernel = fused_w or rocm_kbox_ok
-    rocm_hipfft_fallback = (
-        (plat_u == "ROCM")
-        and (not rocm_kbox_ok)
-        and (kdft_refusal(d.kgrid) != "")
-    )
-    face_div = math.lcm(px, py)
-    nb_qp_pad = _pad(max(1, d.nb_qp), face_div)
-    if nb_override is not None:
-        nb_eff = int(nb_override)
-    elif static:
-        nb_eff = min(u["nb_face"], nb_qp_pad)
-    else:
-        nb_eff = u["nb_face"]
-    sizes = dict(
-        nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=nb_qp_pad,
-        n_rmu=u["mu"], ns=d.ns, px=px, py=py, partner=int(d.trs and not static), static=bool(static),
-    )
-    g = max(1, -(-mu_loc // 256))
-    cuts_fn = lambda: range(g, mu_loc, g)
-    has_w_extra = (float(row_w_extra_col) > 0.0 or float(row_w_extra_const) > 0.0)
+    Delegates candidate search (including ``r_est = min(int(r_est), int(s_mu))``
+    height clamping) to the canonical Sigma sub-tile planner.
+    """
+    from gw.ppm_tau_kernel import choose_sigma_subtile_plan
 
-    def _w_extra_for(nu_val: int) -> int:
-        if not has_w_extra:
-            return 0
-        return int(math.ceil(
-            float(row_w_extra_col) * float(nu_val) + float(row_w_extra_const)
-        ))
-
-    def _scratch_for(nu_val: int):
-        if fused_w:
-            return lambda rows: klead_unfold_scratch_bytes(
-                d.kgrid, d.ns, int(rows) * int(nu_val), optin=OPTIN_SMEM, fused_w=True)
-        if rocm_hipfft_fallback:
-            return lambda rows: klead_unfold_scratch_bytes(
-                d.kgrid, d.ns, int(rows) * int(nu_val), optin=0, fused_w=False)
-        return lambda _rows: 0
-
-    row_plan_cache: dict[int, tuple[int, int]] = {}
-    est_cache: dict[tuple[int, int], tuple[int, float, float]] = {}
-
-    def _need_sig_sub(s_mu: int, s_nu: int) -> float:
-        rp = row_plan_cache.get(s_nu)
-        w_extra = _w_extra_for(s_nu)
-        if rp is None:
-            if has_w_extra:
-                row_b = _sigma_row_bytes(
-                    nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=nb_qp_pad,
-                    ns=d.ns, nu=int(s_nu), partner=int(d.trs and not static), static=bool(static),
-                    fused_w=fused_w,
-                ) + w_extra
-                r_e, w_e = plan_windows(mu_loc, row_b, cuts_fn)
-            else:
-                r_e, w_e = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w, nu_override=s_nu)
-            rp = row_plan_cache[s_nu] = (int(r_e), len(w_e))
-        r_est, p_est = rp
-        r_est = min(int(r_est), int(s_mu))
-        p_est = min(int(p_est), max(1, -(-int(s_mu) // max(1, r_est))))
-        pass_est = sigma_pass_bytes(
-            **sizes, R=r_est, passes=p_est, sum_layout="axis",
-            stores_rows_in_kernel=stores_rows_in_kernel, fused_w=fused_w,
-            conj_on_load=(plat_u in ("CUDA", "ROCM")),
-            local_rows_override=s_mu, nu_override=s_nu,
-            scratch=_scratch_for(s_nu),
-        )
-        poles_sub = float(pole_store) * (float(s_mu) / float(mu_loc)) * (float(s_nu) / float(nu_loc))
-        pass_new = float(pass_est["new"]) + float(r_est) * float(w_extra)
-        est_cache[(s_mu, s_nu)] = (r_est, poles_sub, pass_new)
-        return poles_sub + pass_new
-
-    sel = select_subtile_2d_grid(
-        mu_loc, nu_loc, need_bytes_fn=_need_sig_sub,
-        room_bytes=room_before_poles, safety=0.90, max_slabs=32,
-        headroom_target_bytes=max(0.0, 0.84 * float(budget) - float(base_no_poles)),
-        ns=d.ns,
-        n_tau_eff=(1 if static else None),
-    )
-    if sel is None:
-        return None
-    n_mu, n_nu, s_mu, s_nu = sel
-    r_est, poles_sub, pass_new = est_cache[(s_mu, s_nu)]
-    return dict(
-        subtile_2d=(n_mu, n_nu),
-        s_mu=s_mu,
-        s_nu=s_nu,
-        R=r_est,
-        poles_sub=poles_sub,
-        pass_new=pass_new,
+    plat_u, _, sizes, fused_w, stores_rows_in_kernel, cuts_fn, scratch_for = _sigma_platform_spec(
+        d, P, static=static, platform=platform, mesh_shape=mesh_shape, nb_override=nb_override)
+    return choose_sigma_subtile_plan(
+        analytical=True,
+        sizes=sizes,
+        kgrid=d.kgrid,
+        platform=plat_u,
+        base_no_poles=base_no_poles,
+        pole_store=pole_store,
+        budget_bytes=budget,
+        static=bool(static),
+        fused_w=fused_w,
+        stores_rows_in_kernel=stores_rows_in_kernel,
+        scratch_for=scratch_for,
+        cuts_fn=cuts_fn,
+        tangential_row_w_extra_col=row_w_extra_col,
+        tangential_row_w_extra_const=row_w_extra_const,
     )
 
 

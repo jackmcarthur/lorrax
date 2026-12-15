@@ -867,5 +867,5 @@ class ResponseGroupTree:
             groups = build(self.root)
             return [trim_causal(g, self.z[g['members']], self.lo, self.hi, self.rel_tol,
                                 self.decay_rate, self.max_kappa)
-                    if 'causal_orders' in g and g['count'] > RESPONSE_RULE_CAPACITY else g
+                    if 'causal_orders' in g and g['count'] >= 48 else g
                     for g in groups]

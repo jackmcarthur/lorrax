@@ -168,8 +168,10 @@ def _unpack(mesh, n_out, q, shapes, rects, tile, records16):
                                  check_vma=False))
 
 
-def _aligned(nbytes):
-    flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | getattr(mmap, "MAP_POPULATE", 0)
+def _aligned(nbytes, *, populate: bool = True):
+    flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+    if populate:
+        flags |= getattr(mmap, "MAP_POPULATE", 0)
     return mmap.mmap(-1, max(int(nbytes), mmap.PAGESIZE), flags=flags)
 
 
@@ -223,7 +225,7 @@ class _Store:
         self.path, self.host, self.view = Path(path), None, None
         self._scratch: RankLocalScratchFile | None = None
         if kind == "host":
-            self.host = _aligned(nbytes)
+            self.host = _aligned(nbytes, populate=False)
             self.view = np.frombuffer(self.host, dtype=np.uint8)
             self.reserved = False
             return
@@ -287,6 +289,25 @@ class _Store:
     def flush_eviction(self) -> None:
         if self._scratch is not None:
             self._scratch.flush_trailing_eviction()
+
+    def advise_dontneed(self, offset: int, length: int) -> int:
+        """Release page-aligned interior of ``[offset, offset + length)`` on host mmaps."""
+        if self.host is None or int(length) <= 0:
+            return 0
+        madv = getattr(self.host, "madvise", None)
+        flag = getattr(mmap, "MADV_DONTNEED", None)
+        if madv is None or flag is None:
+            return 0
+        page = int(mmap.PAGESIZE)
+        start = -(-int(offset) // page) * page
+        end = (int(offset) + int(length)) // page * page
+        if end <= start:
+            return 0
+        try:
+            madv(flag, start, end - start)
+            return int(end - start)
+        except (OSError, ValueError):
+            return 0
 
     def close(self):
         sc = self._scratch
@@ -596,7 +617,7 @@ class StreamedBank:
                 self._read_error = self._read_error or OSError(
                     f"GATE streamed_bank: {self.label} outputs {list(runs)} rows {q_span} unread: {exc!r}")
         self.seconds["wait"] += time.monotonic() - started
-        if then is not None:
+        if then is not None and self.kind != "host":
             ahead = (tuple((int(a), int(b)) for a, b in then[0]),
                      None if then[1] is None or tuple(then[1]) == (0, self.q) else tuple(int(v) for v in then[1]))
             if ahead not in self._ahead:
@@ -654,7 +675,16 @@ class StreamedBank:
             for d in self.devices:
                 store = self.stores[d]
                 if store.host is not None:
-                    local[d] = np.concatenate([store.view[first:first + length] for first, length in jobs])
+                    if not jobs:
+                        local[d] = store.view[0:0]
+                    elif len(jobs) == 1:
+                        first, length = jobs[0]
+                        local[d] = store.view[first:first + length]
+                    elif all(jobs[i][0] + jobs[i][1] == jobs[i + 1][0] for i in range(len(jobs) - 1)):
+                        first = jobs[0][0]
+                        local[d] = store.view[first:first + n]
+                    else:
+                        local[d] = np.concatenate([store.view[first:first + length] for first, length in jobs])
                     continue
                 fit = [i for i, buf in enumerate(self._free) if len(buf) >= n]
                 buf = self._free.pop(fit[0]) if fit else _aligned(n)
@@ -702,6 +732,42 @@ class StreamedBank:
             except BaseException:
                 pass                    # a guess nobody read
         self._free += [buf for buf in local.values() if isinstance(buf, mmap.mmap)]
+
+    def release_slab(self, q_span=None, *, runs=None) -> int:
+        """Advise the OS (``MADV_DONTNEED``) to reclaim physical RAM for consumed host slabs.
+
+        Accepts either ``runs=[(o0, o1), ...]`` (output-index ranges, e.g.
+        ``ResidentBankPayload``'s ``lead * nq + q`` layout) or ``q_span=(qa, qb)``
+        (row spans across all outputs of a multi-q ``StreamedBank``).  No-op on
+        file-backed or released stores.
+        """
+        if self._released or self.kind != "host":
+            return 0
+        self._drop_ahead()
+        if runs is not None:
+            ranges = [
+                (int(o0) * self.S, (int(o1) - int(o0)) * self.S)
+                for o0, o1 in runs if int(o1) > int(o0)
+            ]
+        elif q_span is not None:
+            qa, qb = max(0, int(q_span[0])), min(self.q, int(q_span[1]))
+            if qb <= qa:
+                return 0
+            if qa == 0 and qb == self.q:
+                ranges = [(0, self.nbytes)]
+            else:
+                ranges = [
+                    (o * self.S + self.starts[s] + qa * r * c * 16, (qb - qa) * r * c * 16)
+                    for o in range(self.n_out)
+                    for s, (r, c) in enumerate(self.shapes)
+                ]
+        else:
+            return 0
+        freed = 0
+        for store in self.stores.values():
+            for off, length in ranges:
+                freed += store.advise_dontneed(off, length)
+        return freed
 
     def release(self, *, suppress_error: bool = False, context_error: BaseException | None = None):
         if self._released:

@@ -716,7 +716,8 @@ def mesh_for(side):
 @pytest.mark.parametrize('side,packed',[(2,False),(3,False),(2,True),(3,True)])
 def test_device_producer_matches_literal_schur_and_sharded_writer(tmp_path,monkeypatch,side,packed):
     from gw import lr_channels as LC,w_isdf,restart_q_storage
-    from file_io.tagged_arrays import write_lr_channels_to_h5
+    from file_io.slab_io import SlabIO
+    from gw.gw_output import _write_lr_channels_on_slab_io
     from runtime import aot_memory
     mesh=mesh_for(side)
     nq,nl,logical=3,2,13
@@ -793,7 +794,8 @@ def test_device_producer_matches_literal_schur_and_sharded_writer(tmp_path,monke
     np.testing.assert_allclose(captured['P'],expectedP,rtol=3e-14,atol=3e-14)
     assert captured['n_rmu_logical']==logical
     path=tmp_path/'restart.h5'
-    write_lr_channels_to_h5(path,**captured)
+    with SlabIO(str(path), mode='a', mesh=captured['mesh']) as io:
+        _write_lr_channels_on_slab_io(io, **captured)
     with h5py.File(path) as f:
         np.testing.assert_allclose(f['W0_lr/Ft'][()],expected,rtol=3e-14,atol=3e-14)
         np.testing.assert_allclose(f['W0_lr/P'][()],expectedP,rtol=3e-14,atol=3e-14)
@@ -1232,7 +1234,6 @@ def test_faces_at_lattice_rows_match_the_explicit_sum(monkeypatch):
     import jax.numpy as jnp
     from jax.sharding import Mesh, NamedSharding
     from common import psi_G_store as G
-    from common.gvec_fft_box import lattice_phase_tile
     from common.gvec_fft_box import box_cells_to_miller
     from lxkit import memory
 
@@ -1302,17 +1303,9 @@ def test_faces_at_lattice_rows_match_the_explicit_sum(monkeypatch):
         faces(box_rows * (np.asarray(fine) // np.asarray(grid)), fine), on_box,
         rtol=0, atol=1e-13)
 
-    # On the box the tile is the box-residue formula it replaces, bit for bit.
-    g_signed, live = box_cells_to_miller(jnp.asarray(cells), grid, xp=jnp)
+    # box_cells_to_miller recovers signed Miller indices cleanly.
+    g_signed, _live = box_cells_to_miller(jnp.asarray(cells), grid, xp=jnp)
     np.testing.assert_array_equal(np.asarray(g_signed), miller)
-    n = jnp.asarray(grid, jnp.int32)
-    r = jnp.asarray(box_rows, jnp.int32)
-    g_box = jnp.stack(jnp.unravel_index(jnp.asarray(cells), grid), axis=-1)
-    frac = jnp.sum(jnp.mod(g_box[:, None, :] * r[None, :, :], n).astype(jnp.float64)
-                   / n.astype(jnp.float64), axis=-1)
-    np.testing.assert_array_equal(
-        np.asarray(lattice_phase_tile(g_signed, live, r, n)),
-        np.asarray(jnp.exp(2j * jnp.pi * frac)))
 
     # Rows need exactly one lattice; a lattice whose residues leave int32 refuses.
     with pytest.raises(ValueError, match='exactly one lattice'):

@@ -58,12 +58,15 @@ KEEP_DEVICE_BYTES = _DEFAULT_KEEP_DEVICE_BYTES  # default/override device cap; s
 
 def keep_device_budget_bytes(card_bytes: float | None = None, *, fraction: float = 0.25) -> float:
     """Dynamic per-device budget for ``ChunkMixer`` (honors explicit ``KEEP_DEVICE_BYTES`` overrides)."""
+    from runtime.tiles import static_cap_bytes
+    scaled = float(static_cap_bytes(
+        float(fraction), floor=1, ceil=1 << 50,
+        budget_bytes=0 if card_bytes is None else card_bytes,
+        snap=False, default=int(KEEP_DEVICE_BYTES),
+    ))
     if int(KEEP_DEVICE_BYTES) != _DEFAULT_KEEP_DEVICE_BYTES:
-        cur = float(KEEP_DEVICE_BYTES)
-        return cur if not card_bytes else min(cur, float(fraction) * float(card_bytes))
-    if card_bytes is not None and float(card_bytes) > 0.0:
-        return float(fraction) * float(card_bytes)
-    return float(KEEP_DEVICE_BYTES)
+        return min(float(KEEP_DEVICE_BYTES), scaled) if card_bytes else float(KEEP_DEVICE_BYTES)
+    return scaled
 
 
 def keep_host_budget_bytes(*, host_bytes: float | None = None, fraction: float = 0.25) -> float:
@@ -1798,9 +1801,11 @@ def _spread_mixed_row_step(
     n_k: int, ns: int, ng: int, nk_loc: int = 1, *, card_bytes: float | None = None,
 ) -> int:
     """Row batch size for :func:`spread_mixed` sized by real ``n_k`` (never ``nk_pad >= P``)."""
-    spread_budget = int(SPREAD_CHUNK_BYTES)
-    if card_bytes is not None and float(card_bytes) > 0.0:
-        spread_budget = max(spread_budget, min(2 << 30, int(0.05 * float(card_bytes))))
+    from runtime.tiles import static_cap_bytes
+    spread_budget = static_cap_bytes(
+        0.05, floor=int(SPREAD_CHUNK_BYTES), ceil=2 << 30,
+        budget_bytes=0 if card_bytes is None else card_bytes, snap=False,
+    )
     by_out = max(1, int(spread_budget // max(1, int(n_k) * int(ns) * int(ng) * 16)))
     by_h2d = max(1, int(_HOST_STAGE_BYTES // max(1, max(1, int(nk_loc)) * int(ns) * int(ng) * 16)))
     return max(1, min(by_out, by_h2d))

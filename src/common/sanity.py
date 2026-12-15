@@ -85,13 +85,10 @@ __all__ = [
     "report_hermitian_residual",
     "neg_q_index",
     "check_q_conjugate_reciprocity",
-    "check_q_conjugate_pair",
     "report_q_conjugate_residual",
     "report_parent_covariance",
     "check_positive",
     "check_in_range",
-    "check_sign",
-    "check_shape",
     "check_count",
 ]
 
@@ -790,81 +787,6 @@ def check_q_conjugate_reciprocity(
         name, dev, scale, print_fn=print_fn, rtol=rtol, verbose=verbose)
 
 
-def _pair_stats(a, b):
-    """``[max|A_q − conj(B_q)|, max|A|]`` over matching rows — ONE compiled module,
-    cached like :func:`_negq_stats`."""
-    import jax
-    import jax.numpy as jnp
-
-    key = ("pair", a.shape, str(a.dtype), getattr(a, "sharding", None),
-           getattr(b, "sharding", None))
-    fn = _NEGQ_STATS_CACHE.get(key)
-    if fn is None:
-        @jax.jit
-        def fn(m, mirror):
-            return jnp.stack([
-                jnp.max(jnp.abs(m - jnp.conj(mirror))).astype(jnp.float64),
-                jnp.max(jnp.abs(m)).astype(jnp.float64),
-            ])
-
-        _NEGQ_STATS_CACHE[key] = fn
-    return fn(a, b)
-
-
-def check_q_conjugate_pair(
-    name: str,
-    tensor: Any,
-    tensor_at_minus_q: Any,
-    *,
-    print_fn: Callable[..., Any] = print,
-    rtol: float = 1e-8,
-    verbose: bool = False,
-) -> bool:
-    """:func:`check_q_conjugate_reciprocity` on the rows of a q wedge.
-
-    ``tensor`` holds the wedge rows ``A_q`` and ``tensor_at_minus_q`` the
-    same operator's rows at −q, as the unfold builds them
-    (``QirrOperator.at_minus_q``).  An unfolded row ``S q`` is ``A_q``
-    permuted over centroids with unit phases, and its −q partner is
-    ``A_{−q}`` under the same action, so the full-zone maximum is taken on
-    the representatives; nothing the full-zone gate reads is lost, and the
-    full zone is never materialized.  Same verdict, message and ``rtol``.
-    """
-    if not sanity_enabled():
-        return True
-    if tuple(tensor.shape) != tuple(tensor_at_minus_q.shape):
-        raise ValueError(
-            f"check_q_conjugate_pair: {name} rows {tuple(tensor.shape)} and "
-            f"-q rows {tuple(tensor_at_minus_q.shape)} differ")
-    if _is_jax(tensor):
-        import jax
-
-        dev, scale = (float(v) for v in np.asarray(
-            jax.device_get(_pair_stats(tensor, tensor_at_minus_q))))
-    else:
-        arr, mirror = np.asarray(tensor), np.asarray(tensor_at_minus_q)
-        if int(arr.nbytes) > (64 << 20):
-            tile_elems = max(1, (16 << 20) // max(1, int(arr.dtype.itemsize)))
-            af = arr.reshape(-1)
-            mf = mirror.reshape(-1)
-            dev = 0.0
-            scale = 0.0
-            for off in range(0, int(af.size), tile_elems):
-                sub_a = af[off:off + tile_elems]
-                sub_m = mf[off:off + tile_elems]
-                d_c = float(np.max(np.abs(sub_a - np.conj(sub_m))))
-                s_c = float(np.max(np.abs(sub_a)))
-                if d_c > dev:
-                    dev = d_c
-                if s_c > scale:
-                    scale = s_c
-        else:
-            dev = float(np.max(np.abs(arr - np.conj(mirror))))
-            scale = float(np.max(np.abs(arr)))
-    return report_q_conjugate_residual(
-        name, dev, scale, print_fn=print_fn, rtol=rtol, verbose=verbose)
-
-
 def report_q_conjugate_residual(
     name: str,
     dev: float,
@@ -1083,95 +1005,6 @@ def check_in_range(
             f"[{amin:.4f}, {amax:.4f}]{suffix}).",
             print_fn=print_fn,
         )
-        return False
-    return True
-
-
-def check_sign(
-    name: str,
-    array: Any,
-    *,
-    expect: str = "negative",
-    print_fn: Callable[..., Any] = print,
-    tol: float = 0.0,
-    verbose: bool = False,
-) -> bool:
-    """Sign invariant on a physical array (e.g. Σ_x diagonal, occupied states).
-
-    The bare exchange self-energy ``Σ_x = −Σ_occ ⟨nk,mk'|V|mk',nk⟩`` is
-    strictly negative for every state in a converged calculation — it is a
-    negative-definite quadratic form.  A positive entry is not "a slightly
-    wrong number", it is a sign/conjugation/index error.
-    """
-    if not sanity_enabled():
-        return True
-    if expect not in ("negative", "positive"):
-        raise ValueError(f"check_sign: expect must be 'negative'/'positive', "
-                         f"got {expect!r}")
-    if _is_jax(array):
-        import jax
-        import jax.numpy as jnp
-        a_dev = jnp.real(array)
-        if a_dev.size == 0:
-            return True
-        bad_dev = (a_dev > float(tol)) if expect == "negative" \
-            else (a_dev < -float(tol))
-        stats = jnp.stack([
-            jnp.sum(bad_dev).astype(jnp.float64),
-            jnp.min(a_dev).astype(jnp.float64),
-            jnp.max(a_dev).astype(jnp.float64),
-        ])
-        n_bad_f, amin, amax = (
-            float(v) for v in np.asarray(jax.device_get(stats)))
-        if verbose:
-            print_fn(f"  sanity[{name}]: range [{amin:.4f}, {amax:.4f}], "
-                     f"expect {expect}")
-        if int(n_bad_f):
-            worst = amax if expect == "negative" else amin
-            warn(
-                f"{name}: {int(n_bad_f)} of {int(a_dev.size)} entries are not "
-                f"{expect} (worst {worst:.6f}).  This quantity is {expect} by "
-                f"construction — suspect a sign, conjugation or band-index "
-                f"slip.",
-                print_fn=print_fn,
-            )
-            return False
-        return True
-    a = np.real(np.asarray(array))
-    if a.size == 0:
-        return True
-    bad = (a > float(tol)) if expect == "negative" else (a < -float(tol))
-    n_bad = int(np.count_nonzero(bad))
-    if verbose:
-        print_fn(f"  sanity[{name}]: range [{a.min():.4f}, {a.max():.4f}], "
-                 f"expect {expect}")
-    if n_bad:
-        worst = float(a.flat[int(np.argmax(np.abs(np.where(bad, a, 0.0))))])
-        warn(
-            f"{name}: {n_bad} of {a.size} entries are not {expect} "
-            f"(worst {worst:.6f}).  This quantity is {expect} by "
-            f"construction — suspect a sign, conjugation or band-index slip.",
-            print_fn=print_fn,
-        )
-        return False
-    return True
-
-
-def check_shape(
-    name: str,
-    array: Any,
-    expected: tuple,
-    *,
-    print_fn: Callable[..., Any] = print,
-) -> bool:
-    """Shape invariant; ``None`` entries in ``expected`` are wildcards."""
-    if not sanity_enabled():
-        return True
-    got = tuple(int(v) for v in np.shape(array))
-    if len(got) != len(expected) or any(
-            e is not None and int(e) != g for e, g in zip(expected, got)):
-        warn(f"{name} has shape {got}, expected {tuple(expected)}.",
-             print_fn=print_fn)
         return False
     return True
 

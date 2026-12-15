@@ -67,25 +67,6 @@ def _concat_p_axis_4d_program(mesh_xy):
     return _cat
 
 
-def _resolve_spill_scratch_dir(*objs) -> str | None:
-    """Resolve explicit scratch directory from one or more QDiskSpill / DiskPoleStore objects."""
-    for obj in objs:
-        if obj is None:
-            continue
-        sdir = (
-            getattr(obj, "scratch_dir", None)
-            or getattr(obj, "_scratch_dir", None)
-            or getattr(getattr(obj, "_scratch", None), "scratch_dir", None)
-            or getattr(getattr(obj, "_scratch", None), "_scratch_dir", None)
-        )
-        if sdir:
-            return str(sdir)
-        p = getattr(obj, "path", None)
-        if p:
-            return os.path.dirname(os.path.abspath(os.fspath(p)))
-    return None
-
-
 class _SpilledPole4DSubtileSource:
     """Host-backed 2D sub-tile reader for resident 4D ``(n_p, n_q, mu, nu)`` poles.
 
@@ -107,16 +88,8 @@ class _SpilledPole4DSubtileSource:
 
         Avoids materializing full ``(1, Q, mu, mu)`` on GPU during ``_pack_pole_fields`` (SF-A).
         """
-        from common.collectives import (
-            allocate_q_disk_spill,
-            allocate_q_host_spill,
-            is_disk_spill,
-            is_q_spill,
-            release_host_spill,
-            release_q_slice,
-            slice_host_spill,
-            write_q_host_slice,
-        )
+        from common.collectives import is_disk_spill, is_q_spill, release_host_spill
+        from common.q_sweep import allocate_q_spill_output, staged_q_sweep
 
         inst = cls.__new__(cls)
         inst.mesh_xy = mesh_xy
@@ -139,34 +112,23 @@ class _SpilledPole4DSubtileSource:
             should_pack = (not is_omega) or (len(spill.shape) >= 3 and tuple(int(v) for v in spill.shape[-2:]) == (mu_can, mu_can))
             out_shape = (nq, n_pk, n_pk) if should_pack else tuple(int(v) for v in spill.shape)
             out_sh = sh_3d if should_pack else spill.sharding
-            if is_disk_spill(spill):
-                out_spill = allocate_q_disk_spill(
-                    out_shape, dt, out_sh,
-                    scratch_dir=_resolve_spill_scratch_dir(spill, host_pole_source),
-                    tag=("mpa_om_pack" if is_omega else "mpa_b_pack"),
-                )
-            else:
-                out_spill = allocate_q_host_spill(out_shape, dt, out_sh)
-            try:
-                for q in range(nq):
-                    sl = slice_host_spill(spill, q, q + 1)
-                    packed_q = None
-                    try:
-                        packed_q = mu_basis.pack_operator(sl, consume=True) if should_pack else sl
-                        write_q_host_slice(out_spill, q, packed_q, delete=True)
-                    finally:
-                        for _a in (packed_q, sl):
-                            if isinstance(_a, jax.Array) and not _a.is_deleted():
-                                _a.delete()
-                    if consume:
-                        release_q_slice(spill, q, q + 1)
-                if is_disk_spill(out_spill):
-                    out_spill.flush(agree=True)
-                if consume and is_disk_spill(spill):
-                    release_host_spill(spill)
-            except BaseException:
-                release_host_spill(out_spill)
-                raise
+            out_spill = allocate_q_spill_output(
+                out_shape, dt, out_sh,
+                force_disk=is_disk_spill(spill),
+                source_hint=(spill, host_pole_source),
+                tag=("mpa_om_pack" if is_omega else "mpa_b_pack"),
+            )
+            staged_q_sweep(
+                range(nq), mesh_xy=mesh_xy, batch_q=1,
+                inputs=(spill,),
+                consume_inputs=(frozenset({0}) if consume else frozenset()),
+                outputs=(out_spill,),
+                step_fn=lambda chunk_in, _qc, _pc, _r: (
+                    mu_basis.pack_operator(chunk_in[0], consume=True) if should_pack else chunk_in[0]
+                ),
+            )
+            if consume and is_disk_spill(spill):
+                release_host_spill(spill)
             return (sh_4d, [out_spill]), None
 
         inst._om_spills, inst._om_passthrough = _pack_1q_spill(host_pole_source.Omega, is_omega=True)
@@ -178,7 +140,7 @@ class _SpilledPole4DSubtileSource:
         if arr is None or int(arr.ndim) != 4:
             return None, arr
         from common.collectives import (
-            QHostSpill,
+            QSpillBase,
             allocate_q_host_spill,
             write_q_host_slice,
         )
@@ -189,7 +151,7 @@ class _SpilledPole4DSubtileSource:
         dt = np.dtype(arr.dtype)
         shards = arr.addressable_shards
         slice_1pq = _slice_1pq_4d_program()
-        spills: list[QHostSpill] = []
+        spills: list[QSpillBase] = []
         for p in range(n_p):
             spill = allocate_q_host_spill((n_q, n_mu, n_nu), dt, sh_3d)
             p_i = np.int32(p)
@@ -654,6 +616,168 @@ def _census_pole_chunk(
     return nf_om, nf_b, nf_d, nf_bres, n_bad, has_sel, a_min, a_max, g_min, g_max
 
 
+def _run_pole_census_reduction(
+    batch_iter,
+    branches,
+    *,
+    regularization_width_ry,
+    edge_factor,
+    extra_edges=None,
+    has_odd: bool = False,
+    pole_idx: int = 0,
+    io_err_guard=None,
+) -> dict:
+    """Shared host-chunk pole census, process all-gather, validation, and bound merge.
+
+    ``batch_iter`` yields ``(tasks, total_bytes)`` where each task is
+    ``(om_chunk, b_chunk, b_odd_chunk_or_none)``. Optional ``io_err_guard`` is
+    ``(is_io_err_fn, agree_err_fn)`` for deadlock-free disk error agreement before
+    the collective ``all_gather_processes``.
+    """
+    from common import collectives as _coll
+    from .sigma_windows import _geometry
+
+    _omega_max, _eta, _edges, selectors = _geometry(
+        branches, regularization_width_ry, edge_factor,
+    )
+    if extra_edges:
+        for edge in extra_edges:
+            for key, sel_b in pole_edge_selectors(edge):
+                selectors[key] = sel_b
+    sel_names = tuple(selectors.keys())
+    sel_bounds = tuple(np.asarray(selectors[k], dtype=np.float64) for k in sel_names)
+    real_g_ok = tuple(
+        bool(0.0 >= bnd[2] and 0.0 > bnd[3] and 0.0 < bnd[4] and 0.0 <= bnd[5])
+        for bnd in sel_bounds
+    )
+    n_sel = len(sel_names)
+    nf_om = nf_b = nf_d = nf_bres = n_bad = 0
+    has_sel = np.zeros(n_sel, dtype=bool)
+    a_min = np.full(n_sel, np.inf, dtype=np.float64)
+    a_max = np.full(n_sel, -np.inf, dtype=np.float64)
+    g_min = np.full(n_sel, np.inf, dtype=np.float64)
+    g_max = np.full(n_sel, -np.inf, dtype=np.float64)
+
+    pool: ThreadPoolExecutor | None = None
+    read_err: BaseException | None = None
+    try:
+        for tasks, batch_bytes in batch_iter:
+            if not tasks:
+                continue
+            if pool is None and len(tasks) > 1:
+                nw = _cpu_pool_workers(len(tasks), int(batch_bytes))
+                if nw > 1:
+                    pool = ThreadPoolExecutor(max_workers=nw)
+            if pool is not None and len(tasks) > 1:
+                res = list(pool.map(
+                    lambda t: _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok),
+                    tasks,
+                ))
+            else:
+                res = [
+                    _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok)
+                    for t in tasks
+                ]
+            for (c_nf_om, c_nf_b, c_nf_d, c_nf_bres, c_n_bad,
+                 c_has, c_amin, c_amax, c_gmin, c_gmax) in res:
+                nf_om += c_nf_om
+                nf_b += c_nf_b
+                nf_d += c_nf_d
+                nf_bres += c_nf_bres
+                n_bad += c_n_bad
+                if n_sel and bool(np.any(c_has)):
+                    has_sel |= c_has
+                    np.minimum(a_min, c_amin, out=a_min)
+                    np.maximum(a_max, c_amax, out=a_max)
+                    np.minimum(g_min, c_gmin, out=g_min)
+                    np.maximum(g_max, c_gmax, out=g_max)
+    except Exception as exc:  # noqa: BLE001
+        if io_err_guard is not None and io_err_guard[0](exc):
+            read_err = exc
+        else:
+            raise
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    if io_err_guard is not None:
+        io_err_guard[1](read_err)
+
+    payload_local = np.empty((n_sel + 1, 5), dtype=np.float64)
+    payload_local[0] = (nf_om, nf_b, nf_d, nf_bres, n_bad)
+    if n_sel:
+        payload_local[1:, 0] = has_sel.astype(np.float64)
+        payload_local[1:, 1], payload_local[1:, 2] = a_min, a_max
+        payload_local[1:, 3], payload_local[1:, 4] = g_min, g_max
+    all_payload = _coll.all_gather_processes(payload_local)
+    counts_glob = np.sum(all_payload[:, 0, :], axis=0, dtype=np.float64)
+    bad_ds = [
+        nm for nm, flg in (
+            ("Omega_p", int(counts_glob[0])),
+            ("B_p", int(counts_glob[1])),
+            ("B_odd_p", int(counts_glob[2]) if has_odd else 0),
+        )
+        if flg
+    ]
+    if bad_ds:
+        p_i = int(pole_idx)
+        raise ValueError(
+            "MPA streamed pole slab contains non-finite payload before window "
+            f"planning/execution: pole_range=[{p_i},{p_i + 1}), datasets={bad_ds}"
+        )
+    if int(counts_glob[3]):
+        raise ValueError(f"MPA fit contains {int(counts_glob[3])} nonfinite residues")
+    if int(counts_glob[4]):
+        raise ValueError(
+            f"MPA fit contains {int(counts_glob[4])} unsupported live poles with "
+            "Re Omega <= 0 or Im Omega > 0"
+        )
+    all_stats = all_payload[:, 1:, :]
+    return {
+        name: (
+            None if not bool(np.any(all_stats[:, s_idx, 0] > 0.5)) else (
+                float(np.min(all_stats[:, s_idx, 1])),
+                float(np.max(all_stats[:, s_idx, 2])),
+                float(np.min(all_stats[:, s_idx, 3])),
+                float(np.max(all_stats[:, s_idx, 4])),
+            )
+        )
+        for s_idx, name in enumerate(sel_names)
+    }
+
+
+def _resolve_logical_mu_mask(
+    mu_shape: tuple[int, int],
+    n_mu: int,
+    mesh_xy,
+    *,
+    already_packed: bool,
+    active_mask,
+    axis,
+    label: str = "MemoryPoleSource",
+) -> tuple[np.ndarray, bool]:
+    """Validate padded/packed ``mu`` extents and return ``(mask_1d, is_packed_mask)``."""
+    from runtime.padding import padded_mu_extent
+
+    if already_packed and active_mask is not None:
+        mask_np = np.asarray(active_mask, dtype=bool)
+        if mask_np.ndim != 1 or mu_shape != (mask_np.size, mask_np.size):
+            raise ValueError(
+                f"{label}: packed mu extent {mu_shape} does not match active_mask length {mask_np.size}"
+            )
+        if int(np.count_nonzero(mask_np)) != n_mu:
+            raise ValueError(
+                f"{label}: active_mask has {int(np.count_nonzero(mask_np))} active slots; expected n_mu = {n_mu}"
+            )
+        return mask_np, True
+    n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
+    if mu_shape != (n_pad, n_pad):
+        raise ValueError(
+            f"{label}: mu extent {mu_shape} is not the store's read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}"
+        )
+    return np.arange(n_pad) < n_mu, False
+
+
 class MemoryPoleSource:
     """Fitted poles handed to the Sigma executor in memory: PoleReader's batch interface, no store.
 
@@ -684,7 +808,6 @@ class MemoryPoleSource:
                  owns_disk_spills: bool | None = None):
         from common import collectives as _coll
         from file_io.mpa_store import refuse_bad_pole_fields
-        from runtime.padding import padded_mu_extent
 
         self.host_staged = bool(host_staged)
         self.owns_disk_spills = False
@@ -713,43 +836,27 @@ class MemoryPoleSource:
                 )
             shape = (1, *raw_shape)
             sharding_3d = NamedSharding(mesh_xy, P(None, "x", "y"))
-            if self.already_packed and active_mask is not None:
-                mask_np = np.asarray(active_mask, dtype=bool)
-                if mask_np.ndim != 1 or shape[2:] != (mask_np.size, mask_np.size):
-                    raise ValueError(
-                        f"MemoryPoleSource: packed mu extent {shape[2:]} does not match "
-                        f"active_mask length {mask_np.size}"
-                    )
-                if int(np.count_nonzero(mask_np)) != n_mu:
-                    raise ValueError(
-                        f"MemoryPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
-                        f"active slots; expected n_mu = {n_mu}"
-                    )
-                mask_1d = mask_np
-            else:
-                n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
-                if shape[2:] != (n_pad, n_pad):
-                    raise ValueError(
-                        f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
-                        f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}"
-                    )
-                mask_1d = np.arange(n_pad) < n_mu
+            mask_1d, _ = _resolve_logical_mu_mask(
+                shape[2:], n_mu, mesh_xy,
+                already_packed=self.already_packed, active_mask=active_mask, axis=axis,
+            )
+
+            from common.q_sweep import allocate_q_spill_output, is_writable_q_spill, staged_q_sweep
 
             nq_tot = raw_shape[0]
             def _alloc_pole_dst(src, tag: str):
-                if _coll.is_disk_spill(src):
-                    return _coll.allocate_q_disk_spill(
-                        raw_shape, src.dtype, sharding_3d,
-                        scratch_dir=_resolve_spill_scratch_dir(src, Omega_p, B_p, B_odd_p),
-                        tag=tag,
-                    )
-                return _coll.allocate_q_host_spill(raw_shape, src.dtype, sharding_3d)
+                return allocate_q_spill_output(
+                    raw_shape, src.dtype, sharding_3d,
+                    force_disk=_coll.is_disk_spill(src),
+                    source_hint=(src, Omega_p, B_p, B_odd_p),
+                    tag=tag,
+                )
 
             _owned_dsts: list = []
             om_dst = b_dst = d_dst = None
             try:
-                if consume and not isinstance(Omega_p, _coll.QDiskSpillRowView) and not isinstance(B_p, _coll.QDiskSpillRowView) and (
-                    B_odd_p is None or not isinstance(B_odd_p, _coll.QDiskSpillRowView)
+                if consume and is_writable_q_spill(Omega_p) and is_writable_q_spill(B_p) and (
+                    B_odd_p is None or is_writable_q_spill(B_odd_p)
                 ):
                     om_dst, b_dst, d_dst = Omega_p, B_p, B_odd_p
                 else:
@@ -761,163 +868,10 @@ class MemoryPoleSource:
                         d_dst = _alloc_pole_dst(B_odd_p, "pole_bodd")
                         _owned_dsts.append(d_dst)
 
-                _sharding_cpu_ok = (
-                    Omega_p.sharding == sharding_3d
-                    and B_p.sharding == sharding_3d
-                    and (B_odd_p is None or B_odd_p.sharding == sharding_3d)
-                    and set(mesh_xy.axis_names) == {"x", "y"}
-                    and (int(mesh_xy.devices.size) == int(jax.device_count())
-                         or _coll.process_count() <= 1)
-                )
-                _can_cpu_mask = (
-                    _sharding_cpu_ok
-                    and _coll.is_ram_q_host_spill(Omega_p)
-                    and _coll.is_ram_q_host_spill(B_p)
-                    and (B_odd_p is None or _coll.is_ram_q_host_spill(B_odd_p))
-                )
-                _can_cpu_disk_mask = (
-                    _sharding_cpu_ok
-                    and (not _can_cpu_mask)
-                    and _coll.is_q_spill(Omega_p)
-                    and _coll.is_q_spill(B_p)
-                    and (B_odd_p is None or _coll.is_q_spill(B_odd_p))
-                )
-                if _can_cpu_mask:
-                    idx_map = sharding_3d.addressable_devices_indices_map(raw_shape)
-                    dev_masks = {}
-                    for dev, slices in idx_map.items():
-                        rm = mask_1d[slices[1]]
-                        cm = mask_1d[slices[2]]
-                        dev_masks[dev] = (rm, cm, bool(np.all(rm)), bool(np.all(cm)))
-
-                    def _prepare_host_buf(buf, rm, cm, all_r, all_c, in_place: bool):
-                        arr = np.asarray(buf)
-                        if in_place:
-                            if (all_r and all_c) or arr.flags.writeable:
-                                return arr
-                            # Read-only input with padding: check in threaded 16 MiB chunks so
-                            # GPU-zeroed poles take 0 copies and 0 single-threaded host scans.
-                            loc_r = int(arr.shape[1])
-                            loc_c = int(arr.shape[2])
-                            step_r = max(1, (16 << 20) // max(1, loc_c * int(arr.dtype.itemsize)))
-                            chk_tasks = [
-                                (arr[:, r0:min(loc_r, r0 + step_r), :],
-                                 rm[r0:min(loc_r, r0 + step_r)], cm, all_r, all_c)
-                                for r0 in range(0, loc_r, step_r)
-                            ]
-                            nw_chk = _cpu_pool_workers(len(chk_tasks), int(arr.nbytes))
-                            if nw_chk > 1:
-                                with ThreadPoolExecutor(max_workers=nw_chk) as pool:
-                                    dirty = any(pool.map(lambda t: _pad_chunk_has_nonzero(*t), chk_tasks))
-                            else:
-                                dirty = any(_pad_chunk_has_nonzero(*t) for t in chk_tasks)
-                            if not dirty:
-                                return arr
-                        out_arr = np.empty(arr.shape, dtype=arr.dtype, order="C")
-                        _coll._parallel_copy_2d(out_arr, arr)
-                        return out_arr
-
-                    _CPU_CHUNK_BYTES = 16 * 1024 * 1024
-                    local_counts = np.zeros((nq_tot, 2), dtype=np.int64)
-                    val_tasks: list[tuple] = []
-                    total_scan_bytes = 0
-                    for q in range(nq_tot):
-                        om_slot = _coll.q_host_spill_slot(Omega_p, q)
-                        b_slot = _coll.q_host_spill_slot(B_p, q)
-                        d_slot = None if B_odd_p is None else _coll.q_host_spill_slot(B_odd_p, q)
-                        if om_slot is None or b_slot is None or (B_odd_p is not None and d_slot is None):
-                            raise RuntimeError(
-                                f"QHostSpill slot q={q} is unallocated or was already released"
-                            )
-                        if not consume:
-                            _coll.init_q_host_spill_slot(om_dst, q)
-                            _coll.init_q_host_spill_slot(b_dst, q)
-                            if d_dst is not None:
-                                _coll.init_q_host_spill_slot(d_dst, q)
-                        for dev, om_buf in om_slot.items():
-                            rm, cm, all_r, all_c = dev_masks[dev]
-                            om_arr = _prepare_host_buf(om_buf, rm, cm, all_r, all_c, bool(consume))
-                            b_arr = _prepare_host_buf(b_slot[dev], rm, cm, all_r, all_c, bool(consume))
-                            d_arr = (
-                                None if d_slot is None else
-                                _prepare_host_buf(d_slot[dev], rm, cm, all_r, all_c, bool(consume))
-                            )
-                            _coll.set_q_host_spill_shard(om_dst, q, dev, om_arr)
-                            _coll.set_q_host_spill_shard(b_dst, q, dev, b_arr)
-                            if d_dst is not None and d_arr is not None:
-                                _coll.set_q_host_spill_shard(d_dst, q, dev, d_arr)
-
-                            local_rows = int(om_arr.shape[1])
-                            local_cols = int(om_arr.shape[2])
-                            chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
-                            total_scan_bytes += (
-                                int(om_arr.nbytes) + int(b_arr.nbytes)
-                                + (0 if d_arr is None else int(d_arr.nbytes))
-                            )
-                            need_zero = (
-                                (not all_r or not all_c)
-                                and (
-                                    om_arr.flags.writeable
-                                    or b_arr.flags.writeable
-                                    or (d_arr is not None and d_arr.flags.writeable)
-                                )
-                            )
-                            for r0 in range(0, local_rows, chunk_rows):
-                                r1 = min(local_rows, r0 + chunk_rows)
-                                val_tasks.append((
-                                    q,
-                                    om_arr[:, r0:r1, :],
-                                    b_arr[:, r0:r1, :],
-                                    None if d_arr is None else d_arr[:, r0:r1, :],
-                                    rm[r0:r1],
-                                    cm,
-                                    True if not need_zero else all_r,
-                                    True if not need_zero else all_c,
-                                ))
-                    n_workers = _cpu_pool_workers(len(val_tasks), total_scan_bytes)
-                    if n_workers > 1:
-                        with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                            val_results = list(
-                                pool.map(
-                                    lambda t: _zero_and_validate_pole_chunk(
-                                        t[1], t[2], t[3], t[4], t[5], t[6], t[7]
-                                    ),
-                                    val_tasks,
-                                )
-                            )
-                    else:
-                        val_results = [
-                            _zero_and_validate_pole_chunk(
-                                t[1], t[2], t[3], t[4], t[5], t[6], t[7]
-                            )
-                            for t in val_tasks
-                        ]
-                    for (q, *_), (nf_c, bc_c) in zip(val_tasks, val_results):
-                        local_counts[q, 0] += nf_c
-                        local_counts[q, 1] += bc_c
-                    local_totals = np.asarray(
-                        [int(local_counts[:, 0].sum()), int(local_counts[:, 1].sum())],
-                        dtype=np.int64,
-                    )
-                    global_totals = np.sum(
-                        _coll.all_gather_processes(local_totals), axis=0, dtype=np.int64)
-                    if int(global_totals[0]) or int(global_totals[1]):
-                        global_counts = np.sum(
-                            _coll.all_gather_processes(local_counts), axis=0, dtype=np.int64)
-                        for q in range(nq_tot):
-                            where = f"MemoryPoleSource[host_staged, q={q}]"
-                            n_nf = int(global_counts[q, 0])
-                            n_bc = int(global_counts[q, 1])
-                            if n_nf:
-                                raise ValueError(
-                                    f"{where} refuses {n_nf} non-finite pole/residue elements")
-                            if n_bc:
-                                raise ValueError(
-                                    f"{where} refuses {n_bc} live poles with Re Omega <= 0 "
-                                    "or Im Omega > 0")
-                elif _can_cpu_disk_mask:
-                    # Single-pass CPU disk-spill streaming via get_slot_host + 1-slot prefetch
-                    # (0 GPU round-trips, O(1 slot) host RAM).
+                if _coll.can_stream_host_disjoint(
+                    (Omega_p, B_p, B_odd_p), mesh_xy,
+                    required_spec=P(None, "x", "y"), require_mesh_match=True,
+                ):
                     idx_map = sharding_3d.addressable_devices_indices_map(raw_shape)
                     dev_masks = {}
                     for dev, slices in idx_map.items():
@@ -926,117 +880,93 @@ class MemoryPoleSource:
                         dev_masks[dev] = (rm, cm, bool(np.all(rm)), bool(np.all(cm)))
 
                     _CPU_CHUNK_BYTES = 16 * 1024 * 1024
-                    _disk_srcs = [
-                        _s for _s in (Omega_p, B_p, B_odd_p)
-                        if _s is not None and _coll.is_disk_spill(_s)
-                    ]
-                    for _s in _disk_srcs:
-                        _s.flush(agree=True)
-                    if nq_tot > 0:
-                        for _s in _disk_srcs:
-                            _s.prefetch(0)
 
-                    def _slot_is_dirty(arr: np.ndarray, rm, cm, all_r: bool, all_c: bool) -> bool:
+                    def _slot_is_dirty(arr: np.ndarray, rm, cm, all_r: bool, all_c: bool, pool) -> bool:
                         if all_r and all_c:
                             return False
-                        loc_r = int(arr.shape[1])
-                        loc_c = int(arr.shape[2])
+                        loc_r, loc_c = int(arr.shape[1]), int(arr.shape[2])
                         step_r = max(1, _CPU_CHUNK_BYTES // max(1, loc_c * int(arr.dtype.itemsize)))
-                        for r0 in range(0, loc_r, step_r):
-                            if _pad_chunk_has_nonzero(arr[:, r0:min(loc_r, r0 + step_r), :],
-                                                      rm[r0:min(loc_r, r0 + step_r)], cm, all_r, all_c):
-                                return True
-                        return False
+                        chk_tasks = [
+                            (arr[:, r0:min(loc_r, r0 + step_r), :],
+                             rm[r0:min(loc_r, r0 + step_r)], cm, all_r, all_c)
+                            for r0 in range(0, loc_r, step_r)
+                        ]
+                        if pool is not None and len(chk_tasks) > 1:
+                            from concurrent.futures import wait
+                            futs = []
+                            try:
+                                futs = [pool.submit(_pad_chunk_has_nonzero, *t) for t in chk_tasks]
+                                return any(f.result() for f in futs)
+                            finally:
+                                if futs:
+                                    wait(futs)
+                        return any(_pad_chunk_has_nonzero(*t) for t in chk_tasks)
 
                     local_counts = np.zeros((nq_tot, 2), dtype=np.int64)
-                    om_inplace = (om_dst is Omega_p)
-                    b_inplace = (b_dst is B_p)
-                    d_inplace = (d_dst is B_odd_p)
+                    om_inplace, b_inplace, d_inplace = (om_dst is Omega_p), (b_dst is B_p), (d_dst is B_odd_p)
                     om_is_disk = _coll.is_disk_spill(Omega_p)
                     b_is_disk = _coll.is_disk_spill(B_p)
-                    d_is_disk = (B_odd_p is not None and _coll.is_disk_spill(B_odd_p))
+                    d_is_disk = B_odd_p is not None and _coll.is_disk_spill(B_odd_p)
                     om_dst_disk = _coll.is_disk_spill(om_dst)
                     b_dst_disk = _coll.is_disk_spill(b_dst)
-                    d_dst_disk = (d_dst is not None and _coll.is_disk_spill(d_dst))
-
+                    d_dst_disk = d_dst is not None and _coll.is_disk_spill(d_dst)
                     _sample_bytes = (
                         int(raw_shape[1]) * int(raw_shape[2]) * 16 * (3 if B_odd_p is not None else 2)
                         // max(1, int(mesh_xy.devices.size))
                     )
-                    _n_slot_workers = _cpu_pool_workers(max(2, _sample_bytes // _CPU_CHUNK_BYTES), _sample_bytes)
-                    _slot_pool = ThreadPoolExecutor(max_workers=_n_slot_workers) if _n_slot_workers > 1 else None
+                    _n_workers = _cpu_pool_workers(
+                        max(2, (_sample_bytes * max(1, nq_tot)) // _CPU_CHUNK_BYTES),
+                        _sample_bytes * max(1, nq_tot),
+                    )
+                    _slot_pool = ThreadPoolExecutor(max_workers=_n_workers) if _n_workers > 1 else None
                     try:
-                        for q in range(nq_tot):
-                            om_slot = Omega_p.get_slot_host(q, agree=True) if om_is_disk else _coll.q_host_spill_slot(Omega_p, q)
-                            b_slot = B_p.get_slot_host(q, agree=True) if b_is_disk else _coll.q_host_spill_slot(B_p, q)
-                            d_slot = (
-                                None if B_odd_p is None else
-                                (B_odd_p.get_slot_host(q, agree=True) if d_is_disk else _coll.q_host_spill_slot(B_odd_p, q))
-                            )
-                            if om_slot is None or b_slot is None or (B_odd_p is not None and d_slot is None):
-                                raise RuntimeError(f"QSpill slot q={q} is unallocated or was already released")
-                            if q + 1 < nq_tot:
-                                for _s in _disk_srcs:
-                                    _s.prefetch(q + 1)
+                        def _prep_field(buf, is_disk: bool, in_place: bool, dst_disk: bool,
+                                        rm, cm, all_r: bool, all_c: bool, cur_write: bool):
+                            arr = np.asarray(buf)
+                            need_w = cur_write
+                            if not is_disk and not (in_place and all_r and all_c):
+                                if (not in_place) or (
+                                    not arr.flags.writeable
+                                    and _slot_is_dirty(arr, rm, cm, all_r, all_c, _slot_pool)
+                                ):
+                                    c_arr = np.empty(arr.shape, dtype=arr.dtype, order="C")
+                                    _coll._parallel_copy_2d(c_arr, arr)
+                                    arr = c_arr
+                            if in_place and dst_disk and not need_w:
+                                if _slot_is_dirty(arr, rm, cm, all_r, all_c, _slot_pool):
+                                    need_w = True
+                            return arr, need_w
 
-                            om_out_map: dict = {}
-                            b_out_map: dict = {}
-                            d_out_map: dict = {}
-                            om_need_write = not om_inplace
-                            b_need_write = not b_inplace
-                            d_need_write = (d_dst is not None and not d_inplace)
-                            if not om_inplace and not om_dst_disk:
-                                _coll.init_q_host_spill_slot(om_dst, q)
-                            if not b_inplace and not b_dst_disk:
-                                _coll.init_q_host_spill_slot(b_dst, q)
-                            if d_dst is not None and not d_inplace and not d_dst_disk:
-                                _coll.init_q_host_spill_slot(d_dst, q)
-
+                        for q, (om_slot, b_slot, d_slot) in _coll.iter_q_spill_slots(
+                            Omega_p, B_p, B_odd_p, flush_in=True,
+                        ):
+                            om_out_map, b_out_map, d_out_map = {}, {}, {}
+                            om_need_w = not om_inplace
+                            b_need_w = not b_inplace
+                            d_need_w = d_dst is not None and not d_inplace
                             q_tasks: list[tuple] = []
                             for dev, om_buf in om_slot.items():
                                 rm, cm, all_r, all_c = dev_masks[dev]
-                                om_arr = np.asarray(om_buf)
-                                b_arr = np.asarray(b_slot[dev])
-                                d_arr = None if d_slot is None else np.asarray(d_slot[dev])
-
-                                if not om_is_disk and not (om_inplace and (all_r and all_c)):
-                                    if (not om_inplace) or (not om_arr.flags.writeable and _slot_is_dirty(om_arr, rm, cm, all_r, all_c)):
-                                        c_om = np.empty(om_arr.shape, dtype=om_arr.dtype, order="C")
-                                        _coll._parallel_copy_2d(c_om, om_arr)
-                                        om_arr = c_om
-                                if not b_is_disk and not (b_inplace and (all_r and all_c)):
-                                    if (not b_inplace) or (not b_arr.flags.writeable and _slot_is_dirty(b_arr, rm, cm, all_r, all_c)):
-                                        c_b = np.empty(b_arr.shape, dtype=b_arr.dtype, order="C")
-                                        _coll._parallel_copy_2d(c_b, b_arr)
-                                        b_arr = c_b
-                                if d_arr is not None and not d_is_disk and not (d_inplace and (all_r and all_c)):
-                                    if (not d_inplace) or (not d_arr.flags.writeable and _slot_is_dirty(d_arr, rm, cm, all_r, all_c)):
-                                        c_d = np.empty(d_arr.shape, dtype=d_arr.dtype, order="C")
-                                        _coll._parallel_copy_2d(c_d, d_arr)
-                                        d_arr = c_d
-
-                                if om_inplace and om_dst_disk and not om_need_write and _slot_is_dirty(om_arr, rm, cm, all_r, all_c):
-                                    om_need_write = True
-                                if b_inplace and b_dst_disk and not b_need_write and _slot_is_dirty(b_arr, rm, cm, all_r, all_c):
-                                    b_need_write = True
-                                if d_arr is not None and d_inplace and d_dst_disk and not d_need_write and _slot_is_dirty(d_arr, rm, cm, all_r, all_c):
-                                    d_need_write = True
-
-                                om_out_map[dev] = om_arr
-                                b_out_map[dev] = b_arr
+                                om_arr, om_need_w = _prep_field(
+                                    om_buf, om_is_disk, om_inplace, om_dst_disk, rm, cm, all_r, all_c, om_need_w,
+                                )
+                                b_arr, b_need_w = _prep_field(
+                                    b_slot[dev], b_is_disk, b_inplace, b_dst_disk, rm, cm, all_r, all_c, b_need_w,
+                                )
+                                d_arr = None
+                                if d_slot is not None:
+                                    d_arr, d_need_w = _prep_field(
+                                        d_slot[dev], d_is_disk, d_inplace, d_dst_disk, rm, cm, all_r, all_c, d_need_w,
+                                    )
+                                om_out_map[dev], b_out_map[dev] = om_arr, b_arr
                                 if d_arr is not None:
                                     d_out_map[dev] = d_arr
-
-                                local_rows = int(om_arr.shape[1])
-                                local_cols = int(om_arr.shape[2])
+                                local_rows, local_cols = int(om_arr.shape[1]), int(om_arr.shape[2])
                                 chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
-                                need_zero = (
-                                    (not all_r or not all_c)
-                                    and (
-                                        om_arr.flags.writeable
-                                        or b_arr.flags.writeable
-                                        or (d_arr is not None and d_arr.flags.writeable)
-                                    )
+                                need_zero = (not all_r or not all_c) and (
+                                    om_arr.flags.writeable
+                                    or b_arr.flags.writeable
+                                    or (d_arr is not None and d_arr.flags.writeable)
                                 )
                                 for r0 in range(0, local_rows, chunk_rows):
                                     r1 = min(local_rows, r0 + chunk_rows)
@@ -1049,40 +979,26 @@ class MemoryPoleSource:
                                         True if not need_zero else all_r,
                                         True if not need_zero else all_c,
                                     ))
-
-                            if _slot_pool is not None and len(q_tasks) > 1:
-                                q_res = list(_slot_pool.map(lambda t: _zero_and_validate_pole_chunk(*t), q_tasks))
-                            else:
-                                q_res = [_zero_and_validate_pole_chunk(*t) for t in q_tasks]
+                            q_res = (
+                                list(_slot_pool.map(lambda t: _zero_and_validate_pole_chunk(*t), q_tasks))
+                                if (_slot_pool is not None and len(q_tasks) > 1)
+                                else [_zero_and_validate_pole_chunk(*t) for t in q_tasks]
+                            )
                             for nf_c, bc_c in q_res:
                                 local_counts[q, 0] += nf_c
                                 local_counts[q, 1] += bc_c
-
-                            if om_dst_disk:
-                                if om_need_write:
-                                    om_dst.put_async(q, om_out_map)
-                            else:
-                                for dev, arr in om_out_map.items():
-                                    _coll.set_q_host_spill_shard(om_dst, q, dev, arr)
-                            if b_dst_disk:
-                                if b_need_write:
-                                    b_dst.put_async(q, b_out_map)
-                            else:
-                                for dev, arr in b_out_map.items():
-                                    _coll.set_q_host_spill_shard(b_dst, q, dev, arr)
-                            if d_dst is not None:
-                                if d_dst_disk:
-                                    if d_need_write:
-                                        d_dst.put_async(q, d_out_map)
-                                else:
-                                    for dev, arr in d_out_map.items():
-                                        _coll.set_q_host_spill_shard(d_dst, q, dev, arr)
+                            if (not om_dst_disk) or om_need_w:
+                                om_dst.put_slot_host(q, om_out_map)
+                            if (not b_dst_disk) or b_need_w:
+                                b_dst.put_slot_host(q, b_out_map)
+                            if d_dst is not None and ((not d_dst_disk) or d_need_w):
+                                d_dst.put_slot_host(q, d_out_map)
                     finally:
                         if _slot_pool is not None:
                             _slot_pool.shutdown(wait=True)
 
                     for _dst in (om_dst, b_dst, d_dst):
-                        if _dst is not None and _coll.is_disk_spill(_dst):
+                        if _dst is not None:
                             _dst.flush(agree=True)
                     local_totals = np.asarray(
                         [int(local_counts[:, 0].sum()), int(local_counts[:, 1].sum())],
@@ -1095,14 +1011,12 @@ class MemoryPoleSource:
                             _coll.all_gather_processes(local_counts), axis=0, dtype=np.int64)
                         for q in range(nq_tot):
                             where = f"MemoryPoleSource[host_staged, q={q}]"
-                            n_nf = int(global_counts[q, 0])
-                            n_bc = int(global_counts[q, 1])
-                            if n_nf:
+                            if int(global_counts[q, 0]):
                                 raise ValueError(
-                                    f"{where} refuses {n_nf} non-finite pole/residue elements")
-                            if n_bc:
+                                    f"{where} refuses {int(global_counts[q, 0])} non-finite pole/residue elements")
+                            if int(global_counts[q, 1]):
                                 raise ValueError(
-                                    f"{where} refuses {n_bc} live poles with Re Omega <= 0 "
+                                    f"{where} refuses {int(global_counts[q, 1])} live poles with Re Omega <= 0 "
                                     "or Im Omega > 0")
                 else:
                     if self.already_packed and active_mask is not None:
@@ -1113,24 +1027,29 @@ class MemoryPoleSource:
                     else:
                         keep_fn = _logical_mu_fn(sharding_3d, n_mu, True)
                         keep_extra = ()
-                    for q in range(nq_tot):
-                        om_q = keep_fn(_coll.slice_host_spill(Omega_p, q, q + 1), *keep_extra)
-                        b_q = keep_fn(_coll.slice_host_spill(B_p, q, q + 1), *keep_extra)
-                        d_q = (
-                            None if B_odd_p is None else
-                            keep_fn(_coll.slice_host_spill(B_odd_p, q, q + 1), *keep_extra)
-                        )
-                        refuse_bad_pole_fields(
-                            om_q[None], b_q[None], None if d_q is None else d_q[None],
-                            where=f"MemoryPoleSource[host_staged, q={q}]",
-                        )
-                        _coll.write_q_host_slice(om_dst, q, om_q, delete=True)
-                        _coll.write_q_host_slice(b_dst, q, b_q, delete=True)
-                        if d_dst is not None and d_q is not None:
-                            _coll.write_q_host_slice(d_dst, q, d_q, delete=True)
-                    for _dst in (om_dst, b_dst, d_dst):
-                        if _dst is not None and _coll.is_disk_spill(_dst):
-                            _dst.flush(agree=True)
+                    def _mask_validate_step(chunk_in, q_chunk, _pc, _reload):
+                        om_q = b_q = d_q = None
+                        try:
+                            om_q = keep_fn(chunk_in[0], *keep_extra)
+                            b_q = keep_fn(chunk_in[1], *keep_extra)
+                            d_q = None if chunk_in[2] is None else keep_fn(chunk_in[2], *keep_extra)
+                            refuse_bad_pole_fields(
+                                om_q[None], b_q[None], None if d_q is None else d_q[None],
+                                where=f"MemoryPoleSource[host_staged, q={q_chunk[0]}]",
+                            )
+                            return (om_q, b_q, d_q)
+                        except BaseException:
+                            for _arr in (om_q, b_q, d_q):
+                                _coll.release_host_spill(_arr)
+                            raise
+
+                    staged_q_sweep(
+                        range(nq_tot), mesh_xy=mesh_xy, batch_q=1,
+                        inputs=(Omega_p, B_p, B_odd_p),
+                        outputs=(om_dst, b_dst, d_dst),
+                        step_fn=_mask_validate_step,
+                        cleanup_outputs_on_error=False,
+                    )
             except BaseException:
                 for _od in _owned_dsts:
                     _coll.release_host_spill(_od)
@@ -1148,26 +1067,16 @@ class MemoryPoleSource:
                     "MemoryPoleSource: Omega/B/B_odd must share one "
                     f"(n_p, n_q, mu, nu) shape; got {shape}, {tuple(B_p.shape)}, "
                     f"{None if B_odd_p is None else tuple(B_odd_p.shape)}")
-            if self.already_packed and active_mask is not None:
-                mask_np = np.asarray(active_mask, dtype=bool)
-                if mask_np.ndim != 1 or shape[2:] != (mask_np.size, mask_np.size):
-                    raise ValueError(
-                        f"MemoryPoleSource: packed mu extent {shape[2:]} does not match "
-                        f"active_mask length {mask_np.size}")
-                if int(np.count_nonzero(mask_np)) != n_mu:
-                    raise ValueError(
-                        f"MemoryPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
-                        f"active slots; expected n_mu = {n_mu}")
+            mask_1d, is_packed_mask = _resolve_logical_mu_mask(
+                shape[2:], n_mu, mesh_xy,
+                already_packed=self.already_packed, active_mask=active_mask, axis=axis,
+            )
+            if is_packed_mask:
                 mask_dev = device_put_process_local_cached(
-                    mask_np, NamedSharding(mesh_xy, P()))
+                    mask_1d, NamedSharding(mesh_xy, P()))
                 keep_fn = _active_mu_fn(sharding_4d, consume)
                 keep_extra = (mask_dev,)
             else:
-                n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
-                if shape[2:] != (n_pad, n_pad):
-                    raise ValueError(
-                        f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
-                        f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}")
                 keep_fn = _logical_mu_fn(sharding_4d, n_mu, consume)
                 keep_extra = ()
 
@@ -1199,304 +1108,122 @@ class MemoryPoleSource:
 
     def summarize_host_staged(self, branches, *, regularization_width_ry, edge_factor,
                               extra_edges=None):
-        """Exact pole census over host-staged QHostSpill poles (0 B H2D on disjoint P(None,'x','y'))."""
+        """Exact pole census over host-staged QSpill poles (0 B H2D on disjoint P(None,'x','y'))."""
         from common import collectives as _coll
-        from .sigma_windows import _geometry
 
         if not self.host_staged:
             raise RuntimeError("summarize_host_staged called on resident MemoryPoleSource")
         nq = int(self.Omega.shape[0])
-        _can_cpu_census = (
-            _coll.is_q_spill(self.Omega)
-            and _coll.is_q_spill(self.B)
-            and (self.B_odd is None or _coll.is_q_spill(self.B_odd))
-            and getattr(self.Omega.sharding, "mesh", None) == self.mesh_xy
-            and getattr(self.Omega.sharding, "spec", None) == P(None, "x", "y")
-            and self.B.sharding == self.Omega.sharding
-            and (self.B_odd is None or self.B_odd.sharding == self.Omega.sharding)
-            and set(self.mesh_xy.axis_names) == {"x", "y"}
-            and (int(self.mesh_xy.devices.size) == int(jax.device_count())
-                 or _coll.process_count() <= 1)
-        )
-        if _can_cpu_census:
+        if _coll.can_stream_host_disjoint(
+            (self.Omega, self.B, self.B_odd), self.mesh_xy,
+            required_spec=P(None, "x", "y"), require_mesh_match=True,
+        ):
             if self.B.shape != self.Omega.shape:
                 raise ValueError("Omega_poles and B_poles must have identical shapes")
-            _omega_max, _eta, _edges, selectors = _geometry(
-                branches, regularization_width_ry, edge_factor)
-            if extra_edges:
-                for edge in extra_edges:
-                    for key, sel_b in pole_edge_selectors(edge):
-                        selectors[key] = sel_b
-            sel_names = tuple(selectors.keys())
-            sel_bounds = tuple(np.asarray(selectors[k], dtype=np.float64) for k in sel_names)
-            real_g_ok = tuple(
-                bool(0.0 >= bnd[2] and 0.0 > bnd[3] and 0.0 < bnd[4] and 0.0 <= bnd[5])
-                for bnd in sel_bounds
-            )
-            n_sel = len(sel_names)
-            nf_om = nf_b = nf_d = nf_bres = n_bad = 0
-            has_sel = np.zeros(n_sel, dtype=bool)
-            a_min = np.full(n_sel, np.inf, dtype=np.float64)
-            a_max = np.full(n_sel, -np.inf, dtype=np.float64)
-            g_min = np.full(n_sel, np.inf, dtype=np.float64)
-            g_max = np.full(n_sel, -np.inf, dtype=np.float64)
             _CPU_CHUNK_BYTES = 16 * 1024 * 1024
 
-            _om_disk = _coll.is_disk_spill(self.Omega)
-            _b_disk = _coll.is_disk_spill(self.B)
-            _d_disk = (self.B_odd is not None and _coll.is_disk_spill(self.B_odd))
-            _any_disk = _om_disk or _b_disk or _d_disk
-            if _any_disk:
-                # Stream QDiskSpill 1 slot at a time via get_slot_host + 1-slot prefetch
-                # (0 GPU round-trips, single disk pass, O(1 slot) host RAM).
-                _disk_spills = [
-                    _s for _s in (self.Omega, self.B, self.B_odd)
-                    if _s is not None and _coll.is_disk_spill(_s)
-                ]
-                for _s in _disk_spills:
-                    _s.flush(agree=True)
-                if nq > 0:
-                    for _s in _disk_spills:
-                        _s.prefetch(0)
-                _slot_bytes = (
-                    int(self.Omega.shape[1]) * int(self.Omega.shape[2]) * 16
-                    * (3 if self.B_odd is not None else 2)
-                    // max(1, int(self.mesh_xy.devices.size))
-                )
-                n_workers = _cpu_pool_workers(max(2, _slot_bytes // _CPU_CHUNK_BYTES), _slot_bytes)
-                _pool = ThreadPoolExecutor(max_workers=n_workers) if n_workers > 1 else None
-                try:
-                    for q in range(nq):
-                        om_slot = self.Omega.get_slot_host(q, agree=True) if _om_disk else _coll.q_host_spill_slot(self.Omega, q)
-                        b_slot = self.B.get_slot_host(q, agree=True) if _b_disk else _coll.q_host_spill_slot(self.B, q)
-                        d_slot = (
-                            None if self.B_odd is None else
-                            (self.B_odd.get_slot_host(q, agree=True) if _d_disk else _coll.q_host_spill_slot(self.B_odd, q))
-                        )
-                        if om_slot is None or b_slot is None or (self.B_odd is not None and d_slot is None):
-                            raise RuntimeError(
-                                f"QSpill slot q={q} is unallocated or was already released"
-                            )
-                        if q + 1 < nq:
-                            for _s in _disk_spills:
-                                _s.prefetch(q + 1)
-                        q_tasks: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
-                        for dev, om_buf in om_slot.items():
-                            om_arr = np.asarray(om_buf)
-                            b_arr = np.asarray(b_slot[dev])
-                            d_arr = None if d_slot is None else np.asarray(d_slot[dev])
-                            local_rows = int(om_arr.shape[1])
-                            local_cols = int(om_arr.shape[2])
-                            chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
-                            for r0 in range(0, local_rows, chunk_rows):
-                                r1 = min(local_rows, r0 + chunk_rows)
-                                q_tasks.append((
-                                    om_arr[:, r0:r1, :],
-                                    b_arr[:, r0:r1, :],
-                                    None if d_arr is None else d_arr[:, r0:r1, :],
-                                ))
-                        if _pool is not None and len(q_tasks) > 1:
-                            q_results = list(_pool.map(
-                                lambda t: _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok),
-                                q_tasks,
-                            ))
-                        else:
-                            q_results = [
-                                _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok)
-                                for t in q_tasks
-                            ]
-                        for (c_nf_om, c_nf_b, c_nf_d, c_nf_bres, c_n_bad,
-                             c_has, c_amin, c_amax, c_gmin, c_gmax) in q_results:
-                            nf_om += c_nf_om
-                            nf_b += c_nf_b
-                            nf_d += c_nf_d
-                            nf_bres += c_nf_bres
-                            n_bad += c_n_bad
-                            if n_sel and bool(np.any(c_has)):
-                                has_sel |= c_has
-                                np.minimum(a_min, c_amin, out=a_min)
-                                np.maximum(a_max, c_amax, out=a_max)
-                                np.minimum(g_min, c_gmin, out=g_min)
-                                np.maximum(g_max, c_gmax, out=g_max)
-                finally:
-                    if _pool is not None:
-                        _pool.shutdown(wait=True)
-            else:
-                census_tasks: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
-                total_census_bytes = 0
-                for q in range(nq):
-                    om_slot = _coll.q_host_spill_slot(self.Omega, q)
-                    b_slot = _coll.q_host_spill_slot(self.B, q)
-                    d_slot = None if self.B_odd is None else _coll.q_host_spill_slot(self.B_odd, q)
-                    if om_slot is None or b_slot is None or (self.B_odd is not None and d_slot is None):
-                        raise RuntimeError(
-                            f"QHostSpill slot q={q} is unallocated or was already released"
-                        )
+            def _iter_batches():
+                for _q, (om_slot, b_slot, d_slot) in _coll.iter_q_spill_slots(
+                    self.Omega, self.B, self.B_odd, flush_in=True,
+                ):
+                    q_tasks: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
+                    q_bytes = 0
                     for dev, om_buf in om_slot.items():
                         om_arr = np.asarray(om_buf)
                         b_arr = np.asarray(b_slot[dev])
                         d_arr = None if d_slot is None else np.asarray(d_slot[dev])
-                        local_rows = int(om_arr.shape[1])
-                        local_cols = int(om_arr.shape[2])
-                        chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
-                        total_census_bytes += (
+                        q_bytes += (
                             int(om_arr.nbytes) + int(b_arr.nbytes)
                             + (0 if d_arr is None else int(d_arr.nbytes))
                         )
+                        local_rows, local_cols = int(om_arr.shape[1]), int(om_arr.shape[2])
+                        chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
                         for r0 in range(0, local_rows, chunk_rows):
                             r1 = min(local_rows, r0 + chunk_rows)
-                            census_tasks.append((
+                            q_tasks.append((
                                 om_arr[:, r0:r1, :],
                                 b_arr[:, r0:r1, :],
                                 None if d_arr is None else d_arr[:, r0:r1, :],
                             ))
-                n_workers = _cpu_pool_workers(len(census_tasks), total_census_bytes)
-                if n_workers > 1:
-                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                        census_results = list(pool.map(
-                            lambda t: _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok),
-                            census_tasks,
-                        ))
-                else:
-                    census_results = [
-                        _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok)
-                        for t in census_tasks
-                    ]
-                for (c_nf_om, c_nf_b, c_nf_d, c_nf_bres, c_n_bad,
-                     c_has, c_amin, c_amax, c_gmin, c_gmax) in census_results:
-                    nf_om += c_nf_om
-                    nf_b += c_nf_b
-                    nf_d += c_nf_d
-                    nf_bres += c_nf_bres
-                    n_bad += c_n_bad
-                    if n_sel and bool(np.any(c_has)):
-                        has_sel |= c_has
-                        np.minimum(a_min, c_amin, out=a_min)
-                        np.maximum(a_max, c_amax, out=a_max)
-                        np.minimum(g_min, c_gmin, out=g_min)
-                        np.maximum(g_max, c_gmax, out=g_max)
+                    yield q_tasks, q_bytes * max(1, nq)
 
-            # Fuse error counts (row 0) and per-selector bounds (rows 1..n_sel)
-            # into ONE process all-gather.
-            payload_local = np.empty((n_sel + 1, 5), dtype=np.float64)
-            payload_local[0] = (nf_om, nf_b, nf_d, nf_bres, n_bad)
-            if n_sel:
-                payload_local[1:, 0] = has_sel.astype(np.float64)
-                payload_local[1:, 1] = a_min
-                payload_local[1:, 2] = a_max
-                payload_local[1:, 3] = g_min
-                payload_local[1:, 4] = g_max
-            all_payload = _coll.all_gather_processes(payload_local)
-            counts_glob = np.sum(all_payload[:, 0, :], axis=0, dtype=np.float64)
-            bad_ds = []
-            if int(counts_glob[0]):
-                bad_ds.append("Omega_p")
-            if int(counts_glob[1]):
-                bad_ds.append("B_p")
-            if self.B_odd is not None and int(counts_glob[2]):
-                bad_ds.append("B_odd_p")
-            if bad_ds:
-                raise ValueError(
-                    "MPA streamed pole slab contains non-finite payload before window "
-                    f"planning/execution: pole_range=[0,1), datasets={bad_ds}"
-                )
-            if int(counts_glob[3]):
-                raise ValueError(f"MPA fit contains {int(counts_glob[3])} nonfinite residues")
-            if int(counts_glob[4]):
-                raise ValueError(
-                    f"MPA fit contains {int(counts_glob[4])} unsupported live poles with "
-                    "Re Omega <= 0 or Im Omega > 0"
-                )
-            all_stats = all_payload[:, 1:, :]
-            merged: dict = {}
-            for s_idx, name in enumerate(sel_names):
-                if not bool(np.any(all_stats[:, s_idx, 0] > 0.5)):
-                    merged[name] = None
-                else:
-                    merged[name] = (
-                        float(np.min(all_stats[:, s_idx, 1])),
-                        float(np.max(all_stats[:, s_idx, 2])),
-                        float(np.min(all_stats[:, s_idx, 3])),
-                        float(np.max(all_stats[:, s_idx, 4])),
-                    )
+            merged = _run_pole_census_reduction(
+                _iter_batches(),
+                branches,
+                regularization_width_ry=regularization_width_ry,
+                edge_factor=edge_factor,
+                extra_edges=extra_edges,
+                has_odd=(self.B_odd is not None),
+                pole_idx=0,
+            )
             return ((0, merged),)
 
-        merged = {}
-        for q in range(nq):
-            om_q = _coll.slice_host_spill(self.Omega, q, q + 1)[None, ...]
-            b_q = _coll.slice_host_spill(self.B, q, q + 1)[None, ...]
-            d_q = (
-                None if self.B_odd is None else
-                _coll.slice_host_spill(self.B_odd, q, q + 1)[None, ...]
-            )
-            _refuse_nonfinite_pole_slab(0, om_q, b_q, d_q)
-            b_res_q = _geometry_residue(b_q, d_q)
-            slab_q = summarize_sigma_poles(
-                om_q, b_res_q, branches,
-                regularization_width_ry=regularization_width_ry,
-                edge_factor=edge_factor, pole_offset=0,
-            )
-            if extra_edges:
-                slab_q = _augment_mpa_pole_summaries(slab_q, om_q, b_res_q, extra_edges)
-            merged = _merge_pole_summary(merged, slab_q[0][1])
-            for arr in (om_q, b_q, d_q, b_res_q):
+        from common.q_sweep import staged_q_sweep
+
+        merged: dict = {}
+
+        def _summary_step(chunk_in, _qc, _pc, _reload):
+            nonlocal merged
+            om_q = chunk_in[0][None, ...]
+            b_q = chunk_in[1][None, ...]
+            d_q = None if chunk_in[2] is None else chunk_in[2][None, ...]
+            b_res_q = None
+            try:
+                _refuse_nonfinite_pole_slab(0, om_q, b_q, d_q)
+                b_res_q = _geometry_residue(b_q, d_q)
+                slab_q = summarize_sigma_poles(
+                    om_q, b_res_q, branches,
+                    regularization_width_ry=regularization_width_ry,
+                    edge_factor=edge_factor, pole_offset=0,
+                )
+                if extra_edges:
+                    slab_q = _augment_mpa_pole_summaries(slab_q, om_q, b_res_q, extra_edges)
+                merged = _merge_pole_summary(merged, slab_q[0][1])
+            finally:
+                for arr in (om_q, b_q, d_q, b_res_q):
+                    if isinstance(arr, jax.Array) and not arr.is_deleted():
+                        arr.delete()
+            return None
+
+        staged_q_sweep(
+            range(nq), mesh_xy=self.mesh_xy, batch_q=1,
+            inputs=(self.Omega, self.B, self.B_odd),
+            outputs=(), step_fn=_summary_step,
+        )
+        return ((0, merged),)
+
+    def _read_staged_fields(self, read_fn, *, include_odd: bool, label: str):
+        if not self.host_staged:
+            raise RuntimeError(f"{label} called on resident MemoryPoleSource")
+        if self.Omega is None or self.B is None:
+            raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
+        om_s = b_s = d_s = None
+        try:
+            om_s = read_fn(self.Omega)
+            b_s = read_fn(self.B)
+            d_s = read_fn(self.B_odd) if (include_odd and self.B_odd is not None) else None
+            return om_s, b_s, d_s
+        except BaseException:
+            for arr in (d_s, b_s, om_s):
                 if isinstance(arr, jax.Array) and not arr.is_deleted():
                     arr.delete()
-        return ((0, merged),)
+            raise
 
     def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
                       consume: bool = False):
         """Stage one local-row slab ``[slab_start, slab_start + slab_rows)`` to devices."""
-        if not self.host_staged:
-            raise RuntimeError("read_row_slab called on resident MemoryPoleSource")
-        if self.Omega is None or self.B is None:
-            raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
-        om_s = None
-        b_s = None
-        d_s = None
-        try:
-            om_s = _q_host_spill_row_slab(
-                self.Omega, slab_start, slab_rows, self._sharding_4d, consume=consume)
-            b_s = _q_host_spill_row_slab(
-                self.B, slab_start, slab_rows, self._sharding_4d, consume=consume)
-            d_s = (
-                _q_host_spill_row_slab(
-                    self.B_odd, slab_start, slab_rows, self._sharding_4d, consume=consume)
-                if (include_odd and self.B_odd is not None) else None
-            )
-            return om_s, b_s, d_s
-        except BaseException:
-            for arr in (d_s, b_s, om_s):
-                if isinstance(arr, jax.Array) and not arr.is_deleted():
-                    arr.delete()
-            raise
+        return self._read_staged_fields(
+            lambda sp: _q_host_spill_row_slab(sp, slab_start, slab_rows, self._sharding_4d, consume=consume),
+            include_odd=include_odd, label="read_row_slab",
+        )
 
     def read_subtile_2d(self, rs: int, S_mu: int, cs: int, S_nu: int, *,
                         include_odd: bool = True, consume: bool = False):
         """Stage one 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from QHostSpill in ``<= 512 MiB`` strips."""
-        if not self.host_staged:
-            raise RuntimeError("read_subtile_2d called on resident MemoryPoleSource")
-        if self.Omega is None or self.B is None:
-            raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
-        om_s = None
-        b_s = None
-        d_s = None
-        try:
-            om_s = _q_host_spill_subtile_2d(
-                self.Omega, rs, S_mu, cs, S_nu, self._sharding_4d, consume=consume)
-            b_s = _q_host_spill_subtile_2d(
-                self.B, rs, S_mu, cs, S_nu, self._sharding_4d, consume=consume)
-            d_s = (
-                _q_host_spill_subtile_2d(
-                    self.B_odd, rs, S_mu, cs, S_nu, self._sharding_4d, consume=consume)
-                if (include_odd and self.B_odd is not None) else None
-            )
-            return om_s, b_s, d_s
-        except BaseException:
-            for arr in (d_s, b_s, om_s):
-                if isinstance(arr, jax.Array) and not arr.is_deleted():
-                    arr.delete()
-            raise
+        return self._read_staged_fields(
+            lambda sp: _q_host_spill_subtile_2d(sp, rs, S_mu, cs, S_nu, self._sharding_4d, consume=consume),
+            include_odd=include_odd, label="read_subtile_2d",
+        )
 
     def release(self):
         """Delete resident device or host-staged pole buffers once their final consumer finishes."""

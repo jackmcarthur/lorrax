@@ -11,13 +11,12 @@ In the order a driver meets it: **topology** (:func:`process_rank_world`,
 :func:`device_count`); **the mesh and its warm-up** (:func:`prepare_mesh`,
 :func:`resolve_mesh`, :func:`single_device_mesh`); **staging onto a mesh
 without a collective** (:func:`device_put_process_local`,
-:func:`replicate_to_mesh`, :func:`shard_over_k`); **vacating a mesh without
+:func:`replicate_to_mesh`); **vacating a mesh without
 a collective** (:func:`spill_to_host`, :func:`restore_from_host` — the
 same anti-collective idiom run in the other direction, for bounding a
 multi-stage driver's live set rather than for placement); **reductions and gathers**
 (:func:`psum_replicate`, :func:`all_gather_processes`,
-:func:`gather_to_host`, :func:`gather_indexed_blocks`,
-:func:`psum_scatter_checked`); **the k-partitioned sweep**
+:func:`gather_to_host`, :func:`gather_indexed_blocks`); **the k-partitioned sweep**
 (:func:`local_share`, :func:`sweep_local_k`, :func:`gather_k_blocks`); and
 **barriers** (:func:`barrier`, :func:`warm_mesh_cliques`).
 
@@ -127,9 +126,12 @@ __all__ = [
     "device_put_process_tiles",
     "placement_cache_stats",
     "replicate_to_mesh",
-    "shard_over_k",
     # host staging without a collective
     "HostSpill",
+    "as_q_spill_view",
+    "resolve_scratch_dir",
+    "can_stream_host_disjoint",
+    "iter_q_spill_slots",
     "is_host_spill",
     "is_ram_q_host_spill",
     "is_disk_spill",
@@ -178,8 +180,6 @@ __all__ = [
     "gather_to_host",
     "gather_indexed_blocks",
     "gather_indexed_blocks_to_owner",
-    "psum_scatter_checked",
-    "COLLECTIVE_RTOL",
     # the k-partitioned sweep
     "local_share",
     "sweep_local_k",
@@ -567,27 +567,6 @@ def prepare_mesh(mesh=None, *, axis_names=("x", "y"), print_fn=print):
             from runtime import nccl_warmup
             nccl_warmup(mesh)
     return mesh
-
-
-def shard_over_k(arr, mesh, *, axes=None):
-    """Constrain ``arr`` to be split along its LEADING axis over the mesh.
-
-    The k-major sharding constraint every ψ consumer applies:  ``arr`` is
-    ``(nk, …)``, the k axis rides the flattened mesh axes and every other axis
-    is replicated.  ``P(('x','y'), …)`` flattens row-major, so the mesh's
-    factorisation changes only how a 2-D spec would split — not which device
-    holds which k.
-
-    Exists so a physics driver never has to name ``NamedSharding`` or
-    ``PartitionSpec`` to say "one k per device" (request R2 from
-    ``psp/_dist.py``).
-    """
-    import jax
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    ax = tuple(mesh.axis_names) if axes is None else tuple(axes)
-    spec = P(ax, *((None,) * (int(arr.ndim) - 1)))
-    return jax.lax.with_sharding_constraint(arr, NamedSharding(mesh, spec))
 
 
 # ---------------------------------------------------------------------------
@@ -1785,7 +1764,7 @@ def spill_to_q_disk(
 class QSpillBase(abc.ABC):
     """Abstract base for per-q spill containers (:class:`QHostSpill`, :class:`QDiskSpill`, :class:`QDiskSpillRowView`).
 
-    Unifies the per-q spill read/lifecycle surface without making
+    Unifies the per-q spill read/write/diag/lifecycle surface without making
     ``QDiskSpill`` subclass ``QHostSpill`` (which would route disk-backed
     containers into RAM-only ``.q_shards`` fast paths).
     """
@@ -1793,6 +1772,11 @@ class QSpillBase(abc.ABC):
     shape: tuple[int, ...]
     dtype: Any
     sharding: Any
+    is_disk_spill: bool = False
+
+    @property
+    def scratch_dir(self) -> str | None:
+        return None
 
     @property
     def ndim(self) -> int:
@@ -1809,6 +1793,64 @@ class QSpillBase(abc.ABC):
     @property
     def q_shape(self) -> tuple[int, ...]:
         return tuple(int(s) for s in self.shape[1:])
+
+    def slot_valid(self, q_idx: int) -> bool:
+        return 0 <= int(q_idx) < self.n_q and not self.is_deleted()
+
+    def prefetch(self, q_idx: int) -> None:
+        del q_idx
+
+    def flush(self, *, agree: bool = False) -> None:
+        del agree
+
+    @abc.abstractmethod
+    def get_slot_host(self, q_idx: int, *, agree: bool = True) -> dict[Any, Any]:
+        """Return ``{dev: np.ndarray}`` for leading index ``q_idx``."""
+
+    @abc.abstractmethod
+    def put_slot_host(self, q_idx: int, slot_map) -> None:
+        """Store ``{dev: np.ndarray}`` at leading index ``q_idx``."""
+
+    @abc.abstractmethod
+    def release_slot(self, q_idx: int) -> None:
+        """Release slot ``q_idx`` (idempotent)."""
+
+    def read_diag_sum(
+        self,
+        q_idx: int,
+        dev,
+        r_idx,
+        c_idx,
+        *,
+        agree: bool = False,
+    ) -> float:
+        """Sum real diagonal entries ``(r_idx, c_idx)`` on ``dev`` at ``q_idx``."""
+        slot = self.get_slot_host(q_idx, agree=agree)
+        vals = slot[dev][0, r_idx, c_idx]
+        return float(vals.real.sum()) if vals.size else 0.0
+
+    def add_diag_elements(
+        self,
+        q_idx: int,
+        dev,
+        r_idx,
+        c_idx,
+        delta,
+        *,
+        agree: bool = False,
+    ) -> None:
+        """Add ``delta`` to diagonal entries ``(r_idx, c_idx)`` on ``dev`` at ``q_idx``."""
+        import numpy as np
+
+        slot = self.get_slot_host(q_idx, agree=agree)
+        buf = slot[dev]
+        if not buf.flags.writeable:
+            c_buf = np.empty(buf.shape, dtype=buf.dtype, order="C")
+            _parallel_copy_2d(c_buf, buf)
+            slot[dev] = c_buf
+            buf = c_buf
+        buf[0, r_idx, c_idx] += np.dtype(buf.dtype).type(delta)
+        self.put_slot_host(q_idx, slot)
 
     @abc.abstractmethod
     def is_deleted(self) -> bool:
@@ -1843,6 +1885,28 @@ class QHostSpill(QSpillBase):
     sharding: Any
     q_shards: list[dict[Any, Any] | None]
 
+    def slot_valid(self, q_idx: int) -> bool:
+        q_i = int(q_idx)
+        return 0 <= q_i < len(self.q_shards) and self.q_shards[q_i] is not None
+
+    def get_slot_host(self, q_idx: int, *, agree: bool = True) -> dict[Any, Any]:
+        del agree
+        q_i = int(q_idx)
+        slot = self.q_shards[q_i]
+        if slot is None:
+            raise RuntimeError(
+                f"QHostSpill slot q={q_i} is unallocated or was already released"
+            )
+        return slot
+
+    def put_slot_host(self, q_idx: int, slot_map) -> None:
+        q_i = int(q_idx)
+        self.q_shards[q_i] = slot_map if isinstance(slot_map, dict) else dict(slot_map)
+
+    def release_slot(self, q_idx: int) -> None:
+        q_i = int(q_idx)
+        release_q_slice(self, q_i, q_i + 1)
+
     def is_deleted(self) -> bool:
         return (not self.q_shards) or all(slot is None for slot in self.q_shards)
 
@@ -1850,12 +1914,258 @@ class QHostSpill(QSpillBase):
         release_host_spill(self)
 
 
+class _HostSpillQView(QSpillBase):
+    """Lightweight :class:`QSpillBase` adapter over a legacy :class:`HostSpill`.
+
+    Mutations via :meth:`put_slot_host` write directly back into the underlying
+    ``HostSpill.shards`` (promoting read-only shard buffers to writeable arrays
+    once on demand).
+    """
+
+    def __init__(self, host_spill: HostSpill) -> None:
+        import numpy as np
+
+        self._host_spill = host_spill
+        self.shape = tuple(int(s) for s in host_spill.shape)
+        self.sharding = host_spill.sharding
+        self.dtype = (
+            np.dtype(host_spill.shards[0][1].dtype)
+            if host_spill.shards and host_spill.shards[0][1] is not None
+            else np.dtype(np.complex128)
+        )
+        self._q_ranges: list[tuple[int, int, int, Any]] = []
+        idx_map = None
+        if self.sharding is not None and hasattr(self.sharding, "addressable_devices_indices_map"):
+            try:
+                idx_map = self.sharding.addressable_devices_indices_map(self.shape)
+            except Exception:  # noqa: BLE001
+                idx_map = None
+        for sh_i, (dev, buf) in enumerate(host_spill.shards):
+            if buf is None:
+                continue
+            if idx_map is not None and dev in idx_map:
+                sl = idx_map[dev][0]
+                q0 = 0 if sl.start is None else int(sl.start)
+                q1 = int(self.shape[0]) if sl.stop is None else int(sl.stop)
+            else:
+                q0, q1 = 0, int(buf.shape[0])
+            self._q_ranges.append((sh_i, q0, q1, dev))
+
+    def slot_valid(self, q_idx: int) -> bool:
+        q_i = int(q_idx)
+        return (not self.is_deleted()) and 0 <= q_i < self.n_q
+
+    def get_slot_host(self, q_idx: int, *, agree: bool = True) -> dict[Any, Any]:
+        import numpy as np
+
+        del agree
+        q_i = int(q_idx)
+        if q_i < 0 or q_i >= self.n_q:
+            raise IndexError(f"_HostSpillQView q={q_i} out of bounds for n_q={self.n_q}")
+        out: dict[Any, Any] = {}
+        for sh_i, q0, q1, dev in self._q_ranges:
+            if q0 <= q_i < q1:
+                _, buf = self._host_spill.shards[sh_i]
+                if buf is not None:
+                    arr = np.asarray(buf)
+                    loc_q = q_i - q0
+                    out[dev] = arr[loc_q : loc_q + 1]
+        return out
+
+    def put_slot_host(self, q_idx: int, slot_map) -> None:
+        import numpy as np
+
+        q_i = int(q_idx)
+        smap = slot_map if isinstance(slot_map, dict) else dict(slot_map)
+        for sh_i, q0, q1, dev in self._q_ranges:
+            if q0 <= q_i < q1 and dev in smap:
+                _, buf = self._host_spill.shards[sh_i]
+                if buf is None:
+                    continue
+                new_row = np.asarray(smap[dev])
+                loc_q = q_i - q0
+                if isinstance(buf, np.ndarray) and buf.flags.writeable:
+                    dst = buf[loc_q : loc_q + 1]
+                    if not np.shares_memory(new_row, dst):
+                        _parallel_copy_2d(dst, new_row)
+                else:
+                    w_buf = np.array(np.asarray(buf), copy=True, order="C")
+                    self._host_spill.shards[sh_i] = (dev, w_buf)
+                    _parallel_copy_2d(w_buf[loc_q : loc_q + 1], new_row)
+
+    def release_slot(self, q_idx: int) -> None:
+        del q_idx
+
+    def is_deleted(self) -> bool:
+        return self._host_spill.is_deleted()
+
+    def delete(self) -> None:
+        self._host_spill.delete()
+
+
+def as_q_spill_view(spill) -> QSpillBase:
+    """Adapt a :class:`QSpillBase` (no-op) or :class:`HostSpill` to the uniform :class:`QSpillBase` interface."""
+    if is_q_spill(spill):
+        return spill
+    if isinstance(spill, HostSpill):
+        return _HostSpillQView(spill)
+    raise TypeError(
+        f"as_q_spill_view expects QSpillBase (QHostSpill/QDiskSpill/QDiskSpillRowView) "
+        f"or HostSpill; got {type(spill).__name__}"
+    )
+
+
+def resolve_scratch_dir(
+    *objs,
+    fallback=None,
+    prefer_non_dvs: bool = False,
+) -> str | None:
+    """Resolve an explicit scratch directory from spill/store objects or path candidates.
+
+    Walks ``objs`` in order, inspecting strings/``PathLike`` directly, then
+    ``.scratch_dir`` / ``._scratch_dir`` / ``._scratch.{scratch_dir,_scratch_dir}``,
+    and finally ``os.path.dirname(os.path.abspath(obj.path))``.  When
+    ``prefer_non_dvs=True`` and multiple candidates exist, picks the first
+    non-DVS candidate (via :func:`file_io.paths.dvs_reason`).
+    """
+    candidates: list[str] = []
+    for obj in objs:
+        if obj is None:
+            continue
+        if isinstance(obj, (str, os.PathLike)):
+            s = os.fspath(obj)
+            if s:
+                candidates.append(str(s))
+            continue
+        sdir = (
+            getattr(obj, "scratch_dir", None)
+            or getattr(obj, "_scratch_dir", None)
+            or getattr(getattr(obj, "_scratch", None), "scratch_dir", None)
+            or getattr(getattr(obj, "_scratch", None), "_scratch_dir", None)
+        )
+        if sdir:
+            candidates.append(str(sdir))
+            continue
+        p = getattr(obj, "path", None)
+        if p:
+            candidates.append(os.path.dirname(os.path.abspath(os.fspath(p))))
+    if candidates:
+        if prefer_non_dvs and len(candidates) > 1:
+            from file_io.paths import dvs_reason
+
+            for cand in candidates:
+                if dvs_reason(cand) is None:
+                    return cand
+        return candidates[0]
+    if fallback is not None:
+        if isinstance(fallback, (str, os.PathLike)):
+            fb = os.fspath(fallback)
+            return str(fb) if fb else None
+        return resolve_scratch_dir(fallback, prefer_non_dvs=prefer_non_dvs)
+    return None
+
+
+def can_stream_host_disjoint(
+    spills,
+    mesh_xy,
+    *,
+    required_spec=None,
+    require_mesh_match: bool = False,
+) -> bool:
+    """True when all non-None ``spills`` are :class:`QSpillBase` sharing a disjoint sharding across all ranks."""
+    import jax
+
+    live = [s for s in spills if s is not None]
+    if not live or mesh_xy is None:
+        return False
+    if not all(is_q_spill(s) for s in live):
+        return False
+    sh0 = getattr(live[0], "sharding", None)
+    mesh0 = getattr(sh0, "mesh", None)
+    spec0 = getattr(sh0, "spec", None)
+    if sh0 is None or mesh0 is None or spec0 is None or len(spec0) < 3:
+        return False
+    if require_mesh_match and mesh0 != mesh_xy:
+        return False
+    if required_spec is not None and tuple(spec0) != tuple(required_spec):
+        return False
+    if any(getattr(s, "sharding", None) != sh0 for s in live[1:]):
+        return False
+    mesh_axes = set(mesh0.axis_names)
+    sharded_axes = {
+        a for dim in spec0 for a in (dim if isinstance(dim, tuple) else (dim,))
+        if isinstance(a, str)
+    }
+    if sharded_axes != mesh_axes:
+        return False
+    return bool(
+        (int(mesh0.devices.size) == int(jax.device_count())
+         and int(mesh_xy.devices.size) == int(jax.device_count()))
+        or process_count() <= 1
+    )
+
+
+def iter_q_spill_slots(
+    *spills,
+    q_indices=None,
+    flush_in: bool = True,
+    agree: bool = True,
+    skip_missing: bool = False,
+):
+    """Yield ``(q, (slot_0, slot_1, ...))`` across any mix of ``QSpillBase`` / ``HostSpill`` / ``None``.
+
+    Flushes all unique disk inputs with ``agree=True`` when ``flush_in=True``,
+    prefetches slot ``q_indices[0]`` before the first read and ``q_indices[i+1]``
+    immediately after retrieving ``q_indices[i]`` so background POSIX reads
+    overlap host compute on ``QDiskSpill`` while remaining zero-overhead on
+    ``QHostSpill``.
+    """
+    adapted = tuple(
+        None if sp is None else as_q_spill_view(sp) for sp in spills
+    )
+    unique_live: list[QSpillBase] = []
+    seen_ids: set[int] = set()
+    for sp in adapted:
+        if sp is not None and id(sp) not in seen_ids:
+            seen_ids.add(id(sp))
+            unique_live.append(sp)
+    if not unique_live:
+        return
+    if flush_in:
+        for sp in unique_live:
+            sp.flush(agree=True)
+    if q_indices is None:
+        q_seq = list(range(int(unique_live[0].shape[0])))
+    else:
+        q_seq = [int(q) for q in q_indices]
+    if not q_seq:
+        return
+    q_first = q_seq[0]
+    for sp in unique_live:
+        if (not skip_missing) or sp.slot_valid(q_first):
+            sp.prefetch(q_first)
+    n_seq = len(q_seq)
+    for idx, q in enumerate(q_seq):
+        slots = tuple(
+            None
+            if (sp is None or (skip_missing and not sp.slot_valid(q)))
+            else sp.get_slot_host(q, agree=agree)
+            for sp in adapted
+        )
+        if idx + 1 < n_seq:
+            q_nxt = q_seq[idx + 1]
+            for sp in unique_live:
+                if (not skip_missing) or sp.slot_valid(q_nxt):
+                    sp.prefetch(q_nxt)
+        yield q, slots
+
+
 class QDiskSpillRowView(QSpillBase):
     """Zero-copy read-only logical row-subset view over a :class:`QDiskSpill`.
 
     Delegates the full ``QDiskSpill`` read contract (including ``closed``,
     ``nbytes_host``, ``nbytes_disk``, ``slot_valid``, ``path``, ``_agree_path``,
-    ``_scratch_dir``, ``dev_stride_bytes``, ``slot_stride_bytes``,
+    ``scratch_dir``, ``_scratch_dir``, ``dev_stride_bytes``, ``slot_stride_bytes``,
     ``read_diag_sum``, and context-manager protocol) to its backing store
     without taking ownership of the underlying scratch file descriptor.
     """
@@ -1908,8 +2218,15 @@ class QDiskSpillRowView(QSpillBase):
         return getattr(self._backing, "_agree_path", None)
 
     @property
+    def scratch_dir(self) -> str | None:
+        return (
+            getattr(self._backing, "scratch_dir", None)
+            or getattr(self._backing, "_scratch_dir", None)
+        )
+
+    @property
     def _scratch_dir(self):
-        return getattr(self._backing, "_scratch_dir", None)
+        return self.scratch_dir
 
     def _map_q(self, q_idx: int) -> int:
         q_i = int(q_idx)
@@ -1945,6 +2262,9 @@ class QDiskSpillRowView(QSpillBase):
 
     def put_async(self, *args, **kwargs) -> None:
         self._refuse_write("put_async")
+
+    def put_slot_host(self, *args, **kwargs) -> None:
+        self._refuse_write("put_slot_host")
 
     def put_strip_async(self, *args, **kwargs) -> None:
         self._refuse_write("put_strip_async")
@@ -2289,106 +2609,43 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
     from file_io.slab_io import detach_host_array
 
     q0_i, w = _validate_q_host_write(spill, q0, arr)
+    disk = is_disk_spill(spill)
     is_cpu = _is_cpu_array(arr)
     shards = arr.addressable_shards
     cap = _pinned_burst_cap()
+    eff_cap = min(cap, int(spill.max_stage_bytes)) if disk else cap
+    n_loc = max(1, len(shards))
     per_q_bytes = (int(shards[0].data.nbytes) // max(1, w)) if shards else 0
-    if is_disk_spill(spill):
-        eff_cap = min(cap, int(spill.max_stage_bytes))
-        n_loc = max(1, len(shards))
-        if shards and (per_q_bytes * n_loc) > eff_cap:
-            if len(spill.shape) == 3:
-                mu_loc = int(shards[0].data.shape[1])
-                nu_loc = int(shards[0].data.shape[2])
-                write_q_host_subtile(
-                    spill, arr, rs=0, rlo=0, rhi=mu_loc, cs=0, clo=0, chi=nu_loc,
-                    q0=q0_i, delete=delete,
-                )
-                return
-            strip_cap = max(
-                int(np.dtype(spill.dtype).itemsize),
-                _double_buf_strip_cap(eff_cap) // n_loc,
-            )
-            for i in range(w):
-                q_idx = q0_i + i
-                subs = []
-                try:
-                    for shard in shards:
-                        sub = shard.data if w == 1 else _dynamic_slice_1q(shard.data, i)
-                        subs.append((shard.device, sub))
-                    _stream_disk_nd_slot(
-                        spill, q_idx, subs, strip_cap=strip_cap, is_cpu=is_cpu,
-                    )
-                finally:
-                    if w > 1:
-                        for _, sub in subs:
-                            if hasattr(sub, "delete") and not sub.is_deleted():
-                                sub.delete()
-            if delete and hasattr(arr, "delete") and not arr.is_deleted():
-                arr.delete()
-            return
-        if is_cpu:
-            raw_by_dev = {sh.device: np.asarray(sh.data) for sh in shards}
-            for i in range(w):
-                slot_map = {
-                    dev: detach_host_array(raw[i:i + 1], spill.dtype, is_cpu=True)
-                    for dev, raw in raw_by_dev.items()
-                }
-                spill.put_async(q0_i + i, slot_map)
-        elif w == 1:
-            for shard in shards:
-                if hasattr(shard.data, "copy_to_host_async"):
-                    shard.data.copy_to_host_async()
-            slot_map = {
-                sh.device: detach_host_array(sh.data, spill.dtype, is_cpu=False)
-                for sh in shards
-            }
-            spill.put_async(q0_i, slot_map)
-        else:
-            for i in range(w):
-                subs = []
-                try:
-                    for shard in shards:
-                        sub = _dynamic_slice_1q(shard.data, i)
-                        if hasattr(sub, "copy_to_host_async"):
-                            sub.copy_to_host_async()
-                        subs.append((shard.device, sub))
-                    slot_map = {
-                        dev: detach_host_array(sub, spill.dtype, is_cpu=False)
-                        for dev, sub in subs
-                    }
-                    spill.put_async(q0_i + i, slot_map)
-                finally:
-                    for _, sub in subs:
-                        if hasattr(sub, "delete") and not sub.is_deleted():
-                            sub.delete()
-        if delete and hasattr(arr, "delete") and not arr.is_deleted():
-            arr.delete()
-        return
-    if shards and per_q_bytes > cap:
+    burst_bytes = (per_q_bytes * n_loc) if disk else per_q_bytes
+
+    if shards and burst_bytes > eff_cap:
         if len(spill.shape) == 3:
-            mu_loc = int(shards[0].data.shape[1])
-            nu_loc = int(shards[0].data.shape[2])
+            mu_loc, nu_loc = int(shards[0].data.shape[1]), int(shards[0].data.shape[2])
             write_q_host_subtile(
                 spill, arr, rs=0, rlo=0, rhi=mu_loc, cs=0, clo=0, chi=nu_loc,
                 q0=q0_i, delete=delete,
             )
             return
-        strip_cap = _double_buf_strip_cap(cap)
+        strip_cap = (
+            max(int(np.dtype(spill.dtype).itemsize), _double_buf_strip_cap(eff_cap) // n_loc)
+            if disk else _double_buf_strip_cap(cap)
+        )
         for i in range(w):
             q_idx = q0_i + i
-            slot = spill.q_shards[q_idx]
-            if slot is None:
-                slot = spill.q_shards[q_idx] = {}
             subs = []
             try:
                 for shard in shards:
-                    sub = shard.data if w == 1 else _dynamic_slice_1q(shard.data, i)
-                    subs.append((shard.device, sub))
-                for dev, sub in subs:
-                    slot[dev] = _spill_shard_strip_chunked(
-                        sub, strip_cap=strip_cap, min_axis=1, dst=slot.get(dev),
-                    )
+                    subs.append((shard.device, shard.data if w == 1 else _dynamic_slice_1q(shard.data, i)))
+                if disk:
+                    _stream_disk_nd_slot(spill, q_idx, subs, strip_cap=strip_cap, is_cpu=is_cpu)
+                else:
+                    slot = spill.q_shards[q_idx]
+                    if slot is None:
+                        slot = spill.q_shards[q_idx] = {}
+                    for dev, sub in subs:
+                        slot[dev] = _spill_shard_strip_chunked(
+                            sub, strip_cap=strip_cap, min_axis=1, dst=slot.get(dev),
+                        )
             finally:
                 if w > 1:
                     for _, sub in subs:
@@ -2398,21 +2655,27 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
             arr.delete()
         return
 
-    for i in range(w):
-        if spill.q_shards[q0_i + i] is None:
-            spill.q_shards[q0_i + i] = {}
+    def _put_slot(q_idx: int, pairs, *, cpu_flag: bool) -> None:
+        if disk:
+            spill.put_async(
+                q_idx,
+                {dev: detach_host_array(buf, spill.dtype, is_cpu=cpu_flag) for dev, buf in pairs},
+            )
+        else:
+            if spill.q_shards[q_idx] is None:
+                spill.q_shards[q_idx] = {}
+            for dev, buf in pairs:
+                _store_writable_q_shard(spill, q_idx, dev, buf, is_cpu=cpu_flag)
+
     if is_cpu:
-        for shard in shards:
-            dev = shard.device
-            raw = np.asarray(shard.data)
-            for i in range(w):
-                _store_writable_q_shard(spill, q0_i + i, dev, raw[i:i + 1], is_cpu=True)
+        raw_by_dev = [(sh.device, np.asarray(sh.data)) for sh in shards]
+        for i in range(w):
+            _put_slot(q0_i + i, [(dev, raw[i:i + 1]) for dev, raw in raw_by_dev], cpu_flag=True)
     elif w == 1:
         for shard in shards:
             if hasattr(shard.data, "copy_to_host_async"):
                 shard.data.copy_to_host_async()
-        for shard in shards:
-            _store_writable_q_shard(spill, q0_i, shard.device, shard.data, is_cpu=False)
+        _put_slot(q0_i, [(sh.device, sh.data) for sh in shards], cpu_flag=False)
     else:
         for i in range(w):
             subs = []
@@ -2422,13 +2685,12 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
                     if hasattr(sub, "copy_to_host_async"):
                         sub.copy_to_host_async()
                     subs.append((shard.device, sub))
-                for dev, sub in subs:
-                    _store_writable_q_shard(spill, q0_i + i, dev, sub, is_cpu=False)
+                _put_slot(q0_i + i, subs, cpu_flag=False)
             finally:
                 for _, sub in subs:
                     if hasattr(sub, "delete") and not sub.is_deleted():
                         sub.delete()
-    if delete:
+    if delete and hasattr(arr, "delete") and not arr.is_deleted():
         arr.delete()
 
 
@@ -2543,67 +2805,15 @@ class AsyncQHostWriter:
         import numpy as np
 
         spill, q0_i, _sb, desc, subs = pkg
-        if is_disk_spill(spill):
-            from file_io.slab_io import detach_host_array
-
-            disk_writes: list[tuple] = []
-            try:
-                kind = desc[0]
-                if kind == "3d":
-                    _, tr0, tr1, tc0, tc1 = desc
-                    for dev, sub in subs:
-                        raw_c = detach_host_array(
-                            np.asarray(sub)[0], spill.dtype, is_cpu=_is_cpu_array(sub),
-                        )
-                        disk_writes.append(("box", dev, tr0, tc0, raw_c))
-                else:
-                    _, split_axis, keep_from, dst_start, strip_len, ndim = desc
-                    src_sl = (
-                        tuple(
-                            slice(keep_from, strip_len) if ax == split_axis else slice(None)
-                            for ax in range(ndim)
-                        )
-                        if keep_from > 0 else None
-                    )
-                    axis_stride_bytes = int(
-                        math.prod(int(s) for s in spill.local_shape[split_axis + 1:])
-                    ) * int(np.dtype(spill.dtype).itemsize)
-                    for dev, sub in subs:
-                        raw = np.asarray(sub)
-                        src_view = raw[src_sl] if src_sl is not None else raw
-                        raw_c = detach_host_array(
-                            src_view, spill.dtype, is_cpu=_is_cpu_array(sub),
-                        )
-                        disk_writes.append(("strip", dev, int(dst_start) * axis_stride_bytes, raw_c))
-            finally:
-                for _, sub in subs:
-                    if hasattr(sub, "delete") and not sub.is_deleted():
-                        sub.delete()
-            for item in disk_writes:
-                if item[0] == "box":
-                    _, dev, tr0, tc0, raw_c = item
-                    spill.put_subtile_async(q0_i, dev, tr0, tc0, raw_c)
-                else:
-                    _, dev, byte_off, raw_c = item
-                    spill.put_strip_async(q0_i, dev, byte_off, raw_c)
-            return
-
-        slot = spill.q_shards[q0_i]
-        copy_pairs: list[tuple[Any, Any]] = []
+        disk = is_disk_spill(spill)
+        kind = desc[0]
+        extracted: list[tuple[Any, Any, bool]] = []
         try:
-            kind = desc[0]
             if kind == "3d":
-                _, tr0, tr1, tc0, tc1 = desc
                 for dev, sub in subs:
-                    raw = np.asarray(sub)
-                    copy_pairs.append((slot[dev][0, tr0:tr1, tc0:tc1], raw[0]))
+                    extracted.append((dev, np.asarray(sub)[0], _is_cpu_array(sub)))
             else:
-                _, split_axis, keep_from, dst_start, strip_len, ndim = desc
-                out_len = strip_len - keep_from
-                dst_sl = tuple(
-                    slice(dst_start, dst_start + out_len) if ax == split_axis else slice(None)
-                    for ax in range(ndim)
-                )
+                _, split_axis, keep_from, _dst_start, strip_len, ndim = desc
                 src_sl = (
                     tuple(
                         slice(keep_from, strip_len) if ax == split_axis else slice(None)
@@ -2613,12 +2823,44 @@ class AsyncQHostWriter:
                 )
                 for dev, sub in subs:
                     raw = np.asarray(sub)
-                    src_view = raw[src_sl] if src_sl is not None else raw
-                    copy_pairs.append((slot[dev][dst_sl], src_view))
+                    extracted.append((dev, raw[src_sl] if src_sl is not None else raw, _is_cpu_array(sub)))
+            if disk:
+                from file_io.slab_io import detach_host_array
+                extracted = [
+                    (dev, detach_host_array(view, spill.dtype, is_cpu=is_cpu), is_cpu)
+                    for dev, view, is_cpu in extracted
+                ]
         finally:
             for _, sub in subs:
                 if hasattr(sub, "delete") and not sub.is_deleted():
                     sub.delete()
+
+        if disk:
+            if kind == "3d":
+                _, tr0, _tr1, tc0, _tc1 = desc
+                for dev, raw_c, _ in extracted:
+                    spill.put_subtile_async(q0_i, dev, tr0, tc0, raw_c)
+            else:
+                _, split_axis, _kf, dst_start, _sl, _nd = desc
+                axis_stride_bytes = int(
+                    math.prod(int(s) for s in spill.local_shape[split_axis + 1:])
+                ) * int(np.dtype(spill.dtype).itemsize)
+                byte_off = int(dst_start) * axis_stride_bytes
+                for dev, raw_c, _ in extracted:
+                    spill.put_strip_async(q0_i, dev, byte_off, raw_c)
+            return
+
+        slot = spill.q_shards[q0_i]
+        if kind == "3d":
+            _, tr0, tr1, tc0, tc1 = desc
+            copy_pairs = [(slot[dev][0, tr0:tr1, tc0:tc1], view) for dev, view, _ in extracted]
+        else:
+            _, split_axis, keep_from, dst_start, strip_len, ndim = desc
+            dst_sl = tuple(
+                slice(dst_start, dst_start + (strip_len - keep_from)) if ax == split_axis else slice(None)
+                for ax in range(ndim)
+            )
+            copy_pairs = [(slot[dev][dst_sl], view) for dev, view, _ in extracted]
         self._enqueue_host_copy(copy_pairs, async_copy=async_copy)
 
     def _flush_gpu_pending(self, *, async_strip_copy: bool = False) -> None:
@@ -2710,51 +2952,45 @@ class AsyncQHostWriter:
         local_shape = tuple(int(s) for s in shards[0].data.shape)
         ndim = len(local_shape)
 
+        def _launch_subs(desc, slice_fn):
+            subs_t = []
+            try:
+                for sh in shards:
+                    sub = slice_fn(sh.data)
+                    if hasattr(sub, "copy_to_host_async"):
+                        sub.copy_to_host_async()
+                    subs_t.append((sh.device, sub))
+            except BaseException:
+                for _, sub in subs_t:
+                    if hasattr(sub, "delete") and not sub.is_deleted():
+                        sub.delete()
+                raise
+            sb = int(subs_t[0][1].nbytes) if subs_t else 0
+            return (spill, q0_i, sb, desc, subs_t)
+
         if ndim == 3:
             nr, nc = local_shape[1], local_shape[2]
             row_bytes = max(1, nc * itemsize)
             if row_bytes <= strip_cap:
-                strip_rows = max(1, min(nr, strip_cap // row_bytes))
-                strip_cols = nc
+                strip_rows, strip_cols = max(1, min(nr, strip_cap // row_bytes)), nc
             else:
-                strip_rows = 1
-                strip_cols = max(1, min(nc, strip_cap // max(1, itemsize)))
-            tasks_3d = [
-                (
-                    r_off,
-                    min(strip_rows, nr - r_off),
-                    c_off,
-                    min(strip_cols, nc - c_off),
-                )
+                strip_rows, strip_cols = 1, max(1, min(nc, strip_cap // max(1, itemsize)))
+            tasks: list = [
+                (r_off, min(strip_rows, nr - r_off), c_off, min(strip_cols, nc - c_off))
                 for r_off in range(0, nr, strip_rows)
                 for c_off in range(0, nc, strip_cols)
             ]
-            if not tasks_3d:
+            if not tasks:
                 if delete and hasattr(arr, "delete") and not arr.is_deleted():
                     arr.delete()
                 return
             if not is_disk_spill(spill):
                 self._ensure_writable_q_slot(spill, q0_i, shards)
-            first_bytes = tasks_3d[0][1] * tasks_3d[0][3] * itemsize
-
-            def _launch_task(t):
-                r0_t, h_t, c0_t, w_t = t
-                subs_t = []
-                try:
-                    for sh in shards:
-                        sub = _dynamic_slice_subtile_3d(sh.data, 0, r0_t, h_t, c0_t, w_t)
-                        if hasattr(sub, "copy_to_host_async"):
-                            sub.copy_to_host_async()
-                        subs_t.append((sh.device, sub))
-                except BaseException:
-                    for _, sub in subs_t:
-                        if hasattr(sub, "delete") and not sub.is_deleted():
-                            sub.delete()
-                    raise
-                sb = int(subs_t[0][1].nbytes) if subs_t else 0
-                return (spill, q0_i, sb, ("3d", r0_t, r0_t + h_t, c0_t, c0_t + w_t), subs_t)
-
-            tasks: list = tasks_3d
+            first_bytes = tasks[0][1] * tasks[0][3] * itemsize
+            _launch_task = lambda t: _launch_subs(
+                ("3d", t[0], t[0] + t[1], t[2], t[2] + t[3]),
+                lambda d: _dynamic_slice_subtile_3d(d, 0, t[0], t[1], t[2], t[3]),
+            )
         else:
             choice = _choose_strip_axis(local_shape, itemsize, strip_cap, min_axis=1)
             disk_outer_prod = (
@@ -2768,34 +3004,14 @@ class AsyncQHostWriter:
                 write_q_host_slice(spill, q0_i, arr, delete=delete)
                 return
             split_axis, strip_len = choice
-            sched = _strip_schedule(local_shape[split_axis], strip_len)
+            tasks = _strip_schedule(local_shape[split_axis], strip_len)
             if not is_disk_spill(spill):
                 self._ensure_writable_q_slot(spill, q0_i, shards)
-            slice_bytes = max(1, (int(shards[0].data.nbytes) // max(1, local_shape[split_axis])) * strip_len)
-            first_bytes = slice_bytes
-
-            def _launch_task(t):
-                s0_t, keep_from_t, dst_start_t = t
-                subs_t = []
-                try:
-                    for sh in shards:
-                        sub = _dynamic_slice_dim(sh.data, split_axis, s0_t, strip_len)
-                        if hasattr(sub, "copy_to_host_async"):
-                            sub.copy_to_host_async()
-                        subs_t.append((sh.device, sub))
-                except BaseException:
-                    for _, sub in subs_t:
-                        if hasattr(sub, "delete") and not sub.is_deleted():
-                            sub.delete()
-                    raise
-                sb = int(subs_t[0][1].nbytes) if subs_t else 0
-                return (
-                    spill, q0_i, sb,
-                    ("nd", split_axis, keep_from_t, dst_start_t, strip_len, ndim),
-                    subs_t,
-                )
-
-            tasks = sched
+            first_bytes = max(1, (int(shards[0].data.nbytes) // max(1, local_shape[split_axis])) * strip_len)
+            _launch_task = lambda t: _launch_subs(
+                ("nd", split_axis, t[1], t[2], strip_len, ndim),
+                lambda d: _dynamic_slice_dim(d, split_axis, t[0], strip_len),
+            )
 
         # Respect cumulative pinned ceiling BEFORE launching strip 0.
         if (self._pending or self._pending_strips) and (self._pending_per_dev_bytes() + first_bytes) > cap:
@@ -3124,50 +3340,331 @@ def _ordered_local_devices(sh, fallback_keys: list) -> list:
     return sh_devs if set(sh_devs) == set(fallback_keys) else list(fallback_keys)
 
 
-def _stream_q_disk_slice_to_device(
+class _DoubleBufferedH2DPipeline:
+    """Bounded 2-strip ping-pong H2D pipeline with reusable host staging & exception-safe teardown.
+
+    Keeps at most 2 strips in flight (``prev`` executing on device while ``cur`` packs/H2Ds),
+    blocks + deletes ``prev`` device strips, releases reusable staging checkouts, invokes
+    optional ``on_done(tok)`` once a slot's final strip completes, and guarantees zero
+    leaked device arrays or stage checkouts on ``BaseException``.
+    """
+
+    def __init__(
+        self,
+        out,
+        *,
+        pipeline: bool = True,
+        on_done: Callable[[Any], None] | None = None,
+        delete_out_on_error: bool = True,
+    ) -> None:
+        self.out = out
+        self.pipeline = bool(pipeline)
+        self._on_done = on_done
+        self._delete_out_on_error = bool(delete_out_on_error)
+        self._prev_devs: tuple = ()
+        self._prev_stack: contextlib.ExitStack | None = None
+        self._prev_done_tok: Any = None
+        self.step: int = 0
+
+    @property
+    def ping(self) -> int:
+        return self.step & 1
+
+    def stage_contiguous_shards(
+        self,
+        local_devices: list,
+        view_fn: Callable[[Any], Any],
+        dtype,
+        *,
+        add_leading_axis: bool = False,
+        stage_cache: dict | None = None,
+        cache_tag: int = 0,
+    ) -> tuple[list[tuple[Any, Any]], contextlib.ExitStack]:
+        """Pack per-device slices into C-contiguous views or ping-pong reusable stage buffers."""
+        import numpy as np
+
+        dt = np.dtype(dtype)
+        stack = contextlib.ExitStack()
+        n_loc = len(local_devices)
+        ping_base = self.ping * n_loc
+        local_pairs: list[tuple[Any, Any]] = []
+        try:
+            for dev_idx, dev in enumerate(local_devices):
+                view = view_fn(dev)
+                if view.flags.c_contiguous and view.dtype == dt:
+                    stage = view[None, ...] if add_leading_axis else view
+                else:
+                    if stage_cache is not None:
+                        key = (self.ping, dev, int(cache_tag), dt)
+                        entry = stage_cache.get(key)
+                        if entry is not None and entry[0].size >= view.size:
+                            flat_buf = entry[0]
+                        else:
+                            flat_buf = np.empty((int(view.size),), dtype=dt, order="C")
+                            stage_cache[key] = (flat_buf,)
+                        buf = flat_buf[: view.size].reshape(view.shape)
+                    else:
+                        buf = stack.enter_context(
+                            _checkout_reusable_stage_buf(
+                                view.shape, dt, slot=ping_base + dev_idx,
+                            )
+                        )
+                    if view.size > 0:
+                        if view.dtype == dt:
+                            if view.ndim == 3 and view.shape[0] == 1:
+                                _parallel_copy_2d(buf[0], view[0])
+                            else:
+                                _parallel_copy_2d(buf, view)
+                        else:
+                            np.copyto(buf, view)
+                    stage = buf[None, ...] if add_leading_axis else buf
+                local_pairs.append((dev, stage))
+        except BaseException:
+            stack.close()
+            raise
+        return local_pairs, stack
+
+    def _retire_prev(self, *, sync: bool = True) -> None:
+        import jax
+
+        if self._prev_devs:
+            if sync and self.out is not None:
+                jax.block_until_ready(self.out)
+            for arr in self._prev_devs:
+                if isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            self._prev_devs = ()
+        if self._prev_stack is not None:
+            self._prev_stack.close()
+            self._prev_stack = None
+        if self._prev_done_tok is not None:
+            tok = self._prev_done_tok
+            self._prev_done_tok = None
+            if self._on_done is not None:
+                self._on_done(tok)
+
+    def submit(
+        self,
+        dev_arrays,
+        update_fn: Callable,
+        *,
+        stage_stack: contextlib.ExitStack | None = None,
+        done_token: Any = None,
+    ):
+        """Retire previous strip, invoke ``update_fn(self.out) -> new_out``, and track ``dev_arrays``."""
+        import jax
+
+        devs = (
+            (dev_arrays,)
+            if isinstance(dev_arrays, jax.Array) or not isinstance(dev_arrays, (tuple, list))
+            else tuple(dev_arrays)
+        )
+        try:
+            if self.pipeline:
+                self._retire_prev(sync=True)
+                self.out = update_fn(self.out)
+                self._prev_devs = devs
+                self._prev_stack = stage_stack
+                self._prev_done_tok = done_token
+                devs = ()
+                stage_stack = None
+            else:
+                self.out = update_fn(self.out)
+                jax.block_until_ready(self.out)
+                for arr in devs:
+                    if isinstance(arr, jax.Array) and not arr.is_deleted():
+                        arr.delete()
+                devs = ()
+                if stage_stack is not None:
+                    stage_stack.close()
+                    stage_stack = None
+                if done_token is not None and self._on_done is not None:
+                    self._on_done(done_token)
+            self.step += 1
+            return self.out
+        except BaseException:
+            for arr in devs:
+                if isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            if stage_stack is not None:
+                stage_stack.close()
+            raise
+
+    def stage_and_submit(
+        self,
+        local_devices: list,
+        view_fn: Callable[[Any], Any],
+        dtype,
+        global_shape: tuple[int, ...],
+        sharding,
+        update_fn: Callable,
+        *,
+        add_leading_axis: bool = False,
+        done_token: Any = None,
+        stage_cache: dict | None = None,
+        cache_tag: int = 0,
+    ):
+        """Stage contiguous local shards, H2D via ``put_local_device_shards``, and submit donated update."""
+        local_pairs, st_stack = self.stage_contiguous_shards(
+            local_devices, view_fn, dtype,
+            add_leading_axis=add_leading_axis,
+            stage_cache=stage_cache, cache_tag=cache_tag,
+        )
+        try:
+            strip_dev = put_local_device_shards(global_shape, sharding, local_pairs)
+        except BaseException:
+            st_stack.close()
+            raise
+        return self.submit(
+            strip_dev,
+            lambda dst: update_fn(dst, strip_dev),
+            stage_stack=st_stack,
+            done_token=done_token,
+        )
+
+    def abort(self) -> None:
+        """Delete live in-flight strips (and ``self.out`` if owned) without blocking."""
+        import jax
+
+        for arr in self._prev_devs:
+            if isinstance(arr, jax.Array) and not arr.is_deleted():
+                arr.delete()
+        self._prev_devs = ()
+        if self._prev_stack is not None:
+            self._prev_stack.close()
+            self._prev_stack = None
+        self._prev_done_tok = None
+        if self._delete_out_on_error and isinstance(self.out, jax.Array) and not self.out.is_deleted():
+            self.out.delete()
+
+    def __enter__(self) -> "_DoubleBufferedH2DPipeline":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is not None:
+            self.abort()
+        else:
+            self._retire_prev(sync=True)
+
+
+def _iter_disk_read_strips(spill, tasks, *, stage: str):
+    """Double-buffered async POSIX strip iterator over ``(meta, q, byte_off, shape)`` tasks."""
+    if not tasks:
+        return
+    cur_tok = None
+    nxt_tok = None
+    try:
+        _, q0, off0, sh0 = tasks[0]
+        cur_tok = spill.submit_read_strip(q0, off0, sh0)
+        for idx, (meta, _q, _off, _sh) in enumerate(tasks):
+            if idx + 1 < len(tasks):
+                _, qn, offn, shn = tasks[idx + 1]
+                nxt_tok = spill.submit_read_strip(qn, offn, shn)
+            else:
+                nxt_tok = None
+            buf_map = spill.finish_read_strip(cur_tok, agree=False, raise_err=False)
+            cur_tok = nxt_tok
+            nxt_tok = None
+            yield meta, buf_map
+            del buf_map
+    finally:
+        for tok in (cur_tok, nxt_tok):
+            if tok is not None:
+                try:
+                    spill.finish_read_strip(tok, agree=False, raise_err=False)
+                except Exception:  # noqa: BLE001
+                    pass
+    spill.check_errors(agree=True, stage=stage)
+
+
+def _get_stream_restore_q_fn(mesh, sh):
+    """Cached axis-0 single-q ``dynamic_update_slice_in_dim`` donating ``dst``."""
+    import jax
+
+    u_key = (_stream_mesh_key(mesh), sh.spec)
+    upd_fn = _STREAM_RESTORE_UPDATE_CACHE.get(u_key)
+    if upd_fn is None:
+        def _upd(dst, sl, q_idx):
+            return jax.lax.dynamic_update_slice_in_dim(dst, sl, q_idx, axis=0)
+        upd_fn = jax.jit(_upd, donate_argnums=(0,), out_shardings=sh)
+        _STREAM_RESTORE_UPDATE_CACHE[u_key] = upd_fn
+    return upd_fn
+
+
+def _stream_q_slice_to_device(
     spill,
     q0_i: int,
     q1_i: int,
     *,
+    local_devices: list | None = None,
     consume: bool = False,
 ):
-    """Stream ``QDiskSpill`` slots ``[q0_i:q1_i)`` onto device in bounded double-buffered strips."""
+    """Stream ``QHostSpill`` / ``QDiskSpill`` slots ``[q0_i:q1_i)`` onto device in bounded double-buffered strips."""
     import jax
     import jax.numpy as jnp
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as _P
 
+    disk = is_disk_spill(spill)
     sh = spill.sharding
     mesh = sh.mesh
-    local_devices = list(spill.local_devices)
+    if local_devices is None:
+        local_devices = (
+            list(spill.local_devices)
+            if disk else _ordered_local_devices(sh, list(spill.q_shards[q0_i].keys()))
+        )
     nq_out = int(q1_i) - int(q0_i)
     shape_t = (nq_out, *tuple(int(s) for s in spill.shape[1:]))
-    local_shape = tuple(int(s) for s in spill.local_shape)
-    dt = np.dtype(spill.dtype)
-    j_dtype = jnp.dtype(dt)
-    eff_cap = min(_pinned_burst_cap(), int(spill.max_stage_bytes))
     n_loc_devs = max(1, len(local_devices))
-    strip_cap = max(int(dt.itemsize), _double_buf_strip_cap(eff_cap) // n_loc_devs)
+    chunk_cap = _pinned_burst_cap()
+    if disk:
+        local_shape = tuple(int(s) for s in spill.local_shape)
+        dt = np.dtype(spill.dtype)
+        eff_cap = min(chunk_cap, int(spill.max_stage_bytes))
+        strip_cap = max(int(dt.itemsize), _double_buf_strip_cap(eff_cap) // n_loc_devs)
+        shard_1q_bytes = int(spill.dev_slot_bytes)
+        burst_1q_bytes = shard_1q_bytes * n_loc_devs
+    else:
+        q0_sample = spill.q_shards[q0_i][local_devices[0]]
+        local_shape = tuple(int(s) for s in q0_sample.shape)
+        dt = np.dtype(q0_sample.dtype)
+        eff_cap = chunk_cap
+        strip_cap = max(1, min(int(_H2D_CHUNK_BYTES), int(PINNED_BURST_FLUSH_BYTES) // 2, 256 * 1024 * 1024))
+        shard_1q_bytes = int(q0_sample.nbytes)
+        burst_1q_bytes = shard_1q_bytes
 
-    # Search all axes ax >= 1 for the first axis with local_len > 1 so higher-D spills
-    # (e.g. 6-D with local_shape[1] == 1) stay strictly <= eff_cap (512 MiB).
-    # Because every preceding local axis 1..split_axis-1 has extent 1, slices along
-    # split_axis are strictly contiguous on disk.  If a single slice along split_axis
-    # still exceeds eff_cap, also descend to the next axis > split_axis with local_len > 1.
     split_axis: int | None = None
     split_axis2: int | None = None
-    if len(shape_t) >= 2 and (int(spill.dev_slot_bytes) * n_loc_devs) > eff_cap:
-        first_ax = next((ax for ax in range(1, len(shape_t)) if int(local_shape[ax]) > 1), None)
-        if first_ax is not None:
-            split_axis = first_ax
-            row_bytes_1 = max(1, int(spill.dev_slot_bytes) // int(local_shape[first_ax]))
-            if row_bytes_1 > eff_cap:
-                second_ax = next(
-                    (ax for ax in range(first_ax + 1, len(shape_t)) if int(local_shape[ax]) > 1),
-                    None,
-                )
-                if second_ax is not None:
-                    split_axis2 = second_ax
+    split_strip_rows = 0
+    split_pipeline = True
+    if burst_1q_bytes > eff_cap and len(shape_t) >= 2:
+        if disk:
+            first_ax = next((ax for ax in range(1, len(shape_t)) if int(local_shape[ax]) > 1), None)
+            if first_ax is not None:
+                split_axis = first_ax
+                row_bytes = max(1, shard_1q_bytes // int(local_shape[first_ax]))
+                if row_bytes > eff_cap:
+                    split_axis2 = next(
+                        (ax for ax in range(first_ax + 1, len(shape_t)) if int(local_shape[ax]) > 1),
+                        None,
+                    )
+                split_strip_rows = max(1, min(int(local_shape[first_ax]), strip_cap // row_bytes))
+        else:
+            for ax in range(1, len(shape_t)):
+                local_len = int(local_shape[ax])
+                if local_len <= 1:
+                    continue
+                row_bytes = max(1, shard_1q_bytes // local_len)
+                sr_db = max(1, min(local_len, strip_cap // row_bytes))
+                if sr_db < local_len:
+                    split_axis, split_strip_rows = ax, sr_db
+                    split_pipeline = (sr_db * row_bytes) <= strip_cap
+                    break
+                sr_sb = max(1, min(local_len, eff_cap // row_bytes))
+                if sr_sb < local_len:
+                    split_axis, split_strip_rows, split_pipeline = ax, sr_sb, False
+                    break
+
     if split_axis is None and nq_out == 1:
         slot = spill.get_slot_host(q0_i, agree=True)
         arrays = [jax.device_put(np.ascontiguousarray(slot[dev]), dev) for dev in local_devices]
@@ -3177,48 +3674,32 @@ def _stream_q_disk_slice_to_device(
             spill.release_slot(q0_i)
         return out
 
-    zero_fn = _get_stream_restore_zeros_fn(mesh, shape_t, j_dtype, sh)
+    out = _get_stream_restore_zeros_fn(mesh, shape_t, jnp.dtype(dt), sh)()
     rep = NamedSharding(mesh, _P())
-    out = zero_fn()
-    prev_strip = None
-    prev_done_q: int | None = None
-    try:
-        if split_axis is not None and split_axis2 is None:
-            local_len = int(local_shape[split_axis])
-            row_bytes = max(1, int(spill.dev_slot_bytes) // local_len)
-            strip_rows = max(1, min(local_len, strip_cap // row_bytes))
-            axis_factor = _spec_axis_factor(mesh, sh.spec, split_axis)
-            upd_strip_fn = _get_stream_restore_strip_fn(
-                mesh, sh, ndim=len(shape_t), q_axis=0, row_axis=split_axis,
-            )
-            tasks = [
-                (dst_q, src_q, r0, min(strip_rows, local_len - r0))
-                for dst_q, src_q in enumerate(range(q0_i, q1_i))
-                for r0 in range(0, local_len, strip_rows)
-            ]
-            cur_tok = None
-            nxt_tok = None
-            try:
-                t0 = tasks[0]
-                t0_shape = (*local_shape[:split_axis], t0[3], *local_shape[split_axis + 1:])
-                cur_tok = spill.submit_read_strip(
-                    t0[1], t0[2] * row_bytes, t0_shape,
-                )
-                for idx, (dst_q, src_q, r0, cur_rows) in enumerate(tasks):
-                    if idx + 1 < len(tasks):
-                        tn = tasks[idx + 1]
-                        tn_shape = (*local_shape[:split_axis], tn[3], *local_shape[split_axis + 1:])
-                        nxt_tok = spill.submit_read_strip(
-                            tn[1], tn[2] * row_bytes, tn_shape,
-                        )
-                    else:
-                        nxt_tok = None
-                    # Record any rank-local strip I/O error without raising mid-loop so
-                    # all ranks finish the collective strip updates uniformly and agree
-                    # once at spill.check_errors(agree=True) below (zero NCCL deadlock).
-                    buf_map = spill.finish_read_strip(cur_tok, agree=False, raise_err=False)
-                    cur_tok = nxt_tok
-                    nxt_tok = None
+    on_done = spill.release_slot if consume else None
+
+    if split_axis is not None and split_axis2 is None:
+        local_len = int(local_shape[split_axis])
+        axis_factor = _spec_axis_factor(mesh, sh.spec, split_axis)
+        upd_fn = _get_stream_restore_strip_fn(
+            mesh, sh, ndim=len(shape_t), q_axis=0, row_axis=split_axis,
+        )
+        with _DoubleBufferedH2DPipeline(out, pipeline=split_pipeline, on_done=on_done) as pipe:
+            if disk:
+                row_bytes = max(1, shard_1q_bytes // local_len)
+                tasks = [
+                    (
+                        (dst_q, src_q, r0, min(split_strip_rows, local_len - r0)),
+                        src_q,
+                        r0 * row_bytes,
+                        (*local_shape[:split_axis], min(split_strip_rows, local_len - r0), *local_shape[split_axis + 1:]),
+                    )
+                    for dst_q, src_q in enumerate(range(q0_i, q1_i))
+                    for r0 in range(0, local_len, split_strip_rows)
+                ]
+                for (dst_q, src_q, r0, cur_rows), buf_map in _iter_disk_read_strips(
+                    spill, tasks, stage="q_disk_spill.stream_h2d",
+                ):
                     strip_global_shape = tuple(
                         1 if ax == 0 else (axis_factor * cur_rows if ax == split_axis else shape_t[ax])
                         for ax in range(len(shape_t))
@@ -3228,158 +3709,117 @@ def _stream_q_disk_slice_to_device(
                     strip_dev = put_local_device_shards(
                         strip_global_shape, sh, [(dev, buf_map[dev]) for dev in local_devices],
                     )
-                    del buf_map
-                    try:
-                        if prev_strip is not None:
-                            jax.block_until_ready(out)
-                            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                                prev_strip.delete()
-                            prev_strip = None
-                            if consume and prev_done_q is not None:
-                                spill.release_slot(prev_done_q)
-                                prev_done_q = None
-                        out = upd_strip_fn(out, strip_dev, q_dev, r0_dev)
-                        prev_strip = strip_dev
-                        strip_dev = None
-                        if r0 + cur_rows >= local_len:
-                            prev_done_q = src_q
-                    except BaseException:
-                        if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
-                            strip_dev.delete()
-                        raise
-            finally:
-                for tok in (cur_tok, nxt_tok):
-                    if tok is not None:
-                        try:
-                            spill.finish_read_strip(tok, agree=False, raise_err=False)
-                        except Exception:  # noqa: BLE001
-                            pass
-            spill.check_errors(agree=True, stage="q_disk_spill.stream_h2d")
-        elif split_axis is not None and split_axis2 is not None:
-            outer_len = int(local_shape[split_axis])
-            inner_len = int(local_shape[split_axis2])
-            outer_bytes = max(1, int(spill.dev_slot_bytes) // outer_len)
-            inner_bytes = max(1, outer_bytes // inner_len)
-            strip_rows = max(1, min(inner_len, strip_cap // inner_bytes))
-            axis_factor1 = _spec_axis_factor(mesh, sh.spec, split_axis)
-            axis_factor2 = _spec_axis_factor(mesh, sh.spec, split_axis2)
-            upd_2d_fn = _get_stream_restore_2d_strip_fn(
-                mesh, sh, ndim=len(shape_t), q_axis=0, row_axis=split_axis, col_axis=split_axis2,
-            )
-            tasks2 = [
-                (dst_q, src_q, o0, r0, min(strip_rows, inner_len - r0))
-                for dst_q, src_q in enumerate(range(q0_i, q1_i))
-                for o0 in range(outer_len)
-                for r0 in range(0, inner_len, strip_rows)
-            ]
-            cur_tok = None
-            nxt_tok = None
-            try:
-                t0 = tasks2[0]
-                t0_shape = tuple(
-                    1 if ax == split_axis else (t0[4] if ax == split_axis2 else local_shape[ax])
-                    for ax in range(len(shape_t))
-                )
-                cur_tok = spill.submit_read_strip(
-                    t0[1], t0[2] * outer_bytes + t0[3] * inner_bytes, t0_shape,
-                )
-                for idx, (dst_q, src_q, o0, r0, cur_rows) in enumerate(tasks2):
-                    if idx + 1 < len(tasks2):
-                        tn = tasks2[idx + 1]
-                        tn_shape = tuple(
-                            1 if ax == split_axis else (tn[4] if ax == split_axis2 else local_shape[ax])
+                    pipe.submit(
+                        strip_dev,
+                        lambda dst, _s=strip_dev, _q=q_dev, _r=r0_dev: upd_fn(dst, _s, _q, _r),
+                        done_token=(src_q if r0 + cur_rows >= local_len else None),
+                    )
+            else:
+                for dst_q, src_q in enumerate(range(q0_i, q1_i)):
+                    slot = spill.q_shards[src_q]
+                    q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
+                    for r0 in range(0, local_len, split_strip_rows):
+                        r1 = min(local_len, r0 + split_strip_rows)
+                        cur_rows = r1 - r0
+                        strip_global_shape = tuple(
+                            1 if ax == 0 else (axis_factor * cur_rows if ax == split_axis else shape_t[ax])
                             for ax in range(len(shape_t))
                         )
-                        nxt_tok = spill.submit_read_strip(
-                            tn[1], tn[2] * outer_bytes + tn[3] * inner_bytes, tn_shape,
+                        sl_tup = tuple(
+                            slice(r0, r1) if ax == split_axis else slice(None)
+                            for ax in range(len(shape_t))
                         )
-                    else:
-                        nxt_tok = None
-                    buf_map = spill.finish_read_strip(cur_tok, agree=False, raise_err=False)
-                    cur_tok = nxt_tok
-                    nxt_tok = None
-                    strip_global_shape = tuple(
-                        1 if ax == 0 else (
-                            axis_factor1 if ax == split_axis else (
-                                axis_factor2 * cur_rows if ax == split_axis2 else shape_t[ax]
-                            )
+                        r0_dev = device_put_process_local_cached(np.int32(r0), rep)
+                        pipe.stage_and_submit(
+                            local_devices,
+                            lambda dev, _slot=slot, _sl=sl_tup: _slot[dev][_sl],
+                            dt,
+                            strip_global_shape,
+                            sh,
+                            lambda dst, st, _q=q_dev, _r=r0_dev: upd_fn(dst, st, _q, _r),
+                            done_token=(src_q if r1 >= local_len else None),
                         )
-                        for ax in range(len(shape_t))
+            return pipe.out
+
+    if split_axis is not None and split_axis2 is not None:
+        outer_len, inner_len = int(local_shape[split_axis]), int(local_shape[split_axis2])
+        outer_bytes = max(1, shard_1q_bytes // outer_len)
+        inner_bytes = max(1, outer_bytes // inner_len)
+        strip_rows = max(1, min(inner_len, strip_cap // inner_bytes))
+        af1 = _spec_axis_factor(mesh, sh.spec, split_axis)
+        af2 = _spec_axis_factor(mesh, sh.spec, split_axis2)
+        upd_2d_fn = _get_stream_restore_2d_strip_fn(
+            mesh, sh, ndim=len(shape_t), q_axis=0, row_axis=split_axis, col_axis=split_axis2,
+        )
+        tasks2 = [
+            (
+                (dst_q, src_q, o0, r0, min(strip_rows, inner_len - r0)),
+                src_q,
+                o0 * outer_bytes + r0 * inner_bytes,
+                tuple(
+                    1 if ax == split_axis else (
+                        min(strip_rows, inner_len - r0) if ax == split_axis2 else local_shape[ax]
                     )
-                    q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
-                    o0_dev = device_put_process_local_cached(np.int32(o0), rep)
-                    r0_dev = device_put_process_local_cached(np.int32(r0), rep)
-                    strip_dev = put_local_device_shards(
-                        strip_global_shape, sh, [(dev, buf_map[dev]) for dev in local_devices],
+                    for ax in range(len(shape_t))
+                ),
+            )
+            for dst_q, src_q in enumerate(range(q0_i, q1_i))
+            for o0 in range(outer_len)
+            for r0 in range(0, inner_len, strip_rows)
+        ]
+        with _DoubleBufferedH2DPipeline(out, pipeline=True, on_done=on_done) as pipe:
+            for (dst_q, src_q, o0, r0, cur_rows), buf_map in _iter_disk_read_strips(
+                spill, tasks2, stage="q_disk_spill.stream_h2d",
+            ):
+                strip_global_shape = tuple(
+                    1 if ax == 0 else (
+                        af1 if ax == split_axis else (
+                            af2 * cur_rows if ax == split_axis2 else shape_t[ax]
+                        )
                     )
-                    del buf_map
-                    try:
-                        if prev_strip is not None:
-                            jax.block_until_ready(out)
-                            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                                prev_strip.delete()
-                            prev_strip = None
-                            if consume and prev_done_q is not None:
-                                spill.release_slot(prev_done_q)
-                                prev_done_q = None
-                        out = upd_2d_fn(out, strip_dev, q_dev, o0_dev, r0_dev)
-                        prev_strip = strip_dev
-                        strip_dev = None
-                        if (o0 + 1 >= outer_len) and (r0 + cur_rows >= inner_len):
-                            prev_done_q = src_q
-                    except BaseException:
-                        if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
-                            strip_dev.delete()
-                        raise
-            finally:
-                for tok in (cur_tok, nxt_tok):
-                    if tok is not None:
-                        try:
-                            spill.finish_read_strip(tok, agree=False, raise_err=False)
-                        except Exception:  # noqa: BLE001
-                            pass
-            spill.check_errors(agree=True, stage="q_disk_spill.stream_h2d")
-        else:
-            u_key = (_stream_mesh_key(mesh), sh.spec)
-            upd_fn = _STREAM_RESTORE_UPDATE_CACHE.get(u_key)
-            if upd_fn is None:
-                def _upd(dst, sl, q_idx):
-                    return jax.lax.dynamic_update_slice_in_dim(dst, sl, q_idx, axis=0)
-                upd_fn = jax.jit(_upd, donate_argnums=(0,), out_shardings=sh)
-                _STREAM_RESTORE_UPDATE_CACHE[u_key] = upd_fn
-            q1_shape = (1, *shape_t[1:])
-            for dst_q, src_q in enumerate(range(q0_i, q1_i)):
-                if src_q + 1 < q1_i:
-                    spill.prefetch(src_q + 1)
-                slot = spill.get_slot_host(src_q, agree=True)
-                q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
-                sl = put_local_device_shards(
-                    q1_shape, sh, [(dev, slot[dev]) for dev in local_devices],
+                    for ax in range(len(shape_t))
                 )
-                del slot
-                try:
-                    out = upd_fn(out, sl, q_dev)
-                    jax.block_until_ready(out)
-                finally:
-                    if isinstance(sl, jax.Array) and not sl.is_deleted():
-                        sl.delete()
-                if consume:
-                    spill.release_slot(src_q)
-        if prev_strip is not None:
-            jax.block_until_ready(out)
-            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                prev_strip.delete()
-            prev_strip = None
-        if consume and prev_done_q is not None:
-            spill.release_slot(prev_done_q)
-            prev_done_q = None
-    except BaseException:
-        if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-            prev_strip.delete()
-        if isinstance(out, jax.Array) and not out.is_deleted():
-            out.delete()
-        raise
-    return out
+                q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
+                o0_dev = device_put_process_local_cached(np.int32(o0), rep)
+                r0_dev = device_put_process_local_cached(np.int32(r0), rep)
+                strip_dev = put_local_device_shards(
+                    strip_global_shape, sh, [(dev, buf_map[dev]) for dev in local_devices],
+                )
+                pipe.submit(
+                    strip_dev,
+                    lambda dst, _s=strip_dev, _q=q_dev, _o=o0_dev, _r=r0_dev: upd_2d_fn(dst, _s, _q, _o, _r),
+                    done_token=(src_q if (o0 + 1 >= outer_len and r0 + cur_rows >= inner_len) else None),
+                )
+            return pipe.out
+
+    upd_fn = _get_stream_restore_q_fn(mesh, sh)
+    q1_shape = (1, *shape_t[1:])
+    whole_pipe = (not disk) and (shard_1q_bytes <= strip_cap)
+    with _DoubleBufferedH2DPipeline(out, pipeline=whole_pipe, on_done=on_done) as pipe:
+        for dst_q, (src_q, (slot,)) in enumerate(
+            iter_q_spill_slots(spill, q_indices=range(q0_i, q1_i), flush_in=False)
+        ):
+            q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
+            sl = put_local_device_shards(
+                q1_shape, sh, [(dev, slot[dev]) for dev in local_devices],
+            )
+            del slot
+            pipe.submit(sl, lambda dst, _s=sl, _q=q_dev: upd_fn(dst, _s, _q), done_token=src_q)
+        return pipe.out
+
+
+def _stream_q_disk_slice_to_device(spill, q0_i: int, q1_i: int, *, consume: bool = False):
+    """Stream ``QDiskSpill`` slots ``[q0_i:q1_i)`` onto device in bounded double-buffered strips."""
+    return _stream_q_slice_to_device(spill, q0_i, q1_i, consume=consume)
+
+
+def _stream_q_host_slice_to_device(
+    spill: QHostSpill, q0_i: int, q1_i: int, *, local_devices: list, consume: bool = False,
+):
+    """Stream ``QHostSpill`` slots ``[q0_i:q1_i)`` onto device in bounded double-buffered strips."""
+    return _stream_q_slice_to_device(
+        spill, q0_i, q1_i, local_devices=local_devices, consume=consume,
+    )
 
 
 def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
@@ -3393,69 +3833,48 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
         raise IndexError(
             f"slice_host_spill [{q0_i}:{q1_i}) invalid for nq={spill.shape[0]}")
     out_shape = (q1_i - q0_i, *spill.shape[1:])
-    if is_disk_spill(spill):
+    if is_q_spill(spill):
+        disk = is_disk_spill(spill)
         sh = spill.sharding
-        local_devices = list(spill.local_devices)
+        if not disk:
+            for q in range(q0_i, q1_i):
+                if not spill.slot_valid(q):
+                    raise RuntimeError(
+                        f"QHostSpill slot q={q} is unallocated or was already released")
+            local_devices = _ordered_local_devices(sh, list(spill.q_shards[q0_i].keys()))
+            sample = spill.q_shards[q0_i][local_devices[0]]
+            local_tail = tuple(int(s) for s in sample.shape[1:])
+            dt = sample.dtype
+            eff_cap = _pinned_burst_cap()
+            total_slice_bytes = (q1_i - q0_i) * int(sample.nbytes)
+        else:
+            local_devices = list(spill.local_devices)
+            local_tail = tuple(int(s) for s in spill.local_shape[1:])
+            dt = spill.dtype
+            eff_cap = min(_pinned_burst_cap(), int(spill.max_stage_bytes))
+            total_slice_bytes = (q1_i - q0_i) * int(spill.dev_slot_bytes) * max(1, len(local_devices))
         mesh = getattr(sh, "mesh", None)
-        eff_cap = min(_pinned_burst_cap(), int(spill.max_stage_bytes))
-        total_slice_bytes = (q1_i - q0_i) * int(spill.dev_slot_bytes) * max(1, len(local_devices))
         if (mesh is not None and not _is_cpu_devices(local_devices)
                 and total_slice_bytes > eff_cap
                 and ((q1_i - q0_i) > 1 or len(out_shape) >= 2)):
-            return _stream_q_disk_slice_to_device(spill, q0_i, q1_i, consume=False)
-        arrays = []
+            return _stream_q_slice_to_device(
+                spill, q0_i, q1_i, local_devices=local_devices, consume=False,
+            )
         if q1_i - q0_i == 1:
             slot = spill.get_slot_host(q0_i, agree=True)
-            for dev in local_devices:
-                arrays.append(jax.device_put(slot[dev], dev))
+            arrays = [jax.device_put(slot[dev], dev) for dev in local_devices]
         else:
             cats = {
-                dev: np.empty(
-                    (q1_i - q0_i, *spill.local_shape[1:]), dtype=spill.dtype, order="C",
-                )
+                dev: np.empty((q1_i - q0_i, *local_tail), dtype=dt, order="C")
                 for dev in local_devices
             }
-            for idx_q, q in enumerate(range(q0_i, q1_i)):
-                if q + 1 < q1_i:
-                    spill.prefetch(q + 1)
-                slot = spill.get_slot_host(q, agree=True)
+            for idx_q, (_q, (slot,)) in enumerate(
+                iter_q_spill_slots(spill, q_indices=range(q0_i, q1_i), flush_in=False)
+            ):
                 for dev in local_devices:
                     _parallel_copy_2d(cats[dev][idx_q:idx_q + 1], slot[dev])
-            for dev in local_devices:
-                arrays.append(jax.device_put(cats[dev], dev))
+            arrays = [jax.device_put(cats[dev], dev) for dev in local_devices]
         return jax.make_array_from_single_device_arrays(out_shape, sh, arrays)
-    if isinstance(spill, QHostSpill):
-        for q in range(q0_i, q1_i):
-            if spill.q_shards[q] is None:
-                raise RuntimeError(
-                    f"QHostSpill slot q={q} is unallocated or was already released")
-        sh = spill.sharding
-        slot0_keys = list(spill.q_shards[q0_i].keys())
-        local_devices = _ordered_local_devices(sh, slot0_keys)
-        mesh = getattr(sh, "mesh", None)
-        if mesh is not None and not _is_cpu_devices(local_devices):
-            shard_1q_bytes = int(spill.q_shards[q0_i][local_devices[0]].nbytes)
-            total_slice_bytes = (q1_i - q0_i) * shard_1q_bytes
-            if total_slice_bytes > _pinned_burst_cap() and (
-                    (q1_i - q0_i) > 1 or len(out_shape) >= 2):
-                return _stream_q_host_slice_to_device(
-                    spill, q0_i, q1_i, local_devices=local_devices, consume=False)
-        arrays = []
-        if q1_i - q0_i == 1:
-            slot = spill.q_shards[q0_i]
-            for dev in local_devices:
-                arrays.append(jax.device_put(slot[dev], dev))
-        else:
-            for dev in local_devices:
-                q0_arr = spill.q_shards[q0_i][dev]
-                cat = np.empty(
-                    (q1_i - q0_i,) + tuple(int(s) for s in q0_arr.shape[1:]),
-                    dtype=q0_arr.dtype, order="C",
-                )
-                for idx_q, q in enumerate(range(q0_i, q1_i)):
-                    _parallel_copy_2d(cat[idx_q:idx_q + 1], spill.q_shards[q][dev])
-                arrays.append(jax.device_put(cat, dev))
-        return jax.make_array_from_single_device_arrays(out_shape, spill.sharding, arrays)
 
     if isinstance(spill, HostSpill):
         if spill.shards and all(not isinstance(buf, jax.Array) for _, buf in spill.shards):
@@ -3468,29 +3887,26 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
                 total_slice_bytes = (q1_i - q0_i) * int(sample_1q.nbytes)
                 if total_slice_bytes > _pinned_burst_cap() and (
                         (q1_i - q0_i) > 1 or len(out_shape) >= 2):
-                    tmp_q_shards = [
-                        {dev: np.asarray(shard_by_dev[dev])[q:q + 1] for dev in local_devices}
-                        for q in range(q0_i, q1_i)
-                    ]
                     tmp_spill = QHostSpill(
                         shape=out_shape,
                         dtype=np.dtype(sample_1q.dtype),
                         sharding=sh,
-                        q_shards=tmp_q_shards,
+                        q_shards=[
+                            {dev: np.asarray(shard_by_dev[dev])[q:q + 1] for dev in local_devices}
+                            for q in range(q0_i, q1_i)
+                        ],
                     )
-                    return _stream_q_host_slice_to_device(
+                    return _stream_q_slice_to_device(
                         tmp_spill, 0, q1_i - q0_i,
                         local_devices=local_devices, consume=False)
-        arrays = []
-        for dev, buf in spill.shards:
-            if isinstance(buf, jax.Array):
-                if q0_i == 0 and q1_i == int(buf.shape[0]):
-                    arrays.append(buf.copy())
-                else:
-                    arrays.append(buf[q0_i:q1_i])
-            else:
-                arrays.append(jax.device_put(
-                    np.ascontiguousarray(buf[q0_i:q1_i]), dev))
+        arrays = [
+            (
+                buf.copy() if (q0_i == 0 and q1_i == int(buf.shape[0])) else buf[q0_i:q1_i]
+            ) if isinstance(buf, jax.Array) else jax.device_put(
+                np.ascontiguousarray(buf[q0_i:q1_i]), dev
+            )
+            for dev, buf in spill.shards
+        ]
         return jax.make_array_from_single_device_arrays(out_shape, spill.sharding, arrays)
 
     raise TypeError(f"Expected HostSpill or QHostSpill, got {type(spill).__name__}")
@@ -3504,62 +3920,54 @@ def _restore_q_host_spill_direct(spill: QHostSpill, *, consume: bool = False):
     nq = int(spill.shape[0])
     local_devices = _ordered_local_devices(spill.sharding, list(spill.q_shards[0].keys()))
     is_cpu = _is_cpu_devices(local_devices)
-    arrays = []
-    if nq > 1 and consume and len(local_devices) == 1:
-        # Copy and release one q slab at a time so host RSS stays bounded near
-        # 1*QM + 1*M instead of peaking at 2*QM during np.concatenate.
-        dev = local_devices[0]
-        q0_arr = spill.q_shards[0][dev]
-        cat = np.empty((nq,) + tuple(int(s) for s in q0_arr.shape[1:]), dtype=q0_arr.dtype)
-        for q in range(nq):
-            _parallel_copy_2d(cat[q:q + 1], spill.q_shards[q][dev])
-            spill.q_shards[q] = None
-        arrays.append(jax.device_put(cat, dev))
-        del cat
-        out = jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
-        if not is_cpu:
-            jax.block_until_ready(out)
-        return out
-    for dev in local_devices:
-        if nq == 1:
-            cat = spill.q_shards[0][dev]
-        else:
-            q0_arr = spill.q_shards[0][dev]
-            cat = np.empty(
-                (nq,) + tuple(int(s) for s in q0_arr.shape[1:]),
-                dtype=q0_arr.dtype, order="C",
+    if nq == 1:
+        arrays = [jax.device_put(spill.q_shards[0][dev], dev) for dev in local_devices]
+    else:
+        cats = {
+            dev: np.empty(
+                (nq, *tuple(int(s) for s in spill.q_shards[0][dev].shape[1:])),
+                dtype=spill.q_shards[0][dev].dtype, order="C",
             )
-            for q in range(nq):
-                _parallel_copy_2d(cat[q:q + 1], spill.q_shards[q][dev])
-        arrays.append(jax.device_put(cat, dev))
+            for dev in local_devices
+        }
+        for q in range(nq):
+            slot = spill.q_shards[q]
+            for dev in local_devices:
+                _parallel_copy_2d(cats[dev][q:q + 1], slot[dev])
+            if consume:
+                spill.q_shards[q] = None
+        arrays = [jax.device_put(cats[dev], dev) for dev in local_devices]
+        del cats
     out = jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
     if not is_cpu:
         jax.block_until_ready(out)
-    if consume:
-        for q in range(nq):
-            spill.q_shards[q] = None
+    if consume and nq == 1:
+        spill.q_shards[0] = None
     return out
 
 
 def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
-    """Restore all ``nq`` rows of a :class:`QHostSpill` or :class:`QDiskSpill` into one sharded ``jax.Array``.
-
-    On non-CPU accelerators, automatically delegates to
-    :func:`restore_q_host_spill_streaming` whenever ``nq > 1`` or a single-``q``
-    local shard exceeds :data:`_H2D_CHUNK_BYTES`, preventing both host
-    ``np.concatenate`` spikes and multi-GiB PJRT pinned-pool growth.
-    """
+    """Restore all ``nq`` rows of a :class:`QHostSpill` or :class:`QDiskSpill` into one sharded ``jax.Array``."""
     _assert_leading_q_unsharded(spill.sharding)
     nq = int(spill.shape[0])
     if nq == 0:
         raise ValueError("Cannot restore an empty QHostSpill (nq == 0)")
-    if is_disk_spill(spill):
+    disk = is_disk_spill(spill)
+    mesh = getattr(spill.sharding, "mesh", None)
+    if disk:
         local_devices = list(spill.local_devices)
-        mesh = getattr(spill.sharding, "mesh", None)
         eff_cap = min(_pinned_burst_cap(), int(spill.max_stage_bytes))
-        if mesh is not None and not _is_cpu_devices(local_devices):
-            if nq > 1 or (int(spill.dev_slot_bytes) * max(1, len(local_devices))) > eff_cap:
-                return restore_q_host_spill_streaming(spill, consume=consume)
+        burst_1q = int(spill.dev_slot_bytes) * max(1, len(local_devices))
+    else:
+        for q in range(nq):
+            if not spill.slot_valid(q):
+                raise RuntimeError(f"QHostSpill slot q={q} is unallocated or was already released")
+        local_devices = _ordered_local_devices(spill.sharding, list(spill.q_shards[0].keys()))
+        eff_cap = _pinned_burst_cap()
+        burst_1q = int(spill.q_shards[0][local_devices[0]].nbytes)
+    if mesh is not None and not _is_cpu_devices(local_devices) and (nq > 1 or burst_1q > eff_cap):
+        return restore_q_host_spill_streaming(spill, consume=consume)
+    if disk:
         out = slice_host_spill(spill, 0, nq)
         if not _is_cpu_devices(local_devices):
             import jax
@@ -3567,23 +3975,12 @@ def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
         if consume:
             spill.close(suppress_error=False, agree=True)
         return out
-    for q in range(nq):
-        if spill.q_shards[q] is None:
-            raise RuntimeError(
-                f"QHostSpill slot q={q} is unallocated or was already released")
-    local_devices = _ordered_local_devices(spill.sharding, list(spill.q_shards[0].keys()))
-    mesh = getattr(spill.sharding, "mesh", None)
-    if mesh is not None and not _is_cpu_devices(local_devices):
-        shard_1q_bytes = int(spill.q_shards[0][local_devices[0]].nbytes)
-        if nq > 1 or shard_1q_bytes > _pinned_burst_cap():
-            return restore_q_host_spill_streaming(spill, consume=consume)
     return _restore_q_host_spill_direct(spill, consume=consume)
 
 
 _STREAM_RESTORE_ZEROS_CACHE: dict[tuple, Any] = {}
 _STREAM_RESTORE_UPDATE_CACHE: dict[tuple, Any] = {}
 _STREAM_RESTORE_STRIP_CACHE: dict[tuple, Any] = {}
-_STREAM_RESTORE_2D_STRIP_CACHE: dict[tuple, Any] = {}
 
 
 def _stream_mesh_key(mesh) -> tuple:
@@ -3608,8 +4005,8 @@ def _get_stream_restore_zeros_fn(mesh, shape_t: tuple[int, ...], j_dtype, sh):
     return zero_fn
 
 
-def _get_stream_restore_strip_fn(mesh, sh, *, ndim: int, q_axis: int, row_axis: int):
-    """Cached rank-local ``shard_map`` strip updater (zero collectives, in-place donation)."""
+def _get_stream_restore_axes_fn(mesh, sh, *, ndim: int, axes: tuple[int, ...]):
+    """Cached rank-local ``shard_map`` multi-axis strip updater (zero collectives, in-place donation)."""
     from functools import partial
     import jax
     import jax.numpy as jnp
@@ -3617,27 +4014,24 @@ def _get_stream_restore_strip_fn(mesh, sh, *, ndim: int, q_axis: int, row_axis: 
     from jax.sharding import PartitionSpec as _P
 
     spec_raw = tuple(sh.spec)
-    spec_full = _P(*(spec_raw + (None,) * max(0, int(ndim) - len(spec_raw))))
-    key = (_stream_mesh_key(mesh), spec_raw, int(ndim), int(q_axis), int(row_axis))
+    nd = int(ndim)
+    ax_t = tuple(int(a) for a in axes)
+    spec_full = _P(*(spec_raw + (None,) * max(0, nd - len(spec_raw))))
+    key = (_stream_mesh_key(mesh), spec_raw, nd, ax_t)
     upd_fn = _STREAM_RESTORE_STRIP_CACHE.get(key)
     if upd_fn is None:
-        q_ax = int(q_axis)
-        r_ax = int(row_axis)
-        nd = int(ndim)
+        ax_pos = {a: i for i, a in enumerate(ax_t)}
 
         @partial(
             shard_map,
             mesh=mesh,
-            in_specs=(spec_full, spec_full, _P(), _P()),
+            in_specs=(spec_full, spec_full, *(_P() for _ in ax_t)),
             out_specs=spec_full,
             check_vma=False,
         )
-        def _upd_strip(local_dst, local_strip, q_idx, row_off):
+        def _upd_strip(local_dst, local_strip, *offs):
             zero = jnp.int32(0)
-            starts = tuple(
-                q_idx if ax == q_ax else (row_off if ax == r_ax else zero)
-                for ax in range(nd)
-            )
+            starts = tuple(offs[ax_pos[ax]] if ax in ax_pos else zero for ax in range(nd))
             return jax.lax.dynamic_update_slice(local_dst, local_strip, starts)
 
         upd_fn = jax.jit(_upd_strip, donate_argnums=(0,), out_shardings=sh)
@@ -3645,314 +4039,50 @@ def _get_stream_restore_strip_fn(mesh, sh, *, ndim: int, q_axis: int, row_axis: 
     return upd_fn
 
 
+def _get_stream_restore_strip_fn(mesh, sh, *, ndim: int, q_axis: int, row_axis: int):
+    return _get_stream_restore_axes_fn(mesh, sh, ndim=ndim, axes=(int(q_axis), int(row_axis)))
+
+
 def _get_stream_restore_2d_strip_fn(
     mesh, sh, *, ndim: int, q_axis: int, row_axis: int, col_axis: int,
 ):
-    """Cached rank-local ``shard_map`` 2D strip updater (zero collectives, in-place donation)."""
-    from functools import partial
-    import jax
-    import jax.numpy as jnp
-    from jax import shard_map
-    from jax.sharding import PartitionSpec as _P
-
-    spec_raw = tuple(sh.spec)
-    spec_full = _P(*(spec_raw + (None,) * max(0, int(ndim) - len(spec_raw))))
-    key = (_stream_mesh_key(mesh), spec_raw, int(ndim), int(q_axis), int(row_axis), int(col_axis))
-    upd_fn = _STREAM_RESTORE_2D_STRIP_CACHE.get(key)
-    if upd_fn is None:
-        q_ax = int(q_axis)
-        r_ax = int(row_axis)
-        c_ax = int(col_axis)
-        nd = int(ndim)
-
-        @partial(
-            shard_map,
-            mesh=mesh,
-            in_specs=(spec_full, spec_full, _P(), _P(), _P()),
-            out_specs=spec_full,
-            check_vma=False,
-        )
-        def _upd_strip_2d(local_dst, local_strip, q_idx, row_off, col_off):
-            zero = jnp.int32(0)
-            starts = tuple(
-                q_idx if ax == q_ax else (row_off if ax == r_ax else (col_off if ax == c_ax else zero))
-                for ax in range(nd)
-            )
-            return jax.lax.dynamic_update_slice(local_dst, local_strip, starts)
-
-        upd_fn = jax.jit(_upd_strip_2d, donate_argnums=(0,), out_shardings=sh)
-        _STREAM_RESTORE_2D_STRIP_CACHE[key] = upd_fn
-    return upd_fn
-
-
-def _stream_q_host_slice_to_device(
-    spill: QHostSpill,
-    q0_i: int,
-    q1_i: int,
-    *,
-    local_devices: list,
-    consume: bool = False,
-):
-    """Stream ``spill.q_shards[q0_i:q1_i]`` onto device with 2-strip double-buffered H2D (``<= 512 MiB``)."""
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-    from jax.sharding import NamedSharding, PartitionSpec as _P
-
-    sh = spill.sharding
-    mesh = sh.mesh
-    nq_out = int(q1_i) - int(q0_i)
-    q0_sample = spill.q_shards[q0_i][local_devices[0]]
-    shard_1q_bytes = int(q0_sample.nbytes)
-    chunk_cap = _pinned_burst_cap()
-    # Per-strip cap for 2-strip double-buffered H2D: every single transfer stays
-    # <= _H2D_CHUNK_BYTES AND 2 concurrent in-flight strips stay <= PINNED_BURST_FLUSH_BYTES
-    # (<= 256 MiB/strip -> <= 512 MiB in flight at production defaults).
-    strip_cap = max(
-        1, min(int(_H2D_CHUNK_BYTES), int(PINNED_BURST_FLUSH_BYTES) // 2, 256 * 1024 * 1024)
+    return _get_stream_restore_axes_fn(
+        mesh, sh, ndim=ndim, axes=(int(q_axis), int(row_axis), int(col_axis)),
     )
-    j_dtype = jnp.dtype(q0_sample.dtype)
-    shape_t = (nq_out, *tuple(int(s) for s in spill.shape[1:]))
-
-    # Choose the first axis >= 1 whose local extent > 1 can be chunked into
-    # strictly smaller strips (strip_rows < local_len), targeting <= strip_cap (<= 256 MiB)
-    # so 2 strips in flight stay strictly <= chunk_cap (<= 512 MiB).
-    split_axis: int | None = None
-    split_local_len = 0
-    split_strip_rows = 0
-    split_pipeline = False
-    if shard_1q_bytes > chunk_cap and len(shape_t) >= 2:
-        for ax in range(1, len(shape_t)):
-            local_len = int(q0_sample.shape[ax])
-            if local_len <= 1:
-                continue
-            row_bytes = max(1, shard_1q_bytes // local_len)
-            sr_db = max(1, min(local_len, strip_cap // row_bytes))
-            if sr_db < local_len:
-                split_axis = ax
-                split_local_len = local_len
-                split_strip_rows = sr_db
-                split_pipeline = (sr_db * row_bytes) <= strip_cap
-                break
-            sr_sb = max(1, min(local_len, chunk_cap // row_bytes))
-            if sr_sb < local_len:
-                split_axis = ax
-                split_local_len = local_len
-                split_strip_rows = sr_sb
-                split_pipeline = False
-                break
-
-    if split_axis is None and nq_out == 1:
-        # Unsplittable single-q shard (strip_rows >= local_len on every axis):
-        # direct device_put avoids allocating zero_fn() + strip_dev (2x HBM peak).
-        slot = spill.q_shards[q0_i]
-        arrays = [jax.device_put(np.ascontiguousarray(slot[dev]), dev) for dev in local_devices]
-        out = jax.make_array_from_single_device_arrays(shape_t, sh, arrays)
-        if consume:
-            jax.block_until_ready(out)
-            release_q_slice(spill, q0_i, q1_i)
-        return out
-
-    zero_fn = _get_stream_restore_zeros_fn(mesh, shape_t, j_dtype, sh)
-    rep = NamedSharding(mesh, _P())
-    out = zero_fn()
-    prev_strip = None
-    prev_stage_stack = None
-    cur_stage_stack = None
-    prev_done_q: int | None = None
-    n_loc_devs = len(local_devices)
-    step = 0
-    try:
-        if split_axis is not None:
-            axis_factor = _spec_axis_factor(mesh, sh.spec, split_axis)
-            upd_strip_fn = _get_stream_restore_strip_fn(
-                mesh, sh, ndim=len(shape_t), q_axis=0, row_axis=split_axis)
-            for dst_q, src_q in enumerate(range(q0_i, q1_i)):
-                slot = spill.q_shards[src_q]
-                q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
-                for r0 in range(0, split_local_len, split_strip_rows):
-                    r1 = min(split_local_len, r0 + split_strip_rows)
-                    cur_rows = r1 - r0
-                    strip_global_shape = tuple(
-                        1 if ax == 0 else (axis_factor * cur_rows if ax == split_axis else shape_t[ax])
-                        for ax in range(len(shape_t))
-                    )
-                    sl_tup = tuple(
-                        slice(r0, r1) if ax == split_axis else slice(None)
-                        for ax in range(len(shape_t))
-                    )
-                    ping = step & 1
-                    cur_stage_stack = contextlib.ExitStack()
-                    local_pairs = []
-                    for dev_idx, dev in enumerate(local_devices):
-                        view = slot[dev][sl_tup]
-                        if view.flags.c_contiguous:
-                            stage = view
-                        else:
-                            stage = cur_stage_stack.enter_context(
-                                _checkout_reusable_stage_buf(
-                                    view.shape, q0_sample.dtype,
-                                    slot=ping * n_loc_devs + dev_idx,
-                                )
-                            )
-                            _parallel_copy_2d(stage, view)
-                        local_pairs.append((dev, stage))
-                    r0_dev = device_put_process_local_cached(np.int32(r0), rep)
-                    strip_dev = put_local_device_shards(strip_global_shape, sh, local_pairs)
-                    try:
-                        if split_pipeline:
-                            if prev_strip is not None:
-                                jax.block_until_ready(out)
-                                if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                                    prev_strip.delete()
-                                prev_strip = None
-                                if prev_stage_stack is not None:
-                                    prev_stage_stack.close()
-                                    prev_stage_stack = None
-                                if consume and prev_done_q is not None:
-                                    release_q_slice(spill, prev_done_q, prev_done_q + 1)
-                                    prev_done_q = None
-                            out = upd_strip_fn(out, strip_dev, q_dev, r0_dev)
-                            prev_strip = strip_dev
-                            prev_stage_stack = cur_stage_stack
-                            strip_dev = None
-                            cur_stage_stack = None
-                            if r1 >= split_local_len:
-                                prev_done_q = src_q
-                            step += 1
-                        else:
-                            out = upd_strip_fn(out, strip_dev, q_dev, r0_dev)
-                            jax.block_until_ready(out)
-                            if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
-                                strip_dev.delete()
-                            strip_dev = None
-                            cur_stage_stack.close()
-                            cur_stage_stack = None
-                    except BaseException:
-                        if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
-                            strip_dev.delete()
-                        raise
-                if (not split_pipeline) and consume:
-                    release_q_slice(spill, src_q, src_q + 1)
-        else:
-            u_key = (_stream_mesh_key(mesh), sh.spec)
-            upd_fn = _STREAM_RESTORE_UPDATE_CACHE.get(u_key)
-            if upd_fn is None:
-                def _upd(dst, sl, q_idx):
-                    return jax.lax.dynamic_update_slice_in_dim(dst, sl, q_idx, axis=0)
-                upd_fn = jax.jit(_upd, donate_argnums=(0,), out_shardings=sh)
-                _STREAM_RESTORE_UPDATE_CACHE[u_key] = upd_fn
-            q1_shape = (1, *shape_t[1:])
-            q_pipeline = shard_1q_bytes <= strip_cap
-            for dst_q, src_q in enumerate(range(q0_i, q1_i)):
-                q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
-                slot = spill.q_shards[src_q]
-                sl = put_local_device_shards(
-                    q1_shape, sh, [(dev, slot[dev]) for dev in local_devices])
-                try:
-                    if q_pipeline:
-                        if prev_strip is not None:
-                            jax.block_until_ready(out)
-                            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                                prev_strip.delete()
-                            prev_strip = None
-                            if consume and prev_done_q is not None:
-                                release_q_slice(spill, prev_done_q, prev_done_q + 1)
-                                prev_done_q = None
-                        out = upd_fn(out, sl, q_dev)
-                        prev_strip = sl
-                        prev_done_q = src_q
-                        sl = None
-                    else:
-                        out = upd_fn(out, sl, q_dev)
-                        jax.block_until_ready(out)
-                        if isinstance(sl, jax.Array) and not sl.is_deleted():
-                            sl.delete()
-                        sl = None
-                        if consume:
-                            release_q_slice(spill, src_q, src_q + 1)
-                except BaseException:
-                    if isinstance(sl, jax.Array) and not sl.is_deleted():
-                        sl.delete()
-                    raise
-        if prev_strip is not None:
-            jax.block_until_ready(out)
-            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                prev_strip.delete()
-            prev_strip = None
-        if prev_stage_stack is not None:
-            prev_stage_stack.close()
-            prev_stage_stack = None
-        if consume and prev_done_q is not None:
-            release_q_slice(spill, prev_done_q, prev_done_q + 1)
-            prev_done_q = None
-    except BaseException:
-        if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-            prev_strip.delete()
-        if isinstance(out, jax.Array) and not out.is_deleted():
-            out.delete()
-        if cur_stage_stack is not None:
-            cur_stage_stack.close()
-        if prev_stage_stack is not None:
-            prev_stage_stack.close()
-        raise
-    return out
 
 
 def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
-    """Restore a :class:`QHostSpill` to device in bounded H2D chunks with zero host ``concatenate`` spike.
-
-    Allocates the destination sharded device array once and streams each ``q``
-    slice (or rank-local row strips of at most :data:`_H2D_CHUNK_BYTES` via
-    ``shard_map`` when a single-``q`` shard exceeds the pinned-pool cap) into
-    it via donated in-place updates, calling ``jax.block_until_ready(out)``
-    after every chunk.  Guarantees at most ONE ``<= 512 MiB`` (or ``<= 1*M``)
-    staging buffer is ever live in PJRT's pinned ``host_memory_allocator_``,
-    keeps host RAM strictly bounded (releasing each ``q`` slot immediately when
-    ``consume=True``), and performs zero collectives.
-    """
+    """Restore a :class:`QHostSpill` / :class:`QDiskSpill` to device in bounded H2D chunks."""
     import jax
 
     _assert_leading_q_unsharded(spill.sharding)
     nq = int(spill.shape[0])
     if nq == 0:
         raise ValueError("Cannot restore an empty QHostSpill (nq == 0)")
-    if is_disk_spill(spill):
-        mesh = getattr(spill.sharding, "mesh", None)
+    disk = is_disk_spill(spill)
+    mesh = getattr(spill.sharding, "mesh", None)
+    if disk:
         local_devices = list(spill.local_devices)
         if mesh is None or _is_cpu_devices(local_devices):
             out = slice_host_spill(spill, 0, nq)
-            if consume:
-                spill.close(suppress_error=False, agree=True)
-            return out
-        out = _stream_q_disk_slice_to_device(spill, 0, nq, consume=consume)
+        else:
+            out = _stream_q_slice_to_device(spill, 0, nq, local_devices=local_devices, consume=consume)
         if consume:
             spill.close(suppress_error=False, agree=True)
         return out
     for q in range(nq):
-        if spill.q_shards[q] is None:
-            raise RuntimeError(
-                f"QHostSpill slot q={q} is unallocated or was already released")
-
-    sh = spill.sharding
-    mesh = getattr(sh, "mesh", None)
-    slot0_keys = list(spill.q_shards[0].keys())
-    local_devices = _ordered_local_devices(sh, slot0_keys)
+        if not spill.slot_valid(q):
+            raise RuntimeError(f"QHostSpill slot q={q} is unallocated or was already released")
+    local_devices = _ordered_local_devices(spill.sharding, list(spill.q_shards[0].keys()))
     if mesh is None or _is_cpu_devices(local_devices):
         return _restore_q_host_spill_direct(spill, consume=consume)
-
-    q0_sample = spill.q_shards[0][local_devices[0]]
-    shard_1q_bytes = int(q0_sample.nbytes)
-    chunk_cap = _pinned_burst_cap()
-    if nq == 1 and shard_1q_bytes <= chunk_cap:
+    if nq == 1 and int(spill.q_shards[0][local_devices[0]].nbytes) <= _pinned_burst_cap():
         out = slice_host_spill(spill, 0, 1)
         jax.block_until_ready(out)
         if consume:
             release_q_slice(spill, 0, 1)
         return out
-
-    return _stream_q_host_slice_to_device(
-        spill, 0, nq, local_devices=local_devices, consume=consume)
+    return _stream_q_slice_to_device(spill, 0, nq, local_devices=local_devices, consume=consume)
 
 
 def is_host_spill(obj) -> bool:
@@ -4025,23 +4155,16 @@ def ensure_q_host_spill(obj, *, consume: bool = True) -> QHostSpill:
 
 
 def restore_any_host_spill(obj, *, consume: bool = False):
-    """Restore a :class:`QDiskSpill`, :class:`QHostSpill`, or :class:`HostSpill` to device, or pass through a ``jax.Array``.
-
-    On non-CPU accelerators, :class:`QHostSpill` / :class:`QDiskSpill` route through
-    :func:`restore_q_host_spill_streaming` so host RAM and PJRT pinned pools
-    stay bounded; on CPU, they delegate to :func:`restore_q_host_spill`.
-    """
-    if is_disk_spill(obj):
-        local_devices = list(obj.local_devices)
-        if local_devices and not _is_cpu_devices(local_devices):
-            return restore_q_host_spill_streaming(obj, consume=consume)
-        return restore_q_host_spill(obj, consume=consume)
-    if isinstance(obj, QHostSpill):
-        local_devices = (
-            list(obj.q_shards[0].keys())
-            if (obj.q_shards and obj.q_shards[0] is not None)
-            else list(getattr(obj.sharding, "addressable_devices", ()))
-        )
+    """Restore a :class:`QDiskSpill`, :class:`QHostSpill`, or :class:`HostSpill` to device, or pass through a ``jax.Array``."""
+    if is_q_spill(obj):
+        if is_disk_spill(obj):
+            local_devices = list(obj.local_devices)
+        else:
+            local_devices = (
+                list(obj.q_shards[0].keys())
+                if (obj.q_shards and obj.q_shards[0] is not None)
+                else list(getattr(obj.sharding, "addressable_devices", ()))
+            )
         if local_devices and not _is_cpu_devices(local_devices):
             return restore_q_host_spill_streaming(obj, consume=consume)
         return restore_q_host_spill(obj, consume=consume)
@@ -4076,254 +4199,6 @@ def release_host_spill(obj) -> None:
         obj.delete()
 
 
-def _stream_q_disk_subtile_4d(
-    spill,
-    rs: int,
-    S_mu: int,
-    cs: int,
-    S_nu: int,
-    sharding_4d,
-    *,
-    consume: bool = False,
-):
-    """Stream local 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from a 3D :class:`QDiskSpill` into 4D.
-
-    Reads ONLY local rows ``[rs, rs + S_mu)`` via double-buffered async POSIX
-    strip reads (strictly ``<= min(512 MiB, spill.max_stage_bytes)``) and
-    agrees once on POSIX errors via ``spill.check_errors(agree=True)``.
-    """
-    import jax
-    import jax.numpy as jnp
-    import numpy as np
-    from jax.sharding import NamedSharding, PartitionSpec as _P
-
-    _assert_leading_q_unsharded(spill.sharding)
-    nq = int(spill.shape[0])
-    if nq == 0 or spill.closed or len(spill.local_shape) != 3:
-        raise RuntimeError("stream_q_host_subtile_4d: QDiskSpill is empty, closed, or non-3D")
-    local_devices = _ordered_local_devices(sharding_4d, list(spill.local_devices))
-    local_rows_tot = int(spill.local_shape[1])
-    local_cols_tot = int(spill.local_shape[2])
-    r0 = int(rs)
-    sm = int(S_mu)
-    c0 = int(cs)
-    sn = int(S_nu)
-    r1 = r0 + sm
-    c1 = c0 + sn
-    if r0 < 0 or sm < 0 or r1 > local_rows_tot:
-        raise IndexError(
-            f"stream_q_host_subtile_4d rows [{r0}:{r1}) out of bounds for local_rows={local_rows_tot}"
-        )
-    if c0 < 0 or sn < 0 or c1 > local_cols_tot:
-        raise IndexError(
-            f"stream_q_host_subtile_4d cols [{c0}:{c1}) out of bounds for local_cols={local_cols_tot}"
-        )
-
-    mesh = getattr(sharding_4d, "mesh", None)
-    px = _spec_axis_factor(mesh, sharding_4d.spec, 2) if mesh is not None else 1
-    py = _spec_axis_factor(mesh, sharding_4d.spec, 3) if mesh is not None else 1
-    global_shape = (1, nq, px * sm, py * sn)
-    dt = np.dtype(spill.dtype)
-    itemsize = int(dt.itemsize)
-    n_loc_devs = max(1, len(local_devices))
-    eff_cap = min(_pinned_burst_cap(), int(spill.max_stage_bytes))
-    subtile_total_bytes = nq * sm * sn * itemsize * n_loc_devs
-    full_row_bytes = max(1, local_cols_tot * itemsize)
-    dev_strip_cap = max(itemsize, _double_buf_strip_cap(eff_cap) // n_loc_devs)
-    read_strip_rows = max(1, min(max(1, sm), dev_strip_cap // full_row_bytes))
-
-    if sm == 0 or sn == 0:
-        j_dtype = jnp.dtype(dt)
-        if mesh is not None:
-            out = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)()
-            jax.block_until_ready(out)
-        else:
-            out = restore_from_host(HostSpill(
-                shape=global_shape,
-                sharding=sharding_4d,
-                shards=[(dev, np.empty((1, nq, sm, sn), dtype=dt, order="C")) for dev in local_devices],
-            ))
-        spill.check_errors(agree=True, stage="q_disk_spill.subtile_4d")
-        if consume:
-            spill.close(suppress_error=False, agree=True)
-        return out
-
-    tasks = [
-        (q, r_rel, min(read_strip_rows, sm - r_rel))
-        for q in range(nq)
-        for r_rel in range(0, sm, read_strip_rows)
-    ]
-
-    if mesh is None or (_is_cpu_devices(local_devices) and subtile_total_bytes <= eff_cap):
-        cats = {
-            dev: np.empty((1, nq, sm, sn), dtype=dt, order="C")
-            for dev in local_devices
-        }
-        cur_tok = None
-        nxt_tok = None
-        try:
-            q0_t, r0_t, h0_t = tasks[0]
-            cur_tok = spill.submit_read_strip(
-                q0_t, (r0 + r0_t) * full_row_bytes, (1, h0_t, local_cols_tot),
-            )
-            for idx, (q, r_rel, h) in enumerate(tasks):
-                if idx + 1 < len(tasks):
-                    qn, rn, hn = tasks[idx + 1]
-                    nxt_tok = spill.submit_read_strip(
-                        qn, (r0 + rn) * full_row_bytes, (1, hn, local_cols_tot),
-                    )
-                else:
-                    nxt_tok = None
-                buf_map = spill.finish_read_strip(cur_tok, agree=False, raise_err=False)
-                cur_tok = nxt_tok
-                nxt_tok = None
-                for dev in local_devices:
-                    _parallel_copy_2d(
-                        cats[dev][0, q, r_rel : r_rel + h, :],
-                        buf_map[dev][0, :, c0:c1],
-                    )
-                del buf_map
-                if consume and (r_rel + h) >= sm:
-                    spill.release_slot(q)
-        finally:
-            for tok in (cur_tok, nxt_tok):
-                if tok is not None:
-                    try:
-                        spill.finish_read_strip(tok, agree=False, raise_err=False)
-                    except (OSError, RuntimeError):
-                        pass
-        spill.check_errors(agree=True, stage="q_disk_spill.subtile_4d")
-        out = restore_from_host(
-            HostSpill(
-                shape=global_shape,
-                sharding=sharding_4d,
-                shards=[(dev, cats[dev]) for dev in local_devices],
-            )
-        )
-        if consume:
-            spill.close(suppress_error=False, agree=True)
-        return out
-
-    j_dtype = jnp.dtype(dt)
-    out = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)()
-    upd_4d_fn = _get_stream_restore_2d_strip_fn(
-        mesh, sharding_4d, ndim=4, q_axis=1, row_axis=2, col_axis=3,
-    )
-    rep = NamedSharding(mesh, _P())
-    col_chunk = max(1, min(sn, dev_strip_cap // max(1, itemsize)))
-    prev_strip = None
-    prev_stage_stack = None
-    cur_stage_stack = None
-    prev_done_q: int | None = None
-    cur_tok = None
-    nxt_tok = None
-    step = 0
-    try:
-        q0_t, r0_t, h0_t = tasks[0]
-        cur_tok = spill.submit_read_strip(
-            q0_t, (r0 + r0_t) * full_row_bytes, (1, h0_t, local_cols_tot),
-        )
-        for idx, (q, r_rel, h) in enumerate(tasks):
-            if idx + 1 < len(tasks):
-                qn, rn, hn = tasks[idx + 1]
-                nxt_tok = spill.submit_read_strip(
-                    qn, (r0 + rn) * full_row_bytes, (1, hn, local_cols_tot),
-                )
-            else:
-                nxt_tok = None
-            buf_map = spill.finish_read_strip(cur_tok, agree=False, raise_err=False)
-            cur_tok = nxt_tok
-            nxt_tok = None
-            q_dev = device_put_process_local_cached(np.int32(q), rep)
-            r_dev = device_put_process_local_cached(np.int32(r_rel), rep)
-            is_last_r = (r_rel + h >= sm)
-            strip_cols = sn if (h * sn * itemsize <= dev_strip_cap) else col_chunk
-            for c_rel in range(0, sn, strip_cols):
-                w = min(strip_cols, sn - c_rel)
-                c_src0 = c0 + c_rel
-                c_src1 = c_src0 + w
-                is_last_c = (c_rel + w >= sn)
-                ping = step & 1
-                cur_stage_stack = contextlib.ExitStack()
-                local_pairs = []
-                for dev_idx, dev in enumerate(local_devices):
-                    view = buf_map[dev][:, :, c_src0:c_src1]
-                    if view.flags.c_contiguous:
-                        stage = view[None, ...]
-                    else:
-                        buf_3d = cur_stage_stack.enter_context(
-                            _checkout_reusable_stage_buf(
-                                (1, h, w), dt,
-                                slot=ping * n_loc_devs + dev_idx,
-                            )
-                        )
-                        _parallel_copy_2d(buf_3d[0], view[0])
-                        stage = buf_3d[None, ...]
-                    local_pairs.append((dev, stage))
-                strip_global_shape = (1, 1, px * h, py * w)
-                c_dev = device_put_process_local_cached(np.int32(c_rel), rep)
-                strip_dev = put_local_device_shards(
-                    strip_global_shape, sharding_4d, local_pairs,
-                )
-                try:
-                    if prev_strip is not None:
-                        jax.block_until_ready(out)
-                        if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                            prev_strip.delete()
-                        prev_strip = None
-                        if prev_stage_stack is not None:
-                            prev_stage_stack.close()
-                            prev_stage_stack = None
-                        if consume and prev_done_q is not None:
-                            spill.release_slot(prev_done_q)
-                            prev_done_q = None
-                    out = upd_4d_fn(out, strip_dev, q_dev, r_dev, c_dev)
-                    prev_strip = strip_dev
-                    prev_stage_stack = cur_stage_stack
-                    strip_dev = None
-                    cur_stage_stack = None
-                    if is_last_r and is_last_c:
-                        prev_done_q = q
-                    step += 1
-                except BaseException:
-                    if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
-                        strip_dev.delete()
-                    raise
-            del buf_map
-        if prev_strip is not None:
-            jax.block_until_ready(out)
-            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                prev_strip.delete()
-            prev_strip = None
-        if prev_stage_stack is not None:
-            prev_stage_stack.close()
-            prev_stage_stack = None
-        if consume and prev_done_q is not None:
-            spill.release_slot(prev_done_q)
-            prev_done_q = None
-    except BaseException:
-        if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-            prev_strip.delete()
-        if isinstance(out, jax.Array) and not out.is_deleted():
-            out.delete()
-        if cur_stage_stack is not None:
-            cur_stage_stack.close()
-        if prev_stage_stack is not None:
-            prev_stage_stack.close()
-        raise
-    finally:
-        for tok in (cur_tok, nxt_tok):
-            if tok is not None:
-                try:
-                    spill.finish_read_strip(tok, agree=False, raise_err=False)
-                except (OSError, RuntimeError):
-                    pass
-    spill.check_errors(agree=True, stage="q_disk_spill.subtile_4d")
-    if consume:
-        spill.close(suppress_error=False, agree=True)
-    return out
-
-
 def stream_q_host_row_slab_4d(
     spill: QHostSpill,
     slab_start: int,
@@ -4332,36 +4207,19 @@ def stream_q_host_row_slab_4d(
     *,
     consume: bool = False,
 ):
-    """Stream local rows ``[slab_start, slab_start + slab_rows)`` from a 3D :class:`QHostSpill` or :class:`QDiskSpill` into 4D.
-
-    Thin wrapper around :func:`stream_q_host_subtile_4d` covering all local columns.
-    """
+    """Stream local rows ``[slab_start, slab_start + slab_rows)`` from a 3D :class:`QHostSpill` or :class:`QDiskSpill` into 4D."""
+    nq = int(spill.shape[0])
     if is_disk_spill(spill):
-        nq = int(spill.shape[0])
         if nq == 0 or spill.closed or len(spill.local_shape) != 3:
             raise RuntimeError("MemoryPoleSource.read_row_slab: QDiskSpill is empty, closed, or non-3D")
-        return _stream_q_disk_subtile_4d(
-            spill,
-            int(slab_start),
-            int(slab_rows),
-            0,
-            int(spill.local_shape[2]),
-            sharding_4d,
-            consume=bool(consume),
-        )
-    nq = int(spill.shape[0])
-    if nq == 0 or spill.q_shards[0] is None:
-        raise RuntimeError("MemoryPoleSource.read_row_slab: QHostSpill is empty or released")
-    sample = next(iter(spill.q_shards[0].values()))
-    local_cols = int(sample.shape[2])
+        local_cols = int(spill.local_shape[2])
+    else:
+        if nq == 0 or spill.q_shards[0] is None:
+            raise RuntimeError("MemoryPoleSource.read_row_slab: QHostSpill is empty or released")
+        local_cols = int(next(iter(spill.q_shards[0].values())).shape[2])
     return stream_q_host_subtile_4d(
-        spill,
-        int(slab_start),
-        int(slab_rows),
-        0,
-        local_cols,
-        sharding_4d,
-        consume=bool(consume),
+        spill, int(slab_start), int(slab_rows), 0, local_cols,
+        sharding_4d, consume=bool(consume),
     )
 
 
@@ -4370,10 +4228,7 @@ def _get_unmeshed_stream_zeros_fn(global_shape: tuple[int, ...], j_dtype, shardi
     import jax
     import jax.numpy as jnp
 
-    def _mk_zeros():
-        return jnp.zeros(global_shape, dtype=j_dtype)
-
-    return jax.jit(_mk_zeros, out_shardings=sharding_4d)
+    return jax.jit(lambda: jnp.zeros(global_shape, dtype=j_dtype), out_shardings=sharding_4d)
 
 
 @functools.lru_cache(maxsize=32)
@@ -4381,10 +4236,11 @@ def _get_unmeshed_stream_upd_4d_fn(sharding_4d):
     import jax
     import jax.numpy as jnp
 
-    def _upd_4d(dst, st, qi, ri, ci):
-        return jax.lax.dynamic_update_slice(dst, st, (jnp.int32(0), qi, ri, ci))
-
-    return jax.jit(_upd_4d, donate_argnums=(0,), out_shardings=sharding_4d)
+    return jax.jit(
+        lambda dst, st, qi, ri, ci: jax.lax.dynamic_update_slice(dst, st, (jnp.int32(0), qi, ri, ci)),
+        donate_argnums=(0,),
+        out_shardings=sharding_4d,
+    )
 
 
 def stream_q_host_subtile_4d(
@@ -4397,44 +4253,36 @@ def stream_q_host_subtile_4d(
     *,
     consume: bool = False,
 ):
-    """Stream local 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from a 3D :class:`QHostSpill` or :class:`QDiskSpill` into 4D.
-
-    Produces a ``(1, nq, px * S_mu, py * S_nu)`` device array on ``sharding_4d``
-    with zero collectives.  Streams contiguous strips strictly
-    ``<= _H2D_CHUNK_BYTES`` (512 MiB) with per-strip ``jax.block_until_ready``
-    and explicit ``strip_dev.delete()`` so neither host RAM nor PJRT's pinned
-    BFC pool spikes.  Pass ``consume=True`` ONLY on the final ``(b, c)`` tile.
-    """
-    if is_disk_spill(spill):
-        return _stream_q_disk_subtile_4d(
-            spill, int(rs), int(S_mu), int(cs), int(S_nu),
-            sharding_4d, consume=bool(consume),
-        )
+    """Stream local 2D sub-tile ``[rs:rs+S_mu, cs:cs+S_nu]`` from a 3D :class:`QHostSpill` or :class:`QDiskSpill` into 4D."""
     import jax
     import jax.numpy as jnp
     import numpy as np
     from jax.sharding import NamedSharding, PartitionSpec as _P
 
     _assert_leading_q_unsharded(spill.sharding)
+    disk = is_disk_spill(spill)
     nq = int(spill.shape[0])
-    if nq == 0 or spill.q_shards[0] is None:
-        raise RuntimeError("stream_q_host_subtile_4d: QHostSpill is empty or released")
-    for q in range(nq):
-        if spill.q_shards[q] is None:
-            raise RuntimeError(
-                f"stream_q_host_subtile_4d: q={q} was already released from QHostSpill"
-            )
-    slot0_keys = list(spill.q_shards[0].keys())
-    local_devices = _ordered_local_devices(sharding_4d, slot0_keys)
-    q0_sample = spill.q_shards[0][local_devices[0]]
-    local_rows_tot = int(q0_sample.shape[1])
-    local_cols_tot = int(q0_sample.shape[2])
-    r0 = int(rs)
-    sm = int(S_mu)
-    c0 = int(cs)
-    sn = int(S_nu)
-    r1 = r0 + sm
-    c1 = c0 + sn
+    if disk:
+        if nq == 0 or spill.closed or len(spill.local_shape) != 3:
+            raise RuntimeError("stream_q_host_subtile_4d: QDiskSpill is empty, closed, or non-3D")
+        local_devices = _ordered_local_devices(sharding_4d, list(spill.local_devices))
+        local_rows_tot, local_cols_tot = int(spill.local_shape[1]), int(spill.local_shape[2])
+        dt = np.dtype(spill.dtype)
+    else:
+        if nq == 0 or spill.q_shards[0] is None:
+            raise RuntimeError("stream_q_host_subtile_4d: QHostSpill is empty or released")
+        for q in range(nq):
+            if spill.q_shards[q] is None:
+                raise RuntimeError(
+                    f"stream_q_host_subtile_4d: q={q} was already released from QHostSpill"
+                )
+        local_devices = _ordered_local_devices(sharding_4d, list(spill.q_shards[0].keys()))
+        q0_sample = spill.q_shards[0][local_devices[0]]
+        local_rows_tot, local_cols_tot = int(q0_sample.shape[1]), int(q0_sample.shape[2])
+        dt = np.dtype(q0_sample.dtype)
+
+    r0, sm, c0, sn = int(rs), int(S_mu), int(cs), int(S_nu)
+    r1, c1 = r0 + sm, c0 + sn
     if r0 < 0 or sm < 0 or r1 > local_rows_tot:
         raise IndexError(
             f"stream_q_host_subtile_4d rows [{r0}:{r1}) out of bounds for local_rows={local_rows_tot}"
@@ -4448,152 +4296,137 @@ def stream_q_host_subtile_4d(
     px = _spec_axis_factor(mesh, sharding_4d.spec, 2) if mesh is not None else 1
     py = _spec_axis_factor(mesh, sharding_4d.spec, 3) if mesh is not None else 1
     global_shape = (1, nq, px * sm, py * sn)
-
-    itemsize = int(np.dtype(q0_sample.dtype).itemsize)
+    itemsize = int(dt.itemsize)
+    n_loc_devs = max(1, len(local_devices))
     chunk_cap = _pinned_burst_cap()
-    subtile_total_bytes = nq * sm * sn * itemsize
+    eff_cap = min(chunk_cap, int(spill.max_stage_bytes)) if disk else chunk_cap
+    subtile_total_bytes = nq * sm * sn * itemsize * (n_loc_devs if disk else 1)
 
-    if (mesh is None or _is_cpu_devices(local_devices)) and subtile_total_bytes <= chunk_cap:
-        if nq > 1 and consume and len(local_devices) == 1:
-            dev = local_devices[0]
-            cat = np.empty((1, nq, sm, sn), dtype=q0_sample.dtype, order="C")
-            _advise_hugepage(cat)
-            for q in range(nq):
-                _parallel_copy_2d(cat[0, q], spill.q_shards[q][dev][0, r0:r1, c0:c1])
-                spill.q_shards[q] = None
-            return restore_from_host(
-                HostSpill(shape=global_shape, sharding=sharding_4d, shards=[(dev, cat)]))
-        shards = []
-        for dev in local_devices:
-            parts = [spill.q_shards[q][dev][:, r0:r1, c0:c1] for q in range(nq)]
-            arr_np = np.concatenate(parts, axis=0)[None, ...]
-            shards.append((dev, np.ascontiguousarray(arr_np)))
-        if consume:
-            release_q_slice(spill, 0, nq)
-        return restore_from_host(
-            HostSpill(shape=global_shape, sharding=sharding_4d, shards=shards))
-
-    j_dtype = jnp.dtype(q0_sample.dtype)
-    if mesh is not None:
-        zero_fn = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)
-    else:
-        zero_fn = _get_unmeshed_stream_zeros_fn(global_shape, j_dtype, sharding_4d)
-    out = zero_fn()
     if sm == 0 or sn == 0:
-        jax.block_until_ready(out)
-        if consume:
+        if mesh is not None:
+            out = _get_stream_restore_zeros_fn(mesh, global_shape, jnp.dtype(dt), sharding_4d)()
+            jax.block_until_ready(out)
+        else:
+            out = restore_from_host(HostSpill(
+                shape=global_shape,
+                sharding=sharding_4d,
+                shards=[(dev, np.empty((1, nq, sm, sn), dtype=dt, order="C")) for dev in local_devices],
+            ))
+        if disk:
+            spill.check_errors(agree=True, stage="q_disk_spill.subtile_4d")
+            if consume:
+                spill.close(suppress_error=False, agree=True)
+        elif consume:
             release_q_slice(spill, 0, nq)
         return out
 
-    # 2-strip double-buffered H2D: each strip <= 256 MiB so 2 concurrent strips
-    # stay strictly <= 512 MiB pinned ceiling while overlapping host pack + DMA.
-    strip_cap = _double_buf_strip_cap(chunk_cap)
-    row_bytes = max(1, sn * itemsize)
-    if row_bytes <= strip_cap:
-        strip_rows = max(1, min(sm, strip_cap // row_bytes))
-        strip_cols = sn
-    else:
-        strip_rows = 1
-        strip_cols = max(1, min(sn, strip_cap // max(1, itemsize)))
+    if disk:
+        full_row_bytes = max(1, local_cols_tot * itemsize)
+        dev_strip_cap = max(itemsize, _double_buf_strip_cap(eff_cap) // n_loc_devs)
+        read_strip_rows = max(1, min(max(1, sm), dev_strip_cap // full_row_bytes))
+        disk_tasks = [
+            ((q, r_rel, min(read_strip_rows, sm - r_rel)), q, (r0 + r_rel) * full_row_bytes,
+             (1, min(read_strip_rows, sm - r_rel), local_cols_tot))
+            for q in range(nq)
+            for r_rel in range(0, sm, read_strip_rows)
+        ]
+
+    use_cpu_fast = (
+        (mesh is None or (_is_cpu_devices(local_devices) and subtile_total_bytes <= eff_cap))
+        if disk else
+        ((mesh is None or _is_cpu_devices(local_devices)) and subtile_total_bytes <= eff_cap)
+    )
+    if use_cpu_fast:
+        cats = {dev: np.empty((1, nq, sm, sn), dtype=dt, order="C") for dev in local_devices}
+        if disk:
+            for (q, r_rel, h), buf_map in _iter_disk_read_strips(
+                spill, disk_tasks, stage="q_disk_spill.subtile_4d",
+            ):
+                for dev in local_devices:
+                    _parallel_copy_2d(cats[dev][0, q, r_rel : r_rel + h, :], buf_map[dev][0, :, c0:c1])
+                if consume and (r_rel + h) >= sm:
+                    spill.release_slot(q)
+        else:
+            if nq > 1 and consume and len(local_devices) == 1:
+                _advise_hugepage(cats[local_devices[0]])
+            for q in range(nq):
+                slot = spill.q_shards[q]
+                for dev in local_devices:
+                    _parallel_copy_2d(cats[dev][0, q], slot[dev][0, r0:r1, c0:c1])
+                if consume:
+                    spill.q_shards[q] = None
+        out = restore_from_host(HostSpill(
+            shape=global_shape,
+            sharding=sharding_4d,
+            shards=[(dev, cats[dev]) for dev in local_devices],
+        ))
+        if disk and consume:
+            spill.close(suppress_error=False, agree=True)
+        return out
+
+    j_dtype = jnp.dtype(dt)
     if mesh is not None:
+        out = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)()
         upd_4d_fn = _get_stream_restore_2d_strip_fn(
-            mesh, sharding_4d, ndim=4, q_axis=1, row_axis=2, col_axis=3)
+            mesh, sharding_4d, ndim=4, q_axis=1, row_axis=2, col_axis=3,
+        )
         rep = NamedSharding(mesh, _P())
-        def _put_idx(val: int):
-            return device_put_process_local_cached(np.int32(val), rep)
+        _put_idx = lambda val: device_put_process_local_cached(np.int32(val), rep)
     else:
+        out = _get_unmeshed_stream_zeros_fn(global_shape, j_dtype, sharding_4d)()
         upd_4d_fn = _get_unmeshed_stream_upd_4d_fn(sharding_4d)
         _idx_dev = local_devices[0]
-        def _put_idx(val: int):
-            return jax.device_put(np.int32(val), _idx_dev)
-    prev_strip = None
-    prev_stage_stack = None
-    cur_stage_stack = None
-    prev_done_q: int | None = None
-    step = 0
-    n_loc_devs = len(local_devices)
-    try:
-        for q in range(nq):
-            slot = spill.q_shards[q]
+        _put_idx = lambda val: jax.device_put(np.int32(val), _idx_dev)
+
+    if disk:
+        col_chunk = max(1, min(sn, dev_strip_cap // max(1, itemsize)))
+        def _row_strips():
+            for (q, r_rel, h), buf_map in _iter_disk_read_strips(
+                spill, disk_tasks, stage="q_disk_spill.subtile_4d",
+            ):
+                sc = sn if (h * sn * itemsize <= dev_strip_cap) else col_chunk
+                yield q, r_rel, h, buf_map, slice(None), sc
+    else:
+        strip_cap = _double_buf_strip_cap(chunk_cap)
+        row_bytes = max(1, sn * itemsize)
+        if row_bytes <= strip_cap:
+            s_rows, s_cols = max(1, min(sm, strip_cap // row_bytes)), sn
+        else:
+            s_rows, s_cols = 1, max(1, min(sn, strip_cap // max(1, itemsize)))
+        def _row_strips():
+            for q in range(nq):
+                slot = spill.q_shards[q]
+                for r_rel in range(0, sm, s_rows):
+                    h = min(s_rows, sm - r_rel)
+                    yield q, r_rel, h, slot, slice(r0 + r_rel, r0 + r_rel + h), s_cols
+
+    on_done = spill.release_slot if consume else None
+    with _DoubleBufferedH2DPipeline(out, pipeline=True, on_done=on_done) as pipe:
+        for q, r_rel, h, buf_map, r_sl, strip_cols in _row_strips():
             q_dev = _put_idx(q)
-            for r_rel in range(0, sm, strip_rows):
-                h = min(strip_rows, sm - r_rel)
-                r_src0 = r0 + r_rel
-                r_src1 = r_src0 + h
-                r_dev = _put_idx(r_rel)
-                is_last_r = (r_rel + h >= sm)
-                for c_rel in range(0, sn, strip_cols):
-                    w = min(strip_cols, sn - c_rel)
-                    c_src0 = c0 + c_rel
-                    c_src1 = c_src0 + w
-                    is_last_c = (c_rel + w >= sn)
-                    ping = step & 1
-                    cur_stage_stack = contextlib.ExitStack()
-                    local_pairs = []
-                    for dev_idx, dev in enumerate(local_devices):
-                        view = slot[dev][:, r_src0:r_src1, c_src0:c_src1]
-                        if view.flags.c_contiguous:
-                            stage = view[None, ...]
-                        else:
-                            buf_3d = cur_stage_stack.enter_context(
-                                _checkout_reusable_stage_buf(
-                                    (1, h, w), q0_sample.dtype,
-                                    slot=ping * n_loc_devs + dev_idx,
-                                )
-                            )
-                            _parallel_copy_2d(buf_3d[0], view[0])
-                            stage = buf_3d[None, ...]
-                        local_pairs.append((dev, stage))
-                    strip_global_shape = (1, 1, px * h, py * w)
-                    c_dev = _put_idx(c_rel)
-                    strip_dev = put_local_device_shards(
-                        strip_global_shape, sharding_4d, local_pairs)
-                    try:
-                        if prev_strip is not None:
-                            jax.block_until_ready(out)
-                            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                                prev_strip.delete()
-                            prev_strip = None
-                            if prev_stage_stack is not None:
-                                prev_stage_stack.close()
-                                prev_stage_stack = None
-                            if consume and prev_done_q is not None:
-                                release_q_slice(spill, prev_done_q, prev_done_q + 1)
-                                prev_done_q = None
-                        out = upd_4d_fn(out, strip_dev, q_dev, r_dev, c_dev)
-                        prev_strip = strip_dev
-                        prev_stage_stack = cur_stage_stack
-                        strip_dev = None
-                        cur_stage_stack = None
-                        if is_last_r and is_last_c:
-                            prev_done_q = q
-                        step += 1
-                    except BaseException:
-                        if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
-                            strip_dev.delete()
-                        raise
-        if prev_strip is not None:
-            jax.block_until_ready(out)
-            if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-                prev_strip.delete()
-            prev_strip = None
-        if prev_stage_stack is not None:
-            prev_stage_stack.close()
-            prev_stage_stack = None
-        if consume and prev_done_q is not None:
-            release_q_slice(spill, prev_done_q, prev_done_q + 1)
-            prev_done_q = None
-    except BaseException:
-        if isinstance(prev_strip, jax.Array) and not prev_strip.is_deleted():
-            prev_strip.delete()
-        if isinstance(out, jax.Array) and not out.is_deleted():
-            out.delete()
-        if cur_stage_stack is not None:
-            cur_stage_stack.close()
-        if prev_stage_stack is not None:
-            prev_stage_stack.close()
-        raise
+            r_dev = _put_idx(r_rel)
+            is_last_r = (r_rel + h >= sm)
+            for c_rel in range(0, sn, strip_cols):
+                w = min(strip_cols, sn - c_rel)
+                c_src0, c_src1 = c0 + c_rel, c0 + c_rel + w
+                c_dev = _put_idx(c_rel)
+                pipe.stage_and_submit(
+                    local_devices,
+                    lambda dev, _bm=buf_map, _rs=r_sl, _c0=c_src0, _c1=c_src1: _bm[dev][:, _rs, _c0:_c1],
+                    dt,
+                    (1, 1, px * h, py * w),
+                    sharding_4d,
+                    lambda dst, st, _q=q_dev, _r=r_dev, _c=c_dev: upd_4d_fn(dst, st, _q, _r, _c),
+                    add_leading_axis=True,
+                    done_token=(q if (is_last_r and c_rel + w >= sn) else None),
+                )
+        out = pipe.out
+    if disk and consume:
+        spill.close(suppress_error=False, agree=True)
     return out
+
+
+_stream_q_disk_subtile_4d = stream_q_host_subtile_4d
 
 
 def write_q_host_subtile(
@@ -5605,188 +5438,6 @@ def gather_k_blocks(n_k: int, per_k, *, item_shape, label: str,
         if owner_only:
             return gather_indexed_blocks_to_owner(vals, idx, n_k)
         return gather_indexed_blocks(vals, idx, n_k)
-
-
-# ---------------------------------------------------------------------------
-# The checked reduce-scatter
-# ---------------------------------------------------------------------------
-#
-# WHY
-# ---
-# ``jax.lax.psum_scatter`` under ``JAX_CPU_COLLECTIVES_IMPLEMENTATION=gloo``
-# silently returns wrong data in ~5 % of executions — always output segment 0,
-# always a plausible magnitude, always with a zero exit code
-# (``wk_REL/UPSTREAM_gloo_psum_scatter_corruption.md``).  The transport verdict
-# is that mpi is clean in 584/584, so this is not a live fire; it is the
-# durable answer to "what makes the NEXT one detectable".  There are fifteen
-# reduce-scatter sites in this codebase and none of them carries an invariant.
-# This function is the ONE place that changes for all fifteen — no per-call-site
-# carve-outs, one primitive, one tolerance, one message.
-#
-# THE CHECK — Freivalds, not a plain sum
-# --------------------------------------
-# A reduce-scatter over a replica group of P ranks satisfies, by definition,
-#
-#     concat_r out_r  ==  sum_p x_p
-#
-# so for ANY weight tensor ``w`` the two weighted sums must agree:
-#
-#     sum_{global j} w_j (sum_p x_p)_j  ==  sum_r sum_{local j} w_{rL+j} out_r[j]
-#
-# A PLAIN sum would not do: it is invariant under moving mass between segments,
-# and it cancels for a zero-mean perturbation — which is exactly the observed
-# failure shape (a stale / dropped / duplicated SEGMENT, §4.6a).  With an
-# incoherent ``w``, a corrupted segment escapes only on a measure-zero
-# coincidence.
-#
-# Both sides are built from ``psum``, which the corruption study established as
-# the clean path: the all-reduce-only formulation of the same reduction was
-# 200/200 clean in the same harness that corrupted the reduce-scatter.  The
-# checker therefore does not rest on the primitive it is checking.
-#
-# ``w`` must NOT be materialised — it would be as large as the payload (253 MB
-# at the corrupting shape) — so it is RANK-1 FACTORISED,
-# ``w[i0,i1,…] = prod_d v_d[i_d]``.  The contraction is then a sequence of
-# axis-wise matrix-vector products: ONE pass over the operand, O(1) extra
-# memory, and no large intermediate (the "no replicated large intermediates"
-# rule is respected by construction).
-#
-# The two checksums ride ONE scalar all-reduce, not two: only
-# ``|psum(s_in − s_out)|`` is needed, so the difference is formed locally and a
-# single 2-element ``psum`` carries it together with the scale.
-#
-# COST — measured, wk_REL/collective_invariants_notes.md §2.3.  In the form
-# below (two contractions, no separate scale pass) it is +0.7 % on the 0.41 MB
-# BSE collective under mpi and +1.3 % under gloo — free at the payload BSE
-# actually issues.  It is NOT free at Sigma-class payloads: +107 % at 41 MB and
-# +56 % at 253 MB under mpi, because the contraction is a memory-bandwidth
-# sweep over the operand while the mpi reduce-scatter of the same operand is
-# fast.  Under gloo everything is under +5 %.  Read §2.3-2.4 before wiring it
-# anywhere; §2.4 prices the sub-sampling lever that brings the large payloads
-# down.
-#
-# WIRING STATUS: no call site uses this yet.  Ten of the fifteen reduce-scatter
-# sites live in ``contract_bands.py`` and ``zeta_projection.py``, which the
-# all-MPI migration workstream owns.  Wiring is an owner decision on the
-# measured cost, and it should land as ONE change across all fifteen.
-
-COLLECTIVE_RTOL = 1e-10
-
-# Six mutually-incommensurate multipliers, one per tensor axis, so the
-# per-axis weight sequences are independent.  Values are irrelevant beyond
-# being irrational-ish and distinct; determinism is what matters.
-_W_MULT = (1.6180339887498949, 1.3247179572447460, 1.2207440846057595,
-           1.1673039782614187, 1.1347241384015194, 1.1127756842787055)
-
-
-def _weight_vec(length: int, axis_pos: int):
-    """Deterministic unit-modulus weights for one axis of the checksum.
-
-    A pure function of ``(length, axis_pos)``, so every rank in the replica
-    group produces identical weights with **no communication**, and a failure
-    reproduces exactly.  Unit modulus keeps the checksum's dynamic range equal
-    to the data's — no amplification, and no way for a large-magnitude weight
-    to hide a small-magnitude corrupted segment.
-    """
-    import jax.numpy as jnp
-    import numpy as np
-
-    i = jnp.arange(int(length), dtype=jnp.float64)
-    m = _W_MULT[axis_pos % len(_W_MULT)]
-    return jnp.exp(2j * np.pi * jnp.mod(i * m, 1.0))
-
-
-def _weighted_sum(t, glob_len, offsets):
-    """``sum_idx (prod_d v_d[idx_d + offsets_d]) * t[idx]`` in ONE pass.
-
-    ``glob_len[d]`` is the GLOBAL extent of axis ``d`` and must be a Python
-    int; the weight vector is generated at global length (so every rank agrees
-    on the weights) and then ``dynamic_slice``d at this rank's offset, which
-    MAY be a tracer.  Generating it at ``t.shape[d] + offset`` instead puts a
-    tracer inside ``jnp.arange`` and raises ``ConcretizationTypeError``.
-
-    Axes are contracted one at a time, so the working set shrinks
-    monotonically and the total flop count is ~ ``t.size``.
-    """
-    import jax.numpy as jnp
-    from jax import lax
-
-    shp = tuple(int(v) for v in t.shape)
-    out = t
-    for d in range(len(shp)):
-        v = _weight_vec(int(glob_len[d]), d).astype(t.dtype)
-        v = lax.dynamic_slice(v, (offsets[d],), (shp[d],))
-        out = jnp.tensordot(out, v, axes=([0], [0]))
-    return out
-
-
-def psum_scatter_checked(x, axis, scatter_dimension, tiled=True, *, name):
-    """``lax.psum_scatter`` carrying a Freivalds checksum of its own output.
-
-    Drop-in for ``jax.lax.psum_scatter`` except that it returns a PAIR.
-
-    Parameters
-    ----------
-    x
-        Local partial, FULL extent along ``scatter_dimension``.
-    axis
-        Mesh axis name to reduce over (the replica group).
-    scatter_dimension
-        Tensor axis to tile the result over, as in ``lax.psum_scatter``.
-    tiled
-        As in ``lax.psum_scatter``.  ``tiled=False`` is not supported: the
-        segment→global index map below assumes the contiguous tiled layout.
-    name
-        Label used in the failure message.  Must identify the call site.
-
-    Returns
-    -------
-    (out, residual)
-        ``out`` is exactly what ``lax.psum_scatter`` would have returned.
-        ``residual`` is a REPLICATED real scalar,
-        ``|Σ w·in − Σ w·out| / Σ |w·in|``, at round-off when the collective is
-        correct.  You cannot raise inside ``shard_map``, so the caller must
-        accumulate ``residual`` (``jnp.maximum``) into a small device buffer
-        and read it on the host at a coarse boundary — per τ node, per
-        Lanczos iteration — where a host value is affordable.
-    """
-    import jax.numpy as jnp
-    from jax import lax
-
-    if not tiled:
-        raise ValueError(
-            f"psum_scatter_checked({name!r}): tiled=False is not supported — "
-            f"the checksum's segment→global index map assumes the contiguous "
-            f"tiled layout.  Use lax.psum_scatter directly, unchecked, and say "
-            f"so at the call site.")
-
-    out = ordered_psum_scatter(x, axis, scatter_dimension=scatter_dimension,
-                           tiled=tiled)
-
-    glob = [int(v) for v in x.shape]           # x carries the FULL extent
-    seg = int(out.shape[scatter_dimension])
-    off_in = [0] * x.ndim
-    off_out = [0] * out.ndim
-    off_out[scatter_dimension] = lax.axis_index(axis) * seg
-
-    s_in = _weighted_sum(x, glob, off_in)
-    s_out = _weighted_sum(out, glob, off_out)
-
-    # ONE scalar all-reduce, 2 complex doubles.  psum, never psum_scatter —
-    # the checker must not be built on the primitive it is checking.
-    packed = ordered_psum(jnp.stack([s_in - s_out, s_in]), axis)
-    # SCALE = |checksum of the correct reduction|, NOT the operand's L1 mass.
-    # Measured (wk_REL job 7880840): a separate L1-mass pass costs +65 % on the
-    # 0.41 MB BSE collective and +157 % at 41 MB, because `abs(x)` materialises
-    # a second full-size array — it was the ENTIRE overhead at the BSE payload
-    # (+65 % with it, +0.7 % without).  Using |s_in| is free, and it is also
-    # the better-conditioned choice: numerator and denominator are then the
-    # SAME kind of quantity (a length-N random-walk sum of unit-modulus-weighted
-    # terms), so the ratio is a pure relative error with no sqrt(N) offset
-    # between them.  Measured floor at the 253 MB payload: 4.7e-13 this way vs
-    # 2.3e-11 with the extra pass.
-    denom = jnp.maximum(jnp.abs(packed[1]), jnp.finfo(jnp.float64).tiny)
-    return out, (jnp.abs(packed[0]) / denom).astype(jnp.float64)
 
 
 # ---------------------------------------------------------------------------

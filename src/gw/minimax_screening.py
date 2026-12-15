@@ -362,27 +362,6 @@ def _laplace_to_minimax_nodes(
     return MinimaxNodes(t=t, alpha=alpha_j.astype(jnp.complex128))
 
 
-def _crossing_to_minimax_nodes(
-    tau: np.ndarray, alpha: np.ndarray, *, time_axis: str,
-) -> MinimaxNodes:
-    """Convert a crossing quadrature into complex ``MinimaxNodes``.
-
-    ``time_axis='crossing_hgl'`` keeps τ real (cast to complex) — the
-    crossing window integrates ``Im[...]`` on the real-τ axis directly.
-    Callers that need to rescale by 1/ξ apply that externally.
-    """
-    if time_axis != 'crossing_hgl':
-        raise ValueError(
-            f"Unknown time_axis={time_axis!r} for crossing quadrature; "
-            f"expected 'crossing_hgl'.")
-    tau_j = jnp.asarray(np.asarray(tau, dtype=np.float64), dtype=jnp.float64)
-    alpha_j = jnp.asarray(np.asarray(alpha, dtype=np.float64), dtype=jnp.float64)
-    return MinimaxNodes(
-        t=tau_j.astype(jnp.complex128),
-        alpha=alpha_j.astype(jnp.complex128),
-    )
-
-
 @dataclass(frozen=True)
 class LaplaceMinimaxQuadrature:
     """Quadrature summary for ``1/x`` on ``[x_min, x_max]``."""
@@ -423,28 +402,6 @@ class LaplaceMinimaxQuadrature:
         in a jit or pass as an argument.
         """
         return _laplace_to_minimax_nodes(
-            self.tau, self.alpha, time_axis=time_axis)
-
-
-@dataclass(frozen=True)
-class CrossingMinimaxQuadrature:
-    """Quadrature summary for crossing regularization target on ``[0, A_dim]``."""
-
-    A_dim: float
-    tau: np.ndarray
-    alpha: np.ndarray
-    max_error: float
-    target_kind: str
-    #: See :class:`LaplaceMinimaxQuadrature.provenance`.
-    provenance: str | None = None
-
-    @property
-    def node_count(self) -> int:
-        return int(self.tau.shape[0])
-
-    def to_minimax_nodes(self, *, time_axis: str = 'crossing_hgl') -> MinimaxNodes:
-        """Return ``MinimaxNodes`` for the crossing-window τ axis."""
-        return _crossing_to_minimax_nodes(
             self.tau, self.alpha, time_axis=time_axis)
 
 
@@ -1054,61 +1011,6 @@ def _prepare_tail_traced_args(omega_qmunu, tail_divisor, q_star, xy_mesh):
                 f"GN tail policy q_star shape {star_arr.shape} != ({nq},)."
             )
     return td_arr, star_arr
-
-
-@partial(
-    jax.jit,
-    static_argnames=("xy_mesh", "q_partner"),
-)
-def _coarsen_gn_ppm_tail_mask_jit(
-    omega_qmunu,
-    valid_qmunu,
-    q_neg_index,
-    fallback_omega,
-    tail_divisor,
-    q_star,
-    *,
-    xy_mesh=None,
-    q_partner=None,
-):
-    (tail, _anchor_raw, anchor_reported,
-     n_low, n_high, omega_min_after, omega_max_after, _omega_out) = (
-        _coarsen_gn_ppm_tail_mask_impl(
-            omega_qmunu, valid_qmunu, q_neg_index, fallback_omega,
-            tail_divisor=tail_divisor, xy_mesh=xy_mesh,
-            q_star=q_star, q_partner=q_partner,
-            compute_omega_out=False,
-        )
-    )
-    return (
-        tail, anchor_reported,
-        n_low, n_high,
-        omega_min_after, omega_max_after,
-    )
-
-
-def _coarsen_gn_ppm_tail_mask(
-    omega_qmunu,
-    valid_qmunu,
-    q_neg_index,
-    fallback_omega,
-    *,
-    tail_divisor: int = GN_PPM_EXTREME_TAIL_DIVISOR,
-    xy_mesh=None,
-    q_star=None,
-    q_partner=None,
-):
-    """Compute the orbit-closed extreme-tail mask and anchor without ``Wc0`` or ``B``.
-
-    Returns ``(tail_mask, anchor, n_low, n_high, omega_min_after, omega_max_after)``.
-    Peak GPU residency is ``0.75 * QM`` (``Omega`` + ``valid`` + bool masks).
-    Passes ``tail_divisor`` and ``q_star`` as traced ``int64`` operands (1 compile).
-    """
-    td_arr, star_arr = _prepare_tail_traced_args(omega_qmunu, tail_divisor, q_star, xy_mesh)
-    return _coarsen_gn_ppm_tail_mask_jit(
-        omega_qmunu, valid_qmunu, q_neg_index, fallback_omega, td_arr, star_arr,
-        xy_mesh=xy_mesh, q_partner=q_partner,
-    )
 
 
 @partial(

@@ -344,14 +344,14 @@ def test_w31_8_c6_tangential_store_hash_and_direct_extent_p4(tmp_path, monkeypat
     assert ts._direct_extent(meta_oneshot, {"column_bound": 64}, live=48, whole=False) == 64
     # Bloat guard: refuses 10000-column direct extent when batch 0 only has 10 live poles!
     assert ts._direct_extent(meta_oneshot, {"recipe": {"pole_budget": 10000}}, live=10, whole=False) is None
-    # A partial SC batch uses the known column bound directly.
+    # SC adds headroom to a known partial-batch bound and to a complete live census.
     meta_sc = NS(tangential_k_capacity={})
     ext_sc = ts._direct_extent(meta_sc, {"sector": None, "recipe": {"pole_budget": 100}}, live=80, whole=False)
-    assert ext_sc == meta_sc.tangential_k_capacity["None"] == 100
+    want_sc = int(np.ceil(100 * (1.0 + ts._K_HEADROOM)))
+    assert ext_sc == meta_sc.tangential_k_capacity["None"] == want_sc
     # A complete census sets the capacity from the live count with headroom.
     meta_sc = NS(tangential_k_capacity={})
     ext_sc = ts._direct_extent(meta_sc, {"sector": None}, live=100, whole=True)
-    want_sc = int(np.ceil(100 * (1.0 + ts._K_HEADROOM)))
     assert ext_sc == want_sc and meta_sc.tangential_k_capacity["None"] == want_sc
 
     # (c) Check early_alloc=True & async_contig=True are enabled in tangential_store write paths
@@ -718,10 +718,11 @@ def test_w31_8_c3_c7_c10_subtile_guards_kchunk_gather_r_clamp_and_kslabs():
 
     src_wisdf = inspect.getsource(w_isdf._run_minimax_chi)
     assert "residents_est = f_est if bool(return_host_spill) else (qm_est + f_est)" in src_wisdf
-    # Verify r_est clamping in all 4 _need_est sites
+    # Verify r_est clamping in canonical chi0 + unified sigma SubTile2D planners
+    from gw import ppm_tau_kernel
     assert "min(int(r_est), int(est_sm))" in inspect.getsource(chi0_kernels.choose_chi_subtile_2d)
-    assert "r_est = min(int(r_est), int(est_sm))" in inspect.getsource(mpa_sigma.choose_sigma_pole_slabs)
-    assert "r_est = min(int(r_est), int(est_sm))" in inspect.getsource(cohsex_sigma)
+    assert "r_est = min(int(r_est), int(est_sm))" in inspect.getsource(ppm_tau_kernel.choose_sigma_subtile_plan)
+    assert "choose_sigma_subtile_plan(" in inspect.getsource(cohsex_sigma)
     assert "r_est = min(int(r_est), int(s_mu))" in inspect.getsource(stage_inventory.sigma_subtile_2d_route)
 
     # (e) Shared face_pole_k_slabs planner/runtime exact agreement!

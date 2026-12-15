@@ -14,6 +14,17 @@ from gw.tangential_ordered_tail import (
 )
 
 
+@lru_cache(maxsize=32)
+def _mask_active_face(sharding):
+    """Cached sharded zero-mask for inactive columns of a compacted face panel."""
+    import jax.numpy as jnp
+
+    def _apply(active, compact_face):
+        return jnp.where(active[:, None, :], compact_face, 0.0)
+
+    return jax.jit(_apply, out_shardings=sharding)
+
+
 def ordered_partners(full_indices, kgrid):
     """Map each explicitly measured positive q row to the explicitly measured −q row."""
     from symmetry_maps import q_negation_index
@@ -100,7 +111,7 @@ def project_ordered_round(
             squared[:, :take], ((0, 0), (0, width - take)), constant_values=1.0
         )
         compact_face = face_rows(mesh, (0,), width)(out)
-        child = (jnp.where(active[:, None, :], compact_face, 0.0), squared, active)
+        child = (_mask_active_face(compact_face.sharding)(active, compact_face), squared, active)
         result.append((child, record))
         del b, p, out, squared, active, child
     return result

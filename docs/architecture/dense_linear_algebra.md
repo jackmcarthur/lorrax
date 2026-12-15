@@ -78,10 +78,15 @@ Flops/device are $8Bmnk/P$; communication is $O(sB(m+n)k/p)$/device.
 
 ### The panel loop {#the-panel-loop}
 
-- **Zero-padded $K$ & mesh-invariant `lax.scan`:** the final panel clamps to
-  $[k_\ell - w, k_\ell)$ and zeros overlap columns in $A$ before gather; prologue
-  gathers 0 & 1, `lax.scan` overlaps gather $j+1$ with multiply $j$, and epilogue
-  multiplies the last panel (identical HLO for all $n_p \ge 4$).
+- **Zero-padded $K$, `K_TARGET = 512` skinny panels, & mesh-invariant `lax.scan`:**
+  the final panel clamps to $[k_\ell - w, k_\ell)$ and zeros overlap columns in
+  $A$ before gather; prologue gathers 0 & 1, `lax.scan` overlaps gather $j+1$
+  with multiply $j$, and epilogue multiplies the last panel (identical HLO for
+  all $n_p \ge 4$). Eager face `matmul` sizes `panel_bytes` via
+  `_panel_budget_bytes` (`distrib_la.matmul`): one output face tile, floored for
+  skinny outputs by a geometry-aware `K_TARGET = 512` contraction-column budget
+  capped by `a_tile + b_tile` and a power-of-2 bucketed `lxkit.memory.room_cap_bytes`
+  in `{64 MiB .. 2 GiB}`.
 - **Local panel kernels:** `bounds` dispatches zero-sync device-bounds
   `lorrax_active_gemm_device` (CUDA DMMA / ROCm MFMA, supporting `conj_b=True`)
   or power-of-two CPU interval panels; unbounded GPU stacks with $n_p \ge 3$
@@ -107,8 +112,12 @@ A Hermitian or general face stack $(B, n, n)$ runs via:
 
 **Unified routing (`distrib_la.decide_route`):** compares `analytic_op_bytes`
 (`8 n² s` eigh, `(3 n² + 2 n w) s` LU, `4 n² s` Cholesky/matmul) against `room`,
-and compares batch utilization $u = B/(\lceil B/P\rceil P)$ against 2-D
-efficiency $\eta_{\mathrm{mp}} = 0.55\,t/(t + 2500)$ ($t = n(s/16)^{2/3}/\sqrt{P}$):
+and compares batch utilization $u = B/(\lceil B/P\rceil P)$ against the op-,
+backend-, and interconnect-aware 2-D efficiency
+$\eta_{\mathrm{mp}} = 1 / (1/\eta_0 + L_{\mathrm{bw}}/L + (L_{\mathrm{lat}}/L)^2)$
+with $L = n\,f_{\mathrm{dt}}/\sqrt{P}$ ($f_{\mathrm{dt}} = 1$ for `complex128`,
+$0.5^{2/3}$ for real `eigh`, $0.5$ otherwise; single-node `P <= 4`, `n < 4096`
+stays on `local-batch` when it fits `room`):
 - $B \ge P$ or $u \ge \eta_{\mathrm{mp}}$: `local-batch` in fewest fitting rounds,
   else `distributed-face`.
 - $B < P$ and $u < \eta_{\mathrm{mp}}$: `distributed-face` when available and
@@ -117,6 +126,10 @@ efficiency $\eta_{\mathrm{mp}} = 0.55\,t/(t + 2500)$ ($t = n(s/16)^{2/3}/\sqrt{P
   against `lxkit.memory.room` (doubling rounds if needed). Every dense `eigh`
   deflates exact-zero rows and runs the 8-probe backward-error check ($64 n\varepsilon$)
   with retries ([API](../services/distrib_la/api.md#dense-factorizations)).
+- **Spectral-direction `real_rows` rule:** `real_rows` applies strictly to
+  batch-layout stacks (`P(('x','y'),None,...)`); passing non-`None` `real_rows`
+  on a `'face'` stack raises `ValueError`. Callers must guard with strict
+  `face -> None` polarity (`None if is_face_stack(W) else real`; Rule 10E.1).
 
 **Buffer donation, `mb = 988 < 1024`, & safety contracts (Waves 28C–30):**
 - **Trace-safe donation (`donate=False` default) & aliasing guard:** `distrib_la.Plan`

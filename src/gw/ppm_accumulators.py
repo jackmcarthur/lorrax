@@ -456,19 +456,10 @@ _SLAB_LOCAL_ACC_MAX_BYTES = 512 * 1024 * 1024
 
 
 def _slab_local_acc_cap_bytes(room_bytes=None) -> int:
-    """Scale deferred rank-local slab accumulator cap to ``min(4 GiB, max(512 MiB, 0.10 * room))``."""
+    """Scale deferred rank-local slab accumulator cap to ``[512 MiB, 4 GiB]`` via ``room_cap_bytes``."""
+    from lxkit import memory
     floor_b = int(_SLAB_LOCAL_ACC_MAX_BYTES)
-    ceil_b = max(floor_b, 4 << 30)
-    if room_bytes is None:
-        from common.gpu_utils import shared_device_room
-        room_bytes = shared_device_room("ppm_accumulators.slab_local_acc")
-    if isinstance(room_bytes, (int, float, np.integer, np.floating)):
-        room_f = float(room_bytes)
-        if not np.isfinite(room_f):
-            return ceil_b
-        if room_f > 0.0:
-            return min(ceil_b, max(floor_b, int(0.10 * room_f)))
-    return floor_b
+    return memory.room_cap_bytes(0.10, floor=floor_b, ceil=max(floor_b, 4 << 30), room_bytes=room_bytes)
 
 
 @lru_cache(maxsize=16)

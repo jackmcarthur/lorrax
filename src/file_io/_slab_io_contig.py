@@ -42,6 +42,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from ._rank_local_scratch import (
     RankLocalScratchFile,
+    RankLocalScratchMixin,
     SerialLane,
     _ALIGN_BYTES as _QSPILL_ALIGN_BYTES,
     _DEFAULT_STAGE_BYTES as _DEFAULT_QSPILL_STAGE_BYTES,
@@ -3507,7 +3508,7 @@ def _qspill_ordered_local_devices(sharding) -> list:
     return list(jax.local_devices()[:1])
 
 
-class QDiskSpill:
+class QDiskSpill(RankLocalScratchMixin):
     """Single reusable rank-local async POSIX scratch spill backed by :class:`RankLocalScratchFile`.
 
     Duck-type compatible with :class:`common.collectives.QHostSpill`, inheriting all 7
@@ -3518,6 +3519,7 @@ class QDiskSpill:
     """
 
     is_disk_spill: bool = True
+    _scratch_stage_prefix: str = "q_disk_spill"
 
     def __init__(
         self,
@@ -3559,7 +3561,6 @@ class QDiskSpill:
             stripe_workers=stripe_workers,
             unlink_on_open=unlink_on_open,
         )
-        self._scratch_dir = self._scratch._scratch_dir
         self.path = self._scratch.path
         self._agree_path = self._scratch.agree_key
         self.max_stage_bytes = self._scratch.max_stage_bytes
@@ -3589,43 +3590,12 @@ class QDiskSpill:
         self._total_file_bytes = int(shape_t[0]) * self.slot_stride_bytes
 
     @property
-    def scratch_dir(self) -> str:
-        return self._scratch_dir
-
-    @property
     def ndim(self) -> int:
         return len(self.shape)
 
     @property
     def size(self) -> int:
         return int(math.prod(int(s) for s in self.shape))
-
-    @property
-    def closed(self) -> bool:
-        return self._scratch.closed
-
-    @property
-    def _fd(self) -> int | None:
-        return self._scratch.fd
-
-    @property
-    def _unlinked(self) -> bool:
-        return self._scratch.unlinked
-
-    @property
-    def _worker_err(self) -> BaseException | None:
-        return self._scratch.worker_err
-
-    @_worker_err.setter
-    def _worker_err(self, value: BaseException | None) -> None:
-        self._scratch.worker_err = value
-
-    def _record_err(self, exc: BaseException) -> None:
-        self._scratch.record_err(exc)
-
-    @property
-    def _err_surfaced(self) -> bool:
-        return bool(self._scratch._err_surfaced)
 
     @property
     def _in_flight_write_bytes(self) -> int:
@@ -3641,13 +3611,9 @@ class QDiskSpill:
                 total += int(getattr(arr, "nbytes", 0))
         return total
 
-    @property
-    def nbytes_disk(self) -> int:
-        return (
-            int(self._total_file_bytes)
-            if (self._scratch.fd is not None and not self._scratch.closed)
-            else 0
-        )
+    def slot_valid(self, q_idx: int) -> bool:
+        q_i = int(q_idx)
+        return (not self._scratch.closed) and 0 <= q_i < len(self._slot_valid) and bool(self._slot_valid[q_i])
 
     def is_deleted(self) -> bool:
         return self._scratch.closed or (not any(self._slot_valid))
@@ -3658,9 +3624,6 @@ class QDiskSpill:
     def _slot_byte_range(self, q_idx: int) -> tuple[int, int]:
         lo = int(q_idx) * self.slot_stride_bytes
         return lo, lo + self.slot_stride_bytes
-
-    def _ensure_open(self, *, record_err: bool = True) -> int | None:
-        return self._scratch.ensure_open(record_err=record_err)
 
     def _wait_slot_writes(self, q_idx: int) -> None:
         lo, hi = self._slot_byte_range(q_idx)
@@ -3676,14 +3639,10 @@ class QDiskSpill:
         fut = pf[2] if pf[0] == "full" else pf[4]
         self._scratch.finish_read_future(fut, agree=False, raise_err=False)
 
-    def check_errors(self, *, agree: bool = True, stage: str = "q_disk_spill") -> None:
-        """Raise any sticky background POSIX error (agreed across ranks when ``agree=True``)."""
-        self._scratch.check_errors(agree=agree, stage=stage)
-
     def flush(self, *, agree: bool = False) -> None:
         """Wait for all pending background POSIX writes and prefetches, then check errors."""
         self._drop_prefetch()
-        self._scratch.flush(agree=agree, stage="q_disk_spill.flush")
+        super().flush(agree=agree)
 
     def reset_for_reuse(self, shape: tuple[int, ...], dtype, sharding) -> None:
         """Reuse the EXACT SAME rank-local scratch file for a new stage (e.g. ``chi0_static -> chi0_probe``)."""
@@ -3744,6 +3703,8 @@ class QDiskSpill:
             budget_cap=max(self.max_stage_bytes, total_bytes),
         )
         self._slot_valid[q_i] = True
+
+    put_slot_host = put_async
 
     def put_strip_async(
         self,
@@ -3830,7 +3791,7 @@ class QDiskSpill:
                 fd, base_off, arr_c, nr_tot, nc_tot, r0_i, c0_i, itemsize, sp,
                 scratch=scratch,
             )
-            if hi > lo:
+            if hi > lo and (c0_i + w >= nc_tot or (w * itemsize) >= 262_144):
                 scratch._trailing_evict_after_write(fd, lo, hi - lo)
 
         self._scratch.submit_write_fn(lo, hi, nb, _worker, budget_cap=self.max_stage_bytes)
@@ -3902,12 +3863,13 @@ class QDiskSpill:
         sp = self._scratch.stripe_pool(nb)
         scratch = self._scratch
 
+        max_dst_col = int(dc_arr.max())
         def _worker(fd: int) -> None:
             _qspill_write_cols_worker(
                 fd, base_off, arr_c, nc_tot, r0_i, runs, itemsize, sp,
                 scratch=scratch,
             )
-            if hi > lo:
+            if hi > lo and (max_dst_col + 1 >= nc_tot or (int(sc_arr.size) * itemsize) >= 262_144):
                 scratch._trailing_evict_after_write(fd, lo, hi - lo)
 
         self._scratch.submit_write_fn(lo, hi, nb, _worker, budget_cap=self.max_stage_bytes)
@@ -4240,12 +4202,6 @@ class QDiskSpill:
     def release(self) -> None:
         self.close(suppress_error=True, agree=False)
 
-    def __enter__(self) -> "QDiskSpill":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close(suppress_error=(exc_type is not None), agree=False)
-
 
 # ---------------------------------------------------------------------------
 # ZDiskSpill: rank-local contiguous async POSIX scratch store for ZStore(disk)
@@ -4411,7 +4367,7 @@ class _ZDiskSpillTilePrefetcher:
         self.close(suppress_error=(exc_type is not None))
 
 
-class ZDiskSpill:
+class ZDiskSpill(RankLocalScratchMixin):
     """Rank-local contiguous async POSIX scratch store for ``ZStore(placement='disk')``.
 
     Backed by :class:`RankLocalScratchFile` and process-wide shared bounded I/O pools
@@ -4427,6 +4383,8 @@ class ZDiskSpill:
       ``<= 256 MiB`` reads (parallelized across batches when ``n_batch > 1`` AND
       across 64 MiB byte-stripes on the shared stripe pool when ``n_batch == 1``).
     """
+
+    _scratch_stage_prefix: str = "z_disk_spill"
 
     def __init__(
         self,
@@ -4490,7 +4448,6 @@ class ZDiskSpill:
             stripe_workers=stripe_workers,
             unlink_on_open=unlink_on_open,
         )
-        self._scratch_dir = self._scratch._scratch_dir
         self.path = self._scratch.path
         self._agree_path = self._scratch.agree_key
         self.max_stage_bytes = self._scratch.max_stage_bytes
@@ -4515,37 +4472,6 @@ class ZDiskSpill:
         self._last_k_gt: int = 1
 
     @property
-    def scratch_dir(self) -> str:
-        return self._scratch_dir
-
-    @property
-    def closed(self) -> bool:
-        return self._scratch.closed
-
-    @property
-    def _fd(self) -> int | None:
-        return self._scratch.fd
-
-    @property
-    def _unlinked(self) -> bool:
-        return self._scratch.unlinked
-
-    @property
-    def _worker_err(self) -> BaseException | None:
-        return self._scratch.worker_err
-
-    @_worker_err.setter
-    def _worker_err(self, value: BaseException | None) -> None:
-        self._scratch.worker_err = value
-
-    def _record_err(self, exc: BaseException) -> None:
-        self._scratch.record_err(exc)
-
-    @property
-    def _err_surfaced(self) -> bool:
-        return bool(self._scratch._err_surfaced)
-
-    @property
     def nbytes_host(self) -> int:
         total = self._scratch.in_flight_write_bytes
         for _, buf_map, _ in self._tile_pf_pending.values():
@@ -4555,14 +4481,6 @@ class ZDiskSpill:
             for arr in entry[1].values():
                 total += int(getattr(arr, "nbytes", 0))
         return total
-
-    @property
-    def nbytes_disk(self) -> int:
-        return (
-            int(self._total_file_bytes)
-            if (self._scratch.fd is not None and not self._scratch.closed)
-            else 0
-        )
 
     @property
     def tiles_served_from_prefetch(self) -> int:
@@ -4589,20 +4507,9 @@ class ZDiskSpill:
     def _batch_dev_offset(self, beta: int, dev_idx: int) -> int:
         return int(beta) * self.batch_stride_bytes + int(dev_idx) * self.dev_batch_stride_bytes
 
-    def _ensure_open(self, *, record_err: bool = True) -> int | None:
-        return self._scratch.ensure_open(record_err=record_err)
-
     def _ensure_write_exec(self) -> SerialLane:
         """Return the per-file FIFO :class:`SerialLane` backed by the shared bounded I/O pool."""
         return self._scratch._write_lane
-
-    def check_errors(self, *, agree: bool = True, stage: str = "z_disk_spill") -> None:
-        """Raise any sticky background POSIX error (agreed across ranks when ``agree=True``)."""
-        self._scratch.check_errors(agree=agree, stage=stage)
-
-    def flush(self, *, agree: bool = False) -> None:
-        """Wait for all pending background POSIX writes, reads, trailing evictions, and hints."""
-        self._scratch.flush(agree=agree, stage="z_disk_spill.flush")
 
     def put_batch_strip_async(
         self,
@@ -4898,6 +4805,48 @@ class ZDiskSpill:
             raise
         return futs
 
+    def _drain_tile_futures(self, futs: list[Future], *, skip_cancelled: bool = False) -> None:
+        if not futs:
+            return
+        try:
+            for fut in futs:
+                if skip_cancelled and fut.cancelled():
+                    continue
+                try:
+                    fut.result()
+                except BaseException as exc:  # noqa: BLE001
+                    self._scratch.record_err(exc)
+        finally:
+            wait(futs)
+
+    def _submit_multiq_tile_tasks(
+        self,
+        fd: int,
+        t_i: int,
+        written_snap: tuple[bool, ...],
+        dev_bufs: tuple[tuple[int, np.ndarray], ...],
+        io_threads: int,
+    ) -> list[Future]:
+        pool = _get_shared_stripe_pool()
+        futs: list[Future] = []
+        try:
+            for b0, b1 in self._tile_chunks(max(1, int(io_threads))):
+                futs.append(
+                    pool.submit(
+                        _zspill_read_multiq_tile_chunk_worker,
+                        fd, self.batch_stride_bytes, self.dev_batch_stride_bytes,
+                        self.q_slab_bytes, self.atom_bytes, self.Q, self.n_Gt, t_i,
+                        b0, b1, written_snap, dev_bufs, self.dtype, self.c, self.g_tile,
+                    )
+                )
+        except BaseException:
+            for f in futs:
+                f.cancel()
+            if futs:
+                wait(futs)
+            raise
+        return futs
+
     def read_tile_host(
         self,
         t: int,
@@ -4927,6 +4876,7 @@ class ZDiskSpill:
         threads = max(1, int(io_threads))
         per_batch_bytes = self.atom_bytes if q_i is not None else (self.Q * self.atom_bytes)
         total_bytes = self.n_batch * per_batch_bytes * len(self.local_devices)
+        eff_threads = self._tile_pf_io_threads if self._tile_pf_open else threads
 
         if q_i is not None:
             win_map = {
@@ -4940,22 +4890,14 @@ class ZDiskSpill:
                 or (threads > 1 and self.n_batch == 1 and self.atom_bytes > _DEFAULT_STRIPE_BYTES)
             )
             if use_pool:
-                eff_threads = self._tile_pf_io_threads if self._tile_pf_open else threads
-                futs: list[Future] = []
                 try:
                     futs = self._submit_1q_window_tasks(
                         fd, q_i, t_i, 1, written_snap, dev_bufs, eff_threads,
                     )
-                    for fut in futs:
-                        try:
-                            fut.result()
-                        except BaseException as exc:  # noqa: BLE001
-                            self._scratch.record_err(exc)
                 except BaseException as exc:  # noqa: BLE001
                     self._scratch.record_err(exc)
-                finally:
-                    if futs:
-                        wait(futs)
+                else:
+                    self._drain_tile_futures(futs)
             else:
                 try:
                     _zspill_read_1q_window_chunk_worker(
@@ -4982,30 +4924,14 @@ class ZDiskSpill:
             or (threads > 1 and self.n_batch > 1 and total_bytes >= (1 << 20))
         )
         if use_pool:
-            eff_threads = self._tile_pf_io_threads if self._tile_pf_open else threads
-            chunks = self._tile_chunks(eff_threads)
-            pool = _get_shared_stripe_pool()
-            futs = []
             try:
-                for b0, b1 in chunks:
-                    futs.append(
-                        pool.submit(
-                            _zspill_read_multiq_tile_chunk_worker,
-                            fd, self.batch_stride_bytes, self.dev_batch_stride_bytes,
-                            self.q_slab_bytes, self.atom_bytes, self.Q, self.n_Gt, t_i,
-                            b0, b1, written_snap, dev_bufs, self.dtype, self.c, self.g_tile,
-                        )
-                    )
-                for fut in futs:
-                    try:
-                        fut.result()
-                    except BaseException as exc:  # noqa: BLE001
-                        self._scratch.record_err(exc)
+                futs = self._submit_multiq_tile_tasks(
+                    fd, t_i, written_snap, dev_bufs, eff_threads,
+                )
             except BaseException as exc:  # noqa: BLE001
                 self._scratch.record_err(exc)
-            finally:
-                if futs:
-                    wait(futs)
+            else:
+                self._drain_tile_futures(futs)
         else:
             try:
                 _zspill_read_multiq_tile_chunk_worker(
@@ -5113,26 +5039,9 @@ class ZDiskSpill:
             for dev in self.local_devices
         }
         dev_bufs = tuple((idx, buf_map[dev]) for idx, dev in enumerate(self.local_devices))
-        written_snap = tuple(self._batch_written)
-        chunks = self._tile_chunks(self._tile_pf_io_threads)
-        pool = _get_shared_stripe_pool()
-        futs = []
-        try:
-            for b0, b1 in chunks:
-                futs.append(
-                    pool.submit(
-                        _zspill_read_multiq_tile_chunk_worker,
-                        fd, self.batch_stride_bytes, self.dev_batch_stride_bytes,
-                        self.q_slab_bytes, self.atom_bytes, self.Q, self.n_Gt, t_i,
-                        b0, b1, written_snap, dev_bufs, self.dtype, self.c, self.g_tile,
-                    )
-                )
-        except BaseException:
-            for f in futs:
-                f.cancel()
-            if futs:
-                wait(futs)
-            raise
+        futs = self._submit_multiq_tile_tasks(
+            fd, t_i, tuple(self._batch_written), dev_bufs, self._tile_pf_io_threads,
+        )
         self._tile_pf_pending[seq] = (futs, buf_map, t_i)
         return ("prefetched", seq, t_i, q_i)
 
@@ -5145,15 +5054,7 @@ class ZDiskSpill:
             if entry is not None:
                 futs, win_buf_map, remaining, drained = entry
                 if not drained:
-                    try:
-                        for fut in futs:
-                            try:
-                                fut.result()
-                            except BaseException as exc:  # noqa: BLE001
-                                self._scratch.record_err(exc)
-                    finally:
-                        if futs:
-                            wait(futs)
+                    self._drain_tile_futures(futs)
                     entry[0] = []
                     entry[3] = True
                     self._coalesced_windows_read += 1
@@ -5170,15 +5071,7 @@ class ZDiskSpill:
             entry_p = self._tile_pf_pending.pop(key_or_seq, None)
             if entry_p is not None:
                 futs, buf_map, tile_idx = entry_p
-                try:
-                    for fut in futs:
-                        try:
-                            fut.result()
-                        except BaseException as exc:  # noqa: BLE001
-                            self._scratch.record_err(exc)
-                finally:
-                    if futs:
-                        wait(futs)
+                self._drain_tile_futures(futs)
                 self._evict_multiq_tile_dontneed(tile_idx)
                 self.check_errors(agree=agree, stage="z_disk_spill.read_tile")
                 self._tiles_served_from_prefetch += 1
@@ -5203,16 +5096,7 @@ class ZDiskSpill:
             for f in entry[0]:
                 f.cancel()
             all_futs.extend(entry[0])
-        if all_futs:
-            try:
-                for fut in all_futs:
-                    if not fut.cancelled():
-                        try:
-                            fut.result()
-                        except BaseException as exc:  # noqa: BLE001
-                            self._scratch.record_err(exc)
-            finally:
-                wait(all_futs)
+        self._drain_tile_futures(all_futs, skip_cancelled=True)
         if not suppress_error:
             self.check_errors(agree=False, stage="z_disk_spill.close_tile_pf")
 
@@ -5226,12 +5110,6 @@ class ZDiskSpill:
             agree=agree,
             stage="z_disk_spill.close",
         )
-
-    def __enter__(self) -> "ZDiskSpill":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close(suppress_error=(exc_type is not None), agree=False)
 
 
 __all__ = [

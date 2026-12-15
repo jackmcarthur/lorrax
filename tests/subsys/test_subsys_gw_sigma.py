@@ -221,7 +221,6 @@ def test_tangential_panel_realizer_lg_project_and_raw_partner_fusion(mesh2x2):
 
 def test_window_runner_deferred_finish_synthesize_parents_and_sigma_helpers(mesh2x2, monkeypatch):
     from common.contract_bands import contract_bands_block_reshard, reduce_scatter_to_band_block
-    from common.staged_reshard import shard_local_slice_pad, shard_local_update
     from common.units import RYD_TO_EV
     from common.wfn_layout import band_sphere_spec
     from common.wfn_transforms import gflat_to_rmu
@@ -354,8 +353,6 @@ def test_window_runner_deferred_finish_synthesize_parents_and_sigma_helpers(mesh
     if len(d1_.addressable_shards) == 1:
         assert _local_address(d1_) != _local_address(d2_)
     assert int(wf.gather(_piece_counter(mesh2x2))) == 0 and np.all(wf.gather(_commit_zeros(NamedSharding(mesh2x2, P(("x", "y"),)), 4)) == 0)
-    assert shard_local_slice_pad(mesh2x2, spec=P(None, "x", "y"), axis=1, mesh_axis="x", local_size=4) is shard_local_slice_pad(mesh2x2, spec=P(None, "x", "y"), axis=1, mesh_axis="x", local_size=4)
-    assert shard_local_update(mesh2x2, spec=P(None, "x", "y")) is shard_local_update(mesh2x2, spec=P(None, "x", "y"))
     occ3 = np.zeros((2, 8, 8)); occ3[:, np.arange(8), np.arange(8)] = np.linspace(1., 0.25, 8); Gij = wf.put_rep(occ3, mesh2x2)
     assert _mask_occ_rows_program(Gij.sharding) is _mask_occ_rows_program(Gij.sharding)
     assert np.all(wf.gather(transverse_exchange_occupations(Gij, SimpleNamespace(transverse_exchange_skip_bands=2), SimpleNamespace(b0=0, nb_sigma=8)))[:, :2] == 0)

@@ -550,7 +550,7 @@ def test_static_screening_donated_add_and_alias_guard(mesh2x2):
 
 
 def test_minimax_screening_traced_tail_divisor_and_q_star_single_compile(mesh2x2, monkeypatch):
-    """_coarsen_gn_ppm_tail_mask & _coarsen_gn_ppm_extreme_tails compile ONCE across varying tail_divisor & q_star."""
+    """_coarsen_gn_ppm_extreme_tails compiles ONCE across varying tail_divisor & q_star."""
     from gw import minimax_screening as ms
 
     rng = np.random.default_rng(3107)
@@ -581,13 +581,6 @@ def test_minimax_screening_traced_tail_divisor_and_q_star_single_compile(mesh2x2
         (50, (1, 4, 2, 4)),
     ]
     # Precompute eager references BEFORE counting JIT compiles
-    refs_mask = [
-        ms._coarsen_gn_ppm_tail_mask_impl(
-            om_d, val_d, q_neg_d, fb_d, tail_divisor=td, xy_mesh=mesh2x2, q_star=qs,
-            compute_omega_out=False,
-        )
-        for td, qs in configs
-    ]
     refs_ext = [
         ms._coarsen_gn_ppm_tail_mask_impl(
             om_d, val_d, q_neg_d, fb_d, tail_divisor=td, xy_mesh=mesh2x2, q_star=qs,
@@ -597,18 +590,7 @@ def test_minimax_screening_traced_tail_divisor_and_q_star_single_compile(mesh2x2
     ]
 
     # Clear internal JIT cache to measure fresh compiles cleanly
-    ms._coarsen_gn_ppm_tail_mask_jit.clear_cache()
     ms._coarsen_gn_ppm_extreme_tails_jit.clear_cache()
-
-    c_mask = _count_jit_lowers(monkeypatch)
-    for (td, qs), ref in zip(configs, refs_mask):
-        got = ms._coarsen_gn_ppm_tail_mask(
-            om_d, val_d, q_neg_d, fb_d, tail_divisor=td, xy_mesh=mesh2x2, q_star=qs,
-        )
-        np.testing.assert_array_equal(np.asarray(jax.device_get(got[0])), np.asarray(jax.device_get(ref[0])))
-        assert int(jax.device_get(got[2])) == int(jax.device_get(ref[3]))
-        assert int(jax.device_get(got[3])) == int(jax.device_get(ref[4]))
-    assert len(c_mask) == 1, f"Expected 1 compile across varying tail_divisor & q_star, got {len(c_mask)}"
 
     c_ext = _count_jit_lowers(monkeypatch)
     for (td, qs), ref_e in zip(configs, refs_ext):

@@ -63,6 +63,13 @@ from common.staged_reshard import (
     concatenate_sharded_axis,
 )
 
+from ._chunk_eval import (
+    admit_bse_chunk_program,
+    admit_chunk_route_with_face_resize,
+    prepare_q_carrier,
+    run_chunked_eval,
+    size_face_batch,
+)
 from .fh_interp import (
     NODE_ROUTES,
     TOP_BLOCK_PAD,
@@ -669,8 +676,7 @@ def compute_wfns_fi(
         _bs_origin = f"wfn_fi_q_chunk={_bs_req}"
 
     # Face route: NEVER pad batch_size to P, respect explicit batch_size when
-    # given, and cap by 0.35 * room across both output carriers (lam, psi, c)
-    # and any streamed face inputs so huge fine grids cannot OOM on face outputs.
+    # given, and cap by 0.35 * room across both output carriers and streamed inputs.
     _py_face = max(1, int(mesh_xy.shape["y"]))
     _face_out_q_bytes = (
         8 * int(nb_fi)
@@ -682,21 +688,13 @@ def compute_wfns_fi(
         // max(_ndev, 1)
         if stream_eval else 0
     )
-    _face_q_bytes = max(1, _face_out_q_bytes + _face_in_q_bytes)
     _face_base = max(1, min(nq, _bs_req)) if (_bs_req is not None and nq > 0) else nq
-    if _qbat_room_f > 0.0 and _face_base > 0:
-        bs_face = max(1, min(_face_base, int(0.35 * _qbat_room_f // _face_q_bytes)))
-    else:
-        bs_face = _face_base
-    if _bs_req is not None:
-        _bs_face_origin = (
-            f"face, {_bs_origin}, room-capped"
-            if bs_face < _face_base else f"face, {_bs_origin}"
-        )
-    elif bs_face < nq:
-        _bs_face_origin = f"face room-capped, nq={nq}"
-    else:
-        _bs_face_origin = f"face unpadded, nq={nq}"
+    bs_face = size_face_batch(nq, _face_out_q_bytes + _face_in_q_bytes, _qbat_room_f, max_batch=_bs_req)
+    _bs_face_origin = (
+        (f"face, {_bs_origin}, room-capped" if bs_face < _face_base else f"face, {_bs_origin}")
+        if _bs_req is not None
+        else (f"face room-capped, nq={nq}" if bs_face < nq else f"face unpadded, nq={nq}")
+    )
 
     use_grid_fft = (q_list is None) and (not stream_eval)
     grid_plan = None
@@ -785,32 +783,14 @@ def compute_wfns_fi(
                     f"{_qbat_room_f / 1e9:.2f} GB room)")
 
     def _prep_q_carrier(bs_cur: int):
-        n_pad_c = padded_axis(nq, int(bs_cur), name="BSE setup q batch").pad
-        if q_list is None:
-            q_pad_c = (q_all_np[np.arange(nq + int(n_pad_c)) % nq]
-                       if n_pad_c else q_all_np)
-        else:
-            q_pad_c = (np.pad(q_all_np, ((0, int(n_pad_c)), (0, 0)))
-                       if n_pad_c else q_all_np)
-        return int(bs_cur), device_put_process_local(q_pad_c, rep)
+        return prepare_q_carrier(
+            q_all_np, nq, bs_cur, rep,
+            wrap_cyclic=(q_list is None), name="BSE setup q batch",
+        )[1]
 
-    bs, q_pad = _prep_q_carrier(bs_face if _force_face else bs_qbat)
-    _batch_note = (
-        f"q-chunk={bs} [{_bs_face_origin}]"
-        if _force_face else
-        f"q-chunk={bs} [{_bs_origin}]"
-    )
-    log(f"  bse_setup: {_q_desc}, bands [{b_min}, {b_max}) of {nb_co} fitted, "
-        f"rank {rank}, {_batch_note}")
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
 
     def _project(lam, U, L, b_min, b_max):
-        """Band-window slice + ψ_n,q(r_μ) = [L_q c_n,q]_μ / (−lam_n).
-
-        ``L`` is the back-map ``L_q`` (t_carrier, rank): exact on-grid, and
-        the division only touches returned window bands, which the
-        f-shoulder gate keeps away from ``f = 0``.
-        """
         return _project_fine_wfns(lam, U, L, b_min, b_max, nspinor, n_mu, mu_out)
 
     f_params_dev = device_put_process_local(
@@ -863,228 +843,42 @@ def compute_wfns_fi(
             out_specs=out_specs, check_vma=False)
 
     _mesh_id = _mesh_key(mesh_xy)
+    _mode = "stream" if stream_eval else ("grid_fft" if use_grid_fft else "fourier")
+    _ibz_key = ibz_unfold_cache_key(ibz_for_start)
 
     def _admit_bse_chunk(bs_cur: int, q_pad_cur, *, force_face_only: bool,
                          compile_only_face: bool = False):
-        if force_face_only or compile_only_face:
-            out_shardings_q, q_batch_x0 = None, None
-        else:
-            out_shardings_q, q_batch_x0 = _q_shardings_for(bs_cur)
-        if stream_eval:
-            q_mat_sh = NamedSharding(mesh_xy, P(('x', 'y'), None, None))
-            face_sh = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+        return admit_bse_chunk_program(
+            mode=_mode, mesh_xy=mesh_xy, mesh_id=_mesh_id, kgrid_co=kgrid_co,
+            bs_cur=bs_cur, rank=rank, t_carrier_n=t_carrier_n, nb_co=nb_co,
+            b_min=b_min, b_max=b_max, nspinor=nspinor, n_mu=n_mu, mu_out=mu_out,
+            return_coeffs=return_coeffs, ibz_for_start=ibz_for_start, ibz_key=_ibz_key,
+            q_pad_cur=q_pad_cur, ctilde=ctilde, columns=columns, f_params_dev=f_params_dev,
+            rep=rep, out_shardings_face=out_shardings_face,
+            q_shardings_fn=_q_shardings_for, build_q_local_solver_fn=_build_q_local_solver,
+            project_fn=_project, kernel_cache=_BSE_CHUNK_KERNELS,
+            admit_fn=admit_node_route, compile_and_price_fn=compile_and_price,
+            node_routes=NODE_ROUTES, force_face_only=force_face_only,
+            compile_only_face=compile_only_face, analytic_qbat_bytes=analytic_qbat_bytes,
+            ws_table=ws_table, grid_plan=grid_plan,
+            box_fH=(box_fH if use_grid_fft else None),
+            box_L=(box_L if use_grid_fft else None),
+            fH_R=(None if use_grid_fft else fH_R),
+            L_R=(None if use_grid_fft else L_R),
+            ws_code=ws_code, ws_target=ws_target,
+        )
 
-            def _program(route):
-                """One Class-II 1-R streamed chunk solver on ``route``."""
-                if route == "q-batched":
-                    _sharded_solve = _build_q_local_solver()
-
-                    @partial(jax.jit, out_shardings=out_shardings_q)
-                    def _chunk_stream_q(fH_q_raw, L_q, q_batch, ctilde_in,
-                                        columns_in, f_params_in):
-                        x0 = jax.lax.with_sharding_constraint(
-                            coarse_start_block(ctilde_in, kgrid_co, q_batch, columns_in,
-                                               ibz_unfold=ibz_for_start),
-                            q_batch_x0)
-                        out = _sharded_solve(
-                            jax.lax.with_sharding_constraint(fH_q_raw, q_mat_sh),
-                            jax.lax.with_sharding_constraint(L_q, q_mat_sh),
-                            x0, f_params_in)
-                        if return_coeffs:
-                            return out
-                        return out[0], out[1], None, out[2], out[3], out[4], out[5]
-                    return _chunk_stream_q
-
-                @partial(jax.jit, out_shardings=out_shardings_face)
-                def _chunk_stream_face(fH_q_face, L_q_face, q_batch, ctilde_in,
-                                       columns_in, _f_params_in):
-                    def one(fH_one, L_one, q_one):
-                        x0 = coarse_start_block(ctilde_in, kgrid_co, q_one, columns_in,
-                                                ibz_unfold=ibz_for_start)
-                        lam, U, steps, res = top_block_eigh(
-                            fH_one, x0, (b_min, b_max), mesh_xy=mesh_xy)
-                        lam, psi, c = _project(lam, U, L_one, b_min, b_max)
-                        return lam, psi, c if return_coeffs else None, steps, res
-
-                    return node_route_map(
-                        "face", one,
-                        jax.lax.with_sharding_constraint(fH_q_face, face_sh),
-                        jax.lax.with_sharding_constraint(L_q_face, face_sh),
-                        q_batch)
-                return _chunk_stream_face
-
-            _ckey = ("bse_setup_stream_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
-                     int(bs_cur), int(rank), int(t_carrier_n), int(nb_co),
-                     int(b_min), int(b_max), int(nspinor), int(n_mu), int(mu_out),
-                     bool(return_coeffs), ibz_unfold_cache_key(ibz_for_start))
-
-            def _cached_program(route):
-                k = (_ckey, route)
-                fn = _BSE_CHUNK_KERNELS.get(k)
-                if fn is None:
-                    fn = _BSE_CHUNK_KERNELS[k] = _program(route)
-                return fn
-
-            _probe_sh = face_sh if (force_face_only or compile_only_face) else q_mat_sh
-            _probe_fh = jax.ShapeDtypeStruct((bs_cur, rank, rank), ctilde.dtype, sharding=_probe_sh)
-            _probe_L = jax.ShapeDtypeStruct((bs_cur, t_carrier_n, rank), ctilde.dtype, sharding=_probe_sh)
-            _ops = (_probe_fh, _probe_L, q_pad_cur[:bs_cur], ctilde, columns, f_params_dev)
-            if compile_only_face:
-                ex, _ = compile_and_price((_ckey, "face"), lambda: _cached_program("face"), _ops)
-                return "face", ex
-            return admit_node_route(
-                f"htransform fine-q fH(q) 1-R streamed top block ({rank}^2, q-chunk {bs_cur})",
-                _cached_program,
-                _ops,
-                rank=rank, mesh_xy=mesh_xy,
-                routes=("face",) if force_face_only else NODE_ROUTES,
-                cache_key=_ckey,
-                analytic_bytes=None if force_face_only else analytic_qbat_bytes)
-        if use_grid_fft:
-            def _program(route):
-                """One uniform-grid chunk via WS-box-pruned 3D/2D FFT + q-local top-block solve."""
-                if route == "q-batched":
-                    _sharded_solve = _build_q_local_solver()
-
-                    @partial(jax.jit, out_shardings=out_shardings_q)
-                    def _chunk_q(q_batch, q_start, box_fH_in, box_L_in, ctilde_in,
-                                 columns_in, f_params_in):
-                        x0 = jax.lax.with_sharding_constraint(
-                            coarse_start_block(ctilde_in, kgrid_co, q_batch, columns_in,
-                                               ibz_unfold=ibz_for_start),
-                            q_batch_x0)
-                        fH_q_raw = node_fourier_grid(
-                            box_fH_in, grid_plan, ws_table, mesh_xy, route="q-batched",
-                            hermitian=False, q_start=q_start, q_count=bs_cur, aligned_start=True)
-                        L_q = node_fourier_grid(
-                            box_L_in, grid_plan, ws_table, mesh_xy, route="q-batched",
-                            hermitian=False, q_start=q_start, q_count=bs_cur, aligned_start=True)
-                        out = _sharded_solve(fH_q_raw, L_q, x0, f_params_in)
-                        if return_coeffs:
-                            return out
-                        return out[0], out[1], None, out[2], out[3], out[4], out[5]
-                    return _chunk_q
-
-                @partial(jax.jit, out_shardings=out_shardings_face)
-                def _chunk_face(q_batch, q_start, box_fH_in, box_L_in, ctilde_in,
-                                columns_in, _f_params_in):
-                    def one(q, q_idx):
-                        x0 = coarse_start_block(ctilde_in, kgrid_co, q, columns_in,
-                                                ibz_unfold=ibz_for_start)
-                        fH_q = node_fourier_grid(
-                            box_fH_in, grid_plan, ws_table, mesh_xy, route="face",
-                            hermitian=True, q_start=q_idx[0], q_count=1)
-                        lam, U, steps, res = top_block_eigh(
-                            fH_q, x0, (b_min, b_max), mesh_xy=mesh_xy)
-                        L_q = node_fourier_grid(
-                            box_L_in, grid_plan, ws_table, mesh_xy, route="face",
-                            hermitian=False, q_start=q_idx[0], q_count=1)
-                        lam, psi, c = _project(lam, U, L_q, b_min, b_max)
-                        return lam, psi, c if return_coeffs else None, steps, res
-
-                    q_indices = q_start + jnp.arange(bs_cur, dtype=jnp.int32)
-                    return node_route_map("face", one, q_batch, q_indices)
-                return _chunk_face
-
-            _q0_probe = device_put_process_local(np.int32(0), rep)
-            _ckey = ("bse_setup_grid_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
-                     grid_plan["cache_key"], int(bs_cur), int(rank), int(nb_co),
-                     int(b_min), int(b_max), int(nspinor), int(n_mu), int(mu_out),
-                     bool(return_coeffs), ibz_unfold_cache_key(ibz_for_start))
-
-            def _cached_program(route):
-                k = (_ckey, route)
-                fn = _BSE_CHUNK_KERNELS.get(k)
-                if fn is None:
-                    fn = _BSE_CHUNK_KERNELS[k] = _program(route)
-                return fn
-
-            _ops = (q_pad_cur[:bs_cur], _q0_probe, box_fH, box_L, ctilde, columns, f_params_dev)
-            if compile_only_face:
-                ex, _ = compile_and_price((_ckey, "face"), lambda: _cached_program("face"), _ops)
-                return "face", ex
-            return admit_node_route(
-                f"htransform fine-q fH(q) WS-FFT top block ({rank}^2, q-chunk {bs_cur})",
-                _cached_program,
-                _ops,
-                rank=rank, mesh_xy=mesh_xy,
-                routes=("face",) if force_face_only else NODE_ROUTES,
-                cache_key=_ckey,
-                analytic_bytes=None if force_face_only else analytic_qbat_bytes)
-
-        def _program(route):
-            """One chunk on ``route``: Fourier sum → q-local top-block solve + projection."""
-            if route == "q-batched":
-                _sharded_solve = _build_q_local_solver()
-
-                @partial(jax.jit, out_shardings=out_shardings_q)
-                def _chunk_q(q_batch, fH_R, L_R, code, target_code, ctilde,
-                             columns, f_params_in):
-                    x0 = jax.lax.with_sharding_constraint(
-                        coarse_start_block(ctilde, kgrid_co, q_batch, columns,
-                                           ibz_unfold=ibz_for_start),
-                        q_batch_x0)
-                    fH_q_raw = node_fourier(
-                        q_batch, fH_R, code, ws_table, mesh_xy,
-                        route="q-batched", hermitian=False)
-                    L_q = node_fourier(
-                        q_batch, L_R, target_code, ws_table, mesh_xy,
-                        route="q-batched", hermitian=False)
-                    out = _sharded_solve(fH_q_raw, L_q, x0, f_params_in)
-                    if return_coeffs:
-                        return out
-                    return out[0], out[1], None, out[2], out[3], out[4], out[5]
-                return _chunk_q
-
-            @partial(jax.jit, out_shardings=out_shardings_face)
-            def _chunk_face(q_batch, fH_R, L_R, code, target_code, ctilde,
-                            columns, _f_params_in):
-                def one(q):
-                    x0 = coarse_start_block(ctilde, kgrid_co, q, columns,
-                                            ibz_unfold=ibz_for_start)
-                    lam, U, steps, res = top_block_eigh(
-                        node_fourier(q, fH_R, code, ws_table, mesh_xy, route="face"),
-                        x0, (b_min, b_max), mesh_xy=mesh_xy)
-                    L = node_fourier(q, L_R, target_code, ws_table, mesh_xy,
-                                     route="face", hermitian=False)
-                    lam, psi, c = _project(lam, U, L, b_min, b_max)
-                    return lam, psi, c if return_coeffs else None, steps, res
-                return node_route_map("face", one, q_batch)
-            return _chunk_face
-
-        _ckey = ("bse_setup_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
-                 int(bs_cur), int(rank), int(nb_co), int(b_min), int(b_max),
-                 int(nspinor), int(n_mu), int(mu_out), bool(return_coeffs),
-                 ws_table["_cache_key"], ibz_unfold_cache_key(ibz_for_start))
-
-        def _cached_program(route):
-            k = (_ckey, route)
-            fn = _BSE_CHUNK_KERNELS.get(k)
-            if fn is None:
-                fn = _BSE_CHUNK_KERNELS[k] = _program(route)
-            return fn
-
-        _ops = (q_pad_cur[:bs_cur], fH_R, L_R, ws_code, ws_target, ctilde,
-                columns, f_params_dev)
-        if compile_only_face:
-            ex, _ = compile_and_price((_ckey, "face"), lambda: _cached_program("face"), _ops)
-            return "face", ex
-        return admit_node_route(
-            f"htransform fine-q fH(q) top block ({rank}^2, q-chunk {bs_cur})",
-            _cached_program, _ops, rank=rank, mesh_xy=mesh_xy,
-            routes=("face",) if force_face_only else NODE_ROUTES,
-            cache_key=_ckey,
-            analytic_bytes=None if force_face_only else analytic_qbat_bytes)
-
-    route, _chunk = _admit_bse_chunk(bs, q_pad, force_face_only=_force_face)
-    if (not _force_face) and route == "face" and bs != bs_face:
-        old_bs = bs
-        bs, q_pad = _prep_q_carrier(bs_face)
-        # Growing the face chunk (bs_face > old_bs) increases output-carrier HBM,
-        # so admit the resized program through admit_node_route(..., routes=("face",)).
-        route, _chunk = _admit_bse_chunk(
-            bs, q_pad, force_face_only=True, compile_only_face=(bs <= old_bs))
-        log(f"  bse_setup: resized face q-chunk {old_bs} -> {bs} [{_bs_face_origin}]")
+    route, _chunk, bs, q_pad = admit_chunk_route_with_face_resize(
+        bs_qbat=bs_qbat, bs_face=bs_face, force_face=_force_face,
+        prep_q_fn=_prep_q_carrier, admit_fn=_admit_bse_chunk,
+        log_fn=log, resize_note=f"bse_setup [{_bs_face_origin}]",
+    )
+    _batch_note = (
+        f"q-chunk={bs} [{_bs_face_origin}]"
+        if route == "face" else f"q-chunk={bs} [{_bs_origin}]"
+    )
+    log(f"  bse_setup: {_q_desc}, bands [{b_min}, {b_max}) of {nb_co} fitted, "
+        f"rank {rank}, {_batch_note}")
     fused_newton = (route == "q-batched")
     if route == "face":
         _layout_text = "face (dist-eigh)"
@@ -1103,24 +897,15 @@ def compute_wfns_fi(
                    f", one q at a time, ({rank}, {rank}) tiled over {px}x{py}")
         + ("  [linalg = distributed]" if use_low_mem_eigh else ""))
 
-    lam_chunks, e_chunks, psi_chunks, c_chunks = [], [], [], []
-    block_stats, inv_res_list = [], []
-    from common.progress import LoopProgress
-    _n_chunks = max(1, (q_pad.shape[0] + bs - 1) // bs)
-    _fi_prog = LoopProgress(
-        _n_chunks, title="fine-grid f(H) interpolation",
-        item_name="k-chunk", max_updates=min(_n_chunks, 10),
-        quiet_single=True).start()
-    t_loop, logged = time.time(), 0
-    for i in range(0, q_pad.shape[0], bs):
+    lam_chunks, e_chunks, psi_chunks, c_chunks, inv_res_list = [], [], [], [], []
+
+    def _bse_step(i: int):
+        q_sl = q_pad[i:i + bs]
         if stream_eval:
-            q_sl = q_pad[i:i + bs]
             fH_q_s = node_fourier_1r_stream(
-                q_sl, fH_R, ws_code, ws_table, mesh_xy,
-                route=route, hermitian=(route == "face"))
+                q_sl, fH_R, ws_code, ws_table, mesh_xy, route=route, hermitian=(route == "face"))
             L_q_s = node_fourier_1r_stream(
-                q_sl, L_R, ws_target, ws_table, mesh_xy,
-                route=route, hermitian=False)
+                q_sl, L_R, ws_target, ws_table, mesh_xy, route=route, hermitian=False)
             out_s = _chunk(fH_q_s, L_q_s, q_sl, ctilde, columns, f_params_dev)
             jax.block_until_ready(out_s[1])
             for tmp_m in (fH_q_s, L_q_s):
@@ -1128,42 +913,35 @@ def compute_wfns_fi(
                     tmp_m.delete()
         elif use_grid_fft:
             q0_dev = device_put_process_local(np.int32(i), rep)
-            out_s = _chunk(
-                q_pad[i:i + bs], q0_dev, box_fH, box_L, ctilde, columns,
-                f_params_dev)
+            out_s = _chunk(q_sl, q0_dev, box_fH, box_L, ctilde, columns, f_params_dev)
         else:
-            out_s = _chunk(
-                q_pad[i:i + bs], fH_R, L_R, ws_code, ws_target, ctilde,
-                columns, f_params_dev)
+            out_s = _chunk(q_sl, fH_R, L_R, ws_code, ws_target, ctilde, columns, f_params_dev)
         if fused_newton:
             lam_s, psi_s, c_s, e_s, steps, res, inv_r = out_s
             e_chunks.append(e_s)
             inv_res_list.append(inv_r)
         else:
             lam_s, psi_s, c_s, steps, res = out_s
-        block_stats.append((steps, res))
         lam_chunks.append(lam_s)
         psi_chunks.append(psi_s)
         if return_coeffs:
             c_chunks.append(c_s)
-        # One sync per chunk: each chunk's executable materialises a
-        # (bs, rank, rank) fH_q (q-batched) inside it, and N chunks in flight
-        # would hold N such transients (two OOMs in this module's history).
-        if not stream_eval:
-            jax.block_until_ready(psi_s)
-        _fi_prog.step()
-        done = min(i + bs, nq)
-        if done - logged >= max(32, bs) or done >= nq:
-            logged = done
-            dt = time.time() - t_loop
-            log(f"    fH_q top-block {done}/{nq} q  {dt:.0f}s  "
-                f"{1e3 * dt / max(done, 1):.0f} ms/q")
-    _fi_prog.finish()
-    _stats_host = jax.device_get(block_stats)
-    log_top_block(log, f"fine-grid fH_q, returned bands [{b_min}, {b_max})",
-                  nb_co,
-                  [s for s, _ in _stats_host],
-                  [r for _, r in _stats_host])
+        return (None if stream_eval else psi_s), steps, res
+
+    run_chunked_eval(
+        int(q_pad.shape[0]), bs, _bse_step,
+        nq=nq,
+        progress_title="fine-grid f(H) interpolation",
+        progress_item="k-chunk",
+        progress_max_updates=10,
+        progress_quiet_single=True,
+        sync_mode="immediate",
+        log_fn=log,
+        log_prefix="fH_q top-block",
+        top_block_label=f"fine-grid fH_q, returned bands [{b_min}, {b_max})",
+        top_block_nfit=nb_co,
+        log_top_block_fn=log_top_block,
+    )
     if use_grid_fft:
         for _arr in (box_fH, box_L):
             if isinstance(_arr, jax.Array) and not _arr.is_deleted():
@@ -1187,8 +965,11 @@ def compute_wfns_fi(
     elif route == "face":
         lam_fi = jnp.concatenate(lam_chunks, axis=0)
         energies_fi = jnp.concatenate(e_chunks, axis=0) if fused_newton else None
-        psi_fi = jnp.concatenate(psi_chunks, axis=0)
-        coeffs_fi = jnp.concatenate(c_chunks, axis=0) if return_coeffs else None
+        psi_fi = concatenate_sharded_axis(
+            psi_chunks, 0, mesh_xy, P(None, None, None, 'y'))
+        coeffs_fi = (concatenate_sharded_axis(
+            c_chunks, 0, mesh_xy, P(None, ('y', 'x'), None))
+            if return_coeffs else None)
         jax.block_until_ready((lam_fi, psi_fi, coeffs_fi))
     else:
         lam_fi = jnp.concatenate(lam_chunks, axis=0)
@@ -1199,7 +980,10 @@ def compute_wfns_fi(
             c_chunks, 0, mesh_xy, P(('x', 'y'), None, None))
             if return_coeffs else None)
         jax.block_until_ready((lam_fi, psi_fi, coeffs_fi))
-    del lam_chunks, e_chunks, psi_chunks, c_chunks, lam_s, psi_s, c_s
+    lam_chunks.clear()
+    e_chunks.clear()
+    psi_chunks.clear()
+    c_chunks.clear()
 
     # ── Newton-invert lam_fi → DFT-equivalent energies ───────────────────
     if fused_newton:

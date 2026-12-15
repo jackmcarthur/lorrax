@@ -7,7 +7,7 @@ a JAX GW and BSE code with ISDF compression. The GW driver is **GWJAX** (`gw.gw_
 > **STOP — Read Before Writing Code.** Every agent and contributor MUST read
 > these three documents on startup before editing line 1 of Python or C++:
 > 1. **This file (`AGENTS.md`)** — the 10 Mandatory Pre-Code Invariants below and core conventions.
-> 2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — failure rubrics (`#1`–`#11`) and the 10 Wave 26–30 systemic bug classes ([`§12`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)) with bad-vs-good code.
+> 2. **[`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md)** — failure rubrics (`#1`–`#11`) and the 10 Wave 26–32 systemic bug classes ([`§12`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)) with bad-vs-good code.
 > 3. **[`docs/architecture/gw_pipeline_gantt.md`](docs/architecture/gw_pipeline_gantt.md)** — single source of truth for the 3 Residency Tiers (GPU HBM / Host RAM / Disk), Stage 0–4 multi-lane pipeline Gantt, and trace-backed optimality verdicts.
 
 ## Mandatory Pre-Code Invariants (The 10 Systemic Bug Classes)
@@ -16,8 +16,8 @@ Before editing code in **GWJAX, ISDF, Screening, Sigma, Downfold, BSE, Centroid
 Refinement, TDGW, or `SlabIO`**, verify your change against all **10 systemic
 bug classes** (full bad-vs-good recipes and measured `80 Ry`/`60k`/`200k`/TDGW/BSE
 receipts in [`docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)).
-All 30 static AST gates in `tools/lint/test_*.py` are auto-discovered and
-enforced on login nodes by `bash tools/release_check.sh`.
+All auto-discovered static AST gates in `tools/lint/test_*.py` (currently 31
+suites) are enforced on login nodes by `bash tools/release_check.sh`.
 
 > **Tier-1 GPU-Resident & Tier-2 Host-Resident Preservation Mandate:**
 > Large-scale disk/async staging (`QDiskSpill`, `DiskPoleSource`, `DiskVStaticSource`,
@@ -56,9 +56,11 @@ enforced on login nodes by `bash tools/release_check.sh`.
    calling collective `host_bytes_per_process()`; never call
    `lxkit.memory.room()` / `shared_device_room()` directly inside `@lru_cache`;
    never double-subtract already-committed (`MAP_POPULATE` / `HOST_BASE`) host
-   buffers from live `MemAvailable`. *Guards:*
+   buffers from live `MemAvailable`; never call blocking room/collective/FS
+   probes inside traced `jit`/`shard_map`/`lax` bodies. *Guards:*
    `tools/lint/test_collective_determinism_lint.py`,
-   `tools/lint/test_ram_fs_agreement_lint.py`.
+   `tools/lint/test_ram_fs_agreement_lint.py`,
+   `tools/lint/test_wave32_canonical_guards_lint.py` (10A, 10C.2).
 5. **Safe GPU memory ownership, headroom parity & zero silent HDF5 drops**
    ([`#12.5`](docs/dev/QUALITY_PATTERNS.md#bug-class-5)) — guard potentially
    aliasing deletes with `if out is not inp: inp.delete()`, pass `consume=True`
@@ -77,10 +79,13 @@ enforced on login nodes by `bash tools/release_check.sh`.
    `max(1, tiny_cap // big_dim)` inside collective loops, never floor chunk
    counts at `max(ndev, ...)` on overflow, never use upward exact-divisor loops
    on rough `local_dim`, and decouple `cuSOLVERMp` `LU`/`potrf` blocks
-   (`mb = 988 <= _LU_BLOCK_MAX = 1020 < 1024` cliff) from `syevd`'s `256` cap.
-   *Guards:* `tools/lint/test_mesh_divisibility_lint.py`,
-   `tools/lint/test_chunk_scaling_lint.py`, and
-   `tests/unit/test_unit_w28e_gw_bse_hardening.py`.
+   (`mb = 988 <= _LU_BLOCK_MAX = 1020 < 1024` cliff) from `syevd`'s `256` cap;
+   batch Class II dense solves in `B_q = k·P` waves via
+   `common.q_sweep.staged_q_sweep` and size skinny SUMMA panels with
+   `K_TARGET = 512` + bucketed `room_cap_bytes`. *Guards:*
+   `tools/lint/test_mesh_divisibility_lint.py`,
+   `tools/lint/test_chunk_scaling_lint.py`,
+   `tools/lint/test_wave32_canonical_guards_lint.py` (10E.2).
 7. **Zero silent solver failures, `NaN`-swallowing loops, or unchecked physics substitutions**
    ([`#12.7`](docs/dev/QUALITY_PATTERNS.md#bug-class-7)) — check and NaN-poison
    `info != 0` on **both** eigenvalues and eigenvectors across CUDA and ROCm
@@ -97,13 +102,17 @@ enforced on login nodes by `bash tools/release_check.sh`.
    `jax.jit`, zero inline uncached `jax.jit(...)(...)` (including backtrack loops
    like `tdagw.propagate.step_growth`), zero unjitted eager loops in
    `with jax.default_device(...)` (`es_nufft.prepare_sparse`), zero loop-local
-   `shard_map`, zero raw-`room` or recycled-`id()` cache keys,
+   `shard_map`, zero unbucketed live-`room` / `int(frac*room)` `static_argnames`
+   or compiled cache keys (quantize via `room_cap_bytes`/`static_cap_bytes`),
+   zero recycled-`id()` keys, scope multi-node NVRTC/cubin KV keys via
+   `_cubin_cache_locality` (`host_tag`, `eff_rank`),
    `-DCUFFTDX_DISABLE_CUTLASS_DEPENDENCY` on every `cuFFTDx` kernel, and
    separate `lock_wait_ms` from `disk_load_ms` in `rtc::build`. *Guards:*
    `tools/lint/test_startup_hygiene_lint.py`,
    `tools/lint/test_compile_hygiene_lint.py`,
    `tools/lint/test_no_device_array_global_caches.py`,
-   `tools/lint/test_solver_and_error_hygiene_lint.py` (Rules 8A–8B).
+   `tools/lint/test_solver_and_error_hygiene_lint.py` (8A–8B),
+   `tools/lint/test_wave32_canonical_guards_lint.py` (10B.2, 10E.3).
 9. **Tier-1/Tier-2 fast-path preservation, crossover guards & TDGW hot-loop hygiene**
    ([`#12.9`](docs/dev/QUALITY_PATTERNS.md#bug-class-9)) — gate async staging,
    worker pools, and host/disk spills on real HBM/Host pressure (`> 0.85·budget`
@@ -122,10 +131,24 @@ enforced on login nodes by `bash tools/release_check.sh`.
     `broadcast_from_rank0` any local `eigh`/`eig` feeding `NamedSharding(mesh, P())`;
     unit-test scale-triggered or optional-flag branches (`nm > 1` VMA
     `mark_varying`, default `gaussian` broadening twin, `--eqp` mesh sharding)
-    by forcing them on small fixtures. *Guards:*
+    by forcing them on small fixtures; stamp logical `BandSlices.b4_logical` /
+    `Meta.b_id_4_user` (never padded `b4`) in provenance and guard `real_rows`
+    with strict `None if is_face(...) else real` polarity. *Guards:*
     `tools/lint/test_collective_determinism_lint.py`,
     `tools/lint/test_no_raw_device_put.py`,
-    `tools/lint/test_ram_fs_agreement_lint.py`.
+    `tools/lint/test_ram_fs_agreement_lint.py`,
+    `tools/lint/test_wave32_canonical_guards_lint.py` (10D, 10E.1).
+
+### Canonical 1-Primitive Owners (Wave 32 — Never Re-Implement)
+
+| Capability | Canonical Owner / API | Rule (`test_wave32_canonical_guards_lint.py`) |
+|---|---|---|
+| Live room-scaled cap | `lxkit.memory.room_cap_bytes`, `room_or_none` (`services/lxkit/src/lxkit/memory.py`) | Power-of-2 bucketed; no duplicate `_agreed_room_bytes` / `_remaining_room_bytes` (10B.2, 10C.2) |
+| Compile-safe static cap | `runtime.tiles.static_cap_bytes`, `tile_units` (`src/runtime/tiles.py`) | Fixed deck budget only; zero collectives, safe near trace boundaries (10A, 10B.2) |
+| Per-$q$ spill interface | `QSpillBase`, `iter_q_spill_slots`, `.scratch_dir`, `resolve_scratch_dir` (`src/common/collectives.py`) | No `._scratch_dir`/`_scratch` probes or concrete `isinstance(..., QDiskSpill)` (10C.1, 10C.3) |
+| Class II batched $q$-sweep | `common.q_sweep.staged_q_sweep` (`src/common/q_sweep.py`) | Bounded `B_q = k·P` waves with overlapped `.prefetch()` / async D2H (10E.2) |
+| Symmetry $k-q$ & trivial view | `SymMaps.kminq_column`, `SymMaps.trivial_view()` (`services/symmetry_maps/src/symmetry_maps/maps.py`) | Single owner for $(k-q)$ indexing and unreduced parent fallback |
+| Logical band-edge provenance | `BandSlices.b4_logical`, `Meta.b_id_4_user` (`b_id_4_{chi,sigma}_user`) | Never stamp mesh-padded `b4` into `ArtifactIdentity` or restart dicts (10D) |
 
 ## Read first (where things are)
 
@@ -178,27 +201,11 @@ and a small unit layer:
   with stored references and every rank's log scanned for failure signatures.
   It is the verdict for a driver or physics change, and only a compute-node run
   counts.
-- Lint, `tools/lint/`: **30 auto-discovered static AST lint suites**
-  (`tools/lint/test_*.py`: `test_layering.py`,
-  `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py`,
-  `test_collective_determinism_lint.py`, `test_host_transfer_chunking_lint.py`,
-  `test_hdf5_slab_io_hygiene.py`, `test_spill_and_backend_hygiene_lint.py`,
-  `test_no_raw_device_put.py`,
-  `test_no_replicated_nb2.py`, `test_no_device_array_global_caches.py`,
-  `test_numpy_mixed_indexing_lint.py`, `test_mesh_divisibility_lint.py`,
-  `test_eigh_owner.py`, `test_linalg_flag_forwarding.py`,
-  `test_fft_shardmap_context.py`, `test_wfn_fft_centralization_lint.py`,
-  `test_runtime_first.py`,
-  `test_runtime_cli_imports.py`, `test_env_grammar.py`,
-  `test_env_registry.py`, `test_nested_call_arity.py`,
-  `test_crossfile_requests.py`, `test_docs_register.py`,
-  `test_ram_fs_agreement_lint.py`, `test_thread_collective_safety_lint.py`,
-  `test_collective_temp_and_slice_lint.py`, `test_chunk_scaling_lint.py`,
-  `test_delete_aliasing_lint.py`, `test_hardcoded_cap_and_headroom_lint.py`,
-  and `test_solver_and_error_hygiene_lint.py`), run on any login node
-  or CPU host via `bash tools/release_check.sh` (which also runs `pyflakes`
-  F821/F823, `input_reference.md` drift, `> 1 MB` blob, secrets, and
-  `git status` checks). They are not part of the default pytest set.
+- Lint, `tools/lint/`: all auto-discovered static AST lint suites (currently 31
+  suites — see [`docs/codebase.md#static-ast-lint-gates-toolslint`](docs/codebase.md#static-ast-lint-gates-toolslint)),
+  run on any login node via `bash tools/release_check.sh` (also runs `pyflakes`
+  F821/F823, `input_reference.md` drift, `> 1 MB` blob, secrets, and `git status`).
+  Not part of the default pytest set.
 - A small unit layer, `tests/test_*.py`: only important checks the hsuite
   cannot reach (an exact identity against an independent reference, a refusal
   that must fire, two routes that must agree, an output format). Several
@@ -273,7 +280,7 @@ the task, flag it; do not silently violate it.
 ### Distributed-Memory I/O (8-point contract)
 Every multi-rank I/O path (drivers, preprocessors, exporters) must satisfy these 8 invariants (rationale and examples in [`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md) §12):
 
-1. **1-q / bounded device HBM:** never materialize full `(N_k, N_μ, N_μ)` or full-G tensors on device; stream 1 q / bounded chunks and `lxkit.memory.admit` the peak.
+1. **Bounded `B_q = k·P` (via `common.q_sweep.staged_q_sweep`) or 1-q device HBM:** never materialize full `(N_k, N_μ, N_μ)` or full-G tensors on device; stream bounded `B_q = k·P` waves / 1-q faces and `lxkit.memory.admit` the peak.
 2. **Bounded host RAM & PJRT `<= 256–512 MiB` strips:** spill large host intermediates via `file_io._rank_local_scratch.RankLocalScratchFile` (never unbounded host arrays) and keep every `device_get` / `device_put_process_tiles` transfer `<= 256 MiB/rank`.
 3. **Deadlock-immune collective errors:** never write bare `if rank == 0: ...; barrier()`; use `rank0_transaction`, `rank0_read_payload`, `agreed_path_exists`, and `agree_io_error` (or `comm.allgather`/`bcast` in MPI-only tools) so any 1-rank failure propagates cleanly to all peers.
 4. **Zero Lustre MDS open storms:** read headers, configs, WFNs, UPFs, and globs once on rank 0 via `rank0_read_payload` (and pass `mesh=` to `WfnLoader`/`ZetaLoader`), never concurrently on all `P` ranks.

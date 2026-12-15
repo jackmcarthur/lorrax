@@ -213,37 +213,15 @@ def _subtract_interaction_program(consume: bool):
 
 
 def _is_host_interaction(interaction) -> bool:
-    """True when ``interaction`` (or its ``QirrOperator.values``) is host-staged."""
+    """True when ``interaction`` (or its ``QirrOperator.values``) is host/disk-staged."""
     if interaction is None:
         return False
     from common.collectives import is_host_spill
+    from .v_source import is_v_source
     val = interaction.values if hasattr(interaction, "values") else interaction
+    if is_v_source(val):
+        return (not val.is_resident) or (val._row_indices is not None)
     return is_host_spill(val) or hasattr(val, "read_subtile_3d")
-
-
-@lru_cache(maxsize=16)
-def _squeeze_lead_3d_program(sharding_3d):
-    """Zero-copy squeeze ``(1, nq, mu, nu) -> (nq, mu, nu)`` donating the 4D input."""
-    return jax.jit(lambda a: a[0], donate_argnums=(0,), out_shardings=sharding_3d)
-
-
-@lru_cache(maxsize=32)
-def _slice_3d_subtile_program(mesh_xy: Mesh, S_mu: int, S_nu: int):
-    """Cached ``shard_map`` 2D local slicer for resident 3D ``(nq, mu, nu)`` arrays."""
-    sm, sn = int(S_mu), int(S_nu)
-    spec = P(None, "x", "y")
-
-    @jax.jit
-    def _slice(arr, rs, cs):
-        def _local(a, r0, c0):
-            r_sl = jax.lax.dynamic_slice_in_dim(a, r0, sm, axis=1)
-            return jax.lax.dynamic_slice_in_dim(r_sl, c0, sn, axis=2)
-        return jax.shard_map(
-            _local, mesh=mesh_xy, in_specs=(spec, P(), P()), out_specs=spec,
-            check_vma=False,
-        )(arr, rs, cs)
-
-    return _slice
 
 
 @lru_cache(maxsize=16)
@@ -294,86 +272,6 @@ def _pad_proj_faces_program(mesh_xy: Mesh, window, in_layout: str, single_face: 
     return _prep
 
 
-class _QHostSpillStaticSource:
-    """Host-backed 2D sub-tile / 1-q reader wrapping a 3D :class:`QHostSpill`."""
-
-    def __init__(self, spill, mesh_xy: Mesh):
-        self.spill = spill
-        self.mesh_xy = mesh_xy
-        self.shape = tuple(int(s) for s in spill.shape)
-        self.dtype = np.dtype(spill.dtype)
-        self.active_q_indices = None
-
-    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
-        from common.collectives import stream_q_host_subtile_4d
-        sh_4d = NamedSharding(self.mesh_xy, P(None, None, "x", "y"))
-        arr_4d = stream_q_host_subtile_4d(
-            self.spill, int(rs), int(S_mu), int(cs), int(S_nu), sh_4d, consume=False,
-        )
-        return _squeeze_lead_3d_program(sharding_3d)(arr_4d)
-
-    def read_1q_3d(self, q: int, sharding_3d) -> jax.Array:
-        from common.collectives import slice_host_spill
-        del sharding_3d
-        return slice_host_spill(self.spill, int(q), int(q) + 1)
-
-
-class _HostSpillStaticSource:
-    """Host-backed 2D sub-tile / 1-q reader wrapping a 3D :class:`HostSpill`."""
-
-    def __init__(self, spill, mesh_xy: Mesh):
-        self.spill = spill
-        self.mesh_xy = mesh_xy
-        self.shape = tuple(int(s) for s in spill.shape)
-        self.dtype = np.dtype(spill.shards[0][1].dtype) if spill.shards else np.dtype(np.complex128)
-        self.active_q_indices = None
-
-    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
-        from common.collectives import HostSpill, restore_from_host
-        px, py = int(self.mesh_xy.shape["x"]), int(self.mesh_xy.shape["y"])
-        r0, r1 = int(rs), int(rs) + int(S_mu)
-        c0, c1 = int(cs), int(cs) + int(S_nu)
-        sub_shards = [
-            (dev, np.ascontiguousarray(np.asarray(buf)[:, r0:r1, c0:c1]))
-            for dev, buf in self.spill.shards
-        ]
-        return restore_from_host(HostSpill(
-            shape=(self.shape[0], px * int(S_mu), py * int(S_nu)),
-            sharding=sharding_3d,
-            shards=sub_shards,
-        ))
-
-    def read_1q_3d(self, q: int, sharding_3d) -> jax.Array:
-        from common.collectives import slice_host_spill
-        del sharding_3d
-        return slice_host_spill(self.spill, int(q), int(q) + 1)
-
-
-class _DeviceStaticSource:
-    """Device-backed 2D sub-tile / 1-q reader wrapping a resident 3D ``jax.Array``."""
-
-    def __init__(self, arr: jax.Array, mesh_xy: Mesh):
-        self.arr = arr
-        self.mesh_xy = mesh_xy
-        self.shape = tuple(int(s) for s in arr.shape)
-        self.dtype = np.dtype(arr.dtype)
-        self.active_q_indices = None
-
-    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
-        from common.collectives import device_put_process_local_cached
-        del sharding_3d
-        rep = NamedSharding(self.mesh_xy, P())
-        return _slice_3d_subtile_program(self.mesh_xy, int(S_mu), int(S_nu))(
-            self.arr,
-            device_put_process_local_cached(np.int32(rs), rep),
-            device_put_process_local_cached(np.int32(cs), rep),
-        )
-
-    def read_1q_3d(self, q: int, sharding_3d) -> jax.Array:
-        del sharding_3d
-        return self.arr[int(q):int(q) + 1]
-
-
 class _DiffStaticSource:
     """On-the-fly ``W - V`` sub-tile / 1-q reader (never materializes full ``(Q, mu, mu)``)."""
 
@@ -406,15 +304,11 @@ class _DiffStaticSource:
 
 
 def _as_static_subtile_source(val, mesh_xy: Mesh):
-    """Wrap a ``QSpillBase`` (``QHostSpill``/``QDiskSpill``), ``HostSpill``, resident ``jax.Array``, or virtual sub-tile reader."""
+    """Wrap any 3D operator backing store as a sub-tile / 1-q reader via :class:`VSource`."""
     if hasattr(val, "read_subtile_3d"):
         return val
-    from common.collectives import HostSpill, is_q_spill
-    if is_q_spill(val):
-        return _QHostSpillStaticSource(val, mesh_xy)
-    if isinstance(val, HostSpill):
-        return _HostSpillStaticSource(val, mesh_xy)
-    return _DeviceStaticSource(val, mesh_xy)
+    from .v_source import VSource
+    return VSource.of(val, mesh_xy=mesh_xy)
 
 
 def _restrict_host_operator(V, W):
@@ -470,7 +364,13 @@ def _hole_interaction(W_q, V_q, *, consume_w: bool = False, mesh_xy: Mesh | None
 def interaction_operator(interaction):
     """``interaction`` as a ``QirrOperator``: a full-zone array is its own trivial wedge."""
     from symmetry_maps import QirrOperator
-    return QirrOperator.of(interaction)
+    from .v_source import is_v_source
+    if is_v_source(interaction) and interaction.is_resident and interaction._row_indices is None:
+        interaction = interaction.source
+    op = QirrOperator.of(interaction)
+    if is_v_source(op.values) and op.values.is_resident and op.values._row_indices is None:
+        op = op.with_values(op.values.source)
+    return op
 
 
 _wedge_prep_cache: dict[tuple[object, ...], object] = {}
@@ -725,209 +625,43 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                         has_psi_mun: bool = True):
             """Select a 2D ``(μ_b, ν_c)`` ``"axis"`` or 1D ``"face"`` static sub-tile plan.
 
-            Returns ``None`` only when neither row nor column orbit cuts exist (or
-            ``_force_subtile_2d=(1, 1)``), which triggers the exact 1-q streaming fallback.
+            Delegates directly to :func:`gw.ppm_tau_kernel.choose_sigma_subtile_plan`
+            (with ``static=True``) so PPM/MPA, tangential, and static COHSEX/Sigma_x
+            share one canonical sub-tile planner.  Returns ``None`` when neither
+            row nor column orbit cuts exist or ``_force_subtile_2d=(1, 1)``,
+            triggering the exact 1-q streaming fallback.
             """
-            from common.fft_helpers import kconv_backend, klead_unfold_scratch_bytes
-            from common.gpu_utils import device_budget_bytes
-            from ffi.fft import rocm_kbox_target
-            from lxkit import memory as _mem
-            from .greens_function_kernel import sigma_kconv_scratch, uses_device_conj_b
-            from .ppm_tau_kernel import (
-                plan_sigma_subtile_2d,
-                sigma_pass_bytes,
-                sigma_row_plan,
-            )
-            from .subtile_stream import orbit_cuts, select_subtile_2d_grid
+            from .ppm_tau_kernel import choose_sigma_subtile_plan, plan_sigma_subtile_2d
 
             kgrid_t = tuple(int(v) for v in kgrid)
-            nk_g = int(np.prod(kgrid_t))
             n_par, _, n_mu_g, ns_g = _face_shape
-            nb_sig_g = int(eff_nb if band_extent is None else band_extent)
             px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-            local_rows = max(1, n_mu_g // px)
-            local_cols = max(1, n_mu_g // py)
             eff_fshape = (n_par, int(eff_nb), n_mu_g, ns_g)
-            g_tables = k_unfold_plan.unfold_load_tables()
-            w_tables = dataclasses.replace(
-                interaction, values=None, load=None, trs_rule="conj",
-            ).load_tables(mesh_xy)
-            n_w = int(w_tables.n_parent)
-            row_cuts = sorted(
-                set(orbit_cuts(g_tables.lsrc, px, ns_g)) & set(orbit_cuts(w_tables.lsrc, px, 1))
-            )
-            g_rsrc = getattr(g_tables, "rsrc", None)
-            w_rsrc = getattr(w_tables, "rsrc", None)
-            col_cuts = (
-                sorted(set(orbit_cuts(g_rsrc, py, ns_g)) & set(orbit_cuts(w_rsrc, py, 1)))
-                if (g_rsrc is not None and w_rsrc is not None) else []
-            )
-            if _force_subtile_2d is not None:
+            eff_band_ext = nb_full if band_extent is None else band_extent
+            if sum_layout == "face":
+                if _force_subtile_2d is None:
+                    return None
                 req_r, req_c = int(_force_subtile_2d[0]), int(_force_subtile_2d[1])
                 if req_r <= 1 and req_c <= 1:
                     return None
-                lay = "face" if sum_layout == "face" else "axis"
                 return plan_sigma_subtile_2d(
-                    k_unfold_plan=k_unfold_plan,
-                    q_wedge=interaction,
-                    face_shape=eff_fshape,
-                    face_band_extent=(nb_full if band_extent is None else band_extent),
-                    mesh_xy=mesh_xy,
-                    kgrid=kgrid_t,
-                    target_row_slabs=min(local_rows, max(1, req_r)),
-                    target_col_slabs=(1 if lay == "face" else min(local_cols, max(1, req_c))),
-                    sum_layout=lay,
-                    subtile_psi=(lay == "axis"),
-                    static=True,
-                    row_cuts=row_cuts,
-                    col_cuts=col_cuts,
+                    k_unfold_plan=k_unfold_plan, q_wedge=interaction,
+                    face_shape=eff_fshape, face_band_extent=eff_band_ext,
+                    mesh_xy=mesh_xy, kgrid=kgrid_t,
+                    target_row_slabs=min(max(1, n_mu_g // px), max(1, req_r)),
+                    target_col_slabs=1, sum_layout="face", subtile_psi=False, static=True,
                 )
-
-            backend = kconv_backend(mesh_xy, kgrid_t)
-            use_fused_w = (backend == "mathdx")
-            stores_in_kern = (
-                backend == "mathdx"
-                or rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns_g) is not None
-            )
-            use_conj_b = uses_device_conj_b(mesh_xy)
-            f_mult = 2.0 if has_psi_mun else 1.0
             f_bytes = (
-                f_mult * 16.0 * float(n_par) * float(nb_full) * float(ns_g) * float(n_mu_g)
+                (2.0 if has_psi_mun else 1.0)
+                * 16.0 * float(n_par) * float(nb_full) * float(ns_g) * float(n_mu_g)
                 / float(px * py)
             )
-            budget = float(device_budget_bytes())
-            live = float(_mem.room(bucketed=False)) if _mem.run() else None
-            room = max(0.0, min(budget - f_bytes, live) if live is not None else (budget - f_bytes))
-            effective_live = max(f_bytes, budget - live) if live is not None else f_bytes
-            headroom_cap = max(0.0, 0.84 * budget - effective_live) if budget > 0.0 else None
-            w_full_bytes = 16.0 * float(n_w) * float(n_mu_g) * float(n_mu_g) / float(px * py)
-
-            def _scratch_for(nu_val: int):
-                return lambda rows: (
-                    klead_unfold_scratch_bytes(kgrid_t, ns_g, int(rows) * int(nu_val), fused_w=True)
-                    if use_fused_w
-                    else sigma_kconv_scratch(
-                        kgrid=kgrid_t, ns=ns_g, rows=rows, n_right=int(nu_val), mesh=mesh_xy,
-                    )
-                )
-
-            if sum_layout != "face" and (len(row_cuts) >= 1 or len(col_cuts) >= 1) and room > 0.0:
-                rp_cache: dict[int, tuple[int, int]] = {}
-
-                def _need_est(est_sm: int, est_sn: int) -> float:
-                    rp = rp_cache.get(est_sn)
-                    if rp is None:
-                        r_e, w_e = sigma_row_plan(
-                            nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
-                            n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
-                            fused_w=use_fused_w, cuts=lambda: row_cuts, nu_override=est_sn,
-                        )
-                        rp = rp_cache[est_sn] = (int(r_e), len(w_e))
-                    r_est, p_est = rp
-                    r_est = min(int(r_est), int(est_sm))
-                    p_est = min(int(p_est), max(1, -(-int(est_sm) // max(1, r_est))))
-                    pass_est = sigma_pass_bytes(
-                        nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
-                        n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
-                        R=r_est, passes=p_est, sum_layout="axis",
-                        stores_rows_in_kernel=stores_in_kern, fused_w=use_fused_w,
-                        conj_on_load=use_conj_b, local_rows_override=est_sm, nu_override=est_sn,
-                        scratch=_scratch_for(est_sn),
-                    )
-                    w_sub = (
-                        w_full_bytes
-                        * (float(est_sm) / float(local_rows))
-                        * (float(est_sn) / float(local_cols))
-                    )
-                    return w_sub + float(pass_est["new"])
-
-                def _verify_act(cand) -> float:
-                    pass_act = sigma_pass_bytes(
-                        nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
-                        n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
-                        R=cand.R, passes=cand.W_max, sum_layout="axis",
-                        stores_rows_in_kernel=stores_in_kern, fused_w=use_fused_w,
-                        conj_on_load=use_conj_b,
-                        local_rows_override=cand.S_rows, nu_override=cand.S_cols,
-                        scratch=_scratch_for(cand.S_cols),
-                    )
-                    w_sub = (
-                        w_full_bytes
-                        * (float(cand.S_rows) / float(local_rows))
-                        * (float(cand.S_cols) / float(local_cols))
-                    )
-                    return w_sub + float(pass_act["new"])
-
-                chosen = select_subtile_2d_grid(
-                    local_rows,
-                    local_cols,
-                    need_bytes_fn=_need_est,
-                    room_bytes=room,
-                    safety=0.90,
-                    max_slabs=32,
-                    max_row_slabs=len(row_cuts) + 1,
-                    max_col_slabs=len(col_cuts) + 1,
-                    ns=ns_g,
-                    n_tau_eff=1,
-                    build_fn=lambda n_mu, n_nu: plan_sigma_subtile_2d(
-                        k_unfold_plan=k_unfold_plan,
-                        q_wedge=interaction,
-                        face_shape=eff_fshape,
-                        face_band_extent=(nb_full if band_extent is None else band_extent),
-                        mesh_xy=mesh_xy,
-                        kgrid=kgrid_t,
-                        target_row_slabs=n_mu,
-                        target_col_slabs=n_nu,
-                        sum_layout="axis",
-                        subtile_psi=True,
-                        static=True,
-                        row_cuts=row_cuts,
-                        col_cuts=col_cuts,
-                    ),
-                    verify_need_fn=_verify_act,
-                    headroom_target_bytes=headroom_cap,
-                )
-                if chosen is not None:
-                    return chosen
-
-            if len(row_cuts) >= 1:
-                r_1d, w_1d = sigma_row_plan(
-                    nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
-                    n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
-                    fused_w=use_fused_w, cuts=lambda: row_cuts,
-                )
-                pass_face = sigma_pass_bytes(
-                    nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
-                    n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
-                    R=r_1d, passes=len(w_1d), sum_layout="face",
-                    stores_rows_in_kernel=stores_in_kern, fused_w=use_fused_w,
-                    conj_on_load=False, scratch=_scratch_for(local_cols),
-                )
-                face_cap = 0.90 * room
-                if headroom_cap is not None and headroom_cap > float(pass_face["new"]):
-                    face_cap = min(face_cap, headroom_cap)
-                avail = face_cap - float(pass_face["new"])
-                target_k = (
-                    min(32, len(row_cuts) + 1) if avail <= 0.0
-                    else min(32, len(row_cuts) + 1, max(2, int(math.ceil(w_full_bytes / avail))))
-                )
-                cand_face = plan_sigma_subtile_2d(
-                    k_unfold_plan=k_unfold_plan,
-                    q_wedge=interaction,
-                    face_shape=eff_fshape,
-                    face_band_extent=(nb_full if band_extent is None else band_extent),
-                    mesh_xy=mesh_xy,
-                    kgrid=kgrid_t,
-                    target_row_slabs=target_k,
-                    target_col_slabs=1,
-                    sum_layout="face",
-                    subtile_psi=False,
-                    static=True,
-                    row_cuts=row_cuts,
-                )
-                if cand_face is not None:
-                    return cand_face
-            return None
+            return choose_sigma_subtile_plan(
+                mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
+                q_wedge=interaction, face_shape=eff_fshape, face_band_extent=eff_band_ext,
+                n_q_pole=int(interaction.n_wedge), F_bytes=f_bytes,
+                poles_on_host=True, static=True, _force_subtile_2d=_force_subtile_2d,
+            )
 
         @lru_cache(maxsize=16)
         def _finalize_parent_program(nb_fin: int | None):
@@ -1700,134 +1434,94 @@ def _active_band_ceiling(parent_w: np.ndarray, nb_full: int, mesh_xy: Mesh) -> i
 _SLICE_BAND_TEMP_CAP_BYTES = 256 << 20
 
 
+def _slice_band_chunked(
+    arr_loc,
+    *,
+    mesh_axis: str,
+    n_parts: int,
+    src_n: int,
+    dst_n: int,
+    band_axis: int,
+    cap_bytes: int = _SLICE_BAND_TEMP_CAP_BYTES,
+):
+    """Chunked ``ordered_psum_scatter`` along ``(k, dst_n)`` on ``band_axis`` (1=nmu, 3=mun)."""
+    from lxkit import ordered_psum_scatter
+
+    nk = int(arr_loc.shape[0])
+    other_prod = int(math.prod(int(arr_loc.shape[ax]) for ax in range(1, 4) if ax != band_axis))
+    nb_sum = n_parts * dst_n
+    ax_i = jax.lax.axis_index(mesh_axis)
+    g_n = jnp.arange(nb_sum, dtype=jnp.int32).reshape(n_parts, dst_n)
+    lo_n = ax_i * src_n
+    mine_n = (g_n >= lo_n) & (g_n < lo_n + src_n)
+    idx_n = jnp.where(mine_n, g_n - lo_n, jnp.int32(0))
+
+    itemsize = int(jnp.dtype(arr_loc.dtype).itemsize)
+    per_d = max(1, n_parts * other_prod * itemsize)
+    d_chunk = max(1, min(dst_n, int(cap_bytes // per_d)))
+    n_full, rem = divmod(dst_n, d_chunk)
+    z = jnp.int32(0)
+    out_shape = tuple(dst_n if ax == band_axis else int(arr_loc.shape[ax]) for ax in range(4))
+    out = jnp.empty(out_shape, dtype=arr_loc.dtype)
+
+    def _scatter_chunk(gk, m_sl, i_sl):
+        if band_axis == 1:
+            contrib = jnp.where(
+                m_sl[:, :, None, None], jnp.take(gk, i_sl, axis=0), jnp.zeros((), gk.dtype),
+            )
+        else:
+            taken = jnp.transpose(jnp.take(gk, i_sl, axis=2), (2, 0, 1, 3))
+            contrib = jnp.where(m_sl[:, None, None, :], taken, jnp.zeros((), gk.dtype))
+        return ordered_psum_scatter(contrib, mesh_axis, scatter_dimension=0, tiled=False)
+
+    def _starts(k, d0):
+        return (k, d0, z, z) if band_axis == 1 else (k, z, z, d0)
+
+    if n_full > 0:
+        n_full_i32, d_chunk_i32 = jnp.int32(n_full), jnp.int32(d_chunk)
+
+        def _step(acc, step_idx):
+            k, di = step_idx // n_full_i32, step_idx % n_full_i32
+            d0 = di * d_chunk_i32
+            gk = jax.lax.dynamic_slice_in_dim(arr_loc, k, 1, axis=0)[0]
+            part = _scatter_chunk(
+                gk,
+                jax.lax.dynamic_slice(mine_n, (z, d0), (n_parts, d_chunk)),
+                jax.lax.dynamic_slice(idx_n, (z, d0), (n_parts, d_chunk)),
+            )
+            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], _starts(k, d0)), None
+
+        out, _ = jax.lax.scan(_step, out, jnp.arange(nk * n_full, dtype=jnp.int32), unroll=1)
+    if rem > 0:
+        d0_rem = jnp.int32(n_full * d_chunk)
+        m_rem = jax.lax.dynamic_slice(mine_n, (z, d0_rem), (n_parts, rem))
+        i_rem = jax.lax.dynamic_slice(idx_n, (z, d0_rem), (n_parts, rem))
+
+        def _step_rem(acc, k):
+            gk = jax.lax.dynamic_slice_in_dim(arr_loc, k, 1, axis=0)[0]
+            part = _scatter_chunk(gk, m_rem, i_rem)
+            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], _starts(k, d0_rem)), None
+
+        out, _ = jax.lax.scan(_step_rem, out, jnp.arange(nk, dtype=jnp.int32), unroll=1)
+    return out
+
+
 def _slice_nmu_chunked(g_nmu_loc, *, px: int, src_x: int, dst_x: int,
                        cap_bytes: int = _SLICE_BAND_TEMP_CAP_BYTES):
     """Chunked ``ordered_psum_scatter`` along ``(k, dst_x)`` with bounded temp."""
-    from lxkit import ordered_psum_scatter
-
-    nk, _, ns, mu_y = (int(v) for v in g_nmu_loc.shape)
-    nb_sum = px * dst_x
-    ix = jax.lax.axis_index("x")
-    g_x = jnp.arange(nb_sum, dtype=jnp.int32).reshape(px, dst_x)
-    lo_x = ix * src_x
-    mine_x = (g_x >= lo_x) & (g_x < lo_x + src_x)
-    idx_x = jnp.where(mine_x, g_x - lo_x, jnp.int32(0))
-
-    itemsize = int(jnp.dtype(g_nmu_loc.dtype).itemsize)
-    per_d = max(1, px * ns * mu_y * itemsize)
-    d_chunk = max(1, min(dst_x, int(cap_bytes // per_d)))
-    n_full = dst_x // d_chunk
-    rem = dst_x % d_chunk
-    z = jnp.int32(0)
-    out = jnp.empty((nk, dst_x, ns, mu_y), dtype=g_nmu_loc.dtype)
-
-    if n_full > 0:
-        n_full_i32 = jnp.int32(n_full)
-        d_chunk_i32 = jnp.int32(d_chunk)
-
-        def _step(acc, step_idx):
-            k = step_idx // n_full_i32
-            di = step_idx % n_full_i32
-            d0 = di * d_chunk_i32
-            gk = jax.lax.dynamic_slice_in_dim(g_nmu_loc, k, 1, axis=0)[0]
-            m_sl = jax.lax.dynamic_slice(mine_x, (z, d0), (px, d_chunk))
-            i_sl = jax.lax.dynamic_slice(idx_x, (z, d0), (px, d_chunk))
-            contrib = jnp.where(
-                m_sl[:, :, None, None],
-                jnp.take(gk, i_sl, axis=0),
-                jnp.zeros((), gk.dtype),
-            )
-            part = ordered_psum_scatter(contrib, "x", scatter_dimension=0, tiled=False)
-            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, d0, z, z)), None
-
-        out, _ = jax.lax.scan(
-            _step, out, jnp.arange(nk * n_full, dtype=jnp.int32), unroll=1,
-        )
-    if rem > 0:
-        d0_rem = jnp.int32(n_full * d_chunk)
-        m_rem = jax.lax.dynamic_slice(mine_x, (z, d0_rem), (px, rem))
-        i_rem = jax.lax.dynamic_slice(idx_x, (z, d0_rem), (px, rem))
-
-        def _step_rem(acc, k):
-            gk = jax.lax.dynamic_slice_in_dim(g_nmu_loc, k, 1, axis=0)[0]
-            contrib = jnp.where(
-                m_rem[:, :, None, None],
-                jnp.take(gk, i_rem, axis=0),
-                jnp.zeros((), gk.dtype),
-            )
-            part = ordered_psum_scatter(contrib, "x", scatter_dimension=0, tiled=False)
-            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, d0_rem, z, z)), None
-
-        out, _ = jax.lax.scan(
-            _step_rem, out, jnp.arange(nk, dtype=jnp.int32), unroll=1,
-        )
-    return out
+    return _slice_band_chunked(
+        g_nmu_loc, mesh_axis="x", n_parts=px, src_n=src_x, dst_n=dst_x,
+        band_axis=1, cap_bytes=cap_bytes,
+    )
 
 
 def _slice_mun_chunked(g_mun_loc, *, py: int, src_y: int, dst_y: int,
                        cap_bytes: int = _SLICE_BAND_TEMP_CAP_BYTES):
     """Chunked ``ordered_psum_scatter`` along ``(k, dst_y)`` with bounded temp."""
-    from lxkit import ordered_psum_scatter
-
-    nk, ns, mu_x, _ = (int(v) for v in g_mun_loc.shape)
-    nb_sum = py * dst_y
-    iy = jax.lax.axis_index("y")
-    g_y = jnp.arange(nb_sum, dtype=jnp.int32).reshape(py, dst_y)
-    lo_y = iy * src_y
-    mine_y = (g_y >= lo_y) & (g_y < lo_y + src_y)
-    idx_y = jnp.where(mine_y, g_y - lo_y, jnp.int32(0))
-
-    itemsize = int(jnp.dtype(g_mun_loc.dtype).itemsize)
-    per_d = max(1, py * ns * mu_x * itemsize)
-    d_chunk = max(1, min(dst_y, int(cap_bytes // per_d)))
-    n_full = dst_y // d_chunk
-    rem = dst_y % d_chunk
-    z = jnp.int32(0)
-    out = jnp.empty((nk, ns, mu_x, dst_y), dtype=g_mun_loc.dtype)
-
-    if n_full > 0:
-        n_full_i32 = jnp.int32(n_full)
-        d_chunk_i32 = jnp.int32(d_chunk)
-
-        def _step(acc, step_idx):
-            k = step_idx // n_full_i32
-            di = step_idx % n_full_i32
-            d0 = di * d_chunk_i32
-            gk = jax.lax.dynamic_slice_in_dim(g_mun_loc, k, 1, axis=0)[0]
-            m_sl = jax.lax.dynamic_slice(mine_y, (z, d0), (py, d_chunk))
-            i_sl = jax.lax.dynamic_slice(idx_y, (z, d0), (py, d_chunk))
-            taken = jnp.transpose(jnp.take(gk, i_sl, axis=2), (2, 0, 1, 3))
-            contrib = jnp.where(
-                m_sl[:, None, None, :],
-                taken,
-                jnp.zeros((), gk.dtype),
-            )
-            part = ordered_psum_scatter(contrib, "y", scatter_dimension=0, tiled=False)
-            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, z, z, d0)), None
-
-        out, _ = jax.lax.scan(
-            _step, out, jnp.arange(nk * n_full, dtype=jnp.int32), unroll=1,
-        )
-    if rem > 0:
-        d0_rem = jnp.int32(n_full * d_chunk)
-        m_rem = jax.lax.dynamic_slice(mine_y, (z, d0_rem), (py, rem))
-        i_rem = jax.lax.dynamic_slice(idx_y, (z, d0_rem), (py, rem))
-
-        def _step_rem(acc, k):
-            gk = jax.lax.dynamic_slice_in_dim(g_mun_loc, k, 1, axis=0)[0]
-            taken = jnp.transpose(jnp.take(gk, i_rem, axis=2), (2, 0, 1, 3))
-            contrib = jnp.where(
-                m_rem[:, None, None, :],
-                taken,
-                jnp.zeros((), gk.dtype),
-            )
-            part = ordered_psum_scatter(contrib, "y", scatter_dimension=0, tiled=False)
-            return jax.lax.dynamic_update_slice(acc, part[None, :, :, :], (k, z, z, d0_rem)), None
-
-        out, _ = jax.lax.scan(
-            _step_rem, out, jnp.arange(nk, dtype=jnp.int32), unroll=1,
-        )
-    return out
+    return _slice_band_chunked(
+        g_mun_loc, mesh_axis="y", n_parts=py, src_n=src_y, dst_n=dst_y,
+        band_axis=3, cap_bytes=cap_bytes,
+    )
 
 
 @lru_cache(maxsize=32)

@@ -1043,10 +1043,10 @@ def test_w31_9_ppm_sigma_qdisk_streaming_and_scratch_dir(tmp_path):
     try:
         for sp in (om_disk, b_disk, d_disk, val_disk):
             sp.flush(agree=True)
-        # Verify scratch_dir propagated cleanly on source spill (used by _resolve_live_pole_dst)
-        assert om_disk._scratch_dir == str(scratch_sub)
+        # Verify scratch_dir propagated cleanly on source spill (used by _resolve_live_pole_dst -> allocate_q_spill_output)
+        assert om_disk.scratch_dir == str(scratch_sub)
         src_ppm = inspect.getsource(ps.compute_sigma_c_ppm_omega_grid)
-        assert "scratch_dir=_sd" in src_ppm
+        assert "source_hint=(src," in src_ppm and "allocate_q_spill_output(" in src_ppm
 
         # Track prefetch calls during count + mask
         prefetched = []

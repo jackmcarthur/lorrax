@@ -512,11 +512,12 @@ def test_w28e_8_chunk_caps_and_uniform_rule_thread_safety(monkeypatch):
     assert pa._slab_local_acc_cap_bytes(2 << 30) == (512 << 20)
     assert pa._slab_local_acc_cap_bytes(object()) == (512 << 20)
 
-    # D) qsgw_head 2048 panel cap & ws_images 256 MiB cap
+    # D) qsgw_head 2048 panel cap & ws_images 64 MiB cap (lowered from 256 MiB in W31E)
     from common import ws_images
     from gw import qsgw_head
     assert "min(2048, int(TILE_BYTES) // per_band)" in inspect.getsource(qsgw_head)
-    assert "256 << 20" in inspect.getsource(ws_images.pair_ws_code_fourier)
+    ws_src = inspect.getsource(ws_images.pair_ws_code_fourier)
+    assert "64 << 20" in ws_src and "int(TILE_BYTES) // 8" in ws_src
 
     # E) minimax.uniform_rule._map_rows drains ALL sibling threads before re-raising!
     assert isinstance(ur._ROW_POOL_LOCK, type(threading.Lock()))

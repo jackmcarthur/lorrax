@@ -417,10 +417,11 @@ def test_p0_10_zeta_stream_single_sync_chunk_scaling_and_overlap_band_chunk(mesh
     from common.collectives import device_put_process_local
     from gw import downfold_run
 
-    # 1. Room scaling of _effective_zeta_g_chunk_bytes.
+    # 1. Room scaling of _effective_zeta_g_chunk_bytes (power-of-2 bucketed via room_cap_bytes).
     assert downfold_run._effective_zeta_g_chunk_bytes(room_bytes=0) == 256 << 20
     assert downfold_run._effective_zeta_g_chunk_bytes(room_bytes=1e9) == 256 << 20
-    assert downfold_run._effective_zeta_g_chunk_bytes(room_bytes=4e9) == int(0.10 * 4e9)
+    assert downfold_run._effective_zeta_g_chunk_bytes(room_bytes=4e9) == 256 << 20
+    assert downfold_run._effective_zeta_g_chunk_bytes(room_bytes=6e9) == 512 << 20
     assert downfold_run._effective_zeta_g_chunk_bytes(room_bytes=32e9) == 1024 << 20
     assert downfold_run._effective_zeta_g_chunk_bytes(chunk_bytes=4096, room_bytes=32e9) == 4096
 

@@ -1329,8 +1329,16 @@ def one_tile_bytes(n_mu, itemsize=COMPLEX128_BYTES):
     return int(n_mu) * int(n_mu) * int(itemsize)
 
 
-def choose_column_budget(n_mu, n_omega, tile_bytes=None,
-                         itemsize=COMPLEX128_BYTES):
+def choose_column_budget(
+    n_mu,
+    n_omega,
+    tile_bytes=None,
+    itemsize=COMPLEX128_BYTES,
+    *,
+    room_bytes=None,
+    px: int = 1,
+    n_poles: int | None = None,
+):
     """How many ν columns may be read ACROSS ALL ω for one tile's cost.
 
     THE ARITHMETIC, and it is deliberately a closed form rather than a
@@ -1338,37 +1346,16 @@ def choose_column_budget(n_mu, n_omega, tile_bytes=None,
 
         n_omega * N_mu * n_cols * itemsize        bytes
 
-    (one full row axis, ``n_cols`` columns, all of ω) and the budget is
-    one (N_μ, N_μ) tile,
-
-        N_mu * N_mu * itemsize                    bytes
-
-    so
-
-        n_cols = min(N_mu,
-                     max(1, floor(tile_bytes / (n_omega * N_mu * itemsize))))
-
-    which for the default budget collapses to ``n_cols = N_mu //
-    n_omega`` — the frequency axis is paid for out of the column count,
-    one for one.  At the Si production scale, N_μ = 480 and n_omega = 16
-    (an n_p = 8 fit's 2·n_p samples): the tile is 480·480·16 =
-    3 686 400 B (3.52 MiB), the per-column cost across ω is 16·480·16 =
-    122 880 B, and the budget is exactly **30 columns** — 16·480·30·16 =
-    3 686 400 B, the tile to the byte.
-
-    BOTH CLAMPS ARE IN THE FORMULA ABOVE, and both bite in practice.  The
-    LOWER one — a budget of zero columns is not a budget, it is a refusal
-    to make progress, and the honest failure for a grid so long that one
-    column busts a tile is to hand back 1 and let the caller see the cost
-    in :func:`describe_column_cost`.  The UPPER one bites whenever
-    ``tile_bytes`` is generous: measured 2026-08-15,
-    ``choose_column_budget(480, 16)`` is 30 as the worked example says,
-    but ``choose_column_budget(480, 16, 100*2**20)`` returns **480** — the
-    whole row extent — where the unclamped ratio would give 853.  There
-    are only ``n_mu`` columns to read.  The clamp used to be absent from
-    the published form, so a caller that sized an ``n_cols_buffer`` off it
-    and passed a large budget was refused by
-    :func:`read_w_columns_collective` (audit §E.3 item 5).
+    globally (one full row axis sharded 1-D over ``px`` ranks, ``n_cols``
+    columns, all of ω).  In addition to the single-tile ``one_tile_bytes``
+    (or explicit ``tile_bytes``) bound, when ``room_bytes`` is supplied (or
+    when ``tile_bytes`` is omitted), the per-rank working set of the column
+    block PLUS its pole outputs (``(n_omega + 2 * n_poles) * ceil(N_mu / px) *
+    n_cols * itemsize``, defaulting ``2 * n_poles = n_omega``) is capped at
+    ``min(0.25 * room_bytes, scaled_tile_bytes(room_bytes))`` (or ``TILE_BYTES``
+    when ``room_bytes`` is omitted), preventing the ``O(sqrt(P))`` giant-supercell
+    OOM cliff at ``N_mu = 200k, P = 144`` while preserving exact small/medium
+    tile budgets (e.g. ``choose_column_budget(480, 16) == 30``).
 
     Parameters
     ----------
@@ -1379,16 +1366,28 @@ def choose_column_budget(n_mu, n_omega, tile_bytes=None,
         the leading axis is that a fit reads all of ω for a few columns,
         never all columns for a few ω.
     tile_bytes
-        Budget.  Defaults to :func:`one_tile_bytes`.  Pass a larger one
-        to spend more deliberately; the reader will say so in its
-        refusal either way.
+        Optional global byte budget.  Defaults to :func:`one_tile_bytes`.
+    itemsize
+        Bytes per complex element (default 16 for complex128).
+    room_bytes
+        Optional per-rank available device room in bytes.  Caps per-rank
+        input + pole output working set to ``<= min(0.25 * room_bytes,
+        scaled_tile_bytes(room_bytes))`` for strict ``O(1)`` weak scaling.
+    px
+        Number of ranks sharding the row axis ``μ`` (default ``1``).
+    n_poles
+        Optional pole count per element (``Ω_p`` and ``B_p`` outputs);
+        defaults to ``n_omega / 2`` so working set covers input + outputs.
     """
     n_mu = int(n_mu)
     n_omega = int(n_omega)
+    px_i = int(px)
     if n_mu < 1 or n_omega < 1:
         raise ValueError(
             f"choose_column_budget: n_mu and n_omega must be positive; "
             f"got n_mu={n_mu}, n_omega={n_omega}")
+    if px_i < 1:
+        raise ValueError(f"choose_column_budget: px must be >= 1; got {px_i}")
     budget = one_tile_bytes(n_mu, itemsize) if tile_bytes is None \
         else int(tile_bytes)
     if budget < 1:
@@ -1396,11 +1395,39 @@ def choose_column_budget(n_mu, n_omega, tile_bytes=None,
             f"choose_column_budget: tile_bytes must be positive; got "
             f"{budget}")
     per_col = n_omega * n_mu * int(itemsize)
-    return max(1, min(n_mu, budget // per_col))
+    n_cols = max(1, min(n_mu, budget // per_col))
+    if room_bytes is not None or tile_bytes is None:
+        from runtime.tiles import TILE_BYTES, scaled_tile_bytes
+        rows_local = -(-n_mu // px_i)
+        work_slots = (
+            (n_omega + 2 * max(0, int(n_poles)))
+            if n_poles is not None else (2 * n_omega)
+        )
+        per_col_rank = max(1, work_slots * rows_local * int(itemsize))
+        if room_bytes is not None:
+            room_f = float(room_bytes)
+            if room_f > 0.0:
+                cap_rank = max(1, min(int(0.25 * room_f), int(scaled_tile_bytes(room_f))))
+            else:
+                cap_rank = int(scaled_tile_bytes(None))
+        else:
+            cap_rank = int(TILE_BYTES)
+        n_cols_rank = max(1, min(n_mu, cap_rank // per_col_rank))
+        n_cols = min(n_cols, n_cols_rank)
+    return n_cols
 
 
-def describe_column_cost(n_mu, n_omega, n_cols, tile_bytes=None,
-                         itemsize=COMPLEX128_BYTES):
+def describe_column_cost(
+    n_mu,
+    n_omega,
+    n_cols,
+    tile_bytes=None,
+    itemsize=COMPLEX128_BYTES,
+    *,
+    room_bytes=None,
+    px: int = 1,
+    n_poles: int | None = None,
+):
     """The budget arithmetic as a sentence, for refusals and for logs.
 
     Separate from the refusal so the same numbers can be printed by a
@@ -1423,7 +1450,10 @@ def describe_column_cost(n_mu, n_omega, n_cols, tile_bytes=None,
     budget = one_tile_bytes(n_mu, itemsize) if tile_bytes is None \
         else int(tile_bytes)
     cost = n_omega * n_mu * n_cols * itemsize
-    allowed = choose_column_budget(n_mu, n_omega, tile_bytes, itemsize)
+    allowed = choose_column_budget(
+        n_mu, n_omega, tile_bytes, itemsize,
+        room_bytes=room_bytes, px=px, n_poles=n_poles,
+    )
     budget_terms = (f"one (N_mu, N_mu) tile, {n_mu}*{n_mu}*{itemsize} B = "
                     if tile_bytes is None else "")
     return (
@@ -1492,7 +1522,7 @@ def _column_span(cols):
 
 
 def _validate_column_request(header, q, mu_cols, tile_bytes, where,
-                             *, require_ready=True):
+                             *, require_ready=True, room_bytes=None, px=1):
     """The refusal set both all-frequency column readers share.
 
     Returns ``(iq, cols, budget)`` — the checked q index, the
@@ -1503,12 +1533,23 @@ def _validate_column_request(header, q, mu_cols, tile_bytes, where,
     n_mu = int(header["n_mu"])
     n_omega = int(header["n_omega"])
     cols = normalise_columns(mu_cols, n_mu)
-    budget = choose_column_budget(n_mu, n_omega, tile_bytes)
+    budget = choose_column_budget(
+        n_mu, n_omega, tile_bytes, room_bytes=room_bytes, px=px,
+    )
+    if room_bytes is None and tile_bytes is None:
+        from runtime.tiles import MAX_SCALED_TILE_BYTES
+        budget = max(
+            budget,
+            choose_column_budget(
+                n_mu, n_omega, None,
+                room_bytes=float(MAX_SCALED_TILE_BYTES) / 0.03, px=px,
+            ),
+        )
     if int(cols.size) > budget:
         raise ValueError(
             f"{where}: refusing {int(cols.size)} columns.  " +
             describe_column_cost(n_mu, n_omega, int(cols.size),
-                                 tile_bytes) +
+                                 tile_bytes, room_bytes=room_bytes, px=px) +
             f"  A block spanning all {n_omega} frequencies is priced to "
             f"be ONE of the small number of W_q(μ,ν) copies that fit at "
             f"once; pass tile_bytes= to raise the budget deliberately, "
@@ -3460,8 +3501,11 @@ class WColumnReader:
                 f"available={sorted(self.headers)}")
         header = self.headers[key]
         n_mu, n_omega = int(header["n_mu"]), int(header["n_omega"])
+        px_mesh = int(self.mesh_xy.shape["x"]) if getattr(self, "mesh_xy", None) is not None else 1
         iq, cols, budget = _validate_column_request(
-            header, q, mu_cols, tile_bytes, f"WColumnReader.read({key!r})")
+            header, q, mu_cols, tile_bytes, f"WColumnReader.read({key!r})",
+            px=px_mesh,
+        )
         lo, _, sel = _column_span(cols)
         if sel is not None:
             raise ValueError(

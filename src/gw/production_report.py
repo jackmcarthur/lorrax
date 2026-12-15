@@ -445,11 +445,6 @@ def parameter_rows(config) -> list[ParameterRow]:
     return rows
 
 
-def numerical_parameter_rows(config) -> list[tuple[str, str]]:
-    """Backward-compatible 2-tuple view of :func:`parameter_rows`."""
-    return [(r.name, r.value) for r in parameter_rows(config)]
-
-
 def restart_line(config, tensors_file) -> str:
     """One-line ISDF basis / restart summary for the METHOD block."""
     name = os.path.join("tmp", os.path.basename(str(tensors_file))) if tensors_file else None
@@ -1159,32 +1154,6 @@ def log_stage_row(label: str, value: str, *, stage: str = "detail") -> None:
 
 
 # ── setup blocks: AUXILIARY INPUT FILES, ELECTRONIC STRUCTURE, BAND WINDOWS ──
-def input_file_lines(rows) -> list[str]:
-    """The AUXILIARY INPUT FILES table: ``file / bands / k storage / status``.
-
-    ``rows`` are 4-tuples ``(file, bands, k storage, status)`` (or legacy
-    5-tuples ``(file, bands, k grid, spinor, check)``, converted cleanly).
-    """
-    norm = []
-    for row in rows:
-        if len(row) == 5:
-            norm.append((row[0], row[1], row[2], row[4]))
-        else:
-            norm.append(tuple(row[:4]))
-    header = ("file", "bands", "k storage", "status")
-    widths = [max([len(header[i])] + [len(str(row[i])) for row in norm])
-              for i in range(3)]
-    widths = [max(w, minimum) for w, minimum in zip(widths, (16, 12, 14))]
-    column = 2 + sum(w + 1 for w in widths)
-    lines = table_lines(header, [], widths=(*widths, 0), align="llll")
-    for row in norm:
-        cells = [str(cell) for cell in row]
-        status = wrap_value(cells[3], first_col=column)
-        lines += table_lines(header, [(*cells[:3], status[0])], widths=(*widths, 0),
-                             align="llll")[2:] + status[1:]
-    return lines
-
-
 def _same_path(a, b) -> bool:
     """Whether two paths name the same file (both unset counts as different)."""
     if not a or not b:

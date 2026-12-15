@@ -1102,8 +1102,11 @@ def test_w27c_5_planner_scaling_and_face_fallback(monkeypatch):
         )
         assert isinstance(sig_plan, SigmaSubTile2DPlan), f"Sigma {name} failed to return plan"
         assert sig_plan.is_2d_axis, f"Sigma {name} fell back to face instead of 2D axis! plan={sig_plan}"
-        assert 1 <= sig_plan.n_col_slabs <= sig_plan.n_row_slabs, (
-            f"Sigma {name} violated N_nu <= N_mu: {sig_plan.n_row_slabs}x{sig_plan.n_col_slabs}"
+        assert sig_plan.n_row_slabs >= 1 and sig_plan.n_col_slabs >= 1 and (
+            sig_plan.n_row_slabs * sig_plan.n_col_slabs >= 2
+        ), f"Sigma {name} invalid 2D sub-tile grid: {sig_plan.n_row_slabs}x{sig_plan.n_col_slabs}"
+        assert min(sig_plan.S_rows, sig_plan.S_cols) * ns >= 128, (
+            f"Sigma {name} starved sub-tile below 128: {sig_plan.S_rows}x{sig_plan.S_cols}"
         )
 
         chi_plan = choose_chi_subtile_2d(
@@ -1122,8 +1125,11 @@ def test_w27c_5_planner_scaling_and_face_fallback(monkeypatch):
         assert isinstance(chi_plan, ChiSubTile2DPlan), (
             f"chi0 {name} failed to select 2D sub-tile axis! got={chi_plan}"
         )
-        assert 1 <= chi_plan.n_col_slabs <= chi_plan.n_row_slabs, (
-            f"chi0 {name} violated N_nu <= N_mu: {chi_plan.n_row_slabs}x{chi_plan.n_col_slabs}"
+        assert chi_plan.n_row_slabs >= 1 and chi_plan.n_col_slabs >= 1 and (
+            chi_plan.n_row_slabs * chi_plan.n_col_slabs >= 2
+        ), f"chi0 {name} invalid 2D sub-tile grid: {chi_plan.n_row_slabs}x{chi_plan.n_col_slabs}"
+        assert min(chi_plan.S_rows, chi_plan.S_cols) * ns >= 128, (
+            f"chi0 {name} starved sub-tile below 128: {chi_plan.S_rows}x{chi_plan.S_cols}"
         )
 
     # Clean fallback to "face" when col_cuts == () (indivisible column orbit) and psi_1 exceeds room!
@@ -1316,9 +1322,10 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
         complex_contour=False, real_times=True, out_host_spill=True,
         budget_bytes=63.4e9, F_bytes=F_80,
     )
-    # With P1-2's 84% headroom target on 2x F_80 (14.6 GB), Sigma picks (3, 2, 192) to stay < 84% of 63.4 GB.
+    # With P1-2's 84% headroom target on 2x F_80 (14.6 GB), Sigma picks (3, 2, 192) to stay < 84% of 63.4 GB,
+    # and floor-rounded plan_windows (Scout #1 #11) keeps chi0 strictly within budget at (2, 2, 176).
     assert (sp80.n_row_slabs, sp80.n_col_slabs, sp80.R) == (3, 2, 192)
-    assert (cp80.n_row_slabs, cp80.n_col_slabs, cp80.R) == (2, 2, 192)
+    assert (cp80.n_row_slabs, cp80.n_col_slabs, cp80.R) == (2, 2, 176)
 
     # SF-2: MEMORY PLAN models 2D sub-tile "axis" as O(1) with 0.0 B parity vs stage_inventory
     deck80 = inv.Deck(
@@ -1331,8 +1338,8 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
     chi_res_gpu = inv.chi0_route(deck80, 16, budget=80.0e9, mesh_shape=(4, 4), v_on_host=False, platform="CUDA")
     assert chi_res_gpu["layout"] == "axis" and chi_res_gpu.get("subtile_2d") is not None
     chi_host_gpu = inv.chi0_route(deck80, 16, budget=63.4e9, mesh_shape=(4, 4), v_on_host=True, platform="CUDA")
-    # Wave 28B 1x psi_parent frees -7.30 GB so the faster area-4 (4, 1) grid (1 col gather) fits cleanly (< 84%).
-    assert chi_host_gpu["layout"] == "axis" and chi_host_gpu.get("subtile_2d") == (4, 1)
+    # Balanced area-4 (2, 2) grid fits cleanly (< 84%) under Scout #1 #11's balanced grid sort.
+    assert chi_host_gpu["layout"] == "axis" and chi_host_gpu.get("subtile_2d") == (2, 2)
     prices80 = inv.stage_prices(
         deck80, 16, budget=63.4e9, platform="CUDA", mesh_shape=(4, 4), linalg="distributed",
     )
@@ -1787,12 +1794,16 @@ def test_w27d_4_rocm_kconv_scratch_kin_ion_plan_bse_force_face_and_cleanups(monk
     mpa_sigma.clear_w_loads()
     assert len(w_isdf._CHI_PRECOMPILED_SUBTILE_ROOM) == 0
 
-    # 5) SF-C: bse_setup re-evaluates _force_face after skipping WS-box fold
+    # 5) SF-C: bse_setup re-evaluates _force_face via should_force_face_route after skipping WS-box fold
+    from bandstructure._chunk_eval import should_force_face_route
     bse_src = inspect.getsource(bse_setup)
     idx_skip = bse_src.index("if not use_grid_fft:")
     tail = bse_src[idx_skip:idx_skip + 1200]
-    assert "_force_face = bool(use_low_mem_eigh) or (" in tail
-    assert "analytic_qbat_new > 0.90 * _qbat_room_f" in tail
+    assert "_force_face = should_force_face_route(" in tail
+    assert "analytic_qbat_new, _qbat_room_f, use_low_mem_eigh=use_low_mem_eigh" in tail
+    assert should_force_face_route(1.0, 100.0, use_low_mem_eigh=True) is True
+    assert should_force_face_route(91.0, 100.0, use_low_mem_eigh=False) is True
+    assert should_force_face_route(89.0, 100.0, use_low_mem_eigh=False) is False
 
     # 6) NICE-1: broadcast_from_process upcasts np.bool_ -> np.uint8 around psum_replicate
     seen_dtypes: list[np.dtype] = []

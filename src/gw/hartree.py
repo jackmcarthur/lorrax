@@ -400,18 +400,6 @@ class ExactHartreeMatrices(NamedTuple):
     tt_metric_sign: float
 
 
-def _agreed_room_bytes() -> int | None:
-    """Return non-negative process-agreed live device room in bytes, or ``None``."""
-    from lxkit import memory
-    try:
-        val = int(memory.room(bucketed=False))
-    except (KeyError, RuntimeError):
-        return None
-    except Exception:
-        return None
-    return max(0, int(val))
-
-
 def _k_sub_spec(k_spec, k0: int, k1: int):
     """Slice a star-wedge ``k_spec`` to rows ``[k0, k1)`` for ``WfnLoader.load``."""
     from wfn_loader import IBZRows
@@ -654,7 +642,8 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     nb_load = max(int(nb), density_band_stop)
     grid = tuple(int(s) for s in meta.fft_grid)
     gtab = padded_gvectors(wfn, k=k_spec)
-    agreed_room = _agreed_room_bytes()
+    from lxkit import memory as _lx_mem
+    agreed_room = _lx_mem.room_or_none(bucketed=False)
     # Scalar charge-only Hartree on a bispinor meta only ever reads the leading
     # Pauli charge block (charge_ns=2): avoid loading or holding dead small
     # components alongside psi_charge.

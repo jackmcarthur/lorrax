@@ -593,27 +593,30 @@ class _WfnContigBandPrefetcher:
         b_hi_in_file = min(b_hi_i, file_nb)
         if b_lo_i >= b_hi_in_file:
             return None
+        from runtime.padding import padded_axis
+
         nb_total = b_hi_i - b_lo_i
         raw_target = max(nb_total, int(pad_to)) if pad_to is not None else nb_total
-        nb_padded = (
-            -(-raw_target // self._p_band) * self._p_band
-            if self._p_band > 1 else raw_target
-        )
+        nb_out = padded_axis(
+            raw_target, self._p_band, name="WfnLoader.prefetch.band",
+        ).carrier
         world = int(self._loader._mesh.size)
         ns = int(self._loader.nspinor)
         ngkmax = int(self._loader.ngkmax)
         n_reads = int(self._ibz_unique_sorted.size)
         n_k = int(self._position_in_reads.size)
         if self._unfold:
-            if nb_padded % world != 0:
-                nb_padded = -(-nb_padded // world) * world
-            global_shape = (nb_padded, ns, n_reads, ngkmax, 2)
+            nb_read = padded_axis(
+                nb_out, world, name="WfnLoader.prefetch.unfold_band",
+            ).carrier
+            global_shape = (nb_read, ns, n_reads, ngkmax, 2)
             read_sharding = NamedSharding(
                 self._loader._mesh, P(("x", "y"), None, None, None, None),
             )
             band_axis = 0
         else:
-            global_shape = (n_k, nb_padded, ns, ngkmax)
+            nb_read = nb_out
+            global_shape = (n_k, nb_read, ns, ngkmax)
             read_sharding = self._named_sharding
             band_axis = 1
         dev_tasks = self._loader._contig_dev_band_tasks(
@@ -657,12 +660,14 @@ class _WfnContigBandPrefetcher:
             stripe_pool=self._loader._ensure_contig_io_pool(),
         )
         self._in_flight = fut
-        return (fut, global_shape, read_sharding, nb_padded)
+        return (fut, global_shape, read_sharding, nb_read, nb_out)
 
-    def get(self, token) -> jax.Array:
+    def get(self, token) -> jax.Array | None:
+        if token is None:
+            return None
         from common.collectives import HostSpill, agree_io_error, restore_from_host
 
-        fut, global_shape, read_sharding, nb_padded = token
+        fut, global_shape, read_sharding, nb_read, nb_out = token
         if self._in_flight is fut:
             self._in_flight = None
         read_err: BaseException | None = None
@@ -684,21 +689,32 @@ class _WfnContigBandPrefetcher:
         )
         if self._unfold:
             world = int(self._loader._mesh.size)
+            read_out_sharding = (
+                NamedSharding(self._loader._mesh, P(None, ("x", "y"), None, None))
+                if nb_read != nb_out else self._named_sharding
+            )
             psi = self._loader._phdf5_unfold_and_shard(
                 arr,
                 k_idxs=self._k_idxs,
                 unfold=True,
                 n_reads=int(self._ibz_unique_sorted.size),
                 n_k=int(self._position_in_reads.size),
-                bands_per_rank=nb_padded // world,
+                bands_per_rank=nb_read // world,
                 ns=int(self._loader.nspinor),
                 ngkmax=int(self._loader.ngkmax),
                 position_in_reads=self._position_in_reads,
-                out_sharding=self._named_sharding,
+                out_sharding=read_out_sharding,
                 phase_rows=self._phase_rows,
             )
             if hasattr(arr, "delete") and not arr.is_deleted():
                 arr.delete()
+            if nb_read != nb_out:
+                psi_out = _phdf5_reshard_and_slice_kernel(
+                    self._loader._mesh, self._named_sharding.spec, nb_out,
+                )(psi)
+                if psi_out is not psi and hasattr(psi, "delete") and not psi.is_deleted():
+                    psi.delete()
+                psi = psi_out
         else:
             psi = arr
         if self._bispinor:
@@ -2882,7 +2898,15 @@ class WfnLoader:
                     window_axis=2,
                     dtype=np.float64,
                 ))
-            cnk_at_ibz = jnp.concatenate(k_parts, axis=2)
+            if len(k_parts) == 1:
+                cnk_at_ibz = k_parts[0]
+            else:
+                cnk_at_ibz = _phdf5_concat_k_parts_kernel(
+                    self._mesh, len(k_parts),
+                )(*k_parts)
+                for _kp in k_parts:
+                    if _kp is not cnk_at_ibz and hasattr(_kp, "delete") and not _kp.is_deleted():
+                        _kp.delete()
         else:
             cnk_at_ibz = slab_io.read_slabs(
                 "wfns/coeffs",
@@ -3555,6 +3579,18 @@ def _phdf5_reshard_and_slice_kernel(
         return psi[:, :nb_out, :, :]
 
     return jax.jit(_slice, out_shardings=out_sharding)
+
+
+@functools.lru_cache(maxsize=32)
+def _phdf5_concat_k_parts_kernel(mesh: Mesh, n_parts: int):
+    """Concatenate world-band-sharded PHDF5 IBZ k-window parts along axis 2."""
+    del n_parts
+    out_sharding = NamedSharding(mesh, P(("x", "y"), None, None, None, None))
+
+    def _concat(*parts):
+        return jnp.concatenate(parts, axis=2)
+
+    return jax.jit(_concat, out_shardings=out_sharding)
 
 
 @functools.lru_cache(maxsize=None)

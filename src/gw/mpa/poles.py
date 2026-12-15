@@ -37,7 +37,12 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common import collectives as _coll
 from common.log import get_logger
-from file_io._rank_local_scratch import RankLocalScratchFile, align_bytes, detach_host_array
+from file_io._rank_local_scratch import (
+    RankLocalScratchFile,
+    RankLocalScratchMixin,
+    align_bytes,
+    detach_host_array,
+)
 from runtime.env_flags import ANNOUNCED as _ENV_ANNOUNCED, ENV_FALSE, ENV_TRUE
 
 log = get_logger(__name__)
@@ -311,8 +316,10 @@ class _ScratchBorrowView:
 # ---------------------------------------------------------------------------
 
 
-class DiskPoleStore:
+class DiskPoleStore(RankLocalScratchMixin):
     """Rank-local binary POSIX scratch store holding GN/HL-PPM or MPA poles on disk."""
+
+    _scratch_stage_prefix: str = "disk_poles"
 
     def __init__(
         self,
@@ -425,10 +432,6 @@ class DiskPoleStore:
 
     def _is_io_err(self, exc: BaseException) -> bool:
         return isinstance(exc, OSError) or exc is self._scratch.worker_err
-
-    @property
-    def scratch_dir(self) -> str:
-        return self._scratch.scratch_dir
 
     @property
     def posix_write_active(self) -> bool:
@@ -1127,31 +1130,15 @@ class DiskPoleSource:
     ) -> "DiskPoleSource":
         """Fused 1-pass live-pole + logical-centroid mask + finite/half-plane validation."""
         from gw.mpa.sigma import _cpu_pool_workers, _validate_pole_chunk
-        from runtime.padding import padded_mu_extent
+        from gw.mpa.sigma_pole_source import _resolve_logical_mu_mask
 
         n_mu = int(axis.logical if n_mu_logical is None else n_mu_logical)
         n_mu_pad = int(store.n_mu_pad)
-        if already_packed and active_mask is not None:
-            mask_np = np.asarray(active_mask, dtype=bool)
-            if mask_np.ndim != 1 or (n_mu_pad, n_mu_pad) != (mask_np.size, mask_np.size):
-                raise ValueError(
-                    f"DiskPoleSource: packed mu extent {(n_mu_pad, n_mu_pad)} does not match "
-                    f"active_mask length {mask_np.size}"
-                )
-            if int(np.count_nonzero(mask_np)) != n_mu:
-                raise ValueError(
-                    f"DiskPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
-                    f"active slots; expected n_mu = {n_mu}"
-                )
-            mask_1d = mask_np
-        else:
-            n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
-            if (n_mu_pad, n_mu_pad) != (n_pad, n_pad):
-                raise ValueError(
-                    f"DiskPoleSource: mu extent {(n_mu_pad, n_mu_pad)} is not the store's "
-                    f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}"
-                )
-            mask_1d = np.arange(n_pad) < n_mu
+        mask_1d, _ = _resolve_logical_mu_mask(
+            (n_mu_pad, n_mu_pad), n_mu, mesh_xy,
+            already_packed=already_packed, active_mask=active_mask, axis=axis,
+            label="DiskPoleSource",
+        )
 
         idx_map = store.sharding_3d.addressable_devices_indices_map(store.shape)
         dev_masks = {
@@ -1365,99 +1352,37 @@ class DiskPoleSource:
         self, branches, *, regularization_width_ry, edge_factor, extra_edges=None,
     ):
         """Exact streaming pole census over ``DiskPoleSource`` (0 B retained pole RAM)."""
-        from gw.mpa.sigma import _census_pole_chunk, _cpu_pool_workers, pole_edge_selectors
-        from gw.mpa.sigma_windows import _geometry
+        from gw.mpa.sigma_pole_source import _run_pole_census_reduction
 
         if self._released:
             raise RuntimeError("DiskPoleSource: poles were already released")
-        _omega_max, _eta, _edges, selectors = _geometry(branches, regularization_width_ry, edge_factor)
-        if extra_edges:
-            for edge in extra_edges:
-                for key, sel_b in pole_edge_selectors(edge):
-                    selectors[key] = sel_b
-        sel_names = tuple(selectors.keys())
-        sel_bounds = tuple(np.asarray(selectors[k], dtype=np.float64) for k in sel_names)
-        real_g_ok = tuple(bool(0.0 >= b[2] and 0.0 > b[3] and 0.0 < b[4] and 0.0 <= b[5]) for b in sel_bounds)
-        n_sel = len(sel_names)
         fields = ("Omega", "B", "B_odd") if self._store.ordered else ("Omega", "B")
         strip_cap = min(self._store.read_strip_cap_bytes, 128 * 1024 * 1024)
 
         out_summaries = []
         for p_i in range(self.n_poles):
-            nf_om = nf_b = nf_d = nf_bres = n_bad = 0
-            has_sel = np.zeros(n_sel, dtype=bool)
-            a_min = np.full(n_sel, np.inf, dtype=np.float64)
-            a_max = np.full(n_sel, -np.inf, dtype=np.float64)
-            g_min = np.full(n_sel, np.inf, dtype=np.float64)
-            g_max = np.full(n_sel, -np.inf, dtype=np.float64)
-            read_err: BaseException | None = None
-            try:
+            def _iter_strips(_p: int = p_i):
                 for q in range(self.n_q):
-                    for _r0, _r1, strip in self._store.iter_q_row_strips(q, fields=fields, p_idx=p_i, strip_bytes=strip_cap):
-                        tasks, total_bytes = _build_pole_chunk_tasks(strip["Omega"], strip["B"], strip.get("B_odd"))
-                        for (
-                            c_nf_om, c_nf_b, c_nf_d, c_nf_bres, c_n_bad,
-                            c_has, c_amin, c_amax, c_gmin, c_gmax,
-                        ) in _run_host_pool_tasks(
-                            lambda t: _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok),
-                            tasks,
-                            _cpu_pool_workers(len(tasks), total_bytes),
-                        ):
-                            nf_om += c_nf_om
-                            nf_b += c_nf_b
-                            nf_d += c_nf_d
-                            nf_bres += c_nf_bres
-                            n_bad += c_n_bad
-                            if n_sel and bool(np.any(c_has)):
-                                has_sel |= c_has
-                                np.minimum(a_min, c_amin, out=a_min)
-                                np.maximum(a_max, c_amax, out=a_max)
-                                np.minimum(g_min, c_gmin, out=g_min)
-                                np.maximum(g_max, c_gmax, out=g_max)
-            except Exception as exc:  # noqa: BLE001
-                if self._store._is_io_err(exc):
-                    read_err = exc
-                else:
-                    raise
+                    for _r0, _r1, strip in self._store.iter_q_row_strips(
+                        q, fields=fields, p_idx=_p, strip_bytes=strip_cap,
+                    ):
+                        yield _build_pole_chunk_tasks(
+                            strip["Omega"], strip["B"], strip.get("B_odd"),
+                        )
 
-            self._store._agree_error(read_err, stage=f"disk_poles.summarize.p{p_i}")
-
-            payload_local = np.empty((n_sel + 1, 5), dtype=np.float64)
-            payload_local[0] = (nf_om, nf_b, nf_d, nf_bres, n_bad)
-            if n_sel:
-                payload_local[1:, 0] = has_sel.astype(np.float64)
-                payload_local[1:, 1], payload_local[1:, 2] = a_min, a_max
-                payload_local[1:, 3], payload_local[1:, 4] = g_min, g_max
-            all_payload = _coll.all_gather_processes(payload_local)
-            counts_glob = np.sum(all_payload[:, 0, :], axis=0, dtype=np.float64)
-            bad_ds = [
-                nm for nm, flg in (("Omega_p", int(counts_glob[0])), ("B_p", int(counts_glob[1])), ("B_odd_p", int(counts_glob[2]) if self._store.ordered else 0))
-                if flg
-            ]
-            if bad_ds:
-                raise ValueError(
-                    f"MPA streamed pole slab contains non-finite payload before window "
-                    f"planning/execution: pole_range=[{p_i},{p_i + 1}), datasets={bad_ds}"
-                )
-            if int(counts_glob[3]):
-                raise ValueError(f"MPA fit contains {int(counts_glob[3])} nonfinite residues")
-            if int(counts_glob[4]):
-                raise ValueError(
-                    f"MPA fit contains {int(counts_glob[4])} unsupported live poles with "
-                    "Re Omega <= 0 or Im Omega > 0"
-                )
-            all_stats = all_payload[:, 1:, :]
-            merged = {
-                name: (
-                    None if not bool(np.any(all_stats[:, s_idx, 0] > 0.5)) else (
-                        float(np.min(all_stats[:, s_idx, 1])),
-                        float(np.max(all_stats[:, s_idx, 2])),
-                        float(np.min(all_stats[:, s_idx, 3])),
-                        float(np.max(all_stats[:, s_idx, 4])),
-                    )
-                )
-                for s_idx, name in enumerate(sel_names)
-            }
+            merged = _run_pole_census_reduction(
+                _iter_strips(),
+                branches,
+                regularization_width_ry=regularization_width_ry,
+                edge_factor=edge_factor,
+                extra_edges=extra_edges,
+                has_odd=self._store.ordered,
+                pole_idx=p_i,
+                io_err_guard=(
+                    self._store._is_io_err,
+                    lambda err, _p=p_i: self._store._agree_error(err, stage=f"disk_poles.summarize.p{_p}"),
+                ),
+            )
             out_summaries.append((p_i, merged))
         return tuple(out_summaries)
 

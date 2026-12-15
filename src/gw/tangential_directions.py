@@ -574,15 +574,35 @@ def leading_response_directions(matrix, width, **kwargs):
     rcond = matrix.shape[-1] * np.finfo(np.float64).eps
 
     def fallback():
-        mat = matrix
-        if herm_sign != 0.0:
-            mat = (herm_fallback(mat) if herm_fallback is not None
-                   else (0.5 * herm_sign) * (mat + jnp.conj(jnp.swapaxes(mat, -1, -2))))
         fb_kwargs = dict(kwargs)
+        face_mode = is_face_stack(matrix)
+        face_real = fb_kwargs.pop("real_rows", None) if face_mode else None
         if min_extent is not None and fb_kwargs.get("column_extent") is not None:
             orig_ce = fb_kwargs["column_extent"]
             fb_kwargs["column_extent"] = lambda w: max(int(orig_ce(w)), int(min_extent))
-        return distrib_la.leading_eigenvectors(mat, width, rcond=rcond, **fb_kwargs)
+
+        def _solve_one(mat_in, sub_w):
+            mat = mat_in
+            if herm_sign != 0.0:
+                mat = (herm_fallback(mat) if herm_fallback is not None
+                       else (0.5 * herm_sign) * (mat + jnp.conj(jnp.swapaxes(mat, -1, -2))))
+            if is_face_stack(mat):
+                return distrib_la.leading_eigenvectors(
+                    mat, sub_w, rcond=rcond, real_rows=None, **fb_kwargs)
+            return distrib_la.leading_eigenvectors(
+                mat, sub_w, rcond=rcond, **fb_kwargs)
+
+        if face_mode:
+            eigh_p = fb_kwargs.get("eigh_plan")
+            mesh_f = None if eigh_p is None else eigh_p.mesh
+            if (mesh_f is not None and matrix.ndim in (3, 4)
+                    and face_real is not None and 0 < int(face_real) < int(matrix.shape[0])):
+                def _run_face(sub_m):
+                    sub_w = (np.asarray(width)[:int(face_real)]
+                             if isinstance(width, (tuple, list, np.ndarray)) else width)
+                    return _solve_one(sub_m, sub_w)
+                return _slice_and_pad_face_real(matrix, int(face_real), _run_face, mesh=mesh_f)
+        return _solve_one(matrix, width)
 
     eigh_plan = kwargs.get("eigh_plan")
     column_extent = kwargs.get("column_extent")
@@ -1522,6 +1542,21 @@ def _rsvd_face_distributed(
 
 
 @lru_cache(maxsize=32)
+def _slice_face_q_3d(mesh, keep_rows: int):
+    """Slice axis 0 prefix ``[:keep_rows]`` of a 3D face stack ``[b, n, r]``."""
+    keep_i = int(keep_rows)
+    spec = P(None, "x", "y")
+
+    def _local(x):
+        return jax.lax.dynamic_slice_in_dim(x, 0, keep_i, axis=0)
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, spec),
+    )
+
+
+@lru_cache(maxsize=32)
 def _pad_face_q_3d(mesh, pad_rows: int):
     """Zero-pad axis 0 of a 3D face stack ``[b, n, r]`` at ``P(None, 'x', 'y')``."""
     pad_i = int(pad_rows)
@@ -1551,6 +1586,51 @@ def _slice_face_q_4d(mesh, keep_rows: int):
     )
 
 
+@lru_cache(maxsize=32)
+def _pad_face_q_4d(mesh, pad_rows: int):
+    """Zero-pad axis 0 of a 4D face stack ``[b, F, n, r]`` at ``P(None, None, 'x', 'y')``."""
+    pad_i = int(pad_rows)
+    spec = P(None, None, "x", "y")
+
+    def _local(x):
+        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0), (0, 0)))
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, spec),
+    )
+
+
+def _slice_and_pad_face_real(W, n_real, fn, *, mesh=None):
+    """Slice a 3D or 4D face stack to ``[:n_real]``, run ``fn``, then zero-pad back."""
+    n_batch = int(W.shape[0])
+    if n_real is None or int(n_real) >= n_batch or int(n_real) <= 0 or W.ndim not in (3, 4):
+        return fn(W)
+    keep = int(n_real)
+    pad_rows = n_batch - keep
+    if mesh is None:
+        mesh = W.sharding.mesh
+    w_sub = _slice_face_q_3d(mesh, keep)(W) if W.ndim == 3 else _slice_face_q_4d(mesh, keep)(W)
+    try:
+        q_sub, s_sub = fn(w_sub)
+    finally:
+        if w_sub is not W and isinstance(w_sub, jax.Array) and not w_sub.is_deleted():
+            w_sub.delete()
+    q_pad = (_pad_face_q_3d(mesh, pad_rows)(q_sub) if q_sub.ndim == 3
+             else _pad_face_q_4d(mesh, pad_rows)(q_sub))
+    if q_pad is not q_sub and isinstance(q_sub, jax.Array) and not q_sub.is_deleted():
+        q_sub.delete()
+    if W.ndim == 3:
+        s_pad = tuple(s_sub) + tuple(np.empty(0, dtype=np.float64) for _ in range(pad_rows))
+    else:
+        n_sub = int(W.shape[1])
+        s_pad = tuple(s_sub) + tuple(
+            tuple(np.empty(0, dtype=np.float64) for _ in range(n_sub))
+            for _ in range(pad_rows)
+        )
+    return q_pad, s_pad
+
+
 def _randomized_right_singular_vectors(
     W, tau, *, eigh_plan, column_extent, multiplet_tol=1e-6, real_rows=None, max_rank=None,
 ):
@@ -1569,16 +1649,16 @@ def _randomized_right_singular_vectors(
     n_batch = int(W.shape[0]) if W.ndim >= 1 else 0
     n_real = n_batch if real_rows is None else min(n_batch, int(real_rows))
 
+    if face_mode and W.ndim in (3, 4) and 0 < n_real < n_batch:
+        return _slice_and_pad_face_real(
+            W, n_real,
+            lambda w_sub: _randomized_right_singular_vectors(
+                w_sub, tau, eigh_plan=eigh_plan, column_extent=column_extent,
+                multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank),
+            mesh=mesh,
+        )
+
     def fallback():
-        if face_mode and W.ndim == 3 and n_real < n_batch:
-            q_sub, s_sub = distrib_la.right_singular_vectors(
-                W[:n_real], tau, eigh_plan=eigh_plan, column_extent=column_extent,
-                multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank)
-            pad_rows = n_batch - n_real
-            q_pad = _pad_face_q_3d(mesh, pad_rows)(q_sub)
-            if q_pad is not q_sub and isinstance(q_sub, jax.Array) and not q_sub.is_deleted():
-                q_sub.delete()
-            return q_pad, tuple(s_sub) + tuple(np.empty(0, dtype=np.float64) for _ in range(pad_rows))
         return distrib_la.right_singular_vectors(
             W, tau, eigh_plan=eigh_plan, column_extent=column_extent,
             multiplet_tol=multiplet_tol,

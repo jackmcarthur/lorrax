@@ -239,39 +239,77 @@ def _g_strip_width(mu_pad, n_valid, mesh, strip_bytes=G_STRIP_BYTES):
     return min(_pad_to(max(int(n_valid), 1), p * p), raw)
 
 
+@functools.lru_cache(maxsize=32)
+def _slice_pad_g_strip(mesh, strip_w: int, pad_w: int):
+    """Cached sharded G-strip slice + optional right zero-pad on ``P(None, 'x', 'y')``."""
+    sw, pw = int(strip_w), int(pad_w)
+    face = _face(mesh)
+    rep = NamedSharding(mesh, P())
+
+    @functools.partial(jax.jit, in_shardings=(face, rep), out_shardings=face)
+    def _cut(zf, g0):
+        chunk = jax.lax.dynamic_slice_in_dim(zf, g0, sw, axis=2)
+        if pw > 0:
+            chunk = jnp.pad(chunk, ((0, 0), (0, 0), (0, pw)))
+        return chunk
+
+    return _cut
+
+
+@functools.lru_cache(maxsize=16)
+def _add_face_donate(mesh):
+    """Cached donated in-place face addition ``acc + part`` on ``P(None, 'x', 'y')``."""
+    face = _face(mesh)
+
+    @functools.partial(jax.jit, donate_argnums=(0,), in_shardings=(face, face), out_shardings=face)
+    def _add(acc, part):
+        return acc + part
+
+    return _add
+
+
 def coulomb_gram(Zf, v, *, mesh, strip_bytes=G_STRIP_BYTES):
     """``V_s = Zᴴ diag(v) Z`` (Ry), ``(1, μ_pad, μ_pad)`` face, from ``Z_f`` and v ``(n_pad,)``.
 
     With every stored-sphere slot this is the bundle's own V_q (the
     normalization gate); on the eps G list it is ``V_ε``.  Streams G in bounded
     strips when ``16 μ n / P > strip_bytes`` so the scaled copy never exceeds
-    one ``strip_bytes``/rank strip (default 256 MiB).
+    one ``strip_bytes``/rank strip (default 256 MiB), padding a ragged tail to
+    constant strip width to avoid a 2nd XLA/SUMMA compile.
     """
+    from common.collectives import device_put_process_local, device_put_process_local_cached
+
     _, conj_scale = _scale_columns(mesh)
+    add_face = _add_face_donate(mesh)
+    rep = NamedSharding(mesh, P())
     mu_pad, n_pad = int(Zf.shape[1]), int(Zf.shape[2])
     ranks = max(int(mesh.devices.size), 1)
     v_arr = np.asarray(v, dtype=np.float64)
     if 16 * mu_pad * n_pad / ranks <= float(strip_bytes):
-        scaled = conj_scale(Zf, jnp.asarray(v_arr, jnp.float64))
+        scaled = conj_scale(Zf, device_put_process_local(np.ascontiguousarray(v_arr), rep))
         out = _pm(scaled, Zf, mesh, transb="T")
         del scaled
         return out
     width = _g_strip_width(mu_pad, n_pad, mesh, strip_bytes=strip_bytes)
-    p = _square_side(mesh)
     acc = None
     for g0 in range(0, n_pad, width):
         g1 = min(g0 + width, n_pad)
-        chunk = Zf[:, :, g0:g1]
-        v_c = v_arr[g0:g1]
-        if (g1 - g0) % p:
-            pad = _pad_to(g1 - g0, p) - (g1 - g0)
-            chunk = jnp.pad(chunk, ((0, 0), (0, 0), (0, pad)))
-            v_c = np.pad(v_c, (0, pad))
-        chunk = _on_face(mesh)(chunk)
-        scaled = conj_scale(chunk, jnp.asarray(v_c, jnp.float64))
+        sw = g1 - g0
+        pw = width - sw
+        g0_dev = device_put_process_local_cached(np.int32(g0), rep)
+        chunk = _slice_pad_g_strip(mesh, sw, pw)(Zf, g0_dev)
+        v_c = np.zeros(width, dtype=np.float64)
+        v_c[:sw] = v_arr[g0:g1]
+        scaled = conj_scale(chunk, device_put_process_local(v_c, rep))
         part = _pm(scaled, chunk, mesh, transb="T")
         del scaled, chunk
-        acc = part if acc is None else (acc + part)
+        if acc is None:
+            acc = part
+        else:
+            acc = add_face(acc, part)
+            if part is not acc and hasattr(part, "delete") and not part.is_deleted():
+                part.delete()
+        del part
     return acc
 
 
@@ -279,27 +317,36 @@ def coulomb_gram_from_z(Z, slots, v_vals, *, mesh, strip_bytes=G_STRIP_BYTES):
     """``V_s = Zᴴ diag(v) Z`` streamed in <= ``strip_bytes``/rank strips directly from ``Z``.
 
     Avoids materializing a full-sphere ``(1, μ_pad, ngk_full)`` face and its
-    scaled copy simultaneously during the bare-Coulomb normalization gate.
+    scaled copy simultaneously during the bare-Coulomb normalization gate,
+    padding any ragged tail to constant ``width`` to avoid a 2nd XLA compile.
     """
+    from common.collectives import device_put_process_local
+
     slots = np.asarray(slots, dtype=np.int32)
     v_vals = np.asarray(v_vals, dtype=np.float64)
     n_valid = int(slots.size)
     mu_pad = int(Z.shape[1])
-    p = _square_side(mesh)
     width = _g_strip_width(mu_pad, n_valid, mesh, strip_bytes=strip_bytes)
     _, conj_scale = _scale_columns(mesh)
+    add_face = _add_face_donate(mesh)
+    rep = NamedSharding(mesh, P())
     acc = None
     for g0 in range(0, max(n_valid, 1), width):
         g1 = min(g0 + width, n_valid)
         s_c = slots[g0:g1]
-        n_pad_c = _pad_to(max(g1 - g0, 1), p)
-        v_c = np.zeros(n_pad_c, dtype=np.float64)
+        v_c = np.zeros(width, dtype=np.float64)
         v_c[: g1 - g0] = v_vals[g0:g1]
-        Zs_c = zeta_face(Z, s_c, mesh=mesh, n_pad=n_pad_c)
-        scaled = conj_scale(Zs_c, jnp.asarray(v_c, jnp.float64))
+        Zs_c = zeta_face(Z, s_c, mesh=mesh, n_pad=width)
+        scaled = conj_scale(Zs_c, device_put_process_local(v_c, rep))
         part = _pm(scaled, Zs_c, mesh, transb="T")
         del scaled, Zs_c
-        acc = part if acc is None else (acc + part)
+        if acc is None:
+            acc = part
+        else:
+            acc = add_face(acc, part)
+            if part is not acc and hasattr(part, "delete") and not part.is_deleted():
+                part.delete()
+        del part
     return acc
 
 

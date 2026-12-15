@@ -1727,42 +1727,17 @@ def _measure_covariance_host_spill(
         raw_max = gpu_stats["max_abs_raw"]
         global_scale = float(np.max(raw_max)) if raw_max.size else 0.0
     else:
-        from common.collectives import QHostSpill, is_disk_spill
+        from common.collectives import iter_q_spill_slots
 
         local_scale = 0.0
-        nq_v = int(V_host.shape[0])
-        if is_disk_spill(V_host):
-            V_host.flush(agree=True)
-            for q in range(nq_v):
-                if q + 1 < nq_v:
-                    V_host.prefetch(q + 1)
-                slot = V_host.get_slot_host(q, agree=True)
-                for buf in slot.values():
-                    if buf.size:
-                        v_max, _ = _scan_max_abs_and_2imag_parallel(buf, want_imag=False)
-                        local_scale = _max_nan_prop(local_scale, v_max)
-                del slot
-        elif isinstance(V_host, QHostSpill):
-            for q in range(nq_v):
-                slot = V_host.q_shards[q]
-                if slot is None:
-                    continue
-                for buf in slot.values():
-                    if buf.size:
-                        v_max, _ = _scan_max_abs_and_2imag_parallel(buf, want_imag=False)
-                        local_scale = _max_nan_prop(local_scale, v_max)
-        else:
-            for q in range(nq_v):
-                v_q = slice_host_spill(V_host, q, q + 1)
-                try:
-                    for sh in getattr(v_q, "addressable_shards", ()):
-                        arr_np = np.asarray(sh.data)
-                        if arr_np.size:
-                            v_max, _ = _scan_max_abs_and_2imag_parallel(arr_np, want_imag=False)
-                            local_scale = _max_nan_prop(local_scale, v_max)
-                finally:
-                    if isinstance(v_q, jax.Array) and not v_q.is_deleted():
-                        v_q.delete()
+        for _q, (slot,) in iter_q_spill_slots(V_host, flush_in=True, skip_missing=True):
+            if not slot:
+                continue
+            for buf in slot.values():
+                if buf.size:
+                    v_max, _ = _scan_max_abs_and_2imag_parallel(buf, want_imag=False)
+                    local_scale = _max_nan_prop(local_scale, v_max)
+            del slot
         global_scale = float(np.max(all_gather_processes(np.asarray([local_scale], dtype=np.float64))))
 
     per_p_budget = max(1, int(ops_budget) // int(keep.size))
@@ -1823,7 +1798,7 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
     """Exact bit-identical host fixed-q TRS projector on ``QHostSpill``, ``QDiskSpill``, or ``HostSpill`` (0 B GPU)."""
     if not policy.trs_measured:
         return V_host, None
-    from common.collectives import HostSpill, QHostSpill, all_gather_processes, is_disk_spill
+    from common.collectives import all_gather_processes, as_q_spill_view, iter_q_spill_slots
     from symmetry_maps import self_negative_q_mask
 
     fixed = np.asarray(self_negative_q_mask(q_full_idx, kgrid=policy.kgrid), dtype=bool)
@@ -1837,31 +1812,18 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
     if not np.any(fixed):
         return V_host, None
 
-    def _host_spill_q_slice(dev, buf):
-        shd = getattr(V_host, "sharding", None)
-        if shd is not None and hasattr(shd, "addressable_devices_indices_map"):
-            idx_map = shd.addressable_devices_indices_map(V_host.shape)
-            if dev in idx_map:
-                return idx_map[dev][0]
-        return slice(0, int(buf.shape[0]))
-
-    disk_backed = is_disk_spill(V_host)
+    v_view = as_q_spill_view(V_host)
     gpu_stats = _valid_vq_gpu_stats(V_host)
     if gpu_stats is not None:
-        # Fast path: GPU already computed per-q max|V| and max(2*|Im(V)|);
-        # skip all non-fixed rows (zero scan of ~90% of V_host) and zero imag
-        # only on the self-negative TRIM rows.
         raw_max = gpu_stats["max_abs_raw"]
         global_scale = float(np.max(raw_max)) if raw_max.size else 0.0
         global_dev = float(np.max(gpu_stats["max_2abs_imag"][fixed]))
         invalidate_stats = False
         fixed_qs = [int(q) for q in np.flatnonzero(fixed)]
-        if disk_backed:
-            V_host.flush(agree=True)
-            for idx_q, q_i in enumerate(fixed_qs):
-                if idx_q + 1 < len(fixed_qs):
-                    V_host.prefetch(fixed_qs[idx_q + 1])
-                slot = V_host.get_slot_host(q_i, agree=True)
+        for q_i, (slot,) in iter_q_spill_slots(
+            v_view, q_indices=fixed_qs, flush_in=True, skip_missing=True,
+        ):
+            if slot:
                 modified = False
                 for dev, buf in list(slot.items()):
                     if buf.size and np.iscomplexobj(buf):
@@ -1871,55 +1833,15 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
                         _zero_imag_inplace_parallel(buf)
                         modified = True
                 if modified:
-                    V_host.put_async(q_i, slot)
-                del slot
-                gpu_stats["max_2abs_imag"][q_i] = 0.0
-                if gpu_stats["n_bad"][q_i] == 0.0:
-                    gpu_stats["max_abs_fin"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
-                    gpu_stats["max_abs_raw"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
-                else:
-                    invalidate_stats = True
-            V_host.flush(agree=True)
-        elif isinstance(V_host, QHostSpill):
-            for q_i in fixed_qs:
-                slot = V_host.q_shards[q_i]
-                if slot is not None:
-                    for dev, buf in list(slot.items()):
-                        if buf.size and np.iscomplexobj(buf):
-                            if not buf.flags.writeable:
-                                buf = np.array(buf, copy=True, order="C")
-                                slot[dev] = buf
-                            _zero_imag_inplace_parallel(buf)
-                gpu_stats["max_2abs_imag"][q_i] = 0.0
-                if gpu_stats["n_bad"][q_i] == 0.0:
-                    gpu_stats["max_abs_fin"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
-                    gpu_stats["max_abs_raw"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
-                else:
-                    invalidate_stats = True
-        elif isinstance(V_host, HostSpill):
-            for sh_i, (dev, buf) in enumerate(list(V_host.shards)):
-                if buf is None or not buf.size or not np.iscomplexobj(buf):
-                    continue
-                local_fixed = fixed[_host_spill_q_slice(dev, buf)]
-                if not np.any(local_fixed):
-                    continue
-                if (not isinstance(buf, np.ndarray)) or (not buf.flags.writeable):
-                    buf = np.array(buf, copy=True, order="C")
-                    V_host.shards[sh_i] = (dev, buf)
-                for loc_q in np.flatnonzero(local_fixed):
-                    _zero_imag_inplace_parallel(buf[int(loc_q)])
-            for q_i in fixed_qs:
-                gpu_stats["max_2abs_imag"][q_i] = 0.0
-                if gpu_stats["n_bad"][q_i] == 0.0:
-                    gpu_stats["max_abs_fin"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
-                    gpu_stats["max_abs_raw"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
-                else:
-                    invalidate_stats = True
-        else:
-            raise TypeError(
-                f"_project_fixed_q_host_spill expects QHostSpill, QDiskSpill, or HostSpill; "
-                f"got {type(V_host).__name__}"
-            )
+                    v_view.put_slot_host(q_i, slot)
+            del slot
+            gpu_stats["max_2abs_imag"][q_i] = 0.0
+            if gpu_stats["n_bad"][q_i] == 0.0:
+                gpu_stats["max_abs_fin"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
+                gpu_stats["max_abs_raw"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
+            else:
+                invalidate_stats = True
+        v_view.flush(agree=True)
         if invalidate_stats:
             try:
                 V_host._vq_gpu_stats = None
@@ -1934,72 +1856,27 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
 
     local_dev = 0.0
     local_scale = 0.0
-    if disk_backed:
-        V_host.flush(agree=True)
-        for q in range(nq):
-            if q + 1 < nq:
-                V_host.prefetch(q + 1)
-            slot = V_host.get_slot_host(q, agree=True)
-            is_fixed = bool(fixed[q])
-            modified = False
-            for dev, buf in list(slot.items()):
-                if buf.size:
-                    want_im = bool(is_fixed and np.iscomplexobj(buf))
-                    s_val, d_val = _scan_max_abs_and_2imag_parallel(buf, want_imag=want_im)
-                    local_scale = _max_nan_prop(local_scale, s_val)
-                    if want_im:
-                        local_dev = _max_nan_prop(local_dev, d_val)
-                        if not buf.flags.writeable:
-                            buf = np.array(buf, copy=True, order="C")
-                            slot[dev] = buf
-                        _zero_imag_inplace_parallel(buf)
-                        modified = True
-            if modified:
-                V_host.put_async(q, slot)
-            del slot
-        V_host.flush(agree=True)
-    elif isinstance(V_host, QHostSpill):
-        for q in range(nq):
-            slot = V_host.q_shards[q]
-            if slot is None:
-                continue
-            is_fixed = bool(fixed[q])
-            for dev, buf in list(slot.items()):
-                if buf.size:
-                    want_im = bool(is_fixed and np.iscomplexobj(buf))
-                    s_val, d_val = _scan_max_abs_and_2imag_parallel(buf, want_imag=want_im)
-                    local_scale = _max_nan_prop(local_scale, s_val)
-                    if want_im:
-                        local_dev = _max_nan_prop(local_dev, d_val)
-                        if not buf.flags.writeable:
-                            buf = np.array(buf, copy=True, order="C")
-                            slot[dev] = buf
-                        _zero_imag_inplace_parallel(buf)
-    elif isinstance(V_host, HostSpill):
-        for sh_i, (dev, buf) in enumerate(list(V_host.shards)):
-            if buf is None or not buf.size:
-                continue
-            buf_np = np.asarray(buf)
-            s_val, _ = _scan_max_abs_and_2imag_parallel(buf_np, want_imag=False)
-            local_scale = _max_nan_prop(local_scale, s_val)
-            if not np.iscomplexobj(buf_np):
-                continue
-            local_fixed = fixed[_host_spill_q_slice(dev, buf_np)]
-            if not np.any(local_fixed):
-                continue
-            if (not isinstance(buf, np.ndarray)) or (not buf.flags.writeable):
-                buf_np = np.array(buf_np, copy=True, order="C")
-                V_host.shards[sh_i] = (dev, buf_np)
-            for loc_q in np.flatnonzero(local_fixed):
-                row = buf_np[int(loc_q)]
-                _, d_val = _scan_max_abs_and_2imag_parallel(row, want_imag=True)
-                local_dev = _max_nan_prop(local_dev, d_val)
-                _zero_imag_inplace_parallel(row)
-    else:
-        raise TypeError(
-            f"_project_fixed_q_host_spill expects QHostSpill, QDiskSpill, or HostSpill; "
-            f"got {type(V_host).__name__}"
-        )
+    for q, (slot,) in iter_q_spill_slots(v_view, flush_in=True, skip_missing=True):
+        if not slot:
+            continue
+        is_fixed = bool(fixed[q])
+        modified = False
+        for dev, buf in list(slot.items()):
+            if buf.size:
+                want_im = bool(is_fixed and np.iscomplexobj(buf))
+                s_val, d_val = _scan_max_abs_and_2imag_parallel(buf, want_imag=want_im)
+                local_scale = _max_nan_prop(local_scale, s_val)
+                if want_im:
+                    local_dev = _max_nan_prop(local_dev, d_val)
+                    if not buf.flags.writeable:
+                        buf = np.array(buf, copy=True, order="C")
+                        slot[dev] = buf
+                    _zero_imag_inplace_parallel(buf)
+                    modified = True
+        if modified:
+            v_view.put_slot_host(q, slot)
+        del slot
+    v_view.flush(agree=True)
     gathered = np.asarray(
         all_gather_processes(np.asarray([local_dev, local_scale], dtype=np.float64)),
         dtype=np.float64,

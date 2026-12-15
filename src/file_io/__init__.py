@@ -52,11 +52,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "coulomb_policy_from_config": ("file_io.tagged_arrays", "coulomb_policy_from_config"),
     "format_coulomb_policy": ("file_io.tagged_arrays", "format_coulomb_policy"),
     "parse_coulomb_policy": ("file_io.tagged_arrays", "parse_coulomb_policy"),
-    "write_restart_state_to_h5": ("file_io.tagged_arrays", "write_restart_state_to_h5"),
-    "write_w0_qmunu_to_h5": ("file_io.tagged_arrays", "write_w0_qmunu_to_h5"),
-    "write_head_scalars_to_h5": ("file_io.tagged_arrays", "write_head_scalars_to_h5"),
-    "write_head_wings_to_h5": ("file_io.tagged_arrays", "write_head_wings_to_h5"),
-    "write_lr_channels_to_h5": ("file_io.tagged_arrays", "write_lr_channels_to_h5"),
     # restart_bundle
     "read_downfold_provenance": ("file_io.restart_bundle", "read_downfold_provenance"),
     "assert_restart_window_matches": ("file_io.restart_bundle", "assert_restart_window_matches"),

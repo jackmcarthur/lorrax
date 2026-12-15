@@ -458,17 +458,22 @@ def _lg_project_csr_tables(stabilizers, qfrac_f64, *, nsp, identity_set,
     )
 
 
-def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
-                               partner_is_untransposed=False, traced_tables=False):
-    """The physical parent pair of one panel: ``(plus, transposed) -> (W, Wt)`` on its parent rows.
+def _build_tangential_lg_realizer(
+    meta, header, q_span, *, mesh_xy, R=None, S_nu=None,
+    col_args: bool = False, tables=None,
+    partner_is_untransposed: bool = False, traced_tables: bool = False,
+):
+    """Unified little-group + fixed-q TRS realizer for full panels, 1D row windows, and 2D sub-tiles.
 
-    Authenticates the store recipe and endpoint locality, then applies the
-    little-group + fixed-q TRS projection. When ``traced_tables=True``, the
-    symmetry/wrap/CSR tables ride as traced device operands (0 MB of inline
-    StableHLO constants) instead of being closed over inside the HLO module.
+    ``R is None`` builds the full-panel realizer (preserving the native FFI fast
+    path when available and optional raw-partner transpose fusion); ``R is not None``
+    builds the orbit-aligned 1D ``(R,)`` or 2D ``(R, S_nu)`` window realizer.
+    When ``traced_tables=True``, symmetry/wrap/CSR tables ride as traced device
+    operands (zero inline HLO constants); ``traced_tables=False`` wraps the same
+    local kernel with closed-over shard-sliced constants.
     """
     from jax import shard_map
-    from symmetry_maps import project_little_group_operator, self_negative_q_mask
+    from symmetry_maps import self_negative_q_mask
     from gw.qgrid_symmetry import tangential_operator_realizer
     from ffi import lg_project as _lg_ffi
 
@@ -477,150 +482,145 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
     _require_local_maps(tables["certificates"])
     policy = tables["policy"]
     qids = np.asarray(header["q_irr_full_idx"])[slice(*q_span)]
-    # Authenticate store recipe, canonical operation typing and identity flag.
-    realize = tangential_operator_realizer(
-        meta, header, q_full_idx=qids, mesh_xy=mesh_xy)
+    realize = tangential_operator_realizer(meta, header, q_full_idx=qids, mesh_xy=mesh_xy)
 
+    is_window = R is not None
+    partner_is_untransposed = (not is_window) and bool(partner_is_untransposed)
     trs_measured = bool(getattr(policy, "trs_measured", True))
-    fixed_mask = (np.asarray(self_negative_q_mask(qids, kgrid=policy.kgrid), dtype=bool)
-                  if trs_measured else np.zeros(qids.size, dtype=bool))
+    fixed_mask = (
+        np.asarray(self_negative_q_mask(qids, kgrid=policy.kgrid), dtype=bool)
+        if trs_measured else np.zeros(qids.size, dtype=bool)
+    )
     has_fixed = bool(np.any(fixed_mask))
     is_identity = bool(getattr(realize, "is_identity", False))
+    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
+    m = int(perm.shape[1])
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    local_rows, nl = m // px, m // py
+    R_i = local_rows if not is_window else int(R)
+    S_nu_i = nl if (not is_window or S_nu is None) else int(S_nu)
+    spec = P(None, "x", "y")
+    base_in = (
+        (spec, spec) if not is_window
+        else ((spec, spec, P(), P(), P(), P(), P(), P()) if col_args else (spec, spec, P(), P(), P()))
+    )
+
+    def _unpack(args):
+        if not is_window:
+            return args[0], args[1], None, None, None, None, None, None
+        if col_args:
+            return args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]
+        return args[0], args[1], args[2], args[3], args[4], None, None, None
+
+    def _mask_live(arr, lo, hi, clo=None, chi=None):
+        if not is_window:
+            return arr
+        rlive = (jnp.arange(R_i) >= lo) & (jnp.arange(R_i) < hi)
+        if col_args:
+            clive = (jnp.arange(S_nu_i) >= clo) & (jnp.arange(S_nu_i) < chi)
+            mask = rlive[None, :, None] & clive[None, None, :]
+        else:
+            mask = rlive[None, :, None]
+        return jnp.where(mask, arr, jnp.zeros((), arr.dtype))
+
+    def _finalize(local_fn, tbl_host, tbl_specs, *, is_id: bool = False, raw_partner: bool = False):
+        if traced_tables:
+            def _traced(*args):
+                return local_fn(*args[:-1], args[-1])
+            fn = jax.jit(shard_map(
+                _traced, mesh=mesh_xy, in_specs=(*base_in, tbl_specs),
+                out_specs=(spec, spec), check_vma=False))
+            fn.lg_tables_host = tbl_host
+            fn.lg_tables_specs = tbl_specs
+        else:
+            def _closed(*args):
+                x_idx, y_idx = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+                local_tbls = tuple(
+                    jax.lax.dynamic_slice_in_dim(jnp.asarray(a), x_idx * local_rows, local_rows, axis=1)
+                    if (len(sp) > 1 and sp[1] == "x") else (
+                        jax.lax.dynamic_slice_in_dim(jnp.asarray(a), y_idx * nl, nl, axis=1)
+                        if (len(sp) > 1 and sp[1] == "y") else jnp.asarray(a)
+                    )
+                    for a, sp in zip(tbl_host, tbl_specs)
+                )
+                return local_fn(*args, local_tbls)
+            fn = jax.jit(shard_map(
+                _closed, mesh=mesh_xy, in_specs=base_in,
+                out_specs=(spec, spec), check_vma=False))
+        fn.is_identity = is_id
+        if not is_window:
+            fn.accepts_raw_partner = raw_partner
+        return fn
+
+    def _identity_realizer():
+        if not is_window:
+            if traced_tables:
+                def realize_pair(plus, transposed, _lg_tables=()):
+                    return plus, transposed
+                realize_pair.lg_tables_host = ()
+                realize_pair.lg_tables_specs = ()
+            else:
+                def realize_pair(plus, transposed):
+                    return plus, transposed
+            realize_pair.is_identity = True
+            realize_pair.accepts_raw_partner = False
+            return realize_pair
+
+        def _id_local(*args):
+            plus, partner, _s, lo, hi, _cs, clo, chi = _unpack(args[:-1])
+            return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+
+        return _finalize(_id_local, (), (), is_id=True)
 
     if is_identity and not has_fixed:
-        if traced_tables:
-            def realize_pair(plus, transposed, _lg_tables=()):
-                return plus, transposed
-            realize_pair.lg_tables_host = ()
-            realize_pair.lg_tables_specs = ()
-        else:
-            def realize_pair(plus, transposed):
-                return plus, transposed
-        realize_pair.is_identity = True
-        realize_pair.accepts_raw_partner = False
-        return realize_pair
+        return _identity_realizer()
 
-    partner_is_untransposed = bool(partner_is_untransposed)
     grid = tuple(int(v) for v in header["grid"])
     qt, operations = header["qirr"], header["operations"]
     nsp = int(qt["n_sym_spatial"])
-
-    if not traced_tables:
-        # Freeze host metadata so project_little_group_operator hits its O(1) cache.
-        meta_kw = dict(
-            q_full_idx=np.array(qids, copy=True),
-            q_irr_frac=np.array(
-                np.stack(np.unravel_index(qids, grid), axis=1)
-                / np.asarray(grid, dtype=np.float64)[None, :], copy=True),
-            sym_mats_k=np.array(operations["rotation"], copy=True),
-            sym_perm=np.array(tables["packed_perm"], dtype=np.int32, copy=True),
-            L_table=np.array(tables["wraps"], dtype=np.int32, copy=True),
-            active_symmetry_rows=np.array(operations["authorized_rows"], dtype=np.int32, copy=True),
-            active_mask=np.array(meta.mu_basis.active_mask, dtype=bool, copy=True),
-        )
-        for arr in meta_kw.values():
-            arr.flags.writeable = False
-
-        def _realize(plus, transposed):
-            return project_little_group_operator(
-                plus, transposed_partner=transposed, kgrid=grid,
-                n_sym_spatial=nsp, mesh=mesh_xy, fixed_q_trs=trs_measured,
-                partner_is_untransposed=partner_is_untransposed, **meta_kw)
-
-        realize_pair = jax.jit(_realize)
-        realize_pair.is_identity = False
-        realize_pair.accepts_raw_partner = partner_is_untransposed
-        return realize_pair
-
     rotations = np.asarray(operations["rotation"])
     active = np.asarray(operations["authorized_rows"], dtype=np.int32)
-    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
     wraps_raw = np.asarray(tables["wraps"])
-    wraps_i32 = (np.ascontiguousarray(wraps_raw, dtype=np.int32)
-                 if wraps_raw.dtype.kind in "iu"
-                 else np.ascontiguousarray(wraps_raw, dtype=np.float64))
-    m = int(perm.shape[1])
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    wraps_dev = (
+        np.ascontiguousarray(wraps_raw, dtype=np.int32)
+        if wraps_raw.dtype.kind in "iu"
+        else np.ascontiguousarray(wraps_raw, dtype=np.float64)
+    )
     b = int(qids.size)
-    qfrac_f64 = np.stack(np.unravel_index(qids, grid), axis=1) / np.asarray(grid, dtype=np.float64)[None, :]
+    qfrac_f64 = np.ascontiguousarray(
+        np.stack(np.unravel_index(qids, grid), axis=1) / np.asarray(grid, dtype=np.float64)[None, :],
+        dtype=np.float64,
+    )
     stabilizers = _lg_stabilizers(qids, grid=grid, rotations=rotations, active=active)
-    identity = [int(s) for s in active if s < nsp
-                and np.array_equal(rotations[s], np.eye(3, dtype=int))
-                and np.array_equal(perm[s], np.arange(m))
-                and np.all(wraps_raw[s] == 0)]
+    identity = [
+        int(s) for s in active if s < nsp
+        and np.array_equal(rotations[s], np.eye(3, dtype=int))
+        and np.array_equal(perm[s], np.arange(m))
+        and np.all(wraps_raw[s] == 0)
+    ]
     counts = np.asarray([rows.size for rows in stabilizers], dtype=np.int32)
     steps = int(counts.max())
     identity_set = set(identity)
     local_x_np = np.ascontiguousarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
     local_y_np = np.ascontiguousarray(tables["certificates"]["y"]["local_perm"], dtype=np.int32)
+    all_id = (steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers))
+
+    if all_id and not has_fixed and not partner_is_untransposed:
+        return _identity_realizer()
+
     wraps_fit_i32 = (
         wraps_raw.dtype.kind in "iu"
         and (wraps_raw.size == 0 or int(np.max(np.abs(wraps_raw))) < (1 << 30))
     )
     can_ffi = (
-        _lg_ffi.is_lg_project_available(mesh_xy)
+        (not is_window)
+        and _lg_ffi.is_lg_project_available(mesh_xy)
         and wraps_fit_i32
         and m % px == 0 and m % py == 0
         and b <= 65535 and ((m // px) + 31) // 32 <= 65535
         and (not partner_is_untransposed or px == py)
     )
-    spec = P(None, "x", "y")
-
-    if steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers):
-        if not has_fixed and not partner_is_untransposed:
-            def realize_pair(plus, transposed, _lg_tables=()):
-                return plus, transposed
-            realize_pair.lg_tables_host = ()
-            realize_pair.lg_tables_specs = ()
-            realize_pair.is_identity = True
-            realize_pair.accepts_raw_partner = False
-            return realize_pair
-        if can_ffi and partner_is_untransposed:
-            csr = _lg_project_csr_tables(
-                stabilizers, qfrac_f64, nsp=nsp, identity_set=identity_set,
-                local_x=local_x_np, local_y=local_y_np, wraps=wraps_raw,
-                fixed_mask=fixed_mask if has_fixed else None)
-            csr_specs = (P(),) * len(csr)
-
-            def _id_ffi(plus, partner, lg_tables):
-                return _lg_ffi.lg_project_local(
-                    plus, partner,
-                    jax.lax.axis_index("x"), jax.lax.axis_index("y"),
-                    *lg_tables, partner_transposed=True)
-
-            realize_pair = jax.jit(shard_map(
-                _id_ffi, mesh=mesh_xy, in_specs=(spec, spec, csr_specs),
-                out_specs=(spec, spec), check_vma=False))
-            realize_pair.lg_tables_host = csr
-            realize_pair.lg_tables_specs = csr_specs
-            realize_pair.is_identity = False
-            realize_pair.accepts_raw_partner = True
-            return realize_pair
-
-        fm_host = (fixed_mask.reshape((-1, 1, 1)),) if has_fixed else ()
-        fm_specs = (P(),) if has_fixed else ()
-
-        def _fixed_only(plus, partner, lg_tables):
-            if partner_is_untransposed:
-                on_diag = jax.lax.axis_index("x") == jax.lax.axis_index("y")
-                partner = jnp.where(on_diag, plus, partner).swapaxes(-1, -2)
-            if not has_fixed:
-                return plus, partner
-            rdtype = jnp.finfo(plus.dtype).dtype
-            avg = jnp.asarray(0.5, rdtype) * (plus + partner)
-            m_a = lg_tables[0]
-            return jnp.where(m_a, avg, plus), jnp.where(m_a, avg, partner)
-
-        realize_pair = jax.jit(shard_map(
-            _fixed_only, mesh=mesh_xy, in_specs=(spec, spec, fm_specs),
-            out_specs=(spec, spec), check_vma=False))
-        realize_pair.lg_tables_host = fm_host
-        realize_pair.lg_tables_specs = fm_specs
-        realize_pair.is_identity = False
-        realize_pair.accepts_raw_partner = partner_is_untransposed
-        return realize_pair
-
-    if can_ffi:
+    if can_ffi and (not all_id or partner_is_untransposed):
         csr = _lg_project_csr_tables(
             stabilizers, qfrac_f64, nsp=nsp, identity_set=identity_set,
             local_x=local_x_np, local_y=local_y_np, wraps=wraps_raw,
@@ -633,41 +633,61 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
                 jax.lax.axis_index("x"), jax.lax.axis_index("y"),
                 *lg_tables, partner_transposed=partner_is_untransposed)
 
-        realize_pair = jax.jit(shard_map(
-            _ffi_local, mesh=mesh_xy, in_specs=(spec, spec, csr_specs),
-            out_specs=(spec, spec), check_vma=False))
-        realize_pair.lg_tables_host = csr
-        realize_pair.lg_tables_specs = csr_specs
-        realize_pair.is_identity = False
-        realize_pair.accepts_raw_partner = partner_is_untransposed
-        return realize_pair
+        return _finalize(_ffi_local, csr, csr_specs, raw_partner=partner_is_untransposed)
+
+    fm_arr = fixed_mask.reshape((-1, 1, 1))
+    if all_id:
+        fm_host = (fm_arr,) if has_fixed else ()
+        fm_specs = (P(),) if has_fixed else ()
+
+        def _fixed_local(*args):
+            plus, partner, _s, lo, hi, _cs, clo, chi = _unpack(args[:-1])
+            lg_tables = args[-1]
+            if partner_is_untransposed:
+                on_diag = jax.lax.axis_index("x") == jax.lax.axis_index("y")
+                partner = jnp.where(on_diag, plus, partner).swapaxes(-1, -2)
+            if has_fixed:
+                rdtype = jnp.finfo(plus.dtype).dtype
+                avg = jnp.asarray(0.5, rdtype) * (plus + partner)
+                m_a = lg_tables[0]
+                plus, partner = jnp.where(m_a, avg, plus), jnp.where(m_a, avg, partner)
+            return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
+
+        return _finalize(_fixed_local, fm_host, fm_specs, raw_partner=partner_is_untransposed)
 
     ops = np.full((steps, b), identity[0] if identity else int(active[0]), dtype=np.int32)
     valid = np.zeros((steps, b), dtype=np.float64)
     for parent, rows in enumerate(stabilizers):
         ops[:rows.size, parent] = rows
         valid[:rows.size, parent] = 1.0 / rows.size
-    segments = _lg_segments(counts, tile_bytes=max(16, 16 * m * m // (px * py)))
-    xla_host = (
-        wraps_i32, wraps_i32, local_x_np, local_y_np,
-        ops, valid, np.ascontiguousarray(qfrac_f64, dtype=np.float64),
-        fixed_mask.reshape((-1, 1, 1)),
-    )
+    segments = _lg_segments(counts, tile_bytes=max(16, 16 * R_i * S_nu_i))
+    xla_host = (wraps_dev, wraps_dev, local_x_np, local_y_np, ops, valid, qfrac_f64, fm_arr)
     xla_specs = (
         P(None, "x", None), P(None, "y", None),
         P(None, "x"), P(None, "y"),
         P(), P(), P(), P(),
     )
 
-    def _xla_local(plus, partner, lg_tables):
-        wx_all, wy_all, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = lg_tables
+    def _xla_local(*args):
+        plus, partner, s, lo, hi, cs, clo, chi = _unpack(args[:-1])
+        wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = args[-1]
         if partner_is_untransposed:
             on_diag = jax.lax.axis_index("x") == jax.lax.axis_index("y")
             partner = jnp.where(on_diag, plus, partner).swapaxes(-1, -2)
-        ml, nl = int(plus.shape[1]), int(plus.shape[2])
+        if is_window:
+            wx_all = jax.lax.dynamic_slice_in_dim(wx_shard.astype(jnp.float64), s, R_i, axis=1)
+            lx_use = jnp.clip(jax.lax.dynamic_slice_in_dim(lx_shard, s, R_i, axis=1) - s, 0, R_i - 1)
+            if col_args:
+                wy_all = jax.lax.dynamic_slice_in_dim(wy_shard.astype(jnp.float64), cs, S_nu_i, axis=1)
+                ly_use = jnp.clip(jax.lax.dynamic_slice_in_dim(ly_shard, cs, S_nu_i, axis=1) - cs, 0, S_nu_i - 1)
+            else:
+                wy_all = wy_shard.astype(jnp.float64)
+                ly_use = ly_shard
+        else:
+            wx_all, wy_all = wx_shard.astype(jnp.float64), wy_shard.astype(jnp.float64)
+            lx_use, ly_use = lx_shard, ly_shard
+        ml, nl_cur = int(plus.shape[1]), int(plus.shape[2])
         cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
-        wx_f = wx_all.astype(jnp.float64)
-        wy_f = wy_all.astype(jnp.float64)
         totals = (jnp.zeros_like(plus),) * 2
         for seg_lo, seg_hi, members in segments:
             whole = len(members) == b
@@ -677,8 +697,8 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
             seg_ops_a = ops_d[seg_lo:seg_hi] if whole else ops_d[seg_lo:seg_hi, sel]
             seg_valid_a = (valid_d[seg_lo:seg_hi] if whole else valid_d[seg_lo:seg_hi, sel]).astype(rdtype)
             seg_q_a = qfrac_d if whole else qfrac_d[sel]
-            seg_phx = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_f[seg_ops_a])).astype(cdtype)
-            seg_phy = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqni->sqn", seg_q_a, wy_f[seg_ops_a])).astype(cdtype)
+            seg_phx = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_all[seg_ops_a])).astype(cdtype)
+            seg_phy = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqni->sqn", seg_q_a, wy_all[seg_ops_a])).astype(cdtype)
             seg_phx, seg_phy = jax.lax.optimization_barrier((seg_phx, seg_phy))
             q_seg = int(sub_plus.shape[0])
 
@@ -690,16 +710,16 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
                 phase_x, phase_y = seg_phx[step_idx], seg_phy[step_idx]
                 p_x = jnp.where(anti[:, None], jnp.conj(phase_x), phase_x)
                 p_y = jnp.where(anti[:, None], phase_y, jnp.conj(phase_y))
-                src_x = lx_shard[rows_op]
-                src_y = ly_shard[rows_op]
-                flat_src = (src_x[:, :, None] * nl + src_y[:, None, :]).reshape(q_seg, -1)
+                src_x = lx_use[rows_op]
+                src_y = ly_use[rows_op]
+                flat_src = (src_x[:, :, None] * nl_cur + src_y[:, None, :]).reshape(q_seg, -1)
                 out = []
                 for transposed, acc in zip((False, True), accs):
                     source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
                               else jnp.where(anti[:, None, None], sub_partner, sub_plus))
                     transformed = jnp.take_along_axis(
                         source.reshape(q_seg, -1), flat_src, axis=1,
-                        mode="promise_in_bounds").reshape(q_seg, ml, nl)
+                        mode="promise_in_bounds").reshape(q_seg, ml, nl_cur)
                     if transposed:
                         transformed = (jnp.conj(p_y)[:, None, :] * transformed) * jnp.conj(p_x)[:, :, None]
                     else:
@@ -717,16 +737,17 @@ def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
             w_out, wt_out = totals
             avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
             totals = (jnp.where(fm_d, avg, w_out), jnp.where(fm_d, avg, wt_out))
-        return totals
+        return _mask_live(totals[0], lo, hi, clo, chi), _mask_live(totals[1], lo, hi, clo, chi)
 
-    realize_pair = jax.jit(shard_map(
-        _xla_local, mesh=mesh_xy, in_specs=(spec, spec, xla_specs),
-        out_specs=(spec, spec), check_vma=False))
-    realize_pair.lg_tables_host = xla_host
-    realize_pair.lg_tables_specs = xla_specs
-    realize_pair.is_identity = False
-    realize_pair.accepts_raw_partner = partner_is_untransposed
-    return realize_pair
+    return _finalize(_xla_local, xla_host, xla_specs, raw_partner=partner_is_untransposed)
+
+
+def _tangential_panel_realizer(meta, header, q_span, *, mesh_xy, tables=None,
+                               partner_is_untransposed=False, traced_tables=False):
+    """The physical parent pair of one panel: ``(plus, transposed) -> (W, Wt)`` on its parent rows."""
+    return _build_tangential_lg_realizer(
+        meta, header, q_span, mesh_xy=mesh_xy, tables=tables,
+        partner_is_untransposed=partner_is_untransposed, traced_tables=traced_tables)
 
 
 def _lg_stabilizers(qids, *, grid, rotations, active):
@@ -838,277 +859,9 @@ def _build_tangential_window_realizer(meta, header, q_span, *, mesh_xy, R, S_nu=
                                       col_args: bool = False, tables=None,
                                       traced_tables: bool = False):
     """Shared little-group + fixed-q TRS realizer for 1D ``R``-row and 2D ``(R, S_nu)`` sub-tiles."""
-    from jax import shard_map
-    from symmetry_maps import self_negative_q_mask
-    from gw.qgrid_symmetry import tangential_operator_realizer
-
-    if tables is None:
-        tables = _tangential_panel_tables(meta, header, q_span, mesh_xy=mesh_xy)
-    _require_local_maps(tables["certificates"])
-    policy = tables["policy"]
-    qids = np.asarray(header["q_irr_full_idx"])[slice(*q_span)]
-    realize = tangential_operator_realizer(meta, header, q_full_idx=qids, mesh_xy=mesh_xy)
-    trs_measured = bool(getattr(policy, "trs_measured", True))
-    fixed_mask = (np.asarray(self_negative_q_mask(qids, kgrid=policy.kgrid), dtype=bool)
-                  if trs_measured else np.zeros(qids.size, dtype=bool))
-    has_fixed = bool(np.any(fixed_mask))
-    is_identity = bool(getattr(realize, "is_identity", False))
-    perm = np.asarray(tables["packed_perm"], dtype=np.int32)
-    m = int(perm.shape[1])
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    local_rows, nl = m // px, m // py
-    R_i = int(R)
-    S_nu_i = nl if S_nu is None else int(S_nu)
-    spec = P(None, "x", "y")
-    base_in = (spec, spec, P(), P(), P(), P(), P(), P()) if col_args else (spec, spec, P(), P(), P())
-
-    def _mask_live(arr, lo, hi, clo=None, chi=None):
-        rlive = (jnp.arange(R_i) >= lo) & (jnp.arange(R_i) < hi)
-        if col_args:
-            clive = (jnp.arange(S_nu_i) >= clo) & (jnp.arange(S_nu_i) < chi)
-            mask = rlive[None, :, None] & clive[None, None, :]
-        else:
-            mask = rlive[None, :, None]
-        return jnp.where(mask, arr, jnp.zeros((), arr.dtype))
-
-    if is_identity and not has_fixed:
-        if traced_tables:
-            if col_args:
-                def _id_local(plus, partner, _s, lo, hi, _cs, clo, chi, _lg_tables):
-                    return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
-            else:
-                def _id_local(plus, partner, _s, lo, hi, _lg_tables):
-                    return _mask_live(plus, lo, hi), _mask_live(partner, lo, hi)
-            fn = jax.jit(shard_map(
-                _id_local, mesh=mesh_xy, in_specs=(*base_in, ()),
-                out_specs=(spec, spec), check_vma=False))
-            fn.lg_tables_host = ()
-            fn.lg_tables_specs = ()
-        else:
-            if col_args:
-                def _id_local(plus, partner, _s, lo, hi, _cs, clo, chi):
-                    return _mask_live(plus, lo, hi, clo, chi), _mask_live(partner, lo, hi, clo, chi)
-            else:
-                def _id_local(plus, partner, _s, lo, hi):
-                    return _mask_live(plus, lo, hi), _mask_live(partner, lo, hi)
-            fn = jax.jit(shard_map(
-                _id_local, mesh=mesh_xy, in_specs=base_in,
-                out_specs=(spec, spec), check_vma=False))
-        fn.is_identity = True
-        return fn
-
-    grid = tuple(int(v) for v in header["grid"])
-    qt, operations = header["qirr"], header["operations"]
-    nsp = int(qt["n_sym_spatial"])
-    rotations = np.asarray(operations["rotation"])
-    active = np.asarray(operations["authorized_rows"], dtype=np.int32)
-    wraps_raw = np.asarray(tables["wraps"])
-    wraps_f64 = np.asarray(wraps_raw, dtype=np.float64)
-    b = int(qids.size)
-    qfrac_f64 = np.stack(np.unravel_index(qids, grid), axis=1) / np.asarray(grid, dtype=np.float64)[None, :]
-    stabilizers = _lg_stabilizers(qids, grid=grid, rotations=rotations, active=active)
-    identity = [int(s) for s in active if s < nsp
-                and np.array_equal(rotations[s], np.eye(3, dtype=int))
-                and np.array_equal(perm[s], np.arange(m))
-                and np.all(wraps_raw[s] == 0)]
-    counts = np.asarray([rows.size for rows in stabilizers], dtype=np.int32)
-    steps = int(counts.max())
-    identity_set = set(identity)
-
-    if steps == 1 and all(int(rows[0]) in identity_set for rows in stabilizers):
-        fm = fixed_mask.reshape((-1, 1, 1))
-        if traced_tables:
-            if col_args:
-                def _fixed_local(plus, partner, _s, lo, hi, _cs, clo, chi, lg_tables):
-                    rdtype = jnp.finfo(plus.dtype).dtype
-                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
-                    m_a = lg_tables[0]
-                    w = jnp.where(m_a, avg, plus)
-                    wt = jnp.where(m_a, avg, partner)
-                    return _mask_live(w, lo, hi, clo, chi), _mask_live(wt, lo, hi, clo, chi)
-            else:
-                def _fixed_local(plus, partner, _s, lo, hi, lg_tables):
-                    rdtype = jnp.finfo(plus.dtype).dtype
-                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
-                    m_a = lg_tables[0]
-                    w = jnp.where(m_a, avg, plus)
-                    wt = jnp.where(m_a, avg, partner)
-                    return _mask_live(w, lo, hi), _mask_live(wt, lo, hi)
-            fn = jax.jit(shard_map(
-                _fixed_local, mesh=mesh_xy, in_specs=(*base_in, (P(),)),
-                out_specs=(spec, spec), check_vma=False))
-            fn.lg_tables_host = (fm,)
-            fn.lg_tables_specs = (P(),)
-        else:
-            if col_args:
-                def _fixed_local(plus, partner, _s, lo, hi, _cs, clo, chi):
-                    rdtype = jnp.finfo(plus.dtype).dtype
-                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
-                    m_a = jnp.asarray(fm)
-                    w = jnp.where(m_a, avg, plus)
-                    wt = jnp.where(m_a, avg, partner)
-                    return _mask_live(w, lo, hi, clo, chi), _mask_live(wt, lo, hi, clo, chi)
-            else:
-                def _fixed_local(plus, partner, _s, lo, hi):
-                    rdtype = jnp.finfo(plus.dtype).dtype
-                    avg = jnp.asarray(0.5, rdtype) * (plus + partner)
-                    m_a = jnp.asarray(fm)
-                    w = jnp.where(m_a, avg, plus)
-                    wt = jnp.where(m_a, avg, partner)
-                    return _mask_live(w, lo, hi), _mask_live(wt, lo, hi)
-            fn = jax.jit(shard_map(
-                _fixed_local, mesh=mesh_xy, in_specs=base_in,
-                out_specs=(spec, spec), check_vma=False))
-        fn.is_identity = False
-        return fn
-
-    ops = np.full((steps, b), identity[0] if identity else int(active[0]), dtype=np.int32)
-    valid = np.zeros((steps, b), dtype=np.float64)
-    for parent, rows in enumerate(stabilizers):
-        ops[:rows.size, parent] = rows
-        valid[:rows.size, parent] = 1.0 / rows.size
-    segments = _lg_segments(counts, tile_bytes=max(16, 16 * R_i * S_nu_i))
-    local_x_np = np.ascontiguousarray(tables["certificates"]["x"]["local_perm"], dtype=np.int32)
-    local_y_np = np.ascontiguousarray(tables["certificates"]["y"]["local_perm"], dtype=np.int32)
-
-    def _run_lg_body(plus, partner, wx_all, wy_all, lx_shifted, ly_shifted,
-                     ops_src, valid_src, qfrac_src, fm_src, lo, hi, clo, chi, *,
-                     arrays_are_device: bool):
-        cdtype, rdtype = plus.dtype, jnp.finfo(plus.dtype).dtype
-        totals = (jnp.zeros_like(plus),) * 2
-        for seg_lo, seg_hi, members in segments:
-            whole = len(members) == b
-            sel = None if whole else jnp.asarray(members, dtype=jnp.int32)
-            sub_plus = plus if whole else plus[sel]
-            sub_partner = partner if whole else partner[sel]
-            if arrays_are_device:
-                seg_ops_a = ops_src[seg_lo:seg_hi] if whole else ops_src[seg_lo:seg_hi, sel]
-                seg_valid_a = (valid_src[seg_lo:seg_hi] if whole else valid_src[seg_lo:seg_hi, sel]).astype(rdtype)
-                seg_q_a = qfrac_src if whole else qfrac_src[sel]
-            else:
-                seg_ops_a = jnp.asarray(ops_src[seg_lo:seg_hi] if whole else ops_src[seg_lo:seg_hi, list(members)])
-                seg_valid_a = jnp.asarray(
-                    valid_src[seg_lo:seg_hi] if whole else valid_src[seg_lo:seg_hi, list(members)], dtype=rdtype)
-                seg_q_a = jnp.asarray(qfrac_src if whole else qfrac_src[list(members)])
-            seg_phx = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqmi->sqm", seg_q_a, wx_all[seg_ops_a])).astype(cdtype)
-            seg_phy = jnp.exp(2j * jnp.pi * jnp.einsum("qi,sqni->sqn", seg_q_a, wy_all[seg_ops_a])).astype(cdtype)
-            seg_phx, seg_phy = jax.lax.optimization_barrier((seg_phx, seg_phy))
-            q_seg = int(sub_plus.shape[0])
-
-            def step(step_idx, accs, sub_plus=sub_plus, sub_partner=sub_partner,
-                     seg_ops_a=seg_ops_a, seg_valid_a=seg_valid_a,
-                     seg_phx=seg_phx, seg_phy=seg_phy, q_seg=q_seg):
-                rows_op, weight = seg_ops_a[step_idx], seg_valid_a[step_idx]
-                anti = rows_op >= nsp
-                phase_x, phase_y = seg_phx[step_idx], seg_phy[step_idx]
-                p_x = jnp.where(anti[:, None], jnp.conj(phase_x), phase_x)
-                p_y = jnp.where(anti[:, None], phase_y, jnp.conj(phase_y))
-                src_x = lx_shifted[rows_op]
-                src_y = ly_shifted[rows_op]
-                flat_src = (src_x[:, :, None] * S_nu_i + src_y[:, None, :]).reshape(q_seg, -1)
-                out = []
-                for transposed, acc in zip((False, True), accs):
-                    source = (jnp.where(anti[:, None, None], sub_plus, sub_partner) if transposed
-                              else jnp.where(anti[:, None, None], sub_partner, sub_plus))
-                    transformed = jnp.take_along_axis(
-                        source.reshape(q_seg, -1), flat_src, axis=1,
-                        mode="promise_in_bounds").reshape(q_seg, R_i, S_nu_i)
-                    if transposed:
-                        transformed = (jnp.conj(p_y)[:, None, :] * transformed) * jnp.conj(p_x)[:, :, None]
-                    else:
-                        transformed = (p_x[:, :, None] * transformed) * p_y[:, None, :]
-                    out.append(acc + weight[:, None, None] * transformed)
-                return tuple(out)
-
-            if whole:
-                totals = jax.lax.fori_loop(0, seg_hi - seg_lo, step, totals, unroll=1)
-            else:
-                parts = jax.lax.fori_loop(0, seg_hi - seg_lo, step, tuple(t[sel] for t in totals), unroll=1)
-                totals = tuple(t.at[sel].set(v, indices_are_sorted=True, unique_indices=True)
-                               for t, v in zip(totals, parts))
-        if has_fixed:
-            w_out, wt_out = totals
-            avg = jnp.asarray(0.5, rdtype) * (w_out + wt_out)
-            totals = (jnp.where(fm_src, avg, w_out), jnp.where(fm_src, avg, wt_out))
-        return _mask_live(totals[0], lo, hi, clo, chi), _mask_live(totals[1], lo, hi, clo, chi)
-
-    if traced_tables:
-        wraps_dev_src = (np.ascontiguousarray(wraps_raw, dtype=np.int32)
-                         if wraps_raw.dtype.kind in "iu"
-                         else np.ascontiguousarray(wraps_raw, dtype=np.float64))
-        row_host = (
-            wraps_dev_src, wraps_dev_src, local_x_np, local_y_np,
-            ops, valid, np.ascontiguousarray(qfrac_f64, dtype=np.float64),
-            fixed_mask.reshape((-1, 1, 1)),
-        )
-        row_specs = (
-            P(None, "x", None), P(None, "y", None),
-            P(None, "x"), P(None, "y"),
-            P(), P(), P(), P(),
-        )
-
-        if col_args:
-            def _lg_local_traced(plus, partner, s, lo, hi, cs, clo, chi, lg_tables):
-                wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = lg_tables
-                wx_all = jax.lax.dynamic_slice_in_dim(wx_shard.astype(jnp.float64), s, R_i, axis=1)
-                wy_all = jax.lax.dynamic_slice_in_dim(wy_shard.astype(jnp.float64), cs, S_nu_i, axis=1)
-                lx_win = jax.lax.dynamic_slice_in_dim(lx_shard, s, R_i, axis=1)
-                ly_win = jax.lax.dynamic_slice_in_dim(ly_shard, cs, S_nu_i, axis=1)
-                lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
-                ly_shifted = jnp.clip(ly_win - cs, 0, S_nu_i - 1)
-                return _run_lg_body(
-                    plus, partner, wx_all, wy_all, lx_shifted, ly_shifted,
-                    ops_d, valid_d, qfrac_d, fm_d, lo, hi, clo, chi, arrays_are_device=True)
-        else:
-            def _lg_local_traced(plus, partner, s, lo, hi, lg_tables):
-                wx_shard, wy_shard, lx_shard, ly_shard, ops_d, valid_d, qfrac_d, fm_d = lg_tables
-                wx_all = jax.lax.dynamic_slice_in_dim(wx_shard.astype(jnp.float64), s, R_i, axis=1)
-                wy_all = wy_shard.astype(jnp.float64)
-                lx_win = jax.lax.dynamic_slice_in_dim(lx_shard, s, R_i, axis=1)
-                lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
-                return _run_lg_body(
-                    plus, partner, wx_all, wy_all, lx_shifted, ly_shard,
-                    ops_d, valid_d, qfrac_d, fm_d, lo, hi, None, None, arrays_are_device=True)
-
-        fn = jax.jit(shard_map(
-            _lg_local_traced, mesh=mesh_xy, in_specs=(*base_in, row_specs),
-            out_specs=(spec, spec), check_vma=False))
-        fn.lg_tables_host = row_host
-        fn.lg_tables_specs = row_specs
-        fn.is_identity = False
-        return fn
-
-    if col_args:
-        def _lg_local(plus, partner, s, lo, hi, cs, clo, chi):
-            x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
-            wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x * local_rows + s, R_i, axis=1)
-            wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), y * nl + cs, S_nu_i, axis=1)
-            lx_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x_np), x * local_rows + s, R_i, axis=1)
-            ly_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y_np), y * nl + cs, S_nu_i, axis=1)
-            lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
-            ly_shifted = jnp.clip(ly_win - cs, 0, S_nu_i - 1)
-            fm_a = jnp.asarray(fixed_mask)[:, None, None]
-            return _run_lg_body(
-                plus, partner, wx_all, wy_all, lx_shifted, ly_shifted,
-                ops, valid, qfrac_f64, fm_a, lo, hi, clo, chi, arrays_are_device=False)
-    else:
-        def _lg_local(plus, partner, s, lo, hi):
-            x, y = jax.lax.axis_index("x"), jax.lax.axis_index("y")
-            wx_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), x * local_rows + s, R_i, axis=1)
-            wy_all = jax.lax.dynamic_slice_in_dim(jnp.asarray(wraps_f64), y * nl, nl, axis=1)
-            lx_win = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_x_np), x * local_rows + s, R_i, axis=1)
-            lx_shifted = jnp.clip(lx_win - s, 0, R_i - 1)
-            ly_shard = jax.lax.dynamic_slice_in_dim(jnp.asarray(local_y_np), y * nl, nl, axis=1)
-            fm_a = jnp.asarray(fixed_mask)[:, None, None]
-            return _run_lg_body(
-                plus, partner, wx_all, wy_all, lx_shifted, ly_shard,
-                ops, valid, qfrac_f64, fm_a, lo, hi, None, None, arrays_are_device=False)
-
-    fn = jax.jit(shard_map(
-        _lg_local, mesh=mesh_xy, in_specs=base_in,
-        out_specs=(spec, spec), check_vma=False))
-    fn.is_identity = False
-    return fn
+    return _build_tangential_lg_realizer(
+        meta, header, q_span, mesh_xy=mesh_xy, R=R, S_nu=S_nu,
+        col_args=col_args, tables=tables, traced_tables=traced_tables)
 
 
 def _tangential_row_realizer(meta, header, q_span, *, mesh_xy, R, tables=None,
@@ -1699,6 +1452,12 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
         from common import collectives as _coll_st
         panel_factors, panel_poles = [], []
         _zero_i32 = np.int32(0)
+
+        def _swap_rel(new_arr, old_arr):
+            if new_arr is not old_arr:
+                _coll_st.release_host_spill(old_arr)
+            return new_arr
+
         if local:
             # Both faces store the same physical b: read per panel (one panel on
             # local route) and free raw/intermediate arrays immediately before
@@ -1714,24 +1473,14 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 if x_sq is not x_raw:
                     _coll_st.release_host_spill(x_raw)
                 del x_raw
-                x_p = batch_layout(x_sq, mesh_xy)
-                if x_p is not x_sq:
-                    _coll_st.release_host_spill(x_sq)
+                x_p = _swap_rel(batch_layout(x_sq, mesh_xy), x_sq)
                 del x_sq
-                pp = batch_layout(p_raw, mesh_xy)
-                if pp is not p_raw:
-                    _coll_st.release_host_spill(p_raw)
+                pp = _swap_rel(batch_layout(p_raw, mesh_xy), p_raw)
                 del p_raw
-                fx = (x_p, None)
                 if chunked:
-                    fx_c = (_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), None)
-                    if fx_c[0] is not x_p:
-                        _coll_st.release_host_spill(x_p)
-                    pp_c = _chunk_major(mesh_xy, P(), n_chunks, width)(pp)
-                    if pp_c is not pp:
-                        _coll_st.release_host_spill(pp)
-                    fx, pp = fx_c, pp_c
-                panel_factors.append(fx)
+                    x_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), x_p)
+                    pp = _swap_rel(_chunk_major(mesh_xy, P(), n_chunks, width)(pp), pp)
+                panel_factors.append((x_p, None))
                 panel_poles.append(pp)
         else:
             from lxkit import memory
@@ -1745,11 +1494,11 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                     io, (lo, hi), meta=meta, header=header,
                     column_span=(0, kmax) if chunked else None,
                     orientations=("x", "y"))
+                memory.book(memory.priced(sum(
+                    math.prod(NamedSharding(mesh_xy, spec).shard_shape(a.shape)) * a.dtype.itemsize
+                    for spec, a in zip(factor_specs, (x_raw, y_raw))),
+                    "factor faces placed beside the read faces", increment=True))
                 if layout == "face" and not chunked:
-                    memory.book(memory.priced(sum(
-                        math.prod(NamedSharding(mesh_xy, spec).shard_shape(a.shape)) * a.dtype.itemsize
-                        for spec, a in zip(factor_specs, (x_raw, y_raw))),
-                        "factor faces placed beside the read faces", increment=True))
                     fx_x = _face_factor_panel(mesh_xy, factor_specs[0], width_p)(x_raw, _zero_i32)
                     if fx_x is not x_raw:
                         _coll_st.release_host_spill(x_raw)
@@ -1760,10 +1509,6 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                     del y_raw
                     fx = (fx_x, fx_y)
                 else:
-                    memory.book(memory.priced(sum(
-                        math.prod(NamedSharding(mesh_xy, spec).shard_shape(a.shape)) * a.dtype.itemsize
-                        for spec, a in zip(factor_specs, (x_raw, y_raw))),
-                        "factor faces placed beside the read faces", increment=True))
                     x_p = _placer(mesh_xy, factor_specs[0])(x_raw)
                     if x_p is not x_raw:
                         _coll_st.release_host_spill(x_raw)
@@ -1773,20 +1518,10 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                         _coll_st.release_host_spill(y_raw)
                     del y_raw
                     if chunked:
-                        fx_x = _chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p)
-                        if fx_x is not x_p:
-                            _coll_st.release_host_spill(x_p)
-                        del x_p
-                        fx_y = _chunk_major(mesh_xy, factor_specs[1], n_chunks, width)(y_p)
-                        if fx_y is not y_p:
-                            _coll_st.release_host_spill(y_p)
-                        del y_p
-                        pp_c = _chunk_major(mesh_xy, P(), n_chunks, width)(pp)
-                        if pp_c is not pp:
-                            _coll_st.release_host_spill(pp)
-                        fx, pp = (fx_x, fx_y), pp_c
-                    else:
-                        fx = (x_p, y_p)
+                        x_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), x_p)
+                        y_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[1], n_chunks, width)(y_p), y_p)
+                        pp = _swap_rel(_chunk_major(mesh_xy, P(), n_chunks, width)(pp), pp)
+                    fx = (x_p, y_p)
                 panel_factors.append(tuple(fx))
                 panel_poles.append(pp)
         panel_factors, panel_poles = tuple(panel_factors), tuple(panel_poles)
@@ -2237,6 +1972,21 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
     # face SUMMA's per-node re-gather of every factor panel. Require at least
     # half the ranks to hold a parent so sparse-q supercells (e.g. nq=1) stay
     # on distributed face GEMMs instead of idling P - 1 GPUs.
+    def _schedule_reply(receipt, layout_val, b_val, c_val, res_val, proj_bytes, *, row_win_val=None):
+        out = dict(
+            status=receipt["device_budget_status"], unit_bytes=U, factor_layout=layout_val,
+            peak_live_bytes_per_rank=receipt["aggregate_bytes_per_rank"],
+            peak_in_U=receipt["aggregate_bytes_per_rank"] / U,
+            parent_capacity=b_val, column_capacity=c_val,
+            resident_factor_bytes_per_rank=res_val,
+            caller_live_bytes_per_rank=caller_bytes, capacity_receipt=receipt,
+            route="local_parent", inherited_sigma_peak_status="NOT_MEASURED",
+            projection_matrix_bytes_per_rank=int(proj_bytes),
+        )
+        if row_win_val is not None or layout_val != "local":
+            out["row_window"] = row_win_val
+        return out
+
     if (layout != "axis" and linalg == "local" and nq >= (px * py) // 2
             and (sector or int(header.get("factor_components", 1)) == 1)):
         from gw.tangential_execution import whole_parent_execution
@@ -2250,17 +2000,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
             receipt = capacity.reserve(
                 f"{stage}.synthesis", resident_bytes_per_rank=whole_resident,
                 workspace_bytes_per_rank=whole_workspace, concurrent_with=concurrent)
-            return dict(status=receipt["device_budget_status"], unit_bytes=U,
-                        factor_layout="local",
-                        peak_live_bytes_per_rank=receipt["aggregate_bytes_per_rank"],
-                        peak_in_U=receipt["aggregate_bytes_per_rank"]/U,
-                        parent_capacity=nq, column_capacity=kmax,
-                        resident_factor_bytes_per_rank=whole_resident,
-                        caller_live_bytes_per_rank=caller_bytes, capacity_receipt=receipt,
-                        route="local_parent",
-                        inherited_sigma_peak_status="NOT_MEASURED",
-                        projection_matrix_bytes_per_rank=int(16*nq*rows_w*cols_w
-                                                             / (px*py)))
+            return _schedule_reply(receipt, "local", nq, kmax, whole_resident, 16 * nq * rows_w * cols_w / (px * py))
     b,c = (nq,kmax) if sector else (1,multiple) if best is None else best[2:]
     footprint = _tangential_panel_cost(meta,header,b,c,mesh_xy=mesh_xy,layout=layout,
                                         extents=extents,row_window=row_win)
@@ -2276,17 +2016,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
         f"{stage}.synthesis", resident_bytes_per_rank=resident,
         workspace_bytes_per_rank=footprint["workspace_bytes_per_rank"],
         concurrent_with=concurrent)
-    return dict(status=receipt["device_budget_status"], unit_bytes=U,
-                factor_layout=layout,
-                peak_live_bytes_per_rank=receipt["aggregate_bytes_per_rank"],
-                peak_in_U=receipt["aggregate_bytes_per_rank"]/U,
-                parent_capacity=b,column_capacity=c,
-                resident_factor_bytes_per_rank=resident,
-                caller_live_bytes_per_rank=caller_bytes,capacity_receipt=receipt,
-                route="local_parent",
-                row_window=row_win,
-                inherited_sigma_peak_status="NOT_MEASURED",
-                projection_matrix_bytes_per_rank=int(projection_bytes))
+    return _schedule_reply(receipt, layout, b, c, resident, projection_bytes, row_win_val=row_win)
 
 
 def _admit(compiled, meta, stage, *, native=0, resident=0, counted=0, peak=None):

@@ -562,17 +562,22 @@ def _direct_phase_budget_bytes(card: float | None = None) -> int:
     """Phase-matrix byte budget for direct PW eval/pull: scales up to ``min(2 GiB, 10% card)``."""
     if int(_EXACT_PHASE_BYTES) != _DEFAULT_EXACT_PHASE_BYTES:
         return int(_EXACT_PHASE_BYTES)
-    if card is None or float(card) <= 0.0:
-        return int(_EXACT_PHASE_BYTES)
-    return max(int(_EXACT_PHASE_BYTES), min(2 << 30, int(0.10 * float(card))))
+    from runtime.tiles import static_cap_bytes
+    return static_cap_bytes(
+        0.10, floor=int(_EXACT_PHASE_BYTES), ceil=2 << 30,
+        budget_bytes=0 if card is None else card, snap=False,
+    )
 
 
 def _direct_point_chunk(
     n_points: int, ng: int, *, bytes_per_g: int = 16, card: float | None = None,
 ) -> int:
     """Bounded point chunk ``pc`` using true per-G bytes (16 values-only, 32 pullback)."""
-    phase_cap = _direct_phase_budget_bytes(card)
-    return max(1, min(int(n_points), int(phase_cap // (max(1, int(bytes_per_g)) * max(1, int(ng))))))
+    from runtime.tiles import tile_units
+    return tile_units(
+        max(1, int(bytes_per_g)) * max(1, int(ng)), max(1, int(n_points)),
+        cap_bytes=_direct_phase_budget_bytes(card),
+    )
 
 
 def _x_grid_eval_program(mesh, w: int, sigma: float, chunk_bytes: int, nk_stored: int, nb: int, ns: int,
@@ -907,12 +912,6 @@ def _u_grid_stream_plan(nk_stored: int, n_ch: int, g_bounds, n_dev: int, w: int,
     if spill_proc_bytes <= 0.35 * host_proc:
         return True, int(k_pinned)
     return False, 0
-
-
-def _should_stream_u_grid(nk_stored: int, n_ch: int, g_bounds, n_dev: int, w: int, sigma: float,
-                          card_v: float, mesh) -> bool:
-    """Budget-gated decision for host-spilled streaming of excess exact FP64 ``u_grid`` slots."""
-    return _u_grid_stream_plan(nk_stored, n_ch, g_bounds, n_dev, w, sigma, card_v, mesh)[0]
 
 
 def _nufft_prepare_weights_program(mesh, grid_shape: tuple[int, int, int], w: int, sigma: float, need_grad: bool):
@@ -2090,10 +2089,13 @@ _GRAM_PANEL_CAP_BYTES = 2 << 30  # floor for hoisting x_row_trs/x_col_trs (scale
 
 def _gram_panel_cap_bytes(card: float, room: float | None = None) -> float:
     """Dynamic panel-hoisting cap for all-q TRS Gram: ``max(2 GiB, min(0.15 * card, 0.25 * room))``."""
-    cap = 0.15 * max(0.0, float(card))
+    from lxkit import memory
+    from runtime.tiles import static_cap_bytes
+    floor_b = int(_GRAM_PANEL_CAP_BYTES)
+    cap = static_cap_bytes(0.15, floor=floor_b, ceil=1 << 50, budget_bytes=card, snap=False)
     if room is not None and float(room) > 0.0:
-        cap = min(cap, 0.25 * float(room))
-    return max(float(_GRAM_PANEL_CAP_BYTES), cap)
+        cap = min(cap, memory.room_cap_bytes(0.25, floor=floor_b, ceil=1 << 50, room_bytes=room, snap=False))
+    return float(cap)
 
 
 def _trim_q_mask(kq_h: np.ndarray, kpts_h: np.ndarray) -> np.ndarray:
@@ -2259,21 +2261,13 @@ def _trs_gram_schedule(nk: int, k_indices: list[int], trs_parent_h, trs_is_conj_
     return list(range(int(nk))), ar, np.zeros(int(nk), dtype=bool), ar, ar, np.zeros(int(nk), dtype=bool)
 
 
-_ALLQ_SCRATCH_TIERS = (512 << 20, 1 << 30, 2 << 30, 4 << 30)
-
-
 def _quantize_allq_scratch_cap(room_bytes: float | int | None) -> int:
     """Quantize ``0.10 * room_bytes`` down to ``{512 MiB, 1 GiB, 2 GiB, 4 GiB}`` (zero drift recompiles)."""
-    if room_bytes is None or not math.isfinite(float(room_bytes)) or float(room_bytes) <= 0.0:
-        return _ALLQ_SCRATCH_TIERS[0]
-    raw = int(0.10 * float(room_bytes))
-    chosen = _ALLQ_SCRATCH_TIERS[0]
-    for tier in _ALLQ_SCRATCH_TIERS:
-        if raw >= tier:
-            chosen = tier
-        else:
-            break
-    return chosen
+    from lxkit import memory
+    return memory.room_cap_bytes(
+        0.10, floor=512 << 20, ceil=4 << 30,
+        room_bytes=0 if room_bytes is None else room_bytes,
+    )
 
 
 def _bucket_q_group_size(n_q_grp: int, max_q_bucket: int | None = None) -> int:
@@ -2304,6 +2298,40 @@ def _subtile_count_allq(
     if ld <= target:
         return 1
     return -(-ld // target)
+
+
+def _subtile_plan_allq(
+    local_dim: int, ns: int, nk_trs: int, n_q_grp: int,
+    *, room_bytes: float | int | None = None,
+) -> tuple[int, int]:
+    """Return ``(n_sub, k_blk)`` keeping BLAS-3 subtile edge ``>= 128`` on dense-k metals.
+
+    When unblocked ``ar_trs`` scratch would starve ``scratch_target < 128`` (e.g. dense-k
+    metals with ``nk_trs = 32k, ns = 2``), blocks ``ar_trs`` across ``k_blk < nk_trs`` so
+    the scratch stays strictly within ``scratch_cap`` while keeping subtile width ``>= 128``.
+    """
+    ld = max(1, int(local_dim))
+    ns_i = max(1, int(ns))
+    nk_i = max(1, int(nk_trs))
+    nq_i = max(1, int(n_q_grp))
+    per_q_target = max(1, int(math.isqrt(max(1, _SUBTILE_BYTES // max(1, 16 * ns_i * ns_i)))))
+    scratch_cap = _quantize_allq_scratch_cap(room_bytes)
+    scratch_mult = max(1, (nk_i + 1) * ns_i * ns_i + nq_i)
+    scratch_target = max(1, int(math.isqrt(max(1, scratch_cap // max(1, 16 * scratch_mult)))))
+    if scratch_target >= 128 or ld <= scratch_target or nk_i <= 1:
+        return _subtile_count_allq(ld, ns_i, nk_i, nq_i, room_bytes=room_bytes), nk_i
+    # Target edge in [128, 256] (256 guarantees ceil(ld / ceil(ld / target)) >= 128 for all ld >= 128)
+    # bounded by half of scratch_cap for g_acc so ar_blk gets a healthy k_blk width.
+    q_edge = int(math.isqrt(max(1, (scratch_cap // 2) // max(1, 16 * nq_i))))
+    desired_edge = min(ld, per_q_target, max(128, min(256, q_edge)))
+    per_k_bytes = max(1, 16 * ns_i * ns_i * desired_edge * desired_edge)
+    g_acc_bytes = 16 * nq_i * desired_edge * desired_edge
+    rem_bytes = scratch_cap - g_acc_bytes - per_k_bytes
+    k_raw = max(1, min(nk_i, int(rem_bytes // per_k_bytes))) if rem_bytes >= per_k_bytes else 1
+    n_kb = -(-nk_i // k_raw)
+    k_blk = -(-nk_i // n_kb)
+    n_sub = _subtile_count_allq(ld, ns_i, k_blk, nq_i, room_bytes=room_bytes)
+    return n_sub, k_blk
 
 
 def _gram_gather_panels_program(mesh, n_pad: int, nk_trs: int | None = None):
@@ -2346,11 +2374,13 @@ def _apply_trs_pair_mat(p_mat, is_c, ns: int):
 
 
 def _gram_subtile_allq_program(mesh, left, right, n_log: int, n_pad: int, ns: int,
-                               nk_trs: int | None, n_q_grp: int | None, si: int, sj: int, *, transposed: bool):
-    """Single-pass subtile ``(bi, bj)`` across ALL ``n_q_grp`` momenta, computing ``P^L, P^R`` ONCE per TRS ``k``."""
+                               nk_trs: int | None, n_q_grp: int | None, si: int, sj: int, *, transposed: bool,
+                               k_blk: int | None = None):
+    """Single-pass subtile ``(bi, bj)`` across ALL ``n_q_grp`` momenta, computing ``P^L, P^R`` per TRS ``k``."""
     del nk_trs, n_q_grp
+    k_blk_i = None if k_blk is None else max(1, int(k_blk))
     key = ("gram_subtile_allq", mesh, tuple(left), tuple(right), int(n_log), int(n_pad), int(ns),
-           int(si), int(sj), bool(transposed))
+           int(si), int(sj), bool(transposed), k_blk_i)
     if key not in _PROGRAMS:
         (l0, l1), (r0, r1) = left, right
         px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -2370,7 +2400,6 @@ def _gram_subtile_allq_program(mesh, left, right, n_log: int, n_pad: int, ns: in
             c_off = jnp.minimum(bj * sj_i, lj - sj_i)
             xri_trs = lax.dynamic_slice_in_dim(x_row_trs[:, r0:r1], r_off, si_i, axis=3)
             xrj_trs = lax.dynamic_slice_in_dim(x_col_trs[:, r0:r1], c_off, sj_i, axis=3)
-            ar_trs = lax.map(lambda a: _pair_gemm(a[0], a[1]), (xri_trs, xrj_trs))
             if not same_lr:
                 xli_trs = lax.dynamic_slice_in_dim(x_row_trs[:, l0:l1], r_off, si_i, axis=3)
                 xlj_trs = lax.dynamic_slice_in_dim(x_col_trs[:, l0:l1], c_off, sj_i, axis=3)
@@ -2382,31 +2411,82 @@ def _gram_subtile_allq_program(mesh, left, right, n_log: int, n_pad: int, ns: in
             diag_vals = jnp.where(vi[None, :], lam_grp[:, None], 1.0)
             g_acc = jnp.where(eye[None, :, :], diag_vals[:, :, None], 0.0).astype(x_row_trs.dtype)
 
-            def _accum_for_k(al_k, k_full):
-                def one_q(kq_row):
-                    kp = kq_row[k_full]
-                    ar_kp = _apply_trs_pair_mat(ar_trs[trs_parent[kp]], trs_is_conj[kp], ns_i)
-                    if ns_i == 1:
-                        return al_k * jnp.conj(ar_kp)
-                    return jnp.einsum("sitj,sitj->ij", al_k, jnp.conj(ar_kp))
-                return lax.map(one_q, kq_grp)
+            nk_t = int(x_row_trs.shape[0])
+            if k_blk_i is not None and k_blk_i < nk_t:
+                n_kb = -(-nk_t // k_blk_i)
 
-            def one_trs_p(g_cur, args):
-                p_idx, kf, kb, hb = args
-                al_p = ar_trs[p_idx] if same_lr else _pair_gemm(xli_trs[p_idx], xlj_trs[p_idx])
-                g_cur = g_cur + _accum_for_k(al_p, kf)
+                def one_k_block(g_cur, kb_i):
+                    lo_live = kb_i * k_blk_i
+                    hi_live = jnp.minimum(lo_live + k_blk_i, nk_t)
+                    p0 = jnp.minimum(lo_live, nk_t - k_blk_i)
+                    xri_blk = lax.dynamic_slice_in_dim(xri_trs, p0, k_blk_i, axis=0)
+                    xrj_blk = lax.dynamic_slice_in_dim(xrj_trs, p0, k_blk_i, axis=0)
+                    ar_blk = lax.map(lambda a: _pair_gemm(a[0], a[1]), (xri_blk, xrj_blk))
 
-                def _add_bwd(gc):
-                    al_neg = _apply_trs_pair_mat(al_p, jnp.bool_(True), ns_i)
-                    return gc + _accum_for_k(al_neg, kb)
+                    def _accum_blk(al_k, k_full):
+                        def one_q(kq_row):
+                            kp = kq_row[k_full]
+                            pr = trs_parent[kp]
+                            in_blk = (pr >= lo_live) & (pr < hi_live)
+                            ar_raw = ar_blk[jnp.clip(pr - p0, 0, k_blk_i - 1)]
+                            ar_kp = _apply_trs_pair_mat(ar_raw, trs_is_conj[kp], ns_i)
+                            if ns_i == 1:
+                                term = al_k * jnp.conj(ar_kp)
+                            else:
+                                term = jnp.einsum("sitj,sitj->ij", al_k, jnp.conj(ar_kp))
+                            return jnp.where(in_blk, term, jnp.zeros_like(term))
+                        return lax.map(one_q, kq_grp)
 
-                g_cur = lax.cond(hb, _add_bwd, lambda gc: gc, g_cur)
-                return g_cur, None
+                    def one_trs_p_blk(gc, args):
+                        p_idx, kf, kb, hb = args
+                        if same_lr:
+                            al_p = _pair_gemm(xri_trs[p_idx], xrj_trs[p_idx])
+                        else:
+                            al_p = _pair_gemm(xli_trs[p_idx], xlj_trs[p_idx])
+                        gc = gc + _accum_blk(al_p, kf)
 
-            g_out, _ = lax.scan(
-                one_trs_p, g_acc,
-                (jnp.arange(k_fwd.shape[0], dtype=jnp.int32), k_fwd, k_bwd, has_bwd),
-            )
+                        def _add_bwd(gc2):
+                            al_neg = _apply_trs_pair_mat(al_p, jnp.bool_(True), ns_i)
+                            return gc2 + _accum_blk(al_neg, kb)
+
+                        gc = lax.cond(hb, _add_bwd, lambda gc2: gc2, gc)
+                        return gc, None
+
+                    gc_out, _ = lax.scan(
+                        one_trs_p_blk, g_cur,
+                        (jnp.arange(nk_t, dtype=jnp.int32), k_fwd, k_bwd, has_bwd),
+                    )
+                    return gc_out, None
+
+                g_out, _ = lax.scan(one_k_block, g_acc, jnp.arange(n_kb, dtype=jnp.int32))
+            else:
+                ar_trs = lax.map(lambda a: _pair_gemm(a[0], a[1]), (xri_trs, xrj_trs))
+
+                def _accum_for_k(al_k, k_full):
+                    def one_q(kq_row):
+                        kp = kq_row[k_full]
+                        ar_kp = _apply_trs_pair_mat(ar_trs[trs_parent[kp]], trs_is_conj[kp], ns_i)
+                        if ns_i == 1:
+                            return al_k * jnp.conj(ar_kp)
+                        return jnp.einsum("sitj,sitj->ij", al_k, jnp.conj(ar_kp))
+                    return lax.map(one_q, kq_grp)
+
+                def one_trs_p(g_cur, args):
+                    p_idx, kf, kb, hb = args
+                    al_p = ar_trs[p_idx] if same_lr else _pair_gemm(xli_trs[p_idx], xlj_trs[p_idx])
+                    g_cur = g_cur + _accum_for_k(al_p, kf)
+
+                    def _add_bwd(gc):
+                        al_neg = _apply_trs_pair_mat(al_p, jnp.bool_(True), ns_i)
+                        return gc + _accum_for_k(al_neg, kb)
+
+                    g_cur = lax.cond(hb, _add_bwd, lambda gc: gc, g_cur)
+                    return g_cur, None
+
+                g_out, _ = lax.scan(
+                    one_trs_p, g_acc,
+                    (jnp.arange(k_fwd.shape[0], dtype=jnp.int32), k_fwd, k_bwd, has_bwd),
+                )
             if transposed:
                 return jnp.transpose(g_out, (0, 2, 1))
             return g_out
@@ -2564,8 +2644,9 @@ def _assemble_gram_group_allq(x_loc, kq_grp_h: np.ndarray, lam_grp_h: np.ndarray
     li, lj = int(n_pad) // px, int(n_pad) // py
     k_idx_s, tp_h, tc_h, k_fwd_h, k_bwd_h, has_bwd_h = _trs_gram_schedule(nk, k_indices, trs_parent_h, trs_is_conj_h)
     nk_trs = len(k_idx_s)
-    nsi = _subtile_count_allq(li, ns, nk_trs, n_q_bucket, room_bytes=room_bytes)
-    nsj = _subtile_count_allq(lj, ns, nk_trs, n_q_bucket, room_bytes=room_bytes)
+    nsi, k_blk_i = _subtile_plan_allq(li, ns, nk_trs, n_q_bucket, room_bytes=room_bytes)
+    nsj, k_blk_j = _subtile_plan_allq(lj, ns, nk_trs, n_q_bucket, room_bytes=room_bytes)
+    k_blk = min(k_blk_i, k_blk_j)
     si, sj = -(-li // nsi), -(-lj // nsj)
     # Align square subtile edge to relabeled potrf block mb_eff so bi > bj boundaries never straddle blocks
     mb_i = int(mb_eff) if (px == py and mb_eff is not None and int(mb_eff) < li) else 0
@@ -2593,7 +2674,8 @@ def _assemble_gram_group_allq(x_loc, kq_grp_h: np.ndarray, lam_grp_h: np.ndarray
     try:
         x_row_trs, x_col_trs = _gram_gather_panels_program(mesh, n_pad, nk_trs)(x_loc, k_idx_d)
         sub_fn = _gram_subtile_allq_program(
-            mesh, left, right, n_log, n_pad, ns, nk_trs, n_q_bucket, si, sj, transposed=transposed)
+            mesh, left, right, n_log, n_pad, ns, nk_trs, n_q_bucket, si, sj,
+            transposed=transposed, k_blk=(k_blk if k_blk < nk_trs else None))
         mirror_fn = _gram_mirror_upper_program(mesh, transposed=transposed) if square_herm else None
         for iq in range(n_res):
             g_res_list.append(
@@ -4693,9 +4775,7 @@ def route_text(n_points: int, n_q: int, mesh, route: str = "auto", card: float |
 def _allocator_room():
     """The allocator's present room per device, agreed over the processes, or ``None`` when no budget is on record."""
     from lxkit import memory
-    if "budget" not in memory.run():
-        return None
-    return int(memory.room())
+    return memory.room_or_none(bucketed=True)
 
 
 def _mesh_setup(mesh, n_pad: int, n_q: int, card: float, held: float) -> dict:
@@ -4719,9 +4799,10 @@ def _mesh_setup(mesh, n_pad: int, n_q: int, card: float, held: float) -> dict:
         copies = MESH_CHOL_COPIES if use_chol else MESH_FACE_COPIES
         held_tiles = tile if use_chol else max(0, copies * width - 2) * tile
         room = max(0, int(float(card) - float(held) - _provider_contexts(mesh) - held_tiles))
+        from lxkit import memory as _lx_mem
         alloc = _allocator_room()
         room = room if alloc is None else min(room, alloc)
-        room = room if room < (1 << 28) else (room >> 28) << 28
+        room = _lx_mem.bucket(room, step=256 << 20)
         try:
             workspace = mesh_workspace_bytes(mesh, n_pad, room, cholesky=use_chol)
             if workspace > room:
@@ -4942,8 +5023,7 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
             avail = min(avail, float(alloc) - copies_b)
         if avail < 0.0:
             return False, 0, copies_b, max(0.0, avail + copies_b)
-        lu_room = int(avail)
-        lu_room_q = lu_room if lu_room < (1 << 28) else (lu_room >> 28) << 28
+        lu_room_q = _lx_mem.bucket(int(avail), step=256 << 20)
         try:
             ws_lu = float(mesh_workspace_bytes(mesh, n_pad, lu_room_q, cholesky=False))
         except (ValueError, RuntimeError):

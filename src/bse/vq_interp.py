@@ -273,34 +273,6 @@ def assert_slab_scope(bvec, qfr=None, policy=None, *, source="") -> None:
 
 
 # ===========================================================================
-# coarse-data loading (reference load_fixture, with paths as arguments)
-# ===========================================================================
-
-
-def close_zeta_coarse(zx: dict) -> None:
-    """Release every handle :func:`read_vq_payload` opened.
-
-    EXPLICIT ownership, because the three lazy q-stacks are read-only HANDLES
-    and have to outlive the loader call — so ending them cannot be left to
-    CPython refcounting on ``zx``.  ``zx`` remains usable for everything
-    already materialised (ψ, ε, the q labels, the kernels); only the lazy
-    reads (``ZG``, ``Vqmunu``, ``W0``) stop.
-
-    Idempotent, and safe on a partially-built bundle.
-    """
-    tiles = zx.pop("ZG", None)
-    if tiles is not None and hasattr(tiles, "close"):
-        tiles.close()
-    loader = zx.pop("_zeta_loader", None)
-    if loader is not None:
-        loader.close()
-    zx.pop("Vqmunu", None)
-    zx.pop("W0", None)
-
-
-
-
-# ===========================================================================
 # grid / sphere / kernel primitives (reference arithmetic verbatim)
 # ===========================================================================
 def flat_idx(zx, gv):
@@ -482,13 +454,6 @@ def v_sphere(zx, q, kind="slab", alpha=None):
     return v, n
 
 
-def make_vq(zx, zt, q, kind="slab", alpha=None):
-    """V[μν] = Σ_G conj(zt_μ(q+G)) v(q+G) zt_ν(q+G) on sphere(q)."""
-    v, n = v_sphere(zx, q, kind, alpha)
-    A = zt[:, :n] * np.sqrt(v)[None, :]
-    return np.conj(A) @ A.T
-
-
 def v_sphere_padded(zx, kind="slab", alpha=None):
     """Kernel rows on every stored sphere, zero-padded to ``ngkmax``:
     (nq, ngkmax) with v = 0 beyond ngk[q].  The zero pad makes batched
@@ -539,18 +504,96 @@ def _concat_axis0_fn(out_sharding):
     return _concat
 
 
-def _batched_vq_relF(ZG, v_all, V_ref, q_chunk=48):
+@lru_cache(maxsize=8)
+def _vq_gchunk_first_fn():
+    @jax.jit
+    def _first(ZG_g, v_g):
+        A = ZG_g * jnp.sqrt(v_g)[None, :]
+        return jnp.einsum("mg,ng->mn", jnp.conj(A), A)
+
+    return _first
+
+
+@lru_cache(maxsize=8)
+def _vq_gchunk_acc_fn():
+    @partial(jax.jit, donate_argnums=(0,))
+    def _acc(V_acc, ZG_g, v_g):
+        A = ZG_g * jnp.sqrt(v_g)[None, :]
+        return V_acc + jnp.einsum("mg,ng->mn", jnp.conj(A), A)
+
+    return _acc
+
+
+@lru_cache(maxsize=8)
+def _vq_relF_from_v_fn():
+    @jax.jit
+    def _relf(V, Vd):
+        return jnp.linalg.norm(V - Vd) / jnp.linalg.norm(Vd)
+
+    return _relf
+
+
+def _vq_relF_chunk_plan(nq: int, n_mu: int, n_g: int, *, cap_bytes: int | None = None) -> tuple[int, int]:
+    """Return ``(q_chunk, g_chunk)`` bounded by ``TILE_BYTES`` for :func:`_batched_vq_relF`."""
+    from runtime.tiles import TILE_BYTES, tile_units
+
+    cap = int(TILE_BYTES if cap_bytes is None else cap_bytes)
+    nq_i, n_mu_i, n_g_i = max(0, int(nq)), max(1, int(n_mu)), max(1, int(n_g))
+    if nq_i == 0:
+        return 1, n_g_i
+    per_q = max(1, 16 * n_mu_i * n_g_i + 16 * n_mu_i * n_mu_i)
+    qc = tile_units(per_q, nq_i, cap_bytes=cap)
+    if 16 * n_mu_i * n_g_i > cap and n_g_i > 1:
+        g_chunk = tile_units(max(1, 16 * n_mu_i), n_g_i, cap_bytes=cap)
+        return 1, g_chunk
+    return qc, n_g_i
+
+
+def _batched_vq_relF(ZG, v_all, V_ref, q_chunk=None):
     """relF(make_vq(q), V_ref[q]) for every q — the per-q tile rebuild
-    V = conj(A)A^T, A = ZG·√v, batched on device in q chunks (same
-    arithmetic as the host ``make_vq`` loop it replaces; measured 18.9 s →
-    ~2 s at MoS2 12×12)."""
-    nq = ZG.shape[0]
+    V = conj(A)A^T, A = ZG·√v, batched on device in budgeted q (and G) chunks
+    sized via ``runtime.tiles.tile_units``."""
+    nq = int(ZG.shape[0])
+    if nq == 0:
+        return np.empty((0,), dtype=np.float64)
+    n_mu, n_g = int(ZG.shape[1]), int(ZG.shape[2])
+    auto_qc, g_chunk = _vq_relF_chunk_plan(nq, n_mu, n_g)
+    if g_chunk < n_g:
+        first_fn = _vq_gchunk_first_fn()
+        acc_fn = _vq_gchunk_acc_fn()
+        relf_fn = _vq_relF_from_v_fn()
+        res = np.empty((nq,), dtype=np.float64)
+        for q in range(nq):
+            V_acc = None
+            for g0 in range(0, n_g, g_chunk):
+                g1 = min(g0 + g_chunk, n_g)
+                zg_sl = np.asarray(ZG[q, :, g0:g1])
+                v_sl = np.asarray(v_all[q, g0:g1])
+                pad_g = g_chunk - (g1 - g0)
+                if pad_g > 0:
+                    zg_sl = np.pad(zg_sl, ((0, 0), (0, pad_g)))
+                    v_sl = np.pad(v_sl, (0, pad_g))
+                zg_d, v_d = jnp.asarray(zg_sl), jnp.asarray(v_sl)
+                V_acc = first_fn(zg_d, v_d) if V_acc is None else acc_fn(V_acc, zg_d, v_d)
+            res[q] = float(jax.device_get(relf_fn(V_acc, jnp.asarray(V_ref[q]))))
+        return res
+
+    qc = auto_qc if q_chunk is None else max(1, min(nq, int(q_chunk)))
     out = []
-    for q0 in range(0, nq, q_chunk):
-        sl = slice(q0, min(q0 + q_chunk, nq))
-        out.append(np.asarray(jax.device_get(_vq_relF_chunk(
-            jnp.asarray(ZG[sl]), jnp.asarray(v_all[sl]),
-            jnp.asarray(V_ref[sl])))))
+    for q0 in range(0, nq, qc):
+        q1 = min(q0 + qc, nq)
+        n_act = q1 - q0
+        zg_b = np.asarray(ZG[q0:q1])
+        v_b = np.asarray(v_all[q0:q1])
+        vr_b = np.asarray(V_ref[q0:q1])
+        if qc > 1 and n_act < qc:
+            pad_q = qc - n_act
+            zg_b = np.pad(zg_b, ((0, pad_q), (0, 0), (0, 0)))
+            v_b = np.pad(v_b, ((0, pad_q), (0, 0)))
+            vr_b = np.pad(vr_b, ((0, pad_q), (0, 0), (0, 0)))
+        vals = np.asarray(jax.device_get(_vq_relF_chunk(
+            jnp.asarray(zg_b), jnp.asarray(v_b), jnp.asarray(vr_b))))
+        out.append(vals[:n_act])
     return np.concatenate(out)
 
 
@@ -2190,38 +2233,6 @@ def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None
         head_minibz_average=head_minibz_average)
 
 
-def eval_vq_host(zx, prep, des, coeffs, qfrac, train=None):
-    """Host-side reference evaluation (LOO ladders, nulls, tests) — the
-    same arithmetic as the jitted evaluator, numpy throughout."""
-    qfr_fit = prep.get("qfr", zx["qfr"])
-    nq_fit = int(qfr_fit.shape[0])
-    _diagnostic_host_bound('eval_vq_host',
-        32*nq_fit*int(zx['n_mu'])**2
-        + 48*int(zx['n_mu'])*int(prep['GS'].shape[1]))
-    # This explicit, bounded reference is the only global coefficient host copy.
-    coefficients = dict(zip(des['specs'], map(_to_host, pack_coeffs(des, coeffs))))
-    if train is None:
-        train = list(range(nq_fit))
-    R7 = stencil_r7(zx)
-    pinvF = stencil_pinv(qfr_fit[train], R7)
-    f0 = np.exp(-2j * np.pi * (np.asarray(qfrac) @ R7.T))
-    w = f0 @ pinvF
-    V_SR = np.tensordot(w, prep["V_SRc_np"][train], axes=(0, 0))
-    GS = prep["GS"]
-    qf = np.asarray(qfrac, dtype=np.float64)
-    M = np.zeros((zx["n_mu"], GS.shape[1]), dtype=np.complex128)
-    Kall = zx["bvec"].T @ (qf[:, None] + GS.astype(np.float64))
-    for g, spec in des["specs"].items():
-        cols = prep["gz_cols"][g]
-        Phi = _eval_basis_np(Kall[:2][:, cols], spec, prep["alpha"])
-        M[:, cols] = (Phi @ coefficients[g]).T
-    v = v_slab_on_set(zx, qf, GS, kind="slab_lr", alpha=prep["alpha"])
-    qG = qf[None, :] + GS.T.astype(np.float64)
-    zt = np.exp(-2j * np.pi * (zx["rmu_frac"] @ qG.T)) * M
-    A = zt * np.sqrt(v)[None, :]
-    return V_SR + np.conj(A) @ A.T
-
-
 # ===========================================================================
 # nulls (must hold at machine level before any accuracy number is read)
 # ===========================================================================
@@ -2562,13 +2573,14 @@ REFIT_R_CHUNK_MAX = 2048
 def _cap_refit_r_chunk(r_chunk: int, n_rtot: int, nk: int, nb: int,
                        n_band: int, room_bytes: float) -> int:
     """Cap ``refit_r_chunk`` from live device room so replicated ``rho(k,m,n,r)`` fits <= 10% room."""
+    from lxkit import memory
+    from runtime.tiles import tile_units
     r_req = max(1, min(int(r_chunk), REFIT_R_CHUNK_MAX, max(1, int(n_rtot))))
-    room_f = float(room_bytes) if isinstance(room_bytes, (int, float, np.integer, np.floating)) else 0.0
-    if room_f <= 0.0:
+    if not isinstance(room_bytes, (int, float, np.integer, np.floating)) or float(room_bytes) <= 0.0:
         return r_req
+    cap = memory.room_cap_bytes(0.10, floor=1, ceil=1 << 50, room_bytes=room_bytes, snap=False)
     rho_per_r = max(1, int(nk) * int(nb) * max(1, int(n_band)) * 16)
-    r_fit = max(1, int(0.10 * room_f // rho_per_r))
-    return max(1, min(r_req, r_fit))
+    return tile_units(rho_per_r, r_req, cap_bytes=cap)
 
 
 def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,

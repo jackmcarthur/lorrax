@@ -41,13 +41,14 @@ import numpy as np
 
 
 def kminq_idx_for_iq(sym, iq_red: int) -> np.ndarray:
-    """Return ``(nk_full,) int32`` array  s.t.  ``kvec_full[idx[ik]] = k_ik − q``.
+    """Return ``(nk_full,) int32`` array s.t. ``kvec_full[idx[ik]] = k_ik − q``.
 
-    Reads ``sym.kq_map[:, iq_red]`` — the canonical SymMaps lookup.  Pulled
-    out as a thin helper so callers don't reach into ``sym`` internals
-    directly and the convention (full-BZ ``ik`` × reduced-BZ ``iq``) is
-    stated once.
+    Delegates to :meth:`symmetry_maps.SymMaps.kminq_column` (O(1) modular
+    3D-grid arithmetic, zero ``O(N_k^2)`` ``kq_map`` materialization), falling
+    back to ``sym.kq_map[:, iq_red]`` only for duck-typed test stubs.
     """
+    if hasattr(sym, "kminq_column"):
+        return sym.kminq_column(int(iq_red), reduced=True)
     return np.asarray(sym.kq_map[:, int(iq_red)], dtype=np.int32)
 
 

@@ -976,23 +976,17 @@ class ZetaG:
     ):
         """1-q ``QHostSpill`` face finalize: keeps ``B`` and ``V`` from coexisting on GPU."""
         from common.collectives import (
-            AsyncQHostWriter,
-            PINNED_BURST_FLUSH_BYTES,
-            allocate_q_disk_spill,
-            allocate_q_host_spill,
             device_put_process_local,
             device_put_process_local_cached,
             is_disk_spill,
             is_q_spill,
             release_host_spill,
-            release_q_slice,
             restore_q_host_spill_streaming,
-            should_use_disk_q_spill,
-            slice_host_spill,
             spill_to_q_host,
         )
         from common.gpu_utils import shared_device_room
         from common.progress import LoopProgress
+        from common.q_sweep import allocate_q_spill_output, staged_q_sweep
 
         st, mesh, Q = self.store, self.mesh, self.store.Q
         mu = int(st.mu_pad)
@@ -1003,8 +997,6 @@ class ZetaG:
         b_is_host_spill = is_q_spill(self.L_q)
         B_host = None
         V_host = None
-        B_q = None
-        B_next = None
         T_q = None
         B_h = None
         owns_b_host = False
@@ -1092,42 +1084,19 @@ class ZetaG:
                     tail_1q_v, v_1q_out = _tail_program(self, carry_1q[0], shell=False, q_owned=False)
                     tail_1q_peak = _new_bytes(tail_1q_v) if tail_1q_v is not None else 0
                 v_canon_shape = (Q, int(v_1q_out.shape[1]), int(v_1q_out.shape[2]))
-                _b_is_disk_local = is_disk_spill(B_host)
-                _use_disk_v = _b_is_disk_local
-                if not _use_disk_v:
-                    _v_is_cpu = all(
-                        getattr(d, "platform", "cpu") == "cpu" for d in mesh.local_devices
-                    )
-                    if not _v_is_cpu:
-                        from common.gpu_utils import host_bytes_per_process
-                        _v_qm = (
-                            float(Q)
-                            * float(int(v_1q_out.shape[1]) * int(v_1q_out.shape[2]) * 16)
-                            / float(max(1, int(mesh.size)))
-                        )
-                        _v_n_loc = max(1, len(mesh.local_devices))
-                        _v_hcap = float(host_bytes_per_process(0.75)) / float(_v_n_loc)
-                        _v_live = float(qm_bytes) if (not owns_b_host) else 0.0
-                        _use_disk_v = should_use_disk_q_spill(
-                            qm_bytes=_v_qm,
-                            host_budget_bytes=_v_hcap,
-                            live_host_bytes=_v_live,
-                            is_cpu=_v_is_cpu,
-                        )
-                if _use_disk_v:
-                    _v_sdir = (
-                        getattr(B_host, "_scratch_dir", None)
-                        or (os.path.dirname(os.path.abspath(st.path))
-                            if getattr(st, "path", None) else None)
-                        or (os.path.dirname(os.path.abspath(self.path))
-                            if self.path and self.path != "unused" else None)
-                    )
-                    V_host = allocate_q_disk_spill(
-                        v_canon_shape, jnp.complex128, face_sh,
-                        scratch_dir=_v_sdir, tag="vq",
-                    )
-                else:
-                    V_host = allocate_q_host_spill(v_canon_shape, jnp.complex128, face_sh)
+                V_host = allocate_q_spill_output(
+                    v_canon_shape, jnp.complex128, face_sh,
+                    qm_bytes=(
+                        float(Q)
+                        * float(int(v_1q_out.shape[1]) * int(v_1q_out.shape[2]) * 16)
+                        / float(max(1, int(mesh.size)))
+                    ),
+                    live_host_bytes=(0.0 if owns_b_host else float(qm_bytes)),
+                    host_fraction=0.75,
+                    force_disk=(True if is_disk_spill(B_host) else None),
+                    source_hint=(B_host, st, self if (self.path and self.path != "unused") else None),
+                    tag="vq",
+                )
                 if return_host_spill:
                     e_vq_stats, _ = _compile_phase(_vq_per_q_gpu_stats_kernel(mesh), v_1q_out)
             else:
@@ -1147,16 +1116,7 @@ class ZetaG:
                 f"zeta face 1-q host finalize G tile {st.g_tile}")
             if admitted_peak_1q is None:
                 admitted_peak_1q = int(_local_bytes((B_1q_abs, *carry_1q)) + peak_1q)
-            slice_bytes_1q = (
-                max(int(_local_bytes(B_1q_abs)), int(_local_bytes(v_1q_out)))
-                if with_v else int(_local_bytes(B_1q_abs))
-            )
             overlap = bool(with_v and (live_room_1q >= int(admitted_peak_1q)))
-            # Drain q async D2H before q+1 H2D when 1*M >= 512 MiB so multi-GB
-            # D2H and H2D bursts never overlap in PJRT's pinned host BFC pool.
-            flush_before_h2d = bool(
-                with_v and (slice_bytes_1q >= int(PINNED_BURST_FLUSH_BYTES))
-            )
 
             _v_title = (
                 f"Coulomb <zeta|V_q|zeta> (1-q host-staged{', 2-GEMM' if use_2gemm else ''})"
@@ -1166,128 +1126,105 @@ class ZetaG:
                 Q * st.n_Gt, title=_v_title,
                 item_name="q-G-tile", max_updates=min(Q * st.n_Gt, 10)).start()
             b_is_disk = is_disk_spill(B_host)
+
+            def _v_q_step(chunk_in, q_chunk, _pos_chunk, _reload):
+                nonlocal T_q, B_h
+                q = q_chunk[0]
+                B_q = chunk_in[0]
+                v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
+                       if with_v else None)
+                ngk_q = device_put_process_local_cached(
+                    np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
+                sl_q = device_put_process_local_cached(
+                    np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
+                with timing.section("v_q.1q_zstore_read"):
+                    nxt = st.read_tile(0, q_idx=q)
+                if st.n_Gt > 1:
+                    st.prefetch_tile(1, q_idx=q)
+                elif q + 1 < Q:
+                    st.prefetch_tile(0, q_idx=q + 1)
+                V_q, S_q = zeros_1q()
+                for t in range(st.n_Gt):
+                    Zt_q = nxt
+                    t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+                    with timing.section("v_q.1q_gemm") as _sec_gemm:
+                        res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
+                        _sec_gemm.watch(res)
+                    del Zt_q
+                    if need_zt:
+                        V_q, S_q, zt_q = res
+                        with timing.section("v_q.1q_zeta_write"):
+                            self._write_tile(
+                                zeta_io, zt_q, t * st.g_tile,
+                                program=writer_1q[0], q_offset=q)
+                            if st.placement == 'disk' and not getattr(st, '_is_rank_local_disk', False):
+                                zeta_io.sync_writes()
+                        del zt_q
+                    else:
+                        V_q, S_q = res
+                    del res
+                    _vprog.step(note=f"q {q + 1}/{Q}, G-tile {t + 1}/{st.n_Gt}")
+                    if t + 1 < st.n_Gt:
+                        with timing.section("v_q.1q_zstore_read"):
+                            nxt = st.read_tile(t + 1, q_idx=q)
+                        if t + 2 < st.n_Gt:
+                            st.prefetch_tile(t + 2, q_idx=q)
+                        elif q + 1 < Q:
+                            st.prefetch_tile(0, q_idx=q + 1)
+                    else:
+                        nxt = None
+                if use_2gemm:
+                    with timing.section("v_q.1q_gemm"):
+                        W_shell_q = S_q
+                        S_q = e_fin_shell_1q(B_q, W_shell_q)
+                        jax.block_until_ready(S_q)
+                        _safe_delete_array(W_shell_q)
+                        M_q = V_q
+                        T_q = e_bm_1q(B_q, M_q)
+                        jax.block_until_ready(T_q)
+                        _safe_delete_array(M_q)
+                        B_h = e_conj_t_1q(B_q)
+                        jax.block_until_ready(B_h)
+                        _safe_delete_array(B_q)
+                        V_q = e_t_bh_1q(T_q, B_h)
+                        jax.block_until_ready(V_q)
+                        _safe_delete_array(T_q)
+                        _safe_delete_array(B_h)
+                        T_q = B_h = None
+                else:
+                    with timing.section("v_q.1q_gemm"):
+                        jax.block_until_ready((V_q, S_q) if with_v else S_q)
+                    _safe_delete_array(B_q)
+                del v_q
+                S_rows.append(S_q)
+                if not with_v:
+                    return None
+                if tail_1q_v is not None:
+                    with timing.section("v_q.1q_gemm"):
+                        V_q = tail_1q_v(V_q)
+                        if not overlap:
+                            jax.block_until_ready(V_q)
+                if e_vq_stats is not None:
+                    st_q = e_vq_stats(V_q)
+                    if not overlap:
+                        jax.block_until_ready(st_q)
+                    stats_devs.append(st_q)
+                return V_q
+
             with st.read_prefetch_session(single_q=True) as _posix_pf_active:
                 if Q > 0 and st.n_Gt > 0:
                     st.prefetch_tile(0, q_idx=0)
-                if b_is_disk and Q > 0:
-                    B_host.prefetch(0)
-                with AsyncQHostWriter(disk_spills=[V_host]) as v_writer:
-                    for q in range(Q):
-                        if B_next is not None:
-                            B_q = B_next
-                            B_next = None
-                        else:
-                            with timing.section("v_q.1q_b_stage"):
-                                B_q = slice_host_spill(B_host, q, q + 1)
-                        if b_is_disk and q + 1 < Q:
-                            B_host.prefetch(q + 1)
-                        v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
-                               if with_v else None)
-                        ngk_q = device_put_process_local_cached(
-                            np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
-                        sl_q = device_put_process_local_cached(
-                            np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
-                        with timing.section("v_q.1q_zstore_read"):
-                            nxt = st.read_tile(0, q_idx=q)
-                        if st.n_Gt > 1:
-                            st.prefetch_tile(1, q_idx=q)
-                        elif q + 1 < Q:
-                            st.prefetch_tile(0, q_idx=q + 1)
-                        # Flush previous q's async D2H after B_q and tile-0 H2D overlap,
-                        # before q's compute allocates carry/peak HBM (<= 0 B net peak rise).
-                        if with_v and q > 0 and not flush_before_h2d:
-                            with timing.section("v_q.1q_v_d2h"):
-                                v_writer.flush()
-                        elif not flush_before_h2d:
-                            v_writer.flush()
-                        V_q, S_q = zeros_1q()
-                        for t in range(st.n_Gt):
-                            Zt_q = nxt
-                            t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-                            with timing.section("v_q.1q_gemm") as _sec_gemm:
-                                res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
-                                _sec_gemm.watch(res)
-                            del Zt_q
-                            if need_zt:
-                                V_q, S_q, zt_q = res
-                                with timing.section("v_q.1q_zeta_write"):
-                                    self._write_tile(
-                                        zeta_io, zt_q, t * st.g_tile,
-                                        program=writer_1q[0], q_offset=q)
-                                    if st.placement == 'disk' and not getattr(st, '_is_rank_local_disk', False):
-                                        zeta_io.sync_writes()
-                                del zt_q
-                            else:
-                                V_q, S_q = res
-                            del res
-                            _vprog.step(note=f"q {q + 1}/{Q}, G-tile {t + 1}/{st.n_Gt}")
-                            if t + 1 < st.n_Gt:
-                                with timing.section("v_q.1q_zstore_read"):
-                                    nxt = st.read_tile(t + 1, q_idx=q)
-                                if t + 2 < st.n_Gt:
-                                    st.prefetch_tile(t + 2, q_idx=q)
-                                elif q + 1 < Q:
-                                    st.prefetch_tile(0, q_idx=q + 1)
-                            else:
-                                nxt = None
-                        if use_2gemm:
-                            with timing.section("v_q.1q_gemm"):
-                                W_shell_q = S_q
-                                S_q = e_fin_shell_1q(B_q, W_shell_q)
-                                jax.block_until_ready(S_q)
-                                _safe_delete_array(W_shell_q)
-                                del W_shell_q
-                                M_q = V_q
-                                T_q = e_bm_1q(B_q, M_q)
-                                jax.block_until_ready(T_q)
-                                _safe_delete_array(M_q)
-                                del M_q
-                                B_h = e_conj_t_1q(B_q)
-                                jax.block_until_ready(B_h)
-                                B_q.delete()
-                                B_q = None
-                                if owns_b_host:
-                                    release_q_slice(B_host, q, q + 1)
-                                V_q = e_t_bh_1q(T_q, B_h)
-                                jax.block_until_ready(V_q)
-                                _safe_delete_array(T_q)
-                                _safe_delete_array(B_h)
-                                T_q = B_h = None
-                            del v_q
-                        else:
-                            with timing.section("v_q.1q_gemm"):
-                                jax.block_until_ready((V_q, S_q) if with_v else S_q)
-                            B_q.delete()
-                            B_q = None
-                            del v_q
-                            if owns_b_host:
-                                release_q_slice(B_host, q, q + 1)
-                        if with_v:
-                            if tail_1q_v is not None:
-                                with timing.section("v_q.1q_gemm"):
-                                    V_q = tail_1q_v(V_q)
-                                    if not overlap:
-                                        jax.block_until_ready(V_q)
-                            if e_vq_stats is not None:
-                                st_q = e_vq_stats(V_q)
-                                if not overlap:
-                                    jax.block_until_ready(st_q)
-                                stats_devs.append(st_q)
-                            with timing.section("v_q.1q_v_d2h"):
-                                v_writer.submit(V_host, q, V_q, delete=True, overlap=overlap)
-                            del V_q
-                        if q + 1 < Q:
-                            if flush_before_h2d:
-                                with timing.section("v_q.1q_v_d2h"):
-                                    v_writer.flush()
-                            with timing.section("v_q.1q_b_stage"):
-                                B_next = slice_host_spill(B_host, q + 1, q + 2)
-                        S_rows.append(S_q)
-                    if with_v:
-                        with timing.section("v_q.1q_v_d2h"):
-                            v_writer.flush()
-                    else:
-                        v_writer.flush()
+                staged_q_sweep(
+                    range(Q),
+                    mesh_xy=mesh,
+                    batch_q=1,
+                    inputs=(B_host,),
+                    consume_inputs=(frozenset({0}) if owns_b_host else frozenset()),
+                    outputs=((V_host,) if with_v else ()),
+                    step_fn=_v_q_step,
+                    overlap_d2h=overlap,
+                    timing_prefix="v_q.1q",
+                )
             _vprog.finish(details=((
                 "route",
                 f"1-q {'QDiskSpill' if b_is_disk else 'QHostSpill'} (B {'reused' if b_is_host_spill else 'spilled'}, "
@@ -1298,13 +1235,13 @@ class ZetaG:
             if owns_b_host and b_is_disk and B_host is not None:
                 release_host_spill(B_host)
             if not with_v:
-                del S_rows
+                S_rows.clear()
                 where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
                          f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
                 self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
                 return None
             S = _concat_q_mush(mesh, Q)(tuple(S_rows))
-            del S_rows
+            S_rows.clear()
             tail_s, _ = _tail_program(self, s_out_abs, shell=True, q_owned=False)
             S = tail_s(S) if tail_s is not None else S
             self.shell, self.shell_slots = S, keep
@@ -1328,7 +1265,7 @@ class ZetaG:
                 with timing.section("v_q.1q_v_restore"):
                     V = restore_q_host_spill_streaming(V_host, consume=True)
         except BaseException:
-            for _arr in (B_q, B_next, T_q, B_h):
+            for _arr in (T_q, B_h):
                 _safe_delete_array(_arr)
             if owns_b_host and B_host is not None:
                 release_host_spill(B_host)
@@ -1430,20 +1367,13 @@ def _face_coulomb_gram(mesh, left, weights, right, acc=None, *, budget_bytes=Non
 
 
 def _face_room(room_hint: int | None = None) -> int:
-    """Quantize multi-GiB room budgets to coarse power-of-2 steps (<=12.5% loss, never 50%).
-
-    Previously floored ``raw`` to a single power of 2 (discarding up to 49.9% of
-    free HBM, e.g. 63.4 GiB -> 32 GiB).  Using quantum
-    ``step = 1 << (max(256 MiB, raw // 8).bit_length() - 1)`` keeps at least 87.5%
-    of free HBM while limiting compile-cache cardinality to <= 8 buckets per octave.
-    """
+    """Quantize multi-GiB room budgets in 1/8-octave steps (>=87.5% HBM retained)."""
     from common.gpu_utils import shared_device_room
+    from lxkit import memory
     raw = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
-    if raw < (1 << 28):
+    if raw < (256 << 20):
         return raw
-    base = max(1 << 28, raw // 8)
-    step = 1 << (base.bit_length() - 1)
-    return (raw // step) * step
+    return memory.snap_pow2_bucket(raw, floor=256 << 20, ceil=1 << 50, sub_octave=8)
 
 
 def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *,

@@ -95,6 +95,29 @@ def _take_q_rows_program(mesh_xy, replicated: bool = False):
     )
 
 
+@lru_cache(maxsize=16)
+def _squeeze_lead_3d_program(sharding_3d):
+    """Zero-copy squeeze ``(1, nq, mu, nu) -> (nq, mu, nu)`` donating the 4D input."""
+    return jax.jit(lambda a: a[0], donate_argnums=(0,), out_shardings=sharding_3d)
+
+
+@lru_cache(maxsize=32)
+def _slice_3d_subtile_program(mesh_xy, S_mu: int, S_nu: int):
+    """Cached ``shard_map`` 2D local slicer for resident 3D ``(nq, mu, nu)`` arrays."""
+    sm, sn = int(S_mu), int(S_nu)
+    spec = P(None, "x", "y")
+
+    def _local(a, r0, c0):
+        r_sl = jax.lax.dynamic_slice_in_dim(a, r0, sm, axis=1)
+        return jax.lax.dynamic_slice_in_dim(r_sl, c0, sn, axis=2)
+
+    return jax.jit(
+        jax.shard_map(
+            _local, mesh=mesh_xy, in_specs=(spec, P(), P()), out_specs=spec, check_vma=False,
+        )
+    )
+
+
 @lru_cache(maxsize=8)
 def _digest_1q_program(mesh_xy, n: int, m: int, total_words: int):
     """Cached 1-q SplitMix64 uint64 accumulator, bit-identical to ``operator_digest``.
@@ -197,10 +220,13 @@ class VSource:
         materializing the full zone.
     """
 
-    def __init__(self, source, *, row_indices: tuple[int, ...] | None = None) -> None:
+    active_q_indices = None
+
+    def __init__(self, source, *, row_indices: tuple[int, ...] | None = None, mesh_xy=None) -> None:
         if isinstance(source, VSource):
             base_rows = source._row_indices
             self._source = source._source
+            self._mesh_xy = mesh_xy if mesh_xy is not None else source._mesh_xy
             if row_indices is None:
                 self._row_indices = base_rows
             elif base_rows is None:
@@ -209,6 +235,7 @@ class VSource:
                 self._row_indices = tuple(base_rows[int(r)] for r in row_indices)
         else:
             self._source = source
+            self._mesh_xy = mesh_xy
             self._row_indices = (
                 None if row_indices is None else tuple(int(r) for r in row_indices)
             )
@@ -226,18 +253,22 @@ class VSource:
             self._shape = (len(self._row_indices), raw_shape[1], raw_shape[2])
         else:
             self._shape = raw_shape
-        self._dtype = np.dtype(self._source.dtype)
+        raw_dtype = getattr(self._source, "dtype", None)
+        if raw_dtype is None:
+            shards = getattr(self._source, "shards", ())
+            raw_dtype = shards[0][1].dtype if shards else np.complex128
+        self._dtype = np.dtype(raw_dtype)
         self._cached_digest: str | None = None
 
     @classmethod
-    def of(cls, value, *, row_indices: tuple[int, ...] | None = None) -> "VSource":
+    def of(cls, value, *, row_indices: tuple[int, ...] | None = None, mesh_xy=None) -> "VSource":
         """Wrap ``value`` (``VSource``, ``QirrOperator``, or raw backing store) as a :class:`VSource`."""
-        if isinstance(value, cls) and row_indices is None:
+        if isinstance(value, cls) and row_indices is None and (mesh_xy is None or value._mesh_xy is mesh_xy):
             return value
         inner = getattr(value, "values", value)
-        if isinstance(inner, cls) and row_indices is None:
+        if isinstance(inner, cls) and row_indices is None and (mesh_xy is None or inner._mesh_xy is mesh_xy):
             return inner
-        return cls(inner, row_indices=row_indices)
+        return cls(inner, row_indices=row_indices, mesh_xy=mesh_xy)
 
     @property
     def source(self):
@@ -265,6 +296,17 @@ class VSource:
         return getattr(self._source, "sharding", None)
 
     @property
+    def mesh_xy(self):
+        if self._mesh_xy is not None:
+            return self._mesh_xy
+        sh = getattr(self._source, "sharding", None)
+        return getattr(sh, "mesh", None) or getattr(self._source, "mesh_xy", None)
+
+    @property
+    def prefer_1q_stream(self) -> bool:
+        return bool(getattr(self._source, "prefer_1q_stream", False))
+
+    @property
     def is_resident(self) -> bool:
         return self._tier == "device"
 
@@ -288,14 +330,15 @@ class VSource:
     def _infer_mesh(self, mesh_xy):
         if mesh_xy is not None:
             return mesh_xy
-        sh = getattr(self._source, "sharding", None)
-        mesh = getattr(sh, "mesh", None)
-        if mesh is not None:
-            return mesh
-        mesh = getattr(self._source, "mesh_xy", None)
+        mesh = self.mesh_xy
         if mesh is not None:
             return mesh
         raise ValueError("VSource requires mesh_xy when backing store carries no mesh")
+
+    def prefetch(self, q: int) -> None:
+        """Trigger asynchronous disk prefetch for logical row ``q`` when disk-backed."""
+        if collectives.is_disk_spill(self._source):
+            self._source.prefetch(self._backing_index(q))
 
     def _backing_index(self, q: int) -> int:
         q_i = int(q)
@@ -337,6 +380,75 @@ class VSource:
         if _is_disk_v(self._source):
             return self._source.read_1q_3d(src_q)
         return collectives.slice_host_spill(self._source, src_q, src_q + 1)
+
+    def read_1q_3d(self, q: int, sharding_3d=None) -> jax.Array:
+        """Read single logical row ``q`` as an owned ``(1, mu, nu)`` sharded array."""
+        mesh = getattr(sharding_3d, "mesh", None)
+        if self._tier == "device":
+            mesh = self._infer_mesh(mesh)
+            src_q = self._backing_index(q)
+            is_rep_ragged = bool(
+                getattr(getattr(self._source, "sharding", None), "is_fully_replicated", False)
+                and ((self._shape[1] % int(mesh.shape["x"])) or (self._shape[2] % int(mesh.shape["y"])))
+            )
+            q0_dev = collectives.device_put_process_local_cached(
+                np.int32(src_q), NamedSharding(mesh, P()),
+            )
+            return _slice_q_span_program(mesh, 1, replicated=is_rep_ragged)(self._source, q0_dev)
+        return self.read_1q(q, mesh_xy=mesh)
+
+    def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
+        """Read 2D local sub-tile ``[:, rs:rs+S_mu, cs:cs+S_nu]`` as a 3D device array."""
+        mesh = self._infer_mesh(getattr(sharding_3d, "mesh", None))
+        sm, sn = int(S_mu), int(S_nu)
+        if self._tier == "device":
+            rep = NamedSharding(mesh, P())
+            sub = _slice_3d_subtile_program(mesh, sm, sn)(
+                self._source,
+                collectives.device_put_process_local_cached(np.int32(rs), rep),
+                collectives.device_put_process_local_cached(np.int32(cs), rep),
+            )
+            if self._row_indices is None:
+                return sub
+            try:
+                rows_dev = collectives.device_put_process_local_cached(
+                    np.asarray(self._row_indices, dtype=np.int32), rep,
+                )
+                return _take_q_rows_program(mesh)(sub, rows_dev)
+            finally:
+                if isinstance(sub, jax.Array) and not sub.is_deleted():
+                    sub.delete()
+        if _is_disk_v(self._source):
+            src = self._source if self._row_indices is None else self._source.select_rows(self._row_indices)
+            return src.read_subtile_3d(int(rs), sm, int(cs), sn, sharding_3d)
+        if collectives.is_q_spill(self._source):
+            sp = (
+                self._source if self._row_indices is None
+                else collectives.view_q_spill_rows(self._source, self._row_indices)
+            )
+            sh_4d = NamedSharding(mesh, P(None, None, "x", "y"))
+            arr_4d = collectives.stream_q_host_subtile_4d(
+                sp, int(rs), sm, int(cs), sn, sh_4d, consume=False,
+            )
+            return _squeeze_lead_3d_program(sharding_3d)(arr_4d)
+        px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+        r0, r1 = int(rs), int(rs) + sm
+        c0, c1 = int(cs), int(cs) + sn
+        rows = self._row_indices
+        sub_shards = [
+            (
+                dev,
+                np.ascontiguousarray(
+                    (np.asarray(buf) if rows is None else np.asarray(buf)[list(rows)])[:, r0:r1, c0:c1]
+                ),
+            )
+            for dev, buf in self._source.shards
+        ]
+        return collectives.restore_from_host(collectives.HostSpill(
+            shape=(self._shape[0], px * sm, py * sn),
+            sharding=sharding_3d,
+            shards=sub_shards,
+        ))
 
     def read_q_span(self, q0: int, q1: int, mesh_xy=None) -> jax.Array:
         """Read contiguous logical parent span ``[q0, q1)`` as ``(q1 - q0, mu, nu)``."""
@@ -441,13 +553,12 @@ class VSource:
         prog = _digest_1q_program(mesh, n, m, total_words)
         rep0 = NamedSharding(mesh, P())
         acc = np.zeros(2, dtype=np.uint64)
-        is_disk_q = collectives.is_disk_spill(self._source)
         with self.open_session(q_order=range(nq)):
-            if is_disk_q and nq > 0:
-                self._source.prefetch(self._backing_index(0))
+            if nq > 0:
+                self.prefetch(0)
             for q in range(nq):
-                if is_disk_q and q + 1 < nq:
-                    self._source.prefetch(self._backing_index(q + 1))
+                if q + 1 < nq:
+                    self.prefetch(q + 1)
                 v_1q = self.read_1q(q, mesh)
                 try:
                     q_dev = collectives.device_put_process_local_cached(

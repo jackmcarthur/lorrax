@@ -495,15 +495,15 @@ def _md5(path: str) -> str:
 # ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=16)
-def _slice_band_window_nmu_program(mesh_xy, start: int, stop: int, nb_pad: int):
-    """Slice ``(nk_p, nb_all_pad, ns, mu_pad)`` along band axis 1 and zero-pad to ``nb_pad``."""
+def _slice_band_window_nmu_program(mesh_xy, n_live: int, nb_pad: int):
+    """Slice ``(nk_p, nb_all_pad, ns, mu_pad)`` at dynamic ``start`` along band axis 1 and zero-pad to ``nb_pad``."""
     _load_deps()
     out_sh = NamedSharding(mesh_xy, P(None, "x", None, "y"))
-    n_live = int(stop) - int(start)
-    pad = int(nb_pad) - n_live
+    n_live_i = int(n_live)
+    pad = int(nb_pad) - n_live_i
 
-    def _slice(psi_all):
-        chunk = psi_all[:, int(start):int(stop), :, :]
+    def _slice(psi_all, start):
+        chunk = jax.lax.dynamic_slice_in_dim(psi_all, start, n_live_i, axis=1)
         if pad > 0:
             chunk = jnp.pad(chunk, ((0, 0), (0, pad), (0, 0), (0, 0)))
         return chunk
@@ -558,21 +558,13 @@ def _effective_zeta_g_chunk_bytes(
     *,
     room_bytes: float | int | None = None,
 ) -> int:
-    """Scale zeta G-chunk budget to ``min(1 GiB, max(256 MiB, int(0.10 * room)))``."""
+    """Scale zeta G-chunk budget in power-of-2 buckets ``[256 MiB, 1 GiB]`` from agreed room."""
     if chunk_bytes is not None:
         return max(1, int(chunk_bytes))
-    if room_bytes is None:
-        from common.gpu_utils import shared_device_room
-        raw_room = shared_device_room("downfold.zeta_g_chunk")
-        try:
-            room_f = float(raw_room) if raw_room is not None else 0.0
-        except (TypeError, ValueError):
-            room_f = 0.0
-    else:
-        room_f = float(room_bytes)
-    if room_f > 0.0:
-        return min(_ZETA_G_CHUNK_MAX_BYTES, max(_ZETA_G_CHUNK_BYTES, int(0.10 * room_f)))
-    return int(_ZETA_G_CHUNK_BYTES)
+    from lxkit import memory
+    return memory.room_cap_bytes(
+        0.10, floor=_ZETA_G_CHUNK_BYTES, ceil=_ZETA_G_CHUNK_MAX_BYTES, room_bytes=room_bytes,
+    )
 
 
 def _overlap_psi_band_chunk(nb_win_pad: int, mesh_xy) -> int:
@@ -820,11 +812,9 @@ def _stream_transport_zeta_1q(
     mu_S_pad = int(T_all.shape[1])
     eff_chunk_bytes = _effective_zeta_g_chunk_bytes(chunk_bytes)
     # Bound total live per-rank (z_L + z_S) staging <= eff_chunk_bytes (256 MiB .. 1 GiB).
-    row_bytes = max(
-        1,
-        (int(mu_L_pad) // py + mu_S_pad // px) * 16,
-    )
-    g_chunk = max(1, min(int(ngkmax), int(eff_chunk_bytes) // row_bytes))
+    from runtime.tiles import tile_units
+    row_bytes = max(1, (int(mu_L_pad) // py + mu_S_pad // px) * 16)
+    g_chunk = tile_units(row_bytes, max(1, int(ngkmax)), cap_bytes=eff_chunk_bytes)
     fin_accum_fn = _all_finite_accum_program(mesh_xy, P(None, "x", None))
     can_split_xy = (py > 1 and mu_S_pad % world == 0)
     to_xy_fn = _zeta_x_to_xy_program(mesh_xy) if can_split_xy else None
@@ -1220,6 +1210,57 @@ def _concat_b_band_sharded(mesh_xy):
     return _concat
 
 
+@lru_cache(maxsize=16)
+def _zeros_band_sharded(mesh_xy, nk: int, nb_pad: int, ns: int, ngkmax: int):
+    """Cached JIT: allocate zero-initialized ``(nk, nb_pad, ns, ngkmax)`` at ``P(None, ('x','y'), None, None)``."""
+    _load_deps()
+    from jax import shard_map
+
+    nb_loc = int(nb_pad) // int(mesh_xy.size)
+    nk_i, ns_i, ngk_i = int(nk), int(ns), int(ngkmax)
+    out_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+
+    def _local():
+        return jnp.zeros((nk_i, nb_loc, ns_i, ngk_i), dtype=jnp.complex128)
+
+    return jax.jit(
+        shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=(),
+            out_specs=P(None, ("x", "y"), None, None),
+            check_vma=False,
+        ),
+        out_shardings=out_sh,
+    )
+
+
+@lru_cache(maxsize=16)
+def _scatter_axis_band_sharded(mesh_xy, axis: int):
+    """Cached JIT: rank-local in-place scatter along local ``axis`` (0=k, 1=local-band) donating ``out``."""
+    _load_deps()
+    from jax import shard_map
+
+    ax = int(axis)
+    spec = P(None, ("x", "y"), None, None)
+    out_sh = NamedSharding(mesh_xy, spec)
+
+    def _local(out, strip, off):
+        return jax.lax.dynamic_update_slice_in_dim(out, strip, off, axis=ax)
+
+    return jax.jit(
+        shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=(spec, spec, P()),
+            out_specs=spec,
+            check_vma=False,
+        ),
+        out_shardings=out_sh,
+        donate_argnums=(0,),
+    )
+
+
 @contextlib.contextmanager
 def _cached_wfn_window(
     wfn,
@@ -1307,6 +1348,9 @@ def _cached_wfn_window(
 
     b2g = _band_to_g_sharded(mesh_xy, ngk_pad)
     g2b = _g_to_band_sharded(mesh_xy, ngkmax)
+    rep_sh_c = NamedSharding(mesh_xy, P())
+    scatter_k = _scatter_axis_band_sharded(mesh_xy, 0)
+    scatter_b = _scatter_axis_band_sharded(mesh_xy, 1)
 
     try:
         with timing.section(
@@ -1363,55 +1407,90 @@ def _cached_wfn_window(
             bytes_per_k_pband = max(1, p_size * ns * ngk_loc * 16)
             if nk_req > 1 and nk_req * bytes_per_k_pband > strip_limit:
                 k_step = max(1, strip_limit // bytes_per_k_pband)
-                k_parts = [
-                    _serve_ibz(ibz_rows[k0:k0 + k_step], b_lo, b_hi, pad_to=pad_to)
-                    for k0 in range(0, nk_req, k_step)
-                ]
-                out = _concat_k_band_sharded(mesh_xy)(tuple(k_parts))
-                for p_arr in k_parts:
-                    p_arr.delete()
+                out = _zeros_band_sharded(mesh_xy, nk_req, nb_padded, ns, ngkmax)()
+                try:
+                    for k0 in range(0, nk_req, k_step):
+                        k_part = _serve_ibz(ibz_rows[k0:k0 + k_step], b_lo, b_hi, pad_to=pad_to)
+                        try:
+                            out = scatter_k(
+                                out, k_part, device_put_process_local(np.int32(k0), rep_sh_c)
+                            )
+                        finally:
+                            k_part.delete()
+                except Exception:
+                    if not out.is_deleted():
+                        out.delete()
+                    raise
                 return out
 
             bytes_per_band_req = max(1, nk_req * ns * ngk_loc * 16)
             max_strip_b = strip_limit // bytes_per_band_req
             strip_b = max(p_size, (max_strip_b // p_size) * p_size)
 
-            def _serve_strip(s0: int, s1: int) -> jax.Array:
-                w_strip = s1 - s0
-                phys_hi = min(s1, nb_logical)
-                n_phys = max(0, phys_hi - s0)
+            if nb_padded <= strip_b:
                 local_pairs = []
-                rel_base = b_lo - cache_lo + s0
+                rel_base = b_lo - cache_lo
                 for dev in local_devs:
-                    if n_phys == w_strip:
+                    if nb_logical == nb_padded:
                         buf = np.ascontiguousarray(
-                            host_shards[dev][ibz_rows, rel_base:rel_base + w_strip, :, :]
+                            host_shards[dev][ibz_rows, rel_base:rel_base + nb_padded, :, :]
                         )
                     else:
                         buf = np.zeros(
-                            (nk_req, w_strip, ns, ngk_loc), dtype=np.complex128
+                            (nk_req, nb_padded, ns, ngk_loc), dtype=np.complex128
                         )
-                        if n_phys > 0:
-                            buf[:, :n_phys, :, :] = host_shards[dev][
-                                ibz_rows, rel_base:rel_base + n_phys, :, :
+                        if nb_logical > 0:
+                            buf[:, :nb_logical, :, :] = host_shards[dev][
+                                ibz_rows, rel_base:rel_base + nb_logical, :, :
                             ]
                     local_pairs.append((dev, buf))
                 psi_g = put_local_device_shards(
-                    (nk_req, w_strip, ns, ngk_pad), g_sharding, local_pairs
+                    (nk_req, nb_padded, ns, ngk_pad), g_sharding, local_pairs
                 )
                 psi_b = g2b(psi_g)
                 psi_g.delete()
                 return psi_b
 
-            if nb_padded <= strip_b:
-                return _serve_strip(0, nb_padded)
-            b_parts = [
-                _serve_strip(s0, min(s0 + strip_b, nb_padded))
-                for s0 in range(0, nb_padded, strip_b)
-            ]
-            out = _concat_b_band_sharded(mesh_xy)(tuple(b_parts))
-            for p_arr in b_parts:
-                p_arr.delete()
+            # Pre-allocate the sharded target buffer once and scatter each rank-aligned
+            # local band strip in-place via donated dynamic_update_slice (1x peak HBM).
+            nb_loc = nb_padded // p_size
+            w_loc_max = max(1, strip_b // p_size)
+            out = _zeros_band_sharded(mesh_xy, nk_req, nb_padded, ns, ngkmax)()
+            try:
+                for l0 in range(0, nb_loc, w_loc_max):
+                    l1 = min(l0 + w_loc_max, nb_loc)
+                    w_loc = l1 - l0
+                    w_strip = p_size * w_loc
+                    local_pairs = []
+                    for dev in local_devs:
+                        buf = np.zeros(
+                            (nk_req, p_size, w_loc, ns, ngk_loc), dtype=np.complex128
+                        )
+                        src_dev = host_shards[dev]
+                        for r in range(p_size):
+                            g_lo = r * nb_loc + l0
+                            n_phys = min(w_loc, max(0, nb_logical - g_lo))
+                            if n_phys > 0:
+                                rel0 = (b_lo - cache_lo) + g_lo
+                                buf[:, r, :n_phys, :, :] = src_dev[
+                                    ibz_rows, rel0:rel0 + n_phys, :, :
+                                ]
+                        local_pairs.append((dev, buf.reshape(nk_req, w_strip, ns, ngk_loc)))
+                    psi_g = put_local_device_shards(
+                        (nk_req, w_strip, ns, ngk_pad), g_sharding, local_pairs
+                    )
+                    psi_b = g2b(psi_g)
+                    psi_g.delete()
+                    try:
+                        out = scatter_b(
+                            out, psi_b, device_put_process_local(np.int32(l0), rep_sh_c)
+                        )
+                    finally:
+                        psi_b.delete()
+            except Exception:
+                if not out.is_deleted():
+                    out.delete()
+                raise
             return out
 
         def _cached_load(
@@ -2776,13 +2855,17 @@ def run_downfold(
                             if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
                                 dst_io.sync_writes()
                         else:
+                            rep_sh_ov = NamedSharding(mesh_xy, P())
                             for bc0 in range(0, nb_win_w, b_chunk_ov):
                                 bc1 = min(nb_win_w, bc0 + b_chunk_ov)
                                 n_loc = bc1 - bc0
                                 n_pad_c = int(padded_axis(n_loc, b_div, name="overlap psi chunk").carrier)
                                 psi_c_ov = _slice_band_window_nmu_program(
-                                    mesh_xy, bc0, bc1, n_pad_c,
-                                )(psi_S_nmu_win_canon)
+                                    mesh_xy, n_loc, n_pad_c,
+                                )(
+                                    psi_S_nmu_win_canon,
+                                    device_put_process_local(np.int32(bc0), rep_sh_ov),
+                                )
                                 use_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
                                 dst_io.write_slab(
                                     "psi_parent_y", psi_c_ov,
@@ -3864,7 +3947,9 @@ def _project_lr_Z_distributed(
         """Unfold ONLY bands [b_start, b_stop) from raw-parent psi -> (nk, nb_pad, ns, mu_xy_pad) at P(..., ('x','y'))."""
         nb_c = b_stop - b_start
         nb_p = int(padded_axis(nb_c, max(b_align, int(align)), name="reconstruct_lr.nb").carrier)
-        sl = _slice_band_window_nmu_program(mesh_xy, b_start - b0_p, b_stop - b0_p, nb_p)(psi_all_packed)
+        sl = _slice_band_window_nmu_program(mesh_xy, nb_c, nb_p)(
+            psi_all_packed, device_put_process_local(np.int32(b_start - b0_p), rep_sh)
+        )
         unf = _unfold_packed_psi_with_plan(sl, plan_L, mesh_xy)
         sl.delete()
         res = _reshard_psi_mu_xy_program(mesh_xy)(unf)

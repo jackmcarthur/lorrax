@@ -314,7 +314,6 @@ _EXTRACT_DIAG_SHARDED_KERNEL_CACHE: dict[int, object] = {}
 _EXTRACT_DIAG_SLOTS_KERNEL_CACHE: dict[int, object] = {}
 _ADD_BAND_DIAG_KERNEL_CACHE: dict[tuple[int, bool], object] = {}
 _ADD_BAND_DIAG_ROWS_KERNEL_CACHE: dict[tuple[int, bool], object] = {}
-_SET_BAND_DIAG_KERNEL_CACHE: dict[int, object] = {}
 
 
 def _extract_diag_sharded_kernel(mesh_xy: Mesh):
@@ -545,58 +544,6 @@ def add_band_diag_rows_sharded(sigma_w_kij: jax.Array, band_rows, *,
     diag_x = jax.make_array_from_callback(
         shape, NamedSharding(mesh_xy, P(None, None, 'x')), _rows)
     return fn(sigma_w_kij, diag_x)
-
-
-def set_band_diag_sharded(sigma_w_kij: jax.Array, diag_w_kn) -> jax.Array:
-    """Replace the diagonal of a band-sharded matrix without gathering it.
-
-    ``sigma_w_kij`` is ``(nlead,nk,nb,nb)`` with
-    ``P(None,None,'x','y')``.  Each device updates only the intersection of
-    its local band tile with the global diagonal; off-diagonal values and the
-    input/output sharding are unchanged.  The only replicated operand is the
-    bounded ``(nlead,nk,nb)`` diagonal.
-    """
-    from common.collectives import device_put_process_local
-
-    if not is_band_sharded_sigma_omega(sigma_w_kij):
-        raise ValueError(
-            "set_band_diag_sharded requires a 4-D band-sharded matrix")
-    diag_np = np.asarray(diag_w_kn, dtype=np.dtype(sigma_w_kij.dtype))
-    if diag_np.shape != tuple(int(v) for v in sigma_w_kij.shape[:3]):
-        raise ValueError(
-            "replacement diagonal shape must match (nlead,nk,nb): "
-            f"got {diag_np.shape}, expected {sigma_w_kij.shape[:3]}")
-
-    mesh_xy = sigma_w_kij.sharding.mesh
-    key = id(mesh_xy)
-    fn = _SET_BAND_DIAG_KERNEL_CACHE.get(key)
-    if fn is None:
-        from functools import partial
-        from jax import shard_map
-
-        @jax.jit
-        @partial(shard_map, mesh=mesh_xy,
-                 in_specs=(P(None, None, 'x', 'y'), P(None, None, None)),
-                 out_specs=P(None, None, 'x', 'y'),
-                 check_vma=False)
-        def _set_diag(tile, diag):
-            ix = jax.lax.axis_index('x')
-            iy = jax.lax.axis_index('y')
-            mb, nbl = tile.shape[2], tile.shape[3]
-            rows = ix * mb + jnp.arange(mb)
-            cols = iy * nbl + jnp.arange(nbl)
-            diagonal_tile = rows[:, None] == cols[None, :]
-            replacement = jnp.take(diag, rows, axis=2)[..., :, None]
-            return jnp.where(
-                diagonal_tile[None, None, :, :], replacement, tile)
-
-        fn = _set_diag
-        _SET_BAND_DIAG_KERNEL_CACHE[key] = fn
-
-    diag_rep = device_put_process_local(
-        np.ascontiguousarray(diag_np),
-        NamedSharding(mesh_xy, P(None, None, None)))
-    return fn(sigma_w_kij, diag_rep)
 
 
 def _extract_diag_kernel(mesh_xy: Mesh):
@@ -1109,51 +1056,6 @@ def solve_qp(
 
 
 # ---------------------------------------------------------------------------
-# QP-energy comparison plot
-# ---------------------------------------------------------------------------
-
-def plot_qp_energy_comparison(
-    output_png: str,
-    e_ref_kn_ev: np.ndarray,
-    e_static_kn_ev: np.ndarray,
-    e_dyn0_kn_ev: np.ndarray,
-    e_diag_sc_kn_ev: np.ndarray,
-) -> str:
-    """Scatter + k=0 trend of QP energies for the three approximations."""
-    import matplotlib.pyplot as plt
-
-    x = np.asarray(e_ref_kn_ev, dtype=np.float64).reshape(-1)
-    y_static = np.asarray(e_static_kn_ev, dtype=np.float64).reshape(-1)
-    y_dyn0 = np.asarray(e_dyn0_kn_ev, dtype=np.float64).reshape(-1)
-    y_diag = np.asarray(e_diag_sc_kn_ev, dtype=np.float64).reshape(-1)
-
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4), constrained_layout=True)
-    axes[0].scatter(x, y_static, s=10, alpha=0.6, label="Static COHSEX")
-    axes[0].scatter(x, y_dyn0, s=10, alpha=0.6, label="Bare X + Σ_c(0)")
-    axes[0].scatter(x, y_diag, s=10, alpha=0.6, label="Diagonal SC Σ(E)")
-    mn = float(min(np.min(x), np.min(y_static), np.min(y_dyn0), np.min(y_diag)))
-    mx = float(max(np.max(x), np.max(y_static), np.max(y_dyn0), np.max(y_diag)))
-    axes[0].plot([mn, mx], [mn, mx], "k--", lw=1)
-    axes[0].set_xlabel("Reference energy (eV)")
-    axes[0].set_ylabel("QP energy (eV)")
-    axes[0].legend(fontsize=8)
-    axes[0].set_title("All (k, n)")
-
-    b = np.arange(e_ref_kn_ev.shape[1])
-    axes[1].plot(b, e_static_kn_ev[0], "-o", ms=3, label="Static COHSEX")
-    axes[1].plot(b, e_dyn0_kn_ev[0], "-o", ms=3, label="Bare X + Σ_c(0)")
-    axes[1].plot(b, e_diag_sc_kn_ev[0], "-o", ms=3, label="Diagonal SC Σ(E)")
-    axes[1].set_xlabel("Band index")
-    axes[1].set_ylabel("Energy at k = 0 (eV)")
-    axes[1].set_title("k = 0")
-    axes[1].legend(fontsize=8)
-
-    fig.savefig(output_png, dpi=160)
-    plt.close(fig)
-    return output_png
-
-
-# ---------------------------------------------------------------------------
 # Managed-file cleanup — shared by the SC loop's disk-bounded artifacts
 # ---------------------------------------------------------------------------
 
@@ -1200,7 +1102,6 @@ __all__ = [
     "interp_sigma_diag_along_omega",
     "sigma_diag_at_omega_slots",
     "omega_coverage",
-    "plot_qp_energy_comparison",
     "remove_managed",
     "sigma_grid_edge_ambiguity",
     "sigma_eval_omega",

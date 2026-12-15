@@ -260,6 +260,9 @@ def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
         W0 = V_op.with_values(V_op.values + wc)
         del wc
     else:
+        import jax
+        from common.q_sweep import allocate_q_spill_output, staged_q_sweep
+
         wc_src = VSource.of(wc)
         face = NamedSharding(mesh_xy, P(None, "x", "y"))
         nq = int(v_src.shape[0])
@@ -268,69 +271,27 @@ def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
             and collectives.disk_q_spill_policy() != "off"
             and collectives.tier_pin_policy() not in ("gpu", "host")
         )
-        if _use_disk_w0:
-            _scratch_dir = None
-            for _src_cand in (v_src.source, wc_src.source):
-                _sc_dir = (
-                    getattr(_src_cand, "scratch_dir", None)
-                    or getattr(_src_cand, "_scratch_dir", None)
-                )
-                if not _sc_dir:
-                    _sc_obj = getattr(_src_cand, "_scratch", None)
-                    _sc_dir = (
-                        getattr(_sc_obj, "scratch_dir", None)
-                        or getattr(_sc_obj, "_scratch_dir", None)
-                    )
-                if _sc_dir and os.path.isdir(_sc_dir):
-                    _scratch_dir = _sc_dir
-                    break
-                _p_cand = getattr(_src_cand, "path", None)
-                if _p_cand:
-                    _d_cand = os.path.dirname(os.path.abspath(os.fspath(_p_cand)))
-                    if os.path.isdir(_d_cand):
-                        _scratch_dir = _d_cand
-                        break
-            if _scratch_dir is None:
-                _meta_tmp = getattr(meta, "tmp_dir", None)
-                if _meta_tmp:
-                    _scratch_dir = str(_meta_tmp)
-            w0_spill = collectives.allocate_q_disk_spill(
-                v_src.shape, np.complex128, face,
-                scratch_dir=_scratch_dir, tag="tangential_w0",
+        w0_spill = allocate_q_spill_output(
+            v_src.shape, np.complex128, face,
+            force_disk=_use_disk_w0,
+            source_hint=(v_src.source, wc_src.source, getattr(meta, "tmp_dir", None)),
+            tag="tangential_w0",
+        )
+
+        def _add_step(chunk_in, _qc, _pc, _reload):
+            v_1q, wc_1q = chunk_in
+            can_donate_wc = (
+                isinstance(wc_1q, jax.Array)
+                and (wc_1q is not v_1q)
+                and (wc_1q is not wc_src.source)
             )
-        else:
-            w0_spill = collectives.allocate_q_host_spill(
-                v_src.shape, np.complex128, face, preallocate=False,
-            )
-        try:
-            import jax
-            with v_src.open_session(q_order=range(nq)):
-                for q in range(nq):
-                    v_1q = wc_1q = w0_1q = None
-                    try:
-                        v_1q = v_src.read_1q(q, mesh_xy)
-                        wc_1q = wc_src.read_1q(q, mesh_xy)
-                        can_donate_wc = (
-                            isinstance(wc_1q, jax.Array)
-                            and (wc_1q is not v_1q)
-                            and (wc_1q is not wc_src.source)
-                        )
-                        w0_1q = _add_1q_program(donate_rhs=can_donate_wc)(v_1q, wc_1q)
-                    finally:
-                        if v_1q is not None and v_1q is not v_src.source:
-                            collectives.release_host_spill(v_1q)
-                        if wc_1q is not None and wc_1q is not wc_src.source:
-                            collectives.release_host_spill(wc_1q)
-                    try:
-                        collectives.write_q_host_slice(w0_spill, q, w0_1q, delete=True)
-                    except BaseException:
-                        collectives.release_host_spill(w0_1q)
-                        raise
-            if collectives.is_disk_spill(w0_spill):
-                w0_spill.flush(agree=True)
-        except BaseException:
-            collectives.release_host_spill(w0_spill)
-            raise
+            return _add_1q_program(donate_rhs=can_donate_wc)(v_1q, wc_1q)
+
+        staged_q_sweep(
+            range(nq), mesh_xy=mesh_xy, batch_q=1,
+            inputs=(v_src, wc_src), outputs=(w0_spill,),
+            step_fn=_add_step, overlap_d2h=True,
+        )
         if wc is not V_op.values and collectives.is_host_spill(wc):
             collectives.release_host_spill(wc)
         del wc
