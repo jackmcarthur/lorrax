@@ -930,15 +930,17 @@ def gw_window_source(gw_deck: str, mesh: Mesh, *, workdir: str, screening: bool 
     """
     import time
     import gw.gw_jax as gw_driver
-    from jax.experimental import multihost_utils
+    from common.collectives import rank0_transaction
     from gw.ppm_pipeline import observe_window_sigma_source
     from gw.ppm_sigma import tangential_window_source, window_sigma_plan
     t0 = time.perf_counter()
     workdir = os.path.abspath(workdir)
     copy = os.path.join(workdir, os.path.basename(gw_deck))
-    if jax.process_index() == 0:
-        _copy_gw_deck(gw_deck, workdir, overrides)
-    multihost_utils.sync_global_devices("dynsig gw_window_source deck")
+    rank0_transaction(
+        copy,
+        stage="dynsig.gw_window_source_deck",
+        write=lambda: _copy_gw_deck(gw_deck, workdir, overrides),
+    )
     cwd = os.getcwd()
     os.chdir(workdir)
     try:
@@ -1280,7 +1282,7 @@ def spm_screening(source: dict, *, mesh: Mesh, b_lo: int, n_active: int,
     ``variant``, ``support_sites``, ``scratch``, ``efermi_ry``, ``linalg``, ``n``.
     """
     import copy as _copy
-    from jax.experimental import multihost_utils
+    from common.collectives import rank0_transaction
     from gw.gw_config import HeadCorrection
     from gw.tangential_recipe import parse_support_sites
     from common.units import RYD_TO_EV
@@ -1328,9 +1330,11 @@ def spm_screening(source: dict, *, mesh: Mesh, b_lo: int, n_active: int,
     # The production variant's reference is the run's own recipe; an override is
     # resolved at the run's census (the same resolver, another support set).
     scr["recipe0"] = meta_run.tangential_recipe if override is None else _spm_recipe(scr, f_eq)
-    if jax.process_index() == 0:
-        os.makedirs(scratch, exist_ok=True)
-    multihost_utils.sync_global_devices("dynsig spm_screening scratch")
+    rank0_transaction(
+        scratch,
+        stage="dynsig.spm_screening_scratch",
+        write=lambda: os.makedirs(scratch, exist_ok=True),
+    )
     return scr
 
 
@@ -1383,7 +1387,7 @@ def spm_refit(scr: dict, f_rows, *, label: str, census: bool = True, say=None):
     """
     import shutil
     import time
-    from jax.experimental import multihost_utils
+    from common.collectives import rank0_transaction
     from gw.ppm_sigma import tangential_window_source
     from gw.tangential_screening import screen_tangential_poles
     inp = scr["inputs"]
@@ -1395,9 +1399,12 @@ def spm_refit(scr: dict, f_rows, *, label: str, census: bool = True, say=None):
     scr["meta"].tangential_recipe = recipe
     t1 = time.perf_counter()
     root = os.path.join(scr["scratch"], label + "_tangential")
-    if jax.process_index() == 0 and os.path.isdir(root):
-        shutil.rmtree(root)
-    multihost_utils.sync_global_devices("dynsig spm_refit slot")
+
+    def _clear_refit_slot():
+        if os.path.isdir(root):
+            shutil.rmtree(root)
+
+    rank0_transaction(root, stage="dynsig.spm_refit_slot", write=_clear_refit_slot)
     kw = dict(inp["kwargs"], run_dir=scr["scratch"], label=label, tensors_filename=None,
               occupation_state=_occupation_duck(f, scr["mu_ry"]), head_resolver=None,
               print_fn=(say if say is not None else (lambda *a, **k: None)))

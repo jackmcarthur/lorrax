@@ -1164,7 +1164,7 @@ class ZetaG:
                     st.prefetch_tile(0, q_idx=0)
                 if b_is_disk and Q > 0:
                     B_host.prefetch(0)
-                with AsyncQHostWriter() as v_writer:
+                with AsyncQHostWriter(disk_spills=[V_host]) as v_writer:
                     for q in range(Q):
                         if B_next is not None:
                             B_q = B_next

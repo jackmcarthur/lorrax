@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import functools
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Sequence, Tuple
@@ -167,7 +168,26 @@ def close_file(path_or_handle, *, timing: bool = False,
             return ffi_loader.phdf5_close(int(ctx), platform=resolved_platform, timing=timing)
 
 
+_ABNORMAL_EXIT = False
+_PRIOR_EXCEPTHOOK = sys.excepthook
+
+
+def _mark_abnormal_exit(exc_type, exc_value, exc_tb) -> None:
+    global _ABNORMAL_EXIT
+    _ABNORMAL_EXIT = True
+    if _PRIOR_EXCEPTHOOK is not None:
+        _PRIOR_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _mark_abnormal_exit
+
+
 def _atexit_close_all() -> None:
+    if _ABNORMAL_EXIT:
+        # Skip collective H5Fclose / MPI-IO teardown when exiting on an
+        # unhandled exception so srun --kill-on-bad-exit=1 terminates
+        # immediately and the OS reclaims open handles.
+        return
     with _LOCK:
         for entry in list(_FILE_CTXS.values()):
             try:

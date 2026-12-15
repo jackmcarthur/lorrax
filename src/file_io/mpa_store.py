@@ -777,7 +777,7 @@ def allocate_w_omega_collective(
     barrier: sequential cross-stack alternation with a write on each side,
     which :mod:`file_io.hdf5_owner` counts.
     """
-    from common.collectives import barrier, process_rank
+    from common.collectives import rank0_transaction
     from file_io.slab_io import SlabIO
 
     shape, dtype = _w_storage_geometry(
@@ -788,14 +788,16 @@ def allocate_w_omega_collective(
                 expected_bytes=(expected_bytes if mode == "w" else None)) as io:
         io.create_dataset(name, shape=shape, dtype=dtype)
 
-    if process_rank() == 0:
-        stamp_w_omega(
+    rank0_transaction(
+        dest,
+        stage="mpa_w_omega_allocated",
+        write=lambda: stamp_w_omega(
             dest, name, tables=tables, omega=omega, sampling=sampling,
             omega_line=omega_line, closure_verdict=closure_verdict,
             data_ready=np.zeros(shape[0], dtype=bool),
             n_rmu_logical=n_rmu_logical, provenance=provenance,
-            energy_unit=energy_unit)
-    barrier("mpa_w_omega_allocated")
+            energy_unit=energy_unit),
+    )
 
 
 def _values_equal(left, right):
@@ -1141,7 +1143,8 @@ def write_w_slab_collective(
     """
     from jax.sharding import PartitionSpec as P
 
-    from common.collectives import barrier, process_rank
+    from common.collectives import barrier, rank0_transaction
+    from file_io.commit_state import rank0_read_payload
     from file_io.slab_io import SlabIO
     from runtime.padding import padded_mu_extent
 
@@ -1171,7 +1174,12 @@ def write_w_slab_collective(
         "write_w_slab_collective requires W on P(None,'x','y'); "
         "the producer must return the native SlabIO layout rather "
         "than resharding a bulk tensor at the writer seam")
-    header = read_w_header(dest, name)
+    header = rank0_read_payload(
+        dest,
+        stage="mpa_w_slab.read_header",
+        read=lambda: read_w_header(dest, name),
+        mesh=mesh_xy,
+    )
     if (header["n_omega"], header["n_q_on_disk"], header["n_mu"],
             header["n_mu"]) != shape:
         raise ValueError(
@@ -1182,7 +1190,6 @@ def write_w_slab_collective(
         raise ValueError(
             f"write_w_slab_collective refuses to replace ready {name!r} "
             f"frequency slab {i}; completed sample slabs are write-once")
-    barrier("mpa_w_slab_header_readers_closed")
     W4 = W_q_munu[None, ...]
     with SlabIO(dest, mode="a", mesh=mesh_xy) as io:
         io.write_slab(
@@ -1191,11 +1198,13 @@ def write_w_slab_collective(
     del W4
 
     barrier("mpa_w_slab_payload_closed")
-    if process_rank() == 0:
+
+    def _mark_ready():
         with _h5(dest, "a") as grp:
             ds, mgrp = _open_w(grp, name)
             _mark_w_slab_ready(ds, mgrp, i, ready)
-    barrier("mpa_w_slab_ready")
+
+    rank0_transaction(dest, stage="mpa_w_slab_ready", write=_mark_ready)
 
 
 # ---------------------------------------------------------------------------
@@ -1617,7 +1626,8 @@ def allocate_fit_store_collective(
     all-rank h5py ``'r'``.  Cross-stack alternation with writes on both
     sides, which :mod:`file_io.hdf5_owner` counts.
     """
-    from common.collectives import barrier, process_rank
+    from common.collectives import barrier, rank0_transaction
+    from file_io.commit_state import rank0_read_payload
     from file_io.slab_io import SlabIO
 
     n_q, n_mu, n_p = int(n_q), int(n_mu), int(n_p)
@@ -1650,7 +1660,8 @@ def allocate_fit_store_collective(
             io.create_dataset("fit_" + key, shape=(n_q, n_mu, n_mu),
                               dtype=np.float64)
     barrier("mpa_fit_payload_allocated")
-    if process_rank() == 0:
+
+    def _init_fit_meta():
         with _h5(dest, "a") as grp:
             _initialise_fit_metadata(
                 grp, n_q=n_q, n_mu=n_mu, n_p=n_p,
@@ -1660,8 +1671,14 @@ def allocate_fit_store_collective(
                 diagnostic_keys=keys, preserve_payload=True,
                 occupation_state=occupation_state,
                 ordered_residues=ordered_residues)
-    barrier("mpa_fit_metadata_allocated")
-    return fit_completion_ledger(dest)
+
+    rank0_transaction(dest, stage="mpa_fit_metadata_allocated", write=_init_fit_meta)
+    return rank0_read_payload(
+        dest,
+        stage="mpa_fit.allocate_ledger",
+        read=lambda: fit_completion_ledger(dest),
+        mesh=mesh_xy,
+    )
 
 
 #: The one jitted reduction behind :func:`refuse_bad_pole_fields`, built on
@@ -1958,7 +1975,8 @@ def write_head_fit_collective(
     then rank-0 h5py readiness.  The already-ready path stops after the
     read-only identity check.
     """
-    from common.collectives import barrier, process_rank
+    from common.collectives import barrier, rank0_transaction
+    from file_io.commit_state import rank0_read_payload
     from file_io.slab_io import SlabIO
 
     z = np.ascontiguousarray(sample_z, dtype=np.complex128).reshape(-1)
@@ -1988,7 +2006,12 @@ def write_head_fit_collective(
     }
     if any(not np.isfinite(v) or v < 0.0 for v in diagnostics.values()):
         raise ValueError("collective scalar-head diagnostics are invalid")
-    ledger = fit_completion_ledger(dest)
+    ledger = rank0_read_payload(
+        dest,
+        stage="mpa_head.read_ledger",
+        read=lambda: fit_completion_ledger(dest),
+        mesh=mesh_xy,
+    )
     if ledger["complete"]:
         raise ValueError(
             "scalar head cannot replace data in a finalized fit store")
@@ -2000,27 +2023,28 @@ def write_head_fit_collective(
         raise ValueError(
             "scalar-head grid hash does not match the fitted body grid")
 
-    head_ready = _matching_ready_collective_head(
+    head_ready = bool(rank0_read_payload(
         dest,
-        sample_z=z,
-        sample_Wc=wc,
-        Omega_p=poles,
-        B_p=residues,
-        energy_unit=energy_unit,
-        diagnostics=diagnostics,
-        grid_hash=grid_hash,
-        fit_provenance=fit_provenance,
-        model=model,
-        occupation_state=occupation_state,
-    )
-    # The ledger and ready-head checks are all-rank serial-h5py reads.  Rank
-    # 0 must not open the inode for write until every peer has closed both.
-    # This is a reader->single-writer ownership transfer, not optional
-    # synchronization around the later parallel payload write.
-    barrier("mpa_head_ledger_readers_closed")
+        stage="mpa_head.check_ready",
+        read=lambda: _matching_ready_collective_head(
+            dest,
+            sample_z=z,
+            sample_Wc=wc,
+            Omega_p=poles,
+            B_p=residues,
+            energy_unit=energy_unit,
+            diagnostics=diagnostics,
+            grid_hash=grid_hash,
+            fit_provenance=fit_provenance,
+            model=model,
+            occupation_state=occupation_state,
+        ),
+        mesh=mesh_xy,
+    ))
     if head_ready:
         return
-    if process_rank() == 0:
+
+    def _alloc_head_meta():
         with _h5(dest, "a") as grp:
             _open_fit(grp)
             if MPA_HEAD_SUFFIX in grp:
@@ -2039,7 +2063,8 @@ def write_head_fit_collective(
                 head.attrs["fit_" + str(key)] = value
             if occupation_state is not None:
                 stamp_occupation_provenance(head, occupation_state)
-    barrier("mpa_head_metadata_allocated")
+
+    rank0_transaction(dest, stage="mpa_head_metadata_allocated", write=_alloc_head_meta)
     with SlabIO(dest, mode="a", mesh=mesh_xy) as io:
         prefix = MPA_HEAD_SUFFIX + "/"
         io.write_attr(prefix + "sample_z", z)
@@ -2047,10 +2072,12 @@ def write_head_fit_collective(
         io.write_attr(prefix + "Omega_p", poles)
         io.write_attr(prefix + "B_p", residues)
     barrier("mpa_head_payload_written")
-    if process_rank() == 0:
+
+    def _commit_head():
         with _h5(dest, "a") as grp:
             grp[MPA_HEAD_SUFFIX].attrs["ready"] = True
-    barrier("mpa_head_committed")
+
+    rank0_transaction(dest, stage="mpa_head_committed", write=_commit_head)
 
 
 class FitWriter:
@@ -2533,12 +2560,20 @@ def _validate_pole_payload_metadata(src, ledger, *, mode="r"):
 
 def refuse_finalized_fit_replacement(fit_path, *, overwrite_completed=False):
     """Early write-once gate for a build that will resume sample artifacts."""
+    from common.collectives import rank0_read
+
     path = os.path.abspath(os.fspath(fit_path))
-    if not os.path.exists(path):
-        return None
-    try:
-        validate_fit_store(path)
-    except (KeyError, TypeError, ValueError, OSError):
+
+    def _is_finalized() -> bool:
+        if not os.path.exists(path):
+            return False
+        try:
+            validate_fit_store(path)
+        except (KeyError, TypeError, ValueError, OSError):
+            return False
+        return True
+
+    if not bool(rank0_read(path, stage="mpa.refuse_finalized_fit_replacement", read=_is_finalized)):
         return None
     if not bool(overwrite_completed):
         raise ValueError(

@@ -928,7 +928,6 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     ``common.preprocessing_output.StageSequence``) opens the main log's
     ``[i/N]`` stages; the last stays open for the caller's file write."""
     _load_deps()
-    from types import SimpleNamespace
     from common.preprocessing_output import stage_row
     keep_weight = bool(args.plot) if keep_weight is None else bool(keep_weight)
     row = stage_row if stages is not None else _NoStages.row
@@ -945,6 +944,19 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     ) if dist.process_count() > 1 else None
     with timing.section("setup.wfn_io"):
         wfn = WfnLoader(wfn_path, mesh=init_mesh)
+    try:
+        return _select_points_with_wfn(
+            args, wfn, wfn_path, mode=mode, init_mesh=init_mesh,
+            keep_weight=keep_weight, stages=stages, row=row, report=report,
+        )
+    except BaseException:
+        wfn.close()
+        raise
+
+
+def _select_points_with_wfn(args, wfn, wfn_path, *, mode, init_mesh, keep_weight, stages, row, report):
+    from types import SimpleNamespace
+    with timing.section("setup.wfn_io"):
         sym = wfn.symmetry()
 
     fft_grid = tuple(int(x) for x in wfn.fft_grid)
@@ -1435,7 +1447,11 @@ def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
         "--refine", "none", "--start", "pool"])
     validate_mode_policy(args)
     args.sigma_ncond = None
-    return select_points(args, str(wfn_path), keep_weight=False).indices
+    sel = select_points(args, str(wfn_path), keep_weight=False)
+    try:
+        return sel.indices
+    finally:
+        sel.wfn.close()
 
 
 def _estimate_source(receipt) -> str:
@@ -1508,7 +1524,6 @@ def _select_and_report(args, run, stages):
     _load_deps()
     # (the compile cache was armed at import, by step 7 of
     # initialize_communicator_stack)
-    from common.production_report import emit_file_written
     report = run.report
     report.begin(input_file=args.input)
     report.devices(mesh_role="centroid selection")
@@ -1518,6 +1533,14 @@ def _select_and_report(args, run, stages):
     args.sigma_ncond = None
     args.sigma_deck, wfn_path = _resolve_deck(args)
     sel = select_points(args, wfn_path, stages=stages, report=report)
+    try:
+        return _report_and_write_selection(args, run, stages, report, wfn_path, selection_start, sel)
+    finally:
+        sel.wfn.close()
+
+
+def _report_and_write_selection(args, run, stages, report, wfn_path, selection_start, sel):
+    from common.production_report import emit_file_written
     specs = getattr(args, "stage_specs", None)
     if specs is not None and args.refine == "coulomb" and REFINE_STAGE not in specs:
         specs.append(REFINE_STAGE)

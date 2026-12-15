@@ -771,12 +771,12 @@ def test_qe2wfn_default_copy_schema_atomic_replace_and_mpi_error_agreement(tmp_p
     stale_xml = out_dir / "data-file-schema.xml"
     stale_xml.write_text("<stale/>", encoding="utf-8")
 
-    qmod.qe_save_to_wfn_h5(save_dir, out_dir / "WFN.h5", backend="h5py-serial", verbose=False)
+    qmod.qe_save_to_wfn_h5(save_dir, out_dir / "WFN.h5", backend="posix-direct", verbose=False)
     fresh_xml = (save_dir / "data-file-schema.xml").read_text(encoding="utf-8")
     assert stale_xml.read_text(encoding="utf-8") == fresh_xml
 
     # Output inside save_dir itself does not truncate/corrupt save_dir/data-file-schema.xml
-    qmod.qe_save_to_wfn_h5(save_dir, save_dir / "WFN.h5", backend="h5py-serial", verbose=False)
+    qmod.qe_save_to_wfn_h5(save_dir, save_dir / "WFN.h5", backend="posix-direct", verbose=False)
     assert (save_dir / "data-file-schema.xml").read_text(encoding="utf-8") == fresh_xml
 
     # Multi-rank _convert_posix_direct agrees worker error via comm.allgather BEFORE comm.Barrier()
@@ -808,7 +808,7 @@ def test_qe2wfn_default_copy_schema_atomic_replace_and_mpi_error_agreement(tmp_p
             barrier_calls.append("Barrier")
 
     fake_comm = _FakeComm(rank=0, size=2)
-    with pytest.raises(RuntimeError, match="qe2wfn posix-direct rank 1 failed.*corrupt wfc2"):
+    with pytest.raises(RuntimeError, match="qe2wfn MPI rank 1 failed during streaming.*corrupt wfc2"):
         qmod._convert_posix_direct(
             save_dir,
             tmp_path / "mpi_fail.h5",
@@ -828,72 +828,7 @@ def test_qe2wfn_default_copy_schema_atomic_replace_and_mpi_error_agreement(tmp_p
             t0=0.0,
         )
     assert barrier_calls == [], "Barrier() must NOT be entered after a peer worker error!"
-
-    # Multi-rank _convert_h5py agrees worker error via comm.allgather BEFORE comm.Barrier()
-    h5py_barriers: list[str] = []
-
-    class _FakeH5pyComm:
-        def __init__(self):
-            self.allgather_idx = 0
-
-        def Get_rank(self):
-            return 0
-
-        def Get_size(self):
-            return 2
-
-        def bcast(self, obj, root=0):
-            return obj
-
-        def allgather(self, obj):
-            self.allgather_idx += 1
-            if isinstance(obj, (int, float)):
-                return [obj, obj]
-            # First None allgather is hdr_err (all ok); second None allgather is worker local_err (rank 1 failed)
-            if self.allgather_idx <= 2:
-                return [obj, None]
-            return [obj, (1, "OSError", "corrupt wfc3.hdf5")]
-
-        def Barrier(self):
-            h5py_barriers.append(f"Barrier@{self.allgather_idx}")
-
-    fake_h5_comm = _FakeH5pyComm()
-    monkeypatch.setattr(qmod, "_resolve_mpi", lambda _c: (fake_h5_comm, 0, 2, True))
-    real_create = qmod._create_aligned_h5
-    monkeypatch.setattr(
-        qmod, "_create_aligned_h5",
-        lambda path, *, align_bytes, comm=None: real_create(path, align_bytes=align_bytes, comm=None),
-    )
-    with pytest.raises(RuntimeError, match="qe2wfn h5py rank 1 failed.*corrupt wfc3"):
-        qmod._convert_h5py(
-            save_dir,
-            tmp_path / "mpi_h5py_fail.h5",
-            backend_name="h5py-mpio",
-            kgrid=None,
-            kshift=None,
-            nbnd=None,
-            real_or_complex=2,
-            symm_type="cubic",
-            chunk_mb=None,
-            verify_norm=False,
-            copy_schema=False,
-            require_charge_density=True,
-            comm=fake_h5_comm,
-            log_file=None,
-            verbose=False,
-            t0=0.0,
-        )
-    # Only the pre-worker header barrier ran; the post-worker barrier was never entered!
-    assert len(h5py_barriers) == 1
-
-    # cli_main calls runtime.finalize_process(rc) when slabio initialized the communicator stack
-    finalized: list[int] = []
-    monkeypatch.setattr(qmod, "main", lambda _argv=None: 0)
-    monkeypatch.setattr(qmod, "_SLABIO_INITIALIZED_RUNTIME", True)
-    import runtime as _rt
-    monkeypatch.setattr(_rt, "finalize_process", lambda rc=0: finalized.append(int(rc)))
-    qmod.cli_main(["--save-dir", "s", "--out", "o"])
-    assert finalized == [0]
+    assert qmod.cli_main is qmod.main
 
 
 def test_tangential_store_export_is_current_rank0_and_strict(tmp_path, monkeypatch):

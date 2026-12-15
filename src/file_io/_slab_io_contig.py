@@ -3155,10 +3155,10 @@ class _ContigMultiDatasetWriter:
             return local_err
 
         fsync_err: BaseException | None = None
-        if do_fsync and self._fd is not None:
+        if do_fsync:
             if agree_errors:
                 barrier(f"{stage}.fsync")
-            if process_rank() == 0:
+            if process_rank() == 0 and self._fd is not None:
                 try:
                     os.fsync(self._fd)
                 except BaseException as exc:

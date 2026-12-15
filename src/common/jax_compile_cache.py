@@ -1287,6 +1287,19 @@ def _install_compile_counter() -> None:
             # before it gets here.
             return ahead.executable.result()
         module_name = _module_sym_name(module)
+        if s.compile_agreement_enabled:
+            from common.collectives import in_rank_local_io
+            if in_rank_local_io():
+                raise CompileAgreementError(
+                    f"GATE rank_local_io_jax_compile: rank {s.proc_idx} attempted "
+                    f"JAX compilation ({module_name}) inside a rank-0-only I/O "
+                    "callback (rank0_read / rank0_transaction). Peer ranks do not "
+                    "enter the callback, so compiling here deadlocks against "
+                    "cross-rank compile agreement (or shifts _compile_sequence). "
+                    "Fix: keep rank0_read / rank0_transaction callbacks pure "
+                    "host/NumPy and convert to JAX arrays collectively after it "
+                    "returns."
+                )
         with s._compile_event_lock:
             if ahead is None:
                 occurrence = s._compile_sequence
@@ -1419,6 +1432,19 @@ def compile_ahead(program, *args) -> Future:
     surfaces at ``.result()`` or at the live call, on the calling thread.
     Helper threads never dispatch an executable.
     """
+    from common.collectives import in_rank_local_io
+    s = _STATE
+    if in_rank_local_io():
+        raise CompileAgreementError(
+            f"GATE rank_local_io_jax_compile: rank {s.proc_idx} attempted "
+            "compile_ahead inside a rank-0-only I/O callback "
+            "(rank0_read / rank0_transaction). Peer ranks do not enter the "
+            "callback, so reserving a compile slot or spawning a compile "
+            "helper thread here deadlocks against cross-rank compile "
+            "agreement (or shifts _compile_sequence). Fix: keep rank0_read / "
+            "rank0_transaction callbacks pure host/NumPy and call "
+            "compile_ahead collectively after it returns."
+        )
     lowered = program.lower(*args)
     compiler_ir = getattr(lowered, "compiler_ir", None)
     module = None
@@ -1429,7 +1455,6 @@ def compile_ahead(program, *args) -> Future:
             module = compiler_ir()
     if module is None:
         return _pool().submit(lowered.compile)
-    s = _STATE
     with s._compile_event_lock:
         # A number is reserved on every call, so the count does not depend on
         # whether an earlier ahead compile of this module has finished.

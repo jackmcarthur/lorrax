@@ -123,14 +123,10 @@ def _align(b: float) -> int:
     return -(-int(b) // _ALIGN) * _ALIGN
 
 
-def elpa_threads() -> int:
-    """ELPA's OpenMP thread count in this process, aligned with C++ ``affinity_threads()``.
+_AGREED_ELPA_THREADS: int | None = None
 
-    Takes ``OMP_NUM_THREADS``'s first positive value when set, capped by the
-    process's CPU affinity count (falling back to affinity count or
-    ``os.cpu_count()`` when unset, minimum 1).  ELPA creates ``2*T + 1``
-    rocBLAS/rocSOLVER handles per object.
-    """
+
+def _local_elpa_threads() -> int:
     import os
     try:
         aff = max(1, len(os.sched_getaffinity(0)))
@@ -143,6 +139,30 @@ def elpa_threads() -> int:
     if aff is not None:
         return aff
     return max(1, int(os.cpu_count() or 1))
+
+
+def elpa_threads() -> int:
+    """ELPA's OpenMP thread count in this process, aligned with C++ ``affinity_threads()``.
+
+    Takes ``OMP_NUM_THREADS``'s first positive value when set, capped by the
+    process's CPU affinity count (falling back to affinity count or
+    ``os.cpu_count()`` when unset, minimum 1).  When ``jax.process_count() > 1``,
+    agrees the minimum across all ranks once via host coordination and caches it
+    so differing ``sched_getaffinity`` across nodes never yields rank-divergent
+    XLA workspace shapes.  ELPA creates ``2*T + 1`` rocBLAS/rocSOLVER handles
+    per object.
+    """
+    global _AGREED_ELPA_THREADS
+    if int(jax.process_count()) <= 1:
+        return _local_elpa_threads()
+    if _AGREED_ELPA_THREADS is not None:
+        return _AGREED_ELPA_THREADS
+    local = _local_elpa_threads()
+    from distrib_la.plan import _exchange
+    rows = _exchange("elpa_threads", {"v": int(local)})
+    agreed = max(1, min(int(r["v"]) for r in rows))
+    _AGREED_ELPA_THREADS = agreed
+    return agreed
 
 
 def rocblas_regions(side: int, p: int, dtype) -> Tuple[int, int, int]:

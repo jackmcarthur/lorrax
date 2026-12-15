@@ -71,7 +71,7 @@ log = get_logger(__name__)
 
 from . import sc_report
 from lxkit import ordered_sum
-from common.collectives import barrier, device_put_process_local
+from common.collectives import device_put_process_local
 from common.units import RYD_TO_EV
 from .band_partition import (
     BandPartition)
@@ -5112,16 +5112,21 @@ def _dump_sc_rotation(
     if not dump_dir:
         return None
 
-    from common.collectives import gather_to_host, process_rank
+    from common.collectives import gather_to_host, rank0_transaction
 
     rotation = gather_to_host(state_out.outputs.sigma_basis_U)
     path = os.path.join(
         dump_dir, f"rotation_iter{int(call_index):04d}.npy")
-    if process_rank() == 0:
+
+    def _write_rotation():
         os.makedirs(dump_dir, exist_ok=True)
         np.save(path, np.asarray(rotation, dtype=np.complex128))
-    barrier(f"sc.rotation.{int(call_index):04d}.write",
-            print_fn=inputs.print_fn)
+
+    rank0_transaction(
+        path,
+        stage=f"sc.rotation.{int(call_index):04d}.write",
+        write=_write_rotation,
+    )
     return path
 
 
@@ -6534,16 +6539,19 @@ def _maybe_dump_e_history(
 ) -> None:
     if not dump_dir:
         return
-    from common.collectives import process_rank
-    if process_rank() == 0:
+    from common.collectives import rank0_transaction
+
+    out_path = os.path.join(dump_dir, "e_history_kn_ev.npy")
+
+    def _write_e_history():
         os.makedirs(dump_dir, exist_ok=True)
-        np.save(os.path.join(dump_dir, "e_history_kn_ev.npy"),
-                np.stack(e_history, axis=0))
+        np.save(out_path, np.stack(e_history, axis=0))
         log.info(
             f"  SC dump: saved {len(e_history)} eigenvalue snapshots to "
             f"{dump_dir}/e_history_kn_ev.npy (shape (map, k, n))"
         )
-    barrier("sc.e_history.write", print_fn=print_fn)
+
+    rank0_transaction(out_path, stage="sc.e_history.write", write=_write_e_history)
 
 
 #: Floor below which a retained link's Löwdin-overlap singular value marks
@@ -6869,9 +6877,11 @@ def load_head_velocity_source(
                else ", direct (no wings)"))
         return source
 
+    from file_io.commit_state import agreed_path_exists
+
     pt_path = resolve_input_path(
         input_dir, config.paths.parallel_transport_file)
-    if mode == "dft_velocity" and not os.path.isfile(pt_path):
+    if mode == "dft_velocity" and not agreed_path_exists(pt_path, is_file=True, mesh=mesh):
         # No link artifact: the same velocity p + i[r, V_NL] from dipole.h5.
         from .qsgw_head import load_dft_dipole_head
         source = load_dft_dipole_head(
@@ -8128,14 +8138,18 @@ def dump_qp_wfn_artifacts(
             qp_wfn_path, stage="qp_wfn_h5_write",
             write=_write_qp_wfn, validate_file=_validate_qp_wfn)
 
+    f_kn_host = (
+        None if final_occ_state is None
+        else np.asarray(jax.device_get(final_occ_state.f_kn))
+    )
+
     def _write_qp_rotations(staging_path):
         write_qp_rotations_artifact(
             staging_path, U_mnk=U_full, E_qp_ry=enk_full_ry,
             band_start=band_slices.b0, band_stop=band_slices.b3,
             sym=sym, wfn=wfn, kgrid=kgrid, k_storage=qp_rotations_k_storage,
             print_fn=print_fn, mesh=mesh_xy if u_is_sharded else None,
-            occupations_kn=(None if final_occ_state is None else
-                            np.asarray(final_occ_state.f_kn)),
+            occupations_kn=f_kn_host,
             occupation_state=final_occ_state,
             enk_full_nk_ry=final_energies_full_ry,
             sc_seed_policy=sc_seed_policy,
@@ -8158,8 +8172,7 @@ def dump_qp_wfn_artifacts(
             band_range=(band_slices.b0, band_slices.b3),
             kpoints_crys=sym.unfolded_kpts, kgrid=kgrid,
             enk_full_nk_ry=final_energies_full_ry,
-            occupations_kn=(None if final_occ_state is None
-                            else final_occ_state.f_kn),
+            occupations_kn=f_kn_host,
             occupation_state=final_occ_state,
             sc_seed_policy=sc_seed_policy)
 

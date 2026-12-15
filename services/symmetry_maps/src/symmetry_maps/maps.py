@@ -16,7 +16,7 @@ from lxkit import device_put_process_local, device_put_process_local_cached
 from lxkit import permute_rows_local as _permute_isdf_rows_local
 from .directed_edges import apply_band_matrix_symmetry
 from jax import shard_map
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P
 
 
 def kgrid_shift_map(nkx, nky, nkz, q_off):
@@ -2450,6 +2450,58 @@ def _integer_kminusq_index_map(coords, qcoords, grid, lookup):
     return lookup[indices]
 
 
+def _rational_uniform_kminusq_index_map(full, qarr):
+    """Snapped uniform-grid arm for rounded coordinates (e.g. 7-digit WFN/QE tables).
+
+    Detects a shifted uniform grid via periodic gap clustering, snaps ``full`` and
+    ``qarr`` to integer grid coordinates, and accepts ONLY when the proven
+    triangle-inequality worst-case periodic L1 distance is ``<= 1e-4`` and the
+    grid spacing strictly separates nearest neighbors.
+    """
+    if len(full) == 0 or len(qarr) == 0:
+        return None
+    if not np.all(np.isfinite(full)) or not np.all(np.isfinite(qarr)):
+        return None
+    rel = np.mod(full - full[0:1, :], 1.0)
+    rel = np.where(rel > 1.0 - 2e-4, 0.0, rel)
+    grid = np.empty(3, dtype=np.int64)
+    for axis in range(3):
+        u = np.sort(rel[:, axis])
+        grid[axis] = 1 + int(np.count_nonzero(np.diff(u) > 2e-4))
+    if int(np.prod(grid)) != len(full) or np.any(grid <= 0):
+        return None
+    min_step = float(np.min(1.0 / grid))
+    if min_step <= 4e-4:
+        return None
+    coords = np.mod(np.rint(rel * grid).astype(np.int32), grid)
+    lookup = _integer_grid_lookup(coords, grid)
+    if lookup is None:
+        return None
+    delta_k = (full - full[0:1, :]) - coords / grid
+    delta_k -= np.round(delta_k)
+    offset = full[0] + np.mean(delta_k, axis=0)
+    k_err = full - (offset[None, :] + coords / grid)
+    k_err -= np.round(k_err)
+    max_k_l1 = float(np.max(np.sum(np.abs(k_err), axis=1)))
+
+    qcoords = np.mod(np.rint(np.mod(qarr, 1.0) * grid).astype(np.int32), grid)
+    q_err = qarr - qcoords / grid
+    q_err -= np.round(q_err)
+    max_q_l1 = float(np.max(np.sum(np.abs(q_err), axis=1)))
+
+    worst_l1 = 2.0 * max_k_l1 + max_q_l1
+    if worst_l1 > 1e-4 or min_step <= 2.0 * worst_l1 + 1e-6:
+        return None
+    return _integer_kminusq_index_map(coords, qcoords, grid, lookup)
+
+
+def _wrap_unit_torus(points):
+    """Wrap fractional coordinates strictly into ``[0.0, 1.0)`` for periodic trees."""
+    w = np.mod(points, 1.0)
+    w = np.where((w >= 1.0) | (w < 0.0), 0.0, w)
+    return w
+
+
 def _uniform_kminusq_index_map(full, qarr):
     """Exact-key uniform-grid arm; noisy/irregular coordinates keep the old route.
 
@@ -3436,42 +3488,120 @@ class SymMaps:
         if uniform is not None:
             return uniform
 
+        rational = _rational_uniform_kminusq_index_map(full, qarr)
+        if rational is not None:
+            return rational
+
+        if not np.all(np.isfinite(full)) or not np.all(np.isfinite(qarr)):
+            raise ValueError(
+                f"k-point or {name} coordinates contain non-finite values")
+
+        nk = int(full.shape[0])
+        nq = int(qarr.shape[0])
         key_scale = np.int64(100_000_000)
 
         def _keys(points):
             wrapped = np.mod(points, 1.0)
-            return np.mod(
-                np.rint(wrapped * key_scale).astype(np.int64), key_scale)
+            return np.ascontiguousarray(
+                np.mod(np.rint(wrapped * key_scale).astype(np.int64), key_scale)
+            )
+
+        def _void_view(arr_i64):
+            return arr_i64.view(np.dtype((np.void, arr_i64.shape[1] * 8))).ravel()
 
         full_keys = _keys(full)
-        lookup = {tuple(row): i for i, row in enumerate(full_keys)}
-        if len(lookup) != len(full):
+        full_void = _void_view(full_keys)
+        order = np.argsort(full_void, kind="mergesort")
+        sorted_void = full_void[order]
+        if nk > 1 and np.any(sorted_void[1:] == sorted_void[:-1]):
             raise ValueError("full k-point grid contains periodic duplicates")
-
-        target_keys = _keys(full[:, None, :] - qarr[None, :, :])
-        flat_keys = target_keys.reshape(-1, 3)
-        flat_map = np.fromiter(
-            (lookup.get(tuple(row), -1) for row in flat_keys),
-            dtype=np.int32,
-            count=flat_keys.shape[0],
-        )
-        # Preserve the former 1e-4 acceptance for unusually noisy input
-        # coordinates without charging every ordinary grid point for a dense
-        # nearest-neighbour search.
-        for bad in np.flatnonzero(flat_map < 0):
-            ik, iq = np.unravel_index(int(bad), target_keys.shape[:2])
-            kminusq = full[ik] - qarr[iq]
-            delta = full - kminusq[None, :]
-            delta -= np.round(delta)
-            diffs = np.sum(np.abs(delta), axis=1)
-            hit = int(np.argmin(diffs))
-            min_diff = float(diffs[hit])
-            if min_diff > 1e-4:
+        if nk == 0 or nq == 0:
+            if nq > 0:
                 raise ValueError(
-                    f"k-q point {kminusq} from {name} not found in k-point "
-                    f"grid (nearest periodic L1 distance {min_diff:.3e})")
-            flat_map[bad] = hit
-        return flat_map.reshape(target_keys.shape[:2])
+                    f"k-q point {-qarr[0]} from {name} not found in empty k-point grid")
+            return np.empty((nk, nq), dtype=np.int32)
+
+        # Vectorized exact quantized lookup + chunked pure-NumPy periodic cell
+        # hash fallback for noisy/irregular grids (zero nested Python loops over
+        # Nk * Nq, zero scipy imports on hot startup paths).
+        out = np.empty((nk, nq), dtype=np.int32)
+        cell_index = None
+        cell_m = np.int64(5000)  # cell width 2e-4 > 1e-4 acceptance radius
+        cell_m2 = cell_m * cell_m
+        q_chunk = max(1, min(nq, 1_000_000 // max(1, nk)))
+        for q0 in range(0, nq, q_chunk):
+            q1 = min(nq, q0 + q_chunk)
+            diff_blk = full[:, None, :] - qarr[None, q0:q1, :]
+            blk_keys = _keys(diff_blk.reshape(-1, 3))
+            blk_void = _void_view(blk_keys)
+            pos = np.searchsorted(sorted_void, blk_void)
+            in_bounds = pos < nk
+            safe_pos = np.where(in_bounds, pos, 0)
+            matched = in_bounds & (sorted_void[safe_pos] == blk_void)
+            blk_map = np.where(matched, order[safe_pos], -1).astype(np.int32)
+            bad = np.flatnonzero(blk_map < 0)
+            if bad.size:
+                if cell_index is None:
+                    full_c = np.floor(_wrap_unit_torus(full) * cell_m).astype(np.int64) % cell_m
+                    full_cid = full_c[:, 0] * cell_m2 + full_c[:, 1] * cell_m + full_c[:, 2]
+                    c_order = np.argsort(full_cid, kind="mergesort")
+                    c_sorted = full_cid[c_order]
+                    u_cells, c_starts, c_counts = np.unique(
+                        c_sorted, return_index=True, return_counts=True)
+                    cell_index = (c_order, u_cells, c_starts, c_counts, int(c_counts.max()))
+                c_order, u_cells, c_starts, c_counts, max_bucket = cell_index
+                flat_diff = diff_blk.reshape(-1, 3)[bad]
+                tc = np.floor(_wrap_unit_torus(flat_diff) * cell_m).astype(np.int64) % cell_m
+                best_dist = np.full(bad.size, np.inf, dtype=np.float64)
+                best_idx = np.full(bad.size, -1, dtype=np.int32)
+                for ox in (-1, 0, 1):
+                    cx = (tc[:, 0] + ox) % cell_m
+                    for oy in (-1, 0, 1):
+                        cy = (tc[:, 1] + oy) % cell_m
+                        cxy = cx * cell_m2 + cy * cell_m
+                        for oz in (-1, 0, 1):
+                            nc = cxy + ((tc[:, 2] + oz) % cell_m)
+                            u_pos = np.searchsorted(u_cells, nc)
+                            hit_mask = u_pos < u_cells.size
+                            safe_u = np.where(hit_mask, u_pos, 0)
+                            hit_mask &= (u_cells[safe_u] == nc)
+                            hi = np.flatnonzero(hit_mask)
+                            if hi.size == 0:
+                                continue
+                            u_hi = safe_u[hi]
+                            for slot in range(max_bucket):
+                                if max_bucket > 1:
+                                    active = slot < c_counts[u_hi]
+                                    if not np.any(active):
+                                        break
+                                    hi_s = hi[active]
+                                    u_s = u_hi[active]
+                                else:
+                                    hi_s = hi
+                                    u_s = u_hi
+                                cand = c_order[c_starts[u_s] + slot].astype(np.int32)
+                                delta = full[cand] - flat_diff[hi_s]
+                                delta -= np.round(delta)
+                                dist = np.sum(np.abs(delta), axis=1)
+                                cur_d = best_dist[hi_s]
+                                better = (dist < cur_d) | ((dist == cur_d) & (cand < best_idx[hi_s]))
+                                if np.any(better):
+                                    upd = hi_s[better]
+                                    best_dist[upd] = dist[better]
+                                    best_idx[upd] = cand[better]
+                fail = np.flatnonzero(best_dist > 1e-4)
+                if fail.size:
+                    kminusq = flat_diff[int(fail[0])]
+                    delta = full - kminusq[None, :]
+                    delta -= np.round(delta)
+                    diffs = np.sum(np.abs(delta), axis=1)
+                    min_diff = float(diffs[int(np.argmin(diffs))])
+                    raise ValueError(
+                        f"k-q point {kminusq} from {name} not found in k-point "
+                        f"grid (nearest periodic L1 distance {min_diff:.3e})")
+                blk_map[bad] = best_idx
+            out[:, q0:q1] = blk_map.reshape(nk, q1 - q0)
+        return out
     
     def get_umklapp_vector(self, wfn, nk, sym_idx, kbar_idx, sym_krep):
         """Return BGW's kg0 for the selected full-zone k-point; see docs/architecture/symmetry_register.md."""

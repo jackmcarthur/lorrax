@@ -15,6 +15,7 @@ process, ``lrx_mesh_init_mpi`` inits it directly.  The mesh must have axes
 from __future__ import annotations
 
 import atexit
+import sys
 import threading
 from typing import Dict, Tuple
 
@@ -99,7 +100,25 @@ def context_key(mesh: Mesh) -> int:
     return _KEYS[(mesh_platform(mesh),) + validate_mesh(mesh)]
 
 
+_ABNORMAL_EXIT = False
+_PRIOR_EXCEPTHOOK = sys.excepthook
+
+
+def _mark_abnormal_exit(exc_type, exc_value, exc_tb) -> None:
+    global _ABNORMAL_EXIT
+    _ABNORMAL_EXIT = True
+    if _PRIOR_EXCEPTHOOK is not None:
+        _PRIOR_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _mark_abnormal_exit
+
+
 def _atexit_teardown() -> None:
+    if _ABNORMAL_EXIT:
+        # Skip collective MPI_Comm_free teardown on unhandled-exception exit
+        # so srun --kill-on-bad-exit=1 terminates immediately.
+        return
     for k, (h, plat) in list(_CACHE.items()):
         try:
             loader.unbind_context(plat, _KEYS.pop(k, 0))

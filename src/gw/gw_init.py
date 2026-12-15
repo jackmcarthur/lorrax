@@ -31,7 +31,7 @@ from common import jax_profile
 # no-ops at P=1; also avoids relying on ``jax.experimental.multihost_utils``
 # being attribute-reachable off a bare ``import jax`` (an import-order
 # accident).  (audit fix/zq 2026-07-28)
-from common.collectives import barrier
+from common.collectives import rank0_transaction
 from common.four_current_model import resolve_four_current_representation
 from runtime import debug_print_enabled
 from file_io.wfn_basis import centroid_table_md5 as _centroid_table_md5
@@ -2002,16 +2002,18 @@ def _fit_charge_zeta_channel(
             "the ζ fit's rank truncation", print_fn=print_fn)
     if not _reuse_charge and zeta_g is not None and zeta_g.pending_file is not None:
         zeta_g.pending_file["provenance"] = _provenance
-    elif (not _reuse_charge and jax.process_index() == 0
-          and (zeta_g is None or _write_zeta_file)):
-        try:
-            from file_io.isdf_header import stamp_fit_provenance
-            stamp_fit_provenance(zeta_h5_path, _provenance)
-        except Exception as exc:
-            log.info(f"    [zeta provenance] not stamped ({exc}); this ζ "
-                     f"will be refit on the next run.")
-    if not _reuse_charge:
-        barrier("zeta_provenance")
+    elif not _reuse_charge and (zeta_g is None or _write_zeta_file):
+        def _stamp_charge_prov():
+            try:
+                from file_io.isdf_header import stamp_fit_provenance
+                stamp_fit_provenance(zeta_h5_path, _provenance)
+            except Exception as exc:
+                log.info(f"    [zeta provenance] not stamped ({exc}); this ζ "
+                         f"will be refit on the next run.")
+
+        rank0_transaction(
+            zeta_h5_path, stage="zeta_provenance", write=_stamp_charge_prov,
+        )
     return peak_bytes, zeta_g
 
 
@@ -2157,15 +2159,21 @@ def _fit_transverse_zeta_channels(
         _gate_fresh_zeta_rank_findings(
             f"the μ_L={mu} transverse ζ fit's rank truncation",
             transverse=True, print_fn=print_fn)
-        if write_T and jax.process_index() == 0:
-            try:
-                from file_io.isdf_header import stamp_fit_provenance
-                stamp_fit_provenance(_zeta_T_paths[mu], _provenance_T(mu))
-            except Exception as exc:
-                log.info(f"    [zeta provenance] μ_L={mu} not stamped "
-                         f"({exc}); this ζ_T will be refit on the next "
-                         f"run.")
-        barrier(f"zeta_provenance_mu{mu}")
+        if write_T:
+            def _stamp_t_prov(_mu=mu):
+                try:
+                    from file_io.isdf_header import stamp_fit_provenance
+                    stamp_fit_provenance(_zeta_T_paths[_mu], _provenance_T(_mu))
+                except Exception as exc:
+                    log.info(f"    [zeta provenance] μ_L={_mu} not stamped "
+                             f"({exc}); this ζ_T will be refit on the next "
+                             f"run.")
+
+            rank0_transaction(
+                _zeta_T_paths[mu],
+                stage=f"zeta_provenance_mu{mu}",
+                write=_stamp_t_prov,
+            )
     return transverse_wfn_data, tt_tiles
 
 

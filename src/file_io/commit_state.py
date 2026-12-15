@@ -254,10 +254,16 @@ def rank0_read_payload(path, *, stage, read, mesh=None):
     Single-process and emulated-mesh runs call ``read()`` directly with zero
     serialization overhead.
     """
-    from common.collectives import mesh_is_emulated, process_count, rank0_read
+    from common.collectives import (
+        _rank_local_io,
+        mesh_is_emulated,
+        process_count,
+        rank0_read,
+    )
 
     if process_count() <= 1 or (mesh is not None and mesh_is_emulated(mesh)):
-        return read()
+        with _rank_local_io():
+            return read()
     encoded = rank0_read(path, stage=stage, read=lambda: _encode_payload(read()))
     return _decode_payload(encoded)
 

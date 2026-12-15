@@ -1931,6 +1931,12 @@ def _compute_mpa_sigma(
         jax.block_until_ready(cubes["body"])
         sweep_seconds = time.monotonic() - sweep_started
         pays, predicted = checkpoint_pays(stored or {}, sweep_seconds)
+        from common.collectives import rank0_read
+        pays, sweep_seconds = rank0_read(
+            "sigma.checkpoint",
+            stage="sigma.checkpoint_pays",
+            read=lambda: [bool(pays), float(sweep_seconds)],
+        )
         named = stored is not None and checkpointable(stored)
         log.debug(f"Sigma checkpoint: {'written' if pays and named else 'skipped'} (sweep "
                  f"{sweep_seconds:.0f} s{' >= ' if pays else ' < '}{PAYOFF:g} x "

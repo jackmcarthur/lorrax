@@ -15,6 +15,7 @@ difference validation arm of the V_NL derivative (``psp.vnl_ops``).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import math
 from pathlib import Path
@@ -2026,7 +2027,8 @@ def main(argv=None):
 	report_path = (Path(args.report_file).resolve() if args.report_file else
 				   Path(args.out).resolve().with_name("dipole.out"))
 	with _open_session(report_path) as run, \
-				StageSequence(2 + bool(args.with_finite_q)) as stages:
+				StageSequence(2 + bool(args.with_finite_q)) as stages, \
+				contextlib.ExitStack() as _wfn_stack:
 		report = run.report
 		debug = run.debug
 		report.begin(input_file=str(input_path))
@@ -2051,6 +2053,7 @@ def main(argv=None):
 		# opening an unused eager backend and switching it afterwards.
 		with timing.section("load_wfn"):
 			wfn = WfnLoader(str(wfn_path), mesh=RUNTIME.mesh)
+			_wfn_stack.callback(wfn.close)
 			sym = wfn.symmetry()
 
 		# The same request resolver as GW and kin-ion, including the protected
@@ -2372,9 +2375,10 @@ def main(argv=None):
 		file_rows = [("dipole matrices", "written", str(out_path))]
 		if pt_path is not None:
 			file_rows.append(("Berry curvature [A_k, Sigma_k]", "written", str(pt_path)))
-		file_rows.append(("wavefunctions", "read", str(wfn_path)))
-		file_rows.extend(pseudopotential_file_rows(
-			pseudos, fallback=searched[-1] if searched else ""))
+		file_rows.extend([
+			("wavefunctions", "read", str(wfn_path)),
+			*pseudopotential_file_rows(pseudos, fallback=searched[-1] if searched else ""),
+		])
 		file_rows.append(("input deck", "read", str(input_path)))
 		run.complete(files=file_rows)
 		return 0

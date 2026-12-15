@@ -22,9 +22,10 @@ import numpy as np
 from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from common.collectives import (barrier as _barrier, device_put_process_local,
+from common.collectives import (device_put_process_local,
                                 device_put_process_local_cached,
-                                device_put_process_tiles)
+                                device_put_process_tiles,
+                                rank0_transaction)
 from common.log import get_logger, message as log_message
 from runtime import debug_print_enabled
 from runtime.padding import authenticate_padded_axis, padded_axis
@@ -214,8 +215,9 @@ def _replace_inode_for_write(
         if expected_bytes is not None
         else getattr(_PENDING_EXPECTED_BYTES, "value", None)
     )
-    stripe_info = None
-    if _rank0():
+    stripe_box: list = [None]
+
+    def _replace():
         if os.path.lexists(path):
             if os.path.islink(path):
                 try:
@@ -239,13 +241,14 @@ def _replace_inode_for_write(
                 ) from e
         if eff_expected is not None:
             from .commit_state import prestripe_new_file
-            stripe_info = prestripe_new_file(
+            stripe_box[0] = prestripe_new_file(
                 path,
                 expected_bytes=int(eff_expected),
                 nranks=int(jax.process_count()),
             )
-    _barrier("slab_io_replace_inode")
-    return stripe_info
+
+    rank0_transaction(path, stage="slab_io_replace_inode", write=_replace)
+    return stripe_box[0]
 
 
 _SHARED_DIRS: set[str] = set()

@@ -418,13 +418,15 @@ def _fit_mubatch(
                 f"_fit_mubatch: band weights slice [{_band_offset}:{_band_offset + nb}) "
                 f"has length {int(vals.shape[0])}, expected {nb} (face length {int(arr.shape[0])})"
             )
-        return vals if nb_p == nb else np.pad(vals, (0, nb_p - nb))
-    w_l, w_r = _pad_band_weights(weight_l_face), _pad_band_weights(weight_r_face)
+        return (vals if nb_p == nb else np.pad(vals, (0, nb_p - nb))), arr
+    (w_l, _wl_face_host), (w_r, _wr_face_host) = (
+        _pad_band_weights(weight_l_face), _pad_band_weights(weight_r_face)
+    )
     if debug_print_enabled() and jax.process_index() == 0:
         log.debug(f"[mubatch_dbg] route G bands {b_lo}:{b_hi} (carrier {nb_p}) "
                  f"w_l={w_l.real.tolist()} w_r={w_r.real.tolist()} "
-                 f"face weights {np.asarray(jax.device_get(weight_l_face)).tolist()} / "
-                 f"{np.asarray(jax.device_get(weight_r_face)).tolist()}")
+                 f"face weights {_wl_face_host.tolist()} / "
+                 f"{_wr_face_host.tolist()}")
 
     # ---- the named pads shared by kernel, store and finalize --------------
     q_axis = padded_axis(Q, P_, name="μ-batch stored q rows")

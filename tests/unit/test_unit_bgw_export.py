@@ -702,3 +702,53 @@ def test_file_wedge_receipt_reads_its_own_evaluation_energies(tmp_path):
         f["irr_idx_k"][:] = [0, 1, 0, 1]
     with pytest.raises(ValueError, match="not stored rows"):
         read_eqp_assembly_receipt(path)
+
+
+def test_midgap_ry_handles_metallic_kpoints_and_refuses_empty_side(tmp_path):
+    """midgap_ry skips k-points with ifmax==0 or ifmax==nb instead of crashing on empty slices."""
+    import h5py
+    from file_io.bgw_epsmat import midgap_ry
+
+    metal = tmp_path / "WFN_metal.h5"
+    with h5py.File(metal, "w") as f:
+        g = f.create_group("mf_header/kpoints")
+        # 1 spin, 3 k-points, 4 bands: k=0 has 0 occ, k=1 has 2 occ, k=2 has all 4 occ.
+        g["el"] = np.array([[[0.5, 0.8, 1.1, 1.4], [-0.4, 0.1, 0.3, 0.9], [-1.0, -0.5, -0.2, 0.0]]])
+        g["ifmax"] = np.array([[0, 2, 4]], dtype=np.int32)
+    # VBM over occ cells = max(0.1, 0.0) = 0.1; CBM over unocc cells = min(0.5, 0.3) = 0.3 -> mid = 0.2
+    assert np.isclose(midgap_ry(str(metal), 4), 0.2)
+
+    all_occ = tmp_path / "WFN_allocc.h5"
+    with h5py.File(all_occ, "w") as f:
+        g = f.create_group("mf_header/kpoints")
+        g["el"] = np.array([[[-1.0, -0.5, 0.0, 0.2]]])
+        g["ifmax"] = np.array([[4]], dtype=np.int32)
+    with pytest.raises(ValueError, match="no unoccupied bands"):
+        midgap_ry(str(all_occ), 4)
+
+
+def test_coulomb_gram_g_strip_tiling_matches_unstripped():
+    """G-strip tiled coulomb_gram and coulomb_gram_from_z match unstripped Gram to machine precision."""
+    from gw import epsmat_export as ee
+
+    mesh = _mesh()
+    rng = np.random.default_rng(1214)
+    mu_pad, ngk = 16, 44
+    z_host = (rng.standard_normal((1, mu_pad, ngk)) + 1j * rng.standard_normal((1, mu_pad, ngk))) / np.sqrt(ngk)
+    v_host = rng.uniform(0.1, 5.0, ngk)
+    z_dev = jax.device_put(z_host, NamedSharding(mesh, P(None, ("x", "y"), None)))
+    p = int(mesh.shape["x"])
+    n_pad = -(-ngk // p) * p
+    v_pad = np.zeros(n_pad, dtype=np.float64)
+    v_pad[:ngk] = v_host
+    zf = ee.zeta_face(z_dev, np.arange(ngk), mesh=mesh, n_pad=n_pad)
+
+    ref = np.asarray(ee.coulomb_gram(zf, v_pad, mesh=mesh, strip_bytes=1 << 30))
+    got_zf = np.asarray(ee.coulomb_gram(zf, v_pad, mesh=mesh, strip_bytes=512))
+    got_z = np.asarray(ee.coulomb_gram_from_z(z_dev, np.arange(ngk), v_host, mesh=mesh, strip_bytes=512))
+    np.testing.assert_allclose(got_zf, ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(got_z, ref, rtol=1e-13, atol=1e-13)
+
+    # export_price is O(1) in N_q and bounds one 1-q face envelope.
+    pr = ee.export_price(mu_pad=4096, n_pad=4096, ngk_max=65536, ranks=4)
+    assert pr.bytes() > 0 and pr.bytes() < 8 * (1 << 30)

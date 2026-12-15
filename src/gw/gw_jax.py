@@ -263,7 +263,7 @@ class _GWStages:
 		return False
 
 
-def _setup_runtime(mesh_xy=None) -> None:
+def _setup_runtime(mesh_xy=None, *, print0=None) -> None:
 	"""Pre-init MPI for the one parallel-HDF5 transport.
 
 	**phdf5 ``MPI_Init_thread``**: when the slab-IO backend is the phdf5
@@ -293,6 +293,9 @@ def _setup_runtime(mesh_xy=None) -> None:
 			f"non-parallel writer to fall back to and that is deliberate; "
 			f"see docs/architecture/slab_io.md."
 		) from exc
+	if print0 is not None:
+		from file_io.hdf5_owner import probe as _hdf5_probe
+		_hdf5_probe("startup", print_fn=print0)
 	if mesh_xy is not None:
 		try:
 			from ffi.fft import stage_nvrtc_headers
@@ -609,6 +612,15 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     """Produce wavefunctions, symmetry, centroid basis and output paths."""
     _load_deps()
     wfn = WfnLoader(config.paths.wfn_file, mesh=mesh_xy)
+    try:
+        return _init_loaded_system_inputs(
+            wfn, config, input_dir, mesh_xy, report, print0, _config_provenance)
+    except BaseException:
+        wfn.close()
+        raise
+
+
+def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, _config_provenance):
     material_class = infer_material_class(wfn.occs)
     config = resolve_mpa_sampling_alpha(          # its SETTINGS row states it
         config, material_class, print_fn=print0)
@@ -2144,7 +2156,7 @@ def _write_gw_results(
             dims=f"U_mnk ({_u_sh}), E_qp ({_e_sh})",
         )
         rotations_written = True
-    if meta.rank == 0:
+    def _write_rank0_outputs():
         write_freq_debug(
             results, config=config,
             static_head_terms=final_static_head_terms,
@@ -2182,6 +2194,9 @@ def _write_gw_results(
             print_fn=print0,
         )
         timing.record("gw_jax.output", time.perf_counter() - _t_out)
+
+    from common.collectives import rank0_transaction
+    rank0_transaction(input_dir, stage="gw.write_results", write=_write_rank0_outputs)
     if one_shot:
         write_oneshot_sigma_lorentz(
             config, input_dir, sigma_result, sym, band_slices, print0)
@@ -2743,138 +2758,139 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	    _config_provenance, do_screened) = opened
 	_report_head_and_photon_policy(config, report)
 	mesh_xy = RUNTIME.mesh
-	_setup_runtime(mesh_xy)
-	from file_io.hdf5_owner import probe as _hdf5_probe
-	_hdf5_probe("startup", print_fn=print0)
+	_setup_runtime(mesh_xy, print0=print0)
 	(
 	    config, wfn, material_class, sym, centroid_basis, centroid_indices, n_rmu, tmp_dir,
 	    tensors_filename) = _load_system_inputs(
 	    config, input_dir, mesh_xy, report, print0, _config_provenance)
-	(
-	    meta, band_slices, zeta_fit_edge) = prepare_band_metadata(
-	    centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn,
-	    lattice=centroid_basis.lattice)
-	(
-	    enk_dft) = _report_sampling_and_bands(
-	    band_slices, centroid_basis, config, material_class, mesh_xy, meta, mode,
-	    report, sym, wfn, zeta_fit_edge)
-	q0_certificates = []
-	head_resolver = HeadResolver(
-		config, input_dir, wfn, sym, meta, print0,
-		q0_certificate_fn=q0_certificates.append, mesh=mesh_xy)
-	bgw_v_grid_fn = build_bgw_v_grid_fn(
-		config, wfn=wfn, sym=sym, input_dir=input_dir, print_fn=print0)
-	timing.record("gw_jax.startup", time.perf_counter() - _t_main)
-	(
-	    V_q, bispinor_v_q_path, green_parent_carrier, isdf, oneshot_occupation_state, wfns,
-	    wfns_screening, wfns_sigma, wfns_transverse) = _prepare_isdf_carriers(
-	    band_slices, bgw_v_grid_fn, centroid_indices, config, material_class, mesh_xy, meta,
-	    mode, print0, qp_solver, sym, tensors_filename, tmp_dir, wfn, enk_dft,
-	    centroid_basis=centroid_basis)
-	# Stages 2-4 of the main log (one-shot: Screening, Self-energy, QP bands;
-	# QSGW: its driver, QP bands), each opened by the helper that starts it.
-	with _managed_restart_sessions(isdf), _GWStages(qp_solver, mode=mode) as stages:
+	try:
 		(
-		    quad, e_ref, oneshot_head_response, oneshot_head_requests, oneshot_mpa_plan,
-		    oneshot_host_staging) = _prepare_oneshot_response(
-		    config, do_screened, input_dir, material_class, mesh_xy, meta, mode, print0, qp_solver,
-		    wfn, wfns, wfns_sigma, occupation_state=oneshot_occupation_state, stages=stages,
-		    host_staging_inputs=dict(
-		        V_q=V_q, bispinor_v_q_path=bispinor_v_q_path, head_resolver=head_resolver,
-		        isdf=isdf, sym=sym, tensors_filename=tensors_filename,
-		        wfns_screening=wfns_screening, wfns_transverse=wfns_transverse))
+		    meta, band_slices, zeta_fit_edge) = prepare_band_metadata(
+		    centroid_indices, config, mesh_xy, n_rmu, print0, sym, wfn,
+		    lattice=centroid_basis.lattice)
 		(
-		    V_q, sigma_result, static_head_terms, wfns_sigma,
-		    wfns_transverse) = _run_oneshot_screening_and_sigma(
-		    V_q, band_slices, bispinor_v_q_path, centroid_indices, config, do_screened, e_ref,
-		    enk_dft, green_parent_carrier, head_resolver, input_dir, isdf, material_class,
-		    mesh_xy, meta, mode, oneshot_head_requests, oneshot_head_response,
-		    oneshot_host_staging, oneshot_mpa_plan, oneshot_occupation_state, print0,
-		    qp_solver, quad, report, stages, sym, tensors_filename, tmp_dir, wfn, wfns,
-		    wfns_screening, wfns_sigma, wfns_transverse)
-		del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
+		    enk_dft) = _report_sampling_and_bands(
+		    band_slices, centroid_basis, config, material_class, mesh_xy, meta, mode,
+		    report, sym, wfn, zeta_fit_edge)
+		q0_certificates = []
+		head_resolver = HeadResolver(
+			config, input_dir, wfn, sym, meta, print0,
+			q0_certificate_fn=q0_certificates.append, mesh=mesh_xy)
+		bgw_v_grid_fn = build_bgw_v_grid_fn(
+			config, wfn=wfn, sym=sym, input_dir=input_dir, print_fn=print0)
+		timing.record("gw_jax.startup", time.perf_counter() - _t_main)
 		(
-		    enk_dft, final_static_head_terms, kin_ion, rotations_written, sc_result,
-		    sigma_result, sigma_total) = _solve_qp_stage(
-		    V_q, band_slices, bispinor_v_q_path, centroid_indices, config, e_ref, enk_dft,
-		    head_resolver, input_dir, isdf, None, material_class, mesh_xy, meta, print0,
-		    qp_solver, quad, report, sigma_result, static_head_terms, sym, tensors_filename, wfn,
-		    wfns_sigma, wfns_transverse, stages=stages)
+		    V_q, bispinor_v_q_path, green_parent_carrier, isdf, oneshot_occupation_state, wfns,
+		    wfns_screening, wfns_sigma, wfns_transverse) = _prepare_isdf_carriers(
+		    band_slices, bgw_v_grid_fn, centroid_indices, config, material_class, mesh_xy, meta,
+		    mode, print0, qp_solver, sym, tensors_filename, tmp_dir, wfn, enk_dft,
+		    centroid_basis=centroid_basis)
+		# Stages 2-4 of the main log (one-shot: Screening, Self-energy, QP bands;
+		# QSGW: its driver, QP bands), each opened by the helper that starts it.
+		with _managed_restart_sessions(isdf), _GWStages(qp_solver, mode=mode) as stages:
+			(
+			    quad, e_ref, oneshot_head_response, oneshot_head_requests, oneshot_mpa_plan,
+			    oneshot_host_staging) = _prepare_oneshot_response(
+			    config, do_screened, input_dir, material_class, mesh_xy, meta, mode, print0, qp_solver,
+			    wfn, wfns, wfns_sigma, occupation_state=oneshot_occupation_state, stages=stages,
+			    host_staging_inputs=dict(
+			        V_q=V_q, bispinor_v_q_path=bispinor_v_q_path, head_resolver=head_resolver,
+			        isdf=isdf, sym=sym, tensors_filename=tensors_filename,
+			        wfns_screening=wfns_screening, wfns_transverse=wfns_transverse))
+			(
+			    V_q, sigma_result, static_head_terms, wfns_sigma,
+			    wfns_transverse) = _run_oneshot_screening_and_sigma(
+			    V_q, band_slices, bispinor_v_q_path, centroid_indices, config, do_screened, e_ref,
+			    enk_dft, green_parent_carrier, head_resolver, input_dir, isdf, material_class,
+			    mesh_xy, meta, mode, oneshot_head_requests, oneshot_head_response,
+			    oneshot_host_staging, oneshot_mpa_plan, oneshot_occupation_state, print0,
+			    qp_solver, quad, report, stages, sym, tensors_filename, tmp_dir, wfn, wfns,
+			    wfns_screening, wfns_sigma, wfns_transverse)
+			del wfns, wfns_screening, oneshot_head_response, oneshot_host_staging, green_parent_carrier
+			(
+			    enk_dft, final_static_head_terms, kin_ion, rotations_written, sc_result,
+			    sigma_result, sigma_total) = _solve_qp_stage(
+			    V_q, band_slices, bispinor_v_q_path, centroid_indices, config, e_ref, enk_dft,
+			    head_resolver, input_dir, isdf, None, material_class, mesh_xy, meta, print0,
+			    qp_solver, quad, report, sigma_result, static_head_terms, sym, tensors_filename, wfn,
+			    wfns_sigma, wfns_transverse, stages=stages)
+			(
+			    e_eval_ev, efermi_dft_ev, final_static_head_terms, grid_debug, h_transverse,
+			    head_at_dft_ry, omega_dft_rel_ev,
+			    photon_head_sigma_basis, photon_head_sigma_diag_tskn_ry, sig_coh, sig_h, sig_h_scalar,
+			    sig_sx, sig_x, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,
+			    sigma_lorentz_skij_ry, sigma_omega_h5_path, sigma_total, sigma_xc_at_dft_ev) = _sigma_output_fields(
+			    config, enk_dft, final_static_head_terms, mesh_xy, qp_solver, sc_result, sigma_result,
+			    sigma_total)
+			(
+			    E_full, U_full, _t_out) = _diagonalize_qp_hamiltonian(
+			    band_slices, config, input_dir, kin_ion, mesh_xy, print0, qp_solver, sigma_total, wfn,
+			    sc_result, stages=stages)
+			(
+			    h_transverse_diag_ry, head_sigma_split_skn_ry, sig_coh_diag_ry,
+			    sig_h_diag_ry, sig_h_scalar_diag_ry, sig_sx_diag_ry, sigma_c_diag_at_dft_ry,
+			    sigma_lorentz_diag_skn_ry, omega_rel_ev, sigma_c_odd_at_dft_ev,
+			    sigma_c_omega_diag_ev) = _sigma_diagnostic_fields(
+			    config, enk_dft, final_static_head_terms, h_transverse, head_at_dft_ry,
+			    mesh_xy, mode, photon_head_sigma_diag_tskn_ry, sig_coh,
+			    sig_h, sig_h_scalar, sig_sx, sigma_c_at_dft_ev,
+			    sigma_lorentz_skij_ry, sigma_xc_at_dft_ev, grid_debug, sigma_result,
+			    sigma_c_odd_at_dft_ev)
+			(
+			    results) = _assemble_gw_results(
+			    E_full, U_full, band_slices, config, e_eval_ev, efermi_dft_ev, enk_dft,
+			    h_transverse, h_transverse_diag_ry, kin_ion, mode,
+			    photon_head_sigma_basis, photon_head_sigma_diag_tskn_ry, qp_solver, sig_coh,
+			    sig_coh_diag_ry, sig_h, sig_h_diag_ry, sig_h_scalar, sig_h_scalar_diag_ry, sig_sx,
+			    sig_sx_diag_ry, sig_x, sig_x_diag_ry, sigma_c_diag_at_dft_ry, sigma_c_odd_at_dft_ev,
+			    sigma_lorentz_diag_skn_ry, sigma_omega_h5_path, sigma_result,
+			    sigma_xc_at_dft_ev, tensors_filename, sigma_c_omega_diag_ev, omega_rel_ev,
+			    mesh_xy=mesh_xy)
+			_write_gw_results(
+			    _t_out, config, e_eval_ev, final_static_head_terms, grid_debug, head_at_dft_ry, input_dir,
+			    meta, omega_dft_rel_ev, print0, qp_solver, results,
+			    rotations_written, sym, wfn, sigma_result=sigma_result,
+			    band_slices=band_slices, one_shot=sc_result is None,
+			    mesh_xy=mesh_xy)
+		(_wall) = _close_timing(_pre_main, _t_main, meta, print0)
+		_report_final_observables(
+		    E_full, band_slices, config, enk_dft, head_sigma_split_skn_ry,
+		    q0_certificates, report, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,
+		    sigma_lorentz_diag_skn_ry, sigma_result, sym=sym, wfn=wfn,
+		    material_class=material_class)
 		(
-		    e_eval_ev, efermi_dft_ev, final_static_head_terms, grid_debug, h_transverse,
-		    head_at_dft_ry, omega_dft_rel_ev,
-		    photon_head_sigma_basis, photon_head_sigma_diag_tskn_ry, sig_coh, sig_h, sig_h_scalar,
-		    sig_sx, sig_x, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,
-		    sigma_lorentz_skij_ry, sigma_omega_h5_path, sigma_total, sigma_xc_at_dft_ev) = _sigma_output_fields(
-		    config, enk_dft, final_static_head_terms, mesh_xy, qp_solver, sc_result, sigma_result,
-		    sigma_total)
-		(
-		    E_full, U_full, _t_out) = _diagonalize_qp_hamiltonian(
-		    band_slices, config, input_dir, kin_ion, mesh_xy, print0, qp_solver, sigma_total, wfn,
-		    sc_result, stages=stages)
-		(
-		    h_transverse_diag_ry, head_sigma_split_skn_ry, sig_coh_diag_ry,
-		    sig_h_diag_ry, sig_h_scalar_diag_ry, sig_sx_diag_ry, sigma_c_diag_at_dft_ry,
-		    sigma_lorentz_diag_skn_ry, omega_rel_ev, sigma_c_odd_at_dft_ev,
-		    sigma_c_omega_diag_ev) = _sigma_diagnostic_fields(
-		    config, enk_dft, final_static_head_terms, h_transverse, head_at_dft_ry,
-		    mesh_xy, mode, photon_head_sigma_diag_tskn_ry, sig_coh,
-		    sig_h, sig_h_scalar, sig_sx, sigma_c_at_dft_ev,
-		    sigma_lorentz_skij_ry, sigma_xc_at_dft_ev, grid_debug, sigma_result,
-		    sigma_c_odd_at_dft_ev)
-		(
-		    results) = _assemble_gw_results(
-		    E_full, U_full, band_slices, config, e_eval_ev, efermi_dft_ev, enk_dft,
-		    h_transverse, h_transverse_diag_ry, kin_ion, mode,
-		    photon_head_sigma_basis, photon_head_sigma_diag_tskn_ry, qp_solver, sig_coh,
-		    sig_coh_diag_ry, sig_h, sig_h_diag_ry, sig_h_scalar, sig_h_scalar_diag_ry, sig_sx,
-		    sig_sx_diag_ry, sig_x, sig_x_diag_ry, sigma_c_diag_at_dft_ry, sigma_c_odd_at_dft_ev,
-		    sigma_lorentz_diag_skn_ry, sigma_omega_h5_path, sigma_result,
-		    sigma_xc_at_dft_ev, tensors_filename, sigma_c_omega_diag_ev, omega_rel_ev,
-		    mesh_xy=mesh_xy)
-		_write_gw_results(
-		    _t_out, config, e_eval_ev, final_static_head_terms, grid_debug, head_at_dft_ry, input_dir,
-		    meta, omega_dft_rel_ev, print0, qp_solver, results,
-		    rotations_written, sym, wfn, sigma_result=sigma_result,
-		    band_slices=band_slices, one_shot=sc_result is None,
-		    mesh_xy=mesh_xy)
-	(_wall) = _close_timing(_pre_main, _t_main, meta, print0)
-	_report_final_observables(
-	    E_full, band_slices, config, enk_dft, head_sigma_split_skn_ry,
-	    q0_certificates, report, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,
-	    sigma_lorentz_diag_skn_ry, sigma_result, sym=sym, wfn=wfn,
-	    material_class=material_class)
-	(
-	    _file_rows) = _report_file_rows(
-	    args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
-	    sigma_result)
-	report.timings(timing.records(), wall=_wall)
-	report.warnings()
-	report.files(_file_rows)
-	_completion_artifacts = [
-	    ("Sigma matrix elements", sigma_omega_h5_path, True),
-	    ("restart tensors", tensors_filename, False),
-	]
-	if sc_result is not None:
-	    # The SC writer validates each private sibling before atomic replace.
-	    # Requiring both final names in the existing completion manifest makes
-	    # the report's terminal status the bundle receipt: a process killed
-	    # between the two replacements leaves no completed-run claim.
-	    _completion_artifacts.append((
-	        "SC QP rotations",
-	        os.path.join(input_dir, "qp_wfn_rotations.h5"), True))
-	    if bool(config.debug.write_wfn_h5):
-	        _completion_artifacts.append((
-	            "SC QP WFN", os.path.join(input_dir, "WFN_qp.h5"), True))
-	if not _published_artifacts(tuple(_completion_artifacts)):
-	    raise RuntimeError(
-	        "GATE gw_artifacts_unpublished: got: a required artifact is "
-	        "missing or left uncommitted (manifest above); want: every "
-	        "listed artifact present and committed; why: a run that prints "
-	        "the completion line while a published artifact is missing or "
-	        "still inside its write transaction is not a usable run")
-	report.finish(wall=_wall)
-	return 0
+		    _file_rows) = _report_file_rows(
+		    args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
+		    sigma_result)
+		report.timings(timing.records(), wall=_wall)
+		report.warnings()
+		report.files(_file_rows)
+		_completion_artifacts = [
+		    ("Sigma matrix elements", sigma_omega_h5_path, True),
+		    ("restart tensors", tensors_filename, False),
+		]
+		if sc_result is not None:
+		    # The SC writer validates each private sibling before atomic replace.
+		    # Requiring both final names in the existing completion manifest makes
+		    # the report's terminal status the bundle receipt: a process killed
+		    # between the two replacements leaves no completed-run claim.
+		    _completion_artifacts.append((
+		        "SC QP rotations",
+		        os.path.join(input_dir, "qp_wfn_rotations.h5"), True))
+		    if bool(config.debug.write_wfn_h5):
+		        _completion_artifacts.append((
+		            "SC QP WFN", os.path.join(input_dir, "WFN_qp.h5"), True))
+		if not _published_artifacts(tuple(_completion_artifacts)):
+		    raise RuntimeError(
+		        "GATE gw_artifacts_unpublished: got: a required artifact is "
+		        "missing or left uncommitted (manifest above); want: every "
+		        "listed artifact present and committed; why: a run that prints "
+		        "the completion line while a published artifact is missing or "
+		        "still inside its write transaction is not a usable run")
+		report.finish(wall=_wall)
+		return 0
+	finally:
+		wfn.close()
 
 
 def cli_main(argv=None) -> int:

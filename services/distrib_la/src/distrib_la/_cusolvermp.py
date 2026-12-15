@@ -19,6 +19,7 @@ from contextlib import contextmanager
 import ctypes
 import logging
 import math
+import sys
 import threading
 from dataclasses import dataclass
 from functools import partial
@@ -207,12 +208,27 @@ def release_cusolvermp_workspace() -> bool:
     return True
 
 
+_ABNORMAL_EXIT = False
+_PRIOR_EXCEPTHOOK = sys.excepthook
+
+
+def _mark_abnormal_exit(exc_type, exc_value, exc_tb) -> None:
+    global _ABNORMAL_EXIT
+    _ABNORMAL_EXIT = True
+    if _PRIOR_EXCEPTHOOK is not None:
+        _PRIOR_EXCEPTHOOK(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _mark_abnormal_exit
+
+
 def _atexit_teardown() -> None:
-    # Best-effort.  On abnormal exits (signals, segfaults) this may not
-    # run, but the OS reclaims GPU memory when the process dies and the
-    # destroy calls are idempotent/null-guarded.  No context, nothing to destroy: loading the
-    # CUDA library at exit on a host without one (a login node) crashes the process.
-    if not _CTX_CACHE:
+    # Best-effort.  On abnormal exits (unhandled exceptions, signals, segfaults)
+    # skip collective NCCL/cuSOLVERMp teardown so srun --kill-on-bad-exit=1
+    # terminates immediately; the OS reclaims GPU memory when the process dies.
+    # No context, nothing to destroy: loading the CUDA library at exit on a host
+    # without one (a login node) crashes the process.
+    if _ABNORMAL_EXIT or not _CTX_CACHE:
         return
     try:
         loader.get_lib("CUDA")

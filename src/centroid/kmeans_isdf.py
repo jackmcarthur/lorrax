@@ -481,8 +481,14 @@ def _row_min_with_ids(values, ids):
     )
 
 
-_CELL_LIST_MIN_C = 4096
-"""Activate periodic spatial cell-list assignment when effective centroid count >= this."""
+_CELL_LIST_MIN_C = 1_000_000
+"""Activate periodic spatial cell-list assignment when effective centroid count >= this.
+
+Kept above normal production centroid counts (<= ~10^5) because on 2D slabs with
+vacuum (e.g. MoS2 supercells), centroids concentrate into a thin z-slab, driving
+cell occupancy up and forcing vacuum points into the fallback scan (~100-350x
+slower than vectorized dense assignment on GPU). Explicit ``cell_list_min_c=``
+callers and unit tests still exercise the exact periodic cell-list path."""
 
 _CELL_LIST_MAX_CELLS = 8192
 _CELL_LIST_P_BLOCK = 2048

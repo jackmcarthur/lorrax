@@ -304,7 +304,7 @@ def validate_input_files(
 
     if collective:
         from common.collectives import rank0_read
-        key = f"preflight:{stage}:" + ",".join(f"{s.role}={os.path.basename(str(s.path or ''))}" for s in specs)
+        key = f"preflight:{stage}"
         raw_rows, errs = rank0_read(key, stage=stage, read=_run)
     else:
         raw_rows, errs = _run()

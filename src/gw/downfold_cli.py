@@ -274,7 +274,9 @@ def main(argv=None) -> int:
         df_linalg = resolve_downfold_linalg(cfg, downfold_input=args.input)
 
         # Pre-flight MEMORY PLAN + INPUT PARAMETERS on rank 0 (fast host-only HDF5 header read)
-        if process_rank() == 0:
+        from common.collectives import rank0_transaction
+
+        def _preflight_memory_plan():
             preflight = peek_downfold_memory_inputs(cfg)
             budget_b, limit_b, total_b, backend, _ = device_memory_limits(RUNTIME)
             if float(cfg.memory_per_device_gb or 0.0) > 0.0:
@@ -304,6 +306,12 @@ def main(argv=None) -> int:
             )
             report.memory_plan(plan)
             report.input_parameters(cfg, preflight)
+
+        rank0_transaction(
+            str(cfg.source_restart),
+            stage="downfold.preflight_memory_plan",
+            write=_preflight_memory_plan,
+        )
 
         # Imported HERE, after pre-flight validation & MEMORY PLAN, so bad inputs
         # refuse before paying heavy kernel import cost.

@@ -394,14 +394,20 @@ def _write_eigenvectors_serial(
         staging = str(staging_box["path"])
         try:
             if n_write > 1:
+                import contextlib
                 from common.progress import LoopProgress
                 from file_io.commit_state import open_h5_settled
-                with open_h5_settled(staging, "r+") as f:
-                    grp = f["exciton_data"]
-                    evec_dset = grp["eigenvectors"]
-                    left_dset = grp["eigenvectors_left"]
-                    deex_dset = grp["eigenvectors_deexcitation"]
-                    deex_left_dset = grp["eigenvectors_deexcitation_left"]
+                evec_dset = left_dset = deex_dset = deex_left_dset = None
+                with contextlib.ExitStack() as h5_stack:
+                    try:
+                        f = h5_stack.enter_context(open_h5_settled(staging, "r+"))
+                        grp = f["exciton_data"]
+                        evec_dset = grp["eigenvectors"]
+                        left_dset = grp["eigenvectors_left"]
+                        deex_dset = grp["eigenvectors_deexcitation"]
+                        deex_left_dset = grp["eigenvectors_deexcitation_left"]
+                    except BaseException as exc:  # noqa: BLE001
+                        write_err = exc
                     with LoopProgress(n_write, title=f"writing {os.path.basename(destination)}",
                                       item_name="state", quiet_single=True) as prog:
                         prog.step()

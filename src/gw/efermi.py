@@ -718,8 +718,6 @@ def _solve_smearing_cached_local(
         f_phys,
         mu_hex,
         f_b64,
-        jnp.asarray(mu_ry, dtype=jnp.float64),
-        jnp.asarray(f_phys, dtype=jnp.float64),
         cache_key,
     )
     with _SMEARING_CACHE_LOCK:
@@ -818,16 +816,18 @@ def solve_smearing_occupations(
     E_phys = np.ascontiguousarray(E_host[:, :logical], dtype=np.float64)
 
     if process_count() <= 1:
-        mu_ry, physical_f, _, _, mu_jax, f_phys_jax, _ = _solve_smearing_cached_local(
+        mu_ry, physical_f, _, _, _ = _solve_smearing_cached_local(
             E_phys, w, target, broadening, capacity, eff_clamp_tol, family)
         if logical == shape[1]:
-            return mu_jax, f_phys_jax
+            return (jnp.asarray(mu_ry, dtype=jnp.float64),
+                    jnp.asarray(physical_f, dtype=jnp.float64))
         full_f = np.zeros(shape, dtype=np.float64)
         full_f[:, :logical] = physical_f
-        return mu_jax, jnp.asarray(full_f, dtype=jnp.float64)
+        return (jnp.asarray(mu_ry, dtype=jnp.float64),
+                jnp.asarray(full_f, dtype=jnp.float64))
 
     def _rank0_solve():
-        _, _, mu_hex, f_b64, _, _, _ = _solve_smearing_cached_local(
+        _, _, mu_hex, f_b64, _ = _solve_smearing_cached_local(
             E_phys, w, target, broadening, capacity, eff_clamp_tol, family)
         return [mu_hex, f_b64]
 

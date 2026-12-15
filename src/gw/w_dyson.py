@@ -651,9 +651,11 @@ def _run_1q_host_staged_dyson(
         (collectives.allocate_q_host_spill(out_shape, np.complex128, nat)
          if write_output else None)
     )
+    if async_writer is not None and out_spill is not None and hasattr(async_writer, "register_disk_spill"):
+        async_writer.register_disk_spill(out_spill)
     writer_cm = (
         contextlib.nullcontext(async_writer) if async_writer is not None
-        else collectives.AsyncQHostWriter()
+        else collectives.AsyncQHostWriter(disk_spills=[out_spill])
     )
     prog = None
     if progress_title and nb >= 1:

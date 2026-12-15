@@ -1442,9 +1442,11 @@ def run_downfold(
 
     out_dir = os.path.abspath(cfg.output_restart)
     tmp_dir = os.path.join(out_dir, "tmp")
-    if process_rank() == 0:
-        os.makedirs(tmp_dir, exist_ok=True)
-    barrier("downfold.mkdir")
+    rank0_transaction(
+        tmp_dir,
+        stage="downfold.mkdir",
+        write=lambda: os.makedirs(tmp_dir, exist_ok=True),
+    )
 
     # ---- Stage 1: rank-0 metadata & symmetry authentication --------------
     stg.begin(1, "Parent metadata & symmetry", name="downfold.stage_meta")
@@ -3932,45 +3934,64 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
         return named, _isdf_fft_grid(src_restart)
 
     src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
-    if agreed_path_exists(src_zeta, is_file=True):
-        try:
-            hdr = read_recorded_isdf_header(src_zeta)
-            grid = tuple(int(v) for v in read_mf_header(src_zeta).fft_grid)
-        except (OSError, KeyError, ValueError) as exc:
-            if str(exc).startswith("GATE "):
-                raise
-            hdr = None
-        if hdr is not None:
-            idx = np.asarray(hdr.r_mu_fft_idx, dtype=np.int64)
-            lattice = (grid if hdr.centroid_lattice is None
-                       else tuple(int(v) for v in hdr.centroid_lattice))
-            if idx.shape[0] == int(mu_large):
-                ok, _ = _verdict(idx, lattice, grid)
-                if ok:
-                    out = os.path.join(out_dir, f"centroids_frac_{mu_large}_parent.txt")
-                    if process_rank() == 0:
-                        write_centroid_file(
-                            out, idx, lattice, grid,
-                            header=_TABLE_HEADER + f"downfold parent basis from {src_zeta}",
-                        )
-                    barrier("downfold.parent_centroids")
-                    return out, grid
-
     bundle_dir = os.path.dirname(os.path.abspath(src_restart))
-    search_dirs = [bundle_dir, os.path.dirname(bundle_dir)]
-    cands: list = []
-    for d in search_dirs:
-        cands += sorted(glob.glob(os.path.join(d, f"centroids_frac_{mu_large}*.txt")))
-    seen = set()
-    cands = [c for c in cands if not (c in seen or seen.add(c))]
-    for c in cands:
-        try:
-            n_rows = count_centroid_rows(c)
-        except (OSError, ValueError):
-            continue
-        if n_rows == int(mu_large):
-            return c, None
-    return "", None
+    zeta_write_box: dict = {}
+
+    def _probe_parent_centroids():
+        if os.path.isfile(src_zeta):
+            try:
+                hdr = read_recorded_isdf_header(src_zeta)
+                grid = tuple(int(v) for v in read_mf_header(src_zeta).fft_grid)
+            except (OSError, KeyError, ValueError) as exc:
+                if str(exc).startswith("GATE "):
+                    raise
+                hdr = None
+            if hdr is not None:
+                idx = np.asarray(hdr.r_mu_fft_idx, dtype=np.int64)
+                lattice = (grid if hdr.centroid_lattice is None
+                           else tuple(int(v) for v in hdr.centroid_lattice))
+                if idx.shape[0] == int(mu_large):
+                    ok, _ = _verdict(idx, lattice, grid)
+                    if ok:
+                        out = os.path.join(out_dir, f"centroids_frac_{mu_large}_parent.txt")
+                        zeta_write_box["args"] = (out, idx, lattice, grid)
+                        return ("zeta", out, grid)
+
+        search_dirs = [bundle_dir, os.path.dirname(bundle_dir)]
+        cands: list = []
+        for d in search_dirs:
+            cands += sorted(glob.glob(os.path.join(d, f"centroids_frac_{mu_large}*.txt")))
+        seen = set()
+        cands = [c for c in cands if not (c in seen or seen.add(c))]
+        for c in cands:
+            try:
+                n_rows = count_centroid_rows(c)
+            except (OSError, ValueError):
+                continue
+            if n_rows == int(mu_large):
+                return ("file", c, None)
+        return ("none", "", None)
+
+    kind, resolved_path, resolved_grid = rank0_read_payload(
+        src_restart,
+        stage="downfold.probe_parent_centroids",
+        read=_probe_parent_centroids,
+    )
+    if kind == "zeta":
+        def _write_parent_centroids():
+            out, idx, lattice, grid = zeta_write_box["args"]
+            write_centroid_file(
+                out, idx, lattice, grid,
+                header=_TABLE_HEADER + f"downfold parent basis from {src_zeta}",
+            )
+
+        rank0_transaction(
+            resolved_path,
+            stage="downfold.parent_centroids",
+            write=_write_parent_centroids,
+        )
+        return resolved_path, resolved_grid
+    return resolved_path, None
 
 
 def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
@@ -3997,7 +4018,7 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
     out = os.path.join(os.path.dirname(out_file),
                        f"centroids_frac_{len(keep_idx)}_downfold.txt")
     kept = rows[np.asarray(keep_idx)]
-    if process_rank() == 0:
+    def _write_subset():
         if fft_grid is None:
             np.savetxt(out, kept, fmt="%.12f")
         else:
@@ -4009,5 +4030,6 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
             md5 = _centroid_table_md5(kept, lattice, fft_grid)
             with open_h5_settled(out_file, "a") as f:
                 f.attrs["centroids_charge_md5"] = md5
-    barrier("downfold.centroids")
+
+    rank0_transaction(out, stage="downfold.centroids", write=_write_subset)
     return out, os.path.abspath(src)

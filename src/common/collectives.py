@@ -113,6 +113,7 @@ __all__ = [
     "agree_io_error",
     "xor_to_all",
     "rank0_transaction",
+    "in_rank_local_io",
     "rank0_atomic_file_transaction",
     "collective_atomic_file_transaction",
     # mesh construction (and the warm-up that must accompany it)
@@ -5270,15 +5271,12 @@ def gather_contiguous_processes(local_arr, n_total: int, *, mesh=None):
         return out
 
     per_rank = (n_tot + world - 1) // world
+    local_arr = np.asarray(local_arr)
     n_loc = int(local_arr.shape[0])
     if n_loc < per_rank:
         pad_w = per_rank - n_loc
         pad_spec = ((0, pad_w),) + ((0, 0),) * len(item_shape)
-        if isinstance(local_arr, np.ndarray):
-            local_arr = np.pad(local_arr, pad_spec)
-        else:
-            import jax.numpy as jnp
-            local_arr = jnp.pad(local_arr, pad_spec)
+        local_arr = np.pad(local_arr, pad_spec)
     elif n_loc > per_rank:
         local_arr = local_arr[:per_rank]
     return np.asarray(all_gather_processes(local_arr, tiled=True))[:n_tot]
@@ -5476,7 +5474,8 @@ def local_share(items):
 
 def sweep_local_k(ks_local, blk: int, item_shape, per_k, *,
                   lookahead: int | None = None,
-                  print_fn=print, label: str = "k"):
+                  print_fn=print, label: str = "k",
+                  n_k: int | None = None):
     """Run ``per_k(ik)`` over this rank's local k — **ONE host readback**.
 
     ``per_k`` returns k's ``item_shape`` block (``(nb, nb)`` for every caller
@@ -5512,7 +5511,7 @@ def sweep_local_k(ks_local, blk: int, item_shape, per_k, *,
     residency at one box.  Note ``block_until_ready`` is a synchronisation,
     NOT a transfer, so the one-readback contract holds for any lookahead.
     """
-    import jax.numpy as jnp
+    import jax
     import numpy as np
 
     ks_local = [int(v) for v in ks_local]
@@ -5525,12 +5524,21 @@ def sweep_local_k(ks_local, blk: int, item_shape, per_k, *,
             print_fn(f"    {label}: local {j + 1}/{len(ks_local)} "
                      f"(global k={ik + 1})...")
         blocks.append(per_k(ik))
-        if j >= depth:
+        if j >= depth and hasattr(blocks[j - depth], "block_until_ready"):
             blocks[j - depth].block_until_ready()
+
+    has_global_work = (blk > 0) if n_k is None else (int(n_k) > 0)
+    if not ks_local and has_global_work:
+        # When P > n_k, idle ranks still evaluate and discard per_k(0) so any
+        # lazy JAX compilation inside per_k executes on every rank identically.
+        warm = per_k(0)
+        if hasattr(warm, "block_until_ready"):
+            warm.block_until_ready()
+        del warm
 
     vals = np.zeros(shape, dtype=np.complex128)
     if blocks:
-        stacked = np.asarray(jnp.stack(blocks))          # <-- the ONE readback
+        stacked = np.stack(jax.device_get(blocks), axis=0)   # <-- ONE host readback, 0 JAX compiles
         if stacked.shape[1:] != shape[1:]:
             raise ValueError(
                 f"{label}: per_k returned {stacked.shape[1:]} but "
@@ -5577,7 +5585,7 @@ def gather_k_blocks(n_k: int, per_k, *, item_shape, label: str,
     with timing.section(f"{label}_k"):
         vals, idx = sweep_local_k(ks_local, max(1, -(-n_k // world)),
                                   item_shape, per_k, lookahead=lookahead,
-                                  print_fn=print_fn, label=label)
+                                  print_fn=print_fn, label=label, n_k=n_k)
     with timing.section(f"{label}_gather"):
         if owner_only:
             return gather_indexed_blocks_to_owner(vals, idx, n_k)
@@ -5979,6 +5987,11 @@ class _rank_local_io:
         _RANK_LOCAL_IO.depth -= 1
 
 
+def in_rank_local_io() -> bool:
+    """Return True inside a rank-0-only I/O callback (``rank0_read`` / ``rank0_transaction``)."""
+    return int(getattr(_RANK_LOCAL_IO, "depth", 0)) > 0
+
+
 #: Largest single host-control value ``rank0_read`` stores; longer results
 #: are split, so a 1.7 MB model header never meets a transport message cap.
 _RANK0_READ_CHUNK = 512 * 1024
@@ -5987,6 +6000,17 @@ _RANK0_READ_CHUNK = 512 * 1024
 _RANK0_READ_ERRORS = {cls.__name__: cls for cls in (
     ValueError, KeyError, TypeError, OSError, FileNotFoundError, RuntimeError,
     AttributeError, IndexError, AssertionError)}
+
+
+def _resolve_rank0_read_error(name: str):
+    """Resolve an exception class name transmitted from rank 0 for peer re-raise."""
+    cls = _RANK0_READ_ERRORS.get(name)
+    if cls is not None:
+        return cls
+    if name == "CompileAgreementError":
+        from common.jax_compile_cache import CompileAgreementError
+        return CompileAgreementError
+    return RuntimeError
 
 
 def rank0_read(path, *, stage, read):
@@ -6021,6 +6045,11 @@ def rank0_read(path, *, stage, read):
     from ffi.common.broadcast import _arrive, wait_for_key
 
     client = global_state.client
+    if client is None:
+        raise RuntimeError(
+            "rank0_read requires distributed coordination client when "
+            "process_count() > 1"
+        )
     key = _io_control_key(path, stage)
     what = f"rank 0's read of {path} ({stage})"
     if process_rank() == 0:
@@ -6051,7 +6080,7 @@ def rank0_read(path, *, stage, read):
     value = json.loads(body)
     if head[:1] == b"\1":
         name, message = value
-        raise _RANK0_READ_ERRORS.get(name, RuntimeError)(message)
+        raise _resolve_rank0_read_error(name)(message)
     return value
 
 

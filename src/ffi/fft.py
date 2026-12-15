@@ -555,6 +555,7 @@ _MATHDX_PROBE_LOCK = threading.RLock()
 #: Monotonic sequence counters for dedicated kconv startup/probe KV keys.
 _MATHDX_DEFER_SEQ: list[int] = [0]
 _KCONV_DEMOTE_SEQ: list[int] = [0]
+_KDFT_PROBE_SEQ: list[int] = [0]
 
 
 def mathdx_refusal(kgrid, *, kminor: bool = False, optin: int | None = None) -> str:
@@ -1110,7 +1111,20 @@ def _probe_kdft(mesh: Mesh) -> None:
     dev = _local_mesh_dev(mesh)
     cubin_dir = cubin_cache_dir()
     stamp_payload = _kdft_ready_stamp_payload(dev)
-    if _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload):
+    local_valid = _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload)
+    if int(jax.process_count()) > 1:
+        from ffi.common.broadcast import reduce_bytes_to_all
+        _KDFT_PROBE_SEQ[0] += 1
+        agreed = reduce_bytes_to_all(
+            np.asarray([int(not local_valid)], dtype=np.uint8),
+            key=f"lorrax/kconv/kdft_need_probe/v1/{_KDFT_PROBE_SEQ[0]}",
+            reduce=lambda rows: np.asarray(
+                [int(any(int(r[0]) for r in rows))], dtype=np.uint8),
+        )
+        need_probe = bool(int(agreed[0]))
+    else:
+        need_probe = not local_valid
+    if not need_probe:
         return
     try:
         with jax.default_device(dev):
@@ -1121,7 +1135,8 @@ def _probe_kdft(mesh: Mesh) -> None:
     if err:
         raise RuntimeError(f"GATE kdft-probe: got a kdft probe failure on {dev.device_kind}; want the "
                            f"hipRTC-built k-leading transform to compile and run; cause: {err}")
-    _write_kconv_ready_stamp(cubin_dir, stamp_payload)
+    if int(jax.process_count()) <= 1 or int(jax.process_index()) == 0:
+        _write_kconv_ready_stamp(cubin_dir, stamp_payload)
 
 
 def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
@@ -1302,6 +1317,13 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
     lib = ffi_loader.get_lib("CUDA")
     fn = getattr(lib, "lrx_kconv_probe_toolchain", None)
     if fn is None:
+        if int(jax.process_count()) > 1:
+            raise RuntimeError(
+                "liblorrax_ffi.so lacks lrx_kconv_probe_toolchain; refusing "
+                "rank-0-only legacy XLA-JIT probe at P > 1 to prevent "
+                "cross-rank compile-agreement deadlock. Rebuild "
+                "liblorrax_ffi.so with config/perlmutter/build_ffi_cuda.sh."
+            )
         stage_nvrtc_headers()
         return _probe_kconv_jit_legacy(root, cubin_dir)
     dev_obj = jax.config.jax_default_device or jax.local_devices()[0]
@@ -1554,8 +1576,19 @@ def _probe_kconv_compile(mesh: Mesh) -> None:
     pass/fail verdict from rank 0 through ``_demote_if_any_failed``'s
     control-store collective.
     """
-    if int(jax.process_count()) > 1 and int(jax.process_index()) != 0:
-        return
+    if int(jax.process_count()) > 1:
+        from ffi.common import ffi_loader
+        loaded = ffi_loader.loaded_lib("CUDA")
+        if loaded is not None and getattr(loaded, "lrx_kconv_probe_toolchain", None) is None:
+            raise RuntimeError(
+                "GATE mathdx-probe: legacy liblorrax_ffi.so lacks "
+                "lrx_kconv_probe_toolchain; refusing rank-0-only legacy "
+                "XLA-JIT probe at P > 1 to prevent cross-rank compile-agreement "
+                "deadlock. Rebuild liblorrax_ffi.so with "
+                "config/perlmutter/build_ffi_cuda.sh."
+            )
+        if int(jax.process_index()) != 0:
+            return
     dev = _local_mesh_dev(mesh)
     cubin_dir = cubin_cache_dir()
     stamp_payload = _kconv_ready_stamp_payload(dev)

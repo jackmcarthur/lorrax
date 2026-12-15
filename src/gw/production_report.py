@@ -2079,7 +2079,7 @@ class GWProductionReport(ProductionReport):
         need_dipole = bool(head_on and not head_overridden and wcoul0_src == "s_tensor" and scr_src != "bgw_epsmat")
         need_eps0 = bool(head_on and not head_overridden and wcoul0_src == "epshead" and scr_src != "bgw_epsmat")
         dipole = getattr(config.paths, "dipole_file", None) or os.path.join(config.input_dir, "dipole.h5")
-        if need_dipole or (dipole and os.path.exists(dipole)):
+        if need_dipole or dipole:
             specs.append(InputFileSpec(
                 "dipole matrix elements", str(dipole), kind="dipole",
                 required=need_dipole, min_bands=b_prot,
@@ -2096,7 +2096,7 @@ class GWProductionReport(ProductionReport):
         sc_head = str(getattr(getattr(config, "sc", None), "head_update", "off") or "off")
         need_pt = bool(is_sc and sc_head == "parallel_transport")
         transport = getattr(config.paths, "parallel_transport_file", None)
-        if need_pt or (is_sc and transport and os.path.exists(transport)):
+        if need_pt or (is_sc and transport):
             specs.append(InputFileSpec(
                 "Berry curvature", str(transport), kind="parallel_transport",
                 required=need_pt, min_bands=b_prot,

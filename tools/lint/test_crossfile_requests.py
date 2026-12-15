@@ -423,7 +423,7 @@ def test_slab_io_ffi_has_no_swallowed_barrier():
 def test_slab_io_ffi_barrier_is_the_service_one():
     names = _imported_from(_tree(_read("file_io/_slab_io_ffi.py")),
                            "common.collectives")
-    assert "barrier" in names, names
+    assert ("barrier" in names or "rank0_transaction" in names), names
 
 
 def test_auditor_swallowed_barriers_can_fail():

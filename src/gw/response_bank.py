@@ -1654,26 +1654,25 @@ def resource_digest(path):
     the size, so every rank takes the same branch and leaves with the same
     string, which keeps a refusal from being rank-conditional (INVARIANTS 21).
     """
-    from jax.experimental import multihost_utils
-    from common.collectives import all_gather_processes
+    from common.collectives import all_gather_processes, rank0_read
 
     path = Path(path)
-    head = np.zeros(41, dtype=np.uint8)
-    if jax.process_index() == 0:
+
+    def _stat_head():
         stat = path.stat()
         generation = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        head[1:9] = np.frombuffer(int(stat.st_size).to_bytes(8, "little"), dtype=np.uint8)
-        hexdigest = _HASH_BY_GENERATION.get(generation)
-        if hexdigest is not None:
-            head[0] = 1
-            head[9:] = np.frombuffer(bytes.fromhex(hexdigest), dtype=np.uint8)
-    head = np.asarray(multihost_utils.broadcast_one_to_all(head), dtype=np.uint8)
-    if head[0]:
-        return bytes(head[9:]).hex()
-    size = int.from_bytes(bytes(head[1:9]), "little")
+        return [int(stat.st_size), _HASH_BY_GENERATION.get(generation)]
+
+    size, cached_hex = rank0_read(
+        path, stage="response_bank.resource_digest_stat", read=_stat_head,
+    )
+    if cached_hex is not None:
+        return str(cached_hex)
+    size = int(size)
+    size_bytes = size.to_bytes(8, "little")
     rows = _chunk_digests(str(path), size, int(jax.process_index()), int(jax.process_count()))
     rows = np.asarray(all_gather_processes(rows), dtype=np.uint8).max(axis=0)
-    hexdigest = hashlib.sha256(rows.tobytes() + bytes(head[1:9])).hexdigest()
+    hexdigest = hashlib.sha256(rows.tobytes() + size_bytes).hexdigest()
     if jax.process_index() == 0:
         stat = path.stat()
         _HASH_BY_GENERATION[(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)] = hexdigest

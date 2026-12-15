@@ -289,13 +289,13 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
         return Message("WARNING", "rocsolver_jacobi_fallback",
                        "rocSOLVER eigensolve fell back to Jacobi",
                        lines=(body,)), False
-    match = re.match(r"memory over budget at (\S+):\s*(.+)$", body)
+    match = re.match(r"memory over budget at ([^:]+):\s*(.+)$", body)
     if match:
         return Message("WARNING", "memory_over_budget",
                        f"memory over planning budget at {match.group(1)}",
                        lines=(match.group(2),)), False
     match = re.match(
-        r"memory:\s*(\S+)\s+priced over the limit\s*\(([^)]+)\)(?:;\s*(.*))?$",
+        r"memory:\s*(.+?)\s+priced over the limit\s*\(([^)]+)\)(?:;\s*(.*))?$",
         body,
     )
     if match:

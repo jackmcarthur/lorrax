@@ -104,7 +104,6 @@ def main(argv=None) -> int:
         build_parser().error("-i/--input is required (an [epsmat] file)")
     _ensure_runtime()
     timing.reset()
-    rank0 = process_rank() == 0
     cfg = EpsmatConfig.from_input_file(args.input)
     mesh = RUNTIME.mesh
     log.info("=" * 72)
@@ -134,16 +133,21 @@ def main(argv=None) -> int:
                    f"{len(result['q'])} stored q"
                    + (f"; max |Wc_BGW − Wc_LX|/|Wc_LX| = {max(rels):.4e}" if rels else
                       "; no LORRAX W(0) in the bundle to compare"))
-    if rank0:
-        import json
-        import os
-        receipt = os.path.join(cfg.output_dir, f"epsmat_{cfg.mode}.json")
+    import json
+    import os
+    from common.collectives import rank0_transaction
+
+    receipt = os.path.join(cfg.output_dir, f"epsmat_{cfg.mode}.json")
+
+    def _write_receipt():
+        stages = {str(r["name"]): float(r["inclusive"]) for r in timing.records() if r["depth"] <= 1}
         with open(receipt, "w") as f:
             json.dump(_json_safe({"mode": cfg.mode, "config": cfg.describe().splitlines(),
-                                  "result": result}), f, indent=1)
+                                  "stages": stages, "result": result}), f, indent=1)
         log.info(f"  receipt {receipt}")
-        timing.report(print_fn=print, title="--- epsmat timing (s) ---")
-    barrier("epsmat.outputs_written")
+        timing.report(print_fn=print, title="--- epsmat timing (s) ---", max_depth=2)
+
+    rank0_transaction(receipt, stage="epsmat.outputs_written", write=_write_receipt)
     return 0
 
 

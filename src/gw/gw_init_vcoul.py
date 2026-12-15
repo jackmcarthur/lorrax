@@ -749,7 +749,7 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         in_stats = _valid_vq_gpu_stats(V_selected)
         prev_vq_keep = None
         try:
-            with AsyncQHostWriter() as v_writer:
+            with AsyncQHostWriter(disk_spills=[packed_host]) as v_writer:
                 for q in range(nq):
                     if q > 0 and flush_before_h2d:
                         v_writer.flush()
@@ -1848,10 +1848,13 @@ def _flush_zeta_files_if_disk(zeta_h5_path, cfg, *, mesh=None) -> None:
 		read=_discover_disk_zeta_paths, mesh=mesh)
 	if not paths:
 		return
-	if jax.process_index() == 0:
+	from common.collectives import rank0_transaction
+
+	def _fsync_all():
 		for p in paths:
 			_fsync_path(p)
-	barrier("zeta_flush")
+
+	rank0_transaction(base_path, stage="zeta_flush", write=_fsync_all)
 
 
 def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=print, bgw_v_grid_fn=None, sym=None, centroid_indices=None, *, write_v_file=True, return_host_spill: bool = False):

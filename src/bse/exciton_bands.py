@@ -3044,8 +3044,8 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
         if str(getattr(args, "vq_mode", "interp")) == "interp"
         else ""
     )
-    if _zeta_p and os.path.exists(_zeta_p):
-        _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
+    if _zeta_p:
+        _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=False))
     if getattr(args, "eqp", None):
         _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
                                     min_bands=_min_b, expected_nk=int(sym.nk_tot)))

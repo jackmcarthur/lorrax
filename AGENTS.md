@@ -270,6 +270,18 @@ the task, flag it; do not silently violate it.
   N_μ-scale matrix is held on a rank without a mesh route
   ([memory model](docs/architecture/memory-model.md#measured)).
 
+### Distributed-Memory I/O (8-point contract)
+Every multi-rank I/O path (drivers, preprocessors, exporters) must satisfy these 8 invariants (rationale and examples in [`docs/dev/QUALITY_PATTERNS.md`](docs/dev/QUALITY_PATTERNS.md) §12):
+
+1. **1-q / bounded device HBM:** never materialize full `(N_k, N_μ, N_μ)` or full-G tensors on device; stream 1 q / bounded chunks and `lxkit.memory.admit` the peak.
+2. **Bounded host RAM & PJRT `<= 256–512 MiB` strips:** spill large host intermediates via `file_io._rank_local_scratch.RankLocalScratchFile` (never unbounded host arrays) and keep every `device_get` / `device_put_process_tiles` transfer `<= 256 MiB/rank`.
+3. **Deadlock-immune collective errors:** never write bare `if rank == 0: ...; barrier()`; use `rank0_transaction`, `rank0_read_payload`, `agreed_path_exists`, and `agree_io_error` (or `comm.allgather`/`bcast` in MPI-only tools) so any 1-rank failure propagates cleanly to all peers.
+4. **Zero Lustre MDS open storms:** read headers, configs, WFNs, UPFs, and globs once on rank 0 via `rank0_read_payload` (and pass `mesh=` to `WfnLoader`/`ZetaLoader`), never concurrently on all `P` ranks.
+5. **Lustre bandwidth & coalescing:** prestripe new files with `prestripe_new_file(..., expected_bytes=...)`, avoid `fillvalue=0.0` double-writes (`H5D_FILL_TIME_NEVER`), use `SlabIO` (`open_contig_writer` / `async_contig` / `open_prefetch`) or `RankLocalScratchFile.submit_write_segments` — never per-item synchronous `sync_file_range` / tiny `pwrite` storms.
+6. **Atomic commit & provenance:** stage outputs to `_reserve_staging_path(dest)` and publish via `os.replace`, toggle `COMMIT_STATE` (`set_commit_state(f, False -> True)`) on in-place HDF5 updates, and check `assert_committed(f)` on reads.
+7. **Leak-proof handle lifecycle:** always open `WfnLoader`, `ZetaLoader`, `SlabIO`, and `RankLocalScratchFile` inside `with` or `try...finally: close()` — never leave collective MPI/HDF5 handles to GC `__del__`.
+8. **Numerical & physics gates before commit:** check finiteness (and Hermiticity / norm / degeneracy / round-trip identities) across all ranks BEFORE `os.replace` or `COMMIT_STATE=1`.
+
 ### Symmetry
 - **One IBZ table and one symmetry-action helper.** ψ, ζ, V_q and W transform as
   the same kind of object under the space group and time reversal. Route every

@@ -1412,11 +1412,17 @@ def _report_environment(report, args):
             InputFileSpec("wavefunctions", str(wfn_path), kind="wfn", required=True,
                           note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb_wfn} bands"),
         ]
-        _rst_path = None
-        try:
-            _rst_path = _find_restart_file(args.input)
-        except Exception:  # noqa: BLE001
-            _rst_path = None
+        from file_io.commit_state import rank0_read_payload
+
+        def _resolve_rst():
+            try:
+                return _find_restart_file(args.input)
+            except (FileNotFoundError, OSError, ValueError):
+                return None
+
+        _rst_path = rank0_read_payload(
+            args.input, stage="bse.find_restart_file", read=_resolve_rst,
+        )
         _specs.append(InputFileSpec(
             "GW/BSE restart", _rst_path, kind="restart", required=True,
             need_W=not (bool(args.rpa) or not bool(args.bse)),

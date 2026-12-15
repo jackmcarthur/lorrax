@@ -687,6 +687,12 @@ def _check_two_component_trs(
     nocc: int | None,
 ) -> DensitySymmetryReport:
     t0 = time.perf_counter()
+    if loader is not None:
+        # Materialize lazy collective raw-G storage unconditionally on every
+        # rank before entering the round-robin evidence loop (at P > len(evidence),
+        # idle ranks would otherwise skip _gvecs_raw and deadlock in
+        # rank0_read_payload).
+        getattr(loader, "_gvecs_raw", None)
     kpoints = np.asarray(loader.kpoints, dtype=np.float64)
     weights = np.asarray(loader.kweights, dtype=np.float64)
     if weights.shape != (kpoints.shape[0],) or not np.all(np.isfinite(weights)):
@@ -791,9 +797,27 @@ def _check_two_component_trs(
         covered_row[item.source] = 1.0
         covered_row[item.target_raw] = 1.0
 
+    # Error severity code merged via max: 0 = ok, 1 = non-GATE error, 2 = GATE error.
+    # Preserving the GATE tier guarantees peers also re-raise under mode="warn"
+    # instead of swallowing the failure while the failing rank aborts.
+    err_code = (
+        0.0 if local_error is None
+        else (2.0 if str(local_error).startswith("GATE ") else 1.0)
+    )
     merged = _merge_process_evidence(np.concatenate([
-        residual_row, singular_row, covered_row,
-        [0.0 if local_error is None else 1.0]]), world)
+        residual_row, singular_row, covered_row, [err_code]]), world)
+    if merged[-1] >= 2.0:
+        if local_error is not None and str(local_error).startswith("GATE "):
+            raise local_error
+        if local_error is not None:
+            raise RuntimeError(
+                "GATE trs_peer_failure: 2c TRS evidence measurement raised a "
+                "GATE error on another process (and failed locally with "
+                f"{local_error!r})") from local_error
+        raise RuntimeError(
+            "GATE trs_peer_failure: 2c TRS evidence measurement failed with a "
+            "GATE error on another process; that process raised the exception "
+            "itself")
     if local_error is not None:
         raise local_error
     if merged[-1] > 0.0:
@@ -980,6 +1004,14 @@ def _content_digest(loader) -> str:
 def _stamp_identity(loader, nocc: int, tol_trs: float,
                     max_k: int) -> dict | None:
     """The stamp key, or ``None`` when the file cannot be identified."""
+    if loader is not None:
+        try:
+            # Materialize lazy collective raw-G storage unconditionally before
+            # os.stat so a rank-local stat miss cannot skip _content_digest's
+            # collective broadcast.
+            getattr(loader, "_gvecs_raw", None)
+        except (AttributeError, OSError, TypeError, ValueError):
+            return None
     try:
         path = os.path.realpath(str(loader.path))
         st = os.stat(path)

@@ -2171,7 +2171,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         try:
             if _is_disk_sp(C_q_host) and nq > 0:
                 C_q_host.prefetch(0)
-            with AsyncQHostWriter() as writer:
+            with AsyncQHostWriter(disk_spills=[B_host]) as writer:
                 for q in range(nq):
                     if flush_before_h2d and q > 0:
                         with timing.section("cplus.1q_d2h"):

@@ -4225,7 +4225,9 @@ def compute_screening_host_staged(
                                 )
                         _probe_writer = (
                             None if use_disk_poles else
-                            _w0_stack.enter_context(collectives.AsyncQHostWriter())
+                            _w0_stack.enter_context(collectives.AsyncQHostWriter(
+                                disk_spills=[Omega_host, B_host, valid_host, a_odd_host],
+                            ))
                         )
                         probe_writer_box[0] = _probe_writer
                         # Solve 1-q probe Dyson fused with 1-q raw GN/HL-PPM fit.
