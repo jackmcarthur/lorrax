@@ -55,7 +55,6 @@ _LEGACY_H5PY_OPEN_RATCHET: dict[str, int] = {
     "src/bse/bse_w_exact.py": 1,
     "src/bse/dump_window_dipoles.py": 1,
     "src/file_io/qp_wfn.py": 1,
-    "src/gw/downfold_run.py": 1,
     "src/gw/ppm_pipeline.py": 1,
     "src/psp/run_sternheimer.py": 1,
     "src/tdagw/kernel_export.py": 1,

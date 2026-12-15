@@ -125,10 +125,22 @@ def _resolve_report_path(input_file: str, report_file: str) -> str:
         return os.path.abspath(report_file)
     input_abs = os.path.abspath(input_file)
     input_dir = os.path.dirname(input_abs) or "."
+
+    def _read_text() -> str:
+        with open(input_abs, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+
     cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
     try:
-        with open(input_abs, "r", encoding="utf-8", errors="replace") as fh:
-            cp.read_string(fh.read())
+        from common.collectives import process_count
+        if process_count() > 1:
+            from file_io.commit_state import rank0_read_payload
+            text = str(rank0_read_payload(
+                input_abs, stage="downfold.resolve_report_path", read=_read_text,
+            ))
+        else:
+            text = _read_text()
+        cp.read_string(text)
         if cp.has_section("downfold") and cp.has_option("downfold", "output_restart"):
             out_raw = cp.get("downfold", "output_restart").strip()
             if out_raw:
@@ -187,9 +199,8 @@ def _print_schema() -> None:
 
 
 def resolve_downfold_linalg(cfg, *, downfold_input: str | None = None) -> str:
-    """Resolve ``linalg`` for downfold from the downfold/parent deck (default ``'auto'``)."""
-    import configparser
-    import os
+    """Resolve ``linalg`` for downfold from ``cfg.linalg`` or parent deck (default ``'auto'``)."""
+    del downfold_input  # cfg.linalg is parsed and validated by DownfoldConfig.from_input_file
 
     valid = ("local", "distributed", "auto")
     direct = getattr(cfg, "linalg", None)
@@ -198,36 +209,14 @@ def resolve_downfold_linalg(cfg, *, downfold_input: str | None = None) -> str:
         if val in valid:
             return val
 
-    def _peek_ini_linalg(path: str | None, section: str) -> str | None:
-        if not path or not os.path.isfile(path):
-            return None
-        if section == "cohsex":
-            from gw.downfold_config import read_parent_cohsex_section
-            sec = read_parent_cohsex_section(path)
-            if sec is not None and "linalg" in sec:
-                raw = sec["linalg"].strip().lower()
-                if raw in valid:
-                    return raw
-            return None
-        cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                cp.read_string(fh.read())
-        except (OSError, configparser.Error):
-            return None
-        if cp.has_section(section) and cp.has_option(section, "linalg"):
-            raw = cp.get(section, "linalg").strip().lower()
+    parent_input = str(getattr(cfg, "parent_input_file", "") or "").strip()
+    if parent_input:
+        from gw.downfold_config import read_parent_cohsex_section
+        sec = read_parent_cohsex_section(parent_input)
+        if sec is not None and "linalg" in sec:
+            raw = sec["linalg"].strip().lower()
             if raw in valid:
                 return raw
-        return None
-
-    from_df = _peek_ini_linalg(downfold_input, "downfold")
-    if from_df is not None:
-        return from_df
-    parent_input = getattr(cfg, "parent_input_file", "") or ""
-    from_parent = _peek_ini_linalg(parent_input, "cohsex")
-    if from_parent is not None:
-        return from_parent
     return "auto"
 
 
@@ -264,6 +253,8 @@ def main(argv=None) -> int:
         report.devices(mesh_role="basis axes X x Y")
 
         cfg = DownfoldConfig.from_input_file(args.input, print_fn=report.legacy_print)
+        if cfg.verbose:
+            report.debug = True
 
         mesh = RUNTIME.mesh
         if args.px is not None or args.py is not None:
@@ -271,7 +262,7 @@ def main(argv=None) -> int:
                 build_parser().error("--px and --py must be given together")
             mesh = RUNTIME.reshape(int(args.px), int(args.py), print_fn=report.legacy_print)
 
-        df_linalg = resolve_downfold_linalg(cfg, downfold_input=args.input)
+        df_linalg = resolve_downfold_linalg(cfg)
 
         # Pre-flight MEMORY PLAN + INPUT PARAMETERS on rank 0 (fast host-only HDF5 header read)
         from common.collectives import rank0_transaction
@@ -297,6 +288,8 @@ def main(argv=None) -> int:
                 nspinor=int(preflight["nspinor"]),
                 mode=cfg.mode,
                 report_residual=bool(cfg.report_residual),
+                mu_small_auto=(str(cfg.mu_small).strip().lower() == "auto"),
+                has_w0_lr=bool(preflight.get("has_w0_lr") or cfg.w0_lr_file),
                 mesh_shape=mesh_shape,
                 budget_bytes=budget_b,
                 limit_bytes=limit_b,

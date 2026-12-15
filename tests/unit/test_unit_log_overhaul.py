@@ -671,6 +671,7 @@ def test_upfront_input_preflight_fail_fast_and_table(tmp_path):
     # 3. Band-deficient dipole.h5, kin_ion.h5, and eqp1.dat refuse with GATE input_bands_insufficient.
     dip = tmp_path / "dipole.h5"
     with h5py.File(dip, "w") as fh:
+        fh.attrs["format_version"] = 2
         fh.attrs["prov_nspinor"] = 2
         fh.create_dataset("band_energies", data=np.zeros((8, 12)))
         ds = fh.create_dataset("dipole_cart", shape=(3, 4, 12, 12), dtype=np.uint8)
@@ -679,6 +680,20 @@ def test_upfront_input_preflight_fail_fast_and_table(tmp_path):
         validate_input_files(
             [InputFileSpec("dipole matrix elements", str(dip), kind="dipole",
                            min_bands=20, expected_nk=8, expected_nspinor=2)],
+            strict=True, collective=False,
+        )
+
+    # 3b. Legacy v1 dipole.h5 (unstamped or format_version=1) refuses fast at preflight.
+    dip_v1 = tmp_path / "dipole_v1.h5"
+    with h5py.File(dip_v1, "w") as fh:
+        fh.attrs["prov_nspinor"] = 2
+        fh.create_dataset("band_energies", data=np.zeros((8, 12)))
+        ds = fh.create_dataset("dipole_cart", shape=(3, 4, 12, 12), dtype=np.uint8)
+        ds.attrs["k_storage"] = "ibz"
+    with pytest.raises(ValueError, match=r"GATE dipole_format_version.*version 1.*want 2"):
+        validate_input_files(
+            [InputFileSpec("dipole matrix elements", str(dip_v1), kind="dipole",
+                           min_bands=12, expected_nk=8, expected_nspinor=2)],
             strict=True, collective=False,
         )
 

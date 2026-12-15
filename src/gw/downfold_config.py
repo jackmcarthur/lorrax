@@ -15,6 +15,7 @@ UNKNOWN KEYS ARE REFUSED, not ignored.
 from __future__ import annotations
 
 import configparser
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -73,6 +74,7 @@ DOWNFOLD_DEFAULTS = {
     # ---- how it runs -------------------------------------------------
     "mode": "overlap",
     "plan": "auto",
+    "linalg": "",
     "report_residual": False,
     "residual_refuse_above": None,
     "memory_per_device_gb": 0.0,
@@ -81,7 +83,7 @@ DOWNFOLD_DEFAULTS = {
 }
 
 #: Keys whose value is lower-cased and stripped before coercion.
-_NORMALIZE_STR = ("mode", "plan", "mu_small")
+_NORMALIZE_STR = ("mode", "plan", "mu_small", "linalg")
 
 _RANGE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
 _MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
@@ -115,12 +117,36 @@ def _parse_range(raw: str, key: str) -> tuple[int, int]:
     return lo, hi
 
 
-def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
-    """Read a parent ``[cohsex]`` GW deck with BGW-aware parsing (K_POINTS / bare flags).
+_PARENT_GW_SECTIONS = frozenset({"[cohsex]", "[gw]"})
 
-    Returns ``{lower_key: stripped_value}`` when ``path`` defines a ``[cohsex]``
-    section, or ``None`` if unreadable, missing ``[cohsex]``, or malformed.
-    """
+
+def _read_text_file(path: str, *, stage: str, errors: str | None = None) -> str:
+    """Read a small text file on rank 0 when ``process_count() > 1``."""
+    def _read() -> str:
+        kw: dict = {"encoding": "utf-8"}
+        if errors is not None:
+            kw["errors"] = errors
+        with open(path, "r", **kw) as fh:
+            return fh.read()
+
+    from common.collectives import process_count
+    if process_count() > 1:
+        from file_io.commit_state import rank0_read_payload
+        return str(rank0_read_payload(path, stage=stage, read=_read))
+    return _read()
+
+
+def _is_file(path: str) -> bool:
+    """Check ``os.path.isfile(path)`` on rank 0 when ``process_count() > 1``."""
+    from common.collectives import process_count
+    if process_count() > 1:
+        from file_io.commit_state import agreed_path_exists
+        return agreed_path_exists(path, is_file=True)
+    return os.path.isfile(path)
+
+
+def _read_parent_cohsex_section_local(path: str) -> dict[str, str] | None:
+    """Local single-process read of a parent ``[cohsex]`` or ``[gw]`` deck."""
     from gw.gw_config import _locate_input_blocks, _read_input_section
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -128,7 +154,10 @@ def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
     except OSError:
         return None
     start, end, kp_idx, kp_end = _locate_input_blocks(lines)
-    if start is None or not lines[start].strip().lower().startswith("[cohsex]"):
+    if start is None:
+        return None
+    hdr = lines[start].split("#", 1)[0].strip().lower()
+    if hdr not in _PARENT_GW_SECTIONS:
         return None
     try:
         section, _ = _read_input_section(end, kp_end, kp_idx, lines, start, path)
@@ -137,8 +166,26 @@ def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
     return {k.lower(): v.strip() for k, v in section.items()}
 
 
+def read_parent_cohsex_section(path: str) -> dict[str, str] | None:
+    """Read a parent ``[cohsex]`` or ``[gw]`` GW deck with BGW-aware parsing (K_POINTS / bare flags).
+
+    Returns ``{lower_key: stripped_value}`` when ``path`` defines a ``[cohsex]``
+    or ``[gw]`` section, or ``None`` if unreadable, missing the header, or malformed.
+    Routes through :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
+    """
+    from common.collectives import process_count
+    if process_count() > 1:
+        from file_io.commit_state import rank0_read_payload
+        return rank0_read_payload(
+            path,
+            stage="downfold.read_parent_section",
+            read=lambda: _read_parent_cohsex_section_local(path),
+        )
+    return _read_parent_cohsex_section_local(path)
+
+
 def _is_cohsex_ini(path: str) -> bool:
-    """Return True if ``path`` parses as a GW deck with a ``[cohsex]`` section."""
+    """Return True if ``path`` parses as a GW deck with a ``[cohsex]`` or ``[gw]`` section."""
     return read_parent_cohsex_section(path) is not None
 
 
@@ -159,47 +206,57 @@ def _parent_run_dir(source_restart: str) -> str:
 
 
 def discover_parent_input_file(source_restart: str) -> str:
-    """Auto-discover the unique ``[cohsex]`` INI file in the parent run directory.
+    """Auto-discover the unique ``[cohsex]`` / ``[gw]`` INI file in the parent run directory.
 
-    Uses a single non-recursive ``os.listdir`` (safe on shared HPC Lustre).
-    Refuses with a structured ``GATE`` if 0 or >1 ``[cohsex]`` decks are found.
+    Uses a single non-recursive ``os.listdir`` (safe on shared HPC Lustre),
+    routed through :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
+    Refuses with a structured ``GATE`` if 0 or >1 ``[cohsex]`` / ``[gw]`` decks are found.
     """
-    parent_dir = _parent_run_dir(source_restart)
-    try:
-        entries = sorted(os.listdir(parent_dir))
-    except OSError as exc:
-        raise _gate(
-            "parent_input_unreadable",
-            got=f"cannot list {parent_dir!r} ({exc})",
-            want="a readable parent GW run directory",
-            why="parent_input_file was omitted and auto-discovery needs to inspect parent_dir",
-            fix="set parent_input_file explicitly to the parent GW deck",
-        ) from exc
+    def _discover() -> str:
+        parent_dir = _parent_run_dir(source_restart)
+        try:
+            entries = sorted(os.listdir(parent_dir))
+        except OSError as exc:
+            raise _gate(
+                "parent_input_unreadable",
+                got=f"cannot list {parent_dir!r} ({exc})",
+                want="a readable parent GW run directory",
+                why="parent_input_file was omitted and auto-discovery needs to inspect parent_dir",
+                fix="set parent_input_file explicitly to the parent GW deck",
+            ) from exc
 
-    in_files = [
-        os.path.join(parent_dir, name)
-        for name in entries
-        if name.endswith(".in") and os.path.isfile(os.path.join(parent_dir, name))
-    ]
-    cohsex_decks = [p for p in in_files if _is_cohsex_ini(p)]
-    if len(cohsex_decks) == 1:
-        return os.path.abspath(cohsex_decks[0])
-    if len(cohsex_decks) == 0:
+        in_files = [
+            os.path.join(parent_dir, name)
+            for name in entries
+            if name.endswith(".in") and os.path.isfile(os.path.join(parent_dir, name))
+        ]
+        cohsex_decks = [p for p in in_files if _read_parent_cohsex_section_local(p) is not None]
+        if len(cohsex_decks) == 1:
+            return os.path.abspath(cohsex_decks[0])
+        if len(cohsex_decks) == 0:
+            raise _gate(
+                "parent_input_missing",
+                got=f"0 [cohsex]/[gw] *.in files in {parent_dir}",
+                want="exactly one [cohsex] or [gw] input deck (e.g. gw.in or cohsex.in)",
+                why="downfold needs the parent GW deck to locate WFN.h5 and authenticate raw-parent symmetries",
+                fix="set parent_input_file = /path/to/parent/gw.in explicitly in [downfold]",
+            )
+        names = [os.path.basename(p) for p in cohsex_decks]
         raise _gate(
-            "parent_input_missing",
-            got=f"0 [cohsex] *.in files in {parent_dir}",
-            want="exactly one [cohsex] input deck (e.g. gw.in or cohsex.in)",
-            why="downfold needs the parent GW deck to locate WFN.h5 and authenticate raw-parent symmetries",
-            fix="set parent_input_file = /path/to/parent/gw.in explicitly in [downfold]",
+            "parent_input_ambiguous",
+            got=f"{len(cohsex_decks)} [cohsex]/[gw] decks in {parent_dir}: {names}",
+            want="a unique [cohsex] or [gw] input deck",
+            why="guessing among multiple GW decks could bind the wrong WFN.h5 or centroid table",
+            fix=f"set parent_input_file explicitly to one of {names}",
         )
-    names = [os.path.basename(p) for p in cohsex_decks]
-    raise _gate(
-        "parent_input_ambiguous",
-        got=f"{len(cohsex_decks)} [cohsex] decks in {parent_dir}: {names}",
-        want="a unique [cohsex] input deck",
-        why="guessing among multiple GW decks could bind the wrong WFN.h5 or centroid table",
-        fix=f"set parent_input_file explicitly to one of {names}",
-    )
+
+    from common.collectives import process_count
+    if process_count() > 1:
+        from file_io.commit_state import rank0_read_payload
+        return str(rank0_read_payload(
+            source_restart, stage="downfold.discover_parent_input", read=_discover,
+        ))
+    return _discover()
 
 
 def _read_parent_bse_band_counts(parent_input_file: str) -> tuple[int | None, int | None]:
@@ -225,9 +282,9 @@ def read_downfold_input(filename: str) -> dict:
     """Parse a ``[downfold]`` input file into a plain dict of typed values.
 
     Type-driven coercion off :data:`DOWNFOLD_DEFAULTS`. Unknown keys REFUSE.
+    Routes file reads through :func:`file_io.commit_state.rank0_read_payload` when ``process_count() > 1``.
     """
-    with open(filename, "r", encoding="utf-8") as fh:
-        text = fh.read()
+    text = _read_text_file(filename, stage="downfold.read_downfold_input")
 
     parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
     try:
@@ -281,16 +338,25 @@ def read_downfold_input(filename: str) -> dict:
         raw = named[key]
         if key in _NORMALIZE_STR:
             raw = raw.strip().lower()
-        if isinstance(default, bool):
-            out[key] = parser.getboolean(section, key)
-        elif isinstance(default, int) and not isinstance(default, bool):
-            out[key] = parser.getint(section, key)
-        elif isinstance(default, float):
-            out[key] = parser.getfloat(section, key)
-        elif default is None:
-            out[key] = raw.strip()
-        else:
-            out[key] = raw.strip()
+        try:
+            if isinstance(default, bool):
+                out[key] = parser.getboolean(section, key)
+            elif isinstance(default, int) and not isinstance(default, bool):
+                out[key] = parser.getint(section, key)
+            elif isinstance(default, float):
+                out[key] = parser.getfloat(section, key)
+            elif default is None:
+                out[key] = raw.strip()
+            else:
+                out[key] = raw.strip()
+        except ValueError as exc:
+            raise _gate(
+                "invalid_value",
+                got=f"{key}={raw!r} ({exc})",
+                want=f"valid {type(default).__name__} value for {key}",
+                why=f"{key} could not be parsed as {type(default).__name__}",
+                fix=f"set {key} to a valid {type(default).__name__} in [downfold]",
+            ) from exc
     out["_named_keys"] = frozenset(named)
     return out
 
@@ -346,6 +412,8 @@ class DownfoldConfig:
     memory_per_device_gb: float = 0.0
     write_bse_deck: bool = True
     downfold_tolerance_mev: float = 1.0
+    linalg: str = ""
+    verbose: bool = False
 
     def resolve_window(self, n_occ: int, n_bands: int) -> BandWindow:
         """Resolve explicit or VBM-centered BSE window into an authenticated :class:`BandWindow`."""
@@ -407,11 +475,11 @@ class DownfoldConfig:
         parent_input = _path("parent_input_file", required=False)
         if not parent_input:
             parent_input = discover_parent_input_file(source)
-        elif not os.path.isfile(parent_input):
+        elif not _is_file(parent_input):
             raise _gate(
                 "parent_input_not_found",
                 got=f"parent_input_file={parent_input!r} does not exist",
-                want="an existing parent GW [cohsex] deck",
+                want="an existing parent GW [cohsex]/[gw] deck",
                 why="downfold reads WFN.h5 and symmetry metadata referenced by parent_input_file",
                 fix="point parent_input_file at the parent GW input file, or omit it for auto-discovery",
             )
@@ -516,6 +584,15 @@ class DownfoldConfig:
                 why="there is one downfold plan",
                 fix="delete the key or set plan = auto",
             )
+        linalg = str(params.get("linalg") or "").strip().lower()
+        if linalg not in ("", "auto", "local", "distributed"):
+            raise _gate(
+                "linalg",
+                got=f"linalg={linalg!r}",
+                want="'auto', 'local', 'distributed', or empty (inherit from parent deck)",
+                why="linalg selects the dense linear-algebra routing policy for downfold eigensolves",
+                fix="set linalg = auto, local, or distributed (or omit to inherit from parent_input_file)",
+            )
 
         # -- mu_small ------------------------------------------------------
         raw_mu = str(params.get("mu_small") or "").strip().lower()
@@ -573,7 +650,7 @@ class DownfoldConfig:
 
         # -- conditioning --------------------------------------------------
         rcond = float(params["downfold_rcond"])
-        if not (0.0 < rcond < 1.0):
+        if not (math.isfinite(rcond) and 0.0 < rcond < 1.0):
             raise _gate(
                 "rcond_range",
                 got=f"downfold_rcond={rcond!r}",
@@ -582,8 +659,20 @@ class DownfoldConfig:
                 fix="set downfold_rcond in (0, 1), e.g. 1e-8",
             )
         raw_tol = str(params.get("downfold_select_tol") or "").strip()
-        select_tol = float(raw_tol) if raw_tol not in ("", "None") else None
-        if select_tol is not None and not (0.0 < select_tol < 1.0):
+        if raw_tol in ("", "None"):
+            select_tol = None
+        else:
+            try:
+                select_tol = float(raw_tol)
+            except ValueError as exc:
+                raise _gate(
+                    "select_tol_range",
+                    got=f"downfold_select_tol={raw_tol!r}",
+                    want="0 < downfold_select_tol < 1",
+                    why="downfold_select_tol is relative to the largest initial Gram diagonal",
+                    fix="set downfold_select_tol in (0, 1) or leave unset for sqrt(eps)",
+                ) from exc
+        if select_tol is not None and not (math.isfinite(select_tol) and 0.0 < select_tol < 1.0):
             raise _gate(
                 "select_tol_range",
                 got=f"downfold_select_tol={select_tol!r}",
@@ -592,7 +681,7 @@ class DownfoldConfig:
                 fix="set downfold_select_tol in (0, 1) or leave unset for sqrt(eps)",
             )
         tol_mev = float(params.get("downfold_tolerance_mev", 1.0))
-        if not (1.0 <= tol_mev <= 10.0):
+        if not (math.isfinite(tol_mev) and 1.0 <= tol_mev <= 10.0):
             raise _gate(
                 "tolerance_range",
                 got=f"downfold_tolerance_mev={tol_mev!r}",
@@ -601,17 +690,50 @@ class DownfoldConfig:
                 fix="set downfold_tolerance_mev between 1.0 and 10.0 (e.g. 1.0 for 1 meV BSE target)",
             )
         raw_refuse = str(params.get("residual_refuse_above") or "").strip()
-        refuse_above = float(raw_refuse) if raw_refuse not in ("", "None") else None
-        mem_gb = float(params.get("memory_per_device_gb") or 0.0)
-        if mem_gb < 0.0:
+        if raw_refuse in ("", "None"):
+            refuse_above = None
+        else:
+            try:
+                refuse_above = float(raw_refuse)
+            except ValueError as exc:
+                raise _gate(
+                    "residual_refuse_above",
+                    got=f"residual_refuse_above={raw_refuse!r}",
+                    want="a finite positive float (> 0) or unset",
+                    why="residual_refuse_above sets the maximum admissible eps_W before refusing",
+                    fix="set residual_refuse_above to a finite float > 0 (e.g. 0.05) or omit it",
+                ) from exc
+            if not math.isfinite(refuse_above) or refuse_above <= 0.0:
+                raise _gate(
+                    "residual_refuse_above",
+                    got=f"residual_refuse_above={refuse_above!r}",
+                    want="a finite positive float (> 0)",
+                    why="a non-finite or non-positive eps_W threshold cannot gate downfold accuracy",
+                    fix="set residual_refuse_above to a finite float > 0 (e.g. 0.05) or omit it",
+                )
+        raw_mem = params.get("memory_per_device_gb")
+        if raw_mem is None or str(raw_mem).strip() in ("", "None"):
+            mem_gb = 0.0
+        else:
+            try:
+                mem_gb = float(raw_mem)
+            except ValueError as exc:
+                raise _gate(
+                    "memory_budget",
+                    got=f"memory_per_device_gb={raw_mem!r}",
+                    want="a finite float >= 0.0 (0 = auto-detect)",
+                    why="device memory budgets must be finite and non-negative",
+                    fix="set memory_per_device_gb >= 0.0",
+                ) from exc
+        if not math.isfinite(mem_gb) or mem_gb < 0.0:
             raise _gate(
                 "memory_budget",
                 got=f"memory_per_device_gb={mem_gb!r}",
-                want=">= 0.0 (0 = auto-detect)",
-                why="negative device memory budgets are unphysical",
-                fix="set memory_per_device_gb >= 0.0",
+                want="a finite float >= 0.0 (0 = auto-detect)",
+                why="non-finite or negative device memory budgets are unphysical",
+                fix="set memory_per_device_gb to a finite float >= 0.0",
             )
-        if w0_lr_file and not os.path.isfile(w0_lr_file):
+        if w0_lr_file and not _is_file(w0_lr_file):
             raise _gate(
                 "w0_lr_file_missing",
                 got=f"w0_lr_file={w0_lr_file!r} does not exist",
@@ -619,7 +741,7 @@ class DownfoldConfig:
                 why="w0_lr_file supplies dressed long-range channels for legacy parents lacking W0_lr",
                 fix="point w0_lr_file at the sidecar file produced by reconstruct_w0_lr_sidecar, or leave unset",
             )
-        if centroids_small and not os.path.isfile(centroids_small):
+        if centroids_small and not _is_file(centroids_small):
             raise _gate(
                 "centroids_file_small_missing",
                 got=f"centroids_file_small={centroids_small!r} does not exist",
@@ -660,6 +782,8 @@ class DownfoldConfig:
             memory_per_device_gb=mem_gb,
             write_bse_deck=bool(params["write_bse_deck"]),
             downfold_tolerance_mev=tol_mev,
+            linalg=linalg,
+            verbose=bool(params["verbose"]),
         )
 
     # -- reporting ---------------------------------------------------------
@@ -689,6 +813,8 @@ class DownfoldConfig:
             f"  report_residual   {self.report_residual}",
             f"  write_bse_deck    {self.write_bse_deck}",
         ]
+        if self.linalg:
+            lines.append(f"  linalg            {self.linalg}")
         if self.centroids_file_small:
             lines.append(f"  small centroids   {self.centroids_file_small}")
         if self.parent_centroids_file:

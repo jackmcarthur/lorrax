@@ -135,7 +135,7 @@ stages.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import lru_cache, partial
 
 import numpy as np
@@ -178,6 +178,7 @@ __all__ = [
     "transform_head_vector",
     "transform_lr_q_slice",
     "transform_head_wings",
+    "verify_wing_fold_identity",
     "observable_norm2",
     "epsilon_w",
     "R19_ANCHOR",
@@ -614,7 +615,95 @@ def _eigen_rank(ev: np.ndarray, rcond: float, *, label: str
         ev, rcond, label=label, quantity="eigenvalues", n_rows=int(ev.size))
 
 
-def pool_gram_spectrum(S_q0, mesh_xy, mu_logical: int) -> np.ndarray:
+def _resolve_eigh_policy(
+    linalg: str | None,
+    batched_route: str,
+    *,
+    eigh_face_ok: bool,
+    room_label: str,
+) -> tuple[str, str, int | None]:
+    """Map ``linalg`` (or legacy ``batched_route``) to ``distrib_la.plan('eigh', ...)`` args."""
+    from common.gpu_utils import shared_device_room
+
+    if linalg is not None and str(linalg).strip() != "":
+        lin = str(linalg).strip().lower()
+        if lin not in ("auto", "local", "distributed"):
+            raise ValueError(
+                f"GATE downfold_linalg: got: linalg={linalg!r}; "
+                "want: 'auto', 'local', or 'distributed'; "
+                "why: unknown linalg policy cannot select an eigensolver route; "
+                "fix: pass linalg='auto', 'local', or 'distributed'."
+            )
+        if lin == "distributed":
+            return ("distributed" if eigh_face_ok else "off"), "auto", None
+        if lin == "local":
+            return "off", ("batch_reshard" if eigh_face_ok else "auto"), None
+        return (
+            ("auto" if eigh_face_ok else "off"),
+            "auto",
+            (shared_device_room(room_label) if eigh_face_ok else None),
+        )
+
+    route_norm = str(batched_route).strip().lower()
+    force_dist = (route_norm == "face")
+    plan_route = "auto" if force_dist else route_norm
+    plan_backend = (
+        "distributed" if (force_dist and eigh_face_ok)
+        else ("auto" if eigh_face_ok else "off")
+    )
+    plan_room = (
+        None if force_dist
+        else (shared_device_room(room_label) if eigh_face_ok else None)
+    )
+    return plan_backend, plan_route, plan_room
+
+
+def _host_close_keep_mask(
+    ev: np.ndarray,
+    keep: np.ndarray,
+    *,
+    rtol: float = spectral_closure.DEFAULT_RTOL,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Host NumPy mirror of :func:`spectral_closure.close_keep_mask` (``drop_block``)."""
+    mag = np.abs(np.asarray(ev, dtype=np.float64))
+    keep_arr = np.asarray(keep, dtype=bool)
+    n = int(mag.shape[-1])
+    order = np.argsort(-mag, axis=-1, kind="stable")
+    mag_s = np.take_along_axis(mag, order, axis=-1)
+    keep_s = np.take_along_axis(keep_arr, order, axis=-1)
+    sc_pre = np.sum(keep_s, axis=-1, dtype=np.int64)
+    if n < 2:
+        return keep_arr.copy(), sc_pre, sc_pre.copy()
+
+    hi = mag_s[..., :-1]
+    lo = mag_s[..., 1:]
+    scale = np.maximum(hi, lo)
+    linked = (scale > 0.0) & ((hi - lo) <= float(rtol) * scale)
+    pos = np.arange(n - 1)
+    chain = linked | (pos >= sc_pre[..., None])
+    racc = np.logical_and.accumulate(chain[..., ::-1], axis=-1)[..., ::-1]
+    ones = np.ones(keep_s.shape[:-1] + (1,), dtype=bool)
+    in_block = np.concatenate([racc, ones], axis=-1)
+    straddled = (
+        in_block
+        & (np.arange(n) < sc_pre[..., None])
+        & (sc_pre < n)[..., None]
+    )
+    keep_s_out = keep_s & ~straddled
+    inv = np.argsort(order, axis=-1, kind="stable")
+    keep_out = np.take_along_axis(keep_s_out, inv, axis=-1)
+    sc_post = np.sum(keep_out, axis=-1, dtype=np.int64)
+    return keep_out, sc_pre, sc_post
+
+
+def pool_gram_spectrum(
+    S_q0,
+    mesh_xy,
+    mu_logical: int,
+    *,
+    linalg: str | None = None,
+    batched_route: str = "auto",
+) -> np.ndarray:
     """Ascending eigenvalues of the logical block of the q = 0 pool Gram.
 
     Parameters
@@ -624,6 +713,11 @@ def pool_gram_spectrum(S_q0, mesh_xy, mu_logical: int) -> np.ndarray:
         ``mu_logical`` rows and columns.
     mu_logical : int
         The parent's logical centroid count μ_L.
+    linalg : str or None, optional
+        Dense LA routing override (``'auto'``, ``'local'``, ``'distributed'``).
+        When ``None``, falls back to ``batched_route``.
+    batched_route : str, optional
+        Legacy route selector (``'auto'`` or ``'face'``), ignored when ``linalg`` is set.
 
     Returns
     -------
@@ -636,18 +730,35 @@ def pool_gram_spectrum(S_q0, mesh_xy, mu_logical: int) -> np.ndarray:
     ``M_pad − μ_L`` eigenvalues of smallest magnitude are those and are
     dropped, so the spectrum is the logical block's.
     """
-    import distrib_la as dla
     from common.collectives import gather_to_host
-    from common.gpu_utils import shared_device_room
+    from distrib_la import plan as linalg_plan
 
     M = int(S_q0.shape[-1])
     n_pad = M - int(mu_logical)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    eigh_face_ok = (px == py and M % px == 0)
+    plan_backend, plan_route, plan_room = _resolve_eigh_policy(
+        linalg, batched_route, eigh_face_ok=eigh_face_ok,
+        room_label="downfold pool Gram eigh",
+    )
     stack = _face_stack_of(mesh_xy)(S_q0)
-    w, _ = dla.plan(
-        "eigh", mesh_xy, n=M,
-        budget_bytes=shared_device_room("downfold pool Gram eigh"),
+    w, v_unused = linalg_plan(
+        "eigh", mesh_xy, backend=plan_backend, n=M,
+        batched_route=plan_route,
+        budget_bytes=plan_room,
     ).batched(stack)
     ev = np.asarray(gather_to_host(w), dtype=np.float64).reshape(-1)[:M]
+    for tmp in (stack, w, v_unused):
+        if tmp is not S_q0 and isinstance(tmp, jax.Array) and not tmp.is_deleted():
+            tmp.delete()
+    if not np.all(np.isfinite(ev)):
+        n_bad = int(np.sum(~np.isfinite(ev)))
+        raise ValueError(
+            f"GATE downfold_nonfinite: got: {n_bad}/{ev.size} non-finite eigenvalues "
+            "from pool_gram_spectrum (distrib_la eigh); want: all finite float64 eigenvalues; "
+            "why: NaN/Inf in the pool Gram spectrum corrupts rank selection and downstream transfers; "
+            "fix: verify parent wavefunctions and Gram inputs are finite."
+        )
     if n_pad:
         live = np.sort(np.argsort(np.abs(ev), kind="stable")[n_pad:])
         ev = ev[live]
@@ -949,7 +1060,7 @@ def _face_to_row_sharded_program(mesh_xy, select_axis):
 def select_cur_centroids(
     S_q0, mu_small, *, rcond: float, select_tol: float | None,
     mesh_xy, mu_large_logical: int, print_fn=print, sym_perm=None,
-    validate_ceiling: bool | None = None,
+    validate_ceiling: bool | None = None, linalg: str | None = None,
 ):
     """Pick μ_S of the parent's centroids against the retained window.
 
@@ -1035,7 +1146,7 @@ def select_cur_centroids(
     requested_auto = isinstance(mu_small, str) and str(mu_small).strip().lower() == "auto"
     do_ceiling = True if (requested_auto or validate_ceiling is None) else bool(validate_ceiling)
     if do_ceiling:
-        _pool_ev = pool_gram_spectrum(S_q0, mesh_xy, mu_L)
+        _pool_ev = pool_gram_spectrum(S_q0, mesh_xy, mu_L, linalg=linalg)
         pool_rep = _eigen_rank(_pool_ev, rcond, label="downfold pool Gram (q=0)")
         ceiling = int(pool_rep.rank_criterion)
         ceiling, _sc_pool = spectral_closure.resolve_spectral_cut(
@@ -1163,6 +1274,11 @@ def select_cur_centroids(
             _oid, NamedSharding(mesh_xy, P(select_axis)))
     piv, _L, rank, _d_final, _d_taken, _trR, psd_info = select_step(
         G_rows, orbit_id_jax, active_init)
+    if G_rows is not S_q0 and isinstance(G_rows, jax.Array) and not G_rows.is_deleted():
+        G_rows.delete()
+    for _tmp in (active_init, orbit_id_jax, _L, _d_final, _d_taken, _trR):
+        if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+            _tmp.delete()
     piv_h, rank_h, psd_h = jax.device_get((piv, rank, psd_info))
     piv_np = np.asarray(piv_h)
     rank = int(np.asarray(rank_h))
@@ -1590,20 +1706,20 @@ def _replicated_transfer_kernel(mesh_xy):
 
 def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
                    axes=("x", "y"), print_fn=print, announce: bool = True,
-                   batched_route: str = "auto"):
+                   batched_route: str = "auto", linalg: str | None = None):
     """``T = S_SS⁺ S_cross`` on one q tile — the rank-truncated transfer.
 
-    Unified onto ``distrib_la.plan("eigh", batched_route="auto")`` and 2-D
-    ``panel_matmul`` wrapped in ``cuda_lhs_jit`` so ``T`` remains strictly
-    2-D sharded at ``P(None,'x','y')`` (O(1/P) per rank, zero O(sqrt(P)) 1-D
-    resharding).  Passing ``batched_route='face'`` forces whole-mesh
-    distributed eigensolves (honoring ``linalg = distributed``).  Returns
+    Unified onto ``distrib_la.plan("eigh", ...)`` and 2-D ``panel_matmul``
+    wrapped in ``cuda_lhs_jit`` so ``T`` remains strictly 2-D sharded at
+    ``P(None,'x','y')`` (O(1/P) per rank, zero O(sqrt(P)) 1-D resharding).
+    Passing ``linalg='distributed'`` (or legacy ``batched_route='face'``)
+    forces whole-mesh distributed eigensolves; ``linalg='local'`` routes
+    through ``backend='off'`` + ``batched_route='batch_reshard'``.  Returns
     ``(T_xy, T_xy, per_q_reports, ev)`` to preserve the legacy 4-tuple caller
     contract with zero duplicate buffer.
     """
     import os
-    from common.collectives import gather_to_host
-    from common.gpu_utils import shared_device_room
+    from common.collectives import device_put_process_local, gather_to_host
     from distrib_la import ensure_sharding, plan as linalg_plan
 
     ax_x, ax_y = axes
@@ -1618,47 +1734,63 @@ def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
     face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
     rep3 = NamedSharding(mesh_xy, P(None, None, None))
     gram = ensure_sharding(S_SS, face if eigh_face_ok else rep3)
-    route_norm = str(batched_route).strip().lower()
-    force_dist = (route_norm == "face")
-    plan_route = "auto" if force_dist else route_norm
-    plan_backend = ("distributed" if (force_dist and eigh_face_ok)
-                    else ("auto" if eigh_face_ok else "off"))
-    room = (None if force_dist
-            else (shared_device_room("downfold S_SS eigh") if eigh_face_ok else None))
+    plan_backend, plan_route, plan_room = _resolve_eigh_policy(
+        linalg, batched_route, eigh_face_ok=eigh_face_ok,
+        room_label="downfold S_SS eigh",
+    )
     w, V = linalg_plan(
         "eigh", mesh_xy, backend=plan_backend, n=n_mu_s,
         batched_route=plan_route,
-        budget_bytes=room,
+        budget_bytes=plan_room,
     ).batched(gram)
     ev = np.asarray(gather_to_host(w), dtype=np.float64)
+    if isinstance(w, jax.Array) and not w.is_deleted():
+        w.delete()
+    if not np.all(np.isfinite(ev)):
+        if V is not S_SS and isinstance(V, jax.Array) and not V.is_deleted():
+            V.delete()
+        n_bad = int(np.sum(~np.isfinite(ev)))
+        raise ValueError(
+            f"GATE downfold_nonfinite: got: {n_bad}/{ev.size} non-finite eigenvalues "
+            "from build_transfer S_SS eigh (distrib_la); want: all finite float64 eigenvalues; "
+            "why: NaN/Inf eigenvalues would silently poison the rank-truncated transfer T_q; "
+            "fix: verify S_SS inputs and solver stability (try linalg = local or check WFN)."
+        )
     reports = [rank_criterion.rank_report(
         ev[q], rcond, label=f"downfold S_SS q={q}", quantity="eigenvalues",
         n_rows=n_mu_s) for q in range(int(ev.shape[0]))]
     if announce:
         announce_ranks(reports, rcond, n_mu_s, print_fn, ev=ev)
 
-    lam_max = jnp.max(w, axis=-1, keepdims=True)
-    keep = w > (float(rcond) * lam_max)
-    keep, sc_pre_j, sc_post_j = spectral_closure.close_keep_mask(
-        w, keep, rtol=spectral_closure.DEFAULT_RTOL)
-    _stats = jax.device_get((
-        jnp.sum(keep, axis=-1),
-        lam_max[..., 0],
-        jnp.min(jnp.where(keep, w, jnp.inf), axis=-1),
-        sc_pre_j,
-        sc_post_j,
-    ))
-    ranks = np.asarray(_stats[0])
-    lmax_h, lminkeep_h = np.asarray(_stats[1]), np.asarray(_stats[2])
-    sc_pre, sc_post = np.asarray(_stats[3]), np.asarray(_stats[4])
+    # Host-side spectral closure & conditioning from already-gathered ev (a few KB),
+    # eliminating 7+ eager GPU ops and a second D2H sync per q.
+    lmax_h = np.max(ev, axis=-1)
+    keep0 = ev > (float(rcond) * lmax_h[..., None])
+    keep_h, sc_pre, sc_post = _host_close_keep_mask(
+        ev, keep0, rtol=spectral_closure.DEFAULT_RTOL,
+    )
+    ranks = sc_post
+    if int(ranks.min()) == 0:
+        if V is not S_SS and isinstance(V, jax.Array) and not V.is_deleted():
+            V.delete()
+        raise ValueError(
+            f"zeta_projection: rcond={rcond:g} retained ZERO directions at "
+            f"some q — either the threshold is above λ_max (lower rcond), or "
+            f"the spectral-closure guard dropped a degenerate block that "
+            f"reached λ_max, which leaves nothing above the cut.")
+    lminkeep_h = np.min(np.where(keep_h, ev, np.inf), axis=-1)
     with np.errstate(divide="ignore", invalid="ignore"):
         kappa = lmax_h / lminkeep_h
     _slack = float(np.max(
         (1.0 + spectral_closure.DEFAULT_RTOL) ** np.maximum(sc_post - sc_pre, 0)))
-    if np.nanmax(kappa) > (1.0 / float(rcond)) * _slack * (1.0 + 1e-9):
+    cap = (1.0 / float(rcond)) * _slack * (1.0 + 1e-9)
+    worst_k = float(np.max(kappa)) if kappa.size else float("nan")
+    if not np.isfinite(worst_k) or worst_k > cap:
+        if V is not S_SS and isinstance(V, jax.Array) and not V.is_deleted():
+            V.delete()
         raise ValueError(
             f"zeta_projection: achieved amplification "
-            f"{np.nanmax(kappa):.3e} exceeds the cap "
+            f"{worst_k:.3e} exceeds the cap "
             f"{1.0/float(rcond):.3e} the rcond={rcond:g} truncation was "
             f"supposed to enforce (closure slack {_slack:.6f}) — the retained "
             f"set is not the one the criterion selected.")
@@ -1666,7 +1798,7 @@ def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
     if bool(np.any(_bound_q)):
         _w_dropped = np.max(np.where(_bound_q, n_mu_s - ranks, 0))
         rank_criterion.certify_numbers(
-            kappa_eff=float(np.nanmax(np.where(_bound_q, kappa, -np.inf))),
+            kappa_eff=float(np.max(np.where(_bound_q, kappa, -np.inf))),
             n_dropped=int(_w_dropped), n_total=n_mu_s,
             discarded_weight=0.0,
             kappa_certified=rank_criterion.KAPPA_CERTIFIED_GRAM,
@@ -1680,19 +1812,17 @@ def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
             fix=("lower μ_S (the small basis is smaller than it looks), or "
                  "raise rcond back onto the certified plateau."),
             log=lambda *a, **k: None)
-    if int(ranks.min()) == 0:
-        raise ValueError(
-            f"zeta_projection: rcond={rcond:g} retained ZERO directions at "
-            f"some q — either the threshold is above λ_max (lower rcond), or "
-            f"the spectral-closure guard dropped a degenerate block that "
-            f"reached λ_max, which leaves nothing above the cut.")
-    w_inv = jnp.where(keep, 1.0 / jnp.where(keep, w, 1.0), 0.0)
+    w_inv_h = np.where(keep_h, 1.0 / np.where(keep_h, ev, 1.0), 0.0).astype(np.float64)
+    w_inv = device_put_process_local(w_inv_h, NamedSharding(mesh_xy, P(None, None)))
     if face_ok:
         T_xy = _distributed_transfer_kernel(mesh_xy, axes)(
             ensure_sharding(V, face), w_inv, ensure_sharding(S_cross, face))
     else:
         T_xy = _replicated_transfer_kernel(mesh_xy)(
             ensure_sharding(V, rep3), w_inv, ensure_sharding(S_cross, rep3))
+    w_inv.delete()
+    if V is not S_SS and isinstance(V, jax.Array) and not V.is_deleted():
+        V.delete()
     return T_xy, T_xy, reports, ev
 
 
@@ -1830,38 +1960,85 @@ def congruence(mesh_xy, *, axes=("x", "y")):
     return _operands, _project
 
 
-def transform_head_vector(g0_L, T_x, q_index: int, mesh_xy, *,
-                          axes=("x", "y")):
-    """``g0_S = conj(T[q]) · g0_L`` keeping ``T[q]`` 2-D sharded ``P(x, y)`` (zero all-gather)."""
+@lru_cache(maxsize=16)
+def _transform_head_vector_program(mesh_xy, axes=("x", "y")):
+    """Cached JIT for 2-D sharded ``g0_S = conj(T[q]) @ g0_L`` (zero all-gather)."""
     from jax import shard_map
     from common.collectives import to_transpose_partner
 
     ax_x, ax_y = axes
+    px = int(mesh_xy.shape[ax_x])
+    t_sh = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
+    g_sh = NamedSharding(mesh_xy, P(ax_y))
+    q_sh = NamedSharding(mesh_xy, P())
+
+    def _local(t_stack, g_loc, q_idx):
+        from lxkit import ordered_psum
+        t_loc = jax.lax.dynamic_slice_in_dim(t_stack, q_idx, 1, axis=0)[0]
+        part = jnp.einsum("mn,n->m", jnp.conj(t_loc), g_loc)
+        out_x = ordered_psum(part, ax_y)
+        return to_transpose_partner(out_x, px)
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, ax_x, ax_y), P(ax_y), P()),
+        out_specs=P(ax_y),
+        check_vma=False,
+    )
+
+    @partial(jax.jit, out_shardings=g_sh)
+    def _apply(T_x, g0_L, q_idx):
+        T_c = jax.lax.with_sharding_constraint(T_x, t_sh)
+        g_c = jax.lax.with_sharding_constraint(g0_L, g_sh)
+        q_c = jax.lax.with_sharding_constraint(q_idx, q_sh)
+        return sm(T_c, g_c, q_c)
+
+    return _apply
+
+
+@lru_cache(maxsize=16)
+def _transform_head_vector_replicated_program(mesh_xy, axes=("x", "y"), shard_out: bool = False):
+    """Cached JIT fallback for ``g0_S = conj(T[q]) @ g0_L`` on non-divisible/non-square meshes."""
+    _, ax_y = axes
+    rep3 = NamedSharding(mesh_xy, P(None, None, None))
+    rep1 = NamedSharding(mesh_xy, P(None))
+    out_sh = NamedSharding(mesh_xy, P(ax_y) if shard_out else P(None))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _apply(T_x, g0_L, q_idx):
+        T_c = jax.lax.with_sharding_constraint(T_x, rep3)
+        g_c = jax.lax.with_sharding_constraint(g0_L, rep1)
+        T_q = jax.lax.dynamic_slice_in_dim(T_c, q_idx, 1, axis=0)[0]
+        return jnp.einsum("mn,n->m", jnp.conj(T_q), g_c, optimize=True)
+
+    return _apply
+
+
+def transform_head_vector(g0_L, T_x, q_index: int, mesh_xy, *,
+                          axes=("x", "y")):
+    """``g0_S = conj(T[q]) · g0_L`` keeping ``T[q]`` 2-D sharded ``P(x, y)`` (zero all-gather)."""
+    from common.collectives import device_put_process_local
+
+    ax_x, ax_y = axes
     px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
-    T_q = jnp.take(T_x, q_index, axis=0)
+    if isinstance(q_index, jax.core.Tracer):
+        q_arg = jnp.asarray(q_index, dtype=jnp.int32)
+    else:
+        nq = int(T_x.shape[0])
+        qi = int(q_index)
+        if qi < 0:
+            qi += nq
+        if not (0 <= qi < nq):
+            raise IndexError(f"transform_head_vector: q_index={q_index} out of [0, {nq})")
+        q_arg = device_put_process_local(np.int32(qi), NamedSharding(mesh_xy, P()))
     if (ax_x == "x" and ax_y == "y" and px == py
-            and int(T_q.shape[0]) % px == 0 and int(T_q.shape[1]) % py == 0):
-        T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P("x", "y")))
-        g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P("y")))
-
-        def _local(t_loc, g_loc):
-            from lxkit import ordered_psum
-            part = jnp.einsum("mn,n->m", jnp.conj(t_loc), g_loc)
-            out_x = ordered_psum(part, "y")
-            return to_transpose_partner(out_x, px)
-
-        return shard_map(
-            _local, mesh=mesh_xy,
-            in_specs=(P("x", "y"), P("y")),
-            out_specs=P("y"),
-            check_vma=False,
-        )(T_q, g0)
-
-    T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P(None, None)))
-    g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P(None)))
-    out = jnp.einsum("mn,n->m", jnp.conj(T_q), g0, optimize=True)
-    return jax.lax.with_sharding_constraint(
-        out, NamedSharding(mesh_xy, P("y") if int(T_q.shape[0]) % py == 0 else P(None)))
+            and int(T_x.shape[1]) % px == 0 and int(T_x.shape[2]) % py == 0):
+        return _transform_head_vector_program(mesh_xy, tuple(axes))(T_x, g0_L, q_arg)
+    shard_out = (int(T_x.shape[1]) % py == 0)
+    return _transform_head_vector_replicated_program(
+        mesh_xy, tuple(axes), shard_out=shard_out
+    )(T_x, g0_L, q_arg)
 
 
 @lru_cache(maxsize=16)
@@ -1965,6 +2142,100 @@ def _wing_apply_pinv_program(mesh_xy):
     return jax.jit(sm, out_shardings=(NamedSharding(mesh_xy, P(None, "x")), NamedSharding(mesh_xy, P("x", None))))
 
 
+@lru_cache(maxsize=16)
+def _wing_fold_3x3_program(mesh_xy):
+    """Cached 2-D sharded ``F = L @ W(0) @ R`` returning replicated ``(3, 3)`` (zero matrix gather)."""
+    from jax import shard_map
+
+    def _local(l_x, w_xy, r_y):
+        from lxkit import ordered_psum
+        w0 = w_xy[0]
+        part = jnp.einsum("ai,ij,jb->ab", l_x, w0, r_y)
+        return ordered_psum(part, ("x", "y"))
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(P(None, "x"), P(None, "x", "y"), P("y", None)),
+        out_specs=P(),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P()))
+
+
+def _eval_wing_fold_3x3(L, W_0, R, *, mesh_xy=None) -> np.ndarray:
+    """Evaluate ``L @ W_0 @ R`` for host arrays or 2-D sharded ``(1, mu_pad, mu_pad)`` faces."""
+    from common.collectives import device_put_process_local, gather_to_host
+
+    L_h = np.asarray(gather_to_host(L) if isinstance(L, jax.Array) else L, dtype=np.complex128)
+    R_h = np.asarray(gather_to_host(R) if isinstance(R, jax.Array) else R, dtype=np.complex128)
+    mu_log = int(L_h.shape[-1])
+    if (mesh_xy is not None and isinstance(W_0, jax.Array) and W_0.ndim == 3
+            and int(W_0.shape[0]) == 1):
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        mu_pad = int(W_0.shape[-1])
+        if px == py and mu_pad % px == 0 and int(W_0.shape[1]) == mu_pad and mu_log <= mu_pad:
+            from distrib_la import ensure_sharding
+            L_pad = np.zeros((int(L_h.shape[0]), mu_pad), dtype=np.complex128)
+            R_pad = np.zeros((mu_pad, int(R_h.shape[-1])), dtype=np.complex128)
+            L_pad[:, :mu_log] = L_h
+            R_pad[:mu_log, :] = R_h[:mu_log, :]
+            L_dev = device_put_process_local(L_pad, NamedSharding(mesh_xy, P(None, "x")))
+            R_dev = device_put_process_local(R_pad, NamedSharding(mesh_xy, P("y", None)))
+            W_face = ensure_sharding(W_0, NamedSharding(mesh_xy, P(None, "x", "y")))
+            F_dev = _wing_fold_3x3_program(mesh_xy)(L_dev, W_face, R_dev)
+            F_h = np.asarray(gather_to_host(F_dev), dtype=np.complex128)
+            L_dev.delete()
+            R_dev.delete()
+            F_dev.delete()
+            return F_h
+    W_h = np.asarray(gather_to_host(W_0) if isinstance(W_0, jax.Array) else W_0, dtype=np.complex128)
+    if W_h.ndim == 3 and int(W_h.shape[0]) == 1:
+        W_h = W_h[0]
+    W_blk = W_h[:mu_log, :mu_log]
+    return L_h @ W_blk @ R_h[:mu_log, :]
+
+
+def verify_wing_fold_identity(
+    L_S,
+    R_S,
+    W_S_0,
+    L_L,
+    R_L,
+    W_L_0,
+    *,
+    tol: float = 1e-10,
+    mesh_xy=None,
+) -> float:
+    """Verify the Schur head-fold identity ``L_S W_S(0) R_S == L_L W_L(0) R_L``.
+
+    Refuses with ``GATE downfold_wing_fold_mismatch`` on any NaN/Inf entry or
+    relative Frobenius discrepancy exceeding ``tol``.  Returns the measured
+    relative Frobenius discrepancy.
+    """
+    F_S = _eval_wing_fold_3x3(L_S, W_S_0, R_S, mesh_xy=mesh_xy)
+    F_L = _eval_wing_fold_3x3(L_L, W_L_0, R_L, mesh_xy=mesh_xy)
+    if not (np.all(np.isfinite(F_S)) and np.all(np.isfinite(F_L))):
+        raise ValueError(
+            "GATE downfold_wing_fold_mismatch: got: non-finite entry in Schur head fold "
+            "(L_S W_S(0) R_S or L_L W_L(0) R_L); want: finite folded 3x3 head tensors; "
+            "why: NaN/Inf in transported head wings or W0(0) corrupts q->0 head screening; "
+            "fix: check parent head_wing_L/R, W0(0), and transfer conditioning."
+        )
+    diff = float(np.linalg.norm(F_S - F_L))
+    denom = float(np.linalg.norm(F_L))
+    rel = (diff / denom) if denom > 0.0 else diff
+    if not np.isfinite(rel) or rel > float(tol):
+        raise ValueError(
+            f"GATE downfold_wing_fold_mismatch: got: ||L_S W_S(0) R_S - L_L W_L(0) R_L||_F "
+            f"/ ||L_L W_L(0) R_L||_F = {rel:.3e} (abs={diff:.3e}, ref={denom:.3e}); "
+            f"want: <= {float(tol):.3e}; "
+            "why: covariant head-wing transport failed to preserve the q=0 Schur head fold; "
+            "fix: check downfold_rcond / mu_small conditioning or parent head_wing_L/R."
+        )
+    return rel
+
+
 def transform_head_wings(
     head_wing_L,
     head_wing_R,
@@ -1975,6 +2246,10 @@ def transform_head_wings(
     mu_S_logical: int,
     rcond: float = 1e-12,
     batched_route: str = "auto",
+    linalg: str | None = None,
+    W_S_0=None,
+    W_L_0=None,
+    fold_tol: float = 1e-10,
 ):
     """Covariant ``q = 0`` head-wing transport ``L_S = L_L @ T_0^+``, ``R_S = (T_0^+)^H @ R_L``.
 
@@ -1984,16 +2259,22 @@ def transform_head_wings(
     Hermiticity (``R_S == L_S^H``) AND the Schur head fold
     ``L_S W_S(Γ) R_S == L_L W_L(Γ) R_L`` identically (``fold_gate < 1e-12``).
     """
-    from common.collectives import device_put_process_local, gather_to_host
-    from common.gpu_utils import shared_device_room
+    from common.collectives import (
+        broadcast_from_process,
+        device_put_process_local,
+        gather_to_host,
+        process_rank,
+    )
     from distrib_la import ensure_sharding, plan as linalg_plan
 
     mu_s_pad = int(T_0.shape[1])
     mu_l_pad = int(T_0.shape[2])
+    mu_l_log = int(mu_L_logical)
+    mu_s_log = int(mu_S_logical)
     L_arr = np.zeros((3, mu_l_pad), dtype=np.complex128)
     R_arr = np.zeros((mu_l_pad, 3), dtype=np.complex128)
-    L_arr[:, :int(mu_L_logical)] = np.asarray(head_wing_L, dtype=np.complex128)[:, :int(mu_L_logical)]
-    R_arr[:int(mu_L_logical), :] = np.asarray(head_wing_R, dtype=np.complex128)[:int(mu_L_logical), :]
+    L_arr[:, :mu_l_log] = np.asarray(head_wing_L, dtype=np.complex128)[:, :mu_l_log]
+    R_arr[:mu_l_log, :] = np.asarray(head_wing_R, dtype=np.complex128)[:mu_l_log, :]
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
@@ -2002,34 +2283,74 @@ def transform_head_wings(
         R_dev = device_put_process_local(R_arr, NamedSharding(mesh_xy, P("y", None)))
         M_SS, y_L, y_R = _wing_gram_and_rhs_program(mesh_xy)(
             ensure_sharding(T_0, face), L_dev, R_dev)
-        route_norm = str(batched_route).strip().lower()
-        force_dist = (route_norm == "face")
-        plan_route = "auto" if force_dist else route_norm
-        plan_backend = "distributed" if force_dist else "auto"
-        plan_room = (None if force_dist
-                     else shared_device_room("downfold head_wings eigh"))
+        L_dev.delete()
+        R_dev.delete()
+        plan_backend, plan_route, plan_room = _resolve_eigh_policy(
+            linalg, batched_route, eigh_face_ok=True,
+            room_label="downfold head_wings eigh",
+        )
         w, V = linalg_plan(
             "eigh", mesh_xy, backend=plan_backend, n=mu_s_pad,
             batched_route=plan_route,
             budget_bytes=plan_room,
         ).batched(M_SS)
-        lam_max = jnp.max(w, axis=-1, keepdims=True)
-        keep = w > (float(rcond) * lam_max)
-        w_inv = jnp.where(keep, 1.0 / jnp.where(keep, w, 1.0), 0.0)
+        M_SS.delete()
+        ev_w = np.asarray(gather_to_host(w), dtype=np.float64)
+        if isinstance(w, jax.Array) and not w.is_deleted():
+            w.delete()
+        if not np.all(np.isfinite(ev_w)):
+            for _tmp in (V, y_L, y_R):
+                if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                    _tmp.delete()
+            raise ValueError(
+                "GATE downfold_nonfinite: got: non-finite eigenvalues in transform_head_wings "
+                "M_SS = T_0 T_0^H eigh; want: all finite float64 eigenvalues; "
+                "why: NaN/Inf eigenvalues would corrupt covariant head-wing transport; "
+                "fix: check S_SS/T_0 conditioning and parent inputs."
+            )
+        lam_max_h = np.max(ev_w, axis=-1, keepdims=True)
+        keep_h = ev_w > (float(rcond) * lam_max_h)
+        w_inv_h = np.where(keep_h, 1.0 / np.where(keep_h, ev_w, 1.0), 0.0).astype(np.float64)
+        w_inv = device_put_process_local(w_inv_h, NamedSharding(mesh_xy, P()))
         L_S_dev, R_S_dev = _wing_apply_pinv_program(mesh_xy)(
             ensure_sharding(V, face), w_inv, y_L, y_R)
-        L_S = np.asarray(gather_to_host(L_S_dev), dtype=np.complex128)[:, :int(mu_S_logical)]
-        if np.allclose(R_arr[:int(mu_L_logical)], L_arr[:, :int(mu_L_logical)].conj().T, rtol=1e-13, atol=1e-15):
+        for _tmp in (V, w_inv, y_L, y_R):
+            if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                _tmp.delete()
+        L_S = np.asarray(gather_to_host(L_S_dev), dtype=np.complex128)[:, :mu_s_log]
+        L_S_dev.delete()
+        if np.allclose(R_arr[:mu_l_log], L_arr[:, :mu_l_log].conj().T, rtol=1e-13, atol=1e-15):
+            R_S_dev.delete()
             R_S = L_S.conj().T.copy()
         else:
-            R_S = np.asarray(gather_to_host(R_S_dev), dtype=np.complex128)[:int(mu_S_logical), :]
-        return L_S, R_S
+            R_S = np.asarray(gather_to_host(R_S_dev), dtype=np.complex128)[:mu_s_log, :]
+            R_S_dev.delete()
+    else:
+        T_h = np.asarray(gather_to_host(T_0), dtype=np.complex128)[0, :mu_s_log, :mu_l_log]
+        if not np.all(np.isfinite(T_h)):
+            raise ValueError(
+                "GATE downfold_nonfinite: got: non-finite entry in T_0 during transform_head_wings; "
+                "want: finite transfer matrix T_0; "
+                "why: NaN/Inf corrupts covariant head-wing transport; "
+                "fix: check S_SS conditioning and parent inputs."
+            )
+        if process_rank() == 0:
+            # Match distributed eigh(T T^H) threshold w > rcond * lam_max <=> sigma > sqrt(rcond) * sigma_max.
+            T_pinv = np.linalg.pinv(T_h, rcond=float(np.sqrt(float(rcond))))
+            L_S = np.ascontiguousarray(L_arr[:, :mu_l_log] @ T_pinv, dtype=np.complex128)
+            R_S = np.ascontiguousarray(T_pinv.conj().T @ R_arr[:mu_l_log, :], dtype=np.complex128)
+        else:
+            L_S = np.zeros((3, mu_s_log), dtype=np.complex128)
+            R_S = np.zeros((mu_s_log, 3), dtype=np.complex128)
+        L_S = np.asarray(broadcast_from_process(L_S, src_rank=0, mesh=mesh_xy), dtype=np.complex128)
+        R_S = np.asarray(broadcast_from_process(R_S, src_rank=0, mesh=mesh_xy), dtype=np.complex128)
 
-    T_h = np.asarray(gather_to_host(T_0), dtype=np.complex128)[0, :int(mu_S_logical), :int(mu_L_logical)]
-    # Match distributed eigh(T T^H) threshold w > rcond * lam_max <=> sigma > sqrt(rcond) * sigma_max.
-    T_pinv = np.linalg.pinv(T_h, rcond=float(np.sqrt(float(rcond))))
-    L_S = L_arr[:, :int(mu_L_logical)] @ T_pinv
-    R_S = T_pinv.conj().T @ R_arr[:int(mu_L_logical), :]
+    if W_S_0 is not None and W_L_0 is not None:
+        verify_wing_fold_identity(
+            L_S, R_S, W_S_0,
+            L_arr[:, :mu_l_log], R_arr[:mu_l_log, :], W_L_0,
+            tol=fold_tol, mesh_xy=mesh_xy,
+        )
     return L_S, R_S
 
 
@@ -2167,7 +2488,7 @@ def _zeros_of(mesh_xy, shape):
 
 def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
                     g0_L=None, residual_names=("W0_qmunu", "V_qmunu"),
-                    print_fn=print):
+                    print_fn=print, linalg: str | None = None):
     """D3–D5 over q in fixed tiles: the transfer, the congruence, ε_W.
 
     Every stage after the Gram is q-DIAGONAL — ``T[q]`` is built from
@@ -2223,7 +2544,7 @@ def stream_transfer(S_LL, S_SS, S_cross, tensors, mesh_xy, *, rcond: float,
         S_SS_t = take(S_SS, q0j)
         T_x, T_y, rep_t, ev_t = build_transfer(
             S_SS_t, take(S_cross, q0j), mesh_xy, rcond=rcond,
-            print_fn=print_fn, announce=False)
+            print_fn=print_fn, announce=False, linalg=linalg)
         ops = operands(T_x, T_y)
         S_LL_t = take(S_LL, q0j) if names else None
         for name, A in tensors.items():

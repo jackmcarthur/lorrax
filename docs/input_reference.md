@@ -322,6 +322,7 @@ choose each value.
 | `downfold_tolerance_mev` | `1.0` | Target exchange/BSE tolerance in meV (`1.0`–`10.0`) passed to the interior ISDF count rule when `mode = overlap` generates fresh centroids with `mu_small = auto`. |
 | `mode` | `overlap` | `overlap` projects onto fresh BSE-window centroids (`centroids_file_small` or auto-generated orbit-closed centroids) without forming `S_LL`. `cur` selects an orbit-closed subset of the parent's centroids. |
 | `plan` | `auto` | `auto`/`distributed`: the one 1-`q` 2D-sharded plan; one device is its P = 1 case. `local` refuses. |
+| `linalg` | `""` | Dense eigensolve backend (`auto`, `local`, or `distributed`; empty inherits from parent deck or defaults to `auto`). `auto` lets `distrib_la` choose `local-batch` vs distributed-face against device room; `local` forces local-batch; `distributed` forces whole-mesh distributed-face. |
 | `report_residual` | `false` | When `true`, computes and prints the per-`q` Pythagorean error bar ε_W via 2D `panel_matmul` (requires 1-`q` `S_LL`). |
 | `residual_refuse_above` | unset | Refuses to write the bundle when the worst-`q` ε_W exceeds this value. |
 | `memory_per_device_gb` | `0.0` | Optional device memory budget cap in GB (`0.0` = auto-detect). |

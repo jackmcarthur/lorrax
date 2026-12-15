@@ -3172,10 +3172,17 @@ def build_downfold_memory_plan(
     nb_projected: int | None = None,
     mode: str = "overlap",
     report_residual: bool = False,
+    mu_small_auto: bool = False,
+    has_w0_lr: bool = False,
+    n_lr_channels: int = 32,
+    ngkmax: int = 0,
     mesh_shape: tuple[int, int] = (1, 1),
     budget_bytes: float = 0.0,
     limit_bytes: float = 0.0,
     total_bytes: float = 0.0,
+    host_budget_bytes: float = 0.0,
+    host_node_total_bytes: float = 0.0,
+    ranks_per_node: int = 0,
     backend: str = "CPU",
     linalg: str = "auto",
 ) -> MemoryPlan:
@@ -3197,8 +3204,33 @@ def build_downfold_memory_plan(
         int((nb_par if is_cur else nb_win) if nb_projected is None else nb_projected),
     )
     need_res = bool(report_residual)
+    pool_eigh_needed = bool(is_cur and mu_small_auto)
+    w0_lr_on = bool(has_w0_lr)
+    n_lr = max(1, int(n_lr_channels)) if w0_lr_on else 0
+    ng = max(0, int(ngkmax))
+    backend_u = str(backend).strip().upper()
+    is_cpu = (backend_u == "CPU")
+    is_cuda = (backend_u == "CUDA")
+    lin_norm = str(linalg or "auto").strip().lower()
+    single_dist_thresh = _single_dist_bytes()
     strip_bytes = float(64 << 20)
     tile = _tile_bytes_default()
+
+    def _eigh_price(n_mat: int, p: int) -> tuple[float, str, str, str]:
+        m_face = c128 * n_mat * n_mat / p
+        local_ws = 5.5 * c128 * n_mat * n_mat
+        dist_ws = (4.0 if is_cuda else 6.0) * m_face
+        if lin_norm == "distributed":
+            return dist_ws, "O(1)", "distributed-face", "linalg=distributed"
+        if lin_norm == "local":
+            return local_ws, ("O(1)" if p == 1 else "O(P)"), "local-eigh", "linalg=local"
+        use_dist = (p > 1) and (
+            local_ws > single_dist_thresh
+            or (budget_bytes > 0.0 and local_ws > 0.5 * budget_bytes)
+        )
+        if use_dist:
+            return dist_ws, "O(1)", "distributed-face", f"5.5*n^2 ({fmt_gb(local_ws)}) > room"
+        return local_ws, ("O(1)" if p == 1 else "O(P)"), "local-eigh", f"fits room ({fmt_gb(local_ws)})"
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         sp = float(p) ** 0.5
@@ -3208,55 +3240,113 @@ def build_downfold_memory_plan(
 
         psi_l_one = c128 * nk_p * nb_win * ns * mu_l / p
         psi_s_one = c128 * nk_p * nb_win * ns * mu_s / p
-        # Live fit-window wavefunctions: nmu (+ mun when S_LL needed) on L, nmu+mun on S.
-        psi_live = (2.0 if (is_cur or need_res) else 1.0) * psi_l_one + 2.0 * psi_s_one
+        # Synced to 1x psi_live (single_face=True, psi_mun=None): one nmu face each for L and S.
+        psi_live = psi_l_one + psi_s_one
 
         # 1. Fit-window psi & small basis selection/sampling (Stage-3 band-chunk buffer).
         b_chunk = min(256, nb_proj)
         if is_cur:
             # 1-q S_LL(q=0) for orbit-closed CUR selection alongside fit-window psi,
+            # plus pool_gram_spectrum eigh(mu_L) when mu_small == "auto",
             # or band-chunked parent->child psi_parent_y stream (psi_c_L + psi_c_S).
             cur_psi_chunk = c128 * b_chunk * nk_p * ns * (mu_l + mu_s) / p
-            s1 = psi_live + max(m_ll, cur_psi_chunk)
-            s1_lbl = "psi_win + 1-q S_LL(q=0)/P"
+            if pool_eigh_needed:
+                pool_ws, pool_scale, _, _ = _eigh_price(mu_l, p)
+                cur_work = max(m_ll, cur_psi_chunk, pool_ws)
+                s1_scale = pool_scale if pool_ws >= max(m_ll, cur_psi_chunk) else "O(1)"
+                s1_lbl = "psi_win + pool_gram eigh(mu_L)"
+            else:
+                cur_work = max(m_ll, cur_psi_chunk)
+                s1_scale = "O(1)"
+                s1_lbl = "psi_win + 1-q S_LL(q=0)/P"
+            s1 = psi_live + cur_work
+            s1_host = None if is_cpu else 0.0
         else:
-            # Fresh psi_S sampling band-chunk buffer: both (nmu, mun) chunk faces of
-            # min(256, nb_projected) bands alongside fit-window psi.
-            psi_s_chunk = 2.0 * c128 * b_chunk * nk_p * ns * mu_s / p
+            # Fresh psi_S sampling band-chunk buffer (1x face under single_face=True).
+            psi_s_chunk = c128 * b_chunk * nk_p * ns * mu_s / p
             s1 = psi_live + psi_s_chunk
+            s1_scale = "O(1)"
             s1_lbl = "psi_win + fresh psi_S chunk/P"
+            if is_cpu:
+                s1_host = None
+            elif ng > 0:
+                wfn_cache_b = c128 * nk_p * nb_win * ns * ng / p
+                s1_host = (
+                    min(wfn_cache_b, 0.25 * float(host_budget_bytes))
+                    if host_budget_bytes > 0.0 else wfn_cache_b
+                )
+            else:
+                s1_host = 0.0
 
         # 2. 1-q Gram & transfer T_q = S_SS^+ S_SL (S_SS + S_SL + T_q + eigh + SUMMA Gram panel).
         gram_panel = min(tile, sp * m_sl)
         s2 = m_ss + 2.0 * m_sl + 3.0 * m_ss + gram_panel + psi_live
         s2_lbl = "1-q S_SS + S_SL + T_q + eigh"
+        # Host RAM spill tier: hoisted QHostSpill holds S_SS + S_SL (+ S_LL if residual) across nq > 1.
+        q_spill_host = (
+            float(nq) * (m_ss + m_sl + (m_ll if need_res else 0.0))
+            if nq > 1 else 0.0
+        )
+        s2_host = None if is_cpu else q_spill_host
 
         # 3. 1-q Congruence & I/O: panel_matmul(A_L, T_xy, transb='C') + panel_matmul(T_xy, tmp)
         #    under cuda_lhs_jit holds live args (A_L + T_xy), an XLA/lhs working copy of A_L,
         #    the tiled SUMMA A/B panels capped by TILE_BYTES (min(tile, sqrt(P)*m_ll/m_sl)),
-        #    the intermediate tmp (m_sl), output A_S (m_ss), 64 MiB SlabIO strip, and live psi.
-        #    Calibrated against Perlmutter P=4 (MoS2 4x4) and P=16 (MoS2 8x8) memtraces (within ~7%).
+        #    the intermediate tmp (m_sl), output A_S (m_ss), 64 MiB SlabIO strip, 1x psi_live,
+        #    and optional 1-q W0_lr Ft_L/Ft_S transport buffers.
         io_strip = min(strip_bytes, m_ll)
         a_panel = min(tile, sp * m_ll)
         b_panel = min(tile, sp * m_sl)
         res_extra = (2.0 * m_ll) if need_res else 0.0
+        w0_lr_dev = (c128 * n_lr * (mu_l / sp + mu_s / p)) if w0_lr_on else 0.0
         s3 = (
             2.0 * m_ll + a_panel + 2.0 * m_sl + b_panel + m_ss
-            + io_strip + psi_live + res_extra
+            + io_strip + psi_live + res_extra + w0_lr_dev
         )
-        s3_lbl = (
-            f"1-q A_L+S_LL+T_q+A_S ({nq} q)"
-            if need_res
-            else f"1-q A_L+T_q+SUMMA+A_S ({nq} q)"
-        )
+        if need_res:
+            s3_lbl = f"1-q A_L+S_LL+T_q+A_S ({nq} q)"
+        elif w0_lr_on:
+            s3_lbl = f"1-q A_L+T_q+A_S+W0_lr ({nq} q)"
+        else:
+            s3_lbl = f"1-q A_L+T_q+SUMMA+A_S ({nq} q)"
+        # Host RAM spill tier in Stage 3: QHostSpill + 1-q A_L prefetch + W0_lr P/Ft staging.
+        w0_lr_host = (c128 * nq * n_lr * n_lr + c128 * n_lr * mu_l / p) if w0_lr_on else 0.0
+        s3_host = None if is_cpu else (q_spill_host + m_ll + w0_lr_host)
 
         return (
-            StageEstimate("1. Fit psi & small basis", s1, "O(1)", s1_lbl),
-            StageEstimate("2. 1-q Gram & transfer", s2, "O(1)", s2_lbl),
-            StageEstimate("3. 1-q Congruence & I/O", s3, "O(1)", s3_lbl),
+            StageEstimate("1. Fit psi & small basis", s1, s1_scale, s1_lbl, host_peak_bytes=s1_host),
+            StageEstimate("2. 1-q Gram & transfer", s2, "O(1)", s2_lbl, host_peak_bytes=s2_host),
+            StageEstimate("3. 1-q Congruence & I/O", s3, "O(1)", s3_lbl, host_peak_bytes=s3_host),
         )
 
     stages = _stages_for_p(ranks)
+    routes_list: list[RouteEstimate] = []
+    if pool_eigh_needed:
+        p_ws, _, p_route, p_reason = _eigh_price(mu_l, ranks)
+        routes_list.append(
+            RouteEstimate("pool_gram (eigh)", f"(1,{mu_l},{mu_l})", p_ws, p_route, p_reason)
+        )
+    s_ws, _, s_route, s_reason = _eigh_price(mu_s, ranks)
+    routes_list.append(
+        RouteEstimate("S_SS (eigh)", f"(1,{mu_s},{mu_s})", s_ws, s_route, s_reason)
+    )
+
+    host_peak_b: float | None = None
+    host_peak_stage: str | None = None
+    host_pols: tuple[str, ...] = ()
+    if not is_cpu:
+        h_stages = [s for s in stages if s.host_peak_bytes is not None and s.host_peak_bytes > 0.0]
+        if h_stages:
+            best_h = max(h_stages, key=lambda s: float(s.host_peak_bytes or 0.0))
+            host_peak_b = float(best_h.host_peak_bytes or 0.0)
+            host_peak_stage = _short_stage(best_h.name)
+        pols: list[str] = []
+        if nq > 1:
+            pols.append("QHostSpill")
+        if w0_lr_on:
+            pols.append("W0_lr")
+        host_pols = tuple(pols)
+
     min_p = (
         find_min_square_p(
             lambda p: max(s.peak_bytes for s in _stages_for_p(p)),
@@ -3273,10 +3363,17 @@ def build_downfold_memory_plan(
         limit_bytes=float(limit_bytes or budget_bytes),
         total_bytes=float(total_bytes or limit_bytes or budget_bytes),
         mesh_shape=(px, py),
-        backend=str(backend).upper(),
+        backend=backend_u,
         linalg=str(linalg),
         stages=stages,
+        routes=tuple(routes_list),
         min_square_p=min_p,
+        host_peak_bytes=host_peak_b,
+        host_budget_bytes=(float(host_budget_bytes) if host_budget_bytes > 0.0 else None),
+        host_node_total_bytes=(float(host_node_total_bytes) if host_node_total_bytes > 0.0 else None),
+        ranks_per_node=(int(ranks_per_node) if int(ranks_per_node) > 0 else None),
+        host_peak_stage=host_peak_stage,
+        host_policies=host_pols,
         tile_bytes=tile,
     )
 

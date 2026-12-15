@@ -221,6 +221,7 @@ def read_downfold_provenance(filename) -> dict | None:
     plus ``keep_idx`` / ``retained_rank_per_q`` as numpy arrays when present.
     """
     with open_h5_settled(filename, "r", settle_s=GUARD_SETTLE_S) as f:
+        assert_committed(f, path=filename)
         if DOWNFOLD_PROVENANCE_GROUP not in f:
             return None
         g = f[DOWNFOLD_PROVENANCE_GROUP]
@@ -4103,14 +4104,17 @@ def read_raw_parent_psi_slice(
     band_range: tuple[int, int] | None = None,
     *,
     mu_pad: int | None = None,
+    band_divisor: int | None = None,
     return_mun: bool = False,
 ):
     """Read raw-parent ``psi_parent_y`` slice directly into 2D ``P(None, 'x', None, 'y')``.
 
     Never unfolds to full BZ and never 1D-reshards.  Pads the band axis to
-    ``lcm(px, py)`` (matching ``distrib_la.gemm_plan(..., layout='face')`` and
-    square-mesh ``to_transpose_partner``) and the centroid axis to ``mu_pad``
-    (default ``padded_mu_extent(mu_disk, mesh_xy)``).
+    ``band_divisor`` when supplied (must be a positive multiple of ``lcm(px, py)``,
+    e.g. ``mesh_divisor(mesh_xy) = px * py`` to match ``load_parent_psi_G``) or
+    defaults to ``lcm(px, py)`` (matching ``distrib_la.gemm_plan(..., layout='face')``
+    and square-mesh ``to_transpose_partner``).  Pads the centroid axis to ``mu_pad``
+    (default ``padded_mu_extent(mu_disk, mesh_xy)``) with exact zero-pad tails.
     """
     from .slab_io import SlabIO
 
@@ -4137,7 +4141,15 @@ def read_raw_parent_psi_slice(
     _check_populated_psi_band_range(pop_rel, b0, b1, src=str(src))
     nb_slice = b1 - b0
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    band_div = int(np.lcm(px, py))
+    min_div = int(np.lcm(px, py))
+    if band_divisor is None:
+        band_div = min_div
+    else:
+        band_div = int(band_divisor)
+        if band_div < 1 or band_div % min_div != 0:
+            raise ValueError(
+                f"read_raw_parent_psi_slice({src}): band_divisor={band_div} must be a "
+                f"positive multiple of lcm(px, py)={min_div} (px={px}, py={py})")
     nb_pad = int(padded_axis(nb_slice, band_div, name="raw parent psi bands").carrier)
     mu_carrier = int(padded_mu_extent(mu_disk, mesh_xy) if mu_pad is None else mu_pad)
     if mu_carrier < mu_disk or mu_carrier % py:
@@ -4167,6 +4179,7 @@ def read_lr_channels_meta(filename: str, *, mesh=None) -> dict | None:
 
     def _read():
         with open_h5_settled(filename, "r") as f:
+            assert_committed(f, path=filename)
             if LR_CHANNELS_GROUP not in f:
                 return None
             g = f[LR_CHANNELS_GROUP]
@@ -4316,8 +4329,29 @@ def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
                 "omega_grid": (np.asarray(f["whead"].attrs["omega_grid"])
                                if "whead" in f and "omega_grid" in f["whead"].attrs
                                else None),
+                "whead_attrs": (
+                    {
+                        _ak: _decode_attr_str(f["whead"].attrs[_ak])
+                        for _ak in ("head_correction", "response_kind", "head_source")
+                        if _ak in f["whead"].attrs
+                    }
+                    if "whead" in f else {}
+                ),
                 "S_cart": (np.asarray(f["S_cart_head"][:])
                            if "S_cart_head" in f else None),
+                "S_cart_attrs": (
+                    {
+                        **(
+                            {"convention": _decode_attr_str(f["S_cart_head"].attrs["convention"])}
+                            if "convention" in f["S_cart_head"].attrs else {}
+                        ),
+                        **(
+                            {"omega_ry": float(f["S_cart_head"].attrs["omega_ry"])}
+                            if "omega_ry" in f["S_cart_head"].attrs else {}
+                        ),
+                    }
+                    if "S_cart_head" in f else {}
+                ),
                 "S_cart_direct": (np.asarray(f["S_cart_head_direct"][:])
                                   if "S_cart_head_direct" in f else None),
                 "head_wing_L": (np.asarray(f["head_wing_L"][:])

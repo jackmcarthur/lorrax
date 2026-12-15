@@ -19,7 +19,6 @@ long-range ``G_z`` plane waves (zero full-sphere Route-G FFTs).
 """
 from __future__ import annotations
 
-import configparser
 import contextlib
 from functools import lru_cache, partial
 import glob
@@ -38,9 +37,10 @@ log = get_logger(__name__)
 
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
-    "h5py", "np", "jax", "jnp", "NamedSharding", "P",
-    "barrier", "device_put_process_local", "gather_to_host",
+    "np", "jax", "jnp", "NamedSharding", "P",
+    "barrier", "broadcast_from_process", "device_put_process_local", "gather_to_host",
     "process_count", "process_rank", "put_local_device_shards", "rank0_transaction",
+    "_reserve_staging_path", "_unlink_if_present",
     "open_h5_settled", "prestripe_new_file", "rank0_read_payload", "set_commit_state",
     "_psi_nmu_to_mun_program", "read_downfold_geometry",
     "read_downfold_provenance", "read_interaction_orbits",
@@ -57,9 +57,10 @@ _DEFERRED_EXPORTS = frozenset({
 if TYPE_CHECKING:
     from typing import Any
     _LAZY: Any = None
-    h5py = np = jax = jnp = NamedSharding = P = _LAZY
-    barrier = device_put_process_local = gather_to_host = _LAZY
+    np = jax = jnp = NamedSharding = P = _LAZY
+    barrier = broadcast_from_process = device_put_process_local = gather_to_host = _LAZY
     process_count = process_rank = put_local_device_shards = rank0_transaction = _LAZY
+    _reserve_staging_path = _unlink_if_present = _LAZY
     open_h5_settled = prestripe_new_file = rank0_read_payload = set_commit_state = _LAZY
     _psi_nmu_to_mun_program = read_downfold_geometry = _LAZY
     read_downfold_provenance = read_interaction_orbits = _LAZY
@@ -78,13 +79,15 @@ def _load_deps() -> None:
     global _DEPS_LOADED
     if _DEPS_LOADED:
         return
-    import h5py
     import numpy as np
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import (
+        _reserve_staging_path,
+        _unlink_if_present,
         barrier,
+        broadcast_from_process,
         device_put_process_local,
         gather_to_host,
         process_count,
@@ -263,34 +266,183 @@ def _safe_delete_written(arr) -> None:
     arr.delete()
 
 
-def resolve_restart_file(path: str) -> str:
-    """A run directory or an ``.h5`` -> THE parent restart file."""
-    if os.path.isfile(path):
-        return os.path.abspath(path)
-    if not os.path.isdir(path):
-        raise FileNotFoundError(
-            f"GATE downfold_source_missing: got: source_restart={path!r}; "
-            "want: an existing GW run directory or tmp/isdf_tensors_<mu>.h5; "
-            "why: source_restart is neither a file nor a directory; "
-            "fix: point source_restart at the parent GW run directory or .h5 file."
+def resolve_restart_file(path: str, *, mesh=None) -> str:
+    """A run directory or an ``.h5`` -> THE parent restart file (rank-0 stat/glob + broadcast)."""
+    def _resolve_local() -> str:
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+        if not os.path.isdir(path):
+            raise FileNotFoundError(
+                f"GATE downfold_source_missing: got: source_restart={path!r}; "
+                "want: an existing GW run directory or tmp/isdf_tensors_<mu>.h5; "
+                "why: source_restart is neither a file nor a directory; "
+                "fix: point source_restart at the parent GW run directory or .h5 file."
+            )
+        cands = sorted(glob.glob(os.path.join(path, "tmp", "isdf_tensors_*.h5")))
+        cands += sorted(glob.glob(os.path.join(path, "isdf_tensors_*.h5")))
+        if not cands:
+            raise FileNotFoundError(
+                f"GATE downfold_bundle_missing: got: no isdf_tensors_*.h5 under {path}; "
+                "want: a finished GW restart bundle; "
+                "why: downfold requires parent V_qmunu, W0_qmunu, and psi_parent_y; "
+                "fix: run parent GW with write_restart_tensors = true."
+            )
+        if len(cands) > 1:
+            raise ValueError(
+                f"GATE downfold_bundle_ambiguous: got: {len(cands)} bundles under {path} "
+                f"({[os.path.basename(c) for c in cands]}); want: a single restart file; "
+                "why: multiple centroid counts exist in one directory; "
+                "fix: set source_restart directly to the intended .h5 file."
+            )
+        return os.path.abspath(cands[0])
+
+    if mesh is None and "jax" not in sys.modules:
+        return _resolve_local()
+    _load_deps()
+    return str(rank0_read_payload(
+        str(path), stage="downfold.resolve_restart_file", read=_resolve_local, mesh=mesh,
+    ))
+
+
+def _read_recorded_isdf_header_rank0(path: str, *, mesh=None):
+    """Read ``isdf_header`` on rank 0 only and broadcast to all ranks (no P-rank MDS storm)."""
+    _load_deps()
+    from file_io.isdf_header import IsdfHeader
+    from file_io.restart_bundle import read_recorded_isdf_header
+
+    def _read():
+        hdr = read_recorded_isdf_header(path)
+        return {
+            "density": str(hdr.density),
+            "vertex_mu_L": int(hdr.vertex_mu_L),
+            "r_mu_fft_idx": np.asarray(hdr.r_mu_fft_idx, dtype=np.int32),
+            "r_mu_crystal": np.asarray(hdr.r_mu_crystal, dtype=np.float64),
+            "zeta_is_done": bool(hdr.zeta_is_done),
+            "zeta_layout": str(hdr.zeta_layout),
+            "gvec_components": (
+                None if hdr.gvec_components is None
+                else np.asarray(hdr.gvec_components, dtype=np.int32)
+            ),
+            "ngk_per_q": (
+                None if hdr.ngk_per_q is None
+                else np.asarray(hdr.ngk_per_q, dtype=np.int32)
+            ),
+            "zeta_cutoff_ry": (
+                None if hdr.zeta_cutoff_ry is None else float(hdr.zeta_cutoff_ry)
+            ),
+            "fit_provenance": (
+                None if hdr.fit_provenance is None else str(hdr.fit_provenance)
+            ),
+            "centroid_lattice": (
+                None if hdr.centroid_lattice is None
+                else tuple(int(v) for v in hdr.centroid_lattice)
+            ),
+        }
+
+    payload = rank0_read_payload(
+        str(path), stage="downfold.read_recorded_isdf_header", read=_read, mesh=mesh,
+    )
+    return IsdfHeader(**payload)
+
+
+def _load_centroid_basis_rank0(centroids_file: str, fft_grid, *, sym, mesh=None):
+    """Rank-0 centroid text read + broadcast + local orbit-closure check (no P-rank MDS storm)."""
+    _load_deps()
+    from file_io.centroids import LoadedCentroids, read_centroid_table, rows_to_frac
+    from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
+
+    box = tuple(int(v) for v in fft_grid)
+
+    def _read():
+        c_frac, rows, lat, src_n = read_centroid_table(centroids_file, box)
+        return (
+            os.path.abspath(centroids_file),
+            np.asarray(c_frac, dtype=np.float64),
+            np.asarray(rows, dtype=np.int64),
+            tuple(int(v) for v in lat),
+            int(src_n),
         )
-    cands = sorted(glob.glob(os.path.join(path, "tmp", "isdf_tensors_*.h5")))
-    cands += sorted(glob.glob(os.path.join(path, "isdf_tensors_*.h5")))
-    if not cands:
-        raise FileNotFoundError(
-            f"GATE downfold_bundle_missing: got: no isdf_tensors_*.h5 under {path}; "
-            "want: a finished GW restart bundle; "
-            "why: downfold requires parent V_qmunu, W0_qmunu, and psi_parent_y; "
-            "fix: run parent GW with write_restart_tensors = true."
-        )
-    if len(cands) > 1:
+
+    abs_path, centroids_frac, centroid_indices, lattice, source_n_rmu = rank0_read_payload(
+        str(centroids_file), stage="downfold.load_centroid_basis", read=_read, mesh=mesh,
+    )
+    sym_matrices = np.asarray(sym.sym_matrices)
+    n_sym = int(sym_matrices.shape[0])
+    translations = np.asarray(sym.translations)
+    if (translations.ndim != 2 or translations.shape[1] != 3
+            or int(translations.shape[0]) < n_sym):
         raise ValueError(
-            f"GATE downfold_bundle_ambiguous: got: {len(cands)} bundles under {path} "
-            f"({[os.path.basename(c) for c in cands]}); want: a single restart file; "
-            "why: multiple centroid counts exist in one directory; "
-            "fix: set source_restart directly to the intended .h5 file."
+            "load_centroid_basis: SymMaps translations and spatial symmetry "
+            f"rows disagree: sym_matrices={sym_matrices.shape}, "
+            f"translations={translations.shape}."
         )
-    return os.path.abspath(cands[0])
+    closure = verify_centroid_orbit_closure(
+        rows_to_frac(centroid_indices, lattice),
+        sym_matrices,
+        tnp=translations[:n_sym],
+        tol=min(CLOSURE_TOL_DEFAULT, 0.25 / float(max(lattice))),
+    )
+    return LoadedCentroids(
+        path=abs_path,
+        centroids_frac=centroids_frac,
+        centroid_indices=centroid_indices,
+        lattice=lattice,
+        n_rmu=int(centroid_indices.shape[0]),
+        source_n_rmu=source_n_rmu,
+        closure=closure,
+    )
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    """Return True iff callable ``fn`` accepts keyword argument ``name`` (lazy inspect)."""
+    import inspect
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _can_use_single_face(mesh_xy, ns: int) -> bool:
+    """True when 1x ``psi_nmu`` (``psi_mun=None`` / ``left_is_nmu=True``) is legal."""
+    return (int(ns) != 4) and (int(mesh_xy.shape["x"]) == int(mesh_xy.shape["y"]))
+
+
+def _should_use_disk_q_spill_for_downfold(
+    qm_bytes_per_rank: float,
+    mesh_xy,
+    *,
+    live_host_bytes: float = 0.0,
+    host_fraction: float = 0.50,
+    force: bool | None = None,
+) -> bool:
+    """Decide ``QDiskSpill`` vs ``QHostSpill`` matching ``gw_init`` / ``response_bank`` policy."""
+    _load_deps()
+    from common.collectives import should_use_disk_q_spill
+    from common.gpu_utils import host_bytes_per_process
+    from distrib_la import mesh_platform
+
+    is_cpu = str(mesh_platform(mesh_xy)).upper() == "CPU"
+    n_loc = max(1, len(mesh_xy.local_devices))
+    raw_cap = (
+        None if (is_cpu or force is not None)
+        else float(host_bytes_per_process(fraction=float(host_fraction))) / float(n_loc)
+    )
+    host_cap = (
+        raw_cap if (raw_cap is not None and math.isfinite(raw_cap) and raw_cap < 1e18)
+        else None
+    )
+    return bool(should_use_disk_q_spill(
+        qm_bytes=float(qm_bytes_per_rank),
+        host_budget_bytes=host_cap,
+        live_host_bytes=float(live_host_bytes),
+        is_cpu=is_cpu,
+        force=force,
+    ))
 
 
 def _wedge_q_slots(tables) -> np.ndarray:
@@ -394,7 +546,195 @@ def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
     return contract, g0_slice
 
 
-_ZETA_G_CHUNK_BYTES = 512 * 1024 * 1024
+_ZETA_G_CHUNK_BYTES = 256 * 1024 * 1024
+_PSI_WRITE_STRIP_BYTES = 256 * 1024 * 1024
+_HEAD_WING_FOLD_TOL = 1e-6
+_FACE_HERM_REL_TOL = 1e-6
+
+
+@lru_cache(maxsize=16)
+def _check_face_finite_herm_program(mesh_xy):
+    """Cached on-GPU ``(all_finite_i32, max_herm_err, max_abs)`` on a 2D face ``(1, M, M)``."""
+    _load_deps()
+    from jax import shard_map
+    from common.collectives import to_transpose_partner
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    rep = NamedSharding(mesh_xy, P())
+    if px == py:
+        def _local(a_loc):
+            fin_loc = jnp.all(jnp.isfinite(a_loc)).astype(jnp.int32)
+            fin = jax.lax.pmin(fin_loc, ("x", "y"))
+            max_abs = jax.lax.pmax(jnp.max(jnp.abs(a_loc)), ("x", "y"))
+            a_adj = to_transpose_partner(jnp.conj(jnp.swapaxes(a_loc, -1, -2)), px)
+            max_herm = jax.lax.pmax(jnp.max(jnp.abs(a_loc - a_adj)), ("x", "y"))
+            return fin, max_herm, max_abs
+
+        sm = shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=P(None, "x", "y"),
+            out_specs=(P(), P(), P()),
+            check_vma=False,
+        )
+        return jax.jit(sm, out_shardings=(rep, rep, rep))
+
+    def _fallback(a):
+        fin = jnp.all(jnp.isfinite(a)).astype(jnp.int32)
+        max_abs = jnp.max(jnp.abs(a))
+        max_herm = jnp.max(jnp.abs(a - jnp.conj(jnp.swapaxes(a, -1, -2))))
+        return fin, max_herm, max_abs
+
+    return jax.jit(_fallback, out_shardings=(rep, rep, rep))
+
+
+@lru_cache(maxsize=16)
+def _all_finite_program(mesh_xy, spec):
+    """Cached on-GPU ``all(isfinite(x))`` returning a replicated ``int32`` flag."""
+    _load_deps()
+    from jax import shard_map
+
+    rep = NamedSharding(mesh_xy, P())
+
+    def _local(x):
+        fin_loc = jnp.all(jnp.isfinite(x)).astype(jnp.int32)
+        return jax.lax.pmin(fin_loc, ("x", "y"))
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=spec,
+        out_specs=P(),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=rep)
+
+
+@lru_cache(maxsize=16)
+def _head_wing_fold_program(mesh_xy):
+    """Cached on-GPU ``L @ W[0] @ R -> (3, 3)`` replicated complex128 (zero gather of W)."""
+    _load_deps()
+    from jax import shard_map
+    from lxkit import ordered_psum
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    rep = NamedSharding(mesh_xy, P())
+    if px == py:
+        def _local(w_xy, l_x, r_y):
+            wr_x = ordered_psum(jnp.einsum("mn,nb->mb", w_xy[0], r_y), "y")
+            return ordered_psum(jnp.einsum("am,mb->ab", l_x, wr_x), "x")
+
+        sm = shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=(P(None, "x", "y"), P(None, "x"), P("y", None)),
+            out_specs=P(),
+            check_vma=False,
+        )
+        return jax.jit(sm, out_shardings=rep)
+
+    def _fallback(w, l_mat, r_mat):
+        return jnp.einsum("am,mn,nb->ab", l_mat, w[0], r_mat)
+
+    return jax.jit(_fallback, out_shardings=rep)
+
+
+@lru_cache(maxsize=16)
+def _head_wing_project_and_err_program(mesh_xy):
+    """Project ``(L_S, R_S)`` back through ``T_0`` on device: ``(L_proj, R_proj, wing_proj_err)``.
+
+    Computes ``L_proj = L_S @ T_0`` and ``R_proj = T_0^H @ R_S`` without
+    gathering ``T_0``, plus ``wing_proj_err = max(||L_proj - L_L||_F / ||L_L||_F,
+    ||R_proj - R_L||_F / ||R_L||_F)`` so pre-commit verification can gate BOTH:
+    1. Unconditional exact algebraic identity ``L_S W_S(0) R_S == L_proj W_L(0) R_proj``,
+    2. Exact-span identity ``L_S W_S(0) R_S == L_L W_L(0) R_L`` whenever ``wing_proj_err <= tol``.
+    """
+    _load_deps()
+    from jax import shard_map
+    from common.collectives import to_transpose_partner
+    from lxkit import ordered_psum
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    rep = NamedSharding(mesh_xy, P())
+    if px == py:
+        sh_lx = NamedSharding(mesh_xy, P(None, "x"))
+        sh_ry = NamedSharding(mesh_xy, P("y", None))
+
+        def _local(t_xy, l_s_x, r_s_y, l_l_x, r_l_y):
+            t0 = t_xy[0]
+            l_proj_y = ordered_psum(jnp.einsum("as,sl->al", l_s_x, t0), "x")
+            l_proj_x = to_transpose_partner(l_proj_y, px)
+            r_s_x = to_transpose_partner(r_s_y, px)
+            r_proj_y = ordered_psum(jnp.einsum("sl,sa->la", jnp.conj(t0), r_s_x), "x")
+            l_diff2 = ordered_psum(jnp.sum(jnp.abs(l_proj_x - l_l_x) ** 2), "x")
+            l_ref2 = ordered_psum(jnp.sum(jnp.abs(l_l_x) ** 2), "x")
+            r_diff2 = ordered_psum(jnp.sum(jnp.abs(r_proj_y - r_l_y) ** 2), "y")
+            r_ref2 = ordered_psum(jnp.sum(jnp.abs(r_l_y) ** 2), "y")
+            l_err = jnp.sqrt(l_diff2) / jnp.maximum(jnp.sqrt(l_ref2), 1e-30)
+            r_err = jnp.sqrt(r_diff2) / jnp.maximum(jnp.sqrt(r_ref2), 1e-30)
+            return l_proj_x, r_proj_y, jnp.maximum(l_err, r_err)
+
+        sm = shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=(P(None, "x", "y"), P(None, "x"), P("y", None), P(None, "x"), P("y", None)),
+            out_specs=(P(None, "x"), P("y", None), P()),
+            check_vma=False,
+        )
+        return jax.jit(sm, out_shardings=(sh_lx, sh_ry, rep))
+
+    def _fallback(t_mat, l_s, r_s, l_l, r_l):
+        t0 = t_mat[0]
+        l_proj = jnp.einsum("as,sl->al", l_s, t0)
+        r_proj = jnp.einsum("sl,sa->la", jnp.conj(t0), r_s)
+        l_err = jnp.linalg.norm(l_proj - l_l) / jnp.maximum(jnp.linalg.norm(l_l), 1e-30)
+        r_err = jnp.linalg.norm(r_proj - r_l) / jnp.maximum(jnp.linalg.norm(r_l), 1e-30)
+        return l_proj, r_proj, jnp.maximum(l_err, r_err)
+
+    return jax.jit(_fallback, out_shardings=(rep, rep, rep))
+
+
+@lru_cache(maxsize=16)
+def _zeta_x_to_xy_program(mesh_xy):
+    """Zero-collective local slice ``P(None, 'x', None) -> P(None, ('x', 'y'), None)``."""
+    _load_deps()
+    from jax import shard_map
+
+    py = int(mesh_xy.shape["y"])
+
+    def _local(z_x):
+        sub = int(z_x.shape[1]) // py
+        return jax.lax.dynamic_slice_in_dim(z_x, jax.lax.axis_index("y") * sub, sub, axis=1)
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=P(None, "x", None),
+        out_specs=P(None, ("x", "y"), None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None)))
+
+
+@lru_cache(maxsize=16)
+def _zeta_canon_to_f_bare_program(mesh_xy, n_L: int, mu_L: int, mu_L_pad: int):
+    """On-device ``zeta_canon (1, mu_L_pad, n_L_pad) -> F_bare (1, n_L, mu_L_pad)`` at ``P(None, None, ('x','y'))``."""
+    _load_deps()
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    world = px * py
+    nl = int(n_L)
+    mul = int(mu_L)
+    mup = int(mu_L_pad)
+    out_spec = P(None, None, ("x", "y")) if (mup % world == 0) else P(None, None, None)
+    out_sh = NamedSharding(mesh_xy, out_spec)
+
+    def _go(zeta_canon, inv_sqrt_vol):
+        z_live = zeta_canon[:, :, :nl]
+        mask = (jnp.arange(mup) < mul)[None, :, None]
+        z_masked = jnp.where(mask, z_live, 0)
+        return jnp.transpose(z_masked, (0, 2, 1)) * inv_sqrt_vol
+
+    return jax.jit(_go, out_shardings=out_sh)
 
 
 def _stream_transport_zeta_1q(
@@ -417,15 +757,21 @@ def _stream_transport_zeta_1q(
     capture_g0: bool = False,
     chunk_bytes: int = _ZETA_G_CHUNK_BYTES,
 ):
-    """Stream 1-q ``zeta_q_G`` transport in bounded ``G``-chunks ``<= chunk_bytes``/rank."""
+    """Stream 1-q ``zeta_q_G`` transport in bounded ``G``-chunks ``<= chunk_bytes``/rank total live (``z_L + z_S``)."""
     _load_deps()
     py = max(1, int(mesh_xy.shape["y"]))
     px = max(1, int(mesh_xy.shape["x"]))
+    world = px * py
+    mu_S_pad = int(T_all.shape[1])
+    # Bound total live per-rank (z_L + z_S) staging <= chunk_bytes (default 256 MiB).
     row_bytes = max(
         1,
-        max(int(mu_L_pad) // py, int(T_all.shape[1]) // px) * 16,
+        (int(mu_L_pad) // py + mu_S_pad // px) * 16,
     )
     g_chunk = max(1, min(int(ngkmax), int(chunk_bytes) // row_bytes))
+    fin_check_fn = _all_finite_program(mesh_xy, P(None, "x", None))
+    can_split_xy = (py > 1 and mu_S_pad % world == 0)
+    to_xy_fn = _zeta_x_to_xy_program(mesh_xy) if can_split_xy else None
     g0_col = None
     for g0 in range(0, int(ngkmax), g_chunk):
         g_valid = min(g_chunk, int(ngkmax) - g0)
@@ -439,26 +785,57 @@ def _stream_transport_zeta_1q(
             partition_spec=P(None, "y", None),
         )
         z_S_chunk = None
+        z_S_write = None
         try:
             z_S_chunk = contract_q(T_all, q_T_dev, z_L_chunk)
             if isinstance(z_L_chunk, jax.Array) and not z_L_chunk.is_deleted():
                 z_L_chunk.delete()
             z_L_chunk = None
+            fin_dev = fin_check_fn(z_S_chunk)
+            if capture_g0 and g0 == 0:
+                g0_dev = slice_g0(z_S_chunk)
+                fin_val = int(np.asarray(jax.device_get(fin_dev)))
+                g0_col = np.asarray(gather_to_host(g0_dev))[:int(mu_S)].copy()
+                g0_dev.delete()
+            else:
+                fin_val = int(np.asarray(jax.device_get(fin_dev)))
+            fin_dev.delete()
+            if not fin_val:
+                raise ValueError(
+                    f"GATE downfold_nonfinite: got: non-finite entries in downfolded "
+                    f"zeta_q_G at q_dst={q_dst}, G=[{g0}:{g0 + g_valid}); want: all finite; "
+                    "why: NaN/Inf in zeta_S would corrupt the child zeta_q.h5; "
+                    "fix: inspect parent zeta_q.h5 and downfold transfer matrix."
+                )
+            if to_xy_fn is not None:
+                z_S_write = to_xy_fn(z_S_chunk)
+                z_S_chunk.delete()
+                z_S_chunk = None
+            else:
+                z_S_write = z_S_chunk
+                z_S_chunk = None
+            use_contig_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
             dst_io.write_slab(
                 dst_dset,
-                z_S_chunk,
+                z_S_write,
                 offset=(int(q_dst), 0, int(g0)),
                 valid_shape=(1, int(mu_S), g_valid),
                 dtype=np.complex128,
+                async_contig=True,
+                overlap=True,
+                delete=use_contig_del,
             )
-            dst_io.sync_writes()
-            if capture_g0 and g0 == 0:
-                g0_col = np.asarray(gather_to_host(slice_g0(z_S_chunk)))[:int(mu_S)].copy()
+            if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                dst_io.sync_writes()
+                _safe_delete_written(z_S_write)
+            z_S_write = None
         finally:
             if z_L_chunk is not None and isinstance(z_L_chunk, jax.Array) and not z_L_chunk.is_deleted():
                 z_L_chunk.delete()
-            if z_S_chunk is not None:
-                _safe_delete_written(z_S_chunk)
+            if z_S_chunk is not None and isinstance(z_S_chunk, jax.Array) and not z_S_chunk.is_deleted():
+                z_S_chunk.delete()
+            if z_S_write is not None and isinstance(z_S_write, jax.Array) and not z_S_write.is_deleted():
+                _safe_delete_written(z_S_write)
     return g0_col
 
 
@@ -474,25 +851,17 @@ def _pair_density_gram_parent_hoisted(
     q_rows,
     band_offset: int = 0,
     return_q_host_spill: bool = True,
+    use_disk_spill: bool = False,
+    disk_spill_dir: str | None = None,
 ):
-    """Hoisted multi-q ``pair_density_gram_parent`` streaming directly into ``QHostSpill``."""
+    """Hoisted multi-q ``pair_density_gram_parent`` supporting 1x ``psi_parent`` + ``QHostSpill``/``QDiskSpill``."""
     _load_deps()
-    if not return_q_host_spill:
-        return pair_density_gram_parent(
-            psi_left_mun,
-            psi_right_nmu,
-            window,
-            left_plan=left_plan,
-            right_plan=right_plan,
-            kgrid=kgrid,
-            mesh_xy=mesh_xy,
-            q_rows=q_rows,
-            band_offset=band_offset,
-        )
+    from gw.subtile_stream import is_psi_nmu_sharding
     from isdf.core import c_q_from_psi_sm
 
     grid = tuple(int(v) for v in kgrid)
-    nb_pad = int(psi_left_mun.shape[3])
+    left_is_nmu = (psi_left_mun is None) or is_psi_nmu_sharding(psi_left_mun)
+    nb_pad = int(psi_right_nmu.shape[1]) if left_is_nmu else int(psi_left_mun.shape[3])
     off = int(band_offset)
     (bl0, bl1), (br0, br1) = window.left, window.right
     w_right = np.zeros((nb_pad,), dtype=np.float64)
@@ -517,7 +886,9 @@ def _pair_density_gram_parent_hoisted(
         q_rows=q_rows,
         q_order=negate_q_index(grid),
         equal_windows=window.symmetric,
-        return_q_host_spill=True,
+        return_q_host_spill=bool(return_q_host_spill),
+        use_disk_spill=bool(use_disk_spill),
+        disk_spill_dir=disk_spill_dir,
     )
 
 
@@ -792,7 +1163,8 @@ def _cached_wfn_window(
     band_range: tuple[int, int],
     *,
     max_host_fraction: float = 0.25,
-    max_h2d_strip_bytes: int = 512 << 20,
+    max_h2d_strip_bytes: int = 256 << 20,
+    bispinor: bool = False,
 ):
     """Temporarily cache a narrow ``WFN.h5`` band window in G-sharded host RAM.
 
@@ -806,11 +1178,11 @@ def _cached_wfn_window(
     widths and k-slices bit-exact via one ``all_to_all`` (plus public
     ``wfn.unfold_parent_to_full_k`` when full-BZ unfolding is requested), and
     falls back seamlessly to streaming when the window exceeds
-    ``max_host_fraction`` of available host RAM.
+    ``max_host_fraction`` of available host RAM or when bispinor (``ns == 4``)
+    lifting is active.
     """
     _load_deps()
     from common.gpu_utils import host_bytes_per_process
-    from runtime.aot_memory import agreed_chunk
     from runtime.padding import padded_axis
     from wfn_loader import IBZRows
 
@@ -821,7 +1193,7 @@ def _cached_wfn_window(
     ns = int(wfn.nspinor)
     ngkmax = int(wfn.ngkmax)
     p_size = int(mesh_xy.size)
-    if nb_cache <= 0 or nk_raw <= 0 or ngkmax <= 0:
+    if nb_cache <= 0 or nk_raw <= 0 or ngkmax <= 0 or ns == 4 or bool(bispinor):
         yield False
         return
 
@@ -833,7 +1205,7 @@ def _cached_wfn_window(
         or [d for d in mesh_xy.devices.flat if d.process_index == jax.process_index()]
     )
     cache_bytes = len(local_devs) * nk_raw * nb_cache * ns * ngk_loc * 16
-    host_cap = int(agreed_chunk(int(host_bytes_per_process(float(max_host_fraction)))))
+    host_cap = int(host_bytes_per_process(float(max_host_fraction)))
     if cache_bytes > host_cap:
         log.info(
             f"  [downfold/wfn-cache] skipping host cache for bands [{cache_lo}:{cache_hi}) "
@@ -855,15 +1227,15 @@ def _cached_wfn_window(
     }
     from common.collectives import PINNED_BURST_FLUSH_BYTES
 
-    d2h_cap = max(1, int(PINNED_BURST_FLUSH_BYTES))
+    d2h_cap = max(1, min(int(PINNED_BURST_FLUSH_BYTES), 256 << 20))
     bytes_per_band = max(1, nk_raw * ns * ngk_loc * 16)
     max_bands = max(p_size, d2h_cap // bytes_per_band)
     chunk_b = min(nb_cache, max(p_size, (max_bands // p_size) * p_size))
-    # Match _serve_ibz: chunk over k whenever the populate transfer would exceed
-    # PINNED_BURST_FLUSH_BYTES (512 MiB) on nk_raw * chunk_b * ns * ngk_pad * 16.
-    if nk_raw > 1 and (nk_raw * chunk_b * ns * ngk_pad * 16) > d2h_cap:
+    # Match _serve_ibz: chunk over k whenever the populate per-rank transfer would
+    # exceed 256 MiB on nk_raw * chunk_b * ns * ngk_loc * 16.
+    if nk_raw > 1 and (nk_raw * chunk_b * ns * ngk_loc * 16) > d2h_cap:
         chunk_b = min(nb_cache, p_size)
-        bytes_per_k_chunk = max(1, chunk_b * ns * ngk_pad * 16)
+        bytes_per_k_chunk = max(1, chunk_b * ns * ngk_loc * 16)
         k_step = max(1, d2h_cap // bytes_per_k_chunk)
     else:
         k_step = nk_raw
@@ -910,10 +1282,15 @@ def _cached_wfn_window(
             f"cap {host_cap / 1e9:.2f} GB) in G-sharded host RAM"
         )
 
-        def _serve_ibz(ibz_rows: np.ndarray, b_lo: int, b_hi: int) -> jax.Array:
+        def _serve_ibz(
+            ibz_rows: np.ndarray, b_lo: int, b_hi: int, *, pad_to: int | None = None
+        ) -> jax.Array:
             nb_logical = b_hi - b_lo
+            raw_target = (
+                max(nb_logical, int(pad_to)) if pad_to is not None else nb_logical
+            )
             nb_padded = int(
-                padded_axis(nb_logical, p_size, name="downfold.wfn_cache_b").carrier
+                padded_axis(raw_target, p_size, name="downfold.wfn_cache_b").carrier
             )
             nk_req = int(ibz_rows.size)
             strip_limit = max(1, int(max_h2d_strip_bytes))
@@ -922,7 +1299,7 @@ def _cached_wfn_window(
             if nk_req > 1 and nk_req * bytes_per_k_pband > strip_limit:
                 k_step = max(1, strip_limit // bytes_per_k_pband)
                 k_parts = [
-                    _serve_ibz(ibz_rows[k0:k0 + k_step], b_lo, b_hi)
+                    _serve_ibz(ibz_rows[k0:k0 + k_step], b_lo, b_hi, pad_to=pad_to)
                     for k0 in range(0, nk_req, k_step)
                 ]
                 out = _concat_k_band_sharded(mesh_xy)(tuple(k_parts))
@@ -979,53 +1356,51 @@ def _cached_wfn_window(
             sharding=None,
             bispinor: bool = False,
             bispinor_lift: str | None = None,
+            pad_to: int | None = None,
+            **extra_kw,
         ) -> jax.Array:
             b_lo, b_hi = int(bands[0]), int(bands[1])
+            _fall_kw = dict(
+                bands=bands, k=k, sharding=sharding,
+                bispinor=bispinor, bispinor_lift=bispinor_lift,
+                **({"pad_to": pad_to} if pad_to is not None else {}),
+                **extra_kw,
+            )
             if (
                 bispinor
+                or bool(extra_kw)
                 or not (cache_lo <= b_lo < b_hi <= cache_hi)
                 or sharding != band_spec
             ):
-                return orig_load(
-                    bands=bands, k=k, sharding=sharding,
-                    bispinor=bispinor, bispinor_lift=bispinor_lift,
-                )
+                return orig_load(**_fall_kw)
             if isinstance(k, IBZRows):
                 ibz_rows = np.asarray(k.rows, dtype=np.int64)
-                return _serve_ibz(ibz_rows, b_lo, b_hi)
+                return _serve_ibz(ibz_rows, b_lo, b_hi, pad_to=pad_to)
             if isinstance(k, str) and k == "ibz":
-                return _serve_ibz(np.arange(nk_raw, dtype=np.int64), b_lo, b_hi)
+                return _serve_ibz(np.arange(nk_raw, dtype=np.int64), b_lo, b_hi, pad_to=pad_to)
 
             # Full-BZ unfold path via WfnLoader's public star-group + unfold API.
             if isinstance(k, str):
                 if k != "full_bz":
-                    return orig_load(
-                        bands=bands, k=k, sharding=sharding,
-                        bispinor=bispinor, bispinor_lift=bispinor_lift,
-                    )
+                    return orig_load(**_fall_kw)
                 full_k_req = None
                 req_list = list(range(int(wfn.symmetry().nk_tot)))
             else:
                 full_k_req = np.asarray(k, dtype=np.int64)
                 req_list = [int(v) for v in full_k_req.tolist()]
             if not req_list:
-                return orig_load(
-                    bands=bands, k=k, sharding=sharding,
-                    bispinor=bispinor, bispinor_lift=bispinor_lift,
-                )
+                return orig_load(**_fall_kw)
             try:
                 groups = wfn.full_k_parent_groups(full_k_req)
             except ValueError:
-                return orig_load(
-                    bands=bands, k=k, sharding=sharding,
-                    bispinor=bispinor, bispinor_lift=bispinor_lift,
-                )
+                return orig_load(**_fall_kw)
             pos_of = {fk: idx for idx, fk in enumerate(req_list)}
             slots: list[jax.Array | None] = [None] * len(req_list)
             try:
                 for parent, children in groups:
                     parent_psi = _serve_ibz(
-                        np.asarray([int(parent)], dtype=np.int64), b_lo, b_hi
+                        np.asarray([int(parent)], dtype=np.int64),
+                        b_lo, b_hi, pad_to=pad_to,
                     )
                     try:
                         for fk in children:
@@ -1157,25 +1532,40 @@ def _generate_small_centroids_for_window(
         mesh=mesh_xy, mesh_axis=("x", "y"), init_method=init_method,
         R=R, Rinv=Rinv, tau=tau, return_labels=False,
     )
-    centroids_frac = np.asarray(cent_dev)
+    # Broadcast rank-0 centroids_frac before snapping so 1-ulp GPU reduction
+    # differences can never diverge snapped candidate sets or orbit_id across ranks.
+    centroids_frac = np.asarray(
+        broadcast_from_process(
+            np.asarray(cent_dev, dtype=np.float64), src_rank=0, mesh=mesh_xy,
+        ),
+        dtype=np.float64,
+    )
 
-    if orbit_aware:
-        indices, orbit_id = unfold_orbits_on_lattice(
-            snap_representatives_to_lattice(centroids_frac, fft_grid, Rinv, tau),
-            fft_grid, Rinv, tau,
-        )
-        before = len(indices)
-        indices = _restore_orbit_pool(indices, fft_grid, weight, Rinv, tau, M_cand)
-        if len(indices) > before:
-            indices, orbit_id = unfold_orbits_on_lattice(indices, fft_grid, Rinv, tau)
-    else:
-        indices, snapped, n_dups = snap_centroids_to_grid(
+    def _snap_rank0():
+        if orbit_aware:
+            idx_s, orb_s = unfold_orbits_on_lattice(
+                snap_representatives_to_lattice(centroids_frac, fft_grid, Rinv, tau),
+                fft_grid, Rinv, tau,
+            )
+            before = len(idx_s)
+            idx_s = _restore_orbit_pool(idx_s, fft_grid, weight, Rinv, tau, M_cand)
+            if len(idx_s) > before:
+                idx_s, orb_s = unfold_orbits_on_lattice(idx_s, fft_grid, Rinv, tau)
+            return np.asarray(idx_s, dtype=np.int64), np.asarray(orb_s, dtype=np.int32)
+        idx_s, _snapped, n_dups = snap_centroids_to_grid(
             centroids_frac, fft_grid, deduplicate=True)
         if n_dups > 0:
             snapped = ensure_unique_centroids(centroids_frac, fft_grid, rho=weight)
-            indices = (np.round(snapped * np.asarray(fft_grid))
-                       .astype(np.int64) % np.asarray(fft_grid))
-        orbit_id = None
+            idx_s = (np.round(snapped * np.asarray(fft_grid))
+                     .astype(np.int64) % np.asarray(fft_grid))
+        return np.asarray(idx_s, dtype=np.int64), None
+
+    indices, orbit_id = rank0_read_payload(
+        "downfold.small_centroids_snap",
+        stage="downfold.snap_indices_S",
+        read=_snap_rank0,
+        mesh=mesh_xy,
+    )
 
     if len(indices) > N_c and float(oversample) > 1.0:
         keep_idx, _rank, *_ = prune_candidates_by_sketch(
@@ -1190,6 +1580,16 @@ def _generate_small_centroids_for_window(
         indices = np.asarray(keep_idx, dtype=np.int32)
     else:
         indices = np.asarray(indices, dtype=np.int32)
+    # Broadcast final indices_S from rank 0 so all ranks hold bit-identical rows.
+    indices = np.asarray(
+        rank0_read_payload(
+            "downfold.small_centroids_final",
+            stage="downfold.broadcast_indices_S",
+            read=lambda: np.asarray(indices, dtype=np.int32),
+            mesh=mesh_xy,
+        ),
+        dtype=np.int32,
+    )
     return indices, fft_grid
 
 
@@ -1200,10 +1600,13 @@ def _generate_small_centroids_for_window(
 _DECK_PATH_KEYS = frozenset({
     "wfn_file",
     "wfnq_file",
+    "wfn_co_file",
+    "wfnq_co_file",
     "wfn_fi_file",
     "wfnq_fi_file",
     "dipole_file",
     "kin_ion_file",
+    "centroids_file_charge",
     "centroids_file_current",
     "parallel_transport_file",
     "static_gauge_hall_file",
@@ -1288,13 +1691,24 @@ def stage_bse_deck(
                     resolved[key] = os.path.abspath(os.path.join(parent_dir, fname))
 
         # If the downfold window is VBM-centered symmetric, set the BSE band counts
-        # to match the downfolded window (overriding wider parent BSE defaults).
+        # to match the downfolded window (overriding wider parent BSE defaults and
+        # clamping coarse band counts when present so BSE never escapes the window).
         if window is not None and n_occ is not None and window.symmetric:
             nv = int(n_occ) - int(window.left[0])
             nc = int(window.left[1]) - int(n_occ)
             if nv > 0 and nc > 0:
                 resolved["number_val_bands_fine"] = str(nv)
                 resolved["number_cond_bands_fine"] = str(nc)
+                for c_key, limit in (
+                    ("number_val_bands_coarse", nv),
+                    ("number_cond_bands_coarse", nc),
+                ):
+                    if c_key in resolved and resolved[c_key]:
+                        try:
+                            cur = int(resolved[c_key])
+                            resolved[c_key] = str(limit if (cur <= 0 or cur > limit) else cur)
+                        except ValueError:
+                            resolved[c_key] = str(limit)
 
         os.makedirs(os.path.dirname(out_deck), exist_ok=True)
         lines = [
@@ -1307,8 +1721,15 @@ def stage_bse_deck(
         for k, v in resolved.items():
             lines.append(f"{k} = {v}")
         lines.append("")
-        with open(out_deck, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines))
+        staging_deck = _reserve_staging_path(out_deck)
+        try:
+            with open(staging_deck, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines))
+            os.replace(staging_deck, out_deck)
+            staging_deck = None
+        finally:
+            if staging_deck is not None:
+                _unlink_if_present(staging_deck)
         log.info(f"  [downfold] staged ready-to-run BSE deck: {out_deck}")
 
     rank0_transaction(out_deck, stage="downfold.stage_bse_deck", write=_stage_deck_rank0)
@@ -1337,17 +1758,19 @@ def _unpack_1q_gram(gram_packed, left_basis, right_basis):
 # Main 1-q Q_ibz Streaming Downfold Pipeline
 # ---------------------------------------------------------------------------
 
-def _resolve_parent_centroid_path(cfg, src, mu_L, geom, out_tmp_dir, parent_gw_cfg, print_fn):
+def _resolve_parent_centroid_path(cfg, src, mu_L, geom, out_tmp_dir, parent_gw_cfg, print_fn, *, mesh=None):
     """Locate parent centroid coordinate table (explicit, deck, zeta header, or sibling)."""
+    from file_io.commit_state import agreed_path_exists
+
     if getattr(cfg, "parent_centroids_file", ""):
         return os.path.abspath(cfg.parent_centroids_file)
     deck_cent = getattr(getattr(parent_gw_cfg, "paths", None), "centroids_file", "") or ""
     if deck_cent:
         p_dir = os.path.dirname(os.path.abspath(cfg.parent_input_file))
         cand = deck_cent if os.path.isabs(deck_cent) else os.path.normpath(os.path.join(p_dir, deck_cent))
-        if os.path.isfile(cand):
+        if agreed_path_exists(cand, is_file=True, mesh=mesh):
             return os.path.abspath(cand)
-    found, _ = resolve_parent_centroids(cfg, src, mu_L, geom, out_tmp_dir, print_fn=print_fn)
+    found, _ = resolve_parent_centroids(cfg, src, mu_L, geom, out_tmp_dir, print_fn=print_fn, mesh=mesh)
     if found:
         return os.path.abspath(found)
     raise ValueError(
@@ -1363,10 +1786,14 @@ def _resolve_downfold_linalg_runtime(
 ) -> str:
     """Resolve effective downfold ``linalg`` without importing standalone CLI modules."""
     valid = ("auto", "local", "distributed")
-    for raw in (explicit_linalg, getattr(cfg, "linalg", None)):
-        val = str(raw or "").strip().lower()
-        if val in valid:
-            return val
+    exp_val = str(explicit_linalg or "").strip().lower()
+    cfg_val = str(getattr(cfg, "linalg", "") or "").strip().lower()
+    if exp_val in ("local", "distributed"):
+        return exp_val
+    if cfg_val in valid:
+        return cfg_val
+    if exp_val in valid:
+        return exp_val
     backend = getattr(parent_gw_cfg, "backend", None)
     b_linalg = str(getattr(backend, "linalg", "") or "").strip().lower()
     b_prov = str(getattr(backend, "linalg_provenance", "") or "").strip().lower()
@@ -1390,7 +1817,7 @@ def run_downfold(
     from common.centroid_basis import PackedCentroidBasis
     from common.preprocessing_output import stage_row
     from common.psi_G_store import load_parent_psi_G
-    from file_io.centroids import load_centroid_basis, rows_to_frac, write_centroid_file
+    from file_io.centroids import rows_to_frac, write_centroid_file
     from file_io.isdf_header import IsdfHeader, mark_zeta_done, write_isdf_header
     from file_io.mf_header import copy_mf_header
     from file_io.qp_wfn import QP_STATE_SOURCE_DATASET, encode_qp_state_source_provenance
@@ -1398,7 +1825,6 @@ def run_downfold(
         RESTART_FORMAT_VERSION,
         _loaded_band_axis,
         open_zeta as ZetaLoader,
-        read_recorded_isdf_header,
     )
     from file_io.slab_io import SlabIO
     from file_io.tagged_arrays import (
@@ -1436,7 +1862,7 @@ def run_downfold(
         from common.gpu_utils import device_budget_bytes
         device_budget_bytes()
 
-    src = resolve_restart_file(cfg.source_restart)
+    src = resolve_restart_file(cfg.source_restart, mesh=mesh_xy)
     mode = str(getattr(cfg, "mode", "overlap")).strip().lower()
     log.info(f"  [downfold] parent bundle: {src}  (mode={mode})")
 
@@ -1487,10 +1913,29 @@ def run_downfold(
         parent_input = getattr(cfg, "parent_input_file", "")
         if not parent_input:
             from gw.downfold_config import discover_parent_input_file
-            parent_input = discover_parent_input_file(src)
+            parent_input = str(rank0_read_payload(
+                src,
+                stage="downfold.discover_parent_input",
+                read=lambda: discover_parent_input_file(src),
+                mesh=mesh_xy,
+            ))
         parent_gw_cfg = LorraxConfig.from_input_file(parent_input)
         df_linalg = _resolve_downfold_linalg_runtime(linalg, cfg, parent_gw_cfg)
-        df_batched_route = "face" if df_linalg == "distributed" else "auto"
+        _bt_linalg_kw = (
+            {"linalg": df_linalg}
+            if _accepts_kwarg(build_transfer, "linalg")
+            else {"batched_route": ("face" if df_linalg == "distributed" else "auto")}
+        )
+        _hw_linalg_kw = (
+            {"linalg": df_linalg}
+            if _accepts_kwarg(transform_head_wings, "linalg")
+            else {"batched_route": ("face" if df_linalg == "distributed" else "auto")}
+        )
+        _sel_linalg_kw = (
+            {"linalg": df_linalg}
+            if _accepts_kwarg(select_cur_centroids, "linalg")
+            else {}
+        )
 
     # Refuse mode="overlap" on QP-rotated parent bundles (WFN.h5 carries DFT orbitals, not QP-rotated)
     qp_src = geom.get("qp_state_source")
@@ -1601,8 +2046,9 @@ def run_downfold(
 
         # Build parent PackedCentroidBasis & CentroidKUnfoldPlan
         parent_cent_path = _resolve_parent_centroid_path(
-            cfg, src, mu_L, geom, tmp_dir, parent_gw_cfg, print_fn)
-        centroids_L = load_centroid_basis(parent_cent_path, fft_grid, sym=sym_use)
+            cfg, src, mu_L, geom, tmp_dir, parent_gw_cfg, print_fn, mesh=mesh_xy)
+        centroids_L = _load_centroid_basis_rank0(
+            parent_cent_path, fft_grid, sym=sym_use, mesh=mesh_xy)
         if int(centroids_L.n_rmu) != mu_L:
             raise ValueError(
                 f"GATE downfold_parent_centroids_count: got: {centroids_L.n_rmu} rows in "
@@ -1640,15 +2086,22 @@ def run_downfold(
 
         # ---- Stage 2: Read ONLY the BSE fit-window slice of parent psi ---
         stg.begin(2, "Fit-window wavefunctions", name="downfold.stage_psi_win")
+        single_face_ok = _can_use_single_face(mesh_xy, ns)
+        _psi_band_div = int(np.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])))
         with timing.section("downfold.load_psi_win", announce=True, label="parent fit-window psi slice"):
             psi_L_nmu_win_canon = read_raw_parent_psi_slice(
-                src, mesh_xy, band_range=(b_lo - b0_parent, b_hi - b0_parent), mu_pad=mu_L_pad)
+                src, mesh_xy,
+                band_range=(b_lo - b0_parent, b_hi - b0_parent),
+                mu_pad=mu_L_pad,
+                band_divisor=_psi_band_div,
+            )
             nb_win_pad = int(psi_L_nmu_win_canon.shape[1])
             psi_L_nmu_win = basis_L.pack_axis(psi_L_nmu_win_canon, 3)
             need_sll = (mode == "cur") or bool(cfg.report_residual)
             psi_L_mun_win = (
-                _psi_nmu_to_mun_program(mesh_xy, P(None, None, "x", "y"))(psi_L_nmu_win)
-                if need_sll else None
+                None if single_face_ok
+                else (_psi_nmu_to_mun_program(mesh_xy, P(None, None, "x", "y"))(psi_L_nmu_win)
+                      if need_sll else None)
             )
         stg.result(f"loaded bands [{b_lo}:{b_hi}) on {nk_parent} parent k (mu_L={mu_L})")
 
@@ -1659,9 +2112,9 @@ def run_downfold(
         wfn_cache_nb = 0
         if mode == "overlap":
             cent_small_in = str(getattr(cfg, "centroids_file_small", "") or "").strip()
-            _cache_hi = min(int(wfn.nbands), max(int(b_hi), int(b_lo) + int(nb_win_pad)))
+            _cache_hi = min(int(wfn.nbands), int(b_hi))
             _wfn_cache_ctx = (
-                _cached_wfn_window(wfn, mesh_xy, (int(b_lo), _cache_hi))
+                _cached_wfn_window(wfn, mesh_xy, (int(b_lo), _cache_hi), bispinor=(ns == 4))
                 if not cent_small_in else contextlib.nullcontext(False)
             )
             with _wfn_cache_ctx as _wfn_cached:
@@ -1669,7 +2122,8 @@ def run_downfold(
                 wfn_cache_nb = max(0, _cache_hi - int(b_lo)) if wfn_cache_active else 0
                 with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
                     if cent_small_in:
-                        loaded_S = load_centroid_basis(cent_small_in, fft_grid, sym=sym_use)
+                        loaded_S = _load_centroid_basis_rank0(
+                            cent_small_in, fft_grid, sym=sym_use, mesh=mesh_xy)
                         indices_S = np.asarray(loaded_S.centroid_indices, dtype=np.int32)
                         lattice_S = tuple(int(v) for v in loaded_S.lattice)
                     else:
@@ -1709,9 +2163,8 @@ def run_downfold(
                     nspinor=ns, parent_k_frac=parent_k_frac, layout=basis_S.layout)
 
                 # Sample psi^S directly from WFN.h5 ONLY on the retained band window [b_lo, b_hi)
-                # (padded to nb_win_pad so the band axis tiles mesh_xy['x'] with exact zero-pad tail
-                # past b_hi via meta_S.b_id_4_user).  Avoids reading/projecting unused parent bands
-                # outside zeta_fit_windows (e.g. 256 bands vs 20,000 bands = 78x less WFN I/O).
+                # (load_parent_psi_G pads the band axis to P = mesh_divisor(mesh_xy) with exact
+                # zero-pad tail past b_hi via meta_S.b_id_4_user, matching read_raw_parent_psi_slice).
                 with timing.section("downfold.sample_psi_small", announce=True, label="sample psi at small centroids"):
                     nb_win = int(b_hi - b_lo)
                     log.info(
@@ -1730,28 +2183,54 @@ def run_downfold(
                         wfn=wfn,
                         mesh_xy=mesh_xy,
                         meta=meta_S,
-                        band_range=(b_lo, b_lo + nb_win_pad),
+                        band_range=(b_lo, b_hi),
                         band_chunk=band_chunk,
                         centroid_indices=indices_S,
                         centroid_lattice=lattice_S,
                         placement="none",
                         bispinor=(ns == 4),
                         k_domain=sym_use.parent_k_domain,
+                        single_face=True,
                         print_fn=print_fn,
                     )
-                    psi_S_nmu_win_canon, psi_S_mun_win_unused = loaded_psi_S.faces
-                    if psi_S_mun_win_unused is not None:
-                        psi_S_mun_win_unused.delete()
+                    psi_S_nmu_win_canon, _ = loaded_psi_S.faces
+                    nb_S_cur = int(psi_S_nmu_win_canon.shape[1])
+                    if nb_S_cur != nb_win_pad:
+                        sh_nmu = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+                        if nb_S_cur < nb_win_pad:
+                            psi_S_nmu_win_canon = jax.lax.with_sharding_constraint(
+                                jnp.pad(
+                                    psi_S_nmu_win_canon,
+                                    ((0, 0), (0, nb_win_pad - nb_S_cur), (0, 0), (0, 0)),
+                                ),
+                                sh_nmu,
+                            )
+                        else:
+                            psi_S_nmu_win_canon = jax.lax.with_sharding_constraint(
+                                psi_S_nmu_win_canon[:, :nb_win_pad, :, :],
+                                sh_nmu,
+                            )
                     psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
-                    psi_S_mun_win = _psi_nmu_to_mun_program(
-                        mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
+                    psi_S_mun_win = (
+                        None if single_face_ok
+                        else _psi_nmu_to_mun_program(
+                            mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
+                    )
         else:
             # mode == "cur": build ONLY 1-q S_LL(q=0) and select whole orbits!
             with timing.section("downfold.select_cur", announce=True, label="CUR selection on 1-q S_LL(q=0)"):
-                S_LL_q0_packed = pair_density_gram_parent(
-                    psi_L_mun_win, psi_L_nmu_win, window,
-                    left_plan=plan_L, right_plan=plan_L,
-                    kgrid=kgrid, mesh_xy=mesh_xy, q_rows=[0], band_offset=b_lo)
+                S_LL_q0_packed = _pair_density_gram_parent_hoisted(
+                    (None if single_face_ok else psi_L_mun_win),
+                    psi_L_nmu_win,
+                    window,
+                    left_plan=plan_L,
+                    right_plan=plan_L,
+                    kgrid=kgrid,
+                    mesh_xy=mesh_xy,
+                    q_rows=[0],
+                    band_offset=b_lo,
+                    return_q_host_spill=False,
+                )
                 S_LL_q0_canon = _unpack_1q_gram(S_LL_q0_packed, basis_L, basis_L)
                 if S_LL_q0_packed is not S_LL_q0_canon:
                     S_LL_q0_packed.delete()
@@ -1764,6 +2243,7 @@ def run_downfold(
                     sym_perm=(None if parent_tables is None
                               else np.asarray(parent_tables.sym_perm)[:, :mu_L]),
                     validate_ceiling=(str(cfg.mu_small).strip().lower() == "auto"),
+                    **_sel_linalg_kw,
                 )
                 S_LL_q0_canon.delete()
                 mu_S = int(sel.mu_small)
@@ -1783,8 +2263,11 @@ def run_downfold(
             psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
             if psi_S_nmu_win is not psi_S_nmu_win_canon:
                 psi_S_nmu_win_canon.delete()
-            psi_S_mun_win = _psi_nmu_to_mun_program(
-                mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
+            psi_S_mun_win = (
+                None if single_face_ok
+                else _psi_nmu_to_mun_program(
+                    mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
+            )
 
         # ---- Stage 4: Verify geometric orbit closure on R^S for Q_ibz ----
         # Use sym_wfn.sym_matrices (already sliced to [:ntran]; raw wfn.sym_matrices is 48-padded with zeros!).
@@ -1812,9 +2295,12 @@ def run_downfold(
                     "why: a non-orbit-closed child basis cannot carry native Q_ibz unfold tables; "
                     "fix: generate small centroids with crystal symmetries enabled (orbit-closed)."
                 )
+            has_parent_trs = (
+                int(np.asarray(parent_tables.sym_perm).shape[0]) > int(parent_tables.n_sym_spatial)
+            )
             perm_S, L_S = centroid_source_map_and_wrap(
                 indices_S, sym_mats_spatial, tnp_spatial,
-                np.asarray(lattice_S, dtype=np.int32), extend_trs=True, validate=True,
+                np.asarray(lattice_S, dtype=np.int32), extend_trs=has_parent_trs, validate=True,
             )
             L_S_arr = np.asarray(L_S)
             L_S_dtype = (np.int8 if (L_S_arr.size == 0 or int(np.max(np.abs(L_S_arr))) <= 127) else np.int16)
@@ -1927,12 +2413,14 @@ def run_downfold(
 
         src_zeta_path = os.path.join(os.path.dirname(os.path.abspath(src)), "zeta_q.h5")
         out_zeta_path = ""
+        staging_zeta = ""
+        staging_out = ""
         zl_src = None
         zeta_slot_by_qfull: dict[int, int] = {}
         zeta_ngkmax = 0
         zeta_nq = 0
         if agreed_path_exists(src_zeta_path, is_file=True, mesh=mesh_xy):
-            hdr_z = read_recorded_isdf_header(src_zeta_path)
+            hdr_z = _read_recorded_isdf_header_rank0(src_zeta_path, mesh=mesh_xy)
             _z_lat = hdr_z.centroid_lattice or fft_grid
             _z_cent_md5 = _centroid_table_md5(np.asarray(hdr_z.r_mu_fft_idx, dtype=np.int32), _z_lat, fft_grid)
             _z_fp = None
@@ -1978,6 +2466,12 @@ def run_downfold(
                     zeta_slot_by_qfull.clear()
                 else:
                     out_zeta_path = os.path.join(tmp_dir, "zeta_q.h5")
+                    staging_zeta = str(rank0_transaction(
+                        out_zeta_path,
+                        stage="downfold.reserve_zeta",
+                        write=lambda: _reserve_staging_path(out_zeta_path),
+                        return_value=True,
+                    ))
                     small_z_hdr = IsdfHeader.build(
                         r_mu_fft_idx=indices_S,
                         fft_grid=fft_grid,
@@ -1990,18 +2484,16 @@ def run_downfold(
                         zeta_cutoff_ry=float(hdr_z.zeta_cutoff_ry),
                     )
                     def _init_out_zeta_file() -> None:
-                        if os.path.exists(out_zeta_path):
-                            os.remove(out_zeta_path)
                         prestripe_new_file(
-                            out_zeta_path,
+                            staging_zeta,
                             expected_bytes=int(zeta_nq) * int(mu_S) * int(zeta_ngkmax) * 16,
                             nranks=int(process_count()),
                         )
-                        copy_mf_header(src_zeta_path, out_zeta_path, dst_mode="w")
-                        write_isdf_header(out_zeta_path, small_z_hdr, mode="a")
+                        copy_mf_header(src_zeta_path, staging_zeta, dst_mode="w")
+                        write_isdf_header(staging_zeta, small_z_hdr, mode="a")
 
                     rank0_transaction(
-                        out_zeta_path, stage="downfold.zeta_header", write=_init_out_zeta_file,
+                        staging_zeta, stage="downfold.zeta_header", write=_init_out_zeta_file,
                     )
             else:
                 log.warning(
@@ -2019,8 +2511,14 @@ def run_downfold(
                     ),
                 )
 
-        # ---- Stage 6: Pre-create child bundle & run 1-q Q_ibz stream -----
+        # ---- Stage 6: Pre-create staged child bundle & run 1-q Q_ibz stream -----
         out_file = os.path.join(tmp_dir, f"isdf_tensors_{mu_S}.h5")
+        staging_out = str(rank0_transaction(
+            out_file,
+            stage="downfold.reserve_out",
+            write=lambda: _reserve_staging_path(out_file),
+            return_value=True,
+        ))
         div = mesh_divisor(mesh_xy)
         mu_S_tag = padded_mu_axis(mu_S, div)
         band_tag = _loaded_band_axis(nb_parent, mesh_xy)
@@ -2032,10 +2530,16 @@ def run_downfold(
             g0_L_dev = device_put_process_local(g0_pad, NamedSharding(mesh_xy, P("y")))
 
         g0_S_dev = None
+        g0_S_host = None
         head_wing_L_S = head_wing_R_S = None
         g0_from_zeta = None
 
         operands_fn, project_fn = congruence(mesh_xy)
+        check_face_fn = _check_face_finite_herm_program(mesh_xy)
+        fold_fn = _head_wing_fold_program(mesh_xy)
+        wing_proj_fn = _head_wing_project_and_err_program(mesh_xy)
+        px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        world_m = max(1, px_m * py_m)
         reports = [None] * n_q_disk
         ev_all = np.zeros((n_q_disk, mu_S_pad), dtype=np.float64)
         res_names = tuple(n for n in ("W0_qmunu", "V_qmunu") if n in geom["present"]) if cfg.report_residual else ()
@@ -2051,672 +2555,943 @@ def run_downfold(
             + (int(lr_meta["n_q"]) * int(lr_meta["n_L"]) * mu_S * 16 if lr_meta is not None else 0)
         )
 
-        with SlabIO(src, mode="r", mesh=mesh_xy) as src_io, \
-             SlabIO(out_file, mode="w", mesh=mesh_xy, expected_bytes=expected_out_bytes) as dst_io:
-            # Queue metadata attrs for SlabIO close
-            dst_io.write_attr("restart_format_version", np.int64(RESTART_FORMAT_VERSION))
-            dst_io.write_attr("psi_parent_k_rows", parent_k_rows.astype(np.int64))
-            dst_io.write_attr("kgrid", np.asarray(kgrid, dtype=np.int64))
-            dst_io.write_attr("n_rmu_logical", np.int64(mu_S))
-            if geom.get("band_window") is not None:
-                bw = np.asarray(geom["band_window"], dtype=np.int64)
-                bw_split = (np.asarray(geom["band_window_split"], dtype=np.int64)
-                            if geom.get("band_window_split") is not None
-                            else np.asarray([bw[4], bw[4]], dtype=np.int64))
-                bw_car = bw.copy()
-                bw_car[4] = bw[0] + band_tag.carrier
-                dst_io.write_attr(BAND_WINDOW_SCHEMA_DATASET, np.int64(BAND_WINDOW_SCHEMA_VERSION))
-                dst_io.write_attr("band_window", bw)
-                dst_io.write_attr(BAND_WINDOW_CARRIER_DATASET, bw_car)
-                dst_io.write_attr("band_window_split", bw_split)
-            # Stamp the child bundle's ACTUAL retained downfold window (absolute WFN
-            # band indices) as zeta_fit_windows so bse_window refuses any BSE band window
-            # outside the pair densities the downfold preserved.
-            child_zfw = np.asarray(
-                [int(window.left[0]), int(window.left[1]),
-                 int(window.right[0]), int(window.right[1])],
-                dtype=np.int64,
-            )
-            dst_io.write_attr(ZETA_FIT_WINDOWS_DATASET, child_zfw)
-            dst_io.write_attr(
-                COULOMB_POLICY_DATASET,
-                np.asarray(format_coulomb_policy(geom.get("coulomb_policy") or {}).encode("utf-8"), dtype="S"),
-            )
-            if geom.get("qp_state_source") is not None:
-                dst_io.write_attr(
-                    QP_STATE_SOURCE_DATASET,
-                    encode_qp_state_source_provenance(geom["qp_state_source"]),
+        try:
+            with SlabIO(src, mode="r", mesh=mesh_xy) as src_io, \
+                 SlabIO(staging_out, mode="w", mesh=mesh_xy, expected_bytes=expected_out_bytes) as dst_io:
+                # Queue metadata attrs for SlabIO close
+                dst_io.write_attr("restart_format_version", np.int64(RESTART_FORMAT_VERSION))
+                dst_io.write_attr("psi_parent_k_rows", parent_k_rows.astype(np.int64))
+                dst_io.write_attr("kgrid", np.asarray(kgrid, dtype=np.int64))
+                dst_io.write_attr("n_rmu_logical", np.int64(mu_S))
+                if geom.get("band_window") is not None:
+                    bw = np.asarray(geom["band_window"], dtype=np.int64)
+                    bw_split = (np.asarray(geom["band_window_split"], dtype=np.int64)
+                                if geom.get("band_window_split") is not None
+                                else np.asarray([bw[4], bw[4]], dtype=np.int64))
+                    bw_car = bw.copy()
+                    bw_car[4] = bw[0] + band_tag.carrier
+                    dst_io.write_attr(BAND_WINDOW_SCHEMA_DATASET, np.int64(BAND_WINDOW_SCHEMA_VERSION))
+                    dst_io.write_attr("band_window", bw)
+                    dst_io.write_attr(BAND_WINDOW_CARRIER_DATASET, bw_car)
+                    dst_io.write_attr("band_window_split", bw_split)
+                # Stamp the child bundle's ACTUAL retained downfold window (absolute WFN
+                # band indices) as zeta_fit_windows so bse_window refuses any BSE band window
+                # outside the pair densities the downfold preserved.
+                child_zfw = np.asarray(
+                    [int(window.left[0]), int(window.left[1]),
+                     int(window.right[0]), int(window.right[1])],
+                    dtype=np.int64,
                 )
-            if geom.get("charge_zeta_identity") is not None:
+                dst_io.write_attr(ZETA_FIT_WINDOWS_DATASET, child_zfw)
                 dst_io.write_attr(
-                    _CZ_ID_DS,
-                    _enc_cz_id(geom["charge_zeta_identity"]),
+                    COULOMB_POLICY_DATASET,
+                    np.asarray(format_coulomb_policy(geom.get("coulomb_policy") or {}).encode("utf-8"), dtype="S"),
                 )
-            _child_cent_md5 = _centroid_table_md5(indices_S, lattice_S, fft_grid)
-            _child_art_id = _build_df_art_id(
-                wfn=wfn,
-                cfg=parent_gw_cfg,
-                sections=("wfn", "basis", "coulomb", "screening"),
-                extras={
-                    "wfn": {"kgrid": kgrid, "nspinor": ns},
-                    "basis": {
-                        "n_rmu_charge": int(mu_S),
-                        "centroids_charge_md5": _child_cent_md5,
+                if geom.get("qp_state_source") is not None:
+                    dst_io.write_attr(
+                        QP_STATE_SOURCE_DATASET,
+                        encode_qp_state_source_provenance(geom["qp_state_source"]),
+                    )
+                if geom.get("charge_zeta_identity") is not None:
+                    dst_io.write_attr(
+                        _CZ_ID_DS,
+                        _enc_cz_id(geom["charge_zeta_identity"]),
+                    )
+                _child_cent_md5 = _centroid_table_md5(indices_S, lattice_S, fft_grid)
+                _child_art_id = _build_df_art_id(
+                    wfn=wfn,
+                    cfg=parent_gw_cfg,
+                    sections=("wfn", "basis", "coulomb", "screening"),
+                    extras={
+                        "wfn": {"kgrid": kgrid, "nspinor": ns},
+                        "basis": {
+                            "n_rmu_charge": int(mu_S),
+                            "centroids_charge_md5": _child_cent_md5,
+                        },
+                        "coulomb": {"policy": geom.get("coulomb_policy") or _cp_from_cfg(parent_gw_cfg)},
+                        "screening": {"w_series": str(w0_series or "")},
                     },
-                    "coulomb": {"policy": geom.get("coulomb_policy") or _cp_from_cfg(parent_gw_cfg)},
-                    "screening": {"w_series": str(w0_series or "")},
-                },
-            )
-            import json as _df_art_json
-            dst_io.write_attr(
-                _ART_ID_DS,
-                np.asarray(
-                    _df_art_json.dumps(_child_art_id, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-                    dtype="S",
-                ),
-            )
-
-            # Pre-create ALL child datasets upfront
-            for name in geom["present"]:
-                t_attrs = _shape_receipt_attrs(
-                    (n_q_disk, mu_S_pad, mu_S_pad), (n_q_disk, mu_S, mu_S),
-                    axis_receipts=[(1, mu_S_tag), (2, mu_S_tag)],
                 )
-                if name == "V_qmunu":
-                    t_attrs["V_ready"] = True
-                elif name == "W0_qmunu":
-                    t_attrs["W0_ready"] = True
-                    if w0_series is not None:
-                        t_attrs[W_SERIES_ATTR] = str(w0_series)
-                dst_io.create_dataset(name, shape=(n_q_disk, mu_S, mu_S),
-                                      dtype=np.complex128, attrs=t_attrs, early_alloc=True)
-
-            psi_attrs = _shape_receipt_attrs(
-                (nk_parent, band_tag.carrier, ns, mu_S_pad),
-                (nk_parent, nb_parent, ns, mu_S),
-                axis_receipts=[(1, band_tag), (3, mu_S_tag)],
-            )
-            psi_attrs["psi_layout"] = "face"
-            dst_io.create_dataset("psi_parent_y", shape=(nk_parent, nb_parent, ns, mu_S),
-                                  dtype=np.complex128, attrs=psi_attrs)
-
-            enk_host = np.asarray(geom["enk_full"], dtype=np.float64)
-            enk_attrs = _shape_receipt_attrs(
-                (nk_tot, band_tag.carrier), (nk_tot, nb_parent),
-                axis_receipts=[(1, band_tag)],
-            )
-            dst_io.create_dataset("enk_full", shape=(nk_tot, nb_parent),
-                                  dtype=np.float64, attrs=enk_attrs)
-
-            if g0_L_dev is not None:
-                g0_attrs = _shape_receipt_attrs((mu_S_pad,), (mu_S,), axis_receipts=[(0, mu_S_tag)])
-                dst_io.create_dataset("G0_mu_nu", shape=(mu_S,), dtype=np.complex128, attrs=g0_attrs)
-            else:
-                log.warning(
-                    f"  [downfold] parent restart {os.path.basename(src)} lacks G0_mu_nu; "
-                    "child bundle will omit G0_mu_nu (downstream BSE q=0 head may refuse).",
-                    extra=message(
-                        "downfold_parent_missing_g0",
-                        found=("G0_mu_nu", "absent in parent restart"),
-                        needs="G0_mu_nu in parent restart for BSE q=0 head correction",
-                        fix="verify parent Stage 1 restart wrote G0_mu_nu",
+                import json as _df_art_json
+                dst_io.write_attr(
+                    _ART_ID_DS,
+                    np.asarray(
+                        _df_art_json.dumps(_child_art_id, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                        dtype="S",
                     ),
                 )
 
-            if lr_meta is not None:
-                dst_io.create_dataset(
-                    f"{LR_CHANNELS_GROUP}/Ft",
-                    shape=(int(lr_meta["n_q"]), int(lr_meta["n_L"]), mu_S),
-                    dtype=np.complex128,
-                )
-
-            # Write enk_full directly as NumPy (SlabIO snapshots host arrays immediately,
-            # avoiding deferred replicated jax.Array use-after-delete on multi-rank PHDF5!).
-            enk_pad = np.zeros((nk_tot, band_tag.carrier), dtype=np.float64)
-            enk_pad[:, :nb_parent] = enk_host
-            dst_io.write_slab("enk_full", enk_pad, valid_shape=(nk_tot, nb_parent))
-            dst_io.sync_writes()
-
-            # Write child psi_parent_y (retained [b_lo, b_hi) hyperslab in overlap mode,
-            # preserving parent dataset geometry/band_window while avoiding unused bands;
-            # band-chunk streamed from parent HDF5 in cur mode)
-            with timing.section("downfold.write_psi", announce=True, label="write child psi_parent_y"):
-                if mode == "overlap":
-                    dst_io.write_slab(
-                        "psi_parent_y", psi_S_nmu_win_canon,
-                        offset=(0, b_lo - b0_parent, 0, 0),
-                        global_shape=(nk_parent, nb_parent, ns, mu_S),
-                        valid_shape=(nk_parent, b_hi - b_lo, ns, mu_S),
+                # Pre-create ALL large child datasets upfront with early_alloc=True
+                _contig_targets: list[str] = []
+                for name in geom["present"]:
+                    t_attrs = _shape_receipt_attrs(
+                        (n_q_disk, mu_S_pad, mu_S_pad), (n_q_disk, mu_S, mu_S),
+                        axis_receipts=[(1, mu_S_tag), (2, mu_S_tag)],
                     )
-                    dst_io.sync_writes()
-                    if psi_S_nmu_win is not psi_S_nmu_win_canon:
-                        psi_S_nmu_win_canon.delete()
-                    psi_S_nmu_win_canon = None
-                else:
-                    px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-                    b_div = int(np.lcm(px_m, py_m))
-                    b_chunk = max(b_div, (256 // b_div) * b_div)
-                    pop_rel_lo = int(pop_lo - b0_parent)
-                    pop_rel_hi = int(pop_hi - b0_parent)
-                    for bc0 in range(pop_rel_lo, pop_rel_hi, b_chunk):
-                        bc1 = min(pop_rel_hi, bc0 + b_chunk)
-                        n_loc = bc1 - bc0
-                        n_pad_c = int(padded_axis(n_loc, b_div, name="cur psi chunk").carrier)
-                        psi_c_L = src_io.read_slab(
-                            "psi_parent_y",
-                            shape=(nk_parent, n_pad_c, ns, mu_L_pad),
-                            valid_shape=(nk_parent, n_loc, ns, mu_L),
-                            offset=(0, bc0, 0, 0),
-                            dtype=np.complex128,
-                            mesh=mesh_xy,
-                            partition_spec=P(None, "x", None, "y"),
-                        )
-                        psi_c_S = slice_psi_chunk_y(psi_c_L, keep_idx, mu_S_pad, mesh_xy)
-                        psi_c_L.delete()
-                        dst_io.write_slab(
-                            "psi_parent_y", psi_c_S,
-                            offset=(0, bc0, 0, 0),
-                            global_shape=(nk_parent, nb_parent, ns, mu_S),
-                            valid_shape=(nk_parent, n_loc, ns, mu_S),
-                        )
-                        dst_io.sync_writes()
-                        psi_c_S.delete()
+                    if name == "V_qmunu":
+                        t_attrs["V_ready"] = True
+                    elif name == "W0_qmunu":
+                        t_attrs["W0_ready"] = True
+                        if w0_series is not None:
+                            t_attrs[W_SERIES_ATTR] = str(w0_series)
+                    dst_io.create_dataset(name, shape=(n_q_disk, mu_S, mu_S),
+                                          dtype=np.complex128, attrs=t_attrs, early_alloc=True)
+                    _contig_targets.append(name)
 
-            # Optional external lr_io & dst_zeta_io handles (ExitStack guarantees
-            # exception propagation onto dst_zeta_io._context_error and zero fd leaks).
-            with contextlib.ExitStack() as _io_stack:
-                ext_lr_io = (
-                    _io_stack.enter_context(SlabIO(lr_src_path, mode="r", mesh=mesh_xy))
-                    if (lr_meta is not None and os.path.abspath(lr_src_path) != os.path.abspath(src))
-                    else None
+                psi_attrs = _shape_receipt_attrs(
+                    (nk_parent, band_tag.carrier, ns, mu_S_pad),
+                    (nk_parent, nb_parent, ns, mu_S),
+                    axis_receipts=[(1, band_tag), (3, mu_S_tag)],
                 )
-                dst_zeta_io = (
-                    _io_stack.enter_context(SlabIO(out_zeta_path, mode="a", mesh=mesh_xy))
-                    if (zl_src is not None and out_zeta_path)
-                    else None
+                psi_attrs["psi_layout"] = "face"
+                dst_io.create_dataset("psi_parent_y", shape=(nk_parent, nb_parent, ns, mu_S),
+                                      dtype=np.complex128, attrs=psi_attrs, early_alloc=True)
+                _contig_targets.append("psi_parent_y")
+
+                enk_host = np.asarray(geom["enk_full"], dtype=np.float64)
+                enk_attrs = _shape_receipt_attrs(
+                    (nk_tot, band_tag.carrier), (nk_tot, nb_parent),
+                    axis_receipts=[(1, band_tag)],
                 )
-                if dst_zeta_io is not None:
-                    dst_zeta_io.create_dataset(
-                        "zeta_q_G", shape=(zeta_nq, mu_S, zeta_ngkmax), dtype=np.complex128)
-                    z_contract_q, z_slice_g0 = _downfold_zeta_kernels(mesh_xy, mu_L)
-                    rep_sh = NamedSharding(mesh_xy, P())
-                    zero_i32 = device_put_process_local(np.int32(0), rep_sh)
+                dst_io.write_attr("enk_full", enk_host)
+                dst_io.stamp_dataset_attrs("enk_full", enk_attrs)
 
-                lr_reader = ext_lr_io if ext_lr_io is not None else src_io
-
-                # ---- THE FUSED 1-q Q_ibz STREAMING LOOP ------------------
-                # Hoist pair_density_gram_parent ONCE across all q_slots_full
-                # into QHostSpill (eliminating Qx redundant GEMM + k-FFT passes
-                # with 0 monolithic Q*M GPU allocation).
-                from common.collectives import (
-                    is_q_spill as _is_q_spill,
-                    is_host_spill as _is_host_spill,
-                    release_host_spill as _release_host_spill,
-                    release_q_slice as _release_q_slice,
-                    slice_host_spill as _slice_host_spill,
-                )
-                from file_io.restart_bundle import write_1q_face_sharded
-                _gram_spill = bool(n_q_disk > 1)
-                S_SS_all = None
-                S_SL_all = None
-                S_LL_all = None
-                try:
-                    with timing.section("downfold.gram_hoisted", announce=True,
-                                        label=f"hoisted pair-density Grams ({n_q_disk} q)"):
-                        S_SS_all = _pair_density_gram_parent_hoisted(
-                            psi_S_mun_win, psi_S_nmu_win, window,
-                            left_plan=plan_S, right_plan=plan_S,
-                            kgrid=kgrid, mesh_xy=mesh_xy,
-                            q_rows=q_slots_full, band_offset=b_lo,
-                            return_q_host_spill=_gram_spill,
-                        )
-                        S_SL_all = _pair_density_gram_parent_hoisted(
-                            psi_S_mun_win, psi_L_nmu_win, window,
-                            left_plan=plan_S, right_plan=plan_L,
-                            kgrid=kgrid, mesh_xy=mesh_xy,
-                            q_rows=q_slots_full, band_offset=b_lo,
-                            return_q_host_spill=_gram_spill,
-                        )
-                        if cfg.report_residual:
-                            S_LL_all = _pair_density_gram_parent_hoisted(
-                                psi_L_mun_win, psi_L_nmu_win, window,
-                                left_plan=plan_L, right_plan=plan_L,
-                                kgrid=kgrid, mesh_xy=mesh_xy,
-                                q_rows=q_slots_full, band_offset=b_lo,
-                                return_q_host_spill=_gram_spill,
-                            )
-
-                    with timing.section("downfold.transfer_1q", announce=True,
-                                        label=f"1-q streaming transfer ({n_q_disk} q)"):
-                        present_names = tuple(geom["present"])
-                        try:
-                            from common.gpu_utils import host_bytes_per_process
-                            _df_pf_avail = float(host_bytes_per_process(0.9)) / float(max(1, len(present_names)))
-                        except Exception:
-                            _df_pf_avail = None
-                        df_sched = [
-                            (qs, nm)
-                            for qs in range(n_q_disk)
-                            for nm in present_names
-                        ]
-                        with contextlib.ExitStack() as pf_stack:
-                            pf_by_name = {
-                                nm: pf_stack.enter_context(
-                                    src_io.open_prefetch(
-                                        nm,
-                                        partition_spec=P(None, "x", "y"),
-                                        shard_shape=(1, mu_L_pad, mu_L_pad),
-                                        dtype=np.complex128,
-                                        max_inflight=1,
-                                        io_threads=4,
-                                        host_avail_bytes=_df_pf_avail,
-                                    )
-                                )
-                                for nm in present_names
-                            }
-                            next_tok = None
-                            if df_sched:
-                                qs0, nm0 = df_sched[0]
-                                next_tok = pf_by_name[nm0].submit(
-                                    offset=(qs0, 0, 0),
-                                    valid_shape=(1, mu_L, mu_L),
-                                )
-                            sched_idx = 0
-                            for q_slot in range(n_q_disk):
-                                q_full = int(q_slots_full[q_slot])
-
-                                if _is_host_spill(S_SS_all):
-                                    S_SS_p = _slice_host_spill(S_SS_all, q_slot, q_slot + 1)
-                                    if _is_q_spill(S_SS_all):
-                                        _release_q_slice(S_SS_all, q_slot, q_slot + 1)
-                                    owns_ss_p = True
-                                else:
-                                    S_SS_p = S_SS_all if n_q_disk == 1 else S_SS_all[q_slot:q_slot + 1]
-                                    owns_ss_p = (S_SS_p is not S_SS_all)
-                                S_SS_q = _unpack_1q_gram(S_SS_p, basis_S, basis_S)
-                                if S_SS_p is not S_SS_q and owns_ss_p:
-                                    S_SS_p.delete()
-
-                                if _is_host_spill(S_SL_all):
-                                    S_SL_p = _slice_host_spill(S_SL_all, q_slot, q_slot + 1)
-                                    if _is_q_spill(S_SL_all):
-                                        _release_q_slice(S_SL_all, q_slot, q_slot + 1)
-                                    owns_sl_p = True
-                                else:
-                                    S_SL_p = S_SL_all if n_q_disk == 1 else S_SL_all[q_slot:q_slot + 1]
-                                    owns_sl_p = (S_SL_p is not S_SL_all)
-                                S_SL_q = _unpack_1q_gram(S_SL_p, basis_S, basis_L)
-                                if S_SL_p is not S_SL_q and owns_sl_p:
-                                    S_SL_p.delete()
-
-                                T_q, _, rep_q, ev_q = build_transfer(
-                                    S_SS_q, S_SL_q, mesh_xy, rcond=cfg.downfold_rcond,
-                                    print_fn=print_fn, announce=False,
-                                    batched_route=df_batched_route,
-                                )
-                                if S_SL_q is not S_SL_all:
-                                    S_SL_q.delete()
-                                reports[q_slot] = rep_q[0]
-                                ev_all[q_slot] = ev_q[0]
-                                ops_q = operands_fn(T_q, T_q)
-
-                                S_LL_q = None
-                                if cfg.report_residual:
-                                    if _is_host_spill(S_LL_all):
-                                        S_LL_p = _slice_host_spill(S_LL_all, q_slot, q_slot + 1)
-                                        if _is_q_spill(S_LL_all):
-                                            _release_q_slice(S_LL_all, q_slot, q_slot + 1)
-                                        owns_ll_p = True
-                                    else:
-                                        S_LL_p = S_LL_all if n_q_disk == 1 else S_LL_all[q_slot:q_slot + 1]
-                                        owns_ll_p = (S_LL_p is not S_LL_all)
-                                    S_LL_q = _unpack_1q_gram(S_LL_p, basis_L, basis_L)
-                                    if S_LL_p is not S_LL_q and owns_ll_p:
-                                        S_LL_p.delete()
-
-                                for name in present_names:
-                                    tok_cur = next_tok
-                                    next_tok = None
-                                    A_L_q = pf_by_name[name].get(tok_cur)
-                                    sched_idx += 1
-                                    if sched_idx < len(df_sched):
-                                        nq_s, n_nm = df_sched[sched_idx]
-                                        next_tok = pf_by_name[n_nm].submit(
-                                            offset=(nq_s, 0, 0),
-                                            valid_shape=(1, mu_L, mu_L),
-                                        )
-                                    A_S_q = project_fn(A_L_q, *ops_q)
-                                    A_S_q.block_until_ready()
-                                    if cfg.report_residual and name in res_names:
-                                        nL_val = float(np.asarray(jax.device_get(
-                                            observable_norm2(A_L_q, S_LL_q, mesh_xy)))[0])
-                                        nS_val = float(np.asarray(jax.device_get(
-                                            observable_norm2(A_S_q, S_SS_q, mesh_xy)))[0])
-                                        norms[name][0][q_slot] = nL_val
-                                        norms[name][1][q_slot] = nS_val
-                                        ratio = (nS_val / nL_val) if nL_val > 0.0 else np.nan
-                                        eps[name][q_slot] = (
-                                            float(np.sqrt(max(0.0, 1.0 - ratio)))
-                                            if np.isfinite(ratio) else np.nan
-                                        )
-                                    A_L_q.delete()
-                                    write_1q_face_sharded(
-                                        dst_io, name, A_S_q, mesh_xy,
-                                        offset_q=q_slot, valid_mu=mu_S, valid_nu=mu_S,
-                                    )
-                                    _safe_delete_written(A_S_q)
-
-                                if S_LL_q is not None and S_LL_q is not S_LL_all:
-                                    S_LL_q.delete()
-
-                                # While T_q is hot: transport q=0 head vector & wings, W0_lr, zeta_q
-                                if q_full == 0:
-                                    if g0_L_dev is not None:
-                                        g0_S_dev = transform_head_vector(g0_L_dev, T_q, 0, mesh_xy)
-                                    if (geom.get("head_wing_L") is not None
-                                            and geom.get("head_wing_R") is not None):
-                                        head_wing_L_S, head_wing_R_S = transform_head_wings(
-                                            geom["head_wing_L"], geom["head_wing_R"], T_q, mesh_xy,
-                                            mu_L_logical=mu_L, mu_S_logical=mu_S,
-                                            batched_route=df_batched_route,
-                                        )
-
-                                if lr_meta is not None and q_full in lr_slot_by_qfull:
-                                    lr_slot = lr_slot_by_qfull[q_full]
-                                    Ft_L_q = read_lr_channels_q_slice(
-                                        lr_reader, lr_slot, lr_meta["n_L"], mu_L, mu_L_pad, mesh_xy,
-                                        dtype=lr_meta["dtype"], partition_spec=P(None, None, "y"),
-                                    )
-                                    Ft_S_q = transform_lr_q_slice(Ft_L_q, T_q, mesh_xy)
-                                    Ft_L_q.delete()
-                                    dst_io.write_slab(
-                                        f"{LR_CHANNELS_GROUP}/Ft", Ft_S_q,
-                                        offset=(lr_slot, 0, 0),
-                                        global_shape=(int(lr_meta["n_q"]), int(lr_meta["n_L"]), mu_S),
-                                        valid_shape=(1, int(lr_meta["n_L"]), mu_S),
-                                    )
-                                    dst_io.sync_writes()
-                                    _safe_delete_written(Ft_S_q)
-
-                                if dst_zeta_io is not None and q_full in zeta_slot_by_qfull:
-                                    z_slot = zeta_slot_by_qfull[q_full]
-                                    g0_cap = _stream_transport_zeta_1q(
-                                        src_io=zl_src.slab_io,
-                                        src_dset=zl_src._zeta_dataset_name,
-                                        dst_io=dst_zeta_io,
-                                        dst_dset="zeta_q_G",
-                                        q_src=z_slot,
-                                        q_dst=z_slot,
-                                        T_all=T_q,
-                                        q_T_dev=zero_i32,
-                                        mu_L=mu_L,
-                                        mu_L_pad=mu_L_pad,
-                                        mu_S=mu_S,
-                                        ngkmax=zeta_ngkmax,
-                                        mesh_xy=mesh_xy,
-                                        contract_q=z_contract_q,
-                                        slice_g0=z_slice_g0,
-                                        capture_g0=(q_full == 0),
-                                    )
-                                    if q_full == 0 and g0_cap is not None:
-                                        g0_from_zeta = g0_cap
-
-                                T_q.delete()
-                                if S_SS_q is not S_SS_all:
-                                    S_SS_q.delete()
-                finally:
-                    _release_host_spill(S_SS_all)
-                    _release_host_spill(S_SL_all)
-                    _release_host_spill(S_LL_all)
-
-                # Write G0_mu_nu and W0_lr small metadata inside the same SlabIO session
-                if g0_S_dev is not None:
-                    dst_io.write_slab("G0_mu_nu", g0_S_dev, valid_shape=(mu_S,))
-                    dst_io.sync_writes()
-                if lr_meta is not None:
-                    for k_lr in ("P", "gvec", "v", "q_frac"):
-                        dst_io.write_attr(f"{LR_CHANNELS_GROUP}/{k_lr}", np.asarray(lr_meta[k_lr]))
-                    lr_attrs = {
-                        "n_z": int(lr_meta["n_z"]),
-                        "sys_dim": int(lr_meta["sys_dim"]),
-                        "head_kernel": str(lr_meta["head_kernel"]),
-                        "convention": "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega); "
-                                      "W0 = J + Ft^H [diag(1/v) - P]^-1 Ft (gw.lr_channels)",
-                    }
-                    lr_series = lr_meta.get("screening_diagrams") or w0_series
-                    if lr_series is not None:
-                        lr_attrs[W_SERIES_ATTR] = str(lr_series)
-                    dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_attrs)
-            if zl_src is not None:
-                try:
-                    zl_src.close()
-                finally:
-                    zl_src = None
-
-        # Free fit-window psi buffers now
-        psi_L_nmu_win.delete()
-        if psi_L_mun_win is not None:
-            psi_L_mun_win.delete()
-        psi_S_nmu_win.delete()
-        psi_S_mun_win.delete()
-
-        # Report ranks & check constant rank across q
-        announce_ranks(reports, cfg.downfold_rcond, mu_S_pad, print_fn, ev=ev_all)
-        rank_per_q = np.array([r.rank_criterion for r in reports], dtype=np.int64)
-        kappa_per_q = np.array(
-            [r.kappa_eff if r.kappa_eff is not None else np.nan for r in reports],
-            dtype=np.float64,
-        )
-        record_kept_rank(sel, reports[0])
-        if rank_per_q.size > 1 and int(rank_per_q.max() - rank_per_q.min()) > 0:
-            log.warning(
-                f"retained rank varies across q ({int(rank_per_q.min())}..{int(rank_per_q.max())})",
-                extra=message(
-                    "downfold_rank_varies_across_q",
-                    found=("retained rank", f"min {int(rank_per_q.min())}, max {int(rank_per_q.max())} (rcond={cfg.downfold_rcond:g})"),
-                    needs="uniform retained rank across q for smooth Wigner-Seitz srlr interpolation",
-                    fix="raise mu_small or adjust downfold_rcond if fine-grid srlr degrades",
-                ),
-            )
-
-        if cfg.report_residual:
-            _announce_residual(eps, print_fn)
-            finite_worst = [float(np.nanmax(v)) for v in eps.values() if np.any(np.isfinite(v))]
-            worst_eps = max(finite_worst) if finite_worst else float("nan")
-            if (cfg.residual_refuse_above is not None
-                    and np.isfinite(worst_eps)
-                    and worst_eps > float(cfg.residual_refuse_above)):
-                def _cleanup_refused_out() -> None:
-                    if os.path.exists(out_file):
-                        os.remove(out_file)
-
-                rank0_transaction(
-                    out_file, stage="downfold.refuse_cleanup", write=_cleanup_refused_out,
-                )
-                raise ValueError(
-                    f"GATE downfold_residual_above_limit: got: worst eps_W={worst_eps:.3e}; "
-                    f"want: <= {float(cfg.residual_refuse_above):g}; "
-                    "why: residual_refuse_above tripped; "
-                    "fix: raise mu_small or lower downfold_rcond."
-                )
-
-        # Gather g0_S on host BEFORE rank-0 block (collective safety!)
-        g0_S_host = (
-            np.asarray(gather_to_host(g0_S_dev)).ravel()
-            if g0_S_dev is not None else None
-        )
-        if g0_S_dev is not None:
-            g0_S_dev.delete()
-        if g0_L_dev is not None:
-            g0_L_dev.delete()
-
-        # Mark zeta done & check g0 parity (rank0_transaction propagates errors to peers)
-        if out_zeta_path:
-            def _mark_and_gate_zeta() -> None:
-                mark_zeta_done(out_zeta_path)
-                _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn)
-
-            rank0_transaction(
-                out_zeta_path, stage="downfold.zeta_done", write=_mark_and_gate_zeta,
-            )
-
-        emit_row(
-            "projected",
-            f"{len(geom['present'])} tensors over {n_q_disk} q "
-            f"(W0_lr={'yes' if lr_meta is not None else 'no'}, "
-            f"wings={'yes' if (head_wing_L_S is not None and head_wing_R_S is not None) else 'no'})",
-        )
-        stg.result(
-            f"{len(geom['present'])} tensors over {n_q_disk} q "
-            f"(rank {int(rank_per_q.min())}..{int(rank_per_q.max())})"
-        )
-
-        # ---- Stage 5: Child bundle, provenance & BSE deck ----------------
-        stg.begin(5, "Child bundle, provenance & BSE deck", name="downfold.stage_finalize")
-        # Write child centroid file & compute centroids_charge_md5 directly (no zeta_q.h5 needed!)
-        child_cent_file = os.path.join(tmp_dir, f"centroids_frac_{mu_S}_downfold.txt")
-        child_md5 = _centroid_table_md5(indices_S, lattice_S, fft_grid)
-
-        def _write_child_centroids_rank0() -> None:
-            write_centroid_file(
-                child_cent_file, indices_S, lattice_S, fft_grid,
-                header=_TABLE_HEADER + f"downfold ({mode}, mu_S={mu_S}) from {src}",
-            )
-
-        rank0_transaction(
-            child_cent_file, stage="downfold.child_centroids", write=_write_child_centroids_rank0,
-        )
-
-        # ---- Stage 7: ONE consolidated rank-0 metadata/provenance/q_irr transaction ----
-        def _finalize_child_bundle():
-            with open_h5_settled(out_file, "a") as f:
-                set_commit_state(f, False)
-                f.attrs["centroids_charge_md5"] = child_md5
-                w0_prov = geom.get("w0_provenance") or {}
-                if w0_prov.get("gw") is not None:
-                    f.attrs["gw_screening_diagrams"] = str(w0_prov["gw"])
-                if w0_prov.get("gw_compute_mode") is not None:
-                    f.attrs["gw_compute_mode"] = str(w0_prov["gw_compute_mode"])
-
-                # Head scalars & S_cart_head (warn explicitly on any missing parent group)
-                _missing_head_groups = []
-                if geom.get("vhead") is not None:
-                    if "vhead" in f:
-                        del f["vhead"]
-                    f.create_dataset("vhead", data=np.asarray(geom["vhead"]))
+                g0_attrs = None
+                if g0_L_dev is not None:
+                    g0_attrs = _shape_receipt_attrs((mu_S_pad,), (mu_S,), axis_receipts=[(0, mu_S_tag)])
                 else:
-                    _missing_head_groups.append("vhead")
-                if geom.get("whead") is not None:
-                    if "whead" in f:
-                        del f["whead"]
-                    ds_wh = f.create_dataset("whead", data=np.asarray(geom["whead"]))
-                    if geom.get("omega_grid") is not None:
-                        ds_wh.attrs["omega_grid"] = np.asarray(geom["omega_grid"])
-                    wh_series = w0_prov.get("whead") or w0_series
-                    if wh_series is not None:
-                        ds_wh.attrs[W_SERIES_ATTR] = str(wh_series)
-                else:
-                    _missing_head_groups.append("whead")
-                if geom.get("S_cart") is not None:
-                    if "S_cart_head" in f:
-                        del f["S_cart_head"]
-                    f.create_dataset("S_cart_head", data=np.asarray(geom["S_cart"]))
-                else:
-                    _missing_head_groups.append("S_cart_head")
-
-                # Head wings (if present)
-                if head_wing_L_S is not None and head_wing_R_S is not None:
-                    if geom.get("S_cart_direct") is not None:
-                        if "S_cart_head_direct" in f:
-                            del f["S_cart_head_direct"]
-                        ds_sd = f.create_dataset("S_cart_head_direct",
-                                                 data=np.asarray(geom["S_cart_direct"], dtype=np.complex128))
-                        ds_sd.attrs["omega_ry"] = 0.0
-                        ds_sd.attrs["convention"] = "cartesian_q2_coefficient_direct"
-                    for wname, wdata, conv in (
-                        ("head_wing_L", head_wing_L_S,
-                         "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
-                         "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega"),
-                        ("head_wing_R", head_wing_R_S,
-                         "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"),
-                    ):
-                        if wname in f:
-                            del f[wname]
-                        dsw = f.create_dataset(wname, data=np.asarray(wdata, dtype=np.complex128))
-                        dsw.attrs["omega_ry"] = 0.0
-                        dsw.attrs["convention"] = conv
-                else:
-                    _missing_head_groups.append("head_wing_L/R")
-                if _missing_head_groups:
                     log.warning(
-                        f"  [downfold] parent restart {os.path.basename(src)} lacked "
-                        f"{', '.join(_missing_head_groups)}; omitted from child bundle.",
+                        f"  [downfold] parent restart {os.path.basename(src)} lacks G0_mu_nu; "
+                        "child bundle will omit G0_mu_nu (downstream BSE q=0 head may refuse).",
                         extra=message(
-                            "downfold_parent_missing_head_groups",
-                            found=("missing parent head/wing groups", ", ".join(_missing_head_groups)),
-                            needs="vhead, whead, S_cart_head, and head_wing_L/R for complete BSE q=0 head transport",
-                            fix="check parent GW restart if downstream BSE requires these head/wing groups",
+                            "downfold_parent_missing_g0",
+                            found=("G0_mu_nu", "absent in parent restart"),
+                            needs="G0_mu_nu in parent restart for BSE q=0 head correction",
+                            fix="verify parent Stage 1 restart wrote G0_mu_nu",
                         ),
                     )
 
-                # Native Q_ibz wedge stamps on V_qmunu, W0_qmunu, and _nohead twins
-                if store_child_wedge and child_qirr_tables is not None:
-                    for name in geom["present"]:
-                        stamp_qirr_tensor(
-                            f, name, tables=child_qirr_tables,
-                            closure_verdict=closure_verdict,
-                            n_rmu_logical=mu_S, data_ready=True,
-                        )
-
-                # Downfold provenance group
-                if "downfold_provenance" in f:
-                    del f["downfold_provenance"]
-                g = f.create_group("downfold_provenance")
-                g.attrs["downfold_provenance_version"] = np.int64(DOWNFOLD_PROVENANCE_VERSION)
-                g.attrs["mode"] = mode
-                g.attrs["plan"] = str(getattr(cfg, "plan", "auto"))
-                g.attrs["q_storage"] = "ibz" if store_child_wedge else "full_bz"
-                g.attrs["parent_file"] = str(src)
-                g.attrs["parent_mu"] = np.int64(mu_L)
-                g.attrs["mu_small"] = np.int64(mu_S)
-                g.attrs["downfold_rcond"] = np.float64(cfg.downfold_rcond)
-                g.attrs["downfold_select_tol"] = np.float64(sel.select_tol)
-                g.attrs["window"] = np.asarray(
-                    [window.left[0], window.left[1], window.right[0], window.right[1]],
-                    dtype=np.int64,
-                )
-                g.attrs["psi_populated_band_range"] = np.asarray(
-                    ([b_lo, b_hi] if mode == "overlap" else [pop_lo, pop_hi]),
-                    dtype=np.int64,
-                )
-                g.attrs["eigen_rank_pool"] = np.int64(sel.eigen_rank_pool)
-                g.attrs["select_rank"] = np.int64(sel.select_rank)
-                g.attrs["eigen_rank_kept"] = np.int64(sel.eigen_rank_kept)
-                g.attrs["r19_anchor"] = R19_ANCHOR
-                g.attrs["mu_small_requested"] = np.int64(sel.mu_small_requested)
-                g.attrs["selection_granularity"] = ("orbit" if sel.orbit_mode else "point")
-                g.attrs["centroids_file"] = str(os.path.abspath(child_cent_file))
-                g.attrs["centroids_charge_md5"] = child_md5
-                if parent_cent_path:
-                    g.attrs["parent_centroids_file"] = str(os.path.abspath(parent_cent_path))
-                    if os.path.isfile(parent_cent_path):
-                        g.attrs["parent_centroids_md5"] = _md5(parent_cent_path)
-                if out_zeta_path:
-                    g.attrs["zeta_file"] = str(os.path.abspath(out_zeta_path))
                 if lr_meta is not None:
-                    g.attrs["w0_lr_source"] = str(os.path.abspath(lr_src_path))
-                if geom.get("centroids_charge_md5") is not None:
-                    g.attrs["parent_centroids_charge_md5"] = str(geom["centroids_charge_md5"])
-                g.create_dataset("keep_idx", data=np.asarray(keep_idx, dtype=np.int64))
-                g.create_dataset("retained_rank_per_q", data=np.asarray(rank_per_q, dtype=np.int64))
-                g.create_dataset("kappa_eff_per_q", data=np.asarray(kappa_per_q, dtype=np.float64))
-                for name, e in eps.items():
-                    g.create_dataset(f"eps_w_{name}", data=np.asarray(e, dtype=np.float64))
-                set_commit_state(f, True)
+                    dst_io.create_dataset(
+                        f"{LR_CHANNELS_GROUP}/Ft",
+                        shape=(int(lr_meta["n_q"]), int(lr_meta["n_L"]), mu_S),
+                        dtype=np.complex128,
+                        early_alloc=True,
+                    )
+                    _contig_targets.append(f"{LR_CHANNELS_GROUP}/Ft")
 
-        rank0_transaction(out_file, stage="downfold.finalize", write=_finalize_child_bundle)
+                # Prepare pure-POSIX async_contig writes ONCE across all large child datasets
+                if _contig_targets and hasattr(dst_io, "prepare_contig_write"):
+                    dst_io.prepare_contig_write(tuple(_contig_targets))
 
-        # Auto-stage ready-to-run bse.in
+                # Write child psi_parent_y in dynamic <= 256 MiB/rank strips in BOTH overlap & cur modes
+                with timing.section("downfold.write_psi", announce=True, label="write child psi_parent_y"):
+                    b_div = int(np.lcm(px_m, py_m))
+                    if mode == "overlap":
+                        nb_win_w = int(b_hi - b_lo)
+                        per_band_ov = max(1, (nk_parent * ns * mu_S_pad * 16) // world_m)
+                        b_chunk_ov = max(
+                            b_div,
+                            (max(1, _PSI_WRITE_STRIP_BYTES // per_band_ov) // b_div) * b_div,
+                        )
+                        if nb_win_w <= b_chunk_ov:
+                            dst_io.write_slab(
+                                "psi_parent_y", psi_S_nmu_win_canon,
+                                offset=(0, b_lo - b0_parent, 0, 0),
+                                global_shape=(nk_parent, nb_parent, ns, mu_S),
+                                valid_shape=(nk_parent, nb_win_w, ns, mu_S),
+                                async_contig=True,
+                                overlap=True,
+                                delete=False,
+                            )
+                            if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                                dst_io.sync_writes()
+                        else:
+                            for bc0 in range(0, nb_win_w, b_chunk_ov):
+                                bc1 = min(nb_win_w, bc0 + b_chunk_ov)
+                                n_loc = bc1 - bc0
+                                n_pad_c = int(padded_axis(n_loc, b_div, name="overlap psi chunk").carrier)
+                                psi_c_ov = _slice_band_window_nmu_program(
+                                    mesh_xy, bc0, bc1, n_pad_c,
+                                )(psi_S_nmu_win_canon)
+                                use_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                                dst_io.write_slab(
+                                    "psi_parent_y", psi_c_ov,
+                                    offset=(0, b_lo - b0_parent + bc0, 0, 0),
+                                    global_shape=(nk_parent, nb_parent, ns, mu_S),
+                                    valid_shape=(nk_parent, n_loc, ns, mu_S),
+                                    async_contig=True,
+                                    overlap=True,
+                                    delete=use_del,
+                                )
+                                if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                                    dst_io.sync_writes()
+                                    psi_c_ov.delete()
+                        if psi_S_nmu_win is not psi_S_nmu_win_canon:
+                            psi_S_nmu_win_canon.delete()
+                        psi_S_nmu_win_canon = None
+                    else:
+                        per_band_cur = max(1, (nk_parent * ns * (mu_L_pad + mu_S_pad) * 16) // world_m)
+                        b_chunk = max(
+                            b_div,
+                            (max(1, _PSI_WRITE_STRIP_BYTES // per_band_cur) // b_div) * b_div,
+                        )
+                        pop_rel_lo = int(pop_lo - b0_parent)
+                        pop_rel_hi = int(pop_hi - b0_parent)
+                        for bc0 in range(pop_rel_lo, pop_rel_hi, b_chunk):
+                            bc1 = min(pop_rel_hi, bc0 + b_chunk)
+                            n_loc = bc1 - bc0
+                            n_pad_c = int(padded_axis(n_loc, b_div, name="cur psi chunk").carrier)
+                            psi_c_L = src_io.read_slab(
+                                "psi_parent_y",
+                                shape=(nk_parent, n_pad_c, ns, mu_L_pad),
+                                valid_shape=(nk_parent, n_loc, ns, mu_L),
+                                offset=(0, bc0, 0, 0),
+                                dtype=np.complex128,
+                                mesh=mesh_xy,
+                                partition_spec=P(None, "x", None, "y"),
+                            )
+                            psi_c_S = slice_psi_chunk_y(psi_c_L, keep_idx, mu_S_pad, mesh_xy)
+                            psi_c_L.delete()
+                            use_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                            dst_io.write_slab(
+                                "psi_parent_y", psi_c_S,
+                                offset=(0, bc0, 0, 0),
+                                global_shape=(nk_parent, nb_parent, ns, mu_S),
+                                valid_shape=(nk_parent, n_loc, ns, mu_S),
+                                async_contig=True,
+                                overlap=True,
+                                delete=use_del,
+                            )
+                            if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                                dst_io.sync_writes()
+                                psi_c_S.delete()
+
+                # Optional external lr_io & dst_zeta_io handles (ExitStack guarantees
+                # exception propagation onto dst_zeta_io._context_error and zero fd leaks).
+                with contextlib.ExitStack() as _io_stack:
+                    ext_lr_io = (
+                        _io_stack.enter_context(SlabIO(lr_src_path, mode="r", mesh=mesh_xy))
+                        if (lr_meta is not None and os.path.abspath(lr_src_path) != os.path.abspath(src))
+                        else None
+                    )
+                    dst_zeta_io = (
+                        _io_stack.enter_context(SlabIO(staging_zeta, mode="a", mesh=mesh_xy))
+                        if (zl_src is not None and staging_zeta)
+                        else None
+                    )
+                    if dst_zeta_io is not None:
+                        dst_zeta_io.create_dataset(
+                            "zeta_q_G",
+                            shape=(zeta_nq, mu_S, zeta_ngkmax),
+                            dtype=np.complex128,
+                            early_alloc=True,
+                        )
+                        if hasattr(dst_zeta_io, "prepare_contig_write"):
+                            dst_zeta_io.prepare_contig_write(("zeta_q_G",))
+                        z_contract_q, z_slice_g0 = _downfold_zeta_kernels(mesh_xy, mu_L)
+                        rep_sh = NamedSharding(mesh_xy, P())
+                        zero_i32 = device_put_process_local(np.int32(0), rep_sh)
+
+                    lr_reader = ext_lr_io if ext_lr_io is not None else src_io
+                    ft_fin_fn = (
+                        _all_finite_program(
+                            mesh_xy,
+                            P(None, None, ("x", "y")) if (mu_S_pad % world_m == 0) else P(None, None, None),
+                        )
+                        if lr_meta is not None else None
+                    )
+
+                    # ---- THE FUSED 1-q Q_ibz STREAMING LOOP ------------------
+                    # Hoist pair_density_gram_parent ONCE across all q_slots_full
+                    # into QHostSpill or QDiskSpill (1x psi_parent + host-RAM tiering).
+                    from common.collectives import (
+                        is_q_spill as _is_q_spill,
+                        is_host_spill as _is_host_spill,
+                        release_host_spill as _release_host_spill,
+                        release_q_slice as _release_q_slice,
+                        slice_host_spill as _slice_host_spill,
+                    )
+                    from file_io.restart_bundle import write_1q_face_sharded
+                    _gram_spill = bool(n_q_disk > 1)
+                    if _gram_spill:
+                        _ss_qm = float(n_q_disk * int(basis_S.n_packed) * int(basis_S.n_packed) * 16) / float(world_m)
+                        _sl_qm = float(n_q_disk * int(basis_S.n_packed) * int(basis_L.n_packed) * 16) / float(world_m)
+                        _ll_qm = (
+                            float(n_q_disk * int(basis_L.n_packed) * int(basis_L.n_packed) * 16) / float(world_m)
+                            if cfg.report_residual else 0.0
+                        )
+                        _disk_ss = _should_use_disk_q_spill_for_downfold(_ss_qm, mesh_xy, live_host_bytes=0.0)
+                        _live_h = 0.0 if _disk_ss else _ss_qm
+                        _disk_sl = _should_use_disk_q_spill_for_downfold(_sl_qm, mesh_xy, live_host_bytes=_live_h)
+                        _live_h += 0.0 if _disk_sl else _sl_qm
+                        _disk_ll = (
+                            _should_use_disk_q_spill_for_downfold(_ll_qm, mesh_xy, live_host_bytes=_live_h)
+                            if cfg.report_residual else False
+                        )
+                    else:
+                        _disk_ss = _disk_sl = _disk_ll = False
+                    S_SS_all = None
+                    S_SL_all = None
+                    S_LL_all = None
+                    try:
+                        with timing.section("downfold.gram_hoisted", announce=True,
+                                            label=f"hoisted pair-density Grams ({n_q_disk} q)"):
+                            S_SS_all = _pair_density_gram_parent_hoisted(
+                                (None if single_face_ok else psi_S_mun_win),
+                                psi_S_nmu_win, window,
+                                left_plan=plan_S, right_plan=plan_S,
+                                kgrid=kgrid, mesh_xy=mesh_xy,
+                                q_rows=q_slots_full, band_offset=b_lo,
+                                return_q_host_spill=_gram_spill,
+                                use_disk_spill=_disk_ss,
+                                disk_spill_dir=tmp_dir,
+                            )
+                            S_SL_all = _pair_density_gram_parent_hoisted(
+                                (psi_S_nmu_win if single_face_ok else psi_S_mun_win),
+                                psi_L_nmu_win, window,
+                                left_plan=plan_S, right_plan=plan_L,
+                                kgrid=kgrid, mesh_xy=mesh_xy,
+                                q_rows=q_slots_full, band_offset=b_lo,
+                                return_q_host_spill=_gram_spill,
+                                use_disk_spill=_disk_sl,
+                                disk_spill_dir=tmp_dir,
+                            )
+                            if cfg.report_residual:
+                                S_LL_all = _pair_density_gram_parent_hoisted(
+                                    (None if single_face_ok else psi_L_mun_win),
+                                    psi_L_nmu_win, window,
+                                    left_plan=plan_L, right_plan=plan_L,
+                                    kgrid=kgrid, mesh_xy=mesh_xy,
+                                    q_rows=q_slots_full, band_offset=b_lo,
+                                    return_q_host_spill=_gram_spill,
+                                    use_disk_spill=_disk_ll,
+                                    disk_spill_dir=tmp_dir,
+                                )
+
+                        with timing.section("downfold.transfer_1q", announce=True,
+                                            label=f"1-q streaming transfer ({n_q_disk} q)"):
+                            present_names = tuple(geom["present"])
+                            from common.gpu_utils import host_bytes_per_process
+                            _raw_pf_avail = float(host_bytes_per_process(0.9))
+                            _df_pf_avail = (
+                                _raw_pf_avail / float(max(1, len(present_names)))
+                                if (math.isfinite(_raw_pf_avail) and _raw_pf_avail < 1e18)
+                                else None
+                            )
+                            _df_pf_threads = max(1, 4 // max(1, len(present_names)))
+                            df_sched = [
+                                (qs, nm)
+                                for qs in range(n_q_disk)
+                                for nm in present_names
+                            ]
+                            with contextlib.ExitStack() as pf_stack:
+                                pf_by_name = {
+                                    nm: pf_stack.enter_context(
+                                        src_io.open_prefetch(
+                                            nm,
+                                            partition_spec=P(None, "x", "y"),
+                                            shard_shape=(1, mu_L_pad, mu_L_pad),
+                                            dtype=np.complex128,
+                                            max_inflight=1,
+                                            io_threads=_df_pf_threads,
+                                            host_avail_bytes=_df_pf_avail,
+                                        )
+                                    )
+                                    for nm in present_names
+                                }
+                                next_tok = None
+                                if df_sched:
+                                    qs0, nm0 = df_sched[0]
+                                    next_tok = pf_by_name[nm0].submit(
+                                        offset=(qs0, 0, 0),
+                                        valid_shape=(1, mu_L, mu_L),
+                                    )
+                                sched_idx = 0
+                                for q_slot in range(n_q_disk):
+                                    q_full = int(q_slots_full[q_slot])
+
+                                    if _is_host_spill(S_SS_all):
+                                        S_SS_p = _slice_host_spill(S_SS_all, q_slot, q_slot + 1)
+                                        if _is_q_spill(S_SS_all):
+                                            _release_q_slice(S_SS_all, q_slot, q_slot + 1)
+                                        owns_ss_p = True
+                                    else:
+                                        S_SS_p = S_SS_all if n_q_disk == 1 else S_SS_all[q_slot:q_slot + 1]
+                                        owns_ss_p = (S_SS_p is not S_SS_all)
+                                    S_SS_q = _unpack_1q_gram(S_SS_p, basis_S, basis_S)
+                                    if S_SS_p is not S_SS_q and owns_ss_p:
+                                        S_SS_p.delete()
+
+                                    if _is_host_spill(S_SL_all):
+                                        S_SL_p = _slice_host_spill(S_SL_all, q_slot, q_slot + 1)
+                                        if _is_q_spill(S_SL_all):
+                                            _release_q_slice(S_SL_all, q_slot, q_slot + 1)
+                                        owns_sl_p = True
+                                    else:
+                                        S_SL_p = S_SL_all if n_q_disk == 1 else S_SL_all[q_slot:q_slot + 1]
+                                        owns_sl_p = (S_SL_p is not S_SL_all)
+                                    S_SL_q = _unpack_1q_gram(S_SL_p, basis_S, basis_L)
+                                    if S_SL_p is not S_SL_q and owns_sl_p:
+                                        S_SL_p.delete()
+
+                                    T_q, _, rep_q, ev_q = build_transfer(
+                                        S_SS_q, S_SL_q, mesh_xy, rcond=cfg.downfold_rcond,
+                                        print_fn=print_fn, announce=False,
+                                        **_bt_linalg_kw,
+                                    )
+                                    if S_SL_q is not S_SL_all:
+                                        S_SL_q.delete()
+                                    reports[q_slot] = rep_q[0]
+                                    ev_all[q_slot] = ev_q[0]
+                                    ops_q = operands_fn(T_q, T_q)
+
+                                    # At q=0, transport head vector & head wings BEFORE projecting
+                                    # W0_qmunu so we can verify L_S W_S(0) R_S == L_L W_L(0) R_L
+                                    # while W_L(0) and W_S(0) are both live on GPU.
+                                    L_L_dev = R_L_dev = L_S_dev = R_S_dev = None
+                                    L_proj_dev = R_proj_dev = wing_err_dev = None
+                                    if q_full == 0:
+                                        if g0_L_dev is not None:
+                                            g0_S_dev = transform_head_vector(g0_L_dev, T_q, 0, mesh_xy)
+                                            g0_S_host = np.asarray(
+                                                gather_to_host(g0_S_dev), dtype=np.complex128
+                                            ).ravel()
+                                            g0_S_dev.delete()
+                                            g0_S_dev = None
+                                            if not np.all(np.isfinite(g0_S_host[:mu_S])):
+                                                raise ValueError(
+                                                    "GATE downfold_nonfinite: got: non-finite entries in "
+                                                    "downfolded G0_mu_nu at q=0; want: all finite; "
+                                                    "why: NaN/Inf in G0_mu_nu corrupts BSE q=0 head; "
+                                                    "fix: inspect parent G0_mu_nu and transfer solve."
+                                                )
+                                        if (geom.get("head_wing_L") is not None
+                                                and geom.get("head_wing_R") is not None):
+                                            head_wing_L_S, head_wing_R_S = transform_head_wings(
+                                                geom["head_wing_L"], geom["head_wing_R"], T_q, mesh_xy,
+                                                mu_L_logical=mu_L, mu_S_logical=mu_S,
+                                                **_hw_linalg_kw,
+                                            )
+                                            if not (np.all(np.isfinite(head_wing_L_S))
+                                                    and np.all(np.isfinite(head_wing_R_S))):
+                                                raise ValueError(
+                                                    "GATE downfold_nonfinite: got: non-finite entries in "
+                                                    "downfolded head_wing_L/R at q=0; want: all finite; "
+                                                    "why: NaN/Inf in head wings corrupts q->0 head/wings; "
+                                                    "fix: inspect parent head_wing_L/R and transfer solve."
+                                                )
+                                            L_L_pad = np.zeros((3, mu_L_pad), dtype=np.complex128)
+                                            R_L_pad = np.zeros((mu_L_pad, 3), dtype=np.complex128)
+                                            L_L_pad[:, :mu_L] = np.asarray(geom["head_wing_L"], dtype=np.complex128)[:, :mu_L]
+                                            R_L_pad[:mu_L, :] = np.asarray(geom["head_wing_R"], dtype=np.complex128)[:mu_L, :]
+                                            L_S_pad = np.zeros((3, mu_S_pad), dtype=np.complex128)
+                                            R_S_pad = np.zeros((mu_S_pad, 3), dtype=np.complex128)
+                                            L_S_pad[:, :mu_S] = np.asarray(head_wing_L_S, dtype=np.complex128)[:, :mu_S]
+                                            R_S_pad[:mu_S, :] = np.asarray(head_wing_R_S, dtype=np.complex128)[:mu_S, :]
+                                            sh_lx = NamedSharding(mesh_xy, P(None, "x") if px_m == py_m else P())
+                                            sh_ry = NamedSharding(mesh_xy, P("y", None) if px_m == py_m else P())
+                                            L_L_dev = device_put_process_local(L_L_pad, sh_lx)
+                                            R_L_dev = device_put_process_local(R_L_pad, sh_ry)
+                                            L_S_dev = device_put_process_local(L_S_pad, sh_lx)
+                                            R_S_dev = device_put_process_local(R_S_pad, sh_ry)
+                                            L_proj_dev, R_proj_dev, wing_err_dev = wing_proj_fn(
+                                                T_q, L_S_dev, R_S_dev, L_L_dev, R_L_dev,
+                                            )
+
+                                    S_LL_q = None
+                                    if cfg.report_residual:
+                                        if _is_host_spill(S_LL_all):
+                                            S_LL_p = _slice_host_spill(S_LL_all, q_slot, q_slot + 1)
+                                            if _is_q_spill(S_LL_all):
+                                                _release_q_slice(S_LL_all, q_slot, q_slot + 1)
+                                            owns_ll_p = True
+                                        else:
+                                            S_LL_p = S_LL_all if n_q_disk == 1 else S_LL_all[q_slot:q_slot + 1]
+                                            owns_ll_p = (S_LL_p is not S_LL_all)
+                                        S_LL_q = _unpack_1q_gram(S_LL_p, basis_L, basis_L)
+                                        if S_LL_p is not S_LL_q and owns_ll_p:
+                                            S_LL_p.delete()
+
+                                    try:
+                                        for name in present_names:
+                                            tok_cur = next_tok
+                                            next_tok = None
+                                            A_L_q = pf_by_name[name].get(tok_cur)
+                                            sched_idx += 1
+                                            if sched_idx < len(df_sched):
+                                                nq_s, n_nm = df_sched[sched_idx]
+                                                next_tok = pf_by_name[n_nm].submit(
+                                                    offset=(nq_s, 0, 0),
+                                                    valid_shape=(1, mu_L, mu_L),
+                                                )
+                                            A_S_q = project_fn(A_L_q, *ops_q)
+                                            fin_dev, herm_dev, abs_dev = check_face_fn(A_S_q)
+                                            want_res = bool(cfg.report_residual and name in res_names)
+                                            want_fold = bool(
+                                                q_full == 0 and name == "W0_qmunu"
+                                                and L_L_dev is not None and L_S_dev is not None
+                                            )
+                                            if want_res:
+                                                nL_dev = observable_norm2(A_L_q, S_LL_q, mesh_xy)
+                                                nS_dev = observable_norm2(A_S_q, S_SS_q, mesh_xy)
+                                            else:
+                                                nL_dev = nS_dev = None
+                                            if want_fold:
+                                                fold_L_dev = fold_fn(A_L_q, L_L_dev, R_L_dev)
+                                                fold_L_proj_dev = fold_fn(A_L_q, L_proj_dev, R_proj_dev)
+                                                fold_S_dev = fold_fn(A_S_q, L_S_dev, R_S_dev)
+                                            else:
+                                                fold_L_dev = fold_L_proj_dev = fold_S_dev = None
+
+                                            # Single paired device_get for face gates + residual norms + head-wing fold
+                                            pull_items = [fin_dev, herm_dev, abs_dev]
+                                            if want_res:
+                                                pull_items.extend([nL_dev, nS_dev])
+                                            if want_fold:
+                                                pull_items.extend([fold_L_dev, fold_L_proj_dev, fold_S_dev, wing_err_dev])
+                                            pulled = jax.device_get(tuple(pull_items))
+                                            for _d in pull_items:
+                                                if isinstance(_d, jax.Array) and not _d.is_deleted():
+                                                    _d.delete()
+                                            if want_fold:
+                                                wing_err_dev = None
+                                            fin_h = int(np.asarray(pulled[0]))
+                                            herm_h = float(np.asarray(pulled[1]))
+                                            abs_h = float(np.asarray(pulled[2]))
+                                            p_idx = 3
+                                            if want_res:
+                                                nL_val = float(np.asarray(pulled[p_idx])[0])
+                                                nS_val = float(np.asarray(pulled[p_idx + 1])[0])
+                                                p_idx += 2
+                                                norms[name][0][q_slot] = nL_val
+                                                norms[name][1][q_slot] = nS_val
+                                                ratio = (nS_val / nL_val) if nL_val > 0.0 else np.nan
+                                                eps[name][q_slot] = (
+                                                    float(np.sqrt(max(0.0, 1.0 - ratio)))
+                                                    if np.isfinite(ratio) else np.nan
+                                                )
+                                            if want_fold:
+                                                fold_L_h = np.asarray(pulled[p_idx], dtype=np.complex128)
+                                                fold_L_proj_h = np.asarray(pulled[p_idx + 1], dtype=np.complex128)
+                                                fold_S_h = np.asarray(pulled[p_idx + 2], dtype=np.complex128)
+                                                wing_proj_err = float(np.asarray(pulled[p_idx + 3]))
+                                            else:
+                                                fold_L_h = fold_L_proj_h = fold_S_h = None
+                                                wing_proj_err = 0.0
+
+                                            A_L_q.delete()
+
+                                            if not fin_h or not math.isfinite(herm_h) or not math.isfinite(abs_h):
+                                                A_S_q.delete()
+                                                raise ValueError(
+                                                    f"GATE downfold_nonfinite: got: non-finite entries in projected "
+                                                    f"{name} at q_slot={q_slot} (q_full={q_full}); want: all finite; "
+                                                    "why: NaN/Inf in projected interaction would corrupt the child bundle; "
+                                                    "fix: inspect parent tensor and transfer conditioning."
+                                                )
+                                            if herm_h > _FACE_HERM_REL_TOL * max(abs_h, 1.0):
+                                                A_S_q.delete()
+                                                raise ValueError(
+                                                    f"GATE downfold_non_hermitian: got: projected {name} at "
+                                                    f"q_slot={q_slot} (q_full={q_full}) has max|A-A^H|={herm_h:.3e} "
+                                                    f"(max|A|={abs_h:.3e}, rel={herm_h / max(abs_h, 1e-300):.3e} > "
+                                                    f"{_FACE_HERM_REL_TOL:g}); want: Hermitian static V/W0; "
+                                                    "why: congruence T A T^H must preserve Hermiticity; "
+                                                    "fix: verify parent V/W0 Hermiticity and downfold transfer."
+                                                )
+                                            if want_fold:
+                                                if not (
+                                                    np.all(np.isfinite(fold_L_h))
+                                                    and np.all(np.isfinite(fold_L_proj_h))
+                                                    and np.all(np.isfinite(fold_S_h))
+                                                    and math.isfinite(wing_proj_err)
+                                                ):
+                                                    A_S_q.delete()
+                                                    raise ValueError(
+                                                        "GATE downfold_nonfinite: got: non-finite q=0 head-wing "
+                                                        "Schur fold L W(0) R; want: finite 3x3 fold tensor."
+                                                    )
+                                                alg_denom = max(float(np.linalg.norm(fold_L_proj_h)), 1e-30)
+                                                rel_alg = float(np.linalg.norm(fold_S_h - fold_L_proj_h)) / alg_denom
+                                                raw_denom = max(float(np.linalg.norm(fold_L_h)), 1e-30)
+                                                rel_raw = float(np.linalg.norm(fold_S_h - fold_L_h)) / raw_denom
+                                                if not math.isfinite(rel_alg) or rel_alg > _HEAD_WING_FOLD_TOL:
+                                                    A_S_q.delete()
+                                                    raise ValueError(
+                                                        f"GATE downfold_head_wing_fold_mismatch: got: q=0 algebraic "
+                                                        f"Schur fold rel diff ||L_S W_S(0) R_S - (L_S T_0) W_L(0) (T_0^H R_S)|| "
+                                                        f"/ ref = {rel_alg:.3e}; want: <= {_HEAD_WING_FOLD_TOL:g}; "
+                                                        "why: covariant head-wing transport violated congruence identity; "
+                                                        "fix: inspect W0_qmunu(0), head_wing_L/R, and transfer solve."
+                                                    )
+                                                if wing_proj_err <= _HEAD_WING_FOLD_TOL and (
+                                                    not math.isfinite(rel_raw) or rel_raw > _HEAD_WING_FOLD_TOL
+                                                ):
+                                                    A_S_q.delete()
+                                                    raise ValueError(
+                                                        f"GATE downfold_head_wing_fold_mismatch: got: q=0 exact-span "
+                                                        f"Schur fold rel diff ||L_S W_S(0) R_S - L_L W_L(0) R_L|| / "
+                                                        f"||L_L W_L(0) R_L|| = {rel_raw:.3e} (wing_proj_err={wing_proj_err:.3e}); "
+                                                        f"want: <= {_HEAD_WING_FOLD_TOL:g}; "
+                                                        "why: child head_wing_L/R and W0_qmunu(0) failed to reproduce "
+                                                        "parent q->0 head fold; fix: inspect parent head wings and transfer."
+                                                    )
+                                                log.info(
+                                                    f"  [downfold/wings] q=0 Schur fold gate PASSED "
+                                                    f"(alg={rel_alg:.2e}, raw={rel_raw:.2e}, wing_proj={wing_proj_err:.2e})"
+                                                )
+
+                                            if (bool(getattr(dst_io, "d2h_done_on_submit", False))
+                                                    and int(A_S_q.shape[1]) % world_m == 0):
+                                                dst_io.write_slab(
+                                                    name,
+                                                    A_S_q,
+                                                    offset=(q_slot, 0, 0),
+                                                    valid_shape=(1, mu_S, mu_S),
+                                                    async_contig=True,
+                                                    overlap=True,
+                                                    delete=True,
+                                                )
+                                            else:
+                                                write_1q_face_sharded(
+                                                    dst_io, name, A_S_q, mesh_xy,
+                                                    offset_q=q_slot, valid_mu=mu_S, valid_nu=mu_S,
+                                                )
+                                                _safe_delete_written(A_S_q)
+                                    finally:
+                                        for _wdev in (L_L_dev, R_L_dev, L_S_dev, R_S_dev, L_proj_dev, R_proj_dev, wing_err_dev):
+                                            if isinstance(_wdev, jax.Array) and not _wdev.is_deleted():
+                                                _wdev.delete()
+                                        if S_LL_q is not None and S_LL_q is not S_LL_all:
+                                            S_LL_q.delete()
+
+                                    if lr_meta is not None and q_full in lr_slot_by_qfull:
+                                        lr_slot = lr_slot_by_qfull[q_full]
+                                        Ft_L_q = read_lr_channels_q_slice(
+                                            lr_reader, lr_slot, lr_meta["n_L"], mu_L, mu_L_pad, mesh_xy,
+                                            dtype=lr_meta["dtype"], partition_spec=P(None, None, "y"),
+                                        )
+                                        Ft_S_q = transform_lr_q_slice(Ft_L_q, T_q, mesh_xy)
+                                        Ft_L_q.delete()
+                                        ft_fin_dev = ft_fin_fn(Ft_S_q)
+                                        ft_fin_ok = int(np.asarray(jax.device_get(ft_fin_dev)))
+                                        ft_fin_dev.delete()
+                                        if not ft_fin_ok:
+                                            Ft_S_q.delete()
+                                            raise ValueError(
+                                                f"GATE downfold_nonfinite: got: non-finite entries in "
+                                                f"W0_lr/Ft at q_slot={q_slot} (lr_slot={lr_slot}); "
+                                                "want: all finite; why: NaN/Inf in Ft_S corrupts fine-grid srlr; "
+                                                "fix: inspect parent W0_lr/Ft and transfer solve."
+                                            )
+                                        use_del_ft = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                                        dst_io.write_slab(
+                                            f"{LR_CHANNELS_GROUP}/Ft", Ft_S_q,
+                                            offset=(lr_slot, 0, 0),
+                                            global_shape=(int(lr_meta["n_q"]), int(lr_meta["n_L"]), mu_S),
+                                            valid_shape=(1, int(lr_meta["n_L"]), mu_S),
+                                            async_contig=True,
+                                            overlap=True,
+                                            delete=use_del_ft,
+                                        )
+                                        if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                                            dst_io.sync_writes()
+                                            _safe_delete_written(Ft_S_q)
+
+                                    if dst_zeta_io is not None and q_full in zeta_slot_by_qfull:
+                                        z_slot = zeta_slot_by_qfull[q_full]
+                                        g0_cap = _stream_transport_zeta_1q(
+                                            src_io=zl_src.slab_io,
+                                            src_dset=zl_src._zeta_dataset_name,
+                                            dst_io=dst_zeta_io,
+                                            dst_dset="zeta_q_G",
+                                            q_src=z_slot,
+                                            q_dst=z_slot,
+                                            T_all=T_q,
+                                            q_T_dev=zero_i32,
+                                            mu_L=mu_L,
+                                            mu_L_pad=mu_L_pad,
+                                            mu_S=mu_S,
+                                            ngkmax=zeta_ngkmax,
+                                            mesh_xy=mesh_xy,
+                                            contract_q=z_contract_q,
+                                            slice_g0=z_slice_g0,
+                                            capture_g0=(q_full == 0),
+                                        )
+                                        if q_full == 0 and g0_cap is not None:
+                                            g0_from_zeta = g0_cap
+
+                                    T_q.delete()
+                                    if S_SS_q is not S_SS_all:
+                                        S_SS_q.delete()
+                    finally:
+                        _release_host_spill(S_SS_all)
+                        _release_host_spill(S_SL_all)
+                        _release_host_spill(S_LL_all)
+
+                    # Pre-commit residual refusal gate (NaN-safe!) BEFORE closing/committing dst_io
+                    if cfg.report_residual:
+                        _announce_residual(eps, print_fn)
+                        all_eps_vals = [np.asarray(v, dtype=np.float64) for v in eps.values() if np.asarray(v).size > 0]
+                        worst_eps = (
+                            float(max(float(np.max(v)) for v in all_eps_vals))
+                            if all_eps_vals else float("nan")
+                        )
+                        if (cfg.residual_refuse_above is not None
+                                and (not np.isfinite(worst_eps) or worst_eps > float(cfg.residual_refuse_above))):
+                            raise ValueError(
+                                f"GATE downfold_residual_above_limit: got: worst eps_W={worst_eps:.3e}; "
+                                f"want: <= {float(cfg.residual_refuse_above):g}; "
+                                "why: residual_refuse_above tripped (or eps_W is non-finite); "
+                                "fix: raise mu_small or lower downfold_rcond."
+                            )
+
+                    # Pre-commit zeta g0 cross-check BEFORE closing/committing zeta or child bundle
+                    if out_zeta_path:
+                        _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn)
+
+                    # Queue G0_mu_nu and W0_lr small metadata inside the same SlabIO session
+                    if g0_S_host is not None and g0_attrs is not None:
+                        dst_io.write_attr("G0_mu_nu", np.asarray(g0_S_host[:mu_S], dtype=np.complex128))
+                        dst_io.stamp_dataset_attrs("G0_mu_nu", g0_attrs)
+                    if lr_meta is not None:
+                        for k_lr in ("P", "gvec", "v", "q_frac"):
+                            dst_io.write_attr(f"{LR_CHANNELS_GROUP}/{k_lr}", np.asarray(lr_meta[k_lr]))
+                        lr_attrs = {
+                            "n_z": int(lr_meta["n_z"]),
+                            "sys_dim": int(lr_meta["sys_dim"]),
+                            "head_kernel": str(lr_meta["head_kernel"]),
+                            "convention": "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega); "
+                                          "W0 = J + Ft^H [diag(1/v) - P]^-1 Ft (gw.lr_channels)",
+                        }
+                        lr_series = lr_meta.get("screening_diagrams") or w0_series
+                        if lr_series is not None:
+                            lr_attrs[W_SERIES_ATTR] = str(lr_series)
+                        dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_attrs)
+                if zl_src is not None:
+                    try:
+                        zl_src.close()
+                    finally:
+                        zl_src = None
+
+            # Free fit-window psi buffers now
+            psi_L_nmu_win.delete()
+            if psi_L_mun_win is not None:
+                psi_L_mun_win.delete()
+            psi_S_nmu_win.delete()
+            if psi_S_mun_win is not None:
+                psi_S_mun_win.delete()
+            if g0_L_dev is not None:
+                g0_L_dev.delete()
+                g0_L_dev = None
+
+            # Report ranks & check constant rank across q
+            announce_ranks(reports, cfg.downfold_rcond, mu_S_pad, print_fn, ev=ev_all)
+            rank_per_q = np.array([r.rank_criterion for r in reports], dtype=np.int64)
+            kappa_per_q = np.array(
+                [r.kappa_eff if r.kappa_eff is not None else np.nan for r in reports],
+                dtype=np.float64,
+            )
+            record_kept_rank(sel, reports[0])
+            if rank_per_q.size > 1 and int(rank_per_q.max() - rank_per_q.min()) > 0:
+                log.warning(
+                    f"retained rank varies across q ({int(rank_per_q.min())}..{int(rank_per_q.max())})",
+                    extra=message(
+                        "downfold_rank_varies_across_q",
+                        found=("retained rank", f"min {int(rank_per_q.min())}, max {int(rank_per_q.max())} (rcond={cfg.downfold_rcond:g})"),
+                        needs="uniform retained rank across q for smooth Wigner-Seitz srlr interpolation",
+                        fix="raise mu_small or adjust downfold_rcond if fine-grid srlr degrades",
+                    ),
+                )
+
+            emit_row(
+                "projected",
+                f"{len(geom['present'])} tensors over {n_q_disk} q "
+                f"(W0_lr={'yes' if lr_meta is not None else 'no'}, "
+                f"wings={'yes' if (head_wing_L_S is not None and head_wing_R_S is not None) else 'no'})",
+            )
+            stg.result(
+                f"{len(geom['present'])} tensors over {n_q_disk} q "
+                f"(rank {int(rank_per_q.min())}..{int(rank_per_q.max())})"
+            )
+
+            # ---- Stage 5: Finalize staged child bundle, centroids, zeta & atomic publish ----
+            stg.begin(5, "Child bundle, provenance & BSE deck", name="downfold.stage_finalize")
+            child_cent_file = os.path.join(tmp_dir, f"centroids_frac_{mu_S}_downfold.txt")
+            child_md5 = _centroid_table_md5(indices_S, lattice_S, fft_grid)
+
+            def _finalize_and_publish_rank0() -> None:
+                nonlocal staging_out, staging_zeta
+                staging_cent = _reserve_staging_path(child_cent_file)
+                try:
+                    write_centroid_file(
+                        staging_cent, indices_S, lattice_S, fft_grid,
+                        header=_TABLE_HEADER + f"downfold ({mode}, mu_S={mu_S}) from {src}",
+                    )
+                    if out_zeta_path and staging_zeta:
+                        _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn)
+                        mark_zeta_done(staging_zeta)
+
+                    with open_h5_settled(staging_out, "a") as f:
+                        set_commit_state(f, False)
+                        f.attrs["centroids_charge_md5"] = child_md5
+                        w0_prov = geom.get("w0_provenance") or {}
+                        if w0_prov.get("gw") is not None:
+                            f.attrs["gw_screening_diagrams"] = str(w0_prov["gw"])
+                        if w0_prov.get("gw_compute_mode") is not None:
+                            f.attrs["gw_compute_mode"] = str(w0_prov["gw_compute_mode"])
+
+                        # Head scalars & S_cart_head (preserving provenance attrs)
+                        _missing_head_groups = []
+                        if geom.get("vhead") is not None:
+                            if "vhead" in f:
+                                del f["vhead"]
+                            f.create_dataset("vhead", data=np.asarray(geom["vhead"]))
+                        else:
+                            _missing_head_groups.append("vhead")
+                        if geom.get("whead") is not None:
+                            if "whead" in f:
+                                del f["whead"]
+                            ds_wh = f.create_dataset("whead", data=np.asarray(geom["whead"]))
+                            if geom.get("omega_grid") is not None:
+                                ds_wh.attrs["omega_grid"] = np.asarray(geom["omega_grid"])
+                            wh_series = w0_prov.get("whead") or w0_series
+                            if wh_series is not None:
+                                ds_wh.attrs[W_SERIES_ATTR] = str(wh_series)
+                            for _wk, _wv in (geom.get("whead_attrs") or {}).items():
+                                ds_wh.attrs[_wk] = str(_wv)
+                        else:
+                            _missing_head_groups.append("whead")
+                        if geom.get("S_cart") is not None:
+                            if "S_cart_head" in f:
+                                del f["S_cart_head"]
+                            ds_sc = f.create_dataset("S_cart_head", data=np.asarray(geom["S_cart"]))
+                            for _sk, _sv in (geom.get("S_cart_attrs") or {}).items():
+                                ds_sc.attrs[_sk] = float(_sv) if _sk == "omega_ry" else str(_sv)
+                        else:
+                            _missing_head_groups.append("S_cart_head")
+
+                        # Head wings (if present)
+                        if head_wing_L_S is not None and head_wing_R_S is not None:
+                            if geom.get("S_cart_direct") is not None:
+                                if "S_cart_head_direct" in f:
+                                    del f["S_cart_head_direct"]
+                                ds_sd = f.create_dataset("S_cart_head_direct",
+                                                         data=np.asarray(geom["S_cart_direct"], dtype=np.complex128))
+                                ds_sd.attrs["omega_ry"] = 0.0
+                                ds_sd.attrs["convention"] = "cartesian_q2_coefficient_direct"
+                            for wname, wdata, conv in (
+                                ("head_wing_L", head_wing_L_S,
+                                 "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
+                                 "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega"),
+                                ("head_wing_R", head_wing_R_S,
+                                 "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"),
+                            ):
+                                if wname in f:
+                                    del f[wname]
+                                dsw = f.create_dataset(wname, data=np.asarray(wdata, dtype=np.complex128))
+                                dsw.attrs["omega_ry"] = 0.0
+                                dsw.attrs["convention"] = conv
+                        else:
+                            _missing_head_groups.append("head_wing_L/R")
+                        if _missing_head_groups:
+                            log.warning(
+                                f"  [downfold] parent restart {os.path.basename(src)} lacked "
+                                f"{', '.join(_missing_head_groups)}; omitted from child bundle.",
+                                extra=message(
+                                    "downfold_parent_missing_head_groups",
+                                    found=("missing parent head/wing groups", ", ".join(_missing_head_groups)),
+                                    needs="vhead, whead, S_cart_head, and head_wing_L/R for complete BSE q=0 head transport",
+                                    fix="check parent GW restart if downstream BSE requires these head/wing groups",
+                                ),
+                            )
+
+                        # Native Q_ibz wedge stamps on V_qmunu, W0_qmunu, and _nohead twins
+                        if store_child_wedge and child_qirr_tables is not None:
+                            for name in geom["present"]:
+                                stamp_qirr_tensor(
+                                    f, name, tables=child_qirr_tables,
+                                    closure_verdict=closure_verdict,
+                                    n_rmu_logical=mu_S, data_ready=True,
+                                )
+
+                        # Downfold provenance group
+                        if "downfold_provenance" in f:
+                            del f["downfold_provenance"]
+                        g = f.create_group("downfold_provenance")
+                        g.attrs["downfold_provenance_version"] = np.int64(DOWNFOLD_PROVENANCE_VERSION)
+                        g.attrs["mode"] = mode
+                        g.attrs["plan"] = str(getattr(cfg, "plan", "auto"))
+                        g.attrs["q_storage"] = "ibz" if store_child_wedge else "full_bz"
+                        g.attrs["parent_file"] = str(src)
+                        g.attrs["parent_mu"] = np.int64(mu_L)
+                        g.attrs["mu_small"] = np.int64(mu_S)
+                        g.attrs["downfold_rcond"] = np.float64(cfg.downfold_rcond)
+                        g.attrs["downfold_select_tol"] = np.float64(sel.select_tol)
+                        g.attrs["window"] = np.asarray(
+                            [window.left[0], window.left[1], window.right[0], window.right[1]],
+                            dtype=np.int64,
+                        )
+                        g.attrs["psi_populated_band_range"] = np.asarray(
+                            ([b_lo, b_hi] if mode == "overlap" else [pop_lo, pop_hi]),
+                            dtype=np.int64,
+                        )
+                        g.attrs["eigen_rank_pool"] = np.int64(sel.eigen_rank_pool)
+                        g.attrs["select_rank"] = np.int64(sel.select_rank)
+                        g.attrs["eigen_rank_kept"] = np.int64(sel.eigen_rank_kept)
+                        g.attrs["r19_anchor"] = R19_ANCHOR
+                        g.attrs["mu_small_requested"] = np.int64(sel.mu_small_requested)
+                        g.attrs["selection_granularity"] = ("orbit" if sel.orbit_mode else "point")
+                        g.attrs["centroids_file"] = str(os.path.abspath(child_cent_file))
+                        g.attrs["centroids_charge_md5"] = child_md5
+                        if parent_cent_path:
+                            g.attrs["parent_centroids_file"] = str(os.path.abspath(parent_cent_path))
+                            if os.path.isfile(parent_cent_path):
+                                g.attrs["parent_centroids_md5"] = _md5(parent_cent_path)
+                        if out_zeta_path:
+                            g.attrs["zeta_file"] = str(os.path.abspath(out_zeta_path))
+                        if lr_meta is not None:
+                            g.attrs["w0_lr_source"] = str(os.path.abspath(lr_src_path))
+                        if geom.get("centroids_charge_md5") is not None:
+                            g.attrs["parent_centroids_charge_md5"] = str(geom["centroids_charge_md5"])
+                        g.create_dataset("keep_idx", data=np.asarray(keep_idx, dtype=np.int64))
+                        g.create_dataset("retained_rank_per_q", data=np.asarray(rank_per_q, dtype=np.int64))
+                        g.create_dataset("kappa_eff_per_q", data=np.asarray(kappa_per_q, dtype=np.float64))
+                        for name, e in eps.items():
+                            g.create_dataset(f"eps_w_{name}", data=np.asarray(e, dtype=np.float64))
+                        set_commit_state(f, True)
+
+                    # Atomic publication AFTER all pre-commit gates & metadata commit succeeded
+                    os.replace(staging_cent, child_cent_file)
+                    staging_cent = None
+                    if out_zeta_path and staging_zeta:
+                        os.replace(staging_zeta, out_zeta_path)
+                        staging_zeta = ""
+                    os.replace(staging_out, out_file)
+                    staging_out = ""
+                finally:
+                    if staging_cent is not None:
+                        _unlink_if_present(staging_cent)
+
+            rank0_transaction(out_file, stage="downfold.finalize", write=_finalize_and_publish_rank0)
+            staging_out = ""
+            staging_zeta = ""
+        except BaseException:
+            if process_rank() == 0:
+                if staging_out:
+                    _unlink_if_present(staging_out)
+                if staging_zeta:
+                    _unlink_if_present(staging_zeta)
+            for _buf in (
+                psi_L_nmu_win, psi_L_mun_win, psi_S_nmu_win, psi_S_mun_win,
+                psi_S_nmu_win_canon, g0_L_dev, g0_S_dev,
+            ):
+                if isinstance(_buf, jax.Array) and not _buf.is_deleted():
+                    _buf.delete()
+            raise
+
+        # Auto-stage ready-to-run bse.in (atomically staged inside stage_bse_deck)
         bse_deck_path = ""
         if bool(getattr(cfg, "write_bse_deck", True)):
             bse_deck_path = stage_bse_deck(
@@ -2779,58 +3554,17 @@ def run_downfold(
 # Fast Legacy W0_lr Sidecar Reconstruction (Task 6)
 # ---------------------------------------------------------------------------
 
-def _match_shifted_gvecs(gv1: np.ndarray, gv2: np.ndarray, shift: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized ``O(N_G log N_G)`` matcher for ``gv1[s] + shift == gv2[d]``."""
-    _load_deps()
-    nv1, nv2 = int(gv1.shape[0]), int(gv2.shape[0])
-    if nv1 == 0 or nv2 == 0:
-        empty = np.empty((0,), dtype=np.int32)
-        return empty, empty
-    target = gv1 + shift[None, :]
-    lo = min(int(gv2.min()), int(target.min()))
-    hi = max(int(gv2.max()), int(target.max()))
-    span = int(hi - lo) + 1
-    # Pack 3D integer triples into int64 keys (safe whenever span^3 < 2^62, i.e. span < 1.6e6).
-    key2 = ((gv2[:, 0] - lo) * span + (gv2[:, 1] - lo)) * span + (gv2[:, 2] - lo)
-    key1 = ((target[:, 0] - lo) * span + (target[:, 1] - lo)) * span + (target[:, 2] - lo)
-    order2 = np.argsort(key2)
-    sorted2 = key2[order2]
-    pos = np.searchsorted(sorted2, key1)
-    in_bounds = pos < nv2
-    valid_pos = np.where(in_bounds, pos, 0)
-    matched = in_bounds & (sorted2[valid_pos] == key1)
-    src_idx = np.nonzero(matched)[0].astype(np.int32)
-    dst_idx = order2[valid_pos[src_idx]].astype(np.int32)
-    return src_idx, dst_idx
-
-
-def _match_shifted_gvecs_table(
-    gv1: np.ndarray, gv2: np.ndarray, shift: np.ndarray, ngkmax: int,
-) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Fixed-length ``ngkmax`` gather table mapping ``gv1[ig] + shift -> gv2[dst[ig]]``.
-
-    Using fixed-shape ``(ngkmax,)`` arrays avoids variable-``n_ov`` XLA recompiles.
-    """
-    _load_deps()
-    dst = np.zeros((int(ngkmax),), dtype=np.int32)
-    valid = np.zeros((int(ngkmax),), dtype=bool)
-    src_idx, dst_idx = _match_shifted_gvecs(gv1, gv2, shift)
-    if src_idx.size == 0:
-        return dst, valid, False
-    dst[src_idx] = dst_idx
-    valid[src_idx] = True
-    return dst, valid, True
-
-
 @lru_cache(maxsize=16)
 def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
-    """Cached fixed-shape 2D-sharded block contraction over ALL ``n_L`` channels.
+    """Cached fixed-shape 2D-sharded block contraction over ALL ``n_L`` channels, fusing ``Z_acc`` donation.
 
     Scans over ``a in range(n_L)`` inside one compiled ``shard_map`` executable so
     ``c1``/``c2``/``p1``/``p2`` stay resident on GPU across all ``n_L`` channels (9x
-    fewer Python/JAX dispatches on 2D slabs, zero per-channel H2D transfers).
+    fewer Python/JAX dispatches on 2D slabs, zero per-channel H2D transfers) and
+    accumulates directly into donated ``z_acc`` in place.
 
     Inputs (all fixed shapes -> 1 XLA compile per block size across all ``(k, q)``):
+      ``z_acc``: ``(n_L, mu_pad)`` at ``P(None, ('x', 'y'))`` (donated)
       ``c1``: ``(bm_pad, ns, ngkmax)`` at ``P('x', None, None)``
       ``c2``: ``(bn_pad, ns, ngkmax)`` at ``P('y', None, None)``
       ``dst_idx``: ``(n_L, ngkmax)`` int32 replicated gather indices into ``c2``
@@ -2838,7 +3572,7 @@ def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
       ``p1``: ``(bm_pad, ns, mu_pad)`` at ``P(None, None, ('x', 'y'))``
       ``p2``: ``(bn_pad, ns, mu_pad)`` at ``P(None, None, ('x', 'y'))``
     Returns:
-      ``z_cols``: ``(n_L, mu_pad)`` at ``P(None, ('x', 'y'))``
+      ``z_acc + z_cols``: ``(n_L, mu_pad)`` at ``P(None, ('x', 'y'))``
     """
     _load_deps()
     from jax import shard_map
@@ -2847,7 +3581,7 @@ def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
     py = int(mesh_xy.shape["y"])
     out_sh = NamedSharding(mesh_xy, P(None, ("x", "y")))
 
-    def _local(c1, c2, dst_idx_all, valid_all, p1, p2):
+    def _local(z_acc, c1, c2, dst_idx_all, valid_all, p1, p2):
         bm_l, ns_l, ng = c1.shape
         bn_l = c2.shape[0]
         c1_mat = jnp.conj(c1).reshape(bm_l, ns_l * ng)
@@ -2865,12 +3599,13 @@ def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
             return None, jnp.einsum("msu,msu->u", p1_eff, t_msu)
 
         _, z_cols = jax.lax.scan(_body, None, (dst_idx_all, valid_all))
-        return z_cols
+        return z_acc + z_cols
 
     sm = shard_map(
         _local,
         mesh=mesh_xy,
         in_specs=(
+            P(None, ("x", "y")),
             P("x", None, None),
             P("y", None, None),
             P(),
@@ -2881,7 +3616,7 @@ def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
         out_specs=P(None, ("x", "y")),
         check_vma=False,
     )
-    return jax.jit(sm, out_shardings=out_sh)
+    return jax.jit(sm, out_shardings=out_sh, donate_argnums=(0,))
 
 
 @lru_cache(maxsize=16)
@@ -3004,7 +3739,7 @@ def _project_lr_Z_distributed(
     supercells.
     """
     _load_deps()
-    from common.collectives import restore_from_host, spill_to_host
+    from common.collectives import release_host_spill, restore_from_host, spill_to_host
     from runtime.padding import padded_axis
 
     wfn.adopt_mesh(mesh_xy)
@@ -3048,7 +3783,6 @@ def _project_lr_Z_distributed(
     sh_wfn = P(None, ("x", "y"), None, None)
     reshard_c1 = _reshard_wfn_k0_program(mesh_xy, "x")
     reshard_c2 = _reshard_wfn_k0_program(mesh_xy, "y")
-    sh_mu_xy = NamedSharding(mesh_xy, P(("x", "y")))
 
     pad_mu_xy = _pad_mu_xy_program(mesh_xy, mu_xy_pad)
 
@@ -3072,61 +3806,10 @@ def _project_lr_Z_distributed(
 
     _is_cpu_mesh = all(getattr(d, "platform", "") == "cpu" for d in mesh_xy.local_devices)
 
-    # Spill per-k slices of psi_L so inner loop restores ONLY 1 k-point (nkx less H2D traffic!).
     psi_L_spills: list[list] = [[None] * len(m_blocks) for _ in range(nk)]
-    for mi, (m0, m1) in enumerate(m_blocks):
-        p_dev = _unfold_band_chunk(m0, m1, b_align)
-        for k in range(nk):
-            pk = p_dev[k]
-            psi_L_spills[k][mi] = spill_to_host(pk)
-        p_dev.delete()
-
-    # Cache left-window WFN chunks on host when the per-process footprint fits within
-    # the collectively-agreed host RAM budget (50% of live per-process MemAvailable);
-    # else stream on demand so tight-RAM nodes never OOM.
-    c_l_padded_bands = sum(
-        ((m1 - m0 + b_align - 1) // b_align) * b_align for m0, m1 in m_blocks
-    )
-    local_devs = max(1, len(mesh_xy.local_devices))
-    est_c_l_host_per_rank = float(c_l_padded_bands * nk * ns_wfn * ngkmax * 16) / max(1, world)
-    est_c_l_host_per_proc = est_c_l_host_per_rank * local_devs
-    cache_c_l, c_l_host_budget = _should_cache_c_l_on_host(est_c_l_host_per_proc)
-    if process_rank() == 0:
-        log.info(
-            f"  [downfold/w0_lr] c_L host cache: {'ON' if cache_c_l else 'OFF'} "
-            f"(est {est_c_l_host_per_proc / (1 << 30):.2f} GiB/proc vs "
-            f"{c_l_host_budget / (1 << 30):.2f} GiB/proc budget)"
-        )
     c_L_spills: list[list] | None = None
-    if cache_c_l:
-        c_L_spills = [[None] * len(m_blocks) for _ in range(nk)]
-        for k in range(nk):
-            for mi, (m0, m1) in enumerate(m_blocks):
-                c_dev = wfn.load(bands=(m0, m1), k=[k], sharding=sh_wfn)
-                c_L_spills[k][mi] = spill_to_host(c_dev)
+    Z_acc: list = []
 
-    def _get_c_l(k_idx: int, mi: int):
-        if c_L_spills is not None:
-            c1_4d = restore_from_host(c_L_spills[k_idx][mi])
-        else:
-            m0, m1 = m_blocks[mi]
-            c1_4d = wfn.load(bands=(m0, m1), k=[k_idx], sharding=sh_wfn)
-        c1_dev = reshard_c1(c1_4d)
-        if c_L_spills is None or not _is_cpu_mesh:
-            c1_4d.delete()
-        return c1_dev
-
-    sh_z_q = NamedSharding(mesh_xy, P(None, ("x", "y")))
-    Z_acc = [
-        jax.lax.with_sharding_constraint(jnp.zeros((n_L, mu_xy_pad), dtype=jnp.complex128), sh_z_q)
-        for _ in range(n_q)
-    ]
-
-    prog_lr = _lr_overlap_block_program(mesh_xy, conjugate_overlap=False)
-    prog_rl = _lr_overlap_block_program(mesh_xy, conjugate_overlap=True)
-
-    # Precompute stacked (n_L, ngkmax) gather tables ONCE per (k_big, q_slot) with
-    # ONE O(N_G log N_G) sort per k_big instead of sorting inside the n_blocks loop.
     def _build_stacked_tables_presorted(gv_src, gv_dst_sorted, dst_order, lo, span, shifts_nL):
         nv1, nv2 = int(gv_src.shape[0]), int(gv_dst_sorted.size)
         dst_arr = np.zeros((n_L, int(ngkmax)), dtype=np.int32)
@@ -3152,97 +3835,189 @@ def _project_lr_Z_distributed(
                 any_hit = True
         return dst_arr, val_arr, any_hit
 
-    lr_tables: dict[tuple[int, int], tuple[int, np.ndarray, np.ndarray, bool]] = {}
-    rl_tables: dict[tuple[int, int], tuple[int, np.ndarray, np.ndarray, bool]] = {}
-    for k_big in range(nk):
-        gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
-        if gv_big.shape[0] > 0:
-            lo_b = int(gv_big.min())
-            span_b = int(gv_big.max()) - lo_b + 1
-            key2 = ((gv_big[:, 0] - lo_b) * span_b + (gv_big[:, 1] - lo_b)) * span_b + (gv_big[:, 2] - lo_b)
-            ord_b = np.argsort(key2)
-            srt_b = key2[ord_b]
-        else:
-            lo_b, span_b = 0, 1
-            ord_b = np.empty((0,), dtype=np.int64)
-            srt_b = np.empty((0,), dtype=np.int64)
+    try:
+        # Spill per-k slices of psi_L so inner loop restores ONLY 1 k-point (nkx less H2D traffic!).
+        for mi, (m0, m1) in enumerate(m_blocks):
+            p_dev = _unfold_band_chunk(m0, m1, b_align)
+            try:
+                for k in range(nk):
+                    pk = p_dev[k]
+                    psi_L_spills[k][mi] = spill_to_host(pk)
+            finally:
+                p_dev.delete()
+
+        # Account for BOTH psi_L_spills and c_L_spills against the collectively-agreed
+        # host RAM budget (50% of live per-process MemAvailable); else stream c_L on demand.
+        c_l_padded_bands = sum(
+            ((m1 - m0 + b_align - 1) // b_align) * b_align for m0, m1 in m_blocks
+        )
+        local_devs = max(1, len(mesh_xy.local_devices))
+        est_psi_l_host_per_proc = (
+            float(c_l_padded_bands * nk * ns_wfn * mu_xy_pad * 16) / float(max(1, world))
+        ) * float(local_devs)
+        est_c_l_host_per_proc = (
+            float(c_l_padded_bands * nk * ns_wfn * ngkmax * 16) / float(max(1, world))
+        ) * float(local_devs)
+        cache_c_l, c_l_host_budget = _should_cache_c_l_on_host(
+            est_c_l_host_per_proc + est_psi_l_host_per_proc
+        )
+        if process_rank() == 0:
+            log.info(
+                f"  [downfold/w0_lr] c_L host cache: {'ON' if cache_c_l else 'OFF'} "
+                f"(est c_L={est_c_l_host_per_proc / (1 << 30):.2f} + "
+                f"psi_L={est_psi_l_host_per_proc / (1 << 30):.2f} GiB/proc vs "
+                f"{c_l_host_budget / (1 << 30):.2f} GiB/proc budget)"
+            )
+        if cache_c_l:
+            c_L_spills = [[None] * len(m_blocks) for _ in range(nk)]
+            for k in range(nk):
+                for mi, (m0, m1) in enumerate(m_blocks):
+                    c_dev = wfn.load(bands=(m0, m1), k=[k], sharding=sh_wfn)
+                    c_L_spills[k][mi] = spill_to_host(c_dev)
+
+        def _get_c_l(k_idx: int, mi: int):
+            if c_L_spills is not None:
+                c1_4d = restore_from_host(c_L_spills[k_idx][mi])
+            else:
+                m0, m1 = m_blocks[mi]
+                c1_4d = wfn.load(bands=(m0, m1), k=[k_idx], sharding=sh_wfn)
+            c1_dev = reshard_c1(c1_4d)
+            if c_L_spills is None or not _is_cpu_mesh:
+                c1_4d.delete()
+            return c1_dev
+
+        sh_z_q = NamedSharding(mesh_xy, P(None, ("x", "y")))
+        Z_acc = [
+            jax.lax.with_sharding_constraint(jnp.zeros((n_L, mu_xy_pad), dtype=jnp.complex128), sh_z_q)
+            for _ in range(n_q)
+        ]
+
+        prog_lr = _lr_overlap_block_program(mesh_xy, conjugate_overlap=False)
+        prog_rl = _lr_overlap_block_program(mesh_xy, conjugate_overlap=True)
+
+        # Compute (d_lr, v_lr) / (d_rl, v_rl) lazily inside k_big & q_slot (O(n_L * ngkmax)
+        # host RAM instead of O(nk * n_q * n_L * ngkmax) = 326-652 GB/node!).
+        for ni, (n0, n1) in enumerate(n_blocks):
+            psi_R_allk = _unfold_band_chunk(n0, n1, b_align)
+            try:
+                for k_big in range(nk):
+                    gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
+                    if gv_big.shape[0] > 0:
+                        lo_b = int(gv_big.min())
+                        span_b = int(gv_big.max()) - lo_b + 1
+                        key2 = (
+                            ((gv_big[:, 0] - lo_b) * span_b + (gv_big[:, 1] - lo_b)) * span_b
+                            + (gv_big[:, 2] - lo_b)
+                        )
+                        ord_b = np.argsort(key2)
+                        srt_b = key2[ord_b]
+                    else:
+                        lo_b, span_b = 0, 1
+                        ord_b = np.empty((0,), dtype=np.int64)
+                        srt_b = np.empty((0,), dtype=np.int64)
+
+                    c2_dev_4d = wfn.load(bands=(n0, n1), k=[k_big], sharding=sh_wfn)
+                    c2_dev = reshard_c2(c2_dev_4d)
+                    c2_dev_4d.delete()
+                    p2_k = psi_R_allk[k_big]
+                    try:
+                        for q_slot in range(n_q):
+                            q_int = q_int_all[q_slot]
+                            q_vec = np.asarray(q_frac[q_slot], dtype=np.float64)
+
+                            # --- (A) LR term: k1 = k_big - q (left), k2 = k_big (right) ---
+                            k1_int = (k_int[k_big] - q_int) % kg
+                            k1 = k_lut[tuple(int(v) for v in k1_int)]
+                            g_umk_lr = np.rint(kvecs_full[k1] + q_vec - kvecs_full[k_big]).astype(np.int64)
+                            gv_k1 = gvecs_full[k1, :int(ngk_full[k1])]
+                            shifts_lr = [
+                                g_umk_lr + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64)
+                                for a in range(n_L)
+                            ]
+                            dst_lr, val_lr, has_lr = _build_stacked_tables_presorted(
+                                gv_k1, srt_b, ord_b, lo_b, span_b, shifts_lr,
+                            )
+                            if has_lr:
+                                dst_dev = device_put_process_local(dst_lr, rep_sh)
+                                val_dev = device_put_process_local(val_lr, rep_sh)
+                                try:
+                                    for mi in range(len(m_blocks)):
+                                        c1_dev = _get_c_l(k1, mi)
+                                        p1_k = restore_from_host(psi_L_spills[k1][mi])
+                                        try:
+                                            Z_acc[q_slot] = prog_lr(
+                                                Z_acc[q_slot], c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k,
+                                            )
+                                        finally:
+                                            c1_dev.delete()
+                                            if not _is_cpu_mesh:
+                                                p1_k.delete()
+                                finally:
+                                    dst_dev.delete()
+                                    val_dev.delete()
+
+                            # --- (B) RL partner when L != R: k1 = k_big (right), k2 = k_big + q (left) ---
+                            if complete_lr:
+                                k2_int = (k_int[k_big] + q_int) % kg
+                                k2 = k_lut[tuple(int(v) for v in k2_int)]
+                                g_umk_rl = np.rint(kvecs_full[k_big] + q_vec - kvecs_full[k2]).astype(np.int64)
+                                gv_k2 = gvecs_full[k2, :int(ngk_full[k2])]
+                                shifts_rl = [
+                                    -(g_umk_rl + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64))
+                                    for a in range(n_L)
+                                ]
+                                dst_rl, val_rl, has_rl = _build_stacked_tables_presorted(
+                                    gv_k2, srt_b, ord_b, lo_b, span_b, shifts_rl,
+                                )
+                                if has_rl:
+                                    dst_dev = device_put_process_local(dst_rl, rep_sh)
+                                    val_dev = device_put_process_local(val_rl, rep_sh)
+                                    try:
+                                        for mi in range(len(m_blocks)):
+                                            c1_dev = _get_c_l(k2, mi)
+                                            p1_k = restore_from_host(psi_L_spills[k2][mi])
+                                            try:
+                                                Z_acc[q_slot] = prog_rl(
+                                                    Z_acc[q_slot], c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k,
+                                                )
+                                            finally:
+                                                c1_dev.delete()
+                                                if not _is_cpu_mesh:
+                                                    p1_k.delete()
+                                    finally:
+                                        dst_dev.delete()
+                                        val_dev.delete()
+                    finally:
+                        c2_dev.delete()
+                        p2_k.delete()
+            finally:
+                psi_R_allk.delete()
+            if process_rank() == 0 and (ni == 0 or (ni + 1) % max(1, len(n_blocks) // 5) == 0 or ni + 1 == len(n_blocks)):
+                log.info(f"  [downfold/w0_lr] bare LR projection block {ni + 1}/{len(n_blocks)} (bands [{n0}:{n1}))")
+
+        Z_all = np.zeros((n_q, mu_packed, n_L), dtype=np.complex128)
         for q_slot in range(n_q):
-            q_int = q_int_all[q_slot]
-            q_vec = np.asarray(q_frac[q_slot], dtype=np.float64)
-            k1_int = (k_int[k_big] - q_int) % kg
-            k1 = k_lut[tuple(int(v) for v in k1_int)]
-            g_umk_lr = np.rint(kvecs_full[k1] + q_vec - kvecs_full[k_big]).astype(np.int64)
-            gv_k1 = gvecs_full[k1, :int(ngk_full[k1])]
-            shifts_lr = [g_umk_lr + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64) for a in range(n_L)]
-            d_lr, v_lr, h_lr = _build_stacked_tables_presorted(gv_k1, srt_b, ord_b, lo_b, span_b, shifts_lr)
-            lr_tables[(k_big, q_slot)] = (k1, d_lr, v_lr, h_lr)
-            if complete_lr:
-                k2_int = (k_int[k_big] + q_int) % kg
-                k2 = k_lut[tuple(int(v) for v in k2_int)]
-                g_umk_rl = np.rint(kvecs_full[k_big] + q_vec - kvecs_full[k2]).astype(np.int64)
-                gv_k2 = gvecs_full[k2, :int(ngk_full[k2])]
-                shifts_rl = [-(g_umk_rl + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64)) for a in range(n_L)]
-                d_rl, v_rl, h_rl = _build_stacked_tables_presorted(gv_k2, srt_b, ord_b, lo_b, span_b, shifts_rl)
-                rl_tables[(k_big, q_slot)] = (k2, d_rl, v_rl, h_rl)
-
-    for ni, (n0, n1) in enumerate(n_blocks):
-        psi_R_allk = _unfold_band_chunk(n0, n1, b_align)
-        for k_big in range(nk):
-            c2_dev_4d = wfn.load(bands=(n0, n1), k=[k_big], sharding=sh_wfn)
-            c2_dev = reshard_c2(c2_dev_4d)
-            c2_dev_4d.delete()
-            p2_k = psi_R_allk[k_big]
-
-            for q_slot in range(n_q):
-                # --- (A) LR term: k1 = k_big - q (left), k2 = k_big (right) ---
-                k1, dst_lr, val_lr, has_lr = lr_tables[(k_big, q_slot)]
-                if has_lr:
-                    dst_dev = device_put_process_local(dst_lr, rep_sh)
-                    val_dev = device_put_process_local(val_lr, rep_sh)
-                    for mi in range(len(m_blocks)):
-                        c1_dev = _get_c_l(k1, mi)
-                        p1_k = restore_from_host(psi_L_spills[k1][mi])
-                        z_inc = prog_lr(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
-                        Z_acc[q_slot] = Z_acc[q_slot] + z_inc
-                        z_inc.delete()
-                        c1_dev.delete()
-                        if not _is_cpu_mesh:
-                            p1_k.delete()
-                    dst_dev.delete(); val_dev.delete()
-
-                # --- (B) RL partner when L != R: k1 = k_big (right), k2 = k_big + q (left) ---
-                if complete_lr:
-                    k2, dst_rl, val_rl, has_rl = rl_tables[(k_big, q_slot)]
-                    if has_rl:
-                        dst_dev = device_put_process_local(dst_rl, rep_sh)
-                        val_dev = device_put_process_local(val_rl, rep_sh)
-                        for mi in range(len(m_blocks)):
-                            c1_dev = _get_c_l(k2, mi)
-                            p1_k = restore_from_host(psi_L_spills[k2][mi])
-                            z_inc = prog_rl(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
-                            Z_acc[q_slot] = Z_acc[q_slot] + z_inc
-                            z_inc.delete()
-                            c1_dev.delete()
-                            if not _is_cpu_mesh:
-                                p1_k.delete()
-                        dst_dev.delete(); val_dev.delete()
-
-            c2_dev.delete()
-            p2_k.delete()
-        psi_R_allk.delete()
-        if process_rank() == 0 and (ni == 0 or (ni + 1) % max(1, len(n_blocks) // 5) == 0 or ni + 1 == len(n_blocks)):
-            log.info(f"  [downfold/w0_lr] bare LR projection block {ni + 1}/{len(n_blocks)} (bands [{n0}:{n1}))")
-
-    if c_L_spills is not None:
-        c_L_spills.clear()
-    psi_L_spills.clear()
-
-    Z_all = np.zeros((n_q, mu_packed, n_L), dtype=np.complex128)
-    for q_slot in range(n_q):
-        z_host = np.asarray(gather_to_host(Z_acc[q_slot]), dtype=np.complex128)[:, :mu_packed]
-        Z_all[q_slot] = z_host.T
-        Z_acc[q_slot].delete()
-    return Z_all
+            z_host = np.asarray(gather_to_host(Z_acc[q_slot]), dtype=np.complex128)[:, :mu_packed]
+            Z_all[q_slot] = z_host.T
+            Z_acc[q_slot].delete()
+        Z_acc.clear()
+        return Z_all
+    finally:
+        if c_L_spills is not None:
+            for row in c_L_spills:
+                for sp in row:
+                    if sp is not None:
+                        release_host_spill(sp)
+            c_L_spills.clear()
+        for row in psi_L_spills:
+            for sp in row:
+                if sp is not None:
+                    release_host_spill(sp)
+        psi_L_spills.clear()
+        for z_a in Z_acc:
+            if isinstance(z_a, jax.Array) and not z_a.is_deleted():
+                z_a.delete()
+        Z_acc.clear()
 
 
 def _unfold_packed_psi_with_plan(psi_nmu_packed, plan, mesh_xy):
@@ -3287,9 +4062,12 @@ def reconstruct_w0_lr_sidecar(
     """
     _load_deps()
     from common.centroid_basis import PackedCentroidBasis
-    from file_io.centroids import load_centroid_basis
     from file_io.slab_io import SlabIO
-    from file_io.tagged_arrays import LR_CHANNELS_GROUP, write_lr_channels_to_h5
+    from file_io.tagged_arrays import (
+        ARTIFACT_IDENTITY_DATASET,
+        COULOMB_POLICY_DATASET,
+        LR_CHANNELS_GROUP,
+    )
     W_SERIES_ATTR = "screening_diagrams"
     from gw.centroid_k_unfold import build_centroid_k_unfold_plan
     from gw.gw_config import LorraxConfig
@@ -3304,7 +4082,7 @@ def reconstruct_w0_lr_sidecar(
     from vcoul import lr_channels as vcoul_lr_channels
     from wfn_loader import WfnLoader
 
-    src = resolve_restart_file(parent_restart)
+    src = resolve_restart_file(parent_restart, mesh=mesh_xy)
     geom = read_downfold_geometry(src, mesh=mesh_xy)
     mu_L = int(geom["n_rmu_logical"])
     mu_L_pad = int(padded_mu_extent(mu_L, mesh_xy))
@@ -3341,7 +4119,6 @@ def reconstruct_w0_lr_sidecar(
             compare_coulomb_policy as _rec_cmp_cp,
             coulomb_policy_from_config as _rec_cp_cfg,
             format_coulomb_policy as _rec_fmt_cp,
-            write_artifact_identity as _rec_write_art,
             build_artifact_identity as _rec_build_art,
         )
         try:
@@ -3400,7 +4177,7 @@ def reconstruct_w0_lr_sidecar(
         cent_path = parent_gw_cfg.paths.centroids_file
         if not os.path.isabs(cent_path):
             cent_path = os.path.normpath(os.path.join(p_dir, cent_path))
-        centroids_L = load_centroid_basis(cent_path, fft_grid, sym=sym_use)
+        centroids_L = _load_centroid_basis_rank0(cent_path, fft_grid, sym=sym_use, mesh=mesh_xy)
         _rec_cent_md5 = _centroid_table_md5(
             centroids_L.centroid_indices, centroids_L.lattice, fft_grid)
         if geom.get("centroids_charge_md5") and str(geom["centroids_charge_md5"]) != str(_rec_cent_md5):
@@ -3430,12 +4207,10 @@ def reconstruct_w0_lr_sidecar(
             l0, l1, r0, r1 = (int(v) for v in np.asarray(geom["zeta_fit_windows"]).reshape(-1))
         else:
             l0, l1, r0, r1 = b0_p, b3_p, b0_p, b4_p
-        b_lo = min(l0, r0)
-        b_hi = max(l1, r1)
 
         # Read full parent psi_parent_y (guard pre-pack delete when is_identity=True).
-        # Run _project_lr_Z_distributed FIRST before building psi_all_mun & chi0_q_packed
-        # so 12-22 GB/rank of chi0/psi_mun is NOT resident during the WFN(G) projection!
+        # Run _project_lr_Z_distributed FIRST before building chi0_q_packed & C_q_host.
+        single_face_ok = _can_use_single_face(mesh_xy, ns)
         psi_all_raw = read_raw_parent_psi_slice(src, mesh_xy, band_range=(0, nb_parent), mu_pad=mu_L_pad)
         nb_all_pad = int(psi_all_raw.shape[1])
         psi_all_packed = basis_L.pack_axis(psi_all_raw, 3)
@@ -3456,7 +4231,10 @@ def reconstruct_w0_lr_sidecar(
             mesh_xy=mesh_xy,
         )
 
-        psi_all_mun = _psi_nmu_to_mun_program(mesh_xy, P(None, None, "x", "y"))(psi_all_packed)
+        psi_all_mun = (
+            None if single_face_ok
+            else _psi_nmu_to_mun_program(mesh_xy, P(None, None, "x", "y"))(psi_all_packed)
+        )
 
         rep_sh = NamedSharding(mesh_xy, P())
         enk_host = np.asarray(geom["enk_full"], dtype=np.float64)
@@ -3518,22 +4296,76 @@ def reconstruct_w0_lr_sidecar(
         )
         pref = float(_w_solve_pref_scalar(meta_chi))
         from common.collectives import (
+            allocate_q_disk_spill as _allocate_q_disk_spill,
             is_q_spill as _is_q_spill,
             is_host_spill as _is_host_spill,
             release_host_spill as _release_host_spill,
             release_q_slice as _release_q_slice,
             slice_host_spill as _slice_host_spill,
         )
+        out_abs = os.path.abspath(out_h5)
+        out_dir_lr = os.path.dirname(out_abs) or "."
+
+        def _prepare_staging_h5() -> str:
+            os.makedirs(out_dir_lr, exist_ok=True)
+            return _reserve_staging_path(out_abs)
+
+        staging_h5 = str(rank0_transaction(
+            out_abs, stage="downfold.w0_lr_sidecar_reserve",
+            write=_prepare_staging_h5, return_value=True,
+        ))
+        world_lr = max(1, int(mesh_xy.size))
+        mu_packed_lr = int(basis_L.n_packed)
+        face_qm_bytes = float(n_q * mu_packed_lr * mu_packed_lr * 16) / float(world_lr)
+        use_disk_chi0 = _should_use_disk_q_spill_for_downfold(
+            face_qm_bytes, mesh_xy, live_host_bytes=0.0,
+        )
+        live_after_chi0 = 0.0 if use_disk_chi0 else face_qm_bytes
+        use_disk_cq = _should_use_disk_q_spill_for_downfold(
+            face_qm_bytes, mesh_xy, live_host_bytes=live_after_chi0,
+        )
+        chi0_disk_spill = (
+            _allocate_q_disk_spill(
+                (n_q, mu_packed_lr, mu_packed_lr),
+                np.complex128,
+                NamedSharding(mesh_xy, P(None, "x", "y")),
+                scratch_dir=out_dir_lr,
+                tag="downfold_lr_chi0",
+            )
+            if use_disk_chi0 else None
+        )
         chi0_q_packed = None
         C_q_host = None
-        Ft_list = []
-        Ft_all = None
+        inv_sqrt_vol_dev = device_put_process_local(np.float64(1.0 / np.sqrt(cell_volume)), rep_sh)
+        zeta_to_f_bare = _zeta_canon_to_f_bare_program(mesh_xy, n_L, mu_L, mu_L_pad)
+        ft_fin_fn = _all_finite_program(
+            mesh_xy,
+            P(None, None, ("x", "y")) if (mu_L_pad % world_lr == 0) else P(None, None, None),
+        )
+        w0_series = (geom.get("w0_provenance") or {}).get("W0_qmunu")
+        _rec_cp_dict = _rec_parent_cp or _rec_cp_cfg(parent_gw_cfg)
+        _rec_art_id = _rec_build_art(
+            wfn=wfn, cfg=parent_gw_cfg,
+            sections=("wfn", "basis", "coulomb", "screening"),
+            extras={
+                "wfn": {"kgrid": kgrid, "nspinor": ns, "bvec": bvec, "cell_volume": cell_volume},
+                "basis": {"n_rmu_charge": int(mu_L), "centroids_charge_md5": _rec_cent_md5},
+                "coulomb": {"policy": _rec_cp_dict},
+                "screening": {"w_series": str(w0_series or ""), "w0_lr_n_z": int(n_z)},
+            },
+        )
+        expected_lr_bytes = (
+            n_q * n_L * mu_L * 16 + n_q * n_L * n_L * 16 + n_q * n_L * 24 + 65536
+        )
         try:
             chi0_q_packed = compute_chi0(
                 wfns_chi, quad_static, meta_chi, mesh_xy,
                 energy_reference=e_ref, selected_q=q_slots_full,
                 return_host_spill=True,
+                out_spill=chi0_disk_spill,
             )
+            if chi0_q_packed is chi0_disk_spill:
+                chi0_disk_spill = None
             enk_full_dev.delete()
             occ_full_dev.delete()
             enk_par_dev.delete()
@@ -3550,24 +4382,39 @@ def reconstruct_w0_lr_sidecar(
             need_pad_diag = (basis_L.n_packed > mu_L)
 
             C_q_host = c_q_from_psi_sm(
-                psi_all_mun, psi_all_packed, wl, wr,
+                (None if single_face_ok else psi_all_mun),
+                psi_all_packed, wl, wr,
                 k_unfold_plan=plan_L, kgrid=kgrid, mesh_xy=mesh_xy,
                 q_rows=q_slots_full, q_neg_idx=q_neg,
                 pad_active_mask=(basis_L.active_mask if need_pad_diag else None),
                 n_logical=(float(mu_L) if need_pad_diag else None),
                 equal_windows=(not complete_lr),
                 return_q_host_spill=True,
+                use_disk_spill=use_disk_cq,
+                disk_spill_dir=out_dir_lr,
             )
             psi_all_packed.delete()
-            psi_all_mun.delete()
+            if psi_all_mun is not None:
+                psi_all_mun.delete()
 
             P_list = np.zeros((n_q, n_L, n_L), dtype=np.complex128)
             py_m = int(mesh_xy.shape["y"])
             n_L_pad = int(np.ceil(n_L / max(1, py_m)) * py_m)
 
-            with SlabIO(src, mode="r", mesh=mesh_xy) as src_io:
+            # Stream Ft_q 1-q at a time directly into SlabIO(staging_h5) (0 O(N_q) HBM!)
+            with SlabIO(src, mode="r", mesh=mesh_xy) as src_io, \
+                 SlabIO(staging_h5, mode="w", mesh=mesh_xy, expected_bytes=expected_lr_bytes) as dst_io:
+                ft_dset = f"{LR_CHANNELS_GROUP}/Ft"
+                dst_io.create_dataset(
+                    ft_dset,
+                    shape=(n_q, n_L, mu_L),
+                    dtype=np.complex128,
+                    early_alloc=True,
+                )
+                if hasattr(dst_io, "prepare_contig_write"):
+                    dst_io.prepare_contig_write((ft_dset,))
                 for q_slot in range(n_q):
-                    # 1. Slice 1-q ISDF Gram C_q from hoisted QHostSpill -> rank-truncated factor B_q
+                    # 1. Slice 1-q ISDF Gram C_q from hoisted spill -> rank-truncated factor B_q
                     C_q = _slice_host_spill(C_q_host, q_slot, q_slot + 1)
                     if _is_q_spill(C_q_host):
                         _release_q_slice(C_q_host, q_slot, q_slot + 1)
@@ -3576,22 +4423,23 @@ def reconstruct_w0_lr_sidecar(
                         n_rmu_logical=(basis_L.n_packed if need_pad_diag else mu_L),
                         solver_kind="rank_truncate", zeta_rcond=zeta_rcond, consume=True,
                     )
-                    # 2. Apply B_q to pre-projected n_L-column bare Z_q(mu_packed, n_L)
+                    # 2. Apply B_q to pre-projected n_L-column bare Z_q and unpack ON DEVICE
                     Z_q_pad = np.zeros((1, basis_L.n_packed, n_L_pad), dtype=np.complex128)
                     Z_q_pad[0, :, :n_L] = Z_all_host[q_slot]
                     Z_q_dev = device_put_process_local(Z_q_pad, NamedSharding(mesh_xy, P(None, "x", "y")))
                     zeta_q_dev = _b_bh(mesh_xy, B_q, Z_q_dev)
                     B_q.delete()
                     Z_q_dev.delete()
-                    zeta_q_packed = np.asarray(gather_to_host(zeta_q_dev), dtype=np.complex128)[0, :, :n_L]
-                    zeta_q_dev.delete()
-                    zeta_q_canon = basis_L.layout.axis.unpack_host(zeta_q_packed, axis=0)  # (mu_L, n_L)
-                    F_bare_host = np.zeros((1, n_L, mu_L_pad), dtype=np.complex128)
-                    F_bare_host[0, :, :mu_L] = zeta_q_canon.T / np.sqrt(cell_volume)
-                    F_bare_dev = device_put_process_local(
-                        F_bare_host, NamedSharding(mesh_xy, P(None, None, ("x", "y"))))
+                    zeta_q_canon_dev = (
+                        zeta_q_dev if basis_L.is_identity
+                        else basis_L.unpack_axis(zeta_q_dev, 1, spec=P(None, "x", "y"))
+                    )
+                    if zeta_q_canon_dev is not zeta_q_dev:
+                        zeta_q_dev.delete()
+                    F_bare_dev = zeta_to_f_bare(zeta_q_canon_dev, inv_sqrt_vol_dev)
+                    zeta_q_canon_dev.delete()
 
-                    # 3. Slice 1-q static chi0 from host spill & read 1-q stored W0_q -> Woodbury dress!
+                    # 3. Slice 1-q static chi0 from spill & read 1-q stored W0_q -> Woodbury dress!
                     if _is_host_spill(chi0_q_packed):
                         chi0_q_p = _slice_host_spill(chi0_q_packed, q_slot, q_slot + 1)
                         if _is_q_spill(chi0_q_packed):
@@ -3611,101 +4459,120 @@ def reconstruct_w0_lr_sidecar(
                     F_bare_dev.delete()
                     chi0_dev.delete()
                     W0_q.delete()
-                    Ft_list.append(Ft_q)
+
+                    # Pre-write finiteness check on Ft_q
+                    ft_fin_dev = ft_fin_fn(Ft_q)
+                    ft_fin_ok = int(np.asarray(jax.device_get(ft_fin_dev)))
+                    ft_fin_dev.delete()
+                    if not ft_fin_ok:
+                        Ft_q.delete()
+                        raise ValueError(
+                            f"GATE downfold_nonfinite: got: non-finite entries in reconstructed "
+                            f"W0_lr/Ft at q_slot={q_slot}; want: all finite; "
+                            "why: NaN/Inf in Ft would corrupt fine-grid srlr; "
+                            "fix: verify parent_input_file matches parent_restart."
+                        )
+                    use_del_ft = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                    dst_io.write_slab(
+                        ft_dset, Ft_q,
+                        offset=(q_slot, 0, 0),
+                        global_shape=(n_q, n_L, mu_L),
+                        valid_shape=(1, n_L, mu_L),
+                        async_contig=True,
+                        overlap=True,
+                        delete=use_del_ft,
+                    )
+                    if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                        dst_io.sync_writes()
+                        _safe_delete_written(Ft_q)
                     P_list[q_slot] = P_q[0]
+
+                # Verify P finiteness & P <= 0 definiteness on q != 0 BEFORE commit/publish
+                if not np.all(np.isfinite(P_list)):
+                    raise ValueError(
+                        "GATE reconstruct_w0_lr_negative_P: got non-finite entries in P_list; "
+                        "want finite P <= 0; why: reconstructed chi0, F_bare, and stored W0 produced NaN/Inf; "
+                        "fix: verify parent_input_file matches parent_restart."
+                    )
+                lam = np.linalg.eigvalsh(P_list)
+                if not np.all(np.isfinite(lam)):
+                    raise ValueError(
+                        "GATE reconstruct_w0_lr_negative_P: got non-finite eigenvalues of P_list; "
+                        "want finite P <= 0; why: eigvalsh(P_list) produced NaN/Inf; "
+                        "fix: verify parent_input_file matches parent_restart."
+                    )
+                off = np.linalg.norm(q_frac, axis=1) > 1e-12
+                if off.any():
+                    ratio = lam[:, -1] / np.maximum(np.abs(lam[:, 0]), 1e-300)
+                    worst = float(np.max(ratio[off]))
+                    if not np.isfinite(worst) or worst > 1e-3:
+                        raise ValueError(
+                            f"GATE reconstruct_w0_lr_negative_P: got max lam_max/|lam_min|={worst:.3e}; "
+                            "want <= 1e-3 (P <= 0); why: reconstructed chi0, F_bare, and stored W0 disagree; "
+                            "fix: verify parent_input_file matches parent_restart."
+                        )
+
+                # Queue ALL W0_lr arrays, attrs, and artifact_identity inside ONE SlabIO session
+                # (single-phase COMMIT_STATE 0 -> 1 on staging_h5 before atomic os.replace).
+                dst_io.write_attr(f"{LR_CHANNELS_GROUP}/P", np.asarray(P_list, dtype=np.complex128))
+                dst_io.write_attr(f"{LR_CHANNELS_GROUP}/gvec", np.asarray(ch.gvec, dtype=np.int32))
+                dst_io.write_attr(f"{LR_CHANNELS_GROUP}/v", np.asarray(ch.v, dtype=np.float64))
+                dst_io.write_attr(f"{LR_CHANNELS_GROUP}/q_frac", np.asarray(q_frac, dtype=np.float64))
+                lr_group_attrs = {
+                    "n_z": int(n_z),
+                    "sys_dim": int(sys_dim),
+                    "head_kernel": str(head_kernel),
+                    "convention": (
+                        "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega); W0 = J + Ft^H "
+                        "[diag(1/v) - P]^-1 Ft (gw.lr_channels)"
+                    ),
+                    "bvec": np.asarray(bvec, dtype=np.float64),
+                    "cell_volume": float(cell_volume),
+                    "centroid_md5": str(_rec_cent_md5),
+                    "coulomb_policy": _rec_fmt_cp(_rec_cp_dict),
+                }
+                if w0_series is not None:
+                    lr_group_attrs[W_SERIES_ATTR] = str(w0_series)
+                if _rec_live_fp:
+                    lr_group_attrs["wfn_fingerprint"] = str(_rec_live_fp)
+                dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_group_attrs)
+                import json as _rec_json
+                dst_io.write_attr(
+                    ARTIFACT_IDENTITY_DATASET,
+                    np.asarray(
+                        _rec_json.dumps(_rec_art_id, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                        dtype="S",
+                    ),
+                )
+                _rec_coul_sec = (_rec_art_id.get("sections") or {}).get("coulomb")
+                _rec_pol_str = _rec_coul_sec.get("policy_str") if isinstance(_rec_coul_sec, dict) else None
+                if _rec_pol_str:
+                    dst_io.write_attr(
+                        COULOMB_POLICY_DATASET,
+                        np.asarray(str(_rec_pol_str).encode("utf-8"), dtype="S"),
+                    )
+
+            rank0_transaction(
+                out_abs,
+                stage="downfold.w0_lr_publish",
+                write=lambda: os.replace(staging_h5, out_abs),
+            )
+            staging_h5 = ""
         except BaseException:
-            for _ft in Ft_list:
-                if isinstance(_ft, jax.Array) and not _ft.is_deleted():
-                    _ft.delete()
-            Ft_list.clear()
+            if process_rank() == 0 and staging_h5:
+                _unlink_if_present(staging_h5)
             raise
         finally:
             _release_host_spill(C_q_host)
             _release_host_spill(chi0_q_packed)
+            _release_host_spill(chi0_disk_spill)
             for _arr in (
                 enk_full_dev, occ_full_dev, enk_par_dev, occ_par_dev,
-                psi_all_packed, psi_all_mun,
+                psi_all_packed, psi_all_mun, inv_sqrt_vol_dev,
             ):
                 if isinstance(_arr, jax.Array) and not _arr.is_deleted():
                     _arr.delete()
 
-        try:
-            # Verify P <= 0 definiteness on q != 0 (same gate as gw.lr_channels.finish)
-            lam = np.linalg.eigvalsh(P_list)
-            off = np.linalg.norm(q_frac, axis=1) > 1e-12
-            if off.any():
-                ratio = lam[:, -1] / np.maximum(np.abs(lam[:, 0]), 1e-300)
-                worst = float(np.max(ratio[off]))
-                if worst > 1e-3:
-                    raise ValueError(
-                        f"GATE reconstruct_w0_lr_negative_P: got max lam_max/|lam_min|={worst:.3e}; "
-                        "want <= 1e-3 (P <= 0); why: reconstructed chi0, F_bare, and stored W0 disagree; "
-                        "fix: verify parent_input_file matches parent_restart."
-                    )
-
-            # Stack Ft across Q_ibz -> (n_q, n_L, mu_L_pad) at P(None, None, ('x', 'y')) and persist
-            Ft_all = jax.lax.with_sharding_constraint(
-                jnp.concatenate(Ft_list, axis=0),
-                NamedSharding(mesh_xy, P(None, None, ("x", "y"))),
-            )
-        finally:
-            for _ft in Ft_list:
-                if isinstance(_ft, jax.Array) and not _ft.is_deleted():
-                    _ft.delete()
-            Ft_list.clear()
-
-        out_abs = os.path.abspath(out_h5)
-        try:
-            # Ensure output parent directory exists via rank0_transaction; NEVER stamp
-            # COMMIT_STATE=1 onto an empty HDF5 file before write_lr_channels_to_h5 runs!
-            rank0_transaction(
-                out_abs,
-                stage="downfold.w0_lr_sidecar_init",
-                write=lambda: os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True),
-            )
-            write_lr_channels_to_h5(
-                out_abs,
-                Ft=Ft_all,
-                P=P_list,
-                gvec=ch.gvec,
-                v=ch.v,
-                q_frac=q_frac,
-                n_z=n_z,
-                sys_dim=sys_dim,
-                head_kernel=head_kernel,
-                n_rmu_logical=mu_L,
-                mesh=mesh_xy,
-            )
-        finally:
-            if isinstance(Ft_all, jax.Array) and not Ft_all.is_deleted():
-                Ft_all.delete()
-        w0_series = (geom.get("w0_provenance") or {}).get("W0_qmunu")
-        _rec_cp_dict = _rec_parent_cp or _rec_cp_cfg(parent_gw_cfg)
-        _rec_art_id = _rec_build_art(
-            wfn=wfn, cfg=parent_gw_cfg,
-            sections=("wfn", "basis", "coulomb", "screening"),
-            extras={
-                "wfn": {"kgrid": kgrid, "nspinor": ns, "bvec": bvec, "cell_volume": cell_volume},
-                "basis": {"n_rmu_charge": int(mu_L), "centroids_charge_md5": _rec_cent_md5},
-                "coulomb": {"policy": _rec_cp_dict},
-                "screening": {"w_series": str(w0_series or ""), "w0_lr_n_z": int(n_z)},
-            },
-        )
-        def _stamp_lr_provenance():
-            with open_h5_settled(out_abs, "a") as f:
-                set_commit_state(f, False)
-                g_lr = f[LR_CHANNELS_GROUP]
-                if w0_series is not None:
-                    g_lr.attrs[W_SERIES_ATTR] = str(w0_series)
-                g_lr.attrs["bvec"] = np.asarray(bvec, dtype=np.float64)
-                g_lr.attrs["cell_volume"] = float(cell_volume)
-                g_lr.attrs["centroid_md5"] = str(_rec_cent_md5)
-                if _rec_live_fp:
-                    g_lr.attrs["wfn_fingerprint"] = str(_rec_live_fp)
-                g_lr.attrs["coulomb_policy"] = _rec_fmt_cp(_rec_cp_dict)
-                _rec_write_art(f, _rec_art_id)
-                set_commit_state(f, True)
-        rank0_transaction(out_abs, stage="downfold.w0_lr_provenance", write=_stamp_lr_provenance)
         log.info(
             f"  [downfold/w0_lr] reconstructed W0_lr sidecar: {out_abs} "
             f"({n_q} q, n_L={n_L}, mu_L={mu_L}, sys_dim={sys_dim})"
@@ -3750,7 +4617,7 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
     from file_io.commit_state import agreed_path_exists
     from file_io.isdf_header import IsdfHeader, mark_zeta_done, write_isdf_header
     from file_io.mf_header import copy_mf_header
-    from file_io.restart_bundle import open_zeta as ZetaLoader, read_recorded_isdf_header
+    from file_io.restart_bundle import open_zeta as ZetaLoader
     from file_io.slab_io import SlabIO
 
     sh_T = getattr(T, "sharding", None)
@@ -3758,7 +4625,7 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
     src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
     if not agreed_path_exists(src_zeta, is_file=True, mesh=_mesh_hint):
         return ""
-    hdr = read_recorded_isdf_header(src_zeta)
+    hdr = _read_recorded_isdf_header_rank0(src_zeta, mesh=_mesh_hint)
     if hdr.zeta_layout != "G_flat" or not bool(hdr.zeta_is_done):
         return ""
 
@@ -3777,6 +4644,7 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
         T = device_put_process_local(np.asarray(T), NamedSharding(mesh_xy, P(None, "x", "y")))
 
     zl = ZetaLoader(src_zeta, mesh=mesh_xy, centroid_lattice=hdr.centroid_lattice)
+    staging_zeta = ""
     try:
         nq_disk = int(np.asarray(zl.ngk_per_q).shape[0])
         if nq_disk > int(n_q):
@@ -3786,6 +4654,12 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
         ngkmax = int(zl.ngkmax_zeta)
         mu_L_pad = int(T.shape[2])
         out_zeta = os.path.join(os.path.dirname(out_file), "zeta_q.h5")
+        staging_zeta = str(rank0_transaction(
+            out_zeta,
+            stage="downfold.zeta_reserve",
+            write=lambda: _reserve_staging_path(out_zeta),
+            return_value=True,
+        ))
         small_hdr = IsdfHeader.build(
             r_mu_fft_idx=np.asarray(hdr.r_mu_fft_idx)[keep],
             fft_grid=tuple(int(v) for v in zl.fft_grid),
@@ -3798,23 +4672,26 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
             zeta_cutoff_ry=float(hdr.zeta_cutoff_ry),
         )
         def _init_zeta_out() -> None:
-            if os.path.exists(out_zeta):
-                os.remove(out_zeta)
             prestripe_new_file(
-                out_zeta,
+                staging_zeta,
                 expected_bytes=int(nq_disk) * int(mu_S) * int(ngkmax) * 16,
                 nranks=int(process_count()),
             )
-            copy_mf_header(src_zeta, out_zeta, dst_mode="w")
-            write_isdf_header(out_zeta, small_hdr, mode="a")
+            copy_mf_header(src_zeta, staging_zeta, dst_mode="w")
+            write_isdf_header(staging_zeta, small_hdr, mode="a")
 
-        rank0_transaction(out_zeta, stage="downfold.zeta_header", write=_init_zeta_out)
+        rank0_transaction(staging_zeta, stage="downfold.zeta_header", write=_init_zeta_out)
 
         contract_q, slice_g0 = _downfold_zeta_kernels(mesh_xy, mu_L_file)
         rep = NamedSharding(mesh_xy, P())
         g0_chk = None
-        with SlabIO(out_zeta, mode="a", mesh=mesh_xy) as writer:
-            writer.create_dataset("zeta_q_G", shape=(nq_disk, int(mu_S), ngkmax), dtype=np.complex128)
+        with SlabIO(staging_zeta, mode="a", mesh=mesh_xy) as writer:
+            writer.create_dataset(
+                "zeta_q_G", shape=(nq_disk, int(mu_S), ngkmax),
+                dtype=np.complex128, early_alloc=True,
+            )
+            if hasattr(writer, "prepare_contig_write"):
+                writer.prepare_contig_write(("zeta_q_G",))
             for q in range(nq_disk):
                 q_dev = device_put_process_local(np.int32(perm[q]), rep)
                 g0_cap = _stream_transport_zeta_1q(
@@ -3837,11 +4714,18 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                 )
                 if int(perm[q]) == 0 and g0_cap is not None:
                     g0_chk = g0_cap
+        _gate_g0_against_zeta(g0_chk, g0_host, print_fn)
+
         def _finalize_zeta_out() -> None:
-            mark_zeta_done(out_zeta)
-            _gate_g0_against_zeta(g0_chk, g0_host, print_fn)
+            mark_zeta_done(staging_zeta)
+            os.replace(staging_zeta, out_zeta)
 
         rank0_transaction(out_zeta, stage="downfold.zeta_written", write=_finalize_zeta_out)
+        staging_zeta = ""
+    except BaseException:
+        if process_rank() == 0 and staging_zeta:
+            _unlink_if_present(staging_zeta)
+        raise
     finally:
         zl.close()
     return out_zeta
@@ -3876,38 +4760,66 @@ def _zeta_q_to_restart_q(zl, kgrid, nq_disk, *, n_q=None, print_fn=print):
     return perm
 
 
-def _isdf_fft_grid(src_restart):
+def _isdf_fft_grid(src_restart, *, mesh=None):
     from file_io.mf_header import read_mf_header
     zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
-    if not os.path.isfile(zeta):
-        return None
-    try:
-        return tuple(int(v) for v in read_mf_header(zeta).fft_grid)
-    except (OSError, KeyError, ValueError) as exc:
+
+    def _read():
+        if not os.path.isfile(zeta):
+            return None, None
+        try:
+            return tuple(int(v) for v in read_mf_header(zeta).fft_grid), None
+        except (OSError, KeyError, ValueError) as exc:
+            return None, str(exc)
+
+    if mesh is None and "jax" not in sys.modules:
+        grid, err = _read()
+    else:
+        _load_deps()
+        grid, err = rank0_read_payload(
+            zeta, stage="downfold.isdf_fft_grid", read=_read, mesh=mesh,
+        )
+    if err is not None:
         from common.log import message as _log_msg
         log.warning(
-            f"  [downfold/zeta] could not read fft_grid from {zeta}: {exc}",
+            f"  [downfold/zeta] could not read fft_grid from {zeta}: {err}",
             extra=_log_msg(
                 "downfold_zeta_fft_grid_unreadable",
-                found=(os.path.basename(zeta), str(exc)),
+                found=(os.path.basename(zeta), str(err)),
             ),
         )
         return None
+    return grid
 
 
 def _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn) -> None:
     if g0_S_host is None or g0_from_zeta is None:
         return
     _load_deps()
-    g0 = np.asarray(g0_S_host).ravel()[:g0_from_zeta.shape[0]]
+    g0_z = np.asarray(g0_from_zeta).ravel()
+    g0 = np.asarray(g0_S_host).ravel()[:g0_z.shape[0]]
+    if not (np.all(np.isfinite(g0_z)) and np.all(np.isfinite(g0))):
+        raise ValueError(
+            "GATE downfold_zeta_g0_mismatch: got: non-finite entries in "
+            "zeta_S(q=0, G=0) or g0_S; want: finite matching q=0 G=0 head vectors; "
+            "why: non-finite head vector corrupts downstream BSE q=0 head; "
+            "fix: inspect parent zeta_q.h5 and G0_mu_nu."
+        )
     denom = max(float(np.max(np.abs(g0))), 1e-300)
-    rel = float(np.max(np.abs(g0_from_zeta - g0))) / denom
-    verdict = "AGREE" if rel < 1e-10 else "DISAGREE"
+    rel = float(np.max(np.abs(g0_z - g0))) / denom
+    verdict = "AGREE" if (np.isfinite(rel) and rel < 1e-8) else "DISAGREE"
     log.info(f"  [downfold/zeta] g0 cross-check: zeta_S(q=0, G=0) vs g0_S -> {verdict} (max rel {rel:.3e}).")
+    if not np.isfinite(rel) or rel >= 1e-8:
+        raise ValueError(
+            f"GATE downfold_zeta_g0_mismatch: got: max rel diff {rel:.3e} between "
+            "zeta_S(q=0, G=0) and g0_S; want: < 1e-8; "
+            "why: downfolded zeta_q.h5 disagrees with downfolded G0_mu_nu; "
+            "fix: verify sibling zeta_q.h5 matches parent restart bundle."
+        )
 
 
 def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
-                             print_fn=print) -> tuple:
+                             print_fn=print, mesh=None) -> tuple:
     """Resolve the parent basis's centroid coordinates (compatibility helper)."""
     _load_deps()
     from file_io.centroids import count_centroid_rows, write_centroid_file
@@ -3929,9 +4841,9 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
 
     named = str(getattr(cfg, "parent_centroids_file", "") or "").strip()
     if named:
-        if not agreed_path_exists(named, is_file=True):
+        if not agreed_path_exists(named, is_file=True, mesh=mesh):
             raise FileNotFoundError(f"downfold: parent_centroids_file = {named} does not exist.")
-        return named, _isdf_fft_grid(src_restart)
+        return named, _isdf_fft_grid(src_restart, mesh=mesh)
 
     src_zeta = os.path.join(os.path.dirname(os.path.abspath(src_restart)), "zeta_q.h5")
     bundle_dir = os.path.dirname(os.path.abspath(src_restart))
@@ -3976,14 +4888,22 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
         src_restart,
         stage="downfold.probe_parent_centroids",
         read=_probe_parent_centroids,
+        mesh=mesh,
     )
     if kind == "zeta":
         def _write_parent_centroids():
             out, idx, lattice, grid = zeta_write_box["args"]
-            write_centroid_file(
-                out, idx, lattice, grid,
-                header=_TABLE_HEADER + f"downfold parent basis from {src_zeta}",
-            )
+            staging = _reserve_staging_path(out)
+            try:
+                write_centroid_file(
+                    staging, idx, lattice, grid,
+                    header=_TABLE_HEADER + f"downfold parent basis from {src_zeta}",
+                )
+                os.replace(staging, out)
+                staging = None
+            finally:
+                if staging is not None:
+                    _unlink_if_present(staging)
 
         rank0_transaction(
             resolved_path,
@@ -3995,7 +4915,7 @@ def resolve_parent_centroids(cfg, src_restart, mu_large, geom, out_dir, *,
 
 
 def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
-                           print_fn):
+                           print_fn, mesh=None):
     """Write the kept rows of ``parent_table`` and stamp ``centroids_charge_md5``."""
     _load_deps()
     from file_io.centroids import read_centroid_header, read_centroid_table, write_centroid_file
@@ -4003,13 +4923,22 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
     if not parent_table:
         return "", ""
     src = parent_table
-    lattice = read_centroid_header(src)[1]
-    if fft_grid is None and lattice is not None:
+
+    def _read_parent():
+        lat = read_centroid_header(src)[1]
+        if fft_grid is None and lat is not None:
+            return None, lat
+        if fft_grid is None:
+            r = np.loadtxt(src, ndmin=2)
+            return np.asarray(r), None
+        _, r, lat_r, _ = read_centroid_table(src, fft_grid)
+        return np.asarray(r), tuple(int(v) for v in lat_r)
+
+    rows, lattice = rank0_read_payload(
+        src, stage="downfold.read_centroid_subset", read=_read_parent, mesh=mesh,
+    )
+    if rows is None:
         return "", os.path.abspath(src)
-    if fft_grid is None:
-        rows = np.loadtxt(src, ndmin=2)
-    else:
-        _, rows, lattice, _ = read_centroid_table(src, fft_grid)
     if rows.shape[0] <= int(np.max(keep_idx)):
         raise ValueError(
             f"downfold: parent_centroids_file {src} has {rows.shape[0]} rows "
@@ -4019,17 +4948,26 @@ def _write_centroid_subset(cfg, keep_idx, out_file, parent_table, fft_grid, *,
                        f"centroids_frac_{len(keep_idx)}_downfold.txt")
     kept = rows[np.asarray(keep_idx)]
     def _write_subset():
-        if fft_grid is None:
-            np.savetxt(out, kept, fmt="%.12f")
-        else:
-            write_centroid_file(
-                out, kept, lattice, fft_grid,
-                header=_TABLE_HEADER + f"downfold kept rows ({len(keep_idx)} of "
-                                       f"{rows.shape[0]}) of {os.path.abspath(src)}",
-            )
-            md5 = _centroid_table_md5(kept, lattice, fft_grid)
-            with open_h5_settled(out_file, "a") as f:
-                f.attrs["centroids_charge_md5"] = md5
+        staging = _reserve_staging_path(out)
+        try:
+            if fft_grid is None:
+                np.savetxt(staging, kept, fmt="%.12f")
+                os.replace(staging, out)
+                staging = None
+            else:
+                write_centroid_file(
+                    staging, kept, lattice, fft_grid,
+                    header=_TABLE_HEADER + f"downfold kept rows ({len(keep_idx)} of "
+                                           f"{rows.shape[0]}) of {os.path.abspath(src)}",
+                )
+                os.replace(staging, out)
+                staging = None
+                md5 = _centroid_table_md5(kept, lattice, fft_grid)
+                with open_h5_settled(out_file, "a") as f:
+                    f.attrs["centroids_charge_md5"] = md5
+        finally:
+            if staging is not None:
+                _unlink_if_present(staging)
 
     rank0_transaction(out, stage="downfold.centroids", write=_write_subset)
     return out, os.path.abspath(src)

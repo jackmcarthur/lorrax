@@ -298,6 +298,7 @@ def test_gw_report_redesign_contracts(tmp_path):
     # 2. HDF5 input preflight metadata: dipole.h5 reads dipole_cart, parallel_transport.h5 reads links.
     dip = tmp_path / "dipole.h5"
     with h5py.File(dip, "w") as f:
+        f.attrs["format_version"] = 2
         f.attrs["prov_nspinor"] = 2
         f.create_dataset("band_energies", data=np.zeros((64, 1212)))
         ds = f.create_dataset("dipole_cart", data=np.zeros((3, 10, 1212, 1212), dtype=np.uint8))
@@ -312,7 +313,7 @@ def test_gw_report_redesign_contracts(tmp_path):
         InputFileSpec("dipole", str(dip), kind="dipole", expected_nk=64, expected_nspinor=2),
         InputFileSpec("pt", str(pt), kind="parallel_transport"),
     ], strict=True, collective=False)
-    assert pf_rows[0].details == "10 IBZ k, bands [1:1212], WFN ok"
+    assert pf_rows[0].details == "10 IBZ k, bands [1:1212], shapes ok"
     assert pf_rows[1].details == "10 IBZ k, bands [1:330]"
 
     # 3. Quadrature table: real-time / imaginary-time, eta, <= 92 cols at col 13.
@@ -1308,13 +1309,19 @@ def _fixture__frontier_elpa_build_env(tmp_path):
     config.mkdir(parents=True)
     source = Path(__file__).parents[2] / "config/frontier/build_ffi_rocm.sh"
     (config / source.name).write_bytes(source.read_bytes())
+    mpi_helper = Path(__file__).parents[2] / "config/frontier/ffi_mpi.sh"
+    (config / mpi_helper.name).write_bytes(mpi_helper.read_bytes())
     venv = tmp_path / "selected venv"
     (venv / "bin").mkdir(parents=True)
     (venv / "bin/activate").write_text(":\n")
     site_profile = tmp_path / "site profile.sh"
     site_profile.write_text("export MODULEPATH=/site/modules\n")
     initialization = tmp_path / "shell_init.sh"
-    initialization.write_text('''module() { :; }
+    initialization.write_text('''module() {
+    case "${1:-}" in
+        load) export HDF5_DIR=/mock/hdf5 CRAY_MPICH_DIR=/mock/mpich ;;
+    esac
+}
 cmake() { printf '%s\\n' "$@" > "$PROBE_ROOT/cmake.args"; return 73; }
 ''')
     # Mock only the dependency builder and CMake; run the actual parent script.
@@ -1618,7 +1625,7 @@ def test_chi0_axis_banks_grow_with_the_mesh_side():
     route, u = chi0_route(slab, P), _units(slab, P)
     assert route["layout"] == "axis"
     banks = route["xla"] - slab.nq * u["M"]
-    assert 6 * u["F"] < banks <= 6 * u["F"] + (1 << 30)
+    assert 12 * u["F1"] < banks <= 12 * u["F1"] + (1 << 30)
     # 2x2: residents + 2 F of banks + IBZ accumulator exceed the 66.35 GB budget -> face fallback.
     u4 = _units(slab, 4)
     assert u4["F"] * 2 + u4["QM"] + u4["F"] + slab.nq * u4["M"] > BUDGET["local"]

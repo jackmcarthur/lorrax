@@ -82,10 +82,11 @@ def peek_downfold_memory_inputs(cfg: Any) -> dict[str, Any]:
     """
     import numpy as np
     from file_io.centroids import count_centroid_rows
-    from file_io.commit_state import open_h5_settled
+    from file_io.commit_state import assert_committed, open_h5_settled
 
     src = _resolve_restart_file_host(cfg.source_restart)
     with open_h5_settled(src, "r") as fh:
+        assert_committed(fh, path=src)
         mu_large = (
             int(np.asarray(fh["n_rmu_logical"])[()])
             if "n_rmu_logical" in fh
