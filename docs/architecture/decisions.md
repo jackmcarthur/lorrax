@@ -137,6 +137,11 @@ gates (e.g. `GATE tangential_gram_valid`) still refuse.
 **Rule (owner).** Streamed loops size chunks from shapes alone to fit
 `runtime.tiles.TILE_BYTES = 1 GiB` (`tile_units`), independent of rank-local
 free memory or `memory_per_device_gb` ([memory model](memory-model.md#budget)).
+When a budget-scaled cap is needed near compile/trace boundaries with zero
+collectives, use `runtime.tiles.static_cap_bytes` (reads fixed deck budget only,
+power-of-2 bucketed); when a runtime cap scales with agreed live device room,
+use `lxkit.memory.room_cap_bytes` (power-of-2 bucketed, never raw `int(frac * room)`
+in compiled cache keys; `test_wave32_canonical_guards_lint.py` Rules 10A/10B.2/10C.2).
 Under `linalg = local`, response-bank per-parent dense stages take at least one
 layer of $P$ parents (`response_bank.parent_span`). Two budget-following sizes
 exist by design: tangential response sample groups (`response_group_size`) and
@@ -196,10 +201,12 @@ tile/stream a single canonical layout:
   use `1×1` or **2D $(\mu_b, \nu_c)$ sub-tile `"axis"`** (`SubTile2DGrid`) over
   `1× psi_parent`, falling back to 2-D SUMMA `"face"` (`panel_matmul`) on
   indivisible orbits or CPU; no band-complete ψ copy outlives its dispatch.
-- **ζ back-solve:** the charge channel factors `C_q` on the 2-D face (1-$q$
-  donated `eigh` → `B_q` on `QHostSpill`/`QDiskSpill` when staged, or face
-  resident); transverse/current channels use whole-tile q-owner LU
-  (`16·⌈Q/P⌉·μ²`) or face fallback when whole tiles exceed device room.
+- **ζ back-solve:** the charge channel factors `C_q` in bounded `B_q = k·P`
+  waves via `common.q_sweep.staged_q_sweep` (saturating Route C batch `eigh`
+  when whole matrices fit, falling back to 1-$q$ donated `eigh` on the 2-D face
+  when tight → `B_q` on `QHostSpill`/`QDiskSpill` when staged, or face resident);
+  transverse/current channels use whole-tile q-owner LU (`16·⌈Q/P⌉·μ²`) or face
+  fallback when whole tiles exceed device room.
 
 ## 2026-09-18 — Headless tangential SC is allowed for brute-grid development
 

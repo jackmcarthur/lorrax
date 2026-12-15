@@ -2751,15 +2751,116 @@ class SymMaps:
             self._q_map_full_points, qpts,
             name="reduced q grid" if reduced else "full q grid")
 
+    @staticmethod
+    def kminq_uniform_rows(grid, q_indices, k_rows=None) -> np.ndarray:
+        """O(1) modular 3D-grid ``(k_rows - q_eff) mod grid`` without ``O(N_k^2)`` tables."""
+        nx, ny, nz = (int(v) for v in grid)
+        nk, nyz = nx * ny * nz, ny * nz
+        q_arr = np.asarray(q_indices, dtype=np.int64)
+        q_eff = np.where((q_arr >= 0) & (q_arr < nk), q_arr, 0)
+        if q_arr.ndim > 0:
+            q_eff = q_eff[..., None]
+        k_arr = (
+            np.arange(nk, dtype=np.int64) if k_rows is None
+            else np.asarray(k_rows, dtype=np.int64)
+        ).reshape((1,) * q_arr.ndim + (-1,))
+        qx, qy, qz = q_eff // nyz, (q_eff // nz) % ny, q_eff % nz
+        kx, ky, kz = k_arr // nyz, (k_arr // nz) % ny, k_arr % nz
+        return (((kx - qx) % nx) * ny + ((ky - qy) % ny)) * nz + ((kz - qz) % nz)
+
+    def _kminq_uniform_desc(self):
+        """Cached O(N_k) uniform-grid descriptor ``(grid, coords, lookup, is_c_order)`` or ``None``."""
+        desc = self.__dict__.get("_kminq_desc_cache")
+        if desc is not None:
+            return desc if desc is not False else None
+        grid = np.asarray(self._q_map_grid, dtype=np.int64)
+        coords = np.asarray(self._q_map_integer_coords, dtype=np.int32)
+        lookup = _integer_grid_lookup(coords, grid)
+        ok = lookup is not None
+        if ok and not self._q_map_identity:
+            full = np.asarray(self._q_map_full_points, dtype=np.float64)
+            ok = (grid.shape == (3,) and np.all(grid > 0) and int(np.prod(grid)) == len(full)
+                  and bool(np.all(np.isfinite(full))))
+            if ok:
+                scale = np.int64(100_000_000)
+                _keys = lambda pts: np.mod(np.rint(np.mod(pts, 1.0) * scale).astype(np.int64), scale)
+                offset = np.mod(full[0], 1.0) - coords[0] / grid
+                ok = bool(np.array_equal(_keys(offset + coords / grid), _keys(full)))
+        desc = (grid, coords, lookup, bool(np.array_equal(lookup, np.arange(lookup.size, dtype=np.int32)))) if ok else False
+        self.__dict__["_kminq_desc_cache"] = desc
+        return desc if ok else None
+
+    def kminq_column(self, iq: int, *, reduced: bool = True) -> np.ndarray:
+        """Return ``(nk_tot,) int32`` mapping ``ik -> index(k_ik - q_iq)`` without materializing ``kq_map``."""
+        iq_i = int(iq)
+        existing = self.__dict__.get("kq_map" if reduced else "kqfull_map")
+        if existing is not None:
+            return np.asarray(existing[:, iq_i], dtype=np.int32)
+        parent = getattr(self, "_kq_parent", None)
+        if parent is not None:
+            return parent.kminq_column(iq_i, reduced=False)
+        desc = self._kminq_uniform_desc()
+
+        def _from_qv(qv):
+            grid, coords, lookup, is_c = desc
+            if is_c:
+                return self.kminq_uniform_rows(grid, int((qv[0] * grid[1] + qv[1]) * grid[2] + qv[2])).astype(np.int32)
+            idx = (((coords[:, 0] - qv[0]) % grid[0]) * grid[1] + ((coords[:, 1] - qv[1]) % grid[1])) * grid[2] + ((coords[:, 2] - qv[2]) % grid[2])
+            return np.asarray(lookup[idx], dtype=np.int32)
+
+        if self._q_map_identity:
+            q_coords = (self._q_map_reduced_integer_coords
+                        if reduced and getattr(self, "_q_map_reduced_integer_coords", None) is not None
+                        else self._q_map_integer_coords)
+            if desc is not None:
+                return _from_qv(np.asarray(q_coords[iq_i], dtype=np.int64))
+            return np.asarray(_integer_kminusq_index_map(
+                self._q_map_integer_coords, np.asarray(q_coords[iq_i])[None, :],
+                self._q_map_grid, _integer_grid_lookup(self._q_map_integer_coords, self._q_map_grid))[:, 0], dtype=np.int32)
+        q_pt = np.asarray((self._q_map_reduced_points if reduced else self._q_map_full_points)[iq_i], dtype=np.float64)
+        if desc is not None and np.all(np.isfinite(q_pt)):
+            grid = desc[0]
+            scale = np.int64(100_000_000)
+            q_int = np.mod(np.rint(np.mod(q_pt, 1.0) * grid).astype(np.int64), grid)
+            _k = lambda p: np.mod(np.rint(np.mod(p, 1.0) * scale).astype(np.int64), scale)
+            if np.array_equal(_k(q_pt), _k(q_int / grid)):
+                return _from_qv(q_int)
+        return np.asarray(self._get_kminusq_index_map(
+            self._q_map_full_points, q_pt[None, :], name="reduced q grid" if reduced else "full q grid")[:, 0], dtype=np.int32)
+
+    def _identity_sym_row(self, context: str) -> int:
+        identity = np.flatnonzero(
+            np.all(np.asarray(self.sym_matrices) == np.eye(3, dtype=int), axis=(1, 2))
+            & np.all(np.isclose(np.asarray(self.translations), 0, atol=1e-12), axis=1))
+        if identity.size != 1:
+            raise ValueError(f"{context} requires one authenticated identity row")
+        return int(identity[0])
+
+    def expand_q_grid_only(self):
+        """Expand q-grid tables to all physical q while preserving k-space symmetry and lazy kq maps."""
+        from copy import copy
+        id_row = SymMaps._identity_sym_row(self, "ordered_optical q-grid expansion")
+        view = copy(self)
+        rows = np.arange(int(self.nk_tot), dtype=np.int32)
+        view.irr_idx_q, view.q_irr_full_idx = rows.copy(), rows.copy()
+        view.sym_idx_q = np.full_like(rows, id_row)
+        view.q_irr_kgrid_int = np.asarray(self.kvecs_asints).copy()
+        kq_is_lazy = isinstance(getattr(type(self), "kq_map", None), cached_property)
+        if "kqfull_map" in getattr(self, "__dict__", {}) or not kq_is_lazy:
+            if hasattr(self, "kqfull_map"):
+                view.kq_map = np.asarray(self.kqfull_map).copy()
+        else:
+            view.__dict__.pop("kq_map", None)
+            if hasattr(self, "_q_map_integer_coords"):
+                view._q_map_reduced_integer_coords = None
+            if hasattr(self, "_q_map_full_points"):
+                view._q_map_reduced_points = self._q_map_full_points
+        return view
+
     def trivial_view(self):
         """Restrict the computational group to identity over loader-unfolded full-k parents."""
         from copy import copy
-        identity = np.flatnonzero(
-            np.all(self.sym_matrices == np.eye(3, dtype=int), axis=(1, 2))
-            & np.all(np.isclose(self.translations, 0, atol=1e-12), axis=1))
-        if identity.size != 1:
-            raise ValueError("SymMaps trivial view requires one authenticated identity row")
-        row = int(identity[0])
+        row = self._identity_sym_row("SymMaps trivial view")
         spatial = len(self.sym_matrices)
         # Keep kq_map, kqfull_map, and all_unfolded_qpt_ids strictly lazy on the
         # trivial view (avoiding eager 49 GB/rank (N_k, N_k) allocation at N_k=64k)

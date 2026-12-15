@@ -77,10 +77,8 @@ _RULE3_LEGACY_RATCHET: dict[str, int] = {
     "src/centroid/refine_face.py": 2,
 }
 
-#: Non-wavefunction-sphere legacy reference retained solely for unit tests.
-_RULE3_EXEMPT_FUNCTIONS = frozenset({
-    ("src/common/gvec_fft_box.py", "lattice_phase_tile"),
-})
+#: Legacy Rule-3 exemptions (empty after deleting ``gvec_fft_box.lattice_phase_tile``).
+_RULE3_EXEMPT_FUNCTIONS: frozenset[tuple[str, str]] = frozenset()
 
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:

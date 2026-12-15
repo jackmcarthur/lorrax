@@ -5,21 +5,17 @@ import hashlib
 import json
 import math
 import os
-import time
 from pathlib import Path
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from common.collectives import rank0_read, rank0_transaction
 from common.log import get_logger
 from runtime.padding import (
-    authenticate_axis,
     authenticate_padded_axis,
     mesh_divisor,
     padded_axis,
-    padded_mu_axis,
 )
 from .commit_state import open_h5_settled, set_commit_state
 
@@ -1253,77 +1249,12 @@ def verify_artifact_identity(
 #: of a format detail, which is the drift this module exists to prevent.
 DOWNFOLD_PROVENANCE_GROUP = "downfold_provenance"
 
-
-
-
-
-
-
-
-def write_restart_state_to_h5(
-    filename,
-    *,
-    n_rmu_logical: int,
-    V_qmunu=None,
-    psi_parent_y=None,
-    psi_parent_y_mun=None,
-    psi_parent_y_transverse=None,
-    psi_parent_y_transverse_mun=None,
-    parent_k_rows=None,
-    psi_layout="face",
-    n_rmu_transverse_logical: int | None = None,
-    enk_full=None,
-    S_qmunu=None,
-    V0_noG0_munu=None,
-    G0_mu_nu=None,
-    W0_qmunu=None,
-    init_W0: bool = False,
-    mesh=None,
-    mode: str = "w",
-    kgrid: tuple[int, int, int] | None = None,
-    band_slices=None,
-    qirr=None,
-    coulomb_policy=None,
-    qp_state_source_record: dict | None = None,
-    charge_zeta_identity: dict | None = None,
-    zeta_fit_windows=None,
-    bispinor_v_receipt: str | None = None,
-    artifact_identity: dict | None = None,
-):
-    """Compatibility shim forwarding to :func:`file_io.restart_bundle.write_restart_bundle_v3`.
-
-    Legacy ``psi_parent_y_mun`` and ``psi_parent_y_transverse_mun`` arguments are
-    accepted and ignored because schema v3 derives the ``*_mun`` views on-device.
-    """
-    del psi_parent_y_mun, psi_parent_y_transverse_mun
-    from .restart_bundle import write_restart_bundle_v3
-    write_restart_bundle_v3(
-        filename,
-        n_rmu_logical=n_rmu_logical,
-        V_qmunu=V_qmunu,
-        psi_parent_y=psi_parent_y,
-        psi_parent_y_transverse=psi_parent_y_transverse,
-        parent_k_rows=parent_k_rows,
-        psi_layout=psi_layout,
-        n_rmu_transverse_logical=n_rmu_transverse_logical,
-        enk_full=enk_full,
-        S_qmunu=S_qmunu,
-        V0_noG0_munu=V0_noG0_munu,
-        G0_mu_nu=G0_mu_nu,
-        W0_qmunu=W0_qmunu,
-        init_W0=init_W0,
-        mesh=mesh,
-        mode=mode,
-        kgrid=kgrid,
-        band_slices=band_slices,
-        qirr=qirr,
-        coulomb_policy=coulomb_policy,
-        qp_state_source_record=qp_state_source_record,
-        charge_zeta_identity=charge_zeta_identity,
-        zeta_fit_windows=zeta_fit_windows,
-        bispinor_v_receipt=bispinor_v_receipt,
-        artifact_identity=artifact_identity,
-    )
+#: Restart group of W's dressed long-range channels (``gw.lr_channels``).
+LR_CHANNELS_GROUP = "W0_lr"
+#: Restart group of bare long-range channel rows ``F = zeta_q(mu, G_a)/sqrt(Omega)``
+#: persisted beside ``V_qmunu`` so ``restart = true`` runs can build ``W0_lr``
+#: without ``tmp/zeta_q.h5`` (``write_zeta_file = false``).
+BARE_LR_CHANNELS_GROUP = "W0_lr_bare"
 
 
 def _stamp_qirr(f, qirr, n_rmu_logical, *, v_touched, w0_placeholder,
@@ -1347,13 +1278,13 @@ def _stamp_qirr(f, qirr, n_rmu_logical, *, v_touched, w0_placeholder,
     # they describe different centroid sets the file would carry tables that
     # do not reconstruct its own tensor, silently.
     assert_capture_matches(qirr.capture, qirr.resolution,
-                           context="write_restart_state_to_h5")
+                           context="restart_bundle")
     tables = qirr.capture.tables()
     verdict = qirr.resolution.verdict
     n_log = int(qirr.capture.n_rmu_logical)
     if n_log != int(n_rmu_logical):
         raise ValueError(
-            f"write_restart_state_to_h5: the captured wedge declares "
+            f"restart_bundle: the captured wedge declares "
             f"n_rmu_logical={n_log} but the writer was told "
             f"{int(n_rmu_logical)}.  The tables would be stripped to one "
             f"extent and the tensor clipped to the other, and the file "
@@ -1366,340 +1297,3 @@ def _stamp_qirr(f, qirr, n_rmu_logical, *, v_touched, w0_placeholder,
         stamp_qirr_tensor(f, w0_name, tables=tables,
                           closure_verdict=verdict, n_rmu_logical=n_log,
                           data_ready=bool(w0_data))
-
-
-def write_w0_qmunu_to_h5(
-    filename, W0_qmunu, *, n_rmu_logical: int, mesh=None, qirr=None,
-    name: str = "W0_qmunu",
-):
-    """Overwrite or append the W0_qmunu dataset in an existing restart file.
-
-    ``n_rmu_logical`` clips the trailing (μ, μ) axes to the logical
-    on-disk extent — same contract as ``write_restart_state_to_h5``.
-
-    ``qirr`` IS THE SAME OBJECT V RESOLVED WITH, carrying W's OWN capture.
-    This writer re-creates the dataset the placeholder allocated, so it is
-    the second half of the coupling: a W0 written on the full BZ into a file
-    whose V is a wedge (or the reverse) would be a file no reader can make
-    sense of, and the two are kept together by passing one decision to both
-    rather than by hoping.  ``None`` is today's behaviour exactly.
-
-    On the wedge arm the capture's parents ARE the data, so ``W0_qmunu`` is
-    ``None`` there: the producer never forms the full-q W0 (TASTE 97).
-
-    ``name`` is the dataset written: ``W0_qmunu`` (the default) or a second
-    static W of the same layout and q storage, e.g. the ladder W(0)
-    (``file_io.restart_bundle.LADDER_W0``), with its own unfold tables.
-    """
-    from .slab_io import SlabIO
-
-    if W0_qmunu is None and not (qirr is not None and qirr.store_wedge):
-        raise ValueError(
-            "write_w0_qmunu_to_h5: no W0 array and no q-parent capture; a "
-            "full-zone file needs the full-zone W0")
-    if qirr is not None and qirr.store_wedge:
-        if qirr.capture is None:
-            raise ValueError(
-                "write_w0_qmunu_to_h5: restart_q_storage resolved to 'ibz' "
-                "but no pre-unfold W capture reached the writer.  W's wedge "
-                "is the array the Dyson solve produced, one statement before "
-                "screening unfolds it; slicing the unfolded W instead would "
-                "make the stored block depend on an op-selection policy "
-                "nobody froze for this purpose.")
-        # PRE-FLIGHT BEFORE MUTATION.  ``_stamp_qirr`` repeats these checks at
-        # the metadata seam, but waiting until then would recreate/overwrite
-        # W0 first and only afterwards discover that its tables describe a
-        # different centroid set or logical extent.
-        from gw.restart_q_storage import assert_capture_matches
-        assert_capture_matches(
-            qirr.capture, qirr.resolution,
-            context="write_w0_qmunu_to_h5 preflight")
-        capture_n_rmu = int(qirr.capture.n_rmu_logical)
-        if capture_n_rmu != int(n_rmu_logical):
-            raise ValueError(
-                "write_w0_qmunu_to_h5 preflight: captured wedge declares "
-                f"n_rmu_logical={capture_n_rmu}, writer was told "
-                f"{int(n_rmu_logical)}; refusing before W0 mutation.")
-        W0_qmunu = qirr.capture.X_ibz
-
-    # Preflight before SlabIO opens the existing file: a short producer must
-    # not recreate/mutate W0 and only then report its bad geometry.
-    shape = _mu_logical_shape(
-        W0_qmunu.shape, (-2, -1), n_rmu_logical,
-        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-    mu_tag = padded_mu_axis(
-        int(n_rmu_logical),
-        mesh if mesh is not None else int(jax.device_count()))
-    authenticate_axis(
-        W0_qmunu, mu_tag, axis=-2,
-        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-    authenticate_axis(
-        W0_qmunu, mu_tag, axis=-1,
-        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-    ndim = int(W0_qmunu.ndim)
-    shape_attrs = _shape_receipt_attrs(
-        W0_qmunu.shape, shape,
-        axis_receipts=((ndim - 2, mu_tag), (ndim - 1, mu_tag)))
-    with SlabIO(filename, mode="a", mesh=mesh,
-) as io:
-        _t0 = time.time()
-        io.create_dataset(name, shape=shape, dtype=W0_qmunu.dtype,
-                          attrs=shape_attrs)
-        io.write_slab(name, W0_qmunu)
-        # Same instrument as ``write_restart_state_to_h5`` (AF.4c).  This
-        # is the SECOND (nq, mu, mu) tensor the run writes -- another
-        # 13.34 GB at c2406 -- and it had no telemetry at all, so a repeat
-        # of the writer pathology would have been invisible here even
-        # after AF instrumented its sibling.
-        _log_restart_write(name, shape, W0_qmunu.dtype,
-                           time.time() - _t0)
-
-    # W0_ready flag is a per-dataset attr read by bse_io.py.  The q_irr
-    # stamp rides in the same rank-0 block, for the same reason as in
-    # ``write_restart_state_to_h5``: SlabIO has released the file and no
-    # other writer may open it between these two statements.
-    def _publish_w0():
-        with open_h5_settled(filename, "a") as f:
-            set_commit_state(f, False)
-            if qirr is not None and qirr.store_wedge:
-                _stamp_qirr(f, qirr, n_rmu_logical, v_touched=False,
-                            w0_placeholder=False, w0_data=True, w0_name=name)
-            f[name].attrs["W0_ready"] = True
-            set_commit_state(f, True)
-    rank0_transaction(filename, stage="restart.W0_readiness", write=_publish_w0)
-
-
-
-#: Restart group of W's dressed long-range channels (``gw.lr_channels``).
-LR_CHANNELS_GROUP = "W0_lr"
-#: Restart group of bare long-range channel rows ``F = zeta_q(mu, G_a)/sqrt(Omega)``
-#: persisted beside ``V_qmunu`` so ``restart = true`` runs can build ``W0_lr``
-#: without ``tmp/zeta_q.h5`` (``write_zeta_file = false``).
-BARE_LR_CHANNELS_GROUP = "W0_lr_bare"
-
-
-def write_lr_channels_to_h5(filename, *, Ft, P, gvec, v, q_frac, n_z, sys_dim,
-                            head_kernel, n_rmu_logical, mesh):
-    """Persist W0's dressed long-range channels beside ``W0_qmunu``.
-
-    Group ``W0_lr``, one row per solve q (the W0 wedge, ``q_frac`` its
-    ``q_irr_frac``): ``Ft`` (n_q, n_L, n_rmu) complex, canonical centroid
-    order, F̃ = F(1 − χV_b)⁻¹ with F_aμ = ζ_q(μ,G_a)/√Ω; ``P`` (n_q, n_L, n_L)
-    = F̃ χ Fᴴ; ``gvec`` (n_q, n_L, 3) the channel G in that q's frame; ``v``
-    (n_q, n_L) v(q+G_a) in Ry·bohr³, the value V carries (``head_kernel``:
-    ``point`` or ``minibz_average``).  W0 = J + F̃ᴴ[diag(1/v) − P]⁻¹F̃.
-    Ft remains a distributed canonical centroid carrier and is written by
-    SlabIO to its physical mu extent; only channel metadata is rank-0 serial.
-    """
-    import jax
-    from jax.sharding import NamedSharding, PartitionSpec as PS
-    expected = NamedSharding(mesh, PS(None, None, ('x', 'y')))
-    if (not isinstance(Ft, jax.Array) or Ft.ndim != 3
-            or Ft.dtype != np.dtype(np.complex128)
-            or not Ft.sharding.is_equivalent_to(expected, 3)):
-        raise ValueError("LR form factors require complex128 all-rank centroid shards")
-    if not 0 < int(n_rmu_logical) <= int(Ft.shape[-1]):
-        raise ValueError('LR physical centroid count exceeds its device carrier')
-    arrays = dict(P=np.asarray(P, np.complex128),
-                  gvec=np.asarray(gvec, np.int32), v=np.asarray(v, np.float64),
-                  q_frac=np.asarray(q_frac, np.float64))
-    nq, nl = map(int, Ft.shape[:2])
-    shapes = dict(P=(nq, nl, nl), gvec=(nq, nl, 3), v=(nq, nl), q_frac=(nq, 3))
-    if any(arrays[key].shape != shape for key, shape in shapes.items()):
-        raise ValueError('LR channel metadata disagrees with its form-factor rows')
-
-    from .slab_io import SlabIO
-    name = f"{LR_CHANNELS_GROUP}/Ft"
-    # SlabIO owns invalidation, data close and the final commit publication.
-    # All small metadata joins its deferred reopen; no other HDF5 writer
-    # touches this path before or while the collective handle is live.
-    with SlabIO(filename, mode='a', mesh=mesh) as io:
-        io.create_dataset(name, shape=tuple(Ft.shape[:-1])+(int(n_rmu_logical),),
-                          dtype=Ft.dtype)
-        io.write_slab(name, Ft)
-        for key, value in arrays.items():
-            io.write_attr(f"{LR_CHANNELS_GROUP}/{key}", value)
-        io.stamp_dataset_attrs(LR_CHANNELS_GROUP, {
-            'n_z': int(n_z), 'sys_dim': int(sys_dim),
-            'head_kernel': str(head_kernel),
-            'convention': "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega); W0 = J + Ft^H "
-                          "[diag(1/v) - P]^-1 Ft (gw.lr_channels)"})
-
-
-def write_head_wings_to_h5(
-    filename: str,
-    *,
-    S_direct,
-    L,
-    R,
-    n_mu_logical: int,
-):
-    """Persist the static (ω = 0) direct head tensor and its two ISDF wings.
-
-    The q → 0 data of the GW head fold (``gw.head_correction.
-    fold_small_head_wings_sharded``), so that a restart consumer can rebuild
-    the long-wavelength block of ε⁻¹ — wings, local-field head, and in 3D the
-    O(1) head-wing term of the body — from the stored body W alone
-    (``docs/theory/bgw_epsmat_export.md`` §5, E9–E14).
-
-    - ``S_cart_head_direct`` ``(3, 3)`` complex: the DIRECT (no local fields)
-      Cartesian q²-coefficient, ``χ₀₀(q) = Ω qᵀ S q`` in the μ-space
-      normalisation below; ``S_cart_head`` is its fold
-      ``S + L W(Γ) R / Ω`` when the head is ``head_schur``.
-    - ``head_wing_L`` ``(3, N_μ)`` complex: the left wing, the q-linear
-      G = 0 row of the ISDF polarizability,
-      ``χ₀(0, G) = −Σ_μ (q·L)_μ conj(ζ̃_μ(G))`` with ``q`` Cartesian (1/bohr),
-      ``ζ̃_μ`` the restart's Γ interpolation vectors and ``V = Zᴴ diag(v/Ω) Z``
-      (Ry); ``L_aμ = Σ_{k,c,v} conj(v^a_{cv,k}) g_{cv,k} ψ*_c(r_μ) ψ_v(r_μ)``,
-      ``g = 4 / (N_k n_spin n_spinor ΔE²)`` (``qsgw_head._head_wing_kernel``).
-    - ``head_wing_R`` ``(N_μ, 3)`` complex: the right wing,
-      ``χ₀(G, 0) = −Σ_μ ζ̃_μ(G) (R q)_μ``; ``R = Lᴴ`` for a static gapped
-      response.
-
-    Charge channel only: the wings carry the spin/spinor sum of the density
-    response (one channel per restart).  μ in the restart's canonical
-    centroid order and logical extent ``n_mu_logical``.  Rank-0-only write
-    (3 × N_μ each; no MPI-IO needed).
-    """
-    S_direct = np.asarray(S_direct, dtype=np.complex128).reshape(3, 3)
-    L = np.asarray(L, dtype=np.complex128)[:, : int(n_mu_logical)]
-    R = np.asarray(R, dtype=np.complex128)[: int(n_mu_logical), :]
-    if L.shape != (3, int(n_mu_logical)) or R.shape != (int(n_mu_logical), 3):
-        raise ValueError(
-            f"GATE restart_head_wings_shape: got L {L.shape}, R {R.shape}; want "
-            f"(3, {int(n_mu_logical)}) and ({int(n_mu_logical)}, 3); why: the wings "
-            f"index the restart's logical centroids; fix: pass the ω = 0 wings")
-
-    def _write():
-        with open_h5_settled(filename, "a") as f:
-            set_commit_state(f, False)
-            for name, data in (("S_cart_head_direct", S_direct),
-                               ("head_wing_L", L), ("head_wing_R", R)):
-                if name in f:
-                    del f[name]
-                ds = f.create_dataset(name, data=data)
-                ds.attrs["omega_ry"] = 0.0
-            f["S_cart_head_direct"].attrs["convention"] = "cartesian_q2_coefficient_direct"
-            f["head_wing_L"].attrs["convention"] = (
-                "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
-                "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega")
-            f["head_wing_R"].attrs["convention"] = "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"
-            set_commit_state(f, True)
-    rank0_transaction(filename, stage="restart.head_wings", write=_write)
-
-
-def write_head_scalars_to_h5(
-    filename: str,
-    *,
-    vhead: complex | None = None,
-    whead: np.ndarray | jnp.ndarray | None = None,
-    omega_grid: np.ndarray | jnp.ndarray | None = None,
-    S_cart: np.ndarray | jnp.ndarray | None = None,
-    head_correction: str | None = None,
-    response_kind: str | None = None,
-    head_source: str | None = None,
-):
-    """Persist q=0 Coulomb head scalars to the restart file.
-
-    Stored alongside ``G0_mu_nu``; consumed by ``bse_io._load_ring_subset``
-    (and any future Σ-builder) via ``head_correction.apply_q0_head_rank1``.
-
-    - ``vhead``: scalar v(q→0, G=G'=0) in Ry, BGW convention.
-    - ``whead``: shape ``(n_omega,)``. Length 1 for static COHSEX,
-      length 2 for GN-PPM (static, iω_p).
-    - ``omega_grid``: optional ``(n_omega,)`` array of the ω values
-      (in Ry) corresponding to ``whead`` — written as an attribute on
-      the ``whead`` dataset for consumer interpretation.
-    - ``S_cart``: optional ``(3, 3)`` complex — the Cartesian q²-coefficient
-      tensor that PRODUCED ``whead[0]``, in the canonical convention of
-      ``docs/theory/s-tensor-convention.md``.  ``None`` on the ``epshead``
-      head branch, which fits an isotropic γ and has no tensor.
-    - ``head_correction``, ``response_kind``, and ``head_source``: optional
-      provenance attrs on ``whead``.  Together they distinguish a direct
-      epsilon head from a once-folded or already micro-reducible W head, so a
-      restart consumer cannot safely infer reduction state from array shape.
-
-      WHY A TENSOR JOINS TWO SCALARS HERE.  ``whead`` is the cell average
-      ``⟨v/(1 − v qᵀSq)⟩`` over ONE mini-BZ, so it is bound to the grid it was
-      computed on.  Any consumer that changes the grid — and the BSE's
-      coarse→fine W densifier does exactly that — needs the INTEGRAND, not the
-      average, and rebuilding it means re-reading ``dipole.h5`` and redoing
-      the ``S(ω)`` sum.  Nine numbers on a multi-GB restart make that
-      unnecessary and, more importantly, make the re-attached head provably
-      the same screening the run solved with rather than a re-derivation that
-      merely ought to agree.  Absent on restarts written before this existed;
-      ``head_correction.resolve_head_S_cart`` falls back to the rebuild.
-
-    Rank-0-only write (these are tiny; no MPI-IO needed).
-    """
-    # JAX metadata conversion is replicated, before the serial writer.
-    if vhead is not None:
-        vhead = np.complex128(vhead)
-    if whead is not None:
-        whead = np.asarray(whead, dtype=np.complex128).reshape(-1)
-    if omega_grid is not None:
-        omega_grid = np.asarray(omega_grid, dtype=np.float64).reshape(-1)
-    if S_cart is not None:
-        S_cart = np.asarray(S_cart, dtype=np.complex128).reshape(3, 3)
-
-    def _write_heads():
-        with open_h5_settled(filename, "a") as f:
-            set_commit_state(f, False)
-            if vhead is not None:
-                if "vhead" in f:
-                    del f["vhead"]
-                f.create_dataset("vhead", data=np.complex128(vhead))
-            if whead is not None:
-                if "whead" in f:
-                    del f["whead"]
-                arr = np.asarray(whead, dtype=np.complex128).reshape(-1)
-                ds = f.create_dataset("whead", data=arr)
-                if omega_grid is not None:
-                    ds.attrs["omega_grid"] = np.asarray(omega_grid, dtype=np.float64).reshape(-1)
-                if head_correction is not None:
-                    ds.attrs["head_correction"] = str(head_correction)
-                if response_kind is not None:
-                    ds.attrs["response_kind"] = str(response_kind)
-                if head_source is not None:
-                    ds.attrs["head_source"] = str(head_source)
-            if S_cart is not None:
-                if "S_cart_head" in f:
-                    del f["S_cart_head"]
-                S = np.asarray(S_cart, dtype=np.complex128).reshape(3, 3)
-                sd = f.create_dataset("S_cart_head", data=S)
-                sd.attrs["convention"] = "cartesian_q2_coefficient"
-                sd.attrs["omega_ry"] = 0.0
-            set_commit_state(f, True)
-    rank0_transaction(filename, stage="restart.head_scalars", write=_write_heads)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def write_parent_wavefunctions(filename, psi, *, n_rmu_logical, mesh):
-    """Persist an unreduced parent set in canonical centroid order (schema v3)."""
-    from .restart_bundle import write_restart_bundle_v3
-    write_restart_bundle_v3(
-        filename,
-        n_rmu_logical=n_rmu_logical,
-        psi_parent_y=psi,
-        parent_k_rows=np.arange(psi.shape[0]),
-        psi_layout="axis",
-        mesh=mesh,
-        mode="a",
-    )

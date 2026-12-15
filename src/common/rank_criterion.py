@@ -169,15 +169,12 @@ Full derivation, the site register and the two dials:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 
 __all__ = [
     "select_rank",
     "noise_floor_rtol",
     "RankReport",
     "rank_report",
-    "SingularValueCompression",
-    "singular_value_compression",
     # The gate.
     "POLICY_MODES",
     "DEFAULT_POLICY_MODE",
@@ -187,11 +184,9 @@ __all__ = [
     "KAPPA_INDEFINITE_MAX",
     "DISCARDED_WEIGHT_MAX",
     "RankPolicyError",
-    "certify",
     "certify_numbers",
     # Scale-aware independence test for probe / Gram-Schmidt rank decisions.
     "PROBE_RTOL",
-    "probe_is_independent",
     # Deferred refusal for cuts that live inside a jit.
     "note_device_finding",
     "pending",
@@ -276,70 +271,6 @@ def noise_floor_rtol(n_rows, n_cols=None):
     """
     n = int(n_rows) if n_cols is None else max(int(n_rows), int(n_cols))
     return _EPS64 * math.sqrt(max(n, 1))
-
-
-@dataclass(frozen=True)
-class SingularValueCompression:
-    """Best-rank residuals for one truncated singular-value spectrum.
-
-    These are exact properties of the sampled matrix represented by
-    ``spectrum``: Eckart--Young gives ``sigma[r]`` as the best rank-``r``
-    spectral-norm error and the squared tail sum as the best Frobenius-norm
-    error.  They are deliberately *not* an error estimate for a downstream
-    observable such as an interpolated band energy; that needs an independent
-    a-posteriori checkpoint.
-    """
-
-    n_total: int
-    rank: int
-    sigma_max: float
-    sigma_min_kept: float | None
-    sigma_first_dropped: float | None
-    kappa_eff: float | None
-    relative_operator_tail: float
-    relative_frobenius_tail: float
-    retained_frobenius_weight: float
-
-
-def singular_value_compression(spectrum, rank: int) -> SingularValueCompression:
-    """Return scale-free best-rank residuals for singular values.
-
-    ``spectrum`` may be in either order; magnitudes are sorted descending.
-    A non-finite spectrum or a rank outside ``[0, len(spectrum)]`` refuses so
-    a production report cannot turn an invalid decomposition into plausible
-    percentages.
-    """
-    vals = sorted((abs(float(v)) for v in spectrum), reverse=True)
-    if any(not math.isfinite(v) for v in vals):
-        raise ValueError("singular_value_compression: spectrum contains NaN/Inf")
-    r = int(rank)
-    if r < 0 or r > len(vals):
-        raise ValueError(
-            f"singular_value_compression: rank {r} is outside [0, {len(vals)}]")
-    sigma_max = vals[0] if vals else 0.0
-    sigma_min_kept = vals[r - 1] if r else None
-    sigma_first_dropped = vals[r] if r < len(vals) else None
-    kappa_eff = (
-        sigma_max / sigma_min_kept
-        if sigma_max > 0.0 and sigma_min_kept not in (None, 0.0) else None)
-    total_sq = math.fsum(v * v for v in vals)
-    tail_sq = math.fsum(v * v for v in vals[r:])
-    relative_frobenius_tail = (
-        math.sqrt(max(0.0, tail_sq / total_sq)) if total_sq > 0.0 else 0.0)
-    relative_operator_tail = (
-        float(sigma_first_dropped) / sigma_max
-        if sigma_max > 0.0 and sigma_first_dropped is not None else 0.0)
-    retained_weight = (
-        max(0.0, min(1.0, 1.0 - tail_sq / total_sq))
-        if total_sq > 0.0 else 0.0)
-    return SingularValueCompression(
-        n_total=len(vals), rank=r, sigma_max=sigma_max,
-        sigma_min_kept=sigma_min_kept,
-        sigma_first_dropped=sigma_first_dropped,
-        kappa_eff=kappa_eff,
-        relative_operator_tail=relative_operator_tail,
-        relative_frobenius_tail=relative_frobenius_tail,
-        retained_frobenius_weight=retained_weight)
 
 
 class RankReport(object):
@@ -741,48 +672,6 @@ def resolve_policy_mode(explicit=None) -> str:
     return mode
 
 
-def certify(report, *, site, mode=None, cause="", fix="", log=None):
-    """THE GATE.  Refuse a truncation outside the certified regime.
-
-    ``report`` is a :class:`RankReport`.  ``site`` names the truncation in the
-    message.  ``mode`` is a :data:`POLICY_MODES` member (the driver resolves
-    it from :data:`POLICY_MODE_ENV`); ``None`` means
-    :data:`DEFAULT_POLICY_MODE`.  ``cause``/``fix`` are the site's own
-    sentences about what over-completed and what deck key changes it — a
-    refusal that names no deck key is a dead end for the operator.
-
-    Returns the list of findings (empty when clean).  Under ``refuse`` a
-    non-empty list RAISES :class:`RankPolicyError`; under ``warn`` it is
-    logged with ``***`` markers; ``off`` returns it without acting.
-
-    THE TWO FINDINGS, and both are conditioned on the cut having BOUND:
-
-    1. ``κ_eff > report.kappa_certified`` — the pseudo-inverse amplifies
-       round-off by more than any measurement at this site supports.
-    2. ``discarded_weight > DISCARDED_WEIGHT_MAX`` — the cut is throwing away
-       real weight of the operator, not just null directions.
-
-    When ``n_dropped_criterion == 0`` neither applies: the criterion made no
-    choice, the spectrum ended on its own, and a refusal here would refuse
-    the INPUT rather than the policy.  That is not a loophole — it is the
-    case of the Si 960-point anchor set at production settings (768 of 768
-    retained), which carries the best BerkeleyGW agreement on record.
-
-    An UNCERTIFIED site (``report.kappa_certified is None``) cannot raise
-    finding 1 and says so out loud rather than reporting a clean bill: an
-    absence of a ceiling is an absence, not a pass.
-    """
-    return certify_numbers(
-        kappa_eff=report.kappa_eff, n_dropped=report.n_dropped_criterion,
-        n_total=report.n_total, discarded_weight=report.discarded_weight,
-        kappa_certified=report.kappa_certified, quantity=report.quantity,
-        # The criterion's OWN cap, so the gate can tell a measured pass
-        # from an arithmetically impossible finding.  See
-        # :func:`certify_numbers`.
-        kappa_cap=report.kappa_cap,
-        site=site, mode=mode, cause=cause, fix=fix, log=log)
-
-
 def certify_numbers(*, kappa_eff, n_dropped, n_total, discarded_weight,
                     kappa_certified, quantity="directions", site,
                     kappa_cap=None, mode=None, cause="", fix="", log=None):
@@ -898,37 +787,6 @@ def certify_numbers(*, kappa_eff, n_dropped, n_total, discarded_weight,
 #: its greedy on.  It is applied RELATIVE to the probe's own scale
 #: (:func:`probe_is_independent`), never as an absolute norm.
 PROBE_RTOL: float = 1.4901161193847656e-08
-
-
-def probe_is_independent(norm_after, norm_before, scale=0.0, *,
-                         rtol=PROBE_RTOL) -> bool:
-    """Did a probe survive projection with enough of itself left to trust?
-
-    ``norm_after``  residual norm after projecting out the accepted columns.
-    ``norm_before`` the probe's own norm before projection.
-    ``scale``       a norm scale for the FAMILY of probes — typically the
-                    largest ``norm_before`` over all of them.  Guards the
-                    case where one probe is itself negligible: without it,
-                    a probe of norm 1e-30 that projects to 0.9e-30 would
-                    "survive" on its own relative test.
-
-    WHY THIS IS NOT AN ABSOLUTE FLOOR, and it matters at production size.
-    A probe's coefficient vector scales like ``|psi|`` at ONE sample point,
-    which falls like ``1/sqrt(N_mu)``.  An absolute floor is therefore a
-    SYSTEM-SIZE-DEPENDENT refusal wearing a numerical constant's clothes: it
-    passes on a fixture and refuses on the production deck.  Measured — a
-    hard-coded ``1e-6`` in ``bse/bse_w_exact`` discarded every fixed-order
-    Kramers probe on a valid fully relativistic LiF WFN that had already
-    passed the density-symmetry audit (TRS residual 1.42e-13, 48/48 spatial
-    ops at 6.31e-12) and the Theta-closure gate, reporting
-    "Kramers probes spanned 0/2 of a TRIM block".
-    """
-    nb = float(norm_before)
-    na = float(norm_after)
-    ref = max(nb, float(scale))
-    if not (ref > 0.0) or math.isnan(na) or math.isinf(na):
-        return False
-    return na > float(rtol) * ref
 
 
 # ═══════════════════════════════════════════════════════════════════════

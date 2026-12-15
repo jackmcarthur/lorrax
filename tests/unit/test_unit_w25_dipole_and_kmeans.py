@@ -609,7 +609,6 @@ def test_task4_rectangular_sweep_and_writer_parity(mesh_2x2, monkeypatch, tmp_pa
 
 
 def test_task4_rectangular_readers_and_chi_from_dipole(mesh_2x2, tmp_path):
-    from common import chi_from_dipole as cfd
     from common.collectives import gather_to_host
     from file_io.restart_bundle import (
         _q0_ncond_coverage,
@@ -692,19 +691,6 @@ def test_task4_rectangular_readers_and_chi_from_dipole(mesh_2x2, tmp_path):
             ncond=nb - (nb_rows + 1), nband=nb,
         )
         assert ok_bad is False and "rectangular rows" in why_bad
-
-    # 6. chi_from_dipole.read_dipole_h5 (sharded + host) & compute_S_omega (sharded + unsharded)
-    f_nk = np.zeros((nk, nb), dtype=np.float64)
-    f_nk[:, :nelec] = 1.0
-    omegas = jnp.asarray([0.15 + 0.2j, 0.0 + 0.5j, 1.1 + 0.05j], dtype=jnp.complex128)
-    for use_mesh in (mesh_2x2, None):
-        v_r_c, de_r_c = cfd.read_dipole_h5(p_rect, wfn_path=wfn_dummy, mesh=use_mesh)
-        v_s_c, de_s_c = cfd.read_dipole_h5(p_sq, wfn_path=wfn_dummy, mesh=use_mesh)
-        S_r = cfd.compute_S_omega(v_r_c, de_r_c, f_nk, cell_volume=100.0,
-                                  nk_tot=nk, nspin=1, nspinor=1, omegas=omegas)
-        S_s = cfd.compute_S_omega(v_s_c, de_s_c, f_nk, cell_volume=100.0,
-                                  nk_tot=nk, nspin=1, nspinor=1, omegas=omegas)
-        np.testing.assert_allclose(np.asarray(S_r), np.asarray(S_s), rtol=1e-13, atol=1e-13)
 
 
 def test_task4_rectangular_head_s_wings_and_unfold_parity(mesh_2x2):
@@ -1153,50 +1139,6 @@ def test_audit_h2_populated_psi_band_range_gate(mesh_2x2, tmp_path):
     with patch.object(SlabIO, "read_slab", side_effect=AssertionError("unpopulated read reached SlabIO")):
         with pytest.raises(ValueError, match="GATE psi_unpopulated_band_range"):
             read_restart_state_from_h5(str(h5_path), mesh_2x2)
-
-
-def test_audit_h3_compute_s_omega_padded_row_carrier_eq_nb(mesh_2x2, tmp_path):
-    """H3: compute_S_omega(..., nb_rows_logical=11) handles nb - px < nb_rows_file < nb cleanly."""
-    from common import chi_from_dipole as cfd
-    from common.collectives import device_put_process_local
-
-    rng = np.random.default_rng(2562)
-    nk, nb, nb_rows_file, nelec = 2, 12, 11, 5  # px=2 => padded row_carrier == 12 == nb!
-    a = _cgrand(rng, 3, nk, nb, nb)
-    v_sq = 0.5 * (a + np.conj(np.swapaxes(a, -1, -2)))
-    e = np.stack([np.linspace(-3.0, 4.0, nb) + 0.03 * k for k in range(nk)])
-    f_nk = np.zeros((nk, nb), dtype=np.float64)
-    f_nk[:, :nelec] = 1.0
-    omegas = jnp.asarray([0.1 + 0.25j, 0.8 + 0.1j], dtype=jnp.complex128)
-
-    # Simulate px=2 padded rectangular tile: row 11 is zero-padded so shape is (3, nk, 12, 12)
-    v_rect_pad = np.zeros_like(v_sq)
-    v_rect_pad[:, :, :nb_rows_file, :] = v_sq[:, :, :nb_rows_file, :]
-    sh = NamedSharding(mesh_2x2, P(None, None, "x", "y"))
-    v_sq_d = device_put_process_local(v_sq, sh)
-    v_rect_d = device_put_process_local(v_rect_pad, sh)
-    e_j = jnp.asarray(e)
-
-    S_sq = cfd.compute_S_omega(
-        v_sq_d, e_j, f_nk, cell_volume=100.0, nk_tot=nk, nspin=1, nspinor=1, omegas=omegas,
-    )
-    S_rect = cfd.compute_S_omega(
-        v_rect_d, e_j, f_nk, cell_volume=100.0, nk_tot=nk, nspin=1, nspinor=1, omegas=omegas,
-        nb_rows_logical=nb_rows_file,
-    )
-    np.testing.assert_allclose(np.asarray(S_rect), np.asarray(S_sq), rtol=1e-13, atol=1e-13)
-
-    # Also test unsharded host path + refusal when nb_rows_logical < nelec
-    S_rect_host = cfd.compute_S_omega(
-        jnp.asarray(v_rect_pad), e_j, f_nk, cell_volume=100.0, nk_tot=nk,
-        nspin=1, nspinor=1, omegas=omegas, nb_rows_logical=nb_rows_file,
-    )
-    np.testing.assert_allclose(np.asarray(S_rect_host), np.asarray(S_sq), rtol=1e-13, atol=1e-13)
-    with pytest.raises(ValueError, match="compute_S_omega"):
-        cfd.compute_S_omega(
-            v_rect_d, e_j, f_nk, cell_volume=100.0, nk_tot=nk,
-            nspin=1, nspinor=1, omegas=omegas, nb_rows_logical=nelec - 1,
-        )
 
 
 def test_audit_m2_dipole_band_rows_pt_cap_when_protected_eq_head():

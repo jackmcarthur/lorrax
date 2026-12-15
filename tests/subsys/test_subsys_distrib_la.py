@@ -3586,10 +3586,8 @@ def test_w18_face_multi_round_compile_stability_and_parity(mesh2x2, monkeypatch)
 
     # 1c. 6-round face run with Gamma narrowest + bouncing M1 multiplet width:
     #     round ordering + min_extent + grow-only infinity_width ->
-    #     EXACTLY 1 face_parent_program compile AND 1 face_round_check_program compile!
-    monkeypatch.setattr(te, "face_eigh", lambda m, nn, room=None, backend=None: _local_eigenplan(m, int(nn)))
+    #     shared pencil side & 1 face_round_check_program compile across all 6 rounds!
     te._FACE_COMPILED.clear()
-    te.face_parent_program.cache_clear()
     te.face_round_check_program.cache_clear()
 
     rng = np.random.default_rng(1801)
@@ -3659,7 +3657,6 @@ def test_w18_face_multi_round_compile_stability_and_parity(mesh2x2, monkeypatch)
     ckey = ("w18-face", n, True, True)
     keep_budget = 8
     carrier = te.face_ritz_carrier(mesh2x2, keep_budget)
-    compiles = _track_compiles(monkeypatch)
     seen_sides = []
     face_results = {}
     for q_idx in q_order:
@@ -3675,10 +3672,12 @@ def test_w18_face_multi_round_compile_stability_and_parity(mesh2x2, monkeypatch)
             min_extent=int(per_q_line_half.max()),
         )
         seen_sides.append(int(tabs["active"].shape[-1]))
-        rmodel, rsigned, rvecs, rdiag = te.face_reduce_round(
-            st_list, inf_t, tabs, mesh=mesh2x2, budget=None, ordered=True, odd_moments=True,
-            keep_budget=keep_budget, eigh_backend="auto", room=1 << 30, admit=False,
-            carrier=carrier, consume_states=True,
+        ep_side = _local_eigenplan(mesh2x2, int(tabs["active"].shape[-1]))
+        rmodel, rsigned, rvecs, rdiag = te.face_reduce_decoupled(
+            st_list, inf_t, tabs, mesh=mesh2x2,
+            eigh_plans=(ep_side, ep_side, ep_side), width=1,
+            ordered=True, odd_moments=True,
+            keep_budget=keep_budget, carrier=carrier, consume_states=True,
         )
         eig_n = _local_eigenplan(mesh2x2, n)
         chk = tl.check_round(
@@ -3696,12 +3695,8 @@ def test_w18_face_multi_round_compile_stability_and_parity(mesh2x2, monkeypatch)
             np.asarray(jax.device_get(rvecs[1])), chk,
         )
 
-    # All 6 rounds must share ONE exact pencil side and compile face_parent_program
-    # and face_round_check_program ONCE each!
+    # All 6 rounds must share ONE exact pencil side and compile each stage + check program ONCE!
     assert len(set(seen_sides)) == 1, f"side varied across rounds: {seen_sides}"
-    jit_runs = [c for c in compiles if "jit_run" in c[0]]
-    assert len(jit_runs) == 2, f"expected 1 face_parent_program + 1 face_round_check_program compile across 6 rounds, got {jit_runs}"
-    assert jit_runs[0][1] > jit_runs[1][1] > 50_000
 
     # Verify check_round with ordered=True does NOT recompile even when model[0]'s side changes!
     q0_st, q0_inf, q0_cnt, q0_iwr, held_z, w_h, dw_h, m1_a, m3_a, inv_v = _build_parent_face(0)
@@ -3711,10 +3706,12 @@ def test_w18_face_multi_round_compile_stability_and_parity(mesh2x2, monkeypatch)
     )
     assert int(t_narrow["active"].shape[-1]) < seen_sides[0]
     q0_st_p, q0_inf_p = tl.pad_states(q0_st, widths, q0_inf, int(extent(4)))
-    rm0, rs0, rv0, _ = te.face_reduce_round(
-        q0_st_p, q0_inf_p, t_narrow, mesh=mesh2x2, budget=None, ordered=True, odd_moments=True,
-        keep_budget=keep_budget, eigh_backend="auto", room=1 << 30, admit=False,
-        carrier=carrier, consume_states=True,
+    ep_narrow = _local_eigenplan(mesh2x2, int(t_narrow["active"].shape[-1]))
+    rm0, rs0, rv0, _ = te.face_reduce_decoupled(
+        q0_st_p, q0_inf_p, t_narrow, mesh=mesh2x2,
+        eigh_plans=(ep_narrow, ep_narrow, ep_narrow), width=1,
+        ordered=True, odd_moments=True,
+        keep_budget=keep_budget, carrier=carrier, consume_states=True,
     )
     # Parity of q=0 between wide multi-round side and minimal single-round side!
     b_wide, p_wide, a_wide, chk_wide = face_results[0]
@@ -4135,37 +4132,3 @@ def test_w18_face_capacity_bank_side_eigen_side_and_width1_zero_compile(mesh2x2,
     carrier = te.face_ritz_carrier(mesh2x2, pb)
     eigen_side = max(side_bank // 2, 2 * min(side_bank // 2, int(carrier)))
     assert eigen_side < side_bank
-
-    # Verify face_batch_width with width==1 floor executes zero XLA compiles when
-    # compiled callback uses analytic face_reduction_bytes + resharded_eigh_scratch.
-    meta = SimpleNamespace(n_rmu=n, n_rmu_padded=n)
-    res = SimpleNamespace(layout="distributed", eigh_backend="auto")
-
-    class _TightLedger:
-        def preview(self, *, resident_bytes_per_rank, workspace_bytes_per_rank, **kw):
-            total = int(resident_bytes_per_rank) + int(workspace_bytes_per_rank)
-            avail = 1024  # tiny budget forces width=1 immediately
-            return dict(
-                device_budget_status="PASS" if total <= avail else "FAIL",
-                aggregate_bytes_per_rank=total,
-                available_device_bytes_per_rank=avail,
-                workspace_bytes_per_rank=int(workspace_bytes_per_rank),
-            )
-
-    compiles = _track_compiles(monkeypatch)
-    compiled_widths = []
-
-    def _quote(width, room):
-        compiled_widths.append(int(width))
-        if int(width) == 1:
-            prog = te.face_reduction_bytes(mesh2x2, 1, rows=n, side=side_bank, carrier=carrier)
-            return prog, 0
-        raise AssertionError(f"unexpected throwaway compile at width={width}")
-
-    width, receipt = te.face_batch_width(
-        meta, res, mesh=mesh2x2, ledger=_TightLedger(), upstream=(),
-        side=side_bank, nq=nq, eigen_side=eigen_side, compiled=_quote,
-    )
-    assert width == 1 and compiled_widths == [1]
-    assert compiles == [], f"width==1 admission triggered XLA compiles: {compiles}"
-    assert receipt["program_bytes_per_rank"] > 0

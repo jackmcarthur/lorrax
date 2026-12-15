@@ -184,14 +184,13 @@ def maybe_real_w_r(W_R, mesh_xy: Mesh, *, tol: float = _REAL_W_R_TOL):
 
 def _agreed_w_room_limit(budget) -> int:
     """Process-agreed byte ceiling for real ``W_R`` compression: ``min(cap, int(0.5 * agreed_room))``."""
-    from lxkit import memory as _lx_memory
-
-    cap = max((int(budget) // 3) if budget else 0, 256 << 20)
-    if "budget" not in _lx_memory.run():
+    from lxkit import memory
+    if "budget" not in memory.run():
         from common.gpu_utils import resolve_device_budget_gb
         resolve_device_budget_gb()
-    agreed_room = int(_lx_memory.room(bucketed=False))
-    return min(cap, max(0, int(0.5 * agreed_room)))
+    cap = max((int(budget) // 3) if budget else 0, 256 << 20)
+    room = memory.room_or_none(bucketed=False)
+    return 0 if not room else memory.room_cap_bytes(0.50, floor=1, ceil=cap, room_bytes=room, snap=False)
 
 
 def _safe_delete_array(arr) -> None:
@@ -424,55 +423,6 @@ def _chunked_trial_apply(
 # contraction.
 # ===========================================================================
 
-def _encode_T_A(X_b, psi_c_X, psi_v_Y):
-    """A-block ISDF encode.  ``X_b`` (c_full, v_full, nk) -> T (nk,ns,μ_loc,ns,ν_loc).
-
-    ``T[k,t,μ,s,ν] = Σ_c ψ^X_c[k,c,t,μ] Σ_v conj(ψ^Y_v[k,v,s,ν]) X[c,v,k]``.
-    T is K-LEADING: the batched ZGEMM over k writes it in this order, so no
-    T-sized transpose follows (the k-minor T of 2026-09-24 cost two per trial,
-    one after this GEMM and one before the decode's).
-    μ rides 'x' (from ``psi_c_X``), ν rides 'y' (from ``psi_v_Y``).  The trial
-    block arrives WHOLE (gathered once per block by the caller), so both ζ
-    legs are produced in stationary accumulators and nothing crosses the
-    mesh here (survey_C §C1, reports/gwjax_algorithmic_upgrades_2026-09-24).
-    """
-    R = jnp.einsum("kvsN,cvk->kcsN", jnp.conj(psi_v_Y), X_b)   # (nk,c_full,ns,ν_loc)
-    return jnp.einsum("kctM,kcsN->ktMsN", psi_c_X, R)
-
-
-def _encode_T_B(Xb_b, psi_c_Y, psi_v_X):
-    """Coupling-block ISDF encode -- the c<->v leg swap (Henneke Eq. 4-3).
-
-    ``T[k,t,μ,s,ν] = Σ_v ψ^X_v[k,v,t,μ] Σ_c conj(ψ^Y_c[k,c,s,ν]) X[c,v,k]``,
-    ``Xb_b`` arrives WHOLE, (c_full, v_full, nk) — gathered once per block by
-    the caller — so BOTH ζ legs stay stationary and nothing crosses the mesh
-    here.  The legs
-    swap but the SHARDING does not: μ still rides 'x' (now from
-    ``psi_v_X``) and ν still rides 'y' (now from ``psi_c_Y``), so this T is
-    add-compatible with ``_encode_T_A``'s with no collective and no
-    resharding.  That is the fusion's precondition
-    and it holds because LORRAX uses ONE ζ set for both legs (unlike Henneke's
-    separate N_μ^vv / N_μ^cc / N_μ^vc).
-    """
-    # NEVER ring or gather a PARTIAL CONTRACTION along an axis its own ζ shard
-    # lives on.  ``R`` carries ν on 'y' (it comes from ``psi_c_Y``) as well as
-    # v on 'y', so ``all_gather(R, "y", axis=v)`` concatenates tiles whose ν
-    # shards differ: every 'y' rank then files its neighbours' ζ tiles against
-    # its own ν shard.  That was the 2026-08-08 K^d_B defect -- silent at P=1
-    # (a one-rank gather is the identity) and worth two thirds of the coupling
-    # correction at 2x2.  The communication goes on the TRIAL VECTOR instead,
-    # which carries no ζ axis at all: gather ``Xb`` on 'y' as well as 'x', so
-    # μ and ν are both produced into stationary accumulators and never travel.
-    #
-    # This mirrors ``bse_ring_comm._encode_T_B_gather`` / ``_ring_sum_B_encode``
-    # from fix/kdb-zeta-sharding-2026-08-08 @ 443a23fe (FIX_kdb_sharding.md);
-    # the port carried that file's defect here, so it takes that file's fix.
-    # X is the smallest tensor in the chain -- T carries TWO ζ axes, R carries
-    # one -- so this takes the T- and R-sized tensors off the wire entirely.
-    R = jnp.einsum("kcsN,cvk->kvsN", jnp.conj(psi_c_Y), Xb_b)  # (nk,v_full,ns,ν_loc)
-    return jnp.einsum("kvtM,kvsN->ktMsN", psi_v_X, R)
-
-
 def _w_r_kminor(W_R):
     """The rank's ``W_R`` tile (μ_loc, ν_loc, kx, ky, kz) -> (μ_loc, ν_loc, nk): a reshape.
 
@@ -515,79 +465,9 @@ def _xla_conv(kconv, T_b, W_Rk, *, cast_real_w: bool = False):
     return kconv(T_b, W_Rk)                                       # in place on T_b
 
 
-def _decode_tm(U_b, psi_c_X):
-    """The decode's (t, μ) contraction, ``A[k,c,s,ν] = Σ_{t,μ} conj(ψ^X_c[k,c,t,μ]) U_b[k,t,μ,s,ν]``.
-
-    ``U_b`` (nk, ns, μ_b, ns, ν_b), k-leading, and ``psi_c_X`` (nk, c_full, ns, μ_b) give
-    (nk, c_full, ns, ν_b): this rank's partial over its μ block, a batched ZGEMM over k.
-    (t, μ) runs first on every route, including the fused load's store: contracting the
-    smaller band set first saves flops only once the decode is compute-bound (it reads U
-    at ~69% of HBM today, 1.96 against 1.98 ms either order on CrI3 8x8), and the
-    (s, ν)-first order moved Haydock ε₂ by 1.0e-6 against 4e-7 for this one (BSEMAX,
-    claims ledger).
-    """
-    return jnp.einsum("kctM,ktMsN->kcsN", jnp.conj(psi_c_X), U_b)
-
-
-def _decode_v(A, psi_v_Y, sqrt_nk):
-    """The decode's (s, ν) contraction, ``(WX)[c,v,k] = (1/√Nk) Σ_{s,ν} ψ^Y_v[k,v,s,ν] A[k,c,s,ν]``.
-
-    ``A`` (nk, c_full, ns, ν_b) from :func:`_decode_tm` or the fused load's store and
-    ``psi_v_Y`` (nk, v_full, ns, ν_b) give (c_full, v_full, nk): this rank's partial over
-    its (μ, ν) tile.  The decode contracts through this rank's μ_loc and ν_loc only; the
-    caller completes both sums with one reduce-scatter per trial block after the scan, so
-    no collective runs per trial.
-    """
-    WXcv = jnp.einsum("kvsN,kcsN->cvk", psi_v_Y, A)             # (c_full, v_full, nk)
-    return WXcv / sqrt_nk
-
-
 def _decode_v_batch(A, psi_v_Y, sqrt_nk):
     """Batched decode's (s, ν) contraction: ``A`` (bt, nk, c_full, ns, ν_b) -> (bt, c_full, v_full, nk)."""
     return jnp.einsum("kvsN,bkcsN->bcvk", psi_v_Y, A) / sqrt_nk
-
-
-# ===========================================================================
-# The TDA W term on the outer-product load (BSEMAX, 2026-09-26)
-# ===========================================================================
-#
-# T[k,t,μ,s,ν] = Σ_c ψ^X_c Σ_v conj(ψ^Y_v) X is a rank-K sum per k with K = min(n_c, n_v), and
-# it is the largest object of the matvec (2.15 GB per rank per trial on CrI3 8x8 at P4) while
-# its encode does ~7 flop per byte of T written.  The router's outer factory
-# (``make_local_kconv_klead_outer``) forms T in shared memory on the convolution's load from
-# its two legs, ``T = Σ_K L[k,t,μ,K] R[k,K,s,ν]``, so T is never written or read: the encode
-# ZGEMM and one of the convolution's two T-sized HBM passes are gone.  The legs contract over
-# K = min(n_c, n_v) (8.6 against 15.0 GFLOP per trial on CrI3; the load's fp64 tensor-core
-# K-sum reproduces the batched ZGEMM of the same order bit for bit).  U is unchanged
-# (k-leading), and ``_decode`` reads it exactly as the XLA route does.
-
-
-def _outer_legs(X_b, psi_c_X, psi_v_Y):
-    """``(L, R, conj_r)`` with ``T = Σ_K L[k,t,μ,K] R'[k,K,s,ν]``, K = min(n_c, n_v),
-    ``R' = conj(R)`` when ``conj_r`` else ``R``.
-
-    n_v <= n_c: ``L = Σ_c ψ^X_c X`` (nk, ns, μ_loc, n_v), ``R' = conj(ψ^Y_v)`` read from
-    ``ψ^Y_v`` itself (``conj_r``: no conjugated copy).
-    n_c <  n_v: ``L = ψ^X_c`` moved K-minor (nk, ns, μ_loc, n_c), ``R' = Σ_v conj(ψ^Y_v) X``.
-    """
-    if psi_v_Y.shape[1] <= psi_c_X.shape[1]:
-        return jnp.einsum("kctM,cvk->ktMv", psi_c_X, X_b), psi_v_Y, True
-    return (jnp.moveaxis(psi_c_X, 1, -1),
-            jnp.einsum("kvsN,cvk->kcsN", jnp.conj(psi_v_Y), X_b), False)
-
-
-def _outer_legs_B(Xb_b, psi_c_Y, psi_v_X):
-    """The coupling block's ``(L, R)``: ``T_B = Σ_K L R`` with K = min(n_c, n_v).
-
-    ``T_B[k,t,μ,s,ν] = Σ_v ψ^X_v[k,v,t,μ] Σ_c conj(ψ^Y_c[k,c,s,ν]) Xb[c,v,k]``
-    (``_encode_T_B``'s leg swap).  n_v <= n_c: ``L = ψ^X_v`` K-minor, ``R = Σ_c
-    conj(ψ^Y_c) Xb``; else ``L = Σ_v ψ^X_v Xb``, ``R = conj(ψ^Y_c)``.  Same μ-on-'x',
-    ν-on-'y' layout as ``_outer_legs``, so the two concatenate along K.
-    """
-    if psi_v_X.shape[1] <= psi_c_Y.shape[1]:
-        return (jnp.moveaxis(psi_v_X, 1, -1),
-                jnp.einsum("kcsN,cvk->kvsN", jnp.conj(psi_c_Y), Xb_b))
-    return (jnp.einsum("kvtM,cvk->ktMc", psi_v_X, Xb_b), jnp.conj(psi_c_Y))
 
 
 def _make_outer_router(mesh_xy, kgrid):
@@ -653,13 +533,6 @@ def _w_route(route, rank, mesh_xy, kgrid, n_c, *, operand_dtypes):
 def _w_layout(name):
     """The route's view of a ``W_R`` block (μ_b, ν_b, kx, ky, kz): k-minor for fused, k-leading for XLA."""
     return _w_r_klead if name == "xla" else _w_r_kminor
-
-
-def _fused_decode(fused, L, R, W, pc, pc_t, conj_r):
-    """The fused load's A (nk, c_full, ns, ν_b): ``pc_t`` is ψ^X_c tiled once per call
-    (the whole tile), else this block's ``pc`` is tiled here."""
-    prep, apply = fused
-    return _rank_partial(apply(L, R, W, prep(pc) if pc_t is None else pc_t, conj_r=conj_r))
 
 
 def _batch_legs_pair(psi_l, psi_r, X_b, *, swap_cv: bool, conj_r_val: bool = True):
@@ -758,7 +631,7 @@ def _balanced(b, n):
     return min(b, -(-even // 8) * 8), count
 
 
-def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
+def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank, room_bytes=None):
     """The (μ, ν) blocks of one rank's W term, ``((bm, nm), (bn, nn))``, from shapes alone.
 
     Parameters
@@ -775,6 +648,11 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
         Bands of the decode's left leg ψ^X_c (the TD window on the TD-aGW model).
     rank : int
         The outer load's K: ``min(n_c, n_v)``, twice that for the fused coupling pair.
+    room_bytes : float | int | None
+        Optional process-agreed available device room in bytes.  When provided,
+        scales the ``xla`` route's tile cap via ``runtime.tiles.scaled_tile_bytes``
+        (staying strictly under ``_HANDLER_ELEMENTS``) to prevent ``8x8`` starvation
+        on dense ``nk = 32k..64k`` grids.
 
     Returns
     -------
@@ -785,11 +663,11 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
     device budget (TASTE 96, ``docs/architecture/decisions.md#fixed-tile``):
 
     * The routes that store U (``xla``, whose T is U in place) take the largest
-      square-ish block whose U block and W_R block, ``16·nk·(ns² + 1)·bm·bn`` B, fit one fixed
-      tile (``runtime.tiles.TILE_BYTES``, 1 GiB); a width is a multiple of 8 (the kernels'
-      8 x 8 (μ, ν) tile) or the whole axis.  The ``fused`` route stores neither T nor U (its
-      handler bounds its own scratch at U/16, ns²/16 of the resident W_R tile), so its tile
-      stays whole.
+      square-ish block whose U block and W_R block, ``16·nk·(ns² + 1)·bm·bn`` B, fit the
+      tile cap (``TILE_BYTES`` when ``room_bytes`` is omitted, or ``scaled_tile_bytes(room_bytes)``
+      when given); a width is a multiple of 8 (the kernels' 8 x 8 (μ, ν) tile) or the whole
+      axis.  The ``fused`` route stores neither T nor U (its handler bounds its own scratch at
+      U/16, ns²/16 of the resident W_R tile), so its tile stays whole.
     * Every operand of a block's handler call -- the U block, the legs and their fragment
       tiles, the W_R block, the decoded A -- holds fewer than 2^31 elements: the wider width
       halves until it does.  An 8 x 8 block that still breaks the rule refuses
@@ -810,8 +688,13 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
     if route == "fused":
         bm, bn = mu_loc, nu_loc
     else:
+        cap_bytes = (
+            int(tiles.TILE_BYTES)
+            if room_bytes is None
+            else int(tiles.scaled_tile_bytes(room_bytes))
+        )
         cells = tiles.tile_units(16 * nk * (ns * ns + 1), mu_loc * nu_loc,
-                                 floor=min(64, mu_loc * nu_loc))
+                                 floor=min(64, mu_loc * nu_loc), cap_bytes=cap_bytes)
         bn = _block_width(math.isqrt(cells), nu_loc)
         bm = _block_width(cells // bn, mu_loc)
         bn = _block_width(cells // bm, nu_loc)           # a narrow μ tile hands its room to ν
@@ -831,20 +714,6 @@ def plan_w_blocks(route, *, nk, ns, mu_loc, nu_loc, n_c, rank):
     return _balanced(bm, mu_loc), _balanced(bn, nu_loc)
 
 
-def _remaining_room_bytes(memory_mod=None) -> float:
-    """Remaining device room (``memory.room(bucketed=False)``), falling back to
-    ``device_budget_bytes()`` when a mocked memory module omits ``room`` or leaves
-    ``memory.run()`` unpopulated."""
-    from common import gpu_utils
-    if memory_mod is None:
-        from lxkit import memory as memory_mod
-    budget = gpu_utils.device_budget_bytes()
-    run_info = memory_mod.run() if hasattr(memory_mod, "run") else None
-    if hasattr(memory_mod, "room") and (run_info is None or "budget" in run_info):
-        return memory_mod.room(bucketed=False)
-    return budget
-
-
 def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
     """The trace's block plan (:func:`plan_w_blocks`), announced once and priced.
 
@@ -856,12 +725,19 @@ def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
     never sizes the blocks.
     """
     from ffi.gate import announce_once
+    from lxkit import memory
     mu_loc, nu_loc = int(W_R.shape[0]), int(W_R.shape[1])
     nk = int(np.prod(W_R.shape[2:]))
     n_c, ns = int(mu[0].shape[1]), int(mu[0].shape[2])
+    from common import gpu_utils
+    if room_bytes is None:
+        _rm = memory.room_or_none(bucketed=False) if hasattr(memory, "room_or_none") else None
+        admit_room = gpu_utils.device_budget_bytes() if _rm is None else _rm
+    else:
+        admit_room = room_bytes
     plan = plan_w_blocks(
         name, nk=nk, ns=ns, mu_loc=mu_loc, nu_loc=nu_loc,
-        n_c=n_c, rank=rank,
+        n_c=n_c, rank=rank, room_bytes=admit_room,
     )
     (bm, nm), (bn, nn) = plan
     whole = nm * nn == 1
@@ -876,17 +752,16 @@ def _w_plan(name, rank, W_R, mu, nu, *, room_bytes=None):
     scratch = ns * ns * cells // 16 if name == "fused" else 0
     price = resident + stored + layout + decoded + legs + scratch
     gb = lambda v: f"{v / 1e9:.3g} GB"
+    tile_cap = tiles.scaled_tile_bytes(admit_room)
     announce_once(("bse", "w_term_blocks", name, plan),
                   "[bse] W term blocks: " + (f"whole tile {mu_loc} x {nu_loc} (mu_loc x nu_loc)"
                                              if whole else
                                              f"{nm} x {nn} blocks of {bm} x {bn} in the {mu_loc} x "
                                              f"{nu_loc} (mu_loc x nu_loc) tile")
-                  + (f", U block {gb(stored)} (tile {gb(tiles.TILE_BYTES)})" if stored else "")
+                  + (f", U block {gb(stored)} (tile {gb(tile_cap)})" if stored else "")
                   + f"; W term {gb(price)}/rank")
-    from lxkit import memory
     priced = memory.priced(price, "bse W term blocks (closed form)")
     memory.book(priced)
-    admit_room = _remaining_room_bytes(memory) if room_bytes is None else room_bytes
     memory.admit("bse.w_term", priced, admit_room)
     return plan
 
@@ -1568,24 +1443,13 @@ _FACTORIZED_V_TILE_BYTES = _DEFAULT_FACTORIZED_V_TILE_BYTES
 
 
 def _factorized_v_tile_bytes(room_bytes=None) -> int:
-    """Scale factorized exchange tile cap to ``min(1 GiB, 0.05 * room_bytes)``.
-
-    Honors explicit overrides of :data:`_FACTORIZED_V_TILE_BYTES`.
-    """
+    """Compile-safe factorized exchange tile cap in ``[1, 1 GiB]`` (honors ``_FACTORIZED_V_TILE_BYTES``)."""
     if int(_FACTORIZED_V_TILE_BYTES) != _DEFAULT_FACTORIZED_V_TILE_BYTES:
         return max(1, int(_FACTORIZED_V_TILE_BYTES))
-    if room_bytes is None:
-        from common.gpu_utils import device_budget_bytes
-        room_f = float(device_budget_bytes())
-    elif isinstance(room_bytes, (int, float, np.integer, np.floating)):
-        room_f = float(room_bytes)
-    else:
-        return _DEFAULT_FACTORIZED_V_TILE_BYTES
-    if not np.isfinite(room_f):
-        return 1 << 30
-    if room_f <= 0.0:
-        return _DEFAULT_FACTORIZED_V_TILE_BYTES
-    return max(1, min(1 << 30, int(0.05 * room_f)))
+    from runtime.tiles import static_cap_bytes
+    return static_cap_bytes(
+        0.05, floor=1, ceil=1 << 30, budget_bytes=room_bytes, default=_DEFAULT_FACTORIZED_V_TILE_BYTES,
+    )
 
 
 def _factorized_v_encode_local(X_cx, psi_v_Y, psi_c_Y_cX, out_dtype, *, tile_bytes: int | None = None):
@@ -1869,7 +1733,7 @@ def _make_w(mesh_xy: Mesh, nkx: int, nky: int, nkz: int, *, coupling: bool = Fal
         psi_c_X = mu[0]
         name, _conv, fused = _w_route(outer_route, k_rank, mesh_xy, (nkx, nky, nkz), psi_c_X.shape[1],
             operand_dtypes=operand_dtypes)
-        plan = _w_plan(name, k_rank, W_R, mu, nu, room_bytes=_remaining_room_bytes())
+        plan = _w_plan(name, k_rank, W_R, mu, nu)
         return _blocked_w_term(
             plan, W_R, _w_layout(name), route_name=name, rank=k_rank,
             fused=fused, kconv=kconv, coupling=is_coupling,

@@ -686,10 +686,11 @@ def test_w31_8_c3_c7_c10_subtile_guards_kchunk_gather_r_clamp_and_kslabs():
 
     src_wisdf = inspect.getsource(w_isdf._run_minimax_chi)
     assert "residents_est = f_est if bool(return_host_spill) else (qm_est + f_est)" in src_wisdf
-    # Verify r_est clamping in all 4 _need_est sites
+    # Verify r_est clamping in canonical chi0 + unified sigma SubTile2D planners
+    from gw import ppm_tau_kernel
     assert "min(int(r_est), int(est_sm))" in inspect.getsource(chi0_kernels.choose_chi_subtile_2d)
-    assert "r_est = min(int(r_est), int(est_sm))" in inspect.getsource(mpa_sigma.choose_sigma_pole_slabs)
-    assert "r_est = min(int(r_est), int(est_sm))" in inspect.getsource(cohsex_sigma)
+    assert "r_est = min(int(r_est), int(est_sm))" in inspect.getsource(ppm_tau_kernel.choose_sigma_subtile_plan)
+    assert "choose_sigma_subtile_plan(" in inspect.getsource(cohsex_sigma)
     assert "r_est = min(int(r_est), int(s_mu))" in inspect.getsource(stage_inventory.sigma_subtile_2d_route)
 
     # (e) Shared face_pole_k_slabs planner/runtime exact agreement!

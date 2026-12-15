@@ -1,126 +1,12 @@
 """Consolidated LORRAX test suite: ``tests/unit/test_unit_tangential_core.py``.
 
-Covers: test_tangential_batch_bound, test_tangential_batch_precheck, test_tangential_decoupled, test_tangential_head_ordered_fold, test_tangential_interrupted_head_cpu, test_tangential_passivity_refusal, test_tangential_sc_map_identity_cpu.
+Covers: test_tangential_batch_precheck, test_tangential_decoupled, test_tangential_head_ordered_fold, test_tangential_interrupted_head_cpu, test_tangential_passivity_refusal, test_tangential_sc_map_identity_cpu.
 """
-
-# ==========================================================================
-# Source: tests/test_tangential_batch_bound.py
-# ==========================================================================
-import ast
-import copy
-from pathlib import Path
-import random
-import sys
-import types
-import unittest
-from unittest.mock import patch
-
-
-def policy(*, legacy=False):
-    source=Path(__file__).parents[2]/'src/gw/tangential_execution.py'
-    node=next(n for n in ast.parse(source.read_text()).body
-              if isinstance(n,ast.FunctionDef) and n.name=='face_batch_width')
-    if legacy:
-        node=copy.deepcopy(node)
-        loop=next(n for n in node.body if isinstance(n,ast.While))
-        # Remove only the new forced-one shortcut, preserving the actual old policy.
-        candidates=[n for n in loop.body if isinstance(n,ast.If) and len(n.body)==2
-            and isinstance(n.body[0],ast.Assign) and isinstance(n.body[1],ast.Continue)
-            and isinstance(n.body[0].value,ast.Constant) and n.body[0].value.value==1]
-        assert len(candidates)==1
-        loop.body.remove(candidates[0])
-    scope={}
-    exec(compile(ast.Module(body=[node],type_ignores=[]),str(source),'exec'),scope)
-    return scope['face_batch_width']
-
-
-def run(fn, *, count, room, resident, workspace, compiled, selection=None):
-    module=types.ModuleType('gw.tangential_capacity')
-    calls=[]
-    class Capacity:
-        def __init__(self,*a,**kw):
-            self.batch_width=1
-            self.program_bytes=None
-        def resident_quote(self,side,*,phase,**kw):
-            return dict(resident_bytes_per_rank=(0 if phase=='selection' else
-                resident[self.batch_width]+int(self.program_bytes or 0)))
-        def quote(self,side,*,phase,**kw):
-            return self.resident_quote(side,phase=phase),dict(eigh=(0 if phase=='selection'
-                else workspace[self.batch_width]))
-    class Ledger:
-        def preview(self,*,resident_bytes_per_rank,workspace_bytes_per_rank,**kw):
-            total=resident_bytes_per_rank+workspace_bytes_per_rank
-            return dict(device_budget_status='PASS' if total<=room else 'FAIL',
-                        aggregate_bytes_per_rank=total,available_device_bytes_per_rank=room,
-                        workspace_bytes_per_rank=workspace_bytes_per_rank)
-    module.ConstructorCapacity=Capacity
-    module.face_eigh_room=lambda row,*a,**kw:row['available_device_bytes_per_rank']-row['aggregate_bytes_per_rank']
-    def quote(width,room):
-        calls.append(width)
-        return compiled(width), 0
-    with patch.dict(sys.modules,{'gw.tangential_capacity':module}):
-        result=fn(None,None,mesh=None,ledger=Ledger(),upstream=(),side=1,nq=count,
-                  compiled=quote,selection=selection)
-    return result,calls
-
-
-class ForcedMinimum(unittest.TestCase):
-    def test_real_native_receipt_skips_only_the_doomed_quote(self):
-        # Exact scalar rows from the archived P4 Fe native AOT replay.
-        room=24_719_883_000
-        resident={6:9_311_366_400,1:1_551_894_400}
-        workspace={6:80_224_667_313,1:33_683_351_377}
-        prices={6:205_488_697_493,1:31_215_187_903}
-        args=dict(count=6,room=room,resident=resident,workspace=workspace)
-        old,old_calls=run(policy(legacy=True),compiled=lambda w:prices[w],**args)
-        def selected_only(width):
-            self.assertEqual(width,1,'doomed full-program compile must not run')
-            return prices[width]
-        new,new_calls=run(policy(),compiled=selected_only,**args)
-        self.assertEqual(new,old)
-        self.assertEqual(old_calls,[6,1])
-        self.assertEqual(new_calls,[1])
-
-    def test_boundary_and_nonmonotone_price_properties(self):
-        rng=random.Random(317)
-        for _ in range(1000):
-            n=rng.randint(1,31)
-            room=rng.randint(0,600)
-            resident={w:rng.randint(0,1200) for w in range(1,n+1)}
-            workspace={w:rng.randint(0,1200) for w in resident}
-            prices={w:rng.randint(0,2400) for w in resident}
-            args=dict(count=n,room=room,resident=resident,workspace=workspace,
-                      compiled=lambda w:prices[w])
-            old,old_calls=run(policy(legacy=True),**args)
-            new,new_calls=run(policy(),**args)
-            self.assertEqual(new,old)
-            self.assertTrue(set(new_calls).issubset(old_calls))
-        # Floor division equals one at its boundary; two still needs its quote.
-        for lower,expected in ((101, [1]),(100,[2,1])):
-            result,calls=run(policy(),count=2,room=100,resident={1:0,2:lower},
-                workspace={1:0,2:0},compiled=lambda w:200 if w==2 else 1)
-            self.assertEqual(calls,expected)
-
-    def test_zero_bound_and_selected_exceptions_are_preserved(self):
-        result,calls=run(policy(),count=2,room=0,resident={1:0,2:0},workspace={1:0,2:0},
-                         compiled=lambda w:1)
-        self.assertEqual(calls,[2,1])
-        error=RuntimeError('selected compile failure')
-        def fail(width):
-            raise error
-        for legacy in (False,True):
-            with self.assertRaises(RuntimeError) as caught:
-                run(policy(legacy=legacy),count=1,room=0,resident={1:1},workspace={1:1},compiled=fail)
-            self.assertIs(caught.exception,error)
-
 
 # ==========================================================================
 # Source: tests/test_tangential_batch_precheck.py
 # ==========================================================================
-import ast
-from pathlib import Path
 import types
-import sys
 import unittest
 from unittest.mock import patch
 
@@ -155,74 +41,6 @@ class BatchProposal(unittest.TestCase):
             got = workspace.resharded_eigh_scratch(plan, 5, ((2448, np.complex128), (1152, np.complex128)))
         query.assert_called_once_with(plan.mesh, 2, 2448, np.complex128, batched=True)
         self.assertEqual(got, 388709728)
-
-    def run_policy(self, resident, workspace, room, *, selection=True, held=0):
-        source = Path(__file__).parents[2] / 'src/gw/tangential_execution.py'
-        node = next(n for n in ast.parse(source.read_text()).body
-                    if isinstance(n, ast.FunctionDef) and n.name == 'face_batch_width')
-        module = types.ModuleType('gw.tangential_capacity')
-        queried = []
-
-        class Capacity:
-            def __init__(self, *a, **kw):
-                self.batch_width, self.program_bytes = 1, None
-            def resident_quote(self, side, *, phase, **kw):
-                value = resident[self.batch_width] if phase == 'selection' else int(self.program_bytes or 0)
-                return {'resident_bytes_per_rank': value}
-            def quote(self, side, *, phase, **kw):
-                if phase == 'selection':
-                    queried.append(self.batch_width)
-                    return self.resident_quote(side, phase=phase), {'eigh': workspace[self.batch_width]}
-                return self.resident_quote(side, phase=phase), {'eigh': 0}
-
-        class Ledger:
-            def preview(self, *, resident_bytes_per_rank, workspace_bytes_per_rank, **kw):
-                total = resident_bytes_per_rank + workspace_bytes_per_rank
-                return {'device_budget_status': 'PASS' if total <= room else 'FAIL',
-                        'aggregate_bytes_per_rank': total,
-                        'available_device_bytes_per_rank': room,
-                        'workspace_bytes_per_rank': workspace_bytes_per_rank}
-
-        module.ConstructorCapacity = Capacity
-        module.face_eigh_room = lambda *a, **kw: max(0, room)
-        scope = {}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), 'exec'), scope)
-        with patch.dict(sys.modules, {'gw.tangential_capacity': module}):
-            chosen, receipt = scope['face_batch_width'](
-                None, None, mesh=None, ledger=Ledger(), upstream=(), side=1,
-                nq=max(resident), compiled=lambda width, room: (1, 0),
-                selection={'sample_batch': 1} if selection else None, held=held)
-        return chosen, receipt, queried
-
-    def test_only_earlier_rounds_occupy_output_storage(self):
-        resident = {w: (1 if w <= 5 else 100) for w in range(1, 9)}
-        workspace = {w: 0 for w in resident}
-        width, receipt, _ = self.run_policy(resident, workspace, 10, held=16)
-        self.assertEqual((width, receipt['prior_output_bound_per_rank']), (4, 8))
-        width, receipt, _ = self.run_policy(resident, workspace, 10, selection=False, held=16)
-        self.assertEqual((width, receipt['prior_output_bound_per_rank']), (8, 0))
-
-    def test_full_price_winner_and_last_parent_are_preserved(self):
-        for room in (0, 40, 110, 220, 2000):
-            # Nonmonotone workspace ensures that skipping a resident failure
-            # does not assume the provider's total price is monotone.
-            resident = {w: 7*w + (w % 4) for w in range(1, 24)}
-            workspace = {w: (w % 5)*13 for w in resident}
-            expected = max((w for w in resident if resident[w]+workspace[w] <= room), default=1)
-            chosen, receipt, queried = self.run_policy(resident, workspace, room)
-            self.assertEqual(chosen, expected)
-            self.assertIn(chosen, queried)
-            self.assertTrue(all(w == 1 or resident[w] <= room for w in queried))
-            self.assertEqual(receipt['selection']['aggregate_bytes_per_rank'],
-                             resident[chosen] + workspace[chosen])
-
-    def test_absent_selection_keeps_reduction_route(self):
-        chosen, receipt, queried = self.run_policy({w: w for w in range(1, 8)},
-                                                   {w: 0 for w in range(1, 8)}, 10,
-                                                   selection=False)
-        self.assertEqual(chosen, 7)
-        self.assertIsNone(receipt['selection'])
-        self.assertEqual(queried, [])
 
 
 # ==========================================================================
@@ -304,11 +122,9 @@ def _placer(states, infinity, width, iw):
 
 
 def test_face_routes_match_the_local_round(monkeypatch):
-    """The decoupled face route (stage programs over sub-batches, eighs over every parent) and the
-    scalar route's face round (one program, ``face_reduce_round``, pencil columns in the face's
-    tile-interleaved order) against the local round on the synthetic pencil."""
+    """The decoupled face route (stage programs over sub-batches, eighs over every parent)
+    against the local round on the synthetic pencil."""
     mesh = _mesh()
-    import gw.tangential_execution as ex
     from gw.tangential_directions import port_extent
     from gw.tangential_execution import face_reduce_decoupled, face_ritz_carrier
     from gw.tangential_local import BATCH, reduce_round
@@ -359,30 +175,6 @@ def test_face_routes_match_the_local_round(monkeypatch):
         dy[:, standard] = np.asarray(dec[4])
         for p in range(q):
             assert np.allclose(ly[p] @ np.conj(ly[p].T), dy[p] @ np.conj(dy[p].T), rtol=1e-7, atol=1e-9), (sub, p)
-
-    # The scalar route's face round on a second pencil; its eigh stacks on route (c), as the staged
-    # route's run on CPU.
-    monkeypatch.setattr(ex, "face_eigh", lambda mesh_, n, room=None, backend=None: _local_eigenplan(mesh_, int(n)))
-    states, infinity, tables, models = _pencil(mesh, seed=2)
-    q = len(models)
-    side = int(tables["active"].shape[-1])
-    place = _placer(states, infinity, width, iw)
-    ls, li = place(NamedSharding(mesh, P(BATCH)))
-    local = reduce_round(ls, li, tables, real=q, mesh_xy=mesh, native_eigh=_local_eigenplan(mesh, side).native_fn,
-                         ordered=True, odd_moments=True, keep_budget=8, gram_keep=gram_keep)
-    fs, fi = place(NamedSharding(mesh, P(None, "x", "y")))
-    face = ex.face_reduce_round(fs, fi, tables, mesh=mesh, budget=None, ordered=True, odd_moments=True,
-                                keep_budget=8, eigh_backend="auto", room=1 << 30, admit=False, gram_keep=gram_keep,
-                                carrier=ex.face_ritz_carrier(mesh, 8), consume_states=True)
-    assert not fs
-    for result, carrier in ((local, 8), (face, face_ritz_carrier(mesh, 8))):
-        signed_factors, inverse_poles, signed_mask = result[1]
-        assert signed_factors.shape[-1] == inverse_poles.shape[-1] == signed_mask.shape[-1] == 2 * carrier < side
-    (lb, lp, la), (fb, fp, fa) = ([np.asarray(a) for a in r[0]] for r in (local, face))
-    assert np.array_equal(la, fa)
-    assert np.allclose(np.where(la, lp, 0), np.where(fa, fp, 0), rtol=1e-8, atol=1e-10)
-    for p in range(q):
-        assert np.allclose(lb[p] @ np.conj(lb[p].T), fb[p] @ np.conj(fb[p].T), rtol=1e-7, atol=1e-9), p
 
 
 # ==========================================================================

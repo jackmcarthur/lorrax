@@ -403,18 +403,48 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
     carrier = meta.mu_basis.n_canonical if photon is None else photon.packed_extent
     bank_label = str(root / "bank.h5")
 
+    def _local_vmrss_bytes() -> int:
+        try:
+            with open("/proc/self/status", "r") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        return 0
+
     def host(reason):
         import jax
-        host_cap = int(host_bytes_per_process()) // 2
+        from common.collectives import all_gather_processes, disk_q_spill_policy
+        if disk_q_spill_policy() == "on":
+            receipt.update(
+                residence="rank_file",
+                reason=reason + "; LORRAX_DISK_Q_SPILL=1 forces per-rank files",
+            )
+            return ResidentBankPayload(mesh_xy, carrier=carrier, label=bank_label,
+                                       memory_kind="file", root=root), receipt
+        host_avail = int(host_bytes_per_process())
+        rss_max = int(np.max(np.asarray(
+            all_gather_processes(np.asarray(_local_vmrss_bytes(), dtype=np.int64))
+        )))
+        total_est = host_avail + rss_max
+        # Cap host-tier bank at <= 30% of available host RAM and keep projected
+        # total RSS <= 45% of node share so ResidentBankPayload + StreamedBank
+        # stay bounded (~10-15 GB/rk on Perlmutter).
+        host_cap = min(
+            int(0.30 * float(host_avail)),
+            max(0, int(0.45 * float(total_est)) - rss_max),
+        )
         if jax.default_backend() == "cpu":
             from lxkit import memory as _lx_memory
-            host_cap = min(host_cap, max(0, int(_lx_memory.room(bucketed=False)) // 2))
+            host_cap = min(host_cap, max(0, int(0.30 * float(_lx_memory.room(bucketed=False)))))
         receipt["half_host_budget_bytes_per_rank"] = host_cap
+        receipt["host_rss_bytes_per_rank"] = rss_max
         if R > receipt["half_host_budget_bytes_per_rank"]:
             # Read once by the same ranks in the same layout: one file per rank
             # (SlabIO's streamed tier), not the shared bank.h5.
-            receipt.update(residence="rank_file", reason=reason + "; payload exceeds half the "
-                           "host budget; per-rank files")
+            receipt.update(residence="rank_file", reason=reason + "; payload exceeds host-tier "
+                           "budget; per-rank files")
             return ResidentBankPayload(mesh_xy, carrier=carrier, label=bank_label,
                                        memory_kind="file", root=root), receipt
         receipt.update(residence="host", reason=reason + "; host tier")

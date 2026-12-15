@@ -51,31 +51,39 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-#: Canonical spill dispatcher — allowed to inspect ``QHostSpill`` / ``.q_shards``.
+#: Canonical spill dispatchers — allowed to inspect concrete spill classes & ``.q_shards``.
 _CANONICAL_SPILL_OWNER = "src/common/collectives.py"
+_CANONICAL_SPILL_OWNERS = frozenset({
+    "src/common/collectives.py",
+    "src/common/q_sweep.py",
+})
 
-#: Audited RAM-only fast paths with verified ``QDiskSpill`` branch/fallback
-#: (or intentional empty-shell reuse that must NOT reuse a closed ``QDiskSpill``).
-#: Upper-bound ratchet: counts may only shrink.
+_CONCRETE_QSPILL_TYPES = frozenset({
+    "QHostSpill",
+    "_QHostSpill",
+    "QDiskSpill",
+    "_QDiskSpill",
+    "QDiskSpillRowView",
+})
+
+#: Audited RAM-only fast paths / read-only row-view write-eligibility checks with
+#: verified ``QDiskSpill`` fallbacks (or empty-shell reuse that must NOT reuse a
+#: closed ``QDiskSpill``). Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_ISINSTANCE: dict[str, int] = {
-    "src/centroid/refine_face.py": 1,  # L3181 _stage_L_from_host (local FP32 L_q dict/QHostSpill)
-    "src/gw/gw_init_vcoul.py": 1,      # (after is_disk_spill)
-    "src/gw/gw_jax.py": 1,             # L2541 (empty QHostSpill shell reuse)
-    "src/gw/ppm_sigma.py": 9,          # _InvalidStaticSubtileSource / _cpu_count_disjoint / _cpu_mask_qhost
-    "src/gw/screening.py": 3,          # _resident_host_spill_bytes_per_rank + empty shell reuse
-    "src/gw/v_q_g_flat.py": 3,         # _measure_covariance_host_spill / _project_fixed_q_host_spill (after is_disk_spill)
+    "src/centroid/refine_face.py": 1,        # L3289 _stage_L_from_host (local FP32 L_q dict/QHostSpill)
+    "src/gw/gw_jax.py": 1,                   # L2577 (empty QHostSpill shell reuse)
+    "src/gw/mpa/sigma_pole_source.py": 3,    # L877-878 (read-only QDiskSpillRowView in-place write guard)
+    "src/gw/ppm_sigma.py": 1,                # L2775 (read-only QDiskSpillRowView in-place write guard)
+    "src/gw/screening.py": 2,                # _resident_host_spill_bytes_per_rank + empty shell reuse
 }
 
 #: Audited RAM-only ``.q_shards`` access inside verified fast paths / local-only QHostSpills.
 #: Upper-bound ratchet: counts may only shrink.
 _AUDITED_RAM_FASTPATH_Q_SHARDS: dict[str, int] = {
-    "src/centroid/refine_face.py": 1,   # L3181 _stage_L_from_host (local FP32 L_q cache)
-    "src/gw/gw_init_vcoul.py": 5,       # RAM fast paths strictly after is_disk_spill branches
-    "src/gw/minimax_screening.py": 15,  # local RAM-only QHostSpill scratch buffers
-    "src/gw/ppm_sigma.py": 20,          # RAM fast paths with 1-q QDiskSpill fallback
-    "src/gw/screening.py": 1,           # _resident_host_spill_bytes_per_rank (after is_disk_spill)
-    "src/gw/v_q_g_flat.py": 3,          # RAM fast paths right after is_disk_spill branch
-    "src/isdf/core.py": 11,             # local RAM-only QHostSpill scratch buffers
+    "src/centroid/refine_face.py": 1,        # _stage_L_from_host (local FP32 L_q cache)
+    "src/gw/minimax_screening.py": 15,       # local RAM-only QHostSpill scratch buffers
+    "src/gw/screening.py": 1,                # _resident_host_spill_bytes_per_rank (after is_disk_spill)
+    "src/isdf/core.py": 1,                   # local RAM-only QHostSpill unvisited-column mask
 }
 
 #: Hard-excluded build harness outside Python runtime scope (``src/ffi/cpp/**``).
@@ -117,10 +125,10 @@ def _repo_sources(root: Path = ROOT) -> list[Path]:
 
 
 def _is_qhostspill_type_expr(node: ast.AST) -> bool:
-    """True when ``node`` names ``QHostSpill`` (or tuple/list containing it)."""
-    if isinstance(node, ast.Name) and node.id in ("QHostSpill", "_QHostSpill"):
+    """True when ``node`` names a concrete Q-spill class (or tuple/list containing one)."""
+    if isinstance(node, ast.Name) and node.id in _CONCRETE_QSPILL_TYPES:
         return True
-    if isinstance(node, ast.Attribute) and node.attr in ("QHostSpill", "_QHostSpill"):
+    if isinstance(node, ast.Attribute) and node.attr in _CONCRETE_QSPILL_TYPES:
         return True
     if isinstance(node, (ast.Tuple, ast.List)):
         return any(_is_qhostspill_type_expr(elt) for elt in node.elts)
@@ -170,8 +178,8 @@ def _has_device_vendor_call(node: ast.AST) -> bool:
 
 
 def find_isinstance_qhostspill_in_source(source: str, rel: str = "<mem>") -> list[tuple[int, str]]:
-    """Return ``(lineno, detail)`` for every ``isinstance(..., QHostSpill)`` call."""
-    if rel == _CANONICAL_SPILL_OWNER:
+    """Return ``(lineno, detail)`` for every ``isinstance(..., QHostSpill|QDiskSpill|QDiskSpillRowView)`` call."""
+    if rel in _CANONICAL_SPILL_OWNERS:
         return []
     tree = ast.parse(source, filename=rel)
     hits: list[tuple[int, str]] = []
@@ -185,14 +193,14 @@ def find_isinstance_qhostspill_in_source(source: str, rel: str = "<mem>") -> lis
         ):
             hits.append((
                 int(node.lineno),
-                "raw isinstance(..., QHostSpill) — use is_q_spill()/is_host_spill() or document RAM fast path",
+                "raw isinstance(..., QHostSpill/QDiskSpill/QDiskSpillRowView) — use is_q_spill()/is_disk_spill()/is_host_spill() or QSpillBase",
             ))
     return sorted(hits)
 
 
 def find_q_shards_in_source(source: str, rel: str = "<mem>") -> list[tuple[int, str]]:
     """Return ``(lineno, detail)`` for every direct ``.q_shards`` attribute access."""
-    if rel == _CANONICAL_SPILL_OWNER:
+    if rel in _CANONICAL_SPILL_OWNERS:
         return []
     tree = ast.parse(source, filename=rel)
     hits: list[tuple[int, str]] = []
@@ -532,16 +540,20 @@ def test_rule_9e_slab_writer_and_amortization_seals() -> None:
 
 
 def test_lint_rules_catch_synthetic_regressions() -> None:
-    # Rule 9A catches raw QHostSpill checks, allows is_q_spill/is_host_spill.
+    # Rule 9A / 10C.3 catches raw concrete spill isinstance checks, allows is_q_spill/is_disk_spill/is_host_spill.
     assert find_isinstance_qhostspill_in_source("isinstance(x, QHostSpill)", "src/gw/foo.py")
     assert find_isinstance_qhostspill_in_source("isinstance(x, (HostSpill, _coll.QHostSpill))", "src/gw/foo.py")
-    assert not find_isinstance_qhostspill_in_source("is_q_spill(x) or is_host_spill(x)", "src/gw/foo.py")
+    assert find_isinstance_qhostspill_in_source("isinstance(x, QDiskSpill)", "src/gw/foo.py")
+    assert find_isinstance_qhostspill_in_source("isinstance(x, _coll.QDiskSpillRowView)", "src/gw/foo.py")
+    assert not find_isinstance_qhostspill_in_source("is_q_spill(x) or is_host_spill(x) or is_disk_spill(x)", "src/gw/foo.py")
     assert not find_isinstance_qhostspill_in_source("isinstance(x, QHostSpill)", _CANONICAL_SPILL_OWNER)
+    assert not find_isinstance_qhostspill_in_source("isinstance(x, QDiskSpill)", "src/common/q_sweep.py")
 
-    # Rule 9B catches .q_shards outside collectives.py.
+    # Rule 9B catches .q_shards outside collectives.py and q_sweep.py.
     assert find_q_shards_in_source("s = x.q_shards[0]", "src/gw/foo.py")
     assert not find_q_shards_in_source("s = view_q_spill_rows(x, [0])", "src/gw/foo.py")
     assert not find_q_shards_in_source("s = x.q_shards[0]", _CANONICAL_SPILL_OWNER)
+    assert not find_q_shards_in_source("s = x.q_shards[0]", "src/common/q_sweep.py")
 
     # Rule 9C catches every broken backend check and allows canonical checks.
     assert find_broken_backend_checks_in_source("d.platform == 'cuda'", "src/gw/foo.py")

@@ -149,11 +149,14 @@ _COMPACT_HASH = table_hash(dict(base=_compact_base_hash, compact=shared_real_pol
 # Explicit narrow support uses the same phase-charge Ritz map and pole cap.
 shared_real_pole_v1_r3b["compact_narrow"] = dict(shared_real_pole_v1_r3b["compact"])
 _NARROW_HASH = table_hash(dict(base=_COMPACT_HASH, support="rms-midpoint-height-endpoint-imag-v1"))
-# Bound relaxed line directions to ceil(n/16) (matching production/compact) so
-# rSVD stays active and relaxed never falls back to dense line eigh or unbounded
-# line-panel disk/GPU usage; applied after RECIPE_HASH/_COMPACT_HASH/_NARROW_HASH
-# so existing R5/compact restart identities stay intact.
+# Bound relaxed line directions to ceil(n/16) and pole budget to 1.0*n
+# (matching production) so rSVD stays active, local reduce_round fits tight
+# budgets (K <= N_mu), and relaxed never falls back to dense line eigh or
+# unbounded line-panel disk/GPU usage; applied after
+# RECIPE_HASH/_COMPACT_HASH/_NARROW_HASH so existing R5/compact restart
+# identities stay intact.
 shared_real_pole_v1_r3b["relaxed"]["line_direction_cap_fraction"] = 0.0625
+shared_real_pole_v1_r3b["relaxed"]["pole_budget_fraction"] = 1.0
 #: Pad (eV) of the W line reads around each requested state (``qp_support.requested_reads_ev``).
 SUPPORT_READ_PAD_EV = shared_real_pole_v1_r3b["support_read_pad_ev"]
 #: The Sigma quadrature is not W.  A tier's default for an omitted
@@ -1870,6 +1873,8 @@ def resolve_tangential_recipe(config, wfns, meta, *, mesh_xy, print_fn,
             result['pole_budget'] = cons_pole
         if wide:
             result['line_height_slope'] = slope
+    elif tier == 'relaxed' and not (photon or charge4) and float(policy['bank_rule_tolerance']) >= 1.0e-8:
+        result['response_time_rule'] = 'shared-packet-projection-v4'
     if optical:
         # Delta E = E-epsilon_m on the empty branch and epsilon_m-E on the
         # occupied branch. Fractional occupations can extend the reach beyond

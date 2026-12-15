@@ -27,6 +27,7 @@ from gw import quadrature_log
 from gw.efermi import occupation_floor_reach_ry
 from gw.ppm_accumulators import DeviceOmegaAccumulator, _run_priced
 from gw.ppm_sigma import BandCountCube, SigmaOmegaResult, _residue_for_space, sigma_band_axis
+from gw.ppm_tau_kernel import choose_sigma_subtile_plan as choose_sigma_pole_slabs
 from gw.ppm_tau_kernel import get_shared_sigma_tau_kernel
 from gw.ppm_windows import branches_for_omega_grid
 from gw.sigma_box_plan import (
@@ -164,361 +165,11 @@ def _bounded_pole_batch_size(value):
     return size
 
 
-def choose_sigma_pole_slabs(
-    *,
-    mesh_xy,
-    kgrid,
-    k_unfold_plan,
-    q_wedge,
-    face_shape,
-    face_band_extent,
-    n_q_pole: int,
-    n_p_batch: int,
-    has_odd: bool,
-    omega_is_complex: bool,
-    F_bytes: float,
-    budget_bytes: float | None = None,
-    live_room_bytes: float | None = None,
-    poles_on_host: bool = False,
-    poles_can_spill: bool = True,
-    is_tangential_synth: bool = False,
-    tangential_has_row_window: bool = False,
-    tangential_row_w_extra_col: float = 0.0,
-    tangential_row_w_extra_const: float = 0.0,
-    extra_row_cuts_fn=None,
-    extra_col_cuts_fn=None,
-    _force_pole_slabs: int | None = None,
-    _force_subtile_2d: tuple[int, int] | None = None,
-):
-    """Choose an automatic 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` or 1D ``"face"`` pole-slab plan for Sigma.
-
-    3-step zero-knob cascade on GPU (when both row and column orbit tables exist):
-      1. If ``1×1`` resident ``"axis"`` (``conj_b=True``) + full poles (or
-         tangential W-synthesis work) fits ``room_before_poles``, return
-         ``None`` (``1×1`` resident ``"axis"``).
-      2. Search ``(N_mu, N_nu)`` with ``1 <= N_nu <= N_mu`` minimizing
-         ``(N_mu * N_nu, N_nu, N_mu)`` such that
-         ``psi_left(S_mu) + psi_right(S_nu) + proj(S_mu, S_nu) + poles(S_mu, S_nu) + pass_tile(R(S_nu)) <= 0.90 * room_before_poles``,
-         then verify the actual orbit-aligned partition against ``room_before_poles``.
-      3. If even max orbit-aligned ``(N_mu, N_nu)`` cannot fit (e.g. indivisible
-         cubic orbit floor or ``len(col_cuts) == 0`` with huge ``N_b``), fall
-         back cleanly to ``"face"`` (with 1D ``K`` row-slabs for pole stores,
-         or 1D ``row_window`` for tangential synthesis).
-
-    Hard CPU guard: on CPU (``mesh_platform(mesh_xy) == 'cpu'``), ALWAYS returns
-    ``None`` unless internal test-only ``_force_pole_slabs`` or ``_force_subtile_2d``
-    is explicitly passed.
-    """
-    from distrib_la import mesh_platform
-    from common.fft_helpers import kconv_backend, klead_unfold_scratch_bytes
-    from gw.greens_function_kernel import has_antiunitary_rows, sigma_kconv_scratch
-    from gw.ppm_tau_kernel import (
-        SigmaSubTile2DPlan, _sigma_row_bytes,
-        plan_sigma_pole_slabs, plan_sigma_subtile_2d, sigma_pass_bytes, sigma_row_plan,
-    )
-    from gw.subtile_stream import SubTile2DGrid, build_subtile_2d_grid, orbit_cuts, plan_windows
-    from common.gpu_utils import device_budget_bytes
-
-    platform = str(mesh_platform(mesh_xy)).upper()
-    if _force_subtile_2d is None and _force_pole_slabs is None and platform == "CPU":
-        return None
-
-    kgrid_t = tuple(int(v) for v in kgrid)
-    nk = int(np.prod(kgrid_t))
-    _, nb, n_rmu, ns = (int(v) for v in face_shape)
-    nb_sig = nb if face_band_extent is None else int(face_band_extent)
-    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-    local_rows = max(1, n_rmu // px)
-    local_cols = max(1, n_rmu // py)
-
-    if _force_pole_slabs is not None and _force_subtile_2d is None:
-        target_k = min(local_rows, int(_force_pole_slabs))
-        if is_tangential_synth or local_rows < 2 or target_k <= 1:
-            return None
-        return plan_sigma_pole_slabs(
-            k_unfold_plan=k_unfold_plan,
-            q_wedge=q_wedge,
-            face_shape=face_shape,
-            face_band_extent=face_band_extent,
-            mesh_xy=mesh_xy,
-            kgrid=kgrid,
-            target_slabs=target_k,
-        )
-
-    n_parent = int(k_unfold_plan.n_parent)
-    g_tables = k_unfold_plan.unfold_load_tables()
-    pair = dataclasses.replace(q_wedge, values=None, load=None, trs_rule="pair_transpose")
-    w_tables = pair.load_tables(mesh_xy)
-    n_w = int(w_tables.n_parent)
-    partner = int(has_antiunitary_rows(k_unfold_plan))
-    backend = kconv_backend(mesh_xy, kgrid_t)
-    use_fused_w = (backend == "mathdx")
-    g_rsrc = getattr(g_tables, "rsrc", None)
-    w_rsrc = getattr(w_tables, "rsrc", None)
-    has_2d_tables = (g_rsrc is not None and w_rsrc is not None)
-
-    row_cuts_cache: list[int] | None = None
-    col_cuts_cache: list[int] | None = None
-
-    def _get_row_cuts() -> list[int]:
-        nonlocal row_cuts_cache
-        if row_cuts_cache is None:
-            rc = set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))
-            if extra_row_cuts_fn is not None:
-                rc &= set(extra_row_cuts_fn())
-            row_cuts_cache = sorted(rc)
-        return row_cuts_cache
-
-    def _get_col_cuts() -> list[int]:
-        nonlocal col_cuts_cache
-        if col_cuts_cache is None:
-            if not has_2d_tables:
-                col_cuts_cache = []
-            else:
-                cc = set(orbit_cuts(g_rsrc, py, ns)) & set(orbit_cuts(w_rsrc, py, 1))
-                if extra_col_cuts_fn is not None:
-                    cc &= set(extra_col_cuts_fn())
-                col_cuts_cache = sorted(cc)
-        return col_cuts_cache
-
-    def _row_w_extra(s_cols: int) -> int:
-        if not is_tangential_synth:
-            return 0
-        return int(math.ceil(
-            float(tangential_row_w_extra_col) * float(s_cols) + float(tangential_row_w_extra_const)
-        ))
-
-    def _row_plan_for(s_cols: int, cuts_fn):
-        if not is_tangential_synth:
-            return sigma_row_plan(
-                nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-                n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-                fused_w=use_fused_w, cuts=cuts_fn, nu_override=int(s_cols),
-            )
-        row_b = _sigma_row_bytes(
-            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-            ns=ns, nu=int(s_cols), partner=partner, static=False, fused_w=use_fused_w,
-        ) + _row_w_extra(int(s_cols))
-        return plan_windows(local_rows, row_b, cuts_fn)
-
-    def _build_subtile_2d(req_r: int, req_c: int):
-        if not is_tangential_synth and extra_row_cuts_fn is None and extra_col_cuts_fn is None:
-            return plan_sigma_subtile_2d(
-                k_unfold_plan=k_unfold_plan,
-                q_wedge=q_wedge,
-                face_shape=face_shape,
-                face_band_extent=face_band_extent,
-                mesh_xy=mesh_xy,
-                kgrid=kgrid_t,
-                target_row_slabs=int(req_r),
-                target_col_slabs=int(req_c),
-                sum_layout="axis",
-                subtile_psi=True,
-                row_cuts=_get_row_cuts(),
-                col_cuts=_get_col_cuts() if has_2d_tables else None,
-            )
-        grid = build_subtile_2d_grid(
-            local_rows,
-            local_cols,
-            target_row_slabs=int(req_r),
-            target_col_slabs=int(req_c),
-            row_cuts=_get_row_cuts,
-            col_cuts=(_get_col_cuts if has_2d_tables else None),
-            row_plan_fn=_row_plan_for,
-        )
-        if grid is None:
-            return None
-        return SigmaSubTile2DPlan(
-            **{f.name: getattr(grid, f.name) for f in dataclasses.fields(SubTile2DGrid)},
-            sum_layout="axis",
-            subtile_psi=True,
-        )
-
-    if _force_subtile_2d is not None:
-        req_r, req_c = int(_force_subtile_2d[0]), int(_force_subtile_2d[1])
-        if (req_r <= 1 and req_c <= 1) or (req_r > 1 and local_rows < 2 and req_c <= 1):
-            return None
-        return _build_subtile_2d(min(local_rows, max(1, req_r)), min(local_cols, max(1, req_c)))
-
-    budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
-    ranks = max(1, int(mesh_xy.size))
-
-    from ffi.fft import rocm_kbox_target
-    _stores_in_kern = (
-        backend == "mathdx"
-        or rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None
-    )
-
-    def _scratch_for(nu_val: int):
-        return lambda rows: (
-            klead_unfold_scratch_bytes(kgrid_t, ns, int(rows) * int(nu_val), fused_w=True)
-            if use_fused_w
-            else sigma_kconv_scratch(kgrid=kgrid_t, ns=ns, rows=rows, n_right=int(nu_val), mesh=mesh_xy)
-        )
-
-    # TRS GN/HL-PPM: Omega (8 B) + B (16 B) = 24 B/elem = 1.5*QM.
-    # Non-TRS (ordered): Omega (8 B) + B (16 B) + B_odd (16 B) + B_branch (16 B) = 56 B/elem = 3.5*QM.
-    # Tangential synthesis: low-rank factors already live in F_bytes -> pole_bytes = 0.
-    if is_tangential_synth:
-        pole_bytes = 0.0
-    else:
-        elem_bytes = (16.0 if omega_is_complex else 8.0) + (48.0 if has_odd else 16.0)
-        pole_bytes = (
-            elem_bytes * float(n_p_batch) * float(n_q_pole) * float(n_rmu) * float(n_rmu)
-            / float(ranks)
-        )
-    if live_room_bytes is not None:
-        live_room = max(0.0, float(live_room_bytes))
-    elif (poles_on_host or is_tangential_synth) and budget_bytes is None:
-        from lxkit import memory as _mem
-        live_room = float(_mem.room(bucketed=False)) if _mem.run() else None
-    else:
-        live_room = None
-    room_before_poles = (
-        min(budget - float(F_bytes), live_room)
-        if live_room is not None
-        else (budget - float(F_bytes))
-    )
-
-    R_1x1, win_1x1 = _row_plan_for(local_cols, _get_row_cuts)
-
-    effective_live = (
-        max(float(F_bytes), float(budget) - live_room)
-        if live_room is not None else float(F_bytes)
-    )
-    headroom_target = max(0.0, 0.84 * float(budget) - effective_live)
-    gate_1x1 = min(0.90 * max(0.0, room_before_poles), headroom_target)
-
-    if has_2d_tables:
-        # Stage 1: check 1x1 resident "axis" (conj_b=True on CUDA/ROCm) + full poles
-        # (or tangential synthesis W work) against the 84% headroom / 90% room pre-gate
-        # so near-budget decks try 2D sub-tiles before settling for 1x1 axis.
-        axis_1x1 = sigma_pass_bytes(
-            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-            n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-            R=R_1x1, passes=len(win_1x1), sum_layout="axis",
-            stores_rows_in_kernel=_stores_in_kern, fused_w=use_fused_w,
-            conj_on_load=True, scratch=_scratch_for(local_cols),
-        )
-        if is_tangential_synth:
-            w_1x1_extra = (
-                float(R_1x1) * float(_row_w_extra(local_cols))
-                if tangential_has_row_window
-                else float(_W_PAIR_TILES) * 16.0 * float(n_q_pole) * float(n_rmu) * float(n_rmu) / float(ranks)
-            )
-            need_axis_1x1 = w_1x1_extra + float(axis_1x1["new"])
-        else:
-            need_axis_1x1 = pole_bytes + float(axis_1x1["new"])
-        if need_axis_1x1 <= gate_1x1:
-            return None
-
-        # Stage 2: 2D (N_mu, N_nu) sub-tile "axis" search with N_nu <= N_mu,
-        # minimizing (N_mu * N_nu, N_nu, N_mu) via shared select_subtile_2d_grid.
-        if room_before_poles > 0.0:
-            from gw.subtile_stream import select_subtile_2d_grid
-
-            row_cuts = _get_row_cuts()
-            col_cuts = _get_col_cuts()
-            row_plan_cache: dict[int, tuple[int, int]] = {}
-            pinned_poles = 0.0 if (is_tangential_synth or poles_on_host or poles_can_spill) else pole_bytes
-
-            def _need_est(est_sm: int, est_sn: int) -> float:
-                rp = row_plan_cache.get(est_sn)
-                if rp is None:
-                    r_e, w_e = _row_plan_for(est_sn, lambda: row_cuts)
-                    rp = row_plan_cache[est_sn] = (int(r_e), len(w_e))
-                r_est, p_est = rp
-                r_est = min(int(r_est), int(est_sm))
-                p_est = min(int(p_est), max(1, -(-int(est_sm) // max(1, r_est))))
-                pass_est = sigma_pass_bytes(
-                    nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-                    n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-                    R=r_est, passes=p_est, sum_layout="axis",
-                    stores_rows_in_kernel=_stores_in_kern, fused_w=use_fused_w,
-                    conj_on_load=True, local_rows_override=est_sm, nu_override=est_sn,
-                    scratch=_scratch_for(est_sn),
-                )
-                extra_est = (
-                    float(r_est) * float(_row_w_extra(est_sn))
-                    if is_tangential_synth
-                    else (
-                        pinned_poles
-                        + pole_bytes * (float(est_sm) / float(local_rows)) * (float(est_sn) / float(local_cols))
-                    )
-                )
-                return extra_est + float(pass_est["new"])
-
-            def _verify_act(cand) -> float:
-                pass_act = sigma_pass_bytes(
-                    nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-                    n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-                    R=cand.R, passes=cand.W_max, sum_layout="axis",
-                    stores_rows_in_kernel=_stores_in_kern, fused_w=use_fused_w,
-                    conj_on_load=True, local_rows_override=cand.S_rows, nu_override=cand.S_cols,
-                    scratch=_scratch_for(cand.S_cols),
-                )
-                extra_act = (
-                    float(cand.R) * float(_row_w_extra(cand.S_cols))
-                    if is_tangential_synth
-                    else (
-                        pinned_poles
-                        + pole_bytes
-                        * (float(cand.S_rows) / float(local_rows))
-                        * (float(cand.S_cols) / float(local_cols))
-                    )
-                )
-                return extra_act + float(pass_act["new"])
-
-            chosen = select_subtile_2d_grid(
-                local_rows,
-                local_cols,
-                need_bytes_fn=_need_est,
-                room_bytes=room_before_poles,
-                safety=0.90,
-                max_slabs=32,
-                max_row_slabs=len(row_cuts) + 1,
-                max_col_slabs=len(col_cuts) + 1,
-                ns=ns,
-                build_fn=_build_subtile_2d,
-                verify_need_fn=_verify_act,
-                headroom_target_bytes=headroom_target,
-            )
-            if chosen is not None:
-                return chosen
-        if need_axis_1x1 <= room_before_poles:
-            return None
-
-    if is_tangential_synth:
-        # Stage 3 for tangential: no 1D host pole slabs; fall back cleanly to
-        # existing "face" + 1D row_window synthesis.
-        return None
-
-    # Stage 3: Clean fallback to "face" (with 1D K row-slabs if full poles don't fit).
-    price = sigma_pass_bytes(
-        nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
-        n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
-        R=R_1x1, passes=len(win_1x1), sum_layout="face",
-        stores_rows_in_kernel=_stores_in_kern,
-        fused_w=use_fused_w,
-        scratch=_scratch_for(local_cols),
-    )
-    from gw.subtile_stream import face_pole_k_slabs
-
-    pass_need = float(price["new"])
-    target_k = face_pole_k_slabs(
-        local_rows, pole_bytes, pass_need, room_before_poles, gate_1x1=gate_1x1,
-    )
-    if target_k is None:
-        return None
-    return plan_sigma_pole_slabs(
-        k_unfold_plan=k_unfold_plan,
-        q_wedge=q_wedge,
-        face_shape=face_shape,
-        face_band_extent=face_band_extent,
-        mesh_xy=mesh_xy,
-        kgrid=kgrid,
-        target_slabs=target_k,
-    )
+def _delete_arrays(arrays, *, skip=()):
+    """Delete live ``jax.Array`` buffers in ``arrays`` unless identity-matched in ``skip``."""
+    for arr in arrays:
+        if isinstance(arr, jax.Array) and not arr.is_deleted() and not any(arr is s for s in skip):
+            arr.delete()
 
 
 def _integrate_sigma_batches(
@@ -1220,33 +871,49 @@ def _integrate_sigma_batches(
                                         prepared_override=(psi_left_b, psi_right_c, proj_left_b, proj_right_c),
                                         prepped_windows=prepped_wins)
                             finally:
-                                for _arr in (psi_left_b, proj_left_b):
-                                    if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                                        _arr.delete()
-                                for _arr, _full, _keep in (
-                                    (Omega_bc, Omega_full, _om_keep),
-                                    (B_bc, B_full, _b_keep),
-                                    (B_odd_bc, B_odd_full, _d_keep),
-                                ):
-                                    if (isinstance(_arr, jax.Array) and not _arr.is_deleted()
-                                            and _arr is not _full and _arr is not _keep):
-                                        _arr.delete()
+                                _delete_arrays((psi_left_b, proj_left_b))
+                                _delete_arrays(
+                                    (Omega_bc, B_bc, B_odd_bc),
+                                    skip=(Omega_full, B_full, B_odd_full, _om_keep, _b_keep, _d_keep),
+                                )
                             del psi_left_b, proj_left_b, Omega_bc, B_bc, B_odd_bc, slab_win_dev
                     finally:
                         if synthesis and factors_c is not None and factors_c is not _full_factors:
-                            for (_bx_c, _by_c), (_bx_o, _by_o) in zip(factors_c, _full_factors):
-                                if (isinstance(_by_c, jax.Array) and _by_c is not _by_o
-                                        and not _by_c.is_deleted()):
-                                    _by_c.delete()
-                        for _arr in (psi_right_c, proj_right_c):
-                            if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                                _arr.delete()
+                            _delete_arrays(
+                                (_by_c for (_bx_c, _by_c), (_bx_o, _by_o) in zip(factors_c, _full_factors)
+                                 if _by_c is not _by_o),
+                            )
+                        _delete_arrays((psi_right_c, proj_right_c))
                     del psi_right_c, proj_right_c, col_spec_dev, factors_c
                     gc.collect()
         finally:
-            for _src in _owned_proj:
-                if isinstance(_src, jax.Array) and not _src.is_deleted():
-                    _src.delete()
+            _delete_arrays(_owned_proj)
+
+    def _run_1d_row_slab_loop(lo_p, w_p, read_slab_fn, *, passthrough=(), collect_each: bool = False):
+        """Stream 1D K-row slabs for pole batch ``[lo_p, lo_p + w_p)`` with amortized accumulation."""
+        from gw.ppm_accumulators import amortized_slab_accumulation
+
+        prepped_wins = _prepare_batch_window_meta(
+            plan, tuple(range(int(lo_p), int(lo_p) + int(w_p))), k_unfold_plan, small)
+        if not prepped_wins:
+            return
+        all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
+        with amortized_slab_accumulation(all_accs):
+            for slab_idx in range(slab_plan.n_slabs):
+                is_last = bool(slab_idx == slab_plan.n_slabs - 1)
+                with timing.section("tau.pole_slab_h2d"):
+                    Omega_s, B_s, B_odd_s = read_slab_fn(slab_idx, is_last)
+                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                try:
+                    _run_batch_windows(
+                        lo_p, w_p, Omega_s, B_s, B_odd_s,
+                        slab_win_dev=slab_win_dev, slab_idx=slab_idx,
+                        prepped_windows=prepped_wins)
+                finally:
+                    _delete_arrays((Omega_s, B_s, B_odd_s), skip=passthrough)
+                del Omega_s, B_s, B_odd_s, slab_win_dev
+                if collect_each:
+                    gc.collect()
 
     _counter_box = [counter]
     if host_pole_source is not None and not synthesis:
@@ -1288,39 +955,20 @@ def _integrate_sigma_batches(
                         host_pole_source.release()
                 elif slab_plan is not None and not needs_pack:
                     # Direct K-slab streaming from QHostSpill / DiskPoleSource: full pole_store NEVER materializes on GPU!
+                    _disk_backed = bool(getattr(host_pole_source, "disk_backed", False))
                     for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
                         _is_last_b = (_b_i == len(_hps_batches) - 1)
-                        _prepped_wins = _prepare_batch_window_meta(
-                            plan, tuple(range(_lo_p, _lo_p + _w_p)), k_unfold_plan, small)
-                        if not _prepped_wins:
-                            continue
-                        from gw.ppm_accumulators import amortized_slab_accumulation
-                        _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
-                        with amortized_slab_accumulation(_all_accs):
-                            for slab_idx in range(slab_plan.n_slabs):
-                                _consume_last = bool(consume_poles and _is_last_b and slab_idx == slab_plan.n_slabs - 1)
-                                with timing.section("tau.pole_slab_h2d"):
-                                    if getattr(host_pole_source, "disk_backed", False):
-                                        Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
-                                            slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                                            include_odd=True, consume=_consume_last,
-                                            pole_slice=slice(_lo_p, _lo_p + _w_p))
-                                    else:
-                                        Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
-                                            slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                                            include_odd=True, consume=_consume_last)
-                                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
-                                try:
-                                    _run_batch_windows(
-                                        _lo_p, _w_p, Omega_s, B_s, B_odd_s,
-                                        slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                                        prepped_windows=_prepped_wins)
-                                finally:
-                                    for _arr in (Omega_s, B_s, B_odd_s):
-                                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                                            _arr.delete()
-                                del Omega_s, B_s, B_odd_s, slab_win_dev
-                                gc.collect()
+                        _psl = slice(_lo_p, _lo_p + _w_p)
+                        _run_1d_row_slab_loop(
+                            _lo_p, _w_p,
+                            lambda idx, is_last, _lb=_is_last_b, _s=_psl: (
+                                host_pole_source.read_row_slab(
+                                    slab_plan.slab_starts[idx], slab_plan.S_rows,
+                                    include_odd=True, consume=bool(consume_poles and _lb and is_last),
+                                    **({"pole_slice": _s} if _disk_backed else {}))
+                            ),
+                            collect_each=True,
+                        )
                     if consume_poles:
                         host_pole_source.release()
                 elif slab_plan is not None and needs_pack:
@@ -1334,32 +982,18 @@ def _integrate_sigma_batches(
                             _run_subtile_2d_axis_batch(
                                 0, 1, pole_source=spilled_src, consume_last=True)
                         else:
-                            from gw.ppm_accumulators import amortized_slab_accumulation
-                            _prepped_wins = _prepare_batch_window_meta(plan, (0,), k_unfold_plan, small)
-                            _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
-                            with amortized_slab_accumulation(_all_accs):
-                                for slab_idx in range(slab_plan.n_slabs):
-                                    _is_last = bool(slab_idx == slab_plan.n_slabs - 1)
-                                    with timing.section("tau.pole_slab_h2d"):
-                                        Omega_s, B_s, B_odd_s = spilled_src.read_subtile_2d(
-                                            slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                                            0, slab_plan.S_cols, include_odd=True, consume=_is_last)
-                                        slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
-                                    try:
-                                        _run_batch_windows(
-                                            0, 1, Omega_s, B_s, B_odd_s,
-                                            slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                                            prepped_windows=_prepped_wins)
-                                    finally:
-                                        for _arr, _pt in (
-                                            (Omega_s, spilled_src._om_passthrough),
-                                            (B_s, spilled_src._b_passthrough),
-                                            (B_odd_s, spilled_src._d_passthrough),
-                                        ):
-                                            if isinstance(_arr, jax.Array) and _arr is not _pt and not _arr.is_deleted():
-                                                _arr.delete()
-                                    del Omega_s, B_s, B_odd_s, slab_win_dev
-                                    gc.collect()
+                            _run_1d_row_slab_loop(
+                                0, 1,
+                                lambda idx, is_last: spilled_src.read_subtile_2d(
+                                    slab_plan.slab_starts[idx], slab_plan.S_rows,
+                                    0, slab_plan.S_cols, include_odd=True, consume=is_last),
+                                passthrough=(
+                                    spilled_src._om_passthrough,
+                                    spilled_src._b_passthrough,
+                                    spilled_src._d_passthrough,
+                                ),
+                                collect_each=True,
+                            )
                     finally:
                         spilled_src.release()
                         if consume_poles:
@@ -1378,9 +1012,7 @@ def _integrate_sigma_batches(
                         try:
                             _run_batch_windows(_lo_p, _w_p, Omega_full, B_full, B_odd_full)
                         finally:
-                            for _arr in (Omega_full, B_full, B_odd_full):
-                                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                                    _arr.delete()
+                            _delete_arrays((Omega_full, B_full, B_odd_full))
                         del Omega_full, B_full, B_odd_full
                         gc.collect()
         finally:
@@ -1419,33 +1051,18 @@ def _integrate_sigma_batches(
                 with timing.section("tau.pole_slab_spill"):
                     spilled_src = _SpilledPole4DSubtileSource(
                         Omega, B, B_odd, mesh_xy, delete=_del_spilled)
-                from gw.ppm_accumulators import amortized_slab_accumulation
-                _prepped_wins = _prepare_batch_window_meta(
-                    plan, tuple(range(int(lo), int(lo) + int(width))), k_unfold_plan, small)
-                _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
                 try:
-                    with amortized_slab_accumulation(_all_accs):
-                        for slab_idx in range(slab_plan.n_slabs):
-                            _is_last = bool(slab_idx == slab_plan.n_slabs - 1)
-                            with timing.section("tau.pole_slab_h2d"):
-                                Omega_s, B_s, B_odd_s = spilled_src.read_subtile_2d(
-                                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                                    0, slab_plan.S_cols, include_odd=True, consume=_is_last)
-                                slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
-                            try:
-                                _run_batch_windows(
-                                    lo, width, Omega_s, B_s, B_odd_s,
-                                    slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                                    prepped_windows=_prepped_wins)
-                            finally:
-                                for _arr, _pt in (
-                                    (Omega_s, spilled_src._om_passthrough),
-                                    (B_s, spilled_src._b_passthrough),
-                                    (B_odd_s, spilled_src._d_passthrough),
-                                ):
-                                    if isinstance(_arr, jax.Array) and _arr is not _pt and not _arr.is_deleted():
-                                        _arr.delete()
-                            del Omega_s, B_s, B_odd_s, slab_win_dev
+                    _run_1d_row_slab_loop(
+                        lo, width,
+                        lambda idx, is_last: spilled_src.read_subtile_2d(
+                            slab_plan.slab_starts[idx], slab_plan.S_rows,
+                            0, slab_plan.S_cols, include_odd=True, consume=is_last),
+                        passthrough=(
+                            spilled_src._om_passthrough,
+                            spilled_src._b_passthrough,
+                            spilled_src._d_passthrough,
+                        ),
+                    )
                 finally:
                     spilled_src.release()
                 del spilled_src

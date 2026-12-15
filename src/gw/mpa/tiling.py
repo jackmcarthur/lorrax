@@ -89,13 +89,19 @@ def column_blocks(n_mu, n_cols):
             for lo in range(0, n_mu, n_cols)]
 
 
-def plan_column_walk(n_mu, n_omega, tile_bytes=None):
+def plan_column_walk(n_mu, n_omega, tile_bytes=None, *, room_bytes=None,
+                     px: int = 1, n_poles: int | None = None):
     """The budget, the blocks, and what one step costs — as a dict.
 
     One call a driver can log at startup so the memory decision is on
     the record BEFORE the run rather than in a traceback after it.
+    Pass ``room_bytes`` and ``px`` (row-shard axis size) to bound per-rank
+    input + pole-output working set to ``O(1)`` across giant supercells.
     """
-    n_cols = choose_column_budget(n_mu, n_omega, tile_bytes)
+    n_cols = choose_column_budget(
+        n_mu, n_omega, tile_bytes,
+        room_bytes=room_bytes, px=px, n_poles=n_poles,
+    )
     blocks = column_blocks(n_mu, n_cols)
     return {
         "n_mu": int(n_mu),
@@ -105,12 +111,16 @@ def plan_column_walk(n_mu, n_omega, tile_bytes=None):
         "blocks": blocks,
         "tile_bytes": one_tile_bytes(n_mu) if tile_bytes is None
         else int(tile_bytes),
-        "cost": describe_column_cost(n_mu, n_omega, n_cols, tile_bytes),
+        "cost": describe_column_cost(
+            n_mu, n_omega, n_cols, tile_bytes,
+            room_bytes=room_bytes, px=px, n_poles=n_poles,
+        ),
         "row_shard_spec": row_shard_spec(),
     }
 
 
-def fit_schedule(n_q, n_mu, n_omega, tile_bytes=None):
+def fit_schedule(n_q, n_mu, n_omega, tile_bytes=None, *, room_bytes=None,
+                 px: int = 1, n_poles: int | None = None):
     """``(q, col_start, col_stop)`` steps, q-major.
 
     Q-MAJOR AND NOT COLUMN-MAJOR.  Both orders visit the same steps,
@@ -123,6 +133,11 @@ def fit_schedule(n_q, n_mu, n_omega, tile_bytes=None):
     completion ledger is easiest to read in: a crashed run leaves a prefix
     of whole q's plus one partial q, which ``_ranges`` prints as one line.
     """
-    blocks = column_blocks(n_mu, choose_column_budget(n_mu, n_omega,
-                                                      tile_bytes))
+    blocks = column_blocks(
+        n_mu,
+        choose_column_budget(
+            n_mu, n_omega, tile_bytes,
+            room_bytes=room_bytes, px=px, n_poles=n_poles,
+        ),
+    )
     return [(q, lo, hi) for q in range(int(n_q)) for lo, hi in blocks]

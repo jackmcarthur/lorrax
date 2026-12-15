@@ -105,7 +105,9 @@ def loader_band_chunk(*, nb: int, nk: int, ns: int, ngkmax: int, n_rmu: int,
     fit = tile_units(per_band, nb)
     n_tiles = -(-nb // max(fit, 1))
     tile = padded_axis(-(-nb // n_tiles), p_band, name="psi loader band tile").carrier
-    return int(min(max(tile, int(floor)), padded_axis(nb, p_band, name="psi loader band extent").carrier))
+    floor_pad = padded_axis(max(1, int(floor)), p_band, name="psi loader band floor").carrier
+    nb_pad = padded_axis(nb, p_band, name="psi loader band extent").carrier
+    return int(min(max(tile, floor_pad), nb_pad))
 
 
 # ---------------------------------------------------------------------------

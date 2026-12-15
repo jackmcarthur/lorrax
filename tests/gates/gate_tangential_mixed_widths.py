@@ -21,7 +21,7 @@ def main():
     from common.collectives import device_put_process_local, gather_to_host
     from common.gpu_utils import device_budget_bytes
     from gw.tangential_directions import port_extent
-    from gw.tangential_execution import face_matmul, face_reduce_round, face_ritz_carrier
+    from gw.tangential_execution import face_eigh, face_matmul, face_reduce_decoupled, face_ritz_carrier
     from gw.tangential_local import round_tables, pack_panels
     from gw.tangential_pencil import (assemble_ordered_tangential_pencil,
         interleave_tables, join_vectors, split_vectors)
@@ -180,9 +180,11 @@ def main():
             assert labels == baseline[0]
             np.testing.assert_allclose(principal, baseline[1], rtol=3e-11, atol=3e-11)
             distrib_la.new_stack_routes()
-            reduced = face_reduce_round(s, inf, t, mesh=mesh, budget=None, ordered=True,
-                odd_moments=True, keep_budget=8, eigh_backend='auto', room=1<<30,
-                admit=False, carrier=face_ritz_carrier(mesh, 8))
+            eigh_plan = face_eigh(mesh, int(side), room=1<<30, backend='auto')
+            reduced = face_reduce_decoupled(s, inf, t, mesh=mesh,
+                eigh_plans=(eigh_plan, eigh_plan, eigh_plan), width=int(t['active'].shape[0]),
+                ordered=True, odd_moments=True, keep_budget=8,
+                carrier=face_ritz_carrier(mesh, 8))
             model, _, _, diagnostics = jax.tree.map(host, reduced)
             red = diagnostics[0]
             assert np.all(red['gram_valid']), red['gram_min_relative']

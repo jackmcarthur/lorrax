@@ -166,14 +166,15 @@ def sketch_block_columns(n_rows_pad: int, *, room_bytes: float | int | None = No
     """Block columns ``m_b``: byte-driven cap from ``runtime.tiles`` or live ``room_bytes``.
 
     When ``room_bytes`` is supplied and positive, scales the block budget across
-    ``clamp(0.15 * room_bytes, 1 GiB, 4 GiB) // (16 * R)`` (clamped by ``_gram_block_cap()``),
-    keeping 1 GiB ``TILE_BYTES`` default when ``room_bytes is None`` for backward compat.
+    ``clamp(0.15 * room_bytes, min(TILE_BYTES, 0.15 * room_bytes), 4 GiB) // (16 * R)``
+    (clamped by ``_gram_block_cap()``), never clamping tight ``room_bytes`` UP to 1 GiB;
+    keeps 1 GiB ``TILE_BYTES`` default when ``room_bytes is None`` for backward compat.
     """
     from runtime.tiles import TILE_BYTES, tile_units
     cap = _gram_block_cap()
     per_col = max(1, _C128 * max(1, int(n_rows_pad)))
     if room_bytes is not None and math.isfinite(float(room_bytes)) and float(room_bytes) > 0.0:
-        lo_b = max(1, int(TILE_BYTES))
+        lo_b = min(int(TILE_BYTES), max(1, int(0.15 * float(room_bytes))))
         hi_b = max(lo_b, 4 * (1 << 30))
         budget_b = min(hi_b, max(lo_b, int(0.15 * float(room_bytes))))
         return max(1, min(cap, int(budget_b // per_col)))
@@ -194,10 +195,13 @@ def sketch_block_default(
 
 def _basis_width(m_b: int, chunk: int | None = None,
                  n_rows_pad: int | None = None) -> int:
-    """The block basis carrier: ``m_b`` columns rounded up to the byte-driven chunk."""
-    ch = (int(chunk) if chunk is not None
-          else _deflate_chunk(1 if n_rows_pad is None else int(n_rows_pad), int(m_b)))
-    return -(-int(m_b) // ch) * ch
+    """The block basis carrier: ``m_b`` floored to a multiple of ``chunk`` when ``m_b >= chunk``."""
+    m_i = max(1, int(m_b))
+    ch = max(1, int(chunk) if chunk is not None
+             else _deflate_chunk(1 if n_rows_pad is None else int(n_rows_pad), m_i))
+    if m_i >= ch:
+        return (m_i // ch) * ch
+    return ch
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -999,6 +1003,8 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
     m_b = n_slots * s_max
     deflate_ch = _deflate_chunk(int(n_rows_pad), m_b) if chunk is None else int(chunk)
     t_pad = _basis_width(m_b, chunk=deflate_ch)
+    if t_pad < s_max:
+        t_pad = -(-s_max // deflate_ch) * deflate_ch
     b_chol = _cholesky_panel_width(m_b, s_max)
     m_loc = int(m_pad) // int(mesh.size)
     r_true = float(n_rows)
@@ -1191,7 +1197,7 @@ def _select_block_kernel(mesh: Mesh, m_pad: int, n_rows_pad: int, n_rows: int,
             live = jnp.where(col_ok & ~used & (dd > floor0 * sh), dd, 0.0)
             in_block = live.reshape(n_slots, s_max).sum(axis=1) / (
                 jnp.maximum(slot_size.astype(dd.dtype), 1.0) * sh)
-            ok = slot_ok & ~done & (slot_size <= rem)
+            ok = slot_ok & ~done & (slot_size <= rem) & ((st[4] + slot_size) <= t_pad)
             masked = jnp.where(ok, in_block, minus_inf)
             j = jnp.argmax(masked).astype(jnp.int32)
             accept = (~stopped & (masked[j] > minus_inf)
@@ -1295,6 +1301,8 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
     n_slots = max(1, min(int(n_slots), G))
     deflate_chunk = _deflate_chunk(n_rows_pad, n_slots * s_max)
     t_pad = _basis_width(n_slots * s_max, chunk=deflate_chunk)
+    if t_pad < s_max:
+        t_pad = -(-s_max // deflate_chunk) * deflate_chunk
     order = np.argsort(gid, kind="stable")
     starts = np.concatenate([[0], np.cumsum(sizes)])
     members = np.full((G + 1, s_max), -1, dtype=np.int32)

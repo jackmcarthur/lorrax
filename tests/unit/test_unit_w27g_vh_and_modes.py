@@ -748,15 +748,12 @@ def test_w27g_7_zero_agreed_room_forces_strict_unit_chunks(monkeypatch):
 
     # Live memory.room == 0 -> agreed room is 0 (NOT None!).
     monkeypatch.setattr(memory, "room", lambda *, bucketed=True: 0)
-    assert hartree._agreed_room_bytes() == 0
-    assert qsgw_density._resolve_agreed_room_bytes() == 0
-    assert mtxel_sweep._agreed_room_bytes() == 0
+    assert memory.room_or_none(bucketed=False) == 0
     assert mtxel_sweep._tile_cap_bytes(0) == 1
 
     # Explicit 0 / 0.0 stays 0; negative sentinel maps to None (uncapped fallback).
     for zero in (0, 0.0):
-        assert qsgw_density._resolve_agreed_room_bytes(zero) == 0
-        assert mtxel_sweep._agreed_room_bytes(zero) == 0
+        assert memory.room_or_none(zero, bucketed=False) == 0
         assert qsgw_density.density_band_chunk(
             n_loc=32, k_tile=1, ns=2, n_grid=n_grid, room_bytes=zero,
         ) == 1
@@ -776,7 +773,7 @@ def test_w27g_7_zero_agreed_room_forces_strict_unit_chunks(monkeypatch):
     # Via live memory.room() == 0 (no explicit room_bytes).
     assert hartree._hartree_k_chunk_size(
         nk_irr=8, nb_load=32, ns=2, ngkmax=2048, mesh=mesh,
-        agreed_room=hartree._agreed_room_bytes(),
+        agreed_room=memory.room_or_none(bucketed=False),
     ) == 1
     assert qsgw_density.density_band_chunk(n_loc=32, k_tile=1, ns=2, n_grid=n_grid) == 1
     splan_live = mtxel_sweep.plan_sweep(geom_band, band_op)
@@ -788,11 +785,8 @@ def test_w27g_7_zero_agreed_room_forces_strict_unit_chunks(monkeypatch):
         memory, "room",
         lambda *, bucketed=True: (_ for _ in ()).throw(KeyError("budget")),
     )
-    assert hartree._agreed_room_bytes() is None
-    assert qsgw_density._resolve_agreed_room_bytes() is None
-    assert qsgw_density._resolve_agreed_room_bytes(-1) is None
-    assert mtxel_sweep._agreed_room_bytes() is None
-    assert mtxel_sweep._agreed_room_bytes(-1) is None
+    assert memory.room_or_none(bucketed=False) is None
+    assert memory.room_or_none(-1, bucketed=False) is None
     assert mtxel_sweep._tile_cap_bytes(None) == int(TILE_BYTES)
     assert hartree._hartree_k_chunk_size(
         nk_irr=8, nb_load=32, ns=2, ngkmax=2048, mesh=mesh, agreed_room=None,

@@ -126,7 +126,6 @@ _PANEL_FLOOR_CAP_BYTES = 16 * 1024 * 1024  # 16 MiB minimum skinny-output panel 
 _PANEL_K_TARGET = 512                       # target contraction columns per SUMMA panel
 _PANEL_ROOM_CAP_MAX = 2 << 30               # 2 GiB hard panel ceiling
 _PANEL_ROOM_CAP_MIN = 64 << 20              # 64 MiB minimum room-scaled cap
-_PANEL_ROOM_BUCKETS = (64 << 20, 128 << 20, 256 << 20, 512 << 20, 1 << 30, 2 << 30)
 
 
 def _panel_budget_bytes(
@@ -138,27 +137,26 @@ def _panel_budget_bytes(
     Equals one output face tile for square/large outputs, and scales skinny
     outputs by a geometry-aware ``K_TARGET = 512`` panel budget bounded by
     ``a_tile + b_tile`` and a power-of-2 bucketed ``room_cap`` in
-    ``{64 MiB, 128 MiB, 256 MiB, 512 MiB, 1 GiB, 2 GiB}`` (snapped down from
-    ``0.10 * room``) so 1000-atom skinny contractions never starve into
-    >10,000 tiny NCCL panels and live-room fluctuations never trigger mid-run
-    XLA recompiles.
+    ``{64 MiB .. 2 GiB}`` (snapped down from ``0.10 * room``).
     """
+    from lxkit import memory
+
     out_tile = item * nb * (-(-m // px)) * (-(-n // py))
     a_tile = item * nb * (-(-int(a_shape[-2]) // px)) * (-(-int(a_shape[-1]) // py))
     b_tile = item * nb * (-(-int(b_shape[-2]) // px)) * (-(-int(b_shape[-1]) // py))
     per_col = item * nb * ((-(-m // px)) + (-(-n // py)))
     k_floor = 2 * _PANEL_K_TARGET * per_col
-    if room is not None and int(room) > 0:
-        raw_cap = int(0.10 * int(room))
-        room_cap = _PANEL_ROOM_CAP_MIN
-        for bucket in _PANEL_ROOM_BUCKETS:
-            if bucket <= raw_cap:
-                room_cap = bucket
-            else:
-                break
-    else:
-        room_cap = _PANEL_ROOM_CAP_MAX
-    return max(out_tile, min(a_tile + b_tile, max(_PANEL_FLOOR_CAP_BYTES, k_floor), room_cap))
+    room_cap = (
+        memory.room_cap_bytes(
+            0.10, floor=_PANEL_ROOM_CAP_MIN, ceil=_PANEL_ROOM_CAP_MAX, room_bytes=room,
+        )
+        if room is not None and int(room) > 0
+        else _PANEL_ROOM_CAP_MAX
+    )
+    return min(
+        room_cap,
+        max(out_tile, min(a_tile + b_tile, max(_PANEL_FLOOR_CAP_BYTES, k_floor))),
+    )
 
 
 def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None, room=None):

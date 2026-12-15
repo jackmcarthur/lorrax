@@ -169,14 +169,14 @@ def band_bytes_per_unit(kw, m, n, ns, n_omega):
 def knot_chunk(units, count, *, ndev, nq_irr):
     """Nodes or knots per chunk from ``units`` (the deck's cd_knot_chunk, else the planner's ``tile_units``).
 
-    At least one, at most ``count``.  A chunk of at least zq_mult = P / gcd(nq_irr, P) units is rounded up
-    to a multiple of zq_mult, as before (its (q, z) flat axis divides P, no zero rows); a smaller chunk is
-    kept, and :func:`qz_flat_programs` pads its flat axis with zero rows.  Before, every chunk was rounded
-    up to zq_mult: 8 knots at P = 64 with 8 irreducible q, whatever the per-knot bytes.
+    At least one, at most ``min(units, count)``.  A chunk of at least ``zq_mult = P / gcd(nq_irr, P)``
+    units is rounded down to a multiple of ``zq_mult`` (its ``(q, z)`` flat axis divides ``P`` with no
+    zero rows and never exceeds the tile budget); a smaller chunk is kept and :func:`qz_flat_programs`
+    pads its flat axis with zero rows.
     """
     zq_mult = int(ndev) // int(np.gcd(int(nq_irr), int(ndev)))
     units = int(max(1, min(int(units), int(count))))
-    return units if units < zq_mult else -(-units // zq_mult) * zq_mult
+    return units if units < zq_mult else (units // zq_mult) * zq_mult
 
 
 def cd_memory_plan(*, n, nq_irr, nk, n_carrier_k, nb_carrier, n_rows, nb_s, L, L_neg, ns, n_omega, ndev,
@@ -260,7 +260,7 @@ def band_rung(count, L):
 
 
 class _UniformKMQ:
-    """O(1) uniform-3D-grid ``k - q (mod grid)`` descriptor (zero ``O(N_k^2)`` storage)."""
+    """O(1) uniform-3D-grid ``k - q (mod grid)`` descriptor backed by ``SymMaps.kminq_uniform_rows``."""
 
     __slots__ = ("nq_pad", "grid", "nk")
 
@@ -274,31 +274,12 @@ class _UniformKMQ:
         return (self.nq_pad, self.nk)
 
     def kminq_idx_for_iq(self, iq: int) -> np.ndarray:
-        """Lazy O(N_k) ``k - q (mod grid)`` vector for a single flat ``q`` index."""
-        nx, ny, nz = self.grid
-        nyz = ny * nz
-        q_eff = int(iq) if 0 <= int(iq) < self.nk else 0
-        qx, qy, qz = q_eff // nyz, (q_eff // nz) % ny, q_eff % nz
-        k = np.arange(self.nk, dtype=np.int64)
-        kx, ky, kz = k // nyz, (k // nz) % ny, k % nz
-        dx = (kx - qx) % nx
-        dy = (ky - qy) % ny
-        dz = (kz - qz) % nz
-        return (dx * ny + dy) * nz + dz
+        from symmetry_maps import SymMaps
+        return SymMaps.kminq_uniform_rows(self.grid, int(iq))
 
     def rows_for(self, q_indices, k_rows) -> np.ndarray:
-        """Compute ``(k_rows - q_eff) mod grid`` with shape ``(*q_indices.shape, len(k_rows))``."""
-        nx, ny, nz = self.grid
-        nyz = ny * nz
-        q_arr = np.asarray(q_indices, dtype=np.int64)
-        q_eff = np.where((q_arr >= 0) & (q_arr < self.nk), q_arr, 0)[..., None]
-        k_arr = np.asarray(k_rows, dtype=np.int64).reshape((1,) * q_arr.ndim + (-1,))
-        qx, qy, qz = q_eff // nyz, (q_eff // nz) % ny, q_eff % nz
-        kx, ky, kz = k_arr // nyz, (k_arr // nz) % ny, k_arr % nz
-        dx = (kx - qx) % nx
-        dy = (ky - qy) % ny
-        dz = (kz - qz) % nz
-        return (dx * ny + dy) * nz + dz
+        from symmetry_maps import SymMaps
+        return SymMaps.kminq_uniform_rows(self.grid, q_indices, k_rows)
 
 
 def _kmq_index_jnp(q, k_idx, grid):
@@ -462,12 +443,8 @@ def _fn_wedge_from_face4(flat, slot_idx, nz_, nq_irr_, n_, mesh_xy):
     return jax.lax.with_sharding_constraint(w, mid4)
 def _fn_slice_bounds(a, axis, start, stop): return a[(slice(None),) * axis + (slice(start, stop),)]
 def _fn_concat0(a, b): return jnp.concatenate([a, b], axis=0)
-def _fn_stack0(*arrays): return jnp.stack(arrays)
 def _fn_take0(a, rows): return a[rows]
-def _fn_diag(c, axis1, axis2): return jnp.diagonal(c, axis1=axis1, axis2=axis2)
 def _fn_take_cert(v, kk, nb_s): return jnp.take(v, kk, axis=1)[:, :, :nb_s, :nb_s]
-def _fn_pad_last2(s, padw): return jnp.pad(s, ((0, 0), (0, 0), (0, padw), (0, padw))) if padw else s
-def _fn_pad_dsig(a, nk_red, padw): return _fn_pad_last2(a[None, :nk_red], padw)
 def _fn_dsig_to_cube(a, nk_red): return a[None, :nk_red]
 def _fn_sum3(a, b, c): return a + b + c
 
@@ -510,17 +487,6 @@ def _fn_unfold_psi(a, irr_idx, sym_idx, k_irr_frac, local_perm, L_table, spin_ac
     return unfold_wavefunction_local(
         a, irr_idx=irr_idx, sym_idx=sym_idx, k_irr_frac=k_irr_frac, local_perm=local_perm,
         L_table=L_table, spin_action_full=spin_action_full, n_sym_spatial=n_sym_spatial, spin_axis=2, mu_axis=3)
-
-
-def _fn_full_zone_direct(flat, nz_, nq_irr, n, pad_rows):
-    live = flat if int(flat.shape[0]) == nq_irr * nz_ else flat[:nq_irr * nz_]
-    w = jnp.swapaxes(live.reshape((nq_irr, nz_, n, n)), 0, 1)
-    return jnp.pad(w, ((0, 0), (0, pad_rows), (0, 0), (0, 0))) if pad_rows else w
-
-
-def _fn_take_z(flat, nz_, iz, nq_irr, n):
-    live = flat if int(flat.shape[0]) == nq_irr * nz_ else flat[:nq_irr * nz_]
-    return jax.lax.dynamic_index_in_dim(live.reshape((nq_irr, nz_, n, n)), iz, axis=1, keepdims=False)
 
 
 def _fn_wedge_from_flat(flat, slot_idx, nz_, nq_irr, n):
@@ -792,14 +758,7 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
         return tuple(v * a for a in accs)
 
     def _gather_psi_par(T, k_rows, lo=0, width=None, bands=None):
-        """Fetch ``psi_par`` rows for one tile or residue table without replicating all of ``psi_par``.
-
-        When ``psi_par_sharded=True``, ``T["psi_par"]`` lives at ``P(None, 'x', None, 'y')``
-        (``O(1/P)`` per rank).  Because each rank processes distinct ``q`` (hence distinct
-        ``k_rows`` and ``bands``), ``'y'`` centroids are gathered via a ``py``-step ``ppermute``
-        ring (never mixing distinct ranks' rows), and residue band tables use a ``px x py``
-        systolic ``ppermute`` ring so rank HBM stays ``O(1/P)`` for ``psi_par``.
-        """
+        """Fetch ``psi_par`` rows for one tile or residue table without replicating all of ``psi_par``."""
         psi_loc = T["psi_par"]
         if not psi_par_sharded:
             if bands is None:
@@ -811,29 +770,30 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
         L_loc, ns, M_loc = psi_loc.shape[1], psi_loc.shape[2], psi_loc.shape[3]
         perm_x = tuple((i, (i + 1) % px) for i in range(px))
         perm_y = tuple((i, (i + 1) % py) for i in range(py))
+
+        def _gather_ring_y(init_cur, b_width, extract_fn):
+            if py == 1:
+                return extract_fn(init_cur)[1]
+            out0 = jnp.zeros((k_rows.shape[0], b_width, ns, py * M_loc), dtype=psi_loc.dtype)
+
+            def _ring(carry, sy):
+                cur_y, out = carry
+                cur_back, raw_y = extract_fn(cur_y)
+                out = jax.lax.dynamic_update_slice_in_dim(out, raw_y, ((ry - sy) % py) * M_loc, axis=3)
+                return (jax.lax.ppermute(cur_back, "y", perm_y), out), None
+
+            return jax.lax.scan(_ring, (init_cur, out0), jnp.arange(py, dtype=jnp.int32), unroll=1)[0][1]
+
         if bands is None:
             w_eff = int(T["enk"].shape[1]) if width is None else int(width)
             b_idx = lo + jnp.arange(w_eff, dtype=jnp.int32)
             lo_own = rx * L_loc
             mine = (b_idx >= lo_own) & (b_idx < lo_own + L_loc)
-            loc_b = jnp.where(mine, b_idx - lo_own, jnp.int32(0))
-            part = jnp.where(mine[None, :, None, None], psi_loc[:, loc_b, :, :],
+            part = jnp.where(mine[None, :, None, None],
+                             psi_loc[:, jnp.where(mine, b_idx - lo_own, jnp.int32(0)), :, :],
                              jnp.zeros((), dtype=psi_loc.dtype))
             src_b_y = ordered_psum(part, "x") if px > 1 else part
-            if py == 1:
-                return src_b_y[k_rows]
-            out0 = jnp.zeros((k_rows.shape[0], w_eff, ns, py * M_loc), dtype=psi_loc.dtype)
-
-            def _ring_y(carry, sy):
-                cur_y, out = carry
-                owner_y = (ry - sy) % py
-                out = jax.lax.dynamic_update_slice_in_dim(
-                    out, cur_y[k_rows], owner_y * M_loc, axis=3)
-                return (jax.lax.ppermute(cur_y, "y", perm_y), out), None
-
-            (_, out), _ = jax.lax.scan(
-                _ring_y, (src_b_y, out0), jnp.arange(py, dtype=jnp.int32), unroll=1)
-            return out
+            return _gather_ring_y(src_b_y, w_eff, lambda cur: (cur, cur[k_rows]))
 
         def _gather_x_slice(cur_par):
             if px == 1:
@@ -842,155 +802,93 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
 
             def _ring_x(carry, sx):
                 cur, acc_y = carry
-                owner_x = (rx - sx) % px
-                lo_own = owner_x * L_loc
+                lo_own = ((rx - sx) % px) * L_loc
                 mine = (bands >= lo_own) & (bands < lo_own + L_loc)
-                loc_b = jnp.where(mine, bands - lo_own, jnp.int32(0))
-                picked = cur[k_rows[:, None], loc_b]
-                acc_y = jnp.where(mine[:, :, None, None], picked, acc_y)
-                return (jax.lax.ppermute(cur, "x", perm_x), acc_y), None
+                picked = cur[k_rows[:, None], jnp.where(mine, bands - lo_own, jnp.int32(0))]
+                return (jax.lax.ppermute(cur, "x", perm_x), jnp.where(mine[:, :, None, None], picked, acc_y)), None
 
-            (cur_back, raw_y), _ = jax.lax.scan(
-                _ring_x, (cur_par, acc0), jnp.arange(px, dtype=jnp.int32), unroll=1)
-            return cur_back, raw_y
+            return jax.lax.scan(_ring_x, (cur_par, acc0), jnp.arange(px, dtype=jnp.int32), unroll=1)[0]
 
-        if py == 1:
-            return _gather_x_slice(psi_loc)[1]
-        out0 = jnp.zeros((k_rows.shape[0], bands.shape[1], ns, py * M_loc), dtype=psi_loc.dtype)
-
-        def _ring_xy(carry, sy):
-            cur_par, out = carry
-            owner_y = (ry - sy) % py
-            cur_back, raw_y = _gather_x_slice(cur_par)
-            out = jax.lax.dynamic_update_slice_in_dim(out, raw_y, owner_y * M_loc, axis=3)
-            return (jax.lax.ppermute(cur_back, "y", perm_y), out), None
-
-        (_, out), _ = jax.lax.scan(
-            _ring_xy, (psi_loc, out0), jnp.arange(py, dtype=jnp.int32), unroll=1)
-        return out
+        return _gather_ring_y(psi_loc, bands.shape[1], _gather_x_slice)
 
     def pair_rows_wedge(T, q, lo=0, width=None, bands=None):
         rows = _kmq_rows_jnp(T, q)
         if k_unfold:
-            irr_r = T["k_irr_idx"][rows]
-            sym_r = T["k_sym_idx"][rows]
+            irr_r, sym_r = T["k_irr_idx"][rows], T["k_sym_idx"][rows]
             raw_l = _gather_psi_par(T, irr_r, lo=lo, width=width, bands=bands)
-            if bands is None:
-                e, f = T["enk"][rows], T["f"][rows]
-                if width is not None:
-                    e, f = (jax.lax.dynamic_slice_in_dim(a, lo, width, axis=1) for a in (e, f))
-            else:
-                e, f = (T[k][rows[:, None], bands] for k in ("enk", "f"))
-            perm_r = T["k_sym_perm"][sym_r]
-            L_r = T["k_L_table"][sym_r]
-            k_r = T["k_parent_frac"][irr_r]
             phase_r = jnp.exp(2j * jnp.pi * jnp.einsum(
-                "ki,kmi->km", k_r, L_r).astype(jnp.complex128))
-            psi_l = jnp.take_along_axis(raw_l, perm_r[:, None, None, :], axis=3)
-            psi_l = psi_l * phase_r[:, None, None, :]
-            trs_r = (sym_r >= n_k_spatial)[:, None, None, None]
-            psi_l = jnp.where(trs_r, jnp.conj(psi_l), psi_l)
+                "ki,kmi->km", T["k_parent_frac"][irr_r], T["k_L_table"][sym_r]).astype(jnp.complex128))
+            psi_l = jnp.take_along_axis(raw_l, T["k_sym_perm"][sym_r][:, None, None, :], axis=3) * phase_r[:, None, None, :]
+            psi_l = jnp.where((sym_r >= n_k_spatial)[:, None, None, None], jnp.conj(psi_l), psi_l)
             U_r = T["k_spin_full"][rows]
-            if int(psi_l.shape[2]) == 1:
-                psi_l = psi_l * U_r[:, 0, 0][:, None, None, None]
-            else:
-                psi_l = jnp.einsum("kac,klcu->klau", U_r, psi_l)
+            psi_l = (psi_l * U_r[:, 0, 0][:, None, None, None] if int(psi_l.shape[2]) == 1
+                     else jnp.einsum("kac,klcu->klau", U_r, psi_l))
         else:
             psi_l = _gather_psi_par(T, rows, lo=lo, width=width, bands=bands)
-            if bands is None:
-                e, f = T["enk"][rows], T["f"][rows]
-                if width is not None:
-                    e, f = (jax.lax.dynamic_slice_in_dim(a, lo, width, axis=1) for a in (e, f))
-            else:
-                e, f = (T[k][rows[:, None], bands] for k in ("enk", "f"))
+        if bands is None:
+            e, f = T["enk"][rows], T["f"][rows]
+            if width is not None:
+                e, f = (jax.lax.dynamic_slice_in_dim(a, lo, width, axis=1) for a in (e, f))
+        else:
+            e, f = (T[k][rows[:, None], bands] for k in ("enk", "f"))
         rho = jnp.einsum("klsu,kmsu->kmlu", jnp.conj(psi_l), T["psi_M"])
-        x = T["omega"][None, :, None] - e[:, None, :]
-        x_own = T["eps_own"][:, :, None] - e[:, None, :]
-        return rho, x, x_own, f
+        return rho, T["omega"][None, :, None] - e[:, None, :], T["eps_own"][:, :, None] - e[:, None, :], f
 
     def pullback_rho(T, rho, g, s, neg):
         if not q_unfold:
             return rho, jnp.bool_(neg)
-        trs = s >= n_q_spatial
-        use_T = trs ^ jnp.bool_(neg)
-        alpha_inv = T["q_perm_inv"][s]
-        q_p = T["q_irr_frac"][T["q_irr_idx"][g]]
-        L_inv = T["q_L_inv"][s]
+        use_T = (s >= n_q_spatial) ^ jnp.bool_(neg)
         phi_inv = jnp.exp(2j * jnp.pi * jnp.einsum(
-            "i,ai->a", q_p, L_inv).astype(jnp.complex128))
+            "i,ai->a", T["q_irr_frac"][T["q_irr_idx"][g]], T["q_L_inv"][s]).astype(jnp.complex128))
         phase_use = jnp.where(use_T, phi_inv, jnp.conj(phi_inv))
-        rho_tilde = jnp.take(rho, alpha_inv, axis=-1) * phase_use[None, None, None, :]
-        return rho_tilde, use_T
+        return jnp.take(rho, T["q_perm_inv"][s], axis=-1) * phase_use[None, None, None, :], use_T
 
     def contract_op(rho_t, op, use_T):
+        if isinstance(use_T, bool):
+            return contract(rho_t, op.T if use_T else op, nk)
         return contract(rho_t, jnp.where(use_T, op.T, op), nk)
 
-    def cd_sigma_x(V, acc, T):
+    def _scan_q(T, init, step_fn):
+        """Unified scan over rank-local q slots (direct ``0..nq_loc-1`` or LPT wedge stars)."""
         if not wedge:
-            def over_q(s, iq):
+            def _step_direct(carry, iq):
                 g = q0() + iq
+                return step_fn(carry, g, iq, None, T["qvalid"][g]), None
+            return jax.lax.scan(_step_direct, init, jnp.arange(nq_loc), unroll=1)[0]
+        stars = (T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0])
+        return jax.lax.scan(lambda c, it: (step_fn(c, *it), None), init, stars, unroll=1)[0]
 
-                def band_tile_(lo, width):
-                    rho, _, _, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
-                    return jnp.einsum("kmnl,kl->kmn", contract(rho, V[iq], nk), f)
-                part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, jnp.zeros_like(acc))
-                return s + T["qvalid"][g] * part, None
-            inc, _ = jax.lax.scan(over_q, jnp.zeros_like(acc), jnp.arange(nq_loc), unroll=1)
-            return psum_add(acc, inc)
+    def _fetch_pair(T, g, op_i, sym_q, *, neg=False, lo=0, width=None, bands=None):
+        pair = T["qneg"][g] if neg else g
+        if not wedge:
+            rho, x, x_own, f = pair_rows(
+                T, pair, T["psi_nq" if neg else "psi_q"][op_i], lo=lo, width=width, bands=bands)
+            return rho, x, x_own, f, bool(neg)
+        rho, x, x_own, f = pair_rows_wedge(T, pair, lo=lo, width=width, bands=bands)
+        rho_t, use_T = pullback_rho(T, rho, g, sym_q, neg)
+        return rho_t, x, x_own, f, use_T
 
-        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
+    def _band_count(T):
+        return T["enk"].shape[1] if wedge else T["psi_q"].shape[2]
 
-        def over_star(s_acc, item):
-            g, ip, sym_q, valid = item
-
-            def band_tile_(lo, width):
-                rho, _, _, f = pair_rows_wedge(T, g, lo, width)
-                rho_t, use_T = pullback_rho(T, rho, g, sym_q, False)
-                return jnp.einsum("kmnl,kl->kmn", contract_op(rho_t, V[ip], use_T), f)
-            part = tile_sum(band_tile_, T["enk"].shape[1], tile, jnp.zeros_like(acc))
-            return s_acc + valid * part, None
-        inc, _ = jax.lax.scan(over_star, jnp.zeros_like(acc), (sq, sip, ss, sv), unroll=1)
-        return psum_add(acc, inc)
+    def cd_sigma_x(V, acc, T):
+        def _q_body(s_acc, g, op_i, sym_q, valid):
+            def _tile(lo, width):
+                rho_t, _, _, f, use_T = _fetch_pair(T, g, op_i, sym_q, lo=lo, width=width)
+                return jnp.einsum("kmnl,kl->kmn", contract_op(rho_t, V[op_i], use_T), f)
+            return s_acc + valid * tile_sum(_tile, _band_count(T), tile, jnp.zeros_like(acc))
+        return psum_add(acc, _scan_q(T, jnp.zeros_like(acc), _q_body))
 
     def cd_imag_contract(W, u_c, w_c, accs, T):
         deriv = len(accs) == 3
-        if not wedge:
-            def over_q(carry, iq):
-                g = q0() + iq
 
-                def band_tile_(lo, width):
-                    rho, x, x_own, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
-                    x_d = derivative_x(T, x) if deriv else None
-
-                    def over_z(c2, iz):
-                        a = contract(rho, W[iz, iq], nk)
-                        ops, wts = laws.imag_node_terms(a, u_c[iz], w_c[iz], x, f, eta)
-                        _, wts_own = laws.imag_node_terms(a, u_c[iz], w_c[iz], x_own, f, eta)
-                        inc = (laws.apply(ops, wts), own_apply(ops, wts_own))
-                        if deriv:
-                            _, wts_d = laws.imag_node_terms(a, u_c[iz], w_c[iz], x_d, f, eta,
-                                                            kernel=laws.imag_node_kernels_dx)
-                            inc = inc + (laws.row_apply(ops, wts_d),)
-                        return add(c2, inc), None
-                    out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
-                    return out
-                part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
-                return add(carry, masked(part, T["qvalid"][g])), None
-            inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
-            return reduce_accs(accs, inc)
-
-        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
-
-        def over_star(carry, item):
-            g, ip, sym_q, valid = item
-
-            def band_tile_(lo, width):
-                rho, x, x_own, f = pair_rows_wedge(T, g, lo, width)
-                rho_t, use_T = pullback_rho(T, rho, g, sym_q, False)
+        def _q_body(carry, g, op_i, sym_q, valid):
+            def _tile(lo, width):
+                rho_t, x, x_own, f, use_T = _fetch_pair(T, g, op_i, sym_q, lo=lo, width=width)
                 x_d = derivative_x(T, x) if deriv else None
 
                 def over_z(c2, iz):
-                    a = contract_op(rho_t, W[iz, ip], use_T)
+                    a = contract_op(rho_t, W[iz, op_i], use_T)
                     ops, wts = laws.imag_node_terms(a, u_c[iz], w_c[iz], x, f, eta)
                     _, wts_own = laws.imag_node_terms(a, u_c[iz], w_c[iz], x_own, f, eta)
                     inc = (laws.apply(ops, wts), own_apply(ops, wts_own))
@@ -999,22 +897,12 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                                                         kernel=laws.imag_node_kernels_dx)
                         inc = inc + (laws.row_apply(ops, wts_d),)
                     return add(c2, inc), None
-                out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
-                return out
-            part = tile_sum(band_tile_, T["enk"].shape[1], tile, zeros(accs, T))
-            return add(carry, masked(part, valid)), None
-        inc, _ = jax.lax.scan(over_star, zeros(accs, T), (sq, sip, ss, sv), unroll=1)
-        return reduce_accs(accs, inc)
+                return jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)[0]
+            return add(carry, masked(tile_sum(_tile, _band_count(T), tile, zeros(accs, T)), valid))
+        return reduce_accs(accs, _scan_q(T, zeros(accs, T), _q_body))
 
     def cd_real_contract(W, dW, z_c, node0, accs, T, bands, negative):
-        """One knot chunk's Hermite residues on the banded rows of ``bands`` (one table per live branch).
-
-        ``negative`` (static, one flag per table): False = x >= 0 residues of pair g against W_g,
-        True = x < 0 residues of pair -g against W_g^T.  Per (chunk, q) the pair densities are gathered
-        on the table's bands only and the Hermite coefficients are built once; per knot only the
-        ``index == node`` selection, the contractions and the apply remain.  When a table is wider than
-        the band tile, each branch runs its own column tiles (:func:`tile_sum`) and applies per branch.
-        """
+        """One knot chunk's Hermite residues on the banded rows of ``bands`` (one table per live branch)."""
         single = tile is None or all(int(t.shape[-1]) <= tile for t in bands)
         deriv = len(accs) == 3
 
@@ -1027,143 +915,54 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
 
         def knot_increment(op, node, coeffs):
             inc = (own_apply(op, laws.real_knot_select(node, coeffs[1])),)
-            if deriv:
-                inc = inc + (laws.row_apply(op, laws.real_knot_select(node, coeffs[2])),)
-            return inc
+            return inc + ((laws.row_apply(op, laws.real_knot_select(node, coeffs[2])),) if deriv else ())
 
-        if not wedge:
-            def over_q(carry, iq):
-                g = q0() + iq
-                if single:
-                    sides = []
-                    for table, neg in zip(bands, negative):
-                        rho, x, x_own, f = pair_rows(T, T["qneg"][g] if neg else g, T["psi_nq" if neg else "psi_q"][iq],
-                                                     bands=table[g])
-                        sides.append((rho, branch_coefficients(x, x_own, f, neg), neg))
-
-                    def over_z(c2, iz):
-                        node, z = node0 + iz, z_c[iz]
-                        Wz, dWz = W[iz, iq], dW[iz, iq]
-                        ops, wts, inc_rest = [], [], (0,) * (len(accs) - 1)
-                        for rho, coeffs, neg in sides:
-                            op = laws.real_knot_operators(z, contract(rho, Wz.T if neg else Wz, nk),
-                                                          contract(rho, dWz.T if neg else dWz, nk))
-                            ops.append(op)
-                            wts.append(laws.real_knot_select(node, coeffs[0]))
-                            inc_rest = add(inc_rest, knot_increment(op, node, coeffs))
-                        inc = laws.apply(jnp.concatenate(ops, -1), jnp.concatenate(wts, -1))
-                        return add(c2, (inc,) + inc_rest), None
-                    part, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
-                else:
-                    part = zeros(accs, T)
-                    for table, neg in zip(bands, negative):
-                        tab, psi_rows, pair = table[g], T["psi_nq" if neg else "psi_q"][iq], T["qneg"][g] if neg else g
-
-                        def column_tile(lo, width, tab=tab, psi_rows=psi_rows, pair=pair, neg=neg):
-                            cols = tab if width is None else jax.lax.dynamic_slice_in_dim(tab, lo, width, axis=1)
-                            rho, x, x_own, f = pair_rows(T, pair, psi_rows, bands=cols)
-                            coeffs = branch_coefficients(x, x_own, f, neg)
-
-                            def over_z(c2, iz):
-                                node, z = node0 + iz, z_c[iz]
-                                Wz, dWz = W[iz, iq], dW[iz, iq]
-                                op = laws.real_knot_operators(z, contract(rho, Wz.T if neg else Wz, nk),
-                                                              contract(rho, dWz.T if neg else dWz, nk))
-                                inc = (laws.apply(op, laws.real_knot_select(node, coeffs[0])),)
-                                return add(c2, inc + knot_increment(op, node, coeffs)), None
-                            out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
-                            return out
-                        part = add(part, tile_sum(column_tile, tab.shape[-1], tile, zeros(accs, T)))
-                return add(carry, masked(part, T["qvalid"][g])), None
-            inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
-            return reduce_accs(accs, inc)
-
-        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
-
-        def over_star(carry, item):
-            g, ip, sym_q, valid = item
+        def _q_body(carry, g, op_i, sym_q, valid):
             if single:
                 sides = []
                 for table, neg in zip(bands, negative):
-                    pair = T["qneg"][g] if neg else g
-                    rho, x, x_own, f = pair_rows_wedge(T, pair, bands=table[g])
-                    rho_t, use_T = pullback_rho(T, rho, g, sym_q, neg)
+                    rho_t, x, x_own, f, use_T = _fetch_pair(T, g, op_i, sym_q, neg=neg, bands=table[g])
                     sides.append((rho_t, use_T, branch_coefficients(x, x_own, f, neg)))
 
                 def over_z(c2, iz):
-                    node, z = node0 + iz, z_c[iz]
-                    Wz, dWz = W[iz, ip], dW[iz, ip]
+                    node, z, Wz, dWz = node0 + iz, z_c[iz], W[iz, op_i], dW[iz, op_i]
                     ops, wts, inc_rest = [], [], (0,) * (len(accs) - 1)
                     for rho_t, use_T, coeffs in sides:
-                        op = laws.real_knot_operators(z, contract_op(rho_t, Wz, use_T),
-                                                      contract_op(rho_t, dWz, use_T))
+                        op = laws.real_knot_operators(
+                            z, contract_op(rho_t, Wz, use_T), contract_op(rho_t, dWz, use_T))
                         ops.append(op)
                         wts.append(laws.real_knot_select(node, coeffs[0]))
                         inc_rest = add(inc_rest, knot_increment(op, node, coeffs))
-                    inc = laws.apply(jnp.concatenate(ops, -1), jnp.concatenate(wts, -1))
-                    return add(c2, (inc,) + inc_rest), None
-                part, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
+                    return add(c2, (laws.apply(jnp.concatenate(ops, -1), jnp.concatenate(wts, -1)),) + inc_rest), None
+                part = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)[0]
             else:
                 part = zeros(accs, T)
                 for table, neg in zip(bands, negative):
-                    tab, pair = table[g], T["qneg"][g] if neg else g
+                    tab = table[g]
 
-                    def column_tile(lo, width, tab=tab, pair=pair, neg=neg):
+                    def column_tile(lo, width, tab=tab, neg=neg):
                         cols = tab if width is None else jax.lax.dynamic_slice_in_dim(tab, lo, width, axis=1)
-                        rho, x, x_own, f = pair_rows_wedge(T, pair, bands=cols)
-                        rho_t, use_T = pullback_rho(T, rho, g, sym_q, neg)
+                        rho_t, x, x_own, f, use_T = _fetch_pair(T, g, op_i, sym_q, neg=neg, bands=cols)
                         coeffs = branch_coefficients(x, x_own, f, neg)
 
                         def over_z(c2, iz):
-                            node, z = node0 + iz, z_c[iz]
-                            Wz, dWz = W[iz, ip], dW[iz, ip]
-                            op = laws.real_knot_operators(z, contract_op(rho_t, Wz, use_T),
-                                                          contract_op(rho_t, dWz, use_T))
+                            node, z, Wz, dWz = node0 + iz, z_c[iz], W[iz, op_i], dW[iz, op_i]
+                            op = laws.real_knot_operators(
+                                z, contract_op(rho_t, Wz, use_T), contract_op(rho_t, dWz, use_T))
                             inc = (laws.apply(op, laws.real_knot_select(node, coeffs[0])),)
                             return add(c2, inc + knot_increment(op, node, coeffs)), None
-                        out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
-                        return out
+                        return jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)[0]
                     part = add(part, tile_sum(column_tile, tab.shape[-1], tile, zeros(accs, T)))
-            return add(carry, masked(part, valid)), None
-        inc, _ = jax.lax.scan(over_star, zeros(accs, T), (sq, sip, ss, sv), unroll=1)
-        return reduce_accs(accs, inc)
+            return add(carry, masked(part, valid))
+        return reduce_accs(accs, _scan_q(T, zeros(accs, T), _q_body))
 
     def cd_anchor(W0, dW0, accs, T):
         deriv = len(accs) == 3
-        if not wedge:
-            def over_q(carry, iq):
-                g = q0() + iq
 
-                def band_tile_(lo, width):
-                    rho, x, x_own, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
-                    a0, d0 = contract(rho, W0[iq], nk), contract(rho, dW0[iq], nk)
-                    total, cp, cm = laws.anchor_part(a0, d0, x, f, eta, beta)
-                    sub = laws.anchor_subtraction(cp, cm, laws.imag_anchor_sums(T["u_all"], T["w_all"], x, f, eta, beta))
-                    total_o, _, _ = laws.anchor_part(a0, d0, x_own, f, eta, beta, apply_fn=own_apply)
-                    sub_o = laws.anchor_subtraction(cp, cm, laws.imag_anchor_sums(T["u_all"], T["w_all"], x_own, f, eta, beta),
-                                                    apply_fn=own_apply)
-                    out = (total - sub, total_o - sub_o)
-                    if deriv:
-                        x_d = derivative_x(T, x)
-                        sums_d = laws.imag_anchor_sums(T["u_all"], T["w_all"], x_d, f, eta, beta,
-                                                       kernel=laws.imag_node_kernels_dx)
-                        out = out + (laws.anchor_part_dx(cp, cm, x_d, f, eta, beta, apply_fn=laws.row_apply)
-                                     - laws.anchor_subtraction(cp, cm, sums_d, apply_fn=laws.row_apply),)
-                    return out
-                part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
-                return add(carry, masked(part, T["qvalid"][g])), None
-            inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
-            return reduce_accs(accs, inc)
-
-        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
-
-        def over_star(carry, item):
-            g, ip, sym_q, valid = item
-
-            def band_tile_(lo, width):
-                rho, x, x_own, f = pair_rows_wedge(T, g, lo, width)
-                rho_t, use_T = pullback_rho(T, rho, g, sym_q, False)
-                a0, d0 = contract_op(rho_t, W0[ip], use_T), contract_op(rho_t, dW0[ip], use_T)
+        def _q_body(carry, g, op_i, sym_q, valid):
+            def _tile(lo, width):
+                rho_t, x, x_own, f, use_T = _fetch_pair(T, g, op_i, sym_q, lo=lo, width=width)
+                a0, d0 = contract_op(rho_t, W0[op_i], use_T), contract_op(rho_t, dW0[op_i], use_T)
                 total, cp, cm = laws.anchor_part(a0, d0, x, f, eta, beta)
                 sub = laws.anchor_subtraction(cp, cm, laws.imag_anchor_sums(T["u_all"], T["w_all"], x, f, eta, beta))
                 total_o, _, _ = laws.anchor_part(a0, d0, x_own, f, eta, beta, apply_fn=own_apply)
@@ -1177,10 +976,8 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                     out = out + (laws.anchor_part_dx(cp, cm, x_d, f, eta, beta, apply_fn=laws.row_apply)
                                  - laws.anchor_subtraction(cp, cm, sums_d, apply_fn=laws.row_apply),)
                 return out
-            part = tile_sum(band_tile_, T["enk"].shape[1], tile, zeros(accs, T))
-            return add(carry, masked(part, valid)), None
-        inc, _ = jax.lax.scan(over_star, zeros(accs, T), (sq, sip, ss, sv), unroll=1)
-        return reduce_accs(accs, inc)
+            return add(carry, masked(tile_sum(_tile, _band_count(T), tile, zeros(accs, T)), valid))
+        return reduce_accs(accs, _scan_q(T, zeros(accs, T), _q_body))
 
     q3, q4 = P(axes), P(None, axes)
 
@@ -1962,20 +1759,13 @@ def compute_sigma_c_cd_omega_grid(
 
     # Lazy O(1) uniform-3D-grid k - q arithmetic (zero O(N_k^2) host/device table).
     probe_q = min(1, nk - 1)
-    kmq_lazy = _UniformKMQ(nk, grid)
     probe_ijk = np.asarray(np.unravel_index(probe_q, grid), dtype=np.int32)
-    probe_kmq = kmq_lazy.kminq_idx_for_iq(probe_q)
+    probe_kmq = (
+        sym.kminq_column(probe_q, reduced=False)
+        if hasattr(sym, "kminq_column") else _UniformKMQ(nk, grid).kminq_idx_for_iq(probe_q)
+    )
     if not np.array_equal(probe_kmq, np.asarray(kgrid_shift_map(*grid, -probe_ijk)[0])):
         raise ValueError("GATE cd_kq_map: the vectorized k - q table disagrees with symmetry_maps.kgrid_shift_map")
-    # Never trigger lazy O(N_k^2) SymMaps.kqfull_map construction; spot-check only if already resident.
-    sym_dict = getattr(sym, "__dict__", {})
-    kq_existing = sym_dict.get("kqfull_map")
-    if kq_existing is None and "kq_map" in sym_dict:
-        kq_existing = sym_dict.get("kq_map")
-    if kq_existing is not None:
-        kq_sym = np.asarray(kq_existing, dtype=np.int64)
-        if kq_sym.shape == (nk, nk) and not np.array_equal(probe_kmq, kq_sym[:, probe_q]):
-            raise ValueError("GATE cd_kq_map: kgrid_shift_map vs SymMaps.kqfull_map differ")
     irr_k, sidx_k, _nsp = star_tables_of(sym)
     nk_red = int(sym.nk_red)
     idx0 = np.flatnonzero(np.asarray(sidx_k) == 0)

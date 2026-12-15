@@ -191,41 +191,6 @@ def build_head_operator(mesh_xy: Mesh, data: dict, *, include_w: bool = True,
     return op
 
 
-def assert_distinct_operators(*ops: HeadOperator) -> None:
-    """Refuse an A/B whose arms are the same compiled program.
-
-    The caller-facing half of the identity rule (see ``_HEAD_MATVEC_CACHE``):
-    arms that declare different structural keys must carry different ``matvec``
-    objects, and arms that share a ``matvec`` must declare the same key.  Both
-    directions are checked because both have been wrong in this tree.
-
-    An A/B that differs only in OPERANDS (Test 1's zeroed ``V_q0`` / ``W_q``, a
-    different ``z``, a different q) is a legitimate single-key A/B and must NOT
-    be passed here as two ops — it is one operator run twice on purpose.
-    """
-    by_id: dict[int, tuple] = {}
-    by_key: dict[tuple, int] = {}
-    for op in ops:
-        prior = by_id.get(op.matvec_id)
-        if prior is not None and prior != op.key:
-            raise AssertionError(
-                f"two head operator arms share matvec id={op.matvec_id} but "
-                f"declare different structural keys: {prior!r} vs {op.key!r}. "
-                f"The GMRES engine is cached on id(matvec), so one of these "
-                f"arms would run the other's compiled program.")
-        prior_id = by_key.get(op.key)
-        if prior_id is not None and prior_id != op.matvec_id:
-            raise AssertionError(
-                f"key {op.key!r} appears with two matvec objects "
-                f"(id={prior_id} and id={op.matvec_id}).  build_head_operator "
-                f"caches the matvec on the key, so this means one arm bypassed "
-                f"it — and "
-                f"each bypass costs a full XLA compile plus a permanent "
-                f"_BLOCK_GMRES_CACHE entry for the life of the process.")
-        by_id[op.matvec_id] = op.key
-        by_key[op.key] = op.matvec_id
-
-
 def zero_kernel_payload(data: dict) -> dict:
     """A shallow copy of ``data`` with ``V_q0`` and ``W_q`` zeroed — guide Test
     1's ``K^d = K^x = 0``, so ``H_bar = Delta``.
@@ -827,44 +792,15 @@ def head_delta_mismatch(delta_d, data: dict) -> float:
     return float(gather_to_host(_delta_mismatch_kernel(dd, dH)))
 
 
-# ---------------------------------------------------------------------------
-# Reference (the Test 1 oracle's own algebra, for reporting only)
-# ---------------------------------------------------------------------------
-def independent_particle_head(d_pair, delta_pair, z_values, pref: float):
-    """``Xi^0_ij(z) = pref * sum_t conj(d_i) d_j [1/(z-D) - 1/(z+D)]`` on host.
-
-    NOT the Test 1 gate — ``common.chi_from_dipole.compute_S_omega`` is, because
-    it is the tree's INDEPENDENT implementation and this one is the engine's own
-    algebra written out.  Kept for the conditioning report, where the useful
-    number is how far the GMRES answer drifts from the exact ``K = 0`` value as
-    ``z`` approaches an eigenvalue of ``H_bar`` — a comparison that needs the
-    exact value at the same ``z``, in the same convention, with no h5 and no
-    occupation bookkeeping.
-
-    ``d_pair`` ``(3, c, v, k)``, ``delta_pair`` ``(c, v, k)``.
-    """
-    d_flat = np.asarray(d_pair, dtype=np.complex128).reshape(3, -1)
-    dc_flat = np.conj(d_flat)
-    D_flat = np.asarray(delta_pair, dtype=np.float64).reshape(-1)
-    z_arr = np.atleast_1d(np.asarray(z_values, dtype=np.complex128))
-    out = np.zeros((z_arr.size, 3, 3), dtype=np.complex128)
-    for iz, z in enumerate(z_arr):
-        w = 1.0 / (z - D_flat) - 1.0 / (z + D_flat)
-        out[iz] = pref * ((dc_flat * w[None, :]) @ d_flat.T)
-    return out
-
-
 __all__ = [
     "HeadOperator",
     "HeadTensorResult",
-    "assert_distinct_operators",
     "build_head_dipole",
     "build_head_operator",
     "build_head_rhs",
     "head_delta_mismatch",
     "head_operator_key",
     "head_prefactor",
-    "independent_particle_head",
     "payload_delta",
     "solve_head_tensor",
     "zero_kernel_payload",

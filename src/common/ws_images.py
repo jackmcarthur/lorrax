@@ -40,7 +40,7 @@ import jax.numpy as jnp
 import numpy as np
 
 __all__ = ["WS_TIE_TOL_BOHR2", "lattice_bohr", "pair_ws_code", "pair_ws_local_codes",
-           "pair_ws_code_fourier", "pair_ws_code_fourier_grid",
+           "pair_ws_code_fourier",
            "pair_ws_grid_plan", "pair_ws_grid_plan_uses_fft",
            "pair_ws_fold_box", "pair_ws_box_fft_grid",
            "pair_ws_code_table", "pair_ws_embed",
@@ -1137,79 +1137,3 @@ def pair_ws_box_fft_grid(box, plan: dict, *, q_start=None,
     wz = jnp.exp(-2j * jnp.pi * (iz[:, None].astype(jnp.float64) * a2[None, :]) / float(Nf2))
     w3 = (wx[:, :, None, None] * wy[:, None, :, None] * wz[:, None, None, :]).reshape(qc, -1).astype(box.dtype)
     return jnp.tensordot(w3, box.reshape((-1,) + tail), axes=([1], [0]))
-
-
-def pair_ws_code_fourier_grid(X_R, table: dict, fine_grid,
-                              shift=(0.0, 0.0, 0.0), *,
-                              code=None, pin=None, plan: dict | None = None,
-                              q_start=None, q_count: int | None = None,
-                              aligned_start: bool = False):
-    """Exact WS-box-pruned 3D FFT on ANY uniform fine grid + arbitrary shift.
-
-    Computes the exact same interpolant as :func:`pair_ws_code_fourier` at
-    ``q(j_0, j_1, j_2)_a = (j_a + shift_a) / fine_grid_a`` (C order) in
-    ``O(N_c + N_f log N_f)`` per matrix element, with byte-driven flat-pair
-    slab chunking (zero hardcoded tile sizes) and exact alias folding even
-    when the WS box exceeds ``fine_grid``.
-    """
-    from runtime.tiles import tile_units
-
-    keep = pin if pin is not None else (lambda x: x)
-    grid_plan = pair_ws_grid_plan(table, fine_grid, shift) if plan is None else plan
-    code = jnp.asarray(pair_ws_code(table)) if code is None else code
-
-    batched_comp = (
-        X_R.ndim == 4 and code.ndim == 3
-        and int(X_R.shape[0]) == int(code.shape[0])
-        and tuple(X_R.shape[2:]) == tuple(code.shape[1:])
-    )
-    if not batched_comp and tuple(X_R.shape) != tuple(code.shape):
-        raise ValueError(f"pair_ws_code_fourier_grid: tensor {tuple(X_R.shape)} "
-                         f"and code {tuple(code.shape)} disagree")
-
-    Nf0, Nf1, Nf2 = grid_plan["fine_grid"]
-    Nq_out = int(Nf0 * Nf1 * Nf2 if q_count is None else q_count)
-    n_c = int(X_R.shape[0])
-    n_comp = int(X_R.shape[1]) if batched_comp else 1
-    m_dim, n_dim = int(code.shape[1]), int(code.shape[2])
-    n_pair = m_dim * n_dim
-    tail = (n_comp, m_dim, n_dim) if batched_comp else (m_dim, n_dim)
-    if n_pair == 0:
-        return keep(jnp.zeros((Nq_out,) + tail, dtype=X_R.dtype))
-
-    # Byte-bounded flat-pair slabbing across BOTH fold and pruned 3D FFT so
-    # peak intermediate memory stays inside TILE_BYTES for arbitrary grid sizes.
-    n_box = int(grid_plan["n_box"])
-    item_bytes = int(np.dtype(X_R.dtype).itemsize)
-    bytes_per_pair = max(1, (3 * max(n_box, Nq_out) * n_comp + n_c * n_comp) * item_bytes + 4 * n_box)
-    slab = int(tile_units(bytes_per_pair, n_pair))
-    if slab >= n_pair:
-        box = pair_ws_fold_box(X_R, grid_plan, code=code)
-        return keep(pair_ws_box_fft_grid(
-            box, grid_plan, q_start=q_start, q_count=q_count,
-            aligned_start=aligned_start))
-
-    X_flat = X_R.reshape((n_c, n_comp, n_pair) if batched_comp else (n_c, n_pair))
-    code_flat = code.reshape(n_c, n_pair)
-    slot_c = jnp.asarray(grid_plan["slot_c"], dtype=jnp.int32)
-    slot_w = jnp.asarray(grid_plan["slot_w"], dtype=X_R.dtype)
-    S0, S1, S2 = grid_plan["box_shape"]
-    max_deg = int(grid_plan["max_deg"])
-    n_slabs = (n_pair + slab - 1) // slab
-    out_flat = jnp.zeros((Nq_out, n_comp, n_pair) if batched_comp else (Nq_out, n_pair),
-                         dtype=X_R.dtype)
-
-    def _slab_fft_body(i, acc):
-        start = jnp.minimum(i * slab, n_pair - slab)
-        x_s = jax.lax.dynamic_slice_in_dim(X_flat, start, slab, axis=-1)
-        c_s = jax.lax.dynamic_slice_in_dim(code_flat, start, slab, axis=-1)
-        b_s = _fold_box_flat_slab(x_s, c_s, slot_c, slot_w, max_deg, batched_comp)
-        b_s = b_s.reshape((S0, S1, S2, n_comp, slab) if batched_comp else (S0, S1, S2, slab))
-        q_s = pair_ws_box_fft_grid(
-            b_s, grid_plan, q_start=q_start, q_count=q_count,
-            aligned_start=aligned_start)
-        idx = (0, 0, start) if batched_comp else (0, start)
-        return jax.lax.dynamic_update_slice(acc, q_s, idx)
-
-    res = jax.lax.fori_loop(0, n_slabs, _slab_fft_body, out_flat)
-    return keep(res.reshape((Nq_out,) + tail))

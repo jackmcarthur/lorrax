@@ -578,86 +578,48 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
             raise ValueError("GATE bare_coulomb_q_identity: canonical producer tables differ")
         return V_full.values, tables
     from common.collectives import (
-        QHostSpill, allocate_q_disk_spill, is_disk_spill, is_host_spill,
+        is_disk_spill, is_host_spill,
+        iter_q_spill_slots, view_q_spill_rows,
     )
+    from common.q_sweep import allocate_q_spill_output
     from file_io.restart_bundle import is_disk_v_source
     rows_tuple = tuple(int(v) for v in np.asarray(tables['full_rows']))
     if is_disk_v_source(V_full):
         return V_full.select_rows(rows_tuple), tables
-    if is_disk_spill(V_full):
-        if rows_tuple == tuple(range(int(V_full.shape[0]))):
-            return V_full, tables
-        _v_sdir = (
-            getattr(V_full, "scratch_dir", None)
-            or getattr(V_full, "_scratch_dir", None)
-            or getattr(getattr(V_full, "_scratch", None), "scratch_dir", None)
-            or (
-                os.path.dirname(os.path.abspath(os.fspath(V_full.path)))
-                if getattr(V_full, "path", None)
-                else None
+    if is_host_spill(V_full):
+        if is_disk_spill(V_full):
+            if rows_tuple == tuple(range(int(V_full.shape[0]))):
+                return V_full, tables
+            selected_spill = allocate_q_spill_output(
+                (len(rows_tuple), *tuple(int(s) for s in V_full.shape[1:])),
+                V_full.dtype, V_full.sharding,
+                force_disk=True,
+                source_hint=(V_full, getattr(meta, "tmp_dir", None)),
+                tag="vq_sel",
             )
-            or getattr(meta, "tmp_dir", None)
-        )
-        selected_disk = allocate_q_disk_spill(
-            (len(rows_tuple), *tuple(int(s) for s in V_full.shape[1:])),
-            V_full.dtype,
-            V_full.sharding,
-            scratch_dir=_v_sdir,
-            tag="vq_sel",
-        )
-        try:
-            V_full.flush(agree=True)
-            for dst_q, src_q in enumerate(rows_tuple):
-                if dst_q + 1 < len(rows_tuple):
-                    V_full.prefetch(int(rows_tuple[dst_q + 1]))
-                slot_map = V_full.get_slot_host(int(src_q), agree=True)
-                selected_disk.put_async(dst_q, slot_map)
-            selected_disk.flush(agree=True)
-        except BaseException:
-            selected_disk.close(suppress_error=True, agree=False)
-            raise
+            try:
+                for dst_q, (_src_q, (slot_map,)) in enumerate(
+                    iter_q_spill_slots(V_full, q_indices=rows_tuple, flush_in=True)
+                ):
+                    selected_spill.put_slot_host(dst_q, slot_map)
+                selected_spill.flush(agree=True)
+            except BaseException:
+                selected_spill.close(suppress_error=True, agree=False)
+                raise
+        else:
+            selected_spill = view_q_spill_rows(V_full, rows_tuple)
         if hasattr(V_full, "_vq_packed_basis"):
-            selected_disk._vq_packed_basis = V_full._vq_packed_basis
+            selected_spill._vq_packed_basis = V_full._vq_packed_basis
         from .v_q_g_flat import _valid_vq_gpu_stats
         _gstats = _valid_vq_gpu_stats(V_full)
         if _gstats is not None:
             _rows_idx = np.asarray(rows_tuple, dtype=np.int64)
-            selected_disk._vq_gpu_stats = {
-                "shape": tuple(int(s) for s in selected_disk.shape),
+            selected_spill._vq_gpu_stats = {
+                "shape": tuple(int(s) for s in selected_spill.shape),
                 **{k: np.ascontiguousarray(_gstats[k][_rows_idx], dtype=np.float64)
                    for k in ("n_bad", "n_nan", "max_abs_fin", "max_abs_raw",
                              "max_2abs_imag", "max_abs_real_fin")},
             }
-        return selected_disk, tables
-    if is_host_spill(V_full):
-        if isinstance(V_full, QHostSpill):
-            selected_spill = QHostSpill(
-                shape=(len(rows_tuple), *tuple(int(s) for s in V_full.shape[1:])),
-                dtype=V_full.dtype,
-                sharding=V_full.sharding,
-                q_shards=[V_full.q_shards[r] for r in rows_tuple],
-            )
-            if hasattr(V_full, "_vq_packed_basis"):
-                selected_spill._vq_packed_basis = V_full._vq_packed_basis
-            from .v_q_g_flat import _valid_vq_gpu_stats
-            _gstats = _valid_vq_gpu_stats(V_full)
-            if _gstats is not None:
-                _rows_idx = np.asarray(rows_tuple, dtype=np.int64)
-                selected_spill._vq_gpu_stats = {
-                    "shape": tuple(int(s) for s in selected_spill.shape),
-                    **{k: np.ascontiguousarray(_gstats[k][_rows_idx], dtype=np.float64)
-                       for k in ("n_bad", "n_nan", "max_abs_fin", "max_abs_raw",
-                                 "max_2abs_imag", "max_abs_real_fin")},
-                }
-            return selected_spill, tables
-        from common.collectives import ensure_q_host_spill
-        qh = ensure_q_host_spill(V_full, consume=False)
-        selected_spill = QHostSpill(
-            shape=(len(rows_tuple), *tuple(int(s) for s in qh.shape[1:])),
-            dtype=qh.dtype,
-            sharding=qh.sharding,
-            q_shards=[qh.q_shards[r] for r in rows_tuple],
-        )
         return selected_spill, tables
     select = _select_q_rows_program(rows_tuple)
     sel_key = ('select', rows_tuple, tuple(V_full.shape), V_full.sharding)
@@ -680,13 +642,11 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
 def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
     """Pack selected canonical rows and attach the existing q-wedge tables."""
     from common.collectives import (
-        AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES,
-        allocate_q_disk_spill, allocate_q_host_spill,
-        disk_q_spill_policy, is_disk_spill, is_host_spill,
-        q_host_spill_nbytes, release_host_spill, release_q_slice,
-        should_use_disk_q_spill, slice_host_spill, tier_pin_policy,
+        is_disk_spill, is_host_spill,
+        q_host_spill_nbytes, release_host_spill,
     )
     from common.gpu_utils import shared_device_room
+    from common.q_sweep import allocate_q_spill_output, staged_q_sweep
     from file_io.restart_bundle import is_disk_v_source
     from symmetry_maps import QirrOperator
     from lxkit import memory
@@ -722,89 +682,36 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         slice_bytes = (max(n_can, n_packed) ** 2 * int(v_dtype.itemsize)) // max(1, ranks)
         live_room = int(shared_device_room("coulomb wedge pack 1q"))
         overlap = bool(live_room >= int(need) + 2 * int(slice_bytes))
-        flush_before_h2d = bool(slice_bytes >= int(PINNED_BURST_FLUSH_BYTES))
         _in_is_disk = is_disk_spill(V_selected)
-        _is_cpu_pack = all(
-            getattr(d, "platform", "cpu") == "cpu" for d in v_sh.mesh.local_devices
-        )
         _pack_qm_bytes = float(nq) * float(n_packed * n_packed * int(v_dtype.itemsize)) / float(max(1, ranks))
-        _pack_host_budget = None
-        if (not _in_is_disk) and disk_q_spill_policy() == "auto" and tier_pin_policy() == "auto" and not _is_cpu_pack:
-            try:
-                from common.gpu_utils import host_bytes_per_process as _hbp
-                _pack_host_budget = float(_hbp(0.80))
-            except Exception:
-                _pack_host_budget = None
         _pack_live_host = (
             0.0 if (consume or _in_is_disk)
             else float(-agreed_chunk(-int(q_host_spill_nbytes(V_selected))))
         )
-        _use_disk_pack = bool(
-            _in_is_disk
-            or should_use_disk_q_spill(
-                qm_bytes=_pack_qm_bytes,
-                host_budget_bytes=_pack_host_budget,
-                live_host_bytes=_pack_live_host,
-                is_cpu=_is_cpu_pack,
-            )
+        packed_host = allocate_q_spill_output(
+            (nq, n_packed, n_packed), v_dtype, v_sh,
+            qm_bytes=_pack_qm_bytes, live_host_bytes=_pack_live_host,
+            host_fraction=0.80, force_disk=(True if _in_is_disk else None),
+            source_hint=(V_selected, getattr(meta, "tmp_dir", None)),
+            tag="vq_packed",
         )
-        if _use_disk_pack:
-            _vs_sdir = (
-                getattr(V_selected, "scratch_dir", None)
-                or getattr(V_selected, "_scratch_dir", None)
-                or getattr(getattr(V_selected, "_scratch", None), "scratch_dir", None)
-                or (
-                    os.path.dirname(os.path.abspath(os.fspath(V_selected.path)))
-                    if getattr(V_selected, "path", None)
-                    else None
-                )
-                or getattr(meta, "tmp_dir", None)
-            )
-            packed_host = allocate_q_disk_spill(
-                (nq, n_packed, n_packed), v_dtype, v_sh,
-                scratch_dir=_vs_sdir,
-                tag="vq_packed",
-            )
-        else:
-            packed_host = allocate_q_host_spill((nq, n_packed, n_packed), v_dtype, v_sh)
         from .v_q_g_flat import _valid_vq_gpu_stats
         in_stats = _valid_vq_gpu_stats(V_selected)
-        prev_vq_keep = None
-        try:
-            with AsyncQHostWriter(disk_spills=[packed_host]) as v_writer:
-                for q in range(nq):
-                    if q > 0 and flush_before_h2d:
-                        v_writer.flush()
-                        if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
-                            prev_vq_keep.delete()
-                        prev_vq_keep = None
-                    v_q = slice_host_spill(V_selected, q, q + 1)
-                    if consume and is_host_spill(V_selected):
-                        release_q_slice(V_selected, q, q + 1)
-                    if q > 0 and not flush_before_h2d:
-                        v_writer.flush()
-                        if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
-                            prev_vq_keep.delete()
-                        prev_vq_keep = None
-                    v_pk = compiled_1q(v_q)
-                    if isinstance(v_q, jax.Array) and not v_q.is_deleted():
-                        if not overlap:
-                            jax.block_until_ready(v_pk)
-                            v_q.delete()
-                        else:
-                            prev_vq_keep = v_q
-                    del v_q
-                    v_writer.submit(packed_host, q, v_pk, delete=True, overlap=overlap)
-                    del v_pk
-                v_writer.flush()
-                if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
-                    prev_vq_keep.delete()
-                prev_vq_keep = None
-        except BaseException:
-            if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
-                prev_vq_keep.delete()
-            release_host_spill(packed_host)
-            raise
+
+        def _pack_step(chunk_in, _qc, _pc, _reload):
+            v_pk = compiled_1q(chunk_in[0])
+            if not overlap:
+                jax.block_until_ready(v_pk)
+            return v_pk
+
+        staged_q_sweep(
+            range(nq), mesh_xy=v_sh.mesh, batch_q=1,
+            inputs=(V_selected,),
+            consume_inputs=(frozenset({0}) if consume else frozenset()),
+            outputs=(packed_host,),
+            step_fn=_pack_step,
+            overlap_d2h=overlap,
+        )
         if consume and _in_is_disk:
             release_host_spill(V_selected)
         packed_host._vq_packed_basis = basis
@@ -964,72 +871,55 @@ def _host_spill_per_parent_finite_stats(values) -> np.ndarray:
         ), axis=0)
 
     from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers, all_gather_processes, is_disk_spill
+    from common.collectives import _host_copy_workers, all_gather_processes, iter_q_spill_slots
 
     nq = int(values.shape[0])
     n_bad_loc = np.zeros((nq,), dtype=np.float64)
     n_nan_loc = np.zeros((nq,), dtype=np.float64)
     max_abs_loc = np.zeros((nq,), dtype=np.float64)
     n_workers = _host_copy_workers()
-
-    if is_disk_spill(values):
-        values.flush(agree=True)
-        for q in range(nq):
-            if q + 1 < nq:
-                values.prefetch(q + 1)
-            slot = values.get_slot_host(q, agree=True)
+    pool: ThreadPoolExecutor | None = None
+    try:
+        for q, (slot,) in iter_q_spill_slots(values, flush_in=True, skip_missing=True):
             if not slot:
                 continue
+            q_tasks: list[np.ndarray] = []
+            q_bytes = 0
             for buf in slot.values():
                 arr = np.asarray(buf)
                 if not arr.size:
                     continue
-                nb_i, nn_i, m_val = _finite_max_abs_slice(arr)
+                q_bytes += int(arr.nbytes)
+                if n_workers > 1 and arr.nbytes >= (4 << 20):
+                    if arr.ndim >= 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
+                        n_rows = int(arr.shape[1])
+                        step = (n_rows + min(n_workers, n_rows) - 1) // min(n_workers, n_rows)
+                        for r0 in range(0, n_rows, step):
+                            q_tasks.append(arr[:, r0:min(n_rows, r0 + step)])
+                    elif arr.ndim >= 1 and arr.shape[0] > 1:
+                        n_rows = int(arr.shape[0])
+                        step = (n_rows + min(n_workers, n_rows) - 1) // min(n_workers, n_rows)
+                        for r0 in range(0, n_rows, step):
+                            q_tasks.append(arr[r0:min(n_rows, r0 + step)])
+                    else:
+                        q_tasks.append(arr)
+                else:
+                    q_tasks.append(arr)
+            if pool is None and len(q_tasks) > 1 and n_workers > 1 and q_bytes >= (4 << 20):
+                pool = ThreadPoolExecutor(max_workers=min(n_workers, len(q_tasks)))
+            results = (
+                list(pool.map(_finite_max_abs_slice, q_tasks))
+                if (pool is not None and len(q_tasks) > 1)
+                else [_finite_max_abs_slice(v) for v in q_tasks]
+            )
+            for nb_i, nn_i, m_val in results:
                 n_bad_loc[q] += float(nb_i)
                 n_nan_loc[q] += float(nn_i)
                 if m_val > max_abs_loc[q]:
                     max_abs_loc[q] = m_val
-    else:
-        tasks: list[tuple[int, np.ndarray]] = []
-        total_bytes = 0
-        for q in range(nq):
-            slot = values.q_shards[q]
-            if slot is None:
-                continue
-            for buf in slot.values():
-                arr = np.asarray(buf)
-                if not arr.size:
-                    continue
-                total_bytes += int(arr.nbytes)
-                if n_workers > 1 and arr.nbytes >= (4 << 20):
-                    if arr.ndim >= 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
-                        n_rows = int(arr.shape[1])
-                        n_chunks = min(n_workers, n_rows)
-                        step = (n_rows + n_chunks - 1) // n_chunks
-                        for r0 in range(0, n_rows, step):
-                            tasks.append((q, arr[:, r0:min(n_rows, r0 + step)]))
-                    elif arr.ndim >= 1 and arr.shape[0] > 1:
-                        n_rows = int(arr.shape[0])
-                        n_chunks = min(n_workers, n_rows)
-                        step = (n_rows + n_chunks - 1) // n_chunks
-                        for r0 in range(0, n_rows, step):
-                            tasks.append((q, arr[r0:min(n_rows, r0 + step)]))
-                    else:
-                        tasks.append((q, arr))
-                else:
-                    tasks.append((q, arr))
-
-        if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
-            with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
-                results = list(pool.map(_finite_max_abs_slice, (v for _, v in tasks)))
-        else:
-            results = [_finite_max_abs_slice(v) for _, v in tasks]
-
-        for (q, _), (nb_i, nn_i, m_val) in zip(tasks, results):
-            n_bad_loc[q] += float(nb_i)
-            n_nan_loc[q] += float(nn_i)
-            if m_val > max_abs_loc[q]:
-                max_abs_loc[q] = m_val
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     gathered = np.asarray(
         all_gather_processes(np.stack((n_bad_loc, n_nan_loc, max_abs_loc), axis=0)),
@@ -1067,6 +957,9 @@ def _reciprocity_strip_stats(
                     best_dev = d_val
         elif n_flat is not None:
             sub_n = n_flat[off:off + tile_elems]
+            sn_val = float(np.max(np.abs(sub_n)))
+            if sn_val > best_scale:
+                best_scale = sn_val
             d_val = float(np.max(np.abs(sub_q - np.conj(sub_n))))
             if d_val > best_dev:
                 best_dev = d_val
@@ -1074,106 +967,80 @@ def _reciprocity_strip_stats(
 
 
 def _host_spill_whole_zone_reciprocity(values, kgrid) -> tuple[float, float]:
-    """Exact full-BZ ``(max|V(q) - conj(V(-q))|, max|V(q)|)`` on host ``QHostSpill`` (0 B GPU).
+    """Exact full-BZ ``(max|V(q) - conj(V(-q))|, max|V(q)|)`` on ``QSpillBase`` (0 B GPU).
 
-    Streams 16 MiB row strips across worker threads (zero full-shard temp allocs).
+    Streams 16 MiB row strips across worker threads with 1-slot disk prefetch.
     """
     from concurrent.futures import ThreadPoolExecutor
-    from common.collectives import _host_copy_workers, all_gather_processes, is_disk_spill
+    from common.collectives import _host_copy_workers, all_gather_processes, as_q_spill_view
     from symmetry_maps import q_negation_index
 
+    v_view = as_q_spill_view(values)
+    v_view.flush(agree=True)
     neg = np.asarray(q_negation_index(tuple(int(v) for v in kgrid)), dtype=np.int64)
-    nq = int(values.shape[0])
+    nq = int(v_view.shape[0])
+    pair_qs = [q for q in range(nq) if q <= int(neg[q])]
     n_workers = _host_copy_workers()
     strip_bytes = 16 << 20
-
     dev_loc = 0.0
     scale_loc = 0.0
-    if is_disk_spill(values):
-        values.flush(agree=True)
-        for q in range(nq):
+    pool: ThreadPoolExecutor | None = None
+    try:
+        if pair_qs and v_view.slot_valid(pair_qs[0]):
+            v_view.prefetch(pair_qs[0])
+        for idx, q in enumerate(pair_qs):
+            if not v_view.slot_valid(q):
+                continue
+            slot_q = v_view.get_slot_host(q, agree=True)
             qn = int(neg[q])
-            if q > qn:
-                continue
-            slot_q = values.get_slot_host(q, agree=True)
-            if not slot_q:
-                continue
             is_self = (q == qn)
-            slot_n = None if is_self else values.get_slot_host(qn, agree=True)
+            slot_n = (
+                None if (is_self or not v_view.slot_valid(qn))
+                else v_view.get_slot_host(qn, agree=True)
+            )
+            if idx + 1 < len(pair_qs) and v_view.slot_valid(pair_qs[idx + 1]):
+                v_view.prefetch(pair_qs[idx + 1])
+            q_tasks: list[tuple[np.ndarray, np.ndarray | None, bool]] = []
+            q_bytes = 0
             for dev, buf_q in slot_q.items():
                 arr_q = np.asarray(buf_q)
                 if not arr_q.size:
                     continue
+                q_bytes += int(arr_q.nbytes)
                 arr_n = (
                     np.asarray(slot_n[dev])
                     if (not is_self and slot_n is not None and dev in slot_n)
                     else None
                 )
-                d_val, s_val = _reciprocity_strip_stats(arr_q, arr_n, is_self)
+                if arr_q.ndim >= 2 and arr_q.shape[0] == 1 and arr_q.shape[1] > 1:
+                    n_rows = int(arr_q.shape[1])
+                    step = max(1, strip_bytes // max(1, int(arr_q.nbytes) // n_rows))
+                    for r0 in range(0, n_rows, step):
+                        r1 = min(n_rows, r0 + step)
+                        q_tasks.append((arr_q[:, r0:r1], None if arr_n is None else arr_n[:, r0:r1], is_self))
+                elif arr_q.ndim >= 1 and arr_q.shape[0] > 1:
+                    n_rows = int(arr_q.shape[0])
+                    step = max(1, strip_bytes // max(1, int(arr_q.nbytes) // n_rows))
+                    for r0 in range(0, n_rows, step):
+                        r1 = min(n_rows, r0 + step)
+                        q_tasks.append((arr_q[r0:r1], None if arr_n is None else arr_n[r0:r1], is_self))
+                else:
+                    q_tasks.append((arr_q, arr_n, is_self))
+            if pool is None and len(q_tasks) > 1 and n_workers > 1 and q_bytes >= (4 << 20):
+                pool = ThreadPoolExecutor(max_workers=min(n_workers, len(q_tasks)))
+            results = (
+                list(pool.map(lambda t: _reciprocity_strip_stats(*t), q_tasks))
+                if (pool is not None and len(q_tasks) > 1)
+                else [_reciprocity_strip_stats(*t) for t in q_tasks]
+            )
+            for d_val, s_val in results:
                 if d_val > dev_loc:
                     dev_loc = d_val
                 if s_val > scale_loc:
                     scale_loc = s_val
-                if arr_n is not None and arr_n.size:
-                    _, s_n = _reciprocity_strip_stats(arr_n, None, False)
-                    if s_n > scale_loc:
-                        scale_loc = s_n
-    else:
-        tasks: list[tuple[np.ndarray, np.ndarray | None, bool]] = []
-        total_bytes = 0
-        for q in range(nq):
-            slot_q = values.q_shards[q]
-            if slot_q is None:
-                continue
-            qn = int(neg[q])
-            slot_n = values.q_shards[qn]
-            for dev, buf_q in slot_q.items():
-                arr_q = np.asarray(buf_q)
-                if not arr_q.size:
-                    continue
-                total_bytes += int(arr_q.nbytes)
-                is_self = (q == qn)
-                arr_n = (
-                    np.asarray(slot_n[dev])
-                    if (not is_self and q < qn and slot_n is not None and dev in slot_n)
-                    else None
-                )
-                if arr_q.ndim >= 2 and arr_q.shape[0] == 1 and arr_q.shape[1] > 1:
-                    n_rows = int(arr_q.shape[1])
-                    row_bytes = max(1, int(arr_q.nbytes) // n_rows)
-                    step = max(1, strip_bytes // row_bytes)
-                    for r0 in range(0, n_rows, step):
-                        r1 = min(n_rows, r0 + step)
-                        tasks.append((
-                            arr_q[:, r0:r1],
-                            None if arr_n is None else arr_n[:, r0:r1],
-                            is_self,
-                        ))
-                elif arr_q.ndim >= 1 and arr_q.shape[0] > 1:
-                    n_rows = int(arr_q.shape[0])
-                    row_bytes = max(1, int(arr_q.nbytes) // n_rows)
-                    step = max(1, strip_bytes // row_bytes)
-                    for r0 in range(0, n_rows, step):
-                        r1 = min(n_rows, r0 + step)
-                        tasks.append((
-                            arr_q[r0:r1],
-                            None if arr_n is None else arr_n[r0:r1],
-                            is_self,
-                        ))
-                else:
-                    tasks.append((arr_q, arr_n, is_self))
-
-        if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
-            with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
-                results = list(pool.map(lambda t: _reciprocity_strip_stats(*t), tasks))
-        else:
-            results = [_reciprocity_strip_stats(*t) for t in tasks]
-
-        for d_val, s_val in results:
-            if d_val > dev_loc:
-                dev_loc = d_val
-            if s_val > scale_loc:
-                scale_loc = s_val
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     gathered = np.asarray(
         all_gather_processes(np.asarray([dev_loc, scale_loc], dtype=np.float64)),
@@ -1469,7 +1336,7 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
         from symmetry_maps import QirrTables, QirrOperator, q_negation_index
         from common.collectives import (
             device_put_process_local, device_put_process_local_cached,
-            is_host_spill, slice_host_spill,
+            is_disk_spill, is_host_spill, slice_host_spill,
         )
         from jax.sharding import NamedSharding, PartitionSpec as P
         from lxkit import memory
@@ -1619,20 +1486,31 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
 
             pair_diff = 0.0
             pair_scale = max_abs
-            for q_i in range(int(operator.n_full)):
-                neg_i = int(negative[q_i])
-                if q_i > neg_i:
-                    continue
+            v_is_disk = is_disk_spill(values)
+            pairs = [
+                (q_i, int(negative[q_i]))
+                for q_i in range(int(operator.n_full))
+                if q_i <= int(negative[q_i])
+            ]
+            if v_is_disk and pairs:
+                values.prefetch(int(operator.irr_idx[pairs[0][0]]))
+            for idx, (q_i, neg_i) in enumerate(pairs):
                 fwd = _unfold_one(q_i)
+                if v_is_disk and q_i != neg_i:
+                    values.prefetch(int(operator.irr_idx[neg_i]))
                 rev = None
                 try:
                     if q_i == neg_i:
+                        if v_is_disk and idx + 1 < len(pairs):
+                            values.prefetch(int(operator.irr_idx[pairs[idx + 1][0]]))
                         if jnp.iscomplexobj(fwd):
                             d_val = float(np.asarray(jax.device_get(2.0 * jnp.max(jnp.abs(jnp.imag(fwd))))))
                             if d_val > pair_diff:
                                 pair_diff = d_val
                     else:
                         rev = _unfold_one(neg_i)
+                        if v_is_disk and idx + 1 < len(pairs):
+                            values.prefetch(int(operator.irr_idx[pairs[idx + 1][0]]))
                         d_val = float(np.asarray(jax.device_get(jnp.max(jnp.abs(fwd - jnp.conj(rev))))))
                         if d_val > pair_diff:
                             pair_diff = d_val

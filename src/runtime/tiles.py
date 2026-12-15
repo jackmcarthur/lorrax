@@ -12,30 +12,52 @@ listed under "Not yet conforming" in docs/architecture/decisions.md
 (the fixed-tile ruling); each converts to :func:`tile_units`.
 """
 
+import math
+
 #: Per-rank bytes of one tile's scaling set.
 TILE_BYTES = 1 << 30
-#: Bounds for budget-scaled tile caps (:func:`scaled_tile_bytes`).
+#: Bounds for budget-scaled tile caps (:func:`static_cap_bytes` / :func:`scaled_tile_bytes`).
 MIN_SCALED_TILE_BYTES = 512 << 20
 MAX_SCALED_TILE_BYTES = 4 << 30
 
 
+def static_cap_bytes(fraction: float = 0.03, *, floor: int = MIN_SCALED_TILE_BYTES,
+                     ceil: int = MAX_SCALED_TILE_BYTES, budget_bytes: float | int | None = None,
+                     snap: bool = True, default: int | None = None) -> int:
+    """Compile-safe static budget cap (reads ``lxkit.memory.run().get('budget')`` only; zero collectives)."""
+    from lxkit import memory
+    lo, hi = max(1, int(floor)), max(max(1, int(floor)), int(ceil))
+    raw_b = memory.run().get("budget") if budget_bytes is None else (None if isinstance(budget_bytes, bool) else budget_bytes)
+    try:
+        b = None if raw_b is None else float(raw_b)
+    except (TypeError, ValueError):
+        b = None
+    if b is None or math.isnan(b) or b <= 0.0:
+        return lo if default is None else int(default)
+    if math.isinf(b):
+        return hi
+    raw = float(fraction) * b
+    return memory.snap_pow2_bucket(raw, floor=lo, ceil=hi) if snap else max(lo, min(hi, int(raw)))
+
+
 def scaled_tile_bytes(budget_bytes: float | int | None) -> int:
-    """Budget-aware tile bound: ``clamp(int(0.03 * budget_bytes), 512 MiB, 4 GiB)``.
-
-    Returns :data:`TILE_BYTES` when ``budget_bytes`` is ``None`` or non-positive.
-    """
-    if budget_bytes is None or float(budget_bytes) <= 0.0:
-        return int(TILE_BYTES)
-    raw = int(0.03 * float(budget_bytes))
-    return max(MIN_SCALED_TILE_BYTES, min(MAX_SCALED_TILE_BYTES, raw))
+    """Budget-aware tile bound: ``clamp(int(0.03 * budget_bytes), 512 MiB, 4 GiB)``."""
+    return static_cap_bytes(0.03, budget_bytes=0 if budget_bytes is None else budget_bytes, snap=False, default=int(TILE_BYTES))
 
 
-def tile_units(per_unit_bytes: float, n_units: int, *, floor: int = 1) -> int:
-    """Units per tile: the most whose ``units · per_unit_bytes`` fits
-    :data:`TILE_BYTES`, at least ``floor`` and at most ``n_units``."""
+def tile_units(per_unit_bytes: float, n_units: int, *, floor: int = 1,
+               cap_bytes: int | None = None, balanced: bool = False, multiple: int = 1) -> int:
+    """Units per tile fitting ``cap_bytes`` (default :data:`TILE_BYTES`), in ``[min(floor, n_units), n_units]``."""
     n_units = int(n_units)
-    fit = int(TILE_BYTES // max(float(per_unit_bytes), 1.0))
-    return max(min(int(floor), n_units), min(n_units, fit))
+    if n_units < 1:
+        return 0
+    cap = int(TILE_BYTES if cap_bytes is None else cap_bytes)
+    raw = max(min(int(floor), n_units), min(n_units, int(max(0, cap) // max(float(per_unit_bytes), 1.0))))
+    m = max(1, int(multiple))
+    if not balanced:
+        return max(min(int(floor), n_units), (raw // m) * m) if (m > 1 and raw < n_units) else raw
+    width = -(-n_units // (-(-n_units // max(1, raw))))
+    return min(n_units, -(-width // m) * m) if (m > 1 and width < n_units) else width
 
 
 def tile_plan(per_unit_bytes: float, n_units: int) -> tuple[int, tuple[int, ...]]:
@@ -60,3 +82,14 @@ def tile_plan(per_unit_bytes: float, n_units: int) -> tuple[int, tuple[int, ...]
     width = -(-n_units // n_tiles)
     starts = tuple(min(j * width, n_units - width) for j in range(n_tiles))
     return width, starts
+
+
+__all__ = [
+    "TILE_BYTES",
+    "MIN_SCALED_TILE_BYTES",
+    "MAX_SCALED_TILE_BYTES",
+    "static_cap_bytes",
+    "scaled_tile_bytes",
+    "tile_units",
+    "tile_plan",
+]

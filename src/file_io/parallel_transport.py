@@ -39,7 +39,6 @@ from common.parallel_transport import (
 from common.log import get_logger, message as log_message
 from common.wfn_layout import band_sphere_spec
 from file_io.slab_io import SlabIO
-from distrib_la import eigh_local
 
 log = get_logger(__name__)
 
@@ -885,7 +884,6 @@ __all__ = [
     "SINGULAR_VALUES_DATASET",
     "VELOCITY_DFT_DATASET",
     "complete_velocity_validation",
-    "line_index_table",
     "link_symmetry_reduction_applies",
     "stored_link_steps",
     "wfn_link_stencil",
@@ -893,7 +891,6 @@ __all__ = [
     "load_full_bz_links",
     "load_link_singular_values",
     "load_parallel_transport_tensor",
-    "transported_frame",
     "validate_parallel_transport_artifact",
     "write_parallel_transport_artifact",
     "write_velocity_validation",
@@ -1955,80 +1952,6 @@ def _dagger(matrices):
     return jnp.swapaxes(jnp.conj(matrices), -1, -2)
 
 
-def line_index_table(
-    forward_neighbors: np.ndarray,
-    direction: int,
-    extent: int,
-) -> np.ndarray:
-    """Return ``(n_lines, extent)`` full-BZ ids of every ``+b_i`` cycle.
-
-    The mesh is a torus, so repeatedly following one elementary step
-    partitions the full BZ into ``nk/extent`` disjoint cycles of exactly
-    ``extent`` points.  This is a host-side O(nk) integer walk over the
-    stored neighbour table, so it makes no assumption about how the full-BZ
-    rows happen to be flattened.  It REFUSES on anything that is not that
-    partition, because a short or overlapping cycle would silently make the
-    transported frame multi-valued.
-    """
-    plus = np.asarray(forward_neighbors, dtype=np.int64)
-    idir = int(direction)
-    n = int(extent)
-    if plus.ndim != 2 or plus.shape[1] != 3:
-        raise ValueError(
-            f"forward_neighbors must be (nk, 3); got {plus.shape}")
-    if not 0 <= idir < 3:
-        raise ValueError(f"direction must be 0, 1 or 2; got {direction}")
-    nk = int(plus.shape[0])
-    if n <= 0 or nk % n:
-        raise ValueError(
-            f"direction {idir} extent {n} does not divide nk={nk}")
-    seen = np.zeros(nk, dtype=bool)
-    lines = []
-    for start in range(nk):
-        if seen[start]:
-            continue
-        line = [start]
-        seen[start] = True
-        node = start
-        for _ in range(n - 1):
-            node = int(plus[node, idir])
-            if seen[node]:
-                raise ValueError(
-                    f"direction {idir} cycle through k={start} closes after "
-                    f"{len(line)} of {n} steps; the neighbour table is not a "
-                    "uniform torus")
-            line.append(node)
-            seen[node] = True
-        if int(plus[node, idir]) != start:
-            raise ValueError(
-                f"direction {idir} cycle through k={start} does not close "
-                f"after {n} steps")
-        lines.append(line)
-    return np.asarray(lines, dtype=np.int64)
-
-
-def _sharded_identity_stack(n_lines: int, nb: int, dtype, mesh):
-    """Allocate ``(n_lines, nb, nb)`` identity directly at ``P(None, 'x', 'y')``."""
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    line_sharding = NamedSharding(mesh, P(None, "x", "y"))
-    if nb % px != 0 or nb % py != 0:
-        return jax.jit(
-            lambda: jnp.broadcast_to(jnp.eye(nb, dtype=dtype), (n_lines, nb, nb)),
-            out_shardings=line_sharding,
-        )()
-    nbx, nby = nb // px, nb // py
-
-    def _make():
-        m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
-        n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
-        eye_tile = (m_idx[:, None] == n_idx[None, :]).astype(dtype)
-        return jnp.broadcast_to(eye_tile[None, :, :], (n_lines, nbx, nby))
-
-    return jax.jit(jax.shard_map(
-        _make, mesh=mesh, in_specs=(),
-        out_specs=P(None, "x", "y"), check_vma=False))()
-
-
 @lru_cache(maxsize=None)
 def _sharded_dagger_kernel(mesh, ndim: int, nb: int):
     """Cached P2P ``ppermute`` conjugate-transpose for ``(..., nb, nb)`` on ``P(..., 'x', 'y')``."""
@@ -2086,147 +2009,6 @@ def _add_pad_identity_links(links, nb_logical: int, mesh):
     idx = jnp.arange(nb_storage, dtype=jnp.int32)
     pad_diag = ((idx >= nb)[:, None] & (idx[:, None] == idx[None, :]))[None, None]
     return links + pad_diag.astype(links.dtype)
-
-
-def transported_frame(
-    links_direction,
-    forward_neighbors: np.ndarray,
-    direction: int,
-    extent: int,
-    *,
-    mesh,
-    band_matmul,
-) -> tuple[jax.Array, float]:
-    """Return the frame parallel-transported along one reduced direction.
-
-    All ``(n_lines, nb, nb)`` and ``(nk, nb, nb)`` intermediates — including
-    the holonomy ``S``, its Hermitian eigensolve via ``distrib_la``, the
-    per-step twist factors, and the output frame ``U`` — stay 2D-sharded at
-    ``P(None, 'x', 'y')`` from allocation to return (zero ``O(nk * nb^2)``
-    replication on any rank).
-    """
-    import distrib_la
-    from lxkit import ordered_psum
-
-    links = jnp.asarray(links_direction)
-    order = line_index_table(forward_neighbors, direction, extent)
-    n_lines, n = order.shape
-    nk, nb = int(links.shape[0]), int(links.shape[-1])
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    line_sharding = NamedSharding(mesh, P(None, "x", "y"))
-    can_shard_2d = (nb % px == 0 and nb % py == 0)
-
-    eye_stack = _sharded_identity_stack(n_lines, nb, links.dtype, mesh)
-    frames = [eye_stack]
-    for step in range(1, n):
-        step_links = links[order[:, step - 1]]
-        frames.append(band_matmul(_sharded_dagger(step_links, mesh), frames[-1]))
-    last_links = links[order[:, n - 1]]
-    holonomy = band_matmul(_sharded_dagger(last_links, mesh), frames[-1])
-    holonomy = jax.lax.with_sharding_constraint(holonomy, line_sharding)
-
-    if can_shard_2d:
-        nbx, nby = nb // px, nb // py
-        S_dag = _sharded_dagger(holonomy, mesh)
-
-        def _combo_and_defect(s_loc, sd_loc):
-            herm = 0.5 * (s_loc + sd_loc)
-            aherm = (s_loc - sd_loc) / 2.0j
-            h_combo = herm + 0.7548 * aherm
-            m_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
-            n_idx = jax.lax.axis_index("y") * nby + jnp.arange(nby, dtype=jnp.int32)
-            eye_tile = (m_idx[:, None] == n_idx[None, :]).astype(s_loc.dtype)
-            loc_max = jnp.max(jnp.abs(s_loc - eye_tile[None, :, :]))
-            return h_combo, jax.lax.pmax(loc_max, ("x", "y"))
-
-        H_combo, defect_dev = jax.jit(jax.shard_map(
-            _combo_and_defect, mesh=mesh,
-            in_specs=(P(None, "x", "y"), P(None, "x", "y")),
-            out_specs=(P(None, "x", "y"), P()),
-            check_vma=False))(holonomy, S_dag)
-
-        if mesh.size == 1:
-            _values, V = eigh_local(H_combo)
-        else:
-            eigh_plan = distrib_la.plan("eigh", mesh, backend="auto")
-            _values, V = eigh_plan.batched(H_combo)
-        V = jax.lax.with_sharding_constraint(V, line_sharding)
-
-        # theta = angle(diag(V† S V)) via 2D sharded SV = S @ V and O(nb) reduction.
-        SV = band_matmul(holonomy, V)
-
-        def _theta_sharded(v_loc, sv_loc):
-            loc_diag = jnp.sum(jnp.conj(v_loc) * sv_loc, axis=1)  # (n_lines, nby)
-            sum_x = ordered_psum(loc_diag, "x") if px > 1 else loc_diag
-            full_diag = (jax.lax.all_gather(sum_x, "y", axis=1, tiled=True)
-                         if py > 1 else sum_x)
-            return jnp.angle(full_diag)
-
-        theta = jax.jit(jax.shard_map(
-            _theta_sharded, mesh=mesh,
-            in_specs=(P(None, "x", "y"), P(None, "x", "y")),
-            out_specs=P(), check_vma=False))(V, SV)
-
-        V_dag = _sharded_dagger(V, mesh)
-
-        def _scale_cols(v_loc, phase_rep):
-            y0 = jax.lax.axis_index("y") * nby
-            p_loc = jax.lax.dynamic_slice_in_dim(phase_rep, y0, nby, axis=1)
-            return v_loc * p_loc[:, None, :]
-
-        scale_cols_fn = jax.jit(jax.shard_map(
-            _scale_cols, mesh=mesh,
-            in_specs=(P(None, "x", "y"), P()),
-            out_specs=P(None, "x", "y"), check_vma=False))
-
-        # Stream twist step-by-step at P(None, 'x', 'y') — never materializes
-        # a replicated (n, n_lines, nb, nb) twist or U array.
-        twisted_steps = [frames[0]]
-        for t in range(1, n):
-            phase_t = jnp.exp((-1.0j * float(t) / float(n)) * theta)
-            V_scaled = scale_cols_fn(V, phase_t)
-            twist_t = band_matmul(V_scaled, V_dag)
-            twisted_steps.append(band_matmul(frames[t], twist_t))
-
-        from common.collectives import replicate_to_mesh
-        inv_order = replicate_to_mesh(
-            np.argsort(order.T.reshape(-1)).astype(np.int32), mesh)
-
-        def _assemble_U(inv_idx, *step_tiles):
-            stacked_loc = jnp.stack(step_tiles, axis=0)  # (n, n_lines, nbx, nby)
-            flat_loc = stacked_loc.reshape(nk, nbx, nby)
-            return jnp.take(flat_loc, inv_idx, axis=0)
-
-        U = jax.jit(jax.shard_map(
-            _assemble_U, mesh=mesh,
-            in_specs=(P(),) + (P(None, "x", "y"),) * n,
-            out_specs=P(None, "x", "y"), check_vma=False))(inv_order, *twisted_steps)
-        defect = float(jax.device_get(defect_dev))
-        return U, defect
-
-    # Fallback only when nb is not divisible by mesh axes (tiny non-padded unit tests).
-    S = jax.lax.with_sharding_constraint(holonomy, NamedSharding(mesh, P()))
-    eye = jnp.eye(nb, dtype=S.dtype)
-    hermitian = 0.5 * (S + _dagger(S))
-    antihermitian = (S - _dagger(S)) / 2.0j
-    _values, V = eigh_local(hermitian + 0.7548 * antihermitian)
-    theta = jnp.angle(jnp.diagonal(
-        _dagger(V) @ S @ V, axis1=-2, axis2=-1))
-    exponents = -jnp.arange(n, dtype=jnp.float64) / float(n)
-    phase = jnp.exp(1.0j * exponents[:, None, None] * theta[None])
-    twist = jnp.einsum("lij,tlj,lkj->tlik", V, phase, jnp.conj(V),
-                       optimize=True)
-    stack_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
-    twist = jax.lax.with_sharding_constraint(twist, stack_sharding)
-    stacked = jax.lax.with_sharding_constraint(
-        jnp.stack(frames, axis=0), stack_sharding)
-    twisted = make_distributed_band_matmul(mesh, n_batch_axes=2)(
-        stacked, twist)
-    inv_order = jnp.asarray(np.argsort(order.T.reshape(-1)), dtype=jnp.int32)
-    U = jax.lax.with_sharding_constraint(
-        jnp.take(twisted.reshape(nk, nb, nb), inv_order, axis=0), line_sharding)
-    defect = float(jax.device_get(jnp.max(jnp.abs(S - eye[None]))))
-    return U, defect
 
 
 def head_velocity_set(occupations_kn, tol: float = 1.0e-10):

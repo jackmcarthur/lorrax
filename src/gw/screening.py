@@ -3344,30 +3344,6 @@ def _compute_static_w_host_staged(
     return W0_op_host, W0_gamma
 
 
-def _resolve_disk_pole_scratch_dir(
-    *,
-    run_dir: str | None,
-    tensors_filename: str | None,
-) -> str:
-    """Pick a striped scratch directory for ``DiskPoleStore`` (avoiding DVS when possible)."""
-    from file_io.paths import dvs_reason
-
-    run_tmp = os.path.join(os.path.abspath(str(run_dir)), "tmp") if run_dir else None
-    tens_dir = (
-        os.path.dirname(os.path.abspath(str(tensors_filename)))
-        if tensors_filename else None
-    )
-    if run_tmp is not None and tens_dir is not None:
-        if dvs_reason(run_tmp) is not None and dvs_reason(tens_dir) is None:
-            return tens_dir
-        return run_tmp
-    if run_tmp is not None:
-        return run_tmp
-    if tens_dir is not None:
-        return tens_dir
-    return os.path.join(os.getcwd(), "tmp")
-
-
 def compute_screening_host_staged(
     wfns,
     V_q,
@@ -3533,8 +3509,11 @@ def compute_screening_host_staged(
     use_disk_chi0 = bool(getattr(host_plan, "disk_backed_chi0", False))
     chi0_disk_spill = None
     if use_disk_chi0:
-        _chi0_dir = _resolve_disk_pole_scratch_dir(
-            run_dir=run_dir, tensors_filename=tensors_filename,
+        _chi0_dir = collectives.resolve_scratch_dir(
+            os.path.join(os.path.abspath(str(run_dir)), "tmp") if run_dir else None,
+            os.path.dirname(os.path.abspath(str(tensors_filename))) if tensors_filename else None,
+            fallback=os.path.join(os.getcwd(), "tmp"),
+            prefer_non_dvs=True,
         )
         _nat_chi = NamedSharding(mesh_xy, P(None, "x", "y"))
         chi0_disk_spill = collectives.allocate_q_disk_spill(
@@ -3845,8 +3824,11 @@ def compute_screening_host_staged(
                             finalize_disk_gn_ppm_fit,
                             make_disk_pole_scratch_path,
                         )
-                        _pole_dir = _resolve_disk_pole_scratch_dir(
-                            run_dir=run_dir, tensors_filename=tensors_filename,
+                        _pole_dir = collectives.resolve_scratch_dir(
+                            os.path.join(os.path.abspath(str(run_dir)), "tmp") if run_dir else None,
+                            os.path.dirname(os.path.abspath(str(tensors_filename))) if tensors_filename else None,
+                            fallback=os.path.join(os.getcwd(), "tmp"),
+                            prefer_non_dvs=True,
                         )
                         _elems_pole = int(probe_shape[0]) * int(probe_shape[1]) * int(probe_shape[2])
                         _bpe_pole = 8 + 16 * (2 if ordered else 1) + 1

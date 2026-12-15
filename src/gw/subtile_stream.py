@@ -138,8 +138,8 @@ def plan_windows(local_rows, row_bytes, cuts, *, tile_bytes=None):
 
     ``g`` is the orbit block, the most common spacing of the admissible cuts
     (``cuts()``, :func:`orbit_cuts`; called only when one tile does not hold
-    every row), and ``g·max(1, round(tile_rows / g))`` the orbit-aligned size
-    nearest the tile (``tile_bytes`` or :data:`runtime.tiles.TILE_BYTES` over
+    every row), and ``g·max(1, tile_rows // g)`` the orbit-aligned size
+    at most the tile (``tile_bytes`` or :data:`runtime.tiles.TILE_BYTES` over
     ``row_bytes``).
     Spans of at most that size ending on cuts (a longer one where no cut
     allows less) fix the pass count; the window ``R`` is then the shortest
@@ -173,7 +173,7 @@ def plan_windows(local_rows, row_bytes, cuts, *, tile_bytes=None):
             spans.append((start, end - start))
             start = end
         return spans
-    spans = spans_within(g * max(1, int(round(rows / g))))
+    spans = spans_within(g * max(1, int(rows // g)))
     if len(spans) == 1:
         return whole
     # The shortest span bound that keeps the pass count (bisection: the count
@@ -462,35 +462,12 @@ def scan_passes(windows, step, carry):
 
 
 _SLAB_GATHER_TEMP_CAP_BYTES = 512 << 20
-_SLAB_GATHER_CAP_BUCKETS = (512 << 20, 1024 << 20, 2048 << 20)
 
 
 def _slab_gather_temp_cap_bytes(room_bytes: float | None = None) -> int:
-    """Budget-aware band-gather strip cap quantized to ``{512 MiB, 1 GiB, 2 GiB}``.
-
-    Sizes strictly from the static agreed run budget
-    (``lxkit.memory.run().get("budget", 0.0)``) — NEVER calling
-    ``lxkit.memory.room()`` (which runs a synchronous multi-rank collective
-    and is illegal inside ``@jax.jit`` / ``shard_map`` traced bodies).
-    """
-    budget = room_bytes
-    if budget is None:
-        try:
-            from lxkit import memory as _lx_mem
-            run_info = _lx_mem.run()
-            if run_info:
-                budget = float(run_info.get("budget", 0.0) or 0.0)
-        except (KeyError, RuntimeError, TypeError, ValueError):
-            budget = None
-    floor = int(_SLAB_GATHER_TEMP_CAP_BYTES)
-    if budget is not None and float(budget) > 0.0:
-        target = int(0.03 * float(budget))
-        chosen = _SLAB_GATHER_CAP_BUCKETS[0]
-        for bucket in _SLAB_GATHER_CAP_BUCKETS:
-            if target >= bucket:
-                chosen = bucket
-        return max(floor, chosen)
-    return floor
+    """Compile-safe budget-aware band-gather strip cap in ``{512 MiB, 1 GiB, 2 GiB}``."""
+    from runtime.tiles import static_cap_bytes
+    return static_cap_bytes(0.03, floor=_SLAB_GATHER_TEMP_CAP_BYTES, ceil=2 << 30, budget_bytes=room_bytes)
 
 
 def _chunked_band_gather_to_ns_mu_b(
@@ -2028,9 +2005,10 @@ def select_subtile_2d_grid(
 ):
     """Select the smallest-area 2D ``(n_row, n_col)`` sub-tile grid fitting ``room_bytes``.
 
-    Candidates satisfy ``1 <= n_col <= n_row`` (excluding ``(1, 1)``) and are
-    sorted by ``(n_row * n_col, n_col, n_row)`` so total sub-tile count and
-    outer column gathers are minimized first.
+    Enumerates all ``(n_row, n_col)`` in ``1..max_r x 1..max_c`` excluding
+    ``(1, 1)``, sorted by ``(n_row * n_col, abs(n_row - n_col), n_col, n_row)``
+    so total sub-tile count is minimized first, balanced grids are preferred,
+    and ties break toward fewer outer column gathers (``n_col <= n_row``).
 
     Guards:
       - Minimum sub-tile width: require ``s_mu * ns >= min_subtile_width`` and
@@ -2072,18 +2050,12 @@ def select_subtile_2d_grid(
     max_r = min(cap, L_r if max_row_slabs is None else min(L_r, max(1, int(max_row_slabs))))
     max_c = min(cap, L_c if max_col_slabs is None else min(L_c, max(1, int(max_col_slabs))))
     base_target = float(safety) * room
-    if max_r == 1 and max_c >= 2:
-        candidates = sorted(
-            (n_col, n_col, 1)
-            for n_col in range(2, max_c + 1)
-        )
-    else:
-        candidates = sorted(
-            (n_row * n_col, n_col, n_row)
-            for n_col in range(1, max_c + 1)
-            for n_row in range(n_col, max_r + 1)
-            if not (n_row == 1 and n_col == 1)
-        )
+    candidates = sorted(
+        (n_row * n_col, abs(n_row - n_col), n_col, n_row)
+        for n_row in range(1, max_r + 1)
+        for n_col in range(1, max_c + 1)
+        if not (n_row == 1 and n_col == 1)
+    )
     passes: list[tuple[float, float]] = []
     if headroom_target_bytes is not None:
         ht = float(headroom_target_bytes)
@@ -2092,7 +2064,7 @@ def select_subtile_2d_grid(
     passes.append((base_target, room))
 
     for target, verify_cap in passes:
-        for _area, n_col, n_row in candidates:
+        for _area, _diff, n_col, n_row in candidates:
             if max_area is not None and (n_row * n_col > max_area or (1 + n_col) > max_c_summa):
                 continue
             s_mu = max(1, int(math.ceil(L_r / n_row)))

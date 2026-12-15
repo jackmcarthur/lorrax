@@ -34,6 +34,55 @@ from isdf.zstore import (
 
 log = get_logger(__name__)
 
+def _route_g_caps(psi_source: str, room_bytes: float | int | None) -> tuple[int, int]:
+    """Return ``(xb_cap, psi_cap)`` in bytes for Stage-0 band chunking."""
+    from runtime.tiles import TILE_BYTES, scaled_tile_bytes
+    if room_bytes is None:
+        xb_cap = TILE_BYTES // 8
+        psi_cap = (TILE_BYTES // 8) if psi_source == 'host' else (TILE_BYTES // 4)
+        return max(1, int(xb_cap)), max(1, int(psi_cap))
+    rb = max(0.0, float(room_bytes))
+    tile_b = scaled_tile_bytes(rb)
+    xb_cap = max(1, min(int(0.0625 * rb), 1 << 30)) if rb > 0.0 else max(1, tile_b // 8)
+    if psi_source == 'host':
+        # Keep host H2D strips <= 256 MiB while still shrinking under tight room_bytes.
+        psi_cap = min(256 << 20, max(1, tile_b // 8))
+    else:
+        psi_cap = max(1, min(int(0.125 * rb), 4 << 30)) if rb > 0.0 else max(1, tile_b // 4)
+    return xb_cap, psi_cap
+
+
+def route_g_parent_chunk_width(
+    *,
+    n_src: int,
+    n_pc: int,
+    ns: int,
+    b: int,
+    ngk_l: int,
+    nb_tot: int,
+    psi_source: str = 'resident',
+    room_bytes: float | int | None = None,
+    min_nb_cap: int = 32,
+) -> int:
+    """Return k-chunked ``n_pc_eff <= min(n_src, n_pc)`` avoiding ``nb_cap < min_nb_cap`` starvation."""
+    n_src_i = max(1, int(n_src))
+    n_pc_i = max(1, min(int(n_pc), n_src_i))
+    target_nb = min(max(1, int(nb_tot)), max(1, int(min_nb_cap)))
+    if n_pc_i <= 1 or target_nb <= 1:
+        return n_pc_i
+    xb_cap, psi_cap = _route_g_caps(psi_source, room_bytes)
+    xb_per_k = max(1, 16 * int(ns) * int(b))
+    psi_per_k = max(1, 16 * int(ns) * max(1, int(ngk_l)))
+    nb_cap_cur = min(xb_cap // (n_pc_i * xb_per_k), psi_cap // (n_pc_i * psi_per_k))
+    if nb_cap_cur >= target_nb:
+        return n_pc_i
+    k_max = max(1, min(xb_cap // (target_nb * xb_per_k), psi_cap // (target_nb * psi_per_k)))
+    if k_max >= n_pc_i:
+        return n_pc_i
+    n_chunks = -(-n_src_i // k_max)
+    return max(1, min(n_pc_i, -(-n_src_i // n_chunks)))
+
+
 def route_g_band_chunk_widths(
     *,
     n_pc: int,
@@ -47,21 +96,21 @@ def route_g_band_chunk_widths(
     equal_windows: bool = False,
     split_lr_psi: bool = False,
     psi_source: str = 'resident',
+    room_bytes: float | int | None = None,
 ) -> tuple[int, int]:
     """Return ``(nb_c_1, nb_c_2)`` Stage-0 band-chunk widths matching :func:`make_route_g_kernel`.
 
-    Caps ``nb_cap`` by both ``X_B`` (``<= TILE_BYTES // 8``) and ``psi_c``:
-    ``<= TILE_BYTES // 4`` on resident/legacy paths, or ``<= TILE_BYTES // 8``
-    (128 MiB) when ``psi_source == 'host'`` so 2 in-flight async H2D chunks +
-    ``conj(psi_c)`` stay ``<= 384 MiB`` (strictly below the 512 MiB model).
+    Caps ``nb_cap`` by both ``X_B`` (``<= tile_b // 8``) and ``psi_c``:
+    ``<= tile_b // 4`` on device/resident paths (scaling with ``scaled_tile_bytes(room_bytes)``
+    when ``room_bytes`` is provided), or ``<= min(256 MiB, tile_b // 8)`` when
+    ``psi_source == 'host'`` (128 MiB default when ``room_bytes is None``) so 2 in-flight
+    async H2D chunks + ``conj(psi_c)`` stay bounded.
     """
-    from runtime.tiles import TILE_BYTES
     xb_per_band = max(1, 16 * int(n_pc) * int(ns) * int(b))
     psi_per_band = max(1, 16 * int(n_pc) * int(ns) * max(1, int(ngk_l)))
     if nb_chunk is None:
-        psi_cap = (TILE_BYTES // 8) if psi_source == 'host' else (TILE_BYTES // 4)
-        nb_cap = max(1, min((TILE_BYTES // 8) // xb_per_band,
-                            psi_cap // psi_per_band))
+        xb_cap, psi_cap = _route_g_caps(psi_source, room_bytes)
+        nb_cap = max(1, min(xb_cap // xb_per_band, psi_cap // psi_per_band))
     else:
         nb_cap = max(1, int(nb_chunk))
     if split_lr_psi:
@@ -1263,6 +1312,7 @@ class RouteGHostPipeline:
         on_grid: bool = False,
         zero_small_spinors: bool = False,
         band_offset: int = 0,
+        room_bytes: float | int | None = None,
     ):
         from common.collectives import device_put_process_local_cached
 
@@ -1299,6 +1349,12 @@ class RouteGHostPipeline:
         self.on_grid = bool(on_grid)
         self.zero_small_spinors = bool(zero_small_spinors)
         self.band_offset = int(band_offset)
+        if nb_chunk is None:
+            self.n_pc = route_g_parent_chunk_width(
+                n_src=self.n_src, n_pc=self.n_pc, ns=self.ns, b=self.b,
+                ngk_l=self.ngk_l, nb_tot=max(self.nb_l_tot, self.nb_r_tot),
+                psi_source='host', room_bytes=room_bytes,
+            )
 
         self.nb_c_1, self.nb_c_2 = route_g_band_chunk_widths(
             n_pc=self.n_pc, ns=self.ns, b=self.b, ngk_l=self.ngk_l,
@@ -1306,6 +1362,7 @@ class RouteGHostPipeline:
             nb_r_tot=(self.nb_r_tot if self.split_lr_psi else None),
             nb_chunk=nb_chunk, equal_windows=self.equal_windows,
             split_lr_psi=self.split_lr_psi, psi_source='host',
+            room_bytes=room_bytes,
         )
         self.p0s = tuple(
             int(v) for v in np.minimum(
@@ -1815,7 +1872,8 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         use_psi_face: bool = False,
                         on_grid: bool = False,
                         zero_small_spinors: bool = False,
-                        band_offset: int = 0):
+                        band_offset: int = 0,
+                        room_bytes: float | int | None = None):
     """Compile-once executable for one μ batch on route G.
 
     Returns ``fn(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt) -> rows``,
@@ -1893,8 +1951,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     n_pc = n_src if n_pc is None else min(int(n_pc), n_src)
     if n_pc < 1:
         raise ValueError(f"make_route_g_kernel: n_pc {n_pc} must be >= 1")
-    # The last parent chunk starts early; its repeated parents rewrite the same rows.
-    p0s = np.minimum(np.arange(-(-n_src // n_pc)) * n_pc, n_src - n_pc).astype(np.int32)
     split_lr_psi = bool(split_lr_psi)
     if split_lr_psi and equal_windows:
         raise ValueError("make_route_g_kernel: split_lr_psi=True requires equal_windows=False")
@@ -1907,9 +1963,10 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     fft_grid_i = tuple(int(v) for v in fft_grid)
     px_i = int(mesh.shape['x'])
     py_i = int(mesh.shape['y'])
+    caps_key = None if room_bytes is None else _route_g_caps('resident', room_bytes)
     key = ('route_g', *spec['spec_key'], int(n_pc), nb_chunk_i,
            nb_l_split_i, split_lr_psi, use_psi_face, on_grid,
-           zero_small_spinors, band_offset_i)
+           zero_small_spinors, band_offset_i, caps_key)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -1937,15 +1994,27 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             nb_l_tot = int(psi_bar.shape[1])
             nb_r_tot = nb_l_tot
 
+        n_pc_eff = (
+            route_g_parent_chunk_width(
+                n_src=n_src, n_pc=n_pc, ns=ns, b=b, ngk_l=ngk_l,
+                nb_tot=max(nb_l_tot, nb_r_tot), psi_source='resident',
+                room_bytes=room_bytes,
+            )
+            if nb_chunk_i is None else n_pc
+        )
+        # The last parent chunk starts early; its repeated parents rewrite the same rows.
+        p0s_eff = np.minimum(
+            np.arange(-(-n_src // n_pc_eff)) * n_pc_eff, n_src - n_pc_eff
+        ).astype(np.int32)
         nb_c_1, nb_c_2 = route_g_band_chunk_widths(
-            n_pc=n_pc, ns=ns, b=b, ngk_l=ngk_l, nb_tot=nb_l_tot,
+            n_pc=n_pc_eff, ns=ns, b=b, ngk_l=ngk_l, nb_tot=nb_l_tot,
             nb_l_split=nb_l_split_i, nb_r_tot=(nb_r_tot if split_lr_psi else None),
             nb_chunk=nb_chunk_i, equal_windows=equal_windows,
-            split_lr_psi=split_lr_psi)
+            split_lr_psi=split_lr_psi, room_bytes=room_bytes)
 
         def source(D, p0):
-            """Steps 1-3 for the n_pc parents from p0, written into the owner's D̃."""
-            sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc, axis=0)
+            """Steps 1-3 for the n_pc_eff parents from p0, written into the owner's D̃."""
+            sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc_eff, axis=0)
             if not use_psi_face:
                 kvecs_p = sl(kvecs)
                 g3_p = sl(g3)
@@ -1962,7 +2031,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     # Zero FFTs, zero direct-DFT phase GEMMs, zero O(nb_face) xb_p_x!
                     return _gather_xb_chunk_from_face(
                         g3, xmu, live, p0, b0, width,
-                        n_pc=n_pc, ns=ns, px=px_i, py=py_i,
+                        n_pc=n_pc_eff, ns=ns, px=px_i, py=py_i,
                         zero_small_spinors=zero_small_spinors,
                         band_offset=band_offset_i)
                 return _eval_xb_via_sphere_fft(
@@ -2011,7 +2080,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                     return acc + d_c, None
 
                 if d_init is None:
-                    d_zero = jnp.zeros((n_pc, ns, b, ns, ngk_l), jnp.complex128)
+                    d_zero = jnp.zeros((n_pc_eff, ns, b, ns, ngk_l), jnp.complex128)
                     init_carry = (d_zero, d_zero) if both else d_zero
                 else:
                     init_carry = d_init
@@ -2049,16 +2118,16 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
 
             # 3. one all-to-all: G split -> μ owners, [L | R] (or [L] for equal_windows) owner-major
             if equal_windows:
-                d = Ds[0].reshape(n_pc, ns, P_ * c, ns, -1)
+                d = Ds[0].reshape(n_pc_eff, ns, P_ * c, ns, -1)
             else:
-                d = jnp.stack(Ds, axis=2).reshape(n_pc, ns, 2, P_, c, ns, -1)
-                d = jnp.moveaxis(d, 3, 2).reshape(n_pc, ns, P_ * 2 * c, ns, -1)
+                d = jnp.stack(Ds, axis=2).reshape(n_pc_eff, ns, 2, P_, c, ns, -1)
+                d = jnp.moveaxis(d, 3, 2).reshape(n_pc_eff, ns, P_ * 2 * c, ns, -1)
             d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
             return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0), None
 
         # The owner's D̃, with the empty sphere slot's zero column built in.
         D = jnp.zeros((n_src, ns, n_lr * c, ns, P_ * ngk_l + 1), jnp.complex128)
-        D, _ = jax.lax.scan(source, D, jnp.asarray(p0s), unroll=1)
+        D, _ = jax.lax.scan(source, D, jnp.asarray(p0s_eff), unroll=1)
         if stop_at == 'source':
             return chk(D)
         return planes_local(D, kvecs, cyl, zt, unf, lt)

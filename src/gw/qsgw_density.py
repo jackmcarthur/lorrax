@@ -531,47 +531,20 @@ class DensityScanPlan(NamedTuple):
 DENSITY_BOX_COPIES = 3
 
 
-def _resolve_agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
-    """Return non-negative process-agreed live device room in bytes, or ``None``."""
-    if room_bytes is not None:
-        if float(room_bytes) < 0.0:
-            return None
-        return max(0, int(room_bytes))
-    from lxkit import memory
-    try:
-        val = int(memory.room(bucketed=False))
-    except (KeyError, RuntimeError):
-        return None
-    except Exception:
-        return None
-    return max(0, int(val))
-
-
 def density_band_chunk(*, n_loc: int, k_tile: int, ns: int,
                        n_grid: int,
                        room_bytes: float | int | None = None) -> int:
-    """Bands per density step, bounded by ``min(TILE_BYTES, 0.25 * agreed_room)``.
-
-    Unchunked, a step holds ``2·K·n_loc·ns·N_r·16`` bytes of boxes: 54 GB
-    per rank at 208 local bands of a 128×128×250 spinor grid, which was the
-    whole Σ Hartree peak of a 148-atom one-node run.  Bands are
-    independent, so the fewest equal chunks whose boxes fit the budget-capped
-    tile run one after another (down to 1 band/chunk under tight budgets);
-    one chunk, this rank's ``n_loc``, when they fit.  Uses process-agreed
-    ``lxkit.memory.room(bucketed=False)`` when available so every rank
-    computes the same chunk.
-    """
-    from runtime.tiles import TILE_BYTES
-    n_loc = max(int(n_loc), 1)
-    agreed_room = _resolve_agreed_room_bytes(room_bytes)
-    cap_bytes = int(TILE_BYTES)
-    if agreed_room is not None:
-        cap_bytes = min(cap_bytes, max(1, int(0.25 * agreed_room)))
-    box = (DENSITY_BOX_COPIES * float(k_tile) * float(ns) * float(n_grid)
-           * 16.0)
-    fit = max(1, min(n_loc, int(cap_bytes // max(box, 1.0))))
-    n_chunks = -(-n_loc // fit)
-    return -(-n_loc // n_chunks)
+    """Balanced bands per density step bounded by ``min(TILE_BYTES, 0.25 * agreed_room)``."""
+    from lxkit import memory
+    from runtime.tiles import TILE_BYTES, tile_units
+    from lxkit import memory as _lx_mem
+    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
+    cap_bytes = (
+        int(TILE_BYTES) if agreed_room is None
+        else memory.room_cap_bytes(0.25, floor=1, ceil=TILE_BYTES, room_bytes=agreed_room, snap=False)
+    )
+    box = DENSITY_BOX_COPIES * float(k_tile) * float(ns) * float(n_grid) * 16.0
+    return tile_units(box, max(int(n_loc), 1), cap_bytes=cap_bytes, balanced=True)
 
 
 def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
@@ -601,12 +574,13 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
     and always for a single k-point.
     """
     from common.wfn_layout import band_sphere_spec
-    from runtime.padding import bounded_partition_tile, padded_axis
+    from runtime.padding import padded_axis
 
     n_k, nb_carrier = int(n_k), int(nb_carrier)
     n_ranks = int(mesh.devices.size)
     nb_rank = nb_carrier // n_ranks
-    agreed_room = _resolve_agreed_room_bytes(room_bytes)
+    from lxkit import memory as _lx_mem
+    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
     room_arg = -1 if agreed_room is None else agreed_room
     whole_rank = density_band_chunk(n_loc=nb_rank, k_tile=1, ns=ns,
                                     n_grid=n_grid, room_bytes=room_arg)
@@ -637,7 +611,7 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
     if agreed_room is not None:
         k_budget = min(k_budget, 0.25 * float(agreed_room))
     k_cap = max(1, int(k_budget // max(step, 1.0)))
-    k_tile = max(1, bounded_partition_tile(n_k, k_cap, 1))
+    k_tile = min(n_k, max(1, -(-n_k // -(-n_k // k_cap))))
     return DensityScanPlan("g_split", n_rot, k_tile, g_carrier,
                            density_band_chunk(n_loc=n_loc, k_tile=k_tile,
                                               ns=ns, n_grid=n_grid,
@@ -756,7 +730,8 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
     p_y = int(mesh.shape["y"])
     n_ranks = int(mesh.shape["x"]) * p_y
     K = int(plan.k_tile)
-    n_tiles = n_k // K
+    n_tiles = -(-n_k // K)
+    pad_k = n_tiles * K - n_k
     nb_rank = nb_carrier // n_ranks
     n_loc = plan.n_rot // n_ranks if plan.route == "g_split" else nb_rank
     field_shape = ((ns, ns, *grid) if return_spin_matrix else
@@ -800,8 +775,13 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
     def body(psi_l, U_l, occ, w, bidx):
         bidx_use = sphere_plan.compact_box_index(bidx) if use_compact else bidx
 
-        def tiles(a):
-            return None if a is None else a.reshape(n_tiles, K, *a.shape[1:])
+        def tiles(a, *, edge: bool = False):
+            if a is None:
+                return None
+            if pad_k > 0:
+                pad_w = ((0, pad_k),) + ((0, 0),) * (a.ndim - 1)
+                a = jnp.pad(a, pad_w, mode="edge" if edge else "constant")
+            return a.reshape(n_tiles, K, *a.shape[1:])
 
         def bands_density(phi_c, f_c, bidx_t):
             """One band chunk's field: compact G-bbox → pruned ifft → weighted contraction."""
@@ -850,14 +830,14 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
         acc0 = jnp.zeros(() if per_k else field_shape, dtype=field_dtype)
         acc, per_k_fields = jax.lax.scan(
             step, acc0, (tiles(psi_l), tiles(U_l), tiles(occ), tiles(w),
-                         tiles(bidx_use)), unroll=1)
+                         tiles(bidx_use, edge=True)), unroll=1)
         # THE ONE REDUCTION.  Every rank holds the density of its own bands
         # summed over every k (or, per_k, stacked by k); nothing crossed the
         # mesh for the field before this line.
         # When ``local_only=True`` (used by multi-subchunk sweeps that defer the
         # single ordered_psum to the end of a k-chunk), keep each device's
         # partial sum on a leading device axis ``P(('x','y'))`` with zero collectives.
-        out = per_k_fields if per_k else acc
+        out = per_k_fields[:n_k] if per_k else acc
         if local_only:
             return out[None]
         # Rank-order sum (lxkit.ordered_psum): the library all-reduce's order follows

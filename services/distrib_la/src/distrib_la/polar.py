@@ -110,9 +110,17 @@ def _direction_input(W, eig, real_rows=None):
     batch = W.ndim >= 3 and W.sharding.is_equivalent_to(
         NamedSharding(eig.mesh, _layout_spec('batch', W.ndim)), W.ndim)
     if face and batch:
-        # One device (P1) holds both layouts, so placement cannot tell them
-        # apart. ``real_rows`` exists only for a batch stack, so a caller
-        # that passes it has declared the batch layout.
+        # One device (P1) holds both layouts, so placement equivalence cannot
+        # tell them apart; inspect an explicit NamedSharding.spec first so a
+        # face-sharded P(..., 'x', 'y') stack stays 'face' and rejects
+        # ``real_rows`` identically on P = 1 and P > 1.
+        spec = getattr(W.sharding, 'spec', None)
+        if isinstance(W.sharding, NamedSharding) and spec is not None:
+            padded = tuple(spec) + (None,) * max(0, W.ndim - len(spec))
+            if len(padded) >= 2 and padded[-2:] == ('x', 'y') and padded[0] != ('x', 'y'):
+                return 'face'
+            if len(padded) >= 3 and padded[0] == ('x', 'y'):
+                return 'batch'
         return 'batch' if real_rows is not None else 'face'
     if face:
         return 'face'

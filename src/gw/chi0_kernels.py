@@ -1130,9 +1130,14 @@ class ChiSubTile2DPlan(SubTile2DGrid):
 
 
 def _chi_row_bytes_for(*, nk: int, nk_in: int, nb_full: int, ns: int,
-                       n_out: int, greens: int, nu: int) -> int:
+                       n_out: int, greens: int, nu: int,
+                       n_q_out: int | None = None,
+                       direct_stream: bool = False,
+                       q_store: bool = False) -> int:
+    n_kconv = 1 if (direct_stream or q_store) else int(n_out)
+    q_eff = int(n_q_out) if (q_store and n_q_out is not None) else int(nk)
     return 16 * (int(greens) * int(nk_in) * int(ns) * int(ns) * int(nu)
-                 + 2 * int(n_out) * int(nk) * int(nu)
+                 + 2 * n_kconv * q_eff * int(nu)
                  + int(nk_in) * int(ns) * int(nb_full))
 
 
@@ -1150,6 +1155,9 @@ def plan_chi_subtile_2d(
     out_host_spill: bool = False,
     row_cuts: tuple[int, ...] | list[int] | None = None,
     col_cuts: tuple[int, ...] | list[int] | None = None,
+    n_q_out: int | None = None,
+    direct_stream: bool = False,
+    q_store: bool = False,
 ) -> ChiSubTile2DPlan | None:
     """Partition ``chi0``'s orbit-closed rows and columns into ``(N_mu, N_nu)`` uniform sub-tiles."""
     from dataclasses import fields as _dc_fields
@@ -1184,7 +1192,8 @@ def plan_chi_subtile_2d(
             local_rows,
             _chi_row_bytes_for(
                 nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
-                greens=greens, nu=s_cols),
+                greens=greens, nu=s_cols, n_q_out=n_q_out,
+                direct_stream=bool(direct_stream), q_store=bool(q_store)),
             cuts_fn,
         ),
     )
@@ -1211,6 +1220,8 @@ def choose_chi_subtile_2d(
     live_room_bytes: float | None = None,
     F_bytes: float | None = None,
     _force_chi_subtile_2d: tuple[int, int] | None = None,
+    direct_stream: bool = False,
+    q_store: bool = False,
 ) -> ChiSubTile2DPlan | None:
     """Choose an automatic 2D ``(μ_b, ν_c)`` sub-tile ``"axis"`` plan for ``chi0``.
 
@@ -1218,7 +1229,9 @@ def choose_chi_subtile_2d(
       1. If ``1×1`` resident ``"axis"`` (``conj_b=True``) + ``acc0`` + pass tile
          fits ``room``, return ``None`` (existing ``1×1`` ``"axis"``, 0 overhead).
       2. Search ``(N_mu, N_nu)`` with ``1 <= N_nu <= N_mu`` minimizing
-         ``(N_mu * N_nu, N_nu, N_mu)`` such that
+         ``N_mu * N_nu`` and preferring balanced grids meeting
+         ``min(S_rows, S_cols) * ns >= 128`` (e.g. ``2×2`` over ``4×1``) before
+         preferring ``N_nu = 1``, such that
          ``psi_left(S_mu) + psi_right(S_nu) + acc_eff(S_mu, S_nu) + pass_tile(R(S_nu)) <= 0.90 * room``,
          where ``acc_eff = acc_sub(S_mu, S_nu)`` when ``out_host_spill=True`` and
          ``acc0`` when resident. Verify actual orbit-aligned partition against ``room``.
@@ -1246,6 +1259,7 @@ def choose_chi_subtile_2d(
             real_times=real_times, target_row_slabs=min(local_rows, max(1, req_r)),
             target_col_slabs=min(local_cols, max(1, req_c)),
             out_host_spill=bool(out_host_spill),
+            n_q_out=int(n_q_out), direct_stream=bool(direct_stream), q_store=bool(q_store),
         )
 
     platform = str(mesh_platform(mesh_xy)).upper()
@@ -1293,7 +1307,8 @@ def choose_chi_subtile_2d(
                  if out_host_spill else acc_full)
         rb = _chi_row_bytes_for(
             nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
-            greens=greens, nu=s_nu)
+            greens=greens, nu=s_nu, n_q_out=int(n_q_out),
+            direct_stream=bool(direct_stream), q_store=bool(q_store))
         scr = float(chi0_kconv_scratch(
             kgrid=kgrid_t, n_parent=nk_in, n_rmu=px * int(r_val),
             n_right=py * int(s_nu), ns=ns, mesh=mesh_xy))
@@ -1301,7 +1316,8 @@ def choose_chi_subtile_2d(
 
     rb_1x1 = _chi_row_bytes_for(
         nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
-        greens=greens, nu=local_cols)
+        greens=greens, nu=local_cols, n_q_out=int(n_q_out),
+        direct_stream=bool(direct_stream), q_store=bool(q_store))
     R_1x1, _ = plan_windows(local_rows, rb_1x1, _get_row_cuts)
     psi_1x1 = 16.0 * float(nk_in) * float(ns) * float(nb_full) * float(local_rows + local_cols)
     scr_1x1 = float(chi0_kconv_scratch(
@@ -1327,12 +1343,24 @@ def choose_chi_subtile_2d(
         if r_est is None:
             rb_e = _chi_row_bytes_for(
                 nk=nk, nk_in=nk_in, nb_full=nb_full, ns=ns, n_out=int(n_out),
-                greens=greens, nu=est_sn)
+                greens=greens, nu=est_sn, n_q_out=int(n_q_out),
+                direct_stream=bool(direct_stream), q_store=bool(q_store))
             r_e, _ = plan_windows(local_rows, rb_e, lambda: row_cuts)
             r_est = r_cache[est_sn] = int(r_e)
         return _pass_need(est_sm, est_sn, min(int(r_est), int(est_sm)))
 
-    return select_subtile_2d_grid(
+    def _build_grid(n_mu: int, n_nu: int):
+        return plan_chi_subtile_2d(
+            mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
+            face_shape=face_shape, n_out=n_out, complex_contour=complex_contour,
+            real_times=real_times, target_row_slabs=n_mu, target_col_slabs=n_nu,
+            out_host_spill=bool(out_host_spill), row_cuts=row_cuts, col_cuts=col_cuts,
+            n_q_out=int(n_q_out), direct_stream=bool(direct_stream), q_store=bool(q_store),
+        )
+
+    max_row_slabs = min(32, local_rows, len(row_cuts) + 1)
+    max_col_slabs = min(32, local_cols, len(col_cuts) + 1)
+    cand = select_subtile_2d_grid(
         local_rows,
         local_cols,
         need_bytes_fn=_need_est,
@@ -1340,17 +1368,50 @@ def choose_chi_subtile_2d(
         safety=0.90,
         headroom_target_bytes=headroom_target,
         max_slabs=32,
-        max_row_slabs=len(row_cuts) + 1,
-        max_col_slabs=len(col_cuts) + 1,
+        max_row_slabs=max_row_slabs,
+        max_col_slabs=max_col_slabs,
         ns=ns,
-        build_fn=lambda n_mu, n_nu: plan_chi_subtile_2d(
-            mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
-            face_shape=face_shape, n_out=n_out, complex_contour=complex_contour,
-            real_times=real_times, target_row_slabs=n_mu, target_col_slabs=n_nu,
-            out_host_spill=bool(out_host_spill), row_cuts=row_cuts, col_cuts=col_cuts,
-        ),
-        verify_need_fn=lambda cand: _pass_need(cand.S_rows, cand.S_cols, cand.R),
+        build_fn=_build_grid,
+        verify_need_fn=lambda c: _pass_need(c.S_rows, c.S_cols, c.R),
     )
+    if cand is not None and int(cand.n_row_slabs) > int(cand.n_col_slabs):
+        # Prefer balanced same-area grids meeting min(S_rows, S_cols) * ns >= 128
+        # (e.g. 2x2 over 4x1) before preferring N_nu = 1 so S_rows isn't squeezed
+        # and kconv nu stays narrower (larger R).
+        area = int(cand.n_row_slabs) * int(cand.n_col_slabs)
+        cand_need = _pass_need(cand.S_rows, cand.S_cols, cand.R)
+        use_ht = (
+            headroom_target is not None
+            and 0.0 < float(headroom_target) < 0.90 * room
+            and cand_need <= min(room, float(headroom_target))
+        )
+        est_cap = float(headroom_target) if use_ht else 0.90 * room
+        ver_cap = min(room, float(headroom_target)) if use_ht else room
+        min_w = 128
+        enforce_r = local_rows * ns >= min_w
+        enforce_c = local_cols * ns >= min_w
+        bal_pairs = sorted(
+            ((b_r - b_c, b_c, b_r)
+             for b_c in range(int(cand.n_col_slabs) + 1, max_col_slabs + 1)
+             if area % b_c == 0
+             for b_r in (area // b_c,)
+             if b_c <= b_r <= max_row_slabs and (b_r - b_c) < (int(cand.n_row_slabs) - int(cand.n_col_slabs))),
+        )
+        for _, b_c, b_r in bal_pairs:
+            est_sm = max(1, -(-local_rows // b_r))
+            est_sn = max(1, -(-local_cols // b_c))
+            if (enforce_r and est_sm * ns < min_w) or (enforce_c and est_sn * ns < min_w):
+                continue
+            if _need_est(est_sm, est_sn) > est_cap:
+                continue
+            alt = _build_grid(b_r, b_c)
+            if alt is None:
+                continue
+            if (enforce_r and int(alt.S_rows) * ns < min_w) or (enforce_c and int(alt.S_cols) * ns < min_w):
+                continue
+            if _pass_need(alt.S_rows, alt.S_cols, alt.R) <= ver_cap:
+                return alt
+    return cand
 
 
 _CHI_SUBTILE_2D_KERNEL_CACHE: dict = {}

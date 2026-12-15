@@ -123,6 +123,7 @@ XLA:GPU inserts before ``fft`` is ``_box_kernel``'s, not this module's.
 
 from __future__ import annotations
 
+import math
 from typing import Callable, NamedTuple, Sequence
 
 import numpy as np
@@ -1244,49 +1245,27 @@ class SweepPlan(NamedTuple):
     band_chunk: int
 
 
-def _agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
-    """Return non-negative process-agreed live device room in bytes, or ``None``."""
-    if room_bytes is not None:
-        if float(room_bytes) < 0.0:
-            return None
-        return max(0, int(room_bytes))
-    from lxkit import memory
-    try:
-        val = int(memory.room(bucketed=False))
-    except (KeyError, RuntimeError):
-        return None
-    except Exception:
-        return None
-    return max(0, int(val))
-
-
 _COEFFS_CAP_FLOOR_BYTES = 256 << 20
 _COEFFS_CAP_CEIL_BYTES = 2 << 30
-_COEFFS_CAP_BUCKETS = (256 << 20, 512 << 20, 1 << 30, 2 << 30)
 
 
 def _coeffs_cap_bytes(agreed_room: int | None) -> int:
     """Per-rank raw separable-coefficients budget quantized to ``{256 MiB, 512 MiB, 1 GiB, 2 GiB}``."""
-    base = int(_COEFFS_CAP_FLOOR_BYTES)
-    if agreed_room is None or int(agreed_room) <= 0:
-        return base
-    raw = int(0.15 * int(agreed_room))
-    cap = base
-    for bucket in _COEFFS_CAP_BUCKETS:
-        if bucket <= raw:
-            cap = bucket
-        else:
-            break
-    return min(int(_COEFFS_CAP_CEIL_BYTES), cap)
+    if agreed_room is None:
+        return int(_COEFFS_CAP_FLOOR_BYTES)
+    from lxkit import memory
+    return memory.room_cap_bytes(
+        0.15, floor=_COEFFS_CAP_FLOOR_BYTES, ceil=_COEFFS_CAP_CEIL_BYTES, room_bytes=agreed_room,
+    )
 
 
 def _tile_cap_bytes(agreed_room: int | None) -> int:
     """Per-rank tile byte cap: ``min(TILE_BYTES, max(1, int(0.25 * agreed_room)))`` when known."""
     from runtime.tiles import TILE_BYTES
-    cap = int(TILE_BYTES)
-    if agreed_room is not None:
-        cap = min(cap, max(1, int(0.25 * max(0, int(agreed_room)))))
-    return cap
+    if agreed_room is None:
+        return int(TILE_BYTES)
+    from lxkit import memory
+    return memory.room_cap_bytes(0.25, floor=1, ceil=TILE_BYTES, room_bytes=agreed_room, snap=False)
 
 
 def plan_sweep(geom: SweepGeometry, operator, *,
@@ -1317,23 +1296,25 @@ def plan_sweep(geom: SweepGeometry, operator, *,
     The FFT box of a band operator is NOT in the step:
     it runs one k at a time inside the tile and never scales with K.
     """
-    from runtime.padding import bounded_partition_tile
-
     c128 = 16.0
     n_ranks = int(geom.p_prod)
     nb_rank = geom.nb // n_ranks
     ops = (operator,) if isinstance(operator, Operator) else tuple(operator)
     g_carrier, step = _step_bytes(geom, ops)
-    agreed_room = _agreed_room_bytes(room_bytes)
+    from lxkit import memory as _lx_mem
+    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
     sphere = geom.nk * nb_rank * geom.ns * geom.ngkmax * c128
     k_budget = sphere
     if agreed_room is not None:
         k_budget = min(k_budget, 0.25 * float(agreed_room))
-    k_mem = max(1, bounded_partition_tile(
-        geom.nk, max(1, int(k_budget // max(step, 1.0))), 1))
+    k_cap = max(1, int(k_budget // max(step, 1.0)))
+    k_mem = min(geom.nk, max(1, -(-geom.nk // -(-geom.nk // k_cap))))
     peer_block = nb_rank * geom.ns * g_carrier * c128 / n_ranks
-    k_tile = next((k for k in range(1, k_mem + 1) if geom.nk % k == 0
-                   and k * peer_block >= A2A_BANDWIDTH_BLOCK_BYTES), k_mem)
+    if peer_block > 0.0 and k_mem * peer_block >= A2A_BANDWIDTH_BLOCK_BYTES:
+        k_bw = max(1, min(k_mem, int(math.ceil(A2A_BANDWIDTH_BLOCK_BYTES / peer_block))))
+        k_tile = min(geom.nk, max(1, -(-geom.nk // -(-geom.nk // k_bw))))
+    else:
+        k_tile = k_mem
     return SweepPlan(
         k_tile, g_carrier,
         _band_chunk(
@@ -1401,7 +1382,8 @@ def _band_chunk(geom, ops, nb_rank: int, step_bytes: float, *,
                  default=0)
     if not copies:
         return nb_rank
-    agreed_room = _agreed_room_bytes(room_bytes)
+    from lxkit import memory as _lx_mem
+    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
     cap_bytes = _tile_cap_bytes(agreed_room)
     box = copies * float(geom.ns) * float(np.prod(geom.fft_grid)) * 16.0
     fit = max(1, min(nb_rank, int(cap_bytes // max(box, 1.0))))
@@ -1456,7 +1438,8 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
     nbx, nby = nr_pad // px, nb // py
     gc, K = plan.g_carrier, plan.k_tile
     g_slab = gc // n_ranks
-    n_tiles = geom.nk // K
+    n_tiles = -(-geom.nk // K)
+    pad_k = n_tiles * K - geom.nk
     need_gvec_s = any(
         o.apply_g is not None or o.diag_g is not None or o.coeffs is not None
         for o in operators)
@@ -1835,8 +1818,16 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                      for o, (a, b) in zip(operators, spans))
 
     def body(ops, *consts):
-        tiles = {k: v.reshape(n_tiles, K, *v.shape[1:])
-                 for k, v in ops.items()}
+        def _pad_and_tile(k, v):
+            if pad_k > 0:
+                pad_w = ((0, pad_k),) + ((0, 0),) * (v.ndim - 1)
+                # Zero-pad psi so padded k-slots produce exact zero; edge-pad
+                # geometry/index tables (gvec/gmask/kvec/bidx) so every padded
+                # k-slot carries a valid physical sphere/box layout.
+                v = jnp.pad(v, pad_w, mode="constant" if k == "psi" else "edge")
+            return v.reshape(n_tiles, K, *v.shape[1:])
+
+        tiles = {k: _pad_and_tile(k, v) for k, v in ops.items()}
         if use_scan:
             _, Hs = jax.lax.scan(lambda c_, t: (c_, tile(t, consts)), None,
                                  tiles, unroll=1)
@@ -1844,7 +1835,7 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
             per_tile = [tile({k: v[i] for k, v in tiles.items()}, consts)
                         for i in range(n_tiles)]
             Hs = tuple(jnp.stack(col) for col in zip(*per_tile))
-        return tuple(H.reshape(geom.nk, *H.shape[2:]) for H in Hs)
+        return tuple(H.reshape(n_tiles * K, *H.shape[2:])[:geom.nk] for H in Hs)
 
     return body
 
@@ -2009,7 +2000,8 @@ def sweep_matrix_elements(
     # exactly zero -- the product of an exact zero, not "close to zero".
     psi = pad_axis(psi, geom.p_prod, axis=1).array
 
-    agreed_room = _agreed_room_bytes(room_bytes)
+    from lxkit import memory as _lx_mem
+    agreed_room = _lx_mem.room_or_none(room_bytes, bucketed=False)
     plan = plan_sweep(
         geom, operators,
         room_bytes=(-1 if agreed_room is None else agreed_room),

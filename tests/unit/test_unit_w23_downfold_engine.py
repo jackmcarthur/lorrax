@@ -58,7 +58,6 @@ from file_io.tagged_arrays import (
     ZETA_FIT_WINDOWS_DATASET,
     _shape_receipt_attrs,
     format_coulomb_policy,
-    write_lr_channels_to_h5,
 )
 W_SERIES_ATTR = "screening_diagrams"
 from file_io.wfn_basis import centroid_table_md5
@@ -950,14 +949,17 @@ def _build_fixture_na_gw_parent(
         set_commit_state(f, True)
 
     if include_w0_lr and lr_ref is not None:
+        from file_io.slab_io import SlabIO
+        from gw.gw_output import _write_lr_channels_on_slab_io
         ft_pad = np.zeros((n_q, n_L, mu_L_pad), dtype=np.complex128)
         ft_pad[:, :, :mu_L] = lr_ref["Ft"]
         ft_dev = device_put_process_local(ft_pad, NamedSharding(mesh2x2, P(None, None, ("x", "y"))))
-        write_lr_channels_to_h5(
-            str(out_h5), Ft=ft_dev, P=lr_ref["P"], gvec=lr_ref["gvec"], v=lr_ref["v"],
-            q_frac=lr_ref["q_frac"], n_z=0, sys_dim=3, head_kernel="point",
-            n_rmu_logical=mu_L, mesh=mesh2x2,
-        )
+        with SlabIO(str(out_h5), mode="a", mesh=mesh2x2) as io:
+            _write_lr_channels_on_slab_io(
+                io, Ft=ft_dev, P=lr_ref["P"], gvec=lr_ref["gvec"], v=lr_ref["v"],
+                q_frac=lr_ref["q_frac"], n_z=0, sys_dim=3, head_kernel="point",
+                n_rmu_logical=mu_L, mesh=mesh2x2,
+            )
 
     return dict(
         parent_dir=parent_dir,

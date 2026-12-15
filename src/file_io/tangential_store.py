@@ -717,8 +717,7 @@ def _direct_extent(meta, header, live, *, whole):
         b_int = int(bound)
         if live <= b_int <= max(live + 64, 2 * live):
             if held is not None:
-                key = _held_key(header)
-                held[key] = max(int(held.get(key, 0)), b_int)
+                return _k_extent(meta, header, b_int, record=True)
             return b_int
     return None
 
@@ -1892,6 +1891,27 @@ class ResidentBankPayload:
     def payload_bytes_per_rank(self):
         return sum(_local_bytes(shape, np.complex128, self.mesh, self._spec(len(shape)))
                    for shape in self._stored.values())
+
+    def release_slab(self, q_span) -> int:
+        """Progressively release consumed ``q_span = (q0, q1)`` host-mmap pages (MADV_DONTNEED)."""
+        if self.memory_kind != "host":
+            return 0
+        q0, q1 = int(q_span[0]), int(q_span[1])
+        if q1 <= q0:
+            return 0
+        freed = 0
+        for name, store in self._fields.items():
+            stored = self._stored.get(name)
+            if stored is None or not hasattr(store, "release_slab"):
+                continue
+            nq = int(stored[0])
+            lo, hi = max(0, q0), min(nq, q1)
+            if hi <= lo:
+                continue
+            n_leads = int(stored[1]) if len(stored) == 4 else 1
+            runs = [(lead * nq + lo, lead * nq + hi) for lead in range(n_leads)]
+            freed += int(store.release_slab(runs=runs))
+        return freed
 
     def release(self):
         """Drop every payload (the streamed stores on every rank); the handle cannot be read afterwards."""

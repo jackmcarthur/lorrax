@@ -178,7 +178,8 @@ def test_htransform_svqb_ws_fft_q_local_parseval_and_galerkin_cache(mesh2x2, tmp
         tb = ws_images.pair_ws_code_table(im); cd = jnp.asarray(ws_images.pair_ws_code(tb))
         XR = jnp.asarray(wf.cgrand(rng, tb["img"].shape[0], 6, 6))
         ref_w = np.asarray(ws_images.pair_ws_code_fourier(XR, tb, bse_setup.uniform_kgrid_frac(fg, shf), code=cd))
-        got_w = np.asarray(ws_images.pair_ws_code_fourier_grid(XR, tb, fg, shf, code=cd))
+        gplan = ws_images.pair_ws_grid_plan(tb, fg, shf)
+        got_w = np.asarray(ws_images.pair_ws_box_fft_grid(ws_images.pair_ws_fold_box(XR, gplan, code=cd), gplan))
         assert wf.rel_err(got_w, ref_w) <= 1e-12
     # Multi-chunk pair_ws_embed parity
     pa, pb = rng.random((9, 3)), rng.random((11, 3))
@@ -531,7 +532,7 @@ def test_vnl_overhaul_eigts_solid_harmonics_sweep_radial_ionic_and_dense_h(mesh2
 # ---------------------------------------------------------------------------
 
 def test_parallel_transport_chi_from_dipole_kin_ion_lazy_and_git_head(mesh2x2, tmp_path):
-    from common.chi_from_dipole import compute_S_omega, compute_S_omega_cv, read_dipole_h5
+    from common.chi_from_dipole import compute_S_omega_cv
     from common.parallel_transport import build_g_table_index, build_g_wrap_lookup, lookup_g_wrap_indexed, make_cross_k_overlap, wfn_fingerprint
     from common.wfn_transforms import band_sphere_spec
     from distrib_la import ROUTE_BATCH_RESHARD
@@ -588,7 +589,7 @@ def test_parallel_transport_chi_from_dipole_kin_ion_lazy_and_git_head(mesh2x2, t
             with h5py.File(p_pk, "r") as fa, h5py.File(p_fx, "r") as fb:
                 np.testing.assert_allclose(fb[pt.LINKS_DATASET][...], fa[pt.LINKS_DATASET][...], atol=1e-13)
 
-    # 3. D5-D6: 4D P2P dagger (0 all-gather), cached validation stats + entrywise, DEBUG-gated block metrics, transported_frame, wfn_fingerprint cache
+    # 3. D5-D6: 4D P2P dagger (0 all-gather), cached validation stats + entrywise, DEBUG-gated block metrics, wfn_fingerprint cache
     A4 = wf.cgrand(rng, 3, 6, 8, 8); A4s = wf.put(A4, mesh2x2, P(None, None, "x", "y"))
     dag_e = pt._sharded_dagger_kernel(mesh2x2, 4, 8).lower(A4s).compile()
     assert "collective-permute" in dag_e.as_text() and "all-gather(" not in dag_e.as_text()
@@ -597,17 +598,6 @@ def test_parallel_transport_chi_from_dipole_kin_ion_lazy_and_git_head(mesh2x2, t
     s_f = [np.asarray(x) for x in pt._sharded_velocity_validation_stats(A4s, wf.put(ex4, mesh2x2, P(None, None, "x", "y")), en6, oc6, mesh=mesh2x2, include_entrywise=True, atol=1e-4, rtol=1e-2)]
     ref_e = pt._velocity_error_metrics(A4, ex4, atol=1e-4, rtol=1e-2)
     assert len(s_f) == 11 and float(s_f[6]) == pytest.approx(ref_e["max_abs"], rel=1e-13) and bool(s_f[10]) == bool(ref_e["passed"])
-    # transported_frame 2x2 vs 1x1
-    nk12 = 12; fwd12 = np.zeros((nk12, 3), np.int32)
-    for i in range(2):
-        for j in range(2):
-            for k in range(3):
-                idx = (i * 2 + j) * 3 + k; fwd12[idx] = [(((i + 1) % 2) * 2 + j) * 3 + k, (i * 2 + ((j + 1) % 2)) * 3 + k, (i * 2 + j) * 3 + ((k + 1) % 3)]
-    links = np.stack([np.linalg.solve(np.eye(8) - 0.12 * (a - a.conj().T), np.eye(8) + 0.12 * (a - a.conj().T)) for a in (wf.cgrand(rng, 8, 8) for _ in range(nk12))])
-    m1 = wf.mesh_1x1()
-    U1, df1 = pt.transported_frame(wf.put(links, m1, P(None, "x", "y")), fwd12, direction=2, extent=3, mesh=m1, band_matmul=pt.make_distributed_band_matmul(m1, n_batch_axes=1))
-    U2, df2 = pt.transported_frame(wf.put(links, mesh2x2, P(None, "x", "y")), fwd12, direction=2, extent=3, mesh=mesh2x2, band_matmul=pt.make_distributed_band_matmul(mesh2x2, n_batch_axes=1))
-    assert U2.sharding == NamedSharding(mesh2x2, P(None, "x", "y")) and np.allclose(wf.gather(U2), wf.gather(U1), rtol=1e-12)
     # DEBUG-gated _block_scoped_metrics
     grid3 = (3, 3, 3); bv3 = np.eye(3) * (2 * np.pi / 6); c3 = np.stack(np.meshgrid(np.arange(3), np.arange(3), np.arange(3), indexing="ij"), -1).reshape(-1, 3)
     st3 = pt.link_stencil(grid3, bv3); fw3 = pt.build_neighbor_table(c3, grid3, st3.steps)
@@ -637,10 +627,12 @@ def test_parallel_transport_chi_from_dipole_kin_ion_lazy_and_git_head(mesh2x2, t
         np.testing.assert_allclose(delta_e_block(hf, row_slice=(ne_d, nb_d), col_slice=(0, ne_d)), en_d[:, ne_d:, None] - en_d[:, None, :ne_d], atol=1e-15)
     assert delta_e_sharded(dp_h5, mesh=mesh2x2).sharding == NamedSharding(mesh2x2, P(None, "x", "y"))
     om_v = jnp.asarray([0.15 + 0.02j, 1.2 + 0.05j])
-    vr, der = read_dipole_h5(str(dp_h5)); S_ref = np.asarray(compute_S_omega(vr, der, jnp.asarray(fnk), 25., nk_d, 1, 2, om_v, eta=0.01))
-    vs2, e2d = read_dipole_h5(str(dp_h5), mesh=mesh2x2, energies_only=True)
-    np.testing.assert_allclose(np.asarray(compute_S_omega(vs2, e2d, fnk, 25., nk_d, 1, 2, om_v, eta=0.01)), S_ref, rtol=1e-13)
-    vcv, (ec2, ev2) = read_dipole_h5(str(dp_h5), mesh=mesh2x2, nelec=ne_d, energies_only=True)
+    v_cv_np = vd[:, :, ne_d:, :ne_d]
+    ec_np, ev_np = en_d[:, ne_d:], en_d[:, :ne_d]
+    dE_cv_np = ec_np[:, :, None] - ev_np[:, None, :]
+    S_ref = np.asarray(compute_S_omega_cv(jnp.asarray(v_cv_np), jnp.asarray(dE_cv_np), 25., nk_d, 1, 2, om_v, eta=0.01))
+    vcv = wf.put(v_cv_np, mesh2x2, P(None, None, "x", "y"))
+    ec2 = wf.put_rep(ec_np, mesh2x2); ev2 = wf.put_rep(ev_np, mesh2x2)
     np.testing.assert_allclose(np.asarray(compute_S_omega_cv(vcv, (ec2, ev2), 25., nk_d, 1, 2, om_v, eta=0.01)), S_ref, rtol=1e-13)
 
     # 5. file_io.kin_ion lazy startup (0 jax/h5py/slab_io) + K1 fork-free _read_git_head_short

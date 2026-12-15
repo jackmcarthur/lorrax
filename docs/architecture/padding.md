@@ -32,7 +32,12 @@ receipt:
 A logical extent never comes from a carrier shape. In memory the receipt
 travels beside the plain JAX array. On disk, `file_io.tagged_arrays`
 serializes it in the `restart_padded_axes` attribute and authenticates the
-current mesh's carrier on read. SlabIO datasets keep logical shapes: a write
+current mesh's carrier on read. For band-window provenance (`ArtifactIdentity`
+and restart metadata dicts `"b4"`, `"b4_chi"`, `"b4_sigma"`), always record
+the logical unpadded edge (`BandSlices.b4_logical` and `Meta.b_id_4_user` /
+`b_id_4_chi_user` / `b_id_4_sigma_user`), never the mesh-padded carrier `b4` /
+`b_id_4` (enforced statically by `tools/lint/test_wave32_canonical_guards_lint.py`
+Rule 10D). SlabIO datasets keep logical shapes: a write
 drops pad rows past the dataset extent, and a read without a shape returns
 the mesh-padded carrier, zero-filled ([SlabIO](slab_io.md)).
 
@@ -106,7 +111,7 @@ different centroid table.
 
 | family | producer | receipt | consumer boundary |
 |---|---|---|---|
-| loaded, χ, ζ and masked band windows | `Meta`, the WFN loaders, the ζ fit, parent Σ masks | band slices plus `PaddedAxis` | masks keep the requested interval; projection and output use the logical slice |
+| loaded, χ, ζ and masked band windows | `Meta`, the WFN loaders, the ζ fit, parent Σ masks | `BandSlices` (`b4_logical`), `Meta.b_id_4_user`, plus `PaddedAxis` | masks keep the requested interval; projection, provenance (`ArtifactIdentity`), and output use the logical edge (`b4_logical` / `b_id_4_user`) |
 | Σ band window | `gw.ppm_sigma.sigma_band_axis`, before the projected operands enter MPA or GN-PPM | `SigmaOmegaResult.band_axis` → `SigmaResult.sigma_band_axis` | QP, QSGW, SC, `eqp.dat` and `sigma.h5` strip from it |
 | SC and QP protected square matrices | the rotation and history producers | one receipt for both matrix axes | the sentinel or identity pad is removed after the eigensolve or at the QP boundary |
 | charge and current centroids | `PackedCentroidBasis`, the canonical loaders, `PhotonBasisLayout.channel_axes` | the basis active map and solve receipt, or a suffix `PaddedAxis` | packed solves keep the carrier, suffix solves use the prefix, files store canonical logical shapes |

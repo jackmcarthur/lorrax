@@ -843,14 +843,80 @@ def room(*, bucketed: bool = True) -> int:
     return bucket(left) if bucketed else left
 
 
-def bucket(value) -> int:
-    """Whole GiB at or above 4 GiB, 256 MiB steps in [1 GiB, 4 GiB), exact below, 0 when negative."""
+def bucket(value, *, step: Optional[int] = None, zero_below: bool = False) -> int:
+    """Whole GiB >= 4 GiB, 256 MiB steps in [1 GiB, 4 GiB), exact below; optional fixed ``step``."""
     value = int(value)
+    if step is not None:
+        s = max(1, int(step))
+        return 0 if value <= 0 else (0 if zero_below else value) if value < s else (value // s) * s
     if value >= 4 << 30:
         return (value >> 30) << 30
     if value >= 1 << 30:
         return (value >> 28) << 28
     return max(value, 0)
+
+
+_RUN_IMPL, _ROOM_IMPL = run, room
+
+
+def snap_pow2_bucket(raw_bytes: float | int, *, floor: int = 64 << 20,
+                     ceil: int = 4 << 30, sub_octave: int = 1) -> int:
+    """Snap ``raw_bytes`` down to power-of-2 (or ``1/sub_octave``-octave) buckets in ``[floor, ceil]``."""
+    lo, hi = max(1, int(floor)), max(max(1, int(floor)), int(ceil))
+    raw_f = float(raw_bytes)
+    if math.isnan(raw_f) or raw_f <= 0.0:
+        return lo
+    if math.isinf(raw_f):
+        return hi
+    val = int(raw_f)
+    if val <= lo or val >= hi:
+        return lo if val <= lo else hi
+    base = max(lo, val // max(1, int(sub_octave)))
+    step = 1 << (base.bit_length() - 1)
+    return max(lo, min(hi, (val // step) * step))
+
+
+def room_or_none(room_bytes: Optional[float | int] = None, *, bucketed: bool = False) -> Optional[int]:
+    """Return non-negative process-agreed device room in bytes, or ``None`` when no budget is active."""
+    if room_bytes is not None:
+        return None if float(room_bytes) < 0.0 else max(0, int(room_bytes))
+    if "budget" not in run() and (run is not _RUN_IMPL or room is _ROOM_IMPL):
+        return None
+    try:
+        val = room(bucketed=bucketed)
+    except KeyError:
+        return None
+    except RuntimeError as exc:
+        if type(exc).__name__ == "RoomExhausted":
+            return 0
+        raise
+    return 0 if type(val).__name__ == "RoomExhausted" else max(0, int(val))
+
+
+def room_cap_bytes(fraction: float = 0.10, *, floor: int = 64 << 20, ceil: int = 2 << 30,
+                   room_bytes: Optional[float | int] = None, snap: bool = True,
+                   sub_octave: int = 1, default: Optional[int] = None) -> int:
+    """Runtime room-scaled byte cap (power-of-2 bucketed by default)."""
+    lo, hi = max(1, int(floor)), max(max(1, int(floor)), int(ceil))
+    if room_bytes is None:
+        r_val: Optional[float] = room_or_none(bucketed=False)
+    elif type(room_bytes).__name__ == "RoomExhausted":
+        r_val = 0.0
+    elif isinstance(room_bytes, bool):
+        r_val = None
+    else:
+        try:
+            r_val = float(room_bytes)
+        except (TypeError, ValueError):
+            r_val = None
+    if r_val is None or math.isnan(r_val):
+        return lo if default is None else int(default)
+    if r_val <= 0.0:
+        return lo
+    if math.isinf(r_val):
+        return hi
+    raw = float(fraction) * r_val
+    return snap_pow2_bucket(raw, floor=lo, ceil=hi, sub_octave=sub_octave) if snap else max(lo, min(hi, int(raw)))
 
 
 # --- admission: the one policy point, route completeness, sizing ----------------
@@ -1024,3 +1090,15 @@ def reset(*, run: bool = False) -> None:
         _HOOK["available"] = None
         _HOOK["agree"] = None
         _HOOK["outside"] = None
+
+
+__all__ = [
+    "TERMS", "STRICT", "TRACE", "CALIBRATE", "NMU2_REPORT", "POLL_SECONDS",
+    "DIAGNOSTICS_MODES", "ENTRY", "Term", "Price",
+    "resolve_diagnostics", "diagnostics_env", "priced", "instrument", "boundary",
+    "open_tracker", "close_tracker", "book", "receipt_line", "receipts", "findings",
+    "set_sink", "vendor", "unpriced", "pool_reservation", "contexts", "enforced",
+    "set_outside_reader", "resolve", "set_budget", "run", "room", "bucket",
+    "snap_pow2_bucket", "room_or_none", "room_cap_bytes",
+    "record_route", "routes", "admit", "set_nmu", "require_backup", "sizing", "reset",
+]

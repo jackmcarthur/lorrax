@@ -430,8 +430,10 @@ def test_p1_4_sketch_block_columns_and_star_row_tile_plan_p576_and_kernel_parity
     c_60g = ss.sketch_block_columns(R_1k, room_bytes=60 * GiB)
     assert c_60g == (4 * GiB) // (16 * R_1k)
     assert c_60g >= 4 * c_default
-    # Tight 4 GiB room clamps at 1 GiB floor
-    assert ss.sketch_block_columns(R_1k, room_bytes=4 * GiB) == c_default
+    # Tight 4 GiB room scales down to 0.15 * 4 GiB (600 MiB) instead of clamping up to 1 GiB
+    c_4g = ss.sketch_block_columns(R_1k, room_bytes=4 * GiB)
+    assert c_4g == int(0.15 * 4 * GiB) // (16 * R_1k)
+    assert 0 < c_4g < c_default
     # sketch_block_default forwards room_bytes
     assert ss.sketch_block_default(8, R_1k, room_bytes=60 * GiB) == c_60g // 8
 
