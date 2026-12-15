@@ -276,11 +276,10 @@ def tangential_resident_peak_bytes(
     ctx = max(0.0, float(contexts_bytes))
     qw = n_q_i if qwidth is None else max(1, min(n_q_i, int(qwidth)))
     dist_peak = QM + F + float(2 * qw) * M + max(lu, 2.0 * M) + ctx
-    linalg_mode = (
-        str(_mem.run().get("linalg", "auto") or "auto").strip().lower()
-        if linalg is None
-        else str(linalg).strip().lower()
-    )
+    if linalg is None:
+        linalg_mode = "distributed" if (_mem.force_distributed_la() and ranks_i > 1) else "auto"
+    else:
+        linalg_mode = str(linalg).strip().lower()
     if linalg_mode != "distributed":
         local_peak = QM + F + float(2 * qw) * M + 5.0 * float(ranks_i) * M
         if budget_bytes is None or float(budget_bytes) <= 0.0 or local_peak <= float(budget_bytes):
@@ -384,11 +383,10 @@ def _estimate_resident_peak(
     n_w_persist = 2 if is_ppm else 1
 
     dist_dyson = 2.0 * QM + float(2 * qc + 2) * M + F + lu_res + ctx + build_over_res
-    linalg_mode = (
-        str(_mem.run().get("linalg", "auto") or "auto").strip().lower()
-        if linalg is None
-        else str(linalg).strip().lower()
-    )
+    if linalg is None:
+        linalg_mode = "distributed" if (_mem.force_distributed_la() and ranks_i > 1) else "auto"
+    else:
+        linalg_mode = str(linalg).strip().lower()
     if linalg_mode != "distributed":
         # Match gw.w_dyson.dyson_route_prices local route (3*QM + 5*n^2 + F, zero cuSOLVERMp ctx)
         # and gw.stage_inventory.effective_linalg_resident_peak.
@@ -899,9 +897,11 @@ def screening_host_staging_plan_for_run(
     _freq_int_run = str(
         getattr(getattr(config, "sigma", None), "frequency_integration", "pole_model")
     ).strip().lower()
-    _raw_linalg = getattr(config, "linalg", None)
-    _raw_linalg = getattr(_raw_linalg, "value", _raw_linalg)
-    _linalg_run = str(_raw_linalg or _mem.run().get("linalg", "auto") or "auto").strip().lower()
+    _linalg_run = (
+        "distributed"
+        if (_mem.force_distributed_la() and int(ranks) > 1)
+        else "auto"
+    )
 
     def _resolve_host_budget() -> float:
         # Invoked inside screening_host_staging_plan ONLY after cheap local

@@ -135,8 +135,7 @@ def main(argv=None) -> int:
                       "; no LORRAX W(0) in the bundle to compare"))
     import json
     import os
-    from common.collectives import rank0_transaction
-    from file_io.commit_state import _reserve_staging_path
+    from common.collectives import _reserve_staging_path, rank0_transaction
 
     receipt = os.path.join(cfg.output_dir, f"epsmat_{cfg.mode}.json")
 

@@ -201,13 +201,17 @@ def effective_linalg_resident_peak(
     dist_mult = (3.0 if nq > 1 else 4.0) if is_cuda else (5.0 if nq > 1 else 6.0)
     dist_peak = psi_dev + faces + qm + dist_mult * m + ctx
     if linalg is None:
-        linalg_mode = str(memory.run().get("linalg", "auto") or "auto").strip().lower()
+        linalg_mode = "distributed" if (memory.force_distributed_la() and p > 1) else "auto"
     else:
         linalg_mode = str(linalg).strip().lower()
     if linalg_mode == "distributed" or not bool(tiles_mesh):
         return dist_peak
     single_ws = 5.5 * n2
-    if nq < p and single_ws > float(3 << 30):
+    try:
+        from distrib_la.plan import SINGLE_MATRIX_DISTRIBUTE_BYTES as _single_dist_bytes
+    except ImportError:
+        _single_dist_bytes = float(3 << 29)
+    if nq < p and single_ws > float(_single_dist_bytes):
         return dist_peak
     q_per_rank = (nq + p - 1) // p
     local_ws = float(max(1, q_per_rank)) * single_ws

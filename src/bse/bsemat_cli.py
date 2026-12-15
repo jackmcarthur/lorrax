@@ -288,8 +288,7 @@ def main(argv=None) -> int:
     startup = {r["name"][len("bsemat."):]: float(r["inclusive"]) for r in timing.records()
                if r["depth"] == 0 and (r["name"] == "bsemat.imports"
                                        or r["name"].startswith("bsemat.runtime_stack."))}
-    from common.collectives import rank0_transaction
-    from file_io.commit_state import _reserve_staging_path
+    from common.collectives import _reserve_staging_path, rank0_transaction
 
     def _atomic_json(path: str, payload) -> None:
         staging = _reserve_staging_path(path)
