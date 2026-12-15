@@ -1941,8 +1941,8 @@ def _open_device_leg_before_collectives() -> None:
     from ffi.common import ffi_loader
     try:
         ffi_loader.get_lib(None)
-    except Exception:                                          # noqa: BLE001
-        return                  # (6b) re-raises it with the gate's remedy
+    except ffi_loader.FfiLibraryNotBuilt:
+        return                  # (7a) re-raises it with the gate's remedy
     # The site transport's unversioned dlopens (site.toml launch_libraries)
     # happen inside (6); a name that would map a second copy refuses here.
     from runtime.network_env import network_configuration
@@ -2164,6 +2164,11 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     # -- 7 ------------------------------------------------------------------
     from common.collectives import prepare_mesh
     mesh = prepare_mesh(axis_names=tuple(axis_names), print_fn=say)
+    # Re-attest native closures immediately after prepare_mesh() / nccl_warmup()
+    # so libraries dlopened by collectives (aws-ofi-nccl, librccl.so, libcudart.so)
+    # are always verified before physics runs.
+    from lxkit import native_provider as _np
+    _np.reverify_closures()
     _t_mesh = time.perf_counter()
     # -- 7a -----------------------------------------------------------------
     # Run FFI gate enforcement AFTER ensure_jax_compile_cache() so startup
@@ -2911,7 +2916,6 @@ def _stage_nvrtc_headers_node_local(mesh, *, timeout_s: float = 15.0) -> str:
     """
     import sys
     from ffi.fft import (
-        has_valid_kconv_ready_stamp,
         kconv_backend,
         stage_nvrtc_headers,
     )
@@ -2922,16 +2926,12 @@ def _stage_nvrtc_headers_node_local(mesh, *, timeout_s: float = 15.0) -> str:
     main_name = spec.name if spec is not None else ""
     if main_name and not main_name.startswith(("gw.", "bse.", "bandstructure.")):
         return ""
+    if _local_node_rank() != 0:
+        return ""
 
-    # Warm-cache fast path: readiness stamp already valid -> fire-and-forget
-    # background staging on local rank 0 only, zero sleep and zero barrier.
-    if has_valid_kconv_ready_stamp(mesh):
-        return stage_nvrtc_headers() if _local_node_rank() == 0 else ""
-
-    # Cold-cache path: local rank 0 on EVERY node launches non-blocking
-    # background staging so headers copy to /tmp while startup and Stage 1
-    # run in parallel; never block startup waiting on CFS/DVS header copies.
-    return stage_nvrtc_headers() if _local_node_rank() == 0 else ""
+    # Fire-and-forget background staging on local rank 0 of EVERY node with zero
+    # sleep, zero barrier, and zero redundant CFS stamp scan on any rank.
+    return stage_nvrtc_headers()
 
 
 #: Canonical ``(module_name, hook_name)`` stage-cache clear hooks invoked by

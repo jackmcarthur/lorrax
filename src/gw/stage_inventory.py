@@ -214,9 +214,17 @@ def effective_linalg_resident_peak(
         _single_dist_bytes = float(3 << 29)
     if nq < p and single_ws > float(_single_dist_bytes):
         return dist_peak
-    q_per_rank = (nq + p - 1) // p
-    local_ws = float(max(1, q_per_rank)) * single_ws
-    local_peak = psi_dev + faces + 2.0 * qm + local_ws
+    q_per_rank = max(1, (nq + p - 1) // p)
+    base = psi_dev + faces + 2.0 * qm
+    if budget_bytes is not None and float(budget_bytes) > 0.0:
+        avail = float(budget_bytes) - base
+        if avail < single_ws:
+            return dist_peak
+        k_fit = max(1, min(q_per_rank, int(avail // max(single_ws, 1.0))))
+        local_ws = float(k_fit) * single_ws
+    else:
+        local_ws = float(q_per_rank) * single_ws
+    local_peak = base + local_ws
     if budget_bytes is not None and float(budget_bytes) > 0.0 and local_peak > float(budget_bytes):
         return dist_peak
     return min(local_peak, dist_peak)

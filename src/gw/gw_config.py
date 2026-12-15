@@ -3378,13 +3378,14 @@ def _parse_input_kpoints(
             params["kpoints_crystal_b"] = {"segments": segments}
 
 
-def _require_sys_dim(params, filename) -> None:
+def _require_sys_dim(params, filename, *, allow_0d: bool = False) -> None:
     """Refuse a deck that omits ``sys_dim`` or sets an unsupported dimensionality.
 
     The Coulomb truncation is a property of the cell (vacuum along c or not)
     that no deck key can be inferred from, and a slab default silently gave a
     bulk deck the wrong V_q, W and Hartree.  Only 2D slab (``sys_dim = 2``)
-    and 3D bulk (``sys_dim = 3``) are wired end-to-end in GWJAX.
+    and 3D bulk (``sys_dim = 3``) are wired end-to-end in GWJAX; preprocessors
+    such as ``kmeans_cli`` may pass ``allow_0d=True`` for 0D molecular boxes.
     """
     if params.get("sys_dim") is None:
         raise ValueError(
@@ -3405,7 +3406,8 @@ def _require_sys_dim(params, filename) -> None:
             f"GATE sys_dim_unsupported: {filename} sets invalid sys_dim = {raw_dim!r}; "
             "want sys_dim = 3 (bulk) or sys_dim = 2 (slab)."
         ) from exc
-    if isinstance(raw_dim, bool) or dim_val not in (2, 3):
+    allowed_dims = (0, 2, 3) if allow_0d else (2, 3)
+    if isinstance(raw_dim, bool) or dim_val not in allowed_dims:
         raise ValueError(
             f"GATE sys_dim_unsupported: {filename} sets sys_dim = {raw_dim!r}; "
             "want sys_dim = 3 (3D bulk) or sys_dim = 2 (2D slab).\n"
@@ -3417,7 +3419,12 @@ def _require_sys_dim(params, filename) -> None:
             "  doc:  docs/input_reference.md, sys_dim.")
 
 
-def read_lorrax_input(filename: str) -> dict:
+def read_lorrax_input(
+    filename: str,
+    *,
+    discover_centroids: bool = True,
+    allow_0d: bool = False,
+) -> dict:
     """Produce typed deck values and resolved band counts; see docs/dev/gw_config_contracts.md."""
     from common.deck_toml import flatten_gw_bse_toml, is_toml_deck, load_toml_deck
     with open(filename, 'r') as f:
@@ -3427,7 +3434,9 @@ def read_lorrax_input(filename: str) -> dict:
     kp_idx = None
     if is_toml_deck(filename, text):
         raw_toml = load_toml_deck(filename)
-        section, toml_meta = flatten_gw_bse_toml(raw_toml, path=filename)
+        section, toml_meta = flatten_gw_bse_toml(
+            raw_toml, path=filename, discover_centroids=discover_centroids,
+        )
         start, end = 0, len(lines)
         from runtime.renames import refuse_old_deck_keys, refuse_old_deck_values
         refuse_old_deck_keys("gw", section)
@@ -3467,7 +3476,8 @@ def read_lorrax_input(filename: str) -> dict:
             "fix: remove `screened_coulomb_cutoff` and use `zeta_cutoff` / "
             "`bare_coulomb_cutoff` instead (or `epsmat_ecut` in an [epsmat] deck for BGW export)."
         )
-    _require_sys_dim(params, filename)
+    _require_sys_dim(params, filename, allow_0d=allow_0d)
+    _band_request_form(params, params[_DECK_NAMED_KEYS])
     _resolve_tangential_inputs(params)
     _resolve_cd_inputs(params)
     _counts = resolve_band_counts(params, deck_named=params[_DECK_NAMED_KEYS])

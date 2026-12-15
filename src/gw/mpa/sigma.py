@@ -332,6 +332,11 @@ def _integrate_sigma_batches(
                         and getattr(meta, "mu_basis", None) is not None
                         and not getattr(meta.mu_basis, "is_identity", False)
                     )
+                    from lxkit import memory as _lx_mem_sig
+                    _live_room_sig = (
+                        float(_lx_mem_sig.bucket(_lx_mem_sig.room(bucketed=True)))
+                        if _lx_mem_sig.run() else None
+                    )
                     slab_plan = choose_sigma_pole_slabs(
                         mesh_xy=mesh_xy,
                         kgrid=kgrid,
@@ -344,6 +349,7 @@ def _integrate_sigma_batches(
                         has_odd=bool((_pm or {}).get("has_odd", False)),
                         omega_is_complex=bool((_pm or {}).get("omega_is_complex", False)),
                         F_bytes=_F_bytes,
+                        live_room_bytes=_live_room_sig,
                         poles_on_host=bool(
                             host_pole_source is not None
                             and (getattr(host_pole_source, "disk_backed", False) or not _needs_pack)
@@ -352,6 +358,7 @@ def _integrate_sigma_batches(
                         _force_pole_slabs=_force_pole_slabs,
                         _force_subtile_2d=_force_subtile_2d,
                         n_tau_eff=_n_tau_dyn,
+                        n_br=(1 if not brackets else len(brackets)),
                     )
             else:
                 _tan_sub = getattr(w_synthesis, "_subtile_synth", None)
@@ -382,6 +389,8 @@ def _integrate_sigma_batches(
                             meta, _tan_hdr, (0, _tan_nq), mesh_xy=mesh_xy, axis="y"),
                         _force_subtile_2d=_force_subtile_2d,
                         n_tau_eff=_n_tau_dyn,
+                        n_br=(1 if not brackets else len(brackets)),
+                        max_slab_extents=_tan_sub.get("local_slab_extents"),
                     )
             if slab_plan is not None:
                 from gw.production_report import log_stage_row
@@ -422,12 +431,8 @@ def _integrate_sigma_batches(
                 subtile_faces = (psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
         if subtile_faces is not None and not is_subtile_2d_axis:
             # Analytic pre-gate BEFORE compiling "axis" placement (no compile-then-discard).
-            from common.gpu_utils import device_budget_bytes as _dev_budget_sf
-            from gw.subtile_stream import _analytic_axis_green_bytes, _compiled_green_placement
-            from lxkit import memory as _mem_sf
-            _bud_sf = float(_dev_budget_sf())
-            _ax_est_sf = _analytic_axis_green_bytes(subtile_faces, mesh_xy)
-            if _bud_sf <= 0.0 or _ax_est_sf <= 0.85 * float(_mem_sf.bucket(max(0.0, _bud_sf - _F_bytes))):
+            from gw.subtile_stream import axis_green_placement_fits, _compiled_green_placement
+            if axis_green_placement_fits(subtile_faces, mesh_xy, resident_bytes=_F_bytes):
                 _compiled_green_placement(mesh_xy, "axis", subtile_faces, ahead=True)
 
         def scalar_tau(sum_layout, prepared):
@@ -1798,14 +1803,10 @@ def compute_sigma_c_mpa_omega_grid(
                 and _force_subtile_2d is None
                 and tau_kernel_factory is None and sector_context is None
                 and getattr(wfns, "green_parent", None) is not None):
-            from common.gpu_utils import device_budget_bytes as _dev_bud_pre
-            from gw.subtile_stream import _analytic_axis_green_bytes, _compiled_green_placement
-            from lxkit import memory as _mem_pre
+            from gw.subtile_stream import axis_green_placement_fits, _compiled_green_placement
             _pre_subtile_faces = _padded_sigma_faces(
                 wfns, sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic"))
-            _bud_pre = float(_dev_bud_pre())
-            _ax_est_pre = _analytic_axis_green_bytes(_pre_subtile_faces, mesh_xy)
-            if _bud_pre <= 0.0 or _ax_est_pre <= 0.85 * float(_mem_pre.bucket(_bud_pre)):
+            if axis_green_placement_fits(_pre_subtile_faces, mesh_xy):
                 _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces, ahead=True)
             if not tangential:
                 _pre_subtile_faces = None
@@ -1913,14 +1914,13 @@ def compute_sigma_c_mpa_omega_grid(
                 if (sector_context is None and tau_kernel_factory is None
                         and _pre_subtile_faces is not None and plan):
                     def _on_planned_window0(abs_syn):
-                        from common.gpu_utils import device_budget_bytes as _dev_bud_a
                         from gw.subtile_stream import (
-                            _analytic_axis_green_bytes,
+                            axis_green_placement_fits,
                             _compiled_green_placement,
                             _with_borrowed_green_faces,
                         )
                         from gw.ppm_accumulators import _device_window_runner
-                        from lxkit import device_vendor, memory
+                        from lxkit import device_vendor
 
                         if request is None and (grid_ry is None or not np.asarray(grid_ry).size):
                             return
@@ -1987,15 +1987,16 @@ def compute_sigma_c_mpa_omega_grid(
                                     extra_col_cuts_fn=lambda: _tangential_lg_cuts(
                                         meta, _tan_hdr_a, (0, _tan_nq_a), mesh_xy=mesh_xy, axis="y"),
                                     n_tau_eff=_n_tau_a,
+                                    n_br=(1 if not band_brackets else len(band_brackets)),
+                                    max_slab_extents=_tan_sub_a.get("local_slab_extents"),
                                 )
                                 if _plan_a is not None:
                                     return
-                        _bud_a = float(_dev_bud_a())
-                        _ax_est_a = _analytic_axis_green_bytes(_pre_subtile_faces, mesh_xy)
-                        _static_room_a = float(memory.bucket(max(0.0, _bud_a - (_f_a + _res_syn_a)))) if _bud_a > 0.0 else 0.0
                         sum_layout = (
                             "axis"
-                            if (_bud_a <= 0.0 or _ax_est_a <= 0.85 * _static_room_a)
+                            if axis_green_placement_fits(
+                                _pre_subtile_faces, mesh_xy, resident_bytes=_f_a + _res_syn_a,
+                            )
                             else "face"
                         )
                         if is_gpu and sum_layout != "axis":

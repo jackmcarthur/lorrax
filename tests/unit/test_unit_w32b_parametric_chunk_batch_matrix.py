@@ -617,93 +617,6 @@ def test_a_monotonicity_and_no_starvation():
 # ===========================================================================
 
 
-def _call_choose_column_budget(fn, n_mu: int, n_omega: int, *, px: int, room_bytes: int, monkeypatch) -> int:
-    from lxkit import memory
-
-    params = inspect.signature(fn).parameters
-    kw: dict = {}
-    if "px" in params:
-        kw["px"] = int(px)
-    elif "ranks" in params:
-        kw["ranks"] = int(px)
-    elif "n_ranks" in params:
-        kw["n_ranks"] = int(px)
-    elif "ndev" in params:
-        kw["ndev"] = int(px)
-
-    has_room_kw = False
-    for rname in ("room_bytes", "room", "budget_bytes"):
-        if rname in params:
-            kw[rname] = int(room_bytes)
-            has_room_kw = True
-            break
-
-    if has_room_kw:
-        return int(fn(n_mu, n_omega, **kw))
-
-    saved_run = dict(memory._RUN)
-    try:
-        memory.set_budget(int(room_bytes))
-        monkeypatch.setattr(memory, "room", lambda *, bucketed=True: int(room_bytes))
-        return int(fn(n_mu, n_omega, **kw))
-    finally:
-        memory._RUN.clear()
-        memory._RUN.update(saved_run)
-
-
-def _check_b1_mpa_store_column_budget(monkeypatch) -> None:
-    from file_io.mpa_store import choose_column_budget
-
-    n_omega = 16
-    # 1. N_mu = 200k at P = 144..576 across all budgets including tight 2 GiB:
-    #    per-rank working set (input + pole outputs) must stay <= 0.25 * room_bytes.
-    for p in (144, 576):
-        side = _square_side(p)
-        for px_val in (side, p):
-            for gb in BUDGET_GBS:
-                room_b = gb * GIB
-                n_cols = _call_choose_column_budget(
-                    choose_column_budget, 200000, n_omega, px=px_val, room_bytes=room_b, monkeypatch=monkeypatch,
-                )
-                assert 1 <= n_cols <= 200000
-                per_rank_b = (2 * n_omega) * math.ceil(200000 / px_val) * n_cols * 16
-                assert per_rank_b <= 0.25 * room_b, (
-                    f"mpa_store OOM jump at N_mu=200k, P={p}, px={px_val}, room={gb} GiB: "
-                    f"n_cols={n_cols}, per_rank={per_rank_b / GIB:.3f} GiB > {0.25 * gb:.3f} GiB"
-                )
-
-    # 2. Weak-scaling ratio bytes(P=576) / bytes(P=16) <= 1.25 (fixed N_mu^2 / P = const).
-    for gb in (2, 28):
-        room_b = gb * GIB
-        n_mu_16 = int(round(200000 * math.sqrt(16.0 / 576.0)))  # 33_333
-        n_mu_576 = 200000
-        for px16, px576 in ((4, 24), (16, 576)):
-            c16 = _call_choose_column_budget(
-                choose_column_budget, n_mu_16, n_omega, px=px16, room_bytes=room_b, monkeypatch=monkeypatch,
-            )
-            c576 = _call_choose_column_budget(
-                choose_column_budget, n_mu_576, n_omega, px=px576, room_bytes=room_b, monkeypatch=monkeypatch,
-            )
-            b16 = (2 * n_omega) * math.ceil(n_mu_16 / px16) * c16 * 16
-            b576 = (2 * n_omega) * math.ceil(n_mu_576 / px576) * c576 * 16
-            assert b16 <= 0.25 * room_b and b576 <= 0.25 * room_b
-            assert b576 / max(b16, 1) <= 1.25, (
-                f"mpa_store weak-scaling jump at room={gb} GiB (px={px16}->{px576}): "
-                f"b576={b576}, b16={b16}, ratio={b576 / max(b16, 1):.3f}"
-            )
-
-    # 3. Tight 2 GiB across all 4 corners.
-    tight_room = 2 * GIB
-    for corner in CORNER_GRID:
-        p = corner.p_values[0]
-        n_cols = _call_choose_column_budget(
-            choose_column_budget, corner.n_mu, n_omega, px=p, room_bytes=tight_room, monkeypatch=monkeypatch,
-        )
-        one_col_b = (2 * n_omega) * math.ceil(corner.n_mu / p) * 16
-        per_rank_b = one_col_b * n_cols
-        if one_col_b <= 0.25 * tight_room:
-            assert per_rank_b <= 0.25 * tight_room, (corner.name, p, n_cols, per_rank_b)
-
 
 def _check_b2_distrib_la_panel_budget() -> None:
     from distrib_la.matmul import _PANEL_ROOM_CAP_MAX, _PANEL_ROOM_CAP_MIN, _panel_budget_bytes
@@ -923,7 +836,6 @@ def _check_b7_tangential_screening_disk_q_spill(tmp_path, monkeypatch) -> None:
 
 def test_b_no_oom_jumps_across_corners(tmp_path, monkeypatch):
     """Group B: Zero OOM jumps across 4 corners + tight 2 GiB + relaxed cap + disk spill."""
-    _check_b1_mpa_store_column_budget(monkeypatch)
     _check_b2_distrib_la_panel_budget()
     _check_b3_qsgw_head_wing_k_block()
     _check_b4_sketch_select_room_and_basis_width()

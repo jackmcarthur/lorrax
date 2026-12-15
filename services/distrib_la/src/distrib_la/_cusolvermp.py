@@ -53,7 +53,12 @@ __all__ = [
     "potrs_padded_rhs",
     "distributed_eigh",
     "context_key",
+    "ensure_traced_contexts",
     "get_or_init_context",
+    "has_context",
+    "is_pricing_only",
+    "pricing_only",
+    "record_traced_contexts",
     "release_cusolvermp_workspace",
 ]
 
@@ -103,9 +108,81 @@ def pricing_only():
         _PRICING_TLS.depth = prev
 
 
+def is_pricing_only() -> bool:
+    """True when the current thread is inside :func:`pricing_only`."""
+    return getattr(_PRICING_TLS, "depth", 0) > 0
+
+
+def is_recording_traced_contexts() -> bool:
+    """True when the current thread is inside :func:`record_traced_contexts`."""
+    return bool(getattr(_PRICING_TLS, "recorders", None))
+
+
+@contextmanager
+def record_traced_contexts():
+    """Record distributed contexts referenced during tracing/lowering without opening them.
+
+    Nesting-safe and thread-local.  Yields a ``list[tuple[Mesh, bool]]`` populated
+    with ``(mesh, col_major)`` pairs for cuSOLVERMp contexts (and ``(mesh, None)``
+    entries for ScaLAPACK/ELPA mesh contexts) referenced while active.  Suppresses
+    live ``get_or_init_context`` bootstrap during ``.lower()`` / ``.compile()`` and
+    returns the pure deterministic FFI ``ctx_key``; pass the recorded list to
+    :func:`ensure_traced_contexts` right before actual device execution.
+    """
+    stack = getattr(_PRICING_TLS, "recorders", None)
+    if stack is None:
+        stack = []
+        _PRICING_TLS.recorders = stack
+    recorded: list[tuple[Mesh, bool]] = []
+    stack.append(recorded)
+    try:
+        yield recorded
+    finally:
+        stack.pop()
+
+
+def _record_mesh_context(mesh: Mesh) -> bool:
+    """Append a ``_mesh_ctx`` reference to every active recorder; True when recording."""
+    recorders = getattr(_PRICING_TLS, "recorders", None)
+    if not recorders:
+        return False
+    entry = (mesh, None)
+    for rec in recorders:
+        rec.append(entry)
+    return True
+
+
+def ensure_traced_contexts(contexts) -> None:
+    """Idempotently open every distributed context recorded by :func:`record_traced_contexts`."""
+    if not contexts:
+        return
+    seen: set[tuple] = set()
+    for mesh, col_major in contexts:
+        if col_major is None:
+            from distrib_la import _mesh_ctx
+            dedup = ("mesh", mesh_platform(mesh), int(mesh.shape["x"]), int(mesh.shape["y"]))
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            _mesh_ctx.get_or_init_context(mesh)
+        else:
+            cm = bool(col_major)
+            dedup = ("cusolvermp", int(mesh.shape["x"]), int(mesh.shape["y"]), cm)
+            if dedup in seen:
+                continue
+            seen.add(dedup)
+            get_or_init_context(mesh, col_major=cm)
+
+
 def has_context(mesh: Mesh, *, col_major: bool = False) -> bool:
     """True when this mesh's cuSOLVERMp context is already open in this process."""
-    return _ctx_key(mesh, col_major) in _CTX_CACHE
+    if hasattr(mesh, "axis_names"):
+        key = _ctx_key(mesh, col_major)
+    elif hasattr(mesh, "shape") and "x" in mesh.shape and "y" in mesh.shape:
+        key = (int(mesh.shape["x"]), int(mesh.shape["y"]), bool(col_major))
+    else:
+        return False
+    return key in _CTX_CACHE
 
 
 def _ctx_config(key: MeshKey) -> str:
@@ -159,6 +236,9 @@ def get_or_init_context(mesh: Mesh, *, col_major: bool = False) -> int:
     so eigh, LU, Cholesky and subspace ops share ONE process-lifetime context.
     """
     key = _ctx_key(mesh, col_major)
+    h = _CTX_CACHE.get(key)
+    if h is not None:
+        return h
     with _CTX_LOCK:
         h = _CTX_CACHE.get(key)
         if h is not None:
@@ -177,10 +257,19 @@ def context_key(mesh: Mesh, *, col_major: bool = False) -> int:
     A pure function of (p, q, layout), identical on every rank and in every
     run, so a module that carries it stays cacheable; the native handler
     resolves it to the live context this call ensured and bound.  Inside
-    :func:`pricing_only` (abstract ``lower().compile()`` never executed),
-    returns the deterministic key without bootstrapping NCCL/cuSOLVERMp.
+    :func:`record_traced_contexts` or :func:`pricing_only` (tracing/lowering
+    before execution or abstract pricing), returns the deterministic key
+    without bootstrapping NCCL/cuSOLVERMp; every active recorder receives
+    ``(mesh, col_major)`` so :func:`ensure_traced_contexts` opens the context
+    right before actual GPU execution.
     """
     key = _ctx_key(mesh, col_major)
+    recorders = getattr(_PRICING_TLS, "recorders", None)
+    if recorders:
+        entry = (mesh, bool(col_major))
+        for rec in recorders:
+            rec.append(entry)
+        return loader.context_key(_ctx_config(key))
     if getattr(_PRICING_TLS, "depth", 0) > 0:
         return loader.context_key(_ctx_config(key))
     get_or_init_context(mesh, col_major=col_major)

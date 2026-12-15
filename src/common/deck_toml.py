@@ -238,11 +238,29 @@ def parse_toml_path(spec: Any, key: str) -> dict[str, list[dict[str, Any]]]:
     }
 
 
+def _rank0_fs_read(path: str, *, stage: str, read):
+    """Run filesystem auto-discovery on rank 0 and broadcast when distributed; pure stdlib otherwise."""
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        try:
+            if int(jax_mod.process_count()) > 1:
+                from common.collectives import rank0_read
+                return rank0_read(path, stage=stage, read=read)
+        except Exception:
+            pass
+    return read()
+
+
 def discover_centroids_file(deck_dir: str, *, current: bool = False) -> str | None:
-    """Single non-recursive directory scan for a unique centroids table."""
-    try:
-        entries = sorted(os.listdir(deck_dir))
-    except OSError:
+    """Single non-recursive directory scan for a unique centroids table (rank-0 broadcast when distributed)."""
+    def _scan():
+        try:
+            return sorted(os.listdir(deck_dir))
+        except OSError:
+            return None
+
+    entries = _rank0_fs_read(deck_dir, stage="deck_toml.discover_centroids", read=_scan)
+    if entries is None:
         return None
     if current:
         matches = [
@@ -269,13 +287,19 @@ def discover_centroids_file(deck_dir: str, *, current: bool = False) -> str | No
 
 def _discover_restart_present(deck_dir: str, centroids_file: str | None) -> bool:
     tmp_dir = os.path.join(deck_dir, "tmp")
-    if not os.path.isdir(tmp_dir):
-        return False
-    try:
-        entries = [e for e in os.listdir(tmp_dir)
-                   if e.startswith("isdf_tensors_") and e.endswith(".h5")]
-    except OSError:
-        return False
+
+    def _scan():
+        if not os.path.isdir(tmp_dir):
+            return []
+        try:
+            return sorted(
+                e for e in os.listdir(tmp_dir)
+                if e.startswith("isdf_tensors_") and e.endswith(".h5")
+            )
+        except OSError:
+            return []
+
+    entries = _rank0_fs_read(tmp_dir, stage="deck_toml.discover_restart", read=_scan)
     if not entries:
         return False
     if centroids_file:
@@ -289,12 +313,16 @@ def _discover_restart_present(deck_dir: str, centroids_file: str | None) -> bool
 
 def _discover_auto_eqp(deck_dir: str, *, is_qsgw: bool) -> tuple[str | None, str]:
     """Return ``(filename_or_None, kind)`` where kind is ``'rotations' | 'eqp' | 'dft'``."""
-    if is_qsgw and os.path.isfile(os.path.join(deck_dir, "qp_wfn_rotations.h5")):
-        return "qp_wfn_rotations.h5", "rotations"
-    for cand in ("eqp1.dat", "eqp_co.dat", "eqp.dat"):
-        if os.path.isfile(os.path.join(deck_dir, cand)):
-            return cand, "eqp"
-    return None, "dft"
+    def _scan():
+        if is_qsgw and os.path.isfile(os.path.join(deck_dir, "qp_wfn_rotations.h5")):
+            return ["qp_wfn_rotations.h5", "rotations"]
+        for cand in ("eqp1.dat", "eqp_co.dat", "eqp.dat"):
+            if os.path.isfile(os.path.join(deck_dir, cand)):
+                return [cand, "eqp"]
+        return [None, "dft"]
+
+    found, kind = _rank0_fs_read(deck_dir, stage="deck_toml.discover_eqp", read=_scan)
+    return found, kind
 
 
 class DeckSectionView:
@@ -368,7 +396,12 @@ def _check_allowed_keys(tbl: dict[str, Any], allowed: set[str], section: str, pa
         )
 
 
-def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionView, dict[str, Any]]:
+def flatten_gw_bse_toml(
+    raw: dict[str, Any],
+    *,
+    path: str,
+    discover_centroids: bool = True,
+) -> tuple[DeckSectionView, dict[str, Any]]:
     """Map ``lorrax.toml`` tables onto flat ``gw_config`` keys + structured metadata.
 
     Returns ``(section_view, meta)`` where ``meta`` holds optional structured
@@ -476,10 +509,6 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
         _set_unique(flat, "nval", int(gw_tbl["nval"]), "[gw] nval", origins)
     if "ncond" in gw_tbl:
         _set_unique(flat, "ncond", int(gw_tbl["ncond"]), "[gw] ncond", origins)
-        if "nval" not in gw_tbl and "number_bands_protected" not in gw_tbl:
-            # Explicit ncond without nval -> inherit full valence count from WFN.h5
-            meta["toml_nval_auto"] = True
-            _set_unique(flat, "nval", 0, "[gw] auto-nval", origins)
 
     if "sigma_omega_range" in gw_tbl:
         rng = gw_tbl["sigma_omega_range"]
@@ -491,18 +520,12 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
         if ok in gw_tbl:
             _set_unique(flat, ok, float(gw_tbl[ok]), f"[gw] {ok}", origins)
 
+    qp_window_pair: tuple[float, float] | None = None
     if "qp_window_ev" in gw_tbl:
         rng = gw_tbl["qp_window_ev"]
         if not isinstance(rng, (list, tuple)) or len(rng) != 2:
             raise ValueError("[gw] qp_window_ev expects [min_ev, max_ev]")
-        lo, hi = float(rng[0]), float(rng[1])
-        if "sigma_omega_min_ev" not in flat:
-            _set_unique(flat, "sigma_omega_min_ev", lo, "[gw] qp_window_ev", origins)
-        if "sigma_omega_max_ev" not in flat:
-            _set_unique(flat, "sigma_omega_max_ev", hi, "[gw] qp_window_ev", origins)
-        exp_acc = str(raw.get("expert", {}).get("sigma_w_accuracy", "")).strip().lower()
-        if flat.get("compute_mode") == "tangential" and exp_acc in ("optical", "ordered_optical"):
-            _set_unique(flat, "sigma_w_qp_window_ev", f"{lo}:{hi}", "[gw] qp_window_ev", origins)
+        qp_window_pair = (float(rng[0]), float(rng[1]))
 
     if "broadening" in gw_tbl:
         _set_unique(flat, "sigma_regularization_ev", float(gw_tbl["broadening"]), "[gw] broadening", origins)
@@ -586,12 +609,12 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
             _set_unique(flat, bk, bool(gw_tbl[bk]), f"[gw] {bk}", origins)
 
     # Auto-discover centroids_file (and current centroids for 4c) if omitted
-    if "centroids_file" not in flat:
+    if discover_centroids and "centroids_file" not in flat:
         auto_c = discover_centroids_file(deck_dir, current=False)
         if auto_c is not None:
             flat["centroids_file"] = auto_c
             origins["centroids_file"] = "auto-discovered"
-    if is_4c and "centroids_file_current" not in flat:
+    if discover_centroids and is_4c and "centroids_file_current" not in flat:
         auto_cc = discover_centroids_file(deck_dir, current=True)
         if auto_cc is not None:
             flat["centroids_file_current"] = auto_cc
@@ -766,7 +789,8 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
     if "dipole_file" in bse_tbl:
         _set_unique(flat, "dipole_file", str(bse_tbl["dipole_file"]), "[bse] dipole_file", origins)
     elif bse_tbl and bse_tbl.get("dipoles", True) is not False and "dipole_file" not in flat:
-        if os.path.isfile(os.path.join(deck_dir, "dipole.h5")):
+        dip_p = os.path.join(deck_dir, "dipole.h5")
+        if _rank0_fs_read(dip_p, stage="deck_toml.discover_dipole", read=lambda: os.path.isfile(dip_p)):
             flat["dipole_file"] = "dipole.h5"
             origins["dipole_file"] = "auto-discovered"
 
@@ -794,6 +818,31 @@ def flatten_gw_bse_toml(raw: dict[str, Any], *, path: str) -> tuple[DeckSectionV
             v = " ".join(str(x) for x in v)
         _set_unique(flat, kl, v, f"[expert] {k}", origins)
     meta["expert_keys"] = frozenset(exp_keys)
+
+    # Synthesize derived defaults AFTER [expert] merge so explicit [expert]
+    # overrides never collide with GATE toml_duplicate_key.
+    if (
+        "ncond" in gw_tbl
+        and "nval" not in flat
+        and "number_bands_protected" not in flat
+    ):
+        # Explicit ncond without nval -> inherit full valence count from WFN.h5
+        meta["toml_nval_auto"] = True
+        _set_unique(flat, "nval", 0, "[gw] auto-nval", origins)
+
+    if qp_window_pair is not None:
+        lo, hi = qp_window_pair
+        if "sigma_omega_min_ev" not in flat:
+            _set_unique(flat, "sigma_omega_min_ev", lo, "[gw] qp_window_ev", origins)
+        if "sigma_omega_max_ev" not in flat:
+            _set_unique(flat, "sigma_omega_max_ev", hi, "[gw] qp_window_ev", origins)
+        exp_acc = str(flat.get("sigma_w_accuracy", "")).strip().lower()
+        if (
+            flat.get("compute_mode") == "tangential"
+            and exp_acc in ("optical", "ordered_optical")
+            and "sigma_w_qp_window_ev" not in flat
+        ):
+            _set_unique(flat, "sigma_w_qp_window_ev", f"{lo}:{hi}", "[gw] qp_window_ev", origins)
 
     return DeckSectionView(flat), meta
 
@@ -1067,6 +1116,16 @@ def stage_downfold_bse_toml(
     for gk in ("centroids_file_current", "kin_ion_file", "parallel_transport_file", "hubbard_input", "hubbard_occupations"):
         if gk in gw_tbl and gw_tbl[gk]:
             gw_tbl[gk] = _resolve_deck_rel(parent_dir, gw_tbl[gk])
+    if "head_correction" in gw_tbl and isinstance(gw_tbl["head_correction"], str):
+        hc_v = gw_tbl["head_correction"].strip()
+        if hc_v.lower().endswith(".h5") or "/" in hc_v:
+            gw_tbl["head_correction"] = _resolve_deck_rel(parent_dir, hc_v)
+    if isinstance(gw_tbl.get("sc"), dict) and gw_tbl["sc"].get("initial_qp_rotations_file"):
+        sc_copy = dict(gw_tbl["sc"])
+        sc_copy["initial_qp_rotations_file"] = _resolve_deck_rel(
+            parent_dir, sc_copy["initial_qp_rotations_file"],
+        )
+        gw_tbl["sc"] = sc_copy
     if "kin_ion_file" not in gw_tbl and present.get("kin_ion.h5", False):
         gw_tbl["kin_ion_file"] = os.path.abspath(os.path.join(parent_dir, "kin_ion.h5"))
 

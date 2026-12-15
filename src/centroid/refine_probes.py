@@ -100,8 +100,9 @@ def _g_bounds_from_miller(miller, live) -> tuple[int, int, int]:
 def _rank_hbm_budget_bytes(mesh) -> int:
     """Collectively agreed per-device HBM/RAM budget in bytes (generalizes across CUDA, ROCm, and CPU)."""
     from common.collectives import all_gather_processes
-    from common.gpu_utils import get_host_memory_total_gb
+    from common.gpu_utils import device_budget_bytes, get_host_memory_total_gb
 
+    explicit_budget = int(device_budget_bytes() or 0)
     devs = [d for d in mesh.devices.flat if d.process_index == jax.process_index()] or list(jax.local_devices())
     limits = []
     for d in devs:
@@ -109,7 +110,9 @@ def _rank_hbm_budget_bytes(mesh) -> int:
         lim = int(stats.get("bytes_limit") or 0)
         if lim > 0:
             limits.append(lim)
-    if limits:
+    if explicit_budget > 0:
+        local_lim = min(explicit_budget, min(limits)) if limits else explicit_budget
+    elif limits:
         local_lim = min(limits)
     else:
         host_gb = float(get_host_memory_total_gb() or 0.0)

@@ -1,8 +1,6 @@
 """Wave 31.7 regression tests for downfold schema, math gates, linalg forwarding, JIT hygiene, and memory plan."""
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -32,8 +30,7 @@ def _make_parent_gw_dir(tmp_path, *, section: str = "[cohsex]", extra: str = "")
 
 
 def test_downfold_config_linalg_verbose_and_gw_parent_deck(tmp_path):
-    """P0-2/P0-6/P2-2: linalg schema, verbose retention, and [gw] parent deck discovery/inheritance."""
-    from gw.downfold_cli import resolve_downfold_linalg
+    """P0-2/P0-6/P2-2: retired linalg refusal, verbose retention, and [gw] parent deck discovery/inheritance."""
     from gw.downfold_config import (
         DOWNFOLD_DEFAULTS,
         DownfoldConfig,
@@ -42,17 +39,17 @@ def test_downfold_config_linalg_verbose_and_gw_parent_deck(tmp_path):
         read_parent_cohsex_section,
     )
 
-    assert "linalg" in DOWNFOLD_DEFAULTS and DOWNFOLD_DEFAULTS["linalg"] == ""
+    assert "linalg" not in DOWNFOLD_DEFAULTS
 
     parent_dir, parent_deck = _make_parent_gw_dir(
-        tmp_path, section="[gw]", extra="linalg = distributed\n"
+        tmp_path, section="[gw]", extra="verbose = true\n"
     )
     sec = read_parent_cohsex_section(str(parent_deck))
-    assert sec is not None and sec["linalg"] == "distributed"
+    assert sec is not None and sec["verbose"] == "true"
     assert discover_parent_input_file(str(parent_dir / "tmp")) == str(parent_deck.resolve())
     assert _read_parent_bse_band_counts(str(parent_deck)) == (4, 6)
 
-    # Inherit band window & linalg from [gw] parent deck; preserve verbose = true
+    # Inherit band window from [gw] parent deck; preserve verbose = true / false
     out_dir = tmp_path / "child_a"
     df_in = tmp_path / "df_inherit.in"
     df_in.write_text(
@@ -65,38 +62,31 @@ def test_downfold_config_linalg_verbose_and_gw_parent_deck(tmp_path):
     cfg = DownfoldConfig.from_input_file(str(df_in))
     assert cfg.parent_input_file == str(parent_deck.resolve())
     assert (cfg.bse_val_bands, cfg.bse_cond_bands) == (4, 6)
-    assert cfg.linalg == ""
     assert cfg.verbose is True
-    assert resolve_downfold_linalg(cfg) == "distributed"
 
-    # Explicit linalg overrides parent deck; case-normalized
-    for val in ("auto", "LOCAL", "Distributed"):
-        df_ov = tmp_path / f"df_{val.lower()}.in"
-        df_ov.write_text(
-            "[downfold]\n"
-            f"source_restart = {parent_dir}\n"
-            f"output_restart = {tmp_path / f'out_{val.lower()}'}\n"
-            f"linalg = {val}\n"
-            "verbose = false\n",
-            encoding="utf-8",
-        )
-        cfg_ov = DownfoldConfig.from_input_file(str(df_ov))
-        assert cfg_ov.linalg == val.lower()
-        assert cfg_ov.verbose is False
-        assert resolve_downfold_linalg(cfg_ov) == val.lower()
-        assert f"linalg            {val.lower()}" in cfg_ov.describe()
-
-    # Invalid linalg refused with structured GATE
-    df_bad = tmp_path / "df_bad_linalg.in"
-    df_bad.write_text(
+    df_quiet = tmp_path / "df_quiet.in"
+    df_quiet.write_text(
         "[downfold]\n"
         f"source_restart = {parent_dir}\n"
-        f"output_restart = {tmp_path / 'out_bad'}\n"
-        "linalg = bogus_solver\n",
+        f"output_restart = {tmp_path / 'out_quiet'}\n"
+        "verbose = false\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="GATE downfold_linalg"):
-        DownfoldConfig.from_input_file(str(df_bad))
+    cfg_quiet = DownfoldConfig.from_input_file(str(df_quiet))
+    assert cfg_quiet.verbose is False
+
+    # Retired linalg deck key is refused with structured GATE
+    for val in ("auto", "local", "distributed", "bogus_solver"):
+        df_bad = tmp_path / f"df_bad_linalg_{val}.in"
+        df_bad.write_text(
+            "[downfold]\n"
+            f"source_restart = {parent_dir}\n"
+            f"output_restart = {tmp_path / f'out_bad_{val}'}\n"
+            f"linalg = {val}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="GATE downfold_retired_linalg"):
+            DownfoldConfig.from_input_file(str(df_bad))
 
 
 @pytest.mark.parametrize(
@@ -173,9 +163,6 @@ def test_downfold_config_and_cli_use_rank0_read_payload_at_multirank(tmp_path, m
     assert (nv, nc) == (4, 6)
     assert "downfold.read_parent_section" in stages_seen
 
-    cfg_stub = SimpleNamespace(linalg="", parent_input_file=str(parent_deck))
-    assert downfold_cli.resolve_downfold_linalg(cfg_stub) == "local"
-
     rep_path = downfold_cli._resolve_report_path(str(df_in), "downfold.out")
     assert rep_path == str(out_dir / "downfold.out")
     assert "downfold.resolve_report_path" in stages_seen
@@ -206,37 +193,32 @@ def test_downfold_linalg_forwarding_and_nonfinite_eigenvalue_gates(mesh_2x2, mon
     s_q0 = jax.make_array_from_callback(
         (4, 4), NamedSharding(mesh_2x2, P("x", "y")), lambda idx: eye2[idx]
     )
-    s_1q = jax.make_array_from_callback(
-        (1, 4, 4), NamedSharding(mesh_2x2, P(None, "x", "y")), lambda idx: eye2[None][idx]
-    )
+    def _mk_s1q():
+        return jax.make_array_from_callback(
+            (1, 4, 4), NamedSharding(mesh_2x2, P(None, "x", "y")), lambda idx: eye2[None][idx]
+        )
     L_w = np.ones((3, 4), dtype=np.complex128)
     R_w = L_w.conj().T.copy()
 
-    for lin_val, exp_backend, exp_route, expect_room in (
-        ("distributed", "distributed", "auto", False),
-        ("local", "off", "batch_reshard", False),
-        ("auto", "auto", "auto", True),
-    ):
-        recorded.clear()
-        ev = downfold.pool_gram_spectrum(s_q0, mesh_2x2, mu_logical=4, linalg=lin_val)
-        assert np.allclose(ev, 1.0)
-        assert recorded[-1]["backend"] == exp_backend
-        assert recorded[-1]["batched_route"] == exp_route
-        assert (recorded[-1]["budget_bytes"] is not None) is expect_room
+    recorded.clear()
+    ev = downfold.pool_gram_spectrum(s_q0, mesh_2x2, mu_logical=4)
+    assert np.allclose(ev, 1.0)
+    assert recorded[-1]["backend"] == "auto"
+    assert recorded[-1]["batched_route"] == "auto"
+    assert recorded[-1]["budget_bytes"] is not None
 
-        downfold.build_transfer(
-            s_1q, s_1q, mesh_2x2, rcond=1e-6, announce=False, linalg=lin_val
-        )
-        assert recorded[-1]["backend"] == exp_backend
-        assert recorded[-1]["batched_route"] == exp_route
-        assert (recorded[-1]["budget_bytes"] is not None) is expect_room
+    s_1q_a, s_1q_b = _mk_s1q(), _mk_s1q()
+    downfold.build_transfer(s_1q_a, s_1q_b, mesh_2x2, rcond=1e-6, announce=False)
+    assert recorded[-1]["backend"] == "auto"
+    assert recorded[-1]["batched_route"] == "auto"
+    assert recorded[-1]["budget_bytes"] is not None
 
-        downfold.transform_head_wings(
-            L_w, R_w, s_1q, mesh_2x2, mu_L_logical=4, mu_S_logical=4, linalg=lin_val
-        )
-        assert recorded[-1]["backend"] == exp_backend
-        assert recorded[-1]["batched_route"] == exp_route
-        assert (recorded[-1]["budget_bytes"] is not None) is expect_room
+    downfold.transform_head_wings(
+        L_w, R_w, _mk_s1q(), mesh_2x2, mu_L_logical=4, mu_S_logical=4
+    )
+    assert recorded[-1]["backend"] == "auto"
+    assert recorded[-1]["batched_route"] == "auto"
+    assert recorded[-1]["budget_bytes"] is not None
 
     # Inject NaN eigenvalues from distrib_la.plan("eigh", ...).batched(...)
     class _NanEighPlan:
@@ -246,12 +228,12 @@ def test_downfold_linalg_forwarding_and_nonfinite_eigenvalue_gates(mesh_2x2, mon
 
     monkeypatch.setattr(distrib_la, "plan", lambda op, mesh, **kw: _NanEighPlan())
     with pytest.raises(ValueError, match="GATE downfold_nonfinite"):
-        downfold.pool_gram_spectrum(s_q0, mesh_2x2, mu_logical=4, linalg="local")
+        downfold.pool_gram_spectrum(s_q0, mesh_2x2, mu_logical=4)
     with pytest.raises(ValueError, match="GATE downfold_nonfinite"):
-        downfold.build_transfer(s_1q, s_1q, mesh_2x2, rcond=1e-6, announce=False, linalg="local")
+        downfold.build_transfer(_mk_s1q(), _mk_s1q(), mesh_2x2, rcond=1e-6, announce=False)
     with pytest.raises(ValueError, match="GATE downfold_nonfinite"):
         downfold.transform_head_wings(
-            L_w, R_w, s_1q, mesh_2x2, mu_L_logical=4, mu_S_logical=4, linalg="local"
+            L_w, R_w, _mk_s1q(), mesh_2x2, mu_L_logical=4, mu_S_logical=4
         )
 
     # All-zero Gram refuses cleanly (retained ZERO directions) rather than producing NaN kappa
@@ -261,13 +243,13 @@ def test_downfold_linalg_forwarding_and_nonfinite_eigenvalue_gates(mesh_2x2, mon
 
     monkeypatch.setattr(distrib_la, "plan", lambda op, mesh, **kw: _ZeroEighPlan())
     with pytest.raises(ValueError, match="retained ZERO directions"):
-        downfold.build_transfer(s_1q, s_1q, mesh_2x2, rcond=1e-6, announce=False, linalg="local")
+        downfold.build_transfer(_mk_s1q(), _mk_s1q(), mesh_2x2, rcond=1e-6, announce=False)
 
 
 def test_host_close_keep_mask_parity_with_spectral_closure():
-    """P2-1: host _host_close_keep_mask matches spectral_closure.close_keep_mask bit-exact."""
+    """P2-1: host _close_keep_mask_host matches spectral_closure.close_keep_mask bit-exact."""
     from common import spectral_closure
-    from gw.downfold import _host_close_keep_mask
+    from gw.downfold import _close_keep_mask_host
 
     # Spectrum with a degenerate triplet straddling the rcond cut + zero pad
     ev = np.array([
@@ -277,7 +259,7 @@ def test_host_close_keep_mask_parity_with_spectral_closure():
     rcond = 1e-2
     keep0 = ev > (rcond * np.max(ev, axis=-1, keepdims=True))
 
-    k_host, pre_h, post_h = _host_close_keep_mask(ev, keep0, rtol=spectral_closure.DEFAULT_RTOL)
+    k_host, pre_h, post_h = _close_keep_mask_host(ev, keep0, rtol=spectral_closure.DEFAULT_RTOL)
     k_dev, pre_d, post_d = spectral_closure.close_keep_mask(
         jnp.asarray(ev), jnp.asarray(keep0), rtol=spectral_closure.DEFAULT_RTOL
     )

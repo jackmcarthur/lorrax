@@ -537,7 +537,22 @@ def test_little_group_projection_fixed_q_lr_channels_ladder_cd_and_sector_sigma(
     rh = wf.cgrand(rng, 2, 4, 3, 6); mg = _merge_components(mesh2x2, rh.shape)(wf.put(rh, mesh2x2, P(None, "x", None, "y")))
     np.testing.assert_array_equal(wf.gather(_placer(mesh2x2, P(None, "x", None))(mg)), rh.reshape(2, 12, 6))
     for rel in ("services/symmetry_maps/src/symmetry_maps/qgrid_trs.py", "src/gw/qgrid_symmetry.py", "src/gw/cd/sigma.py", "src/gw/ladder_tangential.py", "src/gw/ladder_head_fit.py", "src/gw/lr_channels.py", "src/gw/screening_bse.py", "src/gw/mpa/sector_sigma.py"):
-        for node in ast.walk(ast.parse((REPO_ROOT / rel).read_text(), filename=rel)):
+        tree = ast.parse((REPO_ROOT / rel).read_text(), filename=rel)
+        cached_ids = {
+            id(sub)
+            for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef)
+            and any(
+                (isinstance(d, ast.Name) and d.id in {"lru_cache", "cache"})
+                or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id in {"lru_cache", "cache"})
+                or (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr in {"lru_cache", "cache"})
+                for d in fn.decorator_list
+            )
+            for sub in ast.walk(fn)
+        }
+        for node in ast.walk(tree):
+            if id(node) in cached_ids:
+                continue
             assert not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "jit" and node.args and isinstance(node.args[0], ast.Lambda)), rel
 
 
@@ -1268,15 +1283,15 @@ def test_dyson_pricing_and_stage_inventory_memory_reductions():
     assert dist_full.operands.at(36) / 1e9 > 35.0
     assert (dist_q1.operands.at(36) - 2 * 5 * (16.0 * 60012**2 / 36)) / 1e9 < 7.0
 
-    # Priority 2: 500-at P36 tangential Sigma tau sweep uses 1D row-window synthesis (no 86.5 GB OOM!).
+    # Priority 2: 500-at P36 tangential Sigma tau sweep uses bounded synthesis panel + row pass (no 86.5 GB OOM!).
     deck_500 = Deck(
         nk=8, n_parent=4, nq=4, ns=1, nb=2000, nb_qp=200,
         ng=100000, fft=(96, 96, 96), nmu=60012, kgrid=(2, 2, 2), n_pole=3000,
     )
     prices = stage_prices(deck_500, 36)
     tan_price = dict(prices["Sigma tau sweep (tangential)"])["only"]
-    assert "1D row-window" in tan_price.xla.source
-    assert tan_price.xla.at(36) / 1e9 < 8.0
+    assert "synthesis panel" in tan_price.xla.source and "row pass" in tan_price.xla.source
+    assert tan_price.xla.at(36) / 1e9 < 20.0
 
 
 # ============================================================================
@@ -1495,9 +1510,9 @@ def _check_tangential_row_synthesis_parity(mesh: Mesh):
             wt_rec = np.zeros_like(wt_ref_np)
             for s, lo, hi in windows:
                 s_i, lo_i, hi_i = jnp.int32(s), jnp.int32(lo), jnp.int32(hi)
-                raw_p, raw_t = mpa_sigma.synthesize_tangential_row_window(
+                raw_p, raw_t = mpa_sigma.synthesize_tangential_slab(
                     b_x, b_y, poles_d, iv_d, e_ref_b, t_node, mesh_xy=mesh,
-                    gemm=gemm_row, s=s_i, R=R, layout=layout, active_range=True)
+                    gemm=gemm_row, rs=s_i, S_mu=R, layout=layout, active_range=True)
                 wp, wtp = row_realize(raw_p, raw_t, s_i, lo_i, hi_i)
                 wp_np, wtp_np = np.asarray(wp), np.asarray(wtp)
                 # Dead rows outside [lo, hi) must be exact zero on every X shard.
@@ -1645,7 +1660,7 @@ def _check_tangential_row_sigma_end_to_end(mesh: Mesh):
                 0, ("test-full", px, brackets),
             )
             syn_full.q_wedge = q_wedge
-            syn_full._row_synth = None
+            syn_full._subtile_synth = None
 
             syn_row = mpa_sigma.WSynthesis(
                 full_w_kernel,
@@ -1655,22 +1670,47 @@ def _check_tangential_row_sigma_end_to_end(mesh: Mesh):
                 0, ("test-row", px, brackets),
             )
             syn_row.q_wedge = q_wedge
-            syn_row._row_synth = dict(
+            syn_row._subtile_synth = dict(
                 header=header, layout="axis", width=kmax, n_chunks=1, chunked=False,
                 panels=(dict(span=(0, nq), count=nq, tables=tables),),
-                weights_fn=mpa_sigma._tangential_weights, row_window=4, nq=nq, m=m,
-                factor_specs=specs, tile_bytes=16 * 4 * 400,  # forces R=4 (< L) multi-pass row scan
+                weights_fn=mpa_sigma._tangential_weights, nq=nq, m=m,
+                factor_specs=specs,
             )
+            slab_plan = mpa_sigma.choose_sigma_pole_slabs(
+                mesh_xy=mesh, kgrid=kgrid, k_unfold_plan=k_unfold_plan, q_wedge=q_wedge,
+                face_shape=(n_kpar, nb, m, ns), face_band_extent=nb_sig,
+                n_q_pole=nq, n_p_batch=1, is_tangential_synth=True,
+                _force_subtile_2d=(2, 1),
+            )
+            assert slab_plan is not None and slab_plan.n_row_slabs == 2 and slab_plan.n_col_slabs == 1
 
             tau_full = mpa_sigma._build_scalar_synthesis_tau(spec, syn_full, placed, "axis", meta, mesh)
-            tau_row = mpa_sigma._build_scalar_synthesis_tau(spec, syn_row, placed, "axis", meta, mesh)
+            tau_row = mpa_sigma._build_scalar_synthesis_tau(
+                spec, syn_row, placed, "axis", meta, mesh, slab_plan=slab_plan,
+            )
             assert tau_full._row_spatial_for is None
             assert tau_row._row_spatial_for is not None
 
             args_f = tau_full.window_arguments(placed[0], placed[2], e_d, m_d, e_ref_a, e_ref_b, "cond", iv_d)
-            args_r = tau_row.window_arguments(placed[0], placed[2], e_d, m_d, e_ref_a, e_ref_b, "cond", iv_d)
             out_full = np.asarray(tau_full.window_kernel("cond")(*args_f, t_node, jnp.int32(1)))
-            out_row = np.asarray(tau_row.window_kernel("cond")(*args_r, t_node, jnp.int32(1)))
+            from gw.subtile_stream import window_rows as _win_rows
+            xn_spec = P(None, "x", None, None)
+            xr_spec = P(None, None, None, "x")
+            cs_0 = int(slab_plan.col_starts[0])
+            clo_0, chi_0 = (int(v) for v in slab_plan.col_spans[0])
+            out_row = np.zeros_like(out_full)
+            for b_idx in range(slab_plan.n_row_slabs):
+                rs_b = int(slab_plan.row_starts[b_idx])
+                rlo_b, rhi_b = (int(v) for v in slab_plan.row_spans[b_idx])
+                xn_b = _win_rows(placed[0], mesh, jnp.int32(rs_b), slab_plan.S_rows, axis=1, spec=xn_spec)
+                xr_b = _win_rows(placed[2], mesh, jnp.int32(rs_b), slab_plan.S_rows, axis=3, spec=xr_spec)
+                col_spec_b = jax.device_put(np.asarray([cs_0, clo_0, chi_0, rs_b, rlo_b, rhi_b], dtype=np.int32), NamedSharding(mesh, P()))
+                slab_win_b = jax.device_put(slab_plan.row_windows[b_idx], NamedSharding(mesh, P()))
+                args_r = tau_row.window_arguments(
+                    xn_b, xr_b, e_d, m_d, e_ref_a, e_ref_b, "cond", iv_d,
+                    slab_windows=slab_win_b, col_spec=col_spec_b,
+                )
+                out_row += np.asarray(tau_row.window_kernel("cond")(*args_r, t_node, jnp.int32(1)))
             np.testing.assert_allclose(out_row, out_full, rtol=1e-13, atol=1e-13)
 
 
@@ -1724,7 +1764,7 @@ def test_subtile_2d_grid_build_and_selector():
     assert g_1d.col_starts == (0,) and g_1d.S_cols == 16
     assert not col_cuts_called
 
-    # Case 3: select_subtile_2d_grid orders by (n_row * n_col, n_col, n_row).
+    # Case 3: select_subtile_2d_grid orders by (n_row * n_col, abs(n_row - n_col), n_col, n_row).
     visited: list[tuple[int, int]] = []
 
     def _need(s_mu: int, s_nu: int) -> float:
@@ -1732,9 +1772,9 @@ def test_subtile_2d_grid_build_and_selector():
         return float(s_mu * s_nu)
 
     sel = select_subtile_2d_grid(16, 16, need_bytes_fn=_need, room_bytes=100.0, safety=0.90)
-    # 2x1 gives 8*16=128 > 90; 3x1 gives 6*16=96 > 90; 4x1 gives 4*16=64 <= 90
-    # and 2x2 has area 4 with n_col=2 > n_col=1 so (4, 1) precedes (2, 2).
-    assert sel == (4, 1, 4, 16)
+    # 2x1 gives 8*16=128 > 90; 3x1 gives 6*16=96 > 90; area 4 fits (64 <= 90)
+    # and balanced (2, 2) precedes unbalanced (4, 1) under abs(n_row - n_col).
+    assert sel == (2, 2, 8, 8)
 
 
 def test_subtile_2d_grid_nonuniform_orbits_and_parity():

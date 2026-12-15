@@ -144,6 +144,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "lu_workspace_query": ("distrib_la.workspace", "lu_workspace_query"),
     "matmul_workspace_bytes_per_rank": ("distrib_la.workspace", "matmul_workspace_bytes_per_rank"),
     "provider_contexts": ("distrib_la.workspace", "provider_contexts"),
+    # lazy distributed context lifecycle (trace/price pure key vs exec init)
+    "pricing_only": ("distrib_la._cusolvermp", "pricing_only"),
+    "record_traced_contexts": ("distrib_la._cusolvermp", "record_traced_contexts"),
+    "ensure_traced_contexts": ("distrib_la._cusolvermp", "ensure_traced_contexts"),
     # loader
     "dial_key": ("distrib_la.loader", "dial_key"),
     "has_target": ("distrib_la.loader", "has_target"),
@@ -320,6 +324,7 @@ __all__ = [
     "checked_local_eigh", "checked_program", "checked_shapes", "native_eigh_jacobi",
     # native dense workspace queries (no allocation)
     "workspace_bytes_per_rank", "matmul_workspace_bytes_per_rank", "local_eigh_workspace", "local_lu_workspace", "eigh_stack_bytes", "eigh_stack_proposal", "resharded_eigh_scratch", "lu_workspace_bytes", "lu_workspace_model", "lu_workspace_query", "route_bytes", "staged_fits", "provider_contexts",
+    "pricing_only", "record_traced_contexts", "ensure_traced_contexts",
     # polar / SVD
     "PolarPlan", "plan_polar_factor", "polar_factor",
     "right_singular_vectors", "leading_eigenvectors", "leading_eigenvectors_above",

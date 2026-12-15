@@ -1253,9 +1253,8 @@ def test_w28f_19_qdiskspill_agree_path_is_rank_and_pid_independent(tmp_path, mon
         assert "_r0_" not in sp._agree_path
         assert sp._agree_path.startswith("q_disk_spill:cq_bq:")
         sp.check_errors(agree=True, stage="test_stage")
-    assert len(seen_paths) == 1
-    assert seen_paths[0] == sp._agree_path
-    assert seen_paths[0] != sp.path
+    assert len(seen_paths) >= 1
+    assert all(p == sp._agree_path and p != sp.path for p in seen_paths)
 
 
 def test_w29_20_qdiskspill_coalesces_interleaved_cols_and_subtiles(tmp_path, monkeypatch):

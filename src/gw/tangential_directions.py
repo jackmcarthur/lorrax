@@ -906,13 +906,14 @@ def _guard_dilation_zero_rows(dil, r_u):
     return dil.at[:, idx, idx].set(jnp.where(dead, sent, 0.0).astype(dil.dtype))
 
 
-def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int):
+def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int, step_deg: int | None = None):
     """True when another Krylov/subspace round can plausibly certify at least one unconverged row."""
     rem_rounds = jnp.maximum(0, max_extra - rnd).astype(jnp.float64)
     rho_c = jnp.clip(rho, 1e-30, 1.0)
     # Chebyshev contraction per Krylov degree in W^H W: (1 - sqrt(1 - rho)) / sqrt(rho).
     cheb_step = (1.0 - jnp.sqrt(jnp.maximum(0.0, 1.0 - rho_c))) / jnp.sqrt(rho_c)
-    rem_deg = rem_rounds * float(2 * _RSVD_EXTRA_CHUNK - 1)
+    deg = float(2 * _RSVD_EXTRA_CHUNK - 1) if step_deg is None else float(max(1, int(step_deg)))
+    rem_deg = rem_rounds * deg
     can_reach = (~ok) & (rho < 0.99) & (
         jnp.isfinite(worst_ratio)
         & (worst_ratio * jnp.power(jnp.maximum(cheb_step, 1e-30), rem_deg) <= 100.0)
@@ -921,7 +922,9 @@ def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int):
 
 
 @lru_cache(maxsize=32)
-def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
+def _rsvd_batch_kernel_impl(
+    mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS, k_cert: int | None = None,
+):
     """Self-certified rank-local block Arnoldi-Krylov iteration for batch-layout W ``[B, n, n]``.
 
     Builds a reorthogonalized block Krylov basis ``Q_U = [U_0, ..., U_{q-1}]`` in
@@ -943,7 +946,8 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
     # so eigh(gram) stays much cheaper than dense n x n eigh while converging in <= 4 rounds.
     q_fit = max(2 if 2 * int(ell) < int(n) else 1, (3 * int(n)) // (4 * max(1, int(ell))))
     q_blocks = min(q_max, q_fit, max(1, int(n) // max(1, int(ell))))
-    k_cert = _rsvd_cert_width(ell)
+    k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
+    krylov_step_deg = 2 * q_blocks + 1
     max_extra = _rsvd_max_extra(n, ell)
     roundoff_floor = max(16.0, 2.0 * math.sqrt(float(n))) * float(np.finfo(np.float64).eps)
 
@@ -967,20 +971,29 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             if q_blocks <= 1:
                 u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
                 return distrib_la.batched_chol_qr2(jnp.matmul(wh, u0), return_r=False)
+            w_frob = jnp.linalg.norm(w, axis=(-2, -1))
+            y_dead_tol = 1e-14 * jnp.maximum(w_frob, 1e-300)[:, None]
             u0 = distrib_la.batched_chol_qr2(jnp.matmul(w, v_in), return_r=False)
             z0 = jnp.matmul(wh, u0)
             u_list = [u0]
             z_list = [z0]
             z_prev = z0
             for _ in range(1, q_blocks):
-                vj = distrib_la.batched_chol_qr2(z_prev, return_r=False)
+                vj, rv = distrib_la.batched_chol_qr2(z_prev, return_r=True)
+                v_live = jnp.linalg.norm(rv, axis=-1) > y_dead_tol
+                vj = jnp.where(v_live[:, None, :], vj, 0.0)
                 yj = jnp.matmul(w, vj)
                 q_prev = jnp.concatenate(u_list, axis=-1)
                 q_prev_h = jnp.conj(jnp.swapaxes(q_prev, -1, -2))
                 # Two-pass classical Gram-Schmidt (CGS2) preserves Krylov block independence.
                 yj = yj - jnp.matmul(q_prev, jnp.matmul(q_prev_h, yj))
                 yj = yj - jnp.matmul(q_prev, jnp.matmul(q_prev_h, yj))
-                uj = distrib_la.batched_chol_qr2(yj, return_r=False)
+                uj, ru = distrib_la.batched_chol_qr2(yj, return_r=True)
+                # Y_j = Q R = sum_k q_k r_{k,:}: rows of R with ||r_{k,:}|| <= tol (including
+                # exact-zero blocks where batched_chol_qr2 returns (I, 0)) span nothing in
+                # range(Y_j) and must be masked to 0 so non-orthogonal basis vectors never enter bh.
+                u_live = jnp.linalg.norm(ru, axis=-1) > y_dead_tol
+                uj = jnp.where(u_live[:, None, :], uj, 0.0)
                 zj = jnp.matmul(wh, uj)
                 u_list.append(uj)
                 z_list.append(zj)
@@ -1040,7 +1053,7 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
 
         def _need_more(carry):
             _, _, _, ok, worst_ratio, rho, rnd = carry
-            return _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)
+            return _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra, step_deg=krylov_step_deg)
 
         def _extra_round(carry):
             wh_q_cur, _, _, _, _, _, rnd = carry
@@ -1131,8 +1144,9 @@ def _rsvd_batch_kernel(
     tau: float | None = None,
     multiplet_tol: float = 1e-6,
 ):
-    del cap, tau, multiplet_tol
-    return _rsvd_batch_kernel_impl(mesh, int(n), int(ell), int(n_power))
+    del tau, multiplet_tol
+    k_cert = None if cap is None else max(1, min(int(cap), int(ell) - 1))
+    return _rsvd_batch_kernel_impl(mesh, int(n), int(ell), int(n_power), k_cert=k_cert)
 
 
 @lru_cache(maxsize=32)
@@ -1162,7 +1176,9 @@ def _rsvd_select_batch_columns(mesh, extent: int, ndim: int = 3):
 
 
 @lru_cache(maxsize=32)
-def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
+def _rsvd_face_kernel(
+    mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS, k_cert: int | None = None,
+):
     """Self-certified face-sharded block subspace iteration for ``W [b, n, n]`` at ``P(None,'x','y')``."""
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1170,7 +1186,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
     m_loc, k_loc = n // px, ell // py
-    k_cert = _rsvd_cert_width(ell)
+    k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
 
     def _probe_local(w_ref):
         b = int(w_ref.shape[0])
@@ -1392,7 +1408,7 @@ def _should_use_distributed_rsvd_dilation(
 
 
 @lru_cache(maxsize=32)
-def _rsvd_face_dist_helpers(mesh, n: int, ell: int):
+def _rsvd_face_dist_helpers(mesh, n: int, ell: int, k_cert: int | None = None):
     """Cached face-sharded building blocks for large-``ell`` distributed rSVD (0 B replicated O(ell^2))."""
     from jax import shard_map
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
@@ -1400,7 +1416,7 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int):
     rep = NamedSharding(mesh, P())
     m_loc, k_loc = n // px, ell // py
     m2_loc, k2_loc = (2 * ell) // px, (2 * ell) // py
-    k_cert = _rsvd_cert_width(ell)
+    k_cert = _rsvd_cert_width(ell) if k_cert is None else max(1, min(int(k_cert), int(ell) - 1))
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
     mm = lambda a, b, **kw: distrib_la.matmul(
@@ -1561,13 +1577,13 @@ def _rsvd_face_dist_helpers(mesh, n: int, ell: int):
 
 
 def _rsvd_face_distributed(
-    w, mesh, n: int, ell: int, *, eigh_plan, n_power: int = _RSVD_POWER_STEPS,
+    w, mesh, n: int, ell: int, *, eigh_plan, n_power: int = _RSVD_POWER_STEPS, k_cert: int | None = None,
 ):
     """Distributed face-sharded rSVD routing ``(ell, ell)`` & ``(2*ell, 2*ell)`` ``eigh`` to ``eigh_plan.batched``."""
     (
         probe, mm_fn, mm_ct_fn, gram_fn, ortho_apply_fn,
         build_dil_fn, finish_dil_fn, finalize_fn, need_more_fn,
-    ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell))
+    ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell), k_cert=k_cert)
 
     def _ortho_dist(y):
         for _ in range(2):
@@ -1596,34 +1612,25 @@ def _rsvd_face_distributed(
         del q_u, w_d, evec_d_face
         return wh_u, s, v_right, ok, worst_ratio, rho
 
-    try:
-        omega = probe(w)
-        v = _ortho_dist(omega)
-        del omega
-        for _ in range(max(0, int(n_power) - 1)):
-            v = _power_step(v)
-        wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v)
-        del v
-        max_extra = _rsvd_max_extra(n, ell)
-        for rnd in range(max_extra):
-            if not bool(jax.device_get(need_more_fn(ok, ratio, rho, np.int32(rnd)))):
-                break
-            v_next = _ortho_dist(wh_q)
-            del wh_q
-            for _ in range(max(0, _RSVD_EXTRA_CHUNK - 1)):
-                v_next = _power_step(v_next)
-            wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v_next)
-            del v_next
+    omega = probe(w)
+    v = _ortho_dist(omega)
+    del omega
+    for _ in range(max(0, int(n_power) - 1)):
+        v = _power_step(v)
+    wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v)
+    del v
+    max_extra = _rsvd_max_extra(n, ell)
+    for rnd in range(max_extra):
+        if not bool(jax.device_get(need_more_fn(ok, ratio, rho, np.int32(rnd)))):
+            break
+        v_next = _ortho_dist(wh_q)
         del wh_q
-        return finalize_fn(s, vr, ok)
-    except RuntimeError:
-        rep = NamedSharding(mesh, P())
-        face = NamedSharding(mesh, P(None, "x", "y"))
-        n_b = int(w.shape[0])
-        return (
-            jnp.full((n_b, int(ell)), jnp.nan, dtype=jnp.float64, device=rep),
-            jnp.zeros((n_b, int(n), int(ell)), dtype=jnp.complex128, device=face),
-        )
+        for _ in range(max(0, _RSVD_EXTRA_CHUNK - 1)):
+            v_next = _power_step(v_next)
+        wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v_next)
+        del v_next
+    del wh_q
+    return finalize_fn(s, vr, ok)
 
 
 @lru_cache(maxsize=32)
@@ -1759,11 +1766,14 @@ def _randomized_right_singular_vectors(
         return fallback()
     tau = float(tau)
     multiplet_tol = float(multiplet_tol)
+    k_cert = max(1, min(cap, ell - 1))
     if face_mode:
         if _should_use_distributed_rsvd_dilation(n_batch, ell):
-            s_dev, v_dev = _rsvd_face_distributed(W, mesh, n, ell, eigh_plan=eigh_plan)
+            s_dev, v_dev = _rsvd_face_distributed(
+                W, mesh, n, ell, eigh_plan=eigh_plan, k_cert=k_cert,
+            )
         else:
-            s_dev, v_dev = _rsvd_face_kernel(mesh, n, ell)(W)
+            s_dev, v_dev = _rsvd_face_kernel(mesh, n, ell, k_cert=k_cert)(W)
     else:
         s_dev, v_dev = _rsvd_batch_kernel(
             mesh, n, ell, cap=cap, tau=tau, multiplet_tol=multiplet_tol
@@ -1782,9 +1792,9 @@ def _randomized_right_singular_vectors(
         above = int(np.count_nonzero(row > tau * row[0]))
         c = min(above, cap)
         c = _close_rsvd_cut(row, c, multiplet_tol)
-        # If the cutoff or boundary multiplet hit the end of our oversampled
-        # subspace, fall back to exact full eigh so no multiplet is ever split.
-        if c >= ell or (c < cap and above >= ell):
+        # Never keep any vector past the certified width k_cert or hit the end of
+        # the oversampled subspace; fall back to exact full eigh cleanly.
+        if c > k_cert or c >= ell or (c < cap and above >= ell):
             return fallback()
         counts.append(int(c))
     largest = max(counts) if counts else 0

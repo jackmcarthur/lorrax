@@ -93,8 +93,9 @@ def test_rho_from_wfns_local_deferred_psum_exact_parity():
 
 # ── 2. Persistent WfnLoader worker pool + load(pad_to=...) ───────────────────────────────────────────────────────────
 def test_wfn_loader_persistent_worker_pool_and_pad_to(monkeypatch):
-    """WfnLoader reuses one ThreadPoolExecutor, shuts down on close()/GC, and supports load(pad_to=...)."""
+    """WfnLoader reuses the refcounted shared stripe I/O pool, releases holds on close()/GC, and supports load(pad_to=...)."""
     from concurrent.futures import ThreadPoolExecutor
+    from file_io import _rank_local_scratch as rls
     from wfn_loader import IBZRows, WfnLoader
     from wfn_loader import loader as loader_mod
     from common.wfn_layout import band_sphere_spec
@@ -103,6 +104,7 @@ def test_wfn_loader_persistent_worker_pool_and_pad_to(monkeypatch):
         pytest.skip("hsuite fixture absent")
 
     mesh = _mesh22()
+    base_refs = int(rls._STRIPE_POOL_REFS)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         wfn = WfnLoader(FIXTURE, mesh=mesh, backend="eager")
@@ -111,17 +113,14 @@ def test_wfn_loader_persistent_worker_pool_and_pad_to(monkeypatch):
             pool2 = wfn._ensure_contig_io_pool(io_threads=2)
             assert isinstance(pool1, ThreadPoolExecutor)
             assert pool1 is pool2
+            assert int(rls._STRIPE_POOL_REFS) == base_refs + 1
 
-            # Verify _contig_read_plan_worker uses supplied stripe_pool without constructing a new one.
+            # Verify _contig_read_plan_worker uses supplied stripe_pool without acquiring another pool.
             created = []
-            real_tpe = loader_mod.ThreadPoolExecutor
-
-            class _FailNewPool:
-                def __init__(self, *a, **k):
-                    created.append((a, k))
-                    raise AssertionError("should reuse persistent stripe_pool")
-
-            monkeypatch.setattr(loader_mod, "ThreadPoolExecutor", _FailNewPool)
+            monkeypatch.setattr(
+                rls, "acquire_shared_stripe_pool",
+                lambda *a, **k: (created.append((a, k)), (_ for _ in ()).throw(AssertionError("should reuse supplied stripe_pool")))[1],
+            )
             monkeypatch.setattr(
                 loader_mod, "_contig_fill_local_band_slab",
                 lambda handle, *, b_rank_lo, n_real, local_nb, ns, ngkmax, stripe_pool, **kw: (
@@ -147,7 +146,7 @@ def test_wfn_loader_persistent_worker_pool_and_pad_to(monkeypatch):
                 stripe_pool=pool1,
             )
             assert len(shards) == 1 and not created
-            monkeypatch.setattr(loader_mod, "ThreadPoolExecutor", real_tpe)
+            monkeypatch.undo()
 
             # Verify load(pad_to=...) pads bands cleanly with zeros matching unpadded real bands.
             unpad = np.asarray(wfn.load(bands=(0, 3), k=IBZRows((0, 1)), sharding=band_sphere_spec()))
@@ -158,15 +157,15 @@ def test_wfn_loader_persistent_worker_pool_and_pad_to(monkeypatch):
         finally:
             wfn.close()
         assert wfn._contig_io_pool is None
-        assert pool1._shutdown is True
+        assert int(rls._STRIPE_POOL_REFS) == base_refs
 
-        # Verify weakref finalizer cleans up an unclosed loader's worker pool on GC.
+        # Verify weakref finalizer releases an unclosed loader's refcounted pool hold on GC.
         wfn2 = WfnLoader(FIXTURE, mesh=mesh, backend="eager")
         pool_gc = wfn2._ensure_contig_io_pool(io_threads=2)
-        assert pool_gc is not None and not pool_gc._shutdown
+        assert pool_gc is not None and int(rls._STRIPE_POOL_REFS) == base_refs + 1
         del wfn2
         gc.collect()
-        assert pool_gc._shutdown is True
+        assert int(rls._STRIPE_POOL_REFS) == base_refs
 
 
 # ── 3. ChunkMixer(sharded=False) donation + sparsity & uniform padded band subchunks ─────────────────────────────────
@@ -857,8 +856,8 @@ def test_sketched_unoccupied_iffts_and_refine_fast_seed_gating(monkeypatch):
     from centroid.refine_sketch import ChunkMixer, carried_rows, sketch_plan
     from gw import qsgw_density
 
-    # (a) Verify --refine coulomb fast seed gating vs --refine none untouched in kmeans_cli.select_points
-    src_select = inspect.getsource(cli.select_points)
+    # (a) Verify --refine coulomb fast seed gating vs --refine none untouched in kmeans_cli._select_points_with_wfn
+    src_select = inspect.getsource(cli._select_points_with_wfn)
     assert 'init_method = "random"' in src_select
     assert "max_steps=20, tolerance=5e-2, fp32_dist=True" in src_select
 

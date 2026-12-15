@@ -1494,6 +1494,57 @@ def _analytic_axis_green_bytes(operands, mesh) -> int:
     return int(total)
 
 
+def _operand_resident_bytes(operands, mesh) -> float:
+    """Per-rank bytes currently held by unique canonical Green/projection ``operands``."""
+    ranks = max(1, int(mesh.size))
+    seen: set[int] = set()
+    total = 0.0
+    for arr in operands or ():
+        if arr is None or id(arr) in seen:
+            continue
+        seen.add(id(arr))
+        sh = getattr(arr, "sharding", None)
+        if sh is not None and hasattr(sh, "shard_shape"):
+            total += float(
+                int(math.prod(int(d) for d in sh.shard_shape(arr.shape)))
+                * int(jnp.dtype(arr.dtype).itemsize)
+            )
+        elif hasattr(arr, "shape") and hasattr(arr, "dtype"):
+            total += (
+                float(int(math.prod(int(d) for d in arr.shape)) * int(jnp.dtype(arr.dtype).itemsize))
+                / float(ranks)
+            )
+    return total
+
+
+def axis_green_placement_fits(
+    operands,
+    mesh,
+    *,
+    resident_bytes: float | None = None,
+    budget_bytes: float | None = None,
+    safety_frac: float = 0.85,
+) -> bool:
+    """Single canonical analytic pre-gate for compiling ``"axis"`` Green placement.
+
+    Subtracts ``resident_bytes`` (defaulting to the unique per-rank operand
+    footprint) from ``budget_bytes`` consistently across all Sigma pre-warm and
+    ``prepare_green_operands`` call sites.
+    """
+    from common.gpu_utils import device_budget_bytes
+    from lxkit import memory
+
+    bud = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
+    if bud <= 0.0:
+        return True
+    res = _operand_resident_bytes(operands, mesh) if resident_bytes is None else max(0.0, float(resident_bytes))
+    avail = max(0.0, bud - res)
+    cap_avail = float(memory.bucket(int(avail))) if avail >= float(1 << 30) else avail
+    static_cap = float(safety_frac) * cap_avail
+    axis_est = _analytic_axis_green_bytes(operands, mesh)
+    return axis_est <= 0 or float(axis_est) <= static_cap
+
+
 def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
                            receipt_stage=None, _force_layout=None,
                            materialize_left_face: bool = False):
@@ -1518,13 +1569,11 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
         layouts = (_force_layout,)
     else:
         axis_est = _analytic_axis_green_bytes(operands, mesh)
-        static_cap = (
-            0.85 * float(memory.bucket(int(static_budget)))
-            if static_budget >= float(1 << 30) else (0.85 * static_budget if static_budget > 0.0 else float("inf"))
-        )
         # Skip compiling "axis" altogether when analytic retained bytes already
         # exceed the static quantized budget ceiling (or live admission room).
-        if axis_est > 0 and (axis_est > static_cap or axis_est > float(room)):
+        if (not axis_green_placement_fits(operands, mesh, budget_bytes=static_budget)) or (
+            axis_est > 0 and axis_est > float(room)
+        ):
             layouts = ("face",)
         else:
             layouts = ("axis", "face")

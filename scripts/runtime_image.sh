@@ -10,7 +10,7 @@
 #   runtime_image.sh run        <archive> [--all-gpus] [--] <command...>
 #   runtime_image.sh clean      [<archive>]                  (drop unused images)
 #   runtime_image.sh venv-digest <venv_or_archive>           (deterministic 16-hex digest)
-#   runtime_image.sh stage-venv <venv_or_archive> [<base>]   (stage to /tmp/lorrax-venv/<digest>)
+#   runtime_image.sh stage-venv <venv_or_archive> [<base>]   (stage to /tmp/lorrax-$USER/venv/<digest>)
 #   runtime_image.sh run-venv   <venv_or_archive> [--all-gpus] [--] <command...>
 #
 # WHY.  A run reads thousands of small files (the interpreter, the venv with its
@@ -204,11 +204,15 @@ cmd_restore() {
     cmd_clean "$archive" || true
 }
 
-# Remove this user's other images on this node that no process holds.
+# Remove this user's other images and staged venvs on this node that no process holds.
 cmd_clean() {
     local keep="" parent=/tmp/lorrax-$(_user)
-    if [ -n "${1:-}" ] && [ -f "$1.meta" ]; then
-        keep=$(_meta "$1" tree); parent=$(dirname "$keep")
+    if [ -n "${1:-}" ]; then
+        if [ -f "$1.meta" ]; then
+            keep=$(_meta "$1" tree); parent=$(dirname "$keep")
+        elif [ -d "$1" ]; then
+            keep="$1"
+        fi
     fi
     local lock base tree
     for lock in "$parent"/.*.use.lock; do
@@ -224,6 +228,21 @@ cmd_clean() {
             _say "removed unused image $tree"
         )
     done
+    local venv_parent="$parent/venv"
+    if [ -d "$venv_parent" ]; then
+        for lock in "$venv_parent"/.*.use.lock; do
+            [ -e "$lock" ] || continue
+            base=${lock##*/.}; base=${base%.use.lock}; tree="$venv_parent/$base"
+            [ "$tree" = "$keep" ] && continue
+            [ -e "$tree/.lorrax-venv" ] || continue                 # not a staged venv
+            (
+                exec 7>>"$lock"
+                flock -xn 7 || exit 0                               # in use
+                rm -rf "$tree" "$venv_parent/.$base.tmp."*          # lock files stay
+                _say "removed unused staged venv $tree"
+            )
+        done
+    fi
 }
 
 cmd_run() {
@@ -284,7 +303,7 @@ cmd_install() {
 }
 
 # Deterministic content-digest staging for a live .venv or archive into
-# /tmp/lorrax-venv/<digest> (NOT per-job-ID!) so mathdx_root() and site-packages
+# /tmp/lorrax-$USER/venv/<digest> (NOT per-job-ID!) so mathdx_root() and site-packages
 # paths remain 100% persistent-XLA-cache-invariant across Slurm jobs.
 cmd_venv_digest() {
     local src=${1:?venv_or_archive}
@@ -318,16 +337,19 @@ cmd_venv_digest() {
 }
 
 # Stage a .venv directory or archive to deterministic <base>/<digest>
-# (default: /tmp/lorrax-venv/<digest>), once per node under flock.
+# (default: /tmp/lorrax-$USER/venv/<digest>), once per node under flock.
 # Sets STAGED_VENV and holds a SHARED use lock on fd 9.
 cmd_stage_venv() {
     local src=${1:?venv_or_archive}
-    local base=${2:-${LORRAX_VENV_STAGE_BASE:-/tmp/lorrax-venv}}
+    local base=${2:-${LORRAX_VENV_STAGE_BASE:-/tmp/lorrax-$(_user)/venv}}
     local digest dest parent
     digest=$(cmd_venv_digest "$src")
     parent="$base"
     dest="$parent/$digest"
     STAGED_VENV=$dest
+    if [ "$parent" = "/tmp/lorrax-$(_user)/venv" ]; then
+        mkdir -p -m 700 "/tmp/lorrax-$(_user)" 2>/dev/null || true
+    fi
     mkdir -p -m 700 "$parent" 2>/dev/null \
         || _die "stage-venv: cannot create $parent on $(hostname)"
     exec 9>>"$parent/.$digest.use.lock"
@@ -366,6 +388,9 @@ cmd_stage_venv() {
     printf '%s\n' "$digest" > "$dest/.lorrax-venv"
     echo "[lorrax image] $(hostname) rank ${SLURM_PROCID:-0}: staged venv $src -> $dest in $(_since "$t0") s" >&2
     exec 8>&-
+    if [ "$parent" = "/tmp/lorrax-$(_user)/venv" ]; then
+        cmd_clean "$dest" || true
+    fi
 }
 
 cmd_run_venv() {
@@ -383,6 +408,9 @@ cmd_run_venv() {
     local venv=$STAGED_VENV cudart
     export VIRTUAL_ENV="$venv"
     export PATH="$venv/bin:$PATH"
+    # Unset any login-node LORRAX_CUDART_SHIM pointing at the shared-FS venv so
+    # select_gpu.sh does not recreate a stale shim pointing at a second libcudart.
+    unset LORRAX_CUDART_SHIM
     for cudart in "$venv"/lib/python3*/site-packages/nvidia/cu*/lib/libcudart.so.[0-9]*; do
         [ -e "$cudart" ] || continue
         local ldir="$venv/.lorrax-launch"

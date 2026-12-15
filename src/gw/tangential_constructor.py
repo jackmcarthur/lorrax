@@ -243,7 +243,13 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                                           FULL_CAPACITY_PENCIL_MAX,
                                           precompile_reduce_round_ahead,
                                           precompile_round_checks_ahead)
-        from gw.tangential_capacity import round_padding_output_bytes
+        from gw.tangential_capacity import _shard_bytes, round_padding_output_bytes
+
+        def _live_panel_bytes(*arrays) -> int:
+            return sum(
+                _shard_bytes(a)
+                for a in {id(a): a for a in arrays if a is not None}.values()
+            )
         from gw.tangential_recipe import (
             build_construction_row, charge4_gates, construction_receipt,
             shared_real_pole_gates_v1_r3b as gates,
@@ -415,7 +421,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         keep_budget = recipe.get("pole_budget")
         if execution == 'face':
             import distrib_la
-            from gw.tangential_capacity import _shard_bytes, face_eigh_room
+            from gw.tangential_capacity import face_eigh_room
             from gw.tangential_execution import (
                 face_check_bytes, face_reduction_bytes, face_ritz_carrier,
                 staged_eigh, staged_face_batch_width, staged_scalar_bytes, stage_width,
@@ -428,7 +434,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 side=conservative_side, nq=nq, ordered=ordered,
                 carrier=face_carrier, infinity_width=infinity_cap,
                 held=retained_bound,
-                selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces))
+                selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
+                held_batch=len(held_ids))
             # Keep face_room populated for any face tail-projection eigenplans (common_tail).
             selected = execution_receipt['face_batch']['selection']
             prior_bound = int(execution_receipt['face_batch']['prior_output_bound_per_rank'])
@@ -606,13 +613,18 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         keep_budget=recipe.get("pole_budget"),
                         all_live=all_rounds_full, density_gram=density_gram)
                     admitted = budget.program_bytes
+                    live_local_red = _live_panel_bytes(
+                        *budget.retained_panels, *infinity,
+                        *(a for st in round_states for a in st[1:]),
+                    )
                     try:
                         budget.program_bytes = 0          # the round program: its compiled figure
-                        reduction_row = budget.plan(
-                            side, phase="reduction",
-                            padding_output_bytes_per_rank=round_padding_output_bytes(
-                                round_states, infinity, widths, infinity_width),
-                            runs_in="spole.gram_reduction")
+                        with _restored_ledger_room(ledger, live_local_red):
+                            reduction_row = budget.plan(
+                                side, phase="reduction",
+                                padding_output_bytes_per_rank=round_padding_output_bytes(
+                                    round_states, infinity, widths, infinity_width),
+                                runs_in="spole.gram_reduction")
                     finally:
                         budget.program_bytes = admitted
                 round_states, infinity = pad_states(round_states, widths, infinity, infinity_width)
@@ -649,7 +661,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         retained_live=retained_live,
                         factors_len=len(factors),
                         priced_bytes=int(stacks_bytes + held_inf + held_states + retained_live),
-                        shape_key=(side, width_r),
+                        shape_key=(int(side), int(width_r), tuple(int(w) for w in widths), int(infinity_width)),
                         state=_stationarity_state,
                     )
                     stage_retained = (
@@ -796,7 +808,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             _tprog.step(note=f"{_r_pfx}Gram / Ritz reduction")
             with phase("coulomb"):
                 budget.batch_width = len(ids)
-                model_row = budget.plan(side, phase="model", sample_batch=len(held_ids))
+                model_width = int(round_model[0].shape[-1])
+                live_model = _live_panel_bytes(
+                    *budget.retained_panels, *round_model, *round_signed, qi,
+                )
+                with _restored_ledger_room(ledger, live_model):
+                    model_row = budget.plan(model_width, phase="model", sample_batch=len(held_ids))
                 budget.live((*round_model, *round_signed, qi))
                 # V^-1/2 of the round's parents: one owner call per contiguous run of ids, rows in slot order.
                 runs = []
@@ -959,7 +976,12 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     if not ordered and not common_tail and not np.all(reciprocity["passed"][slot]):
                         raise ValueError(f"GATE tangential_model_reciprocity: got: { {k: v[slot].tolist() for k, v in reciprocity.items()} } at q={q}; want: model preserves transpose symmetry of symmetric held data; why: conjugate-port closure must survive reduction")
             with phase("receipts"):
-                price = budget.plan(side)
+                model_width = int(round_model[0].shape[-1])
+                live_receipts = _live_panel_bytes(
+                    *budget.retained_panels, *round_model, *round_signed, qi,
+                )
+                with _restored_ledger_room(ledger, live_receipts):
+                    price = budget.plan(model_width, phase="model")
                 counts = active.sum(axis=-1, dtype=np.int64)
                 for slot, q in enumerate(ids[:real]):
                     row_of = lambda tree: {key: value[slot:slot + 1] for key, value in tree.items()}

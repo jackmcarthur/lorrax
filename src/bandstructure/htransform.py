@@ -870,12 +870,24 @@ def _load_htransform_deck(args, input_dir: str) -> dict:
         if not args.color and "color" in tb:
             args.color = [str(c) for c in (tb["color"] if isinstance(tb["color"], list) else [tb["color"]])]
         if "orbital" in (args.color or []) and not args.velocity:
-            for cand in ("dipole_qsgw.h5", "dipole.h5"):
+            eff_wfn = getattr(args, "wfn_file", None) or params.get("wfn_file", "")
+            use_qsgw_dip = (
+                os.path.basename(str(eff_wfn)) == "WFN_qp.h5"
+                and not args.qp_rotations
+                and not args.eqp_file
+            )
+            cands = ("dipole_qsgw.h5", "dipole.h5") if use_qsgw_dip else ("dipole.h5",)
+            for cand in cands:
                 if os.path.isfile(os.path.join(input_dir, cand)):
                     args.velocity = cand
                     break
         if "number_bands" in tb and tb["number_bands"] is not None:
-            params["number_bands_protected"] = int(tb["number_bands"])
+            from gw.gw_config import _DECK_NAMED_KEYS
+            n_bd = int(tb["number_bands"])
+            params["number_bands_protected"] = n_bd
+            params["nband"] = max(int(params.get("nband") or 0), n_bd)
+            params["number_bands"] = max(int(params.get("number_bands") or 0), n_bd)
+            params[_DECK_NAMED_KEYS] = frozenset(params.get(_DECK_NAMED_KEYS, ())) | {"number_bands_protected"}
             params["_band_request_resolved"] = False
         if "kgrid_fine" in tb and tb["kgrid_fine"] is not None:
             from common.deck_toml import _format_seq

@@ -95,9 +95,22 @@ def get_or_init_context(mesh: Mesh) -> int:
 
 def context_key(mesh: Mesh) -> int:
     """The FFI ``ctx_key`` attribute of this mesh's context (see
-    ``distrib_la.loader.context_key``): a pure function of the configuration."""
+    ``distrib_la.loader.context_key``): a pure function of the configuration.
+
+    Inside :func:`distrib_la._cusolvermp.record_traced_contexts` or
+    :func:`distrib_la._cusolvermp.pricing_only`, emits the deterministic key
+    without collectively splitting ``MPI_COMM_WORLD``; active recorders capture
+    ``mesh`` for lazy initialization right before execution.
+    """
+    from distrib_la import _cusolvermp
+    shape = validate_mesh(mesh)
+    plat = mesh_platform(mesh)
+    if _cusolvermp._record_mesh_context(mesh):
+        return loader.context_key(_ctx_config(shape, plat))
+    if _cusolvermp.is_pricing_only():
+        return loader.context_key(_ctx_config(shape, plat))
     get_or_init_context(mesh)
-    return _KEYS[(mesh_platform(mesh),) + validate_mesh(mesh)]
+    return _KEYS[(plat,) + shape]
 
 
 _ABNORMAL_EXIT = False

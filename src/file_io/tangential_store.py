@@ -13,6 +13,7 @@ from functools import lru_cache, partial
 from contextlib import contextmanager
 import json
 import os
+import sys
 from pathlib import Path
 
 import jax
@@ -1178,6 +1179,7 @@ def _file_generation(path):
 def _record_finalized_digest(path, digest):
     """Remember the payload digest of the file generation this process just finalized."""
     try:
+        _maybe_register_tangential_cache_hook()
         _FINALIZED_DIGESTS[_file_generation(path)] = digest
     except OSError:
         pass
@@ -1538,38 +1540,95 @@ def _require_finalized_model_header(header, role):
 
 _FINALIZED_POLES_CACHE: dict[tuple[str, str], np.ndarray] = {}
 _FINALIZED_POLES_CACHE_MAX = 64
+_TANGENTIAL_CACHE_HOOK_REGISTERED = False
+
+
+def _maybe_register_tangential_cache_hook() -> None:
+    global _TANGENTIAL_CACHE_HOOK_REGISTERED
+    if _TANGENTIAL_CACHE_HOOK_REGISTERED:
+        return
+    rt = sys.modules.get("runtime")
+    if rt is not None and hasattr(rt, "register_stage_cache_hook"):
+        try:
+            rt.register_stage_cache_hook(
+                "file_io.tangential_store_poles_cache",
+                _FINALIZED_POLES_CACHE.clear,
+            )
+            rt.register_stage_cache_hook(
+                "file_io.tangential_store_digests_cache",
+                _FINALIZED_DIGESTS.clear,
+            )
+            _TANGENTIAL_CACHE_HOOK_REGISTERED = True
+        except (RuntimeError, TypeError, ValueError):
+            pass
+
+
+_maybe_register_tangential_cache_hook()
 
 
 def _poles_cache_key(source, header) -> tuple[str, str] | None:
-    """Stable host-only cache key for immutable finalized ``poles2_ry2`` metadata."""
+    """Stable rank-identical host-only cache key for finalized file-backed ``poles2_ry2``."""
     if not header or not header.get("finalized"):
         return None
     digest = header.get("digest")
     if not isinstance(digest, str) or not digest:
         return None
     if isinstance(source, ResidentSectorModel):
-        return (f"resident:{id(source)}", digest)
+        return None
     raw_path = getattr(source, "path", None) if not isinstance(source, (str, os.PathLike)) else source
     if raw_path is None:
         return None
     try:
-        resolved = str(Path(raw_path).resolve())
+        norm_path = os.path.normpath(os.fspath(raw_path))
     except (OSError, TypeError, ValueError):
         return None
-    return (resolved, digest)
+    return (norm_path, digest)
 
 
 def _cached_poles_host(source, header) -> np.ndarray | None:
+    if isinstance(source, ResidentSectorModel):
+        if not header or not header.get("finalized"):
+            return None
+        digest = header.get("digest")
+        if not isinstance(digest, str) or not digest:
+            return None
+        cached = getattr(source, "_cached_poles_host", None)
+        if cached is not None and getattr(source, "_cached_poles_digest", None) == digest:
+            return cached
+        return None
     key = _poles_cache_key(source, header)
     return None if key is None else _FINALIZED_POLES_CACHE.get(key)
 
 
+def _agreed_cached_poles_host(source, header) -> np.ndarray | None:
+    """Return cached host poles only when every process agrees on a cache hit."""
+    cached = _cached_poles_host(source, header)
+    if int(jax.process_count()) <= 1:
+        return cached
+    from common.collectives import all_gather_processes
+    hits = np.asarray(
+        all_gather_processes(np.asarray(1 if cached is not None else 0, dtype=np.int32)),
+        dtype=np.int32,
+    )
+    return cached if bool(np.all(hits == 1)) else None
+
+
 def _store_cached_poles_host(source, header, poles_h: np.ndarray) -> None:
-    key = _poles_cache_key(source, header)
-    if key is None:
+    if not header or not header.get("finalized"):
+        return
+    digest = header.get("digest")
+    if not isinstance(digest, str) or not digest:
         return
     arr = np.array(poles_h, dtype=np.float64, copy=True, order="C")
     arr.setflags(write=False)
+    if isinstance(source, ResidentSectorModel):
+        source._cached_poles_digest = digest
+        source._cached_poles_host = arr
+        return
+    key = _poles_cache_key(source, header)
+    if key is None:
+        return
+    _maybe_register_tangential_cache_hook()
     if len(_FINALIZED_POLES_CACHE) >= _FINALIZED_POLES_CACHE_MAX and key not in _FINALIZED_POLES_CACHE:
         _FINALIZED_POLES_CACHE.pop(next(iter(_FINALIZED_POLES_CACHE)))
     _FINALIZED_POLES_CACHE[key] = arr
@@ -1578,27 +1637,34 @@ def _store_cached_poles_host(source, header, poles_h: np.ndarray) -> None:
 def read_tangential_poles_host(path, *, header, capacity=None) -> tuple[np.ndarray, np.ndarray]:
     """Read immutable ``(poles2_ry2, counts)`` on host ONCE without opening ``SlabIO``.
 
-    Populates the digest-keyed host cache so subsequent ``read_tangential_census``
-    and ``read_tangential_faces`` calls reuse the exact same ``poles2_ry2`` without
-    re-reading HDF5 or opening redundant ``SlabIO`` handles.
+    Populates the digest-keyed host cache (or the ``ResidentSectorModel`` instance
+    slot) so subsequent ``read_tangential_census`` and ``read_tangential_faces``
+    calls reuse the exact same ``poles2_ry2`` without re-reading HDF5 or opening
+    redundant ``SlabIO`` handles. File-backed lookups occur inside the rank-0
+    reader so ranks can never diverge on collective ``rank0_read_payload``.
     """
     _require_finalized_model_header(header, "pole census")
     counts_h = np.asarray(header["K"], dtype=np.int64)
     if not header["Kmax"]:
         return np.ones((header["n_q_irr"], 0), dtype=np.float64), counts_h
-    cached = _cached_poles_host(path, header)
-    if cached is not None:
-        return cached, counts_h
     if isinstance(path, ResidentSectorModel):
+        cached = _agreed_cached_poles_host(path, header)
+        if cached is not None:
+            return cached, counts_h
         _check_io_capacity(capacity, path.mesh, header)
         poles_h = _live_poles_host(_read_poles_host(path), counts_h)
-    else:
-        def _read_rank0():
-            with open_h5_settled(path, "r") as f:
-                return np.asarray(f["poles2_ry2"][:], dtype=np.float64)
+        _store_cached_poles_host(path, header, poles_h)
+        return poles_h, counts_h
 
-        poles_raw = rank0_read_payload(path, stage="tangential_model/poles2_ry2", read=_read_rank0)
-        poles_h = _live_poles_host(np.asarray(poles_raw, dtype=np.float64), counts_h)
+    def _read_rank0():
+        cached_r0 = _cached_poles_host(path, header)
+        if cached_r0 is not None:
+            return cached_r0
+        with open_h5_settled(path, "r") as f:
+            return np.asarray(f["poles2_ry2"][:], dtype=np.float64)
+
+    poles_raw = rank0_read_payload(path, stage="tangential_model/poles2_ry2", read=_read_rank0)
+    poles_h = _live_poles_host(np.asarray(poles_raw, dtype=np.float64), counts_h)
     _store_cached_poles_host(path, header, poles_h)
     return poles_h, counts_h
 
@@ -1620,7 +1686,7 @@ def read_tangential_census(io, *, header, capacity=None):
     if not header["Kmax"]:
         poles_h = np.ones((header["n_q_irr"], 0), dtype=np.float64)
     else:
-        cached = _cached_poles_host(io, header)
+        cached = _agreed_cached_poles_host(io, header)
         if cached is not None:
             poles_h = cached
         else:
@@ -1795,7 +1861,7 @@ def read_tangential_faces(io, q_span, *, meta, header, column_span=None, basis=N
     if len(orientations) > 1:
         axis1 = orientations[1]
         faces[axis1] = _swap_face_orientation_fn(io.mesh, axis0)(faces[axis0])
-    cached_poles = _cached_poles_host(io, header)
+    cached_poles = _agreed_cached_poles_host(io, header)
     if cached_poles is not None and cached_poles.shape == (header["n_q_irr"], header["Kmax"]):
         poles_h = np.ones((hi - lo, width), dtype=np.float64)
         if c1 > c0:
@@ -2487,6 +2553,8 @@ class ResidentSectorModel:
         self.staging = {}
         self._fields = {}
         self._logical = {}
+        self._cached_poles_host: np.ndarray | None = None
+        self._cached_poles_digest: str | None = None
 
     def __str__(self):
         return f"device-resident tangential model ({self.label})"
@@ -2505,9 +2573,13 @@ class ResidentSectorModel:
         self.staging.clear()
         self._fields.clear()
         self.header_json = None
+        self._cached_poles_host = None
+        self._cached_poles_digest = None
 
     def finalize_payload(self, header, *, n_canonical):
         """Assemble the file's final datasets from the staged batches."""
+        self._cached_poles_host = None
+        self._cached_poles_digest = None
         nq, nmu, kmax = header["n_q_irr"], header["n_mu_logical"], header["Kmax"]
         components = header.get("factor_components", 1)
         carrier = _model_carrier(self.mesh, kmax)

@@ -1443,6 +1443,18 @@ def c_q_from_psi_sm(
             return _isdf_pipeline_cache[variant_key]
 
         width = width0
+        if room_test(lambda r, floor=res_output_bytes: r <= 0 or r <= floor, room):
+            executable, zero, meta, need = _probe(width0)
+            if executable is not None:
+                if int(jax.process_index()) == 0:
+                    log.warning(
+                        "  [ISDF CCT] room=%.2f GB (<= output floor %.2f GB); skipping width-shrinkage "
+                        "loop and keeping TILE_BYTES-bounded width=%d (%d tiles) instead of collapsing "
+                        "to width=1",
+                        float(room) / 1e9, float(res_output_bytes) / 1e9,
+                        int(meta['width']), int(meta['tiles']),
+                    )
+                return executable, zero, meta, need
         previous_shape = None
         if room_test(lambda r, minimum=res_output_bytes + per_column_min: minimum <= r, room):
             while True:
@@ -1869,22 +1881,41 @@ def _charge_factor_room_plan(mesh_xy, shape, dtype):
     """
     from lxkit import memory
     from common.gpu_utils import shared_device_room
-    from distrib_la import decide_route, room_or_exhausted
+    from distrib_la import (
+        ROUTE_BATCH_RESHARD, SINGLE_MATRIX_DISTRIBUTE_BYTES,
+        analytic_op_bytes, decide_route, plan, room_or_exhausted,
+    )
     room = shared_device_room("isdf zeta charge factor")
     nq = int(shape[0]) if len(shape) == 3 else 1
     n = int(shape[-1])
     dt = np.dtype(dtype)
     ranks = int(mesh_xy.size)
     prefer_local_batch = False
-    if ranks > 1 and int(room) > 0:
+    single_ws = int(analytic_op_bytes("eigh", n, dt))
+    if (ranks > 1 and int(room) > 0
+            and not (nq < ranks and single_ws > int(SINGLE_MATRIX_DISTRIBUTE_BYTES))):
         try:
+            has_devs = hasattr(mesh_xy, "devices")
             dec = decide_route(
-                "eigh", mesh_xy, nb=nq, n=n, dtype=dt,
+                "eigh",
+                mesh=(mesh_xy if has_devs else None),
+                ranks=ranks,
+                nb=nq, n=n, dtype=dt,
                 room=int(room), whole_mesh_available=True,
                 record=False,
             )
-            prefer_local_batch = bool(dec.use_local_batch)
-        except (ValueError, RuntimeError, TypeError):
+            if bool(dec.local_batch):
+                if has_devs:
+                    eig_probe = plan("eigh", mesh_xy, n=n, budget_bytes=int(room))
+                    prefer_local_batch = (
+                        bool(getattr(eig_probe, "is_native", False))
+                        or getattr(eig_probe, "backend", None) == "one_device"
+                        or getattr(eig_probe, "batched_route", None) == ROUTE_BATCH_RESHARD
+                        or eig_probe.stack_route(shape, dt, traced=False).route == ROUTE_BATCH_RESHARD
+                    )
+                else:
+                    prefer_local_batch = True
+        except (ValueError, RuntimeError, TypeError, AttributeError):
             prefer_local_batch = False
     if prefer_local_batch:
         return room, int(room), True
@@ -2086,7 +2117,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 chunk_abs = jax.ShapeDtypeStruct(chunk_shape, c_dtype, sharding=face)
                 eig_c, prog_c, get_phase_c = _charge_factor_program(
                     chunk_abs, mesh_xy, n_log, float(rcond), agreed_room, None,
-                    prefer_local_batch=False, force_distributed=False, donate=False,
+                    prefer_local_batch=True, force_distributed=False, donate=False,
                     pad_mask=pad_mask_np,
                 )
                 comp_c = get_phase_c('first')
@@ -2486,23 +2517,18 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
         def _first_jit():
             if _first_don_jit is not None:
                 return _first_don_jit
-            fn = getattr(_fn, "first", None)
-            if fn is not None and hasattr(fn, "lower"):
-                return fn
-            for cell in (getattr(_fn.compiled, "__closure__", None) or ()):
-                val = cell.cell_contents
-                if hasattr(val, "lower") and hasattr(val, "__call__") and val is not _fn:
-                    return val
-            return None
+            return _fn
 
         def start_ahead(phase='first'):
             if phase in compiled or phase in pending:
                 return pending.get(phase)
             from common.jax_compile_cache import compile_ahead
+            import distrib_la
             target = _first_jit() if phase == 'first' else _fn
             if target is None or not hasattr(target, "lower"):
                 return None
-            fut = compile_ahead(target, abstract_c)
+            with distrib_la.record_traced_contexts():
+                fut = compile_ahead(target, abstract_c)
             pending[phase] = fut
             return fut
 

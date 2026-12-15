@@ -3073,7 +3073,8 @@ def dyson_close_q(
             contexts=False)
         _DYSON_CACHE[key] = call, executable, price
     call, executable, price = _DYSON_CACHE[key]
-    total_price = price + memory.Price(outside=provider_contexts(linear))
+    outside_ctx = memory.Term() if lu_route == "batch_reshard" else provider_contexts(linear)
+    total_price = price + memory.Price(outside=outside_ctx)
     memory.admit("BSE batched ring-lift close", [(linear.backend, total_price)], room)
     memory.book(memory.priced(total_price.bytes(), "compiled batched ring-lift close",
                               increment=True), stage="bse.ladder_close")

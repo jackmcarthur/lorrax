@@ -15,8 +15,13 @@ def provider_contexts(plan, *, route_decision=None):
     Pure-JAX, one-device, local-batch and panel routes reuse the ordinary leg context.
     Only stages routed to a distributed vendor library charge a vendor context.
     """
+    from distrib_la.plan import ROUTE_BATCH_RESHARD
     from lxkit import memory
     if route_decision is not None and getattr(route_decision, "local_batch", False):
+        return memory.Term()
+    if (getattr(plan, "batched_route", None) == ROUTE_BATCH_RESHARD
+            or getattr(plan, "is_native", False)
+            or getattr(plan, "backend", None) == ONE_DEVICE):
         return memory.Term()
     return memory.contexts() if plan.backend in ("cusolvermp", "scalapack", "elpa") else memory.Term()
 
@@ -180,7 +185,7 @@ def local_eigh_workspace(mesh, share, n, dtype, *, batched=False) -> int:
     return win.workspace_tiles * int(n) ** 2 * np.dtype(dtype).itemsize + int(n) * 8
 
 
-def _workspace_details(plan, op, shapes, dtype):
+def _workspace_details(plan, op, shapes, dtype, *, _platform=None):
     """Internal receipt producer; the public contract returns device bytes."""
     from distrib_la.plan import Plan, ROUTE_BATCH_RESHARD
     from distrib_la.matmul_plan import GemmPlan
@@ -213,7 +218,8 @@ def _workspace_details(plan, op, shapes, dtype):
             raise ValueError('GEMM shape/dtype differs from its plan')
     else:
         raise ValueError('workspace op must be eigh or gemm')
-    if mesh_platform(plan.mesh) != 'CUDA':
+    plat = mesh_platform(plan.mesh) if _platform is None else _platform
+    if plat != 'CUDA':
         return _off_cuda(plan, op, shapes, dtype)
     px, py = int(plan.mesh.shape['x']), int(plan.mesh.shape['y'])
     # one_device (the size route) runs each matrix whole on one device with the native
@@ -229,8 +235,21 @@ def _workspace_details(plan, op, shapes, dtype):
         if not local and plan.backend != 'cusolvermp':
             raise ValueError('distributed eigh workspace query supports cusolvermp only')
         if not local:
-            from distrib_la._cusolvermp import get_or_init_context
-        ctx = 0 if local else get_or_init_context(plan.mesh)
+            from distrib_la import _cusolvermp
+            if not _cusolvermp.has_context(plan.mesh):
+                side, _ = _cusolvermp.solve_layout(n, px) if px == py else (n, max(1, n // px))
+                d_a_col_bytes = (side // px) * (side // py) * dtype.itemsize
+                upper = int(3.5 * d_a_col_bytes + (64 << 20))
+                return dict(
+                    device_bytes=upper, host_bytes=0,
+                    vendor_device_bytes=max(0, upper - d_a_col_bytes),
+                    native_device_bytes=max(0, upper - d_a_col_bytes),
+                    dynamic_xla_scratch_bytes=d_a_col_bytes,
+                    local=False,
+                    formula='sound analytic distributed eigh upper bound (no live cuSOLVERMp context)',
+                    checked_device_bytes=0, copies=1, provider='cusolverMp',
+                )
+        ctx = 0 if local else _cusolvermp.get_or_init_context(plan.mesh)
         side = n
         d_a_col_bytes = 0
         if local:
@@ -331,7 +350,7 @@ def matmul_workspace_bytes_per_rank(mesh, shapes, dtype, *, backend='auto',
         local=route == ROUTE_BATCH_RESHARD, backend=provider)['device_bytes'])
 
 
-def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False) -> int:
+def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False, _platform=None) -> int:
     """Return dense-plan scratch allocated outside its compiled buffers.
 
     Parameters
@@ -366,8 +385,9 @@ def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False) -> int:
         Context/handle setup and compiler metadata may allocate resources;
         the query allocates no matrix, result or queried workspace buffer.
     """
-    need = int(_workspace_details(plan, op, shapes, dtype)['device_bytes'])
-    if checked and op == 'eigh' and mesh_platform(plan.mesh) in ('CUDA', 'ROCM') and not plan.is_native:
+    need = int(_workspace_details(plan, op, shapes, dtype, _platform=_platform)['device_bytes'])
+    plat = mesh_platform(plan.mesh) if _platform is None else _platform
+    if checked and op == 'eigh' and plat in ('CUDA', 'ROCM') and not plan.is_native:
         from distrib_la.plan import _gathered_admitted
         n = int(shapes[0][-1])
         if _gathered_admitted(plan.mesh, (n, n), dtype, plan.budget_bytes):
@@ -517,15 +537,15 @@ def lu_workspace_query(mesh, n, nrhs, dtype, cap, room=None) -> int:
     context and descriptors (its layout in the solve plan's ``room``), which sizes and caches
     the plan the solve then runs; cached per grid-agreed cap so ranks never diverge on C++
     ``agree()``.  Collective: every rank asks at the same point."""
-    from distrib_la._cusolvermp import (
-        current_getrs_room, get_or_init_context, lu_layout, post_getrs_room, rhs_layout,
-    )
+    from distrib_la import _cusolvermp
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
-    side, mb, nb = lu_layout(int(n), px, py, room)
-    cols, nb_b = rhs_layout(int(nrhs), py, mb != side // px)
+    if _cusolvermp.is_pricing_only() or _cusolvermp.is_recording_traced_contexts():
+        return int(lu_workspace_model(n, px, py, np.dtype(dtype).itemsize, room).fixed)
+    side, mb, nb = _cusolvermp.lu_layout(int(n), px, py, room)
+    cols, nb_b = _cusolvermp.rhs_layout(int(nrhs), py, mb != side // px)
     sizes = (side, cols, mb, nb, mb, nb_b)
     dtype_str = np.dtype(dtype).str
-    ctx = get_or_init_context(mesh, col_major=False)
+    ctx = _cusolvermp.get_or_init_context(mesh, col_major=False)
     agreed_cap = _agree_min_int(max(0, int(cap)))
     key = (ctx, sizes, agreed_cap, dtype_str)
     with _LU_QUERY_LOCK:
@@ -534,7 +554,7 @@ def lu_workspace_query(mesh, n, nrhs, dtype, cap, room=None) -> int:
     # native query together so C++ select_rhs_chunk / agree() can never deadlock.
     if _agree_min_int(1 if cached is not None else 0) and cached is not None:
         return cached[0]
-    prev_room = current_getrs_room(side, cols)
+    prev_room = _cusolvermp.current_getrs_room(side, cols)
     need_post = prev_room != agreed_cap
     # Agree whether ANY rank differs using nonnegative {0, 1} (production
     # memory._agree rejects negative inputs) so every rank calls post_getrs_room
@@ -542,12 +562,12 @@ def lu_workspace_query(mesh, n, nrhs, dtype, cap, room=None) -> int:
     any_need_post = (1 - _agree_min_int(1 - int(need_post), tag='lu_post')) != 0
     posted = False
     if any_need_post:
-        posted = post_getrs_room(n, nrhs, agreed_cap, mesh=mesh, room=room)
+        posted = _cusolvermp.post_getrs_room(n, nrhs, agreed_cap, mesh=mesh, room=room)
     try:
         res = _vendor_query(ctx, 'solve_lu', sizes + (agreed_cap,), dtype_str)
     finally:
         if posted:
-            post_getrs_room(n, nrhs, prev_room, mesh=mesh, room=room)
+            _cusolvermp.post_getrs_room(n, nrhs, prev_room, mesh=mesh, room=room)
     with _LU_QUERY_LOCK:
         _LU_QUERY_CACHE[key] = res
     return res[0]

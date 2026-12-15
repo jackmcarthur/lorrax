@@ -330,9 +330,9 @@ def test_w29_1_tangential_subtile_realizer_2d_parity_and_lg_cuts():
                                 s_full, _s_rel, lo, hi = (int(v) for v in row_spec)
                                 if hi <= lo:
                                     continue
-                                raw_p, raw_t = mpa_sigma.synthesize_tangential_row_window(
+                                raw_p, raw_t = mpa_sigma.synthesize_tangential_slab(
                                     b_x, b_y_c, poles_d, iv_d, e_ref_b, t_node, mesh_xy=mesh,
-                                    gemm=gemm_sub, s=jnp.int32(s_full), R=R,
+                                    gemm=gemm_sub, rs=jnp.int32(s_full), S_mu=R,
                                     layout=layout, active_range=True,
                                 )
                                 if traced_tables:
@@ -827,7 +827,7 @@ def test_w29_3_choose_sigma_pole_slabs_tangential_fast_path_and_tight(monkeypatc
         tangential_row_w_extra_col=16.0 * 5, tangential_row_w_extra_const=16.0 * 5 * 8,
     )
     assert plan_86 is not None and plan_86.is_2d_axis
-    assert (plan_86.n_row_slabs, plan_86.n_col_slabs) == (2, 2)
+    assert (plan_86.n_row_slabs, plan_86.n_col_slabs) == (3, 2)
 
 
 # ===========================================================================

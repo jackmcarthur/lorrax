@@ -139,11 +139,20 @@ def ibz_unfold_cache_key(ibz_unfold) -> str | None:
 def _put_ws_code_chunked(shape: tuple[int, ...], sharding: NamedSharding,
                          payload: dict, index_key_fn) -> jax.Array:
     """Upload ``(n_c, r0_loc, r1_loc)`` int16 WS tiles in <= 256 MiB H2D chunks."""
+    from common.collectives import put_local_device_shards
+
+    def _place(cur_shape: tuple[int, ...], table: dict) -> jax.Array:
+        idx_map = sharding.addressable_devices_indices_map(cur_shape)
+        local_shards = [
+            (dev, table[index_key_fn(idx_map[dev][1:])])
+            for dev in sharding.addressable_devices
+        ]
+        return put_local_device_shards(cur_shape, sharding, local_shards)
+
     n_c = int(shape[0])
     max_local_bytes = max((int(a.nbytes) for a in payload.values()), default=0)
     if n_c <= 1 or max_local_bytes <= _WS_CODE_H2D_CAP_BYTES:
-        return jax.make_array_from_callback(
-            shape, sharding, lambda ix, p=payload: p[index_key_fn(ix[1:])])
+        return _place(shape, payload)
     bytes_per_c = max(1, max_local_bytes // n_c)
     step_c = max(1, _WS_CODE_H2D_CAP_BYTES // bytes_per_c)
     chunks = []
@@ -151,8 +160,7 @@ def _put_ws_code_chunked(shape: tuple[int, ...], sharding: NamedSharding,
         c1 = min(n_c, c0 + step_c)
         c_shape = (c1 - c0,) + tuple(shape[1:])
         sub = {k: np.ascontiguousarray(v[c0:c1]) for k, v in payload.items()}
-        chunks.append(jax.make_array_from_callback(
-            c_shape, sharding, lambda ix, p=sub: p[index_key_fn(ix[1:])]))
+        chunks.append(_place(c_shape, sub))
     return jnp.concatenate(chunks, axis=0)
 
 #: On-disk cache schema version for ``node_pair_table`` WS tie-code tiles.
@@ -2703,7 +2711,11 @@ def _state_and_ortho_receipt_distributed(
     chunk_fn = _dist_gram_and_fH_kernel(
         mesh_xy, nb_co, panel_bytes, active_slice, weighted=weighted)
     check_fn = _dist_eval_check_kernel(mesh_xy, nb_co)
-    eigh_plan = _linalg_plan("eigh", mesh_xy, n=nb_pad)
+    from common.gpu_utils import shared_device_room
+    eigh_plan = _linalg_plan(
+        "eigh", mesh_xy, n=nb_pad,
+        budget_bytes=shared_device_room("fh_interp distributed state/ortho receipt eigh"),
+    )
 
     proj_err = f_err = e_err = inv_res = 0.0
     fh_e2 = fh_tr = act_e2 = act_tr = 0.0

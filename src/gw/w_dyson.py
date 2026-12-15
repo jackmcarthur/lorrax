@@ -594,7 +594,11 @@ def dyson_sym_sweep_1q(
         if (b_q == 1 and p.backend == "cusolvermp") else 0
     )
     ctx_b = int(dyson_contexts(str(mesh_platform(mesh_xy))).fixed)
-    ctx_eff = 0.0 if b_q > 1 else float(ctx_b)
+    ctx_eff = (
+        float(ctx_b)
+        if (b_q == 1 and p.backend in ("cusolvermp", "scalapack", "elpa"))
+        else 0.0
+    )
     if b_q > 1:
         est_peak_with_f = (
             float(f_bytes) + float(6 * b_q + 2 * ranks) * float(tile_bytes) + ctx_eff

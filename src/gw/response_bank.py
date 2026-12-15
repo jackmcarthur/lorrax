@@ -1943,18 +1943,35 @@ def _compiled(kernel, args, *, ahead=False):
     return _program_compiled(kernel, args, ahead=ahead)
 
 
+_COMPILED_TRACED_CONTEXTS: dict = {}
+
+
 def _program_compiled(kernel, args, *, ahead=False):
     """The one executable cache, after any program placement decision."""
     from common.jax_compile_cache import compile_ahead
+    import distrib_la
     key = (kernel, jax.tree.structure(args), tuple(
         (tuple(x.shape), str(x.dtype), getattr(x, "sharding", None))
         if hasattr(x, "shape") else x for x in jax.tree.leaves(args)))
     future = _COMPILED.get(key)
     if future is None:
-        future = _COMPILED[key] = compile_ahead(kernel, *args)
+        with distrib_la.record_traced_contexts() as traced_ctxs:
+            future = compile_ahead(kernel, *args)
+        _COMPILED[key] = future
+        if traced_ctxs:
+            _COMPILED_TRACED_CONTEXTS[key] = tuple(traced_ctxs)
+        else:
+            _COMPILED_TRACED_CONTEXTS.pop(key, None)
         from .w_isdf import _release_evicted_programs
         _release_evicted_programs()
-    return future if ahead else future.result()
+    if ahead:
+        return future
+    ex = future.result()
+    ctxs = _COMPILED_TRACED_CONTEXTS.get(key)
+    if ctxs and not hasattr(ex, "_contexts"):
+        from runtime.aot_memory import _LazyTracedContextExecutable
+        ex = _LazyTracedContextExecutable(ex, ctxs)
+    return ex
 
 
 def _bank_execution(meta, mesh_xy, receipt, config, *, photon=False):
@@ -2204,7 +2221,8 @@ def _coulomb_algebra(mesh_xy, n_packed, n_logical, layout="auto", room=None, nb=
 def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=None):
     """Cached builder for H=V^(1/2) and V^(-1/2), keyed on bucketed room and parent count."""
     import dataclasses
-    from distrib_la import (ONE_DEVICE, Plan, checked_program, cuda_lhs_compiler_options,
+    from distrib_la import (ONE_DEVICE, ROUTE_BATCH_RESHARD, Plan, analytic_op_bytes,
+                            checked_program, cuda_lhs_compiler_options,
                             decide_route, eigh_stack_proposal, matmul, mesh_platform, plan)
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
@@ -2244,14 +2262,27 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
     world = px * py
     eff_nb = world if nb is None else max(1, int(nb))
     ws_coul = int(eigh_stack_proposal(mesh_xy, (eff_nb, n_packed, n_packed), np.complex128))
+    single_ws_coul = int(analytic_op_bytes("eigh", n_packed, np.complex128))
 
-    def _record(route: str, reason: str, r_bytes):
+    def _record(route: str, reason: str, r_bytes, ws_bytes=None):
         Plan.record_routing_decision(
             stage="bank.dispatch.coulomb_sqrt", op="coulomb_sqrt",
             shape=f"({eff_nb}, {n_packed}, {n_packed}) complex128",
-            workspace_bytes=ws_coul, room_bytes=None if r_bytes is None else int(r_bytes),
+            workspace_bytes=ws_coul if ws_bytes is None else int(ws_bytes),
+            room_bytes=None if r_bytes is None else int(r_bytes),
             route=route, reason=reason, platform=mesh_platform(mesh_xy),
         )
+
+    def _local_coulomb_kernel(rounds: int):
+        if rounds <= 1 and ws_coul <= int(room):
+            return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
+        eig_loc = plan(
+            "eigh", mesh_xy, backend="off", batched_route=ROUTE_BATCH_RESHARD,
+            n=n_packed, budget_bytes=room,
+        )
+        kernel_loc = _build_checked(eig_loc, "auto", gemm_route="auto")
+        kernel_loc.eigh_plan = eig_loc
+        return kernel_loc
 
     if room is None:
         raise ValueError(
@@ -2263,13 +2294,12 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
         if n_packed % px == 0 and n_packed % py == 0:
             dec = decide_route(
                 "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
-                room=int(room), workspace_bytes=ws_coul,
-                whole_mesh_available=(world > 1), record=False,
+                room=int(room), whole_mesh_available=(world > 1), record=False,
             )
-            if not dec.local_batch and ws_coul <= int(room) and world > 1:
+            if not dec.local_batch and single_ws_coul <= int(room) and world > 1:
                 mesh_eig = _whole_mesh_eigh("auto")
                 if mesh_eig is not None:
-                    _record("distributed-face", dec.reason, room)
+                    _record("distributed-face", dec.reason, room, dec.workspace_bytes)
                     kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
                     kernel.eigh_plan = mesh_eig
                     return kernel
@@ -2288,24 +2318,23 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
 
     dec = decide_route(
         "eigh", nb=eff_nb, n=n_packed, dtype=np.complex128, mesh=mesh_xy,
-        room=int(room), workspace_bytes=ws_coul,
-        whole_mesh_available=(world > 1), record=False,
+        room=int(room), whole_mesh_available=(world > 1), record=False,
     )
     if dec.local_batch:
-        _record("local-batch", dec.reason, room)
-        return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
-    if ws_coul <= int(room) and world > 1:
+        _record("local-batch", dec.reason, room, dec.workspace_bytes)
+        return _local_coulomb_kernel(dec.rounds)
+    if single_ws_coul <= int(room) and world > 1:
         # 2-D speed crossover (or LORRAX_FORCE_DISTRIBUTED_LA) prefers whole-mesh eigh;
         # use true whole-mesh library when present, else fall back cleanly to local-batch.
         mesh_eig = _whole_mesh_eigh("auto")
         if mesh_eig is not None:
-            _record("distributed-face", dec.reason, room)
+            _record("distributed-face", dec.reason, room, dec.workspace_bytes)
             kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
             kernel.eigh_plan = mesh_eig
             return kernel
         _record("local-batch", f"{dec.reason} (no whole-mesh library; local-batch fallback)", room)
-        return _build_local_coulomb_cached(mesh_xy, n_packed, n_logical, "local")
-    _record("distributed-face", dec.reason, room)
+        return _local_coulomb_kernel(dec.rounds)
+    _record("distributed-face", dec.reason, room, dec.workspace_bytes)
     eig = plan("eigh", mesh_xy, backend="auto", n=n_packed, budget_bytes=room)
     kernel = _build_checked(eig, "distributed", gemm_route="auto")
     kernel.eigh_plan = eig
@@ -2329,18 +2358,23 @@ def _select_coulomb_program(proposed, values, *, mesh_xy, n_logical, layout):
     proposed_layout = getattr(proposed, "dense_layout", layout)
 
     def price(candidate):
+        import distrib_la
         kernel = (proposed if candidate == proposed_layout else
                   _coulomb_algebra(mesh_xy, n, n_logical, candidate, nb=batch))
         programs[candidate] = kernel
-        executable = _compiled(kernel, (values,))
-        eig_plan = getattr(kernel, "eigh_plan", None)
-        uses_distributed_ctx = (
-            not isinstance(kernel, _LocalCoulombProgram)
-            and (eig_plan is None or eig_plan.backend not in ("native", "one_device"))
-        )
-        native = response_dense_workspace(mesh_xy, n, batch, candidate,
-            with_eigh=not isinstance(kernel, _LocalCoulombProgram),
-            eigh_plan=eig_plan)
+        with distrib_la.pricing_only():
+            executable = _compiled(kernel, (values,))
+            eig_plan = getattr(kernel, "eigh_plan", None)
+            uses_distributed_ctx = (
+                not isinstance(kernel, _LocalCoulombProgram)
+                and (eig_plan is None or (
+                    eig_plan.backend not in ("native", "native2d", "one_device")
+                    and getattr(eig_plan, "batched_route", None) != distrib_la.ROUTE_BATCH_RESHARD
+                ))
+            )
+            native = response_dense_workspace(mesh_xy, n, batch, candidate,
+                with_eigh=not isinstance(kernel, _LocalCoulombProgram),
+                eigh_plan=eig_plan)
         source = f"compiled {candidate} Coulomb roots plus native workspace"
         priced = replace(compiled_price(compiled=executable, extra=native["total"],
                          ranks=ranks, face=True, source=source,
@@ -2577,7 +2611,7 @@ def _should_stage_coulomb_roots(meta, config, bank_io, mesh_xy, q_span, v_src, *
             lu_ws = 0.0
     _, _, root_peak = tangential_coulomb_roots_resident_peak(
         n_mu=n_packed, n_q=nq, ranks=ranks, F_bytes=f_bytes,
-        lu_ws_bytes=lu_ws, contexts_bytes=ctx_b,
+        lu_ws_bytes=lu_ws, contexts_bytes=ctx_b, budget_bytes=budget,
     )
     if budget > 0.0 and root_peak > 0.90 * budget:
         return True, None
@@ -2726,8 +2760,14 @@ def _coulomb_roots_staged_1q(
         q0_zero = device_put_process_local_cached(np.int32(0), NamedSharding(mesh_xy, P()))
         mask_prog = _coulomb_keep_mask_kernel(mesh_xy, b_q)
 
+    # distrib_la result-check failures raise ValueError("GATE distrib_la_result_check: ...");
+    # also honor any custom distrib_la.LinalgFailed exception subclass if installed (e.g. unit tests).
     _linalg_failed = getattr(_dla, "LinalgFailed", None)
-    _retry_exc_types = (ValueError,) if _linalg_failed is None else (ValueError, _linalg_failed)
+    _retry_exc_types = (
+        (ValueError, _linalg_failed)
+        if (isinstance(_linalg_failed, type) and issubclass(_linalg_failed, BaseException))
+        else (ValueError,)
+    )
 
     def _load_v_1q(q_idx: int, *, copy_resident: bool):
         v_raw = v_src.read_1q(q_idx, mesh_xy)
@@ -3231,6 +3271,7 @@ def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
         _, qm_bytes, root_peak = tangential_coulomb_roots_resident_peak(
             n_mu=int(basis.n_packed), n_q=int(n_q), ranks=ranks,
             F_bytes=0.0, lu_ws_bytes=0.0, contexts_bytes=ctx_b,
+            budget_bytes=budget,
         )
         plan = getattr(meta, "host_staging_plan", None)
         if (
@@ -5778,13 +5819,16 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
         pair_stage = ((_dyson_ordered_pair_kernel(mesh_xy, int(n), float(pref), int(nq)),
                        (held_roots, face, face, face, face), 0),)
         stages = (stages + pair_stage) if has_dense else pair_stage
+    import distrib_la
     if ahead:
-        for kernel, args, _ in stages:
-            if isinstance(kernel, _Decided):
-                kernel = kernel.resolve(*args)
-            _compiled(kernel, args, ahead=True)
+        with distrib_la.pricing_only():
+            for kernel, args, _ in stages:
+                if isinstance(kernel, _Decided):
+                    kernel = kernel.resolve(*args)
+                _compiled(kernel, args, ahead=True)
         return None
-    native = response_dense_workspace(mesh_xy, int(n), int(nq), layout, with_eigh=False)["total"]
+    with distrib_la.pricing_only():
+        native = response_dense_workspace(mesh_xy, int(n), int(nq), layout, with_eigh=False)["total"]
     held = 16 * int(nq) * int(n) * int(n) // int(mesh_xy.size)
     if mirrored:
         from runtime.tiles import TILE_BYTES
@@ -5792,21 +5836,22 @@ def _dyson_phase(dyson, solve_slope, roots, held_roots, mesh_xy, layout, *, nq, 
     else:
         extra_bytes = 0
     phases = []
-    for kernel, args, has_held in stages:
-        kept = (held if has_held else 0) + extra_bytes
-        if isinstance(kernel, _Decided):
-            kernel = kernel.resolve(*args)
-        executable = _compiled(kernel, args)
-        memory = executable.memory_analysis()
-        if memory is None:
-            raise ValueError("GATE response_capacity: compiled memory unavailable")
-        lu = getattr(kernel, "lu", None)
-        workspace = int(native)
-        if lu is not None and lu.backend == "cusolvermp":
-            from distrib_la import lu_workspace_bytes
-            workspace += lu_workspace_bytes(mesh_xy, int(n), np.complex128, lu.budget_bytes)
-        phases.append((int(memory.argument_size_in_bytes) + kept,
-                       compiled_new_bytes(executable) + workspace))
+    with distrib_la.pricing_only():
+        for kernel, args, has_held in stages:
+            kept = (held if has_held else 0) + extra_bytes
+            if isinstance(kernel, _Decided):
+                kernel = kernel.resolve(*args)
+            executable = _compiled(kernel, args)
+            memory = executable.memory_analysis()
+            if memory is None:
+                raise ValueError("GATE response_capacity: compiled memory unavailable")
+            lu = getattr(kernel, "lu", None)
+            workspace = int(native)
+            if lu is not None and lu.backend == "cusolvermp":
+                from distrib_la import lu_workspace_bytes
+                workspace += lu_workspace_bytes(mesh_xy, int(n), np.complex128, lu.budget_bytes)
+            phases.append((int(memory.argument_size_in_bytes) + kept,
+                           compiled_new_bytes(executable) + workspace))
     return tuple(max(p[i] for p in phases) for i in (0, 1))
 
 

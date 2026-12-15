@@ -5,7 +5,7 @@
 #   source config/frontier/rocm_env.sh      (after the venv is active)
 #
 # Sets:
-#   LD_LIBRARY_PATH  prepended with ~/.cache/lorrax/rocr-hmem/<id>, one
+#   LD_LIBRARY_PATH  prepended with /tmp/lorrax-$USER/rocr-hmem/<id>, one
 #                    directory per wheel (<id>: the md5 of its path, so two
 #                    venvs never share a link), holding libhsa-runtime64.so
 #                    -> the ROCm wheel's
@@ -32,7 +32,9 @@ PY
 if [ -z "$_lorrax_hsa" ]; then
     echo "[rocm_env] WARNING: the active python has no ROCm wheel (_rocm_sdk_core); LD_LIBRARY_PATH unchanged." >&2
 else
-    _lorrax_shim="${XDG_CACHE_HOME:-$HOME/.cache}/lorrax/rocr-hmem/$(printf %s "$_lorrax_hsa" | md5sum | cut -c1-12)"
+    _lorrax_base="/tmp/lorrax-${USER:-$(id -un)}"
+    _lorrax_shim="$_lorrax_base/rocr-hmem/$(printf %s "$_lorrax_hsa" | md5sum | cut -c1-12)"
+    mkdir -p -m 700 "$_lorrax_base" 2>/dev/null || true
     mkdir -p "$_lorrax_shim"
     ln -sfn "$_lorrax_hsa" "$_lorrax_shim/libhsa-runtime64.so"
     case ":${LD_LIBRARY_PATH:-}:" in
@@ -40,4 +42,4 @@ else
         *) export LD_LIBRARY_PATH="$_lorrax_shim${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
     esac
 fi
-unset _lorrax_hsa _lorrax_shim
+unset _lorrax_hsa _lorrax_shim _lorrax_base

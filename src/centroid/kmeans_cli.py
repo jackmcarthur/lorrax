@@ -432,7 +432,7 @@ def _resolve_deck(args) -> tuple[dict | None, str]:
         return None, "WFN.h5"
     from file_io.paths import resolve_input_path
     from gw.gw_config import _DECK_NAMED_KEYS, read_lorrax_input, require_deck_keys
-    deck = read_lorrax_input(args.input)
+    deck = read_lorrax_input(args.input, discover_centroids=False, allow_0d=True)
     require_deck_keys(deck[_DECK_NAMED_KEYS], "ncond_request")
     tc = deck.get("_toml_centroids") or {}
     if tc:

@@ -295,12 +295,19 @@ def tangential_coulomb_roots_resident_peak(
     F_bytes: float,
     lu_ws_bytes: float = 0.0,
     contexts_bytes: float = 0.0,
+    linalg: str | None = None,
+    budget_bytes: float | None = None,
 ) -> tuple[float, float, float]:
     """Shared per-rank ``(M, QM, resident_peak)`` for batched tangential Coulomb roots.
 
-    Returns ``F + QM + 4 * M + lu_ws + ctx`` (single resident Coulomb stack ``QM``
-    plus 4-tile eigen-root scratch, vendor workspace, and native contexts).
+    Mirrors :func:`tangential_resident_peak_bytes`: distributed-face holds
+    ``F + QM + 4 * M + lu_ws + ctx`` while round-chunked local-batch holds
+    ``F + 2 * QM + 5.5 * ranks * M`` (zero cuSOLVERMp context).  When
+    ``linalg != "distributed"``, compares against the zero-context local route
+    before charging ``ctx``.
     """
+    from lxkit import memory as _mem
+
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
     n_q_i = max(1, int(n_q))
@@ -309,8 +316,16 @@ def tangential_coulomb_roots_resident_peak(
     F = max(0.0, float(F_bytes))
     lu = max(0.0, float(lu_ws_bytes))
     ctx = max(0.0, float(contexts_bytes))
-    peak = F + QM + 4.0 * M + lu + ctx
-    return M, QM, peak
+    dist_peak = F + QM + 4.0 * M + lu + ctx
+    if linalg is None:
+        linalg_mode = "distributed" if (_mem.force_distributed_la() and ranks_i > 1) else "auto"
+    else:
+        linalg_mode = str(linalg).strip().lower()
+    if linalg_mode != "distributed":
+        local_peak = F + 2.0 * QM + 5.5 * float(ranks_i) * M
+        if budget_bytes is None or float(budget_bytes) <= 0.0 or local_peak <= float(budget_bytes):
+            return M, QM, min(local_peak, dist_peak)
+    return M, QM, dist_peak
 
 
 def tangential_stage4_ritz_1q_ws(mu: int, px: int, py: int) -> tuple[int, float]:
@@ -400,8 +415,9 @@ def _estimate_resident_peak(
     resident_persist = (
         (float(1 + n_w_persist) * QM + F + persist_stage) if persist_w0 else 0.0
     )
+    # Account for W_static_arr (+1*QM) beside resident GN-PPM poles during invalid_static / Sigma_c.
     resident_fit = (
-        ((3.5625 if trs_allowed else 4.5625) * QM + F + M) if is_ppm else 0.0
+        ((4.5625 if trs_allowed else 5.5625) * QM + F + M) if is_ppm else 0.0
     )
     resident_peak = max(resident_dyson, resident_persist, resident_fit)
     return M, QM, resident_peak
@@ -470,6 +486,7 @@ def screening_host_staging_plan(
     eager_head_fold: bool = False,
     allow_disk_backed_w0: bool = True,
     linalg: str | None = None,
+    tiles_mesh: bool = True,
     host_budget_provider=None,
     _force_host_staged: bool | None = None,
     _force_disk_poles: bool | None = None,
@@ -528,7 +545,30 @@ def screening_host_staging_plan(
         dyson_t2_core = (
             max(dyson_t2_static, 5.0 * M + lu_t2) if is_ppm else dyson_t2_static
         )
-    dyson_t2 = dyson_t2_core + F + ctx
+    dyson_t2_dist = dyson_t2_core + F + ctx
+    # Tier-2 local-batch Dyson (0 B cuSOLVERMp ctx, 0 B relabeled LU):
+    # holds F + 3*M + 5*n^2 when linalg != "distributed", mesh-tiled, and
+    # not blocked by the small-q single-matrix distribute threshold.
+    from lxkit import memory as _lx_mem
+    linalg_mode = (
+        ("distributed" if (_lx_mem.force_distributed_la() and ranks_i > 1) else "auto")
+        if linalg is None else str(linalg).strip().lower()
+    )
+    n2_est = float(ranks_i) * M
+    single_ws_est = 5.5 * n2_est
+    try:
+        import distrib_la as _dla
+        _single_dist_thresh = float(getattr(_dla, "SINGLE_MATRIX_DISTRIBUTE_BYTES", float(3 << 29)))
+    except ImportError:
+        _single_dist_thresh = float(3 << 29)
+    dyson_t2_local = F + 3.0 * M + 5.0 * n2_est
+    t2_local_fits = (
+        linalg_mode != "distributed"
+        and bool(tiles_mesh)
+        and not (n_q_i < ranks_i and single_ws_est > _single_dist_thresh)
+        and (budget <= 0.0 or dyson_t2_local <= budget)
+    )
+    dyson_t2 = dyson_t2_local if t2_local_fits else dyson_t2_dist
 
     def _resident(reason: str) -> ScreeningHostStagingPlan:
         return ScreeningHostStagingPlan(

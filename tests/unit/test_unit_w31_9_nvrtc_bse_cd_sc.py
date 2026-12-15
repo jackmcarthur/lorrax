@@ -596,11 +596,12 @@ def test_item6_bse_setup_face_explicit_batch_and_output_room_cap(monkeypatch):
     q_list_5 = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.5, 0.25, 0.0], [0.125, 0.375, 0.0], [-0.25, 0.5, 0.0]])
 
     # 1. Explicit batch_size=2 on face route MUST be respected (3 chunks of 2, NOT 1 chunk of 5).
+    monkeypatch.setattr(bse_setup, "should_force_face_route", lambda *_a, **_k: True)
     logs: list[str] = []
     res = bse_setup.compute_wfns_fi(
         ctilde=ctilde_dev, B_at_mu=b_at_mu, enk_sigma=enk_dev,
         kgrid_co=(2, 2, 1), q_list=q_list_5, band_window_fi=(0, 2),
-        mesh_xy=mesh, batch_size=2, use_low_mem_eigh=True, log_fn=logs.append,
+        mesh_xy=mesh, batch_size=2, log_fn=logs.append,
     )
     assert res.enk_full.shape == (5, 2)
     assert any("3 chunk(s) of 2" in ln for ln in logs), f"expected 3 chunks of 2, got {logs}"
@@ -608,11 +609,15 @@ def test_item6_bse_setup_face_explicit_batch_and_output_room_cap(monkeypatch):
     # 2. Output-carrier room cap caps bs_face when room is tight.
     # per_q face output bytes = 8*2 + 16*2*1*(16//2) = 272 B -> room=1500 B -> 0.35*1500 // 272 = 1!
     logs_tight: list[str] = []
-    monkeypatch.setattr(gpu_utils, "shared_device_room", lambda _stage: 1500)
+    monkeypatch.setattr(
+        gpu_utils,
+        "shared_device_room",
+        lambda stage: 1500 if "bse_setup" in str(stage) else int(16e9),
+    )
     bse_setup.compute_wfns_fi(
         ctilde=ctilde_dev, B_at_mu=b_at_mu, enk_sigma=enk_dev,
         kgrid_co=(2, 2, 1), q_list=q_list_5, band_window_fi=(0, 2),
-        mesh_xy=mesh, use_low_mem_eigh=True, log_fn=logs_tight.append,
+        mesh_xy=mesh, log_fn=logs_tight.append,
     )
     assert any("5 chunk(s) of 1" in ln for ln in logs_tight), f"expected room-capped bs_face=1, got {logs_tight}"
 

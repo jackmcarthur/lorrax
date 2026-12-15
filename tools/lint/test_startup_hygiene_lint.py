@@ -849,19 +849,19 @@ def scan_runtime_sleep_on_warm_startup(
         hits.append((-1, "missing def _stage_nvrtc_headers_node_local"))
     else:
         fn = funcs[0]
-        stamp_lines: list[int] = []
+        local_rank_lines: list[int] = []
         barrier_lines: list[int] = []
         for node in ast.walk(fn):
             if isinstance(node, ast.Call):
                 cname = _call_name(node)
-                if cname == "has_valid_kconv_ready_stamp":
-                    stamp_lines.append(node.lineno)
+                if cname == "_local_node_rank":
+                    local_rank_lines.append(node.lineno)
                 elif cname == "barrier":
                     barrier_lines.append(node.lineno)
-        if not stamp_lines:
-            hits.append((fn.lineno, "_stage_nvrtc_headers_node_local must check has_valid_kconv_ready_stamp(mesh) first"))
-        elif barrier_lines and min(stamp_lines) >= min(barrier_lines):
-            hits.append((min(stamp_lines), "has_valid_kconv_ready_stamp must precede barrier()"))
+        if not local_rank_lines:
+            hits.append((fn.lineno, "_stage_nvrtc_headers_node_local must short-circuit via _local_node_rank()"))
+        if barrier_lines:
+            hits.append((min(barrier_lines), "_stage_nvrtc_headers_node_local must remain strictly non-blocking (zero barrier())"))
 
     hits.sort(key=lambda item: item[0])
     return hits
@@ -1345,14 +1345,13 @@ def test_control_no_sleep_on_warm_startup_path():
         "    barrier('nvrtc_header_stage')\n"
     )
     hits = scan_runtime_sleep_on_warm_startup(bad, "src/runtime/__init__.py")
-    assert len(hits) == 2, hits
+    assert len(hits) == 3, hits
 
     good = (
         "def _stage_nvrtc_headers_node_local(mesh):\n"
-        "    if has_valid_kconv_ready_stamp(mesh):\n"
-        "        return stage_nvrtc_headers()\n"
-        "    barrier('nvrtc_header_stage')\n"
-        "    return ''\n"
+        "    if _local_node_rank() != 0:\n"
+        "        return ''\n"
+        "    return stage_nvrtc_headers()\n"
     )
     assert scan_runtime_sleep_on_warm_startup(good, "src/runtime/__init__.py") == []
 

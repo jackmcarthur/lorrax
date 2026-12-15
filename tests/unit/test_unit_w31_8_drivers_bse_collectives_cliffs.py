@@ -198,7 +198,7 @@ def test_p0_2_dynamic_top_block_pad_and_start_columns():
 # Item 3: P0-3 (Separate face vs q-batched batch sizing)
 # ---------------------------------------------------------------------------
 
-def test_p0_3_qbatched_sizing_and_unpadded_face_route(mesh_2x2):
+def test_p0_3_qbatched_sizing_and_unpadded_face_route(mesh_2x2, monkeypatch):
     """q-batched caps chunk width to 35% room (Fe 20^3); face never pads batch_size to P."""
     from bandstructure import bse_setup, fh_interp
     from common.collectives import device_put_process_local, gather_to_host
@@ -248,17 +248,21 @@ def test_p0_3_qbatched_sizing_and_unpadded_face_route(mesh_2x2):
     ], dtype=np.float64)
 
     face_logs: list[str] = []
-    res_face = bse_setup.compute_wfns_fi(
-        ctilde=ctilde_dev, B_at_mu=b_at_mu, enk_sigma=enk_dev,
-        kgrid_co=kgrid_co, q_list=q_list_5, band_window_fi=(0, 2),
-        mesh_xy=mesh_2x2, return_coeffs=True, use_low_mem_eigh=True,
-        log_fn=face_logs.append,
-    )
-    res_qbat = bse_setup.compute_wfns_fi(
-        ctilde=ctilde_dev, B_at_mu=b_at_mu, enk_sigma=enk_dev,
-        kgrid_co=kgrid_co, q_list=q_list_5, band_window_fi=(0, 2),
-        mesh_xy=mesh_2x2, return_coeffs=True, use_low_mem_eigh=False,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(bse_setup, "should_force_face_route", lambda *_a, **_k: True)
+        res_face = bse_setup.compute_wfns_fi(
+            ctilde=ctilde_dev, B_at_mu=b_at_mu, enk_sigma=enk_dev,
+            kgrid_co=kgrid_co, q_list=q_list_5, band_window_fi=(0, 2),
+            mesh_xy=mesh_2x2, return_coeffs=True,
+            log_fn=face_logs.append,
+        )
+    with monkeypatch.context() as mp:
+        mp.setattr(bse_setup, "should_force_face_route", lambda *_a, **_k: False)
+        res_qbat = bse_setup.compute_wfns_fi(
+            ctilde=ctilde_dev, B_at_mu=b_at_mu, enk_sigma=enk_dev,
+            kgrid_co=kgrid_co, q_list=q_list_5, band_window_fi=(0, 2),
+            mesh_xy=mesh_2x2, return_coeffs=True,
+        )
     assert any("1 chunk(s) of 5" in ln for ln in face_logs), f"Expected unpadded face bs=5, got logs: {face_logs}"
     np.testing.assert_allclose(
         np.asarray(gather_to_host(res_face.enk_full)),
@@ -275,16 +279,18 @@ def test_p0_3_qbatched_sizing_and_unpadded_face_route(mesh_2x2):
     wfn_stub = SimpleNamespace(nelec=2, efermi=0.0)
     kpath_data = (q_list_5, np.arange(5, dtype=np.float64), [0, 4], ["G", "X"], [0])
     ht_face_logs: list[str] = []
-    ht_face = fh_interp.h_transform(
-        meta, ctilde_dev, enk_dev, wfn_stub, kpath_data, ht_face_logs.append,
-        mesh_2x2, n_return_bands=2, return_coeffs=True, B_at_mu=b_at_mu,
-        use_low_mem_eigh=True,
-    )
-    ht_qbat = fh_interp.h_transform(
-        meta, ctilde_dev, enk_dev, wfn_stub, kpath_data, lambda *_: None,
-        mesh_2x2, n_return_bands=2, return_coeffs=True, B_at_mu=b_at_mu,
-        use_low_mem_eigh=False,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(fh_interp, "should_force_face_route", lambda *_a, **_k: True)
+        ht_face = fh_interp.h_transform(
+            meta, ctilde_dev, enk_dev, wfn_stub, kpath_data, ht_face_logs.append,
+            mesh_2x2, n_return_bands=2, return_coeffs=True, B_at_mu=b_at_mu,
+        )
+    with monkeypatch.context() as mp:
+        mp.setattr(fh_interp, "should_force_face_route", lambda *_a, **_k: False)
+        ht_qbat = fh_interp.h_transform(
+            meta, ctilde_dev, enk_dev, wfn_stub, kpath_data, lambda *_: None,
+            mesh_2x2, n_return_bands=2, return_coeffs=True, B_at_mu=b_at_mu,
+        )
     assert any("q-batch=5" in ln for ln in ht_face_logs), f"Expected unpadded face q-batch=5, got: {ht_face_logs}"
     np.testing.assert_allclose(
         np.asarray(ht_face["energies_sorted"]),
@@ -643,9 +649,9 @@ def test_p0_13_host_gather_scales_with_world_and_caches_1d_mesh(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_p0_14a_dipole_load_pseudopotentials_agreed_rank0_broadcast(mesh_2x2, monkeypatch, tmp_path):
-    """get_dipole_mtxels._load_pseudopotentials_agreed reads UPFs via rank0_read_payload once."""
+    """get_dipole_mtxels.load_pseudopotentials_agreed reads UPFs via rank0_read_payload once."""
     from file_io import commit_state
-    from psp import get_dipole_mtxels as gdm
+    from psp import get_dipole_mtxels as gdm, pseudos as psp_pseudos
 
     r0_calls: list[str] = []
     orig_r0 = commit_state.rank0_read_payload
@@ -663,9 +669,13 @@ def test_p0_14a_dipole_load_pseudopotentials_agreed_rank0_broadcast(mesh_2x2, mo
             return {"Si": {"z_valence": 4.0}}
         return {}
 
-    monkeypatch.setattr(gdm, "load_pseudopotentials", _fake_load)
-    pseudos_empty = gdm._load_pseudopotentials_agreed(str(tmp_path), mesh=mesh_2x2)
-    pseudos_scf = gdm._load_pseudopotentials_agreed(str(tmp_path / "scf"), mesh=mesh_2x2)
+    monkeypatch.setattr(psp_pseudos, "load_pseudopotentials", _fake_load)
+    pseudos_empty = gdm.load_pseudopotentials_agreed(
+        str(tmp_path), mesh=mesh_2x2, stage="dipole.load_pseudopotentials",
+    )
+    pseudos_scf = gdm.load_pseudopotentials_agreed(
+        str(tmp_path / "scf"), mesh=mesh_2x2, stage="dipole.load_pseudopotentials",
+    )
     assert r0_calls == ["dipole.load_pseudopotentials", "dipole.load_pseudopotentials"]
     assert pseudos_empty == {}
     assert pseudos_scf == {"Si": {"z_valence": 4.0}}

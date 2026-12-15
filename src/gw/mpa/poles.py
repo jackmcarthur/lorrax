@@ -414,6 +414,15 @@ class DiskPoleStore(RankLocalScratchMixin):
             avail_cap = max(4096, int(0.15 * max(0.0, self._host_avail_bytes)))
             stage_cap = min(stage_cap, avail_cap)
         self._max_stage_bytes = max(4096, int(stage_cap))
+        # Collectively min-reduce across MPI ranks so strip_cap and sr in
+        # read_subtile_field are bit-identical across all ranks.
+        if int(_coll.process_count()) > 1 and not (
+            isinstance(mesh_xy, Mesh) and _coll.mesh_is_emulated(mesh_xy)
+        ):
+            gathered = _coll.all_gather_processes(
+                np.asarray(self._max_stage_bytes, dtype=np.int64),
+            )
+            self._max_stage_bytes = max(4096, int(np.min(np.asarray(gathered, dtype=np.int64))))
         self._write_strip_cap = min(self.write_strip_cap_bytes, self._max_stage_bytes)
         self._read_strip_cap = min(self.read_strip_cap_bytes, self._max_stage_bytes)
         self.read_strip_cap_bytes = self._read_strip_cap

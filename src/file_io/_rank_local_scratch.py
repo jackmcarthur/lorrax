@@ -1250,6 +1250,7 @@ class CollectiveIOGuard:
         self._io_lock = threading.Lock()
         self._io_err: BaseException | None = None
         self._io_closed: bool = False
+        self._io_agreed_close: bool = False
         self._io_path: str = str(io_path)
         self._io_stage_prefix: str = str(io_stage_prefix)
         self._collective_close: bool = bool(collective_close)
@@ -1321,7 +1322,10 @@ class CollectiveIOGuard:
         if suppress_error:
             return
         if do_agree:
-            self.agree_io(stage, context_error=context_error)
+            try:
+                self.agree_io(stage, context_error=context_error)
+            finally:
+                self._io_agreed_close = True
         elif context_error is None:
             err = self.current_io_error()
             if err is not None:
@@ -1331,6 +1335,8 @@ class CollectiveIOGuard:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self._io_agreed_close:
+            return
         self.close(context_error=exc)
 
 
@@ -2215,6 +2221,14 @@ class RankLocalScratchMixin(CollectiveIOGuard):
     def flush(self, *, agree: bool = False) -> None:
         self._scratch.flush(agree=agree, stage=f"{self._scratch_stage_prefix}.flush")
 
+    @property
+    def _io_agreed_close(self) -> bool:
+        return bool(getattr(self._scratch, "_io_agreed_close", False))
+
+    @_io_agreed_close.setter
+    def _io_agreed_close(self, value: bool) -> None:
+        self._scratch._io_agreed_close = bool(value)
+
     def close(
         self,
         *,
@@ -2238,7 +2252,10 @@ class RankLocalScratchMixin(CollectiveIOGuard):
         if suppress_error:
             return
         if do_agree:
-            self.agree_io(stage, context_error=context_error)
+            try:
+                self.agree_io(stage, context_error=context_error)
+            finally:
+                self._io_agreed_close = True
         elif context_error is None:
             err = self._scratch.current_io_error()
             if err is not None:

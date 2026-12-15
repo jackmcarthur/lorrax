@@ -434,49 +434,157 @@ def _release_writer_lock(req) -> None:
         pass
 
 
-def _await_writer_agreement_key(req, cache_key: str) -> bool:
-    """Best-effort check that the node's writer has entered the same ``cache_key`` (and holds LOCK_EX).
+def _publish_kv_cache_ready(req, succeeded: bool) -> None:
+    """Publish Rank-0 shared-FS cache-write completion (or ``ERR`` tombstone on failure)."""
+    if req is None:
+        return
+    kv_key = getattr(req, "kv_ready_key", None)
+    if not kv_key:
+        return
+    req.kv_ready_key = None
+    client = _STATE._compile_client
+    if client is None:
+        return
+    try:
+        client.key_value_set_bytes(kv_key, b"1" if succeeded else b"ERR")
+    except Exception:                                      # noqa: BLE001
+        pass
 
-    Returns ``False`` only if the writer published a DIFFERENT key (genuine compile
-    divergence — skip ``LOCK_SH`` immediately so ``_check_compile_record`` refuses).
+
+def _await_writer_agreement_record(
+    req, cache_key: str, *, writer_rank: int | None = None,
+) -> tuple[bool, dict | None]:
+    """Wait for the target writer's compile-agreement record and check key/module match.
+
+    Honors ``_STATE.compile_agreement_timeout_s`` (``0`` = wait without bound,
+    matching :func:`_check_compile_record`).  Returns ``(False, None)`` on finite
+    timeout or transport error, and ``(False, rec)`` on genuine compile divergence
+    so callers skip waiting and let :func:`_check_compile_record` refuse cleanly.
     """
     s = _STATE
+    target = s.node_writer_rank if writer_rank is None else int(writer_rank)
     if not (s.compile_agreement_enabled and s._compile_client is not None
-            and req is not None and s.node_writer_rank >= 0):
-        return True
+            and req is not None and target >= 0):
+        return True, None
     try:
         from ffi.common.broadcast import wait_for_key
         prefix = _compile_event_prefix(req.occurrence)
-        wait_ms = _timeout_ms(s.compile_agreement_timeout_s) if s.compile_agreement_timeout_s > 0 else 60_000
+        wait_ms = _timeout_ms(s.compile_agreement_timeout_s)
         payload = wait_for_key(
             s._compile_client,
-            f"{prefix}/rank/{s.node_writer_rank}",
+            f"{prefix}/rank/{target}",
             wait_ms,
-            what=f"node writer rank {s.node_writer_rank} compile key for {req.module_name}",
+            what=f"cache writer rank {target} compile key for {req.module_name}",
         )
-        rec = _decode_compile_record(payload, s.node_writer_rank)
-        return rec.get("key") == f"ck:{cache_key}" and rec.get("module") == req.module_name
+        rec = _decode_compile_record(payload, target)
+        matched = (
+            rec.get("key") == f"ck:{cache_key}"
+            and rec.get("module") == req.module_name
+        )
+        return matched, rec
     except Exception:                                      # noqa: BLE001
-        return True
+        return False, None
+
+
+def _await_writer_agreement_key(
+    req, cache_key: str, *, writer_rank: int | None = None,
+) -> bool:
+    """True iff the writer published the same ``(cache_key, module_name)``."""
+    matched, _rec = _await_writer_agreement_record(req, cache_key, writer_rank=writer_rank)
+    return matched
+
+
+def _install_atomic_lru_cache_put_patch() -> None:
+    """Patch ``jax._src.lru_cache.LRUCache.put`` for atomic POSIX writes.
+
+    Stock ``LRUCache.put`` writes directly to ``<key>-cache`` via
+    ``Path.write_bytes``, exposing 0-byte or partially written entries on shared
+    filesystems (Lustre / ``$PSCRATCH`` / NFS) to peer ranks probing concurrently.
+    Writing to a unique sibling ``.<name>.tmp.<host>.<pid>.<tid>`` and
+    publishing with ``os.replace`` eliminates torn reads completely.
+    """
+    try:
+        from jax._src import lru_cache as _lru
+    except ImportError:
+        return
+    cls = getattr(_lru, "LRUCache", None)
+    if cls is None or getattr(cls, "_lorrax_atomic_put_installed", False):
+        return
+    orig_put = getattr(cls, "put", None)
+    if orig_put is None:
+        return
+    cache_suffix = getattr(_lru, "_CACHE_SUFFIX", _CACHE_SUFFIX)
+    atime_suffix = getattr(_lru, "_ATIME_SUFFIX", "-atime")
+    host = socket.gethostname().replace("/", "_").replace(os.sep, "_")
+
+    def _write_atomic(dst_path, data: bytes) -> None:
+        tmp_path = dst_path.with_name(
+            f".{dst_path.name}.tmp.{host}.{os.getpid()}.{threading.get_ident()}"
+        )
+        try:
+            tmp_path.write_bytes(data)
+            os.replace(os.fspath(tmp_path), os.fspath(dst_path))
+        except BaseException:
+            try:
+                os.unlink(os.fspath(tmp_path))
+            except OSError:
+                pass
+            raise
+
+    @functools.wraps(orig_put)
+    def _atomic_put(self, key: str, value: bytes) -> None:
+        if not getattr(self, "_is_local", True):
+            return orig_put(self, key, value)
+        if not key:
+            raise ValueError("key cannot be empty")
+        if self.eviction_enabled and len(value) > self.max_size:
+            import warnings
+            warnings.warn(
+                f"Cache value for key {key!r} of size {len(value)} bytes exceeds "
+                f"the maximum cache size of {self.max_size} bytes"
+            )
+            return
+        cache_path = self.path / f"{key}{cache_suffix}"
+        if self.eviction_enabled:
+            self.lock.acquire(timeout=self.lock_timeout_secs)
+        try:
+            if cache_path.exists():
+                return
+            self._evict_if_needed(additional_size=len(value))
+            _write_atomic(cache_path, value)
+            if self.eviction_enabled:
+                timestamp = time.time_ns().to_bytes(8, "little")
+                atime_path = self.path / f"{key}{atime_suffix}"
+                _write_atomic(atime_path, timestamp)
+        finally:
+            if self.eviction_enabled:
+                self.lock.release()
+
+    cls.put = _atomic_put
+    cls._lorrax_atomic_put_orig = orig_put
+    cls._lorrax_atomic_put_installed = True
 
 
 def _install_observation_patch() -> None:
-    """Count persistent-cache probes/hits and run intra-node writer-first compile dedup.
+    """Count persistent-cache probes/hits and run writer-first compile dedup.
 
     ``get_executable_and_time`` is ``(cache_key, compile_options, backend,
     executable_devices, host_callbacks)`` on the supported 0.12 wheel (``runtime.jax_support``
     asserts the arity at startup). ``*passthrough`` forwards the rest
     untouched; ``wraps`` keeps ``__wrapped__`` for that startup check.
 
-    On a cold miss when ``n_proc > 1`` and the cache directory has a writer on
-    this node (all nodes when ``node_local=True``, rank 0's node on shared FS):
-    - The node's writer acquires an exclusive node-local ``flock(LOCK_EX)`` on
-      ``<key>.lock`` (released in ``_requested``'s ``finally:`` AFTER both
-      ``backend_compile_and_load`` and ``_cache_write`` finish or on any error),
-      cutting cold LLVM CPU/RAM contention by 4x-8x per node.
-    - Peer ranks on the same node publish their compile-agreement record first
-      (preventing any AB-BA deadlock with rank 0's ``_check_compile_record``),
-      wait on ``flock(LOCK_SH)``, and re-probe ``_orig_get`` for a ~2 ms disk hit.
+    On a cold miss when ``n_proc > 1``:
+    - On a shared filesystem (``not node_local``) with compile agreement active,
+      Rank 0 publishes ``writing=1`` in its agreement record, compiles once,
+      persists atomically via patched ``LRUCache.put``, and signals
+      ``lorrax/compile_cache/written/v1/<occurrence>`` in ``_requested``'s
+      ``finally:`` (or ``b"ERR"`` on error).  Peers on BOTH Node 0 and Nodes
+      1..N-1 publish their agreement record first (zero AB-BA deadlock), await
+      Rank 0's ready-bit, and re-probe for a ~2 ms disk hit.
+    - On a node-local filesystem (``node_local=True``) or when compile agreement
+      is off, each node's writer acquires a non-blocking ``flock(LOCK_EX|LOCK_NB)``
+      (avoiding intra-process thread deadlocks across ``_check_compile_record``)
+      and local followers await ``flock(LOCK_SH)`` before re-probing.
     """
     from jax._src import compilation_cache as _cc
 
@@ -496,6 +604,14 @@ def _install_observation_patch() -> None:
                 if is_main:
                     _STATE.fg_read_secs += dt
 
+    def _refresh_dir_dentry(cache_dir: str) -> None:
+        if not cache_dir:
+            return
+        try:
+            os.listdir(cache_dir)
+        except OSError:
+            pass
+
     @functools.wraps(_orig_get)
     def _observed_get(cache_key, *passthrough):
         s = _STATE
@@ -507,65 +623,121 @@ def _install_observation_patch() -> None:
             req.cache_key = cache_key
         executable, compile_time = _probe_once(cache_key, passthrough)
 
-        # Intra-node writer-first compile dedup on miss (0 overhead on warm hit).
-        if (executable is None and s.enabled and s.n_proc > 1
-                and s.node_has_writer and req is not None):
-            lock_path = _compile_lock_path(s.dir, str(cache_key))
-            if lock_path is not None:
-                try:
-                    import fcntl
-                except ImportError:
-                    lock_path = None
-            if lock_path is not None:
+        # Writer-first compile dedup on miss (0 overhead on warm hit).
+        if executable is None and s.enabled and s.n_proc > 1 and req is not None:
+            use_kv_shared_dedup = (
+                not s.node_local
+                and s.compile_agreement_enabled
+                and s._compile_client is not None
+            )
+            if use_kv_shared_dedup:
+                ready_key = f"lorrax/compile_cache/written/v1/{req.occurrence}"
                 if s.is_cache_writer:
-                    fh = None
-                    try:
-                        fh = open(lock_path, "a", encoding="utf-8")
-                        fcntl.flock(fh, fcntl.LOCK_EX)
-                        req.writer_lock_fh = fh
-                        fh = None
-                    except OSError:
-                        if fh is not None:
-                            try:
-                                fh.close()
-                            except OSError:
-                                pass
-                    else:
-                        # Re-probe once under LOCK_EX in case a sibling thread just wrote it.
-                        executable, compile_time = _probe_once(cache_key, passthrough)
-                        if executable is not None:
-                            _release_writer_lock(req)
-                        elif s.compile_agreement_enabled and not req.published:
-                            # Publish WHILE holding LOCK_EX so followers waiting for writer's
-                            # record are guaranteed LOCK_EX is already held before LOCK_SH.
-                            _publish_compile_record(
-                                req.module_name, f"ck:{cache_key}", req.occurrence)
-                            req.published = True
+                    req.kv_ready_key = ready_key
+                    if not req.published:
+                        _publish_compile_record(
+                            req.module_name,
+                            f"ck:{cache_key}",
+                            req.occurrence,
+                            extra={"writing": 1},
+                        )
+                        req.published = True
                 else:
-                    # Publish follower's compile-agreement record BEFORE blocking on LOCK_SH
-                    # so rank 0's _check_compile_record never waits on a locked follower.
-                    if s.compile_agreement_enabled and not req.published:
+                    if not req.published:
                         _publish_compile_record(
                             req.module_name, f"ck:{cache_key}", req.occurrence)
                         req.published = True
-                    if _await_writer_agreement_key(req, str(cache_key)):
+                    matched, writer_rec = _await_writer_agreement_record(
+                        req, str(cache_key), writer_rank=0)
+                    if matched:
+                        if writer_rec is not None and writer_rec.get("writing"):
+                            try:
+                                from ffi.common.broadcast import wait_for_key
+                                ready = wait_for_key(
+                                    s._compile_client,
+                                    ready_key,
+                                    _timeout_ms(s.compile_agreement_timeout_s),
+                                    what=f"rank 0 cache write for {req.module_name}",
+                                )
+                            except Exception:              # noqa: BLE001
+                                ready = b"ERR"
+                            if ready == b"1":
+                                executable, compile_time = _probe_once(cache_key, passthrough)
+                                if executable is None:
+                                    _refresh_dir_dentry(s.dir)
+                                    executable, compile_time = _probe_once(cache_key, passthrough)
+                        else:
+                            _refresh_dir_dentry(s.dir)
+                            executable, compile_time = _probe_once(cache_key, passthrough)
+            elif s.node_has_writer:
+                lock_path = _compile_lock_path(s.dir, str(cache_key))
+                if lock_path is not None:
+                    try:
+                        import fcntl
+                    except ImportError:
+                        lock_path = None
+                if lock_path is not None:
+                    if s.is_cache_writer:
                         fh = None
                         try:
                             fh = open(lock_path, "a", encoding="utf-8")
-                            fcntl.flock(fh, fcntl.LOCK_SH)
-                        except OSError:
-                            pass
-                        finally:
+                            # Non-blocking LOCK_EX avoids intra-process deadlocks if a
+                            # sibling compile_ahead thread holds LOCK_EX on the same key.
+                            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            req.writer_lock_fh = fh
+                            fh = None
+                        except BlockingIOError:
                             if fh is not None:
-                                try:
-                                    fcntl.flock(fh, fcntl.LOCK_UN)
-                                except OSError:
-                                    pass
                                 try:
                                     fh.close()
                                 except OSError:
                                     pass
-                        executable, compile_time = _probe_once(cache_key, passthrough)
+                            if s.compile_agreement_enabled and not req.published:
+                                _publish_compile_record(
+                                    req.module_name, f"ck:{cache_key}", req.occurrence)
+                                req.published = True
+                        except OSError:
+                            if fh is not None:
+                                try:
+                                    fh.close()
+                                except OSError:
+                                    pass
+                        else:
+                            # Re-probe once under LOCK_EX in case a sibling thread just wrote it.
+                            executable, compile_time = _probe_once(cache_key, passthrough)
+                            if executable is not None:
+                                _release_writer_lock(req)
+                            elif s.compile_agreement_enabled and not req.published:
+                                # Publish WHILE holding LOCK_EX so followers waiting for writer's
+                                # record are guaranteed LOCK_EX is already held before LOCK_SH.
+                                _publish_compile_record(
+                                    req.module_name, f"ck:{cache_key}", req.occurrence)
+                                req.published = True
+                    else:
+                        # Publish follower's compile-agreement record BEFORE blocking on LOCK_SH
+                        # so rank 0's _check_compile_record never waits on a locked follower.
+                        if s.compile_agreement_enabled and not req.published:
+                            _publish_compile_record(
+                                req.module_name, f"ck:{cache_key}", req.occurrence)
+                            req.published = True
+                        if _await_writer_agreement_key(req, str(cache_key)):
+                            fh = None
+                            try:
+                                fh = open(lock_path, "a", encoding="utf-8")
+                                fcntl.flock(fh, fcntl.LOCK_SH)
+                            except OSError:
+                                pass
+                            finally:
+                                if fh is not None:
+                                    try:
+                                        fcntl.flock(fh, fcntl.LOCK_UN)
+                                    except OSError:
+                                        pass
+                                    try:
+                                        fh.close()
+                                    except OSError:
+                                        pass
+                            executable, compile_time = _probe_once(cache_key, passthrough)
 
         if executable is not None:
             with s._compile_event_lock:
@@ -733,6 +905,13 @@ def _detect_cache_writer_info(cache_path: Path, proc_idx: int, n_proc: int,
             nonce = nonce_bytes.decode("ascii")
             probe_file = cache_path / f".lorrax_cache_probe_{nonce}"
 
+        if proc_idx != 0:
+            # Invalidate NFS negative dentry cache so rank 0's newly created
+            # probe file is never misclassified as node_local=True.
+            try:
+                os.listdir(cache_path)
+            except OSError:
+                pass
         sees_rank0 = (proc_idx == 0) or probe_file.exists()
         host = socket.gethostname()
         try:
@@ -932,7 +1111,10 @@ def _module_sym_name(module) -> str:
 class _CompileRequest:
     """Per-thread state of one in-flight ``compile_or_get_cached`` call."""
 
-    __slots__ = ("module", "module_name", "occurrence", "cache_key", "published", "writer_lock_fh")
+    __slots__ = (
+        "module", "module_name", "occurrence", "cache_key",
+        "published", "writer_lock_fh", "kv_ready_key",
+    )
 
     def __init__(self, module, module_name: str, occurrence: int) -> None:
         self.module = module
@@ -941,6 +1123,7 @@ class _CompileRequest:
         self.cache_key: str | None = None
         self.published = False
         self.writer_lock_fh = None
+        self.kv_ready_key: str | None = None
 
 
 def _compile_module_identity(module) -> tuple[str, str, float]:
@@ -1037,12 +1220,14 @@ def _format_compile_refusal(module_name, occurrence, reason, records) -> str:
 
 
 def _publish_compile_record(module_name: str, key: str, occurrence: int,
-                            *, state=None) -> None:
+                            *, state=None, extra: dict | None = None) -> None:
     """Publish this rank's compile-agreement fingerprint under ``occurrence``."""
     from ffi.common.broadcast import publish_rank_record
     s = _STATE if state is None else state
     record = {"rank": s.proc_idx, "module": module_name,
               "occurrence": occurrence, "key": key}
+    if extra:
+        record.update(extra)
     publish_rank_record(s._compile_client, _compile_event_prefix(occurrence),
                         s.proc_idx, s.n_proc,
                         json.dumps(record, sort_keys=True).encode("utf-8"))
@@ -1404,7 +1589,7 @@ def _install_compile_counter() -> None:
     def _requested(*args, **kwargs):
         s = _STATE
         if not (s.compile_agreement_enabled or s._pool is not None
-                or (s.enabled and s.n_proc > 1 and s.node_has_writer)):
+                or (s.enabled and s.n_proc > 1)):
             return _orig_request(*args, **kwargs)
         module = args[1] if len(args) > 1 else kwargs.get("computation")
         with s._compile_event_lock:
@@ -1446,14 +1631,17 @@ def _install_compile_counter() -> None:
         req = _CompileRequest(module, module_name, occurrence)
         local = s._compile_local
         local.current = req
+        succeeded = False
         try:
             executable = _orig_request(*args, **kwargs)
+            succeeded = True
         except BaseException as exc:
             if ahead is not None:
                 ahead.executable.set_exception(exc)
             raise
         finally:
             _release_writer_lock(req)
+            _publish_kv_cache_ready(req, succeeded)
             if (s.compile_agreement_enabled and not req.published
                     and req.cache_key is not None):
                 req.published = True
@@ -1541,10 +1729,53 @@ class _Ahead:
         self.module, self.slot, self.claimed, self.executable = module, slot, False, Future()
 
 
-def _compile_in_slot(lowered, entry):
+class _LazyContextCompiledProxy:
+    """Thin proxy around a JAX ``Compiled`` executable that lazily ensures recorded
+    ``distrib_la`` provider contexts ONCE on first ``__call__``.
+
+    Transparently forwards ``.memory_analysis()`` and every other attribute to
+    the underlying ``Compiled`` without instantiating cuSOLVERMp contexts until
+    the executable actually runs.
+    """
+
+    __slots__ = ("_compiled", "_contexts", "_ensured", "_lock")
+
+    def __init__(self, compiled, contexts: tuple) -> None:
+        self._compiled = compiled
+        self._contexts = tuple(contexts)
+        self._ensured = False
+        self._lock = threading.Lock()
+
+    def _ensure_once(self) -> None:
+        if self._ensured:
+            return
+        with self._lock:
+            if self._ensured:
+                return
+            import distrib_la as _dla
+            ensure_fn = getattr(_dla, "ensure_traced_contexts", None)
+            if callable(ensure_fn):
+                ensure_fn(self._contexts)
+            self._ensured = True
+
+    def __call__(self, *args, **kwargs):
+        self._ensure_once()
+        return self._compiled(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._compiled, name)
+
+    def __repr__(self) -> str:
+        return f"_LazyContextCompiledProxy({self._compiled!r}, contexts={len(self._contexts)})"
+
+
+def _compile_in_slot(lowered, entry, recorded_contexts: tuple = ()):
     s = _STATE
     try:
-        return lowered.compile()
+        compiled = lowered.compile()
+        if recorded_contexts:
+            return _LazyContextCompiledProxy(compiled, recorded_contexts)
+        return compiled
     finally:
         # The lowering now holds the executable for every later live call.
         with s._compile_event_lock:
@@ -1590,7 +1821,19 @@ def compile_ahead(program, *args) -> Future:
             "rank0_transaction callbacks pure host/NumPy and call "
             "compile_ahead collectively after it returns."
         )
-    lowered = program.lower(*args)
+    recorded_contexts: tuple = ()
+    try:
+        import distrib_la as _dla
+        rec = getattr(_dla, "record_traced_contexts", None)
+    except Exception:                                      # noqa: BLE001
+        rec = None
+    if callable(rec):
+        with rec() as _recorded:
+            lowered = program.lower(*args)
+        if _recorded:
+            recorded_contexts = tuple(_recorded)
+    else:
+        lowered = program.lower(*args)
     compiler_ir = getattr(lowered, "compiler_ir", None)
     module = None
     if callable(compiler_ir):
@@ -1601,7 +1844,10 @@ def compile_ahead(program, *args) -> Future:
     if module is None:
         fut: Future = Future()
         try:
-            fut.set_result(lowered.compile())
+            compiled = lowered.compile()
+            if recorded_contexts:
+                compiled = _LazyContextCompiledProxy(compiled, recorded_contexts)
+            fut.set_result(compiled)
         except Exception as exc:                           # noqa: BLE001
             fut.set_exception(exc)
         return fut
@@ -1612,7 +1858,7 @@ def compile_ahead(program, *args) -> Future:
         s._compile_sequence += 1
         if s._ahead.get(id(module)) is None:
             s._ahead[id(module)] = entry
-    return _pool().submit(_compile_in_slot, lowered, entry)
+    return _pool().submit(_compile_in_slot, lowered, entry, recorded_contexts)
 
 
 def _ahead_arg_key(arg):
@@ -1764,13 +2010,14 @@ def compile_receipt(label: str, emit=None) -> str:
             + (f", demoted {', '.join(demotions)}" if demotions else ""))
     if s.proc_idx == 0:
         (emit or _say)(line)
-        if delta_hits > 0 and delta_compiles > 0 and miss_mods:
+        if delta_compiles > 0 and miss_mods:
             top5 = sorted(
                 miss_mods.items(),
                 key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]),
             )[:5]
             detail = ", ".join(f"{name}({cnt}, {sec:.2f}s)" for name, (cnt, sec) in top5)
-            (emit or _say)(f"{label} warm-miss top-{len(top5)}: {detail}")
+            kind = "warm-miss" if delta_hits > 0 else "cold-compile"
+            (emit or _say)(f"{label} {kind} top-{len(top5)}: {detail}")
     _check_cross_rank_hit_divergence(label, delta_compiles, delta_hits, emit=emit)
     return line
 
@@ -2256,6 +2503,7 @@ def ensure_jax_compile_cache() -> None:
             _say(f"persistent compile cache OFF ({reason}). JAX's in-process "
                  f"executable cache remains active.")
         return
+    _install_atomic_lru_cache_put_patch()
     _install_observation_patch()
     if n_proc > 1:
         _install_rank_invariant_cpu_key()

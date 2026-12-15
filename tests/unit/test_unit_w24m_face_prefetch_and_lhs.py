@@ -271,7 +271,7 @@ def test_w24m_outer_cuda_lhs_wiring_and_zero_copy_face_raw_b():
 
     # 4. Source contracts: zero-copy face_raw_b in w_isdf, response_bank, and mpa/sigma;
     #    outer cuda_lhs_jit in w_isdf, response_bank, ppm_tau_kernel, cohsex_sigma, isdf/core, contract_bands.
-    assert 'right = green_right_operand(cols_all) if sum_layout == "axis" else None' in inspect.getsource(
+    assert 'green_right_operand(cols_all) if sum_layout == "axis" else None' in inspect.getsource(
         w_isdf._get_chi_fractional_contour_kernel_face
     )
     assert 'right = green_right_operand(cols_all) if sum_layout == "axis" else None' in inspect.getsource(
@@ -286,7 +286,7 @@ def test_w24m_outer_cuda_lhs_wiring_and_zero_copy_face_raw_b():
     assert "cuda_lhs_jit" in inspect.getsource(isdf_core._c_q_parent_program)
     assert "cuda_lhs_jit" in inspect.getsource(contract_bands._face_project_kernel)
     assert "cuda_lhs_jit" not in inspect.getsource(contract_bands._axis_project_kernel)
-    # mpa/sigma row synthesis conjugates per R-row slice rather than full left_all
-    row_synth_src = inspect.getsource(mpa_sigma._build_scalar_row_synthesis_tau)
-    assert "left = jnp.conj(left_all)" not in row_synth_src
-    assert "jnp.conj(window_rows(left_all" in row_synth_src
+    # mpa/sigma tangential slab synthesis slices per outer slab via window_rows rather than conjugating full left_all
+    slab_synth_src = inspect.getsource(mpa_sigma.synthesize_tangential_slab)
+    assert "left = jnp.conj(left_all)" not in slab_synth_src
+    assert "window_rows(b_X" in slab_synth_src

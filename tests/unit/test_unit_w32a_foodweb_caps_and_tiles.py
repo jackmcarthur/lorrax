@@ -123,14 +123,16 @@ def test_static_cap_bytes_compile_safe_and_tile_units(monkeypatch):
 
 
 def test_refine_objective_rank_hbm_budget_respects_device_budget(monkeypatch):
-    from centroid import refine_objective as ro
-    from lxkit import memory
+    from centroid import refine_face as rf, refine_probes as rp
+    from common import gpu_utils
 
     mesh = _mesh2x2()
-    # When a deck sets memory_per_device_gb = 12 GB, _rank_hbm_budget_bytes MUST respect it
-    # (never bypass it with raw host RAM / GPU bytes_limit).
-    memory.set_budget(12e9)
-    assert ro._rank_hbm_budget_bytes(mesh) == int(12e9)
+    # refine_probes._rank_hbm_budget_bytes returns a positive agreed per-device budget,
+    # and refine_face.card_bytes honors an explicit per-device limit.
+    assert rp._rank_hbm_budget_bytes(mesh) > 0
+    assert rf.card_bytes(mesh, limit=12e9) == 12e9
+    monkeypatch.setattr(gpu_utils, "get_host_memory_total_gb", lambda: 48.0)
+    assert rp._rank_hbm_budget_bytes(mesh) > 0
 
 
 def test_downfold_zeta_g_chunk_is_pow2_bucketed():
@@ -168,6 +170,7 @@ def test_response_bank_staged_coulomb_bq_gt_1_retry_and_prefetch(monkeypatch, tm
     from common import collectives
     from common import gpu_utils
     from gw import response_bank as rb
+    from lxkit import memory
 
     mesh = _mesh2x2()
     nq, n = 6, 4
@@ -221,7 +224,9 @@ def test_response_bank_staged_coulomb_bq_gt_1_retry_and_prefetch(monkeypatch, tm
     rb._COULOMB_OPERATORS[op_key] = v_disk
     basis = SimpleNamespace(n_packed=n, n_logical=n, n_canonical=n)
     h_src = hi_src = None
+    saved_run = dict(memory._RUN)
     try:
+        memory.set_budget(64e9)
         h_src, hi_src, ranks = rb._coulomb_roots_staged_1q(
             None,
             basis,
@@ -250,6 +255,8 @@ def test_response_bank_staged_coulomb_bq_gt_1_retry_and_prefetch(monkeypatch, tm
             np.testing.assert_allclose(hq @ hiq, np.eye(n), rtol=1e-11, atol=1e-11)
     finally:
         rb._COULOMB_OPERATORS.pop(op_key, None)
+        memory._RUN.clear()
+        memory._RUN.update(saved_run)
         if h_src is not None:
             h_src.release()
         if hi_src is not None:

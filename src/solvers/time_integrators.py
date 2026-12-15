@@ -51,7 +51,7 @@ __all__ = [
     "Dp54State", "dp54_initial_state", "dp54_step", "dp54_error_norm", "dp54_dense", "dp54_advance",
     "rk4_step", "phi_functions", "EtdCoefficients", "etdrk4_coefficients", "etdrk4_step",
     "hermite_dense",
-    "extrapolation_weights", "lagrange_weights",
+    "extrapolation_weights",
     "CFM4_NODES", "CFM4_WEIGHTS", "CFM4_HISTORY", "MIDPOINT_NODES", "MIDPOINT_HISTORY",
     "CF4_QUADRATURE", "TRIPLE_JUMP",
     "ip_cf4_flow", "ip_midpoint_flow", "ip_magnus_step", "frozen_generator",

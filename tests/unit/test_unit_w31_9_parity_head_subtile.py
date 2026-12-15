@@ -679,7 +679,6 @@ def test_w31_9_cross_p_padded_tail_band_parity():
 def test_w31_9_artifact_identity_logical_edges_and_centroid_window_check(tmp_path, monkeypatch):
     from file_io.tagged_arrays import build_artifact_identity, verify_artifact_identity
     from gw import gw_init
-    from gw.mpa.model import _mpa_expected_artifact_identity
     from gw.wavefunction_bundle import BandSlices
 
     def _meta_for_p(b4_padded: int, b4_user: int = 20032):
@@ -743,11 +742,6 @@ def test_w31_9_artifact_identity_logical_edges_and_centroid_window_check(tmp_pat
     id_leg = build_artifact_identity(meta=m_legacy, sections=("window",))
     assert id_leg["sections"]["window"]["b4_chi"] == 100
     assert id_leg["sections"]["window"]["b4_sigma"] == 100
-
-    # MPA expected artifact identity matches across 2x2 and 6x6!
-    mpa_2 = _mpa_expected_artifact_identity(wfn=wfn, config=cfg, meta=m_2x2, material_class="insulator")
-    mpa_6 = _mpa_expected_artifact_identity(wfn=wfn, config=cfg, meta=m_6x6, material_class="insulator")
-    assert mpa_2 == mpa_6
 
     # Centroid selection window check receives logical stop (20032), NOT padded 20034!
     seen_ranges = []
@@ -846,45 +840,7 @@ def test_w31_9_memory_plan_peer_outside_dyson_sync_and_disk_estimates():
 
 
 def test_w31_9_mpa_padding_hoist_timing_and_w_isdf_cache():
-    from gw.mpa import model as mpa_model
     from gw import w_isdf
-
-    # 6b: power-of-2 node buckets
-    assert mpa_model._pad_node_bucket(1) == 16
-    assert mpa_model._pad_node_bucket(16) == 16
-    assert mpa_model._pad_node_bucket(17) == 32
-    assert mpa_model._pad_node_bucket(32) == 32
-    assert mpa_model._pad_node_bucket(33) == 64
-    assert mpa_model._pad_node_bucket(65) == 128
-
-    t = np.array([0.05, 0.2, 1.0, 4.0, 12.0], dtype=np.float64)
-    h = np.array([0.1, 0.3, 0.5, 0.2, 0.05], dtype=np.float64)
-    tp, hp = mpa_model._pad_rule_t_h(t, h)
-    assert tp.shape == (16,) and hp.shape == (16,)
-    assert np.all(tp > 0.0) and np.all(np.isfinite(tp))
-    assert np.all(hp[5:] == 0.0)
-    # Exact numerical invariance of integral sum_l h_l * exp(-t_l * x)
-    x = np.linspace(0.1, 5.0, 20)[:, None]
-    np.testing.assert_allclose(np.sum(hp[None, :] * np.exp(-x * tp[None, :]), axis=1),
-                               np.sum(h[None, :] * np.exp(-x * t[None, :]), axis=1), rtol=1e-15, atol=1e-15)
-
-    q_stub = SimpleNamespace(tau=t, alpha=h, alpha_odd=0.5 * h, x_max=10.0)
-    qp = mpa_model._pad_quad_for_compile(q_stub)
-    assert qp.tau.shape == (16,) and qp.alpha.shape == (16,) and qp.alpha_odd.shape == (16,)
-    assert np.all(qp.tau > 0.0) and np.all(qp.alpha[5:] == 0.0) and np.all(qp.alpha_odd[5:] == 0.0)
-
-    # Hoisted _fitted_gamma_body_program returns exact same cached JIT object!
-    p1 = mpa_model._fitted_gamma_body_program(False)
-    p2 = mpa_model._fitted_gamma_body_program(False)
-    assert p1 is p2
-    assert mpa_model._fitted_gamma_body_program(True) is not p1
-
-    # timing.section("mpa.chi0" / "mpa.dyson" / "mpa.fit") and LoopProgress present
-    src_build = inspect.getsource(mpa_model.build_mpa_fit)
-    for sec in ('timing.section("mpa.chi0")', 'timing.section("mpa.dyson")', 'timing.section("mpa.fit")'):
-        assert sec in src_build
-    assert "LoopProgress(" in inspect.getsource(mpa_model._evaluate_samples)
-    assert "LoopProgress(" in inspect.getsource(mpa_model._solve_wc)
 
     # 6a: _MINIMAX_CHI_EXEC_CACHE present and cleared by clear_chi_precompile_cache
     src_run = inspect.getsource(w_isdf._run_minimax_chi)

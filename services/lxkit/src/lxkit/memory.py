@@ -728,6 +728,16 @@ def note_distributed_context_open(nbytes: Optional[float] = None) -> float:
     else:
         size = max(0.0, float(nbytes))
     _RUN["distributed_context_bytes"] = size
+    budget_val = float(_RUN.get("budget", 0.0) or 0.0)
+    if budget_val > 0.0 and size >= 0.75 * budget_val:
+        warn_msg = (
+            f"  WARNING: distributed LA provider context opened ({size / 1e9:.2f} GB) "
+            f"consuming {100.0 * size / budget_val:.0f}% of device budget "
+            f"({budget_val / 1e9:.2f} GB); remaining room may collapse to 0"
+        )
+        _say(warn_msg)
+        if _rank0():
+            _LOG.warning("%s", warn_msg.strip())
     return size
 
 
@@ -939,6 +949,9 @@ def room_or_none(room_bytes: Optional[float | int] = None, *, bucketed: bool = F
     return 0 if type(val).__name__ == "RoomExhausted" else max(0, int(val))
 
 
+_ROOM_CAP_ZERO_WARNED: set = set()
+
+
 def room_cap_bytes(fraction: float = 0.10, *, floor: int = 64 << 20, ceil: int = 2 << 30,
                    room_bytes: Optional[float | int] = None, snap: bool = True,
                    sub_octave: int = 1, default: Optional[int] = None) -> int:
@@ -958,6 +971,23 @@ def room_cap_bytes(fraction: float = 0.10, *, floor: int = 64 << 20, ceil: int =
     if r_val is None or math.isnan(r_val):
         return lo if default is None else int(default)
     if r_val <= 0.0:
+        if lo == 1:
+            import sys
+            try:
+                frame = sys._getframe(1)
+                site = (frame.f_code.co_filename, frame.f_lineno)
+            except (AttributeError, ValueError):
+                site = (lo, float(fraction))
+            if site not in _ROOM_CAP_ZERO_WARNED:
+                _ROOM_CAP_ZERO_WARNED.add(site)
+                msg = (
+                    f"  WARNING: memory.room_cap_bytes(fraction={float(fraction):g}, floor=1) "
+                    f"saw room=0 (distributed_context_open={bool(_RUN.get('distributed_context_open', False))}); "
+                    f"returning floor=1 B"
+                )
+                _say(msg)
+                if _rank0():
+                    _LOG.warning("%s", msg.strip())
         return lo
     if math.isinf(r_val):
         return hi
@@ -1162,7 +1192,7 @@ def sizing(stages: Optional[dict] = None, *, limit_bytes: Optional[float] = None
 
 def reset(*, run: bool = False) -> None:
     """Forget the run's records (a new run in this process); ``run``: its figures too."""
-    for table in (_RECEIPTS, _PENDING, _ROUTES, _PLANNED, _DOOMED, _WARNED, _FINDINGS) + ((_RUN,) if run else ()):
+    for table in (_RECEIPTS, _PENDING, _ROUTES, _PLANNED, _DOOMED, _WARNED, _FINDINGS, _ROOM_CAP_ZERO_WARNED) + ((_RUN,) if run else ()):
         table.clear()
     if run:
         _HOOK["available"] = None

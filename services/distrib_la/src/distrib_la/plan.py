@@ -1066,33 +1066,14 @@ def _program_bytes(fn, abstract) -> int | None:
 def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False) -> int:
     """Dense-plan scratch allocated outside compiled buffers.
 
-    Delegates to :func:`distrib_la.workspace.workspace_bytes_per_rank`, except that
-    on CUDA when no cuSOLVERMp context is open yet, a pricing query for a
-    ``cusolvermp`` eigh plan uses the sound distributed upper bound rather than
-    bootstrapping a live cuSOLVERMp NCCL context that may never execute.
+    Delegates to :func:`distrib_la.workspace.workspace_bytes_per_rank` (which
+    guards unopened CUDA cuSOLVERMp contexts with the sound distributed upper
+    bound so workspace pricing never bootstraps a live cuSOLVERMp NCCL context).
     """
-    from distrib_la import _cusolvermp, workspace as _ws
-    if (op == "eigh" and isinstance(plan, Plan) and plan.backend == "cusolvermp"
-            and mesh_platform(plan.mesh) == "CUDA"
-            and not _cusolvermp.has_context(plan.mesh)):
-        norm_shapes = _ws._shapes(shapes)
-        dt = np.dtype(dtype)
-        if dt not in (np.dtype("float64"), np.dtype("complex128")):
-            raise TypeError("workspace query supports float64 and complex128")
-        if (len(norm_shapes) != 1 or len(norm_shapes[0]) not in (2, 3)
-                or norm_shapes[0][-2] != norm_shapes[0][-1]):
-            raise ValueError("eigh shapes must be ((n,n),) or ((batch,n,n),)")
-        n = int(norm_shapes[0][-1])
-        if plan.n is not None and plan.n != n:
-            raise ValueError("eigh shape differs from the planned n")
-        px, py = int(plan.mesh.shape["x"]), int(plan.mesh.shape["y"])
-        if len(norm_shapes[0]) == 3 and plan.known_route(norm_shapes[0], dt) == ROUTE_BATCH_RESHARD:
-            return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
-        if n % px or n % py:
-            raise ValueError("eigh shape must tile the plan mesh")
-        side, _ = _cusolvermp.solve_layout(n, px) if px == py else (n, max(1, n // px))
-        return int(3.5 * (side // px) * (side // py) * dt.itemsize + (64 << 20))
-    return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
+    from distrib_la import workspace as _ws
+    return _ws.workspace_bytes_per_rank(
+        plan, op, shapes, dtype, checked=checked, _platform=mesh_platform(plan.mesh),
+    )
 
 
 def _analysis_bytes(executable) -> int | None:
@@ -2540,15 +2521,15 @@ class Plan:
         with_reporter: bool = False,
     ):
         """Build a donating first-phase checked JIT for callers that can supply a fresh retry input."""
-        from distrib_la._result_check import _in_phase, _notices, _signature
+        from distrib_la._result_check import _DeferredContextJit, _in_phase, _notices, _signature
         rep = NamedSharding(self.mesh, P())
         phased = _in_phase(fn, "first")
-        jitted = jax.jit(
+        jitted = _DeferredContextJit(jax.jit(
             phased,
             in_shardings=in_shardings,
             out_shardings=(out_shardings, rep),
             donate_argnums=tuple(donate_argnums),
-        )
+        ))
         if not with_reporter:
             return jitted
 

@@ -657,10 +657,13 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 * 16.0 * float(n_par) * float(nb_full) * float(ns_g) * float(n_mu_g)
                 / float(px * py)
             )
+            from lxkit import memory as _lx_mem_coh
+            live_room = (
+                float(_lx_mem_coh.bucket(_lx_mem_coh.room(bucketed=True)))
+                if _lx_mem_coh.run() else None
+            )
             if resident:
-                from lxkit import memory as _lx_mem_coh
                 q_face_b = 16.0 * float(interaction.n_wedge) * float(n_mu_g) * float(n_mu_g) / float(px * py)
-                live_room = float(_lx_mem_coh.room(bucketed=False)) if _lx_mem_coh.run() else None
                 return choose_sigma_subtile_plan(
                     mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
                     q_wedge=interaction, face_shape=eff_fshape, face_band_extent=eff_band_ext,
@@ -672,7 +675,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
                 q_wedge=interaction, face_shape=eff_fshape, face_band_extent=eff_band_ext,
                 n_q_pole=int(interaction.n_wedge), F_bytes=f_bytes,
-                poles_on_host=True, static=True, _force_subtile_2d=_force_subtile_2d,
+                live_room_bytes=live_room, poles_on_host=True, static=True,
+                _force_subtile_2d=_force_subtile_2d,
             )
 
         @lru_cache(maxsize=16)

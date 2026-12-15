@@ -863,7 +863,7 @@ def _build_tangential_lg_realizer(
         _lg_ffi.is_lg_project_available(mesh_xy)
         and wraps_fit_i32
         and m % px == 0 and m % py == 0
-        and b_eff <= 65535 and ((R_i + 31) // 32) <= 65535
+        and b_eff <= 65535 and ((R_i + 15) // 16) <= 65535
         and (not partner_is_untransposed or px == py)
     )
     if can_ffi and (not all_id or partner_is_untransposed or force_csr):
@@ -896,7 +896,7 @@ def _build_tangential_lg_realizer(
     # Guard: on GPU outside explicit ffi.lg_project.xla_reference(), never silently fall back to XLA.
     if (not _lg_ffi._XLA_REFERENCE
             and _lg_ffi._mesh_platform(mesh_xy) in ("CUDA", "ROCM")
-            and wraps_fit_i32 and b_eff <= 65535 and ((R_i + 31) // 32) <= 65535):
+            and wraps_fit_i32 and b_eff <= 65535 and ((R_i + 15) // 16) <= 65535):
         raise RuntimeError(
             "lorrax_lg_project FFI is unavailable on GPU; production never falls back "
             "to _xla_local (use ffi.lg_project.xla_reference() for test reference only)."
@@ -1637,6 +1637,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 header=header, layout=layout, width=int(width), n_chunks=int(n_chunks),
                 chunked=bool(chunked), panels=tuple(panels), weights_fn=weights_fn,
                 nq=int(nq), m=int(m), factor_specs=factor_specs,
+                local_slab_extents=schedule.get("local_slab_extents"),
             )
             if (weights_fn is _tangential_weights and kmax > 0)
             else None
@@ -1717,7 +1718,7 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 lo, hi = panel["span"]
                 x_raw, _, p_raw, _ = read_tangential_faces(
                     io, (lo, hi), meta=meta, header=header,
-                    column_span=(0, kmax) if chunked else None,
+                    column_span=None,
                     orientations=("x",))
                 x_sq = _squeeze_component_zero(mesh_xy)(x_raw)
                 if x_sq is not x_raw:
@@ -1727,9 +1728,6 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                 del x_sq
                 pp = _swap_rel(batch_layout(p_raw, mesh_xy), p_raw)
                 del p_raw
-                if chunked:
-                    x_p = _swap_rel(_chunk_major(mesh_xy, factor_specs[0], n_chunks, width)(x_p), x_p)
-                    pp = _swap_rel(_chunk_major(mesh_xy, P(), n_chunks, width)(pp), pp)
                 panel_factors.append((x_p, None))
                 panel_poles.append(pp)
         else:
@@ -1995,7 +1993,7 @@ def choose_tangential_w_layout(
 
     q_rows = -(-nq_i // ranks)
     res_local = int(16 * q_rows * (rows_w if factors == 1 else rows_w + cols_w) * k + 8 * q_rows * k)
-    if (prefer_axis and linalg != "distributed" and nq_i >= ranks // 2
+    if (prefer_axis and linalg != "distributed" and nq_i >= ranks
             and int(factor_components) == 1 and res_local <= 0.40 * budget):
         return "local", res_local
 
@@ -2186,7 +2184,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
         else linalg
     )
 
-    def _schedule_reply(receipt, layout_val, b_val, c_val, res_val, proj_bytes):
+    def _schedule_reply(receipt, layout_val, b_val, c_val, res_val, proj_bytes, slab_extents=None):
         out = dict(
             status=receipt["device_budget_status"], unit_bytes=U, factor_layout=layout_val,
             peak_live_bytes_per_rank=receipt["aggregate_bytes_per_rank"],
@@ -2199,6 +2197,8 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
         )
         if layout_val != "local":
             out["row_window"] = None
+        elif slab_extents is not None:
+            out["local_slab_extents"] = tuple(int(v) for v in slab_extents)
         return out
 
     if not sector:
@@ -2211,19 +2211,17 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                 meta, header, mesh_xy=mesh_xy, layout="axis",
                 budget=budget, unit=U, extents=None, prefer_axis=False)
             if best is None:
-                # Axis panels did not fit; re-evaluate local vs face.
-                axis1_layout, _ = choose_tangential_w_layout(
-                    nq, rows_w, kmax, mesh_xy=mesh_xy, budget_bytes=budget,
-                    linalg=linalg_eff, factor_components=int(header.get("factor_components", 1)),
-                    prefer_axis=False if linalg_eff == "distributed" else True,
-                    factors=factors)
-                if axis1_layout == "axis":
-                    axis1_layout = ("local" if (prefer_axis and linalg_eff != "distributed"
-                                                and nq >= (px * py) // 2
-                                                and int(header.get("factor_components", 1)) == 1
-                                                and _tangential_resident_bytes(
-                                                    meta, header, mesh_xy=mesh_xy, layout="local") <= 0.40 * budget)
-                                    else "face")
+                # Axis panels did not fit; fall back cleanly to local (when all ranks
+                # stay busy, nq >= P) or face without re-requesting axis.
+                can_local = (
+                    prefer_axis
+                    and linalg_eff != "distributed"
+                    and nq >= (px * py)
+                    and int(header.get("factor_components", 1)) == 1
+                    and _tangential_resident_bytes(
+                        meta, header, mesh_xy=mesh_xy, layout="local") <= 0.40 * budget
+                )
+                axis1_layout = "local" if can_local else "face"
         if axis1_layout == "local":
             # Price slab-sliced local workspace cleanly (starts at 1x1; shrinks by 2x
             # per axis for sigma if full-face W_slab exceeds remaining room).
@@ -2255,7 +2253,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
                     workspace_bytes_per_rank=whole_workspace, concurrent_with=concurrent)
                 return _schedule_reply(
                     receipt, "local", nq, kmax, whole_resident,
-                    16 * nq * rows_w * cols_w / (px * py))
+                    16 * nq * rows_w * cols_w / (px * py), slab_extents=slab_est)
             axis1_layout = "face"
         if axis1_layout == "face":
             layout, best = tangential_panel_route(
@@ -2265,7 +2263,7 @@ def _tangential_memory_schedule(meta, header, *, mesh_xy, layout="face", stage="
         layout, best = tangential_panel_route(
             meta, header, mesh_xy=mesh_xy, layout=layout,
             budget=budget, unit=U, extents=extents, prefer_axis=prefer_axis)
-        if (prefer_axis and layout != "axis" and linalg_eff != "distributed" and nq >= (px * py) // 2):
+        if (prefer_axis and layout != "axis" and linalg_eff != "distributed" and nq >= (px * py)):
             from gw.tangential_execution import whole_parent_execution
             execution, whole_resident, whole_workspace = whole_parent_execution(
                 lambda e: (_tangential_local_price(meta, header, mesh_xy=mesh_xy, extents=extents,

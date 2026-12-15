@@ -353,31 +353,51 @@ def _concat_ordered_states(states, matrix_sharding):
     return z, q, output, derivative
 
 
-def _ordered_finite_half_blocks(z, q, output, derivative, *, matmul, matrix_sharding):
-    """Compute symmetrized (half x half) finite blocks of G and H via 4 half-size GEMMs.
+def _ordered_finite_half_blocks(
+    z, q, output, derivative, *, matmul, matrix_sharding, paired_q: bool = True,
+):
+    """Compute symmetrized (half x half) finite blocks of G and H.
 
-    Exploits paired direction equality ``Q_mirror == Q_orig`` in ``select_round_states(ordered=True)``
-    to cut Stage-1 finite GEMMs in half (4 ``half x half`` products instead of 2 ``(2*half)^2``)
-    and avoid materializing ``(2*half)^2`` intermediates.
+    When ``paired_q=True``, exploits paired direction equality ``Q_mirror == Q_orig``
+    (verified into the returned ``q_paired`` boolean) to cut Stage-1 finite GEMMs in
+    half (4 ``half x half`` products instead of 2 ``(2*half)^2``) and avoid
+    materializing ``(2*half)^2`` intermediates.
     """
     ms = matrix_sharding
     p = tile_count(ms)
     half = int(q.shape[-1]) // 2
-    q_p, _ = tile_split(q, (half, half), -1, ms)
+    q_p, q_m = tile_split(q, (half, half), -1, ms)
+    q_paired = jnp.all(q_m == q_p)
     o_p, o_m = tile_split(output, (half, half), -1, ms)
     d_p, d_m = tile_split(derivative, (half, half), -1, ms)
     z_p, z_m = split_vectors(z, (half, half), p)
-    a_p = matmul(o_p, q_p, transa="C")
-    a_m = matmul(o_m, q_p, transa="C")
-    ah_p = tile_adjoint(a_p, ms)
-    ah_m = tile_adjoint(a_m, ms)
-    b_p = matmul(q_p, d_p, transa="C")
-    b_m = matmul(q_p, d_m, transa="C")
-    g_pp, h_pp = _eval_finite_block_gh(a_p, ah_p, b_p, z_p, z_p, ms)
-    g_pm, h_pm = _eval_finite_block_gh(a_p, ah_m, b_m, z_p, z_m, ms)
-    g_mp, h_mp = _eval_finite_block_gh(a_m, ah_p, b_p, z_m, z_p, ms)
-    g_mm, h_mm = _eval_finite_block_gh(a_m, ah_m, b_m, z_m, z_m, ms)
-    del a_p, a_m, ah_p, ah_m, b_p, b_m
+    if paired_q:
+        a_p = matmul(o_p, q_p, transa="C")
+        a_m = matmul(o_m, q_p, transa="C")
+        ah_p = tile_adjoint(a_p, ms)
+        ah_m = tile_adjoint(a_m, ms)
+        b_p = matmul(q_p, d_p, transa="C")
+        b_m = matmul(q_p, d_m, transa="C")
+        g_pp, h_pp = _eval_finite_block_gh(a_p, ah_p, b_p, z_p, z_p, ms)
+        g_pm, h_pm = _eval_finite_block_gh(a_p, ah_m, b_m, z_p, z_m, ms)
+        g_mp, h_mp = _eval_finite_block_gh(a_m, ah_p, b_p, z_m, z_p, ms)
+        g_mm, h_mm = _eval_finite_block_gh(a_m, ah_m, b_m, z_m, z_m, ms)
+        del a_p, a_m, ah_p, ah_m, b_p, b_m
+    else:
+        a_pp = matmul(o_p, q_p, transa="C")
+        a_pm = matmul(o_p, q_m, transa="C")
+        a_mp = matmul(o_m, q_p, transa="C")
+        a_mm = matmul(o_m, q_m, transa="C")
+        b_pp = matmul(q_p, d_p, transa="C")
+        b_pm = matmul(q_p, d_m, transa="C")
+        b_mp = matmul(q_m, d_p, transa="C")
+        b_mm = matmul(q_m, d_m, transa="C")
+        g_pp, h_pp = _eval_finite_block_gh(a_pp, tile_adjoint(a_pp, ms), b_pp, z_p, z_p, ms)
+        g_pm, h_pm = _eval_finite_block_gh(a_pm, tile_adjoint(a_mp, ms), b_pm, z_p, z_m, ms)
+        g_mp, h_mp = _eval_finite_block_gh(a_mp, tile_adjoint(a_pm, ms), b_mp, z_m, z_p, ms)
+        g_mm, h_mm = _eval_finite_block_gh(a_mm, tile_adjoint(a_mm, ms), b_mm, z_m, z_m, ms)
+        del a_pp, a_pm, a_mp, a_mm, b_pp, b_pm, b_mp, b_mm
+    del q_m
     g_pp = tile_hermitian(g_pp, ms)
     g_mm = tile_hermitian(g_mm, ms)
     g_pm = 0.5 * (g_pm + tile_adjoint(g_mp, ms))
@@ -386,10 +406,12 @@ def _ordered_finite_half_blocks(z, q, output, derivative, *, matmul, matrix_shar
     h_mm = tile_hermitian(h_mm, ms)
     h_pm = 0.5 * (h_pm + tile_adjoint(h_mp, ms))
     h_mp = tile_adjoint(h_pm, ms)
-    return (g_pp, g_pm, g_mp, g_mm), (h_pp, h_pm, h_mp, h_mm), (q_p, o_p, o_m, z_p, z_m)
+    return (g_pp, g_pm, g_mp, g_mm), (h_pp, h_pm, h_mp, h_mm), (q_p, o_p, o_m, z_p, z_m, q_paired)
 
 
-def assemble_ordered_paired_pencil(states, infinity, active_columns, *, matmul, matrix_sharding=None):
+def assemble_ordered_paired_pencil(
+    states, infinity, active_columns, *, matmul, matrix_sharding=None, paired_q: bool = True,
+):
     """Assemble the ordered pencil directly into ``(hvv x hvv)`` paired blocks ``(ww, wv, vv)``.
 
     Avoids materializing the full ``(2*hvv)^2`` ``(G, H)`` matrices (2x fewer Stage-1 GEMMs
@@ -413,8 +435,9 @@ def assemble_ordered_paired_pencil(states, infinity, active_columns, *, matmul, 
     paired = jnp.all(mirror == -nodes) & jnp.all(live_mirror == live_f) & jnp.all(live_inf1 == live_inf)
     inverse = jnp.where(live_f, 1 / jnp.where(live_f, 2 * nodes, 1), 0)
 
-    g_halves, h_halves, (q_p, o_p, o_m, z_p, z_m) = _ordered_finite_half_blocks(
-        z, q, output, derivative, matmul=matmul, matrix_sharding=ms)
+    g_halves, h_halves, (q_p, o_p, o_m, z_p, z_m, q_paired) = _ordered_finite_half_blocks(
+        z, q, output, derivative, matmul=matmul, matrix_sharding=ms, paired_q=bool(paired_q))
+    paired = paired & q_paired
     del q, output, derivative
 
     def _pair_fin(halves):
@@ -487,7 +510,9 @@ def assemble_ordered_paired_pencil(states, infinity, active_columns, *, matmul, 
     )
 
 
-def assemble_ordered_tangential_pencil(states, infinity, *, matmul, matrix_sharding=None):
+def assemble_ordered_tangential_pencil(
+    states, infinity, *, matmul, matrix_sharding=None, paired_q: bool = False,
+):
     """Assemble G=X^H s3 X, H=X^H M X and O=C X for time-reversal-broken data.
 
     ``states`` holds ``(z,Q,WQ,dW/dz Q)`` with complex z in Ry, not s=z**2,
@@ -499,13 +524,14 @@ def assemble_ordered_tangential_pencil(states, infinity, *, matmul, matrix_shard
     ``ordered_infinity_pencil_column``. Returns Hermitian G, H, O and the
     finite nodes z [b,R_finite] that the paired reduction needs, in the
     tile-interleaved order of ``matrix_sharding`` (whole matrices: finite columns,
-    then k0, then k1).
+    then k0, then k1). Pass ``paired_q=True`` only when mirror halves are
+    guaranteed to share identical directions ``Q_mirror == Q_orig``.
     """
     ms = matrix_sharding
     z, q, output, derivative = _concat_ordered_states(states, ms)
-    if int(q.shape[-1]) % 2 == 0:
+    if paired_q and int(q.shape[-1]) % 2 == 0:
         (g_pp, g_pm, g_mp, g_mm), (h_pp, h_pm, h_mp, h_mm), _ = _ordered_finite_half_blocks(
-            z, q, output, derivative, matmul=matmul, matrix_sharding=ms)
+            z, q, output, derivative, matmul=matmul, matrix_sharding=ms, paired_q=True)
         del derivative
         g = tile_block(((g_pp, g_pm), (g_mp, g_mm)), ms)
         h = tile_block(((h_pp, h_pm), (h_mp, h_mm)), ms)

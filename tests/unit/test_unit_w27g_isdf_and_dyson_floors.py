@@ -677,6 +677,7 @@ def test_cusolvermp_distributed_eigh_workspace_includes_d_a_col_tile(monkeypatch
 
     mesh4 = SimpleNamespace(shape={"x": 4, "y": 4}, size=16)
     monkeypatch.setattr(workspace, "mesh_platform", lambda _mesh: "CUDA")
+    monkeypatch.setattr(_cusolvermp, "has_context", lambda _mesh: True)
     monkeypatch.setattr(_cusolvermp, "get_or_init_context", lambda _mesh: 42)
     vendor_ws = 123_456_789
     monkeypatch.setattr(

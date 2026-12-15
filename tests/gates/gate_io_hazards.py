@@ -1,4 +1,4 @@
-"""The epsmat export opens its bundle, and bse_w_exact writes its output once.
+"""The epsmat export opens its bundle, writes its output once, and propagates rank-0 failures.
 
 Compute-node script for P4 on one node (``srun -n 4``; ``SCRATCH`` set, as for
 ``tests/hsuite``; files go to the node's ``$TMPDIR``); the pytest entry skips
@@ -17,8 +17,8 @@ dipole, gnppm: a bundle with a ready ``W0_qmunu``) is built once, then:
     and the stored q set; before, ``q_stored`` was unbound.
 (c) ``mode = project`` on the files of (a) gives back LORRAX's own W(0) at a
     stored q reached without a symmetry image (``rel_Wc_bgw_vs_lorrax`` ≤ 1e-10).
-(d) ``bse.bse_w_exact`` (column mode) opens its output for writing on one
-    rank only; before, every rank truncated and wrote the same path.
+(d) ``gw.epsmat_cli mode = export`` (``eps0mat``) opens its HDF5 output for
+    writing on one rank only (rank 0 via ``rank0_transaction``).
 (e) the same with the output in an unwritable directory: rank 0's failure
     reaches every rank (``rank0_transaction``), and all raise within 2 min.
 """
@@ -101,29 +101,29 @@ def main():
               if r["file"] == "epsmat" and r["sym_row"] == 0]
     assert direct and max(direct) <= 1e-10, direct
 
-    # (d) bse_w_exact writes its output on one rank
-    out = root / "w_exact.h5"
+    # (d) epsmat export writes its HDF5 output on one rank only (rank 0 via rank0_transaction)
+    eps_once = root / "eps_once"
+    if rank == 0:
+        eps_once.mkdir(parents=True, exist_ok=True)
+    d_once = deck("export_once", mode="export", source_restart=run, parent_input_file=run / "gnppm.in",
+                  output_dir=eps_once, files="eps0mat")
     opens, orig = [], h5py.File
+    eps_once_prefix = str(eps_once.resolve()) + os.sep
 
     class Counted(orig):
         def __init__(self, name, mode="r", *a, **kw):
-            if str(name) == str(out) and mode != "r":
+            if str(Path(str(name)).resolve()).startswith(eps_once_prefix) and mode != "r":
                 opens.append(mode)
             super().__init__(name, mode, *a, **kw)
     h5py.File = Counted
-    cwd = os.getcwd()
     try:
-        os.chdir(run)
-        from bse import bse_w_exact
-        bse_w_exact.main(["-i", "gnppm.in", "--n-val", "3", "--n-cond", "2",
-                          "--n-cols", "2", "--out", str(out)])
+        assert epsmat_cli.main(["-i", str(d_once)]) == 0
     finally:
-        os.chdir(cwd)
         h5py.File = orig
     writers = rank_session.exchange(opens)
-    assert sum(len(w) for w in writers) == 1, f"w_exact output opened for writing per rank: {writers}"
-    with h5py.File(out, "r") as f:
-        assert f["Wc"].shape[0] == 2
+    assert sum(len(w) for w in writers) == 1, f"eps0mat output opened for writing per rank: {writers}"
+    with h5py.File(eps_once / "eps0mat.h5", "r") as f:
+        assert int(f["eps_header/qpoints/qpt_done"][()].min()) == 1
 
     # (e) rank 0's write fails (an unwritable directory): every rank raises
     # promptly instead of waiting at a barrier (BARRIER_TIMEOUT_S = 1800 s).
@@ -133,15 +133,13 @@ def main():
         ro.mkdir(exist_ok=True)
         os.chmod(ro, 0o555)
     barrier("io_hazards.ro")
+    d_ro = deck("export_ro", mode="export", source_restart=run, parent_input_file=run / "gnppm.in",
+                output_dir=ro, files="eps0mat")
     t0, failed = time.monotonic(), None
     try:
-        os.chdir(run)
-        bse_w_exact.main(["-i", "gnppm.in", "--n-val", "3", "--n-cond", "2",
-                          "--n-cols", "2", "--out", str(ro / "w_exact.h5")])
+        epsmat_cli.main(["-i", str(d_ro)])
     except Exception as exc:                                     # noqa: BLE001
         failed = f"{type(exc).__name__}: {str(exc)[:120]}"
-    finally:
-        os.chdir(cwd)
     wall = time.monotonic() - t0
     outcomes = rank_session.exchange([failed, wall])
     assert all(o[0] is not None for o in outcomes), outcomes
@@ -150,7 +148,7 @@ def main():
         os.chmod(ro, 0o755)
     print(f"IO_HAZARDS PASS rank={rank} export worst identity "
           f"{max(q['projection_err'] for n in rx for q in rx[n]['q']):.1e}; "
-          f"projection direct rows {max(direct):.1e}; w_exact writers {writers}; "
+          f"projection direct rows {max(direct):.1e}; eps0mat writers {writers}; "
           f"unwritable output: every rank raised within {max(o[1] for o in outcomes):.1f} s "
           f"({outcomes[0][0]})", flush=True)
     barrier("io_hazards.done")

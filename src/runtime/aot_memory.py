@@ -63,6 +63,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import ctypes
+import logging
 import threading
 import weakref
 import functools
@@ -91,6 +92,38 @@ def announce_once(key: str, message: str) -> None:
     _announced.add(key)
     print(f"*** [memory-model][proc {_resolve_proc_id()}] {message} ***",
           file=sys.stderr, flush=True)
+
+
+def _warn_zero_room_once(key: str, message: str) -> None:
+    """Emit a loud rank-0 warning once per ``key`` when ``room <= 0``."""
+    if _resolve_proc_id() != 0:
+        return
+    if key in _announced:
+        return
+    announce_once(key, message)
+    logging.getLogger("lorrax.runtime.aot_memory").warning("%s", message)
+
+
+class _LazyTracedContextExecutable:
+    """Thin proxy ensuring traced distributed contexts open only on actual execution."""
+
+    __slots__ = ("_compiled", "_contexts", "__weakref__")
+
+    def __init__(self, compiled, contexts: tuple):
+        self._compiled = compiled
+        self._contexts = tuple(contexts)
+
+    def __call__(self, *args, **kwargs):
+        if self._contexts:
+            import distrib_la
+            distrib_la.ensure_traced_contexts(self._contexts)
+        return self._compiled(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._compiled, name)
+
+    def __repr__(self) -> str:
+        return repr(self._compiled)
 
 
 @dataclass(frozen=True)
@@ -882,7 +915,12 @@ def cached_compile(fn, *args, **kwargs):
         sig = None
     with _COMPILED_CACHE_LOCK:
         _COMPILED_CACHE_STATS["misses"] += 1
-    ex = target.lower(*args, **kwargs).compile()
+    import distrib_la
+    with distrib_la.record_traced_contexts() as traced_ctxs:
+        low = target.lower(*args, **kwargs)
+    ex = low.compile()
+    if traced_ctxs and not hasattr(ex, "_contexts"):
+        ex = _LazyTracedContextExecutable(ex, tuple(traced_ctxs))
     if sig is not None:
         try:
             with _COMPILED_CACHE_LOCK:
@@ -956,7 +994,12 @@ def compiled_price(fn=None, *abstract, ranks: int, face: bool, source: str,
         raise ValueError("compiled_price takes either a function/operands or an executable")
     if compiled is None and fn is None:
         raise ValueError("compiled_price needs a function or an executable")
-    ex = compiled if compiled is not None else cached_compile(fn, *abstract)
+    if compiled is not None:
+        ex = compiled
+    else:
+        import distrib_la
+        with distrib_la.pricing_only():
+            ex = cached_compile(fn, *abstract)
     got = float(-agreed_chunk(-compiled_new_bytes(
         ex, extra=int(extra) + (int(ex.memory_analysis().argument_size_in_bytes) if arguments else 0))))
     price = memory.Price(xla=memory.Term(0.0 if face else got, got * int(ranks) if face else 0.0,
@@ -1013,6 +1056,19 @@ def step_up(value: int, top: int, *, build, compiled, figure, room: float, stage
     figure of ``compiled`` (e.g. from :func:`check_chunk`), an immediate fit
     skips the redundant ``agreed_chunk`` collective.  Returns ``(value, compiled)``
     that run."""
+    if float(room) <= 0.0:
+        from lxkit import memory as _lx_mem
+        ctx_open = bool(_lx_mem.run().get("distributed_context_open", False))
+        ctx_note = (
+            " (distributed_context_open=True consumed device budget)"
+            if ctx_open else " (distributed_context_open=False)"
+        )
+        _warn_zero_room_once(
+            f"step-up-zero-room:{stage}:{value}",
+            f"WARNING {stage or 'step_up'}: room=0 ({float(room) / 1e9:.2f} GB){ctx_note}; "
+            f"keeping bounded proposal value={int(value)} without marching to top={int(top)}",
+        )
+        return int(value), compiled
     agreed_max = lambda ex: -agreed_chunk(-int(figure(ex)))
     got = agreed_max(compiled) if initial_bytes is None else int(initial_bytes)
     prev = None
@@ -1070,6 +1126,19 @@ def check_chunk(chunk: int, *, build, fixed: float, per_unit: float, room: float
     got = -agreed_chunk(-local_bytes)
     seconds = time.perf_counter() - started
     from lxkit import memory
+    if float(room) <= 0.0:
+        ctx_open = bool(memory.run().get("distributed_context_open", False))
+        ctx_note = (
+            " (distributed_context_open=True consumed device budget)"
+            if ctx_open else " (distributed_context_open=False)"
+        )
+        _warn_zero_room_once(
+            f"check-chunk-zero-room:{stage}:{chunk}",
+            f"WARNING {stage or 'check_chunk'}: room=0 ({float(room) / 1e9:.2f} GB){ctx_note}; "
+            f"keeping bounded proposal chunk={chunk} without shrinking to minimum={int(minimum)}",
+        )
+        return ChunkCheck(chunk, compiled, analytic, got, max(analytic, got),
+                          float(per_unit), False, seconds)
     if got <= room or chunk <= minimum:
         if got > room:
             memory.admit(f"{stage or 'compiled chunk'} (chunk {chunk}, compiled)",

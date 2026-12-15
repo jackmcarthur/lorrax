@@ -261,7 +261,7 @@ def test_bse_exciton_bands_preflight_refusals_help_downfold_and_zeta_intro(tmp_p
     exb._emit_exb_intro(
         _FakeReport(), fake_args, {}, fake_wfn, fake_sym,
         str(tmp_path / "WFN.h5"), str(tmp_dir / "restart.h5"),
-        fake_plan, "G-X", 4, "local", zeta_path=str(zeta_h5),
+        fake_plan, "G-X", 4, zeta_path=str(zeta_h5),
     )
     zeta_specs = [s for s in captured_specs if getattr(s, "kind", None) == "zeta"]
     assert len(zeta_specs) == 1

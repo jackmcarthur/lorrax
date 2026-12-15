@@ -166,10 +166,11 @@ Auditing production `80 Ry` 8×8 MoS₂ (`N_μ = 86,910`, `N_b = 20,032`,
 `N_G = 724,500`, `P = 16`), `60k` Coulomb refinement, extrapolated `200k`
 (`P = 64`), Tier-1/TDGW, and BSE/Downfold/`SlabIO` surfaced **27 recurring
 anti-patterns** across **10 systemic bug classes**, statically enforced across
-**30 auto-discovered AST lint suites** in `tools/lint/test_*.py` (including
-Wave 29–34's `test_wfn_fft_centralization_lint.py`,
-`test_spill_and_backend_hygiene_lint.py` Rules 9A–9E / 10C.3, and
-`test_wave32_canonical_guards_lint.py` Rules 10A–10L).
+**31 auto-discovered AST lint suites** in `tools/lint/test_*.py` (including
+Wave 29–35's `test_wfn_fft_centralization_lint.py`,
+`test_spill_and_backend_hygiene_lint.py` Rules 9A–9E / 10C.3,
+`test_wave32_canonical_guards_lint.py` Rules 10A–10L, and
+`test_internal_imports_and_callbacks_lint.py` Rule 10M).
 
 | Class | Systemic Bug Family | Anti-Patterns | Headline Failure Cost | Enforcing CI Guard (`tools/lint/`) |
 |---|---|---:|---|---|
@@ -182,7 +183,7 @@ Wave 29–34's `test_wfn_fft_centralization_lint.py`,
 | **12.7** | [Silent Solver Failures, `NaN`-Swallowing Exits & Unchecked Substitutions](#bug-class-7) | 2 | Unchecked ROCm `_info`; `NaN`-swallowing `rel > tol`; Haydock `0/0` NaN; silent `sys_dim`/`w_r_static_real` | `test_eigh_owner.py`, `test_solver_and_error_hygiene_lint.py` (7A–7C), `test_spill_and_backend_hygiene_lint.py` (9C), `test_wave32_canonical_guards_lint.py` (Rule 10I) |
 | **12.8** | [Cold-Start Bloat, Micro-Compile Storms & NVRTC Misattribution](#bug-class-8) | 2 | `220` compiles (`kmeans_cli`), `8×` TDGW Magnus recompiles, unbucketed `room` keys, node-local KV hangs | `test_startup_hygiene_lint.py`, `test_compile_hygiene_lint.py` (10B.1), `test_no_device_array_global_caches.py`, `test_solver_and_error_hygiene_lint.py` (8A–8B), `test_wave32_canonical_guards_lint.py` (10B.2, 10E.3, 10G, 10I) |
 | **12.9** | [Tier-1/Tier-2 Fast-Path Taxes, Missing Crossovers & Hot-Loop Ping-Pong](#bug-class-9) | 3 | `16.3 GB/rank` wasted resident PCIe; 2-GEMM `V_q` FLOP inversion (`N_G < 2 N_μ`); TDGW ping-pong | `test_host_transfer_chunking_lint.py`, `test_compile_hygiene_lint.py` + Tier-1/TDGW tests |
-| **12.10** | [Rank-0 Side-Effect Deadlocks, `P()` Replica Divergence & Untested Scale Branches](#bug-class-10) | 2 | Bare rank-0 I/O deadlocks; 1-ulp `eigh` `P()` corruption; padded `b4` provenance; Fe 20³ `real_rows` crash | `test_collective_determinism_lint.py`, `test_no_raw_device_put.py`, `test_ram_fs_agreement_lint.py`, `test_wave32_canonical_guards_lint.py` (Rules 10D, 10E.1) |
+| **12.10** | [Rank-0 Side-Effect Deadlocks, `P()` Replica Divergence & Untested Scale Branches](#bug-class-10) | 2 | Bare rank-0 I/O deadlocks; 1-ulp `eigh` `P()` corruption; padded `b4` provenance; Fe 20³ `real_rows` crash | `test_collective_determinism_lint.py`, `test_no_raw_device_put.py`, `test_ram_fs_agreement_lint.py`, `test_wave32_canonical_guards_lint.py` (Rules 10D, 10E.1), `test_internal_imports_and_callbacks_lint.py` (Rule 10M) |
 
 ---
 
@@ -562,8 +563,18 @@ prov = {"b4": int(band_slices.b4_logical)}     # P-invariant logical band edge
 leading_response_directions(W, w, real_rows=(None if is_face_stack(W) else real), ...)
 ```
 
+- **Wave 35 internal-import & `make_array_from_callback` hygiene (Rule 10M):**
+  `tools/lint/test_internal_imports_and_callbacks_lint.py` enforces zero broken
+  internal top-level/lazy imports (including `TYPE_CHECKING`-only runtime imports
+  and `_LAZY_EXPORTS`/`_LAZY_RUNTIME_HELPERS`/`_FACADE_OWNERS`/`_DEFERRED_EXPORTS`/`__all__`
+  tables), valid internal module attribute & 2-arg `getattr` accesses, zero raw
+  `make_array_from_callback` dict/mapping lookups keyed by `sl` or
+  `(slice(0, n), ...)` or unguarded `sl[k].start`, plus a shrinking per-file
+  ratchet on raw `make_array_from_*` outside canonical placement owners.
+
 *Enforced by:* `test_collective_determinism_lint.py`, `test_no_raw_device_put.py`,
 `test_ram_fs_agreement_lint.py`, `test_wave32_canonical_guards_lint.py` (Rules 10D, 10E.1),
+`test_internal_imports_and_callbacks_lint.py` (Rule 10M),
 and forced-branch multi-rank unit tests.
 
 ## Assessment rubric
@@ -578,7 +589,7 @@ For any new distributed-physics code, in order:
 7. What environmental accident would change behaviour? Make it an input. (#8)
 8. Under what conditions were performance claims measured? Record them. (#9)
 9. What artifacts could postdate their config? Stamp and assert. (#10)
-10. Does it clear all 10 systemic bug classes and all 30 AST lint suites (`bash tools/release_check.sh`)? ([#12](#systemic-bug-classes))
+10. Does it clear all 10 systemic bug classes and all 31 AST lint suites (`bash tools/release_check.sh`)? ([#12](#systemic-bug-classes))
 
 ## Refusal-gate rubric
 

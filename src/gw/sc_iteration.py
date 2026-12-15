@@ -7393,7 +7393,7 @@ def run_sc_driver(
     finally:
         _teardown_sc_screening_resources()
     qsgw_dipole_path = None
-    if screening.qsgw_velocity is not None:
+    if screening.qsgw_velocity is not None and bool(config.debug.write_wfn_h5):
         from common.production_report import emit_file_written as _emit_fw
         from .qsgw_head import QSGW_DIPOLE_FILE, write_qsgw_dipole
         v_qsgw, U_qsgw, e_qsgw, nb_qsgw = screening.qsgw_velocity

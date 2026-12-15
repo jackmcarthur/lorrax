@@ -57,6 +57,9 @@ def writer_d2h_done_on_submit(writer) -> bool:
     return bool(getattr(pw, "d2h_done_on_submit", False)) if pw is not None else False
 
 
+_ZERO_ROOM_WARNED: set[tuple] = set()
+
+
 def choose_q_batch_width(
     n_q: int,
     n_ext: int,
@@ -71,6 +74,7 @@ def choose_q_batch_width(
     max_mult: int = 16,
     room_fraction: float = 0.25,
     max_stage_bytes: int | None = None,
+    stage: str | None = None,
 ) -> int:
     """Choose room-sized ``B_q = k * P`` for ``ROUTE_BATCH_RESHARD`` staged sweeps.
 
@@ -79,7 +83,19 @@ def choose_q_batch_width(
     while keeping ``n_q < P`` serial at ``P = 4`` and respecting ``force_1q`` /
     ``allow_batch_reshard=False``.
     """
-    if force_1q or not allow_batch_reshard or float(room_bytes) <= 0.0:
+    if force_1q or not allow_batch_reshard:
+        return 1
+    if float(room_bytes) <= 0.0:
+        stage_lbl = str(stage or op or "q_sweep")
+        key = (stage_lbl, int(n_q), int(n_ext))
+        if key not in _ZERO_ROOM_WARNED:
+            _ZERO_ROOM_WARNED.add(key)
+            if int(jax.process_index()) == 0:
+                import logging
+                logging.getLogger("lorrax.common.q_sweep").warning(
+                    "  [q_sweep] %s: room_bytes=%.2f GB <= 0; forcing 1-q serial fallback (n_q=%d, n=%d)",
+                    stage_lbl, float(room_bytes) / 1e9, int(n_q), int(n_ext),
+                )
         return 1
     n_q_i = max(1, int(n_q))
     n_i = int(n_ext)

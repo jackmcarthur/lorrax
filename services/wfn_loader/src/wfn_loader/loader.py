@@ -2238,12 +2238,13 @@ class WfnLoader:
              global array — no rank materialises the full host slab.
         """
         global_shape = tuple(int(s) for s in global_shape)
-        indices = list(sharding.addressable_devices_indices_map(global_shape).values())
-        if len(indices) != 1:
+        idx_map = sharding.addressable_devices_indices_map(global_shape)
+        if len(idx_map) != 1:
             raise RuntimeError(
                 f"process-local load expects 1 addressable device per process; "
-                f"got {len(indices)} for global {global_shape}.")
-        offset = tuple(0 if s.start is None else int(s.start) for s in indices[0])
+                f"got {len(idx_map)} for global {global_shape}.")
+        target_dev = next(iter(idx_map))
+        offset = tuple(0 if s.start is None else int(s.start) for s in idx_map[target_dev])
         local_shape = tuple(int(x) for x in sharding.shard_shape(global_shape))
         if any(
             ax != sharded_axis
@@ -2255,7 +2256,7 @@ class WfnLoader:
                 f"(band) sharding; got offset={tuple(int(o) for o in offset)} "
                 f"local_shape={local_shape} for global {global_shape}.")
         local_np = fill_local(int(offset[sharded_axis]), local_shape)
-        local_arr = jax.device_put(local_np, jax.local_devices()[0])
+        local_arr = jax.device_put(local_np, target_dev)
         return jax.make_array_from_single_device_arrays(
             global_shape, sharding, [local_arr])
 

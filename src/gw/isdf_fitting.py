@@ -392,9 +392,8 @@ def _fit_mubatch(
         else:
             g3, x_cent = route_g_sample_operands(
                 sphere_par, fft_grid, centroid_indices, k_unfold_plan.lattice)
-            g3 = jax.make_array_from_callback(
-                g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
-                lambda idx: g3[idx])
+            g3 = _device_put_process_local(
+                g3, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)))
         pslot, phase, anti = zmb.typed_child_G_tables(
             k_unfold_plan, fft_grid=fft_grid, lattice=k_unfold_plan.lattice,
             sphere_par=sphere_par,
@@ -1785,10 +1784,31 @@ def fit_zeta_to_h5(
                         else (5.0 if n_q_disk > 1 else 6.0)
                     )
                     _dist_extra = _dist_mult * _eigh_m + _eigh_ctx
+                    _host_dist_peak = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
+                    _host_local_peak = _eigh_psi_dev + _eigh_f + 5.5 * _eigh_n2 + _eigh_m
+                    _host_local_ok = False
+                    if _linalg_mode != "distributed" and _tiles_mesh:
+                        from distrib_la import decide_route as _dla_decide_route
+                        if _eigh_budget <= 0.0 or _host_local_peak <= _eigh_budget:
+                            _host_room = (
+                                None if _eigh_budget <= 0.0
+                                else max(0, int(_eigh_budget - _eigh_psi_dev - _eigh_f - _eigh_m))
+                            )
+                            _dec_host = _dla_decide_route(
+                                "eigh", nb=max(1, int(n_q_disk)), n=_eigh_mu,
+                                dtype=np.complex128, mesh=mesh_xy,
+                                room=_host_room,
+                                whole_mesh_available=(_eigh_ranks > 1), record=False,
+                            )
+                            _host_local_ok = bool(_dec_host.local_batch)
                     if _c_is_host:
                         # C_q_flat is already in QHostSpill / QDiskSpill and consume=True reuses it
-                        # in-place for B_host (0 B net new host allocation).
-                        _eigh_peak_est = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
+                        # in-place for B_host (0 B net new host allocation). Evaluate 0 B ctx
+                        # round-chunked / 1-q local-batch peak before charging _eigh_ctx.
+                        _eigh_peak_est = (
+                            min(_host_local_peak, _host_dist_peak)
+                            if _host_local_ok else _host_dist_peak
+                        )
                         _eigh_host_growth = 0.0
                     else:
                         _res_est = _eff_linalg_peak(
@@ -1807,7 +1827,8 @@ def fit_zeta_to_h5(
                             n_q_disk > 1 and _eigh_budget > 0.0 and _res_est > _eigh_budget
                         )
                         _eigh_peak_est = (
-                            (_eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m)
+                            (min(_host_local_peak, _host_dist_peak)
+                             if _host_local_ok else _host_dist_peak)
                             if _will_1q_spill else _res_est
                         )
                         _eigh_host_growth = (
@@ -2112,9 +2133,8 @@ class _Tier3ChannelRunner:
         kpar = np.asarray(k_unfold_plan.k_parent_frac, dtype=np.float64)
         g3, x_cent = route_g_sample_operands(
             sidx_np, fft_grid, centroid_indices, k_unfold_plan.lattice)
-        self.g3 = jax.make_array_from_callback(
-            g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
-            lambda idx: g3[idx])
+        self.g3 = _device_put_process_local(
+            g3, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)))
         self.x_cent = x_cent
         self.canon = np.asarray(k_unfold_plan.layout.axis.packed_to_canonical)
         self.kpar_dev = _device_put_process_local(kpar, self.rep)

@@ -2182,16 +2182,18 @@ def _write_rotated_active_coefficients(
                     )
 
             # Build flat list of (ik, g0, w) windows so prefetch overlaps across k boundaries.
+            non_empty_k = [ik for ik in range(nk) if int(ngk[ik]) > 0]
             u_tokens: dict[int, object] = {}
-            if pf_u is not None and nk > 0:
-                u_tokens[0] = pf_u.submit(
-                    (int(U_kmn.src_rows[0]), 0, 0),
+            if pf_u is not None and non_empty_k:
+                first_k = non_empty_k[0]
+                u_tokens[first_k] = pf_u.submit(
+                    (int(U_kmn.src_rows[first_k]), 0, 0),
                     (1, int(nb_pad), int(nb_pad)),
                     valid_shape=(1, int(nb_active), int(nb_active)),
                 )
             windows = [
                 (ik, g0, min(width, int(ngk[ik]) - g0))
-                for ik in range(nk)
+                for ik in non_empty_k
                 for g0 in range(0, int(ngk[ik]), width)
             ]
             c_tok_next = (
@@ -2204,13 +2206,12 @@ def _write_rotated_active_coefficients(
             )
 
             win_idx = 0
-            for ik in range(nk):
+            for pos, ik in enumerate(non_empty_k):
                 n_g = int(ngk[ik])
-                if n_g == 0:
-                    continue
-                if pf_u is not None and ik + 1 < nk:
-                    u_tokens[ik + 1] = pf_u.submit(
-                        (int(U_kmn.src_rows[ik + 1]), 0, 0),
+                if pf_u is not None and pos + 1 < len(non_empty_k):
+                    next_k = non_empty_k[pos + 1]
+                    u_tokens[next_k] = pf_u.submit(
+                        (int(U_kmn.src_rows[next_k]), 0, 0),
                         (1, int(nb_pad), int(nb_pad)),
                         valid_shape=(1, int(nb_active), int(nb_active)),
                     )

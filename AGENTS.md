@@ -16,7 +16,7 @@ Before editing code in **GWJAX, ISDF, Screening, Sigma, Downfold, BSE, Centroid
 Refinement, TDGW, or `SlabIO`**, verify your change against all **10 systemic
 bug classes** (full bad-vs-good recipes and measured `80 Ry`/`60k`/`200k`/TDGW/BSE
 receipts in [`docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes`](docs/dev/QUALITY_PATTERNS.md#systemic-bug-classes)).
-All auto-discovered static AST gates in `tools/lint/test_*.py` (currently 30
+All auto-discovered static AST gates in `tools/lint/test_*.py` (currently 31
 suites) are enforced on login nodes by `bash tools/release_check.sh`.
 
 > **Tier-1 GPU-Resident & Tier-2 Host-Resident Preservation Mandate:**
@@ -147,7 +147,10 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
     `tools/lint/test_collective_determinism_lint.py`,
     `tools/lint/test_no_raw_device_put.py`,
     `tools/lint/test_ram_fs_agreement_lint.py`,
-    `tools/lint/test_wave32_canonical_guards_lint.py` (10D, 10E.1).
+    `tools/lint/test_wave32_canonical_guards_lint.py` (10D, 10E.1),
+    `tools/lint/test_internal_imports_and_callbacks_lint.py` (Rule 10M: zero
+    broken internal lazy imports & zero raw `make_array_from_callback`
+    slice-dict lookups).
 
 ### Canonical 1-Primitive Owners (Wave 32–34 — Never Re-Implement)
 
@@ -161,6 +164,7 @@ suites) are enforced on login nodes by `bash tools/release_check.sh`.
 | 3-axis Sigma tiling & Tier/`P` invariance | `SubTile2DGrid`, 3-axis `Σ` tiling, `tangential_recipe.py` | Baseline-inclusive `memory.admit`, `peak.resident_increment`, bit-identical answers across residency tiers and `P` (10K) |
 | Symmetry $k-q$ & trivial view | `SymMaps.kminq_column`, `SymMaps.trivial_view()` (`services/symmetry_maps/src/symmetry_maps/maps.py`) | Single owner for $(k-q)$ indexing and unreduced parent fallback |
 | Logical band-edge provenance | `BandSlices.b4_logical`, `Meta.b_id_4_user` (`b_id_4_{chi,sigma}_user`) | Never stamp mesh-padded `b4` into `ArtifactIdentity` or restart dicts (10D) |
+| Internal imports & shard placement | `lxkit.placement`, `common.collectives.put_local_device_shards` | Zero broken internal lazy imports/exports/`__all__` & zero raw `make_array_from_callback` slice-dict lookups (`test_internal_imports_and_callbacks_lint.py`, Rule 10M) |
 
 ## Read first (where things are)
 
@@ -213,7 +217,7 @@ and a small unit layer:
   with stored references and every rank's log scanned for failure signatures.
   It is the verdict for a driver or physics change, and only a compute-node run
   counts.
-- Lint, `tools/lint/`: all auto-discovered static AST lint suites (currently 30
+- Lint, `tools/lint/`: all auto-discovered static AST lint suites (currently 31
   suites — see [`docs/codebase.md#static-ast-lint-gates-toolslint`](docs/codebase.md#static-ast-lint-gates-toolslint)),
   run on any login node via `bash tools/release_check.sh` (also runs `pyflakes`
   F821/F823, `input_reference.md` drift, `> 1 MB` blob, secrets, and `git status`).

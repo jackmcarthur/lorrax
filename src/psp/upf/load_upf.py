@@ -162,16 +162,10 @@ def load_upf(upf_path: str | Path):
 			# Fallback to direct parse if preprocessing fails
 			return parser.from_bytes(upf_xml_bytes(upf_path), root_cls)
 	else:
-		from psp import upf_model as model
-		# pick the root (pseudo) class
-		root_cls = None
-		for name, obj in vars(model).items():
-			if is_dataclass(obj) and getattr(getattr(obj, 'Meta', None), 'name', '').lower() in {'pseudo', 'upf'}:
-				root_cls = obj
-				break
-		if root_cls is None:
-			raise RuntimeError('Could not find root class for 0.99 model')
-	return parser.from_bytes(upf_xml_bytes(upf_path), root_cls)
+		raise NotImplementedError(
+			f"Unsupported legacy UPF format (detected version {version!r}) in {upf_path}; "
+			"only UPF v2.0.1 (<UPF> root element) is supported."
+		)
 
 
 def _brief_value(value):

@@ -67,20 +67,27 @@ class _FakeKV:
 # (a) Cold Bring-Up, Native Closure Memoization, Warm Cache & Writer-First Dedup
 # ---------------------------------------------------------------------------
 
-def test_native_closure_identity_memoizes_step5e_and_prefers_h5py(tmp_path, monkeypatch):
-    """Step 5e memoizes verified ClosureIdentity so Step 6 avoids a second /proc/self/maps scan,
-    and open_and_attest defaults to prefer_process_hdf5=True so wheel h5py binds its HDF5 ABI
-    before RTLD_GLOBAL dlopen of site parallel HDF5."""
+def test_native_closure_step5e_reverify_closures_and_relocated_process_preload(tmp_path, monkeypatch):
+    """(a) open_and_attest does NOT prematurely seal reverified=True before Step 7,
+    (b) reverify_closures() detects post-Step-5e libraries (including role='attest' librccl)
+        and refuses wrong/duplicate late mappings,
+    (c) _preload_closure skips duplicate dlopen for byte-identical relocated role='process' paths
+        (enabling stage-venv), and still opens unmapped/non-process entries."""
     from lxkit import native_provider as npv
 
     fake_so = (tmp_path / "libcufft.so.11").resolve()
     fake_so.write_bytes(b"\x7fELFfake-cuda-payload")
+    fake_rccl = (tmp_path / "librccl.so.1").resolve()
+    fake_rccl.write_bytes(b"\x7fELFfake-rccl-payload")
+    fake_rccl_wrong = (tmp_path / "wrong" / "librccl.so.1").resolve()
+    fake_rccl_wrong.parent.mkdir()
+    fake_rccl_wrong.write_bytes(b"\x7fELFwrong-rccl-payload")
     fake_leg = (tmp_path / "libfake_leg.so").resolve()
     fake_leg.write_bytes(b"\x7fELFfake-leg-payload")
 
     cufft_family = npv.library_family("libcufft.so.11")
-    assert cufft_family is not None
-    entry = npv.ClosureEntry(
+    rccl_family = npv.library_family("librccl.so.1")
+    entry_priv = npv.ClosureEntry(
         soname="libcufft.so.11",
         path=fake_so,
         sha256=npv._sha256(fake_so, _persist=False),
@@ -89,12 +96,21 @@ def test_native_closure_identity_memoizes_step5e_and_prefers_h5py(tmp_path, monk
         role="private",
         family=cufft_family,
     )
+    entry_attest = npv.ClosureEntry(
+        soname="librccl.so.1",
+        path=fake_rccl,
+        sha256=npv._sha256(fake_rccl, _persist=False),
+        bytes=fake_rccl.stat().st_size,
+        mtime_ns=fake_rccl.stat().st_mtime_ns,
+        role="attest",
+        family=rccl_family,
+    )
     record = npv.ClosureRecord(
         origin=fake_leg.with_suffix(".closure.json"),
-        platform="CUDA",
+        platform="ROCM",
         leg=fake_leg,
         leg_sha256=npv._sha256(fake_leg, _persist=False),
-        entries=(entry,),
+        entries=(entry_priv, entry_attest),
         digest="a" * 64,
     )
 
@@ -107,6 +123,7 @@ def test_native_closure_identity_memoizes_step5e_and_prefers_h5py(tmp_path, monk
 
     prefer_hdf5_calls = [0]
     fake_lib = SimpleNamespace()
+    orig_preload_closure = npv._preload_closure
     monkeypatch.setattr(npv, "_mapped_sonames", _counting_mapped_sonames)
     monkeypatch.setattr(
         npv, "_prefer_process_hdf5",
@@ -124,29 +141,51 @@ def test_native_closure_identity_memoizes_step5e_and_prefers_h5py(tmp_path, monk
     saved_plat = dict(npv._PLATFORM_LEG)
     saved_reverified = list(npv._REVERIFIED)
     saved_dlopen = list(npv._DLOPEN_ORDER)
+    saved_handles = dict(npv._PRIVATE_HANDLES)
     try:
         npv._ENFORCED.clear()
         npv._PLATFORM_LEG.clear()
         npv._REVERIFIED[:] = [False]
         npv._DLOPEN_ORDER.clear()
+        npv._PRIVATE_HANDLES.clear()
 
+        # (a) open_and_attest MUST NOT prematurely seal reverified=True before Step 7
         lib, origin = npv.open_and_attest(
             fake_leg,
-            platform="CUDA",
+            platform="ROCM",
             expected_abi=1,
-            abi_symbols={"CUDA": "lrx_abi_version"},
+            abi_symbols={"ROCM": "lrx_abi_version"},
             build_hint="test",
         )
         assert lib is fake_lib and origin == fake_leg
         assert prefer_hdf5_calls[0] == 1, "Step 5e must call _prefer_process_hdf5 before RTLD_GLOBAL dlopen"
-        assert maps_calls[0] == 1, f"expected 1 _mapped_sonames scan in Step 5e, got {maps_calls[0]}"
+        assert npv._ENFORCED[fake_leg].reverified is False
+        assert npv._REVERIFIED[0] is False
+
+        # Step 6: native_closure_identity before librccl maps MUST keep reverified=False!
+        ident_pre = npv.native_closure_identity("ROCM")
+        assert isinstance(ident_pre, str) and len(ident_pre) == 64
+        assert npv._ENFORCED[fake_leg].reverified is False
+        assert npv._REVERIFIED[0] is False
+
+        # (b) Step 7 maps wrong librccl -> reverify_closures() REFUSES!
+        fake_maps[fake_rccl_wrong] = "librccl.so.1"
+        with pytest.raises(npv.LibraryUnusable, match="GATE native-closure"):
+            npv.reverify_closures()
+
+        # Replace with valid librccl -> reverify_closures() attests it & marks reverified=True!
+        del fake_maps[fake_rccl_wrong]
+        fake_maps[fake_rccl] = "librccl.so.1"
+        verified = npv.reverify_closures()
+        assert rccl_family in verified
+        assert rccl_family in npv._ENFORCED[fake_leg].verified
         assert npv._ENFORCED[fake_leg].reverified is True
         assert npv._REVERIFIED[0] is True
 
-        # Step 6: native_closure_identity("CUDA") MUST hit the memoized identity with ZERO second scan!
-        ident = npv.native_closure_identity("CUDA")
-        assert isinstance(ident, str) and len(ident) == 64
-        assert maps_calls[0] == 1, f"Step 6 re-scanned /proc/self/maps ({maps_calls[0]} calls)"
+        # Even after reverified=True, a late duplicate copy mapped post-Step-5e is caught by reverify_closures()!
+        fake_maps[fake_rccl_wrong] = "librccl.so.1"
+        with pytest.raises(npv.LibraryUnusable, match="2 copies of librccl"):
+            npv.reverify_closures()
     finally:
         npv._ENFORCED.clear()
         npv._ENFORCED.update(saved_enforced)
@@ -154,6 +193,69 @@ def test_native_closure_identity_memoizes_step5e_and_prefers_h5py(tmp_path, monk
         npv._PLATFORM_LEG.update(saved_plat)
         npv._REVERIFIED[:] = saved_reverified
         npv._DLOPEN_ORDER[:] = saved_dlopen
+        npv._PRIVATE_HANDLES.clear()
+        npv._PRIVATE_HANDLES.update(saved_handles)
+
+    # (c) _preload_closure skips duplicate dlopen for byte-identical relocated role='process' paths!
+    cfs_dir = tmp_path / "cfs_venv"
+    staged_dir = tmp_path / "staged_venv"
+    cfs_dir.mkdir()
+    staged_dir.mkdir()
+    cfs_cublas = (cfs_dir / "libcublas.so.13").resolve()
+    staged_cublas = (staged_dir / "libcublas.so.13").resolve()
+    cfs_cublas.write_bytes(b"\x7fELFcublas-identical-bytes")
+    staged_cublas.write_bytes(b"\x7fELFcublas-identical-bytes")
+    pinned_mpi = (cfs_dir / "libmpich.so.12").resolve()
+    pinned_mpi.write_bytes(b"\x7fELFmpich-bytes")
+    leg2 = (tmp_path / "liblorrax_ffi_test.so").resolve()
+    leg2.write_bytes(b"\x7fELFleg2")
+
+    proc_entry = npv.ClosureEntry(
+        soname="libcublas.so.13",
+        path=cfs_cublas,
+        sha256=npv._sha256(cfs_cublas, _persist=False),
+        bytes=cfs_cublas.stat().st_size,
+        mtime_ns=cfs_cublas.stat().st_mtime_ns,
+        role="process",
+        family=npv.library_family("libcublas.so.13"),
+    )
+    pinned_entry = npv.ClosureEntry(
+        soname="libmpich.so.12",
+        path=pinned_mpi,
+        sha256=npv._sha256(pinned_mpi, _persist=False),
+        bytes=pinned_mpi.stat().st_size,
+        mtime_ns=pinned_mpi.stat().st_mtime_ns,
+        role="pinned",
+        family=npv.library_family("libmpich.so.12"),
+    )
+    rec_stage = npv.ClosureRecord(
+        origin=leg2.with_suffix(".closure.json"),
+        platform="CUDA",
+        leg=leg2,
+        leg_sha256=npv._sha256(leg2, _persist=False),
+        entries=(proc_entry, pinned_entry),
+        digest="b" * 64,
+    )
+    opened_paths: list[str] = []
+    monkeypatch.setattr(npv, "_preload_closure", orig_preload_closure)
+    monkeypatch.setattr(npv, "_mapped_sonames", lambda: {staged_cublas: "libcublas.so.13"})
+    monkeypatch.setattr(npv.ctypes, "CDLL", lambda p, mode=0: (opened_paths.append(str(p)), fake_lib)[1])
+    monkeypatch.setattr(npv, "_disk_sha_cache_path", lambda: None)
+
+    saved_enforced = dict(npv._ENFORCED)
+    saved_handles = dict(npv._PRIVATE_HANDLES)
+    try:
+        npv._ENFORCED.clear()
+        npv._PRIVATE_HANDLES.clear()
+        npv._preload_closure(rec_stage, npv.LibraryUnusable)
+        # Relocated byte-identical role='process' libcublas was SKIPPED; pinned libmpich WAS opened!
+        assert str(cfs_cublas) not in opened_paths, f"duplicate dlopen on relocated process lib: {opened_paths}"
+        assert opened_paths == [str(pinned_mpi)]
+    finally:
+        npv._ENFORCED.clear()
+        npv._ENFORCED.update(saved_enforced)
+        npv._PRIVATE_HANDLES.clear()
+        npv._PRIVATE_HANDLES.update(saved_handles)
 
 
 def test_native_provider_kv_sha256_broadcast_and_local_fallback(tmp_path, monkeypatch):
@@ -191,8 +293,15 @@ def test_native_provider_kv_sha256_broadcast_and_local_fallback(tmp_path, monkey
     try:
         npv._SHA256_CACHE.clear()
         npv._KV_SHA_SYNCED.clear()
-        # Rank 0 computes and publishes hashes
+        # Node-local (/tmp) paths MUST skip KV sync cleanly (0 KV traffic)!
         monkeypatch.setattr(npv, "_distributed_kv_context", lambda: (0, 2, kv))
+        assert npv._kv_sync_sha256(paths, scope="node_local_skip") is False
+        assert kv._data == {}
+
+        # Simulate shared-FS paths so KV broadcast activates
+        monkeypatch.setattr(npv, "_is_node_local_path", lambda _p: False)
+
+        # Rank 0 computes and publishes hashes
         assert npv._kv_sync_sha256(paths, scope="test_bundle") is True
         assert hash_calls[0] == 2
         assert npv._sha256(f1, _persist=False) == expected_1
@@ -354,36 +463,67 @@ def test_runtime_image_deterministic_venv_digest_and_stage(tmp_path):
     ).strip()
     assert root2 == root1
 
+    # run-venv unsets LORRAX_CUDART_SHIM so select_gpu.sh never recreates a CFS shim
+    env = dict(os.environ)
+    env["LORRAX_VENV_STAGE_BASE"] = str(stage_base)
+    env["LORRAX_CUDART_SHIM"] = "/tmp/old/libcudart.so=/cfs/old/libcudart.so.13"
+    out_env = subprocess.check_output(
+        ["bash", str(script), "run-venv", str(fake_venv), "--all-gpus", "--",
+         "bash", "-c", 'printf "SHIM=%s\n" "${LORRAX_CUDART_SHIM:-UNSET}"'],
+        text=True,
+        env=env,
+    ).strip()
+    assert out_env == "SHIM=UNSET", f"run-venv failed to unset LORRAX_CUDART_SHIM: {out_env!r}"
 
-def test_prewarm_gw_kgrid_enqueues_active_gemm_and_lg_project(monkeypatch):
-    """prewarm_gw_kgrid enqueues active_gemm & lg_project when requested and keeps default K=7 intact."""
+    # Default stage-venv base is user-private /tmp/lorrax-$(_user)/venv, and rocm_env.sh uses /tmp/lorrax-*/rocr-hmem
+    script_text = script.read_text(encoding="utf-8")
+    assert "/tmp/lorrax-$(_user)/venv" in script_text
+    rocm_env_text = (_REPO / "config" / "frontier" / "rocm_env.sh").read_text(encoding="utf-8")
+    assert "/tmp/lorrax-" in rocm_env_text and "rocr-hmem" in rocm_env_text
+    assert "$HOME/.cache" not in rocm_env_text
+
+
+def test_prewarm_gw_kgrid_drops_phantom_targets_and_rocm_drain(monkeypatch):
+    """prewarm_gw_kgrid omits non-existent active_gemm/lg_project targets (keeping K=7),
+    prewarm_active_gemm/prewarm_lg_project return False cleanly, _drain_rtc_prewarm supports ROCM,
+    and _is_node_local_path recognizes /local/scratch and /lscratch."""
     import jax
     from jax.sharding import Mesh
+    from ffi.common import ffi_loader
     import ffi.fft as fft_mod
 
     dev0 = jax.devices()[0]
     mesh = Mesh(np.array([[dev0]]), ("x", "y"))
 
+    assert fft_mod.prewarm_active_gemm(mesh) is False
+    assert fft_mod.prewarm_lg_project(mesh) is False
+    assert fft_mod._is_node_local_path("/local/scratch/foo") is True
+    assert fft_mod._is_node_local_path("/lscratch/bar") is True
+
+    # _drain_rtc_prewarm(platform="ROCM") invokes ROCM leg's drain symbol
+    drained_rocm = [0]
+    fake_rocm_lib = SimpleNamespace(
+        lrx_kconv_prewarm_drain=lambda: drained_rocm.__setitem__(0, drained_rocm[0] + 1)
+    )
+    monkeypatch.setattr(ffi_loader, "loaded_lib", lambda p: fake_rocm_lib if p == "ROCM" else None)
+    fft_mod._drain_rtc_prewarm(platform="ROCM")
+    assert drained_rocm[0] == 1
+    fft_mod._drain_rtc_prewarm()  # auto-detects loaded ROCM leg
+    assert drained_rocm[0] == 2
+
     calls: list[tuple] = []
     monkeypatch.setattr(jax, "process_count", lambda: 1)
     monkeypatch.setattr(fft_mod, "kconv_backend", lambda _m, _kg: "mathdx")
     monkeypatch.setattr(fft_mod, "_prewarm_mathdx", lambda _m, *a: calls.append(("mathdx",) + a))
-    monkeypatch.setattr(fft_mod, "prewarm_active_gemm", lambda _m, **_kw: calls.append(("active_gemm",)) or True)
-    monkeypatch.setattr(fft_mod, "prewarm_lg_project", lambda _m, **_kw: calls.append(("lg_project",)) or True)
 
-    # Single-process with optional flags off -> mathdx only
-    fft_mod.prewarm_gw_kgrid(mesh, (4, 4, 4), 1, pair_variant=0, tangential=True, include_m7=True)
-    assert [c[0] for c in calls] == ["mathdx"]
-
-    # Single-process with active_gemm & lg_project enabled
-    calls.clear()
+    # Single-process: even when callers pass include_active_gemm/lg_project=True, only real mathdx runs
     fft_mod.prewarm_gw_kgrid(
         mesh, (4, 4, 4), 1, pair_variant=0, tangential=True, include_m7=True,
         include_active_gemm=True, include_lg_project=True,
     )
-    assert [c[0] for c in calls] == ["mathdx", "active_gemm", "lg_project"]
+    assert [c[0] for c in calls] == ["mathdx"]
 
-    # Multi-process (P=9): default keeps exact K=7 targets; with active_gemm+lg_project has K=9 targets
+    # Multi-process (P=9): ALWAYS keeps exact K=7 real targets (no phantom active_gemm/lg_project!)
     # and tangential (16|4) + include_m7 (16|8) precede minimax (16|1, 16|2).
     monkeypatch.setattr(jax, "process_count", lambda: 9)
     monkeypatch.setattr(fft_mod, "cubin_cache_dir", lambda: "/tmp/fake-cubins")
@@ -391,7 +531,7 @@ def test_prewarm_gw_kgrid_enqueues_active_gemm_and_lg_project(monkeypatch):
     monkeypatch.setattr(fft_mod, "prewarm_fourier_pair", lambda _m, *a, **_kw: calls.append(("pair",) + a))
     monkeypatch.setattr(fft_mod, "_register_prewarm_coordination", lambda *_a, **_kw: None)
 
-    for with_extra, want_count in ((False, 7), (True, 9)):
+    for with_extra in (False, True):
         assigned: list[tuple] = []
         for r in range(9):
             calls.clear()
@@ -402,12 +542,9 @@ def test_prewarm_gw_kgrid_enqueues_active_gemm_and_lg_project(monkeypatch):
                 include_active_gemm=with_extra, include_lg_project=with_extra,
             )
             assigned.extend(calls)
-        assert len(assigned) == want_count
+        assert len(assigned) == 7
         kinds = [c[0] for c in assigned]
-        if with_extra:
-            assert "active_gemm" in kinds and "lg_project" in kinds
-        else:
-            assert "active_gemm" not in kinds and "lg_project" not in kinds
+        assert "active_gemm" not in kinds and "lg_project" not in kinds
         # Tangential (16|4 = 20) and m7 (16|8 = 24) MUST be ordered ahead of minimax (16|1 = 17)
         flags = [c[-1] for c in assigned if c[0] == "mathdx"]
         assert flags.index(20) < flags.index(17)
@@ -423,7 +560,7 @@ def test_compile_cache_sets_min_entry_size_and_single_kv_writer_detect(tmp_path,
     cache_dir.mkdir()
     monkeypatch.delenv("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", raising=False)
     monkeypatch.delenv("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", raising=False)
-    monkeypatch.setenv("LORRAX_JAX_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv("ISDF_JAX_CACHE_DIR", str(cache_dir))
 
     saved_ready = jcc._COMPILATION_CACHE_READY
     saved_enabled = jcc._STATE.enabled
@@ -435,6 +572,7 @@ def test_compile_cache_sets_min_entry_size_and_single_kv_writer_detect(tmp_path,
         jcc._STATE.enabled = False
         jcc._STATE.dir = ""
         jcc.ensure_jax_compile_cache()
+        assert Path(jcc._STATE.dir).is_relative_to(cache_dir), f"ISDF_JAX_CACHE_DIR not honored: {jcc._STATE.dir}"
         assert int(jax.config.jax_persistent_cache_min_entry_size_bytes) == -1
         assert float(jax.config.jax_persistent_cache_min_compile_time_secs) == 0.0
     finally:
@@ -445,6 +583,8 @@ def test_compile_cache_sets_min_entry_size_and_single_kv_writer_detect(tmp_path,
         jax.config.update("jax_persistent_cache_min_compile_time_secs", saved_secs)
 
     # _detect_cache_writer_info: 1 KV exchange, 0 peer files, 0 os.scandir calls
+    probe_dir = tmp_path / "probe_cache"
+    probe_dir.mkdir()
     kv = _FakeKV(n_ranks=2)
     scandir_calls = [0]
     orig_scandir = os.scandir
@@ -458,7 +598,7 @@ def test_compile_cache_sets_min_entry_size_and_single_kv_writer_detect(tmp_path,
     results = {}
 
     def _worker(rank: int):
-        results[rank] = jcc._detect_cache_writer_info(cache_dir, rank, 2, kv)
+        results[rank] = jcc._detect_cache_writer_info(probe_dir, rank, 2, kv)
 
     t0 = threading.Thread(target=_worker, args=(0,))
     t1 = threading.Thread(target=_worker, args=(1,))
@@ -468,7 +608,7 @@ def test_compile_cache_sets_min_entry_size_and_single_kv_writer_detect(tmp_path,
     t1.join(timeout=5.0)
     assert not t0.is_alive() and not t1.is_alive()
     assert scandir_calls[0] == 0, "1-KV writer detection must not call os.scandir"
-    assert list(cache_dir.iterdir()) == [], "1-KV writer detection must leave 0 probe/peer files"
+    assert list(probe_dir.iterdir()) == [], "1-KV writer detection must leave 0 probe/peer files"
     assert results[0] == (True, False, 0)
     assert results[1] == (False, False, 0)
 
@@ -559,6 +699,17 @@ def test_compile_cache_clean_divergence_predicate_and_top5_warm_miss(monkeypatch
         line = jcc.compile_receipt("stage2", emit=emitted.append)
         assert "real 4" in line and "cache hits 10" in line
         assert any("warm-miss top-" in m and "gw.sigma_dispatch" in m for m in emitted), f"got {emitted}"
+
+        # Cold run (delta_hits == 0, delta_compiles > 0) MUST ALSO emit top-5 compile modules!
+        emitted.clear()
+        s.receipt_mark = (0, 0.0, 0)
+        s.compiles = 2
+        s.compile_secs = 3.5
+        s.hits = 0
+        s.window_miss_modules = {"gw.chi0_panel": [2, 3.5]}
+        line_cold = jcc.compile_receipt("stage1", emit=emitted.append)
+        assert "real 2" in line_cold and "cache hits 0" in line_cold
+        assert any("cold-compile top-" in m and "gw.chi0_panel" in m for m in emitted), f"got {emitted}"
     finally:
         (
             s.proc_idx, s.n_proc, s.enabled, s._compile_client,
@@ -654,6 +805,153 @@ def test_compile_cache_writer_first_flock_dedup_and_exception_safety(tmp_path):
     tw2.join(timeout=5.0)
     tf2.join(timeout=5.0)
     assert follower_done.is_set(), "follower deadlocked after writer failure"
+
+
+def test_atomic_lru_cache_put_uses_tmp_and_os_replace_with_zero_residue(tmp_path, monkeypatch):
+    """Patched LRUCache.put writes atomically via sibling .tmp.* + os.replace and cleans up on error."""
+    from jax._src.lru_cache import LRUCache
+    from common import jax_compile_cache as jcc
+
+    jcc._install_atomic_lru_cache_put_patch()
+    assert getattr(LRUCache, "_lorrax_atomic_put_installed", False) is True
+
+    cache_dir = tmp_path / "lru_atomic"
+    cache = LRUCache(str(cache_dir), max_size=-1)
+
+    replace_calls: list[tuple[str, str]] = []
+    orig_replace = os.replace
+
+    def _spy_replace(src, dst):
+        replace_calls.append((str(src), str(dst)))
+        assert ".tmp." in os.path.basename(str(src)), f"expected sibling .tmp.*, got {src}"
+        assert os.path.dirname(str(src)) == os.path.dirname(str(dst))
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    payload = b"compiled-xla-executable-bytes" * 64
+    cache.put("key_alpha", payload)
+
+    assert len(replace_calls) == 1
+    assert cache.get("key_alpha") == payload
+    names = [p.name for p in cache_dir.iterdir()]
+    assert names == ["key_alpha-cache"], f"unexpected residue in cache_dir: {names}"
+
+    # Simulated failure during os.replace MUST unlink the sibling .tmp.* file cleanly!
+    def _fail_replace(src, dst):
+        raise OSError("simulated rename failure")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        cache.put("key_fail", b"partial-bytes")
+    names_after = [p.name for p in cache_dir.iterdir()]
+    assert names_after == ["key_alpha-cache"], f".tmp.* residue leaked after error: {names_after}"
+
+
+def test_await_writer_agreement_timeout_and_lazy_context_proxy_and_step5e_errors(monkeypatch):
+    """Verify P1-2 (_await_writer_agreement_key honors timeout_s=0 & returns False on finite timeout),
+    P0-1 (_LazyContextCompiledProxy defers ensure_traced_contexts to first __call__ while forwarding
+    .memory_analysis), and P1-1 (_open_device_leg_before_collectives only swallows FfiLibraryNotBuilt)."""
+    import contextlib
+    import distrib_la
+    import jax
+    from common import jax_compile_cache as jcc
+    from ffi.common import ffi_loader
+
+    # 1. _await_writer_agreement_key honors timeout_s=0 (no 60s cutoff) & returns False on finite timeout
+    s = jcc._STATE
+    saved = (
+        s.compile_agreement_enabled, s._compile_client,
+        s.compile_agreement_timeout_s, s.node_writer_rank,
+    )
+    seen_wait_ms: list[int] = []
+    try:
+        import ffi.common.broadcast as bcast
+        s.compile_agreement_enabled = True
+        s._compile_client = object()
+        s.node_writer_rank = 0
+        req = SimpleNamespace(occurrence=7, module_name="mod_x")
+
+        def _fake_wait(_client, _key, timeout_ms, *, what=""):
+            seen_wait_ms.append(int(timeout_ms))
+            raise TimeoutError("simulated timeout")
+
+        monkeypatch.setattr(bcast, "wait_for_key", _fake_wait)
+        s.compile_agreement_timeout_s = 0.0
+        assert jcc._await_writer_agreement_key(req, "abc") is False
+        assert seen_wait_ms[-1] == 0, f"timeout_s=0 must pass wait_ms=0, got {seen_wait_ms[-1]}"
+
+        s.compile_agreement_timeout_s = 2.5
+        assert jcc._await_writer_agreement_key(req, "abc") is False
+        assert seen_wait_ms[-1] == 2500
+    finally:
+        (
+            s.compile_agreement_enabled, s._compile_client,
+            s.compile_agreement_timeout_s, s.node_writer_rank,
+        ) = saved
+
+    # 2. compile_ahead + _LazyContextCompiledProxy
+    ensured_log: list[tuple] = []
+
+    @contextlib.contextmanager
+    def _fake_record():
+        bag = []
+        bag.append(("fake_mesh", True))
+        yield bag
+
+    monkeypatch.setattr(distrib_la, "record_traced_contexts", _fake_record, raising=False)
+    monkeypatch.setattr(
+        distrib_la, "ensure_traced_contexts",
+        lambda ctxs: ensured_log.append(tuple(ctxs)),
+        raising=False,
+    )
+
+    class _FakeCompiled:
+        def memory_analysis(self):
+            return {"temp_size_in_bytes": 1234}
+
+        def __call__(self, x):
+            return x + 1
+
+    class _FakeLowered:
+        def compiler_ir(self, *_a):
+            return None
+
+        def compile(self):
+            return _FakeCompiled()
+
+    class _FakeProgram:
+        def lower(self, *_a):
+            return _FakeLowered()
+
+    compiled = jcc.compile_ahead(_FakeProgram(), 1).result(timeout=5.0)
+    assert isinstance(compiled, jcc._LazyContextCompiledProxy)
+    assert compiled.memory_analysis() == {"temp_size_in_bytes": 1234}
+    assert ensured_log == [], ".memory_analysis() must NOT instantiate cuSOLVERMp contexts"
+    assert compiled(41) == 42
+    assert compiled(42) == 43
+    assert ensured_log == [(("fake_mesh", True),)], "ensure_traced_contexts must run ONCE on first __call__"
+
+    # 3. _open_device_leg_before_collectives swallows FfiLibraryNotBuilt ONLY
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    monkeypatch.setattr(
+        ffi_loader, "get_lib",
+        lambda _p=None: (_ for _ in ()).throw(ffi_loader.FfiLibraryNotBuilt("not built")),
+    )
+    runtime._open_device_leg_before_collectives()  # returns cleanly
+
+    monkeypatch.setattr(
+        ffi_loader, "get_lib",
+        lambda _p=None: (_ for _ in ()).throw(ffi_loader.FfiLibraryUnusable("closure mismatch")),
+    )
+    with pytest.raises(ffi_loader.FfiLibraryUnusable, match="closure mismatch"):
+        runtime._open_device_leg_before_collectives()
+
+    monkeypatch.setattr(
+        ffi_loader, "get_lib",
+        lambda _p=None: (_ for _ in ()).throw(ffi_loader.FfiAbiMismatch("abi 14 != 15")),
+    )
+    with pytest.raises(ffi_loader.FfiAbiMismatch, match="abi 14 != 15"):
+        runtime._open_device_leg_before_collectives()
 
 
 def test_ladder_extent_coarser_small_n_and_preserved_large_n():

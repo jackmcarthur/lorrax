@@ -76,7 +76,7 @@ __all__ = [
     "assert_one_mapped_mpi_runtime", "check_abi", "checkout_build_dir",
     "describe_library",
     "check_launch_libraries", "is_private_redistributable", "locate_library", "open_and_attest",
-    "refuse_private_library",
+    "refuse_private_library", "reverify_closures",
 ]
 
 BUNDLE_MANIFEST = "lorrax_ffi_bundle.json"
@@ -279,7 +279,10 @@ def _disk_sha_flock(cache_path: Path | None):
     try:
         yield True
     finally:
-        lock_fh.close()
+        try:
+            lock_fh.close()
+        except OSError:
+            pass
 
 
 def _ensure_disk_sha_loaded(*, force_reload: bool = False) -> None:
@@ -402,16 +405,20 @@ def _collect_sha_misses(
     return misses
 
 
-def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 60_000) -> bool:
+def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 15_000) -> bool:
     """Hash ``paths`` once on rank 0 and broadcast ``realpath -> (size, mtime_ns, sha256)`` via JAX KV.
 
     Peers verify each path's local ``(size, mtime_ns)`` stat signature before accepting
     rank 0's digest, gracefully falling back to local hashing on any mismatch, racy
-    timestamp, or KV failure.  Single-process or pre-distributed calls return ``False``
-    immediately with zero overhead.
+    timestamp, or KV failure.  Node-local paths (``/tmp``, ``/dev/shm``, local scratch)
+    are skipped so peers never wait on rank 0 for fast local tmpfs files or node-divergent
+    mtimes.  Single-process or pre-distributed calls return ``False`` immediately.
     """
     ctx = _distributed_kv_context()
     if ctx is None or not paths:
+        return False
+    shared_paths = [p for p in paths if not _is_node_local_path(p)]
+    if not shared_paths:
         return False
     proc_idx, _n_proc, client = ctx
     kv_key = f"lorrax/native_closure/sha256/v1/{scope}"
@@ -420,10 +427,11 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 60_0
             return True
     if proc_idx == 0:
         payload: dict[str, list] = {}
+        published = False
         try:
-            _prefetch_sha256_local(paths)
+            _prefetch_sha256_local(shared_paths)
             seen: set[str] = set()
-            for p in paths:
+            for p in shared_paths:
                 try:
                     sig = _stat_sig(p)
                 except OSError:
@@ -440,15 +448,18 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 60_0
                 kv_key,
                 json.dumps(payload, separators=(",", ":")).encode("utf-8"),
             )
+            published = True
             with _SHA_LOCK:
                 _KV_SHA_SYNCED.add(kv_key)
             return True
         except Exception:                                     # noqa: BLE001
-            try:
-                client.key_value_set_bytes(kv_key, b"ERR")
-            except (RuntimeError, OSError, ValueError):
-                pass
             return False
+        finally:
+            if not published:
+                try:
+                    client.key_value_set_bytes(kv_key, b"ERR")
+                except (RuntimeError, OSError, ValueError):
+                    pass
 
     try:
         raw = client.blocking_key_value_get_bytes(kv_key, int(timeout_ms))
@@ -464,7 +475,7 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 60_0
         return False
 
     disk_updates: dict[str, str] = {}
-    for p in paths:
+    for p in shared_paths:
         try:
             sig = _stat_sig(p)
         except OSError:
@@ -495,15 +506,22 @@ def _kv_sync_sha256(paths: Sequence[Path], *, scope: str, timeout_ms: int = 60_0
     return True
 
 
-def _prefetch_sha256(paths: Sequence[Path], *, sync_scope: str | None = None) -> None:
-    """Hash uncached closure files once globally (JAX KV) or once per node under flock.
+def _prefetch_sha256(
+    paths: Sequence[Path],
+    *,
+    sync_scope: str | None = None,
+    kv_sync: bool = False,
+) -> None:
+    """Hash uncached closure files once globally (opt-in JAX KV) or once per node under flock.
 
-    When JAX distributed is live and ``sync_scope`` is given, rank 0 hashes once
-    and broadcasts ``realpath -> (size, mtime_ns, sha256)`` over the coordination KV
-    store so peers verify local stat metadata without streaming 1.5 GB+ over CFS/DVS.
-    Otherwise falls back to node-local ``flock`` + 4-thread parallel hashing.
+    When ``kv_sync=True`` (strictly collective startup ``open_and_attest``),
+    JAX distributed is live, and ``sync_scope`` is given, rank 0 hashes shared-FS
+    paths once and broadcasts ``realpath -> (size, mtime_ns, sha256)`` over the
+    coordination KV store so peers verify local stat metadata without streaming
+    1.5 GB+ over CFS/DVS.  Non-collective callers keep ``kv_sync=False`` and use
+    node-local ``flock`` + 4-thread parallel hashing with zero peer KV waits.
     """
-    if sync_scope is not None:
+    if kv_sync and sync_scope is not None:
         _kv_sync_sha256(paths, scope=sync_scope)
     _prefetch_sha256_local(paths)
 
@@ -721,14 +739,17 @@ def _discover_manifest(path: Path) -> Path | None:
 
 
 def _read_bundle(manifest: Path, *, expected_abi: int,
-                 unusable_cls: Type[OSError]) -> BundleAttestation:
+                 unusable_cls: Type[OSError],
+                 kv_sync: bool = False) -> BundleAttestation:
     with _STATE_LOCK:
         return _read_bundle_locked(manifest, expected_abi=expected_abi,
-                                   unusable_cls=unusable_cls)
+                                   unusable_cls=unusable_cls,
+                                   kv_sync=kv_sync)
 
 
 def _read_bundle_locked(manifest: Path, *, expected_abi: int,
-                        unusable_cls: Type[OSError]) -> BundleAttestation:
+                        unusable_cls: Type[OSError],
+                        kv_sync: bool = False) -> BundleAttestation:
     cache_key = (os.path.realpath(manifest), int(expected_abi))
     cached = _BUNDLE_CACHE.get(cache_key)
     if cached is not None:
@@ -800,7 +821,11 @@ def _read_bundle_locked(manifest: Path, *, expected_abi: int,
                             unusable_cls=unusable_cls))
             except OSError:
                 pass
-    _prefetch_sha256(prefetch_paths, sync_scope=f"bundle:{bundle_id[:16]}")
+    _prefetch_sha256(
+        prefetch_paths,
+        sync_scope=f"bundle:{bundle_id[:16]}",
+        kv_sync=kv_sync,
+    )
     paths: dict[str, Path] = {}
     hashes: dict[str, str] = {}
     for platform in sorted(records):
@@ -1374,7 +1399,8 @@ def closure_record_path(leg: str | Path) -> Path:
 
 def read_checkout_closure(leg: Path, platform: str, *,
                           unusable_cls: Type[OSError] = LibraryUnusable,
-                          build_hint: str = "") -> ClosureRecord:
+                          build_hint: str = "",
+                          kv_sync: bool = False) -> ClosureRecord:
     """The record an unsealed leg's build wrote beside it.  No record, an old
     schema, or a record for other bytes refuses: a leg whose dependencies were
     not recorded cannot be enforced, so it does not load."""
@@ -1398,7 +1424,11 @@ def read_checkout_closure(leg: Path, platform: str, *,
             continue
         if st.st_size == e.bytes and (not e.mtime_ns or st.st_mtime_ns != e.mtime_ns):
             sync_paths.append(e.path)
-    _prefetch_sha256(sync_paths, sync_scope=f"closure:{platform}:{record.digest[:16]}")
+    _prefetch_sha256(
+        sync_paths,
+        sync_scope=f"closure:{platform}:{record.digest[:16]}",
+        kv_sync=kv_sync,
+    )
     actual = _sha256(leg)
     if actual != record.leg_sha256:
         raise _gate(unusable_cls, f"stale closure record {side}: it was written "
@@ -1431,10 +1461,7 @@ def check_record_files(record: ClosureRecord, *,
         if not e.mtime_ns or st.st_mtime_ns != e.mtime_ns:
             to_hash.append(e)
     if hasher is None and to_hash:
-        _prefetch_sha256(
-            [e.path for e in to_hash],
-            sync_scope=f"record:{record.platform}:{record.digest[:16]}",
-        )
+        _prefetch_sha256([e.path for e in to_hash])
     hash_fn = hasher or _sha256
     for e in to_hash:
         if hash_fn(e.path) != e.sha256:
@@ -1802,9 +1829,16 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
     family an already-enforced leg answers for (merged by the same rule the gate
     applies).  Handles stay open for the life of the process.
 
-    When any library lives on a shared/non-node-local filesystem (e.g. CFS/DVS),
-    acquires a node-local ``flock`` around ``dlopen`` so local rank 0 populates
-    the OS page cache cleanly instead of triggering a 4x-16x DVS read storm.
+    Before ``dlopen``, inspects live mapped objects: for any ``role == "process"``
+    entry whose family is already mapped at a different path with byte-identical
+    SHA-256 (e.g. a node-local ``stage-venv`` copy), skips the duplicate ``dlopen``
+    so ``check_closure_mapping`` sees the single valid copy (still refusing if
+    SHA-256 differs or >1 copy exists).
+
+    When any unmapped library lives on a shared/non-node-local filesystem (e.g.
+    CFS/DVS), serializes ONLY the first cold-node pass via a node-local ``flock``
+    and warm marker (``/tmp/lorrax-<uid>/dlopen_warm_<digest>``) so local rank 0
+    populates the OS page cache cleanly and warm peer ranks load in parallel.
     """
     key = f"closure:{record.leg}"
     with _STATE_LOCK:
@@ -1812,22 +1846,81 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
             return
         _merge_expectations(_in_dlopen_order([*_enforced_records(), record]), unusable_cls)
         prior = _merge_expectations(_enforced_records(), unusable_cls)
-        to_open = [
+        raw_to_open = [
             e for e in record.entries
             if e.family not in prior and e.role != "attest"
         ]
-        needs_lock = any(not _is_node_local_path(e.path) for e in to_open)
-        lock_cm = _node_local_flock("native_dlopen_v1.lock") if needs_lock else contextlib.nullcontext()
-        handles: list[ctypes.CDLL] = []
-        with lock_cm:
+        live_by_family: dict[str, list[Path]] = {}
+        live_realpaths: set[str] = set()
+        if sys.platform.startswith("linux") and raw_to_open:
+            live_sonames = _mapped_sonames()
+            for mpath, soname in live_sonames.items():
+                mp = Path(mpath)
+                live_realpaths.add(os.path.realpath(mp))
+                live_by_family.setdefault(library_family(soname), []).append(mp)
+
+        to_open: list[ClosureEntry] = []
+        for e in raw_to_open:
+            if e.role == "process":
+                mapped_copies = live_by_family.get(e.family, ())
+                if len(mapped_copies) == 1:
+                    got = mapped_copies[0]
+                    if not _same_path(got, e.path):
+                        try:
+                            same_bytes = (_sha256(got) == e.sha256)
+                        except OSError:
+                            same_bytes = False
+                        if same_bytes:
+                            continue
+            to_open.append(e)
+
+        unmapped_shared = [
+            e for e in to_open
+            if not _is_node_local_path(e.path)
+            and os.path.realpath(e.path) not in live_realpaths
+        ]
+        cache_path = _disk_sha_cache_path() if unmapped_shared else None
+        warm_marker = (
+            cache_path.with_name(
+                f"dlopen_warm_{hashlib.sha256(record.digest.encode('utf-8')).hexdigest()[:16]}"
+            )
+            if cache_path is not None else None
+        )
+        needs_lock = bool(unmapped_shared) and (
+            warm_marker is None or not warm_marker.is_file()
+        )
+
+        def _open_entries() -> list[ctypes.CDLL]:
+            opened: list[ctypes.CDLL] = []
             for e in to_open:
                 try:
-                    handles.append(ctypes.CDLL(str(e.path), mode=ctypes.RTLD_GLOBAL))
+                    opened.append(ctypes.CDLL(str(e.path), mode=ctypes.RTLD_GLOBAL))
                 except OSError as exc:
                     raise _gate(unusable_cls, f"{e.path} (recorded for {e.soname} in "
                                 f"{record.origin}) failed to load: {exc}",
                                 "every recorded library loadable", _rebuild_fix(record.leg)
                                 ) from exc
+            return opened
+
+        handles: list[ctypes.CDLL] | None = None
+        if needs_lock:
+            with _node_local_flock("native_dlopen_v1.lock") as locked:
+                if not (warm_marker is not None and warm_marker.is_file()):
+                    handles = _open_entries()
+                    if locked and warm_marker is not None:
+                        tmp = warm_marker.with_name(
+                            f"{warm_marker.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+                        )
+                        try:
+                            tmp.write_text("1\n", encoding="utf-8")
+                            os.replace(tmp, warm_marker)
+                        except OSError:
+                            try:
+                                tmp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+        if handles is None:
+            handles = _open_entries()
         _PRIVATE_HANDLES[key] = tuple(handles)
 
 
@@ -1885,38 +1978,63 @@ def check_launch_libraries(names: Sequence[str], ld_library_path: str, *,
                     remedy or "put the recorded file under that name first on LD_LIBRARY_PATH")
 
 
+def _reverify_locked() -> dict[str, tuple[Path, str]]:
+    """Re-run closure verification against live ``/proc/self/maps`` (caller holds ``_STATE_LOCK``)."""
+    if not _ENFORCED:
+        return {}
+    mapped = _mapped_sonames()
+    verified = check_closure_mapping(_enforced_records(), mapped)
+    all_reverified = True
+    for enf in _ENFORCED.values():
+        mine = {e.family for e in enf.record.entries}
+        prior_verified = dict(enf.verified or {})
+        late = {e.family: e for e in enf.record.entries
+                if e.role == "attest" and e.family in verified
+                and e.family not in prior_verified}
+        updated = {**prior_verified,
+                   **{f: v for f, v in verified.items() if f in mine}}
+        if updated != prior_verified:
+            enf.verified = updated
+            enf.identity = _record_identity(enf.record, updated)
+        enf.reverified = all(e.family in updated for e in enf.record.entries)
+        if not enf.reverified:
+            all_reverified = False
+        if late:
+            print(f"[lorrax native] closure {enf.record.platform} re-verified: "
+                  + " ".join(_identity_item(e, verified[f]) for f, e in sorted(late.items())),
+                  file=sys.stderr, flush=True)
+    _REVERIFIED[0] = all_reverified
+    return verified
+
+
+def reverify_closures() -> dict[str, tuple[Path, str]]:
+    """Re-verify every enforced leg's dependency closure against live ``/proc/self/maps``.
+
+    Safe to call after collectives / mesh warm-up (Step 7 ``prepare_mesh``) so
+    libraries dlopened by NCCL/RCCL/OFI (``aws-ofi-nccl``, ``librccl.so``,
+    ``libcudart.so``) are attested before physics runs.  Fast (~1-2 ms thanks
+    to :data:`_SONAME_CACHE`).
+    """
+    with _STATE_LOCK:
+        return _reverify_locked()
+
+
 def native_closure_identity(platform: str | None = None) -> str:
     """Stable SHA-256 over the enforced leg's recorded closure (paths and
     content hashes) and the files verified mapped for it.
 
     Computed when the leg's enforcement passes and cached; the first call
-    re-runs the gate on the live maps once, so a library mapped after the leg
-    opened (and before any cache is keyed) is still refused.  ``platform`` is a
-    :data:`lxkit.legs.LEGS` key; ``None`` combines every enforced leg.  Raises
-    :class:`ClosureNotEnforced` when the leg has not been opened.
+    re-runs the gate on the live maps once (and continues re-checking while
+    any ``role="attest"`` library remains unmapped), so a library mapped after
+    the leg opened (and before any cache is keyed) is still refused.
+    ``platform`` is a :data:`lxkit.legs.LEGS` key; ``None`` combines every
+    enforced leg.  Raises :class:`ClosureNotEnforced` when the leg has not been
+    opened.
     """
     with _STATE_LOCK:
         if _ENFORCED and (not _REVERIFIED[0]
                           or any(not e.reverified for e in _ENFORCED.values())):
-            mapped = _mapped_sonames()
-            verified = check_closure_mapping(_enforced_records(), mapped)
-            _REVERIFIED[0] = True
-            for enf in _ENFORCED.values():
-                enf.reverified = True
-                mine = {e.family for e in enf.record.entries}
-                prior_verified = dict(enf.verified or {})
-                late = {e.family: e for e in enf.record.entries
-                        if e.role == "attest" and e.family in verified
-                        and e.family not in prior_verified}
-                updated = {**prior_verified,
-                           **{f: v for f, v in verified.items() if f in mine}}
-                if updated != prior_verified:
-                    enf.verified = updated
-                    enf.identity = _record_identity(enf.record, updated)
-                if late:
-                    print(f"[lorrax native] closure {enf.record.platform} re-verified: "
-                          + " ".join(_identity_item(e, verified[f]) for f, e in sorted(late.items())),
-                          file=sys.stderr, flush=True)
+            _reverify_locked()
         if platform is None:
             if not _ENFORCED:
                 raise ClosureNotEnforced("no native leg has been opened and enforced")
@@ -2144,6 +2262,7 @@ def open_and_attest(
     build_hint: str,
     strict_unstamped: bool = False,
     prefer_process_hdf5: bool = True,
+    kv_sync: bool = True,
     unusable_cls: Type[OSError] = LibraryUnusable,
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
@@ -2154,6 +2273,7 @@ def open_and_attest(
             abi_symbols=abi_symbols, build_hint=build_hint,
             strict_unstamped=strict_unstamped,
             prefer_process_hdf5=prefer_process_hdf5,
+            kv_sync=kv_sync,
             unusable_cls=unusable_cls,
             mismatch_cls=mismatch_cls)
 
@@ -2167,6 +2287,7 @@ def _open_and_attest_locked(
     build_hint: str,
     strict_unstamped: bool = False,
     prefer_process_hdf5: bool = True,
+    kv_sync: bool = True,
     unusable_cls: Type[OSError] = LibraryUnusable,
     mismatch_cls: Type[OSError] = NativeAbiMismatch,
 ) -> tuple[ctypes.CDLL, Path]:
@@ -2190,7 +2311,7 @@ def _open_and_attest_locked(
         _prefer_process_hdf5(unusable_cls=unusable_cls)
     manifest = _discover_manifest(selected)
     att = (_read_bundle(manifest, expected_abi=expected_abi,
-                        unusable_cls=unusable_cls)
+                        unusable_cls=unusable_cls, kv_sync=kv_sync)
            if manifest is not None else None)
     if att is not None and not _same_file(selected, att.libraries[platform]):
         raise unusable_cls(
@@ -2201,7 +2322,8 @@ def _open_and_attest_locked(
     else:
         record = read_checkout_closure(selected, platform,
                                        unusable_cls=unusable_cls,
-                                       build_hint=build_hint)
+                                       build_hint=build_hint,
+                                       kv_sync=kv_sync)
     check_record_files(record, unusable_cls=unusable_cls, build_hint=build_hint)
     _preload_closure(record, unusable_cls)
     try:
@@ -2255,17 +2377,13 @@ def _open_and_attest_locked(
     enforced.origin = origin
     enforced.expected_abi = expected_abi
     enforced.strict_unstamped = strict_unstamped or att is not None
-    # Step 5e just parsed /proc/self/maps and verified every recorded family in
-    # ``live_sonames``.  When no unmapped ``attest`` entries remain, memoize
-    # ``reverified=True`` so Step 6's immediate ``native_closure_identity`` call
-    # skips a redundant second ``/proc/self/maps`` + ``realpath`` scan.
-    all_verified = all(e.family in (enforced.verified or {}) for e in record.entries)
-    if all_verified:
-        enforced.reverified = True
+    # Leave enforced.reverified = False and _REVERIFIED[0] = False so post-Step-5e
+    # and post-Step-7 libraries (e.g. aws-ofi-nccl, librccl.so, libcudart.so
+    # dlopened during nccl_warmup) are ALWAYS attested by reverify_closures() /
+    # native_closure_identity().
     _ENFORCED[selected] = enforced
     _PLATFORM_LEG[platform] = selected
-    if all_verified and all(e.reverified for e in _ENFORCED.values()):
-        _REVERIFIED[0] = True
+    _REVERIFIED[0] = False
     _announce_loaded(selected, origin, att)
     _announce_closure(enforced)
     return lib, origin

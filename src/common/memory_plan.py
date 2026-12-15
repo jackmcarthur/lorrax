@@ -779,14 +779,36 @@ def _evaluate_gw_stage_model(
             diagrams=diagrams_s,
             static_photon=bool(bispinor),
             nk_full=nk, eager_head_fold=True,
+            linalg=layout,
+            tiles_mesh=tiles_mesh,
         )
         scr_host_staged = (scr_plan.mode == "host_staged")
 
     # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), mu-batch, 1-q V(q), Coulomb check
     # Unified coulomb_sqrt (eigh) route shared between Stage 2 zeta B and the LA route table.
+    # Model round-chunked local-batch (k_fit <= q_per_rank matrices/rank per round, 0 B
+    # cuSOLVERMp ctx) instead of forcing 1-round q_per_rank * 5.5 * n^2.
     single_eigh_ws = float(5.5 * n2)
-    coul_local_ws = float(max(1, q_per_rank) * 5.5 * n2)
-    fac_core_loc = F + 2.0 * QM + coul_local_ws
+    coul_base_res = F + 2.0 * QM
+    coul_res_avail = budget - coul_base_res
+    coul_res_k_fit = (
+        max(1, min(max(1, q_per_rank), int(coul_res_avail // max(single_eigh_ws, 1.0))))
+        if (single_eigh_ws > 0.0 and coul_res_avail >= single_eigh_ws)
+        else 0
+    )
+    coul_local_host = False
+    if coul_res_k_fit >= 1:
+        coul_local_ws = float(coul_res_k_fit) * single_eigh_ws
+        fac_core_loc = coul_base_res + coul_local_ws
+    elif (not is_cpu) and (nq > 1) and (F + single_eigh_ws + 2.0 * n2 <= budget):
+        _host_per_k = single_eigh_ws + 2.0 * n2
+        _k_host = max(1, min(max(1, q_per_rank), int((budget - F) // max(_host_per_k, 1.0))))
+        coul_local_ws = float(_k_host) * single_eigh_ws
+        fac_core_loc = F + float(_k_host) * _host_per_k
+        coul_local_host = True
+    else:
+        coul_local_ws = float(max(1, q_per_rank)) * single_eigh_ws
+        fac_core_loc = coul_base_res + coul_local_ws
     cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
     # Wave 28F: CUDA cuSOLVERMp in-place buffer donation eliminates the 2*M
     # C++ transpose scratch on 1-q face eigh (4*M vs 6*M on ROCm/CPU).
@@ -801,18 +823,27 @@ def _evaluate_gw_stage_model(
         (F + dist_eigh_extra + M) if fac_dist_1q_host else fac_core_dist_res
     )
     coul_local_ok = (
-        tiles_mesh
+        layout != "distributed"
+        and tiles_mesh
         and fac_core_loc <= budget
         and not (nq < ranks and single_eigh_ws > single_dist_thresh)
     )
     if coul_local_ok:
-        coul_reason = f"fits budget (<= {fmt_gb(budget)})"
+        if coul_local_host:
+            coul_reason = f"host local-batch (<= {fmt_gb(budget)})"
+        elif coul_res_k_fit < max(1, q_per_rank):
+            n_rds = (max(1, q_per_rank) + coul_res_k_fit - 1) // coul_res_k_fit
+            coul_reason = f"fits budget ({n_rds} rds <= {fmt_gb(budget)})"
+        else:
+            coul_reason = f"fits budget (<= {fmt_gb(budget)})"
+    elif layout == "distributed":
+        coul_reason = "linalg=distributed"
     elif not tiles_mesh:
         coul_reason = "mu not divisible by mesh"
     elif nq < ranks and single_eigh_ws > single_dist_thresh:
         coul_reason = "nq < P, ws > 3 GiB"
     else:
-        coul_reason = f"ws {fmt_gb(coul_local_ws)} > budget"
+        coul_reason = f"ws {fmt_gb(single_eigh_ws)} > budget"
     coul_route = "local-batch" if coul_local_ok else "distributed-face"
     coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
 
@@ -987,7 +1018,8 @@ def _evaluate_gw_stage_model(
         c_host_stream = bool(
             (not is_cpu)
             and (nq > 1)
-            and (b_host_staged or _fac_needs_1q or c_q_disk_spill or _t3_promoted)
+            and (b_host_staged or _fac_needs_1q or c_q_disk_spill or _t3_promoted
+                 or (coul_local_ok and coul_local_host))
         )
 
         load_tmp = min(3.0 * PsiG, 2.0 * tile)
@@ -996,17 +1028,25 @@ def _evaluate_gw_stage_model(
             "ISDF psi(G) load (host stream)" if psi_dev == 0.0
             else "ISDF psi(G) load (chunked)"
         )
-        cct_ws = min((nk + n_par) * (ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
-        # Wave 27D: when b_host_staged=True, CCT streams C_q tiles directly to QHostSpill
-        # without ever materializing full QM on GPU (GPU peak is F + cct_ws).
-        cct_core = (F + cct_ws) if c_host_stream else (F + QM + cct_ws)
-        cct_lbl = "zeta C_q host-stream" if c_host_stream else "zeta C_q column-tiled"
         # Align PsiG spill check with runtime isdf_fitting._cct_factor_peak_bytes.
         cct_factor_peak = _cct_factor_peak_bytes(
             nq, mu, px, py, (0,), b_host_staged=c_host_stream,
         )
         psi_cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + cct_factor_peak) > 0.75 * budget)
         cct_psi = 0.0 if psi_cct_spill else psi_dev
+        cct_base = cct_psi + F + (0.0 if c_host_stream else QM)
+        cct_per_col = c128 * max(1, mu // px) * (2.0 * n_par * (min(ns, 2) ** 2) + nq)
+        cct_tile_cap = max(4.0 * tile, 2.0 * M)
+        # Runtime _cct_column_sizing caps tile work at min(room_for_tile, tile_work_cap)
+        # so tight budgets (e.g. 4.5 GB) never reserve 4 * 1 GiB above F + QM.
+        if budget > cct_base:
+            cct_room_target = (0.85 * budget - cct_base) if (0.85 * budget > cct_base) else (budget - cct_base)
+            cct_tile_cap = min(cct_tile_cap, max(cct_per_col, cct_room_target))
+        cct_ws = min((nk + n_par) * (ns ** 2) * M + F, cct_tile_cap)
+        # Wave 27D: when b_host_staged=True, CCT streams C_q tiles directly to QHostSpill
+        # without ever materializing full QM on GPU (GPU peak is F + cct_ws).
+        cct_core = (F + cct_ws) if c_host_stream else (F + QM + cct_ws)
+        cct_lbl = "zeta C_q host-stream" if c_host_stream else "zeta C_q column-tiled"
         cct_b = cct_psi + cct_core
         fac_loc_b = cct_psi + fac_core_loc
         fac_dist_b = cct_psi + fac_core_dist
@@ -1032,7 +1072,10 @@ def _evaluate_gw_stage_model(
         if coul_local_ok:
             factor_b = fac_loc_b
             factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
-            factor_lbl = "zeta B eigh (local 5.5*n2)"
+            factor_lbl = (
+                "zeta B eigh (host local-batch)" if coul_local_host
+                else "zeta B eigh (local 5.5*n2)"
+            )
         else:
             factor_b = fac_dist_b
             factor_scale = "O(1)"
@@ -1142,9 +1185,15 @@ def _evaluate_gw_stage_model(
             )
             st_inv["zeta factor B"] = (
                 ("local", inv._p(
-                    "zeta factor", cct_psi + F + QM, coul_local_ws + QM,
-                    "faces + C" if psi_cct_spill else "psi(G) slice + faces + C",
-                    f"5.5 whole mu^2 per q owner + B [{trace}]", ranks)),
+                    "zeta factor",
+                    (cct_psi + F) if coul_local_host else (cct_psi + F + QM),
+                    max(0.0, fac_core_loc - F) if coul_local_host else (coul_local_ws + QM),
+                    ("faces (C/B host local-batch)" if coul_local_host
+                     else ("faces + C" if psi_cct_spill else "psi(G) slice + faces + C")),
+                    (f"host-staged local-batch 5.5*n^2 (0 B ctx) [{trace}]"
+                     if coul_local_host
+                     else f"5.5 whole mu^2 per q owner + B [{trace}]"),
+                    ranks)),
                 ("distributed", inv._p(
                     "zeta factor",
                     fac_dist_ops,
@@ -1266,9 +1315,19 @@ def _evaluate_gw_stage_model(
             )
         dyson_local_ws = max(0.0, dyson_local_total - res_s1_bytes)
         dyson_local_ok = (
-            tiles_mesh
+            layout != "distributed"
+            and tiles_mesh
             and dyson_local_ws <= room
             and not (n_q_scr < ranks and single_eigh_ws > single_dist_thresh)
+        )
+        dyson_t2_local_ws = 3.0 * M + 5.0 * n2
+        dyson_t2_local_total = beside_b + dyson_t2_local_ws
+        dyson_t2_local_ok = (
+            scr_host_staged
+            and layout != "distributed"
+            and tiles_mesh
+            and not (n_q_scr < ranks and single_eigh_ws > single_dist_thresh)
+            and dyson_t2_local_total <= budget
         )
         dyson_t2_raw = (float(scr_plan.dyson_t2_bytes) + bisp_extra_v) if scr_plan is not None else 0.0
         dyson_host_live = float(scr_plan.host_bytes) if scr_plan is not None else 0.0
@@ -1277,14 +1336,23 @@ def _evaluate_gw_stage_model(
         # When Dyson would hard-OOM GPU (> budget), allow up to vacate_host_cap (matching eigh).
         dyson_vacate_cap = vacate_host_cap if (dyson_t2_raw > budget) else host_share
         dyson_vacate_f = (
-            scr_host_staged and (not dyson_local_ok) and (not bispinor)
+            scr_host_staged and (not dyson_t2_local_ok) and (not dyson_local_ok) and (not bispinor)
             and _should_vacate_f(dyson_t2_raw, dyson_vacate_cap, dyson_host_live)
         )
         lu_ws_t2_eff = lu_ws_t2
         if dyson_vacate_f and _query_lu_ws is not None:
             lu_ws_t2_eff = _query_lu_ws(2, ar_override=budget)
         staged_lu_ok = lu_ws_t2_eff is not None
-        if scr_host_staged and (not dyson_local_ok) and staged_lu_ok:
+        dyson_ws_shown = dyson_local_ws
+        if dyson_t2_local_ok:
+            w_dyson_b = dyson_t2_local_total
+            w_dyson_scale = "O(P)" if (ranks > 1 and n_q_scr <= ranks) else "O(1)"
+            w_dyson_lbl = "host Dyson T2 local-batch (5*n2)"
+            dyson_route = "local-batch"
+            dyson_reason = f"host-staged T2 local-batch (<= {fmt_gb(budget)})"
+            dyson_ws_shown = dyson_t2_local_ws
+            s3_host_extra = max(s3_host_extra, dyson_host_live)
+        elif scr_host_staged and (not dyson_local_ok) and staged_lu_ok:
             if dyson_vacate_f:
                 lu_new = float(lu_ws_t2_eff.at(ranks)) if lu_ws_t2_eff is not None else 0.0
                 vac_budget = max(0.0, budget - bisp_extra_f - bisp_extra_v)
@@ -1358,7 +1426,7 @@ def _evaluate_gw_stage_model(
             host_peak_bytes=(None if is_cpu else float(inv.HOST_BASE + s3_host_extra)),
         ))
         routes.append(RouteEstimate(
-            "sample_dyson (LU)", f"({nq},{mu_eff},{mu_eff})", dyson_local_ws, dyson_route, dyson_reason
+            "sample_dyson (LU)", f"({nq},{mu_eff},{mu_eff})", dyson_ws_shown, dyson_route, dyson_reason
         ))
         if build_inventory:
             v_src = "faces (V_q on host)" if scr_host_staged else "V(q) + faces"
@@ -1370,7 +1438,15 @@ def _evaluate_gw_stage_model(
                  (f"chi0 streamed directly to IBZ QHostSpill (0 B slice) [{trace}]"
                   if chi_to_host else f"IBZ-sliced chi0 (QM) [{trace}]"))
             beside_p = inv._p("W", beside_b, 0.0, "faces", "", ranks)
-            if scr_host_staged and staged_lu_ok:
+            if dyson_t2_local_ok:
+                t2_local_price = _lx_mem.Price(
+                    operands=_lx_mem.Term(float(beside_b), source="faces (host-staged T2 local-batch)"),
+                    xla=_lx_mem.Term(
+                        float(dyson_t2_local_ws),
+                        source="host-staged T2 local-batch Dyson (3*M + 5*n^2, 0 B ctx)"),
+                    ranks=ranks, label="W")
+                st_inv["W"] = (("local", t2_local_price),)
+            elif scr_host_staged and staged_lu_ok:
                 beside_eff = (bisp_extra_f + bisp_extra_v) if dyson_vacate_f else beside_b
                 staged_w_tot = float(w_dyson_b)
                 lu_t2_at_p = float(lu_ws_t2_eff.at(ranks))
@@ -1411,7 +1487,9 @@ def _evaluate_gw_stage_model(
         # 4. Pole fit (only tangential)
         if is_tangential:
             r_est, ritz_1q_ws = tangential_stage4_ritz_1q_ws(mu, px, py)
-            ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
+            # Local constructor runs parent_batch = P = 1 parent/rank per round (single_ws),
+            # not all q_per_rank parents concurrently.
+            ritz_local_ws = float((10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
             ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
             if mu > 256:
                 ritz_face_ws = max(ritz_face_ws, ritz_1q_ws)
@@ -1427,7 +1505,7 @@ def _evaluate_gw_stage_model(
             )
             if ritz_local_ok:
                 s4_bytes = s4_base + ritz_local_ws
-                s4_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
+                s4_tensor = "local Gram/Ritz [1/rank,R,R]"
                 ritz_route, ritz_reason = "local-batch", "fits room (1 a2a in/out)"
             elif is_scalar_tangential:
                 # Wave 29 Seam C: 1-q streamed H_pinv + face_batch=1 + F-vacation if tight.

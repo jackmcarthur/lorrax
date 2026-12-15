@@ -233,7 +233,7 @@ def whole_parent_execution(price, *, ledger, carry=0, site="tangential whole par
         ('local', dataclasses.replace(ledger.price(row), whole=int(whole))),
         ('face', lambda: ledger.price(aggregate('face'))
          + memory.Price(outside=memory.contexts()))),
-        row['available_device_bytes_per_rank'])
+        int(row['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank))
     if execution not in prices:
         aggregate(execution)
     return (execution, *prices[execution])
@@ -365,7 +365,8 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
             ('local', dataclasses.replace(ledger.price(max(rows, key=lambda r: r['aggregate_bytes_per_rank'])),
                                           whole=int(side))),
             ('face', memory.Price(outside=memory.contexts()))),
-            rows[0]['available_device_bytes_per_rank'], detail=True))
+            int(rows[0]['available_device_bytes_per_rank']) + int(ledger.baseline_bytes_per_rank),
+            detail=True))
         return decision['route'] == 'local'
     receipt = dict(requested_layout=(getattr(resolution, 'layout', 'auto') if resolution is not None else 'auto'),
                    conservative_pencil_side=side,
@@ -1033,9 +1034,11 @@ def staged_scalar_bytes(*, parents, ranks, side, carrier, packed, ordered, infin
 
 
 def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, nq, ordered,
-                            carrier=None, infinity_width=0, held=0, selection=None, max_width=None):
-    """Largest balanced whole-mesh parent batch ``<= min(nq, P, max_width)`` whose selection and
-    staged reduction stacks fit the ledger, priced purely from shapes (zero XLA compiles).
+                            carrier=None, infinity_width=0, held=0, selection=None, max_width=None,
+                            held_batch: int = 1):
+    """Largest balanced whole-mesh parent batch ``<= min(nq, P, max_width)`` whose selection,
+    staged reduction stacks, and model-phase pricing fit the ledger, priced purely from shapes
+    (zero XLA compiles).
 
     Returns ``(width, receipt)`` compatible with :func:`face_batch_width` and
     :func:`route_summary`.
@@ -1049,12 +1052,22 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
                                  upstream=upstream, execution='face')
     local_n = _local_eigenplan(mesh, n)
     n_dense = max(1, int((selection or {}).get('sample_batch', 1)))
+    n_held = max(1, int(held_batch))
     req_str = str(getattr(resolution, 'eigh_backend', 'auto') if resolution is not None else 'auto').strip().lower()
     req_backend = req_str if req_str in ("cusolvermp", "scalapack", "elpa") else None
     whole_ok = ranks > 1 and req_str != "off"
     width = min(nq_i, ranks)
     if max_width is not None:
         width = min(width, max(1, int(max_width)))
+    mesh_plan_cache: list = []
+
+    def _get_mesh_plan_n():
+        if not mesh_plan_cache:
+            try:
+                mesh_plan_cache.append(_mesh_eigh(mesh, n, req_str))
+            except RuntimeError:
+                mesh_plan_cache.append(None)
+        return mesh_plan_cache[0]
 
     def _local_eigh_fits(nb_eigh, m):
         return distrib_la.decide_route(
@@ -1063,19 +1076,36 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
             requested=req_str, backend=req_backend, record=False,
         ).local_batch
 
+    def _eigh_ws_n(nb_eigh: int) -> int:
+        if _local_eigh_fits(nb_eigh, n):
+            return int(distrib_la.eigh_stack_bytes(
+                local_n, (int(nb_eigh), n, n), np.complex128, phase="first"))
+        mp = _get_mesh_plan_n()
+        if mp is not None:
+            return int(distrib_la.eigh_stack_bytes(
+                mp, (int(nb_eigh), n, n), np.complex128, phase="first"))
+        return int(-(-4 * 16 * n * n // ranks))
+
+    model_side = min(int(side), int(carrier)) if carrier is not None else int(side)
+
     def _eval(w):
         budget.batch_width, budget.program_bytes, budget.resharded_eigh_scratch = w, 0, 0
         prior_outputs = (int(held) * (((nq_i - 1) // w) * w) + nq_i - 1) // nq_i
+        model_ws = _eigh_ws_n(w)
+        budget.native_queries[("eigh", ((int(w), n, n),))] = int(model_ws)
         sel_row = None
         if selection is not None:
             sel_res = budget.resident_quote(side, phase='selection', **selection)['resident_bytes_per_rank']
-            sel_ws = (
-                distrib_la.eigh_stack_bytes(local_n, (w * n_dense, n, n), np.complex128, phase="first")
-                if _local_eigh_fits(w * n_dense, n) else -(-4 * 16 * n * n // ranks)
-            )
+            sel_ws = max(model_ws, _eigh_ws_n(w * n_dense))
             sel_row = ledger.preview(
                 resident_bytes_per_rank=sel_res + prior_outputs,
                 workspace_bytes_per_rank=sel_ws, concurrent_with=upstream)
+        model_res = budget.resident_quote(
+            model_side, phase='model', sample_batch=n_held,
+        )['resident_bytes_per_rank']
+        model_row = ledger.preview(
+            resident_bytes_per_rank=model_res + prior_outputs,
+            workspace_bytes_per_rank=model_ws, concurrent_with=upstream)
         stacks_b, bounds = staged_scalar_bytes(
             parents=w, ranks=ranks, side=side, carrier=carrier, packed=n,
             ordered=ordered, infinity_width=infinity_width)
@@ -1087,18 +1117,22 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         red_row = ledger.preview(
             resident_bytes_per_rank=stacks_b + held_panels + prior_outputs + prog_1,
             workspace_bytes_per_rank=0, concurrent_with=upstream)
-        return sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1
+        return sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1
 
-    def _fits(sel_r, red_r):
-        return (sel_r is None or sel_r['device_budget_status'] == 'PASS') and red_r['device_budget_status'] == 'PASS'
+    def _fits(sel_r, red_r, mod_r):
+        return (
+            (sel_r is None or sel_r['device_budget_status'] == 'PASS')
+            and red_r['device_budget_status'] == 'PASS'
+            and mod_r['device_budget_status'] == 'PASS'
+        )
 
     while True:
-        sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
-        if _fits(sel_row, red_row) or width == 1:
+        sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
+        if _fits(sel_row, red_row, model_row) or width == 1:
             break
         ratios = [
             width * row['available_device_bytes_per_rank'] // row['aggregate_bytes_per_rank']
-            for row in (sel_row, red_row)
+            for row in (sel_row, red_row, model_row)
             if row is not None and row['device_budget_status'] != 'PASS' and row['aggregate_bytes_per_rank'] > 0
         ]
         width = max(1, min(width - 1, min(ratios) if ratios else width - 1))
@@ -1108,7 +1142,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
     balanced = -(-nq_i // n_rounds)
     if balanced != width:
         width = balanced
-        sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
+        sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
 
     # If any decoupled eigh stack barely overflows route (c) at ``width`` (forcing
     # serial whole-mesh cuSOLVERMp/ScaLAPACK), step up the balanced round count
@@ -1137,9 +1171,9 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
             if not _local_eigh_fits(w_c, max_m):
                 break
             ev_c = _eval(w_c)
-            if _fits(ev_c[0], ev_c[1]) and not _route_c_overflow(w_c, ev_c[4], ev_c[2]):
+            if _fits(ev_c[0], ev_c[1], ev_c[2]) and not _route_c_overflow(w_c, ev_c[5], ev_c[3]):
                 width = w_c
-                sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1 = ev_c
+                sel_row, red_row, model_row, prior_outputs, stacks_b, bounds, prog_1 = ev_c
                 break
 
     receipt = dict(
@@ -1148,6 +1182,7 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         staged_stacks_bytes_per_rank=int(stacks_b),
         selection=sel_row,
         reduction=red_row,
+        model=model_row,
         prior_output_bound_per_rank=int(prior_outputs),
         resharded_eigh_scratch_per_rank=0,
     )

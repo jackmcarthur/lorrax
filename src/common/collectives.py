@@ -2490,7 +2490,7 @@ def view_q_spill_rows(qspill, row_indices):
     import numpy as np
 
     rows = [int(r) for r in np.asarray(row_indices).reshape(-1)]
-    if isinstance(qspill, (QHostSpill, QDiskSpillRowView, HostSpill)) or is_disk_spill(qspill):
+    if isinstance(qspill, (QSpillBase, HostSpill)) or is_disk_spill(qspill):
         n_q_avail = int(qspill.shape[0]) if getattr(qspill, "shape", ()) else 0
         for r in rows:
             if r < 0 or r >= n_q_avail:
@@ -2524,6 +2524,16 @@ def view_q_spill_rows(qspill, row_indices):
             dtype=dt,
             sharding=qspill.sharding,
             q_shards=q_shards,
+        )
+    if isinstance(qspill, QSpillBase):
+        return QHostSpill(
+            shape=(len(rows), *tuple(int(s) for s in qspill.shape[1:])),
+            dtype=np.dtype(qspill.dtype),
+            sharding=qspill.sharding,
+            q_shards=[
+                dict(qspill.get_slot_host(r, agree=False)) if qspill.slot_valid(r) else None
+                for r in rows
+            ],
         )
     raise TypeError(
         f"view_q_spill_rows expects QHostSpill, QDiskSpill, QDiskSpillRowView, or HostSpill; "
@@ -3425,7 +3435,7 @@ def _maybe_trim_host_heap(freed_bytes: int) -> bool:
 
 def release_q_slice(spill: QHostSpill, q0: int, q1: int) -> None:
     """Free host RAM (or invalidate disk slots) for ``q`` indices in ``[q0, q1)`` immediately."""
-    if is_disk_spill(spill):
+    if is_disk_spill(spill) or not isinstance(spill, QHostSpill):
         q0_i = max(0, int(q0))
         q1_i = min(int(spill.shape[0]), int(q1))
         for q in range(q0_i, q1_i):
@@ -3448,6 +3458,13 @@ def q_host_spill_nbytes(spill: QHostSpill) -> int:
     """Total live host bytes currently held across all non-released local shards."""
     if is_disk_spill(spill):
         return int(spill.nbytes_host)
+    if not isinstance(spill, QHostSpill):
+        total = 0
+        for q in range(int(spill.shape[0])):
+            if spill.slot_valid(q):
+                for buf in spill.get_slot_host(q, agree=False).values():
+                    total += int(buf.nbytes)
+        return total
     total = 0
     for slot in spill.q_shards:
         if slot is not None:
@@ -3757,10 +3774,11 @@ def _stream_q_slice_to_device(
     disk = is_disk_spill(spill)
     sh = spill.sharding
     mesh = sh.mesh
+    q0_slot = None if disk else spill.get_slot_host(q0_i, agree=False)
     if local_devices is None:
         local_devices = (
             list(spill.local_devices)
-            if disk else _ordered_local_devices(sh, list(spill.q_shards[q0_i].keys()))
+            if disk else _ordered_local_devices(sh, list(q0_slot.keys()))
         )
     nq_out = int(q1_i) - int(q0_i)
     shape_t = (nq_out, *tuple(int(s) for s in spill.shape[1:]))
@@ -3774,11 +3792,11 @@ def _stream_q_slice_to_device(
         shard_1q_bytes = int(spill.dev_slot_bytes)
         burst_1q_bytes = shard_1q_bytes * n_loc_devs
     else:
-        q0_sample = spill.q_shards[q0_i][local_devices[0]]
+        q0_sample = q0_slot[local_devices[0]]
         local_shape = tuple(int(s) for s in q0_sample.shape)
         dt = np.dtype(q0_sample.dtype)
         eff_cap = chunk_cap
-        strip_cap = max(1, min(int(_H2D_CHUNK_BYTES), int(PINNED_BURST_FLUSH_BYTES) // 2, 256 * 1024 * 1024))
+        strip_cap = _double_buf_strip_cap(eff_cap)
         shard_1q_bytes = int(q0_sample.nbytes)
         burst_1q_bytes = shard_1q_bytes
 
@@ -3799,20 +3817,35 @@ def _stream_q_slice_to_device(
                     )
                 split_strip_rows = max(1, min(int(local_shape[first_ax]), strip_cap // row_bytes))
         else:
-            for ax in range(1, len(shape_t)):
-                local_len = int(local_shape[ax])
-                if local_len <= 1:
-                    continue
+            first_ax = next((ax for ax in range(1, len(shape_t)) if int(local_shape[ax]) > 1), None)
+            if first_ax is not None:
+                local_len = int(local_shape[first_ax])
                 row_bytes = max(1, shard_1q_bytes // local_len)
-                sr_db = max(1, min(local_len, strip_cap // row_bytes))
-                if sr_db < local_len:
-                    split_axis, split_strip_rows = ax, sr_db
-                    split_pipeline = (sr_db * row_bytes) <= strip_cap
-                    break
-                sr_sb = max(1, min(local_len, eff_cap // row_bytes))
-                if sr_sb < local_len:
-                    split_axis, split_strip_rows, split_pipeline = ax, sr_sb, False
-                    break
+                if row_bytes <= strip_cap:
+                    split_axis = first_ax
+                    split_strip_rows = max(1, min(local_len, strip_cap // row_bytes))
+                    split_pipeline = True
+                elif row_bytes <= eff_cap:
+                    split_axis = first_ax
+                    split_strip_rows = max(1, min(local_len, eff_cap // row_bytes))
+                    split_pipeline = False
+                else:
+                    split_axis = first_ax
+                    split_axis2 = next(
+                        (
+                            ax for ax in range(first_ax + 1, len(shape_t))
+                            if int(local_shape[ax]) > 1
+                            and max(1, row_bytes // int(local_shape[ax])) <= eff_cap
+                        ),
+                        None,
+                    )
+                    if split_axis2 is None:
+                        split_axis2 = next(
+                            (ax for ax in range(first_ax + 1, len(shape_t)) if int(local_shape[ax]) > 1),
+                            None,
+                        )
+                    split_strip_rows = 1
+                    split_pipeline = False
 
     if split_axis is None and nq_out == 1:
         slot = spill.get_slot_host(q0_i, agree=False)
@@ -3865,7 +3898,7 @@ def _stream_q_slice_to_device(
                     )
             else:
                 for dst_q, src_q in enumerate(range(q0_i, q1_i)):
-                    slot = spill.q_shards[src_q]
+                    slot = spill.get_slot_host(src_q, agree=False)
                     q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
                     for r0 in range(0, local_len, split_strip_rows):
                         r1 = min(local_len, r0 + split_strip_rows)
@@ -3895,50 +3928,85 @@ def _stream_q_slice_to_device(
         outer_bytes = max(1, shard_1q_bytes // outer_len)
         inner_bytes = max(1, outer_bytes // inner_len)
         strip_rows = max(1, min(inner_len, strip_cap // inner_bytes))
+        pipe_2d = (strip_rows * inner_bytes) <= strip_cap
         af1 = _spec_axis_factor(mesh, sh.spec, split_axis)
         af2 = _spec_axis_factor(mesh, sh.spec, split_axis2)
         upd_2d_fn = _get_stream_restore_2d_strip_fn(
             mesh, sh, ndim=len(shape_t), q_axis=0, row_axis=split_axis, col_axis=split_axis2,
         )
-        tasks2 = [
-            (
-                (dst_q, src_q, o0, r0, min(strip_rows, inner_len - r0)),
-                src_q,
-                o0 * outer_bytes + r0 * inner_bytes,
-                tuple(
-                    1 if ax == split_axis else (
-                        min(strip_rows, inner_len - r0) if ax == split_axis2 else local_shape[ax]
+        with _DoubleBufferedH2DPipeline(out, pipeline=pipe_2d, on_done=on_done) as pipe:
+            if disk:
+                tasks2 = [
+                    (
+                        (dst_q, src_q, o0, r0, min(strip_rows, inner_len - r0)),
+                        src_q,
+                        o0 * outer_bytes + r0 * inner_bytes,
+                        tuple(
+                            1 if ax == split_axis else (
+                                min(strip_rows, inner_len - r0) if ax == split_axis2 else local_shape[ax]
+                            )
+                            for ax in range(len(shape_t))
+                        ),
                     )
-                    for ax in range(len(shape_t))
-                ),
-            )
-            for dst_q, src_q in enumerate(range(q0_i, q1_i))
-            for o0 in range(outer_len)
-            for r0 in range(0, inner_len, strip_rows)
-        ]
-        with _DoubleBufferedH2DPipeline(out, pipeline=True, on_done=on_done) as pipe:
-            for (dst_q, src_q, o0, r0, cur_rows), buf_map in _iter_disk_read_strips(
-                spill, tasks2, stage="q_disk_spill.stream_h2d",
-            ):
-                strip_global_shape = tuple(
-                    1 if ax == 0 else (
-                        af1 if ax == split_axis else (
-                            af2 * cur_rows if ax == split_axis2 else shape_t[ax]
+                    for dst_q, src_q in enumerate(range(q0_i, q1_i))
+                    for o0 in range(outer_len)
+                    for r0 in range(0, inner_len, strip_rows)
+                ]
+                for (dst_q, src_q, o0, r0, cur_rows), buf_map in _iter_disk_read_strips(
+                    spill, tasks2, stage="q_disk_spill.stream_h2d",
+                ):
+                    strip_global_shape = tuple(
+                        1 if ax == 0 else (
+                            af1 if ax == split_axis else (
+                                af2 * cur_rows if ax == split_axis2 else shape_t[ax]
+                            )
                         )
+                        for ax in range(len(shape_t))
                     )
-                    for ax in range(len(shape_t))
-                )
-                q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
-                o0_dev = device_put_process_local_cached(np.int32(o0), rep)
-                r0_dev = device_put_process_local_cached(np.int32(r0), rep)
-                strip_dev = put_local_device_shards(
-                    strip_global_shape, sh, [(dev, buf_map[dev]) for dev in local_devices],
-                )
-                pipe.submit(
-                    strip_dev,
-                    lambda dst, _s=strip_dev, _q=q_dev, _o=o0_dev, _r=r0_dev: upd_2d_fn(dst, _s, _q, _o, _r),
-                    done_token=(src_q if (o0 + 1 >= outer_len and r0 + cur_rows >= inner_len) else None),
-                )
+                    q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
+                    o0_dev = device_put_process_local_cached(np.int32(o0), rep)
+                    r0_dev = device_put_process_local_cached(np.int32(r0), rep)
+                    strip_dev = put_local_device_shards(
+                        strip_global_shape, sh, [(dev, buf_map[dev]) for dev in local_devices],
+                    )
+                    pipe.submit(
+                        strip_dev,
+                        lambda dst, _s=strip_dev, _q=q_dev, _o=o0_dev, _r=r0_dev: upd_2d_fn(dst, _s, _q, _o, _r),
+                        done_token=(src_q if (o0 + 1 >= outer_len and r0 + cur_rows >= inner_len) else None),
+                    )
+            else:
+                for dst_q, src_q in enumerate(range(q0_i, q1_i)):
+                    slot = spill.get_slot_host(src_q, agree=False)
+                    q_dev = device_put_process_local_cached(np.int32(dst_q), rep)
+                    for o0 in range(outer_len):
+                        o0_dev = device_put_process_local_cached(np.int32(o0), rep)
+                        for r0 in range(0, inner_len, strip_rows):
+                            r1 = min(inner_len, r0 + strip_rows)
+                            cur_rows = r1 - r0
+                            strip_global_shape = tuple(
+                                1 if ax == 0 else (
+                                    af1 if ax == split_axis else (
+                                        af2 * cur_rows if ax == split_axis2 else shape_t[ax]
+                                    )
+                                )
+                                for ax in range(len(shape_t))
+                            )
+                            sl_tup = tuple(
+                                slice(o0, o0 + 1) if ax == split_axis else (
+                                    slice(r0, r1) if ax == split_axis2 else slice(None)
+                                )
+                                for ax in range(len(shape_t))
+                            )
+                            r0_dev = device_put_process_local_cached(np.int32(r0), rep)
+                            pipe.stage_and_submit(
+                                local_devices,
+                                lambda dev, _slot=slot, _sl=sl_tup: _slot[dev][_sl],
+                                dt,
+                                strip_global_shape,
+                                sh,
+                                lambda dst, st, _q=q_dev, _o=o0_dev, _r=r0_dev: upd_2d_fn(dst, st, _q, _o, _r),
+                                done_token=(src_q if (o0 + 1 >= outer_len and r1 >= inner_len) else None),
+                            )
             return pipe.out
 
     upd_fn = _get_stream_restore_q_fn(mesh, sh)
@@ -3990,8 +4058,9 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
                 if not spill.slot_valid(q):
                     raise RuntimeError(
                         f"QHostSpill slot q={q} is unallocated or was already released")
-            local_devices = _ordered_local_devices(sh, list(spill.q_shards[q0_i].keys()))
-            sample = spill.q_shards[q0_i][local_devices[0]]
+            q0_slot = spill.get_slot_host(q0_i, agree=False)
+            local_devices = _ordered_local_devices(sh, list(q0_slot.keys()))
+            sample = q0_slot[local_devices[0]]
             local_tail = tuple(int(s) for s in sample.shape[1:])
             dt = sample.dtype
             eff_cap = _pinned_burst_cap()
@@ -4067,31 +4136,32 @@ def _restore_q_host_spill_direct(spill: QHostSpill, *, consume: bool = False):
     import numpy as np
 
     nq = int(spill.shape[0])
-    local_devices = _ordered_local_devices(spill.sharding, list(spill.q_shards[0].keys()))
+    q0_slot = spill.get_slot_host(0, agree=False)
+    local_devices = _ordered_local_devices(spill.sharding, list(q0_slot.keys()))
     is_cpu = _is_cpu_devices(local_devices)
     if nq == 1:
-        arrays = [jax.device_put(spill.q_shards[0][dev], dev) for dev in local_devices]
+        arrays = [jax.device_put(np.ascontiguousarray(q0_slot[dev]), dev) for dev in local_devices]
     else:
         cats = {
             dev: np.empty(
-                (nq, *tuple(int(s) for s in spill.q_shards[0][dev].shape[1:])),
-                dtype=spill.q_shards[0][dev].dtype, order="C",
+                (nq, *tuple(int(s) for s in q0_slot[dev].shape[1:])),
+                dtype=q0_slot[dev].dtype, order="C",
             )
             for dev in local_devices
         }
         for q in range(nq):
-            slot = spill.q_shards[q]
+            slot = q0_slot if q == 0 else spill.get_slot_host(q, agree=False)
             for dev in local_devices:
                 _parallel_copy_2d(cats[dev][q:q + 1], slot[dev])
             if consume:
-                spill.q_shards[q] = None
+                spill.release_slot(q)
         arrays = [jax.device_put(cats[dev], dev) for dev in local_devices]
         del cats
     out = jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
     if not is_cpu:
         jax.block_until_ready(out)
     if consume and nq == 1:
-        spill.q_shards[0] = None
+        spill.release_slot(0)
     return out
 
 
@@ -4111,9 +4181,10 @@ def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
         for q in range(nq):
             if not spill.slot_valid(q):
                 raise RuntimeError(f"QHostSpill slot q={q} is unallocated or was already released")
-        local_devices = _ordered_local_devices(spill.sharding, list(spill.q_shards[0].keys()))
+        q0_slot = spill.get_slot_host(0, agree=False)
+        local_devices = _ordered_local_devices(spill.sharding, list(q0_slot.keys()))
         eff_cap = _pinned_burst_cap()
-        burst_1q = int(spill.q_shards[0][local_devices[0]].nbytes)
+        burst_1q = int(q0_slot[local_devices[0]].nbytes)
     if mesh is not None and not _is_cpu_devices(local_devices) and (nq > 1 or burst_1q > eff_cap):
         return restore_q_host_spill_streaming(spill, consume=consume)
     if disk:
@@ -4226,10 +4297,11 @@ def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
     for q in range(nq):
         if not spill.slot_valid(q):
             raise RuntimeError(f"QHostSpill slot q={q} is unallocated or was already released")
-    local_devices = _ordered_local_devices(spill.sharding, list(spill.q_shards[0].keys()))
+    q0_slot = spill.get_slot_host(0, agree=False)
+    local_devices = _ordered_local_devices(spill.sharding, list(q0_slot.keys()))
     if mesh is None or _is_cpu_devices(local_devices):
         return _restore_q_host_spill_direct(spill, consume=consume)
-    if nq == 1 and int(spill.q_shards[0][local_devices[0]].nbytes) <= _pinned_burst_cap():
+    if nq == 1 and int(q0_slot[local_devices[0]].nbytes) <= _pinned_burst_cap():
         out = slice_host_spill(spill, 0, 1)
         jax.block_until_ready(out)
         if consume:
@@ -4314,8 +4386,8 @@ def restore_any_host_spill(obj, *, consume: bool = False):
             local_devices = list(obj.local_devices)
         else:
             local_devices = (
-                list(obj.q_shards[0].keys())
-                if (obj.q_shards and obj.q_shards[0] is not None)
+                list(obj.get_slot_host(0, agree=False).keys())
+                if (int(obj.shape[0]) > 0 and obj.slot_valid(0))
                 else list(getattr(obj.sharding, "addressable_devices", ()))
             )
         if local_devices and not _is_cpu_devices(local_devices):
@@ -4335,6 +4407,9 @@ def release_host_spill(obj) -> None:
         return
     if isinstance(obj, QHostSpill):
         release_q_slice(obj, 0, int(obj.shape[0]))
+        return
+    if isinstance(obj, QSpillBase):
+        obj.delete()
         return
     if isinstance(obj, HostSpill):
         if isinstance(obj.shards, dict):
@@ -4367,9 +4442,9 @@ def stream_q_host_row_slab_4d(
             raise RuntimeError("MemoryPoleSource.read_row_slab: QDiskSpill is empty, closed, or non-3D")
         local_cols = int(spill.local_shape[2])
     else:
-        if nq == 0 or spill.q_shards[0] is None:
+        if nq == 0 or not spill.slot_valid(0):
             raise RuntimeError("MemoryPoleSource.read_row_slab: QHostSpill is empty or released")
-        local_cols = int(next(iter(spill.q_shards[0].values())).shape[2])
+        local_cols = int(next(iter(spill.get_slot_host(0, agree=False).values())).shape[2])
     return stream_q_host_subtile_4d(
         spill, int(slab_start), int(slab_rows), 0, local_cols,
         sharding_4d, consume=bool(consume),
@@ -4422,15 +4497,16 @@ def stream_q_host_subtile_4d(
         local_rows_tot, local_cols_tot = int(spill.local_shape[1]), int(spill.local_shape[2])
         dt = np.dtype(spill.dtype)
     else:
-        if nq == 0 or spill.q_shards[0] is None:
+        if nq == 0 or not spill.slot_valid(0):
             raise RuntimeError("stream_q_host_subtile_4d: QHostSpill is empty or released")
         for q in range(nq):
-            if spill.q_shards[q] is None:
+            if not spill.slot_valid(q):
                 raise RuntimeError(
                     f"stream_q_host_subtile_4d: q={q} was already released from QHostSpill"
                 )
-        local_devices = _ordered_local_devices(sharding_4d, list(spill.q_shards[0].keys()))
-        q0_sample = spill.q_shards[0][local_devices[0]]
+        q0_slot = spill.get_slot_host(0, agree=False)
+        local_devices = _ordered_local_devices(sharding_4d, list(q0_slot.keys()))
+        q0_sample = q0_slot[local_devices[0]]
         local_rows_tot, local_cols_tot = int(q0_sample.shape[1]), int(q0_sample.shape[2])
         dt = np.dtype(q0_sample.dtype)
 
@@ -4504,11 +4580,11 @@ def stream_q_host_subtile_4d(
             if nq > 1 and consume and len(local_devices) == 1:
                 _advise_hugepage(cats[local_devices[0]])
             for q in range(nq):
-                slot = spill.q_shards[q]
+                slot = spill.get_slot_host(q, agree=False)
                 for dev in local_devices:
                     _parallel_copy_2d(cats[dev][0, q], slot[dev][0, r0:r1, c0:c1])
                 if consume:
-                    spill.q_shards[q] = None
+                    spill.release_slot(q)
         out = restore_from_host(HostSpill(
             shape=global_shape,
             sharding=sharding_4d,
@@ -4549,7 +4625,7 @@ def stream_q_host_subtile_4d(
             s_rows, s_cols = 1, max(1, min(sn, strip_cap // max(1, itemsize)))
         def _row_strips():
             for q in range(nq):
-                slot = spill.q_shards[q]
+                slot = spill.get_slot_host(q, agree=False)
                 for r_rel in range(0, sm, s_rows):
                     h = min(s_rows, sm - r_rel)
                     yield q, r_rel, h, slot, slice(r0 + r_rel, r0 + r_rel + h), s_cols

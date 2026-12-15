@@ -1675,7 +1675,11 @@ def _downfold_stage(*, mu_small, rcond, restart, psi_win, psi_1, psi_2, n_rmu, W
     yS = stack_y(*yrows)
     t_df = time.time()-t0
 
-    eig = dla.plan("eigh", mesh_xy, backend="auto", n=mu_S_pad)
+    from common.gpu_utils import shared_device_room
+    eig = dla.plan(
+        "eigh", mesh_xy, backend="auto", n=mu_S_pad,
+        budget_bytes=shared_device_room("bsemat downfold child head eigh"),
+    )
     lam, vec = eig.batched(V_Sq)
     pick = _j(mesh_xy, ("x", "y"), _idx_op)
     solve, rows = _head_programs(mesh_xy)

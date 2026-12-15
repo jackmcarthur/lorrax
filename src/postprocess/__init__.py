@@ -11,7 +11,6 @@ Usage:
 
 __all__ = [
     'rotate_wfn_coefficients',
-    'read_kirr_to_kfull',
 ]
 
 

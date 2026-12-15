@@ -812,6 +812,75 @@ def _cache_key(args):
     return treedef, tuple(sig)
 
 
+class _DeferredContextCompiled:
+    """Transparent ``Compiled`` proxy that lazily ensures traced distributed contexts on execution."""
+
+    __slots__ = ("_compiled", "_contexts", "__weakref__")
+
+    def __init__(self, compiled, contexts: tuple):
+        self._compiled = compiled
+        self._contexts = tuple(contexts)
+
+    def __call__(self, *args, **kwargs):
+        if self._contexts:
+            from distrib_la._cusolvermp import ensure_traced_contexts
+            ensure_traced_contexts(self._contexts)
+        return self._compiled(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._compiled, name)
+
+    def __repr__(self) -> str:
+        return repr(self._compiled)
+
+
+class _DeferredContextLowered:
+    """Transparent ``Lowered`` proxy carrying traced distributed contexts into ``.compile()``."""
+
+    __slots__ = ("_lowered", "_contexts", "__weakref__")
+
+    def __init__(self, lowered, contexts: tuple):
+        self._lowered = lowered
+        self._contexts = tuple(contexts)
+
+    def compile(self, *args, **kwargs):
+        ex = self._lowered.compile(*args, **kwargs)
+        if not self._contexts:
+            return ex
+        return _DeferredContextCompiled(ex, self._contexts)
+
+    def __getattr__(self, name: str):
+        return getattr(self._lowered, name)
+
+    def __repr__(self) -> str:
+        return repr(self._lowered)
+
+
+class _DeferredContextJit:
+    """Transparent ``jax.jit`` proxy whose ``.lower()`` records contexts without opening them."""
+
+    __slots__ = ("_jitted", "__weakref__")
+
+    def __init__(self, jitted):
+        self._jitted = jitted
+
+    def lower(self, *args, **kwargs):
+        from distrib_la._cusolvermp import record_traced_contexts
+        with record_traced_contexts() as ctxs:
+            low = self._jitted.lower(*args, **kwargs)
+        ctxs_t = tuple(ctxs)
+        return _DeferredContextLowered(low, ctxs_t) if ctxs_t else low
+
+    def __call__(self, *args, **kwargs):
+        return self._jitted(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._jitted, name)
+
+    def __repr__(self) -> str:
+        return repr(self._jitted)
+
+
 def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options=None, donate_argnums=()):
     """A caller's jitted program over checked solves, run as an eager eigh is.
 
@@ -825,6 +894,8 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
     and cached per operand signature so pricing via ``lower(*args).compile()``
     and executing via ``call(*args)`` / ``call.compiled(*args)`` compile ONCE,
     reserving the whole-chain retry program strictly for failed-check retries).
+    Lowering and compilation run inside ``record_traced_contexts()`` so live
+    cuSOLVERMp/NCCL contexts are never opened until actual execution.
     A caller that runs ``call.lower(*args).compile()`` itself hands that
     executable's ``(out, status)`` to ``call.finish(args, result)``, which
     fast-returns ``out`` on a passing first attempt or triggers the retry chain,
@@ -835,6 +906,7 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
     ``donate_argnums`` donates to the whole-chain retry program only: the first
     attempt never donates, so its retry reads the operands intact.
     """
+    from distrib_la._cusolvermp import ensure_traced_contexts, record_traced_contexts
     rep = NamedSharding(mesh, P())
     phases = {phase: _in_phase(fn, phase) for phase in ("first", "all")}
     shardings = {} if in_shardings is None else dict(in_shardings=in_shardings)
@@ -846,6 +918,8 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
                     for phase in ("first", "all"))
     _first_compiled: dict = {}
     _first_lowered: dict = {}
+    _first_contexts: dict = {}
+    _retry_compiled: dict = {}
 
     def _put(cache, key, value, limit=32):
         if len(cache) >= limit:
@@ -853,20 +927,51 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
         cache[key] = value
         return value
 
+    def _lower_first(*args):
+        with record_traced_contexts() as ctxs:
+            low = first.lower(*args)
+        ctxs_t = tuple(ctxs)
+        wrapped = _DeferredContextLowered(low, ctxs_t) if ctxs_t else low
+        return wrapped, ctxs_t
+
     def lower(*args):
         try:
             ckey = _cache_key(args)
         except TypeError:
-            return first.lower(*args)
+            wrapped, _ = _lower_first(*args)
+            return wrapped
         hit = _first_lowered.get(ckey)
         if hit is not None:
             return hit
-        return _put(_first_lowered, ckey, first.lower(*args))
+        wrapped, ctxs_t = _lower_first(*args)
+        _put(_first_contexts, ckey, ctxs_t)
+        return _put(_first_lowered, ckey, wrapped)
 
     def _run_retry(args, retry=None):
         if retry is not None:
+            if not isinstance(retry, _DeferredContextCompiled):
+                r_ctxs = getattr(retry, "_contexts", ())
+                if r_ctxs:
+                    ensure_traced_contexts(r_ctxs)
             return retry(*args)
-        return again(*args)
+        try:
+            ckey = _cache_key(args)
+        except TypeError:
+            ckey = None
+        ex = None if ckey is None else _retry_compiled.get(ckey)
+        if ex is None:
+            with record_traced_contexts() as ctxs:
+                low = again.lower(*args)
+            ctxs_t = tuple(ctxs)
+            raw_ex = low.compile()
+            ex = _DeferredContextCompiled(raw_ex, ctxs_t) if ctxs_t else raw_ex
+            if ckey is not None:
+                _put(_retry_compiled, ckey, ex)
+        if not isinstance(ex, _DeferredContextCompiled):
+            r_ctxs = getattr(ex, "_contexts", ())
+            if r_ctxs:
+                ensure_traced_contexts(r_ctxs)
+        return ex(*args)
 
     def report(phase, args, status, final):
         for (op, n, dtype, site), table in zip(phases[phase].infos[_signature(args)], status[1]):
@@ -893,13 +998,32 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
 
     def call(*args):
         traced = any(isinstance(a, jax.core.Tracer) for a in jax.tree.leaves(args))
+        ckey = None
         ex = None
         if not traced:
             try:
-                ex = _first_compiled.get(_cache_key(args))
+                ckey = _cache_key(args)
+                ex = _first_compiled.get(ckey)
             except TypeError:
                 pass
-        out, status = first(*args) if ex is None else ex(*args)
+            if ex is None and ckey is not None:
+                low = _first_lowered.get(ckey)
+                if low is not None:
+                    ex = _put(_first_compiled, ckey, low.compile())
+        if ex is not None:
+            if not isinstance(ex, _DeferredContextCompiled):
+                ctxs_t = getattr(ex, "_contexts", ()) or (
+                    _first_contexts.get(ckey, ()) if ckey is not None else ()
+                )
+                if ctxs_t:
+                    ensure_traced_contexts(ctxs_t)
+            out, status = ex(*args)
+        else:
+            if not traced and ckey is not None:
+                ctxs_t = _first_contexts.get(ckey, ())
+                if ctxs_t:
+                    ensure_traced_contexts(ctxs_t)
+            out, status = first(*args)
         if not status or not _flag(status):
             return out
         report("first", args, status, final=False)
@@ -908,7 +1032,11 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
 
     def runner(executable, retry=None):
         """Run the first program, reusing an admitted ``retry`` executable when supplied."""
+        ex_ctxs = () if isinstance(executable, _DeferredContextCompiled) else getattr(executable, "_contexts", ())
+
         def run(*a):
+            if ex_ctxs:
+                ensure_traced_contexts(ex_ctxs)
             out, status = executable(*a)
             if not status or not _flag(status):
                 return out
@@ -927,7 +1055,12 @@ def checked_program(fn, mesh, out_shardings, in_shardings=None, compiler_options
         executable = None if ckey is None else _first_compiled.get(ckey)
         if executable is None:
             low = None if ckey is None else _first_lowered.get(ckey)
-            executable = (first.lower(*args) if low is None else low).compile()
+            if low is None:
+                low, ctxs_t = _lower_first(*args)
+                if ckey is not None:
+                    _put(_first_lowered, ckey, low)
+                    _put(_first_contexts, ckey, ctxs_t)
+            executable = low.compile()
             if ckey is not None:
                 _put(_first_compiled, ckey, executable)
         return executable, runner(executable)

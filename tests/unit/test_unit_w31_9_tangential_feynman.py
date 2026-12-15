@@ -354,7 +354,9 @@ def test_w31_9_4_batched_dyson_roots_parity_need_inv_skip_and_formula_sync(monke
     response_bank._COULOMB_OPERATORS[op_key] = v_dev
     basis = NS(n_packed=n, n_logical=n, n_canonical=n)
     resource = {"operator": op_key}
+    saved_run = dict(memory._RUN)
     try:
+        memory.set_budget(16e9)
         with monkeypatch.context() as mp:
             mp.setattr(gpu_utils, "device_budget_bytes", lambda: 16e9)
             h_src, hi_src, ranks_out = response_bank._coulomb_roots_staged_1q(
@@ -381,6 +383,8 @@ def test_w31_9_4_batched_dyson_roots_parity_need_inv_skip_and_formula_sync(monke
             h_only.release()
     finally:
         response_bank._COULOMB_OPERATORS.pop(op_key, None)
+        memory._RUN.clear()
+        memory._RUN.update(saved_run)
 
     # (d) compile_coulomb_roots_ahead skips full nb=n_q compile when staged roots will be used.
     called_compile = []
@@ -509,7 +513,6 @@ def test_w31_9_6_stage4_and_stage5_streaming_caching_and_vram():
     )
     from gw.mpa import sigma_tangential as st
     from gw.tangential_recipe import CapacityLedger
-    from gw.gw_config import linalg_resolution
 
     mesh = _mesh2x2()
     meta = NS(nk_tot=641, nspinor=1, n_rmu=1024, n_rmu_padded=1024)
@@ -525,14 +528,13 @@ def test_w31_9_6_stage4_and_stage5_streaming_caching_and_vram():
         infinity_width=64,
         pole_budget=512,
     )
-    res = linalg_resolution({"linalg": "distributed"})
     _, rec_all = te.constructor_execution(
-        meta, res, recipe, mesh=mesh, ledger=ledger, upstream=(),
+        meta, None, recipe, mesh=mesh, ledger=ledger, upstream=(),
         ordered=False, odd_moments=False, selection_faces=8, sample_batch=1,
         parent_count=641, stream_outputs=False,
     )
     _, rec_stream = te.constructor_execution(
-        meta, res, recipe, mesh=mesh, ledger=ledger, upstream=(),
+        meta, None, recipe, mesh=mesh, ledger=ledger, upstream=(),
         ordered=False, odd_moments=False, selection_faces=8, sample_batch=1,
         parent_count=641, stream_outputs=True,
     )
