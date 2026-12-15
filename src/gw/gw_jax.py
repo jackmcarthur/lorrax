@@ -429,7 +429,9 @@ def _report_head_and_photon_policy(config, report):
             log.debug(f"  Photon head: {_head_record}")
 
 
-def _derive_zeta_prewarm_specs(mesh_xy, wfn, config, sym, *, include_plane: bool = True):
+def _derive_zeta_prewarm_specs(
+    mesh_xy, wfn, config, sym, *, include_plane: bool = True, include_fourier_pair: bool = True,
+):
     """Derive exact route-G mode-10 plane_spec and adj_plane_fft fourier_pair at WFN open.
 
     CUDA-only (returns ``(None, None)`` immediately on ROCm/CPU, restart runs, or 0-D boxes).
@@ -459,7 +461,7 @@ def _derive_zeta_prewarm_specs(mesh_xy, wfn, config, sym, *, include_plane: bool
         plane_spec = (n_b, n_c, max(1, int(np.count_nonzero(occ_rows))))
 
     fourier_pair = None
-    if sym is not None:
+    if include_fourier_pair and sym is not None:
         from common.fourier_plan import gemm_crossover, native_policy
         dev_kind = str(getattr(mesh_xy.devices.flat[0], "device_kind", ""))
         n_full, _, kn_max, n_sup = gemm_crossover(dev_kind)
@@ -522,7 +524,7 @@ def _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym):
         log.debug("kconv_mathdx prewarm skipped: %s", exc)
 
 
-def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
+def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None, *, include_fourier_pair: bool = True):
     """Best-effort NVRTC k-grid + zeta prewarm right after WFN open (overlaps centroid/V_q setup)."""
     _load_deps()
     try:
@@ -560,7 +562,9 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
         plane_spec, fourier_pair = None, None
         try:
             plane_spec, fourier_pair = _derive_zeta_prewarm_specs(
-                mesh_xy, wfn, config, sym)
+                mesh_xy, wfn, config, sym,
+                include_fourier_pair=bool(include_fourier_pair),
+            )
         except Exception:  # noqa: BLE001
             plane_spec, fourier_pair = None, None
         extra_kw = {}
@@ -588,8 +592,14 @@ def _expand_q_grid_only(sym):
     Unlike ``sym.trivial_view()``, this keeps the full k-space symmetry group
     and irreducible parent k-points (``nk_red``, ``irr_idx_k``,
     ``kirr_fullids``, ``sym_idx_k``, ``parent_k_domain``) intact.
+
+    Preserves ``SymMaps``'s lazy ``kqfull_map`` / ``kq_map`` / ``all_unfolded_qpt_ids``
+    ``@cached_property`` semantics so expanding q on a large k-grid never eagerly
+    materializes an ``O(N_k^2)`` table (49 GB/rank at 64k).
     """
     from copy import copy
+    from functools import cached_property
+    _load_deps()
     identity = np.flatnonzero(
         np.all(np.asarray(sym.sym_matrices) == np.eye(3, dtype=int), axis=(1, 2))
         & np.all(np.isclose(np.asarray(sym.translations), 0, atol=1e-12), axis=1))
@@ -597,14 +607,26 @@ def _expand_q_grid_only(sym):
         raise ValueError(
             "ordered_optical q-grid expansion requires one authenticated identity row")
     id_row = int(identity[0])
-    _ = sym.kqfull_map, sym.all_unfolded_qpt_ids
     view = copy(sym)
     rows = np.arange(int(sym.nk_tot), dtype=np.int32)
     view.irr_idx_q = rows.copy()
     view.q_irr_full_idx = rows.copy()
     view.sym_idx_q = np.full_like(rows, id_row)
     view.q_irr_kgrid_int = np.asarray(sym.kvecs_asints).copy()
-    view.kq_map = np.asarray(sym.kqfull_map).copy()
+    sym_dict = getattr(sym, "__dict__", {})
+    kq_is_lazy = isinstance(getattr(type(sym), "kq_map", None), cached_property)
+    if "kqfull_map" in sym_dict or not kq_is_lazy:
+        if hasattr(sym, "kqfull_map"):
+            view.kq_map = np.asarray(sym.kqfull_map).copy()
+    else:
+        # Keep kq_map / kqfull_map lazy: clear any reduced-q cached entry and
+        # redirect the backing reduced-q coordinates to the full q grid so a
+        # future lazy read of view.kq_map produces the exact full-q table.
+        view.__dict__.pop("kq_map", None)
+        if hasattr(sym, "_q_map_integer_coords"):
+            view._q_map_reduced_integer_coords = None
+        if hasattr(sym, "_q_map_full_points"):
+            view._q_map_reduced_points = sym._q_map_full_points
     return view
 
 
@@ -616,7 +638,8 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
         return _init_loaded_system_inputs(
             wfn, config, input_dir, mesh_xy, report, print0, _config_provenance)
     except BaseException:
-        wfn.close()
+        if hasattr(wfn, "close"):
+            wfn.close()
         raise
 
 
@@ -628,7 +651,10 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
     log.debug(f"  Material class: {material_class} (inferred from WFN occupations)")
     sym = wfn.symmetry()
     config = resolve_optical_config(config, trs_allowed=sym.trs_allowed)
-    _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=sym)
+    # Prewarm kgrid + mode-10 plane FFT immediately; defer cuBLASDx fourier_pair
+    # until after non-orbit-closed / ordered_optical sym resolution so we never
+    # compile two ~10 s cuBLASDx cubins when sym changes.
+    _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=sym, include_fourier_pair=False)
     centroid_basis = load_centroid_basis(
         config.paths.centroids_file, wfn.fft_grid, sym=sym)
     centroid_sets = [centroid_basis]
@@ -654,7 +680,6 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
                    fix="generate orbit-closed centroids with python -m centroid.kmeans_cli",
                ))
         sym = sym.trivial_view()
-        _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym)
         diagrams = coerce_screening_diagrams(config.screening.diagrams)
         if diagrams is not ScreeningDiagrams.W_RPA:
             raise ValueError(
@@ -674,7 +699,6 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
                  f"irreducible q to {sym.nk_tot} physical q for the signed pole pairs "
                  f"(preserving {sym.nk_red} irreducible parent k).")
         sym = _expand_q_grid_only(sym)
-        _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym)
     # Before any basis, bank or constructor: the w_bse ladder and HL-PPM
     # refuse an ordered store, and full_tangential a store with time
     # reversal, here, on the final symmetry verdict.
@@ -683,6 +707,7 @@ def _init_loaded_system_inputs(wfn, config, input_dir, mesh_xy, report, print0, 
     refuse_w_bse_without_trs(config, sym)
     refuse_full_tangential_with_trs(config, sym)
     refuse_hl_ppm_without_trs(config, sym)
+    _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym)
     centroid_indices = centroid_basis.centroid_indices
     n_rmu = centroid_basis.n_rmu
     tmp_dir = os.path.join(input_dir, "tmp")

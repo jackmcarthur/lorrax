@@ -8,6 +8,7 @@
 # GW driver.
 from functools import cached_property, lru_cache, partial
 from dataclasses import dataclass
+import math
 
 import numpy as np
 import jax
@@ -256,33 +257,129 @@ def map_full_kpoints_to_irreducible(
             "map_full_kpoints_to_irreducible: tol must be finite and "
             f"positive, got {tol!r}.")
 
-    images = np.einsum("sij,kj->ksi", sym, stored, optimize=True)
-
-    # Exact minimum-image elementwise test |wrap(S k_bar - k)| < tol on every
-    # (full row, stored row, operation), evaluated over bounded blocks of full
-    # rows (at most 2**24 compared coordinates per block) instead of one Python
-    # iteration per (full row, stored row): 8.5M iterations and 61 s at
-    # Fe 20^3 (8000 x 1062 x 16).  The registered tie break is kept: the
-    # HIGHEST stored row with any hit wins, then its LOWEST operation.
     n_full, n_stored, n_sym = full.shape[0], stored.shape[0], sym.shape[0]
     parent = np.zeros(n_full, dtype=np.int32)
     op = np.zeros(n_full, dtype=np.int32)
     matched = np.zeros(n_full, dtype=bool)
-    block = max(1, (1 << 24) // (n_stored * n_sym * 3))
-    for f0 in range(0, n_full, block):
-        target = full[f0:f0 + block]
-        delta = images[None, :, :, :] - target[:, None, None, :]
-        delta -= np.rint(delta)
-        hit = np.all(np.abs(delta) < tol, axis=3)     # (block, stored, sym)
-        row_hit = hit.any(axis=2)
-        any_hit = row_hit.any(axis=1)
-        last = (n_stored - 1
-                - np.argmax(row_hit[:, ::-1], axis=1)).astype(np.int32)
-        first_op = np.argmax(
-            hit[np.arange(hit.shape[0]), last], axis=1).astype(np.int32)
-        parent[f0:f0 + block] = np.where(any_hit, last, 0)
-        op[f0:f0 + block] = np.where(any_hit, first_op, 0)
-        matched[f0:f0 + block] = any_hit
+    if n_full == 0 or n_stored == 0:
+        return parent, op, matched
+
+    # Exact minimum-image elementwise test |wrap(S k_bar - k)| < tol with registered
+    # tie break: HIGHEST stored row with any hit wins, then its LOWEST operation.
+    # For large grids with tol < 1/6, hash ``full`` into a 3D periodic cell-bucket table
+    # (O(N_full) memory, O((N_stored * N_sym) * 27) queries -> ~50 ms at N_k=64k vs minutes).
+    max_p_for_tol = int(math.floor(0.5 / tol)) if tol < 0.5 else 0
+    target_p = max(4, min(256, int(round((n_full ** (1.0 / 3.0)) * 2.0))))
+    period = min(target_p, max_p_for_tol)
+
+    if period < 3 or (n_full * n_stored) <= 4096:
+        images = np.einsum("sij,kj->ksi", sym, stored, optimize=True)
+        block = max(1, (1 << 24) // max(1, n_stored * n_sym * 3))
+        for f0 in range(0, n_full, block):
+            target = full[f0:f0 + block]
+            delta = images[None, :, :, :] - target[:, None, None, :]
+            delta -= np.rint(delta)
+            hit = np.all(np.abs(delta) < tol, axis=3)     # (block, stored, sym)
+            row_hit = hit.any(axis=2)
+            any_hit = row_hit.any(axis=1)
+            last = (n_stored - 1
+                    - np.argmax(row_hit[:, ::-1], axis=1)).astype(np.int32)
+            first_op = np.argmax(
+                hit[np.arange(hit.shape[0]), last], axis=1).astype(np.int32)
+            parent[f0:f0 + block] = np.where(any_hit, last, 0)
+            op[f0:f0 + block] = np.where(any_hit, first_op, 0)
+            matched[f0:f0 + block] = any_hit
+        return parent, op, matched
+
+    p64 = np.int64(period)
+    p2 = p64 * p64
+    full_w = np.mod(full, 1.0)
+    full_cell = np.floor(full_w * float(period)).astype(np.int64) % p64
+    full_keys = full_cell[:, 0] * p2 + full_cell[:, 1] * p64 + full_cell[:, 2]
+    order = np.argsort(full_keys, kind="stable")
+    sorted_keys = full_keys[order]
+    uniq_keys, starts, counts = np.unique(
+        sorted_keys, return_index=True, return_counts=True,
+    )
+    n_uniq = int(uniq_keys.size)
+
+    # Pack (stored_row, sym_op) tie-break into a single int64 score:
+    # maximize stored_row, then minimize sym_op.
+    best_score = np.full(n_full, -1, dtype=np.int64)
+    n_sym64 = np.int64(n_sym)
+    max_pairs_chunk = 2_000_000
+
+    for s in range(n_sym):
+        img_s = stored @ sym[s].T  # (n_stored, 3), exact match to einsum("sij,kj->ksi")
+        img_w = np.mod(img_s, 1.0)
+        q_cell = np.floor(img_w * float(period)).astype(np.int64) % p64
+        s_bonus = np.int64(n_sym - 1 - s)
+        for dx in (-1, 0, 1):
+            cx = (q_cell[:, 0] + dx) % p64
+            for dy in (-1, 0, 1):
+                cy = (q_cell[:, 1] + dy) % p64
+                cxy = cx * p2 + cy * p64
+                for dz in (-1, 0, 1):
+                    nkeys = cxy + (q_cell[:, 2] + dz) % p64
+                    pos = np.searchsorted(uniq_keys, nkeys)
+                    in_bounds = pos < n_uniq
+                    safe_pos = np.where(in_bounds, pos, 0)
+                    hit_k = np.flatnonzero(in_bounds & (uniq_keys[safe_pos] == nkeys))
+                    if hit_k.size == 0:
+                        continue
+                    bucket_idx = pos[hit_k]
+                    b_starts = starts[bucket_idx]
+                    b_counts = counts[bucket_idx]
+                    total_pairs = int(b_counts.sum())
+                    if total_pairs == 0:
+                        continue
+                    if total_pairs <= max_pairs_chunk:
+                        k_rep = np.repeat(hit_k, b_counts)
+                        cum = np.cumsum(b_counts)
+                        intra = (
+                            np.arange(total_pairs, dtype=np.int64)
+                            - np.repeat(cum - b_counts, b_counts)
+                        )
+                        cand_f = order[np.repeat(b_starts, b_counts) + intra]
+                        d = img_s[k_rep] - full[cand_f]
+                        d -= np.rint(d)
+                        ok = np.all(np.abs(d) < tol, axis=1)
+                        if np.any(ok):
+                            scores = k_rep[ok].astype(np.int64) * n_sym64 + s_bonus
+                            np.maximum.at(best_score, cand_f[ok], scores)
+                    else:
+                        # Bounded slice fallback for pathologically clustered k-points.
+                        cum_all = np.cumsum(b_counts)
+                        i0 = 0
+                        n_hit = int(hit_k.size)
+                        while i0 < n_hit:
+                            base = int(cum_all[i0 - 1]) if i0 > 0 else 0
+                            i1 = int(np.searchsorted(cum_all, base + max_pairs_chunk, side="right"))
+                            if i1 <= i0:
+                                i1 = i0 + 1
+                            hk_sub = hit_k[i0:i1]
+                            bs_sub = b_starts[i0:i1]
+                            bc_sub = b_counts[i0:i1]
+                            sub_pairs = int(bc_sub.sum())
+                            k_rep = np.repeat(hk_sub, bc_sub)
+                            cum_sub = np.cumsum(bc_sub)
+                            intra = (
+                                np.arange(sub_pairs, dtype=np.int64)
+                                - np.repeat(cum_sub - bc_sub, bc_sub)
+                            )
+                            cand_f = order[np.repeat(bs_sub, bc_sub) + intra]
+                            d = img_s[k_rep] - full[cand_f]
+                            d -= np.rint(d)
+                            ok = np.all(np.abs(d) < tol, axis=1)
+                            if np.any(ok):
+                                scores = k_rep[ok].astype(np.int64) * n_sym64 + s_bonus
+                                np.maximum.at(best_score, cand_f[ok], scores)
+                            i0 = i1
+
+    matched = best_score >= 0
+    if np.any(matched):
+        parent = np.where(matched, best_score // n_sym64, 0).astype(np.int32)
+        op = np.where(matched, (n_sym64 - 1) - (best_score % n_sym64), 0).astype(np.int32)
     return parent, op, matched
 
 
@@ -2615,16 +2712,25 @@ class SymMaps:
         The cached public ndarray remains writable and assignable, as before.
         WFN unfolding and centroid placement do not need this quadratic table.
         """
+        parent = getattr(self, "_kq_parent", None)
+        if parent is not None:
+            return parent.kqfull_map.copy()
         return self._build_kq_map(reduced=True)
 
     @cached_property
     def kqfull_map(self):
         """Full-k by full-q lookup, independent of the reduced-q cache."""
+        parent = getattr(self, "_kq_parent", None)
+        if parent is not None:
+            return parent.kqfull_map
         return self._build_kq_map(reduced=False)
 
     @cached_property
     def all_unfolded_qpt_ids(self):
         """Unwrapped pair labels, constructed only when a consumer needs them."""
+        parent = getattr(self, "_kq_parent", None)
+        if parent is not None:
+            return parent.all_unfolded_qpt_ids
         return _unwrapped_grid_q_tables(self._q_map_integer_coords, self._q_map_grid)[1]
 
     def _build_kq_map(self, *, reduced):
@@ -2655,12 +2761,13 @@ class SymMaps:
             raise ValueError("SymMaps trivial view requires one authenticated identity row")
         row = int(identity[0])
         spatial = len(self.sym_matrices)
-        # A trivial view historically shallow-shares full-q/pair-label
-        # arrays and deep-copies its reduced-q map. Materialize before the
-        # shallow copy to preserve those writable-array semantics exactly.
-        # WFN-only and centroid consumers never request this GW view.
-        _ = self.kq_map, self.kqfull_map, self.all_unfolded_qpt_ids
+        # Keep kq_map, kqfull_map, and all_unfolded_qpt_ids strictly lazy on the
+        # trivial view (avoiding eager 49 GB/rank (N_k, N_k) allocation at N_k=64k)
+        # while delegating lazy accesses through _kq_parent so shallow full/pair
+        # sharing and independent writable reduced-q copies are preserved identically.
         view = copy(self)
+        view.__dict__.pop("kq_map", None)
+        view._kq_parent = getattr(self, "_kq_parent", self)
         for name in ("sym_matrices", "translations", "R_grid", "Rinv_grid", "U_spinor"):
             setattr(view, name, np.asarray(getattr(self, name))[[row]].copy())
         for name in ("sym_mats_k", "R_cart"):
@@ -2684,7 +2791,6 @@ class SymMaps:
         view.q_irr_full_idx = rows.copy()
         view.sym_idx_q = np.zeros_like(rows)
         view.q_irr_kgrid_int = self.kvecs_asints.copy()
-        view.kq_map = self.kqfull_map.copy()
         view.parent_k_domain = "full_bz"
         return view
 

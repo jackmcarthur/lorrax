@@ -2450,11 +2450,13 @@ class _ContigMultiDatasetWriter:
         self._worker_err: BaseException | None = None
         self._trailing_lock = threading.Lock()
         self._trailing_dirty: tuple[int, int] | None = None
-        # Reusable 1-q buffers for 3D (Q, mu, nu) face writes keyed by (name, mu_pad).
-        self._face3d_bufs: dict[tuple[str, int], tuple[int, list[tuple[object, int, int, np.ndarray]]]] = {}
-        # Reusable 1-k buffers for 4D (K, B, S, mu) face writes keyed by (name, nb_pad, b0, valid_b).
+        # Single shared reusable host staging buffer across datasets (serial FIFO lane
+        # drains prior async pwrite before reuse/switch, eliminating multi-dataset leaks).
+        # 3D (Q, mu, nu) face buffer keyed by geometry (mu_l, mu_p, dt_str).
+        self._face3d_bufs: dict[tuple[int, int, str], tuple[int, list[tuple[object, int, int, np.ndarray]]]] = {}
+        # 4D (K, B, S, mu) face buffer keyed by geometry (nb_p, valid_b, s_sz, mu_l, dt_str).
         self._face4d_bufs: dict[
-            tuple[str, int, int, int],
+            tuple[int, int, int, int, str],
             tuple[int, int, list[tuple[object, int, int, np.ndarray]]],
         ] = {}
 
@@ -2597,9 +2599,12 @@ class _ContigMultiDatasetWriter:
         mu_l = int(ds_sh[1])
         mu_p = int(slab_1q.shape[1])
         itemsize = int(dt.itemsize)
-        key = (str(name), mu_p)
+        key = (mu_l, mu_p, dt.str)
+        if self._face4d_bufs:
+            self._face4d_bufs.clear()
         cached = self._face3d_bufs.get(key)
         if cached is None:
+            self._face3d_bufs.clear()
             layout = _device_row_blocks(self._mesh, mu_p)
             if layout is None:
                 raise ValueError(f"SlabIO contig writer: mu_pad={mu_p} not divisible by P={self._mesh.size}")
@@ -2706,9 +2711,13 @@ class _ContigMultiDatasetWriter:
         mu_p = int(arr.shape[3])
         itemsize = int(dt.itemsize)
 
-        key = (str(name), nb_p, b0, b_valid_lim)
+        key = (nb_p, b_valid_lim, s_sz, mu_l, dt.str)
         cached = self._face4d_bufs.get(key)
+        if cached is None or self._face3d_bufs:
+            self._drain_pending_sticky()
+            self._face3d_bufs.clear()
         if cached is None:
+            self._face4d_bufs.clear()
             layout = _device_4d_band_blocks(self._mesh, nb_p)
             if layout is None:
                 raise ValueError(f"SlabIO contig writer: nb_pad={nb_p} not divisible by px={self._mesh.shape['x']}")
@@ -2718,7 +2727,7 @@ class _ContigMultiDatasetWriter:
                 n_valid = max(0, min(glob_b0 + loc_take, b_valid_lim) - glob_b0)
                 bufs.append((
                     dev,
-                    b0 + glob_b0,
+                    glob_b0,
                     n_valid,
                     np.empty((n_valid, s_sz, mu_l), dtype=dt, order="C"),
                 ))
@@ -2774,16 +2783,16 @@ class _ContigMultiDatasetWriter:
                 if self._worker_err is None:
                     k_base_off = file_off + (k0 + ik) * int(strides[0])
 
-                    def _do_pwrite_4d(k_off=k_base_off):
+                    def _do_pwrite_4d(k_off=k_base_off, b_off=b0):
                         fd = self._fd
                         if fd is None:
                             raise RuntimeError("SlabIO contig writer is closed")
                         lo = None
                         hi = 0
-                        for _, disk_b0, n_valid, buf in bufs:
+                        for _, glob_b0, n_valid, buf in bufs:
                             if n_valid <= 0:
                                 continue
-                            off = k_off + disk_b0 * band_disk_bytes
+                            off = k_off + (b_off + glob_b0) * band_disk_bytes
                             nb = n_valid * band_disk_bytes
                             _dispatch_pwrite_parallel(
                                 fd,
@@ -3580,6 +3589,10 @@ class QDiskSpill:
         self._total_file_bytes = int(shape_t[0]) * self.slot_stride_bytes
 
     @property
+    def scratch_dir(self) -> str:
+        return self._scratch_dir
+
+    @property
     def ndim(self) -> int:
         return len(self.shape)
 
@@ -4238,7 +4251,38 @@ class QDiskSpill:
 # ZDiskSpill: rank-local contiguous async POSIX scratch store for ZStore(disk)
 # ---------------------------------------------------------------------------
 
-_DEFAULT_ZSPILL_COALESCE_BYTES = 256 * 1024 * 1024  # 256 MiB 1-q k_gt coalesce cap
+_DEFAULT_ZSPILL_COALESCE_BYTES = 256 * 1024 * 1024  # 256 MiB base 1-q k_gt coalesce cap
+_MAX_ZSPILL_COALESCE_BYTES = 1024 * 1024 * 1024     # 1 GiB max 1-q k_gt coalesce cap
+_ZSPILL_SUBSTRIPE_ATOM_BYTES = 8 * 1024 * 1024      # 8 MiB sub-stripe atom threshold
+
+
+def _resolve_zspill_coalesce_bytes(
+    coalesce_bytes: int,
+    *,
+    atom_bytes: int,
+    host_avail_bytes: float | None = None,
+) -> int:
+    """Decouple ``ZDiskSpill`` coalescer cap from the 256 MiB per-tile ``g_disk_cap``.
+
+    Respects explicit sub-256 MiB overrides verbatim.  Otherwise, when per-batch
+    ``atom_bytes < 8 MiB`` (sub-stripe seeks), scales the coalescer cap up to
+    ``min(1 GiB, max(256 MiB, int(0.10 * host_avail)))`` so ``k_gt > 1`` coalesces
+    adjacent G-tiles while keeping host RAM strictly bounded.
+    """
+    base = max(1, int(coalesce_bytes))
+    if base < _DEFAULT_ZSPILL_COALESCE_BYTES or int(atom_bytes) >= _ZSPILL_SUBSTRIPE_ATOM_BYTES:
+        return base
+    avail: float | None = host_avail_bytes
+    if avail is None:
+        try:
+            from common.gpu_utils import host_bytes_per_process
+            avail = float(host_bytes_per_process(1.0))
+        except Exception:
+            avail = None
+    if avail is None or not math.isfinite(float(avail)) or float(avail) <= 0.0:
+        return base
+    scaled = min(_MAX_ZSPILL_COALESCE_BYTES, max(_DEFAULT_ZSPILL_COALESCE_BYTES, int(0.10 * float(avail))))
+    return max(base, scaled)
 
 
 def _zspill_read_1q_window_chunk_worker(
@@ -4469,6 +4513,10 @@ class ZDiskSpill:
         self._tiles_served_from_prefetch: int = 0
         self._coalesced_windows_read: int = 0
         self._last_k_gt: int = 1
+
+    @property
+    def scratch_dir(self) -> str:
+        return self._scratch_dir
 
     @property
     def closed(self) -> bool:
@@ -4977,6 +5025,7 @@ class ZDiskSpill:
         max_inflight: int = 2,
         io_threads: int = 4,
         coalesce_bytes: int = _DEFAULT_ZSPILL_COALESCE_BYTES,
+        host_avail_bytes: float | None = None,
         agree: bool = True,
     ) -> _ZDiskSpillTilePrefetcher:
         """Open the parallel async tile prefetcher (using shared bounded stripe pool)."""
@@ -4985,8 +5034,12 @@ class ZDiskSpill:
         self.close_tile_prefetcher(suppress_error=True)
         self.flush(agree=bool(agree))
         self._tile_pf_max_inflight = max(1, int(max_inflight))
-        self._tile_pf_io_threads = max(1, int(io_threads))
-        self._tile_pf_coalesce_bytes = max(1, int(coalesce_bytes))
+        self._tile_pf_io_threads = max(1, min(int(io_threads), int(self._stripe_workers)))
+        self._tile_pf_coalesce_bytes = _resolve_zspill_coalesce_bytes(
+            coalesce_bytes,
+            atom_bytes=self.atom_bytes,
+            host_avail_bytes=host_avail_bytes,
+        )
         self._tiles_served_from_prefetch = 0
         self._coalesced_windows_read = 0
         self._last_k_gt = 1
@@ -5019,7 +5072,8 @@ class ZDiskSpill:
             if active_slots >= self._tile_pf_max_inflight:
                 return ("deferred", seq, t_i, q_i)
             one_tile_bytes = max(1, len(self.local_devices) * self.n_batch * self.atom_bytes)
-            k_gt = max(1, min(self.n_Gt - t_i, int(self._tile_pf_coalesce_bytes // one_tile_bytes)))
+            coalesce_cap = max(1, int(self._tile_pf_coalesce_bytes))
+            k_gt = min(self.n_Gt - t_i, max(1, int(coalesce_cap // one_tile_bytes)))
             self._last_k_gt = k_gt
             wkey = (q_i, t_i, k_gt)
             win_shape = (self.n_batch, k_gt, self.c, self.g_tile)

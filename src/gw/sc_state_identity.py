@@ -67,77 +67,80 @@ def assign_qp_identity(reference_u, current_u, trusted_mask, *, priority_mask=No
     return indices, weights
 
 
-def slice_tracked_columns_sharded(u_sharded, cols_union: np.ndarray, *, mesh, nb: int):
-    """Extract only the tracked columns ``cols_union`` from 2-D sharded ``U``.
+from functools import lru_cache
 
-    Keeps the leading band axis sharded on ``'x'`` (``P(None, 'x', None)``) so
-    no rank ever materializes a full ``(nk, nb, nb)`` host or device copy.
-    """
+
+@lru_cache(maxsize=32)
+def _slice_tracked_columns_program(mesh, nb: int):
+    """Module-level cached JIT factory for :func:`slice_tracked_columns_sharded`."""
     from functools import partial
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import device_put_process_local
 
-    cols = np.asarray(cols_union, dtype=np.int32)
+    nb = int(nb)
     px = int(mesh.shape["x"])
-    can_x = (int(nb) % px == 0)
+    can_x = (nb % px == 0)
     out_sh = NamedSharding(mesh, P(None, "x", None) if can_x else P(None, None, None))
-    cols_j = device_put_process_local(cols, NamedSharding(mesh, P()))
 
     @partial(jax.jit, out_shardings=out_sh)
     def _slice(u, c):
         return jnp.take(u[:, :nb, :nb], c, axis=2)
 
-    return _slice(u_sharded, cols_j)
+    return _slice
 
 
-def sharded_tracked_overlaps(
-    ref_u_tracked,
-    cur_u,
-    cols_union: np.ndarray,
-    *,
-    mesh,
-    nb: int,
-) -> np.ndarray:
-    """Compute ``(nk, N_tr, nb)`` float64 overlaps ``|U_ref[:, :, cols]^H @ U_cur|^2`` on device.
-
-    ``ref_u_tracked`` is either ``None`` (the DFT identity basis ``I``, giving
-    ``|U_cur[:, cols, :]|^2``) or a ``(nk, nb, N_tr)`` array produced by
-    :func:`slice_tracked_columns_sharded`.  ``cur_u`` stays 2-D sharded
-    ``P(None, 'x', 'y')``; only the compact ``(nk, N_tr, nb)`` float64 overlap
-    table is gathered to host.
-    """
+@lru_cache(maxsize=32)
+def _eye_overlap_program(mesh, nb: int, k_len: int | None = None):
+    """Module-level cached JIT factory for DFT-identity overlaps ``|U[:, cols, :]|^2``."""
     from functools import partial
     import jax
     import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from common.collectives import device_put_process_local, gather_to_host
-    from lxkit import ordered_psum
 
-    cols = np.asarray(cols_union, dtype=np.int32)
     nb = int(nb)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     can_xy = (nb % px == 0 and nb % py == 0)
+    out_sh = NamedSharding(mesh, P(None, None, "y") if can_xy else P(None, None, None))
+    rep = NamedSharding(mesh, P())
 
-    # On-device finiteness gate (1-byte reduction instead of gathering 307 GB).
-    if not bool(jax.device_get(jnp.all(jnp.isfinite(cur_u[:, :nb, :nb])))):
-        raise ValueError("SC identity: non-finite rotation")
-    if ref_u_tracked is not None:
-        if not bool(jax.device_get(jnp.all(jnp.isfinite(ref_u_tracked)))):
-            raise ValueError("SC identity: non-finite rotation")
-
-    if ref_u_tracked is None:
-        cols_j = device_put_process_local(cols, NamedSharding(mesh, P()))
-        out_sh = NamedSharding(mesh, P(None, None, "y") if can_xy else P(None, None, None))
-
-        @partial(jax.jit, out_shardings=out_sh)
+    if k_len is None:
+        @partial(jax.jit, out_shardings=(out_sh, rep))
         def _eye_ov(u, c):
-            sub = jnp.take(u[:, :nb, :nb], c, axis=1)
-            return (sub.real * sub.real + sub.imag * sub.imag).astype(jnp.float64)
+            u_nb = u[:, :nb, :nb]
+            fin = jnp.all(jnp.isfinite(u_nb))
+            sub = jnp.take(u_nb, c, axis=1)
+            ov = (sub.real * sub.real + sub.imag * sub.imag).astype(jnp.float64)
+            return ov, fin
 
-        ov = _eye_ov(cur_u, cols_j)
-        return np.asarray(gather_to_host(ov), dtype=np.float64)
+        return _eye_ov
+
+    k_len_i = int(k_len)
+
+    @partial(jax.jit, out_shardings=(out_sh, rep))
+    def _eye_ov_k(u, c, k0):
+        u_nb = jax.lax.dynamic_slice_in_dim(u, k0, k_len_i, axis=0)[:, :nb, :nb]
+        fin = jnp.all(jnp.isfinite(u_nb))
+        sub = jnp.take(u_nb, c, axis=1)
+        ov = (sub.real * sub.real + sub.imag * sub.imag).astype(jnp.float64)
+        return ov, fin
+
+    return _eye_ov_k
+
+
+@lru_cache(maxsize=32)
+def _tracked_overlap_program(mesh, nb: int):
+    """Module-level cached JIT factory for ``|U_ref[:, :, cols]^H @ U_cur|^2``."""
+    from functools import partial
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from lxkit import ordered_psum
+
+    nb = int(nb)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    can_xy = (nb % px == 0 and nb % py == 0)
+    rep = NamedSharding(mesh, P())
 
     if can_xy:
         tr_sh = NamedSharding(mesh, P(None, "x", None))
@@ -153,22 +156,88 @@ def sharded_tracked_overlaps(
             im = ordered_psum(dot.imag, "x")
             return (re * re + im * im).astype(jnp.float64)
 
-        @partial(jax.jit, out_shardings=out_sh)
+        @partial(jax.jit, out_shardings=(out_sh, rep))
         def _run(u_tr, u_cur):
-            return _ov_local(
+            u_nb = u_cur[:, :nb, :nb]
+            fin = jnp.all(jnp.isfinite(u_tr)) & jnp.all(jnp.isfinite(u_nb))
+            ov = _ov_local(
                 jax.lax.with_sharding_constraint(u_tr, tr_sh),
-                jax.lax.with_sharding_constraint(u_cur[:, :nb, :nb], cur_sh),
+                jax.lax.with_sharding_constraint(u_nb, cur_sh),
             )
+            return ov, fin
 
-        ov = _run(ref_u_tracked, cur_u)
+        return _run
+
+    @partial(jax.jit, out_shardings=(rep, rep))
+    def _ov_rep(u_tr, u_cur):
+        u_nb = u_cur[:, :nb, :nb]
+        fin = jnp.all(jnp.isfinite(u_tr)) & jnp.all(jnp.isfinite(u_nb))
+        dot = jnp.einsum("kmi,kmj->kij", jnp.conj(u_tr), u_nb)
+        ov = (dot.real * dot.real + dot.imag * dot.imag).astype(jnp.float64)
+        return ov, fin
+
+    return _ov_rep
+
+
+def slice_tracked_columns_sharded(u_sharded, cols_union: np.ndarray, *, mesh, nb: int):
+    """Extract only the tracked columns ``cols_union`` from 2-D sharded ``U``.
+
+    Keeps the leading band axis sharded on ``'x'`` (``P(None, 'x', None)``) so
+    no rank ever materializes a full ``(nk, nb, nb)`` host or device copy.
+    """
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local
+
+    cols = np.asarray(cols_union, dtype=np.int32)
+    cols_j = device_put_process_local(cols, NamedSharding(mesh, P()))
+    return _slice_tracked_columns_program(mesh, int(nb))(u_sharded, cols_j)
+
+
+def sharded_tracked_overlaps(
+    ref_u_tracked,
+    cur_u,
+    cols_union: np.ndarray,
+    *,
+    mesh,
+    nb: int,
+    k_slice: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Compute ``(nk, N_tr, nb)`` float64 overlaps ``|U_ref[:, :, cols]^H @ U_cur|^2`` on device.
+
+    ``ref_u_tracked`` is either ``None`` (the DFT identity basis ``I``, giving
+    ``|U_cur[:, cols, :]|^2``) or a ``(nk, nb, N_tr)`` array produced by
+    :func:`slice_tracked_columns_sharded`.  ``cur_u`` stays 2-D sharded
+    ``P(None, 'x', 'y')``; only the compact ``(nk, N_tr, nb)`` float64 overlap
+    table is gathered to host.
+
+    Optional ``k_slice=(k0, k1)`` (with ``ref_u_tracked=None``) evaluates a
+    contiguous k-chunk through a cached ``dynamic_slice_in_dim`` JIT program
+    so host overlap gathers stay bounded even at ``(4k, 2k, 2k)``.
+    """
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local, gather_to_host
+
+    cols = np.asarray(cols_union, dtype=np.int32)
+    nb = int(nb)
+
+    if ref_u_tracked is None:
+        cols_j = device_put_process_local(cols, NamedSharding(mesh, P()))
+        if k_slice is not None:
+            k0, k1 = int(k_slice[0]), int(k_slice[1])
+            k_len = k1 - k0
+            k0_j = device_put_process_local(np.int32(k0), NamedSharding(mesh, P()))
+            ov, fin = _eye_overlap_program(mesh, nb, k_len)(cur_u, cols_j, k0_j)
+        else:
+            ov, fin = _eye_overlap_program(mesh, nb, None)(cur_u, cols_j)
+        if not bool(jax.device_get(fin)):
+            raise ValueError("SC identity: non-finite rotation")
         return np.asarray(gather_to_host(ov), dtype=np.float64)
 
-    @jax.jit
-    def _ov_rep(u_tr, u_cur):
-        dot = jnp.einsum("kmi,kmj->kij", jnp.conj(u_tr), u_cur[:, :nb, :nb])
-        return (dot.real * dot.real + dot.imag * dot.imag).astype(jnp.float64)
-
-    return np.asarray(gather_to_host(_ov_rep(ref_u_tracked, cur_u)), dtype=np.float64)
+    ov, fin = _tracked_overlap_program(mesh, nb)(ref_u_tracked, cur_u)
+    if not bool(jax.device_get(fin)):
+        raise ValueError("SC identity: non-finite rotation")
+    return np.asarray(gather_to_host(ov), dtype=np.float64)
 
 
 def assign_qp_identity_from_overlaps(

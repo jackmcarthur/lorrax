@@ -824,6 +824,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         )
                         rp = rp_cache[est_sn] = (int(r_e), len(w_e))
                     r_est, p_est = rp
+                    r_est = min(int(r_est), int(est_sm))
+                    p_est = min(int(p_est), max(1, -(-int(est_sm) // max(1, r_est))))
                     pass_est = sigma_pass_bytes(
                         nk=nk_g, n_parent=n_par, n_w=n_w, nb=int(eff_nb), nb_sig=nb_sig_g,
                         n_rmu=n_mu_g, ns=ns_g, px=px, py=py, partner=0, static=True,
@@ -865,6 +867,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     max_slabs=32,
                     max_row_slabs=len(row_cuts) + 1,
                     max_col_slabs=len(col_cuts) + 1,
+                    ns=ns_g,
+                    n_tau_eff=1,
                     build_fn=lambda n_mu, n_nu: plan_sigma_subtile_2d(
                         k_unfold_plan=k_unfold_plan,
                         q_wedge=interaction,

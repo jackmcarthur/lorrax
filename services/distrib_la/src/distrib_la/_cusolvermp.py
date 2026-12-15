@@ -649,23 +649,25 @@ def drop_sentinels(W, Q, n: int):
     return W[side - n:], Q[side - n:, :n]
 
 
+#: Minimum block edge for a layout retry on tiles with ``block > 64`` (smaller blocks
+#: degrade syevd into latency-bound BLAS-2 updates at large ``n``).
+_RETRY_BLOCK_MIN = 64
+
+
 def retry_block(n: int, p: int) -> int | None:
     """A smaller block for the same solve side, or None: the retry layout.
 
-    The largest divisor of the solve tile (:func:`solve_layout`) at most half
-    the default block. The checked eigh solves there again when the default
-    layout's result fails its check; the solve side, its operand and its
-    output are the first attempt's.  Its vendor workspace is queried at its own
-    block beside the default's and the larger priced (``distrib_la.workspace``):
-    measured not larger at n 7912, P4, complex (284 MB at block 86, 317 MB at
-    172), never measured at the smallest blocks this admits (down to 8). One
-    tile per rank is never a retry: its workspace is 2.0 GB there and its wall
-    exceeds the default's at large n/p. Below block 8 there is none (blocks
-    1-4 ran 5-34x slower than one tile).
+    The largest divisor of the solve tile (:func:`solve_layout`) in ``[64, block // 2]``
+    when ``block > 64`` (or ``[8, block // 2]`` for tiny test tiles with ``block <= 64``).
+    Never drops below 64 on large tiles and strictly preserves ``(side // p) % rb == 0``.
+    The checked eigh solves there again when the default layout's result fails its check;
+    when no valid divisor exists in range, returning ``None`` skips straight to the
+    shifted retry at the fast default block.
     """
     side, block = solve_layout(n, p)
     local = side // p
-    return next((d for d in range(block // 2, 7, -1) if local % d == 0), None)
+    floor = _RETRY_BLOCK_MIN if block > _RETRY_BLOCK_MIN else 8
+    return next((d for d in range(block // 2, floor - 1, -1) if local % d == 0), None)
 
 
 def _validate_mesh(mesh: Mesh):

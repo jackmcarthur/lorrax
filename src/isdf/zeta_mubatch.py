@@ -27,6 +27,7 @@ and re-exports all public and tested symbols from :mod:`isdf.zstore` and
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import time
 from functools import partial
@@ -295,7 +296,9 @@ def _allow_2gemm_for_branch(
         eff_room = float(agreed_room) - float(qm_bytes)
     if eff_room <= 0.0:
         return False
-    return _allow_2gemm_1q_headroom(one_q_m, eff_room)
+    # 2-GEMM finalize holds B_q + M_q + T_q + V_q + SUMMA panels (~4.5*M live HBM
+    # peak).  Require 4.5 * one_q_m <= eff_room alongside _allow_2gemm_1q_headroom.
+    return (4.5 * float(one_q_m) <= float(eff_room)) and _allow_2gemm_1q_headroom(one_q_m, eff_room)
 
 
 class ZetaG:
@@ -367,7 +370,11 @@ class ZetaG:
             return bool(override)
         mu_pad = int(self.store.mu_pad)
         n_g = int(self.store.g_axis.logical)
-        if float(n_g) <= 4.0 * float(mu_pad):
+        p_size = max(1, int(_mesh_size(self.mesh)))
+        # P-aware crossover: 2D SUMMA communication grows as O(sqrt(P)), so require
+        # N_G > (4.0 + 0.25 * isqrt(P)) * mu_pad (P=1: 4.25, P=16: 5.0, P=576: 10.0).
+        ratio_min = 4.0 + 0.25 * float(math.isqrt(p_size))
+        if float(n_g) <= ratio_min * float(mu_pad):
             return False
         if int(self.store.Q) == 1 and mu_pad < 8192 and int(self.store.n_Gt) <= 1:
             return False
@@ -1423,13 +1430,20 @@ def _face_coulomb_gram(mesh, left, weights, right, acc=None, *, budget_bytes=Non
 
 
 def _face_room(room_hint: int | None = None) -> int:
-    """Quantize multi-GiB room budgets to the largest power-of-2 <= raw so transient
-    allocations between precompile_contract_v_ahead and _contract_v_face never miss cache."""
+    """Quantize multi-GiB room budgets to coarse power-of-2 steps (<=12.5% loss, never 50%).
+
+    Previously floored ``raw`` to a single power of 2 (discarding up to 49.9% of
+    free HBM, e.g. 63.4 GiB -> 32 GiB).  Using quantum
+    ``step = 1 << (max(256 MiB, raw // 8).bit_length() - 1)`` keeps at least 87.5%
+    of free HBM while limiting compile-cache cardinality to <= 8 buckets per octave.
+    """
     from common.gpu_utils import shared_device_room
     raw = int(shared_device_room("isdf zeta face apply") if room_hint is None else room_hint)
     if raw < (1 << 28):
         return raw
-    return 1 << (raw.bit_length() - 1)
+    base = max(1 << 28, raw // 8)
+    step = 1 << (base.bit_length() - 1)
+    return (raw // step) * step
 
 
 def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *,

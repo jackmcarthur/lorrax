@@ -1330,7 +1330,7 @@ def choose_chi_subtile_2d(
                 greens=greens, nu=est_sn)
             r_e, _ = plan_windows(local_rows, rb_e, lambda: row_cuts)
             r_est = r_cache[est_sn] = int(r_e)
-        return _pass_need(est_sm, est_sn, r_est)
+        return _pass_need(est_sm, est_sn, min(int(r_est), int(est_sm)))
 
     return select_subtile_2d_grid(
         local_rows,
@@ -1342,6 +1342,7 @@ def choose_chi_subtile_2d(
         max_slabs=32,
         max_row_slabs=len(row_cuts) + 1,
         max_col_slabs=len(col_cuts) + 1,
+        ns=ns,
         build_fn=lambda n_mu, n_nu: plan_chi_subtile_2d(
             mesh_xy=mesh_xy, kgrid=kgrid_t, k_unfold_plan=k_unfold_plan,
             face_shape=face_shape, n_out=n_out, complex_contour=complex_contour,

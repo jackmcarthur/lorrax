@@ -288,11 +288,11 @@ def v_qG_table(
     creates — a ~1e−5 point-group asymmetry on the six multiplicity-4 q.
     """
     q_irr_frac = np.asarray(q_irr_frac, dtype=np.float64).reshape(-1, 3)
-    gvec = np.asarray(gvec_components, dtype=np.float64)   # (n_q, 3, ngkmax)
-    if gvec.ndim != 3 or gvec.shape[1] != 3:
+    gvec_raw = np.asarray(gvec_components)                 # (n_q, 3, ngkmax); cast per-q below
+    if gvec_raw.ndim != 3 or gvec_raw.shape[1] != 3:
         raise ValueError(
-            f"gvec_components must be (n_q, 3, ngkmax); got {gvec.shape}")
-    n_q, _, ngkmax = gvec.shape
+            f"gvec_components must be (n_q, 3, ngkmax); got {gvec_raw.shape}")
+    n_q, _, ngkmax = gvec_raw.shape
     if q_irr_frac.shape[0] != n_q:
         raise ValueError(
             f"v_qG_table: q_irr_frac has {q_irr_frac.shape[0]} rows, "
@@ -317,10 +317,15 @@ def v_qG_table(
     tie_rtol = float(head_tie_rtol)
 
     out = np.zeros((n_q, ngkmax), dtype=np.float64)
+    head_k_list: list[np.ndarray] = []
+    head_slices: list[tuple[int, np.ndarray, int, int]] = []
+    k_cursor = 0
+    cutoff_val = None if vcoul_cutoff_ry is None else float(vcoul_cutoff_ry)
     for qi in range(n_q):
         qf = q_irr_frac[qi]
+        gq = np.asarray(gvec_raw[qi], dtype=np.float64)
         v, denom = kernel._v_bare_per_q(
-            qf, gvec[qi], bvec_f=bvec_f, fact=fact,
+            qf, gq, bvec_f=bvec_f, fact=fact,
             bdot=bdot, fft_grid=fft_grid)
         if v_head_fn is not None:
             # ``denom`` is the kernel's own |q+G|^2 — the SAME operand the
@@ -328,18 +333,31 @@ def v_qG_table(
             # truncation can never disagree about the geometry.
             d2min = float(np.min(denom))
             if d2min > 1e-12:      # Γ: head is the separate rank-1 Σ_X term
-                sel = np.nonzero(
-                    np.asarray(denom) <= d2min * (1.0 + tie_rtol))[0]
-                # Value each selected slot from its OWN Cartesian q+G, then
-                # give the whole tied set their MEAN.  Both halves are
-                # load-bearing; see TIED-SET VALUE in the docstring.
-                K_sel = (qf[:, None] + gvec[qi][:, sel]).T @ bvec_f  # (m, 3)
-                h = np.asarray(v_head_fn(K_sel), dtype=np.float64)
-                v = np.array(v, dtype=np.float64, copy=True)
-                v[sel] = float(h.mean()) if h.size > 1 else h
-        if vcoul_cutoff_ry is not None:
-            v = np.where(denom > float(vcoul_cutoff_ry), 0.0, v)
+                denom_arr = np.asarray(denom)
+                sel = np.nonzero(denom_arr <= d2min * (1.0 + tie_rtol))[0]
+                if sel.size > 0:
+                    sel_apply = (
+                        sel[denom_arr[sel] <= cutoff_val]
+                        if cutoff_val is not None else sel
+                    )
+                    if sel_apply.size > 0:
+                        # Collect every q's argmin Cartesian q+G for ONE batched
+                        # v_head_fn call (eliminates Q redundant H2D/syncs).
+                        K_sel = (qf[:, None] + gq[:, sel]).T @ bvec_f  # (m, 3)
+                        head_k_list.append(K_sel)
+                        head_slices.append((qi, sel_apply, k_cursor, k_cursor + int(sel.size)))
+                        k_cursor += int(sel.size)
+        if cutoff_val is not None:
+            v = np.where(denom > cutoff_val, 0.0, v)
         out[qi] = v
+    if head_k_list:
+        K_all = np.concatenate(head_k_list, axis=0)
+        h_all = np.asarray(v_head_fn(K_all), dtype=np.float64).reshape(-1)
+        for qi, sel_apply, lo, hi in head_slices:
+            h = h_all[lo:hi]
+            # Value each selected slot from its OWN Cartesian q+G, then give
+            # the whole tied set their MEAN (see TIED-SET VALUE docstring).
+            out[qi, sel_apply] = float(h.mean()) if h.size > 1 else h
     return out
 
 
@@ -416,12 +434,12 @@ def head_slot_table(
     exists to remove.
     """
     q_irr_frac = np.asarray(q_irr_frac, dtype=np.float64).reshape(-1, 3)
-    gvec = np.asarray(gvec_components, dtype=np.float64)
-    if gvec.ndim != 3 or gvec.shape[1] != 3:
+    gvec_raw = np.asarray(gvec_components)
+    if gvec_raw.ndim != 3 or gvec_raw.shape[1] != 3:
         raise ValueError(
             f"head_slot_table: gvec_components must be (n_q, 3, ngkmax); "
-            f"got {gvec.shape}")
-    n_q = gvec.shape[0]
+            f"got {gvec_raw.shape}")
+    n_q = gvec_raw.shape[0]
     if q_irr_frac.shape[0] != n_q:
         raise ValueError(
             f"head_slot_table: q_irr_frac has {q_irr_frac.shape[0]} rows, "
@@ -435,10 +453,14 @@ def head_slot_table(
     v_avg = np.zeros(n_q)
     len2 = np.zeros(n_q)
     mult = np.zeros(n_q, np.int32)
+    head_k_list: list[np.ndarray] = []
+    head_slices: list[tuple[int, int, int]] = []
+    k_cursor = 0
     for qi in range(n_q):
         qf = q_irr_frac[qi]
+        gq = np.asarray(gvec_raw[qi], dtype=np.float64)
         v, denom = kernel._v_bare_per_q(
-            qf, gvec[qi], bvec_f=bvec_f, fact=fact,
+            qf, gq, bvec_f=bvec_f, fact=fact,
             bdot=geometry.bdot, fft_grid=geometry.fft_grid)
         d2min = float(np.min(denom))
         if d2min <= 1e-12:
@@ -461,13 +483,16 @@ def head_slot_table(
         v_bare[qi] = float(np.mean(np.asarray(v)[sel]))
         if v_head_fn is None:
             v_avg[qi] = v_bare[qi]
-        else:
-            K_sel = (qf[:, None] + gvec[qi][:, sel]).T @ bvec_f
-            h = np.asarray(v_head_fn(K_sel), dtype=np.float64)
-            # ``h`` is (m,) even at m == 1 — v_head_fn's contract is a
-            # 1-D return.  The mean over a one-element tied set is that
-            # element, so this is the tied-set rule with no branch.
-            v_avg[qi] = float(np.mean(h))
+        elif sel.size > 0:
+            K_sel = (qf[:, None] + gq[:, sel]).T @ bvec_f
+            head_k_list.append(K_sel)
+            head_slices.append((qi, k_cursor, k_cursor + int(sel.size)))
+            k_cursor += int(sel.size)
+    if head_k_list:
+        K_all = np.concatenate(head_k_list, axis=0)
+        h_all = np.asarray(v_head_fn(K_all), dtype=np.float64).reshape(-1)
+        for qi, lo, hi in head_slices:
+            v_avg[qi] = float(np.mean(h_all[lo:hi]))
 
     k_meas = int(mult.max()) if n_q else 0
     k = int(k_max) if k_max else max(1, k_meas)

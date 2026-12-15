@@ -48,7 +48,7 @@ PROBES = 8
 #: the same verdict from the same reduced norms.
 _SEED = 20261002
 #: Newton-Schulz steps the shifted retry may take (it stops at n * eps).
-ORTHONORMALIZE_STEPS = 12
+ORTHONORMALIZE_STEPS = 6
 
 
 def accept(n, dtype=np.complex128):
@@ -195,7 +195,15 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
     pin = (lambda r: r) if constrain is None else constrain
 
     def solve(a, cut=None):     # ``cut`` is the checked routes' (checked_eigh); a bare solve ignores it
-        dead = jnp.all(a == 0, axis=-1)
+        n_side = int(a.shape[-1])
+        row_max = jnp.max(jnp.abs(a), axis=-1)
+        mat_max = jnp.max(row_max, axis=-1, keepdims=True)
+        row_tol = (float(n_side) * float(np.finfo(a.real.dtype).eps)) * mat_max
+        dead = jnp.where(
+            (mat_max > 0) & jnp.isfinite(mat_max),
+            row_max <= row_tol,
+            jnp.all(a == 0, axis=-1),
+        )
         has_dead = jnp.any(dead)
 
         def _deflate_and_solve(mat, dead_rows):
@@ -210,11 +218,17 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
             diagonal = jnp.where(dead_rows, sentinel, s).astype(mat.dtype)
             values, vectors = pin(eigh(_add_diagonal(mat, diagonal, mesh)))
             restored = jnp.where(values < -1.5 * bound[..., None], 0, values - s)
-            # Sentinels come out first; only a negative live eigenvalue must move ahead of the zeros.
-            # Agree across the mesh (one 4-byte pmax) so a rank-local sign flip near zero
-            # cannot split the cross-device column reorder cond into a deadlock.
+            # Sentinels come out first; only a genuinely negative live eigenvalue must move
+            # ahead of the zeros. On a distributed mesh, ignore PSD roundoff down to
+            # -100 * n * eps * bound so a -1e-18 noise eigenvalue never triggers a full
+            # cross-device permute_rows_local all-to-all; agree across the mesh (one pmax).
+            neg_tol = (
+                100.0 * float(n) * float(np.finfo(mat.real.dtype).eps) * bound[..., None]
+                if mesh is not None
+                else 0.0
+            )
             live_negative = _any_rank(
-                jnp.any((restored < 0) & jnp.any(dead_rows, axis=-1, keepdims=True)),
+                jnp.any((restored < -neg_tol) & jnp.any(dead_rows, axis=-1, keepdims=True)),
                 mesh,
             )
 
@@ -385,24 +399,42 @@ def orthonormalize(vectors, *, matmul, mesh=None):
     return vectors, steps
 
 
-def shifted(eigh, *, matmul, mesh=None):
-    """Solve A + s I, s = ||live part of A||_F, re-orthonormalize, return A's eigenpairs.
+def _probe_orthogonality_error(vectors, *, mesh=None):
+    """Fast O(n^2 k) (k=PROBES) orthogonality check ||(V^H V - I) X||_F / ||X||_F."""
+    n = int(vectors.shape[-1])
+    x = probes(n, vectors.dtype)
+    vx = _face_probe_product(vectors, x, mesh=mesh)
+    gram = _face_probe_product(vectors, vx, mesh=mesh, adjoint=True) - x
+    norm_probes = x if mesh is None else jax.lax.with_sharding_constraint(x, NamedSharding(mesh, P()))
+    norm_x = jnp.maximum(_norm(norm_probes), jnp.finfo(vectors.real.dtype).tiny)
+    orth = _norm(gram, mesh, _rows(vectors.ndim, "y" if mesh is not None else "x")) / norm_x
+    return jnp.max(orth)
 
-    The shift moves a large (near-)zero cluster away from the origin.
-    cuSOLVERMp's silent failures on rank-deficient PSD responses (n 432, no
-    zero row, every block size), on the CT metric's zero block (n 2688, block
-    224) and on a sentinel-padded H'_vv (n 9152, 4x4) all pass shifted (probe
-    residual <= 1.3e-15). Where the shifted vectors are still not orthonormal
-    inside a cluster (n 18304, a 3/4-wide near-zero cluster: orthogonality
-    2e-2), ``orthonormalize`` repairs them. s excludes rows that carry only a
-    diagonal entry (deflation sentinels). The eigenvalues come back with an
-    absolute error ~ eps (||A|| + s) <= eps sqrt(n) ||A||_2, below the
-    n eps lambda_max support line of the response callers.
+
+def shifted(eigh, *, matmul, mesh=None):
+    """Solve A + s I, s = ||live part of A||_F, re-orthonormalize if needed, return A's eigenpairs.
+
+    Runs a fast O(n^2 k) (k=PROBES) probe orthogonality check before invoking
+    :func:`orthonormalize`, skipping the full (n,n) Newton-Schulz GEMM when the shifted
+    vectors already satisfy probe orthogonality within tolerance.
     """
     def solve(a):
         s = _live_norm(a, mesh)
         values, vectors = eigh(a + s[..., None, None] * _eye_like(a))
-        vectors, _ = orthonormalize(vectors, matmul=matmul, mesh=mesh)
+        n = int(vectors.shape[-1])
+        probe_target = 0.5 * float(accept(n, vectors.dtype))
+        probe_err = _probe_orthogonality_error(vectors, mesh=mesh)
+        already_ortho = _all_ranks(jnp.isfinite(probe_err) & (probe_err <= probe_target), mesh)
+        if not isinstance(vectors, jax.core.Tracer):
+            if not bool(already_ortho):
+                vectors, _ = orthonormalize(vectors, matmul=matmul, mesh=mesh)
+            return values - s[..., None], vectors
+        vectors = jax.lax.cond(
+            already_ortho,
+            lambda v: v,
+            lambda v: orthonormalize(v, matmul=matmul, mesh=mesh)[0],
+            vectors,
+        )
         return values - s[..., None], vectors
     return solve
 

@@ -131,11 +131,17 @@ def _minimax_chi_operands(wfns, eref, vmax, cmin, t, alpha):
 # so compile-time table allocations never cause compute_chi0 to re-plan a different 2D grid.
 # Keyed by weakref.ref(k_unfold_plan) with weakref.finalize eviction (never raw id()).
 _CHI_PRECOMPILED_SUBTILE_ROOM: dict = {}
+#: Bounded compiled-executable cache for ``_run_minimax_chi``'s ``prepare_green_operands``
+#: path, keyed by ``(id(selected), sum_layout, abstract_leaf_signatures)``.
+#: Each value stores ``(selected, executable)`` so ``id(selected)`` stays pinned while cached.
+_MINIMAX_CHI_EXEC_CACHE: dict = {}
+_MINIMAX_CHI_EXEC_CACHE_MAX = 64
 
 
 def clear_chi_precompile_cache() -> None:
-    """Clear the precompile_chi0 -> compute_chi0 2D sub-tile room handoff cache."""
+    """Clear the precompile_chi0 -> compute_chi0 handoff and minimax executable caches."""
     _CHI_PRECOMPILED_SUBTILE_ROOM.clear()
+    _MINIMAX_CHI_EXEC_CACHE.clear()
 
 
 try:
@@ -203,9 +209,14 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                 * 16.0 * float(nk_in_p) * float(nb_full_p) * float(ns_p) * float(n_rmu_p)
                 / float(ranks_p)
             )
+            qm_est = float(n_q_out) * 16.0 * float(n_rmu_p) * float(n_rmu_p) / float(ranks_p)
+            residents_est = f_est if bool(return_host_spill) else (qm_est + f_est)
             b_cur = float(device_budget_bytes())
             live_cur = float(_mem.room(bucketed=False)) if _mem.run() else None
-            room_cur = max(0.0, min(b_cur - f_est, live_cur) if live_cur is not None else (b_cur - f_est))
+            room_cur = max(
+                0.0,
+                min(b_cur - residents_est, live_cur) if live_cur is not None else (b_cur - residents_est),
+            )
             try:
                 plan_ref = weakref.ref(k_unfold_plan)
             except TypeError:
@@ -224,7 +235,7 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                     face_shape=face_shape, n_out=int(n_out), n_q_out=int(n_q_out),
                     complex_contour=bool(complex_contour), real_times=bool(real_times),
                     out_host_spill=bool(return_host_spill),
-                    budget_bytes=b_cur, F_bytes=f_est, live_room_bytes=room_cur,
+                    budget_bytes=b_cur, F_bytes=residents_est, live_room_bytes=room_cur,
                 )
                 if pre_key is not None:
                     _CHI_PRECOMPILED_SUBTILE_ROOM[pre_key] = (b_cur, room_cur, chi_plan)
@@ -249,7 +260,7 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                         face_shape=face_shape, n_out=int(n_out), n_q_out=int(n_q_out),
                         complex_contour=bool(complex_contour), real_times=bool(real_times),
                         out_host_spill=bool(return_host_spill),
-                        budget_bytes=b_cur, F_bytes=f_est, live_room_bytes=room_cur,
+                        budget_bytes=b_cur, F_bytes=residents_est, live_room_bytes=room_cur,
                     )
     if chi_plan is not None:
         from common.collectives import (
@@ -435,7 +446,27 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                 left_is_nmu=(left_is_nmu and sum_layout == "face"),
                 **pkwargs)
             selected_R_box[0] = int(getattr(selected, "R", selected.row_plan.rows))
-            executable = selected.lower(args[0], *prepared, *args[3:]).compile()
+            exec_args = (args[0], *prepared, *args[3:])
+            sel_ref = weakref.ref(selected)
+            exec_key = (
+                sel_ref,
+                str(sum_layout),
+                tuple(
+                    (
+                        tuple(int(d) for d in leaf.shape),
+                        str(leaf.dtype),
+                        getattr(leaf, "sharding", None),
+                    )
+                    for leaf in jax.tree.leaves(exec_args)
+                ),
+            )
+            executable = _MINIMAX_CHI_EXEC_CACHE.get(exec_key)
+            if executable is None:
+                executable = selected.lower(*exec_args).compile()
+                if len(_MINIMAX_CHI_EXEC_CACHE) >= _MINIMAX_CHI_EXEC_CACHE_MAX:
+                    _MINIMAX_CHI_EXEC_CACHE.pop(next(iter(_MINIMAX_CHI_EXEC_CACHE)))
+                _MINIMAX_CHI_EXEC_CACHE[exec_key] = executable
+                weakref.finalize(selected, _MINIMAX_CHI_EXEC_CACHE.pop, exec_key, None)
             return executable, [executable], selected.native_scratch
 
         sum_layout, prepared, executable = prepare_green_operands(
@@ -868,6 +899,9 @@ def matsubara_rule(wfns, occupation_state, nu_indices, *, rel_tol,
     beta = 1.0 / float(occupation_state.smearing_width_ry)
     mu = float(occupation_state.mu_ry)
     live_stop = int(wfns.slices.cond.stop)
+    b4_logical = getattr(wfns.slices, "b4_logical", None)
+    if b4_logical is not None and int(b4_logical) > 0:
+        live_stop = min(live_stop, int(b4_logical) - int(wfns.slices.b0))
     energies = np.asarray(jax.device_get(wfns.enk), dtype=np.float64)[:, :live_stop]
     occupied = np.asarray(jax.device_get(occupation_state.f_kn), dtype=np.float64)[:, :live_stop]
     if occupied.shape != energies.shape:

@@ -101,6 +101,13 @@ def make_rule(span: float, height: float, tolerance: float,
         low, high = 1, 1
         while _panel_error(span, height, duration, high, order) > tolerance / 2:
             high *= 2
+            if high > (1 << 20):
+                raise RuntimeError(
+                    f"GATE minimax_analytic_line_panels: panel count exceeded {1 << 20} "
+                    f"(span={span:g}, height={height:g}, tolerance={tolerance:g}, order={order}); "
+                    "want <= 1<<20 panels; why: unbounded panel doubling stalls or exhausts memory; "
+                    "fix: widen height or relax tolerance."
+                )
         while low < high:
             mid = (low + high) // 2
             if _panel_error(span, height, duration, mid, order) <= tolerance / 2:

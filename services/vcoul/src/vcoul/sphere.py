@@ -52,6 +52,14 @@ def fft_box_miller(fft_grid):
 
 
 _Q_CHUNK_SIZE = 16
+_SPHERE_CHUNK_BYTES = 256 << 20
+
+
+def _resolve_q_chunk_size(n_rtot: int, q_chunk_size: int = _Q_CHUNK_SIZE) -> int:
+    """Cap q-chunk width so ``qG_cart`` + ``qG_norm2`` (32 B/elem) stay <= 256 MiB."""
+    cap = max(1, int(q_chunk_size))
+    byte_cap = max(1, int(_SPHERE_CHUNK_BYTES // max(1, 32 * max(1, int(n_rtot)))))
+    return max(1, min(cap, byte_cap))
 
 
 def _chunk_sphere_mask(q_cart_chunk, G_cart, cutoff: float) -> np.ndarray:
@@ -100,7 +108,7 @@ def bare_coulomb_sphere_mask(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry,
     if n_q == 0:
         return mask, G_int
 
-    chunk = max(1, int(q_chunk_size))
+    chunk = _resolve_q_chunk_size(n_rtot, q_chunk_size)
     cutoff = float(vcoul_cutoff_ry)
     G_cart = G_frac @ bvec_f                                    # (n_rtot, 3)
     q_cart = q_irr_frac @ bvec_f                                # (n_q, 3)
@@ -148,7 +156,7 @@ def bare_coulomb_sphere_indices(fft_grid, bvec, q_irr_frac, vcoul_cutoff_ry,
             "ngkmax": 0,
         }
 
-    chunk = max(1, int(q_chunk_size))
+    chunk = _resolve_q_chunk_size(int(G_frac.shape[0]), q_chunk_size)
     cutoff = float(vcoul_cutoff_ry)
     G_cart = G_frac @ bvec_f
     q_cart = q_irr_frac @ bvec_f

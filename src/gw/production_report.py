@@ -2221,14 +2221,26 @@ class GWProductionReport(ProductionReport):
             or getattr(getattr(config, "sc", None), "force_distributed_eigh", False)
         )
         mode_val = getattr(getattr(config, "compute_mode", None), "value", "tangential")
+        w_acc = str(getattr(getattr(config, "sigma", None), "w_accuracy", "production")
+                    or "production").strip().lower()
+        trs_allowed = bool(getattr(sym, "trs_allowed", True))
+        bispinor_flag = bool(getattr(config, "bispinor", False))
+        rec_raw = getattr(meta, "tangential_recipe", None)
+        rec = rec_raw if isinstance(rec_raw, dict) else {}
         stream_samples = 0
         if str(mode_val) == "tangential":
-            rec = getattr(meta, "tangential_recipe", None) or {}
+            from common.memory_plan import tangential_bank_equiv_matrices
             n_s_est = len(rec.get("fit_ids", ())) + len(rec.get("held_ids", ()))
             if n_s_est <= 0:
-                n_s_est = 24
-            # Disk bank streams whenever the whole sample bank does not comfortably fit in device memory.
-            bank_per_rank = float(2 * n_s_est * nq_irr * 16 * n_mu * n_mu) / max(1, px * py)
+                n_s_est = 13 if w_acc == "relaxed" else 24
+            equiv_m = tangential_bank_equiv_matrices(
+                n_samples=n_s_est, w_accuracy=w_acc,
+                trs_allowed=trs_allowed, bispinor=bispinor_flag,
+                recipe=rec or None,
+            )
+            n_rows_est = max(1, int(nq_irr)) * (4 if bispinor_flag else 1)
+            # Disk bank streams whenever the compressed bank payload does not comfortably fit in device memory.
+            bank_per_rank = float(equiv_m * n_rows_est * 16 * n_mu * n_mu) / max(1, px * py)
             if budget > 0.0 and bank_per_rank > 0.35 * budget:
                 stream_samples = int(n_s_est)
         fft_raw = getattr(wfn, "fft_grid", None)
@@ -2241,7 +2253,6 @@ class GWProductionReport(ProductionReport):
             kg_raw = getattr(meta, "kgrid", None)
         kgrid = (tuple(int(v) for v in kg_raw)
                  if kg_raw is not None and len(kg_raw) == 3 else None)
-        trs_allowed = bool(getattr(sym, "trs_allowed", True))
         persist_w0 = bool(getattr(config, "write_restart_tensors", True))
         write_zeta = bool(getattr(config, "write_zeta_file", True))
         qp_solver = getattr(config, "qp_solver", None)
@@ -2304,6 +2315,8 @@ class GWProductionReport(ProductionReport):
             ranks_per_node=_ranks_per_node,
             host_node_total_bytes=_host_node_tot,
             nb_zeta_left=_nb_zeta_left,
+            w_accuracy=w_acc,
+            tangential_recipe=(rec or None),
         )
         self.memory_plan(plan)
         planned = [

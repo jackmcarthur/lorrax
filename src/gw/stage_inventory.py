@@ -57,12 +57,29 @@ def host_share_for_platform(platform: str = "CUDA") -> float:
     return float(HOST_SHARE)
 
 
-def default_budget_for_platform(platform: str = "CUDA", linalg: str = "auto") -> float:
-    """Default per-rank device planning budget for ``platform`` and ``linalg``."""
-    if str(platform or "CUDA").strip().upper() == "ROCM":
-        return float(ROCM_BUDGET)
+def default_budget_for_platform(
+    platform: str = "CUDA", linalg: str = "auto", *, ranks: int | None = None,
+) -> float:
+    """Default per-rank device planning budget for ``platform``, ``linalg``, and ``ranks``."""
+    from lxkit import leg_for_platform
+    plat_u = str(platform or "CUDA").strip().upper()
     layout = str(linalg or "auto").strip().lower()
-    return float(BUDGET["distributed"] if layout == "distributed" else BUDGET["local"])
+    if plat_u == "ROCM":
+        base = float(ROCM_BUDGET)
+        leg_key = "ROCM"
+        peer_linalg = "distributed"
+    else:
+        base = float(BUDGET["distributed"] if layout == "distributed" else BUDGET["local"])
+        leg_key = "CUDA" if plat_u == "CUDA" else ("cpu" if plat_u == "CPU" else plat_u)
+        peer_linalg = "distributed" if layout == "distributed" else "local"
+    if ranks is None or int(ranks) <= 4 or plat_u == "CPU":
+        return base
+    leg = leg_for_platform(leg_key)
+    if not getattr(leg, "accelerator", False):
+        return base
+    peer_out = float(memory._peer_outside_bytes(leg, peer_linalg, ranks=int(ranks)))
+    reserve = float(getattr(leg, "memory_reserve", 0.0) or 0.0)
+    return max(0.0, base - peer_out * (1.0 - reserve))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,8 +144,10 @@ def _mesh_shape(P: int, mesh_shape: tuple[int, int] | None = None) -> tuple[int,
     return _mesh(P)
 
 
-def _platform_contexts(platform: str = "CUDA") -> tuple[float, float]:
-    """``(distributed_context, second_context)`` bytes per rank for ``platform``."""
+def _platform_contexts(
+    platform: str = "CUDA", *, ranks: int | None = None,
+) -> tuple[float, float]:
+    """``(distributed_context, second_context)`` bytes per rank for ``platform`` and ``ranks``."""
     from lxkit import leg_for_platform
     key = str(platform or "CUDA").strip()
     if key.upper() in ("CUDA", "ROCM"):
@@ -140,6 +159,12 @@ def _platform_contexts(platform: str = "CUDA") -> tuple[float, float]:
         return 0.0, 0.0
     ctx1 = float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
     ctx2 = float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0)
+    if ranks is not None and int(ranks) > 4:
+        peer_prov = (
+            float(memory._peer_outside_bytes(leg, "distributed", ranks=int(ranks)))
+            - float(memory._peer_outside_bytes(leg, "local", ranks=int(ranks)))
+        )
+        ctx1 += max(0.0, peer_prov)
     return ctx1, ctx2
 
 
@@ -199,7 +224,7 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
     from runtime.tiles import TILE_BYTES
     u = _units(d, P, mesh_shape=mesh_shape)
     px, py = _mesh_shape(P, mesh_shape)
-    lim = BUDGET["local"] if budget is None else float(budget)
+    lim = default_budget_for_platform(platform, "local", ranks=P) if budget is None else float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
     plat_u = str(platform or "CUDA").strip().upper()
     mu, nb = u["mu"], u["nb"]
@@ -254,7 +279,7 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
 
         sel = select_subtile_2d_grid(
             mu_loc, nu, need_bytes_fn=_need_chi_sub, room_bytes=room, safety=0.90,
-            headroom_target_bytes=headroom_target, max_slabs=32,
+            headroom_target_bytes=headroom_target, max_slabs=32, ns=d.ns,
         )
         if sel is not None:
             n_mu, n_nu, s_mu, s_nu = sel
@@ -319,13 +344,13 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 host_budget=host_budget, mesh_shape=mesh_shape,
             )
             lim_z = (
-                default_budget_for_platform(platform, "local")
+                default_budget_for_platform(platform, "local", ranks=P)
                 if budget is None else float(budget)
             )
             if ctx1_pending is None:
                 ctx1_eff = (
                     0.0 if (P <= 1 or plat_u in ("ROCM", "CPU"))
-                    else _platform_contexts(plat_u)[0]
+                    else _platform_contexts(plat_u, ranks=P)[0]
                 )
             else:
                 ctx1_eff = float(ctx1_pending)
@@ -511,6 +536,8 @@ def sigma_subtile_2d_route(
                 r_e, w_e = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w, nu_override=s_nu)
             rp = row_plan_cache[s_nu] = (int(r_e), len(w_e))
         r_est, p_est = rp
+        r_est = min(int(r_est), int(s_mu))
+        p_est = min(int(p_est), max(1, -(-int(s_mu) // max(1, r_est))))
         pass_est = sigma_pass_bytes(
             **sizes, R=r_est, passes=p_est, sum_layout="axis",
             stores_rows_in_kernel=stores_rows_in_kernel, fused_w=fused_w,
@@ -527,6 +554,8 @@ def sigma_subtile_2d_route(
         mu_loc, nu_loc, need_bytes_fn=_need_sig_sub,
         room_bytes=room_before_poles, safety=0.90, max_slabs=32,
         headroom_target_bytes=max(0.0, 0.84 * float(budget) - float(base_no_poles)),
+        ns=d.ns,
+        n_tau_eff=(1 if static else None),
     )
     if sel is None:
         return None
@@ -551,7 +580,7 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
     u = _units(d, P, mesh_shape=mesh_shape)
-    lim = default_budget_for_platform(platform, "local") if budget is None else float(budget)
+    lim = default_budget_for_platform(platform, "local", ranks=P) if budget is None else float(budget)
     plat_u = str(platform or "CUDA").strip().upper()
     is_cpu = plat_u == "CPU"
     meta = SimpleNamespace(nk_tot=d.nk, nspinor=d.ns, n_rmu_padded=u["mu"], n_rmu=u["mu"],
@@ -687,7 +716,7 @@ def _get_stage_model(d: Deck, P: int, *, budget: float | None = None,
     layout = str(linalg or "auto").strip().lower()
     plat = str(platform or "CUDA").strip().upper()
     if budget is None:
-        eff_budget = default_budget_for_platform(plat, layout)
+        eff_budget = default_budget_for_platform(plat, layout, ranks=ranks)
     else:
         eff_budget = float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
@@ -726,7 +755,8 @@ def stage_bytes(d: Deck, P: int, *, budget: float | None = None,
         rows = [(r, p.bytes(),
                  (float(budget) if budget is not None
                   else default_budget_for_platform(
-                      platform, "distributed" if r == "distributed" else "local")))
+                      platform, "distributed" if r == "distributed" else "local",
+                      ranks=int(P))))
                 for r, p in routes]
         fit = [r for r in rows if r[1] <= r[2]]
         out[name] = (fit or sorted(rows, key=lambda r: r[1] - r[2]))[0]

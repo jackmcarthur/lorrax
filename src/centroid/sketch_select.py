@@ -162,15 +162,33 @@ def sketch_row_carrier(n_rows: int, mesh: Mesh) -> int:
     return -(-int(n_rows) // p) * p
 
 
-def sketch_block_columns(n_rows_pad: int) -> int:
-    """Block columns ``m_b``: byte-driven cap from ``runtime.tiles``."""
-    from runtime.tiles import tile_units
-    return int(tile_units(_C128 * int(n_rows_pad), _gram_block_cap()))
+def sketch_block_columns(n_rows_pad: int, *, room_bytes: float | int | None = None) -> int:
+    """Block columns ``m_b``: byte-driven cap from ``runtime.tiles`` or live ``room_bytes``.
+
+    When ``room_bytes`` is supplied and positive, scales the block budget across
+    ``clamp(0.15 * room_bytes, 1 GiB, 4 GiB) // (16 * R)`` (clamped by ``_gram_block_cap()``),
+    keeping 1 GiB ``TILE_BYTES`` default when ``room_bytes is None`` for backward compat.
+    """
+    from runtime.tiles import TILE_BYTES, tile_units
+    cap = _gram_block_cap()
+    per_col = max(1, _C128 * max(1, int(n_rows_pad)))
+    if room_bytes is not None and math.isfinite(float(room_bytes)) and float(room_bytes) > 0.0:
+        lo_b = max(1, int(TILE_BYTES))
+        hi_b = max(lo_b, 4 * (1 << 30))
+        budget_b = min(hi_b, max(lo_b, int(0.15 * float(room_bytes))))
+        return max(1, min(cap, int(budget_b // per_col)))
+    return int(tile_units(per_col, cap))
 
 
-def sketch_block_default(largest_orbit: int, n_rows_pad: int | None = None) -> int:
+def sketch_block_default(
+    largest_orbit: int, n_rows_pad: int | None = None, *, room_bytes: float | int | None = None,
+) -> int:
     """Orbits per block: ``max(1, m_b // |O|max)`` with ``m_b`` from :func:`sketch_block_columns`."""
-    cols = _gram_block_cap() if n_rows_pad is None else sketch_block_columns(n_rows_pad)
+    cols = (
+        _gram_block_cap()
+        if n_rows_pad is None
+        else sketch_block_columns(n_rows_pad, room_bytes=room_bytes)
+    )
     return max(1, int(cols) // max(1, int(largest_orbit)))
 
 
@@ -465,7 +483,19 @@ def _star_row_tile_plan(per_row: float, n_rows: int, n_rows_pad: int,
         valid_from = np.asarray([j * width for j in range(len(starts))], dtype=np.int32)
         return int(width), np.asarray(starts, dtype=np.int32), valid_from
     raw = int(tile_units(per_row, int(n_rows_pad)))
-    width = min(int(n_rows_pad), max(p, (raw // p) * p))
+    if raw >= p:
+        width = min(int(n_rows_pad), (raw // p) * p)
+    else:
+        # Avoid forcing width = P (e.g. 576) when raw < P causes O(P) HBM blowup;
+        # align to px = mesh.shape['x'] (or isqrt(P)) and pad inside _star_mix's all_to_all.
+        _mshape = getattr(mesh, "shape", None)
+        px = (
+            max(1, int(_mshape["x"]))
+            if (_mshape is not None and "x" in _mshape)
+            else max(1, math.isqrt(p))
+        )
+        align = max(1, min(px, int(n_rows_pad)))
+        width = min(int(n_rows_pad), max(align, (raw // align) * align))
     n_tiles = -(-int(n_rows) // width)
     starts = np.asarray([min(j * width, int(n_rows_pad) - width)
                          for j in range(n_tiles)], dtype=np.int32)
@@ -575,14 +605,19 @@ def _sketch_star_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: 
         out_spec=P(None, None, CAND), warmup=False)
     scale = 1.0 / math.sqrt(float(n_rows))
     need_a2a = (not is_identity_perm) and (p_size > 1)
-    width_loc = int(width) // p_size if need_a2a else int(width)
+    width_pad = -(-int(width) // p_size) * p_size if need_a2a else int(width)
+    width_loc = width_pad // p_size if need_a2a else int(width)
 
     def _star_mix(u_p, sym_perm, s_len, s_slot, s_trs, s_sw, s_kids, start,
                   key_mix_data):
         key_mix = jax.random.wrap_key_data(key_mix_data)
         if need_a2a:
+            u_in = (
+                jnp.pad(u_p, ((0, width_pad - int(width)), (0, 0)))
+                if width_pad > int(width) else u_p
+            )
             u_slab = lax.all_to_all(
-                u_p, CAND, split_axis=0, concat_axis=1, tiled=True)
+                u_in, CAND, split_axis=0, concat_axis=1, tiled=True)
             my_rows = (start + lax.axis_index(CAND) * jnp.int32(width_loc)
                        + jnp.arange(width_loc, dtype=jnp.int32))
         else:
@@ -602,8 +637,9 @@ def _sketch_star_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: 
         acc_slab = lax.fori_loop(
             jnp.int32(0), s_len, one_member, jnp.zeros_like(u_slab))
         if need_a2a:
-            return lax.all_to_all(
+            out = lax.all_to_all(
                 acc_slab, CAND, split_axis=1, concat_axis=0, tiled=True)
+            return out[:int(width)] if width_pad > int(width) else out
         return acc_slab
 
     star_mix_sm = shard_map(
@@ -1488,13 +1524,15 @@ def prune_candidates_by_sketch(
         n_groups = int(dense_id.max()) + 1
     sizes = np.bincount(dense_id, minlength=n_groups)
     s_max = int(sizes.max())
-    n_slots = (int(sketch_block) if int(sketch_block) > 0
-               else sketch_block_default(s_max, n_rows_pad))
-    n_slots = max(1, min(n_slots, n_groups))
-
     from runtime.padding import padded_mu_extent
     from lxkit import memory
     from common.gpu_utils import device_budget_bytes
+    device_budget_bytes()
+    live_room = memory.room(bucketed=False) if "budget" in memory.run() else None
+    n_slots = (int(sketch_block) if int(sketch_block) > 0
+               else sketch_block_default(s_max, n_rows_pad, room_bytes=live_room))
+    n_slots = max(1, min(n_slots, n_groups))
+
     m_pad = padded_mu_extent(M, mesh)
     ns = 4 if bispinor else int(wfn.nspinor)
     per_k = _batch_bytes_per_k(mesh, ns=ns, m_pad=m_pad, left=left, right=right,
@@ -1506,7 +1544,6 @@ def prune_candidates_by_sketch(
     proposal = _memory_proposal(mesh, n_rows_pad=n_rows_pad, m_pad=m_pad, ns=ns,
                                 nb_r=right[1] - right[0],
                                 faces_per_rank=per_k * k_batch, m_b=m_b)
-    device_budget_bytes()
     memory.admit("kmeans candidate sketch (proposal)", proposal,
                  memory.room(bucketed=False))
     terms = proposal.terms()

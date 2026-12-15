@@ -879,7 +879,7 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
     out_v = NamedSharding(mesh, batch)
     n_iters = max(0, int(n_power) - 1)
     k_cert = _rsvd_cert_width(ell)
-    max_extra = _RSVD_MAX_EXTRA_ROUNDS
+    max_extra = _rsvd_max_extra(n, ell)
 
     def _local(w_loc, real_rows):
         local_b = int(w_loc.shape[0])
@@ -931,8 +931,8 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
         wh_q0, s0, v_rot0, ok0, ratio0, rho0 = _extract_and_certify(v_start)
 
         def _need_more(carry):
-            _, _, _, ok, _, _, rnd = carry
-            return (~jnp.all(ok)) & (rnd < max_extra)
+            _, _, _, ok, worst_ratio, rho, rnd = carry
+            return _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)
 
         def _extra_round(carry):
             wh_q_cur, _, _, _, _, _, rnd = carry
@@ -944,43 +944,67 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             wh_qc, s_c, v_r, ok_c, ratio_c, rho_c = _extract_and_certify(v_next)
             return wh_qc, s_c, v_r, ok_c, ratio_c, rho_c, rnd + 1
 
-        _, s_loc, v_loc, ok_fin, _, _, _ = jax.lax.while_loop(
+        _, s_loc, v_loc, ok_fin, _, rho_fin, _ = jax.lax.while_loop(
             _need_more, _extra_round, (wh_q0, s0, v_rot0, ok0, ratio0, rho0, jnp.int32(0))
         )
 
+        # Flat spectra near ell (rho >= 0.99) can cross ell with a boundary multiplet
+        # and would trigger a second full eigh in _randomized_right_singular_vectors;
+        # bail out directly to NaN so fallback() runs exact eigh at most once.
+        bail_flat = (~ok_fin) & live & (rho_fin >= 0.99)
+        skip_row = ok_fin | (~live) | bail_flat
+
         def _exact_fallback(_):
-            eye_n = jnp.eye(n, dtype=jnp.complex128)
-            gram = jnp.matmul(wh, w)
-            gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
-            gram_safe = jnp.where(ok_fin[:, None, None], eye_n[None], gram)
-            lam_fb, evec_fb = distrib_la.checked_local_eigh(gram_safe)
-            gram_fin = (
-                jnp.all(jnp.isfinite(lam_fb), axis=-1)
-                & jnp.all(jnp.isfinite(evec_fb), axis=(-2, -1))
-            )
-            v_fb0 = evec_fb[:, :, ::-1][:, :, :ell]
-            # Refine W^H W eigenvectors via one subspace step + Jordan-Wielandt
-            # dilation so condition-number squaring O(eps * kappa^2) drops back to
-            # O(eps * kappa) and Takagi conjugate-port closure holds on fallback too.
-            v_ref_in = _power_step(0, v_fb0)
-            _, s_fb, v_fb, _, _, _ = _extract_and_certify(v_ref_in)
-            fb_ok = (
-                gram_fin
-                & jnp.all(jnp.isfinite(s_fb), axis=-1)
-                & jnp.all(jnp.isfinite(v_fb), axis=(-2, -1))
-            )
-            s_fb = jnp.where(fb_ok[:, None], s_fb, jnp.nan)
-            return (
-                jnp.where(ok_fin[:, None], s_loc, s_fb),
-                jnp.where(ok_fin[:, None, None], v_loc, v_fb),
-            )
+            def _one_row(args):
+                w_i, wh_i, s_i, v_i, skip_i = args
+
+                def _keep(_):
+                    return s_i, v_i
+
+                def _solve(_):
+                    gram = jnp.matmul(wh_i, w_i)
+                    gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
+                    lam_fb, evec_fb = distrib_la.checked_local_eigh(gram[None])
+                    gram_fin = (
+                        jnp.all(jnp.isfinite(lam_fb))
+                        & jnp.all(jnp.isfinite(evec_fb))
+                    )
+                    v_fb0 = evec_fb[0, :, ::-1][:, :ell]
+                    # Refine W^H W eigenvectors via one subspace step + Jordan-Wielandt
+                    # dilation so condition-number squaring O(eps * kappa^2) drops back to
+                    # O(eps * kappa) and Takagi conjugate-port closure holds on fallback too.
+                    u_ref = distrib_la.batched_chol_qr2(jnp.matmul(w_i, v_fb0)[None], return_r=False)[0]
+                    v_ref = distrib_la.batched_chol_qr2(jnp.matmul(wh_i, u_ref)[None], return_r=False)[0]
+                    _, r_u = distrib_la.batched_chol_qr2(jnp.matmul(w_i, v_ref)[None], return_r=True)
+                    dil = jnp.zeros((1, 2 * ell, 2 * ell), dtype=jnp.complex128)
+                    dil = dil.at[:, :ell, ell:].set(r_u)
+                    dil = dil.at[:, ell:, :ell].set(jnp.conj(jnp.swapaxes(r_u, -1, -2)))
+                    dil = _guard_dilation_zero_rows(dil, r_u)
+                    w_d, evec_d = distrib_la.checked_local_eigh(dil)
+                    s_fb = jnp.maximum(w_d[0, ::-1][:ell], 0.0)
+                    top_d = sqrt2 * evec_d[0, :, ::-1][:, :ell]
+                    v_fb = jnp.matmul(v_ref, top_d[ell:, :])
+                    fb_ok = (
+                        gram_fin
+                        & jnp.all(jnp.isfinite(w_d))
+                        & jnp.all(jnp.isfinite(evec_d))
+                        & jnp.all(jnp.isfinite(s_fb))
+                        & jnp.all(jnp.isfinite(v_fb))
+                    )
+                    s_fb = jnp.where(fb_ok, s_fb, jnp.nan)
+                    return s_fb, v_fb
+
+                return jax.lax.cond(skip_i, _keep, _solve, None)
+
+            return jax.lax.map(_one_row, (w, wh, s_loc, v_loc, skip_row))
 
         s_loc, v_loc = jax.lax.cond(
-            jnp.all(ok_fin),
+            jnp.all(skip_row),
             lambda _: (s_loc, v_loc),
             _exact_fallback,
             None,
         )
+        s_loc = jnp.where(bail_flat[:, None], jnp.nan, s_loc)
         v_fin = jnp.all(jnp.isfinite(v_loc), axis=(-2, -1))
         s_loc = jnp.where(live[:, None], jnp.where(v_fin[:, None], s_loc, jnp.nan), 0.0)
         v_loc = jnp.where(live[:, None, None], v_loc, 0.0)
@@ -1046,10 +1070,12 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
     def _probe_local(w_ref):
         b = int(w_ref.shape[0])
         ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
-        full = jax.random.normal(
-            jax.random.PRNGKey(_RSVD_SEED), (n, ell), dtype=jnp.float64
+        tile_key = jax.random.fold_in(
+            jax.random.fold_in(jax.random.PRNGKey(_RSVD_SEED), ix), iy
+        )
+        tile = jax.random.normal(
+            tile_key, (m_loc, k_loc), dtype=jnp.float64
         ).astype(jnp.complex128)
-        tile = jax.lax.dynamic_slice(full, (ix * m_loc, iy * k_loc), (m_loc, k_loc))
         return jnp.broadcast_to(tile[None], (b, m_loc, k_loc))
 
     def _tile_small(mat_rep):
@@ -1124,7 +1150,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             y = mm(y, t_face)
         return y
 
-    max_extra = _RSVD_MAX_EXTRA_ROUNDS
+    max_extra = _rsvd_max_extra(n, ell)
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
     def _agree_bool(flag):
@@ -1241,6 +1267,290 @@ def _rsvd_select_face_columns(mesh, extent: int):
         out_shardings=NamedSharding(mesh, face))
 
 
+def _should_use_distributed_rsvd_dilation(
+    n_b: int, ell: int, *, room_bytes: float | None = None,
+) -> bool:
+    """True when ``(n_b, 2*ell, 2*ell)`` dilation ``eigh`` should route to distributed face ``eigh_plan.batched``."""
+    two_ell = 2 * int(ell)
+    if two_ell > 2048:
+        return True
+    dil_bytes = 16 * max(1, int(n_b)) * two_ell * two_ell
+    budget = room_bytes
+    if budget is None:
+        try:
+            from common.gpu_utils import device_budget_bytes
+            budget = float(device_budget_bytes())
+        except Exception:
+            budget = 0.0
+    thresh = max(64 << 20, int(0.05 * max(0.0, float(budget))))
+    return dil_bytes > thresh
+
+
+@lru_cache(maxsize=32)
+def _rsvd_face_dist_helpers(mesh, n: int, ell: int):
+    """Cached face-sharded building blocks for large-``ell`` distributed rSVD (0 B replicated O(ell^2))."""
+    from jax import shard_map
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    m_loc, k_loc = n // px, ell // py
+    m2_loc, k2_loc = (2 * ell) // px, (2 * ell) // py
+    k_cert = _rsvd_cert_width(ell)
+    sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
+
+    mm = lambda a, b, **kw: distrib_la.matmul(
+        a, b, mesh=mesh, backend="distributed", batched_route="auto", **kw)
+
+    def _probe_local(w_ref):
+        b = int(w_ref.shape[0])
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        tile_key = jax.random.fold_in(
+            jax.random.fold_in(jax.random.PRNGKey(_RSVD_SEED), ix), iy
+        )
+        tile = jax.random.normal(
+            tile_key, (m_loc, k_loc), dtype=jnp.float64
+        ).astype(jnp.complex128)
+        return jnp.broadcast_to(tile[None], (b, m_loc, k_loc))
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def probe(w):
+        return shard_map(
+            _probe_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(None, "x", "y"), check_vma=False)(w)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def mm_fn(a, b):
+        return mm(a, b)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def mm_ct_fn(a, b):
+        return mm(a, b, transa="C")
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def gram_fn(y):
+        g = mm(y, y, transa="C")
+        return 0.5 * (g + jnp.conj(jnp.swapaxes(g, -1, -2)))
+
+    def _scale_cols_face(u_loc, inv_rt_rep):
+        iy = jax.lax.axis_index("y")
+        s_loc = jax.lax.dynamic_slice_in_dim(inv_rt_rep, iy * k_loc, k_loc, axis=-1)
+        return u_loc * s_loc[:, None, :]
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def ortho_apply_fn(y, lam, u_face):
+        scale = jnp.max(jnp.abs(lam), axis=-1, keepdims=True)
+        keep = lam > (ell * np.finfo(np.float64).eps) * scale
+        inv_rt = jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, lam, 1.0)), 0.0)
+        t_face = shard_map(
+            _scale_cols_face, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)(u_face, inv_rt)
+        return mm(y, t_face)
+
+    def _r_row_col_sq(r_loc):
+        sq = jnp.real(r_loc * jnp.conj(r_loc))
+        rsq_x = ordered_psum(jnp.sum(sq, axis=-1), "y")
+        csq_y = ordered_psum(jnp.sum(sq, axis=-2), "x")
+        rsq = jax.lax.all_gather(rsq_x, "x", axis=rsq_x.ndim - 1, tiled=True)
+        csq = jax.lax.all_gather(csq_y, "y", axis=csq_y.ndim - 1, tiled=True)
+        return rsq, csq
+
+    def _guard_diag_face(dil_loc, dead_rep, sent_rep):
+        ix, iy = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        r_idx = ix * m2_loc + jnp.arange(m2_loc, dtype=jnp.int32)
+        c_idx = iy * k2_loc + jnp.arange(k2_loc, dtype=jnp.int32)
+        on_diag = r_idx[:, None] == c_idx[None, :]
+        d_loc = jax.lax.dynamic_slice_in_dim(dead_rep, ix * m2_loc, m2_loc, axis=-1)
+        s_loc = jax.lax.dynamic_slice_in_dim(sent_rep, ix * m2_loc, m2_loc, axis=-1)
+        mask = on_diag[None, :, :] & d_loc[:, :, None]
+        return jnp.where(mask, s_loc[:, :, None].astype(dil_loc.dtype), dil_loc)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=face)
+    def build_dil_fn(r_face):
+        z = jnp.zeros_like(r_face)
+        r_h = jnp.conj(jnp.swapaxes(r_face, -1, -2))
+        top = jnp.concatenate([z, r_face], axis=2)
+        bot = jnp.concatenate([r_h, z], axis=2)
+        dil = jax.lax.with_sharding_constraint(jnp.concatenate([top, bot], axis=1), face)
+        rsq, csq = shard_map(
+            _r_row_col_sq, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=(P(), P()), check_vma=False)(r_face)
+        dead = jnp.concatenate([rsq == 0.0, csq == 0.0], axis=-1)
+        scale = jnp.maximum(jnp.sqrt(jnp.max(rsq, axis=-1)), jnp.sqrt(jnp.max(csq, axis=-1)))
+        scale = jnp.where(scale > 0.0, scale, 1.0)
+        n2 = 2 * ell
+        sent = -scale[:, None] * (0.25 + 0.5 * jnp.arange(n2, dtype=jnp.float64)[None, :] / n2)
+        return shard_map(
+            _guard_diag_face, mesh=mesh, in_specs=(P(None, "x", "y"), P(), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)(dil, dead, sent)
+
+    def _col_norms_face(diff_face):
+        sq_loc = jnp.sum(jnp.real(diff_face * jnp.conj(diff_face)), axis=-2)
+        sq_x = ordered_psum(sq_loc, "x")
+        return jnp.sqrt(jax.lax.all_gather(sq_x, "y", axis=sq_x.ndim - 1, tiled=True))
+
+    def _scale_face_cols(v_face, s_rep):
+        iy = jax.lax.axis_index("y")
+        s_loc = jax.lax.dynamic_slice_in_dim(s_rep, iy * k_loc, k_loc, axis=-1)
+        return v_face * s_loc[:, None, :]
+
+    def _face_finite_local(loc):
+        return jax.lax.pmin(
+            jnp.all(jnp.isfinite(loc), axis=(-2, -1)).astype(jnp.int32),
+            ("x", "y"),
+        ).astype(jnp.bool_)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face, face, rep, rep, rep))
+    def finish_dil_fn(w, q_u, v_cur, w_d, evec_d_face):
+        s = jnp.maximum(w_d[:, ::-1][:, :ell], 0.0)
+        top_u_face = jax.lax.with_sharding_constraint(
+            sqrt2 * evec_d_face[:, :ell, ::-1][:, :, :ell], face
+        )
+        top_v_face = jax.lax.with_sharding_constraint(
+            sqrt2 * evec_d_face[:, ell:, ::-1][:, :, :ell], face
+        )
+        u_rot = mm(q_u, top_u_face)
+        wh_u = mm(w, u_rot, transa="C")
+        v_right = mm(v_cur, top_v_face)
+        v_scaled = shard_map(
+            _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
+            out_specs=P(None, "x", "y"), check_vma=False)(v_right, s)
+        res_col = shard_map(
+            _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(), check_vma=False)(wh_u - v_scaled)
+        ok, worst_ratio, rho = _rsvd_certify_residuals(
+            s, res_col, n=n, ell=ell, k_cert=k_cert,
+            roundoff_floor=16.0 * float(np.finfo(np.float64).eps),
+        )
+        evec_fin = shard_map(
+            _face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(), check_vma=False)(evec_d_face)
+        vr_fin = shard_map(
+            _face_finite_local, mesh=mesh, in_specs=(P(None, "x", "y"),),
+            out_specs=P(), check_vma=False)(v_right)
+        ok = ok & jnp.all(jnp.isfinite(w_d), axis=-1) & evec_fin & vr_fin
+        return s, wh_u, v_right, ok, worst_ratio, rho
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=(rep, face))
+    def finalize_fn(s, vr, ok):
+        ok_ag = shard_map(
+            lambda c: jax.lax.pmin(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(ok.astype(jnp.int32)).astype(jnp.bool_)
+        s_out = jnp.where(ok_ag[:, None], s, jnp.nan)
+        return s_out, vr
+
+    max_extra = _rsvd_max_extra(n, ell)
+
+    @distrib_la.cuda_lhs_jit(mesh, out_shardings=rep)
+    def need_more_fn(ok, worst_ratio, rho, rnd):
+        flag = _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)
+        return shard_map(
+            lambda c: jax.lax.pmin(c, ("x", "y")),
+            mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False,
+        )(flag.astype(jnp.int32)).astype(jnp.bool_)
+
+    return (
+        probe, mm_fn, mm_ct_fn, gram_fn, ortho_apply_fn,
+        build_dil_fn, finish_dil_fn, finalize_fn, need_more_fn,
+    )
+
+
+def _rsvd_face_distributed(
+    w, mesh, n: int, ell: int, *, eigh_plan, n_power: int = _RSVD_POWER_STEPS,
+):
+    """Distributed face-sharded rSVD routing ``(ell, ell)`` & ``(2*ell, 2*ell)`` ``eigh`` to ``eigh_plan.batched``."""
+    (
+        probe, mm_fn, mm_ct_fn, gram_fn, ortho_apply_fn,
+        build_dil_fn, finish_dil_fn, finalize_fn, need_more_fn,
+    ) = _rsvd_face_dist_helpers(mesh, int(n), int(ell))
+
+    def _ortho_dist(y):
+        for _ in range(2):
+            g = gram_fn(y)
+            lam, u_face = eigh_plan.batched(g)
+            y = ortho_apply_fn(y, lam, u_face)
+            del g, lam, u_face
+        return y
+
+    def _power_step(v_cur):
+        u_cur = _ortho_dist(mm_fn(w, v_cur))
+        return _ortho_dist(mm_ct_fn(w, u_cur))
+
+    def _extract_and_certify(v_cur):
+        y = mm_fn(w, v_cur)
+        q_u = _ortho_dist(y)
+        r_face = mm_ct_fn(q_u, y)
+        del y
+        dil_face = build_dil_fn(r_face)
+        del r_face
+        w_d, evec_d_face = eigh_plan.batched(dil_face)
+        del dil_face
+        s, wh_u, v_right, ok, worst_ratio, rho = finish_dil_fn(
+            w, q_u, v_cur, w_d, evec_d_face
+        )
+        del q_u, w_d, evec_d_face
+        return wh_u, s, v_right, ok, worst_ratio, rho
+
+    try:
+        omega = probe(w)
+        v = _ortho_dist(omega)
+        del omega
+        for _ in range(max(0, int(n_power) - 1)):
+            v = _power_step(v)
+        wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v)
+        del v
+        max_extra = _rsvd_max_extra(n, ell)
+        for rnd in range(max_extra):
+            if not bool(jax.device_get(need_more_fn(ok, ratio, rho, np.int32(rnd)))):
+                break
+            v_next = _ortho_dist(wh_q)
+            del wh_q
+            for _ in range(max(0, _RSVD_EXTRA_CHUNK - 1)):
+                v_next = _power_step(v_next)
+            wh_q, s, vr, ok, ratio, rho = _extract_and_certify(v_next)
+            del v_next
+        del wh_q
+        return finalize_fn(s, vr, ok)
+    except RuntimeError:
+        rep = NamedSharding(mesh, P())
+        face = NamedSharding(mesh, P(None, "x", "y"))
+        n_b = int(w.shape[0])
+        return (
+            jnp.full((n_b, int(ell)), jnp.nan, dtype=jnp.float64, device=rep),
+            jnp.zeros((n_b, int(n), int(ell)), dtype=jnp.complex128, device=face),
+        )
+
+
+@lru_cache(maxsize=32)
+def _pad_face_q_3d(mesh, pad_rows: int):
+    """Zero-pad axis 0 of a 3D face stack ``[b, n, r]`` at ``P(None, 'x', 'y')``."""
+    pad_i = int(pad_rows)
+    spec = P(None, "x", "y")
+
+    def _local(x):
+        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0)))
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, spec),
+    )
+
+
+@lru_cache(maxsize=32)
+def _slice_face_q_4d(mesh, keep_rows: int):
+    """Slice axis 0 prefix ``[:keep_rows]`` of a 4D face panel stack ``[b, F, n, r]``."""
+    keep_i = int(keep_rows)
+    spec = P(None, None, "x", "y")
+
+    def _local(x):
+        return jax.lax.dynamic_slice_in_dim(x, 0, keep_i, axis=0)
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh, spec),
+    )
+
+
 def _randomized_right_singular_vectors(
     W, tau, *, eigh_plan, column_extent, multiplet_tol=1e-6, real_rows=None, max_rank=None,
 ):
@@ -1254,17 +1564,33 @@ def _randomized_right_singular_vectors(
     ``max_rank`` is absent, ``n`` is small, or a boundary multiplet reaches the
     oversampled edge.
     """
-    fallback = lambda: distrib_la.right_singular_vectors(
-        W, tau, eigh_plan=eigh_plan, column_extent=column_extent,
-        multiplet_tol=multiplet_tol, real_rows=real_rows, max_rank=max_rank)
+    mesh = eigh_plan.mesh
+    face_mode = is_face_stack(W)
+    n_batch = int(W.shape[0]) if W.ndim >= 1 else 0
+    n_real = n_batch if real_rows is None else min(n_batch, int(real_rows))
+
+    def fallback():
+        if face_mode and W.ndim == 3 and n_real < n_batch:
+            q_sub, s_sub = distrib_la.right_singular_vectors(
+                W[:n_real], tau, eigh_plan=eigh_plan, column_extent=column_extent,
+                multiplet_tol=multiplet_tol, real_rows=None, max_rank=max_rank)
+            pad_rows = n_batch - n_real
+            q_pad = _pad_face_q_3d(mesh, pad_rows)(q_sub)
+            if q_pad is not q_sub and isinstance(q_sub, jax.Array) and not q_sub.is_deleted():
+                q_sub.delete()
+            return q_pad, tuple(s_sub) + tuple(np.empty(0, dtype=np.float64) for _ in range(pad_rows))
+        return distrib_la.right_singular_vectors(
+            W, tau, eigh_plan=eigh_plan, column_extent=column_extent,
+            multiplet_tol=multiplet_tol,
+            real_rows=None if face_mode else real_rows,
+            max_rank=max_rank)
+
     if max_rank is None or W.ndim != 3:
         return fallback()
     n = int(W.shape[-1])
     cap = int(max_rank)
     if n < _RSVD_MIN_N or cap < 1:
         return fallback()
-    mesh = eigh_plan.mesh
-    face_mode = is_face_stack(W)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     oversample = max(32, cap // 2)
     ell = cap + oversample
@@ -1275,10 +1601,11 @@ def _randomized_right_singular_vectors(
         return fallback()
     tau = float(tau)
     multiplet_tol = float(multiplet_tol)
-    n_batch = int(W.shape[0])
-    n_real = n_batch if (face_mode or real_rows is None) else int(real_rows)
     if face_mode:
-        s_dev, v_dev = _rsvd_face_kernel(mesh, n, ell)(W)
+        if _should_use_distributed_rsvd_dilation(n_batch, ell):
+            s_dev, v_dev = _rsvd_face_distributed(W, mesh, n, ell, eigh_plan=eigh_plan)
+        else:
+            s_dev, v_dev = _rsvd_face_kernel(mesh, n, ell)(W)
     else:
         s_dev, v_dev = _rsvd_batch_kernel(
             mesh, n, ell, cap=cap, tau=tau, multiplet_tol=multiplet_tol
@@ -1327,7 +1654,10 @@ def _select(k, W, entries, kind, index, recipe, *, real, eigh_plan, column_exten
     Each row's count and multiplet closure read that row's own spectrum only.
     Returns ``(Q [.., e, n, r], spectra)``.
     """
-    spectral_rows = None if is_face_stack(W) else real
+    spectral_rows = (
+        real if (not is_face_stack(W) or (real is not None and int(real) < int(W.shape[0])))
+        else None
+    )
     tol = recipe["multiplet_relative_tolerance"]
     rows = tuple(index[sid] for sid, _ in entries)
     # A one-sample stack or identity sample order needs no take copy/compile.
@@ -1583,16 +1913,17 @@ class LineSelection:
                       if any(family["cross"] for family in self.families) else None)
         return blocks, rectangles
 
-    def select(self, sid, operands):
+    def select(self, sid, operands, *, real_rows=None):
         """Directions and the states at z and conj z of every family, from ``operands`` =
         [W(z), dW/ds] (emptied, :meth:`_cut`)."""
+        eff_real = self.nq if real_rows is None else min(self.nq, int(real_rows))
         blocks, rectangles = self._cut(operands)
         lines = {}
         for family in self.families:
             W, dW = blocks.pop(family["name"])
             lines[family["name"]] = line_sample_states(
                 W, dW, family["recipe"], sid=sid, ordered=self.ordered,
-                real=self.nq, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
+                real=eff_real, mesh_xy=self.mesh, eigh_plan=self.plans[family["name"]],
                 column_extent=self.extent, logical_n=family["logical_n"])
             del W, dW
         if rectangles is not None:
@@ -1637,6 +1968,8 @@ class LineSelection:
             if ell >= n // 2:
                 continue
             if self.execution == "face":
+                if _should_use_distributed_rsvd_dilation(n_batch, ell):
+                    continue
                 fn = _rsvd_face_kernel(self.mesh, n, ell)
                 sh = NamedSharding(self.mesh, P(None, "x", "y"))
                 f = _compile_ahead_once(fn, S((n_batch, n, n), jnp.complex128, sharding=sh))
@@ -1680,13 +2013,20 @@ class LineSelection:
             if family["cross"]:
                 yield family["name"], True, tuple(line["cross"])
 
-    def panels(self, sid, lines):
+    def panels(self, sid, lines, *, real_rows=None):
         """The bank write of one line sample: every family's face panels and counts."""
+        keep = self.nq if real_rows is None else min(self.nq, int(real_rows))
         out = dict(sample=int(sid), panels={}, counts={}, cross={})
         for name, cross, fields in self.panel_fields(lines):
-            out["cross" if cross else "panels"][name] = self.to_face(*fields)
+            arr = self.to_face(*fields)
+            if keep < self.nq:
+                trimmed = _slice_face_q_4d(self.mesh, keep)(arr)
+                if trimmed is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+                arr = trimmed
+            out["cross" if cross else "panels"][name] = arr
         for family in self.families:
-            out["counts"][family["name"]] = np.asarray(lines[family["name"]]["counts"][:self.nq], np.int64)
+            out["counts"][family["name"]] = np.asarray(lines[family["name"]]["counts"][:keep], np.int64)
         if not out["cross"]:
             out.pop("cross")
         return out

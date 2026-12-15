@@ -122,27 +122,46 @@ def _zeros(shape, dtype, sharding):
         jnp.zeros(shape, dtype=dtype), sharding)
 
 
-_PANEL_FLOOR_CAP_BYTES = 16 * 1024 * 1024  # 16 MiB cap for skinny-output panel floor
+_PANEL_FLOOR_CAP_BYTES = 16 * 1024 * 1024  # 16 MiB minimum skinny-output panel floor
+_PANEL_K_TARGET = 512                       # target contraction columns per SUMMA panel
+_PANEL_ROOM_CAP_MAX = 2 << 30               # 2 GiB hard panel ceiling
+_PANEL_ROOM_CAP_MIN = 64 << 20              # 64 MiB minimum room-scaled cap
+_PANEL_ROOM_BUCKETS = (64 << 20, 128 << 20, 256 << 20, 512 << 20, 1 << 30, 2 << 30)
 
 
 def _panel_budget_bytes(
     item: int, nb: int, a_shape: tuple[int, ...], b_shape: tuple[int, ...],
-    m: int, n: int, px: int, py: int,
+    m: int, n: int, px: int, py: int, *, room: int | None = None,
 ) -> int:
     """Per-rank panel budget for :func:`_panel` and :func:`route_bytes`.
 
-    Equals one output face tile for square/large outputs, and floors skinny
-    outputs (e.g. ``(w, mu) @ (mu, w)``) at up to ``min(a_tile + b_tile, 16 MiB)``
-    so tiny output tiles never fragment long contractions into thousands of
-    tiny NCCL panels while keeping large-square HBM identical.
+    Equals one output face tile for square/large outputs, and scales skinny
+    outputs by a geometry-aware ``K_TARGET = 512`` panel budget bounded by
+    ``a_tile + b_tile`` and a power-of-2 bucketed ``room_cap`` in
+    ``{64 MiB, 128 MiB, 256 MiB, 512 MiB, 1 GiB, 2 GiB}`` (snapped down from
+    ``0.10 * room``) so 1000-atom skinny contractions never starve into
+    >10,000 tiny NCCL panels and live-room fluctuations never trigger mid-run
+    XLA recompiles.
     """
     out_tile = item * nb * (-(-m // px)) * (-(-n // py))
     a_tile = item * nb * (-(-int(a_shape[-2]) // px)) * (-(-int(a_shape[-1]) // py))
     b_tile = item * nb * (-(-int(b_shape[-2]) // px)) * (-(-int(b_shape[-1]) // py))
-    return max(out_tile, min(a_tile + b_tile, _PANEL_FLOOR_CAP_BYTES))
+    per_col = item * nb * ((-(-m // px)) + (-(-n // py)))
+    k_floor = 2 * _PANEL_K_TARGET * per_col
+    if room is not None and int(room) > 0:
+        raw_cap = int(0.10 * int(room))
+        room_cap = _PANEL_ROOM_CAP_MIN
+        for bucket in _PANEL_ROOM_BUCKETS:
+            if bucket <= raw_cap:
+                room_cap = bucket
+            else:
+                break
+    else:
+        room_cap = _PANEL_ROOM_CAP_MAX
+    return max(out_tile, min(a_tile + b_tile, max(_PANEL_FLOOR_CAP_BYTES, k_floor), room_cap))
 
 
-def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None):
+def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None, room=None):
     """The face GEMM: :func:`distrib_la.panel_matmul`, ``alpha·op(A)·op(B) + beta·C``.
     Transposed operands ride the square-mesh panel route (one ``ppermute`` per
     operand); the panel budget is one output tile per rank (floored for skinny
@@ -156,7 +175,7 @@ def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None):
     nq, m, n = (int(v) for v in (C.shape if C is not None else out_shape))
     panel_cap = _panel_budget_bytes(
         int(A.dtype.itemsize), nq, tuple(int(v) for v in A.shape),
-        tuple(int(v) for v in B.shape), m, n, px, py)
+        tuple(int(v) for v in B.shape), m, n, px, py, room=room)
     return panel_matmul(
         A, B, mesh=mesh, panel_bytes=panel_cap, transa=transa, transb=transb,
         c=C if beta != 0 else None, alpha=alpha, beta=beta)
@@ -254,7 +273,8 @@ def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes,
 
 @lru_cache(maxsize=None)
 def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
-                route=ROUTE_BATCH_RESHARD, backend="off", has_c: bool = False) -> float:
+                route=ROUTE_BATCH_RESHARD, backend="off", has_c: bool = False,
+                room: int | None = None) -> float:
     """Analytic per-rank bytes :func:`matmul` allocates beside its face operands on ``route``.
 
     Closed-form byte accounting (zero throwaway XLA compiles, exact ``panel_matmul``
@@ -283,7 +303,7 @@ def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
         return float(whole + c_whole + trans + stage + face_out)
     m_loc, n_loc = -(-m // px), -(-n // py)
     per_col = item * nb * (m_loc + n_loc)
-    panel_cap = _panel_budget_bytes(item, nb, a_s, b_s, m, n, px, py)
+    panel_cap = _panel_budget_bytes(item, nb, a_s, b_s, m, n, px, py, room=room)
     limit = max(1, panel_cap // max(1, per_col))
     width = _interleaved_width(max(px, k), px, limit)
     two_panels = 2 * px * width * per_col
@@ -421,5 +441,5 @@ def matmul(
         # eager call would otherwise allocate an output-sized zero tile).
         out = _panel(mesh, A, B, C if beta_c != 0 else None, alpha=alpha_arg,
                      beta=beta_arg, transa=transa, transb=transb,
-                     out_shape=out_shape)
+                     out_shape=out_shape, room=budget_bytes)
     return out[0] if single else out

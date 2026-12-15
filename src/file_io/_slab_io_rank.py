@@ -50,7 +50,12 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common.collectives import _parallel_copy_2d, agree_io_error, all_gather_processes
 from common.log import get_logger
 from ._rank_local_scratch import (
+    _PROMISED,
+    _PROMISED_BY_DEV,
+    _PROMISE_LOCK,
     RankLocalScratchFile,
+    _adjust_dev_promised_locked,
+    _dev_of_path,
     _get_shared_stripe_pool,
     detach_host_array,
     fadvise_dontneed,
@@ -168,12 +173,9 @@ def _aligned(nbytes):
     return mmap.mmap(-1, max(int(nbytes), mmap.PAGESIZE), flags=flags)
 
 
-#: Bytes this process's live sparse file stores have promised: where fallocate
-#: fails the file stays sparse (and outside the quota) until it is written, so
-#: the free space a new store sees must leave them out.  A reserved store's
-#: bytes have already left the free space and are not promised again.
-_PROMISED = [0]
-_PROMISE_LOCK = threading.Lock()
+# Shared process-wide sparse-byte promise ledger (_PROMISED, _PROMISE_LOCK) is
+# imported from ._rank_local_scratch so StreamedBank and RankLocalScratchFile
+# (QDiskSpill / ZDiskSpill / DiskPoleStore) account into one ledger.
 
 
 def _existing(directory):
@@ -234,6 +236,8 @@ class _Store:
             unlink_on_open=True,
             direct=True,
             use_fallocate=True,
+            track_promised=False,
+            check_free_space=False,
         )
         try:
             self._scratch.ensure_open(record_err=False)
@@ -242,6 +246,10 @@ class _Store:
             self._scratch = None
             raise
         self.reserved = bool(self._scratch.reserved)
+
+    @property
+    def scratch_dir(self) -> str | None:
+        return None if self._scratch is None else self._scratch.scratch_dir
 
     @property
     def fd(self) -> int | None:
@@ -321,8 +329,12 @@ class StreamedBank:
         # agrees the alignment (the largest page on any rank), rank 0's free bytes
         # and every process's promised bytes, so the record offsets and the
         # capacity verdict below are the same on every rank.
+        self._promised_dev = _dev_of_path(root) if kind == "file" else None
         with _PROMISE_LOCK:
-            promised_local = _PROMISED[0]
+            promised_local = (
+                int(_PROMISED_BY_DEV.get(self._promised_dev, 0))
+                if self._promised_dev is not None else int(_PROMISED[0])
+            )
         probe = (mmap.PAGESIZE,
                  _free_bytes(root) if kind == "file" and jax.process_index() == 0 else 0,
                  promised_local)
@@ -371,6 +383,7 @@ class StreamedBank:
             self.promised = (self.nbytes * sum(not s.reserved for s in self.stores.values())
                              if kind == "file" else 0)
             _PROMISED[0] += self.promised
+            _adjust_dev_promised_locked(self._promised_dev, self.promised)
 
     def __enter__(self):
         return self
@@ -448,6 +461,7 @@ class StreamedBank:
                 done = min(nbytes, self.promised)
                 self.promised -= done
                 _PROMISED[0] -= done
+                _adjust_dev_promised_locked(self._promised_dev, -done)
 
     def _stage_and_submit_segment(self, p, carry, digest, outputs, work) -> None:
         """Stage every piece on the main thread and submit pure-host writes to ``_pool``."""
@@ -721,7 +735,9 @@ class StreamedBank:
 
     def _close_stores(self):
         with _PROMISE_LOCK:
-            _PROMISED[0] -= getattr(self, "promised", 0)
+            rem = getattr(self, "promised", 0)
+            _PROMISED[0] = max(0, _PROMISED[0] - rem)
+            _adjust_dev_promised_locked(getattr(self, "_promised_dev", None), -rem)
             self.promised = 0
         stores, self.stores = self.stores, {}
         for store in stores.values():

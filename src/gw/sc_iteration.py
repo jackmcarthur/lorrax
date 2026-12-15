@@ -3265,14 +3265,41 @@ def _classify_sc_partition(
     protected (owner rule 2026-09-22).
     """
     from common.collectives import gather_to_host
-    from .sc_state_identity import assign_qp_identity
+    from .sc_state_identity import (
+        assign_qp_identity,
+        assign_qp_identity_from_overlaps,
+        sharded_tracked_overlaps,
+    )
 
     ks = _kstar(inputs)
     e_current_loop = np.asarray(E_qp_ry) * RYD_TO_EV
     nb_identity = e_current_loop.shape[1]
     # The reference is the DFT basis itself (U = I): its overlaps are |U|^2.
-    indices_loop, _ = assign_qp_identity(
-        None, np.asarray(gather_to_host(U_qp)), np.ones(nb_identity, dtype=bool))
+    # Keep sharded P(None, 'x', 'y') U_qp on device and gather only bounded
+    # float64 overlap chunks (never gather_to_host(U_qp): 256 GB/rank at 4k x 2k).
+    mesh_xy = getattr(inputs, "mesh_xy", None)
+    if isinstance(U_qp, jax.Array) and mesh_xy is not None and _is_sharded_array(U_qp):
+        cols_all = np.arange(nb_identity, dtype=np.int32)
+        mask_all = np.ones(nb_identity, dtype=bool)
+        nk_loop = int(e_current_loop.shape[0])
+        k_chunk = max(1, min(nk_loop, (128 << 20) // max(1, nb_identity * nb_identity * 8)))
+        if k_chunk >= nk_loop:
+            ov_loop = sharded_tracked_overlaps(
+                None, U_qp, cols_all, mesh=mesh_xy, nb=nb_identity)
+            indices_loop, _ = assign_qp_identity_from_overlaps(ov_loop, cols_all, mask_all)
+        else:
+            indices_loop = np.empty((nk_loop, nb_identity), dtype=int)
+            for k0 in range(0, nk_loop, k_chunk):
+                k1 = min(k0 + k_chunk, nk_loop)
+                ov_ch = sharded_tracked_overlaps(
+                    None, U_qp, cols_all, mesh=mesh_xy, nb=nb_identity,
+                    k_slice=(k0, k1))
+                idx_ch, _ = assign_qp_identity_from_overlaps(ov_ch, cols_all, mask_all)
+                indices_loop[k0:k1] = idx_ch
+    else:
+        u_host = np.asarray(gather_to_host(U_qp) if isinstance(U_qp, jax.Array) else U_qp)
+        indices_loop, _ = assign_qp_identity(
+            None, u_host[:, :nb_identity, :nb_identity], np.ones(nb_identity, dtype=bool))
     energies_loop = np.take_along_axis(e_current_loop, indices_loop, axis=1)
     if occupation_state is not None:
         mu_ry = float(occupation_state.mu_ry)

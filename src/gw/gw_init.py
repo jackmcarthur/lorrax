@@ -1490,14 +1490,22 @@ def _resolve_zeta_fit_contract(
 		screening_diagrams=_cfg_screening_diagrams(cfg), log=print_fn)
 	assert_zeta_fit_keeps_occupied(
 		band_slices, band_range_left, band_range_right)
-	_check_centroid_selection_windows(
-		cfg, band_slices, band_range_left, band_range_right)
 	logical_band_stop = (
 		int(zeta_edge) if zeta_edge is not None
-		else int(getattr(meta, "b_id_4_user", 0) or band_slices.b4))
+		else int(getattr(meta, "b_id_4_user", 0) or getattr(band_slices, "b4_logical", 0) or band_slices.b4))
 	logical_left_stop = (
 		int(getattr(meta, "b_id_4_chi_user", 0) or logical_band_stop)
 		if int(band_range_left[1]) > int(band_slices.b3) else None)
+	centroid_left_range = (
+		int(band_range_left[0]),
+		min(int(band_range_left[1]), int(logical_left_stop or band_range_left[1])),
+	)
+	centroid_right_range = (
+		int(band_range_right[0]),
+		min(int(band_range_right[1]), int(logical_band_stop)),
+	)
+	_check_centroid_selection_windows(
+		cfg, band_slices, centroid_left_range, centroid_right_range)
 	assert_isdf_window_is_the_max(
 		band_slices, band_range_right, zeta_edge, meta=meta, log=print_fn)
 	check_zeta_fit_windows(
@@ -3765,9 +3773,11 @@ def _write_fresh_restart(
             "b1": int(band_slices.b1),
             "b2": int(band_slices.b2),
             "b3": int(band_slices.b3),
-            "b4": int(getattr(band_slices, "b4_logical", band_slices.b4)),
-            "b4_chi": int(getattr(band_slices, "b4_chi", band_slices.b4)),
-            "b4_sigma": int(getattr(band_slices, "b4_sigma", band_slices.b4)),
+            "b4": (
+                _b4_log_w := int(getattr(band_slices, "b4_logical", 0) or band_slices.b4)
+            ),
+            "b4_chi": min(int(getattr(band_slices, "b4_chi", 0) or band_slices.b4), _b4_log_w),
+            "b4_sigma": min(int(getattr(band_slices, "b4_sigma", 0) or band_slices.b4), _b4_log_w),
         },
     }
     _restart_art_id = _build_art_id(
@@ -4112,9 +4122,11 @@ def _enforce_restart_provenance(
                 "b1": int(band_slices.b1),
                 "b2": int(band_slices.b2),
                 "b3": int(band_slices.b3),
-                "b4": int(getattr(band_slices, "b4_logical", band_slices.b4)),
-                "b4_chi": int(getattr(band_slices, "b4_chi", band_slices.b4)),
-                "b4_sigma": int(getattr(band_slices, "b4_sigma", band_slices.b4)),
+                "b4": (
+                    _b4_log_r := int(getattr(band_slices, "b4_logical", 0) or band_slices.b4)
+                ),
+                "b4_chi": min(int(getattr(band_slices, "b4_chi", 0) or band_slices.b4), _b4_log_r),
+                "b4_sigma": min(int(getattr(band_slices, "b4_sigma", 0) or band_slices.b4), _b4_log_r),
             },
         }
         expected_art = build_artifact_identity(

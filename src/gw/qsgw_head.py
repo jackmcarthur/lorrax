@@ -232,6 +232,32 @@ def head_wing_mu_block(*, mu_local, nk, ns, nb_full, n_ends, room_bytes=None):
             fit = int(cap // max(per_mu, 1.0))
             block = min(block, max(min(_HEAD_WING_MU_MIN, n_units), min(n_units, fit)))
     return block
+
+
+def head_wing_k_block(
+    *,
+    nk: int,
+    nbx: int,
+    nby: int,
+    freq_block: int = _HEAD_WING_FREQUENCY_BLOCK,
+    n_vertex: int = 3,
+    tile_bytes: int | None = None,
+) -> int:
+    """Outer k-point block size for :func:`_head_wing_kernel_face`.
+
+    Bounds the simultaneous ``(tc, tb, tc2, tb2)`` weight-times-velocity
+    temporaries (``4 * freq_block * n_vertex * 16 * k_block * nbx * nby`` bytes)
+    within ``TILE_BYTES`` so high-nk (``Fe 20^3``) and high-nb (``MoS2 8x8``)
+    runs never materialize multi-tens-of-GB intermediates.
+    """
+    from runtime.tiles import TILE_BYTES
+
+    cap = int(TILE_BYTES) if tile_bytes is None else max(1, int(tile_bytes))
+    per_k = max(
+        1,
+        4 * max(1, int(freq_block)) * max(1, int(n_vertex)) * 16 * max(1, int(nbx)) * max(1, int(nby)),
+    )
+    return max(1, min(max(1, int(nk)), cap // per_k))
 # Width three is the incumbent Rydberg velocity.  Width eight has the same
 # energy-denominator contract: for a literal long-wave transition derivative
 # D^(I,a) = d_q_a M^I|_0 it consumes P^(I,a) = -DeltaE * D^(I,a), flattened
@@ -2407,36 +2433,46 @@ def _head_wing_kernel_face(
                                             & (ix[:, None] >= ey0) & (ix[:, None] < ey1))[None, :, :]
             else:
                 logical2 = logical_base
-        dE = e_x[:, :, None] - e_y[:, None, :]
-        f_diff = f_y[:, None, :] - f_x[:, :, None]
-        nz_de = dE != 0.0
-        transition = logical2d & nz_de
-        transition2 = (logical2 & nz_de) if dual else None
         if include_surface:
-            from gw.fermi_surface import intraband_pair_fraction
             s_x = jnp.take(surface_weight, ix_c, axis=1)
             s_y = jnp.take(surface_weight, iy_c, axis=1)
             d_x = jnp.take(diag, ix_c, axis=2)
             d_y = jnp.take(diag, iy_c, axis=2)
             v_x = jnp.take(var, ix_c, axis=1)
             v_y = jnp.take(var, iy_c, axis=1)
-            s_avg = 0.5 * (s_x[:, :, None] + s_y[:, None, :])
-            share = jnp.where(logical2d, intraband_pair_fraction(
-                v_local, dE, d_x, d_y, s_x, s_y, moment, TOL_DEGENERACY_RY,
-                f_diff=f_diff, var_bra=v_x, var_ket=v_y, q_v_override=qv_tile), 0.0)
-            keep = 1.0 - share
-            surface_pair = share * s_avg
-            if dual:
-                share2 = jnp.where(logical2, intraband_pair_fraction(
-                    v_rev, -dE, d_x, d_y, s_x, s_y, moment, TOL_DEGENERACY_RY,
-                    f_diff=-f_diff, var_bra=v_x, var_ket=v_y, q_v_override=qv_tile), 0.0)
-                keep2 = 1.0 - share2
-                surface_pair2 = share2 * s_avg
-            else:
-                keep2 = surface_pair2 = None
         else:
-            keep = keep2 = None
-            surface_pair = surface_pair2 = jnp.zeros_like(dE)
+            s_x = s_y = d_x = d_y = v_x = v_y = None
+
+        def _pair_block_tables(
+            e_xk, e_yk, f_xk, f_yk, v_k, vr_k,
+            s_xk=None, s_yk=None, d_xk=None, d_yk=None,
+            v_xk=None, v_yk=None, qv_k=None,
+        ):
+            dE_p = e_xk[:, :, None] - e_yk[:, None, :]
+            fd_p = f_yk[:, None, :] - f_xk[:, :, None]
+            nz_p = dE_p != 0.0
+            tr_p = logical2d & nz_p
+            tr2_p = (logical2 & nz_p) if dual else None
+            if include_surface:
+                from gw.fermi_surface import intraband_pair_fraction
+                s_avg_p = 0.5 * (s_xk[:, :, None] + s_yk[:, None, :])
+                share_p = jnp.where(logical2d, intraband_pair_fraction(
+                    v_k, dE_p, d_xk, d_yk, s_xk, s_yk, moment, TOL_DEGENERACY_RY,
+                    f_diff=fd_p, var_bra=v_xk, var_ket=v_yk, q_v_override=qv_k), 0.0)
+                kp_p = 1.0 - share_p
+                sp_p = share_p * s_avg_p
+                if dual:
+                    share2_p = jnp.where(logical2, intraband_pair_fraction(
+                        vr_k, -dE_p, d_xk, d_yk, s_xk, s_yk, moment, TOL_DEGENERACY_RY,
+                        f_diff=-fd_p, var_bra=v_xk, var_ket=v_yk, q_v_override=qv_k), 0.0)
+                    kp2_p = 1.0 - share2_p
+                    sp2_p = share2_p * s_avg_p
+                else:
+                    kp2_p = sp2_p = None
+            else:
+                kp_p = kp2_p = None
+                sp_p = sp2_p = None
+            return dE_p, fd_p, tr_p, tr2_p, kp_p, sp_p, kp2_p, sp2_p
 
         n_omega = int(omegas.shape[0])
         z = omegas + 1j * eta
@@ -2490,32 +2526,50 @@ def _head_wing_kernel_face(
         def _align(t, perm):
             return t if p_side == 1 else jax.lax.ppermute(t, (ax_x, ax_y), perm)
 
-        v_conj = jnp.conj(v_local)
-        v_rev_conj = jnp.conj(v_rev) if dual else None
         ns = int(bra_mun_local.shape[2]) if mun_is_nmu else int(bra_mun_local.shape[1])
         fv = freq_block * n_vertex
+        k_block = head_wing_k_block(
+            nk=nk, nbx=nbx, nby=nby, freq_block=freq_block, n_vertex=n_vertex,
+        )
+        # Only materialize full-(nk, nbx, nby) pair tables and v_conj when all k fit in one block;
+        # otherwise build O(k_block * nbx * nby) slices inside _k_step (prevents 128 GB/rank OOM).
+        if k_block >= nk:
+            (dE, f_diff, transition, transition2,
+             keep, surface_pair, keep2, surface_pair2) = _pair_block_tables(
+                e_x, e_y, f_x, f_y, v_local, v_rev,
+                s_x, s_y, d_x, d_y, v_x, v_y, qv_tile,
+            )
+            v_conj = jnp.conj(v_local)
+            v_rev_conj = jnp.conj(v_rev) if dual else None
+        else:
+            dE = f_diff = transition = transition2 = None
+            keep = surface_pair = keep2 = surface_pair2 = None
+            v_conj = v_rev_conj = None
 
         def _contract_fv(bra_a, ket_a, t_f):
             """Fused ``(freq_block * n_vertex)`` batched GEMM, contracting the wider band axis first."""
+            nk_loc = int(bra_a.shape[0])
             bi, bj = int(bra_a.shape[-1]), int(ket_a.shape[-1])
             if bi <= bj:
-                t_mat = jnp.transpose(t_f, (2, 0, 1, 3, 4)).reshape(nk, fv * bi, bj)
-                k_mat = jnp.transpose(ket_a, (0, 3, 1, 2)).reshape(nk, bj, ns * mu_block_)
-                u = jnp.matmul(t_mat, k_mat).reshape(nk, fv, bi, ns, mu_block_)
+                t_mat = jnp.transpose(t_f, (2, 0, 1, 3, 4)).reshape(nk_loc, fv * bi, bj)
+                k_mat = jnp.transpose(ket_a, (0, 3, 1, 2)).reshape(nk_loc, bj, ns * mu_block_)
+                u = jnp.matmul(t_mat, k_mat).reshape(nk_loc, fv, bi, ns, mu_block_)
                 km = jnp.einsum("ksmi,kfism->fkm", bra_a, u)
             else:
-                b_mat = bra_a.reshape(nk, ns * mu_block_, bi)
-                t_mat = jnp.transpose(t_f, (2, 3, 0, 1, 4)).reshape(nk, bi, fv * bj)
-                u = jnp.matmul(b_mat, t_mat).reshape(nk, ns, mu_block_, fv, bj)
+                b_mat = bra_a.reshape(nk_loc, ns * mu_block_, bi)
+                t_mat = jnp.transpose(t_f, (2, 3, 0, 1, 4)).reshape(nk_loc, bi, fv * bj)
+                u = jnp.matmul(b_mat, t_mat).reshape(nk_loc, ns, mu_block_, fv, bj)
                 km = jnp.einsum("ksmfj,ksmj->fkm", u, ket_a)
-            return km  # (fv, nk, mu_block_)
+            return km  # (fv, nk_loc, mu_block_)
 
-        def _reduce_k(km, km_anti=None):
+        def _reduce_k(km, km_anti=None, cu=None, ca=None):
             if not classes:
                 return jnp.sum(km, axis=1)[:, None, :]  # (fv, 1, mu_block_)
-            out = jnp.einsum("ck,fkm->fcm", class_u, km)
+            cu_eff = class_u if cu is None else cu
+            out = jnp.einsum("ck,fkm->fcm", cu_eff, km)
             if km_anti is not None:
-                out = out + jnp.einsum("ck,fkm->fcm", class_a, km_anti)
+                ca_eff = class_a if ca is None else ca
+                out = out + jnp.einsum("ck,fkm->fcm", ca_eff, km_anti)
             return out
 
         def _freq_weights_for(z_block, inv_z_block, dE_p, fd_p, tr_p, kp_p, sp_p):
@@ -2531,54 +2585,158 @@ def _head_wing_kernel_face(
             """Inner loop over live frequency blocks for fixed ring endpoints."""
             need_y = mode in ("y", "yz")
             need_z = mode in ("z", "yz")
-            bx_c = jnp.conj(bx) if (need_y or dual) else None
-            ky_c = jnp.conj(ky) if (need_z or dual) else None
+            bx_c = jnp.conj(bx) if (need_y or dual or (use_anti and same_end and need_z)) else None
+            ky_c = jnp.conj(ky) if (need_z or dual or (use_anti and same_end and need_y)) else None
             by_c = (ky_c if same_end else jnp.conj(by)) if ((use_anti or dual) and need_y) else None
             kx_c = (bx_c if same_end else jnp.conj(kx)) if ((use_anti or dual) and need_z) else None
 
             def _eval_node(z_blk, inv_z_blk):
-                w = _freq_weights_for(z_blk, inv_z_blk, dE, f_diff, transition, keep, surface_pair)
-                tc = v_conj[None] * w[:, None] if (need_y or use_anti) else None
-                tb = v_local[None] * w[:, None] if (need_z or use_anti) else None
-                if dual:
-                    w2 = _freq_weights_for(z_blk, inv_z_blk, -dE, -f_diff, transition2, keep2, surface_pair2)
-                    tc2 = v_rev_conj[None] * w2[:, None]
-                    tb2 = v_rev[None] * w2[:, None]
-                if need_y:
-                    km_y = _contract_fv(bx_c, ky, tc)
+                if k_block >= nk:
+                    w = _freq_weights_for(z_blk, inv_z_blk, dE, f_diff, transition, keep, surface_pair)
+                    tc = v_conj[None] * w[:, None] if (need_y or use_anti) else None
+                    tb = v_local[None] * w[:, None] if (need_z or use_anti) else None
                     if dual:
-                        km_y = km_y + _contract_fv(kx, by_c, tc2)
-                if need_z:
-                    km_z = _contract_fv(bx, ky_c, tb)
+                        w2 = _freq_weights_for(z_blk, inv_z_blk, -dE, -f_diff, transition2, keep2, surface_pair2)
+                        tc2 = v_rev_conj[None] * w2[:, None]
+                        tb2 = v_rev[None] * w2[:, None]
+                    if need_y:
+                        km_y = _contract_fv(bx_c, ky, tc)
+                        if dual:
+                            km_y = km_y + _contract_fv(kx, by_c, tc2)
+                    if need_z:
+                        km_z = _contract_fv(bx, ky_c, tb)
+                        if dual:
+                            km_z = km_z + _contract_fv(kx_c, by, tb2)
+                    if need_y:
+                        if use_anti:
+                            if same_end and need_z:
+                                km_ya = km_z
+                            else:
+                                km_ya = _contract_fv(by_c, kx, jnp.swapaxes(tb, -1, -2))
+                                if dual:
+                                    km_ya = km_ya + _contract_fv(bx_c, ky, tb2)
+                        else:
+                            km_ya = None
+                        y_fb = _reduce_k(km_y, km_ya).reshape(freq_block, n_vertex, n_class, mu_block_)
+                    if need_z:
+                        if use_anti:
+                            if same_end and need_y:
+                                km_za = km_y
+                            else:
+                                km_za = _contract_fv(by, kx_c, jnp.swapaxes(tc, -1, -2))
+                                if dual:
+                                    km_za = km_za + _contract_fv(bx, ky_c, tc2)
+                        else:
+                            km_za = None
+                        z_fb = jnp.moveaxis(
+                            _reduce_k(km_z, km_za).reshape(freq_block, n_vertex, n_class, mu_block_),
+                            1, -1)  # (freq_block, n_class, mu_block_, n_vertex)
+                    if mode == "yz":
+                        return y_fb, z_fb
+                    return y_fb if need_y else z_fb
+
+                # Chunked k_block scan so (tc, tb, tc2, tb2) never exceed TILE_BYTES.
+                n_kb = -(-nk // k_block)
+                need_k_mask = (nk % k_block) != 0
+                kb_i32 = jnp.int32(k_block)
+                max_k0 = jnp.int32(nk - k_block)
+                k_offs = jnp.arange(k_block, dtype=jnp.int32)
+                red_sh = (fv, n_class, mu_block_)
+                zero_red = jnp.zeros(red_sh, dtype=jnp.complex128)
+                k_init = (zero_red, zero_red) if mode == "yz" else zero_red
+
+                def _k_step(acc, kb_idx):
+                    k0 = kb_idx * kb_i32
+                    ks = jnp.minimum(k0, max_k0)
+                    valid_m = ((ks + k_offs) >= k0)[None, :, None] if need_k_mask else None
+                    sl0 = lambda a: jax.lax.dynamic_slice_in_dim(a, ks, k_block, axis=0)
+                    sl1 = lambda a: jax.lax.dynamic_slice_in_dim(a, ks, k_block, axis=1)
+                    v_k = sl1(v_local)
+                    vr_k = sl1(v_rev) if dual else None
+                    (dE_k, fd_k, tr_k, tr2_k,
+                     kp_k, sp_k, kp2_k, sp2_k) = _pair_block_tables(
+                        sl0(e_x), sl0(e_y), sl0(f_x), sl0(f_y), v_k, vr_k,
+                        sl0(s_x) if include_surface else None,
+                        sl0(s_y) if include_surface else None,
+                        sl1(d_x) if include_surface else None,
+                        sl1(d_y) if include_surface else None,
+                        sl0(v_x) if include_surface else None,
+                        sl0(v_y) if include_surface else None,
+                        sl0(qv_tile) if include_surface else None,
+                    )
+                    w_k = _freq_weights_for(z_blk, inv_z_blk, dE_k, fd_k, tr_k, kp_k, sp_k)
+                    tc_k = jnp.conj(v_k)[None] * w_k[:, None] if (need_y or use_anti) else None
+                    tb_k = v_k[None] * w_k[:, None] if (need_z or use_anti) else None
                     if dual:
-                        km_z = km_z + _contract_fv(kx_c, by, tb2)
-                if need_y:
-                    if use_anti:
-                        if same_end and need_z:
-                            km_ya = km_z
+                        w2_k = _freq_weights_for(z_blk, inv_z_blk, -dE_k, -fd_k, tr2_k, kp2_k, sp2_k)
+                        tc2_k = jnp.conj(vr_k)[None] * w2_k[:, None]
+                        tb2_k = vr_k[None] * w2_k[:, None]
+                    bx_k = sl0(bx) if (need_z or dual or use_anti) else None
+                    ky_k = sl0(ky) if (need_y or dual or use_anti) else None
+                    bx_c_k = sl0(bx_c) if bx_c is not None else None
+                    ky_c_k = sl0(ky_c) if ky_c is not None else None
+                    by_k = (ky_k if same_end else sl0(by)) if (use_anti or dual) else None
+                    kx_k = (bx_k if same_end else sl0(kx)) if (use_anti or dual) else None
+                    by_c_k = (ky_c_k if same_end else sl0(by_c)) if by_c is not None else None
+                    kx_c_k = (bx_c_k if same_end else sl0(kx_c)) if kx_c is not None else None
+                    cu_k = sl1(class_u) if classes else None
+                    ca_k = sl1(class_a) if classes else None
+                    if need_y:
+                        km_y = _contract_fv(bx_c_k, ky_k, tc_k)
+                        if dual:
+                            km_y = km_y + _contract_fv(kx_k, by_c_k, tc2_k)
+                        if valid_m is not None:
+                            km_y = jnp.where(valid_m, km_y, 0.0)
+                    if need_z:
+                        km_z = _contract_fv(bx_k, ky_c_k, tb_k)
+                        if dual:
+                            km_z = km_z + _contract_fv(kx_c_k, by_k, tb2_k)
+                        if valid_m is not None:
+                            km_z = jnp.where(valid_m, km_z, 0.0)
+                    if need_y:
+                        if use_anti:
+                            if same_end and need_z:
+                                km_ya = km_z
+                            else:
+                                km_ya = _contract_fv(by_c_k, kx_k, jnp.swapaxes(tb_k, -1, -2))
+                                if dual:
+                                    km_ya = km_ya + _contract_fv(bx_c_k, ky_k, tb2_k)
+                                if valid_m is not None:
+                                    km_ya = jnp.where(valid_m, km_ya, 0.0)
                         else:
-                            km_ya = _contract_fv(by_c, kx, jnp.swapaxes(tb, -1, -2))
-                            if dual:
-                                km_ya = km_ya + _contract_fv(bx_c, ky, tb2)
-                    else:
-                        km_ya = None
-                    y_fb = _reduce_k(km_y, km_ya).reshape(freq_block, n_vertex, n_class, mu_block_)
-                if need_z:
-                    if use_anti:
-                        if same_end and need_y:
-                            km_za = km_y
+                            km_ya = None
+                        y_part = _reduce_k(km_y, km_ya, cu=cu_k, ca=ca_k)
+                    if need_z:
+                        if use_anti:
+                            if same_end and need_y:
+                                km_za = km_y
+                            else:
+                                km_za = _contract_fv(by_k, kx_c_k, jnp.swapaxes(tc_k, -1, -2))
+                                if dual:
+                                    km_za = km_za + _contract_fv(bx_k, ky_c_k, tc2_k)
+                                if valid_m is not None:
+                                    km_za = jnp.where(valid_m, km_za, 0.0)
                         else:
-                            km_za = _contract_fv(by, kx_c, jnp.swapaxes(tc, -1, -2))
-                            if dual:
-                                km_za = km_za + _contract_fv(bx, ky_c, tc2)
-                    else:
-                        km_za = None
-                    z_fb = jnp.moveaxis(
-                        _reduce_k(km_z, km_za).reshape(freq_block, n_vertex, n_class, mu_block_),
-                        1, -1)  # (freq_block, n_class, mu_block_, n_vertex)
+                            km_za = None
+                        z_part = _reduce_k(km_z, km_za, cu=cu_k, ca=ca_k)
+                    if mode == "yz":
+                        return (acc[0] + y_part, acc[1] + z_part), None
+                    return acc + (y_part if need_y else z_part), None
+
+                k_out, _ = jax.lax.scan(
+                    _k_step, k_init, jnp.arange(n_kb, dtype=jnp.int32), unroll=1,
+                )
                 if mode == "yz":
+                    y_fb = k_out[0].reshape(freq_block, n_vertex, n_class, mu_block_)
+                    z_fb = jnp.moveaxis(
+                        k_out[1].reshape(freq_block, n_vertex, n_class, mu_block_),
+                        1, -1)
                     return y_fb, z_fb
-                return y_fb if need_y else z_fb
+                if need_y:
+                    return k_out.reshape(freq_block, n_vertex, n_class, mu_block_)
+                return jnp.moveaxis(
+                    k_out.reshape(freq_block, n_vertex, n_class, mu_block_),
+                    1, -1)
 
             if pad_om:
                 y_sh_fb = (n_fb, freq_block, n_vertex, n_class, mu_block_)
@@ -2917,6 +3075,22 @@ def _head_wings_sharded_face(
             return arr[parent_rows]
         mix = np.asarray(carrier.plan.sym.cartesian_action(
             classes.ops, axial=False, time_odd=True), dtype=np.float64)
+        parent_metal_split = None
+        if metal_split is not None:
+            ms_diag = (
+                metal_split[0]
+                if (v_is_parent_indexed and int(metal_split[0].shape[1]) == int(parent_rows.size))
+                else metal_split[0][:, parent_rows]
+            )
+            ms_var = (
+                None if len(metal_split) < 3 or metal_split[2] is None else (
+                    metal_split[2]
+                    if (v_is_parent_indexed and int(metal_split[2].shape[0]) == int(parent_rows.size))
+                    else metal_split[2][parent_rows]
+                )
+            )
+            ms_qv = None if len(metal_split) < 4 else metal_split[3]
+            parent_metal_split = (ms_diag, metal_split[1], ms_var, ms_qv)
         return _head_wings_sharded_face(
             v_all, parents, take_host(energies_kn_ry),
             take_host(occupations_kn), omegas_ry, mesh=mesh, nb_logical=nb_logical,
@@ -2926,10 +3100,7 @@ def _head_wings_sharded_face(
             _transport=(np.asarray(classes.local_perm, dtype=np.int32), mix),
             _v_k_rows=None if v_is_parent_indexed else parent_rows,
             pre_sliced_v=pre_sliced_v,
-            metal_split=None if metal_split is None else (
-                metal_split[0][:, parent_rows], metal_split[1],
-                None if len(metal_split) < 3 or metal_split[2] is None else metal_split[2][parent_rows],
-                None if len(metal_split) < 4 else metal_split[3]))
+            metal_split=parent_metal_split)
 
     bra_wfns = wfns if body_bra_wfns is None else body_bra_wfns
     ket_wfns = wfns if body_ket_wfns is None else body_ket_wfns
@@ -3371,13 +3542,16 @@ def _static_surface_operands(wfns, surface_weight_kn, *, nb_logical: int):
     n_copy = min(width, int(nb_logical))
     weight[:, :n_copy] = surface[:, :n_copy]
     if plan is not None:
-        # E[c, p, n]: the summed weights of parent p's class-c rows.
-        member = lambda labels, n: (
-            np.asarray(labels)[None, :] == np.arange(n)[:, None]
-        ).astype(np.float64)
-        weight = np.einsum(
-            "cr,pr,rn->cpn", member(classes.class_of_row, classes.ops.size),
-            member(plan.irr_idx, plan.n_parent), weight)
+        # E[c, p, n]: the summed weights of parent p's class-c rows (sparse scatter, O(N_k * N_b), 0 GB temp).
+        out = np.zeros((int(classes.ops.size), int(plan.n_parent), nb_full), dtype=np.float64)
+        if n_copy > 0:
+            c_idx = np.asarray(classes.class_of_row, dtype=np.intp)
+            p_idx = np.asarray(plan.irr_idx, dtype=np.intp)
+            w_act = weight[:, :n_copy]
+            nz_rows = np.any(w_act != 0.0, axis=1)
+            if np.any(nz_rows):
+                np.add.at(out[:, :, :n_copy], (c_idx[nz_rows], p_idx[nz_rows]), w_act[nz_rows])
+        weight = out
     return wfns, np.ascontiguousarray(weight, dtype=np.float64), plan, classes
 
 
@@ -3794,7 +3968,8 @@ def static_metal_head_blocks_sharded(
 
 def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
                          metal_split: bool = False,
-                         include_physical: bool = False) -> Callable:
+                         include_physical: bool = False,
+                         per_k: bool = False) -> Callable:
     """Compile the Fermi-surface velocity contraction once per band shape.
 
     With ``metal_split`` each pair enters with its Fermi-surface share
@@ -3805,10 +3980,12 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
     atoms with it).  When ``include_physical=True`` (requires ``metal_split``),
     the exact-multiplet physical Drude tensor (``phi -> 0`` limit) is
     accumulated in the SAME single pass over ``v_local`` and stacked as
-    ``(2, 3, 3)`` = ``[D_cell, D_phys]``, eliminating the second pass.
+    ``(2, 3, 3)`` = ``[D_cell, D_phys]`` (or ``(2, nk, 3, 3)`` when
+    ``per_k=True``), eliminating the second pass.
     """
+    keep_k = bool(per_k)
     key = ("head_drude", id(mesh), int(nb_logical),
-           bool(metal_split), bool(include_physical))
+           bool(metal_split), bool(include_physical), keep_k)
     hit = _KERNEL_CACHE.get(key)
     if hit is not None:
         return hit
@@ -3832,13 +4009,14 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
         else:
             share = exact_share
         wbar = 0.5 * (s_x[:, :, None] + s_y[:, None, :])
+        sub_out = "kab" if keep_k else "ab"
         local = prefactor * jnp.einsum(
-            "akij,kij,bkij->ab",
+            f"akij,kij,bkij->{sub_out}",
             jnp.conj(v_local), share * wbar, v_local, optimize=True,
         )
         if include_physical:
             local_phys = prefactor * jnp.einsum(
-                "akij,kij,bkij->ab",
+                f"akij,kij,bkij->{sub_out}",
                 jnp.conj(v_local), exact_share * wbar, v_local, optimize=True,
             )
             tensor = ordered_psum(
@@ -3846,7 +4024,7 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
             tensor = 0.5 * (tensor + jnp.conj(jnp.swapaxes(tensor, -1, -2)))
         else:
             tensor = ordered_psum(local, (ax_x, ax_y))
-            tensor = 0.5 * (tensor + jnp.conj(tensor.T))
+            tensor = 0.5 * (tensor + jnp.conj(jnp.swapaxes(tensor, -1, -2)))
         if not metal_split:
             return tensor
         partner = jnp.where((ix[:, None] != iy[None, :])[None], share, 0.0)
@@ -3858,7 +4036,12 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
     split_specs = ((P(None, None, "x"), P(None, None, "y"), P(None, "x"),
                     P(None, "y"), P(None, "x", "y"), P(None, None))
                    if metal_split else ())
-    tensor_spec = P(None, None, None) if include_physical else P(None, None)
+    if keep_k and include_physical:
+        tensor_spec = P(None, None, None, None)
+    elif keep_k or include_physical:
+        tensor_spec = P(None, None, None)
+    else:
+        tensor_spec = P(None, None)
     sm = shard_map(
         _local,
         mesh=mesh,
@@ -3887,6 +4070,7 @@ def head_drude_tensor_sharded(
     pair_split: "MetalPairSplit | None" = None,
     with_spread: bool = False,
     with_physical: bool = False,
+    star_sym=None,
 ):
     r"""Return the ab-initio Drude tensor ``D_ab`` in Rydberg units.
 
@@ -3944,21 +4128,35 @@ def head_drude_tensor_sharded(
     )
     split = () if pair_split is None else pair_split.operands(v)
     rep = NamedSharding(mesh, P())
+    use_star_sym = star_sym is not None
     result = _drude_tensor_kernel(
         mesh, nb_logical=int(nb_logical),
         metal_split=pair_split is not None,
-        include_physical=bool(with_physical))(
+        include_physical=bool(with_physical),
+        per_k=use_star_sym)(
         v, energies, energies, surface, surface,
         device_put_process_local_cached(np.complex128(pref), rep), *split)
     if with_physical:
         tensors_h = np.asarray(jax.device_get(result[0]), dtype=np.complex128)
-        tensor = device_put_process_local(tensors_h[0], rep)
-        physical = device_put_process_local(tensors_h[1], rep)
+        if use_star_sym:
+            d0 = _star_rotate_parent_s_tensor(tensors_h[0][:, None, :, :], star_sym)[0]
+            d1 = _star_rotate_parent_s_tensor(tensors_h[1][:, None, :, :], star_sym)[0]
+            d0 = 0.5 * (d0 + np.conj(d0.T))
+            d1 = 0.5 * (d1 + np.conj(d1.T))
+        else:
+            d0, d1 = tensors_h[0], tensors_h[1]
+        tensor = device_put_process_local(np.ascontiguousarray(d0), rep)
+        physical = device_put_process_local(np.ascontiguousarray(d1), rep)
         if not with_spread:
             return tensor, physical
         from common.collectives import gather_to_host
         return tensor, np.asarray(gather_to_host(result[1])), physical
     tensor = result if pair_split is None else result[0]
+    if use_star_sym:
+        t_p = np.asarray(jax.device_get(tensor), dtype=np.complex128)
+        d0 = _star_rotate_parent_s_tensor(t_p[:, None, :, :], star_sym)[0]
+        d0 = 0.5 * (d0 + np.conj(d0.T))
+        tensor = device_put_process_local(np.ascontiguousarray(d0), rep)
     if not with_spread:
         return tensor
     from common.collectives import gather_to_host
@@ -4020,47 +4218,125 @@ class MetalPairSplit:
         return self.diag_host[:, :, :int(nb_logical)]
 
 
-def _degenerate_multiplet_groups(energies_kn, nb_storage: int, tol_ry: float):
-    """Exact transitive multiplet IDs ``gid (nk, nb_storage)``, ``inv_cnt``, ``groups``."""
+def _degenerate_multiplet_groups(
+    energies_kn, nb_storage: int, tol_ry: float, *, include_singletons: bool = False,
+):
+    """Exact transitive multiplet IDs ``gid (nk, nb_storage)``, ``inv_cnt``, ``groups``, ``max_span``.
+
+    Vectorized NumPy ``O(N_k * N_b log N_b)`` (or ``O(N_k * N_b)`` when bands
+    are already non-decreasing): exact bit-for-bit identical connected components,
+    canonical first-occurrence group IDs, ``inv_cnt``, and ``max_span``.
+    """
     e = np.asarray(energies_kn, dtype=np.float64)
-    nk, nb_l = e.shape
+    nk, nb_l = int(e.shape[0]), int(e.shape[1])
     nb_s = int(nb_storage)
     gid = np.empty((nk, nb_s), dtype=np.int32)
     inv_cnt = np.ones((nk, nb_s), dtype=np.float64)
-    all_groups = []
-    max_span = 0
-    for k in range(nk):
-        used = [False] * nb_l
-        k_groups = []
-        g_idx = 0
-        for i in range(nb_l):
-            if used[i]:
-                continue
-            grp = [i]
-            used[i] = True
-            changed = True
-            while changed:
-                changed = False
-                for j in range(nb_l):
-                    if not used[j] and any(abs(e[k, j] - e[k, m]) < tol_ry for m in grp):
-                        grp.append(j)
-                        used[j] = True
-                        changed = True
-            grp.sort()
-            k_groups.append(grp)
-            inv_d = 1.0 / float(len(grp))
-            if len(grp) > 1:
-                span = grp[-1] - grp[0]
+    if nk == 0 or nb_l == 0:
+        if nb_s > 0:
+            gid[:, :] = np.arange(nb_s, dtype=np.int32)[None, :]
+        return gid, inv_cnt, [[] for _ in range(nk)], 0
+
+    tol = float(tol_ry)
+    is_sorted = (nb_l <= 1) or bool(np.all(e[:, 1:] >= e[:, :-1]))
+    if is_sorted:
+        e_sorted = e
+        order = None
+    else:
+        order = np.argsort(e, axis=1, kind="stable")
+        e_sorted = np.take_along_axis(e, order, axis=1)
+
+    splits = np.empty((nk, nb_l), dtype=np.bool_)
+    splits[:, 0] = True
+    if nb_l > 1:
+        # Exact negation of ``abs(e_s[t+1] - e_s[t]) < tol`` (also handles NaN & tol <= 0).
+        splits[:, 1:] = ~((e_sorted[:, 1:] - e_sorted[:, :-1]) < tol)
+
+    sorted_gid = np.cumsum(splits, axis=1, dtype=np.int32) - np.int32(1)
+    n_groups_k = sorted_gid[:, -1] + np.int32(1)
+
+    flat_splits = splits.ravel()
+    starts = np.flatnonzero(flat_splits)
+    run_ends = np.empty(starts.size, dtype=np.int64)
+    run_ends[:-1] = starts[1:]
+    run_ends[-1] = nk * nb_l
+    run_lengths = run_ends - starts
+    inv_sorted = np.repeat(1.0 / run_lengths.astype(np.float64), run_lengths).reshape(nk, nb_l)
+
+    if is_sorted:
+        gid_l = sorted_gid
+        inv_cnt[:, :nb_l] = inv_sorted
+        max_span = int(np.max(run_lengths) - 1) if run_lengths.size else 0
+    else:
+        row_idx = np.arange(nk, dtype=np.intp)[:, None]
+        gid_l = np.empty((nk, nb_l), dtype=np.int32)
+        gid_l[row_idx, order] = sorted_gid
+        inv_cnt[row_idx, order] = inv_sorted
+        # Preserve exact canonical first-occurrence group-ID numbering on unsorted rows.
+        unsorted_rows = np.flatnonzero(np.any(e[:, 1:] < e[:, :-1], axis=1))
+        for k in unsorted_rows:
+            g_row = gid_l[k]
+            _, first_pos = np.unique(g_row, return_index=True)
+            ord_g = np.argsort(first_pos, kind="stable")
+            remap = np.empty(first_pos.size, dtype=np.int32)
+            remap[ord_g] = np.arange(first_pos.size, dtype=np.int32)
+            gid_l[k] = remap[g_row]
+        max_span = 0
+        multi_idx = np.flatnonzero(run_lengths > 1)
+        if multi_idx.size:
+            ord_flat = order.ravel()
+            for r in multi_idx:
+                s0 = int(starts[r])
+                s1 = int(run_ends[r])
+                seg = ord_flat[s0:s1]
+                span = int(seg.max()) - int(seg.min())
                 if span > max_span:
                     max_span = span
-            for m in grp:
-                gid[k, m] = g_idx
-                inv_cnt[k, m] = inv_d
-            g_idx += 1
-        for b in range(nb_l, nb_s):
-            gid[k, b] = g_idx
-            g_idx += 1
-        all_groups.append(k_groups)
+
+    gid[:, :nb_l] = gid_l
+    if nb_s > nb_l:
+        gid[:, nb_l:nb_s] = n_groups_k[:, None] + np.arange(nb_s - nb_l, dtype=np.int32)[None, :]
+
+    all_groups: list[list[list[int]]] = [[] for _ in range(nk)]
+    if include_singletons:
+        if is_sorted:
+            for r in range(starts.size):
+                s0 = int(starts[r])
+                s1 = int(run_ends[r])
+                k = s0 // nb_l
+                b0 = s0 - k * nb_l
+                all_groups[k].append(list(range(b0, b0 + (s1 - s0))))
+        else:
+            ord_flat = order.ravel()
+            for r in range(starts.size):
+                s0 = int(starts[r])
+                s1 = int(run_ends[r])
+                k = s0 // nb_l
+                grp = sorted(int(v) for v in ord_flat[s0:s1])
+                all_groups[k].append(grp)
+            for k in range(nk):
+                all_groups[k].sort(key=lambda g: g[0])
+    else:
+        multi_idx = np.flatnonzero(run_lengths > 1)
+        if multi_idx.size:
+            if is_sorted:
+                for r in multi_idx:
+                    s0 = int(starts[r])
+                    s1 = int(run_ends[r])
+                    k = s0 // nb_l
+                    b0 = s0 - k * nb_l
+                    all_groups[k].append(list(range(b0, b0 + (s1 - s0))))
+            else:
+                ord_flat = order.ravel()
+                touched: set[int] = set()
+                for r in multi_idx:
+                    s0 = int(starts[r])
+                    s1 = int(run_ends[r])
+                    k = s0 // nb_l
+                    all_groups[k].append(sorted(int(v) for v in ord_flat[s0:s1]))
+                    touched.add(k)
+                for k in touched:
+                    all_groups[k].sort(key=lambda g: g[0])
     return gid, inv_cnt, all_groups, max_span
 
 
@@ -4236,15 +4512,20 @@ def metal_pair_split(velocity_cart, *, mesh: Mesh, bvec_cart, kgrid,
     var_host = np.zeros((nk, nb_storage), dtype=np.float64)
     if max_span > 0:
         Q_np = np.asarray(moment, dtype=np.float64)
-        for k, k_groups in enumerate(all_groups):
-            for grp in k_groups:
-                if len(grp) <= 1:
-                    continue
-                vb = np.mean(diag_raw[:, k, grp], axis=1)
-                q_vm = float(np.mean(q_mm_row[k, grp]))
-                sig2 = max(0.0, q_vm - float(vb @ Q_np @ vb))
-                vbar[:, k, grp] = vb[:, None]
-                var_host[k, grp] = sig2
+        multi = inv_cnt_np[:, :nb_l] < 1.0
+        if np.any(multi):
+            kk, bb = np.nonzero(multi)
+            g_flat = kk.astype(np.int64) * np.int64(nb_l) + gid_np[kk, bb].astype(np.int64)
+            _, inv_idx, counts = np.unique(g_flat, return_inverse=True, return_counts=True)
+            cnt_f = counts.astype(np.float64)
+            vb_g = np.empty((3, counts.size), dtype=np.float64)
+            for comp in range(3):
+                vb_g[comp] = np.bincount(inv_idx, weights=diag_raw[comp, kk, bb], minlength=counts.size) / cnt_f
+            q_vm_g = np.bincount(inv_idx, weights=q_mm_row[kk, bb], minlength=counts.size) / cnt_f
+            quad_g = np.einsum("ag,ab,bg->g", vb_g, Q_np, vb_g)
+            sig2_g = np.maximum(0.0, q_vm_g - quad_g)
+            vbar[:, kk, bb] = vb_g[:, inv_idx]
+            var_host[kk, bb] = sig2_g[inv_idx]
         ax_x, ax_y = _mesh_xy(mesh)
         px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
         nx, ny = nb_storage // px, nb_storage // py
@@ -4295,13 +4576,13 @@ def _star_rotate_parent_s_tensor(S_parents: np.ndarray, sym) -> np.ndarray:
         raise ValueError(
             f"_star_rotate_parent_s_tensor: irr indices out of [0, {n_parent})")
     T = np.zeros((n_parent, 3, 3, 3, 3), dtype=np.float64)
-    for k in range(int(irr_np.size)):
-        p = int(irr_np[k])
-        R = R_k[k]
-        if anti_np[k]:
-            T[p] += np.einsum("ad,bc->abcd", R, R)
-        else:
-            T[p] += np.einsum("ac,bd->abcd", R, R)
+    u_mask = ~anti_np
+    if np.any(u_mask):
+        R_u = R_k[u_mask]
+        np.add.at(T, irr_np[u_mask], np.einsum("kac,kbd->kabcd", R_u, R_u))
+    if np.any(anti_np):
+        R_a = R_k[anti_np]
+        np.add.at(T, irr_np[anti_np], np.einsum("kad,kbc->kabcd", R_a, R_a))
     return np.ascontiguousarray(np.einsum("pabcd,pwcd->wab", T, S_p), dtype=np.complex128)
 
 
@@ -4394,10 +4675,6 @@ def head_s_tensor_sharded(
                 f"{nb_rows_eff}, {int(v.shape[2])}.")
     include_surface = surface_weight_kn is not None
     use_star_sym = star_sym is not None
-    if use_star_sym and include_surface:
-        raise ValueError(
-            "head_s_tensor_sharded(star_sym=...): parent-only star rotation is "
-            "supported for insulators only (surface_weight_kn must be None).")
     if use_star_sym and int(v.shape[0]) != 3:
         raise ValueError(
             "head_s_tensor_sharded(star_sym=...): requires width-3 Cartesian "
@@ -4555,6 +4832,7 @@ def head_s_tensor_sharded(
             nspin=int(nspin),
             nspinor=int(nspinor),
             pair_split=pair_split,
+            star_sym=star_sym,
         )
         drude_host = np.asarray(jax.device_get(drude_dev), dtype=np.complex128)
     z_host = omega_np + 1j * float(eta_ry)
@@ -4990,7 +5268,8 @@ def _metal_intraband(response):
 def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
                           mesh: Mesh, nb_logical: int, cell_volume: float,
                           nk_tot: int, nspin: int, nspinor: int, bvec_cart,
-                          kgrid, is_2d: bool = False):
+                          kgrid, is_2d: bool = False, star_sym=None,
+                          full_surface_weight_kn=None):
     """``(D, atoms, split)`` of a metal: one pair split, one surface table.
 
     The split (:func:`metal_pair_split`) is built once from this velocity and
@@ -4998,6 +5277,9 @@ def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
     velocity spread, and the exact-multiplet ``physical_drude`` (``phi -> 0``)
     all come from ONE single sharded pass over ``velocity_cart``, and the atoms
     (``fermi_surface.FermiSurfaceIntraband``) reproduce ``Re D`` and ``N0``.
+    When ``star_sym`` is supplied, ``velocity_cart`` / ``surface_weight_kn`` /
+    ``energies_kn_ry`` are parent-indexed and the Drude tensor + Fermi-surface
+    velocity atoms are rotated onto the full BZ via star symmetry.
     """
     from gw.fermi_surface import FermiSurfaceIntraband
 
@@ -5010,7 +5292,8 @@ def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
         velocity_cart, surface, energies_kn_ry, mesh=mesh,
         nb_logical=int(nb_logical), cell_volume=float(cell_volume),
         nk_tot=int(nk_tot), nspin=int(nspin), nspinor=int(nspinor),
-        pair_split=split, with_spread=True, with_physical=True)
+        pair_split=split, with_spread=True, with_physical=True,
+        star_sym=star_sym)
     drude = np.asarray(drude)
     nb_l = int(nb_logical)
     e_host = np.asarray(
@@ -5028,13 +5311,38 @@ def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
     from gw.degen_average import average_within_degenerate_sets
     m2_avg = average_within_degenerate_sets(m2_raw, e_host)
     spread_inv = np.moveaxis(m2_avg, (0, 1), (2, 3)) - np.einsum("akn,bkn->knab", vbar, vbar)
-    spread_out = np.array(spread, copy=True)
-    spread_out[:, :nb_l] = spread_inv
     capacity = 2.0 / (float(max(int(nspin), 1)) * float(max(int(nspinor), 1)))
-    atoms = FermiSurfaceIntraband(
-        np.asarray(surface_weight_kn, dtype=np.float64)[:, :nb_l],
-        split.diag_host, spread_out, drude, capacity=capacity,
-        cell_volume=float(cell_volume), nk_tot=int(nk_tot))
+    if star_sym is not None:
+        from symmetry_maps import star_tables_of
+
+        irr, sidx, _nss = star_tables_of(star_sym)
+        irr_np = np.asarray(irr, dtype=np.intp)
+        R_k = np.asarray(
+            star_sym.cartesian_action(np.asarray(sidx, dtype=np.int64), axial=False, time_odd=True),
+            dtype=np.float64,
+        )
+        if full_surface_weight_kn is not None:
+            full_surf = np.asarray(full_surface_weight_kn, dtype=np.float64)[:, :nb_l]
+        else:
+            full_surf = np.asarray(surface_weight_kn, dtype=np.float64)[irr_np, :nb_l]
+        fs_bands = np.flatnonzero(np.any(full_surf > 0.0, axis=0))
+        b_fs_hi = int(fs_bands[-1]) + 1 if fs_bands.size else 0
+        if b_fs_hi > 0:
+            vbar_full = np.einsum("kab,bkn->akn", R_k, vbar[:, irr_np, :b_fs_hi])
+            spread_full = np.einsum("kai,knij,kbj->knab", R_k, spread_inv[irr_np, :b_fs_hi], R_k)
+        else:
+            vbar_full = np.zeros((3, int(irr_np.size), 0), dtype=np.float64)
+            spread_full = np.zeros((int(irr_np.size), 0, 3, 3), dtype=np.float64)
+        atoms = FermiSurfaceIntraband(
+            full_surf[:, :b_fs_hi], vbar_full, spread_full, drude,
+            capacity=capacity, cell_volume=float(cell_volume), nk_tot=int(nk_tot))
+    else:
+        spread_out = np.array(spread, copy=True)
+        spread_out[:, :nb_l] = spread_inv
+        atoms = FermiSurfaceIntraband(
+            np.asarray(surface_weight_kn, dtype=np.float64)[:, :nb_l],
+            split.diag_host, spread_out, drude, capacity=capacity,
+            cell_volume=float(cell_volume), nk_tot=int(nk_tot))
     atoms.physical_drude = np.asarray(physical_drude)
     return drude, atoms, split
 
@@ -6616,10 +6924,9 @@ def read_head_sum_set(source: HeadSource, *, mesh: Mesh):
 
 def _can_use_parent_only_dft_head(
     wfns, *, wfn, occupation_state, energies: np.ndarray, occupations: np.ndarray,
+    surface: np.ndarray | None = None, coulomb_moment: np.ndarray | None = None,
 ):
-    """Return ``(sym, parent_rows)`` when an insulating parents-only bundle can stay on parents."""
-    if occupation_state is not None:
-        return None
+    """Return ``(sym, parent_rows)`` when a parents-only bundle (insulator or metal) can stay on parents."""
     if not (getattr(wfns, "layout", None) in ("face", "axis")
             and getattr(wfns, "psi_mun", None) is None
             and getattr(wfns, "psi_nmu", None) is None
@@ -6647,10 +6954,24 @@ def _can_use_parent_only_dft_head(
             and np.array_equal(np.asarray(plan.irr_idx, dtype=np.int64), irr_np)
             and np.array_equal(np.asarray(plan.sym_idx, dtype=np.int64), sidx_np)):
         return None
-    # Explicit star-invariance guard on energies & occupations (zero unchecked shortcuts).
-    if not (np.allclose(energies, energies[parent_rows[irr_np]], rtol=0.0, atol=1.0e-13)
-            and np.allclose(occupations, occupations[parent_rows[irr_np]], rtol=0.0, atol=1.0e-13)):
+    # Explicit star-invariance guard on energies, occupations, and (for metals) surface & Q (zero unchecked shortcuts).
+    star_idx = parent_rows[irr_np]
+    if not (np.allclose(energies, energies[star_idx], rtol=0.0, atol=1.0e-13)
+            and np.allclose(occupations, occupations[star_idx], rtol=0.0, atol=1.0e-13)):
         return None
+    if surface is not None:
+        if not np.allclose(surface, surface[star_idx], rtol=0.0, atol=1.0e-13):
+            return None
+    if occupation_state is not None and coulomb_moment is not None:
+        Q = np.asarray(coulomb_moment, dtype=np.float64)
+        uniq_ops = np.unique(sidx_np)
+        R_ops = np.asarray(sym.cartesian_action(uniq_ops, axial=False, time_odd=True), dtype=np.float64)
+        Q_rot = np.einsum("oia,ij,ojb->oab", R_ops, Q, R_ops)
+        # Allow O(1e-4) Fibonacci-sphere angular quadrature noise from minibz_coulomb_moment(ndirections=8192)
+        # while still rejecting genuinely symmetry-breaking anisotropic mini-BZ moments.
+        q_scale = max(float(np.max(np.abs(Q))), 1.0e-30)
+        if float(np.max(np.abs(Q_rot - Q[None, :, :]))) > 2.0e-3 * q_scale:
+            return None
     return sym, parent_rows
 
 
@@ -6733,12 +7054,48 @@ def build_dft_head_response(
         jax.device_get(wfns.occ[:, :nb_logical])
         if isinstance(wfns.occ, jax.Array) else wfns.occ[:, :nb_logical],
         dtype=np.float64)
+    has_static_row = bool(_static_rows(z, config, metal=metal).any())
+    occ_key = (
+        None if occupation_state is None
+        else (float(occupation_state.mu_ry), occupation_state.occ_hash)
+    )
+    f_state = None
+    surface = None
+    coulomb_moment = None
+    if occupation_state is not None:
+        if b0 != 0:
+            raise ValueError(
+                "metal head requires a band manifold starting at 0, got "
+                f"b_id_0={b0}")
+        f_state = np.asarray(occupation_state.f_kn, dtype=np.float64)
+        if f_state.shape[0] != int(meta.nk_tot) or f_state.shape[1] < nb_logical:
+            raise ValueError(
+                "metal head occupation state does not cover the chi head "
+                f"manifold: f_kn {f_state.shape}, want "
+                f"({int(meta.nk_tot)}, >={nb_logical})")
+        occupations = np.ascontiguousarray(f_state[:, :nb_logical], dtype=np.float64)
+        coulomb_moment = _cached_minibz_coulomb_moment(
+            _head_bvec(wfn), wfn.kgrid, is_2d=(_meta_sys_dim(meta) == 2))
+        cached_metal_part = (
+            None if frozen_parts is None
+            else (frozen_parts.get((has_static_row, occ_key, True))
+                  or frozen_parts.get((has_static_row, occ_key, False)))
+        )
+        if cached_metal_part is not None and cached_metal_part.get("metal") is not None:
+            surface = cached_metal_part["metal"][0]
+        else:
+            from .fermi_surface import metal_head_surface_weights
+            surface = np.asarray(metal_head_surface_weights(
+                energies,
+                float(occupation_state.mu_ry), sym=wfn.symmetry(),
+                kgrid=wfn.kgrid, bvec_cart=_head_bvec(wfn)), dtype=np.float64)
     parent_only_ctx = _can_use_parent_only_dft_head(
         wfns, wfn=wfn, occupation_state=occupation_state,
-        energies=energies, occupations=occupations)
+        energies=energies, occupations=occupations,
+        surface=surface, coulomb_moment=coulomb_moment)
     parts_key = (
-        bool(_static_rows(z, config, metal=metal).any()),
-        None if occupation_state is None else (float(occupation_state.mu_ry), occupation_state.occ_hash),
+        has_static_row,
+        occ_key,
         bool(parent_only_ctx is not None),
     )
     parts = None if frozen_parts is None else frozen_parts.get(parts_key)
@@ -6794,7 +7151,6 @@ def build_dft_head_response(
     # ``meta.nspinor`` is four for the bispinor representation, whereas
     # response normalization counts the source-WFN states.
     normalization_nspinor = int(meta.nspinor_wfnfile)
-    surface = None
     static_kappa2 = None
     static_Y_x = static_Z_y = static_chi_fs = None
     static_chi_fs_swap = static_chi_fs_swap_key = None
@@ -6805,29 +7161,24 @@ def build_dft_head_response(
                 "metal head requires square dipole velocity covering all "
                 f"{nb_logical} bands (got rectangular {nb_rows_logical}x{nb_logical}); "
                 "regenerate dipole.h5 without --dipole-band-rows.")
-        if b0 != 0:
-            raise ValueError(
-                "metal head requires a band manifold starting at 0, got "
-                f"b_id_0={b0}")
-        f_state = np.asarray(occupation_state.f_kn, dtype=np.float64)
-        if f_state.shape[0] != int(meta.nk_tot) or f_state.shape[1] < nb_logical:
-            raise ValueError(
-                "metal head occupation state does not cover the chi head "
-                f"manifold: f_kn {f_state.shape}, want "
-                f"({int(meta.nk_tot)}, >={nb_logical})")
-        occupations = np.ascontiguousarray(f_state[:, :nb_logical], dtype=np.float64)
         if parts is None:
-            from .fermi_surface import metal_head_surface_weights
-            surface = np.asarray(metal_head_surface_weights(
-                energies,
-                float(occupation_state.mu_ry), sym=wfn.symmetry(),
-                kgrid=wfn.kgrid, bvec_cart=_head_bvec(wfn)), dtype=np.float64)
-            drude_tensor, fermi_surface, pair_split = metal_intraband_model(
-                velocity_cart, on_carrier(surface), on_carrier(energies), mesh=mesh,
-                nb_logical=nb_logical, cell_volume=float(meta.cell_volume),
-                nk_tot=int(meta.nk_tot), nspin=int(wfn.nspin),
-                nspinor=normalization_nspinor, bvec_cart=_head_bvec(wfn),
-                kgrid=wfn.kgrid, is_2d=(_meta_sys_dim(meta) == 2))
+            if parent_only:
+                sym_m, p_rows_m = parent_only_ctx
+                drude_tensor, fermi_surface, pair_split = metal_intraband_model(
+                    velocity_cart, on_carrier(surface[p_rows_m]),
+                    on_carrier(energies[p_rows_m]), mesh=mesh,
+                    nb_logical=nb_logical, cell_volume=float(meta.cell_volume),
+                    nk_tot=int(meta.nk_tot), nspin=int(wfn.nspin),
+                    nspinor=normalization_nspinor, bvec_cart=_head_bvec(wfn),
+                    kgrid=wfn.kgrid, is_2d=(_meta_sys_dim(meta) == 2),
+                    star_sym=sym_m, full_surface_weight_kn=surface)
+            else:
+                drude_tensor, fermi_surface, pair_split = metal_intraband_model(
+                    velocity_cart, on_carrier(surface), on_carrier(energies), mesh=mesh,
+                    nb_logical=nb_logical, cell_volume=float(meta.cell_volume),
+                    nk_tot=int(meta.nk_tot), nspin=int(wfn.nspin),
+                    nspinor=normalization_nspinor, bvec_cart=_head_bvec(wfn),
+                    kgrid=wfn.kgrid, is_2d=(_meta_sys_dim(meta) == 2))
             fd_weight = None
             if (wfns is not None
                     and occupation_state.smearing_family == "fd"
@@ -6874,12 +7225,15 @@ def build_dft_head_response(
         sym_p, p_rows = parent_only_ctx
         e_s = on_carrier(energies[p_rows])
         f_s = on_carrier(occupations[p_rows])
+        surface_s = None if surface_c is None else surface_c[p_rows]
         S, sliced_v = head_s_tensor_sharded(
             velocity_cart, e_s, f_s, nodes,
             mesh=mesh, nb_logical=nb_logical,
             cell_volume=float(meta.cell_volume), nk_tot=int(meta.nk_tot),
             nspin=int(wfn.nspin), nspinor=normalization_nspinor,
             eta_ry=float(config.head.wcoul0_eta),
+            surface_weight_kn=surface_s,
+            pair_split=pair_split, drude_tensor=drude_tensor,
             nb_rows_logical=nb_rows_logical,
             star_sym=sym_p, return_sliced_v=True)
         Y_x, Z_y = head_wings_sharded(
@@ -6887,6 +7241,8 @@ def build_dft_head_response(
             mesh=mesh, nb_logical=nb_logical, nk_tot=int(meta.nk_tot),
             nspin=int(wfn.nspin), nspinor=normalization_nspinor,
             eta_ry=float(config.head.wcoul0_eta),
+            surface_weight_kn=surface_s,
+            pair_split=pair_split,
             nb_rows_logical=nb_rows_logical,
             v_is_parent_indexed=True, pre_sliced_v=sliced_v)
         del sliced_v

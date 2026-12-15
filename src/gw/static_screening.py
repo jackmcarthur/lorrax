@@ -271,8 +271,16 @@ def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
         if _use_disk_w0:
             _scratch_dir = None
             for _src_cand in (v_src.source, wc_src.source):
-                _sc_obj = getattr(_src_cand, "_scratch", None)
-                _sc_dir = getattr(_sc_obj, "scratch_dir", None)
+                _sc_dir = (
+                    getattr(_src_cand, "scratch_dir", None)
+                    or getattr(_src_cand, "_scratch_dir", None)
+                )
+                if not _sc_dir:
+                    _sc_obj = getattr(_src_cand, "_scratch", None)
+                    _sc_dir = (
+                        getattr(_sc_obj, "scratch_dir", None)
+                        or getattr(_sc_obj, "_scratch_dir", None)
+                    )
                 if _sc_dir and os.path.isdir(_sc_dir):
                     _scratch_dir = _sc_dir
                     break
@@ -282,6 +290,10 @@ def _tangential_static_body(tangential, V_q, *, meta, mesh_xy, print_fn):
                     if os.path.isdir(_d_cand):
                         _scratch_dir = _d_cand
                         break
+            if _scratch_dir is None:
+                _meta_tmp = getattr(meta, "tmp_dir", None)
+                if _meta_tmp:
+                    _scratch_dir = str(_meta_tmp)
             w0_spill = collectives.allocate_q_disk_spill(
                 v_src.shape, np.complex128, face,
                 scratch_dir=_scratch_dir, tag="tangential_w0",

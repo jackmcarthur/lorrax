@@ -37,7 +37,7 @@ import numpy as np
 from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
-from lxkit import device_put_process_local
+from lxkit import device_put_process_local, ordered_psum
 from common.collectives import single_device_mesh
 from solvers.lanczos import _supported_start_block
 
@@ -353,10 +353,18 @@ def _exchange_diagonal_face(M, V_q0, mesh):
 def _exchange_diagonal_face_factorized(psi_c_Y_cX, psi_v_X_vY, V_q0, mesh):
     """Factorized 2D face-sharded ``V_x[c,v,k]`` without materializing ``M``.
 
-    Gathers only this rank's band slices ``(nk, c_loc, ns, n_mu)`` and
-    ``(nk, v_loc, ns, n_mu)``, then tiles ``(k, c_loc, v_loc)`` inside the
-    ``px x py`` ``ppermute`` ring over ``V_q0`` so ``m_left``, ``m_right_conj``,
-    and ``s_tile`` each stay <= 128 MiB/rank.
+    On square meshes (``px == py``), every ring step moves ONLY single ``mx``/``my``
+    μ-blocks via 1-block ``ordered_psum`` + ``ppermute`` (zero full-``N_mu``
+    ``all_gather``, zero ``O(sqrt(P))`` buffer) while keeping ``m_left``,
+    ``m_right_conj``, and ``s_tile`` each ``<= 128 MiB/rank``.
+
+    Loop nesting chooses the minimum-communication order automatically:
+    - When ``n_kb == 1``: hoists the larger band-side broadcast (``pc_bx`` out of
+      ``sy`` when ``nc_loc >= nv_loc``, else ``pv_by`` out of ``sx``).
+    - When ``n_kb > 1``: puts the ``V_loc`` ring outside ``k`` ONLY when the
+      ``V_loc`` ring volume exceeds the ``k``-comm volume; otherwise iterates
+      ``k``-chunks on the outside and reuses the single-block hoisted square ring
+      (preventing ``O(P)`` communication storms on large-``nk`` decks).
     """
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     perm_x = tuple((i, (i + 1) % px) for i in range(px))
@@ -369,9 +377,6 @@ def _exchange_diagonal_face_factorized(psi_c_Y_cX, psi_v_X_vY, V_q0, mesh):
         n_mu_tot = mx * px
         acc_dtype = jnp.result_type(pc_loc.dtype, pv_loc.dtype, V_loc.dtype)
         elem_bytes = int(jnp.dtype(acc_dtype).itemsize)
-        per_k_gather = max(1, (nc_loc + nv_loc) * ns * n_mu_tot * elem_bytes)
-        k_blk = max(1, min(nk_loc, int((2 * _EXACT_DIAG_TILE_BYTES) // per_k_gather)))
-        n_kb = (nk_loc + k_blk - 1) // k_blk
 
         max_tr = max(1, _EXACT_DIAG_TILE_BYTES // max(1, elem_bytes * max(mx, my, 1)))
         if nc_loc * nv_loc <= max_tr:
@@ -382,84 +387,315 @@ def _exchange_diagonal_face_factorized(psi_c_Y_cX, psi_v_X_vY, V_q0, mesh):
             v_blk = max(1, min(nv_loc, max_tr // c_blk))
         n_cb = (nc_loc + c_blk - 1) // c_blk
         n_vb = (nv_loc + v_blk - 1) // v_blk
-        n_steps = k_blk * n_cb * n_vb
         rx = jax.lax.axis_index("x")
         ry = jax.lax.axis_index("y")
         acc0 = jnp.zeros((nc_loc, nv_loc, nk_loc), dtype=acc_dtype)
         zero = jnp.int32(0)
 
-        def _k_chunk_step(acc_k, kb_i):
-            k0 = jnp.minimum(kb_i * jnp.int32(k_blk), jnp.int32(nk_loc - k_blk))
-            keep_k = jnp.arange(k_blk, dtype=jnp.int32) >= (kb_i * jnp.int32(k_blk) - k0)
-            pc_sl = jax.lax.dynamic_slice_in_dim(pc_loc, k0, k_blk, axis=0)
-            pv_sl = jax.lax.dynamic_slice_in_dim(pv_loc, k0, k_blk, axis=0)
-            if py > 1:
-                pc_t = jnp.transpose(pc_sl, (3, 0, 1, 2))
-                pc_full = jnp.transpose(
-                    jax.lax.all_gather(pc_t, "y", axis=0, tiled=True), (1, 2, 3, 0),
-                )
-            else:
-                pc_full = pc_sl
-            if px > 1:
-                pv_t = jnp.transpose(pv_sl, (3, 0, 1, 2))
-                pv_full = jnp.transpose(
-                    jax.lax.all_gather(pv_t, "x", axis=0, tiled=True), (1, 2, 3, 0),
-                )
-            else:
-                pv_full = pv_sl
+        def _accum_block_tiles(acc_in, v_x, pc_bx, pv_bx, pc_by, pv_by, k0, keep_k, k_len):
+            n_steps = k_len * n_cb * n_vb
 
-            def _y_step(carry_y, sy):
-                v_cur, acc_y = carry_y
-                by = (ry - sy) % py
+            def _tile_step(acc_t, step_idx):
+                k_local = step_idx // jnp.int32(n_cb * n_vb)
+                rem = step_idx % jnp.int32(n_cb * n_vb)
+                cb_i = rem // jnp.int32(n_vb)
+                vb_i = rem % jnp.int32(n_vb)
+                c0 = jnp.minimum(cb_i * jnp.int32(c_blk), jnp.int32(nc_loc - c_blk))
+                v0 = jnp.minimum(vb_i * jnp.int32(v_blk), jnp.int32(nv_loc - v_blk))
+                keep_c = jnp.arange(c_blk, dtype=jnp.int32) >= (cb_i * jnp.int32(c_blk) - c0)
+                keep_v = jnp.arange(v_blk, dtype=jnp.int32) >= (vb_i * jnp.int32(v_blk) - v0)
+                keep_cvk = (keep_c[:, None] & keep_v[None, :]) & keep_k[k_local]
+                pc_kx = jax.lax.dynamic_slice(pc_bx, (k_local, c0, zero, zero), (1, c_blk, ns, mx))[0]
+                pv_kx = jax.lax.dynamic_slice(pv_bx, (k_local, v0, zero, zero), (1, v_blk, ns, mx))[0]
+                pc_ky = jax.lax.dynamic_slice(pc_by, (k_local, c0, zero, zero), (1, c_blk, ns, my))[0]
+                pv_ky = jax.lax.dynamic_slice(pv_by, (k_local, v0, zero, zero), (1, v_blk, ns, my))[0]
+                m_left = jnp.einsum("csM,vsM->cvM", jnp.conj(pc_kx), pv_kx).reshape(c_blk * v_blk, mx)
+                m_right_conj = jnp.einsum("csN,vsN->cvN", pc_ky, jnp.conj(pv_ky)).reshape(c_blk * v_blk, my)
+                s_tile = m_left @ v_x
+                contrib = jnp.sum(s_tile * m_right_conj, axis=1).reshape(c_blk, v_blk)
+                contrib = jnp.where(keep_cvk, contrib, jnp.zeros((), dtype=acc_dtype))
+                k_g = k0 + k_local
+                prev = jax.lax.dynamic_slice(acc_t, (c0, v0, k_g), (c_blk, v_blk, 1))
+                return jax.lax.dynamic_update_slice(
+                    acc_t, prev + contrib[:, :, None], (c0, v0, k_g)), None
 
-                def _x_step(carry_x, sx):
-                    v_x, acc_x = carry_x
+            acc_out, _ = jax.lax.scan(
+                _tile_step, acc_in, jnp.arange(n_steps, dtype=jnp.int32), unroll=1)
+            return acc_out
+
+        def _run_sq_ring(acc_in, pc_sl, pv_sl, k0, keep_k, k_len):
+            """1-block square systolic ring hoisting the larger band-side broadcast."""
+            zero_pc = jnp.zeros_like(pc_sl)
+            zero_pv = jnp.zeros_like(pv_sl)
+            if nc_loc >= nv_loc:
+                # Outer sx hoists pc_bx (larger nc_loc) out of sy (px psums instead of P).
+                def _x_step_outer(carry_x, sx):
+                    v_cur, pv_bx, acc_x = carry_x
                     bx = (rx - sx) % px
+                    pc_bx = (
+                        ordered_psum(jnp.where(ry == bx, pc_sl, zero_pc), "y")
+                        if py > 1 else pc_sl
+                    )
 
-                    def _tile_step(acc_t, step_idx):
-                        k_local = step_idx // jnp.int32(n_cb * n_vb)
-                        rem = step_idx % jnp.int32(n_cb * n_vb)
-                        cb_i = rem // jnp.int32(n_vb)
-                        vb_i = rem % jnp.int32(n_vb)
-                        c0 = jnp.minimum(cb_i * jnp.int32(c_blk), jnp.int32(nc_loc - c_blk))
-                        v0 = jnp.minimum(vb_i * jnp.int32(v_blk), jnp.int32(nv_loc - v_blk))
-                        keep_c = jnp.arange(c_blk, dtype=jnp.int32) >= (cb_i * jnp.int32(c_blk) - c0)
-                        keep_v = jnp.arange(v_blk, dtype=jnp.int32) >= (vb_i * jnp.int32(v_blk) - v0)
-                        keep_cvk = (keep_c[:, None] & keep_v[None, :]) & keep_k[k_local]
-                        bx_m = bx * jnp.int32(mx)
-                        by_m = by * jnp.int32(my)
-                        pc_kx = jax.lax.dynamic_slice(pc_full, (k_local, c0, zero, bx_m), (1, c_blk, ns, mx))[0]
-                        pv_kx = jax.lax.dynamic_slice(pv_full, (k_local, v0, zero, bx_m), (1, v_blk, ns, mx))[0]
-                        pc_ky = jax.lax.dynamic_slice(pc_full, (k_local, c0, zero, by_m), (1, c_blk, ns, my))[0]
-                        pv_ky = jax.lax.dynamic_slice(pv_full, (k_local, v0, zero, by_m), (1, v_blk, ns, my))[0]
-                        m_left = jnp.einsum("csM,vsM->cvM", jnp.conj(pc_kx), pv_kx).reshape(c_blk * v_blk, mx)
-                        m_right_conj = jnp.einsum("csN,vsN->cvN", pc_ky, jnp.conj(pv_ky)).reshape(c_blk * v_blk, my)
-                        s_tile = m_left @ v_x
-                        contrib = jnp.sum(s_tile * m_right_conj, axis=1).reshape(c_blk, v_blk)
-                        contrib = jnp.where(keep_cvk, contrib, jnp.zeros((), dtype=acc_dtype))
-                        k_g = k0 + k_local
-                        prev = jax.lax.dynamic_slice(acc_t, (c0, v0, k_g), (c_blk, v_blk, 1))
-                        return jax.lax.dynamic_update_slice(
-                            acc_t, prev + contrib[:, :, None], (c0, v0, k_g)), None
+                    def _y_step_inner(carry_y, sy):
+                        v_y, pc_by, acc_y = carry_y
+                        by = (ry - sy) % py
+                        pv_by = (
+                            ordered_psum(jnp.where(rx == by, pv_sl, zero_pv), "x")
+                            if px > 1 else pv_sl
+                        )
+                        acc_y = _accum_block_tiles(
+                            acc_y, v_y, pc_bx, pv_bx, pc_by, pv_by, k0, keep_k, k_len)
+                        if py > 1:
+                            v_y = jax.lax.ppermute(v_y, "y", perm_y)
+                            pc_by = jax.lax.ppermute(pc_by, "y", perm_y)
+                        return (v_y, pc_by, acc_y), None
 
-                    acc_x, _ = jax.lax.scan(
-                        _tile_step, acc_x, jnp.arange(n_steps, dtype=jnp.int32), unroll=1)
+                    (v_cur, _, acc_x), _ = jax.lax.scan(
+                        _y_step_inner, (v_cur, pc_sl, acc_x),
+                        jnp.arange(py, dtype=jnp.int32), unroll=1,
+                    )
+                    if px > 1:
+                        v_cur = jax.lax.ppermute(v_cur, "x", perm_x)
+                        pv_bx = jax.lax.ppermute(pv_bx, "x", perm_x)
+                    return (v_cur, pv_bx, acc_x), None
+
+                (_, _, acc_out), _ = jax.lax.scan(
+                    _x_step_outer, (V_loc, pv_sl, acc_in),
+                    jnp.arange(px, dtype=jnp.int32), unroll=1,
+                )
+                return acc_out
+
+            # nv_loc > nc_loc: outer sy hoists pv_by out of sx (py psums instead of P).
+            def _y_step_outer(carry_y, sy):
+                v_cur, pc_by, acc_y = carry_y
+                by = (ry - sy) % py
+                pv_by = (
+                    ordered_psum(jnp.where(rx == by, pv_sl, zero_pv), "x")
+                    if px > 1 else pv_sl
+                )
+
+                def _x_step_inner(carry_x, sx):
+                    v_x, pv_bx, acc_x = carry_x
+                    bx = (rx - sx) % px
+                    pc_bx = (
+                        ordered_psum(jnp.where(ry == bx, pc_sl, zero_pc), "y")
+                        if py > 1 else pc_sl
+                    )
+                    acc_x = _accum_block_tiles(
+                        acc_x, v_x, pc_bx, pv_bx, pc_by, pv_by, k0, keep_k, k_len)
                     if px > 1:
                         v_x = jax.lax.ppermute(v_x, "x", perm_x)
-                    return (v_x, acc_x), None
+                        pv_bx = jax.lax.ppermute(pv_bx, "x", perm_x)
+                    return (v_x, pv_bx, acc_x), None
 
-                (v_cur, acc_y), _ = jax.lax.scan(
-                    _x_step, (v_cur, acc_y), jnp.arange(px, dtype=jnp.int32), unroll=1)
+                (v_cur, _, acc_y), _ = jax.lax.scan(
+                    _x_step_inner, (v_cur, pv_sl, acc_y),
+                    jnp.arange(px, dtype=jnp.int32), unroll=1,
+                )
                 if py > 1:
                     v_cur = jax.lax.ppermute(v_cur, "y", perm_y)
-                return (v_cur, acc_y), None
+                    pc_by = jax.lax.ppermute(pc_by, "y", perm_y)
+                return (v_cur, pc_by, acc_y), None
 
-            (_, acc_k), _ = jax.lax.scan(
-                _y_step, (V_loc, acc_k), jnp.arange(py, dtype=jnp.int32), unroll=1)
-            return acc_k, None
+            (_, _, acc_out), _ = jax.lax.scan(
+                _y_step_outer, (V_loc, pc_sl, acc_in),
+                jnp.arange(py, dtype=jnp.int32), unroll=1,
+            )
+            return acc_out
 
-        acc_final, _ = jax.lax.scan(
-            _k_chunk_step, acc0, jnp.arange(n_kb, dtype=jnp.int32), unroll=1)
+        v_ring_bytes = px * py * mx * my * elem_bytes
+
+        if px == py:
+            per_k_block = max(1, (nc_loc + nv_loc) * ns * mx * elem_bytes)
+            k_blk = max(1, min(nk_loc, int((2 * _EXACT_DIAG_TILE_BYTES) // per_k_block)))
+            n_kb = (nk_loc + k_blk - 1) // k_blk
+
+            if n_kb == 1:
+                all_k = jnp.ones((nk_loc,), dtype=jnp.bool_)
+                return _run_sq_ring(acc0, pc_loc, pv_loc, zero, all_k, nk_loc)
+
+            # Volume trade-off when n_kb > 1:
+            # - k-outer repeats V_loc ring n_kb times: extra V volume = (n_kb - 1) * v_ring_bytes.
+            # - V-outer runs V_loc ring ONCE, but runs 1-block ordered_psum inside _k_step_sq
+            #   for every (sx, sy) without hoisting: k-comm volume = px * py * nk_loc * per_k_block.
+            v_extra_bytes = (n_kb - 1) * v_ring_bytes
+            k_comm_bytes = px * py * nk_loc * per_k_block
+            if v_extra_bytes <= k_comm_bytes:
+                def _k_outer_sq(acc_k, kb_i):
+                    k0 = jnp.minimum(kb_i * jnp.int32(k_blk), jnp.int32(nk_loc - k_blk))
+                    keep_k = jnp.arange(k_blk, dtype=jnp.int32) >= (kb_i * jnp.int32(k_blk) - k0)
+                    pc_sl = jax.lax.dynamic_slice_in_dim(pc_loc, k0, k_blk, axis=0)
+                    pv_sl = jax.lax.dynamic_slice_in_dim(pv_loc, k0, k_blk, axis=0)
+                    return _run_sq_ring(acc_k, pc_sl, pv_sl, k0, keep_k, k_blk), None
+
+                acc_final, _ = jax.lax.scan(
+                    _k_outer_sq, acc0, jnp.arange(n_kb, dtype=jnp.int32), unroll=1)
+                return acc_final
+
+            # Huge V_loc vs small k-comm: iterate global block coordinates (by, bx) so
+            # V_loc broadcasts once per (by, bx) and every 1-block ordered_psum selects
+            # exactly one owner along its axis (zero all_gather, zero O(sqrt(P)) buffer).
+            zero_v = jnp.zeros_like(V_loc)
+
+            def _by_step_sq_k(acc_y, by):
+                v_col = (
+                    ordered_psum(jnp.where(ry == by, V_loc, zero_v), "y")
+                    if py > 1 else V_loc
+                )
+
+                def _bx_step_sq_k(acc_x, bx):
+                    v_blk = (
+                        ordered_psum(jnp.where(rx == bx, v_col, zero_v), "x")
+                        if px > 1 else v_col
+                    )
+
+                    def _k_step_sq(acc_k, kb_i):
+                        k0 = jnp.minimum(kb_i * jnp.int32(k_blk), jnp.int32(nk_loc - k_blk))
+                        keep_k = jnp.arange(k_blk, dtype=jnp.int32) >= (kb_i * jnp.int32(k_blk) - k0)
+                        pc_sl = jax.lax.dynamic_slice_in_dim(pc_loc, k0, k_blk, axis=0)
+                        pv_sl = jax.lax.dynamic_slice_in_dim(pv_loc, k0, k_blk, axis=0)
+                        zero_pc_sl = jnp.zeros_like(pc_sl)
+                        zero_pv_sl = jnp.zeros_like(pv_sl)
+                        if py > 1:
+                            pc_bx = ordered_psum(jnp.where(ry == bx, pc_sl, zero_pc_sl), "y")
+                            pc_by = ordered_psum(jnp.where(ry == by, pc_sl, zero_pc_sl), "y")
+                        else:
+                            pc_bx = pc_by = pc_sl
+                        if px > 1:
+                            pv_bx = ordered_psum(jnp.where(rx == bx, pv_sl, zero_pv_sl), "x")
+                            pv_by = ordered_psum(jnp.where(rx == by, pv_sl, zero_pv_sl), "x")
+                        else:
+                            pv_bx = pv_by = pv_sl
+                        acc_k = _accum_block_tiles(
+                            acc_k, v_blk, pc_bx, pv_bx, pc_by, pv_by, k0, keep_k, k_blk)
+                        return acc_k, None
+
+                    acc_x, _ = jax.lax.scan(
+                        _k_step_sq, acc_x, jnp.arange(n_kb, dtype=jnp.int32), unroll=1)
+                    return acc_x, None
+
+                acc_y, _ = jax.lax.scan(
+                    _bx_step_sq_k, acc_y, jnp.arange(px, dtype=jnp.int32), unroll=1)
+                return acc_y, None
+
+            acc_final, _ = jax.lax.scan(
+                _by_step_sq_k, acc0, jnp.arange(py, dtype=jnp.int32), unroll=1)
+            return acc_final
+
+        # Non-square fallback: only put V_loc ring outside k when V_loc ring extra volume
+        # exceeds the P-fold k-gather volume; otherwise gather once per k_blk outside (sy, sx).
+        per_k_gather = max(1, (nc_loc + nv_loc) * ns * n_mu_tot * elem_bytes)
+        k_blk = max(1, min(nk_loc, int((2 * _EXACT_DIAG_TILE_BYTES) // per_k_gather)))
+        n_kb = (nk_loc + k_blk - 1) // k_blk
+        v_extra_rect = (n_kb - 1) * v_ring_bytes
+        k_gather_rect = max(0, px * py - 1) * nk_loc * per_k_gather
+
+        if v_extra_rect <= k_gather_rect:
+            def _k_outer_rect(acc_k, kb_i):
+                k0 = jnp.minimum(kb_i * jnp.int32(k_blk), jnp.int32(nk_loc - k_blk))
+                keep_k = jnp.arange(k_blk, dtype=jnp.int32) >= (kb_i * jnp.int32(k_blk) - k0)
+                pc_sl = jax.lax.dynamic_slice_in_dim(pc_loc, k0, k_blk, axis=0)
+                pv_sl = jax.lax.dynamic_slice_in_dim(pv_loc, k0, k_blk, axis=0)
+                if py > 1:
+                    pc_t = jnp.transpose(pc_sl, (3, 0, 1, 2))
+                    pc_full = jnp.transpose(
+                        jax.lax.all_gather(pc_t, "y", axis=0, tiled=True), (1, 2, 3, 0),
+                    )
+                else:
+                    pc_full = pc_sl
+                if px > 1:
+                    pv_t = jnp.transpose(pv_sl, (3, 0, 1, 2))
+                    pv_full = jnp.transpose(
+                        jax.lax.all_gather(pv_t, "x", axis=0, tiled=True), (1, 2, 3, 0),
+                    )
+                else:
+                    pv_full = pv_sl
+
+                def _y_step_r(carry_y, sy):
+                    v_cur, acc_y = carry_y
+                    by = (ry - sy) % py
+                    by_m = by * jnp.int32(my)
+                    pc_by = jax.lax.dynamic_slice_in_dim(pc_full, by_m, my, axis=3)
+                    pv_by = jax.lax.dynamic_slice_in_dim(pv_full, by_m, my, axis=3)
+
+                    def _x_step_r(carry_x, sx):
+                        v_x, acc_x = carry_x
+                        bx = (rx - sx) % px
+                        bx_m = bx * jnp.int32(mx)
+                        pc_bx = jax.lax.dynamic_slice_in_dim(pc_full, bx_m, mx, axis=3)
+                        pv_bx = jax.lax.dynamic_slice_in_dim(pv_full, bx_m, mx, axis=3)
+                        acc_x = _accum_block_tiles(
+                            acc_x, v_x, pc_bx, pv_bx, pc_by, pv_by, k0, keep_k, k_blk)
+                        if px > 1:
+                            v_x = jax.lax.ppermute(v_x, "x", perm_x)
+                        return (v_x, acc_x), None
+
+                    (v_cur, acc_y), _ = jax.lax.scan(
+                        _x_step_r, (v_cur, acc_y), jnp.arange(px, dtype=jnp.int32), unroll=1)
+                    if py > 1:
+                        v_cur = jax.lax.ppermute(v_cur, "y", perm_y)
+                    return (v_cur, acc_y), None
+
+                (_, acc_k), _ = jax.lax.scan(
+                    _y_step_r, (V_loc, acc_k), jnp.arange(py, dtype=jnp.int32), unroll=1)
+                return acc_k, None
+
+            acc_final, _ = jax.lax.scan(
+                _k_outer_rect, acc0, jnp.arange(n_kb, dtype=jnp.int32), unroll=1)
+            return acc_final
+
+        def _y_step_rect(carry_y, sy):
+            v_cur, acc_y = carry_y
+            by = (ry - sy) % py
+            by_m = by * jnp.int32(my)
+
+            def _x_step_rect(carry_x, sx):
+                v_x, acc_x = carry_x
+                bx = (rx - sx) % px
+                bx_m = bx * jnp.int32(mx)
+
+                def _k_step_rect(acc_k, kb_i):
+                    k0 = jnp.minimum(kb_i * jnp.int32(k_blk), jnp.int32(nk_loc - k_blk))
+                    keep_k = jnp.arange(k_blk, dtype=jnp.int32) >= (kb_i * jnp.int32(k_blk) - k0)
+                    pc_sl = jax.lax.dynamic_slice_in_dim(pc_loc, k0, k_blk, axis=0)
+                    pv_sl = jax.lax.dynamic_slice_in_dim(pv_loc, k0, k_blk, axis=0)
+                    if py > 1:
+                        pc_t = jnp.transpose(pc_sl, (3, 0, 1, 2))
+                        pc_full = jnp.transpose(
+                            jax.lax.all_gather(pc_t, "y", axis=0, tiled=True), (1, 2, 3, 0),
+                        )
+                    else:
+                        pc_full = pc_sl
+                    if px > 1:
+                        pv_t = jnp.transpose(pv_sl, (3, 0, 1, 2))
+                        pv_full = jnp.transpose(
+                            jax.lax.all_gather(pv_t, "x", axis=0, tiled=True), (1, 2, 3, 0),
+                        )
+                    else:
+                        pv_full = pv_sl
+                    pc_bx = jax.lax.dynamic_slice_in_dim(pc_full, bx_m, mx, axis=3)
+                    pv_bx = jax.lax.dynamic_slice_in_dim(pv_full, bx_m, mx, axis=3)
+                    pc_by = jax.lax.dynamic_slice_in_dim(pc_full, by_m, my, axis=3)
+                    pv_by = jax.lax.dynamic_slice_in_dim(pv_full, by_m, my, axis=3)
+                    acc_k = _accum_block_tiles(
+                        acc_k, v_x, pc_bx, pv_bx, pc_by, pv_by, k0, keep_k, k_blk)
+                    return acc_k, None
+
+                acc_x, _ = jax.lax.scan(
+                    _k_step_rect, acc_x, jnp.arange(n_kb, dtype=jnp.int32), unroll=1)
+                if px > 1:
+                    v_x = jax.lax.ppermute(v_x, "x", perm_x)
+                return (v_x, acc_x), None
+
+            (v_cur, acc_y), _ = jax.lax.scan(
+                _x_step_rect, (v_cur, acc_y), jnp.arange(px, dtype=jnp.int32), unroll=1)
+            if py > 1:
+                v_cur = jax.lax.ppermute(v_cur, "y", perm_y)
+            return (v_cur, acc_y), None
+
+        (_, acc_final), _ = jax.lax.scan(
+            _y_step_rect, (V_loc, acc0), jnp.arange(py, dtype=jnp.int32), unroll=1)
         return acc_final
 
     return shard_map(

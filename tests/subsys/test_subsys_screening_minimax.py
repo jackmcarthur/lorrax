@@ -2866,10 +2866,12 @@ def test_zeta_mubatch_zero_compile_helpers_and_room_bucketing(mesh2x2, monkeypat
     assert np.all(np.asarray(v0) == 0.0) and np.all(np.asarray(s0) == 0.0)
     assert len(compiles) == 0
 
-    # 3) _face_room power-of-2 bucketing: 15.8 GiB and 14.5 GiB land in the exact same bucket
+    # 3) _face_room coarse quantization (>= 87.5% HBM retained): 15.8 GiB -> 15 GiB, 14.5 GiB -> 14 GiB,
+    #    and nearby rooms inside one 1 GiB quantum (15.8 GiB & 15.2 GiB) share the exact same bucket.
     r_pre = zm._face_room(int(15.8 * (1 << 30)))
+    r_same = zm._face_room(int(15.2 * (1 << 30)))
     r_live = zm._face_room(int(14.5 * (1 << 30)))
-    assert r_pre == r_live == (8 << 30) and r_pre <= int(14.5 * (1 << 30))
+    assert r_pre == r_same == (15 << 30) and r_live == (14 << 30) and r_live <= int(14.5 * (1 << 30))
 
     # 4) Identity basis _tail_program & _write_program with q_owned=False -> 0 compiles
     from common.centroid_basis import PackedCentroidBasis

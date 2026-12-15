@@ -139,14 +139,71 @@ def _post_cusolvermp_lu_chunk_room(
         raise
 
 
-@lru_cache(maxsize=16)
-def _sym_dyson_prep_1q_program(mesh_xy: Mesh, n_ext: int, donate_chi: bool = True):
-    """Build ``(I - X, X)`` with ``X = pref * (H @ chi @ H)`` at 1-q on ``P(None, 'x', 'y')``."""
+def staged_batch_q_width(
+    n_q: int,
+    n_ext: int,
+    ranks: int,
+    avail_room: float,
+    *,
+    matrices_per_q: float = 6.0,
+    max_mult: int = 16,
+    room_fraction: float = 0.25,
+) -> int:
+    """Choose room-sized ``B_q = k * P`` for ``ROUTE_BATCH_RESHARD`` staged sweeps.
+
+    Returns a power-of-two multiple ``B_q = k * ranks >= ranks`` whenever
+    ``n_q >= ranks`` (or ``n_q >= 2`` on single rank) and at least ``ranks``
+    matrices plus rank-local solver workspace fit inside
+    ``room_fraction * avail_room``; otherwise falls back to ``1`` (giant
+    supercells or short ``n_q < ranks`` spans).
+    """
+    n_q_i = max(1, int(n_q))
+    p = max(1, int(ranks))
+    min_b = p if p > 1 else 2
+    if n_q_i < min_b or float(avail_room) <= 0.0:
+        return 1
+    tile = 16.0 * float(n_ext) * float(n_ext) / float(p)
+    whole_ws = 2.0 * float(p) * tile
+    budget = float(room_fraction) * float(avail_room)
+    if float(matrices_per_q) * float(min_b) * tile + whole_ws > budget:
+        return 1
+    max_b = int((budget - whole_ws) // max(1.0, float(matrices_per_q) * tile))
+    if p == 1:
+        k = min(int(max_mult), max_b, n_q_i)
+        if k < 2:
+            return 1
+        return 1 << (k.bit_length() - 1)
+    k = min(int(max_mult), max_b // p, n_q_i // p)
+    if k < 1:
+        return 1
+    return (1 << (k.bit_length() - 1)) * p
+
+
+@lru_cache(maxsize=32)
+def _pad_zero_q_program(mesh_xy: Mesh, pad_rows: int):
+    """Cached zero-comm axis-0 zero padding on ``P(None, 'x', 'y')``."""
+    pad_i = int(pad_rows)
+    spec = P(None, "x", "y")
+
+    def _local(x):
+        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0)))
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh_xy, spec),
+    )
+
+
+@lru_cache(maxsize=32)
+def _sym_dyson_prep_1q_program(
+    mesh_xy: Mesh, n_ext: int, donate_chi: bool = True, batch_width: int = 1,
+):
+    """Build ``(I - X, X)`` with ``X = pref * (H @ chi @ H)`` on ``P(None, 'x', 'y')``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     @partial(jax.shard_map, mesh=mesh_xy, in_specs=P(None, "x", "y"),
@@ -173,14 +230,14 @@ def _sym_dyson_prep_1q_program(mesh_xy: Mesh, n_ext: int, donate_chi: bool = Tru
     return _prep
 
 
-@lru_cache(maxsize=16)
-def _sym_dyson_finish_wc_1q_program(mesh_xy: Mesh, n_ext: int):
-    """Compute ``W_c = H @ Y @ H`` at 1-q on ``P(None, 'x', 'y')``, donating ``Y``."""
+@lru_cache(maxsize=32)
+def _sym_dyson_finish_wc_1q_program(mesh_xy: Mesh, n_ext: int, batch_width: int = 1):
+    """Compute ``W_c = H @ Y @ H`` on ``P(None, 'x', 'y')``, donating ``Y``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     @cuda_lhs_jit(
@@ -195,14 +252,16 @@ def _sym_dyson_finish_wc_1q_program(mesh_xy: Mesh, n_ext: int):
     return _finish
 
 
-@lru_cache(maxsize=16)
-def _sym_dyson_add_hh_1q_program(mesh_xy: Mesh, n_ext: int, consume_h: bool = False):
-    """Compute ``W = W_c + H @ H`` at 1-q on ``P(None, 'x', 'y')``."""
+@lru_cache(maxsize=32)
+def _sym_dyson_add_hh_1q_program(
+    mesh_xy: Mesh, n_ext: int, consume_h: bool = False, batch_width: int = 1,
+):
+    """Compute ``W = W_c + H @ H`` on ``P(None, 'x', 'y')``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     @cuda_lhs_jit(
@@ -216,16 +275,17 @@ def _sym_dyson_add_hh_1q_program(mesh_xy: Mesh, n_ext: int, consume_h: bool = Fa
     return _add_hh
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _sym_dyson_slope_1q_program(
     mesh_xy: Mesh, n_ext: int, donate_w: bool = True, donate_dchi: bool = True,
+    batch_width: int = 1,
 ):
-    """Compute ``dW_c/ds = W @ (pref * dchi) @ W`` at 1-q on ``P(None, 'x', 'y')``."""
+    """Compute ``dW_c/ds = W @ (pref * dchi) @ W`` on ``P(None, 'x', 'y')``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
-    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
     nat = NamedSharding(mesh_xy, P(None, "x", "y"))
     donate = (0,) if donate_w else ((1,) if donate_dchi else ())
 
@@ -406,18 +466,26 @@ def dyson_sym_sweep_1q(
     vacate_threshold: float = 0.85,
     _force_vacate: bool | None = None,
 ):
-    """Run a 1-q donated symmetric Dyson sweep over ``q_indices`` with optional ``F``-vacation.
+    """Run a staged donated symmetric Dyson sweep over ``q_indices`` with optional ``F``-vacation.
 
-    Negotiates cuSOLVERMp LU chunk room ONCE for the entire sweep and vacates
-    idle ``psi`` faces via :func:`gw.screening.vacate_psi_faces_for_class2`
-    whenever ``F + 3M + lu_ws > 0.85 * budget``.  Returns stacked face arrays
-    ``(wc_all, dwc_all)`` (or ``wc_all`` if ``dchi_1q_fn is None``), or ``None``
-    when ``on_q_solved(pos, q, wc_1q, dwc_1q)`` consumes each 1-q slice directly.
+    Whenever a room-sized ``B_q = k * P >= P`` batch fits in device room,
+    executes parallel rank-local ``ROUTE_BATCH_RESHARD`` LU batches (zero
+    per-q cuSOLVERMp NCCL overhead); otherwise falls back cleanly to 1-q
+    ``dyson_sym_1q_donated`` with single-negotiation cuSOLVERMp chunk room.
+    Vacates idle ``psi`` faces via :func:`gw.screening.vacate_psi_faces_for_class2`
+    whenever estimated peak exceeds ``vacate_threshold * budget``.  Returns
+    stacked face arrays ``(wc_all, dwc_all)`` (or ``wc_all`` if
+    ``dchi_1q_fn is None``), or ``None`` when ``on_q_solved(pos, q, wc_1q, dwc_1q)``
+    consumes each 1-q slice directly.
     """
     from common import collectives
-    from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_bytes, mesh_platform, plan as linalg_plan
+    from common.gpu_utils import device_budget_bytes
+    from distrib_la import (
+        Plan as _DlaPlan, ROUTE_BATCH_RESHARD, lu_workspace_bytes, mesh_platform,
+        plan as linalg_plan,
+    )
     from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
-    from .v_source import VSource
+    from .v_source import VSource, _concat_q_program, _slice_q_span_program
 
     n_ext = int(n)
     q_list = [int(q) for q in q_indices]
@@ -433,14 +501,40 @@ def dyson_sym_sweep_1q(
         batched_route=eff_route, budget_bytes=room_key,
     )
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ranks = max(1, px * py)
     tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
     f_bytes = psi_face_bytes_per_rank(wfns, mesh_xy) if wfns is not None else 0.0
+    try:
+        avail_room = (
+            float(room) if room is not None
+            else max(0.0, float(device_budget_bytes()) - float(f_bytes))
+        )
+    except Exception:
+        avail_room = 0.0
+    n_q_list = len(q_list)
+    b_q = (
+        staged_batch_q_width(
+            n_q_list, n_ext, ranks, avail_room, matrices_per_q=6.0, max_mult=16,
+        )
+        if (
+            isinstance(p, _DlaPlan)
+            and eff_route != "distributed"
+            and (n_ext % px == 0)
+            and (n_ext % py == 0)
+        )
+        else 1
+    )
     lu_ws_est = (
         int(lu_workspace_bytes(mesh_xy, n_ext, np.complex128, p.budget_bytes))
-        if p.backend == "cusolvermp" else 0
+        if (b_q == 1 and p.backend == "cusolvermp") else 0
     )
     ctx_b = int(dyson_contexts(str(mesh_platform(mesh_xy))).fixed)
-    est_peak_with_f = float(f_bytes) + 3.0 * float(tile_bytes) + float(lu_ws_est) + float(ctx_b)
+    if b_q > 1:
+        est_peak_with_f = (
+            float(f_bytes) + float(6 * b_q + 2 * ranks) * float(tile_bytes) + float(ctx_b)
+        )
+    else:
+        est_peak_with_f = float(f_bytes) + 3.0 * float(tile_bytes) + float(lu_ws_est) + float(ctx_b)
 
     wc_parts: list = []
     dwc_parts: list = []
@@ -448,55 +542,226 @@ def dyson_sym_sweep_1q(
     with vacate_psi_faces_for_class2(
         wfns, mesh_xy,
         estimated_peak_with_f=est_peak_with_f,
-        stage_label="tangential 1-q symmetric Dyson",
+        stage_label=(
+            f"tangential {b_q}-q batched symmetric Dyson" if b_q > 1
+            else "tangential 1-q symmetric Dyson"
+        ),
         threshold=vacate_threshold,
         _force=_force_vacate,
     ):
-        posted = _post_cusolvermp_lu_chunk_room(
-            p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
+        posted = (
+            _post_cusolvermp_lu_chunk_room(
+                p, mesh_xy, n_ext, tile_bytes, eff_qc=1, keep_v=True, room_key=room_key,
+            )
+            if b_q == 1 else False
         )
-        n_q_list = len(q_list)
         try:
             with v_h.open_session(q_list):
-                for pos, q in enumerate(q_list):
-                    h_1q = v_h.read_1q(q, mesh_xy)
-                    owns_h = not v_h.is_resident
-                    chi_1q = None
-                    try:
-                        chi_1q = chi_1q_fn(pos, q)
-                        dchi_loader = (
-                            None if dchi_1q_fn is None
-                            else (lambda _p=pos, _q=q: dchi_1q_fn(_p, _q))
-                        )
-                        res = dyson_sym_1q_donated(
-                            h_1q, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
-                            dchi_1q_fn=dchi_loader, lu_plan=p,
-                            donate_chi=donate_chi, donate_dchi=donate_dchi,
-                            consume_h=owns_h, post_chunk_room=False,
-                        )
-                    except BaseException:
-                        if donate_chi and chi_1q is not None:
-                            collectives.release_host_spill(chi_1q)
-                        raise
-                    finally:
-                        if owns_h:
-                            collectives.release_host_spill(h_1q)
-                    last_out = res
-                    if on_q_solved is not None:
-                        if posted and pos == n_q_list - 1:
-                            for _leaf in jax.tree.leaves(res):
-                                if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
-                                    jax.block_until_ready(_leaf)
-                        if dchi_1q_fn is None:
-                            on_q_solved(pos, q, res, None)
+                if b_q > 1:
+                    rep0 = NamedSharding(mesh_xy, P())
+                    pref_d = device_put_process_local_cached(np.complex128(pref), rep0)
+                    zero_i32 = device_put_process_local_cached(np.int32(0), rep0)
+                    prep_fn = _sym_dyson_prep_1q_program(
+                        mesh_xy, n_ext, donate_chi=True, batch_width=b_q,
+                    )
+                    fin_fn = _sym_dyson_finish_wc_1q_program(mesh_xy, n_ext, batch_width=b_q)
+                    add_hh_own_fn = _sym_dyson_add_hh_1q_program(
+                        mesh_xy, n_ext, consume_h=True, batch_width=b_q,
+                    )
+                    add_hh_keep_fn = _sym_dyson_add_hh_1q_program(
+                        mesh_xy, n_ext, consume_h=False, batch_width=b_q,
+                    )
+                    slope_fn = _sym_dyson_slope_1q_program(
+                        mesh_xy, n_ext, donate_w=True, donate_dchi=True, batch_width=b_q,
+                    )
+
+                    def _concat_and_release(parts_list, release_parts: bool):
+                        if len(parts_list) == 1:
+                            arr = parts_list[0]
+                            return arr if release_parts else jnp.copy(arr)
+                        out = _concat_q_program(mesh_xy, len(parts_list))(*parts_list)
+                        if release_parts:
+                            for _el in parts_list:
+                                if _el is not out:
+                                    collectives.release_host_spill(_el)
+                        return out
+
+                    for start in range(0, n_q_list, b_q):
+                        stop = min(n_q_list, start + b_q)
+                        q_chunk = q_list[start:stop]
+                        chunk_len = len(q_chunk)
+                        pad_rows = b_q - chunk_len
+                        h_work = chi_work = A_b = B_b = Y_b = wc_b = w_b = dchi_work = dwc_b = None
+                        owns_h_work = False
+                        chi_list: list = []
+                        dchi_list: list = []
+                        try:
+                            is_contig = (
+                                chunk_len == 1
+                                or q_chunk == list(range(q_chunk[0], q_chunk[0] + chunk_len))
+                            )
+                            if is_contig:
+                                h_raw = v_h.read_q_span(q_chunk[0], q_chunk[-1] + 1, mesh_xy)
+                                owns_h_raw = (not v_h.is_resident) or (h_raw is not v_h.source)
+                            else:
+                                h_parts = [v_h.read_1q(q_i, mesh_xy) for q_i in q_chunk]
+                                h_raw = _concat_and_release(h_parts, release_parts=True)
+                                owns_h_raw = True
+                            if pad_rows > 0:
+                                h_work = _pad_zero_q_program(mesh_xy, pad_rows)(h_raw)
+                                if owns_h_raw and h_work is not h_raw:
+                                    collectives.release_host_spill(h_raw)
+                                owns_h_work = True
+                            else:
+                                h_work = h_raw
+                                owns_h_work = owns_h_raw
+                            h_raw = None
+
+                            for i_c, q_i in enumerate(q_chunk):
+                                chi_list.append(chi_1q_fn(start + i_c, q_i))
+                            chi_raw = _concat_and_release(chi_list, release_parts=bool(donate_chi))
+                            chi_list.clear()
+                            if pad_rows > 0:
+                                chi_work = _pad_zero_q_program(mesh_xy, pad_rows)(chi_raw)
+                                if chi_work is not chi_raw:
+                                    collectives.release_host_spill(chi_raw)
+                            else:
+                                chi_work = chi_raw
+                            chi_raw = None
+
+                            A_b, B_b = prep_fn(h_work, chi_work, pref_d)
+                            if A_b is not chi_work and B_b is not chi_work:
+                                collectives.release_host_spill(chi_work)
+                            chi_work = None
+
+                            Y_b = p.batched(A_b, B_b, _route=ROUTE_BATCH_RESHARD)
+                            if Y_b is not A_b:
+                                collectives.release_host_spill(A_b)
+                            if Y_b is not B_b:
+                                collectives.release_host_spill(B_b)
+                            A_b = B_b = None
+
+                            wc_b = fin_fn(h_work, Y_b)
+                            if wc_b is not Y_b:
+                                collectives.release_host_spill(Y_b)
+                            Y_b = None
+
+                            if dchi_1q_fn is not None:
+                                w_b = (add_hh_own_fn if owns_h_work else add_hh_keep_fn)(h_work, wc_b)
+                                if owns_h_work and w_b is not h_work:
+                                    collectives.release_host_spill(h_work)
+                                h_work = None
+                                owns_h_work = False
+
+                                for i_c, q_i in enumerate(q_chunk):
+                                    dchi_list.append(dchi_1q_fn(start + i_c, q_i))
+                                dchi_raw = _concat_and_release(
+                                    dchi_list, release_parts=bool(donate_dchi),
+                                )
+                                dchi_list.clear()
+                                if pad_rows > 0:
+                                    dchi_work = _pad_zero_q_program(mesh_xy, pad_rows)(dchi_raw)
+                                    if dchi_work is not dchi_raw:
+                                        collectives.release_host_spill(dchi_raw)
+                                else:
+                                    dchi_work = dchi_raw
+                                dchi_raw = None
+
+                                dwc_b = slope_fn(w_b, dchi_work, pref_d)
+                                if dwc_b is not w_b:
+                                    collectives.release_host_spill(w_b)
+                                w_b = None
+                                if dwc_b is not dchi_work:
+                                    collectives.release_host_spill(dchi_work)
+                                dchi_work = None
+                            else:
+                                if owns_h_work and h_work is not None:
+                                    collectives.release_host_spill(h_work)
+                                h_work = None
+                                owns_h_work = False
+
+                            if on_q_solved is not None:
+                                sl1 = _slice_q_span_program(mesh_xy, 1)
+                                for i_c, q_i in enumerate(q_chunk):
+                                    qi_dev = device_put_process_local_cached(np.int32(i_c), rep0)
+                                    wc_i = sl1(wc_b, qi_dev)
+                                    dwc_i = None if dwc_b is None else sl1(dwc_b, qi_dev)
+                                    on_q_solved(start + i_c, q_i, wc_i, dwc_i)
+                                collectives.release_host_spill(wc_b)
+                                if dwc_b is not None:
+                                    collectives.release_host_spill(dwc_b)
+                                wc_b = dwc_b = None
+                            else:
+                                if pad_rows > 0:
+                                    sl_real = _slice_q_span_program(mesh_xy, chunk_len)
+                                    wc_real = sl_real(wc_b, zero_i32)
+                                    collectives.release_host_spill(wc_b)
+                                    wc_b = None
+                                    wc_parts.append(wc_real)
+                                    if dwc_b is not None:
+                                        dwc_real = sl_real(dwc_b, zero_i32)
+                                        collectives.release_host_spill(dwc_b)
+                                        dwc_b = None
+                                        dwc_parts.append(dwc_real)
+                                else:
+                                    wc_parts.append(wc_b)
+                                    wc_b = None
+                                    if dwc_b is not None:
+                                        dwc_parts.append(dwc_b)
+                                        dwc_b = None
+                        except BaseException:
+                            for _el in chi_list:
+                                if donate_chi:
+                                    collectives.release_host_spill(_el)
+                            for _el in dchi_list:
+                                if donate_dchi:
+                                    collectives.release_host_spill(_el)
+                            if owns_h_work and h_work is not None:
+                                collectives.release_host_spill(h_work)
+                            for _buf in (chi_work, A_b, B_b, Y_b, wc_b, w_b, dchi_work, dwc_b):
+                                if _buf is not None:
+                                    collectives.release_host_spill(_buf)
+                            raise
+                else:
+                    for pos, q in enumerate(q_list):
+                        h_1q = v_h.read_1q(q, mesh_xy)
+                        owns_h = not v_h.is_resident
+                        chi_1q = None
+                        try:
+                            chi_1q = chi_1q_fn(pos, q)
+                            dchi_loader = (
+                                None if dchi_1q_fn is None
+                                else (lambda _p=pos, _q=q: dchi_1q_fn(_p, _q))
+                            )
+                            res = dyson_sym_1q_donated(
+                                h_1q, chi_1q, n=n_ext, pref=pref, mesh_xy=mesh_xy,
+                                dchi_1q_fn=dchi_loader, lu_plan=p,
+                                donate_chi=donate_chi, donate_dchi=donate_dchi,
+                                consume_h=owns_h, post_chunk_room=False,
+                            )
+                        except BaseException:
+                            if donate_chi and chi_1q is not None:
+                                collectives.release_host_spill(chi_1q)
+                            raise
+                        finally:
+                            if owns_h:
+                                collectives.release_host_spill(h_1q)
+                        last_out = res
+                        if on_q_solved is not None:
+                            if posted and pos == n_q_list - 1:
+                                for _leaf in jax.tree.leaves(res):
+                                    if isinstance(_leaf, jax.Array) and not _leaf.is_deleted():
+                                        jax.block_until_ready(_leaf)
+                            if dchi_1q_fn is None:
+                                on_q_solved(pos, q, res, None)
+                            else:
+                                on_q_solved(pos, q, res[0], res[1])
                         else:
-                            on_q_solved(pos, q, res[0], res[1])
-                    else:
-                        if dchi_1q_fn is None:
-                            wc_parts.append(res)
-                        else:
-                            wc_parts.append(res[0])
-                            dwc_parts.append(res[1])
+                            if dchi_1q_fn is None:
+                                wc_parts.append(res)
+                            else:
+                                wc_parts.append(res[0])
+                                dwc_parts.append(res[1])
         except BaseException:
             for _buf in wc_parts:
                 collectives.release_host_spill(_buf)
@@ -540,35 +805,68 @@ def dyson_sym_sweep_1q(
     return wc_all, dwc_all
 
 
+def dyson_a_build_q_block(
+    qc: int,
+    tile_bytes: float,
+    room_bytes: float | None = None,
+) -> int:
+    """Room-aware Dyson A-build q-block width ``qb`` in ``[1, qc]``.
+
+    Scales the q-block cap with available device room
+    (``max(128 MiB, 0.15 * room)``) so multi-GB GPU pools batch multiple ``q``
+    parents per ``panel_matmul`` instead of collapsing to ``qb = 1`` at
+    ``M > 128 MiB``.
+    """
+    cap = float(128 << 20)
+    if room_bytes is not None and float(room_bytes) > 0.0:
+        cap = max(cap, 0.15 * float(room_bytes))
+    return max(1, min(int(qc), int(cap // max(1.0, float(tile_bytes)))))
+
+
+def dyson_panel_cap_bytes(
+    tile_bytes: float,
+    room_bytes: float | None = None,
+    *,
+    width: int = 1,
+) -> int:
+    """Room-aware ``panel_matmul`` cap for Dyson A-build: ``min(2 * w * M, max(256 MiB, 0.10 * room))``."""
+    w = max(1, int(width))
+    cap = float(256 << 20)
+    if room_bytes is not None and float(room_bytes) > 0.0:
+        cap = max(cap, 0.10 * float(room_bytes))
+    return max(1, int(min(2.0 * float(w) * float(tile_bytes), cap)))
+
+
 def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
-                  *, contexts: float = 0.0, allocator_room: float | None = None) -> int:
+                  *, contexts: float = 0.0, allocator_room: float | None = None,
+                  donate_lu: bool = False) -> int:
     """Automatic q-chunk width ``c`` in ``[1, stack]`` for distributed-face Dyson.
 
     Row-major C++ ``lorrax_cusolvermp_batched_solve_lu_rm`` allocates only one
-    1-q transpose scratch pair (``2 * M``) serially across ``q``, so chunk width
-    ``c`` adds ``(2 * c + 2) * M`` working tiles (``A_c, B_c`` plus ``d_A_col,
-    d_B_col``) beside resident ``V + W_acc`` (``2 * stack * M``), for a total of
-    ``(2 * stack + 2 * c + 2) * M`` face bytes (``(4 * stack + 2) * M`` when
-    unchunked).  Whenever full-stack working tiles fit within 40% of available
-    room, run the full stack in one pass (``c == stack``).  Otherwise shrink
-    ``c`` (down to ``1``) so ``(2 * stack + 2 * c + 2) * M`` stays within 40% of
-    pool budget and ``(2 * c + 2) * M`` stays within 40% of ``allocator_room``
-    when given.
+    1-q transpose scratch pair (``2 * M``) serially across ``q`` (or ``0 * M``
+    when in-place donated LU is active via ``donate_lu=True``), so chunk width
+    ``c`` adds ``(2 * c + rm_tiles) * M`` working tiles beside resident
+    ``V + W_acc`` (``2 * stack * M``).  Whenever full-stack working tiles fit
+    within the comfort headroom (``0.40`` standard, ``0.55`` with donated LU),
+    run the full stack in one pass (``c == stack``).  Otherwise shrink ``c``
+    (down to ``1``) within budget and ``allocator_room``.
     """
     stack = max(1, int(stack))
     if stack == 1 or (budget is None and allocator_room is None):
         return stack
     tile = 16.0 * int(n) * int(n) / max(1, int(ranks))
+    rm_tiles = 0.0 if bool(donate_lu) else 2.0
+    comfort_frac = 0.55 if bool(donate_lu) else 0.40
     c = stack
     if budget is not None:
-        comfort = 0.40 * max(0.0, float(budget) - float(contexts))
-        if (4.0 * stack + 2.0) * tile > comfort:
-            extra = max(0.0, comfort - (2.0 * stack + 2.0) * tile)
+        comfort = comfort_frac * max(0.0, float(budget) - float(contexts))
+        if (4.0 * stack + rm_tiles) * tile > comfort:
+            extra = max(0.0, comfort - (2.0 * stack + rm_tiles) * tile)
             c = min(c, max(1, int(extra // max(1.0, 2.0 * tile))))
     if allocator_room is not None:
-        comfort_alloc = 0.40 * max(0.0, float(allocator_room))
-        if (2.0 * stack + 2.0) * tile > comfort_alloc:
-            extra_alloc = max(0.0, comfort_alloc - 2.0 * tile)
+        comfort_alloc = comfort_frac * max(0.0, float(allocator_room))
+        if (2.0 * stack + rm_tiles) * tile > comfort_alloc:
+            extra_alloc = max(0.0, comfort_alloc - rm_tiles * tile)
             c = min(c, max(1, int(extra_alloc // max(1.0, 2.0 * tile))))
     return max(1, min(stack, int(c)))
 
@@ -880,7 +1178,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     def _ab_from_slices(V_c, chi_c, pref, width):
         V_m = _mask_face(V_c)
         chi_m = _mask_face(pref * chi_c)
-        panel_cap = max(1, min(int(width) * int(tile_bytes), 256 << 20))
+        panel_cap = dyson_panel_cap_bytes(tile_bytes, room_key, width=width)
         prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
         # Fresh RHS buffer (never alias caller's V_flat — p.batched donates A & B).
         B = jnp.copy(V_m) if n_log == n_ext else V_m
@@ -909,7 +1207,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     def _ab_1q_donate(V_c, chi_c, pref):
         V_m = _mask_face(V_c)
         chi_m = _mask_face(pref * chi_c)
-        panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+        panel_cap = dyson_panel_cap_bytes(tile_bytes, room_key, width=1)
         prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
         return _identity_minus(prod), V_m
 
@@ -946,7 +1244,10 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         elif qc_key is not None:
             eff_qc = min(nb, qc_key)
         elif room_key is not None:
-            eff_qc = dyson_q_chunk(n_ext, nb, px * py, allocator_room=room_key)
+            donate_active = bool(isinstance(p, _DlaPlan) and p.backend in ("cusolvermp", "scalapack"))
+            eff_qc = dyson_q_chunk(
+                n_ext, nb, px * py, allocator_room=room_key, donate_lu=donate_active,
+            )
         else:
             eff_qc = nb
         posted = _post_dyson_chunk_room(eff_qc, keep_v=bool(pass_v_to_callback and chi_spilled))
@@ -1140,7 +1441,8 @@ def _w_solve_pref_scalar(meta) -> float:
 def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
                        q_chunk=None, host_staged_tier: int = 0,
                        keep_v_live: bool = False,
-                       donate_cuda: bool = False):
+                       donate_cuda: bool = False,
+                       room_bytes: float | None = None):
     """``(local, distributed)`` :class:`lxkit.memory.Price` of the W Dyson solve of
     ``stack`` q parents at side ``n`` on ``ranks`` devices (:func:`_dyson_route`'s
     admission, and ``gw.stage_inventory``'s).  ``contexts``: the providers'
@@ -1151,15 +1453,17 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
     ``host_staged_tier``: ``0`` resident (both V and chi0 on GPU), or ``2``
     (any ``> 0``) host-staged 1-q (both V and chi0 on ``QHostSpill``);
     ``keep_v_live``: for ``tier > 0``, ``True`` when 1-q ``V_c`` stays live
-    across the LU solve for probe/callback (``5·M + lu_ws`` vs static ``4·M``).
+    across the LU solve for probe/callback (``5·M + lu_ws`` vs static ``4·M``);
+    ``room_bytes``: optional available device room for room-aware ``qb`` and
+    ``panel_cap`` scaling.
 
     Local stages in rounds of at most ``P`` parents (1 whole matrix/rank/round =
     ``5·16·n²`` beside the face stacks).  Distributed peaks at the larger of its
     two phases: resident faces (``2·stack`` for tier 0, ``0`` for tier 2) plus
     ``A, B`` for ``q_chunk`` parents and one 1-q transpose scratch pair
     ``d_A_col, d_B_col`` (``2·q_chunk + 2`` tiles, plus ``+1`` when ``keep_v_live``)
-    beside the vendor workspace, or the A-build phase (capped at ``256 MiB``
-    panel scratch in Tier 2)."""
+    beside the vendor workspace, or the A-build phase (room-aware panel cap in
+    Tier 2)."""
     from lxkit import memory
     n2 = 16.0 * n * n
     stack = int(stack)
@@ -1171,24 +1475,21 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
         source="V, chi, W faces + 1-round whole parent (3) + one LU pair (2)"), ranks=ranks)
     tile = n2 / int(ranks)
     qc = (1 if tier > 0 else (stack if q_chunk is None else max(1, min(stack, int(q_chunk)))))
-    qb = max(1, min(qc, (128 << 20) // max(1, int(tile))))
+    qb = dyson_a_build_q_block(qc, tile, room_bytes)
     ws = lu_workspace or memory.Term()
     extra_v_tile = 1 if (tier > 0 and keep_v_live) else 0
-    rm_tiles = 0 if (tier > 0 and donate_cuda) else 2
+    rm_tiles = 0 if donate_cuda else 2
     lu_tiles = live_stack + 2 * qc + rm_tiles + extra_v_tile
     if tier > 0:
-        # Tier 2 1-q Dyson: _ab_1q_donate caps panel_matmul scratch at 256 MiB
-        # (<= 2*M) while donating V_c -> B.  With CUDA donated solve_lu (rm_tiles=0),
-        # Phase 1 peaks at 3*M + min(2*M, 256 MiB) and Phase 2 (LU) peaks at
-        # 2*M + lu_ws (static) or 3*M + lu_ws (keep_v_live); off CUDA donation,
-        # Phase 1 peaks at 4*M + min(2*M, 256 MiB) and Phase 2 at 4*M / 5*M + lu_ws.
-        panel_cap = min(2.0 * tile, float(256 << 20))
+        # Tier 2 1-q Dyson: _ab_1q_donate caps panel_matmul scratch at
+        # min(2*M, max(256 MiB, 0.10*room)) while donating V_c -> B.
+        panel_cap = float(dyson_panel_cap_bytes(tile, room_bytes, width=1))
         build_base = 3.0 if donate_cuda else 4.0
         build_over = max(
             0.0,
             (build_base * tile + panel_cap) - lu_tiles * tile - ws.at(int(ranks)),
         )
-        build_src = "Tier 2 1-q A-build panel cap (<= 256 MiB) beyond the LU"
+        build_src = "Tier 2 1-q A-build panel cap beyond the LU"
     else:
         build_over = max(0.0, (live_stack + qc + 6 * qb) * tile - lu_tiles * tile - ws.at(int(ranks)))
         build_src = f"A-build q block ({qb} q, 6 tiles a q) beyond the LU"
@@ -1239,7 +1540,7 @@ def dyson_contexts(platform="CUDA"):
 
 
 def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
-               q_chunk=None, host_staged_tier: int = 0):
+               q_chunk=None, host_staged_tier: int = 0, donate_lu: bool = False):
     """The distributed W Dyson plan's room per rank beside what its solve holds and its provider
     contexts (``contexts`` bytes), capped by the allocator's current room: what its solve plan
     gets as ``budget_bytes`` (the size route's cap, and the room cuSOLVERMp's one tile per rank
@@ -1250,7 +1551,8 @@ def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
     ``live_stack + 2·q_chunk`` faces."""
     tier = 2 if int(host_staged_tier) > 0 else 0
     qc = (1 if tier > 0 else
-          (dyson_q_chunk(n, stack, ranks, budget, contexts=contexts, allocator_room=allocator_room)
+          (dyson_q_chunk(n, stack, ranks, budget, contexts=contexts, allocator_room=allocator_room,
+                         donate_lu=bool(donate_lu))
            if q_chunk is None else max(1, min(int(stack), int(q_chunk)))))
     live_stack = 2 * int(stack) if tier == 0 else 0
     faces = 16.0 * n * n * (live_stack + 2 * qc) / int(ranks)
@@ -1285,11 +1587,12 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         platform == "CUDA" and contexts.fixed == 0.0) else 0.0
     dyson_budget = max(0.0, budget - sec_ctx)
     alloc_room = memory.room()
+    donate_cuda = platform == "CUDA"
     qc = (1 if tier > 0 else
           dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed,
-                        allocator_room=alloc_room))
+                        allocator_room=alloc_room, donate_lu=donate_cuda))
     room = dyson_room(n, stack, ranks, dyson_budget, contexts.fixed, alloc_room,
-                      q_chunk=qc, host_staged_tier=tier)
+                      q_chunk=qc, host_staged_tier=tier, donate_lu=donate_cuda)
     try:
         lu_ws, refused = dyson_lu_workspace(n, mesh_xy.shape['x'], mesh_xy.shape['y'],
                                             platform, room), None
@@ -1301,7 +1604,8 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
         return "distributed", room, qc
     local_price, mesh_price = dyson_route_prices(
         n, stack, ranks, contexts, lu_ws, q_chunk=qc, host_staged_tier=tier,
-        keep_v_live=bool(keep_v_live), donate_cuda=(platform == "CUDA"))
+        keep_v_live=bool(keep_v_live), donate_cuda=donate_cuda,
+        room_bytes=room)
 
     def probe():
         from ffi import _services

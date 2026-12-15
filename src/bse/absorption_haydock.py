@@ -93,9 +93,20 @@ def _sharded_inner_real_fn(mesh_xy):
     )
 
 
-@jax.jit(static_argnames=("matvec_block", "n_iter", "constrain", "inner_real"))
+def _haydock_progress_cb(step, total, max_beta) -> None:
+    """Rank-0 throttled progress callback emitted from inside ``haydock_recursion_block``."""
+    if int(jax.process_index()) != 0:
+        return
+    import logging
+    logging.getLogger("lorrax.bse.haydock").info(
+        "  [haydock] iter %d/%d (max|beta| = %.3e Ry)",
+        int(step), int(total), float(max_beta),
+    )
+
+
+@jax.jit(static_argnames=("matvec_block", "n_iter", "constrain", "inner_real", "progress_stride"))
 def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity,
-                            inner_real=_default_inner_real):
+                            inner_real=_default_inner_real, progress_stride=None):
     """Run a block Haydock recurrence (no reorthogonalisation).
 
     Parameters
@@ -112,6 +123,9 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity,
         a gather of every vector per step.
     inner_real : callable ``(u, v) -> (block,)`` real inner product (uses
         ``ordered_psum`` when called from :func:`haydock_program`).
+    progress_stride : optional int
+        Emit throttled rank-0 progress callback every ``progress_stride`` steps
+        (default ``max(1, n_iter // 20)``; pass ``0`` to silence).
 
     Returns
     -------
@@ -119,6 +133,8 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity,
     betas  : (block, n_iter) float — β_n = ‖r_n‖ for r_n = (H−α_n)s_n − β_{n−1} s_{n−1}.
     norms  : (block,) float        — ‖d^α‖.
     """
+    n_iter_i = int(n_iter)
+    stride = max(1, n_iter_i // 20) if progress_stride is None else int(progress_stride)
     norm2 = jnp.maximum(inner_real(d_block, d_block), 0.0)                   # (block,)
     norms = jnp.sqrt(norm2)
     alive0 = norms > 0.0
@@ -128,7 +144,7 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity,
         alive0.reshape(bcast), d_block / safe_norms.reshape(bcast), 0.0))
     s_prev = constrain(jnp.zeros_like(s_curr))
 
-    def body(carry, _):
+    def body(carry, step_idx):
         s_curr, s_prev, b_curr, alive = carry
         Hs = constrain(matvec_block(s_curr))
         a = jnp.where(alive, inner_real(s_curr, Hs), 0.0)                    # (block,)
@@ -145,11 +161,21 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity,
         s_next = constrain(jnp.where(
             still_alive.reshape(bcast), r / safe_b.reshape(bcast), 0.0))
         s_prev_next = constrain(jnp.where(still_alive.reshape(bcast), s_curr, 0.0))
+        if stride > 0:
+            step1 = step_idx + jnp.int32(1)
+            should_log = ((step1 % jnp.int32(stride)) == 0) | (step1 == jnp.int32(n_iter_i))
+
+            def _emit(args):
+                s_v, b_v = args
+                jax.debug.callback(_haydock_progress_cb, s_v, n_iter_i, b_v, ordered=False)
+                return ()
+
+            lax.cond(should_log, _emit, lambda _: (), (step1, jnp.max(b_next)))
         return (s_next, s_prev_next, b_next, still_alive), (a, b_next)
 
     init_b = jnp.zeros(d_block.shape[0], dtype=jnp.float64)
     (_, _, _, _), (alphas_T, betas_T) = lax.scan(
-        body, (s_curr, s_prev, init_b, alive0), None, length=n_iter)
+        body, (s_curr, s_prev, init_b, alive0), jnp.arange(n_iter_i, dtype=jnp.int32))
     # scan stacks along axis 0 → transpose to (block, n_iter)
     return alphas_T.T, betas_T.T, norms
 
@@ -217,17 +243,20 @@ def haydock_coefficients(data, mesh_xy, d_block_np, n_iter):
     sh = make_bse_shardings(mesh_xy)
     kgrid = (int(data["nkx"]), int(data["nky"]), int(data["nkz"]))
     W_R = payload_w_r(data, mesh_xy, sh)
+    from common import timing
     from common.collectives import device_put_process_local
     d_seed = device_put_process_local(d_block_np, sh.X)
     factorized_v = data.get("M") is None
     m_operand = (data["psi_c_Y_cX"], data["psi_v_X_vY"]) if factorized_v else data["M"]
-    alphas, betas, norms = haydock_program(
-        mesh_xy, kgrid, int(n_iter), data.get("exchange_channel", "singlet"),
-        factorized_v=factorized_v)(
-        d_seed, data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
-        head_shifted_eps_c(data["eps_c"], data), data["eps_v"], W_R,
-        data["V_q0"], m_operand)
-    return np.asarray(alphas), np.asarray(betas), np.asarray(norms)
+    with timing.section("bse.haydock.iterate", announce=True, label=f"Haydock recursion ({int(n_iter)} steps)"):
+        alphas, betas, norms = haydock_program(
+            mesh_xy, kgrid, int(n_iter), data.get("exchange_channel", "singlet"),
+            factorized_v=factorized_v)(
+            d_seed, data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
+            head_shifted_eps_c(data["eps_c"], data), data["eps_v"], W_R,
+            data["V_q0"], m_operand)
+        alphas_np, betas_np, norms_np = np.asarray(alphas), np.asarray(betas), np.asarray(norms)
+    return alphas_np, betas_np, norms_np
 
 
 #: Header of column 4 of ``absorption_haydock*_eh.dat``: the transition sum at

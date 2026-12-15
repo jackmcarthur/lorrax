@@ -147,7 +147,7 @@ _ROUTES: dict = {}       # (site, route, reason) -> row
 _DOOMED: dict = {}       # stage -> its over-the-limit banner, repeated when it opens
 _WARNED: dict = {}       # stage kind -> the largest need warned
 _FINDINGS: list = []
-_HOOK: dict = {"sink": None, "agree": None, "available": None}
+_HOOK: dict = {"sink": None, "agree": None, "available": None, "outside": None}
 _I = dict(source=None, lib=None, handle=None, device=None, mark=-1, poll=-1, live=-1, reads=0, s=0.0)
 _T: dict = {"on": False, "wrote": False, "exe": {}, "last": None, "born": {}}
 _LOCK = threading.Lock()
@@ -640,18 +640,59 @@ def unpriced(what: str, then: str = "priced 0") -> None:
 
 
 # --- limit, budget, room ---------------------------------------------------------------------------
-def _outside(leg, linalg: str = "local") -> float:
-    """Bytes outside the allocator: the leg's row, plus its providers' contexts if distributed.
+_DEFAULT_XLA_PEER_BYTES = float(3 << 20)
+_DEFAULT_PROVIDER_PEER_BYTES = float(5 << 20)
+
+
+def _detect_process_count(environ=None) -> int:
+    """Best-effort rank count without triggering premature JAX backend initialization."""
+    if _backend_up():
+        try:
+            import jax
+            return max(1, int(jax.process_count()))
+        except (ImportError, RuntimeError, AttributeError, ValueError, TypeError) as exc:
+            _LOG.debug("memory._detect_process_count fallback to env: %s", exc)
+    env = os.environ if environ is None else environ
+    for var in ("SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "WORLD_SIZE"):
+        raw = (env.get(var) or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    return 1
+
+
+def _peer_outside_bytes(leg, linalg: str = "local", *, ranks: Optional[int] = None) -> float:
+    """Incremental peer communicator bytes outside the allocator above the P=4 baseline.
+
+    For P <= 4 the leg's measured ``outside_allowance`` and ``distributed_context`` already
+    cover intra-node communicators. For larger meshes (P = 16..576) XLA collectives and
+    distributed LA providers hold per-peer ring/sub-clique buffers across ``P + 2*sqrt(P)``
+    peers (~3 MiB/peer XLA + ~5 MiB/peer provider).
+    """
+    if not getattr(leg, "accelerator", False):
+        return 0.0
+    p_eff = _detect_process_count() if ranks is None else max(1, int(ranks))
+    if p_eff <= 4:
+        return 0.0
+    extra_peers = max(0.0, (float(p_eff) + 2.0 * math.sqrt(float(p_eff))) - 8.0)
+    xla_per_peer = float(getattr(leg, "xla_peer_bytes", _DEFAULT_XLA_PEER_BYTES))
+    prov_per_peer = float(getattr(leg, "provider_peer_bytes", _DEFAULT_PROVIDER_PEER_BYTES))
+    return extra_peers * (xla_per_peer + (prov_per_peer if linalg == "distributed" else 0.0))
+
+
+def _outside(leg, linalg: str = "local", *, ranks: Optional[int] = None) -> float:
+    """Bytes outside the allocator: the leg's row, plus its providers' contexts if distributed,
+    plus peer-scaling communicator overhead above P=4.
 
     Under ``linalg = auto`` no distributed vendor context is withheld upfront; stages
     only reserve one (:func:`contexts`) when ``decide_route`` selects distributed LA.
     """
-    return float(leg.outside_allowance) + (float(leg.distributed_context[0]) if linalg == "distributed" else 0.0)
+    base = float(leg.outside_allowance) + (float(leg.distributed_context[0]) if linalg == "distributed" else 0.0)
+    return base + _peer_outside_bytes(leg, linalg, ranks=ranks)
 
 
-def pool_reservation(total: float, leg) -> float:
+def pool_reservation(total: float, leg, *, ranks: Optional[int] = None) -> float:
     """The pool reserved before the deck: the card less the distributed allowance, >= half."""
-    return max(float(total) - _outside(leg, "distributed"), 0.5 * float(total))
+    return max(float(total) - _outside(leg, "distributed", ranks=ranks), 0.5 * float(total))
 
 
 def contexts(layouts: int = 1) -> Term:
@@ -662,9 +703,13 @@ def contexts(layouts: int = 1) -> Term:
     leg = _leg()
     size, src = getattr(leg, "distributed_context", (0.0, "")) if leg.accelerator else (0.0, "")
     more, more_src = getattr(leg, "second_context", (0.0, "")) if leg.accelerator else (0.0, "")
+    peer_prov = (
+        _peer_outside_bytes(leg, "distributed") - _peer_outside_bytes(leg, "local")
+        if leg is not None and leg.accelerator else 0.0
+    )
     first = (
         0.0 if _RUN.get("first_withheld", False)
-        else (size if _RUN.get("linalg", "local") in ("local", "auto") else 0.0)
+        else ((size + peer_prov) if _RUN.get("linalg", "local") in ("local", "auto") else 0.0)
     )
     already_withheld = float(_RUN.get("second_context", 0.0)) > 0.0
     extra = 0.0 if already_withheld else max(0, int(layouts) - 1) * float(more)
@@ -688,9 +733,18 @@ def enforced(stats) -> bool:
     return allocator in ("default", "bfc") and bool((stats or {}).get("bytes_limit"))
 
 
+def set_outside_reader(reader: Optional[Callable[[], Optional[float]]] = None,
+                       *, baseline: Optional[float] = None) -> None:
+    """Register a live outside-the-pool byte reader consulted by :func:`room`."""
+    _HOOK["outside"] = reader
+    if baseline is not None:
+        _RUN["initial_outside"] = max(0.0, float(baseline))
+
+
 def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[float] = None,
             outside: Optional[float] = None, agree: Optional[Callable] = None,
-            available: Optional[Callable[[], float]] = None) -> float:
+            available: Optional[Callable[[], float]] = None,
+            outside_reader: Optional[Callable[[], Optional[float]]] = None) -> float:
     """THE run budget per device (every process enters): limit = an enforced ``bytes_limit``,
     else ``total`` less what is ``outside`` (>= the leg's allowance), CPU the host share; budget
     = (limit - pending contexts) x (1 - reserve) - T_ord, the minimum over processes (``agree``),
@@ -702,13 +756,19 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
     leg, device = _leg(), jax.local_devices()[0]
     stats = device.memory_stats() or {}
     is_enforced_bfc = False
+    initial_outside = 0.0
     if leg is None or not leg.accelerator:
         lim, pending = float(total or 0.0) / max(1, jax.local_device_count()), 0.0
     elif enforced(stats) or not total:
         lim, pending = float(stats.get("bytes_limit", 0)), 0.0
         is_enforced_bfc = bool(enforced(stats))
+        if total and float(total) > lim > 0.0:
+            initial_outside = max(float(outside or 0.0), float(total) - lim)
+        else:
+            initial_outside = max(float(outside or 0.0), _outside(leg, linalg))
     else:
-        lim = float(total) - max(float(outside or 0.0), _outside(leg))
+        initial_outside = max(float(outside or 0.0), _outside(leg))
+        lim = float(total) - initial_outside
         pending = _outside(leg, linalg) - _outside(leg)
     rule = (lim - pending) * (1.0 - float(getattr(leg, "memory_reserve", 0.0)))
     lim, rule, deck = _agree(lim), _agree(max(0.0, rule - float(ordered_transient_bytes()))), float(deck_bytes or 0)
@@ -725,38 +785,55 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
     reset()
     set_budget(min(deck, rule) if deck > 0 else rule, limit_bytes=lim, linalg=linalg,
                per_node=per_node, platform=str(getattr(device, "device_kind", "") or "cpu"),
-               second_context=second_ctx, first_withheld=is_enforced_bfc)
+               second_context=second_ctx, first_withheld=is_enforced_bfc,
+               initial_outside=initial_outside)
     # A smaller user deck limits JAX allocations, not physical host capacity.
     # Withhold only the platform reserve from the live host reader.
     host_reserve = max(0.0, lim - rule)
     _HOOK["available"] = ((lambda: float(available()) - host_reserve)
                           if available is not None and (leg is None or not leg.accelerator) else None)
+    _HOOK["outside"] = outside_reader if (outside_reader is not None and leg is not None and leg.accelerator) else None
     return float(_RUN["budget"])
 
 
 def set_budget(budget: float, *, limit_bytes: Optional[float] = None, per_node: int = 1,
                platform: str = "test", linalg: str = "local",
-               second_context: float = 0.0, first_withheld: bool = False) -> None:
+               second_context: float = 0.0, first_withheld: bool = False,
+               initial_outside: float = 0.0) -> None:
     """Record the run's figures (:func:`resolve`, or a replay that fakes the card)."""
     lim = float(budget if limit_bytes is None else limit_bytes)
     _RUN.clear()
     _RUN.update(limit=lim, budget=float(budget), reserve=max(0.0, lim - float(budget)),
                 linalg=str(linalg), per_node=int(per_node), platform=str(platform),
                 second_context=max(0.0, float(second_context)),
-                first_withheld=bool(first_withheld))
+                first_withheld=bool(first_withheld),
+                initial_outside=max(0.0, float(initial_outside)))
     _HOOK["available"] = None
+    _HOOK["outside"] = None
 
 
 def run() -> dict:
     """The run's figures (empty before :func:`resolve`): limit, budget (the planning budget per
-    device), reserve, linalg, per_node, platform, nmu, second_context, first_withheld."""
+    device), reserve, linalg, per_node, platform, nmu, second_context, first_withheld, initial_outside."""
     return dict(_RUN)
 
 
 def room(*, bucketed: bool = True) -> int:
-    """limit - reserve - second_context - bytes in use, capped by BFC contiguous free space
-    (and host availability on CPU), the minimum over processes (all enter), :func:`bucket`-ed."""
+    """limit - reserve - second_context - bytes in use - extra live outside-pool growth,
+    capped by BFC contiguous free space (and host availability on CPU), the minimum over
+    processes (all enter), :func:`bucket`-ed."""
     left = float(_RUN["budget"]) - float(_RUN.get("second_context", 0.0)) - _in_use()
+    outside_fn = _HOOK.get("outside")
+    if outside_fn is not None:
+        try:
+            live_outside = outside_fn()
+        except (RuntimeError, OSError, TypeError, ValueError) as exc:
+            _LOG.debug("memory.room outside reader failed: %s", exc)
+            live_outside = None
+        if live_outside is not None:
+            initial_outside = float(_RUN.get("initial_outside", 0.0))
+            extra_outside = max(0.0, float(live_outside) - initial_outside)
+            left -= extra_outside
     bfc_cap = _bfc_contiguous_cap()
     if bfc_cap is not None:
         left = min(left, bfc_cap)
@@ -767,9 +844,13 @@ def room(*, bucketed: bool = True) -> int:
 
 
 def bucket(value) -> int:
-    """A whole GiB at or above 1 GiB, exact below, 0 when negative."""
+    """Whole GiB at or above 4 GiB, 256 MiB steps in [1 GiB, 4 GiB), exact below, 0 when negative."""
     value = int(value)
-    return (value >> 30) << 30 if value >= 1 << 30 else max(value, 0)
+    if value >= 4 << 30:
+        return (value >> 30) << 30
+    if value >= 1 << 30:
+        return (value >> 28) << 28
+    return max(value, 0)
 
 
 # --- admission: the one policy point, route completeness, sizing ----------------
@@ -942,3 +1023,4 @@ def reset(*, run: bool = False) -> None:
     if run:
         _HOOK["available"] = None
         _HOOK["agree"] = None
+        _HOOK["outside"] = None

@@ -95,6 +95,21 @@ _ATEXIT_UNLINK_PATHS: set[str] = set()
 _ACTIVE_SCRATCH_COUNT = 0
 _STRIPE_POOL_REFS = 0
 
+#: Process-wide ledger of unreserved (sparse) bytes promised across BOTH
+#: :class:`RankLocalScratchFile` (QDiskSpill/ZDiskSpill/DiskPoleStore) and
+#: :class:`file_io._slab_io_rank.StreamedBank`.
+_PROMISE_LOCK = threading.Lock()
+_PROMISED = [0]
+#: Per-filesystem (``os.stat().st_dev``) sparse-byte promise ledger so a large
+#: spill on ``$PSCRATCH`` never triggers a false ``ENOSPC`` on ``/tmp``.
+_PROMISED_BY_DEV: dict[int, int] = {}
+#: Process-wide ledger of live bytes promised on RAM-backed ``tmpfs``/``ramfs``.
+_PROMISED_TMPFS = [0]
+
+_SHARED_FS_TYPES = frozenset({
+    "lustre", "gpfs", "nfs", "nfs4", "beegfs", "ceph", "panfs", "cifs", "dvs",
+})
+
 
 def _maybe_register_stage_hook() -> None:
     global _STAGE_HOOK_REGISTERED
@@ -846,17 +861,157 @@ def fstype_of_path(path, *, mounts=None) -> str | None:
     return str(fstype)
 
 
+def _existing_dir(path) -> str:
+    """Return ``path`` or its nearest existing ancestor directory."""
+    probe = os.path.abspath(os.fspath(path))
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return probe
+
+
+def statvfs_free_bytes(directory) -> int | None:
+    """Return available non-root bytes under ``directory``, delegated to :mod:`common.gpu_utils`."""
+    from common.gpu_utils import statvfs_free_bytes as _gpu_statvfs_free_bytes
+    return _gpu_statvfs_free_bytes(directory)
+
+
+def _read_mem_available_bytes() -> int | None:
+    """Return agreed node host memory budget in bytes via :func:`common.gpu_utils.host_bytes_per_process`."""
+    from common.gpu_utils import host_bytes_per_process
+    per_proc = int(host_bytes_per_process() or 0)
+    if per_proc <= 0:
+        return None
+    return per_proc * _local_ranks_per_node()
+
+
+def _world_size() -> int:
+    jax_mod = sys.modules.get("jax")
+    if jax_mod is not None:
+        try:
+            return max(1, int(jax_mod.process_count()))
+        except (RuntimeError, ValueError, TypeError):
+            return 1
+    return 1
+
+
+def _local_ranks_per_node() -> int:
+    """Return number of MPI/JAX processes sharing this node (``1`` in single-process runs)."""
+    world = _world_size()
+    if world <= 1:
+        return 1
+    for var in ("SLURM_NTASKS_PER_NODE", "PMI_LOCAL_SIZE", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            try:
+                val = int(raw.split("(")[0].split(",")[0])
+                if val >= 1:
+                    return min(world, val)
+            except ValueError:
+                pass
+    raw_tasks = os.environ.get("SLURM_TASKS_PER_NODE", "").strip()
+    if raw_tasks:
+        try:
+            val = int(raw_tasks.split("(")[0].split(",")[0])
+            if val >= 1:
+                return min(world, val)
+        except ValueError:
+            pass
+    return min(world, 4)
+
+
+def _dev_of_path(path) -> int | None:
+    """Return ``os.stat().st_dev`` of ``path`` or its nearest existing ancestor."""
+    try:
+        return int(os.stat(_existing_dir(path)).st_dev)
+    except OSError:
+        return None
+
+
+def _adjust_dev_promised_locked(st_dev: int | None, delta: int) -> None:
+    """Update ``_PROMISED_BY_DEV[st_dev]`` under ``_PROMISE_LOCK``."""
+    if st_dev is None or not delta:
+        return
+    nxt = max(0, int(_PROMISED_BY_DEV.get(st_dev, 0)) + int(delta))
+    if nxt == 0:
+        _PROMISED_BY_DEV.pop(st_dev, None)
+    else:
+        _PROMISED_BY_DEV[st_dev] = nxt
+
+
+def promised_scratch_bytes(path=None) -> int:
+    """Return sparse bytes currently promised by live scratch stores (total or on ``path``'s FS)."""
+    with _PROMISE_LOCK:
+        if path is not None:
+            st_dev = _dev_of_path(path)
+            if st_dev is not None:
+                return int(_PROMISED_BY_DEV.get(st_dev, 0))
+        return int(_PROMISED[0])
+
+
+def promised_tmpfs_bytes() -> int:
+    """Return total bytes currently promised on ``tmpfs``/``ramfs`` in this process."""
+    with _PROMISE_LOCK:
+        return int(_PROMISED_TMPFS[0])
+
+
+def check_scratch_free_space(
+    scratch_dir: str,
+    needed_bytes: int,
+    *,
+    existing_promise_bytes: int = 0,
+    mounts=None,
+    free_bytes_override: int | None = None,
+) -> None:
+    """Preflight ``os.statvfs(scratch_dir)`` available space against same-FS promised + new bytes."""
+    need = max(0, int(needed_bytes))
+    if need <= 0:
+        return
+    free = statvfs_free_bytes(scratch_dir) if free_bytes_override is None else int(free_bytes_override)
+    if free is None or free < 0:
+        return
+    st_dev = _dev_of_path(scratch_dir)
+    with _PROMISE_LOCK:
+        base_promised = (
+            int(_PROMISED_BY_DEV.get(st_dev, 0)) if st_dev is not None else int(_PROMISED[0])
+        )
+        promised_other = max(0, base_promised - max(0, int(existing_promise_bytes)))
+    world = _world_size()
+    if world <= 1:
+        scale = 1
+    else:
+        fstype = fstype_of_path(scratch_dir, mounts=mounts)
+        scale = world if fstype in _SHARED_FS_TYPES else _local_ranks_per_node()
+    projected = (promised_other + need) * scale
+    if projected > free:
+        raise OSError(
+            errno.ENOSPC,
+            f"GATE rank_local_scratch_space: scratch_dir={scratch_dir!r} has "
+            f"{free / (1 << 20):.1f} MiB free (statvfs), insufficient for "
+            f"{need / (1 << 20):.1f} MiB spill + {promised_other / (1 << 20):.1f} MiB promised "
+            f"(x{scale} rank(s) = {projected / (1 << 20):.1f} MiB); fix: free scratch space "
+            f"or move scratch_dir to a larger filesystem (Perlmutter: $PSCRATCH).",
+        )
+
+
 def validate_scratch_dir(
     scratch_dir: str | None,
     expected_bytes: int,
     *,
     mounts=None,
     site=None,
+    tmp_dir: str | None = None,
+    mem_available_bytes: int | None = None,
+    existing_tmpfs_bytes: int = 0,
 ) -> str:
-    """Resolve and guard ``scratch_dir`` against large RAM-backed ``tmpfs``/``ramfs`` and DVS spills.
+    """Resolve and guard ``scratch_dir`` against RAM-backed ``tmpfs``/``ramfs`` and DVS spills.
 
+    - Refuses silent fallback to ``tmpfs``/``ramfs`` whenever a non-tmpfs ``tmp_dir`` is provided.
     - Small spills (``<= 256 MiB``, including ``<= 64 MiB`` unit tests on ``/tmp``) are permitted
-      everywhere.
+      when no non-tmpfs ``tmp_dir`` overrides them AND node-aggregate promised ``tmpfs`` bytes
+      stay within 50% of available host memory (``common.gpu_utils.get_host_memory_available_gb``).
     - Large spills (``> 256 MiB``) landing on ``tmpfs`` / ``ramfs`` are refused with
       ``GATE rank_local_scratch_on_tmpfs`` so compute nodes never silently OOM into ``/tmp`` RAM.
     - Spills ``> DVS_COLLECTIVE_LIMIT`` (1 GiB) on Cray DVS are refused with
@@ -868,9 +1023,19 @@ def validate_scratch_dir(
         else os.path.abspath(tempfile.gettempdir())
     )
     nbytes = max(0, int(expected_bytes))
-    if nbytes > _TMPFS_REFUSE_BYTES:
-        fstype = fstype_of_path(base_dir, mounts=mounts)
-        if fstype in ("tmpfs", "ramfs"):
+    fstype = fstype_of_path(base_dir, mounts=mounts)
+    if fstype in ("tmpfs", "ramfs"):
+        if tmp_dir:
+            tmp_abs = os.path.abspath(str(tmp_dir))
+            tmp_fs = fstype_of_path(tmp_abs, mounts=mounts)
+            if tmp_fs not in ("tmpfs", "ramfs"):
+                raise RuntimeError(
+                    f"GATE rank_local_scratch_on_tmpfs: refusing silent fallback to "
+                    f"RAM-backed filesystem {fstype!r} at {base_dir!r} when non-tmpfs "
+                    f"tmp_dir={tmp_abs!r} ({tmp_fs!r}) is available; fix: propagate "
+                    f"scratch_dir explicitly instead of falling back to /tmp."
+                )
+        if nbytes > _TMPFS_REFUSE_BYTES:
             raise RuntimeError(
                 f"GATE rank_local_scratch_on_tmpfs: scratch_dir={base_dir!r} resolves to "
                 f"RAM-backed filesystem {fstype!r} for {nbytes / (1 << 20):.1f} MiB spill "
@@ -878,6 +1043,30 @@ def validate_scratch_dir(
                 f"/tmp RAM silently OOM-kills compute nodes; fix: set scratch_dir to striped "
                 f"disk scratch (Perlmutter: $PSCRATCH)."
             )
+        if nbytes > 0:
+            mem_avail = (
+                _read_mem_available_bytes()
+                if mem_available_bytes is None
+                else int(mem_available_bytes)
+            )
+            if mem_avail is not None and mem_avail > 0:
+                ranks_local = _local_ranks_per_node()
+                with _PROMISE_LOCK:
+                    promised_tmpfs_other = max(
+                        0, int(_PROMISED_TMPFS[0]) - max(0, int(existing_tmpfs_bytes)),
+                    )
+                projected_node = (promised_tmpfs_other + nbytes) * ranks_local
+                mem_cap = int(0.50 * mem_avail)
+                if projected_node > mem_cap:
+                    raise RuntimeError(
+                        f"GATE rank_local_scratch_on_tmpfs: scratch_dir={base_dir!r} resolves to "
+                        f"RAM-backed filesystem {fstype!r} and node-aggregate projected tmpfs "
+                        f"scratch {projected_node / (1 << 20):.1f} MiB ({ranks_local} local rank(s) "
+                        f"x ({promised_tmpfs_other / (1 << 20):.1f} promised + "
+                        f"{nbytes / (1 << 20):.1f} new) MiB) exceeds 50% of MemAvailable "
+                        f"({mem_avail / (1 << 20):.1f} MiB); fix: set scratch_dir to striped "
+                        f"disk scratch (Perlmutter: $PSCRATCH)."
+                    )
     if nbytes > DVS_COLLECTIVE_LIMIT:
         dvs = dvs_reason(base_dir, mounts=mounts, site=site)
         if dvs is not None:
@@ -895,8 +1084,24 @@ def validate_scratch_dir(
 # ---------------------------------------------------------------------------
 
 
+def _release_promised_state(state: list) -> None:
+    """Decrement shared ``_PROMISED`` / ``_PROMISED_BY_DEV`` / ``_PROMISED_TMPFS`` ledgers."""
+    p_bytes = int(state[4]) if len(state) > 4 else 0
+    p_tmpfs = int(state[5]) if len(state) > 5 else 0
+    st_dev = state[6] if len(state) > 6 else None
+    if p_bytes or p_tmpfs:
+        with _PROMISE_LOCK:
+            if p_bytes:
+                _PROMISED[0] = max(0, _PROMISED[0] - p_bytes)
+                _adjust_dev_promised_locked(st_dev, -p_bytes)
+                state[4] = 0
+            if p_tmpfs:
+                _PROMISED_TMPFS[0] = max(0, _PROMISED_TMPFS[0] - p_tmpfs)
+                state[5] = 0
+
+
 def _close_fd_state(state: list) -> None:
-    """GC finalizer holding ONLY ``[fd, path, unlinked, counted]`` (never ``self``)."""
+    """GC finalizer holding ONLY ``[fd, path, unlinked, counted, promised, promised_tmpfs]`` (never ``self``)."""
     fd = state[0]
     state[0] = None
     if fd is not None:
@@ -920,6 +1125,7 @@ def _close_fd_state(state: list) -> None:
         global _ACTIVE_SCRATCH_COUNT
         with _SCRATCH_LOCK:
             _ACTIVE_SCRATCH_COUNT = max(0, _ACTIVE_SCRATCH_COUNT - 1)
+    _release_promised_state(state)
 
 
 def _current_rank() -> int:
@@ -951,15 +1157,30 @@ class RankLocalScratchFile:
         total_bytes: int = 0,
         max_stage_bytes: int = _DEFAULT_STAGE_BYTES,
         stripe_workers: int = 4,
+        stripe_count: int | None = None,
         unlink_on_open: bool = True,
         direct: bool = False,
         use_fallocate: bool = False,
         mounts=None,
         site=None,
+        tmp_dir: str | None = None,
+        track_promised: bool = True,
+        check_free_space: bool = True,
     ) -> None:
         self._total_bytes = max(0, int(total_bytes))
         self.max_stage_bytes = max(_ALIGN_BYTES, int(max_stage_bytes))
-        self._stripe_workers = max(1, int(stripe_workers))
+        self._stripe_count_explicit = None if stripe_count is None else max(1, int(stripe_count))
+        if self._stripe_count_explicit is not None:
+            sc_eff = self._stripe_count_explicit
+        else:
+            try:
+                sc_eff = max(1, int(rank_local_stripe_policy()[0]))
+            except Exception:
+                sc_eff = 4
+        self._stripe_count = sc_eff
+        # Cap stripe workers by stripe_count so single-OST (sc=1 at P>=256) files
+        # never spawn 4 threads contending on one Lustre LDLM extent lock.
+        self._stripe_workers = max(1, min(int(stripe_workers), min(4, sc_eff)))
         self._unlink_on_open = bool(unlink_on_open)
         self._want_direct = bool(direct)
         self._direct = False
@@ -967,6 +1188,9 @@ class RankLocalScratchFile:
         self.reserved = False
         self._mounts = mounts
         self._site = site
+        self._tmp_dir = tmp_dir
+        self._track_promised = bool(track_promised)
+        self._check_free_space = bool(check_free_space)
 
         rank = _current_rank()
         pid = int(os.getpid())
@@ -984,6 +1208,7 @@ class RankLocalScratchFile:
                 self._total_bytes,
                 mounts=mounts,
                 site=site,
+                tmp_dir=tmp_dir,
             )
         else:
             self._scratch_dir = validate_scratch_dir(
@@ -991,6 +1216,7 @@ class RankLocalScratchFile:
                 self._total_bytes,
                 mounts=mounts,
                 site=site,
+                tmp_dir=tmp_dir,
             )
             fname_pfx = filename_prefix or f".lorrax_{safe_tag}"
             self.path = os.path.join(
@@ -1025,9 +1251,13 @@ class RankLocalScratchFile:
         self._trailing_lock = threading.Lock()
         self._trailing_dirty: tuple[int, int] | None = None
 
-        # [fd, path, unlinked, counted] — NEVER holds a reference to self.
-        self._fd_state: list = [None, self.path, False, False]
+        # [fd, path, unlinked, counted, promised_bytes, promised_tmpfs_bytes] — NEVER holds a reference to self.
+        self._fd_state: list = [None, self.path, False, False, 0, 0, _dev_of_path(self._scratch_dir)]
         self._finalizer = weakref.finalize(self, _close_fd_state, self._fd_state)
+
+    @property
+    def scratch_dir(self) -> str:
+        return self._scratch_dir
 
     @property
     def fd(self) -> int | None:
@@ -1093,11 +1323,21 @@ class RankLocalScratchFile:
                 self._total_bytes,
                 mounts=self._mounts,
                 site=self._site,
+                tmp_dir=self._tmp_dir,
             )
+            if self._check_free_space and self._total_bytes > 0:
+                check_scratch_free_space(
+                    self._scratch_dir,
+                    self._total_bytes,
+                    mounts=self._mounts,
+                )
             os.makedirs(self._scratch_dir, exist_ok=True)
             if self._total_bytes > 0:
                 try:
                     sc, ss = rank_local_stripe_policy()
+                    if self._stripe_count_explicit is None:
+                        self._stripe_count = max(1, int(sc))
+                        self._stripe_workers = max(1, min(self._stripe_workers, min(4, self._stripe_count)))
                     _dispatch_prestripe(self.path, stripe_count=sc, stripe_size=ss)
                 except (OSError, RuntimeError, ValueError):
                     pass
@@ -1157,6 +1397,19 @@ class RankLocalScratchFile:
                 _ACTIVE_SCRATCH_COUNT += 1
             if not unlinked:
                 _ATEXIT_UNLINK_PATHS.add(self.path)
+        if self._track_promised and self._total_bytes > 0:
+            p_bytes = 0 if reserved else int(self._total_bytes)
+            is_tmpfs = fstype_of_path(self._scratch_dir, mounts=self._mounts) in ("tmpfs", "ramfs")
+            p_tmpfs = int(self._total_bytes) if is_tmpfs else 0
+            if p_bytes or p_tmpfs:
+                st_dev = _dev_of_path(self._scratch_dir)
+                with _PROMISE_LOCK:
+                    _PROMISED[0] += p_bytes
+                    _adjust_dev_promised_locked(st_dev, p_bytes)
+                    _PROMISED_TMPFS[0] += p_tmpfs
+                    self._fd_state[4] = p_bytes
+                    self._fd_state[5] = p_tmpfs
+                    self._fd_state[6] = st_dev
         return fd
 
     def _switch_to_buffered(self, fd: int) -> None:
@@ -1567,7 +1820,16 @@ class RankLocalScratchFile:
                 new_nb,
                 mounts=self._mounts,
                 site=self._site,
+                tmp_dir=self._tmp_dir,
+                existing_tmpfs_bytes=self._fd_state[5],
             )
+            if self._check_free_space and new_nb > 0:
+                check_scratch_free_space(
+                    self._scratch_dir,
+                    new_nb,
+                    existing_promise_bytes=self._fd_state[4],
+                    mounts=self._mounts,
+                )
         except BaseException as exc:  # noqa: BLE001
             self.record_err(exc)
             if agree:
@@ -1588,6 +1850,20 @@ class RankLocalScratchFile:
                         self.reserved = False
                 else:
                     self.reserved = False
+                if self._track_promised:
+                    new_p = 0 if (self.reserved or new_nb <= 0) else int(new_nb)
+                    is_tmpfs = fstype_of_path(self._scratch_dir, mounts=self._mounts) in ("tmpfs", "ramfs")
+                    new_tmpfs = int(new_nb) if (is_tmpfs and new_nb > 0) else 0
+                    st_dev = self._fd_state[6] if len(self._fd_state) > 6 else _dev_of_path(self._scratch_dir)
+                    with _PROMISE_LOCK:
+                        old_p = int(self._fd_state[4])
+                        _PROMISED[0] = max(0, _PROMISED[0] - old_p) + new_p
+                        _adjust_dev_promised_locked(st_dev, new_p - old_p)
+                        _PROMISED_TMPFS[0] = max(0, _PROMISED_TMPFS[0] - int(self._fd_state[5])) + new_tmpfs
+                        self._fd_state[4] = new_p
+                        self._fd_state[5] = new_tmpfs
+                        if len(self._fd_state) > 6:
+                            self._fd_state[6] = st_dev
             except OSError as exc:
                 self.record_err(exc)
         else:
@@ -1634,6 +1910,7 @@ class RankLocalScratchFile:
                 global _ACTIVE_SCRATCH_COUNT
                 with _SCRATCH_LOCK:
                     _ACTIVE_SCRATCH_COUNT = max(0, _ACTIVE_SCRATCH_COUNT - 1)
+            _release_promised_state(self._fd_state)
             if self._finalizer is not None:
                 self._finalizer.detach()
             self._closed = True
@@ -1654,6 +1931,12 @@ __all__ = [
     "_DEFAULT_STAGE_BYTES",
     "_DEFAULT_STRIPE_BYTES",
     "_POSIX_IO_CHUNK_BYTES",
+    "_PROMISED",
+    "_PROMISED_BY_DEV",
+    "_PROMISED_TMPFS",
+    "_adjust_dev_promised_locked",
+    "_dev_of_path",
+    "_PROMISE_LOCK",
     "_TMPFS_REFUSE_BYTES",
     "_base_pread_exact",
     "_base_pwrite_exact",
@@ -1671,6 +1954,7 @@ __all__ = [
     "advise_dontneed_ranges",
     "advise_willneed_bounded",
     "align_bytes",
+    "check_scratch_free_space",
     "detach_host_array",
     "evict_written_range",
     "fadvise_dontneed",
@@ -1679,9 +1963,12 @@ __all__ = [
     "fstype_of_path",
     "pread_exact",
     "pread_parallel",
+    "promised_scratch_bytes",
+    "promised_tmpfs_bytes",
     "pwrite_exact",
     "pwrite_parallel",
     "release_shared_stripe_pool",
+    "statvfs_free_bytes",
     "sync_file_range_kick",
     "validate_scratch_dir",
 ]

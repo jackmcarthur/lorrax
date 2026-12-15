@@ -238,17 +238,92 @@ def cd_memory_plan(*, n, nq_irr, nk, n_carrier_k, nb_carrier, n_rows, nb_s, L, L
 
 
 # ------------------------------------------------------------------------------- residue band tables
-#: Width rung of the banded residue tables.  A knot chunk's per-branch band count (the most live bands of
-#: any (q, k) row) is padded up to a multiple of BAND_RUNG, capped at L, so the real-axis kernel compiles
-#: once per distinct (L+, L-) pair instead of once per chunk.  Fe 64 k x 36 bands, 276 chunks: 6 pairs,
-#: 35 % of the dense rows contracted (29 % at exact widths, 38 pairs; rung 4: 32 %, 12 pairs).
+#: Base rung of the geometric banded residue ladder (8, 16, 32, 64, 128, 256, ... capped at L).
+#: Bounding distinct widths per branch to O(log L) prevents Cartesian (L+, L-) XLA compile storms
+#: at large band counts while keeping banded live-row sparsity.
 BAND_RUNG = 8
 
 
 def band_rung(count, L):
-    """Static table width for ``count`` live bands: 0 (branch skipped) or min(L, BAND_RUNG * ceil(count / BAND_RUNG))."""
+    """Static table width for ``count`` live bands: 0 (branch skipped) or smallest power-of-2 rung
+    ``BAND_RUNG * 2**k`` (8, 16, 32, 64, 128, 256, ...) >= ``count``, capped at ``L``."""
     count = int(count)
-    return 0 if count == 0 else min(int(L), BAND_RUNG * -(-count // BAND_RUNG))
+    L = int(L)
+    if count <= 0:
+        return 0
+    if count >= L:
+        return L
+    if count <= BAND_RUNG:
+        return min(L, BAND_RUNG)
+    rung = 1 << (count - 1).bit_length()
+    return min(L, max(BAND_RUNG, rung))
+
+
+class _UniformKMQ:
+    """O(1) uniform-3D-grid ``k - q (mod grid)`` descriptor (zero ``O(N_k^2)`` storage)."""
+
+    __slots__ = ("nq_pad", "grid", "nk")
+
+    def __init__(self, nq_pad: int, grid: tuple[int, int, int]):
+        self.nq_pad = int(nq_pad)
+        self.grid = tuple(int(v) for v in grid)
+        self.nk = int(self.grid[0] * self.grid[1] * self.grid[2])
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.nq_pad, self.nk)
+
+    def kminq_idx_for_iq(self, iq: int) -> np.ndarray:
+        """Lazy O(N_k) ``k - q (mod grid)`` vector for a single flat ``q`` index."""
+        nx, ny, nz = self.grid
+        nyz = ny * nz
+        q_eff = int(iq) if 0 <= int(iq) < self.nk else 0
+        qx, qy, qz = q_eff // nyz, (q_eff // nz) % ny, q_eff % nz
+        k = np.arange(self.nk, dtype=np.int64)
+        kx, ky, kz = k // nyz, (k // nz) % ny, k % nz
+        dx = (kx - qx) % nx
+        dy = (ky - qy) % ny
+        dz = (kz - qz) % nz
+        return (dx * ny + dy) * nz + dz
+
+    def rows_for(self, q_indices, k_rows) -> np.ndarray:
+        """Compute ``(k_rows - q_eff) mod grid`` with shape ``(*q_indices.shape, len(k_rows))``."""
+        nx, ny, nz = self.grid
+        nyz = ny * nz
+        q_arr = np.asarray(q_indices, dtype=np.int64)
+        q_eff = np.where((q_arr >= 0) & (q_arr < self.nk), q_arr, 0)[..., None]
+        k_arr = np.asarray(k_rows, dtype=np.int64).reshape((1,) * q_arr.ndim + (-1,))
+        qx, qy, qz = q_eff // nyz, (q_eff // nz) % ny, q_eff % nz
+        kx, ky, kz = k_arr // nyz, (k_arr // nz) % ny, k_arr % nz
+        dx = (kx - qx) % nx
+        dy = (ky - qy) % ny
+        dz = (kz - qz) % nz
+        return (dx * ny + dy) * nz + dz
+
+
+def _kmq_index_jnp(q, k_idx, grid):
+    """On-device O(1) uniform-3D-grid ``(k_idx - q_eff) mod grid`` (int32)."""
+    nx, ny, nz = grid[0], grid[1], grid[2]
+    nk = nx * ny * nz
+    nyz = ny * nz
+    q_eff = jnp.where(q < nk, q, jnp.int32(0))
+    qx = q_eff // nyz
+    qy = (q_eff // nz) % ny
+    qz = q_eff % nz
+    kx = k_idx // nyz
+    ky = (k_idx // nz) % ny
+    kz = k_idx % nz
+    dx = (kx - qx + nx) % nx
+    dy = (ky - qy + ny) % ny
+    dz = (kz - qz + nz) % nz
+    return (dx * ny + dy) * nz + dz
+
+
+def _kmq_rows_jnp(T, q):
+    """Resolve ``k - q`` indices for ``T['kw']`` via O(1) ``T['kgrid']`` or legacy ``T['KMQ']``."""
+    if "KMQ" in T:
+        return T["KMQ"][q][T["kw"]]
+    return _kmq_index_jnp(q, T["kw"], T["kgrid"])
 
 
 def residue_band_tables(enk_L, f_L, KMQ_pad, qneg_pad, rows, omega, eps_own, h_ry, chunk, n_chunks):
@@ -294,7 +369,10 @@ def residue_band_tables(enk_L, f_L, KMQ_pad, qneg_pad, rows, omega, eps_own, h_r
     pair_all = np.stack([pair_g, np.asarray(qneg_pad)[pair_g]])          # [branch, q]: the pair each branch reads
     for g0 in range(0, nq_pad, qb):
         g1 = min(g0 + qb, nq_pad)
-        r = np.asarray(KMQ_pad)[pair_all[:, g0:g1]][..., rows]           # [2, qb, kw]
+        if isinstance(KMQ_pad, _UniformKMQ):
+            r = KMQ_pad.rows_for(pair_all[:, g0:g1], rows)               # [2, qb, kw]
+        else:
+            r = np.asarray(KMQ_pad)[pair_all[:, g0:g1]][..., rows]       # [2, qb, kw]
         e, f = enk_L[r], f_L[r]                                          # [2, qb, kw, L]
         x = np.concatenate([omega[None, None, None, :, None] - e[..., None, :],
                             np.broadcast_to(eps_own[None, None, :, :, None], e.shape[:3] + eps_own.shape[1:] + (1,))
@@ -576,7 +654,7 @@ def pair_rows(T, q, psi_rows, lo=0, width=None, bands=None):
     Returns rho [kw, m, Lb, n] = conj(psi_{k-q,l}) psi_{k,m} summed over spinor, x [kw, E, Lb],
     x_own [kw, m, Lb] (Ry, omega - eps_l(k - q)), f [kw, Lb].
     """
-    rows = T["KMQ"][q][T["kw"]]
+    rows = _kmq_rows_jnp(T, q)
     if bands is None:
         psi_l, e, f = psi_rows, T["enk"][rows], T["f"][rows]
         if width is not None:
@@ -792,7 +870,7 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
         return out
 
     def pair_rows_wedge(T, q, lo=0, width=None, bands=None):
-        rows = T["KMQ"][q][T["kw"]]
+        rows = _kmq_rows_jnp(T, q)
         if k_unfold:
             irr_r = T["k_irr_idx"][rows]
             sym_r = T["k_sym_idx"][rows]
@@ -1882,16 +1960,22 @@ def compute_sigma_c_cd_omega_grid(
     nq_irr = int(q_irr.size)
     qneg = np.asarray(q_negation_index(grid), dtype=np.int64)
 
-    ijk = np.stack(np.unravel_index(np.arange(nk), grid), axis=-1)                    # [nk, 3]
-    dif = (ijk[None, :, :] - ijk[:, None, :]) % np.asarray(grid)                        # [nq, nk, 3]: k - q
-    KMQ = np.ravel_multi_index((dif[..., 0], dif[..., 1], dif[..., 2]), grid).astype(np.int64)
+    # Lazy O(1) uniform-3D-grid k - q arithmetic (zero O(N_k^2) host/device table).
     probe_q = min(1, nk - 1)
-    if not np.array_equal(KMQ[probe_q], np.asarray(kgrid_shift_map(*grid, -ijk[probe_q].astype(np.int32))[0])):
+    kmq_lazy = _UniformKMQ(nk, grid)
+    probe_ijk = np.asarray(np.unravel_index(probe_q, grid), dtype=np.int32)
+    probe_kmq = kmq_lazy.kminq_idx_for_iq(probe_q)
+    if not np.array_equal(probe_kmq, np.asarray(kgrid_shift_map(*grid, -probe_ijk)[0])):
         raise ValueError("GATE cd_kq_map: the vectorized k - q table disagrees with symmetry_maps.kgrid_shift_map")
-    kq_full = getattr(sym, "kqfull_map", None)
-    kq_sym = np.asarray(kq_full if kq_full is not None else sym.kq_map, dtype=np.int64)
-    if kq_sym.shape == (nk, nk) and int(np.sum(KMQ != kq_sym.T)):
-        raise ValueError("GATE cd_kq_map: kgrid_shift_map vs SymMaps.kqfull_map differ")
+    # Never trigger lazy O(N_k^2) SymMaps.kqfull_map construction; spot-check only if already resident.
+    sym_dict = getattr(sym, "__dict__", {})
+    kq_existing = sym_dict.get("kqfull_map")
+    if kq_existing is None and "kq_map" in sym_dict:
+        kq_existing = sym_dict.get("kq_map")
+    if kq_existing is not None:
+        kq_sym = np.asarray(kq_existing, dtype=np.int64)
+        if kq_sym.shape == (nk, nk) and not np.array_equal(probe_kmq, kq_sym[:, probe_q]):
+            raise ValueError("GATE cd_kq_map: kgrid_shift_map vs SymMaps.kqfull_map differ")
     irr_k, sidx_k, _nsp = star_tables_of(sym)
     nk_red = int(sym.nk_red)
     idx0 = np.flatnonzero(np.asarray(sidx_k) == 0)
@@ -1912,7 +1996,7 @@ def compute_sigma_c_cd_omega_grid(
     nq_pad = -(-nk // ndev) * ndev
     nq_loc = nq_pad // ndev
     pad_q = np.arange(nq_pad) % nk if nq_pad > nk else np.arange(nk)
-    KMQ_pad = KMQ[np.where(np.arange(nq_pad) < nk, pad_q, 0)]
+    KMQ_pad = _UniformKMQ(nq_pad, grid)
     qneg_pad = np.where(np.arange(nq_pad) < nk, qneg[pad_q], 0)
     qvalid = (np.arange(nq_pad) < nk).astype(np.float64)
 
@@ -2117,7 +2201,7 @@ def compute_sigma_c_cd_omega_grid(
         star_ip=device_put_process_local(np.ascontiguousarray(star_ip), star_sh),
         star_sym=device_put_process_local(np.ascontiguousarray(star_sym), star_sh),
         star_valid=device_put_process_local(np.ascontiguousarray(star_valid), star_sh),
-        KMQ=_rep(KMQ_pad.astype(np.int32)), kw=_rep(rows_all.astype(np.int32)),
+        kgrid=_rep(np.asarray(grid, dtype=np.int32)), kw=_rep(rows_all.astype(np.int32)),
         enk=_rep(enk_L), f=_rep(f_L), omega=_rep(omega), eps_own=_rep(eps_own),
         qneg=_rep(qneg_pad.astype(np.int32)), u_all=_rep(u_ry_all), w_all=_rep(w_ry_all),
     )

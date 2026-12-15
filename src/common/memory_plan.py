@@ -103,6 +103,7 @@ class MemoryPlan:
     scratch_disk_bytes: float | None = None
     disk_poles_bytes: float | None = None
     tile_bytes: float = DEFAULT_TILE_BYTES
+    scratch_disk_kind: str | None = None
 
     @property
     def peak_stage(self) -> StageEstimate:
@@ -366,9 +367,10 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             rows.append(("host budget", hb_txt))
     if plan.scratch_disk_bytes and plan.scratch_disk_bytes >= 0.5 * GB:
         per_r = float(plan.scratch_disk_bytes) / max(1, ranks)
+        disk_kind = plan.scratch_disk_kind or "streamed chi0/W bank"
         rows.append((
             "scratch disk",
-            f"~{fmt_gb(plan.scratch_disk_bytes)} total ({fmt_gb(per_r)}/rank, streamed chi0/W bank)",
+            f"~{fmt_gb(plan.scratch_disk_bytes)} total ({fmt_gb(per_r)}/rank, {disk_kind})",
         ))
     elif verbose and plan.disk_poles_bytes and plan.disk_poles_bytes >= 0.5 * GB:
         per_r = float(plan.disk_poles_bytes) / max(1, ranks)
@@ -560,6 +562,59 @@ def memory_plan_host_warning(plan: MemoryPlan) -> blocks.Message | None:
 
 # ── Per-driver pure MemoryPlan builders ──────────────────────────────────────
 
+def tangential_bank_equiv_matrices(
+    *,
+    n_samples: int = 0,
+    w_accuracy: str = "production",
+    trs_allowed: bool = True,
+    bispinor: bool = False,
+    recipe: dict | None = None,
+) -> float:
+    """Effective full-matrix count for tangential bank disk payload with line-panel compression.
+
+    Matches ``file_io.tangential_store.tangential_bank_payload_bytes``:
+    ``2 * N_dense + N_m + N_line * (1 + 2 * S) * cap_frac``, where ``S = 2``
+    under TRS (``4`` ordered), ``N_m = 2`` under TRS (``4`` ordered), and
+    ``cap_frac = 0.0625`` (``1/16``) for both ``production`` and ``relaxed``.
+    """
+    ordered = (not bool(trs_allowed)) or bool(bispinor)
+    S = 4 if ordered else 2
+    N_m = 4 if ordered else 2
+    acc = str(w_accuracy or "production").strip().lower()
+    rec = recipe if isinstance(recipe, dict) else {}
+    cap_frac = float(rec.get("line_direction_cap_fraction", 0.0) or 0.0625)
+    if rec and (rec.get("fit_ids") or rec.get("held_ids")):
+        fit_ids = rec.get("fit_ids", ())
+        held_ids = rec.get("held_ids", ())
+        n_tot = len(fit_ids) + len(held_ids)
+        roles = rec.get("role", ())
+        if roles:
+            held_set = {int(i) for i in held_ids}
+            n_line = sum(
+                1 for idx, r in enumerate(roles)
+                if str(r) == "line" and idx not in held_set
+            )
+            n_dense = max(0, n_tot - n_line)
+        else:
+            n_line = min(8, n_tot) if acc == "relaxed" else max(0, n_tot - 6)
+            n_dense = max(0, n_tot - n_line)
+    elif int(n_samples) > 0:
+        n_tot = int(n_samples)
+        if acc == "relaxed" or n_tot <= 13:
+            n_line = min(8, n_tot)
+            n_dense = max(0, n_tot - n_line)
+        else:
+            n_dense = min(6, n_tot)
+            n_line = max(0, n_tot - n_dense)
+    elif acc == "relaxed":
+        # relaxed tier: 8 line + 2 imaginary + 3 held = 13 total (5 dense + 8 line)
+        n_dense, n_line = 5, 8
+    else:
+        # production/compact default: ~6 dense (imaginary + held) + 18 line = 24 total
+        n_dense, n_line = 6, 18
+    return float(2 * n_dense + N_m) + float(n_line) * float(1 + 2 * S) * cap_frac
+
+
 @dataclass(frozen=True)
 class _GWStageModel:
     """Single-pass GW stage evaluation shared by ``memory_plan`` and ``gw.stage_inventory``."""
@@ -572,6 +627,7 @@ class _GWStageModel:
     host_peak_stage: str | None = None
     host_policies: tuple[str, ...] = ()
     disk_poles_bytes: float = 0.0
+    scratch_disk_bytes: float = 0.0
 
 
 def _evaluate_gw_stage_model(
@@ -606,7 +662,11 @@ def _evaluate_gw_stage_model(
     from gw.screening import (
         screening_host_staging_plan,
         should_vacate_psi_faces_for_class2,
+        tangential_resident_peak_bytes,
+        tangential_stage4_ritz_1q_ws,
     )
+    from gw.subtile_stream import face_pole_k_slabs
+    from gw.w_dyson import dyson_a_build_q_block, dyson_panel_cap_bytes
     from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
     from lxkit import memory as _lx_mem
 
@@ -659,9 +719,10 @@ def _evaluate_gw_stage_model(
     bisp_extra_f = (2.0 * c128 * n_par * int(u["nb_face"]) * max(ns, 2) * mu_t / ranks) if bispinor else 0.0
     bisp_extra_v = (6.0 * c128 * nq * mu_t * mu_t / ranks) if bispinor else 0.0
     plat_u = str(backend or "CUDA").strip().upper()
-    ctx1, ctx2 = inv._platform_contexts(plat_u)
+    ctx1, ctx2 = inv._platform_contexts(plat_u, ranks=ranks)
     is_cpu = plat_u == "CPU"
     is_rocm = plat_u == "ROCM"
+    is_cuda_plat = plat_u == "CUDA"
     # On P=1 (no distributed communicator), distributed/second contexts are 0.
     # On ROCm/Frontier (BFC arena), pool_reservation already withheld distributed_context
     # outside bytes_limit, so ctx1 is never pending at stage time.
@@ -712,14 +773,18 @@ def _evaluate_gw_stage_model(
     dyson_contexts = ctx1_pending + ctx2_eff
     n_q_scr = nk if mode == "hl_ppm" else nq
     QM_scr = float(n_q_scr) * M
-    alloc_room_est = max(0.0, budget - 2.0 * QM_scr - F - bisp_extra_f - bisp_extra_v)
+    alloc_room_est = max(
+        0.0,
+        budget - (QM_scr if is_scalar_tangential else 2.0 * QM_scr)
+        - F - bisp_extra_f - bisp_extra_v,
+    )
     qc = 1
     lu_ws = None
     lu_ws_t2 = None
     _query_lu_ws = None
     if mode != "x_only":
         qc = dyson_q_chunk(mu, n_q_scr, ranks, budget, contexts=dyson_contexts,
-                           allocator_room=alloc_room_est)
+                           allocator_room=alloc_room_est, donate_lu=is_cuda_plat)
 
         def _query_lu_ws(tier: int, *, ar_override: float | None = None):
             if ranks <= 1:
@@ -765,7 +830,6 @@ def _evaluate_gw_stage_model(
     coul_local_ws = float(max(1, q_per_rank) * 5.5 * n2)
     fac_core_loc = F + 2.0 * QM + coul_local_ws
     cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
-    is_cuda_plat = plat_u == "CUDA"
     # Wave 28F: CUDA cuSOLVERMp in-place buffer donation eliminates the 2*M
     # C++ transpose scratch on 1-q face eigh (4*M vs 6*M on ROCm/CPU).
     dist_eigh_extra = (
@@ -1242,21 +1306,31 @@ def _evaluate_gw_stage_model(
         w_slice_b = F if chi_to_host else ((QM_scr + F) if scr_host_staged else (QM + QM_scr + F))
 
         ctx_term = _lx_mem.Term(dyson_contexts, source=f"lxkit.legs {backend} contexts")
+        dyson_room_res = max(0.0, alloc_room_est)
         loc_p, dist_p = dyson_route_prices(
-            mu, n_q_scr, ranks, ctx_term, lu_ws, q_chunk=qc, donate_cuda=is_cuda_plat,
+            mu, n_q_scr, ranks, ctx_term, lu_ws, q_chunk=qc,
+            donate_cuda=is_cuda_plat, room_bytes=dyson_room_res,
         )
         beside_b = F + bisp_extra_f + bisp_extra_v
         dyson_local_total = float(loc_p.bytes()) + beside_b
         # Resident distributed Dyson executes jit(_prep) while V_q, chi0, and W_out
         # are all live (3*QM + F + 2*qc*M out + ~3.3*qb*M panel_matmul temp; calibrated on
         # 16-GPU MoS2 8x8 Run A: 43.6 GB est vs 44.55 GB measured).
-        qb_res = max(1, min(qc, (128 << 20) // max(1, int(M))))
+        qb_res = dyson_a_build_q_block(qc, M, dyson_room_res)
         prep_res_xla = (2.0 * float(qc) + 3.3 * float(qb_res)) * M
         prep_res_total = 3.0 * QM_scr + beside_b + prep_res_xla + dyson_contexts
         dyson_dist_raw = float(dist_p.bytes()) + beside_b if lu_ws is not None else dyson_local_total
-        dyson_dist_total = (
-            max(dyson_dist_raw, prep_res_total) if lu_ws is not None else dyson_local_total
-        )
+        if is_scalar_tangential and not scr_host_staged:
+            _, _, tan_res_peak = tangential_resident_peak_bytes(
+                n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=beside_b,
+                lu_ws_bytes=(float(lu_ws_t2_bytes) if lu_ws_t2_bytes is not None else 0.0),
+                contexts_bytes=dyson_contexts,
+            )
+            dyson_dist_total = tan_res_peak
+        else:
+            dyson_dist_total = (
+                max(dyson_dist_raw, prep_res_total) if lu_ws is not None else dyson_local_total
+            )
         dyson_local_ws = max(0.0, dyson_local_total - res_s1_bytes)
         dyson_local_ok = (
             layout != "distributed"
@@ -1292,7 +1366,8 @@ def _evaluate_gw_stage_model(
         if scr_host_staged and (not dyson_local_ok) and staged_lu_ok:
             if dyson_vacate_f:
                 lu_new = float(lu_ws_t2_eff.at(ranks)) if lu_ws_t2_eff is not None else 0.0
-                panel_cap_t2 = min(2.0 * M, float(256 << 20))
+                dyson_room_vac = max(0.0, budget - bisp_extra_f - bisp_extra_v - dyson_contexts)
+                panel_cap_t2 = float(dyson_panel_cap_bytes(M, dyson_room_vac, width=1))
                 if is_cuda_plat:
                     dyson_t2_core_vac = max(3.0 * M + lu_new, 3.0 * M + panel_cap_t2)
                 else:
@@ -1411,18 +1486,8 @@ def _evaluate_gw_stage_model(
 
         # 4. Pole fit (only tangential / MPA)
         if is_tangential:
-            r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
-            r_est = max(1, r_est)
+            r_est, ritz_1q_ws = tangential_stage4_ritz_1q_ws(mu, px, py)
             ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
-            ritz_1q_ws = float((4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
-            # Live Job 63147766 / 63147044 calibration: Stage 4 tangential constructor
-            # runs distributed eigh on stacked multi-frequency Gram matrices (K_gram >= 2*mu
-            # in relaxed -> 30.19 GB measured at M=0.51 GB; ~3.4*mu in production -> 59.5 GB)
-            # plus whole-mesh passivity eigh (15.09 GB). Floor 1-q face workspace at
-            # 20*M (4*M passivity + 16*M stacked Gram lower bound) for production-size mu > 256
-            # so the planner never falsely predicts a tight budget fits before Gram compression.
-            if mu > 256:
-                ritz_1q_ws = max(ritz_1q_ws, 20.0 * M)
             ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
             if mu > 256:
                 ritz_face_ws = max(ritz_face_ws, ritz_1q_ws)
@@ -1763,20 +1828,21 @@ def _evaluate_gw_stage_model(
                 False,
             )
         if ((not is_cpu) and is_pole_batch and pole_store > 0.0
-                and max_slabs >= 2 and (res_bytes + face_new) > budget):
-            # Wave 24C automatic K-slab host-staged pole_store (1x PCIe across all tau nodes).
+                and max_slabs >= 2):
+            # Wave 24C automatic K-slab host-staged pole_store (1x PCIe across all tau nodes),
+            # sharing face_pole_k_slabs with runtime choose_sigma_pole_slabs so planner & runtime agree.
             base_no_poles = res_bytes - pole_store
-            avail_poles = budget - base_no_poles - face_new
-            k_slabs = (
-                max_slabs if avail_poles <= 0.0
-                else min(max_slabs, max(2, int(math.ceil(pole_store / avail_poles))))
+            k_slabs = face_pole_k_slabs(
+                max_slabs, pole_store, face_new, max(0.0, budget - base_no_poles),
+                gate_1x1=gate_tau,
             )
-            return (
-                base_no_poles + pole_store / float(k_slabs), face_new, "O(1)",
-                f"Sigma face + {k_slabs}-slab {pole_loc_tag}",
-                f"face sum-band + {k_slabs}-slab {pole_loc_tag} [{trace}]",
-                True,
-            )
+            if k_slabs is not None:
+                return (
+                    base_no_poles + pole_store / float(k_slabs), face_new, "O(1)",
+                    f"Sigma face + {k_slabs}-slab {pole_loc_tag}",
+                    f"face sum-band + {k_slabs}-slab {pole_loc_tag} [{trace}]",
+                    True,
+                )
         return (
             res_bytes, face_new, "O(1)",
             "rho_x + V_q tile (TILE cap)" if mode == "x_only" else "Sigma face (borrowed) + tau sweep",
@@ -2000,6 +2066,22 @@ def _evaluate_gw_stage_model(
         float(((1.5 if trs_allowed else 2.5) + 0.008) * qm_pole * float(ranks))
         if (not is_cpu and disk_backed_poles and is_ppm) else 0.0
     )
+    z_disk_total = (
+        float(z_plan.store_bytes) * float(ranks)
+        if (not is_cpu and z_placement == "disk" and z_plan is not None) else 0.0
+    )
+    c_q_disk_total = float(QM) * float(ranks) if (not is_cpu and c_q_disk_spill) else 0.0
+    chi_disk_total = (
+        float(QM_scr) * float(ranks)
+        if (not is_cpu and scr_plan is not None and getattr(scr_plan, "disk_backed_chi0", False))
+        else 0.0
+    )
+    stage_scratch_disk_bytes = max(
+        z_disk_total + c_q_disk_total,
+        chi_disk_total + disk_poles_bytes + (
+            c_q_disk_total if (v_host_staged and not v_is_disk_backed) else 0.0
+        ),
+    )
     return _GWStageModel(
         stages=tuple(stages),
         routes=tuple(routes),
@@ -2009,6 +2091,7 @@ def _evaluate_gw_stage_model(
         host_peak_stage=h_peak_stage,
         host_policies=tuple(host_policies),
         disk_poles_bytes=disk_poles_bytes,
+        scratch_disk_bytes=stage_scratch_disk_bytes,
     )
 
 
@@ -2050,6 +2133,8 @@ def build_gw_memory_plan(
     ranks_per_node: int | None = None,
     host_node_total_bytes: float | None = None,
     nb_zeta_left: int | None = None,
+    w_accuracy: str = "production",
+    tangential_recipe: dict | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from gw import stage_inventory as inv
@@ -2124,10 +2209,29 @@ def build_gw_memory_plan(
         vacate_host_cap_bytes=host_budget_eff,
     )
     model = _evaluate_gw_stage_model(mesh_shape=mesh_shape, **eval_kw)
-    scratch_disk = None
+    bank_scratch = 0.0
     if int(streamed_bank_samples) > 0:
         n_rows = max(1, int(nq_irr)) * (4 if bispinor else 1)
-        scratch_disk = float(2 * int(streamed_bank_samples) * n_rows * 16 * mu_raw * mu_raw)
+        equiv_m = tangential_bank_equiv_matrices(
+            n_samples=int(streamed_bank_samples),
+            w_accuracy=w_accuracy,
+            trs_allowed=bool(trs_allowed),
+            bispinor=bool(bispinor),
+            recipe=tangential_recipe,
+        )
+        bank_scratch = float(equiv_m * n_rows * 16 * mu_raw * mu_raw)
+    stage_scratch = float(model.scratch_disk_bytes)
+    scratch_disk_tot = max(bank_scratch, stage_scratch)
+    scratch_disk = scratch_disk_tot if scratch_disk_tot > 0.0 else None
+    if bank_scratch > 0.0:
+        scratch_disk_kind = (
+            "streamed chi0/W bank + rank-local scratch"
+            if stage_scratch > bank_scratch else "streamed chi0/W bank"
+        )
+    elif stage_scratch > 0.0:
+        scratch_disk_kind = "ZDiskSpill/QDiskSpill/DiskPoleStore scratch"
+    else:
+        scratch_disk_kind = None
     min_p = None
     if budget_bytes > 0.0:
         def _peak_p(p: int) -> float:
@@ -2156,6 +2260,7 @@ def build_gw_memory_plan(
         scratch_disk_bytes=scratch_disk,
         disk_poles_bytes=(model.disk_poles_bytes if model.disk_poles_bytes > 0.0 else None),
         tile_bytes=tile,
+        scratch_disk_kind=scratch_disk_kind,
     )
 
 

@@ -199,6 +199,8 @@ def check_ordered_delivery(
     backend,
 ):
     """Apply the original signed passivity, held and full-moment equations to the delivered q/−q."""
+    from common import timing
+    from common.progress import LoopProgress
     from file_io.tangential_store import RoundReader, read_round_samples
     from gw.tangential_capacity import check_eigh_room
     from gw.tangential_directions import (
@@ -251,108 +253,118 @@ def check_ordered_delivery(
 
     budget.batch_width = width
     budget.retained_panels = tuple(a for m in models.values() for a in m)
-    with (
-        RoundReader(bank["path"], mesh_xy=mesh) as bank_reader,
-        RoundReader(moments["path"], mesh_xy=mesh) as moment_reader,
-    ):
-        for ids, real, _ in parent_rounds(len(partners), width):
-            budget.live(())
-            positive = stack(ids)
-            mates = [int(partners[q]) for q in ids]
-            partner = stack(mates)
-            budget.live((*positive, *partner))
-            pair_program = _pair(mesh, local).lower(positive, partner).compile()
-            price_round(
-                pair_program, mesh, ledger.price(ledger.entries[-1]), whole=local
-            )
-            signed = pair_program(positive, partner)
-            del partner
-            live = (*positive, *signed)
-            budget.live(live)
-            root, inverse, _ = response_coulomb_powers(
-                meta,
-                config,
-                mesh_xy=mesh,
-                bank_io=bank,
-                q_span=(ids[0], ids[real - 1] + 1),
-            )
-            del root
-            if local:
-                inverse = to_batch(
-                    face_rows(mesh, tuple(q - ids[0] for q in ids))(inverse)
+    delivery_rounds = parent_rounds(len(partners), width)
+    with timing.section("spole.ordered_delivery"):
+        _dprog = LoopProgress(
+            max(1, len(delivery_rounds)),
+            title="tangential ordered delivery checks",
+            item_name="round",
+            max_updates=min(max(1, len(delivery_rounds)), 10),
+        ).start()
+        with (
+            RoundReader(bank["path"], mesh_xy=mesh) as bank_reader,
+            RoundReader(moments["path"], mesh_xy=mesh) as moment_reader,
+        ):
+            for ids, real, _ in delivery_rounds:
+                budget.live(())
+                positive = stack(ids)
+                mates = [int(partners[q]) for q in ids]
+                partner = stack(mates)
+                budget.live((*positive, *partner))
+                pair_program = compiled_for(_pair(mesh, local), (positive, partner))
+                price_round(
+                    pair_program, mesh, ledger.price(ledger.entries[-1]), whole=local
                 )
-            live = (*live, inverse)
-            budget.live(live)
-            h = load(bank_reader, header, ids, ("Wc", "dWc_ds"), sample_ids=held_ids)
-            live = (*live, *h.values())
-            budget.live(live)
-            m = load(moment_reader, moment_header, ids, ("M0", "M1", "M2", "M3"))
-            live = (*live, *m.values())
-            budget.live(live)
-            n = int(meta.n_rmu_padded)
-            plan = (
-                budget.eigenplan(n)
-                if local
-                else face_eigh(mesh, n, room=memory.room(), backend=backend)
-            )
-            qi, _ = infinity_directions(
-                kernels,
-                m["M1"],
-                int(recipe["infinity_width"]),
-                eigh_plan=plan,
-                column_extent=column_extent,
-                multiplet_tol=recipe["multiplet_relative_tolerance"],
-            )
-            row = budget.plan(
-                positive[0].shape[-1], phase="model", sample_batch=len(nodes)
-            )
-            budget.live((*live, qi))
-            passive_rows, held_rows, _, defect_rows = check_round(
-                positive,
-                signed,
-                inverse,
-                (h["Wc"], h["dWc_ds"]),
-                (m["M1"], m["M3"]),
-                qi,
-                real=real,
-                nodes=nodes,
-                eta_ry=recipe["eta_ev"] / RYD_TO_EV,
-                mesh_xy=mesh,
-                eigh_plan=plan,
-                ordered=True,
-                room=lambda price: check_eigh_room(row, price),
-                admit_local=lambda executable: price_round(
-                    executable, mesh, ledger.price(ledger.entries[-1]), whole=True
-                ),
-            )
-            args = (signed, qi, tuple(m[f"M{i}"] for i in range(4)))
-            moment_program = compiled_for(_signed_moments(mesh, local), args)
-            price_round(
-                moment_program, mesh, ledger.price(ledger.entries[-1]), whole=local
-            )
-            norm_rows = np.asarray(moment_program(*args))
-            for slot, (q, mate) in enumerate(
-                zip(ids[:real], mates[:real], strict=True)
-            ):
-                passive, held, defects = jax.tree.map(
-                    lambda a: np.asarray(a)[slot : slot + 1],
-                    (passive_rows, held_rows, defect_rows),
+                signed = pair_program(positive, partner)
+                del partner
+                live = (*positive, *signed)
+                budget.live(live)
+                root, inverse, _ = response_coulomb_powers(
+                    meta,
+                    config,
+                    mesh_xy=mesh,
+                    bank_io=bank,
+                    q_span=(ids[0], ids[real - 1] + 1),
                 )
-                receipts[q]["delivered_signed_moments"] = _moment_receipt(
-                    norm_rows[slot]
+                del root
+                if local:
+                    inverse = to_batch(
+                        face_rows(mesh, tuple(q - ids[0] for q in ids))(inverse)
+                    )
+                live = (*live, inverse)
+                budget.live(live)
+                h = load(bank_reader, header, ids, ("Wc", "dWc_ds"), sample_ids=held_ids)
+                live = (*live, *h.values())
+                budget.live(live)
+                m = load(moment_reader, moment_header, ids, ("M0", "M1", "M2", "M3"))
+                live = (*live, *m.values())
+                budget.live(live)
+                n = int(meta.n_rmu_padded)
+                plan = (
+                    budget.eigenplan(n)
+                    if local
+                    else face_eigh(mesh, n, room=memory.room(), backend=backend)
                 )
-                _record_ordered_checks(
-                    receipts[q],
-                    q,
-                    mate,
-                    passive,
-                    held,
-                    defects,
-                    held_ids,
-                    gates,
-                    recipe,
+                qi, _ = infinity_directions(
+                    kernels,
+                    m["M1"],
+                    int(recipe["infinity_width"]),
+                    eigh_plan=plan,
+                    column_extent=column_extent,
+                    multiplet_tol=recipe["multiplet_relative_tolerance"],
                 )
-            del live, positive, signed, inverse, h, m, qi
+                row = budget.plan(
+                    positive[0].shape[-1], phase="model", sample_batch=len(nodes)
+                )
+                budget.live((*live, qi))
+                passive_rows, held_rows, _, defect_rows = check_round(
+                    positive,
+                    signed,
+                    inverse,
+                    (h["Wc"], h["dWc_ds"]),
+                    (m["M1"], m["M3"]),
+                    qi,
+                    real=real,
+                    nodes=nodes,
+                    eta_ry=recipe["eta_ev"] / RYD_TO_EV,
+                    mesh_xy=mesh,
+                    eigh_plan=plan,
+                    ordered=True,
+                    room=lambda price: check_eigh_room(row, price),
+                    admit_local=lambda executable: price_round(
+                        executable, mesh, ledger.price(ledger.entries[-1]), whole=True
+                    ),
+                )
+                args = (signed, qi, tuple(m[f"M{i}"] for i in range(4)))
+                moment_program = compiled_for(_signed_moments(mesh, local), args)
+                price_round(
+                    moment_program, mesh, ledger.price(ledger.entries[-1]), whole=local
+                )
+                norm_rows = np.asarray(moment_program(*args))
+                for slot, (q, mate) in enumerate(
+                    zip(ids[:real], mates[:real], strict=True)
+                ):
+                    passive, held, defects = jax.tree.map(
+                        lambda a: np.asarray(a)[slot : slot + 1],
+                        (passive_rows, held_rows, defect_rows),
+                    )
+                    receipts[q]["delivered_signed_moments"] = _moment_receipt(
+                        norm_rows[slot]
+                    )
+                    _record_ordered_checks(
+                        receipts[q],
+                        q,
+                        mate,
+                        passive,
+                        held,
+                        defects,
+                        held_ids,
+                        gates,
+                        recipe,
+                    )
+                del live, positive, signed, inverse, h, m, qi
+                _dprog.step()
+        _dprog.finish()
 
 
 def _record_ordered_checks(

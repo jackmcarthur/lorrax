@@ -1009,18 +1009,38 @@ def _extract_window_section(cfg, meta, extra: dict) -> dict:
             return int(getattr(meta, meta_attr))
         return None
 
+    b4_raw = _edge("b4", "b_id_4_user")
+    b4_log = int(b4_raw) if (b4_raw is not None and int(b4_raw) > 0) else None
+
+    def _logical_edge(name, user_attr, padded_attr):
+        if name in extra and extra[name] is not None:
+            val = int(extra[name])
+            return min(val, b4_log) if (b4_log is not None and val > b4_log) else val
+        if meta is not None:
+            u_val = getattr(meta, user_attr, None)
+            if u_val is not None and int(u_val) > 0:
+                val = int(u_val)
+                return min(val, b4_log) if (b4_log is not None and val > b4_log) else val
+            p_val = getattr(meta, padded_attr, None)
+            if p_val is not None:
+                val = int(p_val)
+                return min(val, b4_log) if (b4_log is not None and val > b4_log) else val
+        return None
+
     base = {
         "b0": _edge("b0", "b_id_0"),
         "b1": _edge("b1", "b_id_1"),
         "b2": _edge("b2", "b_id_2"),
         "b3": _edge("b3", "b_id_3"),
-        "b4": _edge("b4", "b_id_4_user"),
-        "b4_chi": _edge("b4_chi", "b_id_4_chi"),
-        "b4_sigma": _edge("b4_sigma", "b_id_4_sigma"),
+        "b4": b4_raw,
+        "b4_chi": _logical_edge("b4_chi", "b_id_4_chi_user", "b_id_4_chi"),
+        "b4_sigma": _logical_edge("b4_sigma", "b_id_4_sigma_user", "b_id_4_sigma"),
         "n_q_irr": int(extra["n_q_irr"]) if extra.get("n_q_irr") is not None else None,
         "q_irr_sha256": str(extra.get("q_irr_sha256") or ""),
     }
     for k, v in extra.items():
+        if k in ("b4_chi", "b4_sigma") and v is not None:
+            continue
         base[k] = v
     return _canon_json_value(base)
 

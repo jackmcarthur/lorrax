@@ -13,6 +13,7 @@ there is no local vendor or alternative eigensolver in this physics owner.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 import time
 
 import jax
@@ -23,8 +24,27 @@ from gw.tangential_directions import (_round_kernels, _sample_point, line_panel_
 from gw.tangential_reduction import ORIENTATION_PAIR_REFUSAL
 
 
+@lru_cache(maxsize=32)
+def _round_pole_rows_program(mesh_xy, real: int, width: int, slots: tuple[int, ...]):
+    """Cached single-round pole/count row extraction for round-by-round model writes."""
+    from gw.tangential_local import store_pole_rows
+    return store_pole_rows(mesh_xy, ((int(real), int(width)),), int(width), tuple(int(s) for s in slots))
+
+
+def _contiguous_q_spans(ids, real: int):
+    """Canonical contiguous ``(q0, q1, slot_tuple)`` spans for one constructor round."""
+    ordered_slots = sorted(range(int(real)), key=lambda slot: int(ids[slot]))
+    spans: list[list[int]] = []
+    for slot in ordered_slots:
+        if not spans or int(ids[slot]) != int(ids[spans[-1][-1]]) + 1:
+            spans.append([slot])
+        else:
+            spans[-1].append(slot)
+    return [(int(ids[s[0]]), int(ids[s[-1]]) + 1, tuple(s)) for s in spans]
+
+
 def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordered,
-                      odd_moments, nq, header=None):
+                      odd_moments, nq, header=None, stream_outputs: bool = False):
     """Resolve local or whole-mesh parent execution for one map's bank.
 
     The single admission the constructor applies before its first bank read,
@@ -57,7 +77,8 @@ def constructor_route(meta, config, recipe, *, mesh_xy, ledger, upstream, ordere
         sample_batch=len(recipe["fit_ids"]) - line_panel_count(recipe), parent_count=int(nq),
         column_extent=column_extent,
         ritz_budget=recipe.get("pole_budget") if ordered else None,
-        line_panel_counts=line_panel_counts, line_panel_span=line_panel_span)
+        line_panel_counts=line_panel_counts, line_panel_span=line_panel_span,
+        stream_outputs=bool(stream_outputs))
     return execution, receipt, column_extent, faces, moment_fields
 
 
@@ -205,10 +226,18 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         from gw.tangential_execution import (
             bank_line_panel_half_extents, constructor_side_upper_bound,
         )
+        common_tail = recipe.get('tail_compression', {}).get('policy') == 'common_trace'
+        ordered_spec = recipe.get('tail_compression', {}) if ordered else {}
+        ordered_tail = ordered_spec.get('policy') == 'ordered_nested'
+        # Stream each parent round straight to disk and release its factors immediately
+        # whenever no cross-round tail projection is active and target is file-backed.
+        stream_to_file = bool((not common_tail) and (not ordered_tail) and (residence is None))
+        store_header = None
         execution, execution_receipt, column_extent, selection_faces, moment_fields = constructor_route(
             meta, config, recipe, mesh_xy=mesh_xy, ledger=ledger, upstream=upstream,
             ordered=ordered, odd_moments=odd_moments,
-            nq=int(header['bank_shape']['nq']), header=header)
+            nq=int(header['bank_shape']['nq']), header=header,
+            stream_outputs=stream_to_file)
         # Line supports off the imaginary axis arrive as their stored states;
         # the dense fitted samples (imaginary axis) are selected per round.
         line_lo, line_hi = (int(v) for v in header["line_panels"]["sample_span"])
@@ -234,7 +263,6 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
         # A face plan waits for its room (face_eigh_room, below).
         eig = budget.eigenplan(n) if execution != 'face' else None
         receipts, factors, store_poles, store_counts, placed = {}, [], [], [], []
-        common_tail = recipe.get('tail_compression', {}).get('policy') == 'common_trace'
         required_counts, original_low_counts, parent_allowed = {}, {}, {}
         trim = {}
         if common_tail and not ordered:
@@ -243,8 +271,6 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 (*recipe["fit_ids"], *recipe["held_ids"]), bank.get("trim_input_gauge"),
                 bank.get("trim_coulomb_root_gauge"), gates["model_reciprocity"]["threshold"]["model_relative_max"])
 
-        ordered_spec = recipe.get('tail_compression', {}) if ordered else {}
-        ordered_tail = ordered_spec.get('policy') == 'ordered_nested'
         if ordered_tail:
             if not odd_moments:
                 raise ValueError('ordered_optical requires all four signed reference moments M0 through M3')
@@ -291,7 +317,20 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 face_check_bytes, face_reduction_bytes, face_ritz_carrier,
                 staged_eigh, staged_face_batch_width, staged_scalar_bytes, stage_width,
             )
+            from gw.tangential_recipe import tangential_room_pencil_cap
             keep_budget = recipe.get("pole_budget")
+            room_cap = tangential_room_pencil_cap(
+                n_mu=logical_n, ranks=int(mesh_xy.size),
+                budget_bytes=float(ledger.device_budget_bytes_per_rank),
+                ordered=ordered,
+                conservative_side=conservative_side,
+            )
+            if room_cap is not None:
+                pole_cap_lim = max(64, int(room_cap) // (2 if ordered else 1))
+                keep_budget = (
+                    pole_cap_lim if keep_budget is None
+                    else min(int(keep_budget), pole_cap_lim)
+                )
             infinity_cap = column_extent(max(1, int(recipe["infinity_width"])))
             face_carrier = face_ritz_carrier(mesh_xy, keep_budget)
             retained_bound = execution_receipt['retained_output_upper_bound_bytes_per_rank']
@@ -493,7 +532,9 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         infinity_width=infinity_width)
                     stage_prog = lambda w: face_reduction_bytes(
                         mesh_xy, int(w), rows=n, side=side,
-                        carrier=face_carrier if ordered else None)
+                        carrier=face_carrier if ordered else None,
+                        ordered=ordered,
+                    )
                     # Hold stage width constant across multi-round runs using the worst-case
                     # prior-output bound so every round shares one compiled stage shape.
                     stage_retained = (
@@ -939,15 +980,43 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                     # Keep this round in its solver layout until every physical q has voted.
                     factors.append(round_model[0][..., :width])
                     pair = tuple(a[..., :width] for a in round_model[1:])
+                    store_poles.append((pair, (int(real), int(width))))
+                    del pair
+                elif stream_to_file:
+                    # Stream this round straight to disk (mirroring tangential_sectors) and
+                    # release its device factors immediately so VRAM stays O(1 round) for large Q.
+                    round_factor = (
+                        face_rows(mesh_xy, tuple(range(real)), width)(round_model[0])
+                        if execution == 'face' else
+                        batch_to_face(mesh_xy, real=real, width=width)(round_model[0])
+                    )
+                    with phase("writer"):
+                        for q0_s, q1_s, span_slots in _contiguous_q_spans(ids, real):
+                            public_s = canonical_factors(mesh_xy, span_slots)(round_factor)
+                            poles_s, counts_s = _round_pole_rows_program(
+                                mesh_xy, int(real), int(width), span_slots,
+                            )((vectors[0],), (vectors[1],))
+                            k_host_s = np.asarray(counts[:real], dtype=np.int64)[list(span_slots)]
+                            store_header = write_tangential_model(
+                                output, public_s, poles_s, k_host_s, q_span=(q0_s, q1_s),
+                                meta=meta, tables=bank["tables"], recipe=recipe,
+                                receipts={
+                                    "identity": identity,
+                                    "q_receipts": [receipts[q] for q in range(q0_s, q1_s)],
+                                },
+                                ordered=ordered, device_counts=counts_s,
+                            )
+                            del public_s, poles_s, counts_s
+                    del round_factor
                 else:
                     factors.append(
                         face_rows(mesh_xy, tuple(range(real)), width)(round_model[0])
                         if execution == 'face' else
                         batch_to_face(mesh_xy, real=real, width=width)(round_model[0]))
                     pair = vectors
-                # The round's sorted poles stay on the device; the writer joins them there.
-                store_poles.append((pair, (int(real), int(width))))
-                del pair
+                    # The round's sorted poles stay on the device; the writer joins them there.
+                    store_poles.append((pair, (int(real), int(width))))
+                    del pair
                 store_counts.append(counts[:real])
                 placed += list(ids[:real])
                 del round_model, round_signed, qi, reductions, vectors
@@ -1110,39 +1179,46 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 column_extent=column_extent, backend=resolution.eigh_backend)
             ledger.live_stages = upstream
             del delivered
-    with phase("writer_stack"):
+    if stream_to_file:
         if sorted(placed) != list(range(nq)):
             raise ValueError(f"GATE tangential_rounds: got: parents {sorted(placed)}; want: each of {nq} parents once; why: one canonical store")
-        order = np.argsort(placed)
-        width = max(block.shape[-1] for block in factors)
-        public_b = canonical_factors(mesh_xy, tuple(int(i) for i in order))(*factors)
-        from gw.tangential_local import store_pole_rows
-        store_poles, store_device_counts = store_pole_rows(
-            mesh_xy, tuple(b for _, b in store_poles), int(width), tuple(int(i) for i in order))(
-            tuple(p for (p, _), _ in store_poles), tuple(a for (_, a), _ in store_poles))
-        budget.batch_width = nq
-        budget.retained_panels = ()
-        if execution == 'face':
-            budget.native_queries.setdefault(
-                ("eigh", ((nq, n, n),)),
-                int(distrib_la.eigh_stack_bytes(eig, (nq, n, n), np.complex128, phase="first")))
-        budget.plan(width, phase="model")
-        budget.live((public_b,))
-        factors = None
-    with phase("writer"):
         target, model_residence = output, dict(residence="file")
-        if residence is not None:
-            resident, model_residence = residence(nq, width)
-            if resident is not None:
-                target = resident
-                ledger.live_stages = (*ledger.live_stages, model_residence["stage"])
-        store_header = write_tangential_model(
-            target, public_b, store_poles,
-            np.concatenate(store_counts)[order], q_span=(0, nq), meta=meta, tables=bank["tables"], recipe=recipe,
-            receipts={"identity": identity, "q_receipts": [receipts[q] for q in range(nq)]}, ordered=ordered,
-            device_counts=store_device_counts)
+        budget.retained_panels = ()
         ledger.live_stages = upstream
-        del public_b
+    else:
+        with phase("writer_stack"):
+            if sorted(placed) != list(range(nq)):
+                raise ValueError(f"GATE tangential_rounds: got: parents {sorted(placed)}; want: each of {nq} parents once; why: one canonical store")
+            order = np.argsort(placed)
+            width = max(block.shape[-1] for block in factors)
+            public_b = canonical_factors(mesh_xy, tuple(int(i) for i in order))(*factors)
+            from gw.tangential_local import store_pole_rows
+            store_poles, store_device_counts = store_pole_rows(
+                mesh_xy, tuple(b for _, b in store_poles), int(width), tuple(int(i) for i in order))(
+                tuple(p for (p, _), _ in store_poles), tuple(a for (_, a), _ in store_poles))
+            budget.batch_width = nq
+            budget.retained_panels = ()
+            if execution == 'face':
+                budget.native_queries.setdefault(
+                    ("eigh", ((nq, n, n),)),
+                    int(distrib_la.eigh_stack_bytes(eig, (nq, n, n), np.complex128, phase="first")))
+            budget.plan(width, phase="model")
+            budget.live((public_b,))
+            factors = None
+        with phase("writer"):
+            target, model_residence = output, dict(residence="file")
+            if residence is not None:
+                resident, model_residence = residence(nq, width)
+                if resident is not None:
+                    target = resident
+                    ledger.live_stages = (*ledger.live_stages, model_residence["stage"])
+            store_header = write_tangential_model(
+                target, public_b, store_poles,
+                np.concatenate(store_counts)[order], q_span=(0, nq), meta=meta, tables=bank["tables"], recipe=recipe,
+                receipts={"identity": identity, "q_receipts": [receipts[q] for q in range(nq)]}, ordered=ordered,
+                device_counts=store_device_counts)
+            ledger.live_stages = upstream
+            del public_b
     with phase("return"):
         # Stage walls summed over the rounds (host clock; a stage that only
         # dispatches lends its device time to the next stage that reads back).

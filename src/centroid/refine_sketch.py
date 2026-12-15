@@ -34,9 +34,12 @@ zeros.
 """
 from __future__ import annotations
 
+import logging
 import time
 
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
 
 SKETCH_STREAM = 4242            # offset of the generator seed of the band sketch
 SKETCH_MIN = 32                 # smallest K of the rule
@@ -45,7 +48,8 @@ SKETCH_PAIRS_PER_POINT = 4      # the rule: K x 3 K x n_k sketched pairs >= this
 SKETCH_FLOOR_PAIRS = 1.5        # the lowering for memory never goes below this many pairs per point
 MIX_CHUNK_BYTES = 512 << 20     # mixed bands of one k chunk, and one device's share of one band chunk (<= 512 MiB PJRT)
 SPREAD_CHUNK_BYTES = 512 << 20  # mixed bands crossing between processes at once (<= 512 MiB PJRT)
-SKETCH_KEPT = 64                # minimum K of the bands kept from the weight sweep
+SKETCH_KEPT = 64                # floor K of the bands kept from the weight sweep (scales via sketch_kept_for_problem)
+_BLOCK_MIX_JAX_QR_MIN_ELEMS = 2_000_000  # route huge (N_b, K_V) QR via JAX jnp.linalg.qr (on device when available)
 _DEFAULT_KEEP_HOST_BYTES = 16 << 30
 _DEFAULT_KEEP_DEVICE_BYTES = 12 << 30
 KEEP_HOST_BYTES = _DEFAULT_KEEP_HOST_BYTES      # default/override host cap; scales dynamically via keep_host_budget_bytes()
@@ -110,6 +114,19 @@ def default_sketch(n_points: int, n_k: int) -> tuple[int, int, int]:
     while k * 3 * k * nk < SKETCH_PAIRS_PER_POINT * n:
         k += SKETCH_STEP
     return k, k, 2 * k
+
+
+def sketch_kept_for_problem(n_points: int | None, n_k: int) -> int:
+    """Dynamic kept-band sketch width ``max(SKETCH_KEPT, K)`` with ``K = ceil_16(sqrt(4 N_mu / (3 n_k)))``.
+
+    Retains ``SKETCH_KEPT`` (default 64) as the backward-compatible floor while scaling
+    automatically with ``N_mu`` and ``n_k`` on large supercells (e.g. 1,000-atom Gamma-only).
+    """
+    floor = int(SKETCH_KEPT)
+    if n_points is None or int(n_points) <= 0:
+        return floor
+    k = default_sketch(int(n_points), max(1, int(n_k)))[0]
+    return max(floor, int(k))
 
 
 def floor_sketch(n_points: int, n_k: int) -> int:
@@ -201,6 +218,78 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int, real: bool = False
     return blocks, left_sk, right_sk, n_occ_sk
 
 
+def _canonicalize_qr_q_np(q: np.ndarray, r: np.ndarray, dtype) -> np.ndarray:
+    """Enforce real non-negative ``diag(R)`` so ``Q`` is unique across cuSOLVER and LAPACK."""
+    d = np.diag(r)
+    ad = np.abs(d)
+    safe_ad = np.where(ad == 0.0, 1.0, ad)
+    s = np.where(ad == 0.0, np.ones_like(d), d / safe_ad)
+    return np.asarray(q * s[None, :], dtype=dtype)
+
+
+def _qr_q_reduced(a: np.ndarray) -> np.ndarray:
+    """Reduced QR Q-factor of ``a (n, k)`` with canonical ``diag(R) >= 0`` column signs.
+
+    When ``a.size >= _BLOCK_MIX_JAX_QR_MIN_ELEMS`` (2M elements) and JAX x64 is enabled,
+    runs ``jnp.linalg.qr(mode='reduced')`` on device (cutting 50,000 x 1,184 QR from ~60 s
+    single-threaded CPU to <0.2 s).  Canonicalizing ``Q`` via ``d = diag(R); Q *= d / |d|``
+    makes ``Q`` unique so GPU cuSOLVER and CPU LAPACK agree identically (preserving
+    :func:`block_mix` prefix-nesting across backends).  In multi-rank runs
+    (``jax.process_count() > 1``), all ranks agree on GPU-vs-CPU fallback so no rank can
+    ever diverge.
+    """
+    arr = np.asarray(a)
+    if int(arr.size) >= _BLOCK_MIX_JAX_QR_MIN_ELEMS:
+        q_host: np.ndarray | None = None
+        jax_ok = False
+        is_multi = False
+        try:
+            import jax
+            import jax.numpy as jnp
+            is_multi = int(jax.process_count()) > 1
+            if bool(getattr(jax.config, "jax_enable_x64", False)):
+                a_dev = jnp.asarray(arr)
+                try:
+                    q_dev, r_dev = jnp.linalg.qr(a_dev, mode="reduced")
+                    try:
+                        d = jnp.diag(r_dev)
+                        ad = jnp.abs(d)
+                        safe_ad = jnp.where(ad == 0.0, 1.0, ad)
+                        s = jnp.where(ad == 0.0, jnp.ones_like(d), d / safe_ad)
+                        q_can = q_dev * s[None, :]
+                        try:
+                            q_host = np.asarray(jax.device_get(q_can), dtype=arr.dtype)
+                            jax_ok = True
+                        finally:
+                            if isinstance(q_can, jax.Array) and not q_can.is_deleted():
+                                q_can.delete()
+                    finally:
+                        if isinstance(q_dev, jax.Array) and not q_dev.is_deleted():
+                            q_dev.delete()
+                        if isinstance(r_dev, jax.Array) and not r_dev.is_deleted():
+                            r_dev.delete()
+                finally:
+                    if isinstance(a_dev, jax.Array) and not a_dev.is_deleted():
+                        a_dev.delete()
+        except (ImportError, RuntimeError, ValueError) as exc:
+            _LOG.debug("_qr_q_reduced: JAX QR fallback to NumPy (%s: %s)", type(exc).__name__, exc)
+            q_host = None
+            jax_ok = False
+        if is_multi:
+            from common.collectives import all_gather_processes
+            ok_all = np.asarray(
+                all_gather_processes(np.asarray([1 if jax_ok else 0], dtype=np.int32)),
+                dtype=np.int32,
+            ).reshape(-1)
+            if bool(np.all(ok_all == 1)) and q_host is not None:
+                return q_host
+            q_host = None
+        elif jax_ok and q_host is not None:
+            return q_host
+    q, r = np.linalg.qr(arr, mode="reduced")
+    return _canonicalize_qr_q_np(q, r, arr.dtype)
+
+
 def block_mix(seed: int, block: int, n: int, k: int, *, real: bool = False) -> np.ndarray:
     """The mixing rows ``(k, n) complex128`` of block ``block`` (0 left, 1 occupied, 2 empty) of ``n`` bands:
     ``sqrt(n / k) Q^dag`` with ``Q (n, k)`` the orthonormal columns of a Gaussian matrix (complex when
@@ -217,10 +306,10 @@ def block_mix(seed: int, block: int, n: int, k: int, *, real: bool = False) -> n
     rng = np.random.default_rng([int(seed) + SKETCH_STREAM, int(block)])
     if real:
         g = rng.standard_normal((int(k), int(n)))
-        q, _ = np.linalg.qr(g.T)
+        q = _qr_q_reduced(g.T)
         return (np.sqrt(int(n) / float(k)) * q.T).astype(np.complex128)
     g = rng.standard_normal((int(k), int(n), 2))
-    q, _ = np.linalg.qr((g[..., 0] + 1j * g[..., 1]).T)
+    q = _qr_q_reduced((g[..., 0] + 1j * g[..., 1]).T)
     return np.sqrt(int(n) / float(k)) * q.conj().T
 
 

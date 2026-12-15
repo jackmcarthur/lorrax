@@ -2257,12 +2257,47 @@ def _trs_gram_schedule(nk: int, k_indices: list[int], trs_parent_h, trs_is_conj_
     return list(range(int(nk))), ar, np.zeros(int(nk), dtype=bool), ar, ar, np.zeros(int(nk), dtype=bool)
 
 
-def _subtile_count_allq(local_dim: int, ns: int, nk_trs: int, n_q_grp: int) -> int:
-    """Balanced subtile count ``n_sub`` keeping per-q subtile ``<= 128 MiB`` and all-q scratch ``<= 512 MiB``."""
+_ALLQ_SCRATCH_TIERS = (512 << 20, 1 << 30, 2 << 30, 4 << 30)
+
+
+def _quantize_allq_scratch_cap(room_bytes: float | int | None) -> int:
+    """Quantize ``0.10 * room_bytes`` down to ``{512 MiB, 1 GiB, 2 GiB, 4 GiB}`` (zero drift recompiles)."""
+    if room_bytes is None or not math.isfinite(float(room_bytes)) or float(room_bytes) <= 0.0:
+        return _ALLQ_SCRATCH_TIERS[0]
+    raw = int(0.10 * float(room_bytes))
+    chosen = _ALLQ_SCRATCH_TIERS[0]
+    for tier in _ALLQ_SCRATCH_TIERS:
+        if raw >= tier:
+            chosen = tier
+        else:
+            break
+    return chosen
+
+
+def _bucket_q_group_size(n_q_grp: int, max_q_bucket: int | None = None) -> int:
+    """Power-of-two bucket size ``1 << (n_q_grp - 1).bit_length()`` (capped at ``max_q_bucket`` if ``>= n_q_grp``)."""
+    nq_i = max(1, int(n_q_grp))
+    bucket = 1 << (nq_i - 1).bit_length()
+    if max_q_bucket is not None and int(max_q_bucket) >= nq_i:
+        bucket = min(bucket, int(max_q_bucket))
+    return bucket
+
+
+def _subtile_count_allq(
+    local_dim: int, ns: int, nk_trs: int, n_q_grp: int,
+    *, room_bytes: float | int | None = None,
+) -> int:
+    """Balanced subtile count ``n_sub`` keeping per-q subtile ``<= 128 MiB`` and all-q scratch bounded.
+
+    When ``room_bytes`` is supplied and positive, quantizes ``0.10 * room_bytes`` to
+    ``{512 MiB, 1 GiB, 2 GiB, 4 GiB}`` so dense k-grids (e.g. ``Fe 20^3``) avoid ``44x44``
+    GEMM starvation without mid-refinement XLA recompiles; defaults to ``512 MiB``.
+    """
     ld = max(1, int(local_dim))
     per_q_target = max(1, int(math.isqrt(max(1, _SUBTILE_BYTES // max(1, 16 * int(ns) * int(ns))))))
+    scratch_cap = _quantize_allq_scratch_cap(room_bytes)
     scratch_mult = max(1, (int(nk_trs) + 1) * int(ns) * int(ns) + int(n_q_grp))
-    scratch_target = max(1, int(math.isqrt(max(1, (512 << 20) // max(1, 16 * scratch_mult)))))
+    scratch_target = max(1, int(math.isqrt(max(1, scratch_cap // max(1, 16 * scratch_mult)))))
     target = min(per_q_target, scratch_target)
     if ld <= target:
         return 1
@@ -2492,11 +2527,16 @@ def _assemble_gram_group_allq(x_loc, kq_grp_h: np.ndarray, lam_grp_h: np.ndarray
                               *, mesh, left, right, n_log: int, n_pad: int, ns: int,
                               k_indices: list[int], trs_parent_h, trs_is_conj_h,
                               transposed: bool, n_gpu_res: int = 1, lower_only: bool = False,
-                              mb_eff: int | None = None, return_list: bool = False):
+                              mb_eff: int | None = None, return_list: bool = False,
+                              room_bytes: float | int | None = None,
+                              max_q_bucket: int | None = None):
     """Build ``G_q + lam_q I`` for ``q_grp`` in ONE subtile-outer TRS pass using Hermitian lower-triangle symmetry.
 
     * Computes ``P^L(k_trs), P^R(k_trs)`` ONCE per TRS ``k`` and ONLY evaluates ``bi >= bj`` subtiles on
       square meshes (cutting GEMMs nearly in half with 100% rank balance!).
+    * Power-of-two bucket-pads ``kq_grp_h`` / ``lam_grp_h`` along axis 0 (capped at ``max_q_bucket``) so
+      shrinking ``refresh_qs`` batches reuse ``<= ceil(log2(max_q)) + 1`` compiled XLA shapes while
+      ignoring padded slots ``iq >= n_q_grp`` in ``_write_subtile``.
     * Keeps ``n_gpu_res`` Grams (up to all ``n_q_grp`` when GPU HBM headroom allows) GPU-resident with zero
       D2H/H2D syncs, spilling only ``q_grp[n_gpu_res:]`` into ``QHostSpill``.
     * When ``lower_only=True`` and ``mb_eff < li`` (relabeled ``cusolverMpPotrf(CUBLAS_FILL_MODE_LOWER)``) or
@@ -2505,14 +2545,25 @@ def _assemble_gram_group_allq(x_loc, kq_grp_h: np.ndarray, lam_grp_h: np.ndarray
       assembled face is 100% full Hermitian.
     """
     n_q_grp = int(kq_grp_h.shape[0])
+    n_q_bucket = _bucket_q_group_size(n_q_grp, max_q_bucket)
+    if n_q_bucket > n_q_grp:
+        kq_pad_h = np.empty((n_q_bucket, int(kq_grp_h.shape[1])), dtype=np.int32)
+        kq_pad_h[:n_q_grp] = kq_grp_h
+        kq_pad_h[n_q_grp:] = kq_grp_h[-1:]
+        lam_pad_h = np.empty((n_q_bucket,), dtype=np.float64)
+        lam_pad_h[:n_q_grp] = lam_grp_h
+        lam_pad_h[n_q_grp:] = 1.0
+    else:
+        kq_pad_h = np.ascontiguousarray(kq_grp_h, dtype=np.int32)
+        lam_pad_h = np.ascontiguousarray(lam_grp_h, dtype=np.float64)
     n_res = max(1, min(n_q_grp, int(n_gpu_res)))
     nk = int(x_loc.shape[0])
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     li, lj = int(n_pad) // px, int(n_pad) // py
     k_idx_s, tp_h, tc_h, k_fwd_h, k_bwd_h, has_bwd_h = _trs_gram_schedule(nk, k_indices, trs_parent_h, trs_is_conj_h)
     nk_trs = len(k_idx_s)
-    nsi = _subtile_count_allq(li, ns, nk_trs, n_q_grp)
-    nsj = _subtile_count_allq(lj, ns, nk_trs, n_q_grp)
+    nsi = _subtile_count_allq(li, ns, nk_trs, n_q_bucket, room_bytes=room_bytes)
+    nsj = _subtile_count_allq(lj, ns, nk_trs, n_q_bucket, room_bytes=room_bytes)
     si, sj = -(-li // nsi), -(-lj // nsj)
     # Align square subtile edge to relabeled potrf block mb_eff so bi > bj boundaries never straddle blocks
     mb_i = int(mb_eff) if (px == py and mb_eff is not None and int(mb_eff) < li) else 0
@@ -2530,8 +2581,8 @@ def _assemble_gram_group_allq(x_loc, kq_grp_h: np.ndarray, lam_grp_h: np.ndarray
     kf_d = device_put_process_local_cached(k_fwd_h, rep)
     kb_d = device_put_process_local_cached(k_bwd_h, rep)
     hb_d = device_put_process_local_cached(has_bwd_h, rep)
-    kq_d = device_put_process_local_cached(np.ascontiguousarray(kq_grp_h, dtype=np.int32), rep)
-    lam_d = device_put_process_local(np.ascontiguousarray(lam_grp_h, dtype=np.float64), rep)
+    kq_d = device_put_process_local_cached(kq_pad_h, rep)
+    lam_d = device_put_process_local(lam_pad_h, rep)
 
     x_row_trs = x_col_trs = None
     g_res_list: list = []
@@ -2540,7 +2591,7 @@ def _assemble_gram_group_allq(x_loc, kq_grp_h: np.ndarray, lam_grp_h: np.ndarray
     try:
         x_row_trs, x_col_trs = _gram_gather_panels_program(mesh, n_pad, nk_trs)(x_loc, k_idx_d)
         sub_fn = _gram_subtile_allq_program(
-            mesh, left, right, n_log, n_pad, ns, nk_trs, n_q_grp, si, sj, transposed=transposed)
+            mesh, left, right, n_log, n_pad, ns, nk_trs, n_q_bucket, si, sj, transposed=transposed)
         mirror_fn = _gram_mirror_upper_program(mesh, transposed=transposed) if square_herm else None
         for iq in range(n_res):
             g_res_list.append(
@@ -5324,6 +5375,12 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                         pcg["u_ref"].pop(q, None)
 
                 idx = 0
+                static_room = setup.get("room")
+                allq_room = (
+                    static_room
+                    if (static_room is not None and float(static_room) > 0.0)
+                    else (gpu_room if gpu_room > 0.0 else None)
+                )
                 while idx < len(refresh_qs):
                     rem_qs = refresh_qs[idx:]
                     n_gpu_res = min(len(rem_qs), _gpu_res_count(rem_qs))
@@ -5342,6 +5399,8 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                         else:
                             break
                     g_width = max(1, min(len(rem_qs), n_gpu_res + n_host_spill))
+                    max_q_bkt = max(g_width, int(pcg.get("allq_max_g_width", g_width)))
+                    pcg["allq_max_g_width"] = max_q_bkt
                     grp = refresh_qs[idx:idx + g_width]
                     idx += g_width
                     n_gpu_grp = min(n_gpu_res, len(grp))
@@ -5353,6 +5412,8 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                         k_indices=src["k_indices"], trs_parent_h=trs_p_h, trs_is_conj_h=trs_c_h,
                         transposed=use_trans, n_gpu_res=n_gpu_grp, lower_only=use_trans,
                         mb_eff=mb_eff_allq, return_list=True,
+                        room_bytes=allq_room,
+                        max_q_bucket=max_q_bkt,
                     )
                     pcg["allq_gram_passes"] += 1
                     pcg["gram_gpu_res_q"] = int(pcg.get("gram_gpu_res_q", 0)) + n_gpu_grp

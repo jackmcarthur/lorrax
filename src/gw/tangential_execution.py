@@ -256,7 +256,8 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
                           cross_original_sides=None, cross_retained_side=None,
                           column_extent=lambda width: width, ritz_budget=None,
                           retain_span=False, carry=0,
-                          line_panel_counts=None, line_panel_span=None):
+                          line_panel_counts=None, line_panel_span=None,
+                          stream_outputs: bool = False):
     """Resolve local or whole-mesh execution once, before a constructor read.
 
     ``selection_faces`` counts the selection's resident [n,n] faces
@@ -299,8 +300,15 @@ def constructor_execution(meta, resolution, recipe, *, mesh, ledger, upstream,
     if pole_budget is None:
         pole_budget = int(meta.n_rmu)
     output_width = column_extent(max(1, int(pole_budget)))
+    # When the constructor streams each parent round straight to disk via
+    # write_tangential_model(..., q_span=(q0, q1)) and releases per-round
+    # factors immediately, at most one round (<= P parents) is retained live.
+    retained_parents = (
+        min(int(parent_count), int(mesh.size))
+        if stream_outputs else int(parent_count)
+    )
     retained_outputs = int(np.ceil(
-        16 * int(parent_count) * int(retained_output_families)
+        16 * retained_parents * int(retained_output_families)
         * int(meta.n_rmu_padded) * output_width / int(mesh.size)))
     carry = int(carry)
     def resident_preview(phase, **kwargs):
@@ -696,11 +704,46 @@ def _face_price(mesh, rows, width, side, phase, **terms):
     return FACE_PROGRAM_COPIES * int(price['terms_bytes_per_rank']['phase_dense_temporaries'])
 
 
-def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False):
-    """Price of ``face_parent_program`` for ``width`` parents of ``rows`` at a pencil
-    ``side``: an ordered pencil's kept span on ``carrier`` columns
-    (``face_ritz_carrier``), None (the relaxed tier) solving the whole side."""
-    return _face_price(mesh, rows, width, side, 'reduction', ritz_budget=carrier, retain_span=retain_span)
+def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False, ordered=None):
+    """Per-rank bytes of ``face_reduce_decoupled`` for ``width`` parents of ``rows`` at pencil ``side``.
+
+    Priced by the ``max`` across its sequential pure-GEMM stages (each held at
+    ``FACE_PROGRAM_COPIES`` for SUMMA collective staging) rather than summing all
+    stages into a monolithic ``2*(14*r^2 + 12*n*r)*16/P`` figure.
+    """
+    p = max(1, int(mesh.shape["x"]) * int(mesh.shape["y"]))
+    n = max(1, int(rows))
+    r = max(1, int(side))
+    w_par = max(1, int(width))
+    is_ordered = (carrier is not None or bool(retain_span)) if ordered is None else bool(ordered)
+    if is_ordered:
+        hvv = max(1, r // 2)
+        c = hvv if carrier is None else min(hvv, max(1, int(carrier)))
+        two = 2 * c
+        # Sequential pure-GEMM stages of _stage_programs:
+        #   Stage 1 (paired_members): 6*hvv^2 + 2*n*hvv (+ 2*n*r inputs)
+        #   Stage 2 (keep_stage): 2*two^2 + 2*c^2 + hvv*c + n*two
+        #   Stage 3 (paired_stage): 2*two^2 + n*two
+        #   Stage 4 (output_stage): n*r + n*two (+ r*span if retain_span)
+        s1 = 6 * hvv * hvv + 2 * n * hvv + 2 * n * r
+        s2 = 2 * two * two + 2 * c * c + hvv * c + n * two
+        s3 = 2 * two * two + n * two
+        s4 = n * r + n * two
+        if retain_span:
+            from gw.tangential_capacity import retained_span_columns
+            s4 += r * retained_span_columns(r, two)
+        stage_elems = max(s1, s2, s3, s4)
+    else:
+        kept = r if carrier is None else min(r, max(1, int(carrier)))
+        # Sequential pure-GEMM stages of _even_stage_programs:
+        #   Stage 1 (even_members): 3*r^2 + 3*n*r (pencil + packed panels)
+        #   Stage 2 (even_keep_stage): r*kept + 3*kept^2 + n*kept
+        #   Stage 3 (even_output_stage): kept^2 + 2*n*kept
+        s1 = 3 * r * r + 3 * n * r
+        s2 = r * kept + 3 * kept * kept + n * kept
+        s3 = kept * kept + 2 * n * kept
+        stage_elems = max(s1, s2, s3)
+    return FACE_PROGRAM_COPIES * (-(-16 * w_par * stage_elems // p))
 
 
 def face_cross_bytes(mesh, width, rows, sides, spans):
@@ -1180,7 +1223,9 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
             ordered=ordered, infinity_width=infinity_width)
         held_panels = -(-16 * w * (3 * n * int(side) + 5 * n * int(infinity_width)) // ranks)
         prog_1 = face_reduction_bytes(
-            mesh, 1, rows=n, side=side, carrier=carrier if ordered else None)
+            mesh, 1, rows=n, side=side, carrier=carrier if ordered else None,
+            ordered=ordered,
+        )
         red_row = ledger.preview(
             resident_bytes_per_rank=stacks_b + held_panels + prior_outputs + prog_1,
             workspace_bytes_per_rank=0, concurrent_with=upstream)

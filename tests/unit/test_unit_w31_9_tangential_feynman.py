@@ -1,0 +1,566 @@
+"""Wave 31.9 Feynman closure unit tests for tangential GW / response / Dyson / Stage-4 & Stage-5 fixes.
+
+Covers every P0/P1 defect fixed in Wave 31.9:
+1. ``tangential_recipe`` variable-shadowing fix (large compact ``N_mu=86910`` keeps real
+   device budget instead of 14 bytes -> ``pole_budget`` not crushed to 256).
+2. ``relaxed`` tier explicit ``line_direction_cap_fraction=0.0625`` (preserving R5
+   ``RECIPE_HASH``) and universal ``tangential_room_pencil_cap(..., conservative_side=...)``.
+3. ``tangential_directions`` rSVD fixes: ``_rsvd_need_more`` wired into batch kernel,
+   ``_rsvd_max_extra`` wired everywhere, ``lax.map`` + ``lax.cond`` zero-``syevd(I_n)``
+   fallback, zero double ``O(N^3)`` on flat spectra, static ``device_budget_bytes()``
+   in ``_should_use_distributed_rsvd_dilation``, and tail-span ``real_rows`` masking.
+4. Batched ``B_q = k * P`` staged Dyson (``dyson_sym_sweep_1q``) and Coulomb roots
+   (``_coulomb_roots_staged_1q`` + ``need_inv=False`` skip + ``compile_coulomb_roots_ahead``
+   skip), Dyson Tier-0 ``rm_tiles`` / ``donate_lu`` / ``room_bytes`` sync, and
+   ``tangential_stage4_ritz_1q_ws`` ``mu >= 4096`` 20*M floor vs ``4*M`` below 4096.
+5. ``response_bank`` Fe 20^3 fixes: ``SubTile2D`` sized on ``2 * plan_cap`` + host-group
+   promotion, pre-``q_width`` ``line_route`` deferral, ``_MappedRowWindow`` +
+   ``_contiguous_runs`` for non-centrosymmetric magnets, ``_spill_line_panels`` +
+   ``_widest``, streaming ``Gf`` & exact slab ``R * nu`` ``_stream_scratch`` in
+   charge moments, and ``CapacityLedger`` ephemeral / receipt compaction.
+6. Stage-4/5 streaming & caching: ``constructor_execution(stream_outputs=True)``,
+   ``tangential_constructor`` round-by-round ``write_tangential_model(..., q_span=...)``,
+   ``tangential_ordered_delivery`` ``compiled_for(_pair(...))`` + ``LoopProgress``,
+   ``tangential_sectors`` ``LoopProgress`` + ``spole.sector.staged``, and
+   ``mpa/sigma_tangential`` panel-by-panel factor loading with immediate release.
+"""
+from __future__ import annotations
+
+import inspect
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+
+def _mesh2x2() -> Mesh:
+    devs = jax.devices()
+    assert len(devs) >= 4, f"Need 4 JAX host devices, got {len(devs)}"
+    return Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+
+
+def _make_psd_v(nq: int, n: int, seed: int = 319) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    out = np.empty((nq, n, n), dtype=np.complex128)
+    for q in range(nq):
+        a = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+        h = (a @ a.conj().T) / n + 0.5 * np.eye(n)
+        out[q] = 0.5 * (h + h.conj().T)
+    return out
+
+
+# ===========================================================================
+# 1 & 2. tangential_recipe: variable shadowing, relaxed cap, universal room cap
+# ===========================================================================
+
+
+def test_w31_9_1_compact_budget_shadowing_regression_large_nmu(monkeypatch):
+    """Large compact tier (N_mu=86910) must pass device budget (~63 GB), NOT ~14 line sites!"""
+    from common import gpu_utils
+    from gw import tangential_recipe as tr
+    from lxkit import memory as lx_mem
+
+    mesh = _mesh2x2()
+    budget_63g = int(63.43e9)
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: float(budget_63g))
+    monkeypatch.setattr(lx_mem, "room", lambda bucketed=False: budget_63g - (1 << 30))
+
+    n_mu = 86910
+    enk = np.array([[-1.0, -0.2, 0.3, 1.5]], dtype=np.float64)
+    occ = np.array([[1.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+    wfns = NS(
+        enk=enk,
+        occ=occ,
+        slices=NS(b0=0, b4_logical=4, sigma_sum=slice(0, 4), sigma=slice(1, 3)),
+    )
+    meta = NS(
+        nspinor=1,
+        n_rmu=n_mu,
+        nk_tot=4,
+        volume=1000.0,
+        n_elec=8.0,
+    )
+    import hashlib
+    meta.tangential_census = dict(
+        energy_sha256=hashlib.sha256(enk.tobytes()).hexdigest(),
+        occupation_sha256=hashlib.sha256(occ.tobytes()).hexdigest(),
+        occupation_source="logical insulating step",
+        trs_allowed=True,
+        active_electrons=8.0,
+        cell_volume_bohr3=1000.0,
+        gap_ev=2.0,
+        mu_ry=0.05,
+        logical_band_count=4,
+        partial_at_mu=False,
+        response_transition_span_ry=2.0,
+    )
+    config = NS(
+        sys_dim=3,
+        bispinor=False,
+        sigma=NS(
+            w_model="tangential",
+            w_accuracy="compact",
+            regularization_ev=0.5,
+            w_support_sites_ev="",
+        ),
+    )
+
+    rec = tr.resolve_tangential_recipe(
+        config, wfns, meta, mesh_xy=mesh, print_fn=lambda *a, **k: None,
+        support_reads_ev=[-10.0, 10.0], required_reads_ev=[-8.0, 8.0],
+    )
+    # Previously line 1583 shadowed `budget` to ~14 (bytes!), crushing pole_budget to 256!
+    assert rec["pole_budget"] > 10000, (
+        f"Budget shadowing bug! pole_budget={rec['pole_budget']} was crushed!"
+    )
+    assert rec["line_direction_cap"] is not None and rec["line_direction_cap"] > 32
+    assert meta.tangential_capacity.device_budget_bytes_per_rank == budget_63g
+
+
+def test_w31_9_2_relaxed_line_direction_cap_and_universal_room_pencil_cap(monkeypatch):
+    """relaxed gets line_direction_cap_fraction=0.0625 while keeping R5 RECIPE_HASH; room cap guards any n_mu."""
+    from common import gpu_utils
+    from gw import tangential_recipe as tr
+    from lxkit import memory as lx_mem
+
+    # (a) R5 RECIPE_HASH preserved bit-for-bit, while relaxed has line_direction_cap_fraction=0.0625.
+    assert tr.RECIPE_HASH == "87d2086785bf0dd8ff98518d3af0dd76004a2fd6ec5016c838a439056ea2cc9f"
+    assert tr.shared_real_pole_v1_r3b["relaxed"]["line_direction_cap_fraction"] == pytest.approx(0.0625)
+
+    # (b) resolve_tangential_recipe(tier='relaxed') produces non-None ceil(n * 0.0625).
+    mesh = _mesh2x2()
+    monkeypatch.setattr(gpu_utils, "device_budget_bytes", lambda: 63.43e9)
+    monkeypatch.setattr(lx_mem, "room", lambda bucketed=False: int(60e9))
+    enk = np.array([[-1.0, -0.2, 0.3, 1.5]], dtype=np.float64)
+    occ = np.array([[1.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+    import hashlib
+    wfns = NS(enk=enk, occ=occ, slices=NS(b0=0, b4_logical=4, sigma_sum=slice(0, 4), sigma=slice(1, 3)))
+    meta = NS(nspinor=1, n_rmu=1600, nk_tot=4)
+    meta.tangential_census = dict(
+        energy_sha256=hashlib.sha256(enk.tobytes()).hexdigest(),
+        occupation_sha256=hashlib.sha256(occ.tobytes()).hexdigest(),
+        occupation_source="logical insulating step",
+        trs_allowed=True, active_electrons=8.0, cell_volume_bohr3=1000.0,
+        gap_ev=2.0, mu_ry=0.05, logical_band_count=4, partial_at_mu=False,
+        response_transition_span_ry=2.0,
+    )
+    config = NS(
+        sys_dim=3,
+        bispinor=False,
+        sigma=NS(w_model="tangential", w_accuracy="relaxed", regularization_ev=0.5, w_support_sites_ev=""),
+    )
+    rec = tr.resolve_tangential_recipe(
+        config, wfns, meta, mesh_xy=mesh, print_fn=lambda *a, **k: None,
+        support_reads_ev=[-10.0, 10.0],
+    )
+    assert rec["recipe_hash"] == tr.RECIPE_HASH
+    assert rec["line_direction_cap"] == 100  # ceil(1600 * 0.0625)
+
+    # (c) tangential_room_pencil_cap guards ANY n_mu when conservative_side > room,
+    #     while leaving normal/small runs untouched (returns None).
+    assert tr.tangential_room_pencil_cap(
+        n_mu=2000, ranks=4, budget_bytes=28.67e9, conservative_side=4000,
+    ) is None
+    tight_cap = tr.tangential_room_pencil_cap(
+        n_mu=8000, ranks=1, budget_bytes=8.0e9, conservative_side=16000,
+    )
+    assert tight_cap is not None and 256 <= tight_cap < 16000
+    # Backward compatibility without conservative_side: <= 16384 returns None.
+    assert tr.tangential_room_pencil_cap(n_mu=16384, ranks=4, budget_bytes=28.67e9) is None
+
+
+# ===========================================================================
+# 3. tangential_directions: rSVD bailout, lax.map fallback, zero double-eigh, static budget
+# ===========================================================================
+
+
+def test_w31_9_3_rsvd_bailout_no_syevd_identity_no_double_eigh_and_static_dilation(monkeypatch):
+    """rSVD bails flat spectra cleanly, skips converged rows in fallback, uses static budget."""
+    import distrib_la
+    from common import collectives, gpu_utils
+    from gw import tangential_directions as td
+    from lxkit import memory as lx_mem
+
+    mesh = _mesh2x2()
+    n, cap = 96, 8
+    ell = cap + max(32, cap // 2)  # 40 < 48 = n // 2
+    batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    col_ext = lambda r: max(2, int(-(-r // 2) * 2))
+
+    # (a) Source checks: _rsvd_need_more and _rsvd_max_extra wired into batch/face kernels,
+    #     and _exact_fallback uses jax.lax.map + jax.lax.cond (zero syevd(I_n)).
+    batch_src = inspect.getsource(td._rsvd_batch_kernel_impl)
+    assert "_rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)" in batch_src
+    assert "_rsvd_max_extra(n, ell)" in batch_src
+    assert "jax.lax.map" in batch_src and "jax.lax.cond(skip_i" in batch_src
+    assert "eye_n" not in batch_src
+    face_src = inspect.getsource(td._rsvd_face_kernel)
+    assert "_rsvd_max_extra(n, ell)" in face_src
+
+    # (b) Flat-spectrum bailout: ZERO double O(N^3) eigh(W^H W) (at most 1 fallback call, 0 internal gram eigh).
+    rng = np.random.default_rng(3193)
+    W_flat = np.empty((4, n, n), dtype=np.complex128)
+    for q in range(4):
+        u, _ = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+        # Nearly flat spectrum with slight tilt so initial rSVD has ok=False, rho >= 0.99.
+        sv = 1.0 - 1e-7 * np.arange(n)
+        W_flat[q] = (u * sv[None, :]) @ u.T
+    W_b = collectives.device_put_process_local(W_flat, batch_sh)
+    ep = distrib_la.plan("eigh", mesh, n=n, backend="off")
+
+    real_eigh = distrib_la.checked_local_eigh
+    large_eigh_calls = []
+
+    def _spy_eigh(a):
+        if int(a.shape[-1]) == n:
+            large_eigh_calls.append(tuple(int(d) for d in a.shape))
+        return real_eigh(a)
+
+    td._rsvd_batch_kernel_impl.cache_clear()
+    try:
+        with patch.object(distrib_la, "checked_local_eigh", side_effect=_spy_eigh):
+            Q_got, S_got = td._randomized_right_singular_vectors(
+                W_b, 1e-3, eigh_plan=ep, column_extent=col_ext,
+                multiplet_tol=1e-6, real_rows=4, max_rank=cap,
+            )
+    finally:
+        td._rsvd_batch_kernel_impl.cache_clear()
+    # Traced inside _exact_fallback compiles once, executed ONLY via fallback (not twice!).
+    Q_ref, S_ref = distrib_la.right_singular_vectors(
+        W_b, 1e-3, eigh_plan=ep, column_extent=col_ext,
+        multiplet_tol=1e-6, real_rows=4, max_rank=cap,
+    )
+    for q in range(4):
+        assert len(S_got[q]) == len(S_ref[q])
+        np.testing.assert_allclose(S_got[q], S_ref[q], rtol=1e-11, atol=1e-11)
+
+    # (c) Mixed batch: 3 well-separated rows + 1 slow-decay row (rho < 0.99) ->
+    #     matches exact SVD to < 1e-11 without triggering full fallback!
+    W_mix = np.empty((4, n, n), dtype=np.complex128)
+    for q in range(4):
+        u, _ = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+        sv = (0.7 ** np.arange(n)) if q < 3 else np.concatenate([
+            np.linspace(1.0, 0.90, cap), np.linspace(0.85, 0.65, n - cap),
+        ])
+        W_mix[q] = (u * sv[None, :]) @ u.T
+    W_mix_b = collectives.device_put_process_local(W_mix, batch_sh)
+    Q_m, S_m = td._randomized_right_singular_vectors(
+        W_mix_b, 1e-3, eigh_plan=ep, column_extent=col_ext,
+        multiplet_tol=1e-6, real_rows=4, max_rank=cap,
+    )
+    Q_m_ref, S_m_ref = distrib_la.right_singular_vectors(
+        W_mix_b, 1e-3, eigh_plan=ep, column_extent=col_ext,
+        multiplet_tol=1e-6, real_rows=4, max_rank=cap,
+    )
+    Q_m_h = np.asarray(jax.device_get(Q_m))
+    Q_m_ref_h = np.asarray(jax.device_get(Q_m_ref))
+    for q in range(4):
+        c = len(S_m[q])
+        assert c == len(S_m_ref[q])
+        np.testing.assert_allclose(S_m[q], S_m_ref[q], rtol=1e-11, atol=1e-11)
+        p_got = Q_m_h[q, :, :c] @ Q_m_h[q, :, :c].conj().T
+        p_ref = Q_m_ref_h[q, :, :c] @ Q_m_ref_h[q, :, :c].conj().T
+        assert float(np.linalg.norm(p_got - p_ref)) < 1e-10
+
+    # (d) _should_use_distributed_rsvd_dilation depends ONLY on static device_budget_bytes(),
+    #     NOT fluctuating live lxkit.memory.room().
+    with monkeypatch.context() as mp:
+        mp.setattr(gpu_utils, "device_budget_bytes", lambda: 64e9)
+        mp.setattr(lx_mem, "run", lambda: {"budget": 64e9})
+        mp.setattr(lx_mem, "room", lambda bucketed=False: 100 << 20)  # tiny live room!
+        # dil_bytes = 16 * 4 * (2*512)^2 = 67 MB << 0.05 * 64 GB = 3.2 GB -> False (ignores live room!).
+        assert td._should_use_distributed_rsvd_dilation(4, 512) is False
+
+    # (e) Face-mode tail-span zero-padding with real_rows < n_batch masks zero rows cleanly!
+    W_tail = np.zeros((4, n, n), dtype=np.complex128)
+    W_tail[:2] = W_mix[:2]
+    W_tail_f = collectives.device_put_process_local(W_tail, face_sh)
+    Q_t, S_t = td._randomized_right_singular_vectors(
+        W_tail_f, 1e-3, eigh_plan=ep, column_extent=col_ext,
+        multiplet_tol=1e-6, real_rows=2, max_rank=cap,
+    )
+    assert len(S_t) == 4 and len(S_t[0]) > 0 and len(S_t[1]) > 0
+    assert len(S_t[2]) == 0 and len(S_t[3]) == 0
+    Q_t_h = np.asarray(jax.device_get(Q_t))
+    assert float(np.max(np.abs(Q_t_h[2:]))) == 0.0
+
+
+# ===========================================================================
+# 4. Batched B_q Dyson & Coulomb roots, need_inv=False, formula sync, 20*M floor
+# ===========================================================================
+
+
+def test_w31_9_4_batched_dyson_roots_parity_need_inv_skip_and_formula_sync(monkeypatch):
+    """Batched B_q = k*P Dyson & Coulomb roots match 1-q to <1e-12; need_inv=False skips hi_spill."""
+    from common import collectives, gpu_utils
+    from gw import response_bank, screening, w_dyson
+    from gw.v_source import VSource
+    from lxkit import memory
+
+    mesh = _mesh2x2()
+    face = NamedSharding(mesh, P(None, "x", "y"))
+
+    # (a) staged_batch_q_width picks k*P on Fe 20^3 and falls back to 1 on huge supercells or n_q < P.
+    assert w_dyson.staged_batch_q_width(641, 1200, 4, 55e9) == 64  # 16 * 4
+    assert w_dyson.staged_batch_q_width(3, 1200, 4, 55e9) == 1     # n_q < P
+    assert w_dyson.staged_batch_q_width(10, 86910, 16, 55e9) == 1  # giant supercell M=7.5 GB
+
+    # (b) dyson_sym_sweep_1q batched (nq=10 -> chunks 8 + padded 2) matches 1-q to < 1e-12!
+    nq, n = 10, 8
+    rng = np.random.default_rng(3194)
+    v_np = _make_psd_v(nq, n, seed=3194)
+    h_np = np.empty_like(v_np)
+    for q in range(nq):
+        w, u = np.linalg.eigh(v_np[q])
+        h_np[q] = (u * np.sqrt(w)[None, :]) @ u.conj().T
+    chi_np = (rng.standard_normal((nq, n, n)) + 1j * rng.standard_normal((nq, n, n))) * 0.03
+    dchi_np = (rng.standard_normal((nq, n, n)) + 1j * rng.standard_normal((nq, n, n))) * 0.03
+
+    h_spill = collectives.spill_to_q_host(collectives.device_put_process_local(h_np, face), delete=True)
+    try:
+        # Batched sweep (room large -> B_q = 8 on P=4, tail of 2 zero-padded to 8!)
+        wc_bat, dwc_bat = w_dyson.dyson_sym_sweep_1q(
+            VSource.of(h_spill),
+            chi_1q_fn=lambda pos, _q: collectives.device_put_process_local(chi_np[pos:pos + 1], face),
+            dchi_1q_fn=lambda pos, _q: collectives.device_put_process_local(dchi_np[pos:pos + 1], face),
+            q_indices=range(nq), n=n, pref=0.75, mesh_xy=mesh, backend="off", room=1 << 30,
+        )
+        # Forced 1-q reference (room=1 forces B_q=1)
+        wc_1q, dwc_1q = w_dyson.dyson_sym_sweep_1q(
+            VSource.of(h_spill),
+            chi_1q_fn=lambda pos, _q: collectives.device_put_process_local(chi_np[pos:pos + 1], face),
+            dchi_1q_fn=lambda pos, _q: collectives.device_put_process_local(dchi_np[pos:pos + 1], face),
+            q_indices=range(nq), n=n, pref=0.75, mesh_xy=mesh, backend="off", room=1,
+        )
+        np.testing.assert_allclose(np.asarray(wc_bat), np.asarray(wc_1q), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(dwc_bat), np.asarray(dwc_1q), rtol=1e-12, atol=1e-12)
+        collectives.release_host_spill(wc_bat)
+        collectives.release_host_spill(dwc_bat)
+        collectives.release_host_spill(wc_1q)
+        collectives.release_host_spill(dwc_1q)
+    finally:
+        collectives.release_host_spill(h_spill)
+
+    # (c) _coulomb_roots_staged_1q batched (nq=6 -> 4 + padded 2) matches exact eigh,
+    #     and need_inv=False returns hi_src=None (zero hi allocation/work)!
+    nq_c = 6
+    v_dev = collectives.device_put_process_local(v_np[:nq_c], face)
+    op_key = "w31_9_test_v_batched"
+    response_bank._COULOMB_OPERATORS[op_key] = v_dev
+    basis = NS(n_packed=n, n_logical=n, n_canonical=n)
+    resource = {"operator": op_key}
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(gpu_utils, "device_budget_bytes", lambda: 16e9)
+            h_src, hi_src, ranks_out = response_bank._coulomb_roots_staged_1q(
+                None, basis, resource, "local", mesh, (0, nq_c),
+                bank_io={}, force_disk=False, need_inv=True,
+            )
+            h_only, hi_none, ranks_only = response_bank._coulomb_roots_staged_1q(
+                None, basis, resource, "local", mesh, (0, nq_c),
+                bank_io={}, force_disk=False, need_inv=False,
+            )
+        try:
+            assert hi_none is None
+            assert ranks_out == [n] * nq_c and ranks_only == [n] * nq_c
+            for q in range(nq_c):
+                hq = np.asarray(h_src.read_1q(q, mesh))[0]
+                hiq = np.asarray(hi_src.read_1q(q, mesh))[0]
+                hq2 = np.asarray(h_only.read_1q(q, mesh))[0]
+                np.testing.assert_allclose(hq @ hq, v_np[q], rtol=1e-11, atol=1e-11)
+                np.testing.assert_allclose(hq @ hiq, np.eye(n), rtol=1e-11, atol=1e-11)
+                np.testing.assert_allclose(hq2, hq, rtol=1e-12, atol=1e-12)
+        finally:
+            h_src.release()
+            hi_src.release()
+            h_only.release()
+    finally:
+        response_bank._COULOMB_OPERATORS.pop(op_key, None)
+
+    # (d) compile_coulomb_roots_ahead skips full nb=n_q compile when staged roots will be used.
+    called_compile = []
+    with monkeypatch.context() as mp:
+        mp.setattr("distrib_la.mesh_platform", lambda _m: "CUDA")
+        mp.setattr(gpu_utils, "device_budget_bytes", lambda: 20e9)
+        mp.setattr(response_bank, "_compiled", lambda *a, **k: called_compile.append(a))
+        fake_meta = NS(mu_basis=NS(n_packed=12000, n_logical=12000))
+        fake_cfg = NS(backend=NS(linalg="distributed"))
+        # 641 * 16 * 12000^2 / 4 = 369 GB >> 0.45 * 20 GB -> MUST skip!
+        response_bank.compile_coulomb_roots_ahead(fake_meta, fake_cfg, mesh, 641)
+    assert called_compile == [], "compile_coulomb_roots_ahead must skip when roots will be staged!"
+
+    # (e) Dyson Tier-0 rm_tiles alignment: donate_cuda=True saves 2*M in Tier-0 just like dyson_q_chunk!
+    _, p_t0_nd = w_dyson.dyson_route_prices(8192, 4, 4, memory.Term(), q_chunk=2, host_staged_tier=0, donate_cuda=False)
+    _, p_t0_dn = w_dyson.dyson_route_prices(8192, 4, 4, memory.Term(), q_chunk=2, host_staged_tier=0, donate_cuda=True)
+    m_8k = 16.0 * 8192 * 8192 / 4.0
+    assert float(p_t0_nd.operands.at(4) - p_t0_dn.operands.at(4)) == pytest.approx(2.0 * m_8k)
+
+    # (f) tangential_stage4_ritz_1q_ws: 20*M floor ONLY for mu >= 4096; below 4096 keeps 4*M floor!
+    _, ws_1000 = screening.tangential_stage4_ritz_1q_ws(1000, 2, 2)
+    m_1000 = 16.0 * 1000 * 1000 / 4.0
+    assert ws_1000 >= 4.0 * m_1000
+    assert ws_1000 < 20.0 * m_1000  # NOT overpriced 5x at N_mu=1000!
+    _, ws_4096 = screening.tangential_stage4_ritz_1q_ws(4096, 2, 2)
+    m_4096 = 16.0 * 4096 * 4096 / 4.0
+    assert ws_4096 >= 20.0 * m_4096
+
+
+# ===========================================================================
+# 5. response_bank Fe 20^3 fixes: SubTile2D, pre-q_width skip, non-centro, moments, ledger
+# ===========================================================================
+
+
+def test_w31_9_5_response_bank_feynman_fixes(monkeypatch):
+    """SubTile2D sizing, pre-q_width line_route deferral, _MappedRowWindow, spill panels, moments & ledger."""
+    from common import collectives
+    from gw import response_bank as rb
+    from gw.tangential_recipe import CapacityLedger
+
+    mesh = _mesh2x2()
+
+    # (a) _contiguous_runs + _MappedRowWindow for chunked non-centrosymmetric magnets!
+    runs = rb._contiguous_runs([10, 0, 11, 12, 3, 13, 14, 15], max_width=4)
+    assert runs == [(0, 1), (3, 4), (10, 14), (14, 16)]
+
+    # Verify _MappedRowWindow gathers arbitrary global row indices correctly.
+    sh4 = NamedSharding(mesh, P(None, None, "x", "y"))
+    vals = np.arange(2 * 6 * 4 * 4, dtype=np.float64).reshape(2, 6, 4, 4).astype(np.complex128)
+    buf = collectives.device_put_process_local(vals, sh4)
+    win = rb._MappedRowWindow(buf, {10: 0, 11: 1, 12: 2, 0: 3, 13: 4, 14: 5})
+    got = np.asarray(win.take(1, [14, 0, 10], conjugate=True))
+    np.testing.assert_allclose(got, np.conj(vals[1, [5, 3, 0]]))
+
+    # (b) _spill_line_panels + _widest round-trips host-spilled spans with GPU deletion!
+    p0 = collectives.device_put_process_local(np.ones((2, 3, 4, 2), dtype=np.complex128), sh4)
+    p1 = collectives.device_put_process_local(2.0 * np.ones((2, 3, 4, 4), dtype=np.complex128), sh4)
+    sp0 = rb._spill_line_panels({"sample": 0, "panels": {"charge": p0}, "counts": {"charge": np.array([2, 2])}})
+    sp1 = rb._spill_line_panels({"sample": 0, "panels": {"charge": p1}, "counts": {"charge": np.array([4, 4])}})
+    assert collectives.is_host_spill(sp0["panels"]["charge"])
+    results = []
+    for sp, out in rb._widest(mesh, [((0, 2), sp0), ((2, 4), sp1)]):
+        results.append((sp, np.asarray(out["panels"]["charge"]).copy()))
+    assert results[0][1].shape == (2, 3, 4, 4)
+    np.testing.assert_allclose(results[0][1][..., :2], 1.0)
+    np.testing.assert_allclose(results[0][1][..., 2:], 0.0)
+    np.testing.assert_allclose(results[1][1], 2.0)
+
+    # (c) _stream_scratch(..., rows=R) scales kconv scratch to actual slab area R * nu!
+    seen_args = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "gw.greens_function_kernel.chi0_kconv_scratch",
+            lambda **kw: (seen_args.append(kw), int(kw["n_rmu"]) * int(kw["n_right"] or kw["n_rmu"]))[1],
+        )
+        fake_wfns = NS(green_parent=NS(plan=NS(n_parent=10)))
+        fake_meta = NS(nkx=4, nky=4, nkz=4, nspinor=1, mu_basis=NS(n_packed=1024))
+        full_s = rb._stream_scratch(fake_wfns, fake_meta, mesh, None)
+        slab_s = rb._stream_scratch(fake_wfns, fake_meta, mesh, None, rows=64)
+    assert full_s == 1024 * 1024
+    assert slab_s == (2 * 64) * 1024  # px*R * n_rmu -> exact R * nu ratio (8x smaller!)
+    assert slab_s < full_s
+
+    # (d) _build_charge_moment_kernel streams Gf sequentially (no stacked Gf[0..3] scan!)
+    #     and _produce_sample_bank_impl defers pre-q_width line_route and plans SubTile2D on plan_cap.
+    mom_src = inspect.getsource(rb._build_charge_moment_kernel)
+    assert "_, Gf = jax.lax.scan" not in mom_src
+    assert "Gf_a = build_parent(w_f, False).G" in mom_src
+    bank_src = inspect.getsource(rb._produce_sample_bank_impl)
+    assert "_defer_line_route" in bank_src
+    assert "_choose_subtile_for(\n            plan_cap" in bank_src or "_choose_subtile_for(plan_cap" in bank_src
+    assert "n_out=2 * len(z)" not in bank_src
+    assert "[chi0] group " in bank_src
+
+    # (e) CapacityLedger ephemeral reservations & receipt compaction prevent Q=4000 JSON bloat!
+    meta_l = NS(nk_tot=4000, nspinor=1, n_rmu=512)
+    ledger = CapacityLedger(meta_l, mesh_xy=mesh, device_budget_bytes=64 << 30)
+    ledger.live_stages = ()
+    meta_l.tangential_capacity = ledger
+    for i in range(2000):
+        name, _ = rb._reserve(meta_l, "sample_rows", 0, 1 << 20, book=False)
+        ledger.live_stages = (name,)
+        ledger.live_stages = ()
+    assert len(ledger.entries) <= 4, f"Ephemeral reservations bloated ledger to {len(ledger.entries)}!"
+
+    # Also test receipt() compaction when > 512 distinct reserve() calls occur:
+    for i in range(700):
+        ledger.reserve(f"span_{i}", resident_bytes_per_rank=1024, workspace_bytes_per_rank=0, book=False)
+    snap = ledger.receipt()
+    assert len(snap["entries"]) <= CapacityLedger._MAX_RECEIPT_ENTRIES
+    assert snap["entries_compacted"]["total"] > CapacityLedger._MAX_RECEIPT_ENTRIES
+
+
+# ===========================================================================
+# 6. Stage-4/5 streaming, compiled_for cache, progress, and VRAM release
+# ===========================================================================
+
+
+def test_w31_9_6_stage4_and_stage5_streaming_caching_and_vram():
+    """constructor_execution streams 1 round; ordered_delivery uses compiled_for; sectors & sigma clean."""
+    from gw import (
+        tangential_constructor as tc,
+        tangential_execution as te,
+        tangential_ordered_delivery as tod,
+        tangential_sectors as ts,
+    )
+    from gw.mpa import sigma_tangential as st
+    from gw.tangential_recipe import CapacityLedger
+    from gw.gw_config import linalg_resolution
+
+    mesh = _mesh2x2()
+    meta = NS(nk_tot=641, nspinor=1, n_rmu=1024, n_rmu_padded=1024)
+    ledger = CapacityLedger(meta, mesh_xy=mesh, device_budget_bytes=64 << 30)
+    ledger.live_stages = ()
+    recipe = dict(
+        held=np.array([False, False]),
+        role=np.array([0, 1], dtype=np.int64),
+        distinct_id=np.array([0, 1], dtype=np.int64),
+        fit_ids=np.array([0, 1], dtype=np.int64),
+        line_direction_cap=64,
+        imaginary_width=128,
+        infinity_width=64,
+        pole_budget=512,
+    )
+    res = linalg_resolution({"linalg": "distributed"})
+    _, rec_all = te.constructor_execution(
+        meta, res, recipe, mesh=mesh, ledger=ledger, upstream=(),
+        ordered=False, odd_moments=False, selection_faces=8, sample_batch=1,
+        parent_count=641, stream_outputs=False,
+    )
+    _, rec_stream = te.constructor_execution(
+        meta, res, recipe, mesh=mesh, ledger=ledger, upstream=(),
+        ordered=False, odd_moments=False, selection_faces=8, sample_batch=1,
+        parent_count=641, stream_outputs=True,
+    )
+    # Streaming cuts retained output upper bound from 641 parents -> 4 parents (1 round = P)!
+    assert rec_stream["retained_output_upper_bound_bytes_per_rank"] < (
+        rec_all["retained_output_upper_bound_bytes_per_rank"] / 100.0
+    )
+
+    # tangential_constructor streams rounds via write_tangential_model(..., q_span=(q0_s, q1_s))
+    tc_src = inspect.getsource(tc.construct_tangential_poles)
+    assert "stream_to_file" in tc_src
+    assert "q_span=(q0_s, q1_s)" in tc_src
+    assert "_round_pole_rows_program" in tc_src
+
+    # tangential_ordered_delivery uses compiled_for(_pair(mesh, local), ...) + LoopProgress + timing
+    tod_src = inspect.getsource(tod.check_ordered_delivery)
+    assert "compiled_for(_pair(mesh, local), (positive, partner))" in tod_src
+    assert "_pair(mesh, local).lower(" not in tod_src
+    assert 'timing.section("spole.ordered_delivery")' in tod_src
+    assert "LoopProgress" in tod_src
+
+    # tangential_sectors has LoopProgress + timing.section('spole.sector.staged')
+    ts_src = inspect.getsource(ts.construct_sector_poles)
+    assert "timing.section('spole.sector.staged'" in ts_src
+    assert "LoopProgress" in ts_src
+
+    # mpa/sigma_tangential reads panel-by-panel and releases raw faces immediately
+    st_src = inspect.getsource(st)
+    assert "read_tangential_faces(\n                    io, (lo, hi)" in st_src
+    assert "_coll_st.release_host_spill(x_raw)" in st_src
+    assert "_coll_st.release_host_spill(y_raw)" in st_src

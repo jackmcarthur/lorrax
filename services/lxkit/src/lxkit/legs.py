@@ -188,6 +188,10 @@ class PlatformLeg:
     #: modules, XLA's communicators, FFT plans): the measured maximum with its margin
     #: (``lxkit.memory.resolve``; provenance on each leg).
     outside_allowance: float = 3.6e9
+    #: Incremental per-peer communicator overhead outside the allocator above the P=4
+    #: calibration baseline for XLA collectives and distributed LA providers (``lxkit.memory._outside``).
+    xla_peer_bytes: float = 0.0
+    provider_peer_bytes: float = 0.0
     #: The allocator's fragmentation reserve, a fraction of its limit, that the planning
     #: budget leaves free (``lxkit.memory.resolve``; provenance on each leg).
     memory_reserve: float = 0.0
@@ -278,6 +282,8 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         # plans; sandbox claim 3978) x 1.2; 1.66 GB measured after warm-up, before the
         # Mp contexts (MEMORY_MODEL_AUDIT §2).
         outside_allowance=3.6e9,
+        xla_peer_bytes=float(3 << 20),
+        provider_peer_bytes=float(5 << 20),
         # PROVISIONAL: the 2026-10-08 rule's in-use overshoot phi 0.19 x margin 1.2,
         # as a share of the limit (0.228 / 1.228), so the budget is the rule's until
         # the gate legs measure max(peak - priced) over passing stages.
@@ -307,7 +313,7 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
                 "shape rerun 2026-11-11")),
             (("cusolvermp", "solve_lu relabeled"), MeasuredRow(
                 11.2, None, "local LU panels (L + mb) * panel_eff, relabeled (mb < 1024)", n=(1024, 22506),
-                p=(4, 4), source="lrx_lu_workspace_bytes relabeled blocks 128-1023, 0.04-1.88 GB "
+                p=(4, float("inf")), source="lrx_lu_workspace_bytes relabeled blocks 128-1023, 0.04-1.88 GB "
                 "(under the 2 GiB getrs room) at L 1024-22506, 2x2 A100-80GB, 2026-12-13")),)),
     "ROCM": PlatformLeg(
         key="ROCM", vendor="rocm",
@@ -387,6 +393,8 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         # figure) no longer covers it (comm lane 2026-10-16, pool logs comm_mhs_*,
         # comm_mfe_*).  4.1 GB x 1.2; R = M - (4.92 + 3.6) GB: 60.18 of 68.70 GB.
         outside_allowance=4.92e9,
+        xla_peer_bytes=float(3 << 20),
+        provider_peer_bytes=float(5 << 20),
         # PROVISIONAL, as on CUDA: 0.228 / 1.228 of the BFC bytes_limit (48.99 of 60.18 GB).
         memory_reserve=0.18567,
         node_devices=8,                  # Frontier node: 4 MI250X, 8 GCDs

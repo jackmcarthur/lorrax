@@ -38,6 +38,7 @@ def resolve_device_budget_gb(deck_gb: float = 0.0, linalg: str = "local") -> flo
     import jax
     from lxkit import memory
     available = None
+    outside_reader = None
     if jax.default_backend() == "cpu":
         processes = _processes_on_this_node()
         total, outside = (_meminfo_gb("MemTotal") or 0.0) * 1e9 / processes, 0
@@ -47,8 +48,10 @@ def resolve_device_budget_gb(deck_gb: float = 0.0, linalg: str = "local") -> flo
         from runtime.xla_memory import device_total_bytes, outside_pool_bytes
         ordinal = int(getattr(jax.local_devices()[0], "local_hardware_id", 0) or 0)
         total, outside = device_total_bytes(ordinal), outside_pool_bytes(ordinal)
+        outside_reader = lambda o=ordinal: outside_pool_bytes(o)
     return memory.resolve(float(deck_gb or 0.0) * 1e9, str(linalg), total=total,
                           outside=outside, available=available,
+                          outside_reader=outside_reader,
                           agree=minimum_process_budget_gb) / 1e9
 
 
@@ -216,6 +219,21 @@ def get_host_memory_available_gb() -> float | None:
     divides it among them.
     """
     return _meminfo_gb('MemAvailable')
+
+
+def statvfs_free_bytes(directory) -> int | None:
+    """Available non-root bytes (``f_bavail * f_frsize``) on ``directory``'s filesystem."""
+    probe = os.path.abspath(os.fspath(directory))
+    while not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        st = os.statvfs(probe)
+        return int(st.f_bavail) * int(st.f_frsize)
+    except OSError:
+        return None
 
 
 def local_ranks_per_node() -> int | None:

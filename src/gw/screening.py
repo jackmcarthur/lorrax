@@ -242,6 +242,87 @@ def _screening_host_bytes(
     return v_live * float(qm_bytes) + chi0_live
 
 
+def tangential_resident_peak_bytes(
+    *,
+    n_mu: int,
+    n_q: int,
+    ranks: int,
+    F_bytes: float,
+    qwidth: int | None = None,
+    lu_ws_bytes: float = 0.0,
+    contexts_bytes: float = 0.0,
+) -> tuple[float, float, float]:
+    """Single source of truth for per-rank ``(M, QM, resident_peak)`` in tangential screening.
+
+    Decoupled from GN-PPM's all-q Dyson formula (which holds ``2*QM + W0 + Wci``):
+    tangential screening holds ``H`` (``QM``) + ``F`` + one sample's ``qwidth``
+    ``(chi, dchi)`` pair (``2 * qwidth * M``) + solve workspace
+    ``max(lu_ws(1), 2 * M)`` + native contexts ``ctx``.
+    """
+    ranks_i = max(1, int(ranks))
+    n_mu_i = max(0, int(n_mu))
+    n_q_i = max(1, int(n_q))
+    M = 16.0 * float(n_mu_i) * float(n_mu_i) / float(ranks_i)
+    QM = float(n_q_i) * M
+    F = max(0.0, float(F_bytes))
+    lu = max(0.0, float(lu_ws_bytes))
+    ctx = max(0.0, float(contexts_bytes))
+    qw = n_q_i if qwidth is None else max(1, min(n_q_i, int(qwidth)))
+    peak = QM + F + float(2 * qw) * M + max(lu, 2.0 * M) + ctx
+    return M, QM, peak
+
+
+def tangential_coulomb_roots_resident_peak(
+    *,
+    n_mu: int,
+    n_q: int,
+    ranks: int,
+    F_bytes: float,
+    lu_ws_bytes: float = 0.0,
+    contexts_bytes: float = 0.0,
+) -> tuple[float, float, float]:
+    """Shared per-rank ``(M, QM, resident_peak)`` for batched tangential Coulomb roots.
+
+    Returns ``F + QM + 4 * M + lu_ws + ctx`` (single resident Coulomb stack ``QM``
+    plus 4-tile eigen-root scratch, vendor workspace, and native contexts).
+    """
+    ranks_i = max(1, int(ranks))
+    n_mu_i = max(0, int(n_mu))
+    n_q_i = max(1, int(n_q))
+    M = 16.0 * float(n_mu_i) * float(n_mu_i) / float(ranks_i)
+    QM = float(n_q_i) * M
+    F = max(0.0, float(F_bytes))
+    lu = max(0.0, float(lu_ws_bytes))
+    ctx = max(0.0, float(contexts_bytes))
+    peak = F + QM + 4.0 * M + lu + ctx
+    return M, QM, peak
+
+
+def tangential_stage4_ritz_1q_ws(mu: int, px: int, py: int) -> tuple[int, float]:
+    """Shared Stage 4 (tangential pole fit) ``(r_est, ritz_1q_ws)`` per-rank bytes.
+
+    Used by both :mod:`gw.tangential_screening` (runtime ``vacate_psi_faces_for_class2``)
+    and :mod:`common.memory_plan` so the empirical ``20 * M`` floor for ``mu > 256``
+    (stacked multi-frequency Gram + passivity ``eigh`` lower bound) is identical
+    in planner and runtime.
+    """
+    mu_i = max(1, int(mu))
+    px_i, py_i = max(1, int(px)), max(1, int(py))
+    ranks = px_i * py_i
+    m_bytes = 16.0 * float(mu_i) * float(mu_i) / float(ranks)
+    r_est = (
+        mu_i if mu_i <= 256
+        else min(mu_i, max(64, (mu_i // 4 // max(px_i, py_i)) * max(px_i, py_i)))
+    )
+    r_est = max(1, int(r_est))
+    ritz_1q_ws = float((4 * r_est * r_est + 2 * mu_i * r_est) * 16) / float(ranks) + float(32 << 20)
+    if mu_i >= 4096:
+        ritz_1q_ws = max(ritz_1q_ws, 20.0 * m_bytes)
+    elif mu_i > 256:
+        ritz_1q_ws = max(ritz_1q_ws, 4.0 * m_bytes)
+    return r_est, float(ritz_1q_ws)
+
+
 def _estimate_resident_peak(
     *,
     n_mu: int,
@@ -254,13 +335,20 @@ def _estimate_resident_peak(
     mode_s: str,
     trs_allowed: bool,
     persist_w0: bool,
+    lu_ws_1q_bytes: float | None = None,
+    qwidth: int | None = None,
 ) -> tuple[float, float, float]:
     """Single source of truth for per-rank ``(M, QM, resident_peak)`` bytes (Iceberg #3)."""
+    if mode_s == "tangential":
+        lu_1q = lu_ws_res_bytes if lu_ws_1q_bytes is None else lu_ws_1q_bytes
+        return tangential_resident_peak_bytes(
+            n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F_bytes,
+            qwidth=qwidth, lu_ws_bytes=lu_1q, contexts_bytes=contexts_bytes,
+        )
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
     n_q_i = max(1, int(n_q))
     is_ppm = mode_s in ("gn_ppm", "hl_ppm")
-    is_tangential = (mode_s == "tangential")
     M = 16.0 * float(n_mu_i) * float(n_mu_i) / float(ranks_i)
     QM = float(n_q_i) * M
     F = max(0.0, float(F_bytes))
@@ -281,8 +369,7 @@ def _estimate_resident_peak(
     resident_fit = (
         ((3.5625 if trs_allowed else 4.5625) * QM + F + M) if is_ppm else 0.0
     )
-    resident_roots = (3.0 * QM + F) if is_tangential else 0.0
-    resident_peak = max(resident_dyson, resident_persist, resident_fit, resident_roots)
+    resident_peak = max(resident_dyson, resident_persist, resident_fit)
     return M, QM, resident_peak
 
 
@@ -373,10 +460,12 @@ def screening_host_staging_plan(
     M_est = 16.0 * float(n_mu_i) * float(n_mu_i) / float(ranks_i)
     QM_est = float(n_q_i) * M_est
 
+    is_cuda_plat = str(platform or "").strip().upper() == "CUDA"
     qc = (max(1, min(n_q_i, int(qc_res))) if qc_res is not None
           else dyson_q_chunk(
               n_mu_i, n_q_i, ranks_i, budget, contexts=ctx,
               allocator_room=max(0.0, budget - 2.0 * QM_est - F),
+              donate_lu=is_cuda_plat,
           ))
     lu_res = max(0.0, float(lu_ws_res_bytes))
     lu_t2 = lu_res if lu_ws_t2_bytes is None else max(0.0, float(lu_ws_t2_bytes))
@@ -384,6 +473,7 @@ def screening_host_staging_plan(
         n_mu=n_mu_i, n_q=n_q_i, ranks=ranks_i, F_bytes=F, qc_res=qc,
         lu_ws_res_bytes=lu_res, contexts_bytes=ctx,
         mode_s=mode_s, trs_allowed=trs_allowed, persist_w0=persist_w0,
+        lu_ws_1q_bytes=lu_t2,
     )
     slab_cap = float(256 << 20)
     persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
@@ -395,7 +485,6 @@ def screening_host_staging_plan(
     #     Static / Tangential: max(4.0*M + lu_t2, 4.0*M + min(2.0*M, 256 MiB))
     #     Probe (PPM, V_c kept live): 5.0*M + lu_t2
     panel_cap_t2 = min(2.0 * M, slab_cap)
-    is_cuda_plat = str(platform or "").strip().upper() == "CUDA"
     if is_cuda_plat:
         dyson_t2_core = max(3.0 * M + lu_t2, 3.0 * M + panel_cap_t2)
     else:
@@ -742,6 +831,7 @@ def screening_host_staging_plan_for_run(
     qc_res = dyson_q_chunk(
         n_mu, n_q, ranks, dyson_budget, contexts=float(ctx_term.fixed),
         allocator_room=alloc_room_res,
+        donate_lu=(str(platform).upper() == "CUDA"),
     )
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
 
@@ -791,6 +881,7 @@ def screening_host_staging_plan_for_run(
         n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F_bytes, qc_res=qc_res,
         lu_ws_res_bytes=_lu_ws_res, contexts_bytes=ctx_bytes,
         mode_s=mode_s, trs_allowed=trs_allowed, persist_w0=persist_w0,
+        lu_ws_1q_bytes=_lu_ws_t2,
     )
     _will_stage_run, _ = _should_host_stage(
         eligible=_eligible_run,
@@ -5418,6 +5509,9 @@ __all__ = [
     "_supports_host_staged_screening",
     "ScreeningRequest",
     "ScreeningHostStagingPlan",
+    "tangential_resident_peak_bytes",
+    "tangential_coulomb_roots_resident_peak",
+    "tangential_stage4_ritz_1q_ws",
     "screening_host_staging_plan",
     "screening_host_staging_plan_for_run",
     "should_vacate_psi_faces_for_class2",

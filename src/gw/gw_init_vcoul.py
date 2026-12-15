@@ -587,11 +587,22 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
     if is_disk_spill(V_full):
         if rows_tuple == tuple(range(int(V_full.shape[0]))):
             return V_full, tables
+        _v_sdir = (
+            getattr(V_full, "scratch_dir", None)
+            or getattr(V_full, "_scratch_dir", None)
+            or getattr(getattr(V_full, "_scratch", None), "scratch_dir", None)
+            or (
+                os.path.dirname(os.path.abspath(os.fspath(V_full.path)))
+                if getattr(V_full, "path", None)
+                else None
+            )
+            or getattr(meta, "tmp_dir", None)
+        )
         selected_disk = allocate_q_disk_spill(
             (len(rows_tuple), *tuple(int(s) for s in V_full.shape[1:])),
             V_full.dtype,
             V_full.sharding,
-            scratch_dir=getattr(V_full, "scratch_dir", None),
+            scratch_dir=_v_sdir,
             tag="vq_sel",
         )
         try:
@@ -738,9 +749,20 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
             )
         )
         if _use_disk_pack:
+            _vs_sdir = (
+                getattr(V_selected, "scratch_dir", None)
+                or getattr(V_selected, "_scratch_dir", None)
+                or getattr(getattr(V_selected, "_scratch", None), "scratch_dir", None)
+                or (
+                    os.path.dirname(os.path.abspath(os.fspath(V_selected.path)))
+                    if getattr(V_selected, "path", None)
+                    else None
+                )
+                or getattr(meta, "tmp_dir", None)
+            )
             packed_host = allocate_q_disk_spill(
                 (nq, n_packed, n_packed), v_dtype, v_sh,
-                scratch_dir=getattr(V_selected, "scratch_dir", None),
+                scratch_dir=_vs_sdir,
                 tag="vq_packed",
             )
         else:

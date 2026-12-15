@@ -18,6 +18,7 @@ covariant under the space group.
 same fH on a fine grid for the BSE.  The CLI is ``bandstructure.htransform``.
 """
 import hashlib
+import math
 import os
 import time
 from functools import partial
@@ -335,10 +336,10 @@ def _orbit_kmeans_from_density(wfn, rho_window: np.ndarray, n_points: int,
                                mesh_xy: Mesh | None) -> np.ndarray:
     """Orbit-closed density-weighted k-means directly on ``rho_window``
     (supports isolated upper manifolds ``b0 > 0`` without GW's b0==0 gate)."""
-    import math
     import symmetry_maps
     from centroid.charge_density import symmetrize_on_grid
     from centroid.kmeans_isdf import (
+        _decide_init_method,
         _restore_orbit_pool,
         snap_centroids_to_grid,
         weighted_kmeans_jax,
@@ -354,12 +355,16 @@ def _orbit_kmeans_from_density(wfn, rho_window: np.ndarray, n_points: int,
     R, Rinv, tau, _ = symmetry_maps.filter_lattice_invariant_group(
         fft_grid, R, Rinv, tau)
     n_sym = int(R.shape[0])
+    n_rtot = int(np.prod(fft_grid))
     avec_bohr = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)
     w_sym = symmetrize_on_grid(rho_window, R, tau)
     if n_sym > 1:
         n_rep = max(1, int(math.ceil(int(n_points) / float(n_sym))))
+        n_grid_orbits = max(1, int(math.ceil(n_rtot / float(n_sym))))
+        init_method, _ = _decide_init_method(n_rep, n_grid_orbits)
         reps = np.asarray(weighted_kmeans_jax(
             avec_bohr, w_sym, n_rep, return_labels=False,
+            init_method=init_method, fp32_dist=True,
             R=R, Rinv=Rinv, tau=tau, seed=0,
             mesh=mesh, mesh_axis=mesh_axis)[1])
         idx, _ = symmetry_maps.unfold_orbits_on_lattice(
@@ -367,8 +372,10 @@ def _orbit_kmeans_from_density(wfn, rho_window: np.ndarray, n_points: int,
                 reps, fft_grid, Rinv, tau), fft_grid, Rinv, tau)
         return np.asarray(_restore_orbit_pool(
             idx, fft_grid, w_sym, Rinv, tau, int(n_points)), dtype=np.int64)
+    init_method, _ = _decide_init_method(int(n_points), n_rtot)
     centers = np.asarray(weighted_kmeans_jax(
-        avec_bohr, w_sym, int(n_points), return_labels=False, seed=0,
+        avec_bohr, w_sym, int(n_points), return_labels=False,
+        init_method=init_method, fp32_dist=True, seed=0,
         mesh=mesh, mesh_axis=mesh_axis)[1])
     idx, _, _ = snap_centroids_to_grid(centers, fft_grid, deduplicate=True)
     return np.asarray(idx, dtype=np.int64)
@@ -584,14 +591,15 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                 f"for {nb} file / {W} spinor bands (budget {want}, N_mu {centroids.shape[0]})")
             return (nodes, cache) if return_cache_path else nodes
     t0 = time.perf_counter()
-    if use_density_kmeans:
-        local = as_nodes(_orbit_kmeans_from_density(wfn, rho_w, want, mesh_xy))
-    else:
-        from isdf.galerkin import _expand_orbit_closed_nodes
-        local = as_nodes(_expand_orbit_closed_nodes(
-            centroids[:0], centroids, sym_eff,
-            type("_M", (), {"fft_grid": wfn.fft_grid})(),
-            target_n=want)) if sym_eff is not None else centroids[:want]
+    with timing.section("ht.galerkin_kmeans"):
+        if use_density_kmeans:
+            local = as_nodes(_orbit_kmeans_from_density(wfn, rho_w, want, mesh_xy))
+        else:
+            from isdf.galerkin import _expand_orbit_closed_nodes
+            local = as_nodes(_expand_orbit_closed_nodes(
+                centroids[:0], centroids, sym_eff,
+                type("_M", (), {"fft_grid": wfn.fft_grid})(),
+                target_n=want)) if sym_eff is not None else centroids[:want]
     if cache is None:
         nodes = as_nodes(rank0_read(f"{wfn_path}:htransform_nodes",
                                     stage="htransform_nodes/broadcast",
@@ -1858,10 +1866,38 @@ def admit_node_route(stage: str, program, operands, *, rank: int,
 #: The bounded cap permits that refinement; the topmost guards, at f = 0
 #: beside the null space, need not converge and are not read.  The loop stops at convergence.
 TOP_BLOCK_PAD = 32
+TOP_BLOCK_PAD_MAX = 256
+TOP_BLOCK_PAD_FRAC = 0.05
 TOP_BLOCK_TOL = 1.0e-10
 TOP_BLOCK_POWER = 2
 TOP_BLOCK_MAX_ITER = 128
 _TOP_BLOCK_SEED = 20261020
+
+
+def top_block_pad(nb: int) -> int:
+    """Dynamic guard-column count for :func:`top_block_eigh`.
+
+    Keeps ``TOP_BLOCK_PAD`` (32) for small windows ``nb <= 640`` and scales
+    smoothly as ``ceil(0.05 * nb)`` up to ``256`` at ``nb >= 5120``.
+    """
+    return max(
+        TOP_BLOCK_PAD,
+        min(TOP_BLOCK_PAD_MAX, int(math.ceil(TOP_BLOCK_PAD_FRAC * max(0, int(nb))))),
+    )
+
+
+def _size_qbatched_batch(nq: int, ndev: int, per_q_bytes: int,
+                         room_bytes: float) -> int:
+    """Size ``q-batched`` chunk width: multiple of ``ndev``, bounded to <= 35% of room."""
+    p = max(1, int(ndev))
+    nq_i = max(1, int(nq))
+    max_q_local = max(1, int(math.ceil(nq_i / p)))
+    if float(room_bytes) > 0.0:
+        fit_q_local = max(1, int(0.35 * float(room_bytes) // max(int(per_q_bytes), 1)))
+        q_local = max(1, min(max_q_local, fit_q_local))
+    else:
+        q_local = max_q_local
+    return p * q_local
 
 
 #: Window residual above which a top-block solve REFUSES (it logs between
@@ -1873,13 +1909,14 @@ TOP_BLOCK_REFUSE = 1.0e-6
 TOP_BLOCK_FLOOR = 1.0e-2
 
 
-def start_columns(rank: int, nb: int, n_pad: int = TOP_BLOCK_PAD):
+def start_columns(rank: int, nb: int, n_pad: int | None = None):
     """The ``(rank, n_pad')`` fixed pseudo-random start columns of
     :func:`coarse_start_block` (``n_pad' = min(n_pad, rank - nb)``), host;
     a kernel takes them as an operand, never as a baked constant."""
-    n_pad = max(0, min(int(n_pad), int(rank) - int(nb)))
+    pad_req = top_block_pad(nb) if n_pad is None else int(n_pad)
+    n_pad_eff = max(0, min(pad_req, int(rank) - int(nb)))
     g = np.random.default_rng(_TOP_BLOCK_SEED).standard_normal(
-        (int(rank), n_pad, 2))
+        (int(rank), n_pad_eff, 2))
     return (g[..., 0] + 1j * g[..., 1]) / np.sqrt(2.0 * int(rank))
 
 
@@ -2225,7 +2262,8 @@ def log_top_block(log_fn, where: str, n_fit: int, steps, residual) -> None:
     """The one receipt line of the top-block solves of one stage; a window
     residual above ``TOP_BLOCK_REFUSE`` (or not finite) refuses."""
     steps, residual = int(np.max(steps)), float(np.max(residual))
-    log_fn(f"  [top-block] {where}: block {n_fit} fitted + {TOP_BLOCK_PAD} "
+    pad_cols = top_block_pad(n_fit)
+    log_fn(f"  [top-block] {where}: block {n_fit} fitted + {pad_cols} "
            f"columns; subspace iterations max {steps}, max window residual "
            f"{residual:.2e} (tol {TOP_BLOCK_TOL:.0e})"
            + ("" if residual <= TOP_BLOCK_TOL else
@@ -4637,9 +4675,10 @@ def _order_path_state_carriers(energies, coefficient_batches, nq: int,
 
 def _active_kpath_kernel(mesh_xy: Mesh, route: str, ws_table: dict,
                          n_qp_corrected: int, states: int, nb_keep: int,
-                         return_coeffs: bool):
+                         return_coeffs: bool, *, rank: int | None = None):
     """Cached active-character scoring kernel for the second path pass."""
     def _build():
+        rep = NamedSharding(mesh_xy, P())
         batch_eig_shard = NamedSharding(mesh_xy, P(("x", "y"), None))
         batch_scalar_shard = NamedSharding(mesh_xy, P(("x", "y"),))
         batch_vec_shard = NamedSharding(mesh_xy, P(("x", "y"), None, None))
@@ -4674,7 +4713,14 @@ def _active_kpath_kernel(mesh_xy: Mesh, route: str, ws_table: dict,
                 return _sharded_select(values, vectors, act_raw)
             return _active_kpath_qbatched
 
-        @partial(jax.jit, out_shardings=out_sh)
+        py = int(mesh_xy.shape["y"])
+        face_vec_shard = (
+            NamedSharding(mesh_xy, P(None, "y", None))
+            if (rank is not None and py > 1 and int(rank) % py == 0) else rep
+        )
+        face_out_sh = (rep,) * 7 + ((face_vec_shard,) if return_coeffs else ())
+
+        @partial(jax.jit, out_shardings=face_out_sh)
         def _active_kpath_batch(batch_k, values, vectors, active_R, code):
             def one(k, lam, vec):
                 return select_active_eigenpairs(
@@ -4685,16 +4731,18 @@ def _active_kpath_kernel(mesh_xy: Mesh, route: str, ws_table: dict,
             return node_route_map(route, one, batch_k, values, vectors)
         return _active_kpath_batch
 
+    face_rank_key = int(rank) if (route == "face" and rank is not None) else None
     return _cached(("ht_active", _mesh_key(mesh_xy), route, ws_table["_cache_key"],
                     int(n_qp_corrected), int(states), int(nb_keep),
-                    bool(return_coeffs)), _build)
+                    bool(return_coeffs), face_rank_key), _build)
 
 
 def _active_stream_solve_kernel(mesh_xy: Mesh, route: str,
                                 n_qp_corrected: int, states: int, nb_keep: int,
-                                return_coeffs: bool):
+                                return_coeffs: bool, *, rank: int | None = None):
     """Cached active-character scoring kernel for 1-R streamed ``mat_act``."""
     def _build():
+        rep = NamedSharding(mesh_xy, P())
         batch_eig_shard = NamedSharding(mesh_xy, P(("x", "y"), None))
         batch_scalar_shard = NamedSharding(mesh_xy, P(("x", "y"),))
         batch_vec_shard = NamedSharding(mesh_xy, P(("x", "y"), None, None))
@@ -4726,7 +4774,14 @@ def _active_stream_solve_kernel(mesh_xy: Mesh, route: str,
                 return _sharded_select(values, vectors, act_raw)
             return _active_stream_q
 
-        @partial(jax.jit, out_shardings=out_sh)
+        py = int(mesh_xy.shape["y"])
+        face_vec_shard = (
+            NamedSharding(mesh_xy, P(None, "y", None))
+            if (rank is not None and py > 1 and int(rank) % py == 0) else rep
+        )
+        face_out_sh = (rep,) * 7 + ((face_vec_shard,) if return_coeffs else ())
+
+        @partial(jax.jit, out_shardings=face_out_sh)
         def _active_stream_face(values, vectors, act_face):
             def one(lam, vec, act_m):
                 return select_active_eigenpairs(
@@ -4735,9 +4790,10 @@ def _active_stream_solve_kernel(mesh_xy: Mesh, route: str,
             return node_route_map("face", one, values, vectors, act_face)
         return _active_stream_face
 
+    face_rank_key = int(rank) if (route == "face" and rank is not None) else None
     return _cached(("ht_active_stream", _mesh_key(mesh_xy), route,
                     int(n_qp_corrected), int(states), int(nb_keep),
-                    bool(return_coeffs)), _build)
+                    bool(return_coeffs), face_rank_key), _build)
 
 
 def _active_diag_metrics(score_gap, score_tol, sel_scores, cluster_e,
@@ -4760,7 +4816,7 @@ def _kpath_batch_kernel(mesh_xy: Mesh, route: str, kgrid_t: tuple[int, int, int]
                         ws_table: dict, states: int, nb_keep: int,
                         use_active: bool, active_on_device: bool,
                         n_qp_corrected: int, return_coeffs: bool,
-                        ibz_unfold=None):
+                        ibz_unfold=None, *, rank: int | None = None):
     """Module-level cached k-path solver kernel.
 
     On ``route == "q-batched"``, fuses ``hermitize + top_block_eigh +
@@ -4944,10 +5000,16 @@ def _kpath_batch_kernel(mesh_xy: Mesh, route: str, kgrid_t: tuple[int, int, int]
                 return _sharded(mat_raw, x0, *tail)
             return _kpath_q
 
-        # Face route (mesh-distributed backup; accepts matching operand arity)
+        # Face route (mesh-distributed backup; accepts matching operand arity,
+        # NEVER requires q-axis divisibility by P).
         keep_vecs = bool(use_active or return_coeffs)
-        out_sh = ((batch_eig_shard, batch_vec_shard, rep, rep) if keep_vecs
-                  else (batch_eig_shard, rep, rep))
+        py = int(mesh_xy.shape["y"])
+        face_vec_shard = (
+            NamedSharding(mesh_xy, P(None, "y", None))
+            if (rank is not None and py > 1 and int(rank) % py == 0) else rep
+        )
+        out_sh = ((rep, face_vec_shard, rep, rep) if keep_vecs
+                  else (rep, rep, rep))
 
         @partial(jax.jit, out_shardings=out_sh)
         def _kpath_face(batch_k, fH_R, *rest):
@@ -4969,17 +5031,19 @@ def _kpath_batch_kernel(mesh_xy: Mesh, route: str, kgrid_t: tuple[int, int, int]
         return _kpath_face
 
     ibz_key = ibz_unfold_cache_key(ibz_unfold)
+    face_rank_key = int(rank) if (route == "face" and rank is not None) else None
     return _cached(("ht_kpath_batch", _mesh_key(mesh_xy), route, kgrid_t,
                     ws_table["_cache_key"], int(states), int(nb_keep),
                     bool(use_active), bool(active_on_device),
-                    int(n_qp_corrected), bool(return_coeffs), ibz_key), _build)
+                    int(n_qp_corrected), bool(return_coeffs), ibz_key,
+                    face_rank_key), _build)
 
 
 def _kpath_stream_solve_kernel(mesh_xy: Mesh, route: str,
                                kgrid_t: tuple[int, int, int],
                                states: int, nb_keep: int,
                                use_active: bool, return_coeffs: bool,
-                               ibz_unfold=None):
+                               ibz_unfold=None, *, rank: int | None = None):
     """Cached solver kernel for Class-II 1-R streamed ``mat_fh`` batches.
 
     On ``q-batched``, donates ``mat_fh`` into ``_herm_q_local`` +
@@ -5059,8 +5123,13 @@ def _kpath_stream_solve_kernel(mesh_xy: Mesh, route: str,
             return _solve_q
 
         keep_vecs = bool(use_active or return_coeffs)
-        out_sh = ((batch_eig_shard, batch_vec_shard, rep, rep) if keep_vecs
-                  else (batch_eig_shard, rep, rep))
+        py = int(mesh_xy.shape["y"])
+        face_vec_shard = (
+            NamedSharding(mesh_xy, P(None, "y", None))
+            if (rank is not None and py > 1 and int(rank) % py == 0) else rep
+        )
+        out_sh = ((rep, face_vec_shard, rep, rep) if keep_vecs
+                  else (rep, rep, rep))
 
         @partial(jax.jit, out_shardings=out_sh)
         def _solve_face(mat_face, batch_k, coeffs, columns, *_tail):
@@ -5078,9 +5147,10 @@ def _kpath_stream_solve_kernel(mesh_xy: Mesh, route: str,
         return _solve_face
 
     ibz_key = ibz_unfold_cache_key(ibz_unfold)
+    face_rank_key = int(rank) if (route == "face" and rank is not None) else None
     return _cached(("ht_kpath_stream_solve", _mesh_key(mesh_xy), route, kgrid_t,
                     int(states), int(nb_keep), bool(use_active),
-                    bool(return_coeffs), ibz_key), _build)
+                    bool(return_coeffs), ibz_key, face_rank_key), _build)
 
 
 def _gather_path_energies_kernel(mesh_xy: Mesh):
@@ -5097,8 +5167,9 @@ def _gather_path_energies_kernel(mesh_xy: Mesh):
 
 
 def _post_kpath_kernel(mesh_xy: Mesh, states: int, nb_keep: int,
-                       use_active: bool, return_coeffs: bool):
-    """Cached post-kpath Newton inverse + sorting kernel (rank-local q-sharded Newton)."""
+                       use_active: bool, return_coeffs: bool,
+                       *, q_sharded: bool = True):
+    """Cached post-kpath Newton inverse + sorting kernel (q-sharded or face unpadded)."""
     def _build():
         rep = NamedSharding(mesh_xy, P())
         q_eig, q_sc = P(("x", "y"), None), P(("x", "y"),)
@@ -5106,6 +5177,7 @@ def _post_kpath_kernel(mesh_xy: Mesh, states: int, nb_keep: int,
         batch_vec_shard = NamedSharding(mesh_xy, P(("x", "y"), None, None))
         batch_scalar_shard = NamedSharding(mesh_xy, q_sc)
         axes = tuple(mesh_xy.axis_names)
+        ndev = int(mesh_xy.size)
 
         def _make_sharded_newton(is_2d: bool):
             spec = q_eig if is_2d else q_sc
@@ -5116,42 +5188,70 @@ def _post_kpath_kernel(mesh_xy: Mesh, states: int, nb_keep: int,
                 mesh=mesh_xy, in_specs=(spec, P(), q_sc),
                 out_specs=(spec, P()), check_vma=False)
 
-        _sharded_newton_2d = _make_sharded_newton(True)
-        _sharded_newton_1d = _make_sharded_newton(False)
+        _sharded_newton_2d = _make_sharded_newton(True) if q_sharded else None
+        _sharded_newton_1d = _make_sharded_newton(False) if q_sharded else None
         out_sh = ((rep,) * (3 if use_active else 2)
                   + ((batch_vec_shard,) if return_coeffs else ()))
 
         def _order(energies, coefficient_batches, nq):
             if return_coeffs:
-                return _order_path_state_carriers(
-                    energies, coefficient_batches, nq, nb_keep, mesh_xy,
-                    batch_eig_shard, batch_vec_shard)
+                if q_sharded:
+                    return _order_path_state_carriers(
+                        energies, coefficient_batches, nq, nb_keep, mesh_xy,
+                        batch_eig_shard, batch_vec_shard)
+                order = jnp.argsort(energies[:nq], axis=1, stable=True)
+                ret_e = jnp.take_along_axis(energies[:nq], order, axis=1)[:, :nb_keep]
+                coeffs = jnp.concatenate(coefficient_batches, axis=0)[:nq]
+                gather_idx = jnp.broadcast_to(order[:, None, :], coeffs.shape)
+                c_ord = jnp.take_along_axis(coeffs, gather_idx, axis=2)[:, :, :nb_keep]
+                n_car = padded_axis(int(nq), ndev, name="htransform face coeff carrier").carrier
+                if n_car > int(nq):
+                    c_ord = jnp.pad(c_ord, ((0, n_car - int(nq)), (0, 0), (0, 0)))
+                return ret_e, jax.lax.with_sharding_constraint(c_ord, batch_vec_shard)
             return jnp.sort(energies[:nq], axis=1)[:, :nb_keep], None
 
         if not use_active:
             @partial(jax.jit, static_argnames=("nq",), out_shardings=out_sh)
             def _post_kpath(batches, coefficient_batches, f_params, nq):
-                lam = jax.lax.with_sharding_constraint(
-                    jnp.concatenate(batches, axis=0)[:, :states], batch_eig_shard)
-                valid = jax.lax.with_sharding_constraint(
-                    jnp.arange(lam.shape[0]) < nq, batch_scalar_shard)
-                energies, inv_res = _sharded_newton_2d(lam, f_params, valid)
+                lam_raw = jnp.concatenate(batches, axis=0)[:, :states]
+                if q_sharded:
+                    lam = jax.lax.with_sharding_constraint(lam_raw, batch_eig_shard)
+                    valid = jax.lax.with_sharding_constraint(
+                        jnp.arange(lam.shape[0]) < nq, batch_scalar_shard)
+                    energies, inv_res = _sharded_newton_2d(lam, f_params, valid)
+                else:
+                    valid = jnp.arange(lam_raw.shape[0]) < nq
+                    energies, inv_res = _newton_inv_masked(
+                        f_params[0], f_params[1], f_params[2],
+                        lam_raw.real, mask=valid[:, None])
                 ret_e, c_ord = _order(energies, coefficient_batches, nq)
                 return (ret_e, inv_res, c_ord) if return_coeffs else (ret_e, inv_res)
             return _post_kpath
 
         @partial(jax.jit, static_argnames=("nq",), out_shardings=out_sh)
         def _post_active_kpath(batches, selection, coefficient_batches, f_params, nq):
-            lam_car = jax.lax.with_sharding_constraint(
-                jnp.concatenate(batches, axis=0), batch_eig_shard)
-            valid = jax.lax.with_sharding_constraint(
-                jnp.arange(lam_car.shape[0]) < nq, batch_scalar_shard)
+            lam_raw = jnp.concatenate(batches, axis=0)
             sel_s = [jnp.concatenate(tuple(x[k] for x in selection), axis=0) for k in range(6)]
-            energies, inv_res = _sharded_newton_2d(lam_car, f_params, valid)
-            cluster_e_pad, cluster_res = _sharded_newton_2d(
-                jax.lax.with_sharding_constraint(sel_s[3], batch_eig_shard), f_params, valid)
-            min_out_e_pad, out_res = _sharded_newton_1d(
-                jax.lax.with_sharding_constraint(sel_s[5], batch_scalar_shard), f_params, valid)
+            if q_sharded:
+                lam_car = jax.lax.with_sharding_constraint(lam_raw, batch_eig_shard)
+                valid = jax.lax.with_sharding_constraint(
+                    jnp.arange(lam_car.shape[0]) < nq, batch_scalar_shard)
+                energies, inv_res = _sharded_newton_2d(lam_car, f_params, valid)
+                cluster_e_pad, cluster_res = _sharded_newton_2d(
+                    jax.lax.with_sharding_constraint(sel_s[3], batch_eig_shard), f_params, valid)
+                min_out_e_pad, out_res = _sharded_newton_1d(
+                    jax.lax.with_sharding_constraint(sel_s[5], batch_scalar_shard), f_params, valid)
+            else:
+                valid = jnp.arange(lam_raw.shape[0]) < nq
+                energies, inv_res = _newton_inv_masked(
+                    f_params[0], f_params[1], f_params[2],
+                    lam_raw.real, mask=valid[:, None])
+                cluster_e_pad, cluster_res = _newton_inv_masked(
+                    f_params[0], f_params[1], f_params[2],
+                    sel_s[3].real, mask=valid[:, None])
+                min_out_e_pad, out_res = _newton_inv_masked(
+                    f_params[0], f_params[1], f_params[2],
+                    sel_s[5].real, mask=valid)
             ret_e, c_ord = _order(energies, coefficient_batches, nq)
             score_gap, score_tol = sel_s[1][:nq], sel_s[2][:nq]
             ambiguous, safe, span, unsafe, min_sel = _active_diag_metrics(
@@ -5169,7 +5269,7 @@ def _post_kpath_kernel(mesh_xy: Mesh, states: int, nb_keep: int,
         return _post_active_kpath
 
     return _cached(("ht_post", _mesh_key(mesh_xy), int(states), int(nb_keep),
-                    bool(use_active), bool(return_coeffs)), _build)
+                    bool(use_active), bool(return_coeffs), bool(q_sharded)), _build)
 
 
 def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
@@ -5342,13 +5442,13 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 mesh_xy, route, kgrid_t, ws_table, int(states), int(nb_keep),
                 bool(use_active), bool(active_on_device), int(n_qp_corrected),
                 bool(return_coeffs),
-                ibz_unfold=_ibz_for_start)
+                ibz_unfold=_ibz_for_start, rank=int(rank))
 
         def _kpath_stream_program(route):
             return _kpath_stream_solve_kernel(
                 mesh_xy, route, kgrid_t, int(states), int(nb_keep),
                 bool(use_active), bool(return_coeffs),
-                ibz_unfold=_ibz_for_start)
+                ibz_unfold=_ibz_for_start, rank=int(rank))
 
         fermi_energy = float(wfn.efermi)
         energy_reference_ry = None
@@ -5375,48 +5475,36 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 from common.gpu_utils import shared_device_room
                 from common.memory_plan import estimate_htransform_qbat_bytes
                 from runtime.tiles import tile_units
+                pad_cols = top_block_pad(int(states))
                 # Donated in-place _herm_q_local keeps <= 2x fH_mat live per q.
                 _bytes_per_q_global = max(
                     1, 2 * 16 * int(rank) * int(rank)
-                    + 5 * 16 * int(rank) * int(states + TOP_BLOCK_PAD))
+                    + 5 * 16 * int(rank) * int(states + pad_cols))
                 _bytes_per_q_dev = max(1, (_bytes_per_q_global + max(ndev, 1) - 1) // max(ndev, 1))
                 _room = shared_device_room("htransform path q-batch")
                 _room_f = float(_room) if isinstance(_room, (int, float, np.integer, np.floating)) else 0.0
                 if _room_f > 0.0:
-                    _raw_bs = max(1, min(nq, int(_room_f) // (5 * _bytes_per_q_dev)))
+                    bs_qbat = _size_qbatched_batch(nq, ndev, _bytes_per_q_global, _room_f)
                 else:
                     _raw_bs = int(tile_units(_bytes_per_q_dev, nq))
-                _max_carrier = padded_axis(
-                    nq, mesh_xy, name="htransform q batch cap",
-                    spec=P(("x", "y"), None), axis=0).carrier
-                batch_size = min(
-                    _max_carrier,
-                    padded_axis(
-                        _raw_bs, mesh_xy, name="htransform q batch",
-                        spec=P(("x", "y"), None), axis=0).carrier)
-                n_pad = padded_axis(
-                    nq, batch_size, name="htransform path-q carrier").pad
-                _k_np = (np.asarray(kpath_frac, dtype=np.float64) + 0.5) % 1.0 - 0.5
-                wrapped_pad_np = (
-                    np.pad(_k_np, ((0, int(n_pad)), (0, 0))) if n_pad else _k_np)
-                wrapped_k = device_put_process_local(wrapped_pad_np, rep)
-                nq_padded = int(wrapped_pad_np.shape[0])
-                valid_mask = device_put_process_local(
-                    (np.arange(nq_padded, dtype=np.int32) < nq), rep)
-                columns = device_put_process_local(start_columns(
-                    rank, int(coeffs.shape[1])), rep)
-                f_params_dev = device_put_process_local(
-                    np.array([a_f, n_f, shift], dtype=np.float64), rep)
+                    _max_carrier = padded_axis(
+                        nq, mesh_xy, name="htransform q batch cap",
+                        spec=P(("x", "y"), None), axis=0).carrier
+                    bs_qbat = min(
+                        _max_carrier,
+                        padded_axis(
+                            _raw_bs, mesh_xy, name="htransform q batch",
+                            spec=P(("x", "y"), None), axis=0).carrier)
 
                 analytic_qbat_bytes, analytic_qbat_new = estimate_htransform_qbat_bytes(
                     rank=int(rank),
                     t_carrier=0,
                     nb_co=int(states),
-                    bs=int(batch_size),
+                    bs=int(bs_qbat),
                     ndev=int(ndev),
                     nk_co=(1 if stream_eval else int(nk) * (2 if (use_active and active_on_device) else 1)),
                     use_grid_fft=False,
-                    top_block_pad=TOP_BLOCK_PAD,
+                    top_block_pad=pad_cols,
                 )
                 _force_face = should_force_face_route(
                     analytic_qbat_new, _room_f, use_low_mem_eigh=use_low_mem_eigh)
@@ -5425,57 +5513,96 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                         f"  htransform: routing kpath fH(q) to 'face' (q-batched workspace "
                         f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
                         f"> 90% of {_room_f / 1e9:.2f} GB room)")
-                _ibz_key = None if _ibz_for_start is None else ibz_unfold_cache_key(_ibz_for_start)
-                if stream_eval:
-                    _probe_mat_sh = (
-                        NamedSharding(mesh_xy, P(None, "x", "y"))
-                        if _force_face else batch_vec_shard)
-                    _probe_mat = jax.ShapeDtypeStruct(
-                        (batch_size, rank, rank), ctilde.dtype,
-                        sharding=_probe_mat_sh)
-                    if use_active:
-                        stream_probe = (
-                            _probe_mat, wrapped_k[:batch_size], coeffs, columns)
-                    else:
-                        stream_probe = (
-                            _probe_mat, wrapped_k[:batch_size], coeffs, columns,
-                            f_params_dev, valid_mask[:batch_size])
-                    route, _kpath_batch = admit_node_route(
-                        f"htransform path fH(q) 1-R streamed top block ({rank}^2)",
-                        _kpath_stream_program,
-                        stream_probe,
-                        rank=rank, mesh_xy=mesh_xy,
-                        routes=("face",) if _force_face else NODE_ROUTES,
-                        cache_key=("ht_kpath_stream", _mesh_key(mesh_xy),
-                                   kgrid_t, int(states), int(nb_keep),
-                                   bool(use_active), bool(return_coeffs), _ibz_key),
-                        analytic_bytes=None if _force_face else analytic_qbat_bytes)
-                    fused_one_pass = (route == "q-batched") and (not use_active)
+                # Separate face vs q-batched sizing: face solves 1 q at a time
+                # across the 2D mesh and NEVER pads batch_size up to P.
+                if not stream_eval:
+                    bs_face = nq
+                elif _room_f > 0.0:
+                    _face_mat_bytes = max(1, (16 * int(rank) * int(rank) + max(ndev, 1) - 1) // max(ndev, 1))
+                    bs_face = max(1, min(nq, int(0.35 * _room_f // _face_mat_bytes)))
                 else:
+                    bs_face = nq
+                _k_np = (np.asarray(kpath_frac, dtype=np.float64) + 0.5) % 1.0 - 0.5
+                columns = device_put_process_local(start_columns(
+                    rank, int(coeffs.shape[1])), rep)
+                f_params_dev = device_put_process_local(
+                    np.array([a_f, n_f, shift], dtype=np.float64), rep)
+
+                def _prep_kpath_carrier(bs_cur: int):
+                    n_pad_c = padded_axis(
+                        nq, int(bs_cur), name="htransform path-q carrier").pad
+                    w_np = (
+                        np.pad(_k_np, ((0, int(n_pad_c)), (0, 0))) if n_pad_c else _k_np
+                    )
+                    w_k = device_put_process_local(w_np, rep)
+                    nq_p = int(w_np.shape[0])
+                    v_m = device_put_process_local(
+                        (np.arange(nq_p, dtype=np.int32) < nq), rep)
+                    return int(bs_cur), int(n_pad_c), w_k, nq_p, v_m
+
+                batch_size, n_pad, wrapped_k, nq_padded, valid_mask = _prep_kpath_carrier(
+                    bs_face if _force_face else bs_qbat)
+                _ibz_key = None if _ibz_for_start is None else ibz_unfold_cache_key(_ibz_for_start)
+
+                def _admit_kpath(bs_cur: int, w_k, v_m, *, force_face_only: bool):
+                    if stream_eval:
+                        _probe_mat_sh = (
+                            NamedSharding(mesh_xy, P(None, "x", "y"))
+                            if force_face_only else batch_vec_shard)
+                        _probe_mat = jax.ShapeDtypeStruct(
+                            (bs_cur, rank, rank), ctilde.dtype,
+                            sharding=_probe_mat_sh)
+                        if use_active:
+                            s_probe = (
+                                _probe_mat, w_k[:bs_cur], coeffs, columns)
+                        else:
+                            s_probe = (
+                                _probe_mat, w_k[:bs_cur], coeffs, columns,
+                                f_params_dev, v_m[:bs_cur])
+                        return admit_node_route(
+                            f"htransform path fH(q) 1-R streamed top block ({rank}^2)",
+                            _kpath_stream_program,
+                            s_probe,
+                            rank=rank, mesh_xy=mesh_xy,
+                            routes=("face",) if force_face_only else NODE_ROUTES,
+                            cache_key=("ht_kpath_stream", _mesh_key(mesh_xy),
+                                       kgrid_t, int(states), int(nb_keep),
+                                       bool(use_active), bool(return_coeffs), _ibz_key),
+                            analytic_bytes=None if force_face_only else analytic_qbat_bytes)
                     if not use_active:
-                        probe_operands = (
-                            wrapped_k[:batch_size], fH_R, ws_code, coeffs, columns,
-                            f_params_dev, valid_mask[:batch_size])
+                        p_ops = (
+                            w_k[:bs_cur], fH_R, ws_code, coeffs, columns,
+                            f_params_dev, v_m[:bs_cur])
                     elif active_on_device:
-                        probe_operands = (
-                            wrapped_k[:batch_size], fH_R, active_R_handle, ws_code,
-                            coeffs, columns, f_params_dev, valid_mask[:batch_size])
+                        p_ops = (
+                            w_k[:bs_cur], fH_R, active_R_handle, ws_code,
+                            coeffs, columns, f_params_dev, v_m[:bs_cur])
                     else:
-                        probe_operands = (
-                            wrapped_k[:batch_size], fH_R, ws_code, coeffs, columns)
-                    route, _kpath_batch = admit_node_route(
+                        p_ops = (
+                            w_k[:bs_cur], fH_R, ws_code, coeffs, columns)
+                    return admit_node_route(
                         f"htransform path fH(q) top block ({rank}^2)", _kpath_program,
-                        probe_operands,
+                        p_ops,
                         rank=rank, mesh_xy=mesh_xy,
-                        routes=("face",) if _force_face else NODE_ROUTES,
+                        routes=("face",) if force_face_only else NODE_ROUTES,
                         cache_key=("ht_kpath", _mesh_key(mesh_xy),
                                    kgrid_t, int(states),
                                    int(nb_keep), bool(use_active), bool(active_on_device),
                                    int(n_qp_corrected), bool(return_coeffs),
                                    ws_table["_cache_key"], _ibz_key),
-                        analytic_bytes=None if _force_face else analytic_qbat_bytes)
-                    fused_one_pass = (route == "q-batched") and (
-                        (not use_active) or active_on_device)
+                        analytic_bytes=None if force_face_only else analytic_qbat_bytes)
+
+                route, _kpath_batch = _admit_kpath(
+                    batch_size, wrapped_k, valid_mask, force_face_only=_force_face)
+                if (not _force_face) and route == "face" and batch_size != bs_face:
+                    batch_size, n_pad, wrapped_k, nq_padded, valid_mask = _prep_kpath_carrier(bs_face)
+                    route, _kpath_batch = _admit_kpath(
+                        batch_size, wrapped_k, valid_mask, force_face_only=True)
+                fused_one_pass = (
+                    (route == "q-batched") and (not use_active)
+                    if stream_eval else
+                    (route == "q-batched") and ((not use_active) or active_on_device)
+                )
                 layout_receipt = (
                     "face (dist-eigh)" if route == "face"
                     else f"q-batched (compact, qc={batch_size})"
@@ -5622,7 +5749,8 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                             "  [route] released fH_R; streaming 1-R active_R to score "
                             "retained fitted-state eigenspaces in a second path pass")
                         _active_stream_fn = _active_stream_solve_kernel(
-                            mesh_xy, route, n_qp_corrected, states, nb_keep, return_coeffs)
+                            mesh_xy, route, n_qp_corrected, states, nb_keep,
+                            return_coeffs, rank=int(rank))
                         for i, (values, vectors) in zip(
                                 range(0, nq_padded, batch_size), physical_eigenpairs):
                             act_b = node_fourier_1r_stream(
@@ -5653,7 +5781,7 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                             "retained fitted-state eigenspaces in a second path pass")
                         _active_kpath_batch = _active_kpath_kernel(
                             mesh_xy, route, ws_table, n_qp_corrected, states, nb_keep,
-                            return_coeffs)
+                            return_coeffs, rank=int(rank))
                         prev_act = None
                         for i, (values, vectors) in zip(
                                 range(0, nq_padded, batch_size), physical_eigenpairs):
@@ -5699,7 +5827,8 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                         min_returned_interior_margin = float(np.min(diag_arr[:, 7]))
                 else:
                     _post_fn = _post_kpath_kernel(
-                        mesh_xy, int(states), int(nb_keep), use_active, return_coeffs)
+                        mesh_xy, int(states), int(nb_keep), use_active,
+                        return_coeffs, q_sharded=(route == "q-batched"))
                     if not use_active:
                         post_result = _post_fn(
                             tuple(lambda_q_list), tuple(path_coeff_chunks),

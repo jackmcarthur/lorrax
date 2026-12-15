@@ -2388,6 +2388,139 @@ def _count_invalid_qhost_spills(
     return n_total_q, n_invalid_q
 
 
+def _count_invalid_qdisk_spills(
+    omega_q,
+    valid_mask_q,
+    *,
+    chunk_bytes: int = _PPM_CPU_CHUNK_BYTES,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Streaming single-pass CPU invalid-mode count over ``QDiskSpill`` with 1-slot ``prefetch``."""
+    nq_h = int(omega_q.shape[0])
+    n_total_q = np.zeros(nq_h, dtype=np.int64)
+    n_invalid_q = np.zeros(nq_h, dtype=np.int64)
+    has_valid_mask = valid_mask_q is not None
+    if nq_h <= 0:
+        return n_total_q, n_invalid_q
+    omega_q.prefetch(0)
+    if has_valid_mask:
+        valid_mask_q.prefetch(0)
+    for q in range(nq_h):
+        if q + 1 < nq_h:
+            omega_q.prefetch(q + 1)
+            if has_valid_mask:
+                valid_mask_q.prefetch(q + 1)
+        om_slot = omega_q.get_slot_host(q, agree=True)
+        val_slot = valid_mask_q.get_slot_host(q, agree=True) if has_valid_mask else None
+        nt_q = 0
+        ni_q = 0
+        for dev, om_buf in om_slot.items():
+            om_arr = np.asarray(om_buf)
+            val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
+            for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
+                om_c = om_arr[sl] if sl else om_arr
+                val_c = (val_arr[sl] if sl else val_arr) if val_arr is not None else None
+                nt_c, ni_c = _count_invalid_qhost_chunk(om_c, val_c)
+                nt_q += nt_c
+                ni_q += ni_c
+        n_total_q[q] = nt_q
+        n_invalid_q[q] = ni_q
+        del om_slot, val_slot
+    return n_total_q, n_invalid_q
+
+
+def _mask_live_poles_qdisk_spills(
+    omega_q,
+    b_q,
+    b_odd_q,
+    valid_mask_q,
+    om_out_disk,
+    b_out_disk,
+    d_out_disk,
+    *,
+    keep_invalid: bool,
+    consume_ppm: bool,
+    chunk_bytes: int = _PPM_CPU_CHUNK_BYTES,
+) -> None:
+    """Streaming single-pass CPU live-pole masking over ``QDiskSpill`` with 1-slot ``prefetch``."""
+    from common import collectives as _coll
+
+    nq_h = int(omega_q.shape[0])
+    has_valid_mask = valid_mask_q is not None
+    has_odd = b_odd_q is not None
+    keep_inv = bool(keep_invalid)
+    need_val = has_valid_mask and (not keep_inv)
+    if nq_h <= 0:
+        return
+    omega_q.prefetch(0)
+    b_q.prefetch(0)
+    if need_val:
+        valid_mask_q.prefetch(0)
+    if has_odd:
+        b_odd_q.prefetch(0)
+    for q in range(nq_h):
+        om_slot = omega_q.get_slot_host(q, agree=True)
+        b_slot = b_q.get_slot_host(q, agree=True)
+        val_slot = valid_mask_q.get_slot_host(q, agree=True) if need_val else None
+        d_slot = b_odd_q.get_slot_host(q, agree=True) if has_odd else None
+        if q + 1 < nq_h:
+            omega_q.prefetch(q + 1)
+            b_q.prefetch(q + 1)
+            if need_val:
+                valid_mask_q.prefetch(q + 1)
+            if has_odd:
+                b_odd_q.prefetch(q + 1)
+        om_out_map: dict = {}
+        b_out_map: dict = {}
+        d_out_map: dict = {}
+        for dev, om_buf in om_slot.items():
+            om_arr = np.asarray(om_buf)
+            b_arr = np.asarray(b_slot[dev])
+            val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
+            d_arr = np.asarray(d_slot[dev]) if d_slot is not None else None
+            om_inp = (not np.iscomplexobj(om_arr)) and om_arr.dtype == np.float64 and bool(om_arr.flags.writeable)
+            b_inp = b_arr.dtype == np.complex128 and bool(b_arr.flags.writeable)
+            d_inp = d_arr is not None and d_arr.dtype == np.complex128 and bool(d_arr.flags.writeable)
+            om_dst = om_arr if om_inp else np.empty(om_arr.shape, dtype=np.float64)
+            b_dst = b_arr if b_inp else np.empty(b_arr.shape, dtype=np.complex128)
+            d_dst = (
+                None if d_arr is None
+                else (d_arr if d_inp else np.empty(d_arr.shape, dtype=np.complex128))
+            )
+            for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
+                om_c = om_arr[sl] if sl else om_arr
+                b_c = b_arr[sl] if sl else b_arr
+                val_c = (val_arr[sl] if sl else val_arr) if val_arr is not None else None
+                d_c = (d_arr[sl] if sl else d_arr) if d_arr is not None else None
+                if om_inp and b_inp and (d_arr is None or d_inp):
+                    _mask_live_chunk_inplace_or_probe(
+                        om_c, b_c, d_c, val_c,
+                        keep_invalid=keep_inv,
+                        om_inplace=True, b_inplace=True, d_inplace=(d_arr is not None),
+                    )
+                else:
+                    _mask_live_chunk_write_out(
+                        om_c, b_c, d_c, val_c,
+                        om_dst[sl] if sl else om_dst,
+                        b_dst[sl] if sl else b_dst,
+                        (d_dst[sl] if sl else d_dst) if d_dst is not None else None,
+                        keep_invalid=keep_inv,
+                    )
+            om_out_map[dev] = om_dst
+            b_out_map[dev] = b_dst
+            if d_dst is not None:
+                d_out_map[dev] = d_dst
+        om_out_disk.put_async(q, om_out_map)
+        b_out_disk.put_async(q, b_out_map)
+        if has_odd and d_out_disk is not None:
+            d_out_disk.put_async(q, d_out_map)
+        if consume_ppm and has_valid_mask and _coll.is_q_spill(valid_mask_q):
+            _coll.release_q_slice(valid_mask_q, q, q + 1)
+        del om_slot, b_slot, val_slot, d_slot, om_out_map, b_out_map, d_out_map
+    for _dst in (om_out_disk, b_out_disk, d_out_disk):
+        if _dst is not None and _coll.is_disk_spill(_dst):
+            _dst.flush(agree=True)
+
+
 def _mask_live_chunk_inplace_or_probe(
     om_c: np.ndarray,
     b_c: np.ndarray,
@@ -2833,6 +2966,18 @@ def compute_sigma_c_ppm_omega_grid(
 
     enk_full = wfns.enk[:, s.full]
     occ_full = wfns.occ[:, s.full]
+    b4_sig_i = int(getattr(s, "b4_sigma", 0) or s.b4)
+    b4_log_i = int(getattr(s, "b4_logical", 0) or 0)
+    nb_sig_log = (
+        max(0, min(b4_sig_i, b4_log_i) - int(s.b0))
+        if (b4_log_i > 0 and b4_log_i < b4_sig_i)
+        else None
+    )
+    if nb_sig_log is not None and 0 < nb_sig_log < int(enk_full.shape[1]):
+        _e_hi_log = jnp.max(enk_full[:, :nb_sig_log])
+        enk_for_state = enk_full.at[:, nb_sig_log:].set(_e_hi_log)
+    else:
+        enk_for_state = enk_full
     if omega_grid_ry is not None:
         omega_grid_ry = np.asarray(omega_grid_ry, dtype=np.float64)
         if omega_grid_ry.ndim != 1 or not omega_grid_ry.size:
@@ -2912,7 +3057,7 @@ def compute_sigma_c_ppm_omega_grid(
         # or on scratch disk (DiskPoleStore, 0 B host RAM).
         with timing.section("sigma.state"):
             efermi_dev, E_cond_dev, H_val_dev, cond_mask_dev, val_mask_dev = (
-                _prepare_energy_only_state(enk_full, occ_full)
+                _prepare_energy_only_state(enk_for_state, occ_full)
             )
             if _disk_pole_store is not None:
                 nq_h = int(_disk_pole_store.n_q)
@@ -2941,8 +3086,34 @@ def compute_sigma_c_ppm_omega_grid(
                           and int(mesh_xy.devices.size) == int(jax.device_count()))
                          or _coll.process_count() <= 1)
                 )
+                _cpu_count_qdisk = (
+                    (not _cpu_count_disjoint)
+                    and _coll.is_disk_spill(ppm.Omega_q)
+                    and (
+                        not has_valid_mask
+                        or (_coll.is_disk_spill(ppm.valid_mask_q)
+                            and getattr(ppm.valid_mask_q, "sharding", None) == _om_sh)
+                    )
+                    and _om_mesh is not None
+                    and _om_spec is not None
+                    and len(_om_spec) >= 3
+                    and {a for a in _om_spec if isinstance(a, str)} == set(_om_mesh.axis_names)
+                    and ((int(_om_mesh.devices.size) == int(jax.device_count())
+                          and int(mesh_xy.devices.size) == int(jax.device_count()))
+                         or _coll.process_count() <= 1)
+                )
                 if _cpu_count_disjoint:
                     n_total_q, n_invalid_q = _count_invalid_qhost_spills(
+                        ppm.Omega_q, ppm.valid_mask_q if has_valid_mask else None
+                    )
+                    counts_all = _coll.all_gather_processes(
+                        np.stack([n_total_q, n_invalid_q], axis=0)
+                    )
+                    counts_sum = np.sum(counts_all, axis=0, dtype=np.int64)
+                    n_total_q = counts_sum[0]
+                    n_invalid_q = counts_sum[1]
+                elif _cpu_count_qdisk:
+                    n_total_q, n_invalid_q = _count_invalid_qdisk_spills(
                         ppm.Omega_q, ppm.valid_mask_q if has_valid_mask else None
                     )
                     counts_all = _coll.all_gather_processes(
@@ -3108,6 +3279,22 @@ def compute_sigma_c_ppm_omega_grid(
                         and getattr(ppm.B_odd_q, "sharding", None) == _out_sharding)
                 )
             )
+            _cpu_mask_qdisk = (
+                (not _cpu_mask_qhost)
+                and _coll.is_disk_spill(ppm.Omega_q)
+                and _coll.is_disk_spill(ppm.B_q)
+                and getattr(ppm.B_q, "sharding", None) == _out_sharding
+                and (
+                    not has_valid_mask
+                    or (_coll.is_disk_spill(ppm.valid_mask_q)
+                        and getattr(ppm.valid_mask_q, "sharding", None) == _out_sharding)
+                )
+                and (
+                    not has_odd
+                    or (_coll.is_disk_spill(ppm.B_odd_q)
+                        and getattr(ppm.B_odd_q, "sharding", None) == _out_sharding)
+                )
+            )
             _owned_live_spills: list = []
 
             def _resolve_live_pole_dst(src, dt, tag: str):
@@ -3120,7 +3307,14 @@ def compute_sigma_c_ppm_omega_grid(
                 if can_reuse:
                     return src
                 if _coll.is_disk_spill(src):
-                    dst = _coll.allocate_q_disk_spill(src.shape, dt, _out_sharding, tag=tag)
+                    _sd = (
+                        getattr(src, "_scratch_dir", None)
+                        or getattr(src, "scratch_dir", None)
+                        or getattr(meta, "tmp_dir", None)
+                    )
+                    dst = _coll.allocate_q_disk_spill(
+                        src.shape, dt, _out_sharding, scratch_dir=_sd, tag=tag,
+                    )
                 else:
                     dst = _coll.allocate_q_host_spill(src.shape, dt, _out_sharding)
                 _owned_live_spills.append(dst)
@@ -3137,6 +3331,18 @@ def compute_sigma_c_ppm_omega_grid(
                 with timing.section("sigma.mask_live_poles"):
                     if _cpu_mask_qhost:
                         _mask_live_poles_qhost_spills(
+                            ppm.Omega_q,
+                            ppm.B_q,
+                            ppm.B_odd_q if has_odd else None,
+                            ppm.valid_mask_q if has_valid_mask else None,
+                            om_out_host,
+                            b_out_host,
+                            d_out_host,
+                            keep_invalid=bool(keep_invalid),
+                            consume_ppm=bool(consume_ppm),
+                        )
+                    elif _cpu_mask_qdisk and _coll.is_disk_spill(om_out_host) and _coll.is_disk_spill(b_out_host):
+                        _mask_live_poles_qdisk_spills(
                             ppm.Omega_q,
                             ppm.B_q,
                             ppm.B_odd_q if has_odd else None,
@@ -3226,7 +3432,7 @@ def compute_sigma_c_ppm_omega_grid(
         from .ppm_accumulators import _run_priced
         with timing.section("sigma.state"):
             state = _run_priced(_sigma_state_program(bool(consume_ppm)),
-                enk_full, occ_full, ppm.B_q, ppm.Omega_q, valid_mask,
+                enk_for_state, occ_full, ppm.B_q, ppm.Omega_q, valid_mask,
                 jnp.asarray(keep_invalid, dtype=bool), mesh=mesh_xy, label="Sigma state")
 
         n_total_modes, n_invalid = map(
@@ -3369,6 +3575,9 @@ def compute_sigma_c_ppm_omega_grid(
         omega_eta_ry = eta_ev / RYD_TO_EV
         group_fixed = tuple(bool(w[3]) for w in coarse_windows_ev)
     if populations is None:
+        if nb_sig_log is not None and nb_sig_log < int(cond_mask_for_br.shape[1]):
+            cond_mask_for_br = cond_mask_for_br.at[:, nb_sig_log:].set(False)
+            val_mask_for_br = val_mask_for_br.at[:, nb_sig_log:].set(False)
         branches = branches_for_omega_grid(
             omega_req,
             E_cond=E_cond_for_br,
@@ -3376,8 +3585,13 @@ def compute_sigma_c_ppm_omega_grid(
             cond_mask=cond_mask_for_br,
             val_mask=val_mask_for_br)
     else:
+        int_mask = None if internal is None else internal.mask
+        if nb_sig_log is not None and nb_sig_log < int(enk_full.shape[1]):
+            log_keep = np.zeros(enk_full.shape, dtype=bool)
+            log_keep[:, :nb_sig_log] = True
+            int_mask = log_keep if int_mask is None else (np.asarray(int_mask, dtype=bool) & log_keep)
         branches = _population_branches(omega_req, enk_full, efermi_for_pop, populations,
-                                        internal=None if internal is None else internal.mask,
+                                        internal=int_mask,
                                         particle_weights=particle_weights)
     del state, valid_mask
     try:

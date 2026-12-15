@@ -547,9 +547,41 @@ def _downfold_zeta_kernels(mesh_xy, mu_L_file: int):
 
 
 _ZETA_G_CHUNK_BYTES = 256 * 1024 * 1024
+_ZETA_G_CHUNK_MAX_BYTES = 1024 * 1024 * 1024
 _PSI_WRITE_STRIP_BYTES = 256 * 1024 * 1024
 _HEAD_WING_FOLD_TOL = 1e-6
 _FACE_HERM_REL_TOL = 1e-6
+
+
+def _effective_zeta_g_chunk_bytes(
+    chunk_bytes: int | None = None,
+    *,
+    room_bytes: float | int | None = None,
+) -> int:
+    """Scale zeta G-chunk budget to ``min(1 GiB, max(256 MiB, int(0.10 * room)))``."""
+    if chunk_bytes is not None:
+        return max(1, int(chunk_bytes))
+    if room_bytes is None:
+        from common.gpu_utils import shared_device_room
+        raw_room = shared_device_room("downfold.zeta_g_chunk")
+        try:
+            room_f = float(raw_room) if raw_room is not None else 0.0
+        except (TypeError, ValueError):
+            room_f = 0.0
+    else:
+        room_f = float(room_bytes)
+    if room_f > 0.0:
+        return min(_ZETA_G_CHUNK_MAX_BYTES, max(_ZETA_G_CHUNK_BYTES, int(0.10 * room_f)))
+    return int(_ZETA_G_CHUNK_BYTES)
+
+
+def _overlap_psi_band_chunk(nb_win_pad: int, mesh_xy) -> int:
+    """Band-chunk width for Stage 3 overlap ``psi^S`` sampling using ``band_divisor = lcm(px, py)``."""
+    import math
+
+    band_div = max(1, int(math.lcm(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))))
+    cap = max(band_div, -(-256 // band_div) * band_div)
+    return min(cap, max(band_div, int(nb_win_pad)))
 
 
 @lru_cache(maxsize=16)
@@ -604,6 +636,29 @@ def _all_finite_program(mesh_xy, spec):
         _local,
         mesh=mesh_xy,
         in_specs=spec,
+        out_specs=P(),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=rep)
+
+
+@lru_cache(maxsize=16)
+def _all_finite_accum_program(mesh_xy, spec):
+    """Cached on-GPU ``acc & all(isfinite(x))`` returning a replicated ``bool_`` scalar."""
+    _load_deps()
+    from jax import shard_map
+
+    rep = NamedSharding(mesh_xy, P())
+
+    def _local(x, acc):
+        fin_loc = jnp.all(jnp.isfinite(x)).astype(jnp.int32)
+        fin_all = jax.lax.pmin(fin_loc, ("x", "y")).astype(jnp.bool_)
+        return acc & fin_all
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(spec, P()),
         out_specs=P(),
         check_vma=False,
     )
@@ -755,87 +810,96 @@ def _stream_transport_zeta_1q(
     contract_q,
     slice_g0,
     capture_g0: bool = False,
-    chunk_bytes: int = _ZETA_G_CHUNK_BYTES,
+    chunk_bytes: int | None = None,
 ):
-    """Stream 1-q ``zeta_q_G`` transport in bounded ``G``-chunks ``<= chunk_bytes``/rank total live (``z_L + z_S``)."""
+    """Stream 1-q ``zeta_q_G`` transport in bounded ``G``-chunks with 1 device sync per ``q``."""
     _load_deps()
     py = max(1, int(mesh_xy.shape["y"]))
     px = max(1, int(mesh_xy.shape["x"]))
     world = px * py
     mu_S_pad = int(T_all.shape[1])
-    # Bound total live per-rank (z_L + z_S) staging <= chunk_bytes (default 256 MiB).
+    eff_chunk_bytes = _effective_zeta_g_chunk_bytes(chunk_bytes)
+    # Bound total live per-rank (z_L + z_S) staging <= eff_chunk_bytes (256 MiB .. 1 GiB).
     row_bytes = max(
         1,
         (int(mu_L_pad) // py + mu_S_pad // px) * 16,
     )
-    g_chunk = max(1, min(int(ngkmax), int(chunk_bytes) // row_bytes))
-    fin_check_fn = _all_finite_program(mesh_xy, P(None, "x", None))
+    g_chunk = max(1, min(int(ngkmax), int(eff_chunk_bytes) // row_bytes))
+    fin_accum_fn = _all_finite_accum_program(mesh_xy, P(None, "x", None))
     can_split_xy = (py > 1 and mu_S_pad % world == 0)
     to_xy_fn = _zeta_x_to_xy_program(mesh_xy) if can_split_xy else None
+    rep = NamedSharding(mesh_xy, P())
+    fin_acc = device_put_process_local(np.bool_(True), rep)
+    g0_dev = None
     g0_col = None
-    for g0 in range(0, int(ngkmax), g_chunk):
-        g_valid = min(g_chunk, int(ngkmax) - g0)
-        z_L_chunk = src_io.read_slab(
-            src_dset,
-            shape=(1, int(mu_L_pad), g_chunk),
-            valid_shape=(1, int(mu_L), g_valid),
-            dtype=np.complex128,
-            offset=(int(q_src), 0, int(g0)),
-            mesh=mesh_xy,
-            partition_spec=P(None, "y", None),
-        )
-        z_S_chunk = None
-        z_S_write = None
-        try:
-            z_S_chunk = contract_q(T_all, q_T_dev, z_L_chunk)
-            if isinstance(z_L_chunk, jax.Array) and not z_L_chunk.is_deleted():
-                z_L_chunk.delete()
-            z_L_chunk = None
-            fin_dev = fin_check_fn(z_S_chunk)
-            if capture_g0 and g0 == 0:
-                g0_dev = slice_g0(z_S_chunk)
-                fin_val = int(np.asarray(jax.device_get(fin_dev)))
-                g0_col = np.asarray(gather_to_host(g0_dev))[:int(mu_S)].copy()
-                g0_dev.delete()
-            else:
-                fin_val = int(np.asarray(jax.device_get(fin_dev)))
-            fin_dev.delete()
-            if not fin_val:
-                raise ValueError(
-                    f"GATE downfold_nonfinite: got: non-finite entries in downfolded "
-                    f"zeta_q_G at q_dst={q_dst}, G=[{g0}:{g0 + g_valid}); want: all finite; "
-                    "why: NaN/Inf in zeta_S would corrupt the child zeta_q.h5; "
-                    "fix: inspect parent zeta_q.h5 and downfold transfer matrix."
-                )
-            if to_xy_fn is not None:
-                z_S_write = to_xy_fn(z_S_chunk)
-                z_S_chunk.delete()
-                z_S_chunk = None
-            else:
-                z_S_write = z_S_chunk
-                z_S_chunk = None
-            use_contig_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
-            dst_io.write_slab(
-                dst_dset,
-                z_S_write,
-                offset=(int(q_dst), 0, int(g0)),
-                valid_shape=(1, int(mu_S), g_valid),
+    try:
+        for g0 in range(0, int(ngkmax), g_chunk):
+            g_valid = min(g_chunk, int(ngkmax) - g0)
+            z_L_chunk = src_io.read_slab(
+                src_dset,
+                shape=(1, int(mu_L_pad), g_chunk),
+                valid_shape=(1, int(mu_L), g_valid),
                 dtype=np.complex128,
-                async_contig=True,
-                overlap=True,
-                delete=use_contig_del,
+                offset=(int(q_src), 0, int(g0)),
+                mesh=mesh_xy,
+                partition_spec=P(None, "y", None),
             )
-            if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
-                dst_io.sync_writes()
-                _safe_delete_written(z_S_write)
+            z_S_chunk = None
             z_S_write = None
-        finally:
-            if z_L_chunk is not None and isinstance(z_L_chunk, jax.Array) and not z_L_chunk.is_deleted():
-                z_L_chunk.delete()
-            if z_S_chunk is not None and isinstance(z_S_chunk, jax.Array) and not z_S_chunk.is_deleted():
-                z_S_chunk.delete()
-            if z_S_write is not None and isinstance(z_S_write, jax.Array) and not z_S_write.is_deleted():
-                _safe_delete_written(z_S_write)
+            try:
+                z_S_chunk = contract_q(T_all, q_T_dev, z_L_chunk)
+                if isinstance(z_L_chunk, jax.Array) and not z_L_chunk.is_deleted():
+                    z_L_chunk.delete()
+                z_L_chunk = None
+                fin_next = fin_accum_fn(z_S_chunk, fin_acc)
+                fin_acc.delete()
+                fin_acc = fin_next
+                if capture_g0 and g0 == 0:
+                    g0_dev = slice_g0(z_S_chunk)
+                if to_xy_fn is not None:
+                    z_S_write = to_xy_fn(z_S_chunk)
+                    z_S_chunk.delete()
+                    z_S_chunk = None
+                else:
+                    z_S_write = z_S_chunk
+                    z_S_chunk = None
+                use_contig_del = bool(getattr(dst_io, "d2h_done_on_submit", False))
+                dst_io.write_slab(
+                    dst_dset,
+                    z_S_write,
+                    offset=(int(q_dst), 0, int(g0)),
+                    valid_shape=(1, int(mu_S), g_valid),
+                    dtype=np.complex128,
+                    async_contig=True,
+                    overlap=True,
+                    delete=use_contig_del,
+                )
+                if not bool(getattr(dst_io, "d2h_done_on_submit", False)):
+                    dst_io.sync_writes()
+                    _safe_delete_written(z_S_write)
+                z_S_write = None
+            finally:
+                if z_L_chunk is not None and isinstance(z_L_chunk, jax.Array) and not z_L_chunk.is_deleted():
+                    z_L_chunk.delete()
+                if z_S_chunk is not None and isinstance(z_S_chunk, jax.Array) and not z_S_chunk.is_deleted():
+                    z_S_chunk.delete()
+                if z_S_write is not None and isinstance(z_S_write, jax.Array) and not z_S_write.is_deleted():
+                    _safe_delete_written(z_S_write)
+        fin_val = bool(np.asarray(jax.device_get(fin_acc)))
+        if g0_dev is not None:
+            g0_col = np.asarray(gather_to_host(g0_dev))[:int(mu_S)].copy()
+        if not fin_val:
+            raise ValueError(
+                f"GATE downfold_nonfinite: got: non-finite entries in downfolded "
+                f"zeta_q_G at q_dst={q_dst}; want: all finite; "
+                "why: NaN/Inf in zeta_S would corrupt the child zeta_q.h5; "
+                "fix: inspect parent zeta_q.h5 and downfold transfer matrix."
+            )
+    finally:
+        if g0_dev is not None and isinstance(g0_dev, jax.Array) and not g0_dev.is_deleted():
+            g0_dev.delete()
+        if fin_acc is not None and isinstance(fin_acc, jax.Array) and not fin_acc.is_deleted():
+            fin_acc.delete()
     return g0_col
 
 
@@ -1227,15 +1291,16 @@ def _cached_wfn_window(
     }
     from common.collectives import PINNED_BURST_FLUSH_BYTES
 
+    ngk_proc = len(local_devs) * ngk_loc
     d2h_cap = max(1, min(int(PINNED_BURST_FLUSH_BYTES), 256 << 20))
-    bytes_per_band = max(1, nk_raw * ns * ngk_loc * 16)
+    bytes_per_band = max(1, nk_raw * ns * ngk_proc * 16)
     max_bands = max(p_size, d2h_cap // bytes_per_band)
     chunk_b = min(nb_cache, max(p_size, (max_bands // p_size) * p_size))
-    # Match _serve_ibz: chunk over k whenever the populate per-rank transfer would
-    # exceed 256 MiB on nk_raw * chunk_b * ns * ngk_loc * 16.
-    if nk_raw > 1 and (nk_raw * chunk_b * ns * ngk_loc * 16) > d2h_cap:
+    # Match _serve_ibz: chunk over k whenever the populate per-process transfer
+    # would exceed d2h_cap on nk_raw * chunk_b * ns * ngk_proc * 16.
+    if nk_raw > 1 and (nk_raw * chunk_b * ns * ngk_proc * 16) > d2h_cap:
         chunk_b = min(nb_cache, p_size)
-        bytes_per_k_chunk = max(1, chunk_b * ns * ngk_loc * 16)
+        bytes_per_k_chunk = max(1, chunk_b * ns * ngk_proc * 16)
         k_step = max(1, d2h_cap // bytes_per_k_chunk)
     else:
         k_step = nk_raw
@@ -2178,7 +2243,11 @@ def run_downfold(
                         b_id_4_user=b_hi,
                         memory_per_device_gb=float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0),
                     )
-                    band_chunk = min(max(int(mesh_divisor(mesh_xy)), 256), max(int(mesh_divisor(mesh_xy)), nb_win_pad))
+                    _p_band = max(1, int(mesh_divisor(mesh_xy)))
+                    band_chunk = max(
+                        _p_band,
+                        -(-_overlap_psi_band_chunk(nb_win_pad, mesh_xy) // _p_band) * _p_band,
+                    )
                     loaded_psi_S = load_parent_psi_G(
                         wfn=wfn,
                         mesh_xy=mesh_xy,
@@ -2908,6 +2977,10 @@ def run_downfold(
                                         valid_shape=(1, mu_L, mu_L),
                                     )
                                 sched_idx = 0
+                                zeta_chunk_bytes = (
+                                    _effective_zeta_g_chunk_bytes()
+                                    if dst_zeta_io is not None else None
+                                )
                                 for q_slot in range(n_q_disk):
                                     q_full = int(q_slots_full[q_slot])
 
@@ -3218,6 +3291,7 @@ def run_downfold(
                                             contract_q=z_contract_q,
                                             slice_g0=z_slice_g0,
                                             capture_g0=(q_full == 0),
+                                            chunk_bytes=zeta_chunk_bytes,
                                         )
                                         if q_full == 0 and g0_cap is not None:
                                             g0_from_zeta = g0_cap
@@ -4692,6 +4766,7 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
             )
             if hasattr(writer, "prepare_contig_write"):
                 writer.prepare_contig_write(("zeta_q_G",))
+            zeta_chunk_bytes = _effective_zeta_g_chunk_bytes()
             for q in range(nq_disk):
                 q_dev = device_put_process_local(np.int32(perm[q]), rep)
                 g0_cap = _stream_transport_zeta_1q(
@@ -4711,6 +4786,7 @@ def write_downfolded_zeta(src_restart, out_file, T, keep_idx, mu_S, n_q,
                     contract_q=contract_q,
                     slice_g0=slice_g0,
                     capture_g0=(int(perm[q]) == 0),
+                    chunk_bytes=zeta_chunk_bytes,
                 )
                 if int(perm[q]) == 0 and g0_cap is not None:
                     g0_chk = g0_cap

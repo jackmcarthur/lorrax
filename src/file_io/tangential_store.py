@@ -8,10 +8,12 @@ are collective over the supplied mesh, including validation and publication.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from functools import lru_cache, partial
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 
 import jax
@@ -627,7 +629,12 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
             _write_metadata(io, header)
             _write_header(io, header)
             if extent:
-                io.create_dataset("factor", shape=(header["n_q_irr"], header["n_mu_logical"], components, extent), dtype=np.complex128)
+                io.create_dataset(
+                    "factor",
+                    shape=(header["n_q_irr"], header["n_mu_logical"], components, extent),
+                    dtype=np.complex128,
+                    early_alloc=True,
+                )
                 io.create_dataset("poles2_ry2", shape=(header["n_q_irr"], extent), dtype=np.float64)
     if extent and live > extent:
         # A batch past the held extent: the direct datasets become one staged
@@ -655,11 +662,16 @@ def write_tangential_model(path, b, poles2, K, *, q_span, meta, tables,
             del written_poles
             width, name = extent, None
         elif width:
-            io.create_dataset(name + "/factor", shape=(hi-lo, header["n_mu_logical"], components, width), dtype=np.complex128)
+            io.create_dataset(
+                name + "/factor",
+                shape=(hi-lo, header["n_mu_logical"], components, width),
+                dtype=np.complex128,
+                early_alloc=True,
+            )
             io.create_dataset(name + "/poles2", shape=(hi-lo, width), dtype=np.float64)
             with timing.section("write_slab"):
-                io.write_slab(name + "/factor", canonical)
                 io.write_slab(name + "/poles2", poles2)
+                io.write_slab(name + "/factor", canonical, async_contig=True)
         header["written_q"][lo:hi] = [True] * (hi-lo)
         header["K"][lo:hi] = K.tolist()
         header["batches"].append({"lo": lo, "hi": hi, "width": width, "name": name})
@@ -686,14 +698,29 @@ def _direct_extent(meta, header, live, *, whole):
 
     The whole model in one batch (the scalar constructor's only call): the
     extent the finalizer takes (``_k_extent``, recorded now).  A batch of a q
-    range: the SC run's held extent when it covers the batch's K.  Map 0 and
-    a one-shot know their Kmax only at the last batch, so they stage.
+    range: the SC run's held extent when it covers the batch's K, OR a known
+    tight ``pole_budget`` / ``column_bound`` on map 0 / one-shot (avoiding 2x
+    staging write + readback; any later batch exceeding this extent falls back
+    transparently via :func:`_stage_direct`).
     """
     if whole:
         return _k_extent(meta, header, live, record=True)
     held = getattr(meta, "tangential_k_capacity", None)
     extent = 0 if held is None else int(held.get(_held_key(header), 0))
-    return extent if 0 < live <= extent else None
+    if 0 < live <= extent:
+        return extent
+    recipe = header.get("recipe") or {}
+    bound = recipe.get("pole_budget")
+    if bound is None:
+        bound = header.get("column_bound")
+    if bound is not None and live > 0:
+        b_int = int(bound)
+        if live <= b_int <= max(live + 64, 2 * live):
+            if held is not None:
+                key = _held_key(header)
+                held[key] = max(int(held.get(key, 0)), b_int)
+            return b_int
+    return None
 
 
 def _write_final_batch(io, mesh, basis, header, canonical, poles2, K, lo, extent, device_counts=None):
@@ -705,12 +732,6 @@ def _write_final_batch(io, mesh, basis, header, canonical, poles2, K, lo, extent
     # their extent (a handle only knows the datasets it created or opened).
     shape = (header["n_q_irr"], header["n_mu_logical"], components, extent)
     b, written = int(canonical.shape[0]), min(int(canonical.shape[-1]), extent)
-    if written:
-        io.write_slab("factor", canonical, offset=(lo, 0, 0, 0), global_shape=shape)
-    if extent > written:
-        pad = mesh_divisible_shape((b, basis.n_canonical, components, extent-written), mesh, spec)
-        io.write_slab("factor", _zeros(mesh, spec, tuple(pad)), offset=(lo, 0, 0, written),
-                      global_shape=shape)
     poles_h = np.asarray(_replicated_host(poles2), dtype=np.float64)
     k_h = np.asarray(K, dtype=np.int64)
     ext = int(extent)
@@ -721,7 +742,20 @@ def _write_final_batch(io, mesh, basis, header, canonical, poles2, K, lo, extent
     if ext:
         active = np.arange(ext, dtype=np.int64)[None, :] < k_h[:, None]
         rows_h = np.ascontiguousarray(np.where(active, rows_h, 1.0), dtype=np.float64)
+    # Write the tiny replicated poles2_ry2 via PHDF5 first, then dispatch factor
+    # via async_contig=True so POSIX pwrite stays open and overlaps with host hashing.
     io.write_slab("poles2_ry2", rows_h, offset=(lo, 0), global_shape=shape[::3])
+    if written:
+        io.write_slab(
+            "factor", canonical, offset=(lo, 0, 0, 0),
+            global_shape=shape, async_contig=True,
+        )
+    if extent > written:
+        pad = mesh_divisible_shape((b, basis.n_canonical, components, extent-written), mesh, spec)
+        io.write_slab(
+            "factor", _zeros(mesh, spec, tuple(pad)), offset=(lo, 0, 0, written),
+            global_shape=shape, async_contig=True,
+        )
     return rows_h
 
 
@@ -824,9 +858,19 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None):
     mesh = basis.mesh_xy
     components = header.get("factor_components", 1)
     nq, nmu = header["n_q_irr"], header["n_mu_logical"]
-    kmax = _k_extent(meta, header, max(header["K"]), record=True)
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     staged = [v for v in header["batches"] if v["name"] is not None]
+    direct_ext = header.get("direct_extent")
+    max_live = max(header["K"])
+    if direct_ext is not None and not staged and int(direct_ext) >= max_live:
+        kmax = int(direct_ext)
+        held_k = getattr(meta, "tangential_k_capacity", None)
+        if held_k is not None:
+            h_key = _held_key(header)
+            if int(held_k.get(h_key, 0)) < kmax:
+                held_k[h_key] = kmax
+    else:
+        kmax = _k_extent(meta, header, max_live, record=True)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     if header.get("direct_extent") not in (None, kmax):
         _refuse(f"direct model extent {header['direct_extent']} is not the committed Kmax {kmax}")
     if staged:
@@ -851,7 +895,10 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None):
     staged_hashes = {}
     rep = NamedSharding(mesh, P())
     with SlabIO(path, mode="a", mesh=mesh) as io:
-        io.create_dataset("factor", shape=(nq, nmu, components, kmax), dtype=np.complex128)
+        io.create_dataset(
+            "factor", shape=(nq, nmu, components, kmax),
+            dtype=np.complex128, early_alloc=bool(kmax > 0),
+        )
         io.create_dataset("poles2_ry2", shape=(nq, kmax), dtype=np.float64)
         for batch in staged:
             # Preserve the constructor's admitted q batch through finalization.
@@ -876,8 +923,8 @@ def _finalize_model(path, *, meta, header, basis=None, device_counts=None):
                     poles_h = np.ones((hi-lo, kmax), dtype=np.float64)
                 poles_h = _live_poles_host(poles_h, np.asarray(header["K"][lo:hi], np.int64))
             with timing.section("write_slab"):
-                io.write_slab("factor", factor, offset=(lo, 0, 0, 0))
                 io.write_slab("poles2_ry2", poles_h, offset=(lo, 0))
+                io.write_slab("factor", factor, offset=(lo, 0, 0, 0), async_contig=True)
             # Hash the just-written batch while SlabIO's async writer drains it.
             with timing.section("host_digest_hashing"):
                 staged_hashes[lo] = (
@@ -949,8 +996,56 @@ def _gather_k_rows_for_hash(mesh):
     return jax.jit(shard_map(body, mesh=mesh, in_specs=in_spec, out_specs=out_spec, check_vma=False))
 
 
+_HASH_STRIP_BYTES = 256 << 20
+_LE_C16 = np.dtype("<c16")
+
+
+def _hash_row_range(mv, start_row: int, stop_row: int, row_bytes: int, zero_tail: bytes) -> bytes:
+    """Hash ``[start_row, stop_row)`` rows of ``mv`` with SHA-256 (GIL-releasing in OpenSSL)."""
+    sha256 = hashlib.sha256
+    base = start_row * row_bytes
+    end = stop_row * row_bytes
+    if zero_tail:
+        out = []
+        for off in range(base, end, row_bytes):
+            h = sha256(mv[off:off + row_bytes])
+            h.update(zero_tail)
+            out.append(h.digest())
+        return b"".join(out)
+    return b"".join(
+        sha256(mv[off:off + row_bytes]).digest()
+        for off in range(base, end, row_bytes)
+    )
+
+
+def _hash_strip_rows(mv, n_rows_total: int, row_bytes: int, zero_tail: bytes) -> np.ndarray:
+    """Return ``(n_rows_total, 32)`` ``uint8`` SHA-256 row digests, threaded for large strips."""
+    if n_rows_total <= 0:
+        return np.zeros((0, 32), dtype=np.uint8)
+    n_workers = min(8, os.cpu_count() or 1)
+    if n_workers > 1 and n_rows_total >= 128 and n_rows_total * row_bytes >= (1 << 20):
+        step = -(-n_rows_total // n_workers)
+        ranges = [
+            (lo, min(lo + step, n_rows_total))
+            for lo in range(0, n_rows_total, step)
+        ]
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            parts = list(pool.map(
+                lambda r: _hash_row_range(mv, r[0], r[1], row_bytes, zero_tail),
+                ranges,
+            ))
+        buf = b"".join(parts)
+    else:
+        buf = _hash_row_range(mv, 0, n_rows_total, row_bytes, zero_tail)
+    return np.frombuffer(buf, dtype=np.uint8).reshape(n_rows_total, 32)
+
+
 def _hash_factor_batch(factor, poles_host, *, nmu, components, kmax, mesh):
-    """Canonical per-row SHA-256 digests for one ``[b, n_can, comp, K_cap]`` device batch."""
+    """Canonical per-row SHA-256 digests (``uint8``) for one ``[b, n_can, comp, K_cap]`` batch.
+
+    Streams each addressable shard in ``<= 256 MiB`` host strips without a second
+    full host copy and threads SHA-256 over ``memoryview`` slices.
+    """
     b_len = int(factor.shape[0])
     poles_h = np.ascontiguousarray(poles_host[:, :kmax], dtype="<f8")
     if kmax == 0:
@@ -962,8 +1057,12 @@ def _hash_factor_batch(factor, poles_host, *, nmu, components, kmax, mesh):
     written = min(int(factor.shape[-1]), kmax)
     zero_tail = bytes((kmax - written) * 16) if kmax > written else b""
     gathered = _gather_k_rows_for_hash(mesh)(factor)
-    row_hash = np.zeros((b_len, nmu * components, 32), np.uint32)
-    sha256 = hashlib.sha256
+    row_hash = np.zeros((b_len, nmu * components, 32), np.uint8)
+    row_bytes = written * 16
+    zero_digest = (
+        np.frombuffer(hashlib.sha256(zero_tail).digest(), dtype=np.uint8)
+        if written == 0 else None
+    )
     for shard in gathered.addressable_shards:
         if shard.replica_id != 0:
             continue
@@ -978,26 +1077,35 @@ def _hash_factor_batch(factor, poles_host, *, nmu, components, kmax, mesh):
             rows_n = max(0, min(m_sub, m_blk - i_loc, nmu - mu0))
         if rows_n <= 0:
             continue
-        chunk = np.ascontiguousarray(
-            np.asarray(shard.data)[:b_len, :rows_n, :, :written], dtype="<c16")
-        n_rows = rows_n * components
-        row_bytes = written * 16
-        mv = memoryview(chunk.view(np.uint8).ravel())
-        row_lo = mu0 * components
-        for dq in range(b_len):
-            base = dq * n_rows * row_bytes
-            if zero_tail:
-                digests = []
-                for off in range(base, base + n_rows * row_bytes, row_bytes):
-                    h = sha256(mv[off:off + row_bytes])
-                    h.update(zero_tail)
-                    digests.append(h.digest())
-                buf = b"".join(digests)
-            else:
-                buf = b"".join(
-                    sha256(mv[off:off + row_bytes]).digest()
-                    for off in range(base, base + n_rows * row_bytes, row_bytes))
-            row_hash[dq, row_lo:row_lo + n_rows] = np.frombuffer(buf, np.uint8).reshape(n_rows, 32)
+        if written == 0:
+            row_lo = mu0 * components
+            row_hash[:, row_lo:row_lo + rows_n * components] = zero_digest
+            continue
+        bytes_per_row = max(1, components * row_bytes)
+        bytes_per_q = max(1, rows_n * bytes_per_row)
+        if bytes_per_q <= _HASH_STRIP_BYTES:
+            q_step = max(1, min(b_len, _HASH_STRIP_BYTES // bytes_per_q))
+            r_step = rows_n
+        else:
+            q_step = 1
+            r_step = max(1, min(rows_n, _HASH_STRIP_BYTES // bytes_per_row))
+        sdata = shard.data
+        for q0 in range(0, b_len, q_step):
+            q1 = min(q0 + q_step, b_len)
+            dq_n = q1 - q0
+            for r0 in range(0, rows_n, r_step):
+                r1 = min(r0 + r_step, rows_n)
+                dr_n = r1 - r0
+                strip = np.asarray(sdata[q0:q1, r0:r1, :, :written])
+                if strip.dtype != _LE_C16 or not strip.flags.c_contiguous:
+                    strip = np.ascontiguousarray(strip, dtype=_LE_C16)
+                n_strip_rows = dr_n * components
+                mv = memoryview(strip.view(np.uint8).ravel())
+                dig = _hash_strip_rows(mv, dq_n * n_strip_rows, row_bytes, zero_tail)
+                dig = dig.reshape(dq_n, n_strip_rows, 32)
+                row_lo = (mu0 + r0) * components
+                row_hash[q0:q1, row_lo:row_lo + n_strip_rows] = dig
+                del mv, strip, dig
     del gathered
     return row_hash, poles_h
 
@@ -1038,13 +1146,23 @@ def _finish_inflight_digest(header, batches_by_lo, mesh):
         pos = hi
     if pos != nq:
         return None
-    local_hashes = np.concatenate([rh for _, _, rh, _ in ordered], axis=0)
+    local_hashes = np.ascontiguousarray(
+        np.concatenate([rh for _, _, rh, _ in ordered], axis=0), dtype=np.uint8,
+    )
     all_poles = np.concatenate([ph for _, _, _, ph in ordered], axis=0)
     with timing.section("digest_reduction"):
-        row_hashes = psum_replicate(local_hashes, mesh)
-    for q in range(nq):
-        digest.update(row_hashes[q].astype(np.uint8).tobytes())
-        digest.update(all_poles[q:q + 1].tobytes())
+        # Each row belongs to a unique rank (disjoint non-zero entries), so viewing
+        # contiguous 32-byte uint8 digests as 8 uint32 words reduces in 1x bytes
+        # (zero 4x bloat, zero overflow) across CPU/CUDA/ROCm backends.
+        row_bytes_q = max(1, int(local_hashes.shape[1]) * 32)
+        q_chunk = max(1, min(nq, _HASH_STRIP_BYTES // row_bytes_q))
+        for q0 in range(0, nq, q_chunk):
+            q1 = min(q0 + q_chunk, nq)
+            sub = np.ascontiguousarray(local_hashes[q0:q1], dtype=np.uint8)
+            red = psum_replicate(sub.view(np.uint32), mesh).view(np.uint8)
+            for dq in range(q1 - q0):
+                digest.update(red[dq].tobytes())
+                digest.update(all_poles[q0 + dq:q0 + dq + 1].tobytes())
     return digest.hexdigest()
 
 

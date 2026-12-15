@@ -14,6 +14,20 @@ listed under "Not yet conforming" in docs/architecture/decisions.md
 
 #: Per-rank bytes of one tile's scaling set.
 TILE_BYTES = 1 << 30
+#: Bounds for budget-scaled tile caps (:func:`scaled_tile_bytes`).
+MIN_SCALED_TILE_BYTES = 512 << 20
+MAX_SCALED_TILE_BYTES = 4 << 30
+
+
+def scaled_tile_bytes(budget_bytes: float | int | None) -> int:
+    """Budget-aware tile bound: ``clamp(int(0.03 * budget_bytes), 512 MiB, 4 GiB)``.
+
+    Returns :data:`TILE_BYTES` when ``budget_bytes`` is ``None`` or non-positive.
+    """
+    if budget_bytes is None or float(budget_bytes) <= 0.0:
+        return int(TILE_BYTES)
+    raw = int(0.03 * float(budget_bytes))
+    return max(MIN_SCALED_TILE_BYTES, min(MAX_SCALED_TILE_BYTES, raw))
 
 
 def tile_units(per_unit_bytes: float, n_units: int, *, floor: int = 1) -> int:

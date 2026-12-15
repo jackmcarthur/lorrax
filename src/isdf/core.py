@@ -877,7 +877,10 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     q_tile_bytes = output_bytes // max(1, int(nq))
     tile_work_cap = max(4 * int(TILE_BYTES), 2 * q_tile_bytes)
     column_plan = r_plan.dirac_halves()[0] if ns == 4 else r_plan
-    width = columns
+    room_for_tile = max(0, int(room) - int(res_output_bytes))
+    cap_bytes = min(room_for_tile, int(tile_work_cap))
+    max_fit_cols = max(1, int(cap_bytes // max(1, int(per_column_min))))
+    width = min(columns, max_fit_cols)
     previous_shape = None
     while True:
         shape = column_plan.cct_column_shape(width)
@@ -886,7 +889,11 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
                 or not room_test(lambda r, minimum=lower: minimum <= r, room))
                 and shape != previous_shape and width > 1):
             previous_shape = shape
-            width = max(1, width // 2)
+            # Orbit packing can bump shape[1] slightly above width; step down by the
+            # overshoot rather than halving away ~50% of available room.
+            overshoot = max(1, int(shape[1]) - max_fit_cols)
+            step = min(overshoot, max(1, width // 2))
+            width = max(1, width - step)
             continue
         break
     return room, world, output_bytes, per_column_min, column_plan, width
@@ -1547,6 +1554,7 @@ def _identity_pad_block_diagonal(
     n_rmu_logical: int,
     mesh_xy: Mesh,
     donate: bool = False,
+    scratch_dir: str | None = None,
 ) -> jax.Array:
     """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
     from common.collectives import is_disk_spill, is_q_spill
@@ -1570,9 +1578,20 @@ def _identity_pad_block_diagonal(
         if not donate:
             if disk_mode:
                 M.flush(agree=True)
+                _m_sdir = (
+                    scratch_dir
+                    or getattr(M, "scratch_dir", None)
+                    or getattr(M, "_scratch_dir", None)
+                    or getattr(getattr(M, "_scratch", None), "scratch_dir", None)
+                    or (
+                        os.path.dirname(os.path.abspath(os.fspath(M.path)))
+                        if getattr(M, "path", None)
+                        else None
+                    )
+                )
                 target = allocate_q_disk_spill(
                     tuple(int(s) for s in M.shape), M.dtype, M.sharding,
-                    scratch_dir=getattr(M, "scratch_dir", None), tag="cq_pad",
+                    scratch_dir=_m_sdir, tag="cq_pad",
                 )
                 try:
                     for q in range(int(nq)):
@@ -1843,22 +1862,19 @@ def _charge_factor_room_plan(mesh_xy, shape, dtype):
     """Shared room/reserve/prefer_local_batch setup for ``_factor_c_q_face`` and ahead compiles."""
     from lxkit import memory
     from common.gpu_utils import shared_device_room
-    from distrib_la import eigh_stack_proposal, room_or_exhausted
+    from distrib_la import room_or_exhausted
+    del shape, dtype
     room = shared_device_room("isdf zeta charge factor")
     reserve = memory.contexts().at(int(mesh_xy.size)) if int(mesh_xy.size) > 1 else 0
     plan_room = room_or_exhausted(
         max(0, int(room) - int(reserve)),
         stage="isdf charge factor provider contexts", priced_bytes=int(reserve),
         available_bytes=int(room)) if int(room) > 0 else room
-    n = int(shape[-1])
-    local_linalg = memory.run().get("linalg", "local") == "local"
-    prefer_local_batch = (
-        local_linalg
-        and int(plan_room) > 0
-        and n % int(mesh_xy.shape["x"]) == 0
-        and n % int(mesh_xy.shape["y"]) == 0
-        and eigh_stack_proposal(mesh_xy, shape, dtype) <= int(plan_room)
-    )
+    # Route ``linalg="local"`` through the same ``distrib_la.plan(..., budget_bytes=plan_room)``
+    # pricing path as ``linalg="auto"``: ``decide_route`` picks ``ROUTE_BATCH_RESHARD`` when
+    # local-batch fits and is faster (with zero cuSOLVERMp bootstrap via ``workspace_bytes_per_rank``)
+    # and switches to distributed-face when ``Q << P`` (e.g. Q=1 at P=576) or local exceeds room.
+    prefer_local_batch = False
     return room, plan_room, prefer_local_batch
 
 
@@ -1876,6 +1892,68 @@ def _face_q_slice_kernels(mesh_xy: Mesh):
         return jax.lax.dynamic_update_slice_in_dim(arr, slice_q, q_idx, axis=0)
 
     return take_q, insert_q
+
+
+def _pad_face_q_chunk(arr: jax.Array, target_b: int) -> jax.Array:
+    """Pad a face-sharded ``(qn, n, n)`` tail chunk to ``(target_b, n, n)`` by repeating its last slice."""
+    qn = int(arr.shape[0])
+    pad_n = int(target_b) - qn
+    if pad_n <= 0:
+        return arr
+    # Repeat the last valid Hermitian PSD matrix along axis 0 strictly locally on each shard
+    # so padded slots have valid spectra (no false rank-cut warnings) and zero collectives.
+    local_parts = [
+        jnp.concatenate(
+            [sh.data, jnp.repeat(sh.data[-1:, :, :], pad_n, axis=0)],
+            axis=0,
+        )
+        for sh in arr.addressable_shards
+    ]
+    return jax.make_array_from_single_device_arrays(
+        (int(target_b), *arr.shape[1:]), arr.sharding, local_parts,
+    )
+
+
+def _trim_face_q_chunk(arr: jax.Array, keep_n: int) -> jax.Array:
+    """Trim a padded face-sharded ``(batch_q, n, n)`` output chunk back to ``(keep_n, n, n)``."""
+    if int(arr.shape[0]) == int(keep_n):
+        return arr
+    local_parts = [sh.data[:int(keep_n)] for sh in arr.addressable_shards]
+    return jax.make_array_from_single_device_arrays(
+        (int(keep_n), *arr.shape[1:]), arr.sharding, local_parts,
+    )
+
+
+def _choose_host_spill_eigh_batch(
+    nq: int,
+    n: int,
+    dtype,
+    mesh_xy: Mesh,
+    agreed_room: int,
+    *,
+    force_1q: bool = False,
+) -> int:
+    """Return room-sized ``B_q = k * P`` chunk size for host/disk-staged ``ROUTE_BATCH_RESHARD`` eigh, else ``1``."""
+    from distrib_la import analytic_op_bytes
+
+    p_size = int(mesh_xy.size)
+    if force_1q or p_size <= 1 or int(nq) < p_size or int(agreed_room) <= 0:
+        return 1
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if int(n) % px != 0 or int(n) % py != 0:
+        return 1
+    itemsize = int(np.dtype(dtype).itemsize)
+    mat_bytes = int(n) * int(n) * itemsize
+    single_ws = int(analytic_op_bytes("eigh", int(n), np.dtype(dtype)))
+    # Per k (1 matrix per rank = P matrices total): input face + output face + local syevd workspace.
+    per_k_bytes = single_ws + 2 * mat_bytes
+    if per_k_bytes <= 0 or int(agreed_room) < per_k_bytes:
+        return 1
+    k_fit = int(agreed_room) // per_k_bytes
+    # Bound chunk face staging to <= 4 GiB/rank (still >= 1 matrix/rank whenever 1 fits).
+    k_stage = max(1, (4 << 30) // max(1, mat_bytes))
+    k = max(1, min(int(nq) // p_size, k_fit, k_stage))
+    return k * p_size
 
 
 def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
@@ -2024,23 +2102,74 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh_xy.local_devices)
     agreed_room = int(room)
     qm_bytes = nq * slice_bytes
+    batch_q = 1
+    batched_spill_prog = None
     if c_is_host_spill:
-        spill_1q_phase = (
-            'first' if (prefer_local_batch or _use_1q(False))
-            else ('whole' if _use_1q(True) else 'first')
+        # Try room-sized B_q = k * P chunks via ROUTE_BATCH_RESHARD (P-way parallel local
+        # syevd) whenever B_q >= P matrices fit room; fall back seamlessly to 1-q when M is huge.
+        p_size = int(mesh_xy.size)
+        cand_bq = _choose_host_spill_eigh_batch(
+            nq, n, c_dtype, mesh_xy, agreed_room, force_1q=bool(_force_1q_host_spill),
         )
-        def _price_prestaged_1q():
-            p1 = price(None, spill_1q_phase)
-            p1_bytes = -agreed_chunk(-int(p1.bytes()))
-            return replace(
-                memory.priced(int(p1_bytes), f"1-q host-staged Cplus {spill_1q_phase}"),
-                whole=0)
-        chosen = memory.admit("charge Cplus factor", [('1-q host spill', _price_prestaged_1q)], agreed_room)
-        rounds = None
-        whole_plan = (spill_1q_phase == 'whole')
-        use_1q = _use_1q(whole_plan)
-        chosen_bytes = -agreed_chunk(-int(price(None, spill_1q_phase).bytes()))
-        use_1q_host_spill = True
+        if cand_bq >= p_size and cand_bq > 1:
+            tried_bqs = [cand_bq] if cand_bq == p_size else [cand_bq, p_size]
+            for try_bq in tried_bqs:
+                eig_b = plan("eigh", mesh_xy, n=n, budget_bytes=agreed_room)
+                chunk_shape = (int(try_bq), n, n)
+                rt_b = eig_b.stack_route(chunk_shape, c_dtype, traced=False)
+                if rt_b.route != ROUTE_BATCH_RESHARD:
+                    break
+                chunk_abs = jax.ShapeDtypeStruct(chunk_shape, c_dtype, sharding=face)
+                eig_c, prog_c, get_phase_c = _charge_factor_program(
+                    chunk_abs, mesh_xy, n_log, float(rcond), agreed_room, None,
+                    prefer_local_batch=False, force_distributed=False, donate=False,
+                    pad_mask=pad_mask_np,
+                )
+                comp_c = get_phase_c('first')
+                ws_c = _charge_factor_workspace(
+                    eig_c, chunk_shape, c_dtype, first=True, rounds=None,
+                    force_distributed=False,
+                )
+                priced_c = compiled_price(
+                    compiled=comp_c, extra=ws_c + int(try_bq) * slice_bytes,
+                    ranks=p_size, face=True, contexts=False,
+                    source=f"complete {try_bq}-q host-staged Cplus local-batch program plus queried workspace",
+                )
+                need_c = -agreed_chunk(-int(priced_c.bytes()))
+                if need_c <= agreed_room:
+                    batch_q = int(try_bq)
+                    batched_spill_prog = (eig_c, prog_c, get_phase_c)
+                    chosen = memory.admit(
+                        "charge Cplus factor",
+                        [(f'{batch_q}-q host spill', lambda nb=need_c, bq=batch_q: replace(
+                            memory.priced(int(nb), f"{bq}-q host-staged Cplus local-batch"),
+                            whole=0,
+                        ))],
+                        agreed_room,
+                    )
+                    rounds = None
+                    whole_plan = False
+                    use_1q = False
+                    chosen_bytes = int(need_c)
+                    use_1q_host_spill = True
+                    break
+        if batched_spill_prog is None:
+            spill_1q_phase = (
+                'first' if (prefer_local_batch or _use_1q(False))
+                else ('whole' if _use_1q(True) else 'first')
+            )
+            def _price_prestaged_1q():
+                p1 = price(None, spill_1q_phase)
+                p1_bytes = -agreed_chunk(-int(p1.bytes()))
+                return replace(
+                    memory.priced(int(p1_bytes), f"1-q host-staged Cplus {spill_1q_phase}"),
+                    whole=0)
+            chosen = memory.admit("charge Cplus factor", [('1-q host spill', _price_prestaged_1q)], agreed_room)
+            rounds = None
+            whole_plan = (spill_1q_phase == 'whole')
+            use_1q = _use_1q(whole_plan)
+            chosen_bytes = -agreed_chunk(-int(price(None, spill_1q_phase).bytes()))
+            use_1q_host_spill = True
     else:
         spill_1q_phase = ('first' if _use_1q(False) else ('whole' if _use_1q(True) else None))
         can_1q_spill = bool(consume and nq > 1 and is_accel and spill_1q_phase is not None)
@@ -2081,7 +2210,11 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         from common.host_read import host_tree
         from common.progress import LoopProgress
         from distrib_la import ensure_sharding
-        if use_1q or c_is_host_spill:
+        if batched_spill_prog is not None:
+            eig, program, get_phase = batched_spill_prog
+            _runner = program.runner(get_phase('first'))
+            step_fn = lambda c_q, _retry_fn=None: _runner(c_q)
+        elif use_1q or c_is_host_spill:
             eig, program, get_phase = prepare(
                 rounds, whole_plan=whole_plan, donate=(use_1q and not whole_plan),
             )
@@ -2117,17 +2250,29 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             step_fn = lambda c_q, _retry_fn=None: _runner(c_q)
         qm_bytes = nq * slice_bytes
         eff_room_1q = agreed_room if c_is_host_spill else (agreed_room + qm_bytes)
-        overlap = bool(eff_room_1q >= (chosen_bytes + slice_bytes))
-        # Drain q-1 async D2H before q H2D when 1*M >= 512 MiB so multi-GB D2H
+        chunk_bytes = batch_q * slice_bytes
+        overlap = bool(batch_q == 1 and eff_room_1q >= (chosen_bytes + slice_bytes))
+        # Drain q-1 async D2H before q H2D when chunk >= 512 MiB so multi-GB D2H
         # and H2D transfers never overlap inside PJRT's pinned host BFC pool.
-        flush_before_h2d = bool(slice_bytes >= int(PINNED_BURST_FLUSH_BYTES))
+        flush_before_h2d = bool(chunk_bytes >= int(PINNED_BURST_FLUSH_BYTES))
         _disk_route = bool(c_is_disk_spill or use_disk_spill)
+        _eff_spill_dir = (
+            disk_spill_dir
+            or getattr(C_q, "scratch_dir", None)
+            or getattr(C_q, "_scratch_dir", None)
+            or getattr(getattr(C_q, "_scratch", None), "scratch_dir", None)
+            or (
+                os.path.dirname(os.path.abspath(os.fspath(C_q.path)))
+                if getattr(C_q, "path", None)
+                else None
+            )
+        )
         if c_is_host_spill:
             _kind_lbl = "QDiskSpill" if c_is_disk_spill else "QHostSpill"
             log.info(
-                f"  [ISDF 1-q factor {'disk' if c_is_disk_spill else 'host'}] reusing pre-staged C_q {_kind_lbl} "
-                f"({qm_bytes / 1e9:.2f} GB/rank, 0 B re-spill) across {nq} 1-q eigh solves "
-                f"(async_d2h={overlap}, return_q_host_spill={bool(return_q_host_spill)})"
+                f"  [ISDF {batch_q}-q factor {'disk' if c_is_disk_spill else 'host'}] reusing pre-staged C_q {_kind_lbl} "
+                f"({qm_bytes / 1e9:.2f} GB/rank, 0 B re-spill) across {nq} q-points "
+                f"(batch_q={batch_q}, async_d2h={overlap}, return_q_host_spill={bool(return_q_host_spill)})"
             )
             C_q_host = C_q
             owns_c_host = bool(consume)
@@ -2135,7 +2280,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 B_host = C_q_host
             elif _disk_route:
                 B_host = allocate_q_disk_spill(
-                    c_shape, c_dtype, face, scratch_dir=disk_spill_dir, tag="bq",
+                    c_shape, c_dtype, face, scratch_dir=_eff_spill_dir, tag="bq",
                 )
             else:
                 B_host = allocate_q_host_spill(c_shape, c_dtype, face)
@@ -2153,7 +2298,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             with timing.section("cplus.1q_spill"):
                 if _disk_route:
                     C_q_host = spill_to_q_disk(
-                        C_q_face, delete=True, scratch_dir=disk_spill_dir, tag="cq_bq",
+                        C_q_face, delete=True, scratch_dir=_eff_spill_dir, tag="cq_bq",
                     )
                 else:
                     C_q_host = spill_to_q_host(C_q_face, delete=True)
@@ -2163,7 +2308,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         fig_list = []
         _cprog = LoopProgress(
             nq,
-            title=f"ISDF metric eigh C_q^+ (1-q {'disk' if _is_disk_sp(C_q_host) else 'host'}-staged)",
+            title=f"ISDF metric eigh C_q^+ ({batch_q}-q {'disk' if _is_disk_sp(C_q_host) else 'host'}-staged)",
             item_name="q-point",
             max_updates=min(nq, 10),
             quiet_single=True,
@@ -2172,32 +2317,53 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             if _is_disk_sp(C_q_host) and nq > 0:
                 C_q_host.prefetch(0)
             with AsyncQHostWriter(disk_spills=[B_host]) as writer:
-                for q in range(nq):
-                    if flush_before_h2d and q > 0:
+                for q0 in range(0, nq, batch_q):
+                    q1 = min(nq, q0 + batch_q)
+                    qn = q1 - q0
+                    if flush_before_h2d and q0 > 0:
                         with timing.section("cplus.1q_d2h"):
                             writer.flush()
                     with timing.section("cplus.1q_h2d"):
-                        c_q = slice_host_spill(C_q_host, q, q + 1)
-                    if _is_disk_sp(C_q_host) and q + 1 < nq:
-                        C_q_host.prefetch(q + 1)
+                        c_chunk_raw = slice_host_spill(C_q_host, q0, q1)
+                        if qn < batch_q:
+                            c_chunk = _pad_face_q_chunk(c_chunk_raw, batch_q)
+                            if hasattr(c_chunk_raw, "delete") and not c_chunk_raw.is_deleted():
+                                c_chunk_raw.delete()
+                            del c_chunk_raw
+                        else:
+                            c_chunk = c_chunk_raw
+                    if _is_disk_sp(C_q_host) and q1 < nq:
+                        C_q_host.prefetch(q1)
                     with timing.section("cplus.1q_eigh"):
-                        b_q, fig_q = step_fn(
-                            c_q,
-                            _retry_fn=(lambda _q=q: slice_host_spill(C_q_host, _q, _q + 1)),
-                        )
-                        b_q.block_until_ready()
-                    if hasattr(c_q, "delete") and not c_q.is_deleted():
-                        c_q.delete()
-                    del c_q
-                    # Release input slot q before flushing prior/submitting b_q so host RAM stays <= 1*QM
-                    # (and QDiskSpill overwrites slot q in-place in the exact same single scratch file).
+                        def _retry_chunk(_q0=q0, _q1=q1, _qn=qn, _bq=batch_q):
+                            raw = slice_host_spill(C_q_host, _q0, _q1)
+                            if _qn < _bq:
+                                padded = _pad_face_q_chunk(raw, _bq)
+                                if hasattr(raw, "delete") and not raw.is_deleted():
+                                    raw.delete()
+                                return padded
+                            return raw
+                        b_chunk, fig_chunk = step_fn(c_chunk, _retry_fn=_retry_chunk)
+                        b_chunk.block_until_ready()
+                    if hasattr(c_chunk, "delete") and not c_chunk.is_deleted():
+                        c_chunk.delete()
+                    del c_chunk
+                    if qn < batch_q:
+                        b_trimmed = _trim_face_q_chunk(b_chunk, qn)
+                        b_trimmed.block_until_ready()
+                        if hasattr(b_chunk, "delete") and not b_chunk.is_deleted():
+                            b_chunk.delete()
+                        b_chunk = b_trimmed
+                        fig_chunk = jax.tree.map(lambda a: a[:qn], fig_chunk)
+                    # Release input slots [q0:q1) before writing b_chunk so host RAM stays <= 1*QM
+                    # (and QDiskSpill overwrites slots [q0:q1) in-place in the same scratch file).
                     if owns_c_host:
-                        release_q_slice(C_q_host, q, q + 1)
+                        release_q_slice(C_q_host, q0, q1)
                     with timing.section("cplus.1q_d2h"):
-                        writer.submit(B_host, q, b_q, delete=True, overlap=overlap)
-                    del b_q
-                    fig_list.append(fig_q)
-                    _cprog.step()
+                        writer.submit(B_host, q0, b_chunk, delete=True, overlap=overlap)
+                    del b_chunk
+                    fig_list.append(fig_chunk)
+                    _cprog.step(count=qn)
                 with timing.section("cplus.1q_d2h"):
                     writer.flush()
             if return_q_host_spill:
@@ -2212,7 +2378,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             raise
         _cprog.finish(details=((
             "route",
-            f"1-q {'QDiskSpill' if _is_disk_sp(B_host) else 'QHostSpill'} "
+            f"{batch_q}-q {'QDiskSpill' if _is_disk_sp(B_host) else 'QHostSpill'} "
             f"(C_q {'reused' if c_is_host_spill else 'spilled'}, "
             f"async_d2h={overlap}, kept_on_host={bool(return_q_host_spill)})",
         ),))
@@ -2683,7 +2849,8 @@ def factor_c_q(
         # Pad-block identity is needed only for transverse LU / inverse; pass
         # donate=bool(consume) so consume=False never deletes or mutates caller's C_q.
         C_q = _identity_pad_block_diagonal(
-            C_q, n_rmu_logical=n_rmu_logical, mesh_xy=mesh_xy, donate=bool(consume))
+            C_q, n_rmu_logical=n_rmu_logical, mesh_xy=mesh_xy, donate=bool(consume),
+            scratch_dir=disk_spill_dir)
         t_kind = _resolve_solver_kind(
             int(vertex_mu_L), solver_kind, n_rmu=n_rmu_logical)
         if t_kind not in ('lu', 'inverse'):

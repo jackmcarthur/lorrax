@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 
+import dataclasses
 import os
-from functools import partial
+from functools import lru_cache, partial
 from types import SimpleNamespace
 
 import jax
@@ -12,7 +13,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import NamedSharding, PartitionSpec as P
 from ffi import _services
+from common import timing
 from common.log import get_logger
+from common.progress import LoopProgress
 
 log = get_logger(__name__)
 
@@ -158,9 +161,20 @@ def _mpa_expected_artifact_identity(
             occ_extra["occ_smearing_family"] = str(occupation_state.smearing_family)
         if getattr(occupation_state, "smearing_width_ry", None) is not None:
             occ_extra["occ_smearing_width_ry"] = str(float(occupation_state.smearing_width_ry))
-    b4_chi_val = getattr(meta, "b_id_4_chi", None)
-    if b4_chi_val is None:
-        b4_chi_val = getattr(meta, "b_id_4_user", None)
+    b4_user = getattr(meta, "b_id_4_user", None)
+    b4_chi_val = getattr(meta, "b_id_4_chi_user", None)
+    if b4_chi_val is None or int(b4_chi_val) <= 0:
+        b4_chi_raw = getattr(meta, "b_id_4_chi", None)
+        if b4_chi_raw is not None:
+            b4_chi_val = (
+                min(int(b4_chi_raw), int(b4_user))
+                if (b4_user is not None and int(b4_user) > 0)
+                else int(b4_chi_raw)
+            )
+        elif b4_user is not None and int(b4_user) > 0:
+            b4_chi_val = int(b4_user)
+        else:
+            b4_chi_val = None
     extras = {
         "coulomb": ({"v_q_sha256": str(v_q_sha256)} if v_q_sha256 else {}),
         "head": {"head_model": str(head_model or "")},
@@ -759,103 +773,108 @@ def _solve_wc(
 
     head_samples = []
     shape = (n_z, q_idx.size, meta.n_rmu, meta.n_rmu)
-    for index in range(n_z):
-        need_live_w = bool(bgw_q0 is not None or head_response is not None)
-        chi = None
-        if not wc_ready[index] or bgw_q0 is not None:
-            chi, _ = _bundle_reader.read_w_slab_collective(
-                sample_path, _CHI, index, mesh_xy=mesh_xy)
-            chi = _to_run_order(chi, meta, consume=True)
-        chi_q0 = None
-        if bgw_q0 is not None:
-            # ``solve_w`` donates the full chi buffer.  Retain only one
-            # distributed (mu,nu) row for the finite-q epsilon scalar; no
-            # process materialises an N_mu^2 object.
-            q0row = int(bgw_q0.wedge_row)
-            chi_q0 = chi[q0row:q0row + 1].copy()
-        if wc_ready[index]:
-            if need_live_w:
-                Wc, _ = _bundle_reader.read_w_slab_collective(
-                    sample_path, _WC, index, mesh_xy=mesh_xy)
-                W = _to_run_order(Wc, meta, consume=True) + V
-                Wc = None
-                W.block_until_ready()
+    with LoopProgress(
+        int(n_z), print_fn, title="MPA Dyson Wc", item_name="sample",
+        enabled=(int(n_z) > 1),
+    ) as _dyson_bar:
+        for index in range(n_z):
+            need_live_w = bool(bgw_q0 is not None or head_response is not None)
+            chi = None
+            if not wc_ready[index] or bgw_q0 is not None:
+                chi, _ = _bundle_reader.read_w_slab_collective(
+                    sample_path, _CHI, index, mesh_xy=mesh_xy)
+                chi = _to_run_order(chi, meta, consume=True)
+            chi_q0 = None
+            if bgw_q0 is not None:
+                # ``solve_w`` donates the full chi buffer.  Retain only one
+                # distributed (mu,nu) row for the finite-q epsilon scalar; no
+                # process materialises an N_mu^2 object.
+                q0row = int(bgw_q0.wedge_row)
+                chi_q0 = chi[q0row:q0row + 1].copy()
+            if wc_ready[index]:
+                if need_live_w:
+                    Wc, _ = _bundle_reader.read_w_slab_collective(
+                        sample_path, _WC, index, mesh_xy=mesh_xy)
+                    W = _to_run_order(Wc, meta, consume=True) + V
+                    Wc = None
+                    W.block_until_ready()
+                else:
+                    Wc = W = None
             else:
-                Wc = W = None
-        else:
-            W = solve_w(
-                V, chi, meta, mesh_xy, dyson_solver=dyson_solver,
-                distrib_la_batched_route=distrib_la_batched_route)
-            W.block_until_ready()
-        if bgw_q0 is not None:
-            from gw.head_correction import (
-                bgw_q0shift_head_sample,
-                finite_q0_epsinv_head,
-            )
-            from gw.w_isdf import _w_solve_pref_scalar
-            epsinv = finite_q0_epsinv_head(
-                chi_q0,
-                W[q0row:q0row + 1],
-                bgw_q0.g_head,
-                bgw_q0.v_bare,
-                _w_solve_pref_scalar(meta),
-                mesh_xy=mesh_xy,
-            )
-            eps_value = complex(np.asarray(epsinv)[0])
-            bgw_epsinv.append(eps_value)
-            omega = (
-                complex(head_response.omegas[index])
-                if head_response is not None
-                else complex(z_values[index]))
-            head_samples.append(
-                bgw_q0shift_head_sample(bgw_vhead, eps_value, omega))
-            log.debug(
-                f"  [bgw q0] sample {index:02d}: z={omega!r}, "
-                f"epsinv_00(head+wings)={eps_value.real:.12e}"
-                + (f"{eps_value.imag:+.12e}j" if eps_value.imag else ""))
-            del chi_q0, epsinv
-        elif head_response is not None:
-            head_samples.append(finalize_iteration_head_sample(
-                head_response,
-                index,
-                None if gamma is None else W[gamma],
-                wfn=wfn,
-                meta=meta,
-                config=config,
-                mesh=mesh_xy,
-            ))
-        if not wc_ready[index]:
-            Wc = _to_store_order(_subtract_bare(W, V), meta, consume=True)
-            W = None
-            Wc.block_until_ready()
-            mpa_store.write_w_slab_collective(
-                sample_path, _WC, index, Wc, mesh_xy=mesh_xy,
-                global_shape=shape)
-        del chi, W, Wc
+                W = solve_w(
+                    V, chi, meta, mesh_xy, dyson_solver=dyson_solver,
+                    distrib_la_batched_route=distrib_la_batched_route)
+                W.block_until_ready()
+            if bgw_q0 is not None:
+                from gw.head_correction import (
+                    bgw_q0shift_head_sample,
+                    finite_q0_epsinv_head,
+                )
+                from gw.w_isdf import _w_solve_pref_scalar
+                epsinv = finite_q0_epsinv_head(
+                    chi_q0,
+                    W[q0row:q0row + 1],
+                    bgw_q0.g_head,
+                    bgw_q0.v_bare,
+                    _w_solve_pref_scalar(meta),
+                    mesh_xy=mesh_xy,
+                )
+                eps_value = complex(np.asarray(epsinv)[0])
+                bgw_epsinv.append(eps_value)
+                omega = (
+                    complex(head_response.omegas[index])
+                    if head_response is not None
+                    else complex(z_values[index]))
+                head_samples.append(
+                    bgw_q0shift_head_sample(bgw_vhead, eps_value, omega))
+                log.debug(
+                    f"  [bgw q0] sample {index:02d}: z={omega!r}, "
+                    f"epsinv_00(head+wings)={eps_value.real:.12e}"
+                    + (f"{eps_value.imag:+.12e}j" if eps_value.imag else ""))
+                del chi_q0, epsinv
+            elif head_response is not None:
+                head_samples.append(finalize_iteration_head_sample(
+                    head_response,
+                    index,
+                    None if gamma is None else W[gamma],
+                    wfn=wfn,
+                    meta=meta,
+                    config=config,
+                    mesh=mesh_xy,
+                ))
+            if not wc_ready[index]:
+                Wc = _to_store_order(_subtract_bare(W, V), meta, consume=True)
+                W = None
+                Wc.block_until_ready()
+                mpa_store.write_w_slab_collective(
+                    sample_path, _WC, index, Wc, mesh_xy=mesh_xy,
+                    global_shape=shape)
+            del chi, W, Wc
 
-        if (reflected_chi_name is not None
-                and not negative_wc_ready[index]):
-            chi_reflected, _ = _bundle_reader.read_w_slab_collective(
-                sample_path, reflected_chi_name, index, mesh_xy=mesh_xy)
-            chi_reflected = _to_run_order(chi_reflected, meta, consume=True)
-            W_reflected = solve_w(
-                V, chi_reflected, meta, mesh_xy,
-                dyson_solver=dyson_solver,
-                distrib_la_batched_route=distrib_la_batched_route)
-            # The ordered sweep supplies W(-conj(z)) in the upper half
-            # plane.  Causality gives W(-z)=W(-conj(z))^dagger.  This is an
-            # independently sampled partner, not a Hermitisation of W(z).
-            from common.collectives import transpose_xy
-            Wc_negative = jnp.conj(transpose_xy(_subtract_bare(W_reflected, V), mesh_xy))
-            W_reflected = None
-            Wc_negative = _to_store_order(jax.lax.with_sharding_constraint(
-                Wc_negative,
-                NamedSharding(mesh_xy, P(None, "x", "y"))), meta, consume=True)
-            Wc_negative.block_until_ready()
-            mpa_store.write_w_slab_collective(
-                sample_path, negative_wc_name, index, Wc_negative,
-                mesh_xy=mesh_xy, global_shape=shape)
-            del chi_reflected, W_reflected, Wc_negative
+            if (reflected_chi_name is not None
+                    and not negative_wc_ready[index]):
+                chi_reflected, _ = _bundle_reader.read_w_slab_collective(
+                    sample_path, reflected_chi_name, index, mesh_xy=mesh_xy)
+                chi_reflected = _to_run_order(chi_reflected, meta, consume=True)
+                W_reflected = solve_w(
+                    V, chi_reflected, meta, mesh_xy,
+                    dyson_solver=dyson_solver,
+                    distrib_la_batched_route=distrib_la_batched_route)
+                # The ordered sweep supplies W(-conj(z)) in the upper half
+                # plane.  Causality gives W(-z)=W(-conj(z))^dagger.  This is an
+                # independently sampled partner, not a Hermitisation of W(z).
+                from common.collectives import transpose_xy
+                Wc_negative = jnp.conj(transpose_xy(_subtract_bare(W_reflected, V), mesh_xy))
+                W_reflected = None
+                Wc_negative = _to_store_order(jax.lax.with_sharding_constraint(
+                    Wc_negative,
+                    NamedSharding(mesh_xy, P(None, "x", "y"))), meta, consume=True)
+                Wc_negative.block_until_ready()
+                mpa_store.write_w_slab_collective(
+                    sample_path, negative_wc_name, index, Wc_negative,
+                    mesh_xy=mesh_xy, global_shape=shape)
+                del chi_reflected, W_reflected, Wc_negative
+            _dyson_bar.step()
 
     if head_response is None:
         return tuple(head_samples) if bgw_q0 is not None else None
@@ -904,6 +923,23 @@ def _quadrature_rows(omegas, config):
                  if nodes.size and np.min(np.abs(nodes - z[i])) <= 1.0e-14)
 
 
+@lru_cache(maxsize=4)
+def _fitted_gamma_body_program(has_odd: bool):
+    """Module-level cached JAX program for ``V + eval_mpa_model(Omega, B, z, B_odd=...)``."""
+    from gw.mpa.pade_fit import eval_mpa_model
+
+    if has_odd:
+        @jax.jit
+        def _body_odd(z, V, Omega, B, B_odd):
+            return V + eval_mpa_model(Omega, B, z, B_odd=B_odd)
+        return _body_odd
+
+    @jax.jit
+    def _body(z, V, Omega, B):
+        return V + eval_mpa_model(Omega, B, z, B_odd=None)
+    return _body
+
+
 def _fitted_gamma_body(fit_path, gamma_row, V_gamma, meta, mesh_xy):
     """``z -> W_body(Gamma, z) = V + W^c_fit(Gamma, z)``, run order, from the fitted body.
 
@@ -914,10 +950,8 @@ def _fitted_gamma_body(fit_path, gamma_row, V_gamma, meta, mesh_xy):
     Sigma integrates; an exact ``W(Gamma, i xi)`` would need a chi0 sample
     at every node, and ``compute_chi0`` is all-q (N_xi more body samples).
     """
-    import jax
     from file_io.mpa_store import _pole_read_shape, _unit_scale, fit_completion_ledger
     from file_io.slab_io import SlabIO
-    from gw.mpa.pade_fit import eval_mpa_model
 
     ledger = fit_completion_ledger(fit_path)
     n_p = int(ledger["n_p"])
@@ -938,11 +972,7 @@ def _fitted_gamma_body(fit_path, gamma_row, V_gamma, meta, mesh_xy):
                   else basis.pack_operator(f) for i, f in enumerate(fields)]
     n = int(V_gamma.shape[-1])
     fields = [jnp.moveaxis(f[:, :n, :n] * scale, 0, -1) for f in fields]
-
-    @jax.jit
-    def body(z, V, Omega, B, *odd):
-        return V + eval_mpa_model(Omega, B, z, B_odd=odd[0] if odd else None)
-
+    body = _fitted_gamma_body_program(len(fields) > 2)
     return lambda z: body(jnp.asarray(complex(z), jnp.complex128), V_gamma, *fields)
 
 
@@ -1039,6 +1069,67 @@ def chi0_orientation_route(material_class: str, *, trs_allowed: bool) -> str:
         "completion retained bit-for-bit")
 
 
+def _pad_node_bucket(n: int) -> int:
+    """Power-of-2 node-axis compile bucket (``16, 32, 64, 128, ...``)."""
+    n_i = int(n)
+    if n_i <= 16:
+        return 16
+    return 1 << (n_i - 1).bit_length()
+
+
+def _pad_rule_t_h(t, h) -> tuple[np.ndarray, np.ndarray]:
+    """Zero-weight-pad 1-D ``(t, h)`` to ``_pad_node_bucket(t.size)`` (positive safe ``t`` fill)."""
+    t_np = np.asarray(t, dtype=np.float64).reshape(-1)
+    h_np = np.asarray(h, dtype=np.float64).reshape(-1)
+    if t_np.size == 0:
+        return t_np, h_np
+    cap = _pad_node_bucket(t_np.size)
+    if t_np.size == cap:
+        return t_np, h_np
+    pad = cap - int(t_np.size)
+    t_fill = float(np.min(t_np))
+    return (
+        np.pad(t_np, (0, pad), mode="constant", constant_values=t_fill),
+        np.pad(h_np, (0, pad), mode="constant", constant_values=0.0),
+    )
+
+
+def _pad_quad_for_compile(quad_obj):
+    """Zero-weight-pad a Laplace minimax quadrature's ``(tau, alpha[, alpha_odd])`` to power-of-2."""
+    tau = np.asarray(quad_obj.tau, dtype=np.float64).reshape(-1)
+    if tau.size == 0:
+        return quad_obj
+    cap = _pad_node_bucket(tau.size)
+    if tau.size == cap:
+        return quad_obj
+    pad = cap - int(tau.size)
+    t_fill = float(np.min(tau))
+    tau_p = np.pad(tau, (0, pad), mode="constant", constant_values=t_fill)
+    alpha_p = np.pad(
+        np.asarray(quad_obj.alpha, dtype=np.float64).reshape(-1),
+        (0, pad), mode="constant", constant_values=0.0,
+    )
+    a_odd = getattr(quad_obj, "alpha_odd", None)
+    a_odd_p = (
+        None if a_odd is None
+        else np.pad(
+            np.asarray(a_odd, dtype=np.float64).reshape(-1),
+            (0, pad), mode="constant", constant_values=0.0,
+        )
+    )
+    if dataclasses.is_dataclass(quad_obj):
+        rep_kw = {"tau": tau_p, "alpha": alpha_p}
+        if any(f.name == "alpha_odd" for f in dataclasses.fields(quad_obj)):
+            rep_kw["alpha_odd"] = a_odd_p
+        return dataclasses.replace(quad_obj, **rep_kw)
+    attrs = dict(vars(quad_obj))
+    attrs["tau"] = tau_p
+    attrs["alpha"] = alpha_p
+    if "alpha_odd" in attrs or a_odd_p is not None:
+        attrs["alpha_odd"] = a_odd_p
+    return SimpleNamespace(**attrs)
+
+
 def _evaluate_samples(
     wfns, routes, quad, config, meta, mesh_xy, *,
     material_class, sym,
@@ -1082,7 +1173,8 @@ def _evaluate_samples(
     )
 
     metal = material_class == "metal"
-    if chi is None:
+    chi_is_default = chi is None
+    if chi_is_default:
         chi = SimpleNamespace(
             static=lambda used: compute_chi0(
                 wfns, used, meta, mesh_xy, energy_reference=energy_reference),
@@ -1135,125 +1227,140 @@ def _evaluate_samples(
         delta_max = occupation_support_bandwidth(
             wfns.enk, occupation_state.f_kn, chi_band_stop(meta, wfns))
 
-    for point in routes["existing"]:
-        if not metal:
-            if point["character"] == "static":
-                values = chi.static(quad)
-            elif ordered and point["character"] == "imag":
+    n_total_samples = len(routes["existing"]) + sum(len(pts) for _, pts in routes["lines"])
+    with LoopProgress(
+        n_total_samples, print_fn, title="MPA chi0 samples", item_name="sample",
+        enabled=(n_total_samples > 1),
+    ) as _chi_bar:
+        for point in routes["existing"]:
+            if not metal:
+                if point["character"] == "static":
+                    q_in = _pad_quad_for_compile(quad) if chi_is_default else quad
+                    values = chi.static(q_in)
+                elif ordered and point["character"] == "imag":
+                    rule = minimax.damped_line_rule(
+                        point["varpi"], omega_m,
+                        rel_tol=config.minimax_config.target_error,
+                        max_order=config.minimax_config.max_nodes)
+                    quadrature_log.record_line(rule, points=1, sweeps=1)
+                    t_p, h_p = _pad_rule_t_h(rule["t"], rule["h"])
+                    values, chi_reflected = compute_chi0_contour_ordered(
+                        wfns, t_p, h_p,
+                        np.asarray([point["z"]], dtype=np.complex128),
+                        meta, mesh_xy, q_neg_index=q_neg,
+                        energy_reference=energy_reference,
+                        return_reflected=True)
+                elif ordered:
+                    raise ValueError(
+                        "GATE mpa_broken_tr_existing_sample: a measured-broken-"
+                        "TR insulating MPA plan contains an incumbent-only "
+                        f"{point['character']!r} sample at z={point['z']!r}. "
+                        "Only static and upper-imaginary existing-kernel cells "
+                        "have an ordered-orientation completion; use the "
+                        "double-parallel MPA plan.")
+                else:
+                    used = build_imag_quadrature(
+                        quad, point["varpi"],
+                        MinimaxConfig(
+                            target_error=config.minimax_config.target_error,
+                            max_nodes=config.minimax_config.max_nodes))
+                    quadrature_log.record_minimax(
+                        "imag", used, omega_ry=point["varpi"],
+                        target=config.minimax_config.target_error)
+                    u_in = _pad_quad_for_compile(used) if chi_is_default else used
+                    values = chi.imag(u_in)
+                if ordered and point["character"] == "static":
+                    chi_reflected = values
+                write_full(point, values)
+                if ordered:
+                    write_reflected(point, chi_reflected)
+            elif point["role"].startswith("near"):
+                # Evaluate the literal shifted coordinate.  The shift avoids an
+                # interpolation point at the metal's singular origin; writing a
+                # static divided difference into this nonzero slot instead moved
+                # the real Na response by up to 0.78% at finite q (claim 0385).
+                quadrature_log.record_direct(z=point["z"])
+                chi_w = compute_chi0_direct_fractional(
+                    wfns, np.asarray([point["z"]], dtype=np.complex128),
+                    meta, mesh_xy, occupation_state=occupation_state,
+                    kminq_rows=kminq_rows,
+                    nb_logical=chi_band_stop(meta, wfns),
+                    progress_fn=lambda q_done, q_total, elapsed: log.debug(
+                        "  MPA direct chi0 shifted-origin q row "
+                        f"{q_done}/{q_total} complete in {elapsed:.3f} s"),
+                    ordered=metal_physical)
+                # The literal origin sample at q = 0 has no diagonal pairs: it is the
+                # interband body.  The head's static row dresses it with the static
+                # intraband block (qsgw_head.metal_static_gamma_body), as on the
+                # tangential route; the body samples stay the literal response.
+                write_wedge(point, chi_w)
+            else:
+                # Far pure-imaginary point: the fractional contour is cheap at
+                # O(1) Ry line heights (31 nodes at varpi=1, tol 1e-6).
                 rule = minimax.damped_line_rule(
-                    point["varpi"], omega_m,
+                    point["varpi"], delta_max + abs(point["omega"]),
                     rel_tol=config.minimax_config.target_error,
                     max_order=config.minimax_config.max_nodes)
                 quadrature_log.record_line(rule, points=1, sweeps=1)
-                values, chi_reflected = compute_chi0_contour_ordered(
-                    wfns, rule["t"], rule["h"],
+                t_p, h_p = _pad_rule_t_h(rule["t"], rule["h"])
+                sample = compute_chi0_contour_fractional(
+                    wfns, t_p, h_p,
                     np.asarray([point["z"]], dtype=np.complex128),
-                    meta, mesh_xy, q_neg_index=q_neg,
-                    energy_reference=energy_reference,
-                    return_reflected=True)
-            elif ordered:
-                raise ValueError(
-                    "GATE mpa_broken_tr_existing_sample: a measured-broken-"
-                    "TR insulating MPA plan contains an incumbent-only "
-                    f"{point['character']!r} sample at z={point['z']!r}. "
-                    "Only static and upper-imaginary existing-kernel cells "
-                    "have an ordered-orientation completion; use the "
-                    "double-parallel MPA plan.")
-            else:
-                used = build_imag_quadrature(
-                    quad, point["varpi"],
-                    MinimaxConfig(
-                        target_error=config.minimax_config.target_error,
-                        max_nodes=config.minimax_config.max_nodes))
-                quadrature_log.record_minimax(
-                    "imag", used, omega_ry=point["varpi"],
-                    target=config.minimax_config.target_error)
-                values = chi.imag(used)
-            if ordered and point["character"] == "static":
-                chi_reflected = values
-            write_full(point, values)
-            if ordered:
-                write_reflected(point, chi_reflected)
-        elif point["role"].startswith("near"):
-            # Evaluate the literal shifted coordinate.  The shift avoids an
-            # interpolation point at the metal's singular origin; writing a
-            # static divided difference into this nonzero slot instead moved
-            # the real Na response by up to 0.78% at finite q (claim 0385).
-            quadrature_log.record_direct(z=point["z"])
-            chi_w = compute_chi0_direct_fractional(
-                wfns, np.asarray([point["z"]], dtype=np.complex128),
-                meta, mesh_xy, occupation_state=occupation_state,
-                kminq_rows=kminq_rows,
-                nb_logical=chi_band_stop(meta, wfns),
-                progress_fn=lambda q_done, q_total, elapsed: log.debug(
-                    "  MPA direct chi0 shifted-origin q row "
-                    f"{q_done}/{q_total} complete in {elapsed:.3f} s"),
-                ordered=metal_physical)
-            # The literal origin sample at q = 0 has no diagonal pairs: it is the
-            # interband body.  The head's static row dresses it with the static
-            # intraband block (qsgw_head.metal_static_gamma_body), as on the
-            # tangential route; the body samples stay the literal response.
-            write_wedge(point, chi_w)
-        else:
-            # Far pure-imaginary point: the fractional contour is cheap at
-            # O(1) Ry line heights (31 nodes at varpi=1, tol 1e-6).
+                    meta, mesh_xy,
+                    occupations=occupation_state.f_kn,
+                    energy_reference=float(occupation_state.mu_ry),
+                    ordered=metal_physical)
+                write_full(point, sample)
+            _chi_bar.step()
+
+        for varpi_i, points in routes["lines"]:
+            z = np.asarray([point["z"] for point in points])
+            bandwidth = (
+                (delta_max if metal else omega_m)
+                + float(np.max(np.abs(z.real))))
             rule = minimax.damped_line_rule(
-                point["varpi"], delta_max + abs(point["omega"]),
+                varpi_i, bandwidth,
                 rel_tol=config.minimax_config.target_error,
                 max_order=config.minimax_config.max_nodes)
-            quadrature_log.record_line(rule, points=1, sweeps=1)
-            sample = compute_chi0_contour_fractional(
-                wfns, rule["t"], rule["h"],
-                np.asarray([point["z"]], dtype=np.complex128),
-                meta, mesh_xy,
-                occupations=occupation_state.f_kn,
-                energy_reference=float(occupation_state.mu_ry),
-                ordered=metal_physical)
-            write_full(point, sample)
-
-    for varpi_i, points in routes["lines"]:
-        z = np.asarray([point["z"] for point in points])
-        bandwidth = (
-            (delta_max if metal else omega_m)
-            + float(np.max(np.abs(z.real))))
-        rule = minimax.damped_line_rule(
-            varpi_i, bandwidth,
-            rel_tol=config.minimax_config.target_error,
-            max_order=config.minimax_config.max_nodes)
-        quadrature_log.record_line(
-            rule, points=len(points), sweeps=1 if (metal or ordered) else 2)
-        t, h = rule["t"], rule["h"]
-        if metal:
-            # Positive nodes only: the fractional kernel supplies both
-            # Keldysh terms itself (never the symmetric ±tau doubling).
-            values = compute_chi0_contour_fractional(
-                wfns, t, h, z, meta, mesh_xy,
-                occupations=occupation_state.f_kn,
-                energy_reference=float(occupation_state.mu_ry),
-                ordered=metal_physical)
-        elif ordered:
-            values, reflected_values = compute_chi0_contour_ordered(
-                wfns, t, h, z, meta, mesh_xy, q_neg_index=q_neg,
-                energy_reference=energy_reference,
-                return_reflected=True)
-        else:
-            tau = np.concatenate((1j * t, -1j * t))
-            signs = np.concatenate((np.ones(t.size, np.int8),
-                                    -np.ones(t.size, np.int8)))
-            weights = np.broadcast_to(
-                np.concatenate((1j * h, -1j * h)), (z.size, 2 * t.size))
-            values = chi.contour(tau, weights, signs, z)
-        values = (values,) if z.size == 1 else values
-        if ordered:
-            reflected_values = (
-                (reflected_values,) if z.size == 1 else reflected_values)
-        else:
-            reflected_values = (None,) * len(points)
-        for point, sample, chi_reflected in zip(
-                points, values, reflected_values):
-            write_full(point, sample)
+            quadrature_log.record_line(
+                rule, points=len(points), sweeps=1 if (metal or ordered) else 2)
+            t, h = (
+                _pad_rule_t_h(rule["t"], rule["h"])
+                if (metal or ordered or chi_is_default)
+                else (rule["t"], rule["h"])
+            )
+            if metal:
+                # Positive nodes only: the fractional kernel supplies both
+                # Keldysh terms itself (never the symmetric ±tau doubling).
+                values = compute_chi0_contour_fractional(
+                    wfns, t, h, z, meta, mesh_xy,
+                    occupations=occupation_state.f_kn,
+                    energy_reference=float(occupation_state.mu_ry),
+                    ordered=metal_physical)
+            elif ordered:
+                values, reflected_values = compute_chi0_contour_ordered(
+                    wfns, t, h, z, meta, mesh_xy, q_neg_index=q_neg,
+                    energy_reference=energy_reference,
+                    return_reflected=True)
+            else:
+                tau = np.concatenate((1j * t, -1j * t))
+                signs = np.concatenate((np.ones(t.size, np.int8),
+                                        -np.ones(t.size, np.int8)))
+                weights = np.broadcast_to(
+                    np.concatenate((1j * h, -1j * h)), (z.size, 2 * t.size))
+                values = chi.contour(tau, weights, signs, z)
+            values = (values,) if z.size == 1 else values
             if ordered:
-                write_reflected(point, chi_reflected)
+                reflected_values = (
+                    (reflected_values,) if z.size == 1 else reflected_values)
+            else:
+                reflected_values = (None,) * len(points)
+            for point, sample, chi_reflected in zip(
+                    points, values, reflected_values):
+                write_full(point, sample)
+                if ordered:
+                    write_reflected(point, chi_reflected)
+                _chi_bar.step()
 
 
 def build_mpa_fit(
@@ -1446,52 +1553,55 @@ def build_mpa_fit(
                 sample_path, point["index"], chi, q_idx, meta, mesh_xy,
                 z_all.size, name=_CHI_REFLECTED)
 
-    _evaluate_samples(
-        wfns, routes, quad, config, meta, mesh_xy,
-        material_class=material_class,
-        sym=sym,
-        energy_reference=energy_reference,
-        occupation_state=occupation_state,
-        write_full=_write_full, write_wedge=_write_wedge,
-        kminq_rows=kminq_rows,
-        write_reflected=_write_reflected if ordered else None,
-        print_fn=print_fn)
+    with timing.section("mpa.chi0"):
+        _evaluate_samples(
+            wfns, routes, quad, config, meta, mesh_xy,
+            material_class=material_class,
+            sym=sym,
+            energy_reference=energy_reference,
+            occupation_state=occupation_state,
+            write_full=_write_full, write_wedge=_write_wedge,
+            kminq_rows=kminq_rows,
+            write_reflected=_write_reflected if ordered else None,
+            print_fn=print_fn)
 
     from symmetry_maps import QirrOperator
     V = QirrOperator.of(V_q).at_rows(q_idx)
-    if wc_source is None:
-        iteration_head = _solve_wc(
-            sample_path, V, z_all, q_idx, meta, mesh_xy,
-            config.backend.w_dyson_solver,
-            head_response=iteration_head_response,
-            head_channel=head_channel,
-            sym=sym,
-            wfn=wfn,
-            config=config,
-            print_fn=print_fn,
-            distrib_la_batched_route=getattr(
-                config.backend, "distrib_la_batched_route", "batch_reshard"),
-            reflected_chi_name=_CHI_REFLECTED if ordered else None,
-            negative_wc_name=_WC_NEGATIVE if ordered else None,
-            wc_ready=ready[_WC],
-            negative_wc_ready=(ready[_WC_NEGATIVE] if ordered else None),
-        )
-    else:
-        if iteration_head_response is not None:
-            raise ValueError(
-                "GATE w_bse_self_consistency_unimplemented: a ladder "
-                "wc_source cannot consume per-iteration QSGW head state; "
-                "use screening_diagrams = w_rpa for self-consistency.")
-        iteration_head = wc_source(
-            sample_path, V, z_all, q_idx, meta, mesh_xy,
-            config.backend.w_dyson_solver,
-            wc_ready=ready[_WC])
-    _, report = _fit_body(
-        sample_path, fit_path, z_all, n_p, tile_bytes, mesh_xy,
-        provenance=provenance, occupation_state=occupation_state,
-        solve=config.mpa.pole_solver,
-        w_negative_name=_WC_NEGATIVE if ordered else None,
-        overwrite_incompatible=config.mpa.overwrite_completed_artifacts)
+    with timing.section("mpa.dyson"):
+        if wc_source is None:
+            iteration_head = _solve_wc(
+                sample_path, V, z_all, q_idx, meta, mesh_xy,
+                config.backend.w_dyson_solver,
+                head_response=iteration_head_response,
+                head_channel=head_channel,
+                sym=sym,
+                wfn=wfn,
+                config=config,
+                print_fn=print_fn,
+                distrib_la_batched_route=getattr(
+                    config.backend, "distrib_la_batched_route", "batch_reshard"),
+                reflected_chi_name=_CHI_REFLECTED if ordered else None,
+                negative_wc_name=_WC_NEGATIVE if ordered else None,
+                wc_ready=ready[_WC],
+                negative_wc_ready=(ready[_WC_NEGATIVE] if ordered else None),
+            )
+        else:
+            if iteration_head_response is not None:
+                raise ValueError(
+                    "GATE w_bse_self_consistency_unimplemented: a ladder "
+                    "wc_source cannot consume per-iteration QSGW head state; "
+                    "use screening_diagrams = w_rpa for self-consistency.")
+            iteration_head = wc_source(
+                sample_path, V, z_all, q_idx, meta, mesh_xy,
+                config.backend.w_dyson_solver,
+                wc_ready=ready[_WC])
+    with timing.section("mpa.fit"):
+        _, report = _fit_body(
+            sample_path, fit_path, z_all, n_p, tile_bytes, mesh_xy,
+            provenance=provenance, occupation_state=occupation_state,
+            solve=config.mpa.pole_solver,
+            w_negative_name=_WC_NEGATIVE if ordered else None,
+            overwrite_incompatible=config.mpa.overwrite_completed_artifacts)
     # ``_fit_body`` publishes through parallel HDF5 while the scalar-head
     # writer opens the same file through serial h5py.  A context-manager
     # return is rank-local: without this process barrier rank 0 can enter

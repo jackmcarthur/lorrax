@@ -1260,6 +1260,26 @@ def _agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
     return max(0, int(val))
 
 
+_COEFFS_CAP_FLOOR_BYTES = 256 << 20
+_COEFFS_CAP_CEIL_BYTES = 2 << 30
+_COEFFS_CAP_BUCKETS = (256 << 20, 512 << 20, 1 << 30, 2 << 30)
+
+
+def _coeffs_cap_bytes(agreed_room: int | None) -> int:
+    """Per-rank raw separable-coefficients budget quantized to ``{256 MiB, 512 MiB, 1 GiB, 2 GiB}``."""
+    base = int(_COEFFS_CAP_FLOOR_BYTES)
+    if agreed_room is None or int(agreed_room) <= 0:
+        return base
+    raw = int(0.15 * int(agreed_room))
+    cap = base
+    for bucket in _COEFFS_CAP_BUCKETS:
+        if bucket <= raw:
+            cap = bucket
+        else:
+            break
+    return min(int(_COEFFS_CAP_CEIL_BYTES), cap)
+
+
 def _tile_cap_bytes(agreed_room: int | None) -> int:
     """Per-rank tile byte cap: ``min(TILE_BYTES, max(1, int(0.25 * agreed_room)))`` when known."""
     from runtime.tiles import TILE_BYTES
@@ -1400,7 +1420,8 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                 plan: SweepPlan, *, use_scan: bool,
                 nb_rows_logical: int | None = None,
                 nb_rows_pad: int | None = None,
-                panel_cap_bytes: int | None = None):
+                panel_cap_bytes: int | None = None,
+                coeffs_cap_bytes: int | None = None):
     """The per-rank program: scan k tiles; per tile, band → G split, GEMM,
     reduce-scatter.
 
@@ -1583,70 +1604,219 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
             # Separable terms: pack same-dtype leaves into ONE collective
             # (cuts multi-leaf NCCL calls by N_leaves, e.g. 4x for (c, dc_x,
             # dc_y, dc_z)) while scaling as O(R·nb / √P) on 2D square meshes.
+            # When unsharded raw_co exceeds max(256 MiB, 0.15 * room) (e.g.
+            # 96 GB at N_b = 50,000, R = 15,000), tile projection + scatter
+            # over nb chunks so peak transient stays bounded by coeff_cap.
             from lxkit import ordered_psum, ordered_psum_scatter
-            raw_co = per_k_seq(operator.coeffs, consts)(
-                psi_g, gv_s, gm_s, t["kvec"])
-            leaves, treedef = jax.tree_util.tree_flatten(raw_co)
-            if not leaves or (px == 1 and py == 1):
-                if not leaves or nr_pad == nb:
-                    bra_co, ket_co = raw_co, raw_co
-                else:
-                    bra_co = jax.tree_util.tree_map(
-                        lambda v: v[..., :nr_pad], raw_co)
-                    ket_co = raw_co
-            else:
+            coeff_cap = (
+                int(_COEFFS_CAP_FLOOR_BYTES)
+                if coeffs_cap_bytes is None else max(1, int(coeffs_cap_bytes))
+            )
+            _probe_psi = jax.ShapeDtypeStruct((K, 1, geom.ns, g_slab), psi_g.dtype)
+            _to_sds = lambda a: (
+                jax.ShapeDtypeStruct(a.shape, a.dtype)
+                if hasattr(a, "shape") and hasattr(a, "dtype") else a
+            )
+            _probe_tree = jax.eval_shape(
+                lambda p, gv, gm, kv, *cs: per_k_seq(operator.coeffs, cs)(p, gv, gm, kv),
+                _probe_psi, _to_sds(gv_s), _to_sds(gm_s), _to_sds(t["kvec"]),
+                *(_to_sds(c) for c in consts),
+            )
+            _probe_leaves, _probe_treedef = jax.tree_util.tree_flatten(_probe_tree)
+            per_band_bytes = sum(
+                int(np.prod(v.shape[:-1], dtype=np.int64)) * int(jnp.dtype(v.dtype).itemsize)
+                for v in _probe_leaves
+            )
+            raw_co_bytes = per_band_bytes * nb
+            if raw_co_bytes > coeff_cap and _probe_leaves and (px > 1 or py > 1):
                 by_dtype = {}
-                for idx, v in enumerate(leaves):
+                for idx, v in enumerate(_probe_leaves):
                     by_dtype.setdefault(v.dtype, []).append(idx)
-                bra_leaves = [None] * len(leaves)
-                ket_leaves = [None] * len(leaves)
-                for idxs in by_dtype.values():
-                    shapes = [leaves[i].shape[:-1] for i in idxs]
+                dtype_groups = []
+                for dt, idxs in by_dtype.items():
+                    shapes = [tuple(int(d) for d in _probe_leaves[i].shape[:-1]) for i in idxs]
                     sizes = [int(np.prod(s, dtype=np.int64)) for s in shapes]
-                    nb_ax = int(leaves[idxs[0]].shape[-1])
-                    packed = (
-                        leaves[idxs[0]].reshape(sizes[0], nb_ax)
-                        if len(idxs) == 1 else jnp.concatenate(
-                            [leaves[i].reshape(sz, nb_ax)
-                             for i, sz in zip(idxs, sizes)], axis=0))
-                    if nr_pad == nb:
-                        if square_transpose_perm is not None:
-                            vc = ordered_psum_scatter(
-                                packed, axes, scatter_dimension=1, tiled=True)
-                            b_pk = jax.lax.all_gather(vc, "y", axis=1, tiled=True)
-                            k_pk = jax.lax.ppermute(
-                                b_pk, axes, square_transpose_perm)
-                        else:
-                            co = ordered_psum(packed, axes)
-                            b_pk = jax.lax.dynamic_slice_in_dim(
-                                co, jax.lax.axis_index("x") * nbx, nbx, axis=1)
-                            k_pk = jax.lax.dynamic_slice_in_dim(
-                                co, jax.lax.axis_index("y") * nby, nby, axis=1)
-                    else:
-                        # Rectangular bra rows [0, nr_pad) on 'x', full ket [0, nb) on 'y'.
-                        packed_b = packed[:, :nr_pad]
-                        b_y = ordered_psum(packed_b, "y") if py > 1 else packed_b
-                        b_pk = (ordered_psum_scatter(
-                            b_y, "x", scatter_dimension=1, tiled=True)
-                            if px > 1 else b_y)
-                        if square_transpose_perm is not None:
-                            vc = ordered_psum_scatter(
-                                packed, axes, scatter_dimension=1, tiled=True)
-                            k_pk = jax.lax.ppermute(
-                                jax.lax.all_gather(vc, "y", axis=1, tiled=True),
-                                axes, square_transpose_perm)
-                        else:
-                            k_y = (ordered_psum_scatter(
-                                packed, "y", scatter_dimension=1, tiled=True)
-                                if py > 1 else packed)
-                            k_pk = ordered_psum(k_y, "x") if px > 1 else k_y
+                    dtype_groups.append((dt, idxs, shapes, sizes, sum(sizes)))
+
+                def _pack_sub(raw_sub):
+                    sub_leaves = _probe_treedef.flatten_up_to(raw_sub)
+                    out_pk = []
+                    for _dt, idxs, _shapes, sizes, _tot in dtype_groups:
+                        nb_ax = int(sub_leaves[idxs[0]].shape[-1])
+                        pk = (
+                            sub_leaves[idxs[0]].reshape(sizes[0], nb_ax)
+                            if len(idxs) == 1 else jnp.concatenate(
+                                [sub_leaves[i].reshape(sz, nb_ax)
+                                 for i, sz in zip(idxs, sizes)], axis=0))
+                        out_pk.append(pk)
+                    return out_pk
+
+                if nr_pad == nb and square_transpose_perm is not None:
+                    sub_x = max(1, min(nbx, int(coeff_cap // max(1, per_band_bytes * px))))
+                    if sub_x >= py:
+                        sub_x = (sub_x // py) * py
+                    n_sub = (nbx + sub_x - 1) // sub_x
+                    psi_blocks = psi_g.reshape(K, px, nbx, geom.ns, g_slab)
+                    bra_init = tuple(jnp.zeros((tot, nbx), dt) for dt, _, _, _, tot in dtype_groups)
+                    ket_init = tuple(jnp.zeros((tot, nby), dt) for dt, _, _, _, tot in dtype_groups)
+
+                    def _sub_sq_step(si, carry):
+                        bra_accs, ket_accs = carry
+                        s0 = jnp.minimum(jnp.int32(si) * jnp.int32(sub_x), jnp.int32(nbx - sub_x))
+                        psi_sub = jax.lax.dynamic_slice_in_dim(
+                            psi_blocks, s0, sub_x, axis=2
+                        ).reshape(K, px * sub_x, geom.ns, g_slab)
+                        raw_sub = per_k_seq(operator.coeffs, consts)(
+                            psi_sub, gv_s, gm_s, t["kvec"])
+                        pk_list = _pack_sub(raw_sub)
+                        bra_next, ket_next = [], []
+                        for g_i, pk_sub in enumerate(pk_list):
+                            if sub_x % py == 0:
+                                vc = ordered_psum_scatter(
+                                    pk_sub, axes, scatter_dimension=1, tiled=True)
+                                b_sub = jax.lax.all_gather(vc, "y", axis=1, tiled=True)
+                            else:
+                                b_y = ordered_psum(pk_sub, "y") if py > 1 else pk_sub
+                                b_sub = (ordered_psum_scatter(
+                                    b_y, "x", scatter_dimension=1, tiled=True)
+                                    if px > 1 else b_y)
+                            k_sub = jax.lax.ppermute(b_sub, axes, square_transpose_perm)
+                            bra_next.append(jax.lax.dynamic_update_slice_in_dim(
+                                bra_accs[g_i], b_sub, s0, axis=1))
+                            ket_next.append(jax.lax.dynamic_update_slice_in_dim(
+                                ket_accs[g_i], k_sub, s0, axis=1))
+                        return tuple(bra_next), tuple(ket_next)
+
+                    bra_fin, ket_fin = jax.lax.fori_loop(
+                        0, n_sub, _sub_sq_step, (bra_init, ket_init))
+                else:
+                    sub_x = max(1, min(nbx, int(coeff_cap // max(1, per_band_bytes * px))))
+                    n_sub_x = (nbx + sub_x - 1) // sub_x
+                    psi_bra_blocks = (
+                        psi_g if nr_pad == nb else psi_g[:, :nr_pad]
+                    ).reshape(K, px, nbx, geom.ns, g_slab)
+                    bra_init = tuple(jnp.zeros((tot, nbx), dt) for dt, _, _, _, tot in dtype_groups)
+
+                    def _sub_bra_step(si, bra_accs):
+                        s0 = jnp.minimum(jnp.int32(si) * jnp.int32(sub_x), jnp.int32(nbx - sub_x))
+                        psi_sub = jax.lax.dynamic_slice_in_dim(
+                            psi_bra_blocks, s0, sub_x, axis=2
+                        ).reshape(K, px * sub_x, geom.ns, g_slab)
+                        raw_sub = per_k_seq(operator.coeffs, consts)(
+                            psi_sub, gv_s, gm_s, t["kvec"])
+                        pk_list = _pack_sub(raw_sub)
+                        bra_next = []
+                        for g_i, pk_sub in enumerate(pk_list):
+                            b_y = ordered_psum(pk_sub, "y") if py > 1 else pk_sub
+                            b_sub = (ordered_psum_scatter(
+                                b_y, "x", scatter_dimension=1, tiled=True)
+                                if px > 1 else b_y)
+                            bra_next.append(jax.lax.dynamic_update_slice_in_dim(
+                                bra_accs[g_i], b_sub, s0, axis=1))
+                        return tuple(bra_next)
+
+                    bra_fin = jax.lax.fori_loop(0, n_sub_x, _sub_bra_step, bra_init)
+
+                    sub_y = max(1, min(nby, int(coeff_cap // max(1, per_band_bytes * py))))
+                    n_sub_y = (nby + sub_y - 1) // sub_y
+                    psi_ket_blocks = psi_g.reshape(K, py, nby, geom.ns, g_slab)
+                    ket_init = tuple(jnp.zeros((tot, nby), dt) for dt, _, _, _, tot in dtype_groups)
+
+                    def _sub_ket_step(si, ket_accs):
+                        s0 = jnp.minimum(jnp.int32(si) * jnp.int32(sub_y), jnp.int32(nby - sub_y))
+                        psi_sub = jax.lax.dynamic_slice_in_dim(
+                            psi_ket_blocks, s0, sub_y, axis=2
+                        ).reshape(K, py * sub_y, geom.ns, g_slab)
+                        raw_sub = per_k_seq(operator.coeffs, consts)(
+                            psi_sub, gv_s, gm_s, t["kvec"])
+                        pk_list = _pack_sub(raw_sub)
+                        ket_next = []
+                        for g_i, pk_sub in enumerate(pk_list):
+                            k_x = ordered_psum(pk_sub, "x") if px > 1 else pk_sub
+                            k_sub = (ordered_psum_scatter(
+                                k_x, "y", scatter_dimension=1, tiled=True)
+                                if py > 1 else k_x)
+                            ket_next.append(jax.lax.dynamic_update_slice_in_dim(
+                                ket_accs[g_i], k_sub, s0, axis=1))
+                        return tuple(ket_next)
+
+                    ket_fin = jax.lax.fori_loop(0, n_sub_y, _sub_ket_step, ket_init)
+
+                bra_leaves = [None] * len(_probe_leaves)
+                ket_leaves = [None] * len(_probe_leaves)
+                for g_i, (_dt, idxs, shapes, sizes, _tot) in enumerate(dtype_groups):
                     off = 0
+                    b_pk, k_pk = bra_fin[g_i], ket_fin[g_i]
                     for i, shp, sz in zip(idxs, shapes, sizes):
                         bra_leaves[i] = b_pk[off:off + sz].reshape(*shp, nbx)
                         ket_leaves[i] = k_pk[off:off + sz].reshape(*shp, nby)
                         off += sz
-                bra_co = treedef.unflatten(bra_leaves)
-                ket_co = treedef.unflatten(ket_leaves)
+                bra_co = _probe_treedef.unflatten(bra_leaves)
+                ket_co = _probe_treedef.unflatten(ket_leaves)
+            else:
+                raw_co = per_k_seq(operator.coeffs, consts)(
+                    psi_g, gv_s, gm_s, t["kvec"])
+                leaves, treedef = jax.tree_util.tree_flatten(raw_co)
+                if not leaves or (px == 1 and py == 1):
+                    if not leaves or nr_pad == nb:
+                        bra_co, ket_co = raw_co, raw_co
+                    else:
+                        bra_co = jax.tree_util.tree_map(
+                            lambda v: v[..., :nr_pad], raw_co)
+                        ket_co = raw_co
+                else:
+                    by_dtype = {}
+                    for idx, v in enumerate(leaves):
+                        by_dtype.setdefault(v.dtype, []).append(idx)
+                    bra_leaves = [None] * len(leaves)
+                    ket_leaves = [None] * len(leaves)
+                    for idxs in by_dtype.values():
+                        shapes = [leaves[i].shape[:-1] for i in idxs]
+                        sizes = [int(np.prod(s, dtype=np.int64)) for s in shapes]
+                        nb_ax = int(leaves[idxs[0]].shape[-1])
+                        packed = (
+                            leaves[idxs[0]].reshape(sizes[0], nb_ax)
+                            if len(idxs) == 1 else jnp.concatenate(
+                                [leaves[i].reshape(sz, nb_ax)
+                                 for i, sz in zip(idxs, sizes)], axis=0))
+                        if nr_pad == nb:
+                            if square_transpose_perm is not None:
+                                vc = ordered_psum_scatter(
+                                    packed, axes, scatter_dimension=1, tiled=True)
+                                b_pk = jax.lax.all_gather(vc, "y", axis=1, tiled=True)
+                                k_pk = jax.lax.ppermute(
+                                    b_pk, axes, square_transpose_perm)
+                            else:
+                                co = ordered_psum(packed, axes)
+                                b_pk = jax.lax.dynamic_slice_in_dim(
+                                    co, jax.lax.axis_index("x") * nbx, nbx, axis=1)
+                                k_pk = jax.lax.dynamic_slice_in_dim(
+                                    co, jax.lax.axis_index("y") * nby, nby, axis=1)
+                        else:
+                            # Rectangular bra rows [0, nr_pad) on 'x', full ket [0, nb) on 'y'.
+                            packed_b = packed[:, :nr_pad]
+                            b_y = ordered_psum(packed_b, "y") if py > 1 else packed_b
+                            b_pk = (ordered_psum_scatter(
+                                b_y, "x", scatter_dimension=1, tiled=True)
+                                if px > 1 else b_y)
+                            if square_transpose_perm is not None:
+                                vc = ordered_psum_scatter(
+                                    packed, axes, scatter_dimension=1, tiled=True)
+                                k_pk = jax.lax.ppermute(
+                                    jax.lax.all_gather(vc, "y", axis=1, tiled=True),
+                                    axes, square_transpose_perm)
+                            else:
+                                k_y = (ordered_psum_scatter(
+                                    packed, "y", scatter_dimension=1, tiled=True)
+                                    if py > 1 else packed)
+                                k_pk = ordered_psum(k_y, "x") if px > 1 else k_y
+                        off = 0
+                        for i, shp, sz in zip(idxs, shapes, sizes):
+                            bra_leaves[i] = b_pk[off:off + sz].reshape(*shp, nbx)
+                            ket_leaves[i] = k_pk[off:off + sz].reshape(*shp, nby)
+                            off += sz
+                    bra_co = treedef.unflatten(bra_leaves)
+                    ket_co = treedef.unflatten(ket_leaves)
             sb = per_k(operator.couple, consts)(bra_co, ket_co)
             blk = sb if blk is None else blk + sb
         if is_rect and nr_log < nr_pad:
@@ -1712,6 +1882,7 @@ def sweep_matrix_elements(
     donate_psi: bool = False,
     sphere_tx=None,
     room_bytes: float | int | None = None,
+    coeffs_cap_bytes: int | None = None,
 ):
     """``H[k, m, n] = Σ_{s,G} conj(ψ_mk) (O ∘ ψ)_nk`` for every k.
 
@@ -1844,6 +2015,10 @@ def sweep_matrix_elements(
         room_bytes=(-1 if agreed_room is None else agreed_room),
     )
     panel_cap = _tile_cap_bytes(agreed_room)
+    coeffs_cap = (
+        _coeffs_cap_bytes(agreed_room)
+        if coeffs_cap_bytes is None else max(1, int(coeffs_cap_bytes))
+    )
     band = any(o.apply is not None for o in operators)
     rep = P()
 
@@ -1886,7 +2061,8 @@ def sweep_matrix_elements(
     body = _sweep_body(geom, body_ops, tuple(spans), plan,
                        use_scan=bool(use_scan),
                        nb_rows_logical=nr_log, nb_rows_pad=nr_pad,
-                       panel_cap_bytes=panel_cap)
+                       panel_cap_bytes=panel_cap,
+                       coeffs_cap_bytes=coeffs_cap)
 
     def _run(psi, gvecs_, gmask_, kvecs_, bidx_, *consts_):
         ops = {"psi": jax.lax.with_sharding_constraint(
@@ -1913,6 +2089,43 @@ def sweep_matrix_elements(
     jit_kw = {"donate_argnums": (0,)} if do_donate else {}
     row_key = None if (nr_log == geom.nb_logical and nr_pad == geom.nb) else (nr_log, nr_pad)
     panel_key = None if int(panel_cap) == int(TILE_BYTES) else int(panel_cap)
+    # Only include coeffs_cap in the cache key when separable nb-chunk tiling is
+    # active at a non-default cap so live room fluctuations never cause recompiles.
+    px_m, py_m = int(mesh.shape["x"]), int(mesh.shape["y"])
+    max_raw_co_bytes = 0
+    if (px_m > 1 or py_m > 1) and any(o.coeffs is not None for o in body_ops):
+        K_plan = int(plan.k_tile)
+        g_slab_p = int(plan.g_carrier) // (px_m * py_m)
+        _to_sds = lambda a: (
+            jax.ShapeDtypeStruct(a.shape, a.dtype)
+            if hasattr(a, "shape") and hasattr(a, "dtype") else a
+        )
+        _p_psi = jax.ShapeDtypeStruct((1, geom.ns, g_slab_p), psi.dtype)
+        _p_gv = jax.ShapeDtypeStruct((g_slab_p, 3), gvecs_j.dtype)
+        _p_gm = jax.ShapeDtypeStruct((g_slab_p,), gmask_j.dtype)
+        _p_kv = jax.ShapeDtypeStruct((3,), kvecs_j.dtype)
+        for o, (a_i, b_i) in zip(body_ops, spans):
+            if o.coeffs is None:
+                continue
+            cs_sds = tuple(_to_sds(c) for c in op_consts[a_i:b_i])
+            _p_tree = jax.eval_shape(
+                lambda p, gv, gm, kv, *cs, _fn=o.coeffs: _fn(p, gv, gm, kv, *cs),
+                _p_psi, _p_gv, _p_gm, _p_kv, *cs_sds,
+            )
+            _p_leaves = jax.tree_util.tree_leaves(_p_tree)
+            if not _p_leaves:
+                continue
+            per_b = K_plan * sum(
+                int(np.prod(v.shape[:-1], dtype=np.int64)) * int(jnp.dtype(v.dtype).itemsize)
+                for v in _p_leaves
+            )
+            max_raw_co_bytes = max(max_raw_co_bytes, per_b * int(geom.nb))
+    if max_raw_co_bytes <= int(coeffs_cap):
+        # Tiling is inactive: collapse to None unless an explicit override
+        # disabled tiling above the default 2 GiB ceiling.
+        coeffs_key = "untiled" if max_raw_co_bytes > int(_COEFFS_CAP_CEIL_BYTES) else None
+    else:
+        coeffs_key = None if int(coeffs_cap) == int(_COEFFS_CAP_CEIL_BYTES) else int(coeffs_cap)
     mesh_sig = (
         tuple(mesh.axis_names),
         tuple(mesh.devices.shape),
@@ -1927,7 +2140,7 @@ def sweep_matrix_elements(
          None if bidx_j is None else tuple(bidx_j.shape),
          tuple((tuple(int(d) for d in c.shape), str(c.dtype))
                for c in op_consts),
-         sphere_key, row_key, do_donate, panel_key),
+         sphere_key, row_key, coeffs_key, do_donate, panel_key),
         lambda: cuda_lhs_jit(mesh, _run, **jit_kw))
     with sphere_plan_context(sphere_tx):
         blocks = fn(psi, gvecs_j, gmask_j, kvecs_j, bidx_j, *op_consts)

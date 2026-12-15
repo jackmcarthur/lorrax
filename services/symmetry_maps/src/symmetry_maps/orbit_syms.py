@@ -1094,34 +1094,55 @@ def permutation_orbit_labels(permutations) -> np.ndarray:
         raise ValueError(
             "permutation_orbit_labels: permutations must act on at least "
             "one point.")
-    perm = perm.astype(np.int64, copy=False)
-    expected = np.arange(n_points, dtype=np.int64)
-    for operation, row in enumerate(perm):
-        if (int(row.min()) < 0 or int(row.max()) >= n_points
-                or not np.array_equal(np.sort(row), expected)):
-            raise ValueError(
-                "permutation_orbit_labels: row "
-                f"{operation} is not a permutation of [0, {n_points}).")
-
-    parent = np.arange(n_points, dtype=np.int64)
-
-    def find(point: int) -> int:
-        while parent[point] != point:
-            parent[point] = parent[parent[point]]
-            point = int(parent[point])
-        return point
-
-    for row in perm:
-        for target, source in enumerate(row):
-            root_target = find(target)
-            root_source = find(int(source))
-            if root_target != root_source:
-                # Lowest canonical member is the stable component root.
-                hi, lo = max(root_target, root_source), min(
-                    root_target, root_source)
-                parent[hi] = lo
-    roots = np.asarray([find(point) for point in range(n_points)])
-    _, labels = np.unique(roots, return_inverse=True)
+    if perm.shape[0] > 0:
+        # Validate range BEFORE casting to int32 so values like 2**32 cannot wrap to 0.
+        if int(perm.min()) < 0 or int(perm.max()) >= n_points:
+            for operation, row in enumerate(perm):
+                if int(row.min()) < 0 or int(row.max()) >= n_points:
+                    raise ValueError(
+                        "permutation_orbit_labels: row "
+                        f"{operation} is not a permutation of [0, {n_points}).")
+    idx_dtype = np.int32 if n_points < (1 << 31) else np.int64
+    perm = perm.astype(idx_dtype, copy=False)
+    # Vectorized zero-SciPy Shiloach-Vishkin union-find with pointer jumping:
+    # lowest canonical member is always the stable component root.
+    parent = np.arange(n_points, dtype=idx_dtype)
+    if perm.shape[0] > 0:
+        seen = np.empty(n_points, dtype=np.bool_)
+        for operation, row in enumerate(perm):
+            seen.fill(False)
+            seen[row] = True
+            if not bool(seen.all()):
+                raise ValueError(
+                    "permutation_orbit_labels: row "
+                    f"{operation} is not a permutation of [0, {n_points}).")
+            # Fuse fast-start min-root reduction into the same cache-hot pass.
+            np.minimum(parent, row, out=parent)
+        while True:
+            nxt = parent[parent]
+            if np.array_equal(nxt, parent):
+                break
+            parent = nxt
+        while True:
+            changed = False
+            for row in perm:
+                pv = parent[row]
+                if not np.array_equal(parent, pv):
+                    diff = parent != pv
+                    changed = True
+                    du = parent[diff]
+                    dv = pv[diff]
+                    hi = np.maximum(du, dv)
+                    lo = np.minimum(du, dv)
+                    np.minimum.at(parent, hi, lo)
+            if not changed:
+                break
+            while True:
+                nxt = parent[parent]
+                if np.array_equal(nxt, parent):
+                    break
+                parent = nxt
+    _, labels = np.unique(parent, return_inverse=True)
     return labels.astype(np.int32)
 
 

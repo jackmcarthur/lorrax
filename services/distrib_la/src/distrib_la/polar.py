@@ -836,7 +836,16 @@ def leading_eigenvectors(W, r, *, eigh_plan, column_extent,
         return _over_leading_axes(lambda w, rows: leading_eigenvectors(
             w, r, eigh_plan=eigh_plan, column_extent=column_extent,
             multiplet_tol=multiplet_tol, real_rows=rows, rcond=rcond), W, eigh_plan.mesh, layout, real_rows)
-    s, q = _leading_eigh(W, eigh_plan, layout, real_rows)
+    # Check what you use: when rcond > 0 bounds the retained spectrum to
+    # lambda > rcond * max(|lambda|) (closed over a boundary multiplet with
+    # multiplet_tol << 0.5), probe orthogonality only on the retained physical
+    # subspace above 0.5 * rcond * max(lambda) rather than discarded null clusters.
+    check_cut = (
+        PARTNER_CHECK_CUT * float(rcond)
+        if (rcond is not None and rcond > 0.0 and multiplet_tol < 0.5)
+        else None
+    )
+    s, q = _leading_eigh(W, eigh_plan, layout, real_rows, cut=check_cut)
     return _leading_selection(W, s, q, r, eigh_plan=eigh_plan, column_extent=column_extent,
                               layout=layout, multiplet_tol=multiplet_tol, real_rows=real_rows,
                               rcond=rcond)

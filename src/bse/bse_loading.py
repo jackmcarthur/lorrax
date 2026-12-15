@@ -25,7 +25,7 @@ from .bse_preconditioner import (compute_pair_amplitude_sharded,
                                  exchange_spin_weight)
 from .bse_window import (PAD_EPS_GUARD_RY, _log0, _parse_wfn_path, resolve_n_occ,
                          assert_bse_window_in_zeta_training)
-from common.log import get_logger
+from common.log import get_logger, message
 
 log = get_logger(__name__)
 
@@ -49,23 +49,40 @@ def should_hoist_pair_amplitude(
     ``LORRAX_BSE_FACTORIZED_EXCHANGE=1`` or when hoisted ``M`` exceeds
     256 MiB/rank (e.g. ``MoS2 8x8`` 256x256 at P=16 where ``M`` is 26.6 GB/rank).
     """
+    if hasattr(mesh_xy, "shape"):
+        px = int(mesh_xy.shape["x"])
+        py = int(mesh_xy.shape["y"])
+        ranks = max(1, px * py)
+        can_factorize = (
+            int(nc) % px == 0 and int(nv) % py == 0
+            and int(n_mu) % px == 0 and int(n_mu) % py == 0
+        )
+    else:
+        ranks = max(1, int(getattr(mesh_xy, "size", mesh_xy)))
+        can_factorize = True
+    m_bytes_per_rank = 16.0 * int(nk) * int(nv) * int(nc) * int(n_mu) / ranks
     if coupling_legs:
+        if m_bytes_per_rank > float(_HOIST_M_MAX_BYTES_PER_RANK):
+            log.warning(
+                "full non-TDA BSE requires hoisted pair amplitude M "
+                "(%.2f GB/rank > %.2f GiB threshold; factorized exchange is TDA-only)",
+                m_bytes_per_rank / 1e9,
+                float(_HOIST_M_MAX_BYTES_PER_RANK) / (1 << 30),
+                extra=message(
+                    id="bse_nontda_hoisted_m_large",
+                    found=("hoisted M per rank", f"{m_bytes_per_rank / 1e9:.2f} GB/rank"),
+                    needs=f"<= {float(_HOIST_M_MAX_BYTES_PER_RANK) / (1 << 30):.2f} GiB/rank for low-memory TDA",
+                    fix="use TDA (tda = true) for factorized exchange, reduce BSE band window, or increase P",
+                ),
+            )
         return True
     env = os.environ.get("LORRAX_BSE_FACTORIZED_EXCHANGE", "").strip().lower()
     if env in ("0", "false", "no", "off"):
         return True
-    if hasattr(mesh_xy, "shape"):
-        px = int(mesh_xy.shape["x"])
-        py = int(mesh_xy.shape["y"])
-        if (int(nc) % px != 0 or int(nv) % py != 0
-                or int(n_mu) % px != 0 or int(n_mu) % py != 0):
-            return True
-        ranks = max(1, px * py)
-    else:
-        ranks = max(1, int(getattr(mesh_xy, "size", mesh_xy)))
+    if not can_factorize:
+        return True
     if env in ("1", "true", "yes", "on"):
         return False
-    m_bytes_per_rank = 16.0 * int(nk) * int(nv) * int(nc) * int(n_mu) / ranks
     return m_bytes_per_rank <= float(_HOIST_M_MAX_BYTES_PER_RANK)
 
 

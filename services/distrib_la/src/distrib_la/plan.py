@@ -95,7 +95,7 @@ from distrib_la.resolve import (NATIVE, NATIVE2D, ONE_DEVICE, OPS, backend_modul
 
 __all__ = ["Plan", "plan", "StackRoute", "RouteDecision", "RoutingDecision",
            "ANALYTIC_TILE_BYTES", "SINGLE_MATRIX_DISTRIBUTE_BYTES",
-           "BATCH_EIGH_TILES", "ONE_DEVICE_LU_TILES", "CHOLESKY_LOCAL_TILES",
+           "BATCH_EIGH_TILES", "BATCH_EIGH_BASE_TILES", "ONE_DEVICE_LU_TILES", "CHOLESKY_LOCAL_TILES",
            "analytic_op_bytes", "analytic_single_matrix_bytes", "decide_route",
            "record_routing_decision", "routing_decisions", "reset_routing_decisions",
            "ensure_sharding", "BATCHED_SCAN_UNROLL",
@@ -112,10 +112,12 @@ ANALYTIC_TILE_BYTES = 2 << 30
 #: across CUDA, ROCm, and CPU).
 SINGLE_MATRIX_DISTRIBUTE_BYTES = (3 * ANALYTIC_TILE_BYTES) // 2
 #: Whole n^2 tiles a rank holds per local matrix across ops (single source of truth):
-#: eigh = 8 tiles (operand, vectors both ways, solver work),
+#: eigh = 8 tiles (6 base XLA/buffer tiles + 2 solver work tiles),
 #: solve_lu = 3 n^2 + 2 n*width (= 5 n^2 when width == n),
 #: cholesky = 4 tiles (A, factor L, working pair).
 BATCH_EIGH_TILES = 8
+#: Base XLA/buffer tiles for local eigh when explicit ``local_eigh_workspace`` is added separately.
+BATCH_EIGH_BASE_TILES = 6
 ONE_DEVICE_LU_TILES = 5
 CHOLESKY_LOCAL_TILES = 4
 
@@ -539,23 +541,85 @@ def room_class(cache, key, room, build):
     return value
 
 
-def _speed_prefers_distributed(nb: int, n: int, ranks: int, dtype) -> tuple[bool, float, float]:
-    """2D communication / utilization speed crossover: ``(prefer_dist, u_local, eta_mp)``.
+def _effective_per_node(platform: str = "") -> int:
+    """Resolve GPUs/node for intra- vs multi-node routing without breaking CPU/test mocks."""
+    from lxkit import memory
+    plat = str(platform or "").strip().upper()
+    default_pn = 8 if plat == "ROCM" else 4
+    run_info = memory.run()
+    run_pn = run_info.get("per_node")
+    if run_pn is not None:
+        pn_i = int(run_pn)
+        if pn_i > 1:
+            return pn_i
+        if run_info.get("platform", "") not in ("", "test", "cpu"):
+            return max(1, pn_i)
+    return default_pn
 
-    ``local-batch`` GPU utilization is ``u = Q / (ceil(Q / P) * P)``; 2D distributed
-    efficiency is ``eta_mp = 0.55 * (n_eff / sqrt(P)) / (n_eff / sqrt(P) + 2500)``,
-    with complex128 FLOP-equivalent side ``n_eff = n * (itemsize / 16)**(2/3)``.
-    When ``Q >= P`` or ``u >= eta_mp``, ``local-batch`` wins (2.5-5x faster, sqrt(P)x
-    less comm); when ``Q < P`` and ``u < eta_mp``, ``distributed-face`` wins on speed.
+
+def _speed_prefers_distributed(
+    nb: int,
+    n: int,
+    ranks: int,
+    dtype,
+    op: str = "eigh",
+    backend: str | None = None,
+    per_node: int | None = None,
+) -> tuple[bool, float, float]:
+    """Op-, backend-, and interconnect-aware 2D Amdahl-bandwidth-latency crossover.
+
+    Returns ``(prefer_dist, u_local, eta_mp)`` where ``u_local = Q / (ceil(Q / P) * P)``
+    and ``eta_mp = 1 / (1 / eta0 + L_bw / L + (L_lat / L)^2)`` with local effective tile
+    ``L = n * f_dt / sqrt(P)``. When ``Q >= P`` or ``u_local >= eta_mp``, ``local-batch``
+    wins; when ``Q < P`` and ``u_local < eta_mp``, ``distributed-face`` wins on speed.
     """
     dt = np.dtype(dtype)
     nb_i, ranks_i = max(1, int(nb)), max(1, int(ranks))
     u_local = nb_i / (-(-nb_i // ranks_i) * ranks_i)
     if ranks_i <= 1 or nb_i >= ranks_i or dt not in (np.dtype("float64"), np.dtype("complex128")):
         return False, u_local, 0.0
-    n_eff = float(n) * ((dt.itemsize / 16.0) ** (2.0 / 3.0))
-    tile_side = n_eff / math.sqrt(ranks_i)
-    eta_mp = 0.55 * tile_side / (tile_side + 2500.0) if tile_side > 0.0 else 0.0
+    op_k = str(op or "eigh").strip().lower()
+    be_k = "" if backend is None else str(backend).strip().lower()
+    if dt.itemsize == 16:
+        f_dt = 1.0
+    elif op_k in ("eigh", "normal_eigh", "checked_eigh"):
+        f_dt = 0.5 ** (2.0 / 3.0)
+    else:
+        f_dt = 0.5
+    p = math.sqrt(ranks_i)
+    L = float(n) * f_dt / p
+    pn = _effective_per_node() if per_node is None else max(1, int(per_node))
+    multi = ranks_i > max(1, pn)
+    # Single-node small-matrix work floor: keep n < 4096 on local-batch at P <= 4
+    # when it fits room, avoiding cold cuSOLVERMp init (~2 s + 1.65 GB) for ~1 ms solves.
+    if not multi and ranks_i <= 4 and int(n) < 4096:
+        return False, u_local, 0.0
+    if op_k in ("eigh", "normal_eigh", "checked_eigh"):
+        eta0 = 0.50
+        L_bw = 4500.0 if multi else 1500.0
+        L_lat = (4800.0 if multi else 2000.0) * math.sqrt(p)
+    elif op_k == "solve_lu" and be_k == NATIVE2D:
+        eta0 = 0.25
+        L_bw = 6000.0 if multi else 2500.0
+        L_lat = (8000.0 if multi else 3500.0) * math.sqrt(p)
+    elif op_k == "solve_lu":
+        eta0 = 0.65
+        L_bw = 2500.0 if multi else 800.0
+        L_lat = (1200.0 if multi else 500.0) * math.sqrt(p)
+    elif op_k in ("cholesky", "potrf"):
+        eta0 = 0.55
+        L_bw = 3000.0 if multi else 1000.0
+        L_lat = (1800.0 if multi else 700.0) * math.sqrt(p)
+    elif op_k == "matmul":
+        eta0 = 0.80
+        L_bw = 1200.0 if multi else 400.0
+        L_lat = (400.0 if multi else 200.0) * math.sqrt(max(1.0, math.log2(ranks_i)))
+    else:
+        eta0 = 0.50
+        L_bw = 3000.0 if multi else 1200.0
+        L_lat = (2000.0 if multi else 800.0) * math.sqrt(p)
+    L_safe = max(L, 1.0)
+    eta_mp = 1.0 / (1.0 / eta0 + L_bw / L_safe + (L_lat / L_safe) ** 2)
     return u_local < eta_mp, u_local, eta_mp
 
 
@@ -578,6 +642,7 @@ def decide_route(
     requested: str | None = None,
     backend: str | None = None,
     platform: str | None = None,
+    per_node: int | None = None,
     stage: str | None = None,
     record: bool = False,
 ) -> RouteDecision:
@@ -634,7 +699,10 @@ def decide_route(
                        workspace_bytes if workspace_bytes is not None else _eval_provider(),
                        "checked retry stays on whole mesh")
 
-    speed_dist, u_local, eta_mp = _speed_prefers_distributed(nb_i, n_i, ranks_eff, dt)
+    per_node_eff = _effective_per_node(plat) if per_node is None else max(1, int(per_node))
+    speed_dist, u_local, eta_mp = _speed_prefers_distributed(
+        nb_i, n_i, ranks_eff, dt, op=op, backend=backend, per_node=per_node_eff,
+    )
     prefer_mesh = bool(whole_mesh_available) and speed_dist
     speed_why = (f"speed crossover: u={u_local:.2f} < eta_mp={eta_mp:.2f} "
                  f"(nb={nb_i}, P={ranks_eff}, n={n_i})")
@@ -706,7 +774,7 @@ def decide_route(
 
 
 def place(op, mesh, nb, n, dtype, room, provider, mesh_bytes, phase="all", *,
-          whole_mesh_available=True) -> StackRoute:
+          whole_mesh_available=True, backend: str | None = None) -> StackRoute:
     """Unified byte-driven analytic placement of an eigh stack ``(nb, n, n)`` in ``room`` bytes/rank.
 
     Thin wrapper over :func:`decide_route` returning a :class:`StackRoute` for
@@ -714,6 +782,9 @@ def place(op, mesh, nb, n, dtype, room, provider, mesh_bytes, phase="all", *,
     """
     dt = np.dtype(dtype)
     gathered_box: list[bool] = []
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    tile = math.lcm(px, py)
+    n_pad = -(-int(n) // tile) * tile
 
     def _local_price(rounds: int, tried: int) -> int:
         if not gathered_box:
@@ -722,8 +793,12 @@ def place(op, mesh, nb, n, dtype, room, provider, mesh_bytes, phase="all", *,
                 else _gathered_admitted(mesh, (int(n), int(n)), dt, room)
             )
         from distrib_la.workspace import local_eigh_workspace
-        return (_stack_bytes(op, mesh, nb, n, dt, rounds, phase, gathered_box[0])
-                + local_eigh_workspace(mesh, tried, int(n), dt, batched=True))
+        local_ws = int(local_eigh_workspace(mesh, tried, int(n), dt, batched=True))
+        base = int(_stack_bytes(op, mesh, nb, n, dt, rounds, phase, gathered_box[0]))
+        if local_ws > 0 and op in ("eigh", "normal_eigh", "checked_eigh"):
+            solver_tiles = (BATCH_EIGH_TILES - BATCH_EIGH_BASE_TILES) * tried * n_pad * n_pad * dt.itemsize
+            base = max(0, base - solver_tiles)
+        return base + local_ws
 
     dec = decide_route(
         op,
@@ -736,6 +811,7 @@ def place(op, mesh, nb, n, dtype, room, provider, mesh_bytes, phase="all", *,
         provider_bytes=mesh_bytes,
         local_price_fn=_local_price,
         phase=phase,
+        backend=backend,
         stage=f"distrib_la.{op}",
         record=True,
     )
@@ -747,9 +823,9 @@ def place(op, mesh, nb, n, dtype, room, provider, mesh_bytes, phase="all", *,
 def _gathered_admitted(mesh, shape, dtype, room=None) -> bool:
     """Whether an eigh's gathered retry joins its chain: the gathered solve's compiled figure
     (the whole matrix, its vectors and the local solve's workspace on every rank) within
-    GATHERED_EIGH_BYTES, or within the plan's room (its ``budget_bytes``).  The chain that holds
-    it is priced compiled in the same room.  cuSOLVERMp 0.9.1 left n 30000 (run30k) with no
-    correct attempt short of this one."""
+    GATHERED_EIGH_BYTES (capped at ``min(GATHERED_EIGH_BYTES, int(0.25 * room))`` on
+    multi-rank meshes when ``room > 0`` so gathered retries never consume unbounded HBM).
+    """
     from distrib_la.workspace import local_eigh_workspace
     n = int(shape[-1])
     item = np.dtype(dtype).itemsize
@@ -757,8 +833,30 @@ def _gathered_admitted(mesh, shape, dtype, room=None) -> bool:
     # Sound analytical brackets around compiled_bytes(_gathered_program(mesh), ...) + extra:
     # avoids a ~0.84 s cold XLA compile when the decision is unambiguous, while falling
     # through to exact compiled pricing inside the boundary band (preserving 1-byte exactness).
-    lower = (2 if int(mesh.size) > 1 else 1) * n * n * item + extra
+    multi_rank = int(mesh.size) > 1
+    lower = (2 if multi_rank else 1) * n * n * item + extra
     upper = 8 * n * n * item + (32 << 20) + extra
+    if multi_rank:
+        if room is None:
+            if upper <= GATHERED_EIGH_BYTES:
+                return True
+            if lower > GATHERED_EIGH_BYTES:
+                return False
+            need = (compiled_bytes(_gathered_program(mesh), mesh, tuple(int(v) for v in shape), dtype)
+                    + extra)
+            return need <= GATHERED_EIGH_BYTES
+
+        def _cap(r: int) -> int:
+            return 0 if r <= 0 else min(GATHERED_EIGH_BYTES, int(0.25 * r))
+
+        if room_test(lambda r, ub=upper: r is not None and ub <= _cap(int(r)), room):
+            return True
+        if room_test(lambda r, lb=lower: r is None or lb > _cap(int(r)), room):
+            return False
+        need = (compiled_bytes(_gathered_program(mesh), mesh, tuple(int(v) for v in shape), dtype)
+                + extra)
+        return bool(room_test(lambda r, nd=need: r is not None and nd <= _cap(int(r)), room))
+
     if upper <= GATHERED_EIGH_BYTES:
         return True
     if room is None:
@@ -989,7 +1087,8 @@ def workspace_bytes_per_rank(plan, op, shapes, dtype, *, checked=False) -> int:
                 return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
             if n % px or n % py:
                 raise ValueError("eigh shape must tile the plan mesh")
-            return int(_ws.local_eigh_workspace(plan.mesh, 1, n, dt))
+            side, _ = _cusolvermp.solve_layout(n, px) if px == py else (n, max(1, n // px))
+            return int(3.5 * (side // px) * (side // py) * dt.itemsize + (64 << 20))
     return _ws.workspace_bytes_per_rank(plan, op, shapes, dtype, checked=checked)
 
 
@@ -1079,7 +1178,10 @@ def _measured_rounds(p, A, args, single: bool = False):
                                f"  [distrib_la.plan] {line}", scope="rank0")
         return dec.rounds
 
-    prefer_speed, _, _ = _speed_prefers_distributed(nb, n, ranks, dtypes[0])
+    prefer_speed, _, _ = _speed_prefers_distributed(
+        nb, n, ranks, dtypes[0], op=p.op, backend=library,
+        per_node=_effective_per_node(platform),
+    )
     if prefer_speed and room_test(
             lambda rr, s=analytic_op_bytes(p.op, n, dtypes[0], width=width_eff): s <= rr, room):
         try:
@@ -1644,7 +1746,8 @@ class Plan:
     def _decide_stack(self, op, nb, n, dtype, phase, traced=True) -> StackRoute:
         return place(op, self.mesh, nb, n, dtype, int(self.budget_bytes), self.batched_route,
                      lambda: self.mesh_bytes(op, nb, n, dtype, phase), phase,
-                     whole_mesh_available=self.capacity_refusal is None and self.backend != ONE_DEVICE)
+                     whole_mesh_available=self.capacity_refusal is None and self.backend != ONE_DEVICE,
+                     backend=self.backend)
 
     @staticmethod
     def record_routing_decision(
@@ -1731,6 +1834,23 @@ class Plan:
             sized = self if self.n in (None, n) else replace(self, n=n)
             vendor = int(distrib_la.workspace_bytes_per_rank(
                 sized, "eigh", ((nb, n, n),), dtype))
+        elif self.backend == "elpa" and px == py and n % px == 0:
+            from distrib_la import _elpa
+            dt = np.dtype(dtype)
+            if dt in (np.dtype("float64"), np.dtype("complex128")):
+                side, _ = _elpa.eigh_layout(n, px, dt)
+                if dt == np.dtype("complex128"):
+                    omp_threads = 1
+                else:
+                    omp_threads = (
+                        int(_elpa._AGREED_ELPA_THREADS)
+                        if _elpa._AGREED_ELPA_THREADS is not None
+                        else int(_elpa._local_elpa_threads())
+                    )
+                vendor = int(
+                    _elpa.pool_bytes(side, px, dt)
+                    + _elpa.rocblas_bytes(side, px, dt, threads=omp_threads)
+                )
         return compiled + vendor
 
     @property
@@ -1923,7 +2043,17 @@ class Plan:
         def _build_presketch():
             def _presketch(a):
                 sk = _eigh_sketch(a, mesh=mesh)
-                dead = jax.lax.with_sharding_constraint(jnp.all(a == 0, axis=-1), diag_sharding)
+                row_max = jnp.max(jnp.abs(a), axis=-1)
+                mat_max = jnp.max(row_max, axis=-1, keepdims=True)
+                row_tol = (float(n_side) * float(np.finfo(a.real.dtype).eps)) * mat_max
+                dead = jax.lax.with_sharding_constraint(
+                    jnp.where(
+                        (mat_max > 0) & jnp.isfinite(mat_max),
+                        row_max <= row_tol,
+                        jnp.all(a == 0, axis=-1),
+                    ),
+                    diag_sharding,
+                )
                 has_dead = _any_rank(jnp.any(dead), mesh)
                 has_dead_row = jnp.any(dead, axis=-1, keepdims=True)
                 return sk, dead, has_dead, has_dead_row
@@ -1965,7 +2095,8 @@ class Plan:
 
                 def _restore(values, vectors, bnd, dead_row_flag):
                     restored = jnp.where(values < -1.5 * bnd[..., None], 0, values)
-                    live_negative = _any_rank(jnp.any((restored < 0) & dead_row_flag), mesh)
+                    neg_tol = 100.0 * float(n_side) * float(np.finfo(values.dtype).eps) * bnd[..., None]
+                    live_negative = _any_rank(jnp.any((restored < -neg_tol) & dead_row_flag), mesh)
 
                     def _reorder(operands):
                         w_in, v_in = operands
@@ -2079,7 +2210,7 @@ class Plan:
         retry = program("retry", ())
         # The fallback runs: its program, compiled at the operands, is a part of the open stage.
         from lxkit import memory
-        executable = retry.lower(*ops).compile()
+        executable = _executable(retry, ops)
         m = executable.memory_analysis()
         memory.book(memory.priced(m.temp_size_in_bytes + m.output_size_in_bytes - m.alias_size_in_bytes,
                                   f"distrib_la {self.op} retry program (compiled)", increment=True))

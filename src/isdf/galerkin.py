@@ -1551,14 +1551,20 @@ def _orbit_pack(labels, p):
     source = np.zeros((p, width), dtype=np.int32)
     point_orbit = np.full((p, width), q, dtype=np.int32)
     order = np.zeros(p * q, dtype=np.int32)
+    pt_order = np.argsort(labels, kind="stable")
+    sorted_labels = labels[pt_order]
+    orb_ids = np.arange(n_orb, dtype=labels.dtype)
+    orb_starts = np.searchsorted(sorted_labels, orb_ids, side="left")
+    orb_ends = np.searchsorted(sorted_labels, orb_ids, side="right")
     for owner, group in enumerate(groups):
         offset = 0
         for local, orbit in enumerate(group):
-            points = np.flatnonzero(labels == orbit)
-            source[owner, offset:offset + len(points)] = points
-            point_orbit[owner, offset:offset + len(points)] = local
+            points = pt_order[orb_starts[orbit]:orb_ends[orbit]]
+            n_pts = len(points)
+            source[owner, offset:offset + n_pts] = points
+            point_orbit[owner, offset:offset + n_pts] = local
             order[owner * q + local] = orbit
-            offset += len(points)
+            offset += n_pts
     return source.ravel(), point_orbit.ravel(), order, q
 
 
@@ -1743,6 +1749,25 @@ def _reshard_psi_y_fn(mesh_xy: Mesh, nb_keep: int | None = None):
     return jax.jit(_op, out_shardings=out_sh)
 
 
+def _canonicalize_on_box_lattice(indices, lattice, fft_grid):
+    """Collapse an exact integer multiple of ``fft_grid`` (e.g. ``2*rows`` on ``2*fft_grid``) back onto ``fft_grid``.
+
+    Points that land strictly on the FFT box have identical phases
+    ``(scale*G*n mod scale*N)/(scale*N) == (G*n mod N)/N`` and should sample through the
+    exact pruned 3D IFFT rather than off-grid ES-NUFFT (bitwise parity + faster sampling).
+    """
+    idx = np.asarray(indices, dtype=np.int64)
+    lat = tuple(int(v) for v in lattice)
+    grid = tuple(int(v) for v in fft_grid)
+    if lat == grid or idx.size == 0:
+        return idx, lat
+    if all(g > 0 and l > 0 and (l % g == 0) for l, g in zip(lat, grid)):
+        scale = np.asarray([l // g for l, g in zip(lat, grid)], dtype=np.int64)
+        if bool(np.all((idx % scale[None, :]) == 0)):
+            return (idx // scale[None, :]).astype(np.int64, copy=False), grid
+    return idx, lat
+
+
 def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
             band_chunk_size, *, k_domain: str = "full_bz", on_chunk=None,
             extra_indices=None, extra_lattice=None):
@@ -1772,20 +1797,23 @@ def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
     band_div = math.lcm(px, py)
     nb_pad = round_up(nb, band_div)
     b1_req = b0 + nb_pad
+    fft_grid = tuple(int(v) for v in meta.fft_grid)
+    c_idx, c_lat = _canonicalize_on_box_lattice(indices, lattice, fft_grid)
     extra_families = ()
     if extra_indices is not None:
-        ext_lat = tuple(int(v) for v in (lattice if extra_lattice is None else extra_lattice))
+        ext_lat_in = lattice if extra_lattice is None else extra_lattice
+        ext_idx, ext_lat = _canonicalize_on_box_lattice(extra_indices, ext_lat_in, fft_grid)
         extra_families = ({
             "meta": meta,
-            "centroid_indices": np.asarray(extra_indices, dtype=np.int64),
+            "centroid_indices": ext_idx,
             "centroid_lattice": ext_lat,
         },)
     loaded = load_parent_psi_G(
         wfn=wfn, mesh_xy=mesh_xy, meta=meta,
         band_range=(b0, b1_req),
         band_chunk=int(band_chunk_size),
-        centroid_indices=np.asarray(indices, dtype=np.int64),
-        centroid_lattice=tuple(int(v) for v in lattice), placement="none",
+        centroid_indices=c_idx,
+        centroid_lattice=c_lat, placement="none",
         bispinor=bool(bispinor), k_domain=str(k_domain),
         on_chunk=on_chunk, extra_centroid_families=extra_families,
         single_face=True,

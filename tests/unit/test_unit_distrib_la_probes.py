@@ -250,7 +250,9 @@ def test_negative_and_roundoff_spectrum_with_dead_rows_and_repeated_values():
     jax.config.update('jax_enable_x64',True)
     for side in (2,3,12):
         mesh,build=_program(side);n=side*5  # Prime local tile; crosses arbitrary owners.
-        d=np.linspace(.2,1.4,n);d[1]=-.25;d[3]=-1e-18;d[-2:]=0;d[0]=d[2]
+        # -1e-12 is a genuine small negative eigenvalue above 100*eps*1.4 (~3e-14),
+        # whereas -1e-18 roundoff noise is intentionally deflated to 0 (checked below).
+        d=np.linspace(.2,1.4,n);d[1]=-.25;d[3]=-1e-12;d[-2:]=0;d[0]=d[2]
         for dtype in (np.float64,np.complex128):
             for diagonal in (d,np.stack((d,np.roll(d,3),np.zeros_like(d)))):
                 a=diagonal[...,None,:]*np.eye(n)
@@ -260,6 +262,10 @@ def test_negative_and_roundoff_spectrum_with_dead_rows_and_repeated_values():
                 np.testing.assert_allclose(q,rq,rtol=0,atol=2e-16)
                 np.testing.assert_allclose(a@q,q*w[...,None,:],rtol=0,atol=2e-16)
                 np.testing.assert_allclose(np.swapaxes(q.conj(),-1,-2)@q,np.broadcast_to(np.eye(n),q.shape),rtol=0,atol=3e-16)
+        # Verify Wave 31.8 relative-norm deflation zeroes -1e-18 roundoff noise beside 1.4.
+        d_noise=d.copy();d_noise[3]=-1e-18
+        w_noise,_=map(np.asarray,build(2)((d_noise[None,:]*np.eye(n)).astype(np.complex128)))
+        assert int(np.sum(w_noise==0.0))==3
 
 
 def test_reorder_hlo_keeps_both_column_directions_in_local_faces():

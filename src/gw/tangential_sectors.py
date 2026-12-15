@@ -261,14 +261,23 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
             gram_min_relative=np.asarray(reduction['gram_min_relative'])[:real].tolist(),
             zero_policy=np.asarray(zero['zero_policy'])[:real].tolist()))
     staged_line=None
+    from common.progress import LoopProgress
+    sector_rounds=parent_rounds(int(header['n_q_irr']),route['width'])
+    _sprog=LoopProgress(
+        max(1,len(sector_rounds)),
+        title="tangential sector pole fit",
+        item_name="round",
+        max_updates=min(max(1,len(sector_rounds)),10),
+    ).start()
     with RoundReader(bank['path'],mesh_xy=mesh_xy) as bank_reader:
-        for ids,real,slots in parent_rounds(int(header['n_q_irr']),route['width']):
+        for ids,real,slots in sector_rounds:
             if execution=='face':
-                sectors,cross=staged_round(
-                    lambda *a,**kw:read_diagonal(bank_reader,*a,**kw),
-                    lambda *a,**kw:read_cross(bank_reader,*a,**kw),
-                    ids,real,meta,config,geometry,
-                    mesh_xy=mesh_xy,sample_ids=dense_fit,receipt=diagonal_receipt,rows=execution_rows)
+                with timing.section('spole.sector.staged', announce=True):
+                    sectors,cross=staged_round(
+                        lambda *a,**kw:read_diagonal(bank_reader,*a,**kw),
+                        lambda *a,**kw:read_cross(bank_reader,*a,**kw),
+                        ids,real,meta,config,geometry,
+                        mesh_xy=mesh_xy,sample_ids=dense_fit,receipt=diagonal_receipt,rows=execution_rows)
                 line="; ".join(f"{name} side {r['side']}, stages of {r['stage']}, eighs {'/'.join(r['eigh_routes'])}"
                                for name,r in (('TT',sectors[1]['staged']),('CC',sectors[0]['staged']),('CT',cross['staged'])))
                 if line!=staged_line:
@@ -420,6 +429,8 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
             budget.retained_panels=()
             ledger.live_stages=upstream
             del sectors,cross,models,signed
+            _sprog.step()
+    _sprog.finish()
     ledger.live_stages=upstream
     if sorted(placed)!=list(range(header['n_q_irr'])):
         raise ValueError('GATE tangential_sector_rounds: each parent must be written once')

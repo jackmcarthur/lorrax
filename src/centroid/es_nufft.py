@@ -41,8 +41,30 @@ from jax import lax
 
 from common.sphere_fft import SphereBoxPlan
 
-_DEFAULT_CHUNK_BYTES = 16 << 20   # 16 MiB virtual 4D stencil target (<= 2 MiB L2-resident 3D intermediate)
+_DEFAULT_CHUNK_BYTES = 16 << 20   # 16 MiB virtual 4D stencil target on CUDA/CPU (A100 40 MiB L2)
+_ROCM_CHUNK_BYTES = 6 << 20       # 6 MiB L2 chunk cap on ROCm (MI250X has 8 MiB L2)
 _MAX_CHUNK_BYTES = 24 << 20       # 24 MiB hard cap so gathers stay resident inside A100's 40 MiB L2 cache
+
+
+def _l2_chunk_cap_bytes(device=None, *, vendor: str | None = None) -> int:
+    """Backend-aware L2 chunk cap: ``6 MiB`` on ROCm (MI250X 8 MiB L2), ``16 MiB`` on CUDA/CPU."""
+    v = vendor
+    if v is None:
+        try:
+            from lxkit import device_vendor
+            dev = device
+            if dev is None:
+                devs = jax.local_devices()
+                dev = devs[0] if devs else None
+            if dev is not None:
+                v = str(device_vendor(dev)).strip().lower()
+        except Exception:
+            v = None
+    else:
+        v = str(v).strip().lower()
+    if v == "rocm":
+        return _ROCM_CHUNK_BYTES
+    return _DEFAULT_CHUNK_BYTES
 
 
 def _axis_support(h: int, n_len: int) -> np.ndarray:
@@ -291,9 +313,15 @@ def prepare_eval_weights(pts, grid_shape, w: int = 8, beta: float | None = None,
     return (ix, iy, iz, wx, wy, wz, dwx, dwy, dwz)
 
 
-def _point_chunk_size(m: int, k_len: int, nc: int, itemsize: int, chunk_bytes: int) -> int:
-    """Byte-driven point chunk size ``m_blk`` so each x-slice gather ``(m_blk, K, K, C)`` fits ``<= 24 MiB`` L2 cap."""
-    eff_bytes = min(max(1, int(chunk_bytes)), _MAX_CHUNK_BYTES)
+def _point_chunk_size(
+    m: int, k_len: int, nc: int, itemsize: int, chunk_bytes: int | None = None,
+    *, vendor: str | None = None,
+) -> int:
+    """Byte-driven point chunk size ``m_blk`` fitting GPU L2 cache (6 MiB on ROCm, <= 24 MiB on CUDA)."""
+    l2_default = _l2_chunk_cap_bytes(vendor=vendor)
+    max_cap = _ROCM_CHUNK_BYTES if l2_default == _ROCM_CHUNK_BYTES else _MAX_CHUNK_BYTES
+    raw_bytes = l2_default if chunk_bytes is None else int(chunk_bytes)
+    eff_bytes = min(max(1, raw_bytes), max_cap)
     bytes_per_pt = max(1, int(k_len) * int(k_len) * int(nc) * int(itemsize))
     return max(1, min(int(m), eff_bytes // bytes_per_pt))
 
@@ -469,7 +497,9 @@ def eval_nufft(u_grid, pts, w: int = 8, beta: float | None = None, sigma: float 
     """Evaluate 3D ES Type-2 NUFFT at fractional points ``pts (M, 3)`` -> ``(C, M)``, with exact ``custom_vjp``."""
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
-    eff_bytes = min(max(1, int(chunk_bytes)), _MAX_CHUNK_BYTES)
+    l2_default = _l2_chunk_cap_bytes()
+    max_cap = _ROCM_CHUNK_BYTES if l2_default == _ROCM_CHUNK_BYTES else _MAX_CHUNK_BYTES
+    eff_bytes = min(max(1, int(chunk_bytes)), max_cap)
     if weights is not None:
         return _eval_nufft_raw(u_grid, pts, w_i, b, eff_bytes, weights=weights)
     key = (w_i, b, eff_bytes)

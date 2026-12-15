@@ -428,6 +428,8 @@ def choose_sigma_pole_slabs(
                     r_e, w_e = _row_plan_for(est_sn, lambda: row_cuts)
                     rp = row_plan_cache[est_sn] = (int(r_e), len(w_e))
                 r_est, p_est = rp
+                r_est = min(int(r_est), int(est_sm))
+                p_est = min(int(p_est), max(1, -(-int(est_sm) // max(1, r_est))))
                 pass_est = sigma_pass_bytes(
                     nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
                     n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
@@ -476,6 +478,7 @@ def choose_sigma_pole_slabs(
                 max_slabs=32,
                 max_row_slabs=len(row_cuts) + 1,
                 max_col_slabs=len(col_cuts) + 1,
+                ns=ns,
                 build_fn=_build_subtile_2d,
                 verify_need_fn=_verify_act,
                 headroom_target_bytes=headroom_target,
@@ -499,20 +502,14 @@ def choose_sigma_pole_slabs(
         fused_w=use_fused_w,
         scratch=_scratch_for(local_cols),
     )
+    from gw.subtile_stream import face_pole_k_slabs
+
     pass_need = float(price["new"])
-    if pole_bytes + pass_need <= gate_1x1:
-        return None
-    if local_rows < 2:
-        return None
-    avail = gate_1x1 - pass_need
-    if avail <= 0.0:
-        avail = 0.90 * max(0.0, room_before_poles) - pass_need
-    if avail <= 0.0:
-        avail = room_before_poles - pass_need
-    target_k = (
-        local_rows if avail <= 0.0
-        else min(local_rows, max(2, int(math.ceil(pole_bytes / avail))))
+    target_k = face_pole_k_slabs(
+        local_rows, pole_bytes, pass_need, room_before_poles, gate_1x1=gate_1x1,
     )
+    if target_k is None:
+        return None
     return plan_sigma_pole_slabs(
         k_unfold_plan=k_unfold_plan,
         q_wedge=q_wedge,
@@ -1793,6 +1790,18 @@ def _metal_branch_arrays(enk_sum, f_sum, mu_ry):
     return energy, -energy, (f_np != 1.0), (f_np != 0.0), 1.0 - f_np, f_np
 
 
+def _sigma_logical_band_stop(slices) -> int | None:
+    """Local logical end of the Sigma band sum when mesh-padded past ``b4_logical``."""
+    b4_log = getattr(slices, "b4_logical", None)
+    if b4_log is None or int(b4_log) <= 0:
+        return None
+    b4_sig = int(getattr(slices, "b4_sigma", 0) or getattr(slices, "b4", 0) or 0)
+    b0 = int(getattr(slices, "b0", 0) or 0)
+    if b4_sig > 0 and int(b4_log) < b4_sig:
+        return max(0, min(b4_sig, int(b4_log)) - b0)
+    return None
+
+
 def _branches(wfns, omega, efermi_ry, occupation_state=None):
     """The four causal branches, with occupation and energy kept separate.
 
@@ -1818,6 +1827,7 @@ def _branches(wfns, omega, efermi_ry, occupation_state=None):
     re-applies the same predicate to the same weights, so the two agree by
     construction instead of by review.
     """
+    nb_sig_log = _sigma_logical_band_stop(wfns.slices)
     if occupation_state is None:
         # Do not clip these distances at zero.  In a small-gap or inverted
         # system an unoccupied state may sit below E_F (or an occupied state
@@ -1828,6 +1838,11 @@ def _branches(wfns, omega, efermi_ry, occupation_state=None):
             wfns.enk[:, wfns.slices.sigma_sum],
             wfns.occ[:, wfns.slices.sigma_sum],
             float(efermi_ry))
+        if nb_sig_log is not None and nb_sig_log < cond_mask.shape[1]:
+            cond_mask = np.array(cond_mask, copy=True)
+            val_mask = np.array(val_mask, copy=True)
+            cond_mask[:, nb_sig_log:] = False
+            val_mask[:, nb_sig_log:] = False
         return branches_for_omega_grid(
             omega, E_cond=E_cond, H_val=H_val,
             cond_mask=cond_mask, val_mask=val_mask)
@@ -1842,6 +1857,15 @@ def _branches(wfns, omega, efermi_ry, occupation_state=None):
         wfns.enk.shape)[:, wfns.slices.sigma_sum]
     E_cond, H_val, cond_mask, val_mask, cond_weight, val_weight = _metal_branch_arrays(
         wfns.enk[:, wfns.slices.sigma_sum], f, mu)
+    if nb_sig_log is not None and nb_sig_log < cond_mask.shape[1]:
+        cond_mask = np.array(cond_mask, copy=True)
+        val_mask = np.array(val_mask, copy=True)
+        cond_weight = np.array(cond_weight, copy=True)
+        val_weight = np.array(val_weight, copy=True)
+        cond_mask[:, nb_sig_log:] = False
+        val_mask[:, nb_sig_log:] = False
+        cond_weight[:, nb_sig_log:] = 0.0
+        val_weight[:, nb_sig_log:] = 0.0
     return branches_for_omega_grid(
         omega, E_cond=E_cond, H_val=H_val,
         cond_mask=cond_mask, val_mask=val_mask,

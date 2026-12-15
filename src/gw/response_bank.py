@@ -1052,11 +1052,11 @@ def _charge_moment_passes(wfns, meta, mesh_xy, ordered: bool):
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     nk, n_parent = int(np.prod(kgrid)), int(plan_obj.n_parent)
     nu = n_rmu // py
-    # 5 live parent Greens (4 Gf + 1 Gu, real weights -> conj_partner, zero partners),
-    # R-space accumulators + 1 FFT work (2 c128 planes for even [2x f64 + 1 c128],
-    # 3 c128 planes for ordered [2x f64 + 1 c128 + 1 FFT]), and pass psi rows.
-    acc_planes = 3 if ordered else 2
-    row_bytes = 16 * (5 * n_parent * ns * nu * ns + acc_planes * nk * nu
+    # 2 live parent Greens (1 Gu + 1 streamed Gf, real weights -> conj_partner,
+    # zero partners) instead of stacking all 4 Gf simultaneously, R-space
+    # accumulators + 1 FFT work (3 c128 planes for even, 5 for ordered), and pass psi rows.
+    acc_planes = 5 if ordered else 3
+    row_bytes = 16 * (2 * n_parent * ns * nu * ns + acc_planes * nk * nu
                       + n_parent * ns * n_band)
     plan = plan_passes(plan_obj.unfold_load_tables(), mesh_xy, ns=ns,
                        row_bytes=lambda _: row_bytes, chunk_bytes=1, n_nodes=1)
@@ -1272,12 +1272,9 @@ def _build_charge_moment_kernel(
                                 if sum_layout == "face" and band_ranges is not None else None),
                     right=right, left_is_nmu=pass_left_nmu)
 
-            # Build all 4 unique occupied parent Greens Gf[0..3] via a single traced scan.
-            def build_gf(_, w_f):
-                w_f = jax.lax.optimization_barrier(w_f)
-                return None, build_parent(w_f, False).G
-            _, Gf = jax.lax.scan(build_gf, None, wf_stack, unroll=1)
-
+            # Stream Gf_a sequentially per active (a, b) pair rather than stacking
+            # all 4 (4, n_parent, ns, R, nu, ns) occupied parent Greens simultaneously
+            # so at most 2 parent Greens (Gu_b + Gf_a) are live at any instant.
             # Opaque tiny schedule tables keep loops rolled and avoid HloEvaluator folding.
             p_cnt, p_a, p_o, p_c, p_odd = jax.lax.optimization_barrier((
                 jnp.asarray(pair_count_np),
@@ -1305,7 +1302,9 @@ def _build_charge_moment_kernel(
                     def step_j(j, acc):
                         a_idx, o_idx, c_val, is_odd = jax.lax.optimization_barrier((
                             p_a[b_idx, j], p_o[b_idx, j], p_c[b_idx, j], p_odd[b_idx, j]))
-                        Gf_a = jax.lax.dynamic_index_in_dim(Gf, a_idx, axis=0, keepdims=False)
+                        w_f = jax.lax.optimization_barrier(
+                            jax.lax.dynamic_index_in_dim(wf_stack, a_idx, axis=0, keepdims=False))
+                        Gf_a = build_parent(w_f, False).G
                         sel = kconv(None, Gf_a, Gu_b, c128_one, load=load,
                                     rows=unique_q_arr, **live)[0]
                         v_q = jnp.take(sel, sel_q_idx, axis=0)
@@ -1341,7 +1340,9 @@ def _build_charge_moment_kernel(
                 def step_j(j, acc):
                     a_idx, o_idx, c_val = jax.lax.optimization_barrier((
                         p_a[b_idx, j], p_o[b_idx, j], p_c[b_idx, j]))
-                    Gf_a = jax.lax.dynamic_index_in_dim(Gf, a_idx, axis=0, keepdims=False)
+                    w_f = jax.lax.optimization_barrier(
+                        jax.lax.dynamic_index_in_dim(wf_stack, a_idx, axis=0, keepdims=False))
+                    Gf_a = build_parent(w_f, False).G
                     alpha = jnp.reshape((c_val * pref).astype(jnp.complex128), (1,))
                     contrib = kconv(None, Gf_a, Gu_b, alpha, load=load, **live)[0]
                     return _add_slice(acc, o_idx, contrib)
@@ -1413,7 +1414,8 @@ def _charge_moment_kernel(
                   int(meta.mu_basis.n_packed), int(meta.nspinor))
     plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered)
     selected_q = tuple(int(q) for q in q_ids)
-    native = _stream_scratch(wfns, meta, mesh_xy, None)
+    # Price mode-11 kconv scratch for the actual row-slab area R * nu, not full n_rmu^2 / P.
+    native = _stream_scratch(wfns, meta, mesh_xy, None, rows=int(plan.rows))
     left_is_nmu = (wfns.green_parent.psi_mun is None)
     key = ("charge_moments_8g", mesh_xy, kgrid, face_shape, id(parent),
            wfns.layout, selected_q, bool(ordered), band_ranges, bool(stream_pass),
@@ -1477,12 +1479,13 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
         pref_d = device_put_process_local_cached(
             np.asarray(pref, dtype=np.float64), NamedSharding(mesh_xy, P()))
         band_ranges = _moment_band_ranges(f, u)
-        kernel, fixed, _ = _charge_moment_kernel(
+        kernel, fixed, mom_plan = _charge_moment_kernel(
             wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(q_ids), ordered=ordered,
             band_ranges=band_ranges, stream_pass=False)
         raw = execute(kernel, (*fixed, wf_stack, wu_stack, pref_d),
                       "moment_correlation",
-                      runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None))
+                      runtime_bytes=_stream_scratch(
+                          wfns, meta, mesh_xy, None, rows=int(mom_plan.rows)))
         return (*(raw[o] for o in range(n_out)), census)
 
     kernel, fixed = response_stream(wfns, meta, mesh_xy=mesh_xy,
@@ -1872,10 +1875,21 @@ def dense_layout(meta, config, mesh_xy, n):
 
 
 def _reserve(meta, stage, resident, workspace=0, runs_in=None, book=True):
-    """Reserve a uniquely named actual-batch footprint in the shared ledger, priced in the
+    """Reserve an actual-batch footprint in the shared ledger, priced in the
     section that allocates it (``runs_in``; ``book`` False: a live set later phases' rooms
-    hold, no stage's own price)."""
+    hold, no stage's own price). High-frequency ``book=False`` reservations reuse
+    a per-stage slot when not nested to keep ``ledger.entries`` compact on large-Q runs."""
     ledger = meta.tangential_capacity
+    if (not book and stage not in ledger.live_stages
+            and hasattr(ledger, "reserve_ephemeral")):
+        row = ledger.reserve_ephemeral(
+            stage,
+            resident_bytes_per_rank=int(resident),
+            workspace_bytes_per_rank=int(workspace),
+            concurrent_with=ledger.live_stages,
+            runs_in=runs_in,
+        )
+        return stage, row
     name = f"{stage}:{len(ledger.entries)}"
     row = ledger.reserve(name, resident_bytes_per_rank=int(resident),
                         workspace_bytes_per_rank=int(workspace),
@@ -2390,16 +2404,32 @@ def release_coulomb_cache():
     _PHOTON_V_HOST.clear()
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
+def _pad_edge_q_program(mesh_xy, pad_rows: int):
+    """Cached zero-comm axis-0 edge padding (repeats last q slice) on ``P(None, 'x', 'y')``."""
+    pad_i = int(pad_rows)
+    spec = P(None, "x", "y")
+
+    def _local(x):
+        return jnp.pad(x, ((0, pad_i), (0, 0), (0, 0)), mode="edge")
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh_xy, spec),
+    )
+
+
+@lru_cache(maxsize=32)
 def _coulomb_recon_1q_program(
     mesh_xy, n_packed: int, n_logical: int, *, power: str, donate_vectors: bool = False,
+    batch_width: int = 1,
 ):
-    """Reconstruct 1-q ``H = V^(1/2)`` or ``H_pinv = V^(-1/2)`` from ``(vectors, lam)`` at ``<= 3M``."""
+    """Reconstruct ``H = V^(1/2)`` or ``H_pinv = V^(-1/2)`` from ``(vectors, lam)``."""
     from distrib_la import cuda_lhs_jit, panel_matmul
 
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     tile_bytes = 16 * max((n_packed // px) * (n_packed // py), n_packed // px + n_packed // py)
-    panel_cap = max(1, min(int(tile_bytes), 256 << 20))
+    panel_cap = max(1, min(max(1, int(batch_width)) * int(tile_bytes), 256 << 20))
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
     tol = float(int(n_logical) * np.finfo(np.float64).eps)
@@ -2441,7 +2471,8 @@ def _should_stage_coulomb_roots(meta, config, bank_io, mesh_xy, q_span, v_src, *
 
     Returns ``(use_staged: bool, force_disk: bool | None)``.
     Preserves the Tier-1 resident fast path untouched when ``V_q`` is resident
-    and ``F + 2*QM <= 0.85 * budget``.
+    and the shared tangential Coulomb-root resident peak
+    (``F + QM + 4*M + lu_ws + ctx``) fits within ``0.90 * budget``.
     """
     force_opt = bank_io.get("_force_staged_roots") if isinstance(bank_io, dict) else None
     if force_opt is False:
@@ -2456,42 +2487,67 @@ def _should_stage_coulomb_roots(meta, config, bank_io, mesh_xy, q_span, v_src, *
     if plan is not None and getattr(plan, "mode", None) == "host_staged":
         return True, None
     from distrib_la import mesh_platform
-    if str(mesh_platform(mesh_xy)).upper() == "CPU":
+    plat = str(mesh_platform(mesh_xy)).upper()
+    if plat == "CPU":
         return False, None
     from common.gpu_utils import device_budget_bytes
-    from .screening import psi_face_bytes_per_rank
+    from lxkit import memory as _lx_mem
+    from .screening import (
+        psi_face_bytes_per_rank,
+        tangential_coulomb_roots_resident_peak,
+    )
+    from .w_dyson import dyson_lu_workspace, dyson_room
     nq = max(1, int(q_span[1]) - int(q_span[0]))
     n_packed = int(meta.mu_basis.n_packed)
-    ranks = max(1, int(mesh_xy.size))
-    qm_bytes = float(nq) * 16.0 * float(n_packed) * float(n_packed) / float(ranks)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    ranks = max(1, px * py)
     f_bytes = psi_face_bytes_per_rank(
         wfns if wfns is not None else (bank_io.get("wfns") if isinstance(bank_io, dict) else None),
         mesh_xy,
     )
     budget = float(device_budget_bytes())
-    if budget > 0.0 and (f_bytes + 2.0 * qm_bytes) > 0.85 * budget:
+    ctx_b = float(_lx_mem.contexts().at(ranks)) if ranks > 1 else 0.0
+    lu_ws = 0.0
+    if ranks > 1 and plat in ("CUDA", "ROCM") and budget > 0.0:
+        try:
+            rm = dyson_room(
+                n_packed, nq, ranks, budget, ctx_b,
+                allocator_room=max(0.0, budget - f_bytes),
+                q_chunk=1, host_staged_tier=2,
+            )
+            lu_ws = float(dyson_lu_workspace(n_packed, px, py, platform=plat, room=rm).at(ranks))
+        except (ValueError, RuntimeError):
+            lu_ws = 0.0
+    _, _, root_peak = tangential_coulomb_roots_resident_peak(
+        n_mu=n_packed, n_q=nq, ranks=ranks, F_bytes=f_bytes,
+        lu_ws_bytes=lu_ws, contexts_bytes=ctx_b,
+    )
+    if budget > 0.0 and root_peak > 0.90 * budget:
         return True, None
     return False, None
 
 
 def _coulomb_roots_staged_1q(
     meta, basis, resource, layout, mesh_xy, q_span, *,
-    wfns=None, bank_io=None, force_disk=None,
+    wfns=None, bank_io=None, force_disk=None, need_inv: bool = True,
 ):
-    """Build ``(H, H_pinv)`` 1-q via donated ``eigh`` into ``QHostSpill`` or ``QDiskSpill``.
+    """Build ``(H, H_pinv)`` via room-sized ``B_q = k * P`` batched (or 1-q) ``eigh`` into spill.
 
-    Peak HBM stays ``<= 4M`` (donated 1-q ``eigh`` on CUDA, sequential ``H`` then
-    ``H_pinv`` reconstruction with immediate D2H spill and device delete),
-    vacating idle ``F`` via :func:`gw.screening.vacate_psi_faces_for_class2`
-    whenever ``F + 4M > 0.85 * budget``.
+    Uses ``ROUTE_BATCH_RESHARD`` rank-local parallel ``syevd`` batches whenever
+    ``B_q = k * P >= P`` matrices fit inside device room (eliminating per-q
+    cuSOLVERMp NCCL overhead on large-Q grids), falling back cleanly to donated
+    1-q ``eigh`` when a single matrix is huge or ``nq < P``.  When
+    ``need_inv=False``, skips allocating, computing, and spilling ``V^(-1/2)``
+    (2x less work and 2x less spill).
     """
     from common import collectives
-    from common.gpu_utils import host_bytes_per_process
+    from common.gpu_utils import device_budget_bytes, host_bytes_per_process
     import distrib_la as _dla
     from distrib_la import checked_local_eigh, mesh_platform, plan as linalg_plan, workspace_bytes_per_rank
     from .gw_config import linalg_resolution
     from .screening import psi_face_bytes_per_rank, vacate_psi_faces_for_class2
     from .v_source import VSource
+    from .w_dyson import staged_batch_q_width
 
     v_obj = _COULOMB_OPERATORS[resource["operator"]]
     v_src = VSource.of(v_obj)
@@ -2510,8 +2566,9 @@ def _coulomb_roots_staged_1q(
         None if (is_cpu or force_disk is not None)
         else float(host_bytes_per_process(fraction=0.50))
     )
+    spill_mult = 2.0 if need_inv else 1.0
     use_disk = collectives.should_use_disk_q_spill(
-        qm_bytes=2.0 * float(qm_bytes),
+        qm_bytes=spill_mult * float(qm_bytes),
         host_budget_bytes=host_cap,
         live_host_bytes=0.0,
         is_cpu=is_cpu,
@@ -2523,16 +2580,22 @@ def _coulomb_roots_staged_1q(
             (nq, n_packed, n_packed), np.complex128, face,
             scratch_dir=scratch_dir, tag="coulomb_h",
         )
-        hi_spill = collectives.allocate_q_disk_spill(
-            (nq, n_packed, n_packed), np.complex128, face,
-            scratch_dir=scratch_dir, tag="coulomb_hi",
+        hi_spill = (
+            collectives.allocate_q_disk_spill(
+                (nq, n_packed, n_packed), np.complex128, face,
+                scratch_dir=scratch_dir, tag="coulomb_hi",
+            )
+            if need_inv else None
         )
     else:
         h_spill = collectives.allocate_q_host_spill(
             (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
         )
-        hi_spill = collectives.allocate_q_host_spill(
-            (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
+        hi_spill = (
+            collectives.allocate_q_host_spill(
+                (nq, n_packed, n_packed), np.complex128, face, preallocate=True,
+            )
+            if need_inv else None
         )
 
     resolution = linalg_resolution({"linalg": layout})
@@ -2541,21 +2604,46 @@ def _coulomb_roots_staged_1q(
         "eigh", mesh_xy, backend=eigh_backend, n=n_packed,
         batched_route=resolution.batched_route,
     )
+    eff_wfns = wfns if wfns is not None else (bank_io.get("wfns") if isinstance(bank_io, dict) else None)
+    f_bytes = psi_face_bytes_per_rank(eff_wfns, mesh_xy)
     try:
-        eigh_ws_est = int(workspace_bytes_per_rank(
-            eigh_plan, "eigh", ((1, n_packed, n_packed),), np.complex128, checked=True,
-        ))
+        avail_room = max(0.0, float(device_budget_bytes()) - float(f_bytes))
+    except Exception:
+        avail_room = 0.0
+    px_r, py_r = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    b_q = (
+        staged_batch_q_width(
+            nq, n_packed, ranks, avail_room, matrices_per_q=5.0, max_mult=16,
+        )
+        if (
+            isinstance(eigh_plan, _dla.Plan)
+            and str(resolution.batched_route) != "distributed"
+            and (n_packed % px_r == 0)
+            and (n_packed % py_r == 0)
+        )
+        else 1
+    )
+    try:
+        eigh_ws_est = (
+            int(workspace_bytes_per_rank(
+                eigh_plan, "eigh", ((1, n_packed, n_packed),), np.complex128, checked=True,
+            ))
+            if b_q == 1 else int(2 * ranks * face_bytes)
+        )
     except Exception:
         eigh_ws_est = 0
     tol = float(n_logical * np.finfo(np.float64).eps)
     recon_sqrt = _coulomb_recon_1q_program(
-        mesh_xy, n_packed, n_logical, power="sqrt", donate_vectors=False,
+        mesh_xy, n_packed, n_logical, power="sqrt", donate_vectors=(not need_inv),
+        batch_width=b_q,
     )
-    recon_inv = _coulomb_recon_1q_program(
-        mesh_xy, n_packed, n_logical, power="inv_sqrt", donate_vectors=True,
+    recon_inv = (
+        _coulomb_recon_1q_program(
+            mesh_xy, n_packed, n_logical, power="inv_sqrt", donate_vectors=True,
+            batch_width=b_q,
+        )
+        if need_inv else None
     )
-    eff_wfns = wfns if wfns is not None else (bank_io.get("wfns") if isinstance(bank_io, dict) else None)
-    f_bytes = psi_face_bytes_per_rank(eff_wfns, mesh_xy)
     force_vac = bank_io.get("_force_vacate_coulomb") if isinstance(bank_io, dict) else None
     need_keep_mask = basis.n_packed > basis.n_canonical
     if need_keep_mask:
@@ -2567,7 +2655,7 @@ def _coulomb_roots_staged_1q(
             basis.packed_roundtrip_keep_mask(py), NamedSharding(mesh_xy, P("y")),
         )
         q0_zero = device_put_process_local_cached(np.int32(0), NamedSharding(mesh_xy, P()))
-        mask_1q = _coulomb_keep_mask_kernel(mesh_xy, 1)
+        mask_prog = _coulomb_keep_mask_kernel(mesh_xy, b_q)
 
     _linalg_failed = getattr(_dla, "LinalgFailed", None)
     _retry_exc_types = (ValueError,) if _linalg_failed is None else (ValueError, _linalg_failed)
@@ -2583,7 +2671,7 @@ def _coulomb_roots_staged_1q(
         else:
             v_cur = v_raw
         if need_keep_mask:
-            v_masked = mask_1q(v_cur, q0_zero, mx, my)
+            v_masked = mask_prog(v_cur, q0_zero, mx, my)
             if v_masked is not v_cur and v_cur is not v_src.source:
                 collectives.release_host_spill(v_cur)
             v_cur = v_masked
@@ -2591,79 +2679,173 @@ def _coulomb_roots_staged_1q(
 
     ranks_out: list[int] = []
     q_list = list(range(q0, q1))
+    peak_est = (
+        f_bytes + float(max(4, 5 * b_q)) * float(face_bytes) + float(eigh_ws_est)
+    )
     try:
         with vacate_psi_faces_for_class2(
             eff_wfns, mesh_xy,
-            estimated_peak_with_f=f_bytes + 4.0 * float(face_bytes) + float(eigh_ws_est),
-            stage_label="tangential 1-q Coulomb roots",
+            estimated_peak_with_f=peak_est,
+            stage_label=(
+                f"tangential {b_q}-q batched Coulomb roots" if b_q > 1
+                else "tangential 1-q Coulomb roots"
+            ),
             _force=force_vac,
         ):
             with v_src.open_session(q_list):
-                for pos, q in enumerate(q_list):
-                    v_1q = lam = vectors = h_1q = hi_1q = None
-                    try:
-                        v_1q = _load_v_1q(q, copy_resident=True)
-                        if eigh_plan.is_native and ranks == 1:
-                            lam, vectors = checked_local_eigh(v_1q)
-                        else:
-                            try:
-                                lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=True)
-                            except _retry_exc_types as _eigh_exc:
-                                _is_check_fail = (
-                                    (_linalg_failed is not None and isinstance(_eigh_exc, _linalg_failed))
-                                    or "distrib_la_result_check" in str(_eigh_exc)
+                if b_q > 1:
+                    for start in range(0, nq, b_q):
+                        stop = min(nq, start + b_q)
+                        chunk_len = stop - start
+                        pad_rows = b_q - chunk_len
+                        v_work = lam = vectors = h_b = hi_b = None
+                        try:
+                            v_raw = v_src.read_q_span(q0 + start, q0 + stop, mesh_xy)
+                            if pad_rows > 0:
+                                v_work = _pad_edge_q_program(mesh_xy, pad_rows)(v_raw)
+                                if v_raw is not v_src.source and v_work is not v_raw:
+                                    collectives.release_host_spill(v_raw)
+                            else:
+                                v_work = v_raw
+                            v_raw = None
+                            if need_keep_mask:
+                                v_masked = mask_prog(v_work, q0_zero, mx, my)
+                                if v_masked is not v_work and v_work is not v_src.source:
+                                    collectives.release_host_spill(v_work)
+                                v_work = v_masked
+
+                            if eigh_plan.is_native and ranks == 1:
+                                lam, vectors = checked_local_eigh(v_work)
+                            else:
+                                lam, vectors = eigh_plan.batched(
+                                    v_work, cut=tol, _route=_dla.ROUTE_BATCH_RESHARD,
                                 )
-                                if not _is_check_fail:
-                                    raise
-                                # P0-7: Donated eigh failed backward-error check (e.g. cuSOLVERMp
-                                # near-zero cluster): re-read clean v_1q and retry with donate=False
-                                # to restore distrib_la's full shifted + fallback retry chain.
-                                if v_1q is not None and v_1q is not v_src.source:
-                                    collectives.release_host_spill(v_1q)
-                                v_1q = None
-                                v_1q = _load_v_1q(q, copy_resident=False)
-                                lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=False)
-                        if vectors is not v_1q and v_1q is not v_src.source:
-                            collectives.release_host_spill(v_1q)
-                        v_1q = None
+                            if vectors is not v_work and v_work is not v_src.source:
+                                collectives.release_host_spill(v_work)
+                            v_work = None
 
-                        h_1q, neg_q, rank_q, fin_h = recon_sqrt(vectors, lam)
-                        fin_h_val, neg_val, rank_val = jax.device_get((fin_h, neg_q, rank_q))
-                        if not bool(fin_h_val):
-                            raise ValueError(
-                                "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(1/2) factor"
+                            h_b, neg_b, rank_b, fin_h = recon_sqrt(vectors, lam)
+                            fin_h_val, neg_val, rank_val = jax.device_get((fin_h, neg_b, rank_b))
+                            if not bool(fin_h_val):
+                                raise ValueError(
+                                    "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(1/2) factor"
+                                )
+                            if bool(neg_val):
+                                raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
+                            ranks_out.extend(
+                                int(r_i) for r_i in np.asarray(rank_val).reshape(-1)[:chunk_len]
                             )
-                        if bool(neg_val):
-                            raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
-                        ranks_out.append(int(np.asarray(rank_val).reshape(-1)[0]))
-                        collectives.write_q_host_slice(h_spill, pos, h_1q, delete=True)
-                        h_1q = None
+                            if pad_rows > 0:
+                                h_real = _q_span_slice(h_b, 0, chunk_len, mesh_xy)
+                                collectives.release_host_spill(h_b)
+                                h_b = None
+                                collectives.write_q_host_slice(h_spill, start, h_real, delete=True)
+                            else:
+                                collectives.write_q_host_slice(h_spill, start, h_b, delete=True)
+                                h_b = None
 
-                        hi_1q, fin_hi = recon_inv(vectors, lam)
-                        if not bool(jax.device_get(fin_hi)):
-                            raise ValueError(
-                                "GATE response_coulomb_finite: non-finite Coulomb V^(-1/2) factor"
-                            )
-                        if hi_1q is not vectors:
-                            collectives.release_host_spill(vectors)
-                        vectors = None
-                        collectives.release_host_spill(lam)
-                        lam = None
-                        collectives.write_q_host_slice(hi_spill, pos, hi_1q, delete=True)
-                        hi_1q = None
-                    except BaseException:
-                        for _buf in (v_1q, lam, vectors, h_1q, hi_1q):
-                            if _buf is not v_src.source:
-                                collectives.release_host_spill(_buf)
-                        raise
+                            if need_inv:
+                                hi_b, fin_hi = recon_inv(vectors, lam)
+                                if not bool(jax.device_get(fin_hi)):
+                                    raise ValueError(
+                                        "GATE response_coulomb_finite: non-finite Coulomb V^(-1/2) factor"
+                                    )
+                                if hi_b is not vectors:
+                                    collectives.release_host_spill(vectors)
+                                vectors = None
+                                collectives.release_host_spill(lam)
+                                lam = None
+                                if pad_rows > 0:
+                                    hi_real = _q_span_slice(hi_b, 0, chunk_len, mesh_xy)
+                                    collectives.release_host_spill(hi_b)
+                                    hi_b = None
+                                    collectives.write_q_host_slice(hi_spill, start, hi_real, delete=True)
+                                else:
+                                    collectives.write_q_host_slice(hi_spill, start, hi_b, delete=True)
+                                    hi_b = None
+                            else:
+                                collectives.release_host_spill(vectors)
+                                vectors = None
+                                collectives.release_host_spill(lam)
+                                lam = None
+                        except BaseException:
+                            for _buf in (v_work, lam, vectors, h_b, hi_b):
+                                if _buf is not None and _buf is not v_src.source:
+                                    collectives.release_host_spill(_buf)
+                            raise
+                else:
+                    for pos, q in enumerate(q_list):
+                        v_1q = lam = vectors = h_1q = hi_1q = None
+                        try:
+                            v_1q = _load_v_1q(q, copy_resident=True)
+                            if eigh_plan.is_native and ranks == 1:
+                                lam, vectors = checked_local_eigh(v_1q)
+                            else:
+                                try:
+                                    lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=True)
+                                except _retry_exc_types as _eigh_exc:
+                                    _is_check_fail = (
+                                        (_linalg_failed is not None and isinstance(_eigh_exc, _linalg_failed))
+                                        or "distrib_la_result_check" in str(_eigh_exc)
+                                    )
+                                    if not _is_check_fail:
+                                        raise
+                                    # P0-7: Donated eigh failed backward-error check (e.g. cuSOLVERMp
+                                    # near-zero cluster): re-read clean v_1q and retry with donate=False
+                                    # to restore distrib_la's full shifted + fallback retry chain.
+                                    if v_1q is not None and v_1q is not v_src.source:
+                                        collectives.release_host_spill(v_1q)
+                                    v_1q = None
+                                    v_1q = _load_v_1q(q, copy_resident=False)
+                                    lam, vectors = eigh_plan.batched(v_1q, cut=tol, donate=False)
+                            if vectors is not v_1q and v_1q is not v_src.source:
+                                collectives.release_host_spill(v_1q)
+                            v_1q = None
+
+                            h_1q, neg_q, rank_q, fin_h = recon_sqrt(vectors, lam)
+                            fin_h_val, neg_val, rank_val = jax.device_get((fin_h, neg_q, rank_q))
+                            if not bool(fin_h_val):
+                                raise ValueError(
+                                    "GATE response_coulomb_finite: non-finite Coulomb eigenpairs or V^(1/2) factor"
+                                )
+                            if bool(neg_val):
+                                raise ValueError("GATE response_coulomb_psd: resolved negative eigenvalue")
+                            ranks_out.append(int(np.asarray(rank_val).reshape(-1)[0]))
+                            collectives.write_q_host_slice(h_spill, pos, h_1q, delete=True)
+                            h_1q = None
+
+                            if need_inv:
+                                hi_1q, fin_hi = recon_inv(vectors, lam)
+                                if not bool(jax.device_get(fin_hi)):
+                                    raise ValueError(
+                                        "GATE response_coulomb_finite: non-finite Coulomb V^(-1/2) factor"
+                                    )
+                                if hi_1q is not vectors:
+                                    collectives.release_host_spill(vectors)
+                                vectors = None
+                                collectives.release_host_spill(lam)
+                                lam = None
+                                collectives.write_q_host_slice(hi_spill, pos, hi_1q, delete=True)
+                                hi_1q = None
+                            else:
+                                collectives.release_host_spill(vectors)
+                                vectors = None
+                                collectives.release_host_spill(lam)
+                                lam = None
+                        except BaseException:
+                            for _buf in (v_1q, lam, vectors, h_1q, hi_1q):
+                                if _buf is not None and _buf is not v_src.source:
+                                    collectives.release_host_spill(_buf)
+                            raise
         if collectives.is_disk_spill(h_spill):
             h_spill.flush(agree=True)
-        if collectives.is_disk_spill(hi_spill):
+        if hi_spill is not None and collectives.is_disk_spill(hi_spill):
             hi_spill.flush(agree=True)
-        return VSource.of(h_spill), VSource.of(hi_spill), ranks_out
+        return VSource.of(h_spill), (VSource.of(hi_spill) if hi_spill is not None else None), ranks_out
     except BaseException:
         collectives.release_host_spill(h_spill)
-        collectives.release_host_spill(hi_spill)
+        if hi_spill is not None:
+            collectives.release_host_spill(hi_spill)
         raise
 
 
@@ -2684,10 +2866,17 @@ def _coulomb_batch(
                                       basis.n_packed, basis.n_logical, basis, mesh_xy)
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
 
-    def usable(roots):
+    def usable(roots, *, require_sqrt: bool = True, require_inv: bool = True):
         if roots is None:
             return False
-        for value in roots[:2]:
+        h_val, hi_val = roots[0], roots[1]
+        if require_sqrt and h_val is None:
+            return False
+        if require_inv and hi_val is None:
+            return False
+        for value in (h_val, hi_val):
+            if value is None:
+                continue
             if is_v_source(value):
                 if value.is_deleted():
                     return False
@@ -2735,10 +2924,13 @@ def _coulomb_batch(
             ranks_slice,
         )
 
-    for stale_dead in [k for k, v in list(_COULOMB_ROOTS.items()) if not usable(v)]:
+    for stale_dead in [
+        k for k, v in list(_COULOMB_ROOTS.items())
+        if not usable(v, require_sqrt=False, require_inv=False)
+    ]:
         _evict_entry(stale_dead)
     held = _COULOMB_ROOTS.get(key)
-    if usable(held):
+    if usable(held, require_sqrt=need_sqrt, require_inv=need_inv):
         return _materialize_span(held, 0, len(held[2]))
     if key is not None:
         # A constructor round asks for a sub-span of the parents the producer
@@ -2746,7 +2938,8 @@ def _coulomb_batch(
         # second read and eigensolve of the same V.
         for (k_token, (k_lo, k_hi), *k_rest), cover in list(_COULOMB_ROOTS.items()):
             if (k_token == token and tuple(k_rest) == key[2:] and k_lo <= key[1][0]
-                    and key[1][1] <= k_hi and usable(cover)):
+                    and key[1][1] <= k_hi
+                    and usable(cover, require_sqrt=need_sqrt, require_inv=need_inv)):
                 a, b = key[1][0] - k_lo, key[1][1] - k_lo
                 return _materialize_span(cover, a, b)
 
@@ -2761,6 +2954,7 @@ def _coulomb_batch(
         h, hi, ranks = _coulomb_roots_staged_1q(
             meta, basis, resource, layout, mesh_xy, q_span,
             wfns=wfns, bank_io=bank_io, force_disk=force_disk,
+            need_inv=bool(need_inv),
         )
     else:
         h, hi, ranks = _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute)
@@ -2771,7 +2965,7 @@ def _coulomb_batch(
             if (k[0] != token
                 or k[2:] != key[2:]
                 or not (k[1][1] <= lo_new or hi_new <= k[1][0])
-                or not usable(v))
+                or not usable(v, require_sqrt=False, require_inv=False))
         ]:
             _evict_entry(stale)
         _COULOMB_ROOTS[key] = (h, hi, ranks)
@@ -2910,14 +3104,32 @@ def compile_coulomb_roots_ahead(meta, config, mesh_xy, n_q):
 
     Its shape is the centroid basis's and the q wedge's, known before the
     zeta fit, and it is the bank's largest compile; the bank's
-    ``_coulomb_roots`` then finds it compiled.  Also overlaps ``linalg=local``
-    (when a whole parent fits comfortably in device room) so ``_local_sqrt_v``
-    never blocks the foreground critical path.
+    ``_coulomb_roots`` then finds it compiled.  Skips compiling the full-stack
+    ``nb = n_q`` program when staged Coulomb roots (``_coulomb_roots_staged_1q``)
+    will be used instead.
     """
     _prewarm_response_imports()
+    from distrib_la import mesh_platform
     from .gw_config import linalg_resolution
-    from common.gpu_utils import shared_device_room
+    from common.gpu_utils import device_budget_bytes, shared_device_room
     basis = meta.mu_basis
+    plat = str(mesh_platform(mesh_xy)).upper()
+    if plat != "CPU":
+        from lxkit import memory as _lx_mem
+        from .screening import tangential_coulomb_roots_resident_peak
+        ranks = max(1, int(mesh_xy.shape["x"]) * int(mesh_xy.shape["y"]))
+        budget = float(device_budget_bytes())
+        ctx_b = float(_lx_mem.contexts().at(ranks)) if ranks > 1 else 0.0
+        _, qm_bytes, root_peak = tangential_coulomb_roots_resident_peak(
+            n_mu=int(basis.n_packed), n_q=int(n_q), ranks=ranks,
+            F_bytes=0.0, lu_ws_bytes=0.0, contexts_bytes=ctx_b,
+        )
+        plan = getattr(meta, "host_staging_plan", None)
+        if (
+            (plan is not None and getattr(plan, "mode", None) == "host_staged")
+            or (budget > 0.0 and (root_peak > 0.90 * budget or qm_bytes > 0.45 * budget))
+        ):
+            return
     room = shared_device_room("tangential bank Coulomb root eigh")
     if linalg_resolution({"linalg": config.backend.linalg}).layout == "local":
         whole = _WHOLE_PARENT_MATRICES * 16 * int(basis.n_packed) * int(basis.n_packed)
@@ -3106,23 +3318,29 @@ def _finish_receipt(receipt, meta, header, started):
     return receipt
 
 
-def parent_span(n_q, *, layer, parent_bytes, fixed_bytes=0):
+def parent_span(n_q, *, layer, parent_bytes, fixed_bytes=0, room_bytes=None):
     """Parents per round of the bank's per-parent dense stages, sized in the layout they run in.
 
     A round holds ``fixed_bytes`` plus ``parent_bytes`` per parent per rank (its
     face stacks).  ``layer`` is how many parents fill the mesh once: the mesh
     size P under ``linalg = local``, whose Dyson solves, line selection and
     moment Dyson run one whole matrix per rank (``distrib_la.local_batch``), so
-    a round narrower than P leaves ranks idle; 1 on the full mesh.  The round
-    takes the most layers whose bytes fit the fixed tile (``runtime.tiles``),
-    at least one: P parents, ``P·parent_bytes`` per rank (about 6·16·n² for a
-    sample's value and slope with its unpack and prefetch, 6.6 GB at CrI3
-    24×24).  The rounds are balanced, ``ceil(n_q / rounds)`` parents each.  The
-    rounds are independent, so the width moves no number.
+    a round narrower than P leaves ranks idle; 1 on the full mesh.  When
+    ``room_bytes`` is supplied (positive agreed per-rank room), the round sizes
+    against ``min(room, max(TILE_BYTES, int(0.50 * room)))`` so multi-node GPU
+    pools batch all parents instead of collapsing to ``qwidth = 1`` against a
+    fixed 1 GiB cap; otherwise it uses ``TILE_BYTES``.  The rounds are balanced,
+    ``ceil(n_q / rounds)`` parents each.  The rounds are independent, so the
+    width moves no number.
     """
     from runtime.tiles import TILE_BYTES
     n_q, layer = int(n_q), max(1, int(layer))
-    layers = max(1, (int(TILE_BYTES) - int(fixed_bytes)) // max(1, layer * int(parent_bytes)))
+    if room_bytes is not None and float(room_bytes) > 0.0:
+        rm = int(room_bytes)
+        span_cap = min(rm, max(int(TILE_BYTES), int(0.50 * rm)))
+    else:
+        span_cap = int(TILE_BYTES)
+    layers = max(1, (span_cap - int(fixed_bytes)) // max(1, layer * int(parent_bytes)))
     width = max(1, min(n_q, layers * layer))
     return -(-n_q // -(-n_q // width))
 
@@ -3246,9 +3464,18 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
     ledger = meta.tangential_capacity
     scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
     cached = getattr(meta, "_last_direct_stream", None)
-    can_reuse = (cached is not None and not cached["streamed"] and n_batch == 1
+    can_reuse = (cached is not None and not cached["streamed"]
                  and cached["vertex"] is vertex and cached["ordered"] == ordered
                  and cached["q_ids"] == tuple(qids))
+    # When n_batch > 1, _DirectMomentCarrier keeps the full device carry live
+    # alongside one Dyson batch; require carry + batch headroom to fit in room.
+    n_dim_reuse = int(meta.mu_basis.n_packed) if vertex is None else int(vertex.n)
+    face_b_reuse = 16 * n_dim_reuse * n_dim_reuse // max(1, int(mesh_xy.size))
+    per_q_reuse = (3 if vertex is None else 4) * n_out + 4
+    reuse_batch_overhead = (
+        0 if n_batch == 1
+        else (per_q_reuse * int(width) + 16) * face_b_reuse
+    )
 
     def _run_device_reuse(carry_bytes, run_fn, *, passes_count, extra=None):
         live = ledger.live_stages
@@ -3260,10 +3487,12 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
         receipt["correlation_count"] += n_nodes
         receipt["moment_stream"] = dict(
             residence="device_reuse", passes=passes_count, nodes=n_nodes,
-            q_batches=1, width=int(width), **(extra or {}))
+            q_batches=int(n_batch), width=int(width), **(extra or {}))
         return _DirectMomentCarrier(carry, n_out, nq), None
 
-    def _run_streamed_bank(seg_list, tile_shape, common, tail, pass_builder, *, finish, extra=None):
+    def _run_streamed_bank(seg_list, tile_shape, common, tail, pass_builder, *, finish,
+                           extra=None, scratch_bytes=None):
+        eff_scratch = scratch if scratch_bytes is None else int(scratch_bytes)
         nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in seg_list)
         host_cap = int(host_bytes_per_process()) // 2
         if jax.default_backend() == "cpu":
@@ -3295,7 +3524,7 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
                 carry = _group_zeros(mesh_xy, shape)
                 p_d = device_put_process_local_cached(np.int32(p), rep0)
                 carry = execute(k_p, common + tuple(fix_p) + tail + (carry, p_d),
-                                "moment_correlation", runtime_bytes=scratch)
+                                "moment_correlation", runtime_bytes=eff_scratch)
                 bank.put(p, order(carry), outputs)
                 del carry
             bank.commit()
@@ -3322,7 +3551,7 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
         carry_bytes = cached["n_outputs"] * nq * (16 * n_dim * n_dim // mesh_xy.size)
         if (n_nodes <= cap and mom_ranges is not None
                 and (cbr is None or all(a >= c and b <= d for (a, b), (c, d) in zip(mom_ranges, cbr)))
-                and carry_bytes <= ledger.room_bytes_per_rank(ledger.live_stages)):
+                and carry_bytes + reuse_batch_overhead <= ledger.room_bytes_per_rank(ledger.live_stages)):
             weights = np.zeros((2, cached["n_outputs"], cap), np.complex128)
             poly = np.zeros((2, 4, cap), np.complex128)
             idx = 0
@@ -3358,6 +3587,7 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
         plan = _charge_moment_passes(wfns, meta, mesh_xy, ordered)
         if plan is None:
             return None
+        mom_scratch = _stream_scratch(wfns, meta, mesh_xy, None, rows=int(plan.rows))
         px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         n_dim = int(meta.mu_basis.n_packed)
         band_ranges = _moment_band_ranges(f, u)
@@ -3368,13 +3598,13 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
         )
         if can_reuse:
             carry_bytes = n_out * nq * (16 * n_dim * n_dim // mesh_xy.size)
-            if carry_bytes <= ledger.room_bytes_per_rank(ledger.live_stages):
+            if carry_bytes + reuse_batch_overhead <= ledger.room_bytes_per_rank(ledger.live_stages):
                 kernel, fixed, _ = _charge_moment_kernel(
                     wfns, meta, mesh_xy=mesh_xy, q_ids=tuple(qids), ordered=ordered,
                     band_ranges=band_ranges, stream_pass=False)
                 return _run_device_reuse(
                     carry_bytes,
-                    lambda: execute(kernel, (*fixed, *tail), "moment_correlation", runtime_bytes=scratch),
+                    lambda: execute(kernel, (*fixed, *tail), "moment_correlation", runtime_bytes=mom_scratch),
                     passes_count=len(plan.passes), extra=dict(unique_greens=8))
         seg_list = tuple(segment_blocks(plan, p, n_dim // py)[1:] for p in range(len(plan.passes)))
         kernel, fixed, _ = _charge_moment_kernel(
@@ -3382,7 +3612,8 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
             band_ranges=band_ranges, stream_pass=True)
         return _run_streamed_bank(
             seg_list, (n_dim // px, n_dim // py), (), tail,
-            lambda _p: (kernel, fixed), finish=None, extra=dict(unique_greens=8))
+            lambda _p: (kernel, fixed), finish=None, extra=dict(unique_greens=8),
+            scratch_bytes=mom_scratch)
 
     segments = stream_segments(wfns, meta, mesh_xy, len(qids), vertex)
     if segments is None:
@@ -3462,8 +3693,12 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     streamed = finish = None
     streamed_per_q = (3 if vertex is None else 4) * n_total + 4
     # A batch's outputs are (per_q·w + 16) faces; its Dyson runs in the dense layout.
-    moment_width = lambda per_q: parent_span(len(qids), layer=_parent_layer(receipt, mesh_xy),
-                                             parent_bytes=per_q * face_bytes, fixed_bytes=16 * face_bytes)
+    moment_room = int(ledger.room_bytes_per_rank(ambient))
+    moment_width = lambda per_q: parent_span(
+        len(qids), layer=_parent_layer(receipt, mesh_xy),
+        parent_bytes=per_q * face_bytes, fixed_bytes=16 * face_bytes,
+        room_bytes=moment_room,
+    )
     if not np.asarray(header["moment_written"]).any():
         qwidth = moment_width(streamed_per_q)
         with timing.section("bank.moment_stream"):
@@ -4794,11 +5029,13 @@ def _photon_canonical(families, mesh_xy):
     return jax.jit(to_canonical, out_shardings=NamedSharding(mesh_xy, P(None, None, "x", "y")))
 
 
-def _stream_scratch(wfns, meta, mesh_xy, vertex):
+def _stream_scratch(wfns, meta, mesh_xy, vertex, *, rows=None, cols=None):
     """Run-time scratch of the stream outside its compiled temporaries:
     mathdx mode 11's split arm on a raw-parent plan (w_isdf direct stream); for
     the four-current stream, the largest family pair's kconv call on its whole tile
-    (a bound on every row pass's)."""
+    (a bound on every row pass's). When ``rows`` / ``cols`` give the local slab
+    height/width of a multi-pass kernel, prices the actual ``rows * cols`` slab
+    area rather than the full ``n_rmu * n_rmu / P`` tile."""
     from .greens_function_kernel import chi0_kconv_scratch
     kgrid = (meta.nkx, meta.nky, meta.nkz)
     if vertex is not None:
@@ -4812,8 +5049,14 @@ def _stream_scratch(wfns, meta, mesh_xy, vertex):
     if parent is None:
         return 0
     ns = int(meta.nspinor)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    n_rmu_eff = int(meta.mu_basis.n_packed) if rows is None else px * int(rows)
+    n_right_eff = None if (rows is None and cols is None) else (
+        int(meta.mu_basis.n_packed) if cols is None else py * int(cols)
+    )
     return int(chi0_kconv_scratch(kgrid=kgrid, n_parent=int(parent.plan.n_parent),
-                                 n_rmu=meta.mu_basis.n_packed, ns=ns, mesh=mesh_xy))
+                                 n_rmu=n_rmu_eff, ns=ns, mesh=mesh_xy,
+                                 n_right=n_right_eff))
 
 
 def _stream_workspace(wfns, meta, mesh_xy, support, *, q_ids, n_outputs, ordered, vertex):
@@ -4991,24 +5234,65 @@ def _minus_q_mirror(plan, sym, meta, mesh_xy):
     return mirror
 
 
-def sample_q_width(face_bytes, nq, layer):
+def sample_q_width(face_bytes, nq, layer, *, room_bytes=None):
     """Parents per q span of a streamed sample's read (:func:`parent_span`): the span's value
     and slope rows, its unpack and the next prefetch; ``None`` for one span."""
-    width = parent_span(nq, layer=layer, parent_bytes=3 * 2 * int(face_bytes))
+    width = parent_span(
+        nq, layer=layer, parent_bytes=3 * 2 * int(face_bytes), room_bytes=room_bytes,
+    )
     return None if width >= int(nq) else width
+
+
+def _spill_line_panels(panels):
+    """Spill one line span's GPU panel arrays to host RAM so VRAM stays O(1 span)."""
+    from common import collectives
+    out = dict(panels)
+    for key in ("panels", "cross"):
+        if key in panels and panels[key]:
+            out[key] = {
+                f: collectives.spill_to_host(arr, delete=True)
+                for f, arr in panels[key].items()
+            }
+    return out
+
+
+def _release_line_panels(held):
+    """Release any live GPU or host-spilled panel arrays inside ``span_panels``."""
+    from common import collectives
+    for _, panels in held:
+        for key in ("panels", "cross"):
+            for arr in (panels.get(key) or {}).values():
+                collectives.release_host_spill(arr)
 
 
 def _widest(mesh, held):
     """``[(span, panels)]`` of one line sample with every family's panels (and cross
-    panels) zero-padded to the sample's widest span: the store holds one width."""
+    panels) zero-padded to the sample's widest span: the store holds one width.
+    Restores host-spilled spans one at a time and frees each span's GPU arrays after yield."""
+    from common import collectives
     widths = {(key, f): max(p[key][f].shape[-1] for _, p in held)
               for key in ("panels", "cross") for f in held[0][1].get(key, {})}
     for span, panels in held:
         out = dict(panels, **{key: dict(panels[key]) for key in ("panels", "cross") if key in panels})
-        for (key, f), width in widths.items():
-            if out[key][f].shape[-1] < width:
-                out[key][f] = _pad_columns(mesh, out[key][f].ndim, width)(out[key][f])
-        yield span, out
+        restored: list = []
+        try:
+            for (key, f), width in widths.items():
+                arr = out[key][f]
+                if collectives.is_host_spill(arr):
+                    arr = collectives.restore_from_host(arr, consume=True)
+                    restored.append(arr)
+                if arr.shape[-1] < width:
+                    padded = _pad_columns(mesh, arr.ndim, width)(arr)
+                    if arr in restored:
+                        collectives.release_host_spill(arr)
+                        restored.remove(arr)
+                    arr = padded
+                    restored.append(arr)
+                out[key][f] = arr
+            yield span, out
+        finally:
+            for arr in restored:
+                collectives.release_host_spill(arr)
 
 
 @lru_cache(maxsize=64)
@@ -5018,6 +5302,55 @@ def _pad_columns(mesh, ndim, width):
     def pad_cols(a):
         return jnp.pad(a, [(0, 0)] * (ndim - 1) + [(0, width - a.shape[-1])])
     return jax.jit(pad_cols, out_shardings=spec)
+
+
+def _contiguous_runs(indices, max_width: int):
+    """Partition sorted unique row indices into contiguous runs each ``<= max_width``."""
+    uniq = sorted({int(r) for r in indices})
+    if not uniq:
+        return []
+    cap = max(1, int(max_width))
+    runs: list[tuple[int, int]] = []
+    start = prev = uniq[0]
+    for r in uniq[1:]:
+        if r == prev + 1 and (r - start + 1) <= cap:
+            prev = r
+        else:
+            runs.append((start, prev + 1))
+            start = prev = r
+    runs.append((start, prev + 1))
+    return runs
+
+
+@lru_cache(maxsize=16)
+def _concat_axis1(mesh_xy, n_parts: int):
+    """Cached axis-1 concatenation for ``[2, q_i, mu_X, nu_Y]`` streamed runs."""
+    del n_parts
+    spec = P(None, None, "x", "y")
+
+    def _local(*parts):
+        return jnp.concatenate(parts, axis=1)
+
+    return jax.jit(
+        jax.shard_map(_local, mesh=mesh_xy, in_specs=spec, out_specs=spec, check_vma=False),
+        out_shardings=NamedSharding(mesh_xy, spec),
+    )
+
+
+class _MappedRowWindow:
+    """``raw[i, rows]`` mapping global ``response_rows`` indices to a compact gathered buffer."""
+
+    def __init__(self, value, index_map: dict[int, int]):
+        self.value = value
+        self.index_map = index_map
+
+    def take(self, i, rows, *, conjugate=False):
+        local_rows = np.asarray([self.index_map[int(r)] for r in rows], dtype=np.int64)
+        return _MemberRows(self.value, 0).take(i, local_rows, conjugate=conjugate)
+
+    def __getitem__(self, key):
+        i, rows = key
+        return self.take(i, rows)
 
 
 class _RowWindow:
@@ -5631,7 +5964,16 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         return sector_line_selection(bank_io, meta, mesh_xy=mesh_xy, execution=execution, nq=width,
                                      eigh_backend=face_eigh_backend, room=room)
 
-    if p1 > p0:
+    selection, selection_resident, selection_workspace = None, 0, 0
+    _room_before_line = ledger.room_bytes_per_rank(ambient)
+    # Do not run pre-q_width line_route(len(qids), carry_per_sample) when
+    # carry_per_sample > room (streamed tier is guaranteed — wait for q_width
+    # and admit line_route(line_width, ...) ONCE!).
+    _defer_line_route = bool(
+        p1 > p0 and carry_per_sample > _room_before_line
+        and (vertex is not None or getattr(wfns, "green_parent", None) is not None)
+    )
+    if p1 > p0 and not _defer_line_route:
         # The line selection runs beside one sample's carry; its route is
         # admitted here so the group size below leaves room for it.
         selection, selection_resident, selection_workspace = line_route(len(qids), carry_per_sample)
@@ -5648,16 +5990,6 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         support = response_support(wfns, meta, sample_plan, receipt, print_fn=print_fn)
         ledger.live_stages = ambient
         _force_2d = bank_io.get("_force_chi_subtile_2d") if isinstance(bank_io, dict) else None
-        if vertex is None and getattr(wfns, "green_parent", None) is not None and "blocks" not in support:
-            subtile_2d = _choose_tangential_subtile_2d(
-                wfns, meta, mesh_xy,
-                n_out=2 * len(z), n_q_out=len(response_rows),
-                out_host_spill=bool(
-                    roots_staged or len(z) * carry_per_sample > ledger.room_bytes_per_rank(ambient)
-                ),
-                _force_chi_subtile_2d=_force_2d,
-            )
-        segments = stream_segments(wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d)
         # Overlap Dyson XLA compilation on helper threads with CPU rule construction
         # (response_quadrature does not depend on Dyson memory analysis).
         _ordered_pair_ok = bool(partnered and vertex is None and direct_head is None
@@ -5685,15 +6017,12 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         from lxkit import memory
         scratch = _stream_scratch(wfns, meta, mesh_xy, vertex)
 
-        # Overlap direct-stream and rSVD compilation with CPU rule construction
-        # whenever the exact target group width is already known before rules_pre
-        # (block quadrature, or a held SC rule from map >= 0) or on device-resident
-        # line selection.
+        # Build the shared-node quadrature rule FIRST (when not using block
+        # quadrature) because the rule does not depend on group_size: knowing
+        # the largest actual rule group (plan_cap, e.g. 6 instead of len(z)=13)
+        # lets BOTH SubTile2D and device_groups() price 2 * plan_cap instead of
+        # 2 * len(z) (avoiding 32x32 sub-tile over-splitting and double compiles).
         _room_amb = ledger.room_bytes_per_rank(ambient)
-        if (p1 > p0 and selection is not None
-                and not (segments is not None and len(z) * carry_per_sample > _room_amb)
-                and hasattr(selection, "precompile_ahead")):
-            selection.precompile_ahead()
         _pre_stream_cap = None
         if "blocks" in support:
             _pre_stream_cap = len(z)
@@ -5701,26 +6030,35 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             _held_rule = (getattr(meta, "tangential_response_rules", None) or {}).get("frequency")
             if _held_rule is not None and _held_rule.get("rule_groups"):
                 _pre_stream_cap = max(len(g["members"]) for g in _held_rule["rule_groups"])
-        if (subtile_2d is None and _pre_stream_cap is not None
-                and not (segments is not None and _pre_stream_cap * carry_per_sample > _room_amb)):
-            _stream_executable(wfns, meta, mesh_xy, support,
-                q_ids=response_rows, n_outputs=2 * _pre_stream_cap,
-                ordered=ordered, vertex=vertex, ahead=True)
-
-        # Build the shared-node quadrature rule FIRST (when not using block
-        # quadrature) because the rule does not depend on group_size: knowing
-        # the largest actual rule group (e.g. 12 instead of 23) lets
-        # device_groups() compile the exact width once instead of compiling
-        # 2*len(z) and then recompiling 2*max_group.
         rules_pre = (None if "blocks" in support else
                      response_quadrature(meta, sample_plan, receipt, support,
                                          group_size=len(z), print_fn=print_fn))
         plan_cap = (len(z) if rules_pre is None else
                     max(len(g["members"]) for g in rules_pre["groups"]))
 
+        def _choose_subtile_for(g_eff: int, *, out_host_spill: bool):
+            if vertex is None and getattr(wfns, "green_parent", None) is not None and "blocks" not in support:
+                return _choose_tangential_subtile_2d(
+                    wfns, meta, mesh_xy,
+                    n_out=2 * int(g_eff), n_q_out=len(response_rows),
+                    out_host_spill=bool(out_host_spill),
+                    _force_chi_subtile_2d=_force_2d,
+                )
+            return None
+
+        subtile_2d = _choose_subtile_for(
+            plan_cap,
+            out_host_spill=bool(roots_staged or plan_cap * carry_per_sample > _room_amb),
+        )
+        segments = stream_segments(wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d)
+
+        if (p1 > p0 and selection is not None
+                and not (segments is not None and plan_cap * carry_per_sample > _room_amb)
+                and hasattr(selection, "precompile_ahead")):
+            selection.precompile_ahead()
         # Launch direct-stream compile on a helper thread as soon as plan_cap is
         # known (before blocking on Dyson futures below).
-        if (subtile_2d is None and plan_cap != _pre_stream_cap
+        if (subtile_2d is None
                 and not (segments is not None and plan_cap * carry_per_sample > ledger.room_bytes_per_rank(ambient))):
             _stream_executable(wfns, meta, mesh_xy, support,
                 q_ids=response_rows, n_outputs=2 * plan_cap,
@@ -5738,6 +6076,18 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             """The largest sample group on the devices: the ledger's, then the compiled check
             (runtime.aot_memory.check_chunk: the carry a donated argument the caller
             allocates, the mode-11 scratch a run-time draw)."""
+            nonlocal selection, selection_resident, selection_workspace, chosen, line_layout
+            if p1 > p0 and selection is None:
+                selection, selection_resident, selection_workspace = line_route(len(qids), carry_per_sample)
+                receipt["line_selection"] = dict(
+                    execution=selection.execution, samples=[p0, p1],
+                    resident_bytes_per_rank=selection_resident,
+                    workspace_bytes_per_rank=selection_workspace,
+                )
+                chosen = (chosen[0] + selection_resident, chosen[1] + selection_workspace)
+                line_layout = ("face" if roots_staged else
+                               "batch" if selection.execution == "local"
+                               and dyson.pair("batch") is not None else "face")
             workspace, whole = _stream_workspace(wfns, meta, mesh_xy, support, q_ids=response_rows,
                 n_outputs=2*plan_cap, ordered=ordered, vertex=vertex)
             reserve_kconv_tables()
@@ -5772,6 +6122,61 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         if residence != "device":
             from file_io.slab_io import StreamedBank
             disk_group = plan_cap
+
+            def _rule_passes(g_val: int) -> int:
+                g_i = max(1, int(g_val))
+                if rules_pre is not None:
+                    return sum(-(-len(r["members"]) // g_i) for r in rules_pre["plan"]["rule_groups"])
+                return -(-plan_cap // g_i)
+
+            _orig_passes = _rule_passes(plan_cap)
+            _half_host = int(residence_receipt.get("half_host_budget_bytes_per_rank", 0))
+            if (residence == "file" and carry_per_sample > 0
+                    and 2 * carry_per_sample <= _half_host):
+                _host_group = min(plan_cap, _half_host // carry_per_sample)
+                if _host_group >= 2 and _rule_passes(_host_group) <= 2 * _orig_passes:
+                    residence = "host"
+                    disk_group = int(_host_group)
+                    residence_receipt = dict(
+                        residence_receipt,
+                        bytes_per_rank=disk_group * carry_per_sample,
+                        reason=f"streamed; fits half the host budget in host groups of {disk_group} samples",
+                    )
+            if disk_group != plan_cap:
+                subtile_2d = _choose_subtile_for(disk_group, out_host_spill=True)
+                segments = stream_segments(
+                    wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
+                )
+            # Avoid crushing SubTile2D below min_subtile_width=128 when halving
+            # disk_group (within <= 2x passes) widens the sub-tile or removes 2D tiling.
+            _min_subtile_width = 128
+            if (subtile_2d is not None and _force_2d is None
+                    and min(int(subtile_2d.S_rows), int(subtile_2d.S_cols)) < _min_subtile_width
+                    and disk_group > 1):
+                _cand_group = max(1, -(-disk_group // 2))
+                if _cand_group < disk_group and _rule_passes(_cand_group) <= 2 * _orig_passes:
+                    _cand_sub = _choose_subtile_for(_cand_group, out_host_spill=True)
+                    _cur_min = min(int(subtile_2d.S_rows), int(subtile_2d.S_cols))
+                    _cand_better = (
+                        _cand_sub is None
+                        or min(int(_cand_sub.S_rows), int(_cand_sub.S_cols)) > _cur_min
+                    )
+                    if _cand_better:
+                        disk_group = int(_cand_group)
+                        subtile_2d = _cand_sub
+                        segments = stream_segments(
+                            wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
+                        )
+                        if residence == "file" and disk_group * carry_per_sample <= _half_host:
+                            residence = "host"
+                            residence_receipt = dict(
+                                residence_receipt,
+                                bytes_per_rank=disk_group * carry_per_sample,
+                                reason=(
+                                    f"streamed; fits half the host budget in host groups of "
+                                    f"{disk_group} samples (widened SubTile2D)"
+                                ),
+                            )
             while True:
                 stream_bank = StreamedBank(mesh_xy, root=bank_io["root"], label="chi",
                     kind=residence, n_out=2*disk_group, q=len(response_rows),
@@ -5789,6 +6194,10 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         "the filesystem (capacity); sample groups on the devices")
                     break
                 disk_group = -(-disk_group // 2)
+                subtile_2d = _choose_subtile_for(disk_group, out_host_spill=True)
+                segments = stream_segments(
+                    wfns, meta, mesh_xy, len(response_rows), vertex, subtile_2d=subtile_2d,
+                )
         if residence == "device":
             if subtile_2d is not None and bool(getattr(subtile_2d, "out_host_spill", False)):
                 # P1-7: StreamedBank fell back to device residency while subtile_2d was
@@ -5806,14 +6215,16 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                         and "blocks" not in support)
                     else None
                 )
+            elif subtile_2d is not None and int(group_size) < int(plan_cap):
+                subtile_2d = _choose_subtile_for(int(group_size), out_host_spill=False)
             receipt["group_check"] = dict(chunk=check.chunk, agreed=group_size, analytic=check.analytic,
                 compiled=check.compiled_bytes, price=check.price, live=live, room=room,
                 recompiled=check.recompiled, seconds=check.seconds)
         else:
             group_size = disk_group
-            if disk_group < plan_cap:
+            if disk_group < plan_cap and "groups of" not in residence_receipt.get("reason", ""):
                 residence_receipt = dict(residence_receipt, reason=residence_receipt["reason"]
-                                         + f"; disk groups of {disk_group} samples")
+                                         + f"; {residence} groups of {disk_group} samples")
         del check
         receipt["bank_residence"] = dict(residence_receipt, residence=residence)
         if rules_pre is None:
@@ -5935,7 +6346,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
 
         def chi_rows(fields, *, conjugate=False):
             """The rows of each field (0 χ, 1 dχ/ds), every field through one mirror call."""
-            view = (raw if isinstance(raw, (_MemberRows, _MemberPair, _RowWindow))
+            view = (raw if isinstance(raw, (_MemberRows, _MemberPair, _RowWindow, _MappedRowWindow))
                     else _MemberRows(raw, 0))
             if not mirrored:
                 if copy_pair_for_donate and isinstance(view, _MemberPair):
@@ -6211,7 +6622,7 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         """Batched rank-local (+q, -q) charge Dyson pair for one ordered real-line span [q0, q1)."""
         span = (int(q0), int(q1))
         nb = span[1] - span[0]
-        view = (raw if isinstance(raw, (_MemberRows, _MemberPair, _RowWindow))
+        view = (raw if isinstance(raw, (_MemberRows, _MemberPair, _RowWindow, _MappedRowWindow))
                 else _MemberRows(raw, 0))
         rows_p = np.asarray([row_index[int(q)] for q in qids[q0:q1]])
         dchi_p = view.take(1, rows_p, conjugate=False)
@@ -6258,25 +6669,41 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
     # local linalg a span is at least P parents, one whole matrix per rank.
     q_width = None
     if stream_bank is not None:
-        q_width = sample_q_width(face_bytes, len(qids), _parent_layer(receipt, mesh_xy))
+        q_width = sample_q_width(
+            face_bytes, len(qids), _parent_layer(receipt, mesh_xy),
+            room_bytes=int(ledger.room_bytes_per_rank(ambient)),
+        )
         receipt["bank_residence"]["q_width"] = q_width or len(qids)
-    # A line sample selects span by span too when each parent's minus-q partner
-    # comes from its own rows (no partner, or the inversion mirror); each span's
-    # route is admitted at its width and the panels written per span.
+    # A line sample selects span by span too (including partnered non-centrosymmetric
+    # magnets where mirror is None: +q is solved/selected, freed, and -q runs are read
+    # into _MappedRowWindow). Only ONE LineSelection width (line_width) is compiled;
+    # any short tail span is zero-padded and masked via real_rows.
     line_width, line_selections = None, {}
 
     def line_spans():
         width = line_width or len(qids)
         return [(a, min(len(qids), a + width)) for a in range(0, len(qids), width)]
-    if q_width is not None and p1 > p0 and (not partnered or mirror is not None):
+
+    def _partner_runs(span):
+        if not (partnered and mirror is None):
+            return []
+        rows_m = [row_index[int(q)] for q in partner_qids[span[0]:span[1]]]
+        return _contiguous_runs(rows_m, line_width or len(qids))
+
+    if q_width is not None and p1 > p0:
         line_width = q_width
         selection, selection_resident, selection_workspace = line_route(line_width, 3*2*line_width*face_bytes)
         line_selections = {line_width: selection}
-        if len(qids) % line_width:
-            # The remainder span runs under the full span's admitted route: its execution and room.
-            rest = len(qids) % line_width
-            line_selections[rest] = line_selector(selection.execution, rest, selection.room)
-        receipt["line_selection"].update(execution=selection.execution, q_width=line_width,
+        receipt.setdefault("line_selection", dict(samples=[p0, p1])).update(
+            execution=selection.execution, q_width=line_width,
+            resident_bytes_per_rank=selection_resident, workspace_bytes_per_rank=selection_workspace)
+        line_layout = ("face" if roots_staged else
+                       "batch" if selection.execution == "local" and dyson.pair("batch") is not None
+                       else "face")
+    elif p1 > p0 and selection is None:
+        selection, selection_resident, selection_workspace = line_route(len(qids), carry_per_sample)
+        receipt["line_selection"] = dict(
+            execution=selection.execution, samples=[p0, p1],
             resident_bytes_per_rank=selection_resident, workspace_bytes_per_rank=selection_workspace)
         line_layout = ("face" if roots_staged else
                        "batch" if selection.execution == "local" and dyson.pair("batch") is not None
@@ -6318,7 +6745,8 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
             _to_face_bytes_cache[sig] = b
         return b
 
-    for group in rules["groups"]:
+    n_groups = len(rules["groups"])
+    for g_idx, group in enumerate(rules["groups"], start=1):
         members = [int(m) for m in group["members"]]
         if all(committed(m) for m in members):
             for _ in members:
@@ -6329,12 +6757,23 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
         name, _ = _reserve(meta, "bank_outputs", rules["slots"]*carry_per_sample if stream_bank is None
                            else receipt["bank_residence"]["device_bytes_per_rank"])
         ledger.live_stages = ambient+(name,)
+        _grp_t0 = time.monotonic()
+        if jax.process_index() == 0:
+            log.info(
+                f"  [chi0] group {g_idx}/{n_groups} ({len(members)} samples, "
+                f"{int(group['count'])} time nodes)"
+            )
         if stream_bank is None:
             with timing.section("spole.chi0"):
                 raw_group = integrate_response_group(wfns, meta, mesh_xy, rules, group,
                     q_ids=response_rows, execute=execute, receipt=receipt,
                     ordered=ordered, vertex=vertex, subtile_2d=subtile_2d)
                 timing.stage_wait(raw_group)
+            if jax.process_index() == 0:
+                log.info(
+                    f"  [chi0] group {g_idx}/{n_groups} complete "
+                    f"({time.monotonic() - _grp_t0:.2f} s)"
+                )
             # Read the member's value and slope rows from the group carry at
             # each solve; no copy of its whole carry is made.
             take = lambda row: _MemberRows(raw_group, 2*row)
@@ -6348,14 +6787,29 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     subtile_2d=subtile_2d)
             with timing.section('bank.stream_commit'):
                 stream_bank.commit()
+            if jax.process_index() == 0:
+                log.info(
+                    f"  [chi0] group {g_idx}/{n_groups} complete "
+                    f"({time.monotonic() - _grp_t0:.2f} s)"
+                )
             # A sample larger than its q width reads one q span per solve (the
-            # loop's own order); a line sample without line spans reads every parent.
-            raw_group = stream_bank.reader([
-                (2*row, 2*row+2, span) for row, sample in fresh
-                for span in ([None] if q_width is None or (p0 <= sample < p1 and line_width is None) else
-                             line_spans() if p0 <= sample < p1 else
-                             [(a, min(q1, a+q_width)) for q0, q1, _, _ in dense_spans(sample)
-                              for a in range(q0, q1, q_width)])])
+            # loop's own order); partnered non-centrosymmetric line samples also
+            # emit each span's contiguous -q partner runs right after the +q span.
+            _reader_schedule = []
+            for row, sample in fresh:
+                if q_width is None or (p0 <= sample < p1 and line_width is None):
+                    _reader_schedule.append((2 * row, 2 * row + 2, None))
+                elif p0 <= sample < p1:
+                    for _sp in line_spans():
+                        _reader_schedule.append((2 * row, 2 * row + 2, _sp))
+                        if partnered and mirror is None:
+                            for _run in _partner_runs(_sp):
+                                _reader_schedule.append((2 * row, 2 * row + 2, _run))
+                else:
+                    for _q0, _q1, _, _ in dense_spans(sample):
+                        for _a in range(_q0, _q1, q_width):
+                            _reader_schedule.append((2 * row, 2 * row + 2, (_a, min(_q1, _a + q_width))))
+            raw_group = stream_bank.reader(_reader_schedule)
             take = ((lambda row: next(raw_group)) if finish is None
                     else (lambda row: finish(next(raw_group))))
         io_started = time.monotonic()
@@ -6416,78 +6870,148 @@ def _produce_sample_bank_impl(wfns, meta, config, *, mesh_xy, sym, sample_plan, 
                     solved = lambda: sum(receipt["seconds"].get(k + "_dispatch", 0.)
                                          for k in ("sample_dyson", "sample_slope"))
                     started_selection = time.monotonic() - solved()
-                    # A span's panels are as wide as its own widest parent; they are
-                    # held (narrow, [q, F, rows, r]) and written at the sample's widest.
+                    # A span's panels are spilled to host RAM whenever multiple spans
+                    # exist so GPU VRAM holds at most one span at a time; tail spans
+                    # are zero-padded to line_width so only ONE LineSelection compiles.
+                    from .w_dyson import _pad_zero_q_program
+                    from common import collectives as _coll_lp
+                    _l_spans = line_spans()
+                    _multi_span = len(_l_spans) > 1
+                    _span_prog = (
+                        LoopProgress(
+                            len(_l_spans), title=f"line selection sample {sample}",
+                            item_name="q-span", max_updates=min(len(_l_spans), 10),
+                        ).start()
+                        if _multi_span else None
+                    )
                     span_panels = []
-                    for span in line_spans():
-                        sel = line_selections.get(span[1] - span[0], selection)
-                        rows = raw if line_width is None else _RowWindow(take(row), span[0])
-                        # The span's W_inf - V serves both orientations' solves.
-                        constant = read_constant(span, bank_handle)
-                        # The pair goes to the selection as a list it empties: W and dW/ds are
-                        # freed once their selection blocks are cut.
-                        nb_span = int(span[1] - span[0])
-                        ranks_xy = int(mesh_xy.size)
-                        px_xy, py_xy = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
-                        batch_ordered_pair = False
-                        if (_ordered_pair_ok and line_layout == "batch"
-                                and dyson.pair("batch") is not None
-                                and 1 <= nb_span <= ranks_xy
-                                and int(n) % px_xy == 0 and int(n) % py_xy == 0):
-                            ledger.at_phase()
-                            room_span = ledger.room_bytes_per_rank(ledger.live_stages)
-                            whole_mat = 16 * int(n) * int(n)
-                            extra_mats = 2 if (2 * nb_span <= ranks_xy and ranks_xy > 1) else 4
-                            need_dyson = (_WHOLE_PARENT_MATRICES + extra_mats) * whole_mat
-                            need_select = selection_resident + selection_workspace + 2 * whole_mat
-                            batch_ordered_pair = max(need_dyson, need_select) <= room_span
-                        if batch_ordered_pair:
-                            pair_p, pair_m = solve_ordered_pair(rows, *span)
-                            if line_width is None:
-                                rows = raw = None      # every row of this member is read
-                            pair = list(pair_p)
-                            del pair_p
-                        else:
-                            pair = list(solve(rows, 0, *span, bank_handle, sample, layout=line_layout,
-                                              constant=constant, preserve_raw=bool(ordered)))
-                            pair_m = None
-                            if not ordered and line_width is None:
-                                rows = raw = None      # every row of this member is read
-                        # Each phase over what is live at its entry: the cut blocks and normal
-                        # matrices (the admitted resident) and the eigh stack's own program
-                        # (place()); the mirror cuts the partner's blocks; the panels are to_face
-                        # compiled at their fields.
-                        memory.book(memory.priced(selection_resident + sel.eigh_bytes(), "line selection: "
-                            "cut blocks (admitted) + the eigh stack's program", increment=True), stage='bank.line_select')
-                        with timing.section('bank.line_select'):
-                            lines = sel.select(sample, pair)
-                        if ordered:
-                            if pair_m is not None:
-                                pair = list(pair_m)
-                                pair_m = None
-                            else:
-                                pair = list(solve(rows, 1, *span, bank_handle, sample, layout=line_layout,
-                                                  constant=constant))
+                    try:
+                        for span in _l_spans:
+                            nb_span = int(span[1] - span[0])
+                            _pad_tail = (line_width is not None and nb_span < int(line_width))
+                            sel = line_selections.get(line_width, selection) if line_width is not None else selection
+                            _span_layout = "face" if _pad_tail else line_layout
+                            rows = raw if line_width is None else _RowWindow(take(row), span[0])
+                            # The span's W_inf - V serves both orientations' solves.
+                            constant = read_constant(span, bank_handle)
+                            # The pair goes to the selection as a list it empties: W and dW/ds are
+                            # freed once their selection blocks are cut.
+                            ranks_xy = int(mesh_xy.size)
+                            px_xy, py_xy = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+                            _chunked_noncentro = bool(partnered and mirror is None and line_width is not None)
+                            batch_ordered_pair = False
+                            if (_ordered_pair_ok and _span_layout == "batch"
+                                    and not _pad_tail and not _chunked_noncentro
+                                    and dyson.pair("batch") is not None
+                                    and 1 <= nb_span <= ranks_xy
+                                    and int(n) % px_xy == 0 and int(n) % py_xy == 0):
+                                ledger.at_phase()
+                                room_span = ledger.room_bytes_per_rank(ledger.live_stages)
+                                whole_mat = 16 * int(n) * int(n)
+                                extra_mats = 2 if (2 * nb_span <= ranks_xy and ranks_xy > 1) else 4
+                                need_dyson = (_WHOLE_PARENT_MATRICES + extra_mats) * whole_mat
+                                need_select = selection_resident + selection_workspace + 2 * whole_mat
+                                batch_ordered_pair = max(need_dyson, need_select) <= room_span
+                            if batch_ordered_pair:
+                                pair_p, pair_m = solve_ordered_pair(rows, *span)
                                 if line_width is None:
-                                    rows = raw = None  # every row of this member is read
-                            memory.book(memory.priced(selection_resident, "line mirror: the partner's cut "
-                                "blocks (admitted)", increment=True), stage='bank.line_mirror')
-                            with timing.section('bank.line_mirror'):
-                                sel.mirror(sample, lines, pair)
-                        del pair, pair_m
-                        del constant
-                        memory.book(memory.priced(sum(_to_face_compiled_bytes(sel.to_face, fields)
-                                                      for _, _, fields in sel.panel_fields(lines)),
-                            "line panels: to_face compiled at its fields", increment=True), stage='bank.line_panels')
-                        with timing.section('bank.line_panels'):
-                            span_panels.append((span, sel.panels(sample, lines)))
-                        del lines, rows
-                    receipt["seconds"]["line_selection"] = (receipt["seconds"].get("line_selection", 0.)
-                        + time.monotonic() - solved() - started_selection)
-                    io_started = time.monotonic()
-                    with timing.section('bank.line_write'):
-                        for span, panels in _widest(mesh_xy, span_panels):
-                            write(q_span=span, line=panels)
+                                    rows = raw = None      # every row of this member is read
+                                pair = list(pair_p)
+                                del pair_p
+                            else:
+                                pair = list(solve(rows, 0, *span, bank_handle, sample, layout=_span_layout,
+                                                  constant=constant, preserve_raw=bool(ordered)))
+                                pair_m = None
+                                if (not ordered or _chunked_noncentro) and line_width is None:
+                                    rows = raw = None      # every row of this member is read
+                                elif _chunked_noncentro:
+                                    # Release +q span before reading -q partner runs.
+                                    _coll_lp.release_host_spill(rows.value)
+                                    rows = None
+                            if _pad_tail:
+                                _pad_fn = _pad_zero_q_program(mesh_xy, int(line_width) - nb_span)
+                                padded_pair = []
+                                for _arr in pair:
+                                    _p_arr = _pad_fn(_arr)
+                                    if _p_arr is not _arr:
+                                        _coll_lp.release_host_spill(_arr)
+                                    padded_pair.append(_p_arr)
+                                pair = padded_pair
+                            # Each phase over what is live at its entry: the cut blocks and normal
+                            # matrices (the admitted resident) and the eigh stack's own program
+                            # (place()); the mirror cuts the partner's blocks; the panels are to_face
+                            # compiled at their fields.
+                            memory.book(memory.priced(selection_resident + sel.eigh_bytes(), "line selection: "
+                                "cut blocks (admitted) + the eigh stack's program", increment=True), stage='bank.line_select')
+                            with timing.section('bank.line_select'):
+                                lines = sel.select(sample, pair, real_rows=nb_span if _pad_tail else None)
+                            if ordered:
+                                if pair_m is not None:
+                                    pair = list(pair_m)
+                                    pair_m = None
+                                else:
+                                    if _chunked_noncentro:
+                                        _p_runs = _partner_runs(span)
+                                        _p_parts = [take(row) for _ in _p_runs]
+                                        _idx_map: dict[int, int] = {}
+                                        _off = 0
+                                        for _r0, _r1 in _p_runs:
+                                            for _rr in range(_r0, _r1):
+                                                _idx_map[_rr] = _off
+                                                _off += 1
+                                        if len(_p_parts) == 1:
+                                            _m_buf = _p_parts[0]
+                                        else:
+                                            _m_buf = _concat_axis1(mesh_xy, len(_p_parts))(*_p_parts)
+                                            for _pp in _p_parts:
+                                                _coll_lp.release_host_spill(_pp)
+                                        rows = _MappedRowWindow(_m_buf, _idx_map)
+                                        pair = list(solve(rows, 1, *span, bank_handle, sample,
+                                                          layout=_span_layout, constant=constant))
+                                        _coll_lp.release_host_spill(_m_buf)
+                                        rows = None
+                                    else:
+                                        pair = list(solve(rows, 1, *span, bank_handle, sample,
+                                                          layout=_span_layout, constant=constant))
+                                        if line_width is None:
+                                            rows = raw = None  # every row of this member is read
+                                if _pad_tail:
+                                    _pad_fn = _pad_zero_q_program(mesh_xy, int(line_width) - nb_span)
+                                    padded_pair = []
+                                    for _arr in pair:
+                                        _p_arr = _pad_fn(_arr)
+                                        if _p_arr is not _arr:
+                                            _coll_lp.release_host_spill(_arr)
+                                        padded_pair.append(_p_arr)
+                                    pair = padded_pair
+                                memory.book(memory.priced(selection_resident, "line mirror: the partner's cut "
+                                    "blocks (admitted)", increment=True), stage='bank.line_mirror')
+                                with timing.section('bank.line_mirror'):
+                                    sel.mirror(sample, lines, pair)
+                            del pair, pair_m
+                            del constant
+                            memory.book(memory.priced(sum(_to_face_compiled_bytes(sel.to_face, fields)
+                                                          for _, _, fields in sel.panel_fields(lines)),
+                                "line panels: to_face compiled at its fields", increment=True), stage='bank.line_panels')
+                            with timing.section('bank.line_panels'):
+                                _sp_panels = sel.panels(sample, lines, real_rows=nb_span if _pad_tail else None)
+                                if _multi_span:
+                                    _sp_panels = _spill_line_panels(_sp_panels)
+                                span_panels.append((span, _sp_panels))
+                            del lines, rows
+                            if _span_prog is not None:
+                                _span_prog.step()
+                        if _span_prog is not None:
+                            _span_prog.finish()
+                        receipt["seconds"]["line_selection"] = (receipt["seconds"].get("line_selection", 0.)
+                            + time.monotonic() - solved() - started_selection)
+                        io_started = time.monotonic()
+                        with timing.section('bank.line_write'):
+                            for span, panels in _widest(mesh_xy, span_panels):
+                                write(q_span=span, line=panels)
+                    except BaseException:
+                        _release_line_panels(span_panels)
+                        raise
                     del span_panels, panels
                     receipt["seconds"]["io"] = receipt["seconds"].get("io", 0.) + time.monotonic() - io_started
                     ledger.live_stages = live

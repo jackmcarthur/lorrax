@@ -5087,7 +5087,8 @@ def all_gather_processes(x, *, tiled: bool = False):
     else:
         arr = np.asarray(x)
         nbytes = int(arr.nbytes)
-    if nbytes * int(process_count()) <= _HOST_GATHER_BYTES:
+    world = int(process_count())
+    if nbytes * world <= _host_gather_limit(world):
         arr_h = np.asarray(x) if is_jax_arr else arr
         return _host_gather(arr_h, tiled)
     if not is_jax_arr:
@@ -5095,10 +5096,18 @@ def all_gather_processes(x, *, tiled: bool = False):
     return np.asarray(_mh.process_allgather(x, tiled=tiled))
 
 
-#: Gathered bytes (all ranks together) a host record may send through the
-#: control store; it carries receipts, never payloads.
+#: Base gathered-byte floor for small host-control-store gathers; scales with
+#: ``world`` via :func:`_host_gather_limit` so per-rank metadata (up to 4 KiB)
+#: never spills to NCCL/JIT at high rank counts (e.g. 2.25 MiB at P=576).
 _HOST_GATHER_BYTES = 1 << 16
+_HOST_GATHER_PER_RANK_BYTES = 4096
 _HOST_GATHER_OCCURRENCE = itertools.count()
+
+
+def _host_gather_limit(world: int | None = None) -> int:
+    """Total gathered bytes routed through the host control store for ``world`` ranks."""
+    w = int(process_count()) if world is None else int(world)
+    return max(int(_HOST_GATHER_BYTES), int(_HOST_GATHER_PER_RANK_BYTES) * max(1, w))
 
 
 _HOST_GATHER_HEADER_BYTES = 8
@@ -5168,7 +5177,7 @@ def _host_gather(arr, tiled):
             framed,
             key=key,
             reduce=_reduce_checked,
-            max_bytes=_HOST_GATHER_BYTES + _HOST_GATHER_HEADER_BYTES * max(1, world),
+            max_bytes=_host_gather_limit(world) + _HOST_GATHER_HEADER_BYTES * max(1, world),
         )
     except RuntimeError as exc:
         msg = str(exc)
@@ -5185,20 +5194,21 @@ def _host_gather(arr, tiled):
     return out.reshape((-1,) + arr.shape[1:]) if tiled else out
 
 
-_PROCESS_BROADCAST_MESH: dict[int, Any] = {}
+_PROCESS_BROADCAST_MESH: dict[tuple[int, tuple[int, ...]], Any] = {}
 
 
 def _process_broadcast_mesh(world: int):
-    """Cached 1D process mesh for :func:`broadcast_from_process`."""
-    w = int(world)
-    mesh = _PROCESS_BROADCAST_MESH.get(w)
-    if mesh is None:
-        import jax
-        import numpy as np
-        from jax.sharding import Mesh
+    """Cached 1D process mesh for :func:`broadcast_from_process` and :func:`gather_contiguous_processes`."""
+    import jax
+    import numpy as np
+    from jax.sharding import Mesh
 
-        mesh = Mesh(np.asarray(jax.devices()), ("processes",))
-        _PROCESS_BROADCAST_MESH[w] = mesh
+    devs = jax.devices()
+    key = (int(world), tuple(int(d.id) for d in devs))
+    mesh = _PROCESS_BROADCAST_MESH.get(key)
+    if mesh is None:
+        mesh = Mesh(np.asarray(devs), ("processes",))
+        _PROCESS_BROADCAST_MESH[key] = mesh
     return mesh
 
 
@@ -5262,12 +5272,17 @@ def gather_contiguous_processes(local_arr, n_total: int, *, mesh=None):
         return np.asarray(local_arr)[:n_tot]
 
     if world > n_tot:
+        bcast_mesh = mesh
+        if bcast_mesh is None or int(bcast_mesh.devices.size) != world:
+            import jax
+            if int(jax.local_device_count()) == 1:
+                bcast_mesh = _process_broadcast_mesh(world)
         out = np.empty((n_tot,) + item_shape, dtype=dtype)
         zeros = np.zeros(item_shape, dtype=dtype)
         own = np.asarray(local_arr[0], dtype=dtype) if rank < n_tot else None
         for src in range(n_tot):
             out[src] = broadcast_from_process(
-                own if rank == src else zeros, src_rank=src, mesh=mesh)
+                own if rank == src else zeros, src_rank=src, mesh=bcast_mesh)
         return out
 
     per_rank = (n_tot + world - 1) // world

@@ -1439,6 +1439,11 @@ def _sharded_strip_plan(
     if int(shape[k]) % p_pres != 0:
         return None
     ml = int(shape[k]) // p_pres
+    # Hard contract of _sharded_strip_take / _sharded_strip_insert and C++ shard_index.h:
+    # dynamic_slice extracts ``strip_rows = p * s <= ml`` local rows before the two-stage
+    # all_to_all(present) x all_to_all(remaining) splits axis k by p_pres * p_rem == p.
+    # Relaxing ml < p would violate divisibility and break PHDF5 strip scatter; when ml < p,
+    # return None so SlabIO falls back cleanly to the general collective/reshard path.
     if ml < p or int(vshape[k]) <= 0:
         return None
     row = int(itemsize) * math.prod(int(d) for d in shape[k + 1:])

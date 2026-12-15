@@ -219,14 +219,21 @@ def _make_q_tile_kernel(mesh_xy: Mesh, n_rmu_L: int, n_rmu_R: int,
             V_q = panel_contract(face_L, face_R, v_q)   # (μ_L, μ_R) P('x','y')
 
             q_32 = q0_32 + j
+            n_q_tot = jnp.int32(V_acc.shape[0])
+            in_bounds = q_32 < n_q_tot
+            safe_q = jnp.minimum(q_32, n_q_tot - jnp.int32(1))
+            old_V = jax.lax.dynamic_slice_in_dim(V_acc, safe_q, 1, axis=0)
+            new_V = jnp.where(in_bounds, V_q[None, :, :], old_V)
             V_acc = jax.lax.dynamic_update_slice(
-                V_acc, V_q[None, :, :], (q_32, zero32, zero32))
+                V_acc, new_V, (safe_q, zero32, zero32))
             V_acc = jax.lax.with_sharding_constraint(V_acc, V_sh)
             if write_g0:
                 g0_q = jax.lax.with_sharding_constraint(
                     face_L[:, 0], g0_block_sh)          # (n_rmu_L/p_x,)
+                old_g0 = jax.lax.dynamic_slice_in_dim(g0_acc, safe_q, 1, axis=0)
+                new_g0 = jnp.where(in_bounds, g0_q[None, :], old_g0)
                 g0_acc = jax.lax.dynamic_update_slice(
-                    g0_acc, g0_q[None, :], (q_32, zero32))
+                    g0_acc, new_g0, (safe_q, zero32))
                 g0_acc = jax.lax.with_sharding_constraint(g0_acc, g0_sh)
             return (V_acc, g0_acc), None
 
@@ -440,6 +447,7 @@ def _resolve_ibz_q_list(*, sym, centroid_indices, kgrid, lattice,
 #: the G scan this is also the per-step collective width, so it is capped by
 #: the collective payload bound as well (``_plan_vq_tiles``).
 _VQ_G_CHUNK_TARGET = 4096
+_VQ_G_CHUNK_MAX = 16384
 
 
 def vq_tile_bytes(*, n_q: int, n_rmu_L: int, n_rmu_R: int, ngkmax: int,
@@ -493,7 +501,8 @@ def _plan_vq_tiles(*, n_q: int, n_rmu_L: int, n_rmu_R: int, ngkmax: int,
 
 def _plan_vq_group(tiles, *, rows, n_q: int, ngkmax: int, mesh_xy: Mesh,
                    g_chunk: int | None, budget_bytes: float | None,
-                   host_budget_bytes: float = float('inf')):
+                   host_budget_bytes: float = float('inf'),
+                   room_bytes: float | None = None):
     """Size the G panel and the ζ q-tile of V tiles contracted together.
 
     ``tiles`` holds each tile's ``n_rmu_L``/``n_rmu_R``/``same_zeta``/
@@ -540,11 +549,18 @@ def _plan_vq_group(tiles, *, rows, n_q: int, ngkmax: int, mesh_xy: Mesh,
     else:
         widest_row = c * max(max(t['n_rmu_L'] / p_x, t['n_rmu_R'] / p_y)
                              for t in tiles)
-        g = min(int(ngkmax), _VQ_G_CHUNK_TARGET,
-                max(1, int(_owner_gather_chunk_bytes() // widest_row)))
         free = (TILE_BYTES if budget_bytes is None else budget_bytes - resident - per_q
                 - max(x['fixed_work'] for x in b))
-        g = max(1, min(g, int(0.5 * free // max(x['panel_col'] for x in b))))
+        panel_col_max = max(x['panel_col'] for x in b)
+        if budget_bytes is None and room_bytes is not None and math.isfinite(float(room_bytes)) and float(room_bytes) > 0.0:
+            panel_free = max(float(TILE_BYTES), min(4.0 * float(TILE_BYTES), 0.10 * float(room_bytes)))
+        else:
+            panel_free = float(free)
+        g_room = max(1, int(0.5 * panel_free // max(panel_col_max, 1.0))) if panel_free > 0.0 else 1
+        g_cap = min(_VQ_G_CHUNK_MAX, max(_VQ_G_CHUNK_TARGET, g_room))
+        g = min(int(ngkmax), g_cap,
+                max(1, int(_owner_gather_chunk_bytes() // widest_row)))
+        g = max(1, min(g, g_room))
     work = max(vq_tile_bytes(**sh, g_chunk=g)['work'] for sh in shapes)
     q_fit = int(min(max(1, TILE_BYTES // per_q) if budget_bytes is None
                     else (budget_bytes - resident - work) // per_q,
@@ -1340,11 +1356,13 @@ def _compute_V_q_g_flat_tiles(
     # once its H2D completes (3175fbbb), so the staging is one live tile.
     from common.gpu_utils import host_bytes_per_process
     host_budget = host_bytes_per_process()
+    live_room = float(memory.room()) if (budget is None and "budget" in memory.run()) else None
     q_tile, g_chunk, priced = _plan_vq_group(
         [dict(n_rmu_L=s['nL'], n_rmu_R=s['nR'], same_zeta=s['same_zeta'],
               n_sub=n_sub if s['one_leg'] else 0) for s in specs],
         rows=mu_pad, n_q=n_q_ibz, ngkmax=ngkmax, mesh_xy=mesh_xy,
-        g_chunk=g_chunk, budget_bytes=budget, host_budget_bytes=host_budget)
+        g_chunk=g_chunk, budget_bytes=budget, host_budget_bytes=host_budget,
+        room_bytes=live_room)
     n_chunks = -(-ngkmax // g_chunk)
     n_tiles = int(priced['n_tiles'])
     if verbose and jax.process_index() == 0:
@@ -1501,33 +1519,58 @@ def _compute_V_q_g_flat_tiles(
         _vprog = LoopProgress(
             n_tiles, title="Coulomb matrix elements <zeta|V_q|zeta>", item_name="q-tile",
             max_updates=min(n_tiles, 10)).start()
+        def _pad_zeta_tail(z_arr, pad_rows: int):
+            if pad_rows <= 0:
+                return z_arr
+            local_padded = [
+                jnp.concatenate(
+                    [sh.data, jnp.zeros((pad_rows, *sh.data.shape[1:]),
+                                        dtype=sh.data.dtype, device=sh.device)],
+                    axis=0,
+                )
+                for sh in z_arr.addressable_shards
+            ]
+            return jax.make_array_from_single_device_arrays(
+                (int(z_arr.shape[0]) + pad_rows, *z_arr.shape[1:]),
+                z_arr.sharding, local_padded,
+            )
+
         for t in range(n_tiles):
             q0 = t * q_tile
             qn = min(q_tile, n_q_ibz - q0)
+            pad_rows = q_tile - qn
             _t0 = _t.perf_counter()
             zt = [read(q0, qn) for read in reads]    # (qn, μ_pad, ngkmax) each
             jax.block_until_ready(zt)
             _t1 = _t.perf_counter()
             _read_total += _t1 - _t0
+            zt_pad = ([_pad_zeta_tail(z_arr, pad_rows) for z_arr in zt]
+                      if pad_rows > 0 else zt)
             for s in specs:
-                z_L = zt[slot(s['L'])]
-                z_R = z_L if s['same_zeta'] else zt[slot(s['R'])]
+                z_L_raw = zt[slot(s['L'])]
+                z_L = zt_pad[slot(s['L'])]
+                z_R = z_L if s['same_zeta'] else zt_pad[slot(s['R'])]
+                v_slice = s['v'][q0:q0 + qn]
+                if pad_rows > 0:
+                    v_pad = np.zeros((q_tile, ngkmax), dtype=s['v'].dtype)
+                    v_pad[:qn] = v_slice
+                    v_slice = v_pad
                 v_tile = device_put_process_local(
-                    np.ascontiguousarray(s['v'][q0:q0 + qn]), v_rows_sh)
-                executable = compiled_q_tiles.get(_q_tile_key(s, qn))
+                    np.ascontiguousarray(v_slice), v_rows_sh)
+                executable = compiled_q_tiles.get(_q_tile_key(s, q_tile))
                 if executable is not None:
                     s['V'], s['g0'] = executable(
                         s['V'], s['g0'], z_L, z_R, v_tile, jnp.int32(q0))
                 else:
                     kernel = _make_q_tile_kernel(
-                        mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, qn,
+                        mesh_xy, s['nL'], s['nR'], ngkmax, g_chunk, q_tile,
                         write_g0=bool(s['write_g0'] and not use_ibz),
                         same_zeta=s['same_zeta'])
                     s['V'], s['g0'] = kernel(
                         s['V'], s['g0'], z_L, z_R, v_tile, jnp.int32(q0))
                 if s['one_leg']:
                     s['parts'].append(take_cols(
-                        z_L, device_put_process_local(
+                        z_L_raw, device_put_process_local(
                             np.ascontiguousarray(one_leg_cols[q0:q0 + qn]),
                             NamedSharding(mesh_xy, P(None, None)))))
                 # Every process rendezvouses here (the wait consumes a sharded
@@ -1535,9 +1578,13 @@ def _compute_V_q_g_flat_tiles(
                 # INVARIANTS row 21); this is also what orders the kernel's NCCL
                 # before the next tile's collective read.
                 jax.block_until_ready(s['V'])
-                del z_L, z_R, v_tile
+                del z_L_raw, z_L, z_R, v_tile
             _kernel_total += _t.perf_counter() - _t1
-            del zt
+            if pad_rows > 0:
+                for z_arr in zt_pad:
+                    if hasattr(z_arr, "delete") and not z_arr.is_deleted():
+                        z_arr.delete()
+            del zt, zt_pad
             _vprog.step()
             if verbose and jax.process_index() == 0:
                 log.debug(f"    [{label}] q-tile {t + 1}/{n_tiles} "

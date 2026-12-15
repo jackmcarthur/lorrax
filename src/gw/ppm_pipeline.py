@@ -1265,32 +1265,39 @@ def compute_ppm_sigma_pipeline(
                 False if not consume_ppm else
                 ("probe" if consume_screening == "keep_static" else True)
             )
-            on_wedge = (not is_hl and not W0_op.is_whole_zone()
+            # Both GN-PPM and HL-PPM (which already passed refuse_hl_ppm_without_trs,
+            # so TRS holds and real-axis W_p is elementwise covariant with the same
+            # QirrOperator unfold) stay on the q-wedge whenever W0 and Wp share one.
+            # When Wp is whole-zone (e.g. force_full_bz), unfold sequentially and
+            # release consumed wedge sources before unfolding the next tensor.
+            on_wedge = (not W0_op.is_whole_zone()
                         and Wp_op.same_wedge(W0_op, any_rule=True))
             if on_wedge:
                 fit_inputs = (W0_op.values, Wp_op.values, V_op.restrict(W0_op).values)
                 q_wedge = dataclasses.replace(W0_op, values=None, load=None)
-                wedge_kw = dict(q_star=W0_op.star_sizes(),
-                                q_partner=W0_op.minus_q_partner(meta.kgrid, mesh_xy),
-                                q_wedge=q_wedge)
+                wedge_kw = dict(
+                    q_star=W0_op.star_sizes(),
+                    q_partner=(None if is_hl else W0_op.minus_q_partner(meta.kgrid, mesh_xy)),
+                    q_wedge=q_wedge,
+                )
             else:
-                fit_inputs = (W0_op.unfold(mesh_xy), Wp_op.unfold(mesh_xy), V_op.unfold(mesh_xy))
+                w0_full = W0_op.unfold(mesh_xy)
+                if (consume_supports is True
+                        and w0_full is not W0_op.values
+                        and isinstance(W0_op.values, jax.Array)
+                        and not W0_op.values.is_deleted()):
+                    jax.block_until_ready(w0_full)
+                    W0_op.values.delete()
+                wp_full = Wp_op.unfold(mesh_xy)
+                if (consume_supports in (True, "probe")
+                        and wp_full is not Wp_op.values
+                        and isinstance(Wp_op.values, jax.Array)
+                        and not Wp_op.values.is_deleted()):
+                    jax.block_until_ready(wp_full)
+                    Wp_op.values.delete()
+                v_full = V_op.unfold(mesh_xy)
+                fit_inputs = (w0_full, wp_full, v_full)
                 wedge_kw = {}
-                if consume_supports:
-                    drop_orig = []
-                    if (consume_supports is True
-                            and fit_inputs[0] is not W0_op.values
-                            and isinstance(W0_op.values, jax.Array)):
-                        drop_orig.append(W0_op.values)
-                    if (consume_supports in (True, "probe")
-                            and fit_inputs[1] is not Wp_op.values
-                            and isinstance(Wp_op.values, jax.Array)):
-                        drop_orig.append(Wp_op.values)
-                    if drop_orig:
-                        jax.block_until_ready(fit_inputs[:2])
-                        for arr in drop_orig:
-                            if not arr.is_deleted():
-                                arr.delete()
             fit_plan = pole_fit_plan(
                 fit_inputs[2], probe_omega, mesh_xy,
                 wedge=wedge_kw,

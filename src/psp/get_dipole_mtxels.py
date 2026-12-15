@@ -2021,6 +2021,20 @@ def _run_static_gauge_hall_only(
     return 0
 
 
+def _load_pseudopotentials_agreed(pseudo_dir: str, *, mesh):
+	"""Discover and parse ``*.upf`` in ``pseudo_dir`` on rank 0 once and broadcast to all ranks."""
+	import pickle
+	from file_io.commit_state import rank0_read_payload
+
+	raw_ps = rank0_read_payload(
+		pseudo_dir,
+		stage="dipole.load_pseudopotentials",
+		read=lambda: pickle.dumps(load_pseudopotentials(pseudo_dir)),
+		mesh=mesh,
+	)
+	return pickle.loads(raw_ps)
+
+
 def main(argv=None):
 	parser, args = parse_args(argv)
 	input_path = Path(args.input).resolve()
@@ -2125,13 +2139,13 @@ def main(argv=None):
 
 		log.debug("\nScanning for pseudopotential files...")
 		searched = [str(args.pseudo_dir)] if args.pseudo_dir else [str(input_path.parent)]
-		pseudos = load_pseudopotentials(searched[0])
+		pseudos = _load_pseudopotentials_agreed(searched[0], mesh=RUNTIME.mesh)
 		if not pseudos and not args.pseudo_dir:
 			# Also try the QE subdirectory (common sandbox layout)
 			for fallback in [str(input_path.parent / '..' / 'qe' / 'scf'),
 							 str(input_path.parent / '..' / 'qe' / 'nscf')]:
 				searched.append(fallback)
-				pseudos = load_pseudopotentials(fallback)
+				pseudos = _load_pseudopotentials_agreed(fallback, mesh=RUNTIME.mesh)
 				if pseudos:
 					log.debug(f"Found pseudopotentials in {fallback}")
 					break

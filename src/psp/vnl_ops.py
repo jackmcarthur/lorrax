@@ -1914,6 +1914,14 @@ def apply_vnl(psi_G, Z, E_super):
 #: projector assembly and ``psi_G`` contraction loop over ``R_chunk`` blocks so
 #: peak HBM stays O(R_chunk * nG) instead of materializing full ``(4, total_R, nG)``.
 _VNL_PROJ_CHUNK = 512
+_VNL_SLAB_MAX_BYTES = 256 << 20
+
+
+def _effective_vnl_r_chunk(r_chunk: int, n_comp: int, nG: int, ns: int, nb: int,
+                           itemsize: int) -> int:
+    """Bound transient ``(n_comp, r_chunk, nG)`` + ``(n_comp, r_chunk, ns, nb)`` slab <= 256 MiB."""
+    per_r = max(1, int(n_comp) * (int(nG) + int(ns) * int(nb)) * max(1, int(itemsize)))
+    return min(max(1, int(r_chunk)), max(1, int(_VNL_SLAB_MAX_BYTES) // per_r))
 
 
 @functools.partial(
@@ -2060,11 +2068,13 @@ def projector_coefficients_stacked_chunked(
         raise ValueError(
             "VNLSetup was built with derivatives=False (Gp_table is None); "
             "rebuild with derivatives=True to compute dZ")
-    nb, ns = int(psi_G.shape[0]), int(psi_G.shape[1])
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
     total_R = int(setup.total_R)
     if not setup.channels or total_R == 0:
         return jnp.zeros((4, 0, ns, nb), dtype=psi_G.dtype)
-    if total_R <= int(r_chunk):
+    eff_r_chunk = _effective_vnl_r_chunk(
+        int(r_chunk), 4, nG, ns, nb, int(jnp.dtype(psi_G.dtype).itemsize))
+    if total_R <= eff_r_chunk:
         kdata = build_vnl_kdata_traced(
             kvec, Gk_int, setup, compute_dZ=True,
             include_phase_deriv=include_phase_deriv)
@@ -2081,7 +2091,7 @@ def projector_coefficients_stacked_chunked(
         l_max=int(setup.l_max),
         eigts_half=setup.eigts_half,
         include_phase_deriv=bool(include_phase_deriv),
-        r_chunk=int(r_chunk),
+        r_chunk=int(eff_r_chunk),
         total_R=total_R,
     )
 
@@ -2095,11 +2105,13 @@ def projector_coefficients_chunked(
     r_chunk: int = _VNL_PROJ_CHUNK,
 ):
     """Project ``Z† psi_G`` -> ``(total_R, ns, nb)`` with bounded ``r_chunk`` peak."""
-    nb, ns = int(psi_G.shape[0]), int(psi_G.shape[1])
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
     total_R = int(setup.total_R)
     if not setup.channels or total_R == 0:
         return jnp.zeros((0, ns, nb), dtype=psi_G.dtype)
-    if total_R <= int(r_chunk):
+    eff_r_chunk = _effective_vnl_r_chunk(
+        int(r_chunk), 1, nG, ns, nb, int(jnp.dtype(psi_G.dtype).itemsize))
+    if total_R <= eff_r_chunk:
         Z = build_vnl_kdata_traced(kvec, Gk_int, setup, compute_dZ=False).Z
         c, _ = projector_coefficients(psi_G, Z)
         return c
@@ -2113,7 +2125,7 @@ def projector_coefficients_chunked(
         setup.atom_tau, setup.eigts_x, setup.eigts_y, setup.eigts_z,
         l_max=int(setup.l_max),
         eigts_half=setup.eigts_half,
-        r_chunk=int(r_chunk),
+        r_chunk=int(eff_r_chunk),
         total_R=total_R,
     )
 

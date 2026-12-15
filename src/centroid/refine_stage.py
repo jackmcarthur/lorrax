@@ -49,7 +49,7 @@ import numpy as np
 _VHEAD_CACHE: dict = {}         # bounded (max 4 entries) cache of q0_average bare head scalar
 
 N_DETERMINISTIC_PROBES = 1      # the largest v_q(G) (the head at q = 0) carried exactly; B_DESIGN section 9
-VIRTUAL_SKETCH_TARGET = 256     # real orthonormalized virtual-band sketch dimension for n_vir > target
+VIRTUAL_SKETCH_TARGET = 256     # floor virtual-band sketch dimension (scales via virtual_sketch_target)
 STOP_RULE = (5, 0.03)           # (iterates, relative decrease of J): speed campaign's default, notes/O.md line 1
 RIDGE_REL = 1e-9                # lambda_q = RIDGE_REL tr(G_q) / N; inherited, tuned by nothing (B_DESIGN 9, 12)
 OCC_TOL = 1e-6                  # an occupation within this of 0 or 1 is filled or empty, as GW's insulator test
@@ -243,6 +243,21 @@ def _choose_refine_kgrid(kgrid, sym, shift=None) -> tuple[tuple[int, int, int], 
     return target, stride
 
 
+def virtual_sketch_target(n_points: int | None, n_k: int) -> int:
+    """Dynamic virtual-band sketch target ``max(VIRTUAL_SKETCH_TARGET, 2 * K)``.
+
+    ``K = ceil_16(sqrt(4 * N_mu / (3 * n_k)))`` matches :func:`refine_sketch.default_sketch`,
+    keeping ``VIRTUAL_SKETCH_TARGET`` (256) as the floor for small/medium cells while scaling
+    cleanly on huge supercells (e.g. 1,000-atom Gamma-only).
+    """
+    floor = int(VIRTUAL_SKETCH_TARGET)
+    if n_points is None or int(n_points) <= 0:
+        return floor
+    from .refine_sketch import default_sketch
+    k = default_sketch(int(n_points), max(1, int(n_k)))[0]
+    return max(floor, 2 * int(k))
+
+
 def _build_virtual_sketch(nb_hull: int, l_top: int, *, target: int = VIRTUAL_SKETCH_TARGET,
                           seed: int = 0) -> np.ndarray | None:
     """Real orthonormalized sketch ``S (target, n_vir) float64`` for virtual bands ``[l_top, nb_hull)``."""
@@ -250,8 +265,9 @@ def _build_virtual_sketch(nb_hull: int, l_top: int, *, target: int = VIRTUAL_SKE
     r = int(target)
     if n_vir <= r or r <= 0:
         return None
+    from .refine_sketch import _qr_q_reduced
     rng = np.random.default_rng(int(seed) + 20261207)
-    q_sk, _ = np.linalg.qr(rng.standard_normal((n_vir, r)), mode="reduced")
+    q_sk = _qr_q_reduced(rng.standard_normal((n_vir, r)))
     return np.ascontiguousarray(q_sk.T * np.sqrt(float(n_vir) / float(r)), dtype=np.float64)
 
 
@@ -1051,9 +1067,10 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     """
     if refine_step(args) != "face":
         return None
-    from .refine_sketch import (SKETCH_KEPT, ChunkMixer, carried_rows,
-                                default_sketch, exact_bands, keep_device_budget_bytes,
-                                keep_host_budget_bytes, parse_sketch, sketch_plan, unique_exact_bands)
+    from .refine_sketch import (ChunkMixer, carried_rows,
+                                exact_bands, keep_device_budget_bytes,
+                                keep_host_budget_bytes, parse_sketch, sketch_kept_for_problem,
+                                sketch_plan, unique_exact_bands)
 
     (l0, l1), (r0, r1) = windows
     h0, h1 = min(l0, r0), max(l1, r1)
@@ -1075,11 +1092,9 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     asked = parse_sketch(getattr(args, "refine_sketch", None))
     if asked is not None:
         sizes = asked
-    elif n_points_hint is not None and int(n_points_hint) > 0:
-        k_need = max(SKETCH_KEPT, default_sketch(int(n_points_hint), nk_full)[0])
-        sizes = (k_need, k_need, 2 * k_need)
     else:
-        sizes = (SKETCH_KEPT, SKETCH_KEPT, 2 * SKETCH_KEPT)
+        k_need = sketch_kept_for_problem(n_points_hint, nk_full)
+        sizes = (k_need, k_need, 2 * k_need)
     use_real = (trs_ibz is not None) or bool(getattr(sym, "trs_allowed", False) and _trs_k_map(kvecs_full, sym) is not None and len(_trs_k_map(kvecs_full, sym)[0]) < nk_full)
     near = near_gap_bands(_hull_energies(wfn, sym, h0, h1), left_rel, n_occ_rel)
     blocks, _, _, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=int(args.seed), real=use_real)
@@ -1712,16 +1727,17 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
         right_rel = (r0 - h0, r1 - h0)
         kgrid_c, _ = _choose_refine_kgrid(kgrid, sym, shift=shift)
         n_k = int(np.prod(kgrid_c))
-        n_occ_eff = occupied_count(wfn.occs) if (getattr(wfn, "occs", None) is not None and nb_hull > VIRTUAL_SKETCH_TARGET) else l1
+        v_target = virtual_sketch_target(n_points, n_k)
+        n_occ_eff = occupied_count(wfn.occs) if (getattr(wfn, "occs", None) is not None and nb_hull > v_target) else l1
         l_top = max(l1 - h0, n_occ_eff - h0)
-        n_r_eff_cand = min(right_rel[1], l_top + VIRTUAL_SKETCH_TARGET) - right_rel[0]
+        n_r_eff_cand = min(right_rel[1], l_top + v_target) - right_rel[0]
         can_sketch = (
             right_rel[0] <= l_top
-            and (nb_hull - l_top) > VIRTUAL_SKETCH_TARGET
+            and (nb_hull - l_top) > v_target
             and (n_points is None
                  or n_k * (left_rel[1] - left_rel[0]) * n_r_eff_cand >= 4 * int(n_points))
         )
-        nb_eff = (l_top + VIRTUAL_SKETCH_TARGET) if can_sketch else nb_hull
+        nb_eff = (l_top + v_target) if can_sketch else nb_hull
         n_right_eff = n_r_eff_cand if can_sketch else (r1 - r0)
         n_probes = resolve_refine_probes(getattr(args, "refine_probes", None), n_k, n_g=int(wfn.ngkmax))
         est = device_bytes_estimate(
@@ -2342,7 +2358,13 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     l_top = max(int(left_rel[1]), int(n_occ_rel))
     s_vir = None
     if sketch_virtual and right_rel[0] <= l_top:
-        s_cand = _build_virtual_sketch(nb_hull, l_top, seed=int(getattr(args, "seed", 0)))
+        v_target = virtual_sketch_target(n_points, len(kpts))
+        if v_target == VIRTUAL_SKETCH_TARGET:
+            s_cand = _build_virtual_sketch(nb_hull, l_top, seed=int(getattr(args, "seed", 0)))
+        else:
+            s_cand = _build_virtual_sketch(
+                nb_hull, l_top, target=v_target, seed=int(getattr(args, "seed", 0)),
+            )
         if s_cand is not None:
             n_l = int(left_rel[1]) - int(left_rel[0])
             n_r_eff = min(int(right_rel[1]), l_top + int(s_cand.shape[0])) - int(right_rel[0])

@@ -154,7 +154,9 @@ def test_unified_routing_ledger_and_cold_compile_cuts(mesh2x2, monkeypatch):
     monkeypatch.setattr(pm, "compiled_bytes", lambda fn, *a, **k: compiled_calls.append(fn))
     assert pm._gathered_admitted(mesh2x2, (64, 64), np.complex128, None) is True
     assert pm._gathered_admitted(mesh2x2, (4096, 4096), np.complex128, None) is False
-    assert pm._gathered_admitted(mesh2x2, (2048, 2048), np.complex128, 10 * gib) is True
+    # Multi-rank gathered retry is capped at min(GATHERED_EIGH_BYTES=64 MiB, 0.25*room).
+    assert pm._gathered_admitted(mesh2x2, (2048, 2048), np.complex128, 10 * gib) is False
+    assert pm._gathered_admitted(mesh2x2, (512, 512), np.complex128, 10 * gib) is True
     assert compiled_calls == []
     assert pm._reshard_stack_program("eigh", mesh2x2, (4, 32, 32), "complex128", 1, "first", None, False) is (
         pm._reshard_stack_program("eigh", mesh2x2, (4, 32, 32), "complex128", 1, "first", None, True))
@@ -1953,11 +1955,13 @@ def test_decide_route_pareto_table_and_speed_crossover():
         ("148-at P16 80GB lu",    "solve_lu",  7,  16384,  16, 56, "local-batch",      "u="),
         #   P16 40GB (28 GiB room): local single-mat eigh 34.4 GiB > 28 GiB -> distributed-face (HBM)
         ("148-at P16 40GB eigh",  "eigh",      7,  16384,  16, 28, "distributed-face", "room"),
-        #   P36 80GB (56 GiB room): fits HBM, BUT u=7/36=0.194 < eta_mp=0.287 -> distributed-face (SPEED!)
-        ("148-at P36 80GB eigh",  "eigh",      7,  16384,  36, 56, "distributed-face", "speed crossover"),
+        #   P36 80GB (56 GiB room): fits HBM; calibrated multi-node eigh eta_mp < u=7/36 -> local-batch,
+        #   while solve_lu eta_mp > u=7/36 -> distributed-face (SPEED!)
+        ("148-at P36 80GB eigh",  "eigh",      7,  16384,  36, 56, "local-batch",      "u="),
         ("148-at P36 80GB lu",    "solve_lu",  7,  16384,  36, 56, "distributed-face", "speed crossover"),
-        #   P64 80GB (56 GiB room): fits HBM, BUT u=7/64=0.109 < eta_mp=0.248 -> distributed-face (SPEED!)
-        ("148-at P64 80GB eigh",  "eigh",      7,  16384,  64, 56, "distributed-face", "speed crossover"),
+        #   P64 80GB (56 GiB room): fits HBM; calibrated multi-node eigh eta_mp < u=7/64 -> local-batch,
+        #   while solve_lu eta_mp > u=7/64 -> distributed-face (SPEED!)
+        ("148-at P64 80GB eigh",  "eigh",      7,  16384,  64, 56, "local-batch",      "u="),
         ("148-at P64 80GB lu",    "solve_lu",  7,  16384,  64, 56, "distributed-face", "speed crossover"),
         # 250-at / 500-at / 1000-at: HBM wall -> distributed-face
         ("250-at P36 80GB eigh",  "eigh",      4,  28000,  36, 60, "distributed-face", "room"),
@@ -1981,16 +1985,29 @@ def test_decide_route_pareto_table_and_speed_crossover():
 
     # If no distributed provider is available, speed crossover never forces distributed-face.
     dec_no_dist = distrib_la.decide_route(
-        "eigh", nb=7, n=16384, dtype=np.complex128, ranks=64, room=56 * GIB,
+        "solve_lu", nb=7, n=16384, dtype=np.complex128, ranks=64, room=56 * GIB,
         whole_mesh_available=False,
     )
     assert dec_no_dist.local_batch and dec_no_dist.route == "local-batch"
 
-    # Exact formula check for _speed_prefers_distributed
-    pref, u, eta = pm._speed_prefers_distributed(7, 16384, 36, np.complex128)
-    assert pref is True
-    assert u == pytest.approx(7.0 / 36.0)
-    assert eta == pytest.approx(0.55 * (16384 / 6.0) / (16384 / 6.0 + 2500.0))
+    # Exact formula check for Wave 31.8 calibrated op/interconnect _speed_prefers_distributed
+    L_36 = 16384.0 / 6.0
+    pref_eigh, u_eigh, eta_eigh = pm._speed_prefers_distributed(
+        7, 16384, 36, np.complex128, op="eigh", per_node=4,
+    )
+    assert pref_eigh is False
+    assert u_eigh == pytest.approx(7.0 / 36.0)
+    assert eta_eigh == pytest.approx(
+        1.0 / (1.0 / 0.50 + 4500.0 / L_36 + (4800.0 * math.sqrt(6.0) / L_36) ** 2)
+    )
+    pref_lu, u_lu, eta_lu = pm._speed_prefers_distributed(
+        7, 16384, 36, np.complex128, op="solve_lu", per_node=4,
+    )
+    assert pref_lu is True
+    assert u_lu == pytest.approx(7.0 / 36.0)
+    assert eta_lu == pytest.approx(
+        1.0 / (1.0 / 0.65 + 2500.0 / L_36 + (1200.0 * math.sqrt(6.0) / L_36) ** 2)
+    )
 
 
 def test_unified_predicates_delegate_to_decide_route(mesh2x2):
@@ -2100,8 +2117,13 @@ def test_linalg_auto_config_and_memory_context_policy(tmp_path, mesh2x2, monkeyp
         monkeypatch.setattr(_cusolvermp, "has_context", lambda _m: False)
         monkeypatch.setattr(_cusolvermp, "get_or_init_context",
                             lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected ctx init")))
-        monkeypatch.setattr(ws, "local_eigh_workspace", lambda *_a, **_k: 123456)
-        assert pm.workspace_bytes_per_rank(mp_plan, "eigh", ((64, 64),), np.complex128) == 123456
+        monkeypatch.setattr(
+            ws, "local_eigh_workspace",
+            lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("unexpected local_eigh_workspace call")),
+        )
+        side, _ = _cusolvermp.solve_layout(64, 2)
+        expected_mp_ws = int(3.5 * (side // 2) * (side // 2) * np.dtype(np.complex128).itemsize + (64 << 20))
+        assert pm.workspace_bytes_per_rank(mp_plan, "eigh", ((64, 64),), np.complex128) == expected_mp_ws
     finally:
         memory._RUN.clear()
         memory._RUN.update(saved_run)

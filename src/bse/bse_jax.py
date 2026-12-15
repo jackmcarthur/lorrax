@@ -1388,6 +1388,7 @@ def _report_environment(report, args):
                     _pw_kgrid = tuple(_kf_toks)
             _ffi_fft.prewarm_bse_kgrid(
                 RUNTIME.mesh, _pw_kgrid, ns=int(getattr(wfn, "nspinor", 1) or 1),
+                leader_partition=True,
             )
         except Exception as _pw_exc:  # noqa: BLE001
             log.debug(f"[bse] NVRTC k-grid prewarm skipped: {_pw_exc}")

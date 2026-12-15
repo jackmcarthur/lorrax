@@ -608,16 +608,19 @@ def compile_w_model_ahead(config, meta, sym, mesh_xy):
 
 
 def _tangential_stage4_peak_with_f(wfns, meta, mesh_xy) -> float:
-    """Estimated Stage 4 (tangential pole fit) per-rank GPU peak with live ``F``: ``F + M + ritz_1q_ws``."""
-    from .screening import psi_face_bytes_per_rank
+    """Estimated Stage 4 (tangential pole fit) per-rank GPU peak with live ``F``: ``F + M + ritz_1q_ws``.
+
+    Shares :func:`gw.screening.tangential_stage4_ritz_1q_ws` with
+    :mod:`common.memory_plan` (including the ``20 * M`` floor for ``mu > 256``)
+    so runtime ``vacate_psi_faces_for_class2`` matches the planner 100%.
+    """
+    from .screening import psi_face_bytes_per_rank, tangential_stage4_ritz_1q_ws
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     ranks = max(1, px * py)
     mu = int(meta.mu_basis.n_packed)
     f_bytes = psi_face_bytes_per_rank(wfns, mesh_xy)
     m_bytes = 16.0 * float(mu) * float(mu) / float(ranks)
-    r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
-    r_est = max(1, int(r_est))
-    ritz_1q_ws = float((4 * r_est * r_est + 2 * mu * r_est) * 16) / float(ranks) + float(32 << 20)
+    _, ritz_1q_ws = tangential_stage4_ritz_1q_ws(mu, px, py)
     return float(f_bytes) + m_bytes + ritz_1q_ws
 
 

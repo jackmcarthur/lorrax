@@ -215,9 +215,25 @@ def read_wfn_provenance(path: str) -> WfnProvenance:
         summary.exact_integer, summary.density_band_stop)
 
 
-_CONTIG_BAND_SUBBLOCK_BYTES = 32 << 20
+_CONTIG_BAND_SUBBLOCK_BYTES = 64 << 20
 _CONTIG_PARALLEL_MIN_BYTES = 16 << 20
 _CONTIG_DEFAULT_IO_THREADS = 4
+
+
+def _contig_io_threads(world: int | None = None) -> int:
+    """Throttle per-rank POSIX pread threads by world size (aggregate streams <= 256).
+
+    ``P <= 64 -> 4``, ``P == 128 -> 2``, ``P >= 256 -> 1`` (so ``P = 576`` issues
+    576 streams instead of 2,304 concurrent preads fighting one WFN.h5 inode).
+    """
+    if world is None:
+        try:
+            w = max(1, int(jax.process_count()))
+        except Exception:
+            w = 1
+    else:
+        w = max(1, int(world))
+    return max(1, min(_CONTIG_DEFAULT_IO_THREADS, 256 // w))
 
 
 def _advise_wfn_dontneed(handle, file_offset: int, byte_len: int) -> None:
@@ -309,6 +325,7 @@ def _contig_fill_local_band_slab(
     position_in_reads: np.ndarray,
     unfold_mode: bool,
     stripe_pool: ThreadPoolExecutor | None = None,
+    io_threads: int = _CONTIG_DEFAULT_IO_THREADS,
 ) -> np.ndarray:
     """Pure-POSIX/NumPy build of one local device's contiguous band slab."""
     n_reads = int(ibz_unique_sorted.size)
@@ -331,12 +348,14 @@ def _contig_fill_local_band_slab(
     max_step = max(1, _CONTIG_BAND_SUBBLOCK_BYTES // band_bytes)
     total_bytes = int(n_real) * band_bytes
 
+    n_thr = max(1, int(io_threads))
     if (
         stripe_pool is not None
+        and n_thr > 1
         and n_real >= 2
         and total_bytes >= _CONTIG_PARALLEL_MIN_BYTES
     ):
-        sub_step = max(1, min(max_step, -(-n_real // _CONTIG_DEFAULT_IO_THREADS)))
+        sub_step = max(1, min(max_step, -(-n_real // n_thr)))
         futs = []
         try:
             for rel_b0 in range(0, n_real, sub_step):
@@ -439,8 +458,9 @@ def _contig_read_plan_worker(
             seen.add(key)
             unique_keys.append(key)
 
+    n_thr = max(1, int(io_threads))
     max_real = max((n_real for _, n_real, _ in unique_keys), default=0)
-    use_pool = int(io_threads) > 1 and max_real >= 2
+    use_pool = n_thr > 1 and max_real >= 2
     built: dict[tuple[int, int, int], np.ndarray] = {}
     if use_pool and stripe_pool is not None:
         for key in unique_keys:
@@ -459,10 +479,11 @@ def _contig_read_plan_worker(
                 position_in_reads=position_in_reads,
                 unfold_mode=unfold_mode,
                 stripe_pool=stripe_pool,
+                io_threads=n_thr,
             )
     elif use_pool:
         with ThreadPoolExecutor(
-            max_workers=min(int(io_threads), max_real),
+            max_workers=min(n_thr, max_real),
             thread_name_prefix="wfn-pread",
         ) as local_pool:
             for key in unique_keys:
@@ -481,6 +502,7 @@ def _contig_read_plan_worker(
                     position_in_reads=position_in_reads,
                     unfold_mode=unfold_mode,
                     stripe_pool=local_pool,
+                    io_threads=n_thr,
                 )
     else:
         for key in unique_keys:
@@ -499,6 +521,7 @@ def _contig_read_plan_worker(
                 position_in_reads=position_in_reads,
                 unfold_mode=unfold_mode,
                 stripe_pool=None,
+                io_threads=n_thr,
             )
 
     used_once: set[tuple[int, int, int]] = set()
@@ -630,6 +653,7 @@ class _WfnContigBandPrefetcher:
             ibz_unique_sorted=self._ibz_unique_sorted,
             position_in_reads=self._position_in_reads,
             unfold_mode=self._unfold,
+            io_threads=_contig_io_threads(),
             stripe_pool=self._loader._ensure_contig_io_pool(),
         )
         self._in_flight = fut
@@ -1047,15 +1071,16 @@ class WfnLoader:
         self._gvecs_raw_override = value
 
     def _ensure_contig_io_pool(
-        self, io_threads: int = _CONTIG_DEFAULT_IO_THREADS,
+        self, io_threads: int | None = None,
     ) -> ThreadPoolExecutor | None:
         """Lazily create and reuse a persistent stripe pread worker pool on this loader."""
-        if int(io_threads) <= 1 or getattr(self, "_closed", False):
+        n_thr = _contig_io_threads() if io_threads is None else max(1, int(io_threads))
+        if n_thr <= 1 or getattr(self, "_closed", False):
             return None
         pool = getattr(self, "_contig_io_pool", None)
         if pool is None:
             pool = ThreadPoolExecutor(
-                max_workers=int(io_threads),
+                max_workers=n_thr,
                 thread_name_prefix="wfn-pread",
             )
             self._contig_io_pool = pool
@@ -1918,32 +1943,55 @@ class WfnLoader:
             return self._gvecs_cache[key]
 
         k_idxs, unfold = self._resolve_k(k)
+        sym = self._ensure_sym() if unfold else None
 
-        if not unfold:
-            rows = []
-            for ik in k_idxs:
-                rows.append(self.get_gvec_nk(int(ik)))
-        else:
-            from symmetry_maps import unfold_reciprocal_carriers
+        # On P > 1 with >1 unique IBZ k-point, fetch the full IBZ G-table ONCE via
+        # _broadcast_gvecs_all_rank0() instead of up to N_k serial HDF5 open/close +
+        # rank-0 KV broadcasts inside get_gvec_nk().
+        _temp_gvecs_override = False
+        if (
+            self._gvecs_raw_override is None
+            and self._mesh is not None
+            and int(jax.process_count()) > 1
+        ):
+            if not unfold:
+                ibz_needed = k_idxs
+            else:
+                ibz_needed = np.asarray(sym.irr_idx_k, dtype=np.int32)[k_idxs]
+            if int(np.unique(ibz_needed).size) > 1:
+                self.sync_read_staging()
+                self._gvecs_raw_override = self._broadcast_gvecs_all_rank0()
+                _temp_gvecs_override = not bool(cache)
 
-            sym = self._ensure_sym()
-            rows = []
-            for nk in k_idxs:
-                # Inlines the former ``sym.get_gvecs_kfull`` body — see
-                # the unfold derivation in ``test_wfn_loader_eager.py``
-                # ``test_gvecs_full_bz_matches_legacy``.  Each full-BZ k
-                # rotates its IBZ-source G-list by ``sym_krep`` and
-                # subtracts the BGW umklapp ``kg0``.
-                nk_int = int(nk)
-                sym_idx = int(sym.sym_idx_k[nk_int])
-                kbar = int(sym.irr_idx_k[nk_int])
-                sym_krep, _, _ = sym.operation_rows(sym_idx)
-                sym_krep = np.asarray(sym_krep, dtype=np.int32)
-                k_gvecs = self.get_gvec_nk(kbar)
-                Gkk = sym.get_umklapp_vector(
-                    self, nk_int, sym_idx, kbar, sym_krep)
-                rows.append(unfold_reciprocal_carriers(
-                    sym_krep, k_gvecs, Gkk))
+        try:
+            if not unfold:
+                rows = []
+                for ik in k_idxs:
+                    rows.append(self.get_gvec_nk(int(ik)))
+            else:
+                from symmetry_maps import unfold_reciprocal_carriers
+
+                rows = []
+                for nk in k_idxs:
+                    # Inlines the former ``sym.get_gvecs_kfull`` body — see
+                    # the unfold derivation in ``test_wfn_loader_eager.py``
+                    # ``test_gvecs_full_bz_matches_legacy``.  Each full-BZ k
+                    # rotates its IBZ-source G-list by ``sym_krep`` and
+                    # subtracts the BGW umklapp ``kg0``.
+                    nk_int = int(nk)
+                    sym_idx = int(sym.sym_idx_k[nk_int])
+                    kbar = int(sym.irr_idx_k[nk_int])
+                    sym_krep, _, _ = sym.operation_rows(sym_idx)
+                    sym_krep = np.asarray(sym_krep, dtype=np.int32)
+                    k_gvecs = self.get_gvec_nk(kbar)
+                    Gkk = sym.get_umklapp_vector(
+                        self, nk_int, sym_idx, kbar, sym_krep)
+                    rows.append(unfold_reciprocal_carriers(
+                        sym_krep, k_gvecs, Gkk))
+        finally:
+            if _temp_gvecs_override:
+                self._gvecs_raw_override = None
+                self._parent_g_host_cache = None
 
         # ``ngkmax=self.ngkmax`` (the FILE's max), not max(len(rows)):
         # an explicit k-subset may not contain the widest k, but every
@@ -2608,6 +2656,7 @@ class WfnLoader:
                 ibz_unique_sorted=ibz_unique_sorted,
                 position_in_reads=position_in_reads,
                 unfold_mode=bool(unfold),
+                io_threads=_contig_io_threads(),
                 stripe_pool=self._ensure_contig_io_pool(),
             )
         except BaseException as exc:

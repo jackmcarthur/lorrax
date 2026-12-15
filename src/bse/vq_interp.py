@@ -1108,42 +1108,90 @@ def _prepare_ibz_plan(zx, GS):
             raise ValueError(f"prepare_coarse: qfr_full shape {qfr_full.shape} != ({nq_full}, 3)")
         return None
 
-    # Verify S_all[s] @ q_irr[p] == qfr_full[q] (mod Z^3) and build exact G_p lookup.
+    # Verify S_all[s] @ q_irr[p] == qfr_full[q] (mod Z^3) and build exact G_p lookup
+    # via vectorized integer-key packing + np.searchsorted (bit-identical first-seen order).
     nG = int(GS.shape[1])
-    GS_f = GS.astype(np.float64)
-    g_lut = {tuple(int(x) for x in GS[:, g]): g for g in range(nG)}
-    g_list = [GS[:, g].astype(np.int64) for g in range(nG)]
-    slot_map = np.empty((nq_full, nG), dtype=np.int32)
-    for q in range(nq_full):
-        p = int(irr_idx[q])
-        s = int(sym_idx[q])
-        if s < 0 or s >= S_all.shape[0]:
-            if is_ibz_zeta:
-                raise ValueError(f"prepare_coarse: sym_idx[{q}]={s} out of range")
-            return None
-        diff = S_all[s] @ q_irr_use[p] - qfr_full[q]
-        if np.max(np.abs(diff - np.rint(diff))) > 1e-10:
-            if is_ibz_zeta:
-                raise ValueError(
-                    f"prepare_coarse: symmetry map mismatch at full q={q} "
-                    f"(p={p}, s={s}, diff={diff.tolist()}).")
-            return None
-        Gp_f = (S_all_inv[s] @ (qfr_full[q][:, None] + GS_f)) - q_irr_use[p][:, None]
-        Gp = np.rint(Gp_f).astype(np.int64)
-        if np.max(np.abs(Gp_f - Gp)) > 1e-10:
-            if is_ibz_zeta:
-                raise ValueError(f"prepare_coarse: non-integer G_p at q={q}")
-            return None
-        for g in range(nG):
-            gt = (int(Gp[0, g]), int(Gp[1, g]), int(Gp[2, g]))
-            idx_g = g_lut.get(gt)
-            if idx_g is None:
-                idx_g = len(g_list)
-                g_lut[gt] = idx_g
-                g_list.append(Gp[:, g])
-            slot_map[q, g] = idx_g
+    GS_i64 = np.asarray(GS, dtype=np.int64)
+    GS_f = GS_i64.astype(np.float64)
+    bad_s = np.flatnonzero((sym_idx < 0) | (sym_idx >= S_all.shape[0]))
+    if bad_s.size:
+        q0 = int(bad_s[0])
+        if is_ibz_zeta:
+            raise ValueError(f"prepare_coarse: sym_idx[{q0}]={int(sym_idx[q0])} out of range")
+        return None
+    diff_all = np.einsum("qij,qj->qi", S_all[sym_idx], q_irr_use[irr_idx]) - qfr_full
+    diff_err = np.max(np.abs(diff_all - np.rint(diff_all)), axis=1)
+    bad_d = np.flatnonzero(diff_err > 1e-10)
+    if bad_d.size:
+        q0 = int(bad_d[0])
+        if is_ibz_zeta:
+            raise ValueError(
+                f"prepare_coarse: symmetry map mismatch at full q={q0} "
+                f"(p={int(irr_idx[q0])}, s={int(sym_idx[q0])}, diff={diff_all[q0].tolist()}).")
+        return None
+    SG_all = np.einsum("sij,jg->sig", S_all_inv, GS_f)  # (n_sym, 3, nG)
+    q_shift = np.einsum("qij,qj->qi", S_all_inv[sym_idx], qfr_full) - q_irr_use[irr_idx]  # (nq_full, 3)
+    Gp_f_all = SG_all[sym_idx] + q_shift[:, :, None]  # (nq_full, 3, nG)
+    Gp_all = np.rint(Gp_f_all).astype(np.int64)
+    non_int = np.flatnonzero(np.max(np.abs(Gp_f_all - Gp_all), axis=(1, 2)) > 1e-10)
+    if non_int.size:
+        if is_ibz_zeta:
+            raise ValueError(f"prepare_coarse: non-integer G_p at q={int(non_int[0])}")
+        return None
 
-    GS_ext = np.ascontiguousarray(np.stack(g_list, axis=1), dtype=np.int64)
+    # Pack 3-integer Miller keys into int64 (safe whenever span product < 2^62) and
+    # resolve slots via np.searchsorted while preserving exact first-seen extension order.
+    if nq_full == 0 or nG == 0:
+        slot_map = np.empty((nq_full, nG), dtype=np.int32)
+        GS_ext = np.ascontiguousarray(GS_i64, dtype=np.int64)
+    else:
+        gp_flat = np.ascontiguousarray(np.transpose(Gp_all, (0, 2, 1))).reshape(-1, 3)  # (nq_full*nG, 3)
+        gs_t = np.ascontiguousarray(GS_i64.T)  # (nG, 3)
+        mins = np.minimum(gs_t.min(axis=0), gp_flat.min(axis=0))
+        maxs = np.maximum(gs_t.max(axis=0), gp_flat.max(axis=0))
+        spans = (maxs - mins + 1).astype(np.int64)
+        can_pack = (
+            int(spans[0]) > 0 and int(spans[1]) > 0 and int(spans[2]) > 0
+            and int(spans[0]) * int(spans[1]) * int(spans[2]) < (1 << 62)
+        )
+        if can_pack:
+            s1, s2 = int(spans[1]), int(spans[2])
+            gs_keys = ((gs_t[:, 0] - mins[0]) * s1 + (gs_t[:, 1] - mins[1])) * s2 + (gs_t[:, 2] - mins[2])
+            gp_keys = ((gp_flat[:, 0] - mins[0]) * s1 + (gp_flat[:, 1] - mins[1])) * s2 + (gp_flat[:, 2] - mins[2])
+            order_gs = np.argsort(gs_keys, kind="stable")
+            sorted_gs = gs_keys[order_gs]
+            pos = np.searchsorted(sorted_gs, gp_keys)
+            in_gs = (pos < nG) & (sorted_gs[np.minimum(pos, nG - 1)] == gp_keys)
+            slot_flat = np.empty(gp_keys.size, dtype=np.int32)
+            slot_flat[in_gs] = order_gs[pos[in_gs]].astype(np.int32)
+            miss_idx = np.flatnonzero(~in_gs)
+            if miss_idx.size:
+                miss_keys = gp_keys[miss_idx]
+                _, first_pos, inv = np.unique(miss_keys, return_index=True, return_inverse=True)
+                first_order = np.argsort(first_pos, kind="stable")
+                rank_of_uniq = np.empty(first_order.size, dtype=np.int32)
+                rank_of_uniq[first_order] = np.arange(first_order.size, dtype=np.int32)
+                slot_flat[miss_idx] = np.int32(nG) + rank_of_uniq[inv]
+                new_G = gp_flat[miss_idx[first_pos[first_order]]].T
+                GS_ext = np.ascontiguousarray(np.concatenate([GS_i64, new_G], axis=1), dtype=np.int64)
+            else:
+                GS_ext = np.ascontiguousarray(GS_i64, dtype=np.int64)
+            slot_map = slot_flat.reshape(nq_full, nG)
+        else:
+            # Overflow-safe fallback for extreme synthetic Miller spans (>= 2^62).
+            g_lut = {tuple(int(x) for x in GS_i64[:, g]): g for g in range(nG)}
+            g_list = [GS_i64[:, g] for g in range(nG)]
+            slot_flat = np.empty(gp_flat.shape[0], dtype=np.int32)
+            for idx_flat, row in enumerate(gp_flat):
+                gt = (int(row[0]), int(row[1]), int(row[2]))
+                idx_g = g_lut.get(gt)
+                if idx_g is None:
+                    idx_g = len(g_list)
+                    g_lut[gt] = idx_g
+                    g_list.append(row)
+                slot_flat[idx_flat] = idx_g
+            slot_map = slot_flat.reshape(nq_full, nG)
+            GS_ext = np.ascontiguousarray(np.stack(g_list, axis=1), dtype=np.int64)
     parent_full_rows = np.empty(nq_irr, dtype=np.int32)
     for p in range(nq_irr):
         hits = np.flatnonzero((irr_idx == p) & (sym_idx == 0))
@@ -2508,6 +2556,19 @@ def refit_window_view(zx, band_range, log_fn=log.debug,
 #: guard-band warning has used since the Si degeneracy root-cause, and for a
 #: related reason.
 REFIT_N_GUARD_DEFAULT = 4
+REFIT_R_CHUNK_MAX = 2048
+
+
+def _cap_refit_r_chunk(r_chunk: int, n_rtot: int, nk: int, nb: int,
+                       n_band: int, room_bytes: float) -> int:
+    """Cap ``refit_r_chunk`` from live device room so replicated ``rho(k,m,n,r)`` fits <= 10% room."""
+    r_req = max(1, min(int(r_chunk), REFIT_R_CHUNK_MAX, max(1, int(n_rtot))))
+    room_f = float(room_bytes) if isinstance(room_bytes, (int, float, np.integer, np.floating)) else 0.0
+    if room_f <= 0.0:
+        return r_req
+    rho_per_r = max(1, int(nk) * int(nb) * max(1, int(n_band)) * 16)
+    r_fit = max(1, int(0.10 * room_f // rho_per_r))
+    return max(1, min(r_req, r_fit))
 
 
 def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
@@ -2788,9 +2849,17 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
         # lifting this second source would change both the spin dimension and
         # the fitted nodal gauge underneath the refit.
         bispinor=False)
+    from common.gpu_utils import shared_device_room
+    _refit_room = shared_device_room("bse.refit_r_chunk")
+    n_band_eff = max(1, min(int(band_carrier), int(nb)))
+    r_chunk_eff = _cap_refit_r_chunk(
+        int(r_chunk), int(n_rtot), int(nk), int(nb), n_band_eff, _refit_room)
+    if r_chunk_eff < int(r_chunk):
+        log_fn(f"  [refit] capping r_chunk {int(r_chunk)} -> {r_chunk_eff} "
+               f"(nk={nk}, nb={nb}, n_band={n_band_eff}, room={float(_refit_room) / 1e9:.2f} GB)")
     r_chunk_ranges = tuple(
-        (r0, min(r0 + int(r_chunk), n_rtot))
-        for r0 in range(0, n_rtot, int(r_chunk)))
+        (r0, min(r0 + int(r_chunk_eff), n_rtot))
+        for r0 in range(0, n_rtot, int(r_chunk_eff)))
 
     # The nodal rows are a least-squares fit, not an orthonormal projection,
     # so ‖c‖² carries no residual; the full-r residual is measured during the
@@ -2813,7 +2882,7 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
             "basis": basis, "psi_source": psi_source, "wfn": wfn,
             "meta": meta, "sym": sym, "k_frac": k_frac,
             "r_chunk_ranges": r_chunk_ranges, "n_rtot": n_rtot,
-            "r_chunk": int(r_chunk), "galerkin_rel": gal,
+            "r_chunk": int(r_chunk_eff), "galerkin_rel": gal,
             "galerkin_rel_zeta": gal_zeta,
             "rank": rank,
             "distrib_la_batched_route": _distrib_la_batched_route,

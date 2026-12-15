@@ -427,6 +427,10 @@ class DiskPoleStore:
         return isinstance(exc, OSError) or exc is self._scratch.worker_err
 
     @property
+    def scratch_dir(self) -> str:
+        return self._scratch.scratch_dir
+
+    @property
     def posix_write_active(self) -> bool:
         return bool(self._open_for_write and not self._released and self._scratch.fd is not None and not self._scratch.closed)
 
@@ -1628,9 +1632,21 @@ def _disk_radix_tail_boundaries(
         g_mm = _coll.all_gather_processes(np.asarray([mn_l, mx_l], dtype=np.int64))
         return int(np.min(g_mm[:, 0])), int(np.max(g_mm[:, 1]))
 
+    def _allreduce_sum_h16(arr: np.ndarray) -> np.ndarray:
+        """Allreduce-SUM the 512 KiB 16-bit histogram without O(P) all-gather."""
+        h_loc = np.ascontiguousarray(np.asarray(arr, dtype=np.int64).reshape(65536))
+        world = int(_coll.process_count())
+        if world <= 1:
+            return h_loc
+        if (getattr(store, "mesh_xy", None) is not None
+                and int(jax.local_device_count()) == 1
+                and int(store.mesh_xy.devices.size) == world):
+            return np.asarray(_coll.psum_replicate(h_loc, store.mesh_xy), dtype=np.int64)
+        return np.sum(_coll.all_gather_processes(h_loc), axis=0, dtype=np.int64)
+
     if hist16_loc is not None:
-        all_h16 = _coll.all_gather_processes(np.asarray(hist16_loc, dtype=np.int64).reshape(65536))
-        hist16_glob = np.sum(all_h16, axis=0, dtype=np.int64)
+        h16_local = np.ascontiguousarray(np.asarray(hist16_loc, dtype=np.int64).reshape(65536))
+        hist16_glob = _allreduce_sum_h16(h16_local)
         n_valid_global = int(np.sum(hist16_glob, dtype=np.int64))
         budget = n_valid_global // int(tail_divisor)
         if n_valid_global <= 0 or budget <= 0:
@@ -1683,18 +1699,21 @@ def _disk_radix_tail_boundaries(
         if n_valid_global <= 0 or budget <= 0:
             return dict(n_valid_global=n_valid_global, budget=budget, lower_key=0, upper_key=0,
                         use_le=False, use_ge=False, min_key=min_key, max_key=max_key)
-        all_h16 = _coll.all_gather_processes(h16_loc)
-        hist16_glob = np.sum(all_h16, axis=0, dtype=np.int64)
+        h16_local = h16_loc
+        hist16_glob = _allreduce_sum_h16(h16_local)
 
     csum16 = np.cumsum(hist16_glob)
     b0 = int(np.searchsorted(csum16, budget, side="left"))
     lt0 = int(csum16[b0 - 1]) if b0 > 0 else 0
-    rem0, pref0, loc_cnt0, last_h0_b0 = budget - lt0, b0, int(np.max(all_h16[:, b0])), int(hist16_glob[b0])
-
     target1 = n_valid_global - budget + 1
     b1 = int(np.searchsorted(csum16, target1, side="left"))
     lt1 = int(csum16[b1 - 1]) if b1 > 0 else 0
-    rem1, pref1, loc_cnt1 = target1 - lt1, b1, int(np.max(all_h16[:, b1]))
+    # 2-scalar bucket max over processes (16 B/rank vs 512 KiB/rank * P all-gather).
+    b_max = _coll.all_gather_processes(
+        np.asarray([int(h16_local[b0]), int(h16_local[b1])], dtype=np.int64)
+    )
+    rem0, pref0, loc_cnt0, last_h0_b0 = budget - lt0, b0, int(np.max(b_max[:, 0])), int(hist16_glob[b0])
+    rem1, pref1, loc_cnt1 = target1 - lt1, b1, int(np.max(b_max[:, 1]))
 
     ext0: list[tuple[np.ndarray, int]] | None = None
     ext1: list[tuple[np.ndarray, int]] | None = None

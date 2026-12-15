@@ -706,33 +706,40 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     include_c_in_base = not (b_host_staged or selected_source in ('host_passes', 'device_passes'))
     base_sel = base_with_b if include_c_in_base else base_no_b
 
-    # Size G-tile after b_host_staged is resolved: 1-q V_q uses 1 q per step and
-    # _b_bh's 4/sqrt(P) all-gather/GEMM intermediates, allowing much wider balanced G-tiles.
+    # Size G-tile after b_host_staged is resolved: unify face-layout pricing across
+    # both 1-q host V_q and resident face paths (including Q=1 at high P) so _b_bh's
+    # 4 * (mu / px) all-gather/GEMM intermediates are NEVER omitted when scaling up P.
+    # Face ZStore only requires g_tile % py == 0 (never inflated to P = px * py), and
+    # balancing n_Gt = ceil(N_G / g_max) eliminates tiny tail G-tiles.
     will_1q_v = bool(
         can_spill_b and (b_host_staged or (vq_will_1q and force_source != 'resident'))
     )
-    if will_1q_v:
-        _mshape = getattr(mesh_xy, "shape", None)
-        px = (
-            max(1, int(_mshape["x"]))
-            if (isinstance(_mshape, Mapping) and "x" in _mshape)
-            else max(1, math.isqrt(P_))
-        )
-        per_g = 3.0 * _c128(1, mu, 1, shard=P_) + 4.0 * _c128(1, mu, 1, shard=px)
-        g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
-        g_max = min(
-            int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_)),
-            math.ceil(N_G / P_) * P_,
-        )
-        n_Gt = math.ceil(N_G / g_max)
-        g_tile = math.ceil(math.ceil(N_G / n_Gt) / P_) * P_
+    _mshape = getattr(mesh_xy, "shape", None)
+    px = (
+        max(1, int(_mshape["x"]))
+        if (isinstance(_mshape, Mapping) and "x" in _mshape)
+        else max(1, math.isqrt(P_))
+    )
+    py = (
+        max(1, int(_mshape["y"]))
+        if (isinstance(_mshape, Mapping) and "y" in _mshape)
+        else max(1, P_ // max(1, px))
+    )
+    q_g_eff = 1 if will_1q_v else (Q if factor_on_face else Q_pad)
+    if factor_on_face or will_1q_v:
+        per_g = 3.0 * _c128(q_g_eff, mu, 1, shard=P_) + 4.0 * _c128(1, mu, 1, shard=px)
+        g_align = py
     else:
-        q_g_eff = Q if factor_on_face else Q_pad
         per_g = 6.0 * _c128(q_g_eff, mu, 1, shard=P_)
-        g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
-        g_tile = int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_))
-        g_tile = min(g_tile, math.ceil(N_G / P_) * P_)
-        n_Gt = math.ceil(N_G / g_tile)
+        g_align = P_
+    g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
+    g_max = min(
+        int(max(g_align, (g_cap // max(per_g, 1.0)) // g_align * g_align)),
+        math.ceil(N_G / g_align) * g_align,
+    )
+    n_Gt = math.ceil(N_G / g_max)
+    g_tile = math.ceil(math.ceil(N_G / n_Gt) / g_align) * g_align
+    n_Gt = math.ceil(N_G / g_tile)
 
     def _resolve_tier_and_store(g_tile_cur: int, n_Gt_cur: int):
         n_r_passes_l = 1
@@ -869,10 +876,12 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     (sel, br, hwm, eff_host_budget, store, placement,
      n_r_passes, r_pass_bands, psi_host_bytes) = _resolve_tier_and_store(g_tile, n_Gt)
     if placement == 'disk':
-        # Cap disk-ZStore g_tile so each 1-q face ZStore.read_tile slab stays
+        # Cap disk-ZStore g_tile so each 1-q face ZStore.read_tile GPU/H2D slab stays
         # <= kReadRetainBudget (256 MiB/rank), avoiding repeated synchronous
-        # cudaMallocHost/cudaFreeHost stalls and reducing peak HBM.  Preserve
-        # strict P_-divisibility so g_tile % py == 0 always holds on the mesh.
+        # cudaMallocHost/cudaFreeHost stalls and reducing peak HBM.  ZDiskSpill's
+        # read coalescer (k_gt in _slab_io_contig.py) is decoupled from this 256 MiB
+        # per-tile cap and independently coalesces up to 1 GiB when atom_bytes < 8 MiB.
+        # Preserve strict P_-divisibility so g_tile % py == 0 always holds on the mesh.
         mu_slots = max(mu, sel['n_batch'] * sel['b'])
         per_g_read = _c128(1, mu_slots, 1, shard=P_)
         max_g_read = int(_ZSTORE_DISK_READ_RETAIN_BYTES // max(per_g_read, 1.0))

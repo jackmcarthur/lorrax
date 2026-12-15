@@ -435,14 +435,11 @@ def lu_workspace_model(n, px, py, itemsize=_LU_ITEM, room=None):
     local = side // px
     one = mb == local
     # Relabeled cuSOLVERMp 0.9.1 minimum chunked workspace (mb < 1024):
-    # getrf ~ 2.5*(L+mb)*mb*16 + getrs(1 blk) ~ 2.5*(L+mb)*1024*16 -> bounded by
-    # 2.8*(L+mb)*(mb+1024)*16 = 11.2 * (L+mb) * 0.25*(mb+1024) * 16 (measured
-    # 0.90 GB at L=10868,mb=988; 0.90..1.88 GB at L=21728,mb=224..1023 on A100).
-    relabeled_unit = (
-        (local + mb) * nb * _LU_ITEM
-        if nb <= 256 else
-        (local + mb) * (0.25 * (nb + 1024)) * _LU_ITEM
-    )
+    # smooth C^0 panel factor across nb = 256 -> 257: equals nb for nb <= 256 and
+    # rises linearly from 256 at nb=256 to 512 at nb=1024 (500 at nb=988, bounding
+    # measured 0.90 GB at L=10868,mb=988 and 1.88 GB at L=21728,mb=988..1023 on A100).
+    panel_eff = float(nb) if nb <= 256 else 256.0 + (float(nb) - 256.0) / 3.0
+    relabeled_unit = (local + mb) * panel_eff * _LU_ITEM
     name, unit = (_lu_one_tile_unit(side, px, py) if one
                   else ("solve_lu relabeled", relabeled_unit))
     term = memory.vendor(leg_for_platform("CUDA"), "cusolvermp", name, local, px * py, _LU_ITEM, unit=unit)
@@ -577,13 +574,25 @@ def eigh_stack_bytes(plan, shape, dtype, phase="all") -> int:
     plus its provider's workspace query).  ``phase`` is the one the plan runs (``Plan`` line
     ``phase = ...``): "first" for an eager call, whose retries price their own program, "all"
     for a stack traced in a caller's program.  Every rank computes the same figure."""
-    from distrib_la.plan import ROUTE_BATCH_RESHARD, _gathered_admitted, _stack_bytes
+    from distrib_la.plan import (
+        BATCH_EIGH_BASE_TILES, BATCH_EIGH_TILES, ROUTE_BATCH_RESHARD,
+        _gathered_admitted, _stack_bytes,
+    )
+    import math
     nb, n = int(shape[0]), int(shape[-1])
-    ranks = int(plan.mesh.shape['x']) * int(plan.mesh.shape['y'])
+    px, py = int(plan.mesh.shape['x']), int(plan.mesh.shape['y'])
+    ranks = px * py
     if plan.batched_route == ROUTE_BATCH_RESHARD:
-        return (_stack_bytes('eigh', plan.mesh, nb, n, dtype, 1, phase,
-                             _gathered_admitted(plan.mesh, (n, n), dtype, plan.budget_bytes))
-                + local_eigh_workspace(plan.mesh, -(-nb // ranks), n, dtype, batched=True))
+        share = -(-nb // ranks)
+        local_ws = int(local_eigh_workspace(plan.mesh, share, n, dtype, batched=True))
+        base = int(_stack_bytes('eigh', plan.mesh, nb, n, dtype, 1, phase,
+                                _gathered_admitted(plan.mesh, (n, n), dtype, plan.budget_bytes)))
+        if local_ws > 0:
+            tile = math.lcm(px, py)
+            n_pad = -(-n // tile) * tile
+            solver_tiles = (BATCH_EIGH_TILES - BATCH_EIGH_BASE_TILES) * share * n_pad * n_pad * np.dtype(dtype).itemsize
+            base = max(0, base - solver_tiles)
+        return base + local_ws
     return plan.mesh_bytes('eigh', nb, n, dtype, phase)
 
 

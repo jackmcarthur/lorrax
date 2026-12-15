@@ -1652,10 +1652,228 @@ def _check_kgrid(kgrid, backend: str) -> tuple[int, int, int]:
     return kg
 
 
-def _mathdx_common() -> dict:
+_PREWARM_COORD_LOCK = threading.Lock()
+_PREWARM_PENDING: dict[str, tuple[tuple[int, ...], int]] = {}
+_PREWARM_DONE: set[str] = set()
+
+
+def _cubin_cache_locality(cache: str) -> tuple[bool, int, int, str]:
+    """Return ``(is_shared, eff_rank, eff_world, scope_suffix)`` for ``cache``.
+
+    - On shared filesystems (Lustre/GPFS/NFS/etc.) or single-node runs, returns
+      ``(True, global_rank, process_count, "")`` so one global leader seeds and
+      global ranks ``0..min(P, K)-1`` partition prewarm targets.
+    - On multi-node runs where ``cache`` resides on a node-local filesystem
+      (e.g. ``/tmp`` ``tmpfs``), scopes seeding and prewarm partitioning per
+      node using ``(local_rank, local_size, "|<hostname>")`` so every node
+      populates its own node-local cache without stalling on remote nodes.
+    """
+    import os
+    import socket
+
+    n_proc = max(1, int(jax.process_count()))
+    g_rank = int(jax.process_index())
+    if n_proc <= 1:
+        return True, 0, 1, ""
+    is_shared = True
+    try:
+        from file_io._rank_local_scratch import _SHARED_FS_TYPES, fstype_of_path
+        ft = fstype_of_path(cache)
+        if ft:
+            is_shared = ft in _SHARED_FS_TYPES
+    except Exception:  # noqa: BLE001
+        is_shared = True
+    if is_shared:
+        return True, g_rank, n_proc, ""
+
+    local_rank: int | None = None
+    for var in ("SLURM_LOCALID", "PMI_LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK", "MV2_COMM_WORLD_LOCAL_RANK"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            try:
+                local_rank = int(raw)
+                break
+            except ValueError:
+                pass
+    local_size: int | None = None
+    for var in ("SLURM_NTASKS_PER_NODE", "PMI_LOCAL_SIZE", "OMPI_COMM_WORLD_LOCAL_SIZE", "MV2_COMM_WORLD_LOCAL_SIZE"):
+        raw = os.environ.get(var, "").strip()
+        if raw:
+            try:
+                val = int(raw.split("(")[0].split(",")[0])
+                if val >= 1:
+                    local_size = val
+                    break
+            except ValueError:
+                pass
+    if local_size is None:
+        raw_tasks = os.environ.get("SLURM_TASKS_PER_NODE", "").strip()
+        if raw_tasks:
+            try:
+                val = int(raw_tasks.split("(")[0].split(",")[0])
+                if val >= 1:
+                    local_size = val
+            except ValueError:
+                pass
+    nnodes = 1
+    raw_nn = os.environ.get("SLURM_NNODES", os.environ.get("SLURM_JOB_NUM_NODES", "")).strip()
+    if raw_nn:
+        try:
+            nnodes = max(1, int(raw_nn))
+        except ValueError:
+            nnodes = 1
+    if local_rank is not None and (
+        (local_size is not None and local_size < n_proc) or nnodes > 1
+    ):
+        eff_world = max(1, min(n_proc, local_size if local_size is not None else max(1, n_proc // nnodes)))
+        eff_rank = max(0, min(eff_world - 1, local_rank))
+        return False, eff_rank, eff_world, f"|{socket.gethostname()}"
+    return True, g_rank, n_proc, ""
+
+
+def _prewarm_kv_client():
+    """Return the live JAX distributed KV client when ``process_count() > 1``, else ``None``."""
+    try:
+        if int(jax.process_count()) <= 1:
+            return None
+        from jax._src.distributed import global_state
+        return getattr(global_state, "client", None)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _drain_rtc_prewarm() -> None:
+    """Drain this process's local C++ RTC prewarm pool (best-effort, non-fatal)."""
+    try:
+        from ffi.common import ffi_loader
+        lib = ffi_loader.loaded_lib("CUDA")
+        if lib is None:
+            lib = ffi_loader.get_lib("CUDA")
+        fn = getattr(lib, "lrx_kconv_prewarm_drain", None)
+        if fn is not None:
+            fn()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _prewarm_scope_digest(*parts) -> str:
+    import hashlib
+    return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _register_prewarm_coordination(
+    scope_key: str,
+    leader_ranks: tuple[int, ...],
+    *,
+    drain_fn=None,
+    my_rank: int | None = None,
+) -> str | None:
+    """Register a P > 1 cold-cache KV-store coordination token for prewarm leaders.
+
+    Zero-overhead no-op at ``P == 1`` or when no distributed KV client is active.
+    Leader ranks drain their local NVRTC ``PrewarmPool`` asynchronously on a daemon
+    thread and signal completion in the JAX coordination KV store; follower ranks
+    later wait on that key via :func:`wait_prewarm_ready` (0 Lustre MDS RPCs while
+    leaders compile) and hit ``disk_load`` on try #1.
+    """
+    if int(jax.process_count()) <= 1 or not leader_ranks:
+        return None
+    client = _prewarm_kv_client()
+    if client is None:
+        return None
+    leaders = tuple(sorted({int(r) for r in leader_ranks}))
+    rank = int(jax.process_index()) if my_rank is None else int(my_rank)
+    kv_key = f"lorrax/ffi/prewarm/{scope_key}"
+    with _PREWARM_COORD_LOCK:
+        if kv_key in _PREWARM_DONE or kv_key in _PREWARM_PENDING:
+            return kv_key
+        _PREWARM_PENDING[kv_key] = (leaders, rank)
+    if rank in leaders:
+        n_leaders = len(leaders)
+        drain = _drain_rtc_prewarm if drain_fn is None else drain_fn
+
+        def _notify_leader() -> None:
+            try:
+                drain()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                try:
+                    from ffi.common.broadcast import _arrive
+                    _arrive(client, kv_key, n_leaders)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(
+            target=_notify_leader,
+            name="lorrax-prewarm-coord",
+            daemon=True,
+        ).start()
+    return kv_key
+
+
+def wait_prewarm_ready(*, timeout_ms: int = 120_000, drain_fn=None) -> int:
+    """Wait on KV-store completion for any pending P > 1 NVRTC prewarm leaders.
+
+    Zero-overhead no-op at ``P == 1`` or when no prewarm coordination tokens are
+    pending. Follower ranks block purely on ``wait_for_key`` (0 Lustre MDS RPCs)
+    until leader ranks finish draining their NVRTC prewarm pool, then proceed to
+    ``disk_load`` on try #1 without ``.cubin.lock`` spin storms.
+    """
+    if int(jax.process_count()) <= 1:
+        return 0
+    with _PREWARM_COORD_LOCK:
+        pending = [
+            (k, leaders_and_rank)
+            for k, leaders_and_rank in _PREWARM_PENDING.items()
+            if k not in _PREWARM_DONE
+        ]
+        for k, _ in pending:
+            _PREWARM_PENDING.pop(k, None)
+    if not pending:
+        return 0
+    client = _prewarm_kv_client()
+    if client is None:
+        with _PREWARM_COORD_LOCK:
+            for k, _ in pending:
+                _PREWARM_DONE.add(k)
+        return 0
+    def _is_leader(entry) -> bool:
+        if isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[0], tuple):
+            return int(entry[1]) in entry[0]
+        return int(jax.process_index()) in entry
+
+    if any(_is_leader(entry) for _, entry in pending):
+        try:
+            (_drain_rtc_prewarm if drain_fn is None else drain_fn)()
+        except Exception:  # noqa: BLE001
+            pass
+    from ffi.common.broadcast import wait_for_key
+    waited = 0
+    for kv_key, _leaders_and_rank in pending:
+        try:
+            wait_for_key(
+                client, f"{kv_key}/complete", int(timeout_ms),
+                what=f"NVRTC prewarm ({kv_key})",
+            )
+            waited += 1
+        except Exception as exc:  # noqa: BLE001
+            import logging
+            logging.getLogger(__name__).debug(
+                "[ffi.fft] wait_prewarm_ready(%s) skipped: %s", kv_key, exc)
+        finally:
+            with _PREWARM_COORD_LOCK:
+                _PREWARM_DONE.add(kv_key)
+    return waited
+
+
+def _mathdx_common(*, wait_prewarm: bool = True) -> dict:
     """String attributes every mathdx handler takes (triggers node-local header staging)."""
     stage_nvrtc_headers()
-    return dict(mathdx_root=mathdx_root(), cubin_dir=cubin_cache_dir())
+    cdir = cubin_cache_dir()
+    if wait_prewarm:
+        wait_prewarm_ready()
+    return dict(mathdx_root=mathdx_root(), cubin_dir=cdir)
 
 
 def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
@@ -1677,13 +1895,13 @@ def _prewarm_mathdx(mesh: Mesh, kind: str, *ints: int) -> None:
         if fn is None:
             return
         dev = int(getattr(_local_mesh_dev(mesh), "local_hardware_id", 0) or 0)
-        common = _mathdx_common()
+        common = _mathdx_common(wait_prewarm=False)
         fn(dev, *(int(v) for v in call_ints), common["mathdx_root"].encode(), common["cubin_dir"].encode())
     except Exception:  # noqa: BLE001
         pass
 
 
-def prewarm_plane_fft(mesh: Mesh, nb: int, nc: int, rows: int) -> None:
+def prewarm_plane_fft(mesh: Mesh, nb: int, nc: int, rows: int, *, leader_rank: int | None = None) -> None:
     """Best-effort background NVRTC precompile of mathdx mode-10 plane FFT (CUDA-only)."""
     try:
         nb, nc = int(nb), int(nc)
@@ -1696,20 +1914,59 @@ def prewarm_plane_fft(mesh: Mesh, nb: int, nc: int, rows: int) -> None:
         have = _optin_smem_bytes()
         if have is None or plane_resident_bytes(nb, nc) > have:
             return
+        n_proc = int(jax.process_count())
+        if n_proc > 1:
+            cdir = cubin_cache_dir()
+            _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+            owner = 0 if leader_rank is None else (int(leader_rank) % eff_world)
+            try:
+                if eff_rank == owner:
+                    _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows)))
+            finally:
+                if leader_rank is None:
+                    scope = _prewarm_scope_digest("plane", nb, nc, max(1, int(rows)), host_tag)
+                    _register_prewarm_coordination(scope, (owner,), my_rank=eff_rank)
+            return
         _prewarm_mathdx(mesh, "plane", nb, nc, sb[0], sc[0], max(1, int(rows)))
     except Exception:  # noqa: BLE001
         pass
 
 
-def prewarm_bse_kgrid(mesh: Mesh, kgrid, ns: int = 1) -> None:
-    """Best-effort background NVRTC prewarm of BSE k-FFT/k-conv cubins at WFN open (CUDA-only)."""
+def prewarm_bse_kgrid(mesh: Mesh, kgrid, ns: int = 1, *, leader_partition: bool = True) -> None:
+    """Best-effort background NVRTC prewarm of BSE k-FFT/k-conv cubins at WFN open (CUDA-only).
+
+    At ``P > 1`` with ``leader_partition=True``, partitions the 2 BSE targets
+    (mode 5, mode 2) round-robin across leader ranks ``0..min(P, 2)-1`` (or per
+    node when the cubin cache is node-local) so non-leaders skip prewarm
+    completely and wait via the KV-store cold-cache coordination helper.
+    """
     try:
         kg = tuple(int(v) for v in kgrid)
-        if (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
+        if not (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
                 and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"):
-            stage_nvrtc_headers()
-            _prewarm_mathdx(mesh, "grid", 5, *kg, int(ns))
-            _prewarm_mathdx(mesh, "grid", 2, *kg, int(ns))
+            return
+        targets = (
+            ("grid", 5, *kg, int(ns)),
+            ("grid", 2, *kg, int(ns)),
+        )
+        n_proc = int(jax.process_count())
+        if n_proc > 1 and leader_partition:
+            cdir = cubin_cache_dir()
+            _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+            leaders = tuple(range(min(eff_world, len(targets))))
+            my_targets = [t for i, t in enumerate(targets) if (i % eff_world) == eff_rank]
+            try:
+                if my_targets:
+                    stage_nvrtc_headers()
+                    for t in my_targets:
+                        _prewarm_mathdx(mesh, *t)
+            finally:
+                scope = _prewarm_scope_digest("bse", kg, int(ns), host_tag)
+                _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
+            return
+        stage_nvrtc_headers()
+        for t in targets:
+            _prewarm_mathdx(mesh, *t)
     except Exception as exc:  # noqa: BLE001
         import logging
         logging.getLogger(__name__).debug("[ffi.fft] prewarm_bse_kgrid skipped: %s", exc)
@@ -1727,37 +1984,100 @@ def prewarm_gw_kgrid(
     plane_spec: tuple[int, int, int] | None = None,
     fourier_pair: tuple[int, int, int, int] | None = None,
 ) -> None:
-    """Best-effort background NVRTC precompile of GWJAX kconv + zeta cubins at WFN open (CUDA-only)."""
+    """Best-effort background NVRTC precompile of GWJAX kconv + zeta cubins at WFN open (CUDA-only).
+
+    At ``P > 1``, partitions independent prewarm targets (mode-10 plane FFT,
+    cuBLASDx pair, and per-branch kconv modes) round-robin across leader ranks
+    ``0..min(P, K)-1`` (or per node when the cubin cache is node-local) and
+    registers a KV-store cold-cache coordination token so follower ranks wait
+    with 0 Lustre MDS RPCs while leaders drain NVRTC compiles.
+    """
     try:
-        # Enqueue the slowest zeta-critical kernels (mode=10 plane FFT and
-        # LocalFourierPlan cuBLASDx pair, ~7-10 s each) FIRST as urgent tasks,
-        # immediately followed by kconv run (mode=1 & mode=6 urgent, then
-        # screening/sigma siblings). With 4 PrewarmPool workers per rank, all 4
-        # zeta cubins + all 6 screening/sigma siblings start compiling in
-        # parallel at t=0 across peer ranks with zero queue inversion.
+        n_proc = int(jax.process_count())
+        kg = tuple(int(v) for v in kgrid)
+        kconv_ok = (
+            len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
+            and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"
+        )
+        if n_proc <= 1:
+            if plane_spec is not None:
+                nb, nc, rows = (int(v) for v in plane_spec)
+                prewarm_plane_fft(mesh, nb, nc, rows)
+            if fourier_pair is not None:
+                n1, k1, n2, k2 = (int(v) for v in fourier_pair)
+                try:
+                    prewarm_fourier_pair(mesh, n1, k1, n2, k2, has_pre_k=True)
+                except TypeError:
+                    prewarm_fourier_pair(mesh, n1, k1, n2, k2)
+            if kconv_ok:
+                chi_flags = (
+                    ((1 | 2) if minimax else 0)
+                    | (4 if tangential else 0)
+                    | (8 if include_m7 else 0)
+                )
+                _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
+            return
+
+        # Seed cubin cache up front on every rank before target partitioning so
+        # no leader/follower AB-BA deadlock can form between seed_cubin_cache and
+        # wait_prewarm_ready.
+        cdir = cubin_cache_dir()
+        _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+        targets: list[tuple] = []
         if plane_spec is not None:
             nb, nc, rows = (int(v) for v in plane_spec)
-            prewarm_plane_fft(mesh, nb, nc, rows)
+            targets.append(("plane", nb, nc, rows))
         if fourier_pair is not None:
             n1, k1, n2, k2 = (int(v) for v in fourier_pair)
-            try:
-                prewarm_fourier_pair(mesh, n1, k1, n2, k2, has_pre_k=True)
-            except TypeError:
-                prewarm_fourier_pair(mesh, n1, k1, n2, k2)
-        kg = tuple(int(v) for v in kgrid)
-        if (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
-                and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"):
-            chi_flags = (
-                ((1 | 2) if minimax else 0)
-                | (4 if tangential else 0)
-                | (8 if include_m7 else 0)
+            targets.append(("pair", n1, k1, n2, k2))
+        if kconv_ok:
+            targets.append(("run", *kg, int(ns), int(pair_variant), 0))
+            if minimax:
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 1))
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 2))
+            if tangential:
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 4))
+            if include_m7:
+                targets.append(("run", *kg, int(ns), int(pair_variant), 16 | 8))
+        if not targets:
+            return
+        leaders = tuple(range(min(eff_world, len(targets))))
+        my_targets = [t for i, t in enumerate(targets) if (i % eff_world) == eff_rank]
+        try:
+            for t in my_targets:
+                kind = t[0]
+                if kind == "plane":
+                    try:
+                        prewarm_plane_fft(mesh, t[1], t[2], t[3], leader_rank=eff_rank)
+                    except TypeError:
+                        prewarm_plane_fft(mesh, t[1], t[2], t[3])
+                elif kind == "pair":
+                    try:
+                        prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4], has_pre_k=True, leader_rank=eff_rank)
+                    except TypeError:
+                        prewarm_fourier_pair(mesh, t[1], t[2], t[3], t[4])
+                else:
+                    _prewarm_mathdx(mesh, *t)
+        finally:
+            scope = _prewarm_scope_digest(
+                "gw", kg, int(ns), int(pair_variant), bool(minimax),
+                bool(tangential), bool(include_m7), plane_spec, fourier_pair, host_tag,
             )
-            _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
+            _register_prewarm_coordination(scope, leaders, my_rank=eff_rank)
     except Exception:  # noqa: BLE001
         pass
 
 
-def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int, *, has_pre_k: bool = False) -> None:
+def prewarm_fourier_pair(
+    mesh,
+    n1: int,
+    k1: int,
+    n2: int,
+    k2: int,
+    *,
+    has_pre_k: bool = False,
+    leader_rank: int | None = None,
+) -> None:
     """Best-effort background NVRTC precompile of a LocalFourierPlan cuBLASDx pair (CUDA-only)."""
     try:
         from ffi.common import ffi_loader
@@ -1767,22 +2087,45 @@ def prewarm_fourier_pair(mesh, n1: int, k1: int, n2: int, k2: int, *, has_pre_k:
                 return
         elif device_vendor(jax.devices()[0]) != "cuda":
             return
-        attrs = pair_build_attrs()
+        # Validate build attributes and symbol availability BEFORE leader/follower
+        # branching so ranks never register a KV wait key when the owner returns early.
+        attrs = pair_build_attrs(wait_prewarm=False)
         root, cdir = attrs.get("mathdx_root", ""), attrs.get("cubin_dir", "")
         if not root or not cdir:
             return
-        stage_nvrtc_headers()
         lib = ffi_loader.get_lib("CUDA")
+        fn_ex = getattr(lib, "lrx_fourier_plan_prewarm_pair_ex", None) if has_pre_k else None
+        fn = None if fn_ex is not None else getattr(lib, "lrx_fourier_plan_prewarm_pair", None)
+        if fn_ex is None and fn is None:
+            return
+
+        n_proc = int(jax.process_count())
+        if n_proc > 1:
+            _shared, eff_rank, eff_world, host_tag = _cubin_cache_locality(cdir)
+            owner = 0 if leader_rank is None else (int(leader_rank) % eff_world)
+            try:
+                if eff_rank == owner:
+                    stage_nvrtc_headers()
+                    dev_obj = _local_mesh_dev(mesh) if mesh is not None else jax.local_devices()[0]
+                    dev = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
+                    if fn_ex is not None:
+                        fn_ex(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode(), 1)
+                    else:
+                        fn(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode())
+            finally:
+                if leader_rank is None:
+                    scope = _prewarm_scope_digest(
+                        "fourier_pair", int(n1), int(k1), int(n2), int(k2), bool(has_pre_k), host_tag)
+                    _register_prewarm_coordination(scope, (owner,), my_rank=eff_rank)
+            return
+
+        stage_nvrtc_headers()
         dev_obj = _local_mesh_dev(mesh) if mesh is not None else jax.local_devices()[0]
         dev = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
-        fn_ex = getattr(lib, "lrx_fourier_plan_prewarm_pair_ex", None) if has_pre_k else None
         if fn_ex is not None:
             fn_ex(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode(), 1)
-            return
-        fn = getattr(lib, "lrx_fourier_plan_prewarm_pair", None)
-        if fn is None:
-            return
-        fn(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode())
+        else:
+            fn(dev, int(n1), int(k1), int(n2), int(k2), root.encode(), cdir.encode())
     except Exception:  # noqa: BLE001
         pass
 
@@ -1800,40 +2143,72 @@ CUBIN_STORE = Path(__file__).resolve().parents[2] / "cubin_store"
 
 @lru_cache(maxsize=None)
 def seed_cubin_cache(store: str, cache: str) -> int:
-    """Symlink any missing ``.cubin`` files from ``store`` into ``cache`` atomically; returns count."""
+    """Symlink any missing ``.cubin`` files from ``store`` into ``cache`` atomically; returns count.
+
+    At ``P > 1``, only process rank 0 scans ``store`` and populates ``cache`` and
+    publishes a KV-store readiness signal so peer ranks skip concurrent
+    ``os.scandir``/``os.symlink``/``os.replace`` storms on shared filesystems.
+    """
+    import hashlib
     import os
     import secrets
     import socket
     import warnings
-    try:
-        names = [e.name for e in os.scandir(store) if e.name.endswith(".cubin")]
-        os.makedirs(cache, exist_ok=True)
-    except OSError:
-        return 0
-    n = 0
-    host = socket.gethostname()
-    pid = os.getpid()
-    for name in names:
-        dst = os.path.join(cache, name)
-        if os.path.exists(dst):
-            continue
-        tmp = f"{dst}.link.{host}.{pid}.{secrets.token_hex(4)}"
-        created = False
-        try:
-            os.symlink(os.path.join(store, name), tmp)
-            created = True
-            os.replace(tmp, dst)
-            created = False
-            n += 1
-        except OSError as e:
-            if created:
+
+    n_proc = int(jax.process_count())
+    _shared, eff_rank, _eff_world, host_tag = _cubin_cache_locality(cache)
+    client = _prewarm_kv_client() if n_proc > 1 else None
+    seed_key = None
+    if n_proc > 1:
+        digest = hashlib.sha256(
+            f"{os.path.abspath(store)}|{os.path.abspath(cache)}{host_tag}".encode("utf-8")
+        ).hexdigest()[:24]
+        seed_key = f"lorrax/ffi/cubin_seed/{digest}/ready"
+        if eff_rank != 0:
+            if client is not None:
                 try:
-                    os.unlink(tmp)
-                except OSError:
+                    from ffi.common.broadcast import wait_for_key
+                    wait_for_key(client, seed_key, 30_000, what="kconv cubin cache seed")
+                except Exception:  # noqa: BLE001
                     pass
-            if not os.path.exists(dst):
-                warnings.warn(f"[kconv] cubin store image {name} not linked into {cache}: {e}; "
-                              "it compiles once into the cache instead", RuntimeWarning, stacklevel=2)
+            return 0
+
+    n = 0
+    try:
+        try:
+            names = [e.name for e in os.scandir(store) if e.name.endswith(".cubin")]
+            os.makedirs(cache, exist_ok=True)
+        except OSError:
+            return 0
+        host = socket.gethostname()
+        pid = os.getpid()
+        for name in names:
+            dst = os.path.join(cache, name)
+            if os.path.exists(dst):
+                continue
+            tmp = f"{dst}.link.{host}.{pid}.{secrets.token_hex(4)}"
+            created = False
+            try:
+                os.symlink(os.path.join(store, name), tmp)
+                created = True
+                os.replace(tmp, dst)
+                created = False
+                n += 1
+            except OSError as e:
+                if created:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                if not os.path.exists(dst):
+                    warnings.warn(f"[kconv] cubin store image {name} not linked into {cache}: {e}; "
+                                  "it compiles once into the cache instead", RuntimeWarning, stacklevel=2)
+    finally:
+        if n_proc > 1 and eff_rank == 0 and client is not None and seed_key is not None:
+            try:
+                client.key_value_set_bytes(seed_key, b"1")
+            except Exception:  # noqa: BLE001
+                pass
     return n
 
 
@@ -2515,6 +2890,12 @@ def make_local_kfft_kminor(mesh: Mesh, kgrid, *, kind: str, norm: str | None) ->
     kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale(kind, norm, nk)
+    if nk == 1:
+        def _gamma(x):
+            _check_complex(x)
+            _check_kminor_axes(x, kg)
+            return x
+        return _gamma
     target, build_attrs = _resolve_rows_target(mesh, kg, backend=backend,
                                                cuda_target=KFFT_KMINOR_TARGET, rocm_factory="kfft_kminor")
     if target is not None:
@@ -2816,6 +3197,22 @@ def make_local_kconv_klead(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
     kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk) * float(mult)
+    if nk == 1:
+        def _gamma(t, v_r):
+            _check_complex(t)
+            if jnp.iscomplexobj(v_r):
+                _check_complex(t, v_r)
+            elif jnp.dtype(v_r.dtype) not in (jnp.dtype(jnp.float64), jnp.dtype(jnp.float32)):
+                raise TypeError(f"kconv_klead expects V_R complex or float64/float32, got {v_r.dtype}")
+            if t.ndim != 5 or int(t.shape[0]) != 1 or v_r.ndim != 3 or int(v_r.shape[0]) != 1:
+                raise ValueError(
+                    f"k-leading conv (nk=1) expects T (1, a, mx, b, my) and V_R (1, mx, my); "
+                    f"got {t.shape} / {v_r.shape}")
+            out = t * v_r[:, None, :, None, :]
+            if scale != 1.0:
+                out = out * jnp.asarray(scale, dtype=t.real.dtype)
+            return out.astype(t.dtype)
+        return _gamma
     if backend == "plan":
         _require_target(HOST_KCONV_KLEAD_TARGET, "cpu")
         target, build_attrs = HOST_KCONV_KLEAD_TARGET, {}
@@ -2864,6 +3261,19 @@ def make_local_kconv_klead_outer(mesh: Mesh, kgrid, *, norm: str | None = "ortho
     kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk) * float(mult)
+    if nk == 1:
+        def _gamma(l, r, v_r, conj_r=False):
+            _check_complex(l, r)
+            if jnp.iscomplexobj(v_r):
+                _check_complex(l, v_r)
+            elif jnp.dtype(v_r.dtype) not in (jnp.dtype(jnp.float64), jnp.dtype(jnp.float32)):
+                raise TypeError(f"kconv_klead_outer expects V_R complex or float64/float32, got {v_r.dtype}")
+            t = jnp.einsum("kaxK,kKby->kaxby", l, jnp.conj(r) if conj_r else r)
+            out = t * jnp.moveaxis(v_r, -1, 0)[:, None, :, None, :]
+            if scale != 1.0:
+                out = out * jnp.asarray(scale, dtype=l.real.dtype)
+            return out.astype(l.dtype)
+        return _gamma
     if backend == "mathdx":
         _require_target(KCONV_KLEAD_OUTER_TARGET, "CUDA")
         native_target, build_attrs, is_cuda = KCONV_KLEAD_OUTER_TARGET, _mathdx_common(), True
@@ -2954,6 +3364,16 @@ def make_local_kconv_klead_outer_decode(mesh: Mesh, kgrid, *, norm: str | None =
     kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk)
+    if nk == 1:
+        outer_gamma = make_local_kconv_klead_outer(mesh, kg, norm=norm)
+
+        def _apply_gamma(l, r, v_r, pc, conj_r=False, *, l_tiled=False, r_tiled=False):
+            l, r = (l[0] if l_tiled else l), (r[0] if r_tiled else r)
+            return _outer_decode_xla(outer_gamma, l, r, v_r, pc, conj_r)
+
+        _apply_gamma.prep_l = lambda l: (l, l.shape[-2])
+        _apply_gamma.prep_r = lambda r: (r, r.shape[-1])
+        return (lambda pc: pc), _apply_gamma
     if backend != "mathdx":
         rocm_ok = rocm_outer_refusal(mesh, kg, "kconv_klead_outer_decode", 1) == ""
         attrs = _kgrid_attrs(kg, scale=np.float64(scale), cubin_dir=cubin_cache_dir()) if rocm_ok else None
@@ -3033,6 +3453,9 @@ def _klead_locals(mesh, kg, norm, mult):
     """Rank-local ``(prep, apply)`` of :func:`make_kconv_klead`: ``ifftn(W)`` into R
     space, then the T·W_R pass; on the plan backend the identity and the host
     gw_conv handler, which transforms W itself."""
+    if kg[0] * kg[1] * kg[2] == 1:
+        return (make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm),
+                make_local_kconv_klead(mesh, kg, norm=norm, mult=mult))
     if kconv_backend(mesh, kg) == "plan":
         return (lambda w: w), _host_gw_conv_local(kg, norm, mult)
     return (make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm),
@@ -3942,6 +4365,18 @@ def make_local_kconv_kminor(mesh: Mesh, kgrid, *, norm: str | None = "ortho",
     kg = _check_kgrid(kgrid, backend)
     nk = kg[0] * kg[1] * kg[2]
     scale = ffi_fft_scale("ifftn", norm, nk) * ffi_fft_scale("fftn", norm, nk) * float(mult)
+    if nk == 1:
+        def _gamma(x, k_r):
+            _check_complex(x, k_r)
+            if x.ndim != 6 or k_r.ndim != 3 or int(x.shape[5]) != 1 or int(k_r.shape[2]) != 1:
+                raise ValueError(
+                    f"k-minor conv (nk=1) expects X (d0..d4, 1) and K (d1, d2, 1); "
+                    f"got {x.shape} / {k_r.shape}")
+            u = x * k_r[None, :, :, None, None, :]
+            if scale != 1.0:
+                u = u * jnp.asarray(scale, dtype=x.real.dtype)
+            return u if out_layout == 0 else jnp.transpose(u, (0, 5, 3, 1, 4, 2))
+        return _gamma
     if backend == "plan":
         _require_target(HOST_KCONV_KMINOR_TARGET, "cpu")
         target, build_attrs = HOST_KCONV_KMINOR_TARGET, {}
@@ -4065,7 +4500,7 @@ def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
     return {k: cubin_cache_dir() for k in names}
 
 
-def pair_build_attrs() -> dict:
+def pair_build_attrs(*, wait_prewarm: bool = True) -> dict:
     """Fused cuBLASDx pair build attributes when installed wheel meets :data:`PAIR_MATHDX_MIN_VERSION`, else ``{}``."""
     from ffi.gate import announce_once
     root = mathdx_root()
@@ -4077,7 +4512,10 @@ def pair_build_attrs() -> dict:
                       f"version {min_str}; GEMM pairs run as the cuBLAS chain "
                       f"(upgrade nvidia-mathdx >= {min_str})", scope="rank0")
         return {}
-    return dict(mathdx_root=root, cubin_dir=cubin_cache_dir())
+    cdir = cubin_cache_dir()
+    if wait_prewarm:
+        wait_prewarm_ready()
+    return dict(mathdx_root=root, cubin_dir=cdir)
 
 
 def _fourier_plan_workspace_bytes(x_shape, attrs):

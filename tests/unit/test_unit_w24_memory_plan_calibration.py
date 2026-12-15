@@ -142,14 +142,16 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     sig_inv_b = min(p.bytes() for _, p in inv_btrs["Sigma tau sweep"])
     plan_sig = next(s for s in plan_btrs.stages if s.name == "4. Self-energy Sigma")
     assert abs(sig_inv_b - plan_sig.peak_bytes) / 1e9 < 1.0
-    # stage_prices(linalg="auto") prices pre-ctx1 (contexts = ctx1+ctx2 = 3.6 GB),
+    # stage_prices(linalg="auto") prices pre-ctx1 (contexts = ctx1+ctx2 including P=16 peer NCCL),
     # while linalg="distributed" uses post-ctx1 (ctx1_pending = 0.0 GB), matching
     # build_gw_memory_plan(linalg="distributed") to the exact byte (0.0 B)!
+    from gw.stage_inventory import _platform_contexts
+    ctx_p16 = sum(_platform_contexts("CUDA", ranks=16))
     chi_inv_b = min(p.bytes() for _, p in inv_btrs["chi0"])
     w_inv_b = next(p.bytes() for name, p in inv_btrs["W"] if "dist" in name)
     persist_inv_b = min(p.bytes() for _, p in inv_btrs["W persist"])
     plan_w = next(s for s in plan_btrs.stages if s.name == "3. Screening chi0 & W")
-    assert abs(max(chi_inv_b, w_inv_b - 3.6e9, persist_inv_b) - plan_w.peak_bytes) < 1.0
+    assert abs(max(chi_inv_b, w_inv_b - ctx_p16, persist_inv_b) - plan_w.peak_bytes) < 1.0
     inv_btrs_dist = stage_prices(
         d_btrs, 16, mesh_shape=(4, 4), platform="CUDA", budget=63.4e9, linalg="distributed"
     )
@@ -179,7 +181,7 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     w_t2_inv_dist = next(p.bytes() for name, p in inv_t2w_dist["W"] if "dist" in name)
     plan_w_t2 = next(s for s in plan_t2w.stages if s.name == "3. Screening chi0 & W")
     assert "T2" in plan_w_t2.bottleneck
-    assert abs((w_t2_inv - 3.6e9) - plan_w_t2.peak_bytes) < 1.0
+    assert abs((w_t2_inv - ctx_p16) - plan_w_t2.peak_bytes) < 1.0
     assert w_t2_inv_dist == plan_w_t2.peak_bytes
 
     # Aud3 #7 & #14: CPU device_passes accounts for psi_dev > 0 and prints "node share".
@@ -279,7 +281,7 @@ def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
         assert p_res.source == "resident"
         assert p_res.b_host_staged is False
         assert p_res.b_host_bytes == 0.0
-        assert p_res.g_tile == 6336  # face-layout g_tile priced at Q=5 (not Q_pad=16)
+        assert p_res.g_tile == 6040  # unified face per_g (3*Q/P + 4/px), py=4 balanced (25 tiles)
         assert "C factor" in p_res.breakdown
 
     # 2. n4_tight (tight budget where vq_will_1q triggers): promotes cleanly to b_host_staged=True
@@ -399,7 +401,7 @@ def test_w24h_audit_ha_t3_bhost_will1q_rect_mesh_and_host_peak():
         force_source="resident",
     )
     assert p_force_res.b_host_staged is False
-    assert p_force_res.g_tile == 3248  # face-layout g_tile at budget_gb=22.0 (Q=5, 0.20*22 GB cap)
+    assert p_force_res.g_tile == 3084  # unified face per_g (3*Q/P + 4/px), py=4 balanced at 22 GB
 
     p_no_host_room = plan_zeta_route_g(
         meta=meta_45k, mesh_xy=mesh_sq, n_q_selected=5, ngkmax=151000,
@@ -408,7 +410,7 @@ def test_w24h_audit_ha_t3_bhost_will1q_rect_mesh_and_host_peak():
         factor_on_face=True, host_budget_bytes=1.0e9, backend="CUDA",
     )
     assert p_no_host_room.b_host_staged is False
-    assert p_no_host_room.g_tile == 3248
+    assert p_no_host_room.g_tile == 3084
 
     # LOW-3: rectangular (2, 8) mesh uses px=2 instead of isqrt(16)=4 for 1-q g_tile & vq_1q_route.
     p_sq = plan_zeta_route_g(
