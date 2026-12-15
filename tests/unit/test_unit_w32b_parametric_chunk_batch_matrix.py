@@ -1581,3 +1581,82 @@ def test_d_cross_p_parity():
     _check_d1_tangential_directions_cross_p_parity()
     _check_d2_plan_windows_disjoint_coverage()
     _check_d3_w_dyson_sweep_fused_vs_1q_parity()
+
+
+def test_w32_1_iter_device_shard_strips_and_hash_parity(monkeypatch):
+    """Wave 32.1: rank-invariant shard strip streaming (Fe 20^3 63217209 deadlock fix).
+
+    Verifies:
+    1. ``iter_device_shard_strips`` reconstructs arbitrary 4D arrays bit-identically
+       across multi-axis splits and non-divisible tail clamping, compiling at most ONE
+       ``_dynamic_slice_strip_fn`` regardless of chunk count or tail remainder.
+    2. ``_hash_factor_batch`` produces bit-identical SHA-256 row digests across
+       single-strip vs forced multi-strip paths on non-divisible ``nmu=19, n_can=24, P=4``.
+    3. ``tangential_constructor`` enables ``stream_to_file`` on ``execution == 'local'``
+       whenever retained output exceeds half device room or ``LORRAX_DISK_Q_SPILL=1``.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local
+    from file_io._slab_io_contig import _dynamic_slice_strip_fn
+    from file_io.slab_io import iter_device_shard_strips
+    from file_io import tangential_store
+
+    rng = np.random.default_rng(32101)
+    arr_np = (rng.standard_normal((7, 5, 1, 11)) + 1j * rng.standard_normal((7, 5, 1, 11))).astype(np.complex128)
+    arr_dev = jnp.asarray(arr_np)
+
+    # 1a. Fast path (full_bytes <= cap): zero dynamic_slice compiles, 1 strip, bit-exact.
+    _dynamic_slice_strip_fn.cache_clear()
+    fast_strips = list(iter_device_shard_strips(arr_dev, strip_cap_bytes=arr_np.nbytes + 16, dtype=np.complex128))
+    assert len(fast_strips) == 1
+    assert _dynamic_slice_strip_fn.cache_info().currsize == 0
+    np.testing.assert_array_equal(fast_strips[0][4], arr_np)
+
+    # 1b. Streamed path with non-divisible tail (7 % 2 == 1, 5 % 2 == 1): exact reconstruction, 1 cached fn.
+    _dynamic_slice_strip_fn.cache_clear()
+    cap_small = 2 * 2 * 1 * 11 * 16  # forces chunk_steps = (1, 2, 1, 11) -> 7 * 3 = 21 chunks with tail!
+    out = np.zeros_like(arr_np)
+    n_seen = 0
+    for c_idx, n_chunks, pos_t, sub_cnt, host_chunk in iter_device_shard_strips(
+        arr_dev, strip_cap_bytes=cap_small, dtype=np.complex128
+    ):
+        assert c_idx == n_seen
+        n_seen += 1
+        sl = tuple(slice(pos_t[d], pos_t[d] + sub_cnt[d]) for d in range(arr_np.ndim))
+        assert host_chunk.shape == sub_cnt
+        out[sl] = host_chunk
+    assert n_seen == n_chunks and n_seen > 4
+    assert _dynamic_slice_strip_fn.cache_info().currsize == 1
+    np.testing.assert_array_equal(out, arr_np)
+
+    # 2. _hash_factor_batch bit-exact parity on non-divisible nmu=19, n_can=24, P=4 (2x2).
+    devs = jax.devices()[:4]
+    if len(devs) >= 4:
+        mesh4 = Mesh(np.array(devs).reshape(2, 2), ("x", "y"))
+    else:
+        mesh4 = Mesh(np.array(devs[:1]).reshape(1, 1), ("x", "y"))
+    b_len, nmu, n_can, comp, k_cap = 7, 19, 24, 1, 10
+    fac_np = (rng.standard_normal((b_len, n_can, comp, k_cap))
+              + 1j * rng.standard_normal((b_len, n_can, comp, k_cap))).astype(np.complex128)
+    fac_dev = device_put_process_local(fac_np, NamedSharding(mesh4, P(None, "x", None, "y")))
+
+    for kmax in (9, 11):
+        poles_np = np.sort(rng.uniform(0.1, 10.0, size=(b_len, kmax)), axis=1)
+        monkeypatch.setattr(tangential_store, "_HASH_STRIP_BYTES", 256 << 20)
+        rh_big, ph_big = tangential_store._hash_factor_batch(
+            fac_dev, poles_np, nmu=nmu, components=comp, kmax=kmax, mesh=mesh4,
+        )
+        monkeypatch.setattr(tangential_store, "_HASH_STRIP_BYTES", 1024)
+        rh_small, ph_small = tangential_store._hash_factor_batch(
+            fac_dev, poles_np, nmu=nmu, components=comp, kmax=kmax, mesh=mesh4,
+        )
+        np.testing.assert_array_equal(rh_small, rh_big)
+        np.testing.assert_array_equal(ph_small, ph_big)
+
+    # 3. tangential_constructor enables stream_to_file on execution == 'local' (not face-only).
+    from gw import tangential_constructor
+    src = inspect.getsource(tangential_constructor.construct_tangential_poles)
+    assert "and execution == 'face':" not in src
+    assert "disk_q_spill_policy" in src

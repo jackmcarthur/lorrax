@@ -1404,8 +1404,91 @@ def test_rule_10e3_ffi_fft_kv_locality() -> None:
     )
 
 
+def scan_shard_data_subscript(
+    source: str, relpath: str, *, _tree: ast.Module | None = None,
+) -> list[tuple[int, str, str]]:
+    """Rule 10F: ban direct subscript slicing on single-device ``shard.data`` buffers.
+
+    Slicing ``shard.data[a:b]`` (or an alias ``sdata = shard.data; sdata[...]``)
+    triggers single-device ``jax.lax.slice`` XLA compilations whose bounds often
+    depend on rank-local valid extents (``vcnt``/``rows_n``), deadlocking
+    cross-rank compile agreement on non-divisible dimensions (Fe 20^3 63217209).
+    Callers must use ``file_io.slab_io.iter_device_shard_strips(...)`` or detach
+    to host NumPy via ``np.asarray(shard.data)[...]`` / ``detach_host_array``.
+    """
+    tree = _parse_or_use(source, relpath, _tree)
+    hits: list[tuple[int, str, str]] = []
+
+    def _is_shard_data_attr(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr == "data"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in ("shard", "sh", "s")
+        )
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if "addressable_shards" not in source:
+            continue
+        # Only inspect functions that actually touch addressable_shards.
+        has_addr = any(
+            isinstance(n, ast.Attribute) and n.attr == "addressable_shards"
+            for n in ast.walk(fn)
+        )
+        if not has_addr:
+            continue
+        aliases: set[str] = set()
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                if _is_shard_data_attr(node.value):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            aliases.add(tgt.id)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if _is_shard_data_attr(node.value) and isinstance(node.target, ast.Name):
+                    aliases.add(node.target.id)
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Subscript):
+                continue
+            val = node.value
+            if _is_shard_data_attr(val):
+                hits.append((
+                    node.lineno,
+                    fn.name,
+                    f"direct subscript on {val.value.id}.data[...]; use iter_device_shard_strips or np.asarray(...)[...]",
+                ))
+            elif isinstance(val, ast.Name) and val.id in aliases:
+                hits.append((
+                    node.lineno,
+                    fn.name,
+                    f"direct subscript on shard.data alias {val.id}[...]; use iter_device_shard_strips or np.asarray(...)[...]",
+                ))
+    return sorted(set(hits))
+
+
+def test_rule_10f_no_shard_data_direct_subscript() -> None:
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        text, tree = _load_source_and_tree(path, rel)
+        if "addressable_shards" not in text:
+            continue
+        for ln, fn, detail in scan_shard_data_subscript(text, rel, _tree=tree):
+            violations.append(f"{rel}:{ln} ({fn}): {detail}")
+    assert not violations, (
+        "GATE wave32-10f-no-shard-data-subscript: direct JAX slicing on single-device shard.data ["
+        + " | ".join(violations) + "]; "
+        "want file_io.slab_io.iter_device_shard_strips(...) or np.asarray(shard.data)[...]; "
+        "why rank-local slicing of shard.data compiles divergent jit_slice keys and deadlocks compile agreement."
+    )
+
+
 # ===========================================================================
-# Synthetic positive & negative controls for EVERY rule (10A–10E.3)
+# Synthetic positive & negative controls for EVERY rule (10A–10F)
 # ===========================================================================
 
 def test_control_rule_10a_traced_blocking_calls() -> None:
@@ -1648,6 +1731,29 @@ def test_control_rule_10e3_ffi_kv_locality() -> None:
         "        client.key_value_set_bytes(seed_key, b'1')\n"
     )
     assert scan_ffi_kv_locality(good, "src/ffi/fft.py") == []
+
+
+def test_control_rule_10f_no_shard_data_direct_subscript() -> None:
+    bad = (
+        "def bad_stream(arr, n):\n"
+        "    for shard in arr.addressable_shards:\n"
+        "        sdata = shard.data\n"
+        "        a = sdata[:n]\n"
+        "        b = shard.data[0:n]\n"
+        "    return a, b\n"
+    )
+    hits = scan_shard_data_subscript(bad, "src/file_io/example.py")
+    assert [ln for ln, _, _ in hits] == [4, 5], hits
+
+    good = (
+        "def good_stream(arr, n):\n"
+        "    for shard in arr.addressable_shards:\n"
+        "        for _, _, _, _, host_chunk in iter_device_shard_strips(shard.data, strip_cap_bytes=1024):\n"
+        "            a = host_chunk[:n]\n"
+        "        b = np.asarray(shard.data)[:n]\n"
+        "    return a, b\n"
+    )
+    assert scan_shard_data_subscript(good, "src/file_io/example.py") == []
 
 
 # ===========================================================================

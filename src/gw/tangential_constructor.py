@@ -256,17 +256,20 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             ordered=ordered, odd_moments=odd_moments,
             nq=int(header['bank_shape']['nq']), header=header,
             stream_outputs=stream_to_file)
-        if not stream_to_file and not common_tail and not ordered_tail and execution == 'face':
-            cand_route = constructor_route(
-                meta, config, recipe, mesh_xy=mesh_xy, ledger=ledger, upstream=upstream,
-                ordered=ordered, odd_moments=odd_moments,
-                nq=int(header['bank_shape']['nq']), header=header,
-                stream_outputs=True)
+        if not stream_to_file and not common_tail and not ordered_tail:
+            from common.collectives import disk_q_spill_policy
             _ret_b = int(execution_receipt.get("retained_output_upper_bound_bytes_per_rank", 0))
             _half_dev = max(0, int(ledger.room_bytes_per_rank(upstream)) // 2)
-            if cand_route[0] == 'local' or _ret_b > _half_dev:
-                stream_to_file = True
-                execution, execution_receipt, column_extent, selection_faces, moment_fields = cand_route
+            _force_disk = disk_q_spill_policy() == "on"
+            if execution == 'face' or _ret_b > _half_dev or _force_disk:
+                cand_route = constructor_route(
+                    meta, config, recipe, mesh_xy=mesh_xy, ledger=ledger, upstream=upstream,
+                    ordered=ordered, odd_moments=odd_moments,
+                    nq=int(header['bank_shape']['nq']), header=header,
+                    stream_outputs=True)
+                if (execution == 'face' and cand_route[0] == 'local') or _ret_b > _half_dev or _force_disk:
+                    stream_to_file = True
+                    execution, execution_receipt, column_extent, selection_faces, moment_fields = cand_route
         # Line supports off the imaginary axis arrive as their stored states;
         # the dense fitted samples (imaginary axis) are selected per round.
         line_lo, line_hi = (int(v) for v in header["line_panels"]["sample_span"])

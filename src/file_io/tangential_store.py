@@ -30,7 +30,7 @@ from common.collectives import (agree_io_error, device_put_process_local,
                                 device_put_process_tiles,
                                 process_rank, psum_replicate,
                                 rank0_read, rank0_transaction)
-from file_io.slab_io import SlabIO, mesh_divisible_shape
+from file_io.slab_io import SlabIO, iter_device_shard_strips, mesh_divisible_shape
 from file_io.commit_state import (agree_io_refusal, assert_committed, open_h5_settled,
                                   set_commit_state)
 from symmetry_maps import QirrTables, validate_qirr_tables
@@ -1074,37 +1074,42 @@ def _hash_factor_batch(factor, poles_host, *, nmu, components, kmax, mesh):
             i_loc = ry * m_sub
             mu0 = rx * m_blk + i_loc
             rows_n = max(0, min(m_sub, m_blk - i_loc, nmu - mu0))
-        if rows_n <= 0:
-            continue
         if written == 0:
-            row_lo = mu0 * components
-            row_hash[:, row_lo:row_lo + rows_n * components] = zero_digest
+            if rows_n > 0:
+                row_lo = mu0 * components
+                row_hash[:, row_lo:row_lo + rows_n * components] = zero_digest
             continue
-        bytes_per_row = max(1, components * row_bytes)
-        bytes_per_q = max(1, rows_n * bytes_per_row)
-        if bytes_per_q <= _HASH_STRIP_BYTES:
-            q_step = max(1, min(b_len, _HASH_STRIP_BYTES // bytes_per_q))
-            r_step = rows_n
-        else:
-            q_step = 1
-            r_step = max(1, min(rows_n, _HASH_STRIP_BYTES // bytes_per_row))
         sdata = shard.data
-        for q0 in range(0, b_len, q_step):
-            q1 = min(q0 + q_step, b_len)
-            dq_n = q1 - q0
-            for r0 in range(0, rows_n, r_step):
-                r1 = min(r0 + r_step, rows_n)
-                dr_n = r1 - r0
-                strip = np.asarray(sdata[q0:q1, r0:r1, :, :written])
-                if strip.dtype != _LE_C16 or not strip.flags.c_contiguous:
-                    strip = np.ascontiguousarray(strip, dtype=_LE_C16)
-                n_strip_rows = dr_n * components
-                mv = memoryview(strip.view(np.uint8).ravel())
-                dig = _hash_strip_rows(mv, dq_n * n_strip_rows, row_bytes, zero_tail)
-                dig = dig.reshape(dq_n, n_strip_rows, 32)
-                row_lo = (mu0 + r0) * components
-                row_hash[q0:q1, row_lo:row_lo + n_strip_rows] = dig
-                del mv, strip, dig
+        # Ensure strip_cap_bytes never splits across component or pole axes (axes 2/3)
+        # while remaining strictly a function of global sdata.shape (identical on all ranks).
+        row_full_bytes = max(16, int(sdata.shape[2]) * int(sdata.shape[3]) * int(sdata.dtype.itemsize))
+        strip_cap = max(_HASH_STRIP_BYTES, row_full_bytes)
+        full_bytes = int(np.prod(sdata.shape, dtype=np.int64)) * int(sdata.dtype.itemsize)
+        if rows_n <= 0 and full_bytes <= strip_cap:
+            continue
+        for _c_idx, _n_chunks, pos_t, sub_cnt, host_chunk in iter_device_shard_strips(
+            sdata, strip_cap_bytes=strip_cap, dtype=_LE_C16
+        ):
+            if rows_n <= 0:
+                del host_chunk
+                continue
+            q0, r0 = int(pos_t[0]), int(pos_t[1])
+            dq_n = int(sub_cnt[0])
+            dr_n = min(int(sub_cnt[1]), rows_n - r0)
+            if dr_n <= 0:
+                del host_chunk
+                continue
+            q1 = q0 + dq_n
+            strip = host_chunk[:, :dr_n, :, :written]
+            if strip.dtype != _LE_C16 or not strip.flags.c_contiguous:
+                strip = np.ascontiguousarray(strip, dtype=_LE_C16)
+            n_strip_rows = dr_n * components
+            mv = memoryview(strip.view(np.uint8).ravel())
+            dig = _hash_strip_rows(mv, dq_n * n_strip_rows, row_bytes, zero_tail)
+            dig = dig.reshape(dq_n, n_strip_rows, 32)
+            row_lo = (mu0 + r0) * components
+            row_hash[q0:q1, row_lo:row_lo + n_strip_rows] = dig
+            del mv, strip, dig, host_chunk
     del gathered
     return row_hash, poles_h
 

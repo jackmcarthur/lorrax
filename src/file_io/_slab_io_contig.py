@@ -246,6 +246,104 @@ def create_early_alloc_dataset_on_h5(
     return off
 
 
+@functools.lru_cache(maxsize=64)
+def _dynamic_slice_strip_fn(sizes: tuple[int, ...]):
+    """Rank-invariant single-device ``dynamic_slice`` of fixed ``sizes``.
+
+    Compiles at most ONE XLA program per ``(shard_shape, sizes)`` across all
+    chunks, tail remainders, and ranks (avoiding per-slice ``sdata[sl]``
+    compile storms and rank-divergent ``vcnt``/``rows_n`` deadlocks).
+    """
+    sizes_t = tuple(int(s) for s in sizes)
+    ndim = len(sizes_t)
+
+    @jax.jit
+    def _slice_strip(arr, starts_1d):
+        return jax.lax.dynamic_slice(arr, tuple(starts_1d[d] for d in range(ndim)), sizes_t)
+
+    return _slice_strip
+
+
+def iter_device_shard_strips(
+    sdata,
+    *,
+    strip_cap_bytes: int,
+    dtype=None,
+    is_cpu: bool = False,
+):
+    """Yield ``(c_idx, n_chunks, pos_t, sub_cnt, host_arr)`` strips of one local shard.
+
+    Rank-invariance contract:
+    - Both the fast-path decision (``full_bytes <= cap``) and every strip shape
+      ``sizes_t`` are computed strictly from the global uniform shard shape
+      ``sdata.shape`` — NEVER from rank-local valid extents (``vcnt``/``rows_n``).
+    - When ``full_bytes <= cap`` (or ``sdata`` is already host NumPy), detaches
+      in ONE transfer with ZERO XLA compiles.
+    - When ``full_bytes > cap``, streams fixed-shape ``jax.lax.dynamic_slice``
+      strips (clamping tail start indices in bounds and trimming the detached
+      host buffer), so every rank compiles at most ONE identical XLA program.
+    """
+    full_shape = tuple(int(s) for s in sdata.shape)
+    ndim = len(full_shape)
+    dt = np.dtype(sdata.dtype if dtype is None else dtype)
+    itemsize = int(sdata.dtype.itemsize)
+    cap = max(itemsize, int(strip_cap_bytes))
+    full_bytes = int(math.prod(full_shape)) * itemsize if ndim else itemsize
+
+    if full_bytes <= cap or not isinstance(sdata, jax.Array):
+        host_arr = detach_host_array(sdata, dt, is_cpu=is_cpu)
+        yield 0, 1, (0,) * ndim, full_shape, host_arr
+        return
+
+    chunk_steps = list(full_shape)
+    rem_bytes = full_bytes
+    for d in range(ndim):
+        if rem_bytes <= cap:
+            break
+        if chunk_steps[d] <= 1:
+            continue
+        sub_unit = max(itemsize, rem_bytes // chunk_steps[d])
+        if sub_unit <= cap:
+            chunk_steps[d] = max(1, min(chunk_steps[d], cap // sub_unit))
+            rem_bytes = chunk_steps[d] * sub_unit
+        else:
+            chunk_steps[d] = 1
+            rem_bytes = sub_unit
+
+    sizes_t = tuple(chunk_steps)
+    slice_fn = _dynamic_slice_strip_fn(sizes_t)
+    ranges = [range(0, full_shape[d], sizes_t[d]) for d in range(ndim)]
+    n_chunks = int(math.prod(len(r) for r in ranges))
+    s_sharding = getattr(sdata, "sharding", None)
+    for c_idx, pos_t in enumerate(itertools.product(*ranges)):
+        sub_cnt = tuple(min(sizes_t[d], full_shape[d] - pos_t[d]) for d in range(ndim))
+        clamped = tuple(min(pos_t[d], full_shape[d] - sizes_t[d]) for d in range(ndim))
+        inner_off = tuple(pos_t[d] - clamped[d] for d in range(ndim))
+        starts_np = np.asarray(clamped, dtype=np.int32)
+        if s_sharding is not None:
+            from common.collectives import device_put_process_local as _dppl
+            starts_dev = _dppl(starts_np, s_sharding)
+        else:
+            starts_dev = starts_np
+        sub_dev = slice_fn(sdata, starts_dev)
+        try:
+            host_buf = detach_host_array(sub_dev, dt, is_cpu=is_cpu)
+        finally:
+            if (
+                isinstance(sub_dev, jax.Array)
+                and sub_dev is not sdata
+                and not sub_dev.is_deleted()
+            ):
+                sub_dev.delete()
+        if any(inner_off[d] != 0 or sub_cnt[d] != sizes_t[d] for d in range(ndim)):
+            inner_sl = tuple(slice(inner_off[d], inner_off[d] + sub_cnt[d]) for d in range(ndim))
+            host_chunk = np.ascontiguousarray(host_buf[inner_sl])
+            del host_buf
+        else:
+            host_chunk = host_buf
+        yield c_idx, n_chunks, pos_t, sub_cnt, host_chunk
+
+
 def _inspect_contiguous_dataset_on_h5(
     f: h5py.File,
     fsize: int,
@@ -2914,62 +3012,45 @@ class _ContigMultiDatasetWriter:
                     max(0, min(bounds[d][1], vshape[d], ds_sh[d] - off_t[d]) - bounds[d][0])
                     for d in range(len(ds_sh))
                 )
-                if any(c <= 0 for c in vcnt):
-                    continue
-                if self._worker_err is not None:
-                    continue
-                valid_bytes = int(math.prod(vcnt)) * itemsize
-                if valid_bytes <= strip_cap:
+                sdata = shard.data
+                full_bytes = int(math.prod(int(s) for s in sdata.shape)) * itemsize if sdata.ndim else itemsize
+                has_valid = (self._worker_err is None) and all(c > 0 for c in vcnt)
+                if full_bytes <= strip_cap or not isinstance(sdata, jax.Array):
+                    if not has_valid:
+                        continue
+                    valid_bytes = int(math.prod(vcnt)) * itemsize
                     if items and (staged_bytes + valid_bytes) > strip_cap:
                         _submit_items(items, drain_now=True)
                         items.clear()
                         staged_bytes = 0
-                    host_arr = detach_host_array(shard.data, ds_dt, is_cpu=self._is_cpu)
+                    host_arr = detach_host_array(sdata, ds_dt, is_cpu=self._is_cpu)
                     items.append((host_arr, box_off, vcnt))
                     staged_bytes += int(host_arr.nbytes)
                 else:
-                    # Large shard > strip_cap: flush any pending items, then stream chunks <= strip_cap
-                    # (splitting across multiple axes if a single slice along the first axis exceeds strip_cap).
+                    # Large shard > strip_cap: flush any pending items, then stream strips
+                    # using global sdata.shape so every rank compiles the identical single
+                    # dynamic_slice program (even when trailing ranks have smaller or zero vcnt).
                     if items:
                         _submit_items(items, drain_now=True)
                         items.clear()
                         staged_bytes = 0
-                    chunk_steps = list(vcnt)
-                    rem_bytes = valid_bytes
-                    for d in range(len(ds_sh)):
-                        if rem_bytes <= strip_cap:
-                            break
-                        if chunk_steps[d] <= 1:
+                    for c_idx, n_chunks, pos_t, sub_cnt, host_chunk in iter_device_shard_strips(
+                        sdata, strip_cap_bytes=strip_cap, dtype=ds_dt, is_cpu=self._is_cpu
+                    ):
+                        if not has_valid or self._worker_err is not None:
+                            del host_chunk
                             continue
-                        sub_unit = max(itemsize, rem_bytes // chunk_steps[d])
-                        if sub_unit <= strip_cap:
-                            chunk_steps[d] = max(1, min(chunk_steps[d], strip_cap // sub_unit))
-                            rem_bytes = chunk_steps[d] * sub_unit
-                        else:
-                            chunk_steps[d] = 1
-                            rem_bytes = sub_unit
-                    ranges = [range(0, vcnt[d], chunk_steps[d]) for d in range(len(ds_sh))]
-                    n_chunks = int(math.prod(len(r) for r in ranges))
-                    sdata = shard.data
-                    for c_idx, pos_t in enumerate(itertools.product(*ranges)):
-                        if self._worker_err is not None:
-                            break
-                        sub_cnt = tuple(min(chunk_steps[d], vcnt[d] - pos_t[d]) for d in range(len(ds_sh)))
+                        sub_valid = tuple(
+                            max(0, min(sub_cnt[d], vcnt[d] - pos_t[d]))
+                            for d in range(len(ds_sh))
+                        )
+                        if any(c <= 0 for c in sub_valid):
+                            del host_chunk
+                            continue
                         sub_off = tuple(box_off[d] + pos_t[d] for d in range(len(ds_sh)))
-                        sl = tuple(slice(pos_t[d], pos_t[d] + sub_cnt[d]) for d in range(len(ds_sh)))
-                        sub_dev = sdata[sl]
-                        try:
-                            host_chunk = detach_host_array(sub_dev, ds_dt, is_cpu=self._is_cpu)
-                        finally:
-                            if (
-                                isinstance(sub_dev, jax.Array)
-                                and sub_dev is not sdata
-                                and not sub_dev.is_deleted()
-                            ):
-                                sub_dev.delete()
                         is_last_chunk = (c_idx + 1) >= n_chunks
                         _submit_items(
-                            [(host_chunk, sub_off, sub_cnt)],
+                            [(host_chunk, sub_off, sub_valid)],
                             drain_now=(not is_last_chunk) or (not overlap),
                         )
             if items:

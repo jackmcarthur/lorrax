@@ -38,6 +38,7 @@ from ._slab_io_contig import (
     _agree_host_avail_bytes,
     _is_native_byteorder,
     create_contiguous_datasets_early_alloc as _create_contig_early_alloc,
+    iter_device_shard_strips,
     probe_contiguous_dataset as _probe_contig_one,
     probe_contiguous_nd_datasets as _probe_contig_nd,
 )
@@ -72,6 +73,7 @@ __all__ = [
     "assert_available",
     "descend_inner_axis_plan",
     "detach_host_array",
+    "iter_device_shard_strips",
     "mesh_divisible_shape",
     "prechecked_ro_open",
     "probe_availability",

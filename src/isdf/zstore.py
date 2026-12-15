@@ -1403,7 +1403,7 @@ class ZStore:
                         finally:
                             _safe_delete_array(sub)
                     else:
-                        arr = np.asarray(data[src_q0:src_q0 + q_step])
+                        arr = np.asarray(data)[src_q0:src_q0 + q_step]
                     if keep_from > 0:
                         arr = arr[keep_from:]
                     _commit_one(dev, dst_q0 * zspill.q_slab_bytes, arr)
@@ -1423,7 +1423,7 @@ class ZStore:
                             finally:
                                 _safe_delete_array(sub)
                         else:
-                            arr = np.asarray(data[q0, src_gt0:src_gt0 + gt_step])
+                            arr = np.asarray(data)[q0, src_gt0:src_gt0 + gt_step]
                         if keep_from > 0:
                             arr = arr[keep_from:]
                         _commit_one(dev, q_base + dst_gt0 * zspill.atom_bytes, arr)
@@ -1449,9 +1449,9 @@ class ZStore:
                                 finally:
                                     _safe_delete_array(sub)
                             else:
-                                arr = np.asarray(
-                                    data[q0, gt0, src_c0:src_c0 + c_step, src_g0:src_g0 + g_step]
-                                )
+                                arr = np.asarray(data)[
+                                    q0, gt0, src_c0:src_c0 + c_step, src_g0:src_g0 + g_step
+                                ]
                             if keep_c > 0 or keep_g > 0:
                                 arr = arr[keep_c:, keep_g:]
                             cn, gn_g = int(arr.shape[0]), int(arr.shape[1])
